@@ -1465,13 +1465,13 @@ fn v2_migrates_and_persists_mining_audit() {
     assert!(store.list_mining_attempts(1).unwrap().is_empty());
     assert!(
         store
-            .list_recent_mining_attempts_in_range(1, 1)
+            .list_recent_mining_attempts_in_arena(1, 1)
             .unwrap()
             .is_empty()
     );
     assert!(
         store
-            .list_frequent_rejected_factors_in_range(1, 1)
+            .list_rejected_avoid_candidates_in_arena(1, 1)
             .unwrap()
             .is_empty()
     );
@@ -1481,7 +1481,7 @@ fn v2_migrates_and_persists_mining_audit() {
     ));
     let range = test_range(store, "v2_range");
     let run = store
-        .create_mining_run_in_range(
+        .create_mining_run_in_arena(
             range.id,
             CreateMiningRunInput {
                 model: "mock",
@@ -1809,12 +1809,12 @@ fn migrates_v4_and_archives_lgbm_factor() {
     assert_eq!(store.list_factors(&query).unwrap().len(), 1);
 }
 
-fn test_range(store: &FactorStore, name: &str) -> MiningRangeRecord {
-    if let Ok(detail) = store.get_mining_range(name) {
-        return detail.range;
+fn test_range(store: &FactorStore, name: &str) -> MiningArenaRecord {
+    if let Ok(detail) = store.get_mining_arena(name) {
+        return detail.arena;
     }
     store
-        .create_mining_range(CreateMiningRangeInput {
+        .create_mining_arena(CreateMiningArenaInput {
             market: "cn_a",
             bar_interval: "1d",
             fee_bps: 0.0,
@@ -1834,7 +1834,7 @@ fn test_range(store: &FactorStore, name: &str) -> MiningRangeRecord {
 fn mining_run(store: &FactorStore) -> i64 {
     let range = test_range(store, "default_range");
     store
-        .create_mining_run_in_range(
+        .create_mining_run_in_arena(
             range.id,
             CreateMiningRunInput {
                 model: "mock",
@@ -1849,7 +1849,7 @@ fn mining_run(store: &FactorStore) -> i64 {
 
 fn mining_factor_in_range(
     store: &FactorStore,
-    range_id: i64,
+    arena_id: i64,
     expr: &str,
     state: FactorStatus,
 ) -> FactorRecord {
@@ -1864,33 +1864,33 @@ fn mining_factor_in_range(
                 source: FactorSource::Llm,
                 source_model: None,
             },
-            Some(range_id),
+            Some(arena_id),
             false,
         )
         .unwrap();
     let target = factor.id.to_string();
     let rf_status = if state == FactorStatus::Accepted {
-        MiningRangeFactorStatus::Accepted
+        MiningArenaFactorStatus::Accepted
     } else {
-        MiningRangeFactorStatus::Rejected
+        MiningArenaFactorStatus::Rejected
     };
     let (rec, eval_id) = store
-        .save_factor_eval_in_range(range_id, &target, &report(&factor, "000300.SH"))
+        .save_factor_eval_in_arena(arena_id, &target, &report(&factor, "000300.SH"))
         .unwrap();
     store
         .write_tx(|tx| {
-            FactorStore::upsert_mining_range_factor_in(
+            FactorStore::upsert_mining_arena_factor_in(
                 tx,
-                range_id,
+                arena_id,
                 rec.id,
                 eval_id,
                 rf_status,
                 None,
-                MiningRangeFactorOrigin::Llm,
+                MiningArenaFactorOrigin::Llm,
             )
         })
         .unwrap();
-    store.get_factor_in_range(range_id, &target).unwrap()
+    store.get_factor_in_arena(arena_id, &target).unwrap()
 }
 
 #[test]
@@ -1901,7 +1901,7 @@ fn v3_migration_preserves_runs_with_empty_conversations() {
     let run_id = 1;
     let run = MiningRunRecord {
         id: 1,
-        mining_range_id: 1,
+        mining_arena_id: 1,
         model: "mock".into(),
         endpoint: "http://localhost".into(),
         config_hash: "hash".into(),
@@ -2003,7 +2003,7 @@ fn recent_mining_attempts_selects_distinct_rounds_by_latest_attempt() {
     let store = &fixture.store;
     assert!(
         store
-            .list_recent_mining_attempts_in_range(1, 2)
+            .list_recent_mining_attempts_in_arena(1, 2)
             .unwrap()
             .is_empty()
     );
@@ -2012,7 +2012,7 @@ fn recent_mining_attempts_selects_distinct_rounds_by_latest_attempt() {
     let second_run = mining_run(store);
     assert!(
         store
-            .list_recent_mining_attempts_in_range(range.id, 2)
+            .list_recent_mining_attempts_in_arena(range.id, 2)
             .unwrap()
             .is_empty()
     );
@@ -2040,13 +2040,13 @@ fn recent_mining_attempts_selects_distinct_rounds_by_latest_attempt() {
     let early_candidate = record(first_run, 2, 0);
     assert_eq!(
         store
-            .list_recent_mining_attempts_in_range(range.id, 1)
+            .list_recent_mining_attempts_in_arena(range.id, 1)
             .unwrap(),
         [early_candidate.clone(), late_candidate.clone()]
     );
     assert_eq!(
         store
-            .list_recent_mining_attempts_in_range(range.id, 2)
+            .list_recent_mining_attempts_in_arena(range.id, 2)
             .unwrap(),
         [
             other_run.clone(),
@@ -2056,13 +2056,13 @@ fn recent_mining_attempts_selects_distinct_rounds_by_latest_attempt() {
     );
     assert_eq!(
         store
-            .list_recent_mining_attempts_in_range(range.id, usize::MAX)
+            .list_recent_mining_attempts_in_arena(range.id, usize::MAX)
             .unwrap(),
         [older, other_run, early_candidate, late_candidate]
     );
     assert!(
         store
-            .list_recent_mining_attempts_in_range(range.id, 0)
+            .list_recent_mining_attempts_in_arena(range.id, 0)
             .unwrap()
             .is_empty()
     );
@@ -2074,7 +2074,7 @@ fn frequent_rejected_factors_ranks_llm_rejections_by_hash_duplicates() {
     let store = &fixture.store;
     assert!(
         store
-            .list_frequent_rejected_factors_in_range(1, 2)
+            .list_rejected_avoid_candidates_in_arena(1, 2)
             .unwrap()
             .is_empty()
     );
@@ -2097,12 +2097,12 @@ fn frequent_rejected_factors_ranks_llm_rejections_by_hash_duplicates() {
             )
             .unwrap();
         let rf_status = if new_status == FactorStatus::Accepted {
-            MiningRangeFactorStatus::Accepted
+            MiningArenaFactorStatus::Accepted
         } else {
-            MiningRangeFactorStatus::Rejected
+            MiningArenaFactorStatus::Rejected
         };
         let (rec, eval_id) = store
-            .save_factor_eval_in_range(
+            .save_factor_eval_in_arena(
                 range.id,
                 &record.id.to_string(),
                 &report(&record, "000300.SH"),
@@ -2111,20 +2111,20 @@ fn frequent_rejected_factors_ranks_llm_rejections_by_hash_duplicates() {
         if source == FactorSource::Llm {
             store
                 .write_tx(|tx| {
-                    FactorStore::upsert_mining_range_factor_in(
+                    FactorStore::upsert_mining_arena_factor_in(
                         tx,
                         range.id,
                         rec.id,
                         eval_id,
                         rf_status,
                         None,
-                        MiningRangeFactorOrigin::Llm,
+                        MiningArenaFactorOrigin::Llm,
                     )
                 })
                 .unwrap();
         }
         store
-            .get_factor_in_range(range.id, &record.id.to_string())
+            .get_factor_in_arena(range.id, &record.id.to_string())
             .unwrap()
     };
     let repeated = create("open", FactorSource::Llm, FactorStatus::Rejected);
@@ -2172,19 +2172,19 @@ fn frequent_rejected_factors_ranks_llm_rejections_by_hash_duplicates() {
     ];
     assert_eq!(
         store
-            .list_frequent_rejected_factors_in_range(range.id, 3)
+            .list_rejected_avoid_candidates_in_arena(range.id, 3)
             .unwrap(),
         expected
     );
     assert_eq!(
         store
-            .list_frequent_rejected_factors_in_range(range.id, 1)
+            .list_rejected_avoid_candidates_in_arena(range.id, 1)
             .unwrap(),
         expected[..1]
     );
     assert!(
         store
-            .list_frequent_rejected_factors_in_range(range.id, 0)
+            .list_rejected_avoid_candidates_in_arena(range.id, 0)
             .unwrap()
             .is_empty()
     );
@@ -2277,7 +2277,7 @@ fn mining_attempt(
 }
 
 #[test]
-fn rejected_factors_rotate_across_dataset_families() {
+fn rejected_avoid_candidates_order_by_dup_count_and_id_desc() {
     let fixture = Fixture::new();
     let store = &fixture.store;
     let range = test_range(store, "default_range");
@@ -2297,12 +2297,12 @@ fn rejected_factors_rotate_across_dataset_families() {
         mining_attempt(store, run, i, &factors[index], MiningOutcome::HashDup, "{}");
     }
     let ids = store
-        .list_frequent_rejected_factors_in_range(range.id, 7)
+        .list_rejected_avoid_candidates_in_arena(range.id, 7)
         .unwrap()
         .into_iter()
         .map(|e| e.factor_id)
         .collect::<Vec<_>>();
-    assert_eq!(ids, [6, 2, 4, 3, 1, 0, 5].map(|i| factors[i].id));
+    assert_eq!(ids, [6, 5, 7, 2, 4, 3, 1].map(|i| factors[i].id));
 }
 
 #[test]
@@ -2312,7 +2312,7 @@ fn crowded_factors_count_only_correlated_conflicts_with_accepted_factors() {
     let range = test_range(store, "default_range");
     assert!(
         store
-            .list_crowded_accepted_factors_in_range(range.id, 1)
+            .list_crowded_accepted_factors_in_arena(range.id, 1)
             .unwrap()
             .is_empty()
     );
@@ -2342,19 +2342,19 @@ fn crowded_factors_count_only_correlated_conflicts_with_accepted_factors() {
     });
     assert_eq!(
         store
-            .list_crowded_accepted_factors_in_range(range.id, 10)
+            .list_crowded_accepted_factors_in_arena(range.id, 10)
             .unwrap(),
         expected
     );
     assert_eq!(
         store
-            .list_crowded_accepted_factors_in_range(range.id, 1)
+            .list_crowded_accepted_factors_in_arena(range.id, 1)
             .unwrap(),
         expected[..1]
     );
     assert!(
         store
-            .list_crowded_accepted_factors_in_range(range.id, 0)
+            .list_crowded_accepted_factors_in_arena(range.id, 0)
             .unwrap()
             .is_empty()
     );
@@ -2396,18 +2396,7 @@ fn v8_backfills_non_unique_canonical_history_and_repairs_raw_migrations() {
             dir,
         };
         let store = &fixture.store;
-        let history = store
-            .lookup_canonical_history_in_range(1, &[&ca.canonical_hash])
-            .unwrap();
         assert_eq!(factor_version(&db), CURRENT_DB_VERSION);
-        assert_eq!(history[&ca.canonical_hash].len(), 1);
-        assert_eq!(
-            history[&ca.canonical_hash]
-                .iter()
-                .map(|e| e.factor_id)
-                .collect::<Vec<_>>(),
-            [None]
-        );
         assert_eq!(store.get_factor("3").unwrap().canonical_hash, None);
         assert_eq!(
             store.get_factor("4").unwrap().canonical_hash.as_deref(),
@@ -2420,12 +2409,10 @@ fn v8_backfills_non_unique_canonical_history_and_repairs_raw_migrations() {
         );
         assert_eq!(attempts[1].canonical_hash.as_deref(), Some("fallback"));
         assert_eq!(attempts[2].canonical_hash, None);
+        // Decoupled check_candidates ignores legacy mining_attempts rows.
         assert_eq!(
-            store
-                .list_frequent_rejected_factors_in_range(1, 10)
-                .unwrap()
-                .len(),
-            1
+            store.check_candidates(1, &[&ca], false).unwrap(),
+            vec![None]
         );
     }
 }
@@ -2644,7 +2631,7 @@ fn populated_v7_preserves_assets_and_anchors_dominant_universe() {
     assert_eq!(study.segments[0].start_date, "2019-01-01");
     assert!(study.segments[0].end_date.is_none());
     assert_eq!(study.phases.len(), 3);
-    assert_eq!(f.store.get_mining_run(5).unwrap().mining_range_id, 1);
+    assert_eq!(f.store.get_mining_run(5).unwrap().mining_arena_id, 1);
     assert_eq!(f.store.list_mining_messages(5).unwrap()[0].content, "msg");
     assert_eq!(
         f.store.list_mining_attempts(5).unwrap()[0].factor_id,
@@ -2816,7 +2803,7 @@ fn study_invariants_and_lifecycle() {
         Err(FactorStoreError::InvalidStatusTransition(_))
     ));
     mining_run(s);
-    assert!(s.get_mining_range("default_range").unwrap().is_locked);
+    assert!(s.get_mining_arena("default_range").unwrap().is_locked);
     assert!(s.get_study_detail("research").unwrap().is_draft);
     s.test_create_factor_in_study(a.id, expr_input("[steps]\noutput='open'"))
         .unwrap();
@@ -3024,13 +3011,28 @@ fn suppressed_history_is_local_even_when_another_range_persisted_the_formula() {
     let a = test_range(s, "range_a").id;
     let b = test_range(s, "range_b").id;
     let factor = mining_factor_in_range(s, a, "close", FactorStatus::Accepted);
+    let checked = qsuite_factor::compile_expr(
+        qsuite_core::MarketDomain::CnA,
+        factor.expr_toml.as_deref().unwrap(),
+    )
+    .unwrap();
     let hash = factor.canonical_hash.as_deref().unwrap();
-    assert!(
-        s.lookup_canonical_history_in_range(b, &[hash])
-            .unwrap()
-            .is_empty()
+    assert_eq!(
+        s.check_candidates(b, &[&checked], false).unwrap(),
+        vec![None]
     );
-    let run = s.create_mining_run_in_range(b, run_input()).unwrap();
+    let run = s.create_mining_run_in_arena(b, run_input()).unwrap();
+    let cand_id = s
+        .save_rejected_candidate(SaveArenaRejectionCmd {
+            arena_id: b,
+            checked: &checked,
+            origin: ArenaRejectionOrigin::Llm,
+            source_model: Some("m1"),
+            hypothesis: None,
+            reason: ArenaRejectReason::QualityFailed,
+            summary_json: "{}",
+        })
+        .unwrap();
     for (candidate_index, outcome) in [MiningOutcome::QualityFailed, MiningOutcome::HashDup]
         .into_iter()
         .enumerate()
@@ -3050,19 +3052,26 @@ fn suppressed_history_is_local_even_when_another_range_persisted_the_formula() {
         })
         .unwrap();
     }
-    let history = s.lookup_canonical_history_in_range(b, &[hash]).unwrap();
-    assert_eq!(history[hash].len(), 1);
-    assert_eq!(history[hash][0].factor_id, None);
     assert_eq!(
-        s.lookup_canonical_history_in_range(a, &[hash]).unwrap()[hash][0].factor_id,
-        Some(factor.id)
+        s.check_candidates(b, &[&checked], false).unwrap(),
+        vec![Some(ArenaCandidateMatch::Rejected {
+            candidate_id: cand_id,
+            reason: ArenaRejectReason::QualityFailed,
+        })]
     );
     assert_eq!(
-        s.list_frequent_rejected_factors_in_range(b, 5).unwrap()[0].dup_count,
+        s.check_candidates(a, &[&checked], false).unwrap(),
+        vec![Some(ArenaCandidateMatch::InArena {
+            factor_id: factor.id,
+            status: MiningArenaFactorStatus::Accepted,
+        })]
+    );
+    assert_eq!(
+        s.list_rejected_avoid_candidates_in_arena(b, 5).unwrap()[0].dup_count,
         1
     );
     assert!(
-        s.list_frequent_rejected_factors_in_range(a, 5)
+        s.list_rejected_avoid_candidates_in_arena(a, 5)
             .unwrap()
             .is_empty()
     );
@@ -3077,25 +3086,25 @@ fn shared_formula_has_independent_reviews_fingerprints_and_mining_memory() {
     let factor = mining_factor_in_range(s, a, "close", FactorStatus::Accepted);
     let target = factor.id.to_string();
     assert!(
-        s.lookup_factor_hashes_in_range(b, &[&factor.expr_hash])
+        s.lookup_factor_hashes_in_arena(b, &[&factor.expr_hash])
             .unwrap()
             .is_empty()
     );
     s.write_tx(|tx| {
-        let (_, eval_id) = FactorStore::save_factor_eval_in_range_in(
+        let (_, eval_id) = FactorStore::save_factor_eval_in_arena_in(
             tx,
             b,
             &target,
             &report(&factor, "000300.SH"),
         )?;
-        FactorStore::upsert_mining_range_factor_in(
+        FactorStore::upsert_mining_arena_factor_in(
             tx,
             b,
             factor.id,
             eval_id,
-            MiningRangeFactorStatus::Rejected,
+            MiningArenaFactorStatus::Rejected,
             None,
-            MiningRangeFactorOrigin::Llm,
+            MiningArenaFactorOrigin::Llm,
         )
     })
     .unwrap();
@@ -3103,8 +3112,8 @@ fn shared_formula_has_independent_reviews_fingerprints_and_mining_memory() {
     s.upsert_fingerprint(factor.id, &fp).unwrap();
     let conflict = format!(r#"{{"detail":{{"conflict_id":{}}}}}"#, factor.id);
     for (rid, count) in [(a, 1), (b, 2)] {
-        let run = s.create_mining_run_in_range(rid, run_input()).unwrap();
-        assert_eq!(run.mining_range_id, rid);
+        let run = s.create_mining_run_in_arena(rid, run_input()).unwrap();
+        assert_eq!(run.mining_arena_id, rid);
         for i in 0..count {
             mining_attempt(
                 s,
@@ -3122,37 +3131,37 @@ fn shared_formula_has_independent_reviews_fingerprints_and_mining_memory() {
         (b, FactorStatus::Rejected, 0),
     ] {
         assert_eq!(
-            s.lookup_factor_hashes_in_range(rid, &[&factor.expr_hash])
+            s.lookup_factor_hashes_in_arena(rid, &[&factor.expr_hash])
                 .unwrap()[&factor.expr_hash]
                 .1,
             state
         );
-        assert_eq!(s.list_accepted_expressions_in_range(rid).unwrap().len(), n);
+        assert_eq!(s.list_accepted_expressions_in_arena(rid).unwrap().len(), n);
     }
     assert_eq!(
-        s.list_recent_mining_attempts_in_range(a, 5).unwrap().len(),
+        s.list_recent_mining_attempts_in_arena(a, 5).unwrap().len(),
         2
     );
     assert_eq!(
-        s.list_recent_mining_attempts_in_range(b, 5).unwrap().len(),
+        s.list_recent_mining_attempts_in_arena(b, 5).unwrap().len(),
         4
     );
     assert_eq!(
-        s.list_crowded_accepted_factors_in_range(a, 5).unwrap()[0].blocked_count,
+        s.list_crowded_accepted_factors_in_arena(a, 5).unwrap()[0].blocked_count,
         1
     );
     assert!(
-        s.list_crowded_accepted_factors_in_range(b, 5)
+        s.list_crowded_accepted_factors_in_arena(b, 5)
             .unwrap()
             .is_empty()
     );
     assert!(
-        s.list_frequent_rejected_factors_in_range(a, 5)
+        s.list_rejected_avoid_candidates_in_arena(a, 5)
             .unwrap()
             .is_empty()
     );
     assert_eq!(
-        s.list_frequent_rejected_factors_in_range(b, 5).unwrap()[0].dup_count,
+        s.list_rejected_avoid_candidates_in_arena(b, 5).unwrap()[0].dup_count,
         2
     );
 }
@@ -4093,7 +4102,7 @@ fn gru_mining_archives_atomically_in_shared_pool() {
     eval.expr_hash = "gru-hash".into();
     let run = store
         .create_gru_mining_run(CreateGruMiningRunInput {
-            mining_range_id: Some(range.id),
+            mining_arena_id: Some(range.id),
             study_id: None,
             segment_seq: None,
             trials_total: 1,
@@ -4123,7 +4132,7 @@ fn gru_mining_archives_atomically_in_shared_pool() {
                     description: None,
                     status: FactorStatus::Accepted,
                     source: FactorSource::Gru,
-                    mining_range_id: run.mining_range_id,
+                    mining_arena_id: run.mining_arena_id,
                     study_id: None,
                     segment_seq: None,
                     model_blob_sha256: &sha,
@@ -4162,7 +4171,7 @@ fn gru_mining_archives_atomically_in_shared_pool() {
         Some("2025-12-31")
     );
     assert_eq!(detail.evals.len(), 1);
-    assert_eq!(detail.range_memberships.len(), 1);
+    assert_eq!(detail.arena_memberships.len(), 1);
     assert_eq!(detail.gru_spec.unwrap().model_blob_sha256, sha);
     assert_eq!(store.list_gru_mining_attempts(run.id).unwrap(), [attempt]);
     let done = update(GruMiningRunStatus::Completed);
@@ -6212,7 +6221,7 @@ fn v22_to_v23_upgrades_cna_and_crypto_studies_dual_track_gru_and_factor_eval_tas
     assert_fk(&db);
     let r1: (String, String, f64, String, String, String) = db
         .query_row(
-            "SELECT market,bar_interval,fee_bps,start_date,end_date,status FROM mining_ranges WHERE id=1",
+            "SELECT market,bar_interval,fee_bps,start_date,end_date,status FROM mining_arenas WHERE id=1",
             [],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
         )
@@ -6230,7 +6239,7 @@ fn v22_to_v23_upgrades_cna_and_crypto_studies_dual_track_gru_and_factor_eval_tas
     );
     let r2: (String, String, f64, String, String, String) = db
         .query_row(
-            "SELECT market,bar_interval,fee_bps,start_date,end_date,status FROM mining_ranges WHERE id=2",
+            "SELECT market,bar_interval,fee_bps,start_date,end_date,status FROM mining_arenas WHERE id=2",
             [],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
         )
@@ -6248,7 +6257,7 @@ fn v22_to_v23_upgrades_cna_and_crypto_studies_dual_track_gru_and_factor_eval_tas
     );
     let g100: (Option<i64>, Option<i64>, Option<i32>) = db
         .query_row(
-            "SELECT mining_range_id,study_id,segment_seq FROM gru_mining_runs WHERE task_id=100",
+            "SELECT mining_arena_id,study_id,segment_seq FROM gru_mining_runs WHERE task_id=100",
             [],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
@@ -6263,7 +6272,7 @@ fn v22_to_v23_upgrades_cna_and_crypto_studies_dual_track_gru_and_factor_eval_tas
     );
     let g101: (Option<i64>, Option<i64>, Option<i32>) = db
         .query_row(
-            "SELECT mining_range_id,study_id,segment_seq FROM gru_mining_runs WHERE task_id=101",
+            "SELECT mining_arena_id,study_id,segment_seq FROM gru_mining_runs WHERE task_id=101",
             [],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
@@ -6273,13 +6282,13 @@ fn v22_to_v23_upgrades_cna_and_crypto_studies_dual_track_gru_and_factor_eval_tas
     assert!(!has_old);
     let fe_study: (Option<i64>, Option<i64>, Option<i32>) = db
         .query_row(
-            "SELECT mining_range_id,study_id,segment_seq FROM factor_eval_tasks WHERE task_id=102",
+            "SELECT mining_arena_id,study_id,segment_seq FROM factor_eval_tasks WHERE task_id=102",
             [],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .unwrap();
     assert_eq!(fe_study, (None, Some(1), Some(1)));
-    assert!(db.execute("INSERT INTO factor_eval_tasks(task_id,mining_range_id,study_id,segment_seq,target_kind,request_json,created_at,updated_at) VALUES(102,1,1,1,'expr','{}','t','t')", []).is_err());
+    assert!(db.execute("INSERT INTO factor_eval_tasks(task_id,mining_arena_id,study_id,segment_seq,target_kind,request_json,created_at,updated_at) VALUES(102,1,1,1,'expr','{}','t','t')", []).is_err());
     let d1: Option<String> = db
         .query_row(
             "SELECT discovery_end_date FROM factors WHERE id=1",
@@ -6327,7 +6336,7 @@ fn mining_range_lifecycle_watermark_firewall_and_model_prune_rule() {
     let f = Fixture::empty();
     let s = &f.store;
     assert!(
-        s.create_mining_range(CreateMiningRangeInput {
+        s.create_mining_arena(CreateMiningArenaInput {
             market: "cn_a",
             bar_interval: "1d",
             fee_bps: 0.0,
@@ -6344,7 +6353,7 @@ fn mining_range_lifecycle_watermark_firewall_and_model_prune_rule() {
         .is_err()
     );
     let early = s
-        .create_mining_range(CreateMiningRangeInput {
+        .create_mining_arena(CreateMiningArenaInput {
             market: "cn_a",
             bar_interval: "1d",
             fee_bps: 0.0,
@@ -6360,7 +6369,7 @@ fn mining_range_lifecycle_watermark_firewall_and_model_prune_rule() {
         })
         .unwrap();
     let late = s
-        .create_mining_range(CreateMiningRangeInput {
+        .create_mining_arena(CreateMiningArenaInput {
             market: "cn_a",
             bar_interval: "1d",
             fee_bps: 0.0,
@@ -6376,15 +6385,15 @@ fn mining_range_lifecycle_watermark_firewall_and_model_prune_rule() {
         })
         .unwrap();
     let updated = s
-        .update_mining_range(
+        .update_mining_arena(
             "late_range",
-            UpdateMiningRangeInput {
+            UpdateMiningArenaInput {
                 end_date: Some("2024-06-30"),
                 ..Default::default()
             },
         )
         .unwrap();
-    assert_eq!(updated.range.end_date, "2024-06-30");
+    assert_eq!(updated.arena.end_date, "2024-06-30");
     assert!(!updated.is_locked);
     let llm_f = s
         .test_create_global_factor(
@@ -6429,23 +6438,23 @@ fn mining_range_lifecycle_watermark_firewall_and_model_prune_rule() {
     let ev_late = make_eval(&llm_f, "2018-01-02", "2024-06-30", "ev_late");
     s.write_tx(|tx| {
         let (_, eval_id) =
-            FactorStore::save_factor_eval_in_range_in(tx, late.id, "llm_late", &ev_late)?;
-        FactorStore::upsert_mining_range_factor_in(
+            FactorStore::save_factor_eval_in_arena_in(tx, late.id, "llm_late", &ev_late)?;
+        FactorStore::upsert_mining_arena_factor_in(
             tx,
             late.id,
             llm_f.id,
             eval_id,
-            MiningRangeFactorStatus::Accepted,
+            MiningArenaFactorStatus::Accepted,
             None,
-            MiningRangeFactorOrigin::Llm,
+            MiningArenaFactorOrigin::Llm,
         )
     })
     .unwrap();
-    assert!(s.get_mining_range("late_range").unwrap().is_locked);
+    assert!(s.get_mining_arena("late_range").unwrap().is_locked);
     assert!(matches!(
-        s.update_mining_range(
+        s.update_mining_arena(
             "late_range",
-            UpdateMiningRangeInput {
+            UpdateMiningArenaInput {
                 end_date: Some("2025-01-01"),
                 ..Default::default()
             }
@@ -6499,25 +6508,25 @@ fn mining_range_lifecycle_watermark_firewall_and_model_prune_rule() {
     let global_page = s
         .list_global_factors_page(&ListFactorsQuery {
             market: Some("cn_a".into()),
-            range_id: Some(late.id),
+            arena_id: Some(late.id),
             ..Default::default()
         })
         .unwrap();
     assert_eq!(global_page.items.len(), 1);
     assert_eq!(global_page.items[0].factor.id, llm_f.id);
-    assert_eq!(global_page.items[0].range_ids, vec![late.id]);
+    assert_eq!(global_page.items[0].arena_ids, vec![late.id]);
     let archived = s
-        .update_mining_range(
+        .update_mining_arena(
             "late_range",
-            UpdateMiningRangeInput {
-                status: Some(MiningRangeStatus::Archived),
+            UpdateMiningArenaInput {
+                status: Some(MiningArenaStatus::Archived),
                 ..Default::default()
             },
         )
         .unwrap();
-    assert_eq!(archived.range.status, MiningRangeStatus::Archived);
+    assert_eq!(archived.arena.status, MiningArenaStatus::Archived);
     assert!(matches!(
-        s.create_mining_run_in_range(late.id, run_input()),
+        s.create_mining_run_in_arena(late.id, run_input()),
         Err(FactorStoreError::Conflict(_))
     ));
     let ev1 = make_eval(&man_f, "2018-01-02", "2022-12-30", "ev1");
@@ -6590,7 +6599,7 @@ fn v24_migration_accepts_size_neutralize_modes_and_rejects_subindustry() {
     migrate_factor_schema(&mut conn).unwrap();
     let seq_after: i64 = conn
         .query_row(
-            "SELECT seq FROM sqlite_sequence WHERE name='mining_ranges'",
+            "SELECT seq FROM sqlite_sequence WHERE name='mining_arenas'",
             [],
             |r| r.get(0),
         )
@@ -6602,7 +6611,7 @@ fn v24_migration_accepts_size_neutralize_modes_and_rejects_subindustry() {
     let s = &f.store;
     for mode in ["market_size", "sector_size", "industry_size"] {
         let range = s
-            .create_mining_range(CreateMiningRangeInput {
+            .create_mining_arena(CreateMiningArenaInput {
                 market: "cn_a",
                 bar_interval: "1d",
                 fee_bps: 0.0,
@@ -6619,7 +6628,7 @@ fn v24_migration_accepts_size_neutralize_modes_and_rejects_subindustry() {
             .unwrap();
         assert_eq!(range.neutralize, mode);
         assert!(matches!(
-            s.create_mining_range(CreateMiningRangeInput {
+            s.create_mining_arena(CreateMiningArenaInput {
                 market: "cn_a",
                 bar_interval: "1d",
                 fee_bps: 0.0,
@@ -6700,7 +6709,7 @@ fn v26_migration_and_gp_mining_store_roundtrip() {
         [],
     )
     .unwrap();
-    let range_id: i64 = conn.last_insert_rowid();
+    let arena_id: i64 = conn.last_insert_rowid();
     conn.execute(
         "INSERT INTO factors(market,name,expr_hash,expr_toml,source,kind,discovery_end_date,created_at,updated_at)
          VALUES('cn_a','legacy_f','h_legacy','[steps]\noutput=\"close\"','manual','expr','2022-12-30','t','t')",
@@ -6726,7 +6735,7 @@ fn v26_migration_and_gp_mining_store_roundtrip() {
     conn.execute(
         "INSERT INTO mining_range_factors(range_id,factor_id,eval_id,status,origin,added_at,updated_at)
          VALUES(?1,?2,?3,'accepted','manual','t','t')",
-        rusqlite::params![range_id, legacy_fid, legacy_eid],
+        rusqlite::params![arena_id, legacy_fid, legacy_eid],
     )
     .unwrap();
     let factor_seq_before: i64 = conn
@@ -6748,7 +6757,7 @@ fn v26_migration_and_gp_mining_store_roundtrip() {
     assert_eq!(factor_seq_after, factor_seq_before);
     let legacy_count: i64 = conn
         .query_row(
-            "SELECT COUNT(*) FROM mining_range_factors WHERE factor_id=?1",
+            "SELECT COUNT(*) FROM mining_arena_factors WHERE factor_id=?1",
             [legacy_fid],
             |r| r.get(0),
         )
@@ -6774,7 +6783,7 @@ fn v26_migration_and_gp_mining_store_roundtrip() {
     let f = Fixture::empty();
     let s = &f.store;
     let cn_range = s
-        .create_mining_range(CreateMiningRangeInput {
+        .create_mining_arena(CreateMiningArenaInput {
             market: "cn_a",
             bar_interval: "1d",
             fee_bps: 0.0,
@@ -6790,7 +6799,7 @@ fn v26_migration_and_gp_mining_store_roundtrip() {
         })
         .unwrap();
     let crypto_range = s
-        .create_mining_range(CreateMiningRangeInput {
+        .create_mining_arena(CreateMiningArenaInput {
             market: "crypto",
             bar_interval: "1h",
             fee_bps: 5.0,
@@ -6808,7 +6817,7 @@ fn v26_migration_and_gp_mining_store_roundtrip() {
     let cfg = GpMineConfig::default();
     assert!(matches!(
         s.create_gp_mining_run(CreateGpMiningRunInput {
-            mining_range_id: crypto_range.id,
+            mining_arena_id: crypto_range.id,
             name: "bad_crypto",
             config: &cfg,
             submitted_by: Some("alice"),
@@ -6817,13 +6826,13 @@ fn v26_migration_and_gp_mining_store_roundtrip() {
     ));
     let run = s
         .create_gp_mining_run(CreateGpMiningRunInput {
-            mining_range_id: cn_range.id,
+            mining_arena_id: cn_range.id,
             name: "gp_alpha_1",
             config: &cfg,
             submitted_by: Some("alice"),
         })
         .unwrap();
-    assert_eq!(run.mining_range_id, cn_range.id);
+    assert_eq!(run.mining_arena_id, cn_range.id);
     assert_eq!(run.generations_completed, 0);
     assert_eq!(run.total_accepted, 0);
 
@@ -6831,7 +6840,7 @@ fn v26_migration_and_gp_mining_store_roundtrip() {
     let ro = rusqlite::Connection::open(f.dir.join("factors.db")).unwrap();
     let gen_before: i64 = ro
         .query_row(
-            "SELECT accepted_expr_generation FROM mining_ranges WHERE id=?1",
+            "SELECT accepted_expr_generation FROM mining_arenas WHERE id=?1",
             [cn_range.id],
             |r| r.get(0),
         )
@@ -6889,26 +6898,26 @@ fn v26_migration_and_gp_mining_store_roundtrip() {
     ev.config.end_date = "2022-12-30".parse().unwrap();
     ev.config.data_latest_date = "2022-12-30".parse().unwrap();
     s.write_tx(|tx| {
-        let (_, eval_id) = FactorStore::save_factor_eval_in_range_in(
+        let (_, eval_id) = FactorStore::save_factor_eval_in_arena_in(
             tx,
             cn_range.id,
             gp_factor.name.as_deref().unwrap(),
             &ev,
         )?;
-        FactorStore::upsert_mining_range_factor_in(
+        FactorStore::upsert_mining_arena_factor_in(
             tx,
             cn_range.id,
             gp_factor.id,
             eval_id,
-            MiningRangeFactorStatus::Accepted,
+            MiningArenaFactorStatus::Accepted,
             None,
-            MiningRangeFactorOrigin::Gp,
+            MiningArenaFactorOrigin::Gp,
         )
     })
     .unwrap();
     let gen_after: i64 = ro
         .query_row(
-            "SELECT accepted_expr_generation FROM mining_ranges WHERE id=?1",
+            "SELECT accepted_expr_generation FROM mining_arenas WHERE id=?1",
             [cn_range.id],
             |r| r.get(0),
         )
@@ -6939,16 +6948,11 @@ fn v26_migration_and_gp_mining_store_roundtrip() {
         )
         .unwrap();
     assert_eq!(listed.len(), 1);
-    let model_stats = s
-        .list_mining_range_model_stats(&cn_range.id.to_string())
-        .unwrap();
-    assert!(model_stats.iter().any(|m| m.currency == "CORE_H"));
-
     // Archiving range auto-cancels active GP run and rejects new GP runs.
-    s.update_mining_range(
+    s.update_mining_arena(
         "cn_gp",
-        UpdateMiningRangeInput {
-            status: Some(MiningRangeStatus::Archived),
+        UpdateMiningArenaInput {
+            status: Some(MiningArenaStatus::Archived),
             ..Default::default()
         },
     )
@@ -6962,7 +6966,7 @@ fn v26_migration_and_gp_mining_store_roundtrip() {
     );
     assert!(matches!(
         s.create_gp_mining_run(CreateGpMiningRunInput {
-            mining_range_id: cn_range.id,
+            mining_arena_id: cn_range.id,
             name: "too_late",
             config: &cfg,
             submitted_by: Some("alice"),
@@ -7048,9 +7052,9 @@ fn migration_v25_linear_combine_preserves_data_and_triggers() {
                 'trg_study_factors_accepted_expr_insert',
                 'trg_study_factors_accepted_expr_update',
                 'trg_study_factors_accepted_expr_delete',
-                'trg_mining_range_factors_accepted_expr_insert',
-                'trg_mining_range_factors_accepted_expr_update',
-                'trg_mining_range_factors_accepted_expr_delete',
+                'trg_mining_arena_factors_accepted_expr_insert',
+                'trg_mining_arena_factors_accepted_expr_update',
+                'trg_mining_arena_factors_accepted_expr_delete',
                 'trg_factors_accepted_expr_update'
             )",
             [],
@@ -7303,10 +7307,10 @@ fn v25_to_v26_upgrade_preserves_jobs_accepted_attempt_fitness_view() {
          VALUES('jobs', 19, 'global_mining_range_jobs', 'test', '2026-12-21T00:00:00Z');
          DROP VIEW IF EXISTS accepted_attempt_fitness;
          CREATE VIEW accepted_attempt_fitness AS
-         SELECT a.run_id, a.round_no, r.mining_range_id, e.fitness
+         SELECT a.run_id, a.round_no, r.mining_arena_id, e.fitness
          FROM mining_attempts a
          JOIN mining_runs r ON r.id = a.run_id
-         JOIN mining_range_factors rf ON rf.range_id = r.mining_range_id AND rf.factor_id = a.factor_id
+         JOIN mining_range_factors rf ON rf.range_id = r.mining_arena_id AND rf.factor_id = a.factor_id
          JOIN factor_evals e ON e.id = rf.eval_id
          WHERE a.outcome = 'accepted';",
     )
@@ -7817,7 +7821,7 @@ fn shard_checkpoint_persists_fences_epoch_preserves_progress_and_tracks_gc_blobs
     // GRU run checkpoint lifecycle + terminal GC release.
     let gru_run = store
         .create_gru_mining_run(CreateGruMiningRunInput {
-            mining_range_id: None,
+            mining_arena_id: None,
             study_id: Some(study.id),
             segment_seq: Some(1),
             trials_total: 1,
@@ -9474,16 +9478,16 @@ impl FactorStore {
                     _ => MinedFactorSource::Llm,
                 };
                 let arena_id = self
-                    .list_mining_ranges(&ListMiningRangesQuery {
+                    .list_mining_arenas(&ListMiningArenasQuery {
                         market: Some(market.as_str().to_owned()),
                         ..Default::default()
                     })?
                     .items
                     .into_iter()
                     .next()
-                    .map(|r| r.range.id)
+                    .map(|r| r.arena.id)
                     .unwrap_or_else(|| {
-                        self.create_mining_range(CreateMiningRangeInput {
+                        self.create_mining_arena(CreateMiningArenaInput {
                             market: market.as_str(),
                             bar_interval: "1d",
                             fee_bps: 0.0,
@@ -9551,7 +9555,7 @@ impl FactorStore {
         &self,
         market: &str,
         input: CreateFactorInput<'_>,
-        mining_range_id: Option<i64>,
+        mining_arena_id: Option<i64>,
         stamp_watermark: bool,
     ) -> std::result::Result<FactorRecord, FactorStoreError> {
         let market_domain = market
@@ -9564,7 +9568,7 @@ impl FactorStore {
             .iter()
             .map(|p| self.resolve_factor_id(market_domain, p))
             .collect::<std::result::Result<_, FactorStoreError>>()?;
-        let (origin, on_dup) = match (input.source, mining_range_id) {
+        let (origin, on_dup) = match (input.source, mining_arena_id) {
             (FactorSource::Llm, Some(arena_id)) => (
                 FactorCreateOrigin::Mined {
                     source: MinedFactorSource::Llm,
@@ -9583,8 +9587,8 @@ impl FactorStore {
             ),
             (FactorSource::Manual, Some(arena_id)) if stamp_watermark => {
                 let end = self
-                    .get_mining_range(&arena_id.to_string())?
-                    .range
+                    .get_mining_arena(&arena_id.to_string())?
+                    .arena
                     .end_date
                     .parse::<qsuite_core::TradeDate>()
                     .map_err(|e| FactorStoreError::InvalidInput(e.to_string()))?;
@@ -9748,7 +9752,7 @@ output=''close - open''','eh_ok','manual',0,'2026-01-01','2026-01-01'),
 
     // manual range membership removed while factors & factor_evals preserved.
     let rf_ids: Vec<i64> = conn
-        .prepare("SELECT factor_id FROM mining_range_factors ORDER BY factor_id")
+        .prepare("SELECT factor_id FROM mining_arena_factors ORDER BY factor_id")
         .unwrap()
         .query_map([], |r| r.get(0))
         .unwrap()
@@ -9884,7 +9888,7 @@ fn register_watermark_scheme_b_and_parent_propagation() {
     let s = &f.store;
     let m = qsuite_core::MarketDomain::CnA;
     let r_early = s
-        .create_mining_range(CreateMiningRangeInput {
+        .create_mining_arena(CreateMiningArenaInput {
             market: "cn_a",
             bar_interval: "1d",
             fee_bps: 0.0,
@@ -9900,7 +9904,7 @@ fn register_watermark_scheme_b_and_parent_propagation() {
         })
         .unwrap();
     let r_late = s
-        .create_mining_range(CreateMiningRangeInput {
+        .create_mining_arena(CreateMiningArenaInput {
             market: "cn_a",
             bar_interval: "1d",
             fee_bps: 0.0,
@@ -10094,24 +10098,24 @@ output = 'low'",
     ev_early.config.end_date = "2022-12-30".parse().unwrap();
     ev_early.config.data_latest_date = "2022-12-30".parse().unwrap();
     let (_, eval_id) = s
-        .save_factor_eval_in_range(r_early.id, &f_late.id.to_string(), &ev_early)
+        .save_factor_eval_in_arena(r_early.id, &f_late.id.to_string(), &ev_early)
         .unwrap();
     s.write_tx(|tx| {
-        FactorStore::upsert_mining_range_factor_in(
+        FactorStore::upsert_mining_arena_factor_in(
             tx,
             r_early.id,
             f_late.id,
             eval_id,
-            MiningRangeFactorStatus::Rejected,
+            MiningArenaFactorStatus::Rejected,
             None,
-            MiningRangeFactorOrigin::Llm,
+            MiningArenaFactorOrigin::Llm,
         )
     })
     .unwrap();
-    s.update_mining_range_factor_status(
+    s.update_mining_arena_factor_status(
         &r_early.id.to_string(),
         &f_late.id.to_string(),
-        MiningRangeFactorStatus::Accepted,
+        MiningArenaFactorStatus::Accepted,
         None,
     )
     .unwrap();
@@ -10291,4 +10295,252 @@ fn factor_set_filter_spec_ignores_legacy_include_composites_json() {
     assert_eq!(parsed.max_factors, Some(10));
     let out = serde_json::to_value(&parsed).unwrap();
     assert!(out.get("include_composites").is_none());
+}
+
+#[test]
+fn save_rejected_candidate_and_check_candidates_decoupled_from_mining_attempts() {
+    let f = Fixture::new();
+    let s = &f.store;
+    let m = qsuite_core::MarketDomain::CnA;
+    let arena = test_range(s, "rej_arena");
+    let c_a = qsuite_factor::compile_expr(m, "[steps]\noutput = 'close - open'").unwrap();
+    let c_neg = qsuite_factor::compile_expr(m, "[steps]\noutput = 'open - close'").unwrap();
+    let c_orphan = qsuite_factor::compile_expr(m, "[steps]\noutput = 'high - low'").unwrap();
+    let c_fresh = qsuite_factor::compile_expr(m, "[steps]\noutput = 'volume'").unwrap();
+
+    // Seed an orphan mining_attempts row (NO mining_arena_rejections row).
+    let run = s.create_mining_run_in_arena(arena.id, run_input()).unwrap();
+    s.record_mining_attempt(CreateMiningAttemptInput {
+        run_id: run.id,
+        round_no: 1,
+        candidate_index: 0,
+        factor_id: None,
+        expr_hash: Some(&c_orphan.expr_hash),
+        canonical_hash: Some(&c_orphan.canonical_hash),
+        hypothesis: None,
+        raw_expr_toml: &c_orphan.expr_toml,
+        repair_count: 0,
+        outcome: MiningOutcome::QualityFailed,
+        diagnostic_json: "{}",
+    })
+    .unwrap();
+
+    let cid = s
+        .save_rejected_candidate(SaveArenaRejectionCmd {
+            arena_id: arena.id,
+            checked: &c_a,
+            origin: ArenaRejectionOrigin::Llm,
+            source_model: Some("m1"),
+            hypothesis: Some("intraday spread"),
+            reason: ArenaRejectReason::QualityFailed,
+            summary_json: r#"{"ir":0.1}"#,
+        })
+        .unwrap();
+    // Idempotent save returns same candidate id.
+    let cid2 = s
+        .save_rejected_candidate(SaveArenaRejectionCmd {
+            arena_id: arena.id,
+            checked: &c_a,
+            origin: ArenaRejectionOrigin::Gp,
+            source_model: Some("stgp"),
+            hypothesis: None,
+            reason: ArenaRejectReason::TooCorrelated,
+            summary_json: "{}",
+        })
+        .unwrap();
+    assert_eq!(cid, cid2);
+
+    // Directed check: matches c_a, does NOT match c_neg or orphan mining_attempts row!
+    let directed = s
+        .check_candidates(arena.id, &[&c_a, &c_neg, &c_orphan, &c_fresh], false)
+        .unwrap();
+    assert_eq!(
+        directed,
+        vec![
+            Some(ArenaCandidateMatch::Rejected {
+                candidate_id: cid,
+                reason: ArenaRejectReason::QualityFailed,
+            }),
+            None,
+            None,
+            None,
+        ]
+    );
+    // Undirected check: matches c_neg too.
+    let undirected = s
+        .check_candidates(arena.id, &[&c_a, &c_neg, &c_orphan], true)
+        .unwrap();
+    assert_eq!(
+        undirected,
+        vec![
+            Some(ArenaCandidateMatch::Rejected {
+                candidate_id: cid,
+                reason: ArenaRejectReason::QualityFailed,
+            }),
+            Some(ArenaCandidateMatch::Rejected {
+                candidate_id: cid,
+                reason: ArenaRejectReason::QualityFailed,
+            }),
+            None,
+        ]
+    );
+    // Bounded pagination & filter.
+    let page = s
+        .list_arena_rejections(
+            &arena.id.to_string(),
+            &ArenaRejectionQuery {
+                origin: Some(ArenaRejectionOrigin::Llm),
+                reason: Some(ArenaRejectReason::QualityFailed),
+                limit: 10,
+                offset: 0,
+            },
+        )
+        .unwrap();
+    assert_eq!(page.total, 1);
+    assert_eq!(page.items[0].candidate_id, cid);
+    assert_eq!(
+        s.list_arena_rejections(
+            &arena.id.to_string(),
+            &ArenaRejectionQuery {
+                origin: Some(ArenaRejectionOrigin::Gp),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .total,
+        0
+    );
+}
+
+#[test]
+fn save_mined_factor_atomic_and_rejects_manual_origin() {
+    let f = Fixture::new();
+    let s = &f.store;
+    let m = qsuite_core::MarketDomain::CnA;
+    let arena = test_range(s, "save_arena");
+    let other_arena = test_range(s, "other_arena");
+    let checked = qsuite_factor::compile_expr(m, "[steps]\noutput = 'close / open'").unwrap();
+
+    // Seed an unpromoted candidate first to verify promoted_factor_id backfill.
+    let cid = s
+        .save_rejected_candidate(SaveArenaRejectionCmd {
+            arena_id: other_arena.id,
+            checked: &checked,
+            origin: ArenaRejectionOrigin::Llm,
+            source_model: Some("m1"),
+            hypothesis: None,
+            reason: ArenaRejectReason::QualityFailed,
+            summary_json: "{}",
+        })
+        .unwrap();
+
+    let mut ev = report(
+        &FactorRecord {
+            id: 0,
+            kind: FactorKind::Expr,
+            name: None,
+            description: None,
+            expr_toml: Some(checked.expr_toml.clone()),
+            expr_hash: checked.expr_hash.clone(),
+            canonical_hash: Some(checked.canonical_hash.clone()),
+            oriented_canonical_hash: Some(checked.oriented_canonical_hash.clone()),
+            discovery_end_date: None,
+            status: FactorStatus::Draft,
+            status_note: None,
+            source: FactorSource::Llm,
+            source_model: None,
+            parent_ids: vec![],
+            created_at: String::new(),
+            updated_at: String::new(),
+        },
+        "000300.SH",
+    );
+    ev.config.start_date = "2020-01-02".parse().unwrap();
+    ev.config.end_date = arena.end_date.parse().unwrap();
+    ev.config.data_latest_date = arena.end_date.parse().unwrap();
+
+    // Reject Manual origin.
+    assert!(
+        s.save_mined_factor(SaveMinedFactorCmd {
+            arena_id: arena.id,
+            factor: CreateFactorCmd {
+                market: m,
+                name: None,
+                description: None,
+                definition: FactorDefinition::Expr {
+                    checked: &checked,
+                    parents: &[],
+                },
+                origin: FactorCreateOrigin::Manual { watermark: None },
+                on_duplicate: DuplicatePolicy::ReuseOriented,
+            },
+            eval: EvalReportPayload::CrossSectional(&ev),
+            fingerprint: None,
+            status: MiningArenaFactorStatus::Accepted,
+            status_note: None,
+        })
+        .is_err()
+    );
+    // Reject mismatched arena_id.
+    assert!(
+        s.save_mined_factor(SaveMinedFactorCmd {
+            arena_id: arena.id,
+            factor: CreateFactorCmd {
+                market: m,
+                name: None,
+                description: None,
+                definition: FactorDefinition::Expr {
+                    checked: &checked,
+                    parents: &[],
+                },
+                origin: FactorCreateOrigin::Mined {
+                    source: MinedFactorSource::Llm,
+                    source_model: Some("m1"),
+                    arena_id: other_arena.id,
+                },
+                on_duplicate: DuplicatePolicy::ReuseOriented,
+            },
+            eval: EvalReportPayload::CrossSectional(&ev),
+            fingerprint: None,
+            status: MiningArenaFactorStatus::Accepted,
+            status_note: None,
+        })
+        .is_err()
+    );
+
+    let saved = s
+        .save_mined_factor(SaveMinedFactorCmd {
+            arena_id: arena.id,
+            factor: CreateFactorCmd {
+                market: m,
+                name: None,
+                description: Some("mined"),
+                definition: FactorDefinition::Expr {
+                    checked: &checked,
+                    parents: &[],
+                },
+                origin: FactorCreateOrigin::Mined {
+                    source: MinedFactorSource::Llm,
+                    source_model: Some("m1"),
+                    arena_id: arena.id,
+                },
+                on_duplicate: DuplicatePolicy::ReuseOriented,
+            },
+            eval: EvalReportPayload::CrossSectional(&ev),
+            fingerprint: None,
+            status: MiningArenaFactorStatus::Accepted,
+            status_note: None,
+        })
+        .unwrap();
+    assert!(!saved.reused_existing);
+    assert_eq!(saved.factor.status, FactorStatus::Accepted);
+    let promoted: Option<i64> = Connection::open(s.path())
+        .unwrap()
+        .query_row(
+            "SELECT promoted_factor_id FROM expr_candidates WHERE id=?1",
+            [cid],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(promoted, Some(saved.factor.id));
 }

@@ -223,8 +223,8 @@ pub(crate) fn create_factor_in(
                     checked.market.as_str()
                 )));
             }
-            let arena = mining_ranges::load_mining_range(tx, *arena_id)?;
-            mining_ranges::require_active_range(&arena)?;
+            let arena = mining_arenas::load_mining_arena(tx, *arena_id)?;
+            mining_arenas::require_active_arena(&arena)?;
             if arena.market != market_str {
                 return Err(InvalidInput(format!(
                     "mining arena market ({}) does not match factor market ({market_str})",
@@ -257,8 +257,8 @@ pub(crate) fn create_factor_in(
                 arena_id,
             },
         ) => {
-            let arena = mining_ranges::load_mining_range(tx, *arena_id)?;
-            mining_ranges::require_active_range(&arena)?;
+            let arena = mining_arenas::load_mining_arena(tx, *arena_id)?;
+            mining_arenas::require_active_arena(&arena)?;
             if arena.market != market_str {
                 return Err(InvalidInput(format!(
                     "mining arena market ({}) does not match factor market ({market_str})",

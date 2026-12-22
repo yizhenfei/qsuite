@@ -40,7 +40,7 @@ pub use store::{
     CostPolicy, EventPayload, JOBS_MIGRATIONS, Job, JobRunRef, JobSortField, JobSortOrder,
     JobStatus, JobStatusFilter, LlmModelInput, LlmModelRecord, LlmProviderInput, LlmProviderRecord,
     MaintenanceEvent, PricingSource, PricingSourceInput, RoundMetrics, RunConversationRecord,
-    Store, SubmitMiningJobRequest, WindowSnapshot, apply_jobs_v19,
+    Store, SubmitMiningJobRequest, WindowSnapshot, apply_jobs_v19, apply_jobs_v20,
 };
 
 #[derive(Debug, thiserror::Error)]

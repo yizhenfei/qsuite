@@ -4,7 +4,7 @@ use qsuite_storage::blobs::validate_sha256;
 use qsuite_storage::tasks::{TaskKind, TaskPriority, TaskStatus, TaskStore};
 
 const GRU_RUN_SELECT: &str = "SELECT
-    r.task_id, r.mining_range_id, r.study_id, r.segment_seq, r.config_hash, r.config_toml,
+    r.task_id, r.mining_arena_id, r.study_id, r.segment_seq, r.config_hash, r.config_toml,
     r.trials_total, r.total_accepted,
     CASE t.status
         WHEN 'pausing' THEN 'running'
@@ -22,7 +22,7 @@ const GRU_RUN_SELECT: &str = "SELECT
 
 const ACCEPTED_IDS_STUDY: &str =
     "SELECT factor_id FROM study_factors WHERE study_id=? AND status='accepted' ORDER BY factor_id";
-const ACCEPTED_IDS_RANGE: &str = "SELECT factor_id FROM mining_range_factors WHERE range_id=? AND status='accepted' ORDER BY factor_id";
+const ACCEPTED_IDS_RANGE: &str = "SELECT factor_id FROM mining_arena_factors WHERE arena_id=? AND status='accepted' ORDER BY factor_id";
 
 fn combine_study(tx: &Connection, id: i64, seq: Option<i32>) -> Result<StudyRecord> {
     let study = load_study(tx, Some(id))?;
@@ -35,9 +35,9 @@ fn combine_study(tx: &Connection, id: i64, seq: Option<i32>) -> Result<StudyReco
     Ok(study)
 }
 
-fn active_range(tx: &Connection, id: i64) -> Result<MiningRangeRecord> {
-    let range = mining_ranges::load_mining_range(tx, id)?;
-    mining_ranges::require_active_range(&range)?;
+fn active_arena(tx: &Connection, id: i64) -> Result<MiningArenaRecord> {
+    let range = mining_arenas::load_mining_arena(tx, id)?;
+    mining_arenas::require_active_arena(&range)?;
     Ok(range)
 }
 
@@ -55,23 +55,23 @@ impl FactorStore {
         })
     }
 
-    pub fn accepted_factor_ids_in_range(&self, range_id: i64) -> Result<Vec<i64>> {
+    pub fn accepted_factor_ids_in_arena(&self, arena_id: i64) -> Result<Vec<i64>> {
         let Some(conn) = self.open_ro_if_exists()? else {
             return Ok(Vec::new());
         };
         let mut stmt = conn.prepare(ACCEPTED_IDS_RANGE)?;
         Ok(stmt
-            .query_map([range_id], |row| row.get(0))?
+            .query_map([arena_id], |row| row.get(0))?
             .collect::<rusqlite::Result<_>>()?)
     }
 
-    pub fn accepted_factor_ids_match_in_range(
+    pub fn accepted_factor_ids_match_in_arena(
         tx: &Transaction<'_>,
-        range_id: i64,
+        arena_id: i64,
         expected: &[i64],
     ) -> Result<bool> {
         let mut stmt = tx.prepare(ACCEPTED_IDS_RANGE)?;
-        let mut rows = stmt.query([range_id])?;
+        let mut rows = stmt.query([arena_id])?;
         for &id in expected {
             if rows.next()?.map(|row| row.get::<_, i64>(0)).transpose()? != Some(id) {
                 return Ok(false);
@@ -117,8 +117,8 @@ impl FactorStore {
             .map_err(|e| InvalidInput(e.to_string()))?;
         let report = input.report;
         let c = &report.config;
-        match (input.mining_range_id, input.study_id) {
-            (Some(range_id), None) => {
+        match (input.mining_arena_id, input.study_id) {
+            (Some(arena_id), None) => {
                 if input.segment_seq.is_some() {
                     return Err(InvalidInput(
                         "range GRU factor cannot specify segment_seq".into(),
@@ -129,7 +129,7 @@ impl FactorStore {
                         "global range GRU factor cannot specify factor_set_id".into(),
                     ));
                 }
-                let range = active_range(tx, range_id)?;
+                let range = active_arena(tx, arena_id)?;
                 if c.start_date.to_string() < range.start_date
                     || c.end_date.to_string() > range.end_date
                 {
@@ -157,9 +157,9 @@ impl FactorStore {
                     .query_row(
                         "SELECT rf.factor_id
                            FROM factors f
-                           JOIN mining_range_factors rf ON rf.factor_id = f.id AND rf.range_id = ?1
+                           JOIN mining_arena_factors rf ON rf.factor_id = f.id AND rf.arena_id = ?1
                           WHERE f.market = ?2 AND f.expr_hash = ?3",
-                        params![range_id, range.market, report.expr_hash],
+                        params![arena_id, range.market, report.expr_hash],
                         |r| r.get(0),
                     )
                     .optional()?;
@@ -195,7 +195,7 @@ impl FactorStore {
                         origin: FactorCreateOrigin::Mined {
                             source: MinedFactorSource::Gru,
                             source_model: None,
-                            arena_id: range_id,
+                            arena_id,
                         },
                         on_duplicate: DuplicatePolicy::ReuseOriented,
                     },
@@ -205,21 +205,21 @@ impl FactorStore {
                     | CreateFactorOutcome::ReusedExisting { factor, .. } => factor.id,
                 };
                 let eval_id =
-                    eval::archive_range_eval(tx, &range, &global_record(tx, id)?, report)?;
-                let rf_status = MiningRangeFactorStatus::Accepted;
-                mining_ranges::upsert_mining_range_factor_in(
+                    eval::archive_arena_eval(tx, &range, &global_record(tx, id)?, report)?;
+                let rf_status = MiningArenaFactorStatus::Accepted;
+                mining_arenas::upsert_mining_arena_factor_in(
                     tx,
-                    range_id,
+                    arena_id,
                     id,
                     eval_id,
                     rf_status,
                     None,
-                    MiningRangeFactorOrigin::Gru,
+                    MiningArenaFactorOrigin::Gru,
                 )?;
                 if let (Some(fp), Some(sha)) = (input.fingerprint, prepared_fp_sha256) {
                     Self::write_prepared_fingerprints_in(tx, &[(id, fp, sha)])?;
                 }
-                Ok((range_record(tx, range_id, id)?, eval_id))
+                Ok((arena_record(tx, arena_id, id)?, eval_id))
             }
             (None, Some(study_id)) => {
                 let study = combine_study(tx, study_id, input.segment_seq)?;
@@ -324,7 +324,7 @@ impl FactorStore {
                 Ok((record(tx, sid, id)?, eval_id))
             }
             _ => Err(InvalidInput(
-                "GRU factor must specify either mining_range_id or study_id (mutually exclusive)"
+                "GRU factor must specify either mining_arena_id or study_id (mutually exclusive)"
                     .into(),
             )),
         }
@@ -349,7 +349,7 @@ impl FactorStore {
         input: CreateGruMiningRunInput<'_>,
         submitted_by: Option<&str>,
     ) -> Result<GruMiningRunRecord> {
-        let (range_id, study_id, seq, default_title) = match (input.mining_range_id, input.study_id)
+        let (arena_id, study_id, seq, default_title) = match (input.mining_arena_id, input.study_id)
         {
             (Some(rid), None) => {
                 if input.segment_seq.is_some() {
@@ -357,7 +357,7 @@ impl FactorStore {
                         "range GRU run cannot specify segment_seq".into(),
                     ));
                 }
-                active_range(tx, rid)?;
+                active_arena(tx, rid)?;
                 let t = match input.trials_total {
                     1 => "GRU 定向训练".into(),
                     n => format!("GRU 因子挖掘 ({n} 次试验)"),
@@ -374,7 +374,7 @@ impl FactorStore {
             }
             _ => {
                 return Err(InvalidInput(
-                    "GRU run must specify either mining_range_id or study_id (mutually exclusive)"
+                    "GRU run must specify either mining_arena_id or study_id (mutually exclusive)"
                         .into(),
                 ));
             }
@@ -404,11 +404,11 @@ impl FactorStore {
             params![task_id, input.trials_total as i64],
         )?;
         tx.execute(
-            "INSERT INTO gru_mining_runs(task_id, mining_range_id, study_id, segment_seq, config_hash, config_toml, trials_total, total_accepted)
+            "INSERT INTO gru_mining_runs(task_id, mining_arena_id, study_id, segment_seq, config_hash, config_toml, trials_total, total_accepted)
              VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, 0)",
             params![
                 task_id,
-                range_id,
+                arena_id,
                 study_id,
                 seq,
                 input.config_hash,
@@ -427,51 +427,51 @@ impl FactorStore {
         )?)
     }
 
-    pub fn gru_run_in_range(tx: &Connection, range_id: i64, id: i64) -> Result<GruMiningRunRecord> {
+    pub fn gru_run_in_arena(tx: &Connection, arena_id: i64, id: i64) -> Result<GruMiningRunRecord> {
         tx.query_row(
-            &format!("{GRU_RUN_SELECT} WHERE r.task_id=?1 AND r.mining_range_id=?2"),
-            [id, range_id],
+            &format!("{GRU_RUN_SELECT} WHERE r.task_id=?1 AND r.mining_arena_id=?2"),
+            [id, arena_id],
             GruMiningRunRecord::read,
         )
         .optional()?
         .ok_or_else(|| FactorStoreError::NotFound(format!("GRU run #{id}")))
     }
 
-    pub fn gru_run_detail_in_range(
+    pub fn gru_run_detail_in_arena(
         &self,
-        range_target: &str,
+        arena_target: &str,
         id: i64,
     ) -> Result<(GruMiningRunRecord, Vec<GruMiningAttemptRecord>)> {
         let mut db = self.initialized_reader()?;
         let tx = db.transaction()?;
-        let range = Self::resolve_mining_range_in(&tx, range_target)?;
-        let run = Self::gru_run_in_range(&tx, range.id, id)?;
+        let range = Self::resolve_mining_arena_in(&tx, arena_target)?;
+        let run = Self::gru_run_in_arena(&tx, range.id, id)?;
         let attempts = Self::gru_attempts_in(&tx, id)?;
         Ok((run, attempts))
     }
 
-    pub fn list_gru_mining_runs_in_range(
+    pub fn list_gru_mining_runs_in_arena(
         &self,
-        range_id: Option<i64>,
+        arena_id: Option<i64>,
     ) -> Result<Vec<GruMiningRunRecord>> {
-        self.list_gru_mining_runs_in_range_filtered(range_id, None)
+        self.list_gru_mining_runs_in_arena_filtered(arena_id, None)
     }
 
-    pub fn list_gru_mining_runs_in_range_filtered(
+    pub fn list_gru_mining_runs_in_arena_filtered(
         &self,
-        range_id: Option<i64>,
+        arena_id: Option<i64>,
         market: Option<&str>,
     ) -> Result<Vec<GruMiningRunRecord>> {
         let conn = self.initialized_reader()?;
         Ok(conn
             .prepare(&format!(
                 "{GRU_RUN_SELECT}
-                 JOIN mining_ranges mr ON mr.id = r.mining_range_id
-                 WHERE (?1 IS NULL OR r.mining_range_id = ?1)
+                 JOIN mining_arenas mr ON mr.id = r.mining_arena_id
+                 WHERE (?1 IS NULL OR r.mining_arena_id = ?1)
                    AND (?2 IS NULL OR mr.market = ?2)
                  ORDER BY r.task_id DESC"
             ))?
-            .query_map(params![range_id, market], GruMiningRunRecord::read)?
+            .query_map(params![arena_id, market], GruMiningRunRecord::read)?
             .collect::<rusqlite::Result<_>>()?)
     }
 
@@ -585,6 +585,56 @@ impl FactorStore {
         self.write_tx(|tx| Self::record_gru_mining_attempt_in(tx, input))
     }
 
+    pub fn complete_gru_run_if_done_in(
+        tx: &Transaction<'_>,
+        run_id: i64,
+        target_accepted: Option<usize>,
+        last_outcome: GruMiningOutcome,
+        last_error: Option<&str>,
+    ) -> Result<bool> {
+        let done: bool = match target_accepted {
+            Some(target) => tx.query_row(
+                "SELECT t.progress_done = r.trials_total OR r.total_accepted >= ?1
+                 FROM gru_mining_runs r
+                 INNER JOIN tasks t ON t.task_id = r.task_id
+                 WHERE r.task_id = ?2",
+                params![target as i64, run_id],
+                |r| r.get(0),
+            )?,
+            None => tx.query_row(
+                "SELECT t.progress_done = r.trials_total
+                 FROM gru_mining_runs r
+                 INNER JOIN tasks t ON t.task_id = r.task_id
+                 WHERE r.task_id = ?1",
+                [run_id],
+                |r| r.get(0),
+            )?,
+        };
+        if !done {
+            return Ok(false);
+        }
+        let failed = target_accepted.is_none()
+            && last_outcome == GruMiningOutcome::TrainFailed
+            && !tx
+                .prepare_cached(
+                    "SELECT 1 FROM gru_mining_attempts WHERE run_id = ?1 AND outcome != 'train_failed'",
+                )?
+                .exists([run_id])?;
+        Self::update_gru_mining_run_in(
+            tx,
+            UpdateGruMiningRunInput {
+                run_id,
+                status: if failed {
+                    GruMiningRunStatus::Failed
+                } else {
+                    GruMiningRunStatus::Completed
+                },
+                error_message: last_error.filter(|_| failed).map(str::to_owned),
+            },
+        )?;
+        Ok(true)
+    }
+
     pub fn record_gru_mining_attempt_in(
         tx: &Transaction<'_>,
         input: CreateGruMiningAttemptInput<'_>,
@@ -593,9 +643,9 @@ impl FactorStore {
         const CHECK_ACCEPTED: &str =
             "SELECT 1 FROM factors f JOIN gru_mining_runs r ON r.task_id=? WHERE f.id=? AND
              f.expr_hash=? AND f.kind='gru' AND (
-                 (r.mining_range_id IS NOT NULL AND EXISTS(
-                     SELECT 1 FROM mining_range_factors
-                     WHERE range_id=r.mining_range_id AND factor_id=f.id AND status='accepted'
+                 (r.mining_arena_id IS NOT NULL AND EXISTS(
+                     SELECT 1 FROM mining_arena_factors
+                     WHERE arena_id=r.mining_arena_id AND factor_id=f.id AND status='accepted'
                  ))
                  OR (r.study_id IS NOT NULL AND EXISTS(
                      SELECT 1 FROM study_factors
@@ -640,7 +690,7 @@ impl FactorStore {
             tx.execute(
                 "INSERT INTO task_checkpoints(task_id, schema_version, commit_seq, cursor_json, updated_at)
                  SELECT task_id, 1, 1,
-                        json_object('mining_range_id', mining_range_id, 'segment', segment_seq, 'config_hash', config_hash, 'trials_total', trials_total),
+                        json_object('mining_arena_id', mining_arena_id, 'segment', segment_seq, 'config_hash', config_hash, 'trials_total', trials_total),
                         ?2
                  FROM gru_mining_runs WHERE task_id = ?1
                  ON CONFLICT(task_id) DO UPDATE SET

@@ -7,7 +7,7 @@ use qsuite_core::{
 };
 use qsuite_eval::{ExecPriceMode, TimeSeriesEvalConfig, TimeSeriesPositionMode};
 use qsuite_factor_store::{
-    BackfillTarget, CreateMiningRangeInput, CreateStudyInput, PhaseKind, StudyPhaseBinding,
+    BackfillTarget, CreateMiningArenaInput, CreateStudyInput, PhaseKind, StudyPhaseBinding,
     StudySegmentInput,
 };
 use qsuite_jobs::{
@@ -556,7 +556,7 @@ fn crypto_mining_range_locks_all_cta_overrides_and_uses_inclusive_end() {
     let (_dir, manager) = setup_manager();
     let store = manager.factor_store();
     let range = store
-        .create_mining_range(CreateMiningRangeInput {
+        .create_mining_arena(CreateMiningArenaInput {
             market: "crypto",
             bar_interval: "1h",
             fee_bps: 5.0,
@@ -691,7 +691,7 @@ fn crypto_mining_range_locks_all_cta_overrides_and_uses_inclusive_end() {
             .unwrap_err();
         assert!(
             matches!(err, JobsError::Conflict(_)),
-            "expected Conflict for mining-range override {label}, got {err:?}"
+            "expected Conflict for mining-arena override {label}, got {err:?}"
         );
     }
 }
@@ -707,7 +707,7 @@ fn cross_market_override_mutual_exclusion() {
     let cn_f = create_factor_in_study(&manager, cn_study.id, "af", CN_A_EXPR_TOML);
 
     let crypto_range = store
-        .create_mining_range(CreateMiningRangeInput {
+        .create_mining_arena(CreateMiningArenaInput {
             market: "crypto",
             bar_interval: "1h",
             fee_bps: 5.0,
@@ -723,7 +723,7 @@ fn cross_market_override_mutual_exclusion() {
         })
         .unwrap();
     let cn_range = store
-        .create_mining_range(CreateMiningRangeInput {
+        .create_mining_arena(CreateMiningArenaInput {
             market: "cn_a",
             bar_interval: "1d",
             fee_bps: 0.0,

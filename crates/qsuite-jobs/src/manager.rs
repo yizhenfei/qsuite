@@ -7,8 +7,8 @@ use crate::{
 use chrono::{DateTime, FixedOffset, Utc};
 use qsuite_core::{TradeDate, TradingCalendar};
 use qsuite_factor_store::{
-    FactorStore, FactorStoreError, MiningRangeDetail, MiningRangeRecord, MiningRangeStatus,
-    PhaseKind, StudyRecord, StudyStatus, UpdateMiningRangeInput, UpdateStudyInput,
+    FactorStore, FactorStoreError, MiningArenaDetail, MiningArenaRecord, MiningArenaStatus,
+    PhaseKind, StudyRecord, StudyStatus, UpdateMiningArenaInput, UpdateStudyInput,
 };
 use qsuite_llm_client::{
     CodexCliClient, CodexLoginProbe, LlmConfig, LlmProvider, OpenAiCompatClient,
@@ -877,7 +877,7 @@ impl JobManager {
         let (job_counts, running_tasks, pausing_tasks, cancelling_tasks, queued_tasks) = {
             let conn = self.db_pool().read();
             let tx = conn.unchecked_transaction()?;
-            let job_counts = Store::job_counts_in_range_in(&tx, None)?;
+            let job_counts = Store::job_counts_in_arena_in(&tx, None)?;
             let mut running = 0u64;
             let mut pausing = 0u64;
             let mut cancelling = 0u64;
@@ -947,20 +947,20 @@ impl JobManager {
         })
     }
 
-    fn active_mining_range(&self, id: i64) -> Result<MiningRangeRecord> {
+    fn active_mining_arena(&self, id: i64) -> Result<MiningArenaRecord> {
         if id <= 0 {
             return Err(JobsError::Invalid(
-                "mining_range_id must be positive".into(),
+                "mining_arena_id must be positive".into(),
             ));
         }
-        match self.factor_store().get_mining_range(&id.to_string()) {
-            Ok(detail) if detail.range.status != MiningRangeStatus::Active => {
+        match self.factor_store().get_mining_arena(&id.to_string()) {
+            Ok(detail) if detail.arena.status != MiningArenaStatus::Active => {
                 Err(JobsError::Conflict(format!(
                     "mining range {:?} is archived and read-only",
-                    detail.range.name
+                    detail.arena.name
                 )))
             }
-            Ok(detail) => Ok(detail.range),
+            Ok(detail) => Ok(detail.arena),
             Err(FactorStoreError::NotFound(_)) => Err(JobsError::NotFound("mining range")),
             Err(error) => Err(JobsError::Invalid(error.to_string())),
         }
@@ -1052,8 +1052,8 @@ impl JobManager {
             );
         }
         defaults.fill_missing(&mut config)?;
-        let range = self.active_mining_range(req.mining_range_id)?;
-        req.mining_range_id = range.id;
+        let range = self.active_mining_arena(req.mining_arena_id)?;
+        req.mining_arena_id = range.id;
         {
             let eval = config
                 .entry("eval")
@@ -1099,9 +1099,9 @@ impl JobManager {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn list_jobs_in_range(
+    pub fn list_jobs_in_arena(
         &self,
-        mining_range_id: Option<i64>,
+        mining_arena_id: Option<i64>,
         market: Option<&str>,
         status: Option<crate::JobStatusFilter>,
         sort: crate::JobSortField,
@@ -1109,8 +1109,8 @@ impl JobManager {
         limit: u32,
         offset: u64,
     ) -> Result<Vec<Job>> {
-        self.store().list_jobs_in_range(
-            mining_range_id,
+        self.store().list_jobs_in_arena(
+            mining_arena_id,
             market,
             status,
             sort,
@@ -1120,25 +1120,33 @@ impl JobManager {
         )
     }
 
-    pub fn job_counts_in_range(
+    pub fn job_counts_in_arena(
         &self,
-        mining_range_id: Option<i64>,
+        mining_arena_id: Option<i64>,
     ) -> Result<BTreeMap<JobStatus, u64>> {
-        self.store().job_counts_in_range(mining_range_id)
+        self.store().job_counts_in_arena(mining_arena_id)
     }
 
-    pub fn update_mining_range(
+    pub fn list_mining_arena_model_stats(
         &self,
         target: &str,
-        input: UpdateMiningRangeInput<'_>,
-    ) -> std::result::Result<MiningRangeDetail, FactorStoreError> {
+    ) -> Result<Vec<crate::store::MiningArenaModelStatsItem>> {
+        let arena = self.factor_store().get_mining_arena(target)?.arena;
+        self.store().list_mining_arena_model_stats(arena.id)
+    }
+
+    pub fn update_mining_arena(
+        &self,
+        target: &str,
+        input: UpdateMiningArenaInput<'_>,
+    ) -> std::result::Result<MiningArenaDetail, FactorStoreError> {
         let (id, cancelled) = self
             .db_pool()
-            .write_tx(|tx| FactorStore::update_mining_range_in(tx, target, input))?;
+            .write_tx(|tx| FactorStore::update_mining_arena_in(tx, target, input))?;
         for tid in cancelled {
             self.signal(tid, ControlSignal::Cancel);
         }
-        self.factor_store().get_mining_range(&id.to_string())
+        self.factor_store().get_mining_arena(&id.to_string())
     }
 
     /// Returns `(state_version, unconfirmed_llm_requests, allowed_reconcile_actions)`
@@ -1152,7 +1160,7 @@ impl JobManager {
         let tx = conn.unchecked_transaction()?;
         let row: Option<(String, String, i64, Option<i64>)> = tx
             .query_row(
-                "SELECT t.kind, t.status, t.state_version, j.mining_range_id
+                "SELECT t.kind, t.status, t.state_version, j.mining_arena_id
                  FROM tasks t
                  LEFT JOIN jobs j ON j.task_id = t.task_id
                  WHERE t.task_id = ?1",
@@ -1160,7 +1168,7 @@ impl JobManager {
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
             .optional()?;
-        let Some((kind, status, state_version, mining_range_id)) = row else {
+        let Some((kind, status, state_version, mining_arena_id)) = row else {
             return Err(JobsError::NotFound("job"));
         };
         if kind != "mining" {
@@ -1173,10 +1181,10 @@ impl JobManager {
             |r| r.get(0),
         )?;
         let actions = if unconfirmed > 0 && matches!(status.as_str(), "failed" | "paused") {
-            let can_resume = match mining_range_id {
+            let can_resume = match mining_arena_id {
                 Some(rid) => {
-                    let range = FactorStore::resolve_mining_range_in(&tx, &rid.to_string())?;
-                    range.status == qsuite_factor_store::MiningRangeStatus::Active
+                    let range = FactorStore::resolve_mining_arena_in(&tx, &rid.to_string())?;
+                    range.status == qsuite_factor_store::MiningArenaStatus::Active
                 }
                 None => false,
             };
@@ -1342,8 +1350,8 @@ impl JobManager {
         Ok(updated)
     }
 
-    pub fn cancel_range_jobs(&self, mining_range_id: i64) -> Result<Vec<Job>> {
-        let jobs = self.store().cancel_range_jobs(mining_range_id)?;
+    pub fn cancel_arena_jobs(&self, mining_arena_id: i64) -> Result<Vec<Job>> {
+        let jobs = self.store().cancel_arena_jobs(mining_arena_id)?;
         for job in &jobs {
             self.signal(job.id, ControlSignal::Cancel);
         }
@@ -1599,7 +1607,7 @@ async fn wait_retry(id: i64, rx: &mut broadcast::Receiver<i64>) {
 
 impl JobManager {
     fn wave_command(&self, job: &Job) -> Result<WaveCommand> {
-        self.active_mining_range(job.mining_range_id)?;
+        self.active_mining_arena(job.mining_arena_id)?;
         let config = parse_mining_config(&job.config_toml)?;
         let llm = config["llm"].as_table().expect("validated llm table");
         let model = self.store().get_model(job.model_id)?;

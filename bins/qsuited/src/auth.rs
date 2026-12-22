@@ -362,15 +362,15 @@ pub(crate) fn authorize(
                 | ["tasks"]
                 | ["tasks", _]
                 | ["tasks", _, "events"]
-                | ["mining-ranges"]
-                | ["mining-ranges", _]
+                | ["mining-arenas"]
+                | ["mining-arenas", _]
                 | [
-                    "mining-ranges",
+                    "mining-arenas",
                     _,
-                    "factors" | "model-stats" | "gru-runs" | "gp-runs"
+                    "factors" | "rejections" | "model-stats" | "gru-runs" | "gp-runs"
                 ]
                 | [
-                    "mining-ranges",
+                    "mining-arenas",
                     _,
                     "factor-evals" | "gru-runs" | "gp-runs",
                     _
@@ -416,11 +416,11 @@ pub(crate) fn authorize(
             | ["factors" | "studies" | "strategies"]
             | ["curation", "run"]
             | ["tasks", _, "cancel"]
-            | ["mining-ranges", _, "factor-evals"]
-            | ["mining-ranges", _, "factor-evals", _, "cancel"]
-            | ["mining-ranges", _, "gp-runs"]
+            | ["mining-arenas", _, "factor-evals"]
+            | ["mining-arenas", _, "factor-evals", _, "cancel"]
+            | ["mining-arenas", _, "gp-runs"]
             | [
-                "mining-ranges",
+                "mining-arenas",
                 _,
                 "gp-runs",
                 _,
@@ -872,8 +872,9 @@ mod tests {
             "/api/mining/universes",
             "/api/mining/benchmarks",
             "/api/strategies",
-            "/api/mining-ranges/1/gp-runs",
-            "/api/mining-ranges/1/gp-runs/42",
+            "/api/mining-arenas/1/rejections",
+            "/api/mining-arenas/1/gp-runs",
+            "/api/mining-arenas/1/gp-runs/42",
             "/api/gp-runs",
             "/api/tasks",
             "/api/tasks/1",
@@ -910,12 +911,12 @@ mod tests {
             (Method::POST, "/studies/t/factor-sets/f/retry"),
             (Method::POST, "/studies/t/gru-combines"),
             (Method::POST, "/studies/t/gru-combines/r/cancel"),
-            (Method::POST, "/mining-ranges/1/factor-evals"),
-            (Method::POST, "/mining-ranges/1/factor-evals/fe_1/cancel"),
-            (Method::POST, "/mining-ranges/1/gp-runs"),
-            (Method::POST, "/mining-ranges/1/gp-runs/42/pause"),
-            (Method::POST, "/mining-ranges/1/gp-runs/42/resume"),
-            (Method::POST, "/mining-ranges/1/gp-runs/42/cancel"),
+            (Method::POST, "/mining-arenas/1/factor-evals"),
+            (Method::POST, "/mining-arenas/1/factor-evals/fe_1/cancel"),
+            (Method::POST, "/mining-arenas/1/gp-runs"),
+            (Method::POST, "/mining-arenas/1/gp-runs/42/pause"),
+            (Method::POST, "/mining-arenas/1/gp-runs/42/resume"),
+            (Method::POST, "/mining-arenas/1/gp-runs/42/cancel"),
             (Method::POST, "/studies/t/combine-runs"),
             (Method::POST, "/studies/t/combine-runs/r/cancel"),
             (Method::POST, "/strategies"),

@@ -10,7 +10,7 @@ import StudyWorkspaceView from './components/StudyWorkspaceView';
 import { TaskCenter, Alerts } from './components/TaskCenter';
 import { Cluster, Autoscaler } from './components/Compute';
 import FactorLibraryView from './components/FactorLibraryView';
-import MiningRangeDetailView from './components/MiningRangeDetailView';
+import MiningArenaDetailView from './components/MiningArenaDetailView';
 import MaintenanceView from './components/MaintenanceView';
 import PricingView from './components/PricingView';
 import SiteSettingsView from './components/SiteSettingsView';
@@ -23,7 +23,7 @@ import { NavigationContext } from './components/AppLink';
 const factorLibraryTabLabels = {
   research: '因子研究',
   mining: '挖掘任务',
-  ranges: '挖掘靶场',
+  arenas: '挖掘靶场',
   curation: '因子治理',
 } as const;
 
@@ -33,7 +33,7 @@ const views: Record<View, string> = {
   studies: '研究课题',
   study: '研究课题',
   'factor-library': '因子库',
-  'mining-range': '挖掘靶场',
+  'mining-arena': '挖掘靶场',
   tasks: '全局任务中心', workers: '算力集群', autoscaler: '自动扩缩容', alerts: '后台告警',
   maintenance: '维护事件',
   pricing: '模型配置',
@@ -76,12 +76,12 @@ export default function App() {
     if (studyId) setLoaded({ id: studyId, name, market: m });
   }, [studyId]);
   const [loadedRange, setLoadedRange] = useState<{ id: number; name: string; market?: MarketDomain }>();
-  const rangeId = route.view === 'mining-range' ? route.rangeId : undefined;
-  const rangeName = loadedRange && loadedRange.id === rangeId ? loadedRange.name : `#${rangeId}`;
-  const rangeMarket = loadedRange && loadedRange.id === rangeId ? loadedRange.market : market;
+  const arenaId = route.view === 'mining-arena' ? route.arenaId : undefined;
+  const arenaName = loadedRange && loadedRange.id === arenaId ? loadedRange.name : `#${arenaId}`;
+  const rangeMarket = loadedRange && loadedRange.id === arenaId ? loadedRange.market : market;
   const onRangeLoaded = useCallback((name: string, m?: MarketDomain) => {
-    if (rangeId) setLoadedRange({ id: rangeId, name, market: m });
-  }, [rangeId]);
+    if (arenaId) setLoadedRange({ id: arenaId, name, market: m });
+  }, [arenaId]);
   const changeMarket = useCallback((next: MarketDomain) => {
     setMarket(next);
     try { window.localStorage.setItem('qsuite.market', next); } catch { /* ignore */ }
@@ -241,7 +241,7 @@ export default function App() {
           <span className="brand-divider" aria-hidden="true" />
           <span className="brand-name">QSUITE</span>
         </div>
-        {view !== 'study' && view !== 'strategy' && view !== 'mining-range' && (
+        {view !== 'study' && view !== 'strategy' && view !== 'mining-arena' && (
           <div className="mode-switch market-switch" role="group" aria-label="市场域切换">
             {(['cn_a', 'crypto'] as const).map((m) => (
               <button type="button" key={m} className={market === m ? 'active' : ''}
@@ -301,14 +301,14 @@ export default function App() {
             <button type="button" className="breadcrumb-link" onClick={() => { if (studyMarket) changeMarket(studyMarket); navigate({ view: 'studies', status: 'active' }); }}>研究课题</button>
             <span className="muted" aria-hidden="true">/</span>
             <span className="truncate" title={studyName}>{studyName}</span>
-          </> : route.view === 'mining-range' ? <>
+          </> : route.view === 'mining-arena' ? <>
             <span className="muted">{marketLabels[rangeMarket ?? 'cn_a']}</span>
             <span className="muted" aria-hidden="true">/</span>
             <button className="breadcrumb-link" onClick={() => { if (rangeMarket) changeMarket(rangeMarket); navigate({ view: 'factor-library', tab: 'research' }); }}>因子库</button>
             <span className="muted" aria-hidden="true">/</span>
-            <button className="breadcrumb-link" onClick={() => { if (rangeMarket) changeMarket(rangeMarket); navigate({ view: 'factor-library', tab: 'ranges' }); }}>挖掘靶场</button>
+            <button className="breadcrumb-link" onClick={() => { if (rangeMarket) changeMarket(rangeMarket); navigate({ view: 'factor-library', tab: 'arenas' }); }}>挖掘靶场</button>
             <span className="muted" aria-hidden="true">/</span>
-            <span className="truncate" title={rangeName}>{rangeName}</span>
+            <span className="truncate" title={arenaName}>{arenaName}</span>
           </> : route.view === 'factor-library' ? <>
             <span className="muted">研究</span>
             <span className="muted" aria-hidden="true">/</span>
@@ -348,14 +348,14 @@ export default function App() {
           notify={notify} refreshStatus={refreshStatus} />}
         {route.view === 'factor-library' && <FactorLibraryView route={route} market={market}
           onRouteChange={(next, options) => navigate(next, options)}
-          onOpenRange={(id) => navigate({ view: 'mining-range', rangeId: id, subview: 'overview' })}
+          onOpenRange={(id) => navigate({ view: 'mining-arena', arenaId: id, subview: 'overview' })}
           status={status.data} pending={pendingPricing}
           openMaintenance={() => navigate({ view: 'maintenance', tab: 'pending' })}
           notify={notify} refreshStatus={refreshStatus} />}
-        {route.view === 'mining-range' && <MiningRangeDetailView key={route.rangeId} route={route}
+        {route.view === 'mining-arena' && <MiningArenaDetailView key={route.arenaId} route={route}
           onLoaded={onRangeLoaded}
           onSubviewChange={(subview, options) => navigate({ ...route, subview }, options)}
-          onOpenMiningJobs={(miningKind) => navigate({ view: 'factor-library', tab: 'mining', rangeId: route.rangeId, miningKind, jobTab: 'running' })}
+          onOpenMiningJobs={(miningKind) => navigate({ view: 'factor-library', tab: 'mining', arenaId: route.arenaId, miningKind, jobTab: 'running' })}
           status={status.data} pending={pendingPricing}
           openMaintenance={() => navigate({ view: 'maintenance', tab: 'pending' })}
           notify={notify} refreshStatus={refreshStatus} />}

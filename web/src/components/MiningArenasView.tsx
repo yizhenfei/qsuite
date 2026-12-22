@@ -1,17 +1,17 @@
 import { useCallback, useEffect, useState } from 'react';
 import { api } from '../api/client';
-import type { MarketDomain, MiningRangeStatus } from '../api/types';
-import { miningRangeStatusLabels } from './ConsoleUI';
+import type { MarketDomain, MiningArenaStatus } from '../api/types';
+import { miningArenaStatusLabels } from './ConsoleUI';
 import { barIntervalLabel, cryptoInstrumentLabel } from './crypto';
 import { execPriceLabel, neutralizeLabel } from './studyLabels';
-import MiningRangeModal from './MiningRangeModal';
+import MiningArenaModal from './MiningArenaModal';
 import { Empty, ErrorText, Pagination, dateLabel, useQuery } from './ui';
 import type { Notify } from './ui';
 
 const pageSize = 50;
-const statusFilters: (MiningRangeStatus | 'all')[] = ['active', 'archived', 'all'];
+const statusFilters: (MiningArenaStatus | 'all')[] = ['active', 'archived', 'all'];
 
-export default function MiningRangesView({
+export default function MiningArenasView({
   market,
   onOpenRange,
   notify,
@@ -20,7 +20,7 @@ export default function MiningRangesView({
   onOpenRange: (id: number) => void;
   notify: Notify;
 }) {
-  const [status, setStatus] = useState<MiningRangeStatus | 'all'>('active');
+  const [status, setStatus] = useState<MiningArenaStatus | 'all'>('active');
   const [universe, setUniverse] = useState('');
   const [search, setSearch] = useState('');
   const [queryText, setQueryText] = useState('');
@@ -43,7 +43,7 @@ export default function MiningRangesView({
   }, [market]);
 
   const read = useCallback(
-    (signal: AbortSignal) => api.miningRanges({
+    (signal: AbortSignal) => api.miningArenas({
       market,
       status: status === 'all' ? undefined : status,
       universe: universe || undefined,
@@ -73,7 +73,7 @@ export default function MiningRangesView({
                 aria-pressed={status === key}
                 onClick={() => { setStatus(key); setOffset(0); }}
               >
-                {key === 'all' ? '全部' : miningRangeStatusLabels[key]}
+                {key === 'all' ? '全部' : miningArenaStatusLabels[key]}
                 <span className="mono muted">{count ?? '—'}</span>
               </button>
             );
@@ -123,7 +123,7 @@ export default function MiningRangesView({
           </thead>
           <tbody>
             {items.map((item) => {
-              const r = item.range;
+              const r = item.arena;
               return (
                 <tr key={r.id} className="clickable-row" onClick={() => onOpenRange(r.id)}>
                   <td className="numeric mono muted">#{r.id}</td>
@@ -146,7 +146,7 @@ export default function MiningRangesView({
                   <td className="mono nowrap">{r.start_date} ~ {r.end_date}</td>
                   {showStatus && (
                     <td className={r.status === 'archived' ? 'muted' : undefined}>
-                      {miningRangeStatusLabels[r.status]}
+                      {miningArenaStatusLabels[r.status]}
                     </td>
                   )}
                   <td className="numeric mono">
@@ -186,7 +186,7 @@ export default function MiningRangesView({
       </div>
 
       {creating && (
-        <MiningRangeModal
+        <MiningArenaModal
           market={market}
           onClose={() => setCreating(false)}
           onSaved={(created) => {

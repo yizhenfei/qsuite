@@ -39,15 +39,15 @@ fn config() -> RunConfig {
 fn queue(f: &Fixture, cfg: &RunConfig) -> i64 {
     let range = f
         .store
-        .list_mining_ranges(&Default::default())
+        .list_mining_arenas(&Default::default())
         .unwrap()
         .items
         .into_iter()
         .next()
-        .map(|i| i.range)
+        .map(|i| i.arena)
         .unwrap_or_else(|| {
             f.store
-                .create_mining_range(qsuite_factor_store::CreateMiningRangeInput {
+                .create_mining_arena(qsuite_factor_store::CreateMiningArenaInput {
                     market: "cn_a",
                     bar_interval: "1d",
                     fee_bps: 0.0,
@@ -65,7 +65,7 @@ fn queue(f: &Fixture, cfg: &RunConfig) -> i64 {
         });
     f.store
         .create_gru_mining_run(CreateGruMiningRunInput {
-            mining_range_id: Some(range.id),
+            mining_arena_id: Some(range.id),
             study_id: None,
             segment_seq: None,
             trials_total: cfg
@@ -197,10 +197,10 @@ fn gru_train_archive_replay_and_cancel() {
         assert_eq!(run.status, GruMiningRunStatus::Completed);
         assert_eq!((run.total_accepted, run.trials_completed), (1, 1));
         let detail = f.store.get_global_factor_detail("gru_test").unwrap();
-        assert_eq!(detail.range_memberships.len(), 1);
+        assert_eq!(detail.arena_memberships.len(), 1);
         assert_eq!(
-            detail.range_memberships[0].status,
-            qsuite_factor_store::MiningRangeFactorStatus::Accepted
+            detail.arena_memberships[0].status,
+            qsuite_factor_store::MiningArenaFactorStatus::Accepted
         );
         let spec = detail.gru_spec.unwrap();
         let bytes = read_blob(&blobs, &spec.model_blob_sha256).unwrap();
@@ -495,7 +495,7 @@ fn gru_gate_two_recomputes_missing_expression_and_lgbm_fingerprints() {
         let run_id = f
             .store
             .create_gru_mining_run(CreateGruMiningRunInput {
-                mining_range_id: None,
+                mining_arena_id: None,
                 study_id: Some(study_id),
                 segment_seq: Some(1),
                 trials_total: cfg

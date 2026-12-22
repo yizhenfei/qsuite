@@ -25,7 +25,7 @@ fn log_limit() -> u64 {
 
 #[derive(Deserialize)]
 struct JobsQuery {
-    mining_range_id: Option<i64>,
+    mining_arena_id: Option<i64>,
     market: Option<String>,
     status: Option<JobStatusFilter>,
     sort: Option<JobSortField>,
@@ -100,9 +100,9 @@ async fn list_jobs(
     Ok(Json(
         blocking(move || -> qsuite_jobs::Result<_> {
             let market = query.market.as_deref().and_then(non_blank);
-            let jobs = if query.mining_range_id.is_some() || market.is_some() {
-                manager.list_jobs_in_range(
-                    query.mining_range_id,
+            let jobs = if query.mining_arena_id.is_some() || market.is_some() {
+                manager.list_jobs_in_arena(
+                    query.mining_arena_id,
                     market,
                     query.status,
                     sort,

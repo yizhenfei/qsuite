@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import type { FormEvent } from 'react';
 import { api } from '../api/client';
-import type { MarketDomain, MiningRangeDetail, MiningRangeRecord } from '../api/types';
+import type { MarketDomain, MiningArenaDetail, MiningArenaRecord } from '../api/types';
 import { marketLabels } from './crypto';
 import { Dialog, ErrorText, errorMessage, useQuery } from './ui';
 import { execPriceLabel, isStockOnlyNeutralize, neutralizeLabel, neutralizeOptions } from './studyLabels';
@@ -10,42 +10,42 @@ const cryptoBarIntervals = ['15m', '1h', '4h', '1d'];
 const cnAIntervals = ['1d'];
 const execPriceOptions = ['open', 'vwap'];
 
-export default function MiningRangeModal({
+export default function MiningArenaModal({
   market,
   existing,
   onClose,
   onSaved,
 }: {
   market: MarketDomain;
-  existing?: MiningRangeDetail;
+  existing?: MiningArenaDetail;
   onClose: () => void;
-  onSaved: (record: MiningRangeRecord) => void;
+  onSaved: (record: MiningArenaRecord) => void;
 }) {
   const isEdit = existing != null;
   const isLocked = existing?.is_locked ?? false;
-  const initialMarket = existing?.range.market ?? market;
+  const initialMarket = existing?.arena.market ?? market;
   const isCrypto = initialMarket === 'crypto';
 
   const universes = useQuery(api.miningUniverses, { enabled: !isCrypto && !isLocked });
   const benchmarks = useQuery(api.miningBenchmarks, { enabled: !isCrypto && !isLocked });
 
-  const [name, setName] = useState(existing?.range.name ?? '');
-  const [description, setDescription] = useState(existing?.range.description ?? '');
+  const [name, setName] = useState(existing?.arena.name ?? '');
+  const [description, setDescription] = useState(existing?.arena.description ?? '');
   const [universe, setUniverse] = useState(
-    existing?.range.universe ?? (isCrypto ? 'BTCUSDT-PERP.BINANCE' : 'all-stock'),
+    existing?.arena.universe ?? (isCrypto ? 'BTCUSDT-PERP.BINANCE' : 'all-stock'),
   );
   const [benchmark, setBenchmark] = useState(
-    existing?.range.benchmark ?? (isCrypto ? 'BTCUSDT-PERP.BINANCE' : '000300.SH'),
+    existing?.arena.benchmark ?? (isCrypto ? 'BTCUSDT-PERP.BINANCE' : '000300.SH'),
   );
   const [barInterval, setBarInterval] = useState(
-    existing?.range.bar_interval ?? (isCrypto ? '1h' : '1d'),
+    existing?.arena.bar_interval ?? (isCrypto ? '1h' : '1d'),
   );
-  const [feeBps, setFeeBps] = useState(String(existing?.range.fee_bps ?? (isCrypto ? 5 : 0)));
-  const [minListDays, setMinListDays] = useState(String(existing?.range.min_list_days ?? (isCrypto ? 0 : 60)));
-  const [neutralize, setNeutralize] = useState(existing?.range.neutralize ?? (isCrypto ? 'none' : 'sector'));
-  const [execPrice, setExecPrice] = useState(existing?.range.exec_price ?? 'open');
-  const [startDate, setStartDate] = useState(existing?.range.start_date ?? (isCrypto ? '2023-01-01' : '2016-01-04'));
-  const [endDate, setEndDate] = useState(existing?.range.end_date ?? (isCrypto ? '2024-12-31' : '2022-12-30'));
+  const [feeBps, setFeeBps] = useState(String(existing?.arena.fee_bps ?? (isCrypto ? 5 : 0)));
+  const [minListDays, setMinListDays] = useState(String(existing?.arena.min_list_days ?? (isCrypto ? 0 : 60)));
+  const [neutralize, setNeutralize] = useState(existing?.arena.neutralize ?? (isCrypto ? 'none' : 'sector'));
+  const [execPrice, setExecPrice] = useState(existing?.arena.exec_price ?? 'open');
+  const [startDate, setStartDate] = useState(existing?.arena.start_date ?? (isCrypto ? '2023-01-01' : '2016-01-04'));
+  const [endDate, setEndDate] = useState(existing?.arena.end_date ?? (isCrypto ? '2024-12-31' : '2022-12-30'));
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string>();
 
@@ -69,7 +69,7 @@ export default function MiningRangeModal({
     setBusy(true);
     try {
       if (isEdit) {
-        const updated = await api.updateMiningRange(existing.range.id, isLocked
+        const updated = await api.updateMiningArena(existing.arena.id, isLocked
           ? { name: trimmedName, description: description.trim() }
           : {
               name: trimmedName,
@@ -84,9 +84,9 @@ export default function MiningRangeModal({
               start_date: startDate,
               end_date: endDate,
             });
-        onSaved(updated.range);
+        onSaved(updated.arena);
       } else {
-        const created = await api.createMiningRange({
+        const created = await api.createMiningArena({
           market: initialMarket,
           bar_interval: barInterval,
           fee_bps: Number(feeBps),
@@ -113,7 +113,7 @@ export default function MiningRangeModal({
   const benchmarkOptions = benchmarks.data ?? [];
 
   return (
-    <Dialog title={isEdit ? `编辑挖掘靶场 #${existing.range.id}` : `新建挖掘靶场（${marketLabels[initialMarket]}）`} wide busy={busy} onClose={onClose}>
+    <Dialog title={isEdit ? `编辑挖掘靶场 #${existing.arena.id}` : `新建挖掘靶场（${marketLabels[initialMarket]}）`} wide busy={busy} onClose={onClose}>
       <form className="dialog-form" onSubmit={submit}>
         <div className="dialog-body form-stack">
           <div className="field-grid two">
@@ -136,13 +136,13 @@ export default function MiningRangeModal({
                 该靶场已产生任务或因子记录，口径与闭合区间锁定只读，保障跨模型对比公平与发现水印一致。
               </div>
               <div className="mono" style={{ display: 'flex', flexWrap: 'wrap', gap: '8px 18px' }}>
-                <span>标的池 {existing.range.universe}</span>
-                <span>基准 {existing.range.benchmark}</span>
-                <span>周期 {existing.range.bar_interval}</span>
-                <span>手续费 {existing.range.fee_bps} bps</span>
-                {!isCrypto && <span>中性化 {neutralizeLabel(existing.range.neutralize)}</span>}
-                <span>成交价 {execPriceLabel(existing.range.exec_price)}</span>
-                <span>窗口 {existing.range.start_date} ~ {existing.range.end_date}</span>
+                <span>标的池 {existing.arena.universe}</span>
+                <span>基准 {existing.arena.benchmark}</span>
+                <span>周期 {existing.arena.bar_interval}</span>
+                <span>手续费 {existing.arena.fee_bps} bps</span>
+                {!isCrypto && <span>中性化 {neutralizeLabel(existing.arena.neutralize)}</span>}
+                <span>成交价 {execPriceLabel(existing.arena.exec_price)}</span>
+                <span>窗口 {existing.arena.start_date} ~ {existing.arena.end_date}</span>
               </div>
             </div>
           ) : (

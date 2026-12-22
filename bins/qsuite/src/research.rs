@@ -8,7 +8,7 @@ pub enum Factor {
         #[arg(long)]
         market: Option<String>,
         #[arg(long)]
-        range: Option<String>,
+        arena: Option<String>,
     },
     Create {
         file: PathBuf,
@@ -31,7 +31,7 @@ pub enum Factor {
     Eval {
         target: String,
         #[arg(long)]
-        range: Option<String>,
+        arena: Option<String>,
         #[arg(long)]
         segment: Option<i32>,
         #[arg(long)]
@@ -91,7 +91,7 @@ pub enum Factor {
         #[arg(long)]
         market: Option<enums::MarketArg>,
         #[arg(long)]
-        range: Option<i64>,
+        arena: Option<i64>,
         #[arg(long)]
         verdict: Option<String>,
         #[arg(long)]
@@ -192,14 +192,14 @@ impl Factor {
                 file,
                 param,
                 market,
-                range,
+                arena,
             } => c.post(
                 "factors/check",
                 compact(json!({
                     "toml": input(file)?,
                     "params": pairs(param)?,
                     "market": market,
-                    "mining_range": range,
+                    "mining_arena": arena,
                     "study": c.cfg.study
                 })),
             ),
@@ -227,7 +227,7 @@ impl Factor {
             ),
             Self::Eval {
                 target,
-                range,
+                arena,
                 segment,
                 param,
                 exec_price,
@@ -248,11 +248,11 @@ impl Factor {
                 ic_csv,
                 out,
             } => {
-                let path = if let Some(range_target) = &range {
+                let path = if let Some(arena_target) = &arena {
                     if segment.is_some() {
-                        return Err("--range and --segment are mutually exclusive".into());
+                        return Err("--arena and --segment are mutually exclusive".into());
                     }
-                    format!("mining-ranges/{}/factor-evals", encode(range_target))
+                    format!("mining-arenas/{}/factor-evals", encode(arena_target))
                 } else {
                     format!("{}/factor-evals", c.cfg.study_path(None)?)
                 };
@@ -364,7 +364,7 @@ impl Factor {
             }
             Self::List {
                 market,
-                range,
+                arena,
                 verdict,
                 filter,
                 order,
@@ -378,13 +378,13 @@ impl Factor {
                 limit,
                 offset,
             } => {
-                let global = market.is_some() || range.is_some() || verdict.is_some();
+                let global = market.is_some() || arena.is_some() || verdict.is_some();
                 c.get(&query(
                     "factors",
                     json!({
                         "study_id": if global { None } else { study_id(c)? },
                         "market": market.map(|m| m.as_str()),
-                        "mining_range_id": range,
+                        "mining_arena_id": arena,
                         "verdict": verdict,
                         "segment_seq": segment,
                         "filter": filter,
@@ -914,28 +914,54 @@ impl Study {
     }
 }
 #[derive(Subcommand)]
-pub enum Range {
+pub enum MiningArena {
     List {
         #[arg(long)]
         market: Option<enums::MarketArg>,
         #[arg(long)]
-        status: Option<enums::RangeStatusArg>,
+        status: Option<enums::ArenaStatusArg>,
     },
     Show {
         target: String,
     },
+    Rejections {
+        target: String,
+        #[arg(long)]
+        origin: Option<String>,
+        #[arg(long)]
+        reason: Option<String>,
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..=200))]
+        limit: Option<u32>,
+        #[arg(long)]
+        offset: Option<usize>,
+    },
 }
-impl Range {
+impl MiningArena {
     pub fn run(self, c: &Client) -> Result<Value> {
         match self {
             Self::List { market, status } => c.get(&query(
-                "mining-ranges",
+                "mining-arenas",
                 json!({
                     "market": market.map(|m| m.as_str()),
                     "status": status.map(|s| s.as_str()),
                 }),
             )),
-            Self::Show { target } => c.get(&format!("mining-ranges/{}", encode(&target))),
+            Self::Show { target } => c.get(&format!("mining-arenas/{}", encode(&target))),
+            Self::Rejections {
+                target,
+                origin,
+                reason,
+                limit,
+                offset,
+            } => c.get(&query(
+                &format!("mining-arenas/{}/rejections", encode(&target)),
+                json!({
+                    "origin": origin,
+                    "reason": reason,
+                    "limit": limit,
+                    "offset": offset,
+                }),
+            )),
         }
     }
 }

@@ -100,7 +100,7 @@ impl Cluster {
         ) {
             seed_study(&store, "default");
         }
-        if store.get_mining_range("default").is_err() {
+        if store.get_mining_arena("default").is_err() {
             common::seed_range(&store, "default", "2024-01-05", "2024-01-24");
         }
         let mut cfg = JobsConfig::new(layout);
@@ -200,7 +200,7 @@ impl Cluster {
 
         manager
             .submit_mining_job(SubmitMiningJobRequest {
-                mining_range_id: 1,
+                mining_arena_id: 1,
                 title: None,
                 model_id,
                 config_toml: Some(
@@ -2094,7 +2094,7 @@ async fn auto_flip_sign_negative_rank_ic_completes_over_worker_cluster() {
     let id = cluster
         .manager
         .submit_mining_job(SubmitMiningJobRequest {
-            mining_range_id: 1,
+            mining_arena_id: 1,
             title: None,
             model_id: 1,
             config_toml: Some(
@@ -2803,7 +2803,7 @@ async fn sharded_gru_and_combine_validate_checkpoints_across_restart() {
         GruMiningRunStatus::Completed
     );
 
-    // Verify GRU validate_checkpoint strips shard_checkpoint and tolerates legacy rows missing mining_range_id.
+    // Verify GRU validate_checkpoint strips shard_checkpoint and tolerates legacy rows missing mining_arena_id.
     let raw_cursor: String = db
         .query_row(
             "SELECT cursor_json FROM task_checkpoints WHERE task_id=?",

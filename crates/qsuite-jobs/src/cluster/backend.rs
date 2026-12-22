@@ -2154,7 +2154,7 @@ impl KernelBackend for ClusterComputeBackend {
             result: Result<Vec<(u64, ComputeResponse)>, ProtoError>,
         }
 
-        for (range_idx, cand_range) in cand_ranges.iter().cloned().enumerate() {
+        for (arena_idx, cand_range) in cand_ranges.iter().cloned().enumerate() {
             if stop.load(Ordering::Acquire) || *self.cancel.borrow() {
                 return Err(ProtoError::Cancelled);
             }
@@ -2885,7 +2885,7 @@ impl KernelBackend for ClusterComputeBackend {
                 // Early StreamDecision::Stop from on_chunk.
                 return Ok(());
             }
-            if req.include_intra_candidates && range_idx > 0 {
+            if req.include_intra_candidates && arena_idx > 0 {
                 let prev_end = cand_range.start;
                 let mut prev_offset = 0usize;
                 while prev_offset < prev_end {

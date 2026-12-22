@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 import type { FormEvent } from 'react';
 import { ApiRequestError, api } from '../api/client';
-import type { GruDevice, GruFeature, GruLoss, GruMiningRunRecord, MiningRangeRecord, StartGruRunRequest, StudyRecord } from '../api/types';
+import type { GruDevice, GruFeature, GruLoss, GruMiningRunRecord, MiningArenaRecord, StartGruRunRequest, StudyRecord } from '../api/types';
 import { features, losses } from './gru';
 import { execPriceLabel, neutralizeLabel, useStudyLabels } from './studyLabels';
 import { Dialog, Empty, ErrorText, Pagination, errorMessage, useQuery } from './ui';
@@ -116,8 +116,8 @@ export default function NewGruRunModal({
   onClose,
   onCreated,
 }: {
-  range?: MiningRangeRecord;
-  ranges?: MiningRangeRecord[];
+  range?: MiningArenaRecord;
+  ranges?: MiningArenaRecord[];
   study?: StudyRecord;
   onClose: () => void;
   onCreated: (run: GruMiningRunRecord) => void;
@@ -185,7 +185,7 @@ export default function NewGruRunModal({
     try {
       const payload = buildRequest(new FormData(event.currentTarget), mine, isRangeMode, selectedSet?.id ?? null);
       const created = isRangeMode
-        ? await api.startRangeGruRun(targetRange!.id, payload)
+        ? await api.startArenaGruRun(targetRange!.id, payload)
         : await api.startStudyGruCombine(study!.id, payload);
       onCreated(created);
     } catch (e) {

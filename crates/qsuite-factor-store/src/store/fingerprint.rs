@@ -243,9 +243,9 @@ impl FactorStore {
         };
         self.visit_accepted_fingerprints_in_study(study_id, fp_config_hash, dimensions, ids, visit)
     }
-    pub fn visit_accepted_fingerprints_in_range(
+    pub fn visit_accepted_fingerprints_in_arena(
         &self,
-        range_id: i64,
+        arena_id: i64,
         fp_config_hash: &str,
         (security_count, sample_days): (usize, usize),
         ids: &[i64],
@@ -266,8 +266,8 @@ impl FactorStore {
                 let placeholders = vec!["?"; chunk.len()].join(",");
                 let mut stmt = db.prepare(&format!(
                     "SELECT fp.* FROM factor_fingerprints fp JOIN factors f ON f.id=fp.factor_id
-                     JOIN mining_range_factors rf ON rf.factor_id=f.id
-                     WHERE rf.range_id={range_id} AND f.kind='expr' AND rf.status='accepted'
+                     JOIN mining_arena_factors rf ON rf.factor_id=f.id
+                     WHERE rf.arena_id={arena_id} AND f.kind='expr' AND rf.status='accepted'
                        AND fp.fp_config_hash=? AND fp.security_count=?
                        AND fp.sample_days=? AND fp.factor_id IN ({placeholders})
                      ORDER BY fp.factor_id"
@@ -605,9 +605,9 @@ impl FactorStore {
         Ok(())
     }
 
-    pub fn list_accepted_expr_fingerprint_meta_page_in_range(
+    pub fn list_accepted_expr_fingerprint_meta_page_in_arena(
         &self,
-        range_id: i64,
+        arena_id: i64,
         fp_config_hash: &str,
         (security_count, sample_days): (usize, usize),
         after_id: i64,
@@ -621,7 +621,7 @@ impl FactorStore {
         };
         let mut stmt = conn.prepare_cached(
             "SELECT f.id, f.expr_hash, fp.blob_sha256, fp.sample_days, fp.security_count
-             FROM mining_range_factors rf
+             FROM mining_arena_factors rf
              JOIN factors f ON f.id = rf.factor_id
              LEFT JOIN factor_fingerprints fp
                ON fp.factor_id = f.id
@@ -629,7 +629,7 @@ impl FactorStore {
               AND fp.security_count = ?3
               AND fp.sample_days = ?4
               AND fp.blob_sha256 != ''
-             WHERE rf.range_id = ?1 AND rf.status = 'accepted' AND f.kind = 'expr'
+             WHERE rf.arena_id = ?1 AND rf.status = 'accepted' AND f.kind = 'expr'
                AND f.id > ?5
              ORDER BY f.id ASC
              LIMIT ?6",
@@ -637,7 +637,7 @@ impl FactorStore {
         let rows = stmt
             .query_map(
                 params![
-                    range_id,
+                    arena_id,
                     fp_config_hash,
                     security_count,
                     sample_days,
@@ -729,9 +729,9 @@ impl FactorStore {
         Ok(rows)
     }
 
-    pub fn list_accepted_fingerprint_meta_page_in_range(
+    pub fn list_accepted_fingerprint_meta_page_in_arena(
         &self,
-        range_id: i64,
+        arena_id: i64,
         fp_config_hash: &str,
         (security_count, sample_days): (usize, usize),
         after_id: i64,
@@ -745,7 +745,7 @@ impl FactorStore {
         };
         let mut stmt = conn.prepare_cached(
             "SELECT f.id, f.expr_hash, fp.blob_sha256, fp.sample_days, fp.security_count
-             FROM mining_range_factors rf
+             FROM mining_arena_factors rf
              JOIN factors f ON f.id = rf.factor_id
              LEFT JOIN factor_fingerprints fp
                ON fp.factor_id = f.id
@@ -753,7 +753,7 @@ impl FactorStore {
               AND fp.security_count = ?3
               AND fp.sample_days = ?4
               AND fp.blob_sha256 != ''
-             WHERE rf.range_id = ?1 AND rf.status = 'accepted'
+             WHERE rf.arena_id = ?1 AND rf.status = 'accepted'
                AND f.id > ?5
              ORDER BY f.id ASC
              LIMIT ?6",
@@ -761,7 +761,7 @@ impl FactorStore {
         let rows = stmt
             .query_map(
                 params![
-                    range_id,
+                    arena_id,
                     fp_config_hash,
                     security_count,
                     sample_days,

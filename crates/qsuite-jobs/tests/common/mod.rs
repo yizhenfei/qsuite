@@ -111,10 +111,10 @@ pub fn seed_range(
     name: &str,
     start_date: &str,
     end_date: &str,
-) -> qsuite_factor_store::MiningRangeRecord {
+) -> qsuite_factor_store::MiningArenaRecord {
     use qsuite_factor_store::*;
     store
-        .create_mining_range(CreateMiningRangeInput {
+        .create_mining_arena(CreateMiningArenaInput {
             market: "cn_a",
             bar_interval: "1d",
             fee_bps: 0.0,

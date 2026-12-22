@@ -29,7 +29,7 @@ pub use lgbm::{SegmentEvalTaskRecord, active_model_blob_hashes_in, resolve_ts_zs
 pub(crate) mod migrate_v23;
 pub(crate) mod migrate_v31;
 pub(crate) mod mining;
-pub mod mining_ranges;
+pub mod mining_arenas;
 pub(crate) mod register;
 pub mod shard_checkpoint;
 pub use shard_checkpoint::{
@@ -302,16 +302,32 @@ fn restore_jobs_v19_views_if_present_in(tx: &rusqlite::Transaction<'_>) -> Resul
         .prepare("SELECT 1 FROM schema_migrations WHERE namespace = 'jobs' AND version >= 19")?
         .exists([])?;
     if jobs_v19_applied {
-        tx.execute_batch(
-            "DROP VIEW IF EXISTS accepted_attempt_fitness;
-             CREATE VIEW accepted_attempt_fitness AS
-             SELECT a.run_id, a.round_no, r.mining_range_id, e.fitness
-             FROM mining_attempts a
-             JOIN mining_runs r ON r.id = a.run_id
-             JOIN mining_range_factors rf ON rf.range_id = r.mining_range_id AND rf.factor_id = a.factor_id
-             JOIN factor_evals e ON e.id = rf.eval_id
-             WHERE a.outcome = 'accepted';",
-        )?;
+        let has_arenas: bool = tx
+            .prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='mining_arenas'")?
+            .exists([])?;
+        if has_arenas {
+            tx.execute_batch(
+                "DROP VIEW IF EXISTS accepted_attempt_fitness;
+                 CREATE VIEW accepted_attempt_fitness AS
+                 SELECT a.run_id, a.round_no, r.mining_arena_id, e.fitness
+                 FROM mining_attempts a
+                 JOIN mining_runs r ON r.id = a.run_id
+                 JOIN mining_arena_factors af ON af.arena_id = r.mining_arena_id AND af.factor_id = a.factor_id
+                 JOIN factor_evals e ON e.id = af.eval_id
+                 WHERE a.outcome = 'accepted';",
+            )?;
+        } else {
+            tx.execute_batch(
+                "DROP VIEW IF EXISTS accepted_attempt_fitness;
+                 CREATE VIEW accepted_attempt_fitness AS
+                 SELECT a.run_id, a.round_no, r.mining_range_id, e.fitness
+                 FROM mining_attempts a
+                 JOIN mining_runs r ON r.id = a.run_id
+                 JOIN mining_range_factors rf ON rf.range_id = r.mining_range_id AND rf.factor_id = a.factor_id
+                 JOIN factor_evals e ON e.id = rf.eval_id
+                 WHERE a.outcome = 'accepted';",
+            )?;
+        }
     }
     Ok(())
 }
@@ -579,14 +595,14 @@ fn global_record(conn: &Connection, id: i64) -> Result<FactorRecord> {
         .collect::<rusqlite::Result<_>>()?;
     record_from_row(r, parent_ids)
 }
-fn range_record(conn: &Connection, range_id: i64, id: i64) -> Result<FactorRecord> {
+fn arena_record(conn: &Connection, arena_id: i64, id: i64) -> Result<FactorRecord> {
     let mut stmt = conn.prepare_cached(
         "SELECT f.*, COALESCE(rf.status, 'draft') AS status, rf.status_note AS status_note
          FROM factors f
-         LEFT JOIN mining_range_factors rf ON rf.factor_id=f.id AND rf.range_id=?2
+         LEFT JOIN mining_arena_factors rf ON rf.factor_id=f.id AND rf.arena_id=?2
          WHERE f.id=?1",
     )?;
-    let mut rows = stmt.query([id, range_id])?;
+    let mut rows = stmt.query([id, arena_id])?;
     let r = rows
         .next()?
         .ok_or_else(|| FactorStoreError::NotFound(id.to_string()))?;
@@ -781,9 +797,9 @@ impl FactorStore {
         }
         Ok(found)
     }
-    pub fn lookup_factor_hashes_in_range(
+    pub fn lookup_factor_hashes_in_arena(
         &self,
-        range_id: i64,
+        arena_id: i64,
         hashes: &[&str],
     ) -> Result<std::collections::HashMap<String, (i64, FactorStatus)>> {
         let mut found = std::collections::HashMap::new();
@@ -798,8 +814,8 @@ impl FactorStore {
             let mut stmt = conn.prepare(&format!(
                 "SELECT f.expr_hash, f.id, rf.status
                  FROM factors f
-                 JOIN mining_range_factors rf ON rf.factor_id = f.id
-                 WHERE rf.range_id = {range_id} AND f.expr_hash IN ({placeholders})"
+                 JOIN mining_arena_factors rf ON rf.factor_id = f.id
+                 WHERE rf.arena_id = {arena_id} AND f.expr_hash IN ({placeholders})"
             ))?;
             let mut rows = stmt.query(rusqlite::params_from_iter(chunk))?;
             while let Some(row) = rows.next()? {
@@ -808,19 +824,19 @@ impl FactorStore {
         }
         Ok(found)
     }
-    pub fn list_accepted_expressions_in_range(&self, range_id: i64) -> Result<Vec<FactorRecord>> {
+    pub fn list_accepted_expressions_in_arena(&self, arena_id: i64) -> Result<Vec<FactorRecord>> {
         let Some(conn) = self.open_ro_if_exists()? else {
             return Ok(Vec::new());
         };
         let mut stmt = conn.prepare(
             "SELECT f.*, rf.status, rf.status_note, p.parent_id
              FROM factors f
-             JOIN mining_range_factors rf ON rf.factor_id = f.id
+             JOIN mining_arena_factors rf ON rf.factor_id = f.id
              LEFT JOIN factor_parents p ON p.child_id = f.id
-             WHERE rf.range_id = ?1 AND rf.status = 'accepted' AND f.kind = 'expr'
+             WHERE rf.arena_id = ?1 AND rf.status = 'accepted' AND f.kind = 'expr'
              ORDER BY f.id, p.parent_id",
         )?;
-        let mut rows = stmt.query([range_id])?;
+        let mut rows = stmt.query([arena_id])?;
         let mut records = Vec::<FactorRecord>::new();
         while let Some(row) = rows.next()? {
             let id: i64 = row.get("id")?;
@@ -977,18 +993,18 @@ impl FactorStore {
             .unwrap_or(0))
     }
 
-    pub fn range_accepted_generation(&self, range_id: i64) -> Result<i64> {
+    pub fn arena_accepted_generation(&self, arena_id: i64) -> Result<i64> {
         let Some(conn) = self.open_ro_if_exists()? else {
             return Ok(0);
         };
-        Self::range_accepted_generation_in(&conn, range_id)
+        Self::arena_accepted_generation_in(&conn, arena_id)
     }
 
-    pub fn range_accepted_generation_in(tx: &Connection, range_id: i64) -> Result<i64> {
+    pub fn arena_accepted_generation_in(tx: &Connection, arena_id: i64) -> Result<i64> {
         Ok(tx
             .query_row(
-                "SELECT accepted_expr_generation FROM mining_ranges WHERE id = ?1",
-                [range_id],
+                "SELECT accepted_expr_generation FROM mining_arenas WHERE id = ?1",
+                [arena_id],
                 |row| row.get(0),
             )
             .optional()?
@@ -1008,19 +1024,19 @@ impl FactorStore {
         )? != 0)
     }
 
-    pub fn is_factor_accepted_in_range(
+    pub fn is_factor_accepted_in_arena(
         tx: &Connection,
-        range_id: i64,
+        arena_id: i64,
         factor_id: i64,
     ) -> Result<bool> {
         Ok(tx.query_row(
             "SELECT EXISTS(
-                     SELECT 1 FROM mining_range_factors rf
+                     SELECT 1 FROM mining_arena_factors rf
                      JOIN factors f ON f.id = rf.factor_id
-                     WHERE rf.range_id = ?1 AND rf.factor_id = ?2
+                     WHERE rf.arena_id = ?1 AND rf.factor_id = ?2
                        AND rf.status = 'accepted' AND f.kind = 'expr'
                  )",
-            params![range_id, factor_id],
+            params![arena_id, factor_id],
             |row| row.get::<_, i64>(0),
         )? != 0)
     }
@@ -1054,9 +1070,9 @@ impl FactorStore {
         Ok(rows)
     }
 
-    pub fn scan_accepted_expr_page_in_range(
+    pub fn scan_accepted_expr_page_in_arena(
         &self,
-        range_id: i64,
+        arena_id: i64,
         after_id: i64,
         limit: usize,
     ) -> Result<Vec<(i64, String)>> {
@@ -1068,15 +1084,15 @@ impl FactorStore {
         };
         let mut stmt = conn.prepare_cached(
             "SELECT f.id, f.expr_toml
-             FROM mining_range_factors rf
+             FROM mining_arena_factors rf
              JOIN factors f ON f.id = rf.factor_id
-             WHERE rf.range_id = ?1 AND rf.status = 'accepted' AND f.kind = 'expr'
+             WHERE rf.arena_id = ?1 AND rf.status = 'accepted' AND f.kind = 'expr'
                AND f.id > ?2
              ORDER BY f.id ASC
              LIMIT ?3",
         )?;
         let rows = stmt
-            .query_map(params![range_id, after_id, limit as i64], |row| {
+            .query_map(params![arena_id, after_id, limit as i64], |row| {
                 Ok((row.get(0)?, row.get(1)?))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -1122,9 +1138,9 @@ impl FactorStore {
         Ok(out)
     }
 
-    pub fn load_factor_exprs_by_ids_in_range(
+    pub fn load_factor_exprs_by_ids_in_arena(
         &self,
-        range_id: i64,
+        arena_id: i64,
         ids: &[i64],
     ) -> Result<std::collections::BTreeMap<i64, String>> {
         let mut out = std::collections::BTreeMap::new();
@@ -1145,11 +1161,11 @@ impl FactorStore {
             let placeholders = vec!["?"; chunk.len()].join(",");
             let mut stmt = conn.prepare_cached(&format!(
                 "SELECT f.id, f.expr_toml
-                 FROM mining_range_factors rf
+                 FROM mining_arena_factors rf
                  JOIN factors f ON f.id = rf.factor_id
-                 WHERE rf.range_id = ?1 AND f.kind = 'expr' AND f.id IN ({placeholders})"
+                 WHERE rf.arena_id = ?1 AND f.kind = 'expr' AND f.id IN ({placeholders})"
             ))?;
-            stmt.raw_bind_parameter(1, range_id)?;
+            stmt.raw_bind_parameter(1, arena_id)?;
             for (idx, id) in chunk.iter().enumerate() {
                 stmt.raw_bind_parameter(idx + 2, id)?;
             }
@@ -1225,7 +1241,7 @@ impl FactorStore {
         Ok(usize::try_from(max_warmup.max(0)).unwrap_or(0))
     }
 
-    pub fn max_accepted_expr_warmup_in_range(&self, range_id: i64) -> Result<usize> {
+    pub fn max_accepted_expr_warmup_in_arena(&self, arena_id: i64) -> Result<usize> {
         let Some(conn) = self.open_ro_if_exists()? else {
             return Ok(0);
         };
@@ -1235,16 +1251,16 @@ impl FactorStore {
             let page: Vec<(i64, String, String)> = {
                 let mut stmt = conn.prepare_cached(
                     "SELECT f.id, f.expr_hash, f.expr_toml
-                     FROM mining_range_factors rf
+                     FROM mining_arena_factors rf
                      JOIN factors f ON f.id = rf.factor_id
                      LEFT JOIN factor_expr_analysis a
                        ON a.expr_hash = f.expr_hash AND a.analysis_version = ?2
-                     WHERE rf.range_id = ?1 AND rf.status = 'accepted' AND f.kind = 'expr'
+                     WHERE rf.arena_id = ?1 AND rf.status = 'accepted' AND f.kind = 'expr'
                        AND f.id > ?3 AND a.warmup_days IS NULL
                      ORDER BY f.id ASC
                      LIMIT 256",
                 )?;
-                stmt.query_map(params![range_id, EXPR_ANALYSIS_VERSION, after_id], |row| {
+                stmt.query_map(params![arena_id, EXPR_ANALYSIS_VERSION, after_id], |row| {
                     Ok((row.get(0)?, row.get(1)?, row.get(2)?))
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?
@@ -1278,12 +1294,12 @@ impl FactorStore {
         };
         let max_warmup: i64 = conn.query_row(
             "SELECT COALESCE(MAX(a.warmup_days), 0)
-             FROM mining_range_factors rf
+             FROM mining_arena_factors rf
              JOIN factors f ON f.id = rf.factor_id
              JOIN factor_expr_analysis a
                ON a.expr_hash = f.expr_hash AND a.analysis_version = ?2
-             WHERE rf.range_id = ?1 AND rf.status = 'accepted' AND f.kind = 'expr'",
-            params![range_id, EXPR_ANALYSIS_VERSION],
+             WHERE rf.arena_id = ?1 AND rf.status = 'accepted' AND f.kind = 'expr'",
+            params![arena_id, EXPR_ANALYSIS_VERSION],
             |row| row.get(0),
         )?;
         Ok(usize::try_from(max_warmup.max(0)).unwrap_or(0))

@@ -650,8 +650,11 @@ fn remaining_routes() {
         ),
         ("factor-set list", "GET /studies/s/factor-sets"),
         ("factor-set show 1", "GET /studies/s/factor-sets/1"),
-        ("range list --market cn_a", "GET /mining-ranges?market=cn_a"),
-        ("range show r1", "GET /mining-ranges/r1"),
+        (
+            "mining-arena list --market cn_a",
+            "GET /mining-arenas?market=cn_a",
+        ),
+        ("mining-arena show r1", "GET /mining-arenas/r1"),
         (
             "factor-set create --name n --factors 1,2",
             "POST /studies/s/factor-sets",
@@ -1117,9 +1120,9 @@ fn issue95_new_commands_error_envelopes_and_factor_binding() {
 fn range_list_show_and_global_factor_eval_commands() {
     let m = Mock::new();
     let (out, reqs) = m.execute(
-        m.cli("factor eval f1 --range r1 --no-wait"),
+        m.cli("factor eval f1 --arena r1 --no-wait"),
         vec![(
-            "POST /mining-ranges/r1/factor-evals",
+            "POST /mining-arenas/r1/factor-evals",
             json!({"eval_id":"fe_7","status":"queued"}),
         )],
         "secret",
@@ -1142,14 +1145,16 @@ fn range_list_show_and_global_factor_eval_commands() {
     assert_eq!(reqs[0]["watermark"], "2024-06-30");
     assert!(reqs[0].get("study").is_none());
     assert!(reqs[0].get("mining_range").is_none());
+    assert!(reqs[0].get("mining_arena").is_none());
     assert!(reqs[0].get("is_composite").is_none());
 
     // Removed legacy flags must fail CLI parsing.
     for removed in [
-        "factor eval f1 --range r1 --register",
-        "factor eval f1 --range r1 --stamp-watermark",
+        "factor eval f1 --range r1 --no-wait",
+        "factor eval f1 --arena r1 --register",
+        "factor eval f1 --arena r1 --stamp-watermark",
         "factor create - --composite",
-        "factor create - --range r1",
+        "factor create - --arena r1",
         "factor-set create --study s --name x --factors 1 --include-composites",
     ] {
         let out = m.cli(removed).output().unwrap();

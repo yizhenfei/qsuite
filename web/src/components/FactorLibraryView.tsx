@@ -3,13 +3,13 @@ import type { FactorLibraryRoute, FactorLibraryTab } from '../routes';
 import BackgroundTasksView from './BackgroundTasksView';
 import FactorsView from './FactorsView';
 import JobsView from './JobsView';
-import MiningRangesView from './MiningRangesView';
+import MiningArenasView from './MiningArenasView';
 import type { Notify } from './ui';
 
 const tabs: [FactorLibraryTab, string][] = [
   ['research', '因子研究'],
   ['mining', '挖掘任务'],
-  ['ranges', '挖掘靶场'],
+  ['arenas', '挖掘靶场'],
   ['curation', '因子治理'],
 ];
 
@@ -63,7 +63,7 @@ export default function FactorLibraryView({
       {route.tab === 'research' && (
         <FactorsView
           market={market}
-          initialRangeId={route.rangeId}
+          initialRangeId={route.arenaId}
           onStatusTabChange={() => undefined}
           notify={notify}
         />
@@ -71,7 +71,7 @@ export default function FactorLibraryView({
       {route.tab === 'mining' && (
         <JobsView
           market={market}
-          initialRangeId={route.rangeId}
+          initialRangeId={route.arenaId}
           initialKind={route.miningKind}
           initialJobId={route.jobId}
           initialRunId={route.runId}
@@ -86,8 +86,8 @@ export default function FactorLibraryView({
           refreshStatus={refreshStatus}
         />
       )}
-      {route.tab === 'ranges' && (
-        <MiningRangesView
+      {route.tab === 'arenas' && (
+        <MiningArenasView
           market={market}
           onOpenRange={onOpenRange}
           notify={notify}

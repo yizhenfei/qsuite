@@ -1,7 +1,7 @@
 use super::*;
 use crate::cluster::WorkloadId;
 use qsuite_eval::{EvalConfig, ExecPriceMode, FactorEvalReport, NeutralizeMode};
-use qsuite_factor_store::{BackfillTarget, FactorKind, MiningRangeStatus};
+use qsuite_factor_store::{BackfillTarget, FactorKind, MiningArenaStatus};
 use qsuite_storage::tasks::{TaskKind, TaskPriority, TaskStore};
 use qsuite_worker_proto::{
     ComputeRequest, ComputeResponse, EvalCryptoFactorRequest, EvalGruRequest, EvalGruResponse,
@@ -24,7 +24,7 @@ pub struct FactorEvalJobRecord {
     pub eval_id: String,
     pub task_id: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub mining_range_id: Option<i64>,
+    pub mining_arena_id: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub study_id: Option<i64>,
     pub factor_id: i64,
@@ -249,7 +249,7 @@ fn decode_factor_eval_row(
 ) -> Result<Option<FactorEvalJobRecord>> {
     let Some((
         task_id,
-        mining_range_id,
+        mining_arena_id,
         study_id,
         factor_id,
         segment_seq,
@@ -291,7 +291,7 @@ fn decode_factor_eval_row(
     Ok(Some(FactorEvalJobRecord {
         eval_id: format!("fe_{task_id}"),
         task_id,
-        mining_range_id,
+        mining_arena_id,
         study_id,
         factor_id,
         factor_name: spec.factor_name,
@@ -314,7 +314,7 @@ fn load_factor_eval_row(
 ) -> Result<Option<FactorEvalJobRecord>> {
     let row = conn
         .query_row(
-            "SELECT e.task_id, e.mining_range_id, e.study_id, e.factor_id, e.segment_seq, e.request_json,
+            "SELECT e.task_id, e.mining_arena_id, e.study_id, e.factor_id, e.segment_seq, e.request_json,
                     e.result_summary_json, t.status, t.created_at, t.finished_at, t.error_message
              FROM factor_eval_tasks e
              JOIN tasks t USING(task_id)
@@ -343,17 +343,17 @@ fn load_factor_eval_row(
 
 fn load_range_factor_eval_row(
     conn: &rusqlite::Connection,
-    range_id: i64,
+    arena_id: i64,
     task_id: i64,
 ) -> Result<Option<FactorEvalJobRecord>> {
     let row = conn
         .query_row(
-            "SELECT e.task_id, e.mining_range_id, e.study_id, e.factor_id, e.segment_seq, e.request_json,
+            "SELECT e.task_id, e.mining_arena_id, e.study_id, e.factor_id, e.segment_seq, e.request_json,
                     e.result_summary_json, t.status, t.created_at, t.finished_at, t.error_message
              FROM factor_eval_tasks e
              JOIN tasks t USING(task_id)
-             WHERE e.task_id = ?1 AND e.mining_range_id = ?2",
-            params![task_id, range_id],
+             WHERE e.task_id = ?1 AND e.mining_arena_id = ?2",
+            params![task_id, arena_id],
             |r| {
                 Ok((
                     r.get(0)?,
@@ -385,11 +385,11 @@ impl JobManager {
 
     pub fn get_range_factor_eval(
         &self,
-        range_target: &str,
+        arena_target: &str,
         id: &str,
     ) -> Result<FactorEvalJobRecord> {
         let task_id = parse_eval_task_id(id).ok_or(JobsError::NotFound("factor evaluation"))?;
-        let range = self.factor_store().get_mining_range(range_target)?.range;
+        let range = self.factor_store().get_mining_arena(arena_target)?.arena;
         let conn = self.db_pool().read();
         load_range_factor_eval_row(&conn, range.id, task_id)?
             .ok_or(JobsError::NotFound("factor evaluation"))
@@ -439,13 +439,13 @@ impl JobManager {
 
     pub async fn cancel_range_factor_eval(
         &self,
-        range_target: String,
+        arena_target: String,
         id: String,
     ) -> Result<FactorEvalJobRecord> {
         self.blocking(move |m| {
             let task_id =
                 parse_eval_task_id(&id).ok_or(JobsError::NotFound("factor evaluation"))?;
-            let range = m.factor_store().get_mining_range(&range_target)?.range;
+            let range = m.factor_store().get_mining_arena(&arena_target)?.arena;
             {
                 let conn = m.db_pool().read();
                 if load_range_factor_eval_row(&conn, range.id, task_id)?.is_none() {
@@ -462,7 +462,7 @@ impl JobManager {
 
     pub fn submit_range_factor_eval(
         &self,
-        range_target: &str,
+        arena_target: &str,
         input: SubmitFactorEval,
     ) -> Result<FactorEvalJobRecord> {
         if input.backfill.is_some() {
@@ -476,8 +476,8 @@ impl JobManager {
             ));
         }
         let store = self.factor_store();
-        let range = store.get_mining_range(range_target)?.range;
-        if range.status != MiningRangeStatus::Active {
+        let range = store.get_mining_arena(arena_target)?.arena;
+        if range.status != MiningArenaStatus::Active {
             return Err(JobsError::Conflict(format!(
                 "mining range {:?} is archived and read-only",
                 range.name
@@ -627,7 +627,7 @@ impl JobManager {
         };
         let request_json = serde_json::to_string(&spec)?;
         let stamp = timestamp(Utc::now());
-        let range_id = range.id;
+        let arena_id = range.id;
         let task_id = self.db_pool().write_tx(|tx| {
             let task_id = TaskStore::create_task_in(
                 tx,
@@ -640,9 +640,9 @@ impl JobManager {
             )?;
             tx.execute(
                 "INSERT INTO factor_eval_tasks(
-                    task_id, mining_range_id, study_id, segment_seq, factor_id, target_kind, request_json, created_at, updated_at
+                    task_id, mining_arena_id, study_id, segment_seq, factor_id, target_kind, request_json, created_at, updated_at
                  ) VALUES (?1, ?2, NULL, NULL, ?3, ?4, ?5, ?6, ?6)",
-                params![task_id, range_id, factor_id, target_kind, request_json, stamp],
+                params![task_id, arena_id, factor_id, target_kind, request_json, stamp],
             )?;
             Ok::<_, JobsError>(task_id)
         })?;
@@ -650,7 +650,7 @@ impl JobManager {
         Ok(FactorEvalJobRecord {
             eval_id: format!("fe_{task_id}"),
             task_id,
-            mining_range_id: Some(range_id),
+            mining_arena_id: Some(arena_id),
             study_id: None,
             factor_id,
             factor_name,
@@ -975,7 +975,7 @@ impl JobManager {
             )?;
             tx.execute(
                 "INSERT INTO factor_eval_tasks(
-                    task_id, mining_range_id, study_id, segment_seq, factor_id, target_kind, request_json, created_at, updated_at
+                    task_id, mining_arena_id, study_id, segment_seq, factor_id, target_kind, request_json, created_at, updated_at
                  ) VALUES (?1, NULL, ?2, ?3, ?4, ?5, ?6, ?7, ?7)",
                 params![
                     task_id,
@@ -993,7 +993,7 @@ impl JobManager {
         Ok(FactorEvalJobRecord {
             eval_id: format!("fe_{task_id}"),
             task_id,
-            mining_range_id: None,
+            mining_arena_id: None,
             study_id: Some(study_id),
             factor_id,
             factor_name,
@@ -1014,10 +1014,10 @@ impl JobManager {
         ctx: &TaskContext,
         shutdown: &mut watch::Receiver<bool>,
     ) -> Result<()> {
-        let (mining_range_id, study_id, segment_seq, factor_id, request_json) = self
+        let (mining_arena_id, study_id, segment_seq, factor_id, request_json) = self
             .blocking(move |m| {
                 let conn = m.db_pool().read();
-                let (mining_range_id, study_id, segment_seq, factor_id, request_json): (
+                let (mining_arena_id, study_id, segment_seq, factor_id, request_json): (
                     Option<i64>,
                     Option<i64>,
                     Option<i32>,
@@ -1025,7 +1025,7 @@ impl JobManager {
                     String,
                 ) = conn
                     .query_row(
-                        "SELECT mining_range_id, study_id, segment_seq, factor_id, request_json
+                        "SELECT mining_arena_id, study_id, segment_seq, factor_id, request_json
                          FROM factor_eval_tasks WHERE task_id = ?",
                         [task_id],
                         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
@@ -1033,7 +1033,7 @@ impl JobManager {
                     .optional()?
                     .ok_or(JobsError::NotFound("factor evaluation"))?;
                 Ok((
-                    mining_range_id,
+                    mining_arena_id,
                     study_id,
                     segment_seq,
                     factor_id,
@@ -1083,7 +1083,7 @@ impl JobManager {
             let drain = drain.clone();
             move |m| {
                 let store = m.factor_store();
-                let factor = if mining_range_id.is_some() {
+                let factor = if mining_arena_id.is_some() {
                     store.get_global_factor(&factor_id.to_string())?
                 } else {
                     store.get_factor_in_study(study_id, &factor_id.to_string())?
@@ -1117,10 +1117,10 @@ impl JobManager {
                     let report_json = serde_json::to_string(&report)?;
                     let stamp = timestamp(Utc::now());
                     m.db_pool().write_tx(|tx| {
-                        if let Some(range_id) = mining_range_id {
-                            FactorStore::save_time_series_eval_in_range_in(
+                        if let Some(arena_id) = mining_arena_id {
+                            FactorStore::save_time_series_eval_in_arena_in(
                                 tx,
-                                range_id,
+                                arena_id,
                                 &factor_id.to_string(),
                                 &report,
                             )?;
@@ -1150,7 +1150,7 @@ impl JobManager {
                     .ok_or_else(|| JobsError::Invalid("missing factor eval config".into()))?;
                 let request = match factor.kind {
                     FactorKind::Gru => {
-                        let detail = if mining_range_id.is_some() {
+                        let detail = if mining_arena_id.is_some() {
                             store.get_global_factor_detail(&factor_id.to_string())?
                         } else {
                             store.get_factor_detail_in_study(study_id, &factor_id.to_string())?
@@ -1173,7 +1173,7 @@ impl JobManager {
                         })
                     }
                     FactorKind::Lgbm | FactorKind::Linear => {
-                        let detail = if mining_range_id.is_some() {
+                        let detail = if mining_arena_id.is_some() {
                             store.get_global_factor_detail(&factor_id.to_string())?
                         } else {
                             store.get_factor_detail_in_study(study_id, &factor_id.to_string())?
@@ -1244,10 +1244,10 @@ impl JobManager {
                 let report_json = serde_json::to_string(&report)?;
                 let stamp = timestamp(Utc::now());
                 m.db_pool().write_tx(|tx| {
-                    if let Some(range_id) = mining_range_id {
-                        FactorStore::save_factor_eval_in_range_in(
+                    if let Some(arena_id) = mining_arena_id {
+                        FactorStore::save_factor_eval_in_arena_in(
                             tx,
-                            range_id,
+                            arena_id,
                             &factor_id.to_string(),
                             &report,
                         )?;

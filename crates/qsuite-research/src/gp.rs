@@ -69,7 +69,7 @@ pub fn compute_split_dates(
 }
 
 fn build_eval_config(
-    range: &MiningRangeRecord,
+    range: &MiningArenaRecord,
     start: TradeDate,
     end: TradeDate,
 ) -> Result<EvalConfig> {
@@ -197,9 +197,9 @@ pub fn execute_gp_run(
 ) -> Result<GpRunOutcome> {
     let run: GpMiningRunRecord = store.get_gp_mining_run_detail(run_id, None)?.run;
     let range = store
-        .get_mining_range(&run.mining_range_id.to_string())?
-        .range;
-    if range.status != MiningRangeStatus::Active {
+        .get_mining_arena(&run.mining_arena_id.to_string())?
+        .arena;
+    if range.status != MiningArenaStatus::Active {
         return Err(FactorStoreError::Conflict(format!(
             "mining range {:?} is archived and read-only",
             range.name
@@ -254,14 +254,38 @@ pub fn execute_gp_run(
             GpSeedSource::RangeAccepted => None,
         };
         let seeds: Vec<SeedInput> = store
-            .list_accepted_expr_seeds_in_range(range.id, explicit)?
+            .list_accepted_expr_seeds_in_arena(range.id, explicit)?
             .into_iter()
             .map(|(factor_id, expr_toml)| SeedInput {
                 factor_id,
                 expr_toml,
             })
             .collect();
-        let preloaded = store.list_range_canonical_hashes(range.id)?;
+        let mut preloaded = std::collections::HashSet::new();
+        let mut f_cur = None;
+        loop {
+            let page = store.list_arena_factor_hashes(range.id, f_cur, 1000)?;
+            if page.is_empty() {
+                break;
+            }
+            for row in page {
+                f_cur = Some(row.factor_id);
+                preloaded.insert(row.canonical_hash);
+                preloaded.insert(row.oriented_canonical_hash);
+            }
+        }
+        let mut r_cur = None;
+        loop {
+            let page = store.list_arena_rejection_hashes(range.id, r_cur, 1000)?;
+            if page.is_empty() {
+                break;
+            }
+            for row in page {
+                r_cur = Some(row.candidate_id);
+                preloaded.insert(row.canonical_hash);
+                preloaded.insert(row.oriented_canonical_hash);
+            }
+        }
         let (eng, _initial_batch) =
             GpEngine::new(MarketDomain::CnA, config.clone(), &seeds, preloaded)
                 .map_err(|e| invalid(e.to_string()))?;
@@ -273,7 +297,7 @@ pub fn execute_gp_run(
     // after the first generation batch).
     let mut range_fp_hash: Option<String> = None;
     let mut range_fp_rows: Vec<(i64, Vec<u8>)> = Vec::new();
-    let accepted_ids = store.accepted_factor_ids_in_range(range.id)?;
+    let accepted_ids = store.accepted_factor_ids_in_arena(range.id)?;
 
     // 1. Evolution loop strictly on evo_train.
     let mut best_train_icir: Option<f64> = run.best_train_icir;
@@ -631,7 +655,7 @@ pub fn execute_gp_run(
         return Err(invalid("expected CandidatesEvaluated"));
     };
 
-    let existing_in_range: BTreeSet<i64> = accepted_ids.iter().copied().collect();
+    let existing_in_arena: BTreeSet<i64> = accepted_ids.iter().copied().collect();
     let mut res_by_key: BTreeMap<usize, EvalCandidateResult> = cand_out
         .items
         .into_iter()
@@ -718,7 +742,25 @@ pub fn execute_gp_run(
 
         if !eval_res.verdict.passed {
             let diag = serde_json::to_string(&eval_res.verdict).unwrap_or_else(|_| "{}".into());
+            let market = range
+                .market
+                .parse::<MarketDomain>()
+                .map_err(|e| invalid(e.to_string()))?;
+            let compiled = qsuite_factor::compile_expr(market, &res.expr_toml)
+                .map_err(FactorStoreError::Factor)?;
             store.write_tx(|tx| {
+                FactorStore::save_rejected_candidate_in(
+                    tx,
+                    qsuite_factor_store::SaveArenaRejectionCmd {
+                        arena_id: range.id,
+                        checked: &compiled,
+                        origin: qsuite_factor_store::ArenaRejectionOrigin::Gp,
+                        source_model: Some("stgp"),
+                        hypothesis: None,
+                        reason: qsuite_factor_store::ArenaRejectReason::QualityFailed,
+                        summary_json: &diag,
+                    },
+                )?;
                 FactorStore::record_gp_elite_in(
                     tx,
                     run_id,
@@ -752,7 +794,7 @@ pub fn execute_gp_run(
             .check_expr_presence(market, &checked)
             .map(|o| o.map(|m| m.factor_id))?;
         if let Some(fid) = existing_factor_id
-            && existing_in_range.contains(&fid)
+            && existing_in_arena.contains(&fid)
         {
             store.write_tx(|tx| {
                 FactorStore::record_gp_elite_in(
@@ -924,7 +966,7 @@ pub fn execute_gp_run(
             let historical_factors = if suspect_id_vec.is_empty() {
                 Vec::new()
             } else {
-                store.list_accepted_expr_seeds_in_range(range.id, Some(&suspect_id_vec))?
+                store.list_accepted_expr_seeds_in_arena(range.id, Some(&suspect_id_vec))?
             };
             let pos_lookup: BTreeMap<usize, &Gate1Survivor<'_>> =
                 gate1_passed.iter().map(|s| (s.pos, s)).collect();
@@ -1049,7 +1091,25 @@ pub fn execute_gp_run(
                 "threshold": max_corr_limit,
             })
             .to_string();
+            let market = range
+                .market
+                .parse::<MarketDomain>()
+                .map_err(|e| invalid(e.to_string()))?;
+            let compiled = qsuite_factor::compile_expr(market, &expr_toml)
+                .map_err(FactorStoreError::Factor)?;
             store.write_tx(|tx| {
+                FactorStore::save_rejected_candidate_in(
+                    tx,
+                    qsuite_factor_store::SaveArenaRejectionCmd {
+                        arena_id: range.id,
+                        checked: &compiled,
+                        origin: qsuite_factor_store::ArenaRejectionOrigin::Gp,
+                        source_model: Some("stgp"),
+                        hypothesis: None,
+                        reason: qsuite_factor_store::ArenaRejectReason::TooCorrelated,
+                        summary_json: &diag,
+                    },
+                )?;
                 FactorStore::record_gp_elite_in(
                     tx,
                     run_id,
@@ -1090,7 +1150,7 @@ pub fn execute_gp_run(
             entry.train_icir.unwrap_or(0.0),
             val_icir
         );
-        let range_id = range.id;
+        let arena_id = range.id;
         let ancestors = entry.individual.ancestors.clone();
         let report = eval_res.report;
         let max_range_corr = worst_hist
@@ -1108,61 +1168,51 @@ pub fn execute_gp_run(
         let compiled =
             qsuite_factor::compile_expr(market, &expr_toml).map_err(FactorStoreError::Factor)?;
         let outcome = store.write_tx(|tx| {
-            let created = FactorStore::create_factor_in(
-                tx,
-                CreateFactorCmd {
-                    market,
-                    name: None,
-                    description: Some(&desc),
-                    definition: FactorDefinition::Expr {
-                        checked: &compiled,
-                        parents: &ancestors,
-                    },
-                    origin: FactorCreateOrigin::Mined {
-                        source: MinedFactorSource::Gp,
-                        source_model: Some("stgp"),
-                        arena_id: range_id,
-                    },
-                    on_duplicate: DuplicatePolicy::ReuseOriented,
-                },
-            )?;
-            let factor_id = match created {
-                CreateFactorOutcome::Created { factor }
-                | CreateFactorOutcome::ReusedExisting { factor, .. } => factor.id,
-            };
-            let (_, eval_id) = FactorStore::save_factor_eval_in_range_in(
-                tx,
-                range_id,
-                &factor_id.to_string(),
-                &report,
-            )?;
-            FactorStore::upsert_mining_range_factor_in(
-                tx,
-                range_id,
-                factor_id,
-                eval_id,
-                MiningRangeFactorStatus::Accepted,
-                None,
-                MiningRangeFactorOrigin::Gp,
-            )?;
-            if let Some((ref sha, ref fp)) = fp_sha {
-                FactorStore::write_raw_fingerprints_in(
-                    tx,
-                    &[qsuite_factor_store::PreparedRawFingerprint {
-                        factor_id,
+            let neutralize_s = fp_sha.as_ref().map(|(_, fp)| fp.neutralize.to_string());
+            let prepared_fp = match (fp_sha.as_ref(), neutralize_s.as_deref()) {
+                (Some((sha, fp)), Some(neut)) => {
+                    Some(qsuite_factor_store::PreparedRawFingerprint {
+                        factor_id: 0,
                         fp_config_hash: &fp.fp_config_hash,
                         data_latest_date: &fp.data_latest_date,
                         start_date: &fp.start_date,
                         end_date: &fp.end_date,
                         universe: &fp.universe,
-                        neutralize: &fp.neutralize.to_string(),
+                        neutralize: neut,
                         sample_days: fp.sample_days,
                         security_count: fp.security_count,
                         coverage_ratio: fp.coverage_ratio,
                         blob_sha256: sha,
-                    }],
-                )?;
-            }
+                    })
+                }
+                _ => None,
+            };
+            let saved = FactorStore::save_mined_factor_in(
+                tx,
+                qsuite_factor_store::SaveMinedFactorCmd {
+                    arena_id,
+                    factor: CreateFactorCmd {
+                        market,
+                        name: None,
+                        description: Some(&desc),
+                        definition: FactorDefinition::Expr {
+                            checked: &compiled,
+                            parents: &ancestors,
+                        },
+                        origin: FactorCreateOrigin::Mined {
+                            source: MinedFactorSource::Gp,
+                            source_model: Some("stgp"),
+                            arena_id,
+                        },
+                        on_duplicate: DuplicatePolicy::ReuseOriented,
+                    },
+                    eval: qsuite_factor_store::EvalReportPayload::CrossSectional(&report),
+                    fingerprint: prepared_fp.as_ref(),
+                    status: MiningArenaFactorStatus::Accepted,
+                    status_note: None,
+                },
+            )?;
+            let factor_id = saved.factor.id;
             FactorStore::record_gp_elite_in(
                 tx,
                 run_id,

@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone)]
 pub struct CreateGpMiningRunInput<'a> {
-    pub mining_range_id: i64,
+    pub mining_arena_id: i64,
     pub name: &'a str,
     pub config: &'a GpMineConfig,
     pub submitted_by: Option<&'a str>,
@@ -18,8 +18,8 @@ pub struct CreateGpMiningRunInput<'a> {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GpMiningRunRecord {
     pub task_id: i64,
-    pub mining_range_id: i64,
-    pub mining_range_name: String,
+    pub mining_arena_id: i64,
+    pub mining_arena_name: String,
     pub market: String,
     pub name: String,
     pub config_hash: String,
@@ -115,7 +115,7 @@ pub struct InsertGpEliteInput<'a> {
 }
 
 const GP_RUN_SELECT: &str = "SELECT
-    r.task_id, r.mining_range_id, mr.name AS mining_range_name, mr.market,
+    r.task_id, r.mining_arena_id, mr.name AS mining_arena_name, mr.market,
     r.name, r.config_hash, r.config_json, r.seed_mode, r.rng_seed,
     r.generations_total, r.generations_completed, r.population_size,
     r.total_evaluated, r.total_dedup_skipped, r.hall_of_fame_size,
@@ -125,7 +125,7 @@ const GP_RUN_SELECT: &str = "SELECT
     t.started_at, r.created_at, t.updated_at, t.finished_at
     FROM gp_mining_runs r
     INNER JOIN tasks t ON t.task_id = r.task_id
-    INNER JOIN mining_ranges mr ON mr.id = r.mining_range_id
+    INNER JOIN mining_arenas mr ON mr.id = r.mining_arena_id
     LEFT JOIN task_stats ts ON ts.task_id = r.task_id";
 
 fn read_gp_run(row: &rusqlite::Row<'_>) -> rusqlite::Result<GpMiningRunRecord> {
@@ -135,8 +135,8 @@ fn read_gp_run(row: &rusqlite::Row<'_>) -> rusqlite::Result<GpMiningRunRecord> {
     })?;
     Ok(GpMiningRunRecord {
         task_id: row.get(0)?,
-        mining_range_id: row.get(1)?,
-        mining_range_name: row.get(2)?,
+        mining_arena_id: row.get(1)?,
+        mining_arena_name: row.get(2)?,
         market: row.get(3)?,
         name: row.get(4)?,
         config_hash: row.get(5)?,
@@ -227,8 +227,8 @@ impl FactorStore {
         input: CreateGpMiningRunInput<'_>,
     ) -> Result<GpMiningRunRecord> {
         input.config.validate().map_err(InvalidInput)?;
-        let range = mining_ranges::load_mining_range(tx, input.mining_range_id)?;
-        mining_ranges::require_active_range(&range)?;
+        let range = mining_arenas::load_mining_arena(tx, input.mining_arena_id)?;
+        mining_arenas::require_active_arena(&range)?;
         if range.market != MarketDomain::CnA.as_str() {
             return Err(InvalidInput(
                 "GP mining currently supports cn_a mining ranges only".into(),
@@ -268,7 +268,7 @@ impl FactorStore {
         let config_hash = input.config.config_hash();
         tx.execute(
             "INSERT INTO gp_mining_runs(
-                task_id, mining_range_id, name, config_hash, config_json,
+                task_id, mining_arena_id, name, config_hash, config_json,
                 seed_mode, rng_seed, generations_total, generations_completed,
                 population_size, created_at, updated_at
             ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,0,?9,?10,?10)",
@@ -416,7 +416,7 @@ impl FactorStore {
 
     pub fn list_gp_mining_runs(
         &self,
-        range_id: Option<i64>,
+        arena_id: Option<i64>,
         market: Option<MarketDomain>,
         status: Option<&str>,
         limit: usize,
@@ -430,7 +430,7 @@ impl FactorStore {
         let offset_i = i64::try_from(offset).unwrap_or(0);
         let mut stmt = conn.prepare(&format!(
             "{GP_RUN_SELECT}
-             WHERE (?1 IS NULL OR r.mining_range_id = ?1)
+             WHERE (?1 IS NULL OR r.mining_arena_id = ?1)
                AND (?2 IS NULL OR mr.market = ?2)
                AND (?3 IS NULL OR t.status = ?3)
              ORDER BY r.task_id DESC
@@ -438,7 +438,7 @@ impl FactorStore {
         ))?;
         let rows = stmt
             .query_map(
-                params![range_id, market_str, status, limit_i, offset_i],
+                params![arena_id, market_str, status, limit_i, offset_i],
                 read_gp_run,
             )?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -448,14 +448,14 @@ impl FactorStore {
     pub fn get_gp_mining_run_detail(
         &self,
         task_id: i64,
-        expected_range_id: Option<i64>,
+        expected_arena_id: Option<i64>,
     ) -> Result<GpMiningRunDetail> {
         let conn = self
             .open_ro_if_exists()?
             .ok_or_else(|| NotFound(format!("gp mining run #{task_id}")))?;
         let run = Self::get_gp_mining_run_in(&conn, task_id)?;
-        if let Some(expected) = expected_range_id
-            && run.mining_range_id != expected
+        if let Some(expected) = expected_arena_id
+            && run.mining_arena_id != expected
         {
             return Err(NotFound(format!(
                 "gp mining run #{task_id} not found in mining range #{expected}"
@@ -491,9 +491,9 @@ impl FactorStore {
         })
     }
 
-    pub fn list_accepted_expr_seeds_in_range(
+    pub fn list_accepted_expr_seeds_in_arena(
         &self,
-        range_id: i64,
+        arena_id: i64,
         explicit_ids: Option<&[i64]>,
     ) -> Result<Vec<(i64, String)>> {
         let Some(conn) = self.open_ro_if_exists()? else {
@@ -503,7 +503,7 @@ impl FactorStore {
             if ids.is_empty() {
                 return Ok(Vec::new());
             }
-            let range = mining_ranges::load_mining_range(&conn, range_id)?;
+            let range = mining_arenas::load_mining_arena(&conn, arena_id)?;
             let market = range
                 .market
                 .parse::<MarketDomain>()
@@ -525,31 +525,31 @@ impl FactorStore {
         }
         let mut stmt = conn.prepare(
             "SELECT f.id, f.expr_toml
-             FROM mining_range_factors rf
+             FROM mining_arena_factors rf
              INNER JOIN factors f ON f.id = rf.factor_id
-             WHERE rf.range_id = ?1 AND rf.status = 'accepted' AND f.kind = 'expr'
+             WHERE rf.arena_id = ?1 AND rf.status = 'accepted' AND f.kind = 'expr'
              ORDER BY f.id ASC",
         )?;
         let rows = stmt
-            .query_map([range_id], |r| {
+            .query_map([arena_id], |r| {
                 Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
     }
 
-    pub fn list_range_canonical_hashes(&self, range_id: i64) -> Result<Vec<String>> {
+    pub fn list_range_canonical_hashes(&self, arena_id: i64) -> Result<Vec<String>> {
         let Some(conn) = self.open_ro_if_exists()? else {
             return Ok(Vec::new());
         };
         let mut stmt = conn.prepare(
             "SELECT DISTINCT f.canonical_hash
-             FROM mining_range_factors rf
+             FROM mining_arena_factors rf
              INNER JOIN factors f ON f.id = rf.factor_id
-             WHERE rf.range_id = ?1 AND f.kind = 'expr' AND f.canonical_hash IS NOT NULL",
+             WHERE rf.arena_id = ?1 AND f.kind = 'expr' AND f.canonical_hash IS NOT NULL",
         )?;
         let rows = stmt
-            .query_map([range_id], |r| r.get::<_, String>(0))?
+            .query_map([arena_id], |r| r.get::<_, String>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
     }

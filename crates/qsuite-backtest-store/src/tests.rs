@@ -236,7 +236,7 @@ fn write_mining_runs(path: &Path, model: &str) {
     let store = FactorStore::open_pool_default(path).unwrap();
     for _ in 0..WRITES {
         store
-            .create_mining_run_in_range(
+            .create_mining_run_in_arena(
                 1,
                 CreateMiningRunInput {
                     model,
@@ -267,7 +267,7 @@ fn concurrent_readers_and_stores_share_one_database() {
     let factors = FactorStore::open_pool_default(&path).unwrap();
     seed_study(&factors, "default");
     let range = factors
-        .create_mining_range(qsuite_factor_store::CreateMiningRangeInput {
+        .create_mining_arena(qsuite_factor_store::CreateMiningArenaInput {
             market: "cn_a",
             bar_interval: "1d",
             fee_bps: 0.0,
@@ -324,7 +324,7 @@ fn concurrent_readers_and_stores_share_one_database() {
                     let title = format!("job {worker}/{index}");
                     let job = jobs
                         .submit_mining_job(SubmitMiningJobRequest {
-                            mining_range_id: range.id,
+                            mining_arena_id: range.id,
                             title: Some(title.clone()),
                             config_toml: Some("[llm]".into()),
                             config_path: None,

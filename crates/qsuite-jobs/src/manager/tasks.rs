@@ -543,19 +543,25 @@ impl TaskExecutor for GruExecutor {
         cp: &TaskCheckpoint,
     ) -> Result<()> {
         let expected: String = db.query_row(
-            "SELECT json_object('mining_range_id',mining_range_id,'segment',segment_seq,'config_hash',config_hash,'trials_total',trials_total) FROM gru_mining_runs WHERE task_id=?",
+            "SELECT json_object('mining_arena_id',mining_arena_id,'segment',segment_seq,'config_hash',config_hash,'trials_total',trials_total) FROM gru_mining_runs WHERE task_id=?",
             [task_id],
             |r| r.get(0),
         )?;
         let mut cursor = checkpoint_inputs(self.kind(), cp)?;
         let expected_val = serde_json::from_str::<serde_json::Value>(&expected)?;
-        if let Some(obj) = cursor.as_object_mut()
-            && !obj.contains_key("mining_range_id")
-            && expected_val
-                .get("mining_range_id")
-                .is_some_and(serde_json::Value::is_null)
-        {
-            obj.insert("mining_range_id".into(), serde_json::Value::Null);
+        if let Some(obj) = cursor.as_object_mut() {
+            if !obj.contains_key("mining_arena_id")
+                && let Some(legacy) = obj.remove("mining_range_id")
+            {
+                obj.insert("mining_arena_id".into(), legacy);
+            }
+            if !obj.contains_key("mining_arena_id")
+                && expected_val
+                    .get("mining_arena_id")
+                    .is_some_and(serde_json::Value::is_null)
+            {
+                obj.insert("mining_arena_id".into(), serde_json::Value::Null);
+            }
         }
         if cursor != expected_val {
             return Err(JobsError::Invalid(
@@ -1434,7 +1440,7 @@ pub(crate) fn initial_checkpoint_cursor_in(
     match kind {
         TaskKind::FactorSet => tx.query_row(FACTOR_SET_INPUTS, [task_id], |r| r.get(0)),
         TaskKind::Gru => tx.query_row(
-            "SELECT json_object('mining_range_id',mining_range_id,'segment',segment_seq,'config_hash',config_hash,'trials_total',trials_total) FROM gru_mining_runs WHERE task_id=?",
+            "SELECT json_object('mining_arena_id',mining_arena_id,'segment',segment_seq,'config_hash',config_hash,'trials_total',trials_total) FROM gru_mining_runs WHERE task_id=?",
             [task_id],
             |r| r.get(0),
         ),
@@ -1591,13 +1597,13 @@ impl TaskManager {
             }
             match action {
                 MiningLlmReconcileAction::DiscardAndResume => {
-                    let range_id: i64 = tx.query_row(
-                        "SELECT mining_range_id FROM jobs WHERE task_id = ?1",
+                    let arena_id: i64 = tx.query_row(
+                        "SELECT mining_arena_id FROM jobs WHERE task_id = ?1",
                         [task_id],
                         |r| r.get(0),
                     )?;
-                    let range = FactorStore::resolve_mining_range_in(tx, &range_id.to_string())?;
-                    if range.status != qsuite_factor_store::MiningRangeStatus::Active {
+                    let range = FactorStore::resolve_mining_arena_in(tx, &arena_id.to_string())?;
+                    if range.status != qsuite_factor_store::MiningArenaStatus::Active {
                         return Err(conflict(task_id));
                     }
                     tx.execute(
@@ -1715,16 +1721,16 @@ impl TaskManager {
                 };
                 if let Some(table)=table && !tx.prepare(&format!("SELECT 1 FROM {table} WHERE task_id=? AND segment_seq=?"))?.exists(params![id,study.current_segment_seq])?{return Err(conflict(id))}
             } else {
-                let range_id: Option<i64> = match old.kind {
-                    TaskKind::Mining => tx.query_row("SELECT mining_range_id FROM jobs WHERE task_id=?", [id], |r| r.get(0)).optional()?,
-                    TaskKind::Gru => tx.query_row("SELECT mining_range_id FROM gru_mining_runs WHERE task_id=?", [id], |r| r.get(0)).optional()?.flatten(),
-                    TaskKind::Gp => tx.query_row("SELECT mining_range_id FROM gp_mining_runs WHERE task_id=?", [id], |r| r.get(0)).optional()?,
-                    TaskKind::FactorEval => tx.query_row("SELECT mining_range_id FROM factor_eval_tasks WHERE task_id=?", [id], |r| r.get(0)).optional()?.flatten(),
+                let arena_id: Option<i64> = match old.kind {
+                    TaskKind::Mining => tx.query_row("SELECT mining_arena_id FROM jobs WHERE task_id=?", [id], |r| r.get(0)).optional()?,
+                    TaskKind::Gru => tx.query_row("SELECT mining_arena_id FROM gru_mining_runs WHERE task_id=?", [id], |r| r.get(0)).optional()?.flatten(),
+                    TaskKind::Gp => tx.query_row("SELECT mining_arena_id FROM gp_mining_runs WHERE task_id=?", [id], |r| r.get(0)).optional()?,
+                    TaskKind::FactorEval => tx.query_row("SELECT mining_arena_id FROM factor_eval_tasks WHERE task_id=?", [id], |r| r.get(0)).optional()?.flatten(),
                     _ => None,
                 };
-                if let Some(rid) = range_id {
-                    let range = FactorStore::resolve_mining_range_in(tx, &rid.to_string())?;
-                    if range.status != qsuite_factor_store::MiningRangeStatus::Active {
+                if let Some(rid) = arena_id {
+                    let range = FactorStore::resolve_mining_arena_in(tx, &rid.to_string())?;
+                    if range.status != qsuite_factor_store::MiningArenaStatus::Active {
                         return Err(conflict(id));
                     }
                 } else if matches!(old.kind, TaskKind::Mining | TaskKind::Gru | TaskKind::Gp | TaskKind::FactorEval) {
@@ -1734,13 +1740,13 @@ impl TaskManager {
             let sql=match old.kind{
                 TaskKind::Gru=>{
                     tx.execute("UPDATE tasks SET progress_unit='试验', progress_total=?2 WHERE task_id=?1",params![new, old.progress_total])?;
-                    Some("INSERT INTO gru_mining_runs(task_id,mining_range_id,study_id,segment_seq,config_hash,config_toml,trials_total,total_accepted)
-                          SELECT ?1,mining_range_id,study_id,segment_seq,config_hash,config_toml,trials_total,0 FROM gru_mining_runs WHERE task_id=?3")
+                    Some("INSERT INTO gru_mining_runs(task_id,mining_arena_id,study_id,segment_seq,config_hash,config_toml,trials_total,total_accepted)
+                          SELECT ?1,mining_arena_id,study_id,segment_seq,config_hash,config_toml,trials_total,0 FROM gru_mining_runs WHERE task_id=?3")
                 }
                 TaskKind::Gp=>{
                     tx.execute("UPDATE tasks SET stage='gp_seeding', progress_unit='generations', progress_total=?2 WHERE task_id=?1",params![new, old.progress_total])?;
-                    Some("INSERT INTO gp_mining_runs(task_id,mining_range_id,name,config_hash,config_json,seed_mode,rng_seed,generations_total,generations_completed,population_size,created_at,updated_at)
-                          SELECT ?1,mining_range_id,name,config_hash,config_json,seed_mode,rng_seed,generations_total,0,population_size,?2,?2 FROM gp_mining_runs WHERE task_id=?3")
+                    Some("INSERT INTO gp_mining_runs(task_id,mining_arena_id,name,config_hash,config_json,seed_mode,rng_seed,generations_total,generations_completed,population_size,created_at,updated_at)
+                          SELECT ?1,mining_arena_id,name,config_hash,config_json,seed_mode,rng_seed,generations_total,0,population_size,?2,?2 FROM gp_mining_runs WHERE task_id=?3")
                 }
                 TaskKind::FactorSet=>{
                     if tx.execute("INSERT INTO study_factor_set_tasks(task_id,study_id,set_id,segment_seq)
@@ -1759,8 +1765,8 @@ impl TaskManager {
                 }
                 TaskKind::Mining=>{
                     tx.execute("UPDATE tasks SET progress_unit='轮' WHERE task_id=?",[new])?;
-                    tx.execute("INSERT INTO jobs(task_id,pricing_model,currency,max_cost_per_factor,window_secs,max_total_cost,max_total_output_tokens,model_id,reasoning_effort,mining_range_id,config_toml)
-                    SELECT ?1,pricing_model,currency,max_cost_per_factor,window_secs,max_total_cost,max_total_output_tokens,model_id,reasoning_effort,mining_range_id,config_toml FROM jobs WHERE task_id=?3",params![new,stamp,id])?;
+                    tx.execute("INSERT INTO jobs(task_id,pricing_model,currency,max_cost_per_factor,window_secs,max_total_cost,max_total_output_tokens,model_id,reasoning_effort,mining_arena_id,config_toml)
+                    SELECT ?1,pricing_model,currency,max_cost_per_factor,window_secs,max_total_cost,max_total_output_tokens,model_id,reasoning_effort,mining_arena_id,config_toml FROM jobs WHERE task_id=?3",params![new,stamp,id])?;
                     None
                 }
                 TaskKind::Curation=>{
@@ -1806,8 +1812,8 @@ impl TaskManager {
                         SELECT ?1,study_id,segment_seq,?4,strategy_id,strategy_build_id,request_json FROM backtest_tasks WHERE task_id=?3",params![new,stamp,id,resolved_name])?!=1{return Err(conflict(id))}
                     None
                 }
-                TaskKind::FactorEval=>Some("INSERT INTO factor_eval_tasks(task_id,mining_range_id,study_id,segment_seq,factor_id,target_kind,request_json,created_at,updated_at)
-                    SELECT ?1,mining_range_id,study_id,segment_seq,factor_id,target_kind,request_json,?2,?2 FROM factor_eval_tasks WHERE task_id=?3"),
+                TaskKind::FactorEval=>Some("INSERT INTO factor_eval_tasks(task_id,mining_arena_id,study_id,segment_seq,factor_id,target_kind,request_json,created_at,updated_at)
+                    SELECT ?1,mining_arena_id,study_id,segment_seq,factor_id,target_kind,request_json,?2,?2 FROM factor_eval_tasks WHERE task_id=?3"),
                 TaskKind::SegmentEval=>{
                     let (study_id, segment_seq, raw_ids): (i64, i32, String) = tx.query_row(
                         "SELECT study_id, segment_seq, factor_ids_json FROM study_segment_eval_tasks WHERE task_id=?1",
@@ -2324,7 +2330,7 @@ mod tests {
 
         let gru_run = factors
             .create_gru_mining_run(qsuite_factor_store::CreateGruMiningRunInput {
-                mining_range_id: None,
+                mining_arena_id: None,
                 study_id: Some(study.id),
                 segment_seq: Some(1),
                 trials_total: 1,
@@ -2364,9 +2370,9 @@ mod tests {
             .validate_checkpoint(&db, &manager, gru_run.id, &g_cp)
             .unwrap();
 
-        // Legacy GRU row missing mining_range_id (when expected is NULL) still passes.
+        // Legacy GRU row missing mining_arena_id (when expected is NULL) still passes.
         let mut legacy = g_obj.clone();
-        legacy.as_object_mut().unwrap().remove("mining_range_id");
+        legacy.as_object_mut().unwrap().remove("mining_arena_id");
         let legacy_cp = TaskCheckpoint {
             cursor_json: legacy.to_string(),
             ..g_cp.clone()

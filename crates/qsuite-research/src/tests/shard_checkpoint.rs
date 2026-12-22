@@ -180,7 +180,7 @@ fn gru_sharded_config() -> RunConfig {
 fn queue_gru_range(f: &Fixture, name: &str, cfg: &RunConfig) -> i64 {
     let range = f
         .store
-        .create_mining_range(CreateMiningRangeInput {
+        .create_mining_arena(CreateMiningArenaInput {
             market: "cn_a",
             bar_interval: "1d",
             fee_bps: 0.0,
@@ -197,7 +197,7 @@ fn queue_gru_range(f: &Fixture, name: &str, cfg: &RunConfig) -> i64 {
         .unwrap();
     f.store
         .create_gru_mining_run(CreateGruMiningRunInput {
-            mining_range_id: Some(range.id),
+            mining_arena_id: Some(range.id),
             study_id: None,
             segment_seq: None,
             trials_total: 1,

@@ -25,7 +25,7 @@ function candidate(attempt: GruMiningAttemptRecord) {
 }
 
 export default function GruRunDrawer({
-  rangeId,
+  arenaId,
   studyId,
   id,
   onClose,
@@ -33,7 +33,7 @@ export default function GruRunDrawer({
   notify,
   canEdit,
 }: {
-  rangeId?: number;
+  arenaId?: number;
   studyId?: number;
   id: number;
   onClose: () => void;
@@ -41,12 +41,12 @@ export default function GruRunDrawer({
   notify: Notify;
   canEdit: boolean;
 }) {
-  const isRange = rangeId != null;
+  const isRange = arenaId != null;
   const read = useCallback(
     (signal: AbortSignal) => isRange
-      ? api.rangeGruRunDetail(rangeId, id, signal)
+      ? api.rangeGruRunDetail(arenaId, id, signal)
       : api.studyGruCombineDetail(studyId!, id, signal),
-    [isRange, rangeId, studyId, id],
+    [isRange, arenaId, studyId, id],
   );
   const { data, error, retry, loading } = useQuery(read, { interval });
   const [selected, select] = useState<number>();
@@ -57,7 +57,7 @@ export default function GruRunDrawer({
     setBusy(true);
     setFailure(undefined);
     try {
-      if (isRange) await api.cancelRangeGruRun(rangeId, id);
+      if (isRange) await api.cancelRangeGruRun(arenaId, id);
       else await api.cancelStudyGruCombine(studyId!, id);
       retry();
       onChanged();
@@ -121,7 +121,7 @@ export default function GruRunDrawer({
       {selected !== undefined && (
         <FactorDrawer
           studyId={isRange ? undefined : studyId}
-          rangeContext={isRange ? { rangeId, rangeName: `靶场 #${rangeId}` } : undefined}
+          rangeContext={isRange ? { arenaId, arenaName: `靶场 #${arenaId}` } : undefined}
           id={selected}
           canEditStatus={!isRange && canEdit}
           notify={notify}

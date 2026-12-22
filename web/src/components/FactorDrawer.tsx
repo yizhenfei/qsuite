@@ -3,11 +3,11 @@ import type { FormEvent, ReactNode } from 'react';
 import { api } from '../api/client';
 import type {
   CurationAssetScope, CurationOverride, CurationVerdict, FactorCurationRecord,
-  FactorEvalWithDetail, FactorFullDetail, FactorKind, FactorRangeMembership, FactorRecord, FactorSource,
-  FactorStatus, GruFactorSpec, LgbmFactorSpec, MarketDomain, MiningRangeFactorStatus, QuantileSummary,
+  FactorEvalWithDetail, FactorFullDetail, FactorKind, FactorArenaMembership, FactorRecord, FactorSource,
+  FactorStatus, GruFactorSpec, LgbmFactorSpec, MarketDomain, MiningArenaFactorStatus, QuantileSummary,
   RelatedFactorSummary, UpdateFactor,
 } from '../api/types';
-import { miningRangeFactorOriginLabels, miningRangeFactorStatusLabels } from './ConsoleUI';
+import { miningArenaFactorOriginLabels, miningArenaFactorStatusLabels } from './ConsoleUI';
 import { Dialog, Empty, ErrorText, dateLabel, errorMessage, useQuery } from './ui';
 import CombineDiffCard from './CombineDiffCard';
 import { features, losses } from './gru';
@@ -188,9 +188,9 @@ function RangeMembershipsCard({
   busy,
   onToggle,
 }: {
-  memberships: FactorRangeMembership[];
+  memberships: FactorArenaMembership[];
   busy: boolean;
-  onToggle: (rangeId: number, next: MiningRangeFactorStatus) => void;
+  onToggle: (arenaId: number, next: MiningArenaFactorStatus) => void;
 }) {
   if (!memberships.length) return null;
   return (
@@ -198,22 +198,22 @@ function RangeMembershipsCard({
       <h3>所属挖掘靶场（排斥圈）</h3>
       <div style={{ display: 'grid', gap: 8 }}>
         {memberships.map((m) => {
-          const next: MiningRangeFactorStatus = m.status === 'accepted' ? 'rejected' : 'accepted';
+          const next: MiningArenaFactorStatus = m.status === 'accepted' ? 'rejected' : 'accepted';
           return (
-            <div key={m.range_id} className="toolbar" style={{ padding: 0 }}>
+            <div key={m.arena_id} className="toolbar" style={{ padding: 0 }}>
               <span>
-                <strong className="mono">{m.range_name}</strong>
+                <strong className="mono">{m.arena_name}</strong>
                 <span className="muted mono"> ({m.start_date} ~ {m.end_date})</span>
-                <span className="muted"> · {miningRangeFactorOriginLabels[m.origin]} · </span>
+                <span className="muted"> · {miningArenaFactorOriginLabels[m.origin]} · </span>
                 <span className={m.status === 'accepted' ? 'green' : 'muted'}>
-                  {miningRangeFactorStatusLabels[m.status]}
+                  {miningArenaFactorStatusLabels[m.status]}
                 </span>
               </span>
               <button
                 type="button"
                 className="button"
                 disabled={busy}
-                onClick={() => onToggle(m.range_id, next)}
+                onClick={() => onToggle(m.arena_id, next)}
               >
                 {m.status === 'accepted' ? '移出排斥圈' : '纳入排斥圈'}
               </button>
@@ -236,7 +236,7 @@ function Overview({
   navigate: (id: number) => void;
   busy: boolean;
   setOverride: (value: CurationOverride | null) => void;
-  onToggleRange: (rangeId: number, next: MiningRangeFactorStatus) => void;
+  onToggleRange: (arenaId: number, next: MiningArenaFactorStatus) => void;
 }) {
   const { factor, parents, children, evals } = detail;
   const [copyFeedback, setCopyFeedback] = useState('');
@@ -250,7 +250,7 @@ function Overview({
         <CurationCard curation={detail.curation} navigate={navigate} busy={busy} setOverride={setOverride} />
       )}
       <RangeMembershipsCard
-        memberships={detail.range_memberships ?? []}
+        memberships={detail.arena_memberships ?? []}
         busy={busy}
         onToggle={onToggleRange}
       />
@@ -659,7 +659,7 @@ export default function FactorDrawer({
   onOpenImportance?: (factorId: number) => void;
   studyId?: number;
   market?: MarketDomain;
-  rangeContext?: { rangeId: number; rangeName: string };
+  rangeContext?: { arenaId: number; arenaName: string };
   canEditStatus?: boolean;
   id: number;
   notify: Notify;
@@ -672,12 +672,12 @@ export default function FactorDrawer({
   const readFactor = useCallback((signal: AbortSignal) => api.factor(id, signal, studyId), [id, studyId]);
   const detail = useQuery(readFactor);
   const readRanges = useCallback(
-    (signal: AbortSignal) => api.miningRanges({ market: market ?? 'cn_a', status: 'active', limit: 200 }, signal),
+    (signal: AbortSignal) => api.miningArenas({ market: market ?? 'cn_a', status: 'active', limit: 200 }, signal),
     [market],
   );
   const rangesQuery = useQuery(readRanges, { enabled: isGlobal });
-  const activeRanges = rangesQuery.data?.items.map((item) => item.range) ?? [];
-  const [evalRangeId, setEvalRangeId] = useState<string>(rangeContext ? String(rangeContext.rangeId) : '');
+  const activeRanges = rangesQuery.data?.items.map((item) => item.arena) ?? [];
+  const [evalRangeId, setEvalRangeId] = useState<string>(rangeContext ? String(rangeContext.arenaId) : '');
   const [requestedTab, setTab] = useState(initialTab);
   const [editing, setEditing] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -723,16 +723,16 @@ export default function FactorDrawer({
     }
   }
 
-  async function toggleRangeMembership(rangeId: number, next: MiningRangeFactorStatus) {
+  async function toggleRangeMembership(arenaId: number, next: MiningArenaFactorStatus) {
     if (busy) return;
     setBusy(true);
     setActionError(undefined);
     setFeedback('');
     try {
-      await api.updateMiningRangeFactorStatus(rangeId, id, { status: next });
+      await api.updateMiningArenaFactorStatus(arenaId, id, { status: next });
       detail.retry();
       onUpdated();
-      const message = next === 'accepted' ? `已将因子 #${id} 纳入靶场 #${rangeId} 排斥圈` : `已将因子 #${id} 移出靶场 #${rangeId} 排斥圈`;
+      const message = next === 'accepted' ? `已将因子 #${id} 纳入靶场 #${arenaId} 排斥圈` : `已将因子 #${id} 移出靶场 #${arenaId} 排斥圈`;
       setFeedback(message);
       notify(message);
     } catch (error) {
@@ -749,7 +749,7 @@ export default function FactorDrawer({
     setActionError(undefined);
     setFeedback('');
     try {
-      const job = await api.submitRangeFactorEval(target, {
+      const job = await api.submitArenaFactorEval(target, {
         factor: String(id),
       });
       const message = `已提交靶场评测任务 #${job.task_id}`;

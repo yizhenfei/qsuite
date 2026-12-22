@@ -8,7 +8,7 @@ import type {
   FactorSortOrder,
   FactorStatus,
   MarketDomain,
-  MiningRangeRecord,
+  MiningArenaRecord,
   StudyRecord,
 } from '../api/types';
 import FactorDrawer, {
@@ -173,7 +173,7 @@ export default function FactorsView({
 
   const [filters, setFilters] = useState<Filters>(() => ({
     segment_seq: study ? (phaseSeq(study, 'factor_screening') ?? study.current_segment_seq) : undefined,
-    mining_range_id: isGlobal ? initialRangeId : undefined,
+    mining_arena_id: isGlobal ? initialRangeId : undefined,
     status: isGlobal ? undefined : statusTab,
     sort: isGlobal ? 'updated_at' : 'fitness',
     order: 'desc',
@@ -193,16 +193,16 @@ export default function FactorsView({
 
   useEffect(() => {
     if (isGlobal) {
-      setFilters((current) => ({ ...current, mining_range_id: initialRangeId, offset: 0 }));
+      setFilters((current) => ({ ...current, mining_arena_id: initialRangeId, offset: 0 }));
     }
   }, [effectiveMarket, initialRangeId, isGlobal]);
 
   const readRanges = useCallback(
-    (signal: AbortSignal) => api.miningRanges({ market: effectiveMarket, limit: 200 }, signal),
+    (signal: AbortSignal) => api.miningArenas({ market: effectiveMarket, limit: 200 }, signal),
     [effectiveMarket],
   );
   const rangesQuery = useQuery(readRanges, { enabled: isGlobal });
-  const ranges = rangesQuery.data?.items.map((item) => item.range) ?? [];
+  const ranges = rangesQuery.data?.items.map((item) => item.arena) ?? [];
 
   const readFactors = useCallback(
     (signal: AbortSignal) => api.factors(
@@ -349,8 +349,8 @@ export default function FactorsView({
               <option value="gp">GP 演化</option>
               <option value="manual">人工研究</option>
             </select>
-            <select aria-label="所属靶场" value={filters.mining_range_id ?? ''} onChange={(event) =>
-              changeFilters({ mining_range_id: event.target.value ? Number(event.target.value) : undefined })}>
+            <select aria-label="所属靶场" value={filters.mining_arena_id ?? ''} onChange={(event) =>
+              changeFilters({ mining_arena_id: event.target.value ? Number(event.target.value) : undefined })}>
               <option value="">全部靶场</option>
               {ranges.map((r) => (
                 <option key={r.id} value={r.id}>{r.name}</option>

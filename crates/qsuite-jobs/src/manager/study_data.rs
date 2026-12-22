@@ -512,7 +512,7 @@ impl JobManager {
                 let res_json = serde_json::to_string(&res)?;
                 tx.execute(
                     "INSERT INTO factor_eval_tasks(
-                        task_id, mining_range_id, study_id, segment_seq, factor_id,
+                        task_id, mining_arena_id, study_id, segment_seq, factor_id,
                         target_kind, request_json, result_summary_json, created_at, updated_at
                     ) VALUES (?1, NULL, ?2, ?3, NULL, 'expr', ?4, ?5, ?6, ?6)",
                     params![
@@ -535,7 +535,7 @@ impl JobManager {
             } else {
                 tx.execute(
                     "INSERT INTO factor_eval_tasks(
-                        task_id, mining_range_id, study_id, segment_seq, factor_id,
+                        task_id, mining_arena_id, study_id, segment_seq, factor_id,
                         target_kind, request_json, created_at, updated_at
                     ) VALUES (?1, NULL, ?2, ?3, NULL, 'expr', ?4, ?5, ?5)",
                     params![

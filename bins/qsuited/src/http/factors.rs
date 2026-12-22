@@ -44,8 +44,8 @@ struct ListFactorsParams {
     study_id: Option<i64>,
     segment_seq: Option<i32>,
     market: Option<String>,
-    #[serde(alias = "range")]
-    mining_range_id: Option<i64>,
+    #[serde(alias = "arena")]
+    mining_arena_id: Option<i64>,
     #[serde(alias = "curation")]
     verdict: Option<String>,
     kind: Option<FactorKind>,
@@ -103,7 +103,7 @@ async fn list_factors(
             .as_deref()
             .and_then(non_blank)
             .map(str::to_owned),
-        range_id: params.mining_range_id,
+        arena_id: params.mining_arena_id,
         verdict: params
             .verdict
             .as_deref()

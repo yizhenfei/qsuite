@@ -107,7 +107,7 @@ pub(super) struct Check {
     #[serde(default)]
     study: Option<String>,
     #[serde(default, alias = "range")]
-    mining_range: Option<String>,
+    mining_arena: Option<String>,
 }
 
 pub(super) async fn check(
@@ -129,12 +129,12 @@ pub(super) async fn check(
                 )
             })?
         } else if let Some(target) = body
-            .mining_range
+            .mining_arena
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            let range = manager.factor_store().get_mining_range(target)?.range;
+            let range = manager.factor_store().get_mining_arena(target)?.arena;
             range.market.parse::<MarketDomain>().map_err(|_| {
                 ApiError(
                     StatusCode::BAD_REQUEST,

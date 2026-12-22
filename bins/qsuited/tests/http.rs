@@ -426,7 +426,7 @@ Ok(tx.last_insert_rowid())
         "web_combo_retry_2"
     );
 
-    let range_id = create_mining_range(&r, "tasks_range", "all-stock").await;
+    let range_id = create_mining_arena(&r, "tasks_range", "all-stock").await;
     let (cny_job_id, usd_job_id) = m
         .db_pool()
         .write_tx(|tx| -> Result<(i64, i64), qsuite_jobs::JobsError> {
@@ -438,7 +438,7 @@ Ok(tx.last_insert_rowid())
                 )?;
                 let tid = tx.last_insert_rowid();
                 tx.execute(
-                    "INSERT INTO jobs(task_id,pricing_model,currency,max_cost_per_factor,window_secs,max_total_cost,total_cost,total_rounds,mining_range_id,config_toml)
+                    "INSERT INTO jobs(task_id,pricing_model,currency,max_cost_per_factor,window_secs,max_total_cost,total_cost,total_rounds,mining_arena_id,config_toml)
                      VALUES(?1,'deepseek-chat',?2,'',3600,'0.25','0.296',2,?3,'[llm]')",
                     params![tid, currency, range_id],
                 )?;
@@ -615,7 +615,7 @@ fn factor_library(manager: &JobManager) -> (i64, i64) {
     let store = FactorStore::open_pool_default(manager.layout().db_path()).unwrap();
     let study_id = store.resolve_study(None).unwrap().id;
     let range = store
-        .create_mining_range(qsuite_factor_store::CreateMiningRangeInput {
+        .create_mining_arena(qsuite_factor_store::CreateMiningArenaInput {
             market: "cn_a",
             bar_interval: "1d",
             fee_bps: 0.0,
@@ -2199,12 +2199,12 @@ async fn mining_settings_apply_to_new_jobs_only() {
     let mut model = manager.store().get_model(1).unwrap().input;
     model.default_batch_size = Some(7);
     manager.store().update_model(1, &model).unwrap();
-    let range = create_mining_range(&router, "defaults_range", "all-stock").await;
+    let range = create_mining_arena(&router, "defaults_range", "all-stock").await;
     let job = api(
         &router,
         Method::POST,
         "/api/jobs",
-        Some(json!({"mining_range_id":range,"model_id":1,"config_toml":"[llm]","cost_policy":{"max_total_cost":"10"}})),
+        Some(json!({"mining_arena_id":range,"model_id":1,"config_toml":"[llm]","cost_policy":{"max_total_cost":"10"}})),
         StatusCode::ACCEPTED,
     )
     .await;
@@ -2231,7 +2231,7 @@ async fn mining_settings_apply_to_new_jobs_only() {
         &router,
         Method::POST,
         "/api/jobs",
-        Some(json!({"mining_range_id":range,"model_id":1,"config_toml":"[llm]\nbatch_size=8\n[eval]\nend_date=''\n[gate1_quality]\nmin_ir=0.8\n[budget]\nmax_total_tokens=0\n[window_probe]\nenabled=true", "window_secs":60})),
+        Some(json!({"mining_arena_id":range,"model_id":1,"config_toml":"[llm]\nbatch_size=8\n[eval]\nend_date=''\n[gate1_quality]\nmin_ir=0.8\n[budget]\nmax_total_tokens=0\n[window_probe]\nenabled=true", "window_secs":60})),
         StatusCode::BAD_REQUEST,
     )
     .await;
@@ -2240,7 +2240,7 @@ async fn mining_settings_apply_to_new_jobs_only() {
         "expected legacy diagnostic mentioning quality_gate: {legacy_err}"
     );
     let custom = api(&router,Method::POST,"/api/jobs",
-        Some(json!({"mining_range_id":range,"model_id":1,"config_toml":"[llm]\nbatch_size=8\n[eval]\nend_date=''\n[quality_gate]\nmin_ir=0.8\n[budget]\nmax_total_tokens=0\n[window_probe]\nenabled=true", "window_secs":60})),StatusCode::ACCEPTED).await;
+        Some(json!({"mining_arena_id":range,"model_id":1,"config_toml":"[llm]\nbatch_size=8\n[eval]\nend_date=''\n[quality_gate]\nmin_ir=0.8\n[budget]\nmax_total_tokens=0\n[window_probe]\nenabled=true", "window_secs":60})),StatusCode::ACCEPTED).await;
     assert_eq!(custom["window_secs"], 60);
     let explicit = read_config(&get(&router, &format!("/api/jobs/{}", custom["id"])).await);
     assert_eq!(explicit["quality_gate"]["min_ir"].as_float(), Some(0.8));
@@ -2299,11 +2299,11 @@ async fn invalid_mining_defaults_do_not_replace_saved_values() {
     assert_eq!(get(&router, url).await, original);
 }
 
-async fn create_mining_range(router: &Router, name: &str, universe: &str) -> i64 {
+async fn create_mining_arena(router: &Router, name: &str, universe: &str) -> i64 {
     let range = api(
         router,
         Method::POST,
-        "/api/mining-ranges",
+        "/api/mining-arenas",
         Some(json!({
             "market": "cn_a",
             "bar_interval": "1d",
@@ -2325,15 +2325,15 @@ async fn create_mining_range(router: &Router, name: &str, universe: &str) -> i64
 }
 
 async fn ensure_default_range(router: &Router) -> i64 {
-    let page = get(router, "/api/mining-ranges").await;
+    let page = get(router, "/api/mining-arenas").await;
     if let Some(id) = page["items"]
         .as_array()
         .and_then(|arr| arr.first())
-        .and_then(|item| item["range"]["id"].as_i64())
+        .and_then(|item| item["arena"]["id"].as_i64())
     {
         return id;
     }
-    create_mining_range(router, "default_http_range", "all-stock").await
+    create_mining_arena(router, "default_http_range", "all-stock").await
 }
 
 async fn submit(router: &Router) -> i64 {
@@ -2343,7 +2343,7 @@ async fn submit(router: &Router) -> i64 {
         Method::POST,
         "/api/jobs",
         Some(json!({
-            "mining_range_id": range_id,
+            "mining_arena_id": range_id,
             "title": "HTTP mining task",
             "config_toml": "[llm]\nmodel='old-model'\napi_key='never-show-this-key'\n",
             "model_id":1,"cost_policy": { "max_cost_per_factor": "2", "window_secs": 60
@@ -2500,7 +2500,7 @@ async fn remote_worker_serves_job_between_model_requests() {
     let range_id = api(
         &router,
         Method::POST,
-        "/api/mining-ranges",
+        "/api/mining-arenas",
         Some(json!({
             "market": "cn_a",
             "bar_interval": "1d",
@@ -2521,7 +2521,7 @@ async fn remote_worker_serves_job_between_model_requests() {
         .as_i64()
         .unwrap();
     let job = api(&router, Method::POST, "/api/jobs", Some(json!({
-        "mining_range_id": range_id,
+        "mining_arena_id": range_id,
         "model_id":1,
         "config_toml": mining::CONFIG.replace("[eval]", "[eval]\nend_date = ''").replace("reasoning_effort = \"medium\"", ""),
         "cost_policy":{"max_cost_per_factor":"1","window_secs":3600}
@@ -2729,7 +2729,7 @@ async fn jobs_http_lists_conversations_for_historical_and_current_runs() {
     let store = FactorStore::open_pool_default(manager.layout().db_path()).unwrap();
     let create_run = |model| {
         store
-            .create_mining_run_in_range(
+            .create_mining_run_in_arena(
                 1,
                 CreateMiningRunInput {
                     model,
@@ -3465,19 +3465,19 @@ async fn study_workflow_scopes_jobs_and_locks_mining_after_advance() {
     )
     .await;
     assert_eq!(updated["factor"]["status"], "accepted");
-    let range_a = create_mining_range(&router, "http_range_a", "000905.SH").await;
-    let range_b = create_mining_range(&router, "http_range_b", "000905.SH").await;
+    let range_a = create_mining_arena(&router, "http_range_a", "000905.SH").await;
+    let range_b = create_mining_arena(&router, "http_range_b", "000905.SH").await;
     let other_job = api(
         &router,
         Method::POST,
         "/api/jobs",
-        Some(json!({"mining_range_id":range_b,"model_id":1,"config_toml":"[llm]","cost_policy":{"window_secs":60}})),
+        Some(json!({"mining_arena_id":range_b,"model_id":1,"config_toml":"[llm]","cost_policy":{"window_secs":60}})),
         StatusCode::ACCEPTED,
     )
     .await["id"]
         .as_i64()
         .unwrap();
-    let body = json!({"mining_range_id":range_a,"model_id":1,"config_toml":"[llm]","cost_policy":{"window_secs":60}});
+    let body = json!({"mining_arena_id":range_a,"model_id":1,"config_toml":"[llm]","cost_policy":{"window_secs":60}});
     let job = api(
         &router,
         Method::POST,
@@ -3486,7 +3486,7 @@ async fn study_workflow_scopes_jobs_and_locks_mining_after_advance() {
         StatusCode::ACCEPTED,
     )
     .await;
-    assert_eq!(job["mining_range_id"], range_a);
+    assert_eq!(job["mining_arena_id"], range_a);
     let job_url = format!("/api/jobs/{}", job["id"]);
     let snapshot = get(&router, &job_url).await;
     let config = snapshot["config_toml"]
@@ -3498,17 +3498,17 @@ async fn study_workflow_scopes_jobs_and_locks_mining_after_advance() {
     assert_eq!(config["eval"]["end_date"].as_str(), Some("2025-01-02"));
     assert_eq!(config["eval"]["universe"].as_str(), Some("000905.SH"));
     assert_eq!(
-        get(&router, &format!("/api/jobs?mining_range_id={range_a}")).await[0]["id"],
+        get(&router, &format!("/api/jobs?mining_arena_id={range_a}")).await[0]["id"],
         job["id"]
     );
-    let other_jobs = get(&router, &format!("/api/jobs?mining_range_id={range_b}")).await;
+    let other_jobs = get(&router, &format!("/api/jobs?mining_arena_id={range_b}")).await;
     assert_eq!(other_jobs.as_array().unwrap().len(), 1);
     assert_eq!(other_jobs[0]["id"], other_job);
     // Archiving range_a cancels range_a's job without affecting range_b's job.
     api(
         &router,
         Method::PUT,
-        &format!("/api/mining-ranges/{range_a}"),
+        &format!("/api/mining-arenas/{range_a}"),
         Some(json!({"status": "archived"})),
         StatusCode::OK,
     )
@@ -3608,7 +3608,7 @@ async fn advancing_past_the_final_segment_keeps_mining_queued() {
         "already at final segment; mark study completed instead"
     );
     let queued = get(&router, &format!("/api/jobs/{job}")).await;
-    assert_eq!(queued["mining_range_id"], 1);
+    assert_eq!(queued["mining_arena_id"], 1);
     assert_eq!(queued["status"], "queued");
     assert!(queued["stop_reason"].is_null());
 }
@@ -3616,13 +3616,13 @@ async fn advancing_past_the_final_segment_keeps_mining_queued() {
 #[tokio::test]
 async fn failed_job_cancellation_rolls_back_study_transitions() {
     let (_dir, manager, router) = study_fixture();
-    let range = create_mining_range(&router, "rollback_range", "000905.SH").await;
-    let url = format!("/api/mining-ranges/{range}");
+    let range = create_mining_arena(&router, "rollback_range", "000905.SH").await;
+    let url = format!("/api/mining-arenas/{range}");
     let job = api(
         &router,
         Method::POST,
         "/api/jobs",
-        Some(json!({"mining_range_id":range,"model_id":1,"config_toml":"[llm]","cost_policy":{"window_secs":60}})),
+        Some(json!({"mining_arena_id":range,"model_id":1,"config_toml":"[llm]","cost_policy":{"window_secs":60}})),
         StatusCode::ACCEPTED,
     )
     .await["id"]
@@ -3633,7 +3633,7 @@ async fn failed_job_cancellation_rolls_back_study_transitions() {
         .with_writer(|db| {
             db.execute_batch(
                 "CREATE TEMP TRIGGER reject_cancel BEFORE UPDATE OF stop_reason ON tasks
-                 WHEN NEW.stop_reason='range_archived'
+                 WHEN NEW.stop_reason='arena_archived'
                  BEGIN SELECT RAISE(ABORT, 'cancellation failed'); END;",
             )
         })
@@ -3647,7 +3647,7 @@ async fn failed_job_cancellation_rolls_back_study_transitions() {
     )
     .await;
     let detail = get(&router, &url).await;
-    assert_eq!(detail["range"]["status"], "active");
+    assert_eq!(detail["arena"]["status"], "active");
     assert_eq!(
         get(&router, &format!("/api/jobs/{job}")).await["status"],
         "queued"
@@ -3735,12 +3735,12 @@ async fn mining_universes_without_market_preserve_defaults_and_reject_unavailabl
     );
     let path = dir.path().join("job.toml");
     fs::write(&path, raw).unwrap();
-    let bad_range = create_mining_range(&router, "bad_index_range", "000852.SH").await;
-    let good_range = create_mining_range(&router, "good_all_stock_range", "all-stock").await;
+    let bad_range = create_mining_arena(&router, "bad_index_range", "000852.SH").await;
+    let good_range = create_mining_arena(&router, "good_all_stock_range", "all-stock").await;
     for body in [
-        json!({"mining_range_id":bad_range,"model_id":1,"config_toml":"[llm]"}),
-        json!({"mining_range_id":bad_range,"model_id":1,"config_toml":raw}),
-        json!({"mining_range_id":bad_range,"model_id":1,"config_path":path}),
+        json!({"mining_arena_id":bad_range,"model_id":1,"config_toml":"[llm]"}),
+        json!({"mining_arena_id":bad_range,"model_id":1,"config_toml":raw}),
+        json!({"mining_arena_id":bad_range,"model_id":1,"config_path":path}),
     ] {
         let reply = api(
             &router,
@@ -3761,7 +3761,7 @@ async fn mining_universes_without_market_preserve_defaults_and_reject_unavailabl
         &router,
         Method::POST,
         "/api/jobs",
-        Some(json!({"mining_range_id":good_range,"model_id":1,"config_toml":"[llm]\n[eval]\nuniverse='all-stock'"})),
+        Some(json!({"mining_arena_id":good_range,"model_id":1,"config_toml":"[llm]\n[eval]\nuniverse='all-stock'"})),
         StatusCode::ACCEPTED,
     )
     .await;
@@ -3851,12 +3851,12 @@ async fn mining_universes_use_published_coverage_and_legacy_tables() {
     )
     .unwrap();
     assert_eq!(get(&router, url).await, options);
-    let monthly_range = create_mining_range(&router, "monthly_range", "000852.SH").await;
+    let monthly_range = create_mining_arena(&router, "monthly_range", "000852.SH").await;
     api(
         &router,
         Method::POST,
         "/api/jobs",
-        Some(json!({"mining_range_id":monthly_range,"model_id":1,"config_toml":"[llm]\n[eval]\nuniverse='000852.SH'"})),
+        Some(json!({"mining_arena_id":monthly_range,"model_id":1,"config_toml":"[llm]\n[eval]\nuniverse='000852.SH'"})),
         StatusCode::ACCEPTED,
     )
     .await;
@@ -4165,8 +4165,8 @@ async fn gru_queue_fixture() -> (TempDir, JobManager, Router) {
 #[tokio::test]
 async fn gru_tasks_share_progress_cancellation_and_retry_with_study_runs() {
     let (_dir, manager, r) = gru_queue_fixture().await;
-    let range = create_mining_range(&r, "gru_range", "all-stock").await;
-    let runs = format!("/api/mining-ranges/{range}/gru-runs");
+    let range = create_mining_arena(&r, "gru_range", "all-stock").await;
+    let runs = format!("/api/mining-arenas/{range}/gru-runs");
     let run = api(
         &r,
         Method::POST,
@@ -4184,7 +4184,7 @@ async fn gru_tasks_share_progress_cancellation_and_retry_with_study_runs() {
         assert_eq!(item["kind"], "gru");
         assert_eq!(item["task_id"], id);
         assert_eq!(item["title"], "test_gru");
-        assert_eq!(item["scope_kind"], "mining_range");
+        assert_eq!(item["scope_kind"], "mining_arena");
         assert_eq!(item["scope_id"], range);
         assert_eq!(item["scope_name"], "gru_range");
         assert_eq!(item["detail_route"], format!("{runs}/{id}"));
@@ -4262,9 +4262,9 @@ async fn gru_tasks_share_progress_cancellation_and_retry_with_study_runs() {
 #[tokio::test]
 async fn gru_runs_are_study_scoped_and_lock_evaluation_settings() {
     let (_dir, m, r) = gru_queue_fixture().await;
-    let range = create_mining_range(&r, "gru_range_a", "all-stock").await;
-    let other = create_mining_range(&r, "gru_range_b", "all-stock").await;
-    let url = format!("/api/mining-ranges/{range}/gru-runs");
+    let range = create_mining_arena(&r, "gru_range_a", "all-stock").await;
+    let other = create_mining_arena(&r, "gru_range_b", "all-stock").await;
+    let url = format!("/api/mining-arenas/{range}/gru-runs");
     let train = api(
         &r,
         Method::POST,
@@ -4282,7 +4282,7 @@ async fn gru_runs_are_study_scoped_and_lock_evaluation_settings() {
     let (status, _, _) = request(
         &r,
         Method::POST,
-        &format!("/api/mining-ranges/{other}/gru-runs/{id}/cancel"),
+        &format!("/api/mining-arenas/{other}/gru-runs/{id}/cancel"),
         None,
     )
     .await;
@@ -4304,7 +4304,7 @@ async fn gru_runs_are_study_scoped_and_lock_evaluation_settings() {
     assert_eq!(mine["trials_total"], 2);
     let run_id = mine["id"].as_i64().unwrap();
     let store = m.factor_store();
-    assert!(store.get_mining_range("gru_range_a").unwrap().is_locked);
+    assert!(store.get_mining_arena("gru_range_a").unwrap().is_locked);
     store
         .update_gru_mining_run(qsuite_factor_store::UpdateGruMiningRunInput {
             run_id,
@@ -4347,7 +4347,7 @@ async fn gru_runs_are_study_scoped_and_lock_evaluation_settings() {
     assert_eq!(
         serde_json::from_str::<Value>(&cursor).unwrap(),
         json!({
-            "mining_range_id":range,"segment":null,"config_hash":mine["config_hash"],"trials_total":2
+            "mining_arena_id":range,"segment":null,"config_hash":mine["config_hash"],"trials_total":2
         })
     );
     let cfg: toml::Value = toml::from_str(mine["config_toml"].as_str().unwrap()).unwrap();
@@ -4969,13 +4969,13 @@ async fn design03_curation_and_factor_eval_managed_in_tasks() {
     )
     .await;
     // Archiving the owning mining range cancels mining_id and blocks retry with 409 Conflict.
-    let mining_range_id = get(&router, &format!("/api/tasks/{mining_id}")).await["mining_range_id"]
+    let mining_arena_id = get(&router, &format!("/api/tasks/{mining_id}")).await["mining_arena_id"]
         .as_i64()
         .unwrap();
     api(
         &router,
         Method::PUT,
-        &format!("/api/mining-ranges/{mining_range_id}"),
+        &format!("/api/mining-arenas/{mining_arena_id}"),
         Some(json!({ "status": "archived" })),
         StatusCode::OK,
     )
@@ -5357,8 +5357,8 @@ async fn issue93_factors_multi_kinds_pagination_factor_sets_page_and_reconcile_s
                 [job_id],
             )?;
             tx.execute(
-                "UPDATE mining_ranges SET status='archived'
-                 WHERE id=(SELECT mining_range_id FROM jobs WHERE task_id=?1)",
+                "UPDATE mining_arenas SET status='archived'
+                 WHERE id=(SELECT mining_arena_id FROM jobs WHERE task_id=?1)",
                 [job_id],
             )?;
             Ok::<_, rusqlite::Error>(())
@@ -5374,7 +5374,7 @@ async fn mining_ranges_lifecycle_global_eval_firewall_and_dual_track_gru() {
     let cna_range = api(
         &router,
         Method::POST,
-        "/api/mining-ranges",
+        "/api/mining-arenas",
         Some(json!({
             "market": "cn_a",
             "bar_interval": "1d",
@@ -5396,7 +5396,7 @@ async fn mining_ranges_lifecycle_global_eval_firewall_and_dual_track_gru() {
     let crypto_range = api(
         &router,
         Method::POST,
-        "/api/mining-ranges",
+        "/api/mining-arenas",
         Some(json!({
             "market": "crypto",
             "bar_interval": "1h",
@@ -5419,19 +5419,19 @@ async fn mining_ranges_lifecycle_global_eval_firewall_and_dual_track_gru() {
     let updated = api(
         &router,
         Method::PUT,
-        &format!("/api/mining-ranges/{rid}"),
+        &format!("/api/mining-arenas/{rid}"),
         Some(json!({"end_date": "2024-06-30", "description": "updated"})),
         StatusCode::OK,
     )
     .await;
-    assert_eq!(updated["range"]["end_date"], "2024-06-30");
+    assert_eq!(updated["arena"]["end_date"], "2024-06-30");
     assert_eq!(updated["is_locked"], false);
 
     // Pure-market range GRU forbids factor_set_id and feature_set = "none".
     api(
         &router,
         Method::POST,
-        &format!("/api/mining-ranges/{rid}/gru-runs"),
+        &format!("/api/mining-arenas/{rid}/gru-runs"),
         Some(json!({"mode":"train","factor_set_id":1})),
         StatusCode::BAD_REQUEST,
     )
@@ -5439,7 +5439,7 @@ async fn mining_ranges_lifecycle_global_eval_firewall_and_dual_track_gru() {
     api(
         &router,
         Method::POST,
-        &format!("/api/mining-ranges/{rid}/gru-runs"),
+        &format!("/api/mining-arenas/{rid}/gru-runs"),
         Some(json!({"mode":"train","gru_config":{"feature_set":"none"}})),
         StatusCode::BAD_REQUEST,
     )
@@ -5450,14 +5450,14 @@ async fn mining_ranges_lifecycle_global_eval_firewall_and_dual_track_gru() {
         &router,
         Method::POST,
         "/api/jobs",
-        Some(json!({"mining_range_id":rid,"model_id":1,"config_toml":"[llm]","cost_policy":{"window_secs":60}})),
+        Some(json!({"mining_arena_id":rid,"model_id":1,"config_toml":"[llm]","cost_policy":{"window_secs":60}})),
         StatusCode::ACCEPTED,
     )
     .await;
     let gru = api(
         &router,
         Method::POST,
-        &format!("/api/mining-ranges/{rid}/gru-runs"),
+        &format!("/api/mining-arenas/{rid}/gru-runs"),
         Some(json!({"mode":"train","device":"cpu","name":"range_gru"})),
         StatusCode::ACCEPTED,
     )
@@ -5466,7 +5466,7 @@ async fn mining_ranges_lifecycle_global_eval_firewall_and_dual_track_gru() {
     api(
         &router,
         Method::PUT,
-        &format!("/api/mining-ranges/{rid}"),
+        &format!("/api/mining-arenas/{rid}"),
         Some(json!({"end_date": "2025-01-01"})),
         StatusCode::CONFLICT,
     )
@@ -5507,20 +5507,20 @@ async fn mining_ranges_lifecycle_global_eval_firewall_and_dual_track_gru() {
     );
 
     // TaskCenter exposes scope metadata, API detail_route, and Web ui_route.
-    let tasks = get(&router, &format!("/api/tasks?mining_range_id={rid}")).await;
+    let tasks = get(&router, &format!("/api/tasks?mining_arena_id={rid}")).await;
     let items = tasks["items"].as_array().unwrap();
     assert_eq!(items.len(), 2);
     let gru_task = items.iter().find(|t| t["task_id"] == gru_id).unwrap();
-    assert_eq!(gru_task["scope_kind"], "mining_range");
+    assert_eq!(gru_task["scope_kind"], "mining_arena");
     assert_eq!(gru_task["scope_id"], rid);
     assert_eq!(gru_task["scope_name"], "cna_2024");
     assert_eq!(
         gru_task["detail_route"],
-        format!("/api/mining-ranges/{rid}/gru-runs/{gru_id}")
+        format!("/api/mining-arenas/{rid}/gru-runs/{gru_id}")
     );
     assert_eq!(
         gru_task["ui_route"],
-        format!("/factor-library/mining?tab=gru&range={rid}&run={gru_id}")
+        format!("/factor-library/mining?tab=gru&arena={rid}&run={gru_id}")
     );
 
     // Global factor creation & range factor-eval submission (no study required).
@@ -5540,19 +5540,19 @@ async fn mining_ranges_lifecycle_global_eval_firewall_and_dual_track_gru() {
     let fe = api(
         &router,
         Method::POST,
-        &format!("/api/mining-ranges/{rid}/factor-evals"),
+        &format!("/api/mining-arenas/{rid}/factor-evals"),
         Some(json!({"factor":fid.to_string()})),
         StatusCode::ACCEPTED,
     )
     .await;
-    assert_eq!(fe["mining_range_id"], rid);
+    assert_eq!(fe["mining_arena_id"], rid);
     assert!(fe["study_id"].is_null());
 
     // Removed legacy fields must be rejected with 422.
     api(
         &router,
         Method::POST,
-        &format!("/api/mining-ranges/{rid}/factor-evals"),
+        &format!("/api/mining-arenas/{rid}/factor-evals"),
         Some(json!({"factor":fid.to_string(),"register_in_range":true})),
         StatusCode::UNPROCESSABLE_ENTITY,
     )
@@ -5619,7 +5619,7 @@ async fn mining_ranges_lifecycle_global_eval_firewall_and_dual_track_gru() {
     api(
         &router,
         Method::PUT,
-        &format!("/api/mining-ranges/{rid}"),
+        &format!("/api/mining-arenas/{rid}"),
         Some(json!({"status": "archived"})),
         StatusCode::OK,
     )
@@ -5638,10 +5638,10 @@ async fn mining_ranges_lifecycle_global_eval_firewall_and_dual_track_gru() {
     );
     // Crypto range remains active and untouched.
     assert_eq!(
-        get(&router, &format!("/api/mining-ranges/{crypto_rid}")).await["range"]["status"],
+        get(&router, &format!("/api/mining-arenas/{crypto_rid}")).await["arena"]["status"],
         "active"
     );
-    let model_stats = get(&router, &format!("/api/mining-ranges/{rid}/model-stats")).await;
+    let model_stats = get(&router, &format!("/api/mining-arenas/{rid}/model-stats")).await;
     let stats_rows = model_stats.as_array().unwrap();
     assert_eq!(stats_rows.len(), 1);
     assert_eq!(stats_rows[0]["job_count"], 1);

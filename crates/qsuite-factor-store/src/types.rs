@@ -618,7 +618,7 @@ pub struct ListFactorsQuery {
     pub study_id: Option<i64>,
     pub segment_seq: Option<i32>,
     pub market: Option<String>,
-    pub range_id: Option<i64>,
+    pub arena_id: Option<i64>,
     pub verdict: Option<String>,
     pub kind: Option<FactorKind>,
     pub kinds: Vec<FactorKind>,
@@ -639,7 +639,7 @@ impl Default for ListFactorsQuery {
             study_id: None,
             segment_seq: None,
             market: None,
-            range_id: None,
+            arena_id: None,
             verdict: None,
             kind: None,
             kinds: Vec::new(),
@@ -677,7 +677,7 @@ pub struct FactorListItem {
     #[serde(default)]
     pub market: String,
     #[serde(default)]
-    pub range_ids: Vec<i64>,
+    pub arena_ids: Vec<i64>,
 }
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FactorStatusCounts {
@@ -787,7 +787,7 @@ pub struct FactorDetail {
     #[serde(default)]
     pub gru_spec: Option<FactorGruSpec>,
     #[serde(default)]
-    pub range_memberships: Vec<FactorRangeMembership>,
+    pub arena_memberships: Vec<FactorArenaMembership>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -813,7 +813,7 @@ pub struct FactorFullDetail {
     #[serde(default)]
     pub gru_spec: Option<FactorGruSpec>,
     #[serde(default)]
-    pub range_memberships: Vec<FactorRangeMembership>,
+    pub arena_memberships: Vec<FactorArenaMembership>,
 }
 
 fn default_benchmark() -> String {
@@ -1913,7 +1913,7 @@ pub struct CreateGruFactorInput<'a> {
     pub description: Option<&'a str>,
     pub status: FactorStatus,
     pub source: FactorSource,
-    pub mining_range_id: Option<i64>,
+    pub mining_arena_id: Option<i64>,
     pub study_id: Option<i64>,
     pub segment_seq: Option<i32>,
     pub model_blob_sha256: &'a str,
@@ -1930,7 +1930,7 @@ controlled_enum!(GruMiningOutcome, "snake_case", HashDup => "hash_dup", TrainFai
 
 mining_record! {
     GruMiningRunRecord, status: GruMiningRunStatus,
-    id: i64 => "task_id", task_id: i64 => "task_id", mining_range_id: Option<i64>, study_id: Option<i64>, segment_seq: Option<i32>, trials_total: usize,
+    id: i64 => "task_id", task_id: i64 => "task_id", mining_arena_id: Option<i64>, study_id: Option<i64>, segment_seq: Option<i32>, trials_total: usize,
     error_message: Option<String>, finished_at: Option<String>, config_hash: String,
     config_toml: String, trials_completed: usize,
     total_accepted: usize, started_at: String, updated_at: String,
@@ -1942,7 +1942,7 @@ mining_record! {
 }
 
 pub struct CreateGruMiningRunInput<'a> {
-    pub mining_range_id: Option<i64>,
+    pub mining_arena_id: Option<i64>,
     pub study_id: Option<i64>,
     pub segment_seq: Option<i32>,
     pub trials_total: usize,
@@ -1968,12 +1968,12 @@ pub struct CreateGruMiningAttemptInput<'a> {
     pub elapsed_ms: u64,
 }
 
-controlled_enum!(MiningRangeStatus, "lowercase", Active => "active", Archived => "archived");
-controlled_enum!(MiningRangeFactorStatus, "lowercase", Accepted => "accepted", Rejected => "rejected");
-controlled_enum!(MiningRangeFactorOrigin, "lowercase", Llm => "llm", Gru => "gru", Gp => "gp");
+controlled_enum!(MiningArenaStatus, "lowercase", Active => "active", Archived => "archived");
+controlled_enum!(MiningArenaFactorStatus, "lowercase", Accepted => "accepted", Rejected => "rejected");
+controlled_enum!(MiningArenaFactorOrigin, "lowercase", Llm => "llm", Gru => "gru", Gp => "gp");
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct MiningRangeRecord {
+pub struct MiningArenaRecord {
     pub id: i64,
     pub market: String,
     pub bar_interval: String,
@@ -1987,13 +1987,13 @@ pub struct MiningRangeRecord {
     pub exec_price: String,
     pub start_date: String,
     pub end_date: String,
-    pub status: MiningRangeStatus,
+    pub status: MiningArenaStatus,
     pub created_at: String,
     pub updated_at: String,
 }
 
 #[derive(Debug, Clone, Copy)]
-pub struct CreateMiningRangeInput<'a> {
+pub struct CreateMiningArenaInput<'a> {
     pub market: &'a str,
     pub bar_interval: &'a str,
     pub fee_bps: f64,
@@ -2009,7 +2009,7 @@ pub struct CreateMiningRangeInput<'a> {
 }
 
 #[derive(Debug, Clone, Copy, Default)]
-pub struct UpdateMiningRangeInput<'a> {
+pub struct UpdateMiningArenaInput<'a> {
     pub bar_interval: Option<&'a str>,
     pub fee_bps: Option<f64>,
     pub name: Option<&'a str>,
@@ -2021,20 +2021,20 @@ pub struct UpdateMiningRangeInput<'a> {
     pub exec_price: Option<&'a str>,
     pub start_date: Option<&'a str>,
     pub end_date: Option<&'a str>,
-    pub status: Option<MiningRangeStatus>,
+    pub status: Option<MiningArenaStatus>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct ListMiningRangesQuery {
+pub struct ListMiningArenasQuery {
     pub market: Option<String>,
-    pub status: Option<MiningRangeStatus>,
+    pub status: Option<MiningArenaStatus>,
     pub universe: Option<String>,
     pub query: Option<String>,
     pub limit: usize,
     pub offset: usize,
 }
 
-impl Default for ListMiningRangesQuery {
+impl Default for ListMiningArenasQuery {
     fn default() -> Self {
         Self {
             market: None,
@@ -2048,15 +2048,15 @@ impl Default for ListMiningRangesQuery {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
-pub struct MiningRangeStatusCounts {
+pub struct MiningArenaStatusCounts {
     pub total: usize,
     pub active: usize,
     pub archived: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct MiningRangeListItem {
-    pub range: MiningRangeRecord,
+pub struct MiningArenaListItem {
+    pub arena: MiningArenaRecord,
     pub accepted_factor_count: usize,
     pub rejected_factor_count: usize,
     pub job_count: usize,
@@ -2067,16 +2067,16 @@ pub struct MiningRangeListItem {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
-pub struct MiningRangePage {
-    pub items: Vec<MiningRangeListItem>,
+pub struct MiningArenaPage {
+    pub items: Vec<MiningArenaListItem>,
     pub total: usize,
     pub universes: Vec<String>,
-    pub status_counts: MiningRangeStatusCounts,
+    pub status_counts: MiningArenaStatusCounts,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct MiningRangeDetail {
-    pub range: MiningRangeRecord,
+pub struct MiningArenaDetail {
+    pub arena: MiningArenaRecord,
     pub is_locked: bool,
     pub active_task_count: usize,
     pub accepted_factor_count: usize,
@@ -2088,8 +2088,8 @@ pub struct MiningRangeDetail {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct MiningRangeFactorItem {
-    pub range_id: i64,
+pub struct MiningArenaFactorItem {
+    pub arena_id: i64,
     pub factor_id: i64,
     pub kind: FactorKind,
     pub name: Option<String>,
@@ -2098,19 +2098,19 @@ pub struct MiningRangeFactorItem {
     pub source: FactorSource,
     pub source_model: Option<String>,
     pub discovery_end_date: Option<String>,
-    pub status: MiningRangeFactorStatus,
+    pub status: MiningArenaFactorStatus,
     pub status_note: Option<String>,
-    pub origin: MiningRangeFactorOrigin,
+    pub origin: MiningArenaFactorOrigin,
     pub eval: FactorEvalSummary,
     pub added_at: String,
     pub updated_at: String,
 }
 
 #[derive(Debug, Clone)]
-pub struct ListMiningRangeFactorsQuery {
+pub struct ListMiningArenaFactorsQuery {
     pub kind: Option<FactorKind>,
-    pub status: Option<MiningRangeFactorStatus>,
-    pub origin: Option<MiningRangeFactorOrigin>,
+    pub status: Option<MiningArenaFactorStatus>,
+    pub origin: Option<MiningArenaFactorOrigin>,
     pub query: Option<String>,
     pub sort: FactorSortField,
     pub order: Option<FactorSortOrder>,
@@ -2118,7 +2118,7 @@ pub struct ListMiningRangeFactorsQuery {
     pub offset: usize,
 }
 
-impl Default for ListMiningRangeFactorsQuery {
+impl Default for ListMiningArenaFactorsQuery {
     fn default() -> Self {
         Self {
             kind: None,
@@ -2134,39 +2134,129 @@ impl Default for ListMiningRangeFactorsQuery {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct MiningRangeFactorPage {
-    pub items: Vec<MiningRangeFactorItem>,
+pub struct MiningArenaFactorPage {
+    pub items: Vec<MiningArenaFactorItem>,
     pub total: usize,
     pub accepted_count: usize,
     pub rejected_count: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct MiningRangeModelStatsItem {
-    pub model_id: Option<i64>,
-    pub pricing_model: String,
-    pub model_display_name: Option<String>,
-    pub provider_name: Option<String>,
-    pub currency: String,
-    pub job_count: usize,
-    pub total_rounds: u64,
-    pub total_generated: u64,
-    pub total_accepted: u64,
-    pub pass_rate: Option<f64>,
-    pub total_cost: String,
-    pub cost_per_factor: Option<String>,
-    pub total_fitness: Option<f64>,
-    pub fitness_cost: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct FactorRangeMembership {
-    pub range_id: i64,
-    pub range_name: String,
+pub struct FactorArenaMembership {
+    pub arena_id: i64,
+    pub arena_name: String,
     pub market: String,
     pub start_date: String,
     pub end_date: String,
-    pub status: MiningRangeFactorStatus,
-    pub origin: MiningRangeFactorOrigin,
+    pub status: MiningArenaFactorStatus,
+    pub origin: MiningArenaFactorOrigin,
     pub eval_id: i64,
+}
+
+pub enum EvalReportPayload<'a> {
+    CrossSectional(&'a qsuite_factor_types::eval::FactorEvalReport),
+    TimeSeries(&'a qsuite_factor_types::eval::TimeSeriesEvalReport),
+}
+
+pub struct SaveMinedFactorCmd<'a> {
+    pub arena_id: i64,
+    pub factor: CreateFactorCmd<'a>,
+    pub eval: EvalReportPayload<'a>,
+    pub fingerprint: Option<&'a crate::PreparedRawFingerprint<'a>>,
+    pub status: MiningArenaFactorStatus,
+    pub status_note: Option<&'a str>,
+}
+
+#[derive(Debug, Clone)]
+pub struct SaveMinedFactorOutcome {
+    pub factor: FactorRecord,
+    pub eval_id: i64,
+    pub reused_existing: bool,
+}
+
+controlled_enum!(
+    ArenaRejectionOrigin,
+    "snake_case",
+    Llm => "llm",
+    Gp => "gp"
+);
+
+impl ArenaRejectionOrigin {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Llm => "llm",
+            Self::Gp => "gp",
+        }
+    }
+}
+
+pub struct SaveArenaRejectionCmd<'a> {
+    pub arena_id: i64,
+    pub checked: &'a qsuite_factor::CheckedFactor,
+    pub origin: ArenaRejectionOrigin,
+    pub source_model: Option<&'a str>,
+    pub hypothesis: Option<&'a str>,
+    pub reason: ArenaRejectReason,
+    pub summary_json: &'a str,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ArenaCandidateMatch {
+    InArena {
+        factor_id: i64,
+        status: MiningArenaFactorStatus,
+    },
+    Rejected {
+        candidate_id: i64,
+        reason: ArenaRejectReason,
+    },
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ArenaRejectionQuery {
+    pub origin: Option<ArenaRejectionOrigin>,
+    pub reason: Option<ArenaRejectReason>,
+    pub limit: usize,
+    pub offset: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ArenaRejectionItem {
+    pub arena_id: i64,
+    pub candidate_id: i64,
+    pub expr_toml: String,
+    pub expr_hash: String,
+    pub canonical_hash: String,
+    pub oriented_canonical_hash: String,
+    pub origin: ArenaRejectionOrigin,
+    pub reason: ArenaRejectReason,
+    pub source_model: Option<String>,
+    pub hypothesis: Option<String>,
+    pub promoted_factor_id: Option<i64>,
+    pub summary_json: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ArenaRejectionPage {
+    pub items: Vec<ArenaRejectionItem>,
+    pub total: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArenaFactorHash {
+    pub factor_id: i64,
+    pub expr_hash: String,
+    pub canonical_hash: String,
+    pub oriented_canonical_hash: String,
+    pub status: MiningArenaFactorStatus,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArenaRejectionHash {
+    pub candidate_id: i64,
+    pub expr_hash: String,
+    pub canonical_hash: String,
+    pub oriented_canonical_hash: String,
+    pub reason: ArenaRejectReason,
 }

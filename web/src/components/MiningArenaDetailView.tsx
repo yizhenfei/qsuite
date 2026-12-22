@@ -3,20 +3,20 @@ import { api } from '../api/client';
 import type {
   FactorKind,
   MarketDomain,
-  MiningRangeDetail,
-  MiningRangeFactorOrigin,
-  MiningRangeFactorStatus,
+  MiningArenaDetail,
+  MiningArenaFactorOrigin,
+  MiningArenaFactorStatus,
   ServiceStatus,
 } from '../api/types';
-import type { MiningRangeRoute, MiningRangeSubview } from '../routes';
+import type { MiningArenaRoute, MiningArenaSubview } from '../routes';
 import {
-  miningRangeFactorOriginLabels,
-  miningRangeFactorStatusLabels,
-  miningRangeStatusLabels,
+  miningArenaFactorOriginLabels,
+  miningArenaFactorStatusLabels,
+  miningArenaStatusLabels,
 } from './ConsoleUI';
 import { barIntervalLabel, cryptoInstrumentLabel } from './crypto';
 import FactorDrawer, { FactorKindPill, factorName, metric, percent } from './FactorDrawer';
-import MiningRangeModal from './MiningRangeModal';
+import MiningArenaModal from './MiningArenaModal';
 import NewGpRunModal from './NewGpRunModal';
 import NewGruRunModal from './NewGruRunModal';
 import NewJobModal from './NewJobModal';
@@ -24,7 +24,7 @@ import { execPriceLabel, neutralizeLabel, useStudyLabels } from './studyLabels';
 import { DEFAULT_USD_TO_CNY, Dialog, Empty, ErrorText, Pagination, decimalText, errorMessage, money, useQuery } from './ui';
 import type { Notify } from './ui';
 
-const navItems: [MiningRangeSubview, string][] = [
+const navItems: [MiningArenaSubview, string][] = [
   ['overview', '靶场概览'],
   ['factors', '排斥圈因子'],
   ['models', '模型效率对比'],
@@ -40,14 +40,14 @@ function RangeOverview({
   onNewGru,
   onNewGp,
 }: {
-  detail: MiningRangeDetail;
+  detail: MiningArenaDetail;
   onEdit: () => void;
   onToggleArchive: () => void;
   onNewJob: () => void;
   onNewGru: () => void;
   onNewGp: () => void;
 }) {
-  const r = detail.range;
+  const r = detail.arena;
   const labels = useStudyLabels();
   const isCrypto = r.market === 'crypto';
   const cards = isCrypto
@@ -133,15 +133,15 @@ function RangeFactors({
   onMutated,
   notify,
 }: {
-  detail: MiningRangeDetail;
+  detail: MiningArenaDetail;
   onMutated: () => void;
   notify: Notify;
 }) {
-  const r = detail.range;
+  const r = detail.arena;
   const isCrypto = r.market === 'crypto';
-  const [statusFilter, setStatusFilter] = useState<MiningRangeFactorStatus | 'all'>('all');
+  const [statusFilter, setStatusFilter] = useState<MiningArenaFactorStatus | 'all'>('all');
   const [kindFilter, setKindFilter] = useState<FactorKind | ''>('');
-  const [originFilter, setOriginFilter] = useState<MiningRangeFactorOrigin | ''>('');
+  const [originFilter, setOriginFilter] = useState<MiningArenaFactorOrigin | ''>('');
   const [search, setSearch] = useState('');
   const [q, setQ] = useState('');
   const [offset, setOffset] = useState(0);
@@ -158,7 +158,7 @@ function RangeFactors({
   }, [search]);
 
   const read = useCallback(
-    (signal: AbortSignal) => api.miningRangeFactors(r.id, {
+    (signal: AbortSignal) => api.miningArenaFactors(r.id, {
       status: statusFilter === 'all' ? undefined : statusFilter,
       kind: kindFilter || undefined,
       origin: originFilter || undefined,
@@ -206,10 +206,10 @@ function RangeFactors({
             <option value="expr">EXPR</option>
             <option value="gru">GRU</option>
           </select>
-          <select value={originFilter} onChange={(e) => { setOriginFilter(e.target.value as MiningRangeFactorOrigin | ''); setOffset(0); }}>
+          <select value={originFilter} onChange={(e) => { setOriginFilter(e.target.value as MiningArenaFactorOrigin | ''); setOffset(0); }}>
             <option value="">全部来源</option>
             {(['llm', 'gru', 'gp'] as const).map((o) => (
-              <option key={o} value={o}>{miningRangeFactorOriginLabels[o]}</option>
+              <option key={o} value={o}>{miningArenaFactorOriginLabels[o]}</option>
             ))}
           </select>
         </div>
@@ -237,10 +237,10 @@ function RangeFactors({
                 <td className="numeric mono muted">#{item.factor_id}</td>
                 <td className="mono">{factorName(item.name)}</td>
                 <td><FactorKindPill kind={item.kind} /></td>
-                <td className="muted">{miningRangeFactorOriginLabels[item.origin]}</td>
+                <td className="muted">{miningArenaFactorOriginLabels[item.origin]}</td>
                 {statusFilter === 'all' && (
                   <td className={item.status === 'accepted' ? 'green' : 'muted'}>
-                    {miningRangeFactorStatusLabels[item.status]}
+                    {miningArenaFactorStatusLabels[item.status]}
                   </td>
                 )}
                 <td className="numeric mono">{metric(item.eval.ir)}</td>
@@ -269,7 +269,7 @@ function RangeFactors({
         <FactorDrawer
           id={selected}
           market={r.market}
-          rangeContext={{ rangeId: r.id, rangeName: r.name }}
+          rangeContext={{ arenaId: r.id, arenaName: r.name }}
           notify={notify}
           onNavigate={setSelected}
           onClose={() => setSelected(undefined)}
@@ -280,9 +280,9 @@ function RangeFactors({
   );
 }
 
-function RangeModelStats({ detail }: { detail: MiningRangeDetail }) {
-  const r = detail.range;
-  const read = useCallback((signal: AbortSignal) => api.miningRangeModelStats(r.id, signal), [r.id]);
+function RangeModelStats({ detail }: { detail: MiningArenaDetail }) {
+  const r = detail.arena;
+  const read = useCallback((signal: AbortSignal) => api.miningArenaModelStats(r.id, signal), [r.id]);
   const query = useQuery(read);
   const rows = query.data ?? [];
 
@@ -350,7 +350,7 @@ function RangeModelStats({ detail }: { detail: MiningRangeDetail }) {
   );
 }
 
-export default function MiningRangeDetailView({
+export default function MiningArenaDetailView({
   route,
   onLoaded,
   onSubviewChange,
@@ -359,9 +359,9 @@ export default function MiningRangeDetailView({
   notify,
   refreshStatus,
 }: {
-  route: MiningRangeRoute;
+  route: MiningArenaRoute;
   onLoaded: (name: string, market?: MarketDomain) => void;
-  onSubviewChange: (subview: MiningRangeSubview, options?: { replace?: boolean }) => void;
+  onSubviewChange: (subview: MiningArenaSubview, options?: { replace?: boolean }) => void;
   onOpenMiningJobs: (kind: 'llm' | 'gru' | 'gp') => void;
   status?: ServiceStatus;
   pending: number;
@@ -378,10 +378,10 @@ export default function MiningRangeDetailView({
   const [creatingGru, setCreatingGru] = useState(false);
   const [creatingGp, setCreatingGp] = useState(false);
 
-  const read = useCallback((signal: AbortSignal) => api.miningRange(route.rangeId, signal), [route.rangeId]);
+  const read = useCallback((signal: AbortSignal) => api.miningArena(route.arenaId, signal), [route.arenaId]);
   const query = useQuery(read, { refresh: revision });
   const detail = query.data;
-  const r = detail?.range;
+  const r = detail?.arena;
 
   useEffect(() => {
     if (r) onLoaded(r.name, r.market);
@@ -397,7 +397,7 @@ export default function MiningRangeDetailView({
     setToggleBusy(true);
     setToggleError(undefined);
     try {
-      const updated = await api.updateMiningRange(r!.id, { status: nextStatus });
+      const updated = await api.updateMiningArena(r!.id, { status: nextStatus });
       query.update(() => updated);
       setConfirmToggle(false);
       refreshStatus();
@@ -420,7 +420,7 @@ export default function MiningRangeDetailView({
               ? `${cryptoInstrumentLabel(r.universe)} · ${barIntervalLabel(r.bar_interval)}`
               : `${r.universe} · ${neutralizeLabel(r.neutralize)}`}
           </span>
-          {r.status === 'archived' && <span className="muted" style={{ fontSize: 12 }}>{miningRangeStatusLabels.archived}（只读）</span>}
+          {r.status === 'archived' && <span className="muted" style={{ fontSize: 12 }}>{miningArenaStatusLabels.archived}（只读）</span>}
         </div>
         <nav className="study-menu" aria-label="挖掘靶场导航">
           {navItems.map(([key, title]) => (
@@ -454,7 +454,7 @@ export default function MiningRangeDetailView({
       </div>
 
       {editing && (
-        <MiningRangeModal
+        <MiningArenaModal
           market={r.market}
           existing={detail}
           onClose={() => setEditing(false)}

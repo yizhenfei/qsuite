@@ -42,36 +42,36 @@ struct FactorDetailParts<E> {
     segment_history: Vec<FactorSegmentEval>,
     gru_spec: Option<FactorGruSpec>,
     lgbm_spec: Option<LgbmFactorSpec>,
-    range_memberships: Vec<FactorRangeMembership>,
+    arena_memberships: Vec<FactorArenaMembership>,
 }
 
-fn range_ids_for_factor(conn: &Connection, factor_id: i64) -> Result<Vec<i64>> {
+fn arena_ids_for_factor(conn: &Connection, factor_id: i64) -> Result<Vec<i64>> {
     let mut stmt = conn.prepare_cached(
-        "SELECT range_id FROM mining_range_factors WHERE factor_id=?1 ORDER BY range_id",
+        "SELECT arena_id FROM mining_arena_factors WHERE factor_id=?1 ORDER BY arena_id",
     )?;
     Ok(stmt
         .query_map([factor_id], |r| r.get(0))?
         .collect::<rusqlite::Result<_>>()?)
 }
 
-fn range_memberships_for_factor(
+fn arena_memberships_for_factor(
     conn: &Connection,
     factor_id: i64,
-) -> Result<Vec<FactorRangeMembership>> {
+) -> Result<Vec<FactorArenaMembership>> {
     let mut stmt = conn.prepare_cached(
-        "SELECT rf.range_id, mr.name, mr.market, mr.start_date, mr.end_date,
+        "SELECT rf.arena_id, mr.name, mr.market, mr.start_date, mr.end_date,
                 rf.status, rf.origin, rf.eval_id
-         FROM mining_range_factors rf
-         JOIN mining_ranges mr ON mr.id = rf.range_id
+         FROM mining_arena_factors rf
+         JOIN mining_arenas mr ON mr.id = rf.arena_id
          WHERE rf.factor_id = ?1
-         ORDER BY rf.range_id DESC",
+         ORDER BY rf.arena_id DESC",
     )?;
     let mut rows = stmt.query([factor_id])?;
     let mut out = Vec::new();
     while let Some(r) = rows.next()? {
-        out.push(FactorRangeMembership {
-            range_id: r.get(0)?,
-            range_name: r.get(1)?,
+        out.push(FactorArenaMembership {
+            arena_id: r.get(0)?,
+            arena_name: r.get(1)?,
             market: r.get(2)?,
             start_date: r.get(3)?,
             end_date: r.get(4)?,
@@ -83,7 +83,7 @@ fn range_memberships_for_factor(
     Ok(out)
 }
 
-fn check_mining_range_window(range: &MiningRangeRecord, start: &str, end: &str) -> Result<()> {
+fn check_mining_arena_window(range: &MiningArenaRecord, start: &str, end: &str) -> Result<()> {
     if start < range.start_date.as_str() {
         return Err(FactorStoreError::InvalidInput(format!(
             "evaluation start {start} precedes mining range {:?} start {}",
@@ -626,7 +626,7 @@ impl FactorStore {
                 segment_history: segment_evals(&tx, &study, listed_id)?,
                 curation: curation::lookup(&tx, listed_id)?,
                 market: study.market.clone(),
-                range_ids: range_ids_for_factor(&tx, listed_id)?,
+                arena_ids: arena_ids_for_factor(&tx, listed_id)?,
                 eval,
             });
         }
@@ -677,7 +677,7 @@ impl FactorStore {
             segment_history: parts.segment_history,
             lgbm_spec: parts.lgbm_spec,
             gru_spec: parts.gru_spec,
-            range_memberships: parts.range_memberships,
+            arena_memberships: parts.arena_memberships,
         })
     }
 
@@ -707,7 +707,7 @@ impl FactorStore {
             segment_history: parts.segment_history,
             lgbm_spec: parts.lgbm_spec,
             gru_spec: parts.gru_spec,
-            range_memberships: parts.range_memberships,
+            arena_memberships: parts.arena_memberships,
         })
     }
 
@@ -747,7 +747,7 @@ impl FactorStore {
         let gru_spec = (factor.kind == FactorKind::Gru)
             .then(|| gru::load_spec(&tx, id))
             .transpose()?;
-        let range_memberships = range_memberships_for_factor(&tx, id)?;
+        let arena_memberships = arena_memberships_for_factor(&tx, id)?;
         Ok(FactorDetailParts {
             gru_spec,
             curation: curation::lookup(&tx, id)?,
@@ -757,52 +757,52 @@ impl FactorStore {
             children: related(&tx, &study, id, "parent_id", "child_id")?,
             evals,
             segment_history,
-            range_memberships,
+            arena_memberships,
         })
     }
 
-    pub fn save_factor_eval_in_range(
+    pub fn save_factor_eval_in_arena(
         &self,
-        range_id: i64,
+        arena_id: i64,
         target: &str,
         report: &FactorEvalReport,
     ) -> Result<(FactorRecord, i64)> {
         self.require_database(target)?;
-        self.write_tx(|tx| Self::save_factor_eval_in_range_in(tx, range_id, target, report))
+        self.write_tx(|tx| Self::save_factor_eval_in_arena_in(tx, arena_id, target, report))
     }
 
-    pub fn save_factor_eval_in_range_in(
+    pub fn save_factor_eval_in_arena_in(
         tx: &Transaction<'_>,
-        range_id: i64,
+        arena_id: i64,
         target: &str,
         report: &FactorEvalReport,
     ) -> Result<(FactorRecord, i64)> {
-        let range = mining_ranges::load_mining_range(tx, range_id)?;
-        mining_ranges::require_active_range(&range)?;
+        let range = mining_arenas::load_mining_arena(tx, arena_id)?;
+        mining_arenas::require_active_arena(&range)?;
         let id = resolve_in_market(tx, &range.market, target)?;
         let factor = global_record(tx, id)?;
-        let eval_id = archive_range_eval(tx, &range, &factor, report)?;
-        Ok((range_record(tx, range_id, id)?, eval_id))
+        let eval_id = archive_arena_eval(tx, &range, &factor, report)?;
+        Ok((arena_record(tx, arena_id, id)?, eval_id))
     }
 
-    pub fn save_time_series_eval_in_range(
+    pub fn save_time_series_eval_in_arena(
         &self,
-        range_id: i64,
+        arena_id: i64,
         target: &str,
         report: &qsuite_factor_types::eval::TimeSeriesEvalReport,
     ) -> Result<(FactorRecord, i64)> {
         self.require_database(target)?;
-        self.write_tx(|tx| Self::save_time_series_eval_in_range_in(tx, range_id, target, report))
+        self.write_tx(|tx| Self::save_time_series_eval_in_arena_in(tx, arena_id, target, report))
     }
 
-    pub fn save_time_series_eval_in_range_in(
+    pub fn save_time_series_eval_in_arena_in(
         tx: &Transaction<'_>,
-        range_id: i64,
+        arena_id: i64,
         target: &str,
         report: &qsuite_factor_types::eval::TimeSeriesEvalReport,
     ) -> Result<(FactorRecord, i64)> {
-        let range = mining_ranges::load_mining_range(tx, range_id)?;
-        mining_ranges::require_active_range(&range)?;
+        let range = mining_arenas::load_mining_arena(tx, arena_id)?;
+        mining_arenas::require_active_arena(&range)?;
         if range.market != "crypto" {
             return Err(FactorStoreError::InvalidInput(format!(
                 "mining range {:?} is market {:?}, not crypto",
@@ -817,7 +817,7 @@ impl FactorStore {
         let start = fmt_ms(report.start_time_ms)?;
         let end = fmt_ms(report.end_time_ms)?;
         let cutoff = fmt_ms(report.data_cutoff_time_ms)?;
-        check_mining_range_window(&range, &start, &end)?;
+        check_mining_arena_window(&range, &start, &end)?;
         let id = resolve_in_market(tx, &range.market, target)?;
         let factor = global_record(tx, id)?;
         if factor.expr_hash != report.expr_hash {
@@ -890,7 +890,7 @@ impl FactorStore {
             detail_json => detail,
             evaluated_at => timestamp,
         )?;
-        Ok((range_record(tx, range_id, id)?, eval_id))
+        Ok((arena_record(tx, arena_id, id)?, eval_id))
     }
 
     pub fn list_global_factors_page(&self, query: &ListFactorsQuery) -> Result<FactorPage> {
@@ -916,7 +916,7 @@ impl FactorStore {
             r"
             FROM factors f
             LEFT JOIN factor_curations c ON c.factor_id = f.id
-            LEFT JOIN mining_range_factors rf_sel ON rf_sel.range_id = ?7 AND rf_sel.factor_id = f.id
+            LEFT JOIN mining_arena_factors rf_sel ON rf_sel.arena_id = ?7 AND rf_sel.factor_id = f.id
             LEFT JOIN factor_evals e ON e.id = COALESCE(
                 rf_sel.eval_id,
                 (SELECT v.id FROM factor_evals v
@@ -1002,7 +1002,7 @@ impl FactorStore {
             &since,
             &query.kind.map(|k| k.to_string()),
             &query.query.as_deref().and_then(like_pattern),
-            &query.range_id,
+            &query.arena_id,
             &query.market,
         ];
         let bindings = || {
@@ -1028,8 +1028,8 @@ impl FactorStore {
                 .get::<_, Option<i64>>("id")?
                 .map(|_| FactorEvalSummary::from_row(row))
                 .transpose()?;
-            let factor = match query.range_id {
-                Some(rid) => range_record(&tx, rid, listed_id)?,
+            let factor = match query.arena_id {
+                Some(rid) => arena_record(&tx, rid, listed_id)?,
                 None => global_record(&tx, listed_id)?,
             };
             page.items.push(FactorListItem {
@@ -1038,7 +1038,7 @@ impl FactorStore {
                 segment_history: Vec::new(),
                 curation: curation::lookup(&tx, listed_id)?,
                 market: listed_market,
-                range_ids: range_ids_for_factor(&tx, listed_id)?,
+                arena_ids: arena_ids_for_factor(&tx, listed_id)?,
             });
         }
         page.total = tx.query_row(
@@ -1055,10 +1055,10 @@ impl FactorStore {
             )?
             .query_map(params![query.market.as_deref()], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?;
-        let (total_all, accepted_all, rejected_all): (usize, usize, usize) = match query.range_id {
+        let (total_all, accepted_all, rejected_all): (usize, usize, usize) = match query.arena_id {
             Some(rid) => tx.query_row(
                 "SELECT COUNT(*), COALESCE(SUM(status='accepted'), 0), COALESCE(SUM(status='rejected'), 0)
-                 FROM mining_range_factors WHERE range_id=?1",
+                 FROM mining_arena_factors WHERE arena_id=?1",
                 [rid],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )?,
@@ -1096,7 +1096,7 @@ impl FactorStore {
             segment_history: Vec::new(),
             lgbm_spec: parts.lgbm_spec,
             gru_spec: parts.gru_spec,
-            range_memberships: parts.range_memberships,
+            arena_memberships: parts.arena_memberships,
         })
     }
 
@@ -1119,7 +1119,7 @@ impl FactorStore {
             segment_history: Vec::new(),
             lgbm_spec: parts.lgbm_spec,
             gru_spec: parts.gru_spec,
-            range_memberships: parts.range_memberships,
+            arena_memberships: parts.arena_memberships,
         })
     }
 
@@ -1181,7 +1181,7 @@ impl FactorStore {
             segment_history: Vec::new(),
             lgbm_spec: None,
             gru_spec,
-            range_memberships: range_memberships_for_factor(&tx, id)?,
+            arena_memberships: arena_memberships_for_factor(&tx, id)?,
         })
     }
 }
@@ -1316,9 +1316,9 @@ fn status_counts(
     Ok(counts)
 }
 
-pub(super) fn archive_range_eval(
+pub(super) fn archive_arena_eval(
     tx: &Connection,
-    range: &MiningRangeRecord,
+    range: &MiningArenaRecord,
     factor: &FactorRecord,
     report: &FactorEvalReport,
 ) -> Result<i64> {
@@ -1329,7 +1329,7 @@ pub(super) fn archive_range_eval(
         )));
     }
     let c = &report.config;
-    check_mining_range_window(range, &c.start_date.to_string(), &c.end_date.to_string())?;
+    check_mining_arena_window(range, &c.start_date.to_string(), &c.end_date.to_string())?;
     let detail = serde_json::to_string(&StoredEvalDetail {
         research: report.research,
         yearly_breakdown: report.yearly_breakdown.clone(),

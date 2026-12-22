@@ -1,9 +1,9 @@
 use super::*;
 use qsuite_factor_store::{
-    CreateMiningRangeInput, FactorKind, FactorSortField, FactorSortOrder, GruMiningAttemptRecord,
-    GruMiningRunRecord, ListMiningRangeFactorsQuery, ListMiningRangesQuery, MiningRangeDetail,
-    MiningRangeFactorOrigin, MiningRangeFactorPage, MiningRangeFactorStatus, MiningRangePage,
-    MiningRangeRecord, MiningRangeStatus, UpdateMiningRangeInput, gp::GpMiningRunRecord,
+    CreateMiningArenaInput, FactorKind, FactorSortField, FactorSortOrder, GruMiningAttemptRecord,
+    GruMiningRunRecord, ListMiningArenaFactorsQuery, ListMiningArenasQuery, MiningArenaDetail,
+    MiningArenaFactorOrigin, MiningArenaFactorPage, MiningArenaFactorStatus, MiningArenaPage,
+    MiningArenaRecord, MiningArenaStatus, UpdateMiningArenaInput, gp::GpMiningRunRecord,
 };
 use qsuite_jobs::{
     FactorEvalJobRecord, GpMiningRunDetailResponse, StartGpRun, StartGruRun, SubmitFactorEval,
@@ -11,55 +11,56 @@ use qsuite_jobs::{
 
 pub(super) fn routes() -> Router<JobManager> {
     Router::new()
-        .route("/mining-ranges", get(list).post(create))
-        .route("/mining-ranges/{target}", get(detail).put(update))
-        .route("/mining-ranges/{target}/factors", get(list_factors))
+        .route("/mining-arenas", get(list).post(create))
+        .route("/mining-arenas/{target}", get(detail).put(update))
+        .route("/mining-arenas/{target}/factors", get(list_factors))
+        .route("/mining-arenas/{target}/rejections", get(list_rejections))
         .route(
-            "/mining-ranges/{target}/factors/{factor}",
+            "/mining-arenas/{target}/factors/{factor}",
             put(update_factor_status),
         )
-        .route("/mining-ranges/{target}/model-stats", get(model_stats))
-        .route("/mining-ranges/{target}/factor-evals", post(submit_eval))
+        .route("/mining-arenas/{target}/model-stats", get(model_stats))
+        .route("/mining-arenas/{target}/factor-evals", post(submit_eval))
         .route(
-            "/mining-ranges/{target}/factor-evals/{eval_id}",
+            "/mining-arenas/{target}/factor-evals/{eval_id}",
             get(get_eval),
         )
         .route(
-            "/mining-ranges/{target}/factor-evals/{eval_id}/cancel",
+            "/mining-arenas/{target}/factor-evals/{eval_id}/cancel",
             post(cancel_eval),
         )
         .route(
-            "/mining-ranges/{target}/gru-runs",
+            "/mining-arenas/{target}/gru-runs",
             get(list_gru_runs).post(start_gru_run),
         )
         .route(
-            "/mining-ranges/{target}/gru-runs/{run_id}",
+            "/mining-arenas/{target}/gru-runs/{run_id}",
             get(gru_run_detail),
         )
         .route(
-            "/mining-ranges/{target}/gru-runs/{run_id}/cancel",
+            "/mining-arenas/{target}/gru-runs/{run_id}/cancel",
             post(cancel_gru_run),
         )
-        .route("/gru-runs", get(list_all_range_gru_runs))
+        .route("/gru-runs", get(list_all_arena_gru_runs))
         .route("/gp-runs", get(list_all_gp_runs))
         .route(
-            "/mining-ranges/{target}/gp-runs",
+            "/mining-arenas/{target}/gp-runs",
             get(list_gp_runs).post(start_gp_run),
         )
         .route(
-            "/mining-ranges/{target}/gp-runs/{run_id}",
+            "/mining-arenas/{target}/gp-runs/{run_id}",
             get(gp_run_detail),
         )
         .route(
-            "/mining-ranges/{target}/gp-runs/{run_id}/pause",
+            "/mining-arenas/{target}/gp-runs/{run_id}/pause",
             post(pause_gp_run),
         )
         .route(
-            "/mining-ranges/{target}/gp-runs/{run_id}/resume",
+            "/mining-arenas/{target}/gp-runs/{run_id}/resume",
             post(resume_gp_run),
         )
         .route(
-            "/mining-ranges/{target}/gp-runs/{run_id}/cancel",
+            "/mining-arenas/{target}/gp-runs/{run_id}/cancel",
             post(cancel_gp_run),
         )
 }
@@ -67,7 +68,7 @@ pub(super) fn routes() -> Router<JobManager> {
 #[derive(Deserialize, Default)]
 struct ListRangesParams {
     market: Option<String>,
-    status: Option<MiningRangeStatus>,
+    status: Option<MiningArenaStatus>,
     universe: Option<String>,
     q: Option<String>,
     limit: Option<usize>,
@@ -77,9 +78,9 @@ struct ListRangesParams {
 async fn list(
     State(manager): State<JobManager>,
     ApiQuery(params): ApiQuery<ListRangesParams>,
-) -> Result<Json<MiningRangePage>, ApiError> {
+) -> Result<Json<MiningArenaPage>, ApiError> {
     let limit = page_limit(params.limit)?;
-    let query = ListMiningRangesQuery {
+    let query = ListMiningArenasQuery {
         market: params
             .market
             .as_deref()
@@ -96,7 +97,7 @@ async fn list(
         offset: params.offset.unwrap_or(0),
     };
     Ok(Json(
-        blocking(move || factor_store(&manager).list_mining_ranges(&query)).await?,
+        blocking(move || factor_store(&manager).list_mining_arenas(&query)).await?,
     ))
 }
 
@@ -143,9 +144,9 @@ struct CreateRangeBody {
 async fn create(
     State(manager): State<JobManager>,
     ApiJson(body): ApiJson<CreateRangeBody>,
-) -> Result<(StatusCode, Json<MiningRangeRecord>), ApiError> {
+) -> Result<(StatusCode, Json<MiningArenaRecord>), ApiError> {
     let record = blocking(move || {
-        factor_store(&manager).create_mining_range(CreateMiningRangeInput {
+        factor_store(&manager).create_mining_arena(CreateMiningArenaInput {
             market: &body.market,
             bar_interval: &body.bar_interval,
             fee_bps: body.fee_bps,
@@ -167,9 +168,9 @@ async fn create(
 async fn detail(
     State(manager): State<JobManager>,
     ApiPath(target): ApiPath<String>,
-) -> Result<Json<MiningRangeDetail>, ApiError> {
+) -> Result<Json<MiningArenaDetail>, ApiError> {
     Ok(Json(
-        blocking(move || factor_store(&manager).get_mining_range(&target)).await?,
+        blocking(move || factor_store(&manager).get_mining_arena(&target)).await?,
     ))
 }
 
@@ -187,19 +188,19 @@ struct UpdateRangeBody {
     exec_price: Option<String>,
     start_date: Option<String>,
     end_date: Option<String>,
-    status: Option<MiningRangeStatus>,
+    status: Option<MiningArenaStatus>,
 }
 
 async fn update(
     State(manager): State<JobManager>,
     ApiPath(target): ApiPath<String>,
     ApiJson(body): ApiJson<UpdateRangeBody>,
-) -> Result<Json<MiningRangeDetail>, ApiError> {
+) -> Result<Json<MiningArenaDetail>, ApiError> {
     Ok(Json(
         blocking(move || {
-            manager.update_mining_range(
+            manager.update_mining_arena(
                 &target,
-                UpdateMiningRangeInput {
+                UpdateMiningArenaInput {
                     bar_interval: body.bar_interval.as_deref(),
                     fee_bps: body.fee_bps,
                     name: body.name.as_deref(),
@@ -222,8 +223,8 @@ async fn update(
 #[derive(Deserialize, Default)]
 struct ListRangeFactorsParams {
     kind: Option<FactorKind>,
-    status: Option<MiningRangeFactorStatus>,
-    origin: Option<MiningRangeFactorOrigin>,
+    status: Option<MiningArenaFactorStatus>,
+    origin: Option<MiningArenaFactorOrigin>,
     q: Option<String>,
     sort: Option<FactorSortField>,
     order: Option<FactorSortOrder>,
@@ -235,9 +236,9 @@ async fn list_factors(
     State(manager): State<JobManager>,
     ApiPath(target): ApiPath<String>,
     ApiQuery(params): ApiQuery<ListRangeFactorsParams>,
-) -> Result<Json<MiningRangeFactorPage>, ApiError> {
+) -> Result<Json<MiningArenaFactorPage>, ApiError> {
     let limit = page_limit(params.limit)?;
-    let query = ListMiningRangeFactorsQuery {
+    let query = ListMiningArenaFactorsQuery {
         kind: params.kind,
         status: params.status,
         origin: params.origin,
@@ -248,14 +249,14 @@ async fn list_factors(
         offset: params.offset.unwrap_or(0),
     };
     Ok(Json(
-        blocking(move || factor_store(&manager).list_mining_range_factors(&target, &query)).await?,
+        blocking(move || factor_store(&manager).list_mining_arena_factors(&target, &query)).await?,
     ))
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct UpdateRangeFactorBody {
-    status: MiningRangeFactorStatus,
+    status: MiningArenaFactorStatus,
     status_note: Option<String>,
 }
 
@@ -265,7 +266,7 @@ async fn update_factor_status(
     ApiJson(body): ApiJson<UpdateRangeFactorBody>,
 ) -> Result<Json<Value>, ApiError> {
     blocking(move || {
-        factor_store(&manager).update_mining_range_factor_status(
+        factor_store(&manager).update_mining_arena_factor_status(
             &target,
             &factor,
             body.status,
@@ -276,12 +277,37 @@ async fn update_factor_status(
     Ok(Json(json!({"ok": true})))
 }
 
+#[derive(Deserialize, Default)]
+struct ListRejectionsParams {
+    origin: Option<qsuite_factor_store::ArenaRejectionOrigin>,
+    reason: Option<qsuite_factor_store::ArenaRejectReason>,
+    limit: Option<usize>,
+    offset: Option<usize>,
+}
+
+async fn list_rejections(
+    State(manager): State<JobManager>,
+    ApiPath(target): ApiPath<String>,
+    ApiQuery(params): ApiQuery<ListRejectionsParams>,
+) -> Result<Json<qsuite_factor_store::ArenaRejectionPage>, ApiError> {
+    let limit = page_limit(params.limit)?;
+    let query = qsuite_factor_store::ArenaRejectionQuery {
+        origin: params.origin,
+        reason: params.reason,
+        limit,
+        offset: params.offset.unwrap_or_default(),
+    };
+    Ok(Json(
+        blocking(move || factor_store(&manager).list_arena_rejections(&target, &query)).await?,
+    ))
+}
+
 async fn model_stats(
     State(manager): State<JobManager>,
     ApiPath(target): ApiPath<String>,
-) -> Result<Json<Vec<qsuite_factor_store::MiningRangeModelStatsItem>>, ApiError> {
+) -> Result<Json<Vec<qsuite_jobs::store::MiningArenaModelStatsItem>>, ApiError> {
     Ok(Json(
-        blocking(move || factor_store(&manager).list_mining_range_model_stats(&target)).await?,
+        blocking(move || manager.list_mining_arena_model_stats(&target)).await?,
     ))
 }
 
@@ -312,18 +338,18 @@ async fn cancel_eval(
 
 #[derive(Deserialize, Default)]
 struct GruRunsQuery {
-    mining_range_id: Option<i64>,
+    mining_arena_id: Option<i64>,
     market: Option<String>,
 }
 
-async fn list_all_range_gru_runs(
+async fn list_all_arena_gru_runs(
     State(manager): State<JobManager>,
     Extension(principal): Extension<AuthPrincipal>,
     ApiQuery(query): ApiQuery<GruRunsQuery>,
 ) -> Result<Json<Vec<GruMiningRunRecord>>, ApiError> {
     let mut runs = blocking(move || {
         let market = query.market.as_deref().and_then(non_blank);
-        factor_store(&manager).list_gru_mining_runs_in_range_filtered(query.mining_range_id, market)
+        factor_store(&manager).list_gru_mining_runs_in_arena_filtered(query.mining_arena_id, market)
     })
     .await?;
     for run in &mut runs {
@@ -339,8 +365,8 @@ async fn list_gru_runs(
 ) -> Result<Json<Vec<GruMiningRunRecord>>, ApiError> {
     let mut runs = blocking(move || {
         let store = factor_store(&manager);
-        let range = store.get_mining_range(&target)?.range;
-        store.list_gru_mining_runs_in_range(Some(range.id))
+        let range = store.get_mining_arena(&target)?.arena;
+        store.list_gru_mining_runs_in_arena(Some(range.id))
     })
     .await?;
     for run in &mut runs {
@@ -381,7 +407,7 @@ async fn gru_run_detail(
 ) -> Result<Json<GruRunDetail>, ApiError> {
     let live_progress = manager.gru_live_progress(run_id);
     let (mut run, attempts) =
-        blocking(move || factor_store(&manager).gru_run_detail_in_range(&target, run_id)).await?;
+        blocking(move || factor_store(&manager).gru_run_detail_in_arena(&target, run_id)).await?;
     sanitize_error_opt(&principal, &mut run.error_message);
     Ok(Json(GruRunDetail {
         run,
@@ -404,7 +430,7 @@ async fn cancel_gru_run(
 
 #[derive(Deserialize, Default)]
 struct ListGpRunsParams {
-    range_id: Option<String>,
+    arena_id: Option<String>,
     market: Option<String>,
     status: Option<String>,
     limit: Option<usize>,
@@ -444,14 +470,14 @@ async fn list_all_gp_runs(
             "invalid status filter".into(),
         ));
     }
-    let range_target = params
-        .range_id
+    let arena_target = params
+        .arena_id
         .as_deref()
         .and_then(non_blank)
         .map(str::to_owned);
     let mut runs = manager
         .list_gp_runs(
-            range_target,
+            arena_target,
             market,
             status,
             limit,

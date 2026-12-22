@@ -142,7 +142,7 @@ pub fn execute_with_progress(
 
 #[derive(Clone, Copy)]
 enum GruScope {
-    Range(i64),
+    Arena(i64),
     Study { study_id: i64, segment_seq: i32 },
 }
 
@@ -305,10 +305,10 @@ fn run_trials(
     stop: &AtomicBool,
     on_progress: Option<&mut dyn FnMut(GruProgressEvent)>,
 ) -> Result<Status> {
-    let scope = match (run.mining_range_id, run.study_id) {
-        (Some(range_id), None) => {
-            let range = store.get_mining_range(&range_id.to_string())?.range;
-            if range.status != MiningRangeStatus::Active {
+    let scope = match (run.mining_arena_id, run.study_id) {
+        (Some(arena_id), None) => {
+            let range = store.get_mining_arena(&arena_id.to_string())?.arena;
+            if range.status != MiningArenaStatus::Active {
                 return Err(FactorStoreError::Conflict(format!(
                     "mining range {:?} is archived and read-only",
                     range.name
@@ -317,7 +317,7 @@ fn run_trials(
             if cfg.factor_set_id.is_some() {
                 return Err(invalid("global range GRU run cannot specify factor_set_id"));
             }
-            GruScope::Range(range.id)
+            GruScope::Arena(range.id)
         }
         (None, Some(study_id)) => {
             let study = store.resolve_study(Some(&study_id.to_string()))?;
@@ -340,7 +340,7 @@ fn run_trials(
         }
         _ => {
             return Err(invalid(
-                "GRU run must bind exactly one mining_range_id or study_id",
+                "GRU run must bind exactly one mining_arena_id or study_id",
             ));
         }
     };
@@ -419,7 +419,7 @@ fn run_trials(
     }
     let hashes = trials.iter().map(|t| t.hash.as_str()).collect::<Vec<_>>();
     let existing = match scope {
-        GruScope::Range(range_id) => store.lookup_factor_hashes_in_range(range_id, &hashes)?,
+        GruScope::Arena(arena_id) => store.lookup_factor_hashes_in_arena(arena_id, &hashes)?,
         GruScope::Study { study_id, .. } => {
             store.lookup_factor_hashes_in_study(study_id, &hashes)?
         }
@@ -996,34 +996,13 @@ impl Run<'_> {
                     elapsed_ms: started.elapsed().as_millis() as u64,
                 },
             )?;
-            let done: bool = tx.query_row(
-                "SELECT t.progress_done=r.trials_total
-                 FROM gru_mining_runs r
-                 INNER JOIN tasks t ON t.task_id = r.task_id
-                 WHERE r.task_id=?",
-                [self.run_id],
-                |r| r.get(0),
+            FactorStore::complete_gru_run_if_done_in(
+                tx,
+                self.run_id,
+                None,
+                outcome,
+                diagnostic["error"].as_str(),
             )?;
-            if done {
-                let failed = outcome == Outcome::TrainFailed && !tx.prepare(
-                    "SELECT 1 FROM gru_mining_attempts WHERE run_id=? AND outcome!='train_failed'",
-                )?.exists([self.run_id])?;
-                FactorStore::update_gru_mining_run_in(
-                    tx,
-                    UpdateGruMiningRunInput {
-                        run_id: self.run_id,
-                        status: if failed {
-                            Status::Failed
-                        } else {
-                            Status::Completed
-                        },
-                        error_message: diagnostic["error"]
-                            .as_str()
-                            .filter(|_| failed)
-                            .map(str::to_owned),
-                    },
-                )?;
-            }
             check_stop(Some(self.stop))
         })
     }
@@ -1106,8 +1085,8 @@ impl Run<'_> {
             let result = self.store.write_tx(|tx| {
                 if self.cfg.mine.is_some() {
                     let unchanged = match self.scope {
-                        GruScope::Range(rid) => {
-                            FactorStore::accepted_factor_ids_match_in_range(tx, rid, &history)?
+                        GruScope::Arena(rid) => {
+                            FactorStore::accepted_factor_ids_match_in_arena(tx, rid, &history)?
                         }
                         GruScope::Study { study_id, .. } => {
                             FactorStore::accepted_factor_ids_match_in(tx, study_id, &history)?
@@ -1124,9 +1103,9 @@ impl Run<'_> {
                         &trial.hash[..12]
                     )
                 });
-                let (mining_range_id, study_id, segment_seq, source, factor_set_id) =
+                let (mining_arena_id, study_id, segment_seq, source, factor_set_id) =
                     match self.scope {
-                        GruScope::Range(rid) => (Some(rid), None, None, FactorSource::Gru, None),
+                        GruScope::Arena(rid) => (Some(rid), None, None, FactorSource::Gru, None),
                         GruScope::Study {
                             study_id,
                             segment_seq,
@@ -1149,7 +1128,7 @@ impl Run<'_> {
                             FactorStatus::Evaluated
                         },
                         source,
-                        mining_range_id,
+                        mining_arena_id,
                         study_id,
                         segment_seq,
                         model_blob_sha256: &sha,
@@ -1186,24 +1165,13 @@ impl Run<'_> {
                     .mine
                     .as_ref()
                     .map_or(1, |mine| mine.search.max_accepted);
-                let done: bool = tx.query_row(
-                    "SELECT t.progress_done=r.trials_total OR r.total_accepted>=?
-                     FROM gru_mining_runs r
-                     INNER JOIN tasks t ON t.task_id = r.task_id
-                     WHERE r.task_id=?",
-                    (target, self.run_id),
-                    |r| r.get(0),
+                FactorStore::complete_gru_run_if_done_in(
+                    tx,
+                    self.run_id,
+                    Some(target),
+                    Outcome::Accepted,
+                    None,
                 )?;
-                if done {
-                    FactorStore::update_gru_mining_run_in(
-                        tx,
-                        UpdateGruMiningRunInput {
-                            run_id: self.run_id,
-                            status: Status::Completed,
-                            error_message: None,
-                        },
-                    )?;
-                }
                 Ok(Some(()))
             });
             match result {
@@ -1225,7 +1193,7 @@ impl Run<'_> {
 
     fn accepted_ids(&self) -> Result<Vec<i64>> {
         match self.scope {
-            GruScope::Range(rid) => self.store.accepted_factor_ids_in_range(rid),
+            GruScope::Arena(rid) => self.store.accepted_factor_ids_in_arena(rid),
             GruScope::Study { study_id, .. } => self.store.accepted_factor_ids_in_study(study_id),
         }
     }
@@ -1238,13 +1206,13 @@ impl Run<'_> {
     ) -> Result<WireBacktestFactorSource> {
         let target = id.to_string();
         let factor = match self.scope {
-            GruScope::Range(rid) => self.store.get_factor_in_range(rid, &target)?,
+            GruScope::Arena(rid) => self.store.get_factor_in_arena(rid, &target)?,
             GruScope::Study { study_id, .. } => {
                 self.store.get_factor_in_study(Some(study_id), &target)?
             }
         };
         let detail = || match self.scope {
-            GruScope::Range(_) => self.store.get_global_factor_detail(&target),
+            GruScope::Arena(_) => self.store.get_global_factor_detail(&target),
             GruScope::Study { study_id, .. } => self
                 .store
                 .get_factor_detail_in_study(Some(study_id), &target),
@@ -1359,9 +1327,9 @@ impl Run<'_> {
         let mut after_id = i64::MIN;
         loop {
             let page = match self.scope {
-                GruScope::Range(range_id) => {
-                    self.store.list_accepted_fingerprint_meta_page_in_range(
-                        range_id,
+                GruScope::Arena(arena_id) => {
+                    self.store.list_accepted_fingerprint_meta_page_in_arena(
+                        arena_id,
                         &fp.fp_config_hash,
                         self.meta.expected_dims,
                         after_id,
@@ -1534,8 +1502,8 @@ impl Run<'_> {
                 .map_err(proto_error)?;
             let req = LogicalScreenRequest {
                 domain: match self.scope {
-                    GruScope::Range(range_id) => {
-                        format!("gru-range:{range_id}:{}", self.meta.panel_scope)
+                    GruScope::Arena(arena_id) => {
+                        format!("gru-range:{arena_id}:{}", self.meta.panel_scope)
                     }
                     GruScope::Study { study_id, .. } => {
                         format!("gru:{study_id}:{}", self.meta.panel_scope)

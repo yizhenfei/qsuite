@@ -15,7 +15,7 @@ pub struct ShardCheckpointState {
 fn base_cursor_json(tx: &Transaction<'_>, task_id: i64, kind: TaskKind) -> Result<String> {
     let raw: String = match kind {
         TaskKind::Gru => tx.query_row(
-            "SELECT json_object('mining_range_id',mining_range_id,'segment',segment_seq,'config_hash',config_hash,'trials_total',trials_total)
+            "SELECT json_object('mining_arena_id',mining_arena_id,'segment',segment_seq,'config_hash',config_hash,'trials_total',trials_total)
              FROM gru_mining_runs WHERE task_id=?1",
             [task_id],
             |r| r.get(0),

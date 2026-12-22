@@ -9,6 +9,7 @@ pub mod parser;
 pub mod policy;
 pub mod probe;
 pub mod prompt;
+mod prompt_memory;
 pub use error::{LlmError, MiningError};
 pub use firewall::*;
 pub use gate::*;

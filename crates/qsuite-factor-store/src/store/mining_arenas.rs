@@ -2,7 +2,6 @@ use super::*;
 use FactorStoreError::{Conflict, InvalidInput, NotFound};
 use qsuite_core::{CryptoInstrumentId, SecurityId, TradeDate};
 use qsuite_factor_types::eval::{ExecPriceMode, NeutralizeMode, UniverseSpec};
-use rust_decimal::Decimal;
 use std::collections::BTreeMap;
 
 fn has_table(db: &Connection, name: &str) -> Result<bool> {
@@ -25,7 +24,7 @@ fn parse_date(market: &str, raw: &str, label: &str) -> Result<String> {
         .ok_or_else(|| InvalidInput(format!("invalid {label} {raw:?} (expected YYYY-MM-DD)")))
 }
 
-fn validate_range_name(db: &Connection, name: &str, skip_id: i64) -> Result<String> {
+fn validate_arena_name(db: &Connection, name: &str, skip_id: i64) -> Result<String> {
     let name = name.trim();
     if name.is_empty() || name.chars().count() > 80 || name.chars().any(char::is_control) {
         return Err(InvalidInput(
@@ -33,7 +32,7 @@ fn validate_range_name(db: &Connection, name: &str, skip_id: i64) -> Result<Stri
         ));
     }
     if db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM mining_ranges WHERE name=?1 AND id<>?2)",
+        "SELECT EXISTS(SELECT 1 FROM mining_arenas WHERE name=?1 AND id<>?2)",
         params![name, skip_id],
         |r| r.get::<_, bool>(0),
     )? {
@@ -43,7 +42,7 @@ fn validate_range_name(db: &Connection, name: &str, skip_id: i64) -> Result<Stri
 }
 
 #[allow(clippy::too_many_arguments)]
-fn validate_range_contract(
+fn validate_arena_contract(
     market: &str,
     bar_interval: &str,
     fee_bps: f64,
@@ -132,8 +131,8 @@ fn validate_range_contract(
     Ok((start, end))
 }
 
-fn read_range(r: &rusqlite::Row<'_>) -> Result<MiningRangeRecord> {
-    Ok(MiningRangeRecord {
+fn read_range(r: &rusqlite::Row<'_>) -> Result<MiningArenaRecord> {
+    Ok(MiningArenaRecord {
         id: r.get("id")?,
         market: r.get("market")?,
         bar_interval: r.get("bar_interval")?,
@@ -153,8 +152,8 @@ fn read_range(r: &rusqlite::Row<'_>) -> Result<MiningRangeRecord> {
     })
 }
 
-pub(crate) fn load_mining_range(db: &Connection, id: i64) -> Result<MiningRangeRecord> {
-    let mut stmt = db.prepare_cached("SELECT * FROM mining_ranges WHERE id=?1")?;
+pub(crate) fn load_mining_arena(db: &Connection, id: i64) -> Result<MiningArenaRecord> {
+    let mut stmt = db.prepare_cached("SELECT * FROM mining_arenas WHERE id=?1")?;
     stmt.query([id])?
         .next()?
         .map(read_range)
@@ -162,7 +161,7 @@ pub(crate) fn load_mining_range(db: &Connection, id: i64) -> Result<MiningRangeR
         .ok_or_else(|| NotFound(format!("mining range #{id}")))
 }
 
-pub(crate) fn resolve_mining_range_id(db: &Connection, raw: &str) -> Result<i64> {
+pub(crate) fn resolve_mining_arena_id(db: &Connection, raw: &str) -> Result<i64> {
     let raw = raw.trim();
     if raw.is_empty() {
         return Err(InvalidInput("mining range target is required".into()));
@@ -172,7 +171,7 @@ pub(crate) fn resolve_mining_range_id(db: &Connection, raw: &str) -> Result<i64>
         .ok()
         .filter(|id| *id > 0 && raw.bytes().all(|b| b.is_ascii_digit()));
     db.query_row(
-        "SELECT id FROM mining_ranges WHERE id=?1 OR name=?2 ORDER BY (id=?1) DESC LIMIT 1",
+        "SELECT id FROM mining_arenas WHERE id=?1 OR name=?2 ORDER BY (id=?1) DESC LIMIT 1",
         params![numeric, raw],
         |r| r.get(0),
     )
@@ -180,8 +179,8 @@ pub(crate) fn resolve_mining_range_id(db: &Connection, raw: &str) -> Result<i64>
     .ok_or_else(|| NotFound(format!("mining range {raw:?}")))
 }
 
-pub(crate) fn require_active_range(range: &MiningRangeRecord) -> Result<()> {
-    if range.status != MiningRangeStatus::Active {
+pub(crate) fn require_active_arena(range: &MiningArenaRecord) -> Result<()> {
+    if range.status != MiningArenaStatus::Active {
         return Err(Conflict(format!(
             "mining range {:?} is archived and read-only",
             range.name
@@ -190,12 +189,12 @@ pub(crate) fn require_active_range(range: &MiningRangeRecord) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn is_range_locked_in(db: &Connection, id: i64) -> Result<bool> {
+pub(crate) fn is_arena_locked_in(db: &Connection, id: i64) -> Result<bool> {
     if db.query_row(
-        "SELECT EXISTS(SELECT 1 FROM mining_runs WHERE mining_range_id=?1)
-             OR EXISTS(SELECT 1 FROM gru_mining_runs WHERE mining_range_id=?1)
-             OR EXISTS(SELECT 1 FROM gp_mining_runs WHERE mining_range_id=?1)
-             OR EXISTS(SELECT 1 FROM mining_range_factors WHERE range_id=?1)",
+        "SELECT EXISTS(SELECT 1 FROM mining_runs WHERE mining_arena_id=?1)
+             OR EXISTS(SELECT 1 FROM gru_mining_runs WHERE mining_arena_id=?1)
+             OR EXISTS(SELECT 1 FROM gp_mining_runs WHERE mining_arena_id=?1)
+             OR EXISTS(SELECT 1 FROM mining_arena_factors WHERE arena_id=?1)",
         [id],
         |r| r.get::<_, bool>(0),
     )? {
@@ -203,7 +202,7 @@ pub(crate) fn is_range_locked_in(db: &Connection, id: i64) -> Result<bool> {
     }
     if has_table(db, "jobs")?
         && db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM jobs WHERE mining_range_id=?1)",
+            "SELECT EXISTS(SELECT 1 FROM jobs WHERE mining_arena_id=?1)",
             [id],
             |r| r.get::<_, bool>(0),
         )?
@@ -212,7 +211,7 @@ pub(crate) fn is_range_locked_in(db: &Connection, id: i64) -> Result<bool> {
     }
     if has_table(db, "factor_eval_tasks")?
         && db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM factor_eval_tasks WHERE mining_range_id=?1)",
+            "SELECT EXISTS(SELECT 1 FROM factor_eval_tasks WHERE mining_arena_id=?1)",
             [id],
             |r| r.get::<_, bool>(0),
         )?
@@ -222,21 +221,21 @@ pub(crate) fn is_range_locked_in(db: &Connection, id: i64) -> Result<bool> {
     Ok(false)
 }
 
-fn range_counts(db: &Connection, id: i64) -> Result<(usize, usize, usize, usize, usize, usize)> {
+fn arena_counts(db: &Connection, id: i64) -> Result<(usize, usize, usize, usize, usize, usize)> {
     let (accepted, rejected): (usize, usize) = db.query_row(
         "SELECT COALESCE(SUM(status='accepted'), 0), COALESCE(SUM(status='rejected'), 0)
-         FROM mining_range_factors WHERE range_id=?1",
+         FROM mining_arena_factors WHERE arena_id=?1",
         [id],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
     let gru_runs: usize = db.query_row(
-        "SELECT COUNT(*) FROM gru_mining_runs WHERE mining_range_id=?1",
+        "SELECT COUNT(*) FROM gru_mining_runs WHERE mining_arena_id=?1",
         [id],
         |r| r.get(0),
     )?;
     let gp_runs: usize = if has_table(db, "gp_mining_runs")? {
         db.query_row(
-            "SELECT COUNT(*) FROM gp_mining_runs WHERE mining_range_id=?1",
+            "SELECT COUNT(*) FROM gp_mining_runs WHERE mining_arena_id=?1",
             [id],
             |r| r.get(0),
         )?
@@ -246,7 +245,7 @@ fn range_counts(db: &Connection, id: i64) -> Result<(usize, usize, usize, usize,
     let mut active_tasks: usize = if has_table(db, "tasks")? {
         db.query_row(
             "SELECT COUNT(*) FROM gru_mining_runs g JOIN tasks t USING(task_id)
-             WHERE g.mining_range_id=?1 AND t.status IN ('queued','running','pausing','paused')",
+             WHERE g.mining_arena_id=?1 AND t.status IN ('queued','running','pausing','paused')",
             [id],
             |r| r.get(0),
         )?
@@ -256,7 +255,7 @@ fn range_counts(db: &Connection, id: i64) -> Result<(usize, usize, usize, usize,
     if has_table(db, "gp_mining_runs")? && has_table(db, "tasks")? {
         active_tasks += db.query_row(
             "SELECT COUNT(*) FROM gp_mining_runs g JOIN tasks t USING(task_id)
-             WHERE g.mining_range_id=?1 AND t.status IN ('queued','running','pausing','paused')",
+             WHERE g.mining_arena_id=?1 AND t.status IN ('queued','running','pausing','paused')",
             [id],
             |r| r.get::<_, usize>(0),
         )?;
@@ -264,7 +263,7 @@ fn range_counts(db: &Connection, id: i64) -> Result<(usize, usize, usize, usize,
     let jobs_count: usize = if has_table(db, "jobs")? && has_table(db, "tasks")? {
         let (total, active): (usize, usize) = db.query_row(
             "SELECT COUNT(*), COALESCE(SUM(t.status IN ('queued','running','pausing','paused')), 0)
-             FROM jobs j JOIN tasks t USING(task_id) WHERE j.mining_range_id=?1",
+             FROM jobs j JOIN tasks t USING(task_id) WHERE j.mining_arena_id=?1",
             [id],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
@@ -276,7 +275,7 @@ fn range_counts(db: &Connection, id: i64) -> Result<(usize, usize, usize, usize,
     if has_table(db, "factor_eval_tasks")? && has_table(db, "tasks")? {
         active_tasks += db.query_row(
             "SELECT COUNT(*) FROM factor_eval_tasks fe JOIN tasks t USING(task_id)
-             WHERE fe.mining_range_id=?1 AND t.status IN ('queued','running','pausing','paused')",
+             WHERE fe.mining_arena_id=?1 AND t.status IN ('queued','running','pausing','paused')",
             [id],
             |r| r.get::<_, usize>(0),
         )?;
@@ -292,28 +291,28 @@ fn range_counts(db: &Connection, id: i64) -> Result<(usize, usize, usize, usize,
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn upsert_mining_range_factor_in(
+pub(crate) fn upsert_mining_arena_factor_in(
     tx: &Transaction<'_>,
-    range_id: i64,
+    arena_id: i64,
     factor_id: i64,
     eval_id: i64,
-    status: MiningRangeFactorStatus,
+    status: MiningArenaFactorStatus,
     status_note: Option<&str>,
-    origin: MiningRangeFactorOrigin,
+    origin: MiningArenaFactorOrigin,
 ) -> Result<()> {
-    let _range = load_mining_range(tx, range_id)?;
+    let _range = load_mining_arena(tx, arena_id)?;
     let stamp = now();
     tx.execute(
-        "INSERT INTO mining_range_factors(
-            range_id, factor_id, eval_id, status, status_note, origin, added_at, updated_at
+        "INSERT INTO mining_arena_factors(
+            arena_id, factor_id, eval_id, status, status_note, origin, added_at, updated_at
         ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)
-        ON CONFLICT(range_id, factor_id) DO UPDATE SET
+        ON CONFLICT(arena_id, factor_id) DO UPDATE SET
             eval_id = excluded.eval_id,
             status = excluded.status,
-            status_note = COALESCE(excluded.status_note, mining_range_factors.status_note),
+            status_note = COALESCE(excluded.status_note, mining_arena_factors.status_note),
             updated_at = excluded.updated_at",
         params![
-            range_id,
+            arena_id,
             factor_id,
             eval_id,
             status.to_string(),
@@ -325,9 +324,9 @@ pub(crate) fn upsert_mining_range_factor_in(
     Ok(())
 }
 
-pub(crate) fn cancel_active_range_tasks_in(
+pub(crate) fn cancel_active_arena_tasks_in(
     tx: &Transaction<'_>,
-    range_id: i64,
+    arena_id: i64,
 ) -> Result<Vec<i64>> {
     use qsuite_storage::tasks::{TaskStatus, TaskStore};
     let stamp = now();
@@ -347,10 +346,10 @@ pub(crate) fn cancel_active_range_tasks_in(
             let mut stmt = tx.prepare(
                 "SELECT t.task_id, t.status, t.state_version
                  FROM jobs j JOIN tasks t USING(task_id)
-                 WHERE j.mining_range_id=?1 AND t.status IN ('queued','running','pausing','paused')",
+                 WHERE j.mining_arena_id=?1 AND t.status IN ('queued','running','pausing','paused')",
             )?;
             let rows = stmt
-                .query_map([range_id], |r| {
+                .query_map([arena_id], |r| {
                     Ok((
                         r.get::<_, i64>(0)?,
                         r.get::<_, TaskStatus>(1)?,
@@ -366,24 +365,24 @@ pub(crate) fn cancel_active_range_tasks_in(
                 };
                 TaskStore::transition_task_state_in(tx, tid, version, next, &stamp)?;
                 tx.execute(
-                    "UPDATE tasks SET stop_reason='range_archived', error_message=?2, wait_reason=NULL, wait_started_at=NULL WHERE task_id=?1",
+                    "UPDATE tasks SET stop_reason='arena_archived', error_message=?2, wait_reason=NULL, wait_started_at=NULL WHERE task_id=?1",
                     params![tid, reason],
                 )?;
                 cancelled_ids.push(tid);
             }
         } else {
             let mut stmt = tx.prepare(&format!(
-                "SELECT {job_pk} FROM jobs WHERE mining_range_id=?1 AND status IN ('queued','running')"
+                "SELECT {job_pk} FROM jobs WHERE mining_arena_id=?1 AND status IN ('queued','running')"
             ))?;
             let job_ids = stmt
-                .query_map([range_id], |r| r.get::<_, i64>(0))?
+                .query_map([arena_id], |r| r.get::<_, i64>(0))?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             tx.execute(
-                "UPDATE jobs SET stop_reason='range_archived', error_message=?2, updated_at=?3,
+                "UPDATE jobs SET stop_reason='arena_archived', error_message=?2, updated_at=?3,
                     finished_at=CASE WHEN status='queued' THEN ?3 ELSE finished_at END,
                     status=CASE WHEN status='queued' THEN 'cancelled' ELSE status END
-                 WHERE mining_range_id=?1 AND status IN ('queued','running')",
-                params![range_id, reason, stamp],
+                 WHERE mining_arena_id=?1 AND status IN ('queued','running')",
+                params![arena_id, reason, stamp],
             )?;
             cancelled_ids.extend(job_ids);
         }
@@ -400,10 +399,10 @@ pub(crate) fn cancel_active_range_tasks_in(
         let mut stmt = tx.prepare(
             "SELECT t.task_id, t.status, t.state_version
              FROM gru_mining_runs g JOIN tasks t USING(task_id)
-             WHERE g.mining_range_id=?1 AND t.status IN ('queued','running','pausing','paused')",
+             WHERE g.mining_arena_id=?1 AND t.status IN ('queued','running','pausing','paused')",
         )?;
         let rows = stmt
-            .query_map([range_id], |r| {
+            .query_map([arena_id], |r| {
                 Ok((
                     r.get::<_, i64>(0)?,
                     r.get::<_, TaskStatus>(1)?,
@@ -429,10 +428,10 @@ pub(crate) fn cancel_active_range_tasks_in(
         let mut stmt = tx.prepare(
             "SELECT t.task_id, t.status, t.state_version
              FROM factor_eval_tasks fe JOIN tasks t USING(task_id)
-             WHERE fe.mining_range_id=?1 AND t.status IN ('queued','running','pausing','paused')",
+             WHERE fe.mining_arena_id=?1 AND t.status IN ('queued','running','pausing','paused')",
         )?;
         let rows = stmt
-            .query_map([range_id], |r| {
+            .query_map([arena_id], |r| {
                 Ok((
                     r.get::<_, i64>(0)?,
                     r.get::<_, TaskStatus>(1)?,
@@ -458,10 +457,10 @@ pub(crate) fn cancel_active_range_tasks_in(
         let mut stmt = tx.prepare(
             "SELECT t.task_id, t.status, t.state_version
              FROM gp_mining_runs g JOIN tasks t USING(task_id)
-             WHERE g.mining_range_id=?1 AND t.status IN ('queued','running','pausing','paused')",
+             WHERE g.mining_arena_id=?1 AND t.status IN ('queued','running','pausing','paused')",
         )?;
         let rows = stmt
-            .query_map([range_id], |r| {
+            .query_map([arena_id], |r| {
                 Ok((
                     r.get::<_, i64>(0)?,
                     r.get::<_, TaskStatus>(1)?,
@@ -477,7 +476,7 @@ pub(crate) fn cancel_active_range_tasks_in(
             };
             TaskStore::transition_task_state_in(tx, tid, version, next, &stamp)?;
             tx.execute(
-                "UPDATE tasks SET stop_reason='range_archived', error_message=?2, wait_reason=NULL, wait_started_at=NULL WHERE task_id=?1",
+                "UPDATE tasks SET stop_reason='arena_archived', error_message=?2, wait_reason=NULL, wait_started_at=NULL WHERE task_id=?1",
                 params![tid, reason],
             )?;
             cancelled_ids.push(tid);
@@ -490,18 +489,18 @@ pub(crate) fn cancel_active_range_tasks_in(
 
 impl FactorStore {
     #[allow(clippy::too_many_arguments)]
-    pub fn upsert_mining_range_factor_in(
+    pub fn upsert_mining_arena_factor_in(
         tx: &Transaction<'_>,
-        range_id: i64,
+        arena_id: i64,
         factor_id: i64,
         eval_id: i64,
-        status: MiningRangeFactorStatus,
+        status: MiningArenaFactorStatus,
         status_note: Option<&str>,
-        origin: MiningRangeFactorOrigin,
+        origin: MiningArenaFactorOrigin,
     ) -> Result<()> {
-        upsert_mining_range_factor_in(
+        upsert_mining_arena_factor_in(
             tx,
-            range_id,
+            arena_id,
             factor_id,
             eval_id,
             status,
@@ -510,24 +509,24 @@ impl FactorStore {
         )
     }
 
-    pub fn resolve_mining_range_in(tx: &Connection, target: &str) -> Result<MiningRangeRecord> {
-        let id = resolve_mining_range_id(tx, target)?;
-        load_mining_range(tx, id)
+    pub fn resolve_mining_arena_in(tx: &Connection, target: &str) -> Result<MiningArenaRecord> {
+        let id = resolve_mining_arena_id(tx, target)?;
+        load_mining_arena(tx, id)
     }
 
-    pub fn create_mining_range(
+    pub fn create_mining_arena(
         &self,
-        input: CreateMiningRangeInput<'_>,
-    ) -> Result<MiningRangeRecord> {
-        self.write_tx(|tx| Self::create_mining_range_in(tx, input))
+        input: CreateMiningArenaInput<'_>,
+    ) -> Result<MiningArenaRecord> {
+        self.write_tx(|tx| Self::create_mining_arena_in(tx, input))
     }
 
-    pub fn create_mining_range_in(
+    pub fn create_mining_arena_in(
         tx: &Transaction<'_>,
-        input: CreateMiningRangeInput<'_>,
-    ) -> Result<MiningRangeRecord> {
-        let name = validate_range_name(tx, input.name, 0)?;
-        let (start, end) = validate_range_contract(
+        input: CreateMiningArenaInput<'_>,
+    ) -> Result<MiningArenaRecord> {
+        let name = validate_arena_name(tx, input.name, 0)?;
+        let (start, end) = validate_arena_contract(
             input.market,
             input.bar_interval,
             input.fee_bps,
@@ -541,7 +540,7 @@ impl FactorStore {
         )?;
         let stamp = now();
         let id = tx.query_row(
-            "INSERT INTO mining_ranges(
+            "INSERT INTO mining_arenas(
                 market, bar_interval, fee_bps, name, description,
                 universe, benchmark, min_list_days, neutralize, exec_price,
                 start_date, end_date, status, created_at, updated_at
@@ -564,17 +563,17 @@ impl FactorStore {
             ],
             |r| r.get::<_, i64>(0),
         )?;
-        load_mining_range(tx, id)
+        load_mining_arena(tx, id)
     }
 
-    pub fn get_mining_range(&self, target: &str) -> Result<MiningRangeDetail> {
+    pub fn get_mining_arena(&self, target: &str) -> Result<MiningArenaDetail> {
         let mut conn = self
             .open_ro_if_exists()?
             .ok_or_else(|| NotFound(format!("mining range {target:?}")))?;
         let tx = conn.transaction()?;
-        let id = resolve_mining_range_id(&tx, target)?;
-        let range = load_mining_range(&tx, id)?;
-        let is_locked = is_range_locked_in(&tx, id)?;
+        let id = resolve_mining_arena_id(&tx, target)?;
+        let range = load_mining_arena(&tx, id)?;
+        let is_locked = is_arena_locked_in(&tx, id)?;
         let (
             accepted_factor_count,
             rejected_factor_count,
@@ -582,9 +581,9 @@ impl FactorStore {
             gru_run_count,
             gp_run_count,
             active_task_count,
-        ) = range_counts(&tx, id)?;
-        Ok(MiningRangeDetail {
-            range,
+        ) = arena_counts(&tx, id)?;
+        Ok(MiningArenaDetail {
+            arena: range,
             is_locked,
             active_task_count,
             accepted_factor_count,
@@ -595,23 +594,23 @@ impl FactorStore {
         })
     }
 
-    pub fn list_mining_ranges(&self, query: &ListMiningRangesQuery) -> Result<MiningRangePage> {
+    pub fn list_mining_arenas(&self, query: &ListMiningArenasQuery) -> Result<MiningArenaPage> {
         let Some(mut conn) = self.open_ro_if_exists()? else {
-            return Ok(MiningRangePage::default());
+            return Ok(MiningArenaPage::default());
         };
         let tx = conn.transaction()?;
         let counts_row: (usize, usize, usize) = tx.query_row(
             "SELECT COUNT(*),
                     COALESCE(SUM(status='active'), 0),
                     COALESCE(SUM(status='archived'), 0)
-             FROM mining_ranges
+             FROM mining_arenas
              WHERE (?1 IS NULL OR market=?1)",
             params![query.market.as_deref()],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )?;
         let universes = tx
             .prepare(
-                "SELECT DISTINCT universe FROM mining_ranges
+                "SELECT DISTINCT universe FROM mining_arenas
                  WHERE (?1 IS NULL OR market=?1) ORDER BY universe ASC",
             )?
             .query_map(params![query.market.as_deref()], |r| r.get::<_, String>(0))?
@@ -631,7 +630,7 @@ impl FactorStore {
             });
         let status_str = query.status.map(|s| s.to_string());
         let total: usize = tx.query_row(
-            "SELECT COUNT(*) FROM mining_ranges
+            "SELECT COUNT(*) FROM mining_arenas
              WHERE (?1 IS NULL OR market=?1)
                AND (?2 IS NULL OR status=?2)
                AND (?3 IS NULL OR universe=?3)
@@ -647,7 +646,7 @@ impl FactorStore {
         let limit = i64::try_from(query.limit.clamp(1, 200)).unwrap_or(50);
         let offset = i64::try_from(query.offset).unwrap_or(0);
         let mut stmt = tx.prepare(
-            "SELECT * FROM mining_ranges
+            "SELECT * FROM mining_arenas
              WHERE (?1 IS NULL OR market=?1)
                AND (?2 IS NULL OR status=?2)
                AND (?3 IS NULL OR universe=?3)
@@ -685,9 +684,9 @@ impl FactorStore {
                 gru_run_count,
                 gp_run_count,
                 active_task_count,
-            ) = range_counts(&tx, range.id)?;
-            items.push(MiningRangeListItem {
-                range,
+            ) = arena_counts(&tx, range.id)?;
+            items.push(MiningArenaListItem {
+                arena: range,
                 accepted_factor_count,
                 rejected_factor_count,
                 job_count,
@@ -696,11 +695,11 @@ impl FactorStore {
                 active_task_count,
             });
         }
-        Ok(MiningRangePage {
+        Ok(MiningArenaPage {
             items,
             total,
             universes,
-            status_counts: MiningRangeStatusCounts {
+            status_counts: MiningArenaStatusCounts {
                 total: counts_row.0,
                 active: counts_row.1,
                 archived: counts_row.2,
@@ -708,23 +707,23 @@ impl FactorStore {
         })
     }
 
-    pub fn update_mining_range(
+    pub fn update_mining_arena(
         &self,
         target: &str,
-        input: UpdateMiningRangeInput<'_>,
-    ) -> Result<MiningRangeDetail> {
-        let (id, _) = self.write_tx(|tx| Self::update_mining_range_in(tx, target, input))?;
-        self.get_mining_range(&id.to_string())
+        input: UpdateMiningArenaInput<'_>,
+    ) -> Result<MiningArenaDetail> {
+        let (id, _) = self.write_tx(|tx| Self::update_mining_arena_in(tx, target, input))?;
+        self.get_mining_arena(&id.to_string())
     }
 
-    pub fn update_mining_range_in(
+    pub fn update_mining_arena_in(
         tx: &Transaction<'_>,
         target: &str,
-        input: UpdateMiningRangeInput<'_>,
+        input: UpdateMiningArenaInput<'_>,
     ) -> Result<(i64, Vec<i64>)> {
-        let id = resolve_mining_range_id(tx, target)?;
-        let existing = load_mining_range(tx, id)?;
-        let locked = is_range_locked_in(tx, id)?;
+        let id = resolve_mining_arena_id(tx, target)?;
+        let existing = load_mining_arena(tx, id)?;
+        let locked = is_arena_locked_in(tx, id)?;
         let contract_changed = input
             .bar_interval
             .is_some_and(|v| v != existing.bar_interval)
@@ -755,7 +754,7 @@ impl FactorStore {
             )));
         }
         let name = match input.name {
-            Some(n) => validate_range_name(tx, n, id)?,
+            Some(n) => validate_arena_name(tx, n, id)?,
             None => existing.name.clone(),
         };
         let description = input
@@ -769,7 +768,7 @@ impl FactorStore {
         let min_list_days = input.min_list_days.unwrap_or(existing.min_list_days);
         let neutralize = input.neutralize.unwrap_or(&existing.neutralize);
         let exec_price = input.exec_price.unwrap_or(&existing.exec_price);
-        let (start_date, end_date) = validate_range_contract(
+        let (start_date, end_date) = validate_arena_contract(
             &existing.market,
             bar_interval,
             fee_bps,
@@ -783,7 +782,7 @@ impl FactorStore {
         )?;
         let status = input.status.unwrap_or(existing.status);
         tx.execute(
-            "UPDATE mining_ranges SET
+            "UPDATE mining_arenas SET
                 bar_interval=?2, fee_bps=?3, name=?4, description=?5,
                 universe=?6, benchmark=?7, min_list_days=?8, neutralize=?9, exec_price=?10,
                 start_date=?11, end_date=?12, status=?13, updated_at=?14
@@ -805,30 +804,30 @@ impl FactorStore {
                 now(),
             ],
         )?;
-        let cancelled = if status == MiningRangeStatus::Archived
-            && existing.status != MiningRangeStatus::Archived
+        let cancelled = if status == MiningArenaStatus::Archived
+            && existing.status != MiningArenaStatus::Archived
         {
-            cancel_active_range_tasks_in(tx, id)?
+            cancel_active_arena_tasks_in(tx, id)?
         } else {
             Vec::new()
         };
         Ok((id, cancelled))
     }
 
-    pub fn list_mining_range_factors(
+    pub fn list_mining_arena_factors(
         &self,
         target: &str,
-        query: &ListMiningRangeFactorsQuery,
-    ) -> Result<MiningRangeFactorPage> {
+        query: &ListMiningArenaFactorsQuery,
+    ) -> Result<MiningArenaFactorPage> {
         let Some(mut conn) = self.open_ro_if_exists()? else {
-            return Ok(MiningRangeFactorPage::default());
+            return Ok(MiningArenaFactorPage::default());
         };
         let tx = conn.transaction()?;
-        let range_id = resolve_mining_range_id(&tx, target)?;
+        let arena_id = resolve_mining_arena_id(&tx, target)?;
         let (accepted_count, rejected_count): (usize, usize) = tx.query_row(
             "SELECT COALESCE(SUM(status='accepted'), 0), COALESCE(SUM(status='rejected'), 0)
-             FROM mining_range_factors WHERE range_id=?1",
-            [range_id],
+             FROM mining_arena_factors WHERE arena_id=?1",
+            [arena_id],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
         let pattern = query
@@ -847,7 +846,7 @@ impl FactorStore {
         let kind_str = query.kind.map(|k| k.to_string());
         let status_str = query.status.map(|s| s.to_string());
         let origin_str = query.origin.map(|o| o.to_string());
-        let where_sql = "WHERE rf.range_id=?1
+        let where_sql = "WHERE rf.arena_id=?1
             AND (?2 IS NULL OR f.kind=?2)
             AND (?3 IS NULL OR rf.status=?3)
             AND (?4 IS NULL OR rf.origin=?4)
@@ -857,11 +856,11 @@ impl FactorStore {
                  OR f.expr_toml LIKE ?5 ESCAPE '\\')";
         let total: usize = tx.query_row(
             &format!(
-                "SELECT COUNT(*) FROM mining_range_factors rf
+                "SELECT COUNT(*) FROM mining_arena_factors rf
                  JOIN factors f ON f.id=rf.factor_id {where_sql}"
             ),
             params![
-                range_id,
+                arena_id,
                 kind_str.as_deref(),
                 status_str.as_deref(),
                 origin_str.as_deref(),
@@ -895,12 +894,12 @@ impl FactorStore {
         let offset = i64::try_from(query.offset).unwrap_or(0);
         let mut stmt = tx.prepare(&format!(
             "SELECT e.*,
-                    rf.range_id, rf.factor_id, rf.status AS rf_status, rf.status_note AS rf_status_note,
+                    rf.arena_id, rf.factor_id, rf.status AS rf_status, rf.status_note AS rf_status_note,
                     rf.origin AS rf_origin, rf.added_at AS rf_added_at, rf.updated_at AS rf_updated_at,
                     f.kind AS f_kind, f.name AS f_name, f.description AS f_description,
                     f.expr_toml AS f_expr_toml, f.source AS f_source, f.source_model AS f_source_model,
                     f.discovery_end_date AS f_discovery_end_date
-             FROM mining_range_factors rf
+             FROM mining_arena_factors rf
              JOIN factors f ON f.id = rf.factor_id
              JOIN factor_evals e ON e.id = rf.eval_id
              {where_sql}
@@ -908,7 +907,7 @@ impl FactorStore {
              LIMIT ?6 OFFSET ?7"
         ))?;
         let mut rows = stmt.query(params![
-            range_id,
+            arena_id,
             kind_str.as_deref(),
             status_str.as_deref(),
             origin_str.as_deref(),
@@ -918,8 +917,8 @@ impl FactorStore {
         ])?;
         let mut items = Vec::new();
         while let Some(r) = rows.next()? {
-            items.push(MiningRangeFactorItem {
-                range_id: r.get("range_id")?,
+            items.push(MiningArenaFactorItem {
+                arena_id: r.get("arena_id")?,
                 factor_id: r.get("factor_id")?,
                 kind: parse_stored(r.get("f_kind")?)?,
                 name: r.get("f_name")?,
@@ -936,7 +935,7 @@ impl FactorStore {
                 updated_at: r.get("rf_updated_at")?,
             });
         }
-        Ok(MiningRangeFactorPage {
+        Ok(MiningArenaFactorPage {
             items,
             total,
             accepted_count,
@@ -944,47 +943,47 @@ impl FactorStore {
         })
     }
 
-    pub fn get_factor_in_range(&self, range_id: i64, target: &str) -> Result<FactorRecord> {
+    pub fn get_factor_in_arena(&self, arena_id: i64, target: &str) -> Result<FactorRecord> {
         let mut conn = self
             .open_ro_if_exists()?
             .ok_or_else(|| NotFound(target.into()))?;
         let tx = conn.transaction()?;
-        Self::get_factor_in_range_in(&tx, range_id, target)
+        Self::get_factor_in_arena_in(&tx, arena_id, target)
     }
 
-    pub fn get_factor_in_range_in(
+    pub fn get_factor_in_arena_in(
         tx: &Transaction<'_>,
-        range_id: i64,
+        arena_id: i64,
         target: &str,
     ) -> Result<FactorRecord> {
-        let range = load_mining_range(tx, range_id)?;
+        let range = load_mining_arena(tx, arena_id)?;
         let id = resolve_in_market(tx, &range.market, target)?;
-        range_record(tx, range_id, id)
+        arena_record(tx, arena_id, id)
     }
 
-    pub fn update_mining_range_factor_status_in(
+    pub fn update_mining_arena_factor_status_in(
         tx: &Transaction<'_>,
-        range_id: i64,
+        arena_id: i64,
         factor_id: i64,
-        status: MiningRangeFactorStatus,
+        status: MiningArenaFactorStatus,
         status_note: Option<&str>,
         name: Option<&str>,
     ) -> Result<FactorRecord> {
-        let range = load_mining_range(tx, range_id)?;
+        let range = load_mining_arena(tx, arena_id)?;
         if let Some(name) = name {
             validate_factor_name(name)?;
             check_name(tx, &range.market, Some(name), factor_id)?;
         }
         let stamp = now();
         let updated = tx.execute(
-            "UPDATE mining_range_factors
+            "UPDATE mining_arena_factors
              SET status=?3, status_note=COALESCE(?4, status_note), updated_at=?5
-             WHERE range_id=?1 AND factor_id=?2",
-            params![range_id, factor_id, status.to_string(), status_note, stamp],
+             WHERE arena_id=?1 AND factor_id=?2",
+            params![arena_id, factor_id, status.to_string(), status_note, stamp],
         )?;
         if updated == 0 {
             return Err(NotFound(format!(
-                "factor #{factor_id} is not registered in mining range #{range_id}"
+                "factor #{factor_id} is not registered in mining range #{arena_id}"
             )));
         }
         if let Some(name) = name {
@@ -993,204 +992,414 @@ impl FactorStore {
                 params![factor_id, name, stamp],
             )?;
         }
-        range_record(tx, range_id, factor_id)
+        arena_record(tx, arena_id, factor_id)
     }
 
-    pub fn update_mining_range_factor_status(
+    pub fn update_mining_arena_factor_status(
         &self,
-        range_target: &str,
+        arena_target: &str,
         factor_target: &str,
-        status: MiningRangeFactorStatus,
+        status: MiningArenaFactorStatus,
         status_note: Option<&str>,
     ) -> Result<()> {
         self.write_tx(|tx| {
-            let range_id = resolve_mining_range_id(tx, range_target)?;
-            let range = load_mining_range(tx, range_id)?;
+            let arena_id = resolve_mining_arena_id(tx, arena_target)?;
+            let range = load_mining_arena(tx, arena_id)?;
             let factor_id = resolve_in_market(tx, &range.market, factor_target)?;
             let updated = tx.execute(
-                "UPDATE mining_range_factors
+                "UPDATE mining_arena_factors
                  SET status=?3, status_note=COALESCE(?4, status_note), updated_at=?5
-                 WHERE range_id=?1 AND factor_id=?2",
-                params![range_id, factor_id, status.to_string(), status_note, now()],
+                 WHERE arena_id=?1 AND factor_id=?2",
+                params![arena_id, factor_id, status.to_string(), status_note, now()],
             )?;
             if updated == 0 {
                 return Err(NotFound(format!(
-                    "factor #{factor_id} is not registered in mining range #{range_id}"
+                    "factor #{factor_id} is not registered in mining range #{arena_id}"
                 )));
             }
             Ok(())
         })
     }
 
-    #[allow(clippy::float_arithmetic, clippy::float_cmp)]
-    pub fn list_mining_range_model_stats(
-        &self,
-        target: &str,
-    ) -> Result<Vec<MiningRangeModelStatsItem>> {
-        let Some(mut conn) = self.open_ro_if_exists()? else {
-            return Ok(Vec::new());
-        };
-        let tx = conn.transaction()?;
-        let range_id = resolve_mining_range_id(&tx, target)?;
-        struct Acc {
-            model_id: Option<i64>,
-            pricing_model: String,
-            display_name: Option<String>,
-            provider_name: Option<String>,
-            currency: String,
-            job_count: usize,
-            total_rounds: u64,
-            total_generated: u64,
-            total_accepted: u64,
-            total_cost: Decimal,
-            total_fitness: f64,
-            has_all_fitness: bool,
-        }
-        let mut groups = BTreeMap::<(Option<i64>, String, String), Acc>::new();
-        if has_table(&tx, "jobs")? {
-            let has_models = has_table(&tx, "llm_models")? && has_table(&tx, "llm_providers")?;
-            let sql = if has_models {
-                "SELECT j.model_id, j.pricing_model, m.display_name, p.name, j.currency,
-                        j.total_rounds, j.total_generated, j.total_accepted, j.total_cost, j.total_fitness
-                 FROM jobs j
-                 LEFT JOIN llm_models m ON m.id = j.model_id
-                 LEFT JOIN llm_providers p ON p.id = m.provider_id
-                 WHERE j.mining_range_id = ?1
-                 ORDER BY j.task_id ASC"
-            } else {
-                "SELECT j.model_id, j.pricing_model, NULL, NULL, j.currency,
-                        j.total_rounds, j.total_generated, j.total_accepted, j.total_cost, j.total_fitness
-                 FROM jobs j
-                 WHERE j.mining_range_id = ?1
-                 ORDER BY j.task_id ASC"
-            };
-            let mut stmt = tx.prepare(sql)?;
-            let mut rows = stmt.query([range_id])?;
-            while let Some(r) = rows.next()? {
-                let model_id: Option<i64> = r.get(0)?;
-                let pricing_model: String = r.get(1)?;
-                let display_name: Option<String> = r.get(2)?;
-                let provider_name: Option<String> = r.get(3)?;
-                let currency: String = r.get(4)?;
-                let rounds: u64 = r.get::<_, i64>(5)?.max(0) as u64;
-                let generated: u64 = r.get::<_, i64>(6)?.max(0) as u64;
-                let accepted: u64 = r.get::<_, i64>(7)?.max(0) as u64;
-                let cost_raw: String = r.get(8)?;
-                let cost = Decimal::from_str_exact(cost_raw.trim()).unwrap_or(Decimal::ZERO);
-                let fitness: Option<f64> = r.get(9)?;
-                let entry = groups
-                    .entry((model_id, pricing_model.clone(), currency.clone()))
-                    .or_insert_with(|| Acc {
-                        model_id,
-                        pricing_model,
-                        display_name,
-                        provider_name,
-                        currency,
-                        job_count: 0,
-                        total_rounds: 0,
-                        total_generated: 0,
-                        total_accepted: 0,
-                        total_cost: Decimal::ZERO,
-                        total_fitness: 0.0,
-                        has_all_fitness: true,
-                    });
-                entry.job_count += 1;
-                entry.total_rounds += rounds;
-                entry.total_generated += generated;
-                entry.total_accepted += accepted;
-                entry.total_cost += cost;
-                match fitness {
-                    Some(v) if v.is_finite() => entry.total_fitness += v,
-                    _ if accepted > 0 => entry.has_all_fitness = false,
-                    _ => {}
-                }
+    pub fn save_mined_factor(&self, cmd: SaveMinedFactorCmd<'_>) -> Result<SaveMinedFactorOutcome> {
+        self.write_tx(|tx| Self::save_mined_factor_in(tx, cmd))
+    }
+
+    pub fn save_mined_factor_in(
+        tx: &Transaction<'_>,
+        cmd: SaveMinedFactorCmd<'_>,
+    ) -> Result<SaveMinedFactorOutcome> {
+        let arena = load_mining_arena(tx, cmd.arena_id)?;
+        require_active_arena(&arena)?;
+        match cmd.factor.origin {
+            FactorCreateOrigin::Mined { arena_id, .. } if arena_id == cmd.arena_id => {}
+            FactorCreateOrigin::Mined { arena_id, .. } => {
+                return Err(InvalidInput(format!(
+                    "factor origin arena_id ({arena_id}) does not match target arena ({})",
+                    cmd.arena_id
+                )));
+            }
+            FactorCreateOrigin::Manual { .. } => {
+                return Err(InvalidInput(
+                    "save_mined_factor requires FactorCreateOrigin::Mined".into(),
+                ));
             }
         }
-        let mut out: Vec<MiningRangeModelStatsItem> = groups
-            .into_values()
-            .map(|a| {
-                let pass_rate = (a.total_generated > 0)
-                    .then(|| a.total_accepted as f64 / a.total_generated as f64);
-                let cost_per_factor = (a.total_accepted > 0).then(|| {
-                    (a.total_cost / Decimal::from(a.total_accepted))
-                        .round_dp(6)
-                        .to_string()
-                });
-                let total_fitness =
-                    (a.has_all_fitness && a.total_accepted > 0).then_some(a.total_fitness);
-                let fitness_cost = total_fitness
-                    .filter(|&f| f > 0.0)
-                    .and_then(|f| Decimal::try_from(f).ok())
-                    .filter(|d| !d.is_zero())
-                    .map(|d| (a.total_cost / d).round_dp(6).to_string());
-                MiningRangeModelStatsItem {
-                    model_id: a.model_id,
-                    pricing_model: a.pricing_model,
-                    model_display_name: a.display_name,
-                    provider_name: a.provider_name,
-                    currency: a.currency,
-                    job_count: a.job_count,
-                    total_rounds: a.total_rounds,
-                    total_generated: a.total_generated,
-                    total_accepted: a.total_accepted,
-                    pass_rate,
-                    total_cost: a.total_cost.round_dp(6).to_string(),
-                    cost_per_factor,
-                    total_fitness,
-                    fitness_cost,
+        let origin = match cmd.factor.origin {
+            FactorCreateOrigin::Mined { source, .. } => match source {
+                MinedFactorSource::Llm => MiningArenaFactorOrigin::Llm,
+                MinedFactorSource::Gp => MiningArenaFactorOrigin::Gp,
+                MinedFactorSource::Gru => MiningArenaFactorOrigin::Gru,
+            },
+            FactorCreateOrigin::Manual { .. } => unreachable!(),
+        };
+        let (factor_id, reused_existing) = match register::create_factor_in(tx, cmd.factor)? {
+            CreateFactorOutcome::Created { factor } => (factor.id, false),
+            CreateFactorOutcome::ReusedExisting { factor, .. } => (factor.id, true),
+        };
+        let global = global_record(tx, factor_id)?;
+        let eval_id = match cmd.eval {
+            EvalReportPayload::CrossSectional(report) => {
+                eval::archive_arena_eval(tx, &arena, &global, report)?
+            }
+            EvalReportPayload::TimeSeries(report) => {
+                let (_, eid) = Self::save_time_series_eval_in_arena_in(
+                    tx,
+                    cmd.arena_id,
+                    &factor_id.to_string(),
+                    report,
+                )?;
+                eid
+            }
+        };
+        if let Some(fp) = cmd.fingerprint {
+            let owned = fingerprint::PreparedRawFingerprint {
+                factor_id,
+                fp_config_hash: fp.fp_config_hash,
+                data_latest_date: fp.data_latest_date,
+                start_date: fp.start_date,
+                end_date: fp.end_date,
+                universe: fp.universe,
+                neutralize: fp.neutralize,
+                sample_days: fp.sample_days,
+                security_count: fp.security_count,
+                coverage_ratio: fp.coverage_ratio,
+                blob_sha256: fp.blob_sha256,
+            };
+            Self::write_raw_fingerprints_in(tx, &[owned])?;
+        }
+        upsert_mining_arena_factor_in(
+            tx,
+            cmd.arena_id,
+            factor_id,
+            eval_id,
+            cmd.status,
+            cmd.status_note,
+            origin,
+        )?;
+        let factor = arena_record(tx, cmd.arena_id, factor_id)?;
+        Ok(SaveMinedFactorOutcome {
+            factor,
+            eval_id,
+            reused_existing,
+        })
+    }
+
+    pub fn save_rejected_candidate(&self, cmd: SaveArenaRejectionCmd<'_>) -> Result<i64> {
+        self.write_tx(|tx| Self::save_rejected_candidate_in(tx, cmd))
+    }
+
+    /// Sole production `INSERT INTO mining_arena_rejections` statement in the entire workspace.
+    pub fn save_rejected_candidate_in(
+        tx: &Transaction<'_>,
+        cmd: SaveArenaRejectionCmd<'_>,
+    ) -> Result<i64> {
+        let arena = load_mining_arena(tx, cmd.arena_id)?;
+        require_active_arena(&arena)?;
+        let market = arena
+            .market
+            .parse::<qsuite_core::MarketDomain>()
+            .map_err(|e| InvalidInput(e.to_string()))?;
+        if cmd.checked.market != market {
+            return Err(InvalidInput(format!(
+                "candidate market ({}) does not match arena market ({})",
+                cmd.checked.market.as_str(),
+                market.as_str()
+            )));
+        }
+        let generated_end = arena
+            .end_date
+            .parse::<TradeDate>()
+            .map_err(|e| InvalidInput(e.to_string()))?;
+        let candidate_id = register::save_expr_candidate_in(
+            tx,
+            SaveExprCandidateCmd {
+                market,
+                checked: cmd.checked,
+                source: cmd.origin.as_str(),
+                source_model: cmd.source_model,
+                hypothesis: cmd.hypothesis,
+                generated_end_date: Some(generated_end),
+            },
+        )?;
+        tx.execute(
+            "INSERT INTO mining_arena_rejections (
+                arena_id, candidate_id, origin, reason, summary_json, created_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(arena_id, candidate_id) DO NOTHING",
+            params![
+                cmd.arena_id,
+                candidate_id,
+                cmd.origin.as_str(),
+                cmd.reason.as_str(),
+                cmd.summary_json,
+                now()
+            ],
+        )?;
+        Ok(candidate_id)
+    }
+
+    pub fn check_candidates(
+        &self,
+        arena_id: i64,
+        candidates: &[&qsuite_factor::CheckedFactor],
+        ignore_sign: bool,
+    ) -> Result<Vec<Option<ArenaCandidateMatch>>> {
+        if candidates.is_empty() {
+            return Ok(Vec::new());
+        }
+        let Some(conn) = self.open_ro_if_exists()? else {
+            return Ok(vec![None; candidates.len()]);
+        };
+        Self::check_candidates_in(&conn, arena_id, candidates, ignore_sign)
+    }
+
+    pub fn check_candidates_in(
+        db: &Connection,
+        arena_id: i64,
+        candidates: &[&qsuite_factor::CheckedFactor],
+        ignore_sign: bool,
+    ) -> Result<Vec<Option<ArenaCandidateMatch>>> {
+        if candidates.is_empty() {
+            return Ok(Vec::new());
+        }
+        let hash_col = if ignore_sign {
+            "canonical_hash"
+        } else {
+            "oriented_canonical_hash"
+        };
+        let keys: Vec<&str> = candidates
+            .iter()
+            .map(|c| {
+                if ignore_sign {
+                    c.canonical_hash.as_str()
+                } else {
+                    c.oriented_canonical_hash.as_str()
                 }
             })
             .collect();
-        out.sort_by(|a, b| {
-            b.total_accepted
-                .cmp(&a.total_accepted)
-                .then_with(|| a.pricing_model.cmp(&b.pricing_model))
-        });
-        // Append GP mining engine summary row when gp_mining_runs exist for this range.
-        if has_table(&tx, "gp_mining_runs")? {
-            let (gp_runs, gp_evaluated, gp_accepted): (usize, i64, i64) = tx.query_row(
-                "SELECT COUNT(*), COALESCE(SUM(total_evaluated), 0), COALESCE(SUM(total_accepted), 0)
-                 FROM gp_mining_runs WHERE mining_range_id = ?1",
-                [range_id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )?;
-            if gp_runs > 0 {
-                let core_secs: f64 = if has_table(&tx, "task_stats")? {
-                    tx.query_row(
-                        "SELECT COALESCE(SUM(ts.total_core_secs), 0.0)
-                         FROM gp_mining_runs r
-                         LEFT JOIN task_stats ts ON ts.task_id = r.task_id
-                         WHERE r.mining_range_id = ?1",
-                        [range_id],
-                        |r| r.get(0),
-                    )?
-                } else {
-                    0.0
-                };
-                let core_hours = core_secs / 3600.0;
-                let total_generated = gp_evaluated.max(0) as u64;
-                let total_accepted = gp_accepted.max(0) as u64;
-                let pass_rate =
-                    (total_generated > 0).then(|| total_accepted as f64 / total_generated as f64);
-                let cost_per_factor = (total_accepted > 0)
-                    .then(|| format!("{:.4}", core_hours / total_accepted as f64));
-                out.push(MiningRangeModelStatsItem {
-                    model_id: None,
-                    pricing_model: "gp".into(),
-                    model_display_name: Some("STGP 遗传编程 (CPU)".into()),
-                    provider_name: Some("gp".into()),
-                    currency: "CORE_H".into(),
-                    job_count: gp_runs,
-                    total_rounds: 0,
-                    total_generated,
-                    total_accepted,
-                    pass_rate,
-                    total_cost: format!("{core_hours:.4}"),
-                    cost_per_factor,
-                    total_fitness: None,
-                    fitness_cost: None,
-                });
+        let mut unique = keys.clone();
+        unique.sort_unstable();
+        unique.dedup();
+        let mut in_arena: BTreeMap<String, (i64, MiningArenaFactorStatus)> = BTreeMap::new();
+        let mut rejected: BTreeMap<String, (i64, ArenaRejectReason)> = BTreeMap::new();
+        for chunk in unique.chunks(500) {
+            let placeholders = vec!["?"; chunk.len()].join(", ");
+            let p_iter = || {
+                rusqlite::params_from_iter(
+                    std::iter::once(&arena_id as &dyn rusqlite::ToSql)
+                        .chain(chunk.iter().map(|h| h as &dyn rusqlite::ToSql)),
+                )
+            };
+            let sql_f = format!(
+                "SELECT f.{hash_col}, f.id, af.status
+                   FROM mining_arena_factors af
+                   JOIN factors f ON f.id = af.factor_id
+                  WHERE af.arena_id = ? AND f.kind = 'expr'
+                    AND f.{hash_col} IN ({placeholders})
+                  ORDER BY (af.status = 'accepted') DESC, f.id ASC"
+            );
+            let mut stmt_f = db.prepare(&sql_f)?;
+            let mut rows_f = stmt_f.query(p_iter())?;
+            while let Some(r) = rows_f.next()? {
+                let hash: String = r.get(0)?;
+                let factor_id: i64 = r.get(1)?;
+                let status: MiningArenaFactorStatus = parse_stored(r.get(2)?)?;
+                in_arena.entry(hash).or_insert((factor_id, status));
             }
+            let sql_r = format!(
+                "SELECT ec.{hash_col}, mar.candidate_id, mar.reason
+                   FROM mining_arena_rejections mar
+                   JOIN expr_candidates ec ON ec.id = mar.candidate_id
+                  WHERE mar.arena_id = ?
+                    AND ec.{hash_col} IN ({placeholders})
+                  ORDER BY mar.candidate_id ASC"
+            );
+            let mut stmt_r = db.prepare(&sql_r)?;
+            let mut rows_r = stmt_r.query(p_iter())?;
+            while let Some(r) = rows_r.next()? {
+                let hash: String = r.get(0)?;
+                let candidate_id: i64 = r.get(1)?;
+                let reason_raw: String = r.get(2)?;
+                let reason = reason_raw.parse::<ArenaRejectReason>().map_err(|_| {
+                    FactorStoreError::Storage(format!(
+                        "invalid mining_arena_rejections.reason {reason_raw:?}"
+                    ))
+                })?;
+                rejected.entry(hash).or_insert((candidate_id, reason));
+            }
+        }
+        Ok(keys
+            .into_iter()
+            .map(|k| {
+                if let Some(&(factor_id, status)) = in_arena.get(k) {
+                    Some(ArenaCandidateMatch::InArena { factor_id, status })
+                } else {
+                    rejected
+                        .get(k)
+                        .map(|&(candidate_id, reason)| ArenaCandidateMatch::Rejected {
+                            candidate_id,
+                            reason,
+                        })
+                }
+            })
+            .collect())
+    }
+
+    pub fn list_arena_rejections(
+        &self,
+        arena_target: &str,
+        query: &ArenaRejectionQuery,
+    ) -> Result<ArenaRejectionPage> {
+        let Some(mut conn) = self.open_ro_if_exists()? else {
+            return Ok(ArenaRejectionPage::default());
+        };
+        let tx = conn.transaction()?;
+        let arena_id = resolve_mining_arena_id(&tx, arena_target)?;
+        let limit = query.limit.clamp(1, 200) as i64;
+        let offset = query.offset as i64;
+        let origin_s = query.origin.map(ArenaRejectionOrigin::as_str);
+        let reason_s = query.reason.map(ArenaRejectReason::as_str);
+        let total: usize = tx.query_row(
+            "SELECT COUNT(*)
+               FROM mining_arena_rejections mar
+              WHERE mar.arena_id = ?1
+                AND (?2 IS NULL OR mar.origin = ?2)
+                AND (?3 IS NULL OR mar.reason = ?3)",
+            params![arena_id, origin_s, reason_s],
+            |r| r.get::<_, i64>(0).map(|n| n.max(0) as usize),
+        )?;
+        let mut stmt = tx.prepare(
+            "SELECT mar.arena_id, mar.candidate_id, ec.expr_toml, ec.expr_hash,
+                    ec.canonical_hash, ec.oriented_canonical_hash, mar.origin,
+                    mar.reason, ec.source_model, ec.hypothesis, ec.promoted_factor_id,
+                    mar.summary_json, mar.created_at
+               FROM mining_arena_rejections mar
+               JOIN expr_candidates ec ON ec.id = mar.candidate_id
+              WHERE mar.arena_id = ?1
+                AND (?2 IS NULL OR mar.origin = ?2)
+                AND (?3 IS NULL OR mar.reason = ?3)
+              ORDER BY mar.created_at DESC, mar.candidate_id DESC
+              LIMIT ?4 OFFSET ?5",
+        )?;
+        let mut rows = stmt.query(params![arena_id, origin_s, reason_s, limit, offset])?;
+        let mut items = Vec::new();
+        while let Some(r) = rows.next()? {
+            let reason_raw: String = r.get(7)?;
+            let reason = reason_raw.parse::<ArenaRejectReason>().map_err(|_| {
+                FactorStoreError::Storage(format!(
+                    "invalid mining_arena_rejections.reason {reason_raw:?}"
+                ))
+            })?;
+            items.push(ArenaRejectionItem {
+                arena_id: r.get(0)?,
+                candidate_id: r.get(1)?,
+                expr_toml: r.get(2)?,
+                expr_hash: r.get(3)?,
+                canonical_hash: r.get(4)?,
+                oriented_canonical_hash: r.get(5)?,
+                origin: parse_stored(r.get(6)?)?,
+                reason,
+                source_model: r.get(8)?,
+                hypothesis: r.get(9)?,
+                promoted_factor_id: r.get(10)?,
+                summary_json: r.get(11)?,
+                created_at: r.get(12)?,
+            });
+        }
+        Ok(ArenaRejectionPage { items, total })
+    }
+
+    pub fn list_arena_factor_hashes(
+        &self,
+        arena_id: i64,
+        cursor: Option<i64>,
+        limit: usize,
+    ) -> Result<Vec<ArenaFactorHash>> {
+        let Some(conn) = self.open_ro_if_exists()? else {
+            return Ok(Vec::new());
+        };
+        let lim = limit.clamp(1, 2000) as i64;
+        let cur = cursor.unwrap_or(0);
+        let mut stmt = conn.prepare(
+            "SELECT f.id, f.expr_hash, COALESCE(f.canonical_hash, f.expr_hash),
+                    COALESCE(f.oriented_canonical_hash, f.expr_hash), af.status
+               FROM mining_arena_factors af
+               JOIN factors f ON f.id = af.factor_id
+              WHERE af.arena_id = ?1 AND f.kind = 'expr' AND f.id > ?2
+              ORDER BY f.id ASC
+              LIMIT ?3",
+        )?;
+        let mut rows = stmt.query(params![arena_id, cur, lim])?;
+        let mut out = Vec::new();
+        while let Some(r) = rows.next()? {
+            out.push(ArenaFactorHash {
+                factor_id: r.get(0)?,
+                expr_hash: r.get(1)?,
+                canonical_hash: r.get(2)?,
+                oriented_canonical_hash: r.get(3)?,
+                status: parse_stored(r.get(4)?)?,
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn list_arena_rejection_hashes(
+        &self,
+        arena_id: i64,
+        cursor: Option<i64>,
+        limit: usize,
+    ) -> Result<Vec<ArenaRejectionHash>> {
+        let Some(conn) = self.open_ro_if_exists()? else {
+            return Ok(Vec::new());
+        };
+        let lim = limit.clamp(1, 2000) as i64;
+        let cur = cursor.unwrap_or(0);
+        let mut stmt = conn.prepare(
+            "SELECT ec.id, ec.expr_hash, ec.canonical_hash,
+                    ec.oriented_canonical_hash, mar.reason
+               FROM mining_arena_rejections mar
+               JOIN expr_candidates ec ON ec.id = mar.candidate_id
+              WHERE mar.arena_id = ?1 AND ec.id > ?2
+              ORDER BY ec.id ASC
+              LIMIT ?3",
+        )?;
+        let mut rows = stmt.query(params![arena_id, cur, lim])?;
+        let mut out = Vec::new();
+        while let Some(r) = rows.next()? {
+            let reason_raw: String = r.get(4)?;
+            let reason = reason_raw.parse::<ArenaRejectReason>().map_err(|_| {
+                FactorStoreError::Storage(format!(
+                    "invalid mining_arena_rejections.reason {reason_raw:?}"
+                ))
+            })?;
+            out.push(ArenaRejectionHash {
+                candidate_id: r.get(0)?,
+                expr_hash: r.get(1)?,
+                canonical_hash: r.get(2)?,
+                oriented_canonical_hash: r.get(3)?,
+                reason,
+            });
         }
         Ok(out)
     }

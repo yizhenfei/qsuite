@@ -34,7 +34,7 @@ export interface FactorQuery {
   study_id?: number;
   segment_seq?: number;
   market?: MarketDomain;
-  mining_range_id?: number;
+  mining_arena_id?: number;
   verdict?: string;
   status?: FactorStatus;
   kind?: FactorKind;
@@ -614,7 +614,7 @@ export interface FactorFullDetail {
   evals: FactorEvalWithDetail[];
   gru_spec?: GruFactorSpec | null;
   lgbm_spec: LgbmFactorSpec | null;
-  range_memberships?: FactorRangeMembership[];
+  arena_memberships?: FactorArenaMembership[];
 }
 
 export type UpdateFactor = Partial<Pick<FactorRecord, 'status' | 'name' | 'description' | 'status_note'>>;
@@ -725,7 +725,7 @@ export interface CostPolicy {
 export type UpdateCostPolicyInput = Pick<CostPolicy, 'window_secs'> & Partial<Omit<CostPolicy, 'window_secs'>>;
 
 export interface SubmitJobInput {
-  mining_range_id: number;
+  mining_arena_id: number;
   title: string;
   model_id: number;
   config_toml: string;
@@ -735,7 +735,7 @@ export interface SubmitJobInput {
 
 export interface Job extends CostPolicy {
   active_workers?: string[];
-  mining_range_id: number;
+  mining_arena_id: number;
   id: number;
   model_id: number;
   pricing_model: string;
@@ -1466,8 +1466,8 @@ export interface TaskViewDto {
   kind: TaskKind;
   title: string;
   study_id: number | null;
-  mining_range_id: number | null;
-  scope_kind: 'mining_range' | 'study' | 'global';
+  mining_arena_id: number | null;
+  scope_kind: 'mining_arena' | 'study' | 'global';
   scope_id: number | null;
   scope_name: string | null;
   source_task_id: number | null;
@@ -2143,7 +2143,7 @@ export interface GruFactorSpec {
 
 export interface GruMiningRunRecord {
   id: number;
-  mining_range_id: number | null;
+  mining_arena_id: number | null;
   study_id: number | null;
   segment_seq: number | null;
   status: JobStatus | 'stopped';
@@ -2234,11 +2234,11 @@ export type StartGruRunRequest = {
   | { mode: 'train'; gru_config?: Partial<Omit<GruTrainConfig, 'gru'>> & { gru?: Partial<GruHyperParams> }; mine_config?: never }
 );
 
-export type MiningRangeStatus = 'active' | 'archived';
-export type MiningRangeFactorStatus = 'accepted' | 'rejected';
-export type MiningRangeFactorOrigin = 'llm' | 'gru' | 'gp';
+export type MiningArenaStatus = 'active' | 'archived';
+export type MiningArenaFactorStatus = 'accepted' | 'rejected';
+export type MiningArenaFactorOrigin = 'llm' | 'gru' | 'gp';
 
-export interface MiningRangeRecord {
+export interface MiningArenaRecord {
   id: number;
   market: MarketDomain;
   bar_interval: string;
@@ -2252,12 +2252,12 @@ export interface MiningRangeRecord {
   exec_price: string;
   start_date: string;
   end_date: string;
-  status: MiningRangeStatus;
+  status: MiningArenaStatus;
   created_at: string;
   updated_at: string;
 }
 
-export interface CreateMiningRangeInput {
+export interface CreateMiningArenaInput {
   market: MarketDomain;
   bar_interval: string;
   fee_bps: number;
@@ -2272,7 +2272,7 @@ export interface CreateMiningRangeInput {
   end_date: string;
 }
 
-export interface UpdateMiningRangeInput {
+export interface UpdateMiningArenaInput {
   bar_interval?: string;
   fee_bps?: number;
   name?: string;
@@ -2284,17 +2284,17 @@ export interface UpdateMiningRangeInput {
   exec_price?: string;
   start_date?: string;
   end_date?: string;
-  status?: MiningRangeStatus;
+  status?: MiningArenaStatus;
 }
 
-export interface MiningRangeStatusCounts {
+export interface MiningArenaStatusCounts {
   total: number;
   active: number;
   archived: number;
 }
 
-export interface MiningRangeListItem {
-  range: MiningRangeRecord;
+export interface MiningArenaListItem {
+  arena: MiningArenaRecord;
   accepted_factor_count: number;
   rejected_factor_count: number;
   job_count: number;
@@ -2303,15 +2303,39 @@ export interface MiningRangeListItem {
   active_task_count: number;
 }
 
-export interface MiningRangePage {
-  items: MiningRangeListItem[];
-  total: number;
-  universes: string[];
-  status_counts: MiningRangeStatusCounts;
+export type ArenaRejectionOrigin = 'llm' | 'gp';
+export type ArenaRejectReason = 'pathological' | 'deadwood' | 'quality_failed' | 'too_correlated';
+
+export interface ArenaRejectionItem {
+  arena_id: number;
+  candidate_id: number;
+  expr_toml: string;
+  expr_hash: string;
+  canonical_hash: string;
+  oriented_canonical_hash: string;
+  origin: ArenaRejectionOrigin;
+  reason: ArenaRejectReason;
+  source_model: string | null;
+  hypothesis: string | null;
+  promoted_factor_id: number | null;
+  summary_json: string;
+  created_at: string;
 }
 
-export interface MiningRangeDetail {
-  range: MiningRangeRecord;
+export interface ArenaRejectionPage {
+  items: ArenaRejectionItem[];
+  total: number;
+}
+
+export interface MiningArenaPage {
+  items: MiningArenaListItem[];
+  total: number;
+  universes: string[];
+  status_counts: MiningArenaStatusCounts;
+}
+
+export interface MiningArenaDetail {
+  arena: MiningArenaRecord;
   is_locked: boolean;
   active_task_count: number;
   accepted_factor_count: number;
@@ -2321,8 +2345,8 @@ export interface MiningRangeDetail {
   gp_run_count?: number;
 }
 
-export interface MiningRangeFactorItem {
-  range_id: number;
+export interface MiningArenaFactorItem {
+  arena_id: number;
   factor_id: number;
   kind: FactorKind;
   name: string | null;
@@ -2331,25 +2355,25 @@ export interface MiningRangeFactorItem {
   source: FactorSource;
   source_model: string | null;
   discovery_end_date: string | null;
-  status: MiningRangeFactorStatus;
+  status: MiningArenaFactorStatus;
   status_note: string | null;
-  origin: MiningRangeFactorOrigin;
+  origin: MiningArenaFactorOrigin;
   eval: FactorEvalSummary;
   added_at: string;
   updated_at: string;
 }
 
-export interface MiningRangeFactorPage {
-  items: MiningRangeFactorItem[];
+export interface MiningArenaFactorPage {
+  items: MiningArenaFactorItem[];
   total: number;
   accepted_count: number;
   rejected_count: number;
 }
 
-export interface MiningRangeFactorQuery {
+export interface MiningArenaFactorQuery {
   kind?: FactorKind;
-  status?: MiningRangeFactorStatus;
-  origin?: MiningRangeFactorOrigin;
+  status?: MiningArenaFactorStatus;
+  origin?: MiningArenaFactorOrigin;
   q?: string;
   sort?: FactorSort;
   order?: FactorSortOrder;
@@ -2357,7 +2381,7 @@ export interface MiningRangeFactorQuery {
   offset?: number;
 }
 
-export interface MiningRangeModelStatsItem {
+export interface MiningArenaModelStatsItem {
   model_id: number | null;
   pricing_model: string;
   model_display_name: string | null;
@@ -2374,14 +2398,14 @@ export interface MiningRangeModelStatsItem {
   fitness_cost: string | null;
 }
 
-export interface FactorRangeMembership {
-  range_id: number;
-  range_name: string;
+export interface FactorArenaMembership {
+  arena_id: number;
+  arena_name: string;
   market: MarketDomain;
   start_date: string;
   end_date: string;
-  status: MiningRangeFactorStatus;
-  origin: MiningRangeFactorOrigin;
+  status: MiningArenaFactorStatus;
+  origin: MiningArenaFactorOrigin;
   eval_id: number;
 }
 
@@ -2524,8 +2548,8 @@ export interface StartGpRunRequest {
 
 export interface GpMiningRunRecord {
   task_id: number;
-  mining_range_id: number;
-  mining_range_name: string;
+  mining_arena_id: number;
+  mining_arena_name: string;
   market: string;
   name: string;
   config_hash: string;
@@ -2617,7 +2641,7 @@ export interface SubmitFactorEvalInput {
 
 export interface FactorEvalJobRecord {
   task_id: number;
-  mining_range_id: number | null;
+  mining_arena_id: number | null;
   study_id: number | null;
   segment_seq: number | null;
   factor_id: number | null;

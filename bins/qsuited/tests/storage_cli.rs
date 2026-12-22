@@ -67,13 +67,13 @@ impl SeededHome {
         )
         .unwrap();
         db.execute(
-            "INSERT OR IGNORE INTO mining_ranges(id,market,bar_interval,fee_bps,name,description,universe,benchmark,min_list_days,neutralize,exec_price,start_date,end_date,status,created_at,updated_at)
+            "INSERT OR IGNORE INTO mining_arenas(id,market,bar_interval,fee_bps,name,description,universe,benchmark,min_list_days,neutralize,exec_price,start_date,end_date,status,created_at,updated_at)
              VALUES (1,'cn_a','1d',0.0,'storage_cli_range','','all-stock','000300.SH',60,'sector','open','2024-01-01','2024-12-31','active',?1,?1)",
             params![created],
         )
         .unwrap();
         db.execute(
-            "INSERT INTO jobs (task_id,mining_range_id,pricing_model,currency,max_cost_per_factor,window_secs,config_toml)
+            "INSERT INTO jobs (task_id,mining_arena_id,pricing_model,currency,max_cost_per_factor,window_secs,config_toml)
              VALUES (7,1,'legacy','CNY','0.00001',600,?1)",
             params![GENERATED_CONFIG],
         )

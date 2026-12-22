@@ -98,15 +98,15 @@ fn expression(store: &FactorStore, raw: &str, source: FactorSource) -> i64 {
                 _ => MinedFactorSource::Llm,
             };
             let arena_id = store
-                .list_mining_ranges(&ListMiningRangesQuery::default())
+                .list_mining_arenas(&ListMiningArenasQuery::default())
                 .unwrap()
                 .items
                 .into_iter()
                 .next()
-                .map(|r| r.range.id)
+                .map(|r| r.arena.id)
                 .unwrap_or_else(|| {
                     store
-                        .create_mining_range(CreateMiningRangeInput {
+                        .create_mining_arena(CreateMiningArenaInput {
                             market: "cn_a",
                             bar_interval: "1d",
                             fee_bps: 0.0,

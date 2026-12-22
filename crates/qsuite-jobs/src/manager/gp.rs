@@ -1,7 +1,7 @@
 use super::*;
 use crate::cluster::WorkloadId;
 use qsuite_factor_store::{
-    MiningRangeStatus,
+    MiningArenaStatus,
     gp::{CreateGpMiningRunInput, GpMiningRunDetail, GpMiningRunRecord},
 };
 use qsuite_factor_types::gp::{GpLiveProgress, GpMineConfig};
@@ -54,7 +54,7 @@ impl TaskManager {
     pub async fn start_range_gp_run_for_actor(
         &self,
         actor: &TaskActor,
-        range_target: String,
+        arena_target: String,
         body: StartGpRun,
     ) -> Result<GpMiningRunRecord> {
         let actor = actor.clone();
@@ -62,8 +62,8 @@ impl TaskManager {
         let run = self
             .blocking(move |m| {
                 m.db_pool().write_tx(|tx| {
-                    let range = FactorStore::resolve_mining_range_in(tx, &range_target)?;
-                    if range.status != MiningRangeStatus::Active {
+                    let range = FactorStore::resolve_mining_arena_in(tx, &arena_target)?;
+                    if range.status != MiningArenaStatus::Active {
                         return Err(JobsError::Conflict(format!(
                             "mining range {:?} is archived and read-only",
                             range.name
@@ -82,7 +82,7 @@ impl TaskManager {
                     Ok(FactorStore::create_gp_mining_run_in(
                         tx,
                         CreateGpMiningRunInput {
-                            mining_range_id: range.id,
+                            mining_arena_id: range.id,
                             name,
                             config: &body.config,
                             submitted_by: actor.submitted_by(),
@@ -97,7 +97,7 @@ impl TaskManager {
 
     pub async fn list_gp_runs(
         &self,
-        range_target: Option<String>,
+        arena_target: Option<String>,
         market: Option<qsuite_core::MarketDomain>,
         status: Option<String>,
         limit: usize,
@@ -105,26 +105,26 @@ impl TaskManager {
     ) -> Result<Vec<GpMiningRunRecord>> {
         self.blocking(move |m| {
             let store = m.factor_store();
-            let range_id = match range_target {
-                Some(t) => Some(store.get_mining_range(&t)?.range.id),
+            let arena_id = match arena_target {
+                Some(t) => Some(store.get_mining_arena(&t)?.arena.id),
                 None => None,
             };
-            Ok(store.list_gp_mining_runs(range_id, market, status.as_deref(), limit, offset)?)
+            Ok(store.list_gp_mining_runs(arena_id, market, status.as_deref(), limit, offset)?)
         })
         .await
     }
 
     pub async fn get_gp_run_detail(
         &self,
-        range_target: Option<String>,
+        arena_target: Option<String>,
         run_id: i64,
     ) -> Result<GpMiningRunDetailResponse> {
         let live_progress = self.gp_live_progress(run_id);
         let detail = self
             .blocking(move |m| {
                 let store = m.factor_store();
-                let expected = match range_target {
-                    Some(t) => Some(store.get_mining_range(&t)?.range.id),
+                let expected = match arena_target {
+                    Some(t) => Some(store.get_mining_arena(&t)?.arena.id),
                     None => None,
                 };
                 Ok(store.get_gp_mining_run_detail(run_id, expected)?)
@@ -139,16 +139,16 @@ impl TaskManager {
     pub async fn pause_range_gp_run_for_actor(
         &self,
         actor: &TaskActor,
-        range_target: String,
+        arena_target: String,
         run_id: i64,
     ) -> Result<GpMiningRunRecord> {
         let actor = actor.clone();
         let rec = self
             .blocking(move |m| {
                 let (task, version) = m.db_pool().write_tx(|tx| {
-                    let range = FactorStore::resolve_mining_range_in(tx, &range_target)?;
+                    let range = FactorStore::resolve_mining_arena_in(tx, &arena_target)?;
                     let run = FactorStore::get_gp_mining_run_in(tx, run_id)?;
-                    if run.mining_range_id != range.id {
+                    if run.mining_arena_id != range.id {
                         return Err(JobsError::NotFound("gp_mining_run"));
                     }
                     let task =
@@ -177,16 +177,16 @@ impl TaskManager {
     pub async fn resume_range_gp_run_for_actor(
         &self,
         actor: &TaskActor,
-        range_target: String,
+        arena_target: String,
         run_id: i64,
     ) -> Result<GpMiningRunRecord> {
         let actor = actor.clone();
         let rec = self
             .blocking(move |m| {
                 let version = m.db_pool().write_tx(|tx| {
-                    let range = FactorStore::resolve_mining_range_in(tx, &range_target)?;
+                    let range = FactorStore::resolve_mining_arena_in(tx, &arena_target)?;
                     let run = FactorStore::get_gp_mining_run_in(tx, run_id)?;
-                    if run.mining_range_id != range.id {
+                    if run.mining_arena_id != range.id {
                         return Err(JobsError::NotFound("gp_mining_run"));
                     }
                     let task =
@@ -214,7 +214,7 @@ impl TaskManager {
     pub async fn cancel_range_gp_run_for_actor(
         &self,
         actor: &TaskActor,
-        range_target: String,
+        arena_target: String,
         run_id: i64,
     ) -> Result<GpMiningRunRecord> {
         let actor = actor.clone();
@@ -225,9 +225,9 @@ impl TaskManager {
                     None,
                     Some(qsuite_storage::tasks::TaskKind::Gp),
                     |tx| {
-                        let range = FactorStore::resolve_mining_range_in(tx, &range_target)?;
+                        let range = FactorStore::resolve_mining_arena_in(tx, &arena_target)?;
                         let run = FactorStore::get_gp_mining_run_in(tx, run_id)?;
-                        if run.mining_range_id != range.id {
+                        if run.mining_arena_id != range.id {
                             return Err(JobsError::NotFound("gp_mining_run"));
                         }
                         Ok((run_id, None))

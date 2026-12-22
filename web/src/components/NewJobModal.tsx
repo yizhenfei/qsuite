@@ -6,7 +6,7 @@ import {
 } from './JobConfigForm';
 import type { ConfigMode, MiningFormState } from './JobConfigForm';
 import { ModelOptions } from './LlmOptions';
-import type { Job, MiningRangeRecord } from '../api/types';
+import type { Job, MiningArenaRecord } from '../api/types';
 import { DEFAULT_USD_TO_CNY, Dialog, ErrorText, cnyToUsd, decimalInput, errorMessage, isUsd, useQuery } from './ui';
 import { loadMiningSettings } from './miningSettings';
 import type { MiningConfig } from './miningSettings';
@@ -18,8 +18,8 @@ export default function NewJobModal({
   onClose,
   onCreated,
 }: {
-  range?: MiningRangeRecord;
-  ranges?: MiningRangeRecord[];
+  range?: MiningArenaRecord;
+  ranges?: MiningArenaRecord[];
   usdToCny?: string;
   onClose: () => void;
   onCreated: (job: Job) => void;
@@ -165,7 +165,7 @@ export default function NewJobModal({
         ? (usdModel ? cnyToUsd(total.trim(), usdToCny, 4) : total.trim())
         : undefined;
       const job = await api.submitJob({
-        mining_range_id: targetRange.id,
+        mining_arena_id: targetRange.id,
         title: title.trim() || selectedModel.display_name,
         model_id: selectedModel.id,
         config_toml: configToml,

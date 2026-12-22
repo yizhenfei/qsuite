@@ -934,7 +934,7 @@ impl MiningFixture {
         let store = FactorStore::open_pool_default(dir.join("factors.db")).unwrap();
         seed_study(&store, "default");
         store
-            .create_mining_range(qsuite_factor_store::CreateMiningRangeInput {
+            .create_mining_arena(qsuite_factor_store::CreateMiningArenaInput {
                 market: "cn_a",
                 bar_interval: "1d",
                 fee_bps: 0.0,
@@ -1153,7 +1153,7 @@ fn new_mining_run_uses_avoid_list_without_replaying_feedback() {
         WAVE_CONFIG.into(),
         Arc::new(AtomicBool::new(false)),
     )
-    .with_mining_range_id(1);
+    .with_mining_arena_id(1);
     let first = miner.run(&first_provider, None, None).unwrap();
     let attempts = fixture.store.list_mining_attempts(first.run_id).unwrap();
     assert_eq!(attempts[0].outcome, MiningOutcome::QualityFailed);
@@ -1552,4 +1552,37 @@ fn crypto_prompt_is_isolated_from_a_share_fields_and_cs_ops() {
             "unexpected crypto field {forbidden} in cn_a prompt"
         );
     }
+}
+
+#[test]
+fn diversify_avoid_list_rotates_across_dataset_families() {
+    use qsuite_factor_store::RejectedAvoidEntry;
+    let exprs = [
+        "cs_rank(evt_forecast_pchg) + cs_rank(margin_buy)",
+        "margin_balance",
+        "fin_roe",
+        "mf_net_amount",
+        "etf_share",
+        "open",
+        "high",
+        "low",
+    ];
+    let counts = [0usize, 0, 1, 0, 0, 2, 2, 1];
+    let mut entries: Vec<RejectedAvoidEntry> = exprs
+        .into_iter()
+        .zip(counts)
+        .enumerate()
+        .map(|(i, (expr, dup_count))| RejectedAvoidEntry {
+            factor_id: (i as i64) + 1,
+            expr_toml: format!("[steps]\noutput = \"{expr}\""),
+            dup_count,
+            reason: "rejected".into(),
+        })
+        .collect();
+    entries.sort_by_key(|a| std::cmp::Reverse((a.dup_count, a.factor_id)));
+    let ids: Vec<i64> = crate::prompt_memory::diversify_avoid_list(entries, 7)
+        .into_iter()
+        .map(|e| e.factor_id)
+        .collect();
+    assert_eq!(ids, vec![7, 3, 5, 4, 2, 1, 6]);
 }
