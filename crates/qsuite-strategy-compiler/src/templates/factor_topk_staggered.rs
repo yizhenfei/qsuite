@@ -1,6 +1,16 @@
 use qsuite_strategy_sdk::*;
 use std::collections::BTreeMap;
 
+#[derive(StrategyParams)]
+struct Params {
+    #[param(default = 20, range = 1..=500, desc = "每桶目标持仓标的数")]
+    top_k: usize,
+    #[param(default = 5, range = 1..=252, desc = "等权子桶数和轮换周期（交易日）")]
+    rebalance_days: usize,
+    #[param(default = 9500, range = 0..=10000, desc = "总目标仓位上限（万分比）")]
+    max_total_weight_bps: i32,
+}
+
 #[derive(Default)]
 struct CustomStrategy {
     top_k: usize,
@@ -8,20 +18,20 @@ struct CustomStrategy {
     buckets: Vec<BTreeMap<Symbol, i64>>,
 }
 
-fn tradable(bar: BarView, side: Side) -> bool {
-    let price = bar.open.raw();
-    bar.trade_status == TradeStatus::Trading
+fn tradable(bar: BarOpenView, side: Side) -> bool {
+    let price = bar.open().raw();
+    bar.trade_status() == TradeStatus::Trading
         && price > 0
-        && (!bar.has_price_limit
+        && (!bar.has_price_limit()
             || match side {
-                Side::Buy => price < bar.limit_up.raw(),
-                Side::Sell => price > bar.limit_down.raw(),
+                Side::Buy => price < bar.limit_up().raw(),
+                Side::Sell => price > bar.limit_down().raw(),
             })
 }
 
 impl CustomStrategy {
     // 只在盘前权益到账后重分配送转股。按累计比例取整，同一证券各桶之和严格等于实股。
-    fn reconcile(&mut self, ctx: &dyn StrategyContext) -> StrategyResult<()> {
+    fn reconcile(&mut self, ctx: &dyn BaseContext) -> StrategyResult<()> {
         for bucket in &mut self.buckets {
             bucket.retain(|&symbol, qty| *qty > 0 && ctx.position(symbol).is_some());
         }
@@ -54,6 +64,8 @@ impl CustomStrategy {
 }
 
 impl Strategy for CustomStrategy {
+    type Params = Params;
+
     fn metadata(&self) -> StrategyMeta {
         StrategyMeta {
             name: "因子选股分桶滚动调仓".into(),
@@ -63,29 +75,14 @@ impl Strategy for CustomStrategy {
         }
     }
 
-    fn init(
-        &mut self,
-        _ctx: &mut dyn StrategyContext,
-        params: &BTreeMap<String, String>,
-    ) -> StrategyResult<()> {
-        let read = |key: &str, default: usize| {
-            params
-                .get(key)
-                .map(|v| v.parse::<usize>())
-                .unwrap_or(Ok(default))
-                .map_err(|_| format!("无效参数 {key}"))
-        };
-        self.top_k = read("top_k", 20)?;
-        let days = read("rebalance_days", 5)?;
-        self.max_bps = read("max_total_weight_bps", 9500)? as i128;
-        if self.top_k == 0 || !(1..=252).contains(&days) || self.max_bps > 10000 {
-            return Err("分桶调仓参数超出范围".into());
-        }
-        self.buckets = vec![BTreeMap::new(); days];
+    fn init(&mut self, _ctx: &mut InitContext<'_>, params: Self::Params) -> StrategyResult<()> {
+        self.top_k = params.top_k;
+        self.max_bps = i128::from(params.max_total_weight_bps);
+        self.buckets = vec![BTreeMap::new(); params.rebalance_days];
         Ok(())
     }
 
-    fn on_bar_open(&mut self, ctx: &mut dyn StrategyContext) -> StrategyResult<()> {
+    fn on_bar_open(&mut self, ctx: &mut BarOpenContext<'_>) -> StrategyResult<()> {
         let Some(day) = ctx.trade_day_index().checked_sub(1) else {
             return Ok(());
         };
@@ -102,8 +99,8 @@ impl Strategy for CustomStrategy {
             let qty = due.get(&sym).copied().unwrap_or(0);
             let bar = ctx.bar(sym);
             let price = i128::from(
-                bar.filter(|b| b.open.raw() > 0)
-                    .map_or(p.last_price.raw(), |b| b.open.raw()),
+                bar.filter(|b| b.open().raw() > 0)
+                    .map_or(p.last_price.raw(), |b| b.open().raw()),
             );
             if price <= 0 {
                 return Err("持仓缺少有效估值".into());
@@ -135,10 +132,10 @@ impl Strategy for CustomStrategy {
                 let bar = ctx.bar(sym)?;
                 let info = ctx.security_info(sym)?;
                 (tradable(bar, Side::Buy)
-                    && bar.risk_status == RiskStatus::Normal
+                    && bar.risk_status() == RiskStatus::Normal
                     && (info.delist_date.is_none() || info.delist_date > ctx.current_date())
-                    && (!bar.has_price_limit || bar.open.raw() > bar.limit_down.raw()))
-                .then_some((sym, i128::from(bar.open.raw())))
+                    && (!bar.has_price_limit() || bar.open().raw() > bar.limit_down().raw()))
+                .then_some((sym, i128::from(bar.open().raw())))
             })
             .take(self.top_k)
             .collect();
@@ -201,7 +198,7 @@ impl Strategy for CustomStrategy {
         Ok(())
     }
 
-    fn on_bar_close(&mut self, ctx: &mut dyn StrategyContext) -> StrategyResult<()> {
+    fn on_bar_close(&mut self, ctx: &mut BarCloseContext<'_>) -> StrategyResult<()> {
         let Some(day) = ctx.trade_day_index().checked_sub(1) else {
             return Ok(());
         };

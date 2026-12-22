@@ -588,7 +588,7 @@ impl BacktestStore {
             }
             let trading_days = run.metrics.trading_days as i64;
             let timing_for_stats = run.timing.clone();
-            let saved = Self::save_run_with_lineage_in(
+            let saved = Self::save_run_with_lineage_and_meta_in(
                 tx,
                 Some(t.study_id),
                 Some(t.segment_seq),
@@ -598,6 +598,9 @@ impl BacktestStore {
                 Some(t.strategy_id),
                 Some(t.strategy_build_id),
                 &t.request.factor_bindings,
+                t.request.phase.as_ref(),
+                &t.request.tags,
+                t.request.note.as_deref(),
                 run,
             )?;
             if let Some(archive) = archive {

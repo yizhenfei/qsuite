@@ -12,6 +12,7 @@ members = [
     "crates/qsuite-eval",
     "crates/qsuite-factor-store",
     "crates/qsuite-research",
+    "crates/qsuite-strategy-sdk-macros",
     "crates/qsuite-strategy-sdk",
     "crates/qsuite-strategy-compiler",
     "crates/qsuite-backtest",

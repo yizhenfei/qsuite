@@ -53,7 +53,7 @@ fn symbol_inline_ascii_and_checked_parsing() {
 
 #[test]
 fn abi_v3_fixed_point_sizes_currency_safety_and_cross_scale_math() {
-    assert_eq!(ABI_VERSION, 3);
+    assert_eq!(ABI_VERSION, 4);
     assert_eq!(size_of::<Money>(), 16);
     assert_eq!(align_of::<Money>(), 8);
     assert_eq!(size_of::<Price>(), 16);
@@ -907,12 +907,29 @@ fn ffi_context_roundtrips_queries_trades_and_logs() {
     assert_eq!(host.logs, [(LogLevel::Warn, "撤单".into())]);
 }
 
+#[derive(Debug, StrategyParams)]
+struct TestParams {
+    #[param(default = "600000.SH", desc = "标的")]
+    target: Symbol,
+    #[param(default = 20, range = 1..=500, desc = "持仓数量")]
+    top_k: usize,
+    #[param(default = 0.05, range = 0.0..=1.0, desc = "单票上限")]
+    max_weight: f64,
+    #[param(default = "open", choices = ["open", "close"], desc = "成交价格口径")]
+    exec_mode: String,
+    #[param(default = false, desc = "启用防守")]
+    hedge: bool,
+}
+
 #[derive(Default)]
 struct TestStrategy {
     initialized: bool,
+    params: TestParams,
 }
 
 impl Strategy for TestStrategy {
+    type Params = TestParams;
+
     fn metadata(&self) -> StrategyMeta {
         StrategyMeta {
             name: "测试".into(),
@@ -920,29 +937,26 @@ impl Strategy for TestStrategy {
             description: "标".repeat(100),
         }
     }
-    fn init(
-        &mut self,
-        ctx: &mut dyn StrategyContext,
-        params: &BTreeMap<String, String>,
-    ) -> StrategyResult<()> {
-        self.initialized = params.get("标的").is_some_and(|value| value == "600000.SH");
+    fn init(&mut self, ctx: &mut InitContext<'_>, params: Self::Params) -> StrategyResult<()> {
+        self.initialized = params.target == symbol();
+        self.params = params;
         ctx.info("initialized");
         Ok(())
     }
-    fn on_bar_open(&mut self, ctx: &mut dyn StrategyContext) -> StrategyResult<()> {
+    fn on_bar_open(&mut self, ctx: &mut BarOpenContext<'_>) -> StrategyResult<()> {
         if !self.initialized {
             return Err("missing parameters".into());
         }
         ctx.order_target_qty(symbol(), Qty::shares(200), OrderType::Market)?;
         Ok(())
     }
-    fn on_bar_close(&mut self, _: &mut dyn StrategyContext) -> StrategyResult<()> {
+    fn on_bar_close(&mut self, _: &mut BarCloseContext<'_>) -> StrategyResult<()> {
         Err("strategy error".into())
     }
-    fn on_after_trading(&mut self, _: &mut dyn StrategyContext) -> StrategyResult<()> {
+    fn on_after_trading(&mut self, _: &mut AfterTradingContext<'_>) -> StrategyResult<()> {
         panic!("strategy panic");
     }
-    fn on_finish(&mut self, _: &mut dyn StrategyContext) -> StrategyResult<()> {
+    fn on_finish(&mut self, _: &mut FinishContext<'_>) -> StrategyResult<()> {
         struct PanickingPayload;
         impl Drop for PanickingPayload {
             fn drop(&mut self) {
@@ -1004,9 +1018,27 @@ fn export_strategy_dispatches_metadata_init_and_callbacks() {
         vtable: &VTABLE,
     };
     let param = FfiParam {
-        key: FfiStr::from_str("标的"),
+        key: FfiStr::from_str("target"),
         value: FfiStr::from_str("600000.SH"),
     };
+    unsafe extern "C" fn capture_specs(out: *mut std::ffi::c_void, s: FfiStr) {
+        unsafe {
+            *out.cast::<String>() = s.as_str().to_owned();
+        }
+    }
+    let mut specs_json = String::new();
+    assert_eq!(
+        unsafe {
+            (plugin.param_specs)(state, capture_specs, ptr::from_mut(&mut specs_json).cast())
+        },
+        0
+    );
+    assert!(specs_json.contains("\"key\":\"top_k\""), "{specs_json}");
+    assert!(specs_json.contains("\"range\":\"1..=500\""), "{specs_json}");
+    assert!(
+        specs_json.contains("\"choices\":[\"open\",\"close\"]"),
+        "{specs_json}"
+    );
     let mut err = error_buffer();
     assert_eq!(
         unsafe { (plugin.on_bar_open)(state, &mut handle, &mut err) },
@@ -1075,6 +1107,7 @@ fn ffi_guards_construction_metadata_and_destruction_panics() {
         }
     }
     impl Strategy for PanicsOnCreate {
+        type Params = NoParams;
         fn metadata(&self) -> StrategyMeta {
             unreachable!();
         }
@@ -1085,6 +1118,7 @@ fn ffi_guards_construction_metadata_and_destruction_panics() {
     #[derive(Default)]
     struct PanicsOnMetadataAndDrop;
     impl Strategy for PanicsOnMetadataAndDrop {
+        type Params = NoParams;
         fn metadata(&self) -> StrategyMeta {
             panic!("metadata panic");
         }
@@ -1118,4 +1152,122 @@ fn ffi_error_buffer_truncates_at_utf8_boundary_and_clears() {
     assert_eq!(err.as_str(), &message[..510]);
     err.write_str("");
     assert_eq!(err.as_str(), "");
+}
+
+#[test]
+fn strategy_params_derive_validates_defaults_ranges_choices_and_reserved_keys() {
+    let mut map = BTreeMap::new();
+    let defaults = TestParams::from_map(&map).unwrap();
+    assert_eq!(defaults.target, symbol());
+    assert_eq!(defaults.top_k, 20);
+    assert_eq!(defaults.exec_mode, "open");
+    assert!(!defaults.hedge);
+
+    // Engine-reserved safe_haven keys are allowed even when not declared on the struct.
+    map.insert("safe_haven_etf".into(), "511260.SH".into());
+    map.insert("safe_haven_income".into(), "price_only".into());
+    assert!(TestParams::from_map(&map).is_ok());
+
+    map.insert("unknown_key".into(), "1".into());
+    assert!(
+        TestParams::from_map(&map)
+            .unwrap_err()
+            .contains("unknown parameter")
+    );
+    map.remove("unknown_key");
+
+    map.insert("top_k".into(), "0".into());
+    assert!(TestParams::from_map(&map).unwrap_err().contains("top_k"));
+    map.insert("top_k".into(), "501".into());
+    assert!(TestParams::from_map(&map).unwrap_err().contains("top_k"));
+    map.insert("top_k".into(), "500".into());
+
+    map.insert("max_weight".into(), "NaN".into());
+    assert!(
+        TestParams::from_map(&map)
+            .unwrap_err()
+            .contains("max_weight")
+    );
+    map.insert("max_weight".into(), "1.5".into());
+    assert!(
+        TestParams::from_map(&map)
+            .unwrap_err()
+            .contains("max_weight")
+    );
+    map.insert("max_weight".into(), "0.25".into());
+
+    map.insert("exec_mode".into(), "vwap".into());
+    assert!(
+        TestParams::from_map(&map)
+            .unwrap_err()
+            .contains("exec_mode")
+    );
+    map.insert("exec_mode".into(), "close".into());
+
+    map.insert("hedge".into(), "yes".into());
+    assert!(TestParams::from_map(&map).unwrap_err().contains("hedge"));
+    map.insert("hedge".into(), "true".into());
+
+    let parsed = TestParams::from_map(&map).unwrap();
+    assert_eq!(parsed.top_k, 500);
+    assert_eq!(parsed.max_weight.to_bits(), 0.25_f64.to_bits());
+    assert_eq!(parsed.exec_mode, "close");
+    assert!(parsed.hedge);
+
+    let specs = TestParams::param_specs();
+    assert_eq!(specs.len(), 5);
+    assert_eq!(specs[1].key, "top_k");
+    assert_eq!(specs[1].range.as_deref(), Some("1..=500"));
+    assert_eq!(
+        specs[3].choices.as_deref(),
+        Some(&["open".into(), "close".into()][..])
+    );
+}
+
+#[test]
+fn mock_context_smoke_tracks_slots_and_masks_pre_open_views() {
+    #[derive(Default)]
+    struct SmokeStrategy {
+        saw_pre_open_cap: bool,
+    }
+    impl Strategy for SmokeStrategy {
+        type Params = NoParams;
+        fn metadata(&self) -> StrategyMeta {
+            StrategyMeta {
+                name: "smoke".into(),
+                version: "1.0.0".into(),
+                description: "smoke".into(),
+            }
+        }
+        fn on_before_trading(&mut self, ctx: &mut BeforeTradingContext<'_>) -> StrategyResult<()> {
+            let rows = ctx.factors("signal");
+            assert!(!rows.is_empty());
+            let sym = rows[0].symbol;
+            if let Some(cap) = ctx.share_capital(sym) {
+                self.saw_pre_open_cap = cap.prev_circulating_market_cap_opt().is_some();
+            }
+            if let Some(bar) = ctx.bar(sym) {
+                assert!(bar.pre_close_opt().is_some());
+            }
+            assert!(ctx.all_bars(&SecurityFilter::stocks_only()).len() == 3);
+            ctx.order_target_weight_bps(sym, 5000, OrderType::Market)?;
+            Ok(())
+        }
+        fn on_bar_open(&mut self, ctx: &mut BarOpenContext<'_>) -> StrategyResult<()> {
+            let bar = ctx.bar(symbol()).unwrap();
+            assert!(bar.open_opt().is_some());
+            Ok(())
+        }
+        fn on_bar_close(&mut self, ctx: &mut BarCloseContext<'_>) -> StrategyResult<()> {
+            let bar = ctx.bar(symbol()).unwrap();
+            assert!(bar.close_opt().is_some());
+            let cap = ctx.share_capital(symbol()).unwrap();
+            assert!(!cap.circulating_market_cap.is_none());
+            Ok(())
+        }
+    }
+    let summary = crate::mock::run_smoke::<SmokeStrategy>("cn_a", &["signal"]).unwrap();
+    assert_eq!(summary.days, 3);
+    assert_eq!(summary.queried_slots, vec!["signal"]);
+    assert!(summary.orders_submitted >= 1);
 }

@@ -257,13 +257,14 @@ fn exposure_budget(funds: &OpeningCash, max_exposure: i128, target: i128) -> i12
 }
 
 impl Strategy for SectorWave {
+    type Params = qsuite_strategy_sdk::NoParams;
     fn metadata(&self) -> StrategyMeta {
         metadata("纯A股行业ETF主升浪轮动", "11_3a8bacc0")
     }
 
-    fn init(
+    fn init_raw(
         &mut self,
-        _: &mut dyn StrategyContext,
+        _: &mut qsuite_strategy_sdk::InitContext<'_>,
         params: &BTreeMap<String, String>,
     ) -> StrategyResult<()> {
         self.risk = match params.get("risk_level").map(String::as_str) {
@@ -275,7 +276,11 @@ impl Strategy for SectorWave {
         Ok(())
     }
 
-    fn on_bar_open(&mut self, ctx: &mut dyn StrategyContext) -> StrategyResult<()> {
+    fn on_bar_open(
+        &mut self,
+        ctx: &mut qsuite_strategy_sdk::BarOpenContext<'_>,
+    ) -> StrategyResult<()> {
+        let ctx = ctx.as_raw_mut();
         let day = ctx.trade_day_index();
         let today = ctx.current_date();
         let mut breadth = Breadth::default();
@@ -408,7 +413,11 @@ impl Strategy for SectorWave {
         Ok(())
     }
 
-    fn on_bar_close(&mut self, ctx: &mut dyn StrategyContext) -> StrategyResult<()> {
+    fn on_bar_close(
+        &mut self,
+        ctx: &mut qsuite_strategy_sdk::BarCloseContext<'_>,
+    ) -> StrategyResult<()> {
+        let ctx = ctx.as_raw_mut();
         let day = ctx.trade_day_index();
         for ((code, _), state) in ASSETS.into_iter().zip(&mut self.positions) {
             let symbol = Symbol::from_str(code);

@@ -60,6 +60,20 @@ pub struct BacktestRunSummary {
     pub segment_seq: Option<i32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_run_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phase_group_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phase_offset: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phase_count: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_name: Option<String>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archived_at: Option<String>,
     #[serde(default)]
     pub task_id: Option<i64>,
     pub id: i64,
@@ -113,6 +127,23 @@ impl BacktestRunSummary {
             study_id: row.get("study_id")?,
             segment_seq: row.get("segment_seq")?,
             source_run_id: row.get("source_run_id").unwrap_or(None),
+            phase_group_id: row.get("phase_group_id").unwrap_or(None),
+            phase_offset: row
+                .get::<_, Option<i64>>("phase_offset")
+                .unwrap_or(None)
+                .and_then(|v| u8::try_from(v).ok()),
+            phase_count: row
+                .get::<_, Option<i64>>("phase_count")
+                .unwrap_or(None)
+                .and_then(|v| u8::try_from(v).ok()),
+            group_name: row.get("group_name").unwrap_or(None),
+            tags: row
+                .get::<_, Option<String>>("tags_json")
+                .unwrap_or(None)
+                .and_then(|raw| serde_json::from_str::<Vec<String>>(&raw).ok())
+                .unwrap_or_default(),
+            note: row.get("note").unwrap_or(None),
+            archived_at: row.get("archived_at").unwrap_or(None),
             task_id: None,
             name: row.get("name")?,
             strategy_name: row.get("strategy_name")?,

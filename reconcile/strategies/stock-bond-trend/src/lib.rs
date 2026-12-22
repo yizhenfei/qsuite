@@ -2,7 +2,7 @@ use jq_strategy_common::{
     allocation::{OpeningCash, allows_order, atr},
     metadata, open_bar, trading_history, value,
 };
-use qsuite_strategy_sdk::{Side, Strategy, StrategyContext, StrategyMeta, StrategyResult, Symbol};
+use qsuite_strategy_sdk::{Side, Strategy, StrategyMeta, StrategyResult, Symbol};
 use rust_decimal::Decimal;
 
 const ASSETS: [&str; 2] = ["510210.SH", "511260.SH"];
@@ -22,11 +22,16 @@ struct TrendState {
 }
 
 impl Strategy for StockBondTrend {
+    type Params = qsuite_strategy_sdk::NoParams;
     fn metadata(&self) -> StrategyMeta {
         metadata("趋势跟踪-股票-债券", "18_3d9fcd1f")
     }
 
-    fn on_bar_open(&mut self, ctx: &mut dyn StrategyContext) -> StrategyResult<()> {
+    fn on_bar_open(
+        &mut self,
+        ctx: &mut qsuite_strategy_sdk::BarOpenContext<'_>,
+    ) -> StrategyResult<()> {
+        let ctx = ctx.as_raw_mut();
         let mut funds = OpeningCash::new(ctx, 3, 12);
         let mut entries = Vec::new();
         for (index, code) in ASSETS.into_iter().enumerate() {
@@ -84,7 +89,11 @@ impl Strategy for StockBondTrend {
         Ok(())
     }
 
-    fn on_bar_close(&mut self, ctx: &mut dyn StrategyContext) -> StrategyResult<()> {
+    fn on_bar_close(
+        &mut self,
+        ctx: &mut qsuite_strategy_sdk::BarCloseContext<'_>,
+    ) -> StrategyResult<()> {
+        let ctx = ctx.as_raw_mut();
         for (code, state) in ASSETS.into_iter().zip(&mut self.positions) {
             let Some(atr) = state.pending_atr.take() else {
                 continue;

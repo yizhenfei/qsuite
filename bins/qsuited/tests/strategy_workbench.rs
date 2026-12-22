@@ -104,7 +104,7 @@ async fn compile(router: &Router) -> (i64, i64, Value) {
         router,
         Method::POST,
         &format!("{uri}/compile"),
-        Some(json!({"source_code":created["strategy"]["source_code"].as_str().unwrap().replace("self.top_k = params",r#"_ctx.log(LogLevel::Info, "remote strategy init"); self.top_k = params"#)})),
+        Some(json!({"source_code":created["strategy"]["source_code"].as_str().unwrap().replace("self.params = params;",r#"_ctx.info("remote strategy init"); self.params = params;"#)})),
         StatusCode::OK,
     )
     .await;
@@ -516,7 +516,7 @@ async fn strategy_workbench() {
         logs["content"]
             .as_str()
             .unwrap()
-            .contains("调仓参数超出范围"),
+            .contains("参数 top_k 超出范围"),
         "{logs}"
     );
     assert_eq!(
@@ -1436,7 +1436,7 @@ async fn backtest_progress_heartbeat_and_phased_timing_api() {
         String::from_utf8_lossy(&cmp_out.stderr)
     );
     let cmp_json: Value = serde_json::from_slice(&cmp_out.stdout).unwrap();
-    assert_eq!(cmp_json["baseline_id"], run2);
+    assert_eq!(cmp_json["baseline_id"], run2.to_string());
     assert_eq!(cmp_json["rows"].as_array().unwrap().len(), 2);
 
     let dry_out = tokio::task::spawn_blocking({
@@ -1512,7 +1512,7 @@ async fn backtest_progress_heartbeat_and_phased_timing_api() {
                     "--name",
                     "plateau",
                     "--grid",
-                    "k=1,2",
+                    "top_k=1,2",
                     "--max-concurrency",
                     "2",
                     "--baseline",

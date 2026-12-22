@@ -265,6 +265,7 @@ impl<const BROAD: bool> Wave<BROAD> {
 }
 
 impl<const BROAD: bool> Strategy for Wave<BROAD> {
+    type Params = qsuite_strategy_sdk::NoParams;
     fn metadata(&self) -> StrategyMeta {
         if BROAD {
             metadata("A股宽基二波主升浪策略", "09_c6dc2065")
@@ -273,9 +274,9 @@ impl<const BROAD: bool> Strategy for Wave<BROAD> {
         }
     }
 
-    fn init(
+    fn init_raw(
         &mut self,
-        _: &mut dyn StrategyContext,
+        _: &mut qsuite_strategy_sdk::InitContext<'_>,
         params: &BTreeMap<String, String>,
     ) -> StrategyResult<()> {
         if BROAD {
@@ -298,7 +299,11 @@ impl<const BROAD: bool> Strategy for Wave<BROAD> {
         Ok(())
     }
 
-    fn on_bar_open(&mut self, ctx: &mut dyn StrategyContext) -> StrategyResult<()> {
+    fn on_bar_open(
+        &mut self,
+        ctx: &mut qsuite_strategy_sdk::BarOpenContext<'_>,
+    ) -> StrategyResult<()> {
+        let ctx = ctx.as_raw_mut();
         let mut entries = Vec::new();
         let mut scales = Vec::new();
         let mut available = cash(ctx);
@@ -414,7 +419,11 @@ impl<const BROAD: bool> Strategy for Wave<BROAD> {
         Ok(())
     }
 
-    fn on_bar_close(&mut self, ctx: &mut dyn StrategyContext) -> StrategyResult<()> {
+    fn on_bar_close(
+        &mut self,
+        ctx: &mut qsuite_strategy_sdk::BarCloseContext<'_>,
+    ) -> StrategyResult<()> {
+        let ctx = ctx.as_raw_mut();
         for fill in ctx.today_fills() {
             if let Some(entry) = self.buys.remove(&fill.order_id) {
                 let state = self

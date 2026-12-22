@@ -1,9 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use qsuite_strategy_sdk::{
-    AdjustMode, BarView, DateInt, HistoryBar, OrderId, OrderRequest, OrderType, Price,
-    Qty, RiskStatus, Side, Strategy, StrategyContext, StrategyMeta, StrategyResult, Symbol,
-    TradeStatus,
+    AdjustMode, BarView, DateInt, HistoryBar, OrderId, OrderRequest, OrderType, Price, Qty,
+    RiskStatus, Side, Strategy, StrategyContext, StrategyMeta, StrategyResult, Symbol, TradeStatus,
 };
 use rust_decimal::prelude::ToPrimitive;
 
@@ -260,7 +259,12 @@ fn order(
     } else {
         OrderType::Market
     };
-    ctx.submit_order(&OrderRequest::new(bar.symbol, side, Qty::shares(qty), style))
+    ctx.submit_order(&OrderRequest::new(
+        bar.symbol,
+        side,
+        Qty::shares(qty),
+        style,
+    ))
 }
 
 fn sectors(ctx: &dyn StrategyContext, members: &BTreeSet<Symbol>) -> HashMap<Symbol, String> {
@@ -278,6 +282,7 @@ fn sectors(ctx: &dyn StrategyContext, members: &BTreeSet<Symbol>) -> HashMap<Sym
 }
 
 impl<const TWO_B: bool> Strategy for Vic<TWO_B> {
+    type Params = qsuite_strategy_sdk::NoParams;
     fn metadata(&self) -> StrategyMeta {
         if TWO_B {
             metadata("TraderVic_2B法则破底翻_实证", "05_df0dd798")
@@ -286,7 +291,11 @@ impl<const TWO_B: bool> Strategy for Vic<TWO_B> {
         }
     }
 
-    fn on_bar_open(&mut self, ctx: &mut dyn StrategyContext) -> StrategyResult<()> {
+    fn on_bar_open(
+        &mut self,
+        ctx: &mut qsuite_strategy_sdk::BarOpenContext<'_>,
+    ) -> StrategyResult<()> {
+        let ctx = ctx.as_raw_mut();
         let day = ctx.trade_day_index();
         let previous = ctx
             .prev_trade_date(1)
@@ -470,7 +479,11 @@ impl<const TWO_B: bool> Strategy for Vic<TWO_B> {
         Ok(())
     }
 
-    fn on_bar_close(&mut self, ctx: &mut dyn StrategyContext) -> StrategyResult<()> {
+    fn on_bar_close(
+        &mut self,
+        ctx: &mut qsuite_strategy_sdk::BarCloseContext<'_>,
+    ) -> StrategyResult<()> {
+        let ctx = ctx.as_raw_mut();
         for fill in ctx.today_fills() {
             if let Some(holding) = self.pending.remove(&fill.order_id) {
                 self.positions.insert(fill.symbol, holding);

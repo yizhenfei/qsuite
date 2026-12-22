@@ -461,6 +461,7 @@ fn gru_gate_two_recomputes_missing_expression_and_lgbm_fingerprints() {
                 &CreateStudyFactorSetInput {
                     name: "gru_combine_set".into(),
                     description: None,
+                    tags: Vec::new(),
                     source_kind: FactorSetSourceKind::Manual,
                     source_model_id: None,
                     spec: Default::default(),

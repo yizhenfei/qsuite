@@ -77,6 +77,9 @@ fn draft() -> CreateStrategyInput {
             key: "size".into(),
             default_value: "5".into(),
             description: String::new(),
+            value_type: None,
+            range: None,
+            choices: None,
         }],
         ..Default::default()
     }

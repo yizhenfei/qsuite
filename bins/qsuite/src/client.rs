@@ -278,6 +278,9 @@ impl Client {
     pub fn put(&self, path: &str, body: Value) -> Result<Value> {
         self.request("PUT", path, Some(body), None)
     }
+    pub fn patch(&self, path: &str, body: Value) -> Result<Value> {
+        self.request("PATCH", path, Some(body), None)
+    }
     fn request(
         &self,
         method: &str,

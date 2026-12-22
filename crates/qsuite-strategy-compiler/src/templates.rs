@@ -20,6 +20,9 @@ pub fn builtin_strategy_templates() -> Vec<StrategyTemplate> {
         key: key.into(),
         default_value: value.into(),
         description: description.into(),
+        value_type: None,
+        range: None,
+        choices: None,
     };
     vec![
         StrategyTemplate {

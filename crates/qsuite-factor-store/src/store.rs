@@ -229,6 +229,13 @@ pub const FACTOR_MIGRATIONS: &[Migration] = &[
         name: "gp_mining",
         sql: include_str!("schema_v26.sql"),
     },
+    Migration {
+        disable_foreign_keys: false,
+        namespace: NAMESPACE,
+        version: 27,
+        name: "experiment_asset_tags_and_archive",
+        sql: include_str!("schema_v27.sql"),
+    },
 ];
 
 fn needs_backfill(conn: &Connection) -> Result<bool> {

@@ -1103,6 +1103,8 @@ pub struct CreateStudyCombineRunInput {
 
     pub target_name: Option<String>,
     pub description: Option<String>,
+    #[serde(default)]
+    pub tags: Vec<String>,
     pub base_factor_id: Option<i64>,
     pub input_factor_ids: Option<Vec<i64>>,
     pub combine_config: CombineConfig,
@@ -1118,6 +1120,10 @@ pub struct StudyCombineRunRecord {
     pub status: StudyCombineRunStatus,
     pub target_name: Option<String>,
     pub description: Option<String>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archived_at: Option<String>,
     pub base_factor_id: Option<i64>,
     pub input_factor_ids: Vec<i64>,
     pub combine_config: CombineConfig,
@@ -1263,6 +1269,10 @@ pub struct StudyFactorSetRecord {
     pub study_id: i64,
     pub name: String,
     pub description: Option<String>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archived_at: Option<String>,
     pub source_kind: FactorSetSourceKind,
     pub source_model_id: Option<i64>,
     pub spec: FactorSetFilterSpec,
@@ -1302,6 +1312,8 @@ pub struct StudyFactorSetDetail {
 pub struct CreateStudyFactorSetInput {
     pub name: String,
     pub description: Option<String>,
+    #[serde(default)]
+    pub tags: Vec<String>,
     #[serde(default = "default_derived_kind")]
     pub source_kind: FactorSetSourceKind,
     pub source_model_id: Option<i64>,
@@ -1313,6 +1325,17 @@ pub struct CreateStudyFactorSetInput {
 pub struct UpdateStudyFactorSetInput {
     pub name: Option<String>,
     pub description: Option<String>,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct UpdateAssetMetaInput {
+    #[serde(default)]
+    pub add_tags: Vec<String>,
+    #[serde(default)]
+    pub remove_tags: Vec<String>,
+    #[serde(default)]
+    pub note: Option<Option<String>>,
+    #[serde(default)]
+    pub archived: Option<bool>,
 }
 
 use qsuite_factor_types::{

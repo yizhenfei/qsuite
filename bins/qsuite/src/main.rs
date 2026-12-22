@@ -134,46 +134,89 @@ fn emit_error(json_mode: bool, err: &CliError) -> ! {
     std::process::exit(err.exit_code);
 }
 
-fn run(cli: Cli) -> Result<(Value, bool, bool, bool, bool, bool)> {
+fn run(cli: Cli) -> Result<(String, bool)> {
     let c = Client::new(
-        cli.options
-            .load(matches!(cli.command, Command::Init { .. }))?,
+        cli.options.load(matches!(
+            cli.command,
+            Command::Init { .. } | Command::Strategy(strategy::Strategy::Check { .. })
+        ))?,
         cli.poll_ms,
         cli.wait_timeout_secs,
     );
-    let compare_table = matches!(
-        &cli.command,
-        Command::Backtest(backtest::Backtest::Compare {
-            legacy_array: false,
-            run_ids,
-            baseline: None,
-            sort: None,
-        }) if run_ids.len() == 2
-    );
-    let multi_compare_table = matches!(
-        &cli.command,
-        Command::Backtest(backtest::Backtest::Compare {
-            legacy_array: false,
-            run_ids,
-            baseline,
-            sort,
-        }) if run_ids.len() > 2 || baseline.is_some() || sort.is_some()
-    );
+    enum OutputFormat {
+        Json,
+        CompareTwo,
+        CompareTargets,
+        Sweep,
+        Tasks,
+        Holdout,
+        Experiments,
+        Report,
+        StrategyCheck,
+        PrettyJson,
+    }
+    let is_two_numeric = |positional: &[String],
+                          targets: &[String],
+                          baseline: &Option<String>,
+                          sort: &Option<String>,
+                          legacy_array: bool|
+     -> bool {
+        if legacy_array || baseline.is_some() || sort.is_some() {
+            return false;
+        }
+        let all = if !targets.is_empty() {
+            targets
+        } else {
+            positional
+        };
+        all.len() == 2
+            && all.iter().all(|t| {
+                t.trim()
+                    .strip_prefix('#')
+                    .unwrap_or(t.trim())
+                    .parse::<i64>()
+                    .is_ok()
+            })
+    };
+    let json_flag = cli.json;
+    let output_format = if json_flag {
+        OutputFormat::Json
+    } else {
+        match &cli.command {
+            Command::Backtest(backtest::Backtest::Compare {
+                positional,
+                targets,
+                baseline,
+                sort,
+                legacy_array,
+            }) => {
+                if is_two_numeric(positional, targets, baseline, sort, *legacy_array) {
+                    OutputFormat::CompareTwo
+                } else if *legacy_array {
+                    OutputFormat::Json
+                } else {
+                    OutputFormat::CompareTargets
+                }
+            }
+            Command::Backtest(backtest::Backtest::Sweep { .. }) => OutputFormat::Sweep,
+            Command::Backtest(backtest::Backtest::Tasks { .. }) => OutputFormat::Tasks,
+            Command::Backtest(
+                backtest::Backtest::HoldoutList { .. }
+                | backtest::Backtest::Replay { wait: true, .. },
+            ) => OutputFormat::Holdout,
+            Command::Backtest(backtest::Backtest::List {
+                expand_phases: false,
+                ..
+            }) => OutputFormat::Experiments,
+            Command::Backtest(backtest::Backtest::Report { .. }) => OutputFormat::Report,
+            Command::Strategy(strategy::Strategy::Check { .. }) => OutputFormat::StrategyCheck,
+            _ => OutputFormat::PrettyJson,
+        }
+    };
     let sweep_cmd = matches!(
         &cli.command,
         Command::Backtest(backtest::Backtest::Sweep { .. })
     );
-    let tasks_table = matches!(
-        &cli.command,
-        Command::Backtest(backtest::Backtest::Tasks { .. })
-    );
-    let holdout_table = matches!(
-        &cli.command,
-        Command::Backtest(
-            backtest::Backtest::HoldoutList { .. } | backtest::Backtest::Replay { wait: true, .. }
-        )
-    );
-    let json_flag = cli.json;
     let v = match cli.command {
         Command::Init { no_sdk, force } => project::init(&c, no_sdk, force),
         Command::Auth(Auth::Whoami) => c.get("auth/me"),
@@ -195,14 +238,20 @@ fn run(cli: Cli) -> Result<(Value, bool, bool, bool, bool, bool)> {
         Command::Strategy(x) => x.run(&c),
         Command::Backtest(x) => x.run(&c, json_flag),
     }?;
-    Ok((
-        v,
-        compare_table,
-        multi_compare_table,
-        sweep_cmd,
-        tasks_table,
-        holdout_table,
-    ))
+    let rendered = match output_format {
+        OutputFormat::Json => format!("{v}\n"),
+        OutputFormat::CompareTwo => backtest::table(&v),
+        OutputFormat::CompareTargets => backtest::compare_targets_table(&v),
+        OutputFormat::Sweep => backtest::sweep_table(&v),
+        OutputFormat::Tasks => backtest::tasks_table(&v),
+        OutputFormat::Holdout => backtest::holdout_pairs_table(&v),
+        OutputFormat::Experiments => backtest::experiments_table(&v),
+        OutputFormat::Report => backtest::report_table(&v),
+        OutputFormat::StrategyCheck => strategy::check_table(&v),
+        OutputFormat::PrettyJson => format!("{v:#}\n"),
+    };
+    let exit_fail = sweep_cmd && v["ok"].as_bool() == Some(false);
+    Ok((rendered, exit_fail))
 }
 
 fn main() {
@@ -227,23 +276,9 @@ fn main() {
     };
     let json_mode = cli.json || json_mode;
     match run(cli) {
-        Ok((v, compare_table, multi_compare_table, sweep_cmd, tasks_table, holdout_table)) => {
-            if json_mode {
-                println!("{v}")
-            } else if compare_table {
-                print!("{}", backtest::table(&v))
-            } else if multi_compare_table {
-                print!("{}", backtest::multi_table(&v))
-            } else if sweep_cmd {
-                print!("{}", backtest::sweep_table(&v))
-            } else if tasks_table {
-                print!("{}", backtest::tasks_table(&v))
-            } else if holdout_table {
-                print!("{}", backtest::holdout_pairs_table(&v))
-            } else {
-                println!("{v:#}")
-            }
-            if sweep_cmd && v["ok"].as_bool() == Some(false) {
+        Ok((rendered, exit_fail)) => {
+            print!("{rendered}");
+            if exit_fail {
                 std::process::exit(1);
             }
         }

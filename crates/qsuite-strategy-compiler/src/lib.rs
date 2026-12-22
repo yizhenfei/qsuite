@@ -38,6 +38,8 @@ pub enum CompileOutcome {
         meta_name: String,
         meta_version: String,
         meta_description: String,
+        #[serde(default)]
+        param_specs: Vec<qsuite_factor_types::backtest::StrategyParamSpec>,
         diagnostics: Vec<CompilerDiagnostic>,
         compiler_output: String,
         duration_ms: u64,
@@ -336,6 +338,8 @@ struct Inspection {
     abi_version: u32,
     layout_hash: u64,
     metadata: Metadata,
+    #[serde(default)]
+    param_specs: Vec<qsuite_factor_types::backtest::StrategyParamSpec>,
 }
 
 #[derive(Deserialize)]
@@ -861,9 +865,11 @@ impl StrategyCompiler {
             );
         }
         let sdk = root.join(sdk_cache_key());
-        fs::create_dir_all(sdk.join("src"))?;
         for (file, text) in EMBEDDED_STRATEGY_SDK_FILES {
             let path = sdk.join(file);
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent)?;
+            }
             if fs::read(&path).as_deref().ok() != Some(text.as_bytes()) {
                 atomic_write_bytes(&path, text.as_bytes()).map_err(io::Error::other)?;
             }
@@ -1004,6 +1010,7 @@ unsafe_code = "deny"
             meta_name: info.metadata.name,
             meta_version: info.metadata.version,
             meta_description: info.metadata.description,
+            param_specs: info.param_specs,
             diagnostics,
             compiler_output,
             duration_ms: duration(),

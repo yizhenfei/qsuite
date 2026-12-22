@@ -6,8 +6,8 @@ use qsuite_core::{
 };
 use qsuite_store::DataStore;
 use qsuite_strategy_sdk::{
-    OrderType, Qty, SecurityFilter, Strategy, StrategyContext, StrategyContextExt, StrategyMeta,
-    StrategyResult, Symbol,
+    BarOpenContext, BaseContext, NoParams, OrderType, Qty, SecurityFilter, Strategy, StrategyMeta,
+    StrategyResult, Symbol, TradingContext,
 };
 use rust_decimal::Decimal;
 use tempfile::TempDir;
@@ -114,6 +114,8 @@ struct EtfTradeStrategy {
 }
 
 impl Strategy for EtfTradeStrategy {
+    type Params = NoParams;
+
     fn metadata(&self) -> StrategyMeta {
         StrategyMeta {
             name: "etf-first-class".into(),
@@ -122,7 +124,7 @@ impl Strategy for EtfTradeStrategy {
         }
     }
 
-    fn on_bar_open(&mut self, ctx: &mut dyn StrategyContext) -> StrategyResult<()> {
+    fn on_bar_open(&mut self, ctx: &mut BarOpenContext<'_>) -> StrategyResult<()> {
         if ctx.trade_day_index() == self.buy_day {
             let stocks = ctx.all_securities(&SecurityFilter::stocks_only());
             let etfs = ctx.all_securities(&SecurityFilter::etfs_only());

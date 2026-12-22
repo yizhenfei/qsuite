@@ -1,7 +1,8 @@
 use std::{collections::BTreeMap, ffi::c_void, ptr};
 
 use qsuite_strategy_sdk::{
-    Strategy, StrategyContext, StrategyMeta, StrategyResult, Symbol,
+    BarOpenContext, BaseContext, InitContext, NoParams, Strategy, StrategyMeta, StrategyResult,
+    Symbol,
     ffi::{FfiMetaOut, PluginDescriptor, make_plugin_descriptor},
 };
 
@@ -11,6 +12,8 @@ struct Fixture {
 }
 
 impl Strategy for Fixture {
+    type Params = NoParams;
+
     fn metadata(&self) -> StrategyMeta {
         StrategyMeta {
             name: "fixture".into(),
@@ -19,16 +22,16 @@ impl Strategy for Fixture {
         }
     }
 
-    fn init(
+    fn init_raw(
         &mut self,
-        _: &mut dyn StrategyContext,
+        _: &mut InitContext<'_>,
         params: &BTreeMap<String, String>,
     ) -> StrategyResult<()> {
         self.panic = params.get("mode").is_some_and(|mode| mode == "panic");
         Ok(())
     }
 
-    fn on_bar_open(&mut self, ctx: &mut dyn StrategyContext) -> StrategyResult<()> {
+    fn on_bar_open(&mut self, ctx: &mut BarOpenContext<'_>) -> StrategyResult<()> {
         let symbol = Symbol::from_str("510300.SH");
         let factors = ctx.factors("动量");
         assert_eq!(factors.len(), 1);

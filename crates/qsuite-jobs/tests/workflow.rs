@@ -703,6 +703,11 @@ fn jobs_share_the_database_with_factor_and_backtest_stores() {
                     10,
                     qsuite_backtest_store::BACKTEST_MIGRATIONS[9].name
                 ),
+                (
+                    "backtest",
+                    11,
+                    qsuite_backtest_store::BACKTEST_MIGRATIONS[10].name
+                ),
                 ("factor", 1, "init_factors"),
                 ("factor", 2, "factor_fingerprints"),
                 ("factor", 3, "mining_runs_and_attempts"),
@@ -776,6 +781,11 @@ fn jobs_share_the_database_with_factor_and_backtest_stores() {
                     "factor",
                     26,
                     qsuite_factor_store::FACTOR_MIGRATIONS[25].name
+                ),
+                (
+                    "factor",
+                    27,
+                    qsuite_factor_store::FACTOR_MIGRATIONS[26].name
                 ),
                 ("jobs", 1, "init_jobs"),
                 ("jobs", 2, "storage_alerts"),
@@ -3494,6 +3504,12 @@ fn v22_jobs_v18_full_upgrade_preserves_tasks_checkpoints_and_dual_track_gru() {
          ALTER TABLE factor_combine_specs RENAME TO factor_lgbm_specs;
          ALTER TABLE factors DROP COLUMN discovery_end_date;
          ALTER TABLE study_seed_runs DROP COLUMN firewall_blocked_count;
+         DROP INDEX IF EXISTS idx_study_combine_runs_study_archived;
+         DROP INDEX IF EXISTS idx_study_factor_sets_study_archived;
+         ALTER TABLE study_combine_runs DROP COLUMN tags_json;
+         ALTER TABLE study_combine_runs DROP COLUMN archived_at;
+         ALTER TABLE study_factor_sets DROP COLUMN tags_json;
+         ALTER TABLE study_factor_sets DROP COLUMN archived_at;
          DROP TABLE IF EXISTS mining_range_factors;
          DROP TABLE IF EXISTS factor_eval_tasks;
          DROP TABLE IF EXISTS mining_ranges;

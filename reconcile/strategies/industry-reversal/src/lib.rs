@@ -18,13 +18,14 @@ struct IndustryReversal {
 }
 
 impl Strategy for IndustryReversal {
+    type Params = qsuite_strategy_sdk::NoParams;
     fn metadata(&self) -> StrategyMeta {
         metadata("申万行业内20日反转", "15_285daf31")
     }
 
-    fn init(
+    fn init_raw(
         &mut self,
-        _: &mut dyn StrategyContext,
+        _: &mut qsuite_strategy_sdk::InitContext<'_>,
         params: &BTreeMap<String, String>,
     ) -> StrategyResult<()> {
         self.flags = StockFlags::load(params)?;
@@ -33,7 +34,11 @@ impl Strategy for IndustryReversal {
         Ok(())
     }
 
-    fn on_bar_open(&mut self, ctx: &mut dyn StrategyContext) -> StrategyResult<()> {
+    fn on_bar_open(
+        &mut self,
+        ctx: &mut qsuite_strategy_sdk::BarOpenContext<'_>,
+    ) -> StrategyResult<()> {
+        let ctx = ctx.as_raw_mut();
         let mut orders = OpenOrders::new(ctx, 300, 1000, 5);
         if ctx.is_week_start() {
             let Some(signal_date) = ctx.prev_trade_date(1) else {

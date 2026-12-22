@@ -2,7 +2,7 @@ use crate::*;
 mod compare;
 mod phase;
 mod sweep;
-pub use compare::{multi_table, table};
+pub use compare::table;
 pub use sweep::table as sweep_table;
 mod export;
 
@@ -345,6 +345,12 @@ pub enum Backtest {
         /// Include end-of-day style, liquidity, capacity and index exposures (automatic for sweeps)
         #[arg(long)]
         holdings_attribution: bool,
+        /// Attach repeatable experiment tags
+        #[arg(long)]
+        tag: Vec<String>,
+        /// Attach experiment note
+        #[arg(long)]
+        note: Option<String>,
         #[arg(long)]
         wait: bool,
     },
@@ -352,16 +358,56 @@ pub enum Backtest {
         #[arg(long)]
         segment: Option<i32>,
         #[arg(long)]
+        tag: Vec<String>,
+        #[arg(long)]
+        strategy: Option<String>,
+        #[arg(long)]
+        factor: Option<String>,
+        #[arg(long, value_parser = ["created", "sharpe", "calmar", "cagr", "maxdd"])]
+        sort: Option<String>,
+        #[arg(long)]
+        q: Option<String>,
+        /// Expand phase-sweep groups into individual child runs
+        #[arg(long)]
+        expand_phases: bool,
+        /// Include archived experiments
+        #[arg(long)]
+        include_archived: bool,
+        #[arg(long)]
         limit: Option<usize>,
     },
     Show {
-        run_id: i64,
+        target: String,
+    },
+    /// Show concise report for a single run_id, phase group_id (or 8+ hex prefix), or unique name
+    Report {
+        target: String,
+    },
+    /// Update experiment tags or note (accepts run_id, group_id, or unique name)
+    Tag {
+        target: String,
+        #[arg(long)]
+        add: Vec<String>,
+        #[arg(long)]
+        remove: Vec<String>,
+        #[arg(long)]
+        note: Option<String>,
+    },
+    /// Archive an experiment (or all phases of a phase-sweep group)
+    Archive {
+        target: String,
+    },
+    /// Restore an archived experiment
+    Unarchive {
+        target: String,
     },
     Compare {
-        #[arg(required = true, num_args = 2..=257)]
-        run_ids: Vec<i64>,
+        #[arg(conflicts_with = "targets")]
+        positional: Vec<String>,
+        #[arg(long, value_delimiter = ',', conflicts_with = "positional")]
+        targets: Vec<String>,
         #[arg(long)]
-        baseline: Option<i64>,
+        baseline: Option<String>,
         #[arg(long)]
         sort: Option<String>,
         /// Return the original HTTP array without deltas or warnings
@@ -512,6 +558,8 @@ impl Backtest {
                 risk_free_rate,
                 phase_sweep,
                 holdings_attribution,
+                tag,
+                note,
                 wait,
             } => {
                 let factors = resolve_factor_bindings(c, factor)?;
@@ -524,7 +572,9 @@ impl Backtest {
                     "slippage_bps": slippage_bps,
                     "slippage_ticks": slippage_ticks,
                     "holdings_attribution": holdings_attribution || phase_sweep.is_some(),
-                    "risk_free_rate": risk_free_rate
+                    "risk_free_rate": risk_free_rate,
+                    "tags": (!tag.is_empty()).then_some(tag),
+                    "note": note
                 }));
                 let body = compact(json!({
                     "strategy":strategy,
@@ -544,36 +594,143 @@ impl Backtest {
                 let run_id = result["run_id"].as_i64().ok_or("missing backtest run_id")?;
                 detail(run_id)
             }
-            Self::List { segment, limit } => {
-                c.get(&query(&runs, json!({"segment_seq":segment,"limit":limit})))
+            Self::List {
+                segment,
+                tag,
+                strategy,
+                factor,
+                sort,
+                q,
+                expand_phases,
+                include_archived,
+                limit,
+            } => {
+                let tag_param = (!tag.is_empty()).then(|| tag.join(","));
+                let path = if expand_phases {
+                    runs.clone()
+                } else {
+                    format!("{runs}/experiments")
+                };
+                c.get(&query(
+                    &path,
+                    json!({
+                        "segment_seq": segment,
+                        "tag": tag_param,
+                        "strategy": strategy,
+                        "factor": factor,
+                        "sort": sort,
+                        "q": q,
+                        "include_archived": include_archived.then_some(true),
+                        "limit": limit,
+                    }),
+                ))
             }
-            Self::Show { run_id } => detail(run_id),
+            Self::Show { target } => {
+                let normalized = target.trim().strip_prefix('#').unwrap_or(target.trim());
+                if !normalized.is_empty()
+                    && normalized.bytes().all(|b| b.is_ascii_digit())
+                    && let Ok(run_id) = normalized.parse::<i64>()
+                {
+                    detail(run_id)
+                } else {
+                    let resolved = c.get(&format!("{runs}/resolve/{}", encode(&target)))?;
+                    if resolved["kind"] == "single"
+                        && let Some(run_id) = resolved["run"]["id"].as_i64()
+                    {
+                        detail(run_id)
+                    } else {
+                        Ok(resolved)
+                    }
+                }
+            }
+            Self::Report { target } => c.get(&format!("{runs}/resolve/{}", encode(&target))),
+            Self::Tag {
+                target,
+                add,
+                remove,
+                note,
+            } => {
+                if add.is_empty() && remove.is_empty() && note.is_none() {
+                    return Err(CliError::invalid_argument(
+                        "backtest tag requires --add, --remove, or --note",
+                    )
+                    .into());
+                }
+                let body = compact(json!({
+                    "add_tags": add,
+                    "remove_tags": remove,
+                    "note": note,
+                }));
+                c.patch(&format!("{runs}/targets/{}/meta", encode(&target)), body)
+            }
+            Self::Archive { target } => c.patch(
+                &format!("{runs}/targets/{}/meta", encode(&target)),
+                json!({ "archived": true }),
+            ),
+            Self::Unarchive { target } => c.patch(
+                &format!("{runs}/targets/{}/meta", encode(&target)),
+                json!({ "archived": false }),
+            ),
             Self::Compare {
-                run_ids,
+                positional,
+                targets,
                 baseline,
                 sort,
                 legacy_array,
             } => {
-                if run_ids.len() == 2 && baseline.is_none() && sort.is_none() {
-                    let (run_a, run_b) = (run_ids[0], run_ids[1]);
+                let all_targets = if !targets.is_empty() {
+                    targets
+                } else {
+                    positional
+                };
+                if all_targets.len() < 2 {
+                    return Err(CliError::invalid_argument(
+                        "backtest compare requires at least 2 targets",
+                    )
+                    .into());
+                }
+                let parsed_ids: Option<Vec<i64>> = all_targets
+                    .iter()
+                    .map(|t| {
+                        t.trim()
+                            .strip_prefix('#')
+                            .unwrap_or(t.trim())
+                            .parse::<i64>()
+                            .ok()
+                    })
+                    .collect();
+                let parsed_base = baseline.as_deref().map(|b| {
+                    b.trim()
+                        .strip_prefix('#')
+                        .unwrap_or(b.trim())
+                        .parse::<i64>()
+                        .ok()
+                });
+                let all_numeric =
+                    parsed_ids.is_some() && parsed_base.is_none_or(|opt| opt.is_some());
+
+                if all_numeric && all_targets.len() == 2 && baseline.is_none() && sort.is_none() {
+                    let ids = parsed_ids.unwrap();
+                    let (run_a, run_b) = (ids[0], ids[1]);
                     let response = c.get(&format!("{runs}/compare?ids={run_a},{run_b}"))?;
                     if legacy_array {
                         Ok(response)
                     } else {
                         compare::comparison(response, run_a, run_b)
                     }
+                } else if all_numeric && legacy_array {
+                    Err("--legacy-array is only supported for two-run numeric compare without --baseline or --sort".into())
+                } else if legacy_array {
+                    Err("--legacy-array is only supported for two numeric run IDs".into())
                 } else {
-                    if legacy_array {
-                        return Err("--legacy-array is only supported for two-run compare without --baseline or --sort".into());
-                    }
-                    let baseline_id = baseline.unwrap_or(run_ids[0]);
-                    let joined = run_ids
-                        .iter()
-                        .map(i64::to_string)
-                        .collect::<Vec<_>>()
-                        .join(",");
-                    let summaries = c.get(&format!("{runs}/summaries?ids={joined}"))?;
-                    compare::multi_comparison(summaries, &run_ids, baseline_id, sort.as_deref())
+                    c.get(&query(
+                        &format!("{runs}/compare-targets"),
+                        json!({
+                            "targets": all_targets.join(","),
+                            "baseline": baseline,
+                            "sort": sort,
+                        }),
+                    ))
                 }
             }
             Self::Sweep {
@@ -736,6 +893,233 @@ impl Backtest {
             )),
         }
     }
+}
+
+#[allow(clippy::float_arithmetic)]
+fn fmt_pct_summary(m: &Value, signed: bool) -> String {
+    let Some(mean) = m["mean"].as_f64() else {
+        return "—".into();
+    };
+    let count = m["count"].as_u64().unwrap_or(1);
+    let pct = mean * 100.0;
+    if count > 1
+        && let Some(std) = m["stddev"].as_f64()
+    {
+        if signed {
+            format!("{pct:+.1}±{:.1}%", std * 100.0)
+        } else {
+            format!("{pct:.1}±{:.1}%", std * 100.0)
+        }
+    } else if signed {
+        format!("{pct:+.1}%")
+    } else {
+        format!("{pct:.1}%")
+    }
+}
+
+fn fmt_num_summary(m: &Value, decimals: usize) -> String {
+    let Some(mean) = m["mean"].as_f64() else {
+        return "—".into();
+    };
+    let count = m["count"].as_u64().unwrap_or(1);
+    if count > 1
+        && let Some(std) = m["stddev"].as_f64()
+    {
+        format!("{mean:.decimals$}±{std:.decimals$}")
+    } else {
+        format!("{mean:.decimals$}")
+    }
+}
+
+fn fmt_row_id(row: &Value) -> String {
+    if row["kind"] == "phase_group" {
+        let gid = row["id"].as_str().unwrap_or("—");
+        format!("g:{}", &gid[..gid.len().min(8)])
+    } else {
+        format!("#{}", row["id"].as_str().unwrap_or("—"))
+    }
+}
+
+fn fmt_tags(v: &Value) -> String {
+    let Some(arr) = v.as_array() else {
+        return "—".into();
+    };
+    let tags: Vec<&str> = arr.iter().filter_map(Value::as_str).collect();
+    if tags.is_empty() {
+        "—".into()
+    } else {
+        tags.join(",")
+    }
+}
+
+pub fn experiments_table(v: &Value) -> String {
+    use std::fmt::Write;
+    let Some(items) = v["items"].as_array() else {
+        return format!("{v:#}\n");
+    };
+    if items.is_empty() {
+        return "No experiments found.\n".into();
+    }
+    let mut out = format!(
+        "{:<11} {:<24} {:<14} {:<7} {:<13} {:<12} {:<11} {:<8} {}\n",
+        "ID", "NAME", "TAGS", "PHASES", "CAGR", "SHARPE", "MAXDD", "CALMAR", "CAP(万)"
+    );
+    for row in items {
+        let id = fmt_row_id(row);
+        let mut name: String = row["name"]
+            .as_str()
+            .unwrap_or("—")
+            .chars()
+            .take(24)
+            .collect();
+        if row["archived_at"].is_string() && !name.starts_with("[A]") {
+            name = format!("[A]{}", name.chars().take(21).collect::<String>());
+        }
+        let tags: String = fmt_tags(&row["tags"]).chars().take(14).collect();
+        let done = row["phases_completed"].as_u64().unwrap_or(1);
+        let exp = row["phases_expected"].as_u64().unwrap_or(1);
+        let phases = if row["kind"] == "phase_group" {
+            format!("{done}/{exp}")
+        } else {
+            "1".into()
+        };
+        let cap = row["capacity_wan"]
+            .as_f64()
+            .map_or_else(|| "—".into(), |c| format!("{c:.0}"));
+        let _ = writeln!(
+            out,
+            "{id:<11} {name:<24} {tags:<14} {phases:<7} {:<13} {:<12} {:<11} {:<8} {cap}",
+            fmt_pct_summary(&row["cagr"], true),
+            fmt_num_summary(&row["sharpe"], 2),
+            fmt_pct_summary(&row["max_drawdown"], false),
+            fmt_num_summary(&row["calmar"], 2),
+        );
+    }
+    out
+}
+
+pub fn report_table(v: &Value) -> String {
+    use std::fmt::Write;
+    let summary = &v["summary"];
+    if !summary.is_object() {
+        return format!("{v:#}\n");
+    }
+    let mut out = format!(
+        "{}  {}  ({})\n",
+        fmt_row_id(summary),
+        summary["name"].as_str().unwrap_or("—"),
+        summary["kind"].as_str().unwrap_or("—"),
+    );
+    let _ = writeln!(
+        out,
+        "strategy: {}  range: {}..{}  tags: {}  archived: {}",
+        summary["strategy_name"].as_str().unwrap_or("—"),
+        summary["start_date"].as_str().unwrap_or("—"),
+        summary["end_date"].as_str().unwrap_or("—"),
+        fmt_tags(&summary["tags"]),
+        if summary["archived_at"].is_string() {
+            "yes"
+        } else {
+            "no"
+        }
+    );
+    if let Some(note) = summary["note"].as_str() {
+        let _ = writeln!(out, "note: {note}");
+    }
+    let _ = writeln!(
+        out,
+        "CAGR: {}  SHARPE: {}  MAXDD: {}  CALMAR: {}  CAP(万): {}",
+        fmt_pct_summary(&summary["cagr"], true),
+        fmt_num_summary(&summary["sharpe"], 2),
+        fmt_pct_summary(&summary["max_drawdown"], false),
+        fmt_num_summary(&summary["calmar"], 2),
+        summary["capacity_wan"]
+            .as_f64()
+            .map_or_else(|| "—".into(), |c| format!("{c:.0}")),
+    );
+    if v["kind"] == "group"
+        && let Some(phases) = v["phases"].as_array()
+    {
+        let _ = writeln!(
+            out,
+            "\n{:<6} {:<8} {:<24} {:<12} {:<10} {:<10} {:<10}",
+            "PHASE", "RUN", "NAME", "DATES", "CAGR", "SHARPE", "MAXDD"
+        );
+        for p in phases {
+            let offset = p["phase_offset"].as_u64().unwrap_or(0);
+            let run_id = p["id"].as_i64().unwrap_or(0);
+            let pname: String = p["name"].as_str().unwrap_or("—").chars().take(24).collect();
+            let dates = format!(
+                "{}..{}",
+                p["start_date"].as_str().unwrap_or("—"),
+                p["end_date"].as_str().unwrap_or("—")
+            );
+            let m = &p["metrics"];
+            let cagr = fmt_pct_summary(&json!({"mean": m["annualized_return"]}), true);
+            let sharpe = m["sharpe_ratio"]
+                .as_f64()
+                .map_or_else(|| "—".into(), |x| format!("{x:.2}"));
+            let mdd = fmt_pct_summary(&json!({"mean": m["max_drawdown"]}), false);
+            let _ = writeln!(
+                out,
+                "p{offset:02}    #{run_id:<7} {pname:<24} {dates:<12} {cagr:<10} {sharpe:<10} {mdd:<10}"
+            );
+        }
+    }
+    out
+}
+
+pub fn compare_targets_table(v: &Value) -> String {
+    use std::fmt::Write;
+    let base_name = v["baseline_name"]
+        .as_str()
+        .or_else(|| v["baseline_id"].as_str())
+        .unwrap_or("—");
+    let mut out = format!(
+        "baseline: {base_name}\n{:<11} {:<22} {:<7} {:<13} {:<9} {:<12} {:<9} {:<11}\n",
+        "ID", "NAME", "PHASES", "CAGR", "d_CAGR", "SHARPE", "d_SHARPE", "MAXDD"
+    );
+    for row in v["rows"].as_array().into_iter().flatten() {
+        let marker = if row["is_baseline"].as_bool() == Some(true) {
+            "*"
+        } else {
+            ""
+        };
+        let id = format!("{}{marker}", fmt_row_id(row));
+        let name: String = row["name"]
+            .as_str()
+            .unwrap_or("—")
+            .chars()
+            .take(22)
+            .collect();
+        let done = row["phases_completed"].as_u64().unwrap_or(1);
+        let exp = row["phases_expected"].as_u64().unwrap_or(1);
+        let phases = if row["kind"] == "phase_group" {
+            format!("{done}/{exp}")
+        } else {
+            "1".into()
+        };
+        let d_cagr = fmt_pct_summary(&json!({"mean": row["delta"]["cagr"]}), true);
+        let d_sharpe = row["delta"]["sharpe"]
+            .as_f64()
+            .map_or_else(|| "—".into(), |d| format!("{d:+.2}"));
+        let _ = writeln!(
+            out,
+            "{id:<11} {name:<22} {phases:<7} {:<13} {d_cagr:<9} {:<12} {d_sharpe:<9} {:<11}",
+            fmt_pct_summary(&row["cagr"], true),
+            fmt_num_summary(&row["sharpe"], 2),
+            fmt_pct_summary(&row["max_drawdown"], false),
+        );
+    }
+    for w in v["warnings"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+    {
+        let _ = writeln!(out, "warning: {w}");
+    }
+    out
 }
 
 #[cfg(test)]

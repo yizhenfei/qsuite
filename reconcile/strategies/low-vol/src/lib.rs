@@ -39,11 +39,16 @@ fn variance(ctx: &dyn StrategyContext, symbol: Symbol) -> Option<f64> {
 }
 
 impl Strategy for LowVolatility {
+    type Params = qsuite_strategy_sdk::NoParams;
     fn metadata(&self) -> StrategyMeta {
         metadata("下半年盈利的ETF策略-Clone", "17_5f4c998a")
     }
 
-    fn on_bar_open(&mut self, ctx: &mut dyn StrategyContext) -> StrategyResult<()> {
+    fn on_bar_open(
+        &mut self,
+        ctx: &mut qsuite_strategy_sdk::BarOpenContext<'_>,
+    ) -> StrategyResult<()> {
+        let ctx = ctx.as_raw_mut();
         if ctx.trade_day_index() != 0 && !ctx.is_week_start() {
             return Ok(());
         }
@@ -63,7 +68,11 @@ impl Strategy for LowVolatility {
             if pos.symbol == target {
                 continue;
             }
-            ctx.order_target_qty(pos.symbol, qsuite_strategy_sdk::Qty::ZERO, OrderType::Market)?;
+            ctx.order_target_qty(
+                pos.symbol,
+                qsuite_strategy_sdk::Qty::ZERO,
+                OrderType::Market,
+            )?;
             if let Some(bar) = open_bar(ctx, pos.symbol)
                 && (!bar.has_price_limit || bar.open.raw() > bar.limit_down.raw())
                 && pos.total_qty == pos.sellable_qty
@@ -77,12 +86,16 @@ impl Strategy for LowVolatility {
         }
 
         if let Some(bar) = open_bar(ctx, target) {
-            let current = ctx
-                .position(target)
-                .map_or(0, |pos| value(jq_strategy_common::whole(pos.sellable_qty), bar.open));
+            let current = ctx.position(target).map_or(0, |pos| {
+                value(jq_strategy_common::whole(pos.sellable_qty), bar.open)
+            });
             if current * 100 > equity * 105 || current * 100 < equity * 95 {
                 let qty = approximate_target(ctx, bar, equity, available, 2, 0);
-                ctx.order_target_qty(target, qsuite_strategy_sdk::Qty::shares(qty), OrderType::Market)?;
+                ctx.order_target_qty(
+                    target,
+                    qsuite_strategy_sdk::Qty::shares(qty),
+                    OrderType::Market,
+                )?;
             }
         }
         Ok(())
