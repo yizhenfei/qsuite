@@ -131,7 +131,7 @@ impl KernelBackend for Framed<'_> {
                 r.rank_ic.mean = Some(0.2);
                 r.rank_ic.annualized_ir = Some(3.);
                 r.rank_ic.t_stat = Some(3.);
-                r.quantiles.as_mut().unwrap().monotonicity_corr = Some(0.9);
+                r.quantiles.as_mut().unwrap().monotonicity = Some(0.9);
                 r.yearly_breakdown[0].metrics.excess_pnl = 10.;
             }
         }
@@ -464,6 +464,7 @@ fn gru_gate_two_recomputes_missing_expression_and_lgbm_fingerprints() {
                     source_kind: FactorSetSourceKind::Manual,
                     source_model_id: None,
                     spec: Default::default(),
+                    include_composites: false,
                     factor_ids: Some(ids.clone()),
                 },
             )

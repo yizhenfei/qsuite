@@ -254,17 +254,41 @@ async fn protect(
     Ok(next.run(request).await)
 }
 
-struct ApiError(StatusCode, &'static str, String);
+struct ApiError {
+    status: StatusCode,
+    code: &'static str,
+    message: String,
+    field: Option<String>,
+    suggestion: Option<String>,
+}
 
 impl ApiError {
+    fn new(status: StatusCode, code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            status,
+            code,
+            message: message.into(),
+            field: None,
+            suggestion: None,
+        }
+    }
+
     fn internal(error: impl std::fmt::Display, context: &str) -> Self {
         tracing::error!(%error, "{context}");
-        Self(
+        Self::new(
             StatusCode::INTERNAL_SERVER_ERROR,
             "internal_error",
-            "internal service error".into(),
+            "internal service error",
         )
     }
+}
+
+#[expect(
+    non_snake_case,
+    reason = "preserve ApiError(...) constructor call sites"
+)]
+fn ApiError(status: StatusCode, code: &'static str, message: String) -> ApiError {
+    ApiError::new(status, code, message)
 }
 
 impl From<JobsError> for ApiError {
@@ -294,11 +318,13 @@ impl From<JobsError> for ApiError {
         if status == StatusCode::INTERNAL_SERVER_ERROR {
             return Self::internal(error, "API request failed");
         }
-        Self(
+        ApiError {
             status,
             code,
-            qsuite_jobs::sanitize_public_text(&error.to_string()),
-        )
+            message: qsuite_jobs::sanitize_public_text(&error.to_string()),
+            field: None,
+            suggestion: None,
+        }
     }
 }
 
@@ -318,21 +344,26 @@ impl From<FactorStoreError> for ApiError {
             | FactorStoreError::DuplicateExprHash { .. } => (StatusCode::CONFLICT, "conflict"),
             _ => return Self::internal(error, "factor store request failed"),
         };
-        Self(
+        ApiError {
             status,
             code,
-            qsuite_jobs::sanitize_public_text(&error.to_string()),
-        )
+            message: qsuite_jobs::sanitize_public_text(&error.to_string()),
+            field: None,
+            suggestion: None,
+        }
     }
 }
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        (
-            self.0,
-            Json(json!({"error": {"code": self.1, "message": self.2}})),
-        )
-            .into_response()
+        let mut err = json!({"code": self.code, "message": self.message});
+        if let Some(field) = self.field {
+            err["field"] = json!(field);
+        }
+        if let Some(suggestion) = self.suggestion {
+            err["suggestion"] = json!(suggestion);
+        }
+        (self.status, Json(json!({"error": err}))).into_response()
     }
 }
 
@@ -367,19 +398,148 @@ impl<S: Send + Sync, T: DeserializeOwned + Default> FromRequest<S> for DefaultJs
     }
 }
 
+fn damerau_levenshtein(a: &str, b: &str) -> usize {
+    let a: Vec<char> = a.chars().collect();
+    let b: Vec<char> = b.chars().collect();
+    let (m, n) = (a.len(), b.len());
+    if m == 0 {
+        return n;
+    }
+    if n == 0 {
+        return m;
+    }
+    let mut dp = vec![vec![0usize; n + 1]; m + 1];
+    for (i, row) in dp.iter_mut().enumerate() {
+        row[0] = i;
+    }
+    for (j, cell) in dp[0].iter_mut().enumerate() {
+        *cell = j;
+    }
+    for i in 1..=m {
+        for j in 1..=n {
+            let cost = usize::from(a[i - 1] != b[j - 1]);
+            let mut val = (dp[i - 1][j] + 1)
+                .min(dp[i][j - 1] + 1)
+                .min(dp[i - 1][j - 1] + cost);
+            if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
+                val = val.min(dp[i - 2][j - 2] + 1);
+            }
+            dp[i][j] = val;
+        }
+    }
+    dp[m][n]
+}
+
+fn suggest_field(bad: &str, candidates: &[&str]) -> Option<String> {
+    let max_dist = 2.max(bad.len() / 3);
+    candidates
+        .iter()
+        .copied()
+        .map(|cand| (damerau_levenshtein(bad, cand), cand))
+        .filter(|(dist, _)| *dist > 0 && *dist <= max_dist)
+        .min_by_key(|(dist, cand)| (*dist, cand.len()))
+        .map(|(_, cand)| cand.to_owned())
+}
+
+fn parse_unknown_field_error(raw: &str) -> Option<(String, Vec<&str>)> {
+    let rest = raw.strip_prefix("unknown field `")?;
+    let (bad, tail) = rest.split_once('`')?;
+    let mut candidates = Vec::new();
+    let expected = tail
+        .strip_prefix(", expected one of ")
+        .or_else(|| tail.strip_prefix(", expected "));
+    if let Some(list) = expected {
+        let mut cursor = list;
+        while let Some((_, after_open)) = cursor.split_once('`') {
+            let Some((cand, after_close)) = after_open.split_once('`') else {
+                break;
+            };
+            candidates.push(cand);
+            cursor = after_close;
+        }
+    }
+    Some((bad.to_owned(), candidates))
+}
+
+fn clean_serde_reason(raw: &str) -> String {
+    match raw.rsplit_once(" at line ") {
+        Some((prefix, _)) => prefix.trim().to_owned(),
+        None => raw.trim().to_owned(),
+    }
+}
+
+fn decode_api_json_error(err: serde_path_to_error::Error<serde_json::Error>) -> ApiError {
+    let path_str = err.path().to_string();
+    let inner = err.into_inner();
+    if inner.is_syntax() || inner.is_eof() {
+        return ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_json",
+            format!("invalid JSON syntax: {inner}"),
+        );
+    }
+    let clean = clean_serde_reason(&inner.to_string());
+    if let Some((bad, candidates)) = parse_unknown_field_error(&clean) {
+        let field = if path_str.is_empty() || path_str == "." {
+            bad.clone()
+        } else if path_str == bad || path_str.ends_with(&format!(".{bad}")) {
+            path_str
+        } else {
+            format!("{path_str}.{bad}")
+        };
+        let suggestion = suggest_field(&bad, &candidates);
+        let message = if let Some(ref s) = suggestion {
+            format!("invalid field \"{field}\": unknown field (did you mean \"{s}\"?)")
+        } else {
+            format!("invalid field \"{field}\": unknown field")
+        };
+        return ApiError {
+            status: StatusCode::UNPROCESSABLE_ENTITY,
+            code: "invalid_json",
+            message,
+            field: Some(field),
+            suggestion,
+        };
+    }
+    if let Some(missing) = clean
+        .strip_prefix("missing field `")
+        .and_then(|r| r.split_once('`').map(|(f, _)| f.to_owned()))
+    {
+        let field = if path_str.is_empty() || path_str == "." {
+            missing
+        } else {
+            format!("{path_str}.{missing}")
+        };
+        return ApiError {
+            status: StatusCode::UNPROCESSABLE_ENTITY,
+            code: "invalid_json",
+            message: format!("missing required field \"{field}\""),
+            field: Some(field),
+            suggestion: None,
+        };
+    }
+    if !path_str.is_empty() && path_str != "." {
+        return ApiError {
+            status: StatusCode::UNPROCESSABLE_ENTITY,
+            code: "invalid_json",
+            message: format!("invalid field \"{path_str}\": {clean}"),
+            field: Some(path_str),
+            suggestion: None,
+        };
+    }
+    ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, "invalid_json", clean)
+}
+
 impl<S: Send + Sync, T: DeserializeOwned> FromRequest<S> for ApiJson<T> {
     type Rejection = ApiError;
     async fn from_request(request: Request, state: &S) -> Result<Self, ApiError> {
-        Json::<T>::from_request(request, state)
+        let bytes = axum::body::Bytes::from_request(request, state)
             .await
-            .map(|Json(body)| Self(body))
-            .map_err(|error| {
-                ApiError(
-                    error.status(),
-                    "invalid_json",
-                    "invalid JSON request body".into(),
-                )
-            })
+            .map_err(|error| ApiError::new(error.status(), "invalid_json", error.body_text()))?;
+        let mut de = serde_json::Deserializer::from_slice(&bytes);
+        serde_path_to_error::deserialize::<_, T>(&mut de)
+            .map(Self)
+            .map_err(decode_api_json_error)
     }
 }
 
@@ -468,11 +628,90 @@ fn control_response<T: Serialize>(
 ) -> Result<Response, ApiError> {
     match result {
         Ok(value) => Ok(Json(value).into_response()),
-        Err(ApiError(StatusCode::CONFLICT, code, message)) => Ok((
+        Err(ApiError {
+            status: StatusCode::CONFLICT,
+            code,
+            message,
+            ..
+        }) => Ok((
             StatusCode::CONFLICT,
             Json(json!({"error":{"code":code,"message":message},"current":latest()})),
         )
             .into_response()),
         Err(error) => Err(error),
+    }
+}
+
+#[cfg(test)]
+mod cli_contract_tests {
+    use super::*;
+    use axum::{body::Body, http::Request};
+    use qsuite_factor_store::CreateStudyCombineRunInput;
+
+    #[tokio::test]
+    async fn api_json_supports_partial_deep_merge_and_exact_422_suggestion() {
+        let app = Router::new().route(
+            "/combine",
+            post(
+                |ApiJson(input): ApiJson<CreateStudyCombineRunInput>| async move {
+                    Json(serde_json::to_value(input).unwrap())
+                },
+            ),
+        );
+
+        // Partial deep-merge inherits defaults cleanly.
+        let req = Request::builder()
+            .method("POST")
+            .uri("/combine")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                r#"{"factor_set_id":5,"combine_config":{"window_mode":"expanding","lgbm":{"max_depth":3,"lambda_l2":100}}}"#,
+            ))
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["combine_config"]["window_mode"], "expanding");
+        assert_eq!(body["combine_config"]["lgbm"]["max_depth"], 3);
+        assert_eq!(body["combine_config"]["lgbm"]["lambda_l2"], 100.0);
+        assert!(body["combine_config"]["lgbm"]["num_threads"].is_number());
+
+        // Typo produces 422 with exact path and Damerau-Levenshtein suggestion.
+        let req_bad = Request::builder()
+            .method("POST")
+            .uri("/combine")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                r#"{"factor_set_id":5,"combine_config":{"lgbm":{"max_depht":3}}}"#,
+            ))
+            .unwrap();
+        let resp_bad = app.clone().oneshot(req_bad).await.unwrap();
+        assert_eq!(resp_bad.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let bytes = axum::body::to_bytes(resp_bad.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let err: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(err["error"]["field"], "combine_config.lgbm.max_depht");
+        assert_eq!(err["error"]["suggestion"], "max_depth");
+        assert!(
+            err["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("did you mean \"max_depth\"?"),
+            "{err}"
+        );
+
+        // Malformed JSON syntax returns 400.
+        let req_syntax = Request::builder()
+            .method("POST")
+            .uri("/combine")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from("{broken"))
+            .unwrap();
+        let resp_syntax = app.oneshot(req_syntax).await.unwrap();
+        assert_eq!(resp_syntax.status(), StatusCode::BAD_REQUEST);
     }
 }

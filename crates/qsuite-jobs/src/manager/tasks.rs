@@ -2094,6 +2094,7 @@ mod tests {
                 parents: &[],
                 source: FactorSource::Manual,
                 source_model: None,
+                is_composite: false,
             })
             .unwrap();
         let f2 = factors
@@ -2104,6 +2105,7 @@ mod tests {
                 parents: &[],
                 source: FactorSource::Manual,
                 source_model: None,
+                is_composite: false,
             })
             .unwrap();
         assert!(f2.id > f1.id);

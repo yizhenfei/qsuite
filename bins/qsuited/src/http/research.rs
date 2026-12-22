@@ -205,6 +205,8 @@ pub(super) struct Create {
     #[serde(default)]
     parents: Vec<String>,
     source: Option<FactorSource>,
+    #[serde(default)]
+    is_composite: bool,
 }
 
 pub(super) async fn create(
@@ -221,6 +223,7 @@ pub(super) async fn create(
                 parents: &body.parents,
                 source: body.source.unwrap_or(FactorSource::Manual),
                 source_model: None,
+                is_composite: body.is_composite || !body.parents.is_empty(),
             };
             if let Some(study_target) = body
                 .study

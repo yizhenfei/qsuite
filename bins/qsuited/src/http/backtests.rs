@@ -25,6 +25,10 @@ pub(super) fn routes() -> Router<JobManager> {
             post(cancel),
         )
         .route("/studies/{target}/backtest-tasks/{task_id}/logs", get(logs))
+        .route(
+            "/studies/{target}/backtest-groups/{group_id}",
+            get(backtest_group),
+        )
         .route("/studies/{target}/backtests", get(runs))
         .route(
             "/studies/{target}/backtests/{run_id}/summary",
@@ -314,6 +318,115 @@ async fn run_logs(
             .read_backtest_run_logs(target, run_id, query.offset, query.limit)
             .await?,
     ))
+}
+
+#[expect(
+    clippy::float_arithmetic,
+    reason = "Population statistics of dimensionless return and risk metrics"
+)]
+fn phase_stat(rows: &[Value], key: &str) -> Value {
+    let mut values = rows
+        .iter()
+        .enumerate()
+        .filter_map(|(offset, row)| row["metrics"][key].as_f64().map(|v| (offset, v)));
+    let Some(first) = values.next() else {
+        return json!({
+            "count": 0, "mean": null, "stddev": null, "min": null, "max": null,
+            "min_offset": null, "max_offset": null, "spread": null
+        });
+    };
+    let (mut low, mut high) = (first, first);
+    let (mut n, mut mean, mut m2) = (1usize, first.1, 0.0);
+    for pair in values {
+        if pair.1 < low.1 {
+            low = pair;
+        }
+        if pair.1 > high.1 {
+            high = pair;
+        }
+        n += 1;
+        let delta = pair.1 - mean;
+        mean += delta / n as f64;
+        m2 += delta * (pair.1 - mean);
+    }
+    json!({
+        "count": n,
+        "mean": mean,
+        "stddev": (m2 / n as f64).sqrt(),
+        "min": low.1,
+        "max": high.1,
+        "min_offset": low.0,
+        "max_offset": high.0,
+        "spread": high.1 - low.1,
+    })
+}
+
+async fn backtest_group(
+    State(manager): State<JobManager>,
+    Extension(principal): Extension<AuthPrincipal>,
+    ApiPath((target, group_id)): ApiPath<(String, String)>,
+) -> Result<Json<Value>, ApiError> {
+    in_study(manager, target, move |store, study| {
+        let entries =
+            store.list_phase_group_in_study(study.id, study.current_segment_seq, &group_id)?;
+        let mut task_ids = Vec::with_capacity(entries.len());
+        let mut run_ids = Vec::new();
+        let mut phases = Vec::with_capacity(entries.len());
+        let mut all_completed = true;
+        for (idx, (mut task, summary_opt)) in entries.into_iter().enumerate() {
+            sanitize_error_opt(&principal, &mut task.error_message);
+            task_ids.push(task.id);
+            let offset = task.request.phase.as_ref().map_or(idx as u8, |p| p.offset);
+            if let Some(summary) = summary_opt {
+                run_ids.push(summary.id);
+                phases.push(json!({
+                    "offset": offset,
+                    "task_id": task.id,
+                    "run_id": summary.id,
+                    "status": task.status,
+                    "start_date": summary.start_date,
+                    "end_date": summary.end_date,
+                    "trading_days": summary.metrics.trading_days,
+                    "metrics": summary.metrics,
+                    "holdings_attribution": summary.holdings_attribution,
+                }));
+            } else {
+                all_completed = false;
+                phases.push(json!({
+                    "offset": offset,
+                    "task_id": task.id,
+                    "run_id": task.run_id,
+                    "status": task.status,
+                    "error_message": task.error_message,
+                }));
+            }
+        }
+        let phase_sweep_summary = if all_completed && !phases.is_empty() {
+            let mut stats = json!({});
+            for key in ["cagr", "sharpe", "max_drawdown", "calmar", "turnover"] {
+                stats[key] = phase_stat(&phases, key);
+            }
+            json!({
+                "phases": phases,
+                "statistics": stats,
+                "best_phase": stats["cagr"]["max_offset"],
+                "worst_phase": stats["cagr"]["min_offset"],
+                "cagr_spread": stats["cagr"]["spread"],
+                "sharpe_spread": stats["sharpe"]["spread"],
+            })
+        } else {
+            Value::Null
+        };
+        Ok(json!({
+            "group_id": group_id,
+            "task_ids": task_ids,
+            "run_ids": run_ids,
+            "completed": all_completed,
+            "phase_sweep_summary": phase_sweep_summary,
+            "phases": phases,
+        }))
+    })
+    .await
 }
 
 async fn run_summary(

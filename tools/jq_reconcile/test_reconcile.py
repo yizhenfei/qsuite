@@ -466,10 +466,10 @@ class BacktestCompareTest(unittest.TestCase):
 
             metrics = {
                 "total_return": 0.01,
-                "annualized_return": 0.12,
+                "cagr": 0.12,
                 "benchmark_total_return": 0.005,
                 "max_drawdown": 0.02,
-                "sharpe_ratio": 1.5,
+                "sharpe": 1.5,
                 "total_commission": "5.0000",
             }
             equity_csv = (

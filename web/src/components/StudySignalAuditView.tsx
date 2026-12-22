@@ -45,7 +45,7 @@ function referenceEval(
   role: StudySignalRole,
   holdoutSeq: number,
 ): { segmentName: string; eval?: FactorEvalSummary } {
-  const segEvals = item.segment_evals ?? [];
+  const segEvals = item.segment_history ?? [];
   const preferredSeq = role === 'models'
     ? phaseSeq(study, 'factor_combine')
     : (phaseSeq(study, 'factor_screening') ?? 1);

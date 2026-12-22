@@ -299,12 +299,17 @@ impl BacktestEngine {
             &settlement_events,
         );
         metrics.notices = ctx.market.safe_haven_notices().to_vec();
+        let holdings_attribution = attribution.map(|a| a.finish());
+        if let Some(ref attr) = holdings_attribution {
+            use rust_decimal::prelude::ToPrimitive;
+            metrics.capacity_wan = attr.capacity_wan.and_then(|d| d.to_f64());
+        }
         Ok(BacktestResult {
             strategy_meta,
             params: params.clone(),
             data_latest_date: ctx.market.data_latest_date(),
             metrics,
-            holdings_attribution: attribution.map(|a| a.finish()),
+            holdings_attribution,
             equity_curve,
             orders: ctx.broker.orders,
             fills: ctx.broker.fills,

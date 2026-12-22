@@ -123,6 +123,7 @@ fn create(
         parents,
         source: FactorSource::Manual,
         source_model: None,
+        is_composite: false,
     })
 }
 fn status(
@@ -721,6 +722,7 @@ fn creation_validates_identity_and_lineage() {
             parents: &[],
             source: FactorSource::Llm,
             source_model: None,
+            is_composite: false,
         })
         .unwrap_err();
     assert_eq!(dup.exit_code(), 2);
@@ -1016,6 +1018,7 @@ fn lists_factors_by_timestamp_and_filters_by_source_and_since() {
                 parents: &[],
                 source,
                 source_model: None,
+                is_composite: false,
             })
             .unwrap();
         Connection::open(store.path())
@@ -1117,6 +1120,7 @@ fn llm_source_model_is_stored_and_searchable() {
                 parents: &[],
                 source: FactorSource::Llm,
                 source_model: Some(model),
+                is_composite: false,
             })
             .unwrap();
         let expected = (name == "signal_a").then_some("glm-5.4");
@@ -1181,6 +1185,7 @@ fn factor_page_filters_and_sorts_with_global_counts() {
             parents: &[],
             source: FactorSource::Llm,
             source_model: None,
+            is_composite: false,
         })
         .unwrap();
     let other = create(store, "alphaxbeta", "high", &[]).unwrap();
@@ -1288,7 +1293,7 @@ fn full_factor_detail_reads_expression_eval_details() {
             ir: Some(1.0),
         }),
         top_bottom_spread_ann: 0.2,
-        monotonicity_corr: Some(0.5),
+        monotonicity: Some(0.5),
     });
     let (_, eval_id) = store.save_factor_eval("alpha", &eval).unwrap();
     let full = store.get_factor_full_detail("alpha").unwrap();
@@ -1838,6 +1843,7 @@ fn mining_factor_in_range(
                 parents: &[],
                 source: FactorSource::Llm,
                 source_model: None,
+                is_composite: false,
             },
             Some(range_id),
             false,
@@ -2061,6 +2067,7 @@ fn frequent_rejected_factors_ranks_llm_rejections_by_hash_duplicates() {
                     parents: &[],
                     source,
                     source_model: None,
+                    is_composite: false,
                 },
                 Some(range.id),
                 false,
@@ -2834,6 +2841,7 @@ fn expr_input(expr_toml: &str) -> CreateFactorInput<'_> {
         parents: &[],
         source: FactorSource::Llm,
         source_model: None,
+        is_composite: false,
     }
 }
 fn review(target: &str, new_status: FactorStatus) -> UpdateStatusInput<'_> {
@@ -2895,9 +2903,9 @@ fn segment_visibility_and_production_locks() {
     let detail = s.get_factor_full_detail_in_study(Some(id), "a").unwrap();
     assert_eq!(detail.evals.len(), 1);
     assert_eq!(detail.evals[0].summary.id, first_id);
-    assert_eq!(detail.segment_evals.len(), 1);
+    assert_eq!(detail.segment_history.len(), 1);
     let before = page(None).unwrap();
-    assert_eq!(before.items[0].segment_evals.len(), 1);
+    assert_eq!(before.items[0].segment_history.len(), 1);
     assert_eq!(before.items[0].eval.as_ref().unwrap().id, first_id);
     assert_eq!(before.universes, ["first"]);
     let mut combo = qsuite_factor_types::combine::CombineReport {
@@ -2956,7 +2964,7 @@ fn segment_visibility_and_production_locks() {
     let model = register(id).unwrap().0;
     assert_eq!(model.id, register(other.id).unwrap().0.id);
     assert_eq!(
-        s.get_factor_detail("model").unwrap().segment_evals[0].segment_seq,
+        s.get_factor_detail("model").unwrap().segment_history[0].segment_seq,
         2
     );
     let (_, second_id) = s
@@ -2968,10 +2976,10 @@ fn segment_visibility_and_production_locks() {
         page(Some(1)).unwrap().items[0].eval.as_ref().unwrap().id,
         first_id
     );
-    assert_eq!(after.items[0].segment_evals.len(), 2);
+    assert_eq!(after.items[0].segment_history.len(), 2);
     let full = s.get_factor_full_detail("a").unwrap();
-    assert_eq!(full.segment_evals[0].segment_name, "train");
-    assert_eq!(full.segment_evals[1].segment_name, "combine");
+    assert_eq!(full.segment_history[0].segment_name, "train");
+    assert_eq!(full.segment_history[1].segment_name, "combine");
     assert_eq!(full.evals[0].summary.id, second_id);
 }
 
@@ -3659,6 +3667,7 @@ fn factor_set_bounds_visibility_and_combine_membership() {
         source_kind: FactorSetSourceKind::Manual,
         source_model_id: None,
         spec: Default::default(),
+        include_composites: false,
         factor_ids: Some(ids),
     };
     for name in ["  ", "a\nb", &"长".repeat(81)] {
@@ -4254,6 +4263,7 @@ fn large_pool_scalar_preview_and_cancel() {
                 source_kind: FactorSetSourceKind::Derived,
                 source_model_id: None,
                 spec,
+                include_composites: false,
                 factor_ids: None,
             },
         )
@@ -4850,6 +4860,7 @@ fn v18_migration_isolates_markets_and_preserves_legacy_rows() {
                 parents: &[],
                 source: FactorSource::Manual,
                 source_model: None,
+                is_composite: false,
             },
         )
         .unwrap();
@@ -4863,6 +4874,7 @@ fn v18_migration_isolates_markets_and_preserves_legacy_rows() {
                 parents: &[],
                 source: FactorSource::Manual,
                 source_model: None,
+                is_composite: false,
             },
         )
         .unwrap();
@@ -4879,6 +4891,7 @@ fn v18_migration_isolates_markets_and_preserves_legacy_rows() {
                 parents: &[],
                 source: FactorSource::Manual,
                 source_model: None,
+                is_composite: false,
             },
         ),
         Err(FactorStoreError::DuplicateName { .. })
@@ -5095,8 +5108,8 @@ fn holdout_audit_enforces_zero_tuning_contract_and_preserves_locked_eval() {
     let detail = s
         .get_factor_detail_in_study(Some(study.id), "momentum")
         .unwrap();
-    assert_eq!(detail.segment_evals.len(), 2);
-    assert_eq!(detail.segment_evals[1].eval.id, locked_eval_id);
+    assert_eq!(detail.segment_history.len(), 2);
+    assert_eq!(detail.segment_history[1].eval.id, locked_eval_id);
 
     // Tuned factor must replay its locked upstream parameters ({"fast_window":15}, decay=2).
     let untuned_holdout = contract_eval(&tuned, "2025-01-02", "2025-06-30", "untuned");
@@ -5162,6 +5175,7 @@ fn factor_set_build_freezes_candidate_inputs_against_later_factors() {
                     parents: &[],
                     source: FactorSource::Manual,
                     source_model: None,
+                    is_composite: false,
                 },
             )
             .unwrap();
@@ -5194,6 +5208,7 @@ fn factor_set_build_freezes_candidate_inputs_against_later_factors() {
                 parents: &[],
                 source: FactorSource::Manual,
                 source_model: None,
+                is_composite: false,
             },
         )
         .unwrap();
@@ -5548,6 +5563,7 @@ fn migration_v19_tracks_accepted_expr_generation_and_caches_legacy_warmup() {
                 parents: &[],
                 source: FactorSource::Llm,
                 source_model: Some("m"),
+                is_composite: false,
             },
         )
         .unwrap();
@@ -5706,7 +5722,7 @@ fn declarative_factor_set_spec_alias_margin_priority_and_validation() {
         serde_json::to_value(&spec).unwrap()["combine_op"],
         serde_json::json!("subtract")
     );
-    assert_eq!(spec.priority, FactorSetPriority::Margin);
+    assert_eq!(spec.sort_by, FactorSetPriority::Margin);
 
     // Validation rejects max_factors == 0 and overlapping include/exclude
     for bad in [
@@ -6331,6 +6347,7 @@ fn mining_range_lifecycle_watermark_firewall_and_model_prune_rule() {
                 parents: &[],
                 source: FactorSource::Llm,
                 source_model: Some("m1"),
+                is_composite: false,
             },
             Some(late.id),
             false,
@@ -6347,6 +6364,7 @@ fn mining_range_lifecycle_watermark_firewall_and_model_prune_rule() {
                 parents: &[],
                 source: FactorSource::Manual,
                 source_model: None,
+                is_composite: false,
             },
             Some(late.id),
             false,
@@ -6417,6 +6435,7 @@ fn mining_range_lifecycle_watermark_firewall_and_model_prune_rule() {
                 parents: &[],
                 source: FactorSource::Llm,
                 source_model: Some("m2"),
+                is_composite: false,
             },
             Some(early.id),
             false,
@@ -6463,6 +6482,7 @@ fn mining_range_lifecycle_watermark_firewall_and_model_prune_rule() {
             source_kind: FactorSetSourceKind::Manual,
             source_model_id: None,
             spec: Default::default(),
+            include_composites: false,
             factor_ids: Some(vec![man_f.id]),
         },
     );
@@ -6478,6 +6498,7 @@ fn mining_range_lifecycle_watermark_firewall_and_model_prune_rule() {
             source_kind: FactorSetSourceKind::ModelPrune,
             source_model_id: None,
             spec: Default::default(),
+            include_composites: false,
             factor_ids: Some(vec![man_f.id]),
         },
     );
@@ -7361,4 +7382,176 @@ fn list_studies_sorting_and_trim_description() {
         }),
         vec![b.id]
     );
+}
+
+#[test]
+fn v26_to_v27_migration_backfills_is_composite() {
+    let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+    conn.pragma_update(None, "foreign_keys", true).unwrap();
+    qsuite_storage::tasks::migrate_task_schema(&mut conn).unwrap();
+    qsuite_storage::sqlite::migrate(&mut conn, "factor", &FACTOR_MIGRATIONS[..17]).unwrap();
+    qsuite_storage::sqlite::migrate_with(&mut conn, "factor", &FACTOR_MIGRATIONS[..26], |tx, m| {
+        if m.version == 18 {
+            crate::store::convergence::converge_factor_tasks_in(tx, false)?;
+        } else if m.version == 20 {
+            crate::store::upgrade_v20::upgrade_factor_v20_in(tx)?;
+        } else if m.version == 21 {
+            crate::store::upgrade_v21::upgrade_factor_v21_in(tx)?;
+        } else if m.version == 23 {
+            crate::store::migrate_v23::apply(tx)?;
+        }
+        Ok::<_, FactorStoreError>(())
+    })
+    .unwrap();
+    conn.execute_batch(
+        "INSERT INTO factors(id,market,name,kind,expr_toml,expr_hash,source,created_at,updated_at) VALUES
+           (1,'cn_a','raw','expr','[steps]\noutput=\"close\"','h1','manual','2026-01-01','2026-01-01'),
+           (2,'cn_a','derived','expr','[steps]\noutput=\"open\"','h2','manual','2026-01-01','2026-01-01'),
+           (3,'cn_a','m_lgbm','lgbm','[steps]\noutput=\"high\"','h3','manual','2026-01-01','2026-01-01'),
+           (4,'cn_a','m_gru','gru','[steps]\noutput=\"low\"','h4','gru','2026-01-01','2026-01-01');
+         INSERT INTO factor_parents(child_id,parent_id) VALUES (2,1);",
+    )
+    .unwrap();
+    migrate_factor_schema(&mut conn).unwrap();
+    assert_fk(&conn);
+    let flags: Vec<(i64, i64)> = conn
+        .prepare("SELECT id, is_composite FROM factors ORDER BY id")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert_eq!(flags, vec![(1, 0), (2, 1), (3, 1), (4, 1)]);
+}
+
+#[test]
+fn is_composite_isolation_exclude_set_and_10d_20d_backfill() {
+    let f = Fixture::new();
+    let s = &f.store;
+    let raw_a = create(s, "raw_a", "close", &[]).unwrap();
+    let raw_b = create(s, "raw_b", "open", &[]).unwrap();
+    let derived = create(s, "derived_ab", "high", &["raw_a".into()]).unwrap();
+    let flagged = s
+        .create_factor(CreateFactorInput {
+            name: Some("manual_comp"),
+            expr_toml: &formula("signal", "low"),
+            description: None,
+            parents: &[],
+            source: FactorSource::Manual,
+            source_model: None,
+            is_composite: true,
+        })
+        .unwrap();
+    assert!(!raw_a.is_composite);
+    assert!(derived.is_composite);
+    assert!(flagged.is_composite);
+
+    for (rec, ic10, top5_ir_10d, ic20) in [
+        (&raw_a, Some(0.05), Some(2.0), Some(0.04)),
+        (&raw_b, Some(0.02), Some(0.8), Some(0.01)),
+        (&derived, Some(0.09), Some(3.5), Some(0.07)),
+        (&flagged, Some(0.08), Some(3.1), Some(0.06)),
+    ] {
+        let mut r = report(rec, "stocks");
+        r.research = Some(ResearchMetrics {
+            rank_ic_10d: ic10,
+            top5_ir_10d,
+            rank_ic_20d: ic20,
+            ..Default::default()
+        });
+        s.save_factor_eval(&rec.id.to_string(), &r).unwrap();
+    }
+
+    // Default preview excludes composite factors.
+    let default_prev = s
+        .preview_study_factor_set(None, &Default::default())
+        .unwrap();
+    let default_ids: Vec<i64> = default_prev.items.iter().map(|i| i.factor_id).collect();
+    assert!(default_ids.contains(&raw_a.id));
+    assert!(default_ids.contains(&raw_b.id));
+    assert!(!default_ids.contains(&derived.id));
+    assert!(!default_ids.contains(&flagged.id));
+
+    // Manual factor set rejects composite unless include_composites=true.
+    let denied = s.create_study_factor_set(
+        None,
+        &CreateStudyFactorSetInput {
+            name: "denied_comp".into(),
+            description: None,
+            source_kind: FactorSetSourceKind::Manual,
+            source_model_id: None,
+            spec: Default::default(),
+            include_composites: false,
+            factor_ids: Some(vec![raw_a.id, flagged.id]),
+        },
+    );
+    assert!(denied.is_err());
+
+    // include_composites=true allows expr composite factors.
+    let with_comp: FactorSetFilterSpec = serde_json::from_value(serde_json::json!({
+        "include_composites": true,
+        "sort_by": "top5_ir_10d",
+        "min_rank_ic_10d": 0.04,
+        "min_rank_ic_20d": 0.03
+    }))
+    .unwrap();
+    let comp_prev = s.preview_study_factor_set(None, &with_comp).unwrap();
+    let comp_ids: Vec<i64> = comp_prev.items.iter().map(|i| i.factor_id).collect();
+    assert_eq!(comp_ids, vec![derived.id, flagged.id, raw_a.id]);
+
+    // exclude_set_ids excludes members of an existing set.
+    let first_set = s
+        .create_study_factor_set(
+            None,
+            &CreateStudyFactorSetInput {
+                name: "sleeve_1".into(),
+                description: None,
+                source_kind: FactorSetSourceKind::Manual,
+                source_model_id: None,
+                spec: Default::default(),
+                include_composites: false,
+                factor_ids: Some(vec![raw_a.id]),
+            },
+        )
+        .unwrap();
+    let sleeve2_spec: FactorSetFilterSpec = serde_json::from_value(serde_json::json!({
+        "exclude_set_ids": [first_set.set.id]
+    }))
+    .unwrap();
+    let sleeve2_prev = s.preview_study_factor_set(None, &sleeve2_spec).unwrap();
+    let sleeve2_ids: Vec<i64> = sleeve2_prev.items.iter().map(|i| i.factor_id).collect();
+    assert_eq!(sleeve2_ids, vec![raw_b.id]);
+
+    // missing_research_after uses json_type: explicit null keys do NOT re-trigger backfill,
+    // whereas missing keys DO trigger backfill.
+    let study = s.resolve_study(None).unwrap();
+    let null_ev = create(s, "null_10d", "vwap", &[]).unwrap();
+    let mut nr = report(&null_ev, "stocks");
+    nr.research = Some(ResearchMetrics::default());
+    s.save_factor_eval(&null_ev.id.to_string(), &nr).unwrap();
+
+    let missing_ev = create(s, "old_no_10d", "high - low", &[]).unwrap();
+    let mr = report(&missing_ev, "stocks");
+    s.save_factor_eval(&missing_ev.id.to_string(), &mr).unwrap();
+    Connection::open(s.path())
+        .unwrap()
+        .execute(
+            "UPDATE factor_evals SET detail_json = json_remove(detail_json, '$.research.top5_ir_10d', '$.research.rank_ic_20d') WHERE factor_id = ?",
+            [missing_ev.id],
+        )
+        .unwrap();
+    let missing_ids: Vec<i64> = s
+        .list_factors(&ListFactorsQuery {
+            study_id: Some(study.id),
+            segment_seq: Some(study.current_segment_seq),
+            missing_research_after: Some(0),
+            ..Default::default()
+        })
+        .unwrap()
+        .into_iter()
+        .map(|i| i.factor.id)
+        .collect();
+    assert!(missing_ids.contains(&missing_ev.id), "{missing_ids:?}");
+    assert!(!missing_ids.contains(&null_ev.id), "{missing_ids:?}");
+    assert!(!missing_ids.contains(&raw_a.id), "{missing_ids:?}");
 }

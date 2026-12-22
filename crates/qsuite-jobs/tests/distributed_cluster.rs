@@ -1573,6 +1573,7 @@ async fn remote_combine_progress_and_holdout_use_cas_without_local_capacity() {
                     parents: &[],
                     source: FactorSource::Manual,
                     source_model: None,
+                    is_composite: false,
                 },
             )
             .unwrap();
@@ -1765,9 +1766,9 @@ async fn remote_combine_progress_and_holdout_use_cas_without_local_capacity() {
     wait(|| m.cluster_status().workers.is_empty()).await;
     assert_eq!(m.advance_study(&study.name).unwrap().current_segment_seq, 2);
     wait(|| m.scheduler_demand().scalable_core_secs() > 0.).await;
-    assert_eq!(factor().segment_evals.len(), 1);
+    assert_eq!(factor().segment_history.len(), 1);
     let _eval = cluster.remote("holdout", 2).await;
-    wait(|| factor().segment_evals.len() == 2 && m.scheduler_demand().scalable_core_secs() <= 0.)
+    wait(|| factor().segment_history.len() == 2 && m.scheduler_demand().scalable_core_secs() <= 0.)
         .await;
     check_cache(m, ["training", "holdout"]);
     cluster.finish().await;
@@ -1832,6 +1833,7 @@ async fn post_advance_lgbm_eval_recovers_after_daemon_restart_without_workers() 
                     parents: &[],
                     source: FactorSource::Manual,
                     source_model: None,
+                    is_composite: false,
                 },
             )
             .unwrap();
@@ -1889,7 +1891,7 @@ async fn post_advance_lgbm_eval_recovers_after_daemon_restart_without_workers() 
             store
                 .get_factor_detail_in_study(Some(study.id), fid)
                 .unwrap()
-                .segment_evals
+                .segment_history
                 .len(),
             1
         );
@@ -1908,7 +1910,7 @@ async fn post_advance_lgbm_eval_recovers_after_daemon_restart_without_workers() 
             rstore
                 .get_factor_detail_in_study(Some(study.id), fid)
                 .unwrap()
-                .segment_evals
+                .segment_history
                 .len()
                 == 2
         }) && rm.scheduler_demand().scalable_core_secs() <= 0.
@@ -2192,6 +2194,7 @@ async fn tight_memory_worker_queues_concurrent_backtests_bit_exact() {
                         parents: &[],
                         source: FactorSource::Manual,
                         source_model: None,
+                        is_composite: false,
                     },
                 )
                 .unwrap();
@@ -2359,6 +2362,7 @@ async fn sharded_combine_across_two_workers_matches_single_worker_bit_for_bit() 
                         parents: &[],
                         source: FactorSource::Manual,
                         source_model: None,
+                        is_composite: false,
                     },
                 )
                 .unwrap();
@@ -2537,6 +2541,7 @@ async fn sharded_gru_across_two_workers_matches_single_worker_bit_for_bit() {
                     parents: &[],
                     source: FactorSource::Manual,
                     source_model: None,
+                    is_composite: false,
                 },
             )
             .unwrap();

@@ -355,7 +355,7 @@ pub(crate) fn quantiles(series: [Vec<f64>; 5]) -> QuantileSummary {
     QuantileSummary {
         buckets,
         top_bottom_spread_ann: returns[0] - returns[4],
-        monotonicity_corr: Some(pearson(&ranks(&returns), &[1.0, 0.75, 0.5, 0.25, 0.0])),
+        monotonicity: Some(pearson(&ranks(&returns), &[1.0, 0.75, 0.5, 0.25, 0.0])),
     }
 }
 

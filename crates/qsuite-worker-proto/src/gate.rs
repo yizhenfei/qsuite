@@ -119,7 +119,7 @@ pub fn evaluate_quality_gate(
     let share_valid = yearly_valid && total.is_finite() && total > 0.0;
     let max_single_period_share = if share_valid { largest / total } else { 1.0 };
     let at_most = |v: Option<f64>, max| v.is_some_and(|x| x.is_finite() && x <= max);
-    let monotonicity = report.quantiles.as_ref().and_then(|q| q.monotonicity_corr);
+    let monotonicity = report.quantiles.as_ref().and_then(|q| q.monotonicity);
     let turnover_ok = cfg
         .max_two_sided_turnover
         .is_none_or(|max| at_most(p.two_sided_turnover, max));

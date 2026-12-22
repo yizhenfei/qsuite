@@ -108,6 +108,13 @@ pub const BACKTEST_MIGRATIONS: &[Migration] = &[
         name: "holdout_replay_lineage",
         sql: include_str!("schema_v10.sql"),
     },
+    Migration {
+        disable_foreign_keys: false,
+        namespace: NAMESPACE,
+        version: 11,
+        name: "backtest_tasks_phase_group_id",
+        sql: include_str!("schema_v11.sql"),
+    },
 ];
 type Result<T> = std::result::Result<T, BacktestStoreError>;
 

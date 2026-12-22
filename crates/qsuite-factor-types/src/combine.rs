@@ -71,6 +71,7 @@ pub enum ImportanceType {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct TrainParams {
     pub objective: Objective,
     pub num_boost_round: usize,
@@ -391,7 +392,7 @@ fn default_linear_tol() -> f64 {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct LinearTrainParams {
     #[serde(default, skip_serializing_if = "is_default_linear_method")]
     pub method: LinearMethod,
@@ -714,8 +715,30 @@ fn is_zero_usize(v: &usize) -> bool {
     *v == 0
 }
 
+pub const COMBINE_CONFIG_FIELDS: &[&str] = &[
+    "window_mode",
+    "train_window",
+    "valid_window",
+    "retrain_every",
+    "embargo_days",
+    "label_horizon",
+    "label_mode",
+    "preprocess",
+    "label_neutralize",
+    "sample_weight_mode",
+    "ensemble_seeds",
+    "signal_ema_halflife",
+    "sample_filter",
+    "rank_within_filtered",
+    "predict_scope",
+    "ts_norm_window",
+    "vol_halflife_bars",
+    "lgbm",
+    "linear",
+];
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct CombineConfig {
     pub window_mode: WindowMode,
     pub train_window: usize,

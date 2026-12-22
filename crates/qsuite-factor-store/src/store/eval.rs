@@ -39,7 +39,7 @@ struct FactorDetailParts<E> {
     parents: Vec<RelatedFactorSummary>,
     children: Vec<RelatedFactorSummary>,
     evals: Vec<E>,
-    segment_evals: Vec<FactorSegmentEval>,
+    segment_history: Vec<FactorSegmentEval>,
     gru_spec: Option<FactorGruSpec>,
     lgbm_spec: Option<LgbmFactorSpec>,
     range_memberships: Vec<FactorRangeMembership>,
@@ -538,7 +538,13 @@ impl FactorStore {
                     "backfill requires a nonnegative cursor and current writable segment".into(),
                 ));
             }
-            conditions.push_str(" AND f.id > ? AND e.id IS NOT NULL AND json_extract(e.detail_json, '$.research') IS NULL");
+            conditions.push_str(
+                " AND f.id > ? AND e.id IS NOT NULL AND (\
+                    json_extract(e.detail_json, '$.research') IS NULL \
+                    OR json_type(e.detail_json, '$.research.top5_ir_10d') IS NULL \
+                    OR json_type(e.detail_json, '$.research.rank_ic_20d') IS NULL\
+                )",
+            );
             values.push(rusqlite::types::Value::Integer(after));
         }
         for bound in query.research.bounds(&Default::default(), None) {
@@ -611,7 +617,7 @@ impl FactorStore {
                 .transpose()?;
             page.items.push(FactorListItem {
                 factor: record(&tx, study.id, listed_id)?,
-                segment_evals: segment_evals(&tx, &study, listed_id)?,
+                segment_history: segment_evals(&tx, &study, listed_id)?,
                 curation: curation::lookup(&tx, listed_id)?,
                 market: study.market.clone(),
                 range_ids: range_ids_for_factor(&tx, listed_id)?,
@@ -654,13 +660,15 @@ impl FactorStore {
         let parts = self.read_factor_detail(study_id, target, |row| {
             Ok(FactorEvalSummary::from_row(row)?)
         })?;
+        let current_eval = parts.segment_history.last().map(|s| s.eval.clone());
         Ok(FactorDetail {
             curation: parts.curation,
             factor: parts.factor,
+            eval: current_eval,
             parents: parts.parents,
             children: parts.children,
             evals: parts.evals,
-            segment_evals: parts.segment_evals,
+            segment_history: parts.segment_history,
             lgbm_spec: parts.lgbm_spec,
             gru_spec: parts.gru_spec,
             range_memberships: parts.range_memberships,
@@ -682,13 +690,15 @@ impl FactorStore {
                 detail: serde_json::from_str(&detail_json)?,
             })
         })?;
+        let current_eval = parts.segment_history.last().map(|s| s.eval.clone());
         Ok(FactorFullDetail {
             curation: parts.curation,
             factor: parts.factor,
+            eval: current_eval,
             parents: parts.parents,
             children: parts.children,
             evals: parts.evals,
-            segment_evals: parts.segment_evals,
+            segment_history: parts.segment_history,
             lgbm_spec: parts.lgbm_spec,
             gru_spec: parts.gru_spec,
             range_memberships: parts.range_memberships,
@@ -724,7 +734,7 @@ impl FactorStore {
         while let Some(row) = rows.next()? {
             evals.push(read_eval(row)?);
         }
-        let segment_evals = segment_evals(&tx, &study, id)?;
+        let segment_history = segment_evals(&tx, &study, id)?;
         let lgbm_spec = matches!(factor.kind, FactorKind::Lgbm | FactorKind::Linear)
             .then(|| lgbm::load_spec(&tx, study.id, id))
             .transpose()?;
@@ -740,7 +750,7 @@ impl FactorStore {
             parents: related(&tx, &study, id, "child_id", "parent_id")?,
             children: related(&tx, &study, id, "parent_id", "child_id")?,
             evals,
-            segment_evals,
+            segment_history,
             range_memberships,
         })
     }
@@ -1079,7 +1089,7 @@ impl FactorStore {
             page.items.push(FactorListItem {
                 factor,
                 eval,
-                segment_evals: Vec::new(),
+                segment_history: Vec::new(),
                 curation: curation::lookup(&tx, listed_id)?,
                 market: listed_market,
                 range_ids: range_ids_for_factor(&tx, listed_id)?,
@@ -1129,13 +1139,15 @@ impl FactorStore {
     pub fn get_global_factor_detail(&self, target: &str) -> Result<FactorDetail> {
         let parts =
             self.read_global_factor_detail(target, |row| Ok(FactorEvalSummary::from_row(row)?))?;
+        let eval = parts.evals.first().cloned();
         Ok(FactorDetail {
             curation: parts.curation,
             factor: parts.factor,
+            eval,
             parents: parts.parents,
             children: parts.children,
             evals: parts.evals,
-            segment_evals: Vec::new(),
+            segment_history: Vec::new(),
             lgbm_spec: parts.lgbm_spec,
             gru_spec: parts.gru_spec,
             range_memberships: parts.range_memberships,
@@ -1150,13 +1162,15 @@ impl FactorStore {
                 detail: serde_json::from_str(&detail_json)?,
             })
         })?;
+        let eval = parts.evals.first().map(|e| e.summary.clone());
         Ok(FactorFullDetail {
             curation: parts.curation,
             factor: parts.factor,
+            eval,
             parents: parts.parents,
             children: parts.children,
             evals: parts.evals,
-            segment_evals: Vec::new(),
+            segment_history: Vec::new(),
             lgbm_spec: parts.lgbm_spec,
             gru_spec: parts.gru_spec,
             range_memberships: parts.range_memberships,
@@ -1218,7 +1232,7 @@ impl FactorStore {
             parents: related_global("child_id", "parent_id")?,
             children: related_global("parent_id", "child_id")?,
             evals,
-            segment_evals: Vec::new(),
+            segment_history: Vec::new(),
             lgbm_spec: None,
             gru_spec,
             range_memberships: range_memberships_for_factor(&tx, id)?,
@@ -1429,7 +1443,7 @@ pub(super) fn archive_range_eval(
         limit_up_blocked_ratio => report.constraints.limit_up_blocked_ratio,
         limit_down_blocked_count => report.constraints.limit_down_blocked_count,
         suspended_blocked_count => report.constraints.suspended_blocked_count,
-        monotonicity_corr => report.quantiles.as_ref().and_then(|q| q.monotonicity_corr),
+        monotonicity_corr => report.quantiles.as_ref().and_then(|q| q.monotonicity),
         top_bottom_spread_ann => report.quantiles.as_ref().map(|q| q.top_bottom_spread_ann),
         detail_json => detail,
         evaluated_at => timestamp,
@@ -1661,7 +1675,7 @@ pub(super) fn archive_seed_eval(
         limit_up_blocked_ratio => report.constraints.limit_up_blocked_ratio,
         limit_down_blocked_count => report.constraints.limit_down_blocked_count,
         suspended_blocked_count => report.constraints.suspended_blocked_count,
-        monotonicity_corr => report.quantiles.as_ref().and_then(|q|q.monotonicity_corr),
+        monotonicity_corr => report.quantiles.as_ref().and_then(|q|q.monotonicity),
         top_bottom_spread_ann => report.quantiles.as_ref().map(|q|q.top_bottom_spread_ann),
         detail_json => detail,
         evaluated_at => timestamp,

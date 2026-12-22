@@ -621,6 +621,7 @@ fn factor_library(manager: &JobManager) -> (i64, i64) {
             parents: &[],
             source: FactorSource::Llm,
             source_model: None,
+            is_composite: false,
         })
         .unwrap();
     let child = store
@@ -631,6 +632,7 @@ fn factor_library(manager: &JobManager) -> (i64, i64) {
             parents: &[parent.id.to_string()],
             source: FactorSource::Manual,
             source_model: None,
+            is_composite: false,
         })
         .unwrap();
     let detail = json!({
@@ -748,6 +750,7 @@ fn combine_study(manager: &JobManager, name: &str) -> i64 {
                         parents: &[],
                         source: FactorSource::Manual,
                         source_model: None,
+                        is_composite: false,
                     },
                 )
                 .unwrap();
@@ -993,11 +996,20 @@ async fn combine_http_wait_benchmark_and_automatic_holdout_evaluation() {
     );
     let runs = format!("{url}/combine-runs");
     let sets = format!("{url}/factor-sets");
-    let preview = api(
+    let default_preview = api(
         &router,
         Method::POST,
         &format!("{sets}/preview"),
         Some(json!({})),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(default_preview["selected_count"], 1);
+    let preview = api(
+        &router,
+        Method::POST,
+        &format!("{sets}/preview"),
+        Some(json!({"include_composites": true})),
         StatusCode::OK,
     )
     .await;
@@ -1006,7 +1018,7 @@ async fn combine_http_wait_benchmark_and_automatic_holdout_evaluation() {
         &router,
         Method::POST,
         &sets,
-        Some(json!({"name":"训练池 #1"})),
+        Some(json!({"name":"训练池 #1","include_composites": true})),
         StatusCode::CREATED,
     )
     .await;
@@ -1016,7 +1028,7 @@ async fn combine_http_wait_benchmark_and_automatic_holdout_evaluation() {
         let set = if window == 4 {
             first.clone()
         } else {
-            let prune=api(&router,Method::POST,&sets,Some(json!({"name":"pruned","source_kind":"model_prune","source_model_id":models[0],"factor_ids":first["factor_ids"]})),StatusCode::CREATED).await;
+            let prune=api(&router,Method::POST,&sets,Some(json!({"name":"pruned","source_kind":"model_prune","source_model_id":models[0],"include_composites":true,"factor_ids":first["factor_ids"]})),StatusCode::CREATED).await;
             assert!(prune["source_model_name"].is_string());
             api(
                 &router,
@@ -1687,6 +1699,7 @@ async fn background_recovery_reconciles_unreported_commits_and_preserves_pause()
             parents: &[],
             source: FactorSource::Manual,
             source_model: None,
+            is_composite: false,
         })
         .unwrap();
     let conn = Connection::open(store.path()).unwrap();
@@ -3537,10 +3550,10 @@ async fn study_workflow_scopes_jobs_and_locks_mining_after_advance() {
     .await;
     let page_url = format!("/api/factors?study_id={id}&kind=expr&sort=id");
     let page = get(&router, &page_url).await;
-    let evals = &page["items"][0]["segment_evals"];
+    let evals = &page["items"][0]["segment_history"];
     assert_eq!(evals.as_array().unwrap().len(), 1);
     assert_eq!(evals[0]["segment_seq"], 1);
-    assert_eq!(get(&router, &factor_url).await["segment_evals"], *evals);
+    assert_eq!(get(&router, &factor_url).await["segment_history"], *evals);
     let second = get(&router, &format!("{page_url}&segment_seq=2")).await;
     assert!(second["items"][0]["eval"].is_null());
     api(
@@ -4355,6 +4368,7 @@ async fn draining_sole_worker_clears_accepting_capacity_eta_and_sets_task_wait_r
             parents: &[],
             source: qsuite_factor_store::FactorSource::Manual,
             source_model: None,
+            is_composite: false,
         })
         .unwrap();
 

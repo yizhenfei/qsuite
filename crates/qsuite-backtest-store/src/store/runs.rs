@@ -108,21 +108,41 @@ fn run_order_clause(alias: &str, sort: BacktestRunSort, order: BacktestSortOrder
             )
         }
         field => {
-            let json_key = match field {
-                BacktestRunSort::AnnualizedReturn => "annualized_return",
-                BacktestRunSort::AnnualizedExcessReturn => "annualized_excess_return",
-                BacktestRunSort::SharpeRatio => "sharpe_ratio",
-                BacktestRunSort::MaxDrawdown => "max_drawdown",
-                BacktestRunSort::CalmarRatio => "calmar_ratio",
-                BacktestRunSort::AnnualizedTurnover => "annualized_turnover",
+            let expr = match field {
+                BacktestRunSort::AnnualizedReturn => {
+                    format!(
+                        "coalesce(json_extract({alias}.metrics_json, '$.cagr'), json_extract({alias}.metrics_json, '$.annualized_return'))"
+                    )
+                }
+                BacktestRunSort::AnnualizedExcessReturn => {
+                    format!("json_extract({alias}.metrics_json, '$.annualized_excess_return')")
+                }
+                BacktestRunSort::SharpeRatio => {
+                    format!(
+                        "coalesce(json_extract({alias}.metrics_json, '$.sharpe'), json_extract({alias}.metrics_json, '$.sharpe_ratio'))"
+                    )
+                }
+                BacktestRunSort::MaxDrawdown => {
+                    format!("json_extract({alias}.metrics_json, '$.max_drawdown')")
+                }
+                BacktestRunSort::CalmarRatio => {
+                    format!(
+                        "coalesce(json_extract({alias}.metrics_json, '$.calmar'), json_extract({alias}.metrics_json, '$.calmar_ratio'))"
+                    )
+                }
+                BacktestRunSort::AnnualizedTurnover => {
+                    format!(
+                        "coalesce(json_extract({alias}.metrics_json, '$.turnover'), json_extract({alias}.metrics_json, '$.annualized_turnover'))"
+                    )
+                }
                 BacktestRunSort::Id
                 | BacktestRunSort::CreatedAt
                 | BacktestRunSort::TotalFills
-                | BacktestRunSort::TotalFundingPnl => "created_at",
+                | BacktestRunSort::TotalFundingPnl => {
+                    format!("json_extract({alias}.metrics_json, '$.created_at')")
+                }
             };
-            format!(
-                "CAST(json_extract({alias}.metrics_json, '$.{json_key}') AS REAL) {dir} NULLS LAST, {alias}.id DESC"
-            )
+            format!("CAST({expr} AS REAL) {dir} NULLS LAST, {alias}.id DESC")
         }
     }
 }

@@ -7,6 +7,8 @@ pub struct HttpError {
     pub status: u16,
     pub code: String,
     pub message: String,
+    pub field: Option<String>,
+    pub suggestion: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, thiserror::Error)]
@@ -15,6 +17,10 @@ pub struct CliError {
     pub code: String,
     pub message: String,
     pub status: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub field: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub suggestion: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub task_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -29,6 +35,8 @@ impl CliError {
             code: "invalid_argument".into(),
             message: message.into(),
             status: None,
+            field: None,
+            suggestion: None,
             task_id: None,
             task_status: None,
             exit_code: 2,
@@ -40,6 +48,8 @@ impl CliError {
             code: "configuration".into(),
             message: message.into(),
             status: None,
+            field: None,
+            suggestion: None,
             task_id: None,
             task_status: None,
             exit_code: 1,
@@ -51,6 +61,8 @@ impl CliError {
             code: "invalid_response".into(),
             message: message.into(),
             status: None,
+            field: None,
+            suggestion: None,
             task_id: None,
             task_status: None,
             exit_code: 1,
@@ -66,6 +78,8 @@ impl CliError {
             code: "timeout".into(),
             message: message.into(),
             status: None,
+            field: None,
+            suggestion: None,
             task_id,
             task_status,
             exit_code: 1,
@@ -82,6 +96,8 @@ impl CliError {
             code: code.into(),
             message: message.into(),
             status: None,
+            field: None,
+            suggestion: None,
             task_id,
             task_status,
             exit_code: 1,
@@ -102,6 +118,8 @@ impl CliError {
                 code,
                 message: http.message.clone(),
                 status: Some(http.status),
+                field: http.field.clone(),
+                suggestion: http.suggestion.clone(),
                 task_id: None,
                 task_status: None,
                 exit_code: 1,
@@ -114,6 +132,8 @@ impl CliError {
                     code: "transport".into(),
                     message: ue.to_string(),
                     status: None,
+                    field: None,
+                    suggestion: None,
                     task_id: None,
                     task_status: None,
                     exit_code: 1,
@@ -127,6 +147,8 @@ impl CliError {
             code: "error".into(),
             message: err.to_string(),
             status: None,
+            field: None,
+            suggestion: None,
             task_id: None,
             task_status: None,
             exit_code: 1,
@@ -150,16 +172,22 @@ fn decode_http_error(status: u16, bytes: &[u8]) -> HttpError {
             .filter(|s| !s.trim().is_empty())
             .map(str::to_owned)
             .unwrap_or_else(|| format!("request failed with HTTP {status}"));
+        let field = e["field"].as_str().map(str::to_owned);
+        let suggestion = e["suggestion"].as_str().map(str::to_owned);
         HttpError {
             status,
             code,
             message,
+            field,
+            suggestion,
         }
     } else {
         HttpError {
             status,
             code: "http_error".into(),
             message: format!("upstream returned non-JSON HTTP {status} response"),
+            field: None,
+            suggestion: None,
         }
     }
 }
@@ -323,9 +351,71 @@ impl Client {
         }
         Ok(serde_json::from_slice(&bytes)?)
     }
+    pub fn poll_task<F>(&self, task_id: i64, final_fetch: F) -> Result<Value>
+    where
+        F: Fn(&Client, &Value) -> Result<Value>,
+    {
+        let initial = self.get_retryable(&format!("tasks/{task_id}"), Some(task_id.to_string()))?;
+        let done = self.poll(&format!("tasks/{task_id}"), initial)?;
+        final_fetch(self, &done)
+    }
+
+    fn get_retryable(&self, path: &str, task_id: Option<String>) -> Result<Value> {
+        let start = Instant::now();
+        let mut consecutive = 0u32;
+        loop {
+            let left = self.limit.map(|d| d.saturating_sub(start.elapsed()));
+            if left == Some(Duration::ZERO) {
+                let hint = task_id
+                    .as_deref()
+                    .map(|id| format!("; re-attach with: qsuite tasks wait {id}"))
+                    .unwrap_or_default();
+                return Err(CliError::timeout(
+                    format!("wait timeout for {path}{hint}"),
+                    task_id,
+                    None,
+                )
+                .into());
+            }
+            match self.request("GET", path, None, left) {
+                Ok(v) => return Ok(v),
+                Err(err) if is_retryable_poll_error(err.as_ref()) => {
+                    consecutive += 1;
+                    if consecutive > MAX_POLL_RETRIES {
+                        let hint = task_id
+                            .as_deref()
+                            .map(|id| format!("; re-attach with: qsuite tasks wait {id}"))
+                            .unwrap_or_default();
+                        return Err(CliError::task_error(
+                            "poll_retries_exhausted",
+                            format!(
+                                "polling {path} failed {MAX_POLL_RETRIES} times in a row ({err}){hint}"
+                            ),
+                            task_id,
+                            None,
+                        )
+                        .into());
+                    }
+                    let delay = backoff_delay(consecutive);
+                    let id_label = task_id.as_deref().unwrap_or(path);
+                    eprintln!(
+                        "[task {id_label}] poll error ({err}); retry {consecutive}/{MAX_POLL_RETRIES} in {}s",
+                        delay.as_secs()
+                    );
+                    let sleep_dur = left.map_or(delay, |rem| rem.min(delay));
+                    std::thread::sleep(sleep_dur);
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
+
     pub fn poll(&self, path: &str, mut value: Value) -> Result<Value> {
         let start = Instant::now();
+        let mut last_emit: Option<Instant> = None;
+        let mut last_sig: Option<(String, String, String)> = None;
         let mut initial = true;
+        let mut consecutive_errors = 0u32;
         let extract_id = |v: &Value| {
             ["task_id", "id", "eval_id", "export_id", "corr_id"]
                 .into_iter()
@@ -343,7 +433,22 @@ impl Client {
                 Some(
                     "running" | "queued" | "pending" | "compiling" | "canceling" | "cancelling"
                     | "pausing" | "submitted",
-                ) => {}
+                ) => {
+                    let wall_elapsed = start.elapsed();
+                    let status_s = status_opt.clone().unwrap_or_default();
+                    let stage_s = value["stage"].as_str().unwrap_or_default().to_owned();
+                    let wait_s = value["wait_reason"].as_str().unwrap_or_default().to_owned();
+                    let sig = (status_s, stage_s, wait_s);
+                    let should_emit = wall_elapsed >= PROGRESS_FIRST_AFTER
+                        && (last_emit.is_none_or(|t| t.elapsed() >= PROGRESS_INTERVAL)
+                            || last_sig.as_ref() != Some(&sig));
+                    if should_emit {
+                        let id_label = task_id.as_deref().unwrap_or(path);
+                        eprintln!("{}", format_progress_line(id_label, &value, wall_elapsed));
+                        last_emit = Some(Instant::now());
+                        last_sig = Some(sig);
+                    }
+                }
                 None if initial => {}
                 Some(st @ ("cancelled" | "canceled")) => {
                     return Err(CliError::task_error(
@@ -391,16 +496,211 @@ impl Client {
             }
             initial = false;
             let left = || self.limit.map(|d| d.saturating_sub(start.elapsed()));
-            std::thread::sleep(left().map_or(self.interval, |t| t.min(self.interval)));
+            let sleep_for = if consecutive_errors > 0 {
+                backoff_delay(consecutive_errors)
+            } else {
+                self.interval
+            };
+            std::thread::sleep(left().map_or(sleep_for, |t| t.min(sleep_for)));
             if left() == Some(Duration::ZERO) {
+                let hint = task_id
+                    .as_deref()
+                    .map(|id| format!("; re-attach with: qsuite tasks wait {id}"))
+                    .unwrap_or_default();
                 return Err(CliError::timeout(
-                    format!("wait timeout for {path}"),
+                    format!("wait timeout for {path}{hint}"),
                     task_id,
                     status_opt,
                 )
                 .into());
             }
-            value = self.request("GET", path, None, left())?;
+            match self.request("GET", path, None, left()) {
+                Ok(next) => {
+                    consecutive_errors = 0;
+                    value = next;
+                }
+                Err(err) if is_retryable_poll_error(err.as_ref()) => {
+                    consecutive_errors += 1;
+                    if consecutive_errors > MAX_POLL_RETRIES {
+                        let hint = task_id
+                            .as_deref()
+                            .map(|id| format!("; re-attach with: qsuite tasks wait {id}"))
+                            .unwrap_or_default();
+                        return Err(CliError::task_error(
+                            "poll_retries_exhausted",
+                            format!(
+                                "polling {path} failed {MAX_POLL_RETRIES} times in a row ({err}){hint}"
+                            ),
+                            task_id,
+                            status_opt,
+                        )
+                        .into());
+                    }
+                    let delay = backoff_delay(consecutive_errors);
+                    let id_label = task_id.as_deref().unwrap_or(path);
+                    eprintln!(
+                        "[task {id_label}] poll error ({err}); retry {consecutive_errors}/{MAX_POLL_RETRIES} in {}s",
+                        delay.as_secs()
+                    );
+                }
+                Err(err) => return Err(err),
+            }
         }
+    }
+}
+
+pub const MAX_POLL_RETRIES: u32 = 10;
+const PROGRESS_FIRST_AFTER: Duration = Duration::from_secs(5);
+const PROGRESS_INTERVAL: Duration = Duration::from_secs(6);
+
+pub fn is_retryable_poll_error(err: &(dyn std::error::Error + 'static)) -> bool {
+    if let Some(http) = err.downcast_ref::<HttpError>() {
+        return matches!(http.status, 502..=504);
+    }
+    err.downcast_ref::<ureq::Error>().is_some() || err.downcast_ref::<std::io::Error>().is_some()
+}
+
+pub fn backoff_delay(attempt: u32) -> Duration {
+    let shift = attempt.min(5);
+    let secs = (1u64 << shift).min(30);
+    Duration::from_secs(secs)
+}
+
+pub fn format_duration(d: Duration) -> String {
+    let total = d.as_secs();
+    let hours = total / 3600;
+    let mins = (total % 3600) / 60;
+    let secs = total % 60;
+    if hours > 0 {
+        format!("{hours}h{mins:02}m{secs:02}s")
+    } else {
+        format!("{mins}m{secs:02}s")
+    }
+}
+
+fn active_elapsed_for_eta(v: &Value, wall_elapsed: Duration) -> Duration {
+    if let Some(started_str) = v["started_at"].as_str()
+        && let Ok(started) = chrono::DateTime::parse_from_rfc3339(started_str)
+    {
+        let diff = chrono::Utc::now().signed_duration_since(started.with_timezone(&chrono::Utc));
+        if let Ok(std_dur) = diff.to_std() {
+            return std_dur;
+        }
+    }
+    wall_elapsed
+}
+
+pub fn format_progress_line(task_id: &str, v: &Value, wall_elapsed: Duration) -> String {
+    let status = v["status"].as_str().unwrap_or("running");
+    let wait_suffix = v["wait_reason"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(|w| format!(" (waiting: {w})"))
+        .unwrap_or_default();
+    let done = v["progress_done"].as_i64().unwrap_or(0);
+    let total = v["progress_total"].as_i64().filter(|&n| n > 0);
+    let unit = v["progress_unit"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("");
+    let stage = v["stage"].as_str().filter(|s| !s.is_empty()).unwrap_or("");
+    let detail = if let Some(tot) = total {
+        if unit.is_empty() {
+            format!("{done}/{tot}")
+        } else {
+            format!("{done}/{tot} {unit}")
+        }
+    } else if !stage.is_empty() {
+        stage.to_owned()
+    } else {
+        "in progress".to_owned()
+    };
+    let elapsed_str = format_duration(active_elapsed_for_eta(v, wall_elapsed));
+    let mut line =
+        format!("[task {task_id}] {status}{wait_suffix} | {detail} | elapsed {elapsed_str}");
+    if status == "running"
+        && done > 0
+        && let Some(tot) = total
+        && tot > done
+    {
+        let active = active_elapsed_for_eta(v, wall_elapsed);
+        if active >= Duration::from_secs(5) {
+            let rem_ms = active.as_millis().saturating_mul((tot - done) as u128) / done as u128;
+            let rem_secs = u64::try_from(rem_ms / 1000).unwrap_or(u64::MAX);
+            line.push_str(&format!(
+                " | ETA ~{}",
+                format_duration(Duration::from_secs(rem_secs))
+            ));
+        }
+    }
+    line
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn backoff_and_retryable_classification() {
+        assert_eq!(backoff_delay(1), Duration::from_secs(2));
+        assert_eq!(backoff_delay(2), Duration::from_secs(4));
+        assert_eq!(backoff_delay(3), Duration::from_secs(8));
+        assert_eq!(backoff_delay(4), Duration::from_secs(16));
+        assert_eq!(backoff_delay(5), Duration::from_secs(30));
+        assert_eq!(backoff_delay(10), Duration::from_secs(30));
+
+        for status in [502, 503, 504] {
+            let err = HttpError {
+                status,
+                code: "gateway".into(),
+                message: "bad".into(),
+                field: None,
+                suggestion: None,
+            };
+            assert!(is_retryable_poll_error(&err));
+        }
+        for status in [400, 404, 422, 500] {
+            let err = HttpError {
+                status,
+                code: "err".into(),
+                message: "bad".into(),
+                field: None,
+                suggestion: None,
+            };
+            assert!(!is_retryable_poll_error(&err));
+        }
+        let io_err = std::io::Error::new(std::io::ErrorKind::ConnectionReset, "peer reset");
+        assert!(is_retryable_poll_error(&io_err));
+    }
+
+    #[test]
+    fn progress_line_formats_eta_and_waiting_reason() {
+        let line = format_progress_line(
+            "801",
+            &json!({
+                "status": "running",
+                "progress_done": 13,
+                "progress_total": 21,
+                "progress_unit": "folds",
+            }),
+            Duration::from_secs(252),
+        );
+        assert!(line.contains("[task 801] running"), "{line}");
+        assert!(line.contains("13/21 folds"), "{line}");
+        assert!(line.contains("elapsed 4m12s"), "{line}");
+        assert!(line.contains("ETA ~"), "{line}");
+
+        let waiting = format_progress_line(
+            "802",
+            &json!({
+                "status": "queued",
+                "wait_reason": "worker",
+                "stage": "排队等待执行",
+            }),
+            Duration::from_secs(15),
+        );
+        assert!(waiting.contains("queued (waiting: worker)"), "{waiting}");
+        assert!(waiting.contains("排队等待执行"), "{waiting}");
+        assert!(!waiting.contains("ETA"), "{waiting}");
     }
 }

@@ -38,7 +38,7 @@ pub fn render_text_report(result: &BacktestResult) -> String {
         "Returns", "Total", "Annualized"
     );
     for (label, total, annualized) in [
-        ("Strategy", m.total_return, m.annualized_return),
+        ("Strategy", m.total_return, m.cagr),
         (
             "Benchmark",
             m.benchmark_total_return,
@@ -57,9 +57,9 @@ pub fn render_text_report(result: &BacktestResult) -> String {
         (
             "Risk",
             vec![
-                ("Annualized volatility", percent(m.annualized_volatility)),
-                ("Sharpe ratio", number(m.sharpe_ratio)),
-                ("Sortino ratio", number(m.sortino_ratio)),
+                ("Annualized volatility", percent(m.volatility)),
+                ("Sharpe ratio", number(m.sharpe)),
+                ("Sortino ratio", number(m.sortino)),
                 ("Maximum drawdown", format_percent(m.max_drawdown)),
                 ("Drawdown peak", display(m.max_drawdown_peak_date, "—")),
                 ("Drawdown trough", display(m.max_drawdown_trough_date, "—")),
@@ -68,7 +68,7 @@ pub fn render_text_report(result: &BacktestResult) -> String {
                     display(m.max_drawdown_recovery_date, "—"),
                 ),
                 ("Drawdown trading days", m.max_drawdown_days.to_string()),
-                ("Calmar ratio", number(m.calmar_ratio)),
+                ("Calmar ratio", number(m.calmar)),
                 ("Information ratio", number(m.information_ratio)),
             ],
         ),
@@ -83,10 +83,10 @@ pub fn render_text_report(result: &BacktestResult) -> String {
                 ("Trade win rate", percent(m.trade_win_rate)),
                 ("Profit/loss ratio", number(m.profit_loss_ratio)),
                 ("Average daily turnover", percent(m.avg_daily_turnover)),
-                ("Annualized turnover", percent(m.annualized_turnover)),
-                ("Average utilization", percent(m.avg_utilization)),
+                ("Annualized turnover", percent(m.turnover)),
+                ("Average utilization", percent(m.utilization)),
                 ("Minimum utilization", percent(m.min_utilization)),
-                ("Total cost ratio", percent(m.total_cost_ratio)),
+                ("Total cost ratio", percent(m.cost_ratio)),
                 ("Trades per year", number(m.trades_per_year)),
                 ("Commission", money(m.total_commission)),
                 ("Stamp duty", money(m.total_stamp_duty)),

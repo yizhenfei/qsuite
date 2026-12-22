@@ -119,6 +119,7 @@ fn expr_input(expr_toml: &str) -> CreateFactorInput<'_> {
         parents: &[],
         source: FactorSource::Llm,
         source_model: None,
+        is_composite: false,
     }
 }
 fn curation_market(f: &Fixture) -> qsuite_data_engine::DataEngine {
@@ -866,7 +867,7 @@ fn combine_training_diff_and_holdout_inference() {
     assert_eq!(
         s.get_factor_detail("lgbm_1d_f2_v1")
             .unwrap()
-            .segment_evals
+            .segment_history
             .len(),
         2
     );

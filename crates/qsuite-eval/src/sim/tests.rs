@@ -187,10 +187,7 @@ fn predictive_panel_matches_ic_pnl_and_year_boundaries() {
         near(row.ic, 1.);
         near(row.rank_ic, 1.);
     }
-    near(
-        metrics::quantiles(sim.quantiles).monotonicity_corr.unwrap(),
-        1.,
-    );
+    near(metrics::quantiles(sim.quantiles).monotonicity.unwrap(), 1.);
     let p = metrics::portfolio(&sim.daily, 100., true);
     near(p.excess_pnl, 13.5);
     near(p.ann_excess_return, 0.0675 * 242.);

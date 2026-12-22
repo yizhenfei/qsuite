@@ -17,7 +17,7 @@ function Performance({ detail }: { detail: BacktestRunDetail }) {
   const metric = (label: string) => display(m, namedMetric(label));
   const cards: [string, ...string[]][] = r.market === 'crypto' ? [
     ['总收益 / 年化收益', metric('总收益'), metric('年化收益')],
-    ['夏普 / 索提诺', metric('夏普比率'), formatNum(m.sortino_ratio)],
+    ['夏普 / 索提诺', metric('夏普比率'), formatNum(m.sortino)],
     ['卡玛 / 最大回撤', metric('卡玛比率'), metric('最大回撤')],
     ['计价币种 / 周期', r.quote_currency ?? 'USDT', barIntervalLabel(r.bar_interval)],
     ['最大杠杆 / 强平次数', `${r.max_leverage ?? '1'}x`, String(r.liquidation_count ?? 0)],
@@ -30,7 +30,7 @@ function Performance({ detail }: { detail: BacktestRunDetail }) {
     ['基准总收益 / 年化', formatPct(m.benchmark_total_return), formatPct(m.benchmark_annualized_return)],
     ['累计超额 / 年化超额', formatPct(m.excess_return), metric('年化超额')],
     ['夏普 / 信息比率', metric('夏普比率'), metric('信息比率')],
-    ['索提诺 / 卡玛', formatNum(m.sortino_ratio), metric('卡玛比率')],
+    ['索提诺 / 卡玛', formatNum(m.sortino), metric('卡玛比率')],
     ['日胜率 / 盈亏比', metric('日胜率'), formatNum(m.profit_loss_ratio)],
     ['年化双边换手 / 成交笔数', metric('年化双边换手'), String(m.total_fills)],
     ['总交易税费 / 拒单笔数', totalFeesValue(m).toFixed(2), String(m.reject_stats.total_rejected)],
@@ -59,7 +59,7 @@ function Years({ yearly }: Pick<BacktestMetrics, 'yearly'>) {
         <td className="numeric">{formatPct(y.benchmark_total_return)}</td>
         <td className="numeric">{formatPct(y.excess_return)}</td>
         <td className="numeric">{formatPct(y.max_drawdown)}</td>
-        <td className="numeric">{formatNum(y.sharpe_ratio)}</td>
+        <td className="numeric">{formatNum(y.sharpe)}</td>
         <td className="numeric">{y.total_fills}</td>
       </tr>)}</tbody>
     </table>

@@ -54,6 +54,7 @@ fn evaluations_keep_their_benchmark_across_idempotent_opens() {
                 parents: &[],
                 source: FactorSource::Manual,
                 source_model: None,
+                is_composite: false,
             })
             .unwrap()
     };

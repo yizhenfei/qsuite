@@ -1,6 +1,7 @@
 mod backtest;
 mod client;
 mod config;
+mod enums;
 mod ops;
 mod project;
 mod research;
@@ -43,7 +44,7 @@ enum Command {
     Auth(Auth),
     Capabilities {
         #[arg(long)]
-        market: Option<String>,
+        market: Option<enums::MarketArg>,
     },
     Universes,
     Benchmarks,
@@ -134,7 +135,7 @@ fn emit_error(json_mode: bool, err: &CliError) -> ! {
     std::process::exit(err.exit_code);
 }
 
-fn run(cli: Cli) -> Result<(Value, bool, bool, bool, bool, bool)> {
+fn run(cli: Cli) -> Result<(Value, bool, bool, bool, bool)> {
     let c = Client::new(
         cli.options
             .load(matches!(cli.command, Command::Init { .. }))?,
@@ -144,28 +145,22 @@ fn run(cli: Cli) -> Result<(Value, bool, bool, bool, bool, bool)> {
     let compare_table = matches!(
         &cli.command,
         Command::Backtest(backtest::Backtest::Compare {
-            legacy_array: false,
-            run_ids,
+            targets,
             baseline: None,
             sort: None,
-        }) if run_ids.len() == 2
+        }) if targets.len() == 2 && targets.iter().all(|t| t.parse::<i64>().is_ok())
     );
     let multi_compare_table = matches!(
         &cli.command,
         Command::Backtest(backtest::Backtest::Compare {
-            legacy_array: false,
-            run_ids,
+            targets,
             baseline,
             sort,
-        }) if run_ids.len() > 2 || baseline.is_some() || sort.is_some()
+        }) if targets.len() != 2 || baseline.is_some() || sort.is_some() || !targets.iter().all(|t| t.parse::<i64>().is_ok())
     );
     let sweep_cmd = matches!(
         &cli.command,
         Command::Backtest(backtest::Backtest::Sweep { .. })
-    );
-    let tasks_table = matches!(
-        &cli.command,
-        Command::Backtest(backtest::Backtest::Tasks { .. })
     );
     let holdout_table = matches!(
         &cli.command,
@@ -177,9 +172,10 @@ fn run(cli: Cli) -> Result<(Value, bool, bool, bool, bool, bool)> {
     let v = match cli.command {
         Command::Init { no_sdk, force } => project::init(&c, no_sdk, force),
         Command::Auth(Auth::Whoami) => c.get("auth/me"),
-        Command::Capabilities { market } => {
-            c.get(&query("capabilities", json!({ "market": market })))
-        }
+        Command::Capabilities { market } => c.get(&query(
+            "capabilities",
+            json!({ "market": market.map(|m| m.as_str()) }),
+        )),
         Command::Universes => c.get("mining/universes"),
         Command::Benchmarks => c.get("mining/benchmarks"),
         Command::Sdk(Sdk::Sync { dir }) => project::sync(&c, dir.as_deref().unwrap_or(&c.cfg.sdk)),
@@ -200,7 +196,6 @@ fn run(cli: Cli) -> Result<(Value, bool, bool, bool, bool, bool)> {
         compare_table,
         multi_compare_table,
         sweep_cmd,
-        tasks_table,
         holdout_table,
     ))
 }
@@ -227,7 +222,7 @@ fn main() {
     };
     let json_mode = cli.json || json_mode;
     match run(cli) {
-        Ok((v, compare_table, multi_compare_table, sweep_cmd, tasks_table, holdout_table)) => {
+        Ok((v, compare_table, multi_compare_table, sweep_cmd, holdout_table)) => {
             if json_mode {
                 println!("{v}")
             } else if compare_table {
@@ -236,8 +231,6 @@ fn main() {
                 print!("{}", backtest::multi_table(&v))
             } else if sweep_cmd {
                 print!("{}", backtest::sweep_table(&v))
-            } else if tasks_table {
-                print!("{}", backtest::tasks_table(&v))
             } else if holdout_table {
                 print!("{}", backtest::holdout_pairs_table(&v))
             } else {

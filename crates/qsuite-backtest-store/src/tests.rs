@@ -42,20 +42,20 @@ fn result() -> BacktestRunInput {
         initial_cash,
         final_equity,
         total_return: Some(-0.0000049999),
-        annualized_return: None,
+        cagr: None,
         benchmark_total_return: None,
         benchmark_annualized_return: None,
         excess_return: None,
         annualized_excess_return: None,
-        annualized_volatility: None,
-        sharpe_ratio: None,
-        sortino_ratio: None,
+        volatility: None,
+        sharpe: None,
+        sortino: None,
         max_drawdown: 0.0000049999,
         max_drawdown_peak_date: Some(start),
         max_drawdown_trough_date: Some(end),
         max_drawdown_recovery_date: None,
         max_drawdown_days: 1,
-        calmar_ratio: None,
+        calmar: None,
         information_ratio: None,
         daily_win_rate: None,
         total_fills: 1,
@@ -63,11 +63,12 @@ fn result() -> BacktestRunInput {
         trade_win_rate: None,
         profit_loss_ratio: None,
         avg_daily_turnover: None,
-        annualized_turnover: None,
-        avg_utilization: None,
+        turnover: None,
+        utilization: None,
         min_utilization: None,
         utilization_error: None,
-        total_cost_ratio: None,
+        capacity_wan: None,
+        cost_ratio: None,
         trades_per_year: None,
         total_commission: decimal("5.0000"),
         total_stamp_duty: Decimal::ZERO,
@@ -158,6 +159,7 @@ fn create_factor(store: &FactorStore, name: &str, formula: &str, parents: &[Stri
             parents,
             source: FactorSource::Manual,
             source_model: None,
+            is_composite: false,
         })
         .unwrap()
         .id
@@ -482,15 +484,15 @@ fn rejects_unsupported_versions() {
     drop(store);
     let conn = Connection::open(&path).unwrap();
     conn.execute(
-        "UPDATE schema_migrations SET version = 11 WHERE namespace = 'backtest' AND version = 10",
+        "UPDATE schema_migrations SET version = 12 WHERE namespace = 'backtest' AND version = 11",
         [],
     )
     .unwrap();
     assert!(matches!(
         BacktestStore::open_cli(&path),
         Err(BacktestStoreError::UnsupportedVersion {
-            found: 11,
-            supported: 10
+            found: 12,
+            supported: 11
         })
     ));
 }
@@ -785,4 +787,79 @@ fn migration_v5_to_v6_preserves_timing_and_supports_fractional_crypto() {
     assert_eq!(biz_json["mounted_factor_count"], 1);
     assert_eq!(biz_json["factor_single_flight_waits"], 1);
     assert_eq!(biz_json["market_cache_status"], "hit");
+}
+
+#[test]
+fn v10_to_v11_migration_backfills_phase_group_id() {
+    let mut conn = Connection::open_in_memory().unwrap();
+    conn.pragma_update(None, "foreign_keys", true).unwrap();
+    qsuite_storage::tasks::migrate_task_schema(&mut conn).unwrap();
+    qsuite_factor_store::migrate_factor_schema(&mut conn).unwrap();
+    qsuite_storage::sqlite::migrate_with(
+        &mut conn,
+        "backtest",
+        &BACKTEST_MIGRATIONS[..10],
+        |tx, m| {
+            if m.version == 7 {
+                converge_backtest_tasks_in(tx)?;
+            }
+            Ok::<_, BacktestStoreError>(())
+        },
+    )
+    .unwrap();
+    conn.execute_batch(
+        "INSERT INTO strategies(id,name,source_code,created_at,updated_at)
+         VALUES(1,'s1','', '2026-01-01','2026-01-01');
+         INSERT INTO strategy_builds(id,strategy_id,build_seq,source_code,source_sha256,meta_name,meta_version,meta_description,compile_duration_ms,created_at)
+         VALUES(1,1,1,'','h','s1','0.1','',10,'2026-01-01');
+         INSERT INTO tasks(task_id,kind,title,status,priority,enqueued_at,created_at,updated_at)
+         VALUES(10,'backtest','bt','queued',20,'2026-01-01','2026-01-01','2026-01-01');
+         INSERT INTO backtest_tasks(task_id,study_id,segment_seq,strategy_id,strategy_build_id,request_json)
+         VALUES(10,1,1,1,1,'{\"phase\":{\"group_id\":\"grp_legacy\",\"manifest_id\":\"m1\",\"offset\":0,\"count\":2}}');",
+    )
+    .unwrap();
+    migrate_backtest_schema(&mut conn).unwrap();
+    let group: Option<String> = conn
+        .query_row(
+            "SELECT phase_group_id FROM backtest_tasks WHERE task_id = 10",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(group.as_deref(), Some("grp_legacy"));
+}
+
+#[test]
+fn legacy_metrics_json_deserializes_to_canonical_fields() {
+    let mut legacy = serde_json::to_value(&result().metrics).unwrap();
+    let obj = legacy.as_object_mut().unwrap();
+    for (canon, old, val) in [
+        ("cagr", "annualized_return", 0.18),
+        ("volatility", "annualized_volatility", 0.22),
+        ("sharpe", "sharpe_ratio", 1.45),
+        ("sortino", "sortino_ratio", 2.10),
+        ("calmar", "calmar_ratio", 0.95),
+        ("turnover", "annualized_turnover", 3.2),
+        ("cost_ratio", "total_cost_ratio", 0.004),
+        ("utilization", "avg_utilization", 0.88),
+    ] {
+        obj.remove(canon);
+        obj.insert(old.into(), serde_json::json!(val));
+    }
+    obj.remove("capacity_wan");
+    let decoded: BacktestMetrics = serde_json::from_value(legacy).unwrap();
+    assert_eq!(decoded.cagr, Some(0.18));
+    assert_eq!(decoded.volatility, Some(0.22));
+    assert_eq!(decoded.sharpe, Some(1.45));
+    assert_eq!(decoded.sortino, Some(2.10));
+    assert_eq!(decoded.calmar, Some(0.95));
+    assert_eq!(decoded.turnover, Some(3.2));
+    assert_eq!(decoded.cost_ratio, Some(0.004));
+    assert_eq!(decoded.utilization, Some(0.88));
+    assert_eq!(decoded.capacity_wan, None);
+    let reencoded = serde_json::to_value(&decoded).unwrap();
+    assert!(reencoded.get("annualized_return").is_none());
+    assert!(reencoded.get("sharpe_ratio").is_none());
+    assert_eq!(reencoded["cagr"], 0.18);
+    assert_eq!(reencoded["sharpe"], 1.45);
 }

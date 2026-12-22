@@ -360,6 +360,31 @@ fn normalize_wait_reason_view(raw: Option<String>) -> Option<String> {
     })
 }
 
+fn slice_text_log(text: &str, offset: u64, limit: usize) -> super::LogChunk {
+    let bytes = text.as_bytes();
+    let file_size = bytes.len() as u64;
+    let start = usize::try_from(offset)
+        .unwrap_or(bytes.len())
+        .min(bytes.len());
+    let mut end = start.saturating_add(limit).min(bytes.len());
+    while end > start && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut safe_start = start;
+    while safe_start < end && !text.is_char_boundary(safe_start) {
+        safe_start += 1;
+    }
+    let content = text[safe_start..end].to_owned();
+    let next_offset = end as u64;
+    super::LogChunk {
+        content,
+        offset,
+        next_offset,
+        file_size,
+        eof: next_offset >= file_size,
+    }
+}
+
 fn parse_obj(raw: Option<String>) -> Value {
     raw.and_then(|s| serde_json::from_str::<Value>(&s).ok())
         .filter(Value::is_object)
@@ -367,7 +392,7 @@ fn parse_obj(raw: Option<String>) -> Value {
 }
 
 const TASK_FROM: &str = "FROM tasks t LEFT JOIN task_stats s USING(task_id) LEFT JOIN jobs j USING(task_id) LEFT JOIN gru_mining_runs g USING(task_id) LEFT JOIN gp_mining_runs gpr USING(task_id) LEFT JOIN factor_eval_tasks fe USING(task_id) LEFT JOIN curation_tasks ct ON ct.task_id=t.task_id LEFT JOIN studies st ON st.id=t.study_id LEFT JOIN mining_ranges mr ON mr.id=coalesce(j.mining_range_id,g.mining_range_id,gpr.mining_range_id,fe.mining_range_id)";
-const TASK: &str = "SELECT t.task_id,t.kind,t.title,t.study_id,coalesce(j.mining_range_id,g.mining_range_id,gpr.mining_range_id,fe.mining_range_id) mining_range_id,st.name study_name,mr.name range_name,t.source_task_id,t.submitted_by,t.priority,t.status,t.stage,t.wait_reason,t.wait_started_at,t.progress_done,t.progress_total,t.progress_unit,t.run_epoch,t.state_version,t.stop_reason,t.error_message,t.created_at,t.started_at,t.finished_at,t.updated_at,coalesce(s.total_core_secs,0) total_core_secs,coalesce(s.stage_durations_json,'{}') stage_durations_json,coalesce(s.biz_counters_json,'{}') biz_counters_json,coalesce(s.llm_input_tokens,0) llm_input_tokens,coalesce(s.llm_output_tokens,0) llm_output_tokens,coalesce(s.llm_cost_usd,'0') llm_cost_usd,j.total_cost job_total_cost,j.currency job_currency,ct.params_json curation_params_json,ct.summary_json curation_summary_json,ct.active_ms curation_active_ms,(SELECT r.id FROM backtest_tasks bt JOIN backtest_runs r ON r.id=bt.run_id WHERE t.kind='backtest' AND bt.task_id=t.task_id) bt_run_id,(SELECT fst.set_id FROM study_factor_set_tasks fst WHERE t.kind='factor_set' AND fst.task_id=t.task_id) fs_set_id FROM tasks t LEFT JOIN task_stats s USING(task_id) LEFT JOIN jobs j USING(task_id) LEFT JOIN gru_mining_runs g USING(task_id) LEFT JOIN gp_mining_runs gpr USING(task_id) LEFT JOIN factor_eval_tasks fe USING(task_id) LEFT JOIN curation_tasks ct ON ct.task_id=t.task_id LEFT JOIN studies st ON st.id=t.study_id LEFT JOIN mining_ranges mr ON mr.id=coalesce(j.mining_range_id,g.mining_range_id,gpr.mining_range_id,fe.mining_range_id)";
+const TASK: &str = "SELECT t.task_id,t.kind,t.title,t.study_id,coalesce(j.mining_range_id,g.mining_range_id,gpr.mining_range_id,fe.mining_range_id) mining_range_id,st.name study_name,mr.name range_name,t.source_task_id,t.submitted_by,t.priority,t.status,t.stage,t.wait_reason,t.wait_started_at,t.progress_done,t.progress_total,t.progress_unit,t.run_epoch,t.state_version,t.stop_reason,t.error_message,t.created_at,t.started_at,t.finished_at,t.updated_at,coalesce(s.total_core_secs,0) total_core_secs,coalesce(s.stage_durations_json,'{}') stage_durations_json,coalesce(s.biz_counters_json,'{}') biz_counters_json,coalesce(s.llm_input_tokens,0) llm_input_tokens,coalesce(s.llm_output_tokens,0) llm_output_tokens,coalesce(s.llm_cost_usd,'0') llm_cost_usd,j.total_cost job_total_cost,j.currency job_currency,ct.params_json curation_params_json,ct.summary_json curation_summary_json,ct.active_ms curation_active_ms,json_extract(fe.request_json, '$.kind') fe_request_kind,(SELECT r.id FROM backtest_tasks bt JOIN backtest_runs r ON r.id=bt.run_id WHERE t.kind='backtest' AND bt.task_id=t.task_id) bt_run_id,(SELECT fst.set_id FROM study_factor_set_tasks fst WHERE t.kind='factor_set' AND fst.task_id=t.task_id) fs_set_id FROM tasks t LEFT JOIN task_stats s USING(task_id) LEFT JOIN jobs j USING(task_id) LEFT JOIN gru_mining_runs g USING(task_id) LEFT JOIN gp_mining_runs gpr USING(task_id) LEFT JOIN factor_eval_tasks fe USING(task_id) LEFT JOIN curation_tasks ct ON ct.task_id=t.task_id LEFT JOIN studies st ON st.id=t.study_id LEFT JOIN mining_ranges mr ON mr.id=coalesce(j.mining_range_id,g.mining_range_id,gpr.mining_range_id,fe.mining_range_id)";
 
 fn decode_task_view(
     row: &rusqlite::Row<'_>,
@@ -434,6 +459,7 @@ fn decode_task_view(
     };
     let bt_run_id: Option<i64> = row.get("bt_run_id")?;
     let fs_set_id: Option<i64> = row.get("fs_set_id")?;
+    let fe_request_kind: Option<String> = row.get("fe_request_kind")?;
     let allowed_actions: Vec<TaskAction> = if actor.is_admin() {
         match (status, kind) {
             (TaskStatus::Running | TaskStatus::Queued, TaskKind::Curation | TaskKind::Gp) => {
@@ -489,9 +515,15 @@ fn decode_task_view(
             Some(rid) => format!("/api/mining-ranges/{rid}/gp-runs/{task_id}"),
             None => format!("/api/gp-runs/{task_id}"),
         },
-        TaskKind::FactorEval => match mining_range_id {
-            Some(rid) => format!("/api/mining-ranges/{rid}/factor-evals/fe_{task_id}"),
-            None => format!("/api/studies/{study_str}/factor-evals/fe_{task_id}"),
+        TaskKind::FactorEval => match fe_request_kind.as_deref() {
+            Some("factor_corr") => format!("/api/studies/{study_str}/factor-corrs/fc_{task_id}"),
+            Some("score_export") => {
+                format!("/api/studies/{study_str}/factor-score-exports/fe_{task_id}")
+            }
+            _ => match mining_range_id {
+                Some(rid) => format!("/api/mining-ranges/{rid}/factor-evals/fe_{task_id}"),
+                None => format!("/api/studies/{study_str}/factor-evals/fe_{task_id}"),
+            },
         },
         TaskKind::FactorSet => match fs_set_id {
             Some(id) => format!("/api/studies/{study_str}/factor-sets/{id}"),
@@ -598,6 +630,79 @@ impl TaskManager {
     }
     pub fn task_view_for(&self, actor: &TaskActor, id: i64) -> Result<TaskViewDto> {
         self.task_view_for_in(&self.db_pool().read(), actor, id)
+    }
+    pub async fn read_task_logs(
+        &self,
+        actor: &TaskActor,
+        id: i64,
+        offset: u64,
+        limit: u64,
+    ) -> Result<super::LogChunk> {
+        let dto = {
+            let actor = actor.clone();
+            self.blocking(move |m| m.task_view_for(&actor, id)).await?
+        };
+        let capped_limit = limit.clamp(1, 256 * 1024) as usize;
+        match dto.kind {
+            TaskKind::Backtest => {
+                let study = dto
+                    .study_id
+                    .ok_or(JobsError::NotFound("backtest task study"))?
+                    .to_string();
+                self.read_backtest_task_logs(study, id, offset, capped_limit as u64)
+                    .await
+            }
+            TaskKind::Combine => {
+                self.blocking(move |m| {
+                    let detail = m.factor_store().get_study_combine_run(id)?;
+                    Ok(slice_text_log(&detail.log_text, offset, capped_limit))
+                })
+                .await
+            }
+            _ => {
+                let actor = actor.clone();
+                self.blocking(move |m| {
+                    let events = m.task_event_page_for(
+                        &actor,
+                        id,
+                        &BTreeMap::from([("limit".to_owned(), "200".to_owned())]),
+                    )?;
+                    let mut lines: Vec<String> = events
+                        .items
+                        .into_iter()
+                        .rev()
+                        .map(|ev| {
+                            let status = ev
+                                .to_status
+                                .as_deref()
+                                .map(|s| format!(" -> {s}"))
+                                .unwrap_or_default();
+                            let stage = ev
+                                .stage
+                                .as_deref()
+                                .map(|s| format!(" [{s}]"))
+                                .unwrap_or_default();
+                            let wait = ev
+                                .wait_reason
+                                .as_deref()
+                                .map(|s| format!(" (wait={s})"))
+                                .unwrap_or_default();
+                            format!("{} {}{status}{stage}{wait}", ev.created_at, ev.event_kind)
+                        })
+                        .collect();
+                    if let Some(err) = dto.error_message.as_deref() {
+                        lines.push(format!("ERROR: {err}"));
+                    }
+                    let text = if lines.is_empty() {
+                        String::new()
+                    } else {
+                        format!("{}\n", lines.join("\n"))
+                    };
+                    Ok(slice_text_log(&text, offset, capped_limit))
+                })
+                .await
+            }
+        }
     }
     pub fn task_command(&self, id: i64, action: &str, body: &Value) -> Result<TaskViewDto> {
         self.task_command_for(&TaskActor::Admin, id, action, body)

@@ -307,7 +307,7 @@ function Quantiles({ data }: { data: QuantileSummary | null }) {
           </li>)}
         </ul>
         <p className="muted">首尾年化收益差 <span className="mono">{percent(data.top_bottom_spread_ann)}</span>
-          {'　'}单调性 <span className="mono">{metric(data.monotonicity_corr)}</span></p>
+          {'　'}单调性 <span className="mono">{metric(data.monotonicity)}</span></p>
       </>}
     </section>
   );
@@ -415,7 +415,7 @@ function Evaluations({ items }: { items: FactorEvalWithDetail[] }) {
         ['最大回撤', <span className="mono red">{percent(selected.max_drawdown)}</span>],
         ['Calmar', <span className="mono">{metric(selected.calmar)}</span>],
         ['双边换手', <span className="mono">{percent(selected.two_sided_turnover)}</span>],
-        ['单调性 / 胜率', <span className="mono">{metric(selected.monotonicity_corr)} / {percent(selected.win_days_ratio)}</span>],
+        ['单调性 / 胜率', <span className="mono">{metric(selected.monotonicity)} / {percent(selected.win_days_ratio)}</span>],
       ]} />
       <dl className="surface factor-config">
         {[

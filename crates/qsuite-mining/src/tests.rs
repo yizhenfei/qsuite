@@ -324,6 +324,7 @@ fn factor_record(id: i64, status: FactorStatus) -> FactorRecord {
         created_at: "2018-01-01".into(),
         updated_at: "2019-02-03".into(),
         parent_ids: vec![739_102],
+        is_composite: false,
     }
 }
 
@@ -695,7 +696,7 @@ fn boundary_report() -> FactorEvalReport {
                 ir: None,
             }),
             top_bottom_spread_ann: 0.0,
-            monotonicity_corr: Some(0.70),
+            monotonicity: Some(0.70),
         }),
         daily: vec![],
         ic_series: vec![],
@@ -761,7 +762,7 @@ fn quality_gate_reports_each_failed_threshold() {
         (LowRankIcIr, |r| r.rank_ic.annualized_ir = Some(0.999)),
         (LowRankIcTStat, |r| r.rank_ic.t_stat = Some(1.999)),
         (PoorMonotonicity, |r| {
-            r.quantiles.as_mut().unwrap().monotonicity_corr = Some(0.699)
+            r.quantiles.as_mut().unwrap().monotonicity = Some(0.699)
         }),
         (LowPortfolioIr, |r| r.portfolio.ir = Some(0.799)),
         (LowFitness, |r| r.portfolio.fitness = Some(0.249)),

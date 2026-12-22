@@ -16,6 +16,7 @@ struct PoolEntry {
     item: FactorSetItemSummary,
     eval_id: Option<i64>,
     accepted: bool,
+    is_composite: bool,
 }
 
 type Pool = BTreeMap<i64, PoolEntry>;
@@ -161,7 +162,14 @@ fn check_name(db: &Connection, sid: i64, name: &str, id: i64) -> Result<String> 
 
 fn validate(db: &Connection, sid: i64, s: &FactorSetFilterSpec) -> Result<()> {
     s.research.validate()?;
-    for id in [s.parent_set_id, s.secondary_set_id].into_iter().flatten() {
+    for id in [s.parent_set_id, s.secondary_set_id]
+        .into_iter()
+        .flatten()
+        .chain(s.exclude_set_ids.iter().copied())
+    {
+        if id <= 0 {
+            return Err(InvalidInput("set ids must be positive integers".into()));
+        }
         if !exists(db, sid, id)? {
             return Err(NotFound(format!("set #{id}")));
         }
@@ -179,12 +187,18 @@ fn validate(db: &Connection, sid: i64, s: &FactorSetFilterSpec) -> Result<()> {
             "include_ids and exclude_ids must be positive integers".into(),
         ));
     }
-    if !s.include_ids.is_empty() && !s.exclude_ids.is_empty() {
-        let excluded: HashSet<_> = s.exclude_ids.iter().copied().collect();
-        if s.include_ids.iter().any(|id| excluded.contains(id)) {
-            return Err(InvalidInput(
-                "include_ids and exclude_ids must not overlap".into(),
-            ));
+    if !s.include_ids.is_empty() && (!s.exclude_ids.is_empty() || !s.exclude_set_ids.is_empty()) {
+        let excluded = expand_excluded_ids(db, s)?;
+        let overlap: Vec<i64> = s
+            .include_ids
+            .iter()
+            .copied()
+            .filter(|id| excluded.contains(id))
+            .collect();
+        if !overlap.is_empty() {
+            return Err(InvalidInput(format!(
+                "include_ids conflicts with excluded factor IDs: {overlap:?}"
+            )));
         }
     }
     if [
@@ -308,7 +322,7 @@ fn pool(
             JOIN study_factor_sets fs ON fs.id=i.set_id WHERE fs.study_id=?1 AND (?2 IS NULL OR i.set_id=?2))"
     };
     let mut stmt = db.prepare(&format!(
-        "SELECT f.id,f.name,f.description,sf.status='accepted',c.rank_autocorr_1d
+        "SELECT f.id,f.name,f.description,sf.status='accepted',c.rank_autocorr_1d,f.is_composite
         FROM study_factors sf JOIN factors f ON f.id=sf.factor_id
         LEFT JOIN factor_curations c ON c.factor_id=f.id WHERE sf.study_id=?1 AND {filter}"
     ))?;
@@ -352,6 +366,7 @@ fn pool(
                 },
                 eval_id: ev.map(|e| e.eval_id),
                 accepted: r.get(3)?,
+                is_composite: r.get::<_, i64>(5)? != 0,
             },
         );
     }
@@ -546,21 +561,36 @@ fn summarize_cycle_mix(items: &[FactorSetItemSummary]) -> Option<String> {
     (fast + mid + slow > 0).then(|| format!("快 {fast} / 中 {mid} / 慢 {slow}"))
 }
 
+fn expand_excluded_ids(db: &Connection, s: &FactorSetFilterSpec) -> Result<HashSet<i64>> {
+    let mut excluded: HashSet<i64> = s.exclude_ids.iter().copied().collect();
+    if !s.exclude_set_ids.is_empty() {
+        let mut stmt =
+            db.prepare_cached("SELECT factor_id FROM study_factor_set_items WHERE set_id = ?")?;
+        for &set_id in &s.exclude_set_ids {
+            let rows = stmt.query_map([set_id], |r| r.get::<_, i64>(0))?;
+            for row in rows {
+                excluded.insert(row?);
+            }
+        }
+    }
+    Ok(excluded)
+}
+
 fn scalar_items(
     db: &Connection,
     s: &FactorSetFilterSpec,
     all: &Pool,
     stop: Option<&AtomicBool>,
 ) -> Result<(usize, Vec<FactorSetItemSummary>)> {
+    let allowed = |e: &PoolEntry| s.include_composites || !e.is_composite;
     let members = |id: Option<i64>| -> Result<BTreeSet<i64>> {
         let Some(id) = id else {
-            if s.accepted_only {
-                return Ok(all
-                    .iter()
-                    .filter_map(|(&fid, e)| e.accepted.then_some(fid))
-                    .collect());
-            }
-            return Ok(all.keys().copied().collect());
+            return Ok(all
+                .iter()
+                .filter_map(|(&fid, e)| {
+                    (allowed(e) && (!s.accepted_only || e.accepted)).then_some(fid)
+                })
+                .collect());
         };
         Ok(db
             .prepare("SELECT factor_id FROM study_factor_set_items WHERE set_id=?")?
@@ -570,7 +600,7 @@ fn scalar_items(
     check_stop(stop)?;
     let mut items: Vec<_> = if s.parent_set_id.is_none() && s.secondary_set_id.is_none() {
         all.values()
-            .filter(|e| !s.accepted_only || e.accepted)
+            .filter(|e| allowed(e) && (!s.accepted_only || e.accepted))
             .map(|e| e.item.clone())
             .collect()
     } else {
@@ -585,7 +615,7 @@ fn scalar_items(
             }
         }
         ids.iter()
-            .filter_map(|id| all.get(id).map(|e| e.item.clone()))
+            .filter_map(|id| all.get(id).filter(|e| allowed(e)).map(|e| e.item.clone()))
             .collect()
     };
     let source_count = items.len();
@@ -606,8 +636,8 @@ fn evaluate_set(
 ) -> Result<FactorSetPreview> {
     let (source_count, mut items) = scalar_items(db, s, all, stop)?;
     let metric_passed_count = items.len();
-    if !s.exclude_ids.is_empty() {
-        let excluded: HashSet<_> = s.exclude_ids.iter().copied().collect();
+    let excluded = expand_excluded_ids(db, s)?;
+    if !excluded.is_empty() {
         items.retain(|i| !excluded.contains(&i.factor_id));
     }
     if !s.include_ids.is_empty() {
@@ -615,12 +645,13 @@ fn evaluate_set(
         for id in &s.include_ids {
             if seen.insert(*id)
                 && let Some(e) = all.get(id)
+                && (s.include_composites || !e.is_composite)
             {
                 items.push(e.item.clone());
             }
         }
     }
-    sort(&mut items, s.priority);
+    sort(&mut items, s.sort_by);
 
     let selected_count = items.len();
     let mean_ir = mean(&items, |i| i.ir);
@@ -694,7 +725,7 @@ fn records(
         if include_items {
             populate_positive_year_ratios(db, &mut items, &all, None)?;
             populate_has_fingerprint(db, study, &mut items, None)?;
-            sort(&mut items, spec.priority);
+            sort(&mut items, spec.sort_by);
         }
         let status = readiness(r.get("status")?);
         let set = StudyFactorSetRecord {
@@ -741,8 +772,10 @@ fn records(
         if !include_items {
             items = Vec::new();
         }
+        let task_id = set.build_task_id;
         result.push(StudyFactorSetDetail {
             set,
+            task_id,
             factor_ids: items.iter().map(|i| i.factor_id).collect(),
             items,
         });
@@ -868,7 +901,10 @@ impl FactorStore {
             }
             let sid = study.id;
             let name = check_name(db, sid, &input.name, 0)?;
-            let spec = &input.spec;
+            let mut effective_spec = input.spec.clone();
+            let include_composites = input.include_composites || effective_spec.include_composites;
+            effective_spec.include_composites = include_composites;
+            let spec = &effective_spec;
             validate(db, sid, spec)?;
             if let Some(mid) = input.source_model_id {
                 let valid = db
@@ -885,34 +921,54 @@ impl FactorStore {
             let build = input.factor_ids.is_none()
                 && input.source_kind == FactorSetSourceKind::Derived
                 && spec.max_abs_rank_corr.is_some();
+            let excluded = expand_excluded_ids(db, spec)?;
             let (ids, frozen_candidates, metric_passed_count) = if let Some(ids) = &input.factor_ids
             {
+                let mut composite_ids = Vec::new();
                 for id in ids {
-                    if !all.contains_key(id) {
+                    let Some(entry) = all.get(id) else {
                         return Err(InvalidInput(format!(
                             "factor #{id} is not an evaluated or accepted expression in this study"
                         )));
+                    };
+                    if !include_composites && entry.is_composite {
+                        composite_ids.push(*id);
                     }
+                }
+                if !composite_ids.is_empty() {
+                    return Err(InvalidInput(format!(
+                        "composite factors are excluded by default (pass --include-composites / include_composites=true to allow): {composite_ids:?}"
+                    )));
                 }
                 (ids.iter().copied().collect(), Vec::new(), 0)
             } else if spec.exact_orthogonal {
+                let mut composite_ids = Vec::new();
                 for &id in &spec.include_ids {
-                    if !all.contains_key(&id) {
+                    let Some(entry) = all.get(&id) else {
                         return Err(InvalidInput(format!(
                             "include_ids factor #{id} is not an evaluated or accepted expression in this study"
                         )));
+                    };
+                    if !include_composites && entry.is_composite {
+                        composite_ids.push(id);
                     }
                 }
+                if !composite_ids.is_empty() {
+                    return Err(InvalidInput(format!(
+                        "include_ids contains composite factors (pass --include-composites / include_composites=true to allow): {composite_ids:?}"
+                    )));
+                }
                 let (_, mut items) = scalar_items(db, spec, &all, None)?;
-                let excluded: HashSet<_> = spec.exclude_ids.iter().copied().collect();
-                items.retain(|i| !excluded.contains(&i.factor_id));
+                if !excluded.is_empty() {
+                    items.retain(|i| !excluded.contains(&i.factor_id));
+                }
                 let mut seen: HashSet<_> = items.iter().map(|i| i.factor_id).collect();
                 for &id in &spec.include_ids {
                     if seen.insert(id) {
                         items.push(all[&id].item.clone());
                     }
                 }
-                sort(&mut items, spec.priority);
+                sort(&mut items, spec.sort_by);
                 if spec.max_abs_rank_corr.is_none()
                     && let Some(limit) = spec.max_factors
                 {
@@ -923,12 +979,26 @@ impl FactorStore {
                 let ids: BTreeSet<i64> = frozen_candidates.iter().copied().collect();
                 (ids, frozen_candidates, count)
             } else {
+                let mut composite_ids = Vec::new();
+                for &id in &spec.include_ids {
+                    if let Some(entry) = all.get(&id)
+                        && !include_composites
+                        && entry.is_composite
+                    {
+                        composite_ids.push(id);
+                    }
+                }
+                if !composite_ids.is_empty() {
+                    return Err(InvalidInput(format!(
+                        "include_ids contains composite factors (pass --include-composites / include_composites=true to allow): {composite_ids:?}"
+                    )));
+                }
                 let (_, mut items) = scalar_items(db, spec, &all, None)?;
-                sort(&mut items, spec.priority);
+                sort(&mut items, spec.sort_by);
                 let frozen_candidates: Vec<i64> = items.iter().map(|i| i.factor_id).collect();
                 let count = items.len();
                 let mut ids: BTreeSet<_> = items.into_iter().map(|i| i.factor_id).collect();
-                for id in &spec.exclude_ids {
+                for id in &excluded {
                     ids.remove(id);
                 }
                 ids.extend(
@@ -1201,7 +1271,7 @@ impl FactorStore {
                         .difference(&candidate_ids)
                         .filter_map(|id| all.get(id).map(|e| e.item.clone())),
                 );
-                sort(&mut items, spec.priority);
+                sort(&mut items, spec.sort_by);
                 for (rank, item) in items.into_iter().enumerate() {
                     let factor_id = item.factor_id;
                     final_rank.insert(factor_id, rank);
@@ -1229,7 +1299,7 @@ impl FactorStore {
                     .difference(&candidate_ids)
                     .filter_map(|id| all.get(id).map(|e| e.item.clone())),
             );
-            sort(&mut items, spec.priority);
+            sort(&mut items, spec.sort_by);
             for (rank, item) in items.into_iter().enumerate() {
                 let factor_id = item.factor_id;
                 final_rank.insert(factor_id, rank);

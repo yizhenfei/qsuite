@@ -136,8 +136,17 @@ mod tests {
         let mut view = EvalContext::fingerprint_fixture(&c);
         let security = view.panel.securities[0].clone();
         view.panel.securities.resize(width, security);
-        let dates: Vec<_> = (1..=n + 2)
-            .map(|d| format!("2024-01-{d:02}").parse().unwrap())
+        let dates: Vec<_> = (0..n + 2)
+            .map(|d| {
+                let (m, day) = if d < 31 {
+                    (1, d + 1)
+                } else if d < 60 {
+                    (2, d - 30)
+                } else {
+                    (3, d - 59)
+                };
+                format!("2024-{m:02}-{day:02}").parse().unwrap()
+            })
             .collect();
         view.panel.bar_times = dates
             .iter()
@@ -257,6 +266,47 @@ mod tests {
         c.ic_horizon = 1;
         let r = crate::research::summarize(&ctx, &sample, &c, &zero, None);
         assert!(r.ic_decay_5d.is_none());
+    }
+
+    #[test]
+    fn research_10d_and_20d_metrics_populated_on_sufficient_window() {
+        let (mut view, mut c) = fixture(45, 40);
+        view.panel.loaded.numeric.clear();
+        c.ic_horizon = 5;
+        for (t, p) in view.prices.iter_mut().enumerate() {
+            for (i, v) in p.iter_mut().enumerate() {
+                *v = 100.0 + (t as f64) * ((i + 1) as f64 * 0.05);
+            }
+        }
+        let signal: Vec<f64> = (0..45).flat_map(|_| (0..40).map(|i| i as f64)).collect();
+        let ctx = EvalContext(&view);
+        let sample = ctx.build_sample_from_factor_signal(&signal, 0).unwrap();
+        let direct = |h| {
+            let mut cfg = c.clone();
+            cfg.ic_horizon = h;
+            crate::sim::prepare_ic(&sample, &cfg, ctx.mode(), None)
+                .0
+                .summary(h)
+        };
+        let r = crate::research::summarize(&ctx, &sample, &c, &direct(5), None);
+        assert_eq!(r.rank_ic_1d, direct(1).mean);
+        assert_eq!(r.rank_ic_5d, direct(5).mean);
+        assert_eq!(r.rank_ic_10d, direct(10).mean);
+        assert_eq!(r.rank_ic_20d, direct(20).mean);
+        assert!(r.rank_ic_10d.unwrap() > 0.99);
+        assert!(r.rank_ic_20d.unwrap() > 0.99);
+        assert!(r.top5_ann_excess_10d.is_some());
+        assert!(r.top5_ir_10d.is_some());
+        assert!(r.top5_one_sided_turnover_10d.is_some());
+        assert!(r.top10_ann_excess_10d.is_some());
+        assert!(r.top10_ir_10d.is_some());
+        assert!(r.top10_one_sided_turnover_10d.is_some());
+        assert!(r.top5_ann_excess_20d.is_some());
+        assert!(r.top5_ir_20d.is_some());
+        assert!(r.top5_one_sided_turnover_20d.is_some());
+        assert!(r.top10_ann_excess_20d.is_some());
+        assert!(r.top10_ir_20d.is_some());
+        assert!(r.top10_one_sided_turnover_20d.is_some());
     }
 
     #[test]

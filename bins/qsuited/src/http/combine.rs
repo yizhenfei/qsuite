@@ -7,6 +7,10 @@ pub(super) fn routes() -> Router<JobManager> {
             get(list_combine_runs).post(start_combine_run),
         )
         .route(
+            "/studies/{target}/combine-runs/dry-run",
+            post(dry_run_combine_run),
+        )
+        .route(
             "/studies/{target}/combine-runs/{run_id}",
             get(get_combine_run),
         )
@@ -43,6 +47,14 @@ async fn list_combine_runs(
         sanitize_error_opt(&principal, &mut run.error_message);
     }
     Ok(Json(runs))
+}
+
+async fn dry_run_combine_run(
+    State(manager): State<JobManager>,
+    ApiPath(target): ApiPath<String>,
+    ApiJson(input): ApiJson<CreateStudyCombineRunInput>,
+) -> Result<Json<Value>, ApiError> {
+    Ok(Json(manager.dry_run_study_combine(target, input).await?))
 }
 
 async fn start_combine_run(

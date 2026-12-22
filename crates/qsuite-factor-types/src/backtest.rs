@@ -392,14 +392,18 @@ metrics_types! {
     #[serde(with = "exact_decimal")]
     final_equity: Decimal,
     total_return: Option<f64>,
-    annualized_return: Option<f64>,
+    #[serde(alias = "annualized_return")]
+    cagr: Option<f64>,
     benchmark_total_return: Option<f64>,
     benchmark_annualized_return: Option<f64>,
     excess_return: Option<f64>,
     annualized_excess_return: Option<f64>,
-    annualized_volatility: Option<f64>,
-    sharpe_ratio: Option<f64>,
-    sortino_ratio: Option<f64>,
+    #[serde(alias = "annualized_volatility")]
+    volatility: Option<f64>,
+    #[serde(alias = "sharpe_ratio")]
+    sharpe: Option<f64>,
+    #[serde(alias = "sortino_ratio")]
+    sortino: Option<f64>,
     max_drawdown: f64,
     #[serde(with = "optional_string")]
     max_drawdown_peak_date: Option<TradeDate>,
@@ -408,7 +412,8 @@ metrics_types! {
     #[serde(with = "optional_string")]
     max_drawdown_recovery_date: Option<TradeDate>,
     max_drawdown_days: usize,
-    calmar_ratio: Option<f64>,
+    #[serde(alias = "calmar_ratio")]
+    calmar: Option<f64>,
     information_ratio: Option<f64>,
     daily_win_rate: Option<f64>,
     total_fills: usize,
@@ -416,11 +421,16 @@ metrics_types! {
     trade_win_rate: Option<f64>,
     profit_loss_ratio: Option<f64>,
     avg_daily_turnover: Option<f64>,
-    annualized_turnover: Option<f64>,
-    avg_utilization: Option<f64>,
+    #[serde(alias = "annualized_turnover")]
+    turnover: Option<f64>,
+    #[serde(alias = "avg_utilization")]
+    utilization: Option<f64>,
     min_utilization: Option<f64>,
     utilization_error: Option<String>,
-    total_cost_ratio: Option<f64>,
+    #[serde(default)]
+    capacity_wan: Option<f64>,
+    #[serde(alias = "total_cost_ratio")]
+    cost_ratio: Option<f64>,
     trades_per_year: Option<f64>,
     #[serde(with = "exact_decimal")]
     total_commission: Decimal,

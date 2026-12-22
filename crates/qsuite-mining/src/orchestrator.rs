@@ -1743,6 +1743,7 @@ impl<'a> MineOrchestrator<'a> {
                                 parents: &[],
                                 source: FactorSource::Llm,
                                 source_model: Some(&self.config.llm.model),
+                                is_composite: false,
                             },
                             Some(session.mining_range_id),
                             false,
