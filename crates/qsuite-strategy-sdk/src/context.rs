@@ -695,6 +695,21 @@ impl AfterTradingContext<'_> {
 declare_phase_ctx!(FinishContext);
 impl_phase_base!(FinishContext);
 
+macro_rules! impl_phase_portfolio_read {
+    ($name:ident) => {
+        impl crate::portfolio::PortfolioReadContext for $name<'_> {
+            fn as_portfolio_reader(&self) -> &dyn StrategyContext {
+                self.inner
+            }
+        }
+    };
+}
+
+impl_phase_portfolio_read!(BeforeTradingContext);
+impl_phase_portfolio_read!(BarOpenContext);
+impl_phase_portfolio_read!(BarCloseContext);
+impl_phase_portfolio_read!(AfterTradingContext);
+
 fn target_qty(
     ctx: &mut (impl StrategyContext + ?Sized),
     symbol: Symbol,
