@@ -560,11 +560,31 @@ fn halted_bar_skips_matching_and_phase_views_hide_future_fields() {
             Ok(())
         }
         fn on_bar_close(&mut self, ctx: &mut BarCloseContext<'_>) -> StrategyResult<()> {
-            let b = ctx.bar(crypto_symbol(btc_perp().instrument_id)).unwrap();
+            let perp = crypto_symbol(btc_perp().instrument_id);
+            let b = ctx.bar(perp).unwrap();
             self.close_ok = b.high_opt().is_some()
                 && b.low_opt().is_some()
                 && b.close_opt().is_some()
                 && b.volume_opt().is_some();
+            // Exercise crypto StrategyContext futures/subportfolio stubs.
+            assert!(ctx.subportfolios().is_empty());
+            assert!(ctx.positions_in(1).is_empty());
+            assert!(ctx.future_positions(0).is_empty());
+            assert!(
+                ctx.future_position(0, perp, qsuite_strategy_sdk::PositionSide::Long)
+                    .is_none()
+            );
+            assert!(ctx.future_info(perp).is_none());
+            assert!(
+                ctx.dominant_future(qsuite_strategy_sdk::FutureProduct::If)
+                    .is_none()
+            );
+            assert!(ctx.future_bar(perp).is_none());
+            assert!(ctx.future_history(perp, 5).is_empty());
+            assert!(
+                ctx.transfer_cash(0, 1, qsuite_strategy_sdk::Money::cny_yuan(100))
+                    .is_err()
+            );
             Ok(())
         }
     }

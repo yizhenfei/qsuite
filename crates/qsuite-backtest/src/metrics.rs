@@ -80,9 +80,20 @@ pub(crate) fn calculate(
         activity.entry(date.year()).or_default().add_trade(pnl);
     }
     for event in settlement_events {
-        if let SettlementEvent::CorporateAction(action) = event {
-            total.dividend_tax += action.dividend_tax;
-            activity.entry(action.date.year()).or_default().dividend_tax += action.dividend_tax;
+        match event {
+            SettlementEvent::CorporateAction(action) => {
+                total.dividend_tax += action.dividend_tax;
+                activity.entry(action.date.year()).or_default().dividend_tax += action.dividend_tax;
+            }
+            SettlementEvent::FutureDelivery(ev) => {
+                total.commission += ev.commission;
+                activity.entry(ev.date.year()).or_default().commission += ev.commission;
+            }
+            SettlementEvent::FutureForceClose(ev) => {
+                total.commission += ev.commission;
+                activity.entry(ev.date.year()).or_default().commission += ev.commission;
+            }
+            SettlementEvent::Delist(_) | SettlementEvent::CashTransfer(_) => {}
         }
     }
     for order in &broker.orders {
@@ -102,7 +113,11 @@ pub(crate) fn calculate(
     };
     let first_held = rows
         .iter()
-        .find(|row| row.position_count > 0 || row.market_value > Decimal::ZERO)
+        .find(|row| {
+            row.position_count > 0
+                || row.market_value > Decimal::ZERO
+                || row.margin_used > Decimal::ZERO
+        })
         .map(|row| row.trade_date);
     let mut start = 0_usize;
     let yearly = rows
@@ -290,8 +305,11 @@ fn utilization(
     let mut sum = 0.0;
     let mut min: Option<f64> = None;
     for row in rows {
+        let deployed = row.market_value + row.margin_used;
         if row.total_equity <= Decimal::ZERO
-            || !(Decimal::ZERO..=row.total_equity).contains(&row.market_value)
+            || row.market_value < Decimal::ZERO
+            || row.margin_used < Decimal::ZERO
+            || (row.margin_used == Decimal::ZERO && row.market_value > row.total_equity)
         {
             return (
                 None,
@@ -302,7 +320,7 @@ fn utilization(
                 )),
             );
         }
-        let fraction = decimal_f64(row.market_value) / decimal_f64(row.total_equity);
+        let fraction = (decimal_f64(deployed) / decimal_f64(row.total_equity)).clamp(0.0, 1.0);
         sum += fraction;
         if first_held.is_some_and(|date| row.trade_date >= date) {
             min = Some(min.map_or(fraction, |v| v.min(fraction)));

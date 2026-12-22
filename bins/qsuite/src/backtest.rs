@@ -6,6 +6,31 @@ pub use compare::{multi_table, table};
 pub use sweep::table as sweep_table;
 mod export;
 
+fn parse_subportfolios(raw: &[String]) -> Result<Vec<Value>> {
+    let mut out = Vec::with_capacity(raw.len());
+    for entry in raw {
+        let (kind, cash) = entry.split_once(':').ok_or_else(|| {
+            CliError::invalid_argument("expected --subportfolio KIND:CASH (stock or index_futures)")
+        })?;
+        let kind = kind.trim().to_ascii_lowercase();
+        let cash = cash.trim();
+        if !matches!(kind.as_str(), "stock" | "index_futures") {
+            return Err(CliError::invalid_argument(format!(
+                "unknown subportfolio kind '{kind}' (expected stock or index_futures)"
+            ))
+            .into());
+        }
+        if cash.is_empty() || cash.starts_with('-') {
+            return Err(CliError::invalid_argument(format!(
+                "subportfolio cash must be non-negative: {cash}"
+            ))
+            .into());
+        }
+        out.push(json!({"kind": kind, "initial_cash": cash}));
+    }
+    Ok(out)
+}
+
 fn parse_factor_binding_pairs(raw: &[String]) -> Result<Vec<(String, String)>> {
     let mut seen = std::collections::HashSet::new();
     let mut out = Vec::with_capacity(raw.len());
@@ -271,6 +296,27 @@ pub enum Backtest {
         end: Option<String>,
         #[arg(long)]
         cash: Option<String>,
+        /// Repeatable subportfolio allocation in `<kind>:<cash>` format (`stock` or `index_futures`)
+        #[arg(long)]
+        subportfolio: Vec<String>,
+        /// Initial margin rate for CFFEX index futures (default 0.12)
+        #[arg(long)]
+        future_margin_rate: Option<String>,
+        /// Maintenance margin rate triggering forced liquidation (default 0.08)
+        #[arg(long)]
+        future_maintenance_margin_rate: Option<String>,
+        /// Open commission rate for index futures (default 0.000023)
+        #[arg(long)]
+        future_open_commission_rate: Option<String>,
+        /// Close-yesterday commission rate for index futures (default 0.000023)
+        #[arg(long)]
+        future_close_yesterday_commission_rate: Option<String>,
+        /// Close-today commission rate for index futures (default 0.00023)
+        #[arg(long)]
+        future_close_today_commission_rate: Option<String>,
+        /// Extra adverse ticks per index futures fill (default 1)
+        #[arg(long)]
+        future_slippage_ticks: Option<u32>,
         /// One-way slippage in basis points, added to ticks and clamped to price limits (default 0)
         #[arg(long, value_parser = slippage)]
         slippage_bps: Option<String>,
@@ -486,6 +532,13 @@ impl Backtest {
                 start,
                 end,
                 cash,
+                subportfolio,
+                future_margin_rate,
+                future_maintenance_margin_rate,
+                future_open_commission_rate,
+                future_close_yesterday_commission_rate,
+                future_close_today_commission_rate,
+                future_slippage_ticks,
                 slippage_bps,
                 slippage_ticks,
                 risk_free_rate,
@@ -497,12 +550,20 @@ impl Backtest {
                 wait: _,
             } => {
                 let factors = resolve_factor_bindings(c, factor)?;
+                let subportfolios = parse_subportfolios(&subportfolio)?;
                 let request = compact(json!({
                     "factor_bindings": factors,
                     "params": pairs(param)?,
                     "start_date": start,
                     "end_date": end,
                     "initial_cash": cash,
+                    "subportfolios": (!subportfolios.is_empty()).then_some(subportfolios),
+                    "future_margin_rate": future_margin_rate,
+                    "future_maintenance_margin_rate": future_maintenance_margin_rate,
+                    "future_open_commission_rate": future_open_commission_rate,
+                    "future_close_yesterday_commission_rate": future_close_yesterday_commission_rate,
+                    "future_close_today_commission_rate": future_close_today_commission_rate,
+                    "future_slippage_ticks": future_slippage_ticks,
                     "slippage_bps": slippage_bps,
                     "slippage_ticks": slippage_ticks,
                     "holdings_attribution": holdings_attribution || phase_sweep.is_some(),
@@ -1344,5 +1405,21 @@ mod tests {
         assert!(cmp.contains("#12"));
         assert!(cmp.contains("+15.0%"));
         assert!(cmp.contains("segment mismatch"));
+    }
+
+    #[test]
+    fn parse_subportfolios_validates_format_kind_and_cash() {
+        let parsed =
+            parse_subportfolios(&["stock:8000000".into(), "index_futures:2000000".into()]).unwrap();
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0]["kind"], "stock");
+        assert_eq!(parsed[0]["initial_cash"], "8000000");
+        assert_eq!(parsed[1]["kind"], "index_futures");
+        assert_eq!(parsed[1]["initial_cash"], "2000000");
+
+        assert!(parse_subportfolios(&["stock".into()]).is_err());
+        assert!(parse_subportfolios(&["bond:100".into()]).is_err());
+        assert!(parse_subportfolios(&["stock:-10".into()]).is_err());
+        assert!(parse_subportfolios(&["stock:".into()]).is_err());
     }
 }

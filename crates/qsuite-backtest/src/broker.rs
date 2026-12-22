@@ -1,18 +1,18 @@
 use std::collections::BTreeMap;
 
 use qsuite_core::{
-    CoreError, DailyBar, FeeType, PRICE_SCALE, SecurityInfo, TradeDate, TradeStatus, round_half_up,
-    round_to_tick_half_up,
+    CoreError, DailyBar, FeeType, FutureContract, FutureDailyBar, PRICE_SCALE, SecurityInfo,
+    TradeDate, TradeStatus, round_half_up, round_to_tick_half_up,
 };
 use qsuite_strategy_sdk::{
-    Currency, OrderId, OrderKind, OrderRequest, OrderStatus, Qty, RejectReason, Side,
-    StrategyResult, Symbol, TradingPhase, round_buy_qty,
+    Currency, OrderId, OrderKind, OrderRequest, OrderStatus, PositionEffect, PositionSide, Qty,
+    RejectReason, Side, StrategyResult, Symbol, TradingPhase, round_buy_qty,
 };
 use rust_decimal::Decimal;
 
 use crate::{
-    Account, BacktestConfig, BacktestError, FillFees, FillRecord, MarketView, OrderRecord,
-    StampDutyMode, account::amount,
+    Account, BacktestConfig, BacktestError, FillFees, FillRecord, FutureAccount, MarketView,
+    OrderRecord, StampDutyMode, SubPortfolio, account::amount,
 };
 
 #[derive(Default)]
@@ -78,6 +78,9 @@ impl Broker {
             avg_fill_price: None,
             status: OrderStatus::Pending,
             reject_reason: RejectReason::None,
+            subportfolio_index: request.subportfolio_index,
+            position_side: request.position_side,
+            position_effect: request.position_effect,
             tag: request.tag_str().to_owned(),
         });
         self.pending.push(index);
@@ -111,82 +114,214 @@ impl Broker {
     pub fn match_day(
         &mut self,
         market: &MarketView,
-        account: &mut Account,
+        subportfolios: &mut [SubPortfolio],
         config: &BacktestConfig,
         date: TradeDate,
     ) -> Result<Decimal, BacktestError> {
         let mut filled_volume = BTreeMap::new();
         let mut turnover = Decimal::ZERO;
         let mut batches = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
-        // Within each auction, sells fund buys and each side keeps submission order.
-        // Opening orders run before intraday touches so later sale proceeds cannot fund opening buys.
+        // Within each auction, sells/closes fund buys/opens and each side keeps submission order.
+        // Opening orders run before intraday touches so later proceeds cannot fund opening buys.
         for &index in &self.day_orders {
             let order = &self.orders[index];
-            if order.status == OrderStatus::Pending {
+            if order.status != OrderStatus::Pending {
+                continue;
+            }
+            let pindex = usize::from(order.subportfolio_index);
+            let is_future_sub = matches!(
+                subportfolios.get(pindex),
+                Some(SubPortfolio::IndexFutures(_))
+            );
+            let (intraday, is_opening_leg) = if is_future_sub {
+                let intraday = market
+                    .raw_future_bar_on(order.symbol, date)
+                    .is_some_and(|bar| {
+                        order.limit_price.is_some() && !open_matches_future(order, bar)
+                    });
+                let is_open = matches!(order.position_effect, PositionEffect::Open);
+                (intraday, is_open)
+            } else {
                 let intraday = market
                     .raw_bar_on(order.symbol, date)
                     .is_some_and(|bar| order.limit_price.is_some() && !open_matches(order, &bar));
-                let batch = 2 * usize::from(intraday) + usize::from(order.side == Side::Buy);
-                batches[batch].push(index);
-            }
+                (intraday, order.side == Side::Buy)
+            };
+            let batch = 2 * usize::from(intraday) + usize::from(is_opening_leg);
+            batches[batch].push(index);
         }
         for index in batches.into_iter().flatten() {
             let order = &mut self.orders[index];
-            match prepare_fill(order, market, account, config, date, &filled_volume)? {
-                Match::Fill(security, qty, price, value, fees) => {
-                    let fill = FillRecord {
-                        order_id: order.order_id,
-                        trade_date: date,
-                        symbol: order.symbol,
-                        side: order.side,
-                        qty,
-                        price,
-                        amount: value,
-                        commission: fees.commission,
-                        stamp_duty: fees.stamp_duty,
-                        transfer_fee: fees.transfer_fee,
-                        slippage_cost: fees.slippage_cost,
-                    };
-                    match order.side {
-                        Side::Buy => account.apply_buy_fill(
-                            security,
-                            date,
-                            fill.qty,
-                            fill.price,
-                            fees,
-                            Decimal::ZERO,
-                        )?,
-                        Side::Sell => {
-                            let prior_pnl = account.realized_pnl;
-                            account.apply_sell_fill(
-                                fill.symbol,
-                                fill.qty,
-                                fill.price,
-                                fees,
-                                false,
-                            )?;
-                            self.closed_trades
-                                .push((date, account.realized_pnl - prior_pnl));
+            let pindex = usize::from(order.subportfolio_index);
+            let Some(sub) = subportfolios.get_mut(pindex) else {
+                order.status = OrderStatus::Rejected;
+                order.reject_reason = RejectReason::SubPortfolioMismatch;
+                continue;
+            };
+            match sub {
+                SubPortfolio::Stock(account) => {
+                    if market.future_contract_core(order.symbol).is_some() {
+                        order.status = OrderStatus::Rejected;
+                        order.reject_reason = RejectReason::SubPortfolioMismatch;
+                        continue;
+                    }
+                    match prepare_fill(order, market, account, config, date, &filled_volume)? {
+                        Match::Fill(security, qty, price, value, fees) => {
+                            let fill = FillRecord {
+                                order_id: order.order_id,
+                                trade_date: date,
+                                symbol: order.symbol,
+                                side: order.side,
+                                qty,
+                                price,
+                                amount: value,
+                                commission: fees.commission,
+                                stamp_duty: fees.stamp_duty,
+                                transfer_fee: fees.transfer_fee,
+                                slippage_cost: fees.slippage_cost,
+                            };
+                            match order.side {
+                                Side::Buy => account.apply_buy_fill(
+                                    security,
+                                    date,
+                                    fill.qty,
+                                    fill.price,
+                                    fees,
+                                    Decimal::ZERO,
+                                )?,
+                                Side::Sell => {
+                                    let prior_pnl = account.realized_pnl;
+                                    account.apply_sell_fill(
+                                        fill.symbol,
+                                        fill.qty,
+                                        fill.price,
+                                        fees,
+                                        false,
+                                    )?;
+                                    self.closed_trades
+                                        .push((date, account.realized_pnl - prior_pnl));
+                                }
+                            }
+                            if config.max_volume_ratio > Decimal::ZERO {
+                                *filled_volume.entry(fill.symbol).or_default() += fill.qty;
+                            }
+                            turnover += fill.amount;
+                            order.filled_qty = fill.qty;
+                            order.avg_fill_price = Some(fill.price);
+                            order.status = if fill.qty == order.order_qty {
+                                OrderStatus::Filled
+                            } else {
+                                OrderStatus::PartiallyFilled
+                            };
+                            self.fills.push(fill);
                         }
+                        Match::Reject(reason) => {
+                            order.status = OrderStatus::Rejected;
+                            order.reject_reason = reason;
+                        }
+                        Match::Unfilled => order.status = OrderStatus::Cancelled,
                     }
-                    if config.max_volume_ratio > Decimal::ZERO {
-                        *filled_volume.entry(fill.symbol).or_default() += fill.qty;
+                }
+                SubPortfolio::IndexFutures(fut_account) => {
+                    match prepare_future_fill(
+                        order,
+                        market,
+                        fut_account,
+                        config,
+                        date,
+                        &filled_volume,
+                    )? {
+                        FutureMatch::Open(
+                            contract,
+                            qty,
+                            price,
+                            value,
+                            margin,
+                            commission,
+                            slip,
+                            pre_settle,
+                        ) => {
+                            fut_account.apply_open_fill(
+                                crate::futures_account::FutureOpenFill {
+                                    symbol: order.symbol,
+                                    contract,
+                                    side: order.position_side,
+                                    qty,
+                                    price,
+                                    margin,
+                                    commission,
+                                    slippage_cost: slip,
+                                    pre_settle,
+                                },
+                            )?;
+                            if config.max_volume_ratio > Decimal::ZERO {
+                                *filled_volume.entry(order.symbol).or_default() += qty;
+                            }
+                            turnover += value;
+                            order.filled_qty = qty;
+                            order.avg_fill_price = Some(price);
+                            order.status = if qty == order.order_qty {
+                                OrderStatus::Filled
+                            } else {
+                                OrderStatus::PartiallyFilled
+                            };
+                            self.fills.push(FillRecord {
+                                order_id: order.order_id,
+                                trade_date: date,
+                                symbol: order.symbol,
+                                side: order.side,
+                                qty,
+                                price,
+                                amount: value,
+                                commission,
+                                stamp_duty: Decimal::ZERO,
+                                transfer_fee: Decimal::ZERO,
+                                slippage_cost: slip,
+                            });
+                        }
+                        FutureMatch::Close(qty, price, value, slip) => {
+                            let (net_pnl, commission) = fut_account.apply_close_fill(
+                                order.symbol,
+                                order.position_side,
+                                order.position_effect,
+                                qty,
+                                price,
+                                config,
+                                slip,
+                            )?;
+                            self.closed_trades.push((date, net_pnl));
+                            if config.max_volume_ratio > Decimal::ZERO {
+                                *filled_volume.entry(order.symbol).or_default() += qty;
+                            }
+                            turnover += value;
+                            order.filled_qty = qty;
+                            order.avg_fill_price = Some(price);
+                            order.status = if qty == order.order_qty {
+                                OrderStatus::Filled
+                            } else {
+                                OrderStatus::PartiallyFilled
+                            };
+                            self.fills.push(FillRecord {
+                                order_id: order.order_id,
+                                trade_date: date,
+                                symbol: order.symbol,
+                                side: order.side,
+                                qty,
+                                price,
+                                amount: value,
+                                commission,
+                                stamp_duty: Decimal::ZERO,
+                                transfer_fee: Decimal::ZERO,
+                                slippage_cost: slip,
+                            });
+                        }
+                        FutureMatch::Reject(reason) => {
+                            order.status = OrderStatus::Rejected;
+                            order.reject_reason = reason;
+                        }
+                        FutureMatch::Unfilled => order.status = OrderStatus::Cancelled,
                     }
-                    turnover += fill.amount;
-                    order.filled_qty = fill.qty;
-                    order.avg_fill_price = Some(fill.price);
-                    order.status = if fill.qty == order.order_qty {
-                        OrderStatus::Filled
-                    } else {
-                        OrderStatus::PartiallyFilled
-                    };
-                    self.fills.push(fill);
                 }
-                Match::Reject(reason) => {
-                    order.status = OrderStatus::Rejected;
-                    order.reject_reason = reason;
-                }
-                Match::Unfilled => order.status = OrderStatus::Cancelled,
             }
         }
         self.pending
@@ -200,6 +335,151 @@ impl Broker {
                 self.orders[index].status = OrderStatus::Cancelled;
             }
         }
+    }
+}
+
+enum FutureMatch<'a> {
+    Open(
+        &'a FutureContract,
+        i64,
+        Decimal,
+        Decimal,
+        Decimal,
+        Decimal,
+        Decimal,
+        Decimal,
+    ),
+    Close(i64, Decimal, Decimal, Decimal),
+    Reject(RejectReason),
+    Unfilled,
+}
+
+fn open_matches_future(order: &OrderRecord, bar: &FutureDailyBar) -> bool {
+    order.limit_price.is_none_or(|limit| match order.side {
+        Side::Buy => bar.open <= limit,
+        Side::Sell => bar.open >= limit,
+    })
+}
+
+fn base_price_future(order: &OrderRecord, bar: &FutureDailyBar) -> Option<Decimal> {
+    if open_matches_future(order, bar) {
+        return Some(bar.open);
+    }
+    order.limit_price.filter(|&limit| match order.side {
+        Side::Buy => bar.low <= limit,
+        Side::Sell => bar.high >= limit,
+    })
+}
+
+fn prepare_future_fill<'a>(
+    order: &OrderRecord,
+    market: &'a MarketView,
+    account: &FutureAccount,
+    config: &BacktestConfig,
+    date: TradeDate,
+    filled_volume: &BTreeMap<Symbol, i64>,
+) -> Result<FutureMatch<'a>, BacktestError> {
+    use RejectReason::*;
+
+    let Some(contract) = market.future_contract_core(order.symbol) else {
+        return Ok(FutureMatch::Reject(SubPortfolioMismatch));
+    };
+    if date < contract.list_date || date > contract.delist_date {
+        return Ok(FutureMatch::Reject(NotListedOrDelisted));
+    }
+    let Some(bar) = market.raw_future_bar_on(order.symbol, date) else {
+        return Ok(FutureMatch::Reject(NotListedOrDelisted));
+    };
+    let expected_side = match (order.position_effect, order.position_side) {
+        (PositionEffect::Open, PositionSide::Long) => Side::Buy,
+        (PositionEffect::Open, PositionSide::Short) => Side::Sell,
+        (
+            PositionEffect::Close | PositionEffect::CloseToday | PositionEffect::CloseYesterday,
+            PositionSide::Long,
+        ) => Side::Sell,
+        (
+            PositionEffect::Close | PositionEffect::CloseToday | PositionEffect::CloseYesterday,
+            PositionSide::Short,
+        ) => Side::Buy,
+        (PositionEffect::Auto, _) => return Ok(FutureMatch::Reject(SubPortfolioMismatch)),
+    };
+    if order.side != expected_side {
+        return Ok(FutureMatch::Reject(SubPortfolioMismatch));
+    }
+
+    let is_open = order.position_effect == PositionEffect::Open;
+    let mut qty = order.order_qty;
+    if !is_open {
+        let closeable =
+            account.closeable_qty(order.symbol, order.position_side, order.position_effect);
+        if qty > closeable {
+            return Ok(FutureMatch::Reject(InsufficientSellableQty));
+        }
+    }
+
+    if order
+        .limit_price
+        .is_some_and(|p| p < bar.limit_down || p > bar.limit_up)
+    {
+        return Ok(FutureMatch::Reject(PriceOutOfLimit));
+    }
+    let base = base_price_future(order, bar);
+    match order.side {
+        Side::Buy if bar.low >= bar.limit_up || base.is_some_and(|p| p >= bar.limit_up) => {
+            return Ok(FutureMatch::Reject(LimitUpBlocked));
+        }
+        Side::Sell if bar.high <= bar.limit_down || base.is_some_and(|p| p <= bar.limit_down) => {
+            return Ok(FutureMatch::Reject(LimitDownBlocked));
+        }
+        _ => {}
+    }
+    let Some(base) = base else {
+        return Ok(FutureMatch::Unfilled);
+    };
+
+    if config.max_volume_ratio > Decimal::ZERO {
+        let limit = participation_limit(bar.volume, config.max_volume_ratio);
+        qty = qty.min(limit - filled_volume.get(&order.symbol).copied().unwrap_or(0));
+    }
+    if bar.volume <= 0 || qty <= 0 {
+        return Ok(FutureMatch::Reject(ZeroVolume));
+    }
+
+    let offset = contract.tick_size * Decimal::from(config.future_slippage_ticks);
+    let shifted = match order.side {
+        Side::Buy => base + offset,
+        Side::Sell => base - offset,
+    };
+    let price =
+        round_to_tick_half_up(shifted, contract.tick_size)?.clamp(bar.limit_down, bar.limit_up);
+    if price <= Decimal::ZERO {
+        return Ok(FutureMatch::Reject(PriceOutOfLimit));
+    }
+    let mult = Decimal::from(contract.multiplier);
+    let value = round_half_up(price * Decimal::from(qty) * mult, PRICE_SCALE)?;
+    let slip = round_half_up(
+        (price - base).abs() * Decimal::from(qty) * mult,
+        PRICE_SCALE,
+    )?;
+
+    if is_open {
+        let margin = round_half_up(value * config.future_margin_rate, PRICE_SCALE)?;
+        let commission = round_half_up(value * config.future_open_commission_rate, PRICE_SCALE)?;
+        if account.available_cash < margin + commission {
+            return Ok(FutureMatch::Reject(InsufficientMargin));
+        }
+        Ok(FutureMatch::Open(
+            contract,
+            qty,
+            price,
+            value,
+            margin,
+            commission,
+            slip,
+            bar.pre_settle,
+        ))
+    } else {
+        Ok(FutureMatch::Close(qty, price, value, slip))
     }
 }
 

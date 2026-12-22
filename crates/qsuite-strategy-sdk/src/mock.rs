@@ -25,6 +25,12 @@ pub struct MockContext {
     queried_slots: RefCell<BTreeSet<String>>,
     account: AccountView,
     positions: Vec<PositionView>,
+    subportfolios: Vec<SubPortfolioView>,
+    future_positions: Vec<Vec<FuturePositionView>>,
+    future_infos: BTreeMap<Symbol, FutureInfoView>,
+    dominant_futures: BTreeMap<FutureProduct, Symbol>,
+    future_bars_by_day: Vec<BTreeMap<Symbol, FutureBarView>>,
+    future_history: BTreeMap<Symbol, Vec<FutureBarView>>,
     open_orders: Vec<OrderView>,
     today_orders: Vec<OrderView>,
     today_fills: Vec<FillView>,
@@ -73,6 +79,26 @@ impl MockContext {
                 cumulative_funding: Money::zero(Currency::Cny, 4),
             },
             positions: Vec::new(),
+            subportfolios: vec![SubPortfolioView {
+                index: 0,
+                kind: SubPortfolioKind::Stock,
+                initial_cash: Money::cny_yuan(1_000_000),
+                available_cash: Money::cny_yuan(1_000_000),
+                frozen_cash: Money::zero(Currency::Cny, 4),
+                margin_used: Money::zero(Currency::Cny, 4),
+                available_margin: Money::cny_yuan(1_000_000),
+                market_value: Money::zero(Currency::Cny, 4),
+                long_notional: Money::zero(Currency::Cny, 4),
+                short_notional: Money::zero(Currency::Cny, 4),
+                total_equity: Money::cny_yuan(1_000_000),
+                realized_pnl: Money::zero(Currency::Cny, 4),
+                unrealized_pnl: Money::zero(Currency::Cny, 4),
+            }],
+            future_positions: vec![Vec::new()],
+            future_infos: BTreeMap::new(),
+            dominant_futures: BTreeMap::new(),
+            future_bars_by_day: vec![BTreeMap::new(); count],
+            future_history: BTreeMap::new(),
             open_orders: Vec::new(),
             today_orders: Vec::new(),
             today_fills: Vec::new(),
@@ -333,6 +359,90 @@ impl MockContext {
         self.account.initial_cash = cash;
         self.account.available_cash = cash;
         self.account.total_equity = cash;
+        if let Some(sub) = self.subportfolios.first_mut() {
+            sub.initial_cash = cash;
+            sub.available_cash = cash;
+            sub.available_margin = cash;
+            sub.total_equity = cash;
+        }
+    }
+
+    pub fn with_futures_subportfolio(mut self, cash: Money) -> Self {
+        let index = self.subportfolios.len() as u8;
+        let zero = Money::zero(cash.currency, cash.scale);
+        self.subportfolios.push(SubPortfolioView {
+            index,
+            kind: SubPortfolioKind::IndexFutures,
+            initial_cash: cash,
+            available_cash: cash,
+            frozen_cash: zero,
+            margin_used: zero,
+            available_margin: cash,
+            market_value: zero,
+            long_notional: zero,
+            short_notional: zero,
+            total_equity: cash,
+            realized_pnl: zero,
+            unrealized_pnl: zero,
+        });
+        self.future_positions.push(Vec::new());
+        if let Ok(total) = self.account.total_equity.checked_add(cash) {
+            self.account.initial_cash = total;
+            self.account.total_equity = total;
+        }
+        if let Ok(avail) = self.account.available_cash.checked_add(cash) {
+            self.account.available_cash = avail;
+            self.account.available_margin = avail;
+        }
+        self
+    }
+
+    pub fn add_future(&mut self, info: FutureInfoView, bars: Vec<FutureBarView>) {
+        self.dominant_futures.insert(info.product, info.symbol);
+        self.future_infos.insert(info.symbol, info);
+        for (di, bar) in bars.iter().enumerate() {
+            if let Some(day) = self.future_bars_by_day.get_mut(di) {
+                day.insert(info.symbol, *bar);
+            }
+        }
+        self.future_history.insert(info.symbol, bars);
+    }
+
+    pub fn set_future_position(&mut self, pindex: usize, pos: FuturePositionView) {
+        if let Some(list) = self.future_positions.get_mut(pindex) {
+            if let Some(existing) = list
+                .iter_mut()
+                .find(|p| p.symbol == pos.symbol && p.side == pos.side)
+            {
+                *existing = pos;
+            } else {
+                list.push(pos);
+            }
+        }
+    }
+
+    pub fn set_open_orders(&mut self, orders: Vec<OrderView>) {
+        self.open_orders = orders;
+    }
+
+    fn masked_future_bar(&self, mut bar: FutureBarView) -> FutureBarView {
+        let include_close = matches!(
+            self.phase,
+            TradingPhase::OnBarClose | TradingPhase::AfterTrading
+        );
+        if self.phase == TradingPhase::BeforeTrading {
+            bar.open = Price::NONE;
+        }
+        if !include_close {
+            bar.high = Price::NONE;
+            bar.low = Price::NONE;
+            bar.close = Price::NONE;
+            bar.settle = Price::NONE;
+            bar.volume = Qty::NONE;
+            bar.amount = Money::NONE;
+            bar.open_interest = Qty::NONE;
+        }
+        bar
     }
 
     pub fn submitted_orders(&self) -> &[OrderRequest] {
@@ -501,6 +611,56 @@ impl StrategyContext for MockContext {
     fn positions(&self) -> &[PositionView] {
         &self.positions
     }
+    fn subportfolios(&self) -> &[SubPortfolioView] {
+        &self.subportfolios
+    }
+    fn positions_in(&self, pindex: usize) -> &[PositionView] {
+        if pindex == 0 { &self.positions } else { &[] }
+    }
+    fn future_positions(&self, pindex: usize) -> &[FuturePositionView] {
+        self.future_positions.get(pindex).map_or(&[], Vec::as_slice)
+    }
+    fn future_position(
+        &self,
+        pindex: usize,
+        symbol: Symbol,
+        side: PositionSide,
+    ) -> Option<FuturePositionView> {
+        self.future_positions
+            .get(pindex)?
+            .iter()
+            .find(|p| p.symbol == symbol && p.side == side)
+            .copied()
+    }
+    fn future_info(&self, symbol: Symbol) -> Option<FutureInfoView> {
+        self.future_infos.get(&symbol).copied()
+    }
+    fn dominant_future(&self, product: FutureProduct) -> Option<Symbol> {
+        self.dominant_futures.get(&product).copied()
+    }
+    fn future_bar(&self, symbol: Symbol) -> Option<FutureBarView> {
+        if self.phase == TradingPhase::Init || self.phase == TradingPhase::Finish {
+            return None;
+        }
+        self.future_bars_by_day
+            .get(self.day_idx)?
+            .get(&symbol)
+            .copied()
+            .map(|b| self.masked_future_bar(b))
+    }
+    fn future_history(&self, symbol: Symbol, count: usize) -> &[FutureBarView] {
+        let Some(rows) = self.future_history.get(&symbol) else {
+            return &[];
+        };
+        let end = self.day_idx
+            + usize::from(matches!(
+                self.phase,
+                TradingPhase::OnBarClose | TradingPhase::AfterTrading | TradingPhase::Finish
+            ));
+        let end = end.min(rows.len());
+        let start = end.saturating_sub(count);
+        &rows[start..end]
+    }
     fn open_orders(&self) -> &[OrderView] {
         &self.open_orders
     }
@@ -530,6 +690,43 @@ impl StrategyContext for MockContext {
     }
     fn cancel_order(&mut self, order_id: OrderId) -> StrategyResult<()> {
         self.cancelled_orders.push(order_id);
+        Ok(())
+    }
+    fn transfer_cash(
+        &mut self,
+        from_pindex: usize,
+        to_pindex: usize,
+        amount: Money,
+    ) -> StrategyResult<()> {
+        if from_pindex == to_pindex {
+            return Err("source and destination subportfolios must differ".into());
+        }
+        if !amount.is_positive() {
+            return Err("transfer amount must be positive".into());
+        }
+        if from_pindex >= self.subportfolios.len() || to_pindex >= self.subportfolios.len() {
+            return Err("subportfolio index out of range".into());
+        }
+        let available = self.subportfolios[from_pindex].available_cash;
+        let next_from = available.checked_sub(amount)?;
+        if next_from.is_negative() {
+            return Err("insufficient cash for transfer".into());
+        }
+        let next_to = self.subportfolios[to_pindex]
+            .available_cash
+            .checked_add(amount)?;
+        let from_eq = self.subportfolios[from_pindex]
+            .total_equity
+            .checked_sub(amount)?;
+        let to_eq = self.subportfolios[to_pindex]
+            .total_equity
+            .checked_add(amount)?;
+        self.subportfolios[from_pindex].available_cash = next_from;
+        self.subportfolios[from_pindex].available_margin = next_from;
+        self.subportfolios[from_pindex].total_equity = from_eq;
+        self.subportfolios[to_pindex].available_cash = next_to;
+        self.subportfolios[to_pindex].available_margin = next_to;
+        self.subportfolios[to_pindex].total_equity = to_eq;
         Ok(())
     }
     fn log(&mut self, level: LogLevel, message: &str) {

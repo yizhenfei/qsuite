@@ -7,7 +7,7 @@ use std::{
     str,
 };
 
-pub const ABI_VERSION: u32 = 4;
+pub const ABI_VERSION: u32 = 5;
 pub const PRICE_SCALE_FACTOR: i64 = 10_000;
 pub const CRYPTO_PRICE_SCALE: u8 = 4;
 pub const CRYPTO_QTY_SCALE: u8 = 8;
@@ -364,7 +364,7 @@ macro_rules! abi_enums {
     ($(enum $name:ident { $($variant:ident = $value:literal),+ $(,)? })+) => {
         $(
             #[repr(u8)]
-            #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+            #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
             pub enum $name { $($variant = $value),+ }
             impl AbiLayout for $name {
                 const FINGERPRINT: u64 = {
@@ -422,16 +422,20 @@ abi_enums! {
         InsufficientSellableQty = 4, InsufficientCash = 5, LimitUpBlocked = 6,
         LimitDownBlocked = 7, PriceOutOfLimit = 8, ZeroVolume = 9, InvalidPhase = 10,
         CurrencyMismatch = 11, ReduceOnlyRejected = 12, PostOnlyRejected = 13,
-        InsufficientMargin = 14,
+        InsufficientMargin = 14, SubPortfolioMismatch = 15,
     }
     enum LogLevel { Debug = 0, Info = 1, Warn = 2, Error = 3 }
-    enum SecurityType { Stock = 1, Etf = 2, Index = 3, CryptoSpot = 4, CryptoPerp = 8 }
-    enum Exchange { Sse = 1, Szse = 2, Binance = 3 }
-    enum Board { Main = 1, ChiNext = 2, Star = 3, Etf = 4, Index = 5, CryptoSpot = 6, CryptoPerp = 7 }
+    enum SecurityType { Stock = 1, Etf = 2, Index = 3, CryptoSpot = 4, CryptoPerp = 8, IndexFuture = 16 }
+    enum Exchange { Sse = 1, Szse = 2, Binance = 3, Cffex = 4 }
+    enum Board { Main = 1, ChiNext = 2, Star = 3, Etf = 4, Index = 5, CryptoSpot = 6, CryptoPerp = 7, IndexFuture = 8 }
     enum SettlementCycle { T0 = 0, T1 = 1 }
-    enum FeeType { Stock = 1, Etf = 2, MoneyMarketEtf = 3, CryptoSpot = 4, CryptoPerp = 5 }
+    enum FeeType { Stock = 1, Etf = 2, MoneyMarketEtf = 3, CryptoSpot = 4, CryptoPerp = 5, IndexFuture = 6 }
     enum TradeStatus { Trading = 1, Suspended = 2, Halted = 3 }
     enum RiskStatus { Normal = 0, St = 1, Delisting = 2 }
+    enum FutureProduct { If = 1, Ih = 2, Ic = 3, Im = 4 }
+    enum SubPortfolioKind { Stock = 1, IndexFutures = 2 }
+    enum PositionSide { Long = 0, Short = 1 }
+    enum PositionEffect { Auto = 0, Open = 1, Close = 2, CloseToday = 3, CloseYesterday = 4 }
 }
 
 impl Currency {
@@ -1111,17 +1115,45 @@ abi_structs! {
     struct OrderRequest {
         symbol: Symbol, side: Side, qty: Qty, order_kind: OrderKind, limit_price: Price,
         reduce_only: bool, post_only: bool,
+        subportfolio_index: u8, position_side: PositionSide, position_effect: PositionEffect,
         tag: [u8; 32], tag_len: u8,
     }
     struct OrderView {
         order_id: OrderId, symbol: Symbol, side: Side, order_kind: OrderKind, limit_price: Price,
         order_qty: Qty, filled_qty: Qty, avg_fill_price: Price, status: OrderStatus,
-        reject_reason: u8, reduce_only: bool, post_only: bool, tag: [u8; 32], tag_len: u8,
+        reject_reason: u8, reduce_only: bool, post_only: bool,
+        subportfolio_index: u8, position_side: PositionSide, position_effect: PositionEffect,
+        tag: [u8; 32], tag_len: u8,
     }
     struct FillView {
         order_id: OrderId, trade_date: DateInt, time_ms: i64, symbol: Symbol, side: Side, qty: Qty,
         price: Price, amount: Money, commission: Money, stamp_duty: Money, transfer_fee: Money,
         liquidity_role: LiquidityRole, realized_pnl: Money,
+    }
+    struct SubPortfolioView {
+        index: u8, kind: SubPortfolioKind,
+        initial_cash: Money, available_cash: Money, frozen_cash: Money,
+        margin_used: Money, available_margin: Money, market_value: Money,
+        long_notional: Money, short_notional: Money,
+        total_equity: Money, realized_pnl: Money, unrealized_pnl: Money,
+    }
+    struct FutureInfoView {
+        symbol: Symbol, product: FutureProduct, underlying_index: Symbol,
+        multiplier: i32, tick_size: Price,
+        list_date: DateInt, delist_date: DateInt, last_delivery_date: DateInt,
+    }
+    struct FutureBarView {
+        symbol: Symbol, trade_date: DateInt,
+        pre_close: Price, pre_settle: Price,
+        open: Price, high: Price, low: Price, close: Price, settle: Price,
+        volume: Qty, amount: Money, open_interest: Qty,
+        limit_up: Price, limit_down: Price,
+    }
+    struct FuturePositionView {
+        subportfolio_index: u8, symbol: Symbol, side: PositionSide,
+        total_qty: Qty, yesterday_qty: Qty, today_qty: Qty, multiplier: i32,
+        avg_open_price: Price, pre_settle: Price, last_price: Price,
+        notional_value: Money, margin_used: Money, unrealized_pnl: Money,
     }
 }
 
@@ -1289,9 +1321,95 @@ impl OrderRequest {
             limit_price,
             reduce_only: false,
             post_only: false,
+            subportfolio_index: 0,
+            position_side: PositionSide::Long,
+            position_effect: PositionEffect::Auto,
             tag: [0; 32],
             tag_len: 0,
         }
+    }
+
+    pub const fn with_subportfolio(mut self, subportfolio_index: u8) -> Self {
+        self.subportfolio_index = subportfolio_index;
+        self
+    }
+
+    pub const fn future_open(
+        symbol: Symbol,
+        position_side: PositionSide,
+        lots: i64,
+        order_type: OrderType,
+    ) -> Self {
+        let side = match position_side {
+            PositionSide::Long => Side::Buy,
+            PositionSide::Short => Side::Sell,
+        };
+        let mut req = Self::new(symbol, side, Qty::shares(lots), order_type);
+        req.position_side = position_side;
+        req.position_effect = PositionEffect::Open;
+        req
+    }
+
+    pub const fn future_close(
+        symbol: Symbol,
+        position_side: PositionSide,
+        lots: i64,
+        order_type: OrderType,
+    ) -> Self {
+        Self::future_close_with_effect(
+            symbol,
+            position_side,
+            PositionEffect::Close,
+            lots,
+            order_type,
+        )
+    }
+
+    pub const fn future_close_today(
+        symbol: Symbol,
+        position_side: PositionSide,
+        lots: i64,
+        order_type: OrderType,
+    ) -> Self {
+        Self::future_close_with_effect(
+            symbol,
+            position_side,
+            PositionEffect::CloseToday,
+            lots,
+            order_type,
+        )
+    }
+
+    pub const fn future_close_yesterday(
+        symbol: Symbol,
+        position_side: PositionSide,
+        lots: i64,
+        order_type: OrderType,
+    ) -> Self {
+        Self::future_close_with_effect(
+            symbol,
+            position_side,
+            PositionEffect::CloseYesterday,
+            lots,
+            order_type,
+        )
+    }
+
+    const fn future_close_with_effect(
+        symbol: Symbol,
+        position_side: PositionSide,
+        effect: PositionEffect,
+        lots: i64,
+        order_type: OrderType,
+    ) -> Self {
+        let side = match position_side {
+            PositionSide::Long => Side::Sell,
+            PositionSide::Short => Side::Buy,
+        };
+        let mut req = Self::new(symbol, side, Qty::shares(lots), order_type);
+        req.position_side = position_side;
+        req.position_effect = effect;
+        req
     }
 
     pub const fn with_reduce_only(mut self, reduce_only: bool) -> Self {
@@ -1688,5 +1806,130 @@ impl IndexBarOpenView {
         } else {
             Some(self.0.open)
         }
+    }
+}
+
+macro_rules! opt_accessor {
+    ($method:ident: $field:ident -> $ty:ty) => {
+        pub const fn $method(&self) -> Option<$ty> {
+            if self.$field.is_none() {
+                None
+            } else {
+                Some(self.$field)
+            }
+        }
+    };
+}
+
+impl FutureBarView {
+    opt_accessor!(pre_close_opt: pre_close -> Price);
+    opt_accessor!(pre_settle_opt: pre_settle -> Price);
+    opt_accessor!(open_opt: open -> Price);
+    opt_accessor!(high_opt: high -> Price);
+    opt_accessor!(low_opt: low -> Price);
+    opt_accessor!(close_opt: close -> Price);
+    opt_accessor!(settle_opt: settle -> Price);
+    opt_accessor!(volume_opt: volume -> Qty);
+    opt_accessor!(amount_opt: amount -> Money);
+    opt_accessor!(open_interest_opt: open_interest -> Qty);
+    opt_accessor!(limit_up_opt: limit_up -> Price);
+    opt_accessor!(limit_down_opt: limit_down -> Price);
+
+    pub const fn ref_price(&self) -> Option<Price> {
+        if let Some(p) = self.settle_opt() {
+            Some(p)
+        } else if let Some(p) = self.close_opt() {
+            Some(p)
+        } else if let Some(p) = self.open_opt() {
+            Some(p)
+        } else {
+            self.pre_settle_opt()
+        }
+    }
+}
+
+/// 盘前股指期货视图：阻断 `open/high/low/close/settle/volume/amount/open_interest` 读取。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PreOpenFutureBarView(FutureBarView);
+
+impl PreOpenFutureBarView {
+    pub(crate) const fn from_view(view: FutureBarView) -> Self {
+        Self(view)
+    }
+    pub const fn symbol(&self) -> Symbol {
+        self.0.symbol
+    }
+    pub const fn trade_date(&self) -> DateInt {
+        self.0.trade_date
+    }
+    pub const fn pre_close(&self) -> Price {
+        self.0.pre_close
+    }
+    pub const fn pre_close_opt(&self) -> Option<Price> {
+        self.0.pre_close_opt()
+    }
+    pub const fn pre_settle(&self) -> Price {
+        self.0.pre_settle
+    }
+    pub const fn pre_settle_opt(&self) -> Option<Price> {
+        self.0.pre_settle_opt()
+    }
+    pub const fn limit_up(&self) -> Price {
+        self.0.limit_up
+    }
+    pub const fn limit_up_opt(&self) -> Option<Price> {
+        self.0.limit_up_opt()
+    }
+    pub const fn limit_down(&self) -> Price {
+        self.0.limit_down
+    }
+    pub const fn limit_down_opt(&self) -> Option<Price> {
+        self.0.limit_down_opt()
+    }
+}
+
+/// 开盘股指期货视图：开放 `pre_close / pre_settle / open / limit_up / limit_down`。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FutureBarOpenView(FutureBarView);
+
+impl FutureBarOpenView {
+    pub(crate) const fn from_view(view: FutureBarView) -> Self {
+        Self(view)
+    }
+    pub const fn symbol(&self) -> Symbol {
+        self.0.symbol
+    }
+    pub const fn trade_date(&self) -> DateInt {
+        self.0.trade_date
+    }
+    pub const fn pre_close(&self) -> Price {
+        self.0.pre_close
+    }
+    pub const fn pre_close_opt(&self) -> Option<Price> {
+        self.0.pre_close_opt()
+    }
+    pub const fn pre_settle(&self) -> Price {
+        self.0.pre_settle
+    }
+    pub const fn pre_settle_opt(&self) -> Option<Price> {
+        self.0.pre_settle_opt()
+    }
+    pub const fn open(&self) -> Price {
+        self.0.open
+    }
+    pub const fn open_opt(&self) -> Option<Price> {
+        self.0.open_opt()
+    }
+    pub const fn limit_up(&self) -> Price {
+        self.0.limit_up
+    }
+    pub const fn limit_up_opt(&self) -> Option<Price> {
+        self.0.limit_up_opt()
+    }
+    pub const fn limit_down(&self) -> Price {
+        self.0.limit_down
+    }
+    pub const fn limit_down_opt(&self) -> Option<Price> {
+        self.0.limit_down_opt()
     }
 }

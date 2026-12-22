@@ -114,6 +114,14 @@ macro_rules! context_queries {
             account() -> value AccountView;
             position(symbol: Symbol) -> optional PositionView;
             positions() -> slice PositionView;
+            subportfolios() -> slice SubPortfolioView;
+            positions_in(pindex: usize) -> slice PositionView;
+            future_positions(pindex: usize) -> slice FuturePositionView;
+            future_position(pindex: usize, symbol: Symbol, side: PositionSide) -> optional FuturePositionView;
+            future_info(symbol: Symbol) -> optional FutureInfoView;
+            dominant_future(product: FutureProduct) -> optional Symbol;
+            future_bar(symbol: Symbol) -> optional FutureBarView;
+            future_history(symbol: Symbol, count: usize) -> slice FutureBarView;
             open_orders() -> slice OrderView;
             today_orders() -> slice OrderView;
             today_fills() -> slice FillView;
@@ -138,6 +146,12 @@ macro_rules! declare_context {
             fn factors(&self, name: &str) -> &[FactorView];
             fn submit_order(&mut self, req: &OrderRequest) -> StrategyResult<OrderId>;
             fn cancel_order(&mut self, order_id: OrderId) -> StrategyResult<()>;
+            fn transfer_cash(
+                &mut self,
+                from_pindex: usize,
+                to_pindex: usize,
+                amount: Money,
+            ) -> StrategyResult<()>;
             fn log(&mut self, level: LogLevel, message: &str);
         }
     };
@@ -204,6 +218,23 @@ pub trait StrategyContextExt: StrategyContext {
             .inspect_err(|err| self.error(&format!("rebalance_target_weights_bps: {err}")))
     }
 
+    fn submit_order_in(&mut self, pindex: usize, req: &OrderRequest) -> StrategyResult<OrderId> {
+        let idx = u8::try_from(pindex).map_err(|_| "subportfolio index out of range".to_owned())?;
+        self.submit_order(&req.with_subportfolio(idx))
+    }
+
+    fn order_future_target_lots(
+        &mut self,
+        pindex: usize,
+        symbol: Symbol,
+        side: PositionSide,
+        target_lots: i64,
+        kind: OrderType,
+    ) -> TargetResult {
+        target_future_lots(self, pindex, symbol, side, target_lots, kind)
+            .inspect_err(|err| self.error(&format!("order_future_target_lots {symbol}: {err}")))
+    }
+
     log_methods!(debug => Debug, info => Info, warn => Warn, error => Error);
 }
 impl<T: StrategyContext + ?Sized> StrategyContextExt for T {}
@@ -233,6 +264,18 @@ pub trait BaseContext {
     fn account(&self) -> AccountView;
     fn position(&self, symbol: Symbol) -> Option<PositionView>;
     fn positions(&self) -> &[PositionView];
+    fn subportfolios(&self) -> &[SubPortfolioView];
+    fn positions_in(&self, pindex: usize) -> &[PositionView];
+    fn future_positions(&self, pindex: usize) -> &[FuturePositionView];
+    fn future_position(
+        &self,
+        pindex: usize,
+        symbol: Symbol,
+        side: PositionSide,
+    ) -> Option<FuturePositionView>;
+    fn future_info(&self, symbol: Symbol) -> Option<FutureInfoView>;
+    fn dominant_future(&self, product: FutureProduct) -> Option<Symbol>;
+    fn future_history(&self, symbol: Symbol, count: usize) -> &[FutureBarView];
     fn open_orders(&self) -> &[OrderView];
     fn today_orders(&self) -> &[OrderView];
     fn today_fills(&self) -> &[FillView];
@@ -247,7 +290,22 @@ pub trait BaseContext {
 /// 可下单阶段的能力接口（仅 `BeforeTradingContext`、`BarOpenContext`、`BarCloseContext` 实现）。
 pub trait TradingContext: BaseContext {
     fn submit_order(&mut self, req: &OrderRequest) -> StrategyResult<OrderId>;
+    fn submit_order_in(&mut self, pindex: usize, req: &OrderRequest) -> StrategyResult<OrderId>;
     fn cancel_order(&mut self, order_id: OrderId) -> StrategyResult<()>;
+    fn transfer_cash(
+        &mut self,
+        from_pindex: usize,
+        to_pindex: usize,
+        amount: Money,
+    ) -> StrategyResult<()>;
+    fn order_future_target_lots(
+        &mut self,
+        pindex: usize,
+        symbol: Symbol,
+        side: PositionSide,
+        target_lots: i64,
+        kind: OrderType,
+    ) -> TargetResult;
     fn order_target_qty(&mut self, symbol: Symbol, target: Qty, kind: OrderType) -> TargetResult;
     fn order_target_value(
         &mut self,
@@ -334,6 +392,32 @@ macro_rules! impl_phase_base {
             fn positions(&self) -> &[PositionView] {
                 self.inner.positions()
             }
+            fn subportfolios(&self) -> &[SubPortfolioView] {
+                self.inner.subportfolios()
+            }
+            fn positions_in(&self, pindex: usize) -> &[PositionView] {
+                self.inner.positions_in(pindex)
+            }
+            fn future_positions(&self, pindex: usize) -> &[FuturePositionView] {
+                self.inner.future_positions(pindex)
+            }
+            fn future_position(
+                &self,
+                pindex: usize,
+                symbol: Symbol,
+                side: PositionSide,
+            ) -> Option<FuturePositionView> {
+                self.inner.future_position(pindex, symbol, side)
+            }
+            fn future_info(&self, symbol: Symbol) -> Option<FutureInfoView> {
+                self.inner.future_info(symbol)
+            }
+            fn dominant_future(&self, product: FutureProduct) -> Option<Symbol> {
+                self.inner.dominant_future(product)
+            }
+            fn future_history(&self, symbol: Symbol, count: usize) -> &[FutureBarView] {
+                self.inner.future_history(symbol, count)
+            }
             fn open_orders(&self) -> &[OrderView] {
                 self.inner.open_orders()
             }
@@ -364,8 +448,34 @@ macro_rules! impl_phase_trading {
             fn submit_order(&mut self, req: &OrderRequest) -> StrategyResult<OrderId> {
                 self.inner.submit_order(req)
             }
+            fn submit_order_in(
+                &mut self,
+                pindex: usize,
+                req: &OrderRequest,
+            ) -> StrategyResult<OrderId> {
+                self.inner.submit_order_in(pindex, req)
+            }
             fn cancel_order(&mut self, order_id: OrderId) -> StrategyResult<()> {
                 self.inner.cancel_order(order_id)
+            }
+            fn transfer_cash(
+                &mut self,
+                from_pindex: usize,
+                to_pindex: usize,
+                amount: Money,
+            ) -> StrategyResult<()> {
+                self.inner.transfer_cash(from_pindex, to_pindex, amount)
+            }
+            fn order_future_target_lots(
+                &mut self,
+                pindex: usize,
+                symbol: Symbol,
+                side: PositionSide,
+                target_lots: i64,
+                kind: OrderType,
+            ) -> TargetResult {
+                self.inner
+                    .order_future_target_lots(pindex, symbol, side, target_lots, kind)
             }
             fn order_target_qty(
                 &mut self,
@@ -472,6 +582,15 @@ impl InitContext<'_> {
     pub fn account(&self) -> AccountView {
         self.inner.account()
     }
+    pub fn subportfolios(&self) -> &[SubPortfolioView] {
+        self.inner.subportfolios()
+    }
+    pub fn future_info(&self, symbol: Symbol) -> Option<FutureInfoView> {
+        self.inner.future_info(symbol)
+    }
+    pub fn dominant_future(&self, product: FutureProduct) -> Option<Symbol> {
+        self.inner.dominant_future(product)
+    }
     pub fn log(&mut self, level: LogLevel, message: &str) {
         self.inner.log(level, message)
     }
@@ -498,6 +617,11 @@ impl BeforeTradingContext<'_> {
             .index_bar(index_id)
             .map(PreOpenIndexBarView::from_view)
     }
+    pub fn future_bar(&self, symbol: Symbol) -> Option<PreOpenFutureBarView> {
+        self.inner
+            .future_bar(symbol)
+            .map(PreOpenFutureBarView::from_view)
+    }
 }
 
 declare_phase_ctx!(BarOpenContext);
@@ -520,6 +644,11 @@ impl BarOpenContext<'_> {
             .index_bar(index_id)
             .map(IndexBarOpenView::from_view)
     }
+    pub fn future_bar(&self, symbol: Symbol) -> Option<FutureBarOpenView> {
+        self.inner
+            .future_bar(symbol)
+            .map(FutureBarOpenView::from_view)
+    }
 }
 
 declare_phase_ctx!(BarCloseContext);
@@ -538,6 +667,9 @@ impl BarCloseContext<'_> {
     pub fn index_bar(&self, index_id: Symbol) -> Option<IndexBarView> {
         self.inner.index_bar(index_id)
     }
+    pub fn future_bar(&self, symbol: Symbol) -> Option<FutureBarView> {
+        self.inner.future_bar(symbol)
+    }
 }
 
 declare_phase_ctx!(AfterTradingContext);
@@ -554,6 +686,9 @@ impl AfterTradingContext<'_> {
     }
     pub fn index_bar(&self, index_id: Symbol) -> Option<IndexBarView> {
         self.inner.index_bar(index_id)
+    }
+    pub fn future_bar(&self, symbol: Symbol) -> Option<FutureBarView> {
+        self.inner.future_bar(symbol)
     }
 }
 
@@ -672,4 +807,67 @@ fn target_value(
         target.affordable_qty(price, step)?
     };
     target_qty(ctx, symbol, qty, kind)
+}
+
+fn target_future_lots(
+    ctx: &mut (impl StrategyContext + ?Sized),
+    pindex: usize,
+    symbol: Symbol,
+    side: PositionSide,
+    target_lots: i64,
+    kind: OrderType,
+) -> TargetResult {
+    if target_lots < 0 {
+        return Err("target_lots must be non-negative".into());
+    }
+    let idx = u8::try_from(pindex).map_err(|_| "subportfolio index out of range".to_owned())?;
+    let mut projected = ctx
+        .future_position(pindex, symbol, side)
+        .map_or(0_i64, |p| p.total_qty.to_whole_shares().unwrap_or(0));
+    for pending in ctx
+        .open_orders()
+        .iter()
+        .filter(|p| p.subportfolio_index == idx && p.symbol == symbol && p.position_side == side)
+    {
+        let remaining = pending
+            .order_qty
+            .checked_sub(pending.filled_qty)?
+            .to_whole_shares()?;
+        projected = match pending.position_effect {
+            PositionEffect::Open => projected
+                .checked_add(remaining)
+                .ok_or("projected lots overflow")?,
+            PositionEffect::Close | PositionEffect::CloseToday | PositionEffect::CloseYesterday => {
+                projected
+                    .checked_sub(remaining)
+                    .ok_or("projected lots overflow")?
+            }
+            PositionEffect::Auto => {
+                let is_open = (side == PositionSide::Long && pending.side == Side::Buy)
+                    || (side == PositionSide::Short && pending.side == Side::Sell);
+                if is_open {
+                    projected
+                        .checked_add(remaining)
+                        .ok_or("projected lots overflow")?
+                } else {
+                    projected
+                        .checked_sub(remaining)
+                        .ok_or("projected lots overflow")?
+                }
+            }
+        };
+    }
+    let delta = target_lots
+        .checked_sub(projected)
+        .ok_or("target lots delta overflow")?;
+    if delta == 0 {
+        return Ok(None);
+    }
+    let req = if delta > 0 {
+        OrderRequest::future_open(symbol, side, delta, kind).with_subportfolio(idx)
+    } else {
+        OrderRequest::future_close(symbol, side, delta.unsigned_abs() as i64, kind)
+            .with_subportfolio(idx)
+    };
+    ctx.submit_order(&req).map(Some)
 }

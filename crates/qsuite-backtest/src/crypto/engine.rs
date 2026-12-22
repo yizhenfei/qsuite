@@ -9,9 +9,10 @@ use qsuite_store::CryptoDataStore;
 use qsuite_strategy_sdk::{
     AccountView, AdjustMode, AfterTradingContext, BarCloseContext, BarIntervalView, BarOpenContext,
     BarView, BeforeTradingContext, CryptoQuoteView, DateInt, FactorView, FillView, FinishContext,
-    HistoryBar, IndexBarView, IndustryView, InitContext, LogLevel, OrderId, OrderRequest,
-    OrderStatus, OrderView, PositionView, SecurityFilter, SecurityInfoView, ShareCapitalView,
-    Strategy, StrategyContext, StrategyMeta, StrategyResult, Symbol, TradingPhase,
+    FutureBarView, FutureInfoView, FuturePositionView, FutureProduct, HistoryBar, IndexBarView,
+    IndustryView, InitContext, LogLevel, Money, OrderId, OrderRequest, OrderStatus, OrderView,
+    PositionSide, PositionView, SecurityFilter, SecurityInfoView, ShareCapitalView, Strategy,
+    StrategyContext, StrategyMeta, StrategyResult, SubPortfolioView, Symbol, TradingPhase,
 };
 
 use crate::{
@@ -418,6 +419,43 @@ impl StrategyContext for CryptoEngineContext<'_> {
         &self.positions
     }
 
+    fn subportfolios(&self) -> &[SubPortfolioView] {
+        &[]
+    }
+
+    fn positions_in(&self, pindex: usize) -> &[PositionView] {
+        if pindex == 0 { &self.positions } else { &[] }
+    }
+
+    fn future_positions(&self, _pindex: usize) -> &[FuturePositionView] {
+        &[]
+    }
+
+    fn future_position(
+        &self,
+        _pindex: usize,
+        _symbol: Symbol,
+        _side: PositionSide,
+    ) -> Option<FuturePositionView> {
+        None
+    }
+
+    fn future_info(&self, _symbol: Symbol) -> Option<FutureInfoView> {
+        None
+    }
+
+    fn dominant_future(&self, _product: FutureProduct) -> Option<Symbol> {
+        None
+    }
+
+    fn future_bar(&self, _symbol: Symbol) -> Option<FutureBarView> {
+        None
+    }
+
+    fn future_history(&self, _symbol: Symbol, _count: usize) -> &[FutureBarView] {
+        &[]
+    }
+
     fn open_orders(&self) -> &[OrderView] {
         &self.open_orders
     }
@@ -477,6 +515,15 @@ impl StrategyContext for CryptoEngineContext<'_> {
             self.refresh_orders();
         }
         res
+    }
+
+    fn transfer_cash(
+        &mut self,
+        _from_pindex: usize,
+        _to_pindex: usize,
+        _amount: Money,
+    ) -> StrategyResult<()> {
+        Err("transfer_cash is not supported in crypto backtest".into())
     }
 
     fn log(&mut self, level: LogLevel, message: &str) {

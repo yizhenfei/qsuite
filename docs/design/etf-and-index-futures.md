@@ -40,9 +40,52 @@
 - `future_daily_bar`（按年分区）：`contract_id`、`trade_date`、`pre_close`、`pre_settle`、`open/high/low/close`、`settle`、`volume`、`amount`（万元→元）、`open_interest`、`limit_up/limit_down`。
 - `future_dominant`（单文件）：`(product, trade_date) -> dominant_contract_id`（源自 Tushare `fut_mapping`）。
 
-### 5.2 Phase C：多子账户 `SubPortfolio` 与期货结算
+### 5.2 Phase C：多子账户 `SubPortfolio` 与股指期货引擎（详细架构）
 
-- `SubPortfolioConfig { kind: Stock | IndexFutures, initial_cash }`，默认未配置时退化为单 `Stock` 子账户。
-- `FutureSubAccount` 支持 `(FutureContractId, Long | Short)` 双向持仓、平昨/平今独立计费、盘后按真实 `settle` 无负债盯市结算、到期交割 `SettlementEvent::FutureDelivery` 与保证金不足强平 `SettlementEvent::FutureForceClose`。
-- `DailyEquityRow` 复用既有字段闭合总权益恒等式：`total_equity = cash + margin_used + market_value`（期货 EOD 盯市现金结算后 `unrealized_pnl = 0`）。
-- Strategy SDK 在 `ABI v4` 基础上新增：`subportfolios`、`subportfolio_positions`、`dominant_future`、`future_info`、`future_bar`（按阶段隔离防前视）、`future_history`、`transfer_cash`、`submit_order_in`。
+- **版本影响**：
+  - `qsuite-strategy-sdk::ABI_VERSION`：`4 -> 5`（`LAYOUT_HASH` 与 `strategy_sdk_fingerprint` 自动轮换，缓存插件透明重编，存量策略源码 100% 兼容）。
+  - `qsuite-worker-proto::PROTOCOL_VERSION`：`35 -> 36`。
+  - **零 SQLite Schema 迁移**：`BacktestTaskRequest` / `RejectStats` 新增字段均带 `#[serde(default)]`；`DailyEquityRow` 复用既有 `cash` / `market_value` / `margin_used` / `unrealized_pnl` / `total_equity` 列。
+
+#### 5.2.1 子账户与期货参数契约
+
+- `SubPortfolioKind`: `Stock` | `IndexFutures`（serde `snake_case`: `"stock"` | `"index_futures"`）。
+- `SubPortfolioConfig { kind: SubPortfolioKind, initial_cash: Decimal }`：最多 8 个；每个子账户 `initial_cash >= 0` 且总和 `> 0`。未传 `subportfolios` 时退化为 `[Stock(initial_cash)]` 与既有回测 bit-exact。
+- 股指期货规则默认值（校验 `0 < future_maintenance_margin_rate <= future_margin_rate <= 1`，费率 `[0, 1]`）：
+  - `future_margin_rate = 0.12`
+  - `future_maintenance_margin_rate = 0.08`
+  - `future_open_commission_rate = 0.000023`
+  - `future_close_yesterday_commission_rate = 0.000023`
+  - `future_close_today_commission_rate = 0.00023`
+  - `future_slippage_ticks = 1`
+- 跨市场校验：`crypto` 课题传入 `subportfolios` 或任意 `future_*` 参数时，在锁冲突校验前显式返回 `Invalid` 并列出不支持字段名。
+
+#### 5.2.2 日频生命周期与当日无负债结算
+
+1. **`BeforeTrading`**：`Stock` 子账户执行 `settle_before_trading`；`IndexFutures` 子账户将昨日今仓滚转为昨仓（`yesterday_qty += today_qty; today_qty = 0`）；回调 `on_before_trading`（仅可见 `PreOpenFutureBarView`、`T-1` 主力合约与 `T-1` 历史，杜绝当日成交量前视）。
+2. **`OnBarOpen`**：回调 `on_bar_open`（开放 `FutureBarOpenView` 的 `open`）。
+3. **`OnBarClose` 撮合与结算**：
+   - `Broker::match_day` 按 `subportfolio_index` 路由，子账户内先平仓/卖出释放资金与保证金，再开仓/买入；资产与子账户类型不匹配或越界报 `RejectReason::SubPortfolioMismatch`。
+   - `IndexFutures` 平仓默认**平昨优先**（也支持显式 `CloseYesterday` / `CloseToday`）：
+     $$\Delta\Pi_{\text{close}} = s(P_{\text{exit}}-P_{\text{pre\_settle}})K_y M + s\left(P_{\text{exit}} K_t M - N_{\text{today}}\frac{K_t}{Q_t}\right)$$
+   - 盘后按真实 `bar.settle` ($P_s$) 逐日无负债盯市结算：
+     $$\Delta\Pi_{\text{mtm}} = s(P_s-P_{\text{pre\_settle}})Q_y M + s(P_s Q_t M - N_{\text{today}}),\quad G_{\text{new}} = \text{round}(P_s (Q_y+Q_t) M r_{\text{init}})$$
+     $$\text{available\_cash} \mathrel{+}= \Delta\Pi_{\text{mtm}} - (G_{\text{new}} - G_{\text{old}}),\quad \text{margin\_used} \leftarrow G_{\text{new}}$$
+     结算后 `unrealized_pnl = 0`，严格保持 `total_equity = cash + margin_used + market_value`。
+   - **到期交割**：`date >= contract.delist_date` 按 `bar.settle` 现金交割平仓并释放保证金（`SettlementEvent::FutureDelivery`）。
+   - **追保与强平**：若 $G_{\text{maint}} \le E_{\text{sub}} < G_{\text{new}}$ 进入追保区（`available_margin = 0`，禁新开仓与转出）；若 $E_{\text{sub}} < G_{\text{maint}}$（含穿仓），按名义价值降序在 `bar.settle` ± 不利滑点（限价带内）强平直至恢复初始保证金或空仓（`SettlementEvent::FutureForceClose`）。
+   - **资金利用率**：`metrics.rs::utilization` 计入 `market_value + margin_used`。
+
+#### 5.2.3 Strategy SDK ABI v5 扩展
+
+- 新增枚举：`FutureProduct`、`SubPortfolioKind`、`PositionSide`、`PositionEffect`、`Exchange::Cffex`、`SecurityType::IndexFuture`、`Board::IndexFuture`、`FeeType::IndexFuture`、`RejectReason::SubPortfolioMismatch`。
+- `OrderRequest` / `OrderView` 增加 `subportfolio_index`、`position_side`、`position_effect`；提供 `with_subportfolio`、`future_open`、`future_close`、`future_close_today`、`future_close_yesterday`。
+- 新增视图：`SubPortfolioView`、`FutureInfoView`、`FutureBarView`（及 `PreOpenFutureBarView`、`FutureBarOpenView`）、`FuturePositionView`。
+- 新增 Context 原语：`subportfolios`、`positions_in`、`future_positions`、`future_position`、`future_info`、`dominant_future`、`future_bar`（阶段隔离）、`future_history`、`transfer_cash`、`submit_order_in`、`order_future_target_lots`。
+- `MockContext` 同步实现多子账户与期货阶段掩码，保障 `qsuite strategy check` 离线冒烟。
+
+#### 5.2.4 关键架构取舍（Design Rationale）
+
+1. **独立 `FuturePositionView`**：股指期货具双向持仓、今/昨仓（平今 10 倍费率）、合约乘数与占用保证金，与股票单向可卖股数正交，分离视图避免污染股票/加密 ABI。
+2. **全局 `AccountView` + 分账 `subportfolios()`**：对齐聚宽 `context.portfolio` / `context.subportfolios[i]`，`order_target_weight_bps` 继续按总权益配权更符合多资产组合管理直觉。
+3. **`MarketView` 按需加载期货表**：仅在快照含期货三表时加载，旧快照仍可跑纯股票/ETF 回测；若配置含 `IndexFutures` 子账户而快照缺表，启动期显式报 `InvalidConfig`。

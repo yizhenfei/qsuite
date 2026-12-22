@@ -17,13 +17,14 @@ pub use qsuite_combine::{
     default_scratch_dir, estimate_combine_window_bytes, probe_scratch_volume,
     scratch_reserve_bytes,
 };
+pub use qsuite_factor_types::backtest::{SubPortfolioConfig, SubPortfolioKind};
 pub use qsuite_gru::{
     adaptive_gru_memory_limit_bytes, candle_cpu_threads, estimate_gru_fold_bytes, is_cpu_device,
 };
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 pub const QSUITE_BUILD_ID: &str = env!("QSUITE_RESOLVED_BUILD_ID");
-pub const PROTOCOL_VERSION: u32 = 35;
+pub const PROTOCOL_VERSION: u32 = 36;
 pub const EXIT_UPGRADE_REQUIRED: i32 = 75;
 pub fn verify_auth_token(expected: &str, provided: &str) -> bool {
     !expected.trim().is_empty()

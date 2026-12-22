@@ -13,6 +13,20 @@ use std::{
     path::Path,
 };
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SubPortfolioKind {
+    Stock,
+    IndexFutures,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubPortfolioConfig {
+    pub kind: SubPortfolioKind,
+    #[serde(with = "exact_decimal")]
+    pub initial_cash: Decimal,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StrategyFactorSlot {
     pub slot: String,
@@ -375,6 +389,8 @@ pub struct RejectStats {
     pub post_only_rejected: usize,
     #[serde(default)]
     pub insufficient_margin: usize,
+    #[serde(default)]
+    pub subportfolio_mismatch: usize,
     pub total_rejected: usize,
     pub partial_fill_count: usize,
 }

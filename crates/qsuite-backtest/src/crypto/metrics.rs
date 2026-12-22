@@ -77,6 +77,7 @@ fn record_reject(stats: &mut RejectStats, status: OrderStatus, reason: RejectRea
                 RejectReason::ReduceOnlyRejected => stats.reduce_only_rejected += 1,
                 RejectReason::PostOnlyRejected => stats.post_only_rejected += 1,
                 RejectReason::InsufficientMargin => stats.insufficient_margin += 1,
+                RejectReason::SubPortfolioMismatch => stats.subportfolio_mismatch += 1,
             }
         }
         OrderStatus::PartiallyFilled => stats.partial_fill_count += 1,

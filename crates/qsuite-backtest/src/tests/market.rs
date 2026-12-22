@@ -898,6 +898,9 @@ fn compact_market_base_matches_reference_and_enforces_phase_and_window_bounds() 
                     tag_len: 0,
                     reduce_only: false,
                     post_only: false,
+                    subportfolio_index: 0,
+                    position_side: qsuite_strategy_sdk::PositionSide::Long,
+                    position_effect: qsuite_strategy_sdk::PositionEffect::Auto,
                 });
                 self.bought = true;
             }

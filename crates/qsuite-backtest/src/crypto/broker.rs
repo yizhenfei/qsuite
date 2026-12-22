@@ -65,6 +65,9 @@ impl CryptoOrderRecord {
             reject_reason: self.reject_reason as u8,
             reduce_only: self.reduce_only,
             post_only: self.post_only,
+            subportfolio_index: 0,
+            position_side: qsuite_strategy_sdk::PositionSide::Long,
+            position_effect: qsuite_strategy_sdk::PositionEffect::Auto,
             tag: tag.tag,
             tag_len: tag.tag_len,
         }

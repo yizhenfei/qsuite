@@ -60,6 +60,152 @@ fn cost_parameters(request: &BacktestTaskRequest) -> Result<(Decimal, Decimal)> 
     Ok((bps, rate))
 }
 
+fn validate_cross_market_request(market: &str, request: &BacktestTaskRequest) -> Result<()> {
+    if market != "crypto" {
+        return Ok(());
+    }
+    let mut unsupported = Vec::new();
+    if !request.subportfolios.is_empty() {
+        unsupported.push("subportfolios");
+    }
+    if request.future_margin_rate.is_some() {
+        unsupported.push("future_margin_rate");
+    }
+    if request.future_maintenance_margin_rate.is_some() {
+        unsupported.push("future_maintenance_margin_rate");
+    }
+    if request.future_open_commission_rate.is_some() {
+        unsupported.push("future_open_commission_rate");
+    }
+    if request.future_close_yesterday_commission_rate.is_some() {
+        unsupported.push("future_close_yesterday_commission_rate");
+    }
+    if request.future_close_today_commission_rate.is_some() {
+        unsupported.push("future_close_today_commission_rate");
+    }
+    if request.future_slippage_ticks.is_some() {
+        unsupported.push("future_slippage_ticks");
+    }
+    if !unsupported.is_empty() {
+        return Err(JobsError::Invalid(format!(
+            "crypto backtest does not support: {}",
+            unsupported.join(", ")
+        )));
+    }
+    Ok(())
+}
+
+struct ParsedFuturesConfig {
+    initial_cash: Decimal,
+    subportfolios: Vec<qsuite_worker_proto::SubPortfolioConfig>,
+    margin_rate: Decimal,
+    maintenance_margin_rate: Decimal,
+    open_commission_rate: Decimal,
+    close_yesterday_commission_rate: Decimal,
+    close_today_commission_rate: Decimal,
+    slippage_ticks: u32,
+}
+
+fn parse_futures_config(request: &BacktestTaskRequest) -> Result<ParsedFuturesConfig> {
+    let parse_dec = |field: &str, raw: &str| -> Result<Decimal> {
+        let s = raw.trim();
+        if s.contains('_') {
+            return Err(JobsError::Invalid(format!("invalid {field}")));
+        }
+        Decimal::from_str_exact(s).map_err(|_| JobsError::Invalid(format!("invalid {field}")))
+    };
+    let mut subportfolios = Vec::with_capacity(request.subportfolios.len());
+    let mut sub_sum = Decimal::ZERO;
+    for spec in &request.subportfolios {
+        let kind = match spec.kind.trim().to_ascii_lowercase().as_str() {
+            "stock" => qsuite_worker_proto::SubPortfolioKind::Stock,
+            "index_futures" => qsuite_worker_proto::SubPortfolioKind::IndexFutures,
+            other => {
+                return Err(JobsError::Invalid(format!(
+                    "unknown subportfolio kind {other:?} (expected stock or index_futures)"
+                )));
+            }
+        };
+        let cash = parse_dec("subportfolio initial_cash", &spec.initial_cash)?;
+        if cash < Decimal::ZERO {
+            return Err(JobsError::Invalid(
+                "subportfolio initial_cash must be non-negative".into(),
+            ));
+        }
+        sub_sum += cash;
+        subportfolios.push(qsuite_worker_proto::SubPortfolioConfig {
+            kind,
+            initial_cash: cash,
+        });
+    }
+    if subportfolios.len() > 8 {
+        return Err(JobsError::Invalid(
+            "at most 8 subportfolios are supported".into(),
+        ));
+    }
+    let initial_cash = if subportfolios.is_empty() {
+        parse_dec("initial_cash", setting(&request.initial_cash, "1000000"))?
+    } else if let Some(raw) = request.initial_cash.as_deref() {
+        let explicit = parse_dec("initial_cash", raw)?;
+        if explicit != sub_sum {
+            return Err(JobsError::Invalid(format!(
+                "initial_cash ({explicit}) must equal sum of subportfolios ({sub_sum})"
+            )));
+        }
+        explicit
+    } else {
+        sub_sum
+    };
+    if initial_cash <= Decimal::ZERO {
+        return Err(JobsError::Invalid("initial_cash must be positive".into()));
+    }
+    let margin = parse_dec(
+        "future_margin_rate",
+        setting(&request.future_margin_rate, "0.12"),
+    )?;
+    let maint = parse_dec(
+        "future_maintenance_margin_rate",
+        setting(&request.future_maintenance_margin_rate, "0.08"),
+    )?;
+    let open_comm = parse_dec(
+        "future_open_commission_rate",
+        setting(&request.future_open_commission_rate, "0.000023"),
+    )?;
+    let cy_comm = parse_dec(
+        "future_close_yesterday_commission_rate",
+        setting(&request.future_close_yesterday_commission_rate, "0.000023"),
+    )?;
+    let ct_comm = parse_dec(
+        "future_close_today_commission_rate",
+        setting(&request.future_close_today_commission_rate, "0.00023"),
+    )?;
+    if maint <= Decimal::ZERO || maint > margin || margin > Decimal::ONE {
+        return Err(JobsError::Invalid(
+            "must satisfy 0 < future_maintenance_margin_rate <= future_margin_rate <= 1".into(),
+        ));
+    }
+    for (name, val) in [
+        ("future_open_commission_rate", open_comm),
+        ("future_close_yesterday_commission_rate", cy_comm),
+        ("future_close_today_commission_rate", ct_comm),
+    ] {
+        if !(Decimal::ZERO..=Decimal::ONE).contains(&val) {
+            return Err(JobsError::Invalid(format!("{name} must be in [0, 1]")));
+        }
+    }
+    let slip_ticks = request.future_slippage_ticks.unwrap_or(1);
+    Ok(ParsedFuturesConfig {
+        initial_cash,
+        subportfolios,
+        margin_rate: margin,
+        maintenance_margin_rate: maint,
+        open_commission_rate: open_comm,
+        close_yesterday_commission_rate: cy_comm,
+        close_today_commission_rate: ct_comm,
+        slippage_ticks: slip_ticks,
+    })
+}
+
 fn validate_window(study: &StudyRecord, request: &mut BacktestTaskRequest) -> Result<()> {
     if study.status != StudyStatus::Active {
         return Err(JobsError::Conflict(
@@ -138,6 +284,21 @@ fn reconstruct_replay_request(
                 .and_then(serde_json::Value::as_bool)
                 .unwrap_or(source.run.holdings_attribution.is_some()),
             initial_cash: Some(source.run.initial_cash.clone()),
+            subportfolios: cfg
+                .get("subportfolios")
+                .and_then(|v| serde_json::from_value(v.clone()).ok())
+                .unwrap_or_default(),
+            future_margin_rate: str_field("future_margin_rate"),
+            future_maintenance_margin_rate: str_field("future_maintenance_margin_rate"),
+            future_open_commission_rate: str_field("future_open_commission_rate"),
+            future_close_yesterday_commission_rate: str_field(
+                "future_close_yesterday_commission_rate",
+            ),
+            future_close_today_commission_rate: str_field("future_close_today_commission_rate"),
+            future_slippage_ticks: cfg
+                .get("future_slippage_ticks")
+                .and_then(serde_json::Value::as_u64)
+                .and_then(|v| u32::try_from(v).ok()),
             commission_rate: str_field("commission_rate"),
             min_commission: str_field("min_commission"),
             etf_min_commission: str_field("etf_min_commission"),
@@ -381,11 +542,15 @@ impl JobManager {
         self.blocking(move |manager| {
             let factors = manager.factor_store();
             let study = factors.resolve_study(Some(&study_target))?;
+            validate_cross_market_request(&study.market, &request)?;
             if expected_segment_seq.is_some_and(|seq| seq != study.current_segment_seq) {
                 return Err(JobsError::Conflict("课题阶段已推进，停止批量派发".into()));
             }
             validate_window(&study, &mut request)?;
             cost_parameters(&request)?;
+            if study.market != "crypto" {
+                parse_futures_config(&request)?;
+            }
             let store = manager.backtest_store();
             let detail = store.get_strategy_detail(&strategy_target)?;
             if detail.strategy.market != study.market {
@@ -961,6 +1126,7 @@ impl JobManager {
         };
         let benchmark = Some(parse(&study.benchmark)?);
         let mounted_factors = self.mounted_factors(task, &mut blobs)?;
+        let fut = parse_futures_config(request)?;
         Ok(RunBacktestRequest {
             plugin_sha256: cached.plugin_sha256,
             plugin_target_abi: cached.target_abi,
@@ -978,7 +1144,14 @@ impl JobManager {
             study_benchmark: benchmark,
             study_min_list_days: study.min_list_days,
             benchmark,
-            initial_cash: parse(setting(&request.initial_cash, "1000000"))?,
+            initial_cash: fut.initial_cash,
+            subportfolios: fut.subportfolios,
+            future_margin_rate: fut.margin_rate,
+            future_maintenance_margin_rate: fut.maintenance_margin_rate,
+            future_open_commission_rate: fut.open_commission_rate,
+            future_close_yesterday_commission_rate: fut.close_yesterday_commission_rate,
+            future_close_today_commission_rate: fut.close_today_commission_rate,
+            future_slippage_ticks: fut.slippage_ticks,
             commission_rate: parse(setting(&request.commission_rate, "0.00025"))?,
             min_commission: parse(setting(&request.min_commission, "5"))?,
             etf_min_commission: parse(setting(&request.etf_min_commission, "5"))?,
@@ -1320,6 +1493,7 @@ mod phase_tests {
             intrabar_1m: None,
             factor_bindings: vec![],
             params: Default::default(),
+            ..BacktestTaskRequest::default()
         };
         // Omitted start_date still defaults to current segment start (Segment 2).
         let mut omitted = base(None, Some("2024-12-31"));
@@ -1344,5 +1518,113 @@ mod phase_tests {
             validate_window(&study, &mut too_late),
             Err(JobsError::Invalid(_))
         ));
+    }
+
+    #[test]
+    fn cross_market_and_futures_config_validation() {
+        let mut req = BacktestTaskRequest {
+            subportfolios: vec![
+                qsuite_backtest_store::SubPortfolioSpec {
+                    kind: "stock".into(),
+                    initial_cash: "800000".into(),
+                },
+                qsuite_backtest_store::SubPortfolioSpec {
+                    kind: "index_futures".into(),
+                    initial_cash: "200000".into(),
+                },
+            ],
+            future_margin_rate: Some("0.15".into()),
+            future_maintenance_margin_rate: Some("0.10".into()),
+            future_open_commission_rate: Some("0.000023".into()),
+            future_close_yesterday_commission_rate: Some("0.000023".into()),
+            future_close_today_commission_rate: Some("0.00023".into()),
+            future_slippage_ticks: Some(2),
+            ..BacktestTaskRequest::default()
+        };
+        let err = validate_cross_market_request("crypto", &req).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("subportfolios"));
+        assert!(msg.contains("future_margin_rate"));
+        assert!(msg.contains("future_slippage_ticks"));
+        assert!(validate_cross_market_request("cn_a", &req).is_ok());
+
+        // Auto-sum initial_cash from subportfolios when omitted.
+        let parsed = parse_futures_config(&req).unwrap();
+        assert_eq!(parsed.initial_cash, Decimal::from(1_000_000));
+        assert_eq!(parsed.subportfolios.len(), 2);
+        assert_eq!(parsed.margin_rate, Decimal::new(15, 2));
+        assert_eq!(parsed.slippage_ticks, 2);
+
+        // Sum mismatch rejected.
+        req.initial_cash = Some("500000".into());
+        assert!(matches!(
+            parse_futures_config(&req),
+            Err(JobsError::Invalid(_))
+        ));
+
+        // Unknown subportfolio kind rejected.
+        req.initial_cash = None;
+        req.subportfolios[0].kind = "options".into();
+        assert!(matches!(
+            parse_futures_config(&req),
+            Err(JobsError::Invalid(_))
+        ));
+
+        // Negative cash, > 8 subportfolios, invalid decimal, bad margin/commission ranges.
+        req.subportfolios[0].kind = "stock".into();
+        req.subportfolios[0].initial_cash = "-100".into();
+        assert!(matches!(
+            parse_futures_config(&req),
+            Err(JobsError::Invalid(_))
+        ));
+        req.subportfolios = (0..9)
+            .map(|_| qsuite_backtest_store::SubPortfolioSpec {
+                kind: "stock".into(),
+                initial_cash: "100".into(),
+            })
+            .collect();
+        assert!(matches!(
+            parse_futures_config(&req),
+            Err(JobsError::Invalid(_))
+        ));
+        req.subportfolios.clear();
+        req.initial_cash = Some("1_000".into());
+        assert!(matches!(
+            parse_futures_config(&req),
+            Err(JobsError::Invalid(_))
+        ));
+        req.initial_cash = Some("0".into());
+        assert!(matches!(
+            parse_futures_config(&req),
+            Err(JobsError::Invalid(_))
+        ));
+        req.initial_cash = Some("1000000".into());
+        req.future_maintenance_margin_rate = Some("0.20".into());
+        req.future_margin_rate = Some("0.15".into());
+        assert!(matches!(
+            parse_futures_config(&req),
+            Err(JobsError::Invalid(_))
+        ));
+        req.future_maintenance_margin_rate = Some("0.08".into());
+        req.future_open_commission_rate = Some("1.5".into());
+        assert!(matches!(
+            parse_futures_config(&req),
+            Err(JobsError::Invalid(_))
+        ));
+        // Validate crypto error includes every individual future_* field.
+        let single_crypto = BacktestTaskRequest {
+            future_open_commission_rate: Some("0.0001".into()),
+            future_close_yesterday_commission_rate: Some("0.0001".into()),
+            future_close_today_commission_rate: Some("0.0002".into()),
+            future_maintenance_margin_rate: Some("0.08".into()),
+            ..BacktestTaskRequest::default()
+        };
+        let cm = validate_cross_market_request("crypto", &single_crypto)
+            .unwrap_err()
+            .to_string();
+        assert!(cm.contains("future_open_commission_rate"));
+        assert!(cm.contains("future_close_yesterday_commission_rate"));
+        assert!(cm.contains("future_close_today_commission_rate"));
+        assert!(cm.contains("future_maintenance_margin_rate"));
     }
 }

@@ -6,6 +6,7 @@ pub mod corporate_action;
 pub mod crypto;
 pub mod engine;
 pub mod error;
+pub mod futures_account;
 pub mod market_view;
 pub mod metrics;
 pub mod order;
@@ -14,10 +15,15 @@ pub mod report;
 pub use account::{Account, FillFees, Position, PositionLot};
 pub use config::{
     BacktestConfig, DailyFactorTable, DividendTaxMode, RiskFreeDailyMethod, StampDutyMode,
+    SubPortfolioConfig, SubPortfolioKind,
 };
-pub use corporate_action::{CorporateActionEvent, DelistEvent, SettlementEvent};
+pub use corporate_action::{
+    CashTransferEvent, CorporateActionEvent, DelistEvent, FutureDeliveryEvent,
+    FutureForceCloseEvent, SettlementEvent,
+};
 pub use engine::{BacktestEngine, BacktestResult};
 pub use error::BacktestError;
+pub use futures_account::{FutureAccount, FuturePosition, SubPortfolio};
 pub use market_view::{MarketSnapshotBase, MarketView, MarketWindowMeta};
 pub use metrics::{BacktestMetrics, YearlyMetrics};
 pub use order::{
