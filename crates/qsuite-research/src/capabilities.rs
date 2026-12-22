@@ -44,6 +44,7 @@ pub struct DataStoreCapabilities {
     pub tables: Option<Tables>,
     pub available_index_universes: Vec<String>,
     pub available_etf_count: usize,
+    pub available_future_products: Vec<String>,
     pub available_benchmarks: Vec<String>,
 }
 
@@ -62,6 +63,9 @@ pub struct Tables {
     pub margin_trading: bool,
     pub money_flow: bool,
     pub fund_share: bool,
+    pub future_contract: bool,
+    pub future_daily_bar: bool,
+    pub future_dominant: bool,
     pub pledge_stat: bool,
     pub financial_report: bool,
     pub forecast: bool,
@@ -99,7 +103,23 @@ impl DataStoreCapabilities {
         let mut available_index_universes = Vec::new();
         let mut available_benchmarks = Vec::new();
         let mut available_etf_count = 0usize;
+        let mut available_future_products = Vec::new();
         let mut error = None;
+        if tables.future_contract.is_some()
+            && tables.future_daily_bar.is_some()
+            && tables.future_dominant.is_some()
+        {
+            match store.read_future_contract() {
+                Ok(contracts) => {
+                    let mut set = std::collections::BTreeSet::new();
+                    for c in contracts {
+                        set.insert(c.product.to_string());
+                    }
+                    available_future_products = set.into_iter().collect();
+                }
+                Err(e) => error = Some(e.to_string()),
+            }
+        }
         if tables.security_info.is_some() && tables.daily_bar.is_some() {
             match store.read_security_info() {
                 Ok(secs) => {
@@ -149,6 +169,9 @@ impl DataStoreCapabilities {
                 margin_trading: tables.margin_trading.is_some(),
                 money_flow: tables.money_flow.is_some(),
                 fund_share: tables.fund_share.is_some(),
+                future_contract: tables.future_contract.is_some(),
+                future_daily_bar: tables.future_daily_bar.is_some(),
+                future_dominant: tables.future_dominant.is_some(),
                 pledge_stat: tables.pledge_stat.is_some(),
                 financial_report: tables.financial_report.is_some(),
                 forecast: tables.forecast.is_some(),
@@ -162,6 +185,7 @@ impl DataStoreCapabilities {
             }),
             available_index_universes,
             available_etf_count,
+            available_future_products,
             available_benchmarks,
         }
     }
@@ -285,5 +309,90 @@ pub fn build_factor_dsl_capabilities_for_market(
                 "crypto rejects A-share-only fields (limit_up/down, industry, share capital, st, suspended, etc.) and cross-sectional cs_*/ind_* operators",
             ],
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use qsuite_core::{
+        CALENDAR_START_DATE, Decimal, FutureContract, FutureContractId, FutureDailyBar,
+        FutureDominant, FutureProduct, TradeDate, TradingCalendar,
+    };
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn capabilities_reports_futures_tables_and_products() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = DataStore::new(dir.path());
+        let d1: TradeDate = "2024-01-02".parse().unwrap();
+        store
+            .publish_trading_calendar(&TradingCalendar::new(vec![CALENDAR_START_DATE, d1]).unwrap())
+            .unwrap();
+
+        let empty = build_data_store_capabilities(dir.path());
+        assert!(empty.available);
+        let empty_tables = empty.tables.unwrap();
+        assert!(!empty_tables.future_contract);
+        assert!(!empty_tables.future_daily_bar);
+        assert!(!empty_tables.future_dominant);
+        assert!(empty.available_future_products.is_empty());
+
+        let make_contract = |code: &str| {
+            let contract_id: FutureContractId = code.parse().unwrap();
+            let product = contract_id.product();
+            FutureContract {
+                contract_id,
+                product,
+                underlying_index: product.underlying_index(),
+                name: format!("Test {code}"),
+                multiplier: product.default_multiplier(),
+                tick_size: product.default_tick_size(),
+                list_date: "2023-07-24".parse().unwrap(),
+                delist_date: "2024-03-15".parse().unwrap(),
+                last_delivery_date: "2024-03-15".parse().unwrap(),
+            }
+        };
+        store
+            .publish_future_contract(&[make_contract("IF2403.CCFX"), make_contract("IM2403.CCFX")])
+            .unwrap();
+        let p = Decimal::from(3400);
+        let mut bars = BTreeMap::new();
+        bars.insert(
+            2024,
+            vec![FutureDailyBar {
+                contract_id: "IF2403.CCFX".parse().unwrap(),
+                trade_date: d1,
+                pre_close: p,
+                pre_settle: p,
+                open: p,
+                high: p,
+                low: p,
+                close: p,
+                settle: p,
+                volume: 100,
+                amount: Decimal::from(1_000_000),
+                open_interest: 500,
+                limit_up: Decimal::from(3740),
+                limit_down: Decimal::from(3060),
+            }],
+        );
+        store.publish_future_daily_bar(&bars).unwrap();
+        store
+            .publish_future_dominant(&[FutureDominant {
+                product: FutureProduct::If,
+                trade_date: d1,
+                dominant_contract_id: "IF2403.CCFX".parse().unwrap(),
+            }])
+            .unwrap();
+
+        let caps = build_data_store_capabilities(dir.path());
+        assert!(caps.available);
+        assert!(caps.error.is_none());
+        let tables = caps.tables.unwrap();
+        assert!(tables.future_contract);
+        assert!(tables.future_daily_bar);
+        assert!(tables.future_dominant);
+        assert_eq!(caps.available_future_products, vec!["IF", "IM"]);
     }
 }

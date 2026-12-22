@@ -41,6 +41,7 @@ fn explicit_tushare_fetch_requires_token_and_cached_build_is_offline() {
         "index-weight",
         "events",
         "fund-share",
+        "futures",
     ] {
         let output = run(&["fetch", "--only", dataset]);
         assert!(!output.status.success());
@@ -210,6 +211,47 @@ fn phase2_offline_build_verify_and_status_cover_every_table() {
             "ts_code,trade_date,fd_share",
             json!(["510300.SH", "20140103", "1"]),
         ),
+        (
+            "futures/fut_basic",
+            "ts_code,symbol,exchange,name,fut_code,multiplier,trade_unit,per_unit,quote_unit,list_date,delist_date,last_ddate",
+            json!([
+                "IF1403.CFX",
+                "IF1403",
+                "CFFEX",
+                "沪深300股指1403",
+                "IF",
+                300,
+                "指数点",
+                300,
+                "指数点",
+                "20130722",
+                "20140321",
+                "20140321"
+            ]),
+        ),
+        (
+            "futures/fut_daily/2014",
+            "ts_code,trade_date,pre_close,pre_settle,open,high,low,close,settle,vol,amount,oi",
+            json!([
+                "IF1403.CFX",
+                "20140103",
+                2300.0,
+                2300.0,
+                2305.0,
+                2320.0,
+                2295.0,
+                2310.0,
+                2308.2,
+                1000,
+                69246.0,
+                5000
+            ]),
+        ),
+        (
+            "futures/fut_mapping/IF/2014",
+            "ts_code,trade_date,mapping_ts_code",
+            json!(["IF.CFX", "20140103", "IF1403.CFX"]),
+        ),
     ] {
         let response = json!({
             "code": 0,
@@ -218,19 +260,17 @@ fn phase2_offline_build_verify_and_status_cover_every_table() {
         let source = Source(serde_json::to_vec(&response).unwrap());
         let mut client =
             TushareClient::with_transport("offline-test-token".into(), 0, 5000, source).unwrap();
+        let api_name = if key.starts_with("futures/") {
+            key.split('/').nth(1).unwrap()
+        } else {
+            key.split('/').next().unwrap()
+        };
         client
-            .fetch_key(
-                &cache,
-                key,
-                key.split('/').next().unwrap(),
-                fields,
-                Map::new(),
-                true,
-            )
+            .fetch_key(&cache, key, api_name, fields, Map::new(), true)
             .unwrap();
     }
 
-    let groups: [(&str, &[&str]); 4] = [
+    let groups: [(&str, &[&str]); 5] = [
         ("forecast", &["forecast", "express"]),
         ("index-weight", &["index_weight"]),
         (
@@ -244,6 +284,10 @@ fn phase2_offline_build_verify_and_status_cover_every_table() {
             ],
         ),
         ("fund-share", &["fund_share"]),
+        (
+            "futures",
+            &["future_contract", "future_daily_bar", "future_dominant"],
+        ),
     ];
     for (group, tables) in groups {
         let build = run(&["build", "--only", group, "--until", cutoff]);
@@ -276,6 +320,7 @@ fn phase2_offline_build_verify_and_status_cover_every_table() {
             "latest_end_date=2013-12-31 latest_ann_date=2014-01-03",
         ),
         ("fund_share", "latest_trade_date=2014-01-03"),
+        ("future_daily_bar", "latest_trade_date=2014-01-03"),
     ] {
         assert!(
             status.contains(&format!("{table}: partitions=1 row_count=1 {dates}")),

@@ -61,3 +61,9 @@ pub use crypto::{
     CryptoInstrument, CryptoInstrumentId, CryptoKline, CryptoMarkIndexKline, CryptoOiMetrics,
     CryptoProductKind, CryptoTradeStatus, DAY_MS, MINUTE_MS, MarketDomain, UTC_PLUS_8_MS,
 };
+
+pub mod futures;
+pub use futures::{
+    FutureContract, FutureContractId, FutureDailyBar, FutureDominant, FutureProduct,
+    cffex_index_future_limits,
+};

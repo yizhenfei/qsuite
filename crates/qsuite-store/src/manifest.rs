@@ -75,6 +75,12 @@ pub struct ManifestTables {
     pub pledge_stat: Option<PartitionedTableManifest>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fund_share: Option<PartitionedTableManifest>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub future_contract: Option<TableEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub future_daily_bar: Option<PartitionedTableManifest>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub future_dominant: Option<TableEntry>,
 }
 
 /// Integrity metadata for a single-file Parquet table.
@@ -208,6 +214,8 @@ impl Manifest {
             self.tables.holder_trade.as_ref(),
             self.tables.repurchase.as_ref(),
             self.tables.holder_number.as_ref(),
+            self.tables.future_contract.as_ref(),
+            self.tables.future_dominant.as_ref(),
         ]
         .into_iter()
         .flatten()
@@ -237,6 +245,10 @@ impl Manifest {
                 .map(|table| &table.partitions),
             self.tables
                 .fund_share
+                .as_ref()
+                .map(|table| &table.partitions),
+            self.tables
+                .future_daily_bar
                 .as_ref()
                 .map(|table| &table.partitions),
         ]
@@ -287,6 +299,9 @@ impl ManifestTables {
             || self.holder_number.is_some()
             || self.pledge_stat.is_some()
             || self.fund_share.is_some()
+            || self.future_contract.is_some()
+            || self.future_daily_bar.is_some()
+            || self.future_dominant.is_some()
     }
 }
 

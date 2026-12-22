@@ -17,6 +17,12 @@ pub struct SecurityId {
 impl SecurityId {
     /// Builds a `SecurityId` from a 6-digit ASCII code and `Exchange`.
     pub fn new(code: &str, exchange: Exchange) -> Result<Self, CoreError> {
+        if exchange == Exchange::Cffex {
+            return Err(CoreError::InvalidSecurityId(format!(
+                "{code}.{}",
+                exchange.market_suffix()
+            )));
+        }
         let Ok(bytes) = <[u8; SECURITY_CODE_LEN]>::try_from(code.as_bytes()) else {
             return Err(CoreError::InvalidSecurityId(code.to_owned()));
         };
@@ -111,6 +117,7 @@ mod tests {
             "",
             "60000.SH",
             "600000.BJ",
+            "600000.CCFX",
             "600000.sh",
             "60000A.SH",
             "600000_SH",
