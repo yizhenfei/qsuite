@@ -303,7 +303,7 @@ fn prepare_fill<'a>(
     if bar.has_price_limit {
         price = price.clamp(bar.limit_down, bar.limit_up);
     }
-    if market.is_safe_haven(order.symbol) {
+    if security.security_type == qsuite_core::SecurityType::Etf {
         // The ETF tick has already been applied. Preserve its scale in trade archives.
         price.rescale(3);
     }

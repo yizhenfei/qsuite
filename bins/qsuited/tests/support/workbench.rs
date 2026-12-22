@@ -67,7 +67,13 @@ pub fn market_fixture(layout: &StorageLayout, stock_count: i32, with_etfs: bool)
     }
     if with_etfs {
         use qsuite_core::{FeeType, SettlementCycle};
-        for code in qsuite_store::safe_haven::SYMBOLS {
+        for code in [
+            "511010.SH",
+            "511260.SH",
+            "511880.SH",
+            "511990.SH",
+            "518880.SH",
+        ] {
             let id = code.parse().unwrap();
             let fee = if matches!(code, "511880.SH" | "511990.SH") {
                 FeeType::MoneyMarketEtf

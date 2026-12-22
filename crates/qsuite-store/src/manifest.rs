@@ -89,12 +89,6 @@ pub struct TableEntry {
 /// Integrity metadata for year-partitioned `DailyBar` Parquet files.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DailyBarManifest {
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "crate::safe_haven::deserialize_opt"
-    )]
-    pub safe_haven: Option<crate::safe_haven::Coverage>,
     pub row_count: u64,
     pub partitions: Vec<YearPartition>,
 }
@@ -378,5 +372,23 @@ mod tests {
         assert!(manifest.tables.money_flow.is_none());
         assert!(manifest.tables.financial_report.is_none());
         assert_eq!(serde_json::to_value(manifest).unwrap(), legacy);
+    }
+
+    #[test]
+    fn daily_bar_manifest_ignores_legacy_safe_haven_field() {
+        let raw = serde_json::json!({
+            "safe_haven": { "version": 1, "years": {} },
+            "row_count": 42,
+            "partitions": [{
+                "year": 2024,
+                "path": "data/daily_bar/2024.parquet",
+                "row_count": 42,
+                "byte_size": 1000,
+                "sha256": "abc"
+            }]
+        });
+        let parsed: DailyBarManifest = serde_json::from_value(raw).unwrap();
+        assert_eq!(parsed.row_count, 42);
+        assert_eq!(parsed.partitions.len(), 1);
     }
 }
