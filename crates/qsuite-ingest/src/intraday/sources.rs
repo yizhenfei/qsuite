@@ -1,6 +1,8 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use arrow_array::{
     Array, Date32Array, Float64Array, Int64Array, RecordBatch, StringArray,
@@ -36,6 +38,9 @@ pub const NEIGEZHU_RAW_SUBDIR: &str = "intraday/neigezhu_1m";
 pub const CRYUSHIO_RAW_SUBDIR: &str = "intraday/cryushio_1m";
 pub const EASTMONEY_RAW_SUBDIR: &str = "intraday/eastmoney_1m";
 pub const BAOSTOCK_5M_RAW_SUBDIR: &str = "intraday/baostock_5m";
+/// Maximum per-file download size for intraday raw archives (4 GiB).
+pub const INTRADAY_MAX_FILE_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Priority-ordered intraday data sources (smaller discriminant = higher priority).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -195,8 +200,9 @@ pub(crate) fn write_atomic_with_meta(
         .parent()
         .ok_or_else(|| parse_err("intraday", "missing parent dir"))?;
     fs::create_dir_all(parent)?;
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp = parent.join(format!(
-        ".{}.tmp.{}",
+        ".{}.tmp.{}.{seq}",
         path.file_name().and_then(|n| n.to_str()).unwrap_or("file"),
         std::process::id()
     ));
@@ -213,6 +219,20 @@ pub(crate) fn write_atomic_with_meta(
     }
     fs::rename(&tmp, path)?;
     sync_dir_for_path(parent)?;
+    write_sidecar_meta(path, url, byte_size, sha256, seq)?;
+    Ok(())
+}
+
+fn write_sidecar_meta(
+    path: &Path,
+    url: &str,
+    byte_size: u64,
+    sha256: String,
+    seq: u64,
+) -> Result<(), IngestError> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| parse_err("intraday", "missing parent dir"))?;
     let meta = SidecarMeta {
         url: url.to_owned(),
         fetched_at: Utc::now().to_rfc3339(),
@@ -222,7 +242,7 @@ pub(crate) fn write_atomic_with_meta(
     let meta_bytes = serde_json::to_vec_pretty(&meta)?;
     let meta_target = meta_path(path);
     let meta_tmp = parent.join(format!(
-        ".{}.meta.tmp.{}",
+        ".{}.meta.tmp.{}.{seq}",
         path.file_name().and_then(|n| n.to_str()).unwrap_or("file"),
         std::process::id()
     ));
@@ -230,6 +250,64 @@ pub(crate) fn write_atomic_with_meta(
     fs::rename(&meta_tmp, &meta_target)?;
     sync_dir_for_path(parent)?;
     Ok(())
+}
+
+/// Streams `url` directly into a unique temp file next to `path`, verifies optional byte size
+/// and SHA-256, atomically replaces `path`, and writes `.meta.json`.
+///
+/// Returns `Ok(false)` when `optional` is `true` and the server responds with `404`/`410`.
+pub(crate) fn download_atomic_with_meta(
+    http: &HttpClient,
+    url: &str,
+    path: &Path,
+    expected_bytes: Option<u64>,
+    expected_sha256: Option<&str>,
+    optional: bool,
+    source_label: &'static str,
+) -> Result<bool, IngestError> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| parse_err(source_label, "missing parent dir"))?;
+    fs::create_dir_all(parent)?;
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = parent.join(format!(
+        ".{}.tmp.{}.{seq}",
+        path.file_name().and_then(|n| n.to_str()).unwrap_or("file"),
+        std::process::id()
+    ));
+    let Some((byte_size, sha256)) = http.download_to_file(
+        url,
+        &[("Referer", url)],
+        &tmp,
+        INTRADAY_MAX_FILE_BYTES,
+        optional,
+    )?
+    else {
+        return Ok(false);
+    };
+    if let Some(expected) = expected_bytes
+        && expected > 0
+        && byte_size != expected
+    {
+        let _ = fs::remove_file(&tmp);
+        return Err(parse_err(
+            source_label,
+            format!("size mismatch for {url}: got {byte_size}, expected {expected}"),
+        ));
+    }
+    if let Some(expected) = expected_sha256
+        && !sha256.eq_ignore_ascii_case(expected)
+    {
+        let _ = fs::remove_file(&tmp);
+        return Err(parse_err(
+            source_label,
+            format!("SHA-256 mismatch for {url}: got {sha256}, expected {expected}"),
+        ));
+    }
+    fs::rename(&tmp, path)?;
+    sync_dir_for_path(parent)?;
+    write_sidecar_meta(path, url, byte_size, sha256, seq)?;
+    Ok(true)
 }
 
 pub(crate) fn decimal_from_f64_price(
@@ -699,8 +777,9 @@ pub fn fetch_intraday_raw(
     let nz_max = neigezhu_max_date();
     let cy_min = cryushio_min_date();
 
-    // 1. neigezhu_1m (per-stock, frozen once verified)
+    // 1. neigezhu_1m (per-stock, frozen once verified; concurrent streaming downloads)
     let nz_root = raw_root.join(NEIGEZHU_RAW_SUBDIR);
+    let mut pending_nz = VecDeque::new();
     for s in &stocks {
         if s.list_date > nz_max {
             continue;
@@ -722,18 +801,95 @@ pub fn fetch_intraday_raw(
             options.neigezhu_revision,
             s.security_id.code()
         );
-        let Some(resp) = http.get_optional(&url, true)? else {
-            progress(&format!(
-                "neigezhu_1m missing {} (404), skipped",
-                s.security_id
-            ));
-            continue;
-        };
-        write_atomic_with_meta(&target, &url, &resp.body, None)?;
-        report.neigezhu_fetched += 1;
+        pending_nz.push_back((s.security_id, target, url));
+    }
+    if !pending_nz.is_empty() {
+        let total = pending_nz.len();
+        let workers = options.hf_concurrency.clamp(1, 16).min(total);
+        progress(&format!(
+            "[fetch] neigezhu_1m start pending={total} skipped={} workers={workers}",
+            report.neigezhu_skipped
+        ));
+        let queue = Mutex::new(pending_nz);
+        let first_err: Mutex<Option<IngestError>> = Mutex::new(None);
+        let abort = AtomicBool::new(false);
+        let done = AtomicUsize::new(0);
+        let fetched = AtomicUsize::new(0);
+        let missing = AtomicUsize::new(0);
+        let (tx, rx) = std::sync::mpsc::channel::<String>();
+        std::thread::scope(|scope| {
+            for _ in 0..workers {
+                let tx = tx.clone();
+                let queue = &queue;
+                let first_err = &first_err;
+                let abort = &abort;
+                let done = &done;
+                let fetched = &fetched;
+                let missing = &missing;
+                scope.spawn(move || {
+                    loop {
+                        if abort.load(Ordering::Acquire) {
+                            break;
+                        }
+                        let Some((sec_id, target, url)) = queue.lock().unwrap().pop_front() else {
+                            break;
+                        };
+                        match download_atomic_with_meta(
+                            http,
+                            &url,
+                            &target,
+                            None,
+                            None,
+                            true,
+                            "neigezhu_1m",
+                        ) {
+                            Ok(true) => {
+                                let f = fetched.fetch_add(1, Ordering::Relaxed) + 1;
+                                let d = done.fetch_add(1, Ordering::Relaxed) + 1;
+                                if d.is_multiple_of(50) || d == total {
+                                    let m = missing.load(Ordering::Relaxed);
+                                    let _ = tx.send(format!(
+                                        "[fetch] neigezhu_1m [{d}/{total}] fetched={f} missing={m} last={sec_id}"
+                                    ));
+                                }
+                            }
+                            Ok(false) => {
+                                let m = missing.fetch_add(1, Ordering::Relaxed) + 1;
+                                let d = done.fetch_add(1, Ordering::Relaxed) + 1;
+                                let _ = tx.send(format!(
+                                    "neigezhu_1m missing {sec_id} (404), skipped"
+                                ));
+                                if d.is_multiple_of(50) || d == total {
+                                    let f = fetched.load(Ordering::Relaxed);
+                                    let _ = tx.send(format!(
+                                        "[fetch] neigezhu_1m [{d}/{total}] fetched={f} missing={m} last={sec_id}"
+                                    ));
+                                }
+                            }
+                            Err(e) => {
+                                let mut slot = first_err.lock().unwrap();
+                                if slot.is_none() {
+                                    *slot = Some(e);
+                                }
+                                abort.store(true, Ordering::Release);
+                                break;
+                            }
+                        }
+                    }
+                });
+            }
+            drop(tx);
+            for msg in rx {
+                progress(&msg);
+            }
+        });
+        if let Some(err) = first_err.into_inner().unwrap() {
+            return Err(err);
+        }
+        report.neigezhu_fetched += fetched.load(Ordering::Relaxed);
     }
 
-    // 2. cryushio_1m (monthly continuation, SHA-256 verified via upstream manifest.json)
+    // 2. cryushio_1m (monthly continuation, streamed to disk & SHA-256 verified via manifest.json)
     let cy_root = raw_root.join(CRYUSHIO_RAW_SUBDIR);
     let state_url = format!("{endpoint}/datasets/{CRYUSHIO_REPO_ID}/raw/main/state.json");
     let manifest_url = format!("{endpoint}/datasets/{CRYUSHIO_REPO_ID}/raw/main/manifest.json");
@@ -771,18 +927,23 @@ pub fn fetch_intraday_raw(
                     "{endpoint}/datasets/{CRYUSHIO_REPO_ID}/resolve/main/base/{}",
                     entry.path
                 );
-                let resp = http.get_bytes(&url, &[])?;
-                if entry.bytes > 0 && resp.body.len() as u64 != entry.bytes {
-                    return Err(parse_err(
-                        "cryushio_1m",
-                        format!(
-                            "size mismatch for {url}: got {}, expected {}",
-                            resp.body.len(),
-                            entry.bytes
-                        ),
-                    ));
-                }
-                write_atomic_with_meta(&target, &url, &resp.body, Some(&entry.sha256))?;
+                progress(&format!(
+                    "[fetch] cryushio_1m downloading {year:04}-{month:02} ({} bytes)",
+                    entry.bytes
+                ));
+                download_atomic_with_meta(
+                    http,
+                    &url,
+                    &target,
+                    Some(entry.bytes),
+                    Some(&entry.sha256),
+                    false,
+                    "cryushio_1m",
+                )?;
+                progress(&format!(
+                    "[fetch] cryushio_1m saved {year:04}-{month:02} ({} bytes)",
+                    entry.bytes
+                ));
                 report.cryushio_fetched += 1;
             }
         }

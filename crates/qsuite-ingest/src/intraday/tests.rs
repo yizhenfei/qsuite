@@ -887,3 +887,122 @@ fn build_minute_bar_streams_pure_neigezhu_months_and_reuses_history() {
     assert_eq!(d_b_rows.len(), 1);
     assert_eq!(d_b_rows[0].bar_mins, 5);
 }
+
+#[test]
+fn concurrent_neigezhu_fetch_reports_progress_skips_404_and_aborts_on_error() {
+    use super::sources::download_atomic_with_meta;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let base = "https://hf.concurrent";
+    let s1 = sec("600000.SH");
+    let s2 = sec("600001.SH");
+    let s3 = sec("600002.SH");
+    let s4 = sec("600003.SH");
+    let securities = vec![
+        make_stock_info(s1, date(2000, 1, 1)),
+        make_stock_info(s2, date(2000, 1, 1)),
+        make_stock_info(s3, date(2000, 1, 1)),
+        make_stock_info(s4, date(2000, 1, 1)),
+    ];
+    let mut routes = BTreeMap::new();
+    for s in [s1, s2, s4] {
+        routes.insert(
+            format!("{base}/datasets/neigezhu/china-a-share-1min-ohlcv/resolve/main/data/stock_1m/SH/{}.parquet", s.code()),
+            b"parquet-stub".to_vec(),
+        );
+    }
+    // s3 intentionally omitted -> 404 skipped.
+    let http = HttpClient::with_transport(
+        HttpConfig {
+            min_domain_interval: std::time::Duration::ZERO,
+            ..Default::default()
+        },
+        Arc::new(MockHttp {
+            routes: Mutex::new(routes),
+            calls: Mutex::new(Vec::new()),
+        }),
+    );
+    let d_nz = date(2026, 8, 6);
+    let cal = TradingCalendar::new(vec![date(1990, 12, 19), d_nz]).unwrap();
+    let mut logs = Vec::new();
+    let opts = IntradayFetchOptions {
+        hf_endpoint: base.to_owned(),
+        hf_concurrency: 4,
+        ..Default::default()
+    };
+    let report = fetch_intraday_raw(
+        &http,
+        &mut || {
+            Err(IngestError::Parse {
+                source: "baostock".into(),
+                detail: "unexpected".into(),
+            })
+        },
+        &tmp.path().join("raw_ok"),
+        &cal,
+        &securities,
+        d_nz,
+        &opts,
+        |msg| logs.push(msg.to_owned()),
+    )
+    .unwrap();
+    assert_eq!(report.neigezhu_fetched, 3);
+    assert_eq!(report.neigezhu_skipped, 0);
+    assert!(
+        logs.iter()
+            .any(|l| l.contains("neigezhu_1m start pending=4"))
+    );
+    assert!(logs.iter().any(|l| l.contains("600002.SH (404)")));
+    assert!(logs.iter().any(|l| l.contains("[4/4] fetched=3 missing=1")));
+
+    // download_atomic_with_meta rejects SHA-256 mismatch and removes temp file.
+    let sha_target = tmp.path().join("sha_check.bin");
+    let err = download_atomic_with_meta(
+        &http,
+        &format!("{base}/datasets/neigezhu/china-a-share-1min-ohlcv/resolve/main/data/stock_1m/SH/600000.parquet"),
+        &sha_target,
+        None,
+        Some("deadbeef"),
+        false,
+        "cryushio_1m",
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("SHA-256 mismatch"));
+    assert!(!sha_target.exists());
+
+    // Hard transport error aborts remaining workers and propagates the error.
+    struct FailingHttp;
+    impl HttpTransport for FailingHttp {
+        fn get(&self, url: &str, _headers: &[(&str, &str)]) -> Result<HttpResponse, IngestError> {
+            Err(IngestError::Http {
+                url: url.to_owned(),
+                detail: "boom".into(),
+            })
+        }
+    }
+    let fail_http = HttpClient::with_transport(
+        HttpConfig {
+            min_domain_interval: std::time::Duration::ZERO,
+            max_retries: 0,
+            ..Default::default()
+        },
+        Arc::new(FailingHttp),
+    );
+    let err = fetch_intraday_raw(
+        &fail_http,
+        &mut || {
+            Err(IngestError::Parse {
+                source: "baostock".into(),
+                detail: "unexpected".into(),
+            })
+        },
+        &tmp.path().join("raw_fail"),
+        &cal,
+        &securities,
+        d_nz,
+        &opts,
+        |_| {},
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("boom"));
+}
