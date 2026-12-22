@@ -7709,4 +7709,21 @@ fn v27_experiment_assets_tags_archive_and_validate_link() {
             .len(),
         1
     );
+    assert_eq!(
+        s.list_study_factor_sets_page(study.id, None, None, 20, 0)
+            .unwrap()
+            .total,
+        1
+    );
+    assert!(
+        s.create_study_combine_run(
+            Some("assets_v27"),
+            &CreateStudyCombineRunInput {
+                factor_set_id: Some(999_999),
+                target_name: Some("missing_fs".into()),
+                ..Default::default()
+            },
+        )
+        .is_err()
+    );
 }

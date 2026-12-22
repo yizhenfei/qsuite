@@ -1250,4 +1250,136 @@ mod tests {
         assert!(rendered.contains("csi300_opt v4"), "{rendered}");
         assert!(rendered.contains("+15.60%"), "{rendered}");
     }
+
+    #[test]
+    fn experiments_report_and_compare_targets_tables_format_all_variants() {
+        assert_eq!(
+            experiments_table(&json!({"items": []})),
+            "No experiments found.\n"
+        );
+        assert!(experiments_table(&json!({"unexpected": 1})).contains("unexpected"));
+
+        let exp = experiments_table(&json!({
+            "items": [
+                {
+                    "kind": "phase_group",
+                    "id": "abcdef0123456789abcdef0123456789",
+                    "group_id": "abcdef0123456789abcdef0123456789",
+                    "name": "r18c_group_name_very_long",
+                    "tags": ["r18", "winner"],
+                    "archived_at": "2026-01-01T00:00:00Z",
+                    "phases_completed": 2,
+                    "phases_expected": 3,
+                    "cagr": {"count": 2, "mean": 0.25, "stddev": 0.03},
+                    "sharpe": {"count": 2, "mean": 1.85, "stddev": 0.22},
+                    "max_drawdown": {"count": 2, "mean": 0.12, "stddev": 0.02},
+                    "calmar": {"count": 2, "mean": 2.08, "stddev": 0.31},
+                    "capacity_wan": 4500.0
+                },
+                {
+                    "kind": "single",
+                    "id": "12",
+                    "run_id": 12,
+                    "name": "solo_best",
+                    "tags": [],
+                    "phases_completed": 1,
+                    "phases_expected": 1,
+                    "cagr": {"count": 1, "mean": 0.40},
+                    "sharpe": {"count": 1, "mean": 3.10},
+                    "max_drawdown": {"count": 1, "mean": 0.05},
+                    "calmar": {"count": 0},
+                    "capacity_wan": null
+                }
+            ]
+        }));
+        assert!(exp.contains("g:abcdef01"));
+        assert!(exp.contains("[A]"));
+        assert!(exp.contains("2/3"));
+        assert!(exp.contains("+25.0±3.0%"));
+        assert!(exp.contains("12.0±2.0%"));
+        assert!(exp.contains("4500"));
+        assert!(exp.contains("#12"));
+        assert!(exp.contains("solo_best"));
+        assert!(exp.contains("—"));
+
+        assert!(report_table(&json!({"not_summary": 1})).contains("not_summary"));
+        let rep = report_table(&json!({
+            "kind": "group",
+            "group_id": "abcdef0123456789",
+            "summary": {
+                "kind": "phase_group",
+                "id": "abcdef0123456789",
+                "group_id": "abcdef0123456789",
+                "name": "r18c",
+                "strategy_name": "strat_a",
+                "segment_seq": 1,
+                "start_date": "2024-01-02",
+                "end_date": "2024-12-31",
+                "tags": ["r18"],
+                "note": "sweep note",
+                "archived_at": "2026-01-02T00:00:00Z",
+                "phases_completed": 2,
+                "phases_expected": 2,
+                "cagr": {"count": 2, "mean": 0.22, "stddev": 0.02},
+                "sharpe": {"count": 2, "mean": 1.6, "stddev": 0.1},
+                "max_drawdown": {"count": 2, "mean": 0.11, "stddev": 0.01},
+                "calmar": {"count": 2, "mean": 2.0, "stddev": 0.2},
+                "turnover": {"count": 1, "mean": 3.5},
+                "capacity_wan": 5000.0
+            },
+            "phases": [
+                {
+                    "id": 10,
+                    "name": "r18c-p00",
+                    "phase_offset": 0,
+                    "start_date": "2024-01-02",
+                    "end_date": "2024-12-31",
+                    "metrics": {"annualized_return": 0.20, "sharpe_ratio": 1.5, "max_drawdown": 0.10}
+                }
+            ]
+        }));
+        assert!(rep.contains("r18c"));
+        assert!(rep.contains("sweep note"));
+        assert!(rep.contains("p00"));
+        assert!(rep.contains("#10"));
+
+        let cmp = compare_targets_table(&json!({
+            "baseline_name": "r18c",
+            "baseline_id": "abcdef0123456789",
+            "rows": [
+                {
+                    "kind": "phase_group",
+                    "id": "abcdef0123456789",
+                    "group_id": "abcdef0123456789",
+                    "name": "r18c",
+                    "is_baseline": true,
+                    "phases_completed": 2,
+                    "phases_expected": 2,
+                    "cagr": {"count": 2, "mean": 0.20, "stddev": 0.02},
+                    "sharpe": {"count": 2, "mean": 1.5, "stddev": 0.1},
+                    "max_drawdown": {"count": 2, "mean": 0.10, "stddev": 0.01},
+                    "delta": {"cagr": 0.0, "sharpe": 0.0}
+                },
+                {
+                    "kind": "single",
+                    "id": "12",
+                    "run_id": 12,
+                    "name": "solo_best",
+                    "is_baseline": false,
+                    "phases_completed": 1,
+                    "phases_expected": 1,
+                    "cagr": {"count": 1, "mean": 0.35},
+                    "sharpe": {"count": 1, "mean": 2.4},
+                    "max_drawdown": {"count": 1, "mean": 0.08},
+                    "delta": {"cagr": 0.15, "sharpe": 0.9}
+                }
+            ],
+            "warnings": ["segment mismatch"]
+        }));
+        assert!(cmp.contains("baseline: r18c"));
+        assert!(cmp.contains("g:abcdef01*"));
+        assert!(cmp.contains("#12"));
+        assert!(cmp.contains("+15.0%"));
+        assert!(cmp.contains("segment mismatch"));
+    }
 }

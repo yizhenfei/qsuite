@@ -925,3 +925,53 @@ pub fn derive_strategy_params(input: TokenStream) -> TokenStream {
         Err(err) => compile_error(&err),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn field_type_and_numeric_helpers_cover_all_variants() {
+        for (path, expected, numeric, signed_or_float) in [
+            ("i32", "i32", true, true),
+            ("i64", "i64", true, true),
+            ("u32", "u32", true, false),
+            ("u64", "u64", true, false),
+            ("usize", "usize", true, false),
+            ("isize", "isize", true, true),
+            ("f64", "f64", true, true),
+            ("bool", "bool", false, false),
+            ("String", "string", false, false),
+            ("::std::string::String", "string", false, false),
+            ("Symbol", "symbol", false, false),
+            ("::qsuite_strategy_sdk::Symbol", "symbol", false, false),
+        ] {
+            let ft = FieldType::from_path(path).unwrap();
+            assert_eq!(ft.type_name(), expected);
+            assert_eq!(ft.is_numeric(), numeric);
+            assert_eq!(ft.is_signed_or_float(), signed_or_float);
+        }
+        assert!(FieldType::from_path("Vec<i32>").is_none());
+
+        assert_eq!(strip_num_suffix("42usize"), "42");
+        assert_eq!(strip_num_suffix("3.5f64"), "3.5");
+        assert_eq!(strip_num_suffix("10"), "10");
+    }
+
+    #[test]
+    fn unescape_rust_string_handles_escapes_raw_strings_and_errors() {
+        assert_eq!(
+            unescape_rust_string(r#""a\nb\rc\td\\\"'\0\u{41}""#).unwrap(),
+            "a\nb\rc\td\\\"'\0A"
+        );
+        assert_eq!(unescape_rust_string(r##"r#"raw\n"#"##).unwrap(), r"raw\n");
+        assert_eq!(unescape_rust_string(r#"r"plain""#).unwrap(), "plain");
+        assert!(unescape_rust_string(r#""\u41""#).is_err());
+        assert!(unescape_rust_string(r#""\u{41""#).is_err());
+        assert!(unescape_rust_string(r#""\u{zzzz}""#).is_err());
+        assert!(unescape_rust_string(r#""\u{110000}""#).is_err());
+        assert!(unescape_rust_string(r#""\q""#).is_err());
+        assert!(unescape_rust_string(r#""\""#).is_err());
+        assert!(unescape_rust_string("123").is_err());
+    }
+}

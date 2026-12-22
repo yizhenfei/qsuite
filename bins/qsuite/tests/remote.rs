@@ -1321,4 +1321,145 @@ fn experiment_assets_and_leaderboard_routes() {
         vec![("PATCH /studies/s/factor-sets/9/meta", json!({"id":9}))],
     );
     assert_eq!(bodies[0]["archived"], true);
+
+    let (_, bodies) = m.run(
+        "factor-set unarchive 9 --study s",
+        vec![("PATCH /studies/s/factor-sets/9/meta", json!({"id":9}))],
+    );
+    assert_eq!(bodies[0]["archived"], false);
+
+    let (_, bodies) = m.run(
+        "backtest unarchive r18c_group --study s",
+        vec![(
+            "PATCH /studies/s/backtests/targets/r18c_group/meta",
+            json!({"kind":"group"}),
+        )],
+    );
+    assert_eq!(bodies[0]["archived"], false);
+
+    let (_, bodies) = m.run(
+        "combine unarchive 7 --study s",
+        vec![("PATCH /studies/s/combine-runs/7/meta", json!({"id":7}))],
+    );
+    assert_eq!(bodies[0]["archived"], false);
+
+    let (_, bodies) = m.run(
+        "combine run --factor-set 1 --study s --tag r19 --note combo_note",
+        vec![("POST /studies/s/combine-runs", json!({"id":11}))],
+    );
+    assert_eq!(bodies[0]["tags"], json!(["r19"]));
+    assert_eq!(bodies[0]["description"], "combo_note");
+
+    let (_, bodies) = m.run(
+        "factor-set create --study s --name fs_t --tag clean --note fs_note --factors 1,2",
+        vec![("POST /studies/s/factor-sets", json!({"id":12}))],
+    );
+    assert_eq!(bodies[0]["tags"], json!(["clean"]));
+    assert_eq!(bodies[0]["description"], "fs_note");
+
+    // Non-JSON human table output paths in main.rs
+    let serve_once = |expected_path: &'static str, body: String| {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(sock.try_clone().unwrap());
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            assert!(line.contains(expected_path), "{line}");
+            let _ = write!(
+                sock,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+        });
+        (format!("http://{addr}"), handle)
+    };
+    for (path, body, args, expect) in [
+        (
+            "/api/studies/s/backtests/experiments",
+            json!({"items":[],"total":0}).to_string(),
+            vec!["backtest", "list", "--study", "s"],
+            "No experiments found.",
+        ),
+        (
+            "/api/studies/s/backtests/resolve/solo",
+            json!({"kind":"single","run":{"id":1,"name":"solo","start_date":"2024-01-02","end_date":"2024-12-31","metrics":{}},"summary":{"kind":"single","id":"1","run_id":1,"name":"solo","strategy_name":"st","segment_seq":1,"start_date":"2024-01-02","end_date":"2024-12-31","tags":[],"phases_completed":1,"phases_expected":1,"cagr":{},"sharpe":{},"max_drawdown":{},"calmar":{},"turnover":{}}}).to_string(),
+            vec!["backtest", "report", "solo", "--study", "s"],
+            "solo",
+        ),
+        (
+            "/api/studies/s/backtests/compare-targets",
+            json!({"baseline_id":"1","baseline_name":"a","rows":[],"warnings":[]}).to_string(),
+            vec!["backtest", "compare", "a", "b", "--study", "s"],
+            "baseline: a",
+        ),
+    ] {
+        let (url, srv) = serve_once(path, body);
+        let out = Command::new(env!("CARGO_BIN_EXE_qsuite"))
+            .current_dir(m.dir.path())
+            .env("HOME", m.dir.path())
+            .args(["--url", &url, "--token", "secret"])
+            .args(&args)
+            .output()
+            .unwrap();
+        srv.join().unwrap();
+        assert!(out.status.success(), "args={args:?} stderr={}", String::from_utf8_lossy(&out.stderr));
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(text.contains(expect), "{text}");
+    }
+
+    // Cover backtest show by name (single -> detail, group -> resolved), compare --targets & errors, tag error
+    let (_, _) = m.run(
+        "backtest show solo_one --study s",
+        vec![
+            (
+                "GET /studies/s/backtests/resolve/solo_one",
+                json!({"kind":"single","run":{"id":42}}),
+            ),
+            ("GET /studies/s/backtests/42", json!({"summary":{"id":42}})),
+        ],
+    );
+    m.run(
+        "backtest show grp_name --study s",
+        vec![(
+            "GET /studies/s/backtests/resolve/grp_name",
+            json!({"kind":"group","group_id":"abc"}),
+        )],
+    );
+    m.run(
+        "backtest compare --targets a,b --study s",
+        vec![(
+            "GET /studies/s/backtests/compare-targets?targets=a%2Cb",
+            json!({"baseline_id":"a","rows":[],"warnings":[]}),
+        )],
+    );
+    let (e, _) = m.execute(
+        m.cli("backtest tag solo --study s"),
+        vec![],
+        "secret",
+        false,
+    );
+    assert!(e.as_str().unwrap().contains("--add"), "{e}");
+    let (e, _) = m.execute(
+        m.cli("backtest compare only_one --study s"),
+        vec![],
+        "secret",
+        false,
+    );
+    assert!(e.as_str().unwrap().contains("at least 2"), "{e}");
+    let (e, _) = m.execute(
+        m.cli("backtest compare 1 2 --sort sharpe --legacy-array --study s"),
+        vec![],
+        "secret",
+        false,
+    );
+    assert!(e.as_str().unwrap().contains("legacy-array"), "{e}");
+    let (e, _) = m.execute(
+        m.cli("backtest compare a b --legacy-array --study s"),
+        vec![],
+        "secret",
+        false,
+    );
+    assert!(e.as_str().unwrap().contains("legacy-array"), "{e}");
 }

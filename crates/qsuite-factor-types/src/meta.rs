@@ -104,3 +104,63 @@ pub fn normalize_note(raw: Option<&str>) -> Result<Option<String>, String> {
     }
     Ok(Some(trimmed.to_owned()))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_tag_and_tags_validate_edges() {
+        assert_eq!(normalize_tag("  R18_Best ").unwrap(), "r18_best");
+        assert!(normalize_tag("   ").unwrap_err().contains("empty"));
+        assert!(
+            normalize_tag(&"a".repeat(MAX_TAG_LEN + 1))
+                .unwrap_err()
+                .contains("exceeds")
+        );
+        for bad in ["a b", "a,b", "a\tb", "a\x01b"] {
+            assert!(normalize_tag(bad).is_err(), "expected err for {bad:?}");
+        }
+
+        let deduped =
+            normalize_tags(&["b, a".into(), " , , ".into(), "A".into(), "c".into()]).unwrap();
+        assert_eq!(deduped, vec!["a", "b", "c"]);
+
+        let too_many: Vec<String> = (0..=MAX_TAGS).map(|i| format!("t{i}")).collect();
+        assert!(normalize_tags(&too_many).unwrap_err().contains("at most"));
+    }
+
+    #[test]
+    fn apply_tag_delta_parse_filter_and_normalize_note() {
+        let existing = vec!["a".into(), "b".into()];
+        let next = apply_tag_delta(&existing, &["C, , d".into()], &["b, ,".into()]).unwrap();
+        assert_eq!(next, vec!["a", "c", "d"]);
+
+        let base: Vec<String> = (0..MAX_TAGS).map(|i| format!("k{i}")).collect();
+        assert!(
+            apply_tag_delta(&base, &["overflow".into()], &[])
+                .unwrap_err()
+                .contains("at most")
+        );
+        assert!(apply_tag_delta(&existing, &["bad tag".into()], &[]).is_err());
+
+        assert!(parse_tag_filter(None).unwrap().is_empty());
+        assert_eq!(
+            parse_tag_filter(Some(" Alpha, , beta , alpha ")).unwrap(),
+            vec!["alpha", "beta"]
+        );
+        assert!(parse_tag_filter(Some("a b")).is_err());
+
+        assert_eq!(normalize_note(None).unwrap(), None);
+        assert_eq!(normalize_note(Some("   \n\t ")).unwrap(), None);
+        assert_eq!(
+            normalize_note(Some("  kept  ")).unwrap().as_deref(),
+            Some("kept")
+        );
+        assert!(
+            normalize_note(Some(&"x".repeat(MAX_NOTE_LEN + 1)))
+                .unwrap_err()
+                .contains("exceeds")
+        );
+    }
+}

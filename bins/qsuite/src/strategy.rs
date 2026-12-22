@@ -904,3 +904,144 @@ pub fn check_table(v: &Value) -> String {
     }
     out
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slot_scanner_unsafe_detector_and_helpers() {
+        assert!(valid_slot_name("signal_1"));
+        assert!(!valid_slot_name("1bad"));
+        assert!(!valid_slot_name("bad-name"));
+
+        let src = r#"
+// .factor("ignored_line_comment")
+/* .factors("ignored_block_comment") */
+fn run(ctx: &mut BeforeTradingContext<'_>) {
+    let _ = ctx.factor("alpha", sym);
+    let _ = ctx.factors("beta");
+    let _ = ctx.factor("esc\"slot", sym);
+    let s = "unsafe { not real }";
+    let _ = s;
+    let _unsafe_ident = 1;
+}
+export_strategy!(MyStrat,);
+"#;
+        let slots = scan_factor_slot_literals(src);
+        assert!(slots.contains("alpha"));
+        assert!(slots.contains("beta"));
+        assert!(!slots.contains("ignored_line_comment"));
+        assert!(!slots.contains("ignored_block_comment"));
+        assert!(!contains_unsafe_code(src));
+        assert!(contains_unsafe_code("fn f() { unsafe { } }"));
+        assert!(!contains_unsafe_code("// unsafe {}\n/* unsafe {} */"));
+        assert_eq!(
+            extract_exported_strategy_type(src).as_deref(),
+            Some("MyStrat")
+        );
+        assert_eq!(extract_exported_strategy_type("export_strategy!()"), None);
+    }
+
+    #[test]
+    fn check_table_renders_metadata_params_smoke_and_warnings() {
+        let out = check_table(&json!({
+            "name": "demo",
+            "market": "cn_a",
+            "source_sha256": "abc123",
+            "metadata": {"name": "Demo", "version": "1.2.0", "description": "desc"},
+            "param_specs": [
+                {"key": "top_k", "value_type": "usize", "default_value": "20", "range": "1..=500", "description": "k"},
+                {"key": "mode", "value_type": "string", "default_value": "open", "choices": ["open", "close"], "description": "m"},
+                {"key": "flag", "value_type": "bool", "default_value": "false", "description": "f"}
+            ],
+            "smoke": {"days": 3, "orders_submitted": 2, "logs_emitted": 1, "queried_slots": ["signal"]},
+            "warnings": ["unused slot"]
+        }));
+        assert!(out.contains("strategy check: OK (demo, market=cn_a)"));
+        assert!(out.contains("Demo v1.2.0"));
+        assert!(out.contains("[1..=500]"));
+        assert!(out.contains("[open|close]"));
+        assert!(out.contains("smoke: 3 days, 2 orders, 1 logs"));
+        assert!(out.contains("warning: unused slot"));
+    }
+
+    #[test]
+    fn check_local_validates_manifest_source_and_sdk_resolution() {
+        let dir =
+            std::env::temp_dir().join(format!("qsuite-strat-check-unit-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let hint = dir.join("missing-sdk");
+
+        assert!(check_local(&hint, dir.join("absent"), true).is_err());
+
+        // Invalid TOML
+        fs::write(dir.join("strategy.toml"), "[[broken").unwrap();
+        assert!(check_local(&hint, dir.clone(), true).is_err());
+
+        // Rejects numeric name
+        fs::write(
+            dir.join("strategy.toml"),
+            "name = \"12345\"\nsource = \"strategy.rs\"\n",
+        )
+        .unwrap();
+        assert!(check_local(&hint, dir.join("strategy.toml"), true).is_err());
+
+        // Rejects unsupported market
+        fs::write(
+            dir.join("strategy.toml"),
+            "name = \"ok\"\nmarket = \"forex\"\nsource = \"strategy.rs\"\n",
+        )
+        .unwrap();
+        assert!(check_local(&hint, dir.clone(), true).is_err());
+
+        // Rejects invalid factor_slots array / duplicate slot
+        fs::write(
+            dir.join("strategy.toml"),
+            "name = \"ok\"\nfactor_slots = \"bad\"\nsource = \"strategy.rs\"\n",
+        )
+        .unwrap();
+        assert!(check_local(&hint, dir.clone(), true).is_err());
+        fs::write(
+            dir.join("strategy.toml"),
+            "name = \"ok\"\n[[factor_slots]]\nslot = \"dup\"\n[[factor_slots]]\nslot = \"dup\"\n",
+        )
+        .unwrap();
+        assert!(check_local(&hint, dir.clone(), true).is_err());
+
+        // Rejects missing / empty / unsafe source
+        fs::write(
+            dir.join("strategy.toml"),
+            "name = \"ok\"\nsource = \"strategy.rs\"\n",
+        )
+        .unwrap();
+        assert!(check_local(&hint, dir.clone(), true).is_err());
+        fs::write(dir.join("strategy.rs"), "   \n").unwrap();
+        assert!(check_local(&hint, dir.clone(), true).is_err());
+        fs::write(dir.join("strategy.rs"), "fn f() { unsafe { } }").unwrap();
+        assert!(check_local(&hint, dir.clone(), true).is_err());
+
+        // Missing SDK & outdated SDK
+        fs::write(dir.join("strategy.rs"), "fn f() {}").unwrap();
+        assert!(resolve_local_sdk(&dir, &hint).is_err());
+        let outdated = dir.join("sdk-old");
+        fs::create_dir_all(&outdated).unwrap();
+        fs::write(
+            dir.join("Cargo.toml"),
+            "[dependencies]\nqsuite-strategy-sdk = { path = \"sdk-old\" }\n",
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_local_sdk(&dir, &hint).unwrap(),
+            outdated.canonicalize().unwrap()
+        );
+        assert!(check_local(&hint, dir.clone(), true).is_err());
+
+        // check_cache_root returns a valid path containing strategy-check
+        let root = check_cache_root();
+        assert!(root.to_string_lossy().contains("strategy-check"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

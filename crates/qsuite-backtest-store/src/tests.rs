@@ -1109,3 +1109,33 @@ fn v11_migration_backfills_phase_group_and_supports_resolve_leaderboard_meta() {
     };
     assert!(phases.iter().all(|p| p.tags == vec!["r18"]));
 }
+
+#[test]
+fn experiment_sort_parses_all_aliases_and_rejects_unknown() {
+    use std::str::FromStr;
+    assert_eq!(
+        BacktestExperimentSort::from_str("").unwrap(),
+        BacktestExperimentSort::Created
+    );
+    assert_eq!(
+        BacktestExperimentSort::from_str("created_at").unwrap(),
+        BacktestExperimentSort::Created
+    );
+    assert_eq!(
+        BacktestExperimentSort::from_str("sharpe_ratio").unwrap(),
+        BacktestExperimentSort::Sharpe
+    );
+    assert_eq!(
+        BacktestExperimentSort::from_str("calmar").unwrap(),
+        BacktestExperimentSort::Calmar
+    );
+    assert_eq!(
+        BacktestExperimentSort::from_str("annualized_return").unwrap(),
+        BacktestExperimentSort::Cagr
+    );
+    assert_eq!(
+        BacktestExperimentSort::from_str("max_dd").unwrap(),
+        BacktestExperimentSort::Maxdd
+    );
+    assert!(BacktestExperimentSort::from_str("bogus").is_err());
+}
