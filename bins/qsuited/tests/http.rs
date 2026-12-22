@@ -5660,3 +5660,315 @@ async fn studies_list_sort_and_trimmed_description() {
     )
     .await;
 }
+
+#[tokio::test]
+async fn cli_ux_dry_run_backtest_groups_and_task_logs_http() {
+    let (_dir, manager, router) = fixture(None);
+    curation_market(&manager, 25);
+    let study = combine_study(&manager, "cli_ux_study");
+    let url = format!("/api/studies/{study}");
+    let sets = format!("{url}/factor-sets");
+    let fset = api(
+        &router,
+        Method::POST,
+        &sets,
+        Some(json!({"name":"fs_ux","include_composites":true})),
+        StatusCode::CREATED,
+    )
+    .await;
+    let fset_id = fset["id"].as_i64().unwrap();
+
+    // 1) POST /combine-runs/dry-run validates partial deep-merge without creating DB rows.
+    let dry = api(
+        &router,
+        Method::POST,
+        &format!("{url}/combine-runs/dry-run"),
+        Some(json!({
+            "factor_set_id": fset_id,
+            "target_name": "new_combo_dry",
+            "combine_config": {
+                "window_mode": "expanding",
+                "lgbm": { "max_depth": 3, "lambda_l2": 100 }
+            }
+        })),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(dry["valid"], true);
+    assert_eq!(dry["factor_count"], 2);
+    assert_eq!(dry["resolved_config"]["window_mode"], "expanding");
+    assert_eq!(dry["resolved_config"]["lgbm"]["max_depth"], 3);
+    assert!(
+        get(&router, &format!("{url}/combine-runs"))
+            .await
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+
+    // Duplicate target_name -> 409; invalid base_factor_id -> 400.
+    api(
+        &router,
+        Method::POST,
+        &format!("{url}/combine-runs/dry-run"),
+        Some(json!({"factor_set_id": fset_id, "target_name": "parent_factor"})),
+        StatusCode::CONFLICT,
+    )
+    .await;
+    api(
+        &router,
+        Method::POST,
+        &format!("{url}/combine-runs/dry-run"),
+        Some(json!({"factor_set_id": fset_id, "base_factor_id": 999_999})),
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+
+    // 2) GET /tasks/{id}/logs handles Combine text logs (with multibyte UTF-8) and event logs.
+    let created_run = api(
+        &router,
+        Method::POST,
+        &format!("{url}/combine-runs"),
+        Some(json!({"factor_set_id": fset_id, "combine_config": {"lgbm": {"max_depth": 3}}})),
+        StatusCode::ACCEPTED,
+    )
+    .await;
+    let combine_task_id = created_run["id"].as_i64().unwrap();
+    let fstore = FactorStore::open_pool_default(manager.layout().db_path()).unwrap();
+    fstore
+        .write_tx(|tx| {
+            tx.execute(
+                "UPDATE study_combine_runs SET log_text = ? WHERE task_id = ?",
+                rusqlite::params!["阶段一完成\n阶段二开始\n", combine_task_id],
+            )?;
+            Ok::<_, qsuite_factor_store::FactorStoreError>(())
+        })
+        .unwrap();
+    let log_page = get(
+        &router,
+        &format!("/api/tasks/{combine_task_id}/logs?offset=1&limit=12"),
+    )
+    .await;
+    assert!(log_page["content"].is_string());
+    assert_eq!(log_page["eof"], false);
+    let log_full = get(
+        &router,
+        &format!("/api/tasks/{combine_task_id}/logs?offset=0&limit=1000"),
+    )
+    .await;
+    assert!(log_full["content"].as_str().unwrap().contains("阶段二开始"));
+    assert_eq!(log_full["eof"], true);
+
+    // 3) Advance to strategy_backtest phase & verify backtest-groups (incomplete, complete, empty, missing).
+    api(
+        &router,
+        Method::POST,
+        &format!("{url}/advance"),
+        None,
+        StatusCode::OK,
+    )
+    .await;
+    let bt_store =
+        qsuite_backtest_store::BacktestStore::open_cli(manager.layout().db_path()).unwrap();
+    let strat = bt_store
+        .create_strategy(&qsuite_backtest_store::CreateStrategyInput {
+            name: "grp_strat".into(),
+            market: "cn_a".into(),
+            description: String::new(),
+            factor_slots: vec![],
+            param_specs: vec![],
+            source_code: "fn main() {}".into(),
+        })
+        .unwrap();
+    let build = bt_store
+        .record_strategy_build_success(
+            strat.strategy.id,
+            &qsuite_backtest_store::RecordBuildSuccessInput {
+                source_code: "fn main() {}".into(),
+                source_sha256: "a".repeat(64),
+                meta_name: "grp_strat".into(),
+                meta_version: "0.1.0".into(),
+                meta_description: String::new(),
+                factor_slots: vec![],
+                param_specs: vec![],
+                compiler_output: String::new(),
+                compile_duration_ms: 1,
+                diagnostics: vec![],
+            },
+        )
+        .unwrap();
+    let build_id = build.id;
+    let req_p = |off: u8| qsuite_backtest_store::BacktestTaskRequest {
+        phase: Some(qsuite_backtest_store::BacktestPhase {
+            group_id: "grp_http".into(),
+            manifest_id: "m1".into(),
+            offset: off,
+            count: 2,
+        }),
+        ..Default::default()
+    };
+    let t0 = bt_store
+        .create_backtest_task(study, 2, None, strat.strategy.id, build_id, &req_p(0))
+        .unwrap();
+    let t1 = bt_store
+        .create_backtest_task(study, 2, None, strat.strategy.id, build_id, &req_p(1))
+        .unwrap();
+
+    // Generic task event log endpoint works on queued non-combine task too.
+    fstore
+        .write_tx(|tx| {
+            tx.execute(
+                "INSERT INTO task_events(task_id,run_epoch,event_kind,to_status,stage,wait_reason,created_at)
+                 VALUES(?,0,'state_change','queued','排队','worker','2026-01-01T00:00:00Z')",
+                [fset["build_task_id"].as_i64().unwrap_or(t0.id)],
+            )?;
+            Ok::<_, qsuite_factor_store::FactorStoreError>(())
+        })
+        .unwrap();
+    let non_combine_task = fstore
+        .write_tx(|tx| {
+            Ok::<i64, qsuite_factor_store::FactorStoreError>(
+                qsuite_storage::tasks::TaskStore::create_task_in(
+                    tx,
+                    qsuite_storage::tasks::TaskKind::Curation,
+                    "cur",
+                    None,
+                    qsuite_storage::tasks::TaskPriority::Normal,
+                    None,
+                    "2026-01-01T00:00:00Z",
+                )?,
+            )
+        })
+        .unwrap();
+    fstore
+        .write_tx(|tx| {
+            tx.execute(
+                "INSERT INTO task_events(task_id,run_epoch,event_kind,to_status,stage,wait_reason,created_at)
+                 VALUES(?,0,'state_change','failed','失败','worker','2026-01-01T00:00:00Z')",
+                [non_combine_task],
+            )?;
+            tx.execute(
+                "UPDATE tasks SET status='failed', error_message='boom' WHERE task_id=?",
+                [non_combine_task],
+            )?;
+            Ok::<_, qsuite_factor_store::FactorStoreError>(())
+        })
+        .unwrap();
+    let ev_log = get(&router, &format!("/api/tasks/{non_combine_task}/logs")).await;
+    assert!(ev_log["content"].as_str().unwrap().contains("ERROR: boom"));
+    assert!(
+        ev_log["content"]
+            .as_str()
+            .unwrap()
+            .contains("(wait=worker)")
+    );
+
+    // Incomplete phase group.
+    let inc = get(&router, &format!("{url}/backtest-groups/grp_http")).await;
+    assert_eq!(inc["completed"], false);
+    assert!(inc["phase_sweep_summary"].is_null());
+    assert_eq!(inc["phases"].as_array().unwrap().len(), 2);
+
+    // Complete both phases with distinct cagr/sharpe -> phase_sweep_summary populated.
+    let make_run = |cagr: f64, sharpe: f64| {
+        let start: qsuite_core::TradeDate = "2024-01-02".parse().unwrap();
+        let end: qsuite_core::TradeDate = "2024-01-03".parse().unwrap();
+        qsuite_factor_types::backtest::BacktestRunInput {
+            market: "cn_a".into(),
+            bar_interval: "1d".into(),
+            quote_currency: "CNY".into(),
+            max_leverage: 1.into(),
+            total_funding_pnl: 0.into(),
+            liquidation_count: 0,
+            strategy_name: "grp_strat".into(),
+            strategy_version: "0.1.0".into(),
+            strategy_description: String::new(),
+            start_date: start,
+            end_date: end,
+            data_latest_date: end,
+            benchmark: None,
+            initial_cash: 1_000_000.into(),
+            config_json: json!({}),
+            params: Default::default(),
+            metrics: qsuite_factor_types::backtest::BacktestMetrics {
+                trading_days: 2,
+                start_date: start,
+                end_date: end,
+                initial_cash: 1_000_000.into(),
+                final_equity: 1_010_000.into(),
+                total_return: Some(0.01),
+                cagr: Some(cagr),
+                benchmark_total_return: None,
+                benchmark_annualized_return: None,
+                excess_return: None,
+                annualized_excess_return: None,
+                volatility: Some(0.1),
+                sharpe: Some(sharpe),
+                sortino: None,
+                max_drawdown: 0.02,
+                max_drawdown_peak_date: Some(start),
+                max_drawdown_trough_date: Some(end),
+                max_drawdown_recovery_date: None,
+                max_drawdown_days: 1,
+                calmar: Some(cagr / 0.02),
+                information_ratio: None,
+                daily_win_rate: None,
+                total_fills: 0,
+                closed_trades: 0,
+                trade_win_rate: None,
+                profit_loss_ratio: None,
+                avg_daily_turnover: None,
+                turnover: Some(1.0),
+                utilization: None,
+                min_utilization: None,
+                utilization_error: None,
+                capacity_wan: None,
+                cost_ratio: None,
+                trades_per_year: None,
+                total_commission: 0.into(),
+                total_stamp_duty: 0.into(),
+                total_dividend_tax: 0.into(),
+                total_transfer_fee: 0.into(),
+                total_slippage_cost: 0.into(),
+                reject_stats: Default::default(),
+                notices: Vec::new(),
+                yearly: Vec::new(),
+            },
+            equity_curve: Vec::new(),
+            trades: Vec::new(),
+            timing: None,
+            holdings_attribution: None,
+        }
+    };
+    bt_store
+        .save_and_complete_backtest_task(t0.id, "p0", make_run(0.10, 1.0))
+        .unwrap();
+    bt_store
+        .save_and_complete_backtest_task(t1.id, "p1", make_run(0.20, 2.0))
+        .unwrap();
+    let done = get(&router, &format!("{url}/backtest-groups/grp_http")).await;
+    assert_eq!(done["completed"], true);
+    assert_eq!(done["run_ids"].as_array().unwrap().len(), 2);
+    assert_eq!(done["phase_sweep_summary"]["best_phase"], 1);
+    assert_eq!(done["phase_sweep_summary"]["worst_phase"], 0);
+    assert_eq!(done["phases"][0]["metrics"]["cagr"], 0.10);
+    assert_eq!(done["phases"][1]["metrics"]["sharpe"], 2.0);
+
+    // Missing group -> 404; blank group -> 400.
+    api(
+        &router,
+        Method::GET,
+        &format!("{url}/backtest-groups/does_not_exist"),
+        None,
+        StatusCode::NOT_FOUND,
+    )
+    .await;
+    api(
+        &router,
+        Method::GET,
+        &format!("{url}/backtest-groups/%20%20"),
+        None,
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+}

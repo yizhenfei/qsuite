@@ -711,7 +711,50 @@ mod cli_contract_tests {
             .header(header::CONTENT_TYPE, "application/json")
             .body(Body::from("{broken"))
             .unwrap();
-        let resp_syntax = app.oneshot(req_syntax).await.unwrap();
+        let resp_syntax = app.clone().oneshot(req_syntax).await.unwrap();
         assert_eq!(resp_syntax.status(), StatusCode::BAD_REQUEST);
+
+        // Missing required field and type mismatch return 422 with field path.
+        let req_type = Request::builder()
+            .method("POST")
+            .uri("/combine")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                r#"{"factor_set_id":"oops","combine_config":{}}"#,
+            ))
+            .unwrap();
+        let resp_type = app.clone().oneshot(req_type).await.unwrap();
+        assert_eq!(resp_type.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let bytes = axum::body::to_bytes(resp_type.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let err_type: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(err_type["error"]["field"], "factor_set_id");
+
+        let app_req = Router::new().route(
+            "/req",
+            post(
+                |ApiJson(input): ApiJson<CreateStudyFactorSetInput>| async move {
+                    Json(serde_json::to_value(input).unwrap())
+                },
+            ),
+        );
+        let req_missing = Request::builder()
+            .method("POST")
+            .uri("/req")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from("{}"))
+            .unwrap();
+        let resp_missing = app_req.oneshot(req_missing).await.unwrap();
+        assert_eq!(resp_missing.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let bytes = axum::body::to_bytes(resp_missing.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let err_missing: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(err_missing["error"]["field"], "name");
+
+        assert_eq!(damerau_levenshtein("", "abc"), 3);
+        assert_eq!(damerau_levenshtein("abc", ""), 3);
+        assert_eq!(damerau_levenshtein("max_depht", "max_depth"), 1);
     }
 }

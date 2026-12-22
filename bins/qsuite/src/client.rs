@@ -702,5 +702,51 @@ mod tests {
         assert!(waiting.contains("queued (waiting: worker)"), "{waiting}");
         assert!(waiting.contains("排队等待执行"), "{waiting}");
         assert!(!waiting.contains("ETA"), "{waiting}");
+
+        assert_eq!(format_duration(Duration::from_secs(3665)), "1h01m05s");
+        let no_unit = format_progress_line(
+            "803",
+            &json!({
+                "status": "running",
+                "progress_done": 1,
+                "progress_total": 4,
+                "started_at": (chrono::Utc::now() - chrono::Duration::seconds(20)).to_rfc3339(),
+            }),
+            Duration::from_secs(1),
+        );
+        assert!(no_unit.contains("1/4 |"), "{no_unit}");
+        assert!(no_unit.contains("ETA ~"), "{no_unit}");
+        let plain =
+            format_progress_line("804", &json!({"status": "running"}), Duration::from_secs(5));
+        assert!(plain.contains("in progress"), "{plain}");
+
+        let http = CliError::from_boxed(&HttpError {
+            status: 422,
+            code: "invalid_json".into(),
+            message: "bad field".into(),
+            field: Some("lgbm.max_depht".into()),
+            suggestion: Some("max_depth".into()),
+        });
+        assert_eq!(http.status, Some(422));
+        assert_eq!(http.field.as_deref(), Some("lgbm.max_depht"));
+        assert_eq!(http.suggestion.as_deref(), Some("max_depth"));
+        let empty_code = CliError::from_boxed(&HttpError {
+            status: 500,
+            code: " ".into(),
+            message: "boom".into(),
+            field: None,
+            suggestion: None,
+        });
+        assert_eq!(empty_code.code, "http_error");
+        let json_err = serde_json::from_str::<Value>("{").unwrap_err();
+        assert_eq!(CliError::from_boxed(&json_err).code, "invalid_response");
+        let cfg = CliError::configuration("missing url");
+        assert_eq!(cfg.code, "configuration");
+        let decoded = decode_http_error(
+            422,
+            br#"{"error":{"code":"invalid_json","message":"m","field":"f","suggestion":"s"}}"#,
+        );
+        assert_eq!(decoded.field.as_deref(), Some("f"));
+        assert_eq!(decoded.suggestion.as_deref(), Some("s"));
     }
 }

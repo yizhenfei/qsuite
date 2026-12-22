@@ -673,3 +673,34 @@ impl BacktestStore {
             .collect()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn run_order_clause_coalesces_canonical_and_legacy_keys() {
+        for (sort, expected) in [
+            (BacktestRunSort::Id, "r.id DESC"),
+            (BacktestRunSort::CreatedAt, "r.created_at DESC, r.id DESC"),
+            (BacktestRunSort::AnnualizedReturn, "$.cagr"),
+            (
+                BacktestRunSort::AnnualizedExcessReturn,
+                "$.annualized_excess_return",
+            ),
+            (BacktestRunSort::SharpeRatio, "$.sharpe"),
+            (BacktestRunSort::MaxDrawdown, "$.max_drawdown"),
+            (BacktestRunSort::CalmarRatio, "$.calmar"),
+            (BacktestRunSort::AnnualizedTurnover, "$.turnover"),
+            (BacktestRunSort::TotalFills, "$.total_fills"),
+            (BacktestRunSort::TotalFundingPnl, "total_funding_pnl"),
+        ] {
+            let sql = run_order_clause("r", sort, BacktestSortOrder::Desc);
+            assert!(sql.contains(expected), "{sort:?}: {sql}");
+        }
+        assert!(
+            run_order_clause("r", BacktestRunSort::SharpeRatio, BacktestSortOrder::Asc)
+                .contains("ASC")
+        );
+    }
+}

@@ -217,10 +217,14 @@ cli_enum!(GpSeedModeArg {
 mod tests {
     use super::*;
 
-    fn assert_enum_all_matches_variants<T: ValueEnum>(expected: &[&str]) {
+    fn assert_enum_all_matches_variants<T: ValueEnum + fmt::Display>(expected: &[&str]) {
         let actual: Vec<String> = T::value_variants()
             .iter()
-            .map(|v| v.to_possible_value().unwrap().get_name().to_owned())
+            .map(|v| {
+                let name = v.to_possible_value().unwrap().get_name().to_owned();
+                assert_eq!(format!("{v}"), name);
+                name
+            })
             .collect();
         let expected: Vec<String> = expected.iter().map(|s| (*s).to_owned()).collect();
         assert_eq!(actual, expected);

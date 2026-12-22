@@ -7554,4 +7554,26 @@ fn is_composite_isolation_exclude_set_and_10d_20d_backfill() {
     assert!(missing_ids.contains(&missing_ev.id), "{missing_ids:?}");
     assert!(!missing_ids.contains(&null_ev.id), "{missing_ids:?}");
     assert!(!missing_ids.contains(&raw_a.id), "{missing_ids:?}");
+
+    // Validation: invalid exclude_set_ids, overlap with include_ids, and dual sort_by/priority.
+    let bad_zero: FactorSetFilterSpec =
+        serde_json::from_value(serde_json::json!({"exclude_set_ids": [0]})).unwrap();
+    assert!(s.preview_study_factor_set(None, &bad_zero).is_err());
+    let overlap_spec: FactorSetFilterSpec = serde_json::from_value(serde_json::json!({
+        "exclude_set_ids": [first_set.set.id],
+        "include_ids": [raw_a.id]
+    }))
+    .unwrap();
+    assert!(s.preview_study_factor_set(None, &overlap_spec).is_err());
+    assert!(
+        serde_json::from_value::<FactorSetFilterSpec>(serde_json::json!({
+            "sort_by": "ir",
+            "priority": "margin"
+        }))
+        .is_err()
+    );
+    let unknown_spec = serde_json::from_value::<FactorSetFilterSpec>(serde_json::json!({
+        "not_a_real_field": 1
+    }));
+    assert!(unknown_spec.is_err());
 }
