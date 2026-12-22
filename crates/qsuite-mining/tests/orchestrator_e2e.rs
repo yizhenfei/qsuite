@@ -1944,6 +1944,9 @@ fn sharded_multi_worker_fanout_is_bit_exact_with_single_worker() {
                 for k in ["created_at", "updated_at"] {
                     v["factor"].as_object_mut().unwrap().remove(k);
                 }
+                if let Some(eval) = v["eval"].as_object_mut() {
+                    eval.remove("evaluated_at");
+                }
                 for eval in v["evals"].as_array_mut().unwrap() {
                     eval.as_object_mut().unwrap().remove("evaluated_at");
                 }
