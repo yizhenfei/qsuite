@@ -1873,3 +1873,61 @@ fn experiment_assets_and_leaderboard_routes() {
     );
     assert!(e.as_str().unwrap().contains("legacy-array"), "{e}");
 }
+
+#[test]
+fn data_commands_handle_no_wait_overwrite_and_errors() {
+    let m = Mock::new();
+    let out_ms = m.path("stats.parquet");
+    let (res, bodies) = m.run(
+        &format!(
+            "data market-stats --study s --start 2020-01-02 --end 2026-12-31 --out {} --no-wait",
+            out_ms.display()
+        ),
+        vec![(
+            "POST /studies/s/data/market-stats",
+            json!({
+                "job_id": "ms_9",
+                "task_id": 9,
+                "study_id": 1,
+                "segment_seq": 1,
+                "start_date": "2020-01-02",
+                "requested_end": "2026-12-31",
+                "effective_end": "2024-12-31",
+                "unlocked_end_date": "2024-12-31",
+                "truncated_by_firewall": true,
+                "format": "parquet",
+                "status": "queued",
+                "cache_hit": false
+            }),
+        )],
+    );
+    assert_eq!(res["job_id"], "ms_9");
+    assert_eq!(res["truncated_by_firewall"], true);
+    assert_eq!(bodies[0]["start_date"], "2020-01-02");
+    assert_eq!(bodies[0]["end_date"], "2026-12-31");
+    assert_eq!(bodies[0]["format"], "parquet");
+    assert!(!out_ms.exists());
+
+    // Format conflict rejected locally without HTTP call
+    let (err, _) = m.execute(
+        m.cli("data index --study s --symbols H00300.CSI --start 2020-01-02 --format csv --out x.parquet"),
+        vec![],
+        "secret",
+        false,
+    );
+    assert!(err.as_str().unwrap().contains("conflicts"), "{err}");
+
+    // Existing file rejected without --force
+    let existing = m.path("exists.csv");
+    fs::write(&existing, b"old").unwrap();
+    let (err, _) = m.execute(
+        m.cli(&format!(
+            "data index --study s --symbols H00300.CSI --start 2020-01-02 --out {}",
+            existing.display()
+        )),
+        vec![],
+        "secret",
+        false,
+    );
+    assert!(err.as_str().unwrap().contains("already exists"), "{err}");
+}

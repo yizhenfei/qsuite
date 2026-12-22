@@ -209,6 +209,15 @@ impl Input {
                 max_parallelism = 1;
                 Vec::new()
             }
+            ComputeMarketStats(b) => {
+                work_units =
+                    (((b.end_date.as_naive_date() - b.start_date.as_naive_date()).num_days() + 1)
+                        * 5
+                        / 7)
+                    .max(1) as usize;
+                max_parallelism = 1;
+                Vec::new()
+            }
             RunCryptoBacktest(b) => {
                 let days = ((b.end_time_ms - b.start_time_ms) / qsuite_core::DAY_MS).max(1);
                 work_units = days as usize;
@@ -654,6 +663,9 @@ fn validate_pair(
                 && out.source_sha256.eq_ignore_ascii_case(&req.source_sha256)
         }
         (ExportFactorScores(req), FactorScoresExported(out)) => {
+            out.format == req.format && out.payload.len() as u64 == out.total_bytes
+        }
+        (ComputeMarketStats(req), MarketStatsComputed(out)) => {
             out.format == req.format && out.payload.len() as u64 == out.total_bytes
         }
         _ => false,

@@ -1,6 +1,7 @@
 mod backtest;
 mod client;
 mod config;
+mod data;
 mod enums;
 mod ops;
 mod project;
@@ -48,6 +49,8 @@ enum Command {
     },
     Universes,
     Benchmarks,
+    #[command(subcommand)]
+    Data(data::Data),
     #[command(subcommand)]
     Sdk(Sdk),
     #[command(subcommand)]
@@ -187,6 +190,7 @@ fn run(cli: Cli) -> Result<(String, bool)> {
         )),
         Command::Universes => c.get("mining/universes"),
         Command::Benchmarks => c.get("mining/benchmarks"),
+        Command::Data(x) => x.run(&c),
         Command::Sdk(Sdk::Sync { dir }) => project::sync(&c, dir.as_deref().unwrap_or(&c.cfg.sdk)),
         Command::Study(x) => x.run(&c),
         Command::Range(x) => x.run(&c),

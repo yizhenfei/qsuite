@@ -67,6 +67,21 @@ fn parse_rows<'a>(
     Ok(bars)
 }
 pub fn parse_csindex_daily_bars(bytes: &[u8]) -> Result<Vec<RawIndexBar>, IngestError> {
+    parse_csindex_daily_bars_impl(bytes, false)
+}
+
+/// Parses CSIndex `index-perf` JSON while tolerating close-only total-return series
+/// whose intraday `open`/`high`/`low` fields are `null` (or non-positive).
+pub fn parse_csindex_daily_bars_allow_close_only(
+    bytes: &[u8],
+) -> Result<Vec<RawIndexBar>, IngestError> {
+    parse_csindex_daily_bars_impl(bytes, true)
+}
+
+fn parse_csindex_daily_bars_impl(
+    bytes: &[u8],
+    allow_close_only: bool,
+) -> Result<Vec<RawIndexBar>, IngestError> {
     let root: Value = serde_json::from_slice(bytes)?;
     if root["code"] != "200" && root["code"] != 200 {
         return Err(invalid("CSIndex response code"));
@@ -75,42 +90,82 @@ pub fn parse_csindex_daily_bars(bytes: &[u8]) -> Result<Vec<RawIndexBar>, Ingest
         .as_array()
         .ok_or_else(|| invalid("missing CSIndex data"))?;
     let rows = rows.iter().filter(|row| {
-        !["open", "high", "low", "close", "tradingVol"]
-            .iter()
-            .any(|field| row.get(*field).is_some_and(Value::is_null))
+        if allow_close_only {
+            row.get("close").is_some_and(|v| !v.is_null())
+        } else {
+            !["open", "high", "low", "close", "tradingVol"]
+                .iter()
+                .any(|field| row.get(*field).is_some_and(Value::is_null))
+        }
     });
-    parse_rows(rows, |r| {
+    let mut parsed = parse_rows(rows, |r| {
         let close = decimal(&r["close"])?;
+        if allow_close_only && close <= Decimal::ZERO {
+            return Ok(RawIndexBar {
+                trade_date: date(&r["tradeDate"])?,
+                open: Decimal::ZERO,
+                close,
+                high: Decimal::ZERO,
+                low: Decimal::ZERO,
+                pre_close: None,
+                volume: 0,
+                amount: Some(Decimal::ZERO),
+            });
+        }
         let change = &r["change"];
         let amount = &r["tradingValue"];
-        let opt_price = |v: &Value| {
+        let opt_price = |v: &Value| -> Result<Decimal, IngestError> {
             if v.is_null() {
-                Ok(Decimal::ZERO)
+                Ok(if allow_close_only {
+                    close
+                } else {
+                    Decimal::ZERO
+                })
             } else {
-                decimal(v)
+                let p = decimal(v)?;
+                Ok(if allow_close_only && p <= Decimal::ZERO {
+                    close
+                } else {
+                    p
+                })
             }
+        };
+        let open = opt_price(&r["open"])?;
+        let mut high = opt_price(&r["high"])?;
+        let mut low = opt_price(&r["low"])?;
+        if allow_close_only {
+            high = high.max(open).max(close);
+            low = low.min(open).min(close);
+        }
+        let vol = if r["tradingVol"].is_null() {
+            if allow_close_only { 0 } else { -1 }
+        } else {
+            volume(&r["tradingVol"], 1)?
+        };
+        let amt = if amount.is_null() {
+            allow_close_only.then_some(Decimal::ZERO)
+        } else {
+            Some(scaled(amount, 100_000_000)?)
         };
         Ok(RawIndexBar {
             trade_date: date(&r["tradeDate"])?,
-            open: opt_price(&r["open"])?,
+            open,
             close,
-            high: opt_price(&r["high"])?,
-            low: opt_price(&r["low"])?,
+            high,
+            low,
             pre_close: if change.is_null() {
                 None
             } else {
                 previous(close, decimal(change)?)
             },
-            volume: if r["tradingVol"].is_null() {
-                -1
-            } else {
-                volume(&r["tradingVol"], 1)?
-            },
-            amount: (!amount.is_null())
-                .then(|| scaled(amount, 100_000_000))
-                .transpose()?,
+            volume: vol,
+            amount: amt,
         })
-    })
+    })?;
+    if allow_close_only {
+        parsed.retain(|bar| bar.close > Decimal::ZERO);
+    }
+    Ok(parsed)
 }
 pub fn parse_eastmoney_index_daily_bars(bytes: &[u8]) -> Result<Vec<RawIndexBar>, IngestError> {
     let root: Value = serde_json::from_slice(bytes)?;

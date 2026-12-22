@@ -4,10 +4,10 @@ use std::str::FromStr;
 use crate::enums::Exchange;
 use crate::error::CoreError;
 
-/// Fixed number of ASCII digits in an SSE/SZSE security code.
+/// Fixed number of ASCII characters in a `SecurityId` code prefix.
 pub const SECURITY_CODE_LEN: usize = 6;
 
-/// Canonical security identifier in `<6-digit-code>.<SH|SZ>` form.
+/// Canonical security identifier in `<6-char-code>.<SH|SZ|CSI>` form.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct SecurityId {
     code: [u8; SECURITY_CODE_LEN],
@@ -15,7 +15,10 @@ pub struct SecurityId {
 }
 
 impl SecurityId {
-    /// Builds a `SecurityId` from a 6-digit ASCII code and `Exchange`.
+    /// Builds a `SecurityId` from a 6-character code and `Exchange`.
+    ///
+    /// `SSE`/`SZSE` require 6 ASCII digits. `CSI` additionally allows an uppercase `'H'`
+    /// prefix followed by 5 ASCII digits (e.g. `H00300.CSI`).
     pub fn new(code: &str, exchange: Exchange) -> Result<Self, CoreError> {
         if exchange == Exchange::Cffex {
             return Err(CoreError::InvalidSecurityId(format!(
@@ -26,7 +29,15 @@ impl SecurityId {
         let Ok(bytes) = <[u8; SECURITY_CODE_LEN]>::try_from(code.as_bytes()) else {
             return Err(CoreError::InvalidSecurityId(code.to_owned()));
         };
-        if !bytes.iter().all(u8::is_ascii_digit) {
+        let valid_code = match exchange {
+            Exchange::Sse | Exchange::Szse => bytes.iter().all(u8::is_ascii_digit),
+            Exchange::Csi => {
+                bytes.iter().all(u8::is_ascii_digit)
+                    || (bytes[0] == b'H' && bytes[1..].iter().all(u8::is_ascii_digit))
+            }
+            Exchange::Cffex => false,
+        };
+        if !valid_code {
             return Err(CoreError::InvalidSecurityId(code.to_owned()));
         }
         Ok(Self {
@@ -35,7 +46,7 @@ impl SecurityId {
         })
     }
 
-    /// Parses and validates a canonical `SecurityId` string (e.g. `"600000.SH"`).
+    /// Parses and validates a canonical `SecurityId` string (e.g. `"600000.SH"`, `"H00300.CSI"`).
     pub fn parse(s: &str) -> Result<Self, CoreError> {
         let Some((code, suffix)) = s.split_once('.') else {
             return Err(CoreError::InvalidSecurityId(s.to_owned()));
@@ -46,9 +57,9 @@ impl SecurityId {
         Self::new(code, exchange).map_err(|_| CoreError::InvalidSecurityId(s.to_owned()))
     }
 
-    /// Returns the 6-digit security code prefix.
+    /// Returns the 6-character security code prefix.
     pub fn code(&self) -> &str {
-        std::str::from_utf8(&self.code).expect("SecurityId code is validated ASCII digits")
+        std::str::from_utf8(&self.code).expect("SecurityId code is validated ASCII")
     }
 
     /// Returns the listing exchange.
@@ -122,8 +133,20 @@ mod tests {
             "60000A.SH",
             "600000_SH",
             "600000.SH.extra",
+            "H00300.SH",
+            "H00300.SZ",
+            "h00300.CSI",
+            "A00300.CSI",
+            "H0030.CSI",
+            "00092.CSI",
         ] {
             assert!(SecurityId::parse(bad).is_err(), "expected err for {bad:?}");
+        }
+
+        for good in ["000922.CSI", "H00300.CSI", "H20269.CSI", "H30269.CSI"] {
+            let id = SecurityId::parse(good).unwrap();
+            assert_eq!(id.exchange(), Exchange::Csi);
+            assert_eq!(id.to_string(), good);
         }
     }
 }

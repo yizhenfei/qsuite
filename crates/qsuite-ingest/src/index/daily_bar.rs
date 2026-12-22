@@ -94,7 +94,7 @@ pub fn reconcile_index_daily_bars(
     audit: Option<&mut AuditLog>,
 ) -> Result<Vec<IndexDailyBar>, IngestError> {
     let label = match primary_daily_source(index_id) {
-        IndexDailySource::CsIndex => "csindex",
+        IndexDailySource::CsIndex | IndexDailySource::CsIndexOnly => "csindex",
         IndexDailySource::EastMoney => "eastmoney",
         IndexDailySource::Tushare => "tushare",
     };
@@ -309,6 +309,25 @@ pub fn prepare_index_daily_bars_with_refs(
                 )?);
                 continue;
             }
+            IndexDailySource::CsIndexOnly => {
+                let raw = read_csindex_chunks_with_parser(
+                    &cache,
+                    id,
+                    sec.list_date,
+                    cutoff_date,
+                    parse_csindex_daily_bars_allow_close_only,
+                )?;
+                bars.extend(build_single_source_index_bars(
+                    id,
+                    sec.list_date,
+                    sec.delist_date,
+                    calendar,
+                    &raw,
+                    cutoff_date,
+                    audit.as_deref_mut(),
+                )?);
+                continue;
+            }
             IndexDailySource::CsIndex => (
                 "csindex",
                 read_csindex_chunks(&cache, id, sec.list_date, cutoff_date)?,
@@ -346,11 +365,65 @@ pub fn prepare_index_daily_bars_with_refs(
     Ok(bars)
 }
 
+fn build_single_source_index_bars(
+    index_id: SecurityId,
+    list_date: TradeDate,
+    delist_date: Option<TradeDate>,
+    calendar: &TradingCalendar,
+    rows: &[RawIndexBar],
+    cutoff_date: TradeDate,
+    mut audit: Option<&mut AuditLog>,
+) -> Result<Vec<IndexDailyBar>, IngestError> {
+    let map: BTreeMap<TradeDate, &RawIndexBar> = rows.iter().map(|b| (b.trade_date, b)).collect();
+    let mut prev = map.range(..list_date).next_back().map(|(_, b)| b.close);
+    let mut bars = Vec::new();
+    for &date in calendar
+        .dates()
+        .iter()
+        .filter(|&&d| d >= list_date && d <= cutoff_date && delist_date.is_none_or(|end| d < end))
+    {
+        let row = map
+            .get(&date)
+            .ok_or_else(|| invalid(format!("{index_id}/{date}: missing csindex bar")))?;
+        let pre_close = prev.or(row.pre_close);
+        if pre_close.is_none()
+            && let Some(log) = audit.as_deref_mut()
+        {
+            log.record(AuditEvent::SpecialRuleApplied {
+                entity: ENTITY.into(),
+                key: format!("{index_id}/{date}/pre_close"),
+                rule: "use opening price".into(),
+                detail: "no previous close or reported change".into(),
+            })?;
+        }
+        let pre_close = pre_close.unwrap_or(row.open);
+        let volume = row.volume.max(0);
+        let amount = row.amount.unwrap_or(Decimal::ZERO).max(Decimal::ZERO);
+        let bar = IndexDailyBar::new(
+            index_id, date, pre_close, row.open, row.high, row.low, row.close, volume, amount,
+        )
+        .map_err(|e| invalid(format!("{index_id}/{date}: {e}")))?;
+        bars.push(bar);
+        prev = Some(row.close);
+    }
+    Ok(bars)
+}
+
 fn read_csindex_chunks(
     cache: &RawCache,
     id: SecurityId,
     list_date: TradeDate,
     cutoff_date: TradeDate,
+) -> Result<Vec<RawIndexBar>, IngestError> {
+    read_csindex_chunks_with_parser(cache, id, list_date, cutoff_date, parse_csindex_daily_bars)
+}
+
+fn read_csindex_chunks_with_parser(
+    cache: &RawCache,
+    id: SecurityId,
+    list_date: TradeDate,
+    cutoff_date: TradeDate,
+    parse: fn(&[u8]) -> Result<Vec<RawIndexBar>, IngestError>,
 ) -> Result<Vec<RawIndexBar>, IngestError> {
     let legacy_rel = index_csindex_rel(id);
     let mut legacy = None;
@@ -360,16 +433,14 @@ fn read_csindex_chunks(
         if !cache.data_path(&rel).try_exists()? && cache.data_path(&legacy_rel).try_exists()? {
             let legacy_rows = match &legacy {
                 Some(rows) => rows,
-                None => legacy.insert(parse_csindex_daily_bars(
-                    &cache.read_verified(&legacy_rel)?.0,
-                )?),
+                None => legacy.insert(parse(&cache.read_verified(&legacy_rel)?.0)?),
             };
             rows.extend(legacy_rows.iter().copied().filter(|bar| {
                 let year = bar.trade_date.year();
                 (start == list_date.year() || year >= start) && year <= end
             }));
         } else {
-            rows.extend(parse_csindex_daily_bars(&cache.read_verified(&rel)?.0)?);
+            rows.extend(parse(&cache.read_verified(&rel)?.0)?);
         }
     }
     rows.sort_by_key(|bar| bar.trade_date);

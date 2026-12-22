@@ -2184,3 +2184,297 @@ async fn declarative_factor_set_and_exact_corr_cli_end_to_end() {
     stop.send_replace(true);
     scheduler.await.unwrap().unwrap();
 }
+
+#[tokio::test]
+async fn study_data_index_and_market_stats_firewall_cache_and_cli() {
+    let dir = tempfile::tempdir().unwrap();
+    let layout = StorageLayout::new(dir.path().join("home"), PathSource::Cli);
+    layout.ensure_dirs().unwrap();
+    let dates = market_fixture(&layout, 6, false);
+
+    // Add H00300.CSI close-only index bars to the fixture DataStore.
+    let store = qsuite_store::DataStore::new(layout.market_dir());
+    let mut secs = store.read_security_info().unwrap();
+    let csi_id: qsuite_core::SecurityId = "H00300.CSI".parse().unwrap();
+    secs.push(
+        qsuite_core::SecurityInfo::index(csi_id, "沪深300（全收益）", dates[0], None).unwrap(),
+    );
+    secs.sort_by_key(|s| s.security_id);
+    store.publish_security_info(&secs).unwrap();
+    let mut idx_bars = store.read_index_daily_bar().unwrap();
+    for (i, &dt) in dates.iter().enumerate() {
+        let p = qsuite_core::Decimal::from(5000 + i as i64);
+        idx_bars.push(qsuite_core::IndexDailyBar {
+            index_id: csi_id,
+            trade_date: dt,
+            pre_close: qsuite_core::Decimal::from(4999 + i as i64),
+            open: p,
+            high: p,
+            low: p,
+            close: p,
+            volume: 1000,
+            amount: qsuite_core::Decimal::from(100_000),
+        });
+    }
+    idx_bars.sort_by_key(|b| (b.index_id, b.trade_date));
+    store.publish_index_daily_bar(&idx_bars).unwrap();
+
+    let mut cfg = JobsConfig::new(layout.clone());
+    cfg.worker.local_enabled = false;
+    cfg.worker_server = Some(qsuite_storage::config::WorkerServerConfig {
+        bind: Some("127.0.0.1:0".parse().unwrap()),
+        auth_token: Some("secret".into()),
+        heartbeat_interval_secs: 1,
+        heartbeat_timeout_secs: 8,
+        ..Default::default()
+    });
+    let worker_bin = build_bin("qworker");
+    let qsuite_bin = build_bin("qsuite");
+    cfg.qworker_bin = worker_bin.clone();
+    let manager = JobManager::new(cfg).unwrap();
+    let (stop, shutdown) = tokio::sync::watch::channel(false);
+    let scheduler = tokio::spawn({
+        let manager = manager.clone();
+        async move { manager.run_scheduler(shutdown).await }
+    });
+    let router = build_router(manager.clone(), dir.path().join("web"));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while manager.cluster_status().worker_server_addr.is_none() {
+        assert!(std::time::Instant::now() < deadline);
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let mut worker = remote(&manager, &worker_bin);
+
+    // Create a cn_a study whose Segment 1 starts at dates[20] and ends at dates[92].
+    let created = api(
+        &router,
+        Method::POST,
+        "/api/studies",
+        Some(json!({
+            "name": "data-study",
+            "universe": "all-stock",
+            "benchmark": "H00300.CSI",
+            "segments": [
+                {"seq": 1, "name": "seg1", "start_date": dates[20].to_string(), "end_date": dates[92].to_string(), "purpose": "research"},
+                {"seq": 2, "name": "holdout", "start_date": dates[93].to_string(), "end_date": dates[115].to_string(), "purpose": "holdout"}
+            ],
+            "phases": [
+                {"phase_kind": "factor_screening", "segment_seq": 1},
+                {"phase_kind": "factor_combine", "segment_seq": 1},
+                {"phase_kind": "strategy_backtest", "segment_seq": 1},
+                {"phase_kind": "holdout_audit", "segment_seq": 2}
+            ]
+        })),
+        StatusCode::CREATED,
+    )
+    .await;
+    let study_id = created["id"].as_i64().unwrap();
+
+    // Unknown symbol and holdout-only range rejected with 400 (JobsError::Invalid).
+    let _ = api(
+        &router,
+        Method::GET,
+        &format!(
+            "/api/studies/{study_id}/data/index?symbols=000999.CSI&start={}",
+            dates[0]
+        ),
+        None,
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+    let _ = api(
+        &router,
+        Method::GET,
+        &format!(
+            "/api/studies/{study_id}/data/index?symbols=H00300.CSI&start={}&end={}",
+            dates[93], dates[115]
+        ),
+        None,
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+
+    // Crypto study rejected with 400 (JobsError::Invalid).
+    let crypto_study = api(
+        &router,
+        Method::POST,
+        "/api/studies",
+        Some(json!({
+            "market": "crypto",
+            "name": "crypto-data-study",
+            "universe": "BTCUSDT.BINANCE",
+            "segments": [
+                {"seq": 1, "name": "s1", "start_date": "2024-01-01", "end_date": "2024-06-30", "purpose": "research"}
+            ],
+            "phases": [
+                {"phase_kind": "factor_screening", "segment_seq": 1},
+                {"phase_kind": "strategy_backtest", "segment_seq": 1}
+            ]
+        })),
+        StatusCode::CREATED,
+    )
+    .await;
+    let crypto_id = crypto_study["id"].as_i64().unwrap();
+    let _ = api(
+        &router,
+        Method::GET,
+        &format!("/api/studies/{crypto_id}/data/index?symbols=H00300.CSI&start=2024-01-01"),
+        None,
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn({
+        let router = router.clone();
+        async move { axum::serve(listener, router).await.unwrap() }
+    });
+    let url = format!("http://{addr}");
+    let out_dir = dir.path().join("data_exports");
+    fs::create_dir_all(&out_dir).unwrap();
+
+    // 1. CLI `data index`: start BEFORE Segment 1 allowed, end AFTER Segment 1 hard-truncated.
+    let idx_csv = out_dir.join("csi.csv");
+    let idx_out = tokio::task::spawn_blocking({
+        let bin = qsuite_bin.clone();
+        let url = url.clone();
+        let p = idx_csv.clone();
+        let start = dates[0].to_string();
+        let end = dates[115].to_string();
+        move || {
+            std::process::Command::new(bin)
+                .args([
+                    "--url",
+                    &url,
+                    "--study",
+                    &study_id.to_string(),
+                    "data",
+                    "index",
+                    "--symbols",
+                    "H00300.CSI",
+                    "--start",
+                    &start,
+                    "--end",
+                    &end,
+                    "--out",
+                    p.to_str().unwrap(),
+                ])
+                .output()
+                .unwrap()
+        }
+    })
+    .await
+    .unwrap();
+    assert!(
+        idx_out.status.success(),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&idx_out.stdout),
+        String::from_utf8_lossy(&idx_out.stderr)
+    );
+    let idx_stderr = String::from_utf8_lossy(&idx_out.stderr);
+    assert!(
+        idx_stderr.contains("truncated by study firewall"),
+        "{idx_stderr}"
+    );
+    let idx_meta: Value = serde_json::from_slice(&idx_out.stdout).unwrap();
+    assert_eq!(idx_meta["truncated_by_firewall"], true);
+    assert_eq!(idx_meta["effective_end"], dates[92].to_string());
+    assert_eq!(idx_meta["row_count"], 93);
+    let csv_body = fs::read_to_string(&idx_csv).unwrap();
+    assert_eq!(csv_body.lines().count(), 94);
+    assert!(!csv_body.contains(&dates[93].to_string()));
+
+    // 2. CLI `data market-stats`: real qworker execution + firewall truncation + cache hit.
+    let ms_pq = out_dir.join("market_stats.parquet");
+    let ms_out = tokio::task::spawn_blocking({
+        let bin = qsuite_bin.clone();
+        let url = url.clone();
+        let p = ms_pq.clone();
+        let start = dates[5].to_string();
+        let end = dates[115].to_string();
+        move || {
+            std::process::Command::new(bin)
+                .args([
+                    "--url",
+                    &url,
+                    "--study",
+                    &study_id.to_string(),
+                    "data",
+                    "market-stats",
+                    "--start",
+                    &start,
+                    "--end",
+                    &end,
+                    "--out",
+                    p.to_str().unwrap(),
+                ])
+                .output()
+                .unwrap()
+        }
+    })
+    .await
+    .unwrap();
+    assert!(
+        ms_out.status.success(),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&ms_out.stdout),
+        String::from_utf8_lossy(&ms_out.stderr)
+    );
+    let ms_meta: Value = serde_json::from_slice(&ms_out.stdout).unwrap();
+    assert_eq!(ms_meta["truncated_by_firewall"], true);
+    assert_eq!(ms_meta["effective_end"], dates[92].to_string());
+    assert_eq!(ms_meta["cache_hit"], false);
+    assert_eq!(ms_meta["row_count"], 88);
+    assert!(ms_pq.is_file());
+
+    // Second identical submit hits CAS cache immediately with 200 OK.
+    let hit_body = api(
+        &router,
+        Method::POST,
+        &format!("/api/studies/{study_id}/data/market-stats"),
+        Some(json!({
+            "start_date": dates[5].to_string(),
+            "end_date": dates[115].to_string(),
+            "format": "parquet"
+        })),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(hit_body["cache_hit"], true);
+    assert_eq!(hit_body["status"], "succeeded");
+    let hit_id = hit_body["job_id"].as_str().unwrap().to_owned();
+
+    // Active blob hash retained for GC; expired export returns 410 Gone.
+    let active_hashes =
+        qsuite_jobs::maintenance::active_blob_hashes_in(&manager.db_pool().read()).unwrap();
+    assert!(!active_hashes.is_empty());
+
+    let hit_tid = hit_body["task_id"].as_i64().unwrap();
+    manager
+        .db_pool()
+        .write_tx(|tx| {
+            tx.execute(
+                "UPDATE factor_eval_tasks
+                 SET result_summary_json = json_set(result_summary_json, '$.expires_at', '2000-01-01T00:00:00Z')
+                 WHERE task_id = ?1",
+                [hit_tid],
+            )?;
+            Ok::<_, qsuite_jobs::JobsError>(())
+        })
+        .unwrap();
+    let _ = api(
+        &router,
+        Method::GET,
+        &format!("/api/studies/{study_id}/data/market-stats/{hit_id}/chunks/0"),
+        None,
+        StatusCode::GONE,
+    )
+    .await;
+
+    server.abort();
+    let _ = worker.kill().await;
+    let _ = worker.wait().await;
+    stop.send_replace(true);
+    scheduler.await.unwrap().unwrap();
+}

@@ -42,6 +42,7 @@ fn sources(id: SecurityId) -> Option<(&'static str, &'static str)> {
     Some((
         match spec.daily_source {
             IndexDailySource::CsIndex => "cs_index",
+            IndexDailySource::CsIndexOnly => "cs_index_only",
             IndexDailySource::EastMoney => "east_money",
             IndexDailySource::Tushare => "tushare",
         },
@@ -49,6 +50,7 @@ fn sources(id: SecurityId) -> Option<(&'static str, &'static str)> {
             IndexConstituentSource::BaoStockCsIndexSina => "bao_stock_cs_index_sina",
             IndexConstituentSource::Union => "union",
             IndexConstituentSource::MonthlyWeight => "monthly_weight",
+            IndexConstituentSource::None => "none",
         },
     ))
 }
@@ -163,7 +165,7 @@ pub(crate) fn derive_members(
             )
         };
         match spec.constituent_source {
-            IndexConstituentSource::BaoStockCsIndexSina => continue,
+            IndexConstituentSource::BaoStockCsIndexSina | IndexConstituentSource::None => continue,
             IndexConstituentSource::Union => {
                 let sources: [SecurityId; 2] =
                     ["000300.SH", "000905.SH"].map(|s| s.parse().unwrap());

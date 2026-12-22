@@ -3,6 +3,7 @@ mod backtests;
 mod combine;
 mod control;
 mod curation;
+mod data;
 mod factors;
 mod gru;
 mod mining;
@@ -71,6 +72,7 @@ pub fn build_router_with_auth(manager: JobManager, web_dir: PathBuf, auth: AuthS
         .merge(factors::routes())
         .merge(combine::routes())
         .merge(curation::routes())
+        .merge(data::routes())
         .merge(mining::routes())
         .merge(mining_ranges::routes())
         .merge(settings::routes())

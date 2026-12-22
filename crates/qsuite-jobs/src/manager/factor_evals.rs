@@ -339,7 +339,7 @@ fn load_factor_eval_row(
              FROM factor_eval_tasks e
              JOIN tasks t USING(task_id)
              WHERE e.task_id = ?1 AND e.study_id = ?2 AND e.segment_seq <= ?3
-               AND COALESCE(json_extract(e.request_json, '$.kind'), '') NOT IN ('score_export', 'factor_corr')",
+               AND COALESCE(json_extract(e.request_json, '$.kind'), '') NOT IN ('score_export', 'factor_corr', 'market_stats')",
             params![task_id, study_id, max_segment_seq],
             |r| {
                 Ok((
@@ -1049,7 +1049,7 @@ impl JobManager {
                     Option<i64>,
                     Option<i64>,
                     Option<i32>,
-                    i64,
+                    Option<i64>,
                     String,
                 ) = conn
                     .query_row(
@@ -1077,16 +1077,10 @@ impl JobManager {
                 let sid = study_id.ok_or_else(|| JobsError::Invalid("missing study_id".into()))?;
                 let seq =
                     segment_seq.ok_or_else(|| JobsError::Invalid("missing segment_seq".into()))?;
+                let fid =
+                    factor_id.ok_or_else(|| JobsError::Invalid("missing factor_id".into()))?;
                 return self
-                    .run_factor_score_export(
-                        task_id,
-                        sid,
-                        seq,
-                        factor_id,
-                        request_json,
-                        ctx,
-                        shutdown,
-                    )
+                    .run_factor_score_export(task_id, sid, seq, fid, request_json, ctx, shutdown)
                     .await;
             }
             Some("factor_corr") => {
@@ -1097,8 +1091,15 @@ impl JobManager {
                     .run_factor_corr(task_id, sid, seq, request_json, ctx, shutdown)
                     .await;
             }
+            Some("market_stats") => {
+                let sid = study_id.ok_or_else(|| JobsError::Invalid("missing study_id".into()))?;
+                return self
+                    .run_market_stats_export(task_id, sid, request_json, ctx, shutdown)
+                    .await;
+            }
             _ => {}
         }
+        let factor_id = factor_id.ok_or_else(|| JobsError::Invalid("missing factor_id".into()))?;
         let spec: FactorEvalTaskSpec = serde_json::from_str(&request_json)?;
 
         let stop = Arc::new(AtomicBool::new(false));

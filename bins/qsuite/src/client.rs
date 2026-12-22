@@ -269,6 +269,13 @@ impl Client {
         self.request("GET", path, None, remaining)
     }
     pub fn get_bytes(&self, path: &str) -> Result<(Vec<u8>, Option<String>)> {
+        let (bytes, headers) = self.get_bytes_with_headers(path)?;
+        Ok((bytes, headers.get("x-chunk-sha256").cloned()))
+    }
+    pub fn get_bytes_with_headers(
+        &self,
+        path: &str,
+    ) -> Result<(Vec<u8>, std::collections::BTreeMap<String, String>)> {
         if self.cfg.url.is_empty() {
             return Err(
                 CliError::configuration("configure a client profile or specify --url").into(),
@@ -285,11 +292,12 @@ impl Client {
         let req = req.body(())?;
         let mut response = self.agent.run(req)?;
         let status = response.status();
-        let chunk_sha = response
-            .headers()
-            .get("x-chunk-sha256")
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_owned);
+        let mut headers = std::collections::BTreeMap::new();
+        for (name, value) in response.headers() {
+            if let Ok(text) = value.to_str() {
+                headers.insert(name.as_str().to_ascii_lowercase(), text.to_owned());
+            }
+        }
         let bytes = response
             .body_mut()
             .with_config()
@@ -298,7 +306,7 @@ impl Client {
         if !status.is_success() {
             return Err(decode_http_error(status.as_u16(), &bytes).into());
         }
-        Ok((bytes, chunk_sha))
+        Ok((bytes, headers))
     }
     pub fn post(&self, path: &str, body: Value) -> Result<Value> {
         self.request("POST", path, Some(body), None)

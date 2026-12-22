@@ -142,12 +142,17 @@ pub fn fetch_index_daily_bar_raw_with_progress(
     }
     let primary = primary_daily_source(index_id);
     let chunks = match primary {
-        IndexDailySource::CsIndex => csindex_chunk_ranges(list_date, cutoff_date),
+        IndexDailySource::CsIndex | IndexDailySource::CsIndexOnly => {
+            csindex_chunk_ranges(list_date, cutoff_date)
+        }
         IndexDailySource::EastMoney => Vec::new(),
         IndexDailySource::Tushare => return Err(invalid("index_daily requires TushareClient")),
     };
     let years = list_date.year()..=cutoff_date.year();
-    let total = chunks.len().max(1) + 2 * years.clone().count();
+    let total = match primary {
+        IndexDailySource::CsIndexOnly => chunks.len().max(1),
+        _ => chunks.len().max(1) + 2 * years.clone().count(),
+    };
     let mut report = IndexDailyBarFetchReport::default();
     let mut fetch = |stage,
                      rel: String,
@@ -181,7 +186,7 @@ pub fn fetch_index_daily_bar_raw_with_progress(
     let code = index_id.code();
     match primary {
         IndexDailySource::Tushare => unreachable!(),
-        IndexDailySource::CsIndex => {
+        IndexDailySource::CsIndex | IndexDailySource::CsIndexOnly => {
             let mut pre_launch = list_date;
             for _ in 0..CSINDEX_PRE_LAUNCH_DAYS {
                 pre_launch = pre_launch.prev_day()?;
@@ -209,6 +214,9 @@ pub fn fetch_index_daily_bar_raw_with_progress(
             None,
             Some(EASTMONEY_REFERER),
         )?,
+    }
+    if primary == IndexDailySource::CsIndexOnly {
+        return Ok(report);
     }
     for year in years {
         let end = TradeDate::from_ymd(year, 12, 31)?;

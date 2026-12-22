@@ -7,6 +7,8 @@ mod crypto;
 mod curation;
 mod gru;
 #[cfg(feature = "backtest")]
+mod market_stats;
+#[cfg(feature = "backtest")]
 pub mod plugin_cache;
 #[cfg(feature = "backtest")]
 mod score_export;
@@ -799,6 +801,7 @@ impl ComputeKernel {
                 const PER_TASK_SCRATCH: u64 = 64 * 1024 * 1024;
                 (r.blobs.len() as u64).saturating_add(PER_TASK_SCRATCH)
             }
+            ComputeRequest::ComputeMarketStats(_) => 64 * 1024 * 1024,
             _ => 0,
         })
     }
@@ -949,6 +952,8 @@ impl ComputeKernel {
                 )
             }
             #[cfg(feature = "backtest")]
+            ComputeRequest::ComputeMarketStats(req) => session.compute_market_stats(*req, stop),
+            #[cfg(feature = "backtest")]
             ComputeRequest::RunCryptoBacktest(req) => session.run_crypto_backtest(*req, stop),
             other => session.execute_with_progress(other, stop, on_progress),
         };
@@ -1049,6 +1054,7 @@ fn should_release_idle_data(request: &ComputeRequest) -> bool {
             | ComputeRequest::EvalGru(_)
             | ComputeRequest::RunBacktest(_)
             | ComputeRequest::ExportFactorScores(_)
+            | ComputeRequest::ComputeMarketStats(_)
             | ComputeRequest::RunCryptoBacktest(_)
     )
 }
@@ -1297,6 +1303,9 @@ impl KernelSession<'_> {
             }
             ComputeRequest::ExportFactorScores(_) => {
                 return Err(ProtoError::Invalid("factor score export requires qworker"));
+            }
+            ComputeRequest::ComputeMarketStats(_) => {
+                return Err(ProtoError::Invalid("market-stats export requires qworker"));
             }
             ComputeRequest::CompileStrategy(_) => {
                 return Err(ProtoError::CapabilityUnavailable(

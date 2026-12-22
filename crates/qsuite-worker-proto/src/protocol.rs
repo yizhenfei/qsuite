@@ -299,6 +299,7 @@ pub enum ComputeKind {
     EvalCombine,
     RunBacktest,
     ExportFactorScores,
+    MarketStats,
     PrepareCuration,
     CurateInspect,
     CurateScreen,
@@ -367,6 +368,7 @@ impl WorkerCapabilities {
         if cfg!(feature = "backtest") {
             compute_kinds.push(RunBacktest);
             compute_kinds.push(ExportFactorScores);
+            compute_kinds.push(MarketStats);
             compute_kinds.push(RunCryptoBacktest);
         }
         compute_kinds.extend([
@@ -463,6 +465,7 @@ impl ComputeRequest {
             Self::EvalSingleFactor(_) => ComputeKind::EvalSingleFactor,
             Self::RunBacktest(_) => ComputeKind::RunBacktest,
             Self::ExportFactorScores(_) => ComputeKind::ExportFactorScores,
+            Self::ComputeMarketStats(_) => ComputeKind::MarketStats,
             Self::PrepareCuration(_) => ComputeKind::PrepareCuration,
             Self::CurateInspect(_) => ComputeKind::CurateInspect,
             Self::CurateScreen(_) => ComputeKind::CurateScreen,
@@ -1036,6 +1039,7 @@ pub enum ComputeRequest {
     EvalCombine(EvalCombineRequest),
     RunBacktest(Box<RunBacktestRequest>),
     ExportFactorScores(Box<ExportFactorScoresRequest>),
+    ComputeMarketStats(Box<ComputeMarketStatsRequest>),
     PrepareCuration(PrepareCurationRequest),
     CurateInspect(CurateInspectBatch),
     CurateScreen(CurateScreenBatch),
@@ -1066,6 +1070,7 @@ pub enum ComputeResponse {
     CombineEvaluated(Box<EvalCombineOutput>),
     BacktestCompleted(Box<RunBacktestOutput>),
     FactorScoresExported(Box<ExportFactorScoresOutput>),
+    MarketStatsComputed(Box<ComputeMarketStatsOutput>),
     CurationPrepared(PrepareCurationOutput),
     CurationInspected(CurateInspectOutput),
     CurationScreened(CurateScreenOutput),
@@ -1336,6 +1341,7 @@ impl WorkerToMaster {
                 ComputeResponse::CombineCompleted(o) => Some(&mut o.blobs),
                 ComputeResponse::BacktestCompleted(out) => Some(&mut out.archive),
                 ComputeResponse::FactorScoresExported(out) => Some(&mut out.payload),
+                ComputeResponse::MarketStatsComputed(out) => Some(&mut out.payload),
                 ComputeResponse::FingerprintsComputed(o)
                 | ComputeResponse::FingerprintsRefreshed(o) => Some(&mut o.blobs),
                 ComputeResponse::SeedsEvaluated(o) => Some(&mut o.blobs),
@@ -1707,6 +1713,28 @@ impl ExportFactorScoresRequest {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExportFactorScoresOutput {
     pub panel_scope: String,
+    pub format: ExportScoreFormat,
+    pub row_count: u64,
+    pub day_count: u32,
+    pub total_bytes: u64,
+    pub file_sha256: String,
+    pub chunk_sizes: Vec<u32>,
+    #[serde(skip)]
+    pub payload: Vec<u8>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ComputeMarketStatsRequest {
+    pub market_manifest: String,
+    #[serde(with = "qsuite_eval::display_serde")]
+    pub start_date: TradeDate,
+    #[serde(with = "qsuite_eval::display_serde")]
+    pub end_date: TradeDate,
+    pub format: ExportScoreFormat,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ComputeMarketStatsOutput {
     pub format: ExportScoreFormat,
     pub row_count: u64,
     pub day_count: u32,
@@ -3015,4 +3043,54 @@ fn combine_affinity_scope_tracks_winsor_clip_sigma() {
     let b_30 = bt_req(Some(3.0)).affinity_scope();
     assert_ne!(b_none, b_25);
     assert_ne!(b_25, b_30);
+}
+
+#[test]
+fn market_stats_wire_round_trip_with_binary_payload() {
+    let req = ComputeRequest::ComputeMarketStats(Box::new(ComputeMarketStatsRequest {
+        market_manifest: "manifest-abc".into(),
+        start_date: "2020-01-02".parse().unwrap(),
+        end_date: "2024-12-31".parse().unwrap(),
+        format: ExportScoreFormat::Parquet,
+    }));
+    assert_eq!(req.kind(), ComputeKind::MarketStats);
+    assert!(!req.requires_lightgbm());
+    assert_eq!(
+        WorkerCapabilities::new(false)
+            .compute_kinds
+            .contains(&ComputeKind::MarketStats),
+        cfg!(feature = "backtest")
+    );
+
+    let payload = b"PAR1-mock-market-stats-payload".to_vec();
+    let out = ComputeResponse::MarketStatsComputed(Box::new(ComputeMarketStatsOutput {
+        format: ExportScoreFormat::Parquet,
+        row_count: 10,
+        day_count: 10,
+        total_bytes: payload.len() as u64,
+        file_sha256: "deadbeef".into(),
+        chunk_sizes: vec![payload.len() as u32],
+        payload: payload.clone(),
+    }));
+    let msg = WorkerToMaster::Response {
+        req_id: 7,
+        result: Ok(out),
+        stats: Default::default(),
+        telemetry: Default::default(),
+    };
+    let encoded = msg.encode().unwrap();
+    let decoded = WorkerToMaster::decode(&encoded).unwrap();
+    match decoded {
+        WorkerToMaster::Response {
+            req_id: 7,
+            result: Ok(ComputeResponse::MarketStatsComputed(o)),
+            ..
+        } => {
+            assert_eq!(o.row_count, 10);
+            assert_eq!(o.day_count, 10);
+            assert_eq!(o.total_bytes, payload.len() as u64);
+            assert_eq!(o.payload, payload);
+        }
+        other => panic!("unexpected decoded message: {other:?}"),
+    }
 }

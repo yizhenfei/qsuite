@@ -79,10 +79,82 @@ fn provider_units_dates_and_precision() {
             .unwrap()
             .is_empty()
     );
-    let conflict = String::from_utf8(CS.to_vec())
+    assert_eq!(
+        parse_csindex_daily_bars_allow_close_only(
+            br#"{"code":"200","data":[
+                {"tradeDate":"20241230","open":null,"high":null,"low":null,"close":1000.0,"change":null,"tradingVol":null,"tradingValue":null},
+                {"tradeDate":"20241231","open":null,"high":null,"low":null,"close":1010.5,"change":10.5,"tradingVol":1234,"tradingValue":2.5},
+                {"tradeDate":"20250102","open":null,"high":null,"low":null,"close":0.0,"change":null,"tradingVol":0,"tradingValue":0}
+            ]}"#
+        )
         .unwrap()
-        .replace("20050407", "20050408");
-    assert!(parse_csindex_daily_bars(conflict.as_bytes()).is_err());
+        .len(),
+        2
+    );
+    let close_only = parse_csindex_daily_bars_allow_close_only(
+        br#"{"code":"200","data":[
+            {"tradeDate":"20241230","open":null,"high":null,"low":null,"close":1000.0,"change":null,"tradingVol":null,"tradingValue":null},
+            {"tradeDate":"20241231","open":1005.0,"high":1008.0,"low":1006.0,"close":1010.5,"change":10.5,"tradingVol":1234,"tradingValue":2.5},
+            {"tradeDate":"20250102","open":null,"high":null,"low":null,"close":null,"change":null,"tradingVol":0,"tradingValue":0}
+        ]}"#,
+    )
+    .unwrap();
+    assert_eq!(close_only[0].open, close_only[0].close);
+    assert_eq!(close_only[0].high, close_only[0].close);
+    assert_eq!(close_only[0].low, close_only[0].close);
+    assert_eq!(close_only[0].volume, 0);
+    assert_eq!(close_only[0].amount, Some(Decimal::ZERO));
+    assert_eq!(close_only[1].high, Decimal::new(10105, 1));
+    assert_eq!(close_only[1].low, Decimal::from(1005));
+    assert_eq!(close_only[1].pre_close, Some(Decimal::from(1000)));
+}
+
+#[test]
+fn csindex_only_fetch_and_build_skips_sohu_and_tencent() {
+    struct CsiOnlyTransport;
+    impl HttpTransport for CsiOnlyTransport {
+        fn get(&self, url: &str, headers: &[(&str, &str)]) -> Result<HttpResponse, IngestError> {
+            assert!(url.contains("www.csindex.com.cn/csindex-home/perf/index-perf"));
+            assert!(headers.contains(&("Referer", CSINDEX_REFERER)));
+            assert!(url.contains("indexCode=H00300"));
+            Ok(HttpResponse {
+                url: url.into(),
+                status: 200,
+                body: br#"{"code":"200","data":[
+                    {"tradeDate":"20041231","open":null,"high":null,"low":null,"close":1000.0,"change":null,"tradingVol":0,"tradingValue":0},
+                    {"tradeDate":"20050104","open":null,"high":null,"low":null,"close":982.79,"change":-17.21,"tradingVol":100,"tradingValue":1.5},
+                    {"tradeDate":"20050105","open":null,"high":null,"low":null,"close":992.56,"change":9.77,"tradingVol":200,"tradingValue":2.5}
+                ]}"#.to_vec(),
+            })
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let store = DataStore::new(tmp.path());
+    let cache = RawCache::new(store.raw_dir());
+    let client = HttpClient::with_transport(HttpConfig::default(), Arc::new(CsiOnlyTransport));
+    let id: SecurityId = "H00300.CSI".parse().unwrap();
+    let list: TradeDate = "2005-01-04".parse().unwrap();
+    let cutoff: TradeDate = "2005-01-05".parse().unwrap();
+
+    let mut seen_stages = Vec::new();
+    let report =
+        fetch_index_daily_bar_raw_with_progress(&client, &cache, id, list, cutoff, false, |p| {
+            seen_stages.push((p.stage, p.total))
+        })
+        .unwrap();
+    assert_eq!(report.fetched, 1);
+    assert_eq!(seen_stages, vec![("csindex", 1)]);
+
+    let cal = TradingCalendar::new(vec![list, cutoff]).unwrap();
+    let sec = SecurityInfo::index(id, "沪深300（全收益）", list, None).unwrap();
+    let bars = prepare_index_daily_bars_with_refs(&store, cutoff, &cal, &[sec], None).unwrap();
+    assert_eq!(bars.len(), 2);
+    assert_eq!(bars[0].pre_close, Decimal::from(1000));
+    assert_eq!(bars[0].open, Decimal::new(98279, 2));
+    assert_eq!(bars[0].close, Decimal::new(98279, 2));
+    assert_eq!(bars[1].pre_close, Decimal::new(98279, 2));
+    assert_eq!(bars[1].volume, 200);
 }
 
 #[test]
@@ -138,6 +210,55 @@ fn broad_index_registry_matches_listings_and_sources() {
             "2020-07-23",
             IndexDailySource::Tushare,
             IndexConstituentSource::MonthlyWeight,
+        ),
+        (
+            "H00300.CSI",
+            "沪深300（全收益）",
+            "2005-01-04",
+            IndexDailySource::CsIndexOnly,
+            IndexConstituentSource::None,
+        ),
+        (
+            "H00905.CSI",
+            "中证500（全收益）",
+            "2005-01-04",
+            IndexDailySource::CsIndexOnly,
+            IndexConstituentSource::None,
+        ),
+        (
+            "H00852.CSI",
+            "中证1000（全收益）",
+            "2005-01-04",
+            IndexDailySource::CsIndexOnly,
+            IndexConstituentSource::None,
+        ),
+        (
+            "H00922.CSI",
+            "中证红利（全收益）",
+            "2005-01-04",
+            IndexDailySource::CsIndexOnly,
+            IndexConstituentSource::None,
+        ),
+        (
+            "000922.CSI",
+            "中证红利（价格）",
+            "2005-01-04",
+            IndexDailySource::CsIndexOnly,
+            IndexConstituentSource::None,
+        ),
+        (
+            "H20269.CSI",
+            "中证红利低波（全收益）",
+            "2006-01-04",
+            IndexDailySource::CsIndexOnly,
+            IndexConstituentSource::None,
+        ),
+        (
+            "H30269.CSI",
+            "中证红利低波（价格）",
+            "2006-01-04",
+            IndexDailySource::CsIndexOnly,
+            IndexConstituentSource::None,
         ),
     ];
     assert_eq!(BROAD_INDICES.len(), expected.len());
@@ -233,7 +354,9 @@ fn fetch_csindex_chunks_then_merge_publish_and_verify() {
     );
     for (spec, (expected, chunks)) in BROAD_INDICES
         .iter()
-        .filter(|spec| spec.list_trade_date() <= cutoff)
+        .filter(|spec| {
+            spec.list_trade_date() <= cutoff && spec.daily_source == IndexDailySource::CsIndex
+        })
         .zip([
             (16, &[(2004, 2008), (2009, 2010)][..]),
             (14, &[(2005, 2009), (2010, 2010)][..]),
@@ -260,12 +383,15 @@ fn fetch_csindex_chunks_then_merge_publish_and_verify() {
     let calendar = TradingCalendar::new(vec![CALENDAR_START_DATE, launch(), cutoff]).unwrap();
     let mut securities: Vec<_> = BROAD_INDICES
         .iter()
-        .filter(|spec| spec.list_trade_date() <= cutoff)
+        .filter(|spec| {
+            spec.list_trade_date() <= cutoff && spec.daily_source == IndexDailySource::CsIndex
+        })
         .map(|spec| {
             SecurityInfo::index(spec.security_id(), spec.name, spec.list_trade_date(), None)
                 .unwrap()
         })
         .collect();
+    securities.sort_by_key(|s| s.security_id);
     store.publish_trading_calendar(&calendar).unwrap();
     store.publish_security_info(&securities).unwrap();
     securities.reverse();
