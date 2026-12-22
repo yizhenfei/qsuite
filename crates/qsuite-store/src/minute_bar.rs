@@ -178,6 +178,7 @@ impl MinuteBarParquetWriter {
         let file = File::create(path)?;
         let props = WriterProperties::builder()
             .set_compression(Compression::ZSTD(ZstdLevel::default()))
+            .set_max_row_group_row_count(Some(STREAM_BATCH_SIZE))
             .build();
         let writer = ArrowWriter::try_new(file, Arc::clone(&schema), Some(props))?;
         Ok(Self {

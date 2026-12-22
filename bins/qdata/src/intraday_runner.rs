@@ -66,6 +66,7 @@ fn run_fetch(
         opts,
         |msg| {
             let _ = writeln!(out, "{msg}");
+            let _ = out.flush();
         },
     )?;
     writeln!(

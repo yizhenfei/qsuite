@@ -1,8 +1,11 @@
 use std::collections::HashMap;
-use std::io::{ErrorKind, Read};
+use std::fs::File;
+use std::io::{BufWriter, ErrorKind, Read, Write};
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use sha2::{Digest, Sha256};
 use ureq::Agent;
 
 use crate::error::IngestError;
@@ -80,6 +83,63 @@ pub trait HttpTransport: Send + Sync {
             finished: true,
         });
         Ok(resp)
+    }
+
+    fn get_to_writer(
+        &self,
+        url: &str,
+        headers: &[(&str, &str)],
+        max_bytes: u64,
+        writer: &mut dyn Write,
+    ) -> Result<(u16, u64), IngestError> {
+        let resp = self.get(url, headers)?;
+        if !(HTTP_OK_MIN..=HTTP_OK_MAX).contains(&resp.status) {
+            return Ok((resp.status, 0));
+        }
+        let len = resp.body.len() as u64;
+        if len > max_bytes {
+            return Err(IngestError::Http {
+                url: url.to_owned(),
+                detail: format!("downloaded {len} bytes exceeds limit {max_bytes}"),
+            });
+        }
+        writer.write_all(&resp.body)?;
+        Ok((resp.status, len))
+    }
+}
+
+struct HashingWriter {
+    inner: BufWriter<File>,
+    hasher: Sha256,
+}
+
+impl HashingWriter {
+    fn new(file: File) -> Self {
+        Self {
+            inner: BufWriter::with_capacity(64 * 1024, file),
+            hasher: Sha256::new(),
+        }
+    }
+
+    fn finish(mut self) -> std::io::Result<String> {
+        self.inner.flush()?;
+        self.inner
+            .into_inner()
+            .map_err(std::io::Error::from)?
+            .sync_all()?;
+        Ok(format!("{:x}", self.hasher.finalize()))
+    }
+}
+
+impl Write for HashingWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        self.hasher.update(&buf[..n]);
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
     }
 }
 
@@ -228,6 +288,61 @@ impl HttpTransport for UreqTransport {
             status: resp.status().as_u16(),
             body,
         })
+    }
+
+    fn get_to_writer(
+        &self,
+        url: &str,
+        headers: &[(&str, &str)],
+        max_bytes: u64,
+        writer: &mut dyn Write,
+    ) -> Result<(u16, u64), IngestError> {
+        let mut resp = self.request(url, headers)?;
+        let status = resp.status().as_u16();
+        if !(HTTP_OK_MIN..=HTTP_OK_MAX).contains(&status) {
+            return Ok((status, 0));
+        }
+        let encoded = resp
+            .headers()
+            .get("Content-Encoding")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .is_some_and(|enc| !enc.is_empty() && !enc.eq_ignore_ascii_case("identity"));
+        let total: Option<u64> = if encoded {
+            None
+        } else {
+            resp.headers()
+                .get("Content-Length")
+                .and_then(|v| v.to_str().ok()?.parse().ok())
+        };
+        let error = |detail| IngestError::Http {
+            url: url.to_owned(),
+            detail,
+        };
+        if let Some(t) = total.filter(|&t| t > max_bytes) {
+            return Err(error(format!(
+                "content length {t} exceeds limit {max_bytes}"
+            )));
+        }
+        let mut reader = resp.body_mut().as_reader();
+        let mut buf = [0_u8; 64 * 1024];
+        let mut downloaded = 0_u64;
+        loop {
+            let n = match reader.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(e) => return Err(error(e.to_string())),
+            };
+            downloaded += n as u64;
+            if downloaded > max_bytes {
+                return Err(error(format!(
+                    "downloaded {downloaded} bytes exceeds limit {max_bytes}"
+                )));
+            }
+            writer.write_all(&buf[..n])?;
+        }
+        Ok((status, downloaded))
     }
 }
 
@@ -394,6 +509,76 @@ impl HttpClient {
         }
         unreachable!("retry loop always returns on final attempt")
     }
+
+    /// Streams an HTTP GET response directly to `dest` with O(1) RAM, computing its SHA-256 on the fly.
+    ///
+    /// Returns `Ok(None)` when `optional` is `true` and the server responds with `404` or `410`.
+    pub fn download_to_file(
+        &self,
+        url: &str,
+        headers: &[(&str, &str)],
+        dest: &Path,
+        max_bytes: u64,
+        optional: bool,
+    ) -> Result<Option<(u64, String)>, IngestError> {
+        let host = Self::extract_host(url)?;
+        let mut all_headers = Vec::with_capacity(headers.len() + 1);
+        all_headers.push(("User-Agent", self.config.user_agent.as_str()));
+        all_headers.extend_from_slice(headers);
+
+        for attempt in 0..=self.config.max_retries {
+            self.wait_for_domain_slot(&host);
+            let file = File::create(dest)?;
+            let mut hw = HashingWriter::new(file);
+            let result = self
+                .transport
+                .get_to_writer(url, &all_headers, max_bytes, &mut hw);
+            let extra_waf_backoff = match result {
+                Ok((status, bytes)) if (HTTP_OK_MIN..=HTTP_OK_MAX).contains(&status) => {
+                    let sha256 = hw.finish()?;
+                    return Ok(Some((bytes, sha256)));
+                }
+                Ok((status, _)) => {
+                    drop(hw);
+                    let _ = std::fs::remove_file(dest);
+                    if optional && matches!(status, 404 | 410) {
+                        return Ok(None);
+                    }
+                    let retryable = RETRYABLE_HTTP_STATUSES.contains(&status);
+                    if !retryable || attempt == self.config.max_retries {
+                        return Err(IngestError::HttpStatus {
+                            url: url.to_owned(),
+                            status,
+                        });
+                    }
+                    if status == 429 { 4 } else { 1 }
+                }
+                Err(IngestError::Http {
+                    url: err_url,
+                    detail,
+                }) => {
+                    drop(hw);
+                    let _ = std::fs::remove_file(dest);
+                    if attempt == self.config.max_retries {
+                        return Err(IngestError::Http {
+                            url: err_url,
+                            detail,
+                        });
+                    }
+                    1
+                }
+                Err(other) => {
+                    drop(hw);
+                    let _ = std::fs::remove_file(dest);
+                    return Err(other);
+                }
+            };
+            let factor =
+                (1_u32 << attempt.min(MAX_BACKOFF_SHIFT)).saturating_mul(extra_waf_backoff);
+            std::thread::sleep(self.config.base_backoff * factor);
+        }
+        unreachable!("retry loop always returns on final attempt")
+    }
 }
 
 #[cfg(test)]
@@ -447,5 +632,183 @@ mod tests {
                 matches!(result, Err(IngestError::Http { url, detail: msg }) if url == "test" && msg == detail)
             );
         }
+    }
+
+    #[test]
+    fn download_to_file_streams_retries_enforces_limits_and_cleans_up() {
+        use std::io::Write as _;
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dir = tempfile::tempdir().unwrap();
+        let payload = vec![b'x'; 80_000];
+        let expected_sha = format!("{:x}", Sha256::digest(&payload));
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&hits);
+        let payload_srv = payload.clone();
+        let server = std::thread::spawn(move || {
+            for _ in 0..7 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut req_buf = [0_u8; 1024];
+                let n = stream.read(&mut req_buf).unwrap();
+                let req = String::from_utf8_lossy(&req_buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                if first_line.contains(" /ok ") {
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        payload_srv.len()
+                    );
+                    stream.write_all(hdr.as_bytes()).unwrap();
+                    stream.write_all(&payload_srv).unwrap();
+                } else if first_line.contains(" /missing ") {
+                    stream
+                        .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .unwrap();
+                } else if first_line.contains(" /retry ") {
+                    if hits_srv.fetch_add(1, Ordering::SeqCst) == 0 {
+                        stream
+                            .write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .unwrap();
+                    } else {
+                        stream
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                            .unwrap();
+                    }
+                } else if first_line.contains(" /too-big-hdr ") {
+                    stream
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\n",
+                        )
+                        .unwrap();
+                } else if first_line.contains(" /too-big-stream ") {
+                    stream
+                        .write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n1234567890")
+                        .unwrap();
+                }
+            }
+        });
+
+        let client = HttpClient::new(HttpConfig {
+            min_domain_interval: Duration::ZERO,
+            base_backoff: Duration::from_millis(1),
+            max_retries: 2,
+            ..Default::default()
+        });
+        let base = format!("http://{addr}");
+
+        let ok_path = dir.path().join("ok.bin");
+        let res = client
+            .download_to_file(&format!("{base}/ok"), &[], &ok_path, 200_000, false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(res, (payload.len() as u64, expected_sha));
+        assert_eq!(std::fs::read(&ok_path).unwrap(), payload);
+
+        let miss_path = dir.path().join("miss.bin");
+        assert!(
+            client
+                .download_to_file(&format!("{base}/missing"), &[], &miss_path, 1024, true)
+                .unwrap()
+                .is_none()
+        );
+        assert!(!miss_path.exists());
+
+        let err_404 = client
+            .download_to_file(&format!("{base}/missing"), &[], &miss_path, 1024, false)
+            .unwrap_err();
+        assert!(matches!(
+            err_404,
+            IngestError::HttpStatus { status: 404, .. }
+        ));
+
+        let retry_path = dir.path().join("retry.bin");
+        let (len, sha) = client
+            .download_to_file(&format!("{base}/retry"), &[], &retry_path, 1024, false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(len, 2);
+        assert_eq!(sha, format!("{:x}", Sha256::digest(b"ok")));
+        assert_eq!(std::fs::read(&retry_path).unwrap(), b"ok");
+
+        // Header Content-Length check & streaming byte limit check both clean up dest.
+        let big_path = dir.path().join("big.bin");
+        let no_retry = HttpClient::new(HttpConfig {
+            min_domain_interval: Duration::ZERO,
+            max_retries: 0,
+            ..Default::default()
+        });
+        let err_hdr = no_retry
+            .download_to_file(&format!("{base}/too-big-hdr"), &[], &big_path, 10, false)
+            .unwrap_err();
+        assert!(err_hdr.to_string().contains("exceeds limit"));
+        assert!(!big_path.exists());
+
+        let err_stream = no_retry
+            .download_to_file(&format!("{base}/too-big-stream"), &[], &big_path, 5, false)
+            .unwrap_err();
+        assert!(err_stream.to_string().contains("exceeds limit"));
+        assert!(!big_path.exists());
+
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn default_transport_get_to_writer_handles_ok_limit_and_status() {
+        struct StaticTransport(u16, Vec<u8>);
+        impl HttpTransport for StaticTransport {
+            fn get(
+                &self,
+                url: &str,
+                _headers: &[(&str, &str)],
+            ) -> Result<HttpResponse, IngestError> {
+                Ok(HttpResponse {
+                    url: url.to_owned(),
+                    status: self.0,
+                    body: self.1.clone(),
+                })
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("t.bin");
+
+        let ok_client = HttpClient::with_transport(
+            HttpConfig {
+                min_domain_interval: Duration::ZERO,
+                max_retries: 0,
+                ..Default::default()
+            },
+            Arc::new(StaticTransport(200, b"hello".to_vec())),
+        );
+        let (len, sha) = ok_client
+            .download_to_file("http://t.local/a", &[], &dest, 10, false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(len, 5);
+        assert_eq!(sha, format!("{:x}", Sha256::digest(b"hello")));
+        assert!(
+            ok_client
+                .download_to_file("http://t.local/a", &[], &dest, 3, false)
+                .unwrap_err()
+                .to_string()
+                .contains("exceeds limit")
+        );
+
+        let nf_client = HttpClient::with_transport(
+            HttpConfig {
+                min_domain_interval: Duration::ZERO,
+                max_retries: 0,
+                ..Default::default()
+            },
+            Arc::new(StaticTransport(404, Vec::new())),
+        );
+        assert!(
+            nf_client
+                .download_to_file("http://t.local/a", &[], &dest, 10, true)
+                .unwrap()
+                .is_none()
+        );
     }
 }
