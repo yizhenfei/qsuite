@@ -1903,7 +1903,6 @@ impl DataStore {
                 manifest,
                 calendar,
                 securities,
-                actions,
                 bars_by_year,
                 force_full_rebuild,
                 &mut on_stage,
@@ -1918,7 +1917,6 @@ impl DataStore {
         manifest: &mut Manifest,
         calendar: &TradingCalendar,
         securities: &[SecurityInfo],
-        actions: &[CorporateAction],
         bars_by_year: &BTreeMap<i32, Vec<DailyBar>>,
         force_full_rebuild: bool,
         on_stage: &mut dyn FnMut(&str),
@@ -1966,17 +1964,7 @@ impl DataStore {
         for (&year, rows) in bars_by_year {
             parts.insert(year, stage(session, year, rows, on_stage)?);
         }
-        let safe_haven = crate::safe_haven::Coverage::build(
-            manifest,
-            calendar,
-            securities,
-            actions,
-            parts.values(),
-            bars_by_year,
-            |part| self.read_partition(part),
-        )?;
         manifest.tables.daily_bar = Some(DailyBarManifest {
-            safe_haven: Some(safe_haven),
             row_count: parts.values().map(|p| p.row_count).sum(),
             partitions: parts.into_values().collect(),
         });
@@ -2085,7 +2073,6 @@ impl DataStore {
             manifest,
             calendar,
             securities,
-            rows.actions,
             rows.bars_by_year,
             force,
             &mut on_stage,

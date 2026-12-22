@@ -364,8 +364,6 @@ pub(super) fn run_sweep(c: &Client, spec: SweepSpec) -> Result<Value> {
     if start_date > end_date {
         return Err(format!("start_date {start_date} exceeds end_date {end_date}").into());
     }
-    let universe = study["universe"].as_str().unwrap_or_default();
-    let safe_haven_guard = universe != "all-etf";
 
     // Strategy & build resolution
     let strategy_detail = c.get(&format!("strategies/{}", encode(&spec.strategy)))?;
@@ -391,9 +389,6 @@ pub(super) fn run_sweep(c: &Client, spec: SweepSpec) -> Result<Value> {
         let Some(k) = ps["key"].as_str() else {
             continue;
         };
-        if safe_haven_guard && matches!(k, "safe_haven_etf" | "safe_haven_income") {
-            continue;
-        }
         if let Some(dv) = ps["default_value"].as_str() {
             base_params.insert(k.to_owned(), dv.to_owned());
         }

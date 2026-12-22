@@ -4,7 +4,6 @@ mod calendar;
 mod error;
 mod manifest;
 mod market_gc;
-pub mod safe_haven;
 mod store;
 
 pub use calendar::{

@@ -121,15 +121,15 @@ pub fn build_security_daily_bars(
 
     let mut bars_by_date: BTreeMap<TradeDate, RawMarketBar> = BTreeMap::new();
     let first_primary = primary.iter().map(|row| row.trade_date).min();
-    let safe_haven = sec.is_safe_haven();
+    let etf_gap_fill = sec.security_type == SecurityType::Etf && !sse_yunhq_fallback.is_empty();
     let primary_dates: std::collections::BTreeSet<_> = primary
         .iter()
-        .filter(|_| safe_haven)
+        .filter(|_| etf_gap_fill)
         .map(|r| r.trade_date)
         .collect();
     let supplementary = sse_yunhq_fallback.iter().filter(|r| {
         first_primary.is_some_and(|first| {
-            r.trade_date < first || (safe_haven && !primary_dates.contains(&r.trade_date))
+            r.trade_date < first || (etf_gap_fill && !primary_dates.contains(&r.trade_date))
         }) && (start..=end).contains(&r.trade_date)
     });
     let mut backfilled = 0;
@@ -287,14 +287,6 @@ pub fn build_security_daily_bars(
             risk_map.get(&date).copied().unwrap_or(RiskStatus::Normal)
         };
         let raw_opt = bars_by_date.get(&date);
-        if safe_haven && raw_opt.is_none() {
-            return Err(failed(
-                audit,
-                "daily_bar",
-                &key,
-                "missing safe haven ETF session; refresh market sources or supply a verified suspension",
-            ));
-        }
         let is_suspended = raw_opt.is_none_or(RawMarketBar::is_suspended);
 
         let bar = if is_suspended {
@@ -454,7 +446,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn safe_haven_gaps_need_a_real_exchange_row_or_explicit_suspension() {
+    fn etf_gaps_backfill_from_exchange_fallback_or_mark_suspended() {
         let [a, b, c] = ["2024-01-02", "2024-01-03", "2024-01-04"].map(|d| d.parse().unwrap());
         let cal = TradingCalendar::new(vec![qsuite_core::CALENDAR_START_DATE, a, b, c]).unwrap();
         let sec = SecuritySeed {
@@ -481,10 +473,15 @@ mod tests {
         let build = |primary: &[_], fallback: &[_]| {
             build_security_daily_bars(&sec, &cal, c, primary, fallback, None, None, None, None)
         };
-        assert!(build(&[row(a), row(c)], &[]).is_err());
+        // Absent raw session with no fallback marks the day suspended without failing.
+        let missing = build(&[row(a), row(c)], &[]).unwrap();
+        assert_eq!(missing.len(), 3);
+        assert_eq!(missing[1].trade_status, TradeStatus::Suspended);
+        // Exchange fallback fills the internal gap with real trading volume.
         let rows = build(&[row(a), row(c)], &[row(a), row(b), row(c)]).unwrap();
         assert_eq!(rows.len(), 3);
         assert_eq!(rows[1].volume, 100);
+        assert_eq!(rows[1].trade_status, TradeStatus::Trading);
         let pause = RawMarketBar {
             volume: 0,
             amount: Some(Decimal::ZERO),
