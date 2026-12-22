@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, HashSet};
 
 use qsuite_core::MarketDomain;
 use qsuite_factor::{BuiltinField, ExprKind, FactorSpec, Op};
-use qsuite_factor_store::{FactorRecord, FactorStatus};
+use qsuite_factor_service::{FactorRecord, FactorStatus};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::{QualityFailure, QualityVerdict};

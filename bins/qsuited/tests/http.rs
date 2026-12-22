@@ -4,8 +4,8 @@ use axum::{
     http::{Method, Request, StatusCode, header},
 };
 use chrono::{DateTime, TimeDelta, Utc};
-use qsuite_factor_store::{
-    CreateMiningMessageInput, CreateMiningRunInput, FactorStatus, FactorStore, MiningMessageRole,
+use qsuite_factor_service::{
+    CreateMiningMessageInput, CreateMiningRunInput, FactorService, FactorStatus, MiningMessageRole,
     UpdateStatusInput,
 };
 use qsuite_jobs::{JobManager, JobsConfig, maintain_job_logs, maintenance::backup_now};
@@ -612,10 +612,10 @@ async fn create_study(router: &Router, name: &str) -> i64 {
 }
 
 fn factor_library(manager: &JobManager) -> (i64, i64) {
-    let store = FactorStore::open_pool_default(manager.layout().db_path()).unwrap();
+    let store = FactorService::open_pool_default(manager.layout().db_path()).unwrap();
     let study_id = store.resolve_study(None).unwrap().id;
     let range = store
-        .create_mining_arena(qsuite_factor_store::CreateMiningArenaInput {
+        .create_mining_arena(qsuite_factor_service::CreateMiningArenaInput {
             market: "cn_a",
             bar_interval: "1d",
             fee_bps: 0.0,
@@ -636,31 +636,31 @@ fn factor_library(manager: &JobManager) -> (i64, i64) {
     )
     .unwrap();
     let parent_id = match store
-        .create_factor(qsuite_factor_store::CreateFactorCmd {
+        .create_factor(qsuite_factor_service::CreateFactorCmd {
             market: qsuite_core::MarketDomain::CnA,
             name: Some("parent_factor"),
             description: Some("Signal with 10% spread"),
-            definition: qsuite_factor_store::FactorDefinition::Expr {
+            definition: qsuite_factor_service::FactorDefinition::Expr {
                 checked: &parent_checked,
                 parents: &[],
             },
-            origin: qsuite_factor_store::FactorCreateOrigin::Mined {
-                source: qsuite_factor_store::MinedFactorSource::Llm,
+            origin: qsuite_factor_service::FactorCreateOrigin::Mined {
+                source: qsuite_factor_service::MinedFactorSource::Llm,
                 source_model: None,
                 arena_id: range.id,
             },
-            on_duplicate: qsuite_factor_store::DuplicatePolicy::ReuseOriented,
+            on_duplicate: qsuite_factor_service::DuplicatePolicy::ReuseOriented,
         })
         .unwrap()
     {
-        qsuite_factor_store::CreateFactorOutcome::Created { factor }
-        | qsuite_factor_store::CreateFactorOutcome::ReusedExisting { factor, .. } => factor.id,
+        qsuite_factor_service::CreateFactorOutcome::Created { factor }
+        | qsuite_factor_service::CreateFactorOutcome::ReusedExisting { factor, .. } => factor.id,
     };
     let parent = store
         .attach_factor_to_study(
             study_id,
             parent_id,
-            qsuite_factor_store::StudyFactorOrigin::Mined,
+            qsuite_factor_service::StudyFactorOrigin::Mined,
         )
         .unwrap();
     let child = __test_create_default(
@@ -725,8 +725,8 @@ fn factor_library(manager: &JobManager) -> (i64, i64) {
 }
 
 fn combine_study(manager: &JobManager, name: &str) -> i64 {
-    use qsuite_factor_store::*;
-    let store = FactorStore::open_pool_default(manager.layout().db_path()).unwrap();
+    use qsuite_factor_service::*;
+    let store = FactorService::open_pool_default(manager.layout().db_path()).unwrap();
     let study = store
         .create_study(CreateStudyInput {
             market: "cn_a",
@@ -798,7 +798,7 @@ fn combine_study(manager: &JobManager, name: &str) -> i64 {
 }
 
 fn combine_body(train_window: usize) -> Value {
-    let mut input = qsuite_factor_store::CreateStudyCombineRunInput::default();
+    let mut input = qsuite_factor_service::CreateStudyCombineRunInput::default();
     input.combine_config.train_window = train_window;
     input.combine_config.valid_window = 0;
     input.combine_config.label_horizon = 1;
@@ -814,7 +814,7 @@ async fn combine_http_filters_reservations_and_active_cancellation() {
     let study = combine_study(&manager, "queue");
     let other = combine_study(&manager, "other");
     let url = format!("/api/studies/{study}/combine-runs");
-    let store = FactorStore::open_pool_default(manager.layout().db_path()).unwrap();
+    let store = FactorService::open_pool_default(manager.layout().db_path()).unwrap();
     let active = store
         .create_study_combine_run(Some("queue"), &Default::default())
         .unwrap()
@@ -921,7 +921,7 @@ async fn combine_http_filters_reservations_and_active_cancellation() {
                 }
                 assert_eq!(
                     store.get_study_combine_run(id).unwrap().run.status,
-                    qsuite_factor_store::StudyCombineRunStatus::Running
+                    qsuite_factor_service::StudyCombineRunStatus::Running
                 );
             })
             .await
@@ -1707,7 +1707,7 @@ async fn background_tasks_lifecycle_http() {
 
 #[tokio::test]
 async fn background_recovery_reconciles_unreported_commits_and_preserves_pause() {
-    use qsuite_factor_store::{CurationRunMode, CurationRunStatus};
+    use qsuite_factor_service::{CurationRunMode, CurationRunStatus};
     use qsuite_jobs::BackgroundTaskStatus;
     let (_dir, manager, router) = fixture(None);
     curation_market(&manager, 12);
@@ -1717,7 +1717,7 @@ async fn background_recovery_reconciles_unreported_commits_and_preserves_pause()
         .trigger_curation(CurationRunMode::Incremental, true)
         .await
         .unwrap();
-    let store = FactorStore::open_pool_default(manager.layout().db_path()).unwrap();
+    let store = FactorService::open_pool_default(manager.layout().db_path()).unwrap();
     __test_create_default(&store, None, None, "[steps]\noutput='volume'", &[]);
     let conn = Connection::open(store.path()).unwrap();
     conn.execute(
@@ -1826,9 +1826,9 @@ async fn curation_and_seed_http() {
     .await;
     assert_eq!(initial["curation_version"], 0);
     assert_eq!(initial["factor_id"], id);
-    let store = FactorStore::open_pool_default(manager.layout().db_path()).unwrap();
+    let store = FactorService::open_pool_default(manager.layout().db_path()).unwrap();
     let busy = store
-        .start_curation_run(qsuite_factor_store::CurationRunMode::Incremental)
+        .start_curation_run(qsuite_factor_service::CurationRunMode::Incremental)
         .unwrap();
     let active_run = get(&router, &format!("/api/curation/runs/{}", busy.id)).await;
     assert_eq!(active_run["id"], busy.id);
@@ -2456,7 +2456,7 @@ async fn remote_worker_serves_job_between_model_requests() {
     let server = mining::Server::new(0).await;
     let layout = config::resolve(Some(server.path.clone())).unwrap();
     mining::seed_study(
-        &FactorStore::open_pool_default(layout.db_path()).unwrap(),
+        &FactorService::open_pool_default(layout.db_path()).unwrap(),
         "default",
     );
     let mut cfg = JobsConfig::new(layout);
@@ -2731,7 +2731,7 @@ async fn jobs_http_lists_conversations_for_historical_and_current_runs() {
         json!({"job_id": job_id, "runs": []})
     );
 
-    let store = FactorStore::open_pool_default(manager.layout().db_path()).unwrap();
+    let store = FactorService::open_pool_default(manager.layout().db_path()).unwrap();
     let create_run = |model| {
         store
             .create_mining_run_in_arena(
@@ -4016,7 +4016,7 @@ async fn factor_set_cancel_retry_delete_and_advance_http() {
     let url = format!("/api/studies/{study}/factor-sets");
     let body = json!({"name":"orthogonal","spec":{"max_abs_rank_corr":0.7}});
     let waiting = manager
-        .factor_store()
+        .factor_service()
         .create_study_factor_set(
             Some(&study.to_string()),
             &serde_json::from_value(body.clone()).unwrap(),
@@ -4235,10 +4235,10 @@ async fn gru_tasks_share_progress_cancellation_and_retry_with_study_runs() {
     assert_eq!(list[0]["config_toml"], run["config_toml"]);
     assert_eq!(list[0]["trials_completed"], 0);
     manager
-        .factor_store()
-        .update_gru_mining_run(qsuite_factor_store::UpdateGruMiningRunInput {
+        .factor_service()
+        .update_gru_mining_run(qsuite_factor_service::UpdateGruMiningRunInput {
             run_id: new_id,
-            status: qsuite_factor_store::GruMiningRunStatus::Running,
+            status: qsuite_factor_service::GruMiningRunStatus::Running,
             error_message: None,
         })
         .unwrap();
@@ -4308,23 +4308,23 @@ async fn gru_runs_are_study_scoped_and_lock_evaluation_settings() {
  }})),StatusCode::ACCEPTED).await;
     assert_eq!(mine["trials_total"], 2);
     let run_id = mine["id"].as_i64().unwrap();
-    let store = m.factor_store();
+    let store = m.factor_service();
     assert!(store.get_mining_arena("gru_range_a").unwrap().is_locked);
     store
-        .update_gru_mining_run(qsuite_factor_store::UpdateGruMiningRunInput {
+        .update_gru_mining_run(qsuite_factor_service::UpdateGruMiningRunInput {
             run_id,
-            status: qsuite_factor_store::GruMiningRunStatus::Running,
+            status: qsuite_factor_service::GruMiningRunStatus::Running,
             error_message: None,
         })
         .unwrap();
     store
-        .record_gru_mining_attempt(qsuite_factor_store::CreateGruMiningAttemptInput {
+        .record_gru_mining_attempt(qsuite_factor_service::CreateGruMiningAttemptInput {
             run_id,
             trial_index: 0,
             factor_id: None,
             spec_hash: "duplicate",
             candidate_json: "{}",
-            outcome: qsuite_factor_store::GruMiningOutcome::HashDup,
+            outcome: qsuite_factor_service::GruMiningOutcome::HashDup,
             diagnostic_json: "{}",
             elapsed_ms: 1,
         })
@@ -4382,7 +4382,7 @@ async fn gru_runs_are_study_scoped_and_lock_evaluation_settings() {
 async fn draining_sole_worker_clears_accepting_capacity_eta_and_sets_task_wait_reason() {
     let server = mining::Server::new(0).await;
     let layout = config::resolve(Some(server.path.clone())).unwrap();
-    let store = FactorStore::open_pool_default(layout.db_path()).unwrap();
+    let store = FactorService::open_pool_default(layout.db_path()).unwrap();
     mining::seed_study(&store, "default");
     mining::seed_study(&store, "target_study");
     __test_create_default(
@@ -5038,9 +5038,9 @@ async fn design03_curation_and_factor_eval_managed_in_tasks() {
 async fn curation_task_does_not_resolve_a_same_numbered_history_record() {
     let (_dir, manager, router) = fixture(None);
     curation_market(&manager, 12);
-    let store = FactorStore::open_pool_default(manager.layout().db_path()).unwrap();
+    let store = FactorService::open_pool_default(manager.layout().db_path()).unwrap();
     let previous = store
-        .start_curation_run(qsuite_factor_store::CurationRunMode::FullRebuild)
+        .start_curation_run(qsuite_factor_service::CurationRunMode::FullRebuild)
         .unwrap();
     let conn = Connection::open(store.path()).unwrap();
     conn.execute("UPDATE factor_curation_runs SET status='completed',finished_at='old',scanned_count=999 WHERE id=?",[previous.id]).unwrap();
@@ -5235,7 +5235,7 @@ async fn issue93_factors_multi_kinds_pagination_factor_sets_page_and_reconcile_s
 
     // 2. Paginated ready FactorSets endpoint & GRU submit rejects unready factor set.
     let ready_a = manager
-        .factor_store()
+        .factor_service()
         .create_study_factor_set(
             Some(&study.to_string()),
             &serde_json::from_value(json!({"name":"量价精选","factor_ids":[1,4]})).unwrap(),
@@ -5243,7 +5243,7 @@ async fn issue93_factors_multi_kinds_pagination_factor_sets_page_and_reconcile_s
         .unwrap()
         .set;
     let ready_b = manager
-        .factor_store()
+        .factor_service()
         .create_study_factor_set(
             Some(&study.to_string()),
             &serde_json::from_value(json!({"name":"量价突破","factor_ids":[1]})).unwrap(),
@@ -5806,14 +5806,14 @@ async fn cli_ux_dry_run_backtest_groups_and_task_logs_http() {
     )
     .await;
     let combine_task_id = created_run["id"].as_i64().unwrap();
-    let fstore = FactorStore::open_pool_default(manager.layout().db_path()).unwrap();
+    let fstore = FactorService::open_pool_default(manager.layout().db_path()).unwrap();
     fstore
         .write_tx(|tx| {
             tx.execute(
                 "UPDATE study_combine_runs SET log_text = ? WHERE task_id = ?",
                 rusqlite::params!["阶段一完成\n阶段二开始\n", combine_task_id],
             )?;
-            Ok::<_, qsuite_factor_store::FactorStoreError>(())
+            Ok::<_, qsuite_factor_service::FactorServiceError>(())
         })
         .unwrap();
     let log_page = get(
@@ -5895,12 +5895,12 @@ async fn cli_ux_dry_run_backtest_groups_and_task_logs_http() {
                  VALUES(?,0,'state_change','queued','排队','worker','2026-01-01T00:00:00Z')",
                 [fset["build_task_id"].as_i64().unwrap_or(t0.id)],
             )?;
-            Ok::<_, qsuite_factor_store::FactorStoreError>(())
+            Ok::<_, qsuite_factor_service::FactorServiceError>(())
         })
         .unwrap();
     let non_combine_task = fstore
         .write_tx(|tx| {
-            Ok::<i64, qsuite_factor_store::FactorStoreError>(
+            Ok::<i64, qsuite_factor_service::FactorServiceError>(
                 qsuite_storage::tasks::TaskStore::create_task_in(
                     tx,
                     qsuite_storage::tasks::TaskKind::Curation,
@@ -5924,7 +5924,7 @@ async fn cli_ux_dry_run_backtest_groups_and_task_logs_http() {
                 "UPDATE tasks SET status='failed', error_message='boom' WHERE task_id=?",
                 [non_combine_task],
             )?;
-            Ok::<_, qsuite_factor_store::FactorStoreError>(())
+            Ok::<_, qsuite_factor_service::FactorServiceError>(())
         })
         .unwrap();
     let ev_log = get(&router, &format!("/api/tasks/{non_combine_task}/logs")).await;
@@ -6019,7 +6019,7 @@ async fn cli_ux_dry_run_backtest_groups_and_task_logs_http() {
                 "UPDATE tasks SET status='running' WHERE task_id IN (?1, ?2) AND status='queued'",
                 rusqlite::params![t0.id, t1.id],
             )?;
-            Ok::<_, qsuite_factor_store::FactorStoreError>(())
+            Ok::<_, qsuite_factor_service::FactorServiceError>(())
         })
         .unwrap();
     bt_store
@@ -6474,13 +6474,13 @@ async fn experiment_assets_leaderboard_resolve_compare_and_meta_http() {
 }
 
 fn __test_create_in_study(
-    store: &qsuite_factor_store::FactorStore,
+    store: &qsuite_factor_service::FactorService,
     study_id: i64,
     name: Option<&str>,
     description: Option<&str>,
     expr_toml: &str,
     parents: &[String],
-) -> qsuite_factor_store::FactorRecord {
+) -> qsuite_factor_service::FactorRecord {
     let study = store.resolve_study(Some(&study_id.to_string())).unwrap();
     let market = study.market.parse::<qsuite_core::MarketDomain>().unwrap();
     let checked = qsuite_factor::compile_expr(market, expr_toml).unwrap();
@@ -6489,34 +6489,38 @@ fn __test_create_in_study(
         .map(|p| store.resolve_factor_id(market, p).unwrap())
         .collect();
     let outcome = store
-        .create_factor(qsuite_factor_store::CreateFactorCmd {
+        .create_factor(qsuite_factor_service::CreateFactorCmd {
             market,
             name,
             description,
-            definition: qsuite_factor_store::FactorDefinition::Expr {
+            definition: qsuite_factor_service::FactorDefinition::Expr {
                 checked: &checked,
                 parents: &parent_ids,
             },
-            origin: qsuite_factor_store::FactorCreateOrigin::Manual { watermark: None },
-            on_duplicate: qsuite_factor_store::DuplicatePolicy::ReuseOriented,
+            origin: qsuite_factor_service::FactorCreateOrigin::Manual { watermark: None },
+            on_duplicate: qsuite_factor_service::DuplicatePolicy::ReuseOriented,
         })
         .unwrap();
     let id = match outcome {
-        qsuite_factor_store::CreateFactorOutcome::Created { factor }
-        | qsuite_factor_store::CreateFactorOutcome::ReusedExisting { factor, .. } => factor.id,
+        qsuite_factor_service::CreateFactorOutcome::Created { factor }
+        | qsuite_factor_service::CreateFactorOutcome::ReusedExisting { factor, .. } => factor.id,
     };
     store
-        .attach_factor_to_study(study_id, id, qsuite_factor_store::StudyFactorOrigin::Manual)
+        .attach_factor_to_study(
+            study_id,
+            id,
+            qsuite_factor_service::StudyFactorOrigin::Manual,
+        )
         .unwrap()
 }
 
 fn __test_create_default(
-    store: &qsuite_factor_store::FactorStore,
+    store: &qsuite_factor_service::FactorService,
     name: Option<&str>,
     description: Option<&str>,
     expr_toml: &str,
     parents: &[String],
-) -> qsuite_factor_store::FactorRecord {
+) -> qsuite_factor_service::FactorRecord {
     let study_id = store.resolve_study(None).unwrap().id;
     __test_create_in_study(store, study_id, name, description, expr_toml, parents)
 }

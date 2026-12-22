@@ -46,7 +46,7 @@ async fn external_cli() {
     let url = format!("http://{}", listener.local_addr().unwrap());
     let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
     let (stop, shutdown) = tokio::sync::watch::channel(false);
-    let factors = manager.factor_store();
+    let factors = manager.factor_service();
     let scheduler = tokio::spawn(async move { manager.run_scheduler(shutdown).await });
     let profile = root.join("client.toml");
     fs::write(

@@ -1,11 +1,11 @@
-use crate::FactorStoreError;
+use crate::FactorServiceError;
 use qsuite_storage::tasks::{
     drop_legacy_task_triggers_in, ensure_global_task_ids_in, has_column_in, table_exists_in,
     verify_bidirectional_except_in,
 };
 use rusqlite::{OptionalExtension, Transaction, params};
 
-type Result<T> = std::result::Result<T, FactorStoreError>;
+type Result<T> = std::result::Result<T, FactorServiceError>;
 
 /// Explicitly converges all factor-domain task extension tables onto `tasks` as the single
 /// lifecycle source of truth, without splitting `sqlite_schema` DDL text.
@@ -181,7 +181,7 @@ fn remap_fk_if_changed(tx: &Transaction<'_>, table: &str, col: &str) -> Result<(
         )
         .optional()?;
     if let Some(id) = orphan {
-        return Err(FactorStoreError::Storage(format!(
+        return Err(FactorServiceError::Storage(format!(
             "task migration orphan FK: {table}.{col}={id}"
         )));
     }

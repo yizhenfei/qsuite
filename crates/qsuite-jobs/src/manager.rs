@@ -6,8 +6,8 @@ use crate::{
 };
 use chrono::{DateTime, FixedOffset, Utc};
 use qsuite_core::{TradeDate, TradingCalendar};
-use qsuite_factor_store::{
-    FactorStore, FactorStoreError, MiningArenaDetail, MiningArenaRecord, MiningArenaStatus,
+use qsuite_factor_service::{
+    FactorService, FactorServiceError, MiningArenaDetail, MiningArenaRecord, MiningArenaStatus,
     PhaseKind, StudyRecord, StudyStatus, UpdateMiningArenaInput, UpdateStudyInput,
 };
 use qsuite_llm_client::{
@@ -76,7 +76,7 @@ mod wave;
 
 use qsuite_storage::tasks::TaskKind;
 
-pub type StudyDetailSnapshot = (qsuite_factor_store::StudyDetail, BTreeMap<TaskKind, u64>);
+pub type StudyDetailSnapshot = (qsuite_factor_service::StudyDetail, BTreeMap<TaskKind, u64>);
 
 /// Domain-level caller identity passed from HTTP/auth middleware into `JobManager`.
 /// Keeps RBAC ownership checks and `tasks.submitted_by` persistence decoupled from Axum.
@@ -447,12 +447,12 @@ async fn write_wave_log(log: &RollingLog, wave: &WaveCommand, text: &str) -> Res
     log.write(line).await
 }
 
-fn jobs_err_to_factor_store_err(error: JobsError) -> FactorStoreError {
+fn jobs_err_to_factor_store_err(error: JobsError) -> FactorServiceError {
     match error {
-        JobsError::Invalid(message) => FactorStoreError::InvalidInput(message),
-        JobsError::Conflict(message) => FactorStoreError::Conflict(message),
-        JobsError::NotFound(_) => FactorStoreError::NotFound(error.to_string()),
-        other => FactorStoreError::Storage(other.to_string()),
+        JobsError::Invalid(message) => FactorServiceError::InvalidInput(message),
+        JobsError::Conflict(message) => FactorServiceError::Conflict(message),
+        JobsError::NotFound(_) => FactorServiceError::NotFound(error.to_string()),
+        other => FactorServiceError::Storage(other.to_string()),
     }
 }
 
@@ -480,7 +480,7 @@ impl JobManager {
             return Err(JobsError::Invalid("scheduler delay is out of range".into()));
         }
         let store = Store::open(&cfg.layout, &cfg.storage, cfg.seed_defaults)?;
-        let factors = FactorStore::from_pool(store.pool().clone());
+        let factors = FactorService::from_pool(store.pool().clone());
         factors
             .list_study_templates()
             .map_err(|error| JobsError::Invalid(error.to_string()))?;
@@ -553,8 +553,8 @@ impl JobManager {
         self.store().pool()
     }
 
-    pub fn factor_store(&self) -> FactorStore {
-        FactorStore::from_pool(self.db_pool().clone()).with_blobs_dir(self.layout().blobs_dir())
+    pub fn factor_service(&self) -> FactorService {
+        FactorService::from_pool(self.db_pool().clone()).with_blobs_dir(self.layout().blobs_dir())
     }
 
     /// Prevents `wake_tasks()` from spawning detached background dispatch loops.
@@ -963,7 +963,7 @@ impl JobManager {
                 "mining_arena_id must be positive".into(),
             ));
         }
-        match self.factor_store().get_mining_arena(&id.to_string()) {
+        match self.factor_service().get_mining_arena(&id.to_string()) {
             Ok(detail) if detail.arena.status != MiningArenaStatus::Active => {
                 Err(JobsError::Conflict(format!(
                     "mining range {:?} is archived and read-only",
@@ -971,7 +971,7 @@ impl JobManager {
                 )))
             }
             Ok(detail) => Ok(detail.arena),
-            Err(FactorStoreError::NotFound(_)) => Err(JobsError::NotFound("mining range")),
+            Err(FactorServiceError::NotFound(_)) => Err(JobsError::NotFound("mining range")),
             Err(error) => Err(JobsError::Invalid(error.to_string())),
         }
     }
@@ -1141,7 +1141,7 @@ impl JobManager {
         &self,
         target: &str,
     ) -> Result<Vec<crate::store::MiningArenaModelStatsItem>> {
-        let arena = self.factor_store().get_mining_arena(target)?.arena;
+        let arena = self.factor_service().get_mining_arena(target)?.arena;
         self.store().list_mining_arena_model_stats(arena.id)
     }
 
@@ -1149,14 +1149,14 @@ impl JobManager {
         &self,
         target: &str,
         input: UpdateMiningArenaInput<'_>,
-    ) -> std::result::Result<MiningArenaDetail, FactorStoreError> {
+    ) -> std::result::Result<MiningArenaDetail, FactorServiceError> {
         let (id, cancelled) = self
             .db_pool()
-            .write_tx(|tx| FactorStore::update_mining_arena_in(tx, target, input))?;
+            .write_tx(|tx| FactorService::update_mining_arena_in(tx, target, input))?;
         for tid in cancelled {
             self.signal(tid, ControlSignal::Cancel);
         }
-        self.factor_store().get_mining_arena(&id.to_string())
+        self.factor_service().get_mining_arena(&id.to_string())
     }
 
     /// Returns `(state_version, unconfirmed_llm_requests, allowed_reconcile_actions)`
@@ -1193,8 +1193,8 @@ impl JobManager {
         let actions = if unconfirmed > 0 && matches!(status.as_str(), "failed" | "paused") {
             let can_resume = match mining_arena_id {
                 Some(rid) => {
-                    let range = FactorStore::resolve_mining_arena_in(&tx, &rid.to_string())?;
-                    range.status == qsuite_factor_store::MiningArenaStatus::Active
+                    let range = FactorService::resolve_mining_arena_in(&tx, &rid.to_string())?;
+                    range.status == qsuite_factor_service::MiningArenaStatus::Active
                 }
                 None => false,
             };
@@ -1217,7 +1217,7 @@ impl JobManager {
     pub fn study_detail_snapshot(&self, target: &str) -> Result<StudyDetailSnapshot> {
         let conn = self.db_pool().read();
         let tx = conn.unchecked_transaction()?;
-        let mut detail = FactorStore::get_study_detail_in(&tx, target)?;
+        let mut detail = FactorService::get_study_detail_in(&tx, target)?;
         let mut active_task_counts = BTreeMap::new();
         {
             let mut stmt = tx.prepare(
@@ -1247,7 +1247,7 @@ impl JobManager {
                 .segment(detail.study.current_segment_seq + 1)
                 .is_some();
         if can_advance && active_bt > 0 {
-            detail.advance_warnings.push(qsuite_factor_store::AdvanceWarning {
+            detail.advance_warnings.push(qsuite_factor_service::AdvanceWarning {
                 code: "active_backtest_tasks".into(),
                 message: format!(
                     "当前课题仍有 {active_bt} 个运行或排队中的策略回测任务，确认推进后将自动取消。"
@@ -1263,7 +1263,7 @@ impl JobManager {
             if active_bt > 0 {
                 detail
                     .complete_warnings
-                    .push(qsuite_factor_store::AdvanceWarning {
+                    .push(qsuite_factor_service::AdvanceWarning {
                         code: "active_backtest_tasks".into(),
                         message: format!(
                             "当前课题仍有 {active_bt} 个运行或排队中的样本外回测任务，确认完成课题后将自动取消。"
@@ -1288,7 +1288,7 @@ impl JobManager {
                 if upstream_runs > 0 && holdout_runs == 0 && active_bt == 0 {
                     detail
                         .complete_warnings
-                        .push(qsuite_factor_store::AdvanceWarning {
+                        .push(qsuite_factor_service::AdvanceWarning {
                         code: "no_holdout_backtests".into(),
                         message:
                             "上游策略回测段已有定版方案，但当前样本外留出段尚未执行任何回测验收。"
@@ -1307,9 +1307,9 @@ impl JobManager {
     pub fn advance_study(
         &self,
         target: &str,
-    ) -> std::result::Result<StudyRecord, FactorStoreError> {
+    ) -> std::result::Result<StudyRecord, FactorServiceError> {
         let (advanced, bt_ids) = self.db_pool().write_tx(|tx| {
-            let study_id = FactorStore::resolve_study_in(tx, Some(target))?.id;
+            let study_id = FactorService::resolve_study_in(tx, Some(target))?.id;
             let bt_ids: Vec<i64> = tx
                 .prepare(
                     "SELECT bt.task_id FROM backtest_tasks bt
@@ -1318,8 +1318,8 @@ impl JobManager {
                 )?
                 .query_map([study_id], |r| r.get(0))?
                 .collect::<rusqlite::Result<_>>()?;
-            let advanced = FactorStore::advance_study_in(tx, target)?;
-            Ok::<_, FactorStoreError>((advanced, bt_ids))
+            let advanced = FactorService::advance_study_in(tx, target)?;
+            Ok::<_, FactorServiceError>((advanced, bt_ids))
         })?;
         self.signal_backtest_cancellation(&bt_ids);
         self.stop_cancelled_combine_tasks(advanced.id)
@@ -1334,12 +1334,12 @@ impl JobManager {
         &self,
         target: &str,
         input: UpdateStudyInput<'_>,
-    ) -> std::result::Result<StudyRecord, FactorStoreError> {
+    ) -> std::result::Result<StudyRecord, FactorServiceError> {
         let closing = input
             .status
             .is_some_and(|status| status != StudyStatus::Active);
         let (updated, bt_ids) = self.db_pool().write_tx(|tx| {
-            let study_id = FactorStore::resolve_study_in(tx, Some(target))?.id;
+            let study_id = FactorService::resolve_study_in(tx, Some(target))?.id;
             let bt_ids: Vec<i64> = if closing {
                 tx.prepare(
                     "SELECT bt.task_id FROM backtest_tasks bt
@@ -1351,8 +1351,8 @@ impl JobManager {
             } else {
                 Vec::new()
             };
-            let updated = FactorStore::update_study_in(tx, target, input)?;
-            Ok::<_, FactorStoreError>((updated, bt_ids))
+            let updated = FactorService::update_study_in(tx, target, input)?;
+            Ok::<_, FactorServiceError>((updated, bt_ids))
         })?;
         self.signal_backtest_cancellation(&bt_ids);
         self.signal_cancelled(updated.id)

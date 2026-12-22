@@ -416,8 +416,8 @@ fn check_database_connection(db: &Connection) -> Result<BlobHashes> {
     let tx = db.unchecked_transaction()?;
     check_database(&tx)?;
     let hashes = (
-        qsuite_factor_store::active_model_blob_hashes_in(&tx)?,
-        qsuite_factor_store::active_fingerprint_blob_hashes_in(&tx)?,
+        qsuite_factor_service::active_model_blob_hashes_in(&tx)?,
+        qsuite_factor_service::active_fingerprint_blob_hashes_in(&tx)?,
         qsuite_backtest_store::BacktestStore::active_archive_hashes_in(&tx)?,
     );
     tx.commit()?;

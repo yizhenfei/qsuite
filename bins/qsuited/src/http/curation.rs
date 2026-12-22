@@ -52,7 +52,7 @@ async fn curation_stats(
 ) -> Result<Json<CurationStats>, ApiError> {
     let market = parse_optional_market(query.market.as_deref())?;
     Ok(Json(
-        blocking(move || factor_store(&manager).curation_stats_for_market(market)).await?,
+        blocking(move || factor_service(&manager).curation().stats_for_market(market)).await?,
     ))
 }
 
@@ -99,7 +99,7 @@ async fn get_curation_run(
     Extension(principal): Extension<AuthPrincipal>,
     ApiPath(id): ApiPath<i64>,
 ) -> Result<Json<CurationRunRecord>, ApiError> {
-    let mut run = blocking(move || factor_store(&manager).get_curation_run(id)).await?;
+    let mut run = blocking(move || factor_service(&manager).curation().get_run(id)).await?;
     sanitize_error_opt(&principal, &mut run.error_message);
     Ok(Json(run))
 }
@@ -109,7 +109,12 @@ async fn get_factor_curation(
     ApiPath(target): ApiPath<String>,
 ) -> Result<Json<FactorCurationDetail>, ApiError> {
     Ok(Json(
-        blocking(move || factor_store(&manager).get_factor_curation_detail(&target)).await?,
+        blocking(move || {
+            factor_service(&manager)
+                .curation()
+                .get_factor_curation_detail(&target)
+        })
+        .await?,
     ))
 }
 
@@ -119,6 +124,11 @@ async fn set_curation_override(
     ApiJson(body): ApiJson<OverrideBody>,
 ) -> Result<Json<FactorCurationRecord>, ApiError> {
     Ok(Json(
-        blocking(move || factor_store(&manager).set_curation_override(&target, body.value)).await?,
+        blocking(move || {
+            factor_service(&manager)
+                .curation()
+                .set_override(&target, body.value)
+        })
+        .await?,
     ))
 }

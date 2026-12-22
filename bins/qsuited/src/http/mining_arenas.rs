@@ -1,9 +1,9 @@
 use super::*;
-use qsuite_factor_store::{
-    CreateMiningArenaInput, FactorKind, FactorSortField, FactorSortOrder, GruMiningAttemptRecord,
-    GruMiningRunRecord, ListMiningArenaFactorsQuery, ListMiningArenasQuery, MiningArenaDetail,
-    MiningArenaFactorOrigin, MiningArenaFactorPage, MiningArenaFactorStatus, MiningArenaPage,
-    MiningArenaRecord, MiningArenaStatus, UpdateMiningArenaInput, gp::GpMiningRunRecord,
+use qsuite_factor_service::{
+    CreateMiningArenaInput, FactorKind, FactorSortField, FactorSortOrder, GpMiningRunRecord,
+    GruMiningAttemptRecord, GruMiningRunRecord, ListMiningArenaFactorsQuery, ListMiningArenasQuery,
+    MiningArenaDetail, MiningArenaFactorOrigin, MiningArenaFactorPage, MiningArenaFactorStatus,
+    MiningArenaPage, MiningArenaRecord, MiningArenaStatus, UpdateMiningArenaInput,
 };
 use qsuite_jobs::{
     FactorEvalJobRecord, GpMiningRunDetailResponse, StartGpRun, StartGruRun, SubmitFactorEval,
@@ -97,7 +97,7 @@ async fn list(
         offset: params.offset.unwrap_or(0),
     };
     Ok(Json(
-        blocking(move || factor_store(&manager).list_mining_arenas(&query)).await?,
+        blocking(move || factor_service(&manager).arenas().list(&query)).await?,
     ))
 }
 
@@ -146,20 +146,22 @@ async fn create(
     ApiJson(body): ApiJson<CreateRangeBody>,
 ) -> Result<(StatusCode, Json<MiningArenaRecord>), ApiError> {
     let record = blocking(move || {
-        factor_store(&manager).create_mining_arena(CreateMiningArenaInput {
-            market: &body.market,
-            bar_interval: &body.bar_interval,
-            fee_bps: body.fee_bps,
-            name: &body.name,
-            description: &body.description,
-            universe: &body.universe,
-            benchmark: &body.benchmark,
-            min_list_days: body.min_list_days,
-            neutralize: &body.neutralize,
-            exec_price: &body.exec_price,
-            start_date: &body.start_date,
-            end_date: &body.end_date,
-        })
+        factor_service(&manager)
+            .arenas()
+            .create(CreateMiningArenaInput {
+                market: &body.market,
+                bar_interval: &body.bar_interval,
+                fee_bps: body.fee_bps,
+                name: &body.name,
+                description: &body.description,
+                universe: &body.universe,
+                benchmark: &body.benchmark,
+                min_list_days: body.min_list_days,
+                neutralize: &body.neutralize,
+                exec_price: &body.exec_price,
+                start_date: &body.start_date,
+                end_date: &body.end_date,
+            })
     })
     .await?;
     Ok((StatusCode::CREATED, Json(record)))
@@ -170,7 +172,7 @@ async fn detail(
     ApiPath(target): ApiPath<String>,
 ) -> Result<Json<MiningArenaDetail>, ApiError> {
     Ok(Json(
-        blocking(move || factor_store(&manager).get_mining_arena(&target)).await?,
+        blocking(move || factor_service(&manager).arenas().get(&target)).await?,
     ))
 }
 
@@ -249,7 +251,12 @@ async fn list_factors(
         offset: params.offset.unwrap_or(0),
     };
     Ok(Json(
-        blocking(move || factor_store(&manager).list_mining_arena_factors(&target, &query)).await?,
+        blocking(move || {
+            factor_service(&manager)
+                .arenas()
+                .list_factors(&target, &query)
+        })
+        .await?,
     ))
 }
 
@@ -266,7 +273,7 @@ async fn update_factor_status(
     ApiJson(body): ApiJson<UpdateRangeFactorBody>,
 ) -> Result<Json<Value>, ApiError> {
     blocking(move || {
-        factor_store(&manager).update_mining_arena_factor_status(
+        factor_service(&manager).arenas().update_factor_status(
             &target,
             &factor,
             body.status,
@@ -279,8 +286,8 @@ async fn update_factor_status(
 
 #[derive(Deserialize, Default)]
 struct ListRejectionsParams {
-    origin: Option<qsuite_factor_store::ArenaRejectionOrigin>,
-    reason: Option<qsuite_factor_store::ArenaRejectReason>,
+    origin: Option<qsuite_factor_service::ArenaRejectionOrigin>,
+    reason: Option<qsuite_factor_service::ArenaRejectReason>,
     limit: Option<usize>,
     offset: Option<usize>,
 }
@@ -289,16 +296,21 @@ async fn list_rejections(
     State(manager): State<JobManager>,
     ApiPath(target): ApiPath<String>,
     ApiQuery(params): ApiQuery<ListRejectionsParams>,
-) -> Result<Json<qsuite_factor_store::ArenaRejectionPage>, ApiError> {
+) -> Result<Json<qsuite_factor_service::ArenaRejectionPage>, ApiError> {
     let limit = page_limit(params.limit)?;
-    let query = qsuite_factor_store::ArenaRejectionQuery {
+    let query = qsuite_factor_service::ArenaRejectionQuery {
         origin: params.origin,
         reason: params.reason,
         limit,
         offset: params.offset.unwrap_or_default(),
     };
     Ok(Json(
-        blocking(move || factor_store(&manager).list_arena_rejections(&target, &query)).await?,
+        blocking(move || {
+            factor_service(&manager)
+                .arenas()
+                .list_rejections(&target, &query)
+        })
+        .await?,
     ))
 }
 
@@ -349,7 +361,8 @@ async fn list_all_arena_gru_runs(
 ) -> Result<Json<Vec<GruMiningRunRecord>>, ApiError> {
     let mut runs = blocking(move || {
         let market = query.market.as_deref().and_then(non_blank);
-        factor_store(&manager).list_gru_mining_runs_in_arena_filtered(query.mining_arena_id, market)
+        factor_service(&manager)
+            .list_gru_mining_runs_in_arena_filtered(query.mining_arena_id, market)
     })
     .await?;
     for run in &mut runs {
@@ -364,7 +377,7 @@ async fn list_gru_runs(
     ApiPath(target): ApiPath<String>,
 ) -> Result<Json<Vec<GruMiningRunRecord>>, ApiError> {
     let mut runs = blocking(move || {
-        let store = factor_store(&manager);
+        let store = factor_service(&manager);
         let range = store.get_mining_arena(&target)?.arena;
         store.list_gru_mining_runs_in_arena(Some(range.id))
     })
@@ -407,7 +420,7 @@ async fn gru_run_detail(
 ) -> Result<Json<GruRunDetail>, ApiError> {
     let live_progress = manager.gru_live_progress(run_id);
     let (mut run, attempts) =
-        blocking(move || factor_store(&manager).gru_run_detail_in_arena(&target, run_id)).await?;
+        blocking(move || factor_service(&manager).gru_run_detail_in_arena(&target, run_id)).await?;
     sanitize_error_opt(&principal, &mut run.error_message);
     Ok(Json(GruRunDetail {
         run,

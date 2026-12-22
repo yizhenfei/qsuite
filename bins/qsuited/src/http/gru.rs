@@ -1,5 +1,5 @@
 use super::*;
-use qsuite_factor_store::{GruMiningAttemptRecord, GruMiningRunRecord as Run};
+use qsuite_factor_service::{GruMiningAttemptRecord, GruMiningRunRecord as Run};
 
 pub(super) async fn start(
     State(m): State<JobManager>,
@@ -23,7 +23,7 @@ pub(super) async fn list(
     ApiPath(target): ApiPath<String>,
 ) -> Result<Json<Vec<Run>>, ApiError> {
     let mut runs = blocking(move || {
-        let store = factor_store(&m);
+        let store = factor_service(&m);
         let study = store.resolve_study(Some(&target))?;
         store.list_gru_mining_runs(Some(study.id))
     })
@@ -48,7 +48,7 @@ pub(super) async fn detail(
 ) -> Result<Json<Detail>, ApiError> {
     let live_progress = m.gru_live_progress(id);
     let (mut run, attempts) =
-        blocking(move || factor_store(&m).gru_run_detail(&target, id)).await?;
+        blocking(move || factor_service(&m).gru_run_detail(&target, id)).await?;
     sanitize_error_opt(&principal, &mut run.error_message);
     Ok(Json(Detail {
         run,

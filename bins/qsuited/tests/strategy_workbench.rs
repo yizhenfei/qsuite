@@ -6,7 +6,7 @@ use axum::{
 #[path = "support/workbench.rs"]
 mod workbench;
 use qsuite_core::{Decimal, TradeDate};
-use qsuite_factor_store::FactorStore;
+use qsuite_factor_service::FactorService;
 use qsuite_jobs::{JobManager, JobsConfig};
 use qsuite_storage::{PathSource, StorageLayout};
 use qsuite_store::DataStore;
@@ -350,7 +350,7 @@ async fn strategy_workbench() {
     let study_id = study(&router, "primary", &dates).await;
     let other = study(&router, "other", &dates).await;
     let factor = __test_create_in_study(
-        &FactorStore::open_pool_default(manager.layout().db_path()).unwrap(),
+        &FactorService::open_pool_default(manager.layout().db_path()).unwrap(),
         study_id,
         Some("price"),
         None,
@@ -851,7 +851,7 @@ async fn strategy_workbench() {
     .await;
     let cli_adv_study = self::study(&router, "cli_adv", &dates).await;
     let cli_void_study = self::study(&router, "cli_void", &dates).await;
-    let cli_store = FactorStore::open_pool_default(manager.layout().db_path()).unwrap();
+    let cli_store = FactorService::open_pool_default(manager.layout().db_path()).unwrap();
     for sid in [cli_adv_study, cli_void_study] {
         __test_create_in_study(
             &cli_store,
@@ -873,8 +873,8 @@ async fn strategy_workbench() {
     cli_store
         .update_study(
             "cli_void",
-            qsuite_factor_store::UpdateStudyInput {
-                status: Some(qsuite_factor_store::StudyStatus::Voided),
+            qsuite_factor_service::UpdateStudyInput {
+                status: Some(qsuite_factor_service::StudyStatus::Voided),
                 ..Default::default()
             },
         )
@@ -1083,7 +1083,7 @@ async fn external_factor_workflow() {
     assert!(!result["report"]["daily"].as_array().unwrap().is_empty());
     assert!(!result["report"]["ic_series"].as_array().unwrap().is_empty());
     let detail = manager
-        .factor_store()
+        .factor_service()
         .get_factor_detail_in_study(Some(id), "momentum")
         .unwrap();
     assert_eq!(detail.evals.len(), 1);
@@ -1159,7 +1159,7 @@ async fn external_factor_workflow() {
     .await;
     assert_eq!(batch_eval_2["enqueued_count"], 0);
     let after = manager
-        .factor_store()
+        .factor_service()
         .get_factor_detail_in_study(Some(id), "momentum")
         .unwrap();
     assert_eq!(after.segment_history.len(), 2);
@@ -1195,7 +1195,7 @@ async fn backtest_progress_heartbeat_and_phased_timing_api() {
     let (strategy, _build, _source) = compile(&router).await;
     let study_id = study(&router, "telemetry", &dates).await;
     let factor = __test_create_in_study(
-        &FactorStore::open_pool_default(manager.layout().db_path()).unwrap(),
+        &FactorService::open_pool_default(manager.layout().db_path()).unwrap(),
         study_id,
         Some("price"),
         None,
@@ -1574,7 +1574,7 @@ async fn factor_score_export_isolation_bit_exact_and_cli() {
     let seg2_end = dates[115].to_string();
     let study_id = study(&router, "export-study", &dates).await;
     let other_study_id = study(&router, "other-export-study", &dates).await;
-    let fs = FactorStore::open_pool_default(manager.layout().db_path()).unwrap();
+    let fs = FactorService::open_pool_default(manager.layout().db_path()).unwrap();
     let factor = __test_create_in_study(
         &fs,
         study_id,
@@ -1930,7 +1930,7 @@ async fn declarative_factor_set_and_exact_corr_cli_end_to_end() {
 
     let study_id = study(&router, "corr-study", &dates).await;
     let other_study_id = study(&router, "other-corr-study", &dates).await;
-    let fs = FactorStore::open_pool_default(manager.layout().db_path()).unwrap();
+    let fs = FactorService::open_pool_default(manager.layout().db_path()).unwrap();
     let add_eval = |sid: i64, name: &str, expr: &str, margin: f64| {
         let f = __test_create_in_study(&fs, sid, Some(name), None, expr, &[]);
         let conn = rusqlite::Connection::open(manager.layout().db_path()).unwrap();
@@ -2563,13 +2563,13 @@ async fn study_data_index_and_market_stats_firewall_cache_and_cli() {
 }
 
 fn __test_create_in_study(
-    store: &qsuite_factor_store::FactorStore,
+    store: &qsuite_factor_service::FactorService,
     study_id: i64,
     name: Option<&str>,
     description: Option<&str>,
     expr_toml: &str,
     parents: &[String],
-) -> qsuite_factor_store::FactorRecord {
+) -> qsuite_factor_service::FactorRecord {
     let study = store.resolve_study(Some(&study_id.to_string())).unwrap();
     let market = study.market.parse::<qsuite_core::MarketDomain>().unwrap();
     let checked = qsuite_factor::compile_expr(market, expr_toml).unwrap();
@@ -2578,23 +2578,27 @@ fn __test_create_in_study(
         .map(|p| store.resolve_factor_id(market, p).unwrap())
         .collect();
     let outcome = store
-        .create_factor(qsuite_factor_store::CreateFactorCmd {
+        .create_factor(qsuite_factor_service::CreateFactorCmd {
             market,
             name,
             description,
-            definition: qsuite_factor_store::FactorDefinition::Expr {
+            definition: qsuite_factor_service::FactorDefinition::Expr {
                 checked: &checked,
                 parents: &parent_ids,
             },
-            origin: qsuite_factor_store::FactorCreateOrigin::Manual { watermark: None },
-            on_duplicate: qsuite_factor_store::DuplicatePolicy::ReuseOriented,
+            origin: qsuite_factor_service::FactorCreateOrigin::Manual { watermark: None },
+            on_duplicate: qsuite_factor_service::DuplicatePolicy::ReuseOriented,
         })
         .unwrap();
     let id = match outcome {
-        qsuite_factor_store::CreateFactorOutcome::Created { factor }
-        | qsuite_factor_store::CreateFactorOutcome::ReusedExisting { factor, .. } => factor.id,
+        qsuite_factor_service::CreateFactorOutcome::Created { factor }
+        | qsuite_factor_service::CreateFactorOutcome::ReusedExisting { factor, .. } => factor.id,
     };
     store
-        .attach_factor_to_study(study_id, id, qsuite_factor_store::StudyFactorOrigin::Manual)
+        .attach_factor_to_study(
+            study_id,
+            id,
+            qsuite_factor_service::StudyFactorOrigin::Manual,
+        )
         .unwrap()
 }

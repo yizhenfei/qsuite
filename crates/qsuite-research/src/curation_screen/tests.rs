@@ -138,7 +138,7 @@ fn logical_shard_delta_journal_computes_exact_net_transitions() {
 #[test]
 fn logical_screen_stream_supports_warm_hits_eviction_and_delta_updates() {
     let dir = tempfile::tempdir().unwrap();
-    let store = FactorStore::open_pool_default(dir.path().join("test.db")).unwrap();
+    let store = FactorService::open_pool_default(dir.path().join("test.db")).unwrap();
     let mut blobs = vec![];
     let candidates = (501..=516)
         .map(|factor_id| WireCurationRep {

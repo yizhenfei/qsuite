@@ -1,5 +1,5 @@
 use super::*;
-use FactorStoreError::{Conflict, InvalidInput, StudyBoundaryViolation};
+use FactorServiceError::{Conflict, InvalidInput, StudyBoundaryViolation};
 use qsuite_factor_types::combine::CombineReport;
 use qsuite_storage::tasks::{TaskKind, TaskPriority, TaskStatus, TaskStore};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -85,7 +85,7 @@ fn run_record(db: &Connection, id: i64) -> Result<StudyCombineRunRecord> {
     read_run(
         db,
         rows.next()?
-            .ok_or_else(|| FactorStoreError::NotFound(format!("combine run #{id}")))?,
+            .ok_or_else(|| FactorServiceError::NotFound(format!("combine run #{id}")))?,
     )
 }
 fn run_detail(db: &Connection, id: i64) -> Result<StudyCombineRunDetail> {
@@ -336,7 +336,7 @@ fn check_duplicates(
     Ok(())
 }
 
-impl FactorStore {
+impl FactorService {
     pub fn dry_run_study_combine(
         &self,
         study_target: Option<&str>,
@@ -366,7 +366,7 @@ impl FactorStore {
                 )
                 .optional()?;
             if let Some(existing_id) = existing {
-                return Err(FactorStoreError::DuplicateName {
+                return Err(FactorServiceError::DuplicateName {
                     existing_id,
                     name: name.into(),
                 });
@@ -461,7 +461,7 @@ impl FactorStore {
                     )
                     .optional()?;
                 if let Some(existing_id) = existing {
-                    return Err(FactorStoreError::DuplicateName {
+                    return Err(FactorServiceError::DuplicateName {
                         existing_id,
                         name: name.into(),
                     });
@@ -604,7 +604,7 @@ impl FactorStore {
             let study = load_study(tx, Some(study::resolve_id(tx, target)?))?;
             let existing = run_record(tx, run_id)?;
             if existing.study_id != study.id {
-                return Err(FactorStoreError::NotFound(format!("combine run #{run_id}")));
+                return Err(FactorServiceError::NotFound(format!("combine run #{run_id}")));
             }
             let next_tags = qsuite_factor_types::meta::apply_tag_delta(
                 &existing.tags,
@@ -678,7 +678,7 @@ impl FactorStore {
     pub fn get_study_combine_run(&self, id: i64) -> Result<StudyCombineRunDetail> {
         let mut db = self
             .open_ro_if_exists()?
-            .ok_or_else(|| FactorStoreError::NotFound(format!("combine run #{id}")))?;
+            .ok_or_else(|| FactorServiceError::NotFound(format!("combine run #{id}")))?;
         let tx = db.transaction()?;
         run_detail(&tx, id)
     }
@@ -722,7 +722,9 @@ impl FactorStore {
             cancel_runs(tx, study_id, Some(run_id), None)?;
             let run = run_record(tx, run_id)?;
             if run.study_id != study_id {
-                return Err(FactorStoreError::NotFound(format!("combine run #{run_id}")));
+                return Err(FactorServiceError::NotFound(format!(
+                    "combine run #{run_id}"
+                )));
             }
             Ok(run)
         })
@@ -735,7 +737,9 @@ impl FactorStore {
     ) -> Result<StudyCombineRunRecord> {
         self.write_tx(|tx| {
             let Some(task) = TaskStore::get_task_in(tx, run_id)? else {
-                return Err(FactorStoreError::NotFound(format!("combine run #{run_id}")));
+                return Err(FactorServiceError::NotFound(format!(
+                    "combine run #{run_id}"
+                )));
             };
             let stamp = now();
             if task.status == TaskStatus::Cancelling {
@@ -817,7 +821,7 @@ fn generated_name(db: &Connection, run: &StudyCombineRunRecord) -> Result<String
     unreachable!()
 }
 
-impl FactorStore {
+impl FactorService {
     pub fn list_active_study_combine_runs(&self) -> Result<Vec<StudyCombineRunRecord>> {
         let Some(db) = self.open_ro_if_exists()? else {
             return Ok(Vec::new());
@@ -850,7 +854,7 @@ impl FactorStore {
             }
             let stamp = now();
             let task = TaskStore::get_task_in(tx, run_id)?
-                .ok_or_else(|| FactorStoreError::NotFound(format!("combine run #{run_id}")))?;
+                .ok_or_else(|| FactorServiceError::NotFound(format!("combine run #{run_id}")))?;
             let has_shard_checkpoint: bool = tx
                 .prepare_cached(
                     "SELECT 1 FROM task_checkpoints
@@ -1032,7 +1036,7 @@ impl FactorStore {
             let stamp = now();
             let folds = report.folds.len() as i64;
             let task = TaskStore::get_task_in(tx, run_id)?
-                .ok_or_else(|| FactorStoreError::NotFound(format!("combine run #{run_id}")))?;
+                .ok_or_else(|| FactorServiceError::NotFound(format!("combine run #{run_id}")))?;
             tx.execute(
                 "UPDATE study_combine_runs SET result_factor_id=?1, consecutive_failures=0 WHERE task_id=?2",
                 params![factor.id, run_id],
@@ -1058,7 +1062,7 @@ impl FactorStore {
             )?;
             let saved = run_record(tx, run_id)?;
             if stop.is_some_and(|s| s.load(Ordering::Acquire)) {
-                return Err(FactorStoreError::Interrupted(
+                return Err(FactorServiceError::Interrupted(
                     "combination interrupted".into(),
                 ));
             }
@@ -1073,7 +1077,7 @@ impl FactorStore {
     ) -> Result<Option<SingleFactorBenchmark>> {
         let mut db = self
             .open_ro_if_exists()?
-            .ok_or_else(|| FactorStoreError::StudyNotFound(study_id.to_string()))?;
+            .ok_or_else(|| FactorServiceError::StudyNotFound(study_id.to_string()))?;
         let tx = db.transaction()?;
         let study = load_study(&tx, Some(study_id))?;
         let seq = segment_seq.unwrap_or(study.current_segment_seq);
@@ -1109,7 +1113,7 @@ impl FactorStore {
     ) -> Result<(StudyRecord, Vec<(FactorRecord, LgbmFactorSpec)>)> {
         let mut conn = self
             .open_ro_if_exists()?
-            .ok_or_else(|| FactorStoreError::StudyNotFound(study_id.to_string()))?;
+            .ok_or_else(|| FactorServiceError::StudyNotFound(study_id.to_string()))?;
         let db = conn.transaction()?;
         let study = load_study(&db, Some(study_id))?;
         eval::check_seq(&study, segment_seq)?;
@@ -1138,7 +1142,7 @@ impl FactorStore {
     ) -> Result<(StudyRecord, Vec<(FactorRecord, FactorGruSpec)>)> {
         let conn = self
             .open_ro_if_exists()?
-            .ok_or_else(|| FactorStoreError::StudyNotFound(study_id.to_string()))?;
+            .ok_or_else(|| FactorServiceError::StudyNotFound(study_id.to_string()))?;
         let db = conn.unchecked_transaction()?;
         let study = load_study(&db, Some(study_id))?;
         eval::check_seq(&study, segment_seq)?;
@@ -1166,7 +1170,7 @@ impl FactorStore {
     pub fn get_segment_eval_task(&self, task_id: i64) -> Result<SegmentEvalTaskRecord> {
         let conn = self
             .open_ro_if_exists()?
-            .ok_or_else(|| FactorStoreError::NotFound(format!("segment eval task #{task_id}")))?;
+            .ok_or_else(|| FactorServiceError::NotFound(format!("segment eval task #{task_id}")))?;
         let mut stmt = conn.prepare(
             "SELECT se.task_id, se.study_id, se.segment_seq, se.after_combine_task_id,
                     se.factor_ids_json, se.consecutive_failures,
@@ -1198,7 +1202,7 @@ impl FactorStore {
             })
         })
         .optional()?
-        .ok_or_else(|| FactorStoreError::NotFound(format!("segment eval task #{task_id}")))
+        .ok_or_else(|| FactorServiceError::NotFound(format!("segment eval task #{task_id}")))
     }
 
     pub fn record_segment_eval_failure(&self, task_id: i64, error: &str) -> Result<usize> {
@@ -1235,7 +1239,7 @@ impl FactorStore {
     ) -> Result<Vec<FactorRecord>> {
         let conn = self
             .open_ro_if_exists()?
-            .ok_or_else(|| FactorStoreError::StudyNotFound(study_id.to_string()))?;
+            .ok_or_else(|| FactorServiceError::StudyNotFound(study_id.to_string()))?;
         let db = conn.unchecked_transaction()?;
         let study = load_study(&db, Some(study_id))?;
         eval::check_seq(&study, segment_seq)?;

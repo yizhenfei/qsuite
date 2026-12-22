@@ -60,7 +60,7 @@ impl JobManager {
         if !matches!(kind, "positions" | "logs") {
             return Err(JobsError::Invalid("unknown backtest material".into()));
         }
-        let study = self.factor_store().resolve_study(Some(target))?;
+        let study = self.factor_service().resolve_study(Some(target))?;
         let Some((hash, count)) = self.backtest_store().archive_chunk_in_study(
             study.id,
             study.current_segment_seq,

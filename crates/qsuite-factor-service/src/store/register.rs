@@ -1,5 +1,5 @@
 use super::*;
-use FactorStoreError::{DuplicateFactor, InvalidInput, NotFound};
+use FactorServiceError::{DuplicateFactor, InvalidInput, NotFound};
 use qsuite_core::{MarketDomain, TradeDate};
 use qsuite_factor::{CheckedFactor, ExprEquivalence};
 use std::collections::{BTreeMap, BTreeSet};
@@ -157,7 +157,7 @@ fn validate_parents_in(
         }
         if let Some(raw_end) = parent_end {
             let parsed = raw_end.parse::<TradeDate>().map_err(|_| {
-                FactorStoreError::Storage(format!(
+                FactorServiceError::Storage(format!(
                     "invalid discovery_end_date '{raw_end}' on factor #{parent_id}"
                 ))
             })?;
@@ -232,7 +232,7 @@ pub(crate) fn create_factor_in(
                 )));
             }
             let end = arena.end_date.parse::<TradeDate>().map_err(|_| {
-                FactorStoreError::Storage(format!(
+                FactorServiceError::Storage(format!(
                     "invalid mining arena end_date '{}' on arena #{}",
                     arena.end_date, arena.id
                 ))
@@ -266,7 +266,7 @@ pub(crate) fn create_factor_in(
                 )));
             }
             let end = arena.end_date.parse::<TradeDate>().map_err(|_| {
-                FactorStoreError::Storage(format!(
+                FactorServiceError::Storage(format!(
                     "invalid mining arena end_date '{}' on arena #{}",
                     arena.end_date, arena.id
                 ))
@@ -488,7 +488,7 @@ pub(crate) fn list_factors_by_ids_in(
             let rec = record_from_row(r, parent_ids)?;
             if let (Some(cutoff), Some(end_raw)) = (max_discovery_end, &rec.discovery_end_date) {
                 let end = end_raw.parse::<TradeDate>().map_err(|_| {
-                    FactorStoreError::Storage(format!(
+                    FactorServiceError::Storage(format!(
                         "invalid discovery_end_date '{end_raw}' on factor #{id}"
                     ))
                 })?;
@@ -672,7 +672,7 @@ pub(crate) fn attach_factor_to_study_in(
 ) -> Result<FactorRecord> {
     let study = load_study(tx, Some(study_id))?;
     if study.status != StudyStatus::Active {
-        return Err(FactorStoreError::StudyBoundaryViolation(format!(
+        return Err(FactorServiceError::StudyBoundaryViolation(format!(
             "study {} is {} and read-only",
             study.name, study.status
         )));
@@ -699,7 +699,7 @@ pub(crate) fn attach_factor_to_study_in(
         )
         && wm > cutoff
     {
-        return Err(FactorStoreError::StudyBoundaryViolation(format!(
+        return Err(FactorServiceError::StudyBoundaryViolation(format!(
             "factor #{factor_id} discovery_end_date ({wm}) exceeds study segment cutoff ({cutoff})"
         )));
     }
@@ -707,7 +707,7 @@ pub(crate) fn attach_factor_to_study_in(
         .prepare_cached("SELECT 1 FROM study_factors WHERE study_id = ?1 AND factor_id = ?2")?
         .exists(params![study_id, factor_id])?;
     if already_attached {
-        return Err(FactorStoreError::Conflict(format!(
+        return Err(FactorServiceError::Conflict(format!(
             "factor #{factor_id} is already attached to study {}",
             study.name
         )));
@@ -716,7 +716,7 @@ pub(crate) fn attach_factor_to_study_in(
     record(tx, study_id, factor_id)
 }
 
-impl FactorStore {
+impl FactorService {
     pub fn resolve_factor_id(&self, market: MarketDomain, target: &str) -> Result<i64> {
         let Some(conn) = self.open_ro_if_exists()? else {
             return Err(NotFound(target.into()));

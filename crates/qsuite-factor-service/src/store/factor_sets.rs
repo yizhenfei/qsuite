@@ -1,6 +1,6 @@
 #![allow(clippy::float_arithmetic, clippy::float_cmp, clippy::float_cmp_const)]
 use super::*;
-use FactorStoreError::{Conflict, Interrupted, InvalidInput, NotFound, StudyBoundaryViolation};
+use FactorServiceError::{Conflict, Interrupted, InvalidInput, NotFound, StudyBoundaryViolation};
 use qsuite_core::TradeDate;
 use qsuite_storage::tasks::{TaskCheckpoint, TaskKind, TaskPriority, TaskStatus, TaskStore};
 use serde::Deserialize;
@@ -1209,7 +1209,7 @@ pub(super) fn detail(
         .ok_or_else(|| NotFound(format!("set #{id}")))
 }
 
-impl FactorStore {
+impl FactorService {
     pub fn preview_study_factor_set(
         &self,
         target: Option<&str>,
@@ -1738,7 +1738,7 @@ fn retry_progress_in(
     Ok(None)
 }
 
-impl FactorStore {
+impl FactorService {
     pub fn prepare_factor_set_build(&self, task_id: i64) -> Result<FactorSetBuildPlan> {
         let mut db = self.initialized_reader()?;
         let tx = db.transaction()?;

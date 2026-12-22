@@ -1,6 +1,6 @@
 use flate2::{Compression, read::MultiGzDecoder, write::GzEncoder};
 use qsuite_backtest_store::BacktestStore;
-use qsuite_factor_store::{CreateMiningRunInput, FactorStore};
+use qsuite_factor_service::{CreateMiningRunInput, FactorService};
 use qsuite_factor_types::mining::MineConfig;
 use qsuite_jobs::{
     CostPolicy, JOBS_MIGRATIONS, Job, JobManager, JobSortField, JobSortOrder, JobStatus,
@@ -97,12 +97,12 @@ fn fixture(run: fn(&mut Wave<'_>) -> i32) -> (TempDir, JobsConfig) {
 }
 
 fn seed_range(
-    store: &FactorStore,
+    store: &FactorService,
     name: &str,
     start_date: &str,
     end_date: &str,
-) -> qsuite_factor_store::MiningArenaRecord {
-    use qsuite_factor_store::*;
+) -> qsuite_factor_service::MiningArenaRecord {
+    use qsuite_factor_service::*;
     store
         .create_mining_arena(CreateMiningArenaInput {
             market: "cn_a",
@@ -122,7 +122,7 @@ fn seed_range(
 }
 
 fn ensure_default_range(manager: &JobManager) -> i64 {
-    let store = manager.factor_store();
+    let store = manager.factor_service();
     if let Ok(detail) = store.get_mining_arena("1") {
         return detail.arena.id;
     }
@@ -541,7 +541,7 @@ fn deployed_jobs_v12_keeps_its_checksum_and_upgrades_background_statuses() {
     sqlite::migrate(
         &mut db,
         "factor",
-        &qsuite_factor_store::FACTOR_MIGRATIONS[..9],
+        &qsuite_factor_service::FACTOR_MIGRATIONS[..9],
     )
     .unwrap();
     sqlite::migrate(&mut db, "jobs", &JOBS_MIGRATIONS[..12]).unwrap();
@@ -596,7 +596,7 @@ fn manager_upgrades_populated_factor_v8_before_binding_v10_jobs() {
     sqlite::migrate(
         &mut db,
         "factor",
-        &qsuite_factor_store::FACTOR_MIGRATIONS[..8],
+        &qsuite_factor_service::FACTOR_MIGRATIONS[..8],
     )
     .unwrap();
     sqlite::migrate(&mut db, "jobs", &JOBS_MIGRATIONS[..10]).unwrap();
@@ -617,7 +617,7 @@ fn manager_upgrades_populated_factor_v8_before_binding_v10_jobs() {
             |r| r.get::<_, i32>(0)
         )
         .unwrap(),
-        qsuite_factor_store::CURRENT_DB_VERSION
+        qsuite_factor_service::CURRENT_DB_VERSION
     );
     assert!(db.prepare("SELECT 1 FROM studies s JOIN study_factors sf ON s.id=sf.study_id JOIN factors f ON f.id=sf.factor_id
        WHERE s.id=1 AND s.name='legacy_baseline' AND sf.status='accepted' AND f.id=17 AND f.canonical_hash='canonical'").unwrap().exists([]).unwrap());
@@ -652,7 +652,7 @@ fn jobs_share_the_database_with_factor_and_backtest_stores() {
         let db_path = config.layout.db_path();
         let manager = jobs_first.then(|| JobManager::new(config.clone()).unwrap());
         let backtests = backtest_first.then(|| BacktestStore::open_cli(&db_path).unwrap());
-        let factors = FactorStore::open_pool_default(db_path.clone()).unwrap();
+        let factors = FactorService::open_pool_default(db_path.clone()).unwrap();
         seed_study(&factors, "default");
         let range = seed_range(&factors, "default_range", "2024-01-05", "2024-12-31");
         let run = factors
@@ -729,88 +729,88 @@ fn jobs_share_the_database_with_factor_and_backtest_stores() {
                 (
                     "factor",
                     14,
-                    qsuite_factor_store::FACTOR_MIGRATIONS[13].name
+                    qsuite_factor_service::FACTOR_MIGRATIONS[13].name
                 ),
                 (
                     "factor",
                     15,
-                    qsuite_factor_store::FACTOR_MIGRATIONS[14].name
+                    qsuite_factor_service::FACTOR_MIGRATIONS[14].name
                 ),
                 (
                     "factor",
                     16,
-                    qsuite_factor_store::FACTOR_MIGRATIONS[15].name
+                    qsuite_factor_service::FACTOR_MIGRATIONS[15].name
                 ),
                 (
                     "factor",
                     17,
-                    qsuite_factor_store::FACTOR_MIGRATIONS[16].name
+                    qsuite_factor_service::FACTOR_MIGRATIONS[16].name
                 ),
                 ("factor", 18, "converge_factor_tasks"),
                 (
                     "factor",
                     19,
-                    qsuite_factor_store::FACTOR_MIGRATIONS[18].name
+                    qsuite_factor_service::FACTOR_MIGRATIONS[18].name
                 ),
                 (
                     "factor",
                     20,
-                    qsuite_factor_store::FACTOR_MIGRATIONS[19].name
+                    qsuite_factor_service::FACTOR_MIGRATIONS[19].name
                 ),
                 (
                     "factor",
                     21,
-                    qsuite_factor_store::FACTOR_MIGRATIONS[20].name
+                    qsuite_factor_service::FACTOR_MIGRATIONS[20].name
                 ),
                 (
                     "factor",
                     22,
-                    qsuite_factor_store::FACTOR_MIGRATIONS[21].name
+                    qsuite_factor_service::FACTOR_MIGRATIONS[21].name
                 ),
                 (
                     "factor",
                     23,
-                    qsuite_factor_store::FACTOR_MIGRATIONS[22].name
+                    qsuite_factor_service::FACTOR_MIGRATIONS[22].name
                 ),
                 (
                     "factor",
                     24,
-                    qsuite_factor_store::FACTOR_MIGRATIONS[23].name
+                    qsuite_factor_service::FACTOR_MIGRATIONS[23].name
                 ),
                 (
                     "factor",
                     25,
-                    qsuite_factor_store::FACTOR_MIGRATIONS[24].name
+                    qsuite_factor_service::FACTOR_MIGRATIONS[24].name
                 ),
                 (
                     "factor",
                     26,
-                    qsuite_factor_store::FACTOR_MIGRATIONS[25].name
+                    qsuite_factor_service::FACTOR_MIGRATIONS[25].name
                 ),
                 (
                     "factor",
                     27,
-                    qsuite_factor_store::FACTOR_MIGRATIONS[26].name
+                    qsuite_factor_service::FACTOR_MIGRATIONS[26].name
                 ),
                 (
                     "factor",
                     28,
-                    qsuite_factor_store::FACTOR_MIGRATIONS[27].name
+                    qsuite_factor_service::FACTOR_MIGRATIONS[27].name
                 ),
                 (
                     "factor",
                     29,
-                    qsuite_factor_store::FACTOR_MIGRATIONS[28].name
+                    qsuite_factor_service::FACTOR_MIGRATIONS[28].name
                 ),
                 (
                     "factor",
                     30,
-                    qsuite_factor_store::FACTOR_MIGRATIONS[29].name
+                    qsuite_factor_service::FACTOR_MIGRATIONS[29].name
                 ),
                 (
                     "factor",
                     31,
-                    qsuite_factor_store::FACTOR_MIGRATIONS[30].name
+                    qsuite_factor_service::FACTOR_MIGRATIONS[30].name
                 ),
                 ("jobs", 1, "init_jobs"),
                 ("jobs", 2, "storage_alerts"),
@@ -2091,9 +2091,9 @@ mod worker;
 const COMBINE_TIMEOUT: Duration = Duration::from_secs(30);
 
 async fn wait_combine(
-    store: &FactorStore,
+    store: &FactorService,
     id: i64,
-    condition: impl Fn(&qsuite_factor_store::StudyCombineRunRecord) -> bool,
+    condition: impl Fn(&qsuite_factor_service::StudyCombineRunRecord) -> bool,
 ) {
     timeout(COMBINE_TIMEOUT, async {
         loop {
@@ -2112,8 +2112,8 @@ async fn wait_combine(
     });
 }
 
-fn combine_study(store: &FactorStore) -> qsuite_factor_store::StudyRecord {
-    use qsuite_factor_store::*;
+fn combine_study(store: &FactorService) -> qsuite_factor_service::StudyRecord {
+    use qsuite_factor_service::*;
     let study = store
         .create_study(CreateStudyInput {
             market: "cn_a",
@@ -2127,7 +2127,7 @@ fn combine_study(store: &FactorStore) -> qsuite_factor_store::StudyRecord {
             neutralize: "none",
             exec_price: "open",
             ignore_discovery_watermark: false,
-            holdout_policy: qsuite_factor_store::HoldoutCombinePolicy::default(),
+            holdout_policy: qsuite_factor_service::HoldoutCombinePolicy::default(),
             set_default: true,
             segments: &[StudySegmentInput {
                 name: "training".into(),
@@ -2153,24 +2153,30 @@ fn combine_study(store: &FactorStore) -> qsuite_factor_store::StudyRecord {
         )
         .unwrap();
         let outcome = store
-            .create_factor(qsuite_factor_store::CreateFactorCmd {
+            .create_factor(qsuite_factor_service::CreateFactorCmd {
                 market: qsuite_core::MarketDomain::CnA,
                 name: None,
                 description: None,
-                definition: qsuite_factor_store::FactorDefinition::Expr {
+                definition: qsuite_factor_service::FactorDefinition::Expr {
                     checked: &checked,
                     parents: &[],
                 },
-                origin: qsuite_factor_store::FactorCreateOrigin::Manual { watermark: None },
-                on_duplicate: qsuite_factor_store::DuplicatePolicy::RejectExisting,
+                origin: qsuite_factor_service::FactorCreateOrigin::Manual { watermark: None },
+                on_duplicate: qsuite_factor_service::DuplicatePolicy::RejectExisting,
             })
             .unwrap();
         let id = match outcome {
-            qsuite_factor_store::CreateFactorOutcome::Created { factor }
-            | qsuite_factor_store::CreateFactorOutcome::ReusedExisting { factor, .. } => factor.id,
+            qsuite_factor_service::CreateFactorOutcome::Created { factor }
+            | qsuite_factor_service::CreateFactorOutcome::ReusedExisting { factor, .. } => {
+                factor.id
+            }
         };
         store
-            .attach_factor_to_study(study.id, id, qsuite_factor_store::StudyFactorOrigin::Manual)
+            .attach_factor_to_study(
+                study.id,
+                id,
+                qsuite_factor_service::StudyFactorOrigin::Manual,
+            )
             .unwrap();
     }
     Connection::open(store.path())
@@ -2185,9 +2191,9 @@ fn combine_study(store: &FactorStore) -> qsuite_factor_store::StudyRecord {
 
 #[tokio::test]
 async fn combine_spill_failure_before_first_fold_reaches_only_the_owning_study() {
-    use qsuite_factor_store::StudyCombineRunStatus;
+    use qsuite_factor_service::StudyCombineRunStatus;
     let (_dir, cfg) = remote_fixture();
-    let store = FactorStore::open_pool_default(cfg.layout.db_path()).unwrap();
+    let store = FactorService::open_pool_default(cfg.layout.db_path()).unwrap();
     combine_study(&store);
     let run = store
         .create_study_combine_run(Some("fifo"), &Default::default())
@@ -2270,11 +2276,11 @@ async fn combine_spill_failure_before_first_fold_reaches_only_the_owning_study()
 
 #[tokio::test]
 async fn combine_scheduler_runs_recovery_cancellation_evaluation_and_backoff() {
-    use qsuite_factor_store::*;
+    use qsuite_factor_service::*;
     let (_dir, mut cfg) = fixture(|_| panic!("unexpected wave"));
     cfg.qworker_bin = worker::binary();
     market::fixture(&cfg.layout.market_dir(), 40);
-    let store = FactorStore::open_pool_default(cfg.layout.db_path()).unwrap();
+    let store = FactorService::open_pool_default(cfg.layout.db_path()).unwrap();
     let study = combine_study(&store);
     for id in 1..=3 {
         let mut input = CreateStudyCombineRunInput::default();
@@ -2419,8 +2425,8 @@ async fn combine_scheduler_runs_recovery_cancellation_evaluation_and_backoff() {
     );
 }
 
-fn seed_study(store: &FactorStore, name: &str) -> qsuite_factor_store::StudyRecord {
-    use qsuite_factor_store::*;
+fn seed_study(store: &FactorService, name: &str) -> qsuite_factor_service::StudyRecord {
+    use qsuite_factor_service::*;
     store
         .create_study(CreateStudyInput {
             market: "cn_a",
@@ -2434,7 +2440,7 @@ fn seed_study(store: &FactorStore, name: &str) -> qsuite_factor_store::StudyReco
             neutralize: "none",
             exec_price: "open",
             ignore_discovery_watermark: false,
-            holdout_policy: qsuite_factor_store::HoldoutCombinePolicy::default(),
+            holdout_policy: qsuite_factor_service::HoldoutCombinePolicy::default(),
             set_default: false,
             segments: &[StudySegmentInput {
                 name: "Mining".into(),
@@ -2453,7 +2459,7 @@ fn seed_study(store: &FactorStore, name: &str) -> qsuite_factor_store::StudyReco
 fn study_jobs_snapshot_filter_and_cancel() {
     let (_dir, cfg) = fixture(|_| 1);
     let manager = JobManager::new(cfg).unwrap();
-    let store = FactorStore::open_pool_default(manager.layout().db_path()).unwrap();
+    let store = FactorService::open_pool_default(manager.layout().db_path()).unwrap();
     let a = seed_range(&store, "range_a", "2024-01-05", "2024-06-30");
     let b = seed_range(&store, "range_b", "2024-01-05", "2024-12-31");
     let default_job = submit(&manager, 3600, None);
@@ -2497,8 +2503,8 @@ fn study_jobs_snapshot_filter_and_cancel() {
     manager
         .update_mining_arena(
             "range_b",
-            qsuite_factor_store::UpdateMiningArenaInput {
-                status: Some(qsuite_factor_store::MiningArenaStatus::Archived),
+            qsuite_factor_service::UpdateMiningArenaInput {
+                status: Some(qsuite_factor_service::MiningArenaStatus::Archived),
                 ..Default::default()
             },
         )
@@ -2513,8 +2519,8 @@ fn study_jobs_snapshot_filter_and_cancel() {
     store
         .update_study(
             "a",
-            qsuite_factor_store::UpdateStudyInput {
-                status: Some(qsuite_factor_store::StudyStatus::Voided),
+            qsuite_factor_service::UpdateStudyInput {
+                status: Some(qsuite_factor_service::StudyStatus::Voided),
                 ..Default::default()
             },
         )
@@ -2522,7 +2528,7 @@ fn study_jobs_snapshot_filter_and_cancel() {
     assert!(store.resolve_study(None).is_err());
 }
 
-use qsuite_factor_store::{StudySeedRunRecord, StudySeedRunStatus};
+use qsuite_factor_service::{StudySeedRunRecord, StudySeedRunStatus};
 use qsuite_worker_proto::{
     ws::{WebSocket, WsMessage},
     *,
@@ -2542,9 +2548,9 @@ fn remote_fixture() -> (TempDir, JobsConfig) {
     (dir, cfg)
 }
 
-fn seed_fixture() -> (TempDir, JobManager, FactorStore, i64) {
+fn seed_fixture() -> (TempDir, JobManager, FactorService, i64) {
     let (dir, cfg) = remote_fixture();
-    let store = FactorStore::open_pool_default(cfg.layout.db_path()).unwrap();
+    let store = FactorService::open_pool_default(cfg.layout.db_path()).unwrap();
     seed_study(&store, "seed");
     let run = store
         .create_study_seed_run(Some("seed"), &Default::default())
@@ -2658,7 +2664,7 @@ async fn seed_reply(ws: &mut WebSocket<TcpStream>, req_id: u64, success: bool) {
 }
 
 async fn wait_seed(
-    store: &FactorStore,
+    store: &FactorService,
     id: i64,
     condition: impl Fn(&StudySeedRunRecord) -> bool,
 ) -> StudySeedRunRecord {
@@ -2992,7 +2998,7 @@ async fn seed_zero_capacity_shutdown_preserves_running_attempt() {
     let (_dir, manager, store, id) = seed_fixture();
     let (stop, task) = scheduler(&manager);
     wait_seed(&store, id, |r| {
-        r.resume_count == 1 && r.phase == qsuite_factor_store::StudySeedRunPhase::Selecting
+        r.resume_count == 1 && r.phase == qsuite_factor_service::StudySeedRunPhase::Selecting
     })
     .await;
     stop_scheduler(stop, task).await;
@@ -3076,10 +3082,10 @@ fn study_detail_snapshot_and_conversations_cte_wave_counts() {
     let (_dir, config) = fixture(|_| 1);
     let manager = JobManager::new(config).unwrap();
     let store = manager.store();
-    let factors = qsuite_factor_store::FactorStore::from_pool(manager.db_pool().clone());
+    let factors = qsuite_factor_service::FactorService::from_pool(manager.db_pool().clone());
     let range = seed_range(&factors, "cte_range", "2024-01-02", "2024-06-28");
     let study = factors
-        .create_study(qsuite_factor_store::CreateStudyInput {
+        .create_study(qsuite_factor_service::CreateStudyInput {
             market: "cn_a",
             bar_interval: "1d",
             fee_bps: 0.0,
@@ -3091,29 +3097,29 @@ fn study_detail_snapshot_and_conversations_cte_wave_counts() {
             neutralize: "sector",
             exec_price: "open",
             segments: &[
-                qsuite_factor_store::StudySegmentInput {
+                qsuite_factor_service::StudySegmentInput {
                     name: "train".into(),
                     start_date: "2024-01-02".into(),
                     end_date: Some("2024-06-28".into()),
                 },
-                qsuite_factor_store::StudySegmentInput {
+                qsuite_factor_service::StudySegmentInput {
                     name: "holdout".into(),
                     start_date: "2024-07-01".into(),
                     end_date: Some("2024-12-31".into()),
                 },
             ],
             phases: &[
-                qsuite_factor_store::StudyPhaseBinding {
-                    phase_kind: qsuite_factor_store::PhaseKind::FactorScreening,
+                qsuite_factor_service::StudyPhaseBinding {
+                    phase_kind: qsuite_factor_service::PhaseKind::FactorScreening,
                     segment_seq: 1,
                 },
-                qsuite_factor_store::StudyPhaseBinding {
-                    phase_kind: qsuite_factor_store::PhaseKind::HoldoutAudit,
+                qsuite_factor_service::StudyPhaseBinding {
+                    phase_kind: qsuite_factor_service::PhaseKind::HoldoutAudit,
                     segment_seq: 2,
                 },
             ],
             ignore_discovery_watermark: false,
-            holdout_policy: qsuite_factor_store::HoldoutCombinePolicy::default(),
+            holdout_policy: qsuite_factor_service::HoldoutCombinePolicy::default(),
             set_default: false,
         })
         .unwrap();
@@ -3489,9 +3495,9 @@ fn jobs_v18_upgrades_job_configs_and_saves_redacted_defaults_backup() {
 fn seed_auto_curate_single_slot_shares_curation_and_isolates_cancel() {
     let (_dir, cfg) = fixture(|_| 1);
     let manager = JobManager::new(cfg).unwrap();
-    let factors = manager.factor_store();
+    let factors = manager.factor_service();
     let study = factors
-        .create_study(qsuite_factor_store::CreateStudyInput {
+        .create_study(qsuite_factor_service::CreateStudyInput {
             market: "cn_a",
             bar_interval: "1d",
             fee_bps: 0.0,
@@ -3503,15 +3509,15 @@ fn seed_auto_curate_single_slot_shares_curation_and_isolates_cancel() {
             neutralize: "none",
             exec_price: "open",
             ignore_discovery_watermark: false,
-            holdout_policy: qsuite_factor_store::HoldoutCombinePolicy::default(),
+            holdout_policy: qsuite_factor_service::HoldoutCombinePolicy::default(),
             set_default: false,
-            segments: &[qsuite_factor_store::StudySegmentInput {
+            segments: &[qsuite_factor_service::StudySegmentInput {
                 name: "train".into(),
                 start_date: "2024-01-03".into(),
                 end_date: None,
             }],
-            phases: &[qsuite_factor_store::StudyPhaseBinding {
-                phase_kind: qsuite_factor_store::PhaseKind::FactorScreening,
+            phases: &[qsuite_factor_service::StudyPhaseBinding {
+                phase_kind: qsuite_factor_service::PhaseKind::FactorScreening,
                 segment_seq: 1,
             }],
         })
@@ -3521,33 +3527,33 @@ fn seed_auto_curate_single_slot_shares_curation_and_isolates_cancel() {
         qsuite_factor::compile_expr(qsuite_core::MarketDomain::CnA, "[steps]\noutput = 'close'")
             .unwrap();
     let pending_outcome = factors
-        .create_factor(qsuite_factor_store::CreateFactorCmd {
+        .create_factor(qsuite_factor_service::CreateFactorCmd {
             market: qsuite_core::MarketDomain::CnA,
             name: Some("f_pending"),
             description: None,
-            definition: qsuite_factor_store::FactorDefinition::Expr {
+            definition: qsuite_factor_service::FactorDefinition::Expr {
                 checked: &pending_checked,
                 parents: &[],
             },
-            origin: qsuite_factor_store::FactorCreateOrigin::Manual { watermark: None },
-            on_duplicate: qsuite_factor_store::DuplicatePolicy::RejectExisting,
+            origin: qsuite_factor_service::FactorCreateOrigin::Manual { watermark: None },
+            on_duplicate: qsuite_factor_service::DuplicatePolicy::RejectExisting,
         })
         .unwrap();
     let pending_id = match pending_outcome {
-        qsuite_factor_store::CreateFactorOutcome::Created { factor }
-        | qsuite_factor_store::CreateFactorOutcome::ReusedExisting { factor, .. } => factor.id,
+        qsuite_factor_service::CreateFactorOutcome::Created { factor }
+        | qsuite_factor_service::CreateFactorOutcome::ReusedExisting { factor, .. } => factor.id,
     };
     factors
         .attach_factor_to_study(
             study.id,
             pending_id,
-            qsuite_factor_store::StudyFactorOrigin::Manual,
+            qsuite_factor_service::StudyFactorOrigin::Manual,
         )
         .unwrap();
     let seed = factors
         .create_study_seed_run(
             Some(&study.name),
-            &qsuite_factor_store::StudySeedOptions { auto_curate: true },
+            &qsuite_factor_service::StudySeedOptions { auto_curate: true },
         )
         .unwrap();
     // On single slot, claim_next_task must claim prerequisite curation, NOT the waiting seed.
@@ -3874,7 +3880,7 @@ fn detail_route_dispatches_factor_corr_and_score_export() {
     let (_dir, config) = fixture(|_| 1);
     let manager = JobManager::new(config).unwrap();
     manager
-        .factor_store()
+        .factor_service()
         .write_tx(|tx| {
             tx.execute_batch(
                 "INSERT INTO studies(id,name,market,bar_interval,description,universe,benchmark,min_list_days,neutralize,exec_price,current_segment_seq,status,is_default,created_at,updated_at)
@@ -3886,7 +3892,7 @@ fn detail_route_dispatches_factor_corr_and_score_export() {
                  VALUES(101,1,1,'expr','{\"kind\":\"factor_corr\"}','2026-01-01','2026-01-01'),
                        (102,1,1,'expr','{\"kind\":\"score_export\"}','2026-01-01','2026-01-01');",
             )?;
-            Ok::<_, qsuite_factor_store::FactorStoreError>(())
+            Ok::<_, qsuite_factor_service::FactorServiceError>(())
         })
         .unwrap();
     assert_eq!(
@@ -4188,7 +4194,7 @@ fn fresh_factor_v31_then_jobs_v20_init_succeeds() {
     let (_dir, config) = fixture(|_| 1);
     let db_path = config.layout.db_path();
     std::fs::create_dir_all(db_path.parent().unwrap()).unwrap();
-    let fs = qsuite_factor_store::FactorStore::open_pool_default(&db_path).unwrap();
+    let fs = qsuite_factor_service::FactorService::open_pool_default(&db_path).unwrap();
     drop(fs);
     let manager = JobManager::new(config).unwrap();
     let conn = manager.db_pool().read();
@@ -4213,8 +4219,8 @@ fn list_mining_arena_model_stats_aggregates_llm_and_gp() {
     let (_dir, config) = fixture(|_| 1);
     let manager = JobManager::new(config).unwrap();
     let arena = manager
-        .factor_store()
-        .create_mining_arena(qsuite_factor_store::CreateMiningArenaInput {
+        .factor_service()
+        .create_mining_arena(qsuite_factor_service::CreateMiningArenaInput {
             market: "cn_a",
             bar_interval: "1d",
             fee_bps: 0.0,
@@ -4247,7 +4253,7 @@ fn list_mining_arena_model_stats_aggregates_llm_and_gp() {
         })
         .unwrap();
     manager
-        .factor_store()
+        .factor_service()
         .write_tx(|tx| {
             tx.execute(
                 "INSERT INTO tasks(task_id,kind,title,priority,status,created_at,enqueued_at,updated_at)
@@ -4259,7 +4265,7 @@ fn list_mining_arena_model_stats_aggregates_llm_and_gp() {
                  VALUES(999,?1,'gp-stats','ch','{}','random',1,1,1,10,50,2,'2026-01-01','2026-01-01')",
                 [arena.id],
             )?;
-            Ok::<_, qsuite_factor_store::FactorStoreError>(())
+            Ok::<_, qsuite_factor_service::FactorServiceError>(())
         })
         .unwrap();
     let stats = manager

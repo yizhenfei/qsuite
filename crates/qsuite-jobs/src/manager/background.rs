@@ -3,7 +3,7 @@ use crate::cluster::WorkloadId;
 use crate::{
     BackgroundTask, BackgroundTaskStatus, Checkpoint, CurationParams, CurationSummary, WaveBase,
 };
-use qsuite_factor_store::{CurateOptions, CurationProgress, CurationRunMode, CurationRunStatus};
+use qsuite_factor_service::{CurateOptions, CurationProgress, CurationRunMode, CurationRunStatus};
 use qsuite_research::FactorResearchExt;
 use std::{
     sync::{
@@ -85,7 +85,7 @@ impl Wave {
             drain,
             None,
             |backend| {
-                Ok(manager.factor_store().curate_factors_with_backend(
+                Ok(manager.factor_service().curate_factors_with_backend(
                     backend,
                     &opts,
                     Some(&mut |progress| {
@@ -124,7 +124,7 @@ impl JobManager {
         task: &mut BackgroundTask,
         base: WaveBase,
     ) -> Result<CurationRunStatus> {
-        let run = self.factor_store().get_curation_run(base.run_id)?;
+        let run = self.factor_service().get_curation_run(base.run_id)?;
         let mut summary = base.summary;
         summary.kept_count += run.kept_count;
         summary.dup_count += run.dup_count;
@@ -168,7 +168,7 @@ impl JobManager {
         }
         task.progress_total = task.progress_done
             + self
-                .factor_store()
+                .factor_service()
                 .curation_stats_for_market(Some(params.market))?
                 .pending_factors;
         task.stage = "准备治理环境".into();
@@ -270,7 +270,7 @@ impl JobManager {
                             .clone(),
                     };
                     self.db_pool().write_tx_finalizing(|tx| {
-                        qsuite_factor_store::FactorStore::fail_curation_run_in(
+                        qsuite_factor_service::FactorService::fail_curation_run_in(
                             tx, run_id, &message,
                         )?;
                         Ok::<_, JobsError>(())

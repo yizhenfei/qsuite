@@ -1,4 +1,4 @@
-use crate::FactorStoreError;
+use crate::FactorServiceError;
 use qsuite_factor_types::combine::{
     CombineConfig, CombineReport, FeatureImportanceRow, FoldSummary,
 };
@@ -16,9 +16,9 @@ macro_rules! controlled_enum {
             }
         }
         impl FromStr for $name {
-            type Err = FactorStoreError;
+            type Err = FactorServiceError;
             fn from_str(raw: &str) -> std::result::Result<Self, Self::Err> {
-                match raw { $($label => Ok(Self::$variant),)+ _ => Err(FactorStoreError::InvalidInput(format!("invalid {}: {raw}", stringify!($name)))) }
+                match raw { $($label => Ok(Self::$variant),)+ _ => Err(FactorServiceError::InvalidInput(format!("invalid {}: {raw}", stringify!($name)))) }
             }
         }
     };
@@ -395,10 +395,10 @@ impl fmt::Display for FactorSortField {
 }
 
 impl FromStr for FactorSortField {
-    type Err = FactorStoreError;
+    type Err = FactorServiceError;
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         serde_json::from_value(s.into())
-            .map_err(|_| FactorStoreError::InvalidInput(format!("invalid factor sort: {s}")))
+            .map_err(|_| FactorServiceError::InvalidInput(format!("invalid factor sort: {s}")))
     }
 }
 
@@ -493,7 +493,7 @@ fn research_filter_accepts_json_decimal_tokens_in_nested_specs() {
 }
 
 impl ResearchFilter {
-    pub(crate) fn validate(&self) -> Result<(), FactorStoreError> {
+    pub(crate) fn validate(&self) -> Result<(), FactorServiceError> {
         let abs = self.max_abs_corr_size.unwrap_or(1.);
         let min = self.min_corr_size.unwrap_or(-1.);
         let max = self.max_corr_size.unwrap_or(1.);
@@ -513,7 +513,7 @@ impl ResearchFilter {
             || min > abs
             || (max < 0. && max.abs() > abs)
         {
-            return Err(FactorStoreError::InvalidInput(
+            return Err(FactorServiceError::InvalidInput(
                 "invalid research filter bounds".into(),
             ));
         }
@@ -523,14 +523,14 @@ impl ResearchFilter {
 
 controlled_enum!(FactorSortOrder, "lowercase", Asc => "asc", Desc => "desc");
 
-pub fn validate_factor_name(name: &str) -> Result<(), FactorStoreError> {
+pub fn validate_factor_name(name: &str) -> Result<(), FactorServiceError> {
     let mut bytes = name.bytes();
     if bytes.next().is_some_and(|b| b.is_ascii_lowercase())
         && bytes.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
     {
         Ok(())
     } else {
-        Err(FactorStoreError::InvalidInput(format!(
+        Err(FactorServiceError::InvalidInput(format!(
             "invalid factor name {name:?}"
         )))
     }
@@ -542,7 +542,7 @@ pub enum TargetRef {
     Name(String),
 }
 impl TargetRef {
-    pub fn parse(raw: &str) -> Result<Self, FactorStoreError> {
+    pub fn parse(raw: &str) -> Result<Self, FactorServiceError> {
         let raw = raw.trim();
         if !raw.is_empty() && raw.bytes().all(|b| b.is_ascii_digit()) {
             return raw
@@ -550,7 +550,9 @@ impl TargetRef {
                 .ok()
                 .filter(|&id| id > 0)
                 .map(Self::Id)
-                .ok_or_else(|| FactorStoreError::InvalidInput(format!("invalid factor id {raw}")));
+                .ok_or_else(|| {
+                    FactorServiceError::InvalidInput(format!("invalid factor id {raw}"))
+                });
         }
         validate_factor_name(raw)?;
         Ok(Self::Name(raw.to_owned()))
@@ -1353,13 +1355,13 @@ impl fmt::Display for FactorSetCombineOp {
     }
 }
 impl FromStr for FactorSetCombineOp {
-    type Err = FactorStoreError;
+    type Err = FactorServiceError;
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s {
             "union" => Ok(Self::Union),
             "intersect" => Ok(Self::Intersect),
             "subtract" | "diff" => Ok(Self::Subtract),
-            _ => Err(FactorStoreError::InvalidInput(format!(
+            _ => Err(FactorServiceError::InvalidInput(format!(
                 "invalid factor set combine_op: {s}"
             ))),
         }
@@ -1870,7 +1872,7 @@ macro_rules! mining_record {
         impl $name {
             pub(crate) fn read(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
                 let index = row.as_ref().column_index(stringify!($label))?;
-                let label = row.get::<_, String>(index)?.parse().map_err(|error: FactorStoreError|
+                let label = row.get::<_, String>(index)?.parse().map_err(|error: FactorServiceError|
                     rusqlite::Error::FromSqlConversionFailure(index, rusqlite::types::Type::Text, Box::new(error)))?;
                 Ok(Self { $label: label, $($field: row.get(mining_record!(@column $field $(=> $column)?))?),+ })
             }

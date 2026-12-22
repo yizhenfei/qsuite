@@ -134,7 +134,7 @@ pub(super) async fn check(
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            let range = manager.factor_store().get_mining_arena(target)?.arena;
+            let range = manager.factor_service().get_mining_arena(target)?.arena;
             range.market.parse::<MarketDomain>().map_err(|_| {
                 ApiError(
                     StatusCode::BAD_REQUEST,
@@ -148,7 +148,7 @@ pub(super) async fn check(
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            let study = manager.factor_store().resolve_study(Some(target))?;
+            let study = manager.factor_service().resolve_study(Some(target))?;
             study.market.parse::<MarketDomain>().map_err(|_| {
                 ApiError(
                     StatusCode::BAD_REQUEST,
@@ -221,9 +221,9 @@ where
 pub(super) async fn create(
     State(manager): State<JobManager>,
     ApiJson(body): ApiJson<Create>,
-) -> Result<(StatusCode, Json<qsuite_factor_store::FactorRecord>), ApiError> {
+) -> Result<(StatusCode, Json<qsuite_factor_service::FactorRecord>), ApiError> {
     let factor = blocking(move || -> Result<_, ApiError> {
-        let store = manager.factor_store();
+        let store = manager.factor_service();
         let market = match body
             .market
             .as_deref()
@@ -240,27 +240,29 @@ pub(super) async fn create(
             None => MarketDomain::CnA,
         };
         let checked = qsuite_factor::compile_expr(market, &body.toml)
-            .map_err(qsuite_factor_store::FactorStoreError::Factor)?;
+            .map_err(qsuite_factor_service::FactorServiceError::Factor)?;
         let mut parent_ids = Vec::with_capacity(body.parents.len());
         for parent in &body.parents {
             parent_ids.push(store.resolve_factor_id(market, parent)?);
         }
-        let outcome = store.create_factor(qsuite_factor_store::CreateFactorCmd {
+        let outcome = store.create_factor(qsuite_factor_service::CreateFactorCmd {
             market,
             name: body.name.as_deref(),
             description: body.description.as_deref(),
-            definition: qsuite_factor_store::FactorDefinition::Expr {
+            definition: qsuite_factor_service::FactorDefinition::Expr {
                 checked: &checked,
                 parents: &parent_ids,
             },
-            origin: qsuite_factor_store::FactorCreateOrigin::Manual {
+            origin: qsuite_factor_service::FactorCreateOrigin::Manual {
                 watermark: body.watermark,
             },
-            on_duplicate: qsuite_factor_store::DuplicatePolicy::RejectExisting,
+            on_duplicate: qsuite_factor_service::DuplicatePolicy::RejectExisting,
         })?;
         match outcome {
-            qsuite_factor_store::CreateFactorOutcome::Created { factor }
-            | qsuite_factor_store::CreateFactorOutcome::ReusedExisting { factor, .. } => Ok(factor),
+            qsuite_factor_service::CreateFactorOutcome::Created { factor }
+            | qsuite_factor_service::CreateFactorOutcome::ReusedExisting { factor, .. } => {
+                Ok(factor)
+            }
         }
     })
     .await?;
@@ -277,9 +279,9 @@ pub(super) async fn attach_to_study(
     State(manager): State<JobManager>,
     ApiPath(target): ApiPath<String>,
     ApiJson(body): ApiJson<AttachFactor>,
-) -> Result<(StatusCode, Json<qsuite_factor_store::FactorRecord>), ApiError> {
+) -> Result<(StatusCode, Json<qsuite_factor_service::FactorRecord>), ApiError> {
     let rec = blocking(move || -> Result<_, ApiError> {
-        let store = manager.factor_store();
+        let store = manager.factor_service();
         let study = store.resolve_study(Some(&target))?;
         let market = study.market.parse::<MarketDomain>().map_err(|_| {
             ApiError(
@@ -292,7 +294,7 @@ pub(super) async fn attach_to_study(
         let rec = store.attach_factor_to_study(
             study.id,
             factor_id,
-            qsuite_factor_store::StudyFactorOrigin::Manual,
+            qsuite_factor_service::StudyFactorOrigin::Manual,
         )?;
         Ok(rec)
     })

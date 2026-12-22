@@ -156,7 +156,7 @@ flowchart LR
 
 | 触发路径 / 变更特征 | 风险标签 | 自动执行的加码检查 |
 | --- | --- | --- |
-| `crates/qsuite-factor-store/`、`crates/qsuite-jobs/`、`crates/qsuite-backtest-store/`、`crates/qsuite-storage/` 中新增/修改 SQLite 迁移或 `CURRENT_DB_VERSION` | `schema-migration` | 强制执行“历史版本库快照 → 最新版”离线迁移回归测试 + `PRAGMA integrity_check` + `PRAGMA foreign_key_check`；PR 摘要自动列出新旧版本号，并显式标注是否含破坏性 DDL（`DROP TABLE` / `DROP COLUMN`） |
+| `crates/qsuite-factor-service/`、`crates/qsuite-jobs/`、`crates/qsuite-backtest-store/`、`crates/qsuite-storage/` 中新增/修改 SQLite 迁移或 `CURRENT_DB_VERSION` | `schema-migration` | 强制执行“历史版本库快照 → 最新版”离线迁移回归测试 + `PRAGMA integrity_check` + `PRAGMA foreign_key_check`；PR 摘要自动列出新旧版本号，并显式标注是否含破坏性 DDL（`DROP TABLE` / `DROP COLUMN`） |
 | `Dockerfile`、`.dockerignore`、`deploy/**` | `container-runtime` | 强制执行 Docker `worker-runtime` 与 `artifacts`（或 `master-runtime`）构建验证，并断言 `worker-runtime` 镜像内不含 `rustc`、`cargo`、`node`、`python3` 与 `/app/web/dist` |
 | `crates/qsuite-worker-proto/src/lib.rs`（`PROTOCOL_VERSION`）、`bins/qsuited/src/http/**`、`web/src/api/types.ts`、`bins/qsuite/**` | `protocol-contract` | 强制执行前后端契约校验与 `qsuite` CLI 契约测试；在 PR 摘要标注需关注 `qworker` `426` 热重连与研究机 CLI 升级 |
 | `crates/qsuite-factor/`、`crates/qsuite-eval/`、`crates/qsuite-backtest/`、`crates/qsuite-combine/` | `quant-semantics` | 强制执行确定性合成数据黄金基线回归，区分纯工程 `bit-exact` 重构与口径变更 |

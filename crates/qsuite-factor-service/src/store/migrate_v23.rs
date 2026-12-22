@@ -452,7 +452,7 @@ pub(crate) fn apply(tx: &Transaction<'_>) -> Result<()> {
             ])?;
         } else {
             let sid = study_id.ok_or_else(|| {
-                crate::FactorStoreError::Storage(format!(
+                crate::FactorServiceError::Storage(format!(
                     "combine GRU run #{run_id} is missing study_id"
                 ))
             })?;

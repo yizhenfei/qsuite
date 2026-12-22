@@ -14,7 +14,9 @@ use qsuite_eval::{
     PortfolioMetrics, QuantileBucketMetrics, QuantileSummary, YearlyMetrics,
 };
 use qsuite_factor::{AstComplexity, BuiltinField, ExprKind, FactorSpec, Op, check_factor};
-use qsuite_factor_store::{FactorRecord, FactorSource, FactorStatus, FactorStore, MiningOutcome};
+use qsuite_factor_service::{
+    FactorRecord, FactorService, FactorSource, FactorStatus, MiningOutcome,
+};
 use qsuite_store::DataStore;
 use serde_json::json;
 
@@ -312,7 +314,7 @@ fn factor_record(id: i64, status: FactorStatus) -> FactorRecord {
         description: Some(
             "000300.SH 2018-01-01 /Volumes/TI600 沪深300 涨跌停 limit_up is_st".into(),
         ),
-        kind: qsuite_factor_store::FactorKind::Expr,
+        kind: qsuite_factor_service::FactorKind::Expr,
         expr_toml: Some(FORMULA.into()),
         expr_hash: "private-expression-hash".into(),
         canonical_hash: None,
@@ -917,7 +919,7 @@ fn inline_keys_do_not_change_resume_hash_or_require_an_environment_variable() {
 struct MiningFixture {
     dir: PathBuf,
     data: DataStore,
-    store: FactorStore,
+    store: FactorService,
 }
 
 impl MiningFixture {
@@ -931,10 +933,10 @@ impl MiningFixture {
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
         let data = DataStore::new(dir.join("data"));
-        let store = FactorStore::open_pool_default(dir.join("factors.db")).unwrap();
+        let store = FactorService::open_pool_default(dir.join("factors.db")).unwrap();
         seed_study(&store, "default");
         store
-            .create_mining_arena(qsuite_factor_store::CreateMiningArenaInput {
+            .create_mining_arena(qsuite_factor_service::CreateMiningArenaInput {
                 market: "cn_a",
                 bar_interval: "1d",
                 fee_bps: 0.0,
@@ -1445,8 +1447,8 @@ fn opening_lists_use_one_json_line_per_preview() {
     );
 }
 
-fn seed_study(store: &FactorStore, name: &str) -> qsuite_factor_store::StudyRecord {
-    use qsuite_factor_store::*;
+fn seed_study(store: &FactorService, name: &str) -> qsuite_factor_service::StudyRecord {
+    use qsuite_factor_service::*;
     store
         .create_study(CreateStudyInput {
             market: "cn_a",
@@ -1556,7 +1558,7 @@ fn crypto_prompt_is_isolated_from_a_share_fields_and_cs_ops() {
 
 #[test]
 fn diversify_avoid_list_rotates_across_dataset_families() {
-    use qsuite_factor_store::RejectedAvoidEntry;
+    use qsuite_factor_service::RejectedAvoidEntry;
     let exprs = [
         "cs_rank(evt_forecast_pchg) + cs_rank(margin_buy)",
         "margin_balance",

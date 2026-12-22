@@ -80,7 +80,7 @@ pub struct CreateMiningMessageInput<'a> {
     pub llm_ms: Option<u64>,
 }
 
-impl FactorStore {
+impl FactorService {
     pub fn create_mining_run_in_arena(
         &self,
         mining_arena_id: i64,
@@ -99,7 +99,7 @@ impl FactorStore {
         })
     }
     pub fn get_mining_run(&self, run_id: i64) -> Result<MiningRunRecord> {
-        let missing = || FactorStoreError::NotFound(format!("mining run #{run_id}"));
+        let missing = || FactorServiceError::NotFound(format!("mining run #{run_id}"));
         let conn = self.open_ro_if_exists()?.ok_or_else(missing)?;
         conn.query_row(
             "SELECT * FROM mining_runs WHERE id=?1",
@@ -119,7 +119,7 @@ impl FactorStore {
                 params![input.status.to_string(), input.rounds_completed, input.total_generated,
                     input.total_accepted, input.prompt_tokens, input.completion_tokens, now(), input.run_id],
                 MiningRunRecord::read,
-            ).optional()?.ok_or(FactorStoreError::NotFound(target))
+            ).optional()?.ok_or(FactorServiceError::NotFound(target))
         })
     }
     pub fn record_mining_attempt(

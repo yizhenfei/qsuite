@@ -66,7 +66,7 @@ pub struct GruProgressEvent {
 }
 
 pub fn execute(
-    store: &FactorStore,
+    store: &FactorService,
     run_id: i64,
     backend: &mut dyn KernelBackend,
     blobs_dir: &Path,
@@ -76,7 +76,7 @@ pub fn execute(
 }
 
 pub fn execute_with_shutdown(
-    store: &FactorStore,
+    store: &FactorService,
     run_id: i64,
     backend: &mut dyn KernelBackend,
     blobs_dir: &Path,
@@ -87,7 +87,7 @@ pub fn execute_with_shutdown(
 }
 
 pub fn execute_with_progress(
-    store: &FactorStore,
+    store: &FactorService,
     run_id: i64,
     backend: &mut dyn KernelBackend,
     blobs_dir: &Path,
@@ -133,7 +133,7 @@ pub fn execute_with_progress(
     if shutdown.is_some_and(|flag| flag.load(Ordering::Acquire)) {
         return Ok(current);
     }
-    if stop.load(Ordering::Acquire) || matches!(error, FactorStoreError::Interrupted(_)) {
+    if stop.load(Ordering::Acquire) || matches!(error, FactorServiceError::Interrupted(_)) {
         return update(Status::Cancelled, None);
     }
     update(Status::Failed, Some(error.to_string()))?;
@@ -147,7 +147,7 @@ enum GruScope {
 }
 
 struct Run<'a> {
-    store: &'a FactorStore,
+    store: &'a FactorService,
     run_id: i64,
     scope: GruScope,
     blobs_dir: &'a Path,
@@ -297,7 +297,7 @@ impl OrderedRequestSource for GruTrialSource<'_> {
 }
 
 fn run_trials(
-    store: &FactorStore,
+    store: &FactorService,
     run: &GruMiningRunRecord,
     cfg: RunConfig,
     backend: &mut dyn KernelBackend,
@@ -309,7 +309,7 @@ fn run_trials(
         (Some(arena_id), None) => {
             let range = store.get_mining_arena(&arena_id.to_string())?.arena;
             if range.status != MiningArenaStatus::Active {
-                return Err(FactorStoreError::Conflict(format!(
+                return Err(FactorServiceError::Conflict(format!(
                     "mining range {:?} is archived and read-only",
                     range.name
                 )));
@@ -326,7 +326,7 @@ fn run_trials(
                     .segment_seq
                     .is_some_and(|seq| seq != study.current_segment_seq)
             {
-                return Err(FactorStoreError::StudyBoundaryViolation(
+                return Err(FactorServiceError::StudyBoundaryViolation(
                     "inactive GRU combine segment".into(),
                 ));
             }
@@ -481,7 +481,7 @@ fn run_trials(
     backend.report_supply_spec("gru_train", gru_demand_spec.clone(), units, supply_par);
 
     let mut next_commit = 0usize;
-    let mut callback_err: Option<FactorStoreError> = None;
+    let mut callback_err: Option<FactorServiceError> = None;
     let mut stopped_early = false;
     let stream_started = Instant::now();
 
@@ -510,7 +510,7 @@ fn run_trials(
                 Ok(_) => {
                     return Err(proto_error(ProtoError::Invalid("expected GruPrepared")));
                 }
-                Err(error @ FactorStoreError::Interrupted(_)) => return Err(error),
+                Err(error @ FactorServiceError::Interrupted(_)) => return Err(error),
                 Err(error) => {
                     handled_sharded = true;
                     while next_commit < target_idx {
@@ -801,7 +801,7 @@ fn run_trials(
                         compute(backend, fin_req, Some(stop))
                     };
                     match fin_res {
-                        Err(error @ FactorStoreError::Interrupted(_)) => return Err(error),
+                        Err(error @ FactorServiceError::Interrupted(_)) => return Err(error),
                         Err(error) => {
                             if let Some(epoch) = run_epoch {
                                 let _ = store.save_shard_checkpoint(run.id, epoch, None);
@@ -912,7 +912,7 @@ fn run_trials(
                 match step {
                     Ok(decision) => Ok(decision),
                     Err(err) => {
-                        let cancelled = matches!(err, FactorStoreError::Interrupted(_));
+                        let cancelled = matches!(err, FactorServiceError::Interrupted(_));
                         callback_err = Some(err);
                         if cancelled {
                             Err(ProtoError::Cancelled)
@@ -969,7 +969,7 @@ impl Run<'_> {
     fn running(&self) -> Result<()> {
         check_stop(Some(self.stop))?;
         if self.store.get_gru_mining_run(self.run_id)?.status != Status::Running {
-            return Err(FactorStoreError::Interrupted("GRU run ended".into()));
+            return Err(FactorServiceError::Interrupted("GRU run ended".into()));
         }
         Ok(())
     }
@@ -983,7 +983,7 @@ impl Run<'_> {
     ) -> Result<()> {
         check_stop(Some(self.stop))?;
         self.store.write_tx(|tx| {
-            FactorStore::record_gru_mining_attempt_in(
+            FactorService::record_gru_mining_attempt_in(
                 tx,
                 CreateGruMiningAttemptInput {
                     run_id: self.run_id,
@@ -996,7 +996,7 @@ impl Run<'_> {
                     elapsed_ms: started.elapsed().as_millis() as u64,
                 },
             )?;
-            FactorStore::complete_gru_run_if_done_in(
+            FactorService::complete_gru_run_if_done_in(
                 tx,
                 self.run_id,
                 None,
@@ -1086,10 +1086,10 @@ impl Run<'_> {
                 if self.cfg.mine.is_some() {
                     let unchanged = match self.scope {
                         GruScope::Arena(rid) => {
-                            FactorStore::accepted_factor_ids_match_in_arena(tx, rid, &history)?
+                            FactorService::accepted_factor_ids_match_in_arena(tx, rid, &history)?
                         }
                         GruScope::Study { study_id, .. } => {
-                            FactorStore::accepted_factor_ids_match_in(tx, study_id, &history)?
+                            FactorService::accepted_factor_ids_match_in(tx, study_id, &history)?
                         }
                     };
                     if !unchanged {
@@ -1117,7 +1117,7 @@ impl Run<'_> {
                             self.cfg.factor_set_id,
                         ),
                     };
-                let (factor, _) = FactorStore::create_gru_factor_with_prepared_fp_in(
+                let (factor, _) = FactorService::create_gru_factor_with_prepared_fp_in(
                     tx,
                     CreateGruFactorInput {
                         name: generated.as_deref().or(self.cfg.name.as_deref()),
@@ -1142,11 +1142,11 @@ impl Run<'_> {
                     },
                     None,
                 )?;
-                FactorStore::write_compressed_fingerprints_in(
+                FactorService::write_compressed_fingerprints_in(
                     tx,
                     &[(factor.id, &fingerprint, &prepared_fp_sha)],
                 )?;
-                FactorStore::record_gru_mining_attempt_in(
+                FactorService::record_gru_mining_attempt_in(
                     tx,
                     CreateGruMiningAttemptInput {
                         run_id: self.run_id,
@@ -1165,7 +1165,7 @@ impl Run<'_> {
                     .mine
                     .as_ref()
                     .map_or(1, |mine| mine.search.max_accepted);
-                FactorStore::complete_gru_run_if_done_in(
+                FactorService::complete_gru_run_if_done_in(
                     tx,
                     self.run_id,
                     Some(target),
@@ -1177,7 +1177,7 @@ impl Run<'_> {
             match result {
                 Ok(None) => continue,
                 Ok(Some(())) => return Ok(true),
-                Err(FactorStoreError::DuplicateExprHash { existing_id, .. }) => {
+                Err(FactorServiceError::DuplicateExprHash { existing_id, .. }) => {
                     self.record(
                         trial,
                         started,
@@ -1312,7 +1312,7 @@ impl Run<'_> {
                 })
                 .collect();
             struct GruShardProvider<'a> {
-                store: &'a FactorStore,
+                store: &'a FactorService,
                 fp_hash: &'a str,
                 dims: (usize, usize),
                 groups: &'a [Vec<i64>],

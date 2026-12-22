@@ -279,7 +279,7 @@ pub fn compute_combine_plan_hash(
     total_folds: usize,
     ranges: &[Range<usize>],
     snapshot_ref: Option<&str>,
-) -> Result<String, qsuite_factor_store::FactorStoreError> {
+) -> Result<String, qsuite_factor_service::FactorServiceError> {
     let payload = serde_json::json!({
         "segment_start": segment_start.to_string(),
         "segment_end": segment_end.map(|d| d.to_string()),

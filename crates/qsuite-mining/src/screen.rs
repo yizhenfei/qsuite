@@ -1,5 +1,5 @@
 use crate::ComputeBackend;
-use qsuite_factor_store::FactorStore;
+use qsuite_factor_service::FactorService;
 use qsuite_worker_proto::{
     BlobAttachmentBuilder, BlobRef, ComputeKind, ContextMeta, DEFAULT_SCREEN_SHARDS,
     FingerprintEncoding, LogicalScreenShard, MAX_MESSAGE_BYTES, ProtoError, ScreenRepChunk,
@@ -338,7 +338,7 @@ impl MiningScreenLibrary {
 }
 
 pub(crate) struct MiningShardProvider<'a> {
-    store: &'a FactorStore,
+    store: &'a FactorService,
     meta: &'a ContextMeta,
     groups: &'a [Vec<i64>],
     deltas: &'a [Option<ScreenShardDelta>],
@@ -348,7 +348,7 @@ pub(crate) struct MiningShardProvider<'a> {
 
 impl<'a> MiningShardProvider<'a> {
     pub fn new(
-        store: &'a FactorStore,
+        store: &'a FactorService,
         meta: &'a ContextMeta,
         plan: &'a ScreenPlan,
         library: &'a MiningScreenLibrary,
@@ -485,13 +485,13 @@ impl ScreenShardProvider for MiningShardProvider<'_> {
 
 /// Passthrough single-shard provider for incremental recheck against newly added factors.
 pub(crate) struct RecheckShardProvider<'a> {
-    store: &'a FactorStore,
+    store: &'a FactorService,
     meta: &'a ContextMeta,
     ids: &'a [i64],
 }
 
 impl<'a> RecheckShardProvider<'a> {
-    pub fn new(store: &'a FactorStore, meta: &'a ContextMeta, ids: &'a [i64]) -> Self {
+    pub fn new(store: &'a FactorService, meta: &'a ContextMeta, ids: &'a [i64]) -> Self {
         Self { store, meta, ids }
     }
 }

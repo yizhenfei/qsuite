@@ -198,7 +198,7 @@ let sql = "WHERE status IN ('queued','running')";
 """,
         )
         self.write(
-            "crates/qsuite-factor-store/src/types.rs",
+            "crates/qsuite-factor-service/src/types.rs",
             'controlled_enum!(StudySeedRunPhase, "snake_case", Phase => "new_phase");',
         )
         self.write(
@@ -495,3 +495,73 @@ struct Safe<T> {
         self.assertFalse(any("with_raw_byte_str" in e for e in errs))
         self.assertFalse(any("panics_ok" in e for e in errs))
         self.assertFalse(any("helper_ok" in e for e in errs))
+
+    def test_direct_sqlite_dep_ban_blocks_prod_and_allows_dev_deps(self):
+        self.write(
+            "crates/qsuite-research/Cargo.toml",
+            '[package]\nname = "qsuite-research"\n[dependencies]\nserde = "1"\n[dev-dependencies]\nrusqlite = "0.32"\n',
+        )
+        self.assertEqual(
+            guards["check_forbidden_direct_deps"](
+                "qsuite-research", guards["SQLITE_FORBIDDEN_DEPS"], {}
+            ),
+            [],
+        )
+        self.write(
+            "crates/qsuite-research/Cargo.toml",
+            '[package]\nname = "qsuite-research"\n[dependencies]\nrusqlite = "0.32"\n',
+        )
+        errs = guards["check_forbidden_direct_deps"](
+            "qsuite-research", guards["SQLITE_FORBIDDEN_DEPS"], {}
+        )
+        self.assertEqual(len(errs), 1)
+        self.assertIn("rusqlite", errs[0])
+
+    def test_sql_table_write_owners_guard(self):
+        # Authorized sole owners, migrations, comments, prose strings, and #[cfg(test)] are allowed.
+        self.write(
+            "crates/qsuite-factor-service/src/store/register.rs",
+            'fn ok() { "INSERT INTO factors(name) VALUES(?1)"; "INSERT INTO expr_candidates(expr_hash) VALUES(?1)"; }\n',
+        )
+        self.write(
+            "crates/qsuite-factor-service/src/store/mining_arenas.rs",
+            'fn ok() { "INSERT INTO mining_arena_rejections(arena_id) VALUES(?1)"; }\n',
+        )
+        self.write(
+            "crates/qsuite-factor-service/src/store/migrate_v31.rs",
+            'fn m() { "INSERT INTO factors(name) VALUES(?1)"; }\n',
+        )
+        self.write(
+            "crates/qsuite-factor-service/src/store/upgrade_v21.rs",
+            'fn u() { "INSERT INTO factors(name) VALUES(?1)"; }\n',
+        )
+        self.write(
+            "crates/qsuite-jobs/src/clean.rs",
+            '// INSERT INTO factors(name) VALUES(1)\n'
+            'fn msg() -> &\'static str { "cannot update factors now" }\n'
+            '#[cfg(test)]\nmod tests {\n'
+            '    fn seed() { let _ = "INSERT INTO factors(name) VALUES(1)"; }\n'
+            '}\n',
+        )
+        self.assertEqual(guards["check_sql_table_write_owners"](), [])
+
+        # Unauthorized writers must fail.
+        self.write(
+            "crates/qsuite-factor-service/src/store/other.rs",
+            'fn bad() { let _ = "INSERT INTO factors(name) VALUES(?1)"; let _ = "INSERT INTO expr_candidates(x) VALUES(?1)"; let _ = "INSERT INTO mining_arena_rejections(x) VALUES(?1)"; }\n',
+        )
+        self.write(
+            "crates/qsuite-jobs/src/foo.rs",
+            'fn bad() { let _ = "UPDATE factors SET name=?1"; let _ = "DELETE FROM mining_arenas WHERE id=?1"; }\n',
+        )
+        self.write(
+            "bins/qsuited/src/bar.rs",
+            'fn bad() { let _ = "INSERT INTO backtest_runs(id) VALUES(?1)"; }\n',
+        )
+        errs = guards["check_sql_table_write_owners"]()
+        self.assertTrue(any("other.rs" in e and "'factors'" in e for e in errs))
+        self.assertTrue(any("other.rs" in e and "'expr_candidates'" in e for e in errs))
+        self.assertTrue(any("other.rs" in e and "'mining_arena_rejections'" in e for e in errs))
+        self.assertTrue(any("foo.rs" in e and "UPDATE 'factors'" in e for e in errs))
+        self.assertTrue(any("foo.rs" in e and "DELETE FROM 'mining_arenas'" in e for e in errs))
+        self.assertTrue(any("bar.rs" in e and "'backtest_runs'" in e for e in errs))

@@ -1,8 +1,7 @@
 use super::*;
 use crate::cluster::WorkloadId;
-use qsuite_factor_store::{
-    MiningArenaStatus,
-    gp::{CreateGpMiningRunInput, GpMiningRunDetail, GpMiningRunRecord},
+use qsuite_factor_service::{
+    CreateGpMiningRunInput, GpMiningRunDetail, GpMiningRunRecord, MiningArenaStatus,
 };
 use qsuite_factor_types::gp::{GpLiveProgress, GpMineConfig};
 use qsuite_research::gp::{self, GpRunOutcome};
@@ -62,7 +61,7 @@ impl TaskManager {
         let run = self
             .blocking(move |m| {
                 m.db_pool().write_tx(|tx| {
-                    let range = FactorStore::resolve_mining_arena_in(tx, &arena_target)?;
+                    let range = FactorService::resolve_mining_arena_in(tx, &arena_target)?;
                     if range.status != MiningArenaStatus::Active {
                         return Err(JobsError::Conflict(format!(
                             "mining range {:?} is archived and read-only",
@@ -79,7 +78,7 @@ impl TaskManager {
                         .as_deref()
                         .unwrap_or(body.config.name.as_str())
                         .trim();
-                    Ok(FactorStore::create_gp_mining_run_in(
+                    Ok(FactorService::create_gp_mining_run_in(
                         tx,
                         CreateGpMiningRunInput {
                             mining_arena_id: range.id,
@@ -104,7 +103,7 @@ impl TaskManager {
         offset: usize,
     ) -> Result<Vec<GpMiningRunRecord>> {
         self.blocking(move |m| {
-            let store = m.factor_store();
+            let store = m.factor_service();
             let arena_id = match arena_target {
                 Some(t) => Some(store.get_mining_arena(&t)?.arena.id),
                 None => None,
@@ -122,7 +121,7 @@ impl TaskManager {
         let live_progress = self.gp_live_progress(run_id);
         let detail = self
             .blocking(move |m| {
-                let store = m.factor_store();
+                let store = m.factor_service();
                 let expected = match arena_target {
                     Some(t) => Some(store.get_mining_arena(&t)?.arena.id),
                     None => None,
@@ -146,8 +145,8 @@ impl TaskManager {
         let rec = self
             .blocking(move |m| {
                 let (task, version) = m.db_pool().write_tx(|tx| {
-                    let range = FactorStore::resolve_mining_arena_in(tx, &arena_target)?;
-                    let run = FactorStore::get_gp_mining_run_in(tx, run_id)?;
+                    let range = FactorService::resolve_mining_arena_in(tx, &arena_target)?;
+                    let run = FactorService::get_gp_mining_run_in(tx, run_id)?;
                     if run.mining_arena_id != range.id {
                         return Err(JobsError::NotFound("gp_mining_run"));
                     }
@@ -167,7 +166,9 @@ impl TaskManager {
                     "pause",
                     &serde_json::json!({ "expected_state_version": version }),
                 )?;
-                Ok(m.factor_store().get_gp_mining_run_detail(run_id, None)?.run)
+                Ok(m.factor_service()
+                    .get_gp_mining_run_detail(run_id, None)?
+                    .run)
             })
             .await?;
         self.wake_tasks();
@@ -184,8 +185,8 @@ impl TaskManager {
         let rec = self
             .blocking(move |m| {
                 let version = m.db_pool().write_tx(|tx| {
-                    let range = FactorStore::resolve_mining_arena_in(tx, &arena_target)?;
-                    let run = FactorStore::get_gp_mining_run_in(tx, run_id)?;
+                    let range = FactorService::resolve_mining_arena_in(tx, &arena_target)?;
+                    let run = FactorService::get_gp_mining_run_in(tx, run_id)?;
                     if run.mining_arena_id != range.id {
                         return Err(JobsError::NotFound("gp_mining_run"));
                     }
@@ -204,7 +205,9 @@ impl TaskManager {
                     "resume",
                     &serde_json::json!({ "expected_state_version": version }),
                 )?;
-                Ok(m.factor_store().get_gp_mining_run_detail(run_id, None)?.run)
+                Ok(m.factor_service()
+                    .get_gp_mining_run_detail(run_id, None)?
+                    .run)
             })
             .await?;
         self.wake_tasks();
@@ -225,15 +228,17 @@ impl TaskManager {
                     None,
                     Some(qsuite_storage::tasks::TaskKind::Gp),
                     |tx| {
-                        let range = FactorStore::resolve_mining_arena_in(tx, &arena_target)?;
-                        let run = FactorStore::get_gp_mining_run_in(tx, run_id)?;
+                        let range = FactorService::resolve_mining_arena_in(tx, &arena_target)?;
+                        let run = FactorService::get_gp_mining_run_in(tx, run_id)?;
                         if run.mining_arena_id != range.id {
                             return Err(JobsError::NotFound("gp_mining_run"));
                         }
                         Ok((run_id, None))
                     },
                 )?;
-                Ok(m.factor_store().get_gp_mining_run_detail(run_id, None)?.run)
+                Ok(m.factor_service()
+                    .get_gp_mining_run_detail(run_id, None)?
+                    .run)
             })
             .await?;
         self.wake_tasks();
@@ -290,7 +295,7 @@ impl TaskManager {
                 };
                 let on_checkpoint = |state: &gp::GpCheckpointState| {
                     let cursor = serde_json::to_string(state)
-                        .map_err(|e| FactorStoreError::InvalidInput(e.to_string()))?;
+                        .map_err(|e| FactorServiceError::InvalidInput(e.to_string()))?;
                     let now_str = timestamp(Utc::now());
                     db_pool
                         .write_tx(|tx| {
@@ -305,11 +310,11 @@ impl TaskManager {
                             )?;
                             Ok::<_, rusqlite::Error>(())
                         })
-                        .map_err(|e| FactorStoreError::Storage(e.to_string()))
+                        .map_err(|e| FactorServiceError::Storage(e.to_string()))
                 };
                 m.with_backend(WorkloadId::GpRun(id), rx, drain, None, |backend| {
                     Ok(gp::execute_gp_run(
-                        &m.factor_store(),
+                        &m.factor_service(),
                         id,
                         backend,
                         &m.layout().blobs_dir(),

@@ -11,7 +11,7 @@ use qsuite_eval::{BatchPoolStats, EvalConfig, FactorEvalReport, FingerprintConfi
 #[cfg(any(test, feature = "test-support"))]
 use qsuite_eval::{ComputePool, DedupPanelCache, default_compute_threads};
 use qsuite_factor::{CheckedFactor, FactorSpec, FieldSet, check_factor};
-use qsuite_factor_store::*;
+use qsuite_factor_service::*;
 use qsuite_worker_proto::{
     CandidateTiming, ComputeFingerprintsBatch, ComputeKind, ContextMeta, DedupCandidateSpec,
     EvalCandidateItem, EvalCandidatesBatch, ExactDedupBatch, ExactDedupOutput, FinalizeRoundBatch,
@@ -251,7 +251,7 @@ pub struct MineRunSummary {
 pub struct MineOrchestrator<'a> {
     mining_arena_id: Option<i64>,
     backend: RefCell<Option<Box<dyn ComputeBackend + 'a>>>,
-    factor_store: &'a FactorStore,
+    factor_store: &'a FactorService,
     config: MineConfig,
     raw_config_toml: String,
     stop_flag: Arc<AtomicBool>,
@@ -312,7 +312,7 @@ fn dedup_key(checked: &CheckedFactor, auto_flip_sign: bool) -> &str {
 type HistoryMatches = HashMap<String, (Option<i64>, FactorStatus)>;
 
 fn lookup_history<'a>(
-    store: &FactorStore,
+    store: &FactorService,
     mining_arena_id: i64,
     candidates: impl Iterator<Item = &'a CheckedFactor>,
     auto_flip: bool,
@@ -328,14 +328,14 @@ fn lookup_history<'a>(
             continue;
         };
         let entry = match hit {
-            qsuite_factor_store::ArenaCandidateMatch::InArena { factor_id, status } => {
+            qsuite_factor_service::ArenaCandidateMatch::InArena { factor_id, status } => {
                 let fs = match status {
                     MiningArenaFactorStatus::Accepted => FactorStatus::Accepted,
                     MiningArenaFactorStatus::Rejected => FactorStatus::Rejected,
                 };
                 (Some(factor_id), fs)
             }
-            qsuite_factor_store::ArenaCandidateMatch::Rejected { .. } => {
+            qsuite_factor_service::ArenaCandidateMatch::Rejected { .. } => {
                 (None, FactorStatus::Rejected)
             }
         };
@@ -460,7 +460,7 @@ struct ConversationSnapshot<'a> {
 
 fn legacy_feedback(
     mining_arena_id: i64,
-    store: &FactorStore,
+    store: &FactorService,
     attempt: &MiningAttemptRecord,
     diagnostic: &Value,
 ) -> Result<SanitizedOutcome, LlmError> {
@@ -511,7 +511,7 @@ fn legacy_feedback(
 
 impl<'a> MineOrchestrator<'a> {
     pub fn new(
-        factor_store: &'a FactorStore,
+        factor_store: &'a FactorService,
         config: MineConfig,
         raw_config_toml: String,
         stop_flag: Arc<AtomicBool>,
@@ -539,7 +539,7 @@ impl<'a> MineOrchestrator<'a> {
     }
 
     pub fn for_dry_run(
-        factor_store: &'a FactorStore,
+        factor_store: &'a FactorService,
         config: MineConfig,
         raw_config_toml: String,
     ) -> Self {
@@ -567,7 +567,7 @@ impl<'a> MineOrchestrator<'a> {
     #[cfg(any(test, feature = "test-support"))]
     pub fn with_local_engine(
         engine: impl Into<DataEngine>,
-        factor_store: &'a FactorStore,
+        factor_store: &'a FactorService,
         config: MineConfig,
         raw_config_toml: String,
         stop_flag: Arc<AtomicBool>,
@@ -770,7 +770,7 @@ impl<'a> MineOrchestrator<'a> {
             .ok_or_else(|| LlmError::Config("mining_arena_id is required".into()))?;
         let range = self.resolve_range(arena_id)?;
         if range.status != MiningArenaStatus::Active {
-            return Err(FactorStoreError::Conflict(format!(
+            return Err(FactorServiceError::Conflict(format!(
                 "mining range {:?} is archived and read-only",
                 range.name
             ))
@@ -779,7 +779,7 @@ impl<'a> MineOrchestrator<'a> {
         if let Some(end) = self.config.eval.end_date.as_deref()
             && end > range.end_date.as_str()
         {
-            return Err(FactorStoreError::InvalidInput(format!(
+            return Err(FactorServiceError::InvalidInput(format!(
                 "eval.end_date {end} exceeds mining range end_date {}",
                 range.end_date
             ))
@@ -1604,7 +1604,7 @@ impl<'a> MineOrchestrator<'a> {
                             diagnostic["window_probe"] = json!(probe);
                         }
                         store.write_tx(|tx| {
-                            FactorStore::record_mining_attempt_in(
+                            FactorService::record_mining_attempt_in(
                                 tx,
                                 CreateMiningAttemptInput {
                                     run_id: position.0,
@@ -1690,7 +1690,7 @@ impl<'a> MineOrchestrator<'a> {
                             .into_iter()
                             .next()
                             .flatten(),
-                        Some(qsuite_factor_store::ArenaCandidateMatch::InArena { .. })
+                        Some(qsuite_factor_service::ArenaCandidateMatch::InArena { .. })
                     ));
             let old_expr = if !accept_now && let Some((old, _)) = conflict {
                 let map =
@@ -1704,24 +1704,26 @@ impl<'a> MineOrchestrator<'a> {
             let raw_fp_ref = fingerprint.as_ref().filter(|_| accept_now);
             let fp_sha_ref = prepared_fp_sha.as_deref().filter(|_| accept_now);
             let tx_res = store.write_tx(
-                |tx| -> std::result::Result<AtomicProcessOutcome, FactorStoreError> {
+                |tx| -> std::result::Result<AtomicProcessOutcome, FactorServiceError> {
                     if check_gen {
-                        let range = FactorStore::resolve_mining_arena_in(
+                        let range = FactorService::resolve_mining_arena_in(
                             tx,
                             &session.mining_arena_id.to_string(),
                         )?;
                         if range.status != MiningArenaStatus::Active {
-                            return Err(FactorStoreError::StudyBoundaryViolation(
+                            return Err(FactorServiceError::StudyBoundaryViolation(
                                 "mining range is no longer active".into(),
                             ));
                         }
-                        let tx_gen =
-                            FactorStore::arena_accepted_generation_in(tx, session.mining_arena_id)?;
+                        let tx_gen = FactorService::arena_accepted_generation_in(
+                            tx,
+                            session.mining_arena_id,
+                        )?;
                         if tx_gen != expected_gen {
                             return Ok(AtomicProcessOutcome::GenerationMismatch);
                         }
                         if let Some((old, _)) = conflict
-                            && !FactorStore::is_factor_accepted_in_arena(
+                            && !FactorService::is_factor_accepted_in_arena(
                                 tx,
                                 session.mining_arena_id,
                                 old,
@@ -1734,19 +1736,19 @@ impl<'a> MineOrchestrator<'a> {
                         let market = session
                             .market
                             .parse::<qsuite_core::MarketDomain>()
-                            .map_err(|e| FactorStoreError::InvalidInput(e.to_string()))?;
+                            .map_err(|e| FactorServiceError::InvalidInput(e.to_string()))?;
                         let compiled = qsuite_factor::compile_expr(market, &expr_toml)
-                            .map_err(FactorStoreError::Factor)?;
+                            .map_err(FactorServiceError::Factor)?;
                         if let Some(found) =
-                            FactorStore::check_expr_presence_in(tx, market, &compiled)?
-                            && FactorStore::get_factor_in_arena_in(
+                            FactorService::check_expr_presence_in(tx, market, &compiled)?
+                            && FactorService::get_factor_in_arena_in(
                                 tx,
                                 session.mining_arena_id,
                                 &found.factor_id.to_string(),
                             )
                             .is_ok_and(|r| r.status != FactorStatus::Draft)
                         {
-                            let existing = FactorStore::get_factor_in_arena_in(
+                            let existing = FactorService::get_factor_in_arena_in(
                                 tx,
                                 session.mining_arena_id,
                                 &found.factor_id.to_string(),
@@ -1770,7 +1772,7 @@ impl<'a> MineOrchestrator<'a> {
                             if let Some(probe) = &probe_audit {
                                 diagnostic["window_probe"] = json!(probe);
                             }
-                            FactorStore::record_mining_attempt_in(
+                            FactorService::record_mining_attempt_in(
                                 tx,
                                 CreateMiningAttemptInput {
                                     run_id: position.0,
@@ -1807,9 +1809,9 @@ impl<'a> MineOrchestrator<'a> {
                             }
                             _ => None,
                         };
-                        let saved = FactorStore::save_mined_factor_in(
+                        let saved = FactorService::save_mined_factor_in(
                             tx,
-                            qsuite_factor_store::SaveMinedFactorCmd {
+                            qsuite_factor_service::SaveMinedFactorCmd {
                                 arena_id: session.mining_arena_id,
                                 factor: CreateFactorCmd {
                                     market,
@@ -1826,7 +1828,7 @@ impl<'a> MineOrchestrator<'a> {
                                     },
                                     on_duplicate: DuplicatePolicy::ReuseOriented,
                                 },
-                                eval: qsuite_factor_store::EvalReportPayload::CrossSectional(
+                                eval: qsuite_factor_service::EvalReportPayload::CrossSectional(
                                     &report,
                                 ),
                                 fingerprint: prepared_fp.as_ref(),
@@ -1842,7 +1844,7 @@ impl<'a> MineOrchestrator<'a> {
                     let (outcome, detail, feedback_outcome, accepted) =
                         if raw_fp_ref.is_some() && fp_sha_ref.is_some() {
                             let id = factor_id.expect("accepted factor persisted");
-                            let accepted = finalize_factor_status_in(
+                            let accepted = MiningArenaService::finalize_factor_status_in(
                                 tx,
                                 session.mining_arena_id,
                                 id,
@@ -1851,12 +1853,13 @@ impl<'a> MineOrchestrator<'a> {
                                 candidate.name.as_deref(),
                             )?;
                             if let Some((old, _)) = conflict {
-                                set_status_in(
+                                MiningArenaService::update_factor_status_in(
                                     tx,
                                     session.mining_arena_id,
                                     old,
                                     MiningArenaFactorStatus::Rejected,
                                     Some(&format!("replaced by #{id}")),
+                                    None,
                                 )?;
                                 replaced_expr = true;
                             }
@@ -1869,7 +1872,7 @@ impl<'a> MineOrchestrator<'a> {
                             )
                         } else if let Some((old, corr)) = conflict {
                             if let Some(id) = factor_id {
-                                finalize_factor_status_in(
+                                MiningArenaService::finalize_factor_status_in(
                                     tx,
                                     session.mining_arena_id,
                                     id,
@@ -1888,7 +1891,7 @@ impl<'a> MineOrchestrator<'a> {
                             )
                         } else {
                             if let Some(id) = factor_id {
-                                finalize_factor_status_in(
+                                MiningArenaService::finalize_factor_status_in(
                                     tx,
                                     session.mining_arena_id,
                                     id,
@@ -1927,17 +1930,17 @@ impl<'a> MineOrchestrator<'a> {
                         && let Ok(compiled) = qsuite_factor::compile_expr(market, &expr_toml)
                     {
                         let reason = if matches!(outcome, TooCorrelated) {
-                            qsuite_factor_store::ArenaRejectReason::TooCorrelated
+                            qsuite_factor_service::ArenaRejectReason::TooCorrelated
                         } else {
-                            qsuite_factor_store::ArenaRejectReason::QualityFailed
+                            qsuite_factor_service::ArenaRejectReason::QualityFailed
                         };
                         let summary_json = detail.to_string();
-                        FactorStore::save_rejected_candidate_in(
+                        FactorService::save_rejected_candidate_in(
                             tx,
-                            qsuite_factor_store::SaveArenaRejectionCmd {
+                            qsuite_factor_service::SaveArenaRejectionCmd {
                                 arena_id: session.mining_arena_id,
                                 checked: &compiled,
-                                origin: qsuite_factor_store::ArenaRejectionOrigin::Llm,
+                                origin: qsuite_factor_service::ArenaRejectionOrigin::Llm,
                                 source_model: Some(&self.config.llm.model),
                                 hypothesis: Some(&candidate.hypothesis),
                                 reason,
@@ -1945,7 +1948,7 @@ impl<'a> MineOrchestrator<'a> {
                             },
                         )?;
                     }
-                    FactorStore::record_mining_attempt_in(
+                    FactorService::record_mining_attempt_in(
                         tx,
                         CreateMiningAttemptInput {
                             run_id: position.0,
@@ -1962,7 +1965,7 @@ impl<'a> MineOrchestrator<'a> {
                         },
                     )?;
                     let committed_gen =
-                        FactorStore::arena_accepted_generation_in(tx, session.mining_arena_id)?;
+                        FactorService::arena_accepted_generation_in(tx, session.mining_arena_id)?;
                     Ok(AtomicProcessOutcome::Committed {
                         outcome,
                         factor_id,
@@ -2287,7 +2290,7 @@ impl MiningSession<'_> {
             items,
         }
     }
-    fn sync_history_meta_and_backfill(&mut self, store: &FactorStore) -> Result<(), LlmError> {
+    fn sync_history_meta_and_backfill(&mut self, store: &FactorService) -> Result<(), LlmError> {
         let start = Instant::now();
         let meta = self.context().clone();
         let (target_gen, accepted_meta, missing_ids) = loop {
@@ -2403,7 +2406,7 @@ impl MiningSession<'_> {
                                     blob_sha256: sha,
                                 })
                                 .collect();
-                            FactorStore::write_raw_fingerprints_in(tx, &batch)
+                            FactorService::write_raw_fingerprints_in(tx, &batch)
                         })?;
                     }
                     self.perf.dedup.fingerprints_computed += prepared_rows.len();
@@ -2559,7 +2562,7 @@ impl MiningSession<'_> {
     }
     fn promote_warmup(
         &mut self,
-        store: &FactorStore,
+        store: &FactorService,
         meta: ContextMeta,
         pending: &mut [(usize, &mut PendingCandidate)],
     ) -> Result<(), LlmError> {
@@ -2619,7 +2622,7 @@ impl MiningSession<'_> {
     }
     fn exact(
         &mut self,
-        store: &FactorStore,
+        store: &FactorService,
         gate: &DedupGateConfig,
         candidates: Vec<DedupCandidateSpec>,
         intra_round_pairs: Vec<(usize, usize)>,
@@ -2664,7 +2667,7 @@ impl MiningSession<'_> {
     }
     fn prepare_dedup_gate(
         &mut self,
-        store: &FactorStore,
+        store: &FactorService,
         gate: &DedupGateConfig,
         pending: Vec<(usize, &mut PendingCandidate)>,
     ) -> Result<(), LlmError> {
@@ -2803,7 +2806,7 @@ impl MiningSession<'_> {
     }
     fn recheck_delta(
         &mut self,
-        store: &FactorStore,
+        store: &FactorService,
         gate: &DedupGateConfig,
         mut candidate: DedupCandidateSpec,
         raw_fp: &RawCandidateFingerprint,
@@ -2907,7 +2910,11 @@ impl MiningSession<'_> {
     }
 }
 
-fn save_run(store: &FactorStore, run: &MiningRunRecord, usage: TokenUsage) -> Result<(), LlmError> {
+fn save_run(
+    store: &FactorService,
+    run: &MiningRunRecord,
+    usage: TokenUsage,
+) -> Result<(), LlmError> {
     store
         .update_mining_run(UpdateMiningRunInput {
             run_id: run.id,
@@ -2920,51 +2927,6 @@ fn save_run(store: &FactorStore, run: &MiningRunRecord, usage: TokenUsage) -> Re
         })
         .map(|_| ())
         .map_err(Into::into)
-}
-
-fn set_status_in(
-    tx: &rusqlite::Transaction<'_>,
-    mining_arena_id: i64,
-    id: i64,
-    new_status: MiningArenaFactorStatus,
-    status_note: Option<&str>,
-) -> std::result::Result<FactorRecord, FactorStoreError> {
-    FactorStore::update_mining_arena_factor_status_in(
-        tx,
-        mining_arena_id,
-        id,
-        new_status,
-        status_note,
-        None,
-    )
-}
-
-fn finalize_factor_status_in(
-    tx: &rusqlite::Transaction<'_>,
-    mining_arena_id: i64,
-    id: i64,
-    new_status: MiningArenaFactorStatus,
-    status_note: Option<&str>,
-    proposed_name: Option<&str>,
-) -> std::result::Result<FactorRecord, FactorStoreError> {
-    if let Some(name) = proposed_name.filter(|name| validate_factor_name(name).is_ok()) {
-        let names =
-            std::iter::once(name.to_owned()).chain((2_usize..).map(|n| format!("{name}_{n}")));
-        for name in names {
-            match FactorStore::update_mining_arena_factor_status_in(
-                tx,
-                mining_arena_id,
-                id,
-                new_status,
-                status_note,
-                Some(&name),
-            ) {
-                Err(FactorStoreError::DuplicateName { .. }) => continue,
-                result => return result,
-            }
-        }
-    }
-    set_status_in(tx, mining_arena_id, id, new_status, status_note)
 }
 
 #[cfg(test)]

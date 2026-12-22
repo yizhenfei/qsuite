@@ -1,5 +1,5 @@
-use crate::FactorStoreError;
-type Result<T> = std::result::Result<T, FactorStoreError>;
+use crate::FactorServiceError;
+type Result<T> = std::result::Result<T, FactorServiceError>;
 use chrono::Utc;
 use qsuite_factor_types::{
     gate::{redact_mining_toml, upgrade_mining_toml},
@@ -10,8 +10,8 @@ use rusqlite::{OptionalExtension, Transaction, params};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-fn err(msg: impl Into<String>) -> FactorStoreError {
-    FactorStoreError::Storage(msg.into())
+fn err(msg: impl Into<String>) -> FactorServiceError {
+    FactorServiceError::Storage(msg.into())
 }
 
 fn now() -> String {

@@ -3,7 +3,7 @@ use qsuite_storage::StorageError;
 use std::fmt;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum FactorStoreError {
+pub enum FactorServiceError {
     Interrupted(String),
     Conflict(String),
     InvalidInput(String),
@@ -36,7 +36,7 @@ pub enum FactorStoreError {
     Storage(String),
 }
 
-impl FactorStoreError {
+impl FactorServiceError {
     pub fn exit_code(&self) -> i32 {
         match self {
             Self::StudyNotFound(_)
@@ -57,7 +57,7 @@ impl FactorStoreError {
     }
 }
 
-impl fmt::Display for FactorStoreError {
+impl fmt::Display for FactorServiceError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::StudyNotFound(s) => write!(f, "study {s:?} not found"),
@@ -101,11 +101,11 @@ impl fmt::Display for FactorStoreError {
         }
     }
 }
-impl std::error::Error for FactorStoreError {}
+impl std::error::Error for FactorServiceError {}
 
 macro_rules! storage_error {
     ($error:ty) => {
-        impl From<$error> for FactorStoreError {
+        impl From<$error> for FactorServiceError {
             fn from(error: $error) -> Self {
                 Self::Storage(error.to_string())
             }
@@ -116,7 +116,7 @@ storage_error!(rusqlite::Error);
 storage_error!(serde_json::Error);
 storage_error!(std::io::Error);
 
-impl From<StorageError> for FactorStoreError {
+impl From<StorageError> for FactorServiceError {
     fn from(error: StorageError) -> Self {
         match error {
             StorageError::UnsupportedSchemaVersion {

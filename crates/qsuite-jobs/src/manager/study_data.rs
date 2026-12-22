@@ -128,7 +128,7 @@ fn is_expired(expires_at: &str) -> bool {
 }
 
 pub(super) fn resolve_unlocked_end(
-    study: &qsuite_factor_store::StudyRecord,
+    study: &qsuite_factor_service::StudyRecord,
     calendar_last: TradeDate,
 ) -> Result<(i32, TradeDate)> {
     let seg_seq = study.current_segment_seq;
@@ -319,7 +319,7 @@ impl JobManager {
         start_date: &str,
         end_date: Option<&str>,
     ) -> Result<StudyDataBounds> {
-        let study = self.factor_store().resolve_study(Some(study_target))?;
+        let study = self.factor_service().resolve_study(Some(study_target))?;
         if study.market != "cn_a" {
             return Err(JobsError::Invalid(format!(
                 "study data queries support cn_a studies only (got {:?})",
@@ -482,7 +482,7 @@ impl JobManager {
         let refreshed_expiry = timestamp(now_dt + TimeDelta::hours(MARKET_STATS_TTL_HOURS));
 
         let (task_id, cached_res) = self.db_pool().write_tx(|tx| {
-            let current = FactorStore::resolve_study_in(tx, Some(&bounds.study_id.to_string()))?;
+            let current = FactorService::resolve_study_in(tx, Some(&bounds.study_id.to_string()))?;
             let (_, cur_unlocked) = resolve_unlocked_end(&current, bounds.unlocked_end_date)?;
             if bounds.effective_end > cur_unlocked {
                 return Err(JobsError::Conflict(
@@ -589,7 +589,7 @@ impl JobManager {
     ) -> Result<MarketStatsExportRecord> {
         let task_id = parse_market_stats_task_id(id)
             .ok_or_else(|| JobsError::NotFound("market-stats export"))?;
-        let study = self.factor_store().resolve_study(Some(study_target))?;
+        let study = self.factor_service().resolve_study(Some(study_target))?;
         let conn = self.db_pool().read();
         load_market_stats_row(&conn, task_id, study.id, study.current_segment_seq)?
             .map(|(rec, _)| rec)
@@ -606,7 +606,7 @@ impl JobManager {
         self.blocking(move |m| {
             let task_id = parse_market_stats_task_id(&id)
                 .ok_or(JobsError::NotFound("market-stats export"))?;
-            let study = m.factor_store().resolve_study(Some(&study_target))?;
+            let study = m.factor_service().resolve_study(Some(&study_target))?;
             {
                 let conn = m.db_pool().read();
                 if load_market_stats_row(&conn, task_id, study.id, study.current_segment_seq)?
@@ -638,7 +638,7 @@ impl JobManager {
     ) -> Result<ScoreExportChunkRead> {
         let task_id = parse_market_stats_task_id(id)
             .ok_or_else(|| JobsError::NotFound("market-stats export"))?;
-        let study = self.factor_store().resolve_study(Some(study_target))?;
+        let study = self.factor_service().resolve_study(Some(study_target))?;
         let (rec, res) = {
             let conn = self.db_pool().read();
             load_market_stats_row(&conn, task_id, study.id, study.current_segment_seq)?
@@ -695,7 +695,7 @@ impl JobManager {
             let drain = drain.clone();
             move |m| {
                 let study = m
-                    .factor_store()
+                    .factor_service()
                     .resolve_study(Some(&study_id.to_string()))?;
                 let calendar = m
                     .inner

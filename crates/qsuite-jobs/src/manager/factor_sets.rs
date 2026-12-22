@@ -1,6 +1,6 @@
 use super::*;
 use crate::cluster::WorkloadId;
-use qsuite_factor_store::{CreateStudyFactorSetInput, FactorSetStatus, StudyFactorSetDetail};
+use qsuite_factor_service::{CreateStudyFactorSetInput, FactorSetStatus, StudyFactorSetDetail};
 use qsuite_research::FactorResearchExt;
 use qsuite_storage::tasks::TaskStatus;
 use rusqlite::OptionalExtension;
@@ -26,7 +26,7 @@ impl TaskManager {
     ) -> Result<StudyFactorSetDetail> {
         let submitter = actor.submitted_by().map(str::to_owned);
         self.blocking(move |m| {
-            let result = m.factor_store().create_study_factor_set_with_submitter(
+            let result = m.factor_service().create_study_factor_set_with_submitter(
                 Some(&target),
                 &input,
                 submitter.as_deref(),
@@ -56,7 +56,7 @@ impl TaskManager {
                         None,
                         Some(qsuite_storage::tasks::TaskKind::FactorSet),
                         |tx| {
-                            let study = FactorStore::resolve_study_in(tx, Some(&target))?;
+                            let study = FactorService::resolve_study_in(tx, Some(&target))?;
                             let exists: Option<i64> = tx
                                 .query_row(
                                     "SELECT id FROM study_factor_sets WHERE id=?1 AND study_id=?2",
@@ -84,7 +84,7 @@ impl TaskManager {
                     ));
                 }
                 let set = m
-                    .factor_store()
+                    .factor_service()
                     .get_study_factor_set(Some(&target), set_id)?
                     .set;
                 let target = set.study_id.to_string();
@@ -131,7 +131,7 @@ impl TaskManager {
             .stop_set_build(actor, target, set_id, true, false)
             .await?;
         self.blocking(move |m| {
-            Ok(m.factor_store()
+            Ok(m.factor_service()
                 .get_study_factor_set(Some(&target), set_id)?)
         })
         .await
@@ -142,7 +142,7 @@ impl TaskManager {
             .stop_set_build(&TaskActor::Admin, target, set_id, false, true)
             .await?;
         self.blocking(move |m| {
-            Ok(m.factor_store()
+            Ok(m.factor_service()
                 .delete_study_factor_set(Some(&target), set_id)?)
         })
         .await
@@ -165,9 +165,9 @@ impl TaskManager {
     ) -> Result<StudyFactorSetDetail> {
         let actor = actor.clone();
         self.blocking(move |m| {
-            let store = m.factor_store();
+            let store = m.factor_service();
             let (study_id, id, wake_backoff) = m.db_pool().write_tx(|tx| {
-                let study = FactorStore::resolve_study_in(tx, Some(&target))?;
+                let study = FactorService::resolve_study_in(tx, Some(&target))?;
                 let exists: Option<i64> = tx
                     .query_row(
                         "SELECT id FROM study_factor_sets WHERE id=?1 AND study_id=?2",
@@ -237,7 +237,7 @@ impl TaskManager {
             move |m| {
                 let mut current = String::new();
                 m.with_backend(WorkloadId::FactorSetBuild(id), rx, drain, None, |backend| {
-                    Ok(m.factor_store()
+                    Ok(m.factor_service()
                         .execute_study_factor_set_build_with_backend(
                             id,
                             backend,
@@ -283,7 +283,7 @@ impl TaskManager {
         }
         match result? {
             Ok(()) => Ok(None),
-            Err(FactorStoreError::Storage(error))
+            Err(FactorServiceError::Storage(error))
                 if failures < RETRY_SECONDS.len()
                     && self.task(id)?.status == TaskStatus::Running =>
             {

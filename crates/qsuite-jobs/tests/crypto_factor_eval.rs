@@ -6,7 +6,7 @@ use qsuite_core::{
     CryptoMarkIndexKline, CryptoProductKind, CryptoTradeStatus,
 };
 use qsuite_eval::{ExecPriceMode, TimeSeriesEvalConfig, TimeSeriesPositionMode};
-use qsuite_factor_store::{
+use qsuite_factor_service::{
     BackfillTarget, CreateMiningArenaInput, CreateStudyInput, PhaseKind, StudyPhaseBinding,
     StudySegmentInput,
 };
@@ -129,9 +129,9 @@ fn create_crypto_study(
     name: &str,
     start_date: &str,
     end_date: &str,
-) -> qsuite_factor_store::StudyRecord {
+) -> qsuite_factor_service::StudyRecord {
     manager
-        .factor_store()
+        .factor_service()
         .create_study(CreateStudyInput {
             market: "crypto",
             bar_interval: "1h",
@@ -166,15 +166,15 @@ fn create_crypto_study(
                 },
             ],
             ignore_discovery_watermark: false,
-            holdout_policy: qsuite_factor_store::HoldoutCombinePolicy::default(),
+            holdout_policy: qsuite_factor_service::HoldoutCombinePolicy::default(),
             set_default: false,
         })
         .unwrap()
 }
 
-fn create_cn_a_study(manager: &JobManager, name: &str) -> qsuite_factor_store::StudyRecord {
+fn create_cn_a_study(manager: &JobManager, name: &str) -> qsuite_factor_service::StudyRecord {
     manager
-        .factor_store()
+        .factor_service()
         .create_study(CreateStudyInput {
             market: "cn_a",
             bar_interval: "1d",
@@ -196,7 +196,7 @@ fn create_cn_a_study(manager: &JobManager, name: &str) -> qsuite_factor_store::S
                 segment_seq: 1,
             }],
             ignore_discovery_watermark: false,
-            holdout_policy: qsuite_factor_store::HoldoutCombinePolicy::default(),
+            holdout_policy: qsuite_factor_service::HoldoutCombinePolicy::default(),
             set_default: false,
         })
         .unwrap()
@@ -218,30 +218,34 @@ fn create_factor_in_study(
     study_id: i64,
     name: &str,
     toml: &str,
-) -> qsuite_factor_store::FactorRecord {
-    let store = manager.factor_store();
+) -> qsuite_factor_service::FactorRecord {
+    let store = manager.factor_service();
     let study = store.resolve_study(Some(&study_id.to_string())).unwrap();
     let market = study.market.parse::<qsuite_core::MarketDomain>().unwrap();
     let checked = qsuite_factor::compile_expr(market, toml).unwrap();
     let outcome = store
-        .create_factor(qsuite_factor_store::CreateFactorCmd {
+        .create_factor(qsuite_factor_service::CreateFactorCmd {
             market,
             name: Some(name),
             description: None,
-            definition: qsuite_factor_store::FactorDefinition::Expr {
+            definition: qsuite_factor_service::FactorDefinition::Expr {
                 checked: &checked,
                 parents: &[],
             },
-            origin: qsuite_factor_store::FactorCreateOrigin::Manual { watermark: None },
-            on_duplicate: qsuite_factor_store::DuplicatePolicy::ReuseOriented,
+            origin: qsuite_factor_service::FactorCreateOrigin::Manual { watermark: None },
+            on_duplicate: qsuite_factor_service::DuplicatePolicy::ReuseOriented,
         })
         .unwrap();
     let id = match outcome {
-        qsuite_factor_store::CreateFactorOutcome::Created { factor }
-        | qsuite_factor_store::CreateFactorOutcome::ReusedExisting { factor, .. } => factor.id,
+        qsuite_factor_service::CreateFactorOutcome::Created { factor }
+        | qsuite_factor_service::CreateFactorOutcome::ReusedExisting { factor, .. } => factor.id,
     };
     store
-        .attach_factor_to_study(study_id, id, qsuite_factor_store::StudyFactorOrigin::Manual)
+        .attach_factor_to_study(
+            study_id,
+            id,
+            qsuite_factor_service::StudyFactorOrigin::Manual,
+        )
         .unwrap()
 }
 
@@ -554,7 +558,7 @@ fn crypto_study_rejects_backfill_and_locks_holdout_audit() {
 #[test]
 fn crypto_mining_range_locks_all_cta_overrides_and_uses_inclusive_end() {
     let (_dir, manager) = setup_manager();
-    let store = manager.factor_store();
+    let store = manager.factor_service();
     let range = store
         .create_mining_arena(CreateMiningArenaInput {
             market: "crypto",
@@ -574,21 +578,21 @@ fn crypto_mining_range_locks_all_cta_overrides_and_uses_inclusive_end() {
     let checked =
         qsuite_factor::compile_expr(qsuite_core::MarketDomain::Crypto, CRYPTO_EXPR_TOML).unwrap();
     let factor = match store
-        .create_factor(qsuite_factor_store::CreateFactorCmd {
+        .create_factor(qsuite_factor_service::CreateFactorCmd {
             market: qsuite_core::MarketDomain::Crypto,
             name: Some("g_mom"),
             description: None,
-            definition: qsuite_factor_store::FactorDefinition::Expr {
+            definition: qsuite_factor_service::FactorDefinition::Expr {
                 checked: &checked,
                 parents: &[],
             },
-            origin: qsuite_factor_store::FactorCreateOrigin::Manual { watermark: None },
-            on_duplicate: qsuite_factor_store::DuplicatePolicy::ReuseOriented,
+            origin: qsuite_factor_service::FactorCreateOrigin::Manual { watermark: None },
+            on_duplicate: qsuite_factor_service::DuplicatePolicy::ReuseOriented,
         })
         .unwrap()
     {
-        qsuite_factor_store::CreateFactorOutcome::Created { factor }
-        | qsuite_factor_store::CreateFactorOutcome::ReusedExisting { factor, .. } => factor,
+        qsuite_factor_service::CreateFactorOutcome::Created { factor }
+        | qsuite_factor_service::CreateFactorOutcome::ReusedExisting { factor, .. } => factor,
     };
 
     let job = manager
@@ -699,7 +703,7 @@ fn crypto_mining_range_locks_all_cta_overrides_and_uses_inclusive_end() {
 #[test]
 fn cross_market_override_mutual_exclusion() {
     let (_dir, manager) = setup_manager();
-    let store = manager.factor_store();
+    let store = manager.factor_service();
 
     let crypto_study = create_crypto_study(&manager, "cm_crypto", "2024-12-01", "2024-12-31");
     let crypto_f = create_factor_in_study(&manager, crypto_study.id, "cf", CRYPTO_EXPR_TOML);

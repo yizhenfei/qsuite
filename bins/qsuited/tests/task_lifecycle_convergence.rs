@@ -5,7 +5,7 @@ use axum::{
     http::{Method, Request, StatusCode},
 };
 use qsuite_backtest_store::{BACKTEST_MIGRATIONS, BacktestStore};
-use qsuite_factor_store::{
+use qsuite_factor_service::{
     FACTOR_MIGRATIONS, FactorKind, PhaseKind, StudyPhaseBinding, StudySegmentInput, StudyStatus,
 };
 use qsuite_jobs::{JOBS_MIGRATIONS, JobManager, JobsConfig, store::initialize_shared_database};
@@ -549,9 +549,9 @@ async fn all_nine_task_kinds_cancel_advance_void_restart_and_late_reply() {
     };
 
     // Create a study with segments 1 & 2, factor_mining & factor_combine in segment 1, strategy_backtest in segment 2.
-    let factors = manager.factor_store();
+    let factors = manager.factor_service();
     let study = factors
-        .create_study(qsuite_factor_store::CreateStudyInput {
+        .create_study(qsuite_factor_service::CreateStudyInput {
             market: "cn_a",
             bar_interval: "1d",
             fee_bps: 0.0,
@@ -563,7 +563,7 @@ async fn all_nine_task_kinds_cancel_advance_void_restart_and_late_reply() {
             neutralize: "market",
             exec_price: "open",
             ignore_discovery_watermark: false,
-            holdout_policy: qsuite_factor_store::HoldoutCombinePolicy::default(),
+            holdout_policy: qsuite_factor_service::HoldoutCombinePolicy::default(),
             segments: &[
                 StudySegmentInput {
                     name: "s1".into(),
@@ -597,27 +597,27 @@ async fn all_nine_task_kinds_cancel_advance_void_restart_and_late_reply() {
         qsuite_factor::compile_expr(qsuite_core::MarketDomain::CnA, "[steps]\noutput='close'")
             .unwrap();
     let outcome = factors
-        .create_factor(qsuite_factor_store::CreateFactorCmd {
+        .create_factor(qsuite_factor_service::CreateFactorCmd {
             market: qsuite_core::MarketDomain::CnA,
             name: Some("f_mat"),
             description: None,
-            definition: qsuite_factor_store::FactorDefinition::Expr {
+            definition: qsuite_factor_service::FactorDefinition::Expr {
                 checked: &checked,
                 parents: &[],
             },
-            origin: qsuite_factor_store::FactorCreateOrigin::Manual { watermark: None },
-            on_duplicate: qsuite_factor_store::DuplicatePolicy::RejectExisting,
+            origin: qsuite_factor_service::FactorCreateOrigin::Manual { watermark: None },
+            on_duplicate: qsuite_factor_service::DuplicatePolicy::RejectExisting,
         })
         .unwrap();
     let fid = match outcome {
-        qsuite_factor_store::CreateFactorOutcome::Created { factor }
-        | qsuite_factor_store::CreateFactorOutcome::ReusedExisting { factor, .. } => factor.id,
+        qsuite_factor_service::CreateFactorOutcome::Created { factor }
+        | qsuite_factor_service::CreateFactorOutcome::ReusedExisting { factor, .. } => factor.id,
     };
     let _factor = factors
         .attach_factor_to_study(
             study.id,
             fid,
-            qsuite_factor_store::StudyFactorOrigin::Manual,
+            qsuite_factor_service::StudyFactorOrigin::Manual,
         )
         .unwrap();
 
@@ -788,7 +788,7 @@ async fn all_nine_task_kinds_cancel_advance_void_restart_and_late_reply() {
     let voided = manager
         .update_study(
             &study.id.to_string(),
-            qsuite_factor_store::UpdateStudyInput {
+            qsuite_factor_service::UpdateStudyInput {
                 status: Some(StudyStatus::Voided),
                 ..Default::default()
             },

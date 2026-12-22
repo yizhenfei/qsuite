@@ -1,6 +1,6 @@
 use qsuite_eval::EvalError;
 use qsuite_factor::FactorError;
-use qsuite_factor_store::FactorStoreError;
+use qsuite_factor_service::FactorServiceError;
 use std::{error::Error, fmt, io};
 macro_rules! llm_errors {
     ($($wrapped:ident($ty:ty),)*; $($message:ident: $prefix:literal,)*) => {
@@ -30,7 +30,7 @@ macro_rules! llm_errors {
 }
 
 llm_errors! {
-    Factor(FactorError), Eval(EvalError), Store(FactorStoreError), Io(io::Error),;
+    Factor(FactorError), Eval(EvalError), Store(FactorServiceError), Io(io::Error),;
     Config: "invalid mining config",
     Quota: "LLM quota exceeded",
     Http: "HTTP error",

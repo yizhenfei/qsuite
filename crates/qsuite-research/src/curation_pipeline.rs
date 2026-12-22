@@ -187,7 +187,7 @@ impl Checkpoints<'_, '_, '_> {
             if let Some(seed) = self.seed
                 && seed.interrupted(self.db)?
             {
-                return Err(FactorStoreError::Interrupted("paused".into()));
+                return Err(FactorServiceError::Interrupted("paused".into()));
             }
             check_drain(self.opts)?;
             let mut wave = self.prepare_wave(anchor, &mut queue)?;

@@ -2,6 +2,12 @@ use super::*;
 use curation_screen::RepLibrary;
 use sha2::{Digest, Sha256};
 
+fn compile(
+    raw: &str,
+) -> std::result::Result<qsuite_factor::CheckedFactor, qsuite_factor::FactorError> {
+    qsuite_factor::FactorSpec::parse_toml(raw).and_then(|s| qsuite_factor::check_factor(&s))
+}
+
 struct Candidate {
     id: i64,
     expr: String,
@@ -10,7 +16,7 @@ struct Candidate {
 }
 
 fn backfill(
-    store: &FactorStore,
+    store: &FactorService,
     backend: &mut dyn KernelBackend,
     prepared: &PrepareSeedEvalOutput,
     jobs: &[&Candidate],
@@ -62,7 +68,7 @@ fn backfill(
 }
 
 fn pack(
-    store: &FactorStore,
+    store: &FactorService,
     hash: &str,
     wave: &[Candidate],
     stop: Option<&AtomicBool>,
@@ -361,7 +367,7 @@ fn dispatch_corr_matrix(
     reason = "exact orthogonal executor passes prepared PIT window and optional eval hash anchor"
 )]
 fn execute_exact_orthogonal(
-    store: &FactorStore,
+    store: &FactorService,
     task_id: i64,
     plan: FactorSetBuildPlan,
     prepared: PrepareSeedEvalOutput,
@@ -379,7 +385,7 @@ fn execute_exact_orthogonal(
     let mut compiled = Vec::with_capacity(plan.candidates.len());
     for c in plan.candidates {
         check_stop(stop)?;
-        let checked = compile(&c.expr_toml).map_err(FactorStoreError::Factor)?;
+        let checked = compile(&c.expr_toml).map_err(FactorServiceError::Factor)?;
         compiled.push(Candidate {
             id: c.factor_id,
             expr: c.expr_toml,
@@ -455,7 +461,7 @@ fn execute_exact_orthogonal(
                 compiled.len(),
                 &cp,
             )? {
-                return Err(FactorStoreError::Interrupted(
+                return Err(FactorServiceError::Interrupted(
                     "factor set build stopped".into(),
                 ));
             }
@@ -594,7 +600,7 @@ fn execute_exact_orthogonal(
 }
 
 fn evaluate_pit_window_candidates(
-    store: &FactorStore,
+    store: &FactorService,
     backend: &mut dyn KernelBackend,
     prepared: &PrepareSeedEvalOutput,
     plan: &mut FactorSetBuildPlan,
@@ -606,7 +612,7 @@ fn evaluate_pit_window_candidates(
     let mut ordered_all = Vec::with_capacity(plan.candidates.len());
     for c in &plan.candidates {
         check_stop(stop)?;
-        let checked = compile(&c.expr_toml).map_err(FactorStoreError::Factor)?;
+        let checked = compile(&c.expr_toml).map_err(FactorServiceError::Factor)?;
         compiled_by_id.insert(c.factor_id, (c.expr_toml.clone(), checked.warmup_days));
         ordered_all.push(c.factor_id);
     }
@@ -740,14 +746,14 @@ fn evaluate_pit_window_candidates(
             items.truncate(max_f);
         }
         if items.is_empty() {
-            return Err(FactorStoreError::InvalidInput(
+            return Err(FactorServiceError::InvalidInput(
                 "factor set must contain at least one factor".into(),
             ));
         }
         return Ok(items.into_iter().map(|i| (i.factor_id, 0)).collect());
     }
     if items.is_empty() {
-        return Err(FactorStoreError::InvalidInput(
+        return Err(FactorServiceError::InvalidInput(
             "factor set must contain at least one factor".into(),
         ));
     }
@@ -773,7 +779,7 @@ fn evaluate_pit_window_candidates(
 }
 
 pub(super) fn execute(
-    store: &FactorStore,
+    store: &FactorService,
     task_id: i64,
     backend: &mut dyn KernelBackend,
     stop: Option<&AtomicBool>,
@@ -871,7 +877,7 @@ pub(super) fn execute(
     let mut compiled = Vec::with_capacity(plan.candidates.len());
     for c in plan.candidates {
         check_stop(stop)?;
-        let checked = compile(&c.expr_toml).map_err(FactorStoreError::Factor)?;
+        let checked = compile(&c.expr_toml).map_err(FactorServiceError::Factor)?;
         compiled.push(Candidate {
             id: c.factor_id,
             expr: c.expr_toml,
@@ -925,7 +931,7 @@ pub(super) fn execute(
             compiled.len(),
             &reps.snapshot(offset, &digest),
         )? {
-            return Err(FactorStoreError::Interrupted(
+            return Err(FactorServiceError::Interrupted(
                 "factor set build stopped".into(),
             ));
         }
@@ -1317,7 +1323,7 @@ pub fn select_slice_with_hysteresis(
     reason = "shared rolling slice builder used by both initial FactorSet build and SegmentEval continuation"
 )]
 fn build_rolling_slices_with_backend(
-    store: &FactorStore,
+    store: &FactorService,
     study: &StudyRecord,
     set_id: i64,
     segment_seq: i32,
@@ -1395,7 +1401,7 @@ fn build_rolling_slices_with_backend(
         let mut warmup_days = 0usize;
         let ordered_all: Vec<i64> = candidates.iter().map(|c| c.factor_id).collect();
         for c in candidates {
-            let checked = compile(&c.expr_toml).map_err(FactorStoreError::Factor)?;
+            let checked = compile(&c.expr_toml).map_err(FactorServiceError::Factor)?;
             warmup_days = warmup_days.max(checked.warmup_days);
             expr_by_id.insert(c.factor_id, c.expr_toml);
         }
@@ -1534,7 +1540,7 @@ fn build_rolling_slices_with_backend(
 }
 
 fn execute_rolling_factor_set(
-    store: &FactorStore,
+    store: &FactorService,
     task_id: i64,
     plan: FactorSetBuildPlan,
     backend: &mut dyn KernelBackend,
@@ -1577,7 +1583,7 @@ fn execute_rolling_factor_set(
 }
 
 pub fn extend_rolling_factor_set_slices(
-    store: &FactorStore,
+    store: &FactorService,
     study_id: i64,
     set_id: i64,
     segment_seq: i32,

@@ -1,6 +1,6 @@
 use super::*;
 use axum::routing::patch;
-use qsuite_factor_store::UpdateAssetMetaInput;
+use qsuite_factor_service::UpdateAssetMetaInput;
 
 pub(super) fn routes() -> Router<JobManager> {
     Router::new()

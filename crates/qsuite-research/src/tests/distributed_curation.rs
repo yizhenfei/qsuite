@@ -84,7 +84,7 @@ impl KernelBackend for Backend {
 
 const INITIAL: i64 = 4;
 type Snapshot = Vec<Vec<rusqlite::types::Value>>;
-fn snapshot(store: &FactorStore) -> Snapshot {
+fn snapshot(store: &FactorService) -> Snapshot {
     let db = Connection::open(store.path()).unwrap();
     assert_fk(&db);
     let mut out = Vec::new();
@@ -235,7 +235,7 @@ fn failed_screen_aborts_and_clears_forecast() {
     assert!(matches!(
         f.store
             .curate_factors_with_backend(&mut backend, &opts, None),
-        Err(FactorStoreError::Interrupted(_))
+        Err(FactorServiceError::Interrupted(_))
     ));
     let trace = backend.trace.lock().unwrap();
     assert_eq!(trace.supply.last(), Some(&0));

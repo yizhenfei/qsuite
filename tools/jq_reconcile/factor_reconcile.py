@@ -282,17 +282,39 @@ def qsuite_eval(args, config, report_path):
                 err_obj = None
             if isinstance(err_obj, dict) and err_obj.get('status') == 409:
                 duplicate = re.search(
-                    r'^factor #(\d+) already has expression hash [0-9a-f]{64}$',
+                    r'^factor #(\d+) (?:already exists \([^)]+ match\)|already has expression hash [0-9a-f]{64})$',
                     err_obj.get('message') or '',
                 )
         if not duplicate:
             duplicate = re.search(
-                r'^HTTP 409 conflict: factor #(\d+) already has expression hash [0-9a-f]{64}$',
+                r'^HTTP 409 conflict: factor #(\d+) (?:already exists \([^)]+ match\)|already has expression hash [0-9a-f]{64})$',
                 error.stderr or '', re.MULTILINE,
             )
         if not duplicate:
             raise RuntimeError(error.stderr or error.stdout or str(error)) from error
         factor_id = int(duplicate[1])
+    if args.study is not None:
+        try:
+            subprocess.run([*cli, 'factor', 'attach', str(factor_id), '--json'],
+                           text=True, check=True, stdout=subprocess.PIPE,
+                           stderr=subprocess.PIPE, env=env)
+        except subprocess.CalledProcessError as error:
+            already_attached = False
+            if error.stdout:
+                try:
+                    err_obj = json.loads(error.stdout).get('error')
+                except json.JSONDecodeError:
+                    err_obj = None
+                if (isinstance(err_obj, dict) and err_obj.get('status') == 409
+                        and 'already attached' in (err_obj.get('message') or '')):
+                    already_attached = True
+            if not already_attached:
+                already_attached = bool(re.search(
+                    r'^HTTP 409 conflict: factor #\d+ is already attached to study ',
+                    error.stderr or '', re.MULTILINE,
+                ))
+            if not already_attached:
+                raise RuntimeError(error.stderr or error.stdout or str(error)) from error
     prefix = config['run_id']
     command = [*cli, 'factor', 'eval', str(factor_id), '--wait', '--poll-ms', '100', '--out', str(report_path),
                '--daily-csv', str(report_path.with_name(prefix + '_daily.csv')),

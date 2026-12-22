@@ -11,8 +11,8 @@ use std::{
     sync::atomic::{AtomicBool, Ordering},
     time::Instant,
 };
-fn invalid(msg: impl ToString) -> FactorStoreError {
-    FactorStoreError::InvalidInput(msg.to_string())
+fn invalid(msg: impl ToString) -> FactorServiceError {
+    FactorServiceError::InvalidInput(msg.to_string())
 }
 fn read_record(r: &rusqlite::Row<'_>) -> Result<FactorCurationRecord> {
     Ok(FactorCurationRecord {
@@ -111,7 +111,7 @@ fn run_by_id(db: &Connection, id: i64) -> Result<CurationRunRecord> {
     read_run(
         stmt.query([id])?
             .next()?
-            .ok_or_else(|| FactorStoreError::NotFound(format!("curation run #{id}")))?,
+            .ok_or_else(|| FactorServiceError::NotFound(format!("curation run #{id}")))?,
     )
 }
 fn expression_id(tx: &Connection, target: &str) -> Result<i64> {
@@ -129,14 +129,14 @@ fn require_idle(tx: &Connection) -> Result<()> {
         .prepare("SELECT 1 FROM factor_curation_runs WHERE status='running'")?
         .exists([])?
     {
-        return Err(FactorStoreError::Conflict(
+        return Err(FactorServiceError::Conflict(
             "curation is already running".into(),
         ));
     }
     Ok(())
 }
 
-impl FactorStore {
+impl FactorService {
     pub fn get_curation_run(&self, id: i64) -> Result<CurationRunRecord> {
         let reader = self.initialized_reader()?;
         run_by_id(&reader, id)
@@ -161,7 +161,7 @@ impl FactorStore {
         let tx = db.transaction()?;
         let id = expression_id(&tx, target)?;
         let curation =
-            lookup(&tx, id)?.ok_or_else(|| FactorStoreError::NotFound(id.to_string()))?;
+            lookup(&tx, id)?.ok_or_else(|| FactorServiceError::NotFound(id.to_string()))?;
         let canonical_expr_toml = tx
             .query_row(
                 "SELECT expr_toml FROM factors WHERE id=?",
@@ -220,7 +220,7 @@ impl FactorStore {
                 "UPDATE factor_curations SET manual_override=? WHERE factor_id=?",
                 params![value.map(|v| v.to_string()), id],
             )?;
-            lookup(tx, id)?.ok_or_else(|| FactorStoreError::NotFound(id.to_string()))
+            lookup(tx, id)?.ok_or_else(|| FactorServiceError::NotFound(id.to_string()))
         })
     }
     pub fn curation_stats(&self) -> Result<CurationStats> {
@@ -400,10 +400,14 @@ impl FactorStore {
         )?;
         Ok(())
     }
+    pub fn fail_running_curation_runs_in(conn: &Connection, err: &str) -> Result<usize> {
+        Ok(conn.execute(
+            "UPDATE factor_curation_runs SET status='failed',error_message=?1,finished_at=?2 WHERE status='running'",
+            params![err, now()],
+        )?)
+    }
     pub fn recover_stale_curation_runs(&self) -> Result<usize> {
-        self.write_tx(|conn| {
-            Ok(conn.execute("UPDATE factor_curation_runs SET status='failed',error_message='interrupted by restart',finished_at=? WHERE status='running'",[now()])?)
-        })
+        self.write_tx(|conn| Self::fail_running_curation_runs_in(conn, "interrupted by restart"))
     }
 }
 
@@ -492,7 +496,7 @@ fn reset_curations(
 
 pub fn check_stop(stop: Option<&AtomicBool>) -> Result<()> {
     if stop.is_some_and(|flag| flag.load(Ordering::Acquire)) {
-        return Err(FactorStoreError::Interrupted("paused".into()));
+        return Err(FactorServiceError::Interrupted("paused".into()));
     }
     Ok(())
 }
@@ -541,7 +545,7 @@ pub struct CurationBatch<'a> {
     pub redirects: &'a [(i64, i64)],
     pub pending: &'a BTreeMap<i64, CompressedFingerprint>,
 }
-impl FactorStore {
+impl FactorService {
     pub fn timestamp() -> String {
         now()
     }
@@ -675,7 +679,7 @@ impl ResearchSession {
         let mut prepared = Vec::with_capacity(batch.pending.len());
         for (&id, fp) in batch.pending {
             check_stop(opts.stop.as_deref())?;
-            let sha = FactorStore::prepare_verified_zlib_blob_in(
+            let sha = FactorService::prepare_verified_zlib_blob_in(
                 &self.blobs_dir,
                 &fp.blob_bytes,
                 &fp.blob_sha256,
@@ -704,7 +708,7 @@ impl ResearchSession {
                     [new, old],
                 )?;
             }
-            FactorStore::write_compressed_fingerprints_in(tx, &refs)?;
+            FactorService::write_compressed_fingerprints_in(tx, &refs)?;
             run.elapsed_ms = start.elapsed().as_millis() as u64;
             tx.execute(
                 "UPDATE factor_curation_runs
@@ -757,7 +761,7 @@ pub struct SeedCandidate {
 }
 fn require_sync_phase(study: &StudyRecord) -> Result<()> {
     if !study.can_sync_factors() {
-        return Err(FactorStoreError::StudyBoundaryViolation(
+        return Err(FactorServiceError::StudyBoundaryViolation(
             "factor sync phase is locked or inactive".into(),
         ));
     }
@@ -896,7 +900,7 @@ impl ResearchSession {
                     seeds.push(SeedCandidate {
                         expr_hash: row.get(3)?,
                         id: row.get(0)?,
-                        checked: compile(&raw).map_err(FactorStoreError::Factor)?,
+                        checked: compile(&raw).map_err(FactorServiceError::Factor)?,
                         raw,
                         source: row.get(2)?,
                     });
@@ -1066,7 +1070,7 @@ impl SeedExecution<'_> {
             &study.segments,
             &study.phases,
         ) {
-            return Err(FactorStoreError::StudyBoundaryViolation(
+            return Err(FactorServiceError::StudyBoundaryViolation(
                 "study changed during seeding".into(),
             ));
         }
@@ -1104,7 +1108,7 @@ impl SeedExecution<'_> {
                 .fingerprint
                 .as_ref()
                 .map(|fp| {
-                    FactorStore::prepare_verified_zlib_blob_in(
+                    FactorService::prepare_verified_zlib_blob_in(
                         &db.blobs_dir,
                         &fp.blob_bytes,
                         &fp.blob_sha256,
@@ -1194,7 +1198,7 @@ impl SeedExecution<'_> {
                 next_report.evaluated_count += 1;
             }
             if !pending_fps.is_empty() {
-                FactorStore::write_compressed_fingerprints_in(tx, &pending_fps)?;
+                FactorService::write_compressed_fingerprints_in(tx, &pending_fps)?;
             }
             check_stop(self.stop)?;
             let stamp = now();
@@ -1244,7 +1248,7 @@ impl SeedExecution<'_> {
             report.elapsed_ms = started.elapsed().as_millis() as u64;
             let stamp = now();
             let task = TaskStore::get_task_in(tx, self.id)?
-                .ok_or_else(|| FactorStoreError::NotFound(format!("study seed run {}", self.id)))?;
+                .ok_or_else(|| FactorServiceError::NotFound(format!("study seed run {}", self.id)))?;
             tx.execute(
                 "UPDATE study_seed_runs SET
                  report_json=?1, consecutive_failures=0 WHERE task_id=?2",

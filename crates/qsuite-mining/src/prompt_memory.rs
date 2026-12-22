@@ -1,5 +1,5 @@
 use qsuite_factor::{BuiltinField, Dataset, ExprKind, FactorSpec};
-use qsuite_factor_store::RejectedAvoidEntry;
+use qsuite_factor_service::RejectedAvoidEntry;
 use std::{cmp::Reverse, collections::VecDeque};
 
 fn dataset_family(expr_toml: &str) -> usize {

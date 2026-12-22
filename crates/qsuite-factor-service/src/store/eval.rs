@@ -85,18 +85,18 @@ fn arena_memberships_for_factor(
 
 fn check_mining_arena_window(range: &MiningArenaRecord, start: &str, end: &str) -> Result<()> {
     if start < range.start_date.as_str() {
-        return Err(FactorStoreError::InvalidInput(format!(
+        return Err(FactorServiceError::InvalidInput(format!(
             "evaluation start {start} precedes mining range {:?} start {}",
             range.name, range.start_date
         )));
     }
     if end < start {
-        return Err(FactorStoreError::InvalidInput(format!(
+        return Err(FactorServiceError::InvalidInput(format!(
             "evaluation end {end} precedes start {start}"
         )));
     }
     if end > range.end_date.as_str() {
-        return Err(FactorStoreError::InvalidInput(format!(
+        return Err(FactorServiceError::InvalidInput(format!(
             "evaluation end {end} exceeds mining range {:?} end {}",
             range.name, range.end_date
         )));
@@ -104,7 +104,7 @@ fn check_mining_arena_window(range: &MiningArenaRecord, start: &str, end: &str) 
     Ok(())
 }
 
-impl FactorStore {
+impl FactorService {
     pub fn holdout_locked_eval_settings(
         &self,
         study_id: i64,
@@ -131,11 +131,11 @@ impl FactorStore {
     ) -> Result<FactorEvalSummary> {
         let mut db = self
             .open_ro_if_exists()?
-            .ok_or_else(|| FactorStoreError::NotFound("study".into()))?;
+            .ok_or_else(|| FactorServiceError::NotFound("study".into()))?;
         let tx = db.transaction()?;
         let study = load_study(&tx, Some(study_id))?;
         if study.status != StudyStatus::Active || study.current_segment_seq != seq {
-            return Err(FactorStoreError::StudyBoundaryViolation(
+            return Err(FactorServiceError::StudyBoundaryViolation(
                 "backfill requires the current writable segment".into(),
             ));
         }
@@ -145,7 +145,7 @@ impl FactorStore {
              AND e.eval_config_hash=? AND e.evaluated_at=? AND json_extract(e.detail_json, '$.research') IS NULL",
             params![study_id,seq,factor_id,target.eval_id,target.eval_config_hash,target.evaluated_at],
             FactorEvalSummary::from_row,
-        ).optional()?.ok_or_else(|| FactorStoreError::InvalidInput("evaluation changed or already backfilled".into()))?;
+        ).optional()?.ok_or_else(|| FactorServiceError::InvalidInput("evaluation changed or already backfilled".into()))?;
         check_range(&study, seq, &eval.start_date, &eval.end_date)?;
         Ok(eval)
     }
@@ -160,7 +160,7 @@ impl FactorStore {
     ) -> Result<()> {
         let study = load_study(tx, Some(study_id))?;
         if study.status != StudyStatus::Active || study.current_segment_seq != seq {
-            return Err(FactorStoreError::StudyBoundaryViolation(
+            return Err(FactorServiceError::StudyBoundaryViolation(
                 "backfill requires the current writable segment".into(),
             ));
         }
@@ -174,12 +174,12 @@ impl FactorStore {
         if record(tx, study_id, factor_id)?.expr_hash != report.expr_hash
             || target.eval_config_hash != report.eval_config_hash
         {
-            return Err(FactorStoreError::InvalidInput(
+            return Err(FactorServiceError::InvalidInput(
                 "backfill source, configuration or market watermark changed".into(),
             ));
         }
         let metrics = report.research.as_ref().ok_or_else(|| {
-            FactorStoreError::InvalidInput("worker did not return research metrics".into())
+            FactorServiceError::InvalidInput("worker did not return research metrics".into())
         })?;
         let changed = tx.execute(
             "UPDATE factor_evals SET detail_json=json_set(detail_json, '$.research', json(?))
@@ -199,7 +199,7 @@ impl FactorStore {
             ],
         )?;
         if changed != 1 {
-            return Err(FactorStoreError::InvalidInput(
+            return Err(FactorServiceError::InvalidInput(
                 "evaluation changed or already backfilled".into(),
             ));
         }
@@ -235,7 +235,7 @@ impl FactorStore {
     ) -> Result<(FactorRecord, i64)> {
         let study = load_study(tx, Some(study_id))?;
         if study.status != StudyStatus::Active {
-            return Err(FactorStoreError::StudyBoundaryViolation(format!(
+            return Err(FactorServiceError::StudyBoundaryViolation(format!(
                 "study {} is {} and read-only",
                 study.name, study.status
             )));
@@ -244,7 +244,7 @@ impl FactorStore {
         let end = report.config.end_date.to_string();
         let seq = segment_seq.unwrap_or(study.current_segment_seq);
         if seq != study.current_segment_seq {
-            return Err(FactorStoreError::StudyBoundaryViolation(format!(
+            return Err(FactorServiceError::StudyBoundaryViolation(format!(
                 "segment {seq} is frozen or locked; current segment is {}",
                 study.current_segment_seq
             )));
@@ -253,7 +253,7 @@ impl FactorStore {
         let id = resolve_in_market(tx, &study.market, target)?;
         let factor = match record(tx, study_id, id) {
             Ok(f) => f,
-            Err(FactorStoreError::NotFound(_)) => {
+            Err(FactorServiceError::NotFound(_)) => {
                 let (kind, source): (String, String) =
                     tx.query_row("SELECT kind,source FROM factors WHERE id=?", [id], |r| {
                         Ok((r.get(0)?, r.get(1)?))
@@ -317,13 +317,13 @@ impl FactorStore {
     ) -> Result<(FactorRecord, i64)> {
         let study = load_study(tx, Some(study_id))?;
         if study.market != "crypto" {
-            return Err(FactorStoreError::InvalidInput(format!(
+            return Err(FactorServiceError::InvalidInput(format!(
                 "study {} is market {:?}, not crypto",
                 study.name, study.market
             )));
         }
         if study.status != StudyStatus::Active {
-            return Err(FactorStoreError::StudyBoundaryViolation(format!(
+            return Err(FactorServiceError::StudyBoundaryViolation(format!(
                 "study {} is {} and read-only",
                 study.name, study.status
             )));
@@ -331,14 +331,14 @@ impl FactorStore {
         let fmt_ms = |ms: i64| -> Result<String> {
             chrono::DateTime::from_timestamp_millis(ms)
                 .map(|dt| dt.format("%Y-%m-%d").to_string())
-                .ok_or_else(|| FactorStoreError::InvalidInput(format!("invalid epoch ms {ms}")))
+                .ok_or_else(|| FactorServiceError::InvalidInput(format!("invalid epoch ms {ms}")))
         };
         let start = fmt_ms(report.start_time_ms)?;
         let end = fmt_ms(report.end_time_ms)?;
         let cutoff = fmt_ms(report.data_cutoff_time_ms)?;
         let seq = segment_seq.unwrap_or(study.current_segment_seq);
         if seq != study.current_segment_seq {
-            return Err(FactorStoreError::StudyBoundaryViolation(format!(
+            return Err(FactorServiceError::StudyBoundaryViolation(format!(
                 "segment {seq} is frozen or locked; current segment is {}",
                 study.current_segment_seq
             )));
@@ -347,7 +347,7 @@ impl FactorStore {
         let id = resolve_in_market(tx, &study.market, target)?;
         let factor = match record(tx, study_id, id) {
             Ok(f) => f,
-            Err(FactorStoreError::NotFound(_)) => {
+            Err(FactorServiceError::NotFound(_)) => {
                 let (kind, source): (String, String) =
                     tx.query_row("SELECT kind,source FROM factors WHERE id=?", [id], |r| {
                         Ok((r.get(0)?, r.get(1)?))
@@ -366,7 +366,7 @@ impl FactorStore {
             Err(e) => return Err(e),
         };
         if factor.expr_hash != report.expr_hash {
-            return Err(FactorStoreError::Storage(format!(
+            return Err(FactorServiceError::Storage(format!(
                 "evaluation expression hash differs from factor #{id}"
             )));
         }
@@ -469,12 +469,12 @@ impl FactorStore {
     ) -> Result<FactorPage> {
         query.research.validate()?;
         if query.kind.is_some() && !query.kinds.is_empty() {
-            return Err(FactorStoreError::InvalidInput(
+            return Err(FactorServiceError::InvalidInput(
                 "cannot specify both kind and kinds".into(),
             ));
         }
         if query.signal_role.is_some() && query.study_id.is_none() {
-            return Err(FactorStoreError::InvalidInput(
+            return Err(FactorServiceError::InvalidInput(
                 "signal_role filter requires study_id".into(),
             ));
         }
@@ -534,7 +534,7 @@ impl FactorStore {
                 || query.segment_seq != Some(study.current_segment_seq)
                 || study.status != StudyStatus::Active
             {
-                return Err(FactorStoreError::InvalidInput(
+                return Err(FactorServiceError::InvalidInput(
                     "backfill requires a nonnegative cursor and current writable segment".into(),
                 ));
             }
@@ -719,7 +719,7 @@ impl FactorStore {
     ) -> Result<FactorDetailParts<E>> {
         let mut conn = self
             .open_ro_if_exists()?
-            .ok_or_else(|| FactorStoreError::NotFound(target.into()))?;
+            .ok_or_else(|| FactorServiceError::NotFound(target.into()))?;
         let tx = conn.transaction()?;
         let study = load_study(&tx, study_id)?;
         let id = resolve_in_market(&tx, &study.market, target)?;
@@ -804,7 +804,7 @@ impl FactorStore {
         let range = mining_arenas::load_mining_arena(tx, arena_id)?;
         mining_arenas::require_active_arena(&range)?;
         if range.market != "crypto" {
-            return Err(FactorStoreError::InvalidInput(format!(
+            return Err(FactorServiceError::InvalidInput(format!(
                 "mining range {:?} is market {:?}, not crypto",
                 range.name, range.market
             )));
@@ -812,7 +812,7 @@ impl FactorStore {
         let fmt_ms = |ms: i64| -> Result<String> {
             chrono::DateTime::from_timestamp_millis(ms)
                 .map(|dt| dt.format("%Y-%m-%d").to_string())
-                .ok_or_else(|| FactorStoreError::InvalidInput(format!("invalid epoch ms {ms}")))
+                .ok_or_else(|| FactorServiceError::InvalidInput(format!("invalid epoch ms {ms}")))
         };
         let start = fmt_ms(report.start_time_ms)?;
         let end = fmt_ms(report.end_time_ms)?;
@@ -821,7 +821,7 @@ impl FactorStore {
         let id = resolve_in_market(tx, &range.market, target)?;
         let factor = global_record(tx, id)?;
         if factor.expr_hash != report.expr_hash {
-            return Err(FactorStoreError::Storage(format!(
+            return Err(FactorServiceError::Storage(format!(
                 "evaluation expression hash differs from factor #{id}"
             )));
         }
@@ -896,7 +896,7 @@ impl FactorStore {
     pub fn list_global_factors_page(&self, query: &ListFactorsQuery) -> Result<FactorPage> {
         query.research.validate()?;
         if query.signal_role.is_some() {
-            return Err(FactorStoreError::InvalidInput(
+            return Err(FactorServiceError::InvalidInput(
                 "signal_role filter requires study_id".into(),
             ));
         }
@@ -1130,7 +1130,7 @@ impl FactorStore {
     ) -> Result<FactorDetailParts<E>> {
         let mut conn = self
             .open_ro_if_exists()?
-            .ok_or_else(|| FactorStoreError::NotFound(target.into()))?;
+            .ok_or_else(|| FactorServiceError::NotFound(target.into()))?;
         let tx = conn.transaction()?;
         let id = resolve(&tx, target)?;
         let factor = global_record(&tx, id)?;
@@ -1191,7 +1191,7 @@ impl FactorStore {
         factor_id: i64,
     ) -> Result<qsuite_factor_types::FactorSourceSpec> {
         let Some(conn) = self.open_ro_if_exists()? else {
-            return Err(FactorStoreError::NotFound(format!("factor #{factor_id}")));
+            return Err(FactorServiceError::NotFound(format!("factor #{factor_id}")));
         };
         load_factor_source_spec_in(&conn, factor_id, None)
     }
@@ -1205,7 +1205,7 @@ impl FactorStore {
         segment_seq: i32,
     ) -> Result<qsuite_factor_types::FactorSourceSpec> {
         let Some(conn) = self.open_ro_if_exists()? else {
-            return Err(FactorStoreError::NotFound(format!("factor #{factor_id}")));
+            return Err(FactorServiceError::NotFound(format!("factor #{factor_id}")));
         };
         load_factor_source_spec_in(&conn, factor_id, Some((study_id, segment_seq)))
     }
@@ -1243,13 +1243,13 @@ fn load_factor_source_spec_in(
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional()?
-        .ok_or_else(|| FactorStoreError::NotFound(format!("factor #{factor_id}")))?;
+        .ok_or_else(|| FactorServiceError::NotFound(format!("factor #{factor_id}")))?;
     let kind: FactorKind = parse_stored(kind_raw)?;
     match kind {
         FactorKind::Expr => Ok(FactorSourceSpec::Expr {
             factor_id,
             expr_toml: expr_toml.ok_or_else(|| {
-                FactorStoreError::Storage(format!(
+                FactorServiceError::Storage(format!(
                     "expression factor #{factor_id} missing expr_toml"
                 ))
             })?,
@@ -1299,7 +1299,7 @@ fn load_factor_source_spec_in(
                         )
                         .optional()?;
                     let (in_json, ex_json, sha) = seg_row.ok_or_else(|| {
-                        FactorStoreError::Conflict(
+                        FactorServiceError::Conflict(
                             "模型尚未完成该样本段的因果续滚评估，请先等待 SegmentEval 完成".into(),
                         )
                     })?;
@@ -1338,7 +1338,7 @@ fn load_factor_source_spec_in(
                 .map(|i| i.expr_toml)
                 .collect();
             let model_blob_sha256 = BlobSha256::new(model_sha_raw.to_ascii_lowercase())
-                .map_err(FactorStoreError::InvalidInput)?;
+                .map_err(FactorServiceError::InvalidInput)?;
             Ok(FactorSourceSpec::Combine {
                 factor_id,
                 model_kind: spec.combine_config.model_kind(),
@@ -1359,7 +1359,7 @@ fn load_factor_source_spec_in(
         FactorKind::Gru => {
             let spec = gru::load_spec(conn, factor_id)?;
             let model_blob_sha256 = BlobSha256::new(spec.model_blob_sha256.to_ascii_lowercase())
-                .map_err(FactorStoreError::InvalidInput)?;
+                .map_err(FactorServiceError::InvalidInput)?;
             let extra_factors = spec
                 .extra_factors
                 .into_iter()
@@ -1385,7 +1385,7 @@ fn load_factor_source_spec_in(
 
 pub(super) fn check_seq(study: &StudyRecord, seq: i32) -> Result<()> {
     if !(1..=study.current_segment_seq).contains(&seq) {
-        return Err(FactorStoreError::StudyBoundaryViolation(format!(
+        return Err(FactorServiceError::StudyBoundaryViolation(format!(
             "segment {seq} is locked (current_segment_seq = {})",
             study.current_segment_seq
         )));
@@ -1397,7 +1397,7 @@ pub(super) fn check_end(study: &StudyRecord, seq: i32, end: &str) -> Result<()> 
     if let Some(max) = study.segment(seq).and_then(|s| s.end_date.as_deref())
         && end > max
     {
-        return Err(FactorStoreError::StudyBoundaryViolation(format!(
+        return Err(FactorServiceError::StudyBoundaryViolation(format!(
             "evaluation end {end} exceeds segment {seq} end {max}"
         )));
     }
@@ -1406,16 +1406,16 @@ pub(super) fn check_end(study: &StudyRecord, seq: i32, end: &str) -> Result<()> 
 pub(super) fn check_range(study: &StudyRecord, seq: i32, start: &str, end: &str) -> Result<()> {
     check_seq(study, seq)?;
     let seg = study.segment(seq).ok_or_else(|| {
-        FactorStoreError::StudyBoundaryViolation(format!("missing segment {seq}"))
+        FactorServiceError::StudyBoundaryViolation(format!("missing segment {seq}"))
     })?;
     if start < seg.start_date.as_str() {
-        return Err(FactorStoreError::StudyBoundaryViolation(format!(
+        return Err(FactorServiceError::StudyBoundaryViolation(format!(
             "evaluation start {start} precedes segment {seq} start {}",
             seg.start_date
         )));
     }
     if end < start {
-        return Err(FactorStoreError::StudyBoundaryViolation(format!(
+        return Err(FactorServiceError::StudyBoundaryViolation(format!(
             "evaluation end {end} precedes start {start}"
         )));
     }
@@ -1520,7 +1520,7 @@ pub(super) fn archive_arena_eval(
     report: &FactorEvalReport,
 ) -> Result<i64> {
     if factor.expr_hash != report.expr_hash {
-        return Err(FactorStoreError::Storage(format!(
+        return Err(FactorServiceError::Storage(format!(
             "evaluation expression hash differs from factor #{}",
             factor.id
         )));
@@ -1697,14 +1697,14 @@ fn check_holdout_eval_contract(
         ),
     ] {
         if mismatch {
-            return Err(FactorStoreError::StudyBoundaryViolation(format!(
+            return Err(FactorServiceError::StudyBoundaryViolation(format!(
                 "holdout_audit segment {seq} locks {field} to study contract {expected}, got {actual}"
             )));
         }
     }
     let locked = load_holdout_locked_settings(tx, study.id, factor_id, seq)?;
     if report.param_overrides_json != locked.param_overrides_json {
-        return Err(FactorStoreError::StudyBoundaryViolation(format!(
+        return Err(FactorServiceError::StudyBoundaryViolation(format!(
             "holdout_audit segment {seq} locks param_overrides to {}, got {}",
             locked.param_overrides_json, report.param_overrides_json
         )));
@@ -1736,7 +1736,7 @@ fn check_holdout_eval_contract(
         ),
     ] {
         if mismatch {
-            return Err(FactorStoreError::StudyBoundaryViolation(format!(
+            return Err(FactorServiceError::StudyBoundaryViolation(format!(
                 "holdout_audit segment {seq} locks {field} to {expected}, got {actual}"
             )));
         }
@@ -1751,7 +1751,7 @@ pub(super) fn upsert_eval_report(
     report: &FactorEvalReport,
 ) -> Result<i64> {
     if expr_hash != report.expr_hash {
-        return Err(FactorStoreError::Storage(format!(
+        return Err(FactorServiceError::Storage(format!(
             "evaluation expression hash differs from factor #{id}"
         )));
     }
@@ -1832,7 +1832,7 @@ pub(super) fn archive_seed_eval(
     report: &FactorEvalReport,
 ) -> Result<i64> {
     if expr_hash != report.expr_hash {
-        return Err(FactorStoreError::Storage(format!(
+        return Err(FactorServiceError::Storage(format!(
             "evaluation expression hash differs from factor #{id}"
         )));
     }

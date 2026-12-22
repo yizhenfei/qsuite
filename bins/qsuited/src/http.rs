@@ -25,12 +25,12 @@ use axum::{
     routing::{get, post, put},
 };
 use chrono::{DateTime, Utc};
-use qsuite_factor_store::{
+use qsuite_factor_service::{
     CreateStudyCombineRunInput, CreateStudyFactorSetInput, CreateStudyInput, CurationOverride,
     CurationRunMode, CurationRunRecord, CurationStats, FactorCurationDetail, FactorCurationRecord,
-    FactorFullDetail, FactorKind, FactorPage, FactorSetFilterSpec, FactorSetPreview,
-    FactorSetStatus, FactorSortField, FactorSortOrder, FactorSource, FactorStatus, FactorStore,
-    FactorStoreError, ListFactorsQuery, ListStudiesQuery, SingleFactorBenchmark,
+    FactorFullDetail, FactorKind, FactorPage, FactorService, FactorServiceError,
+    FactorSetFilterSpec, FactorSetPreview, FactorSetStatus, FactorSortField, FactorSortOrder,
+    FactorSource, FactorStatus, ListFactorsQuery, ListStudiesQuery, SingleFactorBenchmark,
     StudyCombineRunDetail, StudyCombineRunRecord, StudyDetail, StudyFactorSetDetail,
     StudyFactorSetPage, StudyFactorSetRecord, StudyPage, StudyPhaseBinding, StudyRecord,
     StudySeedOptions, StudySeedRunRecord, StudySegmentInput, StudySignalRole, StudySortField,
@@ -330,21 +330,21 @@ impl From<JobsError> for ApiError {
     }
 }
 
-impl From<FactorStoreError> for ApiError {
-    fn from(error: FactorStoreError) -> Self {
+impl From<FactorServiceError> for ApiError {
+    fn from(error: FactorServiceError) -> Self {
         let (status, code) = match &error {
-            FactorStoreError::NotFound(_) | FactorStoreError::StudyNotFound(_) => {
+            FactorServiceError::NotFound(_) | FactorServiceError::StudyNotFound(_) => {
                 (StatusCode::NOT_FOUND, "not_found")
             }
-            FactorStoreError::InvalidInput(_)
-            | FactorStoreError::InvalidStatusTransition(_)
-            | FactorStoreError::Factor(_) => (StatusCode::BAD_REQUEST, "invalid_request"),
-            FactorStoreError::Interrupted(_)
-            | FactorStoreError::Conflict(_)
-            | FactorStoreError::StudyBoundaryViolation(_)
-            | FactorStoreError::DuplicateName { .. }
-            | FactorStoreError::DuplicateExprHash { .. }
-            | FactorStoreError::DuplicateFactor { .. } => (StatusCode::CONFLICT, "conflict"),
+            FactorServiceError::InvalidInput(_)
+            | FactorServiceError::InvalidStatusTransition(_)
+            | FactorServiceError::Factor(_) => (StatusCode::BAD_REQUEST, "invalid_request"),
+            FactorServiceError::Interrupted(_)
+            | FactorServiceError::Conflict(_)
+            | FactorServiceError::StudyBoundaryViolation(_)
+            | FactorServiceError::DuplicateName { .. }
+            | FactorServiceError::DuplicateExprHash { .. }
+            | FactorServiceError::DuplicateFactor { .. } => (StatusCode::CONFLICT, "conflict"),
             _ => return Self::internal(error, "factor store request failed"),
         };
         ApiError {
@@ -604,8 +604,8 @@ async fn blocking<T: Send + 'static, E: Into<ApiError> + Send + 'static>(
         .map_err(Into::into)
 }
 
-fn factor_store(manager: &JobManager) -> FactorStore {
-    manager.factor_store()
+fn factor_service(manager: &JobManager) -> FactorService {
+    manager.factor_service()
 }
 
 fn non_blank(value: &str) -> Option<&str> {
@@ -649,7 +649,7 @@ fn control_response<T: Serialize>(
 mod cli_contract_tests {
     use super::*;
     use axum::{body::Body, http::Request};
-    use qsuite_factor_store::CreateStudyCombineRunInput;
+    use qsuite_factor_service::CreateStudyCombineRunInput;
 
     #[tokio::test]
     async fn api_json_supports_partial_deep_merge_and_exact_422_suggestion() {

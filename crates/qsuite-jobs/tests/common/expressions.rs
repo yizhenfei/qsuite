@@ -1,5 +1,5 @@
-pub fn add_expressions(store: &qsuite_factor_store::FactorStore, count: usize) {
-    use qsuite_factor_store::{
+pub fn add_expressions(store: &qsuite_factor_service::FactorService, count: usize) {
+    use qsuite_factor_service::{
         CreateFactorCmd, CreateFactorOutcome, DuplicatePolicy, FactorCreateOrigin,
         FactorDefinition, StudyFactorOrigin,
     };

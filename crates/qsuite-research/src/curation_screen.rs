@@ -141,12 +141,12 @@ fn shard_index(id: i64, total: usize) -> usize {
     screen_shard_index(id, total)
 }
 
-fn storage(error: FactorStoreError) -> ProtoError {
+fn storage(error: FactorServiceError) -> ProtoError {
     ProtoError::Storage(error.to_string())
 }
 
 struct LibraryProvider<'a> {
-    store: &'a FactorStore,
+    store: &'a FactorService,
     hash: &'a str,
     groups: &'a [Vec<i64>],
     unpersisted: &'a BTreeMap<i64, qsuite_factor_types::eval::CompressedFingerprint>,
@@ -346,7 +346,7 @@ impl RepLibrary {
     )]
     pub(super) fn screen(
         &mut self,
-        store: &FactorStore,
+        store: &FactorService,
         backend: &mut dyn KernelBackend,
         domain: &str,
         hash: &str,

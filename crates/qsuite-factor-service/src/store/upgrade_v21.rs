@@ -1,12 +1,12 @@
-use crate::FactorStoreError;
+use crate::FactorServiceError;
 use qsuite_storage::tasks::{has_column_in, table_exists_in};
 use rusqlite::{Transaction, params};
 use serde_json::Value;
 
-type Result<T> = std::result::Result<T, FactorStoreError>;
+type Result<T> = std::result::Result<T, FactorServiceError>;
 
-fn err(msg: impl Into<String>) -> FactorStoreError {
-    FactorStoreError::Storage(msg.into())
+fn err(msg: impl Into<String>) -> FactorServiceError {
+    FactorServiceError::Storage(msg.into())
 }
 
 fn strip_compute_threads(raw: &str) -> String {

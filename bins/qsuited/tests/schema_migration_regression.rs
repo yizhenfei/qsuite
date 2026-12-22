@@ -1,5 +1,5 @@
 use qsuite_backtest_store::BACKTEST_MIGRATIONS;
-use qsuite_factor_store::FACTOR_MIGRATIONS;
+use qsuite_factor_service::FACTOR_MIGRATIONS;
 use qsuite_jobs::{JOBS_MIGRATIONS, store::initialize_shared_database};
 use qsuite_storage::sqlite;
 use rusqlite::Connection;

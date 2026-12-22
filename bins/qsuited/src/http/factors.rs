@@ -128,11 +128,11 @@ async fn list_factors(
     };
     Ok(Json(
         blocking(move || {
-            let store = factor_store(&manager);
+            let svc = factor_service(&manager);
             if query.study_id.is_some() {
-                store.list_factors_page(&query)
+                svc.studies().list_factors_page(&query)
             } else {
-                store.list_global_factors_page(&query)
+                svc.registry().list_factors(&query)
             }
         })
         .await?,
@@ -151,11 +151,11 @@ async fn get_factor(
 ) -> Result<Json<FactorFullDetail>, ApiError> {
     Ok(Json(
         blocking(move || {
-            let store = factor_store(&manager);
+            let svc = factor_service(&manager);
             if params.study_id.is_some() {
-                store.get_factor_full_detail_in_study(params.study_id, &target)
+                svc.get_factor_full_detail_in_study(params.study_id, &target)
             } else {
-                store.get_global_factor_full_detail(&target)
+                svc.evals().get_factor_full_detail(&target)
             }
         })
         .await?,
@@ -190,7 +190,7 @@ async fn update_factor(
 ) -> Result<Json<FactorFullDetail>, ApiError> {
     Ok(Json(
         blocking(move || {
-            let store = factor_store(&manager);
+            let store = factor_service(&manager);
             let input = UpdateFactorInput {
                 target: &target,
                 status: body.status,
@@ -212,7 +212,7 @@ async fn update_factor(
                 store.get_factor_full_detail_in_study(Some(id), &updated.id.to_string())
             } else {
                 if body.status.is_some() || body.status_note.is_some() {
-                    return Err(FactorStoreError::InvalidInput(
+                    return Err(FactorServiceError::InvalidInput(
                         "global factor update only supports name and description; use mining range or study endpoints for status".into(),
                     ));
                 }
@@ -246,7 +246,7 @@ async fn list_factor_sets_page(
         .map_err(JobsError::Invalid)?;
     let include_archived = params.include_archived.unwrap_or(false);
     let mut page = blocking(move || {
-        let store = factor_store(&manager);
+        let store = factor_service(&manager);
         let study = store.resolve_study(Some(&target))?;
         store.list_study_factor_sets_page_with_meta(
             study.id,
@@ -281,7 +281,7 @@ async fn list_factor_sets(
         .map_err(JobsError::Invalid)?;
     let include_archived = params.include_archived.unwrap_or(false);
     let mut result = blocking(move || {
-        let store = factor_store(&manager);
+        let store = factor_service(&manager);
         store.list_study_factor_sets_with_meta(
             store.resolve_study(Some(&target))?.id,
             &tags,
@@ -299,10 +299,10 @@ async fn update_factor_set_meta(
     State(manager): State<JobManager>,
     Extension(principal): Extension<AuthPrincipal>,
     ApiPath((target, id)): ApiPath<(String, i64)>,
-    ApiJson(input): ApiJson<qsuite_factor_store::UpdateAssetMetaInput>,
+    ApiJson(input): ApiJson<qsuite_factor_service::UpdateAssetMetaInput>,
 ) -> Result<Json<StudyFactorSetDetail>, ApiError> {
     let mut result = blocking(move || {
-        factor_store(&manager).update_study_factor_set_meta(Some(&target), id, &input)
+        factor_service(&manager).update_study_factor_set_meta(Some(&target), id, &input)
     })
     .await?;
     sanitize_error_opt(&principal, &mut result.set.error_message);
@@ -332,7 +332,7 @@ async fn preview_factor_set(
         armed: true,
     };
     let result = blocking(move || {
-        let store = factor_store(&manager);
+        let store = factor_service(&manager);
         store.preview_study_factor_set_cancellable(Some(&target), &input, Some(&stop))
     })
     .await;
@@ -390,7 +390,7 @@ async fn get_factor_set(
     ApiPath((target, id)): ApiPath<(String, i64)>,
 ) -> Result<Json<StudyFactorSetDetail>, ApiError> {
     let mut result = blocking(move || {
-        let store = factor_store(&manager);
+        let store = factor_service(&manager);
         store.get_study_factor_set(Some(&target), id)
     })
     .await?;
@@ -405,7 +405,7 @@ async fn update_factor_set(
     ApiJson(input): ApiJson<UpdateStudyFactorSetInput>,
 ) -> Result<Json<StudyFactorSetDetail>, ApiError> {
     let mut result = blocking(move || {
-        let store = factor_store(&manager);
+        let store = factor_service(&manager);
         store.update_study_factor_set(Some(&target), id, &input)
     })
     .await?;

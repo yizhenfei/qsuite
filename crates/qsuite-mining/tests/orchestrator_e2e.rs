@@ -1,7 +1,7 @@
 use qsuite_core::*;
 use qsuite_eval::{DedupPanelCache, EvalContext, FingerprintConfig};
 use qsuite_factor::{FactorSpec, check_factor};
-use qsuite_factor_store::*;
+use qsuite_factor_service::*;
 use qsuite_mining::*;
 use qsuite_storage::sqlite::{SqliteConfig, SqlitePool};
 use qsuite_store::DataStore;
@@ -36,10 +36,10 @@ impl Drop for Temp {
     }
 }
 
-fn pooled_store(path: PathBuf) -> FactorStore {
+fn pooled_store(path: PathBuf) -> FactorService {
     let pool = SqlitePool::open_with_init(path, &SqliteConfig::default(), 4, migrate_factor_schema)
         .unwrap();
-    FactorStore::from_pool(pool)
+    FactorService::from_pool(pool)
 }
 
 fn calendar_start() -> TradeDate {
@@ -231,7 +231,7 @@ fn candidate(expr_toml: &str, parent_refs: &[&str]) -> Value {
 fn mining_gates_audit_and_resume_keep_one_conversation() {
     let tmp = Temp::new();
     let data = fixture(&tmp.0.join("data"));
-    let store = FactorStore::open_pool_default(tmp.0.join("factors.db")).unwrap();
+    let store = FactorService::open_pool_default(tmp.0.join("factors.db")).unwrap();
     seed_study(&store, "default");
     let config = MineConfig::parse_toml(CONFIG).unwrap();
     let stop = Arc::new(AtomicBool::new(false));
@@ -252,28 +252,28 @@ fn mining_gates_audit_and_resume_keep_one_conversation() {
     )
     .unwrap();
     let created_manual = store
-        .create_factor(qsuite_factor_store::CreateFactorCmd {
+        .create_factor(qsuite_factor_service::CreateFactorCmd {
             market: qsuite_core::MarketDomain::CnA,
             name: Some("volume_signal"),
             description: None,
-            definition: qsuite_factor_store::FactorDefinition::Expr {
+            definition: qsuite_factor_service::FactorDefinition::Expr {
                 checked: &checked_manual,
                 parents: &[],
             },
-            origin: qsuite_factor_store::FactorCreateOrigin::Manual { watermark: None },
-            on_duplicate: qsuite_factor_store::DuplicatePolicy::RejectExisting,
+            origin: qsuite_factor_service::FactorCreateOrigin::Manual { watermark: None },
+            on_duplicate: qsuite_factor_service::DuplicatePolicy::RejectExisting,
         })
         .unwrap();
     let manual_id = match created_manual {
-        qsuite_factor_store::CreateFactorOutcome::Created { factor }
-        | qsuite_factor_store::CreateFactorOutcome::ReusedExisting { factor, .. } => factor.id,
+        qsuite_factor_service::CreateFactorOutcome::Created { factor }
+        | qsuite_factor_service::CreateFactorOutcome::ReusedExisting { factor, .. } => factor.id,
     };
     let default_study_id = store.resolve_study(None).unwrap().id;
     store
         .attach_factor_to_study(
             default_study_id,
             manual_id,
-            qsuite_factor_store::StudyFactorOrigin::Manual,
+            qsuite_factor_service::StudyFactorOrigin::Manual,
         )
         .unwrap();
     let signal = expr("to_raw_number(volume)");
@@ -545,7 +545,7 @@ fn feedback_from(prompt: &str, round: usize) -> Vec<Value> {
 fn malformed_completion_logs_and_continues_until_consecutive_limit() {
     let tmp = Temp::new();
     let data = DataStore::new(tmp.0.join("data"));
-    let store = FactorStore::open_pool_default(tmp.0.join("factors.db")).unwrap();
+    let store = FactorService::open_pool_default(tmp.0.join("factors.db")).unwrap();
     seed_study(&store, "default");
     let config = CONFIG.to_owned();
     let mut miner = MineOrchestrator::with_local_engine(
@@ -632,7 +632,7 @@ fn malformed_completion_logs_and_continues_until_consecutive_limit() {
 fn sign_flip_and_replacement_update_the_active_library() {
     let tmp = Temp::new();
     let data = fixture(&tmp.0.join("data"));
-    let store = FactorStore::open_pool_default(tmp.0.join("factors.db")).unwrap();
+    let store = FactorService::open_pool_default(tmp.0.join("factors.db")).unwrap();
     seed_study(&store, "default");
     let raw = CONFIG
         .replace("auto_flip_sign = false", "auto_flip_sign = true")
@@ -705,7 +705,7 @@ fn missing_or_invalid_name_keeps_an_accepted_factor_unnamed() {
     let data = fixture(&tmp.0.join("data"));
     for (index, proposed) in [None, Some("Invalid Name")].into_iter().enumerate() {
         let store =
-            FactorStore::open_pool_default(tmp.0.join(format!("factors_{index}.db"))).unwrap();
+            FactorService::open_pool_default(tmp.0.join(format!("factors_{index}.db"))).unwrap();
         seed_study(&store, "default");
         let mut config = MineConfig::parse_toml(CONFIG).unwrap();
         config.budget.max_rounds = 1;
@@ -739,7 +739,7 @@ fn missing_or_invalid_name_keeps_an_accepted_factor_unnamed() {
 fn resume_replays_only_configured_feedback_window() {
     let tmp = Temp::new();
     let data = DataStore::new(tmp.0.join("data"));
-    let store = FactorStore::open_pool_default(tmp.0.join("factors.db")).unwrap();
+    let store = FactorService::open_pool_default(tmp.0.join("factors.db")).unwrap();
     seed_study(&store, "default");
     let raw = CONFIG.replace("max_rounds = 2", "max_rounds = 3");
     let config = MineConfig::parse_toml(&raw).unwrap();
@@ -788,7 +788,7 @@ fn resume_replays_only_configured_feedback_window() {
 fn dedup_gate_syncs_factors_accepted_externally_mid_run() {
     let tmp = Temp::new();
     let data = fixture(&tmp.0.join("data"));
-    let store = FactorStore::open_pool_default(tmp.0.join("factors.db")).unwrap();
+    let store = FactorService::open_pool_default(tmp.0.join("factors.db")).unwrap();
     seed_study(&store, "default");
     let config = MineConfig::parse_toml(CONFIG).unwrap();
     let mut miner = MineOrchestrator::with_local_engine(
@@ -836,7 +836,7 @@ fn dedup_gate_syncs_factors_accepted_externally_mid_run() {
 fn mining_runs_until_max_rounds_without_patience_early_stop() {
     let tmp = Temp::new();
     let data = DataStore::new(tmp.0.join("data"));
-    let store = FactorStore::open_pool_default(tmp.0.join("factors.db")).unwrap();
+    let store = FactorService::open_pool_default(tmp.0.join("factors.db")).unwrap();
     seed_study(&store, "default");
     let legacy_raw = format!(
         "{}\npatience_rounds = 1\n",
@@ -868,7 +868,7 @@ fn mining_runs_until_max_rounds_without_patience_early_stop() {
 fn miners_share_panels_only_within_the_same_eval_scope() {
     let tmp = Temp::new();
     let data = fixture(&tmp.0.join("data"));
-    let store = FactorStore::open_pool_default(tmp.0.join("factors.db")).unwrap();
+    let store = FactorService::open_pool_default(tmp.0.join("factors.db")).unwrap();
     seed_study(&store, "default");
     let cache = DedupPanelCache::default();
     let mine = |decay: usize, expressions: &[&str]| {
@@ -926,7 +926,7 @@ fn cold_history_prefetch_respects_identity_and_keeps_conflict_id() {
     use qsuite_factor::FieldSet;
     let tmp = Temp::new();
     let data = fixture(&tmp.0.join("data"));
-    let store = FactorStore::open_pool_default(tmp.0.join("factors.db")).unwrap();
+    let store = FactorService::open_pool_default(tmp.0.join("factors.db")).unwrap();
     seed_study(&store, "default");
     let config = CONFIG.replace("max_rounds = 2", "max_rounds = 1");
     let cfg = MineConfig::parse_toml(&config).unwrap();
@@ -999,7 +999,7 @@ fn cold_history_prefetch_respects_identity_and_keeps_conflict_id() {
 fn disabled_panel_cache_keeps_round_dedup_and_recomputes_history() {
     let tmp = Temp::new();
     let data = fixture(&tmp.0.join("data"));
-    let store = FactorStore::open_pool_default(tmp.0.join("factors.db")).unwrap();
+    let store = FactorService::open_pool_default(tmp.0.join("factors.db")).unwrap();
     seed_study(&store, "default");
     let cache = DedupPanelCache::new(0);
     let mut miner = MineOrchestrator::with_local_engine(
@@ -1039,7 +1039,7 @@ fn disabled_panel_cache_keeps_round_dedup_and_recomputes_history() {
 fn round_telemetry_tracks_signal_reuse_and_preserves_legacy_summary() {
     let tmp = Temp::new();
     let data = fixture(&tmp.0.join("data"));
-    let store = FactorStore::open_pool_default(tmp.0.join("factors.db")).unwrap();
+    let store = FactorService::open_pool_default(tmp.0.join("factors.db")).unwrap();
     seed_study(&store, "default");
     let raw = CONFIG.replace("auto_flip_sign = false", "auto_flip_sign = true");
     let mut miner = MineOrchestrator::with_local_engine(
@@ -1185,7 +1185,7 @@ fn window_probe_rescues_and_audits_without_changing_feedback_schema() {
 fn window_probe_skips_existing_and_repeated_variants_with_short_history() {
     let tmp = Temp::new();
     let data = fixture(&tmp.0.join("data"));
-    let store = FactorStore::open_pool_default(tmp.0.join("probes.db")).unwrap();
+    let store = FactorService::open_pool_default(tmp.0.join("probes.db")).unwrap();
     seed_study(&store, "default");
     let original = "[params]\nwin = 1\n[steps]\noutput = 'ts_ret(close, win)'";
     let existing_checked = qsuite_factor::compile_expr(
@@ -1194,21 +1194,21 @@ fn window_probe_skips_existing_and_repeated_variants_with_short_history() {
     )
     .unwrap();
     let existing = match store
-        .create_factor(qsuite_factor_store::CreateFactorCmd {
+        .create_factor(qsuite_factor_service::CreateFactorCmd {
             market: qsuite_core::MarketDomain::CnA,
             name: None,
             description: None,
-            definition: qsuite_factor_store::FactorDefinition::Expr {
+            definition: qsuite_factor_service::FactorDefinition::Expr {
                 checked: &existing_checked,
                 parents: &[],
             },
-            origin: qsuite_factor_store::FactorCreateOrigin::Manual { watermark: None },
-            on_duplicate: qsuite_factor_store::DuplicatePolicy::RejectExisting,
+            origin: qsuite_factor_service::FactorCreateOrigin::Manual { watermark: None },
+            on_duplicate: qsuite_factor_service::DuplicatePolicy::RejectExisting,
         })
         .unwrap()
     {
-        qsuite_factor_store::CreateFactorOutcome::Created { factor }
-        | qsuite_factor_store::CreateFactorOutcome::ReusedExisting { factor, .. } => factor,
+        qsuite_factor_service::CreateFactorOutcome::Created { factor }
+        | qsuite_factor_service::CreateFactorOutcome::ReusedExisting { factor, .. } => factor,
     };
     store
         .write_tx(|tx| {
@@ -1258,7 +1258,7 @@ fn probes_keep_round_columns_and_reuse_released_volume_across_rounds() {
     let shared = Arc::new(
         qsuite_data_engine::SharedDataEngine::with_field_cache_bytes(data, 64 * 1024 * 1024),
     );
-    let store = FactorStore::open_pool_default(tmp.0.join("field-cache.db")).unwrap();
+    let store = FactorService::open_pool_default(tmp.0.join("field-cache.db")).unwrap();
     seed_study(&store, "default");
     let raw = format!("{CONFIG}\n[window_probe]\nenabled = true\ngrid = [1, 2, 3]\n")
         .replace("max_rounds = 2", "max_rounds = 3")
@@ -1316,7 +1316,7 @@ fn window_probe_keeps_high_water_warmup_without_rebuilding_grid_or_duplicating_f
 
     // Case 1: Empty DB -> R1 promotes warmup upward (1 -> 3) during window_probe; R1 dedup and R2
     // must keep high-water warmup=3 with zero further grid/sim rebuilds.
-    let store = FactorStore::open_pool_default(tmp.0.join("probe-promote.db")).unwrap();
+    let store = FactorService::open_pool_default(tmp.0.join("probe-promote.db")).unwrap();
     seed_study(&store, "default");
     let raw = format!("{CONFIG}\n[window_probe]\nenabled = true\ngrid = [1, 2, 3]\n")
         .replace("min_fitness = -100.0", "min_fitness = 100.0")
@@ -1365,7 +1365,7 @@ fn window_probe_keeps_high_water_warmup_without_rebuilding_grid_or_duplicating_f
     // smaller warmup=2 (`ts_delta(open, win)`), plus a passing `volume` candidate that enters
     // Gate 2 dedup.
     // R1 must build grid & sim only once (1, 1) and R2 must have (0, 0) rebuilds.
-    let store2 = FactorStore::open_pool_default(tmp.0.join("probe-seeded.db")).unwrap();
+    let store2 = FactorService::open_pool_default(tmp.0.join("probe-seeded.db")).unwrap();
     seed_study(&store2, "default");
     let seed_raw = CONFIG.replace("max_rounds = 2", "max_rounds = 1");
     let mut seeder = MineOrchestrator::with_local_engine(
@@ -1432,7 +1432,7 @@ fn window_probe_keeps_high_water_warmup_without_rebuilding_grid_or_duplicating_f
 fn probe_batch_reuses_immutable_columns_and_return_order() {
     let tmp = Temp::new();
     let data = fixture(&tmp.0.join("data"));
-    let store = FactorStore::open_pool_default(tmp.0.join("probe-shared.db")).unwrap();
+    let store = FactorService::open_pool_default(tmp.0.join("probe-shared.db")).unwrap();
     seed_study(&store, "default");
     let raw = format!("{CONFIG}\n[window_probe]\nenabled=true\ngrid=[1,2,3]\n")
         .replace("max_rounds = 2", "max_rounds = 1")
@@ -1475,7 +1475,7 @@ fn probe_batch_reuses_immutable_columns_and_return_order() {
 
 fn ingress_round(
     data: &DataStore,
-    store: &FactorStore,
+    store: &FactorService,
     expressions: &[&str],
     flip: bool,
 ) -> (Vec<MiningAttemptRecord>, usize) {
@@ -1531,7 +1531,7 @@ fn ingress_round(
 fn canonical_twins_reuse_history_across_runs_and_within_rounds() {
     let tmp = Temp::new();
     let data = fixture(&tmp.0.join("data"));
-    let store = FactorStore::open_pool_default(tmp.0.join("factors.db")).unwrap();
+    let store = FactorService::open_pool_default(tmp.0.join("factors.db")).unwrap();
     seed_study(&store, "default");
     let twins = [
         "ts_corr(close, volume, 3)",
@@ -1600,7 +1600,7 @@ fn canonical_twins_reuse_history_across_runs_and_within_rounds() {
 fn unhealthy_panels_and_clones_only_enter_attempt_history() {
     let tmp = Temp::new();
     let data = fixture(&tmp.0.join("data"));
-    let store = FactorStore::open_pool_default(tmp.0.join("factors.db")).unwrap();
+    let store = FactorService::open_pool_default(tmp.0.join("factors.db")).unwrap();
     seed_study(&store, "default");
     let candidates = [
         "to_raw_number(volume)",
@@ -1660,11 +1660,11 @@ fn unhealthy_panels_and_clones_only_enter_attempt_history() {
 }
 
 fn seed_range(
-    store: &FactorStore,
+    store: &FactorService,
     name: &str,
     end_date: &str,
-) -> qsuite_factor_store::MiningArenaRecord {
-    use qsuite_factor_store::*;
+) -> qsuite_factor_service::MiningArenaRecord {
+    use qsuite_factor_service::*;
     store
         .create_mining_arena(CreateMiningArenaInput {
             market: "cn_a",
@@ -1683,8 +1683,8 @@ fn seed_range(
         .unwrap()
 }
 
-fn seed_study(store: &FactorStore, name: &str) -> qsuite_factor_store::StudyRecord {
-    use qsuite_factor_store::*;
+fn seed_study(store: &FactorService, name: &str) -> qsuite_factor_service::StudyRecord {
+    use qsuite_factor_service::*;
     let study = store
         .create_study(CreateStudyInput {
             market: "cn_a",
@@ -1721,7 +1721,7 @@ fn seed_study(store: &FactorStore, name: &str) -> qsuite_factor_store::StudyReco
 fn study_libraries_and_mining_boundaries_are_independent() {
     let tmp = Temp::new();
     let data = fixture(&tmp.0.join("data"));
-    let store = FactorStore::open_pool_default(tmp.0.join("studies.db")).unwrap();
+    let store = FactorService::open_pool_default(tmp.0.join("studies.db")).unwrap();
     let a = seed_range(&store, "a", "2024-01-24");
     let b = seed_range(&store, "b", "2024-01-22");
     let miner = |id, end: Option<&str>| {
@@ -1752,7 +1752,7 @@ fn study_libraries_and_mining_boundaries_are_independent() {
     );
     assert!(matches!(
         miner(b.id, Some("2024-01-23")).run(&provider(), None, None),
-        Err(LlmError::Store(FactorStoreError::InvalidInput(_)))
+        Err(LlmError::Store(FactorServiceError::InvalidInput(_)))
     ));
     let mut second = miner(b.id, Some("2024-01-22"));
     assert!(
@@ -1769,8 +1769,8 @@ fn study_libraries_and_mining_boundaries_are_independent() {
     store
         .update_mining_arena(
             "b",
-            qsuite_factor_store::UpdateMiningArenaInput {
-                status: Some(qsuite_factor_store::MiningArenaStatus::Archived),
+            qsuite_factor_service::UpdateMiningArenaInput {
+                status: Some(qsuite_factor_service::MiningArenaStatus::Archived),
                 ..Default::default()
             },
         )
@@ -1778,7 +1778,7 @@ fn study_libraries_and_mining_boundaries_are_independent() {
     for resume in [None, Some(run.run_id)] {
         assert!(matches!(
             second.run(&provider(), resume, None),
-            Err(LlmError::Store(FactorStoreError::Conflict(msg))) if msg.contains("archived")
+            Err(LlmError::Store(FactorServiceError::Conflict(msg))) if msg.contains("archived")
         ));
     }
 }
@@ -1899,7 +1899,7 @@ fn sharded_multi_worker_fanout_is_bit_exact_with_single_worker() {
     let cfg = MineConfig::parse_toml(&raw).unwrap();
     let run = |sharded: bool| {
         let store =
-            FactorStore::open_pool_default(tmp.0.join(format!("gold-{sharded}.db"))).unwrap();
+            FactorService::open_pool_default(tmp.0.join(format!("gold-{sharded}.db"))).unwrap();
         seed_study(&store, "default");
         let mut seed = cfg.clone();
         seed.budget.max_rounds = 1;
@@ -2218,7 +2218,7 @@ fn exact_dedup_reuses_stashed_panels_and_recovers_from_eviction() {
 fn mid_round_stop_preserves_progress_and_resumes_remaining_candidates() {
     let tmp = Temp::new();
     let data = fixture(&tmp.0.join("data"));
-    let store = FactorStore::open_pool_default(tmp.0.join("factors.db")).unwrap();
+    let store = FactorService::open_pool_default(tmp.0.join("factors.db")).unwrap();
     seed_study(&store, "default");
     let mut config = MineConfig::parse_toml(CONFIG).unwrap();
     config.budget.max_rounds = 1;
@@ -2378,7 +2378,7 @@ impl ComputeBackend for SpyBackend {
 fn screen_warm_zero_transfer_and_needs_full_sync_recovery() {
     let tmp = Temp::new();
     let data = fixture(&tmp.0.join("data"));
-    let store = FactorStore::open_pool_default(tmp.0.join("warm.db")).unwrap();
+    let store = FactorService::open_pool_default(tmp.0.join("warm.db")).unwrap();
     let range_id = seed_range(&store, "default", "2024-01-24").id;
     let raw = CONFIG.replace("max_rounds = 2", "max_rounds = 1");
     let cfg = MineConfig::parse_toml(&raw).unwrap();
@@ -2481,7 +2481,7 @@ fn screen_warm_zero_transfer_and_needs_full_sync_recovery() {
 fn empty_history_still_screens_intra_round_candidates() {
     let tmp = Temp::new();
     let data = fixture(&tmp.0.join("data"));
-    let store = FactorStore::open_pool_default(tmp.0.join("empty.db")).unwrap();
+    let store = FactorService::open_pool_default(tmp.0.join("empty.db")).unwrap();
     let range_id = seed_range(&store, "default", "2024-01-24").id;
     let raw = CONFIG.replace("max_rounds = 2", "max_rounds = 1");
     let mut miner = MineOrchestrator::with_local_engine(
@@ -2514,7 +2514,7 @@ fn empty_history_still_screens_intra_round_candidates() {
 fn warmup_growth_across_rounds_resets_context_and_backfills() {
     let tmp = Temp::new();
     let data = fixture(&tmp.0.join("data"));
-    let store = FactorStore::open_pool_default(tmp.0.join("warmup.db")).unwrap();
+    let store = FactorService::open_pool_default(tmp.0.join("warmup.db")).unwrap();
     let range_id = seed_range(&store, "default", "2024-01-24").id;
     let mut cfg = MineConfig::parse_toml(CONFIG).unwrap();
     cfg.budget.max_rounds = 2;
@@ -2554,7 +2554,7 @@ fn warmup_growth_across_rounds_resets_context_and_backfills() {
 fn corrupt_or_missing_cas_blob_fails_explicitly() {
     let tmp = Temp::new();
     let data = fixture(&tmp.0.join("data"));
-    let store = FactorStore::open_pool_default(tmp.0.join("corrupt.db")).unwrap();
+    let store = FactorService::open_pool_default(tmp.0.join("corrupt.db")).unwrap();
     let range_id = seed_range(&store, "default", "2024-01-24").id;
     let raw = CONFIG.replace("max_rounds = 2", "max_rounds = 1");
     let cfg = MineConfig::parse_toml(&raw).unwrap();
@@ -2604,7 +2604,7 @@ fn corrupt_or_missing_cas_blob_fails_explicitly() {
 fn dry_run_builds_prompt_without_data_engine() {
     let tmp = Temp::new();
     let data = fixture(&tmp.0.join("data"));
-    let store = FactorStore::open_pool_default(tmp.0.join("dry.db")).unwrap();
+    let store = FactorService::open_pool_default(tmp.0.join("dry.db")).unwrap();
     let range_id = seed_range(&store, "default", "2024-01-24").id;
     let cfg = MineConfig::parse_toml(CONFIG).unwrap();
     let dry = MineOrchestrator::for_dry_run(&store, cfg.clone(), CONFIG.into())
@@ -2628,7 +2628,7 @@ fn supply_forecast_reports_and_clears_on_completion_and_cancellation() {
     use qsuite_worker_proto::ComputeKind;
     let tmp = Temp::new();
     let data = fixture(&tmp.0.join("data"));
-    let store = FactorStore::open_pool_default(tmp.0.join("supply.db")).unwrap();
+    let store = FactorService::open_pool_default(tmp.0.join("supply.db")).unwrap();
     let range_id = seed_range(&store, "default", "2024-01-24").id;
     let raw = CONFIG.replace("max_rounds = 2", "max_rounds = 1");
     let cfg = MineConfig::parse_toml(&raw).unwrap();
@@ -2765,7 +2765,7 @@ fn mining_feedback_window_caps_1000_rounds_and_validates_bounds() {
 
     let tmp = Temp::new();
     let data = DataStore::new(tmp.0.join("data"));
-    let store = FactorStore::open_pool_default(tmp.0.join("factors.db")).unwrap();
+    let store = FactorService::open_pool_default(tmp.0.join("factors.db")).unwrap();
     let range_id = seed_range(&store, "default", "2024-01-24").id;
     let raw = CONFIG
         .replace("feedback_window_rounds = 1", "feedback_window_rounds = 3")
@@ -2810,11 +2810,11 @@ fn mining_feedback_window_caps_1000_rounds_and_validates_bounds() {
         .unwrap()
         .1;
     store
-        .record_mining_message(qsuite_factor_store::CreateMiningMessageInput {
+        .record_mining_message(qsuite_factor_service::CreateMiningMessageInput {
             run_id: summary.run_id,
             round_no: 1001,
             seq: max_seq + 1,
-            role: qsuite_factor_store::MiningMessageRole::Assistant,
+            role: qsuite_factor_service::MiningMessageRole::Assistant,
             content: r#"{"candidates":[]}"#,
             reasoning_content: None,
             parse_error: None,

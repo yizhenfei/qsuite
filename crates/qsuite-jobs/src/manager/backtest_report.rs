@@ -1078,7 +1078,7 @@ fn slice_utf8_chunk(text: &str, offset: u64, limit: u64) -> LogChunk {
 impl JobManager {
     fn load_benchmark_returns_for_study(
         &self,
-        study: &qsuite_factor_store::StudyRecord,
+        study: &qsuite_factor_service::StudyRecord,
     ) -> BTreeMap<String, BTreeMap<TradeDate, f64>> {
         if study.market != "cn_a" {
             return BTreeMap::new();
@@ -1133,7 +1133,7 @@ impl JobManager {
                 "top_dd must be between 1 and {MAX_TOP_DD}"
             )));
         }
-        let study = self.factor_store().resolve_study(Some(study_target))?;
+        let study = self.factor_service().resolve_study(Some(study_target))?;
         let store = self.backtest_store();
         let target =
             store.resolve_target_in_study(study.id, study.current_segment_seq, exp_target)?;
@@ -1276,7 +1276,7 @@ impl JobManager {
             .baseline
             .clone()
             .unwrap_or_else(|| req.targets[0].clone());
-        let study = self.factor_store().resolve_study(Some(study_target))?;
+        let study = self.factor_service().resolve_study(Some(study_target))?;
         let store = self.backtest_store();
 
         struct ResolvedEntry {

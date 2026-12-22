@@ -462,7 +462,7 @@ impl TaskExecutor for CombineExecutor {
                 }
                 let mut retry = manager.inner.retry_signal.subscribe();
                 let run = manager
-                    .blocking(move |m| Ok(m.factor_store().get_study_combine_run(id)?.run))
+                    .blocking(move |m| Ok(m.factor_service().get_study_combine_run(id)?.run))
                     .await?;
                 let Some(delay) = manager.combine_attempt(run, &mut shutdown).await? else {
                     break;
@@ -1058,7 +1058,7 @@ impl TaskManager {
             if next == Cancelled {
                 match task.kind {
                     TaskKind::Curation => {
-                        FactorStore::fail_curation_run_for_task_in(tx, id, "cancelled")?;
+                        FactorService::fail_curation_run_for_task_in(tx, id, "cancelled")?;
                     }
                     TaskKind::Seed => {
                         tx.execute(
@@ -1128,7 +1128,10 @@ impl TaskManager {
         self.db_pool().write_tx(|tx|{
             let paths=tx.prepare("SELECT j.task_id FROM jobs j JOIN tasks t USING(task_id) WHERE t.status='running'")?.query_map([],|r|r.get(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
             let stamp=now();
-            tx.execute("UPDATE factor_curation_runs SET status='failed',error_message='interrupted by restart',finished_at=? WHERE status='running'",[&stamp])?;
+            qsuite_factor_service::FactorCurationService::fail_running_runs_in(
+                tx,
+                "interrupted by restart",
+            )?;
             tx.execute("UPDATE tasks SET run_epoch=run_epoch+1,state_version=state_version+1,updated_at=?1,wait_reason=NULL,wait_started_at=NULL,
                stage=CASE status WHEN 'pausing' THEN '已暂停' ELSE stage END,
                finished_at=CASE WHEN status='cancelling' THEN ?1 END,
@@ -1343,7 +1346,7 @@ impl TaskManager {
                     } else {
                         "failed"
                     };
-                    FactorStore::fail_curation_run_for_task_in(tx, id, msg)?;
+                    FactorService::fail_curation_run_for_task_in(tx, id, msg)?;
                 }
                 (TaskKind::Seed, Cancelled) => {
                     tx.execute(
@@ -1389,7 +1392,7 @@ fn checkpoint_inputs(kind: TaskKind, checkpoint: &TaskCheckpoint) -> Result<serd
             inputs.remove("orthogonal");
         }
         if matches!(kind, TaskKind::Gru | TaskKind::Combine) {
-            inputs.remove(qsuite_factor_store::SHARD_CHECKPOINT_KEY);
+            inputs.remove(qsuite_factor_service::SHARD_CHECKPOINT_KEY);
         }
     }
     Ok(cursor)
@@ -1602,8 +1605,8 @@ impl TaskManager {
                         [task_id],
                         |r| r.get(0),
                     )?;
-                    let range = FactorStore::resolve_mining_arena_in(tx, &arena_id.to_string())?;
-                    if range.status != qsuite_factor_store::MiningArenaStatus::Active {
+                    let range = FactorService::resolve_mining_arena_in(tx, &arena_id.to_string())?;
+                    if range.status != qsuite_factor_service::MiningArenaStatus::Active {
                         return Err(conflict(task_id));
                     }
                     tx.execute(
@@ -1706,9 +1709,9 @@ impl TaskManager {
             let stamp=now();
             let new=TaskStore::create_task_with_submitter_in(tx,old.kind,&old.title,old.study_id,old.priority,Some(id),actor.submitted_by(),&stamp)?;
             if let Some(study)=old.study_id{
-                let study=FactorStore::resolve_study_in(tx,Some(&study.to_string()))?;
+                let study=FactorService::resolve_study_in(tx,Some(&study.to_string()))?;
                 if study.status!=StudyStatus::Active{return Err(conflict(id))}
-                if old.kind==TaskKind::FactorSet && !qsuite_factor_store::is_editable_study(&study){return Err(conflict(id))}
+                if old.kind==TaskKind::FactorSet && !qsuite_factor_service::is_editable_study(&study){return Err(conflict(id))}
                 if matches!(old.kind, TaskKind::Gru | TaskKind::Combine) && !study.is_phase_active(PhaseKind::FactorCombine){return Err(conflict(id))}
                 let table = match old.kind {
                     TaskKind::Gru => Some("gru_mining_runs"),
@@ -1729,8 +1732,8 @@ impl TaskManager {
                     _ => None,
                 };
                 if let Some(rid) = arena_id {
-                    let range = FactorStore::resolve_mining_arena_in(tx, &rid.to_string())?;
-                    if range.status != qsuite_factor_store::MiningArenaStatus::Active {
+                    let range = FactorService::resolve_mining_arena_in(tx, &rid.to_string())?;
+                    if range.status != qsuite_factor_service::MiningArenaStatus::Active {
                         return Err(conflict(id));
                     }
                 } else if matches!(old.kind, TaskKind::Mining | TaskKind::Gru | TaskKind::Gp | TaskKind::FactorEval) {
@@ -1781,7 +1784,7 @@ impl TaskManager {
                     SELECT ?1,study_id,segment_seq,options_json FROM study_seed_runs WHERE task_id=?3")
                 }
                 TaskKind::Combine=>{
-                    let orig_name = FactorStore::prepare_combine_retry_in(tx, id)?;
+                    let orig_name = FactorService::prepare_combine_retry_in(tx, id)?;
                     let resolved_name=match orig_name.as_deref(){
                         Some(name)=>Some(resolve_retry_name(tx,name,|db,candidate|{
                             Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM factors WHERE name=?1) OR EXISTS(SELECT 1 FROM study_combine_runs r JOIN tasks t ON t.task_id=r.task_id WHERE r.target_name=?1 AND t.status IN ('queued','running','pausing','paused'))",[candidate],|r|r.get(0))?)
@@ -1820,7 +1823,7 @@ impl TaskManager {
                         [id],
                         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                     )?;
-                    let study = FactorStore::resolve_study_in(tx, Some(&study_id.to_string()))?;
+                    let study = FactorService::resolve_study_in(tx, Some(&study_id.to_string()))?;
                     if study.status != StudyStatus::Active || segment_seq > study.current_segment_seq {
                         return Err(conflict(id));
                     }
@@ -2043,7 +2046,7 @@ fn reconcile_seed_curation_prereqs_in(tx: &Transaction<'_>) -> Result<()> {
                 let options = crate::CurationParams {
                     market: qsuite_core::MarketDomain::CnA,
                     anchor_config: None,
-                    mode: qsuite_factor_store::CurationRunMode::Incremental,
+                    mode: qsuite_factor_service::CurationRunMode::Incremental,
                     batch_size: None,
                 };
                 crate::store::Store::insert_curation_task_in(
@@ -2071,17 +2074,17 @@ fn reconcile_seed_curation_prereqs_in(tx: &Transaction<'_>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use qsuite_factor_store::{
-        CreateStudyInput, FactorStore, PhaseKind, StudyPhaseBinding, StudySeedOptions,
+    use qsuite_factor_service::{
+        CreateStudyInput, FactorService, PhaseKind, StudyPhaseBinding, StudySeedOptions,
         StudySegmentInput,
     };
     use qsuite_storage::{PathSource, StorageLayout, StorageSettings};
 
     fn create_test_study(
-        factors: &FactorStore,
+        factors: &FactorService,
         name: &str,
         set_default: bool,
-    ) -> qsuite_factor_store::StudyRecord {
+    ) -> qsuite_factor_service::StudyRecord {
         factors
             .create_study(CreateStudyInput {
                 market: "cn_a",
@@ -2095,7 +2098,7 @@ mod tests {
                 neutralize: "none",
                 exec_price: "open",
                 ignore_discovery_watermark: false,
-                holdout_policy: qsuite_factor_store::HoldoutCombinePolicy::default(),
+                holdout_policy: qsuite_factor_service::HoldoutCombinePolicy::default(),
                 set_default,
                 segments: &[StudySegmentInput {
                     name: "train".into(),
@@ -2115,34 +2118,36 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let layout = StorageLayout::new(dir.path().to_path_buf(), PathSource::Cli);
         let store = crate::store::Store::open(&layout, &StorageSettings::default(), false).unwrap();
-        let factors = FactorStore::from_pool(store.pool().clone());
+        let factors = FactorService::from_pool(store.pool().clone());
 
         let study1 = create_test_study(&factors, "s-auto-1", true);
         let mk = |name: &str, expr: &str| {
             let checked =
                 qsuite_factor::compile_expr(qsuite_core::MarketDomain::CnA, expr).unwrap();
             let outcome = factors
-                .create_factor(qsuite_factor_store::CreateFactorCmd {
+                .create_factor(qsuite_factor_service::CreateFactorCmd {
                     market: qsuite_core::MarketDomain::CnA,
                     name: Some(name),
                     description: None,
-                    definition: qsuite_factor_store::FactorDefinition::Expr {
+                    definition: qsuite_factor_service::FactorDefinition::Expr {
                         checked: &checked,
                         parents: &[],
                     },
-                    origin: qsuite_factor_store::FactorCreateOrigin::Manual { watermark: None },
-                    on_duplicate: qsuite_factor_store::DuplicatePolicy::RejectExisting,
+                    origin: qsuite_factor_service::FactorCreateOrigin::Manual { watermark: None },
+                    on_duplicate: qsuite_factor_service::DuplicatePolicy::RejectExisting,
                 })
                 .unwrap();
             let f = match outcome {
-                qsuite_factor_store::CreateFactorOutcome::Created { factor }
-                | qsuite_factor_store::CreateFactorOutcome::ReusedExisting { factor, .. } => factor,
+                qsuite_factor_service::CreateFactorOutcome::Created { factor }
+                | qsuite_factor_service::CreateFactorOutcome::ReusedExisting { factor, .. } => {
+                    factor
+                }
             };
             factors
                 .attach_factor_to_study(
                     study1.id,
                     f.id,
-                    qsuite_factor_store::StudyFactorOrigin::Manual,
+                    qsuite_factor_service::StudyFactorOrigin::Manual,
                 )
                 .unwrap()
         };
@@ -2253,7 +2258,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let layout = StorageLayout::new(dir.path().to_path_buf(), PathSource::Cli);
         let manager = TaskManager::new(crate::JobsConfig::new(layout)).unwrap();
-        let factors = manager.factor_store();
+        let factors = manager.factor_service();
         let study = factors
             .create_study(CreateStudyInput {
                 market: "cn_a",
@@ -2267,7 +2272,7 @@ mod tests {
                 neutralize: "none",
                 exec_price: "open",
                 ignore_discovery_watermark: false,
-                holdout_policy: qsuite_factor_store::HoldoutCombinePolicy::default(),
+                holdout_policy: qsuite_factor_service::HoldoutCombinePolicy::default(),
                 set_default: false,
                 segments: &[StudySegmentInput {
                     name: "train".into(),
@@ -2293,21 +2298,21 @@ mod tests {
             )
             .unwrap();
             let outcome = factors
-                .create_factor(qsuite_factor_store::CreateFactorCmd {
+                .create_factor(qsuite_factor_service::CreateFactorCmd {
                     market: qsuite_core::MarketDomain::CnA,
                     name: None,
                     description: None,
-                    definition: qsuite_factor_store::FactorDefinition::Expr {
+                    definition: qsuite_factor_service::FactorDefinition::Expr {
                         checked: &checked,
                         parents: &[],
                     },
-                    origin: qsuite_factor_store::FactorCreateOrigin::Manual { watermark: None },
-                    on_duplicate: qsuite_factor_store::DuplicatePolicy::RejectExisting,
+                    origin: qsuite_factor_service::FactorCreateOrigin::Manual { watermark: None },
+                    on_duplicate: qsuite_factor_service::DuplicatePolicy::RejectExisting,
                 })
                 .unwrap();
             let id = match outcome {
-                qsuite_factor_store::CreateFactorOutcome::Created { factor }
-                | qsuite_factor_store::CreateFactorOutcome::ReusedExisting { factor, .. } => {
+                qsuite_factor_service::CreateFactorOutcome::Created { factor }
+                | qsuite_factor_service::CreateFactorOutcome::ReusedExisting { factor, .. } => {
                     factor.id
                 }
             };
@@ -2315,7 +2320,7 @@ mod tests {
                 .attach_factor_to_study(
                     study.id,
                     id,
-                    qsuite_factor_store::StudyFactorOrigin::Manual,
+                    qsuite_factor_service::StudyFactorOrigin::Manual,
                 )
                 .unwrap();
         }
@@ -2331,7 +2336,7 @@ mod tests {
             .unwrap();
 
         let gru_run = factors
-            .create_gru_mining_run(qsuite_factor_store::CreateGruMiningRunInput {
+            .create_gru_mining_run(qsuite_factor_service::CreateGruMiningRunInput {
                 mining_arena_id: None,
                 study_id: Some(study.id),
                 segment_seq: Some(1),
@@ -2343,7 +2348,7 @@ mod tests {
         let combine_run = factors
             .create_study_combine_run(
                 Some(&study.id.to_string()),
-                &qsuite_factor_store::CreateStudyCombineRunInput::default(),
+                &qsuite_factor_service::CreateStudyCombineRunInput::default(),
             )
             .unwrap();
 

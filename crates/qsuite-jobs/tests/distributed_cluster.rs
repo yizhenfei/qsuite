@@ -4,7 +4,7 @@ mod common;
 mod expressions;
 use common::*;
 use expressions::add_expressions;
-use qsuite_factor_store::FactorStore;
+use qsuite_factor_service::FactorService;
 use qsuite_jobs::{
     CostPolicy, Job, JobManager, JobStatus, JobsConfig, SubmitMiningJobRequest,
     UpdateSiteSettingsInput,
@@ -28,13 +28,13 @@ mod worker;
 use worker::binary;
 #[tokio::test]
 async fn scheduler_runs_curation_and_seed_without_llm() {
-    use qsuite_factor_store::{CurationRunMode, CurationRunStatus};
+    use qsuite_factor_service::{CurationRunMode, CurationRunStatus};
     use qsuite_jobs::{JobManager, JobsConfig};
     let server = Server::new(0).await;
     let mut cfg =
         JobsConfig::new(qsuite_storage::config::resolve(Some(server.path.clone())).unwrap());
     cfg.qworker_bin = binary();
-    let store = FactorStore::open_pool_default(cfg.layout.db_path()).unwrap();
+    let store = FactorService::open_pool_default(cfg.layout.db_path()).unwrap();
     let study = seed_study(&store, "baseline");
     let stale = store
         .start_curation_run(CurationRunMode::Incremental)
@@ -93,10 +93,10 @@ async fn wait(mut condition: impl FnMut() -> bool) {
 impl Cluster {
     async fn start(server: &Server, local: usize) -> Self {
         let layout = qsuite_storage::config::resolve(Some(server.path.clone())).unwrap();
-        let store = FactorStore::open_pool_default(layout.db_path()).unwrap();
+        let store = FactorService::open_pool_default(layout.db_path()).unwrap();
         if matches!(
             store.resolve_study(Some("default")),
-            Err(qsuite_factor_store::FactorStoreError::StudyNotFound(_))
+            Err(qsuite_factor_service::FactorServiceError::StudyNotFound(_))
         ) {
             seed_study(&store, "default");
         }
@@ -776,7 +776,7 @@ echo '{{"type":"turn.completed","usage":{{"input_tokens":55,"cached_input_tokens
     cluster.finish().await;
 }
 
-use qsuite_factor_store::{
+use qsuite_factor_service::{
     CurateOptions, CurationRunMode, CurationRunStatus, StudySeedOptions, StudySeedRunStatus,
 };
 use qsuite_jobs::BackgroundTaskStatus as BgStatus;
@@ -850,7 +850,7 @@ async fn background_zero_slots_drain_while_waiting() {
         m.task_view(id).unwrap().stage.as_deref(),
         Some("服务重启待自动续跑")
     );
-    let store = FactorStore::open_pool_default(m.layout().db_path()).unwrap();
+    let store = FactorService::open_pool_default(m.layout().db_path()).unwrap();
     let partial = &store.list_curation_runs(1).unwrap()[0];
     assert_eq!(partial.status, CurationRunStatus::Failed);
     assert_eq!(partial.error_message.as_deref(), Some("drain_requested"));
@@ -862,7 +862,7 @@ async fn two_workers_run_curation_with_forecast_and_core_accounting() {
     let server = Server::new(0).await;
     let cluster = Cluster::start(&server, 0).await;
     let manager = &cluster.manager;
-    let store = FactorStore::open_pool_default(manager.layout().db_path()).unwrap();
+    let store = FactorService::open_pool_default(manager.layout().db_path()).unwrap();
     add_expressions(&store, 62);
     // Seed 2 algebraically equivalent expressions so wave 1 defers 1 colliding
     // `oriented_canonical_hash` item to wave 2, keeping forecast supply > 0 during wave 1.
@@ -946,7 +946,7 @@ async fn distributed_background_curation_wait_pause_drain_and_resume() {
     let server = Server::new(0).await;
     let cluster = Cluster::start(&server, 0).await;
     let m = cluster.manager.clone();
-    let store = FactorStore::open_pool_default(m.layout().db_path()).unwrap();
+    let store = FactorService::open_pool_default(m.layout().db_path()).unwrap();
     add_expressions(&store, TOTAL);
     let id = m
         .trigger_curation_with_batch_size(CurationRunMode::FullRebuild, Some(1), false)
@@ -1031,7 +1031,7 @@ async fn distributed_background_curation_wait_pause_drain_and_resume() {
         TOTAL - drained_done
     );
     check_cache(m, ["resume-a", "resume-b"]);
-    let reference = FactorStore::open_pool_default(server.dir.path().join("single.db")).unwrap();
+    let reference = FactorService::open_pool_default(server.dir.path().join("single.db")).unwrap();
     seed_study(&reference, "default");
     add_expressions(&reference, TOTAL);
     let mut data =
@@ -1053,7 +1053,7 @@ async fn distributed_background_curation_wait_pause_drain_and_resume() {
         serde_json::to_value(&single.detail).unwrap()
     );
     for n in 1..=TOTAL {
-        let get = |s: &FactorStore| s.get_factor_curation(&n.to_string()).unwrap().unwrap();
+        let get = |s: &FactorService| s.get_factor_curation(&n.to_string()).unwrap().unwrap();
         let actual = get(&store);
         let expected = get(&reference);
         assert_eq!(actual.verdict, expected.verdict, "factor {n}");
@@ -1065,11 +1065,11 @@ async fn distributed_background_curation_wait_pause_drain_and_resume() {
 
 #[tokio::test]
 async fn failed_factor_set_retry_inherits_only_matching_committed_waves() {
-    use qsuite_factor_store::FactorStoreError;
+    use qsuite_factor_service::FactorServiceError;
     use qsuite_storage::tasks::TaskStatus;
     let server = Server::with_stocks(0, 40).await;
     let layout = qsuite_storage::config::resolve(Some(server.path.clone())).unwrap();
-    let store = FactorStore::open_pool_default(layout.db_path()).unwrap();
+    let store = FactorService::open_pool_default(layout.db_path()).unwrap();
     let study = seed_study(&store, "default");
     store.write_tx(|tx| {
         for id in 1..=258 {
@@ -1107,12 +1107,12 @@ async fn failed_factor_set_retry_inherits_only_matching_committed_waves() {
             None,
             &mut |stage, done, _| {
                 if stage == "正交去重" && done == 256 {
-                    return Err(FactorStoreError::Storage("test failure".into()));
+                    return Err(FactorServiceError::Storage("test failure".into()));
                 }
                 Ok(())
             },
         );
-        assert!(matches!(result,Err(FactorStoreError::Storage(s)) if s=="test failure"));
+        assert!(matches!(result,Err(FactorServiceError::Storage(s)) if s=="test failure"));
         let cursor=store.write_tx(|tx| {
             tx.execute("UPDATE tasks SET status='failed' WHERE task_id=?",[id])?;
             if name=="changed" {
@@ -1170,7 +1170,7 @@ async fn factor_set_distributed_exact_matches_single_worker_history_and_fold_cou
     let server = Server::with_stocks(0, 40).await;
     let cluster = Cluster::start(&server, 0).await;
     let m = &cluster.manager;
-    let store = FactorStore::open_pool_default(m.layout().db_path()).unwrap();
+    let store = FactorService::open_pool_default(m.layout().db_path()).unwrap();
     add_expressions(&store, 24);
     seed_study(&store, "orthogonal");
     let (_a, _b) = tokio::join!(
@@ -1264,7 +1264,7 @@ async fn distributed_seed_fanout_and_spot_disconnect() {
     let server = Server::with_stocks(0, 40).await;
     let cluster = Cluster::start(&server, 0).await;
     let m = &cluster.manager;
-    let store = FactorStore::open_pool_default(m.layout().db_path()).unwrap();
+    let store = FactorService::open_pool_default(m.layout().db_path()).unwrap();
     const TOTAL: usize = 48;
     add_expressions(&store, TOTAL);
     seed_study(&store, "destination");
@@ -1321,7 +1321,7 @@ async fn seed_task_records_worker_wait_reason_until_remote_worker_connects() {
     let server = Server::with_stocks(0, 40).await;
     let cluster = Cluster::start(&server, 0).await;
     let m = &cluster.manager;
-    let store = FactorStore::open_pool_default(m.layout().db_path()).unwrap();
+    let store = FactorService::open_pool_default(m.layout().db_path()).unwrap();
     add_expressions(&store, 12);
     seed_study(&store, "destination");
     let run = m
@@ -1405,7 +1405,7 @@ async fn seed_batches_are_independent_of_thread_capacity() {
         }
     }
     let server = Server::with_stocks(0, 40).await;
-    let store = FactorStore::open_pool_default(server.dir.path().join("resize.db")).unwrap();
+    let store = FactorService::open_pool_default(server.dir.path().join("resize.db")).unwrap();
     seed_study(&store, "source");
     add_expressions(&store, 325);
     seed_study(&store, "target");
@@ -1427,7 +1427,7 @@ async fn seed_batches_are_independent_of_thread_capacity() {
 #[tokio::test]
 async fn cached_sync_requests_only_missing_outputs() {
     use qsuite_eval::{EvalConfig, NeutralizeMode, UniverseSpec};
-    use qsuite_factor_store::StudySeedExecutionOutcome;
+    use qsuite_factor_service::StudySeedExecutionOutcome;
     use qsuite_mining::ShardedComputeBackend;
     struct Recording {
         inner: ShardedComputeBackend,
@@ -1452,7 +1452,7 @@ async fn cached_sync_requests_only_missing_outputs() {
     }
 
     let server = Server::with_stocks(0, 40).await;
-    let store = FactorStore::open_pool_default(server.dir.path().join("cache.db")).unwrap();
+    let store = FactorService::open_pool_default(server.dir.path().join("cache.db")).unwrap();
     seed_study(&store, "source");
     add_expressions(&store, 4);
     let mut backend = Recording {
@@ -1540,11 +1540,11 @@ async fn cached_sync_requests_only_missing_outputs() {
 
 #[tokio::test]
 async fn remote_combine_progress_and_holdout_use_cas_without_local_capacity() {
-    use qsuite_factor_store::*;
+    use qsuite_factor_service::*;
     let server = Server::with_stocks(0, 40).await;
     let cluster = Cluster::start(&server, 0).await;
     let m = &cluster.manager;
-    let store = m.factor_store();
+    let store = m.factor_service();
     let study = store
         .create_study(CreateStudyInput {
             market: "cn_a",
@@ -1558,7 +1558,7 @@ async fn remote_combine_progress_and_holdout_use_cas_without_local_capacity() {
             neutralize: "market",
             exec_price: "open",
             ignore_discovery_watermark: false,
-            holdout_policy: qsuite_factor_store::HoldoutCombinePolicy::default(),
+            holdout_policy: qsuite_factor_service::HoldoutCombinePolicy::default(),
             set_default: false,
             segments: &[
                 StudySegmentInput {
@@ -1796,11 +1796,11 @@ async fn remote_combine_progress_and_holdout_use_cas_without_local_capacity() {
 
 #[tokio::test]
 async fn post_advance_lgbm_eval_recovers_after_daemon_restart_without_workers() {
-    use qsuite_factor_store::*;
+    use qsuite_factor_service::*;
     let server = Server::with_stocks(0, 40).await;
     let cluster = Cluster::start(&server, 0).await;
     let m = &cluster.manager;
-    let store = m.factor_store();
+    let store = m.factor_service();
     let study = store
         .create_study(CreateStudyInput {
             market: "cn_a",
@@ -1814,7 +1814,7 @@ async fn post_advance_lgbm_eval_recovers_after_daemon_restart_without_workers() 
             neutralize: "market",
             exec_price: "open",
             ignore_discovery_watermark: false,
-            holdout_policy: qsuite_factor_store::HoldoutCombinePolicy::default(),
+            holdout_policy: qsuite_factor_service::HoldoutCombinePolicy::default(),
             set_default: false,
             segments: &[
                 StudySegmentInput {
@@ -1917,7 +1917,7 @@ async fn post_advance_lgbm_eval_recovers_after_daemon_restart_without_workers() 
 
     let restarted = Cluster::start(&server, 0).await;
     let rm = &restarted.manager;
-    let rstore = rm.factor_store();
+    let rstore = rm.factor_service();
     wait(|| rm.scheduler_demand().scalable_core_secs() > 0.).await;
 
     let mut holdout_worker = restarted.remote("holdout_recovered", 2).await;
@@ -2001,7 +2001,7 @@ async fn seed_stream_commits_prefix_while_second_worker_is_busy() {
     let server = Server::with_stocks(0, 40).await;
     let cluster = Cluster::start(&server, 0).await;
     let m = &cluster.manager;
-    let store = FactorStore::open_pool_default(m.layout().db_path()).unwrap();
+    let store = FactorService::open_pool_default(m.layout().db_path()).unwrap();
     let db = rusqlite::Connection::open(store.path()).unwrap();
     add_expressions(&store, 325);
     seed_study(&store, "stream");
@@ -2155,7 +2155,7 @@ async fn auto_flip_sign_negative_rank_ic_completes_over_worker_cluster() {
 
 #[tokio::test]
 async fn tight_memory_worker_queues_concurrent_backtests_bit_exact() {
-    use qsuite_factor_store::*;
+    use qsuite_factor_service::*;
     // Offline distributed_cluster.rs has no compiled strategy cdylib fixture, so this
     // exercises 8 concurrent RunCombine tasks through the full JobManager + WorkerCluster
     // + real 512 MiB / 1-slot qworker admission path and checks bit-exact parity.
@@ -2165,7 +2165,7 @@ async fn tight_memory_worker_queues_concurrent_backtests_bit_exact() {
         .remote_with_limits("tight512", 2, Some(512), Some(1))
         .await;
     let m = &cluster.manager;
-    let store = m.factor_store();
+    let store = m.factor_service();
     let db = rusqlite::Connection::open(store.path()).unwrap();
 
     let make_study = |name: &str| {
@@ -2182,7 +2182,7 @@ async fn tight_memory_worker_queues_concurrent_backtests_bit_exact() {
                 neutralize: "market",
                 exec_price: "open",
                 ignore_discovery_watermark: false,
-                holdout_policy: qsuite_factor_store::HoldoutCombinePolicy::default(),
+                holdout_policy: qsuite_factor_service::HoldoutCombinePolicy::default(),
                 set_default: false,
                 segments: &[StudySegmentInput {
                     name: "train".into(),
@@ -2324,12 +2324,12 @@ async fn tight_memory_worker_queues_concurrent_backtests_bit_exact() {
 
 #[tokio::test]
 async fn sharded_combine_across_two_workers_matches_single_worker_bit_for_bit() {
-    use qsuite_factor_store::*;
+    use qsuite_factor_service::*;
     let server = Server::with_stocks(0, 40).await;
     let cluster = Cluster::start(&server, 0).await;
     let w1 = cluster.remote("shard-a", 4).await;
     let m = &cluster.manager;
-    let store = m.factor_store();
+    let store = m.factor_service();
     let db = rusqlite::Connection::open(store.path()).unwrap();
 
     let make_study = |name: &str| {
@@ -2346,7 +2346,7 @@ async fn sharded_combine_across_two_workers_matches_single_worker_bit_for_bit() 
                 neutralize: "market",
                 exec_price: "open",
                 ignore_discovery_watermark: false,
-                holdout_policy: qsuite_factor_store::HoldoutCombinePolicy::default(),
+                holdout_policy: qsuite_factor_service::HoldoutCombinePolicy::default(),
                 set_default: false,
                 segments: &[StudySegmentInput {
                     name: "train".into(),
@@ -2495,7 +2495,7 @@ async fn sharded_combine_across_two_workers_matches_single_worker_bit_for_bit() 
 
 #[tokio::test]
 async fn sharded_gru_across_two_workers_matches_single_worker_bit_for_bit() {
-    use qsuite_factor_store::*;
+    use qsuite_factor_service::*;
     use qsuite_factor_types::gru::{
         BuiltinFeatureSet, DevicePreference, FeaturePreprocess, GruHyperParams, GruLoss,
         GruTrainConfig, LabelMode, WindowMode,
@@ -2505,7 +2505,7 @@ async fn sharded_gru_across_two_workers_matches_single_worker_bit_for_bit() {
     let cluster = Cluster::start(&server, 0).await;
     let w1 = cluster.remote("gru-shard-a", 4).await;
     let m = &cluster.manager;
-    let store = m.factor_store();
+    let store = m.factor_service();
     let db = rusqlite::Connection::open(store.path()).unwrap();
 
     let make_study = |name: &str| -> (StudyRecord, i64) {
@@ -2522,7 +2522,7 @@ async fn sharded_gru_across_two_workers_matches_single_worker_bit_for_bit() {
                 neutralize: "market",
                 exec_price: "open",
                 ignore_discovery_watermark: false,
-                holdout_policy: qsuite_factor_store::HoldoutCombinePolicy::default(),
+                holdout_policy: qsuite_factor_service::HoldoutCombinePolicy::default(),
                 set_default: false,
                 segments: &[StudySegmentInput {
                     name: "train".into(),
@@ -2698,7 +2698,7 @@ async fn sharded_gru_across_two_workers_matches_single_worker_bit_for_bit() {
 
 #[tokio::test]
 async fn sharded_gru_and_combine_validate_checkpoints_across_restart() {
-    use qsuite_factor_store::*;
+    use qsuite_factor_service::*;
     use qsuite_factor_types::gru::{
         BuiltinFeatureSet, DevicePreference, FeaturePreprocess, GruHyperParams, GruLoss,
         GruTrainConfig, LabelMode, WindowMode,
@@ -2709,7 +2709,7 @@ async fn sharded_gru_and_combine_validate_checkpoints_across_restart() {
     let cluster = Cluster::start(&server, 0).await;
     let w1 = cluster.remote("ckpt-w1", 4).await;
     let m = &cluster.manager;
-    let store = m.factor_store();
+    let store = m.factor_service();
     let db = rusqlite::Connection::open(store.path()).unwrap();
 
     let study = store
@@ -2725,7 +2725,7 @@ async fn sharded_gru_and_combine_validate_checkpoints_across_restart() {
             neutralize: "market",
             exec_price: "open",
             ignore_discovery_watermark: false,
-            holdout_policy: qsuite_factor_store::HoldoutCombinePolicy::default(),
+            holdout_policy: qsuite_factor_service::HoldoutCombinePolicy::default(),
             set_default: false,
             segments: &[StudySegmentInput {
                 name: "train".into(),
@@ -2909,13 +2909,13 @@ async fn sharded_gru_and_combine_validate_checkpoints_across_restart() {
 }
 
 fn __test_create_in_study(
-    store: &qsuite_factor_store::FactorStore,
+    store: &qsuite_factor_service::FactorService,
     study_id: i64,
     name: Option<&str>,
     description: Option<&str>,
     expr_toml: &str,
     parents: &[String],
-) -> qsuite_factor_store::FactorRecord {
+) -> qsuite_factor_service::FactorRecord {
     let study = store.resolve_study(Some(&study_id.to_string())).unwrap();
     let market = study.market.parse::<qsuite_core::MarketDomain>().unwrap();
     let checked = qsuite_factor::compile_expr(market, expr_toml).unwrap();
@@ -2924,23 +2924,27 @@ fn __test_create_in_study(
         .map(|p| store.resolve_factor_id(market, p).unwrap())
         .collect();
     let outcome = store
-        .create_factor(qsuite_factor_store::CreateFactorCmd {
+        .create_factor(qsuite_factor_service::CreateFactorCmd {
             market,
             name,
             description,
-            definition: qsuite_factor_store::FactorDefinition::Expr {
+            definition: qsuite_factor_service::FactorDefinition::Expr {
                 checked: &checked,
                 parents: &parent_ids,
             },
-            origin: qsuite_factor_store::FactorCreateOrigin::Manual { watermark: None },
-            on_duplicate: qsuite_factor_store::DuplicatePolicy::ReuseOriented,
+            origin: qsuite_factor_service::FactorCreateOrigin::Manual { watermark: None },
+            on_duplicate: qsuite_factor_service::DuplicatePolicy::ReuseOriented,
         })
         .unwrap();
     let id = match outcome {
-        qsuite_factor_store::CreateFactorOutcome::Created { factor }
-        | qsuite_factor_store::CreateFactorOutcome::ReusedExisting { factor, .. } => factor.id,
+        qsuite_factor_service::CreateFactorOutcome::Created { factor }
+        | qsuite_factor_service::CreateFactorOutcome::ReusedExisting { factor, .. } => factor.id,
     };
     store
-        .attach_factor_to_study(study_id, id, qsuite_factor_store::StudyFactorOrigin::Manual)
+        .attach_factor_to_study(
+            study_id,
+            id,
+            qsuite_factor_service::StudyFactorOrigin::Manual,
+        )
         .unwrap()
 }

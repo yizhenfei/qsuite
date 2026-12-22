@@ -2,7 +2,7 @@
 use CurationVerdict::*;
 use qsuite_core::TradeDate;
 use qsuite_eval::*;
-use qsuite_factor_store::{curation::*, *};
+use qsuite_factor_service::*;
 use qsuite_worker_proto::{CURATION_FP as FP, *};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
@@ -11,17 +11,17 @@ use std::{
     time::Instant,
 };
 
-type Result<T> = std::result::Result<T, FactorStoreError>;
+type Result<T> = std::result::Result<T, FactorServiceError>;
 fn parse_stored<T: std::str::FromStr>(value: String) -> Result<T>
 where
     T::Err: std::fmt::Display,
 {
     value
         .parse::<T>()
-        .map_err(|e| FactorStoreError::Storage(e.to_string()))
+        .map_err(|e| FactorServiceError::Storage(e.to_string()))
 }
-fn invalid(msg: impl ToString) -> FactorStoreError {
-    FactorStoreError::InvalidInput(msg.to_string())
+fn invalid(msg: impl ToString) -> FactorServiceError {
+    FactorServiceError::InvalidInput(msg.to_string())
 }
 
 mod combine;
@@ -89,7 +89,7 @@ pub trait FactorResearchExt {
         stop: Option<&AtomicBool>,
     ) -> Result<StudySeedExecutionOutcome>;
 }
-impl FactorResearchExt for FactorStore {
+impl FactorResearchExt for FactorService {
     fn execute_study_factor_set_build_with_backend(
         &self,
         task_id: i64,
@@ -242,7 +242,7 @@ pub mod test_support {
         ) -> Result<StudySeedExecutionOutcome>;
     }
 
-    impl FactorResearchTestExt for FactorStore {
+    impl FactorResearchTestExt for FactorService {
         fn execute_study_factor_set_build(
             &self,
             task_id: i64,
@@ -330,9 +330,9 @@ pub mod test_support {
                 Ok(StudySeedExecutionOutcome::Completed(run)) => {
                     run.report.ok_or_else(|| invalid("missing seed report"))
                 }
-                Ok(StudySeedExecutionOutcome::Interrupted) => {
-                    Err(FactorStoreError::Conflict("study seed interrupted".into()))
-                }
+                Ok(StudySeedExecutionOutcome::Interrupted) => Err(FactorServiceError::Conflict(
+                    "study seed interrupted".into(),
+                )),
                 Err(err) => {
                     self.record_study_seed_run_failure(run.id, &err.to_string(), true)?;
                     Err(err)
@@ -355,13 +355,13 @@ pub mod test_support {
 }
 #[cfg(test)]
 mod tests;
-fn proto_error(error: ProtoError) -> FactorStoreError {
+fn proto_error(error: ProtoError) -> FactorServiceError {
     match error {
-        ProtoError::Cancelled => FactorStoreError::Interrupted("paused".into()),
-        ProtoError::Factor(e) => FactorStoreError::Factor(e),
-        ProtoError::Eval(e) => FactorStoreError::Storage(e.to_string()),
-        ProtoError::Parse(s) | ProtoError::Config(s) => FactorStoreError::InvalidInput(s),
-        other => FactorStoreError::Storage(other.to_string()),
+        ProtoError::Cancelled => FactorServiceError::Interrupted("paused".into()),
+        ProtoError::Factor(e) => FactorServiceError::Factor(e),
+        ProtoError::Eval(e) => FactorServiceError::Storage(e.to_string()),
+        ProtoError::Parse(s) | ProtoError::Config(s) => FactorServiceError::InvalidInput(s),
+        other => FactorServiceError::Storage(other.to_string()),
     }
 }
 fn compute(
@@ -470,7 +470,7 @@ fn check_drain(opts: &CurateOptions) -> Result<()> {
         .as_ref()
         .is_some_and(|flag| flag.load(Ordering::Acquire))
     {
-        return Err(FactorStoreError::Interrupted("drain_requested".into()));
+        return Err(FactorServiceError::Interrupted("drain_requested".into()));
     }
     Ok(())
 }
@@ -565,7 +565,7 @@ impl Representatives {
         self.pending.remove(&other);
         self.oriented.remove(&old.c.oriented_canonical_hash);
         old.fold(new_id, v, r);
-        old.c.curated_at = FactorStore::timestamp();
+        old.c.curated_at = FactorService::timestamp();
         self.redirects.push((other, new_id));
         self.demoted.push(old.c);
     }
@@ -629,7 +629,7 @@ impl Representatives {
 }
 
 struct Checkpoints<'a, 's, 'cb> {
-    store: &'a FactorStore,
+    store: &'a FactorService,
     db: &'a mut ResearchSession,
     run: &'a mut CurationRunRecord,
     opts: &'a CurateOptions,
@@ -717,7 +717,7 @@ impl Checkpoints<'_, '_, '_> {
 }
 
 pub fn curate_factors_with_backend(
-    store: &FactorStore,
+    store: &FactorService,
     backend: &mut dyn KernelBackend,
     opts: &CurateOptions,
     on_progress: Option<&mut dyn FnMut(CurationProgress)>,
@@ -726,7 +726,7 @@ pub fn curate_factors_with_backend(
 }
 
 fn curate(
-    store: &FactorStore,
+    store: &FactorService,
     backend: &mut dyn KernelBackend,
     opts: &CurateOptions,
     seed: Option<&SeedExecution<'_>>,
@@ -735,7 +735,7 @@ fn curate(
     let run = store.prepare_curation_run(opts, seed)?;
     let id = run.id;
     let result = curate_inner(store, backend, opts, run, seed, on_progress).or_else(|error| {
-        if matches!(error, FactorStoreError::Interrupted(_)) {
+        if matches!(error, FactorServiceError::Interrupted(_)) {
             check_drain(opts)?;
         }
         Err(error)
@@ -748,7 +748,7 @@ fn curate(
     result
 }
 fn curate_inner(
-    store: &FactorStore,
+    store: &FactorService,
     backend: &mut dyn KernelBackend,
     opts: &CurateOptions,
     mut run: CurationRunRecord,
@@ -860,7 +860,7 @@ fn curate_inner(
     check_drain(opts)?;
     run.status = CurationRunStatus::Completed;
     run.elapsed_ms = start.elapsed().as_millis() as u64;
-    run.finished_at = Some(FactorStore::timestamp());
+    run.finished_at = Some(FactorService::timestamp());
     if !opts.dry_run {
         db.complete_curation(&run)?;
     }
@@ -910,13 +910,13 @@ fn stream_compute(
 }
 
 pub fn execute_study_seed_run_with_backend(
-    store: &FactorStore,
+    store: &FactorService,
     run_id: i64,
     backend: &mut dyn KernelBackend,
     stop: Option<&AtomicBool>,
 ) -> Result<StudySeedExecutionOutcome> {
     match execute_seed_inner(store, run_id, backend, stop) {
-        Err(FactorStoreError::Interrupted(_)) => Ok(StudySeedExecutionOutcome::Interrupted),
+        Err(FactorServiceError::Interrupted(_)) => Ok(StudySeedExecutionOutcome::Interrupted),
         result => result,
     }
 }
@@ -998,7 +998,7 @@ fn prepare_seed_eval(
     )
 }
 fn execute_seed_inner(
-    store: &FactorStore,
+    store: &FactorService,
     run_id: i64,
     backend: &mut dyn KernelBackend,
     stop: Option<&AtomicBool>,
@@ -1025,7 +1025,7 @@ fn execute_seed_inner(
     let study = db.sync_study(run.study_id)?;
     let seq = run.segment_seq;
     if study.current_segment_seq != seq {
-        return Err(FactorStoreError::StudyBoundaryViolation(
+        return Err(FactorServiceError::StudyBoundaryViolation(
             "mining segment changed".into(),
         ));
     }
@@ -1105,7 +1105,7 @@ fn execute_seed_inner(
                     &mut report,
                 )?
             {
-                return Err(FactorStoreError::Interrupted("paused".into()));
+                return Err(FactorServiceError::Interrupted("paused".into()));
             }
         }
         Ok(())

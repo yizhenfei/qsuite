@@ -9,7 +9,7 @@ use axum::{
 use chrono::Utc;
 use common::Server;
 use hmac::{Hmac, Mac};
-use qsuite_factor_store::FactorStore;
+use qsuite_factor_service::FactorService;
 use qsuite_jobs::{
     AutoscalerRuntimeSettings, AutoscalerSnapshot, Capacity, CloudBillingKind, DemandSlice,
     JobManager, JobStatus, JobsConfig, ScalingPolicy, SchedulerDemandSnapshot, SupplyForecast,
@@ -206,7 +206,7 @@ async fn fixture(server: &Server) -> (JobsConfig, Mock) {
     tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
     let layout = config::resolve(Some(server.path.clone())).unwrap();
     common::seed_study(
-        &FactorStore::open_pool_default(layout.db_path()).unwrap(),
+        &FactorService::open_pool_default(layout.db_path()).unwrap(),
         "default",
     );
     let mut cfg = JobsConfig::new(layout);
@@ -293,7 +293,7 @@ impl Scheduler {
         ));
     }
     fn submit(&self) -> i64 {
-        let store = self.manager.factor_store();
+        let store = self.manager.factor_service();
         let range_id = store
             .get_mining_arena("1")
             .map(|d| d.arena.id)

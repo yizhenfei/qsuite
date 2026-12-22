@@ -4,7 +4,7 @@ use qsuite_combine::{
     predict_on_view_with_progress,
 };
 use qsuite_eval::{EvalConfig, EvalContext, EvalError, FactorEvalReport, NeutralizeMode};
-use qsuite_factor_store::*;
+use qsuite_factor_service::*;
 use qsuite_storage::blobs::{put_blob, read_blob};
 use qsuite_worker_proto::{
     ComputeDemandSpec, ComputeKind, ComputeRequest, ComputeResponse, EvalCombineRequest,
@@ -122,15 +122,15 @@ impl OrderedRequestSource for CombineShardSource {
     }
 }
 
-fn eval_error(error: EvalError) -> FactorStoreError {
+fn eval_error(error: EvalError) -> FactorServiceError {
     match error {
         EvalError::InvalidConfig(message) => invalid(message),
-        EvalError::Factor(e) => FactorStoreError::Factor(e),
-        EvalError::DataError(message) => FactorStoreError::Storage(message),
+        EvalError::Factor(e) => FactorServiceError::Factor(e),
+        EvalError::DataError(message) => FactorServiceError::Storage(message),
     }
 }
 
-fn combine_error(error: ProtoError) -> FactorStoreError {
+fn combine_error(error: ProtoError) -> FactorServiceError {
     match error {
         ProtoError::Eval(e) => eval_error(e),
         ProtoError::TooLarge => invalid(error),
@@ -162,7 +162,7 @@ fn write_models(blobs_dir: &Path, folds: &[FoldModelSnapshot]) -> Result<String>
 }
 
 pub(super) fn archive_lgbm_factor_in_study(
-    store: &FactorStore,
+    store: &FactorService,
     study_id: i64,
     blobs_dir: &Path,
     input: CreateLgbmFactorInput<'_>,
@@ -214,7 +214,7 @@ pub fn evaluate_archived_lgbm_factor(
         || false,
         None,
     )
-    .map_err(|e| FactorStoreError::Storage(e.to_string()))?;
+    .map_err(|e| FactorServiceError::Storage(e.to_string()))?;
     let values = qsuite_combine::signal_matrix(context, signals);
     context
         .evaluate_signal_matrix(&values, &factor.expr_hash, spec.warmup_days(), config)
@@ -222,11 +222,11 @@ pub fn evaluate_archived_lgbm_factor(
 }
 fn read_models(spec: &LgbmFactorSpec, blobs_dir: &Path) -> Result<Vec<FoldModelSnapshot>> {
     let bytes = read_blob(blobs_dir, &spec.model_blob_sha256)?;
-    decode_fold_models_blob(&bytes).map_err(|e| FactorStoreError::Storage(e.to_string()))
+    decode_fold_models_blob(&bytes).map_err(|e| FactorServiceError::Storage(e.to_string()))
 }
 
 pub(super) fn execute_study_combine_run_with_backend(
-    store: &FactorStore,
+    store: &FactorService,
     run_id: i64,
     backend: &mut dyn KernelBackend,
     blobs_dir: &Path,
@@ -257,11 +257,11 @@ pub(super) fn execute_study_combine_run_with_backend(
     };
     let eval_template = segment_template(&study, run.segment_seq)?;
     let to_wire = |f: &FactorRecord| {
-        Ok::<_, FactorStoreError>(WireCombineInputFactor {
+        Ok::<_, FactorServiceError>(WireCombineInputFactor {
             id: Some(f.id),
             name: f.name.clone().unwrap_or_else(|| format!("#{}", f.id)),
             expr_toml: f.expr_toml.clone().ok_or_else(|| {
-                FactorStoreError::InvalidInput(format!("factor #{} missing expr_toml", f.id))
+                FactorServiceError::InvalidInput(format!("factor #{} missing expr_toml", f.id))
             })?,
         })
     };
@@ -468,7 +468,7 @@ pub(super) fn execute_study_combine_run_with_backend(
                         }
                     }
                 };
-                let mut chunk_failure: Option<FactorStoreError> = None;
+                let mut chunk_failure: Option<FactorServiceError> = None;
                 let mut on_chunk =
                     |_b: &mut dyn KernelBackend,
                      range: Range<usize>,
@@ -694,13 +694,13 @@ pub(super) fn execute_study_combine_run_with_backend(
         .iter()
         .zip(&factors)
         .map(|(meta, f)| {
-            Ok::<_, FactorStoreError>(LgbmInputFactorSnapshot {
+            Ok::<_, FactorServiceError>(LgbmInputFactorSnapshot {
                 id: meta.id,
                 name: meta.name.clone(),
                 expr_hash: meta.expr_hash.clone(),
                 warmup_days: meta.warmup_days,
                 expr_toml: f.expr_toml.clone().ok_or_else(|| {
-                    FactorStoreError::InvalidInput(format!("factor #{} missing expr_toml", f.id))
+                    FactorServiceError::InvalidInput(format!("factor #{} missing expr_toml", f.id))
                 })?,
             })
         })
@@ -710,13 +710,13 @@ pub(super) fn execute_study_combine_run_with_backend(
         .iter()
         .zip(&extra_factors)
         .map(|(meta, f)| {
-            Ok::<_, FactorStoreError>(LgbmInputFactorSnapshot {
+            Ok::<_, FactorServiceError>(LgbmInputFactorSnapshot {
                 id: meta.id,
                 name: meta.name.clone(),
                 expr_hash: meta.expr_hash.clone(),
                 warmup_days: meta.warmup_days,
                 expr_toml: f.expr_toml.clone().ok_or_else(|| {
-                    FactorStoreError::InvalidInput(format!("factor #{} missing expr_toml", f.id))
+                    FactorServiceError::InvalidInput(format!("factor #{} missing expr_toml", f.id))
                 })?,
             })
         })
@@ -735,7 +735,7 @@ pub(super) fn execute_study_combine_run_with_backend(
     );
     match saved {
         Ok(Some(run)) => Ok(run),
-        Ok(None) | Err(FactorStoreError::Interrupted(_)) => {
+        Ok(None) | Err(FactorServiceError::Interrupted(_)) => {
             Ok(store.get_study_combine_run(run_id)?.run)
         }
         Err(e) => Err(e),
@@ -846,7 +846,7 @@ fn unified_snapshot_ids(
     reason = "builds segment continuation model by extending rolling slices and concatenating prior and new folds"
 )]
 fn ensure_segment_continuation_model(
-    store: &FactorStore,
+    store: &FactorService,
     study: &StudyRecord,
     segment_seq: i32,
     factor: &FactorRecord,
@@ -905,7 +905,7 @@ fn ensure_segment_continuation_model(
     let prev_bytes = read_blob(blobs_dir, &prev_sha)?;
     qsuite_worker_proto::verify_blob_sha256(&prev_bytes, &prev_sha).map_err(combine_error)?;
     let mut prev_folds = decode_fold_models_blob(&prev_bytes)
-        .map_err(|e| FactorStoreError::Storage(e.to_string()))?;
+        .map_err(|e| FactorServiceError::Storage(e.to_string()))?;
     let mut new_inputs = prev_inputs.clone();
     let mut known_ids: std::collections::BTreeSet<i64> =
         new_inputs.iter().filter_map(|f| f.id).collect();
@@ -921,13 +921,13 @@ fn ensure_segment_continuation_model(
         for fid in extra_needed {
             let rec = store.get_factor_in_study(Some(study.id), &fid.to_string())?;
             let expr_toml = rec.expr_toml.ok_or_else(|| {
-                FactorStoreError::InvalidInput(format!("factor #{fid} missing expr_toml"))
+                FactorServiceError::InvalidInput(format!("factor #{fid} missing expr_toml"))
             })?;
             let checked = qsuite_factor::check_factor(
                 &qsuite_factor::FactorSpec::parse_toml(&expr_toml)
-                    .map_err(FactorStoreError::Factor)?,
+                    .map_err(FactorServiceError::Factor)?,
             )
-            .map_err(FactorStoreError::Factor)?;
+            .map_err(FactorServiceError::Factor)?;
             new_inputs.push(LgbmInputFactorSnapshot {
                 id: Some(rec.id),
                 name: rec.name.unwrap_or_else(|| format!("#{fid}")),
@@ -998,7 +998,7 @@ fn ensure_segment_continuation_model(
     qsuite_worker_proto::verify_blob_sha256(new_model_bytes, &out.model_sha256)
         .map_err(combine_error)?;
     let new_folds = decode_fold_models_blob(new_model_bytes)
-        .map_err(|e| FactorStoreError::Storage(e.to_string()))?;
+        .map_err(|e| FactorServiceError::Storage(e.to_string()))?;
     let mut combined_folds = prev_folds;
     combined_folds.extend(new_folds);
     let mut combined_summaries = prev_summaries;
@@ -1021,7 +1021,7 @@ fn ensure_segment_continuation_model(
 }
 
 pub(super) fn evaluate_accepted_lgbm_on_segment_with_backend(
-    store: &FactorStore,
+    store: &FactorService,
     study_id: i64,
     segment_seq: i32,
     backend: &mut dyn KernelBackend,
@@ -1054,7 +1054,7 @@ pub(super) fn evaluate_accepted_lgbm_on_segment_with_backend(
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn evaluate_frozen_lgbm_on_segment_with_backend(
-    store: &FactorStore,
+    store: &FactorService,
     study_id: i64,
     segment_seq: i32,
     frozen_ids: Option<&[i64]>,

@@ -1,6 +1,6 @@
-use qsuite_factor_store::{
+use qsuite_factor_service::{
     CURRENT_DB_VERSION, CreateFactorCmd, CreateFactorOutcome, CreateStudyInput, DuplicatePolicy,
-    FactorCreateOrigin, FactorDefinition, FactorEvalSummary, FactorStore, ListFactorsQuery,
+    FactorCreateOrigin, FactorDefinition, FactorEvalSummary, FactorService, ListFactorsQuery,
     PhaseKind, StudyPhaseBinding, StudySegmentInput,
 };
 use rusqlite::Connection;
@@ -17,11 +17,11 @@ impl Drop for Fixture {
 #[test]
 fn evaluations_keep_their_benchmark_across_idempotent_opens() {
     let fixture = Fixture(std::env::temp_dir().join(format!(
-        "qsuite-factor-store-benchmark-{}",
+        "qsuite-factor-service-benchmark-{}",
         std::process::id()
     )));
     std::fs::create_dir(&fixture.0).unwrap();
-    let store = FactorStore::open_pool_default(fixture.0.join("factors.db")).unwrap();
+    let store = FactorService::open_pool_default(fixture.0.join("factors.db")).unwrap();
     let study = store
         .create_study(CreateStudyInput {
             market: "cn_a",
@@ -44,7 +44,7 @@ fn evaluations_keep_their_benchmark_across_idempotent_opens() {
                 segment_seq: 1,
             }],
             ignore_discovery_watermark: false,
-            holdout_policy: qsuite_factor_store::HoldoutCombinePolicy::default(),
+            holdout_policy: qsuite_factor_service::HoldoutCombinePolicy::default(),
             set_default: false,
         })
         .unwrap();
@@ -70,7 +70,7 @@ fn evaluations_keep_their_benchmark_across_idempotent_opens() {
                 .attach_factor_to_study(
                     study.id,
                     factor.id,
-                    qsuite_factor_store::StudyFactorOrigin::Manual,
+                    qsuite_factor_service::StudyFactorOrigin::Manual,
                 )
                 .unwrap(),
         }

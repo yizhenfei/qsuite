@@ -198,7 +198,7 @@ class DeployGuardsTest(unittest.TestCase):
     def test_helper_classify_diff(self) -> None:
         proc = self.run_helper(
             "classify-diff",
-            stdin_text="Dockerfile\ncrates/qsuite-factor-store/src/store/migrate_v24.rs\nbins/qsuite/src/main.rs\n",
+            stdin_text="Dockerfile\ncrates/qsuite-factor-service/src/store/migrate_v24.rs\nbins/qsuite/src/main.rs\n",
         )
         self.assertEqual(proc.returncode, 0, proc.stderr)
         data = json.loads(proc.stdout)

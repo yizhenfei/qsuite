@@ -24,7 +24,7 @@ from factor_core import (
     Factor, MarketPanel, METRICS, MISSING, VARIANTS, cross, evaluate_op, portfolio,
     rolling, settings, simulate,
 )
-from factor_reconcile import LocalMarket, plan, verification_for
+from factor_reconcile import LocalMarket, plan, qsuite_eval, verification_for
 from parquet_io import InMemorySnapshot
 
 
@@ -432,6 +432,8 @@ class PlanTest(unittest.TestCase):
                 if command == [*cli, 'create', '-', '--json']:
                     self.assertEqual(kwargs['input'], spec)
                     return subprocess.CompletedProcess(command, 0, stdout='{"id":42}')
+                if command == [*cli, 'attach', '42', '--json']:
+                    return subprocess.CompletedProcess(command, 0, stdout='{"id":42}')
                 self.assertEqual(command, [
                     *cli, 'eval', '42', '--wait', '--poll-ms', '100', '--out', str(report_path),
                     '--daily-csv', str(folder / 'example_daily.csv'),
@@ -447,9 +449,64 @@ class PlanTest(unittest.TestCase):
                 market_class.return_value.calendar = np.array([args.start, args.end])
                 with self.assertRaisesRegex(ValueError, 'study universe is all-stock'):
                     plan(args)
-                self.assertEqual(run.call_count, 2)
+                self.assertEqual(run.call_count, 3)
             self.assertEqual(json.loads(report_path.read_text()), report)
             self.assertEqual(list(market.iterdir()), [])
+
+    def test_qsuite_reuses_duplicate_and_already_attached_factor(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            report_path = root / 'example_report.json'
+            args = Namespace(
+                qsuite_bin=root / 'qsuite', profile='prod', url='http://localhost',
+                token='secret', study='signals',
+            )
+            config = dict(
+                run_id='example', factor_toml='[steps]\noutput = "raw_close / pre_close"\n',
+                min_list_days=60, neutralize='none', exec_price='open', truncation=.08,
+                decay=1, booksize=1000., ic_horizon=1, quantiles=False, params=[],
+            )
+            cli = [str(args.qsuite_bin.resolve()), '--profile', 'prod', '--url', args.url,
+                   '--study', 'signals', 'factor']
+            report = dict(config=dict(universe='000300.SH'), daily=[])
+
+            def run_cli(command, **kwargs):
+                self.assertTrue(kwargs['check'])
+                self.assertEqual(kwargs['env']['QSUITE_TOKEN'], 'secret')
+                if command == [*cli, 'create', '-', '--json']:
+                    raise subprocess.CalledProcessError(
+                        1, command,
+                        output=json.dumps({'error': {
+                            'status': 409,
+                            'code': 'conflict',
+                            'message': 'factor #42 already exists (oriented algebraic match)',
+                        }}),
+                        stderr='',
+                    )
+                if command == [*cli, 'attach', '42', '--json']:
+                    raise subprocess.CalledProcessError(
+                        1, command,
+                        output=json.dumps({'error': {
+                            'status': 409,
+                            'code': 'conflict',
+                            'message': 'factor #42 is already attached to study signals',
+                        }}),
+                        stderr='',
+                    )
+                self.assertEqual(command, [
+                    *cli, 'eval', '42', '--wait', '--poll-ms', '100', '--out', str(report_path),
+                    '--daily-csv', str(root / 'example_daily.csv'),
+                    '--ic-csv', str(root / 'example_ic.csv'), '--min-list-days', '60',
+                    '--neutralize', 'none', '--exec-price', 'open', '--truncation', '0.08',
+                    '--decay', '1', '--booksize', '1000.0', '--ic-horizon', '1', '--no-quantiles',
+                ])
+                report_path.write_text(json.dumps(dict(status='succeeded', report=report)))
+                return subprocess.CompletedProcess(command, 0)
+
+            with patch('factor_reconcile.subprocess.run', side_effect=run_cli) as run:
+                actual = qsuite_eval(args, config, report_path)
+                self.assertEqual(run.call_count, 3)
+            self.assertEqual(actual, report)
 
     def test_plan_runs_real_qsuite_with_isolated_study(self):
         qsuite = find_binary('qsuite')

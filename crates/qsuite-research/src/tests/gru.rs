@@ -47,7 +47,7 @@ fn queue(f: &Fixture, cfg: &RunConfig) -> i64 {
         .map(|i| i.arena)
         .unwrap_or_else(|| {
             f.store
-                .create_mining_arena(qsuite_factor_store::CreateMiningArenaInput {
+                .create_mining_arena(qsuite_factor_service::CreateMiningArenaInput {
                     market: "cn_a",
                     bar_interval: "1d",
                     fee_bps: 0.0,
@@ -200,7 +200,7 @@ fn gru_train_archive_replay_and_cancel() {
         assert_eq!(detail.arena_memberships.len(), 1);
         assert_eq!(
             detail.arena_memberships[0].status,
-            qsuite_factor_store::MiningArenaFactorStatus::Accepted
+            qsuite_factor_service::MiningArenaFactorStatus::Accepted
         );
         let spec = detail.gru_spec.unwrap();
         let bytes = read_blob(&blobs, &spec.model_blob_sha256).unwrap();

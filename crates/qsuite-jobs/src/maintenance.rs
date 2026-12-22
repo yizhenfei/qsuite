@@ -619,7 +619,7 @@ fn backup_impl(
 pub fn active_blob_hashes_in(
     db: &rusqlite::Connection,
 ) -> Result<std::collections::BTreeSet<String>> {
-    let mut all = qsuite_factor_store::active_blob_hashes_in(db)?;
+    let mut all = qsuite_factor_service::active_blob_hashes_in(db)?;
     all.extend(qsuite_backtest_store::BacktestStore::active_archive_hashes_in(db)?);
     all.extend(crate::manager::active_score_export_blob_hashes_in(db)?);
     all.extend(crate::manager::active_market_stats_blob_hashes_in(db)?);

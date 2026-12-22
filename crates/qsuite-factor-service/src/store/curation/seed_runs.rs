@@ -105,7 +105,7 @@ pub(super) fn seed_run_by_id(db: &Connection, id: i64) -> Result<StudySeedRunRec
     let mut rows = stmt.query([id])?;
     read_seed_run(
         rows.next()?
-            .ok_or_else(|| FactorStoreError::NotFound(format!("study seed run {id}")))?,
+            .ok_or_else(|| FactorServiceError::NotFound(format!("study seed run {id}")))?,
     )
 }
 
@@ -147,7 +147,7 @@ fn cancel_run_in(tx: &rusqlite::Transaction<'_>, id: i64, reason: Option<&str>) 
     Ok(1)
 }
 
-impl FactorStore {
+impl FactorService {
     fn write_seed_run(
         &self,
         write: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<i64>,
@@ -191,7 +191,7 @@ impl FactorStore {
                 Err(rusqlite::Error::SqliteFailure(err, _))
                     if err.code == rusqlite::ErrorCode::ConstraintViolation =>
                 {
-                    return Err(FactorStoreError::Conflict(format!(
+                    return Err(FactorServiceError::Conflict(format!(
                         "study #{id} already has an active seed run"
                     )));
                 }
@@ -218,7 +218,7 @@ impl FactorStore {
     pub fn get_study_seed_run(&self, run_id: i64) -> Result<StudySeedRunRecord> {
         let db = self
             .open_ro_if_exists()?
-            .ok_or_else(|| FactorStoreError::NotFound(run_id.to_string()))?;
+            .ok_or_else(|| FactorServiceError::NotFound(run_id.to_string()))?;
         seed_run_by_id(&db, run_id)
     }
 
@@ -271,7 +271,7 @@ impl FactorStore {
     ) -> Result<StudySeedRunRecord> {
         self.write_seed_run(|db| {
             let Some(task) = TaskStore::get_task_in(db, run_id)? else {
-                return Err(FactorStoreError::NotFound(format!(
+                return Err(FactorServiceError::NotFound(format!(
                     "study seed run {run_id}"
                 )));
             };
@@ -310,7 +310,7 @@ impl FactorStore {
     ) -> Result<StudySeedRunRecord> {
         self.write_seed_run(|db| {
             let Some(task) = TaskStore::get_task_in(db, run_id)? else {
-                return Err(FactorStoreError::NotFound(format!("study seed run {run_id}")));
+                return Err(FactorServiceError::NotFound(format!("study seed run {run_id}")));
             };
             let stamp = now();
             if task.status == TaskStatus::Cancelling {
@@ -394,19 +394,19 @@ impl FactorStore {
             if run.status != StudySeedRunStatus::Failed
                 && !(run.status == StudySeedRunStatus::Running && run.consecutive_failures > 0)
             {
-                return Err(FactorStoreError::Conflict(
+                return Err(FactorServiceError::Conflict(
                     "seed run is not failed or waiting to retry".into(),
                 ));
             }
             let study = load_study(db, Some(run.study_id))?;
             require_sync_phase(&study)?;
             if study.current_segment_seq != run.segment_seq {
-                return Err(FactorStoreError::StudyBoundaryViolation(
+                return Err(FactorServiceError::StudyBoundaryViolation(
                     "mining segment changed".into(),
                 ));
             }
             let _task = TaskStore::get_task_in(db, run_id)?
-                .ok_or_else(|| FactorStoreError::NotFound(format!("study seed run {run_id}")))?;
+                .ok_or_else(|| FactorServiceError::NotFound(format!("study seed run {run_id}")))?;
             let stamp = now();
             db.execute(
                 "UPDATE tasks SET status='queued', stage='queued', state_version=state_version+1,

@@ -10,8 +10,8 @@ use std::{
 
 mod study;
 use study::{load_study, require_phase};
-pub mod convergence;
-pub mod curation;
+pub(crate) mod convergence;
+pub(crate) mod curation;
 mod eval;
 pub(crate) mod factor_sets;
 mod fingerprint;
@@ -20,7 +20,7 @@ pub use fingerprint::{
     active_fingerprint_blob_hashes_in, fingerprint_control_plane_codec_ops,
 };
 pub const EXPR_ANALYSIS_VERSION: i64 = 1;
-pub mod gp;
+pub(crate) mod gp;
 mod gru;
 mod lgbm;
 #[cfg(test)]
@@ -29,9 +29,9 @@ pub use lgbm::{SegmentEvalTaskRecord, active_model_blob_hashes_in, resolve_ts_zs
 pub(crate) mod migrate_v23;
 pub(crate) mod migrate_v31;
 pub(crate) mod mining;
-pub mod mining_arenas;
+pub(crate) mod mining_arenas;
 pub(crate) mod register;
-pub mod shard_checkpoint;
+pub(crate) mod shard_checkpoint;
 pub use shard_checkpoint::{
     SHARD_CHECKPOINT_KEY, ShardCheckpointState, active_shard_checkpoint_blob_hashes_in,
 };
@@ -39,12 +39,12 @@ pub(crate) mod upgrade_v20;
 pub(crate) mod upgrade_v21;
 
 #[derive(Debug, Clone)]
-pub struct FactorStore {
+pub struct FactorService {
     pool: SqlitePool,
     blobs_dir: Option<PathBuf>,
 }
 
-type Result<T> = std::result::Result<T, FactorStoreError>;
+type Result<T> = std::result::Result<T, FactorServiceError>;
 const NAMESPACE: &str = "factor";
 pub const FACTOR_MIGRATIONS: &[Migration] = &[
     Migration {
@@ -290,7 +290,7 @@ fn reject_partial_shared_upgrade(conn: &Connection) -> Result<()> {
             .prepare("SELECT 1 FROM schema_migrations WHERE namespace='jobs' AND version>=16")?
             .exists([])?;
     if !jobs_converged {
-        return Err(FactorStoreError::Storage(
+        return Err(FactorServiceError::Storage(
             "shared QSuite database requires full qsuited migration before standalone factor-store access".into(),
         ));
     }
@@ -544,7 +544,7 @@ fn normalize_since(since: &str) -> Result<String> {
     timestamp
         .map(|date| date.format(TIMESTAMP_FORMAT).to_string())
         .ok_or_else(|| {
-            FactorStoreError::InvalidInput(format!(
+            FactorServiceError::InvalidInput(format!(
                 "invalid since {since:?} (expected YYYY-MM-DD or RFC3339)"
             ))
         })
@@ -561,7 +561,7 @@ fn resolve(conn: &Connection, raw: &str) -> Result<i64> {
         ),
     };
     id.optional()?
-        .ok_or_else(|| FactorStoreError::NotFound(raw.into()))
+        .ok_or_else(|| FactorServiceError::NotFound(raw.into()))
 }
 fn resolve_in_market(conn: &Connection, market: &str, raw: &str) -> Result<i64> {
     let id = match TargetRef::parse(raw)? {
@@ -577,7 +577,7 @@ fn resolve_in_market(conn: &Connection, market: &str, raw: &str) -> Result<i64> 
         ),
     };
     id.optional()?
-        .ok_or_else(|| FactorStoreError::NotFound(raw.into()))
+        .ok_or_else(|| FactorServiceError::NotFound(raw.into()))
 }
 fn global_record(conn: &Connection, id: i64) -> Result<FactorRecord> {
     let mut stmt = conn.prepare_cached(
@@ -586,7 +586,7 @@ fn global_record(conn: &Connection, id: i64) -> Result<FactorRecord> {
     let mut rows = stmt.query([id])?;
     let r = rows
         .next()?
-        .ok_or_else(|| FactorStoreError::NotFound(id.to_string()))?;
+        .ok_or_else(|| FactorServiceError::NotFound(id.to_string()))?;
     let mut parents = conn.prepare_cached(
         "SELECT parent_id FROM factor_parents WHERE child_id=?1 ORDER BY parent_id",
     )?;
@@ -605,7 +605,7 @@ fn arena_record(conn: &Connection, arena_id: i64, id: i64) -> Result<FactorRecor
     let mut rows = stmt.query([id, arena_id])?;
     let r = rows
         .next()?
-        .ok_or_else(|| FactorStoreError::NotFound(id.to_string()))?;
+        .ok_or_else(|| FactorServiceError::NotFound(id.to_string()))?;
     let mut parents = conn.prepare_cached(
         "SELECT parent_id FROM factor_parents WHERE child_id=?1 ORDER BY parent_id",
     )?;
@@ -624,7 +624,7 @@ fn record(conn: &Connection, study_id: i64, id: i64) -> Result<FactorRecord> {
     let mut rows = stmt.query([id, study_id])?;
     let r = rows
         .next()?
-        .ok_or_else(|| FactorStoreError::NotFound(id.to_string()))?;
+        .ok_or_else(|| FactorServiceError::NotFound(id.to_string()))?;
     let mut parents = conn.prepare_cached(
         "SELECT parent_id
              FROM factor_parents
@@ -663,7 +663,7 @@ where
 {
     value
         .parse::<T>()
-        .map_err(|e| FactorStoreError::Storage(e.to_string()))
+        .map_err(|e| FactorServiceError::Storage(e.to_string()))
 }
 fn check_name(conn: &Connection, market: &str, name: Option<&str>, skip: i64) -> Result<()> {
     if let Some(name) = name
@@ -675,7 +675,7 @@ fn check_name(conn: &Connection, market: &str, name: Option<&str>, skip: i64) ->
             )
             .optional()?
     {
-        return Err(FactorStoreError::DuplicateName {
+        return Err(FactorServiceError::DuplicateName {
             existing_id,
             name: name.into(),
         });
@@ -701,7 +701,7 @@ fn reusable(conn: &Connection, study_id: i64, hash: &str, kind: FactorKind) -> R
         .optional()?;
     match found {
         Some((existing_id, k, attached)) if attached || k != kind.to_string() => {
-            Err(FactorStoreError::DuplicateExprHash {
+            Err(FactorServiceError::DuplicateExprHash {
                 existing_id,
                 expr_hash: hash.into(),
             })
@@ -748,7 +748,7 @@ fn production_phase_for_factor(
         }
     }
 }
-impl FactorStore {
+impl FactorService {
     fn default_id_if_any(&self) -> Result<Option<i64>> {
         let Some(conn) = self.open_ro_if_exists()? else {
             return Ok(None);
@@ -900,7 +900,7 @@ impl FactorStore {
         })
     }
 
-    /// Opens a read-only `FactorStore` pool if and only if the database file already exists and is migrated.
+    /// Opens a read-only `FactorService` pool if and only if the database file already exists and is migrated.
     /// Returns `Ok(None)` without creating any file or directory when missing.
     pub fn open_read_only_if_exists(
         path: impl AsRef<Path>,
@@ -918,14 +918,14 @@ impl FactorStore {
             )?;
             match sqlite::validate_migrations(&mut conn, NAMESPACE, FACTOR_MIGRATIONS)? {
                 0 if has_factors => {
-                    return Err(FactorStoreError::Storage(
+                    return Err(FactorServiceError::Storage(
                         "factor schema has no migration metadata. Record a migration baseline before reading.".into(),
                     ));
                 }
                 0 => false,
                 version if version == i64::from(CURRENT_DB_VERSION) => true,
                 found => {
-                    return Err(FactorStoreError::UnsupportedVersion {
+                    return Err(FactorServiceError::UnsupportedVersion {
                         found,
                         supported: i64::from(CURRENT_DB_VERSION),
                     });
@@ -1206,8 +1206,9 @@ impl FactorStore {
             }
             for (id, expr_hash, expr_toml) in page {
                 after_id = id;
-                let spec = FactorSpec::parse_toml(&expr_toml).map_err(FactorStoreError::Factor)?;
-                let checked = check_factor(&spec).map_err(FactorStoreError::Factor)?;
+                let spec =
+                    FactorSpec::parse_toml(&expr_toml).map_err(FactorServiceError::Factor)?;
+                let checked = check_factor(&spec).map_err(FactorServiceError::Factor)?;
                 missing_to_write.push((expr_hash, checked.warmup_days as i64));
             }
         }
@@ -1270,8 +1271,9 @@ impl FactorStore {
             }
             for (id, expr_hash, expr_toml) in page {
                 after_id = id;
-                let spec = FactorSpec::parse_toml(&expr_toml).map_err(FactorStoreError::Factor)?;
-                let checked = check_factor(&spec).map_err(FactorStoreError::Factor)?;
+                let spec =
+                    FactorSpec::parse_toml(&expr_toml).map_err(FactorServiceError::Factor)?;
+                let checked = check_factor(&spec).map_err(FactorServiceError::Factor)?;
                 missing_to_write.push((expr_hash, checked.warmup_days as i64));
             }
         }
@@ -1308,7 +1310,7 @@ impl FactorStore {
     pub fn get_global_factor(&self, target: &str) -> Result<FactorRecord> {
         let conn = self
             .open_ro_if_exists()?
-            .ok_or_else(|| FactorStoreError::NotFound(target.into()))?;
+            .ok_or_else(|| FactorServiceError::NotFound(target.into()))?;
         let tx = conn.unchecked_transaction()?;
         global_record(&tx, resolve(&tx, target)?)
     }
@@ -1348,7 +1350,7 @@ impl FactorStore {
     pub fn get_factor_in_study(&self, study_id: Option<i64>, target: &str) -> Result<FactorRecord> {
         let mut conn = self
             .open_ro_if_exists()?
-            .ok_or_else(|| FactorStoreError::NotFound(target.into()))?;
+            .ok_or_else(|| FactorServiceError::NotFound(target.into()))?;
         let tx = conn.transaction()?;
         record(&tx, load_study(&tx, study_id)?.id, resolve(&tx, target)?)
     }
@@ -1437,7 +1439,7 @@ impl FactorStore {
             params![id, study_id, study.current_segment_seq],
             |r| r.get::<_, bool>(0),
         )? {
-            return Err(FactorStoreError::InvalidStatusTransition(format!(
+            return Err(FactorServiceError::InvalidStatusTransition(format!(
                 "cannot mark factor as '{status}' without at least one evaluation record"
             )));
         }

@@ -1,5 +1,5 @@
 use crate::{JobsError, Result};
-use qsuite_factor_store::CurationRunMode;
+use qsuite_factor_service::CurationRunMode;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{collections::BTreeMap, fmt, str::FromStr};

@@ -1,5 +1,5 @@
 use super::*;
-use FactorStoreError::{
+use FactorServiceError::{
     InvalidInput, InvalidStatusTransition, StudyBoundaryViolation, StudyNotFound,
 };
 use qsuite_core::{SecurityId, TradeDate};
@@ -102,7 +102,7 @@ pub(super) fn load_study(db: &Connection, id: Option<i64>) -> Result<StudyRecord
         )?,
     };
     if study.current_segment().is_none() {
-        return Err(FactorStoreError::Storage(format!(
+        return Err(FactorServiceError::Storage(format!(
             "missing current segment for study {id}"
         )));
     }
@@ -391,7 +391,7 @@ fn item(db: &Connection, id: i64) -> Result<StudyListItem> {
     })
 }
 
-impl FactorStore {
+impl FactorService {
     pub fn resolve_study(&self, target: Option<&str>) -> Result<StudyRecord> {
         let mut conn = self
             .open_ro_if_exists()?

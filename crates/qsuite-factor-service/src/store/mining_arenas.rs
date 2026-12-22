@@ -1,5 +1,5 @@
 use super::*;
-use FactorStoreError::{Conflict, InvalidInput, NotFound};
+use FactorServiceError::{Conflict, InvalidInput, NotFound};
 use qsuite_core::{CryptoInstrumentId, SecurityId, TradeDate};
 use qsuite_factor_types::eval::{ExecPriceMode, NeutralizeMode, UniverseSpec};
 use std::collections::BTreeMap;
@@ -487,9 +487,9 @@ pub(crate) fn cancel_active_arena_tasks_in(
     Ok(cancelled_ids)
 }
 
-impl FactorStore {
-    #[allow(clippy::too_many_arguments)]
-    pub fn upsert_mining_arena_factor_in(
+impl FactorService {
+    #[cfg(test)]
+    pub(crate) fn upsert_mining_arena_factor_in(
         tx: &Transaction<'_>,
         arena_id: i64,
         factor_id: i64,
@@ -1242,7 +1242,7 @@ impl FactorStore {
                 let candidate_id: i64 = r.get(1)?;
                 let reason_raw: String = r.get(2)?;
                 let reason = reason_raw.parse::<ArenaRejectReason>().map_err(|_| {
-                    FactorStoreError::Storage(format!(
+                    FactorServiceError::Storage(format!(
                         "invalid mining_arena_rejections.reason {reason_raw:?}"
                     ))
                 })?;
@@ -1307,7 +1307,7 @@ impl FactorStore {
         while let Some(r) = rows.next()? {
             let reason_raw: String = r.get(7)?;
             let reason = reason_raw.parse::<ArenaRejectReason>().map_err(|_| {
-                FactorStoreError::Storage(format!(
+                FactorServiceError::Storage(format!(
                     "invalid mining_arena_rejections.reason {reason_raw:?}"
                 ))
             })?;
@@ -1389,7 +1389,7 @@ impl FactorStore {
         while let Some(r) = rows.next()? {
             let reason_raw: String = r.get(4)?;
             let reason = reason_raw.parse::<ArenaRejectReason>().map_err(|_| {
-                FactorStoreError::Storage(format!(
+                FactorServiceError::Storage(format!(
                     "invalid mining_arena_rejections.reason {reason_raw:?}"
                 ))
             })?;
@@ -1402,5 +1402,42 @@ impl FactorStore {
             });
         }
         Ok(out)
+    }
+
+    /// Updates a mined factor's arena status while optionally assigning a unique
+    /// `proposed_name` (retrying with `_2`, `_3`, ... suffixes on `DuplicateName`).
+    pub fn finalize_mining_arena_factor_status_in(
+        tx: &Transaction<'_>,
+        mining_arena_id: i64,
+        id: i64,
+        new_status: MiningArenaFactorStatus,
+        status_note: Option<&str>,
+        proposed_name: Option<&str>,
+    ) -> Result<FactorRecord> {
+        if let Some(name) = proposed_name.filter(|name| validate_factor_name(name).is_ok()) {
+            let names =
+                std::iter::once(name.to_owned()).chain((2_usize..).map(|n| format!("{name}_{n}")));
+            for name in names {
+                match Self::update_mining_arena_factor_status_in(
+                    tx,
+                    mining_arena_id,
+                    id,
+                    new_status,
+                    status_note,
+                    Some(&name),
+                ) {
+                    Err(FactorServiceError::DuplicateName { .. }) => continue,
+                    result => return result,
+                }
+            }
+        }
+        Self::update_mining_arena_factor_status_in(
+            tx,
+            mining_arena_id,
+            id,
+            new_status,
+            status_note,
+            None,
+        )
     }
 }

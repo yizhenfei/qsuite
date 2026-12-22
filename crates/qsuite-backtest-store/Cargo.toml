@@ -18,7 +18,7 @@ serde_json.features = ["float_roundtrip"]
 
 [dev-dependencies]
 qsuite-factor.workspace = true
-qsuite-factor-store.workspace = true
+qsuite-factor-service.workspace = true
 qsuite-jobs.workspace = true
 tempfile = "3"
 

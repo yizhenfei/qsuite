@@ -1,7 +1,7 @@
 use crate::{FactorResearchExt, test_support::FactorResearchTestExt};
 mod distributed_curation;
 use qsuite_eval::*;
-use qsuite_factor_store::*;
+use qsuite_factor_service::*;
 use rusqlite::Connection;
 use std::{
     path::PathBuf,
@@ -10,7 +10,7 @@ use std::{
 
 struct Fixture {
     dir: PathBuf,
-    store: FactorStore,
+    store: FactorService,
 }
 impl Fixture {
     fn new() -> Self {
@@ -26,7 +26,7 @@ impl Fixture {
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
         Self {
-            store: FactorStore::open_pool_default(dir.join("factors.db")).unwrap(),
+            store: FactorService::open_pool_default(dir.join("factors.db")).unwrap(),
             dir,
         }
     }
@@ -36,7 +36,7 @@ impl Drop for Fixture {
         let _ = std::fs::remove_dir_all(&self.dir);
     }
 }
-fn expression(store: &FactorStore, raw: &str, source: FactorSource) -> i64 {
+fn expression(store: &FactorService, raw: &str, source: FactorSource) -> i64 {
     let expr_toml = format!("[steps]\noutput = '{raw}'");
     let checked = qsuite_factor::compile_expr(qsuite_core::MarketDomain::CnA, &expr_toml).unwrap();
     let id = match source {
@@ -54,7 +54,7 @@ fn expression(store: &FactorStore, raw: &str, source: FactorSource) -> i64 {
             }) {
                 Ok(CreateFactorOutcome::Created { factor })
                 | Ok(CreateFactorOutcome::ReusedExisting { factor, .. }) => factor.id,
-                Err(FactorStoreError::DuplicateFactor {
+                Err(FactorServiceError::DuplicateFactor {
                     equivalence:
                         qsuite_factor::ExprEquivalence::OrientedAlgebraic
                         | qsuite_factor::ExprEquivalence::RankWrapper,
@@ -80,7 +80,7 @@ fn expression(store: &FactorStore, raw: &str, source: FactorSource) -> i64 {
                                  ON CONFLICT(expr_hash,analysis_version) DO UPDATE SET warmup_days=excluded.warmup_days",
                                 rusqlite::params![
                                     checked.expr_hash,
-                                    qsuite_factor_store::EXPR_ANALYSIS_VERSION,
+                                    qsuite_factor_service::EXPR_ANALYSIS_VERSION,
                                     checked.warmup_days as i64,
                                 ],
                             )?;
@@ -198,7 +198,7 @@ fn study_input<'a>(
         set_default: false,
     }
 }
-fn seed_test_study(store: &FactorStore, name: &str, split: bool) -> StudyRecord {
+fn seed_test_study(store: &FactorService, name: &str, split: bool) -> StudyRecord {
     let mut segments = test_segments().to_vec();
     if !split {
         segments.truncate(1);
@@ -224,7 +224,7 @@ fn assert_fk(db: &Connection) {
     );
 }
 fn create_manual_in_study(
-    store: &FactorStore,
+    store: &FactorService,
     study_id: i64,
     name: Option<&str>,
     expr_toml: &str,
@@ -304,7 +304,7 @@ fn curation_market(f: &Fixture) -> qsuite_data_engine::DataEngine {
         .unwrap();
     qsuite_data_engine::DataEngine::new(store)
 }
-fn curated(store: &FactorStore, id: i64) -> FactorCurationRecord {
+fn curated(store: &FactorService, id: i64) -> FactorCurationRecord {
     store.get_factor_curation(&id.to_string()).unwrap().unwrap()
 }
 #[test]
@@ -372,7 +372,7 @@ fn curation_checkpoints_survive_pause_and_resume_with_flat_pointers() {
             }),
         )
         .unwrap_err();
-    assert_eq!(error, FactorStoreError::Interrupted("paused".into()));
+    assert_eq!(error, FactorServiceError::Interrupted("paused".into()));
     let stats = s.curation_stats().unwrap();
     assert_eq!((stats.curated_factors, stats.pending_factors), (2, 3));
     assert!(stats.active_run.is_none());
@@ -392,7 +392,7 @@ fn curation_checkpoints_survive_pause_and_resume_with_flat_pointers() {
     };
     assert_eq!(
         s.curate_factors(&mut data, Some(&pool), &dry).unwrap_err(),
-        FactorStoreError::Interrupted("drain_requested".into())
+        FactorServiceError::Interrupted("drain_requested".into())
     );
     assert_eq!(snapshot(), expected);
     assert_eq!(s.list_curation_runs(1).unwrap()[0].id, resumed.id);
@@ -445,7 +445,10 @@ fn curation_drain_after_static_rejections_preserves_pending_overrides() {
             }),
         )
         .unwrap_err();
-    assert_eq!(err, FactorStoreError::Interrupted("drain_requested".into()));
+    assert_eq!(
+        err,
+        FactorServiceError::Interrupted("drain_requested".into())
+    );
     let partial = &s.list_curation_runs(1).unwrap()[0];
     assert_eq!(partial.scanned_from_id, invalid);
     assert_eq!(partial.scanned_to_id, invalid);
@@ -669,11 +672,11 @@ fn seed_study_respects_curation_verdicts_asset_scope_time_firewall() {
     let etf = manual("volume");
     let dead = manual("open");
     let similar = manual("close * 2");
-    let ops_before_curate = qsuite_factor_store::fingerprint_control_plane_codec_ops();
+    let ops_before_curate = qsuite_factor_service::fingerprint_control_plane_codec_ops();
     s.curate_factors(&mut data, Some(&pool), &CurateOptions::default())
         .unwrap();
     assert_eq!(
-        qsuite_factor_store::fingerprint_control_plane_codec_ops(),
+        qsuite_factor_service::fingerprint_control_plane_codec_ops(),
         ops_before_curate,
         "curate_factors must not encode/decode fingerprints on control plane"
     );
@@ -712,10 +715,10 @@ fn seed_study_respects_curation_verdicts_asset_scope_time_firewall() {
         s.seed_study(Some(name), &mut data, None, &StudySeedOptions::default())
             .unwrap()
     };
-    let ops_before_seed = qsuite_factor_store::fingerprint_control_plane_codec_ops();
+    let ops_before_seed = qsuite_factor_service::fingerprint_control_plane_codec_ops();
     let current = seed("current", "2024-01-25");
     assert_eq!(
-        qsuite_factor_store::fingerprint_control_plane_codec_ops(),
+        qsuite_factor_service::fingerprint_control_plane_codec_ops(),
         ops_before_seed,
         "seed_study must not encode/decode fingerprints on control plane"
     );
@@ -872,7 +875,7 @@ fn seed_run_resumes_partial_batch_without_replacing_checkpoints_or_admitting_twi
     let run = store.create_study_seed_run(Some("resume"), &opts).unwrap();
     assert!(matches!(
         store.create_study_seed_run(Some("resume"), &opts),
-        Err(qsuite_factor_store::FactorStoreError::Conflict(_))
+        Err(qsuite_factor_service::FactorServiceError::Conflict(_))
     ));
     let db = Connection::open(store.path()).unwrap();
     db.execute_batch(
@@ -1038,7 +1041,7 @@ fn combine_training_diff_and_holdout_inference() {
     assert_eq!(spec.combine_config.lgbm.num_threads, 0);
     assert_eq!(spec.train_min_list_days, 0);
     assert!(
-        matches!(s.create_study_combine_run(None,&input),Err(FactorStoreError::Conflict(m)) if m.contains(&format!("#{base_id}")))
+        matches!(s.create_study_combine_run(None,&input),Err(FactorServiceError::Conflict(m)) if m.contains(&format!("#{base_id}")))
     );
     input.base_factor_id = Some(base_id);
     input.input_factor_ids = Some(ids[1..].to_vec());
@@ -1085,7 +1088,7 @@ fn combine_training_diff_and_holdout_inference() {
     );
     assert!(matches!(
         s.evaluate_accepted_lgbm_on_segment(study.id, 2, &mut market, &blobs, None, None),
-        Err(FactorStoreError::StudyBoundaryViolation(_))
+        Err(FactorServiceError::StudyBoundaryViolation(_))
     ));
     s.advance_study("combo").unwrap();
     let path = qsuite_storage::blobs::blob_path(&blobs, &spec.model_blob_sha256).unwrap();
@@ -1424,13 +1427,16 @@ fn factor_set_backfills_and_resolves_greedy_waves() {
             None,
             &mut |stage, done, _| {
                 if stage == "正交去重" && done == 256 {
-                    return Err(FactorStoreError::Interrupted("test interruption".into()));
+                    return Err(FactorServiceError::Interrupted("test interruption".into()));
                 }
                 Ok(())
             },
         )
     });
-    assert!(matches!(interrupted, Err(FactorStoreError::Interrupted(_))));
+    assert!(matches!(
+        interrupted,
+        Err(FactorServiceError::Interrupted(_))
+    ));
     let plan = f.store.prepare_factor_set_build(task).unwrap();
     let saved = plan.progress.unwrap();
     assert_eq!(saved.processed, 256);
@@ -1487,7 +1493,7 @@ fn factor_set_backfills_and_resolves_greedy_waves() {
     assert!(matches!(
         f.store
             .execute_study_factor_set_build(task, &mut data, Some(&ComputePool::new(2)), None),
-        Err(FactorStoreError::InvalidInput(_))
+        Err(FactorServiceError::InvalidInput(_))
     ));
     db.execute(
         "UPDATE task_checkpoints SET cursor_json=? WHERE task_id=?",
@@ -1548,7 +1554,9 @@ fn factor_set_exact_history_respects_priority_before_cache_hits() {
     KernelSession::with_local_cache(&mut data, &ComputePool::new(2), |backend| {
         let prepared = crate::prepare_seed_eval(&study, 1, backend, None).unwrap();
         let expr = "[steps]\noutput='close'".to_string();
-        let checked = curation::compile(&expr).unwrap();
+        let checked = qsuite_factor::FactorSpec::parse_toml(&expr)
+            .and_then(|s| qsuite_factor::check_factor(&s))
+            .unwrap();
         let mut exact = |ids: Vec<i64>| {
             let batch = ExactDedupBatch {
                 eval: prepared.eval.clone(),
@@ -1707,7 +1715,7 @@ fn pit_factor_set_is_bit_exact_immune_to_future_data_and_isolates_segment_evals(
                 &spec,
                 None,
             ),
-            Err(FactorStoreError::InvalidInput(_))
+            Err(FactorServiceError::InvalidInput(_))
         ));
 
         let name = if exact_orthogonal {
@@ -1819,7 +1827,10 @@ fn pit_factor_set_is_bit_exact_immune_to_future_data_and_isolates_segment_evals(
             ..Default::default()
         },
     );
-    assert!(matches!(empty_err, Err(FactorStoreError::InvalidInput(_))));
+    assert!(matches!(
+        empty_err,
+        Err(FactorServiceError::InvalidInput(_))
+    ));
 
     // Also cover non-exact PIT orthogonal set with forced include_ids and empty-result error.
     let corr_inc_built = run_scalar_pit(
@@ -1848,7 +1859,7 @@ fn pit_factor_set_is_bit_exact_immune_to_future_data_and_isolates_segment_evals(
     );
     assert!(matches!(
         corr_empty_err,
-        Err(FactorStoreError::InvalidInput(_))
+        Err(FactorServiceError::InvalidInput(_))
     ));
 
     // Verify PIT builds never write to study_segment_evals.

@@ -1,6 +1,6 @@
 use super::{Store, decode_error, json_field, now};
 use crate::{BackgroundTask, Checkpoint, CurationParams, JobsError, Result, WaveBase};
-use qsuite_factor_store::{CurationRunMode, FactorStore};
+use qsuite_factor_service::{CurationRunMode, FactorService};
 use qsuite_storage::tasks::{TaskKind, TaskPriority, TaskStore};
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
 use serde_json::json;
@@ -207,7 +207,7 @@ impl Store {
             if !active {
                 return Err(JobsError::Conflict("inactive background task".into()));
             }
-            FactorStore::reset_curation_in(tx, Some(market))?;
+            FactorService::reset_curation_in(tx, Some(market))?;
             let initialized = Checkpoint {
                 initialized: true,
                 wave: None,
@@ -224,7 +224,7 @@ impl Store {
         market: qsuite_core::MarketDomain,
     ) -> Result<i64> {
         self.pool.write_tx(move |tx| {
-            let run = FactorStore::start_curation_run_for_task_in(
+            let run = FactorService::start_curation_run_for_task_in(
                 tx,
                 task.id,
                 market,

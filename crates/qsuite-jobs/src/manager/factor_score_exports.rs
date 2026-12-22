@@ -1,7 +1,7 @@
 use super::*;
 use crate::cluster::WorkloadId;
 use chrono::TimeDelta;
-use qsuite_factor_store::{FactorDetail, FactorKind};
+use qsuite_factor_service::{FactorDetail, FactorKind};
 use qsuite_storage::{
     blobs::{put_blob, read_blob},
     tasks::{TaskKind, TaskPriority, TaskStore},
@@ -282,7 +282,7 @@ impl JobManager {
                 "bottom_k must be between 0 and 500".into(),
             ));
         }
-        let store = self.factor_store();
+        let store = self.factor_service();
         let study = store.resolve_study(Some(target))?;
         let segment_seq = input.segment_seq.unwrap_or(study.current_segment_seq);
         if segment_seq < 1 || segment_seq > study.current_segment_seq {
@@ -474,7 +474,7 @@ impl JobManager {
         let request_json = serde_json::to_string(&spec)?;
         let stamp = timestamp(Utc::now());
         let task_id = self.db_pool().write_tx(|tx| {
-            let current = FactorStore::resolve_study_in(tx, Some(&study.id.to_string()))?;
+            let current = FactorService::resolve_study_in(tx, Some(&study.id.to_string()))?;
             if segment_seq > current.current_segment_seq {
                 return Err(JobsError::Conflict("segment is not unlocked".into()));
             }
@@ -537,7 +537,7 @@ impl JobManager {
         id: &str,
     ) -> Result<FactorScoreExportRecord> {
         let task_id = parse_export_task_id(id).ok_or(JobsError::NotFound("factor score export"))?;
-        let study = self.factor_store().resolve_study(Some(target))?;
+        let study = self.factor_service().resolve_study(Some(target))?;
         let conn = self.db_pool().read();
         load_score_export_row(&conn, study.id, study.current_segment_seq, task_id)?
             .map(|(record, _)| record)
@@ -563,7 +563,7 @@ impl JobManager {
         self.blocking(move |m| {
             let task_id =
                 parse_export_task_id(&id).ok_or(JobsError::NotFound("factor score export"))?;
-            let study = m.factor_store().resolve_study(Some(&target))?;
+            let study = m.factor_service().resolve_study(Some(&target))?;
             {
                 let conn = m.db_pool().read();
                 if load_score_export_row(&conn, study.id, study.current_segment_seq, task_id)?
@@ -594,7 +594,7 @@ impl JobManager {
         part: usize,
     ) -> Result<ScoreExportChunkRead> {
         let task_id = parse_export_task_id(id).ok_or(JobsError::NotFound("factor score export"))?;
-        let study = self.factor_store().resolve_study(Some(target))?;
+        let study = self.factor_service().resolve_study(Some(target))?;
         let conn = self.db_pool().read();
         let Some((record, result)) =
             load_score_export_row(&conn, study.id, study.current_segment_seq, task_id)?
@@ -655,7 +655,7 @@ impl JobManager {
             let stop = stop.clone();
             let drain = drain.clone();
             move |m| {
-                let store = m.factor_store();
+                let store = m.factor_service();
                 let study = store.resolve_study(Some(&study_id.to_string()))?;
                 if segment_seq > study.current_segment_seq {
                     return Err(JobsError::Conflict("segment is not unlocked".into()));
@@ -670,7 +670,7 @@ impl JobManager {
                 }
                 if matches!(detail.factor.kind, FactorKind::Lgbm | FactorKind::Linear)
                     && study.holdout_policy
-                        == qsuite_factor_store::HoldoutCombinePolicy::RollingContinuation
+                        == qsuite_factor_service::HoldoutCombinePolicy::RollingContinuation
                 {
                     let train_seg = store
                         .factor_combine_train_segment_seq(study.id, detail.factor.id)?
@@ -692,7 +692,7 @@ impl JobManager {
                     }
                 }
                 let mut builder = BlobAttachmentBuilder::new();
-                let source_spec = store.get_factor_source_spec(factor_id)?;
+                let source_spec = store.sync_export().get_factor_source_spec(factor_id)?;
                 let source =
                     pack_wire_factor_source(source_spec, &m.layout().blobs_dir(), &mut builder)
                         .map_err(|e| JobsError::Invalid(e.to_string()))?;

@@ -657,7 +657,7 @@ impl TaskManager {
             }
             TaskKind::Combine => {
                 self.blocking(move |m| {
-                    let detail = m.factor_store().get_study_combine_run(id)?;
+                    let detail = m.factor_service().get_study_combine_run(id)?;
                     Ok(slice_text_log(&detail.log_text, offset, capped_limit))
                 })
                 .await

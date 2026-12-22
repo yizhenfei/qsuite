@@ -30,7 +30,7 @@ pub struct RunConversationRecord {
     pub model: Option<String>,
     pub status: Option<String>,
     pub started_at: Option<String>,
-    pub messages: Vec<qsuite_factor_store::MiningMessageRecord>,
+    pub messages: Vec<qsuite_factor_service::MiningMessageRecord>,
 }
 
 const NAMESPACE: &str = "jobs";
@@ -1522,7 +1522,7 @@ fn converge_shared_db_in(tx: &Transaction<'_>) -> Result<()> {
     }
 
     // 2. Converge factor & backtest domains inside the SAME IMMEDIATE transaction.
-    qsuite_factor_store::converge_factor_tasks_in(tx, true)
+    qsuite_factor_service::converge_factor_tasks_in(tx, true)
         .map_err(|e| JobsError::Invalid(e.to_string()))?;
     qsuite_backtest_store::converge_backtest_tasks_in(tx)?;
 
@@ -1579,7 +1579,7 @@ fn converge_shared_db_in(tx: &Transaction<'_>) -> Result<()> {
     )?;
 
     // 4. Record converged domain migration versions atomically (if not already recorded).
-    let factor_v18 = &qsuite_factor_store::FACTOR_MIGRATIONS[17];
+    let factor_v18 = &qsuite_factor_service::FACTOR_MIGRATIONS[17];
     if !tx
         .prepare("SELECT 1 FROM schema_migrations WHERE namespace=?1 AND version=?2")?
         .exists(params![factor_v18.namespace, factor_v18.version])?
@@ -1621,11 +1621,11 @@ fn initialize_with_options(db: &mut Connection, opts: SharedInitOptions<'_>) -> 
     let default_blobs_dir = opts.layout.map(StorageLayout::blobs_dir);
     let legacy_models = opts.legacy_models_dir.or(default_models_dir.as_deref());
     let blobs = opts.blobs_dir.or(default_blobs_dir.as_deref());
-    qsuite_factor_store::migrate_factor_pre_convergence_with_paths(db, legacy_models, blobs)
+    qsuite_factor_service::migrate_factor_pre_convergence_with_paths(db, legacy_models, blobs)
         .map_err(|error| JobsError::Invalid(error.to_string()))?;
     qsuite_backtest_store::migrate_backtest_pre_convergence(db)?;
     let factor_ver =
-        sqlite::validate_migrations(db, "factor", qsuite_factor_store::FACTOR_MIGRATIONS)
+        sqlite::validate_migrations(db, "factor", qsuite_factor_service::FACTOR_MIGRATIONS)
             .map_err(|error| JobsError::Invalid(error.to_string()))?;
     let jobs_ver = sqlite::validate_migrations(db, NAMESPACE, JOBS_MIGRATIONS)?;
     if jobs_ver < 13 && factor_ver >= 23 {
@@ -1697,7 +1697,7 @@ fn initialize_with_options(db: &mut Connection, opts: SharedInitOptions<'_>) -> 
         })?;
     }
     // Apply any post-convergence domain migrations (factor v19..v23) before jobs v19.
-    qsuite_factor_store::migrate_factor_namespace_with_paths(db, legacy_models, blobs)
+    qsuite_factor_service::migrate_factor_namespace_with_paths(db, legacy_models, blobs)
         .map_err(|error| JobsError::Invalid(error.to_string()))?;
     sqlite::migrate_with(db, NAMESPACE, JOBS_MIGRATIONS, |tx, migration| {
         if migration.version == 19 {
@@ -2754,15 +2754,15 @@ impl Store {
             }
             if let Some(msg_id) = row.get::<_, Option<i64>>(6)? {
                 let role: String = row.get(10)?;
-                let role: qsuite_factor_store::MiningMessageRole =
+                let role: qsuite_factor_service::MiningMessageRole =
                     role.parse()
-                        .map_err(|e: qsuite_factor_store::FactorStoreError| {
+                        .map_err(|e: qsuite_factor_service::FactorServiceError| {
                             JobsError::External(e.to_string())
                         })?;
                 out.last_mut()
                     .unwrap()
                     .messages
-                    .push(qsuite_factor_store::MiningMessageRecord {
+                    .push(qsuite_factor_service::MiningMessageRecord {
                         id: msg_id,
                         run_id: row.get(7)?,
                         round_no: row.get(8)?,

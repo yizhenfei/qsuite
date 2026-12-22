@@ -2,7 +2,7 @@ use super::*;
 use chrono::{Duration, NaiveDate};
 use qsuite_core::MarketDomain;
 use qsuite_factor::{FactorSpec, check_factor_for_market};
-use qsuite_factor_store::gp::{GpMiningRunRecord, InsertGpEliteInput};
+use qsuite_factor_service::{GpMiningRunRecord, InsertGpEliteInput};
 use qsuite_factor_types::gp::{
     GpEliteOutcome, GpFastMetrics, GpLiveProgress, GpMineConfig, GpSeedSource, GpStage,
 };
@@ -185,7 +185,7 @@ fn run_gp_batch(
 
 #[allow(clippy::too_many_arguments)]
 pub fn execute_gp_run(
-    store: &FactorStore,
+    store: &FactorService,
     run_id: i64,
     backend: &mut dyn KernelBackend,
     blobs_dir: &Path,
@@ -200,7 +200,7 @@ pub fn execute_gp_run(
         .get_mining_arena(&run.mining_arena_id.to_string())?
         .arena;
     if range.status != MiningArenaStatus::Active {
-        return Err(FactorStoreError::Conflict(format!(
+        return Err(FactorServiceError::Conflict(format!(
             "mining range {:?} is archived and read-only",
             range.name
         )));
@@ -476,7 +476,7 @@ pub fn execute_gp_run(
         let total_dedup_skipped = engine.total_dedup_skipped();
         let hof_len = engine.hall_of_fame().len();
         store.write_tx(|tx| {
-            FactorStore::record_gp_generation_in(
+            FactorService::record_gp_generation_in(
                 tx,
                 run_id,
                 &summary,
@@ -566,7 +566,7 @@ pub fn execute_gp_run(
                 let checked = check_factor_for_market(&spec, MarketDomain::CnA)
                     .map_err(|e| invalid(e.to_string()))?;
                 store.write_tx(|tx| {
-                    FactorStore::record_gp_elite_in(
+                    FactorService::record_gp_elite_in(
                         tx,
                         run_id,
                         InsertGpEliteInput {
@@ -671,7 +671,7 @@ pub fn execute_gp_run(
             Ok(Some(eval)) => eval,
             Ok(None) => {
                 store.write_tx(|tx| {
-                    FactorStore::record_gp_elite_in(
+                    FactorService::record_gp_elite_in(
                         tx,
                         run_id,
                         InsertGpEliteInput {
@@ -698,7 +698,7 @@ pub fn execute_gp_run(
             Err(e) => {
                 let diag = serde_json::json!({ "error": e.message }).to_string();
                 store.write_tx(|tx| {
-                    FactorStore::record_gp_elite_in(
+                    FactorService::record_gp_elite_in(
                         tx,
                         run_id,
                         InsertGpEliteInput {
@@ -731,21 +731,21 @@ pub fn execute_gp_run(
                 .parse::<MarketDomain>()
                 .map_err(|e| invalid(e.to_string()))?;
             let compiled = qsuite_factor::compile_expr(market, &res.expr_toml)
-                .map_err(FactorStoreError::Factor)?;
+                .map_err(FactorServiceError::Factor)?;
             store.write_tx(|tx| {
-                FactorStore::save_rejected_candidate_in(
+                FactorService::save_rejected_candidate_in(
                     tx,
-                    qsuite_factor_store::SaveArenaRejectionCmd {
+                    qsuite_factor_service::SaveArenaRejectionCmd {
                         arena_id: range.id,
                         checked: &compiled,
-                        origin: qsuite_factor_store::ArenaRejectionOrigin::Gp,
+                        origin: qsuite_factor_service::ArenaRejectionOrigin::Gp,
                         source_model: Some("stgp"),
                         hypothesis: None,
-                        reason: qsuite_factor_store::ArenaRejectReason::QualityFailed,
+                        reason: qsuite_factor_service::ArenaRejectReason::QualityFailed,
                         summary_json: &diag,
                     },
                 )?;
-                FactorStore::record_gp_elite_in(
+                FactorService::record_gp_elite_in(
                     tx,
                     run_id,
                     InsertGpEliteInput {
@@ -781,7 +781,7 @@ pub fn execute_gp_run(
             && existing_in_arena.contains(&fid)
         {
             store.write_tx(|tx| {
-                FactorStore::record_gp_elite_in(
+                FactorService::record_gp_elite_in(
                     tx,
                     run_id,
                     InsertGpEliteInput {
@@ -1000,7 +1000,7 @@ pub fn execute_gp_run(
 
         if accepted_count >= config.evolution.max_accepted {
             store.write_tx(|tx| {
-                FactorStore::record_gp_elite_in(
+                FactorService::record_gp_elite_in(
                     tx,
                     run_id,
                     InsertGpEliteInput {
@@ -1063,21 +1063,21 @@ pub fn execute_gp_run(
                 .parse::<MarketDomain>()
                 .map_err(|e| invalid(e.to_string()))?;
             let compiled = qsuite_factor::compile_expr(market, &expr_toml)
-                .map_err(FactorStoreError::Factor)?;
+                .map_err(FactorServiceError::Factor)?;
             store.write_tx(|tx| {
-                FactorStore::save_rejected_candidate_in(
+                FactorService::save_rejected_candidate_in(
                     tx,
-                    qsuite_factor_store::SaveArenaRejectionCmd {
+                    qsuite_factor_service::SaveArenaRejectionCmd {
                         arena_id: range.id,
                         checked: &compiled,
-                        origin: qsuite_factor_store::ArenaRejectionOrigin::Gp,
+                        origin: qsuite_factor_service::ArenaRejectionOrigin::Gp,
                         source_model: Some("stgp"),
                         hypothesis: None,
-                        reason: qsuite_factor_store::ArenaRejectReason::TooCorrelated,
+                        reason: qsuite_factor_service::ArenaRejectReason::TooCorrelated,
                         summary_json: &diag,
                     },
                 )?;
-                FactorStore::record_gp_elite_in(
+                FactorService::record_gp_elite_in(
                     tx,
                     run_id,
                     InsertGpEliteInput {
@@ -1133,12 +1133,12 @@ pub fn execute_gp_run(
             .parse::<MarketDomain>()
             .map_err(|e| invalid(e.to_string()))?;
         let compiled =
-            qsuite_factor::compile_expr(market, &expr_toml).map_err(FactorStoreError::Factor)?;
+            qsuite_factor::compile_expr(market, &expr_toml).map_err(FactorServiceError::Factor)?;
         let outcome = store.write_tx(|tx| {
             let neutralize_s = fp_sha.as_ref().map(|(_, fp)| fp.neutralize.to_string());
             let prepared_fp = match (fp_sha.as_ref(), neutralize_s.as_deref()) {
                 (Some((sha, fp)), Some(neut)) => {
-                    Some(qsuite_factor_store::PreparedRawFingerprint {
+                    Some(qsuite_factor_service::PreparedRawFingerprint {
                         factor_id: 0,
                         fp_config_hash: &fp.fp_config_hash,
                         data_latest_date: &fp.data_latest_date,
@@ -1154,9 +1154,9 @@ pub fn execute_gp_run(
                 }
                 _ => None,
             };
-            let saved = FactorStore::save_mined_factor_in(
+            let saved = FactorService::save_mined_factor_in(
                 tx,
-                qsuite_factor_store::SaveMinedFactorCmd {
+                qsuite_factor_service::SaveMinedFactorCmd {
                     arena_id,
                     factor: CreateFactorCmd {
                         market,
@@ -1173,14 +1173,14 @@ pub fn execute_gp_run(
                         },
                         on_duplicate: DuplicatePolicy::ReuseOriented,
                     },
-                    eval: qsuite_factor_store::EvalReportPayload::CrossSectional(&report),
+                    eval: qsuite_factor_service::EvalReportPayload::CrossSectional(&report),
                     fingerprint: prepared_fp.as_ref(),
                     status: MiningArenaFactorStatus::Accepted,
                     status_note: None,
                 },
             )?;
             let factor_id = saved.factor.id;
-            FactorStore::record_gp_elite_in(
+            FactorService::record_gp_elite_in(
                 tx,
                 run_id,
                 InsertGpEliteInput {

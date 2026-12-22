@@ -8,7 +8,6 @@ import type {
   FactorSortOrder,
   FactorStatus,
   MarketDomain,
-  MiningArenaRecord,
   StudyRecord,
 } from '../api/types';
 import FactorDrawer, {

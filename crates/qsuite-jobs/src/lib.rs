@@ -85,9 +85,9 @@ impl From<qsuite_backtest_store::BacktestStoreError> for JobsError {
     }
 }
 
-impl From<qsuite_factor_store::FactorStoreError> for JobsError {
-    fn from(error: qsuite_factor_store::FactorStoreError) -> Self {
-        use qsuite_factor_store::FactorStoreError::*;
+impl From<qsuite_factor_service::FactorServiceError> for JobsError {
+    fn from(error: qsuite_factor_service::FactorServiceError) -> Self {
+        use qsuite_factor_service::FactorServiceError::*;
         match error {
             Conflict(msg) | Interrupted(msg) | StudyBoundaryViolation(msg) => Self::Conflict(msg),
             StudyNotFound(_) => Self::NotFound("study"),

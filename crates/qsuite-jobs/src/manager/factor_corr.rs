@@ -4,7 +4,7 @@ use super::{
 };
 use crate::cluster::WorkloadId;
 use qsuite_eval::{EvalConfig, FingerprintConfig};
-use qsuite_factor_store::{FactorDetail, FactorKind, FactorSetStatus};
+use qsuite_factor_service::{FactorDetail, FactorKind, FactorSetStatus};
 use qsuite_storage::tasks::{TaskKind, TaskPriority, TaskStore};
 use qsuite_worker_proto::{
     BlobRef, ComputeRequest, ComputeResponse, EvalGruRequest, EvalGruResponse, GruEvalTask,
@@ -442,7 +442,7 @@ impl JobManager {
         input: SubmitFactorCorr,
     ) -> Result<FactorCorrRecord> {
         validate_factor_ids(&input.factor_ids)?;
-        let store = self.factor_store();
+        let store = self.factor_service();
         let study = store.resolve_study(Some(target))?;
         if study.status == StudyStatus::Voided {
             return Err(JobsError::Conflict(format!(
@@ -548,7 +548,7 @@ impl JobManager {
         };
         let anchor_id = input.factor_ids[0];
         let task_id = self.db_pool().write_tx(|tx| {
-            let current = FactorStore::resolve_study_in(tx, Some(&study.id.to_string()))?;
+            let current = FactorService::resolve_study_in(tx, Some(&study.id.to_string()))?;
             if segment_seq > current.current_segment_seq {
                 return Err(JobsError::Conflict("segment is not unlocked".into()));
             }
@@ -596,7 +596,7 @@ impl JobManager {
 
     pub fn get_factor_corr(&self, target: &str, id: &str) -> Result<FactorCorrRecord> {
         let task_id = parse_corr_task_id(id).ok_or(JobsError::NotFound("factor correlation"))?;
-        let study = self.factor_store().resolve_study(Some(target))?;
+        let study = self.factor_service().resolve_study(Some(target))?;
         let conn = self.db_pool().read();
         load_corr_row(&conn, study.id, study.current_segment_seq, task_id)?
             .ok_or(JobsError::NotFound("factor correlation"))
@@ -617,7 +617,7 @@ impl JobManager {
         self.blocking(move |m| {
             let task_id =
                 parse_corr_task_id(&id).ok_or(JobsError::NotFound("factor correlation"))?;
-            let study = m.factor_store().resolve_study(Some(&target))?;
+            let study = m.factor_service().resolve_study(Some(&target))?;
             {
                 let conn = m.db_pool().read();
                 if load_corr_row(&conn, study.id, study.current_segment_seq, task_id)?.is_none() {
@@ -657,7 +657,7 @@ impl JobManager {
             let stop = stop.clone();
             let drain = drain.clone();
             move |m| {
-                let store = m.factor_store();
+                let store = m.factor_service();
                 let study = store.resolve_study(Some(&study_id.to_string()))?;
                 if segment_seq > study.current_segment_seq {
                     return Err(JobsError::Conflict("segment is not unlocked".into()));
@@ -673,7 +673,7 @@ impl JobManager {
                         )));
                     }
                 }
-                let source_specs = store.list_factor_source_specs(&spec_ids)?;
+                let source_specs = store.sync_export().list_factor_source_specs(&spec_ids)?;
                 let blobs_dir = m.layout().blobs_dir();
                 let q_blocks = pack_blocks(&spec.factor_ids, &source_specs, &blobs_dir)?;
                 let t_blocks = if spec.target_ids.is_empty() {

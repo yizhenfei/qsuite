@@ -13,14 +13,14 @@ pub fn fingerprint_control_plane_codec_ops() -> u64 {
     CONTROL_PLANE_CODEC_OPS.load(Ordering::Relaxed)
 }
 
-impl FactorStore {
+impl FactorService {
     pub fn prepare_fingerprint_blob(&self, fp: &FactorFingerprint) -> Result<String> {
         Self::prepare_fingerprint_blob_in(&self.blobs_dir(), fp)
     }
 
     pub fn prepare_fingerprint_blob_in(blobs_dir: &Path, fp: &FactorFingerprint) -> Result<String> {
         if fp.sample_days.checked_mul(fp.security_count) != Some(fp.data.len()) {
-            return Err(FactorStoreError::InvalidInput(
+            return Err(FactorServiceError::InvalidInput(
                 "fingerprint dimensions do not match its data length".into(),
             ));
         }
@@ -49,7 +49,7 @@ impl FactorStore {
     ) -> Result<String> {
         let actual = format!("{:x}", Sha256::digest(compressed));
         if expected_sha256.len() != 64 || !actual.eq_ignore_ascii_case(expected_sha256) {
-            return Err(FactorStoreError::InvalidInput(
+            return Err(FactorServiceError::InvalidInput(
                 "compressed fingerprint blob digest mismatch".into(),
             ));
         }
@@ -99,7 +99,7 @@ impl FactorStore {
         )?;
         for &(factor_id, fp, blob_sha256) in batch {
             if fp.sample_days.checked_mul(fp.security_count) != Some(fp.expanded_len) {
-                return Err(FactorStoreError::InvalidInput(
+                return Err(FactorServiceError::InvalidInput(
                     "compressed fingerprint dimensions mismatch".into(),
                 ));
             }
@@ -164,7 +164,7 @@ impl FactorStore {
         )?;
         for &(factor_id, fp, blob_sha256) in batch {
             if fp.sample_days.checked_mul(fp.security_count) != Some(fp.data.len()) {
-                return Err(FactorStoreError::InvalidInput(
+                return Err(FactorServiceError::InvalidInput(
                     "fingerprint dimensions do not match its data length".into(),
                 ));
             }
@@ -485,7 +485,7 @@ impl RawFingerprintRow {
             compressed_blob,
         } = self;
         let expected = sample_days.checked_mul(security_count).ok_or_else(|| {
-            FactorStoreError::Storage("stored fingerprint dimensions overflow".into())
+            FactorServiceError::Storage("stored fingerprint dimensions overflow".into())
         })?;
         let mut bytes = Vec::with_capacity(expected.min(1024 * 1024));
         CONTROL_PLANE_CODEC_OPS.fetch_add(1, Ordering::Relaxed);
@@ -493,7 +493,7 @@ impl RawFingerprintRow {
             .take((expected as u64).saturating_add(1))
             .read_to_end(&mut bytes)?;
         if bytes.len() != expected {
-            return Err(FactorStoreError::Storage(format!(
+            return Err(FactorServiceError::Storage(format!(
                 "stored fingerprint has {} bytes, expected {expected}",
                 bytes.len()
             )));
@@ -537,7 +537,7 @@ pub struct PreparedRawFingerprint<'a> {
     pub blob_sha256: &'a str,
 }
 
-impl FactorStore {
+impl FactorService {
     pub fn prepare_raw_fingerprint_blob(
         &self,
         bytes: &[u8],
@@ -549,7 +549,7 @@ impl FactorStore {
             Ok(qsuite_storage::blobs::put_blob(&blobs_dir, bytes)?)
         } else {
             if bytes.len() != expected_expanded {
-                return Err(FactorStoreError::InvalidInput(
+                return Err(FactorServiceError::InvalidInput(
                     "fingerprint dimensions do not match its data length".into(),
                 ));
             }
@@ -583,7 +583,7 @@ impl FactorStore {
         )?;
         for item in batch {
             if item.sample_days.checked_mul(item.security_count).is_none() {
-                return Err(FactorStoreError::InvalidInput(
+                return Err(FactorServiceError::InvalidInput(
                     "fingerprint dimensions overflow".into(),
                 ));
             }
@@ -890,7 +890,7 @@ impl FactorStore {
                 Ok(FingerprintRecord {
                     factor_id: m.factor_id,
                     fp_config_hash: FingerprintConfigHash::new(m.fp_config_hash)
-                        .map_err(FactorStoreError::Storage)?,
+                        .map_err(FactorServiceError::Storage)?,
                     data_latest_date: m.data_latest_date,
                     start_date: m.start_date,
                     end_date: m.end_date,
@@ -900,7 +900,7 @@ impl FactorStore {
                     security_count: m.security_count,
                     coverage_ratio: m.coverage_ratio,
                     blob_sha256: BlobSha256::new(m.blob_sha256.to_ascii_lowercase())
-                        .map_err(FactorStoreError::Storage)?,
+                        .map_err(FactorServiceError::Storage)?,
                 })
             })
             .collect()
@@ -935,7 +935,7 @@ pub(super) fn migrate_fingerprint_blobs(
                 break;
             }
             let blobs = blobs_dir.ok_or_else(|| {
-                FactorStoreError::Storage("factor v16 migration requires blobs_dir".into())
+                FactorServiceError::Storage("factor v16 migration requires blobs_dir".into())
             })?;
             for (id, blob) in batch {
                 let sha = qsuite_storage::blobs::put_blob(blobs, &blob)?;
@@ -948,7 +948,7 @@ pub(super) fn migrate_fingerprint_blobs(
         .prepare("SELECT 1 FROM factor_fingerprints WHERE blob_sha256 = ''")?
         .exists([])?
     {
-        return Err(FactorStoreError::Storage(
+        return Err(FactorServiceError::Storage(
             "incomplete fingerprint blob migration".into(),
         ));
     }
@@ -977,7 +977,7 @@ pub fn active_blob_hashes_in(conn: &Connection) -> Result<BTreeSet<String>> {
     Ok(hashes)
 }
 
-impl FactorStore {
+impl FactorService {
     pub fn active_fingerprint_blob_hashes(&self) -> Result<BTreeSet<String>> {
         match self.open_ro_if_exists()? {
             Some(conn) => active_fingerprint_blob_hashes_in(&conn),

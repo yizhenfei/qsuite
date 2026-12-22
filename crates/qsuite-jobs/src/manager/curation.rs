@@ -1,7 +1,7 @@
 use super::{Arc, JobManager, JobsError, Result, shutdown_requested, shutting_down, watch};
 use crate::cluster::{ClusterComputeBackend, WorkloadId};
 use crate::{BackgroundTaskStatus, CurationParams, CurationTask};
-use qsuite_factor_store::{CurationRunMode, StudySeedOptions, StudySeedReport};
+use qsuite_factor_service::{CurationRunMode, StudySeedOptions, StudySeedReport};
 use qsuite_worker_proto::KernelBackend;
 use std::sync::atomic::AtomicBool;
 
@@ -83,7 +83,7 @@ impl JobManager {
                     anchor_config,
                     batch_size,
                 };
-                let stats = m.factor_store().curation_stats_for_market(Some(market))?;
+                let stats = m.factor_service().curation_stats_for_market(Some(market))?;
                 let total = match params.mode {
                     CurationRunMode::FullRebuild => stats.total_expr_factors,
                     CurationRunMode::Incremental => stats.pending_factors,

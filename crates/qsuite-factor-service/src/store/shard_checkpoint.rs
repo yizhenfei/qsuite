@@ -27,7 +27,7 @@ fn base_cursor_json(tx: &Transaction<'_>, task_id: i64, kind: TaskKind) -> Resul
             |r| r.get(0),
         )?,
         _ => {
-            return Err(FactorStoreError::InvalidInput(format!(
+            return Err(FactorServiceError::InvalidInput(format!(
                 "shard checkpoint unsupported for task kind {kind:?}"
             )));
         }
@@ -41,7 +41,7 @@ fn table_exists(conn: &Connection, name: &str) -> Result<bool> {
         .exists([name])?)
 }
 
-impl FactorStore {
+impl FactorService {
     pub fn load_shard_checkpoint(&self, task_id: i64) -> Result<Option<ShardCheckpointState>> {
         let Some(conn) = self.open_ro_if_exists()? else {
             return Ok(None);
@@ -100,7 +100,7 @@ impl FactorStore {
             let mut obj = match serde_json::from_str::<Value>(&base)? {
                 Value::Object(map) => map,
                 _ => {
-                    return Err(FactorStoreError::Storage(
+                    return Err(FactorServiceError::Storage(
                         "shard checkpoint base cursor must be a JSON object".into(),
                     ));
                 }

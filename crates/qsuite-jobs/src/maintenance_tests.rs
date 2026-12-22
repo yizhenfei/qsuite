@@ -624,7 +624,7 @@ fn in_place_upgrade_and_incremental_backup_preserve_every_referenced_model() {
     sqlite::migrate(
         &mut db,
         "factor",
-        &qsuite_factor_store::FACTOR_MIGRATIONS[..13],
+        &qsuite_factor_service::FACTOR_MIGRATIONS[..13],
     )
     .unwrap();
     sqlite::migrate(
@@ -694,7 +694,7 @@ fn in_place_upgrade_and_incremental_backup_preserve_every_referenced_model() {
     ] {
         assert!(!home.join(retired).exists());
     }
-    let sha = qsuite_factor_store::active_model_blob_hashes_in(&store.pool().read())
+    let sha = qsuite_factor_service::active_model_blob_hashes_in(&store.pool().read())
         .unwrap()
         .pop_first()
         .unwrap();

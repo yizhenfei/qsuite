@@ -88,7 +88,7 @@ def _is_test_path(path: str) -> bool:
 
 
 def _is_schema_migration_file(path: str) -> bool:
-    if path.startswith("crates/qsuite-factor-store/src/") or path.startswith(
+    if path.startswith("crates/qsuite-factor-service/src/") or path.startswith(
         "crates/qsuite-backtest-store/src/"
     ):
         name = Path(path).name

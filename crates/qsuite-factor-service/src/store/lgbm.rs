@@ -26,14 +26,14 @@ impl LegacyStoredModelArtifact {
                 .components()
                 .any(|c| !matches!(c, std::path::Component::Normal(_)))
         {
-            return Err(FactorStoreError::Storage(format!(
+            return Err(FactorServiceError::Storage(format!(
                 "invalid legacy model path: {}",
                 self.model_path
             )));
         }
         let path = root.join(relative);
         let failure = |message: &str| {
-            FactorStoreError::Storage(format!("legacy model {}: {message}", path.display()))
+            FactorServiceError::Storage(format!("legacy model {}: {message}", path.display()))
         };
         let resolved = path.canonicalize().map_err(|e| failure(&e.to_string()))?;
         if !resolved.starts_with(root) {
@@ -83,12 +83,15 @@ pub(super) fn migrate_model_blobs(
         .collect::<rusqlite::Result<Vec<_>>>()?;
     if !rows.is_empty() {
         let (Some(legacy), Some(blobs)) = (legacy, blobs) else {
-            return Err(FactorStoreError::Storage(
+            return Err(FactorServiceError::Storage(
                 "factor v14 migration requires legacy_models_dir and blobs_dir".into(),
             ));
         };
         let root = legacy.canonicalize().map_err(|e| {
-            FactorStoreError::Storage(format!("legacy models directory {}: {e}", legacy.display()))
+            FactorServiceError::Storage(format!(
+                "legacy models directory {}: {e}",
+                legacy.display()
+            ))
         })?;
         for (factor_id, raw) in rows {
             let artifacts: Vec<LegacyStoredModelArtifact> = serde_json::from_str(&raw)?;
@@ -97,7 +100,7 @@ pub(super) fn migrate_model_blobs(
                 .map(|a| a.load(&root))
                 .collect::<Result<Vec<_>>>()?;
             let bundle = encode_fold_models_blob(&folds)
-                .map_err(|e| FactorStoreError::Storage(format!("factor #{factor_id}: {e}")))?;
+                .map_err(|e| FactorServiceError::Storage(format!("factor #{factor_id}: {e}")))?;
             let sha = put_blob(blobs, &bundle)?;
             tx.execute(
                 "UPDATE factor_lgbm_specs SET model_blob_sha256 = ?1 WHERE factor_id = ?2",
@@ -135,7 +138,7 @@ pub fn active_model_blob_hashes_in(conn: &Connection) -> Result<BTreeSet<String>
     Ok(hashes)
 }
 
-impl FactorStore {
+impl FactorService {
     pub fn active_model_blob_hashes_in(conn: &Connection) -> Result<BTreeSet<String>> {
         active_model_blob_hashes_in(conn)
     }
@@ -168,7 +171,7 @@ fn register(
     input: CreateLgbmFactorInput<'_>,
 ) -> Result<(FactorRecord, i64)> {
     validate_sha256(input.model_blob_sha256)
-        .map_err(|e| FactorStoreError::InvalidInput(e.to_string()))?;
+        .map_err(|e| FactorServiceError::InvalidInput(e.to_string()))?;
     let study = load_study(tx, Some(study_id))?;
     require_phase(&study, PhaseKind::FactorCombine)?;
     factor_sets::validate_link(tx, study_id, input.factor_set_id)?;
@@ -192,7 +195,7 @@ fn register(
             )
             .optional()?
     {
-        return Err(FactorStoreError::DuplicateName {
+        return Err(FactorServiceError::DuplicateName {
             existing_id,
             name: name.into(),
         });
@@ -205,7 +208,7 @@ fn register(
             |row| row.get::<_, bool>(0),
         )?;
         if !is_expr {
-            return Err(FactorStoreError::InvalidInput(format!(
+            return Err(FactorServiceError::InvalidInput(format!(
                 "LightGBM parent #{parent_id} must be an existing expression factor"
             )));
         }
@@ -294,7 +297,7 @@ pub(super) fn load_spec(conn: &Connection, study_id: i64, id: i64) -> Result<Lgb
     )?;
     let mut rows = stmt.query([id, study_id])?;
     let row = rows.next()?.ok_or_else(|| {
-        FactorStoreError::Storage(format!("missing LightGBM specification for factor #{id}"))
+        FactorServiceError::Storage(format!("missing LightGBM specification for factor #{id}"))
     })?;
     let base_factor_id = row.get("base_factor_id")?;
     let combine_config = serde_json::from_str(&row.get::<_, String>("combine_config_json")?)?;
@@ -668,7 +671,7 @@ impl LgbmFactorSpec {
             .map(|s| {
                 FactorSpec::parse_toml(&s.expr_toml)
                     .and_then(|spec| check_factor(&spec))
-                    .map_err(FactorStoreError::Factor)
+                    .map_err(FactorServiceError::Factor)
             })
             .collect()
     }
@@ -678,7 +681,7 @@ impl LgbmFactorSpec {
             .map(|s| {
                 FactorSpec::parse_toml(&s.expr_toml)
                     .and_then(|spec| check_factor(&spec))
-                    .map_err(FactorStoreError::Factor)
+                    .map_err(FactorServiceError::Factor)
             })
             .collect()
     }
@@ -734,10 +737,10 @@ fn read_segment_combine_model(row: &rusqlite::Row<'_>) -> Result<SegmentCombineM
     })
 }
 
-impl FactorStore {
+impl FactorService {
     pub fn save_segment_combine_model(&self, rec: &SegmentCombineModelRecord) -> Result<()> {
         validate_sha256(&rec.model_blob_sha256)
-            .map_err(|e| FactorStoreError::InvalidInput(e.to_string()))?;
+            .map_err(|e| FactorServiceError::InvalidInput(e.to_string()))?;
         let inputs_json = serde_json::to_string(&rec.input_factors)?;
         let extra_json = serde_json::to_string(&rec.extra_factors)?;
         let folds_json = serde_json::to_string(&rec.folds)?;

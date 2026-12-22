@@ -1,5 +1,5 @@
 use super::*;
-use FactorStoreError::{InvalidInput, NotFound};
+use FactorServiceError::{InvalidInput, NotFound};
 use qsuite_core::MarketDomain;
 use qsuite_factor_types::gp::{
     GpEliteOutcome, GpGenerationSummary, GpMineConfig, GpSeedMode, GpStage,
@@ -214,7 +214,7 @@ fn read_elite(row: &rusqlite::Row<'_>) -> rusqlite::Result<GpMiningEliteRecord> 
     })
 }
 
-impl FactorStore {
+impl FactorService {
     pub fn create_gp_mining_run(
         &self,
         input: CreateGpMiningRunInput<'_>,
@@ -511,7 +511,7 @@ impl FactorStore {
             let cutoff = range
                 .end_date
                 .parse::<qsuite_core::TradeDate>()
-                .map_err(|e| FactorStoreError::Storage(e.to_string()))?;
+                .map_err(|e| FactorServiceError::Storage(e.to_string()))?;
             let factors = register::list_factors_by_ids_in(&conn, market, ids, Some(cutoff))?;
             let mut out = Vec::with_capacity(factors.len());
             for f in factors {
@@ -534,22 +534,6 @@ impl FactorStore {
             .query_map([arena_id], |r| {
                 Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
             })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(rows)
-    }
-
-    pub fn list_range_canonical_hashes(&self, arena_id: i64) -> Result<Vec<String>> {
-        let Some(conn) = self.open_ro_if_exists()? else {
-            return Ok(Vec::new());
-        };
-        let mut stmt = conn.prepare(
-            "SELECT DISTINCT f.canonical_hash
-             FROM mining_arena_factors rf
-             INNER JOIN factors f ON f.id = rf.factor_id
-             WHERE rf.arena_id = ?1 AND f.kind = 'expr' AND f.canonical_hash IS NOT NULL",
-        )?;
-        let rows = stmt
-            .query_map([arena_id], |r| r.get::<_, String>(0))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
     }

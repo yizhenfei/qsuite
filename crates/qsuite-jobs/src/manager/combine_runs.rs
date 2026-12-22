@@ -1,6 +1,6 @@
 use super::*;
 use crate::cluster::WorkloadId;
-use qsuite_factor_store::{
+use qsuite_factor_service::{
     CreateStudyCombineRunInput, StudyCombineRunDetail, StudyCombineRunRecord,
     StudyCombineRunStatus as Status,
 };
@@ -23,9 +23,9 @@ pub enum CombineRunListFilter {
     Ended,
 }
 
-fn retry_delay(error: &FactorStoreError, failures: usize) -> Option<Duration> {
+fn retry_delay(error: &FactorServiceError, failures: usize) -> Option<Duration> {
     match error {
-        FactorStoreError::Storage(_) => RETRY_SECONDS
+        FactorServiceError::Storage(_) => RETRY_SECONDS
             .get(failures)
             .copied()
             .map(Duration::from_secs),
@@ -40,7 +40,7 @@ impl JobManager {
         input: CreateStudyCombineRunInput,
     ) -> Result<Value> {
         self.blocking(move |m| {
-            Ok(m.factor_store()
+            Ok(m.factor_service()
                 .dry_run_study_combine(Some(&target), &input)?)
         })
         .await
@@ -66,7 +66,7 @@ impl JobManager {
         let submitter = actor.submitted_by().map(str::to_owned);
         let (run, standalone) = self
             .blocking(move |m| {
-                let run = m.factor_store().create_study_combine_run_with_submitter(
+                let run = m.factor_service().create_study_combine_run_with_submitter(
                     Some(&target),
                     &input,
                     submitter.as_deref(),
@@ -85,7 +85,7 @@ impl JobManager {
             tokio::pin!(changed);
             changed.as_mut().enable();
             let run = self
-                .blocking(move |m| Ok(m.factor_store().get_study_combine_run(id)?.run))
+                .blocking(move |m| Ok(m.factor_service().get_study_combine_run(id)?.run))
                 .await?;
             if !matches!(run.status, Status::Queued | Status::Running) {
                 break run;
@@ -149,7 +149,7 @@ impl JobManager {
     ) -> Result<Vec<StudyCombineRunRecord>> {
         use CombineRunListFilter as Filter;
         self.blocking(move |m| {
-            let store = m.factor_store();
+            let store = m.factor_service();
             let study = store.resolve_study(Some(&target))?;
             let status = match status_filter {
                 Some(Filter::Ended) => {
@@ -198,10 +198,10 @@ impl JobManager {
         &self,
         target: String,
         run_id: i64,
-        input: qsuite_factor_store::UpdateAssetMetaInput,
+        input: qsuite_factor_service::UpdateAssetMetaInput,
     ) -> Result<StudyCombineRunRecord> {
         self.blocking(move |m| {
-            Ok(m.factor_store()
+            Ok(m.factor_service()
                 .update_study_combine_run_meta(Some(&target), run_id, &input)?)
         })
         .await
@@ -213,7 +213,7 @@ impl JobManager {
         run_id: i64,
     ) -> Result<StudyCombineRunDetail> {
         self.blocking(move |m| {
-            let store = m.factor_store();
+            let store = m.factor_service();
             let study = store.resolve_study(Some(&target))?;
             let detail = store.get_study_combine_run(run_id)?;
             if detail.run.study_id != study.id {
@@ -241,7 +241,7 @@ impl JobManager {
     ) -> Result<StudyCombineRunRecord> {
         let actor = actor.clone();
         self.blocking(move |m| {
-            let store = m.factor_store();
+            let store = m.factor_service();
             let study = store.resolve_study(Some(&target))?;
             m.cancel_for_actor(
                 &actor,
@@ -267,7 +267,7 @@ impl JobManager {
         failures: usize,
     ) -> Result<Option<Duration>> {
         let rec = self
-            .blocking(move |m| Ok(m.factor_store().get_segment_eval_task(task_id)?))
+            .blocking(move |m| Ok(m.factor_service().get_segment_eval_task(task_id)?))
             .await?;
         let study_id = rec.study_id;
         let segment_seq = rec.segment_seq;
@@ -285,13 +285,13 @@ impl JobManager {
         let flag = stop.clone();
         let ctx_for_work = ctx.clone();
         let work = self.blocking(move |m| {
-            let store = m.factor_store();
+            let store = m.factor_service();
             let pool = m.db_pool().clone();
             let mut on_model = |factor_id: i64,
                                 done: usize,
                                 total: usize,
                                 report: &qsuite_factor_types::eval::FactorEvalReport|
-             -> std::result::Result<bool, FactorStoreError> {
+             -> std::result::Result<bool, FactorServiceError> {
                 let (prev_seq, snapshot_ref): (i64, Option<String>) = pool
                     .read()
                     .query_row(
@@ -300,7 +300,7 @@ impl JobManager {
                         |r| Ok((r.get(0)?, r.get(1)?)),
                     )
                     .optional()
-                    .map_err(|e| FactorStoreError::Storage(e.to_string()))?
+                    .map_err(|e| FactorServiceError::Storage(e.to_string()))?
                     .unwrap_or((0, None));
                 let cp = TaskCheckpoint {
                     task_id,
@@ -313,13 +313,13 @@ impl JobManager {
                 };
                 let ok = ctx_for_work
                     .commit_step(&cp, |tx| {
-                        let study = FactorStore::resolve_study_in(tx, Some(&study_id.to_string()))?;
+                        let study = FactorService::resolve_study_in(tx, Some(&study_id.to_string()))?;
                         if study.status != StudyStatus::Active
                             || segment_seq > study.current_segment_seq
                         {
                             return Err(JobsError::Conflict("study closed or segment locked".into()));
                         }
-                        FactorStore::save_factor_eval_in_study_in(
+                        FactorService::save_factor_eval_in_study_in(
                             tx,
                             study_id,
                             Some(segment_seq),
@@ -333,7 +333,7 @@ impl JobManager {
                         )?;
                         Ok(())
                     })
-                    .map_err(|e| FactorStoreError::Storage(e.to_string()))?;
+                    .map_err(|e| FactorServiceError::Storage(e.to_string()))?;
                 Ok(ok)
             };
             m.with_backend(
@@ -374,13 +374,13 @@ impl JobManager {
         let error = match result {
             Ok(Ok(_)) => return Ok(None),
             Ok(Err(error)) => error,
-            Err(error) => FactorStoreError::Storage(error.to_string()),
+            Err(error) => FactorServiceError::Storage(error.to_string()),
         };
         let delay = retry_delay(&error, failures);
         let msg = error.to_string();
         let saved_msg = msg.clone();
         self.blocking(move |m| {
-            m.factor_store()
+            m.factor_service()
                 .record_segment_eval_failure(task_id, &saved_msg)?;
             Ok(())
         })
@@ -405,7 +405,7 @@ impl JobManager {
         let flag = stop.clone();
         let work = self.blocking(move |m| {
             let logged_waiting = AtomicBool::new(false);
-            let store = m.factor_store();
+            let store = m.factor_service();
             let on_waiting = Box::new(move |is_waiting: bool| {
                 if is_waiting && !logged_waiting.swap(true, Ordering::AcqRel) {
                     match store.record_study_combine_run_progress(
@@ -430,7 +430,7 @@ impl JobManager {
                 Arc::default(),
                 Some(on_waiting),
                 |backend| {
-                    Ok(m.factor_store().execute_study_combine_run_with_backend(
+                    Ok(m.factor_service().execute_study_combine_run_with_backend(
                         id,
                         backend,
                         &m.layout().blobs_dir(),
@@ -459,11 +459,11 @@ impl JobManager {
         let error = match result {
             Ok(Ok(_)) => return Ok(None),
             Ok(Err(error)) => error,
-            Err(error) => FactorStoreError::Storage(error.to_string()),
+            Err(error) => FactorServiceError::Storage(error.to_string()),
         };
         let delay = retry_delay(&error, run.consecutive_failures);
         self.blocking(move |m| {
-            let saved = m.factor_store().record_study_combine_run_failure(
+            let saved = m.factor_service().record_study_combine_run_failure(
                 id,
                 &error.to_string(),
                 delay.is_none(),

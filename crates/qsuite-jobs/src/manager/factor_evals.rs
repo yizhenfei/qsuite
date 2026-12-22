@@ -1,7 +1,7 @@
 use super::*;
 use crate::cluster::WorkloadId;
 use qsuite_eval::{EvalConfig, ExecPriceMode, FactorEvalReport, NeutralizeMode};
-use qsuite_factor_store::{BackfillTarget, FactorKind, MiningArenaStatus};
+use qsuite_factor_service::{BackfillTarget, FactorKind, MiningArenaStatus};
 use qsuite_storage::tasks::{TaskKind, TaskPriority, TaskStore};
 use qsuite_worker_proto::{
     ComputeRequest, ComputeResponse, EvalCryptoFactorRequest, EvalGruRequest, EvalGruResponse,
@@ -36,7 +36,7 @@ pub struct FactorEvalJobRecord {
     pub finished_at: Option<String>,
     pub error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub eval: Option<qsuite_factor_store::FactorEvalSummary>,
+    pub eval: Option<qsuite_factor_service::FactorEvalSummary>,
     pub report: Option<FactorEvalReport>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ts_report: Option<qsuite_factor_types::eval::TimeSeriesEvalReport>,
@@ -282,7 +282,7 @@ fn decode_factor_eval_row(
         )
     };
     let eval = report.as_ref().map(|r| {
-        qsuite_factor_store::FactorEvalSummary::from_report(
+        qsuite_factor_service::FactorEvalSummary::from_report(
             0,
             r,
             finished_at.clone().unwrap_or_else(|| created_at.clone()),
@@ -377,7 +377,7 @@ fn load_range_factor_eval_row(
 impl JobManager {
     pub fn get_factor_eval(&self, target: &str, id: &str) -> Result<FactorEvalJobRecord> {
         let task_id = parse_eval_task_id(id).ok_or(JobsError::NotFound("factor evaluation"))?;
-        let study = self.factor_store().resolve_study(Some(target))?;
+        let study = self.factor_service().resolve_study(Some(target))?;
         let conn = self.db_pool().read();
         load_factor_eval_row(&conn, study.id, study.current_segment_seq, task_id)?
             .ok_or(JobsError::NotFound("factor evaluation"))
@@ -389,7 +389,7 @@ impl JobManager {
         id: &str,
     ) -> Result<FactorEvalJobRecord> {
         let task_id = parse_eval_task_id(id).ok_or(JobsError::NotFound("factor evaluation"))?;
-        let range = self.factor_store().get_mining_arena(arena_target)?.arena;
+        let range = self.factor_service().get_mining_arena(arena_target)?.arena;
         let conn = self.db_pool().read();
         load_range_factor_eval_row(&conn, range.id, task_id)?
             .ok_or(JobsError::NotFound("factor evaluation"))
@@ -414,7 +414,7 @@ impl JobManager {
         self.blocking(move |m| {
             let task_id =
                 parse_eval_task_id(&id).ok_or(JobsError::NotFound("factor evaluation"))?;
-            let study = m.factor_store().resolve_study(Some(&target))?;
+            let study = m.factor_service().resolve_study(Some(&target))?;
             {
                 let conn = m.db_pool().read();
                 if load_factor_eval_row(&conn, study.id, study.current_segment_seq, task_id)?
@@ -445,7 +445,7 @@ impl JobManager {
         self.blocking(move |m| {
             let task_id =
                 parse_eval_task_id(&id).ok_or(JobsError::NotFound("factor evaluation"))?;
-            let range = m.factor_store().get_mining_arena(&arena_target)?.arena;
+            let range = m.factor_service().get_mining_arena(&arena_target)?.arena;
             {
                 let conn = m.db_pool().read();
                 if load_range_factor_eval_row(&conn, range.id, task_id)?.is_none() {
@@ -475,7 +475,7 @@ impl JobManager {
                 "segment_seq is not supported for mining range factor evaluations".into(),
             ));
         }
-        let store = self.factor_store();
+        let store = self.factor_service();
         let range = store.get_mining_arena(arena_target)?.arena;
         if range.status != MiningArenaStatus::Active {
             return Err(JobsError::Conflict(format!(
@@ -677,9 +677,9 @@ impl JobManager {
         &self,
         actor: &TaskActor,
         target: &str,
-        role: Option<qsuite_factor_store::StudySignalRole>,
+        role: Option<qsuite_factor_service::StudySignalRole>,
     ) -> Result<HoldoutEvalSubmitResult> {
-        let store = self.factor_store();
+        let store = self.factor_service();
         let study = store.resolve_study(Some(target))?;
         if study.status != StudyStatus::Active {
             return Err(JobsError::Conflict(format!(
@@ -694,9 +694,9 @@ impl JobManager {
             return Err(JobsError::Conflict("当前课题尚未进入样本外验收阶段".into()));
         }
         let include_models =
-            role.is_none() || role == Some(qsuite_factor_store::StudySignalRole::Models);
+            role.is_none() || role == Some(qsuite_factor_service::StudySignalRole::Models);
         let include_factors =
-            role.is_none() || role == Some(qsuite_factor_store::StudySignalRole::Factors);
+            role.is_none() || role == Some(qsuite_factor_service::StudySignalRole::Factors);
 
         let mut segment_eval_task_id = None;
         let mut model_enqueued = 0usize;
@@ -750,7 +750,7 @@ impl JobManager {
         target: &str,
         mut input: SubmitFactorEval,
     ) -> Result<FactorEvalJobRecord> {
-        let store = self.factor_store();
+        let store = self.factor_service();
         let study = store.resolve_study(Some(target))?;
         if study.status != StudyStatus::Active {
             return Err(JobsError::Conflict(format!(
@@ -1082,7 +1082,7 @@ impl JobManager {
             let stop = stop.clone();
             let drain = drain.clone();
             move |m| {
-                let store = m.factor_store();
+                let store = m.factor_service();
                 let factor = if mining_arena_id.is_some() {
                     store.get_global_factor(&factor_id.to_string())?
                 } else {
@@ -1118,7 +1118,7 @@ impl JobManager {
                     let stamp = timestamp(Utc::now());
                     m.db_pool().write_tx(|tx| {
                         if let Some(arena_id) = mining_arena_id {
-                            FactorStore::save_time_series_eval_in_arena_in(
+                            FactorService::save_time_series_eval_in_arena_in(
                                 tx,
                                 arena_id,
                                 &factor_id.to_string(),
@@ -1127,7 +1127,7 @@ impl JobManager {
                         } else {
                             let sid = study_id
                                 .ok_or_else(|| JobsError::Invalid("missing eval scope".into()))?;
-                            FactorStore::save_time_series_eval_in_study_in(
+                            FactorService::save_time_series_eval_in_study_in(
                                 tx,
                                 sid,
                                 segment_seq,
@@ -1245,7 +1245,7 @@ impl JobManager {
                 let stamp = timestamp(Utc::now());
                 m.db_pool().write_tx(|tx| {
                     if let Some(arena_id) = mining_arena_id {
-                        FactorStore::save_factor_eval_in_arena_in(
+                        FactorService::save_factor_eval_in_arena_in(
                             tx,
                             arena_id,
                             &factor_id.to_string(),
@@ -1257,11 +1257,11 @@ impl JobManager {
                         let seq = segment_seq
                             .ok_or_else(|| JobsError::Invalid("missing segment_seq".into()))?;
                         if let Some(target) = &spec.backfill {
-                            FactorStore::backfill_research_in(
+                            FactorService::backfill_research_in(
                                 tx, sid, seq, factor_id, target, &report,
                             )?;
                         } else {
-                            FactorStore::save_factor_eval_in_study_in(
+                            FactorService::save_factor_eval_in_study_in(
                                 tx,
                                 sid,
                                 Some(seq),

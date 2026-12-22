@@ -1,5 +1,5 @@
 use super::*;
-use FactorStoreError::InvalidInput;
+use FactorServiceError::InvalidInput;
 use qsuite_storage::blobs::validate_sha256;
 use qsuite_storage::tasks::{TaskKind, TaskPriority, TaskStatus, TaskStore};
 
@@ -28,7 +28,7 @@ fn combine_study(tx: &Connection, id: i64, seq: Option<i32>) -> Result<StudyReco
     let study = load_study(tx, Some(id))?;
     require_phase(&study, PhaseKind::FactorCombine)?;
     if seq.is_some_and(|seq| seq != study.current_segment_seq) {
-        return Err(FactorStoreError::StudyBoundaryViolation(
+        return Err(FactorServiceError::StudyBoundaryViolation(
             "inactive GRU combine segment".into(),
         ));
     }
@@ -41,7 +41,7 @@ fn active_arena(tx: &Connection, id: i64) -> Result<MiningArenaRecord> {
     Ok(range)
 }
 
-impl FactorStore {
+impl FactorService {
     pub fn create_gru_factor(
         &self,
         input: CreateGruFactorInput<'_>,
@@ -164,7 +164,7 @@ impl FactorStore {
                     )
                     .optional()?;
                 if let Some(existing_id) = attached {
-                    return Err(FactorStoreError::DuplicateExprHash {
+                    return Err(FactorServiceError::DuplicateExprHash {
                         existing_id,
                         expr_hash: report.expr_hash.clone(),
                     });
@@ -434,7 +434,7 @@ impl FactorStore {
             GruMiningRunRecord::read,
         )
         .optional()?
-        .ok_or_else(|| FactorStoreError::NotFound(format!("GRU run #{id}")))
+        .ok_or_else(|| FactorServiceError::NotFound(format!("GRU run #{id}")))
     }
 
     pub fn gru_run_detail_in_arena(
@@ -482,7 +482,7 @@ impl FactorStore {
             GruMiningRunRecord::read,
         )
         .optional()?
-        .ok_or_else(|| FactorStoreError::NotFound(format!("GRU run #{id}")))
+        .ok_or_else(|| FactorServiceError::NotFound(format!("GRU run #{id}")))
     }
 
     pub fn gru_run_detail(
@@ -525,7 +525,7 @@ impl FactorStore {
         input: UpdateGruMiningRunInput,
     ) -> Result<GruMiningRunRecord> {
         let Some(task) = TaskStore::get_task_in(tx, input.run_id)? else {
-            return Err(FactorStoreError::NotFound(format!(
+            return Err(FactorServiceError::NotFound(format!(
                 "GRU run #{}",
                 input.run_id
             )));
@@ -539,7 +539,7 @@ impl FactorStore {
                 | TaskStatus::Cancelling
         ) || input.status == GruMiningRunStatus::Queued
         {
-            return Err(FactorStoreError::Conflict(format!(
+            return Err(FactorServiceError::Conflict(format!(
                 "GRU run #{} cannot transition from {:?} to {}",
                 input.run_id, task.status, input.status
             )));
@@ -673,7 +673,7 @@ impl FactorStore {
             params![accepted, input.run_id, input.trial_index],
         )? != 1
         {
-            return Err(FactorStoreError::Conflict(
+            return Err(FactorServiceError::Conflict(
                 "inactive or duplicate GRU trial".into(),
             ));
         }
@@ -745,7 +745,7 @@ pub(super) fn load_spec(conn: &Connection, id: i64) -> Result<FactorGruSpec> {
     let mut stmt = conn.prepare("SELECT * FROM factor_gru_specs WHERE factor_id=?1")?;
     let mut rows = stmt.query([id])?;
     let row = rows.next()?.ok_or_else(|| {
-        FactorStoreError::Storage(format!("missing GRU specification for factor #{id}"))
+        FactorServiceError::Storage(format!("missing GRU specification for factor #{id}"))
     })?;
     Ok(FactorGruSpec {
         train_universe: row.get("train_universe")?,
@@ -762,7 +762,7 @@ pub(super) fn load_spec(conn: &Connection, id: i64) -> Result<FactorGruSpec> {
     })
 }
 
-impl FactorStore {
+impl FactorService {
     pub fn gru_inputs_in(
         tx: &Connection,
         study: &StudyRecord,
@@ -770,7 +770,7 @@ impl FactorStore {
     ) -> Result<Vec<GruExtraFactorSnapshot>> {
         let detail = factor_sets::detail(tx, study, set)?;
         if detail.set.status != FactorSetStatus::Ready {
-            return Err(FactorStoreError::Conflict(format!(
+            return Err(FactorServiceError::Conflict(format!(
                 "factor set #{set} is not ready (status={})",
                 detail.set.status
             )));
@@ -789,7 +789,7 @@ impl FactorStore {
                 let expr_toml = f
                     .expr_toml
                     .ok_or_else(|| InvalidInput(format!("GRU channel #{id} missing expr_toml")))?;
-                let checked = curation::compile(&expr_toml).map_err(FactorStoreError::Factor)?;
+                let checked = curation::compile(&expr_toml).map_err(FactorServiceError::Factor)?;
                 Ok(GruExtraFactorSnapshot {
                     id: Some(id),
                     name: f.name.unwrap_or_else(|| format!("#{id}")),
