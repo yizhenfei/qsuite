@@ -1049,8 +1049,8 @@ async fn failed_factor_set_retry_inherits_only_matching_committed_waves() {
     let study = seed_study(&store, "default");
     store.write_tx(|tx| {
         for id in 1..=258 {
-            tx.execute("INSERT INTO factors(id,kind,expr_toml,expr_hash,source,created_at,updated_at)
-                VALUES(?1,'expr',?2,?3,'manual','d','d')",
+            tx.execute("INSERT INTO factors(id,kind,expr_toml,expr_hash,canonical_hash,oriented_canonical_hash,source,created_at,updated_at)
+                VALUES(?1,'expr',?2,?3,?3,?3,'manual','d','d')",
                 rusqlite::params![id,format!("[steps]\noutput='close * {id}'"),format!("hash{id}")])?;
             tx.execute("INSERT INTO study_factors(study_id,factor_id,status,origin,added_at,updated_at)
                 VALUES(?,?,'evaluated','manual','d','d')",[study.id,id])?;
@@ -1565,20 +1565,14 @@ async fn remote_combine_progress_and_holdout_use_cas_without_local_capacity() {
         })
         .unwrap();
     for expr in ["close", "ts_ret(close, 2)"] {
-        store
-            .create_factor_in_study(
-                study.id,
-                CreateFactorInput {
-                    name: None,
-                    description: None,
-                    expr_toml: &format!("[steps]\noutput = '{expr}'"),
-                    parents: &[],
-                    source: FactorSource::Manual,
-                    source_model: None,
-                    is_composite: false,
-                },
-            )
-            .unwrap();
+        __test_create_in_study(
+            &store,
+            study.id,
+            None,
+            None,
+            &format!("[steps]\noutput = '{expr}'"),
+            &[],
+        );
     }
     let db = rusqlite::Connection::open(store.path()).unwrap();
     db.execute(
@@ -1827,20 +1821,14 @@ async fn post_advance_lgbm_eval_recovers_after_daemon_restart_without_workers() 
         })
         .unwrap();
     for expr in ["close", "ts_ret(close, 2)"] {
-        store
-            .create_factor_in_study(
-                study.id,
-                CreateFactorInput {
-                    name: None,
-                    description: None,
-                    expr_toml: &format!("[steps]\noutput = '{expr}'"),
-                    parents: &[],
-                    source: FactorSource::Manual,
-                    source_model: None,
-                    is_composite: false,
-                },
-            )
-            .unwrap();
+        __test_create_in_study(
+            &store,
+            study.id,
+            None,
+            None,
+            &format!("[steps]\noutput = '{expr}'"),
+            &[],
+        );
     }
     rusqlite::Connection::open(store.path())
         .unwrap()
@@ -2190,20 +2178,14 @@ async fn tight_memory_worker_queues_concurrent_backtests_bit_exact() {
             })
             .unwrap();
         for expr in ["close", "ts_ret(close, 2)"] {
-            store
-                .create_factor_in_study(
-                    study.id,
-                    CreateFactorInput {
-                        name: None,
-                        description: None,
-                        expr_toml: &format!("[steps]\noutput = '{expr}'"),
-                        parents: &[],
-                        source: FactorSource::Manual,
-                        source_model: None,
-                        is_composite: false,
-                    },
-                )
-                .unwrap();
+            __test_create_in_study(
+                &store,
+                study.id,
+                None,
+                None,
+                &format!("[steps]\noutput = '{expr}'"),
+                &[],
+            );
         }
         db.execute(
             "UPDATE study_factors SET status='accepted' WHERE study_id=?",
@@ -2360,20 +2342,14 @@ async fn sharded_combine_across_two_workers_matches_single_worker_bit_for_bit() 
             })
             .unwrap();
         for expr in ["close", "ts_ret(close, 2)"] {
-            store
-                .create_factor_in_study(
-                    study.id,
-                    CreateFactorInput {
-                        name: None,
-                        description: None,
-                        expr_toml: &format!("[steps]\noutput = '{expr}'"),
-                        parents: &[],
-                        source: FactorSource::Manual,
-                        source_model: None,
-                        is_composite: false,
-                    },
-                )
-                .unwrap();
+            __test_create_in_study(
+                &store,
+                study.id,
+                None,
+                None,
+                &format!("[steps]\noutput = '{expr}'"),
+                &[],
+            );
         }
         db.execute(
             "UPDATE study_factors SET status='accepted' WHERE study_id=?",
@@ -2541,20 +2517,14 @@ async fn sharded_gru_across_two_workers_matches_single_worker_bit_for_bit() {
                 ],
             })
             .unwrap();
-        let created = store
-            .create_factor_in_study(
-                study.id,
-                CreateFactorInput {
-                    name: None,
-                    description: None,
-                    expr_toml: "[steps]\noutput = 'close'",
-                    parents: &[],
-                    source: FactorSource::Manual,
-                    source_model: None,
-                    is_composite: false,
-                },
-            )
-            .unwrap();
+        let created = __test_create_in_study(
+            &store,
+            study.id,
+            None,
+            None,
+            "[steps]\noutput = 'close'",
+            &[],
+        );
         db.execute(
             "UPDATE study_factors SET status='accepted' WHERE study_id=?",
             [study.id],
@@ -2752,20 +2722,14 @@ async fn sharded_gru_and_combine_validate_checkpoints_across_restart() {
         .unwrap();
     let mut fids = Vec::new();
     for expr in ["close", "ts_ret(close, 2)"] {
-        let created = store
-            .create_factor_in_study(
-                study.id,
-                CreateFactorInput {
-                    name: None,
-                    description: None,
-                    expr_toml: &format!("[steps]\noutput = '{expr}'"),
-                    parents: &[],
-                    source: FactorSource::Manual,
-                    source_model: None,
-                    is_composite: false,
-                },
-            )
-            .unwrap();
+        let created = __test_create_in_study(
+            &store,
+            study.id,
+            None,
+            None,
+            &format!("[steps]\noutput = '{expr}'"),
+            &[],
+        );
         fids.push(created.id);
     }
     db.execute(
@@ -2918,4 +2882,41 @@ async fn sharded_gru_and_combine_validate_checkpoints_across_restart() {
 
     drop(w1);
     cluster.finish().await;
+}
+
+fn __test_create_in_study(
+    store: &qsuite_factor_store::FactorStore,
+    study_id: i64,
+    name: Option<&str>,
+    description: Option<&str>,
+    expr_toml: &str,
+    parents: &[String],
+) -> qsuite_factor_store::FactorRecord {
+    let study = store.resolve_study(Some(&study_id.to_string())).unwrap();
+    let market = study.market.parse::<qsuite_core::MarketDomain>().unwrap();
+    let checked = qsuite_factor::compile_expr(market, expr_toml).unwrap();
+    let parent_ids: Vec<i64> = parents
+        .iter()
+        .map(|p| store.resolve_factor_id(market, p).unwrap())
+        .collect();
+    let outcome = store
+        .create_factor(qsuite_factor_store::CreateFactorCmd {
+            market,
+            name,
+            description,
+            definition: qsuite_factor_store::FactorDefinition::Expr {
+                checked: &checked,
+                parents: &parent_ids,
+            },
+            origin: qsuite_factor_store::FactorCreateOrigin::Manual { watermark: None },
+            on_duplicate: qsuite_factor_store::DuplicatePolicy::ReuseOriented,
+        })
+        .unwrap();
+    let id = match outcome {
+        qsuite_factor_store::CreateFactorOutcome::Created { factor }
+        | qsuite_factor_store::CreateFactorOutcome::ReusedExisting { factor, .. } => factor.id,
+    };
+    store
+        .attach_factor_to_study(study_id, id, qsuite_factor_store::StudyFactorOrigin::Manual)
+        .unwrap()
 }

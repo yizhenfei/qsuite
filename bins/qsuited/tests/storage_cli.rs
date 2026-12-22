@@ -40,10 +40,10 @@ impl SeededHome {
         let finished = (Utc::now() - TimeDelta::days(4)).to_rfc3339();
         let created = "2024-01-02T00:00:00Z";
         db.execute_batch(&format!(
-            "INSERT INTO factors (id,name,expr_toml,expr_hash,kind,source,created_at,updated_at)
-               VALUES (10,'parent','parent = true','abc','expr','manual','{created}','{created}'),
-                      (11,'child','child = true','def','expr','llm','{created}','{created}'),
-                      (12,'combo','','combo_hash','lgbm','manual','{created}','{created}');
+            "INSERT INTO factors (id,name,expr_toml,expr_hash,canonical_hash,oriented_canonical_hash,kind,source,created_at,updated_at)
+               VALUES (10,'parent','parent = true','abc','abc','abc','expr','manual','{created}','{created}'),
+                      (11,'child','child = true','def','def','def','expr','llm','{created}','{created}'),
+                      (12,'combo',NULL,'combo_hash',NULL,NULL,'lgbm','combine','{created}','{created}');
              INSERT INTO factor_parents VALUES (11,10);
              INSERT INTO factor_fingerprints (
                id,factor_id,fp_config_hash,data_latest_date,start_date,end_date,

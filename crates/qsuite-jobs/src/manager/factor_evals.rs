@@ -1,10 +1,7 @@
 use super::*;
 use crate::cluster::WorkloadId;
 use qsuite_eval::{EvalConfig, ExecPriceMode, FactorEvalReport, NeutralizeMode};
-use qsuite_factor_store::{
-    BackfillTarget, FactorKind, FactorSource, MiningRangeFactorOrigin, MiningRangeFactorStatus,
-    MiningRangeStatus,
-};
+use qsuite_factor_store::{BackfillTarget, FactorKind, MiningRangeStatus};
 use qsuite_storage::tasks::{TaskKind, TaskPriority, TaskStore};
 use qsuite_worker_proto::{
     ComputeRequest, ComputeResponse, EvalCryptoFactorRequest, EvalGruRequest, EvalGruResponse,
@@ -74,10 +71,6 @@ pub struct SubmitFactorEval {
     pub include_series: bool,
     #[serde(default)]
     pub overrides: FactorEvalOverrides,
-    #[serde(default)]
-    pub register_in_range: bool,
-    #[serde(default)]
-    pub stamp_watermark: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -93,10 +86,6 @@ struct FactorEvalTaskSpec {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     instruments: Vec<String>,
     include_series: bool,
-    #[serde(default)]
-    register_in_range: bool,
-    #[serde(default)]
-    stamp_watermark: bool,
 }
 
 fn parse_eval_task_id(id: &str) -> Option<i64> {
@@ -240,15 +229,6 @@ fn has_conflicting_ts_overrides(
         || opts
             .z_max
             .is_some_and(|z| f64_bits(z) != f64_bits(default_ts.z_max))
-}
-
-fn range_factor_origin(source: FactorSource) -> MiningRangeFactorOrigin {
-    match source {
-        FactorSource::Llm => MiningRangeFactorOrigin::Llm,
-        FactorSource::Gru => MiningRangeFactorOrigin::Gru,
-        FactorSource::Gp => MiningRangeFactorOrigin::Gp,
-        FactorSource::Manual => MiningRangeFactorOrigin::Manual,
-    }
 }
 
 #[allow(clippy::type_complexity)]
@@ -568,8 +548,6 @@ impl JobManager {
                 ts_config: Some(ts_config),
                 instruments: vec![range.universe.clone()],
                 include_series: input.include_series,
-                register_in_range: input.register_in_range,
-                stamp_watermark: input.stamp_watermark,
             }
         } else {
             if opts
@@ -645,8 +623,6 @@ impl JobManager {
                 ts_config: None,
                 instruments: Vec::new(),
                 include_series: input.include_series,
-                register_in_range: input.register_in_range,
-                stamp_watermark: input.stamp_watermark,
             }
         };
         let request_json = serde_json::to_string(&spec)?;
@@ -880,8 +856,6 @@ impl JobManager {
                 ts_config: Some(ts_config),
                 instruments: vec![study.universe.clone()],
                 include_series: input.include_series,
-                register_in_range: false,
-                stamp_watermark: false,
             }
         } else {
             validate_market_overrides(&study.market, &input.overrides)?;
@@ -984,8 +958,6 @@ impl JobManager {
                 ts_config: None,
                 instruments: Vec::new(),
                 include_series: input.include_series,
-                register_in_range: false,
-                stamp_watermark: false,
             }
         };
         let request_json = serde_json::to_string(&spec)?;
@@ -1117,8 +1089,11 @@ impl JobManager {
                     store.get_factor_in_study(study_id, &factor_id.to_string())?
                 };
                 if let Some(ts_config) = spec.ts_config {
+                    let expr_toml = factor.expr_toml.ok_or_else(|| {
+                        JobsError::Invalid("expression factor missing expr_toml".into())
+                    })?;
                     let req = ComputeRequest::EvalCryptoFactor(Box::new(EvalCryptoFactorRequest {
-                        spec_toml: factor.expr_toml,
+                        spec_toml: expr_toml,
                         params: spec.effective_params,
                         instruments: spec.instruments,
                         eval_config: ts_config,
@@ -1148,10 +1123,6 @@ impl JobManager {
                                 range_id,
                                 &factor_id.to_string(),
                                 &report,
-                                spec.register_in_range,
-                                MiningRangeFactorStatus::Accepted,
-                                range_factor_origin(factor.source),
-                                spec.stamp_watermark,
                             )?;
                         } else {
                             let sid = study_id
@@ -1218,8 +1189,11 @@ impl JobManager {
                         )?
                     }
                     FactorKind::Expr => {
+                        let expr_toml = factor.expr_toml.ok_or_else(|| {
+                            JobsError::Invalid("expression factor missing expr_toml".into())
+                        })?;
                         ComputeRequest::EvalSingleFactor(Box::new(EvalSingleFactorRequest {
-                            spec_toml: factor.expr_toml,
+                            spec_toml: expr_toml,
                             params: spec.effective_params,
                             eval_config,
                             include_series: spec.include_series,
@@ -1276,10 +1250,6 @@ impl JobManager {
                             range_id,
                             &factor_id.to_string(),
                             &report,
-                            spec.register_in_range,
-                            MiningRangeFactorStatus::Accepted,
-                            range_factor_origin(factor.source),
-                            spec.stamp_watermark,
                         )?;
                     } else {
                         let sid = study_id

@@ -166,7 +166,12 @@ pub(super) fn build_wire_source_with_index(
 ) -> Result<WireBacktestFactorSource> {
     match detail.factor.kind {
         FactorKind::Expr => Ok(WireBacktestFactorSource::Expr {
-            expr_toml: detail.factor.expr_toml,
+            expr_toml: detail.factor.expr_toml.ok_or_else(|| {
+                JobsError::Invalid(format!(
+                    "expression factor #{} missing expr_toml",
+                    detail.factor.id
+                ))
+            })?,
         }),
         FactorKind::Lgbm | FactorKind::Linear => {
             let spec = detail

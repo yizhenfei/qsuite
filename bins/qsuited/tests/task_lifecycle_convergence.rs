@@ -6,8 +6,7 @@ use axum::{
 };
 use qsuite_backtest_store::{BACKTEST_MIGRATIONS, BacktestStore};
 use qsuite_factor_store::{
-    CreateFactorInput, FACTOR_MIGRATIONS, FactorKind, FactorSource, PhaseKind, StudyPhaseBinding,
-    StudySegmentInput, StudyStatus,
+    FACTOR_MIGRATIONS, FactorKind, PhaseKind, StudyPhaseBinding, StudySegmentInput, StudyStatus,
 };
 use qsuite_jobs::{JOBS_MIGRATIONS, JobManager, JobsConfig, store::initialize_shared_database};
 use qsuite_storage::{
@@ -594,18 +593,31 @@ async fn all_nine_task_kinds_cancel_advance_void_restart_and_late_reply() {
             set_default: true,
         })
         .unwrap();
-    let _factor = factors
-        .create_factor_in_study(
-            study.id,
-            CreateFactorInput {
-                name: Some("f_mat"),
-                description: None,
-                expr_toml: "[steps]\noutput='close'",
+    let checked =
+        qsuite_factor::compile_expr(qsuite_core::MarketDomain::CnA, "[steps]\noutput='close'")
+            .unwrap();
+    let outcome = factors
+        .create_factor(qsuite_factor_store::CreateFactorCmd {
+            market: qsuite_core::MarketDomain::CnA,
+            name: Some("f_mat"),
+            description: None,
+            definition: qsuite_factor_store::FactorDefinition::Expr {
+                checked: &checked,
                 parents: &[],
-                source: FactorSource::Manual,
-                source_model: None,
-                is_composite: false,
             },
+            origin: qsuite_factor_store::FactorCreateOrigin::Manual { watermark: None },
+            on_duplicate: qsuite_factor_store::DuplicatePolicy::RejectExisting,
+        })
+        .unwrap();
+    let fid = match outcome {
+        qsuite_factor_store::CreateFactorOutcome::Created { factor }
+        | qsuite_factor_store::CreateFactorOutcome::ReusedExisting { factor, .. } => factor.id,
+    };
+    let _factor = factors
+        .attach_factor_to_study(
+            study.id,
+            fid,
+            qsuite_factor_store::StudyFactorOrigin::Manual,
         )
         .unwrap();
 

@@ -114,7 +114,9 @@ impl LibraryCoverageStats {
             if record.status != FactorStatus::Accepted || !seen_ids.insert(record.id) {
                 continue;
             }
-            stats.record_expr_toml(&record.expr_toml);
+            if let Some(expr_toml) = record.expr_toml.as_deref() {
+                stats.record_expr_toml(expr_toml);
+            }
         }
         stats
     }

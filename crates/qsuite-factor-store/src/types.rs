@@ -259,7 +259,7 @@ impl Default for StudySeedOptions {
     }
 }
 controlled_enum!(FactorStatus, "lowercase", Draft => "draft", Evaluated => "evaluated", Accepted => "accepted", Rejected => "rejected");
-controlled_enum!(FactorSource, "lowercase", Manual => "manual", Llm => "llm", Gru => "gru", Gp => "gp");
+controlled_enum!(FactorSource, "lowercase", Manual => "manual", Llm => "llm", Gru => "gru", Gp => "gp", Combine => "combine");
 pub use qsuite_factor_types::eval::ResearchMetrics;
 
 // With serde_json's arbitrary_precision feature, serde's flatten buffer represents
@@ -570,15 +570,6 @@ impl TargetRef {
     }
 }
 
-pub struct CreateFactorInput<'a> {
-    pub expr_toml: &'a str,
-    pub name: Option<&'a str>,
-    pub description: Option<&'a str>,
-    pub parents: &'a [String],
-    pub source: FactorSource,
-    pub source_model: Option<&'a str>,
-    pub is_composite: bool,
-}
 pub struct UpdateStatusInput<'a> {
     pub target: &'a str,
     pub new_status: FactorStatus,
@@ -604,17 +595,17 @@ pub struct FactorRecord {
     pub kind: FactorKind,
     pub name: Option<String>,
     pub description: Option<String>,
-    pub expr_toml: String,
+    pub expr_toml: Option<String>,
     pub expr_hash: String,
     pub canonical_hash: Option<String>,
+    #[serde(default)]
+    pub oriented_canonical_hash: Option<String>,
     pub status: FactorStatus,
     pub status_note: Option<String>,
     pub source: FactorSource,
     pub source_model: Option<String>,
     #[serde(default)]
     pub discovery_end_date: Option<String>,
-    #[serde(default)]
-    pub is_composite: bool,
     pub created_at: String,
     pub updated_at: String,
     pub parent_ids: Vec<i64>,
@@ -1518,8 +1509,6 @@ pub struct FactorSetFilterSpec {
     #[serde(default)]
     pub sort_by: FactorSetPriority,
     #[serde(default)]
-    pub include_composites: bool,
-    #[serde(default)]
     pub include_ids: Vec<i64>,
     #[serde(default)]
     pub exclude_ids: Vec<i64>,
@@ -1551,7 +1540,6 @@ const FACTOR_SET_SPEC_OWN_FIELDS: &[&str] = &[
     "max_factors",
     "exact_orthogonal",
     "sort_by",
-    "include_composites",
     "include_ids",
     "exclude_ids",
     "exclude_set_ids",
@@ -1591,6 +1579,8 @@ impl<'de> Deserialize<'de> for FactorSetFilterSpec {
                 ));
             }
         };
+        // Legacy persisted JSON specs may still contain `include_composites`; ignore losslessly.
+        let _ = map.remove("include_composites");
         let spec = Self {
             research: serde_json::from_value(serde_json::Value::Object(research_map))
                 .map_err(serde::de::Error::custom)?,
@@ -1621,7 +1611,6 @@ impl<'de> Deserialize<'de> for FactorSetFilterSpec {
             max_factors: take(&mut map, "max_factors")?,
             exact_orthogonal: take::<bool, _>(&mut map, "exact_orthogonal")?.unwrap_or(false),
             sort_by,
-            include_composites: take::<bool, _>(&mut map, "include_composites")?.unwrap_or(false),
             include_ids: take::<Vec<i64>, _>(&mut map, "include_ids")?.unwrap_or_default(),
             exclude_ids: take::<Vec<i64>, _>(&mut map, "exclude_ids")?.unwrap_or_default(),
             exclude_set_ids: take::<Vec<i64>, _>(&mut map, "exclude_set_ids")?.unwrap_or_default(),
@@ -1771,8 +1760,6 @@ pub struct CreateStudyFactorSetInput {
     pub spec: FactorSetFilterSpec,
     #[serde(default)]
     pub factor_ids: Option<Vec<i64>>,
-    #[serde(default)]
-    pub include_composites: bool,
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct UpdateStudyFactorSetInput {
@@ -1789,6 +1776,98 @@ pub struct UpdateAssetMetaInput {
     pub note: Option<Option<String>>,
     #[serde(default)]
     pub archived: Option<bool>,
+}
+
+pub use qsuite_factor::ExprEquivalence;
+pub use qsuite_factor_types::{
+    ArenaRejectReason, BlobSha256, CurationAnchorConfig, CurationAnchorWindow, DuplicatePolicy,
+    ExprMatch, FingerprintConfigHash, MinedFactorSource,
+};
+
+pub struct StandaloneGruSpecInput<'a> {
+    pub train_universe: &'a str,
+    pub train_benchmark: &'a str,
+    pub train_min_list_days: i32,
+    pub train_start_date: &'a str,
+    pub train_end_date: &'a str,
+    pub gru_config: &'a GruTrainConfig,
+    pub extra_factors: &'a [GruExtraFactorSnapshot],
+    pub folds: &'a [GruFoldSummary],
+    pub oos_predicted_cells: usize,
+}
+
+pub enum FactorDefinition<'a> {
+    Expr {
+        checked: &'a qsuite_factor::CheckedFactor,
+        parents: &'a [i64],
+    },
+    StandaloneGru {
+        spec_hash: &'a str,
+        spec: StandaloneGruSpecInput<'a>,
+        model_blob_sha256: &'a BlobSha256,
+    },
+}
+
+pub enum FactorCreateOrigin<'a> {
+    Manual {
+        watermark: Option<qsuite_core::TradeDate>,
+    },
+    Mined {
+        source: MinedFactorSource,
+        source_model: Option<&'a str>,
+        arena_id: i64,
+    },
+}
+
+pub struct CreateFactorCmd<'a> {
+    pub market: qsuite_core::MarketDomain,
+    pub name: Option<&'a str>,
+    pub description: Option<&'a str>,
+    pub definition: FactorDefinition<'a>,
+    pub origin: FactorCreateOrigin<'a>,
+    pub on_duplicate: DuplicatePolicy,
+}
+
+#[derive(Debug, Clone)]
+pub enum CreateFactorOutcome {
+    Created {
+        factor: FactorRecord,
+    },
+    ReusedExisting {
+        factor: FactorRecord,
+        matched_by: ExprEquivalence,
+    },
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct FactorMetaPatch<'a> {
+    pub name: Option<Option<&'a str>>,
+    pub description: Option<Option<&'a str>>,
+}
+
+pub struct SaveExprCandidateCmd<'a> {
+    pub market: qsuite_core::MarketDomain,
+    pub checked: &'a qsuite_factor::CheckedFactor,
+    pub source: &'a str,
+    pub source_model: Option<&'a str>,
+    pub hypothesis: Option<&'a str>,
+    pub generated_end_date: Option<qsuite_core::TradeDate>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExprCandidateRecord {
+    pub id: i64,
+    pub market: String,
+    pub expr_toml: String,
+    pub expr_hash: String,
+    pub canonical_hash: String,
+    pub oriented_canonical_hash: String,
+    pub source: String,
+    pub source_model: Option<String>,
+    pub hypothesis: Option<String>,
+    pub generated_end_date: Option<String>,
+    pub promoted_factor_id: Option<i64>,
+    pub created_at: String,
 }
 
 use qsuite_factor_types::{
@@ -1891,7 +1970,7 @@ pub struct CreateGruMiningAttemptInput<'a> {
 
 controlled_enum!(MiningRangeStatus, "lowercase", Active => "active", Archived => "archived");
 controlled_enum!(MiningRangeFactorStatus, "lowercase", Accepted => "accepted", Rejected => "rejected");
-controlled_enum!(MiningRangeFactorOrigin, "lowercase", Llm => "llm", Gru => "gru", Manual => "manual", Gp => "gp");
+controlled_enum!(MiningRangeFactorOrigin, "lowercase", Llm => "llm", Gru => "gru", Gp => "gp");
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct MiningRangeRecord {
@@ -2015,7 +2094,7 @@ pub struct MiningRangeFactorItem {
     pub kind: FactorKind,
     pub name: Option<String>,
     pub description: Option<String>,
-    pub expr_toml: String,
+    pub expr_toml: Option<String>,
     pub source: FactorSource,
     pub source_model: Option<String>,
     pub discovery_end_date: Option<String>,

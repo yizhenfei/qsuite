@@ -807,6 +807,11 @@ fn jobs_share_the_database_with_factor_and_backtest_stores() {
                     30,
                     qsuite_factor_store::FACTOR_MIGRATIONS[29].name
                 ),
+                (
+                    "factor",
+                    31,
+                    qsuite_factor_store::FACTOR_MIGRATIONS[30].name
+                ),
                 ("jobs", 1, "init_jobs"),
                 ("jobs", 2, "storage_alerts"),
                 ("jobs", 3, "llm_providers_and_models"),
@@ -2141,16 +2146,30 @@ fn combine_study(store: &FactorStore) -> qsuite_factor_store::StudyRecord {
         })
         .unwrap();
     for expr in ["open", "close"] {
-        store
-            .create_factor(CreateFactorInput {
+        let checked = qsuite_factor::compile_expr(
+            qsuite_core::MarketDomain::CnA,
+            &format!("[steps]\noutput = '{expr}'"),
+        )
+        .unwrap();
+        let outcome = store
+            .create_factor(qsuite_factor_store::CreateFactorCmd {
+                market: qsuite_core::MarketDomain::CnA,
                 name: None,
                 description: None,
-                expr_toml: &format!("[steps]\noutput = '{expr}'"),
-                parents: &[],
-                source: FactorSource::Manual,
-                source_model: None,
-                is_composite: false,
+                definition: qsuite_factor_store::FactorDefinition::Expr {
+                    checked: &checked,
+                    parents: &[],
+                },
+                origin: qsuite_factor_store::FactorCreateOrigin::Manual { watermark: None },
+                on_duplicate: qsuite_factor_store::DuplicatePolicy::RejectExisting,
             })
+            .unwrap();
+        let id = match outcome {
+            qsuite_factor_store::CreateFactorOutcome::Created { factor }
+            | qsuite_factor_store::CreateFactorOutcome::ReusedExisting { factor, .. } => factor.id,
+        };
+        store
+            .attach_factor_to_study(study.id, id, qsuite_factor_store::StudyFactorOrigin::Manual)
             .unwrap();
     }
     Connection::open(store.path())
@@ -3464,16 +3483,32 @@ fn seed_auto_curate_single_slot_shares_curation_and_isolates_cancel() {
         })
         .unwrap();
     // Add an uncurated expression factor so auto_curate=true creates a managed TaskKind::Curation.
-    factors
-        .create_factor(qsuite_factor_store::CreateFactorInput {
-            expr_toml: "[steps]\noutput = 'close'",
+    let pending_checked =
+        qsuite_factor::compile_expr(qsuite_core::MarketDomain::CnA, "[steps]\noutput = 'close'")
+            .unwrap();
+    let pending_outcome = factors
+        .create_factor(qsuite_factor_store::CreateFactorCmd {
+            market: qsuite_core::MarketDomain::CnA,
             name: Some("f_pending"),
             description: None,
-            parents: &[],
-            source: qsuite_factor_store::FactorSource::Manual,
-            source_model: None,
-            is_composite: false,
+            definition: qsuite_factor_store::FactorDefinition::Expr {
+                checked: &pending_checked,
+                parents: &[],
+            },
+            origin: qsuite_factor_store::FactorCreateOrigin::Manual { watermark: None },
+            on_duplicate: qsuite_factor_store::DuplicatePolicy::RejectExisting,
         })
+        .unwrap();
+    let pending_id = match pending_outcome {
+        qsuite_factor_store::CreateFactorOutcome::Created { factor }
+        | qsuite_factor_store::CreateFactorOutcome::ReusedExisting { factor, .. } => factor.id,
+    };
+    factors
+        .attach_factor_to_study(
+            study.id,
+            pending_id,
+            qsuite_factor_store::StudyFactorOrigin::Manual,
+        )
         .unwrap();
     let seed = factors
         .create_study_seed_run(
@@ -3631,6 +3666,7 @@ fn v22_jobs_v18_full_upgrade_preserves_tasks_checkpoints_and_dual_track_gru() {
          DROP TABLE IF EXISTS gp_mining_elites;
          DROP TABLE IF EXISTS gp_generation_stats;
          DROP TABLE IF EXISTS gp_mining_runs;
+         DROP TABLE IF EXISTS expr_candidates;
          DELETE FROM schema_migrations WHERE namespace='factor' AND version>=23;
          DELETE FROM schema_migrations WHERE namespace='jobs' AND version=19;
          INSERT INTO studies(id,market,bar_interval,fee_bps,name,description,universe,benchmark,min_list_days,neutralize,exec_price,is_default,status,current_segment_seq,created_at,updated_at) VALUES
@@ -3642,8 +3678,8 @@ fn v22_jobs_v18_full_upgrade_preserves_tasks_checkpoints_and_dual_track_gru() {
            (2,2,'C2','2024-07-01',NULL);
          INSERT INTO study_phases(study_id,phase_kind,segment_seq) VALUES
            (1,'factor_mining',1),(1,'factor_combine',1),(2,'factor_mining',1),(2,'factor_combine',2);
-         INSERT INTO factors(id,market,kind,name,expr_toml,expr_hash,source,created_at,updated_at) VALUES
-           (10,'cn_a','expr','f_expr','[steps]\noutput=\"close\"','h10','llm','2025-01-01','2025-01-01');
+         INSERT INTO factors(id,market,kind,name,expr_toml,expr_hash,canonical_hash,oriented_canonical_hash,source,created_at,updated_at) VALUES
+           (10,'cn_a','expr','f_expr','[steps]\noutput=\"close\"','h10','h10','h10','llm','2025-01-01','2025-01-01');
          INSERT INTO study_factors(study_id,factor_id,status,origin,added_at,updated_at) VALUES
            (1,10,'accepted','mined','2025-01-01','2025-01-01');
          INSERT INTO factor_evals(id,factor_id,eval_config_hash,market,bar_interval,fee_bps,data_latest_date,start_date,end_date,trading_days,universe,benchmark,min_list_days,neutralize,exec_price,truncation,decay,booksize,ic_horizon,param_overrides_json,ic_periods,excess_pnl,total_excess_return,ann_excess_return,ann_raw_return,max_drawdown,max_dd_days,win_days_ratio,avg_long_count,avg_pool_count,limit_up_blocked_count,limit_up_blocked_ratio,limit_down_blocked_count,suspended_blocked_count,detail_json,evaluated_at) VALUES

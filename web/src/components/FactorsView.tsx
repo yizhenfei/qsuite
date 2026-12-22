@@ -66,20 +66,16 @@ type Filters = FactorQuery & { sort: FactorSort; order: FactorSortOrder; offset:
 
 function NewGlobalFactorModal({
   market,
-  ranges,
   onClose,
   onCreated,
 }: {
   market: MarketDomain;
-  ranges: MiningRangeRecord[];
   onClose: () => void;
   onCreated: (factorId: number) => void;
 }) {
-  const activeRanges = ranges.filter((r) => r.status === 'active');
   const [name, setName] = useState('');
   const [description, setDescription] = useState('');
-  const [rangeId, setRangeId] = useState('');
-  const [stampWatermark, setStampWatermark] = useState(false);
+  const [watermark, setWatermark] = useState('');
   const [toml, setToml] = useState('[steps]\noutput = "close / open - 1"\n');
   const [checkMsg, setCheckMsg] = useState<string>();
   const [busy, setBusy] = useState(false);
@@ -92,7 +88,6 @@ function NewGlobalFactorModal({
       const checked = await api.checkFactor({
         toml,
         market,
-        mining_range: rangeId || undefined,
       });
       setCheckMsg(`语法通过 · 预热 ${checked.warmup_days} 期 · 哈希 ${checked.expr_hash.slice(0, 10)}`);
     } catch (cause) {
@@ -110,8 +105,7 @@ function NewGlobalFactorModal({
         name: name.trim() || undefined,
         description: description.trim() || undefined,
         toml,
-        mining_range: rangeId || undefined,
-        stamp_watermark: rangeId ? stampWatermark : false,
+        watermark: watermark.trim() || undefined,
       });
       onCreated(created.id);
     } catch (cause) {
@@ -129,21 +123,10 @@ function NewGlobalFactorModal({
             <label>因子名称（可选）
               <input className="mono" value={name} placeholder="如：rev_intraday_5d" onChange={(e) => setName(e.target.value)} />
             </label>
-            <label>关联靶场（可选）
-              <select value={rangeId} onChange={(e) => setRangeId(e.target.value)}>
-                <option value="">不绑定靶场</option>
-                {activeRanges.map((r) => (
-                  <option key={r.id} value={r.id}>{r.name} ({r.start_date} ~ {r.end_date})</option>
-                ))}
-              </select>
+            <label>发现截止日期水印（可选）
+              <input type="date" value={watermark} onChange={(e) => setWatermark(e.target.value)} />
             </label>
           </div>
-          {rangeId && (
-            <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-              <input type="checkbox" checked={stampWatermark} onChange={(e) => setStampWatermark(e.target.checked)} />
-              绑定靶场发现水印（勾选后将参与下游课题时间防火墙校验）
-            </label>
-          )}
           <label>描述说明（可选）
             <textarea rows={2} value={description} onChange={(e) => setDescription(e.target.value)} />
           </label>
@@ -546,7 +529,6 @@ export default function FactorsView({
       {creating && isGlobal && (
         <NewGlobalFactorModal
           market={effectiveMarket}
-          ranges={ranges}
           onClose={() => setCreating(false)}
           onCreated={(id) => {
             setCreating(false);

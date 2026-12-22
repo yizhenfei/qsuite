@@ -1,6 +1,7 @@
 use qsuite_factor_store::{
-    CURRENT_DB_VERSION, CreateFactorInput, CreateStudyInput, FactorEvalSummary, FactorSource,
-    FactorStore, ListFactorsQuery, PhaseKind, StudyPhaseBinding, StudySegmentInput,
+    CURRENT_DB_VERSION, CreateFactorCmd, CreateFactorOutcome, CreateStudyInput, DuplicatePolicy,
+    FactorCreateOrigin, FactorDefinition, FactorEvalSummary, FactorStore, ListFactorsQuery,
+    PhaseKind, StudyPhaseBinding, StudySegmentInput,
 };
 use rusqlite::Connection;
 use std::path::PathBuf;
@@ -47,18 +48,32 @@ fn evaluations_keep_their_benchmark_across_idempotent_opens() {
             set_default: false,
         })
         .unwrap();
-    let create_factor = |name, expr_toml| {
-        store
-            .create_factor(CreateFactorInput {
+    let create_factor = |name: &str, expr_toml: &str| {
+        let checked =
+            qsuite_factor::compile_expr(qsuite_core::MarketDomain::CnA, expr_toml).unwrap();
+        let outcome = store
+            .create_factor(CreateFactorCmd {
+                market: qsuite_core::MarketDomain::CnA,
                 name: Some(name),
-                expr_toml,
                 description: None,
-                parents: &[],
-                source: FactorSource::Manual,
-                source_model: None,
-                is_composite: false,
+                definition: FactorDefinition::Expr {
+                    checked: &checked,
+                    parents: &[],
+                },
+                origin: FactorCreateOrigin::Manual { watermark: None },
+                on_duplicate: DuplicatePolicy::RejectExisting,
             })
-            .unwrap()
+            .unwrap();
+        match outcome {
+            CreateFactorOutcome::Created { factor }
+            | CreateFactorOutcome::ReusedExisting { factor, .. } => store
+                .attach_factor_to_study(
+                    study.id,
+                    factor.id,
+                    qsuite_factor_store::StudyFactorOrigin::Manual,
+                )
+                .unwrap(),
+        }
     };
     let factor = create_factor("stored", "[steps]\noutput = 'close'");
     let conn = Connection::open(store.path()).unwrap();

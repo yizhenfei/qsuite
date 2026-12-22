@@ -354,13 +354,15 @@ fn factors() {
     assert_eq!(b[0], json!({"toml":"expr='x'","params":{"n":"2"}}));
     fs::write(m.path("a.toml"), "x").unwrap();
     let (_, b) = m.run(
-        "factor create a.toml --name a --study s --parent 1 --source llm",
+        "factor create a.toml --name a --parent 1",
         vec![("POST /factors", json!({"id":4}))],
     );
-    assert_eq!(
-        b[0],
-        json!({"toml":"x","study":"s","parents":["1"],"source":"llm","name":"a"})
+    assert_eq!(b[0], json!({"toml":"x","parents":["1"],"name":"a"}));
+    let (_, b) = m.run(
+        "factor attach 4 --study s",
+        vec![("POST /studies/s/factors", json!({"id":4}))],
     );
+    assert_eq!(b[0], json!({"factor":"4"}));
     let submit = (
         "POST /studies/s/factor-evals",
         json!({"eval_id":"job","status":"queued"}),
@@ -1115,7 +1117,7 @@ fn issue95_new_commands_error_envelopes_and_factor_binding() {
 fn range_list_show_and_global_factor_eval_commands() {
     let m = Mock::new();
     let (out, reqs) = m.execute(
-        m.cli("factor eval f1 --range r1 --register --stamp-watermark --no-wait"),
+        m.cli("factor eval f1 --range r1 --no-wait"),
         vec![(
             "POST /mining-ranges/r1/factor-evals",
             json!({"eval_id":"fe_7","status":"queued"}),
@@ -1126,20 +1128,33 @@ fn range_list_show_and_global_factor_eval_commands() {
     assert_eq!(out["eval_id"], "fe_7");
     assert_eq!(
         reqs[0],
-        json!({"factor":"f1","params":{},"overrides":{},"include_series":false,"register_in_range":true,"stamp_watermark":true})
+        json!({"factor":"f1","params":{},"overrides":{},"include_series":false})
     );
     let m = Mock::new();
     let (out, reqs) = m.execute(
-        m.cli("factor create - --market cn_a --range r1 --stamp-watermark"),
+        m.cli("factor create - --market cn_a --watermark 2024-06-30"),
         vec![("POST /factors", json!({"id":9}))],
         "secret",
         true,
     );
     assert_eq!(out["id"], 9);
     assert_eq!(reqs[0]["market"], "cn_a");
-    assert_eq!(reqs[0]["mining_range"], "r1");
-    assert_eq!(reqs[0]["stamp_watermark"], true);
+    assert_eq!(reqs[0]["watermark"], "2024-06-30");
     assert!(reqs[0].get("study").is_none());
+    assert!(reqs[0].get("mining_range").is_none());
+    assert!(reqs[0].get("is_composite").is_none());
+
+    // Removed legacy flags must fail CLI parsing.
+    for removed in [
+        "factor eval f1 --range r1 --register",
+        "factor eval f1 --range r1 --stamp-watermark",
+        "factor create - --composite",
+        "factor create - --range r1",
+        "factor-set create --study s --name x --factors 1 --include-composites",
+    ] {
+        let out = m.cli(removed).output().unwrap();
+        assert!(!out.status.success(), "expected failure for: {removed}");
+    }
 }
 
 #[test]
@@ -1400,10 +1415,10 @@ fn help_enums_limits_backtest_report_group_and_factor_set_flags() {
     );
 
     let (_, fc) = m.run(
-        "factor create - --market cn_a --composite",
-        vec![("POST /factors", json!({"id":55,"is_composite":true}))],
+        "factor create - --market cn_a",
+        vec![("POST /factors", json!({"id":55}))],
     );
-    assert_eq!(fc[0]["is_composite"], true);
+    assert_eq!(fc[0]["market"], "cn_a");
 
     fs::write(
         m.path("spec.json"),
@@ -1411,11 +1426,14 @@ fn help_enums_limits_backtest_report_group_and_factor_set_flags() {
     )
     .unwrap();
     let (_, fs_body) = m.run(
-        "factor-set create --study s --name orth --spec @spec.json --include-composites --exclude-set 3,4 --no-wait",
-        vec![("POST /studies/s/factor-sets", json!({"id":18,"status":"queued","build_task_id":88}))],
+        "factor-set create --study s --name orth --spec @spec.json --exclude-set 3,4 --no-wait",
+        vec![(
+            "POST /studies/s/factor-sets",
+            json!({"id":18,"status":"queued","build_task_id":88}),
+        )],
     );
-    assert_eq!(fs_body[0]["include_composites"], true);
-    assert_eq!(fs_body[0]["spec"]["include_composites"], true);
+    assert!(fs_body[0].get("include_composites").is_none());
+    assert!(fs_body[0]["spec"].get("include_composites").is_none());
     assert_eq!(fs_body[0]["spec"]["exclude_set_ids"], json!([3, 4]));
     assert_eq!(fs_body[0]["spec"]["sort_by"], "top5_ir_10d");
 
@@ -1494,13 +1512,13 @@ fn help_enums_limits_backtest_report_group_and_factor_set_flags() {
     assert_eq!(fc_w["status"], "completed");
 
     let (_, fs_inc) = m.run(
-        "factor-set create --study s --name m --factors 1,2 --include-composites --no-wait",
+        "factor-set create --study s --name m --factors 1,2 --no-wait",
         vec![(
             "POST /studies/s/factor-sets",
             json!({"id":31,"status":"ready"}),
         )],
     );
-    assert_eq!(fs_inc[0]["include_composites"], true);
+    assert!(fs_inc[0].get("include_composites").is_none());
 
     let bad_exc = m
         .cli("factor-set create --study s --name m --spec {} --exclude-set 0")

@@ -5,8 +5,8 @@ use axum::{
 };
 use chrono::{DateTime, TimeDelta, Utc};
 use qsuite_factor_store::{
-    CreateFactorInput, CreateMiningMessageInput, CreateMiningRunInput, FactorSource, FactorStatus,
-    FactorStore, MiningMessageRole, UpdateStatusInput,
+    CreateMiningMessageInput, CreateMiningRunInput, FactorStatus, FactorStore, MiningMessageRole,
+    UpdateStatusInput,
 };
 use qsuite_jobs::{JobManager, JobsConfig, maintain_job_logs, maintenance::backup_now};
 use qsuite_llm_client::{CompletionResponse, LlmError, LlmProvider, TokenUsage};
@@ -325,7 +325,7 @@ Ok(tx.last_insert_rowid())
             )?;
             tx.execute(
                 "INSERT INTO factors(name,description,expr_toml,expr_hash,kind,source,created_at,updated_at)
-                 VALUES('web_combo','','','combo_hash_1','lgbm','manual','2026-01-01','2026-01-01')",
+                 VALUES('web_combo','',NULL,'combo_hash_1','lgbm','combine','2026-01-01','2026-01-01')",
                 [],
             )?;
             let combo_factor_id = tx.last_insert_rowid();
@@ -613,28 +613,63 @@ async fn create_study(router: &Router, name: &str) -> i64 {
 
 fn factor_library(manager: &JobManager) -> (i64, i64) {
     let store = FactorStore::open_pool_default(manager.layout().db_path()).unwrap();
-    let parent = store
-        .create_factor(CreateFactorInput {
+    let study_id = store.resolve_study(None).unwrap().id;
+    let range = store
+        .create_mining_range(qsuite_factor_store::CreateMiningRangeInput {
+            market: "cn_a",
+            bar_interval: "1d",
+            fee_bps: 0.0,
+            name: "factor_lib_arena",
+            description: "",
+            universe: "all-stock",
+            benchmark: "000300.SH",
+            min_list_days: 0,
+            neutralize: "sector",
+            exec_price: "open",
+            start_date: "2020-01-01",
+            end_date: "2024-01-17",
+        })
+        .unwrap();
+    let parent_checked = qsuite_factor::compile_expr(
+        qsuite_core::MarketDomain::CnA,
+        "[steps]\noutput = 'open / close'\n",
+    )
+    .unwrap();
+    let parent_id = match store
+        .create_factor(qsuite_factor_store::CreateFactorCmd {
+            market: qsuite_core::MarketDomain::CnA,
             name: Some("parent_factor"),
             description: Some("Signal with 10% spread"),
-            expr_toml: "[steps]\noutput = 'open / close'\n",
-            parents: &[],
-            source: FactorSource::Llm,
-            source_model: None,
-            is_composite: false,
+            definition: qsuite_factor_store::FactorDefinition::Expr {
+                checked: &parent_checked,
+                parents: &[],
+            },
+            origin: qsuite_factor_store::FactorCreateOrigin::Mined {
+                source: qsuite_factor_store::MinedFactorSource::Llm,
+                source_model: None,
+                arena_id: range.id,
+            },
+            on_duplicate: qsuite_factor_store::DuplicatePolicy::ReuseOriented,
         })
+        .unwrap()
+    {
+        qsuite_factor_store::CreateFactorOutcome::Created { factor }
+        | qsuite_factor_store::CreateFactorOutcome::ReusedExisting { factor, .. } => factor.id,
+    };
+    let parent = store
+        .attach_factor_to_study(
+            study_id,
+            parent_id,
+            qsuite_factor_store::StudyFactorOrigin::Mined,
+        )
         .unwrap();
-    let child = store
-        .create_factor(CreateFactorInput {
-            name: Some("child_factor"),
-            description: None,
-            expr_toml: "[steps]\noutput = 'high / close'\n",
-            parents: &[parent.id.to_string()],
-            source: FactorSource::Manual,
-            source_model: None,
-            is_composite: false,
-        })
-        .unwrap();
+    let child = __test_create_default(
+        &store,
+        Some("child_factor"),
+        None,
+        "[steps]\noutput = 'high / close'\n",
+        &[parent.id.to_string()],
+    );
     let detail = json!({
         "yearly_breakdown": [{
             "year": 2025, "trading_days": 1, "excess_pnl": 1.0, "total_excess_return": 0.1,
@@ -742,20 +777,14 @@ fn combine_study(manager: &JobManager, name: &str) -> i64 {
         ).unwrap();
     } else {
         for expr in ["close", "high"] {
-            store
-                .create_factor_in_study(
-                    study.id,
-                    CreateFactorInput {
-                        name: None,
-                        description: None,
-                        expr_toml: &format!("[steps]\noutput = '{expr}'"),
-                        parents: &[],
-                        source: FactorSource::Manual,
-                        source_model: None,
-                        is_composite: false,
-                    },
-                )
-                .unwrap();
+            __test_create_in_study(
+                &store,
+                study.id,
+                None,
+                None,
+                &format!("[steps]\noutput = '{expr}'"),
+                &[],
+            );
         }
     }
     Connection::open(store.path())
@@ -1006,21 +1035,12 @@ async fn combine_http_wait_benchmark_and_automatic_holdout_evaluation() {
         StatusCode::OK,
     )
     .await;
-    assert_eq!(default_preview["selected_count"], 1);
-    let preview = api(
-        &router,
-        Method::POST,
-        &format!("{sets}/preview"),
-        Some(json!({"include_composites": true})),
-        StatusCode::OK,
-    )
-    .await;
-    assert_eq!(preview["selected_count"], 2);
+    assert_eq!(default_preview["selected_count"], 2);
     let first = api(
         &router,
         Method::POST,
         &sets,
-        Some(json!({"name":"训练池 #1","include_composites": true})),
+        Some(json!({"name":"训练池 #1"})),
         StatusCode::CREATED,
     )
     .await;
@@ -1030,7 +1050,7 @@ async fn combine_http_wait_benchmark_and_automatic_holdout_evaluation() {
         let set = if window == 4 {
             first.clone()
         } else {
-            let prune=api(&router,Method::POST,&sets,Some(json!({"name":"pruned","source_kind":"model_prune","source_model_id":models[0],"include_composites":true,"factor_ids":first["factor_ids"]})),StatusCode::CREATED).await;
+            let prune=api(&router,Method::POST,&sets,Some(json!({"name":"pruned","source_kind":"model_prune","source_model_id":models[0],"factor_ids":first["factor_ids"]})),StatusCode::CREATED).await;
             assert!(prune["source_model_name"].is_string());
             api(
                 &router,
@@ -1498,8 +1518,8 @@ async fn background_tasks_lifecycle_http() {
     let conn = Connection::open(manager.layout().db_path()).unwrap();
     for n in 1..=64 {
         conn.execute(
-            "INSERT INTO factors(expr_toml,expr_hash,source,created_at,updated_at,canonical_hash)
-            VALUES (?1,?2,'manual','now','now',?2)",
+            "INSERT INTO factors(expr_toml,expr_hash,source,created_at,updated_at,canonical_hash,oriented_canonical_hash)
+            VALUES (?1,?2,'manual','now','now',?2,?2)",
             params![
                 format!("[steps]\noutput='ts_mean(close,{n})'"),
                 format!("h{n}")
@@ -1693,17 +1713,7 @@ async fn background_recovery_reconciles_unreported_commits_and_preserves_pause()
         .await
         .unwrap();
     let store = FactorStore::open_pool_default(manager.layout().db_path()).unwrap();
-    store
-        .create_factor(CreateFactorInput {
-            name: None,
-            description: None,
-            expr_toml: "[steps]\noutput='volume'",
-            parents: &[],
-            source: FactorSource::Manual,
-            source_model: None,
-            is_composite: false,
-        })
-        .unwrap();
+    __test_create_default(&store, None, None, "[steps]\noutput='volume'", &[]);
     let conn = Connection::open(store.path()).unwrap();
     conn.execute(
         "UPDATE factor_curation_runs SET status='running',finished_at=NULL WHERE id=?",
@@ -3669,11 +3679,19 @@ async fn voiding_study_cancels_its_jobs() {
     )
     .await;
     assert_eq!(detail["study"]["status"], "voided");
-    api(
+    let void_f = api(
         &router,
         Method::POST,
         "/api/factors",
-        Some(json!({"study":id.to_string(),"toml":"[steps]\noutput='close'"})),
+        Some(json!({"toml":"[steps]\noutput='close'"})),
+        StatusCode::CREATED,
+    )
+    .await;
+    api(
+        &router,
+        Method::POST,
+        &format!("{url}/factors"),
+        Some(json!({"factor": void_f["id"].as_i64().unwrap().to_string()})),
         StatusCode::CONFLICT,
     )
     .await;
@@ -4339,7 +4357,7 @@ async fn gru_runs_are_study_scoped_and_lock_evaluation_settings() {
     assert_eq!(cfg["eval"]["exec_price"].as_str(), Some("open"));
     let study = create_study(&r, "gru_factor_study").await;
     let factor_id=m.db_pool().write_tx(|tx|->Result<i64,qsuite_jobs::JobsError>{
- tx.execute("INSERT INTO factors(kind,expr_toml,expr_hash,source,created_at,updated_at) VALUES('gru','','gru-http','gru','2024-01-01','2024-01-01')",[])?;
+ tx.execute("INSERT INTO factors(kind,expr_toml,expr_hash,source,created_at,updated_at) VALUES('gru',NULL,'gru-http','gru','2024-01-01','2024-01-01')",[])?;
  let id=tx.last_insert_rowid();
  tx.execute("INSERT INTO study_factors(study_id,factor_id,status,origin,added_at,updated_at) VALUES(?,?,'accepted','mined','2024-01-01','2024-01-01')",[study,id])?;
  tx.execute("INSERT INTO factor_gru_specs VALUES(?,'000905.SH','000905.SH',60,'2020-01-02','2025-01-02','{}','[]',?,'[]',123,NULL)",params![id,"a".repeat(64)])?;
@@ -4362,17 +4380,13 @@ async fn draining_sole_worker_clears_accepting_capacity_eta_and_sets_task_wait_r
     let store = FactorStore::open_pool_default(layout.db_path()).unwrap();
     mining::seed_study(&store, "default");
     mining::seed_study(&store, "target_study");
-    store
-        .create_factor(CreateFactorInput {
-            name: Some("seed_close"),
-            description: None,
-            expr_toml: "[steps]\noutput = 'close'",
-            parents: &[],
-            source: qsuite_factor_store::FactorSource::Manual,
-            source_model: None,
-            is_composite: false,
-        })
-        .unwrap();
+    __test_create_default(
+        &store,
+        Some("seed_close"),
+        None,
+        "[steps]\noutput = 'close'",
+        &[],
+    );
 
     let mut cfg = JobsConfig::new(layout);
     cfg.worker.local_enabled = false;
@@ -4583,10 +4597,17 @@ async fn design03_study_completed_cancels_jobs_and_advance_warnings() {
         Method::POST,
         "/api/factors",
         Some(json!({
-            "study": study.to_string(),
             "name": "d03_f1",
             "toml": "[steps]\noutput = 'close'"
         })),
+        StatusCode::CREATED,
+    )
+    .await;
+    api(
+        &router,
+        Method::POST,
+        &format!("/api/studies/{study}/factors"),
+        Some(json!({ "factor": "d03_f1" })),
         StatusCode::CREATED,
     )
     .await;
@@ -4640,10 +4661,17 @@ async fn design03_study_completed_cancels_jobs_and_advance_warnings() {
         Method::POST,
         "/api/factors",
         Some(json!({
-            "study": adv_study.to_string(),
             "name": "d03_warn_f",
             "toml": "[steps]\noutput = 'open'"
         })),
+        StatusCode::CREATED,
+    )
+    .await;
+    api(
+        &router,
+        Method::POST,
+        &format!("/api/studies/{adv_study}/factors"),
+        Some(json!({ "factor": "d03_warn_f" })),
         StatusCode::CREATED,
     )
     .await;
@@ -4788,10 +4816,17 @@ async fn design03_curation_and_factor_eval_managed_in_tasks() {
         Method::POST,
         "/api/factors",
         Some(json!({
-            "study": study.to_string(),
             "name": "d03_fe",
             "toml": "[steps]\noutput = 'close'"
         })),
+        StatusCode::CREATED,
+    )
+    .await;
+    api(
+        &router,
+        Method::POST,
+        &format!("/api/studies/{study}/factors"),
+        Some(json!({ "factor": "d03_fe" })),
         StatusCode::CREATED,
     )
     .await;
@@ -4872,10 +4907,17 @@ async fn design03_curation_and_factor_eval_managed_in_tasks() {
         Method::POST,
         "/api/factors",
         Some(json!({
-            "study": multi.to_string(),
             "name": "d03_adv_f",
             "toml": "[steps]\noutput = 'open'"
         })),
+        StatusCode::CREATED,
+    )
+    .await;
+    api(
+        &router,
+        Method::POST,
+        &format!("/api/studies/{multi}/factors"),
+        Some(json!({ "factor": "d03_adv_f" })),
         StatusCode::CREATED,
     )
     .await;
@@ -5108,10 +5150,15 @@ async fn issue93_factors_multi_kinds_pagination_factor_sets_page_and_reconcile_s
                     _ => "lgbm",
                 };
                 let hash = format!("h{i:04}");
+                let (expr_toml, canonical_hash, source) = match kind {
+                    "expr" => (Some("[steps]\noutput=\"close\""), Some(hash.as_str()), "manual"),
+                    "gru" => (None, None, "gru"),
+                    _ => (None, None, "combine"),
+                };
                 tx.execute(
-                    "INSERT INTO factors(id,name,description,expr_toml,expr_hash,kind,source,created_at,updated_at)
-                     VALUES(?1,?2,'','[steps]\noutput=\"close\"',?3,?4,'manual','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')",
-                    rusqlite::params![i, format!("f_{i}"), hash, kind],
+                    "INSERT INTO factors(id,name,description,expr_toml,expr_hash,canonical_hash,oriented_canonical_hash,kind,source,created_at,updated_at)
+                     VALUES(?1,?2,'',?3,?4,?5,?5,?6,?7,'2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')",
+                    rusqlite::params![i, format!("f_{i}"), expr_toml, hash, canonical_hash, kind, source],
                 )?;
                 tx.execute(
                     "INSERT INTO study_factors(study_id,factor_id,origin,status,added_at,updated_at)
@@ -5494,12 +5541,30 @@ async fn mining_ranges_lifecycle_global_eval_firewall_and_dual_track_gru() {
         &router,
         Method::POST,
         &format!("/api/mining-ranges/{rid}/factor-evals"),
-        Some(json!({"factor":fid.to_string(),"register_in_range":true,"stamp_watermark":true})),
+        Some(json!({"factor":fid.to_string()})),
         StatusCode::ACCEPTED,
     )
     .await;
     assert_eq!(fe["mining_range_id"], rid);
     assert!(fe["study_id"].is_null());
+
+    // Removed legacy fields must be rejected with 422.
+    api(
+        &router,
+        Method::POST,
+        &format!("/api/mining-ranges/{rid}/factor-evals"),
+        Some(json!({"factor":fid.to_string(),"register_in_range":true})),
+        StatusCode::UNPROCESSABLE_ENTITY,
+    )
+    .await;
+    api(
+        &router,
+        Method::POST,
+        "/api/factors",
+        Some(json!({"toml":"[steps]\noutput='close'","is_composite":true})),
+        StatusCode::UNPROCESSABLE_ENTITY,
+    )
+    .await;
 
     // Study-combine GRU requires active factor_combine and factor_set_id.
     let study = create_study(&router, "combine_gru_study").await;
@@ -5525,8 +5590,8 @@ async fn mining_ranges_lifecycle_global_eval_firewall_and_dual_track_gru() {
         .db_pool()
         .write_tx(|tx| {
             tx.execute(
-                "INSERT INTO factors(market,kind,name,expr_toml,expr_hash,source,discovery_end_date,created_at,updated_at)
-                 VALUES('cn_a','expr','future_f','[steps]\noutput=\"high\"','fh1','llm','2026-01-01','2025-01-01','2025-01-01')",
+                "INSERT INTO factors(market,kind,name,expr_toml,expr_hash,canonical_hash,oriented_canonical_hash,source,discovery_end_date,created_at,updated_at)
+                 VALUES('cn_a','expr','future_f','[steps]\noutput=\"high\"','fh1','fh1','fh1','llm','2026-01-01','2025-01-01','2025-01-01')",
                 [],
             )?;
             let future_fid = tx.last_insert_rowid();
@@ -5674,7 +5739,7 @@ async fn cli_ux_dry_run_backtest_groups_and_task_logs_http() {
         &router,
         Method::POST,
         &sets,
-        Some(json!({"name":"fs_ux","include_composites":true})),
+        Some(json!({"name":"fs_ux"})),
         StatusCode::CREATED,
     )
     .await;
@@ -6039,7 +6104,7 @@ async fn experiment_assets_leaderboard_resolve_compare_and_meta_http() {
                 )?;
             }
             tx.execute(
-                "INSERT INTO factors(name,description,expr_toml,expr_hash,kind,source,created_at,updated_at) VALUES('f1','','','h1','expr','manual','2026-01-01','2026-01-01'),('f2','','','h2','expr','manual','2026-01-01','2026-01-01')",
+                "INSERT INTO factors(name,description,expr_toml,expr_hash,canonical_hash,oriented_canonical_hash,kind,source,created_at,updated_at) VALUES('f1','','[steps]\noutput=''close''','h1','h1','h1','expr','manual','2026-01-01','2026-01-01'),('f2','','[steps]\noutput=''open''','h2','h2','h2','expr','manual','2026-01-01','2026-01-01')",
                 [],
             )?;
             let f2 = tx.last_insert_rowid();
@@ -6401,4 +6466,52 @@ async fn experiment_assets_leaderboard_resolve_compare_and_meta_http() {
         .len(),
         1
     );
+}
+
+fn __test_create_in_study(
+    store: &qsuite_factor_store::FactorStore,
+    study_id: i64,
+    name: Option<&str>,
+    description: Option<&str>,
+    expr_toml: &str,
+    parents: &[String],
+) -> qsuite_factor_store::FactorRecord {
+    let study = store.resolve_study(Some(&study_id.to_string())).unwrap();
+    let market = study.market.parse::<qsuite_core::MarketDomain>().unwrap();
+    let checked = qsuite_factor::compile_expr(market, expr_toml).unwrap();
+    let parent_ids: Vec<i64> = parents
+        .iter()
+        .map(|p| store.resolve_factor_id(market, p).unwrap())
+        .collect();
+    let outcome = store
+        .create_factor(qsuite_factor_store::CreateFactorCmd {
+            market,
+            name,
+            description,
+            definition: qsuite_factor_store::FactorDefinition::Expr {
+                checked: &checked,
+                parents: &parent_ids,
+            },
+            origin: qsuite_factor_store::FactorCreateOrigin::Manual { watermark: None },
+            on_duplicate: qsuite_factor_store::DuplicatePolicy::ReuseOriented,
+        })
+        .unwrap();
+    let id = match outcome {
+        qsuite_factor_store::CreateFactorOutcome::Created { factor }
+        | qsuite_factor_store::CreateFactorOutcome::ReusedExisting { factor, .. } => factor.id,
+    };
+    store
+        .attach_factor_to_study(study_id, id, qsuite_factor_store::StudyFactorOrigin::Manual)
+        .unwrap()
+}
+
+fn __test_create_default(
+    store: &qsuite_factor_store::FactorStore,
+    name: Option<&str>,
+    description: Option<&str>,
+    expr_toml: &str,
+    parents: &[String],
+) -> qsuite_factor_store::FactorRecord {
+    let study_id = store.resolve_study(None).unwrap().id;
+    __test_create_in_study(store, study_id, name, description, expr_toml, parents)
 }

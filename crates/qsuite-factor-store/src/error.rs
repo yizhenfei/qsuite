@@ -16,6 +16,10 @@ pub enum FactorStoreError {
         existing_id: i64,
         expr_hash: String,
     },
+    DuplicateFactor {
+        existing_id: i64,
+        equivalence: qsuite_factor::ExprEquivalence,
+    },
     DuplicateName {
         existing_id: i64,
         name: String,
@@ -42,7 +46,10 @@ impl FactorStoreError {
             | Self::InvalidInput(_)
             | Self::NotFound(_)
             | Self::InvalidStatusTransition(_) => 1,
-            Self::Factor(_) | Self::DuplicateExprHash { .. } | Self::DuplicateName { .. } => 2,
+            Self::Factor(_)
+            | Self::DuplicateExprHash { .. }
+            | Self::DuplicateFactor { .. }
+            | Self::DuplicateName { .. } => 2,
             Self::UnsupportedVersion { .. }
             | Self::MigrationChecksumMismatch { .. }
             | Self::Storage(_) => 3,
@@ -68,6 +75,13 @@ impl fmt::Display for FactorStoreError {
             } => write!(
                 f,
                 "factor #{existing_id} already has expression hash {expr_hash}"
+            ),
+            Self::DuplicateFactor {
+                existing_id,
+                equivalence,
+            } => write!(
+                f,
+                "factor #{existing_id} already exists ({equivalence} match)"
             ),
             Self::DuplicateName { existing_id, name } => {
                 write!(f, "factor #{existing_id} already has name {name}")

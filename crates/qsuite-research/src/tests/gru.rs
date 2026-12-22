@@ -407,15 +407,34 @@ fn gru_gate_two_recomputes_missing_expression_and_lgbm_fingerprints() {
     let blobs = f.dir.join("blobs");
     let mut ids = vec![];
     for (name, expr) in [("a", "open / close"), ("b", "low / close")] {
-        let factor = f
+        let checked = qsuite_factor::compile_expr(
+            qsuite_core::MarketDomain::CnA,
+            &format!("[steps]\noutput = '{expr}'"),
+        )
+        .unwrap();
+        let outcome = f
             .store
-            .create_factor(CreateFactorInput {
+            .create_factor(CreateFactorCmd {
+                market: qsuite_core::MarketDomain::CnA,
                 name: Some(name),
-                source: FactorSource::Manual,
-                ..expr_input(&format!("[steps]\noutput = '{expr}'"))
+                description: None,
+                definition: FactorDefinition::Expr {
+                    checked: &checked,
+                    parents: &[],
+                },
+                origin: FactorCreateOrigin::Manual { watermark: None },
+                on_duplicate: DuplicatePolicy::RejectExisting,
             })
             .unwrap();
-        ids.push(factor.id);
+        let id = match outcome {
+            CreateFactorOutcome::Created { factor }
+            | CreateFactorOutcome::ReusedExisting { factor, .. } => factor.id,
+        };
+        let study_id = f.store.resolve_study(None).unwrap().id;
+        f.store
+            .attach_factor_to_study(study_id, id, StudyFactorOrigin::Manual)
+            .unwrap();
+        ids.push(id);
     }
     let accept = || {
         f.store
@@ -468,7 +487,6 @@ fn gru_gate_two_recomputes_missing_expression_and_lgbm_fingerprints() {
                     source_kind: FactorSetSourceKind::Manual,
                     source_model_id: None,
                     spec: Default::default(),
-                    include_composites: false,
                     factor_ids: Some(ids.clone()),
                 },
             )

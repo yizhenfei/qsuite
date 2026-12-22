@@ -4,6 +4,7 @@ pub(super) fn routes() -> Router<JobManager> {
     Router::new()
         .route("/factors", get(list_factors).post(research::create))
         .route("/factors/{target}", get(get_factor).put(update_factor))
+        .route("/studies/{target}/factors", post(research::attach_to_study))
         .route(
             "/studies/{target}/factor-sets",
             get(list_factor_sets).post(create_factor_set),

@@ -1252,7 +1252,12 @@ impl JobManager {
             }
             mounted_factors.push(WireCryptoBacktestFactor {
                 slots,
-                expr_toml: detail.factor.expr_toml,
+                expr_toml: detail.factor.expr_toml.ok_or_else(|| {
+                    JobsError::Invalid(format!(
+                        "expression factor #{} missing expr_toml",
+                        detail.factor.id
+                    ))
+                })?,
             });
         }
         Ok(RunCryptoBacktestRequest {
@@ -1303,7 +1308,12 @@ impl JobManager {
                     store.get_factor_detail_in_study(Some(task.study_id), &id.to_string())?;
                 let source = match detail.factor.kind {
                     FactorKind::Expr => WireBacktestFactorSource::Expr {
-                        expr_toml: detail.factor.expr_toml,
+                        expr_toml: detail.factor.expr_toml.ok_or_else(|| {
+                            JobsError::Invalid(format!(
+                                "expression factor #{} missing expr_toml",
+                                detail.factor.id
+                            ))
+                        })?,
                     },
                     FactorKind::Gru => {
                         let spec = detail.gru_spec.ok_or_else(|| {
@@ -1685,9 +1695,8 @@ mod phase_tests {
     #[test]
     fn mounted_factors_rolling_continuation_and_conflict() {
         use qsuite_factor_store::{
-            CreateFactorInput, CreateStudyInput, FactorSource, HoldoutCombinePolicy,
-            LgbmInputFactorSnapshot, PhaseKind, SegmentCombineModelRecord, StudyPhaseBinding,
-            StudySegmentInput, UpdateStudyInput,
+            CreateStudyInput, HoldoutCombinePolicy, LgbmInputFactorSnapshot, PhaseKind,
+            SegmentCombineModelRecord, StudyPhaseBinding, StudySegmentInput, UpdateStudyInput,
         };
         use qsuite_factor_types::combine::{CombineConfig, LinearMethod, LinearTrainParams};
         use qsuite_storage::{PathSource, StorageLayout};
@@ -1744,34 +1753,36 @@ mod phase_tests {
                 ],
             })
             .unwrap();
-        let f1 = fstore
-            .create_factor_in_study(
-                study.id,
-                CreateFactorInput {
-                    expr_toml: "[steps]\noutput = 'close'",
-                    name: Some("bf1"),
+        let mk = |name: &str, expr: &str| {
+            let checked =
+                qsuite_factor::compile_expr(qsuite_core::MarketDomain::CnA, expr).unwrap();
+            let outcome = fstore
+                .create_factor(qsuite_factor_store::CreateFactorCmd {
+                    market: qsuite_core::MarketDomain::CnA,
+                    name: Some(name),
                     description: None,
-                    parents: &[],
-                    source: FactorSource::Manual,
-                    source_model: None,
-                    is_composite: false,
-                },
-            )
-            .unwrap();
-        let f2 = fstore
-            .create_factor_in_study(
-                study.id,
-                CreateFactorInput {
-                    expr_toml: "[steps]\noutput = 'open'",
-                    name: Some("bf2"),
-                    description: None,
-                    parents: &[],
-                    source: FactorSource::Manual,
-                    source_model: None,
-                    is_composite: false,
-                },
-            )
-            .unwrap();
+                    definition: qsuite_factor_store::FactorDefinition::Expr {
+                        checked: &checked,
+                        parents: &[],
+                    },
+                    origin: qsuite_factor_store::FactorCreateOrigin::Manual { watermark: None },
+                    on_duplicate: qsuite_factor_store::DuplicatePolicy::RejectExisting,
+                })
+                .unwrap();
+            let f = match outcome {
+                qsuite_factor_store::CreateFactorOutcome::Created { factor }
+                | qsuite_factor_store::CreateFactorOutcome::ReusedExisting { factor, .. } => factor,
+            };
+            fstore
+                .attach_factor_to_study(
+                    study.id,
+                    f.id,
+                    qsuite_factor_store::StudyFactorOrigin::Manual,
+                )
+                .unwrap()
+        };
+        let f1 = mk("bf1", "[steps]\noutput = 'close'");
+        let f2 = mk("bf2", "[steps]\noutput = 'open'");
         let base_bytes = b"base-model-bytes";
         let seg_bytes = b"seg2-model-bytes";
         let base_sha = qsuite_storage::blobs::put_blob(&blobs_dir, base_bytes).unwrap();
@@ -1790,14 +1801,14 @@ mod phase_tests {
             name: "bf1".into(),
             expr_hash: f1.expr_hash.clone(),
             warmup_days: 0,
-            expr_toml: f1.expr_toml.clone(),
+            expr_toml: f1.expr_toml.clone().unwrap(),
         };
         let snap2 = LgbmInputFactorSnapshot {
             id: Some(f2.id),
             name: "bf2".into(),
             expr_hash: f2.expr_hash.clone(),
             warmup_days: 0,
-            expr_toml: f2.expr_toml.clone(),
+            expr_toml: f2.expr_toml.clone().unwrap(),
         };
         let inputs_json = serde_json::to_string(&vec![snap1.clone(), snap2.clone()]).unwrap();
         let extra_json = serde_json::to_string(&vec![snap2.clone()]).unwrap();
@@ -1805,8 +1816,8 @@ mod phase_tests {
             .db_pool()
             .write_tx(|tx| {
                 tx.execute(
-                    "INSERT INTO factors(market,name,expr_toml,expr_hash,kind,source,is_composite,created_at,updated_at)
-                     VALUES('cn_a','lin_bt','','h_lin_bt','linear','manual',1,'2022-01-01T00:00:00Z','2022-01-01T00:00:00Z')",
+                    "INSERT INTO factors(market,name,expr_toml,expr_hash,kind,source,created_at,updated_at)
+                     VALUES('cn_a','lin_bt',NULL,'h_lin_bt','linear','combine','2022-01-01T00:00:00Z','2022-01-01T00:00:00Z')",
                     [],
                 )?;
                 let fid = tx.last_insert_rowid();

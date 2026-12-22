@@ -343,7 +343,8 @@ impl From<FactorStoreError> for ApiError {
             | FactorStoreError::Conflict(_)
             | FactorStoreError::StudyBoundaryViolation(_)
             | FactorStoreError::DuplicateName { .. }
-            | FactorStoreError::DuplicateExprHash { .. } => (StatusCode::CONFLICT, "conflict"),
+            | FactorStoreError::DuplicateExprHash { .. }
+            | FactorStoreError::DuplicateFactor { .. } => (StatusCode::CONFLICT, "conflict"),
             _ => return Self::internal(error, "factor store request failed"),
         };
         ApiError {

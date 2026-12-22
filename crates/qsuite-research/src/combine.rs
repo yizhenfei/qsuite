@@ -256,13 +256,17 @@ pub(super) fn execute_study_combine_run_with_backend(
         Vec::new()
     };
     let eval_template = segment_template(&study, run.segment_seq)?;
-    let to_wire = |f: &FactorRecord| WireCombineInputFactor {
-        id: Some(f.id),
-        name: f.name.clone().unwrap_or_else(|| format!("#{}", f.id)),
-        expr_toml: f.expr_toml.clone(),
+    let to_wire = |f: &FactorRecord| {
+        Ok::<_, FactorStoreError>(WireCombineInputFactor {
+            id: Some(f.id),
+            name: f.name.clone().unwrap_or_else(|| format!("#{}", f.id)),
+            expr_toml: f.expr_toml.clone().ok_or_else(|| {
+                FactorStoreError::InvalidInput(format!("factor #{} missing expr_toml", f.id))
+            })?,
+        })
     };
-    let inputs = factors.iter().map(to_wire).collect();
-    let extra_inputs = extra_factors.iter().map(to_wire).collect();
+    let inputs = factors.iter().map(to_wire).collect::<Result<_>>()?;
+    let extra_inputs = extra_factors.iter().map(to_wire).collect::<Result<_>>()?;
     let expected_sampling = run.combine_config.sampling();
     let single_req = RunCombineRequest {
         segment_start: eval_template.start,
@@ -689,26 +693,34 @@ pub(super) fn execute_study_combine_run_with_backend(
         .factors
         .iter()
         .zip(&factors)
-        .map(|(meta, f)| LgbmInputFactorSnapshot {
-            id: meta.id,
-            name: meta.name.clone(),
-            expr_hash: meta.expr_hash.clone(),
-            warmup_days: meta.warmup_days,
-            expr_toml: f.expr_toml.clone(),
+        .map(|(meta, f)| {
+            Ok::<_, FactorStoreError>(LgbmInputFactorSnapshot {
+                id: meta.id,
+                name: meta.name.clone(),
+                expr_hash: meta.expr_hash.clone(),
+                warmup_days: meta.warmup_days,
+                expr_toml: f.expr_toml.clone().ok_or_else(|| {
+                    FactorStoreError::InvalidInput(format!("factor #{} missing expr_toml", f.id))
+                })?,
+            })
         })
-        .collect::<Vec<_>>();
+        .collect::<Result<Vec<_>>>()?;
     let extra_snapshots = report
         .extra_factors
         .iter()
         .zip(&extra_factors)
-        .map(|(meta, f)| LgbmInputFactorSnapshot {
-            id: meta.id,
-            name: meta.name.clone(),
-            expr_hash: meta.expr_hash.clone(),
-            warmup_days: meta.warmup_days,
-            expr_toml: f.expr_toml.clone(),
+        .map(|(meta, f)| {
+            Ok::<_, FactorStoreError>(LgbmInputFactorSnapshot {
+                id: meta.id,
+                name: meta.name.clone(),
+                expr_hash: meta.expr_hash.clone(),
+                warmup_days: meta.warmup_days,
+                expr_toml: f.expr_toml.clone().ok_or_else(|| {
+                    FactorStoreError::InvalidInput(format!("factor #{} missing expr_toml", f.id))
+                })?,
+            })
         })
-        .collect::<Vec<_>>();
+        .collect::<Result<Vec<_>>>()?;
     let sha = put_blob(blobs_dir, model_bytes)?;
     if !sha.eq_ignore_ascii_case(&output.model_sha256) {
         return Err(invalid("combination model CAS digest mismatch"));
@@ -908,8 +920,11 @@ fn ensure_segment_continuation_model(
         }
         for fid in extra_needed {
             let rec = store.get_factor_in_study(Some(study.id), &fid.to_string())?;
+            let expr_toml = rec.expr_toml.ok_or_else(|| {
+                FactorStoreError::InvalidInput(format!("factor #{fid} missing expr_toml"))
+            })?;
             let checked = qsuite_factor::check_factor(
-                &qsuite_factor::FactorSpec::parse_toml(&rec.expr_toml)
+                &qsuite_factor::FactorSpec::parse_toml(&expr_toml)
                     .map_err(FactorStoreError::Factor)?,
             )
             .map_err(FactorStoreError::Factor)?;
@@ -918,7 +933,7 @@ fn ensure_segment_continuation_model(
                 name: rec.name.unwrap_or_else(|| format!("#{fid}")),
                 expr_hash: rec.expr_hash,
                 warmup_days: checked.warmup_days,
-                expr_toml: rec.expr_toml,
+                expr_toml,
             });
         }
     }

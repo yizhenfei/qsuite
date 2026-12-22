@@ -246,16 +246,35 @@ fn mining_gates_audit_and_resume_keep_one_conversation() {
     let (system, _) = miner.build_dry_run_prompt().unwrap();
     assert!(store.list_accepted_expressions().unwrap().is_empty());
 
-    store
-        .create_factor(CreateFactorInput {
-            expr_toml: &expr("to_raw_number(amount)"),
+    let checked_manual = qsuite_factor::compile_expr(
+        qsuite_core::MarketDomain::CnA,
+        &expr("to_raw_number(amount)"),
+    )
+    .unwrap();
+    let created_manual = store
+        .create_factor(qsuite_factor_store::CreateFactorCmd {
+            market: qsuite_core::MarketDomain::CnA,
             name: Some("volume_signal"),
             description: None,
-            parents: &[],
-            source: FactorSource::Manual,
-            source_model: None,
-            is_composite: false,
+            definition: qsuite_factor_store::FactorDefinition::Expr {
+                checked: &checked_manual,
+                parents: &[],
+            },
+            origin: qsuite_factor_store::FactorCreateOrigin::Manual { watermark: None },
+            on_duplicate: qsuite_factor_store::DuplicatePolicy::RejectExisting,
         })
+        .unwrap();
+    let manual_id = match created_manual {
+        qsuite_factor_store::CreateFactorOutcome::Created { factor }
+        | qsuite_factor_store::CreateFactorOutcome::ReusedExisting { factor, .. } => factor.id,
+    };
+    let default_study_id = store.resolve_study(None).unwrap().id;
+    store
+        .attach_factor_to_study(
+            default_study_id,
+            manual_id,
+            qsuite_factor_store::StudyFactorOrigin::Manual,
+        )
         .unwrap();
     let signal = expr("to_raw_number(volume)");
     let mut named = candidate(&signal, &[]);
@@ -646,7 +665,10 @@ fn sign_flip_and_replacement_update_the_active_library() {
         .unwrap();
     assert_eq!(attempts[0].outcome, MiningOutcome::Accepted);
     assert_eq!(attempts[1].outcome, MiningOutcome::Accepted);
-    assert_ne!(old.expr_toml, attempts[0].raw_expr_toml);
+    assert_ne!(
+        old.expr_toml.as_deref(),
+        Some(attempts[0].raw_expr_toml.as_str())
+    );
     assert_eq!(old.status, FactorStatus::Rejected);
     assert_eq!(new.status, FactorStatus::Accepted);
     assert!(new.parent_ids.is_empty());
@@ -940,7 +962,7 @@ fn cold_history_prefetch_respects_identity_and_keeps_conflict_id() {
         .get_global_factor_detail(&id.to_string())
         .unwrap()
         .factor;
-    let spec = FactorSpec::parse_toml(&record.expr_toml).unwrap();
+    let spec = FactorSpec::parse_toml(record.expr_toml.as_deref().unwrap()).unwrap();
     let mut engine = qsuite_data_engine::DataEngine::new(data.clone());
     let eval = cfg.eval.to_eval_config().unwrap();
     let request = eval
@@ -953,7 +975,11 @@ fn cold_history_prefetch_respects_identity_and_keeps_conflict_id() {
     assert!(packed.heap_bytes() * 2 <= packed.raw_bytes());
     for (i, same) in [true, false].into_iter().enumerate() {
         let cache = DedupPanelCache::new(packed.raw_bytes());
-        let expression = if same { &record.expr_toml } else { "stale" };
+        let expression = if same {
+            record.expr_toml.as_deref().unwrap()
+        } else {
+            "stale"
+        };
         let source = RecomputedPanelSource::new(engine.manifest_id().unwrap(), &view, expression);
         cache.insert(&scope, id, packed.clone(), Some(source));
         cache.insert(&scope, id + 1000, packed.clone(), None);
@@ -1123,7 +1149,11 @@ fn window_probe_rescues_and_audits_without_changing_feedback_schema() {
             &original.replace("win = 1", if enabled { "win = 2" } else { "win = 1" }),
         )
         .unwrap();
-        assert_eq!(record.expr_toml, expected, "{diagnostic}");
+        assert_eq!(
+            record.expr_toml.as_deref(),
+            Some(expected.as_str()),
+            "{diagnostic}"
+        );
         assert_eq!(
             record.expr_hash,
             check_factor(&FactorSpec::parse_toml(&expected).unwrap())
@@ -1158,17 +1188,28 @@ fn window_probe_skips_existing_and_repeated_variants_with_short_history() {
     let store = FactorStore::open_pool_default(tmp.0.join("probes.db")).unwrap();
     seed_study(&store, "default");
     let original = "[params]\nwin = 1\n[steps]\noutput = 'ts_ret(close, win)'";
-    let existing = store
-        .create_factor(CreateFactorInput {
-            expr_toml: &original.replace("win = 1", "win = 2"),
+    let existing_checked = qsuite_factor::compile_expr(
+        qsuite_core::MarketDomain::CnA,
+        &original.replace("win = 1", "win = 2"),
+    )
+    .unwrap();
+    let existing = match store
+        .create_factor(qsuite_factor_store::CreateFactorCmd {
+            market: qsuite_core::MarketDomain::CnA,
             name: None,
             description: None,
-            parents: &[],
-            source: FactorSource::Manual,
-            source_model: None,
-            is_composite: false,
+            definition: qsuite_factor_store::FactorDefinition::Expr {
+                checked: &existing_checked,
+                parents: &[],
+            },
+            origin: qsuite_factor_store::FactorCreateOrigin::Manual { watermark: None },
+            on_duplicate: qsuite_factor_store::DuplicatePolicy::RejectExisting,
         })
-        .unwrap();
+        .unwrap()
+    {
+        qsuite_factor_store::CreateFactorOutcome::Created { factor }
+        | qsuite_factor_store::CreateFactorOutcome::ReusedExisting { factor, .. } => factor,
+    };
     store
         .write_tx(|tx| {
             tx.execute(
@@ -1179,7 +1220,7 @@ fn window_probe_skips_existing_and_repeated_variants_with_short_history() {
             let eval_id = tx.last_insert_rowid();
             tx.execute(
                 "INSERT INTO mining_range_factors(range_id,factor_id,eval_id,status,origin,added_at,updated_at)
-                 VALUES(1,?1,?2,'rejected','manual','2024-01-24T00:00:00Z','2024-01-24T00:00:00Z')",
+                 VALUES(1,?1,?2,'rejected','llm','2024-01-24T00:00:00Z','2024-01-24T00:00:00Z')",
                 [existing.id, eval_id],
             )?;
             Ok(())

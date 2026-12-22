@@ -2064,12 +2064,16 @@ fn reconcile_seed_curation_prereqs_in(tx: &Transaction<'_>) -> Result<()> {
 mod tests {
     use super::*;
     use qsuite_factor_store::{
-        CreateFactorInput, CreateStudyInput, FactorSource, FactorStore, PhaseKind,
-        StudyPhaseBinding, StudySeedOptions, StudySegmentInput,
+        CreateStudyInput, FactorStore, PhaseKind, StudyPhaseBinding, StudySeedOptions,
+        StudySegmentInput,
     };
     use qsuite_storage::{PathSource, StorageLayout, StorageSettings};
 
-    fn create_test_study(factors: &FactorStore, name: &str, set_default: bool) {
+    fn create_test_study(
+        factors: &FactorStore,
+        name: &str,
+        set_default: bool,
+    ) -> qsuite_factor_store::StudyRecord {
         factors
             .create_study(CreateStudyInput {
                 market: "cn_a",
@@ -2095,7 +2099,7 @@ mod tests {
                     segment_seq: 1,
                 }],
             })
-            .unwrap();
+            .unwrap()
     }
 
     #[test]
@@ -2105,29 +2109,37 @@ mod tests {
         let store = crate::store::Store::open(&layout, &StorageSettings::default(), false).unwrap();
         let factors = FactorStore::from_pool(store.pool().clone());
 
-        create_test_study(&factors, "s-auto-1", true);
-        let f1 = factors
-            .create_factor(CreateFactorInput {
-                expr_toml: "[steps]\noutput = 'close'",
-                name: Some("f_pending_1"),
-                description: None,
-                parents: &[],
-                source: FactorSource::Manual,
-                source_model: None,
-                is_composite: false,
-            })
-            .unwrap();
-        let f2 = factors
-            .create_factor(CreateFactorInput {
-                expr_toml: "[steps]\noutput = 'open'",
-                name: Some("f_pending_2"),
-                description: None,
-                parents: &[],
-                source: FactorSource::Manual,
-                source_model: None,
-                is_composite: false,
-            })
-            .unwrap();
+        let study1 = create_test_study(&factors, "s-auto-1", true);
+        let mk = |name: &str, expr: &str| {
+            let checked =
+                qsuite_factor::compile_expr(qsuite_core::MarketDomain::CnA, expr).unwrap();
+            let outcome = factors
+                .create_factor(qsuite_factor_store::CreateFactorCmd {
+                    market: qsuite_core::MarketDomain::CnA,
+                    name: Some(name),
+                    description: None,
+                    definition: qsuite_factor_store::FactorDefinition::Expr {
+                        checked: &checked,
+                        parents: &[],
+                    },
+                    origin: qsuite_factor_store::FactorCreateOrigin::Manual { watermark: None },
+                    on_duplicate: qsuite_factor_store::DuplicatePolicy::RejectExisting,
+                })
+                .unwrap();
+            let f = match outcome {
+                qsuite_factor_store::CreateFactorOutcome::Created { factor }
+                | qsuite_factor_store::CreateFactorOutcome::ReusedExisting { factor, .. } => factor,
+            };
+            factors
+                .attach_factor_to_study(
+                    study1.id,
+                    f.id,
+                    qsuite_factor_store::StudyFactorOrigin::Manual,
+                )
+                .unwrap()
+        };
+        let f1 = mk("f_pending_1", "[steps]\noutput = 'close'");
+        let f2 = mk("f_pending_2", "[steps]\noutput = 'open'");
         assert!(f2.id > f1.id);
 
         let seed1 = factors
@@ -2267,18 +2279,35 @@ mod tests {
             })
             .unwrap();
         for expr in ["open / close", "high / close"] {
-            factors
-                .create_factor_in_study(
-                    study.id,
-                    qsuite_factor_store::CreateFactorInput {
-                        name: None,
-                        description: None,
-                        expr_toml: &format!("[steps]\noutput = '{expr}'"),
+            let checked = qsuite_factor::compile_expr(
+                qsuite_core::MarketDomain::CnA,
+                &format!("[steps]\noutput = '{expr}'"),
+            )
+            .unwrap();
+            let outcome = factors
+                .create_factor(qsuite_factor_store::CreateFactorCmd {
+                    market: qsuite_core::MarketDomain::CnA,
+                    name: None,
+                    description: None,
+                    definition: qsuite_factor_store::FactorDefinition::Expr {
+                        checked: &checked,
                         parents: &[],
-                        source: qsuite_factor_store::FactorSource::Manual,
-                        source_model: None,
-                        is_composite: false,
                     },
+                    origin: qsuite_factor_store::FactorCreateOrigin::Manual { watermark: None },
+                    on_duplicate: qsuite_factor_store::DuplicatePolicy::RejectExisting,
+                })
+                .unwrap();
+            let id = match outcome {
+                qsuite_factor_store::CreateFactorOutcome::Created { factor }
+                | qsuite_factor_store::CreateFactorOutcome::ReusedExisting { factor, .. } => {
+                    factor.id
+                }
+            };
+            factors
+                .attach_factor_to_study(
+                    study.id,
+                    id,
+                    qsuite_factor_store::StudyFactorOrigin::Manual,
                 )
                 .unwrap();
         }

@@ -746,11 +746,32 @@ async fn research_rbac_ownership_and_sanitization_matrix() {
         "/api/factors",
         &research_a,
         "",
-        json!({"study": sid.to_string(), "name": "rbac_f", "toml": "[steps]\noutput = 'close'"}),
+        json!({"name": "rbac_f", "toml": "[steps]\noutput = 'close'"}),
     )
     .await;
     assert_eq!(status, 201, "{factor}");
-    let _fid = factor["id"].as_i64().unwrap();
+    let fid = factor["id"].as_i64().unwrap();
+    let (ro_attach_status, _) = bearer_body(
+        &router,
+        "POST",
+        &format!("/api/studies/{sid}/factors"),
+        &reader,
+        "",
+        json!({"factor": fid.to_string()}),
+    )
+    .await;
+    assert_eq!(ro_attach_status, 403);
+    let (attach_status, attached) = bearer_body(
+        &router,
+        "POST",
+        &format!("/api/studies/{sid}/factors"),
+        &research_a,
+        "",
+        json!({"factor": fid.to_string()}),
+    )
+    .await;
+    assert_eq!(attach_status, 201, "{attached}");
+    let _fid = fid;
     let (status, strategy) = bearer_body(
         &router,
         "POST",

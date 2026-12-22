@@ -1,6 +1,15 @@
 use super::*;
 use std::path::Path;
 
+struct CreateFactorInput<'a> {
+    expr_toml: &'a str,
+    name: Option<&'a str>,
+    description: Option<&'a str>,
+    parents: &'a [String],
+    source: FactorSource,
+    source_model: Option<&'a str>,
+}
+
 struct DirGuard(PathBuf);
 impl Drop for DirGuard {
     fn drop(&mut self) {
@@ -40,7 +49,7 @@ fn v9_to_v10_migration_preserves_study_factors_and_segment_evals_and_supports_se
 
 fn expression(store: &FactorStore, raw: &str, source: FactorSource) -> i64 {
     store
-        .create_factor(CreateFactorInput {
+        .test_create_factor(CreateFactorInput {
             source,
             ..expr_input(&format!("[steps]\noutput = '{raw}'"))
         })
@@ -55,13 +64,25 @@ fn cross_study_llm_create_reuses_oriented_canonical_factor_id() {
     let raw = "[steps]\noutput='ts_corr(volume, close, 3)'";
     let other = f
         .store
-        .create_factor_in_study(b.id, expr_input(raw))
+        .test_create_factor_in_study(b.id, expr_input(raw))
         .unwrap();
     assert_eq!(id, other.id);
     assert_eq!(f.store.curation_stats().unwrap().total_expr_factors, 1);
-    assert!(
-        matches!(f.store.create_factor_in_study(b.id,expr_input(raw)),Err(FactorStoreError::DuplicateExprHash{existing_id,..}) if existing_id==id)
-    );
+    let checked = qsuite_factor::compile_expr(qsuite_core::MarketDomain::CnA, raw).unwrap();
+    assert!(matches!(
+        f.store.create_factor(CreateFactorCmd {
+            market: qsuite_core::MarketDomain::CnA,
+            name: None,
+            description: None,
+            definition: FactorDefinition::Expr {
+                checked: &checked,
+                parents: &[],
+            },
+            origin: FactorCreateOrigin::Manual { watermark: None },
+            on_duplicate: DuplicatePolicy::RejectExisting,
+        }),
+        Err(FactorStoreError::DuplicateFactor { existing_id, .. }) if existing_id == id
+    ));
     assert_ne!(
         expression(&f.store, "-ts_corr(volume, close, 3)", FactorSource::Llm),
         id
@@ -116,14 +137,13 @@ fn create(
     expr: &str,
     parents: &[String],
 ) -> Result<FactorRecord, FactorStoreError> {
-    store.create_factor(CreateFactorInput {
+    store.test_create_factor(CreateFactorInput {
         name: Some(name),
         expr_toml: &formula("signal", expr),
         description: None,
         parents,
         source: FactorSource::Manual,
         source_model: None,
-        is_composite: false,
     })
 }
 fn status(
@@ -403,7 +423,7 @@ fn baselined_v1_preserves_factors_during_migration() {
         let preserved = s.find_factor_by_hash("legacy_hash").unwrap().unwrap();
         assert_eq!(preserved.id, legacy.id);
         assert_eq!(preserved.status, legacy.status);
-        assert_eq!(preserved.expr_toml, "legacy definition");
+        assert_eq!(preserved.expr_toml.as_deref(), Some("legacy definition"));
         assert_eq!(preserved.created_at, "2025-01-02");
         assert_eq!(s.get_factor("draft").unwrap().parent_ids, [legacy.id]);
         let rows = s.list_accepted_fingerprints("config").unwrap();
@@ -715,22 +735,21 @@ fn creation_validates_identity_and_lineage() {
     }
     let a = create(s, "a", "close", &[]).unwrap();
     let dup = s
-        .create_factor(CreateFactorInput {
+        .test_create_factor(CreateFactorInput {
             expr_toml: &formula("renamed", " close "),
             name: None,
             description: None,
             parents: &[],
             source: FactorSource::Llm,
             source_model: None,
-            is_composite: false,
         })
         .unwrap_err();
     assert_eq!(dup.exit_code(), 2);
     assert_eq!(
         dup,
-        FactorStoreError::DuplicateExprHash {
+        FactorStoreError::DuplicateFactor {
             existing_id: a.id,
-            expr_hash: a.expr_hash.clone()
+            equivalence: qsuite_factor::ExprEquivalence::Exact,
         }
     );
     let dup = create(s, "a", "open", &[]).unwrap_err();
@@ -1011,14 +1030,13 @@ fn lists_factors_by_timestamp_and_filters_by_source_and_since() {
         ),
     ] {
         let factor = store
-            .create_factor(CreateFactorInput {
+            .test_create_factor(CreateFactorInput {
                 expr_toml: &formula("signal", expr),
                 name: Some(name),
                 description: None,
                 parents: &[],
                 source,
                 source_model: None,
-                is_composite: false,
             })
             .unwrap();
         Connection::open(store.path())
@@ -1113,14 +1131,13 @@ fn llm_source_model_is_stored_and_searchable() {
     let store = &fixture.store;
     for (name, expr, model) in [("signal_a", "open", "glm-5.4"), ("signal_b", "high", "   ")] {
         let factor = store
-            .create_factor(CreateFactorInput {
+            .test_create_factor(CreateFactorInput {
                 name: Some(name),
                 description: None,
                 expr_toml: &formula("signal", expr),
                 parents: &[],
                 source: FactorSource::Llm,
                 source_model: Some(model),
-                is_composite: false,
             })
             .unwrap();
         let expected = (name == "signal_a").then_some("glm-5.4");
@@ -1178,14 +1195,13 @@ fn factor_page_filters_and_sorts_with_global_counts() {
     let store = &fixture.store;
     seed_test_study(store, "page", true);
     let alpha = store
-        .create_factor(CreateFactorInput {
+        .test_create_factor(CreateFactorInput {
             name: Some("alpha_beta"),
             description: Some(r"Gain 10% on Test\Path"),
             expr_toml: &formula("signal", "open"),
             parents: &[],
             source: FactorSource::Llm,
             source_model: None,
-            is_composite: false,
         })
         .unwrap();
     let other = create(store, "alphaxbeta", "high", &[]).unwrap();
@@ -1660,14 +1676,14 @@ fn migrates_v4_and_archives_lgbm_factor() {
             name: "legacy".into(),
             expr_hash: legacy.expr_hash,
             warmup_days: 1,
-            expr_toml: legacy.expr_toml,
+            expr_toml: legacy.expr_toml.clone().unwrap_or_default(),
         },
         LgbmInputFactorSnapshot {
             id: Some(momentum.id),
             name: "momentum".into(),
             expr_hash: momentum.expr_hash,
             warmup_days: 5,
-            expr_toml: momentum.expr_toml,
+            expr_toml: momentum.expr_toml.clone().unwrap_or_default(),
         },
     ];
     let model_sha = "a".repeat(64);
@@ -1708,9 +1724,9 @@ fn migrates_v4_and_archives_lgbm_factor() {
         invalid
     );
     assert_eq!(factor.status, FactorStatus::Evaluated);
-    assert_eq!(factor.source, FactorSource::Manual);
+    assert_eq!(factor.source, FactorSource::Combine);
     assert_eq!(factor.parent_ids, parents);
-    assert!(factor.expr_toml.is_empty());
+    assert!(factor.expr_toml.is_none());
     let listed = store.list_factors(&query).unwrap();
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0].factor.id, factor.id);
@@ -1838,7 +1854,7 @@ fn mining_factor_in_range(
     state: FactorStatus,
 ) -> FactorRecord {
     let factor = store
-        .create_global_factor(
+        .test_create_global_factor(
             "cn_a",
             CreateFactorInput {
                 name: None,
@@ -1847,7 +1863,6 @@ fn mining_factor_in_range(
                 parents: &[],
                 source: FactorSource::Llm,
                 source_model: None,
-                is_composite: false,
             },
             Some(range_id),
             false,
@@ -1859,18 +1874,23 @@ fn mining_factor_in_range(
     } else {
         MiningRangeFactorStatus::Rejected
     };
-    let (rec, _) = store
-        .save_factor_eval_in_range(
-            range_id,
-            &target,
-            &report(&factor, "000300.SH"),
-            true,
-            rf_status,
-            MiningRangeFactorOrigin::Llm,
-            false,
-        )
+    let (rec, eval_id) = store
+        .save_factor_eval_in_range(range_id, &target, &report(&factor, "000300.SH"))
         .unwrap();
-    rec
+    store
+        .write_tx(|tx| {
+            FactorStore::upsert_mining_range_factor_in(
+                tx,
+                range_id,
+                rec.id,
+                eval_id,
+                rf_status,
+                None,
+                MiningRangeFactorOrigin::Llm,
+            )
+        })
+        .unwrap();
+    store.get_factor_in_range(range_id, &target).unwrap()
 }
 
 #[test]
@@ -2062,7 +2082,7 @@ fn frequent_rejected_factors_ranks_llm_rejections_by_hash_duplicates() {
     let run_id = mining_run(store);
     let create = |expr, source, new_status| {
         let record = store
-            .create_global_factor(
+            .test_create_global_factor(
                 "cn_a",
                 CreateFactorInput {
                     name: None,
@@ -2071,7 +2091,6 @@ fn frequent_rejected_factors_ranks_llm_rejections_by_hash_duplicates() {
                     parents: &[],
                     source,
                     source_model: None,
-                    is_composite: false,
                 },
                 Some(range.id),
                 false,
@@ -2082,23 +2101,31 @@ fn frequent_rejected_factors_ranks_llm_rejections_by_hash_duplicates() {
         } else {
             MiningRangeFactorStatus::Rejected
         };
-        let origin = if source == FactorSource::Llm {
-            MiningRangeFactorOrigin::Llm
-        } else {
-            MiningRangeFactorOrigin::Manual
-        };
-        let (rec, _) = store
+        let (rec, eval_id) = store
             .save_factor_eval_in_range(
                 range.id,
                 &record.id.to_string(),
                 &report(&record, "000300.SH"),
-                true,
-                rf_status,
-                origin,
-                false,
             )
             .unwrap();
-        rec
+        if source == FactorSource::Llm {
+            store
+                .write_tx(|tx| {
+                    FactorStore::upsert_mining_range_factor_in(
+                        tx,
+                        range.id,
+                        rec.id,
+                        eval_id,
+                        rf_status,
+                        None,
+                        MiningRangeFactorOrigin::Llm,
+                    )
+                })
+                .unwrap();
+        }
+        store
+            .get_factor_in_range(range.id, &record.id.to_string())
+            .unwrap()
     };
     let repeated = create("open", FactorSource::Llm, FactorStatus::Rejected);
     let correlated = create("high", FactorSource::Llm, FactorStatus::Rejected);
@@ -2125,7 +2152,7 @@ fn frequent_rejected_factors_ranks_llm_rejections_by_hash_duplicates() {
                 expr_hash: Some(&factor.expr_hash),
                 canonical_hash: factor.canonical_hash.as_deref(),
                 hypothesis: None,
-                raw_expr_toml: &factor.expr_toml,
+                raw_expr_toml: factor.expr_toml.as_deref().unwrap_or_default(),
                 repair_count: 0,
                 outcome,
                 diagnostic_json: "{}",
@@ -2134,7 +2161,7 @@ fn frequent_rejected_factors_ranks_llm_rejections_by_hash_duplicates() {
     }
     let entry = |factor: FactorRecord, dup_count, reason: &str| RejectedAvoidEntry {
         factor_id: factor.id,
-        expr_toml: factor.expr_toml,
+        expr_toml: factor.expr_toml.unwrap_or_default(),
         dup_count,
         reason: reason.into(),
     };
@@ -2241,7 +2268,7 @@ fn mining_attempt(
             expr_hash: Some(&factor.expr_hash),
             canonical_hash: factor.canonical_hash.as_deref(),
             hypothesis: None,
-            raw_expr_toml: &factor.expr_toml,
+            raw_expr_toml: factor.expr_toml.as_deref().unwrap_or_default(),
             repair_count: 0,
             outcome,
             diagnostic_json,
@@ -2310,7 +2337,7 @@ fn crowded_factors_count_only_correlated_conflicts_with_accepted_factors() {
     }
     let expected = [(a, 2), (c, 1), (b, 1)].map(|(factor, blocked_count)| CrowdedFactorEntry {
         factor_id: factor.id,
-        expr_toml: factor.expr_toml,
+        expr_toml: factor.expr_toml.unwrap_or_default(),
         blocked_count,
     });
     assert_eq!(
@@ -2791,7 +2818,7 @@ fn study_invariants_and_lifecycle() {
     mining_run(s);
     assert!(s.get_mining_range("default_range").unwrap().is_locked);
     assert!(s.get_study_detail("research").unwrap().is_draft);
-    s.create_factor_in_study(a.id, expr_input("[steps]\noutput='open'"))
+    s.test_create_factor_in_study(a.id, expr_input("[steps]\noutput='open'"))
         .unwrap();
     assert!(!s.get_study_detail("research").unwrap().is_draft);
     assert!(matches!(
@@ -2847,7 +2874,6 @@ fn expr_input(expr_toml: &str) -> CreateFactorInput<'_> {
         parents: &[],
         source: FactorSource::Llm,
         source_model: None,
-        is_composite: false,
     }
 }
 fn review(target: &str, new_status: FactorStatus) -> UpdateStatusInput<'_> {
@@ -2962,7 +2988,7 @@ fn segment_visibility_and_production_locks() {
     assert_eq!(advanced.current_segment_seq, 2);
     assert!(advanced.segments[1].unlocked_at.is_some());
     assert!(matches!(
-        s.create_factor_in_study(id, expr_input(&a.expr_toml)),
+        s.attach_factor_to_study(id, a.id, StudyFactorOrigin::Manual),
         Err(StudyBoundaryViolation(_))
     ));
     assert!(matches!(
@@ -3017,7 +3043,7 @@ fn suppressed_history_is_local_even_when_another_range_persisted_the_formula() {
             expr_hash: Some(&factor.expr_hash),
             canonical_hash: Some(hash),
             hypothesis: None,
-            raw_expr_toml: &factor.expr_toml,
+            raw_expr_toml: factor.expr_toml.as_deref().unwrap_or_default(),
             repair_count: 0,
             outcome,
             diagnostic_json: "{}",
@@ -3055,15 +3081,23 @@ fn shared_formula_has_independent_reviews_fingerprints_and_mining_memory() {
             .unwrap()
             .is_empty()
     );
-    s.save_factor_eval_in_range(
-        b,
-        &target,
-        &report(&factor, "000300.SH"),
-        true,
-        MiningRangeFactorStatus::Rejected,
-        MiningRangeFactorOrigin::Llm,
-        false,
-    )
+    s.write_tx(|tx| {
+        let (_, eval_id) = FactorStore::save_factor_eval_in_range_in(
+            tx,
+            b,
+            &target,
+            &report(&factor, "000300.SH"),
+        )?;
+        FactorStore::upsert_mining_range_factor_in(
+            tx,
+            b,
+            factor.id,
+            eval_id,
+            MiningRangeFactorStatus::Rejected,
+            None,
+            MiningRangeFactorOrigin::Llm,
+        )
+    })
     .unwrap();
     let fp = fingerprint("shared");
     s.upsert_fingerprint(factor.id, &fp).unwrap();
@@ -3438,7 +3472,7 @@ fn v13_backfills_only_completed_accepted_expression_members() {
     db.execute_batch(r#"
  INSERT INTO studies(id,name,universe,benchmark,neutralize,exec_price,created_at,updated_at) VALUES(1,'study','all-stock','index','sector','open','d','d');
  INSERT INTO factors(id,kind,expr_toml,expr_hash,source,canonical_hash,created_at,updated_at)
- VALUES(1,'expr','','one','manual','one','d','d'),(2,'expr','','two','manual','two','d','d'),(3,'lgbm','','three','manual',NULL,'d','d');
+ VALUES(1,'expr','[steps]\noutput=''close''','one','manual','one','d','d'),(2,'expr','[steps]\noutput=''open''','two','manual','two','d','d'),(3,'lgbm','','three','manual',NULL,'d','d');
  INSERT INTO study_factors VALUES(1,1,'accepted',NULL,'seeded','d','d'),(1,2,'rejected',NULL,'manual','d','d'),(1,3,'accepted',NULL,'combined','d','d');
  INSERT INTO study_seed_runs(study_id,segment_seq,status,options_json,report_json,created_at,updated_at)
  VALUES(1,1,'completed','{}','{"accepted_factor_ids":[1,1,2,3,999]}','d','d'),
@@ -3676,7 +3710,6 @@ fn factor_set_bounds_visibility_and_combine_membership() {
         source_kind: FactorSetSourceKind::Manual,
         source_model_id: None,
         spec: Default::default(),
-        include_composites: false,
         factor_ids: Some(ids),
     };
     for name in ["  ", "a\nb", &"长".repeat(81)] {
@@ -3994,7 +4027,7 @@ JOIN study_factor_set_items i ON i.factor_id=f.id JOIN study_factor_sets fs ON f
 JOIN factor_parents p ON p.parent_id=f.id JOIN factor_combine_specs l ON l.factor_id=p.child_id AND l.factor_set_id=fs.id
 JOIN factors m ON m.id=l.factor_id
 WHERE f.kind='expr' AND f.source_model='model' AND f.canonical_hash='h' AND sf.status='accepted' AND sf.status_note='keep' AND e.id=11 AND fp.id=4 AND m.kind='lgbm' AND l.model_blob_sha256='lgbm-blob'").unwrap().exists([]).unwrap());
-    db.execute_batch("INSERT INTO factors(kind,expr_toml,expr_hash,source,created_at,updated_at) VALUES('gru','','gru-hash','gru','old','new');").unwrap();
+    db.execute_batch("INSERT INTO factors(kind,expr_toml,expr_hash,source,created_at,updated_at) VALUES('gru',NULL,'gru-hash','gru','old','new');").unwrap();
     assert_eq!(db.last_insert_rowid(), 100);
     db.execute_batch("INSERT INTO factor_gru_specs VALUES(100,'all-stock','000300.SH',30,'2020-01-01','2021-01-01','{}','[]','gru-blob','[]',123,5)").unwrap();
     assert_eq!(
@@ -4170,8 +4203,8 @@ fn large_pool_scalar_preview_and_cancel() {
         {
             let mut ins_f = tx
                 .prepare(
-                    "INSERT INTO factors(id,kind,name,expr_toml,expr_hash,source,created_at,updated_at)
-                     VALUES(?1,'expr',?2,'open',?3,'llm','2025-01-01','2025-01-01')",
+                    "INSERT INTO factors(id,kind,name,expr_toml,expr_hash,canonical_hash,oriented_canonical_hash,source,created_at,updated_at)
+                     VALUES(?1,'expr',?2,'open',?3,?3,?3,'llm','2025-01-01','2025-01-01')",
                 )
                 .unwrap();
             let mut ins_sf = tx
@@ -4274,7 +4307,6 @@ fn large_pool_scalar_preview_and_cancel() {
                 source_kind: FactorSetSourceKind::Derived,
                 source_model_id: None,
                 spec,
-                include_composites: false,
                 factor_ids: None,
             },
         )
@@ -4633,7 +4665,7 @@ fn factor_set_preview_has_fingerprint_isolates_future_and_other_study_fingerprin
     let mut ids = Vec::new();
     for (name, expr) in [("f1", expr1), ("f2", expr2)] {
         let rec_a = s
-            .create_factor_in_study(
+            .test_create_factor_in_study(
                 study_a.id,
                 CreateFactorInput {
                     name: Some(name),
@@ -4642,7 +4674,7 @@ fn factor_set_preview_has_fingerprint_isolates_future_and_other_study_fingerprin
             )
             .unwrap();
         let rec_b = s
-            .create_factor_in_study(
+            .test_create_factor_in_study(
                 study_b.id,
                 CreateFactorInput {
                     name: Some(name),
@@ -4866,9 +4898,9 @@ fn v18_migration_isolates_markets_and_preserves_legacy_rows() {
     );
 
     // Identical factor name & formula can coexist in cn_a and crypto.
-    let expr = "[steps]\noutput = \"close\"\n";
+    let expr = "[steps]\noutput = \"low\"\n";
     let cn_f = store
-        .create_factor_in_study(
+        .test_create_factor_in_study(
             legacy_study.id,
             CreateFactorInput {
                 expr_toml: expr,
@@ -4877,12 +4909,11 @@ fn v18_migration_isolates_markets_and_preserves_legacy_rows() {
                 parents: &[],
                 source: FactorSource::Manual,
                 source_model: None,
-                is_composite: false,
             },
         )
         .unwrap();
     let crypto_f = store
-        .create_factor_in_study(
+        .test_create_factor_in_study(
             crypto_study.id,
             CreateFactorInput {
                 expr_toml: expr,
@@ -4891,7 +4922,6 @@ fn v18_migration_isolates_markets_and_preserves_legacy_rows() {
                 parents: &[],
                 source: FactorSource::Manual,
                 source_model: None,
-                is_composite: false,
             },
         )
         .unwrap();
@@ -4899,7 +4929,7 @@ fn v18_migration_isolates_markets_and_preserves_legacy_rows() {
 
     // Duplicate name inside the same market is still rejected.
     assert!(matches!(
-        store.create_factor_in_study(
+        store.test_create_factor_in_study(
             crypto_study.id,
             CreateFactorInput {
                 expr_toml: "[steps]\noutput = \"open\"\n",
@@ -4908,7 +4938,6 @@ fn v18_migration_isolates_markets_and_preserves_legacy_rows() {
                 parents: &[],
                 source: FactorSource::Manual,
                 source_model: None,
-                is_composite: false,
             },
         ),
         Err(FactorStoreError::DuplicateName { .. })
@@ -5032,7 +5061,7 @@ fn holdout_audit_enforces_zero_tuning_contract_and_preserves_locked_eval() {
         .unwrap();
 
     let momentum = s
-        .create_factor_in_study(
+        .test_create_factor_in_study(
             study.id,
             CreateFactorInput {
                 name: Some("momentum"),
@@ -5044,7 +5073,7 @@ fn holdout_audit_enforces_zero_tuning_contract_and_preserves_locked_eval() {
         )
         .unwrap();
     let tuned = s
-        .create_factor_in_study(
+        .test_create_factor_in_study(
             study.id,
             CreateFactorInput {
                 name: Some("tuned"),
@@ -5185,7 +5214,7 @@ fn factor_set_build_freezes_candidate_inputs_against_later_factors() {
         ("f2", "[steps]\noutput='open'"),
     ] {
         let rec = s
-            .create_factor_in_study(
+            .test_create_factor_in_study(
                 study.id,
                 CreateFactorInput {
                     expr_toml: expr,
@@ -5194,7 +5223,6 @@ fn factor_set_build_freezes_candidate_inputs_against_later_factors() {
                     parents: &[],
                     source: FactorSource::Manual,
                     source_model: None,
-                    is_composite: false,
                 },
             )
             .unwrap();
@@ -5218,7 +5246,7 @@ fn factor_set_build_freezes_candidate_inputs_against_later_factors() {
 
     // Add a 3rd evaluated factor to the study AFTER the FactorSet task was queued.
     let f3 = s
-        .create_factor_in_study(
+        .test_create_factor_in_study(
             study.id,
             CreateFactorInput {
                 expr_toml: "[steps]\noutput='high'",
@@ -5227,7 +5255,6 @@ fn factor_set_build_freezes_candidate_inputs_against_later_factors() {
                 parents: &[],
                 source: FactorSource::Manual,
                 source_model: None,
-                is_composite: false,
             },
         )
         .unwrap();
@@ -5310,7 +5337,7 @@ fn advance_study_enqueues_and_deduplicates_segment_eval_tasks() {
     pool.write_tx(|tx| -> Result<(), FactorStoreError> {
         tx.execute(
             "INSERT INTO factors(id, name, kind, expr_toml, expr_hash, source, created_at, updated_at)
-             VALUES(101, 'lgbm_m1', 'lgbm', '', 'h101', 'manual', 'd', 'd')",
+             VALUES(101, 'lgbm_m1', 'lgbm', NULL, 'h101', 'combine', 'd', 'd')",
             [],
         )?;
         tx.execute(
@@ -5577,7 +5604,7 @@ fn migration_v19_tracks_accepted_expr_generation_and_caches_legacy_warmup() {
 
     // Draft insert must not bump accepted_expr_generation.
     let f = store
-        .create_factor_in_study(
+        .test_create_factor_in_study(
             study.id,
             CreateFactorInput {
                 expr_toml: "[steps]\noutput = 'ts_mean(close, 12)'",
@@ -5586,7 +5613,6 @@ fn migration_v19_tracks_accepted_expr_generation_and_caches_legacy_warmup() {
                 parents: &[],
                 source: FactorSource::Llm,
                 source_model: Some("m"),
-                is_composite: false,
             },
         )
         .unwrap();
@@ -6361,7 +6387,7 @@ fn mining_range_lifecycle_watermark_firewall_and_model_prune_rule() {
     assert_eq!(updated.range.end_date, "2024-06-30");
     assert!(!updated.is_locked);
     let llm_f = s
-        .create_global_factor(
+        .test_create_global_factor(
             "cn_a",
             CreateFactorInput {
                 name: Some("llm_late"),
@@ -6370,7 +6396,6 @@ fn mining_range_lifecycle_watermark_firewall_and_model_prune_rule() {
                 parents: &[],
                 source: FactorSource::Llm,
                 source_model: Some("m1"),
-                is_composite: false,
             },
             Some(late.id),
             false,
@@ -6378,7 +6403,7 @@ fn mining_range_lifecycle_watermark_firewall_and_model_prune_rule() {
         .unwrap();
     assert_eq!(llm_f.discovery_end_date.as_deref(), Some("2024-06-30"));
     let man_f = s
-        .create_global_factor(
+        .test_create_global_factor(
             "cn_a",
             CreateFactorInput {
                 name: Some("man_free"),
@@ -6387,7 +6412,6 @@ fn mining_range_lifecycle_watermark_firewall_and_model_prune_rule() {
                 parents: &[],
                 source: FactorSource::Manual,
                 source_model: None,
-                is_composite: false,
             },
             Some(late.id),
             false,
@@ -6403,15 +6427,19 @@ fn mining_range_lifecycle_watermark_firewall_and_model_prune_rule() {
         r
     };
     let ev_late = make_eval(&llm_f, "2018-01-02", "2024-06-30", "ev_late");
-    s.save_factor_eval_in_range(
-        late.id,
-        "llm_late",
-        &ev_late,
-        true,
-        MiningRangeFactorStatus::Accepted,
-        MiningRangeFactorOrigin::Llm,
-        false,
-    )
+    s.write_tx(|tx| {
+        let (_, eval_id) =
+            FactorStore::save_factor_eval_in_range_in(tx, late.id, "llm_late", &ev_late)?;
+        FactorStore::upsert_mining_range_factor_in(
+            tx,
+            late.id,
+            llm_f.id,
+            eval_id,
+            MiningRangeFactorStatus::Accepted,
+            None,
+            MiningRangeFactorOrigin::Llm,
+        )
+    })
     .unwrap();
     assert!(s.get_mining_range("late_range").unwrap().is_locked);
     assert!(matches!(
@@ -6449,7 +6477,7 @@ fn mining_range_lifecycle_watermark_firewall_and_model_prune_rule() {
     assert_eq!(detail.pending_sync_count, 1);
     assert_eq!(detail.firewall_blocked_count, 1);
     let reused = s
-        .create_global_factor(
+        .test_create_global_factor(
             "cn_a",
             CreateFactorInput {
                 name: None,
@@ -6458,7 +6486,6 @@ fn mining_range_lifecycle_watermark_firewall_and_model_prune_rule() {
                 parents: &[],
                 source: FactorSource::Llm,
                 source_model: Some("m2"),
-                is_composite: false,
             },
             Some(early.id),
             false,
@@ -6506,7 +6533,6 @@ fn mining_range_lifecycle_watermark_firewall_and_model_prune_rule() {
             source_kind: FactorSetSourceKind::Manual,
             source_model_id: None,
             spec: Default::default(),
-            include_composites: false,
             factor_ids: Some(vec![man_f.id]),
         },
     );
@@ -6523,7 +6549,6 @@ fn mining_range_lifecycle_watermark_firewall_and_model_prune_rule() {
             source_kind: FactorSetSourceKind::ModelPrune,
             source_model_id: None,
             spec: Default::default(),
-            include_composites: false,
             factor_ids: Some(vec![man_f.id]),
         },
     );
@@ -6728,7 +6753,22 @@ fn v26_migration_and_gp_mining_store_roundtrip() {
             |r| r.get(0),
         )
         .unwrap();
-    assert_eq!(legacy_count, 1);
+    assert_eq!(legacy_count, 0);
+    let kept_factor: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM factors WHERE id=?1",
+            [legacy_fid],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let kept_eval: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM factor_evals WHERE id=?1",
+            [legacy_eid],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!((kept_factor, kept_eval), (1, 1));
 
     // 2. GP run CRUD, crypto/archived rejection, generation/elite persistence, triggers, archive auto-cancel.
     let f = Fixture::empty();
@@ -6799,8 +6839,8 @@ fn v26_migration_and_gp_mining_store_roundtrip() {
     let gp_fid = s
         .write_tx(|tx| {
             tx.execute(
-                "INSERT INTO factors(market,name,expr_hash,expr_toml,source,kind,discovery_end_date,created_at,updated_at)
-                 VALUES('cn_a','gp_f1','h_gp_f1','[steps]\noutput=\"cs_rank(close)\"','gp','expr','2022-12-30','t','t')",
+                "INSERT INTO factors(market,name,expr_hash,expr_toml,canonical_hash,oriented_canonical_hash,source,kind,discovery_end_date,created_at,updated_at)
+                 VALUES('cn_a','gp_f1','h_gp_f1','[steps]\noutput=\"cs_rank(close)\"','h_gp_f1','h_gp_f1','gp','expr','2022-12-30','t','t')",
                 [],
             )?;
             let fid = tx.last_insert_rowid();
@@ -6849,15 +6889,20 @@ fn v26_migration_and_gp_mining_store_roundtrip() {
     ev.config.end_date = "2022-12-30".parse().unwrap();
     ev.config.data_latest_date = "2022-12-30".parse().unwrap();
     s.write_tx(|tx| {
-        FactorStore::save_factor_eval_in_range_in(
+        let (_, eval_id) = FactorStore::save_factor_eval_in_range_in(
             tx,
             cn_range.id,
             gp_factor.name.as_deref().unwrap(),
             &ev,
-            true,
+        )?;
+        FactorStore::upsert_mining_range_factor_in(
+            tx,
+            cn_range.id,
+            gp_factor.id,
+            eval_id,
             MiningRangeFactorStatus::Accepted,
+            None,
             MiningRangeFactorOrigin::Gp,
-            false,
         )
     })
     .unwrap();
@@ -7031,7 +7076,7 @@ fn migration_v25_linear_combine_preserves_data_and_triggers() {
     // 'linear' kind is now accepted by CHECK constraint.
     db.execute(
         "INSERT INTO factors(market,name,expr_toml,expr_hash,source,created_at,updated_at,kind)
-         VALUES ('cn_a','lin_a','','h_lin','manual','t','t','linear')",
+         VALUES ('cn_a','lin_a',NULL,'h_lin','combine','t','t','linear')",
         [],
     )
     .unwrap();
@@ -7105,17 +7150,25 @@ fn holdout_signal_role_filter_and_gru_combine_segment_eval_auto_enqueue() {
              VALUES(10, ?1, 'fs1', 'manual', 1, 'd', 'd')",
             [study.id],
         )?;
-        for (id, name, kind, origin) in [
-            (201_i64, "expr_a", "expr", "manual"),
-            (202_i64, "gru_pure", "gru", "seeded"),
-            (203_i64, "lgbm_comb", "lgbm", "combined"),
-            (204_i64, "gru_comb", "gru", "combined"),
-            (205_i64, "lin_comb", "linear", "combined"),
+        for (id, name, kind, origin, source, expr_toml, hash_val) in [
+            (
+                201_i64,
+                "expr_a",
+                "expr",
+                "manual",
+                "manual",
+                Some("[steps]\noutput = 'close'"),
+                Some("hash_201"),
+            ),
+            (202_i64, "gru_pure", "gru", "seeded", "gru", None, None),
+            (203_i64, "lgbm_comb", "lgbm", "combined", "combine", None, None),
+            (204_i64, "gru_comb", "gru", "combined", "combine", None, None),
+            (205_i64, "lin_comb", "linear", "combined", "combine", None, None),
         ] {
             tx.execute(
-                "INSERT INTO factors(id, market, name, kind, expr_toml, expr_hash, source, created_at, updated_at)
-                 VALUES(?1, 'cn_a', ?2, ?3, '[steps]\noutput = ''close''', ?4, 'manual', 'd', 'd')",
-                rusqlite::params![id, name, kind, format!("hash_{id}")],
+                "INSERT INTO factors(id, market, name, kind, expr_toml, expr_hash, canonical_hash, oriented_canonical_hash, source, created_at, updated_at)
+                 VALUES(?1, 'cn_a', ?2, ?3, ?4, ?5, ?6, ?6, ?7, 'd', 'd')",
+                rusqlite::params![id, name, kind, expr_toml, format!("hash_{id}"), hash_val, source],
             )?;
             tx.execute(
                 "INSERT INTO study_factors(study_id, factor_id, status, origin, added_at, updated_at)
@@ -7359,16 +7412,16 @@ fn list_studies_sorting_and_trim_description() {
 
     // Seed factors so a: (0 accepted, 1 evaluated), b: (0 accepted, 2 evaluated), c: (1 accepted, 1 evaluated).
     let f1 = s
-        .create_factor_in_study(a.id, expr_input("[steps]\noutput='open'"))
+        .test_create_factor_in_study(a.id, expr_input("[steps]\noutput='open'"))
         .unwrap();
     let f2 = s
-        .create_factor_in_study(b.id, expr_input("[steps]\noutput='high'"))
+        .test_create_factor_in_study(b.id, expr_input("[steps]\noutput='high'"))
         .unwrap();
     let f3 = s
-        .create_factor_in_study(b.id, expr_input("[steps]\noutput='low'"))
+        .test_create_factor_in_study(b.id, expr_input("[steps]\noutput='low'"))
         .unwrap();
     let f4 = s
-        .create_factor_in_study(c.id, expr_input("[steps]\noutput='close'"))
+        .test_create_factor_in_study(c.id, expr_input("[steps]\noutput='close'"))
         .unwrap();
     s.write_tx(|tx| {
         tx.execute(
@@ -7439,8 +7492,20 @@ fn v27_to_v28_migration_backfills_is_composite() {
          INSERT INTO factor_parents(child_id,parent_id) VALUES (2,1);",
     )
     .unwrap();
-    migrate_factor_schema(&mut conn).unwrap();
-    assert_fk(&conn);
+    qsuite_storage::sqlite::migrate_with(&mut conn, "factor", &FACTOR_MIGRATIONS[..28], |tx, m| {
+        if m.version == 18 {
+            crate::store::convergence::converge_factor_tasks_in(tx, false)?;
+        } else if m.version == 20 {
+            crate::store::upgrade_v20::upgrade_factor_v20_in(tx)?;
+        } else if m.version == 21 {
+            crate::store::upgrade_v21::upgrade_factor_v21_in(tx)?;
+        } else if m.version == 23 {
+            crate::store::migrate_v23::apply(tx)?;
+        }
+        Ok::<_, FactorStoreError>(())
+    })
+    .unwrap();
+    // v28 backfilled is_composite before v31 dropped the column.
     let flags: Vec<(i64, i64)> = conn
         .prepare("SELECT id, is_composite FROM factors ORDER BY id")
         .unwrap()
@@ -7449,29 +7514,33 @@ fn v27_to_v28_migration_backfills_is_composite() {
         .collect::<rusqlite::Result<_>>()
         .unwrap();
     assert_eq!(flags, vec![(1, 0), (2, 1), (3, 1), (4, 1)]);
+    migrate_factor_schema(&mut conn).unwrap();
+    assert_fk(&conn);
+    let has_is_composite: bool = conn
+        .prepare("SELECT 1 FROM pragma_table_info('factors') WHERE name='is_composite'")
+        .unwrap()
+        .exists([])
+        .unwrap();
+    assert!(!has_is_composite);
 }
 
 #[test]
-fn is_composite_isolation_exclude_set_and_10d_20d_backfill() {
+fn exclude_set_and_10d_20d_backfill_without_is_composite() {
     let f = Fixture::new();
     let s = &f.store;
     let raw_a = create(s, "raw_a", "close", &[]).unwrap();
     let raw_b = create(s, "raw_b", "open", &[]).unwrap();
     let derived = create(s, "derived_ab", "high", &["raw_a".into()]).unwrap();
     let flagged = s
-        .create_factor(CreateFactorInput {
+        .test_create_factor(CreateFactorInput {
             name: Some("manual_comp"),
             expr_toml: &formula("signal", "low"),
             description: None,
             parents: &[],
             source: FactorSource::Manual,
             source_model: None,
-            is_composite: true,
         })
         .unwrap();
-    assert!(!raw_a.is_composite);
-    assert!(derived.is_composite);
-    assert!(flagged.is_composite);
 
     for (rec, ic10, top5_ir_10d, ic20) in [
         (&raw_a, Some(0.05), Some(2.0), Some(0.04)),
@@ -7489,33 +7558,17 @@ fn is_composite_isolation_exclude_set_and_10d_20d_backfill() {
         s.save_factor_eval(&rec.id.to_string(), &r).unwrap();
     }
 
-    // Default preview excludes composite factors.
+    // Without is_composite, all expr factors (including derived lineage) are eligible.
     let default_prev = s
         .preview_study_factor_set(None, &Default::default())
         .unwrap();
     let default_ids: Vec<i64> = default_prev.items.iter().map(|i| i.factor_id).collect();
     assert!(default_ids.contains(&raw_a.id));
     assert!(default_ids.contains(&raw_b.id));
-    assert!(!default_ids.contains(&derived.id));
-    assert!(!default_ids.contains(&flagged.id));
+    assert!(default_ids.contains(&derived.id));
+    assert!(default_ids.contains(&flagged.id));
 
-    // Manual factor set rejects composite unless include_composites=true.
-    let denied = s.create_study_factor_set(
-        None,
-        &CreateStudyFactorSetInput {
-            name: "denied_comp".into(),
-            description: None,
-            tags: Vec::new(),
-            source_kind: FactorSetSourceKind::Manual,
-            source_model_id: None,
-            spec: Default::default(),
-            include_composites: false,
-            factor_ids: Some(vec![raw_a.id, flagged.id]),
-        },
-    );
-    assert!(denied.is_err());
-
-    // include_composites=true allows expr composite factors.
+    // Legacy JSON containing include_composites is ignored losslessly.
     let with_comp: FactorSetFilterSpec = serde_json::from_value(serde_json::json!({
         "include_composites": true,
         "sort_by": "top5_ir_10d",
@@ -7523,6 +7576,12 @@ fn is_composite_isolation_exclude_set_and_10d_20d_backfill() {
         "min_rank_ic_20d": 0.03
     }))
     .unwrap();
+    assert!(
+        serde_json::to_value(&with_comp)
+            .unwrap()
+            .get("include_composites")
+            .is_none()
+    );
     let comp_prev = s.preview_study_factor_set(None, &with_comp).unwrap();
     let comp_ids: Vec<i64> = comp_prev.items.iter().map(|i| i.factor_id).collect();
     assert_eq!(comp_ids, vec![derived.id, flagged.id, raw_a.id]);
@@ -7538,8 +7597,7 @@ fn is_composite_isolation_exclude_set_and_10d_20d_backfill() {
                 source_kind: FactorSetSourceKind::Manual,
                 source_model_id: None,
                 spec: Default::default(),
-                include_composites: false,
-                factor_ids: Some(vec![raw_a.id]),
+                factor_ids: Some(vec![raw_a.id, derived.id, flagged.id]),
             },
         )
         .unwrap();
@@ -7605,29 +7663,6 @@ fn is_composite_isolation_exclude_set_and_10d_20d_backfill() {
         "not_a_real_field": 1
     }));
     assert!(unknown_spec.is_err());
-
-    // include_ids with composite rejected unless include_composites=true (both orthogonal and derived modes).
-    for exact in [false, true] {
-        let spec_inc: FactorSetFilterSpec = serde_json::from_value(serde_json::json!({
-            "exact_orthogonal": exact,
-            "include_ids": [flagged.id]
-        }))
-        .unwrap();
-        let err = s.create_study_factor_set(
-            None,
-            &CreateStudyFactorSetInput {
-                name: format!("deny_inc_{exact}"),
-                description: None,
-                tags: Vec::new(),
-                source_kind: FactorSetSourceKind::Derived,
-                source_model_id: None,
-                spec: spec_inc,
-                include_composites: false,
-                factor_ids: None,
-            },
-        );
-        assert!(err.is_err(), "exact={exact}");
-    }
 }
 
 #[test]
@@ -7639,7 +7674,7 @@ fn shard_checkpoint_persists_fences_epoch_preserves_progress_and_tracks_gc_blobs
     let db = Connection::open(store.path()).unwrap();
     for expr in ["open / close", "high / close"] {
         store
-            .create_factor_in_study(
+            .test_create_factor_in_study(
                 study.id,
                 CreateFactorInput {
                     name: None,
@@ -7648,7 +7683,6 @@ fn shard_checkpoint_persists_fences_epoch_preserves_progress_and_tracks_gc_blobs
                     parents: &[],
                     source: FactorSource::Manual,
                     source_model: None,
-                    is_composite: false,
                 },
             )
             .unwrap();
@@ -7844,7 +7878,7 @@ fn shard_checkpoint_persists_fences_epoch_preserves_progress_and_tracks_gc_blobs
 
 #[test]
 fn v27_experiment_assets_tags_archive_and_validate_link() {
-    assert_eq!(CURRENT_DB_VERSION, 30);
+    assert_eq!(CURRENT_DB_VERSION, 31);
     let f = Fixture::empty();
     let s = &f.store;
     let study = s
@@ -7872,7 +7906,6 @@ fn v27_experiment_assets_tags_archive_and_validate_link() {
                 source_kind: FactorSetSourceKind::Manual,
                 source_model_id: None,
                 spec: Default::default(),
-                include_composites: false,
                 factor_ids: Some(vec![a.id, b.id]),
             },
         )
@@ -8013,7 +8046,7 @@ fn combine_run_validates_monotone_constraints_and_context_factors() {
     let study = s.create_study(input).unwrap();
     let create_in = |name: &str, expr: &str| {
         let rec = s
-            .create_factor_in_study(
+            .test_create_factor_in_study(
                 study.id,
                 CreateFactorInput {
                     expr_toml: expr,
@@ -8022,7 +8055,6 @@ fn combine_run_validates_monotone_constraints_and_context_factors() {
                     parents: &[],
                     source: FactorSource::Manual,
                     source_model: None,
-                    is_composite: false,
                 },
             )
             .unwrap();
@@ -8243,7 +8275,6 @@ fn pit_factor_set_validation_and_static_candidate_selection() {
             },
             factor_ids: None,
             tags: vec![],
-            include_composites: false,
         },
     );
     assert!(matches!(err, Err(FactorStoreError::InvalidInput(_))));
@@ -8314,7 +8345,6 @@ fn pit_factor_set_validation_and_static_candidate_selection() {
                 spec: bad_spec.clone(),
                 factor_ids: None,
                 tags: vec![],
-                include_composites: false,
             },
         );
         assert!(
@@ -8326,7 +8356,7 @@ fn pit_factor_set_validation_and_static_candidate_selection() {
     // Create three evaluated factors (two accepted) and two manual sets to test static set ops.
     let create_eval = |name: &str, expr: &str, accept: bool| {
         let rec = s
-            .create_factor_in_study(
+            .test_create_factor_in_study(
                 study.id,
                 CreateFactorInput {
                     expr_toml: expr,
@@ -8335,7 +8365,6 @@ fn pit_factor_set_validation_and_static_candidate_selection() {
                     parents: &[],
                     source: FactorSource::Manual,
                     source_model: None,
-                    is_composite: false,
                 },
             )
             .unwrap();
@@ -8372,7 +8401,6 @@ fn pit_factor_set_validation_and_static_candidate_selection() {
                 spec: FactorSetFilterSpec::default(),
                 factor_ids: Some(vec![f1.id, f2.id]),
                 tags: vec![],
-                include_composites: false,
             },
         )
         .unwrap()
@@ -8388,7 +8416,6 @@ fn pit_factor_set_validation_and_static_candidate_selection() {
                 spec: FactorSetFilterSpec::default(),
                 factor_ids: Some(vec![f2.id, f3.id]),
                 tags: vec![],
-                include_composites: false,
             },
         )
         .unwrap()
@@ -8432,7 +8459,6 @@ fn pit_factor_set_validation_and_static_candidate_selection() {
                     },
                     factor_ids: None,
                     tags: vec![],
-                    include_composites: false,
                 },
             )
             .unwrap();
@@ -8469,7 +8495,7 @@ fn combine_run_context_inputs_and_complete_lineage() {
     let study = s.create_study(input).unwrap();
     let create_eval = |name: &str, expr: &str, accept: bool| {
         let rec = s
-            .create_factor_in_study(
+            .test_create_factor_in_study(
                 study.id,
                 CreateFactorInput {
                     expr_toml: expr,
@@ -8478,7 +8504,6 @@ fn combine_run_context_inputs_and_complete_lineage() {
                     parents: &[],
                     source: FactorSource::Manual,
                     source_model: None,
-                    is_composite: false,
                 },
             )
             .unwrap();
@@ -8573,7 +8598,7 @@ fn combine_run_context_inputs_and_complete_lineage() {
         name: r.name.clone().expect("named factor"),
         expr_hash: r.expr_hash.clone(),
         warmup_days: 0,
-        expr_toml: r.expr_toml.clone(),
+        expr_toml: r.expr_toml.clone().unwrap_or_default(),
     };
     let make_meta = |r: &FactorRecord| CombineFactorMeta {
         id: Some(r.id),
@@ -8642,24 +8667,30 @@ fn v1_v3_v5_rolling_factor_sets_segment_models_locks_and_v29_to_v30_migration() 
     let mig_dir = Fixture::empty_dir();
     std::fs::create_dir_all(&mig_dir).unwrap();
     let db_path = mig_dir.join("factors.db");
-    drop(FactorStore::open_pool_default(db_path.clone()).unwrap());
-    let legacy_conn = Connection::open(&db_path).unwrap();
+    let mut legacy_conn = Connection::open(&db_path).unwrap();
     legacy_conn
-        .execute_batch(
-            "PRAGMA foreign_keys=OFF;
-             DROP INDEX IF EXISTS idx_factor_combine_seg_models_blob;
-             DROP TABLE IF EXISTS factor_combine_segment_models;
-             ALTER TABLE factor_combine_specs RENAME COLUMN extra_factors_json TO context_factors_json;
-             ALTER TABLE study_factor_set_items DROP COLUMN total_slices;
-             ALTER TABLE study_factor_set_items DROP COLUMN active_slices;
-             DROP INDEX IF EXISTS idx_study_factor_set_slices_seg;
-             DROP TABLE IF EXISTS study_factor_set_slices;
-             ALTER TABLE studies DROP COLUMN holdout_policy;
-             ALTER TABLE studies DROP COLUMN ignore_discovery_watermark;
-             DELETE FROM schema_migrations WHERE namespace = 'factor' AND version = 30;
-             PRAGMA foreign_keys=ON;",
-        )
+        .pragma_update(None, "foreign_keys", true)
         .unwrap();
+    qsuite_storage::tasks::migrate_task_schema(&mut legacy_conn).unwrap();
+    qsuite_storage::sqlite::migrate(&mut legacy_conn, "factor", &FACTOR_MIGRATIONS[..17]).unwrap();
+    qsuite_storage::sqlite::migrate_with(
+        &mut legacy_conn,
+        "factor",
+        &FACTOR_MIGRATIONS[..29],
+        |tx, m| {
+            if m.version == 18 {
+                crate::store::convergence::converge_factor_tasks_in(tx, false)?;
+            } else if m.version == 20 {
+                crate::store::upgrade_v20::upgrade_factor_v20_in(tx)?;
+            } else if m.version == 21 {
+                crate::store::upgrade_v21::upgrade_factor_v21_in(tx)?;
+            } else if m.version == 23 {
+                crate::store::migrate_v23::apply(tx)?;
+            }
+            Ok::<_, FactorStoreError>(())
+        },
+    )
+    .unwrap();
     let stamp = "2025-01-01T00:00:00Z";
     legacy_conn
         .execute(
@@ -8691,8 +8722,8 @@ fn v1_v3_v5_rolling_factor_sets_segment_models_locks_and_v29_to_v30_migration() 
     let legacy_fid = legacy_conn.last_insert_rowid();
     legacy_conn
         .execute(
-            "INSERT INTO factor_combine_specs(factor_id,train_universe,train_benchmark,train_min_list_days,train_start_date,train_end_date,combine_config_json,input_factors_json,context_factors_json,model_blob_sha256,folds_json,feature_importance_json,oos_predicted_cells)
-             VALUES(?1,'all-stock','000300.SH',60,'2020-01-02','2023-12-29','{}','[]','[{\"id\":99,\"name\":\"ctx\",\"expr_hash\":\"hc\",\"warmup_days\":0,\"expr_toml\":\"x\"}]',?2,'[]','[]',0)",
+            "INSERT INTO factor_combine_specs(factor_id,train_universe,train_benchmark,train_min_list_days,train_start_date,train_end_date,combine_config_json,input_factors_json,context_factors_json,model_artifacts_json,model_blob_sha256,folds_json,feature_importance_json,oos_predicted_cells)
+             VALUES(?1,'all-stock','000300.SH',60,'2020-01-02','2023-12-29','{}','[]','[{\"id\":99,\"name\":\"ctx\",\"expr_hash\":\"hc\",\"warmup_days\":0,\"expr_toml\":\"x\"}]','[]',?2,'[]','[]',0)",
             rusqlite::params![legacy_fid, "a".repeat(64)],
         )
         .unwrap();
@@ -8760,7 +8791,6 @@ fn v1_v3_v5_rolling_factor_sets_segment_models_locks_and_v29_to_v30_migration() 
             },
             factor_ids: None,
             tags: vec![],
-            include_composites: false,
         },
     );
     assert!(matches!(err_etf, Err(FactorStoreError::InvalidInput(_))));
@@ -8832,7 +8862,6 @@ fn v1_v3_v5_rolling_factor_sets_segment_models_locks_and_v29_to_v30_migration() 
                 },
                 factor_ids: None,
                 tags: vec![],
-                include_composites: false,
             },
         );
         assert!(matches!(err, Err(FactorStoreError::InvalidInput(_))));
@@ -8926,7 +8955,6 @@ fn v1_v3_v5_rolling_factor_sets_segment_models_locks_and_v29_to_v30_migration() 
                 spec: spec_roll,
                 factor_ids: None,
                 tags: vec![],
-                include_composites: false,
             },
         )
         .unwrap();
@@ -9147,7 +9175,6 @@ fn v1_v3_v5_rolling_factor_sets_segment_models_locks_and_v29_to_v30_migration() 
                 spec: FactorSetFilterSpec::default(),
                 factor_ids: Some(vec![f_wm.id, f_before.id]),
                 tags: vec![],
-                include_composites: false,
             },
         )
         .unwrap()
@@ -9332,7 +9359,6 @@ fn v1_v3_v5_rolling_factor_sets_segment_models_locks_and_v29_to_v30_migration() 
                 },
                 factor_ids: None,
                 tags: vec![],
-                include_composites: false,
             },
         ),
         Err(FactorStoreError::InvalidInput(_))
@@ -9389,7 +9415,6 @@ fn v1_v3_v5_rolling_factor_sets_segment_models_locks_and_v29_to_v30_migration() 
                     spec: bad_spec,
                     factor_ids: None,
                     tags: vec![],
-                    include_composites: false,
                 },
             ),
             Err(FactorStoreError::InvalidInput(_))
@@ -9408,4 +9433,862 @@ fn v1_v3_v5_rolling_factor_sets_segment_models_locks_and_v29_to_v30_migration() 
         ),
         Err(FactorStoreError::StudyBoundaryViolation(_))
     ));
+}
+
+impl FactorStore {
+    fn test_create_factor(
+        &self,
+        input: CreateFactorInput<'_>,
+    ) -> std::result::Result<FactorRecord, FactorStoreError> {
+        let study_id = self.resolve_study(None)?.id;
+        self.test_create_factor_in_study(study_id, input)
+    }
+
+    fn test_create_factor_in_study(
+        &self,
+        study_id: i64,
+        input: CreateFactorInput<'_>,
+    ) -> std::result::Result<FactorRecord, FactorStoreError> {
+        let study = self.resolve_study(Some(&study_id.to_string()))?;
+        let market = study
+            .market
+            .parse::<qsuite_core::MarketDomain>()
+            .map_err(|e| FactorStoreError::InvalidInput(e.to_string()))?;
+        let checked = qsuite_factor::compile_expr(market, input.expr_toml)
+            .map_err(FactorStoreError::Factor)?;
+        let parent_ids: Vec<i64> = input
+            .parents
+            .iter()
+            .map(|p| self.resolve_factor_id(market, p))
+            .collect::<std::result::Result<_, FactorStoreError>>()?;
+        let (origin, on_dup, sf_origin) = match input.source {
+            FactorSource::Manual | FactorSource::Combine => (
+                FactorCreateOrigin::Manual { watermark: None },
+                DuplicatePolicy::RejectExisting,
+                StudyFactorOrigin::Manual,
+            ),
+            FactorSource::Llm | FactorSource::Gp | FactorSource::Gru => {
+                let mined_source = match input.source {
+                    FactorSource::Gp => MinedFactorSource::Gp,
+                    FactorSource::Gru => MinedFactorSource::Gru,
+                    _ => MinedFactorSource::Llm,
+                };
+                let arena_id = self
+                    .list_mining_ranges(&ListMiningRangesQuery {
+                        market: Some(market.as_str().to_owned()),
+                        ..Default::default()
+                    })?
+                    .items
+                    .into_iter()
+                    .next()
+                    .map(|r| r.range.id)
+                    .unwrap_or_else(|| {
+                        self.create_mining_range(CreateMiningRangeInput {
+                            market: market.as_str(),
+                            bar_interval: "1d",
+                            fee_bps: 0.0,
+                            name: &format!("test_arena_{}", market.as_str()),
+                            description: "",
+                            universe: if market == qsuite_core::MarketDomain::Crypto {
+                                "BTCUSDT-PERP.BINANCE"
+                            } else {
+                                "all-stock"
+                            },
+                            benchmark: if market == qsuite_core::MarketDomain::Crypto {
+                                "BTCUSDT-PERP.BINANCE"
+                            } else {
+                                "000300.SH"
+                            },
+                            min_list_days: 0,
+                            neutralize: if market == qsuite_core::MarketDomain::Crypto {
+                                "none"
+                            } else {
+                                "sector"
+                            },
+                            exec_price: "open",
+                            start_date: "2020-01-01",
+                            end_date: "2024-01-01",
+                        })
+                        .unwrap()
+                        .id
+                    });
+                (
+                    FactorCreateOrigin::Mined {
+                        source: mined_source,
+                        source_model: input.source_model,
+                        arena_id,
+                    },
+                    DuplicatePolicy::ReuseOriented,
+                    StudyFactorOrigin::Mined,
+                )
+            }
+        };
+        let factor = match self.create_factor(CreateFactorCmd {
+            market,
+            name: input.name,
+            description: input.description,
+            definition: FactorDefinition::Expr {
+                checked: &checked,
+                parents: &parent_ids,
+            },
+            origin,
+            on_duplicate: on_dup,
+        })? {
+            CreateFactorOutcome::Created { factor }
+            | CreateFactorOutcome::ReusedExisting { factor, .. } => factor,
+        };
+        match self.attach_factor_to_study(study_id, factor.id, sf_origin) {
+            Ok(rec) => Ok(rec),
+            Err(FactorStoreError::Conflict(_)) => Err(FactorStoreError::DuplicateFactor {
+                existing_id: factor.id,
+                equivalence: qsuite_factor::ExprEquivalence::Exact,
+            }),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn test_create_global_factor(
+        &self,
+        market: &str,
+        input: CreateFactorInput<'_>,
+        mining_range_id: Option<i64>,
+        stamp_watermark: bool,
+    ) -> std::result::Result<FactorRecord, FactorStoreError> {
+        let market_domain = market
+            .parse::<qsuite_core::MarketDomain>()
+            .map_err(|e| FactorStoreError::InvalidInput(e.to_string()))?;
+        let checked = qsuite_factor::compile_expr(market_domain, input.expr_toml)
+            .map_err(FactorStoreError::Factor)?;
+        let parent_ids: Vec<i64> = input
+            .parents
+            .iter()
+            .map(|p| self.resolve_factor_id(market_domain, p))
+            .collect::<std::result::Result<_, FactorStoreError>>()?;
+        let (origin, on_dup) = match (input.source, mining_range_id) {
+            (FactorSource::Llm, Some(arena_id)) => (
+                FactorCreateOrigin::Mined {
+                    source: MinedFactorSource::Llm,
+                    source_model: input.source_model,
+                    arena_id,
+                },
+                DuplicatePolicy::ReuseOriented,
+            ),
+            (FactorSource::Gp, Some(arena_id)) => (
+                FactorCreateOrigin::Mined {
+                    source: MinedFactorSource::Gp,
+                    source_model: input.source_model,
+                    arena_id,
+                },
+                DuplicatePolicy::ReuseOriented,
+            ),
+            (FactorSource::Manual, Some(arena_id)) if stamp_watermark => {
+                let end = self
+                    .get_mining_range(&arena_id.to_string())?
+                    .range
+                    .end_date
+                    .parse::<qsuite_core::TradeDate>()
+                    .map_err(|e| FactorStoreError::InvalidInput(e.to_string()))?;
+                (
+                    FactorCreateOrigin::Manual {
+                        watermark: Some(end),
+                    },
+                    DuplicatePolicy::RejectExisting,
+                )
+            }
+            _ => (
+                FactorCreateOrigin::Manual { watermark: None },
+                DuplicatePolicy::RejectExisting,
+            ),
+        };
+        match self.create_factor(CreateFactorCmd {
+            market: market_domain,
+            name: input.name,
+            description: input.description,
+            definition: FactorDefinition::Expr {
+                checked: &checked,
+                parents: &parent_ids,
+            },
+            origin,
+            on_duplicate: on_dup,
+        })? {
+            CreateFactorOutcome::Created { factor }
+            | CreateFactorOutcome::ReusedExisting { factor, .. } => Ok(factor),
+        }
+    }
+}
+
+#[test]
+fn v30_to_v31_migration_lossless_backfill() {
+    let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+    conn.pragma_update(None, "foreign_keys", true).unwrap();
+    qsuite_storage::tasks::migrate_task_schema(&mut conn).unwrap();
+    qsuite_storage::sqlite::migrate(&mut conn, "factor", &FACTOR_MIGRATIONS[..17]).unwrap();
+    qsuite_storage::sqlite::migrate_with(&mut conn, "factor", &FACTOR_MIGRATIONS[..30], |tx, m| {
+        if m.version == 18 {
+            crate::store::convergence::converge_factor_tasks_in(tx, false)?;
+        } else if m.version == 20 {
+            crate::store::upgrade_v20::upgrade_factor_v20_in(tx)?;
+        } else if m.version == 21 {
+            crate::store::upgrade_v21::upgrade_factor_v21_in(tx)?;
+        } else if m.version == 23 {
+            crate::store::migrate_v23::apply(tx)?;
+        }
+        Ok::<_, FactorStoreError>(())
+    })
+    .unwrap();
+    conn.execute_batch(
+        "INSERT INTO mining_ranges(id,market,bar_interval,fee_bps,name,description,universe,benchmark,min_list_days,neutralize,exec_price,start_date,end_date,status,created_at,updated_at)
+         VALUES(1,'cn_a','1d',0.0,'r30','','all-stock','000300.SH',60,'sector','open','2020-01-01','2024-12-31','active','2026-01-01','2026-01-01');
+         INSERT INTO studies(id,market,name,description,universe,benchmark,min_list_days,neutralize,exec_price,current_segment_seq,status,created_at,updated_at)
+         VALUES(1,'cn_a','s30','','all-stock','000300.SH',60,'sector','open',1,'active','2026-01-01','2026-01-01');
+         INSERT INTO study_factor_sets(id,study_id,name,description,source_kind,spec_json,created_at,updated_at)
+         VALUES(1,1,'fs1','','manual','{}','2026-01-01','2026-01-01');
+         INSERT INTO factors(id,market,name,kind,expr_toml,expr_hash,source,is_composite,created_at,updated_at) VALUES
+           (1,'cn_a','expr_ok','expr','[steps]
+output=''close - open''','eh_ok','manual',0,'2026-01-01','2026-01-01'),
+           (2,'cn_a','expr_bad','expr','not valid toml [[[','eh_bad','manual',0,'2026-01-01','2026-01-01'),
+           (3,'cn_a','m_lgbm','lgbm','','eh_lgbm','manual',1,'2026-01-01','2026-01-01'),
+           (4,'cn_a','m_lin','linear','','eh_lin','manual',1,'2026-01-01','2026-01-01'),
+           (5,'cn_a','gru_study','gru','','eh_gru_s','manual',1,'2026-01-01','2026-01-01'),
+           (6,'cn_a','gru_range','gru','','eh_gru_r','gru',1,'2026-01-01','2026-01-01');
+         INSERT INTO factor_gru_specs(factor_id,train_universe,train_benchmark,train_min_list_days,train_start_date,train_end_date,gru_config_json,extra_factors_json,model_blob_sha256,folds_json,oos_predicted_cells,factor_set_id) VALUES
+           (5,'all-stock','000300.SH',60,'2020-01-01','2024-12-31','{}','[]','aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa','[]',10,1),
+           (6,'all-stock','000300.SH',60,'2020-01-01','2024-12-31','{}','[]','bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb','[]',10,NULL);
+         INSERT INTO factor_evals(id,factor_id,eval_config_hash,data_latest_date,start_date,end_date,trading_days,universe,benchmark,min_list_days,neutralize,exec_price,truncation,decay,booksize,ic_horizon,param_overrides_json,ic_periods,excess_pnl,total_excess_return,ann_excess_return,ann_raw_return,max_drawdown,max_dd_days,win_days_ratio,avg_long_count,avg_pool_count,limit_up_blocked_count,limit_up_blocked_ratio,limit_down_blocked_count,suspended_blocked_count,detail_json,evaluated_at)
+         VALUES
+           (10,1,'h1','2024-12-31','2020-01-01','2024-12-31',10,'all-stock','000300.SH',60,'sector','open',0.08,0,1.0,1,'{}',10,0,0,0,0,0,0,0.5,5,10,0,0,0,0,'{}','2026-01-01'),
+           (11,2,'h2','2024-12-31','2020-01-01','2024-12-31',10,'all-stock','000300.SH',60,'sector','open',0.08,0,1.0,1,'{}',10,0,0,0,0,0,0,0.5,5,10,0,0,0,0,'{}','2026-01-01');
+         INSERT INTO mining_range_factors(range_id,factor_id,eval_id,status,origin,added_at,updated_at) VALUES
+           (1,1,10,'accepted','llm','2026-01-01','2026-01-01'),
+           (1,2,11,'accepted','manual','2026-01-01','2026-01-01');",
+    )
+    .unwrap();
+
+    migrate_factor_schema(&mut conn).unwrap();
+    assert_fk(&conn);
+
+    // is_composite dropped, expr_candidates created.
+    assert!(
+        !conn
+            .prepare("SELECT 1 FROM pragma_table_info('factors') WHERE name='is_composite'")
+            .unwrap()
+            .exists([])
+            .unwrap()
+    );
+    assert!(
+        conn.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='expr_candidates'")
+            .unwrap()
+            .exists([])
+            .unwrap()
+    );
+
+    // source='combine' backfilled & expr_toml nullable.
+    let rows: Vec<(i64, String, Option<String>, Option<String>)> = conn
+        .prepare("SELECT id, source, expr_toml, oriented_canonical_hash FROM factors ORDER BY id")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert_eq!(rows[0].1, "manual");
+    assert!(rows[0].2.is_some());
+    let expected = qsuite_factor::compile_expr(
+        qsuite_core::MarketDomain::CnA,
+        "[steps]\noutput='close - open'",
+    )
+    .unwrap();
+    assert_eq!(
+        rows[0].3.as_deref(),
+        Some(expected.oriented_canonical_hash.as_str())
+    );
+    assert_eq!(rows[1].1, "manual");
+    assert_eq!(rows[1].3.as_deref(), Some("eh_bad"));
+    assert_eq!(
+        (
+            rows[2].1.as_str(),
+            rows[2].2.as_deref(),
+            rows[2].3.as_deref()
+        ),
+        ("combine", None, None)
+    );
+    assert_eq!(
+        (
+            rows[3].1.as_str(),
+            rows[3].2.as_deref(),
+            rows[3].3.as_deref()
+        ),
+        ("combine", None, None)
+    );
+    assert_eq!(
+        (
+            rows[4].1.as_str(),
+            rows[4].2.as_deref(),
+            rows[4].3.as_deref()
+        ),
+        ("combine", None, None)
+    );
+    assert_eq!(
+        (
+            rows[5].1.as_str(),
+            rows[5].2.as_deref(),
+            rows[5].3.as_deref()
+        ),
+        ("gru", None, None)
+    );
+
+    // factor_expr_analysis backfilled for valid expr factor.
+    let has_analysis: bool = conn
+        .prepare(
+            "SELECT 1 FROM factor_expr_analysis WHERE expr_hash='eh_ok' AND analysis_version=?1",
+        )
+        .unwrap()
+        .exists([EXPR_ANALYSIS_VERSION])
+        .unwrap();
+    assert!(has_analysis);
+
+    // manual range membership removed while factors & factor_evals preserved.
+    let rf_ids: Vec<i64> = conn
+        .prepare("SELECT factor_id FROM mining_range_factors ORDER BY factor_id")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert_eq!(rf_ids, vec![1]);
+    let eval_count: i64 = conn
+        .query_row("SELECT COUNT(*) FROM factor_evals", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(eval_count, 2);
+}
+
+#[test]
+fn register_create_factor_directed_dedup_and_sign_coexistence() {
+    let f = Fixture::new();
+    let s = &f.store;
+    let m = qsuite_core::MarketDomain::CnA;
+    let c_pos = qsuite_factor::compile_expr(
+        m,
+        "[steps]
+output = 'close - open'",
+    )
+    .unwrap();
+    let c_oriented = qsuite_factor::compile_expr(
+        m,
+        "[steps]
+output = '-(open - close)'",
+    )
+    .unwrap();
+    let c_neg = qsuite_factor::compile_expr(
+        m,
+        "[steps]
+output = 'open - close'",
+    )
+    .unwrap();
+
+    // Seed candidate before promotion.
+    let cand_id = s
+        .save_expr_candidate(SaveExprCandidateCmd {
+            market: m,
+            checked: &c_oriented,
+            source: "llm",
+            source_model: Some("test-model"),
+            hypothesis: Some("intraday"),
+            generated_end_date: Some("2023-12-31".parse().unwrap()),
+        })
+        .unwrap();
+
+    let created_pos = match s
+        .create_factor(CreateFactorCmd {
+            market: m,
+            name: Some("pos_f"),
+            description: None,
+            definition: FactorDefinition::Expr {
+                checked: &c_pos,
+                parents: &[],
+            },
+            origin: FactorCreateOrigin::Manual { watermark: None },
+            on_duplicate: DuplicatePolicy::RejectExisting,
+        })
+        .unwrap()
+    {
+        CreateFactorOutcome::Created { factor } => factor,
+        other => panic!("expected Created, got {other:?}"),
+    };
+
+    // Exact match rejected on RejectExisting.
+    assert!(matches!(
+        s.create_factor(CreateFactorCmd {
+            market: m,
+            name: None,
+            description: None,
+            definition: FactorDefinition::Expr { checked: &c_pos, parents: &[] },
+            origin: FactorCreateOrigin::Manual { watermark: None },
+            on_duplicate: DuplicatePolicy::RejectExisting,
+        }),
+        Err(FactorStoreError::DuplicateFactor { existing_id, equivalence: qsuite_factor::ExprEquivalence::Exact }) if existing_id == created_pos.id
+    ));
+
+    // OrientedAlgebraic match reused on ReuseOriented, and candidate promoted_factor_id backfilled.
+    let reused = s
+        .create_factor(CreateFactorCmd {
+            market: m,
+            name: None,
+            description: None,
+            definition: FactorDefinition::Expr {
+                checked: &c_oriented,
+                parents: &[],
+            },
+            origin: FactorCreateOrigin::Manual { watermark: None },
+            on_duplicate: DuplicatePolicy::ReuseOriented,
+        })
+        .unwrap();
+    assert!(matches!(
+        reused,
+        CreateFactorOutcome::ReusedExisting { factor, matched_by: qsuite_factor::ExprEquivalence::OrientedAlgebraic } if factor.id == created_pos.id
+    ));
+    let promoted: Option<i64> = Connection::open(s.path())
+        .unwrap()
+        .query_row(
+            "SELECT promoted_factor_id FROM expr_candidates WHERE id=?1",
+            [cand_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(promoted, Some(created_pos.id));
+
+    // Sign-flipped `-F` coexists independently with `F`.
+    assert!(s.check_expr_presence(m, &c_neg).unwrap().is_none());
+    let created_neg = match s
+        .create_factor(CreateFactorCmd {
+            market: m,
+            name: Some("neg_f"),
+            description: None,
+            definition: FactorDefinition::Expr {
+                checked: &c_neg,
+                parents: &[],
+            },
+            origin: FactorCreateOrigin::Manual { watermark: None },
+            on_duplicate: DuplicatePolicy::RejectExisting,
+        })
+        .unwrap()
+    {
+        CreateFactorOutcome::Created { factor } => factor,
+        other => panic!("expected Created for -F, got {other:?}"),
+    };
+    assert_ne!(created_neg.id, created_pos.id);
+}
+
+#[test]
+fn register_watermark_scheme_b_and_parent_propagation() {
+    let f = Fixture::new();
+    let s = &f.store;
+    let m = qsuite_core::MarketDomain::CnA;
+    let r_early = s
+        .create_mining_range(CreateMiningRangeInput {
+            market: "cn_a",
+            bar_interval: "1d",
+            fee_bps: 0.0,
+            name: "r_early",
+            description: "",
+            universe: "all-stock",
+            benchmark: "000300.SH",
+            min_list_days: 60,
+            neutralize: "sector",
+            exec_price: "open",
+            start_date: "2020-01-01",
+            end_date: "2022-12-31",
+        })
+        .unwrap();
+    let r_late = s
+        .create_mining_range(CreateMiningRangeInput {
+            market: "cn_a",
+            bar_interval: "1d",
+            fee_bps: 0.0,
+            name: "r_late",
+            description: "",
+            universe: "all-stock",
+            benchmark: "000300.SH",
+            min_list_days: 60,
+            neutralize: "sector",
+            exec_price: "open",
+            start_date: "2020-01-01",
+            end_date: "2024-12-31",
+        })
+        .unwrap();
+
+    // 1) Manual NULL stays NULL on Mined reuse.
+    let c_null = qsuite_factor::compile_expr(
+        m,
+        "[steps]
+output = 'close'",
+    )
+    .unwrap();
+    let f_null = match s
+        .create_factor(CreateFactorCmd {
+            market: m,
+            name: Some("manual_null"),
+            description: None,
+            definition: FactorDefinition::Expr {
+                checked: &c_null,
+                parents: &[],
+            },
+            origin: FactorCreateOrigin::Manual { watermark: None },
+            on_duplicate: DuplicatePolicy::RejectExisting,
+        })
+        .unwrap()
+    {
+        CreateFactorOutcome::Created { factor } => factor,
+        _ => unreachable!(),
+    };
+    assert!(f_null.discovery_end_date.is_none());
+    let f_null_reused = match s
+        .create_factor(CreateFactorCmd {
+            market: m,
+            name: None,
+            description: None,
+            definition: FactorDefinition::Expr {
+                checked: &c_null,
+                parents: &[],
+            },
+            origin: FactorCreateOrigin::Mined {
+                source: MinedFactorSource::Llm,
+                source_model: None,
+                arena_id: r_early.id,
+            },
+            on_duplicate: DuplicatePolicy::ReuseOriented,
+        })
+        .unwrap()
+    {
+        CreateFactorOutcome::ReusedExisting { factor, .. } => factor,
+        _ => unreachable!(),
+    };
+    assert!(f_null_reused.discovery_end_date.is_none());
+
+    // 2) Manual explicit watermark tightens on earlier Mined reuse (Scheme B).
+    let c_wm = qsuite_factor::compile_expr(
+        m,
+        "[steps]
+output = 'open'",
+    )
+    .unwrap();
+    let f_wm = match s
+        .create_factor(CreateFactorCmd {
+            market: m,
+            name: Some("manual_wm"),
+            description: None,
+            definition: FactorDefinition::Expr {
+                checked: &c_wm,
+                parents: &[],
+            },
+            origin: FactorCreateOrigin::Manual {
+                watermark: Some("2024-06-30".parse().unwrap()),
+            },
+            on_duplicate: DuplicatePolicy::RejectExisting,
+        })
+        .unwrap()
+    {
+        CreateFactorOutcome::Created { factor } => factor,
+        _ => unreachable!(),
+    };
+    assert_eq!(f_wm.discovery_end_date.as_deref(), Some("2024-06-30"));
+    let f_wm_reused = match s
+        .create_factor(CreateFactorCmd {
+            market: m,
+            name: None,
+            description: None,
+            definition: FactorDefinition::Expr {
+                checked: &c_wm,
+                parents: &[],
+            },
+            origin: FactorCreateOrigin::Mined {
+                source: MinedFactorSource::Gp,
+                source_model: None,
+                arena_id: r_early.id,
+            },
+            on_duplicate: DuplicatePolicy::ReuseOriented,
+        })
+        .unwrap()
+    {
+        CreateFactorOutcome::ReusedExisting { factor, .. } => factor,
+        _ => unreachable!(),
+    };
+    assert_eq!(
+        f_wm_reused.discovery_end_date.as_deref(),
+        Some("2022-12-31")
+    );
+
+    // 3) Parent propagation: Manual inherits max(watermark, w_parent); Mined rejects late parent.
+    let c_late = qsuite_factor::compile_expr(
+        m,
+        "[steps]
+output = 'high'",
+    )
+    .unwrap();
+    let f_late = match s
+        .create_factor(CreateFactorCmd {
+            market: m,
+            name: None,
+            description: None,
+            definition: FactorDefinition::Expr {
+                checked: &c_late,
+                parents: &[],
+            },
+            origin: FactorCreateOrigin::Mined {
+                source: MinedFactorSource::Llm,
+                source_model: None,
+                arena_id: r_late.id,
+            },
+            on_duplicate: DuplicatePolicy::RejectExisting,
+        })
+        .unwrap()
+    {
+        CreateFactorOutcome::Created { factor } => factor,
+        _ => unreachable!(),
+    };
+    let c_child = qsuite_factor::compile_expr(
+        m,
+        "[steps]
+output = 'low'",
+    )
+    .unwrap();
+    assert!(
+        s.create_factor(CreateFactorCmd {
+            market: m,
+            name: None,
+            description: None,
+            definition: FactorDefinition::Expr {
+                checked: &c_child,
+                parents: &[f_late.id]
+            },
+            origin: FactorCreateOrigin::Mined {
+                source: MinedFactorSource::Gp,
+                source_model: None,
+                arena_id: r_early.id,
+            },
+            on_duplicate: DuplicatePolicy::RejectExisting,
+        })
+        .is_err()
+    );
+    let f_child = match s
+        .create_factor(CreateFactorCmd {
+            market: m,
+            name: None,
+            description: None,
+            definition: FactorDefinition::Expr {
+                checked: &c_child,
+                parents: &[f_late.id],
+            },
+            origin: FactorCreateOrigin::Manual { watermark: None },
+            on_duplicate: DuplicatePolicy::RejectExisting,
+        })
+        .unwrap()
+    {
+        CreateFactorOutcome::Created { factor } => factor,
+        _ => unreachable!(),
+    };
+    assert_eq!(f_child.discovery_end_date.as_deref(), Some("2024-12-31"));
+
+    // 4) Status update never lowers watermark.
+    let mut ev_early = report(&f_late, "000300.SH");
+    ev_early.config.start_date = "2020-01-02".parse().unwrap();
+    ev_early.config.end_date = "2022-12-30".parse().unwrap();
+    ev_early.config.data_latest_date = "2022-12-30".parse().unwrap();
+    let (_, eval_id) = s
+        .save_factor_eval_in_range(r_early.id, &f_late.id.to_string(), &ev_early)
+        .unwrap();
+    s.write_tx(|tx| {
+        FactorStore::upsert_mining_range_factor_in(
+            tx,
+            r_early.id,
+            f_late.id,
+            eval_id,
+            MiningRangeFactorStatus::Rejected,
+            None,
+            MiningRangeFactorOrigin::Llm,
+        )
+    })
+    .unwrap();
+    s.update_mining_range_factor_status(
+        &r_early.id.to_string(),
+        &f_late.id.to_string(),
+        MiningRangeFactorStatus::Accepted,
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        s.get_global_factor(&f_late.id.to_string())
+            .unwrap()
+            .discovery_end_date
+            .as_deref(),
+        Some("2024-12-31")
+    );
+}
+
+#[test]
+fn expr_candidates_dedup_and_firewall_pagination() {
+    let f = Fixture::new();
+    let s = &f.store;
+    let m = qsuite_core::MarketDomain::CnA;
+    let c1 = qsuite_factor::compile_expr(
+        m,
+        "[steps]
+output = 'close - open'",
+    )
+    .unwrap();
+    let c1_dup = qsuite_factor::compile_expr(
+        m,
+        "[steps]
+output = '-(open - close)'",
+    )
+    .unwrap();
+    let c2 = qsuite_factor::compile_expr(
+        m,
+        "[steps]
+output = 'high - low'",
+    )
+    .unwrap();
+    let c3 = qsuite_factor::compile_expr(
+        m,
+        "[steps]
+output = 'open / close'",
+    )
+    .unwrap();
+
+    let id1 = s
+        .save_expr_candidate(SaveExprCandidateCmd {
+            market: m,
+            checked: &c1,
+            source: "llm",
+            source_model: Some("m1"),
+            hypothesis: Some("h1"),
+            generated_end_date: Some("2024-12-31".parse().unwrap()),
+        })
+        .unwrap();
+    let id1_again = s
+        .save_expr_candidate(SaveExprCandidateCmd {
+            market: m,
+            checked: &c1_dup,
+            source: "gp",
+            source_model: None,
+            hypothesis: None,
+            generated_end_date: Some("2022-12-31".parse().unwrap()),
+        })
+        .unwrap();
+    assert_eq!(id1, id1_again);
+    let id2 = s
+        .save_expr_candidate(SaveExprCandidateCmd {
+            market: m,
+            checked: &c2,
+            source: "llm",
+            source_model: None,
+            hypothesis: None,
+            generated_end_date: Some("2025-12-31".parse().unwrap()),
+        })
+        .unwrap();
+    let id3 = s
+        .save_expr_candidate(SaveExprCandidateCmd {
+            market: m,
+            checked: &c3,
+            source: "llm",
+            source_model: None,
+            hypothesis: None,
+            generated_end_date: None,
+        })
+        .unwrap();
+
+    let page1 = s
+        .list_unpromoted_candidates(m, Some("2023-12-31".parse().unwrap()), None, 1)
+        .unwrap();
+    assert_eq!(page1.len(), 1);
+    assert_eq!(page1[0].id, id1);
+    let page2 = s
+        .list_unpromoted_candidates(m, Some("2023-12-31".parse().unwrap()), Some(id1), 10)
+        .unwrap();
+    assert_eq!(page2.len(), 1);
+    assert_eq!(page2[0].id, id3); // id2 blocked by firewall
+
+    // Promoting c1 hides it from unpromoted listing.
+    s.create_factor(CreateFactorCmd {
+        market: m,
+        name: None,
+        description: None,
+        definition: FactorDefinition::Expr {
+            checked: &c1,
+            parents: &[],
+        },
+        origin: FactorCreateOrigin::Manual { watermark: None },
+        on_duplicate: DuplicatePolicy::RejectExisting,
+    })
+    .unwrap();
+    let after = s
+        .list_unpromoted_candidates(m, None, None, 10)
+        .unwrap()
+        .into_iter()
+        .map(|r| r.id)
+        .collect::<Vec<_>>();
+    assert_eq!(after, vec![id2, id3]);
+}
+
+#[test]
+fn list_factors_by_ids_firewall_and_chunking() {
+    let f = Fixture::new();
+    let s = &f.store;
+    let m = qsuite_core::MarketDomain::CnA;
+    let mut ids = Vec::with_capacity(520);
+    for i in 1..=520 {
+        let checked = qsuite_factor::compile_expr(
+            m,
+            &format!(
+                "[steps]
+output = 'close * {i}.0'"
+            ),
+        )
+        .unwrap();
+        let rec = match s
+            .create_factor(CreateFactorCmd {
+                market: m,
+                name: None,
+                description: None,
+                definition: FactorDefinition::Expr {
+                    checked: &checked,
+                    parents: &[],
+                },
+                origin: FactorCreateOrigin::Manual {
+                    watermark: if i == 520 {
+                        Some("2025-01-01".parse().unwrap())
+                    } else {
+                        Some("2022-01-01".parse().unwrap())
+                    },
+                },
+                on_duplicate: DuplicatePolicy::RejectExisting,
+            })
+            .unwrap()
+        {
+            CreateFactorOutcome::Created { factor } => factor,
+            _ => unreachable!(),
+        };
+        ids.push(rec.id);
+    }
+
+    let ok = s
+        .list_factors_by_ids(m, &ids[..519], Some("2023-12-31".parse().unwrap()))
+        .unwrap();
+    assert_eq!(ok.len(), 519);
+    assert!(
+        s.list_factors_by_ids(m, &ids, Some("2023-12-31".parse().unwrap()))
+            .is_err()
+    );
+    assert!(
+        s.list_factors_by_ids(qsuite_core::MarketDomain::Crypto, &ids[..1], None)
+            .is_err()
+    );
+}
+
+#[test]
+fn factor_set_filter_spec_ignores_legacy_include_composites_json() {
+    let parsed: FactorSetFilterSpec =
+        serde_json::from_str(r#"{"include_composites":true,"max_factors":10}"#).unwrap();
+    assert_eq!(parsed.max_factors, Some(10));
+    let out = serde_json::to_value(&parsed).unwrap();
+    assert!(out.get("include_composites").is_none());
 }

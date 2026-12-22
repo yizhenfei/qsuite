@@ -596,19 +596,31 @@ fn combine_linear_sharded_checkpoint_resumes_bit_exact_and_keeps_progress() {
         contract.min_list_days = 0;
         let study = f.store.create_study(contract).unwrap();
         for expr in ["open / close", "high / close"] {
-            f.store
-                .create_factor_in_study(
-                    study.id,
-                    CreateFactorInput {
-                        name: None,
-                        description: None,
-                        expr_toml: &format!("[steps]\noutput = '{expr}'"),
+            let checked = qsuite_factor::compile_expr(
+                qsuite_core::MarketDomain::CnA,
+                &format!("[steps]\noutput = '{expr}'"),
+            )
+            .unwrap();
+            let outcome = f
+                .store
+                .create_factor(CreateFactorCmd {
+                    market: qsuite_core::MarketDomain::CnA,
+                    name: None,
+                    description: None,
+                    definition: FactorDefinition::Expr {
+                        checked: &checked,
                         parents: &[],
-                        source: FactorSource::Manual,
-                        source_model: None,
-                        is_composite: false,
                     },
-                )
+                    origin: FactorCreateOrigin::Manual { watermark: None },
+                    on_duplicate: DuplicatePolicy::ReuseOriented,
+                })
+                .unwrap();
+            let id = match outcome {
+                CreateFactorOutcome::Created { factor }
+                | CreateFactorOutcome::ReusedExisting { factor, .. } => factor.id,
+            };
+            f.store
+                .attach_factor_to_study(study.id, id, StudyFactorOrigin::Manual)
                 .unwrap();
         }
         Connection::open(f.store.path())

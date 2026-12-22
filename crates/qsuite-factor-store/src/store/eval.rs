@@ -761,99 +761,45 @@ impl FactorStore {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn save_factor_eval_in_range(
         &self,
         range_id: i64,
         target: &str,
         report: &FactorEvalReport,
-        register_in_range: bool,
-        range_status: MiningRangeFactorStatus,
-        origin: MiningRangeFactorOrigin,
-        stamp_manual_watermark: bool,
     ) -> Result<(FactorRecord, i64)> {
         self.require_database(target)?;
-        self.write_tx(|tx| {
-            Self::save_factor_eval_in_range_in(
-                tx,
-                range_id,
-                target,
-                report,
-                register_in_range,
-                range_status,
-                origin,
-                stamp_manual_watermark,
-            )
-        })
+        self.write_tx(|tx| Self::save_factor_eval_in_range_in(tx, range_id, target, report))
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn save_factor_eval_in_range_in(
         tx: &Transaction<'_>,
         range_id: i64,
         target: &str,
         report: &FactorEvalReport,
-        register_in_range: bool,
-        range_status: MiningRangeFactorStatus,
-        origin: MiningRangeFactorOrigin,
-        stamp_manual_watermark: bool,
     ) -> Result<(FactorRecord, i64)> {
         let range = mining_ranges::load_mining_range(tx, range_id)?;
         mining_ranges::require_active_range(&range)?;
         let id = resolve_in_market(tx, &range.market, target)?;
         let factor = global_record(tx, id)?;
         let eval_id = archive_range_eval(tx, &range, &factor, report)?;
-        if register_in_range {
-            mining_ranges::upsert_mining_range_factor_in(
-                tx,
-                range_id,
-                id,
-                eval_id,
-                range_status,
-                None,
-                origin,
-                stamp_manual_watermark,
-            )?;
-        }
         Ok((range_record(tx, range_id, id)?, eval_id))
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn save_time_series_eval_in_range(
         &self,
         range_id: i64,
         target: &str,
         report: &qsuite_factor_types::eval::TimeSeriesEvalReport,
-        register_in_range: bool,
-        range_status: MiningRangeFactorStatus,
-        origin: MiningRangeFactorOrigin,
-        stamp_manual_watermark: bool,
     ) -> Result<(FactorRecord, i64)> {
         self.require_database(target)?;
-        self.write_tx(|tx| {
-            Self::save_time_series_eval_in_range_in(
-                tx,
-                range_id,
-                target,
-                report,
-                register_in_range,
-                range_status,
-                origin,
-                stamp_manual_watermark,
-            )
-        })
+        self.write_tx(|tx| Self::save_time_series_eval_in_range_in(tx, range_id, target, report))
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn save_time_series_eval_in_range_in(
         tx: &Transaction<'_>,
         range_id: i64,
         target: &str,
         report: &qsuite_factor_types::eval::TimeSeriesEvalReport,
-        register_in_range: bool,
-        range_status: MiningRangeFactorStatus,
-        origin: MiningRangeFactorOrigin,
-        stamp_manual_watermark: bool,
     ) -> Result<(FactorRecord, i64)> {
         let range = mining_ranges::load_mining_range(tx, range_id)?;
         mining_ranges::require_active_range(&range)?;
@@ -944,18 +890,6 @@ impl FactorStore {
             detail_json => detail,
             evaluated_at => timestamp,
         )?;
-        if register_in_range {
-            mining_ranges::upsert_mining_range_factor_in(
-                tx,
-                range_id,
-                id,
-                eval_id,
-                range_status,
-                None,
-                origin,
-                stamp_manual_watermark,
-            )?;
-        }
         Ok((range_record(tx, range_id, id)?, eval_id))
     }
 

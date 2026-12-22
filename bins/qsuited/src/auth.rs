@@ -430,6 +430,7 @@ pub(crate) fn authorize(
                 "studies",
                 _,
                 "seed"
+                | "factors"
                 | "factor-evals"
                 | "factor-score-exports"
                 | "factor-corrs"

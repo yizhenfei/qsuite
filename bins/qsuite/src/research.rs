@@ -18,26 +18,20 @@ pub enum Factor {
         desc: Option<String>,
         #[arg(long)]
         parent: Vec<String>,
-        /// Mark this factor as composite (automatically set when --parent is provided)
-        #[arg(long)]
-        composite: bool,
-        #[arg(long)]
-        source: Option<enums::ManualFactorSourceArg>,
         #[arg(long)]
         market: Option<enums::MarketArg>,
+        /// Optional discovery_end_date watermark (YYYY-MM-DD) for manual factor firewalling
         #[arg(long)]
-        range: Option<String>,
-        #[arg(long)]
-        stamp_watermark: bool,
+        watermark: Option<String>,
+    },
+    /// Attach an existing global factor to the active study.
+    Attach {
+        target: String,
     },
     Eval {
         target: String,
         #[arg(long)]
         range: Option<String>,
-        #[arg(long)]
-        register: bool,
-        #[arg(long)]
-        stamp_watermark: bool,
         #[arg(long)]
         segment: Option<i32>,
         #[arg(long)]
@@ -214,34 +208,26 @@ impl Factor {
                 name,
                 desc,
                 parent,
-                composite,
-                source,
                 market,
-                range,
-                stamp_watermark,
-            } => {
-                let global = market.is_some() || range.is_some() || stamp_watermark;
-                c.post(
-                    "factors",
-                    compact(json!({
-                        "study": (!global).then(|| c.cfg.study.clone()).flatten(),
-                        "market": market.map(|m| m.as_str()),
-                        "mining_range": range,
-                        "stamp_watermark": stamp_watermark.then_some(true),
-                        "toml": input(file)?,
-                        "name": name,
-                        "description": desc,
-                        "parents": parent,
-                        "is_composite": composite.then_some(true),
-                        "source": source.map(|s| s.as_str())
-                    })),
-                )
-            }
+                watermark,
+            } => c.post(
+                "factors",
+                compact(json!({
+                    "market": market.map(|m| m.as_str()),
+                    "watermark": watermark,
+                    "toml": input(file)?,
+                    "name": name,
+                    "description": desc,
+                    "parents": parent,
+                })),
+            ),
+            Self::Attach { target } => c.post(
+                &format!("{}/factors", c.cfg.study_path(None)?),
+                json!({ "factor": target }),
+            ),
             Self::Eval {
                 target,
                 range,
-                register,
-                stamp_watermark,
                 segment,
                 param,
                 exec_price,
@@ -268,9 +254,6 @@ impl Factor {
                     }
                     format!("mining-ranges/{}/factor-evals", encode(range_target))
                 } else {
-                    if register || stamp_watermark {
-                        return Err("--register and --stamp-watermark require --range".into());
-                    }
                     format!("{}/factor-evals", c.cfg.study_path(None)?)
                 };
                 let overrides = compact(json!({
@@ -293,8 +276,6 @@ impl Factor {
                     "params": pairs(param)?,
                     "overrides": overrides,
                     "include_series": daily_csv.is_some()||ic_csv.is_some(),
-                    "register_in_range": register.then_some(true),
-                    "stamp_watermark": stamp_watermark.then_some(true)
                 }));
                 let job = c.post(&path, body)?;
                 if no_wait {
@@ -1013,9 +994,6 @@ pub enum FactorSet {
         /// Filter spec JSON or @path.json (@- for stdin)
         #[arg(long, conflicts_with = "factors")]
         spec: Option<String>,
-        /// Allow composite expression factors (is_composite=true)
-        #[arg(long)]
-        include_composites: bool,
         /// Exclude all members of the specified existing factor set IDs (comma-separated)
         #[arg(long, value_delimiter = ',')]
         exclude_set: Vec<i64>,
@@ -1138,7 +1116,6 @@ impl FactorSet {
                 name,
                 factors,
                 spec,
-                include_composites,
                 exclude_set,
                 no_wait,
                 wait: _,
@@ -1155,16 +1132,12 @@ impl FactorSet {
                             )
                             .into());
                         }
-                        let mut b = json!({
+                        json!({
                             "name": name,
                             "factor_ids": factors,
                             "description": desc,
                             "tags": tag,
-                        });
-                        if include_composites {
-                            b["include_composites"] = json!(true);
-                        }
-                        b
+                        })
                     }
                     (true, Some(raw_spec)) => {
                         let mut spec = parse_json_arg(&raw_spec)?;
@@ -1175,9 +1148,6 @@ impl FactorSet {
                             return Err("spec.exact_orthogonal must be true".into());
                         }
                         obj.insert("exact_orthogonal".into(), json!(true));
-                        if include_composites {
-                            obj.insert("include_composites".into(), json!(true));
-                        }
                         if !exclude_set.is_empty() {
                             let mut merged: Vec<i64> = obj
                                 .get("exclude_set_ids")
@@ -1199,17 +1169,13 @@ impl FactorSet {
                             }
                             obj.insert("exclude_set_ids".into(), json!(merged));
                         }
-                        let mut b = json!({
+                        json!({
                             "name": name,
                             "source_kind": "derived",
                             "description": desc,
                             "tags": tag,
                             "spec": spec,
-                        });
-                        if include_composites {
-                            b["include_composites"] = json!(true);
-                        }
-                        b
+                        })
                     }
                     (true, None) => {
                         return Err("one of --factors or --spec is required".into());

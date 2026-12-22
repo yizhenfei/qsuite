@@ -23,7 +23,7 @@ export const factorStatuses = {
   rejected: { label: '已拒绝', tone: 'red' },
 } satisfies Record<FactorStatus, { label: string; tone: string }>;
 
-export const factorSources: Record<FactorSource, string> = { manual: '人工', llm: 'LLM 挖掘', gru: 'GRU 挖掘', gp: 'GP 演化' };
+export const factorSources: Record<FactorSource, string> = { manual: '人工', llm: 'LLM 挖掘', gru: 'GRU 挖掘', gp: 'GP 演化', combine: '课题合成' };
 
 const curationScopes: Record<CurationAssetScope, string> = {
   universal: '通用量价',
@@ -269,6 +269,7 @@ function Overview({
           <div className="row-buttons">
             <span className="muted" role="status">{copyFeedback}</span>
             <button type="button" className="button" disabled={!factor.expr_toml} onClick={(event) => {
+              if (!factor.expr_toml) return;
               void copySource(factor.expr_toml, event.currentTarget).then(
                 () => setCopyFeedback('已复制'), () => setCopyFeedback('复制失败，可手动复制'),
               );
@@ -677,8 +678,6 @@ export default function FactorDrawer({
   const rangesQuery = useQuery(readRanges, { enabled: isGlobal });
   const activeRanges = rangesQuery.data?.items.map((item) => item.range) ?? [];
   const [evalRangeId, setEvalRangeId] = useState<string>(rangeContext ? String(rangeContext.rangeId) : '');
-  const [registerInRange, setRegisterInRange] = useState(true);
-  const [stampWatermark, setStampWatermark] = useState(false);
   const [requestedTab, setTab] = useState(initialTab);
   const [editing, setEditing] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -752,8 +751,6 @@ export default function FactorDrawer({
     try {
       const job = await api.submitRangeFactorEval(target, {
         factor: String(id),
-        register_in_range: registerInRange,
-        stamp_watermark: stampWatermark,
       });
       const message = `已提交靶场评测任务 #${job.task_id}`;
       setFeedback(message);
@@ -835,14 +832,6 @@ export default function FactorDrawer({
                   <option key={r.id} value={r.id}>{r.name} ({r.start_date} ~ {r.end_date})</option>
                 ))}
               </select>
-              <label className="muted" style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
-                <input type="checkbox" checked={registerInRange} onChange={(e) => setRegisterInRange(e.target.checked)} />
-                登记入排斥圈
-              </label>
-              <label className="muted" style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
-                <input type="checkbox" checked={stampWatermark} onChange={(e) => setStampWatermark(e.target.checked)} />
-                绑定发现水印
-              </label>
               <button type="button" className="button primary" disabled={busy} onClick={() => void submitRangeEval()}>
                 在靶场中评测
               </button>

@@ -503,21 +503,25 @@ impl FactorStore {
             if ids.is_empty() {
                 return Ok(Vec::new());
             }
-            let placeholders = vec!["?"; ids.len()].join(", ");
-            let sql = format!(
-                "SELECT id, expr_toml FROM factors
-                 WHERE kind = 'expr' AND market = 'cn_a' AND id IN ({placeholders})
-                 ORDER BY id ASC"
-            );
-            let mut stmt = conn.prepare(&sql)?;
-            let params_vec: Vec<&dyn rusqlite::ToSql> =
-                ids.iter().map(|id| id as &dyn rusqlite::ToSql).collect();
-            let rows = stmt
-                .query_map(params_vec.as_slice(), |r| {
-                    Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
-                })?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            return Ok(rows);
+            let range = mining_ranges::load_mining_range(&conn, range_id)?;
+            let market = range
+                .market
+                .parse::<MarketDomain>()
+                .map_err(|e| InvalidInput(e.to_string()))?;
+            let cutoff = range
+                .end_date
+                .parse::<qsuite_core::TradeDate>()
+                .map_err(|e| FactorStoreError::Storage(e.to_string()))?;
+            let factors = register::list_factors_by_ids_in(&conn, market, ids, Some(cutoff))?;
+            let mut out = Vec::with_capacity(factors.len());
+            for f in factors {
+                if f.kind == FactorKind::Expr
+                    && let Some(expr_toml) = f.expr_toml
+                {
+                    out.push((f.id, expr_toml));
+                }
+            }
+            return Ok(out);
         }
         let mut stmt = conn.prepare(
             "SELECT f.id, f.expr_toml

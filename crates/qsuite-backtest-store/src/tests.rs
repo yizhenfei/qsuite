@@ -8,7 +8,7 @@ use std::{
 };
 
 use qsuite_core::TradeDate;
-use qsuite_factor_store::{CreateFactorInput, CreateMiningRunInput, FactorSource, FactorStore};
+use qsuite_factor_store::{CreateMiningRunInput, FactorStore};
 use qsuite_factor_types::backtest::{
     BacktestMetrics, BacktestRunInput, DailyEquityRow, StoredTradeInput,
 };
@@ -151,18 +151,37 @@ fn result() -> BacktestRunInput {
 }
 
 fn create_factor(store: &FactorStore, name: &str, formula: &str, parents: &[String]) -> i64 {
-    store
-        .create_factor(CreateFactorInput {
-            expr_toml: formula,
+    let checked = qsuite_factor::compile_expr(qsuite_core::MarketDomain::CnA, formula).unwrap();
+    let parent_ids: Vec<i64> = parents
+        .iter()
+        .map(|p| {
+            store
+                .resolve_factor_id(qsuite_core::MarketDomain::CnA, p)
+                .unwrap()
+        })
+        .collect();
+    let outcome = store
+        .create_factor(qsuite_factor_store::CreateFactorCmd {
+            market: qsuite_core::MarketDomain::CnA,
             name: Some(name),
             description: Some("factor from test"),
-            parents,
-            source: FactorSource::Manual,
-            source_model: None,
-            is_composite: false,
+            definition: qsuite_factor_store::FactorDefinition::Expr {
+                checked: &checked,
+                parents: &parent_ids,
+            },
+            origin: qsuite_factor_store::FactorCreateOrigin::Manual { watermark: None },
+            on_duplicate: qsuite_factor_store::DuplicatePolicy::RejectExisting,
         })
-        .unwrap()
-        .id
+        .unwrap();
+    let id = match outcome {
+        qsuite_factor_store::CreateFactorOutcome::Created { factor }
+        | qsuite_factor_store::CreateFactorOutcome::ReusedExisting { factor, .. } => factor.id,
+    };
+    let study_id = store.resolve_study(None).unwrap().id;
+    store
+        .attach_factor_to_study(study_id, id, qsuite_factor_store::StudyFactorOrigin::Manual)
+        .unwrap();
+    id
 }
 
 #[test]

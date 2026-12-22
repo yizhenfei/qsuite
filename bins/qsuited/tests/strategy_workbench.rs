@@ -6,7 +6,7 @@ use axum::{
 #[path = "support/workbench.rs"]
 mod workbench;
 use qsuite_core::{Decimal, TradeDate};
-use qsuite_factor_store::{CreateFactorInput, FactorSource, FactorStore};
+use qsuite_factor_store::FactorStore;
 use qsuite_jobs::{JobManager, JobsConfig};
 use qsuite_storage::{PathSource, StorageLayout};
 use qsuite_store::DataStore;
@@ -349,21 +349,14 @@ async fn strategy_workbench() {
     let (strategy, build, source) = compile(&router).await;
     let study_id = study(&router, "primary", &dates).await;
     let other = study(&router, "other", &dates).await;
-    let factor = FactorStore::open_pool_default(manager.layout().db_path())
-        .unwrap()
-        .create_factor_in_study(
-            study_id,
-            CreateFactorInput {
-                name: Some("price"),
-                expr_toml: "[steps]\noutput = 'close'",
-                description: None,
-                parents: &[],
-                source: FactorSource::Manual,
-                source_model: None,
-                is_composite: false,
-            },
-        )
-        .unwrap();
+    let factor = __test_create_in_study(
+        &FactorStore::open_pool_default(manager.layout().db_path()).unwrap(),
+        study_id,
+        Some("price"),
+        None,
+        "[steps]\noutput = 'close'",
+        &[],
+    );
     let study = format!("/api/studies/{study_id}");
     let tasks = format!("{study}/backtest-tasks");
     let runs = format!("{study}/backtests");
@@ -860,20 +853,14 @@ async fn strategy_workbench() {
     let cli_void_study = self::study(&router, "cli_void", &dates).await;
     let cli_store = FactorStore::open_pool_default(manager.layout().db_path()).unwrap();
     for sid in [cli_adv_study, cli_void_study] {
-        cli_store
-            .create_factor_in_study(
-                sid,
-                CreateFactorInput {
-                    name: None,
-                    expr_toml: "[steps]\noutput = 'close'",
-                    description: None,
-                    parents: &[],
-                    source: FactorSource::Manual,
-                    source_model: None,
-                    is_composite: false,
-                },
-            )
-            .unwrap();
+        __test_create_in_study(
+            &cli_store,
+            sid,
+            None,
+            None,
+            "[steps]\noutput = 'close'",
+            &[],
+        );
     }
     let adv_tasks_url = format!("/api/studies/{cli_adv_study}/backtest-tasks");
     let void_tasks_url = format!("/api/studies/{cli_void_study}/backtest-tasks");
@@ -914,20 +901,14 @@ async fn strategy_workbench() {
     );
 
     let control_study = self::study(&router, "cli_control", &dates).await;
-    cli_store
-        .create_factor_in_study(
-            control_study,
-            CreateFactorInput {
-                name: None,
-                expr_toml: "[steps]\noutput = 'close'",
-                description: None,
-                parents: &[],
-                source: FactorSource::Manual,
-                source_model: None,
-                is_composite: false,
-            },
-        )
-        .unwrap();
+    __test_create_in_study(
+        &cli_store,
+        control_study,
+        None,
+        None,
+        "[steps]\noutput = 'close'",
+        &[],
+    );
     let control_tasks_url = format!("/api/studies/{control_study}/backtest-tasks");
     let control_bt = submit(&router, &control_tasks_url, body("control_ok")).await;
     let mut late_worker = remote(&manager, &worker_bin);
@@ -1025,7 +1006,7 @@ async fn external_factor_workflow() {
     )
     .await;
     assert_eq!(invalid["error"]["code"], "invalid_factor");
-    let body = json!({"study":"signals","name":"momentum","toml":toml});
+    let body = json!({"name":"momentum","toml":toml});
     let factor = api(
         &router,
         Method::POST,
@@ -1041,6 +1022,14 @@ async fn external_factor_workflow() {
         "/api/factors",
         Some(body),
         StatusCode::CONFLICT,
+    )
+    .await;
+    api(
+        &router,
+        Method::POST,
+        &format!("/api/studies/{id}/factors"),
+        Some(json!({"factor": "momentum"})),
+        StatusCode::CREATED,
     )
     .await;
     let path = format!("/api/studies/{id}/factor-evals");
@@ -1205,21 +1194,14 @@ async fn backtest_progress_heartbeat_and_phased_timing_api() {
     let router = build_router(manager.clone(), dir.path().join("web"));
     let (strategy, _build, _source) = compile(&router).await;
     let study_id = study(&router, "telemetry", &dates).await;
-    let factor = FactorStore::open_pool_default(manager.layout().db_path())
-        .unwrap()
-        .create_factor_in_study(
-            study_id,
-            CreateFactorInput {
-                name: Some("price"),
-                expr_toml: "[steps]\noutput = 'close'",
-                description: None,
-                parents: &[],
-                source: FactorSource::Manual,
-                source_model: None,
-                is_composite: false,
-            },
-        )
-        .unwrap();
+    let factor = __test_create_in_study(
+        &FactorStore::open_pool_default(manager.layout().db_path()).unwrap(),
+        study_id,
+        Some("price"),
+        None,
+        "[steps]\noutput = 'close'",
+        &[],
+    );
     let study_path = format!("/api/studies/{study_id}");
     let tasks = format!("{study_path}/backtest-tasks");
     let binding = json!({"slot":"signal","factor_id":factor.id});
@@ -1593,34 +1575,22 @@ async fn factor_score_export_isolation_bit_exact_and_cli() {
     let study_id = study(&router, "export-study", &dates).await;
     let other_study_id = study(&router, "other-export-study", &dates).await;
     let fs = FactorStore::open_pool_default(manager.layout().db_path()).unwrap();
-    let factor = fs
-        .create_factor_in_study(
-            study_id,
-            CreateFactorInput {
-                name: Some("close_score"),
-                expr_toml: "[steps]\noutput = 'close'",
-                description: None,
-                parents: &[],
-                source: FactorSource::Manual,
-                source_model: None,
-                is_composite: false,
-            },
-        )
-        .unwrap();
-    let other_factor = fs
-        .create_factor_in_study(
-            other_study_id,
-            CreateFactorInput {
-                name: Some("other_score"),
-                expr_toml: "[steps]\noutput = 'open'",
-                description: None,
-                parents: &[],
-                source: FactorSource::Manual,
-                source_model: None,
-                is_composite: false,
-            },
-        )
-        .unwrap();
+    let factor = __test_create_in_study(
+        &fs,
+        study_id,
+        Some("close_score"),
+        None,
+        "[steps]\noutput = 'close'",
+        &[],
+    );
+    let other_factor = __test_create_in_study(
+        &fs,
+        other_study_id,
+        Some("other_score"),
+        None,
+        "[steps]\noutput = 'open'",
+        &[],
+    );
 
     // Cross-study factor rejected with 404
     let _ = api(
@@ -1962,20 +1932,7 @@ async fn declarative_factor_set_and_exact_corr_cli_end_to_end() {
     let other_study_id = study(&router, "other-corr-study", &dates).await;
     let fs = FactorStore::open_pool_default(manager.layout().db_path()).unwrap();
     let add_eval = |sid: i64, name: &str, expr: &str, margin: f64| {
-        let f = fs
-            .create_factor_in_study(
-                sid,
-                CreateFactorInput {
-                    name: Some(name),
-                    expr_toml: expr,
-                    description: None,
-                    parents: &[],
-                    source: FactorSource::Manual,
-                    source_model: None,
-                    is_composite: false,
-                },
-            )
-            .unwrap();
+        let f = __test_create_in_study(&fs, sid, Some(name), None, expr, &[]);
         let conn = rusqlite::Connection::open(manager.layout().db_path()).unwrap();
         let now = "2024-01-01T00:00:00Z";
         conn.execute(
@@ -2603,4 +2560,41 @@ async fn study_data_index_and_market_stats_firewall_cache_and_cli() {
     let _ = worker.wait().await;
     stop.send_replace(true);
     scheduler.await.unwrap().unwrap();
+}
+
+fn __test_create_in_study(
+    store: &qsuite_factor_store::FactorStore,
+    study_id: i64,
+    name: Option<&str>,
+    description: Option<&str>,
+    expr_toml: &str,
+    parents: &[String],
+) -> qsuite_factor_store::FactorRecord {
+    let study = store.resolve_study(Some(&study_id.to_string())).unwrap();
+    let market = study.market.parse::<qsuite_core::MarketDomain>().unwrap();
+    let checked = qsuite_factor::compile_expr(market, expr_toml).unwrap();
+    let parent_ids: Vec<i64> = parents
+        .iter()
+        .map(|p| store.resolve_factor_id(market, p).unwrap())
+        .collect();
+    let outcome = store
+        .create_factor(qsuite_factor_store::CreateFactorCmd {
+            market,
+            name,
+            description,
+            definition: qsuite_factor_store::FactorDefinition::Expr {
+                checked: &checked,
+                parents: &parent_ids,
+            },
+            origin: qsuite_factor_store::FactorCreateOrigin::Manual { watermark: None },
+            on_duplicate: qsuite_factor_store::DuplicatePolicy::ReuseOriented,
+        })
+        .unwrap();
+    let id = match outcome {
+        qsuite_factor_store::CreateFactorOutcome::Created { factor }
+        | qsuite_factor_store::CreateFactorOutcome::ReusedExisting { factor, .. } => factor.id,
+    };
+    store
+        .attach_factor_to_study(study_id, id, qsuite_factor_store::StudyFactorOrigin::Manual)
+        .unwrap()
 }

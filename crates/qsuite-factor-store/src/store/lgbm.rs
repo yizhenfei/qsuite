@@ -163,7 +163,7 @@ impl FactorStore {
 }
 
 fn register(
-    tx: &Connection,
+    tx: &Transaction<'_>,
     study_id: i64,
     input: CreateLgbmFactorInput<'_>,
 ) -> Result<(FactorRecord, i64)> {
@@ -226,19 +226,22 @@ fn register(
         id
     } else {
         check_name(tx, &study.market, input.name, 0)?;
-        tx.execute(
-            "INSERT INTO factors (market,name,description,expr_toml,expr_hash,kind,source,is_composite,created_at,updated_at)
-             VALUES (?1,?2,?3,'',?4,?5,'manual',1,?6,?6)",
-            params![
-                study.market,
-                input.name,
-                input.description,
-                report.combo_hash,
-                target_kind.to_string(),
-                now()
-            ],
+        let id = register::insert_factor_row_in(
+            tx,
+            register::RawFactorInsert {
+                market: &study.market,
+                name: input.name,
+                description: input.description,
+                kind: target_kind,
+                source: FactorSource::Combine,
+                source_model: None,
+                expr_toml: None,
+                expr_hash: &report.combo_hash,
+                canonical_hash: None,
+                oriented_canonical_hash: None,
+                discovery_end_date: None,
+            },
         )?;
-        let id = tx.last_insert_rowid();
         for parent_id in parents {
             tx.execute(
                 "INSERT INTO factor_parents(child_id,parent_id) VALUES (?1,?2)",

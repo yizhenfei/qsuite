@@ -147,68 +147,62 @@ impl FactorStore {
                 if let Some(name) = input.name {
                     validate_factor_name(name)?;
                 }
-                let existing: Option<(i64, String, bool)> = tx
+                let market = range
+                    .market
+                    .parse::<qsuite_core::MarketDomain>()
+                    .map_err(|e| InvalidInput(e.to_string()))?;
+                let model_blob_sha256 =
+                    BlobSha256::new(input.model_blob_sha256).map_err(InvalidInput)?;
+                let attached: Option<i64> = tx
                     .query_row(
-                        "SELECT f.id, f.kind, rf.factor_id IS NOT NULL
-                         FROM factors f
-                         LEFT JOIN mining_range_factors rf ON rf.factor_id=f.id AND rf.range_id=?1
-                         WHERE f.market=?2 AND f.expr_hash=?3",
+                        "SELECT rf.factor_id
+                           FROM factors f
+                           JOIN mining_range_factors rf ON rf.factor_id = f.id AND rf.range_id = ?1
+                          WHERE f.market = ?2 AND f.expr_hash = ?3",
                         params![range_id, range.market, report.expr_hash],
-                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                        |r| r.get(0),
                     )
                     .optional()?;
-                let id = match existing {
-                    Some((existing_id, k, attached)) if attached || k != "gru" => {
-                        return Err(FactorStoreError::DuplicateExprHash {
-                            existing_id,
-                            expr_hash: report.expr_hash.clone(),
-                        });
-                    }
-                    Some((id, _, _)) => {
-                        mining_ranges::tighten_discovery_watermark_in(
-                            tx,
-                            id,
-                            &range.end_date,
-                            false,
-                        )?;
-                        id
-                    }
-                    None => {
-                        check_name(tx, &range.market, input.name, 0)?;
-                        tx.execute(
-                            "INSERT INTO factors(market, name, description, expr_toml, expr_hash, kind, source, discovery_end_date, is_composite, created_at, updated_at)
-                             VALUES(?1, ?2, ?3, '', ?4, 'gru', 'gru', ?5, 1, ?6, ?6)",
-                            params![
-                                range.market,
-                                input.name,
-                                input.description,
-                                report.expr_hash,
-                                range.end_date,
-                                now()
-                            ],
-                        )?;
-                        let id = tx.last_insert_rowid();
-                        tx.execute(
-                            "INSERT INTO factor_gru_specs(factor_id, train_universe, train_benchmark,
-                             train_min_list_days, train_start_date, train_end_date, gru_config_json,
-                             extra_factors_json, model_blob_sha256, folds_json, oos_predicted_cells,
-                             factor_set_id) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)",
-                            params![
-                                id,
-                                c.universe,
-                                c.benchmark,
-                                c.min_list_days,
-                                c.start_date.to_string(),
-                                c.end_date.to_string(),
-                                serde_json::to_string(input.gru_config)?,
-                                serde_json::to_string(input.extra_factors)?,
-                                input.model_blob_sha256,
-                                serde_json::to_string(input.folds)?,
-                                input.oos_predicted_cells,
-                            ],
-                        )?;
-                        id
-                    }
+                if let Some(existing_id) = attached {
+                    return Err(FactorStoreError::DuplicateExprHash {
+                        existing_id,
+                        expr_hash: report.expr_hash.clone(),
+                    });
+                }
+                let start_s = c.start_date.to_string();
+                let end_s = c.end_date.to_string();
+                let outcome = register::create_factor_in(
+                    tx,
+                    CreateFactorCmd {
+                        market,
+                        name: input.name,
+                        description: input.description,
+                        definition: FactorDefinition::StandaloneGru {
+                            spec_hash: &report.expr_hash,
+                            spec: StandaloneGruSpecInput {
+                                train_universe: &c.universe,
+                                train_benchmark: &c.benchmark,
+                                train_min_list_days: c.min_list_days,
+                                train_start_date: &start_s,
+                                train_end_date: &end_s,
+                                gru_config: input.gru_config,
+                                extra_factors: input.extra_factors,
+                                folds: input.folds,
+                                oos_predicted_cells: input.oos_predicted_cells,
+                            },
+                            model_blob_sha256: &model_blob_sha256,
+                        },
+                        origin: FactorCreateOrigin::Mined {
+                            source: MinedFactorSource::Gru,
+                            source_model: None,
+                            arena_id: range_id,
+                        },
+                        on_duplicate: DuplicatePolicy::ReuseOriented,
+                    },
+                )?;
+                let id = match outcome {
+                    CreateFactorOutcome::Created { factor }
+                    | CreateFactorOutcome::ReusedExisting { factor, .. } => factor.id,
                 };
                 let eval_id =
                     eval::archive_range_eval(tx, &range, &global_record(tx, id)?, report)?;
@@ -221,7 +215,6 @@ impl FactorStore {
                     rf_status,
                     None,
                     MiningRangeFactorOrigin::Gru,
-                    false,
                 )?;
                 if let (Some(fp), Some(sha)) = (input.fingerprint, prepared_fp_sha256) {
                     Self::write_prepared_fingerprints_in(tx, &[(id, fp, sha)])?;
@@ -258,18 +251,22 @@ impl FactorStore {
                     id
                 } else {
                     check_name(tx, &study.market, input.name, 0)?;
-                    tx.execute(
-                        "INSERT INTO factors(market, name, description, expr_toml, expr_hash, kind, source,
-                         discovery_end_date, is_composite, created_at, updated_at) VALUES(?1, ?2, ?3, '', ?4, 'gru', 'manual', NULL, 1, ?5, ?5)",
-                        params![
-                            study.market,
-                            input.name,
-                            input.description,
-                            report.expr_hash,
-                            now()
-                        ],
+                    let id = register::insert_factor_row_in(
+                        tx,
+                        register::RawFactorInsert {
+                            market: &study.market,
+                            name: input.name,
+                            description: input.description,
+                            kind: FactorKind::Gru,
+                            source: FactorSource::Combine,
+                            source_model: None,
+                            expr_toml: None,
+                            expr_hash: &report.expr_hash,
+                            canonical_hash: None,
+                            oriented_canonical_hash: None,
+                            discovery_end_date: None,
+                        },
                     )?;
-                    let id = tx.last_insert_rowid();
                     let mut parents = BTreeSet::new();
                     for extra in input.extra_factors {
                         if let Some(parent) = extra.id {
@@ -603,7 +600,7 @@ impl FactorStore {
                  OR (r.study_id IS NOT NULL AND EXISTS(
                      SELECT 1 FROM study_factors
                      WHERE factor_id=f.id AND study_id=r.study_id
-                       AND (status='accepted' OR (status='evaluated' AND f.source='manual' AND r.trials_total=1))
+                       AND (status='accepted' OR (status='evaluated' AND f.source='combine' AND r.trials_total=1))
                  ))
              )";
         if accepted
@@ -739,12 +736,15 @@ impl FactorStore {
                 if f.kind != FactorKind::Expr {
                     return Err(InvalidInput("GRU channels must be expressions".into()));
                 }
-                let checked = curation::compile(&f.expr_toml).map_err(FactorStoreError::Factor)?;
+                let expr_toml = f
+                    .expr_toml
+                    .ok_or_else(|| InvalidInput(format!("GRU channel #{id} missing expr_toml")))?;
+                let checked = curation::compile(&expr_toml).map_err(FactorStoreError::Factor)?;
                 Ok(GruExtraFactorSnapshot {
                     id: Some(id),
                     name: f.name.unwrap_or_else(|| format!("#{id}")),
                     expr_hash: f.expr_hash,
-                    expr_toml: f.expr_toml,
+                    expr_toml,
                     warmup_days: checked.warmup_days,
                 })
             })

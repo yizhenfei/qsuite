@@ -313,9 +313,10 @@ fn factor_record(id: i64, status: FactorStatus) -> FactorRecord {
             "000300.SH 2018-01-01 /Volumes/TI600 沪深300 涨跌停 limit_up is_st".into(),
         ),
         kind: qsuite_factor_store::FactorKind::Expr,
-        expr_toml: FORMULA.into(),
+        expr_toml: Some(FORMULA.into()),
         expr_hash: "private-expression-hash".into(),
         canonical_hash: None,
+        oriented_canonical_hash: None,
         status,
         status_note: Some("private-status-note".into()),
         source: FactorSource::Manual,
@@ -324,7 +325,6 @@ fn factor_record(id: i64, status: FactorStatus) -> FactorRecord {
         created_at: "2018-01-01".into(),
         updated_at: "2019-02-03".into(),
         parent_ids: vec![739_102],
-        is_composite: false,
     }
 }
 
@@ -341,11 +341,11 @@ fn failed_quality_gate(coverage_ratio: f64, positive_period_ratio: f64) -> Quali
 #[test]
 fn library_coverage_counts_unique_accepted_factors_and_keeps_zeroes() {
     let first = FactorRecord {
-        expr_toml: "[steps]\nfirst = 'abs(close - close)'\noutput = 'abs(first)'".into(),
+        expr_toml: Some("[steps]\nfirst = 'abs(close - close)'\noutput = 'abs(first)'".into()),
         ..factor_record(42, FactorStatus::Accepted)
     };
     let second = FactorRecord {
-        expr_toml: "[steps]\noutput = 'abs(open - limit_up)'".into(),
+        expr_toml: Some("[steps]\noutput = 'abs(open - limit_up)'".into()),
         ..factor_record(43, FactorStatus::Accepted)
     };
     let records = [
@@ -1381,7 +1381,7 @@ fn legacy_correlation_labels_remain_readable() {
 #[test]
 fn universe_controls_etf_share_and_sparse_note() {
     let mut record = factor_record(1, FactorStatus::Accepted);
-    record.expr_toml = "[steps]\noutput = 'etf_share'".into();
+    record.expr_toml = Some("[steps]\noutput = 'etf_share'".into());
     for (universe, etf) in [("all-stock", false), ("all-etf", true), (" All-ETF ", true)] {
         let system = build_system_prompt(
             &LlmConfig::default(),

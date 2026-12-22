@@ -37,7 +37,6 @@ export const miningRangeFactorOriginLabels: Record<MiningRangeFactorOrigin, stri
   llm: 'LLM 挖掘',
   gru: 'GRU 挖掘',
   gp: 'GP 演化',
-  manual: '人工研究',
 };
 export const taskScopeLabels: Record<'mining_range' | 'study' | 'global', string> = {
   mining_range: '挖掘靶场',

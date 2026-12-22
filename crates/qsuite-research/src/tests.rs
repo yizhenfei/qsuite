@@ -37,13 +37,123 @@ impl Drop for Fixture {
     }
 }
 fn expression(store: &FactorStore, raw: &str, source: FactorSource) -> i64 {
-    store
-        .create_factor(CreateFactorInput {
-            source,
-            ..expr_input(&format!("[steps]\noutput = '{raw}'"))
-        })
-        .unwrap()
-        .id
+    let expr_toml = format!("[steps]\noutput = '{raw}'");
+    let checked = qsuite_factor::compile_expr(qsuite_core::MarketDomain::CnA, &expr_toml).unwrap();
+    let id = match source {
+        FactorSource::Manual | FactorSource::Combine => {
+            match store.create_factor(CreateFactorCmd {
+                market: qsuite_core::MarketDomain::CnA,
+                name: None,
+                description: None,
+                definition: FactorDefinition::Expr {
+                    checked: &checked,
+                    parents: &[],
+                },
+                origin: FactorCreateOrigin::Manual { watermark: None },
+                on_duplicate: DuplicatePolicy::RejectExisting,
+            }) {
+                Ok(CreateFactorOutcome::Created { factor })
+                | Ok(CreateFactorOutcome::ReusedExisting { factor, .. }) => factor.id,
+                Err(FactorStoreError::DuplicateFactor {
+                    equivalence:
+                        qsuite_factor::ExprEquivalence::OrientedAlgebraic
+                        | qsuite_factor::ExprEquivalence::RankWrapper,
+                    ..
+                }) => {
+                    // Curation tests deliberately seed pre-v31 algebraically equivalent rows.
+                    store
+                        .write_tx(|tx| {
+                            tx.execute(
+                                "INSERT INTO factors(market,kind,expr_toml,expr_hash,canonical_hash,oriented_canonical_hash,source,created_at,updated_at)
+                                 VALUES('cn_a','expr',?1,?2,?3,?4,'manual','2025-01-01','2025-01-01')",
+                                rusqlite::params![
+                                    checked.expr_toml,
+                                    checked.expr_hash,
+                                    checked.canonical_hash,
+                                    checked.oriented_canonical_hash,
+                                ],
+                            )?;
+                            let id = tx.last_insert_rowid();
+                            tx.execute(
+                                "INSERT INTO factor_expr_analysis(expr_hash,analysis_version,warmup_days)
+                                 VALUES(?1,?2,?3)
+                                 ON CONFLICT(expr_hash,analysis_version) DO UPDATE SET warmup_days=excluded.warmup_days",
+                                rusqlite::params![
+                                    checked.expr_hash,
+                                    qsuite_factor_store::EXPR_ANALYSIS_VERSION,
+                                    checked.warmup_days as i64,
+                                ],
+                            )?;
+                            Ok(id)
+                        })
+                        .unwrap()
+                }
+                Err(e) => panic!("create_factor failed unexpectedly: {e:?}"),
+            }
+        }
+        FactorSource::Llm | FactorSource::Gp | FactorSource::Gru => {
+            let mined_src = match source {
+                FactorSource::Gp => MinedFactorSource::Gp,
+                FactorSource::Gru => MinedFactorSource::Gru,
+                _ => MinedFactorSource::Llm,
+            };
+            let arena_id = store
+                .list_mining_ranges(&ListMiningRangesQuery::default())
+                .unwrap()
+                .items
+                .into_iter()
+                .next()
+                .map(|r| r.range.id)
+                .unwrap_or_else(|| {
+                    store
+                        .create_mining_range(CreateMiningRangeInput {
+                            market: "cn_a",
+                            bar_interval: "1d",
+                            fee_bps: 0.0,
+                            name: "research_test_arena",
+                            description: "",
+                            universe: "all-stock",
+                            benchmark: "000300.SH",
+                            min_list_days: 60,
+                            neutralize: "sector",
+                            exec_price: "open",
+                            start_date: "2020-01-01",
+                            end_date: "2025-12-31",
+                        })
+                        .unwrap()
+                        .id
+                });
+            match store
+                .create_factor(CreateFactorCmd {
+                    market: qsuite_core::MarketDomain::CnA,
+                    name: None,
+                    description: None,
+                    definition: FactorDefinition::Expr {
+                        checked: &checked,
+                        parents: &[],
+                    },
+                    origin: FactorCreateOrigin::Mined {
+                        source: mined_src,
+                        source_model: None,
+                        arena_id,
+                    },
+                    on_duplicate: DuplicatePolicy::ReuseOriented,
+                })
+                .unwrap()
+            {
+                CreateFactorOutcome::Created { factor }
+                | CreateFactorOutcome::ReusedExisting { factor, .. } => factor.id,
+            }
+        }
+    };
+    let study_id = store.resolve_study(None).unwrap().id;
+    let origin = if source == FactorSource::Manual {
+        StudyFactorOrigin::Manual
+    } else {
+        StudyFactorOrigin::Mined
+    };
+    store.attach_factor_to_study(study_id, id, origin).unwrap();
+    id
 }
 fn binding(phase_kind: PhaseKind, segment_seq: i32) -> StudyPhaseBinding {
     StudyPhaseBinding {
@@ -113,16 +223,33 @@ fn assert_fk(db: &Connection) {
             .unwrap()
     );
 }
-fn expr_input(expr_toml: &str) -> CreateFactorInput<'_> {
-    CreateFactorInput {
-        expr_toml,
-        name: None,
-        description: None,
-        parents: &[],
-        source: FactorSource::Llm,
-        source_model: None,
-        is_composite: false,
-    }
+fn create_manual_in_study(
+    store: &FactorStore,
+    study_id: i64,
+    name: Option<&str>,
+    expr_toml: &str,
+) -> FactorRecord {
+    let checked = qsuite_factor::compile_expr(qsuite_core::MarketDomain::CnA, expr_toml).unwrap();
+    let id = match store
+        .create_factor(CreateFactorCmd {
+            market: qsuite_core::MarketDomain::CnA,
+            name,
+            description: None,
+            definition: FactorDefinition::Expr {
+                checked: &checked,
+                parents: &[],
+            },
+            origin: FactorCreateOrigin::Manual { watermark: None },
+            on_duplicate: DuplicatePolicy::RejectExisting,
+        })
+        .unwrap()
+    {
+        CreateFactorOutcome::Created { factor }
+        | CreateFactorOutcome::ReusedExisting { factor, .. } => factor.id,
+    };
+    store
+        .attach_factor_to_study(study_id, id, StudyFactorOrigin::Manual)
+        .unwrap()
 }
 fn curation_market(f: &Fixture) -> qsuite_data_engine::DataEngine {
     use qsuite_core::*;
@@ -594,7 +721,7 @@ fn curation_run_recovery_and_sync_preserves_negative_ic() {
     let record = s
         .get_factor_in_study(Some(study.id), &id.to_string())
         .unwrap();
-    let spec = qsuite_factor::FactorSpec::parse_toml(&record.expr_toml).unwrap();
+    let spec = qsuite_factor::FactorSpec::parse_toml(record.expr_toml.as_deref().unwrap()).unwrap();
     let mut cfg = EvalConfig::new("2024-01-03".parse().unwrap());
     cfg.universe = UniverseSpec::AllStock;
     cfg.neutralize = Some(NeutralizeMode::None);
@@ -727,13 +854,12 @@ fn combine_training_diff_and_holdout_inference() {
     let blobs = f.dir.join("blobs");
     let mut ids = vec![];
     for (name, expr) in [("a", "open"), ("b", "high"), ("c", "low")] {
-        let factor = s
-            .create_factor(CreateFactorInput {
-                name: Some(name),
-                source: FactorSource::Manual,
-                ..expr_input(&format!("[steps]\noutput = '{expr} / close'"))
-            })
-            .unwrap();
+        let factor = create_manual_in_study(
+            s,
+            study.id,
+            Some(name),
+            &format!("[steps]\noutput = '{expr} / close'"),
+        );
         ids.push(factor.id);
     }
     Connection::open(s.path())
@@ -1117,7 +1243,7 @@ fn factor_set_backfills_and_resolves_greedy_waves() {
         } else {
             format!("close * {id}")
         };
-        tx.execute("INSERT INTO factors(id,kind,expr_toml,expr_hash,source,created_at,updated_at) VALUES(?1,'expr',?2,?3,'manual','d','d')",
+        tx.execute("INSERT INTO factors(id,kind,expr_toml,expr_hash,canonical_hash,oriented_canonical_hash,source,created_at,updated_at) VALUES(?1,'expr',?2,?3,?3,?3,'manual','d','d')",
             rusqlite::params![id,format!("[steps]\noutput='{expr}'"),format!("h{id}")]).unwrap();
         tx.execute("INSERT INTO study_factors(study_id,factor_id,status,origin,added_at,updated_at) VALUES(?,?,'evaluated','manual','d','d')",[study.id,id]).unwrap();
     }
@@ -1436,21 +1562,7 @@ fn pit_factor_set_is_bit_exact_immune_to_future_data_and_isolates_segment_evals(
             ("f4", "[steps]\noutput = 'ts_std(close, 5) / close'"),
         ];
         for (name, toml) in exprs {
-            let factor = f
-                .store
-                .create_factor_in_study(
-                    study.id,
-                    CreateFactorInput {
-                        expr_toml: toml,
-                        name: Some(name),
-                        description: None,
-                        parents: &[],
-                        source: FactorSource::Manual,
-                        source_model: None,
-                        is_composite: false,
-                    },
-                )
-                .unwrap();
+            let factor = create_manual_in_study(&f.store, study.id, Some(name), toml);
             db.execute(
                 "UPDATE study_factors SET status='evaluated' WHERE study_id=?1 AND factor_id=?2",
                 [study.id, factor.id],
@@ -1501,7 +1613,6 @@ fn pit_factor_set_is_bit_exact_immune_to_future_data_and_isolates_segment_evals(
                             spec: spec.clone(),
                             factor_ids: None,
                             tags: vec![],
-                            include_composites: false,
                         },
                     )
                     .unwrap();
@@ -1552,7 +1663,6 @@ fn pit_factor_set_is_bit_exact_immune_to_future_data_and_isolates_segment_evals(
                     spec,
                     factor_ids: None,
                     tags: vec![],
-                    include_composites: false,
                 },
             )
             .unwrap();
@@ -1817,18 +1927,18 @@ fn lgbm_eval_request_and_archived_eval_include_context_factors() {
         kind: FactorKind::Lgbm,
         name: Some("combo_ctx".into()),
         description: None,
-        expr_toml: String::new(),
+        expr_toml: None,
         expr_hash: report.combo_hash.clone(),
         canonical_hash: None,
+        oriented_canonical_hash: None,
         status: FactorStatus::Evaluated,
         status_note: None,
-        source: FactorSource::Manual,
+        source: FactorSource::Combine,
         source_model: None,
         discovery_end_date: None,
         created_at: String::new(),
         updated_at: String::new(),
         parent_ids: vec![],
-        is_composite: false,
     };
     let archived = crate::combine::evaluate_archived_lgbm_factor(
         &spec,
@@ -1943,21 +2053,7 @@ fn rolling_factor_set_combine_and_holdout_continuation_e2e() {
         ("r3", "[steps]\noutput = 'ts_std(close, 5) / close'"),
         ("r4", "[steps]\noutput = '(high - low) / close'"),
     ] {
-        let factor = f
-            .store
-            .create_factor_in_study(
-                study.id,
-                CreateFactorInput {
-                    expr_toml: toml,
-                    name: Some(name),
-                    description: None,
-                    parents: &[],
-                    source: FactorSource::Manual,
-                    source_model: None,
-                    is_composite: false,
-                },
-            )
-            .unwrap();
+        let factor = create_manual_in_study(&f.store, study.id, Some(name), toml);
         db.execute(
             "UPDATE study_factors SET status='evaluated' WHERE study_id=?1 AND factor_id=?2",
             [study.id, factor.id],
@@ -1965,21 +2061,12 @@ fn rolling_factor_set_combine_and_holdout_continuation_e2e() {
         .unwrap();
         fids.push(factor.id);
     }
-    let f_new = f
-        .store
-        .create_factor_in_study(
-            study.id,
-            CreateFactorInput {
-                expr_toml: "[steps]\noutput = 'low / open - 1'",
-                name: Some("r5_new"),
-                description: None,
-                parents: &[],
-                source: FactorSource::Manual,
-                source_model: None,
-                is_composite: false,
-            },
-        )
-        .unwrap();
+    let f_new = create_manual_in_study(
+        &f.store,
+        study.id,
+        Some("r5_new"),
+        "[steps]\noutput = 'low / open - 1'",
+    );
     db.execute(
         "UPDATE study_factors SET status='evaluated' WHERE study_id=?1 AND factor_id=?2",
         [study.id, f_new.id],
@@ -2015,7 +2102,6 @@ fn rolling_factor_set_combine_and_holdout_continuation_e2e() {
                 spec,
                 factor_ids: None,
                 tags: vec![],
-                include_composites: false,
             },
         )
         .unwrap();

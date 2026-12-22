@@ -9,7 +9,6 @@ use qsuite_factor_types::gp::{
 use qsuite_gp::{EvalScoreInput, GpEngine, Individual, SeedInput, check_evo_val_gate};
 use qsuite_storage::blobs::put_blob;
 use qsuite_worker_proto::{DedupCandidateSpec, ExactDedupBatch};
-use rusqlite::OptionalExtension;
 use std::collections::{BTreeMap, BTreeSet};
 
 pub use qsuite_gp::GpCheckpointState;
@@ -647,7 +646,6 @@ pub fn execute_gp_run(
         checked: qsuite_factor::CheckedFactor,
         expr_toml: String,
         eval_res: qsuite_worker_proto::CandidateEvaluation,
-        existing_factor_id: Option<i64>,
     }
 
     let mut gate1_passed: Vec<Gate1Survivor<'_>> = Vec::new();
@@ -746,15 +744,13 @@ pub fn execute_gp_run(
             continue;
         }
 
-        let existing_factor_id: Option<i64> = store.write_tx(|tx| {
-            tx.query_row(
-                "SELECT id FROM factors WHERE market = 'cn_a' AND expr_hash = ?1",
-                [&checked.expr_hash],
-                |r| r.get(0),
-            )
-            .optional()
-            .map_err(FactorStoreError::from)
-        })?;
+        let market = range
+            .market
+            .parse::<MarketDomain>()
+            .map_err(|e| invalid(e.to_string()))?;
+        let existing_factor_id: Option<i64> = store
+            .check_expr_presence(market, &checked)
+            .map(|o| o.map(|m| m.factor_id))?;
         if let Some(fid) = existing_factor_id
             && existing_in_range.contains(&fid)
         {
@@ -792,7 +788,6 @@ pub fn execute_gp_run(
             checked,
             expr_toml: res.expr_toml,
             eval_res,
-            existing_factor_id,
         });
     }
 
@@ -992,7 +987,6 @@ pub fn execute_gp_run(
             checked,
             expr_toml,
             eval_res,
-            existing_factor_id,
         } = item;
 
         if accepted_count >= config.evolution.max_accepted {
@@ -1097,7 +1091,6 @@ pub fn execute_gp_run(
             val_icir
         );
         let range_id = range.id;
-        let end_date = range.end_date.clone();
         let ancestors = entry.individual.ancestors.clone();
         let report = eval_res.report;
         let max_range_corr = worst_hist
@@ -1108,61 +1101,67 @@ pub fn execute_gp_run(
                     .and_then(|v| v.iter().map(|(_, c)| c.abs()).reduce(f64::max))
             })
             .unwrap_or(entry.max_range_corr);
+        let market = range
+            .market
+            .parse::<MarketDomain>()
+            .map_err(|e| invalid(e.to_string()))?;
+        let compiled =
+            qsuite_factor::compile_expr(market, &expr_toml).map_err(FactorStoreError::Factor)?;
         let outcome = store.write_tx(|tx| {
-            let factor_id = if let Some(fid) = existing_factor_id {
-                fid
-            } else {
-                let stamp = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-                let fid = tx.query_row(
-                    "INSERT INTO factors(
-                        market, name, description, expr_toml, expr_hash, source,
-                        created_at, updated_at, kind, source_model, canonical_hash, discovery_end_date
-                    ) VALUES('cn_a', NULL, ?1, ?2, ?3, 'gp', ?4, ?4, 'expr', 'stgp', ?5, ?6)
-                    RETURNING id",
-                    rusqlite::params![desc, expr_toml, checked.expr_hash, stamp, checked.canonical_hash, end_date],
-                    |r| r.get::<_, i64>(0),
-                )?;
-                for &pid in &ancestors {
-                    let _ = tx.execute(
-                        "INSERT OR IGNORE INTO factor_parents(child_id, parent_id) VALUES(?1, ?2)",
-                        rusqlite::params![fid, pid],
-                    );
-                }
-                fid
+            let created = FactorStore::create_factor_in(
+                tx,
+                CreateFactorCmd {
+                    market,
+                    name: None,
+                    description: Some(&desc),
+                    definition: FactorDefinition::Expr {
+                        checked: &compiled,
+                        parents: &ancestors,
+                    },
+                    origin: FactorCreateOrigin::Mined {
+                        source: MinedFactorSource::Gp,
+                        source_model: Some("stgp"),
+                        arena_id: range_id,
+                    },
+                    on_duplicate: DuplicatePolicy::ReuseOriented,
+                },
+            )?;
+            let factor_id = match created {
+                CreateFactorOutcome::Created { factor }
+                | CreateFactorOutcome::ReusedExisting { factor, .. } => factor.id,
             };
-            let (_, _eval_id) = FactorStore::save_factor_eval_in_range_in(
+            let (_, eval_id) = FactorStore::save_factor_eval_in_range_in(
                 tx,
                 range_id,
                 &factor_id.to_string(),
                 &report,
-                true,
+            )?;
+            FactorStore::upsert_mining_range_factor_in(
+                tx,
+                range_id,
+                factor_id,
+                eval_id,
                 MiningRangeFactorStatus::Accepted,
+                None,
                 MiningRangeFactorOrigin::Gp,
-                false,
             )?;
             if let Some((ref sha, ref fp)) = fp_sha {
-                let stamp = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-                let _ = tx.execute(
-                    "INSERT OR REPLACE INTO factor_fingerprints(
-                        factor_id, fp_config_hash, data_latest_date, start_date, end_date,
-                        universe, neutralize, sample_days, security_count, coverage_ratio,
-                        blob_sha256, updated_at
-                    ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
-                    rusqlite::params![
+                FactorStore::write_raw_fingerprints_in(
+                    tx,
+                    &[qsuite_factor_store::PreparedRawFingerprint {
                         factor_id,
-                        fp.fp_config_hash,
-                        fp.data_latest_date,
-                        fp.start_date,
-                        fp.end_date,
-                        fp.universe,
-                        fp.neutralize.to_string(),
-                        fp.sample_days as i64,
-                        fp.security_count as i64,
-                        fp.coverage_ratio,
-                        sha,
-                        stamp,
-                    ],
-                );
+                        fp_config_hash: &fp.fp_config_hash,
+                        data_latest_date: &fp.data_latest_date,
+                        start_date: &fp.start_date,
+                        end_date: &fp.end_date,
+                        universe: &fp.universe,
+                        neutralize: &fp.neutralize.to_string(),
+                        sample_days: fp.sample_days,
+                        security_count: fp.security_count,
+                        coverage_ratio: fp.coverage_ratio,
+                        blob_sha256: sha,
+                    }],
+                )?;
             }
             FactorStore::record_gp_elite_in(
                 tx,

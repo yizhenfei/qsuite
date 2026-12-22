@@ -15,7 +15,7 @@ export type EventStatus = 'pending' | 'verified' | 'approved' | 'rejected' | 'su
 
 export type FactorKind = 'expr' | 'lgbm' | 'linear' | 'gru';
 export type FactorStatus = 'draft' | 'evaluated' | 'accepted' | 'rejected';
-export type FactorSource = 'manual' | 'llm' | 'gru' | 'gp';
+export type FactorSource = 'manual' | 'llm' | 'gru' | 'gp' | 'combine';
 export type FactorSort =
   | 'id'
   | 'ir'
@@ -54,15 +54,15 @@ export interface FactorRecord {
   kind: FactorKind;
   name: string | null;
   description: string | null;
-  expr_toml: string;
+  expr_toml: string | null;
   expr_hash: string;
   canonical_hash?: string | null;
+  oriented_canonical_hash?: string | null;
   status: FactorStatus;
   status_note: string | null;
   source: FactorSource;
   source_model: string | null;
   discovery_end_date?: string | null;
-  is_composite?: boolean;
   created_at: string;
   updated_at: string;
   parent_ids: number[];
@@ -417,7 +417,6 @@ export interface FactorSetFilterSpec {
   min_net_top5_excess_10d?: number | null;
   max_abs_rank_corr?: number | null;
   sort_by?: FactorSetPriority;
-  include_composites?: boolean;
   include_ids?: number[];
   exclude_ids?: number[];
   exclude_set_ids?: number[];
@@ -2237,7 +2236,7 @@ export type StartGruRunRequest = {
 
 export type MiningRangeStatus = 'active' | 'archived';
 export type MiningRangeFactorStatus = 'accepted' | 'rejected';
-export type MiningRangeFactorOrigin = 'llm' | 'gru' | 'gp' | 'manual';
+export type MiningRangeFactorOrigin = 'llm' | 'gru' | 'gp';
 
 export interface MiningRangeRecord {
   id: number;
@@ -2328,7 +2327,7 @@ export interface MiningRangeFactorItem {
   kind: FactorKind;
   name: string | null;
   description: string | null;
-  expr_toml: string;
+  expr_toml: string | null;
   source: FactorSource;
   source_model: string | null;
   discovery_end_date: string | null;
@@ -2388,12 +2387,10 @@ export interface FactorRangeMembership {
 
 export interface CreateGlobalFactorInput {
   market: MarketDomain;
-  mining_range?: string;
-  stamp_watermark?: boolean;
+  watermark?: string;
   toml: string;
   name?: string;
   description?: string;
-  source?: FactorSource;
 }
 
 export interface FactorCheckResult {
@@ -2616,8 +2613,6 @@ export interface SubmitFactorEvalInput {
   factor: string;
   start_date?: string;
   end_date?: string;
-  register_in_range?: boolean;
-  stamp_watermark?: boolean;
 }
 
 export interface FactorEvalJobRecord {

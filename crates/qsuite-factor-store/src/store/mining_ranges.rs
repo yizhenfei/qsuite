@@ -291,31 +291,6 @@ fn range_counts(db: &Connection, id: i64) -> Result<(usize, usize, usize, usize,
     ))
 }
 
-pub(crate) fn tighten_discovery_watermark_in(
-    tx: &Transaction<'_>,
-    factor_id: i64,
-    range_end_date: &str,
-    stamp_manual: bool,
-) -> Result<()> {
-    let sql = if stamp_manual {
-        "UPDATE factors
-         SET discovery_end_date = CASE
-             WHEN discovery_end_date IS NULL OR ?2 < discovery_end_date THEN ?2
-             ELSE discovery_end_date
-         END
-         WHERE id = ?1"
-    } else {
-        "UPDATE factors
-         SET discovery_end_date = CASE
-             WHEN discovery_end_date IS NULL OR ?2 < discovery_end_date THEN ?2
-             ELSE discovery_end_date
-         END
-         WHERE id = ?1 AND source != 'manual'"
-    };
-    tx.execute(sql, params![factor_id, range_end_date])?;
-    Ok(())
-}
-
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn upsert_mining_range_factor_in(
     tx: &Transaction<'_>,
@@ -325,9 +300,8 @@ pub(crate) fn upsert_mining_range_factor_in(
     status: MiningRangeFactorStatus,
     status_note: Option<&str>,
     origin: MiningRangeFactorOrigin,
-    stamp_manual_watermark: bool,
 ) -> Result<()> {
-    let range = load_mining_range(tx, range_id)?;
+    let _range = load_mining_range(tx, range_id)?;
     let stamp = now();
     tx.execute(
         "INSERT INTO mining_range_factors(
@@ -348,9 +322,6 @@ pub(crate) fn upsert_mining_range_factor_in(
             stamp,
         ],
     )?;
-    if status == MiningRangeFactorStatus::Accepted {
-        tighten_discovery_watermark_in(tx, factor_id, &range.end_date, stamp_manual_watermark)?;
-    }
     Ok(())
 }
 
@@ -518,6 +489,27 @@ pub(crate) fn cancel_active_range_tasks_in(
 }
 
 impl FactorStore {
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_mining_range_factor_in(
+        tx: &Transaction<'_>,
+        range_id: i64,
+        factor_id: i64,
+        eval_id: i64,
+        status: MiningRangeFactorStatus,
+        status_note: Option<&str>,
+        origin: MiningRangeFactorOrigin,
+    ) -> Result<()> {
+        upsert_mining_range_factor_in(
+            tx,
+            range_id,
+            factor_id,
+            eval_id,
+            status,
+            status_note,
+            origin,
+        )
+    }
+
     pub fn resolve_mining_range_in(tx: &Connection, target: &str) -> Result<MiningRangeRecord> {
         let id = resolve_mining_range_id(tx, target)?;
         load_mining_range(tx, id)
@@ -1001,9 +993,6 @@ impl FactorStore {
                 params![factor_id, name, stamp],
             )?;
         }
-        if status == MiningRangeFactorStatus::Accepted {
-            tighten_discovery_watermark_in(tx, factor_id, &range.end_date, false)?;
-        }
         range_record(tx, range_id, factor_id)
     }
 
@@ -1028,9 +1017,6 @@ impl FactorStore {
                 return Err(NotFound(format!(
                     "factor #{factor_id} is not registered in mining range #{range_id}"
                 )));
-            }
-            if status == MiningRangeFactorStatus::Accepted {
-                tighten_discovery_watermark_in(tx, factor_id, &range.end_date, false)?;
             }
             Ok(())
         })

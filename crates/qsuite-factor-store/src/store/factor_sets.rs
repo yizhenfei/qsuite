@@ -17,7 +17,6 @@ struct PoolEntry {
     item: FactorSetItemSummary,
     eval_id: Option<i64>,
     accepted: bool,
-    is_composite: bool,
 }
 
 type Pool = BTreeMap<i64, PoolEntry>;
@@ -440,7 +439,7 @@ fn pool(
             JOIN study_factor_sets fs ON fs.id=i.set_id WHERE fs.study_id=?1 AND (?2 IS NULL OR i.set_id=?2))"
     };
     let mut stmt = db.prepare(&format!(
-        "SELECT f.id,f.name,f.description,sf.status='accepted',c.rank_autocorr_1d,f.is_composite
+        "SELECT f.id,f.name,f.description,sf.status='accepted',c.rank_autocorr_1d
         FROM study_factors sf JOIN factors f ON f.id=sf.factor_id
         LEFT JOIN factor_curations c ON c.factor_id=f.id WHERE sf.study_id=?1 AND {filter}"
     ))?;
@@ -486,7 +485,6 @@ fn pool(
                 },
                 eval_id: ev.map(|e| e.eval_id),
                 accepted: r.get(3)?,
-                is_composite: r.get::<_, i64>(5)? != 0,
             },
         );
     }
@@ -907,14 +905,11 @@ fn scalar_items(
     stop: Option<&AtomicBool>,
 ) -> Result<(usize, Vec<FactorSetItemSummary>)> {
     let ann = qsuite_factor_types::eval::annualization_periods(&study.market, &study.bar_interval);
-    let allowed = |e: &PoolEntry| s.include_composites || !e.is_composite;
     let members = |id: Option<i64>| -> Result<BTreeSet<i64>> {
         let Some(id) = id else {
             return Ok(all
                 .iter()
-                .filter_map(|(&fid, e)| {
-                    (allowed(e) && (!s.accepted_only || e.accepted)).then_some(fid)
-                })
+                .filter_map(|(&fid, e)| (!s.accepted_only || e.accepted).then_some(fid))
                 .collect());
         };
         Ok(db
@@ -925,7 +920,7 @@ fn scalar_items(
     check_stop(stop)?;
     let mut items: Vec<_> = if s.parent_set_id.is_none() && s.secondary_set_id.is_none() {
         all.values()
-            .filter(|e| allowed(e) && (!s.accepted_only || e.accepted))
+            .filter(|e| !s.accepted_only || e.accepted)
             .map(|e| e.item.clone())
             .collect()
     } else {
@@ -940,7 +935,7 @@ fn scalar_items(
             }
         }
         ids.iter()
-            .filter_map(|id| all.get(id).filter(|e| allowed(e)).map(|e| e.item.clone()))
+            .filter_map(|id| all.get(id).map(|e| e.item.clone()))
             .collect()
     };
     let source_count = items.len();
@@ -970,7 +965,6 @@ fn evaluate_set(
         for id in &s.include_ids {
             if seen.insert(*id)
                 && let Some(e) = all.get(id)
-                && (s.include_composites || !e.is_composite)
             {
                 items.push(e.item.clone());
             }
@@ -1376,10 +1370,7 @@ impl FactorStore {
             }
             let sid = study.id;
             let name = check_name(db, sid, &input.name, 0)?;
-            let mut effective_spec = input.spec.clone();
-            let include_composites = input.include_composites || effective_spec.include_composites;
-            effective_spec.include_composites = include_composites;
-            let spec = &effective_spec;
+            let spec = &input.spec;
             validate(db, &study, spec)?;
             let pit_window = resolve_pit_window(&study, spec)?;
             let is_pit = pit_window.is_some();
@@ -1431,39 +1422,21 @@ impl FactorStore {
             } else {
                 let all = pool(db, &study, true, None, None)?;
                 if let Some(ids) = &input.factor_ids {
-                    let mut composite_ids = Vec::new();
                     for id in ids {
-                        let Some(entry) = all.get(id) else {
+                        if !all.contains_key(id) {
                             return Err(InvalidInput(format!(
                                 "factor #{id} is not an evaluated or accepted expression in this study"
                             )));
-                        };
-                        if !include_composites && entry.is_composite {
-                            composite_ids.push(*id);
                         }
-                    }
-                    if !composite_ids.is_empty() {
-                        return Err(InvalidInput(format!(
-                            "composite factors are excluded by default (pass --include-composites / include_composites=true to allow): {composite_ids:?}"
-                        )));
                     }
                     (ids.iter().copied().collect(), Vec::new(), 0)
                 } else if spec.exact_orthogonal {
-                    let mut composite_ids = Vec::new();
                     for &id in &spec.include_ids {
-                        let Some(entry) = all.get(&id) else {
+                        if !all.contains_key(&id) {
                             return Err(InvalidInput(format!(
                                 "include_ids factor #{id} is not an evaluated or accepted expression in this study"
                             )));
-                        };
-                        if !include_composites && entry.is_composite {
-                            composite_ids.push(id);
                         }
-                    }
-                    if !composite_ids.is_empty() {
-                        return Err(InvalidInput(format!(
-                            "include_ids contains composite factors (pass --include-composites / include_composites=true to allow): {composite_ids:?}"
-                        )));
                     }
                     let (_, mut items) = scalar_items(db, &study, spec, &all, None)?;
                     if !excluded.is_empty() {
@@ -1486,20 +1459,6 @@ impl FactorStore {
                     let ids: BTreeSet<i64> = frozen_candidates.iter().copied().collect();
                     (ids, frozen_candidates, count)
                 } else {
-                    let mut composite_ids = Vec::new();
-                    for &id in &spec.include_ids {
-                        if let Some(entry) = all.get(&id)
-                            && !include_composites
-                            && entry.is_composite
-                        {
-                            composite_ids.push(id);
-                        }
-                    }
-                    if !composite_ids.is_empty() {
-                        return Err(InvalidInput(format!(
-                            "include_ids contains composite factors (pass --include-composites / include_composites=true to allow): {composite_ids:?}"
-                        )));
-                    }
                     let (_, mut items) = scalar_items(db, &study, spec, &all, None)?;
                     sort_for_study(&mut items, &study, spec);
                     let frozen_candidates: Vec<i64> = items.iter().map(|i| i.factor_id).collect();
@@ -2109,7 +2068,6 @@ impl FactorStore {
         let excluded = expand_excluded_ids(&db, spec)?;
         let auto_import = spec.rolling.as_ref().is_some_and(|r| r.auto_import_global);
         let scope_val = scope(&study);
-        let include_comp = i32::from(spec.include_composites);
         let mut candidates = Vec::new();
         if let Some(parent_id) = spec.parent_set_id {
             let mut stmt = db.prepare(
@@ -2120,20 +2078,13 @@ impl FactorStore {
                  WHERE i.set_id = ?1
                    AND f.market = ?2
                    AND f.kind = 'expr'
-                   AND (?3 = 1 OR f.is_composite = 0)
-                   AND (c.factor_id IS NULL OR c.asset_scope IN ('universal', ?4))
+                   AND (c.factor_id IS NULL OR c.asset_scope IN ('universal', ?3))
                    AND COALESCE(c.manual_override, '') != 'force_skip'
                    AND (c.factor_id IS NULL OR c.manual_override = 'force_keep' OR c.verdict = 'keep'
-                        OR (c.verdict = 'empirical_deadwood' AND c.evidence_end_date > ?5))
+                        OR (c.verdict = 'empirical_deadwood' AND c.evidence_end_date > ?4))
                  ORDER BY f.id ASC",
             )?;
-            let mut rows = stmt.query(params![
-                parent_id,
-                study.market,
-                include_comp,
-                scope_val,
-                win_end_str
-            ])?;
+            let mut rows = stmt.query(params![parent_id, study.market, scope_val, win_end_str])?;
             while let Some(r) = rows.next()? {
                 let id: i64 = r.get(0)?;
                 if excluded.contains(&id) {
@@ -2162,15 +2113,13 @@ impl FactorStore {
                  LEFT JOIN factor_curations c ON c.factor_id = f.id
                  WHERE f.market = ?1
                    AND f.kind = 'expr'
-                   AND (?2 = 1 OR f.is_composite = 0)
-                   AND (c.factor_id IS NULL OR c.asset_scope IN ('universal', ?3))
+                   AND (c.factor_id IS NULL OR c.asset_scope IN ('universal', ?2))
                    AND COALESCE(c.manual_override, '') != 'force_skip'
                    AND (c.factor_id IS NULL OR c.manual_override = 'force_keep' OR c.verdict = 'keep'
-                        OR (c.verdict = 'empirical_deadwood' AND c.evidence_end_date > ?4))
+                        OR (c.verdict = 'empirical_deadwood' AND c.evidence_end_date > ?3))
                  ORDER BY f.id ASC",
             )?;
-            let mut rows =
-                stmt.query(params![study.market, include_comp, scope_val, win_end_str])?;
+            let mut rows = stmt.query(params![study.market, scope_val, win_end_str])?;
             while let Some(r) = rows.next()? {
                 let id: i64 = r.get(0)?;
                 if excluded.contains(&id) {
@@ -2199,11 +2148,10 @@ impl FactorStore {
                  JOIN factors f ON f.id = sf.factor_id
                  LEFT JOIN factor_curations c ON c.factor_id = f.id
                  WHERE sf.study_id = ?1
-                   AND (?4 = 1 OR f.is_composite = 0)
                    AND {ELIGIBLE}
                  ORDER BY f.id ASC"
             ))?;
-            let mut rows = stmt.query(params![study.id, win_end_str, scope_val, include_comp])?;
+            let mut rows = stmt.query(params![study.id, win_end_str, scope_val])?;
             while let Some(r) = rows.next()? {
                 let id: i64 = r.get(0)?;
                 if excluded.contains(&id) {

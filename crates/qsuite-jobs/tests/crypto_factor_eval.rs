@@ -7,8 +7,8 @@ use qsuite_core::{
 };
 use qsuite_eval::{ExecPriceMode, TimeSeriesEvalConfig, TimeSeriesPositionMode};
 use qsuite_factor_store::{
-    BackfillTarget, CreateFactorInput, CreateMiningRangeInput, CreateStudyInput, FactorSource,
-    PhaseKind, StudyPhaseBinding, StudySegmentInput,
+    BackfillTarget, CreateMiningRangeInput, CreateStudyInput, PhaseKind, StudyPhaseBinding,
+    StudySegmentInput,
 };
 use qsuite_jobs::{
     FactorEvalOverrides, JobManager, JobsConfig, JobsError, SubmitFactorEval, TaskActor,
@@ -219,20 +219,29 @@ fn create_factor_in_study(
     name: &str,
     toml: &str,
 ) -> qsuite_factor_store::FactorRecord {
-    manager
-        .factor_store()
-        .create_factor_in_study(
-            study_id,
-            CreateFactorInput {
-                name: Some(name),
-                description: None,
-                expr_toml: toml,
+    let store = manager.factor_store();
+    let study = store.resolve_study(Some(&study_id.to_string())).unwrap();
+    let market = study.market.parse::<qsuite_core::MarketDomain>().unwrap();
+    let checked = qsuite_factor::compile_expr(market, toml).unwrap();
+    let outcome = store
+        .create_factor(qsuite_factor_store::CreateFactorCmd {
+            market,
+            name: Some(name),
+            description: None,
+            definition: qsuite_factor_store::FactorDefinition::Expr {
+                checked: &checked,
                 parents: &[],
-                source: FactorSource::Manual,
-                source_model: None,
-                is_composite: false,
             },
-        )
+            origin: qsuite_factor_store::FactorCreateOrigin::Manual { watermark: None },
+            on_duplicate: qsuite_factor_store::DuplicatePolicy::ReuseOriented,
+        })
+        .unwrap();
+    let id = match outcome {
+        qsuite_factor_store::CreateFactorOutcome::Created { factor }
+        | qsuite_factor_store::CreateFactorOutcome::ReusedExisting { factor, .. } => factor.id,
+    };
+    store
+        .attach_factor_to_study(study_id, id, qsuite_factor_store::StudyFactorOrigin::Manual)
         .unwrap()
 }
 
@@ -253,8 +262,6 @@ fn crypto_study_submit_overrides_execute_and_hash_diff() {
                 params: BTreeMap::new(),
                 include_series: true,
                 overrides: FactorEvalOverrides::default(),
-                register_in_range: false,
-                stamp_watermark: false,
             },
         )
         .unwrap();
@@ -303,8 +310,6 @@ fn crypto_study_submit_overrides_execute_and_hash_diff() {
                     z_max: Some(3.0),
                     ..FactorEvalOverrides::default()
                 },
-                register_in_range: false,
-                stamp_watermark: false,
             },
         )
         .unwrap();
@@ -380,8 +385,6 @@ fn crypto_study_submit_overrides_execute_and_hash_diff() {
                     params: BTreeMap::new(),
                     include_series: false,
                     overrides: bad,
-                    register_in_range: false,
-                    stamp_watermark: false,
                 },
             )
             .unwrap_err();
@@ -415,8 +418,6 @@ fn crypto_study_submit_overrides_execute_and_hash_diff() {
                 params: BTreeMap::new(),
                 include_series: false,
                 overrides: FactorEvalOverrides::default(),
-                register_in_range: false,
-                stamp_watermark: false,
             },
         )
         .unwrap_err();
@@ -447,8 +448,6 @@ fn crypto_study_rejects_backfill_and_locks_holdout_audit() {
                 params: BTreeMap::new(),
                 include_series: false,
                 overrides: FactorEvalOverrides::default(),
-                register_in_range: false,
-                stamp_watermark: false,
             },
         )
         .unwrap_err();
@@ -527,8 +526,6 @@ fn crypto_study_rejects_backfill_and_locks_holdout_audit() {
                     params,
                     include_series: false,
                     overrides,
-                    register_in_range: false,
-                    stamp_watermark: false,
                 },
             )
             .unwrap_err();
@@ -549,8 +546,6 @@ fn crypto_study_rejects_backfill_and_locks_holdout_audit() {
             params: BTreeMap::new(),
             include_series: false,
             overrides: FactorEvalOverrides::default(),
-            register_in_range: false,
-            stamp_watermark: false,
         },
     );
     assert!(ok.is_ok(), "unexpected error: {ok:?}");
@@ -576,22 +571,25 @@ fn crypto_mining_range_locks_all_cta_overrides_and_uses_inclusive_end() {
             end_date: "2024-12-31",
         })
         .unwrap();
-    let factor = store
-        .create_global_factor(
-            "crypto",
-            CreateFactorInput {
-                name: Some("g_mom"),
-                description: None,
-                expr_toml: CRYPTO_EXPR_TOML,
+    let checked =
+        qsuite_factor::compile_expr(qsuite_core::MarketDomain::Crypto, CRYPTO_EXPR_TOML).unwrap();
+    let factor = match store
+        .create_factor(qsuite_factor_store::CreateFactorCmd {
+            market: qsuite_core::MarketDomain::Crypto,
+            name: Some("g_mom"),
+            description: None,
+            definition: qsuite_factor_store::FactorDefinition::Expr {
+                checked: &checked,
                 parents: &[],
-                source: FactorSource::Manual,
-                source_model: None,
-                is_composite: false,
             },
-            None,
-            false,
-        )
-        .unwrap();
+            origin: qsuite_factor_store::FactorCreateOrigin::Manual { watermark: None },
+            on_duplicate: qsuite_factor_store::DuplicatePolicy::ReuseOriented,
+        })
+        .unwrap()
+    {
+        qsuite_factor_store::CreateFactorOutcome::Created { factor }
+        | qsuite_factor_store::CreateFactorOutcome::ReusedExisting { factor, .. } => factor,
+    };
 
     let job = manager
         .submit_range_factor_eval(
@@ -603,8 +601,6 @@ fn crypto_mining_range_locks_all_cta_overrides_and_uses_inclusive_end() {
                 params: BTreeMap::new(),
                 include_series: false,
                 overrides: FactorEvalOverrides::default(),
-                register_in_range: false,
-                stamp_watermark: false,
             },
         )
         .unwrap();
@@ -638,8 +634,6 @@ fn crypto_mining_range_locks_all_cta_overrides_and_uses_inclusive_end() {
                         z_max: Some(2.0),
                         ..FactorEvalOverrides::default()
                     },
-                    register_in_range: false,
-                    stamp_watermark: false,
                 },
             )
             .is_ok()
@@ -692,8 +686,6 @@ fn crypto_mining_range_locks_all_cta_overrides_and_uses_inclusive_end() {
                     params: BTreeMap::new(),
                     include_series: false,
                     overrides,
-                    register_in_range: false,
-                    stamp_watermark: false,
                 },
             )
             .unwrap_err();
@@ -768,8 +760,6 @@ fn cross_market_override_mutual_exclusion() {
                     params: BTreeMap::new(),
                     include_series: false,
                     overrides: overrides_s,
-                    register_in_range: false,
-                    stamp_watermark: false,
                 },
             )
             .unwrap_err();
@@ -789,8 +779,6 @@ fn cross_market_override_mutual_exclusion() {
                     params: BTreeMap::new(),
                     include_series: false,
                     overrides: overrides_r,
-                    register_in_range: false,
-                    stamp_watermark: false,
                 },
             )
             .unwrap_err();
@@ -824,8 +812,6 @@ fn cross_market_override_mutual_exclusion() {
                     params: BTreeMap::new(),
                     include_series: false,
                     overrides: overrides_s,
-                    register_in_range: false,
-                    stamp_watermark: false,
                 },
             )
             .unwrap_err();
@@ -845,8 +831,6 @@ fn cross_market_override_mutual_exclusion() {
                     params: BTreeMap::new(),
                     include_series: false,
                     overrides: overrides_r,
-                    register_in_range: false,
-                    stamp_watermark: false,
                 },
             )
             .unwrap_err();

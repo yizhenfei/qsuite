@@ -1134,7 +1134,7 @@ impl Run<'_> {
                             None,
                             Some(study_id),
                             Some(segment_seq),
-                            FactorSource::Manual,
+                            FactorSource::Combine,
                             self.cfg.factor_set_id,
                         ),
                     };
@@ -1251,7 +1251,12 @@ impl Run<'_> {
         };
         match factor.kind {
             FactorKind::Expr => Ok(WireBacktestFactorSource::Expr {
-                expr_toml: factor.expr_toml,
+                expr_toml: factor.expr_toml.ok_or_else(|| {
+                    invalid(format!(
+                        "expression factor #{} missing expr_toml",
+                        factor.id
+                    ))
+                })?,
             }),
             FactorKind::Lgbm | FactorKind::Linear => {
                 let spec = detail()?

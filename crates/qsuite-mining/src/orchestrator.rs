@@ -490,11 +490,10 @@ fn legacy_feedback(
         },
         MiningOutcome::TooCorrelated => SanitizedOutcome::from_correlated_conflict(
             match detail["conflict_id"].as_i64() {
-                Some(id) => {
-                    store
-                        .get_factor_in_range(mining_range_id, &id.to_string())?
-                        .expr_toml
-                }
+                Some(id) => store
+                    .get_factor_in_range(mining_range_id, &id.to_string())?
+                    .expr_toml
+                    .unwrap_or_default(),
                 None => String::new(),
             },
             detail["corr"].as_f64().unwrap_or_default(),
@@ -1733,85 +1732,101 @@ impl<'a> MineOrchestrator<'a> {
                         }
                     }
                     let factor_id = if persist {
-                        match FactorStore::create_global_factor_in(
+                        let market = session
+                            .market
+                            .parse::<qsuite_core::MarketDomain>()
+                            .map_err(|e| FactorStoreError::InvalidInput(e.to_string()))?;
+                        let compiled = qsuite_factor::compile_expr(market, &expr_toml)
+                            .map_err(FactorStoreError::Factor)?;
+                        if let Some(found) =
+                            FactorStore::check_expr_presence_in(tx, market, &compiled)?
+                            && FactorStore::get_factor_in_range_in(
+                                tx,
+                                session.mining_range_id,
+                                &found.factor_id.to_string(),
+                            )
+                            .is_ok_and(|r| r.status != FactorStatus::Draft)
+                        {
+                            let existing = FactorStore::get_factor_in_range_in(
+                                tx,
+                                session.mining_range_id,
+                                &found.factor_id.to_string(),
+                            )?;
+                            let rejected = RejectedCandidate::duplicate(
+                                (Some(existing.id), existing.status),
+                                &compiled.expr_hash,
+                                &compiled.canonical_hash,
+                            );
+                            let feedback = RoundFeedbackItem {
+                                candidate_index: position.2,
+                                name: candidate_name.clone(),
+                                outcome: rejected.feedback,
+                            };
+                            let mut diagnostic = json!({
+                                "detail": rejected.detail,
+                                "feedback": feedback,
+                                "conversation": snapshot,
+                                "candidate_name": candidate.name,
+                            });
+                            if let Some(probe) = &probe_audit {
+                                diagnostic["window_probe"] = json!(probe);
+                            }
+                            FactorStore::record_mining_attempt_in(
+                                tx,
+                                CreateMiningAttemptInput {
+                                    run_id: position.0,
+                                    round_no: position.1,
+                                    candidate_index: position.2,
+                                    factor_id: None,
+                                    expr_hash: Some(&compiled.expr_hash),
+                                    canonical_hash: Some(&compiled.canonical_hash),
+                                    hypothesis: Some(&candidate.hypothesis),
+                                    raw_expr_toml: &candidate.expr_toml,
+                                    repair_count: 0,
+                                    outcome: rejected.outcome,
+                                    diagnostic_json: &diagnostic.to_string(),
+                                },
+                            )?;
+                            return Ok(AtomicProcessOutcome::Duplicate(rejected.outcome, feedback));
+                        }
+                        let outcome = FactorStore::create_factor_in(
                             tx,
-                            &session.market,
-                            CreateFactorInput {
-                                expr_toml: &expr_toml,
+                            CreateFactorCmd {
+                                market,
                                 name: None,
                                 description,
-                                parents: &[],
-                                source: FactorSource::Llm,
-                                source_model: Some(&self.config.llm.model),
-                                is_composite: false,
+                                definition: FactorDefinition::Expr {
+                                    checked: &compiled,
+                                    parents: &[],
+                                },
+                                origin: FactorCreateOrigin::Mined {
+                                    source: MinedFactorSource::Llm,
+                                    source_model: Some(&self.config.llm.model),
+                                    arena_id: session.mining_range_id,
+                                },
+                                on_duplicate: DuplicatePolicy::ReuseOriented,
                             },
-                            Some(session.mining_range_id),
-                            false,
-                        ) {
-                            Ok(created) => {
-                                FactorStore::save_factor_eval_in_range_in(
-                                    tx,
-                                    session.mining_range_id,
-                                    &created.id.to_string(),
-                                    &report,
-                                    true,
-                                    MiningRangeFactorStatus::Rejected,
-                                    MiningRangeFactorOrigin::Llm,
-                                    false,
-                                )?;
-                                Some(created.id)
-                            }
-                            Err(FactorStoreError::DuplicateExprHash {
-                                existing_id,
-                                expr_hash,
-                            }) => {
-                                let existing = FactorStore::get_factor_in_range_in(
-                                    tx,
-                                    session.mining_range_id,
-                                    &existing_id.to_string(),
-                                )?;
-                                let rejected = RejectedCandidate::duplicate(
-                                    (Some(existing.id), existing.status),
-                                    &expr_hash,
-                                    &checked.canonical_hash,
-                                );
-                                let feedback = RoundFeedbackItem {
-                                    candidate_index: position.2,
-                                    name: candidate_name.clone(),
-                                    outcome: rejected.feedback,
-                                };
-                                let mut diagnostic = json!({
-                                    "detail": rejected.detail,
-                                    "feedback": feedback,
-                                    "conversation": snapshot,
-                                    "candidate_name": candidate.name,
-                                });
-                                if let Some(probe) = &probe_audit {
-                                    diagnostic["window_probe"] = json!(probe);
-                                }
-                                FactorStore::record_mining_attempt_in(
-                                    tx,
-                                    CreateMiningAttemptInput {
-                                        run_id: position.0,
-                                        round_no: position.1,
-                                        candidate_index: position.2,
-                                        factor_id: None,
-                                        expr_hash: Some(&expr_hash),
-                                        canonical_hash: Some(&checked.canonical_hash),
-                                        hypothesis: Some(&candidate.hypothesis),
-                                        raw_expr_toml: &candidate.expr_toml,
-                                        repair_count: 0,
-                                        outcome: rejected.outcome,
-                                        diagnostic_json: &diagnostic.to_string(),
-                                    },
-                                )?;
-                                return Ok(AtomicProcessOutcome::Duplicate(
-                                    rejected.outcome,
-                                    feedback,
-                                ));
-                            }
-                            Err(error) => return Err(error),
-                        }
+                        )?;
+                        let created = match outcome {
+                            CreateFactorOutcome::Created { factor }
+                            | CreateFactorOutcome::ReusedExisting { factor, .. } => factor,
+                        };
+                        let (_, eval_id) = FactorStore::save_factor_eval_in_range_in(
+                            tx,
+                            session.mining_range_id,
+                            &created.id.to_string(),
+                            &report,
+                        )?;
+                        FactorStore::upsert_mining_range_factor_in(
+                            tx,
+                            session.mining_range_id,
+                            created.id,
+                            eval_id,
+                            MiningRangeFactorStatus::Rejected,
+                            None,
+                            MiningRangeFactorOrigin::Llm,
+                        )?;
+                        Some(created.id)
                     } else {
                         None
                     };

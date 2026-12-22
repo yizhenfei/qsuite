@@ -94,7 +94,9 @@ impl From<qsuite_factor_store::FactorStoreError> for JobsError {
             NotFound(_) => Self::NotFound("factor"),
             InvalidInput(msg) | InvalidStatusTransition(msg) => Self::Invalid(msg),
             Factor(err) => Self::Invalid(err.to_string()),
-            DuplicateName { .. } | DuplicateExprHash { .. } => Self::Conflict(error.to_string()),
+            DuplicateName { .. } | DuplicateExprHash { .. } | DuplicateFactor { .. } => {
+                Self::Conflict(error.to_string())
+            }
             _ => Self::Io(std::io::Error::other(error)),
         }
     }
