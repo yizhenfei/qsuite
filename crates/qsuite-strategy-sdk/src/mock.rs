@@ -421,6 +421,10 @@ impl MockContext {
         }
     }
 
+    pub fn set_open_orders(&mut self, orders: Vec<OrderView>) {
+        self.open_orders = orders;
+    }
+
     fn masked_future_bar(&self, mut bar: FutureBarView) -> FutureBarView {
         let include_close = matches!(
             self.phase,

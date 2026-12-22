@@ -734,3 +734,269 @@ fn expiry_delivery_and_force_close_events_fire_correctly() {
             .any(|l| l.message.contains("future force close"))
     );
 }
+
+#[test]
+fn futures_edge_cases_limits_close_today_yesterday_and_market_views() {
+    let d0 = day("2024-05-06");
+    let d1 = day("2024-05-07");
+    let dates = vec![d0, d1];
+    let contracts = vec![if_contract("IF2406.CCFX", "2023-10-23", "2024-06-21")];
+    let mut bars = BTreeMap::new();
+    bars.insert(
+        2024,
+        vec![
+            fbar(
+                "IF2406.CCFX",
+                d0,
+                "3500",
+                "3500",
+                "3520",
+                "3510",
+                ("3150", "3850"),
+            ),
+            // Limit-up locked bar on d1 (low >= limit_up).
+            FutureDailyBar {
+                contract_id: "IF2406.CCFX".parse().unwrap(),
+                trade_date: d1,
+                pre_close: d("3520"),
+                pre_settle: d("3510"),
+                open: d("3861"),
+                high: d("3861"),
+                low: d("3861"),
+                close: d("3861"),
+                settle: d("3861"),
+                volume: 500,
+                amount: d("579150000"),
+                open_interest: 4000,
+                limit_up: d("3861"),
+                limit_down: d("3159"),
+            },
+        ],
+    );
+    let dominant = vec![
+        FutureDominant {
+            product: FutureProduct::If,
+            trade_date: d0,
+            dominant_contract_id: "IF2406.CCFX".parse().unwrap(),
+        },
+        FutureDominant {
+            product: FutureProduct::If,
+            trade_date: d1,
+            dominant_contract_id: "IF2406.CCFX".parse().unwrap(),
+        },
+    ];
+    let (_dir, store, _) = futures_store(&dates, &contracts, &bars, &dominant);
+
+    struct EdgeStrat;
+    impl Strategy for EdgeStrat {
+        type Params = qsuite_strategy_sdk::NoParams;
+        fn metadata(&self) -> StrategyMeta {
+            StrategyMeta {
+                name: "edge".into(),
+                version: "1.0.0".into(),
+                description: "edge cases".into(),
+            }
+        }
+        fn init(
+            &mut self,
+            ctx: &mut qsuite_strategy_sdk::InitContext<'_>,
+            _: Self::Params,
+        ) -> StrategyResult<()> {
+            assert_eq!(ctx.subportfolios().len(), 1);
+            assert!(ctx.future_info(Symbol::from_str("IF2406.CCFX")).is_some());
+            assert_eq!(
+                ctx.dominant_future(SdkFutureProduct::If),
+                Some(Symbol::from_str("IF2406.CCFX"))
+            );
+            assert!(ctx.dominant_future(SdkFutureProduct::Im).is_none());
+            Ok(())
+        }
+        fn on_before_trading(&mut self, ctx: &mut BeforeTradingContext<'_>) -> StrategyResult<()> {
+            let sym = Symbol::from_str("IF2406.CCFX");
+            match ctx.trade_day_index() {
+                0 => {
+                    // Open 2 long, close 1 today explicitly (10x fee), reject Auto/mismatched side/out-of-limit.
+                    ctx.submit_order_in(
+                        0,
+                        &OrderRequest::future_open(sym, PositionSide::Long, 2, OrderType::Market),
+                    )?;
+                    ctx.submit_order_in(
+                        0,
+                        &OrderRequest::future_close_today(
+                            sym,
+                            PositionSide::Long,
+                            1,
+                            OrderType::Limit {
+                                price: qsuite_strategy_sdk::Price::cny_raw(3490 * 10_000),
+                            },
+                        ),
+                    )?;
+                    // Intraday limit buy that never fills (open 3500 > 3400, low 3500 > 3400).
+                    ctx.submit_order_in(
+                        0,
+                        &OrderRequest::future_open(
+                            sym,
+                            PositionSide::Long,
+                            1,
+                            OrderType::Limit {
+                                price: qsuite_strategy_sdk::Price::cny_raw(3400 * 10_000),
+                            },
+                        ),
+                    )?;
+                    // Out-of-limit price.
+                    ctx.submit_order_in(
+                        0,
+                        &OrderRequest::future_open(
+                            sym,
+                            PositionSide::Long,
+                            1,
+                            OrderType::Limit {
+                                price: qsuite_strategy_sdk::Price::cny_raw(4500 * 10_000),
+                            },
+                        ),
+                    )?;
+                    // Auto effect rejected as SubPortfolioMismatch.
+                    ctx.submit_order_in(
+                        0,
+                        &OrderRequest::new(
+                            sym,
+                            Side::Buy,
+                            qsuite_strategy_sdk::Qty::shares(1),
+                            OrderType::Market,
+                        ),
+                    )?;
+                    // Wrong side for Long Open (Sell instead of Buy).
+                    let mut wrong =
+                        OrderRequest::future_open(sym, PositionSide::Long, 1, OrderType::Market);
+                    wrong.side = Side::Sell;
+                    ctx.submit_order_in(0, &wrong)?;
+                }
+                1 => {
+                    // Limit-up locked buy rejected.
+                    ctx.submit_order_in(
+                        0,
+                        &OrderRequest::future_open(sym, PositionSide::Long, 1, OrderType::Market),
+                    )?;
+                    // Close yesterday succeeds.
+                    ctx.submit_order_in(
+                        0,
+                        &OrderRequest::future_close_yesterday(
+                            sym,
+                            PositionSide::Long,
+                            1,
+                            OrderType::Market,
+                        ),
+                    )?;
+                    assert_eq!(ctx.future_history(sym, 5).len(), 1);
+                    assert_eq!(ctx.future_history(sym, 0).len(), 0);
+                }
+                _ => {}
+            }
+            Ok(())
+        }
+        fn on_bar_open(&mut self, ctx: &mut BarOpenContext<'_>) -> StrategyResult<()> {
+            let sym = Symbol::from_str("IF2406.CCFX");
+            let b = ctx.future_bar(sym).unwrap();
+            assert!(b.open_opt().is_some());
+            Ok(())
+        }
+        fn on_bar_close(&mut self, ctx: &mut BarCloseContext<'_>) -> StrategyResult<()> {
+            let sym = Symbol::from_str("IF2406.CCFX");
+            let b = ctx.future_bar(sym).unwrap();
+            assert!(b.settle_opt().is_some());
+            assert!(ctx.future_history(sym, 5).len() >= 1);
+            Ok(())
+        }
+    }
+
+    let mut cfg = BacktestConfig::new(d0, d1);
+    cfg.benchmark = None;
+    cfg.initial_cash = d("500000");
+    cfg.future_slippage_ticks = 0;
+    cfg.subportfolios = vec![SubPortfolioConfig {
+        kind: SubPortfolioKind::IndexFutures,
+        initial_cash: d("500000"),
+    }];
+    let res = BacktestEngine::run_with_log_writer::<_, Vec<u8>>(
+        &store,
+        cfg,
+        &mut EdgeStrat,
+        &BTreeMap::new(),
+        None,
+    )
+    .unwrap();
+    assert_eq!(res.metrics.reject_stats.price_out_of_limit, 1);
+    assert_eq!(res.metrics.reject_stats.subportfolio_mismatch, 2);
+    assert_eq!(res.metrics.reject_stats.limit_up_blocked, 1);
+
+    // Direct FutureAccount unit checks for split_close_qty & insufficient margin open fill.
+    let mut fa = crate::FutureAccount::new(d("100000")).unwrap();
+    assert!(crate::FutureAccount::new(d("-1")).is_err());
+    let sym = Symbol::from_str("IF2406.CCFX");
+    assert_eq!(
+        fa.closeable_qty(
+            sym,
+            PositionSide::Long,
+            qsuite_strategy_sdk::PositionEffect::Open
+        ),
+        0
+    );
+    assert!(
+        fa.apply_open_fill(crate::futures_account::FutureOpenFill {
+            symbol: sym,
+            contract: &contracts[0],
+            side: PositionSide::Long,
+            qty: 1,
+            price: d("3500"),
+            margin: d("126000"),
+            commission: d("24"),
+            slippage_cost: Decimal::ZERO,
+            pre_settle: d("3500"),
+        })
+        .is_err()
+    );
+    fa.apply_open_fill(crate::futures_account::FutureOpenFill {
+        symbol: sym,
+        contract: &contracts[0],
+        side: PositionSide::Long,
+        qty: 2,
+        price: d("3500"),
+        margin: d("50000"),
+        commission: d("10"),
+        slippage_cost: Decimal::ZERO,
+        pre_settle: d("3500"),
+    })
+    .unwrap();
+    assert_eq!(
+        fa.split_close_qty(
+            sym,
+            PositionSide::Long,
+            qsuite_strategy_sdk::PositionEffect::Open,
+            1
+        ),
+        None
+    );
+    assert_eq!(
+        fa.split_close_qty(
+            sym,
+            PositionSide::Long,
+            qsuite_strategy_sdk::PositionEffect::CloseYesterday,
+            1
+        ),
+        None
+    );
+    assert_eq!(
+        fa.split_close_qty(
+            sym,
+            PositionSide::Long,
+            qsuite_strategy_sdk::PositionEffect::CloseToday,
+            1
+        ),
+        Some((0, 1))
+    );
+    assert_eq!(
+        fa.subportfolio_view(0).long_notional.raw(),
+        2 * 3500 * 300 * 10_000
+    );
+    assert_eq!(fa.position_views(0).len(), 1);
+}

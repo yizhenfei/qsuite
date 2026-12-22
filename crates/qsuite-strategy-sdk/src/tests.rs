@@ -1784,11 +1784,43 @@ fn abi_v5_future_orders_mock_subportfolios_and_phase_masks() {
             bc.subportfolios()[1].available_cash,
             Money::cny_yuan(250_000)
         );
+        // Exercise every PreOpenFutureBarView accessor.
+        assert_eq!(pre.symbol(), if_sym);
+        assert_eq!(pre.trade_date(), d0);
+        assert_eq!(pre.pre_close(), Price::cny_raw(3500 * 10_000));
+        assert_eq!(pre.pre_close_opt(), Some(Price::cny_raw(3500 * 10_000)));
+        assert_eq!(pre.pre_settle_opt(), Some(Price::cny_raw(3500 * 10_000)));
+        assert_eq!(pre.limit_up(), Price::cny_raw(3800 * 10_000));
+        assert_eq!(pre.limit_up_opt(), Some(Price::cny_raw(3800 * 10_000)));
+        assert_eq!(pre.limit_down(), Price::cny_raw(3200 * 10_000));
+        assert_eq!(pre.limit_down_opt(), Some(Price::cny_raw(3200 * 10_000)));
+        // Negative target_lots & out-of-range pindex rejected.
+        assert!(
+            bc.order_future_target_lots(1, if_sym, PositionSide::Short, -1, OrderType::Market)
+                .is_err()
+        );
+        assert!(
+            bc.order_future_target_lots(300, if_sym, PositionSide::Short, 1, OrderType::Market)
+                .is_err()
+        );
+        // Zero delta when already holding 2 short.
+        assert_eq!(
+            bc.order_future_target_lots(1, if_sym, PositionSide::Short, 2, OrderType::Market)
+                .unwrap(),
+            None
+        );
         // Close 1 lot via target lots (from 2 short down to 1 short).
         let oid = bc
             .order_future_target_lots(1, if_sym, PositionSide::Short, 1, OrderType::Market)
             .unwrap();
         assert_eq!(oid, Some(1));
+        // Open 2 long lots via target lots (from 0 long to 2 long).
+        let oid2 = bc
+            .order_future_target_lots(1, if_sym, PositionSide::Long, 2, OrderType::Market)
+            .unwrap();
+        assert_eq!(oid2, Some(2));
+        // Exercise submit_order_in error path for pindex > 255.
+        assert!(bc.submit_order_in(300, &open_long).is_err());
     }
     assert_eq!(
         ctx.submitted_orders()[0].position_effect,
@@ -1796,13 +1828,77 @@ fn abi_v5_future_orders_mock_subportfolios_and_phase_masks() {
     );
     assert_eq!(ctx.submitted_orders()[0].side, Side::Buy);
     assert_eq!(ctx.submitted_orders()[0].qty, Qty::shares(1));
+    assert_eq!(
+        ctx.submitted_orders()[1].position_effect,
+        PositionEffect::Open
+    );
+    assert_eq!(ctx.submitted_orders()[1].side, Side::Buy);
+    assert_eq!(ctx.submitted_orders()[1].qty, Qty::shares(2));
 
+    // Pending open orders adjust projected lots in order_future_target_lots.
+    ctx.set_open_orders(vec![
+        OrderView {
+            order_id: 99,
+            symbol: if_sym,
+            side: Side::Buy,
+            order_kind: OrderKind::Market,
+            limit_price: Price::NONE,
+            order_qty: Qty::shares(2),
+            filled_qty: Qty::shares(0),
+            avg_fill_price: Price::NONE,
+            status: OrderStatus::Pending,
+            reject_reason: RejectReason::None as u8,
+            reduce_only: false,
+            post_only: false,
+            subportfolio_index: 1,
+            position_side: PositionSide::Long,
+            position_effect: PositionEffect::Open,
+            tag: [0; 32],
+            tag_len: 0,
+        },
+        OrderView {
+            order_id: 100,
+            symbol: if_sym,
+            side: Side::Sell,
+            order_kind: OrderKind::Market,
+            limit_price: Price::NONE,
+            order_qty: Qty::shares(1),
+            filled_qty: Qty::shares(0),
+            avg_fill_price: Price::NONE,
+            status: OrderStatus::Pending,
+            reject_reason: RejectReason::None as u8,
+            reduce_only: false,
+            post_only: false,
+            subportfolio_index: 1,
+            position_side: PositionSide::Long,
+            position_effect: PositionEffect::Close,
+            tag: [0; 32],
+            tag_len: 0,
+        },
+    ]);
     ctx.set_day_phase(1, TradingPhase::OnBarOpen);
     {
-        let oc = BarOpenContext::new(&mut ctx);
+        let mut oc = BarOpenContext::new(&mut ctx);
         let op = oc.future_bar(if_sym).unwrap();
+        assert_eq!(op.symbol(), if_sym);
+        assert_eq!(op.trade_date(), d1);
+        assert_eq!(op.pre_close(), Price::cny_raw(3512 * 10_000));
+        assert_eq!(op.pre_close_opt(), Some(Price::cny_raw(3512 * 10_000)));
+        assert_eq!(op.pre_settle(), Price::cny_raw(3512 * 10_000));
+        assert_eq!(op.pre_settle_opt(), Some(Price::cny_raw(3512 * 10_000)));
         assert_eq!(op.open(), Price::cny_raw(3522 * 10_000));
+        assert_eq!(op.open_opt(), Some(Price::cny_raw(3522 * 10_000)));
+        assert_eq!(op.limit_up(), Price::cny_raw(3812 * 10_000));
+        assert_eq!(op.limit_up_opt(), Some(Price::cny_raw(3812 * 10_000)));
+        assert_eq!(op.limit_down(), Price::cny_raw(3212 * 10_000));
+        assert_eq!(op.limit_down_opt(), Some(Price::cny_raw(3212 * 10_000)));
         assert_eq!(oc.future_history(if_sym, 5).len(), 1);
+        // Projected long = +2 (open) - 1 (close) = 1 -> target 1 produces None.
+        assert_eq!(
+            oc.order_future_target_lots(1, if_sym, PositionSide::Long, 1, OrderType::Market)
+                .unwrap(),
+            None
+        );
     }
 
     ctx.set_day_phase(1, TradingPhase::OnBarClose);
@@ -1816,5 +1912,51 @@ fn abi_v5_future_orders_mock_subportfolios_and_phase_masks() {
         assert!(cc.future_position(1, if_sym, PositionSide::Short).is_some());
         assert_eq!(cc.positions_in(1).len(), 0);
         assert!(cc.future_info(if_sym).is_some());
+        // Exercise ref_price fallback chain.
+        let mut fb = full;
+        fb.settle = Price::NONE;
+        assert_eq!(fb.ref_price(), Some(fb.close));
+        fb.close = Price::NONE;
+        assert_eq!(fb.ref_price(), Some(fb.open));
+        fb.open = Price::NONE;
+        assert_eq!(fb.ref_price(), Some(fb.pre_settle));
+        fb.pre_settle = Price::NONE;
+        assert_eq!(fb.ref_price(), None);
     }
+
+    ctx.set_day_phase(1, TradingPhase::AfterTrading);
+    {
+        let ac = AfterTradingContext::new(&mut ctx);
+        assert!(ac.future_bar(if_sym).is_some());
+        assert_eq!(ac.future_history(if_sym, 5).len(), 2);
+    }
+
+    ctx.set_day_phase(0, TradingPhase::Init);
+    {
+        let ic = InitContext::new(&mut ctx);
+        assert_eq!(ic.subportfolios().len(), 2);
+        assert!(ic.future_info(if_sym).is_some());
+        assert_eq!(ic.dominant_future(FutureProduct::If), Some(if_sym));
+    }
+
+    // Exercise FfiContext transfer_cash through HostVTable.
+    let mut test_ctx = TestContext::default();
+    let mut handle = HostContextHandle {
+        ctx: (&raw mut test_ctx).cast(),
+        vtable: &VTABLE,
+    };
+    let mut ffi_ctx = unsafe { FfiContext::new(&mut handle) };
+    assert!(ffi_ctx.transfer_cash(0, 1, Money::cny_yuan(10)).is_err());
+    assert!(ffi_ctx.subportfolios().is_empty());
+    assert!(ffi_ctx.future_positions(0).is_empty());
+    assert!(
+        ffi_ctx
+            .future_position(0, if_sym, PositionSide::Long)
+            .is_none()
+    );
+    assert!(ffi_ctx.future_info(if_sym).is_none());
+    assert!(ffi_ctx.dominant_future(FutureProduct::If).is_none());
+    assert!(ffi_ctx.future_bar(if_sym).is_none());
+    assert!(ffi_ctx.future_history(if_sym, 5).is_empty());
+    assert_eq!(ffi_ctx.positions_in(1).len(), 0);
 }

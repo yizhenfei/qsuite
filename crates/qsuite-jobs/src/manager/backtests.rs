@@ -1569,5 +1569,62 @@ mod phase_tests {
             parse_futures_config(&req),
             Err(JobsError::Invalid(_))
         ));
+
+        // Negative cash, > 8 subportfolios, invalid decimal, bad margin/commission ranges.
+        req.subportfolios[0].kind = "stock".into();
+        req.subportfolios[0].initial_cash = "-100".into();
+        assert!(matches!(
+            parse_futures_config(&req),
+            Err(JobsError::Invalid(_))
+        ));
+        req.subportfolios = (0..9)
+            .map(|_| qsuite_backtest_store::SubPortfolioSpec {
+                kind: "stock".into(),
+                initial_cash: "100".into(),
+            })
+            .collect();
+        assert!(matches!(
+            parse_futures_config(&req),
+            Err(JobsError::Invalid(_))
+        ));
+        req.subportfolios.clear();
+        req.initial_cash = Some("1_000".into());
+        assert!(matches!(
+            parse_futures_config(&req),
+            Err(JobsError::Invalid(_))
+        ));
+        req.initial_cash = Some("0".into());
+        assert!(matches!(
+            parse_futures_config(&req),
+            Err(JobsError::Invalid(_))
+        ));
+        req.initial_cash = Some("1000000".into());
+        req.future_maintenance_margin_rate = Some("0.20".into());
+        req.future_margin_rate = Some("0.15".into());
+        assert!(matches!(
+            parse_futures_config(&req),
+            Err(JobsError::Invalid(_))
+        ));
+        req.future_maintenance_margin_rate = Some("0.08".into());
+        req.future_open_commission_rate = Some("1.5".into());
+        assert!(matches!(
+            parse_futures_config(&req),
+            Err(JobsError::Invalid(_))
+        ));
+        // Validate crypto error includes every individual future_* field.
+        let single_crypto = BacktestTaskRequest {
+            future_open_commission_rate: Some("0.0001".into()),
+            future_close_yesterday_commission_rate: Some("0.0001".into()),
+            future_close_today_commission_rate: Some("0.0002".into()),
+            future_maintenance_margin_rate: Some("0.08".into()),
+            ..BacktestTaskRequest::default()
+        };
+        let cm = validate_cross_market_request("crypto", &single_crypto)
+            .unwrap_err()
+            .to_string();
+        assert!(cm.contains("future_open_commission_rate"));
+        assert!(cm.contains("future_close_yesterday_commission_rate"));
+        assert!(cm.contains("future_close_today_commission_rate"));
+        assert!(cm.contains("future_maintenance_margin_rate"));
     }
 }
