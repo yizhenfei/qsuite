@@ -12,7 +12,8 @@
   - **IS-A 关系优先共享主键（`PK = FK`）**：无需兼容旧链接时，子类型扩展表直接复用主表主键作为外键，不引入弱类型多态中间映射表，消除全链路“双 ID”心智负担。
   - **严禁 1:1 子表冗余父表分类列**：父表字段已能通过 `1:1` 主键唯一决定子表语义时，禁止在子表中重复存储同义列，防止状态漂移。
   - **多粒度聚合表优先同构单表 + 原子列**：监控或统计聚合表（如 `1m` / `1h`）优先使用 `granularity` 区分粒度的同构单表，只持久化可无损 `SUM` / `MAX` 聚合的原始原子列（分子/分母与峰值），不在库中冗余存储可由查询层计算的派生比例列。
-  - **跨层重构全链路收口红线**：演进接口字段、状态/等待枚举、缓存或快照哈希、内存治理机制及配置项时，须同步盘点并更新全部跨层消费者（后端写点、SQLite 触发器、前端 `types.ts`/词典、远程 `qsuite` CLI、`check-invariants.py` 与配置样例），并立即拔除已停刷或废弃的旧分支，严禁留存“新机制已上线但旧分支仍控管逻辑”的半重构状态；涉及量化数值或样本口径变更的改动须与纯工程 `bit-exact` 重构独立立项。
+  - **跨层重构全链路收口红线**：演进接口字段、状态/等待枚举、缓存或快照哈希、内存治理机制及配置项时，须同步盘点并更新全部跨层消费者（后端写点、SQLite 触发器、前端 `types.ts`/词典、远程 `qsuite` CLI、`tools/jq_reconcile/`、`check-invariants.py` 与配置样例），并立即拔除已停刷或废弃的旧分支，严禁留存“新机制已上线但旧分支仍控管逻辑”的半重构状态；涉及量化数值或样本口径变更的改动须与纯工程 `bit-exact` 重构独立立项。
+  - **SQLite JSON 字段演进与缺失判定红线**：重命名历史 SQLite JSON 列键名时，反序列化侧仅保留读取用 `#[serde(alias = "...")]`（查询 SQL 用 `COALESCE(json_extract(..., '$.new'), json_extract(..., '$.old'))`），序列化输出一律仅写规范新键名；回填筛选“缺失键”的 SQL 必须使用 `json_type(col, '$.path') IS NULL`，严禁使用 `json_extract(col, '$.path') IS NULL`（后者会把显式 JSON `null` 误判为缺失导致无限重刷）。
 - **控制面与算力面分工原则**：
   - 凡长周期或计算密集型任务，均须交由 `qworker` 执行，禁止留在 `qsuited` 控制面硬算。
   - **执行器零拓扑感知与流式调度下沉**：领域执行器（如 `qsuite-research`、`qsuite-mining`）只表达逻辑工作集与增量持久化语义，严禁感知集群节点数、物理 CPU 核数或在执行器层手搓预取线程；动态切片、按核数滑动窗口喂料、跨机流水线与内存背压统一收归 `qsuite-jobs::cluster`（如 `KernelBackend::execute_request_stream`），避免让 `qsuited` 串行写库或高频小包屏障成为瓶颈。
@@ -33,6 +34,10 @@
   - **先分流市场再解析市场专属类型**：共用控制面入口须在调用 A 股专用解析/模板函数（如 `segment_template` 解析 `UniverseSpec`/`SecurityId`）之前先按 `market` 分流，禁止让加密标的落入 A 股解析路径。
   - **跨市场参数零静默忽略且校验先于锁冲突**：请求体含跨市场覆盖项时，须先于 `mining-range` / `holdout_audit` 等业务锁（`Conflict`）执行跨市场互斥校验并返回 `Invalid`（明确列出不支持的字段名）；CLI 经 `compact(json!(...))` 发送可选浮点参数时优先使用 `Option<serde_json::Number>`，防止 `NaN`/`inf` 序列化为 `null` 后被静默丢弃。
   - **日内加密区间纯日期 `end_date` 采用闭区间语义**：解析 `YYYY-MM-DD` 纯日期起止边界时，`start` 取当日 `00:00:00.000Z`，`end` 取当日 `23:59:59.999Z`（次日 `00:00:00Z - 1ms`），RFC3339 精确时间戳保持原值，并显式校验 `start_time_ms <= end_time_ms`。
+- **CLI 与 HTTP 接口契约一致性原则**：
+  - 异步长命令默认等待终态并提供 `--no-wait`（与 `--wait` 互斥）；轮询层仅对 `GET` 请求做瞬断/超时/`502..=504` 指数退避重试，实时进度与 ETA 仅输出至 `stderr`，确保 `stdout` 保持纯净最终 JSON。
+  - 支持局部覆写（partial deep-merge）的请求体统一启用 `#[serde(default, deny_unknown_fields)]` 与 `ApiJson<T>`（输出精确字段路径与拼写建议的 `422`）；新增顶层请求字段（如 `tags`）时必须同步更新客户端分流白名单（如 `COMBINE_REQUEST_KEYS`），防止被误归入嵌套配置触发 `422`；自定义可选字段反序列化辅助函数必须显式将 JSON `null` 映射为 `Ok(None)`。
+  - 离散 CLI 参数（`--sort` / `--kind` / `--status` / `--format` 等）统一采用 `clap::ValueEnum`（集中于 `bins/qsuite/src/enums.rs`），分页/数量参数显式标注范围校验（如 `--limit <1..=200>`）。
 
 ## 开发流程
 
@@ -59,5 +64,6 @@
 - 提交或交付前按改动范围运行 `./scripts/qa-check.sh static`（零编译：fmt + ShellCheck + 不变量 + hook/脚本测试 + ruff）、`./scripts/qa-check.sh fast`（加 web + jq/crypto 对账）或 `./scripts/qa-check.sh all`（含 `clippy --all-targets -- -D warnings`、策略 workspace 检查、doctests、构建 `qworker` 与 `cargo nextest run`）。
 - 在独立 `git worktree` 中隔离构建目录运行涉及 `qworker` 子进程的集成测试时，`./scripts/qa-check.sh rust` 会自动对齐 `CARGO_BUILD_BUILD_DIR` 与 `CARGO_TARGET_DIR` 并先执行 `cargo build --bin qworker`，避免测试进程找不到同级 `qworker` 二进制。
 - 在 PTY 环境下直接运行 `cargo nextest` 或默认 `./scripts/qa-check.sh` 可能吞掉失败用例名与 panic 堆栈；排查或全量验证 Rust 测试时优先设置 `QSUITE_NEXTEST_PROFILE=ci`（落盘 `target/nextest/ci/junit.xml`）或通过管道/重定向捕获完整输出。
-- 涉及递增 `PROTOCOL_VERSION`（`crates/qsuite-worker-proto/src/lib.rs`）或 SQLite Schema 版本（`CURRENT_DB_VERSION` / `schema_v*.sql`）的分支在 `rebase origin/main` 后，须显式对照 `origin/main` 核验版本号严格大于主线（防止 Git 对相同整数改动无冲突自动合并造成静默碰撞）。
+- 涉及递增 `PROTOCOL_VERSION`（`crates/qsuite-worker-proto/src/lib.rs`）、`qsuite-factor-store` Schema（`CURRENT_DB_VERSION` / `FACTOR_MIGRATIONS` / `schema_v*.sql`）或 `qsuite-backtest-store` Schema（`BACKTEST_MIGRATIONS` / `schema_v*.sql`）的分支在 `rebase` 或 `merge origin/main` 后，须显式对照 `origin/main` 核验全部版本号严格大于主线（防止 Git 对相同整数改动无冲突自动合并造成静默碰撞）；遇 `schema_v*.sql` `add/add` 冲突时一律保留 `origin/main` 已合入版本（`git checkout --theirs`），将当前分支迁移顺延至 `v{N+1}`，并同步更新 `crates/qsuite-jobs/tests/workflow.rs`、`rejects_unsupported_versions` 与测试中硬编码的 `CURRENT_DB_VERSION` 断言。
+- **增量 Diff 覆盖率门禁（`>= 90%`）与 `llvm-cov` 测试确定性**：PR 必选检查强制要求新增非测试 Rust 代码行覆盖率 `>= 90.0%`（本地可用 `./scripts/qa-check.sh diff-cov origin/main` 预检），且静态守卫禁止空/平凡测试、覆盖率豁免逃逸与无断言测试；编写受 `llvm-cov` 慢速插桩影响的集成/快照测试时，快照对比须剥离易变时间戳（如 `eval.evaluated_at`），调用 `save_and_complete_*` 前须显式将 `queued` 任务置为 `running` 而非依赖后台调度器竞态抢跑。
 - 单元测试与集成测试默认离线可重复运行，不依赖外部实时网络；真实外部数据源探针或联调验收通过显式命令或 `#[ignore]` 隔离。
