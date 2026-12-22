@@ -1,4 +1,5 @@
 use super::*;
+use qsuite_core::MarketDomain;
 
 fn checked(expr: &str) -> CheckedFactor {
     check_factor(&formula(expr)).unwrap()
@@ -810,4 +811,86 @@ fn evaluates_crypto_factor_on_single_asset_panel() {
 fn start_date_invariance_excludes_ts_sma() {
     assert!(!checked("ts_sma(close, 10, 2)").is_start_date_invariant());
     assert!(checked("cs_rank(ts_mean(close, 20))").is_start_date_invariant());
+}
+
+#[test]
+fn compile_expr_preserves_market_and_raw_toml() {
+    let cn_toml = "[steps]\noutput = 'cs_rank(close - open)'";
+    let cn = compile_expr(MarketDomain::CnA, cn_toml).unwrap();
+    assert_eq!(cn.market, MarketDomain::CnA);
+    assert_eq!(cn.expr_toml, cn_toml);
+
+    let crypto_toml = "[steps]\nr = 'ts_ret(close, 1)'\noutput = 'r - funding_rate'";
+    let crypto = compile_expr(MarketDomain::Crypto, crypto_toml).unwrap();
+    assert_eq!(crypto.market, MarketDomain::Crypto);
+    assert_eq!(crypto.expr_toml, crypto_toml);
+
+    // Crypto-only field rejected in CnA market.
+    assert!(compile_expr(MarketDomain::CnA, crypto_toml).is_err());
+}
+
+#[test]
+fn compile_expr_with_overrides_updates_effective_params_and_warmup() {
+    let raw = "[params]\nw = 5\n[steps]\noutput = 'ts_mean(close, w)'";
+    let base = compile_expr(MarketDomain::CnA, raw).unwrap();
+    let overridden =
+        compile_expr_with_overrides(MarketDomain::CnA, raw, &[("w".into(), "20".into())]).unwrap();
+    assert_eq!(overridden.market, MarketDomain::CnA);
+    assert_eq!(overridden.expr_toml, raw);
+    assert_eq!(overridden.spec.effective_params[0].1, ParamValue::Int(20));
+    assert!(overridden.warmup_days > base.warmup_days);
+    assert!(
+        compile_expr_with_overrides(MarketDomain::CnA, raw, &[("missing".into(), "10".into())])
+            .is_err()
+    );
+}
+
+#[test]
+fn classify_equivalence_covers_all_variants_and_market_isolation() {
+    let base = compile_expr(MarketDomain::CnA, "[steps]\noutput = 'close - open'").unwrap();
+    let exact = compile_expr(MarketDomain::CnA, "[steps]\noutput = 'close - open'").unwrap();
+    let oriented = compile_expr(MarketDomain::CnA, "[steps]\noutput = '-(open - close)'").unwrap();
+    let flipped = compile_expr(MarketDomain::CnA, "[steps]\noutput = 'open - close'").unwrap();
+    let rank_wrapped = compile_expr(
+        MarketDomain::CnA,
+        "[steps]\noutput = 'cs_rank(close - open)'",
+    )
+    .unwrap();
+    let distinct = compile_expr(MarketDomain::CnA, "[steps]\noutput = 'close / open'").unwrap();
+    let crypto_same =
+        compile_expr(MarketDomain::Crypto, "[steps]\noutput = 'close - open'").unwrap();
+
+    assert_eq!(
+        classify_equivalence(&base, &exact),
+        Some(ExprEquivalence::Exact)
+    );
+    assert_eq!(
+        classify_equivalence(&base, &oriented),
+        Some(ExprEquivalence::OrientedAlgebraic)
+    );
+    assert_eq!(
+        classify_equivalence(&base, &flipped),
+        Some(ExprEquivalence::SignFlipped)
+    );
+    assert_eq!(
+        classify_equivalence(&base, &rank_wrapped),
+        Some(ExprEquivalence::RankWrapper)
+    );
+    assert_eq!(classify_equivalence(&base, &distinct), None);
+    assert_eq!(classify_equivalence(&base, &crypto_same), None);
+}
+
+#[test]
+fn expr_equivalence_display_and_from_str_round_trip() {
+    for (variant, expected) in [
+        (ExprEquivalence::Exact, "exact"),
+        (ExprEquivalence::OrientedAlgebraic, "oriented_algebraic"),
+        (ExprEquivalence::SignFlipped, "sign_flipped"),
+        (ExprEquivalence::RankWrapper, "rank_wrapper"),
+    ] {
+        assert_eq!(variant.as_str(), expected);
+        assert_eq!(variant.to_string(), expected);
+        assert_eq!(expected.parse::<ExprEquivalence>().unwrap(), variant);
+    }
+    assert!("distinct".parse::<ExprEquivalence>().is_err());
 }

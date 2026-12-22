@@ -1,0 +1,426 @@
+use qsuite_core::{MarketDomain, TradeDate};
+use qsuite_factor::{AssetScope, ExprEquivalence};
+use serde::{Deserialize, Serialize};
+use std::borrow::Borrow;
+use std::fmt;
+use std::str::FromStr;
+
+/// Typed wrapper for a fingerprint configuration + snapshot alignment hash.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct FingerprintConfigHash(String);
+
+impl FingerprintConfigHash {
+    pub fn new(raw: impl Into<String>) -> Result<Self, String> {
+        let value = raw.into();
+        let trimmed = value.trim();
+        if trimmed.is_empty() {
+            return Err("FingerprintConfigHash must not be empty".to_owned());
+        }
+        if trimmed.bytes().any(|b| b.is_ascii_whitespace()) {
+            return Err("FingerprintConfigHash must not contain whitespace".to_owned());
+        }
+        Ok(Self(trimmed.to_owned()))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    pub fn into_inner(self) -> String {
+        self.0
+    }
+}
+
+impl fmt::Display for FingerprintConfigHash {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl AsRef<str> for FingerprintConfigHash {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl Borrow<str> for FingerprintConfigHash {
+    fn borrow(&self) -> &str {
+        &self.0
+    }
+}
+
+impl FromStr for FingerprintConfigHash {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::new(s)
+    }
+}
+
+/// Typed wrapper for a 64-character lowercase hexadecimal CAS blob SHA-256 digest.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct BlobSha256(String);
+
+impl BlobSha256 {
+    pub fn new(raw: impl Into<String>) -> Result<Self, String> {
+        let value = raw.into();
+        if value.len() != 64
+            || !value
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return Err(format!(
+                "BlobSha256 must be 64 lowercase hex chars, got '{value}'"
+            ));
+        }
+        Ok(Self(value))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    pub fn into_inner(self) -> String {
+        self.0
+    }
+}
+
+impl fmt::Display for BlobSha256 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl AsRef<str> for BlobSha256 {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl Borrow<str> for BlobSha256 {
+    fn borrow(&self) -> &str {
+        &self.0
+    }
+}
+
+impl FromStr for BlobSha256 {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::new(s)
+    }
+}
+
+/// Directed expression equivalence hit in the global factor registry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct ExprMatch {
+    pub factor_id: i64,
+    #[serde(with = "crate::display_serde")]
+    pub equivalence: ExprEquivalence,
+}
+
+/// Automated mining engine source allowed to write into a `MiningArena`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MinedFactorSource {
+    Llm,
+    Gp,
+    Gru,
+}
+
+impl MinedFactorSource {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Llm => "llm",
+            Self::Gp => "gp",
+            Self::Gru => "gru",
+        }
+    }
+}
+
+impl fmt::Display for MinedFactorSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for MinedFactorSource {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "llm" => Ok(Self::Llm),
+            "gp" => Ok(Self::Gp),
+            "gru" => Ok(Self::Gru),
+            other => Err(format!("invalid MinedFactorSource: {other}")),
+        }
+    }
+}
+
+/// Duplicate handling strategy when creating a global factor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DuplicatePolicy {
+    RejectExisting,
+    ReuseOriented,
+}
+
+/// Engine-agnostic rejection reason recorded in `mining_arena_rejections`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ArenaRejectReason {
+    Pathological,
+    Deadwood,
+    QualityFailed,
+    TooCorrelated,
+}
+
+impl ArenaRejectReason {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pathological => "pathological",
+            Self::Deadwood => "deadwood",
+            Self::QualityFailed => "quality_failed",
+            Self::TooCorrelated => "too_correlated",
+        }
+    }
+}
+
+impl fmt::Display for ArenaRejectReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for ArenaRejectReason {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "pathological" => Ok(Self::Pathological),
+            "deadwood" => Ok(Self::Deadwood),
+            "quality_failed" => Ok(Self::QualityFailed),
+            "too_correlated" => Ok(Self::TooCorrelated),
+            other => Err(format!("invalid ArenaRejectReason: {other}")),
+        }
+    }
+}
+
+/// Closed date window used as a stable anchor for global factor curation fingerprints.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct CurationAnchorWindow {
+    #[serde(with = "crate::display_serde")]
+    pub start_date: TradeDate,
+    #[serde(with = "crate::display_serde")]
+    pub end_date: TradeDate,
+}
+
+impl CurationAnchorWindow {
+    pub fn new(start_date: TradeDate, end_date: TradeDate) -> Result<Self, String> {
+        if start_date > end_date {
+            return Err(format!(
+                "curation anchor start_date ({start_date}) must be <= end_date ({end_date})"
+            ));
+        }
+        Ok(Self {
+            start_date,
+            end_date,
+        })
+    }
+}
+
+/// Configurable closed anchor windows per `(MarketDomain, AssetScope)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct CurationAnchorConfig {
+    pub cn_a_stock: CurationAnchorWindow,
+    pub cn_a_etf: CurationAnchorWindow,
+    pub crypto: CurationAnchorWindow,
+}
+
+impl Default for CurationAnchorConfig {
+    fn default() -> Self {
+        Self {
+            cn_a_stock: CurationAnchorWindow {
+                start_date: TradeDate::from_ymd(2021, 1, 4).expect("valid default date"),
+                end_date: TradeDate::from_ymd(2024, 12, 31).expect("valid default date"),
+            },
+            cn_a_etf: CurationAnchorWindow {
+                start_date: TradeDate::from_ymd(2021, 1, 4).expect("valid default date"),
+                end_date: TradeDate::from_ymd(2024, 12, 31).expect("valid default date"),
+            },
+            crypto: CurationAnchorWindow {
+                start_date: TradeDate::from_ymd(2022, 1, 1).expect("valid default date"),
+                end_date: TradeDate::from_ymd(2024, 12, 31).expect("valid default date"),
+            },
+        }
+    }
+}
+
+impl CurationAnchorConfig {
+    pub fn validate(&self) -> Result<(), String> {
+        CurationAnchorWindow::new(self.cn_a_stock.start_date, self.cn_a_stock.end_date)?;
+        CurationAnchorWindow::new(self.cn_a_etf.start_date, self.cn_a_etf.end_date)?;
+        CurationAnchorWindow::new(self.crypto.start_date, self.crypto.end_date)?;
+        Ok(())
+    }
+
+    pub fn window_for(
+        &self,
+        market: MarketDomain,
+        asset_scope: AssetScope,
+    ) -> Option<CurationAnchorWindow> {
+        match (market, asset_scope) {
+            (MarketDomain::Crypto, _) => Some(self.crypto),
+            (MarketDomain::CnA, AssetScope::EtfOnly) => Some(self.cn_a_etf),
+            (MarketDomain::CnA, AssetScope::StockOnly | AssetScope::Universal) => {
+                Some(self.cn_a_stock)
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fingerprint_config_hash_validation_and_serde() {
+        let h = FingerprintConfigHash::new("  fp_v2:abc123  ").unwrap();
+        assert_eq!(h.as_str(), "fp_v2:abc123");
+        assert_eq!(h.to_string(), "fp_v2:abc123");
+        assert_eq!(Borrow::<str>::borrow(&h), "fp_v2:abc123");
+        assert_eq!(h.as_ref(), "fp_v2:abc123");
+        let json = serde_json::to_string(&h).unwrap();
+        assert_eq!(json, "\"fp_v2:abc123\"");
+        assert_eq!(
+            serde_json::from_str::<FingerprintConfigHash>(&json).unwrap(),
+            h
+        );
+        assert_eq!(
+            "deadbeef"
+                .parse::<FingerprintConfigHash>()
+                .unwrap()
+                .into_inner(),
+            "deadbeef"
+        );
+
+        assert!(FingerprintConfigHash::new("").is_err());
+        assert!(FingerprintConfigHash::new("   ").is_err());
+        assert!(FingerprintConfigHash::new("has space").is_err());
+        assert!(FingerprintConfigHash::new("has\ttab").is_err());
+    }
+
+    #[test]
+    fn blob_sha256_validation_and_serde() {
+        let valid = "a".repeat(64);
+        let digest = BlobSha256::new(valid.clone()).unwrap();
+        assert_eq!(digest.as_str(), valid);
+        assert_eq!(digest.to_string(), valid);
+        assert_eq!(Borrow::<str>::borrow(&digest), valid.as_str());
+        assert_eq!(digest.as_ref(), valid.as_str());
+        let json = serde_json::to_string(&digest).unwrap();
+        assert_eq!(serde_json::from_str::<BlobSha256>(&json).unwrap(), digest);
+        assert_eq!(valid.parse::<BlobSha256>().unwrap().into_inner(), valid);
+
+        assert!(BlobSha256::new("abc").is_err());
+        assert!(BlobSha256::new("A".repeat(64)).is_err());
+        assert!(BlobSha256::new("g".repeat(64)).is_err());
+        assert!(BlobSha256::new("0".repeat(63)).is_err());
+    }
+
+    #[test]
+    fn expr_match_and_enums_serde_and_parse() {
+        let m = ExprMatch {
+            factor_id: 42,
+            equivalence: ExprEquivalence::OrientedAlgebraic,
+        };
+        let json = serde_json::to_string(&m).unwrap();
+        assert_eq!(serde_json::from_str::<ExprMatch>(&json).unwrap(), m);
+
+        for (v, s) in [
+            (MinedFactorSource::Llm, "llm"),
+            (MinedFactorSource::Gp, "gp"),
+            (MinedFactorSource::Gru, "gru"),
+        ] {
+            assert_eq!(v.as_str(), s);
+            assert_eq!(v.to_string(), s);
+            assert_eq!(s.parse::<MinedFactorSource>().unwrap(), v);
+            assert_eq!(
+                serde_json::from_str::<MinedFactorSource>(&serde_json::to_string(&v).unwrap())
+                    .unwrap(),
+                v
+            );
+        }
+        assert!("manual".parse::<MinedFactorSource>().is_err());
+
+        for p in [
+            DuplicatePolicy::RejectExisting,
+            DuplicatePolicy::ReuseOriented,
+        ] {
+            assert_eq!(
+                serde_json::from_str::<DuplicatePolicy>(&serde_json::to_string(&p).unwrap())
+                    .unwrap(),
+                p
+            );
+        }
+
+        for (r, s) in [
+            (ArenaRejectReason::Pathological, "pathological"),
+            (ArenaRejectReason::Deadwood, "deadwood"),
+            (ArenaRejectReason::QualityFailed, "quality_failed"),
+            (ArenaRejectReason::TooCorrelated, "too_correlated"),
+        ] {
+            assert_eq!(r.as_str(), s);
+            assert_eq!(r.to_string(), s);
+            assert_eq!(s.parse::<ArenaRejectReason>().unwrap(), r);
+            assert_eq!(
+                serde_json::from_str::<ArenaRejectReason>(&serde_json::to_string(&r).unwrap())
+                    .unwrap(),
+                r
+            );
+        }
+        assert!("unknown".parse::<ArenaRejectReason>().is_err());
+    }
+
+    #[test]
+    fn curation_anchor_window_and_config_routing() {
+        let d1 = TradeDate::from_ymd(2021, 1, 4).unwrap();
+        let d2 = TradeDate::from_ymd(2024, 12, 31).unwrap();
+        assert!(CurationAnchorWindow::new(d1, d2).is_ok());
+        assert!(CurationAnchorWindow::new(d1, d1).is_ok());
+        assert!(CurationAnchorWindow::new(d2, d1).is_err());
+
+        let mut cfg = CurationAnchorConfig::default();
+        assert!(cfg.validate().is_ok());
+        let json = serde_json::to_string(&cfg).unwrap();
+        assert_eq!(
+            serde_json::from_str::<CurationAnchorConfig>(&json).unwrap(),
+            cfg
+        );
+
+        assert_eq!(
+            cfg.window_for(MarketDomain::CnA, AssetScope::StockOnly),
+            Some(cfg.cn_a_stock)
+        );
+        assert_eq!(
+            cfg.window_for(MarketDomain::CnA, AssetScope::Universal),
+            Some(cfg.cn_a_stock)
+        );
+        assert_eq!(
+            cfg.window_for(MarketDomain::CnA, AssetScope::EtfOnly),
+            Some(cfg.cn_a_etf)
+        );
+        assert_eq!(
+            cfg.window_for(MarketDomain::Crypto, AssetScope::Universal),
+            Some(cfg.crypto)
+        );
+
+        cfg.crypto = CurationAnchorWindow {
+            start_date: d2,
+            end_date: d1,
+        };
+        assert!(cfg.validate().is_err());
+    }
+}

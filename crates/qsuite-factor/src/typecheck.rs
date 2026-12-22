@@ -70,8 +70,49 @@ pub struct ExprType {
     pub shape: Shape,
     pub value_type: ValueType,
 }
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ExprEquivalence {
+    Exact,
+    OrientedAlgebraic,
+    SignFlipped,
+    RankWrapper,
+}
+
+impl ExprEquivalence {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Exact => "exact",
+            Self::OrientedAlgebraic => "oriented_algebraic",
+            Self::SignFlipped => "sign_flipped",
+            Self::RankWrapper => "rank_wrapper",
+        }
+    }
+}
+
+impl std::fmt::Display for ExprEquivalence {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for ExprEquivalence {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "exact" => Ok(Self::Exact),
+            "oriented_algebraic" => Ok(Self::OrientedAlgebraic),
+            "sign_flipped" => Ok(Self::SignFlipped),
+            "rank_wrapper" => Ok(Self::RankWrapper),
+            other => Err(format!("invalid ExprEquivalence: {other}")),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CheckedFactor {
+    pub market: MarketDomain,
+    pub expr_toml: String,
     pub asset_scope: AssetScope,
     pub field_groups: Vec<&'static str>,
     pub oriented_canonical_hash: String,
@@ -1021,6 +1062,51 @@ pub fn check_factor_for_market(
     spec: &FactorSpec,
     market: MarketDomain,
 ) -> Result<CheckedFactor, FactorError> {
+    check_factor_for_market_with_raw(spec, market, None)
+}
+
+/// Parses and type-checks an expression TOML string for `market`.
+pub fn compile_expr(market: MarketDomain, expr_toml: &str) -> Result<CheckedFactor, FactorError> {
+    let spec = FactorSpec::parse_toml(expr_toml)?;
+    check_factor_for_market_with_raw(&spec, market, Some(expr_toml.to_owned()))
+}
+
+/// Parses, applies parameter overrides, and type-checks an expression TOML string for `market`.
+pub fn compile_expr_with_overrides(
+    market: MarketDomain,
+    expr_toml: &str,
+    overrides: &[(String, String)],
+) -> Result<CheckedFactor, FactorError> {
+    let spec = FactorSpec::parse_toml(expr_toml)?.with_param_overrides(overrides)?;
+    check_factor_for_market_with_raw(&spec, market, Some(expr_toml.to_owned()))
+}
+
+/// Classifies the algebraic equivalence relationship between two compiled factors.
+/// Returns `None` when the factors target different markets or are algebraically distinct.
+pub fn classify_equivalence(a: &CheckedFactor, b: &CheckedFactor) -> Option<ExprEquivalence> {
+    if a.market != b.market {
+        return None;
+    }
+    if a.expr_hash == b.expr_hash {
+        return Some(ExprEquivalence::Exact);
+    }
+    if a.oriented_canonical_hash == b.oriented_canonical_hash {
+        return Some(ExprEquivalence::OrientedAlgebraic);
+    }
+    if a.canonical_hash == b.canonical_hash {
+        return Some(ExprEquivalence::SignFlipped);
+    }
+    if a.rank_equiv_hash == b.rank_equiv_hash {
+        return Some(ExprEquivalence::RankWrapper);
+    }
+    None
+}
+
+fn check_factor_for_market_with_raw(
+    spec: &FactorSpec,
+    market: MarketDomain,
+    expr_toml: Option<String>,
+) -> Result<CheckedFactor, FactorError> {
     let defaults = Program::compile_for_market(spec, &spec.default_params, market)?;
     let uses = crate::engine::reachable_uses_for_market(&defaults, market);
     let has_standard_windows = defaults.nodes.iter().zip(&uses).all(|(node, &count)| {
@@ -1086,6 +1172,8 @@ pub fn check_factor_for_market(
         .any(|node| matches!(node.instruction, Instruction::Call(Op::TsSma, _)));
     let node = &program.nodes[program.output];
     Ok(CheckedFactor {
+        market,
+        expr_toml: expr_toml.unwrap_or_else(|| spec.to_toml()),
         asset_scope,
         field_groups,
         oriented_canonical_hash: hex(arena.nodes[root].hash),

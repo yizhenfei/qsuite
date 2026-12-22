@@ -35,6 +35,7 @@ pub use panel::{
 pub use parser::{SYNTAX_OPERATORS, SyntaxOperatorSpec, parse_expr};
 pub use spec::{AstComplexity, FactorSpec, StepDef, measure_complexity};
 pub use typecheck::{
-    AssetScope, CheckedFactor, ExprType, Shape, ValueType, check_factor, check_factor_for_market,
+    AssetScope, CheckedFactor, ExprEquivalence, ExprType, Shape, ValueType, check_factor,
+    check_factor_for_market, classify_equivalence, compile_expr, compile_expr_with_overrides,
     dsl_typing_rules, max_window_for_market,
 };
