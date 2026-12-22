@@ -3,8 +3,8 @@ use crate::{
     BacktestRunSummary, BacktestStoreError as Error, StoredBacktestTrade, types::equity_from_row,
     workbench::*,
 };
-use rusqlite::{Connection, OptionalExtension, params};
-use std::collections::HashSet;
+use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
+use std::collections::{BTreeMap, HashSet};
 
 const RUN_TASK_SUBQUERY: &str = "(SELECT CASE
         WHEN count(bt.task_id) = 0 THEN NULL
@@ -148,6 +148,56 @@ fn run_order_clause(alias: &str, sort: BacktestRunSort, order: BacktestSortOrder
 }
 
 impl BacktestStore {
+    pub fn list_equity_curves_by_run_ids_in_study(
+        &self,
+        study: i64,
+        max: i32,
+        run_ids: &[i64],
+    ) -> Result<BTreeMap<i64, Vec<qsuite_factor_types::backtest::DailyEquityRow>>> {
+        let mut unique = Vec::with_capacity(run_ids.len());
+        let mut seen = HashSet::with_capacity(run_ids.len());
+        for &id in run_ids {
+            if seen.insert(id) {
+                unique.push(id);
+            }
+        }
+        if unique.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        let db = self.pool.read();
+        let tx = db.unchecked_transaction()?;
+        let mut out: BTreeMap<i64, Vec<qsuite_factor_types::backtest::DailyEquityRow>> =
+            BTreeMap::new();
+        // Chunk IN (...) clauses so arbitrarily large queries stay under SQLite's variable limit.
+        for chunk in unique.chunks(500) {
+            let placeholders = std::iter::repeat_n("?", chunk.len())
+                .collect::<Vec<_>>()
+                .join(",");
+            let sql = format!(
+                "SELECT e.*
+                 FROM backtest_equity e
+                 INNER JOIN backtest_runs r ON r.id = e.run_id
+                 WHERE r.study_id = ? AND r.segment_seq <= ? AND e.run_id IN ({placeholders})
+                 ORDER BY e.run_id ASC, e.trade_date ASC"
+            );
+            let mut bind: Vec<rusqlite::types::Value> = Vec::with_capacity(2 + chunk.len());
+            bind.push(study.into());
+            bind.push(max.into());
+            for &id in chunk {
+                bind.push(id.into());
+            }
+            let mut stmt = tx.prepare(&sql)?;
+            let rows = stmt.query_map(params_from_iter(bind), |r| {
+                Ok((r.get::<_, i64>("run_id")?, equity_from_row(r)?))
+            })?;
+            for row in rows {
+                let (run_id, entry) = row?;
+                out.entry(run_id).or_default().push(entry);
+            }
+        }
+        Ok(out)
+    }
+
     pub fn list_runs_page_in_study(
         &self,
         study: i64,

@@ -6112,6 +6112,132 @@ async fn experiment_assets_leaderboard_resolve_compare_and_meta_http() {
     )
     .await;
 
+    // Seed equity curves so report & compare-targets return full diagnostics & correlation matrices
+    m.db_pool()
+        .write_tx(|tx| -> Result<(), qsuite_jobs::JobsError> {
+            let rows = [
+                (101i64, "2024-01-02", "1010000", 0.01f64, "800000", "3000"),
+                (101, "2024-01-03", "1030200", 0.02, "820000", "3030"),
+                (101, "2024-01-04", "1019898", -0.01, "810000", "3000"),
+                (102, "2024-01-02", "1020000", 0.02, "750000", "3000"),
+                (102, "2024-01-03", "1009800", -0.01, "740000", "3030"),
+                (102, "2024-01-04", "1040094", 0.03, "760000", "3000"),
+                (103, "2024-01-02", "1015000", 0.015, "900000", "3000"),
+                (103, "2024-01-03", "1035300", 0.02, "910000", "3030"),
+                (103, "2024-01-04", "1066359", 0.03, "920000", "3000"),
+            ];
+            for (rid, dt, eq, ret, mv, bclose) in rows {
+                tx.execute(
+                    "INSERT OR REPLACE INTO backtest_equity(
+                        run_id, trade_date, cash, market_value, total_equity,
+                        daily_return, benchmark_close, benchmark_nav, drawdown,
+                        position_count, turnover_amount, unrealized_pnl, margin_used, cumulative_funding
+                     ) VALUES (?1,?2,'200000',?3,?4,?5,?6,1.0,0.0,5,'0','0','0','0')",
+                    rusqlite::params![rid, dt, mv, eq, ret, bclose],
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+
+    // Seed gzipped CAS archive logs for run 103 (with missing rolling log file) to verify fallback.
+    let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    std::io::Write::write_all(
+        &mut gz,
+        b"[2024-01-02 Open WARN] cas warn\n[2024-01-02 Close INFO] [RISK_SUMMARY] ok\n",
+    )
+    .unwrap();
+    let gz_bytes = gz.finish().unwrap();
+    let log_hash = qsuite_storage::blobs::put_blob(&m.layout().blobs_dir(), &gz_bytes).unwrap();
+    let pos_hash = "0".repeat(64);
+    m.db_pool()
+        .write_tx(|tx| -> Result<(), qsuite_jobs::JobsError> {
+            tx.execute(
+                "INSERT INTO tasks(kind,title,study_id,priority,status,created_at,enqueued_at,updated_at) VALUES('backtest','bt_103',?1,2,'completed','2026-01-01','2026-01-01','2026-01-01')",
+                [sid],
+            )?;
+            let bt_tid = tx.last_insert_rowid();
+            tx.execute(
+                "INSERT INTO backtest_tasks(task_id,study_id,segment_seq,strategy_id,strategy_build_id,request_json,run_id) VALUES(?1,?2,1,1,1,'{}',103)",
+                rusqlite::params![bt_tid, sid],
+            )?;
+            tx.execute(
+                "INSERT INTO backtest_archives(run_id,position_parts,log_parts) VALUES(103,1,1)",
+                [],
+            )?;
+            tx.execute(
+                "INSERT INTO backtest_archive_chunks(run_id,part,blob_sha256) VALUES(103,0,?1),(103,1,?2)",
+                rusqlite::params![pos_hash, log_hash],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let run_logs = get(&r, &format!("/api/studies/{sid}/backtests/103/logs")).await;
+    assert!(
+        run_logs["content"]
+            .as_str()
+            .is_some_and(|s| s.contains("cas warn") && s.contains("[RISK_SUMMARY]")),
+        "{run_logs}"
+    );
+
+    // Report endpoint: single with monthly+top_dd, group, 404, 400 on invalid top_dd
+    let rep_single = get(
+        &r,
+        &format!("/api/studies/{sid}/backtests/report/solo_one?monthly=true&top_dd=3"),
+    )
+    .await;
+    assert_eq!(rep_single["kind"], "single");
+    assert!(
+        rep_single["monthly"]
+            .as_array()
+            .is_some_and(|a| !a.is_empty())
+    );
+    assert!(rep_single["reject_stats"].is_object());
+    assert_eq!(rep_single["log_diagnostics"]["source"], "archive");
+    assert_eq!(rep_single["log_diagnostics"]["warn_count"], 1);
+    assert_eq!(rep_single["log_diagnostics"]["risk_summary_total"], 1);
+    assert!(rep_single["index_exposures"].is_object());
+
+    let rep_group = get(
+        &r,
+        &format!(
+            "/api/studies/{sid}/backtests/report/g:{}?monthly=true",
+            &gid[..10]
+        ),
+    )
+    .await;
+    assert_eq!(rep_group["kind"], "group");
+    assert_eq!(rep_group["composite"]["overlap_days"], 3);
+    assert!(
+        rep_group["yearly"]
+            .as_array()
+            .is_some_and(|a| !a.is_empty())
+    );
+    assert!(
+        rep_group["monthly"]
+            .as_array()
+            .is_some_and(|a| !a.is_empty())
+    );
+
+    api(
+        &r,
+        Method::GET,
+        &format!("/api/studies/{sid}/backtests/report/nonexistent"),
+        None,
+        StatusCode::NOT_FOUND,
+    )
+    .await;
+    for bad_dd in [0, 21] {
+        api(
+            &r,
+            Method::GET,
+            &format!("/api/studies/{sid}/backtests/report/solo_one?top_dd={bad_dd}"),
+            None,
+            StatusCode::BAD_REQUEST,
+        )
+        .await;
+    }
+
     // Compare targets valid + invalid (<2 targets)
     let cmp = get(
         &r,
@@ -6119,6 +6245,22 @@ async fn experiment_assets_leaderboard_resolve_compare_and_meta_http() {
     )
     .await;
     assert_eq!(cmp["rows"].as_array().unwrap().len(), 2);
+    assert_eq!(cmp["overlap_days"], 3);
+    assert_eq!(
+        cmp["correlation_matrix"]["ids"].as_array().unwrap().len(),
+        2
+    );
+    assert_eq!(cmp["correlation_matrix"]["pair_overlap_days"][0][1], 3);
+    let non_base = cmp["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["is_baseline"] == false)
+        .unwrap();
+    assert_eq!(non_base["excess_vs_baseline"]["overlap_days"], 3);
+    assert!(non_base["utilization"].is_object());
+    assert!(non_base["total_rejected"].is_number());
+    assert!(non_base["index_exposures"].is_object());
     api(
         &r,
         Method::GET,

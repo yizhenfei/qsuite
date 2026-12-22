@@ -795,7 +795,19 @@ impl JobManager {
                 store.resolve_run_task_id_in_study(study.id, study.current_segment_seq, run_id)?;
             manager.visible_task(&store, &study_target, task_id)?;
             let path = manager.backtest_task_log_path(task_id);
-            job_logs::read_logs(&path, offset, limit)
+            let chunk = job_logs::read_logs(&path, offset, limit)?;
+            if chunk.file_size == 0
+                && let Some(archived) = manager.read_archived_run_logs_chunk(
+                    study.id,
+                    study.current_segment_seq,
+                    run_id,
+                    offset,
+                    limit,
+                )?
+            {
+                return Ok(archived);
+            }
+            Ok(chunk)
         })
         .await
     }

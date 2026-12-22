@@ -409,6 +409,47 @@ fn archive_matches_run_visibility_commits_atomically_and_releases_references() {
     )
     .unwrap();
     assert!(db.archive_chunk_in_study(1, 2, id, "positions", 0).is_err());
+    // Batch log hashes & equity curves respect study/segment visibility and detect missing log chunks.
+    assert!(
+        db.archive_log_hashes_by_run_ids_in_study(1, 2, &[])
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        db.list_equity_curves_by_run_ids_in_study(1, 2, &[])
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        db.archive_log_hashes_by_run_ids_in_study(1, 2, &[id, id, other])
+            .unwrap()
+            .get(&id),
+        Some(&vec!["c".repeat(64)])
+    );
+    assert!(
+        !db.archive_log_hashes_by_run_ids_in_study(1, 1, &[id])
+            .unwrap()
+            .contains_key(&id)
+    );
+    assert!(
+        !db.archive_log_hashes_by_run_ids_in_study(1, 2, &[other])
+            .unwrap()
+            .contains_key(&other)
+    );
+    assert!(
+        !db.list_equity_curves_by_run_ids_in_study(1, 1, &[id])
+            .unwrap()
+            .contains_key(&id)
+    );
+    conn.execute(
+        "DELETE FROM backtest_archive_chunks WHERE run_id=? AND part=2",
+        [id],
+    )
+    .unwrap();
+    assert!(
+        db.archive_log_hashes_by_run_ids_in_study(1, 2, &[id])
+            .is_err()
+    );
     db.delete_run_in_study(1, 2, id).unwrap();
     assert!(
         BacktestStore::active_archive_hashes_in(&conn)

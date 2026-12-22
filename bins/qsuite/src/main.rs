@@ -150,32 +150,57 @@ fn run(cli: Cli) -> Result<(String, bool)> {
     enum OutputFormat {
         Json,
         Compare,
+        CompareMarkdown,
         Sweep,
         Holdout,
         Experiments,
         Report,
+        ReportMarkdown,
         StrategyCheck,
         PrettyJson,
     }
     let json_flag = cli.json;
-    let output_format = if json_flag {
-        OutputFormat::Json
-    } else {
-        match &cli.command {
-            Command::Backtest(backtest::Backtest::Compare { .. }) => OutputFormat::Compare,
-            Command::Backtest(backtest::Backtest::Sweep { .. }) => OutputFormat::Sweep,
-            Command::Backtest(
-                backtest::Backtest::HoldoutList { .. }
-                | backtest::Backtest::Replay { wait: true, .. },
-            ) => OutputFormat::Holdout,
-            Command::Backtest(backtest::Backtest::List {
-                expand_phases: false,
-                ..
-            }) => OutputFormat::Experiments,
-            Command::Backtest(backtest::Backtest::Report { .. }) => OutputFormat::Report,
-            Command::Strategy(strategy::Strategy::Check { .. }) => OutputFormat::StrategyCheck,
-            _ => OutputFormat::PrettyJson,
+    let resolve_report_format = |fmt: Option<enums::ReportFormatArg>,
+                                 md: OutputFormat,
+                                 tbl: OutputFormat|
+     -> Result<OutputFormat> {
+        if json_flag {
+            if let Some(f) = fmt
+                && f != enums::ReportFormatArg::Json
+            {
+                return Err(CliError::invalid_argument(format!(
+                    "--json conflicts with --format {f}"
+                ))
+                .into());
+            }
+            return Ok(OutputFormat::Json);
         }
+        Ok(match fmt {
+            Some(enums::ReportFormatArg::Json) => OutputFormat::Json,
+            Some(enums::ReportFormatArg::Markdown) => md,
+            Some(enums::ReportFormatArg::Table) | None => tbl,
+        })
+    };
+    let output_format = match &cli.command {
+        Command::Backtest(backtest::Backtest::Compare { format, .. }) => resolve_report_format(
+            *format,
+            OutputFormat::CompareMarkdown,
+            OutputFormat::Compare,
+        )?,
+        Command::Backtest(backtest::Backtest::Report { format, .. }) => {
+            resolve_report_format(*format, OutputFormat::ReportMarkdown, OutputFormat::Report)?
+        }
+        _ if json_flag => OutputFormat::Json,
+        Command::Backtest(backtest::Backtest::Sweep { .. }) => OutputFormat::Sweep,
+        Command::Backtest(
+            backtest::Backtest::HoldoutList { .. } | backtest::Backtest::Replay { wait: true, .. },
+        ) => OutputFormat::Holdout,
+        Command::Backtest(backtest::Backtest::List {
+            expand_phases: false,
+            ..
+        }) => OutputFormat::Experiments,
+        Command::Strategy(strategy::Strategy::Check { .. }) => OutputFormat::StrategyCheck,
+        _ => OutputFormat::PrettyJson,
     };
     let sweep_cmd = matches!(
         &cli.command,
@@ -215,10 +240,12 @@ fn run(cli: Cli) -> Result<(String, bool)> {
                 backtest::table(&v)
             }
         }
+        OutputFormat::CompareMarkdown => backtest::compare_targets_markdown(&v),
         OutputFormat::Sweep => backtest::sweep_table(&v),
         OutputFormat::Holdout => backtest::holdout_pairs_table(&v),
         OutputFormat::Experiments => backtest::experiments_table(&v),
         OutputFormat::Report => backtest::report_table(&v),
+        OutputFormat::ReportMarkdown => backtest::report_markdown(&v),
         OutputFormat::StrategyCheck => strategy::check_table(&v),
         OutputFormat::PrettyJson => format!("{v:#}\n"),
     };

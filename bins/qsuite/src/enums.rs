@@ -138,6 +138,12 @@ cli_enum!(ExportFormatArg {
     Csv => "csv",
 });
 
+cli_enum!(ReportFormatArg {
+    Table => "table",
+    Markdown => "markdown",
+    Json => "json",
+});
+
 cli_enum!(StudyStatusArg {
     Active => "active",
     Completed => "completed",
@@ -250,6 +256,7 @@ mod tests {
         assert_enum_all_matches_variants::<ExecPriceArg>(ExecPriceArg::ALL);
         assert_enum_all_matches_variants::<PositionModeArg>(PositionModeArg::ALL);
         assert_enum_all_matches_variants::<ExportFormatArg>(ExportFormatArg::ALL);
+        assert_enum_all_matches_variants::<ReportFormatArg>(ReportFormatArg::ALL);
         assert_enum_all_matches_variants::<StudyStatusArg>(StudyStatusArg::ALL);
         assert_enum_all_matches_variants::<RangeStatusArg>(RangeStatusArg::ALL);
         assert_enum_all_matches_variants::<CombineStatusArg>(CombineStatusArg::ALL);

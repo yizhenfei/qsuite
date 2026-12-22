@@ -57,6 +57,7 @@ fn delta(a: &Value, b: &Value) -> Option<f64> {
     difference.is_finite().then_some(difference)
 }
 
+#[cfg(test)]
 pub(super) fn comparison(mut items: Value, a: i64, b: i64) -> Result<Value> {
     let rows = items
         .as_array_mut()

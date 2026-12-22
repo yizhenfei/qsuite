@@ -52,7 +52,9 @@ pub use gp::{GpMiningRunDetailResponse, StartGpRun, gp_status_filter_valid};
 pub use gru::{GruLiveProgress, StartGruRun};
 pub use study_data::*;
 mod background;
+mod backtest_report;
 mod backtests;
+pub use backtest_report::*;
 mod control;
 pub use control::{
     AutoscalerEventDto, AutoscalerEventPageDto, SystemAlertDto, SystemAlertPageDto, TaskAction,

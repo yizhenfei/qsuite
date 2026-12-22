@@ -127,7 +127,7 @@ fn is_expired(expires_at: &str) -> bool {
         .unwrap_or(true)
 }
 
-fn resolve_unlocked_end(
+pub(super) fn resolve_unlocked_end(
     study: &qsuite_factor_store::StudyRecord,
     calendar_last: TradeDate,
 ) -> Result<(i32, TradeDate)> {
