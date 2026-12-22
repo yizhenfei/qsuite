@@ -1,0 +1,736 @@
+use std::collections::BTreeMap;
+
+use qsuite_core::{
+    FutureContract, FutureContractId, FutureDailyBar, FutureDominant, FutureProduct, SecurityInfo,
+    TradeDate,
+};
+use qsuite_store::DataStore;
+use qsuite_strategy_sdk::{
+    BarCloseContext, BarOpenContext, BaseContext, BeforeTradingContext,
+    FutureProduct as SdkFutureProduct, Money, OrderRequest, OrderType, PositionSide, Side,
+    Strategy, StrategyMeta, StrategyResult, Symbol, TradingContext,
+};
+use rust_decimal::Decimal;
+
+use super::{STOCK, bar, d, day, fixture, id, stock};
+use crate::{
+    BacktestConfig, BacktestEngine, BacktestError, SettlementEvent, SubPortfolioConfig,
+    SubPortfolioKind,
+};
+
+fn if_contract(code: &str, list: &str, delist: &str) -> FutureContract {
+    let cid: FutureContractId = code.parse().unwrap();
+    let delist_date = day(delist);
+    FutureContract {
+        contract_id: cid,
+        product: cid.product(),
+        underlying_index: cid.product().underlying_index(),
+        name: format!("Test {code}"),
+        multiplier: cid.product().default_multiplier(),
+        tick_size: cid.product().default_tick_size(),
+        list_date: day(list),
+        delist_date,
+        last_delivery_date: delist_date,
+    }
+}
+
+fn fbar(
+    code: &str,
+    date: TradeDate,
+    pre_settle: &str,
+    open: &str,
+    close: &str,
+    settle: &str,
+    (limit_down, limit_up): (&str, &str),
+) -> FutureDailyBar {
+    let (ps, op, cl, st, ld, lu) = (
+        d(pre_settle),
+        d(open),
+        d(close),
+        d(settle),
+        d(limit_down),
+        d(limit_up),
+    );
+    FutureDailyBar {
+        contract_id: code.parse().unwrap(),
+        trade_date: date,
+        pre_close: ps,
+        pre_settle: ps,
+        open: op,
+        high: op.max(cl).max(st),
+        low: op.min(cl).min(st),
+        close: cl,
+        settle: st,
+        volume: 1000,
+        amount: st * d("300000"),
+        open_interest: 5000,
+        limit_up: lu,
+        limit_down: ld,
+    }
+}
+
+fn futures_store(
+    dates: &[TradeDate],
+    contracts: &[FutureContract],
+    bars: &BTreeMap<i32, Vec<FutureDailyBar>>,
+    dominant: &[FutureDominant],
+) -> (tempfile::TempDir, DataStore, SecurityInfo) {
+    let sec = stock();
+    let stock_bars = dates
+        .iter()
+        .map(|&dt| {
+            let mut b = bar(&sec, dt, "10.00", "10.00");
+            b.volume = 10_000;
+            b.amount = b.close * Decimal::from(10_000);
+            b
+        })
+        .collect::<Vec<_>>();
+    let (dir, store) = fixture(dates, vec![sec.clone()], stock_bars, Vec::new());
+    store.publish_future_contract(contracts).unwrap();
+    store.publish_future_daily_bar(bars).unwrap();
+    store.publish_future_dominant(dominant).unwrap();
+    (dir, store, sec)
+}
+
+#[test]
+fn config_validation_rejects_invalid_subportfolios_and_future_rates() {
+    let mut cfg = BacktestConfig::new(day("2024-01-02"), day("2024-01-05"));
+    assert_eq!(cfg.effective_subportfolios().len(), 1);
+    assert!(!cfg.has_futures_subportfolio());
+    assert!(cfg.validate().is_ok());
+
+    // Sum mismatch.
+    cfg.initial_cash = d("1000000");
+    cfg.subportfolios = vec![SubPortfolioConfig {
+        kind: SubPortfolioKind::Stock,
+        initial_cash: d("500000"),
+    }];
+    assert!(matches!(
+        cfg.validate(),
+        Err(BacktestError::InvalidConfig(_))
+    ));
+
+    // Negative subportfolio cash.
+    cfg.subportfolios = vec![
+        SubPortfolioConfig {
+            kind: SubPortfolioKind::Stock,
+            initial_cash: d("1100000"),
+        },
+        SubPortfolioConfig {
+            kind: SubPortfolioKind::IndexFutures,
+            initial_cash: d("-100000"),
+        },
+    ];
+    assert!(matches!(
+        cfg.validate(),
+        Err(BacktestError::InvalidConfig(_))
+    ));
+
+    // Too many subportfolios (> 8).
+    cfg.initial_cash = d("9000");
+    cfg.subportfolios = (0..9)
+        .map(|_| SubPortfolioConfig {
+            kind: SubPortfolioKind::Stock,
+            initial_cash: d("1000"),
+        })
+        .collect();
+    assert!(matches!(
+        cfg.validate(),
+        Err(BacktestError::InvalidConfig(_))
+    ));
+
+    // maintenance > initial margin.
+    let mut bad_margin = BacktestConfig::new(day("2024-01-02"), day("2024-01-05"));
+    bad_margin.future_margin_rate = d("0.10");
+    bad_margin.future_maintenance_margin_rate = d("0.12");
+    assert!(matches!(
+        bad_margin.validate(),
+        Err(BacktestError::InvalidConfig(_))
+    ));
+
+    // Zero maintenance margin.
+    bad_margin.future_maintenance_margin_rate = Decimal::ZERO;
+    assert!(matches!(
+        bad_margin.validate(),
+        Err(BacktestError::InvalidConfig(_))
+    ));
+}
+
+#[test]
+fn futures_subportfolio_requires_futures_tables() {
+    let dates = vec![day("2024-01-02"), day("2024-01-03")];
+    let sec = stock();
+    let (_dir, store) = fixture(
+        &dates,
+        vec![sec.clone()],
+        vec![bar(&sec, dates[0], "10", "10")],
+        Vec::new(),
+    );
+
+    struct Noop;
+    impl Strategy for Noop {
+        type Params = qsuite_strategy_sdk::NoParams;
+        fn metadata(&self) -> StrategyMeta {
+            StrategyMeta {
+                name: "noop".into(),
+                version: "1.0.0".into(),
+                description: "noop".into(),
+            }
+        }
+    }
+    let mut cfg = BacktestConfig::new(dates[0], dates[1]);
+    cfg.benchmark = None;
+    cfg.initial_cash = d("1000000");
+    cfg.subportfolios = vec![
+        SubPortfolioConfig {
+            kind: SubPortfolioKind::Stock,
+            initial_cash: d("700000"),
+        },
+        SubPortfolioConfig {
+            kind: SubPortfolioKind::IndexFutures,
+            initial_cash: d("300000"),
+        },
+    ];
+    let err = BacktestEngine::run_with_log_writer::<_, Vec<u8>>(
+        &store,
+        cfg,
+        &mut Noop,
+        &BTreeMap::new(),
+        None,
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("future_contract"));
+}
+
+#[test]
+fn dual_subportfolio_mtm_close_priority_transfer_mismatch_and_dominant_mask() {
+    let d0 = day("2024-01-02");
+    let d1 = day("2024-01-03");
+    let d2 = day("2024-01-04");
+    let dates = vec![d0, d1, d2];
+    let contracts = vec![
+        if_contract("IF2403.CCFX", "2023-07-24", "2024-03-15"),
+        if_contract("IF2406.CCFX", "2023-10-23", "2024-06-21"),
+    ];
+    let mut bars = BTreeMap::new();
+    bars.insert(
+        2024,
+        vec![
+            fbar(
+                "IF2403.CCFX",
+                d0,
+                "3500",
+                "3500",
+                "3520",
+                "3510",
+                ("3150", "3850"),
+            ),
+            fbar(
+                "IF2406.CCFX",
+                d0,
+                "3480",
+                "3480",
+                "3490",
+                "3485",
+                ("3132", "3828"),
+            ),
+            fbar(
+                "IF2403.CCFX",
+                d1,
+                "3510",
+                "3510",
+                "3490",
+                "3480",
+                ("3159", "3861"),
+            ),
+            fbar(
+                "IF2406.CCFX",
+                d1,
+                "3485",
+                "3485",
+                "3470",
+                "3470",
+                ("3136.6", "3833.4"),
+            ),
+            fbar(
+                "IF2403.CCFX",
+                d2,
+                "3480",
+                "3480",
+                "3460",
+                "3460",
+                ("3132", "3828"),
+            ),
+            fbar(
+                "IF2406.CCFX",
+                d2,
+                "3470",
+                "3470",
+                "3455",
+                "3455",
+                ("3123", "3817"),
+            ),
+        ],
+    );
+    // Switch dominant from IF2403 to IF2406 on d1: BeforeTrading on d1 must still see IF2403 (T-1)!
+    let dominant = vec![
+        FutureDominant {
+            product: FutureProduct::If,
+            trade_date: d0,
+            dominant_contract_id: "IF2403.CCFX".parse().unwrap(),
+        },
+        FutureDominant {
+            product: FutureProduct::If,
+            trade_date: d1,
+            dominant_contract_id: "IF2406.CCFX".parse().unwrap(),
+        },
+        FutureDominant {
+            product: FutureProduct::If,
+            trade_date: d2,
+            dominant_contract_id: "IF2406.CCFX".parse().unwrap(),
+        },
+    ];
+    let (_dir, store, _sec) = futures_store(&dates, &contracts, &bars, &dominant);
+
+    #[derive(Default)]
+    struct HedgeStrat {
+        dom_d1_pre: Option<Symbol>,
+        dom_d1_open: Option<Symbol>,
+        dom_d1_close: Option<Symbol>,
+        transfer_err: Option<String>,
+        saw_pre_mask: bool,
+    }
+    impl Strategy for HedgeStrat {
+        type Params = qsuite_strategy_sdk::NoParams;
+        fn metadata(&self) -> StrategyMeta {
+            StrategyMeta {
+                name: "hedge_test".into(),
+                version: "1.0.0".into(),
+                description: "dual subportfolio test".into(),
+            }
+        }
+        fn on_before_trading(&mut self, ctx: &mut BeforeTradingContext<'_>) -> StrategyResult<()> {
+            let if2403 = Symbol::from_str("IF2403.CCFX");
+            let stock_sym = Symbol::from_str(STOCK);
+            match ctx.trade_day_index() {
+                0 => {
+                    assert!(ctx.future_bar(if2403).is_some());
+                    assert_eq!(ctx.future_history(if2403, 5).len(), 0);
+                    self.saw_pre_mask = true;
+                    // Valid cash transfer: Stock(0) -> IndexFutures(1) 50,000
+                    ctx.transfer_cash(0, 1, Money::cny_yuan(50_000))?;
+                    self.transfer_err = ctx.transfer_cash(0, 1, Money::cny_yuan(50_000_000)).err();
+                    // Buy 100 shares in Stock(0).
+                    ctx.submit_order_in(
+                        0,
+                        &OrderRequest::new(
+                            stock_sym,
+                            Side::Buy,
+                            qsuite_strategy_sdk::Qty::shares(100),
+                            OrderType::Market,
+                        ),
+                    )?;
+                    // Open 1 Short IF2403 in IndexFutures(1).
+                    ctx.submit_order_in(
+                        1,
+                        &OrderRequest::future_open(
+                            if2403,
+                            PositionSide::Short,
+                            1,
+                            OrderType::Market,
+                        ),
+                    )?;
+                    // Mismatch: send future to Stock(0) and stock to IndexFutures(1) and out-of-range sub.
+                    ctx.submit_order_in(
+                        0,
+                        &OrderRequest::future_open(
+                            if2403,
+                            PositionSide::Short,
+                            1,
+                            OrderType::Market,
+                        ),
+                    )?;
+                    ctx.submit_order_in(
+                        1,
+                        &OrderRequest::new(
+                            stock_sym,
+                            Side::Buy,
+                            qsuite_strategy_sdk::Qty::shares(100),
+                            OrderType::Market,
+                        ),
+                    )?;
+                    ctx.submit_order_in(
+                        5,
+                        &OrderRequest::future_open(
+                            if2403,
+                            PositionSide::Short,
+                            1,
+                            OrderType::Market,
+                        ),
+                    )?;
+                    // InsufficientMargin: try to open 100 lots.
+                    ctx.submit_order_in(
+                        1,
+                        &OrderRequest::future_open(
+                            if2403,
+                            PositionSide::Short,
+                            100,
+                            OrderType::Market,
+                        ),
+                    )?;
+                }
+                1 => {
+                    self.dom_d1_pre = ctx.dominant_future(SdkFutureProduct::If);
+                    // Open 1 more Short today (now 1 yesterday + 1 today) then close 1 (must close yesterday first -> 0.23 bps fee!).
+                    ctx.submit_order_in(
+                        1,
+                        &OrderRequest::future_open(
+                            if2403,
+                            PositionSide::Short,
+                            1,
+                            OrderType::Market,
+                        ),
+                    )?;
+                    ctx.submit_order_in(
+                        1,
+                        &OrderRequest::future_close(
+                            if2403,
+                            PositionSide::Short,
+                            1,
+                            OrderType::Market,
+                        ),
+                    )?;
+                }
+                2 => {
+                    // Close remaining 1 lot.
+                    ctx.submit_order_in(
+                        1,
+                        &OrderRequest::future_close(
+                            if2403,
+                            PositionSide::Short,
+                            1,
+                            OrderType::Market,
+                        ),
+                    )?;
+                    // Over-close rejected with InsufficientSellableQty.
+                    ctx.submit_order_in(
+                        1,
+                        &OrderRequest::future_close(
+                            if2403,
+                            PositionSide::Short,
+                            5,
+                            OrderType::Market,
+                        ),
+                    )?;
+                }
+                _ => {}
+            }
+            Ok(())
+        }
+        fn on_bar_open(&mut self, ctx: &mut BarOpenContext<'_>) -> StrategyResult<()> {
+            if ctx.trade_day_index() == 1 {
+                self.dom_d1_open = ctx.dominant_future(SdkFutureProduct::If);
+            }
+            Ok(())
+        }
+        fn on_bar_close(&mut self, ctx: &mut BarCloseContext<'_>) -> StrategyResult<()> {
+            if ctx.trade_day_index() == 1 {
+                self.dom_d1_close = ctx.dominant_future(SdkFutureProduct::If);
+                assert_eq!(ctx.future_positions(1).len(), 1);
+                assert_eq!(
+                    ctx.future_positions(1)[0].total_qty,
+                    qsuite_strategy_sdk::Qty::shares(1)
+                );
+            }
+            Ok(())
+        }
+    }
+
+    let mut cfg = BacktestConfig::new(d0, d2);
+    cfg.benchmark = None;
+    cfg.initial_cash = d("1000000");
+    cfg.slippage_bps = Decimal::ZERO;
+    cfg.slippage_ticks = 0;
+    cfg.future_slippage_ticks = 0;
+    cfg.future_margin_rate = d("0.12");
+    cfg.future_maintenance_margin_rate = d("0.08");
+    cfg.subportfolios = vec![
+        SubPortfolioConfig {
+            kind: SubPortfolioKind::Stock,
+            initial_cash: d("700000"),
+        },
+        SubPortfolioConfig {
+            kind: SubPortfolioKind::IndexFutures,
+            initial_cash: d("300000"),
+        },
+    ];
+    let market = crate::MarketView::load(&store, d0, d2, 0).unwrap();
+    let mut strat = HedgeStrat::default();
+    let mut pos_csv = Vec::new();
+    let res = BacktestEngine::run_with_outputs::<_, Vec<u8>>(
+        market,
+        cfg,
+        &mut strat,
+        &BTreeMap::new(),
+        (None, Some(&mut pos_csv)),
+        None,
+        None,
+    )
+    .unwrap();
+
+    // Anti-look-ahead dominant future: T-1 on BeforeTrading & OnBarOpen, T on OnBarClose.
+    assert!(strat.saw_pre_mask);
+    assert_eq!(strat.dom_d1_pre, Some(Symbol::from_str("IF2403.CCFX")));
+    assert_eq!(strat.dom_d1_open, Some(Symbol::from_str("IF2403.CCFX")));
+    assert_eq!(strat.dom_d1_close, Some(Symbol::from_str("IF2406.CCFX")));
+    assert!(strat.transfer_err.is_some());
+
+    // Exact equity conservation every day: cash + margin_used + market_value == total_equity.
+    for row in &res.equity_curve {
+        assert_eq!(
+            row.cash + row.margin_used + row.market_value,
+            row.total_equity
+        );
+        assert_eq!(row.unrealized_pnl, Decimal::ZERO);
+    }
+    assert!(res.equity_curve[0].margin_used > Decimal::ZERO);
+    // Positions archive writer included both Stock and Short IF2403 (-1).
+    let csv = String::from_utf8(pos_csv).unwrap();
+    assert!(csv.contains("IF2403.CCFX,-1,"));
+    assert!(csv.contains("600000.SH,100,"));
+
+    // Verify rejections counted accurately.
+    assert_eq!(res.metrics.reject_stats.subportfolio_mismatch, 3);
+    assert_eq!(res.metrics.reject_stats.insufficient_margin, 1);
+    assert_eq!(res.metrics.reject_stats.insufficient_sellable_qty, 1);
+    assert!(
+        res.settlement_events
+            .iter()
+            .any(|e| matches!(e, SettlementEvent::CashTransfer(_)))
+    );
+
+    // Verify day 1 close used close_yesterday rate (0.000023), NOT close_today (0.00023):
+    // 1 lot IF @ 3510 * 300 = 1,053,000 -> cy commission = 24.2190 (vs 242.1900 for ct).
+    let d1_close = res
+        .fills
+        .iter()
+        .find(|f| {
+            f.trade_date == d1 && f.symbol == Symbol::from_str("IF2403.CCFX") && f.side == Side::Buy
+        })
+        .unwrap();
+    assert_eq!(d1_close.commission, d("24.2190"));
+
+    // Utilization reflects both stock market_value and futures margin_used across the 3 days
+    // (~0.127 on day 0, ~0.125 on day 1, ~0.001 on day 2 after closing -> avg ~0.084).
+    let util = res.metrics.utilization.unwrap();
+    assert!(util > 0.08 && util < 0.09, "unexpected utilization {util}");
+
+    // Final position is closed on day 2; margin_used back to zero.
+    assert_eq!(res.equity_curve[2].margin_used, Decimal::ZERO);
+    // Short 1 lot on d0 @ 3500 -> settle 3510 (-3000), d1 settle 3480 (+9000), close d2 @ 3480 (0).
+    // Check total realized PnL is positive (~6000 minus tiny commissions).
+    assert!(res.metrics.final_equity > d("1005000"));
+    let _ = id(STOCK);
+}
+
+#[test]
+fn expiry_delivery_and_force_close_events_fire_correctly() {
+    let d0 = day("2024-03-14");
+    let d1 = day("2024-03-15");
+    let dates = vec![d0, d1];
+    let contracts = vec![if_contract("IF2403.CCFX", "2023-07-24", "2024-03-15")];
+    let mut bars = BTreeMap::new();
+    bars.insert(
+        2024,
+        vec![
+            fbar(
+                "IF2403.CCFX",
+                d0,
+                "3500",
+                "3500",
+                "3500",
+                "3500",
+                ("3150", "3850"),
+            ),
+            fbar(
+                "IF2403.CCFX",
+                d1,
+                "3500",
+                "3500",
+                "3450",
+                "3450",
+                ("3150", "3850"),
+            ),
+        ],
+    );
+    let dominant = vec![
+        FutureDominant {
+            product: FutureProduct::If,
+            trade_date: d0,
+            dominant_contract_id: "IF2403.CCFX".parse().unwrap(),
+        },
+        FutureDominant {
+            product: FutureProduct::If,
+            trade_date: d1,
+            dominant_contract_id: "IF2403.CCFX".parse().unwrap(),
+        },
+    ];
+    let (_dir, store, _sec) = futures_store(&dates, &contracts, &bars, &dominant);
+
+    struct HoldToExpiry;
+    impl Strategy for HoldToExpiry {
+        type Params = qsuite_strategy_sdk::NoParams;
+        fn metadata(&self) -> StrategyMeta {
+            StrategyMeta {
+                name: "expiry".into(),
+                version: "1.0.0".into(),
+                description: "expiry delivery".into(),
+            }
+        }
+        fn on_before_trading(&mut self, ctx: &mut BeforeTradingContext<'_>) -> StrategyResult<()> {
+            if ctx.trade_day_index() == 0 {
+                ctx.submit_order_in(
+                    0,
+                    &OrderRequest::future_open(
+                        Symbol::from_str("IF2403.CCFX"),
+                        PositionSide::Long,
+                        1,
+                        OrderType::Market,
+                    ),
+                )?;
+            }
+            Ok(())
+        }
+    }
+
+    let mut cfg = BacktestConfig::new(d0, d1);
+    cfg.benchmark = None;
+    cfg.initial_cash = d("200000");
+    cfg.future_slippage_ticks = 0;
+    cfg.subportfolios = vec![SubPortfolioConfig {
+        kind: SubPortfolioKind::IndexFutures,
+        initial_cash: d("200000"),
+    }];
+    let res = BacktestEngine::run_with_log_writer::<_, Vec<u8>>(
+        &store,
+        cfg,
+        &mut HoldToExpiry,
+        &BTreeMap::new(),
+        None,
+    )
+    .unwrap();
+    let deliveries: Vec<_> = res
+        .settlement_events
+        .iter()
+        .filter_map(|e| match e {
+            SettlementEvent::FutureDelivery(ev) => Some(ev),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(deliveries.len(), 1);
+    assert_eq!(deliveries[0].settle_price, d("3450"));
+    assert_eq!(res.equity_curve[1].margin_used, Decimal::ZERO);
+    // Long 1 lot 3500 -> 3450 = -15,000 minus open & delivery commissions.
+    assert!(res.metrics.final_equity < d("185000") && res.metrics.final_equity > d("184900"));
+
+    // Force-close test: huge adverse move breaches 8% maintenance margin on a 150k account.
+    let f0 = day("2024-04-01");
+    let f1 = day("2024-04-02");
+    let fdates = vec![f0, f1];
+    let fcontracts = vec![if_contract("IF2406.CCFX", "2023-10-23", "2024-06-21")];
+    let mut fbars = BTreeMap::new();
+    fbars.insert(
+        2024,
+        vec![
+            fbar(
+                "IF2406.CCFX",
+                f0,
+                "3500",
+                "3500",
+                "3500",
+                "3500",
+                ("3150", "3850"),
+            ),
+            // Drop 300 points * 300 = -90,000 on 150,000 equity -> 60,000 < 8% * 960,000 (76,800)!
+            fbar(
+                "IF2406.CCFX",
+                f1,
+                "3500",
+                "3400",
+                "3200",
+                "3200",
+                ("3150", "3850"),
+            ),
+        ],
+    );
+    let fdom = vec![
+        FutureDominant {
+            product: FutureProduct::If,
+            trade_date: f0,
+            dominant_contract_id: "IF2406.CCFX".parse().unwrap(),
+        },
+        FutureDominant {
+            product: FutureProduct::If,
+            trade_date: f1,
+            dominant_contract_id: "IF2406.CCFX".parse().unwrap(),
+        },
+    ];
+    let (_fdir, fstore, _) = futures_store(&fdates, &fcontracts, &fbars, &fdom);
+    struct ForceLong;
+    impl Strategy for ForceLong {
+        type Params = qsuite_strategy_sdk::NoParams;
+        fn metadata(&self) -> StrategyMeta {
+            StrategyMeta {
+                name: "fc".into(),
+                version: "1.0.0".into(),
+                description: "force close".into(),
+            }
+        }
+        fn on_before_trading(&mut self, ctx: &mut BeforeTradingContext<'_>) -> StrategyResult<()> {
+            if ctx.trade_day_index() == 0 {
+                ctx.submit_order_in(
+                    0,
+                    &OrderRequest::future_open(
+                        Symbol::from_str("IF2406.CCFX"),
+                        PositionSide::Long,
+                        1,
+                        OrderType::Market,
+                    ),
+                )?;
+            }
+            Ok(())
+        }
+    }
+    let mut fcfg = BacktestConfig::new(f0, f1);
+    fcfg.benchmark = None;
+    fcfg.initial_cash = d("150000");
+    fcfg.future_slippage_ticks = 1;
+    fcfg.subportfolios = vec![SubPortfolioConfig {
+        kind: SubPortfolioKind::IndexFutures,
+        initial_cash: d("150000"),
+    }];
+    let fres = BacktestEngine::run_with_log_writer::<_, Vec<u8>>(
+        &fstore,
+        fcfg,
+        &mut ForceLong,
+        &BTreeMap::new(),
+        None,
+    )
+    .unwrap();
+    let fcs: Vec<_> = fres
+        .settlement_events
+        .iter()
+        .filter_map(|e| match e {
+            SettlementEvent::FutureForceClose(ev) => Some(ev),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(fcs.len(), 1);
+    assert_eq!(fcs[0].close_price, d("3199.8"));
+    assert_eq!(fres.equity_curve[1].margin_used, Decimal::ZERO);
+    assert!(
+        fres.logs
+            .iter()
+            .any(|l| l.message.contains("future force close"))
+    );
+}

@@ -1610,6 +1610,20 @@ pub struct RunBacktestRequest {
     pub stamp_duty: String,
     pub dividend_tax: String,
     pub initial_cash: Decimal,
+    #[serde(default)]
+    pub subportfolios: Vec<qsuite_factor_types::backtest::SubPortfolioConfig>,
+    #[serde(default = "default_future_margin_rate")]
+    pub future_margin_rate: Decimal,
+    #[serde(default = "default_future_maintenance_margin_rate")]
+    pub future_maintenance_margin_rate: Decimal,
+    #[serde(default = "default_future_open_commission_rate")]
+    pub future_open_commission_rate: Decimal,
+    #[serde(default = "default_future_close_yesterday_commission_rate")]
+    pub future_close_yesterday_commission_rate: Decimal,
+    #[serde(default = "default_future_close_today_commission_rate")]
+    pub future_close_today_commission_rate: Decimal,
+    #[serde(default = "default_future_slippage_ticks")]
+    pub future_slippage_ticks: u32,
     pub commission_rate: Decimal,
     pub min_commission: Decimal,
     pub etf_min_commission: Decimal,
@@ -1624,6 +1638,25 @@ pub struct RunBacktestRequest {
     pub params: BTreeMap<String, String>,
 }
 pub const BACKTEST_CHUNK_SIZE: usize = 256 * 1024;
+
+fn default_future_margin_rate() -> Decimal {
+    Decimal::new(12, 2)
+}
+fn default_future_maintenance_margin_rate() -> Decimal {
+    Decimal::new(8, 2)
+}
+fn default_future_open_commission_rate() -> Decimal {
+    Decimal::new(23, 6)
+}
+fn default_future_close_yesterday_commission_rate() -> Decimal {
+    Decimal::new(23, 6)
+}
+fn default_future_close_today_commission_rate() -> Decimal {
+    Decimal::new(23, 5)
+}
+const fn default_future_slippage_ticks() -> u32 {
+    1
+}
 pub const EXPORT_CHUNK_SIZE: usize = 2 * 1024 * 1024;
 pub const MAX_SCORE_EXPORT_BYTES: u64 = 96 * 1024 * 1024;
 pub const MAX_SCORE_EXPORT_CELLS: u64 = 1_000_000;
@@ -2090,6 +2123,14 @@ fn backtest_request_uses_binary_plugin_attachment() {
             stamp_duty: "historical".into(),
             dividend_tax: "statutory".into(),
             initial_cash: Decimal::from(1000000),
+            subportfolios: Vec::new(),
+            future_margin_rate: default_future_margin_rate(),
+            future_maintenance_margin_rate: default_future_maintenance_margin_rate(),
+            future_open_commission_rate: default_future_open_commission_rate(),
+            future_close_yesterday_commission_rate: default_future_close_yesterday_commission_rate(
+            ),
+            future_close_today_commission_rate: default_future_close_today_commission_rate(),
+            future_slippage_ticks: default_future_slippage_ticks(),
             commission_rate: Decimal::new(25, 5),
             min_commission: Decimal::from(5),
             etf_min_commission: Decimal::from(5),
@@ -2422,6 +2463,13 @@ fn heterogeneous_backtest_abi_filtering_and_error_kind() {
         stamp_duty: "historical".into(),
         dividend_tax: "statutory".into(),
         initial_cash: rust_decimal::Decimal::from(1_000_000),
+        subportfolios: Vec::new(),
+        future_margin_rate: default_future_margin_rate(),
+        future_maintenance_margin_rate: default_future_maintenance_margin_rate(),
+        future_open_commission_rate: default_future_open_commission_rate(),
+        future_close_yesterday_commission_rate: default_future_close_yesterday_commission_rate(),
+        future_close_today_commission_rate: default_future_close_today_commission_rate(),
+        future_slippage_ticks: default_future_slippage_ticks(),
         commission_rate: rust_decimal::Decimal::ZERO,
         min_commission: rust_decimal::Decimal::ZERO,
         etf_min_commission: rust_decimal::Decimal::ZERO,
@@ -2470,6 +2518,13 @@ fn backtest_affinity_scope_matches_and_distinguishes_factors() {
         stamp_duty: "historical".into(),
         dividend_tax: "statutory".into(),
         initial_cash: rust_decimal::Decimal::from(1_000_000),
+        subportfolios: Vec::new(),
+        future_margin_rate: default_future_margin_rate(),
+        future_maintenance_margin_rate: default_future_maintenance_margin_rate(),
+        future_open_commission_rate: default_future_open_commission_rate(),
+        future_close_yesterday_commission_rate: default_future_close_yesterday_commission_rate(),
+        future_close_today_commission_rate: default_future_close_today_commission_rate(),
+        future_slippage_ticks: default_future_slippage_ticks(),
         commission_rate: rust_decimal::Decimal::ZERO,
         min_commission: rust_decimal::Decimal::ZERO,
         etf_min_commission: rust_decimal::Decimal::ZERO,
@@ -2641,6 +2696,14 @@ fn model_attachments_omit_inline_payloads_and_hash_content_not_offset() {
             stamp_duty: "historical".into(),
             dividend_tax: "statutory".into(),
             initial_cash: Decimal::from(1_000_000),
+            subportfolios: Vec::new(),
+            future_margin_rate: default_future_margin_rate(),
+            future_maintenance_margin_rate: default_future_maintenance_margin_rate(),
+            future_open_commission_rate: default_future_open_commission_rate(),
+            future_close_yesterday_commission_rate: default_future_close_yesterday_commission_rate(
+            ),
+            future_close_today_commission_rate: default_future_close_today_commission_rate(),
+            future_slippage_ticks: default_future_slippage_ticks(),
             commission_rate: Decimal::ZERO,
             min_commission: Decimal::ZERO,
             etf_min_commission: Decimal::ZERO,
@@ -2709,6 +2772,15 @@ fn model_attachments_omit_inline_payloads_and_hash_content_not_offset() {
                     stamp_duty: String::new(),
                     dividend_tax: String::new(),
                     initial_cash: Decimal::ZERO,
+                    subportfolios: Vec::new(),
+                    future_margin_rate: default_future_margin_rate(),
+                    future_maintenance_margin_rate: default_future_maintenance_margin_rate(),
+                    future_open_commission_rate: default_future_open_commission_rate(),
+                    future_close_yesterday_commission_rate:
+                        default_future_close_yesterday_commission_rate(),
+                    future_close_today_commission_rate: default_future_close_today_commission_rate(
+                    ),
+                    future_slippage_ticks: default_future_slippage_ticks(),
                     commission_rate: Decimal::ZERO,
                     min_commission: Decimal::ZERO,
                     etf_min_commission: Decimal::ZERO,
@@ -2915,6 +2987,13 @@ fn combine_affinity_scope_tracks_winsor_clip_sigma() {
         stamp_duty: "historical".into(),
         dividend_tax: "statutory".into(),
         initial_cash: Decimal::from(1_000_000),
+        subportfolios: Vec::new(),
+        future_margin_rate: default_future_margin_rate(),
+        future_maintenance_margin_rate: default_future_maintenance_margin_rate(),
+        future_open_commission_rate: default_future_open_commission_rate(),
+        future_close_yesterday_commission_rate: default_future_close_yesterday_commission_rate(),
+        future_close_today_commission_rate: default_future_close_today_commission_rate(),
+        future_slippage_ticks: default_future_slippage_ticks(),
         commission_rate: Decimal::ZERO,
         min_commission: Decimal::ZERO,
         etf_min_commission: Decimal::ZERO,

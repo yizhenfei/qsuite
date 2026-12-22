@@ -7,16 +7,16 @@ use std::{
 
 use qsuite_core as core;
 use qsuite_core::{
-    ADJ_FACTOR_SCALE, CorporateAction, DailyBar, IndexConstituent, IndexDailyBar, PRICE_SCALE,
-    SecurityId, SecurityIndustry, SecurityInfo, ShareCapital, TradeDate, TradingCalendar,
-    to_scaled_i64,
+    ADJ_FACTOR_SCALE, CorporateAction, DailyBar, FutureContract, FutureDailyBar, IndexConstituent,
+    IndexDailyBar, PRICE_SCALE, SecurityId, SecurityIndustry, SecurityInfo, ShareCapital,
+    TradeDate, TradingCalendar, to_scaled_i64,
 };
 use qsuite_store::{DataStore, StoreError};
 use qsuite_strategy_sdk::{
     AdjustMode, BarIntervalView, BarView, Board, CryptoQuoteView, Currency, DATE_NONE, DateInt,
-    Exchange, FeeType, HistoryBar, IndexBarView, IndustryView, Money, Price, Qty, RiskStatus,
-    SecurityFilter, SecurityInfoView, SecurityType, SettlementCycle, ShareCapitalView, Symbol,
-    TradeStatus, TradingPhase,
+    Exchange, FeeType, FutureBarView, FutureInfoView, FutureProduct, HistoryBar, IndexBarView,
+    IndustryView, Money, Price, Qty, RiskStatus, SecurityFilter, SecurityInfoView, SecurityType,
+    SettlementCycle, ShareCapitalView, Symbol, TradeStatus, TradingPhase,
 };
 use rust_decimal::Decimal;
 use sha2::{Digest, Sha256};
@@ -198,6 +198,65 @@ impl IndexBase {
     }
 }
 
+struct FutureBase {
+    contract: FutureContract,
+    bars: Box<[FutureDailyBar]>,
+    views: Box<[FutureBarView]>,
+}
+
+impl FutureBase {
+    fn row_on(&self, date: TradeDate) -> Option<usize> {
+        self.bars
+            .binary_search_by_key(&date, |bar| bar.trade_date)
+            .ok()
+    }
+
+    fn heap_bytes(&self) -> usize {
+        std::mem::size_of_val(&*self.bars) + std::mem::size_of_val(&*self.views)
+    }
+}
+
+fn future_symbol(id: core::FutureContractId) -> Symbol {
+    Symbol::parse(&id.to_string()).expect("valid FutureContractId symbol")
+}
+
+fn sdk_future_product(p: core::FutureProduct) -> FutureProduct {
+    match p {
+        core::FutureProduct::If => FutureProduct::If,
+        core::FutureProduct::Ih => FutureProduct::Ih,
+        core::FutureProduct::Ic => FutureProduct::Ic,
+        core::FutureProduct::Im => FutureProduct::Im,
+    }
+}
+
+fn core_future_product(p: FutureProduct) -> core::FutureProduct {
+    match p {
+        FutureProduct::If => core::FutureProduct::If,
+        FutureProduct::Ih => core::FutureProduct::Ih,
+        FutureProduct::Ic => core::FutureProduct::Ic,
+        FutureProduct::Im => core::FutureProduct::Im,
+    }
+}
+
+fn future_bar_view(sym: Symbol, row: &FutureDailyBar) -> FutureBarView {
+    FutureBarView {
+        symbol: sym,
+        trade_date: date_int(row.trade_date),
+        pre_close: crate::cny_price(row.pre_close),
+        pre_settle: crate::cny_price(row.pre_settle),
+        open: crate::cny_price(row.open),
+        high: crate::cny_price(row.high),
+        low: crate::cny_price(row.low),
+        close: crate::cny_price(row.close),
+        settle: crate::cny_price(row.settle),
+        volume: Qty::shares(row.volume),
+        amount: crate::cny_money(row.amount),
+        open_interest: Qty::shares(row.open_interest),
+        limit_up: crate::cny_price(row.limit_up),
+        limit_down: crate::cny_price(row.limit_down),
+    }
+}
+
 /// Resolved snapshot identity and exact trading-day counts for a backtest window.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MarketWindowMeta {
@@ -208,6 +267,8 @@ pub struct MarketWindowMeta {
     pub eval_trading_days: usize,
 }
 
+type DominantSeries = Box<[(core::FutureProduct, Box<[(TradeDate, Symbol)]>)]>;
+
 /// Immutable, snapshot-isolated, compact fixed-point market base shared across concurrent backtests.
 pub struct MarketSnapshotBase {
     manifest_id: String,
@@ -217,6 +278,9 @@ pub struct MarketSnapshotBase {
     loaded_last: TradeDate,
     securities: Box<[(Symbol, SecurityBase)]>,
     indexes: Box<[(Symbol, IndexBase)]>,
+    futures: Box<[(Symbol, FutureBase)]>,
+    future_dominant: DominantSeries,
+    has_futures_tables: bool,
     actions: BTreeMap<TradeDate, Box<[CorporateAction]>>,
     heap_bytes: usize,
 }
@@ -356,6 +420,35 @@ impl MarketSnapshotBase {
                 }
             }
         }
+        let has_futures_tables = manifest.tables.future_contract.is_some()
+            && manifest.tables.future_daily_bar.is_some()
+            && manifest.tables.future_dominant.is_some();
+        let mut futures_map: BTreeMap<Symbol, (FutureContract, Vec<FutureDailyBar>)> =
+            BTreeMap::new();
+        let mut dominant_map: BTreeMap<core::FutureProduct, Vec<(TradeDate, Symbol)>> =
+            BTreeMap::new();
+        if has_futures_tables {
+            for contract in store.read_future_contract()? {
+                let sym = future_symbol(contract.contract_id);
+                futures_map.insert(sym, (contract, Vec::new()));
+            }
+            for bar in store.read_future_daily_bar_range(first_date.year(), last_date.year())? {
+                if (first_date..=last_date).contains(&bar.trade_date) {
+                    let sym = future_symbol(bar.contract_id);
+                    if let Some((_, bars)) = futures_map.get_mut(&sym) {
+                        bars.push(bar);
+                    }
+                }
+            }
+            for dom in store.read_future_dominant()? {
+                if (first_date..=last_date).contains(&dom.trade_date) {
+                    dominant_map
+                        .entry(dom.product)
+                        .or_default()
+                        .push((dom.trade_date, future_symbol(dom.dominant_contract_id)));
+                }
+            }
+        }
         if manifest_digest(store)? != manifest_id || store.read_manifest()? != manifest {
             return Err(StoreError::InvariantViolation(
                 "snapshot changed during backtest data load".into(),
@@ -371,6 +464,28 @@ impl MarketSnapshotBase {
             .into_iter()
             .map(|(sym, builder)| (sym, builder.freeze()))
             .collect();
+        let futures: Box<[(Symbol, FutureBase)]> = futures_map
+            .into_iter()
+            .map(|(sym, (contract, bars))| {
+                let views: Box<[FutureBarView]> =
+                    bars.iter().map(|b| future_bar_view(sym, b)).collect();
+                (
+                    sym,
+                    FutureBase {
+                        contract,
+                        bars: bars.into_boxed_slice(),
+                        views,
+                    },
+                )
+            })
+            .collect();
+        let future_dominant: DominantSeries = dominant_map
+            .into_iter()
+            .map(|(product, mut rows)| {
+                rows.sort_by_key(|&(d, _)| d);
+                (product, rows.into_boxed_slice())
+            })
+            .collect();
         let actions: BTreeMap<TradeDate, Box<[CorporateAction]>> = actions
             .into_iter()
             .map(|(date, rows)| (date, rows.into_boxed_slice()))
@@ -383,6 +498,13 @@ impl MarketSnapshotBase {
                 .sum::<usize>()
             + std::mem::size_of_val(&*indexes)
             + indexes.iter().map(|(_, i)| i.heap_bytes()).sum::<usize>()
+            + std::mem::size_of_val(&*futures)
+            + futures.iter().map(|(_, f)| f.heap_bytes()).sum::<usize>()
+            + std::mem::size_of_val(&*future_dominant)
+            + future_dominant
+                .iter()
+                .map(|(_, rows)| std::mem::size_of_val(&**rows))
+                .sum::<usize>()
             + actions
                 .values()
                 .map(|rows| std::mem::size_of_val(&**rows))
@@ -397,6 +519,9 @@ impl MarketSnapshotBase {
             loaded_last: last_date,
             securities,
             indexes,
+            futures,
+            future_dominant,
+            has_futures_tables,
             actions,
             heap_bytes,
         }))
@@ -416,6 +541,20 @@ impl MarketSnapshotBase {
 
     fn index(&self, sym: Symbol) -> Option<&IndexBase> {
         self.index_pos(sym).map(|idx| &self.indexes[idx].1)
+    }
+
+    fn future(&self, sym: Symbol) -> Option<&FutureBase> {
+        self.futures
+            .binary_search_by_key(&sym, |&(s, _)| s)
+            .ok()
+            .map(|idx| &self.futures[idx].1)
+    }
+
+    fn dominant_rows(&self, product: core::FutureProduct) -> &[(TradeDate, Symbol)] {
+        self.future_dominant
+            .binary_search_by_key(&product, |&(p, _)| p)
+            .ok()
+            .map_or(&[], |idx| &self.future_dominant[idx].1)
     }
 }
 
@@ -615,6 +754,117 @@ impl MarketView {
 
     pub fn security_info_core(&self, sym: Symbol) -> Option<&SecurityInfo> {
         self.base.security(sym).map(|security| &security.info)
+    }
+
+    pub fn has_futures_tables(&self) -> bool {
+        self.base.has_futures_tables
+    }
+
+    pub fn future_contract_core(&self, sym: Symbol) -> Option<&FutureContract> {
+        self.base.future(sym).map(|f| &f.contract)
+    }
+
+    pub fn raw_future_bar_on(&self, sym: Symbol, date: TradeDate) -> Option<&FutureDailyBar> {
+        if date < self.window_first || date > self.range_last() {
+            return None;
+        }
+        let fut = self.base.future(sym)?;
+        let row = fut.row_on(date)?;
+        Some(&fut.bars[row])
+    }
+
+    pub fn future_info(&self, sym: Symbol) -> Option<FutureInfoView> {
+        let c = self.future_contract_core(sym)?;
+        if c.list_date > self.date() {
+            return None;
+        }
+        Some(FutureInfoView {
+            symbol: sym,
+            product: sdk_future_product(c.product),
+            underlying_index: symbol(c.underlying_index),
+            multiplier: c.multiplier,
+            tick_size: crate::cny_price(c.tick_size),
+            list_date: date_int(c.list_date),
+            delist_date: date_int(c.delist_date),
+            last_delivery_date: date_int(c.last_delivery_date),
+        })
+    }
+
+    pub fn future_bar(&self, sym: Symbol) -> Option<FutureBarView> {
+        let known = includes_today(self.phase)?;
+        let fut = self.base.future(sym)?;
+        let row = fut.row_on(self.date())?;
+        let mut view = fut.views[row];
+        if !known {
+            if self.phase == TradingPhase::BeforeTrading {
+                view.open = Price::NONE;
+            }
+            view.high = Price::NONE;
+            view.low = Price::NONE;
+            view.close = Price::NONE;
+            view.settle = Price::NONE;
+            view.volume = Qty::NONE;
+            view.amount = Money::NONE;
+            view.open_interest = Qty::NONE;
+        }
+        Some(view)
+    }
+
+    pub fn future_history(&self, sym: Symbol, count: usize) -> &[FutureBarView] {
+        let Some(known) = includes_today(self.phase) else {
+            return &[];
+        };
+        if count == 0 {
+            return &[];
+        }
+        let Some(fut) = self.base.future(sym) else {
+            return &[];
+        };
+        let end_date = self.date();
+        let end = fut.bars.partition_point(|bar| {
+            if known {
+                bar.trade_date <= end_date
+            } else {
+                bar.trade_date < end_date
+            }
+        });
+        let start = end.saturating_sub(count);
+        &fut.views[start..end]
+    }
+
+    /// Returns dominant contract for `product`, preventing same-day volume look-ahead in
+    /// `BeforeTrading` / `OnBarOpen` by using `T-1` dominant (falling back to `T` only if
+    /// the prior dominant contract has expired before today).
+    pub fn dominant_future(&self, product: FutureProduct) -> Option<Symbol> {
+        if self.phase == TradingPhase::Finish {
+            return None;
+        }
+        let rows = self.base.dominant_rows(core_future_product(product));
+        if rows.is_empty() {
+            return None;
+        }
+        let today = self.date();
+        let exact_or_prior = |target: TradeDate| {
+            let idx = rows.partition_point(|&(d, _)| d <= target);
+            idx.checked_sub(1).map(|i| rows[i].1)
+        };
+        match self.phase {
+            TradingPhase::BeforeTrading | TradingPhase::OnBarOpen => {
+                if let Some(prev_date) = self.previous_session(1)
+                    && let Some(sym) = exact_or_prior(prev_date)
+                    && self
+                        .future_contract_core(sym)
+                        .is_some_and(|c| c.delist_date >= today)
+                {
+                    return Some(sym);
+                }
+                exact_or_prior(today)
+            }
+            TradingPhase::OnBarClose | TradingPhase::AfterTrading | TradingPhase::Init => {
+                exact_or_prior(today)
+            }
+            TradingPhase::Finish => None,
+        }
     }
 
     pub fn corporate_actions_on(&self, date: TradeDate) -> &[CorporateAction] {

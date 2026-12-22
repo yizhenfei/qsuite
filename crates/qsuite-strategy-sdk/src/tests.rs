@@ -53,7 +53,7 @@ fn symbol_inline_ascii_and_checked_parsing() {
 
 #[test]
 fn abi_v3_fixed_point_sizes_currency_safety_and_cross_scale_math() {
-    assert_eq!(ABI_VERSION, 4);
+    assert_eq!(ABI_VERSION, 5);
     assert_eq!(size_of::<Money>(), 16);
     assert_eq!(align_of::<Money>(), 8);
     assert_eq!(size_of::<Price>(), 16);
@@ -442,6 +442,30 @@ impl StrategyContext for TestContext {
     fn positions(&self) -> &[PositionView] {
         &self.positions
     }
+    fn subportfolios(&self) -> &[SubPortfolioView] {
+        &[]
+    }
+    fn positions_in(&self, pindex: usize) -> &[PositionView] {
+        if pindex == 0 { &self.positions } else { &[] }
+    }
+    fn future_positions(&self, _: usize) -> &[FuturePositionView] {
+        &[]
+    }
+    fn future_position(&self, _: usize, _: Symbol, _: PositionSide) -> Option<FuturePositionView> {
+        None
+    }
+    fn future_info(&self, _: Symbol) -> Option<FutureInfoView> {
+        None
+    }
+    fn dominant_future(&self, _: FutureProduct) -> Option<Symbol> {
+        None
+    }
+    fn future_bar(&self, _: Symbol) -> Option<FutureBarView> {
+        None
+    }
+    fn future_history(&self, _: Symbol, _: usize) -> &[FutureBarView] {
+        &[]
+    }
     fn open_orders(&self) -> &[OrderView] {
         &self.orders
     }
@@ -465,6 +489,9 @@ impl StrategyContext for TestContext {
         self.cancelled.push(order_id);
         Ok(())
     }
+    fn transfer_cash(&mut self, _: usize, _: usize, _: Money) -> StrategyResult<()> {
+        Err("not supported".into())
+    }
     fn log(&mut self, level: LogLevel, message: &str) {
         self.logs.push((level, message.to_owned()));
     }
@@ -484,6 +511,9 @@ fn pending(symbol: Symbol, side: Side, qty: i64, filled: i64) -> OrderView {
         reject_reason: RejectReason::None as u8,
         reduce_only: false,
         post_only: false,
+        subportfolio_index: 0,
+        position_side: PositionSide::Long,
+        position_effect: PositionEffect::Auto,
         tag: [0; 32],
         tag_len: 0,
     }
@@ -760,11 +790,27 @@ macro_rules! define_test_host {
     ($($name:ident($($arg:ident: $input:ty),*) -> $mode:ident $output:ty;)*) => {
         $(host_test_query!($name($($arg: $input),*) -> $mode $output);)*
         static VTABLE: HostVTable = HostVTable {
-            $($name,)* submit_order, cancel_order, log, factor, factors,
+            $($name,)* submit_order, cancel_order, transfer_cash, log, factor, factors,
         };
     };
 }
 context_queries!(define_test_host);
+
+unsafe extern "C" fn transfer_cash(
+    ctx: *mut c_void,
+    from: usize,
+    to: usize,
+    amount: Money,
+    err: &mut FfiErrorOut,
+) -> i32 {
+    match unsafe { &mut *ctx.cast::<TestContext>() }.transfer_cash(from, to, amount) {
+        Ok(()) => 0,
+        Err(message) => {
+            err.write_str(&message);
+            1
+        }
+    }
+}
 
 unsafe extern "C" fn factor(
     handle: HostContextHandle,
@@ -1629,4 +1675,146 @@ fn mock_context_crypto_builders_and_all_phase_contexts_work() {
     let cs = crate::mock::run_smoke::<CryptoSmoke>("crypto", &["sig"]).unwrap();
     assert_eq!(cs.days, 3);
     assert!(cs.param_specs.is_empty());
+}
+
+#[test]
+fn abi_v5_future_orders_mock_subportfolios_and_phase_masks() {
+    let if_sym = Symbol::from_str("IF2403.CCFX");
+    let idx_sym = Symbol::from_str("000300.SH");
+
+    let open_long = OrderRequest::future_open(if_sym, PositionSide::Long, 2, OrderType::Market)
+        .with_subportfolio(1);
+    assert_eq!(open_long.side, Side::Buy);
+    assert_eq!(open_long.position_side, PositionSide::Long);
+    assert_eq!(open_long.position_effect, PositionEffect::Open);
+    assert_eq!(open_long.subportfolio_index, 1);
+
+    let open_short = OrderRequest::future_open(if_sym, PositionSide::Short, 3, OrderType::Market);
+    assert_eq!(open_short.side, Side::Sell);
+    assert_eq!(open_short.position_effect, PositionEffect::Open);
+
+    let close_short = OrderRequest::future_close(if_sym, PositionSide::Short, 1, OrderType::Market);
+    assert_eq!(close_short.side, Side::Buy);
+    assert_eq!(close_short.position_effect, PositionEffect::Close);
+
+    let close_t =
+        OrderRequest::future_close_today(if_sym, PositionSide::Long, 1, OrderType::Market);
+    assert_eq!(close_t.side, Side::Sell);
+    assert_eq!(close_t.position_effect, PositionEffect::CloseToday);
+
+    let close_y =
+        OrderRequest::future_close_yesterday(if_sym, PositionSide::Short, 1, OrderType::Market);
+    assert_eq!(close_y.side, Side::Buy);
+    assert_eq!(close_y.position_effect, PositionEffect::CloseYesterday);
+
+    let mut ctx = crate::mock::MockContext::synthetic("cn_a", &[])
+        .with_futures_subportfolio(Money::cny_yuan(200_000));
+    assert_eq!(ctx.subportfolios().len(), 2);
+    assert_eq!(ctx.subportfolios()[1].kind, SubPortfolioKind::IndexFutures);
+    assert_eq!(ctx.account().total_equity, Money::cny_yuan(1_200_000));
+
+    let d0 = DateInt::from_ymd(2024, 1, 2).unwrap();
+    let d1 = DateInt::from_ymd(2024, 1, 3).unwrap();
+    let mk_fbar = |d: DateInt, px: i64| FutureBarView {
+        symbol: if_sym,
+        trade_date: d,
+        pre_close: Price::cny_raw(px * 10_000),
+        pre_settle: Price::cny_raw(px * 10_000),
+        open: Price::cny_raw((px + 10) * 10_000),
+        high: Price::cny_raw((px + 30) * 10_000),
+        low: Price::cny_raw((px - 20) * 10_000),
+        close: Price::cny_raw((px + 15) * 10_000),
+        settle: Price::cny_raw((px + 12) * 10_000),
+        volume: Qty::shares(10_000),
+        amount: Money::cny_yuan(1_000_000_000),
+        open_interest: Qty::shares(50_000),
+        limit_up: Price::cny_raw((px + 300) * 10_000),
+        limit_down: Price::cny_raw((px - 300) * 10_000),
+    };
+    ctx.add_future(
+        FutureInfoView {
+            symbol: if_sym,
+            product: FutureProduct::If,
+            underlying_index: idx_sym,
+            multiplier: 300,
+            tick_size: Price::cny_raw(2_000),
+            list_date: d0,
+            delist_date: DateInt::from_ymd(2024, 3, 15).unwrap(),
+            last_delivery_date: DateInt::from_ymd(2024, 3, 15).unwrap(),
+        },
+        vec![mk_fbar(d0, 3500), mk_fbar(d1, 3512)],
+    );
+    ctx.set_future_position(
+        1,
+        FuturePositionView {
+            subportfolio_index: 1,
+            symbol: if_sym,
+            side: PositionSide::Short,
+            total_qty: Qty::shares(2),
+            yesterday_qty: Qty::shares(2),
+            today_qty: Qty::shares(0),
+            multiplier: 300,
+            avg_open_price: Price::cny_raw(3500 * 10_000),
+            pre_settle: Price::cny_raw(3500 * 10_000),
+            last_price: Price::cny_raw(3500 * 10_000),
+            notional_value: Money::cny_yuan(2_100_000),
+            margin_used: Money::cny_yuan(252_000),
+            unrealized_pnl: Money::zero(Currency::Cny, 4),
+        },
+    );
+
+    ctx.set_day_phase(0, TradingPhase::BeforeTrading);
+    {
+        let mut bc = BeforeTradingContext::new(&mut ctx);
+        assert_eq!(bc.dominant_future(FutureProduct::If), Some(if_sym));
+        let pre = bc.future_bar(if_sym).unwrap();
+        assert_eq!(pre.pre_settle(), Price::cny_raw(3500 * 10_000));
+        assert_eq!(bc.future_history(if_sym, 5).len(), 0);
+        // Transfer between subportfolios.
+        assert!(bc.transfer_cash(0, 0, Money::cny_yuan(1)).is_err());
+        assert!(bc.transfer_cash(0, 1, Money::cny_yuan(0)).is_err());
+        assert!(bc.transfer_cash(0, 5, Money::cny_yuan(1)).is_err());
+        assert!(bc.transfer_cash(0, 1, Money::cny_yuan(5_000_000)).is_err());
+        bc.transfer_cash(0, 1, Money::cny_yuan(50_000)).unwrap();
+        assert_eq!(
+            bc.subportfolios()[0].available_cash,
+            Money::cny_yuan(950_000)
+        );
+        assert_eq!(
+            bc.subportfolios()[1].available_cash,
+            Money::cny_yuan(250_000)
+        );
+        // Close 1 lot via target lots (from 2 short down to 1 short).
+        let oid = bc
+            .order_future_target_lots(1, if_sym, PositionSide::Short, 1, OrderType::Market)
+            .unwrap();
+        assert_eq!(oid, Some(1));
+    }
+    assert_eq!(
+        ctx.submitted_orders()[0].position_effect,
+        PositionEffect::Close
+    );
+    assert_eq!(ctx.submitted_orders()[0].side, Side::Buy);
+    assert_eq!(ctx.submitted_orders()[0].qty, Qty::shares(1));
+
+    ctx.set_day_phase(1, TradingPhase::OnBarOpen);
+    {
+        let oc = BarOpenContext::new(&mut ctx);
+        let op = oc.future_bar(if_sym).unwrap();
+        assert_eq!(op.open(), Price::cny_raw(3522 * 10_000));
+        assert_eq!(oc.future_history(if_sym, 5).len(), 1);
+    }
+
+    ctx.set_day_phase(1, TradingPhase::OnBarClose);
+    {
+        let cc = BarCloseContext::new(&mut ctx);
+        let full = cc.future_bar(if_sym).unwrap();
+        assert_eq!(full.settle_opt(), Some(Price::cny_raw(3524 * 10_000)));
+        assert_eq!(full.ref_price(), Some(Price::cny_raw(3524 * 10_000)));
+        assert_eq!(cc.future_history(if_sym, 5).len(), 2);
+        assert_eq!(cc.future_positions(1).len(), 1);
+        assert!(cc.future_position(1, if_sym, PositionSide::Short).is_some());
+        assert_eq!(cc.positions_in(1).len(), 0);
+        assert!(cc.future_info(if_sym).is_some());
+    }
 }

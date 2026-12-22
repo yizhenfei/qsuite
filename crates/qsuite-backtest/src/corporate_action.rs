@@ -2,7 +2,7 @@ use qsuite_core::{
     ActionKind, CoreError, CorporateAction, DIVIDEND_SCALE, FeeType, PRICE_SCALE, SecurityId,
     TradeDate, round_half_up, to_scaled_i64,
 };
-use qsuite_strategy_sdk::Symbol;
+use qsuite_strategy_sdk::{PositionSide, Symbol};
 use rust_decimal::Decimal;
 
 use crate::{BacktestError, DividendTaxMode, MarketView, Position, PositionLot, account::amount};
@@ -43,9 +43,45 @@ pub struct CorporateActionEvent {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CashTransferEvent {
+    pub date: TradeDate,
+    pub from_pindex: u8,
+    pub to_pindex: u8,
+    pub amount: Decimal,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FutureDeliveryEvent {
+    pub date: TradeDate,
+    pub subportfolio_index: u8,
+    pub symbol: Symbol,
+    pub side: PositionSide,
+    pub qty: i64,
+    pub settle_price: Decimal,
+    pub commission: Decimal,
+    pub realized_pnl: Decimal,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FutureForceCloseEvent {
+    pub date: TradeDate,
+    pub subportfolio_index: u8,
+    pub symbol: Symbol,
+    pub side: PositionSide,
+    pub qty: i64,
+    pub close_price: Decimal,
+    pub commission: Decimal,
+    pub realized_pnl: Decimal,
+    pub equity_shortfall: Decimal,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SettlementEvent {
     Delist(DelistEvent),
     CorporateAction(CorporateActionEvent),
+    CashTransfer(CashTransferEvent),
+    FutureDelivery(FutureDeliveryEvent),
+    FutureForceClose(FutureForceCloseEvent),
 }
 
 pub(crate) fn apply_corporate_action(

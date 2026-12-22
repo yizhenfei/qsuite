@@ -218,6 +218,12 @@ pub struct BacktestPhase {
     pub offset: u8,
     pub count: u8,
 }
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubPortfolioSpec {
+    pub kind: String,
+    pub initial_cash: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct BacktestTaskRequest {
@@ -227,6 +233,20 @@ pub struct BacktestTaskRequest {
     pub start_date: Option<String>,
     pub end_date: Option<String>,
     pub initial_cash: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub subportfolios: Vec<SubPortfolioSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub future_margin_rate: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub future_maintenance_margin_rate: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub future_open_commission_rate: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub future_close_yesterday_commission_rate: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub future_close_today_commission_rate: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub future_slippage_ticks: Option<u32>,
     pub commission_rate: Option<String>,
     pub min_commission: Option<String>,
     pub etf_min_commission: Option<String>,

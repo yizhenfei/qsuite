@@ -2,6 +2,7 @@ mod account;
 mod archive;
 mod etf_access;
 mod factors;
+mod futures;
 mod market;
 mod proptest_corporate_action;
 

@@ -184,6 +184,8 @@ pub enum RiskFreeDailyMethod {
     Simple252,
 }
 
+pub use qsuite_factor_types::backtest::{SubPortfolioConfig, SubPortfolioKind};
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(remote = "Self")]
 pub struct BacktestConfig {
@@ -196,6 +198,32 @@ pub struct BacktestConfig {
     pub holdings_attribution: bool,
     #[serde(with = "exact_decimal")]
     pub initial_cash: Decimal,
+    #[serde(default)]
+    pub subportfolios: Vec<SubPortfolioConfig>,
+    #[serde(default = "default_future_margin_rate", with = "exact_decimal")]
+    pub future_margin_rate: Decimal,
+    #[serde(
+        default = "default_future_maintenance_margin_rate",
+        with = "exact_decimal"
+    )]
+    pub future_maintenance_margin_rate: Decimal,
+    #[serde(
+        default = "default_future_open_commission_rate",
+        with = "exact_decimal"
+    )]
+    pub future_open_commission_rate: Decimal,
+    #[serde(
+        default = "default_future_close_yesterday_commission_rate",
+        with = "exact_decimal"
+    )]
+    pub future_close_yesterday_commission_rate: Decimal,
+    #[serde(
+        default = "default_future_close_today_commission_rate",
+        with = "exact_decimal"
+    )]
+    pub future_close_today_commission_rate: Decimal,
+    #[serde(default = "default_future_slippage_ticks")]
+    pub future_slippage_ticks: u32,
     #[serde(default, with = "optional_string")]
     pub benchmark: Option<SecurityId>,
     #[serde(with = "exact_decimal")]
@@ -241,6 +269,30 @@ const fn logging_enabled() -> bool {
     true
 }
 
+fn default_future_margin_rate() -> Decimal {
+    Decimal::new(12, 2)
+}
+
+fn default_future_maintenance_margin_rate() -> Decimal {
+    Decimal::new(8, 2)
+}
+
+fn default_future_open_commission_rate() -> Decimal {
+    Decimal::new(23, 6)
+}
+
+fn default_future_close_yesterday_commission_rate() -> Decimal {
+    Decimal::new(23, 6)
+}
+
+fn default_future_close_today_commission_rate() -> Decimal {
+    Decimal::new(23, 5)
+}
+
+const fn default_future_slippage_ticks() -> u32 {
+    1
+}
+
 impl Serialize for BacktestConfig {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         BacktestConfig::serialize(self, serializer)
@@ -272,6 +324,14 @@ impl Default for BacktestConfig {
             lookback_days: 250,
             holdings_attribution: false,
             initial_cash: Decimal::from(1_000_000),
+            subportfolios: Vec::new(),
+            future_margin_rate: default_future_margin_rate(),
+            future_maintenance_margin_rate: default_future_maintenance_margin_rate(),
+            future_open_commission_rate: default_future_open_commission_rate(),
+            future_close_yesterday_commission_rate: default_future_close_yesterday_commission_rate(
+            ),
+            future_close_today_commission_rate: default_future_close_today_commission_rate(),
+            future_slippage_ticks: default_future_slippage_ticks(),
             benchmark: Some(SecurityId::parse("000300.SH").expect("valid default benchmark")),
             commission_rate: Decimal::new(25, 5),
             min_commission: Decimal::from(5),
@@ -312,11 +372,78 @@ impl BacktestConfig {
         );
     }
 
+    pub fn effective_subportfolios(&self) -> Vec<SubPortfolioConfig> {
+        if self.subportfolios.is_empty() {
+            vec![SubPortfolioConfig {
+                kind: SubPortfolioKind::Stock,
+                initial_cash: self.initial_cash,
+            }]
+        } else {
+            self.subportfolios.clone()
+        }
+    }
+
+    pub fn has_futures_subportfolio(&self) -> bool {
+        self.subportfolios
+            .iter()
+            .any(|s| s.kind == SubPortfolioKind::IndexFutures)
+    }
+
     pub fn validate(&self) -> Result<(), BacktestError> {
         validate_dates(self.start_date, self.end_date)?;
         if !sdk_raw(self.initial_cash).is_ok_and(|cash| cash > 0) {
             return Err(BacktestError::InvalidConfig(
                 "initial_cash must be positive and representable in the account view".into(),
+            ));
+        }
+        if !self.subportfolios.is_empty() {
+            if self.subportfolios.len() > 8 {
+                return Err(BacktestError::InvalidConfig(
+                    "at most 8 subportfolios are supported".into(),
+                ));
+            }
+            let mut sum = Decimal::ZERO;
+            for sub in &self.subportfolios {
+                if !sdk_raw(sub.initial_cash).is_ok_and(|cash| cash >= 0) {
+                    return Err(BacktestError::InvalidConfig(
+                        "subportfolio initial_cash must be non-negative and representable".into(),
+                    ));
+                }
+                sum += sub.initial_cash;
+            }
+            if sum != self.initial_cash {
+                return Err(BacktestError::InvalidConfig(format!(
+                    "sum of subportfolio initial_cash ({sum}) must equal initial_cash ({})",
+                    self.initial_cash
+                )));
+            }
+        }
+        for (name, value) in [
+            ("future_margin_rate", self.future_margin_rate),
+            (
+                "future_maintenance_margin_rate",
+                self.future_maintenance_margin_rate,
+            ),
+            (
+                "future_open_commission_rate",
+                self.future_open_commission_rate,
+            ),
+            (
+                "future_close_yesterday_commission_rate",
+                self.future_close_yesterday_commission_rate,
+            ),
+            (
+                "future_close_today_commission_rate",
+                self.future_close_today_commission_rate,
+            ),
+        ] {
+            validate_ratio(name, value)?;
+        }
+        if self.future_maintenance_margin_rate <= Decimal::ZERO
+            || self.future_maintenance_margin_rate > self.future_margin_rate
+        {
+            return Err(BacktestError::InvalidConfig(
+                "must satisfy 0 < future_maintenance_margin_rate <= future_margin_rate <= 1".into(),
             ));
         }
         for (name, value) in [

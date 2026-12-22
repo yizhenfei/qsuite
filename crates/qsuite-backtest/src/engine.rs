@@ -11,17 +11,19 @@ use qsuite_core::TradeDate;
 use qsuite_store::DataStore;
 use qsuite_strategy_sdk::{
     AccountView, AdjustMode, AfterTradingContext, BarCloseContext, BarIntervalView, BarOpenContext,
-    BarView, BeforeTradingContext, CryptoQuoteView, DateInt, FactorView, FillView, FinishContext,
-    HistoryBar, IndexBarView, IndustryView, InitContext, LogLevel, OrderId, OrderRequest,
-    OrderStatus, OrderView, PositionView, SecurityFilter, SecurityInfoView, ShareCapitalView,
-    Strategy, StrategyContext, StrategyMeta, StrategyResult, Symbol, TradingPhase,
+    BarView, BeforeTradingContext, CryptoQuoteView, Currency, DateInt, FactorView, FillView,
+    FinishContext, FutureBarView, FutureInfoView, FuturePositionView, FutureProduct, HistoryBar,
+    IndexBarView, IndustryView, InitContext, LogLevel, Money, OrderId, OrderRequest, OrderStatus,
+    OrderView, PositionSide, PositionView, SecurityFilter, SecurityInfoView, ShareCapitalView,
+    Strategy, StrategyContext, StrategyMeta, StrategyResult, SubPortfolioView, Symbol,
+    TradingPhase,
 };
 use rust_decimal::Decimal;
 
 use crate::{
-    Account, BacktestConfig, BacktestError, BacktestMetrics, DailyEquityRow, DailyFactorTable,
-    FillRecord, MarketView, OrderRecord, SettlementEvent, StrategyLogEntry, broker::Broker,
-    metrics, symbol,
+    Account, BacktestConfig, BacktestError, BacktestMetrics, CashTransferEvent, DailyEquityRow,
+    DailyFactorTable, FillRecord, FutureAccount, MarketView, OrderRecord, SettlementEvent,
+    StrategyLogEntry, SubPortfolio, SubPortfolioKind, broker::Broker, metrics, sdk_raw, symbol,
 };
 
 #[derive(Debug, Clone)]
@@ -145,18 +147,38 @@ impl BacktestEngine {
         };
         config.validate()?;
         check_stop()?;
+        if config.has_futures_subportfolio() && !market.has_futures_tables() {
+            return Err(BacktestError::InvalidConfig(
+                "index_futures subportfolio requires future_contract, future_daily_bar, and future_dominant tables".into(),
+            ));
+        }
         let trading_days = market.trading_days().to_vec();
+        let subportfolios = config
+            .effective_subportfolios()
+            .into_iter()
+            .map(|cfg| match cfg.kind {
+                SubPortfolioKind::Stock => Ok(SubPortfolio::Stock(Account::new(cfg.initial_cash)?)),
+                SubPortfolioKind::IndexFutures => Ok(SubPortfolio::IndexFutures(
+                    FutureAccount::new(cfg.initial_cash)?,
+                )),
+            })
+            .collect::<Result<Vec<_>, BacktestError>>()?;
         let mut ctx = EngineContext {
             market,
             factors: &config.factors,
             date: trading_days[0],
             next_date: None,
-            account: Account::new(config.initial_cash)?,
+            initial_cash: config.initial_cash,
+            subportfolios,
+            subportfolio_views: Vec::new(),
+            positions_by_sub: Vec::new(),
+            future_positions_by_sub: Vec::new(),
             broker: Broker::default(),
             positions: Vec::new(),
             open_orders: Vec::new(),
             today_orders: Vec::new(),
             today_fills: Vec::new(),
+            pending_transfers: Vec::new(),
             logs: LogSink {
                 writer: log_writer.map(|writer| writer as &mut dyn Write),
                 entries: Vec::new(),
@@ -164,6 +186,7 @@ impl BacktestEngine {
                 level: config.log_enabled.then_some(config.log_level),
             },
         };
+        ctx.refresh_accounts();
         let strategy_meta = strategy.metadata();
         ctx.phase(TradingPhase::Init)?;
         check_stop()?;
@@ -172,6 +195,7 @@ impl BacktestEngine {
 
         let mut equity_curve = Vec::with_capacity(trading_days.len());
         let mut settlement_events = Vec::new();
+        settlement_events.append(&mut ctx.pending_transfers);
         let mut attribution = config.holdings_attribution.then(|| {
             crate::attribution::Attribution::new(config.initial_cash, config.max_volume_ratio)
         });
@@ -182,16 +206,23 @@ impl BacktestEngine {
             check_stop()?;
             ctx.date = date;
             ctx.next_date = trading_days.get(index + 1).copied();
-            settlement_events.extend(ctx.account.settle_before_trading(
-                &ctx.market,
-                date,
-                config.delist_recovery_ratio,
-                config.dividend_tax,
-            )?);
+            for sub in &mut ctx.subportfolios {
+                match sub {
+                    SubPortfolio::Stock(account) => {
+                        settlement_events.extend(account.settle_before_trading(
+                            &ctx.market,
+                            date,
+                            config.delist_recovery_ratio,
+                            config.dividend_tax,
+                        )?);
+                    }
+                    SubPortfolio::IndexFutures(fut) => fut.start_day(),
+                }
+            }
             ctx.broker.start_day(date);
             ctx.today_fills.clear();
             ctx.refresh_orders();
-            ctx.positions = ctx.account.position_views();
+            ctx.refresh_accounts();
             ctx.phase(TradingPhase::BeforeTrading)?;
             let pre_open = strategy.on_before_trading(&mut BeforeTradingContext::new(&mut ctx));
             ctx.callback_result("on_before_trading", pre_open)?;
@@ -204,7 +235,7 @@ impl BacktestEngine {
             let fill_start = ctx.broker.fills.len();
             let matching = ctx
                 .broker
-                .match_day(&ctx.market, &mut ctx.account, &config, date);
+                .match_day(&ctx.market, &mut ctx.subportfolios, &config, date);
             for &order_index in &ctx.broker.day_orders {
                 let order = &ctx.broker.orders[order_index];
                 if order.status == OrderStatus::Rejected {
@@ -226,32 +257,67 @@ impl BacktestEngine {
                     .map(FillRecord::to_view),
             );
             ctx.refresh_orders();
-            ctx.account.mark_to_market(&ctx.market, date);
-            ctx.positions = ctx.account.position_views();
-            let cash = ctx.account.available_cash + ctx.account.frozen_cash;
-            let market_value = ctx
-                .account
-                .positions
-                .values()
-                .map(crate::Position::market_value)
-                .sum::<Decimal>();
+            let mut eod_events = Vec::new();
+            for (pidx, sub) in ctx.subportfolios.iter_mut().enumerate() {
+                match sub {
+                    SubPortfolio::Stock(account) => account.mark_to_market(&ctx.market, date),
+                    SubPortfolio::IndexFutures(fut) => {
+                        let (events, closed) =
+                            fut.settle_eod(pidx as u8, &ctx.market, &config, date)?;
+                        ctx.broker.closed_trades.extend(closed);
+                        eod_events.extend(events);
+                    }
+                }
+            }
+            for ev in &eod_events {
+                if let SettlementEvent::FutureForceClose(fc) = ev {
+                    ctx.logs.emit(
+                        date,
+                        TradingPhase::OnBarClose,
+                        LogLevel::Warn,
+                        format!(
+                            "future force close sub={} {} {:?} qty={} px={} shortfall={}",
+                            fc.subportfolio_index,
+                            fc.symbol,
+                            fc.side,
+                            fc.qty,
+                            fc.close_price,
+                            fc.equity_shortfall
+                        ),
+                    );
+                }
+            }
+            settlement_events.extend(eod_events);
+            ctx.refresh_accounts();
+            let cash: Decimal = ctx.subportfolios.iter().map(SubPortfolio::cash_total).sum();
+            let margin_used: Decimal = ctx
+                .subportfolios
+                .iter()
+                .map(SubPortfolio::margin_used)
+                .sum();
+            let market_value: Decimal = ctx
+                .subportfolios
+                .iter()
+                .map(SubPortfolio::market_value)
+                .sum();
+            let future_pos_count: usize = ctx.future_positions_by_sub.iter().map(Vec::len).sum();
             let row = DailyEquityRow {
                 trade_date: date,
                 cash,
                 market_value,
-                total_equity: cash + market_value,
+                total_equity: cash + margin_used + market_value,
                 daily_return: None,
                 benchmark_close: benchmark.and_then(|sym| ctx.market.benchmark_value_on(sym, date)),
                 benchmark_nav: None,
                 drawdown: 0.0,
-                position_count: ctx.positions.len(),
+                position_count: ctx.positions.len() + future_pos_count,
                 turnover_amount,
                 unrealized_pnl: Decimal::ZERO,
-                margin_used: Decimal::ZERO,
+                margin_used,
                 cumulative_funding: Decimal::ZERO,
             };
             if let Some(out) = positions.as_deref_mut() {
-                write_positions(out, &ctx.account, &row)?;
+                write_positions(out, &ctx.subportfolios, &row)?;
             }
             equity_curve.push(row);
 
@@ -261,7 +327,7 @@ impl BacktestEngine {
                     &ctx.positions,
                     &ctx.broker.fills[fill_start..],
                     date,
-                    cash + market_value,
+                    cash + margin_used + market_value,
                 );
             }
             let close = strategy.on_bar_close(&mut BarCloseContext::new(&mut ctx));
@@ -270,6 +336,7 @@ impl BacktestEngine {
             ctx.phase(TradingPhase::AfterTrading)?;
             let after = strategy.on_after_trading(&mut AfterTradingContext::new(&mut ctx));
             ctx.callback_result("on_after_trading", after)?;
+            settlement_events.append(&mut ctx.pending_transfers);
             if let Some(cb) = &mut on_progress {
                 cb(index + 1, trading_days.len());
             }
@@ -280,11 +347,12 @@ impl BacktestEngine {
         ctx.refresh_orders();
         let finish = strategy.on_finish(&mut FinishContext::new(&mut ctx));
         ctx.callback_result("on_finish", finish)?;
+        settlement_events.append(&mut ctx.pending_transfers);
         ctx.logs.flush()?;
 
         let mut metrics = metrics::calculate(
             &mut equity_curve,
-            ctx.account.initial_cash,
+            config.initial_cash,
             config.risk_free_rate,
             config.risk_free_daily_method,
             benchmark_initial_close,
@@ -315,39 +383,74 @@ impl BacktestEngine {
 
 fn write_positions(
     out: &mut dyn Write,
-    account: &Account,
+    subportfolios: &[SubPortfolio],
     row: &DailyEquityRow,
 ) -> Result<(), BacktestError> {
     let mut count = 0usize;
-    let mut value = Decimal::ZERO;
-    for p in account.positions.values().filter(|p| p.total_qty > 0) {
-        let amount = p.market_value();
-        value += amount;
-        count += 1;
-        let weight = if row.total_equity > Decimal::ZERO {
+    let mut stock_value = Decimal::ZERO;
+    let fmt_weight = |amount: Decimal| -> Result<String, BacktestError> {
+        if row.total_equity > Decimal::ZERO {
             let fraction = amount
                 .checked_div(row.total_equity)
                 .ok_or_else(|| io::Error::other("position weight overflow"))?;
-            fraction
+            Ok(fraction
                 .round_dp_with_strategy(12, rust_decimal::RoundingStrategy::MidpointAwayFromZero)
-                .to_string()
+                .to_string())
         } else {
-            String::new()
-        };
-        writeln!(
-            out,
-            "{},{},{},{},{},{},{},{}",
-            row.trade_date,
-            p.security_id,
-            p.total_qty,
-            p.sellable_qty,
-            p.avg_cost,
-            p.last_price,
-            amount,
-            weight
-        )?;
+            Ok(String::new())
+        }
+    };
+    for sub in subportfolios {
+        match sub {
+            SubPortfolio::Stock(account) => {
+                for p in account.positions.values().filter(|p| p.total_qty > 0) {
+                    let amount = p.market_value();
+                    stock_value += amount;
+                    count += 1;
+                    let weight = fmt_weight(amount)?;
+                    writeln!(
+                        out,
+                        "{},{},{},{},{},{},{},{}",
+                        row.trade_date,
+                        p.security_id,
+                        p.total_qty,
+                        p.sellable_qty,
+                        p.avg_cost,
+                        p.last_price,
+                        amount,
+                        weight
+                    )?;
+                }
+            }
+            SubPortfolio::IndexFutures(fut) => {
+                for p in fut.positions.values() {
+                    let qty = p.total_qty();
+                    if qty <= 0 {
+                        continue;
+                    }
+                    count += 1;
+                    let signed_qty = match p.side {
+                        PositionSide::Long => qty,
+                        PositionSide::Short => -qty,
+                    };
+                    let weight = fmt_weight(p.margin_used)?;
+                    writeln!(
+                        out,
+                        "{},{},{},{},{},{},{},{}",
+                        row.trade_date,
+                        p.symbol,
+                        signed_qty,
+                        p.yesterday_qty,
+                        p.avg_open_price,
+                        p.last_price,
+                        p.margin_used,
+                        weight
+                    )?;
+                }
+            }
+        }
     }
-    if count != row.position_count || value != row.market_value {
+    if count != row.position_count || stock_value != row.market_value {
         return Err(io::Error::other("daily positions disagree with account equity").into());
     }
     Ok(())
@@ -358,16 +461,47 @@ struct EngineContext<'a> {
     factors: &'a BTreeMap<String, Arc<DailyFactorTable>>,
     date: TradeDate,
     next_date: Option<TradeDate>,
-    account: Account,
+    initial_cash: Decimal,
+    subportfolios: Vec<SubPortfolio>,
+    subportfolio_views: Vec<SubPortfolioView>,
+    positions_by_sub: Vec<Vec<PositionView>>,
+    future_positions_by_sub: Vec<Vec<FuturePositionView>>,
     broker: Broker,
     positions: Vec<PositionView>,
     open_orders: Vec<OrderView>,
     today_orders: Vec<OrderView>,
     today_fills: Vec<FillView>,
+    pending_transfers: Vec<SettlementEvent>,
     logs: LogSink<'a>,
 }
 
 impl EngineContext<'_> {
+    fn refresh_accounts(&mut self) {
+        self.subportfolio_views.clear();
+        self.positions_by_sub.clear();
+        self.future_positions_by_sub.clear();
+        self.positions.clear();
+        for (idx, sub) in self.subportfolios.iter().enumerate() {
+            self.subportfolio_views
+                .push(sub.subportfolio_view(idx as u8));
+            match sub {
+                SubPortfolio::Stock(account) => {
+                    let pv = account.position_views();
+                    if self.positions.is_empty() {
+                        self.positions = pv.clone();
+                    }
+                    self.positions_by_sub.push(pv);
+                    self.future_positions_by_sub.push(Vec::new());
+                }
+                SubPortfolio::IndexFutures(fut) => {
+                    self.positions_by_sub.push(Vec::new());
+                    self.future_positions_by_sub
+                        .push(fut.position_views(idx as u8));
+                }
+            }
+        }
+    }
+
     fn phase(&mut self, phase: TradingPhase) -> Result<(), BacktestError> {
         self.market.set_day_phase(self.date, phase)
     }
@@ -472,6 +606,10 @@ impl StrategyContext for EngineContext<'_> {
         crypto_quote(symbol: Symbol) -> Option<CryptoQuoteView>;
         index_bar(index_id: Symbol) -> Option<IndexBarView>;
         index_history(index_id: Symbol, count: usize) -> &[IndexBarView];
+        future_info(symbol: Symbol) -> Option<FutureInfoView>;
+        dominant_future(product: FutureProduct) -> Option<Symbol>;
+        future_bar(symbol: Symbol) -> Option<FutureBarView>;
+        future_history(symbol: Symbol, count: usize) -> &[FutureBarView];
     }
 
     fn factor(&self, name: &str, symbol: Symbol) -> Option<f64> {
@@ -496,7 +634,43 @@ impl StrategyContext for EngineContext<'_> {
     }
 
     fn account(&self) -> AccountView {
-        self.account.account_view()
+        let mut available_cash = Decimal::ZERO;
+        let mut frozen_cash = Decimal::ZERO;
+        let mut margin_used = Decimal::ZERO;
+        let mut market_value = Decimal::ZERO;
+        let mut realized_pnl = Decimal::ZERO;
+        let mut unrealized_pnl = Decimal::ZERO;
+        for sub in &self.subportfolios {
+            match sub {
+                SubPortfolio::Stock(a) => {
+                    available_cash += a.available_cash;
+                    frozen_cash += a.frozen_cash;
+                }
+                SubPortfolio::IndexFutures(f) => {
+                    available_cash += f.available_cash;
+                    margin_used += f.margin_used;
+                }
+            }
+            market_value += sub.market_value();
+            realized_pnl += sub.realized_pnl();
+            unrealized_pnl += sub.unrealized_pnl();
+        }
+        let total_equity =
+            available_cash + frozen_cash + margin_used + market_value + unrealized_pnl;
+        let money = |v: Decimal| sdk_raw(v).map_or(Money::NONE, Money::cny_raw);
+        AccountView {
+            initial_cash: money(self.initial_cash),
+            available_cash: money(available_cash),
+            frozen_cash: money(frozen_cash),
+            market_value: money(market_value),
+            total_equity: money(total_equity),
+            realized_pnl: money(realized_pnl),
+            unrealized_pnl: money(unrealized_pnl),
+            margin_used: money(margin_used),
+            available_margin: money(available_cash.max(Decimal::ZERO)),
+            effective_leverage_bps: 0,
+            cumulative_funding: Money::zero(Currency::Cny, qsuite_core::PRICE_SCALE as u8),
+        }
     }
 
     fn position(&self, symbol: Symbol) -> Option<PositionView> {
@@ -508,6 +682,29 @@ impl StrategyContext for EngineContext<'_> {
 
     fn positions(&self) -> &[PositionView] {
         &self.positions
+    }
+    fn subportfolios(&self) -> &[SubPortfolioView] {
+        &self.subportfolio_views
+    }
+    fn positions_in(&self, pindex: usize) -> &[PositionView] {
+        self.positions_by_sub.get(pindex).map_or(&[], Vec::as_slice)
+    }
+    fn future_positions(&self, pindex: usize) -> &[FuturePositionView] {
+        self.future_positions_by_sub
+            .get(pindex)
+            .map_or(&[], Vec::as_slice)
+    }
+    fn future_position(
+        &self,
+        pindex: usize,
+        symbol: Symbol,
+        side: PositionSide,
+    ) -> Option<FuturePositionView> {
+        self.future_positions_by_sub
+            .get(pindex)?
+            .iter()
+            .find(|p| p.symbol == symbol && p.side == side)
+            .copied()
     }
     fn open_orders(&self) -> &[OrderView] {
         &self.open_orders
@@ -551,6 +748,44 @@ impl StrategyContext for EngineContext<'_> {
             ),
         }
         result
+    }
+
+    fn transfer_cash(
+        &mut self,
+        from_pindex: usize,
+        to_pindex: usize,
+        amount: Money,
+    ) -> StrategyResult<()> {
+        if !matches!(
+            self.trading_phase(),
+            TradingPhase::BeforeTrading | TradingPhase::OnBarOpen | TradingPhase::OnBarClose
+        ) {
+            return Err("transfer_cash is only allowed during trading phases".into());
+        }
+        if from_pindex == to_pindex {
+            return Err("source and destination subportfolios must differ".into());
+        }
+        if amount.is_none() || !amount.is_positive() {
+            return Err("transfer amount must be positive".into());
+        }
+        if amount.currency != Currency::Cny {
+            return Err("transfer_cash requires CNY currency".into());
+        }
+        if from_pindex >= self.subportfolios.len() || to_pindex >= self.subportfolios.len() {
+            return Err("subportfolio index out of range".into());
+        }
+        let dec = Decimal::new(amount.raw(), u32::from(amount.scale));
+        self.subportfolios[from_pindex].debit_transfer(dec)?;
+        self.subportfolios[to_pindex].credit_transfer(dec);
+        self.refresh_accounts();
+        self.pending_transfers
+            .push(SettlementEvent::CashTransfer(CashTransferEvent {
+                date: self.date,
+                from_pindex: from_pindex as u8,
+                to_pindex: to_pindex as u8,
+                amount: dec,
+            }));
+        Ok(())
     }
 
     fn log(&mut self, level: LogLevel, message: &str) {

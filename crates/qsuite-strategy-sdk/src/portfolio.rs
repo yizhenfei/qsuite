@@ -915,6 +915,35 @@ mod tests {
         fn positions(&self) -> &[crate::types::PositionView] {
             &self.positions
         }
+        fn subportfolios(&self) -> &[crate::types::SubPortfolioView] {
+            &[]
+        }
+        fn positions_in(&self, pindex: usize) -> &[crate::types::PositionView] {
+            if pindex == 0 { &self.positions } else { &[] }
+        }
+        fn future_positions(&self, _: usize) -> &[crate::types::FuturePositionView] {
+            &[]
+        }
+        fn future_position(
+            &self,
+            _: usize,
+            _: Symbol,
+            _: crate::types::PositionSide,
+        ) -> Option<crate::types::FuturePositionView> {
+            None
+        }
+        fn future_info(&self, _: Symbol) -> Option<crate::types::FutureInfoView> {
+            None
+        }
+        fn dominant_future(&self, _: crate::types::FutureProduct) -> Option<Symbol> {
+            None
+        }
+        fn future_bar(&self, _: Symbol) -> Option<crate::types::FutureBarView> {
+            None
+        }
+        fn future_history(&self, _: Symbol, _: usize) -> &[crate::types::FutureBarView] {
+            &[]
+        }
         fn open_orders(&self) -> &[crate::types::OrderView] {
             &[]
         }
@@ -936,6 +965,9 @@ mod tests {
         }
         fn cancel_order(&mut self, _: OrderId) -> StrategyResult<()> {
             Ok(())
+        }
+        fn transfer_cash(&mut self, _: usize, _: usize, _: Money) -> StrategyResult<()> {
+            Err("not supported".into())
         }
         fn log(&mut self, _: crate::types::LogLevel, _: &str) {}
     }

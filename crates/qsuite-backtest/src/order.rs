@@ -2,7 +2,8 @@ use qsuite_core::TradeDate;
 pub use qsuite_factor_types::backtest::{DailyEquityRow, RejectStats};
 use qsuite_strategy_sdk::{
     FillView, LiquidityRole, LogLevel, Money, OrderId, OrderKind, OrderRequest, OrderStatus,
-    OrderType, OrderView, Price, Qty, RejectReason, Side, Symbol, TradingPhase,
+    OrderType, OrderView, PositionEffect, PositionSide, Price, Qty, RejectReason, Side, Symbol,
+    TradingPhase,
 };
 use rust_decimal::Decimal;
 
@@ -23,6 +24,9 @@ pub struct OrderRecord {
     pub avg_fill_price: Option<Decimal>,
     pub status: OrderStatus,
     pub reject_reason: RejectReason,
+    pub subportfolio_index: u8,
+    pub position_side: PositionSide,
+    pub position_effect: PositionEffect,
     pub tag: String,
 }
 
@@ -48,6 +52,9 @@ impl OrderRecord {
             reject_reason: self.reject_reason as u8,
             reduce_only: false,
             post_only: false,
+            subportfolio_index: self.subportfolio_index,
+            position_side: self.position_side,
+            position_effect: self.position_effect,
             tag: tag.tag,
             tag_len: tag.tag_len,
         }
@@ -127,7 +134,7 @@ impl RejectStatsExt for RejectStats {
     }
 
     fn breakdown(&self) -> impl Iterator<Item = (RejectReason, usize)> + '_ {
-        (1..=RejectReason::InsufficientMargin as u8)
+        (1..=RejectReason::SubPortfolioMismatch as u8)
             .filter_map(RejectReason::from_u8)
             .map(|reason| (reason, self.count(reason)))
     }
@@ -167,6 +174,7 @@ impl RejectCounters for RejectStats {
             RejectReason::ReduceOnlyRejected => &mut self.reduce_only_rejected,
             RejectReason::PostOnlyRejected => &mut self.post_only_rejected,
             RejectReason::InsufficientMargin => &mut self.insufficient_margin,
+            RejectReason::SubPortfolioMismatch => &mut self.subportfolio_mismatch,
         })
     }
 }

@@ -1719,12 +1719,24 @@ export interface BacktestTradePage {
   total: number;
 }
 
+export interface SubPortfolioSpec {
+  kind: 'stock' | 'index_futures';
+  initial_cash: string;
+}
+
 export interface BacktestTaskRequest {
   holdings_attribution?: boolean;
   phase?: { group_id: string; manifest_id: string; offset: number; count: number };
   start_date?: string | null;
   end_date?: string | null;
   initial_cash?: string | null;
+  subportfolios?: SubPortfolioSpec[];
+  future_margin_rate?: string | null;
+  future_maintenance_margin_rate?: string | null;
+  future_open_commission_rate?: string | null;
+  future_close_yesterday_commission_rate?: string | null;
+  future_close_today_commission_rate?: string | null;
+  future_slippage_ticks?: number | null;
   commission_rate?: string | null;
   min_commission?: string | null;
   etf_min_commission?: string | null;
@@ -1832,6 +1844,7 @@ export interface RejectStats {
   price_out_of_limit: number;
   zero_volume: number;
   invalid_phase: number;
+  subportfolio_mismatch?: number;
   total_rejected: number;
   partial_fill_count: number;
 }

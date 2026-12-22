@@ -1,8 +1,9 @@
 use qsuite_strategy_sdk::{
     AccountView, AdjustMode, BarIntervalView, BarView, CryptoQuoteView, DATE_NONE, DateInt,
-    FactorView, FillView, HistoryBar, IndexBarView, IndustryView, LogLevel, OrderId, OrderRequest,
-    OrderView, PositionView, SecurityFilter, SecurityInfoView, ShareCapitalView, StrategyContext,
-    Symbol, TradingPhase,
+    FactorView, FillView, FutureBarView, FutureInfoView, FuturePositionView, FutureProduct,
+    HistoryBar, IndexBarView, IndustryView, LogLevel, Money, OrderId, OrderRequest, OrderView,
+    PositionSide, PositionView, SecurityFilter, SecurityInfoView, ShareCapitalView,
+    StrategyContext, SubPortfolioView, Symbol, TradingPhase,
     ffi::{FfiErrorOut, FfiSlice, FfiStr, HostContextHandle, HostVTable},
 };
 use std::ffi::c_void;
@@ -34,6 +35,7 @@ macro_rules! host_queries {
             $($name,)*
             submit_order,
             cancel_order,
+            transfer_cash,
             log,
             factor,
             factors,
@@ -94,6 +96,14 @@ host_queries! {
     account() -> value AccountView;
     position(symbol: Symbol) -> optional PositionView;
     positions() -> slice PositionView;
+    subportfolios() -> slice SubPortfolioView;
+    positions_in(pindex: usize) -> slice PositionView;
+    future_positions(pindex: usize) -> slice FuturePositionView;
+    future_position(pindex: usize, symbol: Symbol, side: PositionSide) -> optional FuturePositionView;
+    future_info(symbol: Symbol) -> optional FutureInfoView;
+    dominant_future(product: FutureProduct) -> optional Symbol;
+    future_bar(symbol: Symbol) -> optional FutureBarView;
+    future_history(symbol: Symbol, count: usize) -> slice FutureBarView;
     open_orders() -> slice OrderView;
     today_orders() -> slice OrderView;
     today_fills() -> slice FillView;
@@ -119,6 +129,22 @@ unsafe extern "C" fn submit_order(
 
 unsafe extern "C" fn cancel_order(ctx: *mut c_void, id: OrderId, err: &mut FfiErrorOut) -> i32 {
     match unsafe { mutable_context(ctx) }.cancel_order(id) {
+        Ok(()) => 0,
+        Err(message) => {
+            err.write_str(&message);
+            1
+        }
+    }
+}
+
+unsafe extern "C" fn transfer_cash(
+    ctx: *mut c_void,
+    from_pindex: usize,
+    to_pindex: usize,
+    amount: Money,
+    err: &mut FfiErrorOut,
+) -> i32 {
+    match unsafe { mutable_context(ctx) }.transfer_cash(from_pindex, to_pindex, amount) {
         Ok(()) => 0,
         Err(message) => {
             err.write_str(&message);
