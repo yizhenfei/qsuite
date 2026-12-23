@@ -671,6 +671,51 @@ pub fn predict_linear_matrix(
     out
 }
 
+fn rank_and_stats(
+    values: &[f64],
+    sorter: &mut RankSorter,
+    order: &mut Vec<usize>,
+    ranks: &mut Vec<f64>,
+) -> Option<(f64, f64)> {
+    let n = values.len();
+    if n < 2 {
+        return None;
+    }
+    ranks.clear();
+    ranks.resize(n, 0.0);
+    stats::rank_values_with_sorter(sorter, values, order, |pos, r| ranks[pos] = r);
+    let mean = ranks.iter().sum::<f64>() / n as f64;
+    let var = ranks
+        .iter()
+        .map(|&r| {
+            let d = r - mean;
+            d * d
+        })
+        .sum::<f64>();
+    (var > EPS && var.is_finite()).then_some((mean, var))
+}
+
+fn pearson_on_ranks(
+    rank_a: &[f64],
+    mean_a: f64,
+    var_a: f64,
+    rank_b: &[f64],
+    mean_b: f64,
+    var_b: f64,
+) -> Option<f64> {
+    let num: f64 = rank_a
+        .iter()
+        .zip(rank_b)
+        .map(|(&a, &b)| (a - mean_a) * (b - mean_b))
+        .sum();
+    let denom = (var_a * var_b).sqrt();
+    if denom <= EPS || !denom.is_finite() {
+        return None;
+    }
+    let corr = num / denom;
+    corr.is_finite().then_some(corr)
+}
+
 fn spearman_corr(
     preds: &[f64],
     labels: &[f64],
@@ -684,32 +729,9 @@ fn spearman_corr(
     if n < 2 || labels.len() != n {
         return None;
     }
-    rank_a.clear();
-    rank_a.resize(n, 0.0);
-    rank_b.clear();
-    rank_b.resize(n, 0.0);
-    stats::rank_values_with_sorter(sorter, preds, order_a, |pos, r| rank_a[pos] = r);
-    stats::rank_values_with_sorter(sorter, labels, order_b, |pos, r| rank_b[pos] = r);
-
-    let inv_n = 1.0 / n as f64;
-    let mean_a: f64 = rank_a.iter().sum::<f64>() * inv_n;
-    let mean_b: f64 = rank_b.iter().sum::<f64>() * inv_n;
-    let mut num = 0.0;
-    let mut var_a = 0.0;
-    let mut var_b = 0.0;
-    for i in 0..n {
-        let da = rank_a[i] - mean_a;
-        let db = rank_b[i] - mean_b;
-        num += da * db;
-        var_a += da * da;
-        var_b += db * db;
-    }
-    let denom = (var_a * var_b).sqrt();
-    if denom <= EPS || !denom.is_finite() {
-        return None;
-    }
-    let corr = num / denom;
-    corr.is_finite().then_some(corr)
+    let (mean_a, var_a) = rank_and_stats(preds, sorter, order_a, rank_a)?;
+    let (mean_b, var_b) = rank_and_stats(labels, sorter, order_b, rank_b)?;
+    pearson_on_ranks(rank_a, mean_a, var_a, rank_b, mean_b, var_b)
 }
 
 fn eval_valid_loss(
@@ -897,6 +919,9 @@ fn fit_ic_ir_linear(
     let mut rank_b = Vec::new();
     let mut x_day = Vec::new();
     let mut y_day = Vec::new();
+    let mut x_pair = Vec::new();
+    let mut y_pair = Vec::new();
+    let mut finite_y_rows = Vec::new();
 
     let mut offset = 0usize;
     for (day_idx, &count) in day_counts.iter().enumerate() {
@@ -908,28 +933,67 @@ fn fit_ic_ir_linear(
             return Err(CombineError::Cancelled);
         }
         y_day.clear();
-        y_day.extend(
-            train_data.y[offset..offset + count]
-                .iter()
-                .map(|&v| f64::from(v)),
-        );
+        finite_y_rows.clear();
+        let mut all_y_finite = true;
+        for r in 0..count {
+            let yv = f64::from(train_data.y[offset + r]);
+            if yv.is_finite() {
+                y_day.push(yv);
+                finite_y_rows.push(r);
+            } else {
+                all_y_finite = false;
+            }
+        }
+        // Precompute y ranks once per day outside the feature loop.
+        let Some((y_mean, y_var)) = rank_and_stats(&y_day, &mut sorter, &mut order_b, &mut rank_b)
+        else {
+            offset += count;
+            continue;
+        };
         for (j, slot) in daily_ics.iter_mut().enumerate() {
             x_day.clear();
-            x_day.reserve(count);
-            for r in 0..count {
-                let raw = f64::from(train_data.x[(offset + r) * n_features + j]);
-                // Missing features after cross-sectional preprocess are filled with 0.0.
-                x_day.push(if raw.is_finite() { raw } else { 0.0 });
+            x_day.reserve(y_day.len());
+            let mut all_x_finite = true;
+            if all_y_finite {
+                for r in 0..count {
+                    let raw = f64::from(train_data.x[(offset + r) * n_features + j]);
+                    all_x_finite &= raw.is_finite();
+                    x_day.push(raw);
+                }
+            } else {
+                for &r in &finite_y_rows {
+                    let raw = f64::from(train_data.x[(offset + r) * n_features + j]);
+                    all_x_finite &= raw.is_finite();
+                    x_day.push(raw);
+                }
             }
-            if let Some(ic) = spearman_corr(
-                &x_day,
-                &y_day,
-                &mut sorter,
-                &mut order_a,
-                &mut order_b,
-                &mut rank_a,
-                &mut rank_b,
-            ) && ic.is_finite()
+            let ic = if all_x_finite {
+                rank_and_stats(&x_day, &mut sorter, &mut order_a, &mut rank_a).and_then(
+                    |(x_mean, x_var)| {
+                        pearson_on_ranks(&rank_a, x_mean, x_var, &rank_b, y_mean, y_var)
+                    },
+                )
+            } else {
+                x_pair.clear();
+                y_pair.clear();
+                for (&xv, &yv) in x_day.iter().zip(y_day.iter()) {
+                    if xv.is_finite() {
+                        x_pair.push(xv);
+                        y_pair.push(yv);
+                    }
+                }
+                spearman_corr(
+                    &x_pair,
+                    &y_pair,
+                    &mut sorter,
+                    &mut order_a,
+                    &mut order_b,
+                    &mut rank_a,
+                    &mut rank_b,
+                )
+            };
+            if let Some(ic) = ic
+                && ic.is_finite()
             {
                 slot.push((day_idx, ic));
             }
@@ -1719,7 +1783,7 @@ mod tests {
     }
 
     #[test]
-    fn ic_ir_linear_fills_missing_with_zero_and_validates_day_counts() {
+    fn ic_ir_linear_uses_pairwise_finite_spearman_and_validates_day_counts() {
         let mut x_nan = Vec::new();
         let mut x_zero = Vec::new();
         let mut y = Vec::new();
@@ -1730,12 +1794,20 @@ mod tests {
                 let rank = i as f32;
                 let f0 = if i == 2 {
                     f32::NAN
+                } else if d % 2 == 0 && i == 1 {
+                    5.0
+                } else if d % 2 == 0 && i == 5 {
+                    1.0
                 } else {
                     rank + (d % 2) as f32 * 0.2
                 };
                 let f0z = if i == 2 { 0.0 } else { f0 };
                 let f1 = if i == 3 {
-                    f32::NAN
+                    f32::INFINITY
+                } else if d % 2 == 1 && i == 0 {
+                    -5.0
+                } else if d % 2 == 1 && i == 5 {
+                    0.0
                 } else {
                     -rank - (d % 3) as f32 * 0.2
                 };
@@ -1777,14 +1849,50 @@ mod tests {
             &|| false,
         )
         .unwrap();
-        assert_eq!(
+        // With missing entries on non-monotonic rows, pairwise finite Spearman differs from 0.0-fill ties
+        // and preserves perfect +1 / -1 monotonic ordering on the remaining finite observations.
+        assert_ne!(
             r_nan.model.weights[0].to_bits(),
             r_zero.model.weights[0].to_bits()
         );
-        assert_eq!(
-            r_nan.model.weights[1].to_bits(),
-            r_zero.model.weights[1].to_bits()
-        );
+        assert!(r_nan.model.weights[0] > 0.0);
+        assert!(r_nan.model.weights[1] < 0.0);
+
+        // Non-finite label rows are excluded before precomputing y ranks.
+        let mut x_fy = x_zero.clone();
+        let mut y_fy = y.clone();
+        y_fy[0] = f32::NAN;
+        x_fy[0] = f32::NAN;
+        let r_fy = fit_linear_fold(
+            &LinearDataset {
+                x: &x_fy,
+                y: &y_fy,
+                base_weights: None,
+                day_counts: Some(&day_counts),
+            },
+            None,
+            2,
+            &params,
+            &|| false,
+        )
+        .unwrap();
+        assert!(r_fy.model.weights[0].is_finite() && r_fy.model.weights[1].is_finite());
+
+        // All-finite fast path with day-varying IC yields positive f0 and negative f1 weights.
+        let r_fast = fit_linear_fold(
+            &LinearDataset {
+                x: &x_zero,
+                y: &y,
+                base_weights: None,
+                day_counts: Some(&day_counts),
+            },
+            None,
+            2,
+            &params,
+            &|| false,
+        )
+        .unwrap();
+        assert!(r_fast.model.weights[0] > 0.0 && r_fast.model.weights[1] < 0.0);
 
         // Missing or mismatched day_counts returns CombineError::Data.
         let missing_dc = fit_linear_fold(
