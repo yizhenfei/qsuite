@@ -1529,3 +1529,110 @@ fn multi_slice_shadow_planner_handles_all_six_permutations_and_isolation() {
     assert_eq!(zero_quota.total_recommended_instances, 0);
     assert_eq!(zero_quota.shadow_reason, "quota_exhausted");
 }
+
+#[test]
+fn mixed_serial_tail_does_not_block_parallel_backlog_scale_up() {
+    let cfg = AutoscalerRuntimeSettings {
+        enabled: true,
+        target_backlog_secs: 300,
+        max_instances: 8,
+        scale_up_debounce_secs: 0,
+        ..Default::default()
+    };
+    let serial_tail = DemandSlice {
+        task_id: Some(1),
+        kind: ComputeKind::EvalSeeds,
+        lightgbm: false,
+        required_gru_backend: None,
+        required_target_abi: None,
+        min_memory_mb: 0,
+        core_secs: 1000.,
+        parallelism: 1,
+        source: qsuite_jobs::DemandSource::Actual,
+        stage: None,
+    };
+    let parallel_backlog = DemandSlice {
+        task_id: Some(2),
+        kind: ComputeKind::EvalSeeds,
+        lightgbm: false,
+        required_gru_backend: None,
+        required_target_abi: None,
+        min_memory_mb: 0,
+        core_secs: 12000.,
+        parallelism: 256,
+        source: qsuite_jobs::DemandSource::Actual,
+        stage: None,
+    };
+    let pool = [capacity(16, 0.)];
+    let candidate = capacity(16, 120.);
+
+    // Pure serial tail still refuses to scale up (no_speedup).
+    let serial_only = SchedulerDemandSnapshot {
+        unassigned: 1000.,
+        work: vec![serial_tail.clone()],
+        ..Default::default()
+    };
+    let d_serial =
+        ScalingPolicy::default().decide(Instant::now(), &cfg, serial_only, &pool, &candidate, 0);
+    assert_eq!(d_serial.reason, "no_speedup");
+    assert_eq!(d_serial.requested_instances, 0);
+
+    // Mixed serial tail + parallel backlog scales enough to clear the parallel gap (3 nodes),
+    // stopping cleanly without launching a 4th node for the irreducible serial tail.
+    let mixed = SchedulerDemandSnapshot {
+        unassigned: 13000.,
+        work: vec![serial_tail, parallel_backlog],
+        ..Default::default()
+    };
+    let d_mixed =
+        ScalingPolicy::default().decide(Instant::now(), &cfg, mixed, &pool, &candidate, 0);
+    assert_eq!(d_mixed.reason, "scale_up");
+    assert_eq!(d_mixed.requested_instances, 3);
+}
+
+#[test]
+fn unsolvable_gpu_slice_does_not_block_cpu_backlog_scale_up() {
+    use qsuite_worker_proto::GruBackendCapability;
+    let cfg = AutoscalerRuntimeSettings {
+        enabled: true,
+        target_backlog_secs: 300,
+        max_instances: 8,
+        scale_up_debounce_secs: 0,
+        ..Default::default()
+    };
+    let gpu_slice = DemandSlice {
+        task_id: Some(10),
+        kind: ComputeKind::RunGruTrain,
+        lightgbm: false,
+        required_gru_backend: Some(GruBackendCapability::Cuda),
+        required_target_abi: None,
+        min_memory_mb: 0,
+        core_secs: 5000.,
+        parallelism: 1,
+        source: qsuite_jobs::DemandSource::Actual,
+        stage: None,
+    };
+    let cpu_slice = DemandSlice {
+        task_id: Some(11),
+        kind: ComputeKind::EvalSeeds,
+        lightgbm: false,
+        required_gru_backend: None,
+        required_target_abi: None,
+        min_memory_mb: 0,
+        core_secs: 10000.,
+        parallelism: 64,
+        source: qsuite_jobs::DemandSource::Actual,
+        stage: None,
+    };
+    let mixed = SchedulerDemandSnapshot {
+        unassigned: 15000.,
+        work: vec![gpu_slice, cpu_slice],
+        ..Default::default()
+    };
+    let pool = [capacity(16, 0.)];
+    let cpu_candidate = capacity(16, 120.);
+    let decision =
+        ScalingPolicy::default().decide(Instant::now(), &cfg, mixed, &pool, &cpu_candidate, 0);
+    assert_eq!(decision.reason, "scale_up");
+    assert_eq!(decision.requested_instances, 2);
+}

@@ -256,6 +256,7 @@ impl ScalingPolicy {
         let gap = simulate(work, pool, target);
         let eta = simulate(work, pool, f64::INFINITY);
         let mut projected = eta;
+        let mut remaining_gap = gap;
         let cold = work
             .iter()
             .any(|x| candidate.supports(x) && !pool.iter().any(|n| n.supports(x)));
@@ -277,13 +278,17 @@ impl ScalingPolicy {
             };
             for _ in 0..limit {
                 expanded.push(candidate.clone());
+                let next_gap = simulate(work, &expanded, target);
                 let faster = simulate(work, &expanded, f64::INFINITY);
-                if !cold && faster + 1e-8 >= projected {
+                let reduces_gap = next_gap + 1e-8 < remaining_gap;
+                let reduces_eta = faster + 1e-8 < projected;
+                if !cold && !reduces_gap && !reduces_eta {
                     break;
                 }
                 count += 1;
+                remaining_gap = next_gap;
                 projected = faster;
-                if projected <= target {
+                if remaining_gap <= 1e-8 || projected <= target {
                     break;
                 }
             }
