@@ -133,6 +133,14 @@ fn range_eval_config(range: &MiningArenaRecord) -> Result<qsuite_eval::EvalConfi
     Ok(eval)
 }
 
+fn normalize_gru_factor_name(raw: Option<String>) -> Result<Option<String>> {
+    let Some(trimmed) = raw.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    qsuite_factor_service::validate_factor_name(trimmed)?;
+    Ok(Some(trimmed.to_owned()))
+}
+
 impl StartGruRun {
     fn create_in_arena(
         self,
@@ -140,6 +148,7 @@ impl StartGruRun {
         arena_target: &str,
         submitted_by: Option<&str>,
     ) -> Result<Run> {
+        let name = normalize_gru_factor_name(self.name)?;
         if self.factor_set_id.is_some() {
             return Err(invalid(
                 "global range GRU mining cannot specify factor_set_id; use study gru-combines",
@@ -211,7 +220,7 @@ impl StartGruRun {
                 device,
                 extra_factors: Vec::new(),
                 factor_set_id: None,
-                name: self.name,
+                name,
                 description: self.description,
             };
             let raw = toml::to_string(&config).map_err(invalid)?;
@@ -237,6 +246,7 @@ impl StartGruRun {
         study_target: &str,
         submitted_by: Option<&str>,
     ) -> Result<Run> {
+        let name = normalize_gru_factor_name(self.name)?;
         let factor_set_id = self
             .factor_set_id
             .ok_or_else(|| invalid("study GRU combine requires factor_set_id"))?;
@@ -310,7 +320,7 @@ impl StartGruRun {
                 device,
                 extra_factors,
                 factor_set_id: Some(factor_set_id),
-                name: self.name,
+                name,
                 description: self.description,
             };
             let raw = toml::to_string(&config).map_err(invalid)?;
