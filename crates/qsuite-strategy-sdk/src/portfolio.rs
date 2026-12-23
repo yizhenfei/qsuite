@@ -12,7 +12,7 @@ use crate::context::{
 };
 use crate::types::{
     BarView, Currency, Money, OrderId, OrderRequest, OrderType, Price, Qty, SdkError, SecurityType,
-    Side, Symbol, TradeStatus, TradingPhase, round_buy_qty,
+    Side, SubPortfolioKind, Symbol, TradeStatus, TradingPhase, round_buy_qty,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -411,6 +411,8 @@ pub struct RebalancePolicy {
     pub max_leverage_bps: Option<i32>,
     /// `on_bar_close` 阶段下是否将隔夜解锁后的 `total_qty` 视作可卖数量（默认 `false`）。
     pub include_overnight_unlock: bool,
+    /// 指定调仓目标子账户索引；`None` 时单账户沿用 `ctx.account()`，多子账户默认选用 `Stock` 子账户。
+    pub subportfolio_index: Option<usize>,
     /// 委托类型，默认市价单。
     pub order_type: OrderType,
     /// 委托标签原始字节。
@@ -432,6 +434,7 @@ impl Default for RebalancePolicy {
             allow_short: false,
             max_leverage_bps: None,
             include_overnight_unlock: false,
+            subportfolio_index: None,
             order_type: OrderType::Market,
             tag: [0; 32],
             tag_len: 0,
@@ -488,6 +491,11 @@ impl RebalancePolicy {
 
     pub fn with_include_overnight_unlock(mut self, include: bool) -> Self {
         self.include_overnight_unlock = include;
+        self
+    }
+
+    pub fn with_subportfolio_index(mut self, index: usize) -> Self {
+        self.subportfolio_index = Some(index);
         self
     }
 
@@ -693,6 +701,69 @@ fn estimate_buy_gross_with_buffer(
 ///   但无法预知当日开盘跳空及一字涨跌停，建议适当提高 `cost_buffer_bps`。
 /// - **`on_bar_close`**：参考价取当日收盘价 `close`；所提交委托将在下一交易日撮合，
 ///   且股数在调用时已固定，隔夜若遇除权除息或大幅高开可能偏离目标权重（清仓除权股建议改在 `on_before_trading`）。
+fn resolve_rebalance_account(
+    ctx: &(impl StrategyContext + ?Sized),
+    requested_index: Option<usize>,
+) -> StrategyResult<(Option<usize>, Money, Money, Money)> {
+    let subportfolios = ctx.subportfolios();
+    if let Some(idx) = requested_index {
+        let sp = subportfolios
+            .iter()
+            .find(|sp| usize::from(sp.index) == idx)
+            .ok_or_else(|| format!("subportfolio index {idx} not found"))?;
+        if sp.kind != SubPortfolioKind::Stock {
+            return Err(format!(
+                "subportfolio index {idx} has kind {:?}, expected Stock",
+                sp.kind
+            ));
+        }
+        return Ok((
+            Some(idx),
+            sp.available_cash,
+            sp.available_margin,
+            sp.total_equity,
+        ));
+    }
+    if subportfolios.len() > 1 {
+        let sp = subportfolios
+            .iter()
+            .find(|sp| sp.index == 0 && sp.kind == SubPortfolioKind::Stock)
+            .or_else(|| {
+                subportfolios
+                    .iter()
+                    .find(|sp| sp.kind == SubPortfolioKind::Stock)
+            })
+            .ok_or_else(|| "no Stock subportfolio found for rebalance".to_owned())?;
+        return Ok((
+            Some(usize::from(sp.index)),
+            sp.available_cash,
+            sp.available_margin,
+            sp.total_equity,
+        ));
+    }
+    let account = ctx.account();
+    Ok((
+        None,
+        account.available_cash,
+        account.available_margin,
+        account.total_equity,
+    ))
+}
+
+fn rebalance_submit_order(
+    ctx: &mut (impl StrategyContext + ?Sized),
+    pindex: Option<usize>,
+    order: &OrderRequest,
+) -> StrategyResult<OrderId> {
+    let req = if let Some(idx) = pindex {
+        let idx = u8::try_from(idx).map_err(|_| "subportfolio index out of range".to_owned())?;
+        order.with_subportfolio(idx)
+    } else {
+        *order
+    };
+    ctx.submit_order(&req)
+}
+
 pub fn rebalance_target_weights_bps(
     ctx: &mut (impl StrategyContext + ?Sized),
     target_weights_bps: &BTreeMap<Symbol, i32>,
@@ -742,9 +813,8 @@ pub fn rebalance_target_weights_bps(
         }
     }
 
-    let account = ctx.account();
-    let equity = account.total_equity;
-    let avail_cash = account.available_cash;
+    let (pindex, avail_cash, _avail_margin, equity) =
+        resolve_rebalance_account(ctx, policy.subportfolio_index)?;
     if equity.is_none() || !equity.is_positive() {
         return Err("invalid total equity".into());
     }
@@ -791,7 +861,11 @@ pub fn rebalance_target_weights_bps(
         }
     }
 
-    let positions: Vec<_> = ctx.positions().to_vec();
+    let positions: Vec<_> = if let Some(idx) = pindex {
+        ctx.positions_in(idx).to_vec()
+    } else {
+        ctx.positions().to_vec()
+    };
     let mut pos_map = BTreeMap::new();
     for pos in positions {
         pos_map.insert(pos.symbol, pos);
@@ -842,7 +916,8 @@ pub fn rebalance_target_weights_bps(
             continue;
         };
         let qty = avail_qty;
-        let order_id = ctx.submit_order(&make_order(sym, Side::Sell, qty, policy))?;
+        let order_id =
+            rebalance_submit_order(ctx, pindex, &make_order(sym, Side::Sell, qty, policy))?;
         report.orders.push(order_id);
         report.exited += 1;
         let proceeds = estimate_sell_net(
@@ -956,7 +1031,11 @@ pub fn rebalance_target_weights_bps(
                 report.skipped_deadband += 1;
                 continue;
             }
-            let order_id = ctx.submit_order(&make_order(sym, Side::Sell, sell_qty, policy))?;
+            let order_id = rebalance_submit_order(
+                ctx,
+                pindex,
+                &make_order(sym, Side::Sell, sell_qty, policy),
+            )?;
             report.orders.push(order_id);
             report.trimmed += 1;
             let proceeds = estimate_sell_net(
@@ -1092,7 +1171,8 @@ pub fn rebalance_target_weights_bps(
             if !qty.is_positive() {
                 continue;
             }
-            let order_id = ctx.submit_order(&make_order(c.symbol, Side::Buy, qty, policy))?;
+            let order_id =
+                rebalance_submit_order(ctx, pindex, &make_order(c.symbol, Side::Buy, qty, policy))?;
             report.orders.push(order_id);
             report.bought += 1;
             remaining = remaining.checked_sub(est_cost)?;
@@ -1124,9 +1204,8 @@ fn rebalance_signed_weights_bps(
     target_weights_bps: &BTreeMap<Symbol, i32>,
     policy: &RebalancePolicy,
 ) -> StrategyResult<RebalanceReport> {
-    let account = ctx.account();
-    let equity = account.total_equity;
-    let avail_cash = account.available_cash;
+    let (pindex, avail_cash, avail_margin, equity) =
+        resolve_rebalance_account(ctx, policy.subportfolio_index)?;
     if equity.is_none() || !equity.is_positive() {
         return Err("invalid total equity".into());
     }
@@ -1165,19 +1244,23 @@ fn rebalance_signed_weights_bps(
         }
     }
     let mut pos_map = BTreeMap::new();
-    for pos in ctx.positions().to_vec() {
+    let raw_positions = if let Some(idx) = pindex {
+        ctx.positions_in(idx).to_vec()
+    } else {
+        ctx.positions().to_vec()
+    };
+    for pos in raw_positions {
         if pos.total_qty.raw() != 0 {
             pos_map.insert(pos.symbol, pos);
         }
     }
-    let base_avail =
-        if !account.available_margin.is_none() && account.available_margin.is_positive() {
-            align_money_to(account.available_margin, currency, money_scale)?
-        } else if !avail_cash.is_none() && avail_cash.is_positive() {
-            align_money_to(avail_cash, currency, money_scale)?
-        } else {
-            Money::zero(currency, money_scale)
-        };
+    let base_avail = if !avail_margin.is_none() && avail_margin.is_positive() {
+        align_money_to(avail_margin, currency, money_scale)?
+    } else if !avail_cash.is_none() && avail_cash.is_positive() {
+        align_money_to(avail_cash, currency, money_scale)?
+    } else {
+        Money::zero(currency, money_scale)
+    };
     let mut report = RebalanceReport {
         exited: 0,
         flipped: 0,
@@ -1246,7 +1329,7 @@ fn rebalance_signed_weights_bps(
             Side::Buy
         };
         let order = make_order(sym, side, abs_qty, policy).with_reduce_only(true);
-        let oid = ctx.submit_order(&order)?;
+        let oid = rebalance_submit_order(ctx, pindex, &order)?;
         report.orders.push(oid);
         if is_flip {
             report.flipped += 1;
@@ -1328,7 +1411,7 @@ fn rebalance_signed_weights_bps(
                 Side::Buy
             };
             let order = make_order(sym, side, reduce_qty, policy).with_reduce_only(true);
-            let oid = ctx.submit_order(&order)?;
+            let oid = rebalance_submit_order(ctx, pindex, &order)?;
             report.orders.push(oid);
             report.trimmed += 1;
             let released = estimate_sell_net(
@@ -1453,7 +1536,8 @@ fn rebalance_signed_weights_bps(
             if !qty.is_positive() {
                 continue;
             }
-            let oid = ctx.submit_order(&make_order(c.symbol, c.side, qty, policy))?;
+            let oid =
+                rebalance_submit_order(ctx, pindex, &make_order(c.symbol, c.side, qty, policy))?;
             report.orders.push(oid);
             report.bought += 1;
             remaining = remaining.checked_sub(est_cost)?;
@@ -1533,6 +1617,11 @@ impl ThreePassExecutor {
         self
     }
 
+    pub fn with_subportfolio_index(mut self, index: usize) -> Self {
+        self.policy = self.policy.with_subportfolio_index(index);
+        self
+    }
+
     pub fn with_order_type(mut self, order_type: OrderType) -> Self {
         self.policy = self.policy.with_order_type(order_type);
         self
@@ -1571,6 +1660,35 @@ impl ThreePassExecutor {
             self.policy.max_total_weight_bps,
         )?;
         self.execute(ctx, &merged)
+    }
+
+    /// 在指定股票子账户上执行三段式调仓。
+    pub fn execute_in(
+        &self,
+        ctx: &mut (impl PortfolioTradeContext + ?Sized),
+        subportfolio_index: usize,
+        targets: &BTreeMap<Symbol, i32>,
+    ) -> StrategyResult<RebalanceReport> {
+        let policy = self.policy.with_subportfolio_index(subportfolio_index);
+        ctx.exec_rebalance(targets, &policy)
+    }
+
+    /// 在指定股票子账户上合并股票与避险 ETF 权重并执行三段式调仓。
+    pub fn execute_with_etf_in(
+        &self,
+        ctx: &mut (impl PortfolioTradeContext + ?Sized),
+        subportfolio_index: usize,
+        stock_weights: &BTreeMap<Symbol, i32>,
+        etf_weights: &BTreeMap<Symbol, i32>,
+        locked_bps: i32,
+    ) -> StrategyResult<RebalanceReport> {
+        let merged = merge_equity_and_etf(
+            stock_weights,
+            etf_weights,
+            locked_bps,
+            self.policy.max_total_weight_bps,
+        )?;
+        self.execute_in(ctx, subportfolio_index, &merged)
     }
 }
 
@@ -3544,5 +3662,280 @@ mod tests {
                 .push_signed_tranche(BTreeMap::from([(a, 3_000), (b, -3_000)]))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn rebalance_routes_to_stock_subportfolio_and_never_borrows_futures_cash() {
+        struct MultiSpCtx {
+            phase: TradingPhase,
+            account: AccountView,
+            subportfolios: Vec<SubPortfolioView>,
+            positions: Vec<Vec<PositionView>>,
+            bars: BTreeMap<Symbol, BarView>,
+            infos: BTreeMap<Symbol, SecurityInfoView>,
+            orders: Vec<OrderRequest>,
+        }
+        impl StrategyContext for MultiSpCtx {
+            fn current_date(&self) -> DateInt {
+                DateInt(20240102)
+            }
+            fn current_time_ms(&self) -> i64 {
+                0
+            }
+            fn bar_interval(&self) -> BarIntervalView {
+                BarIntervalView::D1
+            }
+            fn trading_phase(&self) -> TradingPhase {
+                self.phase
+            }
+            fn trade_day_index(&self) -> usize {
+                0
+            }
+            fn prev_trade_date(&self, _: usize) -> Option<DateInt> {
+                Some(DateInt(20240101))
+            }
+            fn is_month_start(&self) -> bool {
+                false
+            }
+            fn is_month_end(&self) -> bool {
+                false
+            }
+            fn is_week_start(&self) -> bool {
+                false
+            }
+            fn is_week_end(&self) -> bool {
+                false
+            }
+            fn security_info(&self, s: Symbol) -> Option<SecurityInfoView> {
+                self.infos.get(&s).copied()
+            }
+            fn all_securities(&self, _: &SecurityFilter) -> &[Symbol] {
+                &[]
+            }
+            fn index_constituents(&self, _: Symbol) -> &[Symbol] {
+                &[]
+            }
+            fn industry(&self, _: Symbol) -> Option<IndustryView> {
+                None
+            }
+            fn share_capital(&self, _: Symbol) -> Option<ShareCapitalView> {
+                None
+            }
+            fn bar(&self, s: Symbol) -> Option<BarView> {
+                self.bars.get(&s).copied()
+            }
+            fn all_bars(&self, _: &SecurityFilter) -> &[BarView] {
+                &[]
+            }
+            fn history(&self, _: Symbol, _: usize, _: AdjustMode) -> &[HistoryBar] {
+                &[]
+            }
+            fn crypto_quote(&self, _: Symbol) -> Option<CryptoQuoteView> {
+                None
+            }
+            fn index_bar(&self, _: Symbol) -> Option<IndexBarView> {
+                None
+            }
+            fn index_history(&self, _: Symbol, _: usize) -> &[IndexBarView] {
+                &[]
+            }
+            fn account(&self) -> AccountView {
+                self.account
+            }
+            fn position(&self, s: Symbol) -> Option<PositionView> {
+                self.positions
+                    .iter()
+                    .flatten()
+                    .find(|p| p.symbol == s)
+                    .copied()
+            }
+            fn positions(&self) -> &[PositionView] {
+                &self.positions[0]
+            }
+            fn subportfolios(&self) -> &[SubPortfolioView] {
+                &self.subportfolios
+            }
+            fn positions_in(&self, pindex: usize) -> &[PositionView] {
+                self.positions.get(pindex).map_or(&[], Vec::as_slice)
+            }
+            fn future_positions(&self, _: usize) -> &[FuturePositionView] {
+                &[]
+            }
+            fn future_position(
+                &self,
+                _: usize,
+                _: Symbol,
+                _: PositionSide,
+            ) -> Option<FuturePositionView> {
+                None
+            }
+            fn future_info(&self, _: Symbol) -> Option<FutureInfoView> {
+                None
+            }
+            fn dominant_future(&self, _: FutureProduct) -> Option<Symbol> {
+                None
+            }
+            fn future_bar(&self, _: Symbol) -> Option<FutureBarView> {
+                None
+            }
+            fn future_history(&self, _: Symbol, _: usize) -> &[FutureBarView] {
+                &[]
+            }
+            fn open_orders(&self) -> &[OrderView] {
+                &[]
+            }
+            fn today_orders(&self) -> &[OrderView] {
+                &[]
+            }
+            fn today_fills(&self) -> &[FillView] {
+                &[]
+            }
+            fn factor(&self, _: &str, _: Symbol) -> Option<f64> {
+                None
+            }
+            fn factors(&self, _: &str) -> &[FactorView] {
+                &[]
+            }
+            fn submit_order(&mut self, req: &OrderRequest) -> StrategyResult<OrderId> {
+                self.orders.push(*req);
+                Ok(self.orders.len() as OrderId)
+            }
+            fn cancel_order(&mut self, _: OrderId) -> StrategyResult<()> {
+                Ok(())
+            }
+            fn transfer_cash(&mut self, _: usize, _: usize, _: Money) -> StrategyResult<()> {
+                Err("unsupported".into())
+            }
+            fn log(&mut self, _: LogLevel, _: &str) {}
+        }
+
+        let a = sym("000001.SZ");
+        let b = sym("000002.SZ");
+        let etf = sym("510300.SH");
+        let mut etf_info = mk_info(etf);
+        etf_info.security_type = SecurityType::Etf;
+        let mk_sp = |index: u8, kind: SubPortfolioKind, cash: i64, eq: i64| SubPortfolioView {
+            index,
+            kind,
+            initial_cash: Money::cny_yuan(eq),
+            available_cash: Money::cny_yuan(cash),
+            frozen_cash: Money::cny_yuan(0),
+            margin_used: Money::cny_yuan(0),
+            available_margin: Money::cny_yuan(cash),
+            market_value: Money::cny_yuan(eq - cash),
+            long_notional: Money::cny_yuan(0),
+            short_notional: Money::cny_yuan(0),
+            total_equity: Money::cny_yuan(eq),
+            realized_pnl: Money::cny_yuan(0),
+            unrealized_pnl: Money::cny_yuan(0),
+        };
+        let combined = AccountView {
+            initial_cash: Money::cny_yuan(1_000_000),
+            available_cash: Money::cny_yuan(600_000),
+            frozen_cash: Money::cny_yuan(0),
+            margin_used: Money::cny_yuan(0),
+            available_margin: Money::cny_yuan(600_000),
+            market_value: Money::cny_yuan(0),
+            total_equity: Money::cny_yuan(1_000_000),
+            realized_pnl: Money::cny_yuan(0),
+            unrealized_pnl: Money::cny_yuan(0),
+            cumulative_funding: Money::cny_yuan(0),
+            effective_leverage_bps: 10_000,
+        };
+        let mk_ctx = |sps: Vec<SubPortfolioView>, pos: Vec<Vec<PositionView>>| MultiSpCtx {
+            phase: TradingPhase::OnBarOpen,
+            account: combined,
+            subportfolios: sps,
+            positions: pos,
+            bars: BTreeMap::from([
+                (a, mk_bar(a, 10, TradeStatus::Trading, None, None)),
+                (b, mk_bar(b, 10, TradeStatus::Trading, None, None)),
+                (etf, mk_bar(etf, 10, TradeStatus::Trading, None, None)),
+            ]),
+            infos: BTreeMap::from([(a, mk_info(a)), (b, mk_info(b)), (etf, etf_info)]),
+            orders: Vec::new(),
+        };
+
+        // 1. Default multi-subportfolio selects Stock index 0 and caps buy budget to Stock cash (100k, not 600k).
+        let mut ctx = mk_ctx(
+            vec![
+                mk_sp(0, SubPortfolioKind::Stock, 100_000, 100_000),
+                mk_sp(1, SubPortfolioKind::IndexFutures, 500_000, 500_000),
+            ],
+            vec![vec![mk_pos(b, 1_000, 1_000, 10)], vec![]],
+        );
+        let exec = ThreePassExecutor::new().with_max_total_weight_bps(9_900);
+        let rep = exec
+            .execute(&mut ctx, &BTreeMap::from([(a, 9_900)]))
+            .unwrap();
+        assert_eq!(rep.exited, 1);
+        assert_eq!(rep.bought, 1);
+        assert_eq!(
+            rep.buy_budget.raw(),
+            Money::cny_yuan(100_000).raw() + rep.estimated_sell_proceeds.raw()
+        );
+        assert!(ctx.orders.iter().all(|o| o.subportfolio_index == 0));
+
+        // 2. Explicit execute_in / execute_with_etf_in routes to Stock subportfolio 1 when Stock is at index 1.
+        let mut ctx_alt = mk_ctx(
+            vec![
+                mk_sp(0, SubPortfolioKind::IndexFutures, 500_000, 500_000),
+                mk_sp(1, SubPortfolioKind::Stock, 200_000, 200_000),
+            ],
+            vec![vec![], vec![]],
+        );
+        let rep_etf = exec
+            .execute_with_etf_in(
+                &mut ctx_alt,
+                1,
+                &BTreeMap::from([(a, 5_000)]),
+                &BTreeMap::from([(etf, 4_000)]),
+                0,
+            )
+            .unwrap();
+        assert_eq!(rep_etf.bought, 2);
+        assert!(ctx_alt.orders.iter().all(|o| o.subportfolio_index == 1));
+
+        // 3. Rejects IndexFutures or out-of-range subportfolio index.
+        assert!(
+            exec.execute_in(&mut ctx_alt, 0, &BTreeMap::from([(a, 5_000)]))
+                .is_err()
+        );
+        assert!(
+            exec.execute_in(&mut ctx_alt, 9, &BTreeMap::from([(a, 5_000)]))
+                .is_err()
+        );
+
+        // 4. Rejects default rebalance when no Stock subportfolio exists.
+        let mut ctx_fut_only = mk_ctx(
+            vec![
+                mk_sp(0, SubPortfolioKind::IndexFutures, 500_000, 500_000),
+                mk_sp(1, SubPortfolioKind::IndexFutures, 500_000, 500_000),
+            ],
+            vec![vec![], vec![]],
+        );
+        assert!(
+            exec.execute(&mut ctx_fut_only, &BTreeMap::from([(a, 5_000)]))
+                .is_err()
+        );
+
+        // 5. Signed rebalance also routes via subportfolio_index and respects Stock margin/cash.
+        let signed_exec = ThreePassExecutor::new()
+            .with_allow_short(true)
+            .with_max_leverage_bps(10_000)
+            .with_subportfolio_index(1);
+        let mut ctx_signed = mk_ctx(
+            vec![
+                mk_sp(0, SubPortfolioKind::IndexFutures, 500_000, 500_000),
+                mk_sp(1, SubPortfolioKind::Stock, 100_000, 100_000),
+            ],
+            vec![vec![], vec![]],
+        );
+        let rep_s = signed_exec
+            .execute(&mut ctx_signed, &BTreeMap::from([(a, 5_000), (b, -3_000)]))
+            .unwrap();
+        assert_eq!(rep_s.bought, 2);
+        assert_eq!(rep_s.buy_budget, Money::cny_yuan(100_000));
+        assert!(ctx_signed.orders.iter().all(|o| o.subportfolio_index == 1));
     }
 }

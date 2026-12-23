@@ -1377,3 +1377,101 @@ fn dominant_future_switches_to_next_contract_on_delist_date_open() {
     );
     assert_eq!(res.equity_curve[1].position_count, 1);
 }
+
+#[test]
+fn dual_subportfolio_stock_plus_futures_computes_capacity_wan_and_routes_rebalance() {
+    let first = day("2024-01-02").days_since_epoch();
+    let dates: Vec<_> = (0..22)
+        .map(|i| TradeDate::from_days_since_epoch(first + i + (i + 2) / 5 * 2).unwrap())
+        .collect();
+    let contracts = vec![if_contract("IF2403.CCFX", "2023-07-24", "2024-03-15")];
+    let mut fbars = BTreeMap::new();
+    for (idx, &dt) in dates.iter().enumerate() {
+        let px = 3500 + idx as i64;
+        let ps = (px - 1).to_string();
+        let cur = px.to_string();
+        fbars.entry(dt.year()).or_insert_with(Vec::new).push(fbar(
+            "IF2403.CCFX",
+            dt,
+            &ps,
+            &cur,
+            &cur,
+            &cur,
+            ("3000", "4000"),
+        ));
+    }
+    let dominant = vec![FutureDominant {
+        product: FutureProduct::If,
+        trade_date: dates[0],
+        dominant_contract_id: "IF2403.CCFX".parse().unwrap(),
+    }];
+    let (_dir, store, sec) = futures_store(&dates, &contracts, &fbars, &dominant);
+    let stock_sym = Symbol::from_str(&sec.security_id.to_string());
+
+    struct HedgeStrat {
+        stock_sym: Symbol,
+        rebalance_budget: Option<Money>,
+    }
+    impl Strategy for HedgeStrat {
+        type Params = qsuite_strategy_sdk::NoParams;
+        fn metadata(&self) -> StrategyMeta {
+            StrategyMeta {
+                name: "stock-fut-attrib".into(),
+                version: "1.0.0".into(),
+                description: "stock rebalance with IF hedge".into(),
+            }
+        }
+        fn on_bar_open(&mut self, ctx: &mut BarOpenContext<'_>) -> StrategyResult<()> {
+            if ctx.trade_day_index() == 20 {
+                let exec =
+                    qsuite_strategy_sdk::ThreePassExecutor::new().with_max_total_weight_bps(9_000);
+                let rep = exec.execute(ctx, &BTreeMap::from([(self.stock_sym, 9_000)]))?;
+                self.rebalance_budget = Some(rep.buy_budget);
+                ctx.submit_order_in(
+                    1,
+                    &OrderRequest::future_open(
+                        Symbol::from_str("IF2403.CCFX"),
+                        PositionSide::Short,
+                        1,
+                        OrderType::Market,
+                    ),
+                )?;
+            }
+            Ok(())
+        }
+    }
+
+    let mut cfg = BacktestConfig::new(dates[0], *dates.last().unwrap());
+    cfg.benchmark = None;
+    cfg.holdings_attribution = true;
+    cfg.initial_cash = d("1000000");
+    cfg.future_slippage_ticks = 0;
+    cfg.subportfolios = vec![
+        SubPortfolioConfig {
+            kind: SubPortfolioKind::Stock,
+            initial_cash: d("400000"),
+        },
+        SubPortfolioConfig {
+            kind: SubPortfolioKind::IndexFutures,
+            initial_cash: d("600000"),
+        },
+    ];
+    let mut strat = HedgeStrat {
+        stock_sym,
+        rebalance_budget: None,
+    };
+    let res = BacktestEngine::run_with_log_writer::<_, Vec<u8>>(
+        &store,
+        cfg,
+        &mut strat,
+        &BTreeMap::new(),
+        None,
+    )
+    .unwrap();
+
+    // #183: ThreePassExecutor used Stock subportfolio's 400k cash, not the combined 1M.
+    assert_eq!(strat.rebalance_budget, Some(Money::cny_yuan(400_000)));
+    // #184: Futures fills are excluded from stock turnover capacity calculation.
+    let attr = res.holdings_attribution.expect("holdings_attribution");
+    assert!(attr.capacity_wan.is_some());
+}
