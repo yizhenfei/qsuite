@@ -373,54 +373,69 @@ impl EvalBatch {
         let health =
             ctx.inspect_signal_health(&values, checked.warmup_days, &self.config, Some(&rank_ic))?;
         let finite_ics: Vec<f64> = daily_ics.into_iter().filter(|v| v.is_finite()).collect();
-        let ic_mean = rank_ic.mean.unwrap_or(f64::NAN);
-        let ic_std = rank_ic.std.unwrap_or(f64::NAN);
-        let ic_ann_ir = rank_ic.annualized_ir.unwrap_or(f64::NAN);
-        let pos_subperiod_ratio = if finite_ics.is_empty() || !ic_mean.is_finite() || ic_mean == 0.0
-        {
-            0.0
-        } else {
-            let chunks = subperiod_count.clamp(1, finite_ics.len());
-            let sign = if ic_mean > 0.0 { 1.0 } else { -1.0 };
-            let mut matched = 0usize;
-            let mut total = 0usize;
-            for k in 0..chunks {
-                let start = k * finite_ics.len() / chunks;
-                let end = (k + 1) * finite_ics.len() / chunks;
-                if start >= end {
-                    continue;
+        let ic_mean = rank_ic.mean.filter(|v| v.is_finite());
+        let ic_std = rank_ic.std.filter(|v| v.is_finite());
+        let ic_ann_ir = rank_ic.annualized_ir.filter(|v| v.is_finite());
+        let pos_subperiod_ratio = match ic_mean {
+            Some(mean) if !finite_ics.is_empty() && mean != 0.0 => {
+                let chunks = subperiod_count.clamp(1, finite_ics.len());
+                let sign = if mean > 0.0 { 1.0 } else { -1.0 };
+                let mut matched = 0usize;
+                let mut total = 0usize;
+                for k in 0..chunks {
+                    let start = k * finite_ics.len() / chunks;
+                    let end = (k + 1) * finite_ics.len() / chunks;
+                    if start >= end {
+                        continue;
+                    }
+                    let chunk_mean =
+                        finite_ics[start..end].iter().sum::<f64>() / (end - start) as f64;
+                    total += 1;
+                    if chunk_mean * sign > 0.0 {
+                        matched += 1;
+                    }
                 }
-                let mean = finite_ics[start..end].iter().sum::<f64>() / (end - start) as f64;
-                total += 1;
-                if mean * sign > 0.0 {
-                    matched += 1;
+                if total == 0 {
+                    0.0
+                } else {
+                    matched as f64 / total as f64
                 }
             }
-            if total == 0 {
-                0.0
-            } else {
-                matched as f64 / total as f64
-            }
+            _ => 0.0,
         };
-        let rank_autocorr_1d = health.rank_autocorr_1d.unwrap_or(f64::NAN);
-        let viable = health.coverage_ratio.is_finite()
+        let rank_autocorr_1d = health.rank_autocorr_1d.filter(|v| v.is_finite());
+        let coverage_ratio_finite = health.coverage_ratio.is_finite();
+        let max_tie_ratio_finite = health.max_tie_ratio.is_finite();
+        let pos_subperiod_finite = pos_subperiod_ratio.is_finite();
+        let viable = coverage_ratio_finite
             && health.coverage_ratio >= min_coverage_ratio
-            && health.max_tie_ratio.is_finite()
+            && max_tie_ratio_finite
             && health.max_tie_ratio <= max_tie_ratio
             && rank_ic.periods >= min_ic_periods
-            && rank_autocorr_1d.is_finite()
-            && rank_autocorr_1d >= min_rank_autocorr
-            && ic_std.is_finite()
-            && ic_std > 1e-12
-            && ic_ann_ir.is_finite();
+            && rank_autocorr_1d.is_some_and(|v| v >= min_rank_autocorr)
+            && ic_std.is_some_and(|v| v > 1e-12)
+            && ic_ann_ir.is_some()
+            && pos_subperiod_finite;
         let metrics = qsuite_factor_types::gp::GpFastMetrics {
-            coverage_ratio: health.coverage_ratio,
-            max_tie_ratio: health.max_tie_ratio,
+            coverage_ratio: if coverage_ratio_finite {
+                health.coverage_ratio
+            } else {
+                0.0
+            },
+            max_tie_ratio: if max_tie_ratio_finite {
+                health.max_tie_ratio
+            } else {
+                1.0
+            },
             ic_periods: rank_ic.periods,
             rank_ic_mean: ic_mean,
             rank_ic_std: ic_std,
             rank_ic_ann_ir: ic_ann_ir,
-            pos_subperiod_ratio,
+            pos_subperiod_ratio: if pos_subperiod_finite {
+                pos_subperiod_ratio
+            } else {
+                0.0
+            },
             rank_autocorr_1d,
             viable,
         };
@@ -821,15 +836,42 @@ mod tests {
         let full = EvalContext(&view).evaluate(&spec, &config).unwrap();
         assert_eq!(fast.ic_periods, full.rank_ic.periods);
         if let Some(mean) = full.rank_ic.mean {
-            assert!((fast.rank_ic_mean - mean).abs() < 1e-12);
+            assert!((fast.rank_ic_mean.unwrap() - mean).abs() < 1e-12);
+        } else {
+            assert!(fast.rank_ic_mean.is_none());
         }
         if let Some(ir) = full.rank_ic.annualized_ir {
-            assert!((fast.rank_ic_ann_ir - ir).abs() < 1e-12);
+            assert!((fast.rank_ic_ann_ir.unwrap() - ir).abs() < 1e-12);
+        } else {
+            assert!(fast.rank_ic_ann_ir.is_none());
         }
         // Impossible min_ic_periods forces viable=false without error.
         let (strict, _, _) = batch
             .evaluate_gp_fast(&spec, 2, 0.0, 1.0, usize::MAX, -1.0)
             .unwrap();
         assert!(!strict.viable);
+
+        // Constant signal produces missing/degenerate IC stats without leaking NaN into GpFastMetrics.
+        let const_spec = FactorSpec::parse_toml("[steps]\noutput='close - close'").unwrap();
+        let (degenerate, _, _) = batch
+            .evaluate_gp_fast(&const_spec, 2, 0.0, 1.0, 1, -1.0)
+            .unwrap();
+        assert!(!degenerate.viable);
+        assert!(degenerate.rank_ic_ann_ir.is_none() || degenerate.rank_autocorr_1d.is_none());
+        assert!(degenerate.coverage_ratio.is_finite());
+        assert!(degenerate.max_tie_ratio.is_finite());
+        assert!(degenerate.pos_subperiod_ratio.is_finite());
+        for val in [
+            degenerate.rank_ic_mean,
+            degenerate.rank_ic_std,
+            degenerate.rank_ic_ann_ir,
+            degenerate.rank_autocorr_1d,
+        ] {
+            assert!(val.is_none_or(f64::is_finite));
+        }
+        let encoded = serde_json::to_string(&degenerate).unwrap();
+        let decoded: qsuite_factor_types::gp::GpFastMetrics =
+            serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, degenerate);
     }
 }

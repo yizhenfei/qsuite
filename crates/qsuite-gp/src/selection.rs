@@ -27,26 +27,24 @@ mod inner {
         if metrics.ic_periods < cfg.min_ic_periods {
             return None;
         }
-        if !metrics.rank_autocorr_1d.is_finite() || metrics.rank_autocorr_1d < cfg.min_rank_autocorr
-        {
+        let rank_autocorr_1d = metrics.rank_autocorr_1d.filter(|v| v.is_finite())?;
+        if rank_autocorr_1d < cfg.min_rank_autocorr {
             return None;
         }
-        if !metrics.rank_ic_std.is_finite()
-            || metrics.rank_ic_std <= 1e-12
-            || !metrics.rank_ic_ann_ir.is_finite()
-        {
+        let rank_ic_std = metrics.rank_ic_std.filter(|v| v.is_finite())?;
+        let rank_ic_ann_ir = metrics.rank_ic_ann_ir.filter(|v| v.is_finite())?;
+        if rank_ic_std <= 1e-12 {
             return None;
         }
 
-        let abs_icir = metrics.rank_ic_ann_ir.abs();
+        let abs_icir = rank_ic_ann_ir.abs();
         let pos_ratio = if metrics.pos_subperiod_ratio.is_finite() {
             metrics.pos_subperiod_ratio
         } else {
             0.0
         };
         let p_stab = (pos_ratio / 0.65).clamp(0.5, 1.0);
-        let p_turn =
-            1.0 - cfg.turnover_penalty * (cfg.turnover_target - metrics.rank_autocorr_1d).max(0.0);
+        let p_turn = 1.0 - cfg.turnover_penalty * (cfg.turnover_target - rank_autocorr_1d).max(0.0);
         let corr = if max_range_corr.is_finite() {
             max_range_corr.abs().clamp(0.0, 1.0)
         } else {
@@ -66,23 +64,23 @@ mod inner {
         val: &GpFastMetrics,
         split: &GpSplitConfig,
     ) -> Result<(), String> {
-        if !train.rank_ic_mean.is_finite()
-            || !val.rank_ic_mean.is_finite()
-            || !train.rank_ic_ann_ir.is_finite()
-            || !val.rank_ic_ann_ir.is_finite()
-        {
+        let (Some(train_mean), Some(val_mean), Some(train_ir), Some(val_ir)) = (
+            train.rank_ic_mean.filter(|v| v.is_finite()),
+            val.rank_ic_mean.filter(|v| v.is_finite()),
+            train.rank_ic_ann_ir.filter(|v| v.is_finite()),
+            val.rank_ic_ann_ir.filter(|v| v.is_finite()),
+        ) else {
             return Err("non-finite train/val IC metrics".into());
-        }
-        let same_sign = (train.rank_ic_mean > 0.0 && val.rank_ic_mean > 0.0)
-            || (train.rank_ic_mean < 0.0 && val.rank_ic_mean < 0.0);
+        };
+        let same_sign =
+            (train_mean > 0.0 && val_mean > 0.0) || (train_mean < 0.0 && val_mean < 0.0);
         if !same_sign {
             return Err(format!(
-                "IC sign flipped: train={:.4}, val={:.4}",
-                train.rank_ic_mean, val.rank_ic_mean
+                "IC sign flipped: train={train_mean:.4}, val={val_mean:.4}"
             ));
         }
-        let abs_train_ir = train.rank_ic_ann_ir.abs();
-        let abs_val_ir = val.rank_ic_ann_ir.abs();
+        let abs_train_ir = train_ir.abs();
+        let abs_val_ir = val_ir.abs();
         let required = (split.min_val_icir_ratio * abs_train_ir).max(split.min_val_icir);
         if abs_val_ir < required {
             return Err(format!(
