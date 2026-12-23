@@ -34,6 +34,7 @@ async fn external_cli() {
         AuthConfig {
             api_tokens: vec![
                 token("research-key", ApiTokenRole::Research),
+                token("readonly-key", ApiTokenRole::ReadOnly),
                 token("admin-key", ApiTokenRole::Admin),
             ],
             ..Default::default()
@@ -51,21 +52,29 @@ async fn external_cli() {
     let profile = root.join("client.toml");
     fs::write(
         &profile,
-        format!("[profiles.prod]\nurl='{url}'\ntoken='research-key'\n"),
+        format!(
+            "[profiles.prod]\nurl='{url}'\ntoken='research-key'\n[profiles.ro]\nurl='{url}'\ntoken='readonly-key'\n"
+        ),
     )
     .unwrap();
-    let cli = |args: &str| -> Value {
-        let out = Command::new(&bin)
-            .current_dir(&repo)
+    let run_cli_raw = |args: &str, profile_override: Option<&str>| {
+        let mut cmd = Command::new(&bin);
+        cmd.current_dir(&repo)
             .env("QSUITE_CLIENT_CONFIG", &profile)
             .env_remove("QSUITE_PROFILE")
             .env_remove("QSUITE_STUDY")
             .env_remove("QSUITE_URL")
-            .env_remove("QSUITE_TOKEN")
-            .args(args.split_whitespace())
+            .env_remove("QSUITE_TOKEN");
+        if let Some(p) = profile_override {
+            cmd.args(["--profile", p]);
+        }
+        cmd.args(args.split_whitespace())
             .args(["--json", "--poll-ms", "50", "--wait-timeout-secs", "90"])
             .output()
-            .unwrap();
+            .unwrap()
+    };
+    let cli = |args: &str| -> Value {
+        let out = run_cli_raw(args, None);
         assert!(
             out.status.success(),
             "{args}: stdout={} stderr={}",
@@ -73,6 +82,30 @@ async fn external_cli() {
             String::from_utf8_lossy(&out.stderr)
         );
         serde_json::from_slice(&out.stdout).unwrap()
+    };
+    let cli_ro = |args: &str| -> Value {
+        let out = run_cli_raw(args, Some("ro"));
+        assert!(
+            out.status.success(),
+            "ro {args}: stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+    let cli_ro_forbidden = |args: &str| {
+        let out = run_cli_raw(args, Some("ro"));
+        let combined = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            !out.status.success()
+                && (combined.contains("forbidden_role") || combined.contains("403")),
+            "expected 403 forbidden_role for ro {args}, got status={} output={combined}",
+            out.status
+        );
     };
     cli("init --study signals --profile prod");
     assert!(repo.join(".qsuite.toml").is_file());
@@ -216,6 +249,15 @@ async fn external_cli() {
     ));
     let set_id = set["id"].as_i64().unwrap();
     assert_eq!(set["factor_ids"].as_array().unwrap().len(), 2);
+    let fs_tagged = cli(&format!(
+        "factor-set tag {set_id} --add baseline --note fs_note"
+    ));
+    assert_eq!(fs_tagged["tags"], serde_json::json!(["baseline"]));
+    let fs_archived = cli(&format!("factor-set archive {set_id}"));
+    assert!(fs_archived["archived_at"].is_string());
+    let fs_unarchived = cli(&format!("factor-set unarchive {set_id}"));
+    assert!(fs_unarchived["archived_at"].is_null());
+    cli_ro_forbidden(&format!("factor-set tag {set_id} --add ro_bad"));
     cli("strategy init strategies/demo --template blank_skeleton");
     assert!(
         Command::new(env!("CARGO"))
@@ -335,6 +377,22 @@ async fn external_cli() {
         "backtest run --strategy rolling --build-id {build} --factor signal={id} --param top_k=1 --param rebalance_days=5 --cash 10000000 --wait"
     );
     let scan = cli(&format!("{cmd} --phase-sweep 5 --name shifted"));
+    let group_id = scan["group_id"].as_str().unwrap().to_owned();
+    let shown_group = cli(&format!("backtest show {group_id}"));
+    assert_eq!(shown_group["kind"], "group");
+    let group_cmp = cli(&format!("backtest compare {group_id}"));
+    assert_eq!(group_cmp["rows"].as_array().unwrap().len(), 5);
+    assert_eq!(
+        cli_ro(&format!("backtest show {group_id}"))["kind"],
+        "group"
+    );
+    assert_eq!(
+        cli_ro(&format!("backtest compare {group_id}"))["rows"]
+            .as_array()
+            .unwrap()
+            .len(),
+        5
+    );
     let phases = scan["phase_sweep_summary"]["phases"].as_array().unwrap();
     assert_eq!(phases.len(), 5);
     for (k, p) in phases.iter().enumerate() {
@@ -376,12 +434,18 @@ async fn external_cli() {
             >= 2
     );
     assert!(attr["index_exposures"]["000852.SH"]["beta"].is_null());
-    let run = cli("backtest run --strategy demo --wait");
+    let run = cli("backtest run --strategy demo --name demo_unique --wait");
     let id = run["summary"]["id"].as_i64().unwrap();
     assert_eq!(run["id"], id);
     let shown = cli(&format!("backtest show {id}"));
     assert_eq!(shown["id"], id);
     assert_eq!(shown["summary"], run["summary"]);
+    let shown_named = cli("backtest show demo_unique");
+    assert_eq!(shown_named["id"], id);
+    assert_eq!(cli_ro("backtest show demo_unique")["id"], id);
+    let bt_task_id = scan["task_ids"][0].as_i64().unwrap();
+    let bt_task_logs = cli(&format!("tasks logs {bt_task_id}"));
+    assert!(bt_task_logs["content"].is_string());
     let priced = cli("backtest run --strategy demo --slippage-bps 15 --risk-free-rate 0.02 --wait");
     let other_id = priced["id"].as_i64().unwrap();
     assert_eq!(priced["summary"]["config"]["slippage_bps"], "15");
@@ -453,6 +517,16 @@ async fn external_cli() {
     let logs = fs::read_to_string(repo.join("both/logs.txt")).unwrap();
     assert_eq!(logs.matches("策略归档").count(), 2);
     assert!(!logs.contains("[qsuited]"));
+    let bt_tagged = cli("backtest tag demo_unique --add prod_cand --note bt_note");
+    assert_eq!(
+        bt_tagged["summary"]["tags"],
+        serde_json::json!(["prod_cand"])
+    );
+    let bt_archived = cli("backtest archive demo_unique");
+    assert!(bt_archived["summary"]["archived_at"].is_string());
+    let bt_unarchived = cli("backtest unarchive demo_unique");
+    assert!(bt_unarchived["summary"]["archived_at"].is_null());
+    cli_ro_forbidden("backtest tag demo_unique --add ro_bad");
     let mut response = ureq::post(format!("{url}/api/studies/signals/advance"))
         .header("Authorization", "Bearer research-key")
         .config()
@@ -465,10 +539,29 @@ async fn external_cli() {
     assert_eq!(error["error"]["code"], "forbidden_role");
     stop.send_replace(true);
     scheduler.await.unwrap().unwrap();
+    let combine_dry = cli(&format!(
+        "combine run --factor-set {set_id} --model-type equal_rank --dry-run"
+    ));
+    assert_eq!(combine_dry["valid"], true);
+    assert!(combine_dry["resolved_config"].is_object());
+    cli_ro_forbidden(&format!(
+        "combine run --factor-set {set_id} --model-type equal_rank --dry-run"
+    ));
     let combine = cli(&format!("combine run --factor-set {set_id} --no-wait"));
+    let combine_id = combine["id"].as_i64().unwrap();
     assert_eq!(combine["factor_set_id"], set_id);
     assert_eq!(combine["status"], "queued");
     assert!(combine["combine_config"]["train_window"].is_number());
+    let cb_tagged = cli(&format!("combine tag {combine_id} --add v1 --note cb_note"));
+    assert_eq!(cb_tagged["tags"], serde_json::json!(["v1"]));
+    let cb_archived = cli(&format!("combine archive {combine_id}"));
+    assert!(cb_archived["archived_at"].is_string());
+    let cb_unarchived = cli(&format!("combine unarchive {combine_id}"));
+    assert!(cb_unarchived["archived_at"].is_null());
+    cli_ro_forbidden(&format!("combine tag {combine_id} --add ro_bad"));
+    let cb_logs = cli(&format!("tasks logs {combine_id}"));
+    assert!(cb_logs["content"].is_string());
+    assert!(cli_ro(&format!("tasks logs {combine_id}"))["content"].is_string());
     let filtered = cli(&format!(
         r#"combine run --factor-set {set_id} --no-wait --overrides {{"label_horizon":5,"embargo_days":6,"train_window":480,"valid_window":60,"sample_filter":{{"min_circ_cap_yi":20.0,"min_avg_amount_20d_wan":3000.0,"min_price":2.0,"min_circ_cap_pct":0.30,"exclude_st":true,"exclude_star":true,"exclude_entry_limit_up":true}},"rank_within_filtered":true}}"#
     ));

@@ -201,6 +201,7 @@ async fn session_lifecycle_and_rate_limits() {
     for (method, path) in [
         ("POST", "/api/jobs"),
         ("PUT", "/api/factors/1"),
+        ("PATCH", "/api/studies/1/factor-sets/1/meta"),
         ("DELETE", "/api/pricing/models/a"),
     ] {
         let (_, error) = call(
@@ -871,6 +872,12 @@ async fn research_rbac_ownership_and_sanitization_matrix() {
         .await,
         404
     );
+    for tok in [&research_a, &reader] {
+        assert_eq!(
+            bearer_status(&router, "GET", &format!("/api/tasks/{mining_id}/logs"), tok).await,
+            404
+        );
+    }
     assert_eq!(
         bearer_body(
             &router,
@@ -1140,6 +1147,15 @@ async fn research_rbac_ownership_and_sanitization_matrix() {
             "",
         )
         .await;
+        let (logs_status, logs_json) = bearer(
+            &router,
+            "GET",
+            &format!("/api/tasks/{seed_id}/logs"),
+            role_tok,
+            "",
+        )
+        .await;
+        assert_eq!(logs_status, 200, "{logs_json}");
         let (_, strat_json) =
             bearer(&router, "GET", "/api/strategies/rbac_strat", role_tok, "").await;
         let (_, seed_json) = bearer(
@@ -1153,6 +1169,7 @@ async fn research_rbac_ownership_and_sanitization_matrix() {
         for (label, v) in [
             ("task", task_json),
             ("events", events_json),
+            ("logs", logs_json),
             ("strategy", strat_json),
             ("seed", seed_json),
         ] {
@@ -1225,5 +1242,341 @@ async fn study_data_routes_allow_research_and_deny_readonly() {
             st_rs, 403,
             "research should pass auth on {method} {path}: {v_rs}"
         );
+    }
+}
+
+#[tokio::test]
+async fn new_research_routes_enforce_three_role_matrix() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let password_hash = String::from_utf8(hash(home, "secret").stdout).unwrap();
+    let mut settings = format!(
+        "[paths]\nhome_dir='data'\n[auth]\nusername='admin'\npassword_hash='{}'\n",
+        password_hash.trim()
+    );
+    let mut issue = |args: &[&str]| {
+        let output = generate(home, args);
+        assert!(output.status.success(), "{:?}", output.stderr);
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let (line, snippet) = stdout.split_once("\n\n").unwrap();
+        let token = line.split_whitespace().last().unwrap();
+        settings.push_str(snippet);
+        token.to_owned()
+    };
+    let admin = issue(&["ops", "--role", "admin"]);
+    let research = issue(&["team-rs"]);
+    let reader = issue(&["reader-ro", "--role", "readonly"]);
+    let file = home.join("qsuited.toml");
+    fs::write(&file, settings).unwrap();
+    let cfg = config::load(Some(file.clone())).unwrap().0.auth.unwrap();
+    let mut jobs_cfg = JobsConfig::new(config::resolve(Some(file)).unwrap());
+    jobs_cfg.worker.local_enabled = false;
+    let manager = JobManager::new(jobs_cfg).unwrap();
+    manager.disable_auto_dispatch();
+    let service = AuthService::from_config(cfg, &manager.layout().home_dir).unwrap();
+    let router = build_router_with_auth(manager.clone(), home.join("web"), service);
+
+    let (st, study) = bearer_body(
+        &router,
+        "POST",
+        "/api/studies",
+        &admin,
+        "",
+        json!({
+            "name": "rbac_new_routes",
+            "universe": "all-stock",
+            "neutralize": "sector",
+            "set_default": true,
+            "segments": [
+                {"name": "train", "start_date": "2024-01-02", "end_date": "2024-06-28"},
+                {"name": "holdout", "start_date": "2024-07-01", "end_date": "2024-12-31"}
+            ],
+            "phases": [
+                {"phase_kind": "factor_screening", "segment_seq": 1},
+                {"phase_kind": "factor_combine", "segment_seq": 1},
+                {"phase_kind": "strategy_backtest", "segment_seq": 1},
+                {"phase_kind": "holdout_audit", "segment_seq": 2}
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(st, 201, "{study}");
+    let sid = study["id"].as_i64().unwrap();
+
+    let mut fids = Vec::new();
+    for (fname, expr) in [
+        ("rbac_new_f1", "[steps]\noutput = 'close'"),
+        ("rbac_new_f2", "[steps]\noutput = 'open'"),
+    ] {
+        let (st, factor) = bearer_body(
+            &router,
+            "POST",
+            "/api/factors",
+            &research,
+            "",
+            json!({"name": fname, "toml": expr}),
+        )
+        .await;
+        assert_eq!(st, 201, "{factor}");
+        let fid = factor["id"].as_i64().unwrap();
+        manager
+            .db_pool()
+            .write_tx(|tx| {
+                tx.execute(
+                    "INSERT INTO study_factors(study_id,factor_id,status,origin,added_at,updated_at)
+                     VALUES(?1,?2,'accepted','manual','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')
+                     ON CONFLICT(study_id,factor_id) DO UPDATE SET status='accepted'",
+                    rusqlite::params![sid, fid],
+                )?;
+                Ok::<_, rusqlite::Error>(())
+            })
+            .unwrap();
+        fids.push(fid);
+    }
+
+    let (st, fset) = bearer_body(
+        &router,
+        "POST",
+        &format!("/api/studies/{sid}/factor-sets"),
+        &research,
+        "",
+        json!({"name": "rbac_new_fs", "factor_ids": fids}),
+    )
+    .await;
+    assert_eq!(st, 201, "{fset}");
+    let fsid = fset["id"].as_i64().unwrap();
+
+    let (st, combo) = bearer_body(
+        &router,
+        "POST",
+        &format!("/api/studies/{sid}/combine-runs"),
+        &research,
+        "",
+        json!({"factor_set_id": fsid, "combine_config": {"lgbm": {"max_depth": 3}}}),
+    )
+    .await;
+    assert_eq!(st, 202, "{combo}");
+    let cid = combo["id"].as_i64().unwrap();
+
+    // Seed a strategy, a completed solo backtest run ("solo_bt"), and a phase-sweep group ("grp_rbac").
+    let bt_store = manager.backtest_store();
+    let strat = bt_store
+        .create_strategy(&qsuite_backtest_store::CreateStrategyInput {
+            name: "rbac_bt_strat".into(),
+            market: "cn_a".into(),
+            description: String::new(),
+            factor_slots: vec![],
+            param_specs: vec![],
+            source_code: "fn main() {}".into(),
+        })
+        .unwrap();
+    let build = bt_store
+        .record_strategy_build_success(
+            strat.strategy.id,
+            &qsuite_backtest_store::RecordBuildSuccessInput {
+                source_code: "fn main() {}".into(),
+                source_sha256: "b".repeat(64),
+                meta_name: "rbac_bt_strat".into(),
+                meta_version: "0.1.0".into(),
+                meta_description: String::new(),
+                factor_slots: vec![],
+                param_specs: vec![],
+                compiler_output: String::new(),
+                compile_duration_ms: 1,
+                diagnostics: vec![],
+            },
+        )
+        .unwrap();
+    let solo_task = bt_store
+        .create_backtest_task(
+            sid,
+            1,
+            Some("solo_bt"),
+            strat.strategy.id,
+            build.id,
+            &qsuite_backtest_store::BacktestTaskRequest::default(),
+        )
+        .unwrap();
+    let make_grp_req = |off: u8| qsuite_backtest_store::BacktestTaskRequest {
+        phase: Some(qsuite_backtest_store::BacktestPhase {
+            group_id: "grp_rbac".into(),
+            manifest_id: "m_rbac".into(),
+            offset: off,
+            count: 2,
+            group_name: Some("grp_rbac_name".into()),
+        }),
+        ..Default::default()
+    };
+    let g0 = bt_store
+        .create_backtest_task(sid, 1, None, strat.strategy.id, build.id, &make_grp_req(0))
+        .unwrap();
+    let g1 = bt_store
+        .create_backtest_task(sid, 1, None, strat.strategy.id, build.id, &make_grp_req(1))
+        .unwrap();
+    // Explicitly mark synthetic tasks running before save_and_complete_backtest_task.
+    manager
+        .db_pool()
+        .write_tx(|tx| {
+            tx.execute(
+                "UPDATE tasks SET status='running' WHERE task_id IN (?1, ?2, ?3) AND status='queued'",
+                rusqlite::params![solo_task.id, g0.id, g1.id],
+            )?;
+            Ok::<_, rusqlite::Error>(())
+        })
+        .unwrap();
+    let make_run = |cagr: f64, sharpe: f64| {
+        let start: qsuite_core::TradeDate = "2024-01-02".parse().unwrap();
+        let end: qsuite_core::TradeDate = "2024-01-03".parse().unwrap();
+        qsuite_factor_types::backtest::BacktestRunInput {
+            market: "cn_a".into(),
+            bar_interval: "1d".into(),
+            quote_currency: "CNY".into(),
+            max_leverage: 1.into(),
+            total_funding_pnl: 0.into(),
+            liquidation_count: 0,
+            strategy_name: "rbac_bt_strat".into(),
+            strategy_version: "0.1.0".into(),
+            strategy_description: String::new(),
+            start_date: start,
+            end_date: end,
+            data_latest_date: end,
+            benchmark: None,
+            initial_cash: 1_000_000.into(),
+            config_json: json!({}),
+            params: Default::default(),
+            metrics: qsuite_factor_types::backtest::BacktestMetrics {
+                trading_days: 2,
+                start_date: start,
+                end_date: end,
+                initial_cash: 1_000_000.into(),
+                final_equity: 1_010_000.into(),
+                total_return: Some(0.01),
+                cagr: Some(cagr),
+                benchmark_total_return: None,
+                benchmark_annualized_return: None,
+                excess_return: None,
+                annualized_excess_return: None,
+                volatility: Some(0.1),
+                sharpe: Some(sharpe),
+                sortino: None,
+                max_drawdown: 0.02,
+                max_drawdown_peak_date: Some(start),
+                max_drawdown_trough_date: Some(end),
+                max_drawdown_recovery_date: None,
+                max_drawdown_days: 1,
+                calmar: Some(cagr / 0.02),
+                information_ratio: None,
+                daily_win_rate: None,
+                total_fills: 0,
+                closed_trades: 0,
+                trade_win_rate: None,
+                profit_loss_ratio: None,
+                avg_daily_turnover: None,
+                turnover: Some(1.0),
+                utilization: None,
+                min_utilization: None,
+                utilization_error: None,
+                capacity_wan: None,
+                cost_ratio: None,
+                trades_per_year: None,
+                total_commission: 0.into(),
+                total_stamp_duty: 0.into(),
+                total_dividend_tax: 0.into(),
+                total_transfer_fee: 0.into(),
+                total_slippage_cost: 0.into(),
+                reject_stats: Default::default(),
+                notices: Vec::new(),
+                yearly: Vec::new(),
+            },
+            equity_curve: Vec::new(),
+            trades: Vec::new(),
+            timing: None,
+            holdings_attribution: None,
+        }
+    };
+    let solo_run = bt_store
+        .save_and_complete_backtest_task(solo_task.id, "solo_bt", make_run(0.12, 1.2))
+        .unwrap();
+    bt_store
+        .save_and_complete_backtest_task(g0.id, "grp_p0", make_run(0.10, 1.0))
+        .unwrap();
+    bt_store
+        .save_and_complete_backtest_task(g1.id, "grp_p1", make_run(0.20, 2.0))
+        .unwrap();
+
+    // 1-4: ResearchOnly write routes (ReadOnly -> 403, Research -> 200, Admin -> 200).
+    let dry_run_path = format!("/api/studies/{sid}/combine-runs/dry-run");
+    let bt_meta_path = format!("/api/studies/{sid}/backtests/targets/solo_bt/meta");
+    let cb_meta_path = format!("/api/studies/{sid}/combine-runs/{cid}/meta");
+    let fs_meta_path = format!("/api/studies/{sid}/factor-sets/{fsid}/meta");
+    for (method, path, payload) in [
+        (
+            "POST",
+            dry_run_path.as_str(),
+            json!({"factor_set_id": fsid, "combine_config": {"window_mode": "expanding"}}),
+        ),
+        (
+            "PATCH",
+            bt_meta_path.as_str(),
+            json!({"add_tags": ["keep"], "note": "bt"}),
+        ),
+        (
+            "PATCH",
+            cb_meta_path.as_str(),
+            json!({"add_tags": ["cand"], "note": "cb"}),
+        ),
+        (
+            "PATCH",
+            fs_meta_path.as_str(),
+            json!({"add_tags": ["base"], "note": "fs"}),
+        ),
+    ] {
+        let (st_ro, err_ro) =
+            bearer_body(&router, method, path, &reader, "", payload.clone()).await;
+        assert_eq!(st_ro, 403, "ReadOnly {method} {path}: {err_ro}");
+        assert_eq!(err_ro["error"]["code"], "forbidden_role");
+
+        let (st_rs, body_rs) =
+            bearer_body(&router, method, path, &research, "", payload.clone()).await;
+        assert_eq!(st_rs, 200, "Research {method} {path}: {body_rs}");
+        if path == dry_run_path {
+            assert_eq!(body_rs["valid"], true);
+        }
+
+        let (st_ad, body_ad) = bearer_body(&router, method, path, &admin, "", payload).await;
+        assert_eq!(st_ad, 200, "Admin {method} {path}: {body_ad}");
+    }
+
+    // 5-7: ReadAll GET routes (ReadOnly -> 200, Research -> 200, Admin -> 200).
+    for path in [
+        format!("/api/studies/{sid}/backtest-groups/grp_rbac"),
+        format!("/api/studies/{sid}/backtests/resolve/solo_bt"),
+        format!("/api/studies/{sid}/backtests/resolve/grp_rbac_name"),
+        format!("/api/tasks/{cid}/logs"),
+    ] {
+        for (role_name, tok) in [
+            ("ReadOnly", &reader),
+            ("Research", &research),
+            ("Admin", &admin),
+        ] {
+            let (st, body) = bearer(&router, "GET", &path, tok, "").await;
+            assert_eq!(st, 200, "{role_name} GET {path}: {body}");
+        }
+    }
+
+    // AdminOnly destructive routes remain 403 for Research and ReadOnly.
+    for (method, path) in [
+        (
+            "DELETE",
+            format!("/api/studies/{sid}/backtests/{}", solo_run.id),
+        ),
+        ("DELETE", format!("/api/studies/{sid}/factor-sets/{fsid}")),
+        ("POST", format!("/api/studies/{sid}/advance")),
+    ] {
+        for (role_name, tok) in [("ReadOnly", &reader), ("Research", &research)] {
+            let (st, err) = bearer(&router, method, &path, tok, "").await;
+            assert_eq!(st, 403, "{role_name} {method} {path}: {err}");
+            assert_eq!(err["error"]["code"], "forbidden_role");
+        }
     }
 }

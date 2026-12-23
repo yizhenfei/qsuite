@@ -231,7 +231,7 @@ async fn protect(
                 }
                 if matches!(
                     *request.method(),
-                    Method::POST | Method::PUT | Method::DELETE
+                    Method::POST | Method::PUT | Method::PATCH | Method::DELETE
                 ) && !auth.same_origin(request.headers())
                 {
                     return Err(forbidden());

@@ -273,17 +273,20 @@ pub(crate) fn authorize(
     if role == ApiTokenRole::Admin {
         return Ok(());
     }
-    let normalized = path
+    let denied = if role == ApiTokenRole::ReadOnly {
+        Err("readonly token is not permitted for this operation")
+    } else {
+        Err("role 'research' is not permitted for this operation")
+    };
+    let Some(normalized) = path
         .strip_prefix("/api/")
         .or_else(|| path.strip_prefix('/'))
-        .unwrap_or(path);
+    else {
+        return denied;
+    };
     let segments: Vec<_> = normalized.trim_end_matches('/').split('/').collect();
     if segments.contains(&"") {
-        return Err(if role == ApiTokenRole::ReadOnly {
-            "readonly token is not permitted for this operation"
-        } else {
-            "role 'research' is not permitted for this operation"
-        });
+        return denied;
     }
     if matches!(*method, Method::GET | Method::HEAD) {
         if matches!(
@@ -324,8 +327,14 @@ pub(crate) fn authorize(
                         | "holdout-backtests",
                 ]
                 | ["studies", _, "factor-sets", "page"]
-                | ["studies", _, "backtests", "summaries"]
-                | ["studies", _, "backtests", "report", _]
+                | [
+                    "studies",
+                    _,
+                    "backtests",
+                    "experiments" | "compare-targets" | "compare" | "summaries",
+                ]
+                | ["studies", _, "backtests", "report" | "resolve", _]
+                | ["studies", _, "backtest-groups", _]
                 | [
                     "studies",
                     _,
@@ -361,7 +370,7 @@ pub(crate) fn authorize(
                 | ["strategies", _, "builds", _]
                 | ["tasks"]
                 | ["tasks", _]
-                | ["tasks", _, "events"]
+                | ["tasks", _, "events" | "logs"]
                 | ["mining-arenas"]
                 | ["mining-arenas", _]
                 | [
@@ -394,17 +403,6 @@ pub(crate) fn authorize(
             return Err("readonly token cannot access study data exports");
         }
         return Err("readonly token cannot perform write operations");
-    }
-    let denied = Err("role 'research' is not permitted for this operation");
-    let Some(path) = path
-        .strip_prefix("/api/")
-        .or_else(|| path.strip_prefix('/'))
-    else {
-        return denied;
-    };
-    let segments: Vec<_> = path.trim_end_matches('/').split('/').collect();
-    if segments.contains(&"") {
-        return denied;
     }
     match (method, segments.as_slice()) {
         (&Method::POST, ["studies", _, "advance"]) => {
@@ -453,6 +451,7 @@ pub(crate) fn authorize(
                 _,
                 "accept" | "cancel" | "retry",
             ]
+            | ["studies", _, "combine-runs", "dry-run"]
             | [
                 "studies",
                 _,
@@ -473,6 +472,11 @@ pub(crate) fn authorize(
             ["factors" | "studies" | "strategies", _]
             | ["factors", _, "curation-override"]
             | ["studies", _, "factor-sets", _],
+        )
+        | (
+            &Method::PATCH,
+            ["studies", _, "backtests", "targets", _, "meta"]
+            | ["studies", _, "combine-runs" | "factor-sets", _, "meta"],
         ) => Ok(()),
         _ => denied,
     }
@@ -860,6 +864,10 @@ mod tests {
             "/api/studies/1/factor-evals/fe_1",
             "/api/studies/1/factor-corrs/fc_1",
             "/api/studies/1/backtest-tasks",
+            "/api/studies/1/backtest-groups/grp_1",
+            "/api/studies/1/backtests/experiments",
+            "/api/studies/1/backtests/resolve/my_exp",
+            "/api/studies/1/backtests/compare",
             "/api/studies/1/backtests/1/logs",
             "/api/studies/1/backtests/1/summary",
             "/api/studies/1/backtests/report/1",
@@ -879,6 +887,7 @@ mod tests {
             "/api/tasks",
             "/api/tasks/1",
             "/api/tasks/1/events",
+            "/api/tasks/1/logs",
         ] {
             for method in [Method::GET, Method::HEAD] {
                 assert_eq!(authorize(ReadOnly, &method, path), Ok(()), "{path}");
@@ -918,7 +927,11 @@ mod tests {
             (Method::POST, "/mining-arenas/1/gp-runs/42/resume"),
             (Method::POST, "/mining-arenas/1/gp-runs/42/cancel"),
             (Method::POST, "/studies/t/combine-runs"),
+            (Method::POST, "/studies/t/combine-runs/dry-run"),
+            (Method::PATCH, "/studies/t/combine-runs/1/meta"),
             (Method::POST, "/studies/t/combine-runs/r/cancel"),
+            (Method::PATCH, "/studies/t/backtests/targets/exp_1/meta"),
+            (Method::PATCH, "/studies/t/factor-sets/1/meta"),
             (Method::POST, "/strategies"),
             (Method::PUT, "/strategies/s"),
             (Method::POST, "/strategies/s/compile"),
@@ -1017,6 +1030,1058 @@ mod tests {
                 "{path}"
             );
             assert_eq!(authorize(Admin, &Method::DELETE, path), Ok(()));
+        }
+        for path in [
+            "/api/studies/t/meta",
+            "/api/studies/t/backtests/1/meta",
+            "/api/studies/t/combine-runs/1",
+            "/api/settings/site",
+            "/api/workers/1/meta",
+        ] {
+            assert_eq!(
+                authorize(Research, &Method::PATCH, path),
+                Err("role 'research' is not permitted for this operation"),
+                "PATCH {path}"
+            );
+            assert_eq!(
+                authorize(ReadOnly, &Method::PATCH, path),
+                Err("readonly token cannot perform write operations"),
+                "ReadOnly PATCH {path}"
+            );
+            assert_eq!(authorize(Admin, &Method::PATCH, path), Ok(()));
+        }
+        for path in [
+            "/api/studies/t/backtests/1",
+            "/api/studies/t/factor-sets/1",
+            "/api/strategies/s",
+        ] {
+            assert_eq!(
+                authorize(Research, &Method::DELETE, path),
+                Err("role 'research' is not permitted for this operation"),
+                "DELETE {path}"
+            );
+            assert_eq!(
+                authorize(ReadOnly, &Method::DELETE, path),
+                Err("readonly token cannot perform write operations"),
+                "ReadOnly DELETE {path}"
+            );
+            assert_eq!(authorize(Admin, &Method::DELETE, path), Ok(()));
+        }
+        for method in [Method::GET, Method::POST] {
+            assert_eq!(
+                authorize(ReadOnly, &method, "studies/t/seed"),
+                Err("readonly token is not permitted for this operation")
+            );
+            assert_eq!(
+                authorize(Research, &method, "studies/t/seed"),
+                Err("role 'research' is not permitted for this operation")
+            );
+            assert_eq!(authorize(Admin, &method, "studies/t/seed"), Ok(()));
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum RoleAccess {
+        ReadAll,
+        ResearchOnly,
+        AdminOnly,
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum RoutePolicy {
+        Uniform(RoleAccess),
+        PerAction(&'static [(&'static str, RoleAccess)]),
+    }
+
+    fn strip_rust_comments_and_tests(src: &str) -> String {
+        let src = src.split("#[cfg(test)]").next().unwrap_or(src);
+        let bytes = src.as_bytes();
+        let mut out = String::with_capacity(src.len());
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                i += 2;
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                continue;
+            }
+            if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+                i += 2;
+                let mut depth = 1usize;
+                while i < bytes.len() && depth > 0 {
+                    if bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+                        depth += 1;
+                        i += 2;
+                    } else if bytes[i] == b'*' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                        depth -= 1;
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                }
+                continue;
+            }
+            if bytes[i] == b'"' {
+                let start = i;
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' {
+                        i += 2;
+                        continue;
+                    }
+                    if bytes[i] == b'"' {
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+                out.push_str(&src[start..i]);
+                continue;
+            }
+            let ch = src[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+        out
+    }
+
+    fn extract_routes(src: &str) -> std::collections::BTreeSet<(String, String)> {
+        let mut routes = std::collections::BTreeSet::new();
+        let bytes = src.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'"' {
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' {
+                        i += 2;
+                        continue;
+                    }
+                    if bytes[i] == b'"' {
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+                continue;
+            }
+            if src[i..].starts_with(".route") {
+                let mut j = i + ".route".len();
+                let prev_ok =
+                    i == 0 || !bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'_';
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if prev_ok && j < bytes.len() && bytes[j] == b'(' {
+                    j += 1;
+                    while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                        j += 1;
+                    }
+                    assert_eq!(
+                        bytes.get(j),
+                        Some(&b'"'),
+                        "expected string literal path in .route(): {}",
+                        &src[i..src.len().min(i + 80)]
+                    );
+                    let path_start = j + 1;
+                    let mut path_end = path_start;
+                    while path_end < bytes.len() && bytes[path_end] != b'"' {
+                        path_end += 1;
+                    }
+                    let route_path = src[path_start..path_end].to_owned();
+                    let mut k = path_end + 1;
+                    while k < bytes.len() && bytes[k].is_ascii_whitespace() {
+                        k += 1;
+                    }
+                    assert_eq!(
+                        bytes.get(k),
+                        Some(&b','),
+                        "expected comma after route path {route_path}"
+                    );
+                    k += 1;
+                    let expr_start = k;
+                    let mut depth = 1usize;
+                    while k < bytes.len() && depth > 0 {
+                        if bytes[k] == b'"' {
+                            k += 1;
+                            while k < bytes.len() {
+                                if bytes[k] == b'\\' {
+                                    k += 2;
+                                    continue;
+                                }
+                                if bytes[k] == b'"' {
+                                    k += 1;
+                                    break;
+                                }
+                                k += 1;
+                            }
+                            continue;
+                        }
+                        if bytes[k] == b'(' {
+                            depth += 1;
+                        } else if bytes[k] == b')' {
+                            depth -= 1;
+                        }
+                        if depth > 0 {
+                            k += 1;
+                        }
+                    }
+                    assert_eq!(depth, 0, "unclosed .route() for {route_path}");
+                    let expr = &src[expr_start..k];
+                    let methods = extract_route_methods(expr, &route_path);
+                    assert!(
+                        !methods.is_empty(),
+                        "no HTTP methods found for route {route_path} ({expr})"
+                    );
+                    for method in methods {
+                        routes.insert((method.to_owned(), route_path.clone()));
+                    }
+                    i = k + 1;
+                    continue;
+                }
+            }
+            i += 1;
+        }
+        routes
+    }
+
+    fn extract_route_methods(expr: &str, route_path: &str) -> Vec<&'static str> {
+        let bytes = expr.as_bytes();
+        let mut methods = Vec::new();
+        let mut depth = 0usize;
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'"' {
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' {
+                        i += 2;
+                        continue;
+                    }
+                    if bytes[i] == b'"' {
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+                continue;
+            }
+            if bytes[i] == b'(' {
+                depth += 1;
+                i += 1;
+                continue;
+            }
+            if bytes[i] == b')' {
+                depth = depth.saturating_sub(1);
+                i += 1;
+                continue;
+            }
+            if depth == 0 && (bytes[i].is_ascii_alphabetic() || bytes[i] == b'_') {
+                let start = i;
+                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                    i += 1;
+                }
+                let ident = &expr[start..i];
+                let mut look = i;
+                while look < bytes.len() && bytes[look].is_ascii_whitespace() {
+                    look += 1;
+                }
+                if look < bytes.len() && bytes[look] == b'(' {
+                    let method = match ident {
+                        "get" => "GET",
+                        "post" => "POST",
+                        "put" => "PUT",
+                        "patch" => "PATCH",
+                        "delete" => "DELETE",
+                        other => panic!(
+                            "unknown axum method combinator `{other}` on route {route_path}: {expr}"
+                        ),
+                    };
+                    methods.push(method);
+                }
+                continue;
+            }
+            i += 1;
+        }
+        methods
+    }
+
+    fn materialize_route(template: &str, action_override: Option<&str>) -> String {
+        let mut out = String::with_capacity(template.len());
+        let mut rest = template;
+        while let Some(open) = rest.find('{') {
+            out.push_str(&rest[..open]);
+            let close = rest[open..].find('}').expect("closing brace") + open;
+            let param = &rest[open + 1..close];
+            let sample = match param {
+                "action" => action_override.expect("action override required"),
+                "exp_target" => "exp_1",
+                "group_id" => "grp_1",
+                "eval_id" => "fe_1",
+                "export_id" => "fse_1",
+                "corr_id" => "fc_1",
+                "job_id" => "ms_1",
+                "kind" => "positions",
+                "part" => "0",
+                _ => "1",
+            };
+            out.push_str(sample);
+            rest = &rest[close + 1..];
+        }
+        out.push_str(rest);
+        format!("/api{out}")
+    }
+
+    #[test]
+    fn all_protected_http_routes_have_explicit_rbac_policy() {
+        use ApiTokenRole::*;
+        use RoutePolicy::{PerAction, Uniform};
+        use axum::http::Method;
+        use std::collections::BTreeSet;
+
+        const PUBLIC_ROUTES: &[(&str, &str)] = &[
+            ("GET", "/health"),
+            ("GET", "/auth/me"),
+            ("POST", "/auth/login"),
+            ("POST", "/auth/logout"),
+        ];
+
+        const PROTECTED_ROUTES: &[(&str, &str, RoutePolicy)] = &[
+            // --- http.rs ---
+            (
+                "GET",
+                "/studies/{target}/gru-combines",
+                Uniform(RoleAccess::ReadAll),
+            ),
+            (
+                "POST",
+                "/studies/{target}/gru-combines",
+                Uniform(RoleAccess::ResearchOnly),
+            ),
+            (
+                "GET",
+                "/studies/{target}/gru-combines/{run_id}",
+                Uniform(RoleAccess::ReadAll),
+            ),
+            (
+                "POST",
+                "/studies/{target}/gru-combines/{run_id}/cancel",
+                Uniform(RoleAccess::ResearchOnly),
+            ),
+            ("GET", "/capabilities", Uniform(RoleAccess::ReadAll)),
+            ("GET", "/strategy-sdk", Uniform(RoleAccess::ReadAll)),
+            ("POST", "/factors/check", Uniform(RoleAccess::ResearchOnly)),
+            (
+                "POST",
+                "/studies/{target}/factor-evals",
+                Uniform(RoleAccess::ResearchOnly),
+            ),
+            (
+                "GET",
+                "/studies/{target}/factor-evals/{eval_id}",
+                Uniform(RoleAccess::ReadAll),
+            ),
+            (
+                "POST",
+                "/studies/{target}/factor-evals/{eval_id}/cancel",
+                Uniform(RoleAccess::ResearchOnly),
+            ),
+            (
+                "POST",
+                "/studies/{target}/factor-score-exports",
+                Uniform(RoleAccess::ResearchOnly),
+            ),
+            (
+                "GET",
+                "/studies/{target}/factor-score-exports/{export_id}",
+                Uniform(RoleAccess::ResearchOnly),
+            ),
+            (
+                "POST",
+                "/studies/{target}/factor-score-exports/{export_id}/cancel",
+                Uniform(RoleAccess::ResearchOnly),
+            ),
+            (
+                "GET",
+                "/studies/{target}/factor-score-exports/{export_id}/chunks/{part}",
+                Uniform(RoleAccess::ResearchOnly),
+            ),
+            (
+                "POST",
+                "/studies/{target}/factor-corrs",
+                Uniform(RoleAccess::ResearchOnly),
+            ),
+            (
+                "GET",
+                "/studies/{target}/factor-corrs/{corr_id}",
+                Uniform(RoleAccess::ReadAll),
+            ),
+            (
+                "POST",
+                "/studies/{target}/factor-corrs/{corr_id}/cancel",
+                Uniform(RoleAccess::ResearchOnly),
+            ),
+            ("GET", "/mining/universes", Uniform(RoleAccess::ReadAll)),
+            ("GET", "/mining/benchmarks", Uniform(RoleAccess::ReadAll)),
+            // --- backtests.rs ---
+            (
+                "GET",
+                "/studies/{target}/backtest-tasks",
+                Uniform(RoleAccess::ReadAll),
+            ),
+            (
+                "POST",
+                "/studies/{target}/backtest-tasks",
+                Uniform(RoleAccess::ResearchOnly),
+            ),
+            (
+                "GET",
+                "/studies/{target}/backtest-tasks/{task_id}",
+                Uniform(RoleAccess::ReadAll),
+            ),
+            (
+                "POST",
+                "/studies/{target}/backtest-tasks/{task_id}/cancel",
+                Uniform(RoleAccess::ResearchOnly),
+            ),
+            (
+                "GET",
+                "/studies/{target}/backtest-tasks/{task_id}/logs",
+                Uniform(RoleAccess::ReadAll),
+            ),
+            (
+                "GET",
+                "/studies/{target}/backtest-groups/{group_id}",
+                Uniform(RoleAccess::ReadAll),
+            ),
+            (
+                "GET",
+                "/studies/{target}/backtests",
+                Uniform(RoleAccess::ReadAll),
+            ),
+            (
+                "GET",
+                "/studies/{target}/backtests/experiments",
+                Uniform(RoleAccess::ReadAll),
+            ),
+            (
+                "GET",
+                "/studies/{target}/backtests/resolve/{exp_target}",
+                Uniform(RoleAccess::ReadAll),
+            ),
+            (
+                "GET",
+                "/studies/{target}/backtests/report/{exp_target}",
+                Uniform(RoleAccess::ReadAll),
+            ),
+            (
+                "GET",
+                "/studies/{target}/backtests/compare-targets",
+                Uniform(RoleAccess::ReadAll),
+            ),
+            (
+                "PATCH",
+                "/studies/{target}/backtests/targets/{exp_target}/meta",
+                Uniform(RoleAccess::ResearchOnly),
+            ),
+            (
+                "GET",
+                "/studies/{target}/backtests/{run_id}/summary",
+                Uniform(RoleAccess::ReadAll),
+            ),
+            (
+                "GET",
+                "/studies/{target}/backtests/compare",
+                Uniform(RoleAccess::ReadAll),
+            ),
+            (
+                "GET",
+                "/studies/{target}/backtests/summaries",
+                Uniform(RoleAccess::ReadAll),
+            ),
+            (
+                "GET",
+                "/studies/{target}/backtests/{run_id}",
+                Uniform(RoleAccess::ReadAll),
+            ),
+            (
+                "DELETE",
+                "/studies/{target}/backtests/{run_id}",
+                Uniform(RoleAccess::AdminOnly),
+            ),
+            (
+                "GET",
+                "/studies/{target}/backtests/{run_id}/trades",
+                Uniform(RoleAccess::ReadAll),
+            ),
+            (
+                "GET",
+                "/studies/{target}/backtests/{run_id}/logs",
+                Uniform(RoleAccess::ReadAll),
+            ),
+            (
+                "GET",
+                "/studies/{target}/backtests/{run_id}/export",
+                Uniform(RoleAccess::ReadAll),
+            ),
+            (
+                "GET",
+                "/studies/{target}/backtests/{run_id}/export/{kind}/{part}",
+                Uniform(RoleAccess::ReadAll),
+            ),
+            (
+                "GET",
+                "/studies/{target}/holdout-backtest-candidates",
+                Uniform(RoleAccess::ReadAll),
+            ),
+            (
+                "GET",
+                "/studies/{target}/holdout-backtests",
+                Uniform(RoleAccess::ReadAll),
+            ),
+            (
+                "POST",
+                "/studies/{target}/holdout-backtests",
+                Uniform(RoleAccess::ResearchOnly),
+            ),
+            (
+                "GET",
+                "/studies/{target}/holdout-backtests/{run_id}",
+                Uniform(RoleAccess::ReadAll),
+            ),
+            // --- combine.rs ---
+            (
+                "GET",
+                "/studies/{target}/combine-runs",
+                Uniform(RoleAccess::ReadAll),
+            ),
+            (
+                "POST",
+                "/studies/{target}/combine-runs",
+                Uniform(RoleAccess::ResearchOnly),
+            ),
+            (
+                "POST",
+                "/studies/{target}/combine-runs/dry-run",
+                Uniform(RoleAccess::ResearchOnly),
+            ),
+            (
+                "GET",
+                "/studies/{target}/combine-runs/{run_id}",
+                Uniform(RoleAccess::ReadAll),
+            ),
+            (
+                "PATCH",
+                "/studies/{target}/combine-runs/{run_id}/meta",
+                Uniform(RoleAccess::ResearchOnly),
+            ),
+            (
+                "POST",
+                "/studies/{target}/combine-runs/{run_id}/cancel",
+                Uniform(RoleAccess::ResearchOnly),
+            ),
+            // --- control.rs ---
+            ("GET", "/tasks", Uniform(RoleAccess::ReadAll)),
+            ("GET", "/tasks/{id}", Uniform(RoleAccess::ReadAll)),
+            ("GET", "/tasks/{id}/events", Uniform(RoleAccess::ReadAll)),
+            ("GET", "/tasks/{id}/logs", Uniform(RoleAccess::ReadAll)),
+            (
+                "POST",
+                "/tasks/{id}/{action}",
+                PerAction(&[
+                    ("cancel", RoleAccess::ResearchOnly),
+                    ("pause", RoleAccess::AdminOnly),
+                    ("resume", RoleAccess::AdminOnly),
+                    ("retry", RoleAccess::AdminOnly),
+                ]),
+            ),
+            (
+                "PUT",
+                "/tasks/{id}/{action}",
+                Uniform(RoleAccess::AdminOnly),
+            ),
+            (
+                "GET",
+                "/workers/{id}/metrics",
+                Uniform(RoleAccess::AdminOnly),
+            ),
+            ("GET", "/autoscaler/events", Uniform(RoleAccess::AdminOnly)),
+            ("GET", "/alerts", Uniform(RoleAccess::AdminOnly)),
+            // --- curation.rs ---
+            ("GET", "/curation/stats", Uniform(RoleAccess::ReadAll)),
+            ("POST", "/curation/run", Uniform(RoleAccess::ResearchOnly)),
+            ("GET", "/curation/tasks/{id}", Uniform(RoleAccess::ReadAll)),
+            ("GET", "/curation/runs/{id}", Uniform(RoleAccess::ReadAll)),
+            (
+                "GET",
+                "/factors/{target}/curation",
+                Uniform(RoleAccess::ReadAll),
+            ),
+            (
+                "PUT",
+                "/factors/{target}/curation-override",
+                Uniform(RoleAccess::ResearchOnly),
+            ),
+            // --- data.rs ---
+            (
+                "GET",
+                "/studies/{target}/data/index",
+                Uniform(RoleAccess::ResearchOnly),
+            ),
+            (
+                "POST",
+                "/studies/{target}/data/market-stats",
+                Uniform(RoleAccess::ResearchOnly),
+            ),
+            (
+                "GET",
+                "/studies/{target}/data/market-stats/{job_id}",
+                Uniform(RoleAccess::ResearchOnly),
+            ),
+            (
+                "POST",
+                "/studies/{target}/data/market-stats/{job_id}/cancel",
+                Uniform(RoleAccess::ResearchOnly),
+            ),
+            (
+                "GET",
+                "/studies/{target}/data/market-stats/{job_id}/chunks/{part}",
+                Uniform(RoleAccess::ResearchOnly),
+            ),
+            // --- factors.rs ---
+            ("GET", "/factors", Uniform(RoleAccess::ReadAll)),
+            ("POST", "/factors", Uniform(RoleAccess::ResearchOnly)),
+            ("GET", "/factors/{target}", Uniform(RoleAccess::ReadAll)),
+            (
+                "PUT",
+                "/factors/{target}",
+                Uniform(RoleAccess::ResearchOnly),
+            ),
+            (
+                "POST",
+                "/studies/{target}/factors",
+                Uniform(RoleAccess::ResearchOnly),
+            ),
+            (
+                "GET",
+                "/studies/{target}/factor-sets",
+                Uniform(RoleAccess::ReadAll),
+            ),
+            (
+                "POST",
+                "/studies/{target}/factor-sets",
+                Uniform(RoleAccess::ResearchOnly),
+            ),
+            (
+                "GET",
+                "/studies/{target}/factor-sets/page",
+                Uniform(RoleAccess::ReadAll),
+            ),
+            (
+                "POST",
+                "/studies/{target}/factor-sets/preview",
+                Uniform(RoleAccess::ResearchOnly),
+            ),
+            (
+                "POST",
+                "/studies/{target}/factor-sets/{set_id}/cancel",
+                Uniform(RoleAccess::ResearchOnly),
+            ),
+            (
+                "POST",
+                "/studies/{target}/factor-sets/{set_id}/retry",
+                Uniform(RoleAccess::ResearchOnly),
+            ),
+            (
+                "PATCH",
+                "/studies/{target}/factor-sets/{set_id}/meta",
+                Uniform(RoleAccess::ResearchOnly),
+            ),
+            (
+                "GET",
+                "/studies/{target}/factor-sets/{set_id}",
+                Uniform(RoleAccess::ReadAll),
+            ),
+            (
+                "PUT",
+                "/studies/{target}/factor-sets/{set_id}",
+                Uniform(RoleAccess::ResearchOnly),
+            ),
+            (
+                "DELETE",
+                "/studies/{target}/factor-sets/{set_id}",
+                Uniform(RoleAccess::AdminOnly),
+            ),
+            // --- mining.rs ---
+            ("GET", "/jobs", Uniform(RoleAccess::AdminOnly)),
+            ("POST", "/jobs", Uniform(RoleAccess::AdminOnly)),
+            ("GET", "/jobs/{id}", Uniform(RoleAccess::AdminOnly)),
+            ("GET", "/jobs/{id}/metrics", Uniform(RoleAccess::AdminOnly)),
+            (
+                "GET",
+                "/jobs/{id}/conversations",
+                Uniform(RoleAccess::AdminOnly),
+            ),
+            (
+                "PUT",
+                "/jobs/{id}/cost-policy",
+                Uniform(RoleAccess::AdminOnly),
+            ),
+            ("POST", "/jobs/{id}/cancel", Uniform(RoleAccess::AdminOnly)),
+            ("POST", "/jobs/{id}/retry", Uniform(RoleAccess::AdminOnly)),
+            (
+                "POST",
+                "/jobs/{id}/reconcile-llm-request",
+                Uniform(RoleAccess::AdminOnly),
+            ),
+            ("GET", "/jobs/{id}/logs", Uniform(RoleAccess::AdminOnly)),
+            // --- mining_arenas.rs ---
+            ("GET", "/mining-arenas", Uniform(RoleAccess::ReadAll)),
+            ("POST", "/mining-arenas", Uniform(RoleAccess::AdminOnly)),
+            (
+                "GET",
+                "/mining-arenas/{target}",
+                Uniform(RoleAccess::ReadAll),
+            ),
+            (
+                "PUT",
+                "/mining-arenas/{target}",
+                Uniform(RoleAccess::AdminOnly),
+            ),
+            (
+                "GET",
+                "/mining-arenas/{target}/factors",
+                Uniform(RoleAccess::ReadAll),
+            ),
+            (
+                "GET",
+                "/mining-arenas/{target}/rejections",
+                Uniform(RoleAccess::ReadAll),
+            ),
+            (
+                "PUT",
+                "/mining-arenas/{target}/factors/{factor}",
+                Uniform(RoleAccess::AdminOnly),
+            ),
+            (
+                "GET",
+                "/mining-arenas/{target}/model-stats",
+                Uniform(RoleAccess::ReadAll),
+            ),
+            (
+                "POST",
+                "/mining-arenas/{target}/factor-evals",
+                Uniform(RoleAccess::ResearchOnly),
+            ),
+            (
+                "GET",
+                "/mining-arenas/{target}/factor-evals/{eval_id}",
+                Uniform(RoleAccess::ReadAll),
+            ),
+            (
+                "POST",
+                "/mining-arenas/{target}/factor-evals/{eval_id}/cancel",
+                Uniform(RoleAccess::ResearchOnly),
+            ),
+            (
+                "GET",
+                "/mining-arenas/{target}/gru-runs",
+                Uniform(RoleAccess::ReadAll),
+            ),
+            (
+                "POST",
+                "/mining-arenas/{target}/gru-runs",
+                Uniform(RoleAccess::AdminOnly),
+            ),
+            (
+                "GET",
+                "/mining-arenas/{target}/gru-runs/{run_id}",
+                Uniform(RoleAccess::ReadAll),
+            ),
+            (
+                "POST",
+                "/mining-arenas/{target}/gru-runs/{run_id}/cancel",
+                Uniform(RoleAccess::AdminOnly),
+            ),
+            ("GET", "/gru-runs", Uniform(RoleAccess::ReadAll)),
+            ("GET", "/gp-runs", Uniform(RoleAccess::ReadAll)),
+            (
+                "GET",
+                "/mining-arenas/{target}/gp-runs",
+                Uniform(RoleAccess::ReadAll),
+            ),
+            (
+                "POST",
+                "/mining-arenas/{target}/gp-runs",
+                Uniform(RoleAccess::ResearchOnly),
+            ),
+            (
+                "GET",
+                "/mining-arenas/{target}/gp-runs/{run_id}",
+                Uniform(RoleAccess::ReadAll),
+            ),
+            (
+                "POST",
+                "/mining-arenas/{target}/gp-runs/{run_id}/pause",
+                Uniform(RoleAccess::ResearchOnly),
+            ),
+            (
+                "POST",
+                "/mining-arenas/{target}/gp-runs/{run_id}/resume",
+                Uniform(RoleAccess::ResearchOnly),
+            ),
+            (
+                "POST",
+                "/mining-arenas/{target}/gp-runs/{run_id}/cancel",
+                Uniform(RoleAccess::ResearchOnly),
+            ),
+            // --- settings.rs ---
+            ("GET", "/status", Uniform(RoleAccess::AdminOnly)),
+            ("GET", "/settings/mining", Uniform(RoleAccess::AdminOnly)),
+            ("PUT", "/settings/mining", Uniform(RoleAccess::AdminOnly)),
+            (
+                "GET",
+                "/settings/pricing-parser",
+                Uniform(RoleAccess::AdminOnly),
+            ),
+            (
+                "PUT",
+                "/settings/pricing-parser",
+                Uniform(RoleAccess::AdminOnly),
+            ),
+            ("GET", "/settings/site", Uniform(RoleAccess::AdminOnly)),
+            ("PUT", "/settings/site", Uniform(RoleAccess::AdminOnly)),
+            ("GET", "/llm/providers", Uniform(RoleAccess::AdminOnly)),
+            ("POST", "/llm/providers", Uniform(RoleAccess::AdminOnly)),
+            ("PUT", "/llm/providers/{id}", Uniform(RoleAccess::AdminOnly)),
+            (
+                "DELETE",
+                "/llm/providers/{id}",
+                Uniform(RoleAccess::AdminOnly),
+            ),
+            ("GET", "/pricing/sources", Uniform(RoleAccess::AdminOnly)),
+            ("POST", "/pricing/sources", Uniform(RoleAccess::AdminOnly)),
+            (
+                "GET",
+                "/pricing/sources/{id}",
+                Uniform(RoleAccess::AdminOnly),
+            ),
+            (
+                "PUT",
+                "/pricing/sources/{id}",
+                Uniform(RoleAccess::AdminOnly),
+            ),
+            (
+                "DELETE",
+                "/pricing/sources/{id}",
+                Uniform(RoleAccess::AdminOnly),
+            ),
+            (
+                "POST",
+                "/pricing/sources/{id}/sync",
+                Uniform(RoleAccess::AdminOnly),
+            ),
+            ("GET", "/llm/models", Uniform(RoleAccess::AdminOnly)),
+            ("POST", "/llm/models", Uniform(RoleAccess::AdminOnly)),
+            ("GET", "/llm/models/{id}", Uniform(RoleAccess::AdminOnly)),
+            ("PUT", "/llm/models/{id}", Uniform(RoleAccess::AdminOnly)),
+            ("DELETE", "/llm/models/{id}", Uniform(RoleAccess::AdminOnly)),
+            ("GET", "/maintenance/events", Uniform(RoleAccess::AdminOnly)),
+            (
+                "POST",
+                "/maintenance/events/{id}/approve",
+                Uniform(RoleAccess::AdminOnly),
+            ),
+            (
+                "POST",
+                "/maintenance/events/{id}/reject",
+                Uniform(RoleAccess::AdminOnly),
+            ),
+            // --- strategies.rs ---
+            ("GET", "/strategy-templates", Uniform(RoleAccess::ReadAll)),
+            ("GET", "/strategies", Uniform(RoleAccess::ReadAll)),
+            ("POST", "/strategies", Uniform(RoleAccess::ResearchOnly)),
+            ("GET", "/strategies/{target}", Uniform(RoleAccess::ReadAll)),
+            (
+                "PUT",
+                "/strategies/{target}",
+                Uniform(RoleAccess::ResearchOnly),
+            ),
+            (
+                "DELETE",
+                "/strategies/{target}",
+                Uniform(RoleAccess::AdminOnly),
+            ),
+            (
+                "POST",
+                "/strategies/{target}/compile",
+                Uniform(RoleAccess::ResearchOnly),
+            ),
+            (
+                "GET",
+                "/strategies/{target}/builds/{build_id}",
+                Uniform(RoleAccess::ReadAll),
+            ),
+            // --- studies.rs ---
+            ("GET", "/study-templates", Uniform(RoleAccess::ReadAll)),
+            ("GET", "/studies", Uniform(RoleAccess::ReadAll)),
+            ("POST", "/studies", Uniform(RoleAccess::ResearchOnly)),
+            ("GET", "/studies/{target}", Uniform(RoleAccess::ReadAll)),
+            (
+                "PUT",
+                "/studies/{target}",
+                Uniform(RoleAccess::ResearchOnly),
+            ),
+            (
+                "POST",
+                "/studies/{target}/set-default",
+                Uniform(RoleAccess::AdminOnly),
+            ),
+            (
+                "POST",
+                "/studies/{target}/advance",
+                Uniform(RoleAccess::AdminOnly),
+            ),
+            (
+                "POST",
+                "/studies/{target}/holdout-evals",
+                Uniform(RoleAccess::ResearchOnly),
+            ),
+            (
+                "POST",
+                "/studies/{target}/seed",
+                Uniform(RoleAccess::ResearchOnly),
+            ),
+            (
+                "GET",
+                "/studies/{target}/seed-runs",
+                Uniform(RoleAccess::ReadAll),
+            ),
+            (
+                "GET",
+                "/studies/{target}/seed-runs/{run_id}",
+                Uniform(RoleAccess::ReadAll),
+            ),
+            (
+                "POST",
+                "/studies/{target}/seed-runs/{run_id}/cancel",
+                Uniform(RoleAccess::ResearchOnly),
+            ),
+            (
+                "POST",
+                "/studies/{target}/seed-runs/{run_id}/retry",
+                Uniform(RoleAccess::ResearchOnly),
+            ),
+            (
+                "GET",
+                "/studies/{target}/single-factor-benchmark",
+                Uniform(RoleAccess::ReadAll),
+            ),
+            // --- workers.rs ---
+            ("GET", "/workers", Uniform(RoleAccess::AdminOnly)),
+            (
+                "POST",
+                "/workers/{id}/{action}",
+                Uniform(RoleAccess::AdminOnly),
+            ),
+            ("GET", "/autoscaler", Uniform(RoleAccess::AdminOnly)),
+            (
+                "PUT",
+                "/autoscaler/settings",
+                Uniform(RoleAccess::AdminOnly),
+            ),
+            (
+                "POST",
+                "/autoscaler/release-all",
+                Uniform(RoleAccess::AdminOnly),
+            ),
+        ];
+
+        let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let http_rs = strip_rust_comments_and_tests(
+            &fs::read_to_string(manifest_dir.join("src/http.rs")).unwrap(),
+        );
+        let marker = ".layer(middleware::from_fn_with_state(auth.clone(), protect))";
+        let (before_protect, after_protect) = http_rs
+            .split_once(marker)
+            .expect("protect middleware marker in http.rs");
+        let public_found = extract_routes(after_protect);
+        let public_expected: BTreeSet<(String, String)> = PUBLIC_ROUTES
+            .iter()
+            .map(|(m, p)| ((*m).to_owned(), (*p).to_owned()))
+            .collect();
+        assert_eq!(public_found, public_expected, "public route set drifted");
+
+        let mut discovered = extract_routes(before_protect);
+        let mut module_paths: Vec<_> = fs::read_dir(manifest_dir.join("src/http"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.extension().and_then(|e| e.to_str()) == Some("rs"))
+            .collect();
+        module_paths.sort();
+        for path in module_paths {
+            let src = strip_rust_comments_and_tests(&fs::read_to_string(&path).unwrap());
+            discovered.extend(extract_routes(&src));
+        }
+
+        let mut declared = BTreeSet::new();
+        for &(method, route, _) in PROTECTED_ROUTES {
+            assert!(
+                declared.insert((method.to_owned(), route.to_owned())),
+                "duplicate RBAC policy entry: {method} {route}"
+            );
+        }
+        let unclassified: Vec<_> = discovered.difference(&declared).collect();
+        let stale: Vec<_> = declared.difference(&discovered).collect();
+        assert!(
+            unclassified.is_empty() && stale.is_empty(),
+            "RBAC policy table out of sync with router:\n  unclassified: {unclassified:?}\n  stale: {stale:?}"
+        );
+
+        for &(method_str, route, policy) in PROTECTED_ROUTES {
+            let method = Method::from_bytes(method_str.as_bytes()).unwrap();
+            let check = |concrete: &str, access: RoleAccess| {
+                let (expect_research, expect_readonly) = match access {
+                    RoleAccess::ReadAll => (true, true),
+                    RoleAccess::ResearchOnly => (true, false),
+                    RoleAccess::AdminOnly => (false, false),
+                };
+                let methods: Vec<Method> = if method == Method::GET {
+                    vec![Method::GET, Method::HEAD]
+                } else {
+                    vec![method.clone()]
+                };
+                for m in methods {
+                    assert_eq!(
+                        authorize(Admin, &m, concrete),
+                        Ok(()),
+                        "Admin {m} {concrete}"
+                    );
+                    assert_eq!(
+                        authorize(Research, &m, concrete).is_ok(),
+                        expect_research,
+                        "Research {m} {concrete} (expected ok={expect_research})"
+                    );
+                    assert_eq!(
+                        authorize(ReadOnly, &m, concrete).is_ok(),
+                        expect_readonly,
+                        "ReadOnly {m} {concrete} (expected ok={expect_readonly})"
+                    );
+                }
+            };
+            match policy {
+                Uniform(access) => {
+                    let concrete = materialize_route(route, Some("drain"));
+                    check(&concrete, access);
+                }
+                PerAction(actions) => {
+                    for &(action, access) in actions {
+                        let concrete = materialize_route(route, Some(action));
+                        check(&concrete, access);
+                    }
+                }
+            }
         }
     }
 
