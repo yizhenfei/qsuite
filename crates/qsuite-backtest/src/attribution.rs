@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use crate::metrics::Regression;
 use qsuite_backtest_types::HoldingsAttribution;
-use qsuite_core::TradeDate;
+use qsuite_core::{SecurityType, TradeDate};
 use qsuite_strategy_sdk::{AdjustMode, PositionView, Symbol, TradeStatus};
 use rust_decimal::{Decimal, prelude::ToPrimitive};
 
@@ -128,6 +128,13 @@ impl Attribution {
     ) {
         let mut trades = BTreeMap::<Symbol, Decimal>::new();
         for fill in fills {
+            let is_future = market.future_info(fill.symbol).is_some()
+                || market
+                    .security_info_core(fill.symbol)
+                    .is_some_and(|s| s.security_type == SecurityType::IndexFuture);
+            if is_future {
+                continue;
+            }
             *trades.entry(fill.symbol).or_default() += fill.amount;
         }
         let total = positions
