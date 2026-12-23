@@ -873,53 +873,81 @@ pub(crate) fn exact_rank_corr_strict(
             "neutralized panel dates and rows must align".into(),
         ));
     }
-    let (mut sum, mut overlap_days, mut overlap_securities) = (0.0, 0, 0);
-    let mut correlation = RankCorrelation::default();
-    let (mut x, mut y) = (Vec::new(), Vec::new());
+    let mut corr = StrictRankCorrelation::default();
+    fn row(panel: &NeutralizedPanel, day: usize) -> impl Iterator<Item = (usize, f64)> + '_ {
+        let (cols, values) = panel.row(day);
+        cols.iter()
+            .zip(values)
+            .map(|(&col, &value)| (col as usize, value))
+    }
     for day in 0..a.day_count() {
-        let (a_row, a_values) = a.row(day);
-        let (b_row, b_values) = b.row(day);
-        x.clear();
-        y.clear();
-        let (mut i, mut j) = (0, 0);
-        while let (Some(&a_index), Some(&b_index)) = (a_row.get(i), b_row.get(j)) {
-            match a_index.cmp(&b_index) {
-                Ordering::Less => i += 1,
-                Ordering::Greater => j += 1,
+        corr.push(row(a, day), row(b, day));
+    }
+    Ok(corr.finish(id))
+}
+
+/// Strict Spearman correlation over consecutive, complete cross sections.
+#[derive(Default)]
+pub struct StrictRankCorrelation {
+    sum: f64,
+    overlap_days: usize,
+    overlap_securities: usize,
+    correlation: RankCorrelation,
+    x: Vec<f64>,
+    y: Vec<f64>,
+}
+
+impl StrictRankCorrelation {
+    /// Both rows must be in increasing base-grid column order. Rank only
+    /// after intersection so ties and partial coverage match the raw panel.
+    pub fn push(
+        &mut self,
+        left: impl Iterator<Item = (usize, f64)>,
+        right: impl Iterator<Item = (usize, f64)>,
+    ) {
+        self.x.clear();
+        self.y.clear();
+        let (mut a, mut b) = (left.peekable(), right.peekable());
+        while let (Some(&(i, x)), Some(&(j, y))) = (a.peek(), b.peek()) {
+            match i.cmp(&j) {
+                Ordering::Less => {
+                    a.next();
+                }
+                Ordering::Greater => {
+                    b.next();
+                }
                 Ordering::Equal => {
-                    x.push(a_values[i]);
-                    y.push(b_values[j]);
-                    i += 1;
-                    j += 1;
+                    self.x.push(x);
+                    self.y.push(y);
+                    a.next();
+                    b.next();
                 }
             }
         }
-        if x.len() >= 2
-            && let Some(r) = correlation.correlation_strict(&x, &y)
+        if self.x.len() >= 2
+            && let Some(r) = self.correlation.correlation_strict(&self.x, &self.y)
         {
-            sum += r;
-            overlap_days += 1;
-            overlap_securities += x.len();
+            self.sum += r;
+            self.overlap_days += 1;
+            self.overlap_securities += self.x.len();
         }
     }
-    if overlap_days == 0 {
-        return Ok(ExactCorrResult {
+
+    pub fn finish(self, id: i64) -> ExactCorrResult {
+        let days = self.overlap_days.max(1) as f64;
+        let mean_rank_corr = if self.overlap_days == 0 {
+            f64::NAN
+        } else {
+            self.sum / days
+        };
+        ExactCorrResult {
             id,
-            mean_rank_corr: f64::NAN,
-            abs_mean_rank_corr: f64::NAN,
-            overlap_days: 0,
-            avg_overlap_securities: 0.0,
-        });
+            mean_rank_corr,
+            abs_mean_rank_corr: mean_rank_corr.abs(),
+            overlap_days: self.overlap_days,
+            avg_overlap_securities: self.overlap_securities as f64 / days,
+        }
     }
-    let days = overlap_days as f64;
-    let mean_rank_corr = sum / days;
-    Ok(ExactCorrResult {
-        id,
-        mean_rank_corr,
-        abs_mean_rank_corr: mean_rank_corr.abs(),
-        overlap_days,
-        avg_overlap_securities: overlap_securities as f64 / days,
-    })
 }
 
 fn neutralized_values(
@@ -1317,6 +1345,111 @@ pub fn aligned_signals<'a>(
     Ok(aligned.into())
 }
 
+/// Retain the matrix's coordinate system without pinning a second market panel.
+pub struct CorrelationGrid {
+    manifest: qsuite_data_engine::ManifestId,
+    latest: TradeDate,
+    dates: Vec<TradeDate>,
+    first: usize,
+    columns: BTreeMap<qsuite_core::SecurityId, usize>,
+}
+
+impl CorrelationGrid {
+    pub fn new(base: &DataView) -> Self {
+        Self {
+            manifest: base.manifest_id.clone(),
+            latest: base.latest_trade_date(),
+            dates: base.obs_dates().to_vec(),
+            first: base.first,
+            columns: base
+                .securities()
+                .iter()
+                .enumerate()
+                .map(|(i, s)| (s.security_id, i))
+                .collect(),
+        }
+    }
+    pub fn days(&self) -> usize {
+        self.dates.len() - self.first
+    }
+    pub fn width(&self) -> usize {
+        self.columns.len()
+    }
+
+    pub fn projector<'a>(
+        &self,
+        source: &'a DataView,
+        config: &EvalConfig,
+    ) -> Result<NeutralizedRows<'a>, EvalError> {
+        let ctx = EvalContext(source);
+        ctx.check_projection_config(config)?;
+        if self.manifest != source.manifest_id
+            || self.latest != source.latest_trade_date()
+            || self.dates != source.obs_dates()
+            || self.first != source.first
+        {
+            return Err(EvalError::InvalidConfig(
+                "inconsistent correlation observation grid".into(),
+            ));
+        }
+        Ok(NeutralizedRows {
+            ctx,
+            columns: source
+                .securities()
+                .iter()
+                .map(|s| self.columns.get(&s.security_id).copied())
+                .collect(),
+            members: Vec::new(),
+            values: Vec::new(),
+            neutralizer: CrossSectionNeutralizer::default(),
+        })
+    }
+}
+
+/// Project source observations onto the matrix grid one cross section at a time.
+pub struct NeutralizedRows<'a> {
+    ctx: EvalContext<'a>,
+    columns: Vec<Option<usize>>,
+    members: Vec<usize>,
+    values: Vec<f64>,
+    neutralizer: CrossSectionNeutralizer,
+}
+
+impl NeutralizedRows<'_> {
+    pub fn project(
+        &mut self,
+        observation: usize,
+        signal: &[f64],
+    ) -> Result<(&[usize], &[f64]), EvalError> {
+        if signal.len() != self.columns.len()
+            || !self.ctx.sample_observation_range().contains(&observation)
+        {
+            return Err(EvalError::InvalidConfig(
+                "invalid correlation observation row".into(),
+            ));
+        }
+        // For a fixed manifest and config the mask, risk, industry and size
+        // inputs depend only on (date, security). Warmup can widen the source.
+        // Exclude extra columns and restore base order *before* any reduction.
+        let mut obs =
+            self.ctx
+                .observation_row(signal, observation, std::mem::take(&mut self.members));
+        obs.members.retain(|&i| self.columns[i].is_some());
+        obs.members.sort_unstable_by_key(|&i| self.columns[i]);
+        neutralized_values(
+            &obs,
+            self.ctx.mode(),
+            &mut self.neutralizer,
+            &mut self.values,
+        );
+        self.members = obs.members;
+        for i in &mut self.members {
+            *i = self.columns[*i].unwrap();
+        }
+        Ok((&self.members, &self.values))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -1353,6 +1486,88 @@ mod tests {
         config.universe = UniverseSpec::AllStock;
         config.neutralize = Some(NeutralizeMode::None);
         config
+    }
+
+    #[test]
+    fn correlation_grid_matches_aligned_projection_and_rejects_inconsistent_rows() {
+        use qsuite_core::RiskStatus;
+        use qsuite_factor::{BuiltinField, ColumnBuffer, UniverseMask};
+        for mode in [
+            NeutralizeMode::Market,
+            NeutralizeMode::MarketSize,
+            NeutralizeMode::SectorSize,
+        ] {
+            let mut cfg = config();
+            cfg.neutralize = Some(mode);
+            cfg.decay = 2;
+            let mut base = EvalContext::fingerprint_fixture(&cfg);
+            let cells = base.panel.rows() * 5;
+            base.mask = UniverseMask::new(base.panel.rows(), 5, vec![true; cells]).unwrap();
+            base.panel.risk_status =
+                ColumnBuffer::contiguous(vec![Some(RiskStatus::Normal); cells], 5);
+            base.panel.loaded.numeric.insert(
+                BuiltinField::CircCap,
+                ColumnBuffer::contiguous([15., 12., 2., 5., 7.].repeat(cells / 5), 5),
+            );
+            base.obs_groups.fill(vec![1, 1, 1, 2, 2]);
+            let grid = CorrelationGrid::new(&base);
+            let mut source = base.clone();
+            source.panel.securities.reverse();
+            source.panel.securities[0].security_id = "600500.SH".parse().unwrap();
+            source.panel.loaded.numeric.insert(
+                BuiltinField::CircCap,
+                ColumnBuffer::contiguous([7., 5., 2., 12., 15.].repeat(cells / 5), 5),
+            );
+            source.obs_groups.fill(vec![2, 2, 1, 1, 1]);
+            let signal = [1e20, 1., 1e16, -1e16, 2.].repeat(base.obs_dates.len());
+            let aligned = aligned_signals(&source, &base, &signal).unwrap();
+            let expected = EvalContext(&base)
+                .extract_neutralized_panel_from_signals(&aligned, &cfg)
+                .unwrap();
+            let mut rows = grid.projector(&source, &cfg).unwrap();
+            assert_eq!(grid.days(), expected.day_count());
+            assert_eq!(grid.width(), 5);
+            for day in 0..grid.days() {
+                let o = day + base.first;
+                let (cols, vals) = rows.project(o, &signal[o * 5..o * 5 + 5]).unwrap();
+                let (want_cols, want_vals) = expected.row(day);
+                assert_eq!(cols, &[0, 1, 2, 3]);
+                assert!(cols.iter().map(|&i| i as u32).eq(want_cols.iter().copied()));
+                assert!(
+                    vals.iter()
+                        .map(|v| v.to_bits())
+                        .eq(want_vals.iter().map(|v| v.to_bits()))
+                );
+            }
+            assert!(rows.project(0, &signal[..5]).is_err());
+            assert!(rows.project(base.first, &[]).is_err());
+            source.obs_dates.pop();
+            assert!(grid.projector(&source, &cfg).is_err());
+        }
+    }
+
+    #[test]
+    fn strict_stream_intersects_before_ranking_and_skips_degenerate_days() {
+        let mut corr = StrictRankCorrelation::default();
+        corr.push(
+            [(0, 1.), (1, 2.)].into_iter(),
+            [(2, 1.), (3, 2.)].into_iter(),
+        );
+        corr.push(
+            [(0, 1.), (1, 1.)].into_iter(),
+            [(0, 1.), (1, 2.)].into_iter(),
+        );
+        corr.push(
+            [(0, 1.), (1, 3.), (2, 2.), (4, 3.)].into_iter(),
+            [(0, 7.), (1, 3.), (3, 6.), (4, 3.)].into_iter(),
+        );
+        let result = corr.finish(42);
+        assert_eq!((result.id, result.overlap_days), (42, 1));
+        assert_eq!(result.mean_rank_corr.to_bits(), (-1.0_f64).to_bits());
+        assert_eq!(result.avg_overlap_securities.to_bits(), 3.0_f64.to_bits());
+        let empty = StrictRankCorrelation::default().finish(17);
+        assert!(empty.mean_rank_corr.is_nan() && empty.abs_mean_rank_corr.is_nan());
+        assert_eq!(empty.overlap_days, 0);
     }
 
     fn panel(width: usize, rows: Vec<Vec<(usize, f64)>>) -> NeutralizedPanel {

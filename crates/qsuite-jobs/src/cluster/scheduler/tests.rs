@@ -1,5 +1,8 @@
 use super::*;
 
+mod adaptive;
+mod combine_demand;
+
 fn exact_sample(replace: bool) -> ExactDedupBatch {
     ExactDedupBatch {
         eval: qsuite_eval::EvalConfig::new("2025-01-02".parse().unwrap()),
@@ -490,9 +493,12 @@ fn batch(task: i64, id: u64, input: Arc<Input>) -> ComputeBatch {
         pinned_worker: None,
         bytes: input.bytes,
         blocked_reason: None,
+        shortage: None,
         wait_started_at: None,
         hard_error: None,
         explicit_demand: None,
+        market: Default::default(),
+        matrices: Default::default(),
         input,
     }
 }
@@ -1654,31 +1660,60 @@ async fn equal_memory_cloud_workers_split_rejected_prefix_without_stalling() {
     assert_eq!(record, (None, 2220.));
 }
 #[tokio::test]
-async fn indivisible_memory_failure_is_bounded_even_with_cloud_enabled() {
+async fn indivisible_memory_wait_holds_no_lease_and_wakes_on_new_capacity() {
     let (_dir, c) = cluster();
     c.cloud_enabled.store(true, Ordering::Release);
     let (id, mut backend) = task_backend(&c);
     let mut local = attach(&c, 1);
+    c.set_resource_wait_timeout(Duration::from_millis(25));
+    c.pool
+        .write_tx(|tx| tx.execute_batch(crate::store::JOBS_MIGRATIONS[16].sql))
+        .unwrap();
     let serve = async {
-        for _ in 0..4 {
-            let (req, items) = request(&mut local).await;
-            reply(
-                &c,
-                1,
-                req,
-                &items,
-                Some(ProtoError::InsufficientMemory("too big".into())),
-            );
+        let (req, items) = request(&mut local).await;
+        reply(
+            &c,
+            1,
+            req,
+            &items,
+            Some(ProtoError::InsufficientMemory("too big".into())),
+        );
+        loop {
+            let wait: Option<String> = c
+                .pool
+                .read()
+                .query_row("SELECT wait_reason FROM tasks WHERE task_id=?", [id], |r| {
+                    r.get(0)
+                })
+                .unwrap();
+            if wait.as_deref() == Some("memory")
+                && c.load_resource_wait_ms(id, 1, "EvalSeeds:0") >= 25
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
+        assert!(c.scheduler.lock().unwrap().leases.is_empty());
+        assert!(local.is_empty());
+        assert!(c.observations.lock().unwrap().failures.is_empty());
+        let mut bigger = attach(&c, 2);
+        c.updates.send_replace(());
+        let (req, same) = request(&mut bigger).await;
+        assert_eq!(same, items);
+        reply(&c, 2, req, &same, None);
     };
-    let (out, ()) = timeout(Duration::from_secs(3), async {
+    let (out, ()) = timeout(Duration::from_secs(5), async {
         tokio::join!(backend.compute(seeds(1), None), serve)
     })
     .await
     .unwrap();
-    assert!(matches!(out,Err(ProtoError::InsufficientMemory(e)) if e=="too big"));
-    assert_eq!(c.demand_snapshot().retry_core_secs, 4.);
-    assert!(c.scheduler.lock().unwrap().costs.is_empty());
+    assert!(matches!(out, Ok(ComputeResponse::SeedsEvaluated(_))));
+    assert_eq!(c.demand_snapshot().retry_core_secs, 1.);
+    assert_eq!(
+        c.scheduler.lock().unwrap().costs["EvalSeeds"].sample_count,
+        1
+    );
+    assert_eq!(c.load_resource_wait_ms(id, 1, "EvalSeeds:0"), 0);
     let wait: Option<String> = c
         .pool
         .read()
@@ -2079,7 +2114,7 @@ fn stream_watermark_allows_gap_retries() {
         min_memory_mb: 0,
         min_scratch_bytes: 0,
         busy_retries: 0,
-        busy_retry: false,
+        rejected: HashMap::new(),
         avoid: None,
     });
     assert_eq!(
@@ -3500,7 +3535,7 @@ async fn mining_job_supply_forecast_and_core_secs_accounting() {
 }
 
 #[test]
-fn joint_multinode_hard_rejection_and_scratch_only_error() {
+fn joint_multinode_shortage_waits_for_tasks_and_reports_immediate_callers() {
     const MIB: u64 = 1024 * 1024;
     let (_dir, c) = cluster();
     let (mut na, _rxa) = node(2, 4);
@@ -3538,10 +3573,24 @@ fn joint_multinode_hard_rejection_and_scratch_only_error() {
         exact: true,
     });
     c.scheduler.lock().unwrap().submit(b, TaskPriority::Normal);
+    assert!(c.allocate(1, None).unwrap().is_none());
+    assert!(
+        c.scheduler.lock().unwrap().batches[&1]
+            .blocked_reason
+            .is_some()
+    );
+    let mut immediate = batch(3, 3, Arc::new(Input::new(seeds(1), None).unwrap()));
+    immediate.explicit_demand = c.scheduler.lock().unwrap().batches[&1].explicit_demand;
+    immediate.task_id = WorkloadId::StrategyCompile(3);
+    c.scheduler
+        .lock()
+        .unwrap()
+        .submit(immediate, TaskPriority::Normal);
     assert!(matches!(
-        c.allocate(1, None),
+        c.allocate(3, None),
         Err(ProtoError::ResourceLimitExceeded(_))
     ));
+    c.release_batch(3);
 
     // Single node with enough memory & slots but insufficient scratch -> InsufficientTemporaryDisk.
     c.nodes.lock().unwrap().remove(&3);
@@ -3553,10 +3602,39 @@ fn joint_multinode_hard_rejection_and_scratch_only_error() {
         exact: true,
     });
     c.scheduler.lock().unwrap().submit(b2, TaskPriority::Normal);
+    assert!(c.allocate(2, None).unwrap().is_none());
+    assert_eq!(
+        c.scheduler.lock().unwrap().batches[&2].blocked_reason,
+        Some(BlockedReason::TemporaryDisk)
+    );
+    let mut immediate = batch(4, 4, Arc::new(Input::new(seeds(1), None).unwrap()));
+    immediate.explicit_demand = c.scheduler.lock().unwrap().batches[&2].explicit_demand;
+    immediate.task_id = WorkloadId::StrategyCompile(4);
+    c.scheduler
+        .lock()
+        .unwrap()
+        .submit(immediate, TaskPriority::Normal);
     assert!(matches!(
-        c.allocate(2, None),
+        c.allocate(4, None),
         Err(ProtoError::InsufficientTemporaryDisk(_))
     ));
+    c.nodes
+        .lock()
+        .unwrap()
+        .get_mut(&2)
+        .unwrap()
+        .telemetry
+        .scratch_available_bytes = 2048 * MIB;
+    c.nodes
+        .lock()
+        .unwrap()
+        .get_mut(&2)
+        .unwrap()
+        .telemetry
+        .scratch_total_bytes = 4096 * MIB;
+    let (attempt, _rx) = c.allocate(1, None).unwrap().unwrap();
+    assert_eq!(attempt.worker, 2);
+    assert_eq!(c.scheduler.lock().unwrap().leases.len(), 1);
 }
 
 #[test]
@@ -3852,15 +3930,24 @@ fn resource_wait_tracker_persists_timeout_and_resumes_after_restart() {
         super::super::backend::ResourceWaitTracker::new(c.clone(), Some((1, 1)), "chunk:0".into());
     let start = Instant::now();
     assert!(tracker.update(Some("slot"), start).is_ok());
-    let err = tracker
+    tracker
         .update(Some("slot"), start + Duration::from_millis(50))
-        .unwrap_err();
-    assert!(matches!(err, ProtoError::ResourceLimitExceeded(_)));
+        .unwrap();
+    assert_eq!(c.load_resource_wait_ms(1, 1, "chunk:0"), 130);
+    let mut direct =
+        super::super::backend::ResourceWaitTracker::new(c.clone(), None, "direct".into());
+    direct.update(Some("memory"), start).unwrap();
+    assert!(matches!(
+        direct.update(Some("memory"), start + Duration::from_millis(125)),
+        Err(ProtoError::ResourceLimitExceeded(_))
+    ));
     assert!(
         tracker
             .update(None, start + Duration::from_millis(60))
             .is_ok()
     );
+    assert_eq!(c.load_resource_wait_ms(1, 1, "chunk:0"), 140);
+    tracker.resolved();
     assert_eq!(c.load_resource_wait_ms(1, 1, "chunk:0"), 0);
 }
 
@@ -4373,7 +4460,8 @@ fn ordered_combine_shards_enforce_slot_expose_parallelism_and_use_fold_seed_cost
                 fold_end: (idx + 1) * 4,
                 total_folds: 12,
             });
-            g.ready.insert(idx, (req, 1024));
+            g.ready
+                .insert(idx, crate::cluster::batch::ReadyItem::new(req).unwrap());
         }
         g.enqueued = 3;
         g.closed = true;
@@ -4399,9 +4487,12 @@ fn ordered_combine_shards_enforce_slot_expose_parallelism_and_use_fold_seed_cost
         pinned_worker: None,
         bytes: 3072,
         blocked_reason: None,
+        shortage: None,
         wait_started_at: None,
         hard_error: None,
         explicit_demand: None,
+        market: Default::default(),
+        matrices: Default::default(),
     };
     c.scheduler.lock().unwrap().submit(b, TaskPriority::Normal);
 
@@ -4505,3 +4596,4 @@ fn linear_combine_routes_without_lightgbm_and_uses_separate_cost_bucket() {
     assert_eq!(lin_bucket.cold(), ("fold", 1.0));
     assert_eq!(lgbm_bucket, CostBucket::CombineFoldSeed);
 }
+mod screen_adaptive;

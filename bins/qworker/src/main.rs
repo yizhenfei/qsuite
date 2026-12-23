@@ -414,8 +414,9 @@ impl Worker {
         reports: &SessionReports,
         queued: Instant,
     ) -> Result<(), ProtoError> {
+        let started = Instant::now();
         let mut stats = ChunkExecStats {
-            queue_wait_ms: queued.elapsed().as_millis() as u64,
+            queue_wait_ms: started.duration_since(queued).as_millis() as u64,
             ..Default::default()
         };
         let result = catch_unwind(AssertUnwindSafe(|| {
@@ -506,6 +507,7 @@ impl Worker {
             )
         }))
         .unwrap_or(Err(ProtoError::Invalid("compute task panicked")));
+        stats.worker_elapsed_ms = started.elapsed().as_millis() as u64;
 
         if let Some(cas) = &self.cas {
             cas.check_status()?;

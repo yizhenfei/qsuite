@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import './components/TaskCenter.test.ts';
 
 import { defaultRouteForView, parseRoute, routePath } from './routes.ts';
 

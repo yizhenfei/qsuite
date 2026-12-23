@@ -1,6 +1,6 @@
 use super::*;
 use super::{
-    batch::{Input, OrderedStreamInput, result_size},
+    batch::{Input, ReadyItem, result_size},
     scheduler::{Attempt, ComputeBatch, CostBucket},
 };
 use qsuite_mining::ComputeBackend;
@@ -9,6 +9,9 @@ use std::time::Instant;
 use tokio::sync::oneshot::error::RecvError;
 
 use std::ops::Range;
+
+pub(super) mod accounting;
+use accounting::{Outcome, RequestMetrics, TaskMetrics};
 
 struct ChunkLease {
     cluster: Arc<WorkerCluster>,
@@ -50,11 +53,7 @@ enum OrderedEvent {
 
 #[allow(clippy::large_enum_variant)]
 enum ProducerMsg {
-    Item {
-        idx: usize,
-        req: ComputeRequest,
-        bytes: usize,
-    },
+    Item { idx: usize, item: ReadyItem },
     Error(ProtoError),
     Done,
 }
@@ -82,38 +81,67 @@ impl Drop for BackpressureGuard<'_> {
 struct BatchAccounting {
     cluster: Arc<WorkerCluster>,
     kind: CostBucket,
-    task: Option<(i64, i64)>,
+    task: Option<TaskMetrics>,
     samples: Vec<ChunkExecStats>,
     core_secs: f64,
 }
 
 impl BatchAccounting {
     fn flush(&mut self) {
-        if !self.samples.is_empty() || self.core_secs > 0. {
-            let samples = std::mem::take(&mut self.samples);
-            let core_secs = std::mem::take(&mut self.core_secs);
-            self.cluster
-                .record(self.kind, &samples, self.task, core_secs);
+        // Zero-CPU rejections can be frequent. Coalesce them until a normal
+        // cost flush, a periodic checkpoint or the end of this batch.
+        if !self.samples.is_empty()
+            || self.core_secs > 0.
+            || self.task.as_ref().is_some_and(TaskMetrics::due)
+        {
+            self.persist();
+        }
+    }
+    fn persist(&mut self) {
+        self.cluster
+            .record(self.kind, &self.samples, self.task.as_ref(), self.core_secs);
+        self.samples.clear();
+        self.core_secs = 0.;
+        if let Some(task) = &mut self.task {
+            task.clear();
         }
     }
     #[allow(
         clippy::float_arithmetic,
-        reason = "worker CPU time is measured in core-seconds"
+        reason = "accumulate worker-reported core-seconds"
     )]
-    fn add(&mut self, stats: ChunkExecStats) {
+    fn add(
+        &mut self,
+        request: RequestMetrics<'_>,
+        outcome: Outcome,
+        reply: Option<ChunkExecStats>,
+    ) {
+        request.log(self.task.as_ref(), outcome, reply);
+        let stats = reply.unwrap_or_default();
+        let stage = self
+            .task
+            .as_mut()
+            .map(|task| task.add(request, outcome, stats));
         if stats.compute_core_secs.is_finite() && stats.compute_core_secs > 0. {
             self.core_secs += stats.compute_core_secs;
+            if let Some(stage) = stage {
+                stage.compute_core_secs += stats.compute_core_secs;
+                if !stats.is_cpu_time_exact {
+                    stage.estimated_core_secs += stats.compute_core_secs;
+                }
+            }
         }
     }
 }
 
 impl Drop for BatchAccounting {
     fn drop(&mut self) {
-        self.flush();
+        self.persist();
     }
 }
 
 struct WorkerWait {
+    id: u64,
     cluster: Arc<WorkerCluster>,
     task: Option<(i64, i64)>,
     on_waiting: Option<Arc<dyn Fn(bool) + Send + Sync>>,
@@ -128,74 +156,21 @@ impl WorkerWait {
         }
         let was_waiting = self.reason.is_some();
         let is_waiting = next.is_some();
-        let prev = std::mem::replace(&mut self.reason, next);
+        self.reason = next;
         if was_waiting != is_waiting
             && let Some(callback) = &self.on_waiting
         {
             callback(is_waiting);
         }
-        self.persist(prev, next);
-    }
-
-    fn persist(
-        &self,
-        prev: Option<qsuite_storage::tasks::WaitReason>,
-        next: Option<qsuite_storage::tasks::WaitReason>,
-    ) {
-        let Some((task_id, run_epoch)) = self.task else {
-            return;
-        };
-        let now = crate::store::timestamp(Utc::now());
-        if let Err(error) = self
-            .cluster
-            .pool
-            .write_tx(|tx| -> qsuite_storage::Result<()> {
-                match next.map(qsuite_storage::tasks::WaitReason::as_str) {
-                    Some(reason) => {
-                        tx.execute(
-                            "UPDATE tasks
-                             SET wait_reason = ?1,
-                                 wait_started_at = CASE WHEN wait_reason IS ?1 THEN wait_started_at ELSE ?2 END,
-                                 updated_at = ?2
-                             WHERE task_id = ?3
-                               AND run_epoch = ?4
-                               AND status = 'running'
-                               AND wait_reason IS NOT ?1",
-                            rusqlite::params![reason, now, task_id, run_epoch],
-                        )?;
-                    }
-                    None => {
-                        tx.execute(
-                            "UPDATE tasks
-                             SET wait_reason = NULL,
-                                 wait_started_at = NULL,
-                                 updated_at = ?1
-                             WHERE task_id = ?2
-                               AND run_epoch = ?3
-                               AND status = 'running'
-                               AND (?4 IS NULL OR wait_reason = ?4)",
-                            rusqlite::params![
-                                now,
-                                task_id,
-                                run_epoch,
-                                prev.map(qsuite_storage::tasks::WaitReason::as_str)
-                            ],
-                        )?;
-                    }
-                }
-                Ok(())
-            })
-        {
-            tracing::warn!(%error, task_id, ?next, "failed to persist task wait_reason");
+        if let Some(task) = self.task {
+            self.cluster.project_wait(task, self.id, next);
         }
     }
 }
 
 impl Drop for WorkerWait {
     fn drop(&mut self) {
-        if let Some(prev) = self.reason.take() {
-            self.persist(Some(prev), None);
-        }
+        self.set(None);
     }
 }
 
@@ -219,6 +194,8 @@ pub(super) struct ResourceWaitTracker {
     active_since: Option<Instant>,
     last_saved: Option<Instant>,
     last_reason: Option<&'static str>,
+    alerted: bool,
+    suspended: HashSet<String>,
 }
 
 impl ResourceWaitTracker {
@@ -238,6 +215,8 @@ impl ResourceWaitTracker {
             active_since: None,
             last_saved: None,
             last_reason: None,
+            alerted: false,
+            suspended: HashSet::new(),
         }
     }
     pub(super) fn update(
@@ -247,18 +226,11 @@ impl ResourceWaitTracker {
     ) -> Result<(), ProtoError> {
         let is_resource_wait = matches!(
             waiting_reason,
-            Some("slot" | "temporary_disk" | "memory" | "backoff")
+            Some("slot" | "temporary_disk" | "memory" | "backoff" | "worker")
         );
         if !is_resource_wait {
-            if self.active_since.is_some() || self.elapsed_ms > 0 {
-                self.active_since = None;
-                self.last_saved = None;
-                self.last_reason = None;
-                self.elapsed_ms = 0;
-                if let Some((tid, ep)) = self.task {
-                    self.cluster.clear_resource_wait(tid, ep, &self.chunk_key);
-                }
-            }
+            // Exclude probe time, but retain past waits until useful progress.
+            self.flush_at(now);
             return Ok(());
         }
         let since = *self.active_since.get_or_insert(now);
@@ -278,21 +250,60 @@ impl ResourceWaitTracker {
             self.last_saved = Some(now);
         }
         let timeout = self.cluster.resource_wait_timeout();
-        if total_ms >= timeout.as_millis() as u64 {
+        if !self.alerted && total_ms >= timeout.as_millis() as u64 {
             let reason = waiting_reason.unwrap_or("memory");
             let snapshot = self.cluster.resource_snapshot_summary();
-            return Err(ProtoError::ResourceLimitExceeded(format!(
-                "resource wait timeout after {}ms (limit={}ms, reason={reason}, chunk={}): {snapshot}",
-                total_ms,
-                timeout.as_millis(),
-                self.chunk_key
-            )));
+            let Some((tid, ep)) = self.task else {
+                return Err(ProtoError::ResourceLimitExceeded(format!(
+                    "resource wait timeout after {}ms (limit={}ms, reason={reason}, chunk={}): {snapshot}",
+                    total_ms,
+                    timeout.as_millis(),
+                    self.chunk_key
+                )));
+            };
+            self.alerted = true;
+            self.cluster
+                .save_resource_wait_ms(tid, ep, &self.chunk_key, total_ms, waiting_reason);
+            tracing::warn!(task_id = tid, run_epoch = ep, chunk = %self.chunk_key, reason,
+                elapsed_wait_ms = total_ms, %snapshot, "task still waiting for capacity");
         }
         Ok(())
+    }
+    fn saved(&self) -> bool {
+        self.last_saved.is_some() || self.elapsed_ms > 0
+    }
+    fn progressed(&mut self, kind: ComputeKind, index: usize) {
+        if !self.saved() && self.suspended.is_empty() {
+            return;
+        }
+        let key = format!("{kind:?}:{index}");
+        if key == self.chunk_key {
+            self.resolved();
+        } else if self.suspended.remove(&key)
+            && let Some((task_id, epoch)) = self.task
+        {
+            self.cluster.clear_resource_wait(task_id, epoch, &key);
+        }
+    }
+    pub(super) fn resolved(&mut self) {
+        if self.saved()
+            && let Some((tid, ep)) = self.task
+        {
+            self.cluster.clear_resource_wait(tid, ep, &self.chunk_key);
+        }
+        self.active_since = None;
+        self.last_saved = None;
+        self.last_reason = None;
+        self.elapsed_ms = 0;
+        self.alerted = false;
     }
     fn reset_chunk(&mut self, next_chunk_key: String) {
         if self.chunk_key != next_chunk_key {
             self.flush();
+            if self.saved() {
+                self.suspended.insert(self.chunk_key.clone());
+            }
+            self.suspended.remove(&next_chunk_key);
             self.chunk_key = next_chunk_key;
             self.elapsed_ms = self
                 .task
@@ -301,11 +312,14 @@ impl ResourceWaitTracker {
             self.active_since = None;
             self.last_saved = None;
             self.last_reason = None;
+            self.alerted = false;
         }
     }
     fn flush(&mut self) {
+        self.flush_at(Instant::now());
+    }
+    fn flush_at(&mut self, now: Instant) {
         if let Some(since) = self.active_since.take() {
-            let now = Instant::now();
             self.elapsed_ms = self
                 .elapsed_ms
                 .saturating_add(now.saturating_duration_since(since).as_millis() as u64);
@@ -365,19 +379,25 @@ struct Dispatch {
 type AttemptResult = (
     Attempt,
     Result<Result<Reply, RecvError>, tokio::time::error::Elapsed>,
+    Instant,
 );
 impl Dispatch {
     fn accounting(&self, kind: impl Into<CostBucket>) -> BatchAccounting {
         BatchAccounting {
             cluster: self.cluster.clone(),
             kind: kind.into(),
-            task: self.workload.task_id().zip(self.epoch),
+            task: self
+                .workload
+                .task_id()
+                .zip(self.epoch)
+                .map(TaskMetrics::new),
             samples: Vec::new(),
             core_secs: 0.,
         }
     }
-    fn worker_wait(&self) -> WorkerWait {
+    fn worker_wait(&self, id: u64) -> WorkerWait {
         WorkerWait {
+            id,
             cluster: self.cluster.clone(),
             task: self.workload.task_id().zip(self.epoch),
             on_waiting: self.on_waiting.clone(),
@@ -449,6 +469,20 @@ impl Dispatch {
             return Err(ProtoError::TooLarge);
         }
         let (run_epoch, priority) = self.context()?;
+        // Validate and sum all fingerprint lengths once, before locking the scheduler.
+        let explicit_demand = if let ComputeRequest::CurateScreen(frame) = &input.payload {
+            Some(scheduler::ResourceDemand {
+                memory_mb: frame.private_memory_bytes()?.div_ceil(1024 * 1024),
+                ..Default::default()
+            })
+        } else {
+            None
+        };
+        let market = self
+            .manifest_pin
+            .as_deref()
+            .map(ManifestPin::shape)
+            .unwrap_or_default();
         self.epoch = Some(run_epoch);
         let cluster = &self.cluster;
         let batch_id = cluster.next_id();
@@ -490,9 +524,12 @@ impl Dispatch {
                             delivered: 0,
                             screen_group,
                             blocked_reason: None,
+                            shortage: None,
                             wait_started_at: None,
                             hard_error: None,
-                            explicit_demand: None,
+                            explicit_demand,
+                            market,
+                            matrices: Default::default(),
                             input,
                         },
                         priority,
@@ -505,14 +542,22 @@ impl Dispatch {
             let _ = updates.changed().await;
         }
     }
-    fn send(&self, input: &Input, a: &Attempt) -> Result<(), ProtoError> {
+    fn send(&self, input: &Input, a: &mut Attempt) -> Result<(), ProtoError> {
+        a.started_at = Instant::now();
+        let payload = if let Some(tile) = &a.tile {
+            tile.request(input, a.chunk.range.start)?
+        } else {
+            input.slice(a.chunk.range.clone())
+        };
+        a.kind = payload.kind();
         let frame = MasterToWorker::Request {
             req_id: a.req_id,
             manifest_id: input.manifest_id.clone(),
             estimated_core_secs: Some(a.chunk.estimate),
-            payload: input.slice(a.chunk.range.clone()),
+            payload,
         }
         .encode()?;
+        let bytes = frame.len() as u64;
         let mut nodes = self.cluster.nodes.lock().unwrap();
         let Some(n) = nodes.get_mut(&a.worker) else {
             return Ok(());
@@ -520,10 +565,15 @@ impl Dispatch {
         if !n.active() || n.hello.session_id != a.session_id {
             n.complete(a.req_id, self.cluster.grace);
             self.cluster.updates.send_replace(());
-        } else if n.tx.send((a.req_id, WsMessage::Binary(frame))).is_err() {
+            return Ok(());
+        }
+        if n.tx.send((a.req_id, WsMessage::Binary(frame))).is_err() {
             nodes.remove(&a.worker);
             self.cluster.changed();
-        } else if let WorkloadId::MiningJob(job) = self.workload
+            return Ok(());
+        }
+        a.request_bytes = bytes;
+        if let WorkloadId::MiningJob(job) = self.workload
             && let Some(last) = self.cluster.last_job_workers.lock().unwrap().get_mut(&job)
         {
             if last.batch != a.batch_id {
@@ -560,56 +610,101 @@ impl Dispatch {
             self.cluster.updates.send_replace(());
             return Ok(());
         }
-        if matches!(
-            error,
-            ProtoError::ResourceLimitExceeded(_) | ProtoError::InsufficientTemporaryDisk(_)
-        ) {
-            return Err(error);
+        // A worker's ResourceLimitExceeded is a fixed output/cell cap (e.g.
+        // score export). Adding RAM cannot make that request valid.
+        let memory = matches!(error, ProtoError::InsufficientMemory(_));
+        let disk = matches!(error, ProtoError::InsufficientTemporaryDisk(_));
+        let busy = matches!(error, ProtoError::ResourceBusy(_));
+        let capacity = memory || disk || busy;
+        c.avoid = Some(a.worker);
+        c.memory_retry = memory;
+        let base = self.cluster.retry_backoff_base();
+        if memory || timed_out || matches!(error, ProtoError::TooLarge) {
+            if batch.shrink_matrix(c.range.start, memory) {
+                if memory
+                    && a.requested_mb > 0
+                    && let Some(plan) = batch.matrices.get_mut(&c.range.start)
+                {
+                    plan.record_refusal(a.worker, &a.session_id, a.requested_mb);
+                }
+                if batch.matrices[&c.range.start].tile().spill {
+                    c.reject(
+                        &self.cluster.nodes.lock().unwrap(),
+                        (a.worker, false),
+                        &a.session_id,
+                        scheduler::BlockedReason::Memory,
+                        Duration::from_secs(30),
+                    );
+                    c.retry_at = Instant::now();
+                } else {
+                    c.resized();
+                }
+                tracing::info!(task_id = ?self.workload.task_id(), worker = a.worker,
+                    req_id = a.req_id, range = ?c.range, tile = ?batch.matrices[&c.range.start].tile(),
+                    %error, "repartitioning correlation request");
+                batch.retries.push(c);
+                self.cluster.updates.send_replace(());
+                return Ok(());
+            }
+            if let Some(mid) = batch.input.split_point(&c.range) {
+                let try_larger = memory && c.busy_retries == 0 && {
+                    let local = self.cluster.local_enabled();
+                    self.cluster.nodes.lock().unwrap().values().any(|n| {
+                        n.usable(local)
+                            && n.hello.memory_limit_mb > a.worker_limit_mb
+                            && !n.telemetry.memory_pressure
+                            && n.hello.capabilities.supports(&batch.input.payload)
+                    })
+                };
+                if !try_larger {
+                    tracing::info!(task_id = ?self.workload.task_id(), worker = a.worker,
+                        req_id = a.req_id, kind = ?batch.input.kind(), range = ?c.range,
+                        mid, %error, "splitting rejected compute request");
+                    batch.retry_smaller(c, mid);
+                    self.cluster.updates.send_replace(());
+                    return Ok(());
+                }
+            }
         }
-        if matches!(error, ProtoError::ResourceBusy(_)) {
+        if capacity {
+            if !busy && self.workload.task_id().is_none() {
+                return Err(error);
+            }
             c.busy_retries = c.busy_retries.saturating_add(1);
-            c.busy_retry = true;
-            c.memory_retry = false;
-            c.avoid = Some(a.worker);
-            let base = self.cluster.retry_backoff_base();
-            c.retry_at =
-                Instant::now() + resource_backoff(base, c.busy_retries, a.attempt_id ^ c.chunk_id);
+            let delay = resource_backoff(base, c.busy_retries, a.attempt_id ^ c.chunk_id);
+            if busy {
+                c.retry_at = Instant::now() + delay;
+            } else {
+                let reason = if disk {
+                    scheduler::BlockedReason::TemporaryDisk
+                } else {
+                    scheduler::BlockedReason::Memory
+                };
+                if memory {
+                    c.min_memory_mb = c
+                        .min_memory_mb
+                        .max(a.worker_limit_mb.saturating_mul(5).div_ceil(4));
+                }
+                // The restriction is local to the declining session. New
+                // capacity can run the request immediately.
+                c.reject(
+                    &self.cluster.nodes.lock().unwrap(),
+                    (a.worker, a.tile.as_ref().is_some_and(|t| t.spill)),
+                    &a.session_id,
+                    reason,
+                    delay.max(Duration::from_secs(30)),
+                );
+                c.retry_at = Instant::now();
+                self.cluster.scale_wake.notify_one();
+            }
+            tracing::warn!(task_id = ?self.workload.task_id(), worker = a.worker,
+                req_id = a.req_id, kind = ?batch.input.kind(), range = ?c.range,
+                tile = ?a.tile, declines = c.busy_retries, %error, "waiting for compute capacity");
             batch.retries.push(c);
             self.cluster.updates.send_replace(());
             return Ok(());
         }
-        c.busy_retry = false;
         c.failures += 1;
-        c.avoid = Some(a.worker);
-        c.memory_retry = matches!(error, ProtoError::InsufficientMemory(_));
-        if c.memory_retry {
-            let bumped = a.memory.saturating_mul(5).div_ceil(4);
-            c.min_memory_mb = c.min_memory_mb.max(bumped);
-        }
-        if c.memory_retry || timed_out || matches!(error, ProtoError::TooLarge) {
-            let mid = batch.input.split_point(&c.range);
-            let try_larger = c.memory_retry && c.failures == 1 && mid.is_some() && {
-                let local = self.cluster.local_enabled();
-                self.cluster.nodes.lock().unwrap().values().any(|n| {
-                    n.usable(local)
-                        && n.hello.memory_limit_mb > a.memory
-                        && !n.telemetry.memory_pressure
-                        && if let Some(spec) = batch.input.ordered_spec(c.range.start) {
-                            n.hello.capabilities.supports_ordered_item(&spec)
-                        } else {
-                            n.hello.capabilities.supports(&batch.input.payload)
-                        }
-                })
-            };
-            tracing::warn!(task_id = ?self.workload.task_id(), worker = a.worker,
-                kind = ?batch.input.kind(), range = ?c.range, attempt = c.failures,
-                split = mid.is_some() && !try_larger, %error, "worker rejected chunk");
-            if !try_larger && let Some(mid) = mid {
-                batch.retry_smaller(c, mid);
-                self.cluster.updates.send_replace(());
-                return Ok(());
-            }
-        }
         if c.failures >= 3
             && let Some(id) = self.workload.task_id()
         {
@@ -623,7 +718,6 @@ impl Dispatch {
         if c.failures >= 4 {
             return Err(error);
         }
-        let base = self.cluster.retry_backoff_base();
         c.retry_at = Instant::now()
             + resource_backoff(
                 base,
@@ -631,10 +725,7 @@ impl Dispatch {
                 a.attempt_id ^ c.chunk_id,
             );
         match error {
-            ProtoError::InsufficientMemory(_) if c.failures == 1 => c.retry_at = Instant::now(),
-            ProtoError::InsufficientMemory(_)
-            | ProtoError::ManifestMismatch(_)
-            | ProtoError::Storage(_) => {}
+            ProtoError::ManifestMismatch(_) | ProtoError::Storage(_) => {}
             _ => return Err(error),
         }
         batch.retries.push(c);
@@ -647,10 +738,13 @@ impl Dispatch {
         input: &Input,
         output: &mut ReadyChunks,
         accounting: &mut BatchAccounting,
+        wait_tracker: &mut ResourceWaitTracker,
     ) -> Result<(), ProtoError> {
-        let (a, result) = done;
+        let (a, result, finished_at) = done;
+        let request = RequestMetrics::attempt(&a, finished_at);
         let (response, stats) = match result {
             Err(_) => {
+                accounting.add(request, Outcome::Timeout, None);
                 if let Some(n) = self.cluster.nodes.lock().unwrap().get_mut(&a.worker)
                     && let Some(p) = n.pending.get_mut(&a.req_id)
                 {
@@ -666,6 +760,7 @@ impl Dispatch {
                 );
             }
             Ok(Err(_)) => {
+                accounting.add(request, Outcome::Disconnected, None);
                 return self.retry(
                     a,
                     ProtoError::Storage("worker disconnected".into()),
@@ -676,21 +771,70 @@ impl Dispatch {
             }
             Ok(Ok(reply)) => reply,
         };
-        accounting.add(stats);
         let response = match response {
             Ok(o) => o,
-            Err(e) => return self.retry(a, wire_error(e), stats, true, false),
+            Err(e) => {
+                accounting.add(request, Outcome::Worker(e.kind), Some(stats));
+                return self.retry(a, wire_error(e), stats, true, false);
+            }
         };
+        let result = self.accept(&a, input, output, accounting, response, stats);
+        if result.is_ok() {
+            wait_tracker.progressed(input.kind(), a.chunk.range.start);
+        }
+        let outcome = match result {
+            Ok(()) => Outcome::Success,
+            Err(ProtoError::Cancelled) => Outcome::Cancelled,
+            Err(_) => Outcome::AcceptanceFailed,
+        };
+        accounting.add(request, outcome, Some(stats));
+        result
+    }
+
+    fn accept(
+        &self,
+        a: &Attempt,
+        input: &Input,
+        output: &mut ReadyChunks,
+        accounting: &mut BatchAccounting,
+        response: ComputeResponse,
+        stats: ChunkExecStats,
+    ) -> Result<(), ProtoError> {
         self.context()?;
         input.validate(a.chunk.range.clone(), &response)?;
-        let bytes = result_size(&response)?;
+        let mut bytes = result_size(&response)?;
         let mut scheduler = self.cluster.scheduler.lock().unwrap();
-        if !scheduler.settle(&a, stats, true, true) {
+        if !scheduler.settle(a, stats, true, true) {
             return Ok(());
         }
         if !scheduler.batches[&a.batch_id].streaming && !scheduler.fits(self.workload, bytes, false)
         {
             return Err(ProtoError::TooLarge);
+        }
+        let mut response = response;
+        if let Some(tile) = &a.tile {
+            let batch = scheduler.batches.get_mut(&a.batch_id).unwrap();
+            let idx = a.chunk.range.start;
+            let plan = batch.matrices.get_mut(&idx).expect("active submatrix");
+            let completed = stats.completed_units == response.completed_units(tile.units());
+            let result = plan.accept(input, idx, response)?;
+            if completed && stats.completed_units > 0 {
+                accounting.samples.push(stats);
+            }
+            if let Some(assembled) = result {
+                response = assembled;
+                batch.bytes = batch.bytes.saturating_sub(plan.bytes);
+                batch.matrices.remove(&idx);
+                bytes = result_size(&response)?;
+            } else {
+                plan.bytes = plan.bytes.saturating_add(bytes);
+                batch.bytes = batch.bytes.saturating_add(bytes);
+                let mut next = a.chunk.clone();
+                next.resized();
+                batch.retries.push(next);
+                self.cluster.updates.send_replace(());
+                return Ok(());
+            }
         }
         let freed_input = if input.is_ordered() {
             input.release_ordered_item(a.chunk.range.start)
@@ -707,7 +851,8 @@ impl Dispatch {
         }
         // Ordered inputs have a placeholder payload. Validate the actual
         // item's work (e.g. correlation pairs), not the placeholder's one unit.
-        if stats.completed_units > 0
+        if a.tile.is_none()
+            && stats.completed_units > 0
             && stats.completed_units == response.completed_units(input.units(a.chunk.range.clone()))
         {
             accounting.samples.push(stats);
@@ -862,7 +1007,7 @@ impl Dispatch {
         let mut tasks = JoinSet::<AttemptResult>::new();
         let mut output = BTreeMap::new();
         let mut accounting = self.accounting(&input.payload);
-        let mut state = self.worker_wait();
+        let mut state = self.worker_wait(ticket.1);
         let mut wait_tracker =
             ResourceWaitTracker::new(cluster.clone(), state.task, format!("{:?}:0", input.kind()));
         loop {
@@ -872,6 +1017,7 @@ impl Dispatch {
                     &input,
                     &mut output,
                     &mut accounting,
+                    &mut wait_tracker,
                 )?;
             }
             accounting.flush();
@@ -918,7 +1064,7 @@ impl Dispatch {
                 if delivered != input.len() || !output.is_empty() {
                     return Err(ProtoError::Invalid("incomplete batch"));
                 }
-                let _ = wait_tracker.update(None, now);
+                wait_tracker.resolved();
                 return Ok((ticket, ordered));
             }
             if *cluster.closing.borrow() {
@@ -940,10 +1086,15 @@ impl Dispatch {
                     state.reason.map(qsuite_storage::tasks::WaitReason::as_str),
                     now,
                 )?;
-                if let Some((a, rx)) = cluster.allocate(ticket.1, progress.clone())? {
+                if let Some((mut a, rx)) = cluster.allocate(ticket.1, progress.clone())? {
                     state.set(None);
-                    let _ = wait_tracker.update(None, Instant::now());
-                    if let Err(e) = self.send(&input, &a) {
+                    wait_tracker.flush();
+                    if let Err(e) = self.send(&input, &mut a) {
+                        accounting.add(
+                            RequestMetrics::attempt(&a, Instant::now()),
+                            Outcome::SendFailed,
+                            None,
+                        );
                         if let Some(n) = cluster.nodes.lock().unwrap().get_mut(&a.worker) {
                             n.complete(a.req_id, cluster.grace);
                             cluster.updates.send_replace(());
@@ -955,7 +1106,7 @@ impl Dispatch {
                     let deadline = self.timeout.take().map_or(deadline, |d| Instant::now() + d);
                     tasks.spawn(async move {
                         let reply = tokio::time::timeout_at(deadline.into(), rx).await;
-                        (a, reply)
+                        (a, reply, Instant::now())
                     });
                     tokio::task::yield_now().await;
                     continue;
@@ -964,7 +1115,7 @@ impl Dispatch {
                 self.check_pinned(pinned_worker)?;
             }
             tokio::select! {
-                Some(done)=tasks.join_next()=>self.complete(done.map_err(std::io::Error::other)?,&input,&mut output,&mut accounting)?,
+                Some(done)=tasks.join_next()=>self.complete(done.map_err(std::io::Error::other)?,&input,&mut output,&mut accounting,&mut wait_tracker)?,
                 _=updates.changed()=>{},
                 _=tokio::time::sleep(Duration::from_millis(100)),if pending=>{},
             }
@@ -989,7 +1140,7 @@ impl Dispatch {
         let mut progress_tasks = JoinSet::<()>::new();
         let mut output = BTreeMap::new();
         let mut accounting = self.accounting(kind);
-        let mut state = self.worker_wait();
+        let mut state = self.worker_wait(ticket.1);
         let mut wait_tracker =
             ResourceWaitTracker::new(cluster.clone(), state.task, format!("{kind:?}:0"));
         let mut producer_closed = false;
@@ -1015,12 +1166,13 @@ impl Dispatch {
         loop {
             while let Ok(msg) = producer_rx.try_recv() {
                 match msg {
-                    ProducerMsg::Item { idx, req, bytes } => {
-                        let work_units = req.estimated_units().max(1);
+                    ProducerMsg::Item { idx, item } => {
+                        let bytes = item.bytes;
+                        let work_units = item.request.estimated_units().max(1);
                         let mut scheduler = cluster.scheduler.lock().unwrap();
                         if let Some(ordered) = &input.ordered {
                             let mut guard = ordered.lock().unwrap();
-                            guard.ready.insert(idx, (req, bytes));
+                            guard.ready.insert(idx, item);
                             if idx + 1 > guard.enqueued {
                                 guard.enqueued = idx + 1;
                             }
@@ -1062,13 +1214,20 @@ impl Dispatch {
                 if active_attempts.get(&idx) == Some(&attempt_id) {
                     active_attempts.remove(&idx);
                 }
-                if let Err(err) = self.complete(done, &input, &mut output, &mut accounting) {
+                if let Err(err) = self.complete(
+                    done,
+                    &input,
+                    &mut output,
+                    &mut accounting,
+                    &mut wait_tracker,
+                ) {
                     if matches!(err, ProtoError::Cancelled) || is_fatal_cancel {
                         return Err(ProtoError::Cancelled);
                     }
                     let freed = input.release_ordered_item(idx);
                     if let Some(b) = cluster.scheduler.lock().unwrap().batches.get_mut(&ticket.1) {
-                        b.bytes = b.bytes.saturating_sub(freed);
+                        let parts = b.matrices.remove(&idx).map_or(0, |p| p.bytes);
+                        b.bytes = b.bytes.saturating_sub(freed).saturating_sub(parts);
                     }
                     item_errors.insert(idx, err);
                 }
@@ -1173,7 +1332,7 @@ impl Dispatch {
                 if delivered_count != total {
                     return Err(ProtoError::Invalid("incomplete ordered stream"));
                 }
-                let _ = wait_tracker.update(None, now);
+                wait_tracker.resolved();
                 return Ok(());
             }
             if *cluster.closing.borrow() {
@@ -1196,13 +1355,18 @@ impl Dispatch {
                     now,
                 )?;
                 let (ptx, mut prx) = mpsc::unbounded_channel();
-                if let Some((a, rx)) = cluster.allocate(ticket.1, Some(ptx))? {
+                if let Some((mut a, rx)) = cluster.allocate(ticket.1, Some(ptx))? {
                     state.set(None);
-                    let _ = wait_tracker.update(None, Instant::now());
+                    wait_tracker.flush();
                     let idx = a.chunk.range.start;
                     let attempt_id = a.attempt_id;
                     active_attempts.insert(idx, attempt_id);
-                    if let Err(e) = self.send(&input, &a) {
+                    if let Err(e) = self.send(&input, &mut a) {
+                        accounting.add(
+                            RequestMetrics::attempt(&a, Instant::now()),
+                            Outcome::SendFailed,
+                            None,
+                        );
                         active_attempts.remove(&idx);
                         if let Some(n) = cluster.nodes.lock().unwrap().get_mut(&a.worker) {
                             n.complete(a.req_id, cluster.grace);
@@ -1239,7 +1403,7 @@ impl Dispatch {
                     let deadline = self.timeout.take().map_or(deadline, |d| Instant::now() + d);
                     tasks.spawn(async move {
                         let reply = tokio::time::timeout_at(deadline.into(), rx).await;
-                        (a, reply)
+                        (a, reply, Instant::now())
                     });
                     tokio::task::yield_now().await;
                     continue;
@@ -1248,12 +1412,13 @@ impl Dispatch {
             tokio::select! {
                 Some(msg) = producer_rx.recv(), if !producer_closed => {
                     match msg {
-                        ProducerMsg::Item { idx, req, bytes } => {
-                            let work_units = req.estimated_units().max(1);
+                        ProducerMsg::Item { idx, item } => {
+                            let bytes = item.bytes;
+                            let work_units = item.request.estimated_units().max(1);
                             let mut scheduler = cluster.scheduler.lock().unwrap();
                             if let Some(ordered) = &input.ordered {
                                 let mut guard = ordered.lock().unwrap();
-                                guard.ready.insert(idx, (req, bytes));
+                                guard.ready.insert(idx, item);
                                 if idx + 1 > guard.enqueued {
                                     guard.enqueued = idx + 1;
                                 }
@@ -1293,13 +1458,14 @@ impl Dispatch {
                     if active_attempts.get(&idx) == Some(&attempt_id) {
                         active_attempts.remove(&idx);
                     }
-                    if let Err(err) = self.complete(done, &input, &mut output, &mut accounting) {
+                    if let Err(err) = self.complete(done, &input, &mut output, &mut accounting, &mut wait_tracker) {
                         if matches!(err, ProtoError::Cancelled) || is_fatal_cancel {
                             return Err(ProtoError::Cancelled);
                         }
                         let freed = input.release_ordered_item(idx);
                         if let Some(b) = cluster.scheduler.lock().unwrap().batches.get_mut(&ticket.1) {
-                            b.bytes = b.bytes.saturating_sub(freed);
+                            let parts = b.matrices.remove(&idx).map_or(0, |p| p.bytes);
+                            b.bytes = b.bytes.saturating_sub(freed).saturating_sub(parts);
                         }
                         item_errors.insert(idx, err);
                     }
@@ -1418,6 +1584,7 @@ impl ClusterComputeBackend {
                 }
             }
             let req_id = cluster.next_id();
+            let started_at = Instant::now();
             let frame = MasterToWorker::Request {
                 req_id,
                 manifest_id: None,
@@ -1425,6 +1592,7 @@ impl ClusterComputeBackend {
                 payload: ComputeRequest::FinalizeRound(req),
             }
             .encode()?;
+            let request_bytes = frame.len() as u64;
             let (reply, rx) = oneshot::channel();
             let mut nodes = cluster.nodes.lock().unwrap();
             let Some(n) = nodes
@@ -1448,29 +1616,28 @@ impl ClusterComputeBackend {
                     load: None,
                 },
             );
+            let session = n.hello.session_id.clone();
             let cluster = cluster.clone();
             tasks.spawn(async move {
-                match timeout(Duration::from_secs(60), rx).await {
-                    Ok(Ok(reply)) => Ok(Some(reply)),
-                    Ok(Err(_)) if pinned_worker.is_some() => Err(ProtoError::Storage(format!(
-                        "pinned worker {id} unavailable"
-                    ))),
-                    Ok(Err(_)) => Ok(None),
-                    Err(_) => {
-                        if let Some(n) = cluster.nodes.lock().unwrap().get_mut(&id) {
-                            n.complete(req_id, cluster.grace);
-                            cluster.updates.send_replace(());
-                        }
-                        Err(ProtoError::Storage("finalize timed out".into()))
-                    }
+                let reply = timeout(Duration::from_secs(60), rx).await;
+                let elapsed = started_at.elapsed();
+                if reply.is_err()
+                    && let Some(n) = cluster.nodes.lock().unwrap().get_mut(&id)
+                {
+                    n.complete(req_id, cluster.grace);
+                    cluster.updates.send_replace(());
                 }
+                (id, session, req_id, request_bytes, elapsed, reply)
             });
         }
         while let Some(out) = tasks.join_next().await {
-            if let Some((result, stats)) = out.map_err(std::io::Error::other)?? {
-                accounting.add(stats);
-                result.map_err(wire_error)?;
-            }
+            let (id, session, req_id, bytes, elapsed, reply) =
+                out.map_err(std::io::Error::other)?;
+            accounting.finalize_reply(
+                RequestMetrics::finalize(id, &session, req_id, bytes, elapsed),
+                reply,
+                pinned_worker.is_some(),
+            )?;
         }
         self.finalized = true;
         self.dispatch.affinity = None;
@@ -1502,7 +1669,19 @@ impl ClusterComputeBackend {
                 self.dispatch.scope.clone_from(&batch.panel_scope);
             }
             ComputeRequest::RunBacktest(bt) => {
-                self.dispatch.scope = bt.affinity_scope();
+                let exact = bt.affinity_scope_for_manifest(self.dispatch.manifest.as_deref());
+                let local = self.dispatch.cluster.local_enabled();
+                let nodes = self.dispatch.cluster.nodes.lock().unwrap();
+                self.dispatch.scope = bt.preferred_affinity_scope(
+                    exact,
+                    nodes
+                        .values()
+                        .filter(|n| {
+                            n.usable(local)
+                                && n.hello.capabilities.target_abi == bt.plugin_target_abi
+                        })
+                        .flat_map(|n| &n.telemetry.warm_scopes),
+                );
             }
             ComputeRequest::ExportFactorScores(ex) => {
                 self.dispatch.scope = ex.affinity_scope();
@@ -1721,7 +1900,7 @@ impl ClusterComputeBackend {
                 tokio::select! {
                     biased;
                     _ = aborted => {},
-                    Ok(_) = cancel.wait_for(|v| *v) => {},
+                    Ok(()) = cancelled(&mut cancel) => {},
                     _ = work => {}
                 }
             })
@@ -1736,7 +1915,8 @@ impl ClusterComputeBackend {
             let next = handle.block_on(async {
                 tokio::select! {
                     biased;
-                    Ok(_) = cancel.wait_for(|v| *v) => Err(ProtoError::Cancelled),
+                    Ok(()) = cancelled(&mut cancel) => Err(ProtoError::Cancelled),
+                    _ = stopped(stop, &self.dispatch.drain) => Err(ProtoError::Cancelled),
                     chunk = rx.recv() => chunk.transpose(),
                 }
             });
@@ -1827,7 +2007,7 @@ impl ClusterComputeBackend {
                 tokio::select! {
                     biased;
                     _ = aborted => {},
-                    Ok(_) = cancel.wait_for(|v| *v) => {},
+                    Ok(()) = cancelled(&mut cancel) => {},
                     _ = work => {}
                 }
             })
@@ -1853,28 +2033,20 @@ impl ClusterComputeBackend {
                 if stop.load(Ordering::Acquire) {
                     break;
                 }
+                // Reserve a channel slot first. A full channel must not drop
+                // a build error or force the same formula to be compiled twice.
+                let Ok(slot) = prod_tx.try_reserve() else {
+                    break;
+                };
                 let idx = next_build;
-                match source.build_request(idx) {
-                    Ok(req) => match OrderedStreamInput::payload_bytes(&req) {
-                        Ok(bytes) => {
-                            if prod_tx
-                                .try_send(ProducerMsg::Item { idx, req, bytes })
-                                .is_ok()
-                            {
-                                next_build += 1;
-                                produced_bytes_window = produced_bytes_window.saturating_add(bytes);
-                            } else {
-                                break;
-                            }
-                        }
-                        Err(e) => {
-                            let _ = prod_tx.try_send(ProducerMsg::Error(e));
-                            producer_done = true;
-                            break;
-                        }
-                    },
+                match source.build_request(idx).and_then(ReadyItem::new) {
+                    Ok(item) => {
+                        produced_bytes_window = produced_bytes_window.saturating_add(item.bytes);
+                        slot.send(ProducerMsg::Item { idx, item });
+                        next_build += 1;
+                    }
                     Err(e) => {
-                        let _ = prod_tx.try_send(ProducerMsg::Error(e));
+                        slot.send(ProducerMsg::Error(e));
                         producer_done = true;
                         break;
                     }
@@ -1887,7 +2059,8 @@ impl ClusterComputeBackend {
             let event = handle.block_on(async {
                 tokio::select! {
                     biased;
-                    Ok(_) = cancel.wait_for(|v| *v) => Err(ProtoError::Cancelled),
+                    Ok(()) = cancelled(&mut cancel) => Err(ProtoError::Cancelled),
+                    _ = stopped(stop, &self.dispatch.drain) => Err(ProtoError::Cancelled),
                     ev = ev_rx.recv() => Ok(ev),
                 }
             });
@@ -1961,6 +2134,7 @@ impl ClusterComputeBackend {
         let runtime = self.runtime.clone();
         let _enter = runtime.as_ref().map(|h| h.enter());
         let cancel = self.cancel.clone();
+        let drain = self.dispatch.drain.clone();
         let execute = async {
             let Some(callback) = on_progress else {
                 return self.compute_on(req, pinned_worker, None).await;
@@ -1970,7 +2144,7 @@ impl ClusterComputeBackend {
             tokio::pin!(compute);
             let mut report = |p| {
                 callback(p);
-                if stop.load(Ordering::Acquire) {
+                if stop.load(Ordering::Acquire) && !drain.load(Ordering::Acquire) {
                     return Err(ProtoError::Cancelled);
                 }
                 Ok(())
@@ -1987,20 +2161,25 @@ impl ClusterComputeBackend {
                 }
             }
         };
-        run_until_cancelled(cancel, stop, execute)
+        run_until_cancelled(cancel, stop, &drain, execute)
     }
 }
 
+mod screen;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct ScreenWorkerRank {
-    untried: bool,
     is_idle: bool,
     has_free_threads: bool,
+    untried: bool,
     not_pressured: bool,
     fits_cache: bool,
     multi_thread: bool,
+    continuing: bool,
     warm_exact: bool,
+    exact_copies: std::cmp::Reverse<usize>,
     warm_delta: bool,
+    delta_cost: std::cmp::Reverse<(usize, usize)>,
     is_remote: bool,
     effective_threads: usize,
     reverse_active_threads: std::cmp::Reverse<usize>,
@@ -2034,6 +2213,9 @@ pub(super) fn rank_screen_worker(
         not_pressured: !node.telemetry.memory_pressure,
         fits_cache,
         multi_thread: effective_threads > 1,
+        continuing: false,
+        exact_copies: std::cmp::Reverse(0),
+        delta_cost: std::cmp::Reverse((0, 0)),
         warm_exact: !force_passthrough && warm_exact && fits_cache,
         warm_delta: !force_passthrough && warm_delta && fits_cache,
         is_remote: node.remote(),
@@ -2044,9 +2226,31 @@ pub(super) fn rank_screen_worker(
     }
 }
 
+// A select branch keeps its output alive while dropping the losing futures.
+// Release the watch read guard here first: a wait cleanup callback can send
+// cancellation again on this very channel.
+async fn cancelled(cancel: &mut watch::Receiver<bool>) -> Result<(), watch::error::RecvError> {
+    cancel.wait_for(|v| *v).await.map(drop)
+}
+
+// Synchronous kernel callers may flip only the borrowed stop flag. A
+// resource wait can last indefinitely without yielding a progress event.
+async fn stopped(stop: &AtomicBool, drain: &AtomicBool) {
+    while !stop.load(Ordering::Acquire) {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    // Shutdown sets drain before stop. Let an already dispatched request
+    // complete. Pending admissions see check_drain(), and explicit cancellation
+    // remains independently observable through the watch channel.
+    if drain.load(Ordering::Acquire) {
+        std::future::pending::<()>().await;
+    }
+}
+
 fn run_until_cancelled<T>(
     mut cancel: watch::Receiver<bool>,
     stop: &AtomicBool,
+    drain: &AtomicBool,
     execute: impl Future<Output = Result<T, ProtoError>>,
 ) -> Result<T, ProtoError> {
     if stop.load(Ordering::Acquire) {
@@ -2055,7 +2259,8 @@ fn run_until_cancelled<T>(
     tokio::runtime::Handle::current().block_on(async {
         tokio::select! {
             biased;
-            Ok(_) = cancel.wait_for(|v| *v) => Err(ProtoError::Cancelled),
+            Ok(()) = cancelled(&mut cancel) => Err(ProtoError::Cancelled),
+            _ = stopped(stop, drain) => Err(ProtoError::Cancelled),
             result = execute => result,
         }
     })
@@ -2140,7 +2345,8 @@ impl KernelBackend for ClusterComputeBackend {
                     completed = Some(handle.block_on(async {
                         tokio::select! {
                             biased;
-                            Ok(_) = cancel.wait_for(|v| *v) => Err(ProtoError::Cancelled),
+                            Ok(()) = cancelled(&mut cancel) => Err(ProtoError::Cancelled),
+                            _ = stopped(stop, &self.dispatch.drain) => Err(ProtoError::Cancelled),
                             out = first => out.map_err(|_| ProtoError::Invalid("exact stream closed"))?,
                         }
                     })?);
@@ -2159,6 +2365,8 @@ impl KernelBackend for ClusterComputeBackend {
         stop: &AtomicBool,
         on_chunk: &mut ScreenChunkCallback<'_>,
     ) -> Result<(), ProtoError> {
+        use qsuite_storage::tasks::WaitReason;
+
         if stop.load(Ordering::Acquire) || *self.cancel.borrow() {
             return Err(ProtoError::Cancelled);
         }
@@ -2173,28 +2381,39 @@ impl KernelBackend for ClusterComputeBackend {
         let cand_ranges =
             slice_screen_candidates(&req.candidates, &req.candidate_blobs, SCREEN_BLOB_BUDGET)?;
         let cluster = self.dispatch.cluster.clone();
-        let local = cluster.local_enabled();
         let handle = self
             .runtime
             .clone()
             .unwrap_or_else(tokio::runtime::Handle::current);
-        let mut state = self.dispatch.worker_wait();
-        let mut seen_chunks = HashSet::<(i64, u32, usize, usize, u64, u64)>::new();
+        let mut state = self.dispatch.worker_wait(group_id);
+        let mut wait_tracker =
+            ResourceWaitTracker::new(cluster.clone(), state.task, "CurateScreen:shards".into());
+        let keys: Vec<_> = req
+            .shards
+            .iter()
+            .map(|shard| {
+                screen_bucket_key(
+                    &req.domain,
+                    &req.fp_config_hash,
+                    shard.shard_id,
+                    shard.total_shards,
+                )
+            })
+            .collect();
+        let mut deltas = screen::Deltas::default();
 
         struct ShardState {
             shard: LogicalScreenShard,
-            key: String,
-            rep_budget: usize,
+            retry: screen::Retry,
             force_passthrough: bool,
             retries: usize,
             tried_workers: HashSet<u64>,
             // Active full-sync frame state when streaming frames on one worker.
-            active_worker: Option<(u64, String, bool, u64)>,
+            active_worker: Option<(u64, String)>,
             ids: Option<Vec<i64>>,
             offset: usize,
             frame_base: u64,
-            frame_intra: bool,
-            frame_chunks: Vec<LogicalScreenChunk>,
+            partial: Option<LogicalScreenChunk>,
             done: bool,
         }
 
@@ -2203,7 +2422,8 @@ impl KernelBackend for ClusterComputeBackend {
             worker_id: u64,
             session_id: String,
             cacheable: bool,
-            attempt_id: u64,
+            size: screen::FrameSize,
+            base_revision: u64,
             was_delta: bool,
             next_offset: usize,
             next_rev: u64,
@@ -2235,34 +2455,24 @@ impl KernelBackend for ClusterComputeBackend {
 
             // Track cumulative cache bytes assigned per worker within this wave so
             // tight/zero-budget nodes run Frame passthrough (new_revision: 0) cleanly.
-            let mut worker_cache_used = HashMap::<u64, u64>::new();
+            let mut worker_cache_used = HashMap::<(u64, String), u64>::new();
             let mut intra_owner_shard =
                 req.include_intra_candidates.then(|| req.shards[0].shard_id);
             let mut shards: Vec<ShardState> = req
                 .shards
                 .iter()
-                .map(|shard| {
-                    let key = screen_bucket_key(
-                        &req.domain,
-                        &req.fp_config_hash,
-                        shard.shard_id,
-                        shard.total_shards,
-                    );
-                    ShardState {
-                        shard: shard.clone(),
-                        key,
-                        rep_budget: base_rep_budget,
-                        force_passthrough: false,
-                        retries: 0,
-                        tried_workers: HashSet::new(),
-                        active_worker: None,
-                        ids: None,
-                        offset: 0,
-                        frame_base: 0,
-                        frame_intra: false,
-                        frame_chunks: Vec::new(),
-                        done: false,
-                    }
+                .map(|shard| ShardState {
+                    shard: shard.clone(),
+                    retry: screen::Retry::default(),
+                    force_passthrough: false,
+                    retries: 0,
+                    tried_workers: HashSet::new(),
+                    active_worker: None,
+                    ids: None,
+                    offset: 0,
+                    frame_base: 0,
+                    partial: None,
+                    done: false,
                 })
                 .collect();
             let mut inflight = HashSet::<usize>::new();
@@ -2275,13 +2485,14 @@ impl KernelBackend for ClusterComputeBackend {
                                   worker_id: u64,
                                   session_id: String,
                                   cacheable: bool,
-                                  attempt_id: u64,
                                   was_delta: bool,
                                   next_offset: usize,
                                   next_rev: u64,
                                   is_final: bool,
                                   batch: CurateScreenBatch|
              -> Result<(), ProtoError> {
+                let size = screen::FrameSize::new(&batch, cand_bytes)?;
+                let base_revision = batch.base_revision;
                 let input = Arc::new(Input::new(
                     ComputeRequest::CurateScreen(batch),
                     this.dispatch.manifest.clone(),
@@ -2292,7 +2503,7 @@ impl KernelBackend for ClusterComputeBackend {
                     async move {
                         let res = tokio::select! {
                             biased;
-                            Ok(_) = cancel.wait_for(|v| *v) => Err(ProtoError::Cancelled),
+                            Ok(()) = cancelled(&mut cancel) => Err(ProtoError::Cancelled),
                             out = dispatch.run(input, Some(worker_id), Some(group_id), None, None) => {
                                 out.map(|(_, results)| results)
                             }
@@ -2302,7 +2513,8 @@ impl KernelBackend for ClusterComputeBackend {
                             worker_id,
                             session_id,
                             cacheable,
-                            attempt_id,
+                            size,
+                            base_revision,
                             was_delta,
                             next_offset,
                             next_rev,
@@ -2324,122 +2536,116 @@ impl KernelBackend for ClusterComputeBackend {
                         return Ok(());
                     }
 
-                    // Assign pending shards that are not yet in flight to idle eligible workers.
-                    let mut dispatched_any = false;
-                    while let Some(pending_idx) =
-                        (0..shards.len()).find(|&i| !shards[i].done && !inflight.contains(&i))
-                    {
-                        let shard_info = &shards[pending_idx];
-                        let pick = {
-                            let nodes = cluster.nodes.lock().unwrap();
-                            let eligible = dedup_workers(&nodes, local, ComputeKind::CurateScreen);
-                            let revs = cluster.screen_revisions.lock().unwrap();
-                            let mut ranked = Vec::new();
-                            for (&wid, n) in nodes.iter() {
-                                if !eligible(n) || busy_workers.contains(&wid) {
+                    self.dispatch.check_drain()?;
+                    let mut blocked = None;
+                    // Rank pairs across the whole pending wave, so an early cold shard cannot
+                    // consume the only idle worker with a later shard already resident.
+                    let workers = screen::workers(
+                        &cluster,
+                        &req.domain,
+                        &keys,
+                        &busy_workers,
+                        &worker_cache_used,
+                    )?;
+                    loop {
+                        let now = Instant::now();
+                        let mut pick = None;
+                        for (idx, s) in shards.iter().enumerate() {
+                            if s.done || inflight.contains(&idx) {
+                                continue;
+                            }
+                            // Match shards with a unique idle replica before replicated shards.
+                            let copies = workers
+                                .iter()
+                                .filter(|w| {
+                                    w.rank.is_idle
+                                        && !busy_workers.contains(&w.id)
+                                        && w.revisions[idx] == Some(s.shard.target_revision)
+                                })
+                                .count();
+                            for w in &workers {
+                                if busy_workers.contains(&w.id) {
                                     continue;
                                 }
-                                let rev_key = (
-                                    wid,
-                                    n.hello.session_id.clone(),
-                                    req.domain.clone(),
-                                    shard_info.key.clone(),
-                                );
-                                let cached_rev = revs.get(&rev_key).copied();
-                                let warm_exact =
-                                    cached_rev == Some(shard_info.shard.target_revision);
-                                let warm_delta = cached_rev.is_some_and(|r| {
-                                    provider.delta_for(shard_info.shard.shard_id, r).is_some()
-                                });
-                                let safe_mb = if n.telemetry.memory_safe_limit_mb > 0 {
-                                    n.telemetry.memory_safe_limit_mb
-                                } else {
-                                    n.hello.memory_limit_mb.max(512)
-                                };
-                                let budget = screen_cache_budget_bytes(
-                                    n.hello.dedup_cache_limit_mb.saturating_mul(1024 * 1024),
-                                    safe_mb,
-                                    n.telemetry.memory_pressure,
-                                );
-                                let used = worker_cache_used.get(&wid).copied().unwrap_or(0);
-                                let fits_cache = budget > 0
-                                    && used.saturating_add(shard_info.shard.estimated_bytes)
-                                        <= budget;
-                                let untried = !shard_info.tried_workers.contains(&wid);
-                                let rank = rank_screen_worker(
-                                    wid,
-                                    n,
-                                    untried,
-                                    shard_info.force_passthrough,
-                                    warm_exact,
-                                    warm_delta,
-                                    fits_cache,
-                                );
-                                ranked.push((
-                                    wid,
-                                    n.hello.session_id.clone(),
-                                    cached_rev,
-                                    fits_cache,
-                                    rank,
-                                ));
-                            }
-                            if let Some((wid, session_id, cached_rev, fits_cache, rank)) =
-                                ranked.into_iter().max_by_key(|x| x.4)
-                            {
-                                // Wait for an in-flight shard of this wave instead of pinning
-                                // another shard onto a saturated worker.
-                                if !rank.is_idle && !rank.has_free_threads && !inflight.is_empty() {
-                                    Ok(None)
-                                } else {
-                                    Ok(Some((wid, session_id, cached_rev, fits_cache)))
+                                if let Some(reason) = s.retry.blocked(w, now) {
+                                    blocked = Some(reason);
+                                    continue;
                                 }
-                            } else if busy_workers.is_empty()
-                                && nodes.values().any(|n| n.usable(local))
-                            {
-                                Err(ProtoError::CapabilityUnavailable(
-                                    "no qworker supports CurateScreen".into(),
-                                ))
-                            } else {
-                                Ok(None)
+                                let mut rank = w.rank;
+                                if !rank.has_free_threads && !inflight.is_empty() {
+                                    continue;
+                                }
+                                rank.untried = !s.tried_workers.contains(&w.id);
+                                rank.continuing =
+                                    s.active_worker.as_ref().is_some_and(|(id, session)| {
+                                        *id == w.id && *session == w.session
+                                    });
+                                rank.fits_cache =
+                                    w.cache_bytes > 0 && s.shard.estimated_bytes <= w.cache_bytes;
+                                let known = w.revisions[idx].filter(|&r| r != 0);
+                                let exact = known == Some(s.shard.target_revision);
+                                let cacheable = (!s.force_passthrough || (s.offset == 0 && exact))
+                                    && rank.fits_cache
+                                    && s.shard.target_revision != 0
+                                    && (s.offset == 0 || rank.continuing);
+                                if cacheable
+                                    && s.offset == 0
+                                    && let Some(base) = known
+                                {
+                                    rank.warm_exact = exact;
+                                    if exact {
+                                        rank.exact_copies = std::cmp::Reverse(copies);
+                                    }
+                                    if !rank.warm_exact
+                                        && let Some(delta) = deltas.get(provider, &s.shard, base)
+                                    {
+                                        rank.warm_delta = true;
+                                        rank.delta_cost = std::cmp::Reverse((
+                                            delta.added_ids.len(),
+                                            delta.removed_ids.len(),
+                                        ));
+                                    }
+                                }
+                                if pick.is_none_or(|(best, _, _, _, _)| rank > best) {
+                                    pick = Some((rank, idx, w, known, cacheable));
+                                }
                             }
-                        }?;
-
-                        let Some((worker_id, session_id, known_rev, fits_cache)) = pick else {
+                        }
+                        let Some((_, pending_idx, worker, known_rev, cacheable)) = pick else {
                             break;
                         };
                         state.set(None);
-                        let cacheable = shards[pending_idx].shard.target_revision != 0
-                            && !shards[pending_idx].force_passthrough
-                            && fits_cache;
-                        let attempt_id = cluster.next_id();
+                        wait_tracker.flush();
+                        let worker_id = worker.id;
+                        let session_id = worker.session.clone();
                         let s = &mut shards[pending_idx];
-                        let is_intra_owner = intra_owner_shard == Some(s.shard.shard_id);
+                        let key = &keys[pending_idx];
+                        let is_intra_owner =
+                            s.offset == 0 && intra_owner_shard == Some(s.shard.shard_id);
 
                         // 1. Try warm bucket probe or single-frame delta when cacheable.
                         let candidate_base = known_rev.or(s.shard.probe_base_revision);
-                        let mut launched = false;
                         if cacheable
+                            && s.offset == 0
+                            && !worker.cache_empty
                             && let Some(base_rev) = candidate_base.filter(|&r| r != 0)
-                            && let Some(delta) = if base_rev == s.shard.target_revision {
-                                Some(ScreenShardDelta {
-                                    base_revision: base_rev,
-                                    added_ids: Vec::new(),
-                                    removed_ids: Vec::new(),
-                                })
-                            } else {
-                                provider.delta_for(s.shard.shard_id, base_rev)
-                            }
+                            && let Some(delta) = deltas.get(provider, &s.shard, base_rev)
                         {
                             let delta_chunk = if delta.added_ids.is_empty() {
                                 Some(ScreenRepChunk::default())
                             } else {
                                 match provider.load_reps(
                                     &delta.added_ids,
-                                    s.rep_budget,
-                                    s.rep_budget,
+                                    base_rep_budget,
+                                    base_rep_budget,
                                     stop,
                                 ) {
                                     Ok((consumed, chunk)) if consumed == delta.added_ids.len() => {
+                                        if chunk.reps.len() != consumed {
+                                            return Err(ProtoError::Invalid(
+                                                "screen representative count",
+                                            ));
+                                        }
                                         Some(chunk)
                                     }
                                     Ok(_) | Err(ProtoError::TooLarge) => None,
@@ -2453,7 +2659,7 @@ impl KernelBackend for ClusterComputeBackend {
                                     &mut chunk.blobs,
                                 )?;
                                 let batch = CurateScreenBatch {
-                                    bucket_key: Some(s.key.clone()),
+                                    bucket_key: Some(key.clone()),
                                     include_intra_candidates: is_intra_owner,
                                     scope: ScreenScope::Bucket,
                                     fp_config_hash: req.fp_config_hash.clone(),
@@ -2464,7 +2670,7 @@ impl KernelBackend for ClusterComputeBackend {
                                     new_revision: s.shard.target_revision,
                                     representative_count: s.shard.representative_count,
                                     added_reps: chunk.reps,
-                                    removed_rep_ids: delta.removed_ids,
+                                    removed_rep_ids: delta.removed_ids.clone(),
                                     candidates,
                                     blobs: chunk.blobs,
                                 };
@@ -2473,9 +2679,8 @@ impl KernelBackend for ClusterComputeBackend {
                                     &mut tasks,
                                     pending_idx,
                                     worker_id,
-                                    session_id.clone(),
+                                    session_id,
                                     cacheable,
-                                    attempt_id,
                                     true,
                                     0,
                                     s.shard.target_revision,
@@ -2484,139 +2689,112 @@ impl KernelBackend for ClusterComputeBackend {
                                 )?;
                                 inflight.insert(pending_idx);
                                 busy_workers.insert(worker_id);
-                                dispatched_any = true;
-                                launched = true;
+                                continue;
                             }
                         }
 
-                        if launched {
-                            continue;
+                        // 2. Resume at the first unacknowledged representative. A continuation
+                        // on a different session must never publish a partial bucket as complete.
+                        if s.ids.is_none() {
+                            let ids = provider
+                                .full_ids(s.shard.shard_id, 0..s.shard.representative_count)?;
+                            if ids.len() != s.shard.representative_count {
+                                return Err(ProtoError::Invalid("screen representative count"));
+                            }
+                            s.ids = Some(ids);
                         }
-
-                        // 2. Otherwise start full-sync Frame stream on this worker.
-                        let ids =
-                            provider.full_ids(s.shard.shard_id, 0..s.shard.representative_count)?;
-                        if ids.is_empty() {
-                            let mut blobs = Vec::new();
-                            let candidates = append_candidate_slice(
-                                cand_slice,
-                                &req.candidate_blobs,
-                                &mut blobs,
-                            )?;
-                            let new_rev = if cacheable {
-                                s.shard.target_revision
-                            } else {
-                                0
-                            };
-                            let batch = CurateScreenBatch {
-                                bucket_key: Some(s.key.clone()),
-                                include_intra_candidates: is_intra_owner,
-                                scope: ScreenScope::Frame,
-                                fp_config_hash: req.fp_config_hash.clone(),
-                                threshold: req.threshold,
-                                signed: req.signed,
-                                fp: req.fp.clone(),
-                                base_revision: 0,
-                                new_revision: new_rev,
-                                representative_count: 0,
-                                added_reps: Vec::new(),
-                                removed_rep_ids: Vec::new(),
-                                candidates,
-                                blobs,
-                            };
-                            dispatch_frame(
-                                self,
-                                &mut tasks,
-                                pending_idx,
-                                worker_id,
-                                session_id,
-                                cacheable,
-                                attempt_id,
-                                false,
-                                0,
-                                new_rev,
-                                true,
-                                batch,
-                            )?;
-                            inflight.insert(pending_idx);
-                            busy_workers.insert(worker_id);
-                            dispatched_any = true;
+                        let ids = s.ids.as_ref().unwrap();
+                        let remaining = s.retry.limit(&ids[s.offset..]);
+                        let (consumed, mut chunk) = if remaining.is_empty() {
+                            (0, ScreenRepChunk::default())
                         } else {
-                            let (consumed, mut chunk) =
-                                provider.load_reps(&ids, s.rep_budget, s.rep_budget, stop)?;
-                            if consumed == 0 {
+                            let (count, chunk) = provider.load_reps(
+                                remaining,
+                                base_rep_budget,
+                                base_rep_budget,
+                                stop,
+                            )?;
+                            if count == 0 {
                                 return Err(ProtoError::TooLarge);
                             }
-                            let last = consumed >= ids.len();
-                            let new_rev = if !cacheable {
-                                0
-                            } else if last {
-                                s.shard.target_revision
-                            } else {
-                                partial_screen_revision(0, s.shard.target_revision, &chunk.reps)
-                            };
-                            let candidates = append_candidate_slice(
-                                cand_slice,
-                                &req.candidate_blobs,
-                                &mut chunk.blobs,
-                            )?;
-                            let batch = CurateScreenBatch {
-                                bucket_key: Some(s.key.clone()),
-                                include_intra_candidates: is_intra_owner,
-                                scope: ScreenScope::Frame,
-                                fp_config_hash: req.fp_config_hash.clone(),
-                                threshold: req.threshold,
-                                signed: req.signed,
-                                fp: req.fp.clone(),
-                                base_revision: 0,
-                                new_revision: new_rev,
-                                representative_count: consumed,
-                                added_reps: chunk.reps,
-                                removed_rep_ids: Vec::new(),
-                                candidates,
-                                blobs: chunk.blobs,
-                            };
-                            s.active_worker =
-                                Some((worker_id, session_id.clone(), cacheable, attempt_id));
-                            s.ids = Some(ids);
-                            s.offset = 0;
-                            s.frame_base = 0;
-                            s.frame_intra = is_intra_owner;
-                            s.frame_chunks.clear();
-                            dispatch_frame(
-                                self,
-                                &mut tasks,
-                                pending_idx,
-                                worker_id,
-                                session_id,
-                                cacheable,
-                                attempt_id,
-                                false,
-                                consumed,
-                                new_rev,
-                                last,
-                                batch,
-                            )?;
-                            inflight.insert(pending_idx);
-                            busy_workers.insert(worker_id);
-                            dispatched_any = true;
-                        }
+                            if count > remaining.len() || count != chunk.reps.len() {
+                                return Err(ProtoError::Invalid("screen representative count"));
+                            }
+                            (count, chunk)
+                        };
+                        let next = s.offset + consumed;
+                        let last = next == ids.len();
+                        let new_rev = if !cacheable {
+                            0
+                        } else if last {
+                            s.shard.target_revision
+                        } else {
+                            partial_screen_revision(
+                                s.frame_base,
+                                s.shard.target_revision,
+                                &chunk.reps,
+                            )
+                        };
+                        let candidates = append_candidate_slice(
+                            cand_slice,
+                            &req.candidate_blobs,
+                            &mut chunk.blobs,
+                        )?;
+                        let batch = CurateScreenBatch {
+                            bucket_key: Some(key.clone()),
+                            include_intra_candidates: is_intra_owner,
+                            scope: ScreenScope::Frame,
+                            fp_config_hash: req.fp_config_hash.clone(),
+                            threshold: req.threshold,
+                            signed: req.signed,
+                            fp: req.fp.clone(),
+                            base_revision: if cacheable { s.frame_base } else { 0 },
+                            new_revision: new_rev,
+                            representative_count: consumed,
+                            added_reps: chunk.reps,
+                            removed_rep_ids: Vec::new(),
+                            candidates,
+                            blobs: chunk.blobs,
+                        };
+                        dispatch_frame(
+                            self,
+                            &mut tasks,
+                            pending_idx,
+                            worker_id,
+                            session_id,
+                            cacheable,
+                            false,
+                            next,
+                            new_rev,
+                            last,
+                            batch,
+                        )?;
+                        inflight.insert(pending_idx);
+                        busy_workers.insert(worker_id);
                     }
 
-                    if !dispatched_any && tasks.is_empty() {
-                        let online = handle.block_on(
-                            self.dispatch
-                                .workers_ready(&mut state, None, None, None, None, false, false),
-                        )?;
-                        if online {
-                            continue;
+                    if tasks.is_empty() {
+                        if self.dispatch.drain.load(Ordering::Acquire) {
+                            return Err(ProtoError::Cancelled);
                         }
+                        self.dispatch.context()?;
+                        if let Some(reason) = blocked {
+                            state.set(Some(reason));
+                        } else {
+                            handle.block_on(
+                                self.dispatch.workers_ready(
+                                    &mut state, None, None, None, None, false, false,
+                                ),
+                            )?;
+                        }
+                        wait_tracker
+                            .update(state.reason.map(WaitReason::as_str), Instant::now())?;
                         let mut updates = cluster.updates();
                         let mut cancel = self.cancel.clone();
                         handle.block_on(async {
                             tokio::select! {
                                 biased;
-                                Ok(_) = cancel.wait_for(|v| *v) => {},
+                                Ok(()) = cancelled(&mut cancel) => {},
                                 _ = timeout(Duration::from_millis(100), updates.changed()) => {},
                             }
                         });
@@ -2632,9 +2810,9 @@ impl KernelBackend for ClusterComputeBackend {
                     let next_event = handle.block_on(async {
                         tokio::select! {
                             biased;
-                            Ok(_) = cancel.wait_for(|v| *v) => None,
+                            Ok(()) = cancelled(&mut cancel) => None,
                             Some(joined) = tasks.join_next() => Some(Some(joined)),
-                            _ = updates.changed(), if inflight.len() < shards.len() => Some(None),
+                            _ = timeout(Duration::from_millis(100), updates.changed()) => Some(None),
                         }
                     });
                     let Some(maybe_joined) = next_event else {
@@ -2648,7 +2826,6 @@ impl KernelBackend for ClusterComputeBackend {
                     let worker_id = res.worker_id;
                     let session_id = res.session_id;
                     let cacheable = res.cacheable;
-                    let attempt_id = res.attempt_id;
                     inflight.remove(&shard_idx);
                     busy_workers.remove(&worker_id);
 
@@ -2668,6 +2845,12 @@ impl KernelBackend for ClusterComputeBackend {
                     };
 
                     let s = &mut shards[shard_idx];
+                    let rev_key = (
+                        worker_id,
+                        session_id.clone(),
+                        req.domain.clone(),
+                        keys[shard_idx].clone(),
+                    );
                     match out {
                         Ok(CurateScreenOutput::Screened {
                             comparisons,
@@ -2680,266 +2863,77 @@ impl KernelBackend for ClusterComputeBackend {
                                 comparisons,
                                 matches,
                             };
+                            let combined =
+                                screen::merge(s.partial.take(), chunk, res.is_final, req.signed)?;
+                            wait_tracker.resolved();
+                            if cacheable {
+                                let nodes = cluster.nodes.lock().unwrap();
+                                if nodes.get(&worker_id).is_some_and(|n| {
+                                    n.usable(cluster.local_enabled())
+                                        && n.hello.session_id == session_id
+                                }) {
+                                    let mut revisions = cluster.screen_revisions.lock().unwrap();
+                                    if res.is_final {
+                                        revisions.insert(rev_key, s.shard.target_revision);
+                                        *worker_cache_used
+                                            .entry((worker_id, session_id.clone()))
+                                            .or_default() += s.shard.estimated_bytes;
+                                    } else {
+                                        // The first partial frame replaces any old bucket.
+                                        revisions.remove(&rev_key);
+                                    }
+                                }
+                            }
                             if res.is_final {
                                 if intra_owner_shard == Some(s.shard.shard_id) {
                                     intra_owner_shard = None;
                                 }
-                                let dedup_key = (
-                                    run_epoch,
-                                    s.shard.shard_id,
-                                    cand_range.start,
-                                    cand_range.end,
-                                    s.shard.target_revision,
-                                    attempt_id,
-                                );
-                                let mut to_emit = std::mem::take(&mut s.frame_chunks);
-                                to_emit.push(chunk);
-                                s.active_worker = None;
+                                if on_chunk(combined)? == StreamDecision::Stop {
+                                    return Ok(());
+                                }
                                 s.ids = None;
-                                s.offset = 0;
-                                s.frame_base = 0;
-                                s.frame_intra = false;
-                                if seen_chunks.insert(dedup_key) {
-                                    for c in to_emit {
-                                        if on_chunk(c)? == StreamDecision::Stop {
-                                            return Ok(());
-                                        }
-                                    }
-                                }
-                                if cacheable {
-                                    cluster.screen_revisions.lock().unwrap().insert(
-                                        (worker_id, session_id, req.domain.clone(), s.key.clone()),
-                                        s.shard.target_revision,
-                                    );
-                                    *worker_cache_used.entry(worker_id).or_default() +=
-                                        s.shard.estimated_bytes;
-                                }
                                 s.done = true;
                             } else {
-                                // Intermediate full-sync frame succeeded: send the next frame on the same worker.
-                                s.frame_intra = false;
+                                s.active_worker = cacheable.then_some((worker_id, session_id));
                                 s.frame_base = res.next_rev;
                                 s.offset = res.next_offset;
-                                s.frame_chunks.push(chunk);
-                                let Some(ids) = s.ids.as_ref() else {
-                                    return Err(ProtoError::Invalid("missing shard frame ids"));
-                                };
-                                let (consumed, mut next_chunk) = match provider.load_reps(
-                                    &ids[s.offset..],
-                                    s.rep_budget,
-                                    s.rep_budget,
-                                    stop,
-                                ) {
-                                    Ok(pair) => pair,
-                                    Err(ProtoError::Cancelled) => {
-                                        return Err(ProtoError::Cancelled);
-                                    }
-                                    Err(e) if s.retries < 4 => {
-                                        s.retries += 1;
-                                        s.active_worker = None;
-                                        s.ids = None;
-                                        s.offset = 0;
-                                        s.frame_base = 0;
-                                        s.frame_chunks.clear();
-                                        s.tried_workers.insert(worker_id);
-                                        if matches!(e, ProtoError::InsufficientMemory(_)) {
-                                            s.force_passthrough = true;
-                                            s.rep_budget = (s.rep_budget / 2).max(1);
-                                            if s.rep_budget == 1 {
-                                                return Err(e);
-                                            }
-                                        }
-                                        continue;
-                                    }
-                                    Err(e) => return Err(e),
-                                };
-                                if consumed == 0 {
-                                    return Err(ProtoError::TooLarge);
-                                }
-                                let last = s.offset + consumed >= ids.len();
-                                let new_rev = if !cacheable {
-                                    0
-                                } else if last {
-                                    s.shard.target_revision
-                                } else {
-                                    partial_screen_revision(
-                                        s.frame_base,
-                                        s.shard.target_revision,
-                                        &next_chunk.reps,
-                                    )
-                                };
-                                let candidates = append_candidate_slice(
-                                    cand_slice,
-                                    &req.candidate_blobs,
-                                    &mut next_chunk.blobs,
-                                )?;
-                                let batch = CurateScreenBatch {
-                                    bucket_key: Some(s.key.clone()),
-                                    include_intra_candidates: false,
-                                    scope: ScreenScope::Frame,
-                                    fp_config_hash: req.fp_config_hash.clone(),
-                                    threshold: req.threshold,
-                                    signed: req.signed,
-                                    fp: req.fp.clone(),
-                                    base_revision: if cacheable { s.frame_base } else { 0 },
-                                    new_revision: new_rev,
-                                    representative_count: consumed,
-                                    added_reps: next_chunk.reps,
-                                    removed_rep_ids: Vec::new(),
-                                    candidates,
-                                    blobs: next_chunk.blobs,
-                                };
-                                dispatch_frame(
-                                    self,
-                                    &mut tasks,
-                                    shard_idx,
-                                    worker_id,
-                                    session_id,
-                                    cacheable,
-                                    attempt_id,
-                                    false,
-                                    s.offset + consumed,
-                                    new_rev,
-                                    last,
-                                    batch,
-                                )?;
-                                inflight.insert(shard_idx);
-                                busy_workers.insert(worker_id);
+                                s.partial = Some(combined);
                             }
                         }
                         Ok(CurateScreenOutput::NeedsFullSync) if res.was_delta => {
-                            cluster.screen_revisions.lock().unwrap().remove(&(
-                                worker_id,
-                                session_id.clone(),
-                                req.domain.clone(),
-                                s.key.clone(),
-                            ));
-                            s.active_worker = None;
-                            s.ids = None;
-                            s.offset = 0;
-                            s.frame_base = 0;
-                            s.frame_chunks.clear();
-                            // Immediately fall back to full sync for this shard on an eligible worker.
-                            let ids = provider
-                                .full_ids(s.shard.shard_id, 0..s.shard.representative_count)?;
-                            let is_intra_owner = intra_owner_shard == Some(s.shard.shard_id);
-                            if ids.is_empty() {
-                                let mut blobs = Vec::new();
-                                let candidates = append_candidate_slice(
-                                    cand_slice,
-                                    &req.candidate_blobs,
-                                    &mut blobs,
-                                )?;
-                                let new_rev = if cacheable {
-                                    s.shard.target_revision
-                                } else {
-                                    0
-                                };
-                                let batch = CurateScreenBatch {
-                                    bucket_key: Some(s.key.clone()),
-                                    include_intra_candidates: is_intra_owner,
-                                    scope: ScreenScope::Frame,
-                                    fp_config_hash: req.fp_config_hash.clone(),
-                                    threshold: req.threshold,
-                                    signed: req.signed,
-                                    fp: req.fp.clone(),
-                                    base_revision: 0,
-                                    new_revision: new_rev,
-                                    representative_count: 0,
-                                    added_reps: Vec::new(),
-                                    removed_rep_ids: Vec::new(),
-                                    candidates,
-                                    blobs,
-                                };
-                                dispatch_frame(
-                                    self, &mut tasks, shard_idx, worker_id, session_id, cacheable,
-                                    attempt_id, false, 0, new_rev, true, batch,
-                                )?;
-                                inflight.insert(shard_idx);
-                                busy_workers.insert(worker_id);
-                            } else {
-                                let (consumed, mut chunk) =
-                                    provider.load_reps(&ids, s.rep_budget, s.rep_budget, stop)?;
-                                if consumed == 0 {
-                                    return Err(ProtoError::TooLarge);
+                            let mut revisions = cluster.screen_revisions.lock().unwrap();
+                            if revisions.get(&rev_key) == Some(&res.base_revision) {
+                                revisions.remove(&rev_key);
+                            }
+                            // Other sessions may still have an exact or incremental hit.
+                            s.shard.probe_base_revision = None;
+                        }
+                        Ok(_) => return Err(ProtoError::Invalid("curation screen response")),
+                        Err(
+                            e @ (ProtoError::InsufficientMemory(_)
+                            | ProtoError::ResourceLimitExceeded(_)
+                            | ProtoError::ResourceBusy(_)
+                            | ProtoError::InsufficientTemporaryDisk(_)
+                            | ProtoError::DrainingRejected),
+                        ) => {
+                            let reason = match e {
+                                ProtoError::ResourceBusy(_) => WaitReason::Backoff,
+                                ProtoError::InsufficientTemporaryDisk(_) => {
+                                    WaitReason::TemporaryDisk
                                 }
-                                let last = consumed >= ids.len();
-                                let new_rev = if !cacheable {
-                                    0
-                                } else if last {
-                                    s.shard.target_revision
-                                } else {
-                                    partial_screen_revision(0, s.shard.target_revision, &chunk.reps)
-                                };
-                                let candidates = append_candidate_slice(
-                                    cand_slice,
-                                    &req.candidate_blobs,
-                                    &mut chunk.blobs,
-                                )?;
-                                let batch = CurateScreenBatch {
-                                    bucket_key: Some(s.key.clone()),
-                                    include_intra_candidates: is_intra_owner,
-                                    scope: ScreenScope::Frame,
-                                    fp_config_hash: req.fp_config_hash.clone(),
-                                    threshold: req.threshold,
-                                    signed: req.signed,
-                                    fp: req.fp.clone(),
-                                    base_revision: 0,
-                                    new_revision: new_rev,
-                                    representative_count: consumed,
-                                    added_reps: chunk.reps,
-                                    removed_rep_ids: Vec::new(),
-                                    candidates,
-                                    blobs: chunk.blobs,
-                                };
-                                s.active_worker =
-                                    Some((worker_id, session_id.clone(), cacheable, attempt_id));
-                                s.ids = Some(ids);
-                                s.offset = 0;
-                                s.frame_base = 0;
-                                s.frame_intra = is_intra_owner;
-                                dispatch_frame(
-                                    self, &mut tasks, shard_idx, worker_id, session_id, cacheable,
-                                    attempt_id, false, consumed, new_rev, last, batch,
-                                )?;
-                                inflight.insert(shard_idx);
-                                busy_workers.insert(worker_id);
+                                ProtoError::DrainingRejected => WaitReason::Worker,
+                                _ => WaitReason::Memory,
+                            };
+                            if reason == WaitReason::Memory && res.size.count > 1 {
+                                s.force_passthrough = true;
                             }
+                            s.retry
+                                .reject(&cluster, worker_id, session_id, res.size, reason);
                         }
-                        Ok(_) => {
-                            return Err(ProtoError::Invalid("curation screen response"));
-                        }
-                        Err(ProtoError::Cancelled) => return Err(ProtoError::Cancelled),
-                        Err(ProtoError::InsufficientMemory(msg)) if s.retries < 4 => {
-                            s.retries += 1;
-                            s.force_passthrough = true;
-                            s.rep_budget = (s.rep_budget / 2).max(1);
-                            s.tried_workers.insert(worker_id);
-                            s.active_worker = None;
-                            s.ids = None;
-                            s.offset = 0;
-                            s.frame_base = 0;
-                            s.frame_chunks.clear();
-                            if s.rep_budget == 1 {
-                                return Err(ProtoError::InsufficientMemory(msg));
-                            }
-                        }
-                        Err(ProtoError::Storage(_) | ProtoError::DrainingRejected)
-                            if s.retries < 4 =>
-                        {
+                        Err(ProtoError::Storage(_)) if s.retries < 4 => {
                             s.retries += 1;
                             s.tried_workers.insert(worker_id);
-                            s.active_worker = None;
-                            s.ids = None;
-                            s.offset = 0;
-                            s.frame_base = 0;
-                            s.frame_chunks.clear();
-                            cluster.screen_revisions.lock().unwrap().remove(&(
-                                worker_id,
-                                session_id,
-                                req.domain.clone(),
-                                s.key.clone(),
-                            ));
+                            cluster.screen_revisions.lock().unwrap().remove(&rev_key);
                         }
                         Err(other) => return Err(other),
                     }
@@ -2947,6 +2941,7 @@ impl KernelBackend for ClusterComputeBackend {
             })();
 
             handle.block_on(tasks.shutdown());
+            state.set(None);
             wave_result?;
             if stop.load(Ordering::Acquire) || *self.cancel.borrow() {
                 return Err(ProtoError::Cancelled);
@@ -3015,7 +3010,8 @@ impl KernelBackend for ClusterComputeBackend {
                     let (_, mut results) = handle.block_on(async {
                         tokio::select! {
                             biased;
-                            Ok(_) = cancel.wait_for(|v| *v) => Err(ProtoError::Cancelled),
+                            Ok(()) = cancelled(&mut cancel) => Err(ProtoError::Cancelled),
+                            _ = stopped(stop, &self.dispatch.drain) => Err(ProtoError::Cancelled),
                             out = dispatch.run(input, None, Some(group_id), None, None) => out,
                         }
                     })?;

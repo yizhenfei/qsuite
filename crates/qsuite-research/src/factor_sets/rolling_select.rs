@@ -140,16 +140,22 @@ impl Selection<'_> {
             if cursor.next == self.ranked.len() {
                 break;
             }
-            let mut width = if self.spec.max_abs_rank_corr.is_some() {
-                EXACT_ORTH_WAVE
-            } else {
-                self.ranked.len()
-            }
-            .min(cap - selected.len());
+            let mut quota = cap - selected.len();
             if retaining {
-                width = width.min(goal - retained);
+                quota = quota.min(goal - retained);
             }
+            // Start with just enough candidates to fill the quota. After a
+            // rejection, amortize the scan over a full wave, even for one slot.
+            // Derive this hint from persisted state so a restart batches identically.
+            let rejected =
+                cursor.next > 0 && !chosen.contains(&self.ranked[cursor.next - 1].factor_id);
+            let width = match self.spec.max_abs_rank_corr {
+                Some(_) if rejected && !selected.is_empty() => EXACT_ORTH_WAVE,
+                Some(_) => EXACT_ORTH_WAVE.min(quota),
+                None => self.ranked.len().min(quota),
+            };
             let mut wave = Vec::with_capacity(width);
+            let mut positions = Vec::new();
             while wave.len() < width && cursor.next < self.ranked.len() {
                 let id = self.ranked[cursor.next].factor_id;
                 cursor.next += 1;
@@ -159,14 +165,36 @@ impl Selection<'_> {
                     continue;
                 }
                 wave.push(id);
+                if width > quota {
+                    positions.push(cursor.next);
+                }
             }
             if wave.is_empty() {
                 continue;
             }
-            let conflicts = match self.spec.max_abs_rank_corr {
-                Some(limit) => compare(&wave, &selected, limit)?,
-                None => WaveConflicts::default(),
-            };
+            let mut conflicts = WaveConflicts::default();
+            if let Some(limit) = self.spec.max_abs_rank_corr {
+                if !selected.is_empty() {
+                    let precheck = compare(&wave, &selected, limit)?;
+                    let mut survivors = Vec::with_capacity(wave.len());
+                    for (i, id) in wave.into_iter().enumerate() {
+                        if precheck.conflicts(id, &[]) {
+                            continue;
+                        }
+                        survivors.push(id);
+                        // Only commit the prefix we actually decide. If peers
+                        // conflict, the next wave resumes at the untouched suffix.
+                        if survivors.len() == quota && !positions.is_empty() {
+                            cursor.next = positions[i];
+                            break;
+                        }
+                    }
+                    wave = survivors;
+                }
+                if wave.len() > 1 {
+                    conflicts = compare(&wave, &[], limit)?;
+                }
+            }
             let before = selected.len();
             for id in wave {
                 if conflicts.conflicts(id, &selected[before..]) {

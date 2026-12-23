@@ -21,6 +21,24 @@ fn maintain(tx: &Transaction<'_>, now: &str, hour: &str) -> Result<()> {
     TaskStore::cleanup_worker_metrics_in(tx, now)?;
     Ok(())
 }
+fn capacity_alerts(
+    tx: &Transaction<'_>,
+    timeout: Duration,
+    signals: &mut Vec<(&'static str, String, &'static str)>,
+) -> Result<()> {
+    let mut stmt = tx.prepare(
+        "SELECT DISTINCT w.task_id FROM task_resource_waits w JOIN tasks t USING(task_id, run_epoch)
+         WHERE t.status='running' AND t.wait_reason=w.last_reason
+           AND w.elapsed_wait_ms >= ?1",
+    )?;
+    for id in stmt.query_map([timeout.as_millis().min(i64::MAX as u128) as i64], |r| {
+        r.get::<_, i64>(0)
+    })? {
+        signals.push(("task", id?.to_string(), "resource_wait_prolonged"));
+    }
+    Ok(())
+}
+
 fn detect(
     tx: &Transaction<'_>,
     now: &str,
@@ -30,7 +48,9 @@ fn detect(
     tx.execute_batch("CREATE TEMP TABLE IF NOT EXISTS observed(kind TEXT,id TEXT,reason TEXT, PRIMARY KEY(kind,id,reason));DELETE FROM observed;")?;
     let stalled_ids: Vec<i64> = {
         let mut stmt = tx.prepare(
-            "SELECT task_id FROM tasks WHERE status='running' AND julianday(updated_at)<=julianday(?,'-15 minutes')",
+            "SELECT task_id FROM tasks WHERE status='running' AND
+             COALESCE(wait_reason, '') NOT IN ('slot','memory','temporary_disk','worker')
+             AND julianday(updated_at)<=julianday(?,'-15 minutes')",
         )?;
         let rows = stmt.query_map([now], |r| r.get(0))?;
         rows.collect::<rusqlite::Result<_>>()?
@@ -49,7 +69,7 @@ fn detect(
             params![kind, id, reason],
         )?;
     }
-    tx.execute("UPDATE system_alerts SET status='resolved',resolved_at=? WHERE status='active' AND alert_reason IN ('task_stalled','worker_offline','high_memory_pressure','request_repeated_failure') AND NOT EXISTS(SELECT 1 FROM observed WHERE kind=target_kind AND id=target_id AND reason=alert_reason)",[now])?;
+    tx.execute("UPDATE system_alerts SET status='resolved',resolved_at=? WHERE status='active' AND alert_reason IN ('task_stalled','worker_offline','high_memory_pressure','request_repeated_failure','resource_wait_prolonged') AND NOT EXISTS(SELECT 1 FROM observed WHERE kind=target_kind AND id=target_id AND reason=alert_reason)",[now])?;
     tx.execute("INSERT INTO system_alerts(target_kind,target_id,alert_reason,severity,status,first_seen_at,last_seen_at)
 SELECT kind,id,reason,'warning','active',?1,?1 FROM observed WHERE true
 ON CONFLICT(target_kind,target_id,alert_reason) WHERE status='active' DO UPDATE SET last_seen_at=excluded.last_seen_at,occurrence_count=occurrence_count+1",[now])?;
@@ -108,7 +128,11 @@ impl TaskManager {
         };
         let mut next = HashMap::new();
         self.db_pool().write_tx(|tx|->Result<()>{
-if hour!=state.hour{maintain(tx,&now,&hour)?;}
+if hour!=state.hour{
+    maintain(tx,&now,&hour)?;
+    tx.execute("DELETE FROM task_resource_waits WHERE task_id IN (SELECT task_id FROM tasks WHERE status IN ('completed','cancelled','failed'))", [])?;
+}
+capacity_alerts(tx, self.inner.cluster.resource_wait_timeout(), &mut signals)?;
 for w in workers{
 let t=w.telemetry;
 let key=w.hello.session_id;
@@ -135,6 +159,47 @@ detect(tx,&now,&signals,&active_worker_task_ids)
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn capacity_wait_alert_resolves_without_reporting_a_stall() {
+        let mut db = rusqlite::Connection::open_in_memory().unwrap();
+        let tx = db.transaction().unwrap();
+        tx.execute_batch(include_str!("../../../qsuite-storage/src/tasks/schema.sql"))
+            .unwrap();
+        tx.execute_batch(crate::store::JOBS_MIGRATIONS[16].sql)
+            .unwrap();
+        tx.execute_batch(
+            "INSERT INTO tasks(task_id,kind,title,priority,status,run_epoch,wait_reason,created_at,enqueued_at,updated_at)
+             VALUES(42,'combine','training',2,'running',2,'memory','2026-01-01','2026-01-01','2026-01-01');
+             INSERT INTO task_resource_waits VALUES (42,1,'old',9999,'memory','2026-01-01'),
+               (42,2,'chunk',2000,'memory','2026-01-01');"
+        ).unwrap();
+        let mut signals = vec![];
+        capacity_alerts(&tx, Duration::from_secs(3), &mut signals).unwrap();
+        assert!(signals.is_empty());
+        capacity_alerts(&tx, Duration::from_secs(2), &mut signals).unwrap();
+        assert_eq!(signals, [("task", "42".into(), "resource_wait_prolonged")]);
+        detect(&tx, "2026-01-02", &signals, &HashSet::new()).unwrap();
+        let active = || {
+            tx.query_row(
+                "SELECT count(*) FROM system_alerts WHERE status='active'",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(active(), 1);
+        tx.execute(
+            "UPDATE tasks SET wait_reason=NULL,updated_at='2026-01-02'",
+            [],
+        )
+        .unwrap();
+        signals.clear();
+        capacity_alerts(&tx, Duration::from_secs(1), &mut signals).unwrap();
+        detect(&tx, "2026-01-02", &signals, &HashSet::new()).unwrap();
+        assert!(signals.is_empty());
+        assert_eq!(active(), 0);
+    }
+
     #[test]
     fn retention_and_alert_convergence() {
         let mut db = rusqlite::Connection::open_in_memory().unwrap();

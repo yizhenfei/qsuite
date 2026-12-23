@@ -122,6 +122,10 @@ pub struct CheckedFactor {
     pub has_outer_ind_neut: bool,
     pub has_standard_windows: bool,
     pub has_start_dependent_ops: bool,
+    /// Estimated private buffer bytes per asset and bar for `evaluate_on_panel`,
+    /// including the output. Excludes market data, projections, external inputs
+    /// and per-row scratch space. Non-panel calls are charged at panel size.
+    pub panel_workspace_bytes_per_cell: usize,
     pub(crate) fields: crate::FieldSet,
     pub spec: FactorSpec,
     pub step_types: Vec<(String, ExprType)>,
@@ -1164,11 +1168,15 @@ fn check_factor_for_market_with_raw(
         .chain_update(asset_scope.as_str())
         .chain_update(arena.nodes[core].hash);
     let expr_hash = defaults.hash();
-    let program = if spec.default_params == spec.effective_params {
-        defaults
+    let (program, uses) = if spec.default_params == spec.effective_params {
+        (defaults, uses)
     } else {
-        Program::compile_for_market(spec, &spec.effective_params, market)?
+        let program = Program::compile_for_market(spec, &spec.effective_params, market)?;
+        let uses = crate::engine::reachable_uses_for_market(&program, market);
+        (program, uses)
     };
+    let (fields, panel_workspace_bytes_per_cell) =
+        crate::engine::program_fields_and_workspace(&program, uses);
     let has_start_dependent_ops = program
         .nodes
         .iter()
@@ -1186,7 +1194,8 @@ fn check_factor_for_market_with_raw(
         has_outer_ind_neut,
         has_standard_windows,
         has_start_dependent_ops,
-        fields: crate::engine::program_fields_for_market(&program, market),
+        panel_workspace_bytes_per_cell,
+        fields,
         spec: spec.clone(),
         step_types: program.steps,
         output_type: node.ty,

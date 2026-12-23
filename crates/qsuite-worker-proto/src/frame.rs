@@ -134,6 +134,9 @@ impl BlobAttachmentBuilder {
     ) -> Result<BlobRef, ProtoError> {
         let key = expected_sha256.to_ascii_lowercase();
         if let Some(&existing) = self.index.get(&key) {
+            if existing.bytes(&self.blobs)? != bytes {
+                return Err(ProtoError::Invalid("inconsistent duplicate attachment"));
+            }
             return Ok(existing);
         }
         verify_blob_sha256(bytes, &key)?;

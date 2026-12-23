@@ -3,6 +3,8 @@ mod backtest;
 #[cfg(feature = "backtest")]
 mod backtest_cache;
 mod combine;
+mod corr_pair;
+pub use corr_pair::{EvalMemoryPlan, corr_pair_scratch_bytes};
 mod crypto;
 mod curation;
 mod gru;
@@ -374,6 +376,18 @@ pub struct ChunkContext {
     pub drain: Arc<AtomicBool>,
     pub manifest: Option<String>,
 }
+
+// Publish the peak on early admission errors and on unwinding to qworker as well.
+struct ReservationPeak<'a> {
+    admission: &'a ChunkAdmission,
+    bytes: &'a mut u64,
+}
+impl Drop for ReservationPeak<'_> {
+    fn drop(&mut self) {
+        *self.bytes = self.admission.peak_reserved_bytes();
+    }
+}
+
 pub struct ComputeKernel {
     pub lgbm_library_path: Option<PathBuf>,
     pub engine: Arc<SharedDataEngine>,
@@ -653,34 +667,66 @@ impl ComputeKernel {
     }
     #[cfg(test)]
     fn estimate_private_bytes(&self, request: &ComputeRequest) -> Result<u64, ProtoError> {
-        self.estimate_private_bytes_for_limit(request, 0)
+        self.estimate_private_bytes_for_limit(request, 0, &self.engine.new_session().into())
+    }
+    fn market_hint(
+        &self,
+        data: &DataEngine,
+    ) -> Result<(usize, Option<qsuite_core::TradeDate>), ProtoError> {
+        Ok(match data.pinned_market_shape()? {
+            Some((count, latest)) => (count, Some(latest)),
+            None => (self.engine.security_count_hint(), None),
+        })
     }
     fn estimate_private_bytes_for_limit(
         &self,
         request: &ComputeRequest,
         safe_limit_bytes: u64,
+        data: &DataEngine,
     ) -> Result<u64, ProtoError> {
         const SPILL_CAP_BYTES: u64 = 512 * 1024 * 1024;
-        let combine_cap = adaptive_combine_memory_limit_bytes(safe_limit_bytes) as u64;
+        let (securities, latest) = match request {
+            ComputeRequest::EvalGru(r) => match &r.task {
+                GruEvalTask::CorrPairSpill { .. } => {
+                    // No smaller tile remains. Reserve the actual calendar rows.
+                    let (sec, days) = data.market_window_shape(r.eval.start, r.eval.end)?;
+                    return estimate_eval_gru_private_bytes(
+                        r,
+                        days.max(1) as u64,
+                        sec as u64,
+                        self.pool.num_threads(),
+                    );
+                }
+                GruEvalTask::Screen { history, .. }
+                    if history
+                        .iter()
+                        .all(|(_, item)| matches!(item, GruReference::Cached(_))) =>
+                {
+                    (self.engine.security_count_hint(), None)
+                }
+                _ => self.market_hint(data)?,
+            },
+            ComputeRequest::RunCombine(_)
+            | ComputeRequest::RunCombineShard(_)
+            | ComputeRequest::EvalCombine(_)
+            | ComputeRequest::RunGruTrain(_)
+            | ComputeRequest::RunGruShard(_) => self.market_hint(data)?,
+            _ => (0, None),
+        };
         let trading_days =
             |start: qsuite_core::TradeDate, end: Option<qsuite_core::TradeDate>| -> u64 {
-                let end_naive = end
-                    .or_else(|| {
-                        self.engine
-                            .store()
-                            .read_manifest()
-                            .ok()
-                            .and_then(|m| m.latest_trade_date().ok())
-                    })
-                    .map_or_else(|| start.as_naive_date(), |d| d.as_naive_date());
-                let cal_days = (end_naive - start.as_naive_date()).num_days().max(1) as u64;
-                (cal_days.saturating_mul(5) / 7).max(1)
+                let end = end.or(latest).or_else(|| {
+                    self.engine
+                        .store()
+                        .read_manifest()
+                        .ok()
+                        .and_then(|m| m.latest_trade_date().ok())
+                });
+                estimate_trading_days(start, end, latest)
             };
-        let sec = self.engine.security_count_hint() as u64;
+        let sec = securities as u64;
         Ok(match request {
-            ComputeRequest::CurateScreen(r) => {
-                r.blobs.len().max(r.expanded_bytes()?).saturating_mul(2) as u64
-            }
+            ComputeRequest::CurateScreen(r) => r.private_memory_bytes()?,
             ComputeRequest::EvalGru(r) => {
                 let days = trading_days(r.eval.start, r.eval.end);
                 estimate_eval_gru_private_bytes(r, days, sec, self.pool.num_threads())?
@@ -689,45 +735,13 @@ impl ComputeKernel {
             ComputeRequest::PrepareCombine(_) => 0,
             ComputeRequest::FinalizeCombine(r) => (r.blobs.len() as u64).saturating_mul(4),
             ComputeRequest::RunCombine(r) => {
-                let days = trading_days(r.segment_start, r.segment_end)
-                    .saturating_add(r.combine_config.required_history_days() as u64);
-                let features = r.inputs.len().max(1) as u64;
-                let grid = days
-                    .saturating_mul(sec)
-                    .saturating_mul(features)
-                    .saturating_mul(4)
-                    .min(combine_cap);
-                let lgbm_train = (r.combine_config.train_window as u64)
-                    .saturating_mul(sec)
-                    .saturating_mul(features)
-                    .saturating_mul(4)
-                    .min(combine_cap);
-                grid.saturating_add(lgbm_train).saturating_add(sample_bytes(
-                    r.combine_config.sample_filter.is_some(),
-                    days,
-                    sec,
-                ))
+                let days = trading_days(r.segment_start, r.segment_end);
+                r.estimate_resources(days, securities, safe_limit_bytes)
+                    .private_bytes
             }
             ComputeRequest::RunCombineShard(r) => {
-                let shard_days = (r.fold_end.saturating_sub(r.fold_start).max(1) as u64)
-                    .saturating_mul(r.combine_config.retrain_every.max(1) as u64)
-                    .saturating_add(r.combine_config.required_history_days() as u64);
-                let features = r.inputs.len().max(1) as u64;
-                let grid = shard_days
-                    .saturating_mul(sec)
-                    .saturating_mul(features)
-                    .saturating_mul(4)
-                    .min(combine_cap);
-                let lgbm_train = (r.combine_config.train_window as u64)
-                    .saturating_mul(sec)
-                    .saturating_mul(features)
-                    .saturating_mul(4)
-                    .min(combine_cap);
-                grid.saturating_add(lgbm_train).saturating_add(sample_bytes(
-                    r.combine_config.sample_filter.is_some(),
-                    shard_days,
-                    sec,
-                ))
+                r.estimate_resources(securities, safe_limit_bytes)
+                    .private_bytes
             }
             ComputeRequest::EvalCombine(r) => {
                 let days = trading_days(r.segment_start, r.segment_end);
@@ -806,6 +820,10 @@ impl ComputeKernel {
         })
     }
 
+    fn admitted_session(&self, admission: Arc<ChunkAdmission>) -> DataEngine {
+        self.engine.new_session().with_admission(admission).into()
+    }
+
     pub fn execute_chunk(
         &self,
         request: ComputeRequest,
@@ -821,6 +839,10 @@ impl ComputeKernel {
             manifest,
         } = context;
         let admission = guard.enter(req_id, stop.clone(), drain, manifest);
+        let _peak = ReservationPeak {
+            admission: &admission,
+            bytes: &mut stats.peak_reserved_bytes,
+        };
         let _combine_slot = if matches!(
             request,
             ComputeRequest::RunCombine(_) | ComputeRequest::RunCombineShard(_)
@@ -833,17 +855,18 @@ impl ComputeKernel {
         } else {
             None
         };
-        let bytes = self.estimate_private_bytes_for_limit(&request, guard.safe_limit_bytes())?;
+        let data = self.admitted_session(admission.clone());
+        if !matches!(request, ComputeRequest::FinalizeRound(_)) {
+            check_stop(&stop)?;
+        }
+        let bytes = self
+            .estimate_private_bytes_for_limit(&request, guard.safe_limit_bytes(), &data)
+            .map_err(|e| admission.failure.lock().unwrap().take().unwrap_or(e))?;
         let held = admission.reserve_entry(bytes);
         stats.memory_wait_ms = admission.wait.lock().unwrap().as_millis() as u64;
         let _private = held?;
         let initial_wait = *admission.wait.lock().unwrap();
         let started = Instant::now();
-        let data = self
-            .engine
-            .new_session()
-            .with_admission(admission.clone())
-            .into();
         ComputePool::take_batch_meter();
         take_external_meter();
         let input_units = request.estimated_units();
@@ -924,7 +947,7 @@ impl ComputeKernel {
         let result = match request {
             #[cfg(feature = "backtest")]
             ComputeRequest::RunBacktest(req) => {
-                let sec_hint = self.engine.security_count_hint();
+                let (sec_hint, _) = self.market_hint(session.data)?;
                 session.run_backtest(
                     *req,
                     stop,
@@ -940,7 +963,7 @@ impl ComputeKernel {
             }
             #[cfg(feature = "backtest")]
             ComputeRequest::ExportFactorScores(req) => {
-                let sec_hint = self.engine.security_count_hint();
+                let (sec_hint, _) = self.market_hint(session.data)?;
                 session.export_factor_scores(
                     *req,
                     stop,
@@ -2272,6 +2295,108 @@ impl DedupWork<'_> {
     }
 }
 
+/// Inclusive weekday upper bound for an A-share window, reserving at least one row.
+pub fn estimate_trading_days(
+    start: qsuite_core::TradeDate,
+    end: Option<qsuite_core::TradeDate>,
+    latest: Option<qsuite_core::TradeDate>,
+) -> u64 {
+    let end = end.into_iter().chain(latest).min().unwrap_or(start);
+    // Epoch day zero was Thursday. Count weekdays before each boundary
+    // relative to the preceding Monday, including dates before the epoch.
+    let weekdays_before = |day: i32| {
+        let offset = day + 3;
+        offset.div_euclid(7) * 5 + offset.rem_euclid(7).min(5)
+    };
+    let days =
+        weekdays_before(end.days_since_epoch() + 1) - weekdays_before(start.days_since_epoch());
+    days.max(1) as u64
+}
+
+impl WorkerHello {
+    /// Match IncrementalMemoryGuard::new. Live pressure reduces available
+    /// memory but does not change the worker's training spill threshold.
+    pub fn static_safe_limit_bytes(&self) -> u64 {
+        let scratch = (self.memory_limit_mb / 32).clamp(64, 1024);
+        self.memory_limit_mb
+            .saturating_sub(scratch)
+            .saturating_mul(1024 * 1024)
+    }
+}
+
+pub struct CombineResourceEstimate {
+    pub private_bytes: u64,
+    pub scratch_bytes: u64,
+    pub combine_slots: usize,
+}
+
+impl RunCombineRequest {
+    pub fn estimate_resources(
+        &self,
+        segment_days: u64,
+        securities: usize,
+        safe_limit_bytes: u64,
+    ) -> CombineResourceEstimate {
+        estimate_combine_resources(
+            &self.combine_config,
+            self.inputs.len(),
+            segment_days,
+            securities,
+            safe_limit_bytes,
+        )
+    }
+}
+
+impl RunCombineShardRequest {
+    pub fn estimate_resources(
+        &self,
+        securities: usize,
+        safe_limit_bytes: u64,
+    ) -> CombineResourceEstimate {
+        let days = (self.fold_end.saturating_sub(self.fold_start).max(1) as u64)
+            .saturating_mul(self.combine_config.retrain_every.max(1) as u64);
+        estimate_combine_resources(
+            &self.combine_config,
+            self.inputs.len(),
+            days,
+            securities,
+            safe_limit_bytes,
+        )
+    }
+}
+
+fn estimate_combine_resources(
+    config: &qsuite_combine::CombineConfig,
+    inputs: usize,
+    segment_days: u64,
+    securities: usize,
+    safe_limit_bytes: u64,
+) -> CombineResourceEstimate {
+    let cap = adaptive_combine_memory_limit_bytes(safe_limit_bytes) as u64;
+    let features = inputs.max(1);
+    let days = segment_days.saturating_add(config.required_history_days() as u64);
+    let row_bytes = (securities as u64)
+        .saturating_mul(features as u64)
+        .saturating_mul(4);
+    let grid = days.saturating_mul(row_bytes).min(cap);
+    let train = (config.train_window as u64)
+        .saturating_mul(row_bytes)
+        .min(cap);
+    let samples = sample_bytes(config.sample_filter.is_some(), days, securities as u64);
+    let window = config
+        .train_window
+        .saturating_add(config.valid_window)
+        .max(1);
+    let scratch_bytes = estimate_combine_window_bytes(window, securities, features)
+        .and_then(|bytes| combine_scratch_required_bytes(bytes, cap))
+        .unwrap_or(u64::MAX);
+    CombineResourceEstimate {
+        private_bytes: grid.saturating_add(train).saturating_add(samples),
+        scratch_bytes,
+        combine_slots: 1,
+    }
+}
+
 fn sample_bytes(enabled: bool, days: u64, sec: u64) -> u64 {
     // Two daily masks, one calendar year's fixed-point projection and rolling windows.
     if enabled {
@@ -2350,7 +2475,7 @@ fn estimate_source_recompute_bytes(
     }
 }
 
-/// Checked peak private host memory estimate for `EvalGruRequest` across all 4 sub-modes.
+/// Checked peak private host memory estimate for `EvalGruRequest` across all sub-modes.
 /// Counts `req.blobs` exactly once, sums coexisting allocations, and takes the max across
 /// mutually exclusive phases. Shared market cache hits are not double-counted.
 pub fn estimate_eval_gru_private_bytes(
@@ -2359,86 +2484,121 @@ pub fn estimate_eval_gru_private_bytes(
     securities: u64,
     threads: usize,
 ) -> Result<u64, ProtoError> {
-    const MIB: u64 = 1024 * 1024;
-    const CACHED_FP_BYTES: u64 = 8 * 1024;
-    if days == 0 || securities == 0 {
-        return Ok(req.blobs.len() as u64);
+    EvalMemoryPlan::from_eval(req)?.estimate(req, days, securities, threads)
+}
+
+impl EvalMemoryPlan {
+    /// Estimate the original request or a tile containing a subset of its sources.
+    pub fn estimate(
+        &self,
+        req: &EvalGruRequest,
+        days: u64,
+        securities: u64,
+        threads: usize,
+    ) -> Result<u64, ProtoError> {
+        const MIB: u64 = 1024 * 1024;
+        const CACHED_FP_BYTES: u64 = 8 * 1024;
+        if days == 0 || securities == 0 {
+            return Ok(req.blobs.len() as u64);
+        }
+        let cells = checked_mul(days, securities, "eval_gru_cells")?;
+        let rank_panel = checked_mul(cells, 4, "rank_panel")?;
+        let signal_f64 = checked_mul(cells, 8, "signal_f64")?;
+        let blob_once = req.blobs.len() as u64;
+        let par = threads.max(1) as u64;
+        let peak = match &req.task {
+            GruEvalTask::Prepare => {
+                let index_bytes = checked_mul(cells, 2, "prepare_index")?;
+                checked_add(index_bytes, 8 * MIB, "prepare_total")?
+            }
+            GruEvalTask::Evaluate(source) => {
+                let recompute = estimate_source_recompute_bytes(source, days, securities)?;
+                let workspace = checked_add(signal_f64, 16 * MIB, "eval_workspace")?;
+                checked_add(recompute, workspace, "eval_total")?
+            }
+            GruEvalTask::Screen { history, .. } => {
+                let mut cached_bytes = 0u64;
+                let mut source_peaks = Vec::new();
+                for (_, item) in history {
+                    match item {
+                        GruReference::Cached(_) => {
+                            cached_bytes = checked_add(cached_bytes, CACHED_FP_BYTES, "screen_fp")?;
+                        }
+                        GruReference::Source(src) => {
+                            let s = estimate_source_recompute_bytes(src, days, securities)?;
+                            source_peaks.push(checked_add(s, rank_panel, "screen_source_panel")?);
+                        }
+                    }
+                }
+                source_peaks.sort_unstable_by(|a, b| b.cmp(a));
+                let mut concurrent = 0u64;
+                for p in source_peaks.into_iter().take(par as usize) {
+                    concurrent = checked_add(concurrent, p, "screen_concurrent")?;
+                }
+                let cand_fp = checked_add(CACHED_FP_BYTES, cached_bytes, "screen_fps")?;
+                checked_add(cand_fp, concurrent, "screen_total")?
+            }
+            GruEvalTask::Exact { candidate, history } => {
+                let cand_recompute = estimate_source_recompute_bytes(candidate, days, securities)?;
+                let mut hist_peaks = Vec::with_capacity(history.len());
+                for (_, src) in history {
+                    let s = estimate_source_recompute_bytes(src, days, securities)?;
+                    let with_panel = checked_add(s, rank_panel, "exact_hist_panel")?;
+                    // Correlation workspace alongside candidate and history rank panels.
+                    hist_peaks.push(checked_add(with_panel, rank_panel, "exact_corr_ws")?);
+                }
+                hist_peaks.sort_unstable_by(|a, b| b.cmp(a));
+                let mut concurrent_hist = 0u64;
+                for p in hist_peaks.into_iter().take(par as usize) {
+                    concurrent_hist = checked_add(concurrent_hist, p, "exact_concurrent")?;
+                }
+                let phase_peak = cand_recompute.max(concurrent_hist);
+                checked_add(rank_panel, phase_peak, "exact_total")?
+            }
+            GruEvalTask::CorrPairSpill { left, right } => {
+                let obs = checked_add(days, req.eval.decay.max(1) as u64, "corr_observations")?;
+                self.spill_bytes(left, right, obs, securities)?
+            }
+            GruEvalTask::CorrMatrix { queries, targets } => {
+                let obs = checked_add(days, req.eval.decay.max(1) as u64, "corr_observations")?;
+                let mut seen = HashSet::new();
+                let mut source_peaks = Vec::new();
+                let mut unique_count = 0u64;
+                for (id, src) in queries.iter().chain(targets.iter()) {
+                    if seen.insert(*id) {
+                        unique_count += 1;
+                        let peak = match src {
+                            WireFactorSource::Expr { .. } => {
+                                self.expression_bytes(*id, obs, securities, false)?
+                            }
+                            _ => estimate_source_recompute_bytes(src, days, securities)?,
+                        };
+                        source_peaks.push(peak);
+                    }
+                }
+                source_peaks.sort_unstable_by(|a, b| b.cmp(a));
+                let mut concurrent = 0u64;
+                for p in source_peaks.into_iter().take(par as usize) {
+                    concurrent = checked_add(concurrent, p, "corr_matrix_concurrent")?;
+                }
+                let all_panels = checked_mul(unique_count, rank_panel, "corr_matrix_panels")?;
+                let n = queries.len() as u64;
+                let pairs = if targets.is_empty() {
+                    n.saturating_mul(n.saturating_add(1)) / 2
+                } else {
+                    n.saturating_mul(targets.len() as u64)
+                };
+                let corr_ws = checked_mul(par.min(pairs), rank_panel, "corr_matrix_ws")?;
+                let evaluation = checked_add(
+                    concurrent,
+                    self.base_bytes(obs, securities)?,
+                    "corr_matrix_base",
+                )?;
+                checked_add(all_panels, evaluation.max(corr_ws), "corr_matrix_total")?
+            }
+        };
+        checked_add(blob_once, peak, "eval_gru_with_blobs")
     }
-    let cells = checked_mul(days, securities, "eval_gru_cells")?;
-    let rank_panel = checked_mul(cells, 4, "rank_panel")?;
-    let signal_f64 = checked_mul(cells, 8, "signal_f64")?;
-    let blob_once = req.blobs.len() as u64;
-    let par = threads.max(1) as u64;
-    let peak = match &req.task {
-        GruEvalTask::Prepare => {
-            let index_bytes = checked_mul(cells, 2, "prepare_index")?;
-            checked_add(index_bytes, 8 * MIB, "prepare_total")?
-        }
-        GruEvalTask::Evaluate(source) => {
-            let recompute = estimate_source_recompute_bytes(source, days, securities)?;
-            let workspace = checked_add(signal_f64, 16 * MIB, "eval_workspace")?;
-            checked_add(recompute, workspace, "eval_total")?
-        }
-        GruEvalTask::Screen { history, .. } => {
-            let mut cached_bytes = 0u64;
-            let mut source_peaks = Vec::new();
-            for (_, item) in history {
-                match item {
-                    GruReference::Cached(_) => {
-                        cached_bytes = checked_add(cached_bytes, CACHED_FP_BYTES, "screen_fp")?;
-                    }
-                    GruReference::Source(src) => {
-                        let s = estimate_source_recompute_bytes(src, days, securities)?;
-                        source_peaks.push(checked_add(s, rank_panel, "screen_source_panel")?);
-                    }
-                }
-            }
-            source_peaks.sort_unstable_by(|a, b| b.cmp(a));
-            let mut concurrent = 0u64;
-            for p in source_peaks.into_iter().take(par as usize) {
-                concurrent = checked_add(concurrent, p, "screen_concurrent")?;
-            }
-            let cand_fp = checked_add(CACHED_FP_BYTES, cached_bytes, "screen_fps")?;
-            checked_add(cand_fp, concurrent, "screen_total")?
-        }
-        GruEvalTask::Exact { candidate, history } => {
-            let cand_recompute = estimate_source_recompute_bytes(candidate, days, securities)?;
-            let mut hist_peaks = Vec::with_capacity(history.len());
-            for (_, src) in history {
-                let s = estimate_source_recompute_bytes(src, days, securities)?;
-                let with_panel = checked_add(s, rank_panel, "exact_hist_panel")?;
-                // Correlation workspace alongside candidate and history rank panels.
-                hist_peaks.push(checked_add(with_panel, rank_panel, "exact_corr_ws")?);
-            }
-            hist_peaks.sort_unstable_by(|a, b| b.cmp(a));
-            let mut concurrent_hist = 0u64;
-            for p in hist_peaks.into_iter().take(par as usize) {
-                concurrent_hist = checked_add(concurrent_hist, p, "exact_concurrent")?;
-            }
-            let phase_peak = cand_recompute.max(concurrent_hist);
-            checked_add(rank_panel, phase_peak, "exact_total")?
-        }
-        GruEvalTask::CorrMatrix { queries, targets } => {
-            let mut seen = HashSet::new();
-            let mut source_peaks = Vec::new();
-            let mut unique_count = 0u64;
-            for (id, src) in queries.iter().chain(targets.iter()) {
-                if seen.insert(*id) {
-                    unique_count += 1;
-                    source_peaks.push(estimate_source_recompute_bytes(src, days, securities)?);
-                }
-            }
-            source_peaks.sort_unstable_by(|a, b| b.cmp(a));
-            let mut concurrent = 0u64;
-            for p in source_peaks.into_iter().take(par as usize) {
-                concurrent = checked_add(concurrent, p, "corr_matrix_concurrent")?;
-            }
-            let all_panels = checked_mul(unique_count, rank_panel, "corr_matrix_panels")?;
-            let corr_ws = checked_mul(par, rank_panel, "corr_matrix_ws")?;
-            checked_add(all_panels, concurrent.max(corr_ws), "corr_matrix_total")?
-        }
-    };
-    checked_add(blob_once, peak, "eval_gru_with_blobs")
 }
 
 #[cfg(any(feature = "backtest", test))]
@@ -2488,6 +2648,9 @@ pub(crate) fn estimate_factor_signal_bytes(
         .saturating_add(signal_gen)
         .saturating_add(sample_bytes(filtered, eval_days, sec))
 }
+
+#[cfg(test)]
+mod snapshot_tests;
 
 #[cfg(test)]
 mod broker_tests {
@@ -2576,8 +2739,7 @@ mod broker_tests {
         assert_eq!(broker.external_leased(), 0);
     }
 
-    #[test]
-    fn admitted_session_factory_enforces_manifest_mismatch_and_private_memory() {
+    fn admission_fixture() -> (tempfile::TempDir, qsuite_core::TradeDate, ComputeKernel) {
         use qsuite_core::{
             Board, DailyBar, RiskStatus, SecurityInfo, TradeDate, TradeStatus, TradingCalendar,
         };
@@ -2624,12 +2786,61 @@ mod broker_tests {
                 true,
             )
             .unwrap();
-        let shared = Arc::new(SharedDataEngine::new(store));
         let kernel = ComputeKernel::new(
-            shared.clone(),
+            Arc::new(SharedDataEngine::new(store)),
             Arc::new(ComputePool::new(2)),
             Arc::new(DedupPanelCache::new(0)),
         );
+        (dir, day, kernel)
+    }
+
+    #[cfg(feature = "backtest")]
+    #[test]
+    fn chunk_peak_survives_success_and_errors_and_excludes_rejected_entry() {
+        let (_dir, day, kernel) = admission_fixture();
+        let data: DataEngine = kernel.engine.new_session().into();
+        let manifest = data.verify_pinned_manifest().unwrap();
+        let guard = IncrementalMemoryGuard::test_tight_512m_guard();
+        let run = |market_manifest, cancelled| {
+            let request = ComputeRequest::ComputeMarketStats(Box::new(ComputeMarketStatsRequest {
+                market_manifest,
+                start_date: day,
+                end_date: day,
+                format: ExportScoreFormat::Parquet,
+            }));
+            let context = ChunkContext {
+                req_id: 7,
+                guard: guard.clone(),
+                stop: Arc::new(AtomicBool::new(cancelled)),
+                drain: Arc::default(),
+                manifest: Some(manifest.as_str().to_owned()),
+            };
+            let mut stats = ChunkExecStats::default();
+            let result = kernel.execute_chunk(request, context, None, &mut stats);
+            (result, stats)
+        };
+        let (result, stats) = run(manifest.as_str().to_owned(), false);
+        let ComputeResponse::MarketStatsComputed(out) = result.unwrap() else {
+            panic!("expected market stats");
+        };
+        assert_eq!(out.row_count, 1);
+        assert_eq!(stats.completed_units, 1);
+        assert_eq!(stats.peak_reserved_bytes, 64 << 20);
+
+        let (result, stats) = run("stale".into(), false);
+        assert!(matches!(result, Err(ProtoError::ManifestMismatch(_))));
+        assert_eq!(stats.completed_units, 0);
+        assert_eq!(stats.peak_reserved_bytes, 64 << 20);
+
+        let (result, stats) = run(manifest.as_str().to_owned(), true);
+        assert!(matches!(result, Err(ProtoError::Cancelled)));
+        assert_eq!(stats.peak_reserved_bytes, 0);
+    }
+
+    #[test]
+    fn admitted_session_factory_enforces_manifest_mismatch_and_private_memory() {
+        let (_dir, day, kernel) = admission_fixture();
+        let shared = &kernel.engine;
         let hello = WorkerHello {
             worker_id: "w-adm".into(),
             session_id: "s-adm".into(),

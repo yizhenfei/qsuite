@@ -2,6 +2,7 @@ use super::*;
 use qsuite_mining::{
     LlmError, MINING_CANDIDATES_JSON_SCHEMA, MineConfig, MineOrchestrator, RoundSummary,
 };
+use qsuite_storage::tasks::WaitReason;
 use serde_json::{Value, json};
 use std::{
     cell::{Cell, RefCell},
@@ -9,22 +10,29 @@ use std::{
 };
 
 struct Control {
+    db: SqlitePool,
+    task_id: i64,
+    epoch: i64,
+    waits: Mutex<ModelWaits>,
     stop: Arc<AtomicBool>,
     drain: Arc<AtomicBool>,
     cancel: watch::Sender<bool>,
     abort: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
-impl Default for Control {
-    fn default() -> Self {
+impl Control {
+    fn new(db: SqlitePool, task_id: i64, epoch: i64) -> Self {
         Self {
+            db,
+            task_id,
+            epoch,
+            waits: Mutex::default(),
             stop: Default::default(),
             drain: Default::default(),
             cancel: watch::channel(false).0,
             abort: Default::default(),
         }
     }
-}
-impl Control {
+
     fn cancel(&self) {
         self.stop.store(true, Ordering::Release);
         self.cancel.send_replace(true);
@@ -52,7 +60,11 @@ impl JobManager {
         let start = Instant::now();
         let id = job.id;
         let _workers = self.inner.cluster.track_wave(id);
-        let control = Arc::new(Control::default());
+        let control = Arc::new(Control::new(
+            ctx.manager.db_pool().clone(),
+            id,
+            ctx.task.run_epoch,
+        ));
         let _guard = CancelOnDrop(control.clone());
         let mut signal = ctx.control_signal();
         if *signal.borrow() != super::ControlSignal::Run
@@ -81,6 +93,15 @@ impl JobManager {
                     self.inner.cluster.changed();
                     deadline = Some(Instant::now() + Duration::from_secs(self.inner.cfg.shutdown_grace_secs));
                     write_wave_log(log, wave, "daemon shutting down").await?;
+                }
+                refreshed = async {
+                    sleep(Duration::from_secs(300)).await;
+                    let ctrl = control.clone();
+                    self.blocking(move |_| ctrl.heartbeat()).await
+                }, if !control.stop.load(Ordering::Acquire) => {
+                    if let Err(error) = refreshed {
+                        tracing::warn!(id, %error, "could not refresh model wait");
+                    }
                 }
                 _ = wait_deadline(deadline), if deadline.is_some() && !control.stop.load(Ordering::Acquire) => control.cancel(),
                 _ = super::control_requested(&mut signal), if !control.stop.load(Ordering::Acquire) => control.cancel()
@@ -394,32 +415,135 @@ fn guard(
     control: Arc<Control>,
     pending: PendingRequest,
 ) -> qsuite_llm_client::client::RequestGuard {
-    Box::new(move || {
-        let mut cancel = control.cancel.subscribe();
-        ctx.set_wait_reason(Some(qsuite_storage::tasks::WaitReason::Provider))
+    Box::new(move || control.request(&pending, ctx.acquire_llm_permit(&provider)))
+}
+
+// Only the newest live request is visible. Keep older requests until they
+// finish so out-of-order releases cannot clear a concurrent wait.
+#[derive(Default)]
+struct ModelWaits {
+    next_id: u64,
+    active: BTreeMap<u64, WaitReason>,
+    displayed: Option<(WaitReason, String)>,
+}
+
+struct ModelWait {
+    control: Arc<Control>,
+    id: u64,
+}
+
+impl Control {
+    fn request(
+        self: &Arc<Self>,
+        pending: &PendingRequest,
+        acquire: impl Future<Output = Result<crate::LlmPermit>>,
+    ) -> std::result::Result<Box<dyn Send>, ClientError> {
+        let mut cancel = self.cancel.subscribe();
+        let id = {
+            let mut waits = self.waits.lock().unwrap();
+            waits.next_id += 1;
+            waits.next_id
+        };
+        let wait = ModelWait {
+            control: self.clone(),
+            id,
+        };
+        wait.set(Some(WaitReason::Provider), None)
             .map_err(journal_error)?;
-        let acquired = tokio::runtime::Handle::current().block_on(async {
+        let permit = tokio::runtime::Handle::current().block_on(async {
             tokio::select! {
                 biased;
-                _=cancel.wait_for(|stop|*stop)=>Err(ClientError::Http("cancelled".into())),
-                p=ctx.acquire_llm_permit(&provider)=>p.map_err(journal_error),
+                _ = cancel.wait_for(|stop| *stop) => Err(ClientError::Http("cancelled".into())),
+                p = acquire => p.map_err(journal_error),
             }
-        });
-        ctx.set_wait_reason(None).map_err(journal_error)?;
-        let permit = acquired?;
-        if let Some((run, round, digest)) = pending.lock().unwrap().take() {
-            let stamp = timestamp(Utc::now());
-            ctx.manager
-                .db_pool()
-                .write_tx(|tx| {
-                    tx.execute(
-                "INSERT INTO mining_requests(task_id,run_id,round_no,digest,reconcile_status,updated_at) VALUES(?,?,?,?,'pending',?)
-                 ON CONFLICT(task_id,run_id,round_no) DO UPDATE SET digest=excluded.digest,response_json=NULL,reconcile_status='pending',updated_at=excluded.updated_at",
-                params![ctx.task.task_id, run, round, digest, stamp],
-            )
-                })
-                .map_err(journal_error)?;
+        })?;
+        let journal = pending.lock().unwrap().take();
+        wait.set(Some(WaitReason::ProviderResponse), journal)
+            .map_err(journal_error)?;
+        Ok(Box::new((wait, permit)))
+    }
+
+    // The stall detector uses updated_at. Leave the start of this wait and
+    // the last committed round untouched during slow calls.
+    fn heartbeat(&self) -> Result<()> {
+        let waits = self.waits.lock().unwrap();
+        if let Some((reason, since)) = &waits.displayed {
+            self.db.write_tx(|tx| {
+                tx.execute(
+                    "UPDATE tasks SET updated_at=?1 WHERE task_id=?2 AND run_epoch=?3
+                     AND status='running' AND wait_reason=?4 AND wait_started_at=?5",
+                    params![
+                        timestamp(Utc::now()),
+                        self.task_id,
+                        self.epoch,
+                        reason,
+                        since
+                    ],
+                )
+            })?;
         }
-        Ok(Box::new(permit))
-    })
+        Ok(())
+    }
 }
+
+impl ModelWait {
+    fn set(
+        &self,
+        reason: Option<WaitReason>,
+        journal: Option<(i64, i64, String)>,
+    ) -> rusqlite::Result<()> {
+        let ctrl = &self.control;
+        let mut waits = ctrl.waits.lock().unwrap();
+        if let Some(reason) = reason {
+            waits.active.insert(self.id, reason);
+        } else {
+            waits.active.remove(&self.id);
+        }
+        let next = waits.active.last_key_value().map(|(_, reason)| *reason);
+        let previous = waits.displayed.as_ref().map(|(reason, _)| *reason);
+        if previous == next && journal.is_none() {
+            return Ok(());
+        }
+        let since = waits.displayed.as_ref().map(|(_, stamp)| stamp);
+        let changed = ctrl.db.write_tx(|tx| {
+            let stamp = timestamp(Utc::now());
+            if let Some((run, round, digest)) = journal {
+                tx.execute(
+                    "INSERT INTO mining_requests(task_id,run_id,round_no,digest,reconcile_status,updated_at)
+                     VALUES(?,?,?,?,'pending',?)
+                     ON CONFLICT(task_id,run_id,round_no) DO UPDATE SET digest=excluded.digest,
+                     response_json=NULL,reconcile_status='pending',updated_at=excluded.updated_at",
+                    params![ctrl.task_id, run, round, digest, stamp],
+                )?;
+            }
+            // Another producer can replace the wait even during this epoch.
+            // Match both the reason and its start to protect a later identical wait.
+            let changed = previous != next && tx.execute(
+                "UPDATE tasks SET wait_reason=?1,wait_started_at=?2,updated_at=?3
+                 WHERE task_id=?4 AND run_epoch=?5 AND status='running'
+                 AND wait_reason IS ?6 AND wait_started_at IS ?7",
+                params![next, next.map(|_| &stamp), stamp, ctrl.task_id, ctrl.epoch, previous, since],
+            )? == 1;
+            Ok::<_, rusqlite::Error>(changed.then_some(stamp))
+        })?;
+        if previous != next {
+            waits.displayed = next.zip(changed);
+        }
+        Ok(())
+    }
+}
+
+impl Drop for ModelWait {
+    fn drop(&mut self) {
+        // The scoped pool rejects an expired epoch or a cancelled task before
+        // running our SQL. The status transition already cleared that wait.
+        if let Err(error) = self.set(None, None)
+            && !matches!(error, rusqlite::Error::QueryReturnedNoRows)
+        {
+            tracing::warn!(task_id = self.control.task_id, %error, "could not clear model wait");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

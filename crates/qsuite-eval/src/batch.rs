@@ -113,6 +113,7 @@ pub struct BatchMeter {
 }
 thread_local! {
     static METER:std::cell::Cell<BatchMeter>=std::cell::Cell::new(BatchMeter::default());
+    static POOL_THREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 pub struct ComputePool {
     shared: Arc<Shared>,
@@ -133,6 +134,7 @@ impl ComputePool {
         for index in 0..threads {
             let shared = pool.shared.clone();
             pool.workers.push(thread::spawn(move || {
+                POOL_THREAD.set(true);
                 while let Some(item) = shared.next(index) {
                     let _ = catch_unwind(AssertUnwindSafe(item));
                     let _queue = shared.queue.lock().unwrap();
@@ -142,6 +144,10 @@ impl ComputePool {
             }));
         }
         pool
+    }
+    /// A pool worker must not wait on resources held by a job queued behind it.
+    pub fn is_worker_thread() -> bool {
+        POOL_THREAD.get()
     }
     pub fn busy_threads(&self) -> usize {
         self.shared.busy.load(Ordering::Relaxed)
