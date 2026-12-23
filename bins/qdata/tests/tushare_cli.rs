@@ -230,7 +230,7 @@ fn phase2_offline_build_verify_and_status_cover_every_table() {
             ]),
         ),
         (
-            "futures/fut_daily/2014",
+            "futures/fut_daily/2014-01-h1",
             "ts_code,trade_date,pre_close,pre_settle,open,high,low,close,settle,vol,amount,oi",
             json!([
                 "IF1403.CFX",

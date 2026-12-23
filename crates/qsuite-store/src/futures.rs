@@ -581,6 +581,35 @@ pub(crate) fn verify_futures(
             "latest_trade_date",
             table.validate_latest(FUTURE_DAILY_BAR_TABLE_STEM, max_date),
         );
+        if !options.allow_coverage_lag
+            && let Some(cal) = calendar
+            && !contracts.is_empty()
+        {
+            let dates = cal.dates();
+            let mut cov_res = Ok(());
+            for c in &contracts {
+                let start = c.list_date;
+                let end = latest.min(c.delist_date);
+                if start > end {
+                    continue;
+                }
+                let lo = dates.partition_point(|&d| d < start);
+                let hi = dates.partition_point(|&d| d <= end);
+                for &d in &dates[lo..hi] {
+                    if !bar_keys.contains(&(c.contract_id, d)) {
+                        cov_res = Err(invariant(format!(
+                            "future_daily_bar missing {} on {d}",
+                            c.contract_id
+                        )));
+                        break;
+                    }
+                }
+                if cov_res.is_err() {
+                    break;
+                }
+            }
+            report.check(FUTURE_DAILY_BAR_TABLE_STEM, "coverage", cov_res);
+        }
     }
 
     if let Some(entry) = dominant_entry {

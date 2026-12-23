@@ -15,7 +15,7 @@ use crate::tushare::{
     read_pages,
 };
 use crate::tushare_build::{Row, Warnings};
-use crate::{AuditLog, IngestError, RawCache};
+use crate::{AuditEvent, AuditLog, IngestError, RawCache};
 
 const FUT_BASIC_API: &str = "fut_basic";
 const FUT_DAILY_API: &str = "fut_daily";
@@ -27,8 +27,43 @@ const FUT_DAILY_FIELDS: &str =
     "ts_code,trade_date,pre_close,pre_settle,open,high,low,close,settle,vol,amount,oi";
 const FUT_MAPPING_FIELDS: &str = "ts_code,trade_date,mapping_ts_code";
 
-fn daily_key(year: i32) -> String {
-    format!("futures/{FUT_DAILY_API}/{year}")
+struct DailySliceSpec {
+    year: i32,
+    start: TradeDate,
+    end: TradeDate,
+    key: String,
+    frozen: bool,
+}
+
+fn fut_daily_slices(cutoff: TradeDate) -> Vec<DailySliceSpec> {
+    let launch = FutureProduct::If.launch_date();
+    if cutoff < launch {
+        return Vec::new();
+    }
+    let mut slices = Vec::new();
+    for year in launch.year()..=cutoff.year() {
+        for month in 1..=12 {
+            let last_day = (28..=31)
+                .rev()
+                .find(|&day| TradeDate::from_ymd(year, month, day).is_ok())
+                .expect("valid month end");
+            for (half, start_day, end_day) in [(1u8, 1u8, 15u8), (2u8, 16u8, last_day)] {
+                let raw_start = TradeDate::from_ymd(year, month, start_day).expect("valid start");
+                let raw_end = TradeDate::from_ymd(year, month, end_day).expect("valid end");
+                if raw_end < launch || raw_start > cutoff {
+                    continue;
+                }
+                slices.push(DailySliceSpec {
+                    year,
+                    start: raw_start.max(launch),
+                    end: raw_end.min(cutoff),
+                    key: format!("futures/{FUT_DAILY_API}/{year:04}-{month:02}-h{half}"),
+                    frozen: raw_end < cutoff,
+                });
+            }
+        }
+    }
+    slices
 }
 
 fn mapping_key(product: FutureProduct, year: i32) -> String {
@@ -89,20 +124,16 @@ pub fn fetch(
         frozen: false,
     }];
     if cutoff.year() >= first_year {
-        for year in first_year..=cutoff.year() {
-            let start = TradeDate::from_ymd(year, 1, 1).expect("valid start");
-            let end = TradeDate::from_ymd(year, 12, 31)
-                .expect("valid end")
-                .min(cutoff);
-            let mut params = date_range_params(start, end);
+        for spec in fut_daily_slices(cutoff) {
+            let mut params = date_range_params(spec.start, spec.end);
             params.insert("exchange".into(), json!("CFFEX"));
             slices.push(FetchSlice {
-                key: daily_key(year),
+                key: spec.key,
                 api: FUT_DAILY_API,
                 fields: FUT_DAILY_FIELDS,
                 params,
-                date: end,
-                frozen: year < cutoff.year(),
+                date: spec.end,
+                frozen: spec.frozen,
             });
         }
         for product in FutureProduct::ALL {
@@ -210,102 +241,113 @@ pub fn stage(
     })?;
     let contracts: Vec<FutureContract> = contract_map.values().cloned().collect();
 
-    // 2. Parse fut_daily by year slice.
-    let first_year = FutureProduct::If.launch_date().year();
-    let mut bars_by_year: BTreeMap<i32, Vec<FutureDailyBar>> = BTreeMap::new();
+    // 2. Parse fut_daily by half-monthly slice (avoids Tushare offset pagination drops).
+    let mut year_maps: BTreeMap<i32, BTreeMap<(TradeDate, FutureContractId), FutureDailyBar>> =
+        BTreeMap::new();
     let mut bar_keys: BTreeSet<(FutureContractId, TradeDate)> = BTreeSet::new();
-    if cutoff.year() >= first_year {
-        for year in first_year..=cutoff.year() {
-            let key = daily_key(year);
-            let mut year_map: BTreeMap<(TradeDate, FutureContractId), FutureDailyBar> =
-                BTreeMap::new();
-            read_pages(&cache, &key, |page| {
-                for values in &page.items {
-                    let row = Row {
-                        fields: &page.fields,
-                        values,
-                    };
-                    let Some(ts_code) = row.text("ts_code") else {
-                        continue;
-                    };
-                    let Ok(contract_id) = FutureContractId::from_tushare(ts_code) else {
-                        continue;
-                    };
-                    let Some(contract) = contract_map.get(&contract_id) else {
-                        continue;
-                    };
-                    let Some(trade_date) = row.date("trade_date").filter(|&d| {
-                        d.year() == year
-                            && d <= cutoff
-                            && calendar.contains(d)
-                            && d >= contract.list_date
-                            && d <= contract.delist_date
-                    }) else {
-                        continue;
-                    };
-                    let Some(pre_settle) = parse_positive_decimal(row, "pre_settle", PRICE_SCALE)
-                    else {
-                        continue;
-                    };
-                    let pre_close =
-                        parse_positive_decimal(row, "pre_close", PRICE_SCALE).unwrap_or(pre_settle);
-                    let (Some(open), Some(high), Some(low), Some(close), Some(settle)) = (
-                        parse_positive_decimal(row, "open", PRICE_SCALE),
-                        parse_positive_decimal(row, "high", PRICE_SCALE),
-                        parse_positive_decimal(row, "low", PRICE_SCALE),
-                        parse_positive_decimal(row, "close", PRICE_SCALE),
-                        parse_positive_decimal(row, "settle", PRICE_SCALE),
-                    ) else {
-                        continue;
-                    };
-                    let volume = parse_nonneg_i64(row, "vol");
-                    let open_interest = parse_nonneg_i64(row, "oi");
-                    // Tushare fut_daily reports `amount` in 10,000 CNY (万元).
-                    let mut warnings = Warnings::default();
-                    let amount = warnings
-                        .convert(row, "amount", Decimal::from(10_000), false, true, |v| {
-                            let mut r = round_half_up(v, PRICE_SCALE).ok()?;
-                            r.rescale(PRICE_SCALE);
-                            Some(r)
-                        })
-                        .unwrap_or(Decimal::ZERO);
-                    warnings.record(audit, FUT_DAILY_API, format!("{contract_id}/{trade_date}"))?;
-                    let (up, down) = cffex_index_future_limits(pre_settle, contract.tick_size)?;
-                    // Widen synthetic ±10% band on extreme historical limit days so real OHLC stays valid.
-                    let mut limit_up = up.max(high);
-                    let mut limit_down = down.min(low);
-                    limit_up.rescale(PRICE_SCALE);
-                    limit_down.rescale(PRICE_SCALE);
-                    let high = high.max(open).max(close);
-                    let low = low.min(open).min(close);
-                    bar_keys.insert((contract_id, trade_date));
-                    year_map.insert(
-                        (trade_date, contract_id),
-                        FutureDailyBar {
-                            contract_id,
-                            trade_date,
-                            pre_close,
-                            pre_settle,
-                            open,
-                            high,
-                            low,
-                            close,
-                            settle,
-                            volume,
-                            amount,
-                            open_interest,
-                            limit_up,
-                            limit_down,
-                        },
-                    );
-                }
-                Ok(())
-            })?;
-            if !year_map.is_empty() {
-                bars_by_year.insert(year, year_map.into_values().collect());
+    for spec in fut_daily_slices(cutoff) {
+        read_pages(&cache, &spec.key, |page| {
+            for values in &page.items {
+                let row = Row {
+                    fields: &page.fields,
+                    values,
+                };
+                let Some(ts_code) = row.text("ts_code") else {
+                    continue;
+                };
+                let Ok(contract_id) = FutureContractId::from_tushare(ts_code) else {
+                    continue;
+                };
+                let Some(contract) = contract_map.get(&contract_id) else {
+                    continue;
+                };
+                let Some(trade_date) = row.date("trade_date").filter(|&d| {
+                    d >= spec.start
+                        && d <= spec.end
+                        && d <= cutoff
+                        && calendar.contains(d)
+                        && d >= contract.list_date
+                        && d <= contract.delist_date
+                }) else {
+                    continue;
+                };
+                let Some(pre_settle) = parse_positive_decimal(row, "pre_settle", PRICE_SCALE)
+                else {
+                    continue;
+                };
+                let pre_close =
+                    parse_positive_decimal(row, "pre_close", PRICE_SCALE).unwrap_or(pre_settle);
+                let (Some(open), Some(high), Some(low), Some(close)) = (
+                    parse_positive_decimal(row, "open", PRICE_SCALE),
+                    parse_positive_decimal(row, "high", PRICE_SCALE),
+                    parse_positive_decimal(row, "low", PRICE_SCALE),
+                    parse_positive_decimal(row, "close", PRICE_SCALE),
+                ) else {
+                    continue;
+                };
+                let settle = match parse_positive_decimal(row, "settle", PRICE_SCALE) {
+                    Some(settle) => settle,
+                    None => {
+                        audit.record(AuditEvent::SpecialRuleApplied {
+                            entity: FUT_DAILY_API.into(),
+                            key: format!("{contract_id}/{trade_date}"),
+                            rule: "fut_daily_settle_fallback_close".into(),
+                            detail: format!(
+                                "missing settle in fut_daily; fell back to close={close}"
+                            ),
+                        })?;
+                        close
+                    }
+                };
+                let volume = parse_nonneg_i64(row, "vol");
+                let open_interest = parse_nonneg_i64(row, "oi");
+                // Tushare fut_daily reports `amount` in 10,000 CNY (万元).
+                let mut warnings = Warnings::default();
+                let amount = warnings
+                    .convert(row, "amount", Decimal::from(10_000), false, true, |v| {
+                        let mut r = round_half_up(v, PRICE_SCALE).ok()?;
+                        r.rescale(PRICE_SCALE);
+                        Some(r)
+                    })
+                    .unwrap_or(Decimal::ZERO);
+                warnings.record(audit, FUT_DAILY_API, format!("{contract_id}/{trade_date}"))?;
+                let (up, down) = cffex_index_future_limits(pre_settle, contract.tick_size)?;
+                // Widen synthetic ±10% band on extreme historical limit days so real OHLC stays valid.
+                let mut limit_up = up.max(high);
+                let mut limit_down = down.min(low);
+                limit_up.rescale(PRICE_SCALE);
+                limit_down.rescale(PRICE_SCALE);
+                let high = high.max(open).max(close);
+                let low = low.min(open).min(close);
+                bar_keys.insert((contract_id, trade_date));
+                year_maps.entry(spec.year).or_default().insert(
+                    (trade_date, contract_id),
+                    FutureDailyBar {
+                        contract_id,
+                        trade_date,
+                        pre_close,
+                        pre_settle,
+                        open,
+                        high,
+                        low,
+                        close,
+                        settle,
+                        volume,
+                        amount,
+                        open_interest,
+                        limit_up,
+                        limit_down,
+                    },
+                );
             }
-        }
+            Ok(())
+        })?;
     }
+    let bars_by_year: BTreeMap<i32, Vec<FutureDailyBar>> = year_maps
+        .into_iter()
+        .filter(|(_, m)| !m.is_empty())
+        .map(|(year, m)| (year, m.into_values().collect()))
+        .collect();
 
     // 3. Parse fut_mapping dominant contract series per product.
     let mut dominant_map: BTreeMap<(FutureProduct, TradeDate), FutureDominant> = BTreeMap::new();
@@ -406,7 +448,7 @@ mod tests {
                 }),
                 "fut_daily" => {
                     let start = params["start_date"].as_str().unwrap_or_default();
-                    let items = if start.starts_with("2024") {
+                    let items = if start == "20240501" {
                         json!([
                             [
                                 "IF2406.CFX",
@@ -558,6 +600,160 @@ mod tests {
         assert!(
             future_issues.is_empty(),
             "unexpected verify issues: {future_issues:?}"
+        );
+        assert!(
+            cache
+                .data_path("tushare/futures/fut_daily/2024-05-h1.done.json")
+                .is_file()
+        );
+    }
+
+    #[test]
+    fn stage_falls_back_missing_settle_on_delist_date_to_close_and_audits() {
+        struct NullSettleSource;
+
+        impl TushareTransport for NullSettleSource {
+            fn post(&mut self, req: &Value) -> Result<TushareResponse, TransportError> {
+                let api = req["api_name"].as_str().unwrap_or_default();
+                let params = &req["params"];
+                let body = match api {
+                    "fut_basic" => json!({
+                        "code": 0,
+                        "data": {
+                            "fields": FUT_BASIC_FIELDS.split(',').collect::<Vec<_>>(),
+                            "items": [
+                                ["IC1901.CFX", "IC1901", "CFFEX", "中证500股指1901", "IC", 200, "指数点", 200, "指数点", "20190117", "20190118", "20190118"],
+                            ],
+                            "has_more": false,
+                        }
+                    }),
+                    "fut_daily" => {
+                        let start = params["start_date"].as_str().unwrap_or_default();
+                        let items = if start == "20190116" {
+                            json!([
+                                [
+                                    "IC1901.CFX",
+                                    "20190117",
+                                    4300.0,
+                                    4300.0,
+                                    4305.0,
+                                    4320.0,
+                                    4295.0,
+                                    4307.4,
+                                    4314.4,
+                                    12000,
+                                    1035456.0,
+                                    10593
+                                ],
+                                [
+                                    "IC1901.CFX",
+                                    "20190118",
+                                    4307.4,
+                                    4314.4,
+                                    4337.0,
+                                    4349.8,
+                                    4295.0,
+                                    4330.0,
+                                    null,
+                                    9415,
+                                    813600.648,
+                                    0
+                                ],
+                            ])
+                        } else {
+                            json!([])
+                        };
+                        json!({
+                            "code": 0,
+                            "data": {
+                                "fields": FUT_DAILY_FIELDS.split(',').collect::<Vec<_>>(),
+                                "items": items,
+                                "has_more": false,
+                            }
+                        })
+                    }
+                    "fut_mapping" => {
+                        let ts_code = params["ts_code"].as_str().unwrap_or_default();
+                        let start = params["start_date"].as_str().unwrap_or_default();
+                        let items = if ts_code == "IC.CFX" && start.starts_with("2019") {
+                            json!([
+                                ["IC.CFX", "20190117", "IC1901.CFX"],
+                                ["IC.CFX", "20190118", "IC1901.CFX"],
+                            ])
+                        } else {
+                            json!([])
+                        };
+                        json!({
+                            "code": 0,
+                            "data": {
+                                "fields": FUT_MAPPING_FIELDS.split(',').collect::<Vec<_>>(),
+                                "items": items,
+                                "has_more": false,
+                            }
+                        })
+                    }
+                    other => panic!("unexpected api_name {other}"),
+                };
+                Ok(TushareResponse {
+                    status: 200,
+                    body: serde_json::to_vec(&body).unwrap(),
+                })
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = DataStore::new(dir.path());
+        let d1: TradeDate = "2019-01-17".parse().unwrap();
+        let d2: TradeDate = "2019-01-18".parse().unwrap();
+        store
+            .publish_trading_calendar(
+                &TradingCalendar::new(vec![CALENDAR_START_DATE, d1, d2]).unwrap(),
+            )
+            .unwrap();
+        let cache = RawCache::new(store.raw_dir());
+        let mut client =
+            TushareClient::with_transport("offline-test-token".into(), 0, 5000, NullSettleSource)
+                .unwrap();
+        fetch(
+            &mut client,
+            &cache,
+            FetchOptions {
+                cutoff: d2,
+                force: false,
+                allow_coverage_lag: false,
+            },
+            |_| {},
+        )
+        .unwrap();
+
+        let mut audit = AuditLog::create(&store.logs_dir(), "futures-null-settle").unwrap();
+        let audit_path = audit.path().to_path_buf();
+        build(&store, d2, &mut audit).unwrap();
+        drop(audit);
+
+        let bars = store.read_future_daily_bar_year(2019).unwrap();
+        assert_eq!(bars.len(), 2);
+        let delist_bar = bars.iter().find(|b| b.trade_date == d2).unwrap();
+        assert_eq!(delist_bar.settle, delist_bar.close);
+        assert_eq!(delist_bar.settle, "4330.0000".parse::<Decimal>().unwrap());
+
+        let report = store
+            .verify_all_report_with_options(VerifyOptions::default())
+            .unwrap();
+        let future_issues: Vec<_> = report
+            .issues
+            .iter()
+            .filter(|i| i.table.starts_with("future_"))
+            .collect();
+        assert!(
+            future_issues.is_empty(),
+            "unexpected verify issues: {future_issues:?}"
+        );
+
+        let audit_text = std::fs::read_to_string(audit_path).unwrap();
+        assert!(
+            audit_text.contains("fut_daily_settle_fallback_close"),
+            "{audit_text}"
         );
     }
 }

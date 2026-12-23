@@ -72,7 +72,8 @@
      $$\Delta\Pi_{\text{mtm}} = s(P_s-P_{\text{pre\_settle}})Q_y M + s(P_s Q_t M - N_{\text{today}}),\quad G_{\text{new}} = \text{round}(P_s (Q_y+Q_t) M r_{\text{init}})$$
      $$\text{available\_cash} \mathrel{+}= \Delta\Pi_{\text{mtm}} - (G_{\text{new}} - G_{\text{old}}),\quad \text{margin\_used} \leftarrow G_{\text{new}}$$
      结算后 `unrealized_pnl = 0`，严格保持 `total_equity = cash + margin_used + market_value`。
-   - **到期交割**：`date >= contract.delist_date` 按 `bar.settle` 现金交割平仓并释放保证金（`SettlementEvent::FutureDelivery`）。
+   - **到期交割**：`date >= contract.delist_date` 按 `bar.settle` 现金交割平仓并释放保证金（`SettlementEvent::FutureDelivery`）；若到期日缺少日线 bar，则回退至 `pos.pre_settle`（若非正则取 `pos.last_price`）强制完成交割、标记 `missing_bar = true` 并输出 `WARN` 日志，防止过期持仓滞留与保证金永久锁死。
+   - **主力合约防前视与到期日切月**：`BeforeTrading` / `OnBarOpen` 返回 `T-1` 主力合约；仅当 `T-1` 主力 `delist_date <= today` 时提前回退至当日 `T` 主力合约，避免策略在到期日开盘仍拿到即将摘牌的合约。
    - **追保与强平**：若 $G_{\text{maint}} \le E_{\text{sub}} < G_{\text{new}}$ 进入追保区（`available_margin = 0`，禁新开仓与转出）；若 $E_{\text{sub}} < G_{\text{maint}}$（含穿仓），按名义价值降序在 `bar.settle` ± 不利滑点（限价带内）强平直至恢复初始保证金或空仓（`SettlementEvent::FutureForceClose`）。
    - **资金利用率**：`metrics.rs::utilization` 计入 `market_value + margin_used`。
 

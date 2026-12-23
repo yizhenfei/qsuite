@@ -396,7 +396,7 @@ impl FutureAccount {
 
         // 2. Expiry cash delivery (`date >= contract.delist_date`).
         for key in &keys {
-            let Some((contract, bar)) = bars_cache.get(&key.0) else {
+            let Some(contract) = market.future_contract_core(key.0) else {
                 continue;
             };
             if date < contract.delist_date {
@@ -405,6 +405,17 @@ impl FutureAccount {
             let Some(pos) = self.positions.get(key) else {
                 continue;
             };
+            let (settle_price, missing_bar) = match bars_cache.get(&key.0) {
+                Some((_, bar)) => (bar.settle, false),
+                None => {
+                    let fallback = if pos.pre_settle > Decimal::ZERO {
+                        pos.pre_settle
+                    } else {
+                        pos.last_price
+                    };
+                    (fallback, true)
+                }
+            };
             let qty = pos.total_qty();
             let side = pos.side;
             let (net_pnl, commission) = self.apply_close_fill(
@@ -412,7 +423,7 @@ impl FutureAccount {
                 side,
                 PositionEffect::Close,
                 qty,
-                bar.settle,
+                settle_price,
                 config,
                 Decimal::ZERO,
             )?;
@@ -423,9 +434,10 @@ impl FutureAccount {
                 symbol: key.0,
                 side,
                 qty,
-                settle_price: bar.settle,
+                settle_price,
                 commission,
                 realized_pnl: net_pnl,
+                missing_bar,
             }));
         }
 

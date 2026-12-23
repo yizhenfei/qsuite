@@ -354,3 +354,49 @@ fn verify_futures_catches_missing_contract_and_bad_references() {
             .any(|i| i.table == "future_dominant" && i.detail.contains("unknown contract"))
     );
 }
+
+#[test]
+fn verify_futures_catches_missing_daily_bar_on_delist_date() {
+    let d1: TradeDate = "2019-01-17".parse().unwrap();
+    let d2: TradeDate = "2019-01-18".parse().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let store = DataStore::new(dir.path());
+    store
+        .publish_trading_calendar(&TradingCalendar::new(vec![CALENDAR_START_DATE, d1, d2]).unwrap())
+        .unwrap();
+    store
+        .publish_future_contract(&[sample_contract("IC1901.CCFX", "2018-11-19", "2019-01-18")])
+        .unwrap();
+    let mut bars = BTreeMap::new();
+    bars.insert(
+        2019,
+        vec![sample_bar("IC1901.CCFX", "2019-01-17", "4314.4000")],
+    );
+    store.publish_future_daily_bar(&bars).unwrap();
+
+    let strict = store
+        .verify_all_report_with_options(VerifyOptions::default())
+        .unwrap();
+    assert!(
+        strict
+            .issues
+            .iter()
+            .any(|i| i.table == "future_daily_bar" && i.key == "coverage"),
+        "{:?}",
+        strict.issues
+    );
+
+    let lag_ok = store
+        .verify_all_report_with_options(VerifyOptions {
+            allow_coverage_lag: true,
+        })
+        .unwrap();
+    assert!(
+        !lag_ok
+            .issues
+            .iter()
+            .any(|i| i.table == "future_daily_bar" && i.key == "coverage"),
+        "{:?}",
+        lag_ok.issues
+    );
+}
