@@ -13,12 +13,8 @@ pub const CURATION_FP: FingerprintConfig = FingerprintConfig {
     coarse_margin: 0.0,
     low_coverage_fallback: 0.20,
 };
-fn calendar(data: &mut DataEngine) -> Result<Vec<TradeDate>> {
-    let mut cfg = EvalConfig::new(date("1990-01-01"));
-    cfg.universe = UniverseSpec::AllStock;
-    let mut req = cfg.data_request(0, FieldSet::new())?;
-    req.sim_context = None;
-    Ok(data.prepare(&req)?.eval_dates.clone())
+pub(super) fn calendar(data: &DataEngine) -> Result<Vec<TradeDate>> {
+    Ok(data.trading_dates_from(date("1990-01-01"))?)
 }
 
 fn anchor(
@@ -279,7 +275,7 @@ impl KernelSession<'_> {
         eval.periods_per_year = r.periods_per_year;
         let view = self
             .data
-            .prepare_shared(&eval.data_request(0, FieldSet::new())?)?;
+            .prepare_projection_shared(&eval.signal_data_request(0, FieldSet::new())?)?;
         let ctx = EvalContext(&view);
         Ok(PrepareSeedEvalOutput {
             eval_config_hash: ctx.base_eval_config_hash(&eval),
@@ -291,6 +287,60 @@ impl KernelSession<'_> {
         })
     }
 
+    pub(super) fn screen_top5(
+        &mut self,
+        r: ScreenTop5Batch,
+        stop: &AtomicBool,
+        on_progress: Option<&mut dyn FnMut(KernelProgress)>,
+    ) -> Result<ScreenTop5Output> {
+        r.validate()?;
+        let jobs = r
+            .items
+            .into_iter()
+            .map(|(id, raw)| {
+                check_stop(stop)?;
+                Ok((id, compile(&raw)?))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let fields = FieldSet::from_batch(jobs.iter().map(|(_, c)| c));
+        let view = self
+            .data
+            .prepare_shared(&r.eval.signal_data_request(r.warmup_days, fields)?)?;
+        check_stop(stop)?;
+        let eval_config_hash = EvalContext(&view).base_eval_config_hash(&r.eval);
+        let mut batch = EvalBatch::without_forward_returns(self.pool, view, r.eval);
+        if jobs.len() >= 2 {
+            batch = batch.with_shared_expressions(jobs.iter().map(|(_, c)| c));
+        }
+        let horizon = r.horizon;
+        let (results, _) = eval_pool_with_progress(
+            self.pool,
+            jobs,
+            stop,
+            on_progress,
+            move |(factor_id, checked), stop| -> Result<_> {
+                check_stop(stop)?;
+                let (ann_excess, ir, one_sided_turnover) =
+                    batch.evaluate_top5(&checked.spec, horizon)?;
+                Ok(qsuite_factor_types::eval::Top5Screen {
+                    factor_id,
+                    expr_hash: checked.expr_hash,
+                    ann_excess,
+                    ir,
+                    one_sided_turnover,
+                })
+            },
+        );
+        check_stop(stop)?;
+        let output = ScreenTop5Output {
+            eval_config_hash,
+            horizon,
+            items: results.into_iter().collect::<Result<_>>()?,
+        };
+        output.validate_metrics()?;
+        Ok(output)
+    }
+
     pub(super) fn eval_seeds(
         &mut self,
         r: EvalSeedBatch,
@@ -300,6 +350,7 @@ impl KernelSession<'_> {
         let EvalSeedBatch {
             eval,
             warmup_days,
+            omit_series,
             fp,
             items,
         } = r;
@@ -350,8 +401,12 @@ impl KernelSession<'_> {
                     check_stop(stop)?;
                     let ctx = batch.context();
                     let (report, fingerprint) = if item.need_eval {
-                        let (report, signal, _) =
+                        let (mut report, signal, _) =
                             batch.evaluate_with_signal_and_timing(&checked.spec)?;
+                        if omit_series {
+                            report.daily = Vec::new();
+                            report.ic_series = Vec::new();
+                        }
                         let fingerprint = item
                             .need_fingerprint
                             .then(|| {
@@ -1019,8 +1074,8 @@ fn parallel_screen_preserves_bits_ties_and_cache_revisions() {
     assert_eq!(kernel.curation.usage(), (0, 0));
 }
 
-#[test]
-fn fingerprint_only_seeds_skip_forward_batch() {
+#[cfg(test)]
+pub(super) fn seed_market() -> (tempfile::TempDir, DataEngine) {
     use qsuite_core::*;
     let dir = tempfile::tempdir().unwrap();
     let store = qsuite_store::DataStore::new(dir.path());
@@ -1034,8 +1089,9 @@ fn fingerprint_only_seeds_skip_forward_batch() {
     for i in 0..32u32 {
         let id = format!("6000{i:02}.SH").parse().unwrap();
         securities.push(SecurityInfo::stock(id, Board::Main, "Stock", listed, None).unwrap());
-        let price = 10000 + i;
-        for &trade_date in &days {
+        let mut previous = 10000 + i;
+        for (t, &trade_date) in days.iter().enumerate() {
+            let price = 10000 + i * (1 + t as u32);
             bars.push(DailyBar {
                 security_id: id,
                 trade_date,
@@ -1043,7 +1099,7 @@ fn fingerprint_only_seeds_skip_forward_batch() {
                 high: price.into(),
                 low: price.into(),
                 close: price.into(),
-                pre_close: price.into(),
+                pre_close: previous.into(),
                 volume: 1000.into(),
                 amount: (1000 * price).into(),
                 has_price_limit: false,
@@ -1052,6 +1108,7 @@ fn fingerprint_only_seeds_skip_forward_batch() {
                 trade_status: TradeStatus::Trading,
                 risk_status: RiskStatus::Normal,
             });
+            previous = price;
         }
     }
     store
@@ -1064,7 +1121,12 @@ fn fingerprint_only_seeds_skip_forward_batch() {
     store
         .publish_market_tables(&[], &[(2024, bars)].into(), true)
         .unwrap();
-    let mut data = DataEngine::new(store);
+    (dir, DataEngine::new(store))
+}
+
+#[test]
+fn fingerprint_only_seeds_skip_forward_batch() {
+    let (_dir, mut data) = seed_market();
     let mut eval = EvalConfig::new(date("2024-01-03"));
     eval.universe = UniverseSpec::AllStock;
     eval.neutralize = Some(NeutralizeMode::None);
@@ -1083,6 +1145,7 @@ fn fingerprint_only_seeds_skip_forward_batch() {
             let out = session
                 .eval_seeds(
                     EvalSeedBatch {
+                        omit_series: false,
                         eval: eval.clone(),
                         fp: Default::default(),
                         warmup_days: 0,
@@ -1100,6 +1163,156 @@ fn fingerprint_only_seeds_skip_forward_batch() {
                     .all(|r| r.report.is_some() == need_eval && r.fingerprint.is_some())
             );
         }
+    });
+}
+
+#[test]
+fn top5_matches_prepared_seed_metrics_and_omission_preserves_fingerprints() {
+    let (dir, mut data) = seed_market();
+    KernelSession::with_local_cache(&mut data, &ComputePool::new(2), |session| {
+        let prepared = session
+            .prepare_seed_eval(PrepareSeedEvalRequest {
+                segment_start: date("2024-01-05"),
+                segment_end: None,
+                universe: UniverseSpec::AllStock,
+                benchmark: "000300.SH".parse().unwrap(),
+                min_list_days: 0,
+                neutralize: NeutralizeMode::None,
+                exec_price: qsuite_eval::ExecPriceMode::Open,
+                custom_head: None,
+                periods_per_year: Some(242.0),
+            })
+            .unwrap();
+        let metadata = session.data.resident_view().unwrap();
+        assert!(metadata.prices.is_empty());
+        assert!(metadata.panel.loaded.numeric.is_empty());
+        let screen = ScreenTop5Batch {
+            eval: prepared.eval.clone(),
+            warmup_days: 3,
+            horizon: 5,
+            items: vec![
+                (17, "[steps]\noutput='ts_mean(close, 3)'".into()),
+                (9, "[steps]\noutput='close'".into()),
+            ],
+        };
+        let stop = AtomicBool::new(false);
+        let mut progress = Vec::new();
+        let mut insufficient = screen.clone();
+        insufficient.warmup_days = 2;
+        assert!(matches!(
+            session.execute(ComputeRequest::ScreenTop5(insufficient), &stop),
+            Err(ProtoError::Eval(qsuite_eval::EvalError::InvalidConfig(_)))
+        ));
+        let req = ComputeRequest::ScreenTop5(screen.clone());
+        let worker = ComputeKernel::new(
+            Arc::new(SharedDataEngine::new(qsuite_store::DataStore::new(
+                dir.path(),
+            ))),
+            Arc::new(ComputePool::new(2)),
+            Arc::new(DedupPanelCache::new(1024)),
+        );
+        let mut stats = ChunkExecStats::default();
+        let response = worker
+            .execute_chunk(
+                req.clone(),
+                ChunkContext {
+                    req_id: 7,
+                    guard: worker.local_guard.clone(),
+                    stop: Arc::default(),
+                    drain: Arc::default(),
+                    manifest: None,
+                },
+                Some(&mut |p| progress.push((p.done, p.total, p.fraction))),
+                &mut stats,
+            )
+            .unwrap();
+        assert_eq!(stats.completed_units, 2);
+        assert!(stats.compute_core_secs > 0.);
+        assert_eq!(progress.last(), Some(&(2, 2, Some(1.0))));
+        assert_eq!(response.completed_units(0), 2);
+        let ComputeResponse::Top5Screened(out) = response else {
+            panic!()
+        };
+        assert_eq!(out.eval_config_hash, prepared.eval_config_hash);
+        assert_eq!(out.horizon, screen.horizon);
+        assert_eq!(out.items.len(), 2);
+        let seeds = ComputeRequest::EvalSeeds(EvalSeedBatch {
+            fp: Default::default(),
+            eval: prepared.eval,
+            warmup_days: screen.warmup_days,
+            omit_series: false,
+            items: screen
+                .items
+                .iter()
+                .map(|(id, expr)| EvalSeedItem {
+                    factor_id: *id,
+                    expr_toml: expr.clone(),
+                    need_eval: true,
+                    need_fingerprint: true,
+                })
+                .collect(),
+        });
+        let ComputeResponse::SeedsEvaluated(mut full) =
+            session.execute(seeds.clone(), &stop).unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(full.items.len(), out.items.len());
+        assert!(!full.blobs.is_empty());
+        for (result, item) in full.items.iter_mut().zip(&out.items) {
+            let report = result.report.as_mut().unwrap();
+            let metrics = report.research.unwrap();
+            assert_eq!(item.factor_id, result.factor_id);
+            assert_eq!(item.expr_hash, report.expr_hash);
+            assert!(item.ir.is_some());
+            assert_eq!(item.ir, metrics.top5_ir_5d);
+            assert_eq!(item.ann_excess, metrics.top5_ann_excess_5d);
+            assert_eq!(item.one_sided_turnover, metrics.top5_one_sided_turnover_5d);
+            assert!(!report.daily.is_empty() && !report.ic_series.is_empty());
+            report.daily.clear();
+            report.ic_series.clear();
+        }
+        let ComputeRequest::EvalSeeds(mut short) = seeds else {
+            panic!()
+        };
+        short.omit_series = true;
+        let short = slice_request_range(&ComputeRequest::EvalSeeds(short), 0..2);
+        let ComputeResponse::SeedsEvaluated(trimmed) = session.execute(short, &stop).unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(
+            serde_json::to_value(&trimmed).unwrap(),
+            serde_json::to_value(&full).unwrap()
+        );
+        assert_eq!(trimmed.blobs, full.blobs);
+        let mut shards = Vec::new();
+        session
+            .execute_request_stream(
+                RequestStream::Request {
+                    req: req.clone(),
+                    max_chunk_items: Some(1),
+                },
+                &stop,
+                &mut |_, range, result| {
+                    assert_eq!(range, shards.len()..shards.len() + 1);
+                    shards.push(result?);
+                    Ok(StreamDecision::Continue)
+                },
+            )
+            .unwrap();
+        let ComputeResponse::Top5Screened(merged) = merge_compute_responses(shards).unwrap() else {
+            panic!()
+        };
+        assert_eq!(merged.items, out.items);
+        assert!(matches!(
+            session.execute_with_progress(
+                req,
+                &stop,
+                Some(&mut |_| stop.store(true, Ordering::Release))
+            ),
+            Err(ProtoError::Cancelled)
+        ));
     });
 }
 

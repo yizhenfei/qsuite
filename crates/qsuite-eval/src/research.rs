@@ -1,7 +1,7 @@
 #![allow(clippy::float_arithmetic)]
 
 use crate::{
-    EvalConfig, EvalContext, IcSummary, QuantileSummary, health,
+    EvalConfig, EvalContext, IcSummary, NeutralizeMode, QuantileSummary, health,
     metrics::{self, RankCorrelation},
     neutralize::CrossSectionNeutralizer,
     sim::{self, period_return},
@@ -9,6 +9,11 @@ use crate::{
 };
 use qsuite_factor::BuiltinField::{AdjClose, Amount, CircCap};
 use qsuite_factor_types::eval::ResearchMetrics;
+
+pub(crate) const HORIZONS: [usize; 4] = [1, 5, 10, 20];
+
+/// Annualized excess return, annualized information ratio and one-sided turnover.
+pub type HeadMetrics = (Option<f64>, Option<f64>, Option<f64>);
 
 #[derive(Default)]
 struct Average {
@@ -59,7 +64,7 @@ impl Head {
         }
     }
 
-    fn finish(self, h: usize, ann: f64) -> (Option<f64>, Option<f64>, Option<f64>) {
+    fn finish(self, h: usize, ann: f64) -> HeadMetrics {
         let summary = metrics::ic_summary_with_ann(self.returns, h, ann);
         (
             summary.mean.map(|m| m * ann / h as f64),
@@ -67,6 +72,97 @@ impl Head {
             self.turnover.mean(),
         )
     }
+}
+
+enum HeadSize {
+    Top5,
+    Top10,
+    Custom(f64),
+}
+
+struct HeadWorkspace {
+    neutralizer: CrossSectionNeutralizer,
+    alpha: Vec<f64>,
+    returns: Vec<f64>,
+    sorted: Vec<usize>,
+}
+
+impl HeadWorkspace {
+    fn new(width: usize) -> Self {
+        Self {
+            neutralizer: CrossSectionNeutralizer::default(),
+            alpha: vec![0.; width],
+            returns: vec![0.; width],
+            sorted: Vec::with_capacity(width),
+        }
+    }
+
+    fn rank(&mut self, obs: &Observation<'_>, mode: NeutralizeMode) {
+        sim::prepare_alpha(obs, mode, &mut self.neutralizer, &mut self.alpha);
+        self.sorted.clone_from(&obs.members);
+        self.sorted
+            .sort_unstable_by(|&a, &b| self.alpha[b].total_cmp(&self.alpha[a]).then(a.cmp(&b)));
+    }
+
+    fn rebalance<'a>(
+        &mut self,
+        sample: &Sample<'_>,
+        obs: &Observation<'_>,
+        t: usize,
+        h: usize,
+        heads: impl IntoIterator<Item = (&'a mut Head, HeadSize)>,
+    ) {
+        let n = self.sorted.len();
+        if n == 0 {
+            for (head, _) in heads {
+                head.previous.clear();
+            }
+            return;
+        }
+        // Accumulate the benchmark in universe order, the portfolio in rank order.
+        let mut sum = 0.;
+        for &i in &obs.members {
+            let r = period_return(sample.price(t, i), sample.price(t + h, i)).unwrap_or(0.);
+            self.returns[i] = r;
+            sum += r;
+        }
+        let benchmark = sum / n as f64;
+        for (head, size) in heads {
+            let count = match size {
+                HeadSize::Top5 => n.div_ceil(20),
+                HeadSize::Top10 => n.div_ceil(10),
+                HeadSize::Custom(q) => ((n as f64) * q).ceil().clamp(1.0, n as f64) as usize,
+            };
+            head.rebalance(&self.sorted[..count], &self.returns, benchmark, h > 1);
+        }
+    }
+}
+
+fn is_rebalance(sample: &Sample<'_>, t: usize, h: usize) -> bool {
+    t.is_multiple_of(h) && t + h < sample.prices.len()
+}
+
+pub(crate) fn top5(
+    ctx: &EvalContext<'_>,
+    values: &[f64],
+    warmup_days: usize,
+    h: usize,
+    config: &EvalConfig,
+) -> HeadMetrics {
+    let sample = ctx.sample_window(warmup_days);
+    let mut workspace = HeadWorkspace::new(sample.prices[0].len());
+    let mut head = Head::default();
+    let mut members = Vec::new();
+    for (t, o) in ctx.sample_observation_range().enumerate() {
+        if !is_rebalance(&sample, t, h) {
+            continue;
+        }
+        let obs = ctx.observation_at(values, o, members);
+        workspace.rank(&obs, ctx.mode());
+        workspace.rebalance(&sample, &obs, t, h, [(&mut head, HeadSize::Top5)]);
+        members = obs.members;
+    }
+    head.finish(h, config.periods_per_year.unwrap_or(metrics::ANN))
 }
 
 #[derive(Default)]
@@ -171,13 +267,9 @@ pub(crate) fn summarize(
             .0
             .summary_with_ann(h, ann)
     };
-    let [one, five, ten, twenty] = [1, 5, 10, 20].map(ic);
+    let [one, five, ten, twenty] = HORIZONS.map(ic);
     let days = &sample.observations[sample.first..];
-    let width = sample.prices[0].len();
-    let mut neutralizer = CrossSectionNeutralizer::default();
-    let mut alpha = vec![0.; width];
-    let mut returns = vec![0.; width];
-    let mut sorted = Vec::with_capacity(width);
+    let mut workspace = HeadWorkspace::new(sample.prices[0].len());
     let mut exposure = Exposure::default();
     let mut heads: [[Head; 2]; 4] = Default::default();
     let mut custom_head: Option<(qsuite_factor_types::eval::HeadEvalSpec, Head)> =
@@ -186,55 +278,28 @@ pub(crate) fn summarize(
     for (t, obs) in days.iter().enumerate() {
         pool.push(obs.members.len() as f64);
         exposure.observe(ctx, obs, sample.first, t);
-        sim::prepare_alpha(obs, ctx.mode(), &mut neutralizer, &mut alpha);
-        sorted.clone_from(&obs.members);
-        sorted.sort_unstable_by(|&a, &b| alpha[b].total_cmp(&alpha[a]).then(a.cmp(&b)));
-        for (h, pair) in [1, 5, 10, 20].into_iter().zip(&mut heads) {
-            if t % h != 0 || t + h >= sample.prices.len() {
-                continue;
-            }
-            if sorted.is_empty() {
-                for head in pair {
-                    head.previous.clear();
-                }
-                continue;
-            }
-            let mut sum = 0.;
-            for &i in &obs.members {
-                let r = period_return(sample.price(t, i), sample.price(t + h, i)).unwrap_or(0.);
-                returns[i] = r;
-                sum += r;
-            }
-            let benchmark = sum / sorted.len() as f64;
-            for (divisor, head) in [20, 10].into_iter().zip(pair) {
-                head.rebalance(
-                    &sorted[..sorted.len().div_ceil(divisor)],
-                    &returns,
-                    benchmark,
-                    h > 1,
+        workspace.rank(obs, ctx.mode());
+        for (h, [top5, top10]) in HORIZONS.into_iter().zip(&mut heads) {
+            if is_rebalance(sample, t, h) {
+                workspace.rebalance(
+                    sample,
+                    obs,
+                    t,
+                    h,
+                    [(top5, HeadSize::Top5), (top10, HeadSize::Top10)],
                 );
             }
         }
-        if let Some((spec, head)) = custom_head.as_mut() {
-            let h = spec.horizon;
-            if t % h == 0 && t + h < sample.prices.len() {
-                if sorted.is_empty() {
-                    head.previous.clear();
-                } else {
-                    let mut sum = 0.;
-                    for &i in &obs.members {
-                        let r =
-                            period_return(sample.price(t, i), sample.price(t + h, i)).unwrap_or(0.);
-                        returns[i] = r;
-                        sum += r;
-                    }
-                    let benchmark = sum / sorted.len() as f64;
-                    let top_k = ((sorted.len() as f64) * spec.head_quantile)
-                        .ceil()
-                        .clamp(1.0, sorted.len() as f64) as usize;
-                    head.rebalance(&sorted[..top_k], &returns, benchmark, h > 1);
-                }
-            }
+        if let Some((spec, head)) = custom_head.as_mut()
+            && is_rebalance(sample, t, spec.horizon)
+        {
+            workspace.rebalance(
+                sample,
+                obs,
+                t,
+                spec.horizon,
+                [(head, HeadSize::Custom(spec.head_quantile))],
+            );
         }
     }
     let [[a1, b1], [a5, b5], [a10, b10], [a20, b20]] = heads;

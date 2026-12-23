@@ -7983,7 +7983,7 @@ fn shard_checkpoint_persists_fences_epoch_preserves_progress_and_tracks_gc_blobs
 
 #[test]
 fn v27_experiment_assets_tags_archive_and_validate_link() {
-    assert_eq!(CURRENT_DB_VERSION, 31);
+    assert_eq!(CURRENT_DB_VERSION, 32);
     let f = Fixture::empty();
     let s = &f.store;
     let study = s
@@ -12340,4 +12340,248 @@ fn create_factor_enforces_market_scoped_builtin_shadowing_guard() {
         })
         .is_ok()
     );
+}
+
+mod top5_screen {
+    use super::*;
+    use qsuite_storage::sqlite::SqlitePool;
+    use std::{collections::HashMap, slice::from_ref};
+
+    fn screen(store: &FactorService, expr: &str) -> Top5Screen {
+        let factor = create(store, expr, expr, &[]).unwrap();
+        Top5Screen {
+            factor_id: factor.id,
+            expr_hash: factor.expr_hash,
+            ann_excess: Some(f64::from_bits(1)),
+            ir: Some(2.8_f64.next_down()),
+            one_sided_turnover: Some(-0.0),
+        }
+    }
+
+    #[test]
+    fn migration_v32_preserves_archived_evaluation_and_segment_binding() {
+        let f = Fixture::new();
+        let factor = create(&f.store, "alpha", "close", &[]).unwrap();
+        let (_, eval_id) = f
+            .store
+            .save_factor_eval("alpha", &report(&factor, "all-stock"))
+            .unwrap();
+        let db = Connection::open(f.store.path()).unwrap();
+        db.execute_batch(
+            "DROP TRIGGER trg_factors_invalidate_top5_screens;
+             DROP TABLE factor_top5_screens;
+             DELETE FROM schema_migrations WHERE namespace='factor' AND version=32;",
+        )
+        .unwrap();
+        assert_eq!(factor_version(&db), 31);
+        let archived = || {
+            db.query_row(
+                "SELECT e.*, s.* FROM factor_evals e JOIN study_segment_evals s
+                 ON s.eval_id=e.id AND s.factor_id=e.factor_id WHERE e.id=?",
+                [eval_id],
+                |row| {
+                    (0..row.as_ref().column_count())
+                        .map(|i| row.get(i))
+                        .collect::<rusqlite::Result<Vec<rusqlite::types::Value>>>()
+                },
+            )
+            .unwrap()
+        };
+        let before = archived();
+        let store = FactorService::open_pool_default(f.store.path()).unwrap();
+        assert_eq!(factor_version(&db), CURRENT_DB_VERSION);
+        assert!(
+            store
+                .load_top5_screens("all-stock", 5, &[factor.id])
+                .unwrap()
+                .is_empty()
+        );
+        let item = Top5Screen {
+            factor_id: factor.id,
+            expr_hash: factor.expr_hash,
+            ann_excess: None,
+            ir: None,
+            one_sided_turnover: None,
+        };
+        store
+            .upsert_top5_screens("all-stock", 5, from_ref(&item))
+            .unwrap();
+        drop(store);
+        let reopened = FactorService::open_pool_default(f.store.path()).unwrap();
+        assert_eq!(
+            reopened
+                .load_top5_screens("all-stock", 5, &[factor.id])
+                .unwrap()[&factor.id],
+            item
+        );
+        assert_eq!(archived(), before);
+        assert_fk(&db);
+    }
+
+    #[test]
+    fn exact_metrics_missing_values_and_window_horizon_isolation() {
+        let f = Fixture::new();
+        let store = &f.store;
+        let a = screen(store, "open");
+        let b = screen(store, "high");
+        let missing = Top5Screen {
+            ir: None,
+            ann_excess: None,
+            one_sided_turnover: None,
+            ..a.clone()
+        };
+        for (window, horizon) in [("a", 1), ("a", 5), ("a", 10), ("a", 20), ("b", 5)] {
+            store
+                .upsert_top5_screens(window, horizon, from_ref(&a))
+                .unwrap();
+        }
+        store
+            .upsert_top5_screens("a", 5, &[missing.clone(), b.clone()])
+            .unwrap();
+        let mut ids = vec![a.factor_id; 501];
+        ids.extend([i64::MAX, b.factor_id]);
+        assert_eq!(
+            store.load_top5_screens("a", 5, &ids).unwrap(),
+            HashMap::from([(a.factor_id, missing), (b.factor_id, b)])
+        );
+        for (window, horizon) in [("a", 1), ("a", 10), ("a", 20), ("b", 5)] {
+            let hits = store.load_top5_screens(window, horizon, &ids).unwrap();
+            assert_eq!(hits.len(), 1);
+            let hit = &hits[&a.factor_id];
+            assert_eq!(hit, &a);
+            assert_eq!(
+                hit.one_sided_turnover.map(f64::to_bits),
+                Some((-0.0_f64).to_bits())
+            );
+        }
+        assert!(store.load_top5_screens("a", 5, &[]).unwrap().is_empty());
+        assert!(store.get_factor_detail("open").unwrap().evals.is_empty());
+    }
+
+    #[test]
+    fn expression_change_invalidates_all_windows_and_stale_batch_rolls_back() {
+        let f = Fixture::new();
+        let store = &f.store;
+        let a = screen(store, "open");
+        let b = screen(store, "high");
+        let ids = [a.factor_id, b.factor_id];
+        store
+            .upsert_top5_screens("w", 5, &[a.clone(), b.clone()])
+            .unwrap();
+        store.upsert_top5_screens("x", 10, from_ref(&b)).unwrap();
+        store
+            .write_tx(|tx| {
+                tx.execute(
+                    "UPDATE factors SET expr_hash='new' WHERE id=?",
+                    [b.factor_id],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        assert!(store.load_top5_screens("x", 10, &ids).unwrap().is_empty());
+        let changed = Top5Screen {
+            ir: None,
+            ..a.clone()
+        };
+        for stale in [
+            b.clone(),
+            Top5Screen {
+                factor_id: i64::MAX,
+                ..b.clone()
+            },
+        ] {
+            assert!(
+                matches!(store.upsert_top5_screens("w", 5, &[changed.clone(), stale]),
+                Err(FactorServiceError::InvalidInput(msg)) if msg.contains("expr_hash"))
+            );
+            assert_eq!(
+                store.load_top5_screens("w", 5, &ids).unwrap(),
+                HashMap::from([(a.factor_id, a.clone())])
+            );
+        }
+        let fresh = Top5Screen {
+            expr_hash: "new".into(),
+            ..b
+        };
+        store.upsert_top5_screens("w", 5, from_ref(&fresh)).unwrap();
+        assert_eq!(
+            store.load_top5_screens("w", 5, &ids).unwrap()[&fresh.factor_id],
+            fresh
+        );
+        store
+            .write_tx(|tx| {
+                tx.execute(
+                    "DELETE FROM study_factors WHERE factor_id=?",
+                    [fresh.factor_id],
+                )?;
+                tx.execute("DELETE FROM factors WHERE id=?", [fresh.factor_id])?;
+                Ok(())
+            })
+            .unwrap();
+        let db = Connection::open(store.path()).unwrap();
+        assert_eq!(
+            db.query_row(
+                "SELECT count(*) FROM factor_top5_screens WHERE factor_id=?",
+                [fresh.factor_id],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap(),
+            0
+        );
+        assert_eq!(
+            store.load_top5_screens("w", 5, &ids).unwrap(),
+            HashMap::from([(a.factor_id, a)])
+        );
+        assert_fk(&db);
+    }
+
+    #[test]
+    fn invalid_inputs_and_fenced_writes_leave_cache_unchanged() {
+        let f = Fixture::new();
+        let store = &f.store;
+        let a = screen(store, "low");
+        for (hash, horizon) in [(" ", 5), ("w", 0), ("w", 3), ("w", usize::MAX)] {
+            assert!(
+                store
+                    .load_top5_screens(hash, horizon, &[a.factor_id])
+                    .is_err()
+            );
+            assert!(
+                store
+                    .upsert_top5_screens(hash, horizon, from_ref(&a))
+                    .is_err()
+            );
+        }
+        assert!(
+            store
+                .upsert_top5_screens("w", 5, &[a.clone(), a.clone()])
+                .is_err()
+        );
+        for invalid in [
+            Top5Screen {
+                ann_excess: Some(f64::NAN),
+                ..a.clone()
+            },
+            Top5Screen {
+                ir: Some(f64::INFINITY),
+                ..a.clone()
+            },
+            Top5Screen {
+                one_sided_turnover: Some(f64::NEG_INFINITY),
+                ..a.clone()
+            },
+        ] {
+            assert!(store.upsert_top5_screens("w", 5, &[invalid]).is_err());
+        }
+        let pool = SqlitePool::open(store.path(), &Default::default(), 1).unwrap();
+        let fenced = FactorService::from_pool(pool.for_task(i64::MAX, 1));
+        fenced.upsert_top5_screens("w", 5, &[]).unwrap();
+        assert!(fenced.upsert_top5_screens("w", 5, from_ref(&a)).is_err());
+        assert!(
+            fenced
+                .load_top5_screens("w", 5, &[a.factor_id])
+                .unwrap()
+                .is_empty()
+        );
+    }
 }

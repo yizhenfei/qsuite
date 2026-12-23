@@ -1259,6 +1259,205 @@ async fn factor_set_distributed_exact_matches_single_worker_history_and_fold_cou
     );
 }
 
+async fn rolling_server() -> (Server, qsuite_store::DataStore) {
+    use qsuite_core::TradingCalendar;
+    let server = Server::with_stocks(0, 40).await;
+    let market = qsuite_store::DataStore::new(server.dir.path().join("market"));
+    // Four extra calendar dates before the bars give 29 - 20 - 1 = 8 windows.
+    let mut dates = market.read_trading_calendar().unwrap().dates().to_vec();
+    dates.splice(
+        1..1,
+        (28..=31).map(|d| format!("2023-12-{d}").parse().unwrap()),
+    );
+    market
+        .publish_trading_calendar(&TradingCalendar::new(dates).unwrap())
+        .unwrap();
+    (server, market)
+}
+
+fn rolling_input(store: &FactorService) -> qsuite_factor_service::CreateStudyFactorSetInput {
+    // Close and volume pass the gate with identical ranks. The fourth
+    // window adds a forced member, so correlation also runs against it.
+    add_expressions(store, 3);
+    let study = store.resolve_study(Some("default")).unwrap();
+    let included = __test_create_in_study(
+        store,
+        study.id,
+        None,
+        None,
+        "[steps]\noutput='ts_delta(volume, 1)'",
+        &[],
+    );
+    store
+        .write_tx(|tx| {
+            tx.execute(
+                "UPDATE factors SET discovery_end_date =
+                     CASE WHEN id = ? THEN '2024-01-18' ELSE '2024-01-01' END",
+                [included.id],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    serde_json::from_value(serde_json::json!({
+        "name": "rolling",
+        "spec": {
+            "rolling": {"window_bars": 20, "step_bars": 1, "eval_horizon": 1},
+            "min_top5_ir": 0.0, "include_ids": [included.id], "max_abs_rank_corr": 0.9
+        }
+    }))
+    .unwrap()
+}
+
+#[tokio::test]
+async fn rolling_factor_set_restart_preserves_six_windows_while_waiting_for_a_worker() {
+    use qsuite_factor_service::FactorServiceError;
+    use qsuite_storage::tasks::TaskStatus;
+    let (server, _market) = rolling_server().await;
+    let layout = qsuite_storage::config::resolve(Some(server.path.clone())).unwrap();
+    let store = FactorService::open_pool_default(layout.db_path()).unwrap();
+    seed_study(&store, "default");
+    let created = store
+        .create_study_factor_set(Some("default"), &rolling_input(&store))
+        .unwrap();
+    let id = created.set.build_task_id.unwrap();
+    store
+        .write_tx(|tx| {
+            tx.execute(
+                "UPDATE tasks SET status='running',run_epoch=1 WHERE task_id=?",
+                [id],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let result = store.execute_study_factor_set_build_with_backend(
+        id,
+        &mut seed_kernel(&server),
+        None,
+        &mut |_, done, total| {
+            assert_eq!(total, 8);
+            if done == 6 {
+                return Err(FactorServiceError::Interrupted(
+                    "interrupted after 6/8".into(),
+                ));
+            }
+            Ok(())
+        },
+    );
+    assert!(matches!(result, Err(FactorServiceError::Interrupted(_))));
+    let before = store.prepare_factor_set_build(id).unwrap();
+    let prefix = before.rolling_progress.unwrap().completed;
+    assert_eq!(prefix.len(), 6);
+    assert!(
+        store
+            .get_study_factor_set(None, created.set.id)
+            .unwrap()
+            .slices
+            .is_empty()
+    );
+    drop(store);
+
+    let cluster = Cluster::start(&server, 0).await;
+    let m = &cluster.manager;
+    let state = wait_background(m, id, waiting).await;
+    assert_eq!((state.progress_done, state.progress_total), (6, Some(8)));
+    assert_eq!(state.progress_unit.as_deref(), Some("切片"));
+    let _worker = cluster.remote("rolling-restart", 2).await;
+    let state = wait_background(m, id, |t| {
+        assert!(t.progress_done >= 6);
+        t.status == TaskStatus::Completed
+    })
+    .await;
+    assert_eq!((state.progress_done, state.progress_total), (8, Some(8)));
+    let after = m.factor_service().prepare_factor_set_build(id).unwrap();
+    assert!(after.run_epoch > before.run_epoch);
+    let completed = after.rolling_progress.unwrap().completed;
+    assert_eq!(completed.len(), 8);
+    assert_eq!(completed[..6], prefix);
+    assert_eq!(
+        m.factor_service()
+            .get_study_factor_set(None, created.set.id)
+            .unwrap()
+            .slices
+            .len(),
+        8
+    );
+    cluster.finish().await;
+}
+
+#[tokio::test]
+async fn rolling_factor_set_distributed_matches_single_worker_and_tracks_slice_progress() {
+    use qsuite_storage::tasks::{TaskStatus, TaskStore};
+
+    let (server, market) = rolling_server().await;
+    let cluster = Cluster::start(&server, 0).await;
+    let m = &cluster.manager;
+    let store = m.factor_service();
+    let (_a, _b) = tokio::join!(
+        cluster.remote("rolling-a", 2),
+        cluster.remote("rolling-b", 2)
+    );
+    let submitted = m
+        .create_study_factor_set("default".into(), rolling_input(&store))
+        .await
+        .unwrap();
+    let task = submitted.set.build_task_id.unwrap();
+    let state = wait_background(m, task, |t| t.status == TaskStatus::Completed).await;
+    assert_eq!((state.progress_done, state.progress_total), (8, Some(8)));
+    assert_eq!(state.progress_unit.as_deref(), Some("切片"));
+    assert!(state.total_core_secs > 0.0);
+    let costs =
+        TaskStore::get_compute_cost_stats_in(&m.db_pool().read().transaction().unwrap()).unwrap();
+    for (kind, unit) in [("ScreenTop5", "factor"), ("EvalGru.Exact", "comparison")] {
+        assert!(
+            costs.iter().any(|c| c.compute_kind == kind
+                && c.work_unit == unit
+                && c.sample_count > 0
+                && c.ema_core_secs_per_unit > 0.0),
+            "{kind}: {costs:?}"
+        );
+    }
+    let mut actual = store
+        .get_study_factor_set(Some("default"), submitted.set.id)
+        .unwrap();
+    let sizes: Vec<_> = actual.slices.iter().map(|s| s.factor_ids.len()).collect();
+    assert_eq!(sizes, [1, 1, 1, 2, 2, 2, 2, 2]);
+    assert_eq!(actual.slices[3].replaced_count, 1);
+    assert_eq!(actual.slices[3].jaccard_prev, Some(0.5));
+    cluster.finish().await;
+
+    // Keep the reference cold so it cannot reuse the distributed screens or reports.
+    let reference =
+        FactorService::open_pool_default(server.dir.path().join("reference.db")).unwrap();
+    seed_study(&reference, "default");
+    let set = reference
+        .create_study_factor_set(Some("default"), &rolling_input(&reference))
+        .unwrap();
+    let id = set.set.build_task_id.unwrap();
+    reference
+        .write_tx(|tx| {
+            tx.execute(
+                "UPDATE tasks SET status='running',run_epoch=1 WHERE task_id=?",
+                [id],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let mut expected = reference
+        .execute_study_factor_set_build(
+            id,
+            &mut qsuite_data_engine::DataEngine::new(market),
+            Some(&qsuite_eval::ComputePool::new(1)),
+            None,
+        )
+        .unwrap()
+        .unwrap();
+    for slice in actual.slices.iter_mut().chain(&mut expected.slices) {
+        slice.created_at.clear();
+    }
+    assert_eq!(actual.factor_ids, expected.factor_ids);
+    assert_eq!(actual.slices, expected.slices);
+}
+
 #[tokio::test]
 async fn distributed_seed_fanout_and_spot_disconnect() {
     let server = Server::with_stocks(0, 40).await;

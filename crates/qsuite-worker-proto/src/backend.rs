@@ -54,6 +54,7 @@ impl CancelSource {
 pub fn request_stream_len(req: &ComputeRequest) -> Option<usize> {
     match req {
         ComputeRequest::EvalSeeds(b) => Some(b.items.len()),
+        ComputeRequest::ScreenTop5(b) => Some(b.items.len()),
         ComputeRequest::CurateInspect(b) => Some(b.items.len()),
         ComputeRequest::ComputeFingerprints(b) | ComputeRequest::RefreshFingerprints(b) => {
             Some(b.items.len())
@@ -67,9 +68,16 @@ pub fn slice_request_range(req: &ComputeRequest, range: Range<usize>) -> Compute
     use ComputeRequest::*;
     match req {
         EvalSeeds(b) => EvalSeeds(EvalSeedBatch {
+            omit_series: b.omit_series,
             eval: b.eval.clone(),
             warmup_days: b.warmup_days,
             fp: b.fp.clone(),
+            items: b.items[range].to_vec(),
+        }),
+        ScreenTop5(b) => ScreenTop5(ScreenTop5Batch {
+            eval: b.eval.clone(),
+            warmup_days: b.warmup_days,
+            horizon: b.horizon,
             items: b.items[range].to_vec(),
         }),
         CurateInspect(b) => CurateInspect(CurateInspectBatch {
@@ -678,6 +686,9 @@ pub trait KernelBackend: AsKernelBackend {
                 req,
                 max_chunk_items,
             } => {
+                if let ComputeRequest::ScreenTop5(b) = &req {
+                    b.validate()?;
+                }
                 let len = request_stream_len(&req);
                 let Some(total @ 1..) = len else {
                     let out = self.execute_request(req, stop);
@@ -923,6 +934,10 @@ pub fn split_compute_request(req: ComputeRequest, weights: &[usize]) -> Vec<Comp
             .into_iter()
             .map(|items| EvalSeeds(EvalSeedBatch { items, ..r.clone() }))
             .collect(),
+        ScreenTop5(mut r) => chunks(weights, std::mem::take(&mut r.items), |_, _| false)
+            .into_iter()
+            .map(|items| ScreenTop5(ScreenTop5Batch { items, ..r.clone() }))
+            .collect(),
         other => vec![other],
     }
 }
@@ -1052,6 +1067,22 @@ pub fn merge_compute_responses(
             }
             Ok(CurationInspected(out))
         }
+        Top5Screened(mut out) => {
+            for resp in responses {
+                let Top5Screened(o) = resp else {
+                    return Err(mismatch());
+                };
+                if out.eval_config_hash != o.eval_config_hash || out.horizon != o.horizon {
+                    return Err(mismatch());
+                }
+                out.items.extend(o.items);
+            }
+            let mut ids = std::collections::HashSet::with_capacity(out.items.len());
+            if out.items.iter().any(|item| !ids.insert(item.factor_id)) {
+                return Err(mismatch());
+            }
+            Ok(Top5Screened(out))
+        }
         SeedsEvaluated(mut out) => {
             for resp in responses {
                 let SeedsEvaluated(mut o) = resp else {
@@ -1074,5 +1105,95 @@ pub fn merge_compute_responses(
         }
         other if responses.len() == 0 => Ok(other),
         _ => Err(mismatch()),
+    }
+}
+
+#[test]
+fn top5_protocol_preserves_ranges_and_rejects_mixed_shards() {
+    let mut batch = ScreenTop5Batch {
+        eval: qsuite_eval::EvalConfig::new("2024-01-05".parse().unwrap()),
+        warmup_days: 8,
+        horizon: 1,
+        items: (1..=4)
+            .map(|id| (id, "[steps]\noutput='close'".into()))
+            .collect(),
+    };
+    for horizon in [1, 5, 10, 20, 0, 3, 21] {
+        batch.horizon = horizon;
+        assert_eq!(batch.validate().is_ok(), matches!(horizon, 1 | 5 | 10 | 20));
+    }
+    batch.horizon = 10;
+    let req = ComputeRequest::ScreenTop5(batch.clone());
+    assert_eq!(req.kind(), ComputeKind::ScreenTop5);
+    assert_eq!(request_stream_len(&req), Some(4));
+    assert_eq!(req.estimated_units(), 4);
+    assert!(WorkerCapabilities::new(false).supports(&req));
+    let parts = split_compute_request(req, &[1, 3]);
+    assert_eq!(parts.len(), 2);
+    for (part, range) in parts.into_iter().zip([0..1, 1..4]) {
+        let encoded = MasterToWorker::Request {
+            req_id: 8,
+            manifest_id: None,
+            estimated_core_secs: None,
+            payload: part,
+        }
+        .encode()
+        .unwrap();
+        let MasterToWorker::Request {
+            payload: ComputeRequest::ScreenTop5(decoded),
+            ..
+        } = MasterToWorker::decode(&encoded).unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(decoded.items, batch.items[range]);
+        assert_eq!(decoded.horizon, batch.horizon);
+        assert_eq!(decoded.warmup_days, batch.warmup_days);
+        assert_eq!(decoded.eval.start, batch.eval.start);
+    }
+    let first = ScreenTop5Output {
+        eval_config_hash: "a".repeat(64),
+        horizon: 10,
+        items: vec![qsuite_factor_types::eval::Top5Screen {
+            factor_id: 1,
+            expr_hash: "b".repeat(64),
+            ann_excess: Some(0.1),
+            ir: None,
+            one_sided_turnover: Some(0.75),
+        }],
+    };
+    let response = ComputeResponse::Top5Screened(first.clone());
+    let wire = WorkerToMaster::Response {
+        req_id: 8,
+        result: Ok(response.clone()),
+        telemetry: Default::default(),
+        stats: Default::default(),
+    }
+    .encode()
+    .unwrap();
+    let WorkerToMaster::Response {
+        result: Ok(ComputeResponse::Top5Screened(decoded)),
+        ..
+    } = WorkerToMaster::decode(&wire).unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(decoded.items, first.items);
+    let mut invalid = decoded;
+    invalid.items[0].ir = Some(f64::INFINITY);
+    assert!(invalid.validate_metrics().is_err());
+    for other in [
+        response.clone(),
+        ComputeResponse::RoundFinalized,
+        ComputeResponse::Top5Screened(ScreenTop5Output {
+            horizon: 5,
+            ..first.clone()
+        }),
+        ComputeResponse::Top5Screened(ScreenTop5Output {
+            eval_config_hash: "c".repeat(64),
+            ..first
+        }),
+    ] {
+        assert!(merge_compute_responses(vec![response.clone(), other]).is_err());
     }
 }

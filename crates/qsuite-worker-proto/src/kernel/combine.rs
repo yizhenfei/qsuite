@@ -57,11 +57,7 @@ fn segment_config(
     end: Option<TradeDate>,
     mut config: EvalConfig,
 ) -> Result<EvalConfig, ProtoError> {
-    let mut calendar = EvalConfig::new(TradeDate::from_ymd(1990, 1, 1).expect("calendar start"));
-    calendar.universe = qsuite_eval::UniverseSpec::AllStock;
-    let mut req = calendar.data_request(0, FieldSet::new())?;
-    req.sim_context = None;
-    let dates = &data.prepare(&req)?.eval_dates;
+    let dates = super::curation::calendar(data)?;
     if dates.len() < 3 {
         return Err(ProtoError::Parse(
             "evaluation requires three trading days".into(),

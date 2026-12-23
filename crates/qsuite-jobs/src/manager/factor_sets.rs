@@ -243,6 +243,10 @@ impl TaskManager {
                             backend,
                             Some(&stop),
                             &mut |stage, done, total| {
+                                // Rolling progress is committed together with its checkpoint.
+                                if stage == qsuite_factor_service::ROLLING_STAGE {
+                                    return Ok(());
+                                }
                                 if stage == "正交去重" {
                                     if current != stage {
                                         tracing::info!(task_id=id,source_task_id=?ctx.task.source_task_id,processed=done,total,"starting factor set screen");

@@ -340,6 +340,36 @@ mod tests {
     }
 
     #[test]
+    fn top5_rounds_up_ties_by_column_and_resets_turnover_after_empty_rebalance() {
+        let (mut view, mut config) = fixture(16, 32);
+        view.panel.loaded.numeric.clear();
+        config.periods_per_year = Some(5.);
+        let mut signal = vec![f64::NAN; 16 * 32];
+        signal[..32].fill(1.);
+        view.prices[5][0] = 2.;
+        // Day 5 has no members. Day 10 has only two tied members.
+        signal[10 * 32 + 2..10 * 32 + 4].fill(1.);
+        view.prices[15][2] = 2.;
+        let ctx = EvalContext(&view);
+        let full = ctx
+            .evaluate_signal_matrix(&signal, "ties", 0, &config)
+            .unwrap()
+            .research
+            .unwrap();
+        let (ann, ir, turnover) = crate::research::top5(&ctx, &signal, 0, 5, &config);
+        // The two excess returns are 1/2 - 1/32 and 1 - 1/2.
+        assert_eq!(ann.unwrap().to_bits(), (31.0_f64 / 64.).to_bits());
+        assert!(ir.is_some_and(f64::is_finite));
+        assert_eq!(turnover, None);
+        assert_eq!(
+            ann.map(f64::to_bits),
+            full.top5_ann_excess_5d.map(f64::to_bits)
+        );
+        assert_eq!(ir.map(f64::to_bits), full.top5_ir_5d.map(f64::to_bits));
+        assert_eq!(turnover, full.top5_one_sided_turnover_5d);
+    }
+
+    #[test]
     fn research_horizons_use_independent_signal_dates_and_drift_weights() {
         let (mut view, mut c) = fixture(10, 100);
         c.ic_horizon = 5;
