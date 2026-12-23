@@ -1084,6 +1084,29 @@ instance_types=["ecs.c8a.4xlarge"]"#;
     }
 
     #[test]
+    fn ownership_config_resolves_relative_and_absolute_baseline_paths() {
+        let abs = OwnershipConfig {
+            baseline_path: Some(PathBuf::from("/abs/baseline.parquet")),
+        };
+        assert_eq!(
+            abs.resolve_baseline_path(Some(Path::new("/etc/qsuite/qsuited.toml"))),
+            Some(PathBuf::from("/abs/baseline.parquet"))
+        );
+        let rel = OwnershipConfig {
+            baseline_path: Some(PathBuf::from("data/baseline.parquet")),
+        };
+        assert_eq!(
+            rel.resolve_baseline_path(Some(Path::new("/etc/qsuite/qsuited.toml"))),
+            Some(PathBuf::from("/etc/qsuite/data/baseline.parquet"))
+        );
+        assert_eq!(
+            rel.resolve_baseline_path(None),
+            Some(PathBuf::from("data/baseline.parquet"))
+        );
+        assert_eq!(OwnershipConfig::default().resolve_baseline_path(None), None);
+    }
+
+    #[test]
     fn intraday_config_parsing_validation_and_env_resolution() {
         const CHILD: &str = "QSUITE_TEST_HF_ENDPOINT_EXPECTED";
         if let Ok(expected) = env::var(CHILD) {

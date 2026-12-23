@@ -765,7 +765,7 @@ impl DataStore {
         Ok(())
     }
 
-    fn validate_retained_ownership(
+    pub(crate) fn validate_retained_ownership(
         &self,
         manifest: &Manifest,
         securities: &[SecurityInfo],

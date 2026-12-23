@@ -193,5 +193,10 @@ mod tests {
         let mut bad_no_ctrl = ok_none;
         bad_no_ctrl.controller_name = "珠海明骏".into();
         assert!(bad_no_ctrl.validate().is_err());
+        assert!(
+            CoreError::InvalidSecurityOwnership("bad".into())
+                .to_string()
+                .contains("invalid security ownership")
+        );
     }
 }

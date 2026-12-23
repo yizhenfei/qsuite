@@ -683,5 +683,65 @@ mod tests {
         );
         assert_eq!(moutai[0].out_date, Some(d6));
         assert_eq!(moutai[1].ownership_type, OwnershipType::CentralSoe);
+
+        // Baseline without sidecar meta falls back to max in_date; blank act_name becomes 未披露;
+        // invalid CSV row count errors loudly.
+        let no_meta_dir = dir.path().join("no_meta");
+        fs::create_dir_all(&no_meta_dir).unwrap();
+        let no_meta_base = no_meta_dir.join("baseline.parquet");
+        write_security_ownership_parquet(&no_meta_base, &base_rows).unwrap();
+        let (rows_nm, nm_rep) = build_security_ownership(
+            &store,
+            &securities,
+            Some(&no_meta_base),
+            None,
+            d6,
+            &mut audit,
+        )
+        .unwrap();
+        assert_eq!(nm_rep.baseline_rows, 3);
+        assert_eq!(rows_nm.len(), 4);
+
+        let bad_patch = dir.path().join("bad_patches");
+        fs::create_dir_all(&bad_patch).unwrap();
+        fs::write(bad_patch.join(OWNERSHIP_OVERRIDES_FILE), "too,few,cols\n").unwrap();
+        assert!(
+            build_security_ownership(
+                &store,
+                &securities,
+                Some(&base_path),
+                Some(&bad_patch),
+                d6,
+                &mut audit,
+            )
+            .is_err()
+        );
+        assert_eq!(parse_csv_line("a,\"b\"\"c\",d"), vec!["a", "b\"c", "d"]);
+        assert_eq!(cell_str(&[json!(42)], Some(0)), "42");
+        assert_eq!(cell_str(&[], Some(0)), "");
+
+        // No baseline + blank act_name fallback path.
+        let blank_name_dir = dir.path().join("blank_name");
+        let bn_store = DataStore::new(&blank_name_dir);
+        let bn_cache = RawCache::new(bn_store.raw_dir());
+        let bn_res = VecDeque::from(vec![
+            page(json!([[
+                "000651.SZ",
+                "L",
+                "19961118",
+                null,
+                "",
+                "民营企业"
+            ]])),
+            page(json!([])),
+            page(json!([])),
+        ]);
+        let mut bn_client =
+            TushareClient::with_transport("tok".into(), 0, 5000, MockTransport(bn_res)).unwrap();
+        fetch_stock_basic_snapshot(&mut bn_client, &bn_cache, d5, false).unwrap();
+        let (bn_rows, _) =
+            build_security_ownership(&bn_store, &securities, None, None, d5, &mut audit).unwrap();
+        assert_eq!(bn_rows.len(), 1);
+        assert_eq!(bn_rows[0].controller_name, "未披露");
     }
 }

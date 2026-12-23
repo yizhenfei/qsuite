@@ -223,5 +223,23 @@ mod tests {
                 .iter()
                 .any(|(p, _, _)| p.contains("security_ownership"))
         );
+        // Full snapshot verify and retained validation paths.
+        let report = store.inspect_snapshot(&manifest).unwrap();
+        assert!(
+            report
+                .tables
+                .iter()
+                .any(|t| t.name == SECURITY_OWNERSHIP_TABLE_STEM && t.row_count == 2)
+        );
+        let d2: TradeDate = "2020-02-04".parse().unwrap();
+        store
+            .validate_retained_ownership(&manifest, &[stock("000651.SZ")], d2)
+            .unwrap();
+        let d_before: TradeDate = "2020-02-03".parse().unwrap();
+        assert!(
+            store
+                .validate_retained_ownership(&manifest, &[stock("000651.SZ")], d_before)
+                .is_err()
+        );
     }
 }

@@ -265,5 +265,68 @@ mod tests {
         out.clear();
         crate::status::status(&store, &mut out).unwrap();
         assert!(String::from_utf8_lossy(&out).contains("security_ownership:"));
+
+        // Direct CLI metadata / verify helper / unhandled / token-missing error paths.
+        assert_eq!(Dataset::Ownership.as_str(), "ownership");
+        assert!(is_ownership(Dataset::Ownership));
+        assert!(!is_ownership(Dataset::Industry));
+        out.clear();
+        verify_ownership(&store, &mut out).unwrap();
+        assert!(String::from_utf8_lossy(&out).contains("rows=2"));
+        assert!(
+            !try_run(
+                &Command::Status,
+                &store,
+                &ownership_cfg,
+                &tushare_cfg,
+                None,
+                Utc::now(),
+                &mut out,
+            )
+            .unwrap()
+        );
+        let err_fetch = try_run(
+            &Command::Fetch {
+                only: Some(Dataset::Ownership),
+                symbols: vec![],
+                cutoff: CutoffArgs {
+                    include_today: false,
+                    until: Some(d2),
+                    until_utc: None,
+                    until_latest: None,
+                },
+                force: false,
+                allow_coverage_lag: false,
+            },
+            &store,
+            &ownership_cfg,
+            &tushare_cfg,
+            None,
+            Utc::now(),
+            &mut out,
+        );
+        assert!(err_fetch.is_err());
+        let err_sync = try_run(
+            &Command::Sync {
+                only: Some(Dataset::Ownership),
+                symbols: vec![],
+                cutoff: CutoffArgs {
+                    include_today: false,
+                    until: Some(d2),
+                    until_utc: None,
+                    until_latest: None,
+                },
+                force: false,
+                patch_dir: None,
+                allow_coverage_lag: false,
+            },
+            &store,
+            &ownership_cfg,
+            &tushare_cfg,
+            None,
+            Utc::now(),
+            &mut out,
+        );
+        assert!(err_sync.is_err());
     }
 }
