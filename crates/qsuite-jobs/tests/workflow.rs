@@ -837,6 +837,7 @@ fn jobs_share_the_database_with_factor_and_backtest_stores() {
                 ("jobs", 18, "semantic_mining_jobs_and_defaults"),
                 ("jobs", 19, "global_mining_range_jobs"),
                 ("jobs", 20, "rename_mining_range_to_arena"),
+                ("jobs", 21, "seed_volcengine_provider"),
                 ("tasks", 1, "init_tasks"),
                 ("tasks", 2, "task_submitted_by"),
                 ("tasks", 3, "normalize_wait_reason_and_curation_stage"),
@@ -871,6 +872,40 @@ fn jobs_share_the_database_with_factor_and_backtest_stores() {
         assert_eq!(kimi_model.reasoning_efforts, vec!["low", "high", "max"]);
         assert_eq!(kimi_model.default_reasoning_effort.as_deref(), Some("low"));
         assert_eq!(kimi_model.schedule.currency, "CNY");
+        let volc = reopened.get_provider("volcengine").unwrap();
+        assert_eq!(volc.name, "火山方舟");
+        assert_eq!(volc.protocol, "openai_compat");
+        assert_eq!(volc.endpoint, "https://ark.cn-beijing.volces.com/api/v3");
+        assert_eq!(volc.max_concurrent_requests, Some(4));
+        for (api_model, display_name) in [
+            ("coze-2-2-turbo-261215", "Coze 2.2 Turbo"),
+            ("doubao-seed-2-2-turbo-261215", "Doubao Seed 2.2 Turbo"),
+        ] {
+            let seeded = reopened
+                .list_models()
+                .unwrap()
+                .into_iter()
+                .find(|m| m.provider_id == "volcengine" && m.api_model == api_model)
+                .expect("volcengine 2.2 model seeded");
+            assert_eq!(seeded.display_name, display_name);
+            assert!(!seeded.supports_temperature);
+            assert!(seeded.supports_json_object);
+            assert_eq!(seeded.reasoning_efforts, vec!["none", "low", "high", "max"]);
+            assert_eq!(seeded.default_reasoning_effort.as_deref(), Some("low"));
+            assert_eq!(seeded.schedule.currency, "CNY");
+            assert_eq!(
+                seeded.schedule.default_tier.input_cache_hit_per_1m,
+                Decimal::new(15, 2)
+            );
+            assert_eq!(
+                seeded.schedule.default_tier.input_cache_miss_per_1m,
+                Decimal::new(3, 0)
+            );
+            assert_eq!(
+                seeded.schedule.default_tier.output_per_1m,
+                Decimal::new(15, 0)
+            );
+        }
         assert_eq!(reopened.get_job(job.id).unwrap().status, JobStatus::Queued);
         assert_eq!(factors.get_mining_run(run.id).unwrap(), run);
         assert!(
@@ -1958,7 +1993,7 @@ async fn provider_scoped_sync_and_wave_use_model_capabilities_and_rotated_key() 
     store.approve_event(event.id).unwrap();
     assert_eq!(store.get_model(1).unwrap().schedule, original.schedule);
     assert_eq!(store.get_model(model.id).unwrap().schedule, schedules[0]);
-    assert_eq!(store.list_models().unwrap().len(), 6);
+    assert_eq!(store.list_models().unwrap().len(), 8);
     let mut request = mining_request(3600, Some(1));
     request.model_id = model.id;
     request.config_toml = Some("[llm]\nreasoning_effort='low'".into());
@@ -2022,6 +2057,58 @@ fn v4_to_v5_preserves_round_metrics_and_indexes() {
         )
         .unwrap();
     assert_eq!(indexes, 3);
+}
+
+#[test]
+fn v20_to_v21_seeds_volcengine_idempotently_and_respects_seed_defaults() {
+    let (_dir_no_seed, cfg_no_seed) = fixture(|_| 1);
+    let no_seed_store = Store::open(&cfg_no_seed.layout, &cfg_no_seed.storage, false).unwrap();
+    assert!(
+        no_seed_store
+            .list_providers()
+            .unwrap()
+            .iter()
+            .all(|p| p.id != "volcengine")
+    );
+    assert!(no_seed_store.list_models().unwrap().is_empty());
+
+    let (_dir_seed, cfg_seed) = fixture(|_| 1);
+    let db_seed = cfg_seed.layout.db_path();
+    fs::create_dir_all(db_seed.parent().unwrap()).unwrap();
+    let mut db = Connection::open(&db_seed).unwrap();
+    qsuite_jobs::store::initialize_shared_database(&mut db, None, true).unwrap();
+    db.execute(
+        "DELETE FROM llm_models WHERE provider_id = 'volcengine'",
+        [],
+    )
+    .unwrap();
+    db.execute(
+        "UPDATE llm_providers SET name = '自定义方舟' WHERE id = 'volcengine'",
+        [],
+    )
+    .unwrap();
+    db.execute(
+        "DELETE FROM schema_migrations WHERE namespace = 'jobs' AND version = 21",
+        [],
+    )
+    .unwrap();
+    drop(db);
+
+    let seeded_store = Store::open(&cfg_seed.layout, &cfg_seed.storage, true).unwrap();
+    let volc = seeded_store.get_provider("volcengine").unwrap();
+    assert_eq!(volc.name, "自定义方舟");
+    let models = seeded_store
+        .list_models()
+        .unwrap()
+        .into_iter()
+        .filter(|m| m.provider_id == "volcengine")
+        .collect::<Vec<_>>();
+    assert_eq!(models.len(), 2);
+    assert!(
+        models
+            .iter()
+            .all(|m| m.default_reasoning_effort.as_deref() == Some("low"))
+    );
 }
 
 #[tokio::test]
@@ -4033,7 +4120,7 @@ fn v30_jobs_v19_to_v32_jobs_v20_arena_migration_lossless() {
              seed_run_id INTEGER REFERENCES study_seed_runs(task_id),
              curation_task_id INTEGER REFERENCES curation_tasks(task_id)
          );
-         DELETE FROM schema_migrations WHERE (namespace='factor' AND version>=31) OR (namespace='jobs' AND version=20);
+         DELETE FROM schema_migrations WHERE (namespace='factor' AND version>=31) OR (namespace='jobs' AND version>=20);
          PRAGMA foreign_keys = ON;",
     )
     .unwrap();
@@ -4293,6 +4380,7 @@ fn list_mining_arena_model_stats_aggregates_llm_and_gp() {
 async fn gp_run_manager_lifecycle_and_model_stats_metrics() {
     let (_dir, config) = fixture(|_| 1);
     let manager = JobManager::new(config).unwrap();
+    manager.disable_auto_dispatch();
     let arena = manager
         .factor_service()
         .create_mining_arena(qsuite_factor_service::CreateMiningArenaInput {

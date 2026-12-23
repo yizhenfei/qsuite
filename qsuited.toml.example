@@ -84,6 +84,7 @@ idle_timeout_secs = 300
 [llm.api_keys]
 # deepseek = "sk-deepseek-..."
 # kimi = "sk-..."
+# volcengine = "replace-with-ark-api-key"
 # bedrock = "ABSK..."
 
 [scheduler]

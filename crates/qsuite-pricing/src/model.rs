@@ -321,3 +321,27 @@ pub fn default_kimi_schedules() -> Vec<ModelPriceSchedule> {
     })
     .collect()
 }
+
+pub fn default_volcengine_schedules() -> Vec<ModelPriceSchedule> {
+    fn rates(hit: i64, miss: i64, output: i64) -> PriceRates {
+        PriceRates {
+            input_cache_hit_per_1m: Decimal::new(hit, 2),
+            input_cache_miss_per_1m: Decimal::new(miss, 2),
+            output_per_1m: Decimal::new(output, 2),
+        }
+    }
+    [
+        ("coze-2-2-turbo-261215", rates(15, 300, 1500)),
+        ("doubao-seed-2-2-turbo-261215", rates(15, 300, 1500)),
+    ]
+    .into_iter()
+    .map(|(model, default_tier)| ModelPriceSchedule {
+        model: model.into(),
+        currency: default_currency(),
+        timezone_offset_minutes: default_timezone(),
+        default_tier_name: "standard".into(),
+        default_tier,
+        override_rules: Vec::new(),
+    })
+    .collect()
+}

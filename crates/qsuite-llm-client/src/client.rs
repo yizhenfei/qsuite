@@ -1,6 +1,6 @@
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
 };
 use std::{io::ErrorKind, str::FromStr, thread, time::Duration};
 
@@ -127,12 +127,21 @@ pub trait LlmProvider {
     }
 }
 
+static PROMPT_CACHE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn generate_prompt_cache_id() -> String {
+    let nanos = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0);
+    let seq = PROMPT_CACHE_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("qsuite-{:x}-{:x}-{:x}", std::process::id(), nanos, seq)
+}
+
 pub type RequestGuard = Box<dyn Fn() -> Result<Box<dyn Send>, LlmError> + Send + Sync>;
 pub struct OpenAiCompatClient {
     cfg: LlmConfig,
     api_key: String,
     agent: ureq::Agent,
     cancelled: Arc<AtomicBool>,
+    prompt_cache_id: Option<String>,
     request_guard: Option<crate::client::RequestGuard>,
     log: Option<Box<dyn Fn(String) + Send + Sync>>,
 }
@@ -166,14 +175,29 @@ impl OpenAiCompatClient {
             .http_status_as_error(false)
             .build()
             .into();
+        let prompt_cache_id =
+            is_volcengine_ark_endpoint(&cfg.endpoint).then(generate_prompt_cache_id);
         Ok(Self {
             cfg,
             api_key,
             agent,
             cancelled: Arc::default(),
+            prompt_cache_id,
             log: None,
             request_guard: None,
         })
+    }
+
+    pub fn with_prompt_cache_id(mut self, id: impl Into<String>) -> Self {
+        let id = id.into();
+        let trimmed = id.trim();
+        self.prompt_cache_id = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn prompt_cache_id(&self) -> Option<&str> {
+        self.prompt_cache_id.as_deref()
     }
 
     pub fn cancel_handle(&self) -> impl FnOnce() + Send + use<> {
@@ -221,6 +245,7 @@ impl OpenAiCompatClient {
             payload["response_format"] = json!({"type": "json_object"});
         }
         let is_openrouter = is_openrouter_endpoint(&self.cfg.endpoint);
+        let is_ark = is_volcengine_ark_endpoint(&self.cfg.endpoint);
         if let Some(effort) = self
             .cfg
             .reasoning_effort
@@ -228,8 +253,10 @@ impl OpenAiCompatClient {
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            if is_openrouter && effort.eq_ignore_ascii_case("none") {
+            if effort.eq_ignore_ascii_case("none") && is_openrouter {
                 payload["reasoning"] = json!({"enabled": false});
+            } else if effort.eq_ignore_ascii_case("none") && is_ark {
+                payload["thinking"] = json!({"type": "disabled"});
             } else {
                 payload["reasoning_effort"] = json!(effort);
             }
@@ -247,13 +274,15 @@ impl OpenAiCompatClient {
     }
 
     fn send(&self, authorization: &HeaderValue, body: &str) -> Result<Vec<u8>, SendError> {
-        let mut response = self
+        let mut request = self
             .agent
             .post(&self.cfg.endpoint)
             .header(AUTHORIZATION, authorization.clone())
-            .header(CONTENT_TYPE, "application/json")
-            .send(body)
-            .map_err(SendError::Transport)?;
+            .header(CONTENT_TYPE, "application/json");
+        if let Some(cache_id) = self.prompt_cache_id.as_deref() {
+            request = request.header("X-Prompt-Cache-Id", cache_id);
+        }
+        let mut response = request.send(body).map_err(SendError::Transport)?;
         let status = response.status();
         if !status.is_success() {
             let detail = response
@@ -421,16 +450,27 @@ fn request_error(error: &ureq::Error) -> LlmError {
     LlmError::Http(message)
 }
 
-pub(crate) fn is_openrouter_endpoint(endpoint: &str) -> bool {
+fn endpoint_host(endpoint: &str) -> &str {
     let trimmed = endpoint.trim();
     let without_scheme = trimmed
         .strip_prefix("https://")
         .or_else(|| trimmed.strip_prefix("http://"))
         .unwrap_or(trimmed);
     let authority = without_scheme.split('/').next().unwrap_or("");
-    let host = authority.split(':').next().unwrap_or("");
-    host.eq_ignore_ascii_case("openrouter.ai")
-        || host.to_ascii_lowercase().ends_with(".openrouter.ai")
+    authority.split(':').next().unwrap_or("")
+}
+
+pub(crate) fn is_openrouter_endpoint(endpoint: &str) -> bool {
+    let host = endpoint_host(endpoint).to_ascii_lowercase();
+    host == "openrouter.ai" || host.ends_with(".openrouter.ai")
+}
+
+pub(crate) fn is_volcengine_ark_endpoint(endpoint: &str) -> bool {
+    let host = endpoint_host(endpoint).to_ascii_lowercase();
+    host == "volces.com"
+        || host.ends_with(".volces.com")
+        || host == "bytepluses.com"
+        || host.ends_with(".bytepluses.com")
 }
 
 fn is_openrouter_anthropic_model(model: &str) -> bool {
@@ -477,6 +517,7 @@ pub(crate) fn parse_completion_with_retryability(
         cache_read_input_tokens: Option<u64>,
         cached_tokens: Option<u64>,
         prompt_tokens_details: Option<PromptTokensDetails>,
+        input_tokens_details: Option<PromptTokensDetails>,
         completion_tokens_details: Option<CompletionTokensDetails>,
         cost: Option<Value>,
     }
@@ -571,6 +612,7 @@ pub(crate) fn parse_completion_with_retryability(
             cached_tokens: usage
                 .prompt_cache_hit_tokens
                 .or_else(|| usage.prompt_tokens_details.and_then(|d| d.cached_tokens))
+                .or_else(|| usage.input_tokens_details.and_then(|d| d.cached_tokens))
                 .or(usage.cache_read_input_tokens)
                 .or(usage.cached_tokens)
                 .unwrap_or(0),

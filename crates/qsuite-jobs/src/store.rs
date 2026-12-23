@@ -3,7 +3,7 @@ use crate::{JobsError, Result};
 use chrono::{DateTime, SecondsFormat, Utc};
 use qsuite_pricing::{
     ModelPriceSchedule, PricingDiffItem, default_deepseek_schedules, default_kimi_schedules,
-    diff_schedules,
+    default_volcengine_schedules, diff_schedules,
 };
 use qsuite_storage::{
     StorageError, StorageLayout, StorageSettings,
@@ -191,6 +191,13 @@ UPDATE llm_providers SET max_concurrent_requests=1 WHERE protocol='codex_cli';"}
         version: 20,
         name: "rename_mining_range_to_arena",
         sql: "",
+    },
+    Migration {
+        disable_foreign_keys: false,
+        namespace: NAMESPACE,
+        version: 21,
+        name: "seed_volcengine_provider",
+        sql: include_str!("seed_volcengine_provider.sql"),
     },
 ];
 
@@ -1709,6 +1716,9 @@ fn initialize_with_options(db: &mut Connection, opts: SharedInitOptions<'_>) -> 
         if migration.version == 20 {
             apply_jobs_v20(tx)?;
         }
+        if migration.version == 21 && opts.seed_defaults {
+            seed_volcengine_defaults(tx)?;
+        }
         Ok::<_, JobsError>(())
     })?;
     qsuite_backtest_store::migrate_backtest_schema(db)
@@ -1840,6 +1850,39 @@ fn seed_kimi_defaults(tx: &Transaction<'_>) -> Result<()> {
                 supports_temperature, supports_json_object, reasoning_efforts_json,
                 currency, timezone_offset_minutes, tiers_json, pricing_source_id, updated_at
              ) VALUES ('kimi', ?1, ?2, 0, 1, '[\"low\",\"high\",\"max\"]', ?3, ?4, ?5, NULL, ?6)",
+            params![
+                schedule.model,
+                display_name,
+                schedule.currency,
+                schedule.timezone_offset_minutes,
+                serde_json::to_string(&schedule)?,
+                timestamp,
+            ],
+        )?;
+    }
+    Ok(())
+}
+
+fn seed_volcengine_defaults(tx: &Transaction<'_>) -> Result<()> {
+    let timestamp = now();
+    tx.execute(
+        "INSERT OR IGNORE INTO llm_providers(id, name, protocol, endpoint, created_at, updated_at, sort_order, max_concurrent_requests)
+         VALUES ('volcengine', '火山方舟', 'openai_compat', 'https://ark.cn-beijing.volces.com/api/v3', ?1, ?1, 0, 4)",
+        params![timestamp],
+    )?;
+    for schedule in default_volcengine_schedules() {
+        let display_name = match schedule.model.as_str() {
+            "coze-2-2-turbo-261215" => "Coze 2.2 Turbo",
+            "doubao-seed-2-2-turbo-261215" => "Doubao Seed 2.2 Turbo",
+            other => other,
+        };
+        tx.execute(
+            "INSERT OR IGNORE INTO llm_models(
+                provider_id, api_model, display_name,
+                supports_temperature, supports_json_object, reasoning_efforts_json,
+                default_reasoning_effort, currency, timezone_offset_minutes,
+                tiers_json, pricing_source_id, updated_at, sort_order
+             ) VALUES ('volcengine', ?1, ?2, 0, 1, '[\"none\",\"low\",\"high\",\"max\"]', 'low', ?3, ?4, ?5, NULL, ?6, 0)",
             params![
                 schedule.model,
                 display_name,
