@@ -1,12 +1,15 @@
 use super::*;
-use crate::gp::{GpCheckpointState, GpRunOutcome, execute_gp_run};
+use crate::gp::{
+    GpCheckpointState, GpRunOutcome, ScreenBatchCtx, ScreenCandidate, ScreenFrameLimits,
+    execute_gp_run, screen_evolution_corrs, screen_gate2_suspects,
+};
 use qsuite_core::MarketDomain;
 use qsuite_factor_types::gp::{
     GpEliteOutcome, GpEvolutionConfig, GpFastMetrics, GpMineConfig, GpSeedConfig, GpSeedMode,
     GpSeedSource,
 };
 use qsuite_worker_proto::*;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::{
     Arc, Mutex,
@@ -28,6 +31,14 @@ struct GpMockBackend {
     blobs_dir: PathBuf,
     trace: Arc<Mutex<GpMockTrace>>,
     eval_seq: Arc<AtomicUsize>,
+    fail_screen_on_call: Option<usize>,
+    fail_screen_kind: ScreenFailKind,
+}
+
+#[derive(Clone, Copy)]
+enum ScreenFailKind {
+    TooLarge,
+    Cancelled,
 }
 
 fn mock_report(expr_hash: &str, end_date: &str) -> FactorEvalReport {
@@ -241,7 +252,17 @@ impl KernelBackend for GpMockBackend {
                 }))
             }
             ComputeRequest::CurateScreen(batch) => {
-                self.trace.lock().unwrap().screen_calls += 1;
+                let call_no = {
+                    let mut trace = self.trace.lock().unwrap();
+                    trace.screen_calls += 1;
+                    trace.screen_calls
+                };
+                if self.fail_screen_on_call == Some(call_no) {
+                    return match self.fail_screen_kind {
+                        ScreenFailKind::TooLarge => Err(ProtoError::TooLarge),
+                        ScreenFailKind::Cancelled => Err(ProtoError::Cancelled),
+                    };
+                }
                 let mut matches = vec![Vec::new(); batch.candidates.len()];
                 if batch.candidates.len() >= 2 {
                     // Mark candidate 1 as suspected historical duplicate and intra-batch match.
@@ -444,6 +465,8 @@ fn execute_gp_run_covers_seeding_screening_dedup_admission_and_guards() {
         blobs_dir: svc.blobs_dir(),
         trace: Default::default(),
         eval_seq: Arc::new(AtomicUsize::new(0)),
+        fail_screen_on_call: None,
+        fail_screen_kind: ScreenFailKind::TooLarge,
     };
     let stop = AtomicBool::new(false);
     let pause = AtomicBool::new(false);
@@ -513,4 +536,544 @@ fn execute_gp_run_covers_seeding_screening_dedup_admission_and_guards() {
     let trace = backend.trace.lock().unwrap();
     assert!(trace.eval_gp_calls >= 2);
     assert_eq!(trace.eval_cand_calls, 1);
+}
+
+struct RecordedFrame {
+    wire_frame_bytes: usize,
+    expanded: usize,
+    include_intra: bool,
+    cand_ids: Vec<i64>,
+}
+
+#[derive(Default)]
+struct RecordingScreenBackend {
+    frames: Vec<RecordedFrame>,
+    force_response: Option<ForceScreenResponse>,
+}
+
+enum ForceScreenResponse {
+    NeedsFullSync,
+    WrongLen,
+    TooLarge,
+}
+
+impl KernelBackend for RecordingScreenBackend {
+    fn execute_request(
+        &mut self,
+        req: ComputeRequest,
+        _stop: &AtomicBool,
+    ) -> Result<ComputeResponse, ProtoError> {
+        let ComputeRequest::CurateScreen(batch) = req else {
+            return Err(ProtoError::Invalid("unexpected request"));
+        };
+        if let Some(force) = &self.force_response {
+            return match force {
+                ForceScreenResponse::NeedsFullSync => Ok(ComputeResponse::CurationScreened(
+                    CurateScreenOutput::NeedsFullSync,
+                )),
+                ForceScreenResponse::WrongLen => Ok(ComputeResponse::CurationScreened(
+                    CurateScreenOutput::Screened {
+                        comparisons: 0,
+                        matches: Vec::new(),
+                    },
+                )),
+                ForceScreenResponse::TooLarge => Err(ProtoError::TooLarge),
+            };
+        }
+        let expanded = batch.expanded_bytes()?;
+        let blobs_len = batch.blobs.len();
+        let cand_ids: Vec<i64> = batch.candidates.iter().map(|c| c.factor_id).collect();
+        let rep_ids: Vec<i64> = batch.added_reps.iter().map(|r| r.factor_id).collect();
+        let include_intra = batch.include_intra_candidates;
+        let envelope = MasterToWorker::Request {
+            req_id: u64::MAX,
+            manifest_id: Some("f".repeat(64)),
+            estimated_core_secs: Some(1234.5),
+            payload: ComputeRequest::CurateScreen(batch),
+        };
+        let json_len = serde_json::to_vec(&envelope).unwrap().len();
+        let wire_frame_bytes = json_len + 4 + blobs_len;
+        self.frames.push(RecordedFrame {
+            wire_frame_bytes,
+            expanded,
+            include_intra,
+            cand_ids: cand_ids.clone(),
+        });
+        let mut matches = vec![Vec::new(); cand_ids.len()];
+        for (i, &cand_id) in cand_ids.iter().enumerate() {
+            for &rep_id in &rep_ids {
+                if rep_id < 0 {
+                    // Record every cross-chunk intra-candidate pair.
+                    matches[i].push(CoarseMatchWire {
+                        id: rep_id,
+                        approx_abs_corr: 0.91,
+                        approx_corr: 0.91,
+                    });
+                } else {
+                    // Assign highest correlation to the highest/last historical factor_id.
+                    let score = (rep_id as f64 / 100.0).min(0.99);
+                    matches[i].push(CoarseMatchWire {
+                        id: rep_id,
+                        approx_abs_corr: score,
+                        approx_corr: score,
+                    });
+                }
+            }
+            if include_intra && i > 0 {
+                matches[i].push(CoarseMatchWire {
+                    id: cand_ids[0],
+                    approx_abs_corr: 0.92,
+                    approx_corr: 0.92,
+                });
+            }
+            let _ = cand_id;
+        }
+        Ok(ComputeResponse::CurationScreened(
+            CurateScreenOutput::Screened {
+                comparisons: (cand_ids.len() * rep_ids.len()) as u64,
+                matches,
+            },
+        ))
+    }
+}
+
+fn seed_fp_record(
+    blobs_dir: &Path,
+    factor_id: i64,
+    tag: &str,
+    sample_days: usize,
+    security_count: usize,
+    seed_byte: i8,
+) -> qsuite_factor_types::FingerprintRecord {
+    let data = vec![seed_byte; sample_days * security_count];
+    let fp = FactorFingerprint {
+        fp_config_hash: qsuite_factor_types::FingerprintConfigHash::new(tag).unwrap(),
+        data_latest_date: "2024-12-31".parse().unwrap(),
+        start_date: "2020-01-01".parse().unwrap(),
+        end_date: "2024-12-31".parse().unwrap(),
+        universe: "all-stock".into(),
+        neutralize: NeutralizeMode::Sector,
+        sample_days,
+        security_count,
+        coverage_ratio: 1.0,
+        data,
+    };
+    let sha = FactorService::prepare_fingerprint_blob_in(blobs_dir, &fp).unwrap();
+    qsuite_factor_types::FingerprintRecord {
+        factor_id,
+        fp_config_hash: fp.fp_config_hash,
+        data_latest_date: fp.data_latest_date,
+        start_date: fp.start_date,
+        end_date: fp.end_date,
+        universe: fp.universe,
+        neutralize: fp.neutralize,
+        sample_days,
+        security_count,
+        coverage_ratio: 1.0,
+        blob_sha256: qsuite_factor_types::BlobSha256::new(sha).unwrap(),
+    }
+}
+
+fn mock_cand_wire(
+    tag: &str,
+    blobs_dir: &Path,
+    builder: &mut BlobAttachmentBuilder,
+    sample_days: usize,
+    security_count: usize,
+    seed_byte: i8,
+) -> WireFingerprint {
+    let data_vec = vec![seed_byte; sample_days * security_count];
+    let fp = FactorFingerprint {
+        fp_config_hash: qsuite_factor_types::FingerprintConfigHash::new(tag).unwrap(),
+        data_latest_date: "2024-12-31".parse().unwrap(),
+        start_date: "2020-01-01".parse().unwrap(),
+        end_date: "2024-12-31".parse().unwrap(),
+        universe: "all-stock".into(),
+        neutralize: NeutralizeMode::Sector,
+        sample_days,
+        security_count,
+        coverage_ratio: 1.0,
+        data: data_vec,
+    };
+    let sha = FactorService::prepare_fingerprint_blob_in(blobs_dir, &fp).unwrap();
+    let bytes = std::fs::read(qsuite_storage::blobs::blob_path(blobs_dir, &sha).unwrap()).unwrap();
+    let data = builder.attach_bytes(&sha, &bytes).unwrap();
+    WireFingerprint {
+        fp_config_hash: tag.to_owned(),
+        data_latest_date: "2024-12-31".into(),
+        start_date: "2020-01-01".into(),
+        end_date: "2024-12-31".into(),
+        universe: "all-stock".into(),
+        neutralize: NeutralizeMode::Sector,
+        sample_days,
+        security_count,
+        coverage_ratio: 1.0,
+        encoding: FingerprintEncoding::Zlib,
+        expanded_len: sample_days * security_count,
+        blob_sha256: sha,
+        data,
+    }
+}
+
+#[test]
+fn curate_screen_chunks_within_json_envelope_and_expanded_budgets_without_dropping_reps() {
+    let f = Fixture::new();
+    let blobs_dir = f.store.blobs_dir();
+    let tag = "gp-chunk-fp";
+    let fp_cfg = FingerprintConfig {
+        sample_days: 4,
+        ..FingerprintConfig::default()
+    };
+    let stop = AtomicBool::new(false);
+
+    // Identical tiny zlib blobs force chunking purely via serialized JSON metadata + envelope overhead.
+    let mut rows: Vec<qsuite_factor_types::FingerprintRecord> = (1..=12)
+        .map(|id| seed_fp_record(&blobs_dir, id, tag, 4, 4, 1))
+        .collect();
+    // Append one missing-blob record to ensure unreadable historical blobs are skipped without failing.
+    let mut missing = seed_fp_record(&blobs_dir, 99, tag, 4, 4, 2);
+    missing.blob_sha256 = qsuite_factor_types::BlobSha256::new("0".repeat(64)).unwrap();
+    rows.push(missing);
+    // Place the highest-correlation historical factor at the very end to prove nothing is dropped.
+    rows.push(seed_fp_record(&blobs_dir, 50, tag, 4, 4, 3));
+
+    let mut cand_builder = BlobAttachmentBuilder::new();
+    let fp_a = mock_cand_wire(tag, &blobs_dir, &mut cand_builder, 4, 4, 1);
+    let fp_b = mock_cand_wire(tag, &blobs_dir, &mut cand_builder, 4, 4, 3);
+    let cand_blobs = cand_builder.into_bytes();
+
+    // Budget fits ~3-4 WireCurationRep JSON entries per frame once envelope overhead is accounted for.
+    let json_limits = ScreenFrameLimits {
+        max_frame_bytes: 3_600,
+        max_expanded_bytes: 1024 * 1024,
+        envelope_headroom_bytes: 512,
+    };
+    let mut backend = RecordingScreenBackend::default();
+    let mut ctx = ScreenBatchCtx {
+        backend: &mut backend,
+        blobs_dir: &blobs_dir,
+        fp_hash: tag,
+        threshold: 0.5,
+        fp_cfg: &fp_cfg,
+        include_intra_candidates: false,
+        limits: json_limits,
+        stop: &stop,
+    };
+    // Sparse key_ids (2, 5) also verify candidate IDs stay negative and map back by key_id, not row index.
+    let max_corrs = screen_evolution_corrs(
+        &mut ctx,
+        vec![(2, fp_a.clone()), (5, fp_b.clone())],
+        &cand_blobs,
+        &rows,
+    )
+    .unwrap();
+    assert!(
+        backend.frames.len() >= 3,
+        "expected JSON-budget chunking, got {} frames",
+        backend.frames.len()
+    );
+    for frame in &backend.frames {
+        assert!(
+            frame.wire_frame_bytes <= json_limits.max_frame_bytes,
+            "frame overflow: {} > {}",
+            frame.wire_frame_bytes,
+            json_limits.max_frame_bytes
+        );
+        assert!(frame.expanded <= json_limits.max_expanded_bytes);
+        assert!(!frame.include_intra);
+        assert!(frame.cand_ids.iter().all(|&id| id < 0));
+    }
+    assert_eq!(max_corrs.get(&2).copied(), Some(0.50));
+    assert_eq!(max_corrs.get(&5).copied(), Some(0.50));
+    assert!(!max_corrs.contains_key(&0));
+
+    // Expanded-bytes budget forces chunking across BOTH candidates and reps, including cross-chunk intra pairs.
+    let expanded_rows = vec![
+        seed_fp_record(&blobs_dir, 10, tag, 4, 25, 1),
+        seed_fp_record(&blobs_dir, 20, tag, 4, 25, 2),
+        seed_fp_record(&blobs_dir, 30, tag, 4, 25, 3),
+    ];
+    let mut big_builder = BlobAttachmentBuilder::new();
+    let c0 = mock_cand_wire(tag, &blobs_dir, &mut big_builder, 4, 25, 1);
+    let c1 = mock_cand_wire(tag, &blobs_dir, &mut big_builder, 4, 25, 2);
+    let c2 = mock_cand_wire(tag, &blobs_dir, &mut big_builder, 4, 25, 3);
+    let big_blobs = big_builder.into_bytes();
+    let screen_cands = vec![
+        ScreenCandidate::new(-1, c0, &big_blobs).unwrap(),
+        ScreenCandidate::new(-2, c1, &big_blobs).unwrap(),
+        ScreenCandidate::new(-3, c2, &big_blobs).unwrap(),
+    ];
+    let cand_pos_map = vec![100, 200, 300];
+    let expanded_limits = ScreenFrameLimits {
+        max_frame_bytes: 128 * 1024,
+        max_expanded_bytes: 250, // each factor is 100 bytes expanded -> max 1 cand + 1 rep per frame
+        envelope_headroom_bytes: 512,
+    };
+    let mut gate2_backend = RecordingScreenBackend::default();
+    let mut gate2_ctx = ScreenBatchCtx {
+        backend: &mut gate2_backend,
+        blobs_dir: &blobs_dir,
+        fp_hash: tag,
+        threshold: 0.5,
+        fp_cfg: &fp_cfg,
+        include_intra_candidates: true,
+        limits: expanded_limits,
+        stop: &stop,
+    };
+    let suspects =
+        screen_gate2_suspects(&mut gate2_ctx, &screen_cands, &cand_pos_map, &expanded_rows)
+            .unwrap();
+    assert!(
+        gate2_backend.frames.len() >= 9,
+        "frames: {}",
+        gate2_backend.frames.len()
+    );
+    for frame in &gate2_backend.frames {
+        assert!(frame.wire_frame_bytes <= expanded_limits.max_frame_bytes);
+        assert!(frame.expanded <= expanded_limits.max_expanded_bytes);
+    }
+    assert_eq!(suspects.hist_ids, BTreeSet::from([10, 20, 30]));
+    assert_eq!(
+        suspects.intra_pairs,
+        vec![(100, 200), (100, 300), (200, 300)]
+    );
+    assert_eq!(suspects.positions, BTreeSet::from([100, 200, 300]));
+
+    // Empty historical rows with multiple candidates must still emit intra-candidate screening.
+    let mut intra_only_backend = RecordingScreenBackend::default();
+    let mut intra_only_ctx = ScreenBatchCtx {
+        backend: &mut intra_only_backend,
+        blobs_dir: &blobs_dir,
+        fp_hash: tag,
+        threshold: 0.5,
+        fp_cfg: &fp_cfg,
+        include_intra_candidates: true,
+        limits: expanded_limits,
+        stop: &stop,
+    };
+    let intra_only =
+        screen_gate2_suspects(&mut intra_only_ctx, &screen_cands[..2], &[10, 20], &[]).unwrap();
+    assert_eq!(intra_only.intra_pairs, vec![(10, 20)]);
+    assert_eq!(intra_only_backend.frames.len(), 1);
+    assert!(!intra_only_backend.frames[0].include_intra);
+}
+
+#[test]
+fn curate_screen_propagates_errors_instead_of_silently_bypassing_gate2() {
+    let f = Fixture::new();
+    let svc = &f.store;
+    let blobs_dir = svc.blobs_dir();
+    let tag = "gp-err-fp";
+    let fp_cfg = FingerprintConfig {
+        sample_days: 4,
+        ..FingerprintConfig::default()
+    };
+    let stop = AtomicBool::new(false);
+    let rows = vec![seed_fp_record(&blobs_dir, 1, tag, 4, 4, 1)];
+    let mut cb = BlobAttachmentBuilder::new();
+    let fp = mock_cand_wire(tag, &blobs_dir, &mut cb, 4, 4, 1);
+    let cblobs = cb.into_bytes();
+    let cand = vec![ScreenCandidate::new(-1, fp.clone(), &cblobs).unwrap()];
+
+    // Non-Screened response, wrong length, and TooLarge must all return Err.
+    for force in [
+        ForceScreenResponse::NeedsFullSync,
+        ForceScreenResponse::WrongLen,
+        ForceScreenResponse::TooLarge,
+    ] {
+        let mut backend = RecordingScreenBackend {
+            frames: Vec::new(),
+            force_response: Some(force),
+        };
+        let mut ctx = ScreenBatchCtx {
+            backend: &mut backend,
+            blobs_dir: &blobs_dir,
+            fp_hash: tag,
+            threshold: 0.5,
+            fp_cfg: &fp_cfg,
+            include_intra_candidates: false,
+            limits: ScreenFrameLimits::default(),
+            stop: &stop,
+        };
+        assert!(screen_gate2_suspects(&mut ctx, &cand, &[0], &rows).is_err());
+    }
+
+    // Single historical rep exceeding frame/expanded budget alongside candidate must fail instead of dropping or looping.
+    for limits in [
+        ScreenFrameLimits {
+            max_frame_bytes: 1_500,
+            max_expanded_bytes: 1024,
+            envelope_headroom_bytes: 256,
+        },
+        ScreenFrameLimits {
+            max_frame_bytes: 128 * 1024,
+            max_expanded_bytes: 24, // cand is 16 bytes, rep is 16 bytes -> 32 > 24
+            envelope_headroom_bytes: 256,
+        },
+    ] {
+        let mut backend = RecordingScreenBackend::default();
+        let mut ctx = ScreenBatchCtx {
+            backend: &mut backend,
+            blobs_dir: &blobs_dir,
+            fp_hash: tag,
+            threshold: 0.5,
+            fp_cfg: &fp_cfg,
+            include_intra_candidates: false,
+            limits,
+            stop: &stop,
+        };
+        let err = screen_gate2_suspects(&mut ctx, &cand, &[0], &rows).unwrap_err();
+        assert!(
+            err.to_string().contains("message exceeds size limit"),
+            "unexpected error for limits {limits:?}: {err}"
+        );
+    }
+
+    // End-to-end execute_gp_run: CurateScreen TooLarge in evolution and in finalization must fail.
+    let arena = svc
+        .create_mining_arena(CreateMiningArenaInput {
+            market: "cn_a",
+            bar_interval: "1d",
+            fee_bps: 0.0,
+            name: "gp_err_arena",
+            description: "",
+            universe: "all-stock",
+            benchmark: "000300.SH",
+            min_list_days: 60,
+            neutralize: "sector",
+            exec_price: "open",
+            start_date: "2020-01-01",
+            end_date: "2024-12-31",
+        })
+        .unwrap();
+    let seed_checked =
+        qsuite_factor::compile_expr(MarketDomain::CnA, "[steps]\noutput = 'close'").unwrap();
+    let seed_report = mock_report(&seed_checked.expr_hash, "2024-12-31");
+    let saved = svc
+        .arenas()
+        .save_mined_factor(SaveMinedFactorCmd {
+            arena_id: arena.id,
+            factor: CreateFactorCmd {
+                market: MarketDomain::CnA,
+                name: Some("seed_close_err"),
+                description: None,
+                definition: FactorDefinition::Expr {
+                    checked: &seed_checked,
+                    parents: &[],
+                },
+                origin: FactorCreateOrigin::Mined {
+                    source: MinedFactorSource::Llm,
+                    source_model: Some("m1"),
+                    arena_id: arena.id,
+                },
+                on_duplicate: DuplicatePolicy::ReuseOriented,
+            },
+            eval: EvalReportPayload::CrossSectional(&seed_report),
+            fingerprint: None,
+            status: MiningArenaFactorStatus::Accepted,
+            status_note: None,
+        })
+        .unwrap();
+    let hist_fp = FactorFingerprint {
+        fp_config_hash: qsuite_factor_types::FingerprintConfigHash::new("gp-mock-fp").unwrap(),
+        data_latest_date: "2024-12-31".parse().unwrap(),
+        start_date: "2020-01-01".parse().unwrap(),
+        end_date: "2024-12-31".parse().unwrap(),
+        universe: "all-stock".into(),
+        neutralize: NeutralizeMode::Sector,
+        sample_days: 4,
+        security_count: 4,
+        coverage_ratio: 1.0,
+        data: vec![1i8; 16],
+    };
+    svc.evals()
+        .upsert_fingerprints(&[(saved.factor.id, &hist_fp)])
+        .unwrap();
+
+    let cfg = GpMineConfig {
+        name: "gp_err_run".into(),
+        seed: GpSeedConfig {
+            mode: GpSeedMode::Hybrid,
+            source: GpSeedSource::ArenaAccepted,
+            seed_factor_ids: Vec::new(),
+            seed_ratio: 0.25,
+            building_block_prob: 0.5,
+        },
+        evolution: GpEvolutionConfig {
+            population_size: 12,
+            generations: 1,
+            rng_seed: 11,
+            elitism_count: 3,
+            tournament_size: 2,
+            max_accepted: 3,
+            ..Default::default()
+        },
+        window_probe: qsuite_factor_types::gate::WindowProbeConfig {
+            enabled: false,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+
+    for (label, fail_call, kind, expect_substr) in [
+        (
+            "evo_too_large",
+            1usize,
+            ScreenFailKind::TooLarge,
+            "message exceeds size limit",
+        ),
+        (
+            "gate2_too_large",
+            2usize,
+            ScreenFailKind::TooLarge,
+            "message exceeds size limit",
+        ),
+        ("evo_cancelled", 1usize, ScreenFailKind::Cancelled, "paused"),
+    ] {
+        let run = svc
+            .create_gp_mining_run(CreateGpMiningRunInput {
+                mining_arena_id: arena.id,
+                name: &format!("gp_err_{label}"),
+                config: &cfg,
+                submitted_by: None,
+            })
+            .unwrap();
+        let mut backend = GpMockBackend {
+            hist_factor_id: saved.factor.id,
+            arena_end: "2024-12-31".into(),
+            blobs_dir: blobs_dir.clone(),
+            trace: Default::default(),
+            eval_seq: Arc::new(AtomicUsize::new(0)),
+            fail_screen_on_call: Some(fail_call),
+            fail_screen_kind: kind,
+        };
+        let pause = AtomicBool::new(false);
+        let err = execute_gp_run(
+            svc,
+            run.task_id,
+            &mut backend,
+            &blobs_dir,
+            None,
+            &stop,
+            &pause,
+            |_| Ok(()),
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains(expect_substr),
+            "unexpected error for call {fail_call}: {err}"
+        );
+        let detail = svc
+            .get_gp_mining_run_detail(run.task_id, Some(arena.id))
+            .unwrap();
+        assert!(
+            detail
+                .elites
+                .iter()
+                .all(|e| e.outcome != GpEliteOutcome::Accepted),
+            "must not admit elites when CurateScreen fails: {:?}",
+            detail.elites
+        );
+    }
 }

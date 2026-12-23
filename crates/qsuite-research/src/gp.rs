@@ -151,6 +151,563 @@ impl Drop for GpSupplyGuard<'_> {
     }
 }
 
+const SCREEN_ENVELOPE_HEADROOM_BYTES: usize = 4096;
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ScreenFrameLimits {
+    pub(crate) max_frame_bytes: usize,
+    pub(crate) max_expanded_bytes: usize,
+    pub(crate) envelope_headroom_bytes: usize,
+}
+
+impl Default for ScreenFrameLimits {
+    fn default() -> Self {
+        Self {
+            max_frame_bytes: MAX_MESSAGE_BYTES,
+            max_expanded_bytes: MAX_MESSAGE_BYTES,
+            envelope_headroom_bytes: SCREEN_ENVELOPE_HEADROOM_BYTES,
+        }
+    }
+}
+
+struct CountingWriter(usize);
+
+impl std::io::Write for CountingWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 = self.0.saturating_add(buf.len());
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn json_encoded_len<T: serde::Serialize>(value: &T) -> Result<usize> {
+    let mut writer = CountingWriter(0);
+    serde_json::to_writer(&mut writer, value).map_err(|e| invalid(e.to_string()))?;
+    Ok(writer.0)
+}
+
+fn estimate_rep_json_bytes(factor_id: i64, fp: &WireFingerprint, blob_len: usize) -> Result<usize> {
+    let len = u32::try_from(blob_len).map_err(|_| proto_error(ProtoError::TooLarge))?;
+    let mut probe_fp = fp.clone();
+    probe_fp.data = BlobRef {
+        offset: u32::MAX,
+        len,
+    };
+    let probe = WireCurationRep {
+        factor_id,
+        fingerprint: probe_fp,
+    };
+    // +1 accounts for the JSON array comma separator.
+    Ok(json_encoded_len(&probe)?.saturating_add(1))
+}
+
+fn curate_screen_base_frame_bytes(
+    fp_config_hash: &str,
+    threshold: f64,
+    fp: &FingerprintConfig,
+    limits: ScreenFrameLimits,
+) -> Result<usize> {
+    let probe = MasterToWorker::Request {
+        req_id: u64::MAX,
+        manifest_id: Some("0".repeat(256)),
+        estimated_core_secs: Some(-1.797_693_134_862_315_7e308),
+        payload: ComputeRequest::CurateScreen(CurateScreenBatch {
+            bucket_key: None,
+            include_intra_candidates: false,
+            signed: false,
+            scope: ScreenScope::Frame,
+            fp_config_hash: fp_config_hash.to_owned(),
+            threshold,
+            fp: fp.clone(),
+            base_revision: 0,
+            new_revision: 0,
+            representative_count: usize::MAX,
+            added_reps: Vec::new(),
+            removed_rep_ids: Vec::new(),
+            candidates: Vec::new(),
+            blobs: Vec::new(),
+        }),
+    };
+    // +4 accounts for the u32 JSON length prefix written by `encode_frame`.
+    Ok(json_encoded_len(&probe)?
+        .saturating_add(4)
+        .saturating_add(limits.envelope_headroom_bytes))
+}
+
+pub(crate) struct ScreenCandidate<'a> {
+    pub(crate) factor_id: i64,
+    pub(crate) fp: WireFingerprint,
+    pub(crate) bytes: &'a [u8],
+    pub(crate) expanded_len: usize,
+    pub(crate) est_json_bytes: usize,
+}
+
+impl<'a> ScreenCandidate<'a> {
+    pub(crate) fn new(factor_id: i64, fp: WireFingerprint, src_blobs: &'a [u8]) -> Result<Self> {
+        let bytes = fp.data.bytes(src_blobs).map_err(proto_error)?;
+        let expanded_len = fp.expanded_len().map_err(proto_error)?;
+        let est_json_bytes = estimate_rep_json_bytes(factor_id, &fp, bytes.len())?;
+        Ok(Self {
+            factor_id,
+            fp,
+            bytes,
+            expanded_len,
+            est_json_bytes,
+        })
+    }
+}
+
+struct ScreenFramePacker {
+    builder: BlobAttachmentBuilder,
+    limits: ScreenFrameLimits,
+    json_bytes: usize,
+    expanded_bytes: usize,
+    added_reps: Vec<WireCurationRep>,
+    candidates: Vec<WireCurationRep>,
+}
+
+impl ScreenFramePacker {
+    fn with_candidates(
+        base_frame_bytes: usize,
+        limits: ScreenFrameLimits,
+        candidates: &[ScreenCandidate<'_>],
+    ) -> Result<Self> {
+        if base_frame_bytes > limits.max_frame_bytes {
+            return Err(proto_error(ProtoError::TooLarge));
+        }
+        let mut packer = Self {
+            builder: BlobAttachmentBuilder::with_max_bytes(limits.max_frame_bytes),
+            limits,
+            json_bytes: base_frame_bytes,
+            expanded_bytes: 0,
+            added_reps: Vec::new(),
+            candidates: Vec::with_capacity(candidates.len()),
+        };
+        for cand in candidates {
+            if !packer.try_push(cand.factor_id, &cand.fp, cand.bytes, true)? {
+                return Err(proto_error(ProtoError::TooLarge));
+            }
+        }
+        Ok(packer)
+    }
+
+    fn try_push(
+        &mut self,
+        factor_id: i64,
+        fp: &WireFingerprint,
+        bytes: &[u8],
+        is_candidate: bool,
+    ) -> Result<bool> {
+        let extra_blob = if self.builder.contains(&fp.blob_sha256) {
+            0
+        } else {
+            bytes.len()
+        };
+        let rep_expanded = fp.expanded_len().map_err(proto_error)?;
+        let est_json = estimate_rep_json_bytes(factor_id, fp, bytes.len())?;
+        let next_frame = self
+            .json_bytes
+            .checked_add(est_json)
+            .and_then(|n| n.checked_add(self.builder.len()))
+            .and_then(|n| n.checked_add(extra_blob))
+            .ok_or_else(|| proto_error(ProtoError::TooLarge))?;
+        let next_expanded = self
+            .expanded_bytes
+            .checked_add(rep_expanded)
+            .ok_or_else(|| proto_error(ProtoError::TooLarge))?;
+        if next_frame > self.limits.max_frame_bytes
+            || next_expanded > self.limits.max_expanded_bytes
+        {
+            return Ok(false);
+        }
+        let data = self
+            .builder
+            .attach_bytes(&fp.blob_sha256, bytes)
+            .map_err(proto_error)?;
+        let mut attached_fp = fp.clone();
+        attached_fp.data = data;
+        let rep = WireCurationRep {
+            factor_id,
+            fingerprint: attached_fp,
+        };
+        let exact_json = json_encoded_len(&rep)?.saturating_add(1);
+        self.json_bytes = self.json_bytes.saturating_add(exact_json);
+        self.expanded_bytes = next_expanded;
+        if is_candidate {
+            self.candidates.push(rep);
+        } else {
+            self.added_reps.push(rep);
+        }
+        Ok(true)
+    }
+
+    fn into_parts(self) -> (Vec<WireCurationRep>, Vec<WireCurationRep>, Vec<u8>) {
+        (self.added_reps, self.candidates, self.builder.into_bytes())
+    }
+}
+
+fn slice_candidates_for_screen(
+    candidates: &[ScreenCandidate<'_>],
+    base_frame_bytes: usize,
+    limits: ScreenFrameLimits,
+) -> Result<Vec<std::ops::Range<usize>>> {
+    if candidates.is_empty() {
+        return Ok(Vec::new());
+    }
+    let frame_avail = limits
+        .max_frame_bytes
+        .checked_sub(base_frame_bytes)
+        .ok_or_else(|| proto_error(ProtoError::TooLarge))?;
+    let half_frame = (frame_avail / 2).max(1);
+    let half_expanded = (limits.max_expanded_bytes / 2).max(1);
+    let mut ranges = Vec::new();
+    let mut start = 0usize;
+    let mut used_frame = 0usize;
+    let mut used_expanded = 0usize;
+    let mut seen_shas: HashSet<&str> = HashSet::new();
+    for (i, cand) in candidates.iter().enumerate() {
+        if cand.est_json_bytes.saturating_add(cand.bytes.len()) > frame_avail
+            || cand.expanded_len > limits.max_expanded_bytes
+        {
+            return Err(proto_error(ProtoError::TooLarge));
+        }
+        let mut extra_blob = if seen_shas.contains(cand.fp.blob_sha256.as_str()) {
+            0
+        } else {
+            cand.bytes.len()
+        };
+        let next_frame = used_frame
+            .saturating_add(extra_blob)
+            .saturating_add(cand.est_json_bytes);
+        let next_expanded = used_expanded.saturating_add(cand.expanded_len);
+        if i > start && (next_frame > half_frame || next_expanded > half_expanded) {
+            ranges.push(start..i);
+            start = i;
+            used_frame = 0;
+            used_expanded = 0;
+            seen_shas.clear();
+            extra_blob = cand.bytes.len();
+        }
+        seen_shas.insert(cand.fp.blob_sha256.as_str());
+        used_frame = used_frame
+            .saturating_add(extra_blob)
+            .saturating_add(cand.est_json_bytes);
+        used_expanded = used_expanded.saturating_add(cand.expanded_len);
+    }
+    ranges.push(start..candidates.len());
+    Ok(ranges)
+}
+
+fn load_historical_rep(
+    rec: &qsuite_factor_types::FingerprintRecord,
+    blobs_dir: &Path,
+    max_bytes: usize,
+) -> Result<Option<(i64, WireFingerprint, Vec<u8>)>> {
+    let mut tmp = BlobAttachmentBuilder::with_max_bytes(max_bytes);
+    match pack_wire_fingerprint(rec, blobs_dir, &mut tmp) {
+        Ok(fp) => Ok(Some((rec.factor_id, fp, tmp.into_bytes()))),
+        Err(ProtoError::TooLarge) => Err(proto_error(ProtoError::TooLarge)),
+        Err(e) => {
+            tracing::warn!(
+                factor_id = rec.factor_id,
+                error = %e,
+                "skipping unreadable historical fingerprint during GP CurateScreen"
+            );
+            Ok(None)
+        }
+    }
+}
+
+pub(crate) struct ScreenBatchCtx<'a> {
+    pub(crate) backend: &'a mut dyn KernelBackend,
+    pub(crate) blobs_dir: &'a Path,
+    pub(crate) fp_hash: &'a str,
+    pub(crate) threshold: f64,
+    pub(crate) fp_cfg: &'a FingerprintConfig,
+    pub(crate) include_intra_candidates: bool,
+    pub(crate) limits: ScreenFrameLimits,
+    pub(crate) stop: &'a AtomicBool,
+}
+
+fn dispatch_screen_frame(
+    ctx: &mut ScreenBatchCtx<'_>,
+    include_intra_candidates: bool,
+    cand_count: usize,
+    added_reps: Vec<WireCurationRep>,
+    candidates: Vec<WireCurationRep>,
+    blobs: Vec<u8>,
+) -> Result<Vec<Vec<CoarseMatchWire>>> {
+    check_stop(Some(ctx.stop))?;
+    let rep_count = added_reps.len();
+    let screen_req = CurateScreenBatch {
+        bucket_key: None,
+        include_intra_candidates,
+        signed: false,
+        scope: ScreenScope::Frame,
+        fp_config_hash: ctx.fp_hash.to_owned(),
+        threshold: ctx.threshold,
+        fp: ctx.fp_cfg.clone(),
+        base_revision: 0,
+        new_revision: 0,
+        representative_count: rep_count,
+        added_reps,
+        removed_rep_ids: Vec::new(),
+        candidates,
+        blobs,
+    };
+    let ComputeResponse::CurationScreened(CurateScreenOutput::Screened { matches, .. }) = compute(
+        ctx.backend,
+        ComputeRequest::CurateScreen(screen_req),
+        Some(ctx.stop),
+    )?
+    else {
+        return Err(invalid("expected CurateScreen Screened response"));
+    };
+    if matches.len() != cand_count {
+        return Err(invalid(format!(
+            "CurateScreen response length mismatch: expected {cand_count}, got {}",
+            matches.len()
+        )));
+    }
+    Ok(matches)
+}
+
+type ScreenMatchesFn<'a> =
+    dyn FnMut(&std::ops::Range<usize>, Vec<Vec<CoarseMatchWire>>) -> Result<()> + 'a;
+
+struct RepChunkCursor<'a> {
+    packer: ScreenFramePacker,
+    base_frame_bytes: usize,
+    cand_range: &'a std::ops::Range<usize>,
+    cand_slice: &'a [ScreenCandidate<'a>],
+    frame_include_intra: bool,
+    sent_any: bool,
+}
+
+impl<'a> RepChunkCursor<'a> {
+    fn new(
+        base_frame_bytes: usize,
+        limits: ScreenFrameLimits,
+        cand_range: &'a std::ops::Range<usize>,
+        cand_slice: &'a [ScreenCandidate<'a>],
+        frame_include_intra: bool,
+    ) -> Result<Self> {
+        let packer = ScreenFramePacker::with_candidates(base_frame_bytes, limits, cand_slice)?;
+        Ok(Self {
+            packer,
+            base_frame_bytes,
+            cand_range,
+            cand_slice,
+            frame_include_intra,
+            sent_any: false,
+        })
+    }
+
+    fn push(
+        &mut self,
+        ctx: &mut ScreenBatchCtx<'_>,
+        rep_id: i64,
+        fp: &WireFingerprint,
+        bytes: &[u8],
+        on_matches: &mut ScreenMatchesFn<'_>,
+    ) -> Result<()> {
+        if self.packer.try_push(rep_id, fp, bytes, false)? {
+            return Ok(());
+        }
+        if self.packer.added_reps.is_empty() {
+            return Err(proto_error(ProtoError::TooLarge));
+        }
+        let full = std::mem::replace(
+            &mut self.packer,
+            ScreenFramePacker::with_candidates(self.base_frame_bytes, ctx.limits, self.cand_slice)?,
+        );
+        let (added_reps, batch_cands, blobs) = full.into_parts();
+        let matches = dispatch_screen_frame(
+            ctx,
+            self.frame_include_intra && !self.sent_any,
+            self.cand_slice.len(),
+            added_reps,
+            batch_cands,
+            blobs,
+        )?;
+        self.sent_any = true;
+        on_matches(self.cand_range, matches)?;
+        if !self.packer.try_push(rep_id, fp, bytes, false)? {
+            return Err(proto_error(ProtoError::TooLarge));
+        }
+        Ok(())
+    }
+
+    fn finish(
+        self,
+        ctx: &mut ScreenBatchCtx<'_>,
+        on_matches: &mut ScreenMatchesFn<'_>,
+    ) -> Result<()> {
+        if self.packer.added_reps.is_empty()
+            && !(self.frame_include_intra && !self.sent_any && self.cand_slice.len() > 1)
+        {
+            return Ok(());
+        }
+        let (added_reps, batch_cands, blobs) = self.packer.into_parts();
+        let matches = dispatch_screen_frame(
+            ctx,
+            self.frame_include_intra && !self.sent_any,
+            self.cand_slice.len(),
+            added_reps,
+            batch_cands,
+            blobs,
+        )?;
+        on_matches(self.cand_range, matches)
+    }
+}
+
+fn screen_candidates_chunked(
+    ctx: &mut ScreenBatchCtx<'_>,
+    candidates: &[ScreenCandidate<'_>],
+    range_fp_rows: &[qsuite_factor_types::FingerprintRecord],
+    on_matches: &mut ScreenMatchesFn<'_>,
+) -> Result<()> {
+    let base_frame_bytes =
+        curate_screen_base_frame_bytes(ctx.fp_hash, ctx.threshold, ctx.fp_cfg, ctx.limits)?;
+    let cand_ranges = slice_candidates_for_screen(candidates, base_frame_bytes, ctx.limits)?;
+    for cand_range in cand_ranges {
+        check_stop(Some(ctx.stop))?;
+        let cand_slice = &candidates[cand_range.clone()];
+        let mut cursor = RepChunkCursor::new(
+            base_frame_bytes,
+            ctx.limits,
+            &cand_range,
+            cand_slice,
+            ctx.include_intra_candidates,
+        )?;
+        for rec in range_fp_rows {
+            check_stop(Some(ctx.stop))?;
+            let Some((rep_id, rep_fp, rep_bytes)) =
+                load_historical_rep(rec, ctx.blobs_dir, ctx.limits.max_frame_bytes)?
+            else {
+                continue;
+            };
+            cursor.push(ctx, rep_id, &rep_fp, &rep_bytes, on_matches)?;
+        }
+        cursor.finish(ctx, on_matches)?;
+        if ctx.include_intra_candidates && cand_range.start > 0 {
+            let mut intra_cursor =
+                RepChunkCursor::new(base_frame_bytes, ctx.limits, &cand_range, cand_slice, false)?;
+            for prev in &candidates[..cand_range.start] {
+                check_stop(Some(ctx.stop))?;
+                intra_cursor.push(ctx, prev.factor_id, &prev.fp, prev.bytes, on_matches)?;
+            }
+            intra_cursor.finish(ctx, on_matches)?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn screen_evolution_corrs(
+    ctx: &mut ScreenBatchCtx<'_>,
+    viable_fps: Vec<(usize, WireFingerprint)>,
+    cand_blobs: &[u8],
+    range_fp_rows: &[qsuite_factor_types::FingerprintRecord],
+) -> Result<BTreeMap<usize, f64>> {
+    let mut max_corr_by_key: BTreeMap<usize, f64> = BTreeMap::new();
+    if viable_fps.is_empty() || range_fp_rows.is_empty() {
+        return Ok(max_corr_by_key);
+    }
+    let mut candidates = Vec::with_capacity(viable_fps.len());
+    let mut cand_keys = Vec::with_capacity(viable_fps.len());
+    for (key_id, fp) in viable_fps {
+        // Negative candidate IDs avoid colliding with positive DB factor IDs in `CurateScreen`.
+        let factor_id = -(1 + key_id as i64);
+        candidates.push(ScreenCandidate::new(factor_id, fp, cand_blobs)?);
+        cand_keys.push(key_id);
+    }
+    screen_candidates_chunked(
+        ctx,
+        &candidates,
+        range_fp_rows,
+        &mut |cand_range, matches| {
+            for (local_idx, row_matches) in matches.into_iter().enumerate() {
+                if let Some(max_c) = row_matches
+                    .into_iter()
+                    .map(|m| m.approx_abs_corr)
+                    .reduce(f64::max)
+                {
+                    let key_id = cand_keys[cand_range.start + local_idx];
+                    max_corr_by_key
+                        .entry(key_id)
+                        .and_modify(|prev| *prev = prev.max(max_c))
+                        .or_insert(max_c);
+                }
+            }
+            Ok(())
+        },
+    )?;
+    Ok(max_corr_by_key)
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct Gate2ScreenSuspects {
+    pub(crate) hist_by_pos: BTreeMap<usize, Vec<i64>>,
+    pub(crate) hist_ids: BTreeSet<i64>,
+    pub(crate) intra_pairs: Vec<(usize, usize)>,
+    pub(crate) positions: BTreeSet<usize>,
+}
+
+pub(crate) fn screen_gate2_suspects(
+    ctx: &mut ScreenBatchCtx<'_>,
+    candidates: &[ScreenCandidate<'_>],
+    cand_pos_map: &[usize],
+    range_fp_rows: &[qsuite_factor_types::FingerprintRecord],
+) -> Result<Gate2ScreenSuspects> {
+    let mut out = Gate2ScreenSuspects::default();
+    if candidates.is_empty() || (range_fp_rows.is_empty() && candidates.len() <= 1) {
+        return Ok(out);
+    }
+    screen_candidates_chunked(
+        ctx,
+        candidates,
+        range_fp_rows,
+        &mut |cand_range, matches| {
+            for (local_idx, row_matches) in matches.into_iter().enumerate() {
+                let c_pos = cand_pos_map[cand_range.start + local_idx];
+                for m in row_matches {
+                    if m.id < 0 {
+                        let Some(other_idx) =
+                            m.id.checked_neg()
+                                .and_then(|v| v.checked_sub(1))
+                                .and_then(|v| usize::try_from(v).ok())
+                        else {
+                            return Err(invalid(format!(
+                                "invalid negative CurateScreen match id {}",
+                                m.id
+                            )));
+                        };
+                        if let Some(&o_pos) = cand_pos_map.get(other_idx)
+                            && o_pos != c_pos
+                        {
+                            let pair = (o_pos.min(c_pos), o_pos.max(c_pos));
+                            out.intra_pairs.push(pair);
+                            out.positions.insert(pair.0);
+                            out.positions.insert(pair.1);
+                        }
+                    } else {
+                        out.hist_ids.insert(m.id);
+                        out.hist_by_pos.entry(c_pos).or_default().push(m.id);
+                        out.positions.insert(c_pos);
+                    }
+                }
+            }
+            Ok(())
+        },
+    )?;
+    out.intra_pairs.sort_unstable();
+    out.intra_pairs.dedup();
+    Ok(out)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_gp_batch(
     backend: &mut dyn KernelBackend,
@@ -378,82 +935,24 @@ pub fn execute_gp_run(
         }
 
         // Compute coarse max absolute correlation against accepted arena factors when available.
-        let mut max_corr_by_key: BTreeMap<usize, f64> = BTreeMap::new();
-        if !viable_fps.is_empty() && !range_fp_rows.is_empty() {
-            let fp_hash = output.meta.fp_config_hash.clone();
-            let blobs_dir = store.blobs_dir();
-            let mut builder =
-                BlobAttachmentBuilder::with_max_bytes(MAX_MESSAGE_BYTES - 1024 * 1024);
-            let mut candidates = Vec::new();
-            for (key_id, mut fp) in viable_fps {
-                let Ok(bytes) = fp.data.bytes(&output.blobs) else {
-                    continue;
+        let max_corr_by_key: BTreeMap<usize, f64> =
+            if !viable_fps.is_empty() && !range_fp_rows.is_empty() {
+                let fp_hash = output.meta.fp_config_hash.clone();
+                let blobs_dir = store.blobs_dir();
+                let mut ctx = ScreenBatchCtx {
+                    backend,
+                    blobs_dir: &blobs_dir,
+                    fp_hash: &fp_hash,
+                    threshold: config.fitness.corr_threshold,
+                    fp_cfg: &fp_cfg,
+                    include_intra_candidates: false,
+                    limits: ScreenFrameLimits::default(),
+                    stop,
                 };
-                if builder.len().saturating_add(bytes.len()) > MAX_MESSAGE_BYTES / 2 {
-                    break;
-                }
-                let Ok(data) = builder.attach_bytes(&fp.blob_sha256, bytes) else {
-                    continue;
-                };
-                fp.data = data;
-                candidates.push(WireCurationRep {
-                    factor_id: key_id as i64,
-                    fingerprint: fp,
-                });
-            }
-            if !candidates.is_empty() {
-                let mut added_reps = Vec::new();
-                for rec in &range_fp_rows {
-                    let snap = builder.clone();
-                    match pack_wire_fingerprint(rec, &blobs_dir, &mut builder) {
-                        Ok(fingerprint) => added_reps.push(WireCurationRep {
-                            factor_id: rec.factor_id,
-                            fingerprint,
-                        }),
-                        Err(ProtoError::TooLarge) => {
-                            builder = snap;
-                            break;
-                        }
-                        Err(_) => {
-                            builder = snap;
-                        }
-                    }
-                }
-                if !added_reps.is_empty() {
-                    let rep_count = added_reps.len();
-                    let screen_req = CurateScreenBatch {
-                        bucket_key: None,
-                        include_intra_candidates: false,
-                        signed: false,
-                        scope: ScreenScope::Frame,
-                        fp_config_hash: fp_hash,
-                        threshold: config.fitness.corr_threshold,
-                        fp: fp_cfg.clone(),
-                        base_revision: 0,
-                        new_revision: 0,
-                        representative_count: rep_count,
-                        added_reps,
-                        removed_rep_ids: Vec::new(),
-                        candidates,
-                        blobs: builder.into_bytes(),
-                    };
-                    if let Ok(ComputeResponse::CurationScreened(CurateScreenOutput::Screened {
-                        matches,
-                        ..
-                    })) = compute(
-                        backend,
-                        ComputeRequest::CurateScreen(screen_req),
-                        Some(stop),
-                    ) {
-                        for (c_pos, row_matches) in matches.into_iter().enumerate() {
-                            if let Some(m) = row_matches.first() {
-                                max_corr_by_key.insert(c_pos, m.approx_abs_corr);
-                            }
-                        }
-                    }
-                }
-            }
-        }
+                screen_evolution_corrs(&mut ctx, viable_fps, &output.blobs, &range_fp_rows)?
+            } else {
+                BTreeMap::new()
+            };
 
         let scores: Vec<EvalScoreInput> = (0..pop.len())
             .map(|i| EvalScoreInput {
@@ -830,103 +1329,38 @@ pub fn execute_gp_run(
         }
 
         let blobs_dir = store.blobs_dir();
-        let mut builder = BlobAttachmentBuilder::with_max_bytes(MAX_MESSAGE_BYTES - 1024 * 1024);
         let mut screen_candidates = Vec::new();
         let mut cand_pos_map: Vec<usize> = Vec::new();
         for (idx, item) in gate1_passed.iter().enumerate() {
-            if let Some(mut fp) = item.eval_res.fingerprint.clone()
-                && let Ok(bytes) = fp.data.bytes(&cand_out.blobs)
-                && builder.len().saturating_add(bytes.len()) <= MAX_MESSAGE_BYTES / 2
-                && let Ok(data) = builder.attach_bytes(&fp.blob_sha256, bytes)
-            {
-                fp.data = data;
+            if let Some(fp) = item.eval_res.fingerprint.clone() {
                 // Negative candidate IDs distinguish intra-batch matches from positive DB factor IDs.
-                screen_candidates.push(WireCurationRep {
-                    factor_id: -(1 + idx as i64),
-                    fingerprint: fp,
-                });
+                screen_candidates.push(ScreenCandidate::new(
+                    -(1 + idx as i64),
+                    fp,
+                    &cand_out.blobs,
+                )?);
                 cand_pos_map.push(item.pos);
             }
         }
 
-        let mut suspect_hist_by_pos: BTreeMap<usize, Vec<i64>> = BTreeMap::new();
-        let mut suspect_hist_ids: BTreeSet<i64> = BTreeSet::new();
-        let mut suspect_intra_pairs: Vec<(usize, usize)> = Vec::new();
-        let mut suspect_positions: BTreeSet<usize> = BTreeSet::new();
-
-        if !screen_candidates.is_empty()
-            && (!range_fp_rows.is_empty() || screen_candidates.len() > 1)
-        {
-            let mut added_reps = Vec::new();
-            for rec in &range_fp_rows {
-                let snap = builder.clone();
-                match pack_wire_fingerprint(rec, &blobs_dir, &mut builder) {
-                    Ok(fingerprint) => added_reps.push(WireCurationRep {
-                        factor_id: rec.factor_id,
-                        fingerprint,
-                    }),
-                    Err(ProtoError::TooLarge) => {
-                        builder = snap;
-                        break;
-                    }
-                    Err(_) => {
-                        builder = snap;
-                    }
-                }
-            }
-            let threshold =
-                (config.dedup_gate.max_abs_rank_corr - config.dedup_gate.coarse_margin).max(0.0);
-            let rep_count = added_reps.len();
-            let screen_req = CurateScreenBatch {
-                bucket_key: None,
-                include_intra_candidates: screen_candidates.len() > 1,
-                signed: false,
-                scope: ScreenScope::Frame,
-                fp_config_hash: full_fp_hash,
-                threshold,
-                fp: fp_cfg.clone(),
-                base_revision: 0,
-                new_revision: 0,
-                representative_count: rep_count,
-                added_reps,
-                removed_rep_ids: Vec::new(),
-                candidates: screen_candidates,
-                blobs: builder.into_bytes(),
-            };
-            if let Ok(ComputeResponse::CurationScreened(CurateScreenOutput::Screened {
-                matches,
-                ..
-            })) = compute(
-                backend,
-                ComputeRequest::CurateScreen(screen_req),
-                Some(stop),
-            ) {
-                for (c_idx, row_matches) in matches.into_iter().enumerate() {
-                    let Some(&c_pos) = cand_pos_map.get(c_idx) else {
-                        continue;
-                    };
-                    for m in row_matches {
-                        if m.id < 0 {
-                            let other_idx = (-m.id - 1) as usize;
-                            if let Some(&o_pos) = cand_pos_map.get(other_idx)
-                                && o_pos != c_pos
-                            {
-                                let pair = (o_pos.min(c_pos), o_pos.max(c_pos));
-                                suspect_intra_pairs.push(pair);
-                                suspect_positions.insert(pair.0);
-                                suspect_positions.insert(pair.1);
-                            }
-                        } else {
-                            suspect_hist_ids.insert(m.id);
-                            suspect_hist_by_pos.entry(c_pos).or_default().push(m.id);
-                            suspect_positions.insert(c_pos);
-                        }
-                    }
-                }
-            }
-        }
-        suspect_intra_pairs.sort_unstable();
-        suspect_intra_pairs.dedup();
+        let threshold =
+            (config.dedup_gate.max_abs_rank_corr - config.dedup_gate.coarse_margin).max(0.0);
+        let mut ctx = ScreenBatchCtx {
+            backend,
+            blobs_dir: &blobs_dir,
+            fp_hash: &full_fp_hash,
+            threshold,
+            fp_cfg: &fp_cfg,
+            include_intra_candidates: screen_candidates.len() > 1,
+            limits: ScreenFrameLimits::default(),
+            stop,
+        };
+        let suspects =
+            screen_gate2_suspects(&mut ctx, &screen_candidates, &cand_pos_map, &range_fp_rows)?;
+        let mut suspect_hist_by_pos = suspects.hist_by_pos;
+        let suspect_hist_ids = suspects.hist_ids;
+        let suspect_intra_pairs = suspects.intra_pairs;
+        let suspect_positions = suspects.positions;
 
         if !suspect_positions.is_empty() {
             let suspect_id_vec: Vec<i64> = suspect_hist_ids.into_iter().collect();
