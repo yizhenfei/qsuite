@@ -29,12 +29,12 @@ use qsuite_factor_service::{
     CreateStudyCombineRunInput, CreateStudyFactorSetInput, CreateStudyInput, CurationOverride,
     CurationRunMode, CurationRunRecord, CurationStats, FactorCurationDetail, FactorCurationRecord,
     FactorFullDetail, FactorKind, FactorPage, FactorService, FactorServiceError,
-    FactorSetFilterSpec, FactorSetPreview, FactorSetStatus, FactorSortField, FactorSortOrder,
-    FactorSource, FactorStatus, ListFactorsQuery, ListStudiesQuery, SingleFactorBenchmark,
-    StudyCombineRunDetail, StudyCombineRunRecord, StudyDetail, StudyFactorSetDetail,
-    StudyFactorSetPage, StudyFactorSetRecord, StudyPage, StudyPhaseBinding, StudyRecord,
-    StudySeedOptions, StudySeedRunRecord, StudySegmentInput, StudySignalRole, StudySortField,
-    StudyStatus, StudyTemplateRecord, UpdateFactorInput, UpdateStudyFactorSetInput,
+    FactorSetFilterSpec, FactorSetPreview, FactorSetSliceDetail, FactorSetStatus, FactorSortField,
+    FactorSortOrder, FactorSource, FactorStatus, ListFactorsQuery, ListStudiesQuery,
+    SingleFactorBenchmark, StudyCombineRunDetail, StudyCombineRunRecord, StudyDetail,
+    StudyFactorSetDetail, StudyFactorSetPage, StudyFactorSetRecord, StudyPage, StudyPhaseBinding,
+    StudyRecord, StudySeedOptions, StudySeedRunRecord, StudySegmentInput, StudySignalRole,
+    StudySortField, StudyStatus, StudyTemplateRecord, UpdateFactorInput, UpdateStudyFactorSetInput,
     UpdateStudyInput,
 };
 use qsuite_jobs::{

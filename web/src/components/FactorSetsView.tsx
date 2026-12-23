@@ -8,6 +8,8 @@ import { formatFactorSetLineage, formatFactorSetRules, summarizeCycleMix } from 
 import FactorDrawer, { metric, percent } from './FactorDrawer';
 import NewFactorSetModal from './NewFactorSetModal';
 import { FactorSetBuildProgress, MemberTable, SetTable } from './FactorSetTables';
+import RollingFactorSetPanel from './RollingFactorSetPanel';
+import { isRollingFactorSet } from './rollingFactorSet';
 
 const isBuildingSet = (s: Pick<StudyFactorSetRecord, 'status'>) => s.status === 'queued' || s.status === 'running';
 const listPollInterval = (rows: StudyFactorSetRecord[]) => rows.some(isBuildingSet) ? 2000 : undefined;
@@ -258,6 +260,8 @@ function FactorSetDrawer({ study, id, canManageSets, canCombine, notify, onClose
   const detail = query.data;
   const isReady = detail?.status === 'ready';
   const isBuilding = detail != null && isBuildingSet(detail);
+  const isRolling = detail != null && isRollingFactorSet(detail);
+  const hasSlices = (detail?.slices?.length ?? 0) > 0;
   const rules = detail ? formatFactorSetRules(detail.spec) : [];
   const wasBuilding = useRef(false);
 
@@ -318,7 +322,7 @@ function FactorSetDrawer({ study, id, canManageSets, canCombine, notify, onClose
     }
   }
 
-  return <Dialog drawer title={<span className="wrap-anywhere">因子集 #{id} {detail?.name}</span>} busy={busy} onClose={onClose}>
+  return <Dialog drawer wide={isRolling} title={<span className="wrap-anywhere">因子集 #{id} {detail?.name}</span>} busy={busy} onClose={onClose}>
     <div className="drawer-body factor-drawer">
       <ErrorText message={query.error} retry={query.retry} />
       {!action && <ErrorText message={error} />}
@@ -333,7 +337,7 @@ function FactorSetDrawer({ study, id, canManageSets, canCombine, notify, onClose
               <button className="button primary" disabled={busy} onClick={() => void cancelOrRetry('retry')}>重试构建</button>
             )}
             {isReady && <button className="button" disabled={busy} onClick={() => onCreate({ parentSetId: id })}>以此为基底派生新集</button>}
-            {detail.source_kind === 'derived' && <button className="button" disabled={busy}
+            {!isRolling && detail.source_kind === 'derived' && <button className="button" disabled={busy}
               onClick={() => onCreate({ initialSpec: detail.spec })}>按原规则重算派生</button>}
             <button className="button" disabled={busy} onClick={() => { setError(undefined); setAction('edit'); }}>编辑信息</button>
             <button className="text-button red" disabled={busy} onClick={() => { setError(undefined); setAction('delete'); }}>删除</button>
@@ -351,19 +355,25 @@ function FactorSetDrawer({ study, id, canManageSets, canCombine, notify, onClose
             <button type="submit" className={action === 'edit' ? 'button primary' : 'button danger'} disabled={busy}>{action === 'edit' ? '保存' : '确认删除'}</button>
           </div>
         </form> : detail.description && <p className="factor-description muted">{detail.description}</p>}
-        <dl className="factor-grid">
-          <div className="surface factor-card"><dt className="muted">来源谱系</dt><dd>{formatFactorSetLineage(detail)}</dd></div>
-          <div className="surface factor-card"><dt className="muted">包含因子</dt><dd>{isReady ? `${detail.factor_count} 项` : '待构建完成'}</dd></div>
-          <div className="surface factor-card"><dt className="muted">均值 IR / Fitness</dt><dd>{metric(detail.mean_ir)} / {metric(detail.mean_fitness)}</dd></div>
-          <div className="surface factor-card"><dt className="muted">均值双边换手 / 自相关</dt>
-            <dd>{percent(detail.mean_turnover)} / {metric(detail.mean_autocorr)}</dd>
-            <dd className="muted mono">{isReady ? summarizeCycleMix(detail.items) : '—'}</dd></div>
-        </dl>
-        {!!rules.length && <section className="surface factor-card"><h3>筛选与正交规则</h3>
-          <div className="toolbar-actions">{rules.map(rule => <span key={rule}>{rule}</span>)}</div></section>}
-        {isReady
-          ? <MemberTable items={detail.items} onOpen={setFactor} />
-          : <Empty>{isBuilding ? '正在后台执行截面秩相关正交去重，完成后自动展示入选因子明细…' : '当前因子集尚未完成构建，点击上方「重试构建」可重新执行。'}</Empty>}
+        {isReady && isRolling && hasSlices ? (
+          <RollingFactorSetPanel study={study} detail={detail} onOpenFactor={setFactor} />
+        ) : <>
+          <dl className="factor-grid">
+            <div className="surface factor-card"><dt className="muted">来源谱系</dt><dd>{formatFactorSetLineage(detail)}</dd></div>
+            <div className="surface factor-card"><dt className="muted">包含因子</dt><dd>{isReady ? `${detail.factor_count} 项` : '待构建完成'}</dd></div>
+            <div className="surface factor-card"><dt className="muted">均值 IR / Fitness</dt><dd>{metric(detail.mean_ir)} / {metric(detail.mean_fitness)}</dd></div>
+            <div className="surface factor-card"><dt className="muted">均值双边换手 / 自相关</dt>
+              <dd>{percent(detail.mean_turnover)} / {metric(detail.mean_autocorr)}</dd>
+              <dd className="muted mono">{isReady ? summarizeCycleMix(detail.items) : '—'}</dd></div>
+          </dl>
+          {!!rules.length && <section className="surface factor-card"><h3>筛选与正交规则</h3>
+            <div className="toolbar-actions">{rules.map(rule => <span key={rule}>{rule}</span>)}</div></section>}
+          {isReady
+            ? <MemberTable items={detail.items} onOpen={setFactor} />
+            : <Empty>{isBuilding
+                ? (isRolling ? '正在后台按时间窗口执行滚动筛选与正交去重，完成后自动展示各分片明细…' : '正在后台执行截面秩相关正交去重，完成后自动展示入选因子明细…')
+                : '当前因子集尚未完成构建，点击上方「重试构建」可重新执行。'}</Empty>}
+        </>}
       </>}
     </div>
     {factor != null && <FactorDrawer studyId={study.id} id={factor} canEditStatus={false} notify={notify}

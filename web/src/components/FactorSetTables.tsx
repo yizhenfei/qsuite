@@ -4,6 +4,7 @@ import type { FactorSetItemSummary, StudyFactorSetRecord } from '../api/types';
 import { dateLabel, Empty, Pagination } from './ui';
 import { formatFactorSetLineage, formatFactorSetRules } from './combine';
 import { factorName, metric, percent } from './FactorDrawer';
+import { isRollingFactorSet } from './rollingFactorSet';
 
 function useRows<T>(rows: T[], size: number, match: (row: T) => string, label: string, initialRow = 0) {
   const [search, setSearch] = useState('');
@@ -82,7 +83,18 @@ export function SetTable({ sets, selected, highlightTaskId, onOpen, actions }: {
               })()}</>}</td>
             <td>{formatFactorSetLineage(s)}</td>
             {isReady ? <>
-              <td className="numeric mono strong">{s.factor_count}</td>
+              <td className="numeric mono strong">
+                {isRollingFactorSet(s) && (s.slice_count ?? 0) > 0 ? (
+                  picking ? (
+                    <>{s.factor_count} / {s.slice_count}片</>
+                  ) : (
+                    <>
+                      <div>{s.factor_count} 项</div>
+                      <div className="muted nowrap">{s.slice_count} 个分片</div>
+                    </>
+                  )
+                ) : s.factor_count}
+              </td>
               <td className="numeric mono">{metric(s.mean_ir)}{actions && ' / ' + metric(s.mean_fitness)}</td>
               <td className="numeric mono">{percent(s.mean_turnover)}{actions && ' / ' + metric(s.mean_autocorr)}</td>
             </> : (

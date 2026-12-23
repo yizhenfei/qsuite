@@ -7,7 +7,7 @@
     "dev": "vite",
     "build": "vite build",
     "preview": "vite preview",
-    "test": "node --experimental-strip-types --test src/routes.test.ts src/neutralize.test.ts",
+    "test": "node --experimental-strip-types --test src/routes.test.ts src/neutralize.test.ts src/components/rollingFactorSet.test.ts",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {

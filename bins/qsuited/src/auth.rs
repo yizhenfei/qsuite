@@ -350,6 +350,7 @@ pub(crate) fn authorize(
                         | "holdout-backtests",
                     _,
                 ]
+                | ["studies", _, "factor-sets", _, "slices", _]
                 | [
                     "studies",
                     _,
@@ -859,6 +860,7 @@ mod tests {
             "/api/studies/1",
             "/api/studies/1/factor-sets",
             "/api/studies/1/factor-sets/page",
+            "/api/studies/1/factor-sets/1/slices/0",
             "/api/studies/1/gru-runs/2",
             "/api/studies/1/combine-runs",
             "/api/studies/1/factor-evals/fe_1",
@@ -1697,6 +1699,11 @@ mod tests {
                 "PATCH",
                 "/studies/{target}/factor-sets/{set_id}/meta",
                 Uniform(RoleAccess::ResearchOnly),
+            ),
+            (
+                "GET",
+                "/studies/{target}/factor-sets/{set_id}/slices/{slice_seq}",
+                Uniform(RoleAccess::ReadAll),
             ),
             (
                 "GET",
