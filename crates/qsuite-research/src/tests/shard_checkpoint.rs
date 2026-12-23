@@ -1,5 +1,5 @@
 use super::*;
-use crate::gru::{RunConfig, execute_with_progress};
+use crate::gru::{RunConfig, execute_attempt_with_progress, execute_with_progress};
 use crate::shard_checkpoint::{
     CombineShardCheckpoint, GruShardCheckpoint, compute_combine_plan_hash, pack_cas_shard_blobs,
     persist_shard_blobs, verify_cas_shard_blobs,
@@ -19,7 +19,11 @@ struct ShardSpyBackend<'a> {
     combine_shards: Vec<(usize, usize)>,
     combine_finalizes: usize,
     stop_after_shards: Option<usize>,
+    fail_shard_at: Option<usize>,
+    fatal_shard_at: Option<usize>,
+    transient_fail_prepare: bool,
     fail_finalize: bool,
+    transient_fail_finalize: bool,
     saw_out_of_order: bool,
     seen_shards: usize,
 }
@@ -33,7 +37,11 @@ impl<'a> ShardSpyBackend<'a> {
             combine_shards: Vec::new(),
             combine_finalizes: 0,
             stop_after_shards: None,
+            fail_shard_at: None,
+            fatal_shard_at: None,
+            transient_fail_prepare: false,
             fail_finalize: false,
+            transient_fail_finalize: false,
             saw_out_of_order: false,
             seen_shards: 0,
         }
@@ -56,11 +64,17 @@ impl KernelBackend for ShardSpyBackend<'_> {
         on_progress: Option<&mut dyn FnMut(KernelProgress)>,
     ) -> Result<ComputeResponse, ProtoError> {
         match &req {
+            ComputeRequest::PrepareGru(_) if self.transient_fail_prepare => {
+                return Err(ProtoError::Storage("prepare disconnected".into()));
+            }
             ComputeRequest::RunGruShard(r) => {
                 self.gru_shards.push((r.fold_start, r.fold_end));
             }
             ComputeRequest::FinalizeGru(_) => {
                 self.gru_finalizes += 1;
+                if self.transient_fail_finalize {
+                    return Err(ProtoError::Storage("worker disconnected".into()));
+                }
                 if self.fail_finalize {
                     return Err(ProtoError::Invalid("injected finalize failure"));
                 }
@@ -113,7 +127,13 @@ impl KernelBackend for ShardSpyBackend<'_> {
                     cb(idx, p);
                 }
             };
-            let res = self.execute_request_with_progress(req, stop, Some(&mut progress));
+            let res = if self.fail_shard_at == Some(self.seen_shards) {
+                Err(ProtoError::Storage("worker disconnected".into()))
+            } else if self.fatal_shard_at == Some(self.seen_shards) {
+                Err(ProtoError::Invalid("fatal shard error"))
+            } else {
+                self.execute_request_with_progress(req, stop, Some(&mut progress))
+            };
             self.seen_shards += 1;
             let decision = on_chunk(self, idx..idx + 1, res)?;
             if decision == StreamDecision::Stop {
@@ -568,6 +588,130 @@ fn gru_sharded_checkpoint_resume_finalize_only_corrupt_heal_and_failure_cleanup(
         assert!(
             f.store
                 .load_shard_checkpoint(r_fin)
+                .unwrap()
+                .unwrap()
+                .payload
+                .is_none()
+        );
+
+        // 5. Transient disconnect mid-stream preserves checkpoint and keeps status Running on attempt.
+        let mut cfg_tr = cfg.clone();
+        cfg_tr.name = Some("gru_ckpt_transient".into());
+        let r_tr = queue_gru_range(&f, "gru-transient", &cfg_tr);
+        let stop_tr = AtomicBool::new(false);
+        let mut spy_prep = ShardSpyBackend::new(kernel);
+        spy_prep.transient_fail_prepare = true;
+        let err_prep = execute_attempt_with_progress(
+            &f.store,
+            r_tr,
+            &mut spy_prep,
+            &blobs,
+            &stop_tr,
+            None,
+            None,
+        )
+        .unwrap_err();
+        assert!(matches!(err_prep, FactorServiceError::Storage(_)));
+        assert_eq!(
+            f.store.get_gru_mining_run(r_tr).unwrap().status,
+            GruMiningRunStatus::Running
+        );
+
+        let mut spy_mid = ShardSpyBackend::new(kernel);
+        spy_mid.fail_shard_at = Some(1);
+        let err_mid = execute_attempt_with_progress(
+            &f.store,
+            r_tr,
+            &mut spy_mid,
+            &blobs,
+            &stop_tr,
+            None,
+            None,
+        )
+        .unwrap_err();
+        assert!(matches!(err_mid, FactorServiceError::Storage(_)));
+        assert_eq!(
+            f.store.get_gru_mining_run(r_tr).unwrap().status,
+            GruMiningRunStatus::Running
+        );
+        let mid_ckpt = f
+            .store
+            .load_shard_checkpoint(r_tr)
+            .unwrap()
+            .unwrap()
+            .payload
+            .unwrap();
+        assert_eq!(mid_ckpt["completed"].as_object().unwrap().len(), 1);
+
+        // Transient disconnect during FinalizeGru preserves ALL shards & records no TrainFailed.
+        let mut spy_fin_tr = ShardSpyBackend::new(kernel);
+        spy_fin_tr.transient_fail_finalize = true;
+        let err_fin_tr = execute_attempt_with_progress(
+            &f.store,
+            r_tr,
+            &mut spy_fin_tr,
+            &blobs,
+            &stop_tr,
+            None,
+            None,
+        )
+        .unwrap_err();
+        assert!(matches!(err_fin_tr, FactorServiceError::Storage(_)));
+        assert_eq!(
+            f.store.get_gru_mining_run(r_tr).unwrap().status,
+            GruMiningRunStatus::Running
+        );
+        assert_eq!(spy_fin_tr.gru_shards.len(), shard_count - 1);
+        assert_eq!(spy_fin_tr.gru_finalizes, 1);
+        let fin_ckpt = f
+            .store
+            .load_shard_checkpoint(r_tr)
+            .unwrap()
+            .unwrap()
+            .payload
+            .unwrap();
+        assert_eq!(
+            fin_ckpt["completed"].as_object().unwrap().len(),
+            shard_count
+        );
+
+        // Final retry skips ALL shards and only finalizes, matching baseline bit-exact.
+        let mut spy_fin_ok = ShardSpyBackend::new(kernel);
+        let completed_tr = execute_attempt_with_progress(
+            &f.store,
+            r_tr,
+            &mut spy_fin_ok,
+            &blobs,
+            &stop_tr,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(completed_tr.status, GruMiningRunStatus::Completed);
+        assert_eq!(spy_fin_ok.gru_shards.len(), 0);
+        assert_eq!(spy_fin_ok.gru_finalizes, 1);
+        assert_eq!(eval_snapshot(r_tr), base_metrics);
+
+        // 6. Fatal shard error clears checkpoint and marks TrainFailed.
+        let mut cfg_fatal = cfg.clone();
+        cfg_fatal.name = Some("gru_ckpt_fatal_shard".into());
+        let r_fatal = queue_gru_range(&f, "gru-fatal-shard", &cfg_fatal);
+        let mut spy_fatal = ShardSpyBackend::new(kernel);
+        spy_fatal.fatal_shard_at = Some(0);
+        let err_fatal = execute_with_progress(
+            &f.store,
+            r_fatal,
+            &mut spy_fatal,
+            &blobs,
+            &stop_tr,
+            None,
+            None,
+        )
+        .unwrap_err();
+        assert!(matches!(err_fatal, FactorServiceError::InvalidInput(_)));
+        assert!(
+            f.store
+                .load_shard_checkpoint(r_fatal)
                 .unwrap()
                 .unwrap()
                 .payload

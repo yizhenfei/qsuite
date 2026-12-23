@@ -447,98 +447,434 @@ impl JobManager {
         .await
     }
 
+    fn gru_progress_marker(&self, id: i64) -> (usize, usize) {
+        let completed_shards = self
+            .factor_service()
+            .load_shard_checkpoint(id)
+            .ok()
+            .flatten()
+            .and_then(|s| s.payload)
+            .and_then(|v| {
+                v.get("completed")
+                    .and_then(serde_json::Value::as_object)
+                    .map(serde_json::Map::len)
+            })
+            .unwrap_or(0);
+        let trials_completed = self
+            .factor_service()
+            .get_gru_mining_run(id)
+            .map(|r| r.trials_completed)
+            .unwrap_or(0);
+        (completed_shards, trials_completed)
+    }
+
     pub(super) async fn run_gru(
         &self,
         id: i64,
         ctx: &TaskContext,
         shutdown: &mut watch::Receiver<bool>,
     ) -> Result<()> {
-        let cancel_source = qsuite_worker_proto::CancelSource::new();
-        let stop = cancel_source.flag_arc();
-        let drain = Arc::new(AtomicBool::new(false));
-        let shutdown_flag = Arc::new(AtomicBool::new(false));
-        let rx = cancel_source.subscribe();
+        const GRU_RETRY_DELAYS: [std::time::Duration; 4] = [
+            std::time::Duration::from_secs(3),
+            std::time::Duration::from_secs(10),
+            std::time::Duration::from_secs(20),
+            std::time::Duration::from_secs(30),
+        ];
         let _clear = LiveProgressClear {
             manager: self,
             task_id: id,
         };
-        let mut control = ctx.control_signal();
-        let work = self.blocking({
-            let stop = stop.clone();
-            let drain = drain.clone();
-            let shutdown_flag = shutdown_flag.clone();
-            let run_epoch = ctx.task.run_epoch;
-            let db_pool = self.db_pool().clone();
-            move |m| {
-                let mut last_stage: Option<String> = None;
-                let mut last_write: Option<std::time::Instant> = None;
-                let mut on_progress = |ev: gru::GruProgressEvent| {
-                    let stage_changed = last_stage.as_deref() != Some(ev.stage.as_str());
-                    let throttle_due =
-                        last_write.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(1));
-                    m.inner.gru_live_progress.lock().unwrap().insert(
-                        id,
-                        GruLiveProgress {
-                            trial_index: ev.trial_index,
-                            stage: ev.stage.clone(),
-                            done: ev.done,
-                            total: ev.total,
-                            detail: ev.detail,
-                            fraction: ev.fraction,
-                            updated_at: super::timestamp(chrono::Utc::now()),
-                        },
-                    );
-                    if stage_changed || throttle_due {
-                        let _ = db_pool.write_tx(|tx| {
-                            tx.execute(
-                                "UPDATE tasks
-                                 SET stage = ?1, updated_at = ?2
-                                 WHERE task_id = ?3
-                                   AND run_epoch = ?4
-                                   AND status = 'running'",
-                                rusqlite::params![
-                                    ev.stage,
-                                    super::timestamp(chrono::Utc::now()),
-                                    id,
-                                    run_epoch
-                                ],
-                            )?;
-                            Ok::<_, rusqlite::Error>(())
-                        });
-                        last_stage = Some(ev.stage);
-                        last_write = Some(std::time::Instant::now());
+        let control = ctx.control_signal();
+        let mut shutdown = shutdown.clone();
+        run_gru_retry_loop(
+            &GRU_RETRY_DELAYS,
+            control,
+            &mut shutdown,
+            || async { self.blocking(move |m| Ok(m.gru_progress_marker(id))).await },
+            |mut control, mut shutdown| async move {
+                let cancel_source = qsuite_worker_proto::CancelSource::new();
+                let stop = cancel_source.flag_arc();
+                let drain = Arc::new(AtomicBool::new(false));
+                let shutdown_flag = Arc::new(AtomicBool::new(false));
+                let rx = cancel_source.subscribe();
+                let work = self.blocking({
+                    let stop = stop.clone();
+                    let drain = drain.clone();
+                    let shutdown_flag = shutdown_flag.clone();
+                    let run_epoch = ctx.task.run_epoch;
+                    let db_pool = self.db_pool().clone();
+                    move |m| {
+                        let mut last_stage: Option<String> = None;
+                        let mut last_write: Option<std::time::Instant> = None;
+                        let mut on_progress = |ev: gru::GruProgressEvent| {
+                            let stage_changed = last_stage.as_deref() != Some(ev.stage.as_str());
+                            let throttle_due = last_write
+                                .is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(1));
+                            m.inner.gru_live_progress.lock().unwrap().insert(
+                                id,
+                                GruLiveProgress {
+                                    trial_index: ev.trial_index,
+                                    stage: ev.stage.clone(),
+                                    done: ev.done,
+                                    total: ev.total,
+                                    detail: ev.detail,
+                                    fraction: ev.fraction,
+                                    updated_at: super::timestamp(chrono::Utc::now()),
+                                },
+                            );
+                            if stage_changed || throttle_due {
+                                let _ = db_pool.write_tx(|tx| {
+                                    tx.execute(
+                                        "UPDATE tasks
+                                         SET stage = ?1, updated_at = ?2
+                                         WHERE task_id = ?3
+                                           AND run_epoch = ?4
+                                           AND status = 'running'",
+                                        rusqlite::params![
+                                            ev.stage,
+                                            super::timestamp(chrono::Utc::now()),
+                                            id,
+                                            run_epoch
+                                        ],
+                                    )?;
+                                    Ok::<_, rusqlite::Error>(())
+                                });
+                                last_stage = Some(ev.stage);
+                                last_write = Some(std::time::Instant::now());
+                            }
+                        };
+                        m.with_backend(WorkloadId::GruRun(id), rx, drain, None, |backend| {
+                            Ok(gru::execute_attempt_with_progress(
+                                &m.factor_service(),
+                                id,
+                                backend,
+                                &m.layout().blobs_dir(),
+                                &stop,
+                                Some(&shutdown_flag),
+                                Some(&mut on_progress),
+                            )
+                            .map(|_| ()))
+                        })
                     }
-                };
-                m.with_backend(WorkloadId::GruRun(id), rx, drain, None, |backend| {
-                    gru::execute_with_progress(
-                        &m.factor_service(),
-                        id,
-                        backend,
-                        &m.layout().blobs_dir(),
-                        &stop,
-                        Some(&shutdown_flag),
-                        Some(&mut on_progress),
+                });
+                tokio::pin!(work);
+                tokio::select! {
+                    result = &mut work => result,
+                    _ = control_requested(&mut control) => {
+                        cancel_source.cancel();
+                        let _ = work.await;
+                        Ok(Err(FactorServiceError::Interrupted("paused".into())))
+                    }
+                    _ = shutdown_requested(&mut shutdown) => {
+                        shutdown_flag.store(true, Ordering::Release);
+                        drain.store(true, Ordering::Release);
+                        cancel_source.cancel();
+                        self.inner.cluster.changed();
+                        let _ = work.await;
+                        Ok(Err(FactorServiceError::Interrupted("shutdown".into())))
+                    }
+                }
+            },
+            |reason| async move { ctx.set_wait_reason_async(reason).await },
+            |saved| async move {
+                self.blocking(move |m| {
+                    m.factor_service().update_gru_mining_run(
+                        qsuite_factor_service::UpdateGruMiningRunInput {
+                            run_id: id,
+                            status: qsuite_factor_service::GruMiningRunStatus::Failed,
+                            error_message: Some(saved),
+                        },
                     )?;
                     Ok(())
                 })
-            }
-        });
-        tokio::pin!(work);
-        tokio::select! {
-            result = &mut work => result,
-            _ = control_requested(&mut control) => {
-                cancel_source.cancel();
-                let _ = work.await;
-                Ok(())
-            }
-            _ = shutdown_requested(shutdown) => {
-                shutdown_flag.store(true, Ordering::Release);
-                drain.store(true, Ordering::Release);
-                cancel_source.cancel();
-                self.inner.cluster.changed();
-                let _ = work.await;
-                Ok(())
-            }
+                .await
+            },
+        )
+        .await
+    }
+}
+
+async fn run_gru_retry_loop<P, PFut, R, RFut, W, WFut, F, FFut>(
+    retry_delays: &[std::time::Duration],
+    mut control: watch::Receiver<ControlSignal>,
+    shutdown: &mut watch::Receiver<bool>,
+    mut progress_marker: P,
+    mut run_attempt: R,
+    mut set_wait_reason: W,
+    mut mark_failed: F,
+) -> Result<()>
+where
+    P: FnMut() -> PFut,
+    PFut: std::future::Future<Output = Result<(usize, usize)>>,
+    R: FnMut(watch::Receiver<ControlSignal>, watch::Receiver<bool>) -> RFut,
+    RFut: std::future::Future<Output = Result<std::result::Result<(), FactorServiceError>>>,
+    W: FnMut(Option<qsuite_storage::tasks::WaitReason>) -> WFut,
+    WFut: std::future::Future<Output = Result<()>>,
+    F: FnMut(String) -> FFut,
+    FFut: std::future::Future<Output = Result<()>>,
+{
+    let mut consecutive_failures = 0usize;
+    loop {
+        if shutting_down(shutdown) || *control.borrow() != ControlSignal::Run {
+            return Ok(());
         }
+        let before = progress_marker().await?;
+        let outcome = run_attempt(control.clone(), shutdown.clone()).await;
+        if shutting_down(shutdown) || *control.borrow() != ControlSignal::Run {
+            return Ok(());
+        }
+        let err = match outcome {
+            Ok(Ok(())) => return Ok(()),
+            Ok(Err(e)) => e,
+            Err(e) => return Err(e),
+        };
+        if !matches!(err, FactorServiceError::Storage(_)) {
+            return Err(err.into());
+        }
+        let after = progress_marker().await?;
+        if after > before {
+            consecutive_failures = 0;
+        }
+        let Some(delay) = retry_delays.get(consecutive_failures).copied() else {
+            let msg = err.to_string();
+            mark_failed(msg.clone()).await?;
+            return Err(JobsError::External(msg));
+        };
+        consecutive_failures += 1;
+        set_wait_reason(Some(qsuite_storage::tasks::WaitReason::Backoff)).await?;
+        let interrupted = tokio::select! {
+            _ = tokio::time::sleep(delay) => false,
+            _ = control.wait_for(|s| *s != ControlSignal::Run) => true,
+            _ = shutdown_requested(shutdown) => true,
+        };
+        set_wait_reason(None).await?;
+        if interrupted {
+            return Ok(());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn gru_retry_loop_handles_success_fatal_reset_exhaustion_and_interrupt() {
+        let delays = [Duration::from_millis(1), Duration::from_millis(1)];
+
+        // Immediate success
+        let (_c_tx, c_rx) = watch::channel(ControlSignal::Run);
+        let (_s_tx, mut s_rx) = watch::channel(false);
+        let waits = std::sync::Mutex::new(Vec::new());
+        let failed = std::sync::Mutex::new(Vec::new());
+        run_gru_retry_loop(
+            &delays,
+            c_rx,
+            &mut s_rx,
+            || async { Ok((0, 0)) },
+            |_, _| async { Ok(Ok(())) },
+            |r| {
+                waits.lock().unwrap().push(r);
+                async { Ok(()) }
+            },
+            |m| {
+                failed.lock().unwrap().push(m);
+                async { Ok(()) }
+            },
+        )
+        .await
+        .unwrap();
+        assert!(waits.lock().unwrap().is_empty());
+        assert!(failed.lock().unwrap().is_empty());
+
+        // Non-transient error fails immediately without retry or mark_failed
+        let (_c_tx, c_rx) = watch::channel(ControlSignal::Run);
+        let (_s_tx, mut s_rx) = watch::channel(false);
+        let attempts = Cell::new(0usize);
+        let err = run_gru_retry_loop(
+            &delays,
+            c_rx,
+            &mut s_rx,
+            || async { Ok((0, 0)) },
+            |_, _| {
+                attempts.set(attempts.get() + 1);
+                async { Ok(Err(FactorServiceError::InvalidInput("bad".into()))) }
+            },
+            |_| async { Ok(()) },
+            |m| {
+                failed.lock().unwrap().push(m);
+                async { Ok(()) }
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("bad"));
+        assert_eq!(attempts.get(), 1);
+        assert!(failed.lock().unwrap().is_empty());
+
+        // Progress advances reset consecutive_failures so run succeeds after >len(delays) transient errors
+        let (_c_tx, c_rx) = watch::channel(ControlSignal::Run);
+        let (_s_tx, mut s_rx) = watch::channel(false);
+        let step = Cell::new(0usize);
+        let marker = Cell::new(0usize);
+        let waits = std::sync::Mutex::new(Vec::new());
+        run_gru_retry_loop(
+            &delays,
+            c_rx,
+            &mut s_rx,
+            || async { Ok((marker.get(), 0)) },
+            |_, _| {
+                let n = step.get();
+                step.set(n + 1);
+                let res = if n < 3 {
+                    marker.set(n + 1);
+                    Err(FactorServiceError::Storage("disconnect".into()))
+                } else {
+                    Ok(())
+                };
+                async move { Ok(res) }
+            },
+            |r| {
+                waits.lock().unwrap().push(r);
+                async { Ok(()) }
+            },
+            |m| {
+                failed.lock().unwrap().push(m);
+                async { Ok(()) }
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(step.get(), 4);
+        assert_eq!(
+            waits.lock().unwrap().as_slice(),
+            &[
+                Some(qsuite_storage::tasks::WaitReason::Backoff),
+                None,
+                Some(qsuite_storage::tasks::WaitReason::Backoff),
+                None,
+                Some(qsuite_storage::tasks::WaitReason::Backoff),
+                None,
+            ]
+        );
+        assert!(failed.lock().unwrap().is_empty());
+
+        // Exhaustion without progress marks run failed and returns JobsError::External
+        let (_c_tx, c_rx) = watch::channel(ControlSignal::Run);
+        let (_s_tx, mut s_rx) = watch::channel(false);
+        let attempts = Cell::new(0usize);
+        let failed = std::sync::Mutex::new(Vec::new());
+        let err = run_gru_retry_loop(
+            &delays,
+            c_rx,
+            &mut s_rx,
+            || async { Ok((1, 0)) },
+            |_, _| {
+                attempts.set(attempts.get() + 1);
+                async { Ok(Err(FactorServiceError::Storage("still down".into()))) }
+            },
+            |_| async { Ok(()) },
+            |m| {
+                failed.lock().unwrap().push(m);
+                async { Ok(()) }
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, JobsError::External(ref m) if m.contains("still down")));
+        assert_eq!(attempts.get(), delays.len() + 1);
+        assert_eq!(failed.lock().unwrap().len(), 1);
+
+        // Control interruption during backoff sleep clears wait reason and returns Ok(())
+        let (c_tx, c_rx) = watch::channel(ControlSignal::Run);
+        let (_s_tx, mut s_rx) = watch::channel(false);
+        let waits = std::sync::Mutex::new(Vec::new());
+        let long_delays = [Duration::from_secs(30)];
+        let task_tx = c_tx.clone();
+        run_gru_retry_loop(
+            &long_delays,
+            c_rx,
+            &mut s_rx,
+            || async { Ok((0, 0)) },
+            |_, _| async { Ok(Err(FactorServiceError::Storage("transient".into()))) },
+            |r| {
+                let tx = task_tx.clone();
+                waits.lock().unwrap().push(r);
+                if r.is_some() {
+                    let _ = tx.send(ControlSignal::Pause);
+                }
+                async { Ok(()) }
+            },
+            |_| async { Ok(()) },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            waits.lock().unwrap().as_slice(),
+            &[Some(qsuite_storage::tasks::WaitReason::Backoff), None]
+        );
+    }
+
+    #[test]
+    fn gru_progress_marker_reads_completed_shards_and_trials() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = StorageLayout::new(dir.path().to_path_buf(), qsuite_storage::PathSource::Cli);
+        let manager = TaskManager::new(crate::JobsConfig::new(layout)).unwrap();
+        let factors = manager.factor_service();
+        let arena = factors
+            .create_mining_arena(qsuite_factor_service::CreateMiningArenaInput {
+                market: "cn_a",
+                bar_interval: "1d",
+                fee_bps: 0.0,
+                name: "gru-marker-arena",
+                description: "",
+                start_date: "2024-01-01",
+                end_date: "2024-01-31",
+                universe: "all-stock",
+                benchmark: "000300.SH",
+                neutralize: "market",
+                exec_price: "open",
+                min_list_days: 0,
+            })
+            .unwrap();
+        let run = factors
+            .create_gru_mining_run(CreateGruMiningRunInput {
+                mining_arena_id: Some(arena.id),
+                study_id: None,
+                segment_seq: None,
+                trials_total: 2,
+                config_hash: "h",
+                config_toml: "",
+            })
+            .unwrap();
+        assert_eq!(manager.gru_progress_marker(run.id), (0, 0));
+        let ckpt = serde_json::json!({
+            "version": 1,
+            "completed": { "0": {}, "1": {} }
+        });
+        factors
+            .update_gru_mining_run(qsuite_factor_service::UpdateGruMiningRunInput {
+                run_id: run.id,
+                status: qsuite_factor_service::GruMiningRunStatus::Running,
+                error_message: None,
+            })
+            .unwrap();
+        let epoch: i64 = manager
+            .db_pool()
+            .read()
+            .query_row(
+                "SELECT run_epoch FROM tasks WHERE task_id = ?",
+                [run.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(
+            factors
+                .save_shard_checkpoint(run.id, epoch, Some(&ckpt))
+                .unwrap()
+        );
+        assert_eq!(manager.gru_progress_marker(run.id), (2, 0));
     }
 }

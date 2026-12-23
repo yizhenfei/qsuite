@@ -1767,8 +1767,23 @@ impl TaskManager {
             let sql=match old.kind{
                 TaskKind::Gru=>{
                     tx.execute("UPDATE tasks SET progress_unit='试验', progress_total=?2 WHERE task_id=?1",params![new, old.progress_total])?;
-                    Some("INSERT INTO gru_mining_runs(task_id,mining_arena_id,study_id,segment_seq,config_hash,config_toml,trials_total,total_accepted)
-                          SELECT ?1,mining_arena_id,study_id,segment_seq,config_hash,config_toml,trials_total,0 FROM gru_mining_runs WHERE task_id=?3")
+                    if tx.execute("INSERT INTO gru_mining_runs(task_id,mining_arena_id,study_id,segment_seq,config_hash,config_toml,trials_total,total_accepted)
+                          SELECT ?1,mining_arena_id,study_id,segment_seq,config_hash,config_toml,trials_total,0 FROM gru_mining_runs WHERE task_id=?3",params![new,stamp,id])?!=1{return Err(conflict(id))}
+                    let committed_attempts: i64 = tx.query_row(
+                        "SELECT COUNT(*) FROM gru_mining_attempts WHERE run_id=?1",
+                        [id],
+                        |r| r.get(0),
+                    )?;
+                    if committed_attempts == 0 {
+                        tx.execute(
+                            "INSERT INTO task_checkpoints(task_id,schema_version,commit_seq,snapshot_ref,cursor_json,artifact_refs,updated_at)
+                             SELECT ?1,schema_version,commit_seq,snapshot_ref,cursor_json,artifact_refs,?2
+                             FROM task_checkpoints
+                             WHERE task_id=?3 AND json_type(cursor_json,'$.shard_checkpoint') IS NOT NULL",
+                            params![new, stamp, id],
+                        )?;
+                    }
+                    None
                 }
                 TaskKind::Gp=>{
                     tx.execute("UPDATE tasks SET stage='gp_seeding', progress_unit='generations', progress_total=?2 WHERE task_id=?1",params![new, old.progress_total])?;
@@ -2476,5 +2491,135 @@ mod tests {
         CombineExecutor
             .validate_checkpoint(&db, &manager, combine_run.id, &c_cp)
             .unwrap();
+    }
+
+    #[test]
+    fn gru_manual_retry_carries_shard_checkpoint_only_without_committed_attempts() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = StorageLayout::new(dir.path().to_path_buf(), PathSource::Cli);
+        let manager = TaskManager::new(crate::JobsConfig::new(layout)).unwrap();
+        let factors = manager.factor_service();
+        let arena = factors
+            .create_mining_arena(qsuite_factor_service::CreateMiningArenaInput {
+                market: "cn_a",
+                bar_interval: "1d",
+                fee_bps: 0.0,
+                name: "gru-retry-arena",
+                description: "",
+                start_date: "2024-01-01",
+                end_date: "2024-01-31",
+                universe: "all-stock",
+                benchmark: "000300.SH",
+                neutralize: "market",
+                exec_price: "open",
+                min_list_days: 0,
+            })
+            .unwrap();
+
+        let make_failed_gru = |hash: &str| {
+            let run = factors
+                .create_gru_mining_run(qsuite_factor_service::CreateGruMiningRunInput {
+                    mining_arena_id: Some(arena.id),
+                    study_id: None,
+                    segment_seq: None,
+                    trials_total: 1,
+                    config_hash: hash,
+                    config_toml: "",
+                })
+                .unwrap();
+            let ckpt = serde_json::json!({
+                "version": 1,
+                "completed": { "0": { "fold_start": 0, "fold_end": 2 } }
+            });
+            factors
+                .update_gru_mining_run(qsuite_factor_service::UpdateGruMiningRunInput {
+                    run_id: run.id,
+                    status: qsuite_factor_service::GruMiningRunStatus::Running,
+                    error_message: None,
+                })
+                .unwrap();
+            let epoch: i64 = manager
+                .db_pool()
+                .read()
+                .query_row(
+                    "SELECT run_epoch FROM tasks WHERE task_id = ?",
+                    [run.id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert!(
+                factors
+                    .save_shard_checkpoint(run.id, epoch, Some(&ckpt))
+                    .unwrap()
+            );
+            factors
+                .update_gru_mining_run(qsuite_factor_service::UpdateGruMiningRunInput {
+                    run_id: run.id,
+                    status: qsuite_factor_service::GruMiningRunStatus::Failed,
+                    error_message: Some("worker disconnected".into()),
+                })
+                .unwrap();
+            run.id
+        };
+
+        // Case 1: 0 committed attempts -> shard_checkpoint copied and valid.
+        let old_id = make_failed_gru("h-zero");
+        let (retried, _) = manager
+            .retry_for_actor_with_snapshot(
+                &crate::TaskActor::Admin,
+                old_id,
+                "op-zero",
+                None,
+                |_, _| Ok(()),
+            )
+            .unwrap();
+        let copied = factors
+            .load_shard_checkpoint(retried.task_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            copied.payload.unwrap()["completed"]["0"]["fold_end"],
+            serde_json::json!(2)
+        );
+        let cp = manager
+            .db_pool()
+            .write_tx(|tx| TaskStore::get_checkpoint_in(tx, retried.task_id))
+            .unwrap()
+            .unwrap();
+        let db = manager.db_pool().read();
+        GruExecutor
+            .validate_checkpoint(&db, &manager, retried.task_id, &cp)
+            .unwrap();
+        drop(db);
+
+        // Case 2: >=1 committed attempt -> old shard_checkpoint is NOT copied.
+        let old_id_2 = make_failed_gru("h-one");
+        manager
+            .db_pool()
+            .write_tx(|tx| {
+                tx.execute(
+                    "INSERT INTO gru_mining_attempts(run_id,trial_index,spec_hash,candidate_json,outcome,diagnostic_json,elapsed_ms,created_at)
+                     VALUES(?1,0,'ch','{}','train_failed','{}',10,?2)",
+                    params![old_id_2, now()],
+                )?;
+                Ok::<_, rusqlite::Error>(())
+            })
+            .unwrap();
+        let (retried_2, _) = manager
+            .retry_for_actor_with_snapshot(
+                &crate::TaskActor::Admin,
+                old_id_2,
+                "op-one",
+                None,
+                |_, _| Ok(()),
+            )
+            .unwrap();
+        assert!(
+            factors
+                .load_shard_checkpoint(retried_2.task_id)
+                .unwrap()
+                .and_then(|s| s.payload)
+                .is_none()
+        );
     }
 }

@@ -2193,6 +2193,10 @@ fn p2_sharded_gru_train_and_finalize_is_bit_exact_with_recursive_extra_and_filte
     )
     .unwrap();
     let mut s2_engine = DataEngine::new(store.clone());
+    let mut s2_progress = Vec::new();
+    let mut on_s2_progress = |p: GruTrainProgress| {
+        s2_progress.push((p.fold_index, p.folds_total));
+    };
     let s2 = run_gru_shard_with_options(
         &mut s2_engine,
         &extra,
@@ -2202,9 +2206,13 @@ fn p2_sharded_gru_train_and_finalize_is_bit_exact_with_recursive_extra_and_filte
         info.total_folds,
         opts,
         &stop,
-        None,
+        Some(&mut on_s2_progress),
     )
     .unwrap();
+    assert!(!s2_progress.is_empty());
+    assert!(s2_progress.iter().all(|&(fold_idx, folds_total)| {
+        folds_total == info.total_folds && fold_idx >= mid && fold_idx < folds_total
+    }));
 
     // Pass shards in reverse order to verify finalize sorts and stitches deterministically.
     let mut fin_engine = DataEngine::new(store);
