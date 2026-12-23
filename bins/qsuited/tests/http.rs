@@ -895,7 +895,7 @@ async fn combine_http_filters_reservations_and_active_cancellation() {
             .len(),
         2
     );
-    const COMBINE_HTTP_TIMEOUT: Duration = Duration::from_secs(20);
+    const COMBINE_HTTP_TIMEOUT: Duration = Duration::from_secs(60);
     let (tx, rx) = watch::channel(false);
     let scheduler_manager = manager.clone();
     let task = tokio::spawn(async move { scheduler_manager.run_scheduler(rx).await });

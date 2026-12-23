@@ -710,6 +710,17 @@ impl WorkerCluster {
             .retain(|(id, _, _, _), _| *id != worker_id);
     }
 
+    pub(crate) fn clear_offline_worker_names(&self, names: &HashSet<String>) {
+        if names.is_empty() {
+            return;
+        }
+        self.observations
+            .lock()
+            .unwrap()
+            .offline
+            .retain(|_, name| !names.contains(name));
+    }
+
     pub(crate) fn drain_worker(&self, worker_id: u64) {
         let mut drained = false;
         if let Some(node) = self.nodes.lock().unwrap().get_mut(&worker_id)
