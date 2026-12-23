@@ -4272,6 +4272,77 @@ async fn gru_tasks_share_progress_cancellation_and_retry_with_study_runs() {
 }
 
 #[tokio::test]
+async fn gru_submission_validates_factor_name_upfront() {
+    let (_dir, manager, r) = gru_queue_fixture().await;
+    let range = create_mining_arena(&r, "gru_name_check", "all-stock").await;
+    let runs_url = format!("/api/mining-arenas/{range}/gru-runs");
+    let mine_cfg = json!({
+        "eval": {"start_date": "2000-01-01", "universe": "000300.SH", "exec_price": "close"},
+        "walk_forward": {"window_mode": "rolling", "train_window": 240, "valid_window": 40, "retrain_every": 20, "embargo_days": 11, "label_mode": "cs_rank", "preprocess": "cs_zscore"},
+        "search": {"strategy": "grid", "max_trials": 3, "max_accepted": 1, "search_seed": 1, "device": "cpu", "feature_sets": ["ohlcv_basic"], "seq_lens": [10], "hidden_sizes": [16], "num_layers": [1], "dropouts": [0.1], "losses": ["ic_loss"], "label_horizons": [5], "learning_rates": [0.001], "epochs": 2, "early_stopping_patience": 1, "days_per_batch": 4, "seeds_groups": [[42]]}
+    });
+    for bad in ["f010_G0_bench_pv10_h5", "123_abc", "bad-name"] {
+        api(
+            &r,
+            Method::POST,
+            &runs_url,
+            Some(json!({"mode": "train", "device": "cpu", "name": bad})),
+            StatusCode::BAD_REQUEST,
+        )
+        .await;
+        api(
+            &r,
+            Method::POST,
+            &runs_url,
+            Some(json!({"mode": "mine", "device": "cpu", "name": bad, "mine_config": mine_cfg})),
+            StatusCode::BAD_REQUEST,
+        )
+        .await;
+    }
+    let study = create_study(&r, "gru_name_study").await;
+    api(
+        &r,
+        Method::POST,
+        &format!("/api/studies/{study}/gru-combines"),
+        Some(json!({"mode": "train", "device": "cpu", "factor_set_id": 1, "name": "f010_G0_bench_pv10_h5"})),
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+    let row_count: i64 = manager
+        .db_pool()
+        .read()
+        .query_row("SELECT COUNT(*) FROM gru_mining_runs", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(row_count, 0);
+
+    let trimmed = api(
+        &r,
+        Method::POST,
+        &runs_url,
+        Some(json!({"mode": "train", "device": "cpu", "name": "  valid_gru_1  "})),
+        StatusCode::ACCEPTED,
+    )
+    .await;
+    let cfg: toml::Table = toml::from_str(trimmed["config_toml"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        cfg.get("name").and_then(toml::Value::as_str),
+        Some("valid_gru_1")
+    );
+
+    let unnamed = api(
+        &r,
+        Method::POST,
+        &runs_url,
+        Some(json!({"mode": "train", "device": "cpu", "name": "   "})),
+        StatusCode::ACCEPTED,
+    )
+    .await;
+    let cfg_unnamed: toml::Table =
+        toml::from_str(unnamed["config_toml"].as_str().unwrap()).unwrap();
+    assert!(cfg_unnamed.get("name").is_none());
+}
+
+#[tokio::test]
 async fn gru_runs_are_study_scoped_and_lock_evaluation_settings() {
     let (_dir, m, r) = gru_queue_fixture().await;
     let range = create_mining_arena(&r, "gru_range_a", "all-stock").await;
