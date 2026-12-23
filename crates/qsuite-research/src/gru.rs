@@ -125,6 +125,28 @@ pub fn execute_with_shutdown(
     execute_with_progress(store, run_id, backend, blobs_dir, stop, shutdown, None)
 }
 
+fn is_transient_proto_error(err: &ProtoError) -> bool {
+    matches!(
+        err,
+        ProtoError::Storage(_)
+            | ProtoError::Io(_)
+            | ProtoError::InsufficientMemory(_)
+            | ProtoError::ResourceBusy(_)
+            | ProtoError::InsufficientTemporaryDisk(_)
+            | ProtoError::ManifestMismatch(_)
+            | ProtoError::DrainingRejected
+            | ProtoError::PluginCacheMiss(_)
+    )
+}
+
+fn gru_proto_error(err: ProtoError) -> FactorServiceError {
+    match err {
+        ProtoError::Cancelled => FactorServiceError::Interrupted("paused".into()),
+        other if is_transient_proto_error(&other) => FactorServiceError::Storage(other.to_string()),
+        other => FactorServiceError::InvalidInput(other.to_string()),
+    }
+}
+
 pub fn execute_with_progress(
     store: &FactorService,
     run_id: i64,
@@ -133,6 +155,53 @@ pub fn execute_with_progress(
     stop: &AtomicBool,
     shutdown: Option<&AtomicBool>,
     on_progress: Option<&mut dyn FnMut(GruProgressEvent)>,
+) -> Result<GruMiningRunRecord> {
+    execute_inner(
+        store,
+        run_id,
+        backend,
+        blobs_dir,
+        stop,
+        shutdown,
+        on_progress,
+        true,
+    )
+}
+
+pub fn execute_attempt_with_progress(
+    store: &FactorService,
+    run_id: i64,
+    backend: &mut dyn KernelBackend,
+    blobs_dir: &Path,
+    stop: &AtomicBool,
+    shutdown: Option<&AtomicBool>,
+    on_progress: Option<&mut dyn FnMut(GruProgressEvent)>,
+) -> Result<GruMiningRunRecord> {
+    execute_inner(
+        store,
+        run_id,
+        backend,
+        blobs_dir,
+        stop,
+        shutdown,
+        on_progress,
+        false,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal GRU run entry separating attempt vs terminal failure semantics"
+)]
+fn execute_inner(
+    store: &FactorService,
+    run_id: i64,
+    backend: &mut dyn KernelBackend,
+    blobs_dir: &Path,
+    stop: &AtomicBool,
+    shutdown: Option<&AtomicBool>,
+    on_progress: Option<&mut dyn FnMut(GruProgressEvent)>,
+    fail_on_transient: bool,
 ) -> Result<GruMiningRunRecord> {
     let mut run = store.get_gru_mining_run(run_id)?;
     if !matches!(run.status, Status::Queued | Status::Running) {
@@ -174,6 +243,9 @@ pub fn execute_with_progress(
     }
     if stop.load(Ordering::Acquire) || matches!(error, FactorServiceError::Interrupted(_)) {
         return update(Status::Cancelled, None);
+    }
+    if !fail_on_transient && matches!(error, FactorServiceError::Storage(_)) {
+        return Err(error);
     }
     update(Status::Failed, Some(error.to_string()))?;
     Err(error)
@@ -543,13 +615,18 @@ fn run_trials(
         let estimated_folds = gru_training_units(&eval, &trial.candidate.train_config) / seeds;
         if estimated_folds >= MIN_GRU_SHARD_FOLDS {
             let prep_req = ComputeRequest::PrepareGru(ctx.request(trial));
-            let prep_res = compute(backend, prep_req, Some(stop));
+            let prep_res = backend.execute_request(prep_req, stop);
             let prep_opt = match prep_res {
                 Ok(ComputeResponse::GruPrepared(prep)) => Some(prep),
                 Ok(_) => {
-                    return Err(proto_error(ProtoError::Invalid("expected GruPrepared")));
+                    return Err(gru_proto_error(ProtoError::Invalid("expected GruPrepared")));
                 }
-                Err(error @ FactorServiceError::Interrupted(_)) => return Err(error),
+                Err(ProtoError::Cancelled) => {
+                    return Err(gru_proto_error(ProtoError::Cancelled));
+                }
+                Err(error) if is_transient_proto_error(&error) => {
+                    return Err(gru_proto_error(error));
+                }
                 Err(error) => {
                     handled_sharded = true;
                     while next_commit < target_idx {
@@ -777,7 +854,10 @@ fn run_trials(
                         }
                     }
                     let fin_res = if let Some(err) = shard_err {
-                        Err(proto_error(err))
+                        if is_transient_proto_error(&err) {
+                            return Err(gru_proto_error(err));
+                        }
+                        Err((false, gru_proto_error(err)))
                     } else {
                         if let Some(cb) = on_progress.as_deref_mut() {
                             cb(GruProgressEvent {
@@ -806,7 +886,7 @@ fn run_trials(
                             FINALIZE_BLOB_BUDGET,
                             &pairs,
                         )
-                        .map_err(proto_error)?;
+                        .map_err(gru_proto_error)?;
                         let finalize_parts: Vec<qsuite_worker_proto::WireGruShardPart> =
                             ordered_shards
                                 .into_iter()
@@ -837,11 +917,19 @@ fn run_trials(
                                 shards: finalize_parts,
                                 blobs: finalize_blobs,
                             });
-                        compute(backend, fin_req, Some(stop))
+                        backend.execute_request(fin_req, stop).map_err(|err| {
+                            if is_transient_proto_error(&err)
+                                || matches!(err, ProtoError::Cancelled)
+                            {
+                                (true, gru_proto_error(err))
+                            } else {
+                                (false, gru_proto_error(err))
+                            }
+                        })
                     };
                     match fin_res {
-                        Err(error @ FactorServiceError::Interrupted(_)) => return Err(error),
-                        Err(error) => {
+                        Err((true, error)) => return Err(error),
+                        Err((false, error)) => {
                             if let Some(epoch) = run_epoch {
                                 let _ = store.save_shard_checkpoint(run.id, epoch, None);
                             }
@@ -864,7 +952,9 @@ fn run_trials(
                             }
                         }
                         Ok(_) => {
-                            return Err(proto_error(ProtoError::Invalid("expected RunGruTrain")));
+                            return Err(gru_proto_error(ProtoError::Invalid(
+                                "expected RunGruTrain",
+                            )));
                         }
                     }
                 }
@@ -920,7 +1010,10 @@ fn run_trials(
                     next_commit = target_idx + 1;
                     match result {
                         Err(ProtoError::Cancelled) => {
-                            return Err(proto_error(ProtoError::Cancelled));
+                            return Err(gru_proto_error(ProtoError::Cancelled));
+                        }
+                        Err(error) if is_transient_proto_error(&error) => {
+                            return Err(gru_proto_error(error));
                         }
                         Err(error) => {
                             let message = error.to_string();
@@ -965,7 +1058,7 @@ fn run_trials(
         if let Some(err) = callback_err {
             return Err(err);
         }
-        stream_res.map_err(proto_error)?;
+        stream_res.map_err(gru_proto_error)?;
     }
     if stopped_early {
         backend.report_supply_spec("gru_train", gru_demand_spec, 0, 0);
@@ -1709,4 +1802,39 @@ fn validate_models(trial: &Trial, out: &RunGruTrainResponse, bytes: &[u8]) -> Re
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gru_proto_error_classifies_cancelled_transient_and_fatal() {
+        assert!(matches!(
+            gru_proto_error(ProtoError::Cancelled),
+            FactorServiceError::Interrupted(_)
+        ));
+        for transient in [
+            ProtoError::Storage("worker disconnected".into()),
+            ProtoError::Io(std::io::Error::other("broken pipe")),
+            ProtoError::InsufficientMemory("oom".into()),
+            ProtoError::ResourceBusy("busy".into()),
+            ProtoError::InsufficientTemporaryDisk("disk full".into()),
+            ProtoError::ManifestMismatch("drift".into()),
+            ProtoError::DrainingRejected,
+            ProtoError::PluginCacheMiss("miss".into()),
+        ] {
+            assert!(is_transient_proto_error(&transient));
+            assert!(matches!(
+                gru_proto_error(transient),
+                FactorServiceError::Storage(_)
+            ));
+        }
+        let fatal = ProtoError::Invalid("bad request");
+        assert!(!is_transient_proto_error(&fatal));
+        assert!(matches!(
+            gru_proto_error(fatal),
+            FactorServiceError::InvalidInput(_)
+        ));
+    }
 }

@@ -299,60 +299,64 @@ impl KernelSession<'_> {
 
     fn forward_gru_progress<'a>(
         on_progress: &'a mut Option<&mut dyn FnMut(KernelProgress)>,
+        global_folds_total: Option<usize>,
     ) -> impl FnMut(qsuite_gru::GruTrainProgress) + 'a {
-        move |p: qsuite_gru::GruTrainProgress| match p.phase {
-            GruTrainPhase::Preparing => {
-                emit_progress(
-                    on_progress,
-                    "gru_preparing",
-                    p.completed_fold_seeds,
-                    p.total_fold_seeds,
-                    format!("准备特征 (种子数 {})", p.seeds_total),
-                    Some(p.fraction),
-                );
-            }
-            GruTrainPhase::Training => {
-                emit_progress(
-                    on_progress,
-                    "gru_training",
-                    p.completed_fold_seeds,
-                    p.total_fold_seeds,
-                    format!(
-                        "折 {}/{} · 种子 {}/{} ({}) · epoch {}/{}",
-                        p.fold_index + 1,
-                        p.folds_total.max(1),
-                        (p.seed_index + 1).min(p.seeds_total.max(1)),
-                        p.seeds_total.max(1),
-                        p.seed,
-                        p.epoch,
-                        p.epochs_total
-                    ),
-                    Some(p.fraction),
-                );
-            }
-            GruTrainPhase::Predicting => {
-                emit_progress(
-                    on_progress,
-                    "gru_predicting",
-                    p.completed_fold_seeds,
-                    p.total_fold_seeds,
-                    format!(
-                        "样本外推理 折 {}/{}",
-                        p.fold_index + 1,
-                        p.folds_total.max(1)
-                    ),
-                    Some(p.fraction),
-                );
-            }
-            GruTrainPhase::Evaluating => {
-                emit_progress(
-                    on_progress,
-                    "gru_evaluating",
-                    p.completed_fold_seeds,
-                    p.total_fold_seeds,
-                    "指标评估".into(),
-                    Some(p.fraction),
-                );
+        move |p: qsuite_gru::GruTrainProgress| {
+            let display_folds_total = global_folds_total
+                .unwrap_or(p.folds_total)
+                .max(p.folds_total)
+                .max(p.fold_index.saturating_add(1))
+                .max(1);
+            match p.phase {
+                GruTrainPhase::Preparing => {
+                    emit_progress(
+                        on_progress,
+                        "gru_preparing",
+                        p.completed_fold_seeds,
+                        p.total_fold_seeds,
+                        format!("准备特征 (种子数 {})", p.seeds_total),
+                        Some(p.fraction),
+                    );
+                }
+                GruTrainPhase::Training => {
+                    emit_progress(
+                        on_progress,
+                        "gru_training",
+                        p.completed_fold_seeds,
+                        p.total_fold_seeds,
+                        format!(
+                            "折 {}/{} · 种子 {}/{} ({}) · epoch {}/{}",
+                            p.fold_index + 1,
+                            display_folds_total,
+                            (p.seed_index + 1).min(p.seeds_total.max(1)),
+                            p.seeds_total.max(1),
+                            p.seed,
+                            p.epoch,
+                            p.epochs_total
+                        ),
+                        Some(p.fraction),
+                    );
+                }
+                GruTrainPhase::Predicting => {
+                    emit_progress(
+                        on_progress,
+                        "gru_predicting",
+                        p.completed_fold_seeds,
+                        p.total_fold_seeds,
+                        format!("样本外推理 折 {}/{}", p.fold_index + 1, display_folds_total),
+                        Some(p.fraction),
+                    );
+                }
+                GruTrainPhase::Evaluating => {
+                    emit_progress(
+                        on_progress,
+                        "gru_evaluating",
+                        p.completed_fold_seeds,
+                        p.total_fold_seeds,
+                        "指标评估".into(),
+                        Some(p.fraction),
+                    );
+                }
             }
         }
     }
@@ -398,7 +402,7 @@ impl KernelSession<'_> {
         let leased_threads = lease.as_ref().map_or(desired, ExternalThreadLease::threads);
         let options = self.gru_runtime_options(leased_threads);
         let out = {
-            let mut forward = Self::forward_gru_progress(&mut on_progress);
+            let mut forward = Self::forward_gru_progress(&mut on_progress, None);
             run_gru_train_with_options(
                 self.data,
                 &parse_inputs(&req.extra_factors)?,
@@ -438,7 +442,7 @@ impl KernelSession<'_> {
         let leased_threads = lease.as_ref().map_or(desired, ExternalThreadLease::threads);
         let options = self.gru_runtime_options(leased_threads);
         let shard = {
-            let mut forward = Self::forward_gru_progress(&mut on_progress);
+            let mut forward = Self::forward_gru_progress(&mut on_progress, Some(req.total_folds));
             run_gru_shard_with_options(
                 self.data,
                 &parse_inputs(&req.extra_factors)?,
@@ -882,4 +886,42 @@ fn correlation_panels_reuse_only_matching_expressions_and_windows() {
         assert_eq!(run(&eval, "-open"), later);
         assert!(cache.is_empty());
     });
+}
+
+#[test]
+fn forward_gru_progress_uses_global_folds_total_in_sharded_mode() {
+    let mut lines = Vec::new();
+    let mut sink = |p: KernelProgress| lines.push(p.line);
+    let mut opt: Option<&mut dyn FnMut(KernelProgress)> = Some(&mut sink);
+    {
+        let mut forward = KernelSession::forward_gru_progress(&mut opt, Some(15));
+        forward(qsuite_gru::GruTrainProgress {
+            phase: GruTrainPhase::Training,
+            fold_index: 8,
+            folds_total: 5,
+            seed_index: 0,
+            seeds_total: 2,
+            seed: 42,
+            epoch: 3,
+            epochs_total: 10,
+            completed_fold_seeds: 2,
+            total_fold_seeds: 10,
+            fraction: 0.2,
+        });
+        forward(qsuite_gru::GruTrainProgress {
+            phase: GruTrainPhase::Predicting,
+            fold_index: 8,
+            folds_total: 5,
+            seed_index: 0,
+            seeds_total: 2,
+            seed: 42,
+            epoch: 10,
+            epochs_total: 10,
+            completed_fold_seeds: 3,
+            total_fold_seeds: 10,
+            fraction: 0.3,
+        });
+    }
+    assert_eq!(lines[0], "折 9/15 · 种子 1/2 (42) · epoch 3/10");
+    assert_eq!(lines[1], "样本外推理 折 9/15");
 }

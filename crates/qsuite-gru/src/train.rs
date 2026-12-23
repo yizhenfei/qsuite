@@ -1322,6 +1322,7 @@ fn run_fold_range(
         })
     };
 
+    let total_folds = schedule.len();
     if fold_concurrency <= 1 && seed_concurrency <= 1 {
         for fold_index in fold_range.clone() {
             check_stop(stop)?;
@@ -1332,7 +1333,7 @@ fn run_fold_range(
                 feature_count,
                 n,
                 &device,
-                folds_in_range,
+                total_folds,
                 total_fold_seeds,
                 1,
                 &completed,
@@ -1384,7 +1385,7 @@ fn run_fold_range(
                             feature_count,
                             n,
                             device,
-                            folds_in_range,
+                            total_folds,
                             total_fold_seeds,
                             seed_concurrency,
                             completed,
