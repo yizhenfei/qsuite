@@ -1708,6 +1708,8 @@ pub struct StudyFactorSetRecord {
     #[serde(default)]
     pub folded_count: usize,
     pub factor_count: usize,
+    #[serde(default)]
+    pub slice_count: usize,
     pub mean_ir: Option<f64>,
     pub mean_fitness: Option<f64>,
     pub mean_turnover: Option<f64>,
@@ -1732,6 +1734,19 @@ pub struct StudyFactorSetDetail {
     pub items: Vec<FactorSetItemSummary>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub slices: Vec<FactorSetSliceRecord>,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FactorSetSliceDetail {
+    pub slice: FactorSetSliceRecord,
+    pub items: Vec<FactorSetItemSummary>,
+    #[serde(default)]
+    pub prev_slice_seq: Option<usize>,
+    #[serde(default)]
+    pub added_ids: Vec<i64>,
+    #[serde(default)]
+    pub dropped_ids: Vec<i64>,
+    #[serde(default)]
+    pub dropped_items: Vec<FactorSetItemSummary>,
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

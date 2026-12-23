@@ -1,0 +1,157 @@
+import type {
+  FactorSetItemSummary,
+  FactorSetSliceRecord,
+  StudyFactorSetRecord,
+  StudySegment,
+} from '../api/types.ts';
+
+export type EnrichedFactorSetSlice = FactorSetSliceRecord & {
+  prevSliceSeq: number | null;
+  addedIds: number[];
+  droppedIds: number[];
+  retainedCount: number;
+};
+
+export type RollingSummary = {
+  sliceCount: number;
+  unionCount: number;
+  firstEffective: string | null;
+  lastEffective: string | null;
+  meanSize: number | null;
+  meanReplaced: number | null;
+  meanJaccard: number | null;
+};
+
+export type UnionSortMode = 'active_desc' | 'ir_desc' | 'fitness_desc';
+
+export function isRollingFactorSet(set: Pick<StudyFactorSetRecord, 'spec'>): boolean {
+  return set.spec.rolling != null;
+}
+
+export function segmentDisplayName(segments: Pick<StudySegment, 'seq' | 'name'>[], segmentSeq: number): string {
+  const matched = segments.find(seg => seg.seq === segmentSeq);
+  return matched?.name || `第 ${segmentSeq} 段`;
+}
+
+export function computeSliceDiffs(slices: FactorSetSliceRecord[]): EnrichedFactorSetSlice[] {
+  const sorted = [...slices].sort((a, b) => a.slice_seq - b.slice_seq);
+  return sorted.map((slice, idx) => {
+    if (idx === 0) {
+      return {
+        ...slice,
+        prevSliceSeq: null,
+        addedIds: [],
+        droppedIds: [],
+        retainedCount: slice.factor_ids.length,
+      };
+    }
+    const prev = sorted[idx - 1];
+    const prevSet = new Set(prev.factor_ids);
+    const curSet = new Set(slice.factor_ids);
+    const addedIds = slice.factor_ids.filter(id => !prevSet.has(id));
+    const droppedIds = prev.factor_ids.filter(id => !curSet.has(id));
+    return {
+      ...slice,
+      prevSliceSeq: prev.slice_seq,
+      addedIds,
+      droppedIds,
+      retainedCount: slice.factor_ids.length - addedIds.length,
+    };
+  });
+}
+
+export function summarizeRollingSlices(
+  slices: FactorSetSliceRecord[],
+  unionCount: number,
+): RollingSummary {
+  if (!slices.length) {
+    return {
+      sliceCount: 0,
+      unionCount,
+      firstEffective: null,
+      lastEffective: null,
+      meanSize: null,
+      meanReplaced: null,
+      meanJaccard: null,
+    };
+  }
+  const sorted = [...slices].sort((a, b) => a.slice_seq - b.slice_seq);
+  const totalSize = sorted.reduce((acc, s) => acc + s.factor_ids.length, 0);
+  const subsequent = sorted.slice(1);
+  const jaccards = subsequent
+    .map(s => s.jaccard_prev)
+    .filter((v): v is number => v != null && Number.isFinite(v));
+  const meanReplaced = subsequent.length
+    ? subsequent.reduce((acc, s) => acc + s.replaced_count, 0) / subsequent.length
+    : null;
+  const meanJaccard = jaccards.length
+    ? jaccards.reduce((acc, v) => acc + v, 0) / jaccards.length
+    : null;
+
+  return {
+    sliceCount: sorted.length,
+    unionCount,
+    firstEffective: sorted[0].effective_date,
+    lastEffective: sorted[sorted.length - 1].effective_date,
+    meanSize: totalSize / sorted.length,
+    meanReplaced,
+    meanJaccard,
+  };
+}
+
+export function filterRollingSlices(
+  slices: EnrichedFactorSetSlice[],
+  options: {
+    search?: string;
+    segmentSeq?: number | null;
+    factorId?: number | null;
+    desc?: boolean;
+    factorMap?: Map<number, Pick<FactorSetItemSummary, 'name'>>;
+    segmentNames?: Map<number, string>;
+  },
+): EnrichedFactorSetSlice[] {
+  const { search = '', segmentSeq = null, factorId = null, desc = true, factorMap, segmentNames } = options;
+  const term = search.trim().toLowerCase();
+  const idNeedle = term.replace(/^#/, '');
+  const ordered = desc ? [...slices].reverse() : [...slices];
+  return ordered.filter(slice => {
+    if (segmentSeq != null && slice.segment_seq !== segmentSeq) return false;
+    if (factorId != null && !slice.factor_ids.includes(factorId)) return false;
+    if (!term) return true;
+    const segName = segmentNames?.get(slice.segment_seq) ?? `第 ${slice.segment_seq} 段`;
+    const meta = `#${slice.slice_seq + 1} ${slice.effective_date} ${slice.window_start} ${slice.window_end} ${segName}`.toLowerCase();
+    if (meta.includes(term)) return true;
+    return slice.factor_ids.some(id => {
+      if (idNeedle && String(id).includes(idNeedle)) return true;
+      const name = factorMap?.get(id)?.name;
+      return name != null && name.toLowerCase().includes(term);
+    });
+  });
+}
+
+function descNullable(a: number | null | undefined, b: number | null | undefined): number {
+  const av = a != null && Number.isFinite(a) ? a : Number.NEGATIVE_INFINITY;
+  const bv = b != null && Number.isFinite(b) ? b : Number.NEGATIVE_INFINITY;
+  return bv - av;
+}
+
+export function sortUnionItems(
+  items: FactorSetItemSummary[],
+  sortMode: UnionSortMode,
+): FactorSetItemSummary[] {
+  return [...items].sort((a, b) => {
+    if (sortMode === 'active_desc') {
+      return (b.active_slices ?? 0) - (a.active_slices ?? 0)
+        || descNullable(a.ir, b.ir)
+        || a.factor_id - b.factor_id;
+    }
+    if (sortMode === 'ir_desc') {
+      return descNullable(a.ir, b.ir)
+        || (b.active_slices ?? 0) - (a.active_slices ?? 0)
+        || a.factor_id - b.factor_id;
+    }
+    return descNullable(a.fitness, b.fitness)
+      || (b.active_slices ?? 0) - (a.active_slices ?? 0)
+      || a.factor_id - b.factor_id;
+  });
+}

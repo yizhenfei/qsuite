@@ -1014,7 +1014,8 @@ fn records(
     id: Option<i64>,
 ) -> Result<Vec<StudyFactorSetDetail>> {
     let mut stmt = db.prepare("SELECT s.*,p.name AS parent_name,b.name AS secondary_name,m.name AS model_name,
- t.task_id,t.status,t.stage,t.progress_done,t.progress_total,t.error_message,fst.segment_seq AS build_segment_seq FROM study_factor_sets s
+ t.task_id,t.status,t.stage,t.progress_done,t.progress_total,t.error_message,fst.segment_seq AS build_segment_seq,
+ (SELECT COUNT(*) FROM study_factor_set_slices WHERE set_id=s.id) AS slice_count FROM study_factor_sets s
  LEFT JOIN study_factor_set_tasks fst ON fst.task_id=(SELECT task_id FROM study_factor_set_tasks WHERE set_id=s.id ORDER BY task_id DESC LIMIT 1)
  LEFT JOIN tasks t ON t.task_id=fst.task_id
  LEFT JOIN study_factor_sets p ON p.id=s.parent_set_id LEFT JOIN study_factor_sets b ON b.id=s.secondary_set_id
@@ -1172,6 +1173,7 @@ fn records(
             } else {
                 r.get("factor_count")?
             },
+            slice_count: r.get::<_, i64>("slice_count")?.max(0) as usize,
             mean_ir: mean(&items, |i| i.ir),
             mean_fitness: mean(&items, |i| i.fitness),
             mean_turnover: mean(&items, |i| i.two_sided_turnover),
@@ -1342,6 +1344,134 @@ impl FactorService {
         let mut db = self.initialized_reader()?;
         let tx = db.transaction()?;
         detail(&tx, &resolve(&tx, target)?, id)
+    }
+
+    pub fn get_study_factor_set_slice(
+        &self,
+        target: Option<&str>,
+        set_id: i64,
+        slice_seq: usize,
+    ) -> Result<FactorSetSliceDetail> {
+        let mut db = self.initialized_reader()?;
+        let tx = db.transaction()?;
+        let study = resolve(&tx, target)?;
+        if !exists(&tx, study.id, set_id)? {
+            return Err(NotFound(format!("set #{set_id}")));
+        }
+        let slice = tx
+            .query_row(
+                "SELECT set_id, segment_seq, slice_seq, window_start, window_end, effective_date,
+                        eval_config_hash, factor_ids_json, replaced_count, jaccard_prev, created_at
+                 FROM study_factor_set_slices
+                 WHERE set_id = ?1 AND slice_seq = ?2",
+                params![set_id, slice_seq as i64],
+                |r| {
+                    let raw_ids: String = r.get(7)?;
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, i32>(1)?,
+                        r.get::<_, i64>(2)?.max(0) as usize,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, String>(5)?,
+                        r.get::<_, String>(6)?,
+                        raw_ids,
+                        r.get::<_, i64>(8)?.max(0) as usize,
+                        r.get::<_, Option<f64>>(9)?,
+                        r.get::<_, String>(10)?,
+                    ))
+                },
+            )
+            .optional()?
+            .ok_or_else(|| NotFound(format!("slice #{slice_seq} in set #{set_id}")))?;
+        let slice = FactorSetSliceRecord {
+            set_id: slice.0,
+            segment_seq: slice.1,
+            slice_seq: slice.2,
+            window_start: slice.3,
+            window_end: slice.4,
+            effective_date: slice.5,
+            eval_config_hash: slice.6,
+            factor_ids: serde_json::from_str(&slice.7)?,
+            replaced_count: slice.8,
+            jaccard_prev: slice.9,
+            created_at: slice.10,
+        };
+        let prev_row: Option<(usize, Vec<i64>)> = tx
+            .query_row(
+                "SELECT slice_seq, factor_ids_json
+                 FROM study_factor_set_slices
+                 WHERE set_id = ?1 AND slice_seq < ?2
+                 ORDER BY slice_seq DESC
+                 LIMIT 1",
+                params![set_id, slice_seq as i64],
+                |r| Ok((r.get::<_, i64>(0)?.max(0) as usize, r.get::<_, String>(1)?)),
+            )
+            .optional()?
+            .map(|(seq, raw_ids)| {
+                Ok::<_, FactorServiceError>((seq, serde_json::from_str(&raw_ids)?))
+            })
+            .transpose()?;
+        let (prev_slice_seq, added_ids, dropped_ids) = if let Some((prev_seq, prev_ids)) = prev_row
+        {
+            let prev_set: HashSet<i64> = prev_ids.iter().copied().collect();
+            let cur_set: HashSet<i64> = slice.factor_ids.iter().copied().collect();
+            let added = slice
+                .factor_ids
+                .iter()
+                .copied()
+                .filter(|id| !prev_set.contains(id))
+                .collect();
+            let dropped = prev_ids
+                .into_iter()
+                .filter(|id| !cur_set.contains(id))
+                .collect();
+            (Some(prev_seq), added, dropped)
+        } else {
+            (None, Vec::new(), Vec::new())
+        };
+        let mut active_counts: HashMap<i64, (usize, usize)> = HashMap::new();
+        {
+            let mut stmt = tx.prepare_cached(
+                "SELECT factor_id, active_slices, total_slices
+                 FROM study_factor_set_items
+                 WHERE set_id = ?1",
+            )?;
+            let mut rows = stmt.query([set_id])?;
+            while let Some(r) = rows.next()? {
+                active_counts.insert(
+                    r.get(0)?,
+                    (
+                        r.get::<_, i64>(1)?.max(0) as usize,
+                        r.get::<_, i64>(2)?.max(0) as usize,
+                    ),
+                );
+            }
+        }
+        let items = load_slice_factor_summaries_in(
+            &tx,
+            &slice.eval_config_hash,
+            &active_counts,
+            &slice.factor_ids,
+        )?;
+        let dropped_items = if dropped_ids.is_empty() {
+            Vec::new()
+        } else {
+            load_slice_factor_summaries_in(
+                &tx,
+                &slice.eval_config_hash,
+                &active_counts,
+                &dropped_ids,
+            )?
+        };
+        Ok(FactorSetSliceDetail {
+            slice,
+            items,
+            prev_slice_seq,
+            added_ids,
+            dropped_ids,
+            dropped_items,
+        })
     }
 
     pub fn create_study_factor_set(
@@ -2285,6 +2415,57 @@ fn passes_rolling_firewall(
         return true;
     }
     discovery_end_date.is_some_and(|d| d <= window_end)
+}
+
+fn load_slice_factor_summaries_in(
+    db: &Connection,
+    eval_config_hash: &str,
+    active_counts: &HashMap<i64, (usize, usize)>,
+    ids: &[i64],
+) -> Result<Vec<FactorSetItemSummary>> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let window_map = load_window_evals_by_hash_in(db, eval_config_hash, ids)?;
+    let mut name_stmt = db.prepare_cached("SELECT name, description FROM factors WHERE id = ?1")?;
+    let mut out = Vec::with_capacity(ids.len());
+    for &fid in ids {
+        let (active_slices, total_slices) = active_counts.get(&fid).copied().unwrap_or((0, 0));
+        if let Some(mut item) = window_map.get(&fid).cloned() {
+            item.active_slices = active_slices;
+            item.total_slices = total_slices;
+            out.push(item);
+        } else if let Some((name, description)) = name_stmt
+            .query_row([fid], |row| {
+                Ok((
+                    row.get::<_, Option<String>>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                ))
+            })
+            .optional()?
+        {
+            out.push(FactorSetItemSummary {
+                factor_id: fid,
+                name,
+                description,
+                research: ResearchMetrics::default(),
+                margin_bps: None,
+                ir: None,
+                fitness: None,
+                rank_ic_mean: None,
+                rank_ic_ir: None,
+                ann_excess_return: None,
+                two_sided_turnover: None,
+                rank_autocorr_1d: None,
+                positive_year_ratio: None,
+                folded_count: 0,
+                has_fingerprint: false,
+                active_slices,
+                total_slices,
+            });
+        }
+    }
+    Ok(out)
 }
 
 fn load_factor_set_slices_in(db: &Connection, set_id: i64) -> Result<Vec<FactorSetSliceRecord>> {

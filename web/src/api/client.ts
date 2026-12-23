@@ -12,7 +12,7 @@ import type {
   HoldoutEvalSubmitResult, StudySignalRole,
   AutoscalerEventPageDto, AutoscalerSnapshot, SystemAlertPageDto, TaskAction, TaskEventPageDto,
   TaskPageDto, TaskViewDto, UpdateAutoscalerSettingsInput, WorkerClusterSummary, WorkerMetricSeriesDto,
-  StudyFactorSetRecord, StudyFactorSetPage, FactorSetFilterSpec, FactorSetPreview, StudyFactorSetDetail, CreateStudyFactorSetInput, UpdateStudyFactorSetInput,
+  StudyFactorSetRecord, StudyFactorSetPage, FactorSetFilterSpec, FactorSetPreview, StudyFactorSetDetail, FactorSetSliceDetail, CreateStudyFactorSetInput, UpdateStudyFactorSetInput,
   CombineRunListFilter, CreateStudyCombineRunInput, StudyCombineRunRecord, StudyCombineRunDetail, SingleFactorBenchmark,
   StudyTemplate, StudyStatus, StudySortField, FactorSortOrder, StudyRecord, StudyPage, StudyDetail, CreateStudyInput, UpdateStudyInput,
   AuthState, ManagedTaskPage, MiningLlmReconcileAction, TaskStatusFilter,
@@ -250,6 +250,8 @@ export const api = {
     write<StudyFactorSetDetail>(`/studies/${studyId}/factor-sets`, 'POST', input),
   studyFactorSet: (studyId: number, setId: number, signal?: AbortSignal) =>
     request<StudyFactorSetDetail>(`/studies/${studyId}/factor-sets/${setId}`, { signal }),
+  studyFactorSetSlice: (studyId: number, setId: number, sliceSeq: number, signal?: AbortSignal) =>
+    request<FactorSetSliceDetail>(`/studies/${studyId}/factor-sets/${setId}/slices/${sliceSeq}`, { signal }),
   updateStudyFactorSet: (studyId: number, setId: number, input: UpdateStudyFactorSetInput) =>
     write<StudyFactorSetDetail>(`/studies/${studyId}/factor-sets/${setId}`, 'PUT', input),
   deleteStudyFactorSet: (studyId: number, setId: number) =>
