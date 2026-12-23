@@ -1220,8 +1220,11 @@ pub fn apply_jobs_v19(tx: &Transaction<'_>) -> std::result::Result<(), rusqlite:
             }
         }
     }
+    // Drop the legacy mining_range_factors view created by immutable global_mining_range_jobs.sql
+    // before ALTER TABLE jobs_new RENAME TO jobs triggers SQLite schema view validation.
     tx.execute_batch(&format!(
-        "CREATE TABLE jobs_new (
+        "DROP VIEW IF EXISTS accepted_attempt_fitness;
+        CREATE TABLE jobs_new (
             task_id                 INTEGER PRIMARY KEY REFERENCES tasks(task_id),
             kind                    TEXT NOT NULL DEFAULT 'factor_mine',
             {target_col}            INTEGER NOT NULL REFERENCES {target_table}(id),
