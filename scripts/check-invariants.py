@@ -458,6 +458,43 @@ def check_factor_dsl_sync() -> list[str]:
     return errors
 
 
+FACTOR_AST_LEXICAL_SCAN_ALLOWLIST = (
+    "crates/qsuite-factor/src/",
+    "crates/qsuite-gp/src/tree.rs",
+)
+
+
+def check_factor_ast_lexical_scan() -> list[str]:
+    """Forbid ad-hoc AST scans combining ExprKind::Ident and BuiltinField::from_ident.
+
+    Callers outside the factor compiler and GP env-first inliner must use
+    FactorSpec::referenced_builtins() or CheckedFactor::fields so shadowed
+    local parameter/step names are never misclassified as built-in fields.
+    """
+    errors: list[str] = []
+    for base in ("crates", "bins"):
+        base_dir = ROOT / base
+        if not base_dir.is_dir():
+            continue
+        for path in sorted(base_dir.rglob("*.rs")):
+            rel = path.relative_to(ROOT).as_posix()
+            if rel in FACTOR_AST_LEXICAL_SCAN_ALLOWLIST or any(
+                prefix.endswith("/") and rel.startswith(prefix)
+                for prefix in FACTOR_AST_LEXICAL_SCAN_ALLOWLIST
+            ):
+                continue
+            source = _strip_rust_comments_and_strings(
+                _strip_cfg_test_modules(path.read_text(encoding="utf-8"))
+            )
+            if "ExprKind::Ident" in source and "BuiltinField::from_ident" in source:
+                errors.append(
+                    f"[factor AST lexical scan] {rel}: combines ExprKind::Ident with "
+                    "BuiltinField::from_ident; use FactorSpec::referenced_builtins() or "
+                    "CheckedFactor::fields instead"
+                )
+    return errors
+
+
 def lint_overrides(dirs: tuple[str, ...], group: str, lint: str) -> set[str]:
     """Check source overrides (including cfg_attr) and Cargo's string/table forms."""
     found = set()
@@ -1475,6 +1512,7 @@ def main() -> int:
         ),
         ("SQL table write ownership boundary", check_sql_table_write_owners),
         ("qsuite-factor vs factor_core.py DSL sync", check_factor_dsl_sync),
+        ("factor AST lexical scan boundary", check_factor_ast_lexical_scan),
         ("unsafe_code allowlist", check_unsafe_allowlist),
         ("fixed-point domain float_* allowlist", check_fixed_point_float_allowlist),
         ("shared SQLite pool", check_shared_pool),

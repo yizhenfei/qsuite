@@ -12248,3 +12248,96 @@ fn time_series_arena_eval_and_standalone_gru_paths() {
         Err(FactorServiceError::NotFound(_))
     ));
 }
+
+#[test]
+fn create_factor_enforces_market_scoped_builtin_shadowing_guard() {
+    let fixture = Fixture::empty();
+    let svc = &fixture.store;
+
+    let id_vol_expr = "[steps]\nid_vol = 'close'\noutput = 'id_vol'";
+    let ps_param_expr = "[params]\nps = 5\n[steps]\noutput = 'ts_mean(close, ps)'";
+    let fr_expr = "[steps]\nfunding_rate = 'close'\noutput = 'funding_rate'";
+
+    // CnA rejects CnA builtins (`id_vol` step, `ps` param) and allows crypto-only `funding_rate`.
+    let cna_id_vol =
+        qsuite_factor::compile_expr(qsuite_core::MarketDomain::CnA, id_vol_expr).unwrap();
+    assert!(matches!(
+        svc.create_factor(CreateFactorCmd {
+            market: qsuite_core::MarketDomain::CnA,
+            name: Some("bad_cna_id_vol"),
+            description: None,
+            definition: FactorDefinition::Expr {
+                checked: &cna_id_vol,
+                parents: &[],
+            },
+            origin: FactorCreateOrigin::Manual { watermark: None },
+            on_duplicate: DuplicatePolicy::RejectExisting,
+        }),
+        Err(FactorServiceError::Factor(_))
+    ));
+    let cna_ps_param =
+        qsuite_factor::compile_expr(qsuite_core::MarketDomain::CnA, ps_param_expr).unwrap();
+    assert!(matches!(
+        svc.create_factor(CreateFactorCmd {
+            market: qsuite_core::MarketDomain::CnA,
+            name: Some("bad_cna_ps_param"),
+            description: None,
+            definition: FactorDefinition::Expr {
+                checked: &cna_ps_param,
+                parents: &[],
+            },
+            origin: FactorCreateOrigin::Manual { watermark: None },
+            on_duplicate: DuplicatePolicy::RejectExisting,
+        }),
+        Err(FactorServiceError::Factor(_))
+    ));
+    let cna_fr = qsuite_factor::compile_expr(qsuite_core::MarketDomain::CnA, fr_expr).unwrap();
+    assert!(
+        svc.create_factor(CreateFactorCmd {
+            market: qsuite_core::MarketDomain::CnA,
+            name: Some("ok_cna_funding_rate"),
+            description: None,
+            definition: FactorDefinition::Expr {
+                checked: &cna_fr,
+                parents: &[],
+            },
+            origin: FactorCreateOrigin::Manual { watermark: None },
+            on_duplicate: DuplicatePolicy::RejectExisting,
+        })
+        .is_ok()
+    );
+
+    // Crypto rejects crypto builtin (`funding_rate`) and allows CnA-only `id_vol`.
+    let crypto_fr =
+        qsuite_factor::compile_expr(qsuite_core::MarketDomain::Crypto, fr_expr).unwrap();
+    assert!(matches!(
+        svc.create_factor(CreateFactorCmd {
+            market: qsuite_core::MarketDomain::Crypto,
+            name: Some("bad_crypto_funding_rate"),
+            description: None,
+            definition: FactorDefinition::Expr {
+                checked: &crypto_fr,
+                parents: &[],
+            },
+            origin: FactorCreateOrigin::Manual { watermark: None },
+            on_duplicate: DuplicatePolicy::RejectExisting,
+        }),
+        Err(FactorServiceError::Factor(_))
+    ));
+    let crypto_id_vol =
+        qsuite_factor::compile_expr(qsuite_core::MarketDomain::Crypto, id_vol_expr).unwrap();
+    assert!(
+        svc.create_factor(CreateFactorCmd {
+            market: qsuite_core::MarketDomain::Crypto,
+            name: Some("ok_crypto_id_vol"),
+            description: None,
+            definition: FactorDefinition::Expr {
+                checked: &crypto_id_vol,
+                parents: &[],
+            },
+            origin: FactorCreateOrigin::Manual { watermark: None },
+            on_duplicate: DuplicatePolicy::RejectExisting,
+        })
+        .is_ok()
+    );
+}

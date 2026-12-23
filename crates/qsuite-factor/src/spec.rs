@@ -1,8 +1,10 @@
 use std::collections::HashSet;
 
+use crate::FieldSet;
 use crate::ast::{BuiltinField, Expr, ExprKind, FloatBits, ParamValue};
 use crate::error::FactorError;
 use crate::parser::parse_expr;
+use qsuite_core::MarketDomain;
 
 /// Single named step in `[steps]`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -90,10 +92,8 @@ impl FactorSpec {
                 .as_table()
                 .ok_or_else(|| FactorError::spec("[params] must be a table"))?;
             for (k, v) in tbl {
-                if !is_valid_ident(k) || BuiltinField::from_ident(k).is_some() {
-                    return Err(FactorError::spec(format!(
-                        "invalid or reserved parameter '{k}'"
-                    )));
+                if !is_valid_ident(k) {
+                    return Err(FactorError::spec(format!("invalid parameter name '{k}'")));
                 }
                 let pv = match v {
                     toml::Value::Integer(i) => ParamValue::Int(*i),
@@ -120,10 +120,8 @@ impl FactorSpec {
         }
         let mut steps = Vec::with_capacity(steps_tbl.len());
         for (name, val) in steps_tbl {
-            if !is_valid_ident(name) || BuiltinField::from_ident(name).is_some() {
-                return Err(FactorError::spec(format!(
-                    "invalid or reserved step name '{name}'"
-                )));
+            if !is_valid_ident(name) {
+                return Err(FactorError::spec(format!("invalid step name '{name}'")));
             }
             if defined_names.contains(name) {
                 return Err(FactorError::spec(format!(
@@ -179,6 +177,60 @@ impl FactorSpec {
         }
         root.insert("steps".to_owned(), toml::Value::Table(steps));
         toml::to_string(&root).expect("FactorSpec always serializes to valid TOML")
+    }
+
+    /// Rejects `[params]` or `[steps]` identifiers that shadow a built-in field supported by `market`.
+    pub fn reject_builtin_shadowing(&self, market: MarketDomain) -> Result<(), FactorError> {
+        for (k, _) in &self.default_params {
+            if BuiltinField::from_ident(k).is_some_and(|f| f.supported_markets().supports(market)) {
+                return Err(FactorError::spec(format!(
+                    "parameter '{k}' shadows built-in field '{k}' in market '{}'",
+                    market.as_str()
+                )));
+            }
+        }
+        for step in &self.steps {
+            if BuiltinField::from_ident(&step.name)
+                .is_some_and(|f| f.supported_markets().supports(market))
+            {
+                return Err(FactorError::spec(format!(
+                    "step '{}' shadows built-in field '{}' in market '{}'",
+                    step.name,
+                    step.name,
+                    market.as_str()
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Returns the set of built-in fields actually referenced under sequential lexical scoping.
+    pub fn referenced_builtins(&self) -> FieldSet {
+        let mut defined: HashSet<&str> = self
+            .default_params
+            .iter()
+            .map(|(k, _)| k.as_str())
+            .collect();
+        let mut fields = FieldSet::new();
+        let mut pending = Vec::new();
+        for step in &self.steps {
+            pending.push(&step.expr);
+            while let Some(expr) = pending.pop() {
+                match &expr.kind {
+                    ExprKind::Ident(name) => {
+                        if !defined.contains(name.as_str())
+                            && let Some(field) = BuiltinField::from_ident(name)
+                        {
+                            fields.insert(field);
+                        }
+                    }
+                    ExprKind::Call { args, .. } => pending.extend(args),
+                    ExprKind::IntLit(_) | ExprKind::FloatLit(_) => {}
+                }
+            }
+            defined.insert(step.name.as_str());
+        }
+        fields
     }
 
     /// Returns a copy with matching `[params]` entries replaced after category validation.
@@ -273,8 +325,11 @@ output    = "-cs_rank(ts_decay_linear(where(cond, ratio, 0.0), window))"
             // Forward reference / self-recursion
             "[steps]\na = 'b + 1.0'\nb = 'close'\noutput = 'a'",
             "[steps]\noutput = 'output + 1.0'",
-            // Shadowing built-in field
-            "[steps]\nclose = 'amount'\noutput = 'close'",
+            // Invalid identifier names
+            "[params]\n1bad = 1\n[steps]\noutput = 'close'",
+            "[steps]\n1bad = 'close'\noutput = 'close'",
+            // Intra-formula shadowing
+            "[params]\na = 1\n[steps]\na = 'close'\noutput = 'a'",
             // Arity mismatch
             "[steps]\noutput = 'ts_mean(close)'",
             // Non-finite identifier

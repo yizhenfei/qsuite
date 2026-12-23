@@ -910,3 +910,262 @@ fn expr_equivalence_display_and_from_str_round_trip() {
     }
     assert!("distinct".parse::<ExprEquivalence>().is_err());
 }
+
+#[test]
+fn sequential_lexical_scoping_and_market_shadowing_guard() {
+    use qsuite_core::{BarInterval, BarTime, MarketDomain, TradeStatus};
+
+    // 1. Legacy shadowed steps compile cleanly in CnA without loading shadowed builtins.
+    let id_vol_shadow = compile_expr(
+        MarketDomain::CnA,
+        "[params]\nwin = 3\n[steps]\nid_vol = 'abs(ts_ret(close, 1))'\nrec = 'ts_argmax(id_vol, win)'\noutput = '-rec'",
+    )
+    .unwrap();
+    assert!(!id_vol_shadow.fields.contains(&BuiltinField::IdVol));
+    assert!(
+        !id_vol_shadow
+            .spec
+            .referenced_builtins()
+            .contains(&BuiltinField::IdVol)
+    );
+    assert!(id_vol_shadow.fields.contains(&BuiltinField::AdjClose));
+    assert!(
+        id_vol_shadow
+            .spec
+            .referenced_builtins()
+            .contains(&BuiltinField::AdjClose)
+    );
+
+    let fr_shadow = compile_expr(
+        MarketDomain::CnA,
+        "[steps]\nfunding_rate = 'close - open'\noutput = 'funding_rate'",
+    )
+    .unwrap();
+    assert!(!fr_shadow.fields.contains(&BuiltinField::FundingRate));
+    assert!(
+        !fr_shadow
+            .spec
+            .referenced_builtins()
+            .contains(&BuiltinField::FundingRate)
+    );
+
+    // 2. Shadowed step holding AdjPrice preserves AdjPrice type instead of BuiltinField::Ps (Number).
+    let ps_price = compile_expr(
+        MarketDomain::CnA,
+        "[steps]\nps = 'ts_decay_linear(vwap, 3)'\noutput = 'ps'",
+    )
+    .unwrap();
+    assert_eq!(ps_price.output_type.value_type, ValueType::AdjPrice);
+    assert!(!ps_price.fields.contains(&BuiltinField::Ps));
+    assert!(
+        !ps_price
+            .spec
+            .referenced_builtins()
+            .contains(&BuiltinField::Ps)
+    );
+
+    // 3. Shadowed rolling window parameter resolves to ParamValue::Int, not BuiltinField::Ps.
+    let ps_param = compile_expr(
+        MarketDomain::CnA,
+        "[params]\nps = 3\n[steps]\noutput = 'ts_mean(close, ps)'",
+    )
+    .unwrap();
+    assert_eq!(ps_param.warmup_days, 3);
+    assert!(!ps_param.fields.contains(&BuiltinField::Ps));
+    assert!(
+        !ps_param
+            .spec
+            .referenced_builtins()
+            .contains(&BuiltinField::Ps)
+    );
+
+    // 4. Pre-shadow builtin reference then local shadow resolves sequentially.
+    let pre_shadow = compile_expr(
+        MarketDomain::CnA,
+        "[steps]\nbase = 'ps'\nps = 'base * 2.0'\noutput = 'ps'",
+    )
+    .unwrap();
+    assert!(pre_shadow.fields.contains(&BuiltinField::Ps));
+    assert!(
+        pre_shadow
+            .spec
+            .referenced_builtins()
+            .contains(&BuiltinField::Ps)
+    );
+
+    // 5. Shadow step RHS referring to its own builtin name reads the builtin field.
+    let self_builtin = compile_expr(
+        MarketDomain::CnA,
+        "[steps]\nclose = 'ts_delay(close, 1)'\noutput = 'close'",
+    )
+    .unwrap();
+    let self_builtin_renamed = compile_expr(
+        MarketDomain::CnA,
+        "[steps]\n__tmp__ = 'ts_delay(close, 1)'\noutput = '__tmp__'",
+    )
+    .unwrap();
+    assert_eq!(self_builtin.expr_hash, self_builtin_renamed.expr_hash);
+    assert!(self_builtin.fields.contains(&BuiltinField::AdjClose));
+
+    // 6. Authoring guard is market-scoped for both params and steps.
+    assert!(
+        id_vol_shadow
+            .spec
+            .reject_builtin_shadowing(MarketDomain::CnA)
+            .is_err()
+    );
+    assert!(
+        id_vol_shadow
+            .spec
+            .reject_builtin_shadowing(MarketDomain::Crypto)
+            .is_ok()
+    );
+    assert!(
+        fr_shadow
+            .spec
+            .reject_builtin_shadowing(MarketDomain::CnA)
+            .is_ok()
+    );
+    assert!(
+        fr_shadow
+            .spec
+            .reject_builtin_shadowing(MarketDomain::Crypto)
+            .is_err()
+    );
+    assert!(
+        ps_price
+            .spec
+            .reject_builtin_shadowing(MarketDomain::CnA)
+            .is_err()
+    );
+    assert!(
+        ps_price
+            .spec
+            .reject_builtin_shadowing(MarketDomain::Crypto)
+            .is_ok()
+    );
+    assert!(
+        ps_param
+            .spec
+            .reject_builtin_shadowing(MarketDomain::CnA)
+            .is_err()
+    );
+    assert!(
+        ps_param
+            .spec
+            .reject_builtin_shadowing(MarketDomain::Crypto)
+            .is_ok()
+    );
+    let close_param = compile_expr(
+        MarketDomain::Crypto,
+        "[params]\nclose = 3\n[steps]\noutput = 'ts_mean(open, close)'",
+    )
+    .unwrap();
+    assert!(
+        close_param
+            .spec
+            .reject_builtin_shadowing(MarketDomain::CnA)
+            .is_err()
+    );
+    assert!(
+        close_param
+            .spec
+            .reject_builtin_shadowing(MarketDomain::Crypto)
+            .is_err()
+    );
+
+    // 7. Alpha-equivalence: shadowed vs renamed formulas yield identical metadata & bit-exact output.
+    let bar_times: Vec<_> = (0..6)
+        .map(|i| BarTime::from_millis(1_735_689_600_000 + i * BarInterval::H1.millis()))
+        .collect();
+    let mut loaded = LoadedColumns::default();
+    loaded.numeric.insert(
+        BuiltinField::AdjOpen,
+        ColumnBuffer::contiguous(vec![10., 11., 12., 11.5, 13., 12.5], 1),
+    );
+    loaded.numeric.insert(
+        BuiltinField::AdjClose,
+        ColumnBuffer::contiguous(vec![10.5, 11.2, 11.8, 12.1, 12.9, 13.4], 1),
+    );
+    loaded.numeric.insert(
+        BuiltinField::AdjVwap,
+        ColumnBuffer::contiguous(vec![10.2, 11.1, 11.9, 11.8, 12.95, 13.0], 1),
+    );
+    loaded.numeric.insert(
+        BuiltinField::Ps,
+        ColumnBuffer::contiguous(vec![1.5, 1.6, 1.7, 1.65, 1.8, 1.75], 1),
+    );
+    let panel = MarketPanel {
+        market: MarketDomain::CnA,
+        interval: BarInterval::H1,
+        asset_ids: vec!["000001.SZ".into()],
+        latest_bar_time: bar_times[5],
+        bar_times,
+        calendar_offset: 0,
+        loaded,
+        eval_start_idx: 0,
+        securities: vec![],
+        adj_factor: ColumnBuffer::contiguous(vec![1.; 6], 1),
+        trade_status: ColumnBuffer::contiguous(vec![Some(TradeStatus::Trading); 6], 1),
+        risk_status: ColumnBuffer::contiguous(vec![None; 6], 1),
+        sector_group: ColumnBuffer::contiguous(vec![MISSING_GROUP; 6], 1),
+        industry_group: ColumnBuffer::contiguous(vec![MISSING_GROUP; 6], 1),
+        subindustry_group: ColumnBuffer::contiguous(vec![MISSING_GROUP; 6], 1),
+    };
+    let mask = UniverseMask::all_trading(&panel);
+    let pairs = [
+        (
+            "[params]\nwin = 3\n[steps]\nid_vol = 'abs(ts_ret(close, 1))'\noutput = 'ts_argmax(id_vol, win)'",
+            "[params]\nwin = 3\n[steps]\n__tmp__ = 'abs(ts_ret(close, 1))'\noutput = 'ts_argmax(__tmp__, win)'",
+        ),
+        (
+            "[steps]\nfunding_rate = 'close - open'\noutput = 'funding_rate'",
+            "[steps]\n__tmp__ = 'close - open'\noutput = '__tmp__'",
+        ),
+        (
+            "[steps]\nps = 'ts_decay_linear(vwap, 3)'\noutput = 'ps'",
+            "[steps]\n__tmp__ = 'ts_decay_linear(vwap, 3)'\noutput = '__tmp__'",
+        ),
+        (
+            "[params]\nps = 3\n[steps]\noutput = 'ts_mean(close, ps)'",
+            "[params]\n__tmp__ = 3\n[steps]\noutput = 'ts_mean(close, __tmp__)'",
+        ),
+        (
+            "[steps]\nbase = 'ps'\nps = 'base * 2.0'\noutput = 'ps'",
+            "[steps]\nbase = 'ps'\n__tmp__ = 'base * 2.0'\noutput = '__tmp__'",
+        ),
+        (
+            "[steps]\nclose = 'ts_delay(close, 1)'\noutput = 'close'",
+            "[steps]\n__tmp__ = 'ts_delay(close, 1)'\noutput = '__tmp__'",
+        ),
+    ];
+    for (shadowed_toml, renamed_toml) in pairs {
+        let a = compile_expr(MarketDomain::CnA, shadowed_toml).unwrap();
+        let b = compile_expr(MarketDomain::CnA, renamed_toml).unwrap();
+        assert_eq!(a.expr_hash, b.expr_hash, "{shadowed_toml}");
+        assert_eq!(a.canonical_hash, b.canonical_hash, "{shadowed_toml}");
+        assert_eq!(
+            a.oriented_canonical_hash, b.oriented_canonical_hash,
+            "{shadowed_toml}"
+        );
+        assert_eq!(a.rank_equiv_hash, b.rank_equiv_hash, "{shadowed_toml}");
+        assert_eq!(a.skeleton_hash, b.skeleton_hash, "{shadowed_toml}");
+        assert_eq!(a.fields, b.fields, "{shadowed_toml}");
+        assert_eq!(
+            a.spec.referenced_builtins(),
+            b.spec.referenced_builtins(),
+            "{shadowed_toml}"
+        );
+        assert_eq!(a.asset_scope, b.asset_scope, "{shadowed_toml}");
+        assert_eq!(a.field_groups, b.field_groups, "{shadowed_toml}");
+        assert_eq!(a.warmup_days, b.warmup_days, "{shadowed_toml}");
+        assert_eq!(a.output_type, b.output_type, "{shadowed_toml}");
+        let out_a = evaluate_on_panel(&a, &panel, &mask).unwrap().values;
+        let out_b = evaluate_on_panel(&b, &panel, &mask).unwrap().values;
+        assert_eq!(
+            out_a.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            out_b.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            "{shadowed_toml}"
+        );
+    }
+}

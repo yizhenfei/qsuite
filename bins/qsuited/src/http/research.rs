@@ -161,7 +161,10 @@ pub(super) async fn check(
         };
         let params = body.params.into_iter().collect::<Vec<_>>();
         let checked = FactorSpec::parse_toml(&body.toml)
-            .and_then(|s| s.with_param_overrides(&params))
+            .and_then(|s| {
+                s.reject_builtin_shadowing(market)?;
+                s.with_param_overrides(&params)
+            })
             .and_then(|s| check_factor_for_market(&s, market))
             .map_err(|e| {
                 ApiError(
@@ -240,6 +243,10 @@ pub(super) async fn create(
             None => MarketDomain::CnA,
         };
         let checked = qsuite_factor::compile_expr(market, &body.toml)
+            .and_then(|c| {
+                c.spec.reject_builtin_shadowing(market)?;
+                Ok(c)
+            })
             .map_err(qsuite_factor_service::FactorServiceError::Factor)?;
         let mut parent_ids = Vec::with_capacity(body.parents.len());
         for parent in &body.parents {

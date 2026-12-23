@@ -799,6 +799,32 @@ class CompareTest(unittest.TestCase):
             self.assertEqual(alpha['top_5_alpha_discrepancies'][0],
                              dict(security='600003.SH', qsuite=3, joinquant=5, joinquant_minus_qsuite=2))
 
+    def test_sequential_lexical_scoping_matches_renamed_steps_and_params(self):
+        close = np.array([[10., 20.], [11., 21.], [12., 22.], [13., 23.]])
+        vwap = np.array([[10.1, 20.1], [11.1, 21.1], [12.1, 22.1], [13.1, 23.1]])
+        ps = np.array([[1.5, 2.5], [1.6, 2.6], [1.7, 2.7], [1.8, 2.8]])
+        fields = {'close': close, 'vwap': vwap, 'ps': ps}
+        mask = np.ones_like(close, dtype=bool)
+
+        f_step = Factor("[steps]\nps = 'ts_decay_linear(vwap, 2)'\noutput = 'ps'")
+        f_step_renamed = Factor("[steps]\n__tmp__ = 'ts_decay_linear(vwap, 2)'\noutput = '__tmp__'")
+        self.assertNotIn('ps', f_step.fields)
+        self.assertEqual(f_step.fields, f_step_renamed.fields)
+        np.testing.assert_array_equal(f_step.evaluate(fields, mask), f_step_renamed.evaluate(fields, mask))
+
+        f_param = Factor("[params]\nps = 2\n[steps]\noutput = 'ts_mean(close, ps)'")
+        f_param_renamed = Factor("[params]\n__tmp__ = 2\n[steps]\noutput = 'ts_mean(close, __tmp__)'")
+        self.assertNotIn('ps', f_param.fields)
+        self.assertEqual(f_param.warmup_days, 2)
+        np.testing.assert_array_equal(f_param.evaluate(fields, mask), f_param_renamed.evaluate(fields, mask))
+
+        f_pre = Factor("[steps]\nbase = 'ps'\nps = 'base * 2.0'\noutput = 'ps'")
+        self.assertIn('ps', f_pre.fields)
+        np.testing.assert_allclose(f_pre.evaluate(fields, mask), ps * 2.0)
+
+        with self.assertRaises(ValueError):
+            Factor("[params]\na = 1\n[steps]\na = 'close'\noutput = 'a'")
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -1797,7 +1797,7 @@ mod rolling_tests {
     }
 
     #[test]
-    fn compile_candidates_skips_legacy_reserved_step_names_unless_explicitly_included() {
+    fn compile_candidates_compiles_shadowed_legacy_steps_and_skips_corrupt_exprs() {
         let candidates = vec![
             FactorSetBuildCandidate {
                 factor_id: 1,
@@ -1815,26 +1815,40 @@ mod rolling_tests {
                 factor_id: 4,
                 expr_toml: "[steps]\noutput = 'close'".into(),
             },
+            FactorSetBuildCandidate {
+                factor_id: 5,
+                expr_toml: "[steps]\noutput = 'nonexistent_legacy_field'".into(),
+            },
+            FactorSetBuildCandidate {
+                factor_id: 6,
+                expr_toml: "invalid toml = =".into(),
+            },
+            FactorSetBuildCandidate {
+                factor_id: 7,
+                expr_toml: "[steps]\noutput = 'close + volume'".into(),
+            },
         ];
 
         let compiled =
             compile_candidates_skipping_legacy(&candidates, &HashSet::new(), None).unwrap();
-        assert_eq!(compiled.iter().map(|c| c.id).collect::<Vec<_>>(), vec![4]);
+        assert_eq!(
+            compiled.iter().map(|c| c.id).collect::<Vec<_>>(),
+            vec![1, 2, 3, 4]
+        );
 
-        let err = compile_candidates_skipping_legacy(&candidates, &HashSet::from([1]), None)
+        let err = compile_candidates_skipping_legacy(&candidates, &HashSet::from([5]), None)
             .err()
-            .expect("explicitly included legacy factor must fail fast");
+            .expect("explicitly included corrupt factor must fail fast");
         assert!(matches!(err, FactorServiceError::Factor(_)));
 
-        let only_legacy = &candidates[..3];
-        let empty_err = compile_non_empty_candidates(only_legacy, &HashSet::new(), None)
+        let only_corrupt = &candidates[4..];
+        let empty_err = compile_non_empty_candidates(only_corrupt, &HashSet::new(), None)
             .err()
-            .expect("all-legacy candidate pool must return InvalidInput");
+            .expect("all-corrupt candidate pool must return InvalidInput");
         assert!(matches!(empty_err, FactorServiceError::InvalidInput(_)));
 
         let non_empty = compile_non_empty_candidates(&candidates, &HashSet::new(), None).unwrap();
-        assert_eq!(non_empty.len(), 1);
-        assert_eq!(non_empty[0].id, 4);
+        assert_eq!(non_empty.len(), 4);
     }
 
     struct RollingMockBackend {
@@ -2010,18 +2024,18 @@ mod rolling_tests {
             ..Default::default()
         };
 
-        // Insert only legacy colliding factors first to exercise `compiled.is_empty()`.
+        // Insert only genuinely uncompilable factors first to exercise `compiled.is_empty()`.
         store
             .write_tx(|tx| {
                 tx.execute(
                     "INSERT INTO factors(market,kind,expr_toml,expr_hash,canonical_hash,oriented_canonical_hash,source,created_at,updated_at)
-                     VALUES('cn_a','expr',\"[steps]\\nid_vol = 'close'\\noutput = 'id_vol'\",'h-idvol','c-idvol','o-idvol','manual','2024-01-01','2024-01-01')",
-                    [],
+                     VALUES('cn_a','expr',?1,'h-bad-ident','c-bad-ident','o-bad-ident','manual','2024-01-01','2024-01-01')",
+                    ["[steps]\noutput = 'nonexistent_legacy_field'"],
                 )?;
                 tx.execute(
                     "INSERT INTO factors(market,kind,expr_toml,expr_hash,canonical_hash,oriented_canonical_hash,source,created_at,updated_at)
-                     VALUES('cn_a','expr',\"[steps]\\nfunding_rate = 'close'\\noutput = 'funding_rate'\",'h-fr','c-fr','o-fr','manual','2024-01-01','2024-01-01')",
-                    [],
+                     VALUES('cn_a','expr',?1,'h-bad-toml','c-bad-toml','o-bad-toml','manual','2024-01-01','2024-01-01')",
+                    ["invalid toml = ="],
                 )?;
                 Ok(())
             })
@@ -2055,7 +2069,42 @@ mod rolling_tests {
         assert!(backend.supply_calls.is_empty());
         assert_eq!(progress_steps.last().copied(), Some((2, 2)));
 
-        // Add one valid factor alongside the legacy colliding rows and re-run.
+        // Add legacy shadowed rows alongside a regular valid factor and re-run:
+        // shadowed legacy formulas MUST now compile and evaluate cleanly.
+        let id_vol_toml = "[steps]\nid_vol = 'close - open'\noutput = 'id_vol'";
+        let fr_toml = "[steps]\nfunding_rate = 'high - low'\noutput = 'funding_rate'";
+        let id_vol_checked =
+            qsuite_factor::compile_expr(qsuite_core::MarketDomain::CnA, id_vol_toml).unwrap();
+        let fr_checked =
+            qsuite_factor::compile_expr(qsuite_core::MarketDomain::CnA, fr_toml).unwrap();
+        let mut shadowed_ids = Vec::new();
+        store
+            .write_tx(|tx| {
+                tx.execute(
+                    "INSERT INTO factors(market,kind,expr_toml,expr_hash,canonical_hash,oriented_canonical_hash,source,created_at,updated_at)
+                     VALUES('cn_a','expr',?1,?2,?3,?4,'manual','2024-01-01','2024-01-01')",
+                    rusqlite::params![
+                        id_vol_toml,
+                        id_vol_checked.expr_hash,
+                        id_vol_checked.canonical_hash,
+                        id_vol_checked.oriented_canonical_hash,
+                    ],
+                )?;
+                shadowed_ids.push(tx.last_insert_rowid());
+                tx.execute(
+                    "INSERT INTO factors(market,kind,expr_toml,expr_hash,canonical_hash,oriented_canonical_hash,source,created_at,updated_at)
+                     VALUES('cn_a','expr',?1,?2,?3,?4,'manual','2024-01-01','2024-01-01')",
+                    rusqlite::params![
+                        fr_toml,
+                        fr_checked.expr_hash,
+                        fr_checked.canonical_hash,
+                        fr_checked.oriented_canonical_hash,
+                    ],
+                )?;
+                shadowed_ids.push(tx.last_insert_rowid());
+                Ok(())
+            })
+            .unwrap();
         let valid_expr = "[steps]\noutput = 'close'";
         let checked =
             qsuite_factor::compile_expr(qsuite_core::MarketDomain::CnA, valid_expr).unwrap();
@@ -2092,10 +2141,15 @@ mod rolling_tests {
         .unwrap();
         assert_eq!(last_hash.as_deref(), Some("eval-mock"));
         assert_eq!(slices.len(), 2);
-        assert_eq!(slices[0].factor_ids, vec![valid_id]);
-        assert_eq!(backend.evaluated_ids, vec![valid_id]);
-        // First slice evaluates the valid factor (1->0, cleared to 0 by SupplyClear);
+        let mut expected_ids = shadowed_ids;
+        expected_ids.push(valid_id);
+        expected_ids.sort_unstable();
+        let mut actual_eval_ids = backend.evaluated_ids.clone();
+        actual_eval_ids.sort_unstable();
+        assert_eq!(actual_eval_ids, expected_ids);
+        assert_eq!(slices[0].factor_ids.len(), 3);
+        // First slice evaluates the 3 compilable factors (3->0, cleared to 0 by SupplyClear);
         // second slice reuses cached eval for the same mock eval_config_hash.
-        assert_eq!(backend.supply_calls, vec![(1, 1), (0, 0), (0, 0)]);
+        assert_eq!(backend.supply_calls, vec![(3, 3), (0, 0), (0, 0)]);
     }
 }

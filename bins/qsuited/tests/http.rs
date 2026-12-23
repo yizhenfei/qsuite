@@ -6630,6 +6630,106 @@ async fn factor_create_validation_check_with_arena_and_arena_factor_filters_http
     .await;
     assert_eq!(rejections["total"], 0);
     assert_eq!(rejections["items"].as_array().unwrap().len(), 0);
+
+    // Authoring endpoints enforce market-scoped builtin shadowing guard.
+    let err_check_cna = api(
+        &r,
+        Method::POST,
+        "/api/factors/check",
+        Some(json!({
+            "toml": "[steps]\nid_vol = 'close'\noutput = 'id_vol'",
+            "mining_arena": arena_id.to_string()
+        })),
+        StatusCode::UNPROCESSABLE_ENTITY,
+    )
+    .await;
+    assert_eq!(err_check_cna["error"]["code"], "invalid_factor");
+    assert!(
+        err_check_cna["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("shadows built-in field 'id_vol'"),
+        "{err_check_cna}"
+    );
+    let ok_check_cna_fr = api(
+        &r,
+        Method::POST,
+        "/api/factors/check",
+        Some(json!({
+            "toml": "[steps]\nfunding_rate = 'close - open'\noutput = 'funding_rate'",
+            "mining_arena": arena_id.to_string()
+        })),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(ok_check_cna_fr["ok"], true);
+    assert_eq!(ok_check_cna_fr["market"], "cn_a");
+
+    let err_create_cna = api(
+        &r,
+        Method::POST,
+        "/api/factors",
+        Some(json!({
+            "market": "cn_a",
+            "name": "shadow_id_vol",
+            "toml": "[steps]\nid_vol = 'close'\noutput = 'id_vol'"
+        })),
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+    assert!(
+        err_create_cna["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("shadows built-in field 'id_vol'"),
+        "{err_create_cna}"
+    );
+    let ok_create_cna_fr = api(
+        &r,
+        Method::POST,
+        "/api/factors",
+        Some(json!({
+            "market": "cn_a",
+            "name": "cross_mkt_funding_rate",
+            "toml": "[steps]\nfunding_rate = 'close - open'\noutput = 'funding_rate'"
+        })),
+        StatusCode::CREATED,
+    )
+    .await;
+    assert!(ok_create_cna_fr["id"].is_i64());
+
+    let err_create_crypto = api(
+        &r,
+        Method::POST,
+        "/api/factors",
+        Some(json!({
+            "market": "crypto",
+            "name": "shadow_crypto_fr",
+            "toml": "[steps]\nfunding_rate = 'close'\noutput = 'funding_rate'"
+        })),
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+    assert!(
+        err_create_crypto["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("shadows built-in field 'funding_rate'"),
+        "{err_create_crypto}"
+    );
+    let ok_create_crypto_id_vol = api(
+        &r,
+        Method::POST,
+        "/api/factors",
+        Some(json!({
+            "market": "crypto",
+            "name": "cross_mkt_id_vol",
+            "toml": "[steps]\nid_vol = 'close - open'\noutput = 'id_vol'"
+        })),
+        StatusCode::CREATED,
+    )
+    .await;
+    assert!(ok_create_crypto_id_vol["id"].is_i64());
 }
 
 #[tokio::test]

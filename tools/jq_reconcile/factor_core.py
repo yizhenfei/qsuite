@@ -108,7 +108,7 @@ def parse_toml(source):
         raise ValueError('Expected [params] and [steps] tables')
     if not steps or next(reversed(OrderedDict(steps))) != 'output':
         raise ValueError('Expected final output step')
-    seen = set(FIELDS)
+    seen = set()
     for table, types in ((params, (int, float)), (steps, (str,))):
         for name, value in table.items():
             if not re.fullmatch(IDENT, name) or name in seen or type(value) not in types:
@@ -201,11 +201,11 @@ def compile_nodes(steps, params):
         if op == 'constant':
             return add(op, arg, 0, 'number')
         if op == 'name':
+            if arg in names:
+                return names[arg]
             if arg in FIELDS:
                 return add('field', arg, 1 if arg.startswith('bench_') else 2, FIELDS[arg])
-            if arg not in names:
-                raise ValueError('Unknown or forward identifier ' + arg)
-            return names[arg]
+            raise ValueError('Unknown or forward identifier ' + arg)
         ids = tuple(compile_expr(child) for child in expr[1:])
         inputs = [nodes[i] for i in ids]
         shape = max(n[2] for n in inputs)

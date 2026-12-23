@@ -454,4 +454,29 @@ output = "-cs_rank(ts_decay_linear(spread, 10))"
         }
         assert!(counts.values().all(|&c| c <= 2));
     }
+
+    #[test]
+    fn from_factor_spec_handles_shadowed_legacy_step_names() {
+        let cases = [
+            (
+                "[steps]\nid_vol = 'abs(ts_ret(close, 1))'\noutput = 'cs_rank(id_vol)'",
+                "[steps]\n__tmp__ = 'abs(ts_ret(close, 1))'\noutput = 'cs_rank(__tmp__)'",
+            ),
+            (
+                "[steps]\nfunding_rate = 'close - open'\noutput = 'cs_rank(funding_rate)'",
+                "[steps]\n__tmp__ = 'close - open'\noutput = 'cs_rank(__tmp__)'",
+            ),
+            (
+                "[steps]\nps = 'ts_decay_linear(vwap, 5)'\noutput = 'cs_rank(ps)'",
+                "[steps]\n__tmp__ = 'ts_decay_linear(vwap, 5)'\noutput = 'cs_rank(__tmp__)'",
+            ),
+        ];
+        for (shadowed, renamed) in cases {
+            let s1 = FactorSpec::parse_toml(shadowed).unwrap();
+            let s2 = FactorSpec::parse_toml(renamed).unwrap();
+            let g1 = GpExpr::from_factor_spec(&s1, MarketDomain::CnA).unwrap();
+            let g2 = GpExpr::from_factor_spec(&s2, MarketDomain::CnA).unwrap();
+            assert_eq!(g1, g2, "{shadowed}");
+        }
+    }
 }
