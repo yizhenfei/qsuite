@@ -314,6 +314,7 @@ pub(super) fn build_rolling_slices_with_backend(
         .iter()
         .find(|s| s.seq > 1 && s.unlocked_at.is_some())
         .and_then(|s| s.unlocked_at.as_deref());
+    let build_segment_seq = prev_slices.first().map_or(segment_seq, |s| s.segment_seq);
     let mut built: Vec<FactorSetSliceRecord> = Vec::with_capacity(total);
     let mut previous = prev_slices
         .last()
@@ -322,7 +323,17 @@ pub(super) fn build_rolling_slices_with_backend(
     for (idx, window) in schedule.into_iter().enumerate() {
         check_stop(stop)?;
         let (_, start, end, _) = window;
-        let mut candidates = store.rolling_slice_candidates(study.id, spec, end, holdout)?;
+        let mut candidates = store.rolling_slice_candidates(
+            &RollingSliceScope {
+                study_id: study.id,
+                segment_seq,
+                build_segment_seq,
+                window_end: end,
+                resolved_segment_end: calendar.resolved_end,
+                holdout_unlocked_at: holdout,
+            },
+            spec,
+        )?;
         // A restart must not add newly imported factors to a window already
         // started. Still honor edits to existing expressions and governance.
         let saved = tracker

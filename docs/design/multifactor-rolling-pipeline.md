@@ -134,7 +134,12 @@ CREATE INDEX idx_factor_combine_seg_models_blob
 ### 3.1 模块一：课题水印开关、中性化域覆盖与滚动时间片 `FactorSet`
 - `StudyRecord` 新增 `ignore_discovery_watermark: bool`（默认 `false`）与 `holdout_policy: HoldoutCombinePolicy`（默认 `frozen_last_fold`）。进入 `holdout_audit` 或关闭后只读锁定；存在 `factor_combine_segment_models` 记录后 `holdout_policy` 不可修改。
 - `ignore_discovery_watermark == true` 时，`Study Factor Sync` 与 `Rolling FactorSet` 均跳过 `f.discovery_end_date` 过滤且 `firewall_blocked_count == 0`，但数值评测与相关性去重仍严守 `<= t_win_end(s)`。
-- `FactorSetFilterSpec` 新增 `neutralize: Option<NeutralizeMode>` 与 `rolling: Option<FactorSetRollingSpec>`（`step_bars`, `window_bars`, `eval_horizon`, `head_quantile`, `max_replacements`, `auto_import_global`）。
+- `FactorSetFilterSpec` 新增 `neutralize: Option<NeutralizeMode>`、`max_discovery_end_date: Option<TradeDate>`、`sources: Vec<FactorSource>`、`exclude_sources: Vec<FactorSource>` 与 `rolling: Option<FactorSetRollingSpec>`（`step_bars`, `window_bars`, `eval_horizon`, `head_quantile`, `max_replacements`, `auto_import_global`, `watermark_mode: Option<RollingWatermarkMode>`）。
+- **水印截断模式与上限（`watermark_mode` + `max_discovery_end_date`）**：
+  - `RollingWatermarkMode` 仅提供 `slice_end` 与 `segment_end` 两个枚举值，刻意不暴露 `"ignore"`，确保严格课题（`ignore_discovery_watermark = false`）无法在因子集层绕过课题级防穿越契约；
+  - `watermark_mode = segment_end` 在初建段取建集段 `end_date`（开放末段取 `resolved_segment_end`），在 Holdout 续滚段（`segment_seq > build_segment_seq`）自动取 `max(build_segment.end_date, window_end)`，既解除历史切片“归零”问题又阻断后置段内未来水印泄露；
+  - `max_discovery_end_date` 与 `watermark_mode` 正交取 `min(auto_cutoff, max_discovery_end_date)`，且全路径（静态 / 预览 / PIT / 滚动）生效；严格课题下禁止 `max_discovery_end_date > current_segment.end_date`；任何启用水印截断的路径对 `discovery_end_date IS NULL` 一律 fail-closed 拦截。
+- **表达式来源过滤（`sources` / `exclude_sources`）**：仅接受 `expr` 合法来源（`manual | llm | gp`），禁止白名单与黑名单重叠、禁止黑名单清空全部来源，且 `include_ids` 不得与来源或水印截断冲突；全路径（静态 / 预览 / PIT / 滚动）生效。
 - 滚动切片因果边界：`i_win_end = i_eff - (eval_horizon + 1)`，`i_win_start = i_win_end - window_bars + 1`。跨样本段续算沿同一相位步进。
 - 滚动建集复用窗口评测结果，按批保存正交筛选进度。初筛条件、相关性分块与输入变化后的恢复规则见[滚动因子集的评测、正交筛选与恢复](rolling-factor-set-performance.md)。
 - 在位留存迟滞（`max_replacements = Some(R)`）：先锁定非排除的 `include_ids`；阶段 A（`Retain`）中上一期在位因子不受收益/IR 类挑战者高准入门槛限制，仅需满足数据卫生与可交易硬约束（`min_coverage`、`max_tie_ratio`、`min/max_two_sided_turnover`、`min/max_autocorr`）、扣费头部净超额 `net_head_excess > 0` 与正交约束，最多优先保护 `goal = cap.saturating_sub(R)`（未设 `max_factors` 时退化为 `|I_prev|.saturating_sub(R)`）个席位；阶段 B（`Fill`）中所有剩余候选（含未获保护名额的在位因子与新挑战者）均须完整通过 `passes_factor_set_scalar_with_ann`（及 `min_positive_year_ratio`）与正交约束，继续回填至 `max_factors`（含自然淘汰腾出的空缺席位，不再以 `added < R` 拦截回填）。
@@ -162,7 +167,7 @@ CREATE INDEX idx_factor_combine_seg_models_blob
 
 | 编号 | 覆盖模块 | 验收标准 |
 | :---: | :--- | :--- |
-| **V1** | 滚动 `FactorSet` 因果性与水印开关 | 篡改 `> t_win_end(s)` 行情重建切片 `s` 逐位一致；水印开/关精确拦截/放行且 `firewall_blocked_count == 0`；`neutralize` 覆写、`max_replacements` 与 `jaccard_prev` 精确。 |
+| **V1** | 滚动 `FactorSet` 因果性与水印开关 | 篡改 `> t_win_end(s)` 行情重建切片 `s` 逐位一致；水印开/关及 `watermark_mode`（`slice_end` / `segment_end`）/`max_discovery_end_date`/`sources`/`exclude_sources` 精确拦截与放行（含 `discovery_end_date IS NULL` fail-closed 与 Holdout 续滚 `max(build_segment.end_date, window_end)`）且 `firewall_blocked_count == 0`；`neutralize` 覆写、`max_replacements` 与 `jaccard_prev` 精确。 |
 | **V2** | `Combine` 按片查表与验证集零重叠 | 绑定滚动 `FactorSet` 的 `Lgbm` / `Linear`（`valid_window > 0`）每折 `effective_date <= valid_start`，训练 OOS 与推理逐位一致。 |
 | **V3** | 样本外两步续滚与推理等价性 | Segment 1 不可变；全局因子按水印增量导入且拦截超期及解锁后无水印公式；`factor_combine_segment_models` 受 GC 保护；后置段 `EvalCombine` 与 `RunBacktest` 信号 `bit-exact`。 |
 | **V4** | `monotone_by_factor` 与逐列 `TsZscore` | 轮换切片单调约束对齐；恒同折叠与逐列路径逐位一致；行业/个股分化因果无泄漏；在线/离线 `bit-exact`。 |

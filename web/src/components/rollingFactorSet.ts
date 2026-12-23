@@ -1,9 +1,44 @@
 import type {
+  FactorSetFilterSpec,
   FactorSetItemSummary,
   FactorSetSliceRecord,
+  FactorSource,
+  RollingWatermarkMode,
   StudyFactorSetRecord,
   StudySegment,
 } from '../api/types.ts';
+
+export const factorSources: Record<FactorSource, string> = {
+  manual: '人工',
+  llm: 'LLM 挖掘',
+  gru: 'GRU 挖掘',
+  gp: 'GP 演化',
+  combine: '课题合成',
+};
+
+export const rollingWatermarkModes: Record<RollingWatermarkMode, string> = {
+  slice_end: '按切片截止日',
+  segment_end: '按样本段截止日',
+};
+
+export function formatWatermarkAndSourceTags(
+  s: Pick<FactorSetFilterSpec, 'rolling' | 'max_discovery_end_date' | 'sources' | 'exclude_sources'>,
+): string[] {
+  const tags: string[] = [];
+  if (s.rolling?.watermark_mode) {
+    tags.push(`水印：${rollingWatermarkModes[s.rolling.watermark_mode]}`);
+  }
+  if (s.max_discovery_end_date) {
+    tags.push(`水印 ≤ ${s.max_discovery_end_date}`);
+  }
+  if (s.sources?.length) {
+    tags.push(`仅来源：${s.sources.map(src => factorSources[src]).join(' / ')}`);
+  }
+  if (s.exclude_sources?.length) {
+    tags.push(`排除来源：${s.exclude_sources.map(src => factorSources[src]).join(' / ')}`);
+  }
+  return tags;
+}
 
 export type EnrichedFactorSetSlice = FactorSetSliceRecord & {
   prevSliceSeq: number | null;

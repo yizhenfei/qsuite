@@ -176,6 +176,7 @@ impl Build {
                             head_quantile: 0.1,
                             max_replacements: Some(1),
                             auto_import_global: true,
+                            watermark_mode: None,
                         }),
                         ..Default::default()
                     },
@@ -886,6 +887,7 @@ fn setup_scenario_build() -> (tempfile::TempDir, FactorService, i64, ScenarioBac
                         head_quantile: 0.05,
                         max_replacements: Some(8),
                         auto_import_global: true,
+                        watermark_mode: None,
                     }),
                     ..Default::default()
                 },

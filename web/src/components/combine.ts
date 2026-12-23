@@ -1,6 +1,7 @@
 import { api } from '../api/client';
 import type { FactorSetFilterSpec, FactorSetItemSummary, StudyFactorSetRecord, CombineConfig, FactorListItem, StudyRecord } from '../api/types';
 import { neutralizeLabel } from '../neutralize';
+import { formatWatermarkAndSourceTags } from './rollingFactorSet';
 import type { Notify } from './ui';
 
 export const targets = { cs_rank: '截面收益排名', excess_return: '截面超额收益' };
@@ -114,6 +115,7 @@ export function formatFactorSetRules(s: FactorSetFilterSpec): string[] {
       tags.push(`单次最多替换 ${r.max_replacements} 项`);
     }
   }
+  tags.push(...formatWatermarkAndSourceTags(s));
   if (s.neutralize) tags.push(`中性化：${neutralizeLabel(s.neutralize)}`);
   add('上限', s.max_factors);
   add('IR ≥', s.min_ir);
