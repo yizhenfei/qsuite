@@ -428,12 +428,26 @@ fn dual_subportfolio_mtm_close_priority_transfer_mismatch_and_dominant_mask() {
             Ok(())
         }
         fn on_bar_open(&mut self, ctx: &mut BarOpenContext<'_>) -> StrategyResult<()> {
+            let acc = ctx.account();
+            let sub_sum: i64 = ctx
+                .subportfolios()
+                .iter()
+                .map(|s| s.total_equity.raw())
+                .sum();
+            assert_eq!(acc.total_equity.raw(), sub_sum);
             if ctx.trade_day_index() == 1 {
                 self.dom_d1_open = ctx.dominant_future(SdkFutureProduct::If);
             }
             Ok(())
         }
         fn on_bar_close(&mut self, ctx: &mut BarCloseContext<'_>) -> StrategyResult<()> {
+            let acc = ctx.account();
+            let sub_sum: i64 = ctx
+                .subportfolios()
+                .iter()
+                .map(|s| s.total_equity.raw())
+                .sum();
+            assert_eq!(acc.total_equity.raw(), sub_sum);
             if ctx.trade_day_index() == 1 {
                 self.dom_d1_close = ctx.dominant_future(SdkFutureProduct::If);
                 assert_eq!(ctx.future_positions(1).len(), 1);

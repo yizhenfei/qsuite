@@ -658,6 +658,7 @@ impl StrategyContext for EngineContext<'_> {
         let mut market_value = Decimal::ZERO;
         let mut realized_pnl = Decimal::ZERO;
         let mut unrealized_pnl = Decimal::ZERO;
+        let mut total_equity = Decimal::ZERO;
         for sub in &self.subportfolios {
             match sub {
                 SubPortfolio::Stock(a) => {
@@ -672,9 +673,8 @@ impl StrategyContext for EngineContext<'_> {
             market_value += sub.market_value();
             realized_pnl += sub.realized_pnl();
             unrealized_pnl += sub.unrealized_pnl();
+            total_equity += sub.total_equity();
         }
-        let total_equity =
-            available_cash + frozen_cash + margin_used + market_value + unrealized_pnl;
         let money = |v: Decimal| sdk_raw(v).map_or(Money::NONE, Money::cny_raw);
         AccountView {
             initial_cash: money(self.initial_cash),
