@@ -1,14 +1,17 @@
 #![allow(clippy::float_arithmetic, clippy::float_cmp, clippy::float_cmp_const)]
 
+mod parallel;
 mod window;
-use std::collections::VecDeque;
+pub use parallel::CombineThreadLease;
+use parallel::FoldBudget;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::{
     collections::{BTreeMap, HashMap},
     ops::Range,
     path::Path,
 };
+pub use window::MAX_FEATURE_THREADS;
 use window::{Features, Samples, TrainingWindow};
 
 use qsuite_core::{SecurityId, TradeDate};
@@ -1390,7 +1393,7 @@ pub use window::{
 };
 
 #[allow(clippy::too_many_arguments)]
-pub fn run_combine_with_lease<L>(
+pub fn run_combine_with_lease<L: CombineThreadLease>(
     store: &mut DataEngine,
     inputs: &[CombineInputFactor],
     eval_config: &EvalConfig,
@@ -1414,7 +1417,7 @@ pub fn run_combine_with_lease<L>(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn run_combine_with_lease_and_scratch<L>(
+pub fn run_combine_with_lease_and_scratch<L: CombineThreadLease>(
     store: &mut DataEngine,
     inputs: &[CombineInputFactor],
     eval_config: &EvalConfig,
@@ -1440,7 +1443,7 @@ pub fn run_combine_with_lease_and_scratch<L>(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn run_combine_with_options<L>(
+pub fn run_combine_with_options<L: CombineThreadLease>(
     store: &mut DataEngine,
     inputs: &[CombineInputFactor],
     eval_config: &EvalConfig,
@@ -1473,7 +1476,7 @@ pub fn run_combine_with_options<L>(
     clippy::too_many_arguments,
     reason = "public entry point forwarding runtime options, extra inputs, and rolling slices"
 )]
-pub fn run_combine_with_extra_options<L>(
+pub fn run_combine_with_extra_options<L: CombineThreadLease>(
     store: &mut DataEngine,
     inputs: &[CombineInputFactor],
     extra_inputs: &[CombineInputFactor],
@@ -1587,7 +1590,7 @@ pub fn prepare_combine_schedule_with_extra(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn run_combine_shard_with_options<L>(
+pub fn run_combine_shard_with_options<L: CombineThreadLease>(
     store: &mut DataEngine,
     inputs: &[CombineInputFactor],
     eval_config: &EvalConfig,
@@ -1622,7 +1625,7 @@ pub fn run_combine_shard_with_options<L>(
     clippy::too_many_arguments,
     reason = "public shard entry point forwarding fold range, runtime options, extra inputs, and rolling slices"
 )]
-pub fn run_combine_shard_with_extra_options<L>(
+pub fn run_combine_shard_with_extra_options<L: CombineThreadLease>(
     store: &mut DataEngine,
     inputs: &[CombineInputFactor],
     extra_inputs: &[CombineInputFactor],
@@ -1680,7 +1683,7 @@ pub fn run_combine_shard_with_extra_options<L>(
         .history_days = Some(history_days);
     let ctx = EvalContext(store.prepare(&request)?);
     check_stop()?;
-    let (compute_threads, _lease) = acquire()?;
+    let (compute_threads, mut lease) = acquire()?;
     let out = run_folds_inner(
         &ctx,
         inputs,
@@ -1697,6 +1700,7 @@ pub fn run_combine_shard_with_extra_options<L>(
         combine_config,
         library_path,
         compute_threads,
+        &mut lease,
         fold_range,
         false,
         stopped,
@@ -1963,7 +1967,6 @@ struct FoldJob {
 }
 
 struct FoldOutput {
-    fold_index: usize,
     fold_summary: FoldSummary,
     snapshot: FoldModelSnapshot,
     fold_gain: Vec<f64>,
@@ -2098,7 +2101,6 @@ fn execute_fold_job(
             slice_seq: job.slice_seq,
         };
         return Ok(FoldOutput {
-            fold_index: job.fold_index,
             fold_summary,
             snapshot,
             fold_gain,
@@ -2147,48 +2149,42 @@ fn execute_fold_job(
     } else {
         None
     };
-    let seed_results = if shared.seed_concurrency <= 1 || shared.seeds.len() <= 1 {
-        let mut out = Vec::with_capacity(shared.seeds.len());
-        for &seed in shared.seeds {
-            check_stop(stopped)?;
-            out.push(train_one_seed(
-                Arc::clone(&train_ds),
-                valid_ds.clone(),
-                params_ref,
-                seed,
-                shared.booster_threads,
-                stopped,
-            )?);
+    let seed_abort = AtomicBool::new(false);
+    let seed_stopped = || seed_abort.load(Ordering::Acquire) || stopped();
+    let train = |seed| {
+        check_stop(&seed_stopped)?;
+        let result = train_one_seed(
+            Arc::clone(&train_ds),
+            valid_ds.clone(),
+            params_ref,
+            seed,
+            shared.booster_threads,
+            &seed_stopped,
+        );
+        if result.is_err() {
+            seed_abort.store(true, Ordering::Release);
         }
-        out
+        result
+    };
+    let seed_results = if shared.seed_concurrency == 1 {
+        shared
+            .seeds
+            .iter()
+            .copied()
+            .map(train)
+            .collect::<Result<Vec<_>, _>>()?
     } else {
-        let seed_abort = AtomicBool::new(false);
-        let seed_stopped = || seed_abort.load(Ordering::Acquire) || stopped();
-        std::thread::scope(|scope| {
-            let handles: Vec<_> = shared
-                .seeds
-                .iter()
-                .map(|&seed| {
-                    let tr = Arc::clone(&train_ds);
-                    let va = valid_ds.clone();
-                    let params = params_ref;
-                    let booster_threads = shared.booster_threads;
-                    let abort = &seed_abort;
-                    let check = &seed_stopped;
-                    scope.spawn(move || {
-                        let res = train_one_seed(tr, va, params, seed, booster_threads, check);
-                        if res.is_err() {
-                            abort.store(true, Ordering::Release);
-                        }
-                        res
-                    })
-                })
-                .collect();
-            handles
-                .into_iter()
-                .map(|h| h.join().expect("combine seed worker"))
-                .collect::<Result<Vec<_>, _>>()
-        })?
+        let mut results =
+            qsuite_eval::evaluate_batch(shared.seeds.to_vec(), shared.seed_concurrency, train);
+        // A later seed can fail while an earlier seed is still running. Preserve
+        // the original failure over the resulting sibling cancellation.
+        if let Some(idx) = results
+            .iter()
+            .position(|r| matches!(r, Err(e) if !matches!(e, CombineError::Cancelled)))
+        {
+            results.swap_remove(idx)?;
+        }
+        results.into_iter().collect::<Result<Vec<_>, _>>()?
     };
     drop(train_ds);
     drop(valid_ds);
@@ -2327,7 +2323,6 @@ fn execute_fold_job(
         slice_seq: job.slice_seq,
     };
     Ok(FoldOutput {
-        fold_index: job.fold_index,
         fold_summary,
         snapshot,
         fold_gain,
@@ -2413,6 +2408,7 @@ fn run_folds_inner(
     combine_config: &CombineConfig,
     library_path: Option<&Path>,
     compute_threads: Option<usize>,
+    lease: &mut dyn CombineThreadLease,
     requested_fold_range: Range<usize>,
     apply_ema: bool,
     stopped: impl Fn() -> bool + Sync,
@@ -2623,6 +2619,9 @@ fn run_folds_inner(
         check_stop()?;
     }
     while features.next < first_pred_start {
+        if let Some(grant) = lease.resize(total_feature_count.min(MAX_FEATURE_THREADS)) {
+            features.set_threads(grant);
+        }
         features.advance_window_only(first_pred_start, Some(&mut window), &stopped)?;
     }
     check_stop()?;
@@ -2633,15 +2632,28 @@ fn run_folds_inner(
     let is_ensemble = !is_linear && seeds.len() > 1;
     let use_unit_rank = is_ensemble || combine_config.signal_ema_halflife.is_some();
     let per_fold_resident_bytes = window.bytes().max(1);
+    let max_by_mem = (options.train_memory_budget_bytes / per_fold_resident_bytes).max(1);
+    let max_folds = shard_folds.min(max_by_mem).min(if is_linear {
+        physical_cores
+    } else {
+        usize::MAX
+    });
+    let max_seeds = if is_linear { 1 } else { seeds.len() };
+    let max_booster = if is_linear {
+        1
+    } else if explicit_lgbm_threads > 0 {
+        explicit_lgbm_threads as usize
+    } else {
+        physical_cores
+    };
+    // Re-plan once the initial feature window is ready. The pool may have
+    // completed unrelated screening work since the feature lease was granted.
+    let target = max_folds
+        .saturating_mul(max_seeds)
+        .saturating_mul(max_booster);
+    let threads = lease.resize(target).unwrap_or(threads);
     let (fold_concurrency, seed_concurrency, booster_threads) = if is_linear {
-        let max_by_mem =
-            (options.train_memory_budget_bytes.max(1) / per_fold_resident_bytes).max(1);
-        let par = shard_folds
-            .max(1)
-            .min(threads.max(1))
-            .min(physical_cores.max(1))
-            .min(max_by_mem);
-        (par.max(1), 1usize, 1usize)
+        (max_folds.min(threads), 1, 1)
     } else {
         plan_fold_parallelism(
             shard_folds,
@@ -2678,7 +2690,7 @@ fn run_folds_inner(
             done_folds: 0,
             total_folds: shard_folds,
             line: format!(
-                "首折特征与远期标签就绪，开始 {label} 滚动训练（共 {shard_folds} 折，{storage}窗口上限 {} MiB，{} 项特征需要独立的样本外计算，并发 {fold_concurrency} 折 × {seed_concurrency} 种子 × {booster_threads} 线程）...\n",
+                "首折特征与远期标签就绪，开始 {label} 滚动训练（共 {shard_folds} 折，{storage}窗口上限 {} MiB，{} 项特征需要独立的样本外计算，初始并发 {fold_concurrency} 折 × {seed_concurrency} 种子 × {booster_threads} 线程）...\n",
                 window.bytes().div_ceil(1024 * 1024),
                 features.extra_columns()
             ),
@@ -2720,7 +2732,7 @@ fn run_folds_inner(
         booster_threads,
     };
 
-    let mut commit_fold = |mut out: FoldOutput| -> Result<(), CombineError> {
+    let commit_fold = |mut out: FoldOutput| -> Result<(), CombineError> {
         let mut pred_samples_len = 0usize;
         for (r, mut fused_row) in out.daily_fused {
             if let Some(ema_state) = ema.as_mut() {
@@ -2979,219 +2991,37 @@ fn run_folds_inner(
         })
     };
 
-    if fold_concurrency <= 1 {
-        for (local_idx, (fold, slice_info)) in scheduled_pairs.iter().enumerate() {
-            check_stop()?;
-            let fold_index = fold_index_offset + requested_fold_range.start + local_idx;
-            let job = build_fold_job(
-                fold_index,
+    FoldBudget {
+        max_folds,
+        seeds: max_seeds,
+        booster_threads,
+        threads,
+    }
+    .run(
+        shard_folds,
+        lease,
+        &stopped,
+        |idx, available| {
+            let (fold, slice) = &scheduled_pairs[idx];
+            features.set_threads(available);
+            build_fold_job(
+                fold_index_offset + requested_fold_range.start + idx,
                 fold,
-                *slice_info,
+                *slice,
                 &mut features,
                 &mut window,
                 &stopped,
-            )?;
-            let out = execute_fold_job(job, &shared, &stopped)?;
-            commit_fold(out)?;
-        }
-    } else {
-        let abort = AtomicBool::new(false);
-        let worker_stopped = || abort.load(Ordering::Acquire) || stopped();
-        let queue = Mutex::new((VecDeque::<FoldJob>::new(), false));
-        let cond = Condvar::new();
-        let (res_tx, res_rx) = mpsc::channel::<Result<FoldOutput, CombineError>>();
-        let mut first_error: Option<CombineError> = None;
-
-        std::thread::scope(|scope| {
-            let mut workers = Vec::with_capacity(fold_concurrency);
-            for _ in 0..fold_concurrency {
-                let q = &queue;
-                let cv = &cond;
-                let tx = res_tx.clone();
-                let shared_ref = &shared;
-                let stop_ref = &worker_stopped;
-                let abort_ref = &abort;
-                workers.push(scope.spawn(move || {
-                    loop {
-                        let job = {
-                            let mut guard = q.lock().unwrap_or_else(|e| e.into_inner());
-                            loop {
-                                if stop_ref() {
-                                    return;
-                                }
-                                if let Some(job) = guard.0.pop_front() {
-                                    break job;
-                                }
-                                if guard.1 {
-                                    return;
-                                }
-                                guard = cv.wait(guard).unwrap_or_else(|e| e.into_inner());
-                            }
-                        };
-                        let res = execute_fold_job(job, shared_ref, stop_ref);
-                        if res.is_err() {
-                            abort_ref.store(true, Ordering::Release);
-                            cv.notify_all();
-                            let _ = tx.send(res);
-                            return;
-                        }
-                        if tx.send(res).is_err() {
-                            abort_ref.store(true, Ordering::Release);
-                            cv.notify_all();
-                            return;
-                        }
-                    }
-                }));
-            }
-            drop(res_tx);
-
-            let mut completed = BTreeMap::<usize, FoldOutput>::new();
-            let mut next_emit = fold_index_offset + requested_fold_range.start;
-            let mut in_flight = 0usize;
-
-            let drain_ready = |completed: &mut BTreeMap<usize, FoldOutput>,
-                               next_emit: &mut usize,
-                               commit: &mut dyn FnMut(FoldOutput) -> Result<(), CombineError>|
-             -> Result<(), CombineError> {
-                while let Some(out) = completed.remove(next_emit) {
-                    *next_emit += 1;
-                    commit(out)?;
-                }
-                Ok(())
+            )
+        },
+        |job, seed_concurrency, cancelled| {
+            let plan = FoldExecShared {
+                seed_concurrency,
+                ..shared
             };
-
-            for (local_idx, (fold, slice_info)) in scheduled_pairs.iter().enumerate() {
-                if worker_stopped() {
-                    if first_error.is_none() {
-                        first_error = Some(CombineError::Cancelled);
-                    }
-                    break;
-                }
-                while in_flight >= fold_concurrency {
-                    match res_rx.recv() {
-                        Ok(Ok(out)) => {
-                            in_flight -= 1;
-                            completed.insert(out.fold_index, out);
-                            if let Err(e) =
-                                drain_ready(&mut completed, &mut next_emit, &mut commit_fold)
-                            {
-                                first_error.get_or_insert(e);
-                                abort.store(true, Ordering::Release);
-                                cond.notify_all();
-                                break;
-                            }
-                        }
-                        Ok(Err(e)) => {
-                            in_flight -= 1;
-                            first_error.get_or_insert(e);
-                            abort.store(true, Ordering::Release);
-                            cond.notify_all();
-                            break;
-                        }
-                        Err(_) => {
-                            first_error.get_or_insert(CombineError::Cancelled);
-                            abort.store(true, Ordering::Release);
-                            cond.notify_all();
-                            break;
-                        }
-                    }
-                }
-                if first_error.is_some() {
-                    break;
-                }
-                while let Ok(msg) = res_rx.try_recv() {
-                    in_flight -= 1;
-                    match msg {
-                        Ok(out) => {
-                            completed.insert(out.fold_index, out);
-                            if let Err(e) =
-                                drain_ready(&mut completed, &mut next_emit, &mut commit_fold)
-                            {
-                                first_error.get_or_insert(e);
-                                abort.store(true, Ordering::Release);
-                                cond.notify_all();
-                                break;
-                            }
-                        }
-                        Err(e) => {
-                            first_error.get_or_insert(e);
-                            abort.store(true, Ordering::Release);
-                            cond.notify_all();
-                            break;
-                        }
-                    }
-                }
-                if first_error.is_some() {
-                    break;
-                }
-                let fold_index = fold_index_offset + requested_fold_range.start + local_idx;
-                let job = match build_fold_job(
-                    fold_index,
-                    fold,
-                    *slice_info,
-                    &mut features,
-                    &mut window,
-                    &worker_stopped,
-                ) {
-                    Ok(job) => job,
-                    Err(e) => {
-                        first_error.get_or_insert(e);
-                        abort.store(true, Ordering::Release);
-                        cond.notify_all();
-                        break;
-                    }
-                };
-                {
-                    let mut guard = queue.lock().unwrap_or_else(|e| e.into_inner());
-                    guard.0.push_back(job);
-                }
-                in_flight += 1;
-                cond.notify_one();
-            }
-
-            {
-                let mut guard = queue.lock().unwrap_or_else(|e| e.into_inner());
-                guard.1 = true;
-            }
-            cond.notify_all();
-
-            while in_flight > 0 && first_error.is_none() {
-                match res_rx.recv() {
-                    Ok(Ok(out)) => {
-                        in_flight -= 1;
-                        completed.insert(out.fold_index, out);
-                        if let Err(e) =
-                            drain_ready(&mut completed, &mut next_emit, &mut commit_fold)
-                        {
-                            first_error.get_or_insert(e);
-                            abort.store(true, Ordering::Release);
-                            cond.notify_all();
-                        }
-                    }
-                    Ok(Err(e)) => {
-                        in_flight -= 1;
-                        first_error.get_or_insert(e);
-                        abort.store(true, Ordering::Release);
-                        cond.notify_all();
-                    }
-                    Err(_) => {
-                        first_error.get_or_insert(CombineError::Cancelled);
-                        abort.store(true, Ordering::Release);
-                        cond.notify_all();
-                        break;
-                    }
-                }
-            }
-
-            for w in workers {
-                let _ = w.join();
-            }
-        });
-
-        if let Some(err) = first_error {
-            return Err(err);
-        }
-    }
+            execute_fold_job(job, &plan, &cancelled)
+        },
+        commit_fold,
+    )?;
 
     drop(window);
     drop(features);
@@ -3214,7 +3044,7 @@ fn run_folds_inner(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_inner<L>(
+fn run_inner<L: CombineThreadLease>(
     store: &mut DataEngine,
     inputs: &[CombineInputFactor],
     extra_inputs: &[CombineInputFactor],
@@ -3272,7 +3102,7 @@ fn run_inner<L>(
         .history_days = Some(history_days);
     let ctx = EvalContext(store.prepare(&request)?);
     check_stop()?;
-    let (compute_threads, _lease) = acquire()?;
+    let (compute_threads, mut lease) = acquire()?;
     let feature_start_idx = ctx.panel().eval_start_idx.saturating_sub(history_days);
     let dates = &ctx.dates()[feature_start_idx..];
     let total_folds = schedule_with_slices(
@@ -3303,6 +3133,7 @@ fn run_inner<L>(
         combine_config,
         library_path,
         compute_threads,
+        &mut lease,
         0..total_folds,
         true,
         stopped,
@@ -5345,6 +5176,70 @@ fn parallel_folds_match_single_thread_models_and_metrics() {
     assert_eq!(parallel.feature_importance, serial.feature_importance);
     assert_eq!(
         serde_json::to_vec(&parallel.eval).unwrap(),
+        serde_json::to_vec(&serial.eval).unwrap()
+    );
+}
+
+#[test]
+fn training_reclaims_capacity_after_feature_preparation_without_changing_results() {
+    struct Elastic<'a>(&'a mut Vec<usize>);
+    impl CombineThreadLease for Elastic<'_> {
+        fn resize(&mut self, target: usize) -> Option<usize> {
+            self.0.push(target);
+            Some(target.min(2))
+        }
+    }
+    let (_dir, store, dates) = common::fixture(false);
+    let (eval, mut config) = common::configs(&dates);
+    config.ensemble_seeds = Some(vec![42, 1024, 2048]);
+    config.signal_ema_halflife = Some(2.0);
+    config.lgbm.num_threads = 1;
+    let mut engine = DataEngine::new(store);
+    let inputs = common::inputs();
+    let serial = run_combine_with_runtime(
+        &mut engine,
+        &inputs,
+        &eval,
+        &config,
+        None,
+        Some(1),
+        || false,
+        None,
+    )
+    .unwrap();
+    let mut targets = Vec::new();
+    let mut progress = String::new();
+    let (_, actual) = run_combine_with_options(
+        &mut engine,
+        &inputs,
+        &eval,
+        &config,
+        None,
+        || Ok((Some(1), Some(Elastic(&mut targets)))),
+        || false,
+        Some(&mut |event| progress.push_str(&event.line)),
+        None,
+        CombineRuntimeOptions {
+            // A single resident fold with three seeds can use two slots.
+            train_memory_budget_bytes: 1,
+            ..CombineRuntimeOptions::default()
+        },
+    )
+    .unwrap();
+    assert!(progress.contains("正在使用 1 线程"), "{progress}");
+    assert!(
+        progress.contains("并发 1 折 × 2 种子 × 1 线程"),
+        "{progress}"
+    );
+    assert!(targets.contains(&3));
+    assert_eq!(targets.last(), Some(&1));
+    assert!(targets.iter().all(|t| *t <= 3));
+    assert_eq!(actual.combo_hash, serial.combo_hash);
+    assert_eq!(actual.folds, serial.folds);
+    assert_eq!(actual.fold_models, serial.fold_models);
+    assert_eq!(actual.feature_importance, serial.feature_importance);
+    assert_eq!(
+        serde_json::to_vec(&actual.eval).unwrap(),
         serde_json::to_vec(&serial.eval).unwrap()
     );
 }

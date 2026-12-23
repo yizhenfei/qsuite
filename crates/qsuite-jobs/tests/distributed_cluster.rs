@@ -1930,7 +1930,16 @@ async fn remote_combine_progress_and_holdout_use_cas_without_local_capacity() {
     }
     assert!(run.done_folds > 1);
     assert_eq!(run.total_folds, run.done_folds);
-    assert!(log_text.contains("正在使用 4 线程"));
+    // The two input columns only need two feature threads. Once the window
+    // is ready the remote worker can use all four slots for concurrent folds.
+    assert!(
+        log_text.contains("正在使用 2 线程并行计算 2 项入模特征"),
+        "{log_text}"
+    );
+    assert!(
+        log_text.contains(&format!("初始并发 {} 折", run.total_folds.min(4))),
+        "{log_text}"
+    );
     assert!(log_text.contains("Fold 1/"));
     assert_eq!(log_text.matches("正在等待 qworker").count(), 1);
     // One disconnected worker, then a real qworker. The durable totals must

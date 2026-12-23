@@ -398,6 +398,11 @@ impl ComputeBatch {
     pub fn pending(&self) -> bool {
         self.cursor < self.input.ordered_enqueued() || !self.retries.is_empty()
     }
+    fn can_advance_cursor(&self) -> bool {
+        let at_head = self.input.is_ordered() && self.cursor == self.delivered;
+        self.cursor < self.input.ordered_enqueued()
+            && (at_head || !self.streaming || self.buffered_result_bytes < STREAM_BUFFER_WATERMARK)
+    }
     fn retry(&self, now: Instant) -> Option<usize> {
         self.retries
             .iter()
@@ -1239,7 +1244,8 @@ impl ComputeScheduler {
             .filter_map(|(&id, n)| n.gap().map(|g| (id, g)))
             .collect();
         let mut choices: HashMap<FlowKey, Choice> = HashMap::new();
-        // Identify the oldest starving batch so non-starving work cannot continuously cut ahead on its feasible node.
+        // Reserve in wait order. Draining a worker can free memory or scratch,
+        // but withholding unrelated work cannot free an occupied training slot.
         let mut reserved_for_starving: HashMap<u64, u64> = HashMap::new();
         let mut starving: Vec<(Instant, u64)> = self
             .batches
@@ -1257,7 +1263,7 @@ impl ComputeScheduler {
         for (_, bid) in starving {
             let b = &self.batches[&bid];
             let retry = b.retry(now);
-            if retry.is_none() && b.cursor >= b.input.ordered_enqueued() {
+            if retry.is_none() && !b.can_advance_cursor() {
                 continue;
             }
             let c = retry.map(|i| &b.retries[i]);
@@ -1294,7 +1300,17 @@ impl ComputeScheduler {
                     .ok()?;
                     Some((*id, node_budget(*id, n, nodes, &self.leases, demand)))
                 })
-                .find(|(_, budget)| budget.idle_fits());
+                .filter(|(_, budget)| {
+                    budget.idle_fits() && budget.slots_avail >= budget.demand.combine_slots
+                })
+                // Claim a slot we can dispatch to before draining another node.
+                .min_by_key(|(id, budget)| {
+                    (
+                        !budget.now_fits(),
+                        self.surplus.contains(id),
+                        !gaps.contains_key(id),
+                    )
+                });
             if let Some((wid, _)) = candidate_node {
                 reserved_for_starving.insert(wid, bid);
             }
@@ -1319,15 +1335,8 @@ impl ComputeScheduler {
             }
             let retry = b.retry(now);
             let is_ordered = b.input.is_ordered();
-            let enqueued = b.input.ordered_enqueued();
-            if retry.is_none() {
-                if b.cursor >= enqueued {
-                    continue;
-                }
-                let at_head = is_ordered && b.cursor == b.delivered;
-                if !at_head && b.streaming && b.buffered_result_bytes >= STREAM_BUFFER_WATERMARK {
-                    continue;
-                }
+            if retry.is_none() && !b.can_advance_cursor() {
+                continue;
             }
             let c = retry.map(|i| &b.retries[i]);
             let ordered_spec = is_ordered
@@ -1373,23 +1382,26 @@ impl ComputeScheduler {
                 .collect();
             let memory_retry = c.is_some_and(|c| c.memory_retry);
             let exact = !is_ordered && matches!(b.input.payload, ComputeRequest::ExactDedup(_));
+            let can_admit = |id: u64, budget: NodeBudget| {
+                budget.now_fits()
+                    && rejected(id).is_none()
+                    && reserved_for_starving
+                        .get(&id)
+                        .is_none_or(|&owner| owner == bid)
+            };
             let retained_capable = !memory_retry
                 && !exact
                 && !self.surplus.is_empty()
-                && idle_feasible.iter().any(|(id, budget)| {
-                    !self.surplus.contains(id) && rejected(*id).is_none() && budget.now_fits()
-                });
+                && idle_feasible
+                    .iter()
+                    .any(|(id, budget)| !self.surplus.contains(id) && can_admit(*id, *budget));
             let mut candidates: Vec<_> = gaps
                 .iter()
                 .filter(|(id, _)| {
                     (!retained_capable || !self.surplus.contains(id))
-                        && rejected(**id).is_none()
-                        && reserved_for_starving
-                            .get(*id)
-                            .is_none_or(|&owner| owner == bid)
                         && idle_feasible
                             .iter()
-                            .any(|(fid, budget)| fid == *id && budget.now_fits())
+                            .any(|(fid, budget)| fid == *id && can_admit(*fid, *budget))
                 })
                 .collect();
             if candidates.is_empty() {
@@ -1504,7 +1516,6 @@ impl ComputeScheduler {
                 let bm = self.batches.get_mut(&bid).unwrap();
                 bm.blocked_reason = None;
                 bm.shortage = None;
-                bm.wait_started_at = None;
                 bm.hard_error = None;
             }
             let b = &self.batches[&bid];
@@ -1701,6 +1712,8 @@ impl ComputeScheduler {
         now: Instant,
     ) -> Attempt {
         let b = self.batches.get_mut(&choice.batch).unwrap();
+        // Other batches also probe next(). Only an actual grant ends our turn.
+        b.wait_started_at = None;
         let chunk = if let Some(i) = choice.retry {
             let mut chunk = b.retries.remove(i);
             chunk.estimate = choice.estimate;

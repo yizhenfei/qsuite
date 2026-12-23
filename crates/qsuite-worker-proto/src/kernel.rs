@@ -37,19 +37,52 @@ use std::{
 struct ExternalMeter {
     wall: Duration,
     busy: Duration,
+    queue: Duration,
 }
 
 thread_local! {
-    static EXTERNAL_METER: Cell<ExternalMeter> = const { Cell::new(ExternalMeter { wall: Duration::ZERO, busy: Duration::ZERO }) };
+    static EXTERNAL_METER: Cell<ExternalMeter> = const { Cell::new(ExternalMeter {
+        wall: Duration::ZERO,
+        busy: Duration::ZERO,
+        queue: Duration::ZERO,
+    }) };
 }
 
 fn take_external_meter() -> ExternalMeter {
     EXTERNAL_METER.replace(ExternalMeter::default())
 }
 
+fn meter_external_segment(started: Instant, threads: usize) -> Instant {
+    let now = Instant::now();
+    let elapsed = now.duration_since(started);
+    EXTERNAL_METER.with(|cell| {
+        let mut m = cell.get();
+        m.wall += elapsed;
+        if threads == 0 {
+            m.queue += elapsed;
+        } else {
+            m.busy += elapsed.saturating_mul(threads.min(u32::MAX as usize) as u32);
+        }
+        cell.set(m);
+    });
+    now
+}
+
 struct BrokerState {
     effective_threads: usize,
     external_leased: usize,
+    // Threads being drained for combine startup are not yet billable leases.
+    combine_draining: usize,
+}
+
+impl BrokerState {
+    fn unleased(&self) -> usize {
+        self.effective_threads.saturating_sub(self.external_leased)
+    }
+
+    fn pool_budget(&self) -> usize {
+        self.unleased().saturating_sub(self.combine_draining)
+    }
 }
 
 /// 统一执行线程预算协调器：将 ComputePool 与外部计算引擎（LightGBM / GRU / Backtest）
@@ -67,6 +100,7 @@ impl ExecutionBroker {
             state: Mutex::new(BrokerState {
                 effective_threads,
                 external_leased: 0,
+                combine_draining: 0,
             }),
             wake: Condvar::new(),
             pool,
@@ -76,8 +110,11 @@ impl ExecutionBroker {
     pub fn set_effective_threads(&self, threads: usize) {
         let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
         s.effective_threads = threads.clamp(1, self.pool.num_threads());
-        self.pool
-            .set_execution_budget(s.effective_threads.saturating_sub(s.external_leased), 0);
+        self.refresh_budget(&s);
+    }
+
+    fn refresh_budget(&self, state: &BrokerState) {
+        self.pool.set_execution_budget(state.pool_budget(), 0);
         self.wake.notify_all();
     }
 
@@ -99,7 +136,7 @@ impl ExecutionBroker {
             if stop.load(Ordering::Acquire) {
                 return Err(ProtoError::Cancelled);
             }
-            let available = s.effective_threads.saturating_sub(s.external_leased);
+            let available = s.pool_budget();
             let granted = self.pool.set_execution_budget(available, desired);
             if granted > 0 {
                 s.external_leased += granted;
@@ -116,6 +153,50 @@ impl ExecutionBroker {
                 .0;
         }
     }
+
+    fn lease_combine_features(
+        self: &Arc<Self>,
+        features: usize,
+        stop: &AtomicBool,
+    ) -> Result<ExternalThreadLease, ProtoError> {
+        const GRACE: Duration = Duration::from_millis(150);
+        let desired = features.clamp(1, qsuite_combine::MAX_FEATURE_THREADS);
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        // Lower the dequeue limit under the pool's queue lock before reading
+        // busy_threads. Even concurrent heartbeats and other lease releases
+        // must keep that headroom until the handoff or cancellation.
+        s.combine_draining += desired;
+        self.pool.set_execution_budget(s.pool_budget(), 0);
+        let start = Instant::now();
+        let granted = loop {
+            if stop.load(Ordering::Acquire) {
+                break 0;
+            }
+            let idle = s.unleased().saturating_sub(self.pool.busy_threads());
+            if idle >= desired.min(s.effective_threads) || (idle > 0 && start.elapsed() >= GRACE) {
+                break idle.min(desired);
+            }
+            // Pool jobs finish independently of the broker. After the grace
+            // period the first free thread suffices, even under continuous load.
+            s = self
+                .wake
+                .wait_timeout(s, Duration::from_millis(10))
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        };
+        s.combine_draining -= desired;
+        s.external_leased += granted;
+        self.refresh_budget(&s);
+        let started = meter_external_segment(start, 0);
+        if granted == 0 {
+            return Err(ProtoError::Cancelled);
+        }
+        Ok(ExternalThreadLease {
+            broker: self.clone(),
+            threads: granted,
+            started,
+        })
+    }
 }
 
 pub struct ExternalThreadLease {
@@ -130,21 +211,41 @@ impl ExternalThreadLease {
     }
 }
 
+impl qsuite_combine::CombineThreadLease for ExternalThreadLease {
+    fn resize(&mut self, target: usize) -> Option<usize> {
+        let target = target.max(1);
+        if target == self.threads {
+            return Some(self.threads);
+        }
+        let mut s = self.broker.state.lock().unwrap_or_else(|e| e.into_inner());
+        let next = if target < self.threads {
+            s.external_leased -= self.threads - target;
+            self.broker.refresh_budget(&s);
+            target
+        } else {
+            let available = s.pool_budget();
+            let pool = &self.broker.pool;
+            if pool.busy_threads() >= available {
+                return Some(self.threads);
+            }
+            // The idle check avoids waking a full pool on each training poll.
+            // Only the atomic grant under the queue lock establishes ownership.
+            let added = pool.set_execution_budget(available, target - self.threads);
+            s.external_leased += added;
+            self.threads + added
+        };
+        self.started = meter_external_segment(self.started, self.threads);
+        self.threads = next;
+        Some(next)
+    }
+}
+
 impl Drop for ExternalThreadLease {
     fn drop(&mut self) {
-        let elapsed = self.started.elapsed();
-        EXTERNAL_METER.with(|cell| {
-            let mut m = cell.get();
-            m.wall += elapsed;
-            m.busy += elapsed.saturating_mul(self.threads.min(u32::MAX as usize) as u32);
-            cell.set(m);
-        });
+        meter_external_segment(self.started, self.threads);
         let mut s = self.broker.state.lock().unwrap_or_else(|e| e.into_inner());
         s.external_leased = s.external_leased.saturating_sub(self.threads);
-        self.broker
-            .pool
-            .set_execution_budget(s.effective_threads.saturating_sub(s.external_leased), 0);
-        self.broker.wake.notify_all();
+        self.broker.refresh_budget(&s);
     }
 }
 const ROUND_MEMO_BYTES: usize = 192 * 1024 * 1024;
@@ -878,7 +979,7 @@ impl ComputeKernel {
         let fetch = admission.prepare.lock().unwrap().saturating_sub(run_wait);
         stats.data_fetch_ms += fetch.as_millis() as u64;
         stats.memory_wait_ms = wait.as_millis() as u64;
-        stats.queue_wait_ms += pool.queue.as_millis() as u64;
+        stats.queue_wait_ms += (pool.queue + ext.queue).as_millis() as u64;
         stats.compute_core_secs =
             compute_chunk_core_secs(started.elapsed(), pool, ext, fetch, run_wait);
         stats.is_cpu_time_exact = false;
@@ -2655,6 +2756,118 @@ mod snapshot_tests;
 #[cfg(test)]
 mod broker_tests {
     use super::*;
+    use qsuite_combine::CombineThreadLease;
+
+    #[test]
+    fn combine_lease_resizes_against_other_leases_and_meters_each_width() {
+        let pool = Arc::new(ComputePool::new(6));
+        let broker = Arc::new(ExecutionBroker::new(pool.clone()));
+        let stop = AtomicBool::new(false);
+        let other = broker.lease_external(1, &stop).unwrap();
+        let mut lease = broker.lease_combine_features(2, &stop).unwrap();
+        take_external_meter();
+        let start = lease.started;
+        assert_eq!(lease.threads(), 2);
+        assert_eq!(lease.resize(usize::MAX), Some(5));
+        let grown = lease.started;
+        assert_eq!(pool.effective_threads(), 0);
+        assert_eq!(lease.resize(5), Some(5));
+        broker.set_effective_threads(3);
+        assert_eq!(lease.resize(6), Some(5));
+        assert_eq!(lease.started, grown);
+        assert_eq!(lease.resize(1), Some(1));
+        let shrunk = lease.started;
+        assert_eq!(broker.external_leased(), 2);
+        assert_eq!(pool.effective_threads(), 1);
+        drop(lease);
+        let meter = take_external_meter();
+        let first = grown.duration_since(start);
+        let second = shrunk.duration_since(grown);
+        assert_eq!(meter.busy, meter.wall + first + second * 4);
+        drop(other);
+        assert_eq!(pool.effective_threads(), 3);
+    }
+
+    fn wait_for_combine_drain(broker: &ExecutionBroker) {
+        let start = Instant::now();
+        while broker.state.lock().unwrap().combine_draining == 0 {
+            assert!(start.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn combine_starts_on_first_free_thread_under_sustained_pool_load() {
+        use std::sync::mpsc;
+        let pool = Arc::new(ComputePool::new(2));
+        let broker = Arc::new(ExecutionBroker::new(pool.clone()));
+        let stop = AtomicBool::new(false);
+        let (started, ready) = mpsc::channel();
+        let (release_first, first) = mpsc::channel();
+        let (release_second, second) = mpsc::channel();
+        let timeout = Duration::from_secs(10);
+        std::thread::scope(|s| {
+            let work = s.spawn(|| {
+                pool.evaluate(vec![Some(first), Some(second), None], move |gate| {
+                    started.send(()).unwrap();
+                    if let Some(rx) = gate {
+                        rx.recv_timeout(timeout).unwrap();
+                    }
+                })
+            });
+            ready.recv_timeout(timeout).unwrap();
+            ready.recv_timeout(timeout).unwrap();
+            let pending = s.spawn(|| {
+                let lease = broker.lease_combine_features(2, &stop).unwrap();
+                (lease, take_external_meter())
+            });
+            wait_for_combine_drain(&broker);
+            broker.set_effective_threads(2);
+            assert_eq!(pool.effective_threads(), 0);
+            assert_eq!(broker.external_leased(), 0);
+            release_first.send(()).unwrap();
+            let (mut lease, waiting) = pending.join().unwrap();
+            assert_eq!(waiting.busy, Duration::ZERO);
+            assert_eq!(waiting.wall, waiting.queue);
+            assert!(waiting.queue >= Duration::from_millis(150));
+            assert_eq!(lease.threads(), 1);
+            assert_eq!(lease.resize(2), Some(1));
+            assert_eq!(pool.busy_threads(), 1);
+            assert!(ready.try_recv().is_err());
+            release_second.send(()).unwrap();
+            ready.recv_timeout(timeout).unwrap();
+            assert_eq!(work.join().unwrap().0.len(), 3);
+            let start = Instant::now();
+            while lease.resize(2) != Some(2) {
+                assert!(start.elapsed() < timeout);
+                std::thread::yield_now();
+            }
+            assert_eq!(pool.effective_threads(), 0);
+        });
+        assert_eq!(pool.effective_threads(), 2);
+    }
+
+    #[test]
+    fn cancelled_combine_drain_releases_headroom_and_preserves_existing_lease() {
+        let pool = Arc::new(ComputePool::new(2));
+        let broker = Arc::new(ExecutionBroker::new(pool.clone()));
+        let stop = AtomicBool::new(false);
+        let held = broker.lease_external(2, &stop).unwrap();
+        std::thread::scope(|s| {
+            let pending = s.spawn(|| broker.lease_combine_features(2, &stop));
+            wait_for_combine_drain(&broker);
+            stop.store(true, Ordering::Release);
+            broker.set_effective_threads(1);
+            assert!(matches!(
+                pending.join().unwrap(),
+                Err(ProtoError::Cancelled)
+            ));
+        });
+        assert_eq!(broker.external_leased(), 2);
+        assert_eq!(pool.effective_threads(), 0);
+        drop(held);
+        assert_eq!(pool.effective_threads(), 1);
+    }
 
     #[test]
     fn execution_broker_leases_threads_and_reports_busy_threads_and_core_secs() {
@@ -2921,6 +3134,21 @@ mod broker_tests {
         use qsuite_eval::BatchMeter;
         let ms = Duration::from_millis;
 
+        // A 150 ms combine startup wait, then 500 ms at width 2 and 1 s at
+        // width 4, with 100 ms of single-threaded work outside the lease.
+        let combine = compute_chunk_core_secs(
+            ms(1_750),
+            BatchMeter::default(),
+            ExternalMeter {
+                wall: ms(1_650),
+                busy: ms(5_000),
+                queue: ms(150),
+            },
+            Duration::ZERO,
+            Duration::ZERO,
+        );
+        assert!((combine - 5.1).abs() < 1e-6, "got {combine}");
+
         // Cold backtest task (#53): 17.6s cold fetch occurred inside ComputePool (68s) + 46s backtest engine.
         let cold_fetch = compute_chunk_core_secs(
             ms(115_000),
@@ -2932,6 +3160,7 @@ mod broker_tests {
             ExternalMeter {
                 wall: ms(46_000),
                 busy: ms(46_000),
+                queue: Duration::ZERO,
             },
             ms(17_600),
             Duration::ZERO,
@@ -2949,6 +3178,7 @@ mod broker_tests {
             ExternalMeter {
                 wall: ms(46_000),
                 busy: ms(46_000),
+                queue: Duration::ZERO,
             },
             Duration::ZERO,
             ms(17_000),

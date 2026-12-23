@@ -90,6 +90,175 @@ fn worker(id: u64, limit_mb: u64, disk: u64) -> Node {
     n
 }
 
+fn shard(id: u64) -> ComputeBatch {
+    let mut b = training_batch(true);
+    b.batch_id = id;
+    b.task_id = WorkloadId::CombineRun(id as i64);
+    b
+}
+
+#[test]
+fn occupied_training_slots_allow_top5_backfill_on_every_worker() {
+    let (_dir, c) = cluster();
+    c.set_starvation_threshold(Duration::ZERO);
+    let mut replies = Vec::new();
+    for id in 2..=8 {
+        let mut n = node(id, 64).0;
+        n.hello.memory_limit_mb = 256 * 1024;
+        c.nodes.lock().unwrap().insert(id, n);
+        c.scheduler
+            .lock()
+            .unwrap()
+            .submit(shard(id), TaskPriority::Normal);
+        let (a, rx) = c.allocate(id, None).unwrap().expect("first shard fits");
+        replies.push(rx);
+        assert_eq!(a.worker, id);
+        let mut nodes = c.nodes.lock().unwrap();
+        let t = &mut nodes.get_mut(&id).unwrap().telemetry;
+        t.report_seq = 1;
+        t.combine_slots_used = 1;
+        t.busy_threads = 1;
+        t.inflight_chunks = 1;
+    }
+    for id in 12..=18 {
+        c.scheduler
+            .lock()
+            .unwrap()
+            .submit(shard(id), TaskPriority::Normal);
+    }
+    assert!(c.allocate(12, None).unwrap().is_none());
+    {
+        let mut s = c.scheduler.lock().unwrap();
+        for id in 12..=18 {
+            assert_eq!(s.batches[&id].blocked_reason(), Some(BlockedReason::Slot));
+        }
+        let mut screen = top5_request();
+        screen.items = (1..=448)
+            .map(|id| (id, "[steps]\noutput='close'".into()))
+            .collect();
+        let input = Input::with_max_chunk_items(ComputeRequest::ScreenTop5(screen), None, Some(64))
+            .unwrap();
+        let mut b = batch(9, 9, Arc::new(input));
+        b.task_id = WorkloadId::FactorSetBuild(9);
+        s.submit(b, TaskPriority::Normal);
+    }
+    let mut workers = HashSet::new();
+    for start in (0..448).step_by(64) {
+        let (a, rx) = c
+            .allocate(9, None)
+            .unwrap()
+            .expect("idle threads can screen");
+        replies.push(rx);
+        assert!(workers.insert(a.worker));
+        assert_eq!(a.chunk.range, start..start + 64);
+        assert_eq!(a.kind, ComputeKind::ScreenTop5);
+    }
+    assert!(c.allocate(12, None).unwrap().is_none());
+    let s = c.scheduler.lock().unwrap();
+    assert_eq!(s.leases.len(), 14);
+    assert_eq!(
+        s.leases
+            .values()
+            .map(|lease| lease.combine_slots)
+            .sum::<usize>(),
+        7
+    );
+}
+
+#[test]
+fn first_released_slot_stays_with_oldest_waiter_until_charged() {
+    let mut s = ComputeScheduler::default();
+    let mut nodes = BTreeMap::from([(2, worker(2, 4096, 0)), (3, worker(3, 4096, 0))]);
+    for n in nodes.values_mut() {
+        n.telemetry.combine_slots_used = 1;
+    }
+    let now = Instant::now();
+    s.submit(shard(2), TaskPriority::Normal);
+    assert!(s.next(&mut nodes, true, now).unwrap().is_none());
+    s.submit(shard(1), TaskPriority::Normal);
+    assert!(
+        s.next(&mut nodes, true, now + Duration::from_secs(1))
+            .unwrap()
+            .is_none()
+    );
+    let ready = now + s.starvation_threshold + Duration::from_secs(2);
+    nodes.get_mut(&3).unwrap().telemetry.combine_slots_used = 0;
+    // A call from batch 1 can observe batch 2's turn without dispatching it.
+    let probe = s.next(&mut nodes, true, ready).unwrap().unwrap();
+    assert_eq!((probe.batch, probe.worker), (2, 3));
+    assert_eq!(s.batches[&2].wait_started_at, Some(now));
+    assert_eq!(s.batches[&2].blocked_reason(), None);
+    let choice = s.next(&mut nodes, true, ready).unwrap().unwrap();
+    assert_eq!((choice.batch, choice.worker), (2, 3));
+    let a = s.charge(choice, &nodes[&3], 1, 1, ready);
+    assert_eq!(s.batches[&2].wait_started_at, None);
+    assert!(s.next(&mut nodes, true, ready).unwrap().is_none());
+    assert_eq!(s.batches[&1].blocked_reason(), Some(BlockedReason::Slot));
+    assert!(s.settle(&a, Default::default(), true, true));
+    let next = s.next(&mut nodes, true, ready).unwrap().unwrap();
+    assert_eq!((next.batch, next.worker), (1, 3));
+}
+
+#[test]
+fn reserved_retained_worker_does_not_hide_a_free_fallback_slot() {
+    let mut s = ComputeScheduler::default();
+    let mut nodes = BTreeMap::from([(2, worker(2, 4096, 0)), (3, worker(3, 4096, 0))]);
+    s.surplus.insert(3);
+    let mut large = batch(1, 1, Arc::new(Input::new(seeds(1), None).unwrap()));
+    large.pinned_worker = Some(2);
+    large.explicit_demand = Some(ResourceDemand {
+        memory_mb: nodes[&2].telemetry.memory_safe_limit_mb,
+        ..Default::default()
+    });
+    nodes.get_mut(&2).unwrap().telemetry.memory_used_mb = 512;
+    let now = Instant::now();
+    s.submit(large, TaskPriority::Normal);
+    assert!(s.next(&mut nodes, true, now).unwrap().is_none());
+    assert_eq!(s.batches[&1].blocked_reason(), Some(BlockedReason::Memory));
+    s.submit(shard(2), TaskPriority::Normal);
+    let ready = now + s.starvation_threshold;
+    let choice = s.next(&mut nodes, true, ready).unwrap().unwrap();
+    assert_eq!((choice.batch, choice.worker), (2, 3));
+    s.charge(choice, &nodes[&3], 1, 1, ready);
+    nodes.get_mut(&2).unwrap().telemetry.memory_used_mb = 0;
+    let next = s.next(&mut nodes, true, ready).unwrap().unwrap();
+    assert_eq!((next.batch, next.worker), (1, 2));
+}
+
+#[test]
+fn slot_release_preserves_memory_and_scratch_starvation_protection() {
+    let scratch = combine_scratch_required_bytes(280 * MIB, 112 * MIB).unwrap();
+    for reason in [BlockedReason::Memory, BlockedReason::TemporaryDisk] {
+        let mut s = ComputeScheduler::default();
+        let mut n = worker(2, 512, scratch);
+        n.telemetry.combine_slots_used = 1;
+        if reason == BlockedReason::Memory {
+            n.telemetry.memory_used_mb = n.telemetry.memory_safe_limit_mb - 32;
+        } else {
+            n.telemetry.scratch_reserved_bytes = 1;
+        }
+        let mut nodes = BTreeMap::from([(2, n)]);
+        let now = Instant::now();
+        s.submit(shard(1), TaskPriority::Normal);
+        assert!(s.next(&mut nodes, true, now).unwrap().is_none());
+        assert_eq!(s.batches[&1].blocked_reason(), Some(BlockedReason::Slot));
+        s.submit(
+            batch(2, 2, Arc::new(Input::new(seeds(1), None).unwrap())),
+            TaskPriority::Normal,
+        );
+        let ready = now + s.starvation_threshold;
+        assert_eq!(s.next(&mut nodes, true, ready).unwrap().unwrap().batch, 2);
+        nodes.get_mut(&2).unwrap().telemetry.combine_slots_used = 0;
+        assert!(s.next(&mut nodes, true, ready).unwrap().is_none());
+        assert_eq!(s.batches[&1].blocked_reason(), Some(reason));
+        let t = &mut nodes.get_mut(&2).unwrap().telemetry;
+        t.memory_used_mb = 0;
+        t.scratch_reserved_bytes = 0;
+        assert_eq!(s.next(&mut nodes, true, ready).unwrap().unwrap().batch, 1);
+        assert_eq!(s.batches[&1].shortage, None);
+    }
+}
+
 #[test]
 fn equal_threads_use_distinct_training_caps_for_full_and_ordered_requests() {
     for (shard, days) in [(false, 292 + 5), (true, 292 + 40)] {
