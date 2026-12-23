@@ -134,6 +134,7 @@ fn spec() -> FactorSetFilterSpec {
             head_quantile: 0.05,
             max_replacements: Some(8),
             auto_import_global: true,
+            watermark_mode: None,
         }),
         ..Default::default()
     }
@@ -163,6 +164,7 @@ fn dual_spec() -> FactorSetFilterSpec {
             head_quantile: 0.05,
             max_replacements: Some(8),
             auto_import_global: true,
+            watermark_mode: None,
         }),
         ..Default::default()
     }

@@ -6877,3 +6877,161 @@ async fn rolling_factor_set_slice_detail_http() {
     )
     .await;
 }
+
+#[tokio::test]
+async fn factor_set_watermark_mode_and_source_filter_http_contract() {
+    let (_dir, manager, r) = fixture(None);
+    let created = api(
+        &r,
+        Method::POST,
+        "/api/studies",
+        Some(json!({
+            "name": "wm_http_study",
+            "universe": "all-stock",
+            "benchmark": "000300.SH",
+            "neutralize": "none",
+            "exec_price": "open",
+            "ignore_discovery_watermark": false,
+            "segments": [
+                {"name": "train", "start_date": "2018-01-02", "end_date": "2024-12-31"},
+                {"name": "holdout", "start_date": "2025-01-02", "end_date": "2026-12-31"}
+            ],
+            "phases": [
+                {"phase_kind": "factor_screening", "segment_seq": 1},
+                {"phase_kind": "factor_combine", "segment_seq": 1},
+                {"phase_kind": "holdout_audit", "segment_seq": 2}
+            ]
+        })),
+        StatusCode::CREATED,
+    )
+    .await;
+    let study_id = created["id"].as_i64().unwrap();
+    let store = manager.factor_service();
+    let f_llm = __test_create_in_study(
+        &store,
+        study_id,
+        Some("http_llm_2024"),
+        None,
+        "[steps]\noutput='close'",
+        &[],
+    );
+    let f_man = __test_create_in_study(
+        &store,
+        study_id,
+        Some("http_man_2024"),
+        None,
+        "[steps]\noutput='open'",
+        &[],
+    );
+    let f_late = __test_create_in_study(
+        &store,
+        study_id,
+        Some("http_llm_2025"),
+        None,
+        "[steps]\noutput='high'",
+        &[],
+    );
+    manager
+        .db_pool()
+        .write_tx(|tx| {
+            tx.execute(
+                "UPDATE factors SET source='llm', discovery_end_date='2024-12-14' WHERE id=?1",
+                [f_llm.id],
+            )?;
+            tx.execute(
+                "UPDATE factors SET source='manual', discovery_end_date='2024-12-14' WHERE id=?1",
+                [f_man.id],
+            )?;
+            tx.execute(
+                "UPDATE factors SET source='llm', discovery_end_date='2025-12-14' WHERE id=?1",
+                [f_late.id],
+            )?;
+            for fid in [f_llm.id, f_man.id, f_late.id] {
+                tx.execute(
+                    "UPDATE study_factors SET status='evaluated' WHERE study_id=?1 AND factor_id=?2",
+                    rusqlite::params![study_id, fid],
+                )?;
+            }
+            Ok::<_, rusqlite::Error>(())
+        })
+        .unwrap();
+
+    // Preview filters by sources / exclude_sources / max_discovery_end_date.
+    let preview = api(
+        &r,
+        Method::POST,
+        &format!("/api/studies/{study_id}/factor-sets/preview"),
+        Some(json!({
+            "sources": ["llm"],
+            "exclude_sources": ["manual"],
+            "max_discovery_end_date": "2024-12-31"
+        })),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(preview["selected_count"], 1);
+    assert_eq!(preview["items"][0]["factor_id"], f_llm.id);
+
+    // Creating a rolling factor set with watermark_mode="segment_end" and exclude_sources=["manual"] succeeds.
+    let roll = api(
+        &r,
+        Method::POST,
+        &format!("/api/studies/{study_id}/factor-sets"),
+        Some(json!({
+            "name": "roll_seg_end_http",
+            "source_kind": "derived",
+            "spec": {
+                "exclude_sources": ["manual"],
+                "max_discovery_end_date": "2024-12-31",
+                "rolling": {
+                    "step_bars": 20,
+                    "window_bars": 60,
+                    "eval_horizon": 5,
+                    "watermark_mode": "segment_end"
+                }
+            }
+        })),
+        StatusCode::ACCEPTED,
+    )
+    .await;
+    assert_eq!(roll["spec"]["exclude_sources"], json!(["manual"]));
+    assert_eq!(roll["spec"]["max_discovery_end_date"], "2024-12-31");
+    assert_eq!(roll["spec"]["rolling"]["watermark_mode"], "segment_end");
+
+    // watermark_mode="ignore" is rejected with 422.
+    api(
+        &r,
+        Method::POST,
+        &format!("/api/studies/{study_id}/factor-sets"),
+        Some(json!({
+            "name": "bad_ignore",
+            "source_kind": "derived",
+            "spec": {
+                "rolling": {
+                    "step_bars": 20,
+                    "window_bars": 60,
+                    "eval_horizon": 5,
+                    "watermark_mode": "ignore"
+                }
+            }
+        })),
+        StatusCode::UNPROCESSABLE_ENTITY,
+    )
+    .await;
+
+    // max_discovery_end_date > segment.end_date on strict study is rejected with 400.
+    api(
+        &r,
+        Method::POST,
+        &format!("/api/studies/{study_id}/factor-sets"),
+        Some(json!({
+            "name": "bad_over_end",
+            "source_kind": "derived",
+            "spec": {
+                "max_discovery_end_date": "2025-01-01"
+            }
+        })),
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+}

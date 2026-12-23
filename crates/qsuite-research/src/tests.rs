@@ -2214,6 +2214,7 @@ fn rolling_factor_set_combine_and_holdout_continuation_e2e() {
             head_quantile: 0.25,
             max_replacements: Some(1),
             auto_import_global: true,
+            watermark_mode: None,
         }),
         ..Default::default()
     };
@@ -2427,6 +2428,209 @@ fn rolling_factor_set_combine_and_holdout_continuation_e2e() {
         })
         .unwrap();
     assert_eq!(slices_before, slices_after);
+}
+
+#[test]
+fn rolling_factor_set_segment_end_and_exclude_manual_e2e() {
+    use qsuite_core::*;
+
+    let f = Fixture::empty();
+    let market = qsuite_store::DataStore::new(f.dir.join("market"));
+    let mut dates = Vec::new();
+    for year in 2018..=2024 {
+        for month in [1u8, 4, 7, 10] {
+            for d in 1..=20u8 {
+                if let Ok(td) = TradeDate::from_ymd(year, month, d) {
+                    dates.push(td);
+                }
+            }
+        }
+    }
+    let listed = "2010-01-01".parse().unwrap();
+    let mut securities =
+        vec![SecurityInfo::index("000300.SH".parse().unwrap(), "Index", listed, None).unwrap()];
+    let mut bars_by_year: std::collections::BTreeMap<i32, Vec<DailyBar>> =
+        std::collections::BTreeMap::new();
+    for i in 0..16u32 {
+        let id = format!("6000{i:02}.SH").parse().unwrap();
+        securities.push(SecurityInfo::stock(id, Board::Main, "Stock", listed, None).unwrap());
+        for (t, &td) in dates.iter().enumerate() {
+            let t = t as u32;
+            let open = 1000 + i * 37 + (t * 17 + i * 11) % 73;
+            let close = 1005 + i * 41 + (t * t + i * 29 + 13 * t) % 97;
+            let volume = 1000 + (i * 19 + t * 23) % 500;
+            bars_by_year.entry(td.year()).or_default().push(DailyBar {
+                security_id: id,
+                trade_date: td,
+                open: open.into(),
+                high: (open.max(close) + 100).into(),
+                low: (open.min(close).saturating_sub(100).max(1)).into(),
+                close: close.into(),
+                pre_close: open.into(),
+                volume: volume.into(),
+                amount: (volume * close).into(),
+                has_price_limit: false,
+                limit_up: Decimal::ZERO,
+                limit_down: Decimal::ZERO,
+                trade_status: TradeStatus::Trading,
+                risk_status: RiskStatus::Normal,
+            });
+        }
+    }
+    market
+        .publish_trading_calendar(
+            &TradingCalendar::new(
+                std::iter::once(CALENDAR_START_DATE)
+                    .chain(dates.iter().copied())
+                    .collect(),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    securities.sort_by_key(|s| s.security_id);
+    market.publish_security_info(&securities).unwrap();
+    market
+        .publish_market_tables(&[], &bars_by_year, true)
+        .unwrap();
+    let mut data = qsuite_data_engine::DataEngine::new(market);
+
+    let segments = [
+        StudySegmentInput {
+            name: "train".into(),
+            start_date: "2019-01-01".into(),
+            end_date: Some("2022-12-31".into()),
+        },
+        StudySegmentInput {
+            name: "holdout".into(),
+            start_date: "2023-01-01".into(),
+            end_date: Some("2024-12-31".into()),
+        },
+    ];
+    let phases = [
+        binding(PhaseKind::FactorScreening, 1),
+        binding(PhaseKind::FactorCombine, 1),
+        binding(PhaseKind::HoldoutAudit, 2),
+    ];
+    let mut s_in = study_input("rolling-seg-end-e2e", &segments, &phases);
+    s_in.min_list_days = 0;
+    s_in.neutralize = "none";
+    s_in.ignore_discovery_watermark = false;
+    s_in.holdout_policy = HoldoutCombinePolicy::RollingContinuation;
+    let study = f.store.create_study(s_in).unwrap();
+    let db = Connection::open(f.store.path()).unwrap();
+
+    // Factors: one mined within Seg 1 (after early slices!), one manual stamped within Seg 1, one mined in 2024 (Holdout), one late 2026.
+    let f_llm_seg1 = create_manual_in_study(
+        &f.store,
+        study.id,
+        Some("llm_seg1"),
+        "[steps]\noutput = 'close / open - 1'",
+    );
+    let f_man_seg1 = create_manual_in_study(
+        &f.store,
+        study.id,
+        Some("man_seg1"),
+        "[steps]\noutput = '(high - low) / close'",
+    );
+    let f_gp_holdout = create_manual_in_study(
+        &f.store,
+        study.id,
+        Some("gp_holdout"),
+        "[steps]\noutput = 'ts_std(close, 5) / close'",
+    );
+    let f_llm_2026 = create_manual_in_study(
+        &f.store,
+        study.id,
+        Some("llm_2026"),
+        "[steps]\noutput = 'low / open - 1'",
+    );
+    for (fid, src, wm) in [
+        (f_llm_seg1.id, "llm", "2022-12-14"),
+        (f_man_seg1.id, "manual", "2022-12-14"),
+        (f_gp_holdout.id, "gp", "2024-06-01"),
+        (f_llm_2026.id, "llm", "2026-12-04"),
+    ] {
+        db.execute(
+            "UPDATE factors SET source=?1, discovery_end_date=?2 WHERE id=?3",
+            rusqlite::params![src, wm, fid],
+        )
+        .unwrap();
+    }
+
+    let spec = FactorSetFilterSpec {
+        exclude_sources: vec![FactorSource::Manual],
+        max_factors: Some(4),
+        rolling: Some(FactorSetRollingSpec {
+            step_bars: 60,
+            window_bars: 60,
+            eval_horizon: 1,
+            head_quantile: 0.25,
+            max_replacements: None,
+            auto_import_global: true,
+            watermark_mode: Some(RollingWatermarkMode::SegmentEnd),
+        }),
+        ..Default::default()
+    };
+    let created = f
+        .store
+        .create_study_factor_set(
+            Some(&study.id.to_string()),
+            &CreateStudyFactorSetInput {
+                name: "roll-seg-end".into(),
+                description: None,
+                source_kind: FactorSetSourceKind::Derived,
+                source_model_id: None,
+                spec,
+                factor_ids: None,
+                tags: vec![],
+            },
+        )
+        .unwrap();
+    let set_id = created.set.id;
+    let task_id = created.set.build_task_id.unwrap();
+    db.execute(
+        "UPDATE tasks SET status='running' WHERE task_id=?",
+        [task_id],
+    )
+    .unwrap();
+    let built = f
+        .store
+        .execute_study_factor_set_build(task_id, &mut data, Some(&ComputePool::new(2)), None)
+        .unwrap()
+        .unwrap();
+    db.execute(
+        "UPDATE tasks SET status='completed' WHERE task_id=?",
+        [task_id],
+    )
+    .unwrap();
+    // Early historical slices (2019-2022) are all populated using seg1.end_date=2022-12-31,
+    // excluding manual, holdout-2024, and late-2026 factors.
+    assert!(!built.slices.is_empty());
+    for slice in &built.slices {
+        assert_eq!(slice.factor_ids, vec![f_llm_seg1.id]);
+    }
+
+    // Advance to Holdout (segment 2) and extend rolling slices.
+    f.store.advance_study(&study.id.to_string()).unwrap();
+    let pool = ComputePool::new(2);
+    let extended =
+        qsuite_worker_proto::KernelSession::with_local_cache(&mut data, &pool, |backend| {
+            crate::factor_sets::extend_rolling_factor_set_slices(
+                &f.store, study.id, set_id, 2, backend, None,
+            )
+        })
+        .unwrap();
+    let seg2_slices: Vec<_> = extended.iter().filter(|s| s.segment_seq == 2).collect();
+    assert!(!seg2_slices.is_empty());
+    for s2 in seg2_slices {
+        assert!(!s2.factor_ids.contains(&f_man_seg1.id));
+        assert!(!s2.factor_ids.contains(&f_llm_2026.id));
+        if s2.window_end.as_str() >= "2024-06-01" {
+            assert!(s2.factor_ids.contains(&f_gp_holdout.id));
+        } else {
+            assert!(!s2.factor_ids.contains(&f_gp_holdout.id));
+        }
+    }
 }
 
 mod gp;
