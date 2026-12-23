@@ -6,9 +6,9 @@ use crate::{
 };
 use chrono::{DateTime, FixedOffset, Utc};
 use qsuite_core::{TradeDate, TradingCalendar};
-use qsuite_factor_store::{
-    FactorStore, FactorStoreError, MiningRangeDetail, MiningRangeRecord, MiningRangeStatus,
-    PhaseKind, StudyRecord, StudyStatus, UpdateMiningRangeInput, UpdateStudyInput,
+use qsuite_factor_service::{
+    FactorService, FactorServiceError, MiningArenaDetail, MiningArenaRecord, MiningArenaStatus,
+    PhaseKind, StudyRecord, StudyStatus, UpdateMiningArenaInput, UpdateStudyInput,
 };
 use qsuite_llm_client::{
     CodexCliClient, CodexLoginProbe, LlmConfig, LlmProvider, OpenAiCompatClient,
@@ -76,7 +76,7 @@ mod wave;
 
 use qsuite_storage::tasks::TaskKind;
 
-pub type StudyDetailSnapshot = (qsuite_factor_store::StudyDetail, BTreeMap<TaskKind, u64>);
+pub type StudyDetailSnapshot = (qsuite_factor_service::StudyDetail, BTreeMap<TaskKind, u64>);
 
 /// Domain-level caller identity passed from HTTP/auth middleware into `JobManager`.
 /// Keeps RBAC ownership checks and `tasks.submitted_by` persistence decoupled from Axum.
@@ -169,6 +169,7 @@ pub struct SiteSettingsValues {
     pub local_enabled: bool,
     #[serde(with = "rust_decimal::serde::str")]
     pub usd_to_cny: Decimal,
+    pub curation_anchors: qsuite_factor_types::CurationAnchorConfig,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -183,6 +184,7 @@ pub struct SiteSettings {
     pub local_enabled: bool,
     #[serde(with = "rust_decimal::serde::str")]
     pub usd_to_cny: Decimal,
+    pub curation_anchors: qsuite_factor_types::CurationAnchorConfig,
     pub defaults: SiteSettingsValues,
 }
 
@@ -214,6 +216,8 @@ pub struct UpdateSiteSettingsInput {
     pub local_enabled: Option<bool>,
     #[serde(default, with = "rust_decimal::serde::str_option")]
     pub usd_to_cny: Option<Decimal>,
+    #[serde(default)]
+    pub curation_anchors: Option<qsuite_factor_types::CurationAnchorConfig>,
 }
 
 impl SiteSettingsValues {
@@ -232,6 +236,7 @@ impl SiteSettingsValues {
                 .idle_timeout_secs
                 .unwrap_or(cfg.worker.idle_timeout_secs),
             usd_to_cny: saved.usd_to_cny.unwrap_or(cfg.usd_to_cny),
+            curation_anchors: saved.curation_anchors.unwrap_or_default(),
         }
     }
 
@@ -275,6 +280,9 @@ impl SiteSettingsValues {
         if self.idle_timeout_secs > i64::MAX as u64 {
             return Err(invalid("idle_timeout_secs"));
         }
+        self.curation_anchors
+            .validate()
+            .map_err(JobsError::Invalid)?;
         Ok(())
     }
 
@@ -289,6 +297,7 @@ impl SiteSettingsValues {
             dedup_panel_cache_mb: self.dedup_panel_cache_mb,
             idle_timeout_secs: self.idle_timeout_secs,
             usd_to_cny: self.usd_to_cny,
+            curation_anchors: self.curation_anchors,
             defaults: Self::resolve(cfg, &Default::default()),
         }
     }
@@ -438,12 +447,12 @@ async fn write_wave_log(log: &RollingLog, wave: &WaveCommand, text: &str) -> Res
     log.write(line).await
 }
 
-fn jobs_err_to_factor_store_err(error: JobsError) -> FactorStoreError {
+fn jobs_err_to_factor_store_err(error: JobsError) -> FactorServiceError {
     match error {
-        JobsError::Invalid(message) => FactorStoreError::InvalidInput(message),
-        JobsError::Conflict(message) => FactorStoreError::Conflict(message),
-        JobsError::NotFound(_) => FactorStoreError::NotFound(error.to_string()),
-        other => FactorStoreError::Storage(other.to_string()),
+        JobsError::Invalid(message) => FactorServiceError::InvalidInput(message),
+        JobsError::Conflict(message) => FactorServiceError::Conflict(message),
+        JobsError::NotFound(_) => FactorServiceError::NotFound(error.to_string()),
+        other => FactorServiceError::Storage(other.to_string()),
     }
 }
 
@@ -471,7 +480,7 @@ impl JobManager {
             return Err(JobsError::Invalid("scheduler delay is out of range".into()));
         }
         let store = Store::open(&cfg.layout, &cfg.storage, cfg.seed_defaults)?;
-        let factors = FactorStore::from_pool(store.pool().clone());
+        let factors = FactorService::from_pool(store.pool().clone());
         factors
             .list_study_templates()
             .map_err(|error| JobsError::Invalid(error.to_string()))?;
@@ -544,8 +553,8 @@ impl JobManager {
         self.store().pool()
     }
 
-    pub fn factor_store(&self) -> FactorStore {
-        FactorStore::from_pool(self.db_pool().clone()).with_blobs_dir(self.layout().blobs_dir())
+    pub fn factor_service(&self) -> FactorService {
+        FactorService::from_pool(self.db_pool().clone()).with_blobs_dir(self.layout().blobs_dir())
     }
 
     /// Prevents `wake_tasks()` from spawning detached background dispatch loops.
@@ -865,6 +874,7 @@ impl JobManager {
         }
         saved.idle_timeout_secs = input.idle_timeout_secs.or(saved.idle_timeout_secs);
         saved.usd_to_cny = input.usd_to_cny.or(saved.usd_to_cny);
+        saved.curation_anchors = input.curation_anchors.or(saved.curation_anchors);
         let next = SiteSettingsValues::resolve(&self.inner.cfg, &saved);
         next.validate()?;
         self.store().set_site_settings(&saved)?;
@@ -877,7 +887,7 @@ impl JobManager {
         let (job_counts, running_tasks, pausing_tasks, cancelling_tasks, queued_tasks) = {
             let conn = self.db_pool().read();
             let tx = conn.unchecked_transaction()?;
-            let job_counts = Store::job_counts_in_range_in(&tx, None)?;
+            let job_counts = Store::job_counts_in_arena_in(&tx, None)?;
             let mut running = 0u64;
             let mut pausing = 0u64;
             let mut cancelling = 0u64;
@@ -947,21 +957,21 @@ impl JobManager {
         })
     }
 
-    fn active_mining_range(&self, id: i64) -> Result<MiningRangeRecord> {
+    fn active_mining_arena(&self, id: i64) -> Result<MiningArenaRecord> {
         if id <= 0 {
             return Err(JobsError::Invalid(
-                "mining_range_id must be positive".into(),
+                "mining_arena_id must be positive".into(),
             ));
         }
-        match self.factor_store().get_mining_range(&id.to_string()) {
-            Ok(detail) if detail.range.status != MiningRangeStatus::Active => {
+        match self.factor_service().get_mining_arena(&id.to_string()) {
+            Ok(detail) if detail.arena.status != MiningArenaStatus::Active => {
                 Err(JobsError::Conflict(format!(
                     "mining range {:?} is archived and read-only",
-                    detail.range.name
+                    detail.arena.name
                 )))
             }
-            Ok(detail) => Ok(detail.range),
-            Err(FactorStoreError::NotFound(_)) => Err(JobsError::NotFound("mining range")),
+            Ok(detail) => Ok(detail.arena),
+            Err(FactorServiceError::NotFound(_)) => Err(JobsError::NotFound("mining range")),
             Err(error) => Err(JobsError::Invalid(error.to_string())),
         }
     }
@@ -1052,8 +1062,8 @@ impl JobManager {
             );
         }
         defaults.fill_missing(&mut config)?;
-        let range = self.active_mining_range(req.mining_range_id)?;
-        req.mining_range_id = range.id;
+        let range = self.active_mining_arena(req.mining_arena_id)?;
+        req.mining_arena_id = range.id;
         {
             let eval = config
                 .entry("eval")
@@ -1099,9 +1109,9 @@ impl JobManager {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn list_jobs_in_range(
+    pub fn list_jobs_in_arena(
         &self,
-        mining_range_id: Option<i64>,
+        mining_arena_id: Option<i64>,
         market: Option<&str>,
         status: Option<crate::JobStatusFilter>,
         sort: crate::JobSortField,
@@ -1109,8 +1119,8 @@ impl JobManager {
         limit: u32,
         offset: u64,
     ) -> Result<Vec<Job>> {
-        self.store().list_jobs_in_range(
-            mining_range_id,
+        self.store().list_jobs_in_arena(
+            mining_arena_id,
             market,
             status,
             sort,
@@ -1120,25 +1130,33 @@ impl JobManager {
         )
     }
 
-    pub fn job_counts_in_range(
+    pub fn job_counts_in_arena(
         &self,
-        mining_range_id: Option<i64>,
+        mining_arena_id: Option<i64>,
     ) -> Result<BTreeMap<JobStatus, u64>> {
-        self.store().job_counts_in_range(mining_range_id)
+        self.store().job_counts_in_arena(mining_arena_id)
     }
 
-    pub fn update_mining_range(
+    pub fn list_mining_arena_model_stats(
         &self,
         target: &str,
-        input: UpdateMiningRangeInput<'_>,
-    ) -> std::result::Result<MiningRangeDetail, FactorStoreError> {
+    ) -> Result<Vec<crate::store::MiningArenaModelStatsItem>> {
+        let arena = self.factor_service().get_mining_arena(target)?.arena;
+        self.store().list_mining_arena_model_stats(arena.id)
+    }
+
+    pub fn update_mining_arena(
+        &self,
+        target: &str,
+        input: UpdateMiningArenaInput<'_>,
+    ) -> std::result::Result<MiningArenaDetail, FactorServiceError> {
         let (id, cancelled) = self
             .db_pool()
-            .write_tx(|tx| FactorStore::update_mining_range_in(tx, target, input))?;
+            .write_tx(|tx| FactorService::update_mining_arena_in(tx, target, input))?;
         for tid in cancelled {
             self.signal(tid, ControlSignal::Cancel);
         }
-        self.factor_store().get_mining_range(&id.to_string())
+        self.factor_service().get_mining_arena(&id.to_string())
     }
 
     /// Returns `(state_version, unconfirmed_llm_requests, allowed_reconcile_actions)`
@@ -1152,7 +1170,7 @@ impl JobManager {
         let tx = conn.unchecked_transaction()?;
         let row: Option<(String, String, i64, Option<i64>)> = tx
             .query_row(
-                "SELECT t.kind, t.status, t.state_version, j.mining_range_id
+                "SELECT t.kind, t.status, t.state_version, j.mining_arena_id
                  FROM tasks t
                  LEFT JOIN jobs j ON j.task_id = t.task_id
                  WHERE t.task_id = ?1",
@@ -1160,7 +1178,7 @@ impl JobManager {
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
             .optional()?;
-        let Some((kind, status, state_version, mining_range_id)) = row else {
+        let Some((kind, status, state_version, mining_arena_id)) = row else {
             return Err(JobsError::NotFound("job"));
         };
         if kind != "mining" {
@@ -1173,10 +1191,10 @@ impl JobManager {
             |r| r.get(0),
         )?;
         let actions = if unconfirmed > 0 && matches!(status.as_str(), "failed" | "paused") {
-            let can_resume = match mining_range_id {
+            let can_resume = match mining_arena_id {
                 Some(rid) => {
-                    let range = FactorStore::resolve_mining_range_in(&tx, &rid.to_string())?;
-                    range.status == qsuite_factor_store::MiningRangeStatus::Active
+                    let range = FactorService::resolve_mining_arena_in(&tx, &rid.to_string())?;
+                    range.status == qsuite_factor_service::MiningArenaStatus::Active
                 }
                 None => false,
             };
@@ -1199,7 +1217,7 @@ impl JobManager {
     pub fn study_detail_snapshot(&self, target: &str) -> Result<StudyDetailSnapshot> {
         let conn = self.db_pool().read();
         let tx = conn.unchecked_transaction()?;
-        let mut detail = FactorStore::get_study_detail_in(&tx, target)?;
+        let mut detail = FactorService::get_study_detail_in(&tx, target)?;
         let mut active_task_counts = BTreeMap::new();
         {
             let mut stmt = tx.prepare(
@@ -1229,7 +1247,7 @@ impl JobManager {
                 .segment(detail.study.current_segment_seq + 1)
                 .is_some();
         if can_advance && active_bt > 0 {
-            detail.advance_warnings.push(qsuite_factor_store::AdvanceWarning {
+            detail.advance_warnings.push(qsuite_factor_service::AdvanceWarning {
                 code: "active_backtest_tasks".into(),
                 message: format!(
                     "当前课题仍有 {active_bt} 个运行或排队中的策略回测任务，确认推进后将自动取消。"
@@ -1245,7 +1263,7 @@ impl JobManager {
             if active_bt > 0 {
                 detail
                     .complete_warnings
-                    .push(qsuite_factor_store::AdvanceWarning {
+                    .push(qsuite_factor_service::AdvanceWarning {
                         code: "active_backtest_tasks".into(),
                         message: format!(
                             "当前课题仍有 {active_bt} 个运行或排队中的样本外回测任务，确认完成课题后将自动取消。"
@@ -1270,7 +1288,7 @@ impl JobManager {
                 if upstream_runs > 0 && holdout_runs == 0 && active_bt == 0 {
                     detail
                         .complete_warnings
-                        .push(qsuite_factor_store::AdvanceWarning {
+                        .push(qsuite_factor_service::AdvanceWarning {
                         code: "no_holdout_backtests".into(),
                         message:
                             "上游策略回测段已有定版方案，但当前样本外留出段尚未执行任何回测验收。"
@@ -1289,9 +1307,9 @@ impl JobManager {
     pub fn advance_study(
         &self,
         target: &str,
-    ) -> std::result::Result<StudyRecord, FactorStoreError> {
+    ) -> std::result::Result<StudyRecord, FactorServiceError> {
         let (advanced, bt_ids) = self.db_pool().write_tx(|tx| {
-            let study_id = FactorStore::resolve_study_in(tx, Some(target))?.id;
+            let study_id = FactorService::resolve_study_in(tx, Some(target))?.id;
             let bt_ids: Vec<i64> = tx
                 .prepare(
                     "SELECT bt.task_id FROM backtest_tasks bt
@@ -1300,8 +1318,8 @@ impl JobManager {
                 )?
                 .query_map([study_id], |r| r.get(0))?
                 .collect::<rusqlite::Result<_>>()?;
-            let advanced = FactorStore::advance_study_in(tx, target)?;
-            Ok::<_, FactorStoreError>((advanced, bt_ids))
+            let advanced = FactorService::advance_study_in(tx, target)?;
+            Ok::<_, FactorServiceError>((advanced, bt_ids))
         })?;
         self.signal_backtest_cancellation(&bt_ids);
         self.stop_cancelled_combine_tasks(advanced.id)
@@ -1316,12 +1334,12 @@ impl JobManager {
         &self,
         target: &str,
         input: UpdateStudyInput<'_>,
-    ) -> std::result::Result<StudyRecord, FactorStoreError> {
+    ) -> std::result::Result<StudyRecord, FactorServiceError> {
         let closing = input
             .status
             .is_some_and(|status| status != StudyStatus::Active);
         let (updated, bt_ids) = self.db_pool().write_tx(|tx| {
-            let study_id = FactorStore::resolve_study_in(tx, Some(target))?.id;
+            let study_id = FactorService::resolve_study_in(tx, Some(target))?.id;
             let bt_ids: Vec<i64> = if closing {
                 tx.prepare(
                     "SELECT bt.task_id FROM backtest_tasks bt
@@ -1333,8 +1351,8 @@ impl JobManager {
             } else {
                 Vec::new()
             };
-            let updated = FactorStore::update_study_in(tx, target, input)?;
-            Ok::<_, FactorStoreError>((updated, bt_ids))
+            let updated = FactorService::update_study_in(tx, target, input)?;
+            Ok::<_, FactorServiceError>((updated, bt_ids))
         })?;
         self.signal_backtest_cancellation(&bt_ids);
         self.signal_cancelled(updated.id)
@@ -1342,8 +1360,8 @@ impl JobManager {
         Ok(updated)
     }
 
-    pub fn cancel_range_jobs(&self, mining_range_id: i64) -> Result<Vec<Job>> {
-        let jobs = self.store().cancel_range_jobs(mining_range_id)?;
+    pub fn cancel_arena_jobs(&self, mining_arena_id: i64) -> Result<Vec<Job>> {
+        let jobs = self.store().cancel_arena_jobs(mining_arena_id)?;
         for job in &jobs {
             self.signal(job.id, ControlSignal::Cancel);
         }
@@ -1599,7 +1617,7 @@ async fn wait_retry(id: i64, rx: &mut broadcast::Receiver<i64>) {
 
 impl JobManager {
     fn wave_command(&self, job: &Job) -> Result<WaveCommand> {
-        self.active_mining_range(job.mining_range_id)?;
+        self.active_mining_arena(job.mining_arena_id)?;
         let config = parse_mining_config(&job.config_toml)?;
         let llm = config["llm"].as_table().expect("validated llm table");
         let model = self.store().get_model(job.model_id)?;

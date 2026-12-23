@@ -7,7 +7,7 @@ import { applyEdits, serializeConfig } from './miningSettings';
 import type { Edits, MiningConfig } from './miningSettings';
 import { modelParameters, numericParameters, validateParameters } from './llmParameters';
 import type { NumericParameters } from './llmParameters';
-import type { LlmModel, MiningRangeRecord, MiningUniverse } from '../api/types';
+import type { LlmModel, MiningArenaRecord, MiningUniverse } from '../api/types';
 
 export type ConfigMode = 'ui' | 'toml';
 
@@ -343,7 +343,7 @@ export function MiningConfigBody({
   locked = false,
   busy = false,
 }: {
-  range?: MiningRangeRecord;
+  range?: MiningArenaRecord;
   universes?: MiningUniverse[];
   mode: ConfigMode;
   onModeChange: (next: ConfigMode) => void;

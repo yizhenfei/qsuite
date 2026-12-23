@@ -1,7 +1,7 @@
 use super::{Arc, JobManager, JobsError, Result, shutdown_requested, shutting_down, watch};
 use crate::cluster::{ClusterComputeBackend, WorkloadId};
 use crate::{BackgroundTaskStatus, CurationParams, CurationTask};
-use qsuite_factor_store::{CurationRunMode, StudySeedOptions, StudySeedReport};
+use qsuite_factor_service::{CurationRunMode, StudySeedOptions, StudySeedReport};
 use qsuite_worker_proto::KernelBackend;
 use std::sync::atomic::AtomicBool;
 
@@ -48,14 +48,42 @@ impl JobManager {
         batch_size: Option<usize>,
         wait: bool,
     ) -> Result<CurationTask> {
+        self.trigger_curation_with_options(
+            actor,
+            qsuite_core::MarketDomain::CnA,
+            mode,
+            None,
+            batch_size,
+            wait,
+        )
+        .await
+    }
+
+    pub async fn trigger_curation_with_options(
+        &self,
+        actor: &super::TaskActor,
+        market: qsuite_core::MarketDomain,
+        mode: CurationRunMode,
+        anchor_config: Option<qsuite_factor_types::CurationAnchorConfig>,
+        batch_size: Option<usize>,
+        wait: bool,
+    ) -> Result<CurationTask> {
         if batch_size == Some(0) {
             return Err(JobsError::Invalid("batch_size must be positive".into()));
+        }
+        if let Some(cfg) = anchor_config {
+            cfg.validate().map_err(JobsError::Invalid)?;
         }
         let submitter = actor.submitted_by().map(str::to_owned);
         let (task, standalone) = self
             .blocking(move |m| {
-                let params = CurationParams { mode, batch_size };
-                let stats = m.factor_store().curation_stats()?;
+                let params = CurationParams {
+                    market,
+                    mode,
+                    anchor_config,
+                    batch_size,
+                };
+                let stats = m.factor_service().curation_stats_for_market(Some(market))?;
                 let total = match params.mode {
                     CurationRunMode::FullRebuild => stats.total_expr_factors,
                     CurationRunMode::Incremental => stats.pending_factors,

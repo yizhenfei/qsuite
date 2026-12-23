@@ -50,11 +50,11 @@ fn parse_inputs(inputs: &[WireCombineInputFactor]) -> Result<Vec<FactorSpec>, Pr
 fn gru_signals<'a>(
     data: &'a mut DataEngine,
     eval: &EvalConfig,
-    source: &WireBacktestFactorSource,
+    source: &WireFactorSource,
     blobs: &[u8],
     stop: &AtomicBool,
 ) -> Result<(EvalContext<'a>, Vec<f64>, usize), ProtoError> {
-    let WireBacktestFactorSource::Gru {
+    let WireFactorSource::Gru {
         gru_config,
         extra_factors,
         model_sha256,
@@ -92,7 +92,7 @@ fn dedup_panel_and_fp(
     base: &DataView,
     eval: &EvalConfig,
     fp: &FingerprintConfig,
-    source: &WireBacktestFactorSource,
+    source: &WireFactorSource,
     blobs: &[u8],
     library: Option<&Path>,
     clip_pre_fold: bool,
@@ -100,7 +100,7 @@ fn dedup_panel_and_fp(
 ) -> Result<(DedupRankPanel, FactorFingerprint), ProtoError> {
     check_stop(stop)?;
     let (ctx, values) = match source {
-        WireBacktestFactorSource::Expr { expr_toml } => {
+        WireFactorSource::Expr { expr_toml } => {
             let checked = check_factor(&FactorSpec::parse_toml(expr_toml)?)?;
             let ctx = EvalContext::prepare(
                 data,
@@ -113,7 +113,7 @@ fn dedup_panel_and_fp(
             values.truncate(ctx.obs_dates().len() * ctx.0.securities().len());
             (ctx, values)
         }
-        WireBacktestFactorSource::Combine {
+        WireFactorSource::Combine {
             preprocess,
             sampling,
             signal_ema_halflife,
@@ -191,7 +191,7 @@ fn dedup_panel_and_fp(
             let values = signal_matrix(&ctx, signals);
             (ctx, values)
         }
-        WireBacktestFactorSource::Gru { .. } => {
+        WireFactorSource::Gru { .. } => {
             let (ctx, values, _) = gru_signals(data, eval, source, blobs, stop)?;
             (ctx, values)
         }
@@ -571,7 +571,7 @@ impl KernelSession<'_> {
             }
             GruEvalTask::Evaluate(source) => {
                 let _lease = self.lease_external(1, stop)?;
-                let WireBacktestFactorSource::Gru { spec_hash, .. } = source.as_ref() else {
+                let WireFactorSource::Gru { spec_hash, .. } = source.as_ref() else {
                     return Err(ProtoError::Invalid("expected GRU source"));
                 };
                 let (ctx, values, warmup) = gru_signals(self.data, &eval, &source, &blobs, stop)?;
@@ -586,7 +586,7 @@ impl KernelSession<'_> {
             } => {
                 let candidate = candidate.unpack(&blobs)?;
                 let has_gru = history.iter().any(|(_, r)| {
-                    matches!(r, GruReference::Source(s) if matches!(s.as_ref(), WireBacktestFactorSource::Gru { .. }))
+                    matches!(r, GruReference::Source(s) if matches!(s.as_ref(), WireFactorSource::Gru { .. }))
                 });
                 let _lease = if has_gru {
                     Some(self.lease_external(1, stop)?)
@@ -647,10 +647,10 @@ impl KernelSession<'_> {
                 )
             }
             GruEvalTask::Exact { candidate, history } => {
-                let has_gru = matches!(candidate.as_ref(), WireBacktestFactorSource::Gru { .. })
+                let has_gru = matches!(candidate.as_ref(), WireFactorSource::Gru { .. })
                     || history
                         .iter()
-                        .any(|(_, s)| matches!(s, WireBacktestFactorSource::Gru { .. }));
+                        .any(|(_, s)| matches!(s, WireFactorSource::Gru { .. }));
                 let _lease = if has_gru {
                     Some(self.lease_external(1, stop)?)
                 } else {
@@ -697,7 +697,7 @@ impl KernelSession<'_> {
                 let has_gru = queries
                     .iter()
                     .chain(targets.iter())
-                    .any(|(_, s)| matches!(s, WireBacktestFactorSource::Gru { .. }));
+                    .any(|(_, s)| matches!(s, WireFactorSource::Gru { .. }));
                 let _lease = if has_gru {
                     Some(self.lease_external(1, stop)?)
                 } else {

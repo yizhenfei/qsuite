@@ -10,7 +10,6 @@ test-support = []
 
 [dependencies]
 chrono.workspace = true
-rusqlite.workspace = true
 toml = { workspace = true, features = ["display"] }
 qsuite-combine.workspace = true
 qsuite-storage.workspace = true
@@ -20,7 +19,7 @@ qsuite-core.workspace = true
 qsuite-data-engine.workspace = true
 qsuite-eval.workspace = true
 qsuite-factor.workspace = true
-qsuite-factor-store.workspace = true
+qsuite-factor-service.workspace = true
 qsuite-factor-types.workspace = true
 qsuite-gp.workspace = true
 serde.workspace = true

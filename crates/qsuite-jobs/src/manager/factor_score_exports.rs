@@ -1,14 +1,14 @@
 use super::*;
 use crate::cluster::WorkloadId;
 use chrono::TimeDelta;
-use qsuite_factor_store::{FactorDetail, FactorKind};
+use qsuite_factor_service::{FactorDetail, FactorKind};
 use qsuite_storage::{
     blobs::{put_blob, read_blob},
     tasks::{TaskKind, TaskPriority, TaskStore},
 };
 use qsuite_worker_proto::{
-    ComputeRequest, ComputeResponse, ExportFactorScoresRequest, ExportScoreFormat,
-    MAX_SCORE_EXPORT_CELLS, WireBacktestFactorSource, attach_dedup_blob, verify_blob_sha256,
+    BlobAttachmentBuilder, ComputeRequest, ComputeResponse, ExportFactorScoresRequest,
+    ExportScoreFormat, MAX_SCORE_EXPORT_CELLS, pack_wire_factor_source, verify_blob_sha256,
 };
 use rusqlite::{OptionalExtension, params};
 use sha2::{Digest, Sha256};
@@ -149,112 +149,6 @@ pub(super) fn factor_version_hash(detail: &FactorDetail) -> Result<String> {
     }
 }
 
-fn build_wire_source(
-    detail: FactorDetail,
-    blobs_dir: &Path,
-    blobs: &mut Vec<u8>,
-) -> Result<WireBacktestFactorSource> {
-    let mut blob_index = HashMap::new();
-    build_wire_source_with_index(detail, blobs_dir, blobs, &mut blob_index)
-}
-
-pub(super) fn build_wire_source_with_index(
-    detail: FactorDetail,
-    blobs_dir: &Path,
-    blobs: &mut Vec<u8>,
-    blob_index: &mut HashMap<String, qsuite_worker_proto::BlobRef>,
-) -> Result<WireBacktestFactorSource> {
-    match detail.factor.kind {
-        FactorKind::Expr => Ok(WireBacktestFactorSource::Expr {
-            expr_toml: detail.factor.expr_toml,
-        }),
-        FactorKind::Lgbm | FactorKind::Linear => {
-            let spec = detail
-                .lgbm_spec
-                .ok_or_else(|| JobsError::Invalid("missing combine specification".into()))?;
-            let blob = read_blob(blobs_dir, &spec.model_blob_sha256)?;
-            let model_sha256 = spec.model_blob_sha256.to_ascii_lowercase();
-            verify_blob_sha256(&blob, &model_sha256)
-                .map_err(|e| JobsError::Invalid(e.to_string()))?;
-            let model_blob = attach_dedup_blob(blobs, blob_index, &model_sha256, &blob)
-                .map_err(|e| JobsError::Invalid(e.to_string()))?;
-            let ts_zscore_col_indices = spec.ts_zscore_col_indices();
-            let ts_norm_window = (!ts_zscore_col_indices.is_empty())
-                .then(|| spec.combine_config.resolved_ts_norm_window());
-            let seen_input_ids: std::collections::BTreeSet<i64> =
-                spec.input_factors.iter().filter_map(|i| i.id).collect();
-            let input_exprs = spec
-                .input_factors
-                .into_iter()
-                .map(|i| i.expr_toml)
-                .collect();
-            let extra_exprs = spec
-                .extra_factors
-                .into_iter()
-                .filter(|i| i.id.is_none_or(|fid| !seen_input_ids.contains(&fid)))
-                .map(|i| i.expr_toml)
-                .collect();
-            Ok(WireBacktestFactorSource::Combine {
-                model_kind: spec.combine_config.model_kind(),
-                preprocess: spec.combine_config.effective_preprocess(),
-                sampling: spec.combine_config.sampling(),
-                signal_ema_halflife: spec.combine_config.signal_ema_halflife,
-                winsor_clip_sigma: spec.combine_config.effective_winsor_clip_sigma(),
-                train_universe: spec
-                    .train_universe
-                    .parse()
-                    .map_err(|_| JobsError::Invalid("invalid train_universe".into()))?,
-                train_benchmark: spec
-                    .train_benchmark
-                    .parse()
-                    .map_err(|_| JobsError::Invalid("invalid train_benchmark".into()))?,
-                train_min_list_days: spec.train_min_list_days,
-                input_exprs,
-                extra_exprs,
-                ts_norm_window,
-                ts_zscore_col_indices,
-                model_sha256,
-                model_blob,
-            })
-        }
-        FactorKind::Gru => {
-            let spec = detail
-                .gru_spec
-                .ok_or_else(|| JobsError::Invalid("missing GRU specification".into()))?;
-            let blob = read_blob(blobs_dir, &spec.model_blob_sha256)?;
-            let model_sha256 = spec.model_blob_sha256.to_ascii_lowercase();
-            verify_blob_sha256(&blob, &model_sha256)
-                .map_err(|e| JobsError::Invalid(e.to_string()))?;
-            let model_blob = attach_dedup_blob(blobs, blob_index, &model_sha256, &blob)
-                .map_err(|e| JobsError::Invalid(e.to_string()))?;
-            Ok(WireBacktestFactorSource::Gru {
-                spec_hash: detail.factor.expr_hash,
-                train_universe: spec
-                    .train_universe
-                    .parse()
-                    .map_err(|_| JobsError::Invalid("invalid train_universe".into()))?,
-                train_benchmark: spec
-                    .train_benchmark
-                    .parse()
-                    .map_err(|_| JobsError::Invalid("invalid train_benchmark".into()))?,
-                train_min_list_days: spec.train_min_list_days,
-                gru_config: spec.gru_config,
-                extra_factors: spec
-                    .extra_factors
-                    .into_iter()
-                    .map(|f| qsuite_worker_proto::WireCombineInputFactor {
-                        id: f.id,
-                        name: f.name,
-                        expr_toml: f.expr_toml,
-                    })
-                    .collect(),
-                model_sha256,
-                model_blob,
-            })
-        }
-    }
-}
-
 fn load_score_export_row(
     conn: &rusqlite::Connection,
     study_id: i64,
@@ -388,7 +282,7 @@ impl JobManager {
                 "bottom_k must be between 0 and 500".into(),
             ));
         }
-        let store = self.factor_store();
+        let store = self.factor_service();
         let study = store.resolve_study(Some(target))?;
         let segment_seq = input.segment_seq.unwrap_or(study.current_segment_seq);
         if segment_seq < 1 || segment_seq > study.current_segment_seq {
@@ -580,7 +474,7 @@ impl JobManager {
         let request_json = serde_json::to_string(&spec)?;
         let stamp = timestamp(Utc::now());
         let task_id = self.db_pool().write_tx(|tx| {
-            let current = FactorStore::resolve_study_in(tx, Some(&study.id.to_string()))?;
+            let current = FactorService::resolve_study_in(tx, Some(&study.id.to_string()))?;
             if segment_seq > current.current_segment_seq {
                 return Err(JobsError::Conflict("segment is not unlocked".into()));
             }
@@ -643,7 +537,7 @@ impl JobManager {
         id: &str,
     ) -> Result<FactorScoreExportRecord> {
         let task_id = parse_export_task_id(id).ok_or(JobsError::NotFound("factor score export"))?;
-        let study = self.factor_store().resolve_study(Some(target))?;
+        let study = self.factor_service().resolve_study(Some(target))?;
         let conn = self.db_pool().read();
         load_score_export_row(&conn, study.id, study.current_segment_seq, task_id)?
             .map(|(record, _)| record)
@@ -669,7 +563,7 @@ impl JobManager {
         self.blocking(move |m| {
             let task_id =
                 parse_export_task_id(&id).ok_or(JobsError::NotFound("factor score export"))?;
-            let study = m.factor_store().resolve_study(Some(&target))?;
+            let study = m.factor_service().resolve_study(Some(&target))?;
             {
                 let conn = m.db_pool().read();
                 if load_score_export_row(&conn, study.id, study.current_segment_seq, task_id)?
@@ -700,7 +594,7 @@ impl JobManager {
         part: usize,
     ) -> Result<ScoreExportChunkRead> {
         let task_id = parse_export_task_id(id).ok_or(JobsError::NotFound("factor score export"))?;
-        let study = self.factor_store().resolve_study(Some(target))?;
+        let study = self.factor_service().resolve_study(Some(target))?;
         let conn = self.db_pool().read();
         let Some((record, result)) =
             load_score_export_row(&conn, study.id, study.current_segment_seq, task_id)?
@@ -761,7 +655,7 @@ impl JobManager {
             let stop = stop.clone();
             let drain = drain.clone();
             move |m| {
-                let store = m.factor_store();
+                let store = m.factor_service();
                 let study = store.resolve_study(Some(&study_id.to_string()))?;
                 if segment_seq > study.current_segment_seq {
                     return Err(JobsError::Conflict("segment is not unlocked".into()));
@@ -776,7 +670,7 @@ impl JobManager {
                 }
                 if matches!(detail.factor.kind, FactorKind::Lgbm | FactorKind::Linear)
                     && study.holdout_policy
-                        == qsuite_factor_store::HoldoutCombinePolicy::RollingContinuation
+                        == qsuite_factor_service::HoldoutCombinePolicy::RollingContinuation
                 {
                     let train_seg = store
                         .factor_combine_train_segment_seq(study.id, detail.factor.id)?
@@ -797,8 +691,12 @@ impl JobManager {
                         }
                     }
                 }
-                let mut blobs = Vec::new();
-                let source = build_wire_source(detail, &m.layout().blobs_dir(), &mut blobs)?;
+                let mut builder = BlobAttachmentBuilder::new();
+                let source_spec = store.sync_export().get_factor_source_spec(factor_id)?;
+                let source =
+                    pack_wire_factor_source(source_spec, &m.layout().blobs_dir(), &mut builder)
+                        .map_err(|e| JobsError::Invalid(e.to_string()))?;
+                let blobs = builder.into_bytes();
                 let req = ComputeRequest::ExportFactorScores(Box::new(ExportFactorScoresRequest {
                     blobs,
                     market_manifest: spec.market_manifest.clone(),

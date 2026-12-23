@@ -9,12 +9,11 @@ use qsuite_backtest_store::{
     BacktestPhase, BacktestStore, BacktestTaskRecord, BacktestTaskRequest, BacktestTaskStatus,
     StrategyBuildRecord, valid_strategy_slot,
 };
-use qsuite_factor_store::{FactorKind, FactorStore, StudyStatus};
+use qsuite_factor_service::{FactorKind, FactorService, StudyStatus};
 use qsuite_strategy_compiler::CompileOutcome;
 use qsuite_worker_proto::{
     BlobRef, ComputeRequest, ComputeResponse, ProtoError, RunBacktestOutput, RunBacktestRequest,
-    RunCryptoBacktestRequest, WireBacktestFactor, WireBacktestFactorSource,
-    WireCryptoBacktestFactor,
+    RunCryptoBacktestRequest, WireBacktestFactor, WireCryptoBacktestFactor,
 };
 use rust_decimal::Decimal;
 use std::{
@@ -341,7 +340,7 @@ fn reconstruct_replay_request(
 }
 
 fn resolve_bindings(
-    factors: &FactorStore,
+    factors: &FactorService,
     study_id: i64,
     build: &StrategyBuildRecord,
     request: &mut BacktestTaskRequest,
@@ -540,7 +539,7 @@ impl JobManager {
     ) -> Result<Vec<BacktestTaskRecord>> {
         let submitter = actor.submitted_by().map(str::to_owned);
         self.blocking(move |manager| {
-            let factors = manager.factor_store();
+            let factors = manager.factor_service();
             let study = factors.resolve_study(Some(&study_target))?;
             validate_cross_market_request(&study.market, &request)?;
             if expected_segment_seq.is_some_and(|seq| seq != study.current_segment_seq) {
@@ -572,7 +571,7 @@ impl JobManager {
                 .map_err(JobsError::Invalid)?;
             let requests = manager.phase_requests(&study, request, phase_count, name.as_deref())?;
             let task = manager.db_pool().write_tx(|tx| {
-                let current = FactorStore::resolve_study_in(tx, Some(&study.id.to_string()))?;
+                let current = FactorService::resolve_study_in(tx, Some(&study.id.to_string()))?;
                 if current.current_segment_seq != study.current_segment_seq
                     || expected_segment_seq.is_some_and(|seq| seq != current.current_segment_seq)
                     || current.status != StudyStatus::Active
@@ -630,7 +629,7 @@ impl JobManager {
         }
         let submitter = actor.submitted_by().map(str::to_owned);
         self.blocking(move |manager| {
-            let factors = manager.factor_store();
+            let factors = manager.factor_service();
             let study = factors.resolve_study(Some(&study_target))?;
             if study.status != StudyStatus::Active {
                 return Err(JobsError::Conflict(
@@ -667,7 +666,7 @@ impl JobManager {
                 prepared.push((src_id, source.run.name, strategy_id, build.id, request));
             }
             let tasks = manager.db_pool().write_tx(|tx| {
-                let current = FactorStore::resolve_study_in(tx, Some(&study.id.to_string()))?;
+                let current = FactorService::resolve_study_in(tx, Some(&study.id.to_string()))?;
                 if current.status != StudyStatus::Active
                     || current.current_segment_seq != holdout_seq
                 {
@@ -703,7 +702,7 @@ impl JobManager {
         study_target: &str,
         id: i64,
     ) -> Result<BacktestTaskRecord> {
-        let study = self.factor_store().resolve_study(Some(study_target))?;
+        let study = self.factor_service().resolve_study(Some(study_target))?;
         Ok(store.get_backtest_task_in_study(study.id, study.current_segment_seq, id)?)
     }
 
@@ -724,7 +723,9 @@ impl JobManager {
     ) -> Result<BacktestTaskRecord> {
         let actor = actor.clone();
         self.blocking(move |manager| {
-            let study = manager.factor_store().resolve_study(Some(&study_target))?;
+            let study = manager
+                .factor_service()
+                .resolve_study(Some(&study_target))?;
             manager.visible_task(&manager.backtest_store(), &study_target, task_id)?;
             let task = manager.cancel_for_actor(
                 &actor,
@@ -789,7 +790,9 @@ impl JobManager {
         limit: u64,
     ) -> Result<LogChunk> {
         self.blocking(move |manager| {
-            let study = manager.factor_store().resolve_study(Some(&study_target))?;
+            let study = manager
+                .factor_service()
+                .resolve_study(Some(&study_target))?;
             let store = manager.backtest_store();
             let task_id =
                 store.resolve_run_task_id_in_study(study.id, study.current_segment_seq, run_id)?;
@@ -830,7 +833,7 @@ impl JobManager {
                     &task_for_plan.strategy_id.to_string(),
                     task_for_plan.strategy_build_id,
                 )?;
-                let store = m.factor_store();
+                let store = m.factor_service();
                 let mut requires_lgbm = false;
                 for b in &task_for_plan.request.factor_bindings {
                     let detail = store.get_factor_detail_in_study(
@@ -973,7 +976,7 @@ impl JobManager {
     ) -> Result<Option<(String, Box<RunBacktestOutput>)>> {
         let log = self.backtest_log(task.id);
         let study = self
-            .factor_store()
+            .factor_service()
             .resolve_study(Some(&task.study_id.to_string()))?;
         let (hash, compute_req) = if study.market == "crypto" {
             let req = self.crypto_backtest_request(&task, &study)?;
@@ -1120,7 +1123,7 @@ impl JobManager {
         let request = &task.request;
         let (slippage_bps, risk_free_rate) = cost_parameters(request)?;
         let study = self
-            .factor_store()
+            .factor_service()
             .resolve_study(Some(&task.study_id.to_string()))?;
         let segment = study
             .current_segment()
@@ -1236,7 +1239,7 @@ impl JobManager {
             .as_deref()
             .unwrap_or(&study.bar_interval)
             .to_owned();
-        let factors = self.factor_store();
+        let factors = self.factor_service();
         let mut grouped = BTreeMap::<_, Vec<_>>::new();
         for b in &request.factor_bindings {
             grouped.entry(b.factor_id).or_default().push(b.slot.clone());
@@ -1252,7 +1255,12 @@ impl JobManager {
             }
             mounted_factors.push(WireCryptoBacktestFactor {
                 slots,
-                expr_toml: detail.factor.expr_toml,
+                expr_toml: detail.factor.expr_toml.ok_or_else(|| {
+                    JobsError::Invalid(format!(
+                        "expression factor #{} missing expr_toml",
+                        detail.factor.id
+                    ))
+                })?,
             });
         }
         Ok(RunCryptoBacktestRequest {
@@ -1290,146 +1298,27 @@ impl JobManager {
         task: &BacktestTaskRecord,
         blobs: &mut Vec<u8>,
     ) -> Result<Vec<WireBacktestFactor>> {
-        let store = self.factor_store();
+        let store = self.factor_service();
         let mut grouped = BTreeMap::<_, Vec<_>>::new();
         for b in &task.request.factor_bindings {
             grouped.entry(b.factor_id).or_default().push(b.slot.clone());
         }
-        let mut blob_index = std::collections::HashMap::new();
-        grouped
-            .into_iter()
-            .map(|(id, slots)| {
-                let detail =
-                    store.get_factor_detail_in_study(Some(task.study_id), &id.to_string())?;
-                let source = match detail.factor.kind {
-                    FactorKind::Expr => WireBacktestFactorSource::Expr {
-                        expr_toml: detail.factor.expr_toml,
-                    },
-                    FactorKind::Gru => {
-                        let spec = detail.gru_spec.ok_or_else(|| {
-                            JobsError::Invalid("missing GRU specification".into())
-                        })?;
-                        let blob = qsuite_storage::blobs::read_blob(
-                            &self.layout().blobs_dir(),
-                            &spec.model_blob_sha256,
-                        )?;
-                        let model_sha256 = spec.model_blob_sha256.to_ascii_lowercase();
-                        qsuite_worker_proto::verify_blob_sha256(&blob, &model_sha256)
-                            .map_err(|e| JobsError::Invalid(e.to_string()))?;
-                        let model_blob = qsuite_worker_proto::attach_dedup_blob(
-                            blobs,
-                            &mut blob_index,
-                            &model_sha256,
-                            &blob,
-                        )
-                        .map_err(|e| JobsError::Invalid(e.to_string()))?;
-                        WireBacktestFactorSource::Gru {
-                            spec_hash: detail.factor.expr_hash,
-                            train_universe: parse(&spec.train_universe)?,
-                            train_benchmark: parse(&spec.train_benchmark)?,
-                            train_min_list_days: spec.train_min_list_days,
-                            gru_config: spec.gru_config,
-                            extra_factors: spec
-                                .extra_factors
-                                .into_iter()
-                                .map(|f| qsuite_worker_proto::WireCombineInputFactor {
-                                    id: f.id,
-                                    name: f.name,
-                                    expr_toml: f.expr_toml,
-                                })
-                                .collect(),
-                            model_sha256,
-                            model_blob,
-                        }
-                    }
-                    FactorKind::Lgbm | FactorKind::Linear => {
-                        let spec = detail.lgbm_spec.ok_or_else(|| {
-                            JobsError::Invalid("missing combine specification".into())
-                        })?;
-                        let study = store.resolve_study(Some(&task.study_id.to_string()))?;
-                        let train_seg = store
-                            .factor_combine_train_segment_seq(study.id, detail.factor.id)?
-                            .unwrap_or(1);
-                        let (input_factors, extra_factors, model_sha_raw) = if study.holdout_policy
-                            == qsuite_factor_store::HoldoutCombinePolicy::RollingContinuation
-                            && task.segment_seq > train_seg
-                        {
-                            let seg_model = store
-                                .get_segment_combine_model(
-                                    detail.factor.id,
-                                    study.id,
-                                    task.segment_seq,
-                                )?
-                                .ok_or_else(|| {
-                                    JobsError::Conflict(
-                                        "模型尚未完成该样本段的因果续滚评估，请先等待 SegmentEval 完成"
-                                            .into(),
-                                    )
-                                })?;
-                            (
-                                seg_model.input_factors,
-                                seg_model.extra_factors,
-                                seg_model.model_blob_sha256,
-                            )
-                        } else {
-                            (
-                                spec.input_factors,
-                                spec.extra_factors,
-                                spec.model_blob_sha256,
-                            )
-                        };
-                        let blob = qsuite_storage::blobs::read_blob(
-                            &self.layout().blobs_dir(),
-                            &model_sha_raw,
-                        )?;
-                        let model_sha256 = model_sha_raw.to_ascii_lowercase();
-                        qsuite_worker_proto::verify_blob_sha256(&blob, &model_sha256)
-                            .map_err(|e| JobsError::Invalid(e.to_string()))?;
-                        let model_blob = qsuite_worker_proto::attach_dedup_blob(
-                            blobs,
-                            &mut blob_index,
-                            &model_sha256,
-                            &blob,
-                        )
-                        .map_err(|e| JobsError::Invalid(e.to_string()))?;
-                        let ts_zscore_col_indices =
-                            qsuite_factor_store::resolve_ts_zscore_col_indices(
-                                &input_factors,
-                                &extra_factors,
-                                &spec.combine_config,
-                            );
-                        let ts_norm_window = (!ts_zscore_col_indices.is_empty())
-                            .then(|| spec.combine_config.resolved_ts_norm_window());
-                        let seen_input_ids: std::collections::BTreeSet<i64> =
-                            input_factors.iter().filter_map(|i| i.id).collect();
-                        let input_exprs =
-                            input_factors.into_iter().map(|i| i.expr_toml).collect();
-                        let extra_exprs = extra_factors
-                            .into_iter()
-                            .filter(|i| i.id.is_none_or(|fid| !seen_input_ids.contains(&fid)))
-                            .map(|i| i.expr_toml)
-                            .collect();
-                        WireBacktestFactorSource::Combine {
-                            model_kind: spec.combine_config.model_kind(),
-                            preprocess: spec.combine_config.effective_preprocess(),
-                            sampling: spec.combine_config.sampling(),
-                            signal_ema_halflife: spec.combine_config.signal_ema_halflife,
-                            winsor_clip_sigma: spec.combine_config.effective_winsor_clip_sigma(),
-                            train_universe: parse(&spec.train_universe)?,
-                            train_benchmark: parse(&spec.train_benchmark)?,
-                            train_min_list_days: spec.train_min_list_days,
-                            input_exprs,
-                            extra_exprs,
-                            ts_norm_window,
-                            ts_zscore_col_indices,
-                            model_sha256,
-                            model_blob,
-                        }
-                    }
-                };
-                Ok(WireBacktestFactor { slots, source })
-            })
-            .collect()
+        let mut builder = qsuite_worker_proto::BlobAttachmentBuilder::new();
+        let mut factors = Vec::with_capacity(grouped.len());
+        for (id, slots) in grouped {
+            let spec = store
+                .sync_export()
+                .get_factor_source_spec_for_study_segment(id, task.study_id, task.segment_seq)?;
+            let source = qsuite_worker_proto::pack_wire_factor_source(
+                spec,
+                &self.layout().blobs_dir(),
+                &mut builder,
+            )
+            .map_err(|e| JobsError::Invalid(e.to_string()))?;
+            factors.push(WireBacktestFactor { slots, source });
+        }
+        blobs.extend_from_slice(builder.as_bytes());
+        Ok(factors)
     }
 }
 fn parse<T: std::str::FromStr>(value: &str) -> Result<T> {
@@ -1490,20 +1379,20 @@ mod phase_tests {
             neutralize: "none".into(),
             exec_price: "open".into(),
             ignore_discovery_watermark: false,
-            holdout_policy: qsuite_factor_store::HoldoutCombinePolicy::default(),
+            holdout_policy: qsuite_factor_service::HoldoutCombinePolicy::default(),
             min_list_days: 60,
-            status: qsuite_factor_store::StudyStatus::Active,
+            status: qsuite_factor_service::StudyStatus::Active,
             is_default: false,
             current_segment_seq: 2,
             segments: vec![
-                qsuite_factor_store::StudySegmentRecord {
+                qsuite_factor_service::StudySegmentRecord {
                     seq: 1,
                     name: "seg1".into(),
                     start_date: "2018-01-02".into(),
                     end_date: Some("2020-12-31".into()),
                     unlocked_at: None,
                 },
-                qsuite_factor_store::StudySegmentRecord {
+                qsuite_factor_service::StudySegmentRecord {
                     seq: 2,
                     name: "seg2".into(),
                     start_date: "2021-01-04".into(),
@@ -1511,8 +1400,8 @@ mod phase_tests {
                     unlocked_at: None,
                 },
             ],
-            phases: vec![qsuite_factor_store::StudyPhaseBinding {
-                phase_kind: qsuite_factor_store::PhaseKind::StrategyBacktest,
+            phases: vec![qsuite_factor_service::StudyPhaseBinding {
+                phase_kind: qsuite_factor_service::PhaseKind::StrategyBacktest,
                 segment_seq: 2,
             }],
             created_at: String::new(),
@@ -1684,10 +1573,9 @@ mod phase_tests {
 
     #[test]
     fn mounted_factors_rolling_continuation_and_conflict() {
-        use qsuite_factor_store::{
-            CreateFactorInput, CreateStudyInput, FactorSource, HoldoutCombinePolicy,
-            LgbmInputFactorSnapshot, PhaseKind, SegmentCombineModelRecord, StudyPhaseBinding,
-            StudySegmentInput, UpdateStudyInput,
+        use qsuite_factor_service::{
+            CreateStudyInput, HoldoutCombinePolicy, LgbmInputFactorSnapshot, PhaseKind,
+            SegmentCombineModelRecord, StudyPhaseBinding, StudySegmentInput, UpdateStudyInput,
         };
         use qsuite_factor_types::combine::{CombineConfig, LinearMethod, LinearTrainParams};
         use qsuite_storage::{PathSource, StorageLayout};
@@ -1700,7 +1588,7 @@ mod phase_tests {
             ..crate::JobsConfig::new(layout)
         })
         .unwrap();
-        let fstore = manager.factor_store();
+        let fstore = manager.factor_service();
         let study = fstore
             .create_study(CreateStudyInput {
                 market: "cn_a",
@@ -1744,34 +1632,38 @@ mod phase_tests {
                 ],
             })
             .unwrap();
-        let f1 = fstore
-            .create_factor_in_study(
-                study.id,
-                CreateFactorInput {
-                    expr_toml: "[steps]\noutput = 'close'",
-                    name: Some("bf1"),
+        let mk = |name: &str, expr: &str| {
+            let checked =
+                qsuite_factor::compile_expr(qsuite_core::MarketDomain::CnA, expr).unwrap();
+            let outcome = fstore
+                .create_factor(qsuite_factor_service::CreateFactorCmd {
+                    market: qsuite_core::MarketDomain::CnA,
+                    name: Some(name),
                     description: None,
-                    parents: &[],
-                    source: FactorSource::Manual,
-                    source_model: None,
-                    is_composite: false,
-                },
-            )
-            .unwrap();
-        let f2 = fstore
-            .create_factor_in_study(
-                study.id,
-                CreateFactorInput {
-                    expr_toml: "[steps]\noutput = 'open'",
-                    name: Some("bf2"),
-                    description: None,
-                    parents: &[],
-                    source: FactorSource::Manual,
-                    source_model: None,
-                    is_composite: false,
-                },
-            )
-            .unwrap();
+                    definition: qsuite_factor_service::FactorDefinition::Expr {
+                        checked: &checked,
+                        parents: &[],
+                    },
+                    origin: qsuite_factor_service::FactorCreateOrigin::Manual { watermark: None },
+                    on_duplicate: qsuite_factor_service::DuplicatePolicy::RejectExisting,
+                })
+                .unwrap();
+            let f = match outcome {
+                qsuite_factor_service::CreateFactorOutcome::Created { factor }
+                | qsuite_factor_service::CreateFactorOutcome::ReusedExisting { factor, .. } => {
+                    factor
+                }
+            };
+            fstore
+                .attach_factor_to_study(
+                    study.id,
+                    f.id,
+                    qsuite_factor_service::StudyFactorOrigin::Manual,
+                )
+                .unwrap()
+        };
+        let f1 = mk("bf1", "[steps]\noutput = 'close'");
+        let f2 = mk("bf2", "[steps]\noutput = 'open'");
         let base_bytes = b"base-model-bytes";
         let seg_bytes = b"seg2-model-bytes";
         let base_sha = qsuite_storage::blobs::put_blob(&blobs_dir, base_bytes).unwrap();
@@ -1790,14 +1682,14 @@ mod phase_tests {
             name: "bf1".into(),
             expr_hash: f1.expr_hash.clone(),
             warmup_days: 0,
-            expr_toml: f1.expr_toml.clone(),
+            expr_toml: f1.expr_toml.clone().unwrap(),
         };
         let snap2 = LgbmInputFactorSnapshot {
             id: Some(f2.id),
             name: "bf2".into(),
             expr_hash: f2.expr_hash.clone(),
             warmup_days: 0,
-            expr_toml: f2.expr_toml.clone(),
+            expr_toml: f2.expr_toml.clone().unwrap(),
         };
         let inputs_json = serde_json::to_string(&vec![snap1.clone(), snap2.clone()]).unwrap();
         let extra_json = serde_json::to_string(&vec![snap2.clone()]).unwrap();
@@ -1805,8 +1697,8 @@ mod phase_tests {
             .db_pool()
             .write_tx(|tx| {
                 tx.execute(
-                    "INSERT INTO factors(market,name,expr_toml,expr_hash,kind,source,is_composite,created_at,updated_at)
-                     VALUES('cn_a','lin_bt','','h_lin_bt','linear','manual',1,'2022-01-01T00:00:00Z','2022-01-01T00:00:00Z')",
+                    "INSERT INTO factors(market,name,expr_toml,expr_hash,kind,source,created_at,updated_at)
+                     VALUES('cn_a','lin_bt',NULL,'h_lin_bt','linear','combine','2022-01-01T00:00:00Z','2022-01-01T00:00:00Z')",
                     [],
                 )?;
                 let fid = tx.last_insert_rowid();
@@ -1864,10 +1756,11 @@ mod phase_tests {
         };
 
         // (a) FrozenLastFold uses base model blob and deduplicates extra_exprs.
+        use qsuite_worker_proto::WireFactorSource;
         let mut blobs = Vec::new();
         let mounted_frozen = manager.mounted_factors(&mk_task(2), &mut blobs).unwrap();
         match &mounted_frozen[0].source {
-            WireBacktestFactorSource::Combine {
+            WireFactorSource::Combine {
                 model_sha256,
                 extra_exprs,
                 ts_zscore_col_indices,
@@ -1913,7 +1806,7 @@ mod phase_tests {
         let mut blobs2 = Vec::new();
         let mounted_cont = manager.mounted_factors(&mk_task(2), &mut blobs2).unwrap();
         match &mounted_cont[0].source {
-            WireBacktestFactorSource::Combine {
+            WireFactorSource::Combine {
                 model_sha256,
                 extra_exprs,
                 ts_zscore_col_indices,

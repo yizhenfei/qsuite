@@ -5,12 +5,14 @@ pub mod gate;
 pub mod hw;
 pub mod kernel;
 mod memory;
+pub mod pack;
 mod perf;
 pub mod protocol;
 pub mod ws;
 pub use frame::*;
 pub use hw::*;
 pub use kernel::*;
+pub use pack::*;
 pub use protocol::*;
 pub use qsuite_combine::{
     ScratchVolumeStats, adaptive_combine_memory_limit_bytes, combine_scratch_required_bytes,
@@ -24,7 +26,7 @@ pub use qsuite_gru::{
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 pub const QSUITE_BUILD_ID: &str = env!("QSUITE_RESOLVED_BUILD_ID");
-pub const PROTOCOL_VERSION: u32 = 38;
+pub const PROTOCOL_VERSION: u32 = 39;
 pub const EXIT_UPGRADE_REQUIRED: i32 = 75;
 pub fn verify_auth_token(expected: &str, provided: &str) -> bool {
     !expected.trim().is_empty()

@@ -10,7 +10,7 @@ members = [
     "crates/qsuite-factor-types",
     "crates/qsuite-gp",
     "crates/qsuite-eval",
-    "crates/qsuite-factor-store",
+    "crates/qsuite-factor-service",
     "crates/qsuite-research",
     "crates/qsuite-strategy-sdk-macros",
     "crates/qsuite-strategy-sdk",
@@ -85,7 +85,7 @@ qsuite-factor = { path = "crates/qsuite-factor" }
 qsuite-factor-types = { path = "crates/qsuite-factor-types" }
 qsuite-gp = { path = "crates/qsuite-gp" }
 qsuite-eval = { path = "crates/qsuite-eval" }
-qsuite-factor-store = { path = "crates/qsuite-factor-store" }
+qsuite-factor-service = { path = "crates/qsuite-factor-service" }
 qsuite-strategy-compiler = { path = "crates/qsuite-strategy-compiler" }
 qsuite-research = { path = "crates/qsuite-research" }
 qsuite-strategy-sdk = { path = "crates/qsuite-strategy-sdk" }

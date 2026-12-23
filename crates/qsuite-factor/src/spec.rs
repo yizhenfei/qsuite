@@ -156,6 +156,31 @@ impl FactorSpec {
         })
     }
 
+    /// Serializes this specification back to deterministic TOML text (`[params]` + ordered `[steps]`).
+    pub fn to_toml(&self) -> String {
+        let mut root = toml::Table::new();
+        if !self.default_params.is_empty() {
+            let mut params = toml::Table::new();
+            for (k, v) in &self.default_params {
+                let tv = match v {
+                    ParamValue::Int(i) => toml::Value::Integer(*i),
+                    ParamValue::Float(f) => toml::Value::Float(f.as_f64()),
+                };
+                params.insert(k.clone(), tv);
+            }
+            root.insert("params".to_owned(), toml::Value::Table(params));
+        }
+        let mut steps = toml::Table::new();
+        for step in &self.steps {
+            steps.insert(
+                step.name.clone(),
+                toml::Value::String(step.raw_expr.clone()),
+            );
+        }
+        root.insert("steps".to_owned(), toml::Value::Table(steps));
+        toml::to_string(&root).expect("FactorSpec always serializes to valid TOML")
+    }
+
     /// Returns a copy with matching `[params]` entries replaced after category validation.
     pub fn with_param_overrides(
         &self,
@@ -278,6 +303,22 @@ output    = "-cs_rank(ts_decay_linear(where(cond, ratio, 0.0), window))"
             spec.with_param_overrides(&[("e".into(), "inf".into())])
                 .is_err()
         );
+    }
+
+    #[test]
+    fn to_toml_round_trips_params_and_step_order() {
+        let paramless =
+            FactorSpec::parse_toml("[steps]\nspread = 'high - low'\noutput = 'cs_rank(spread)'")
+                .unwrap();
+        let reparsed = FactorSpec::parse_toml(&paramless.to_toml()).unwrap();
+        assert_eq!(reparsed, paramless);
+
+        let parameterized = FactorSpec::parse_toml(
+            "[params]\nwindow = 20\neps = -0.25\n[steps]\nraw = 'ts_mean(close, window) + eps'\noutput = 'cs_rank(raw)'",
+        )
+        .unwrap();
+        let reparsed = FactorSpec::parse_toml(&parameterized.to_toml()).unwrap();
+        assert_eq!(reparsed, parameterized);
     }
 }
 

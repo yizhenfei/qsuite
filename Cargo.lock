@@ -2327,7 +2327,8 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "qsuite-core",
- "qsuite-factor-store",
+ "qsuite-factor",
+ "qsuite-factor-service",
  "qsuite-factor-types",
  "qsuite-jobs",
  "qsuite-storage",
@@ -2409,7 +2410,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "qsuite-factor-store"
+name = "qsuite-factor-service"
 version = "0.1.0"
 dependencies = [
  "chrono",
@@ -2523,7 +2524,7 @@ dependencies = [
  "qsuite-data-engine",
  "qsuite-eval",
  "qsuite-factor",
- "qsuite-factor-store",
+ "qsuite-factor-service",
  "qsuite-factor-types",
  "qsuite-llm-client",
  "qsuite-mining",
@@ -2580,7 +2581,7 @@ dependencies = [
  "qsuite-data-engine",
  "qsuite-eval",
  "qsuite-factor",
- "qsuite-factor-store",
+ "qsuite-factor-service",
  "qsuite-factor-types",
  "qsuite-llm-client",
  "qsuite-mining",
@@ -2638,7 +2639,7 @@ dependencies = [
  "qsuite-data-engine",
  "qsuite-eval",
  "qsuite-factor",
- "qsuite-factor-store",
+ "qsuite-factor-service",
  "qsuite-factor-types",
  "qsuite-gp",
  "qsuite-storage",
@@ -2757,7 +2758,7 @@ dependencies = [
  "qsuite-backtest-store",
  "qsuite-core",
  "qsuite-factor",
- "qsuite-factor-store",
+ "qsuite-factor-service",
  "qsuite-factor-types",
  "qsuite-jobs",
  "qsuite-llm-client",

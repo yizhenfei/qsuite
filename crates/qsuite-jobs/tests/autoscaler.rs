@@ -9,7 +9,7 @@ use axum::{
 use chrono::Utc;
 use common::Server;
 use hmac::{Hmac, Mac};
-use qsuite_factor_store::FactorStore;
+use qsuite_factor_service::FactorService;
 use qsuite_jobs::{
     AutoscalerRuntimeSettings, AutoscalerSnapshot, Capacity, CloudBillingKind, DemandSlice,
     JobManager, JobStatus, JobsConfig, ScalingPolicy, SchedulerDemandSnapshot, SupplyForecast,
@@ -206,7 +206,7 @@ async fn fixture(server: &Server) -> (JobsConfig, Mock) {
     tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
     let layout = config::resolve(Some(server.path.clone())).unwrap();
     common::seed_study(
-        &FactorStore::open_pool_default(layout.db_path()).unwrap(),
+        &FactorService::open_pool_default(layout.db_path()).unwrap(),
         "default",
     );
     let mut cfg = JobsConfig::new(layout);
@@ -293,17 +293,17 @@ impl Scheduler {
         ));
     }
     fn submit(&self) -> i64 {
-        let store = self.manager.factor_store();
+        let store = self.manager.factor_service();
         let range_id = store
-            .get_mining_range("1")
-            .map(|d| d.range.id)
+            .get_mining_arena("1")
+            .map(|d| d.arena.id)
             .unwrap_or_else(|_| {
                 common::seed_range(&store, "autoscaler_range", "2024-01-05", "2024-01-24").id
             });
         self.manager
             .submit_mining_job(
                 serde_json::from_value(json!({
-                    "mining_range_id": range_id,
+                    "mining_arena_id": range_id,
                     "config_toml":common::CONFIG.replace("reasoning_effort = \"medium\"",""),
                     "model_id":1,"max_cost_per_factor":"1","max_total_output_tokens":10
                 }))

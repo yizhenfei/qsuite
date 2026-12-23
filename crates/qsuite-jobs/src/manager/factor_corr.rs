@@ -1,14 +1,14 @@
 use super::{
-    factor_score_exports::{build_wire_source_with_index, factor_version_hash, parse_iso_date},
+    factor_score_exports::{factor_version_hash, parse_iso_date},
     *,
 };
 use crate::cluster::WorkloadId;
 use qsuite_eval::{EvalConfig, FingerprintConfig};
-use qsuite_factor_store::{FactorDetail, FactorKind, FactorSetStatus};
+use qsuite_factor_service::{FactorDetail, FactorKind, FactorSetStatus};
 use qsuite_storage::tasks::{TaskKind, TaskPriority, TaskStore};
 use qsuite_worker_proto::{
     BlobRef, ComputeRequest, ComputeResponse, EvalGruRequest, EvalGruResponse, GruEvalTask,
-    SignedCorrPair, WireBacktestFactorSource,
+    SignedCorrPair, WireFactorSource,
 };
 use rusqlite::{OptionalExtension, params};
 use std::collections::HashSet;
@@ -258,67 +258,62 @@ fn load_corr_row(
     }))
 }
 
-type CorrBlock = (Vec<(i64, WireBacktestFactorSource)>, Vec<u8>);
+type CorrBlock = (Vec<(i64, WireFactorSource)>, Vec<u8>);
 
 fn pack_blocks(
     ids: &[i64],
-    details: &HashMap<i64, FactorDetail>,
+    specs: &std::collections::BTreeMap<i64, qsuite_factor_types::FactorSourceSpec>,
     blobs_dir: &Path,
 ) -> Result<Vec<CorrBlock>> {
     let mut blocks = Vec::new();
-    let mut cur_sources: Vec<(i64, WireBacktestFactorSource)> = Vec::new();
-    let mut cur_blobs: Vec<u8> = Vec::new();
-    let mut cur_index: HashMap<String, BlobRef> = HashMap::new();
+    let mut cur_sources: Vec<(i64, WireFactorSource)> = Vec::new();
+    let mut cur_builder =
+        qsuite_worker_proto::BlobAttachmentBuilder::with_max_bytes(BLOCK_MAX_BLOB_BYTES);
     for &id in ids {
-        let detail = details
+        let spec = specs
             .get(&id)
-            .ok_or_else(|| JobsError::Invalid(format!("missing factor detail #{id}")))?;
-        let mut tmp_blobs = Vec::new();
-        let mut tmp_index = HashMap::new();
-        let probe = build_wire_source_with_index(
-            detail.clone(),
-            blobs_dir,
-            &mut tmp_blobs,
-            &mut tmp_index,
-        )?;
-        let projected_bytes = cur_blobs.len().saturating_add(tmp_blobs.len());
+            .ok_or_else(|| JobsError::Invalid(format!("missing factor source spec #{id}")))?;
+        let mut tmp_builder = qsuite_worker_proto::BlobAttachmentBuilder::new();
+        let probe =
+            qsuite_worker_proto::pack_wire_factor_source(spec.clone(), blobs_dir, &mut tmp_builder)
+                .map_err(|e| JobsError::Invalid(e.to_string()))?;
+        let projected_bytes = cur_builder.len().saturating_add(tmp_builder.len());
         if !cur_sources.is_empty()
             && (cur_sources.len() >= BLOCK_MAX_SOURCES || projected_bytes > BLOCK_MAX_BLOB_BYTES)
         {
             blocks.push((
                 std::mem::take(&mut cur_sources),
-                std::mem::take(&mut cur_blobs),
+                std::mem::take(&mut cur_builder).into_bytes(),
             ));
-            cur_index.clear();
         }
         let source = if cur_sources.is_empty() {
-            cur_blobs = tmp_blobs;
-            cur_index = tmp_index;
+            cur_builder = tmp_builder;
             probe
         } else {
-            build_wire_source_with_index(detail.clone(), blobs_dir, &mut cur_blobs, &mut cur_index)?
+            qsuite_worker_proto::pack_wire_factor_source(spec.clone(), blobs_dir, &mut cur_builder)
+                .map_err(|e| JobsError::Invalid(e.to_string()))?
         };
         cur_sources.push((id, source));
     }
     if !cur_sources.is_empty() {
-        blocks.push((cur_sources, cur_blobs));
+        blocks.push((cur_sources, cur_builder.into_bytes()));
     }
     Ok(blocks)
 }
 
 fn rebase_source_blobs(
-    sources: &[(i64, WireBacktestFactorSource)],
+    sources: &[(i64, WireFactorSource)],
     src_blobs: &[u8],
     dst_blobs: &mut Vec<u8>,
     dst_index: &mut HashMap<String, BlobRef>,
-) -> Result<Vec<(i64, WireBacktestFactorSource)>> {
+) -> Result<Vec<(i64, WireFactorSource)>> {
     let mut out = Vec::with_capacity(sources.len());
     for (id, source) in sources {
         let cloned = match source {
-            WireBacktestFactorSource::Expr { expr_toml } => WireBacktestFactorSource::Expr {
+            WireFactorSource::Expr { expr_toml } => WireFactorSource::Expr {
                 expr_toml: expr_toml.clone(),
             },
-            WireBacktestFactorSource::Combine {
+            WireFactorSource::Combine {
                 model_kind,
                 preprocess,
                 sampling,
@@ -344,7 +339,7 @@ fn rebase_source_blobs(
                     bytes,
                 )
                 .map_err(|e| JobsError::Invalid(e.to_string()))?;
-                WireBacktestFactorSource::Combine {
+                WireFactorSource::Combine {
                     model_kind: *model_kind,
                     preprocess: *preprocess,
                     sampling: sampling.clone(),
@@ -361,7 +356,7 @@ fn rebase_source_blobs(
                     model_blob: new_ref,
                 }
             }
-            WireBacktestFactorSource::Gru {
+            WireFactorSource::Gru {
                 spec_hash,
                 train_universe,
                 train_benchmark,
@@ -381,7 +376,7 @@ fn rebase_source_blobs(
                     bytes,
                 )
                 .map_err(|e| JobsError::Invalid(e.to_string()))?;
-                WireBacktestFactorSource::Gru {
+                WireFactorSource::Gru {
                     spec_hash: spec_hash.clone(),
                     train_universe: train_universe.clone(),
                     train_benchmark: *train_benchmark,
@@ -403,28 +398,28 @@ fn pair_key(a: i64, b: i64) -> (i64, i64) {
 }
 
 fn combine_block_pair(
-    q_src: &[(i64, WireBacktestFactorSource)],
+    q_src: &[(i64, WireFactorSource)],
     q_blobs: &[u8],
-    t_src: &[(i64, WireBacktestFactorSource)],
+    t_src: &[(i64, WireFactorSource)],
     t_blobs: &[u8],
 ) -> Result<CorrBlock> {
     let mut combined = q_blobs.to_vec();
     let mut idx = HashMap::new();
     for (_, s) in q_src {
         match s {
-            WireBacktestFactorSource::Combine {
+            WireFactorSource::Combine {
                 model_sha256,
                 model_blob,
                 ..
             }
-            | WireBacktestFactorSource::Gru {
+            | WireFactorSource::Gru {
                 model_sha256,
                 model_blob,
                 ..
             } => {
                 idx.entry(model_sha256.clone()).or_insert(*model_blob);
             }
-            WireBacktestFactorSource::Expr { .. } => {}
+            WireFactorSource::Expr { .. } => {}
         }
     }
     let rebased_t = rebase_source_blobs(t_src, t_blobs, &mut combined, &mut idx)?;
@@ -447,7 +442,7 @@ impl JobManager {
         input: SubmitFactorCorr,
     ) -> Result<FactorCorrRecord> {
         validate_factor_ids(&input.factor_ids)?;
-        let store = self.factor_store();
+        let store = self.factor_service();
         let study = store.resolve_study(Some(target))?;
         if study.status == StudyStatus::Voided {
             return Err(JobsError::Conflict(format!(
@@ -553,7 +548,7 @@ impl JobManager {
         };
         let anchor_id = input.factor_ids[0];
         let task_id = self.db_pool().write_tx(|tx| {
-            let current = FactorStore::resolve_study_in(tx, Some(&study.id.to_string()))?;
+            let current = FactorService::resolve_study_in(tx, Some(&study.id.to_string()))?;
             if segment_seq > current.current_segment_seq {
                 return Err(JobsError::Conflict("segment is not unlocked".into()));
             }
@@ -601,7 +596,7 @@ impl JobManager {
 
     pub fn get_factor_corr(&self, target: &str, id: &str) -> Result<FactorCorrRecord> {
         let task_id = parse_corr_task_id(id).ok_or(JobsError::NotFound("factor correlation"))?;
-        let study = self.factor_store().resolve_study(Some(target))?;
+        let study = self.factor_service().resolve_study(Some(target))?;
         let conn = self.db_pool().read();
         load_corr_row(&conn, study.id, study.current_segment_seq, task_id)?
             .ok_or(JobsError::NotFound("factor correlation"))
@@ -622,7 +617,7 @@ impl JobManager {
         self.blocking(move |m| {
             let task_id =
                 parse_corr_task_id(&id).ok_or(JobsError::NotFound("factor correlation"))?;
-            let study = m.factor_store().resolve_study(Some(&target))?;
+            let study = m.factor_service().resolve_study(Some(&target))?;
             {
                 let conn = m.db_pool().read();
                 if load_corr_row(&conn, study.id, study.current_segment_seq, task_id)?.is_none() {
@@ -662,12 +657,12 @@ impl JobManager {
             let stop = stop.clone();
             let drain = drain.clone();
             move |m| {
-                let store = m.factor_store();
+                let store = m.factor_service();
                 let study = store.resolve_study(Some(&study_id.to_string()))?;
                 if segment_seq > study.current_segment_seq {
                     return Err(JobsError::Conflict("segment is not unlocked".into()));
                 }
-                let mut details = HashMap::with_capacity(spec.factor_hashes.len());
+                let spec_ids: Vec<i64> = spec.factor_hashes.keys().copied().collect();
                 for (&id, expected_hash) in &spec.factor_hashes {
                     let detail =
                         store.get_factor_detail_in_study(Some(study_id), &id.to_string())?;
@@ -677,14 +672,14 @@ impl JobManager {
                             "factor #{id} version changed after correlation query was queued"
                         )));
                     }
-                    details.insert(id, detail);
                 }
+                let source_specs = store.sync_export().list_factor_source_specs(&spec_ids)?;
                 let blobs_dir = m.layout().blobs_dir();
-                let q_blocks = pack_blocks(&spec.factor_ids, &details, &blobs_dir)?;
+                let q_blocks = pack_blocks(&spec.factor_ids, &source_specs, &blobs_dir)?;
                 let t_blocks = if spec.target_ids.is_empty() {
                     Vec::new()
                 } else {
-                    pack_blocks(&spec.target_ids, &details, &blobs_dir)?
+                    pack_blocks(&spec.target_ids, &source_specs, &blobs_dir)?
                 };
                 let pairs_map: HashMap<(i64, i64), (Option<f64>, usize)> = m.with_backend(
                     WorkloadId::FactorEval(task_id as u64),
@@ -693,8 +688,8 @@ impl JobManager {
                     None,
                     |backend| {
                         let mut map = HashMap::new();
-                        let mut exec = |queries: Vec<(i64, WireBacktestFactorSource)>,
-                                        targets: Vec<(i64, WireBacktestFactorSource)>,
+                        let mut exec = |queries: Vec<(i64, WireFactorSource)>,
+                                        targets: Vec<(i64, WireFactorSource)>,
                                         blobs: Vec<u8>|
                          -> Result<Vec<SignedCorrPair>> {
                             let req = ComputeRequest::EvalGru(EvalGruRequest {

@@ -46,7 +46,7 @@ async fn external_cli() {
     let url = format!("http://{}", listener.local_addr().unwrap());
     let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
     let (stop, shutdown) = tokio::sync::watch::channel(false);
-    let factors = manager.factor_store();
+    let factors = manager.factor_service();
     let scheduler = tokio::spawn(async move { manager.run_scheduler(shutdown).await });
     let profile = root.join("client.toml");
     fs::write(
@@ -123,6 +123,7 @@ async fn external_cli() {
     .unwrap();
     assert_eq!(cli("factor check alpha.toml")["ok"], true);
     let id = cli("factor create alpha.toml")["id"].as_i64().unwrap();
+    cli(&format!("factor attach {id}"));
     let eval = cli(&format!(
         "factor eval {id} --wait --daily-csv daily.csv --ic-csv ic.csv --out report.json"
     ));
@@ -137,6 +138,7 @@ async fn external_cli() {
     )
     .unwrap();
     let other = cli("factor create other.toml")["id"].as_i64().unwrap();
+    cli(&format!("factor attach {other}"));
     let second_eval = cli(&format!(
         "factor eval {other} --wait --no-quantiles --min-list-days 2 --booksize 1000 --ic-horizon 1"
     ));
@@ -182,6 +184,7 @@ async fn external_cli() {
     )
     .unwrap();
     let inverse = cli("factor create inverse.toml")["id"].as_i64().unwrap();
+    cli(&format!("factor attach {inverse}"));
     cli(&format!("factor eval {inverse} --wait --neutralize market"));
     let detail = cli(&format!("factor show {inverse}"));
     assert!(detail["evals"][0]["corr_size"].as_f64().unwrap() < -0.999);
@@ -291,7 +294,7 @@ async fn external_cli() {
         "study create --name stocks --template standard_2seg --universe all-stock --segment {}:{} --segment {}:{}",
         days[72], days[92], days[93], days[115]
     ));
-    let stock_factor = cli("factor --study stocks create alpha.toml")["id"]
+    let stock_factor = cli(&format!("factor --study stocks attach {id}"))["id"]
         .as_i64()
         .unwrap();
     let result = cli(&format!("factor --study stocks eval {stock_factor} --wait"));

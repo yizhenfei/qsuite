@@ -5,12 +5,12 @@ export type FactorTab = 'all' | FactorStatus;
 export type MaintenanceTab = EventStatus | 'all';
 export type TaskTab = 'all' | 'active' | 'paused' | 'completed' | 'failed' | 'cancelled';
 
-export type FactorLibraryTab = 'research' | 'mining' | 'ranges' | 'curation';
+export type FactorLibraryTab = 'research' | 'mining' | 'arenas' | 'curation';
 export type MiningKindFilter = 'all' | 'llm' | 'gru' | 'gp';
-export type MiningRangeSubview = 'overview' | 'factors' | 'models';
+export type MiningArenaSubview = 'overview' | 'factors' | 'models';
 
-const factorLibraryTabs: readonly FactorLibraryTab[] = ['research', 'mining', 'ranges', 'curation'];
-const miningRangeSubviews: readonly MiningRangeSubview[] = ['overview', 'factors', 'models'];
+const factorLibraryTabs: readonly FactorLibraryTab[] = ['research', 'mining', 'arenas', 'curation'];
+const miningArenaSubviews: readonly MiningArenaSubview[] = ['overview', 'factors', 'models'];
 
 const studySubviews = [
   'overview',
@@ -42,17 +42,17 @@ export type FactorLibraryRoute = {
   tab: FactorLibraryTab;
   miningKind?: MiningKindFilter;
   jobTab?: JobTab;
-  rangeId?: number;
+  arenaId?: number;
   jobId?: number;
   runId?: number;
   gpId?: number;
   curationTab?: TaskTab;
 };
 
-export type MiningRangeRoute = {
-  view: 'mining-range';
-  rangeId: number;
-  subview: MiningRangeSubview;
+export type MiningArenaRoute = {
+  view: 'mining-arena';
+  arenaId: number;
+  subview: MiningArenaSubview;
 };
 
 export type AppRoute =
@@ -61,7 +61,7 @@ export type AppRoute =
   | { view: 'studies'; status: StudyFilter }
   | StudyRoute
   | FactorLibraryRoute
-  | MiningRangeRoute
+  | MiningArenaRoute
   | { view: 'tasks'; id?: number }
   | { view: 'workers'; id?: string }
   | { view: 'autoscaler' | 'alerts' }
@@ -114,13 +114,13 @@ export function parseRoute(pathname: string, search = ''): AppRoute {
       return { view: 'studies', status: sub === 'completed' || sub === 'voided' || sub === 'all' ? sub : 'active' };
     }
     case 'factor-library': {
-      if (sub === 'ranges') {
-        const rangeId = parsePositiveId(third);
-        if (rangeId !== undefined) {
-          const subview = miningRangeSubviews.find((item) => item === fourth) ?? 'overview';
-          return { view: 'mining-range', rangeId, subview };
+      if (sub === 'arenas') {
+        const arenaId = parsePositiveId(third);
+        if (arenaId !== undefined) {
+          const subview = miningArenaSubviews.find((item) => item === fourth) ?? 'overview';
+          return { view: 'mining-arena', arenaId, subview };
         }
-        return { view: 'factor-library', tab: 'ranges' };
+        return { view: 'factor-library', tab: 'arenas' };
       }
       if (sub === 'curation') {
         return {
@@ -140,7 +140,7 @@ export function parseRoute(pathname: string, search = ''): AppRoute {
           tab: 'mining',
           miningKind,
           jobTab,
-          rangeId: parsePositiveId(params.get('range') ?? undefined),
+          arenaId: parsePositiveId(params.get('arena') ?? undefined),
           jobId: parsePositiveId(params.get('job') ?? undefined),
           runId: parsePositiveId(params.get('run') ?? undefined),
           ...(gpId !== undefined ? { gpId } : {}),
@@ -150,7 +150,7 @@ export function parseRoute(pathname: string, search = ''): AppRoute {
       return {
         view: 'factor-library',
         tab,
-        rangeId: parsePositiveId(params.get('range') ?? undefined),
+        arenaId: parsePositiveId(params.get('arena') ?? undefined),
       };
     }
     case 'workers': return { view: head, id: sub };
@@ -196,18 +196,18 @@ export function routePath(route: AppRoute): string {
       if (route.tab === 'mining') {
         if (route.miningKind && route.miningKind !== 'all') query.set('tab', route.miningKind);
         if (route.jobTab && route.jobTab !== 'running') query.set('status', route.jobTab);
-        if (route.rangeId) query.set('range', String(route.rangeId));
+        if (route.arenaId) query.set('arena', String(route.arenaId));
         if (route.jobId) query.set('job', String(route.jobId));
         if (route.runId) query.set('run', String(route.runId));
         if (route.gpId) query.set('gp', String(route.gpId));
-      } else if (route.tab === 'research' && route.rangeId) {
-        query.set('range', String(route.rangeId));
+      } else if (route.tab === 'research' && route.arenaId) {
+        query.set('arena', String(route.arenaId));
       }
       const qs = query.toString();
       return `/factor-library/${route.tab}${qs ? '?' + qs : ''}`;
     }
-    case 'mining-range':
-      return `/factor-library/ranges/${route.rangeId}/${route.subview}`;
+    case 'mining-arena':
+      return `/factor-library/arenas/${route.arenaId}/${route.subview}`;
     case 'alerts':
     case 'autoscaler': return '/' + route.view;
     case 'workers':
@@ -228,7 +228,7 @@ export function defaultRouteForView(view: View): AppRoute {
     case 'study':
     case 'studies': return { view: 'studies', status: 'active' };
     case 'factor-library':
-    case 'mining-range': return { view: 'factor-library', tab: 'research' };
+    case 'mining-arena': return { view: 'factor-library', tab: 'research' };
     case 'alerts':
     case 'workers':
     case 'autoscaler':

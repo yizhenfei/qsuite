@@ -107,14 +107,14 @@ pub async fn respond(mut socket: TcpStream, expressions: &[&str]) {
 
 #[allow(dead_code)]
 pub fn seed_range(
-    store: &qsuite_factor_store::FactorStore,
+    store: &qsuite_factor_service::FactorService,
     name: &str,
     start_date: &str,
     end_date: &str,
-) -> qsuite_factor_store::MiningRangeRecord {
-    use qsuite_factor_store::*;
+) -> qsuite_factor_service::MiningArenaRecord {
+    use qsuite_factor_service::*;
     store
-        .create_mining_range(CreateMiningRangeInput {
+        .create_mining_arena(CreateMiningArenaInput {
             market: "cn_a",
             bar_interval: "1d",
             fee_bps: 0.0,
@@ -132,10 +132,10 @@ pub fn seed_range(
 }
 
 pub fn seed_study(
-    store: &qsuite_factor_store::FactorStore,
+    store: &qsuite_factor_service::FactorService,
     name: &str,
-) -> qsuite_factor_store::StudyRecord {
-    use qsuite_factor_store::*;
+) -> qsuite_factor_service::StudyRecord {
+    use qsuite_factor_service::*;
     store
         .create_study(CreateStudyInput {
             market: "cn_a",
@@ -149,7 +149,7 @@ pub fn seed_study(
             neutralize: "none",
             exec_price: "open",
             ignore_discovery_watermark: false,
-            holdout_policy: qsuite_factor_store::HoldoutCombinePolicy::default(),
+            holdout_policy: qsuite_factor_service::HoldoutCombinePolicy::default(),
             set_default: false,
             segments: &[StudySegmentInput {
                 name: "Screening".into(),

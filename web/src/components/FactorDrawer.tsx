@@ -3,11 +3,11 @@ import type { FormEvent, ReactNode } from 'react';
 import { api } from '../api/client';
 import type {
   CurationAssetScope, CurationOverride, CurationVerdict, FactorCurationRecord,
-  FactorEvalWithDetail, FactorFullDetail, FactorKind, FactorRangeMembership, FactorRecord, FactorSource,
-  FactorStatus, GruFactorSpec, LgbmFactorSpec, MarketDomain, MiningRangeFactorStatus, QuantileSummary,
+  FactorEvalWithDetail, FactorFullDetail, FactorKind, FactorArenaMembership, FactorRecord, FactorSource,
+  FactorStatus, GruFactorSpec, LgbmFactorSpec, MarketDomain, MiningArenaFactorStatus, QuantileSummary,
   RelatedFactorSummary, UpdateFactor,
 } from '../api/types';
-import { miningRangeFactorOriginLabels, miningRangeFactorStatusLabels } from './ConsoleUI';
+import { miningArenaFactorOriginLabels, miningArenaFactorStatusLabels } from './ConsoleUI';
 import { Dialog, Empty, ErrorText, dateLabel, errorMessage, useQuery } from './ui';
 import CombineDiffCard from './CombineDiffCard';
 import { features, losses } from './gru';
@@ -23,7 +23,7 @@ export const factorStatuses = {
   rejected: { label: '已拒绝', tone: 'red' },
 } satisfies Record<FactorStatus, { label: string; tone: string }>;
 
-export const factorSources: Record<FactorSource, string> = { manual: '人工', llm: 'LLM 挖掘', gru: 'GRU 挖掘', gp: 'GP 演化' };
+export const factorSources: Record<FactorSource, string> = { manual: '人工', llm: 'LLM 挖掘', gru: 'GRU 挖掘', gp: 'GP 演化', combine: '课题合成' };
 
 const curationScopes: Record<CurationAssetScope, string> = {
   universal: '通用量价',
@@ -35,14 +35,10 @@ const curationScopes: Record<CurationAssetScope, string> = {
 const curationVerdicts: Record<CurationVerdict, { label: string; tone: string }> = {
   keep: { label: '全局代表', tone: 'green' },
   dup_algebraic: { label: '代数等价重复', tone: 'muted' },
-  dup_rank_wrapper: { label: '单调秩等价重复', tone: 'muted' },
   dup_near_identical: { label: '截面极高相关重复', tone: 'muted' },
-  dup_dense_param: { label: '邻近参数冗余', tone: 'muted' },
   low_coverage: { label: '有效覆盖率过低', tone: 'amber' },
   degenerate_ties: { label: '截面退化扎堆', tone: 'amber' },
-  untradable_flicker: { label: '高频闪烁难交易', tone: 'amber' },
   mixed_invalid: { label: '字段跨资产混用', tone: 'red' },
-  empirical_deadwood: { label: '早期历史死水', tone: 'amber' },
 };
 export const factorName = (name: string | null) => name || '(未命名)';
 export const metric = (value: number | null | undefined, digits = 2) => value == null ? '—' : value.toFixed(digits);
@@ -172,9 +168,6 @@ function CurationCard({ curation, navigate, busy, setOverride }: {
               覆盖率 <span className="mono">{percent(curation.coverage_ratio)}</span>
               {'　'}同值率 <span className="mono">{percent(curation.max_tie_ratio)}</span>
               {'　'}日秩自相关 <span className="mono">{metric(curation.rank_autocorr_1d, 3)}</span>
-              {curation.anchor_max_abs_ic != null && (
-                <>{'　'}锚定最大 |IC| <span className="mono">{metric(curation.anchor_max_abs_ic, 4)}</span></>
-              )}
             </span>
           )}
         </div>
@@ -188,9 +181,9 @@ function RangeMembershipsCard({
   busy,
   onToggle,
 }: {
-  memberships: FactorRangeMembership[];
+  memberships: FactorArenaMembership[];
   busy: boolean;
-  onToggle: (rangeId: number, next: MiningRangeFactorStatus) => void;
+  onToggle: (arenaId: number, next: MiningArenaFactorStatus) => void;
 }) {
   if (!memberships.length) return null;
   return (
@@ -198,22 +191,22 @@ function RangeMembershipsCard({
       <h3>所属挖掘靶场（排斥圈）</h3>
       <div style={{ display: 'grid', gap: 8 }}>
         {memberships.map((m) => {
-          const next: MiningRangeFactorStatus = m.status === 'accepted' ? 'rejected' : 'accepted';
+          const next: MiningArenaFactorStatus = m.status === 'accepted' ? 'rejected' : 'accepted';
           return (
-            <div key={m.range_id} className="toolbar" style={{ padding: 0 }}>
+            <div key={m.arena_id} className="toolbar" style={{ padding: 0 }}>
               <span>
-                <strong className="mono">{m.range_name}</strong>
+                <strong className="mono">{m.arena_name}</strong>
                 <span className="muted mono"> ({m.start_date} ~ {m.end_date})</span>
-                <span className="muted"> · {miningRangeFactorOriginLabels[m.origin]} · </span>
+                <span className="muted"> · {miningArenaFactorOriginLabels[m.origin]} · </span>
                 <span className={m.status === 'accepted' ? 'green' : 'muted'}>
-                  {miningRangeFactorStatusLabels[m.status]}
+                  {miningArenaFactorStatusLabels[m.status]}
                 </span>
               </span>
               <button
                 type="button"
                 className="button"
                 disabled={busy}
-                onClick={() => onToggle(m.range_id, next)}
+                onClick={() => onToggle(m.arena_id, next)}
               >
                 {m.status === 'accepted' ? '移出排斥圈' : '纳入排斥圈'}
               </button>
@@ -236,7 +229,7 @@ function Overview({
   navigate: (id: number) => void;
   busy: boolean;
   setOverride: (value: CurationOverride | null) => void;
-  onToggleRange: (rangeId: number, next: MiningRangeFactorStatus) => void;
+  onToggleRange: (arenaId: number, next: MiningArenaFactorStatus) => void;
 }) {
   const { factor, parents, children, evals } = detail;
   const [copyFeedback, setCopyFeedback] = useState('');
@@ -250,7 +243,7 @@ function Overview({
         <CurationCard curation={detail.curation} navigate={navigate} busy={busy} setOverride={setOverride} />
       )}
       <RangeMembershipsCard
-        memberships={detail.range_memberships ?? []}
+        memberships={detail.arena_memberships ?? []}
         busy={busy}
         onToggle={onToggleRange}
       />
@@ -269,6 +262,7 @@ function Overview({
           <div className="row-buttons">
             <span className="muted" role="status">{copyFeedback}</span>
             <button type="button" className="button" disabled={!factor.expr_toml} onClick={(event) => {
+              if (!factor.expr_toml) return;
               void copySource(factor.expr_toml, event.currentTarget).then(
                 () => setCopyFeedback('已复制'), () => setCopyFeedback('复制失败，可手动复制'),
               );
@@ -658,7 +652,7 @@ export default function FactorDrawer({
   onOpenImportance?: (factorId: number) => void;
   studyId?: number;
   market?: MarketDomain;
-  rangeContext?: { rangeId: number; rangeName: string };
+  rangeContext?: { arenaId: number; arenaName: string };
   canEditStatus?: boolean;
   id: number;
   notify: Notify;
@@ -671,14 +665,12 @@ export default function FactorDrawer({
   const readFactor = useCallback((signal: AbortSignal) => api.factor(id, signal, studyId), [id, studyId]);
   const detail = useQuery(readFactor);
   const readRanges = useCallback(
-    (signal: AbortSignal) => api.miningRanges({ market: market ?? 'cn_a', status: 'active', limit: 200 }, signal),
+    (signal: AbortSignal) => api.miningArenas({ market: market ?? 'cn_a', status: 'active', limit: 200 }, signal),
     [market],
   );
   const rangesQuery = useQuery(readRanges, { enabled: isGlobal });
-  const activeRanges = rangesQuery.data?.items.map((item) => item.range) ?? [];
-  const [evalRangeId, setEvalRangeId] = useState<string>(rangeContext ? String(rangeContext.rangeId) : '');
-  const [registerInRange, setRegisterInRange] = useState(true);
-  const [stampWatermark, setStampWatermark] = useState(false);
+  const activeRanges = rangesQuery.data?.items.map((item) => item.arena) ?? [];
+  const [evalRangeId, setEvalRangeId] = useState<string>(rangeContext ? String(rangeContext.arenaId) : '');
   const [requestedTab, setTab] = useState(initialTab);
   const [editing, setEditing] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -724,16 +716,16 @@ export default function FactorDrawer({
     }
   }
 
-  async function toggleRangeMembership(rangeId: number, next: MiningRangeFactorStatus) {
+  async function toggleRangeMembership(arenaId: number, next: MiningArenaFactorStatus) {
     if (busy) return;
     setBusy(true);
     setActionError(undefined);
     setFeedback('');
     try {
-      await api.updateMiningRangeFactorStatus(rangeId, id, { status: next });
+      await api.updateMiningArenaFactorStatus(arenaId, id, { status: next });
       detail.retry();
       onUpdated();
-      const message = next === 'accepted' ? `已将因子 #${id} 纳入靶场 #${rangeId} 排斥圈` : `已将因子 #${id} 移出靶场 #${rangeId} 排斥圈`;
+      const message = next === 'accepted' ? `已将因子 #${id} 纳入靶场 #${arenaId} 排斥圈` : `已将因子 #${id} 移出靶场 #${arenaId} 排斥圈`;
       setFeedback(message);
       notify(message);
     } catch (error) {
@@ -750,10 +742,8 @@ export default function FactorDrawer({
     setActionError(undefined);
     setFeedback('');
     try {
-      const job = await api.submitRangeFactorEval(target, {
+      const job = await api.submitArenaFactorEval(target, {
         factor: String(id),
-        register_in_range: registerInRange,
-        stamp_watermark: stampWatermark,
       });
       const message = `已提交靶场评测任务 #${job.task_id}`;
       setFeedback(message);
@@ -835,14 +825,6 @@ export default function FactorDrawer({
                   <option key={r.id} value={r.id}>{r.name} ({r.start_date} ~ {r.end_date})</option>
                 ))}
               </select>
-              <label className="muted" style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
-                <input type="checkbox" checked={registerInRange} onChange={(e) => setRegisterInRange(e.target.checked)} />
-                登记入排斥圈
-              </label>
-              <label className="muted" style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
-                <input type="checkbox" checked={stampWatermark} onChange={(e) => setStampWatermark(e.target.checked)} />
-                绑定发现水印
-              </label>
               <button type="button" className="button primary" disabled={busy} onClick={() => void submitRangeEval()}>
                 在靶场中评测
               </button>

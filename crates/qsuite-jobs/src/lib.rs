@@ -40,7 +40,7 @@ pub use store::{
     CostPolicy, EventPayload, JOBS_MIGRATIONS, Job, JobRunRef, JobSortField, JobSortOrder,
     JobStatus, JobStatusFilter, LlmModelInput, LlmModelRecord, LlmProviderInput, LlmProviderRecord,
     MaintenanceEvent, PricingSource, PricingSourceInput, RoundMetrics, RunConversationRecord,
-    Store, SubmitMiningJobRequest, WindowSnapshot, apply_jobs_v19,
+    Store, SubmitMiningJobRequest, WindowSnapshot, apply_jobs_v19, apply_jobs_v20,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -85,16 +85,18 @@ impl From<qsuite_backtest_store::BacktestStoreError> for JobsError {
     }
 }
 
-impl From<qsuite_factor_store::FactorStoreError> for JobsError {
-    fn from(error: qsuite_factor_store::FactorStoreError) -> Self {
-        use qsuite_factor_store::FactorStoreError::*;
+impl From<qsuite_factor_service::FactorServiceError> for JobsError {
+    fn from(error: qsuite_factor_service::FactorServiceError) -> Self {
+        use qsuite_factor_service::FactorServiceError::*;
         match error {
             Conflict(msg) | Interrupted(msg) | StudyBoundaryViolation(msg) => Self::Conflict(msg),
             StudyNotFound(_) => Self::NotFound("study"),
             NotFound(_) => Self::NotFound("factor"),
             InvalidInput(msg) | InvalidStatusTransition(msg) => Self::Invalid(msg),
             Factor(err) => Self::Invalid(err.to_string()),
-            DuplicateName { .. } | DuplicateExprHash { .. } => Self::Conflict(error.to_string()),
+            DuplicateName { .. } | DuplicateExprHash { .. } | DuplicateFactor { .. } => {
+                Self::Conflict(error.to_string())
+            }
             _ => Self::Io(std::io::Error::other(error)),
         }
     }

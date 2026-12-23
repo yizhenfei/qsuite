@@ -1,6 +1,6 @@
 use flate2::{Compression, read::MultiGzDecoder, write::GzEncoder};
 use qsuite_backtest_store::BacktestStore;
-use qsuite_factor_store::{CreateMiningRunInput, FactorStore};
+use qsuite_factor_service::{CreateMiningRunInput, FactorService};
 use qsuite_factor_types::mining::MineConfig;
 use qsuite_jobs::{
     CostPolicy, JOBS_MIGRATIONS, Job, JobManager, JobSortField, JobSortOrder, JobStatus,
@@ -97,14 +97,14 @@ fn fixture(run: fn(&mut Wave<'_>) -> i32) -> (TempDir, JobsConfig) {
 }
 
 fn seed_range(
-    store: &FactorStore,
+    store: &FactorService,
     name: &str,
     start_date: &str,
     end_date: &str,
-) -> qsuite_factor_store::MiningRangeRecord {
-    use qsuite_factor_store::*;
+) -> qsuite_factor_service::MiningArenaRecord {
+    use qsuite_factor_service::*;
     store
-        .create_mining_range(CreateMiningRangeInput {
+        .create_mining_arena(CreateMiningArenaInput {
             market: "cn_a",
             bar_interval: "1d",
             fee_bps: 0.0,
@@ -122,16 +122,16 @@ fn seed_range(
 }
 
 fn ensure_default_range(manager: &JobManager) -> i64 {
-    let store = manager.factor_store();
-    if let Ok(detail) = store.get_mining_range("1") {
-        return detail.range.id;
+    let store = manager.factor_service();
+    if let Ok(detail) = store.get_mining_arena("1") {
+        return detail.arena.id;
     }
     seed_range(&store, "default_range", "2024-01-05", "2024-12-31").id
 }
 
 fn mining_request(window_secs: u64, max_total_cost: Option<i64>) -> SubmitMiningJobRequest {
     SubmitMiningJobRequest {
-        mining_range_id: 1,
+        mining_arena_id: 1,
         title: Some("Mining test".into()),
         config_toml: Some(CONFIG.into()),
         config_path: None,
@@ -149,7 +149,7 @@ fn mining_request(window_secs: u64, max_total_cost: Option<i64>) -> SubmitMining
 fn submit(manager: &JobManager, window_secs: u64, max_total_cost: Option<i64>) -> Job {
     let range_id = ensure_default_range(manager);
     let mut req = mining_request(window_secs, max_total_cost);
-    req.mining_range_id = range_id;
+    req.mining_arena_id = range_id;
     manager.submit_mining_job(req).unwrap()
 }
 
@@ -541,7 +541,7 @@ fn deployed_jobs_v12_keeps_its_checksum_and_upgrades_background_statuses() {
     sqlite::migrate(
         &mut db,
         "factor",
-        &qsuite_factor_store::FACTOR_MIGRATIONS[..9],
+        &qsuite_factor_service::FACTOR_MIGRATIONS[..9],
     )
     .unwrap();
     sqlite::migrate(&mut db, "jobs", &JOBS_MIGRATIONS[..12]).unwrap();
@@ -596,7 +596,7 @@ fn manager_upgrades_populated_factor_v8_before_binding_v10_jobs() {
     sqlite::migrate(
         &mut db,
         "factor",
-        &qsuite_factor_store::FACTOR_MIGRATIONS[..8],
+        &qsuite_factor_service::FACTOR_MIGRATIONS[..8],
     )
     .unwrap();
     sqlite::migrate(&mut db, "jobs", &JOBS_MIGRATIONS[..10]).unwrap();
@@ -607,7 +607,7 @@ fn manager_upgrades_populated_factor_v8_before_binding_v10_jobs() {
     drop(db);
     let manager = JobManager::new(config).unwrap();
     let job = manager.store().get_job(42).unwrap();
-    assert_eq!(job.mining_range_id, 1);
+    assert_eq!(job.mining_arena_id, 1);
     assert_eq!(job.title, "existing");
     let db = Connection::open(path).unwrap();
     assert_eq!(
@@ -617,7 +617,7 @@ fn manager_upgrades_populated_factor_v8_before_binding_v10_jobs() {
             |r| r.get::<_, i32>(0)
         )
         .unwrap(),
-        qsuite_factor_store::CURRENT_DB_VERSION
+        qsuite_factor_service::CURRENT_DB_VERSION
     );
     assert!(db.prepare("SELECT 1 FROM studies s JOIN study_factors sf ON s.id=sf.study_id JOIN factors f ON f.id=sf.factor_id
        WHERE s.id=1 AND s.name='legacy_baseline' AND sf.status='accepted' AND f.id=17 AND f.canonical_hash='canonical'").unwrap().exists([]).unwrap());
@@ -652,11 +652,11 @@ fn jobs_share_the_database_with_factor_and_backtest_stores() {
         let db_path = config.layout.db_path();
         let manager = jobs_first.then(|| JobManager::new(config.clone()).unwrap());
         let backtests = backtest_first.then(|| BacktestStore::open_cli(&db_path).unwrap());
-        let factors = FactorStore::open_pool_default(db_path.clone()).unwrap();
+        let factors = FactorService::open_pool_default(db_path.clone()).unwrap();
         seed_study(&factors, "default");
         let range = seed_range(&factors, "default_range", "2024-01-05", "2024-12-31");
         let run = factors
-            .create_mining_run_in_range(
+            .create_mining_run_in_arena(
                 range.id,
                 CreateMiningRunInput {
                     model: "deepseek-flash",
@@ -729,83 +729,88 @@ fn jobs_share_the_database_with_factor_and_backtest_stores() {
                 (
                     "factor",
                     14,
-                    qsuite_factor_store::FACTOR_MIGRATIONS[13].name
+                    qsuite_factor_service::FACTOR_MIGRATIONS[13].name
                 ),
                 (
                     "factor",
                     15,
-                    qsuite_factor_store::FACTOR_MIGRATIONS[14].name
+                    qsuite_factor_service::FACTOR_MIGRATIONS[14].name
                 ),
                 (
                     "factor",
                     16,
-                    qsuite_factor_store::FACTOR_MIGRATIONS[15].name
+                    qsuite_factor_service::FACTOR_MIGRATIONS[15].name
                 ),
                 (
                     "factor",
                     17,
-                    qsuite_factor_store::FACTOR_MIGRATIONS[16].name
+                    qsuite_factor_service::FACTOR_MIGRATIONS[16].name
                 ),
                 ("factor", 18, "converge_factor_tasks"),
                 (
                     "factor",
                     19,
-                    qsuite_factor_store::FACTOR_MIGRATIONS[18].name
+                    qsuite_factor_service::FACTOR_MIGRATIONS[18].name
                 ),
                 (
                     "factor",
                     20,
-                    qsuite_factor_store::FACTOR_MIGRATIONS[19].name
+                    qsuite_factor_service::FACTOR_MIGRATIONS[19].name
                 ),
                 (
                     "factor",
                     21,
-                    qsuite_factor_store::FACTOR_MIGRATIONS[20].name
+                    qsuite_factor_service::FACTOR_MIGRATIONS[20].name
                 ),
                 (
                     "factor",
                     22,
-                    qsuite_factor_store::FACTOR_MIGRATIONS[21].name
+                    qsuite_factor_service::FACTOR_MIGRATIONS[21].name
                 ),
                 (
                     "factor",
                     23,
-                    qsuite_factor_store::FACTOR_MIGRATIONS[22].name
+                    qsuite_factor_service::FACTOR_MIGRATIONS[22].name
                 ),
                 (
                     "factor",
                     24,
-                    qsuite_factor_store::FACTOR_MIGRATIONS[23].name
+                    qsuite_factor_service::FACTOR_MIGRATIONS[23].name
                 ),
                 (
                     "factor",
                     25,
-                    qsuite_factor_store::FACTOR_MIGRATIONS[24].name
+                    qsuite_factor_service::FACTOR_MIGRATIONS[24].name
                 ),
                 (
                     "factor",
                     26,
-                    qsuite_factor_store::FACTOR_MIGRATIONS[25].name
+                    qsuite_factor_service::FACTOR_MIGRATIONS[25].name
                 ),
                 (
                     "factor",
                     27,
-                    qsuite_factor_store::FACTOR_MIGRATIONS[26].name
+                    qsuite_factor_service::FACTOR_MIGRATIONS[26].name
                 ),
                 (
                     "factor",
                     28,
-                    qsuite_factor_store::FACTOR_MIGRATIONS[27].name
+                    qsuite_factor_service::FACTOR_MIGRATIONS[27].name
                 ),
                 (
                     "factor",
                     29,
-                    qsuite_factor_store::FACTOR_MIGRATIONS[28].name
+                    qsuite_factor_service::FACTOR_MIGRATIONS[28].name
                 ),
                 (
                     "factor",
                     30,
-                    qsuite_factor_store::FACTOR_MIGRATIONS[29].name
+                    qsuite_factor_service::FACTOR_MIGRATIONS[29].name
+                ),
+                (
+                    "factor",
+                    31,
+                    qsuite_factor_service::FACTOR_MIGRATIONS[30].name
                 ),
                 ("jobs", 1, "init_jobs"),
                 ("jobs", 2, "storage_alerts"),
@@ -826,6 +831,7 @@ fn jobs_share_the_database_with_factor_and_backtest_stores() {
                 ("jobs", 17, "task_resource_waits"),
                 ("jobs", 18, "semantic_mining_jobs_and_defaults"),
                 ("jobs", 19, "global_mining_range_jobs"),
+                ("jobs", 20, "rename_mining_range_to_arena"),
                 ("tasks", 1, "init_tasks"),
                 ("tasks", 2, "task_submitted_by"),
                 ("tasks", 3, "normalize_wait_reason_and_curation_stage"),
@@ -2045,7 +2051,7 @@ async fn codex_jobs_start_without_blocking_openai_jobs() {
             config_toml: Some("[llm]".into()),
             ..mining_request(3600, Some(1))
         };
-        req.mining_range_id = ensure_default_range(&manager);
+        req.mining_arena_id = ensure_default_range(&manager);
         manager.submit_mining_job(req).unwrap()
     };
     let first = enqueue();
@@ -2085,9 +2091,9 @@ mod worker;
 const COMBINE_TIMEOUT: Duration = Duration::from_secs(30);
 
 async fn wait_combine(
-    store: &FactorStore,
+    store: &FactorService,
     id: i64,
-    condition: impl Fn(&qsuite_factor_store::StudyCombineRunRecord) -> bool,
+    condition: impl Fn(&qsuite_factor_service::StudyCombineRunRecord) -> bool,
 ) {
     timeout(COMBINE_TIMEOUT, async {
         loop {
@@ -2106,8 +2112,8 @@ async fn wait_combine(
     });
 }
 
-fn combine_study(store: &FactorStore) -> qsuite_factor_store::StudyRecord {
-    use qsuite_factor_store::*;
+fn combine_study(store: &FactorService) -> qsuite_factor_service::StudyRecord {
+    use qsuite_factor_service::*;
     let study = store
         .create_study(CreateStudyInput {
             market: "cn_a",
@@ -2121,7 +2127,7 @@ fn combine_study(store: &FactorStore) -> qsuite_factor_store::StudyRecord {
             neutralize: "none",
             exec_price: "open",
             ignore_discovery_watermark: false,
-            holdout_policy: qsuite_factor_store::HoldoutCombinePolicy::default(),
+            holdout_policy: qsuite_factor_service::HoldoutCombinePolicy::default(),
             set_default: true,
             segments: &[StudySegmentInput {
                 name: "training".into(),
@@ -2141,16 +2147,36 @@ fn combine_study(store: &FactorStore) -> qsuite_factor_store::StudyRecord {
         })
         .unwrap();
     for expr in ["open", "close"] {
-        store
-            .create_factor(CreateFactorInput {
+        let checked = qsuite_factor::compile_expr(
+            qsuite_core::MarketDomain::CnA,
+            &format!("[steps]\noutput = '{expr}'"),
+        )
+        .unwrap();
+        let outcome = store
+            .create_factor(qsuite_factor_service::CreateFactorCmd {
+                market: qsuite_core::MarketDomain::CnA,
                 name: None,
                 description: None,
-                expr_toml: &format!("[steps]\noutput = '{expr}'"),
-                parents: &[],
-                source: FactorSource::Manual,
-                source_model: None,
-                is_composite: false,
+                definition: qsuite_factor_service::FactorDefinition::Expr {
+                    checked: &checked,
+                    parents: &[],
+                },
+                origin: qsuite_factor_service::FactorCreateOrigin::Manual { watermark: None },
+                on_duplicate: qsuite_factor_service::DuplicatePolicy::RejectExisting,
             })
+            .unwrap();
+        let id = match outcome {
+            qsuite_factor_service::CreateFactorOutcome::Created { factor }
+            | qsuite_factor_service::CreateFactorOutcome::ReusedExisting { factor, .. } => {
+                factor.id
+            }
+        };
+        store
+            .attach_factor_to_study(
+                study.id,
+                id,
+                qsuite_factor_service::StudyFactorOrigin::Manual,
+            )
             .unwrap();
     }
     Connection::open(store.path())
@@ -2165,9 +2191,9 @@ fn combine_study(store: &FactorStore) -> qsuite_factor_store::StudyRecord {
 
 #[tokio::test]
 async fn combine_spill_failure_before_first_fold_reaches_only_the_owning_study() {
-    use qsuite_factor_store::StudyCombineRunStatus;
+    use qsuite_factor_service::StudyCombineRunStatus;
     let (_dir, cfg) = remote_fixture();
-    let store = FactorStore::open_pool_default(cfg.layout.db_path()).unwrap();
+    let store = FactorService::open_pool_default(cfg.layout.db_path()).unwrap();
     combine_study(&store);
     let run = store
         .create_study_combine_run(Some("fifo"), &Default::default())
@@ -2250,11 +2276,11 @@ async fn combine_spill_failure_before_first_fold_reaches_only_the_owning_study()
 
 #[tokio::test]
 async fn combine_scheduler_runs_recovery_cancellation_evaluation_and_backoff() {
-    use qsuite_factor_store::*;
+    use qsuite_factor_service::*;
     let (_dir, mut cfg) = fixture(|_| panic!("unexpected wave"));
     cfg.qworker_bin = worker::binary();
     market::fixture(&cfg.layout.market_dir(), 40);
-    let store = FactorStore::open_pool_default(cfg.layout.db_path()).unwrap();
+    let store = FactorService::open_pool_default(cfg.layout.db_path()).unwrap();
     let study = combine_study(&store);
     for id in 1..=3 {
         let mut input = CreateStudyCombineRunInput::default();
@@ -2399,8 +2425,8 @@ async fn combine_scheduler_runs_recovery_cancellation_evaluation_and_backoff() {
     );
 }
 
-fn seed_study(store: &FactorStore, name: &str) -> qsuite_factor_store::StudyRecord {
-    use qsuite_factor_store::*;
+fn seed_study(store: &FactorService, name: &str) -> qsuite_factor_service::StudyRecord {
+    use qsuite_factor_service::*;
     store
         .create_study(CreateStudyInput {
             market: "cn_a",
@@ -2414,7 +2440,7 @@ fn seed_study(store: &FactorStore, name: &str) -> qsuite_factor_store::StudyReco
             neutralize: "none",
             exec_price: "open",
             ignore_discovery_watermark: false,
-            holdout_policy: qsuite_factor_store::HoldoutCombinePolicy::default(),
+            holdout_policy: qsuite_factor_service::HoldoutCombinePolicy::default(),
             set_default: false,
             segments: &[StudySegmentInput {
                 name: "Mining".into(),
@@ -2433,13 +2459,13 @@ fn seed_study(store: &FactorStore, name: &str) -> qsuite_factor_store::StudyReco
 fn study_jobs_snapshot_filter_and_cancel() {
     let (_dir, cfg) = fixture(|_| 1);
     let manager = JobManager::new(cfg).unwrap();
-    let store = FactorStore::open_pool_default(manager.layout().db_path()).unwrap();
+    let store = FactorService::open_pool_default(manager.layout().db_path()).unwrap();
     let a = seed_range(&store, "range_a", "2024-01-05", "2024-06-30");
     let b = seed_range(&store, "range_b", "2024-01-05", "2024-12-31");
     let default_job = submit(&manager, 3600, None);
-    assert_eq!(default_job.mining_range_id, a.id);
+    assert_eq!(default_job.mining_arena_id, a.id);
     let request = || SubmitMiningJobRequest {
-        mining_range_id: b.id,
+        mining_arena_id: b.id,
         config_toml: Some("[llm]\n[eval]\nstart_date='2000-01-01'\nend_date='2030-01-01'".into()),
         ..mining_request(3600, None)
     };
@@ -2450,11 +2476,11 @@ fn study_jobs_snapshot_filter_and_cancel() {
     assert_eq!(eval["benchmark"].as_str(), Some("000300.SH"));
     assert_eq!(eval["end_date"].as_str(), Some("2024-12-31"));
     assert_eq!(
-        manager.job_counts_in_range(Some(b.id)).unwrap()[&JobStatus::Queued],
+        manager.job_counts_in_arena(Some(b.id)).unwrap()[&JobStatus::Queued],
         1
     );
     let listed = manager
-        .list_jobs_in_range(
+        .list_jobs_in_arena(
             Some(b.id),
             None,
             None,
@@ -2467,7 +2493,7 @@ fn study_jobs_snapshot_filter_and_cancel() {
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0].id, job.id);
     assert_eq!(
-        manager.cancel_range_jobs(b.id).unwrap()[0].status,
+        manager.cancel_arena_jobs(b.id).unwrap()[0].status,
         JobStatus::Cancelled
     );
     assert_eq!(
@@ -2475,10 +2501,10 @@ fn study_jobs_snapshot_filter_and_cancel() {
         JobStatus::Queued
     );
     manager
-        .update_mining_range(
+        .update_mining_arena(
             "range_b",
-            qsuite_factor_store::UpdateMiningRangeInput {
-                status: Some(qsuite_factor_store::MiningRangeStatus::Archived),
+            qsuite_factor_service::UpdateMiningArenaInput {
+                status: Some(qsuite_factor_service::MiningArenaStatus::Archived),
                 ..Default::default()
             },
         )
@@ -2493,8 +2519,8 @@ fn study_jobs_snapshot_filter_and_cancel() {
     store
         .update_study(
             "a",
-            qsuite_factor_store::UpdateStudyInput {
-                status: Some(qsuite_factor_store::StudyStatus::Voided),
+            qsuite_factor_service::UpdateStudyInput {
+                status: Some(qsuite_factor_service::StudyStatus::Voided),
                 ..Default::default()
             },
         )
@@ -2502,7 +2528,7 @@ fn study_jobs_snapshot_filter_and_cancel() {
     assert!(store.resolve_study(None).is_err());
 }
 
-use qsuite_factor_store::{StudySeedRunRecord, StudySeedRunStatus};
+use qsuite_factor_service::{StudySeedRunRecord, StudySeedRunStatus};
 use qsuite_worker_proto::{
     ws::{WebSocket, WsMessage},
     *,
@@ -2522,9 +2548,9 @@ fn remote_fixture() -> (TempDir, JobsConfig) {
     (dir, cfg)
 }
 
-fn seed_fixture() -> (TempDir, JobManager, FactorStore, i64) {
+fn seed_fixture() -> (TempDir, JobManager, FactorService, i64) {
     let (dir, cfg) = remote_fixture();
-    let store = FactorStore::open_pool_default(cfg.layout.db_path()).unwrap();
+    let store = FactorService::open_pool_default(cfg.layout.db_path()).unwrap();
     seed_study(&store, "seed");
     let run = store
         .create_study_seed_run(Some("seed"), &Default::default())
@@ -2638,7 +2664,7 @@ async fn seed_reply(ws: &mut WebSocket<TcpStream>, req_id: u64, success: bool) {
 }
 
 async fn wait_seed(
-    store: &FactorStore,
+    store: &FactorService,
     id: i64,
     condition: impl Fn(&StudySeedRunRecord) -> bool,
 ) -> StudySeedRunRecord {
@@ -2878,7 +2904,7 @@ fn site_resource_overrides_validate_merge_and_survive_restart() {
     assert_eq!(manager.site_settings().state_version, updated.state_version);
     apply(serde_json::json!({"field_cache_mb":0})).unwrap();
     drop(manager);
-    let current = JobManager::new(cfg).unwrap().site_settings();
+    let current = JobManager::new(cfg.clone()).unwrap().site_settings();
     assert!(current.local_enabled);
     assert_eq!(current.max_active_tasks, 7);
     assert_eq!(current.compute_threads, Some(3));
@@ -2886,6 +2912,39 @@ fn site_resource_overrides_validate_merge_and_survive_restart() {
     assert_eq!(current.field_cache_mb, Some(0));
     assert_eq!(current.dedup_panel_cache_mb, Some(200));
     assert_eq!(current.idle_timeout_secs, 9);
+
+    // `curation_anchors` validation and persistence round-trip.
+    let mut bad_anchors = current.curation_anchors;
+    bad_anchors.cn_a_stock.start_date = "2025-01-01".parse().unwrap();
+    bad_anchors.cn_a_stock.end_date = "2024-01-01".parse().unwrap();
+    let manager2 = JobManager::new(cfg.clone()).unwrap();
+    assert!(
+        manager2
+            .update_site_settings(
+                serde_json::from_value(serde_json::json!({
+                    "curation_anchors": bad_anchors
+                }))
+                .unwrap()
+            )
+            .is_err()
+    );
+    let mut good_anchors = current.curation_anchors;
+    good_anchors.cn_a_stock.start_date = "2023-01-01".parse().unwrap();
+    good_anchors.cn_a_stock.end_date = "2024-06-30".parse().unwrap();
+    good_anchors.cn_a_etf.start_date = "2023-02-01".parse().unwrap();
+    good_anchors.cn_a_etf.end_date = "2024-05-31".parse().unwrap();
+    let saved = manager2
+        .update_site_settings(
+            serde_json::from_value(serde_json::json!({
+                "curation_anchors": good_anchors
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    assert_eq!(saved.curation_anchors, good_anchors);
+    drop(manager2);
+    let reloaded = JobManager::new(cfg).unwrap().site_settings();
+    assert_eq!(reloaded.curation_anchors, good_anchors);
 }
 
 #[tokio::test]
@@ -2939,7 +2998,7 @@ async fn seed_zero_capacity_shutdown_preserves_running_attempt() {
     let (_dir, manager, store, id) = seed_fixture();
     let (stop, task) = scheduler(&manager);
     wait_seed(&store, id, |r| {
-        r.resume_count == 1 && r.phase == qsuite_factor_store::StudySeedRunPhase::Selecting
+        r.resume_count == 1 && r.phase == qsuite_factor_service::StudySeedRunPhase::Selecting
     })
     .await;
     stop_scheduler(stop, task).await;
@@ -3023,10 +3082,10 @@ fn study_detail_snapshot_and_conversations_cte_wave_counts() {
     let (_dir, config) = fixture(|_| 1);
     let manager = JobManager::new(config).unwrap();
     let store = manager.store();
-    let factors = qsuite_factor_store::FactorStore::from_pool(manager.db_pool().clone());
+    let factors = qsuite_factor_service::FactorService::from_pool(manager.db_pool().clone());
     let range = seed_range(&factors, "cte_range", "2024-01-02", "2024-06-28");
     let study = factors
-        .create_study(qsuite_factor_store::CreateStudyInput {
+        .create_study(qsuite_factor_service::CreateStudyInput {
             market: "cn_a",
             bar_interval: "1d",
             fee_bps: 0.0,
@@ -3038,29 +3097,29 @@ fn study_detail_snapshot_and_conversations_cte_wave_counts() {
             neutralize: "sector",
             exec_price: "open",
             segments: &[
-                qsuite_factor_store::StudySegmentInput {
+                qsuite_factor_service::StudySegmentInput {
                     name: "train".into(),
                     start_date: "2024-01-02".into(),
                     end_date: Some("2024-06-28".into()),
                 },
-                qsuite_factor_store::StudySegmentInput {
+                qsuite_factor_service::StudySegmentInput {
                     name: "holdout".into(),
                     start_date: "2024-07-01".into(),
                     end_date: Some("2024-12-31".into()),
                 },
             ],
             phases: &[
-                qsuite_factor_store::StudyPhaseBinding {
-                    phase_kind: qsuite_factor_store::PhaseKind::FactorScreening,
+                qsuite_factor_service::StudyPhaseBinding {
+                    phase_kind: qsuite_factor_service::PhaseKind::FactorScreening,
                     segment_seq: 1,
                 },
-                qsuite_factor_store::StudyPhaseBinding {
-                    phase_kind: qsuite_factor_store::PhaseKind::HoldoutAudit,
+                qsuite_factor_service::StudyPhaseBinding {
+                    phase_kind: qsuite_factor_service::PhaseKind::HoldoutAudit,
                     segment_seq: 2,
                 },
             ],
             ignore_discovery_watermark: false,
-            holdout_policy: qsuite_factor_store::HoldoutCombinePolicy::default(),
+            holdout_policy: qsuite_factor_service::HoldoutCombinePolicy::default(),
             set_default: false,
         })
         .unwrap();
@@ -3073,7 +3132,7 @@ fn study_detail_snapshot_and_conversations_cte_wave_counts() {
 
     let mut req0 = mining_request(3600, None);
     req0.config_toml = Some("[llm]\n[eval]\nuniverse='all-stock'\n".into());
-    req0.mining_range_id = range.id;
+    req0.mining_arena_id = range.id;
     let job0 = manager.submit_mining_job(req0).unwrap();
     // Seed a study-scoped task so active_task_counts reflects study ownership (mining jobs are global).
     manager
@@ -3121,7 +3180,7 @@ fn study_detail_snapshot_and_conversations_cte_wave_counts() {
                 [job1.id],
             )?;
             tx.execute(
-                "INSERT INTO mining_runs(id,mining_range_id,model,endpoint,config_hash,config_toml,status,started_at,updated_at)
+                "INSERT INTO mining_runs(id,mining_arena_id,model,endpoint,config_hash,config_toml,status,started_at,updated_at)
                  VALUES(9002,1,'m','http://x','h','','running','2026-01-01T00:01:00Z','2026-01-01T00:01:00Z')",
                 [],
             )?;
@@ -3129,7 +3188,7 @@ fn study_detail_snapshot_and_conversations_cte_wave_counts() {
                 "UPDATE jobs SET current_run_id=9002, waves_completed=1 WHERE task_id=?1",
                 [job1.id],
             )?;
-            Ok::<_, rusqlite::Error>(())
+            Ok::<_, qsuite_jobs::JobsError>(())
         })
         .unwrap();
     let conv1 = store.list_job_conversations(job1.id).unwrap();
@@ -3154,7 +3213,7 @@ fn study_detail_snapshot_and_conversations_cte_wave_counts() {
         .db_pool()
         .write_tx(|tx| {
             tx.execute(
-                "INSERT INTO mining_runs(id,mining_range_id,model,endpoint,config_hash,config_toml,status,started_at,updated_at)
+                "INSERT INTO mining_runs(id,mining_arena_id,model,endpoint,config_hash,config_toml,status,started_at,updated_at)
                  VALUES(8001,1,'shared','http://x','h','','completed','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')",
                 [],
             )?;
@@ -3176,7 +3235,7 @@ fn study_detail_snapshot_and_conversations_cte_wave_counts() {
                 "UPDATE jobs SET current_run_id=8001, waves_completed=32 WHERE task_id=?1",
                 [job32.id],
             )?;
-            Ok::<_, rusqlite::Error>(())
+            Ok::<_, qsuite_jobs::JobsError>(())
         })
         .unwrap();
     let conv32 = store.list_job_conversations(job32.id).unwrap();
@@ -3232,7 +3291,7 @@ fn legacy_site_settings_migration_preserves_backup_and_never_maps_slots_to_max_a
                      ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json, updated_at=excluded.updated_at",
                     [raw],
                 )?;
-                Ok::<_, rusqlite::Error>(())
+                Ok::<_, qsuite_jobs::JobsError>(())
             })
             .unwrap();
         drop(store);
@@ -3336,7 +3395,7 @@ fn task_migration_v3_normalizes_waits_and_recovers_curation_stage() {
             "UPDATE tasks SET wait_reason='原始未知中文原因' WHERE task_id=?1",
             [ids.1],
         )?;
-        Ok::<_, rusqlite::Error>(())
+        Ok::<_, qsuite_jobs::JobsError>(())
     })
     .unwrap();
     assert_eq!(
@@ -3359,7 +3418,7 @@ fn jobs_v18_upgrades_job_configs_and_saves_redacted_defaults_backup() {
     // Re-run upgrade_jobs_v18_in via initialize_shared_database only when v18 is pending;
     // since v19 is already applied, delete v19 record or invoke directly in the test below.
     conn.execute(
-        "DELETE FROM schema_migrations WHERE namespace = 'jobs' AND version = 19",
+        "DELETE FROM schema_migrations WHERE namespace = 'jobs' AND version >= 19",
         [],
     )
     .unwrap();
@@ -3375,13 +3434,13 @@ fn jobs_v18_upgrades_job_configs_and_saves_redacted_defaults_backup() {
         })
         .unwrap();
     conn.execute(
-        "INSERT INTO mining_ranges(id, market, bar_interval, fee_bps, name, description, universe, benchmark, min_list_days, neutralize, exec_price, start_date, end_date, status, created_at, updated_at)
+        "INSERT INTO mining_arenas(id, market, bar_interval, fee_bps, name, description, universe, benchmark, min_list_days, neutralize, exec_price, start_date, end_date, status, created_at, updated_at)
          VALUES (1, 'cn_a', '1d', 0.0, 'v18_range', '', 'all-stock', '000300.SH', 60, 'sector', 'open', '2024-01-01', '2024-12-31', 'active', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
         [],
     )
     .unwrap();
     conn.execute(
-        "INSERT INTO jobs(task_id, model_id, mining_range_id, pricing_model, currency, max_cost_per_factor, window_secs, config_toml)
+        "INSERT INTO jobs(task_id, model_id, mining_arena_id, pricing_model, currency, max_cost_per_factor, window_secs, config_toml)
          VALUES (1, ?1, 1, 'm', 'CNY', '0', 3600, ?2)",
         rusqlite::params![
             model_id,
@@ -3436,9 +3495,9 @@ fn jobs_v18_upgrades_job_configs_and_saves_redacted_defaults_backup() {
 fn seed_auto_curate_single_slot_shares_curation_and_isolates_cancel() {
     let (_dir, cfg) = fixture(|_| 1);
     let manager = JobManager::new(cfg).unwrap();
-    let factors = manager.factor_store();
+    let factors = manager.factor_service();
     let study = factors
-        .create_study(qsuite_factor_store::CreateStudyInput {
+        .create_study(qsuite_factor_service::CreateStudyInput {
             market: "cn_a",
             bar_interval: "1d",
             fee_bps: 0.0,
@@ -3450,35 +3509,51 @@ fn seed_auto_curate_single_slot_shares_curation_and_isolates_cancel() {
             neutralize: "none",
             exec_price: "open",
             ignore_discovery_watermark: false,
-            holdout_policy: qsuite_factor_store::HoldoutCombinePolicy::default(),
+            holdout_policy: qsuite_factor_service::HoldoutCombinePolicy::default(),
             set_default: false,
-            segments: &[qsuite_factor_store::StudySegmentInput {
+            segments: &[qsuite_factor_service::StudySegmentInput {
                 name: "train".into(),
                 start_date: "2024-01-03".into(),
                 end_date: None,
             }],
-            phases: &[qsuite_factor_store::StudyPhaseBinding {
-                phase_kind: qsuite_factor_store::PhaseKind::FactorScreening,
+            phases: &[qsuite_factor_service::StudyPhaseBinding {
+                phase_kind: qsuite_factor_service::PhaseKind::FactorScreening,
                 segment_seq: 1,
             }],
         })
         .unwrap();
     // Add an uncurated expression factor so auto_curate=true creates a managed TaskKind::Curation.
-    factors
-        .create_factor(qsuite_factor_store::CreateFactorInput {
-            expr_toml: "[steps]\noutput = 'close'",
+    let pending_checked =
+        qsuite_factor::compile_expr(qsuite_core::MarketDomain::CnA, "[steps]\noutput = 'close'")
+            .unwrap();
+    let pending_outcome = factors
+        .create_factor(qsuite_factor_service::CreateFactorCmd {
+            market: qsuite_core::MarketDomain::CnA,
             name: Some("f_pending"),
             description: None,
-            parents: &[],
-            source: qsuite_factor_store::FactorSource::Manual,
-            source_model: None,
-            is_composite: false,
+            definition: qsuite_factor_service::FactorDefinition::Expr {
+                checked: &pending_checked,
+                parents: &[],
+            },
+            origin: qsuite_factor_service::FactorCreateOrigin::Manual { watermark: None },
+            on_duplicate: qsuite_factor_service::DuplicatePolicy::RejectExisting,
         })
+        .unwrap();
+    let pending_id = match pending_outcome {
+        qsuite_factor_service::CreateFactorOutcome::Created { factor }
+        | qsuite_factor_service::CreateFactorOutcome::ReusedExisting { factor, .. } => factor.id,
+    };
+    factors
+        .attach_factor_to_study(
+            study.id,
+            pending_id,
+            qsuite_factor_service::StudyFactorOrigin::Manual,
+        )
         .unwrap();
     let seed = factors
         .create_study_seed_run(
             Some(&study.name),
-            &qsuite_factor_store::StudySeedOptions { auto_curate: true },
+            &qsuite_factor_service::StudySeedOptions { auto_curate: true },
         )
         .unwrap();
     // On single slot, claim_next_task must claim prerequisite curation, NOT the waiting seed.
@@ -3527,9 +3602,13 @@ fn v22_jobs_v18_full_upgrade_preserves_tasks_checkpoints_and_dual_track_gru() {
     qsuite_jobs::store::initialize_shared_database(&mut db, None, true).unwrap();
     db.execute_batch(
         "PRAGMA foreign_keys = OFF;
+         DROP VIEW IF EXISTS accepted_attempt_fitness;
          DROP TRIGGER IF EXISTS trg_mining_range_factors_accepted_expr_insert;
          DROP TRIGGER IF EXISTS trg_mining_range_factors_accepted_expr_update;
          DROP TRIGGER IF EXISTS trg_mining_range_factors_accepted_expr_delete;
+         DROP TRIGGER IF EXISTS trg_mining_arena_factors_accepted_expr_insert;
+         DROP TRIGGER IF EXISTS trg_mining_arena_factors_accepted_expr_update;
+         DROP TRIGGER IF EXISTS trg_mining_arena_factors_accepted_expr_delete;
          DROP TRIGGER IF EXISTS trg_factors_accepted_expr_update;
          DROP INDEX IF EXISTS idx_factors_discovery_end;
          DROP INDEX IF EXISTS idx_factor_combine_seg_models_blob;
@@ -3544,6 +3623,7 @@ fn v22_jobs_v18_full_upgrade_preserves_tasks_checkpoints_and_dual_track_gru() {
          ALTER TABLE factor_combine_specs DROP COLUMN extra_factors_json;
          ALTER TABLE factor_combine_specs RENAME TO factor_lgbm_specs;
          ALTER TABLE factors DROP COLUMN discovery_end_date;
+         ALTER TABLE factors ADD COLUMN is_composite INTEGER NOT NULL DEFAULT 0;
          ALTER TABLE study_seed_runs DROP COLUMN firewall_blocked_count;
          DROP INDEX IF EXISTS idx_study_combine_runs_study_archived;
          DROP INDEX IF EXISTS idx_study_factor_sets_study_archived;
@@ -3551,8 +3631,10 @@ fn v22_jobs_v18_full_upgrade_preserves_tasks_checkpoints_and_dual_track_gru() {
          ALTER TABLE study_combine_runs DROP COLUMN archived_at;
          ALTER TABLE study_factor_sets DROP COLUMN tags_json;
          ALTER TABLE study_factor_sets DROP COLUMN archived_at;
+         DROP TABLE IF EXISTS mining_arena_factors;
          DROP TABLE IF EXISTS mining_range_factors;
          DROP TABLE IF EXISTS factor_eval_tasks;
+         DROP TABLE IF EXISTS mining_arenas;
          DROP TABLE IF EXISTS mining_ranges;
          DROP TABLE IF EXISTS mining_runs;
          CREATE TABLE mining_runs (
@@ -3631,8 +3713,73 @@ fn v22_jobs_v18_full_upgrade_preserves_tasks_checkpoints_and_dual_track_gru() {
          DROP TABLE IF EXISTS gp_mining_elites;
          DROP TABLE IF EXISTS gp_generation_stats;
          DROP TABLE IF EXISTS gp_mining_runs;
+         DROP TABLE IF EXISTS expr_candidates;
+         DROP TABLE IF EXISTS mining_arena_rejections;
+         DROP INDEX IF EXISTS idx_factor_curations_seed;
+         DROP INDEX IF EXISTS idx_factor_curations_oriented_h;
+         DROP INDEX IF EXISTS idx_factor_curations_canon_h;
+         DROP INDEX IF EXISTS idx_factor_curations_canonical;
+         DROP TABLE IF EXISTS factor_curations;
+         CREATE TABLE factor_curations (
+             factor_id INTEGER PRIMARY KEY REFERENCES factors(id) ON DELETE CASCADE,
+             curation_version INTEGER NOT NULL,
+             verdict TEXT NOT NULL CHECK (verdict IN (
+                 'keep', 'dup_algebraic', 'dup_rank_wrapper', 'dup_near_identical', 'dup_dense_param',
+                 'low_coverage', 'degenerate_ties', 'untradable_flicker', 'mixed_invalid', 'empirical_deadwood'
+             )),
+             manual_override TEXT CHECK (manual_override IN ('force_keep', 'force_skip')),
+             canonical_hash TEXT NOT NULL,
+             rank_equiv_hash TEXT NOT NULL,
+             skeleton_hash TEXT NOT NULL,
+             canonical_factor_id INTEGER REFERENCES factors(id),
+             canonical_corr REAL,
+             asset_scope TEXT NOT NULL CHECK (asset_scope IN ('universal','stock_only','etf_only','mixed_invalid')),
+             field_groups TEXT NOT NULL DEFAULT '',
+             has_outer_ind_neut INTEGER NOT NULL DEFAULT 0 CHECK (has_outer_ind_neut IN (0,1)),
+             has_standard_windows INTEGER NOT NULL DEFAULT 1 CHECK (has_standard_windows IN (0,1)),
+             ast_nodes INTEGER NOT NULL,
+             ast_depth INTEGER NOT NULL,
+             warmup_days INTEGER NOT NULL,
+             fp_config_hash TEXT,
+             evidence_start_date TEXT,
+             evidence_end_date TEXT,
+             coverage_ratio REAL,
+             max_tie_ratio REAL,
+             rank_autocorr_1d REAL,
+             anchor_max_abs_ic REAL,
+             curated_at TEXT NOT NULL,
+             CHECK (
+                 (verdict = 'keep' AND canonical_factor_id = factor_id)
+                 OR (verdict LIKE 'dup_%' AND canonical_factor_id IS NOT NULL AND canonical_factor_id != factor_id)
+                 OR (verdict != 'keep' AND verdict NOT LIKE 'dup_%' AND canonical_factor_id IS NULL)
+             )
+         );
+         DROP TABLE IF EXISTS factor_curation_runs;
+         CREATE TABLE factor_curation_runs (
+             id INTEGER PRIMARY KEY AUTOINCREMENT,
+             mode TEXT NOT NULL CHECK (mode IN ('incremental','full_rebuild')),
+             status TEXT NOT NULL DEFAULT 'completed' CHECK (status IN ('running','completed','failed')),
+             curation_version INTEGER NOT NULL,
+             stock_anchor_range TEXT NOT NULL,
+             etf_anchor_range TEXT,
+             stock_fp_hash TEXT NOT NULL,
+             etf_fp_hash TEXT,
+             scanned_from_id INTEGER NOT NULL,
+             scanned_to_id INTEGER NOT NULL,
+             scanned_count INTEGER NOT NULL,
+             kept_count INTEGER NOT NULL,
+             dup_count INTEGER NOT NULL,
+             low_quality_count INTEGER NOT NULL,
+             elapsed_ms INTEGER NOT NULL,
+             detail_json TEXT NOT NULL,
+             error_message TEXT,
+             started_at TEXT NOT NULL,
+             finished_at TEXT,
+             seed_run_id INTEGER REFERENCES study_seed_runs(task_id),
+             curation_task_id INTEGER REFERENCES curation_tasks(task_id)
+         );
          DELETE FROM schema_migrations WHERE namespace='factor' AND version>=23;
-         DELETE FROM schema_migrations WHERE namespace='jobs' AND version=19;
+         DELETE FROM schema_migrations WHERE namespace='jobs' AND version>=19;
          INSERT INTO studies(id,market,bar_interval,fee_bps,name,description,universe,benchmark,min_list_days,neutralize,exec_price,is_default,status,current_segment_seq,created_at,updated_at) VALUES
            (1,'cn_a','1d',0.0,'cna_s','','000300.SH','000300.SH',60,'industry','open',1,'active',1,'2025-01-01','2025-01-01'),
            (2,'crypto','1h',5.0,'btc_s','','BTCUSDT','BTCUSDT',0,'none','open',0,'active',2,'2025-01-01','2025-01-01');
@@ -3642,8 +3789,8 @@ fn v22_jobs_v18_full_upgrade_preserves_tasks_checkpoints_and_dual_track_gru() {
            (2,2,'C2','2024-07-01',NULL);
          INSERT INTO study_phases(study_id,phase_kind,segment_seq) VALUES
            (1,'factor_mining',1),(1,'factor_combine',1),(2,'factor_mining',1),(2,'factor_combine',2);
-         INSERT INTO factors(id,market,kind,name,expr_toml,expr_hash,source,created_at,updated_at) VALUES
-           (10,'cn_a','expr','f_expr','[steps]\noutput=\"close\"','h10','llm','2025-01-01','2025-01-01');
+         INSERT INTO factors(id,market,kind,name,expr_toml,expr_hash,canonical_hash,oriented_canonical_hash,source,created_at,updated_at) VALUES
+           (10,'cn_a','expr','f_expr','[steps]\noutput=\"close\"','h10','h10','h10','llm','2025-01-01','2025-01-01');
          INSERT INTO study_factors(study_id,factor_id,status,origin,added_at,updated_at) VALUES
            (1,10,'accepted','mined','2025-01-01','2025-01-01');
          INSERT INTO factor_evals(id,factor_id,eval_config_hash,market,bar_interval,fee_bps,data_latest_date,start_date,end_date,trading_days,universe,benchmark,min_list_days,neutralize,exec_price,truncation,decay,booksize,ic_horizon,param_overrides_json,ic_periods,excess_pnl,total_excess_return,ann_excess_return,ann_raw_return,max_drawdown,max_dd_days,win_days_ratio,avg_long_count,avg_pool_count,limit_up_blocked_count,limit_up_blocked_ratio,limit_down_blocked_count,suspended_blocked_count,detail_json,evaluated_at) VALUES
@@ -3673,7 +3820,7 @@ fn v22_jobs_v18_full_upgrade_preserves_tasks_checkpoints_and_dual_track_gru() {
     drop(db);
 
     let manager = JobManager::new(config.clone()).unwrap();
-    assert_eq!(manager.store().get_job(1).unwrap().mining_range_id, 1);
+    assert_eq!(manager.store().get_job(1).unwrap().mining_arena_id, 1);
     drop(manager);
     // Reopening an already-v23/v19 database must succeed without staged version errors.
     let manager = JobManager::new(config).unwrap();
@@ -3733,7 +3880,7 @@ fn detail_route_dispatches_factor_corr_and_score_export() {
     let (_dir, config) = fixture(|_| 1);
     let manager = JobManager::new(config).unwrap();
     manager
-        .factor_store()
+        .factor_service()
         .write_tx(|tx| {
             tx.execute_batch(
                 "INSERT INTO studies(id,name,market,bar_interval,description,universe,benchmark,min_list_days,neutralize,exec_price,current_segment_seq,status,is_default,created_at,updated_at)
@@ -3745,7 +3892,7 @@ fn detail_route_dispatches_factor_corr_and_score_export() {
                  VALUES(101,1,1,'expr','{\"kind\":\"factor_corr\"}','2026-01-01','2026-01-01'),
                        (102,1,1,'expr','{\"kind\":\"score_export\"}','2026-01-01','2026-01-01');",
             )?;
-            Ok::<_, qsuite_factor_store::FactorStoreError>(())
+            Ok::<_, qsuite_factor_service::FactorServiceError>(())
         })
         .unwrap();
     assert_eq!(
@@ -3756,4 +3903,687 @@ fn detail_route_dispatches_factor_corr_and_score_export() {
         manager.task_view(102).unwrap().detail_route,
         "/api/studies/1/factor-score-exports/fe_102"
     );
+}
+
+#[test]
+fn v30_jobs_v19_to_v31_jobs_v20_arena_migration_lossless() {
+    let (_dir, config) = fixture(|_| 1);
+    let db_path = config.layout.db_path();
+    std::fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+    let mut conn = rusqlite::Connection::open(&db_path).unwrap();
+    // Initialize fresh v31/v20 DB, then rewind strictly factor v31 -> v30 and jobs v20 -> v19.
+    qsuite_jobs::store::initialize_shared_database(&mut conn, Some(&config.layout), false).unwrap();
+    conn.execute_batch(
+        "PRAGMA foreign_keys = OFF;
+         DROP VIEW IF EXISTS accepted_attempt_fitness;
+         DROP TRIGGER IF EXISTS trg_mining_arena_factors_accepted_expr_insert;
+         DROP TRIGGER IF EXISTS trg_mining_arena_factors_accepted_expr_update;
+         DROP TRIGGER IF EXISTS trg_mining_arena_factors_accepted_expr_delete;
+         DROP TRIGGER IF EXISTS trg_factors_accepted_expr_update;
+         DROP TABLE IF EXISTS mining_arena_rejections;
+         DROP TABLE IF EXISTS expr_candidates;
+         ALTER TABLE factors ADD COLUMN is_composite INTEGER NOT NULL DEFAULT 0;
+         DROP INDEX IF EXISTS idx_mining_arenas_market;
+         DROP INDEX IF EXISTS idx_mining_arenas_status;
+         DROP INDEX IF EXISTS idx_mining_arenas_universe;
+         DROP TABLE IF EXISTS mining_arena_factors;
+         ALTER TABLE mining_arenas RENAME TO mining_ranges;
+         CREATE TABLE mining_range_factors (
+             range_id    INTEGER NOT NULL REFERENCES mining_ranges(id) ON DELETE CASCADE,
+             factor_id   INTEGER NOT NULL REFERENCES factors(id) ON DELETE CASCADE,
+             eval_id     INTEGER NOT NULL REFERENCES factor_evals(id),
+             status      TEXT NOT NULL CHECK (status IN ('accepted', 'rejected')),
+             status_note TEXT,
+             origin      TEXT NOT NULL CHECK (origin IN ('llm', 'gp', 'gru', 'manual')),
+             added_at    TEXT NOT NULL,
+             updated_at  TEXT NOT NULL,
+             PRIMARY KEY (range_id, factor_id)
+         );
+         DROP INDEX IF EXISTS jobs_arena;
+         ALTER TABLE jobs RENAME COLUMN mining_arena_id TO mining_range_id;
+         CREATE INDEX jobs_range ON jobs(mining_range_id, task_id);
+         DROP INDEX IF EXISTS idx_mining_runs_arena;
+         ALTER TABLE mining_runs RENAME COLUMN mining_arena_id TO mining_range_id;
+         CREATE INDEX idx_mining_runs_range ON mining_runs(mining_range_id, id DESC);
+         DROP INDEX IF EXISTS idx_gru_mining_runs_arena;
+         ALTER TABLE gru_mining_runs RENAME COLUMN mining_arena_id TO mining_range_id;
+         CREATE INDEX idx_gru_mining_runs_range ON gru_mining_runs(mining_range_id, task_id DESC);
+         DROP INDEX IF EXISTS idx_gp_mining_runs_arena;
+         ALTER TABLE gp_mining_runs RENAME COLUMN mining_arena_id TO mining_range_id;
+         CREATE INDEX idx_gp_mining_runs_range ON gp_mining_runs(mining_range_id, task_id DESC);
+         DROP INDEX IF EXISTS idx_factor_eval_tasks_arena;
+         ALTER TABLE factor_eval_tasks RENAME COLUMN mining_arena_id TO mining_range_id;
+         CREATE INDEX idx_factor_eval_tasks_range ON factor_eval_tasks(mining_range_id, task_id DESC);
+         CREATE VIEW accepted_attempt_fitness AS
+         SELECT a.run_id, a.round_no, r.mining_range_id, e.fitness
+         FROM mining_attempts a
+         JOIN mining_runs r ON r.id = a.run_id
+         JOIN mining_range_factors rf ON rf.range_id = r.mining_range_id AND rf.factor_id = a.factor_id
+         JOIN factor_evals e ON e.id = rf.eval_id
+         WHERE a.outcome = 'accepted';
+         DROP INDEX IF EXISTS idx_factor_curations_seed;
+         DROP INDEX IF EXISTS idx_factor_curations_oriented_h;
+         DROP INDEX IF EXISTS idx_factor_curations_canon_h;
+         DROP INDEX IF EXISTS idx_factor_curations_canonical;
+         DROP TABLE IF EXISTS factor_curations;
+         CREATE TABLE factor_curations (
+             factor_id INTEGER PRIMARY KEY REFERENCES factors(id) ON DELETE CASCADE,
+             curation_version INTEGER NOT NULL,
+             verdict TEXT NOT NULL CHECK (verdict IN (
+                 'keep', 'dup_algebraic', 'dup_rank_wrapper', 'dup_near_identical', 'dup_dense_param',
+                 'low_coverage', 'degenerate_ties', 'untradable_flicker', 'mixed_invalid', 'empirical_deadwood'
+             )),
+             manual_override TEXT CHECK (manual_override IN ('force_keep', 'force_skip')),
+             canonical_hash TEXT NOT NULL,
+             rank_equiv_hash TEXT NOT NULL,
+             skeleton_hash TEXT NOT NULL,
+             canonical_factor_id INTEGER REFERENCES factors(id),
+             canonical_corr REAL,
+             asset_scope TEXT NOT NULL CHECK (asset_scope IN ('universal','stock_only','etf_only','mixed_invalid')),
+             field_groups TEXT NOT NULL DEFAULT '',
+             has_outer_ind_neut INTEGER NOT NULL DEFAULT 0 CHECK (has_outer_ind_neut IN (0,1)),
+             has_standard_windows INTEGER NOT NULL DEFAULT 1 CHECK (has_standard_windows IN (0,1)),
+             ast_nodes INTEGER NOT NULL,
+             ast_depth INTEGER NOT NULL,
+             warmup_days INTEGER NOT NULL,
+             fp_config_hash TEXT,
+             evidence_start_date TEXT,
+             evidence_end_date TEXT,
+             coverage_ratio REAL,
+             max_tie_ratio REAL,
+             rank_autocorr_1d REAL,
+             anchor_max_abs_ic REAL,
+             curated_at TEXT NOT NULL,
+             CHECK (
+                 (verdict = 'keep' AND canonical_factor_id = factor_id)
+                 OR (verdict LIKE 'dup_%' AND canonical_factor_id IS NOT NULL AND canonical_factor_id != factor_id)
+                 OR (verdict != 'keep' AND verdict NOT LIKE 'dup_%' AND canonical_factor_id IS NULL)
+             )
+         );
+         DROP TABLE IF EXISTS factor_curation_runs;
+         CREATE TABLE factor_curation_runs (
+             id INTEGER PRIMARY KEY AUTOINCREMENT,
+             mode TEXT NOT NULL CHECK (mode IN ('incremental','full_rebuild')),
+             status TEXT NOT NULL DEFAULT 'completed' CHECK (status IN ('running','completed','failed')),
+             curation_version INTEGER NOT NULL,
+             stock_anchor_range TEXT NOT NULL,
+             etf_anchor_range TEXT,
+             stock_fp_hash TEXT NOT NULL,
+             etf_fp_hash TEXT,
+             scanned_from_id INTEGER NOT NULL,
+             scanned_to_id INTEGER NOT NULL,
+             scanned_count INTEGER NOT NULL,
+             kept_count INTEGER NOT NULL,
+             dup_count INTEGER NOT NULL,
+             low_quality_count INTEGER NOT NULL,
+             elapsed_ms INTEGER NOT NULL,
+             detail_json TEXT NOT NULL,
+             error_message TEXT,
+             started_at TEXT NOT NULL,
+             finished_at TEXT,
+             seed_run_id INTEGER REFERENCES study_seed_runs(task_id),
+             curation_task_id INTEGER REFERENCES curation_tasks(task_id)
+         );
+         DELETE FROM schema_migrations WHERE (namespace='factor' AND version=31) OR (namespace='jobs' AND version=20);
+         PRAGMA foreign_keys = ON;",
+    )
+    .unwrap();
+    conn.execute_batch(
+        "INSERT INTO mining_ranges(id,market,bar_interval,fee_bps,name,description,universe,benchmark,min_list_days,neutralize,exec_price,start_date,end_date,status,created_at,updated_at)
+         VALUES(1,'cn_a','1d',0.0,'r_v30','','all-stock','000300.SH',60,'sector','open','2020-01-01','2024-12-31','active','2026-01-01','2026-01-01');
+         INSERT INTO factors(id,market,name,kind,expr_toml,expr_hash,canonical_hash,oriented_canonical_hash,source,is_composite,created_at,updated_at) VALUES
+           (1,'cn_a','f_llm','expr','[steps]
+output=''close''','h_llm','h_llm','oh_llm','llm',0,'2026-01-01','2026-01-01'),
+           (2,'cn_a','f_man','expr','[steps]
+output=''open''','h_man','h_man','oh_man','manual',0,'2026-01-01','2026-01-01'),
+           (3,'cn_a','f_dup','expr','[steps]
+output=''high''','h_dup','h_dup','oh_dup','manual',0,'2026-01-01','2026-01-01');
+         INSERT INTO factor_curations(factor_id,curation_version,verdict,manual_override,canonical_hash,rank_equiv_hash,skeleton_hash,canonical_factor_id,canonical_corr,asset_scope,ast_nodes,ast_depth,warmup_days,evidence_start_date,evidence_end_date,anchor_max_abs_ic,curated_at) VALUES
+           (1,1,'empirical_deadwood','force_keep','h_llm','r1','s1',NULL,NULL,'stock_only',1,1,0,'2024-01-01','2024-12-31',0.001,'2026-01-01'),
+           (2,1,'dup_rank_wrapper',NULL,'h_man','r2','s2',1,1.0,'stock_only',1,1,0,NULL,NULL,NULL,'2026-01-01'),
+           (3,1,'dup_algebraic',NULL,'h_dup','r3','s3',1,1.0,'stock_only',1,1,0,NULL,NULL,NULL,'2026-01-01');
+         INSERT INTO factor_curation_runs(id,mode,status,curation_version,stock_anchor_range,stock_fp_hash,scanned_from_id,scanned_to_id,scanned_count,kept_count,dup_count,low_quality_count,elapsed_ms,detail_json,started_at,finished_at) VALUES
+           (1,'incremental','completed',1,'2024-01-01..2024-12-31','fp_h1',1,3,3,1,1,1,50,'{}','2026-01-01','2026-01-01');
+         INSERT INTO factor_evals(id,factor_id,eval_config_hash,data_latest_date,start_date,end_date,trading_days,universe,benchmark,min_list_days,neutralize,exec_price,truncation,decay,booksize,ic_horizon,param_overrides_json,ic_periods,excess_pnl,total_excess_return,ann_excess_return,ann_raw_return,max_drawdown,max_dd_days,win_days_ratio,avg_long_count,avg_pool_count,limit_up_blocked_count,limit_up_blocked_ratio,limit_down_blocked_count,suspended_blocked_count,detail_json,evaluated_at)
+         VALUES
+           (10,1,'eh1','2024-12-31','2020-01-01','2024-12-31',10,'all-stock','000300.SH',60,'sector','open',0.08,0,1.0,1,'{}',10,0,0,0,0,0,0,0.5,5,10,0,0,0,0,'{}','2026-01-01'),
+           (11,2,'eh2','2024-12-31','2020-01-01','2024-12-31',10,'all-stock','000300.SH',60,'sector','open',0.08,0,1.0,1,'{}',10,0,0,0,0,0,0,0.5,5,10,0,0,0,0,'{}','2026-01-01');
+         INSERT INTO mining_range_factors(range_id,factor_id,eval_id,status,origin,added_at,updated_at) VALUES
+           (1,1,10,'accepted','llm','2026-01-01','2026-01-01'),
+           (1,2,11,'accepted','manual','2026-01-01','2026-01-01');
+         INSERT INTO tasks(task_id,kind,title,priority,status,created_at,enqueued_at,updated_at) VALUES
+           (1,'mining','m1',10,'completed','2026-01-01','2026-01-01','2026-01-01'),
+           (2,'gru','g1',10,'paused','2026-01-01','2026-01-01','2026-01-01'),
+           (3,'gp','gp1',10,'queued','2026-01-01','2026-01-01','2026-01-01');
+         INSERT INTO jobs(task_id,kind,mining_range_id,pricing_model,currency,max_cost_per_factor,window_secs,config_toml)
+         VALUES(1,'factor_mine',1,'m','CNY','1.0',3600,'');
+         INSERT INTO mining_runs(id,mining_range_id,model,endpoint,config_hash,config_toml,status,started_at,updated_at)
+         VALUES(1,1,'m','http://x','ch','','completed','2026-01-01','2026-01-01');
+         INSERT INTO mining_attempts(id,run_id,round_no,candidate_index,factor_id,raw_expr_toml,outcome,diagnostic_json,created_at)
+         VALUES(1,1,1,0,1,'[steps]
+output=''close''','accepted','{}','2026-01-01');
+         INSERT INTO gru_mining_runs(task_id,mining_range_id,config_hash,config_toml,trials_total,total_accepted)
+         VALUES(2,1,'gh','',1,0);
+         INSERT INTO gp_mining_runs(task_id,mining_range_id,name,config_hash,config_json,seed_mode,rng_seed,generations_total,generations_completed,population_size,created_at,updated_at)
+         VALUES(3,1,'gp1','ch','{}','random',42,1,0,10,'2026-01-01','2026-01-01');
+         INSERT INTO task_checkpoints(task_id,schema_version,commit_seq,cursor_json,updated_at)
+         VALUES(2,1,1,'{\"mining_range_id\":1,\"segment\":null,\"config_hash\":\"gh\",\"trials_total\":1}','2026-01-01');",
+    )
+    .unwrap();
+    qsuite_jobs::store::initialize_shared_database(&mut conn, Some(&config.layout), false).unwrap();
+
+    let fk_errs: i64 = conn
+        .query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(fk_errs, 0);
+    let arena_factors: Vec<i64> = conn
+        .prepare("SELECT factor_id FROM mining_arena_factors ORDER BY factor_id")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert_eq!(arena_factors, vec![1]); // manual dropped, llm preserved
+    let job_arena: i64 = conn
+        .query_row(
+            "SELECT mining_arena_id FROM jobs WHERE task_id=1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(job_arena, 1);
+    let view_cnt: i64 = conn
+        .query_row("SELECT COUNT(*) FROM accepted_attempt_fitness", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(view_cnt, 1);
+
+    // Verify lossless v30 -> v31 curation & curation_runs migration.
+    type CurationRow = (i64, i64, String, Option<String>, String, Option<i64>);
+    let cur_rows: Vec<CurationRow> = conn
+        .prepare("SELECT factor_id, curation_version, verdict, manual_override, oriented_canonical_hash, canonical_factor_id FROM factor_curations ORDER BY factor_id")
+        .unwrap()
+        .query_map([], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    let oriented = |raw: &str| {
+        qsuite_factor::compile_expr(
+            qsuite_core::MarketDomain::CnA,
+            &format!("[steps]\noutput='{raw}'"),
+        )
+        .unwrap()
+        .oriented_canonical_hash
+    };
+    assert_eq!(
+        cur_rows,
+        vec![
+            (
+                1,
+                0,
+                "keep".into(),
+                Some("force_keep".into()),
+                oriented("close"),
+                Some(1)
+            ),
+            (2, 0, "keep".into(), None, oriented("open"), Some(2)),
+            (
+                3,
+                1,
+                "dup_algebraic".into(),
+                None,
+                oriented("high"),
+                Some(1)
+            ),
+        ]
+    );
+    let (run_market, run_anchors_raw): (String, String) = conn
+        .query_row(
+            "SELECT market, anchor_config_json FROM factor_curation_runs WHERE id=1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(run_market, "cn_a");
+    let run_anchors: serde_json::Value = serde_json::from_str(&run_anchors_raw).unwrap();
+    assert_eq!(run_anchors["stock"]["start_date"], "2024-01-01");
+    assert_eq!(run_anchors["stock"]["end_date"], "2024-12-31");
+    assert_eq!(run_anchors["stock"]["fp_config_hash"], "fp_h1");
+    drop(conn);
+
+    // Reopen via JobManager and verify legacy GRU checkpoint row is preserved verbatim.
+    let manager = JobManager::new(config).unwrap();
+    let cursor_json: String = manager
+        .db_pool()
+        .read()
+        .query_row(
+            "SELECT cursor_json FROM task_checkpoints WHERE task_id = 2",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(cursor_json.contains(r#""mining_range_id":1"#));
+    let expected_json: String = manager
+        .db_pool()
+        .read()
+        .query_row(
+            "SELECT json_object('mining_arena_id',mining_arena_id,'segment',segment_seq,'config_hash',config_hash,'trials_total',trials_total) FROM gru_mining_runs WHERE task_id=2",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let mut parsed: serde_json::Value = serde_json::from_str(&cursor_json).unwrap();
+    if let Some(obj) = parsed.as_object_mut()
+        && let Some(legacy) = obj.remove("mining_range_id")
+    {
+        obj.insert("mining_arena_id".into(), legacy);
+    }
+    assert_eq!(
+        parsed,
+        serde_json::from_str::<serde_json::Value>(&expected_json).unwrap()
+    );
+}
+
+#[test]
+fn fresh_factor_v31_then_jobs_v20_init_succeeds() {
+    let (_dir, config) = fixture(|_| 1);
+    let db_path = config.layout.db_path();
+    std::fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+    let fs = qsuite_factor_service::FactorService::open_pool_default(&db_path).unwrap();
+    drop(fs);
+    let manager = JobManager::new(config).unwrap();
+    let conn = manager.db_pool().read();
+    let fk_errs: i64 = conn
+        .query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(fk_errs, 0);
+    let view_exists: bool = conn
+        .prepare(
+            "SELECT 1 FROM sqlite_schema WHERE type='view' AND name='accepted_attempt_fitness'",
+        )
+        .unwrap()
+        .exists([])
+        .unwrap();
+    assert!(view_exists);
+}
+
+#[test]
+fn list_mining_arena_model_stats_aggregates_llm_and_gp() {
+    let (_dir, config) = fixture(|_| 1);
+    let manager = JobManager::new(config).unwrap();
+    let arena = manager
+        .factor_service()
+        .create_mining_arena(qsuite_factor_service::CreateMiningArenaInput {
+            market: "cn_a",
+            bar_interval: "1d",
+            fee_bps: 0.0,
+            name: "stats_arena",
+            description: "",
+            universe: "all-stock",
+            benchmark: "000300.SH",
+            min_list_days: 60,
+            neutralize: "sector",
+            exec_price: "open",
+            start_date: "2020-01-01",
+            end_date: "2024-12-31",
+        })
+        .unwrap();
+    let model = manager.store().list_models().unwrap().remove(0);
+    let _job = manager
+        .submit_mining_job(SubmitMiningJobRequest {
+            mining_arena_id: arena.id,
+            model_id: model.id,
+            title: Some("llm-stats".into()),
+            config_toml: Some("[llm]\nbatch_size=1\n".into()),
+            config_path: None,
+            extra_prompt: None,
+            cost_policy: CostPolicy {
+                max_cost_per_factor: None,
+                window_secs: 3600,
+                max_total_cost: None,
+                max_total_output_tokens: None,
+            },
+        })
+        .unwrap();
+    manager
+        .factor_service()
+        .write_tx(|tx| {
+            tx.execute(
+                "INSERT INTO tasks(task_id,kind,title,priority,status,created_at,enqueued_at,updated_at)
+                 VALUES(999,'gp','gp-stats',10,'completed','2026-01-01','2026-01-01','2026-01-01')",
+                [],
+            )?;
+            tx.execute(
+                "INSERT INTO gp_mining_runs(task_id,mining_arena_id,name,config_hash,config_json,seed_mode,rng_seed,generations_total,generations_completed,population_size,total_evaluated,total_accepted,created_at,updated_at)
+                 VALUES(999,?1,'gp-stats','ch','{}','random',1,1,1,10,50,2,'2026-01-01','2026-01-01')",
+                [arena.id],
+            )?;
+            Ok::<_, qsuite_factor_service::FactorServiceError>(())
+        })
+        .unwrap();
+    let stats = manager
+        .list_mining_arena_model_stats("stats_arena")
+        .unwrap();
+    assert_eq!(stats.len(), 2);
+    assert!(
+        stats
+            .iter()
+            .any(|m| m.currency == "CORE_H" && m.total_accepted == 2)
+    );
+    assert!(stats.iter().any(|m| m.model_id == Some(model.id)));
+}
+
+#[tokio::test]
+async fn gp_run_manager_lifecycle_and_model_stats_metrics() {
+    let (_dir, config) = fixture(|_| 1);
+    let manager = JobManager::new(config).unwrap();
+    let arena = manager
+        .factor_service()
+        .create_mining_arena(qsuite_factor_service::CreateMiningArenaInput {
+            market: "cn_a",
+            bar_interval: "1d",
+            fee_bps: 0.0,
+            name: "gp_mgr_arena",
+            description: "",
+            universe: "all-stock",
+            benchmark: "000300.SH",
+            min_list_days: 60,
+            neutralize: "sector",
+            exec_price: "open",
+            start_date: "2020-01-01",
+            end_date: "2024-12-31",
+        })
+        .unwrap();
+    let crypto_arena = manager
+        .factor_service()
+        .create_mining_arena(qsuite_factor_service::CreateMiningArenaInput {
+            market: "crypto",
+            bar_interval: "1h",
+            fee_bps: 5.0,
+            name: "gp_mgr_crypto",
+            description: "",
+            universe: "BTCUSDT-PERP.BINANCE",
+            benchmark: "BTCUSDT.BINANCE",
+            min_list_days: 0,
+            neutralize: "none",
+            exec_price: "open",
+            start_date: "2020-01-01",
+            end_date: "2024-12-31",
+        })
+        .unwrap();
+    let mut cfg = qsuite_factor_types::gp::GpMineConfig {
+        name: "mgr_gp".into(),
+        ..Default::default()
+    };
+    cfg.evolution.population_size = 12;
+    cfg.evolution.generations = 2;
+
+    // Crypto arena rejected.
+    let bad = manager
+        .start_range_gp_run_for_actor(
+            &qsuite_jobs::TaskActor::Admin,
+            crypto_arena.name.clone(),
+            qsuite_jobs::StartGpRun {
+                name: Some("bad".into()),
+                config: cfg.clone(),
+            },
+        )
+        .await;
+    assert!(matches!(bad, Err(JobsError::Invalid(_))));
+
+    // Active cn_a arena succeeds; list, get detail (match & mismatch), cancel work cleanly.
+    let run = manager
+        .start_range_gp_run_for_actor(
+            &qsuite_jobs::TaskActor::Admin,
+            arena.name.clone(),
+            qsuite_jobs::StartGpRun {
+                name: Some("mgr_gp".into()),
+                config: cfg,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(run.mining_arena_id, arena.id);
+    assert_eq!(
+        manager
+            .list_gp_runs(Some(arena.name.clone()), None, None, 20, 0)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        manager
+            .list_gp_runs(None, None, None, 20, 0)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        manager
+            .get_gp_run_detail(Some(arena.name.clone()), run.task_id)
+            .await
+            .unwrap()
+            .detail
+            .run
+            .task_id,
+        run.task_id
+    );
+    assert!(matches!(
+        manager
+            .get_gp_run_detail(Some(crypto_arena.name.clone()), run.task_id)
+            .await,
+        Err(JobsError::NotFound(_))
+    ));
+    let cancelled = manager
+        .cancel_range_gp_run_for_actor(
+            &qsuite_jobs::TaskActor::Admin,
+            arena.name.clone(),
+            run.task_id,
+        )
+        .await
+        .unwrap();
+    assert_eq!(cancelled.task_id, run.task_id);
+
+    // Rich LLM model stats aggregation: pass_rate, cost_per_factor, fitness_cost, missing fitness.
+    let model = manager.store().list_models().unwrap().remove(0);
+    let job = manager
+        .submit_mining_job(SubmitMiningJobRequest {
+            mining_arena_id: arena.id,
+            model_id: model.id,
+            title: Some("rich-llm".into()),
+            config_toml: Some("[llm]\nbatch_size=1\n".into()),
+            config_path: None,
+            extra_prompt: None,
+            cost_policy: CostPolicy {
+                max_cost_per_factor: None,
+                window_secs: 3600,
+                max_total_cost: None,
+                max_total_output_tokens: None,
+            },
+        })
+        .unwrap();
+    manager
+        .factor_service()
+        .write_tx(|tx| {
+            tx.execute(
+                "UPDATE jobs SET total_rounds=2, total_generated=10, total_accepted=2, total_cost='4.000000', total_fitness=2.0 WHERE task_id=?1",
+                [job.id],
+            )?;
+            Ok::<_, qsuite_factor_service::FactorServiceError>(())
+        })
+        .unwrap();
+    let stats = manager.list_mining_arena_model_stats(&arena.name).unwrap();
+    let llm_row = stats.iter().find(|s| s.model_id == Some(model.id)).unwrap();
+    assert_eq!(llm_row.total_generated, 10);
+    assert_eq!(llm_row.total_accepted, 2);
+    assert!((llm_row.pass_rate.unwrap() - 0.2).abs() < 1e-12);
+    assert_eq!(llm_row.cost_per_factor.as_deref(), Some("2.000000"));
+    assert_eq!(llm_row.fitness_cost.as_deref(), Some("2.000000"));
+    assert!(
+        stats
+            .iter()
+            .any(|s| s.currency == "CORE_H" && s.job_count == 1)
+    );
+
+    // Second running GP run exercises pause/resume (including mismatched arena guards).
+    let mut cfg2 = qsuite_factor_types::gp::GpMineConfig {
+        name: "mgr_gp_pr".into(),
+        ..Default::default()
+    };
+    cfg2.evolution.population_size = 12;
+    cfg2.evolution.generations = 2;
+    let run2 = manager
+        .start_range_gp_run_for_actor(
+            &qsuite_jobs::TaskActor::Admin,
+            arena.name.clone(),
+            qsuite_jobs::StartGpRun {
+                name: Some("mgr_gp_pr".into()),
+                config: cfg2,
+            },
+        )
+        .await
+        .unwrap();
+    manager
+        .factor_service()
+        .write_tx(|tx| {
+            tx.execute(
+                "UPDATE tasks SET status='running', state_version=state_version+1, updated_at='2026-01-01T00:00:00Z' WHERE task_id=?1",
+                [run2.task_id],
+            )?;
+            Ok::<_, qsuite_factor_service::FactorServiceError>(())
+        })
+        .unwrap();
+    assert!(matches!(
+        manager
+            .pause_range_gp_run_for_actor(
+                &qsuite_jobs::TaskActor::Admin,
+                crypto_arena.name.clone(),
+                run2.task_id
+            )
+            .await,
+        Err(JobsError::NotFound(_))
+    ));
+    let pausing = manager
+        .pause_range_gp_run_for_actor(
+            &qsuite_jobs::TaskActor::Admin,
+            arena.name.clone(),
+            run2.task_id,
+        )
+        .await
+        .unwrap();
+    assert_eq!(pausing.task_id, run2.task_id);
+    manager
+        .factor_service()
+        .write_tx(|tx| {
+            tx.execute(
+                "UPDATE tasks SET status='paused', state_version=state_version+1, updated_at='2026-01-01T00:00:01Z' WHERE task_id=?1",
+                [run2.task_id],
+            )?;
+            Ok::<_, qsuite_factor_service::FactorServiceError>(())
+        })
+        .unwrap();
+    assert!(matches!(
+        manager
+            .resume_range_gp_run_for_actor(
+                &qsuite_jobs::TaskActor::Admin,
+                crypto_arena.name.clone(),
+                run2.task_id
+            )
+            .await,
+        Err(JobsError::NotFound(_))
+    ));
+    let resumed = manager
+        .resume_range_gp_run_for_actor(
+            &qsuite_jobs::TaskActor::Admin,
+            arena.name.clone(),
+            run2.task_id,
+        )
+        .await
+        .unwrap();
+    assert_eq!(resumed.task_id, run2.task_id);
+}
+
+#[test]
+fn apply_jobs_v19_supports_legacy_mining_ranges_schema() {
+    let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+    conn.execute_batch(
+        "CREATE TABLE mining_ranges (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            market TEXT NOT NULL,
+            bar_interval TEXT NOT NULL,
+            fee_bps REAL NOT NULL,
+            name TEXT NOT NULL,
+            description TEXT NOT NULL,
+            universe TEXT NOT NULL,
+            benchmark TEXT NOT NULL,
+            min_list_days INTEGER NOT NULL,
+            neutralize TEXT NOT NULL,
+            exec_price TEXT NOT NULL,
+            start_date TEXT NOT NULL,
+            end_date TEXT NOT NULL,
+            status TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        CREATE TABLE mining_range_factors (range_id INTEGER, factor_id INTEGER, eval_id INTEGER);
+        CREATE TABLE mining_runs (id INTEGER PRIMARY KEY, mining_range_id INTEGER);
+        CREATE TABLE mining_attempts (run_id INTEGER, round_no INTEGER, factor_id INTEGER, outcome TEXT);
+        CREATE TABLE factor_evals (id INTEGER PRIMARY KEY, fitness REAL);
+        CREATE TABLE gru_mining_runs (task_id INTEGER PRIMARY KEY, mining_range_id INTEGER);
+        CREATE TABLE tasks (task_id INTEGER PRIMARY KEY, kind TEXT NOT NULL, study_id INTEGER);
+        CREATE TABLE llm_models (id INTEGER PRIMARY KEY);
+        CREATE TABLE jobs (
+            task_id INTEGER PRIMARY KEY,
+            kind TEXT NOT NULL DEFAULT 'mining',
+            study_id INTEGER,
+            model_id INTEGER,
+            pricing_model TEXT NOT NULL DEFAULT 'm',
+            reasoning_effort TEXT,
+            currency TEXT NOT NULL DEFAULT 'CNY',
+            max_cost_per_factor TEXT NOT NULL DEFAULT '1',
+            window_secs INTEGER NOT NULL DEFAULT 60,
+            max_total_cost TEXT,
+            max_total_output_tokens INTEGER,
+            config_toml TEXT NOT NULL DEFAULT '',
+            total_cost TEXT NOT NULL DEFAULT '0',
+            total_rounds INTEGER NOT NULL DEFAULT 0,
+            total_generated INTEGER NOT NULL DEFAULT 0,
+            total_accepted INTEGER NOT NULL DEFAULT 0,
+            total_fitness REAL DEFAULT 0,
+            total_output_tokens INTEGER NOT NULL DEFAULT 0,
+            active_ms INTEGER NOT NULL DEFAULT 0,
+            waves_completed INTEGER NOT NULL DEFAULT 0,
+            consecutive_failures INTEGER NOT NULL DEFAULT 0,
+            current_run_id INTEGER
+        );
+        INSERT INTO tasks(task_id, kind, study_id) VALUES (1, 'mining', 1);
+        INSERT INTO jobs(task_id) VALUES (1);",
+    )
+    .unwrap();
+    let tx = conn.transaction().unwrap();
+    qsuite_jobs::store::apply_jobs_v19(&tx).unwrap();
+    tx.commit().unwrap();
+    let baseline: String = conn
+        .query_row("SELECT name FROM mining_ranges WHERE id=1", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(baseline, "legacy_baseline_range");
+    let view_exists: bool = conn
+        .prepare(
+            "SELECT 1 FROM sqlite_schema WHERE type='view' AND name='accepted_attempt_fitness'",
+        )
+        .unwrap()
+        .exists([])
+        .unwrap();
+    assert!(view_exists);
 }

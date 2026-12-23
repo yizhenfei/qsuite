@@ -93,7 +93,7 @@ impl Gru {
 pub enum Gp {
     Start {
         #[arg(long)]
-        range: String,
+        arena: String,
         #[arg(long)]
         config: Option<PathBuf>,
         #[arg(long)]
@@ -111,60 +111,60 @@ pub enum Gp {
     },
     List {
         #[arg(long)]
-        range: Option<String>,
+        arena: Option<String>,
         #[arg(long)]
         status: Option<String>,
     },
     Show {
         run_id: i64,
         #[arg(long)]
-        range: String,
+        arena: String,
     },
     Pause {
         run_id: i64,
         #[arg(long)]
-        range: String,
+        arena: String,
     },
     Resume {
         run_id: i64,
         #[arg(long)]
-        range: String,
+        arena: String,
     },
     Cancel {
         run_id: i64,
         #[arg(long)]
-        range: String,
+        arena: String,
     },
 }
 
 impl Gp {
     pub fn run(self, c: &Client) -> Result<Value> {
         match self {
-            Self::List { range, status } => {
-                let path = match range {
-                    Some(r) => format!("mining-ranges/{}/gp-runs", encode(&r)),
+            Self::List { arena, status } => {
+                let path = match arena {
+                    Some(r) => format!("mining-arenas/{}/gp-runs", encode(&r)),
                     None => "gp-runs".into(),
                 };
                 c.get(&query(&path, json!({ "status": status })))
             }
-            Self::Show { run_id, range } => c.get(&format!(
-                "mining-ranges/{}/gp-runs/{run_id}",
-                encode(&range)
+            Self::Show { run_id, arena } => c.get(&format!(
+                "mining-arenas/{}/gp-runs/{run_id}",
+                encode(&arena)
             )),
-            Self::Pause { run_id, range } => c.post(
-                &format!("mining-ranges/{}/gp-runs/{run_id}/pause", encode(&range)),
+            Self::Pause { run_id, arena } => c.post(
+                &format!("mining-arenas/{}/gp-runs/{run_id}/pause", encode(&arena)),
                 json!({}),
             ),
-            Self::Resume { run_id, range } => c.post(
-                &format!("mining-ranges/{}/gp-runs/{run_id}/resume", encode(&range)),
+            Self::Resume { run_id, arena } => c.post(
+                &format!("mining-arenas/{}/gp-runs/{run_id}/resume", encode(&arena)),
                 json!({}),
             ),
-            Self::Cancel { run_id, range } => c.post(
-                &format!("mining-ranges/{}/gp-runs/{run_id}/cancel", encode(&range)),
+            Self::Cancel { run_id, arena } => c.post(
+                &format!("mining-arenas/{}/gp-runs/{run_id}/cancel", encode(&arena)),
                 json!({}),
             ),
             Self::Start {
-                range,
+                arena,
                 config,
                 name,
                 seed_mode,
@@ -221,7 +221,7 @@ impl Gp {
                 if let Some(n) = name {
                     body["name"] = json!(n);
                 }
-                let path = format!("mining-ranges/{}/gp-runs", encode(&range));
+                let path = format!("mining-arenas/{}/gp-runs", encode(&arena));
                 let run = c.post(&path, body)?;
                 if wait {
                     let run_id = id(&run, "task_id")?;

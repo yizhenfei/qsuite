@@ -1,0 +1,2251 @@
+use crate::FactorServiceError;
+use qsuite_factor_types::combine::{
+    CombineConfig, CombineReport, FeatureImportanceRow, FoldSummary,
+};
+use serde::{Deserialize, Serialize};
+use std::{fmt, str::FromStr};
+
+macro_rules! controlled_enum {
+    ($name:ident, $case:literal, $($variant:ident => $label:literal),+) => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+        #[serde(rename_all = $case)]
+        pub enum $name { $($variant),+ }
+        impl fmt::Display for $name {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str(match self { $(Self::$variant => $label),+ })
+            }
+        }
+        impl FromStr for $name {
+            type Err = FactorServiceError;
+            fn from_str(raw: &str) -> std::result::Result<Self, Self::Err> {
+                match raw { $($label => Ok(Self::$variant),)+ _ => Err(FactorServiceError::InvalidInput(format!("invalid {}: {raw}", stringify!($name)))) }
+            }
+        }
+    };
+}
+controlled_enum!(FactorKind, "lowercase", Expr => "expr", Lgbm => "lgbm", Linear => "linear", Gru => "gru");
+use qsuite_core::TradeDate;
+use std::collections::BTreeMap;
+pub const CURATION_VERSION: i32 = 2;
+controlled_enum!(CurationVerdict,"snake_case",Keep => "keep",DupAlgebraic => "dup_algebraic",DupNearIdentical => "dup_near_identical",LowCoverage => "low_coverage",DegenerateTies => "degenerate_ties",MixedInvalid => "mixed_invalid");
+controlled_enum!(CurationOverride,"snake_case",ForceKeep => "force_keep",ForceSkip => "force_skip");
+controlled_enum!(CurationAssetScope,"snake_case",Universal => "universal",StockOnly => "stock_only",EtfOnly => "etf_only",MixedInvalid => "mixed_invalid");
+controlled_enum!(CurationRunMode,"snake_case",Incremental => "incremental",FullRebuild => "full_rebuild");
+controlled_enum!(CurationRunStatus,"lowercase",Running => "running",Completed => "completed",Failed => "failed");
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FactorCurationRecord {
+    pub factor_id: i64,
+    pub curation_version: i32,
+    pub verdict: CurationVerdict,
+    pub manual_override: Option<CurationOverride>,
+    pub canonical_hash: String,
+    pub oriented_canonical_hash: String,
+    pub canonical_factor_id: Option<i64>,
+    pub canonical_corr: Option<f64>,
+    pub asset_scope: CurationAssetScope,
+    pub field_groups: String,
+    pub has_outer_ind_neut: bool,
+    pub has_standard_windows: bool,
+    pub ast_nodes: usize,
+    pub ast_depth: usize,
+    pub warmup_days: usize,
+    pub fp_config_hash: Option<String>,
+    pub coverage_ratio: Option<f64>,
+    pub max_tie_ratio: Option<f64>,
+    pub rank_autocorr_1d: Option<f64>,
+    pub curated_at: String,
+    pub folded_dup_count: usize,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CurationRunRecord {
+    pub id: i64,
+    pub market: String,
+    pub mode: CurationRunMode,
+    pub status: CurationRunStatus,
+    pub curation_version: i32,
+    pub anchor_config: qsuite_factor_types::CurationRunAnchorConfig,
+    pub scanned_from_id: i64,
+    pub scanned_to_id: i64,
+    pub scanned_count: usize,
+    pub kept_count: usize,
+    pub dup_count: usize,
+    pub low_quality_count: usize,
+    pub elapsed_ms: u64,
+    pub detail: BTreeMap<String, usize>,
+    pub error_message: Option<String>,
+    pub started_at: String,
+    pub finished_at: Option<String>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FoldedVariantSummary {
+    pub factor_id: i64,
+    pub name: Option<String>,
+    pub verdict: CurationVerdict,
+    pub canonical_corr: Option<f64>,
+    pub expr_toml: String,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FactorCurationDetail {
+    pub curation: FactorCurationRecord,
+    pub canonical_expr_toml: Option<String>,
+    pub folded_variants: Vec<FoldedVariantSummary>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct CurationStats {
+    pub total_expr_factors: usize,
+    pub curated_factors: usize,
+    pub pending_factors: usize,
+    pub kept_count: usize,
+    pub dup_count: usize,
+    pub low_quality_count: usize,
+    pub override_keep_count: usize,
+    pub override_skip_count: usize,
+    pub by_verdict: BTreeMap<String, usize>,
+    pub by_asset_scope: BTreeMap<String, usize>,
+    pub active_run: Option<CurationRunRecord>,
+    pub last_completed_run: Option<CurationRunRecord>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CurationProgress {
+    pub stage: String,
+    pub batch_scanned: usize,
+    pub batch_kept: usize,
+    pub batch_dup: usize,
+    pub batch_low_quality: usize,
+    pub total_remaining_at_start: usize,
+    pub anchor_config: qsuite_factor_types::CurationRunAnchorConfig,
+    pub detail_delta: BTreeMap<String, usize>,
+}
+pub type StageCallback = std::sync::Arc<dyn Fn(&str) + Send + Sync>;
+
+#[derive(Clone)]
+pub struct CurateOptions {
+    pub market: qsuite_core::MarketDomain,
+    pub anchor_config: qsuite_factor_types::CurationAnchorConfig,
+    pub reset_before_run: Option<bool>,
+    pub batch_size: Option<usize>,
+    pub stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    pub drain: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    pub on_stage: Option<StageCallback>,
+    pub mode: CurationRunMode,
+    pub dry_run: bool,
+    pub compute_threads: Option<usize>,
+    pub existing_run_id: Option<i64>,
+}
+impl fmt::Debug for CurateOptions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CurateOptions")
+            .field("market", &self.market.as_str())
+            .field("anchor_config", &self.anchor_config)
+            .field("reset_before_run", &self.reset_before_run)
+            .field("batch_size", &self.batch_size)
+            .field("stop", &self.stop)
+            .field("drain", &self.drain)
+            .field("on_stage", &self.on_stage.is_some())
+            .field("mode", &self.mode)
+            .field("dry_run", &self.dry_run)
+            .field("compute_threads", &self.compute_threads)
+            .field("existing_run_id", &self.existing_run_id)
+            .finish()
+    }
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct StudySeedOptions {
+    pub auto_curate: bool,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct StudySeedReport {
+    pub study_id: i64,
+    pub study_name: String,
+    pub segment_seq: i32,
+    pub candidates_eligible: usize,
+    pub evaluated_count: usize,
+    #[serde(default)]
+    pub firewall_blocked_count: usize,
+    pub eval_cache_hits: usize,
+    pub synced_count: usize,
+    pub synced_factor_ids: Vec<i64>,
+    pub already_in_study_count: usize,
+    pub elapsed_ms: u64,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LegacyStudySeedReport {
+    pub schema_version: i64,
+    pub legacy_phase: Option<String>,
+    pub legacy_options_json: String,
+    pub signal_passed_count: Option<i64>,
+    pub quality_passed_count: Option<i64>,
+    pub deduped_count: Option<i64>,
+    pub corr_rejected_count: Option<i64>,
+    pub accepted_count: Option<i64>,
+    pub flipped_count: Option<i64>,
+    pub legacy_report_json: Option<String>,
+}
+controlled_enum!(StudySeedRunStatus, "snake_case", Queued => "queued", Running => "running",
+    Completed => "completed", Cancelled => "cancelled", Failed => "failed");
+controlled_enum!(StudySeedRunPhase, "snake_case", Queued => "queued", Curating => "curating",
+    Selecting => "selecting", Evaluating => "evaluating",
+    Completed => "completed", Cancelled => "cancelled", Failed => "failed");
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StudySeedRunRecord {
+    pub id: i64,
+    pub study_id: i64,
+    pub segment_seq: i32,
+    pub status: StudySeedRunStatus,
+    pub phase: StudySeedRunPhase,
+    pub options: StudySeedOptions,
+    pub candidates_total: usize,
+    #[serde(default)]
+    pub firewall_blocked_count: usize,
+    pub evaluated_count: usize,
+    pub eval_cache_hits: usize,
+    pub synced_count: usize,
+    pub already_in_study_count: usize,
+    pub consecutive_failures: usize,
+    pub resume_count: usize,
+    pub curation_task_id: Option<i64>,
+    pub curation_target_max_factor_id: Option<i64>,
+    pub report: Option<StudySeedReport>,
+    pub legacy_report: Option<LegacyStudySeedReport>,
+    pub error_message: Option<String>,
+    pub created_at: String,
+    pub started_at: Option<String>,
+    pub updated_at: String,
+    pub finished_at: Option<String>,
+}
+
+#[derive(Debug)]
+#[allow(clippy::large_enum_variant)]
+pub enum StudySeedExecutionOutcome {
+    Completed(StudySeedRunRecord),
+    Interrupted,
+}
+
+impl Default for CurateOptions {
+    fn default() -> Self {
+        Self {
+            market: qsuite_core::MarketDomain::CnA,
+            anchor_config: qsuite_factor_types::CurationAnchorConfig::default(),
+            mode: CurationRunMode::Incremental,
+            dry_run: false,
+            compute_threads: None,
+            existing_run_id: None,
+            reset_before_run: None,
+            batch_size: None,
+            stop: None,
+            drain: None,
+            on_stage: None,
+        }
+    }
+}
+impl Default for StudySeedOptions {
+    fn default() -> Self {
+        Self { auto_curate: true }
+    }
+}
+controlled_enum!(FactorStatus, "lowercase", Draft => "draft", Evaluated => "evaluated", Accepted => "accepted", Rejected => "rejected");
+controlled_enum!(FactorSource, "lowercase", Manual => "manual", Llm => "llm", Gru => "gru", Gp => "gp", Combine => "combine");
+pub use qsuite_factor_types::eval::ResearchMetrics;
+
+// With serde_json's arbitrary_precision feature, serde's flatten buffer represents
+// decimal tokens as maps. Restore JSON numbers before decoding the typed fields.
+fn read_flat_metrics<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::de::DeserializeOwned,
+{
+    let fields = serde_json::Map::deserialize(deserializer)?;
+    serde_json::from_value(serde_json::Value::Object(fields)).map_err(serde::de::Error::custom)
+}
+
+fn serialize_item_metrics<S>(metrics: &ResearchMetrics, serializer: S) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    let mut value = serde_json::to_value(metrics).map_err(serde::ser::Error::custom)?;
+    if let Some(map) = value.as_object_mut() {
+        map.remove("rank_autocorr_1d");
+    }
+    value.serialize(serializer)
+}
+
+macro_rules! research_sorts {
+    ($($variant:ident => $field:ident = $label:literal),+ $(,)?) => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+        #[serde(rename_all = "snake_case")]
+        pub enum FactorSortField {
+            Id, Ir, Fitness, RankIcIr, AnnExcessReturn, MaxDrawdown, TwoSidedTurnover,
+            NetTop5Excess5d, NetTop5Excess10d, CreatedAt, UpdatedAt,
+            $(#[serde(rename = $label)] $variant,)+
+        }
+
+        #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+        #[serde(rename_all = "snake_case")]
+        pub enum FactorSetPriority {
+            #[default]
+            Fitness, Ir, AbsRankIcIr, LowTurnover, Margin,
+            NetTop5Excess5d, NetTop5Excess10d,
+            CustomNetHeadExcess,
+            $(#[serde(rename = $label)] $variant,)+
+        }
+
+        impl FactorSetPriority {
+            pub fn score(
+                self,
+                item: &FactorSetItemSummary,
+                round_trip_cost_bps: f64,
+            ) -> Option<f64> {
+                self.score_with_ann(item, round_trip_cost_bps, 242.0, 10)
+            }
+
+            pub fn score_with_ann(
+                self,
+                item: &FactorSetItemSummary,
+                round_trip_cost_bps: f64,
+                periods_per_year: f64,
+                custom_horizon: usize,
+            ) -> Option<f64> {
+                match self {
+                    Self::Fitness => item.fitness,
+                    Self::Ir => item.ir,
+                    Self::AbsRankIcIr => item.rank_ic_ir.map(f64::abs),
+                    Self::LowTurnover => item.two_sided_turnover,
+                    Self::Margin => item.margin_bps,
+                    Self::NetTop5Excess5d => net_head_excess(
+                        item.research.top5_ann_excess_5d,
+                        item.research.top5_one_sided_turnover_5d,
+                        5,
+                        round_trip_cost_bps,
+                        periods_per_year,
+                    ),
+                    Self::NetTop5Excess10d => net_head_excess(
+                        item.research.top5_ann_excess_10d,
+                        item.research.top5_one_sided_turnover_10d,
+                        10,
+                        round_trip_cost_bps,
+                        periods_per_year,
+                    ),
+                    Self::CustomNetHeadExcess => net_head_excess(
+                        item.research.custom_head_ann_excess,
+                        item.research.custom_head_one_sided_turnover,
+                        custom_horizon,
+                        round_trip_cost_bps,
+                        periods_per_year,
+                    ),
+                    $(Self::$variant => item.research.$field,)+
+                }
+            }
+        }
+    };
+}
+
+research_sorts! {
+    RankIc1d => rank_ic_1d = "rank_ic_1d",
+    RankIcIr1d => rank_ic_ir_1d = "rank_ic_ir_1d",
+    RankIcIrAnn1d => rank_ic_ir_ann_1d = "rank_ic_ir_ann_1d",
+    RankIc5d => rank_ic_5d = "rank_ic_5d",
+    RankIcIr5d => rank_ic_ir_5d = "rank_ic_ir_5d",
+    RankIcIrAnn5d => rank_ic_ir_ann_5d = "rank_ic_ir_ann_5d",
+    RankIc10d => rank_ic_10d = "rank_ic_10d",
+    RankIcIr10d => rank_ic_ir_10d = "rank_ic_ir_10d",
+    RankIcIrAnn10d => rank_ic_ir_ann_10d = "rank_ic_ir_ann_10d",
+    RankIc20d => rank_ic_20d = "rank_ic_20d",
+    RankIcIr20d => rank_ic_ir_20d = "rank_ic_ir_20d",
+    RankIcIrAnn20d => rank_ic_ir_ann_20d = "rank_ic_ir_ann_20d",
+    IcDecay5d => ic_decay_5d = "ic_decay_5d",
+    Top5AnnExcess => top5_ann_excess = "top5_ann_excess",
+    Top5Ir => top5_ir = "top5_ir",
+    Top5OneSidedTurnover => top5_one_sided_turnover = "top5_one_sided_turnover",
+    Top5AnnExcess5d => top5_ann_excess_5d = "top5_ann_excess_5d",
+    Top5Ir5d => top5_ir_5d = "top5_ir_5d",
+    Top5OneSidedTurnover5d => top5_one_sided_turnover_5d = "top5_one_sided_turnover_5d",
+    Top5AnnExcess10d => top5_ann_excess_10d = "top5_ann_excess_10d",
+    Top5Ir10d => top5_ir_10d = "top5_ir_10d",
+    Top5OneSidedTurnover10d => top5_one_sided_turnover_10d = "top5_one_sided_turnover_10d",
+    Top5AnnExcess20d => top5_ann_excess_20d = "top5_ann_excess_20d",
+    Top5Ir20d => top5_ir_20d = "top5_ir_20d",
+    Top5OneSidedTurnover20d => top5_one_sided_turnover_20d = "top5_one_sided_turnover_20d",
+    Top10AnnExcess => top10_ann_excess = "top10_ann_excess",
+    Top10Ir => top10_ir = "top10_ir",
+    Top10OneSidedTurnover => top10_one_sided_turnover = "top10_one_sided_turnover",
+    Top10AnnExcess5d => top10_ann_excess_5d = "top10_ann_excess_5d",
+    Top10Ir5d => top10_ir_5d = "top10_ir_5d",
+    Top10OneSidedTurnover5d => top10_one_sided_turnover_5d = "top10_one_sided_turnover_5d",
+    Top10AnnExcess10d => top10_ann_excess_10d = "top10_ann_excess_10d",
+    Top10Ir10d => top10_ir_10d = "top10_ir_10d",
+    Top10OneSidedTurnover10d => top10_one_sided_turnover_10d = "top10_one_sided_turnover_10d",
+    Top10AnnExcess20d => top10_ann_excess_20d = "top10_ann_excess_20d",
+    Top10Ir20d => top10_ir_20d = "top10_ir_20d",
+    Top10OneSidedTurnover20d => top10_one_sided_turnover_20d = "top10_one_sided_turnover_20d",
+    Q1SpreadShare => q1_spread_share = "q1_spread_share",
+    CorrSize => corr_size = "corr_size",
+    CorrLiq => corr_liq = "corr_liq",
+    CorrVol => corr_vol = "corr_vol",
+    Coverage => coverage = "coverage",
+    TieRatio => tie_ratio = "tie_ratio",
+}
+
+impl fmt::Display for FactorSortField {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let name = serde_json::to_value(self).map_err(|_| fmt::Error)?;
+        f.write_str(name.as_str().ok_or(fmt::Error)?)
+    }
+}
+
+impl FromStr for FactorSortField {
+    type Err = FactorServiceError;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        serde_json::from_value(s.into())
+            .map_err(|_| FactorServiceError::InvalidInput(format!("invalid factor sort: {s}")))
+    }
+}
+
+pub(crate) struct ResearchBound {
+    pub field: &'static str,
+    pub limit: f64,
+    pub upper: bool,
+    pub absolute: bool,
+    pub value: Option<f64>,
+}
+
+// One declaration drives both SQL list predicates and in-memory preview comparisons.
+macro_rules! research_filters {
+    ($($key:ident => $field:ident),+ $(,)?) => {
+        #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+        #[serde(default, deny_unknown_fields)]
+        pub struct ResearchFilter {
+            #[serde(skip_serializing_if = "Option::is_none")]
+            pub min_margin_bps: Option<f64>,
+            $(
+                #[serde(skip_serializing_if = "Option::is_none")]
+                pub $key: Option<f64>,
+            )+
+        }
+
+        impl ResearchFilter {
+            pub const FIELD_NAMES: &'static [&'static str] = &[
+                "min_margin_bps",
+                $(stringify!($key),)+
+            ];
+
+            pub(crate) fn bounds(&self, metrics: &ResearchMetrics, margin_bps: Option<f64>) -> impl Iterator<Item=ResearchBound> {
+                [
+                    ("min_margin_bps", "margin_bps", margin_bps, self.min_margin_bps),
+                    $((stringify!($key), stringify!($field), metrics.$field, self.$key),)+
+                ].into_iter().filter_map(|(key,field,value,limit)| Some(ResearchBound {
+                    field, value, limit:limit?, upper:key.starts_with("max_"), absolute:key.contains("_abs_"),
+                }))
+            }
+        }
+    };
+}
+
+research_filters! {
+    min_abs_rank_ic_5d => rank_ic_5d,
+    min_rank_ic_ir_5d => rank_ic_ir_5d,
+    min_rank_ic_10d => rank_ic_10d,
+    min_abs_rank_ic_10d => rank_ic_10d,
+    min_rank_ic_ir_10d => rank_ic_ir_10d,
+    min_rank_ic_20d => rank_ic_20d,
+    min_abs_rank_ic_20d => rank_ic_20d,
+    min_rank_ic_ir_20d => rank_ic_ir_20d,
+    min_ic_decay_5d => ic_decay_5d,
+    min_coverage => coverage,
+    max_tie_ratio => tie_ratio,
+    min_corr_size => corr_size,
+    max_corr_size => corr_size,
+    max_abs_corr_size => corr_size,
+    min_top5_ann_excess => top5_ann_excess,
+    min_top5_ir => top5_ir,
+    max_top5_one_sided_turnover => top5_one_sided_turnover,
+    min_top5_ann_excess_5d => top5_ann_excess_5d,
+    min_top5_ir_5d => top5_ir_5d,
+    max_top5_one_sided_turnover_5d => top5_one_sided_turnover_5d,
+    min_top5_ann_excess_10d => top5_ann_excess_10d,
+    min_top5_ir_10d => top5_ir_10d,
+    max_top5_one_sided_turnover_10d => top5_one_sided_turnover_10d,
+    min_top5_ann_excess_20d => top5_ann_excess_20d,
+    min_top5_ir_20d => top5_ir_20d,
+    max_top5_one_sided_turnover_20d => top5_one_sided_turnover_20d,
+    min_top10_ann_excess => top10_ann_excess,
+    min_top10_ir => top10_ir,
+    max_top10_one_sided_turnover => top10_one_sided_turnover,
+    min_top10_ann_excess_5d => top10_ann_excess_5d,
+    min_top10_ir_5d => top10_ir_5d,
+    max_top10_one_sided_turnover_5d => top10_one_sided_turnover_5d,
+    min_top10_ann_excess_10d => top10_ann_excess_10d,
+    min_top10_ir_10d => top10_ir_10d,
+    max_top10_one_sided_turnover_10d => top10_one_sided_turnover_10d,
+    min_top10_ann_excess_20d => top10_ann_excess_20d,
+    min_top10_ir_20d => top10_ir_20d,
+    max_top10_one_sided_turnover_20d => top10_one_sided_turnover_20d,
+}
+
+#[test]
+fn research_filter_accepts_json_decimal_tokens_in_nested_specs() {
+    let raw = r#"{"name":"screen","spec":{"min_coverage":0.0,"min_margin_bps":15.0,"min_corr_size":-0.25}}"#;
+    let create: CreateStudyFactorSetInput = serde_json::from_str(raw).unwrap();
+    assert_eq!(create.spec.research.min_coverage, Some(0.0));
+    assert_eq!(create.spec.research.min_margin_bps, Some(15.0));
+    assert_eq!(create.spec.research.min_corr_size, Some(-0.25));
+}
+
+impl ResearchFilter {
+    pub(crate) fn validate(&self) -> Result<(), FactorServiceError> {
+        let abs = self.max_abs_corr_size.unwrap_or(1.);
+        let min = self.min_corr_size.unwrap_or(-1.);
+        let max = self.max_corr_size.unwrap_or(1.);
+        if self.bounds(&Default::default(), None).any(|b| {
+            !b.limit.is_finite()
+                || (b.absolute
+                    || matches!(b.field, "coverage" | "tie_ratio")
+                    || b.field.contains("turnover"))
+                    && !(0.0..=1.0).contains(&b.limit)
+                || (b.field.starts_with("rank_ic_")
+                    && !b.field.contains("_ir_")
+                    && !b.absolute
+                    && !(-1.0..=1.0).contains(&b.limit))
+        }) || !(-1.0..=1.0).contains(&min)
+            || !(-1.0..=1.0).contains(&max)
+            || min > max
+            || min > abs
+            || (max < 0. && max.abs() > abs)
+        {
+            return Err(FactorServiceError::InvalidInput(
+                "invalid research filter bounds".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+controlled_enum!(FactorSortOrder, "lowercase", Asc => "asc", Desc => "desc");
+
+pub fn validate_factor_name(name: &str) -> Result<(), FactorServiceError> {
+    let mut bytes = name.bytes();
+    if bytes.next().is_some_and(|b| b.is_ascii_lowercase())
+        && bytes.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+    {
+        Ok(())
+    } else {
+        Err(FactorServiceError::InvalidInput(format!(
+            "invalid factor name {name:?}"
+        )))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TargetRef {
+    Id(i64),
+    Name(String),
+}
+impl TargetRef {
+    pub fn parse(raw: &str) -> Result<Self, FactorServiceError> {
+        let raw = raw.trim();
+        if !raw.is_empty() && raw.bytes().all(|b| b.is_ascii_digit()) {
+            return raw
+                .parse::<i64>()
+                .ok()
+                .filter(|&id| id > 0)
+                .map(Self::Id)
+                .ok_or_else(|| {
+                    FactorServiceError::InvalidInput(format!("invalid factor id {raw}"))
+                });
+        }
+        validate_factor_name(raw)?;
+        Ok(Self::Name(raw.to_owned()))
+    }
+}
+
+pub struct UpdateStatusInput<'a> {
+    pub target: &'a str,
+    pub new_status: FactorStatus,
+    pub status_note: Option<&'a str>,
+    pub name: Option<&'a str>,
+    pub description: Option<&'a str>,
+}
+#[derive(Debug, Serialize)]
+pub struct UpdateFactorInput<'a> {
+    pub target: &'a str,
+    pub status: Option<FactorStatus>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<Option<&'a str>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<Option<&'a str>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status_note: Option<Option<&'a str>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FactorRecord {
+    pub id: i64,
+    pub kind: FactorKind,
+    pub name: Option<String>,
+    pub description: Option<String>,
+    pub expr_toml: Option<String>,
+    pub expr_hash: String,
+    pub canonical_hash: Option<String>,
+    #[serde(default)]
+    pub oriented_canonical_hash: Option<String>,
+    pub status: FactorStatus,
+    pub status_note: Option<String>,
+    pub source: FactorSource,
+    pub source_model: Option<String>,
+    #[serde(default)]
+    pub discovery_end_date: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+    pub parent_ids: Vec<i64>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ListFactorsQuery {
+    pub research: ResearchFilter,
+    pub missing_research_after: Option<i64>,
+    pub study_id: Option<i64>,
+    pub segment_seq: Option<i32>,
+    pub market: Option<String>,
+    pub arena_id: Option<i64>,
+    pub verdict: Option<String>,
+    pub kind: Option<FactorKind>,
+    pub kinds: Vec<FactorKind>,
+    pub signal_role: Option<StudySignalRole>,
+    pub status: Option<FactorStatus>,
+    pub universe: Option<String>,
+    pub source: Option<FactorSource>,
+    pub since: Option<String>,
+    pub query: Option<String>,
+    pub sort: FactorSortField,
+    pub order: Option<FactorSortOrder>,
+    pub limit: usize,
+    pub offset: usize,
+}
+impl Default for ListFactorsQuery {
+    fn default() -> Self {
+        Self {
+            study_id: None,
+            segment_seq: None,
+            market: None,
+            arena_id: None,
+            verdict: None,
+            kind: None,
+            kinds: Vec::new(),
+            signal_role: None,
+            status: None,
+            universe: None,
+            source: None,
+            since: None,
+            query: None,
+            research: ResearchFilter::default(),
+            missing_research_after: None,
+            sort: FactorSortField::Id,
+            order: None,
+            limit: 50,
+            offset: 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StoredEvalDetail {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub research: Option<ResearchMetrics>,
+    pub yearly_breakdown: Vec<qsuite_factor_types::eval::YearlyMetrics>,
+    pub quantiles: Option<qsuite_factor_types::eval::QuantileSummary>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FactorListItem {
+    pub factor: FactorRecord,
+    pub eval: Option<FactorEvalSummary>,
+    #[serde(default, alias = "segment_evals")]
+    pub segment_history: Vec<FactorSegmentEval>,
+    #[serde(default)]
+    pub curation: Option<FactorCurationRecord>,
+    #[serde(default)]
+    pub market: String,
+    #[serde(default)]
+    pub arena_ids: Vec<i64>,
+}
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FactorStatusCounts {
+    pub total: usize,
+    pub draft: usize,
+    pub evaluated: usize,
+    pub accepted: usize,
+    pub rejected: usize,
+}
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct FactorPage {
+    pub items: Vec<FactorListItem>,
+    pub total: usize,
+    pub universes: Vec<String>,
+    pub status_counts: FactorStatusCounts,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RelatedFactorSummary {
+    pub id: i64,
+    pub kind: FactorKind,
+    pub name: Option<String>,
+    pub status: FactorStatus,
+    pub universe: Option<String>,
+    pub ir: Option<f64>,
+    pub fitness: Option<f64>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LgbmInputFactorSnapshot {
+    pub id: Option<i64>,
+    pub name: String,
+    pub expr_hash: String,
+    pub warmup_days: usize,
+    pub expr_toml: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LgbmFactorSpec {
+    pub factor_set_id: Option<i64>,
+    pub factor_set_name: Option<String>,
+
+    #[serde(default)]
+    pub base_factor_id: Option<i64>,
+    #[serde(default)]
+    pub combine_diff: Option<CombineDiff>,
+    pub train_universe: String,
+    pub train_benchmark: String,
+    pub train_min_list_days: i32,
+    pub train_start_date: String,
+    pub train_end_date: String,
+    pub combine_config: CombineConfig,
+    pub input_factors: Vec<LgbmInputFactorSnapshot>,
+    #[serde(
+        default,
+        alias = "context_factors",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub extra_factors: Vec<LgbmInputFactorSnapshot>,
+    pub model_blob_sha256: String,
+    pub folds: Vec<FoldSummary>,
+    pub feature_importance: Vec<FeatureImportanceRow>,
+    pub oos_predicted_cells: usize,
+}
+
+#[derive(Serialize)]
+pub struct CreateLgbmFactorInput<'a> {
+    #[serde(default)]
+    pub factor_set_id: Option<i64>,
+
+    pub base_factor_id: Option<i64>,
+    pub name: Option<&'a str>,
+    pub description: Option<&'a str>,
+    pub parent_ids: &'a [i64],
+    pub train_min_list_days: i32,
+    pub input_factors: &'a [LgbmInputFactorSnapshot],
+    #[serde(default)]
+    pub extra_factors: &'a [LgbmInputFactorSnapshot],
+    pub model_blob_sha256: &'a str,
+    pub report: &'a CombineReport,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SegmentCombineModelRecord {
+    pub factor_id: i64,
+    pub study_id: i64,
+    pub segment_seq: i32,
+    pub input_factors: Vec<LgbmInputFactorSnapshot>,
+    pub extra_factors: Vec<LgbmInputFactorSnapshot>,
+    pub model_blob_sha256: String,
+    pub folds: Vec<FoldSummary>,
+    pub oos_predicted_cells: usize,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FactorDetail {
+    #[serde(default)]
+    pub curation: Option<FactorCurationRecord>,
+    pub factor: FactorRecord,
+    #[serde(default)]
+    pub eval: Option<FactorEvalSummary>,
+    pub parents: Vec<RelatedFactorSummary>,
+    pub children: Vec<RelatedFactorSummary>,
+    #[serde(default, alias = "segment_evals")]
+    pub segment_history: Vec<FactorSegmentEval>,
+    pub evals: Vec<FactorEvalSummary>,
+    pub lgbm_spec: Option<LgbmFactorSpec>,
+    #[serde(default)]
+    pub gru_spec: Option<FactorGruSpec>,
+    #[serde(default)]
+    pub arena_memberships: Vec<FactorArenaMembership>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FactorEvalWithDetail {
+    #[serde(flatten)]
+    pub summary: FactorEvalSummary,
+    pub detail: StoredEvalDetail,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FactorFullDetail {
+    #[serde(default)]
+    pub curation: Option<FactorCurationRecord>,
+    pub factor: FactorRecord,
+    #[serde(default)]
+    pub eval: Option<FactorEvalSummary>,
+    pub parents: Vec<RelatedFactorSummary>,
+    pub children: Vec<RelatedFactorSummary>,
+    #[serde(default, alias = "segment_evals")]
+    pub segment_history: Vec<FactorSegmentEval>,
+    pub evals: Vec<FactorEvalWithDetail>,
+    pub lgbm_spec: Option<LgbmFactorSpec>,
+    #[serde(default)]
+    pub gru_spec: Option<FactorGruSpec>,
+    #[serde(default)]
+    pub arena_memberships: Vec<FactorArenaMembership>,
+}
+
+fn default_benchmark() -> String {
+    qsuite_factor::DEFAULT_BENCHMARK_INDEX.to_string()
+}
+
+fn default_market_cn_a() -> String {
+    "cn_a".to_string()
+}
+
+fn default_bar_interval_1d() -> String {
+    "1d".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BackfillTarget {
+    pub eval_id: i64,
+    pub evaluated_at: String,
+    pub eval_config_hash: String,
+}
+
+macro_rules! eval_summary {
+    ($($(#[$meta:meta])* $field:ident $(=> $col:literal)? : $ty:ty),+ $(,)?) => {
+        #[derive(Debug, Clone, Serialize, Deserialize)]
+        pub struct FactorEvalSummary {
+            #[serde(flatten, deserialize_with = "read_flat_metrics")]
+            pub research: ResearchMetrics,
+            #[serde(default = "default_benchmark")]
+            pub benchmark: String,
+            #[serde(default = "default_market_cn_a")]
+            pub market: String,
+            #[serde(default = "default_bar_interval_1d")]
+            pub bar_interval: String,
+            #[serde(default)]
+            pub fee_bps: f64,
+            #[serde(default)]
+            pub ts_metrics_json: Option<String>,
+            $($(#[$meta])* pub $field: $ty),+
+        }
+        impl FactorEvalSummary {
+            pub(crate) fn from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
+                Ok(Self {
+                    research: {
+                        #[derive(Deserialize)]
+                        struct Slice { research: Option<ResearchMetrics> }
+                        let idx = row.as_ref().column_index("detail_json")?;
+                        let raw: String = row.get("detail_json")?;
+                        serde_json::from_str::<Slice>(&raw).map_err(|err| rusqlite::Error::FromSqlConversionFailure(
+                            idx, rusqlite::types::Type::Text, Box::new(err)
+                        ))?.research.unwrap_or_default()
+                    },
+                    benchmark: row.get("benchmark")?,
+                    market: row.get("market")?,
+                    bar_interval: row.get("bar_interval")?,
+                    fee_bps: row.get("fee_bps")?,
+                    ts_metrics_json: row.get("ts_metrics_json")?,
+                    $($field: row.get(eval_summary!(@col $field $(=> $col)?))?),+
+                })
+            }
+        }
+    };
+    (@col $field:ident) => { stringify!($field) };
+    (@col $field:ident => $col:literal) => { $col };
+}
+eval_summary! {
+    id: i64,
+    eval_config_hash: String,
+    data_latest_date: String,
+    start_date: String,
+    end_date: String,
+    trading_days: i64,
+    universe: String,
+    min_list_days: i64,
+    neutralize: String,
+    exec_price: String,
+    truncation: f64,
+    decay: i64,
+    booksize: f64,
+    ic_horizon: i64,
+    param_overrides_json: String,
+    ic_periods: i64,
+    ic_mean: Option<f64>,
+    ic_ann_ir: Option<f64>,
+    rank_ic_mean: Option<f64>,
+    rank_ic_ir: Option<f64>,
+    rank_ic_ann_ir: Option<f64>,
+    excess_pnl: f64,
+    total_excess_return: f64,
+    ann_excess_return: f64,
+    ann_raw_return: f64,
+    ann_excess_vol: Option<f64>,
+    ir: Option<f64>,
+    max_drawdown: f64,
+    max_dd_days: i64,
+    calmar: Option<f64>,
+    win_days_ratio: f64,
+    fitness: Option<f64>,
+    avg_long_count: f64,
+    avg_pool_count: f64,
+    one_sided_turnover: Option<f64>,
+    two_sided_turnover: Option<f64>,
+    margin_bps: Option<f64>,
+    #[serde(alias = "monotonicity_corr")]
+    monotonicity => "monotonicity_corr": Option<f64>,
+    top_bottom_spread_ann: Option<f64>,
+    evaluated_at: String,
+}
+
+impl FactorEvalSummary {
+    pub fn from_report(id: i64, report: &FactorEvalReport, evaluated_at: String) -> Self {
+        let c = &report.config;
+        let p = &report.portfolio;
+        Self {
+            research: report.research.unwrap_or_default(),
+            benchmark: c.benchmark.clone(),
+            market: default_market_cn_a(),
+            bar_interval: default_bar_interval_1d(),
+            fee_bps: 0.0,
+            ts_metrics_json: None,
+            id,
+            eval_config_hash: report.eval_config_hash.clone(),
+            data_latest_date: c.data_latest_date.to_string(),
+            start_date: c.start_date.to_string(),
+            end_date: c.end_date.to_string(),
+            trading_days: c.trading_days as i64,
+            universe: c.universe.clone(),
+            min_list_days: i64::from(c.min_list_days),
+            neutralize: c.neutralize.to_string(),
+            exec_price: c.exec_price.to_string(),
+            truncation: c.truncation,
+            decay: c.decay as i64,
+            booksize: c.booksize,
+            ic_horizon: c.ic_horizon as i64,
+            param_overrides_json: report.param_overrides_json.clone(),
+            ic_periods: report.ic.periods as i64,
+            ic_mean: report.ic.mean,
+            ic_ann_ir: report.ic.annualized_ir,
+            rank_ic_mean: report.rank_ic.mean,
+            rank_ic_ir: report.rank_ic.ir,
+            rank_ic_ann_ir: report.rank_ic.annualized_ir,
+            excess_pnl: p.excess_pnl,
+            total_excess_return: p.total_excess_return,
+            ann_excess_return: p.ann_excess_return,
+            ann_raw_return: p.ann_raw_return,
+            ann_excess_vol: p.ann_excess_vol,
+            ir: p.ir,
+            max_drawdown: p.max_drawdown,
+            max_dd_days: p.max_dd_days as i64,
+            calmar: p.calmar,
+            win_days_ratio: p.win_days_ratio,
+            fitness: p.fitness,
+            avg_long_count: p.avg_long_count,
+            avg_pool_count: p.avg_pool_count,
+            one_sided_turnover: p.one_sided_turnover,
+            two_sided_turnover: p.two_sided_turnover,
+            margin_bps: p.margin_bps,
+            monotonicity: report.quantiles.as_ref().and_then(|q| q.monotonicity),
+            top_bottom_spread_ann: report.quantiles.as_ref().map(|q| q.top_bottom_spread_ann),
+            evaluated_at,
+        }
+    }
+}
+
+controlled_enum!(StudyStatus, "lowercase", Active => "active", Completed => "completed", Voided => "voided");
+controlled_enum!(PhaseKind, "snake_case", FactorScreening => "factor_screening", FactorCombine => "factor_combine", StrategyBacktest => "strategy_backtest", HoldoutAudit => "holdout_audit");
+controlled_enum!(StudyFactorOrigin, "lowercase", Mined => "mined", Manual => "manual", Combined => "combined", Seeded => "seeded");
+controlled_enum!(StudySignalRole, "lowercase", Models => "models", Factors => "factors");
+controlled_enum!(HoldoutCombinePolicy, "snake_case", FrozenLastFold => "frozen_last_fold", RollingContinuation => "rolling_continuation");
+
+#[expect(
+    clippy::derivable_impls,
+    reason = "HoldoutCombinePolicy is generated by controlled_enum! macro which does not support #[default]"
+)]
+impl Default for HoldoutCombinePolicy {
+    fn default() -> Self {
+        Self::FrozenLastFold
+    }
+}
+
+impl PhaseKind {
+    pub const ALL: [Self; 4] = [
+        Self::FactorScreening,
+        Self::FactorCombine,
+        Self::StrategyBacktest,
+        Self::HoldoutAudit,
+    ];
+    pub fn order(self) -> u8 {
+        self as u8 + 1
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct HoldoutLockedEvalSettings {
+    pub param_overrides_json: String,
+    pub decay: usize,
+    pub truncation: f64,
+    pub booksize: f64,
+    pub ic_horizon: usize,
+}
+
+impl Default for HoldoutLockedEvalSettings {
+    fn default() -> Self {
+        Self {
+            param_overrides_json: "{}".into(),
+            decay: 0,
+            truncation: 0.08,
+            booksize: 10_000_000.0,
+            ic_horizon: 1,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StudyTemplateSegment {
+    pub seq: i32,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StudyPhaseBinding {
+    pub phase_kind: PhaseKind,
+    pub segment_seq: i32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StudyTemplateRecord {
+    pub id: i64,
+    pub key: String,
+    pub name: String,
+    pub description: String,
+    pub is_default: bool,
+    pub segments: Vec<StudyTemplateSegment>,
+    pub phases: Vec<StudyPhaseBinding>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StudySegmentInput {
+    pub name: String,
+    pub start_date: String,
+    pub end_date: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StudySegmentRecord {
+    pub seq: i32,
+    pub name: String,
+    pub start_date: String,
+    pub end_date: Option<String>,
+    pub unlocked_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct StudyRecord {
+    pub id: i64,
+    pub market: String,
+    pub bar_interval: String,
+    pub fee_bps: f64,
+    pub name: String,
+    pub description: String,
+    pub universe: String,
+    pub benchmark: String,
+    pub min_list_days: i32,
+    pub neutralize: String,
+    pub exec_price: String,
+    #[serde(default)]
+    pub ignore_discovery_watermark: bool,
+    #[serde(default)]
+    pub holdout_policy: HoldoutCombinePolicy,
+    pub current_segment_seq: i32,
+    pub status: StudyStatus,
+    pub is_default: bool,
+    pub created_at: String,
+    pub updated_at: String,
+    pub segments: Vec<StudySegmentRecord>,
+    pub phases: Vec<StudyPhaseBinding>,
+}
+
+controlled_enum!(
+    StudySortField,
+    "snake_case",
+    UpdatedAt => "updated_at",
+    Id => "id",
+    Factors => "factors"
+);
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ListStudiesQuery {
+    pub market: Option<String>,
+    pub status: Option<StudyStatus>,
+    pub universe: Option<String>,
+    pub query: Option<String>,
+    pub sort: Option<StudySortField>,
+    pub order: Option<FactorSortOrder>,
+    pub limit: usize,
+    pub offset: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct StudyStatusCounts {
+    pub total: usize,
+    pub active: usize,
+    pub completed: usize,
+    pub voided: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct StudyListItem {
+    pub study: StudyRecord,
+    pub evaluated_expr_count: usize,
+    pub accepted_expr_count: usize,
+    pub total_factor_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+pub struct StudyPage {
+    pub items: Vec<StudyListItem>,
+    pub total: usize,
+    pub universes: Vec<String>,
+    pub status_counts: StudyStatusCounts,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AdvanceWarning {
+    pub code: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct HoldoutEvalStatus {
+    pub accepted_model_count: usize,
+    pub evaluated_model_count: usize,
+    pub accepted_factor_count: usize,
+    pub evaluated_factor_count: usize,
+    pub active_eval_task_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct StudyDetail {
+    pub pending_sync_count: usize,
+    #[serde(default)]
+    pub firewall_blocked_count: usize,
+    pub study: StudyRecord,
+    pub evaluated_expr_count: usize,
+    pub accepted_expr_count: usize,
+    #[serde(default)]
+    pub accepted_lgbm_count: usize,
+    #[serde(default)]
+    pub accepted_gru_count: usize,
+    pub total_factor_count: usize,
+    pub advance_warnings: Vec<AdvanceWarning>,
+    #[serde(default)]
+    pub complete_warnings: Vec<AdvanceWarning>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub holdout_eval_status: Option<HoldoutEvalStatus>,
+    pub is_draft: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FactorSegmentEval {
+    pub segment_seq: i32,
+    pub segment_name: String,
+    pub eval: FactorEvalSummary,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct CreateStudyInput<'a> {
+    pub market: &'a str,
+    pub bar_interval: &'a str,
+    pub fee_bps: f64,
+    pub name: &'a str,
+    pub description: &'a str,
+    pub universe: &'a str,
+    pub benchmark: &'a str,
+    pub min_list_days: i32,
+    pub neutralize: &'a str,
+    pub exec_price: &'a str,
+    pub segments: &'a [StudySegmentInput],
+    pub phases: &'a [StudyPhaseBinding],
+    pub set_default: bool,
+    pub ignore_discovery_watermark: bool,
+    pub holdout_policy: HoldoutCombinePolicy,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct UpdateStudyInput<'a> {
+    pub bar_interval: Option<&'a str>,
+    pub fee_bps: Option<f64>,
+    pub name: Option<&'a str>,
+    pub description: Option<&'a str>,
+    pub universe: Option<&'a str>,
+    pub benchmark: Option<&'a str>,
+    pub min_list_days: Option<i32>,
+    pub neutralize: Option<&'a str>,
+    pub exec_price: Option<&'a str>,
+    pub ignore_discovery_watermark: Option<bool>,
+    pub holdout_policy: Option<HoldoutCombinePolicy>,
+    pub segments: Option<&'a [StudySegmentInput]>,
+    pub phases: Option<&'a [StudyPhaseBinding]>,
+    pub status: Option<StudyStatus>,
+}
+
+impl Default for ListStudiesQuery {
+    fn default() -> Self {
+        Self {
+            market: None,
+            status: None,
+            universe: None,
+            query: None,
+            sort: None,
+            order: None,
+            limit: 50,
+            offset: 0,
+        }
+    }
+}
+impl StudyRecord {
+    pub fn can_sync_factors(&self) -> bool {
+        self.status == StudyStatus::Active
+            && self.is_phase_active(
+                if self.phase_segment_seq(PhaseKind::FactorScreening).is_some() {
+                    PhaseKind::FactorScreening
+                } else {
+                    PhaseKind::FactorCombine
+                },
+            )
+    }
+    pub fn segment(&self, seq: i32) -> Option<&StudySegmentRecord> {
+        self.segments.iter().find(|s| s.seq == seq)
+    }
+    pub fn current_segment(&self) -> Option<&StudySegmentRecord> {
+        self.segment(self.current_segment_seq)
+    }
+    pub fn phase_segment_seq(&self, kind: PhaseKind) -> Option<i32> {
+        self.phases
+            .iter()
+            .find(|p| p.phase_kind == kind)
+            .map(|p| p.segment_seq)
+    }
+    pub fn is_phase_active(&self, kind: PhaseKind) -> bool {
+        self.status == StudyStatus::Active
+            && self.phase_segment_seq(kind) == Some(self.current_segment_seq)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CombineFactorRef {
+    pub id: i64,
+    pub name: String,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CombineParamChange {
+    pub field: String,
+    pub label: String,
+    pub before: String,
+    pub after: String,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CombineDiff {
+    pub base_factor_id: i64,
+    pub base_factor_name: Option<String>,
+    pub base_feature_count: usize,
+    pub current_feature_count: usize,
+    pub added_factors: Vec<CombineFactorRef>,
+    pub removed_factors: Vec<CombineFactorRef>,
+    pub param_changes: Vec<CombineParamChange>,
+}
+controlled_enum!(StudyCombineRunStatus,"snake_case",Queued=>"queued",Running=>"running",Completed=>"completed",Cancelled=>"cancelled",Failed=>"failed");
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct CreateStudyCombineRunInput {
+    #[serde(default)]
+    pub factor_set_id: Option<i64>,
+
+    pub target_name: Option<String>,
+    pub description: Option<String>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    pub base_factor_id: Option<i64>,
+    pub input_factor_ids: Option<Vec<i64>>,
+    pub combine_config: CombineConfig,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StudyCombineRunRecord {
+    pub factor_set_id: Option<i64>,
+    pub factor_set_name: Option<String>,
+
+    pub id: i64,
+    #[serde(default)]
+    pub task_id: i64,
+    pub study_id: i64,
+    pub segment_seq: i32,
+    pub status: StudyCombineRunStatus,
+    pub target_name: Option<String>,
+    pub description: Option<String>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archived_at: Option<String>,
+    pub base_factor_id: Option<i64>,
+    pub input_factor_ids: Vec<i64>,
+    pub combine_config: CombineConfig,
+    pub combine_diff: Option<CombineDiff>,
+    pub done_folds: usize,
+    pub total_folds: usize,
+    pub result_factor_id: Option<i64>,
+    pub result_factor_name: Option<String>,
+    pub error_message: Option<String>,
+    pub consecutive_failures: usize,
+    pub created_at: String,
+    pub started_at: Option<String>,
+    pub updated_at: String,
+    pub finished_at: Option<String>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StudyCombineRunDetail {
+    #[serde(flatten)]
+    pub run: StudyCombineRunRecord,
+    pub log_text: String,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SingleFactorBenchmark {
+    pub factor_id: i64,
+    pub name: Option<String>,
+    pub segment_seq: i32,
+    pub ir: Option<f64>,
+    pub fitness: Option<f64>,
+    pub rank_ic_ir: Option<f64>,
+    pub ann_excess_return: f64,
+}
+
+controlled_enum!(FactorSetStatus, "snake_case", Queued => "queued", Running => "running", Ready => "ready", Cancelled => "cancelled", Failed => "failed");
+controlled_enum!(FactorSetSourceKind,"snake_case",SeedImport=>"seed_import",Derived=>"derived",ModelPrune=>"model_prune",Manual=>"manual");
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FactorSetCombineOp {
+    Union,
+    Intersect,
+    #[serde(alias = "diff")]
+    Subtract,
+}
+impl fmt::Display for FactorSetCombineOp {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Union => "union",
+            Self::Intersect => "intersect",
+            Self::Subtract => "subtract",
+        })
+    }
+}
+impl FromStr for FactorSetCombineOp {
+    type Err = FactorServiceError;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "union" => Ok(Self::Union),
+            "intersect" => Ok(Self::Intersect),
+            "subtract" | "diff" => Ok(Self::Subtract),
+            _ => Err(FactorServiceError::InvalidInput(format!(
+                "invalid factor set combine_op: {s}"
+            ))),
+        }
+    }
+}
+fn default_derived_kind() -> FactorSetSourceKind {
+    FactorSetSourceKind::Derived
+}
+
+pub const DEFAULT_ROUND_TRIP_COST_BPS: f64 = 35.0;
+pub const DEFAULT_ROLLING_HEAD_QUANTILE: f64 = 0.05;
+
+fn default_head_quantile() -> f64 {
+    DEFAULT_ROLLING_HEAD_QUANTILE
+}
+
+fn default_true_flag() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FactorSetRollingSpec {
+    pub step_bars: usize,
+    pub window_bars: usize,
+    pub eval_horizon: usize,
+    #[serde(default = "default_head_quantile")]
+    pub head_quantile: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_replacements: Option<usize>,
+    #[serde(default = "default_true_flag")]
+    pub auto_import_global: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FactorSetSliceRecord {
+    pub set_id: i64,
+    pub segment_seq: i32,
+    pub slice_seq: usize,
+    pub window_start: String,
+    pub window_end: String,
+    pub effective_date: String,
+    pub eval_config_hash: String,
+    pub factor_ids: Vec<i64>,
+    pub replaced_count: usize,
+    pub jaccard_prev: Option<f64>,
+    pub created_at: String,
+}
+
+#[expect(
+    clippy::float_arithmetic,
+    reason = "research screening metric for annualized net-of-cost head excess return"
+)]
+pub fn net_head_excess(
+    ann_excess: Option<f64>,
+    one_sided_turnover: Option<f64>,
+    horizon_bars: usize,
+    round_trip_cost_bps: f64,
+    periods_per_year: f64,
+) -> Option<f64> {
+    if horizon_bars == 0
+        || !round_trip_cost_bps.is_finite()
+        || !periods_per_year.is_finite()
+        || periods_per_year <= 0.0
+    {
+        return None;
+    }
+    let excess = ann_excess.filter(|v| v.is_finite())?;
+    let turnover = one_sided_turnover.filter(|v| v.is_finite())?;
+    let val = excess
+        - turnover * (periods_per_year / horizon_bars as f64) * (round_trip_cost_bps / 10_000.0);
+    val.is_finite().then_some(val)
+}
+
+pub fn net_top5_excess(
+    ann_excess: Option<f64>,
+    one_sided_turnover: Option<f64>,
+    horizon_days: usize,
+    round_trip_cost_bps: f64,
+) -> Option<f64> {
+    net_head_excess(
+        ann_excess,
+        one_sided_turnover,
+        horizon_days,
+        round_trip_cost_bps,
+        242.0,
+    )
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Default)]
+pub struct FactorSetFilterSpec {
+    #[serde(flatten)]
+    pub research: ResearchFilter,
+    #[serde(default)]
+    pub accepted_only: bool,
+    pub parent_set_id: Option<i64>,
+    pub secondary_set_id: Option<i64>,
+    pub combine_op: Option<FactorSetCombineOp>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "qsuite_factor_types::eval::optional_display"
+    )]
+    pub eval_start: Option<TradeDate>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "qsuite_factor_types::eval::optional_display"
+    )]
+    pub eval_end: Option<TradeDate>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub neutralize: Option<qsuite_factor_types::eval::NeutralizeMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rolling: Option<FactorSetRollingSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub round_trip_cost_bps: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_net_top5_excess_5d: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_net_top5_excess_10d: Option<f64>,
+    pub min_ir: Option<f64>,
+    pub min_fitness: Option<f64>,
+    pub min_abs_rank_ic: Option<f64>,
+    pub max_two_sided_turnover: Option<f64>,
+    pub min_two_sided_turnover: Option<f64>,
+    pub min_autocorr: Option<f64>,
+    pub max_autocorr: Option<f64>,
+    pub min_positive_year_ratio: Option<f64>,
+    pub max_abs_rank_corr: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_factors: Option<usize>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub exact_orthogonal: bool,
+    #[serde(default)]
+    pub sort_by: FactorSetPriority,
+    #[serde(default)]
+    pub include_ids: Vec<i64>,
+    #[serde(default)]
+    pub exclude_ids: Vec<i64>,
+    #[serde(default)]
+    pub exclude_set_ids: Vec<i64>,
+}
+
+const FACTOR_SET_SPEC_OWN_FIELDS: &[&str] = &[
+    "accepted_only",
+    "parent_set_id",
+    "secondary_set_id",
+    "combine_op",
+    "eval_start",
+    "eval_end",
+    "neutralize",
+    "rolling",
+    "round_trip_cost_bps",
+    "min_net_top5_excess_5d",
+    "min_net_top5_excess_10d",
+    "min_ir",
+    "min_fitness",
+    "min_abs_rank_ic",
+    "max_two_sided_turnover",
+    "min_two_sided_turnover",
+    "min_autocorr",
+    "max_autocorr",
+    "min_positive_year_ratio",
+    "max_abs_rank_corr",
+    "max_factors",
+    "exact_orthogonal",
+    "sort_by",
+    "include_ids",
+    "exclude_ids",
+    "exclude_set_ids",
+];
+
+impl<'de> Deserialize<'de> for FactorSetFilterSpec {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let mut map = serde_json::Map::deserialize(deserializer)?;
+        let mut research_map = serde_json::Map::new();
+        for &key in ResearchFilter::FIELD_NAMES {
+            if let Some(val) = map.remove(key) {
+                research_map.insert(key.to_owned(), val);
+            }
+        }
+        fn take<T: serde::de::DeserializeOwned, E: serde::de::Error>(
+            map: &mut serde_json::Map<String, serde_json::Value>,
+            key: &str,
+        ) -> Result<Option<T>, E> {
+            let Some(val) = map.remove(key) else {
+                return Ok(None);
+            };
+            if val.is_null() {
+                return Ok(None);
+            }
+            serde_json::from_value(val).map(Some).map_err(E::custom)
+        }
+        let sort_by = match (
+            take::<FactorSetPriority, _>(&mut map, "sort_by")?,
+            take::<FactorSetPriority, _>(&mut map, "priority")?,
+        ) {
+            (Some(s), None) => s,
+            (None, Some(p)) => p,
+            (None, None) => FactorSetPriority::default(),
+            (Some(_), Some(_)) => {
+                return Err(serde::de::Error::custom(
+                    "cannot specify both sort_by and legacy alias priority",
+                ));
+            }
+        };
+        // Legacy persisted JSON specs may still contain `include_composites`; ignore losslessly.
+        let _ = map.remove("include_composites");
+        let spec = Self {
+            research: serde_json::from_value(serde_json::Value::Object(research_map))
+                .map_err(serde::de::Error::custom)?,
+            accepted_only: take::<bool, _>(&mut map, "accepted_only")?.unwrap_or(false),
+            parent_set_id: take(&mut map, "parent_set_id")?,
+            secondary_set_id: take(&mut map, "secondary_set_id")?,
+            combine_op: take(&mut map, "combine_op")?,
+            eval_start: take::<String, _>(&mut map, "eval_start")?
+                .map(|s| s.parse().map_err(serde::de::Error::custom))
+                .transpose()?,
+            eval_end: take::<String, _>(&mut map, "eval_end")?
+                .map(|s| s.parse().map_err(serde::de::Error::custom))
+                .transpose()?,
+            neutralize: take(&mut map, "neutralize")?,
+            rolling: take(&mut map, "rolling")?,
+            round_trip_cost_bps: take(&mut map, "round_trip_cost_bps")?,
+            min_net_top5_excess_5d: take(&mut map, "min_net_top5_excess_5d")?,
+            min_net_top5_excess_10d: take(&mut map, "min_net_top5_excess_10d")?,
+            min_ir: take(&mut map, "min_ir")?,
+            min_fitness: take(&mut map, "min_fitness")?,
+            min_abs_rank_ic: take(&mut map, "min_abs_rank_ic")?,
+            max_two_sided_turnover: take(&mut map, "max_two_sided_turnover")?,
+            min_two_sided_turnover: take(&mut map, "min_two_sided_turnover")?,
+            min_autocorr: take(&mut map, "min_autocorr")?,
+            max_autocorr: take(&mut map, "max_autocorr")?,
+            min_positive_year_ratio: take(&mut map, "min_positive_year_ratio")?,
+            max_abs_rank_corr: take(&mut map, "max_abs_rank_corr")?,
+            max_factors: take(&mut map, "max_factors")?,
+            exact_orthogonal: take::<bool, _>(&mut map, "exact_orthogonal")?.unwrap_or(false),
+            sort_by,
+            include_ids: take::<Vec<i64>, _>(&mut map, "include_ids")?.unwrap_or_default(),
+            exclude_ids: take::<Vec<i64>, _>(&mut map, "exclude_ids")?.unwrap_or_default(),
+            exclude_set_ids: take::<Vec<i64>, _>(&mut map, "exclude_set_ids")?.unwrap_or_default(),
+        };
+        if let Some(unknown) = map.keys().next() {
+            static EXPECTED: std::sync::LazyLock<Vec<&'static str>> =
+                std::sync::LazyLock::new(|| {
+                    let mut fields: Vec<&'static str> = FACTOR_SET_SPEC_OWN_FIELDS.to_vec();
+                    fields.extend_from_slice(ResearchFilter::FIELD_NAMES);
+                    fields
+                });
+            return Err(serde::de::Error::unknown_field(
+                unknown,
+                EXPECTED.as_slice(),
+            ));
+        }
+        Ok(spec)
+    }
+}
+
+impl FactorSetFilterSpec {
+    pub fn is_point_in_time(&self) -> bool {
+        self.eval_start.is_some() || self.eval_end.is_some()
+    }
+
+    pub fn is_rolling(&self) -> bool {
+        self.rolling.is_some()
+    }
+
+    pub fn resolved_round_trip_cost_bps(&self) -> f64 {
+        self.round_trip_cost_bps
+            .unwrap_or(DEFAULT_ROUND_TRIP_COST_BPS)
+    }
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FactorSetItemSummary {
+    #[serde(
+        flatten,
+        serialize_with = "serialize_item_metrics",
+        deserialize_with = "read_flat_metrics"
+    )]
+    pub research: ResearchMetrics,
+    pub margin_bps: Option<f64>,
+    pub factor_id: i64,
+    pub name: Option<String>,
+    pub description: Option<String>,
+    pub ir: Option<f64>,
+    pub fitness: Option<f64>,
+    pub rank_ic_mean: Option<f64>,
+    pub rank_ic_ir: Option<f64>,
+    pub ann_excess_return: Option<f64>,
+    pub two_sided_turnover: Option<f64>,
+    pub rank_autocorr_1d: Option<f64>,
+    pub positive_year_ratio: Option<f64>,
+    pub folded_count: usize,
+    pub has_fingerprint: bool,
+    #[serde(default)]
+    pub active_slices: usize,
+    #[serde(default)]
+    pub total_slices: usize,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FactorSetPreview {
+    pub source_count: usize,
+    pub metric_passed_count: usize,
+    pub corr_folded_count: usize,
+    pub missing_fingerprint_count: usize,
+    pub selected_count: usize,
+    #[serde(default)]
+    pub items_truncated: bool,
+    #[serde(default)]
+    pub cycle_mix: Option<String>,
+    pub mean_ir: Option<f64>,
+    pub mean_fitness: Option<f64>,
+    pub mean_turnover: Option<f64>,
+    pub mean_autocorr: Option<f64>,
+    pub items: Vec<FactorSetItemSummary>,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StudyFactorSetRecord {
+    pub status: FactorSetStatus,
+    pub build_task_id: Option<i64>,
+    pub build_stage: Option<String>,
+    pub progress_done: usize,
+    pub progress_total: Option<usize>,
+    pub error_message: Option<String>,
+    pub id: i64,
+    pub study_id: i64,
+    pub name: String,
+    pub description: Option<String>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archived_at: Option<String>,
+    pub source_kind: FactorSetSourceKind,
+    pub source_model_id: Option<i64>,
+    pub spec: FactorSetFilterSpec,
+    pub parent_set_id: Option<i64>,
+    pub secondary_set_id: Option<i64>,
+    pub parent_set_name: Option<String>,
+    pub secondary_set_name: Option<String>,
+    pub source_model_name: Option<String>,
+    pub source_seed_run_id: Option<i64>,
+    #[serde(default)]
+    pub segment_seq: Option<i32>,
+    #[serde(default)]
+    pub folded_count: usize,
+    pub factor_count: usize,
+    pub mean_ir: Option<f64>,
+    pub mean_fitness: Option<f64>,
+    pub mean_turnover: Option<f64>,
+    pub mean_autocorr: Option<f64>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct StudyFactorSetPage {
+    pub items: Vec<StudyFactorSetRecord>,
+    pub total: usize,
+    pub limit: usize,
+    pub offset: usize,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StudyFactorSetDetail {
+    #[serde(flatten)]
+    pub set: StudyFactorSetRecord,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<i64>,
+    pub factor_ids: Vec<i64>,
+    pub items: Vec<FactorSetItemSummary>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub slices: Vec<FactorSetSliceRecord>,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreateStudyFactorSetInput {
+    pub name: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default = "default_derived_kind")]
+    pub source_kind: FactorSetSourceKind,
+    #[serde(default)]
+    pub source_model_id: Option<i64>,
+    #[serde(default)]
+    pub spec: FactorSetFilterSpec,
+    #[serde(default)]
+    pub factor_ids: Option<Vec<i64>>,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct UpdateStudyFactorSetInput {
+    pub name: Option<String>,
+    pub description: Option<String>,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct UpdateAssetMetaInput {
+    #[serde(default)]
+    pub add_tags: Vec<String>,
+    #[serde(default)]
+    pub remove_tags: Vec<String>,
+    #[serde(default)]
+    pub note: Option<Option<String>>,
+    #[serde(default)]
+    pub archived: Option<bool>,
+}
+
+pub use qsuite_factor::ExprEquivalence;
+pub use qsuite_factor_types::{
+    ArenaRejectReason, BlobSha256, CurationAnchorConfig, CurationAnchorWindow, DuplicatePolicy,
+    ExprMatch, FingerprintConfigHash, MinedFactorSource,
+};
+
+pub struct StandaloneGruSpecInput<'a> {
+    pub train_universe: &'a str,
+    pub train_benchmark: &'a str,
+    pub train_min_list_days: i32,
+    pub train_start_date: &'a str,
+    pub train_end_date: &'a str,
+    pub gru_config: &'a GruTrainConfig,
+    pub extra_factors: &'a [GruExtraFactorSnapshot],
+    pub folds: &'a [GruFoldSummary],
+    pub oos_predicted_cells: usize,
+}
+
+pub enum FactorDefinition<'a> {
+    Expr {
+        checked: &'a qsuite_factor::CheckedFactor,
+        parents: &'a [i64],
+    },
+    StandaloneGru {
+        spec_hash: &'a str,
+        spec: StandaloneGruSpecInput<'a>,
+        model_blob_sha256: &'a BlobSha256,
+    },
+}
+
+pub enum FactorCreateOrigin<'a> {
+    Manual {
+        watermark: Option<qsuite_core::TradeDate>,
+    },
+    Mined {
+        source: MinedFactorSource,
+        source_model: Option<&'a str>,
+        arena_id: i64,
+    },
+}
+
+pub struct CreateFactorCmd<'a> {
+    pub market: qsuite_core::MarketDomain,
+    pub name: Option<&'a str>,
+    pub description: Option<&'a str>,
+    pub definition: FactorDefinition<'a>,
+    pub origin: FactorCreateOrigin<'a>,
+    pub on_duplicate: DuplicatePolicy,
+}
+
+#[derive(Debug, Clone)]
+pub enum CreateFactorOutcome {
+    Created {
+        factor: FactorRecord,
+    },
+    ReusedExisting {
+        factor: FactorRecord,
+        matched_by: ExprEquivalence,
+    },
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct FactorMetaPatch<'a> {
+    pub name: Option<Option<&'a str>>,
+    pub description: Option<Option<&'a str>>,
+}
+
+pub struct SaveExprCandidateCmd<'a> {
+    pub market: qsuite_core::MarketDomain,
+    pub checked: &'a qsuite_factor::CheckedFactor,
+    pub source: &'a str,
+    pub source_model: Option<&'a str>,
+    pub hypothesis: Option<&'a str>,
+    pub generated_end_date: Option<qsuite_core::TradeDate>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExprCandidateRecord {
+    pub id: i64,
+    pub market: String,
+    pub expr_toml: String,
+    pub expr_hash: String,
+    pub canonical_hash: String,
+    pub oriented_canonical_hash: String,
+    pub source: String,
+    pub source_model: Option<String>,
+    pub hypothesis: Option<String>,
+    pub generated_end_date: Option<String>,
+    pub promoted_factor_id: Option<i64>,
+    pub created_at: String,
+}
+
+use qsuite_factor_types::{
+    eval::{FactorEvalReport, FactorFingerprint},
+    gru::{GruFoldSummary, GruTrainConfig},
+};
+macro_rules! mining_record {
+    (@column $field:ident) => { stringify!($field) };
+    (@column $field:ident => $column:literal) => { $column };
+    ($name:ident, $label:ident: $enum:ty, $($field:ident: $ty:ty $(=> $column:literal)?),+ $(,)?) => {
+        #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+        pub struct $name { pub $label: $enum, $(pub $field: $ty),+ }
+        impl $name {
+            pub(crate) fn read(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
+                let index = row.as_ref().column_index(stringify!($label))?;
+                let label = row.get::<_, String>(index)?.parse().map_err(|error: FactorServiceError|
+                    rusqlite::Error::FromSqlConversionFailure(index, rusqlite::types::Type::Text, Box::new(error)))?;
+                Ok(Self { $label: label, $($field: row.get(mining_record!(@column $field $(=> $column)?))?),+ })
+            }
+        }
+    };
+}
+controlled_enum!(GruMiningRunStatus,"lowercase",Queued=>"queued",Running=>"running",Completed=>"completed",Stopped=>"stopped",Cancelled=>"cancelled",Failed=>"failed");
+pub type GruExtraFactorSnapshot = LgbmInputFactorSnapshot;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FactorGruSpec {
+    pub train_universe: String,
+    pub train_benchmark: String,
+    pub train_min_list_days: i32,
+    pub train_start_date: String,
+    pub train_end_date: String,
+    pub gru_config: GruTrainConfig,
+    pub extra_factors: Vec<GruExtraFactorSnapshot>,
+    pub model_blob_sha256: String,
+    pub factor_set_id: Option<i64>,
+    pub folds: Vec<GruFoldSummary>,
+    pub oos_predicted_cells: usize,
+}
+
+pub struct CreateGruFactorInput<'a> {
+    pub name: Option<&'a str>,
+    pub description: Option<&'a str>,
+    pub status: FactorStatus,
+    pub source: FactorSource,
+    pub mining_arena_id: Option<i64>,
+    pub study_id: Option<i64>,
+    pub segment_seq: Option<i32>,
+    pub model_blob_sha256: &'a str,
+    pub factor_set_id: Option<i64>,
+    pub gru_config: &'a GruTrainConfig,
+    pub extra_factors: &'a [GruExtraFactorSnapshot],
+    pub folds: &'a [GruFoldSummary],
+    pub oos_predicted_cells: usize,
+    pub report: &'a FactorEvalReport,
+    pub fingerprint: Option<&'a FactorFingerprint>,
+}
+
+controlled_enum!(GruMiningOutcome, "snake_case", HashDup => "hash_dup", TrainFailed => "train_failed", QualityFailed => "quality_failed", TooCorrelated => "too_correlated", Accepted => "accepted");
+
+mining_record! {
+    GruMiningRunRecord, status: GruMiningRunStatus,
+    id: i64 => "task_id", task_id: i64 => "task_id", mining_arena_id: Option<i64>, study_id: Option<i64>, segment_seq: Option<i32>, trials_total: usize,
+    error_message: Option<String>, finished_at: Option<String>, config_hash: String,
+    config_toml: String, trials_completed: usize,
+    total_accepted: usize, started_at: String, updated_at: String,
+}
+mining_record! {
+    GruMiningAttemptRecord, outcome: GruMiningOutcome,
+    id: i64, run_id: i64, trial_index: usize, factor_id: Option<i64>, spec_hash: String,
+    candidate_json: String, diagnostic_json: String, elapsed_ms: u64, created_at: String,
+}
+
+pub struct CreateGruMiningRunInput<'a> {
+    pub mining_arena_id: Option<i64>,
+    pub study_id: Option<i64>,
+    pub segment_seq: Option<i32>,
+    pub trials_total: usize,
+    pub config_hash: &'a str,
+    pub config_toml: &'a str,
+}
+
+pub struct UpdateGruMiningRunInput {
+    pub run_id: i64,
+    pub status: GruMiningRunStatus,
+    pub error_message: Option<String>,
+}
+
+#[derive(Clone, Copy)]
+pub struct CreateGruMiningAttemptInput<'a> {
+    pub run_id: i64,
+    pub trial_index: usize,
+    pub factor_id: Option<i64>,
+    pub spec_hash: &'a str,
+    pub candidate_json: &'a str,
+    pub outcome: GruMiningOutcome,
+    pub diagnostic_json: &'a str,
+    pub elapsed_ms: u64,
+}
+
+controlled_enum!(MiningArenaStatus, "lowercase", Active => "active", Archived => "archived");
+controlled_enum!(MiningArenaFactorStatus, "lowercase", Accepted => "accepted", Rejected => "rejected");
+controlled_enum!(MiningArenaFactorOrigin, "lowercase", Llm => "llm", Gru => "gru", Gp => "gp");
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct MiningArenaRecord {
+    pub id: i64,
+    pub market: String,
+    pub bar_interval: String,
+    pub fee_bps: f64,
+    pub name: String,
+    pub description: String,
+    pub universe: String,
+    pub benchmark: String,
+    pub min_list_days: i32,
+    pub neutralize: String,
+    pub exec_price: String,
+    pub start_date: String,
+    pub end_date: String,
+    pub status: MiningArenaStatus,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct CreateMiningArenaInput<'a> {
+    pub market: &'a str,
+    pub bar_interval: &'a str,
+    pub fee_bps: f64,
+    pub name: &'a str,
+    pub description: &'a str,
+    pub universe: &'a str,
+    pub benchmark: &'a str,
+    pub min_list_days: i32,
+    pub neutralize: &'a str,
+    pub exec_price: &'a str,
+    pub start_date: &'a str,
+    pub end_date: &'a str,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct UpdateMiningArenaInput<'a> {
+    pub bar_interval: Option<&'a str>,
+    pub fee_bps: Option<f64>,
+    pub name: Option<&'a str>,
+    pub description: Option<&'a str>,
+    pub universe: Option<&'a str>,
+    pub benchmark: Option<&'a str>,
+    pub min_list_days: Option<i32>,
+    pub neutralize: Option<&'a str>,
+    pub exec_price: Option<&'a str>,
+    pub start_date: Option<&'a str>,
+    pub end_date: Option<&'a str>,
+    pub status: Option<MiningArenaStatus>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ListMiningArenasQuery {
+    pub market: Option<String>,
+    pub status: Option<MiningArenaStatus>,
+    pub universe: Option<String>,
+    pub query: Option<String>,
+    pub limit: usize,
+    pub offset: usize,
+}
+
+impl Default for ListMiningArenasQuery {
+    fn default() -> Self {
+        Self {
+            market: None,
+            status: None,
+            universe: None,
+            query: None,
+            limit: 50,
+            offset: 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct MiningArenaStatusCounts {
+    pub total: usize,
+    pub active: usize,
+    pub archived: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct MiningArenaListItem {
+    pub arena: MiningArenaRecord,
+    pub accepted_factor_count: usize,
+    pub rejected_factor_count: usize,
+    pub job_count: usize,
+    pub gru_run_count: usize,
+    #[serde(default)]
+    pub gp_run_count: usize,
+    pub active_task_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+pub struct MiningArenaPage {
+    pub items: Vec<MiningArenaListItem>,
+    pub total: usize,
+    pub universes: Vec<String>,
+    pub status_counts: MiningArenaStatusCounts,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct MiningArenaDetail {
+    pub arena: MiningArenaRecord,
+    pub is_locked: bool,
+    pub active_task_count: usize,
+    pub accepted_factor_count: usize,
+    pub rejected_factor_count: usize,
+    pub job_count: usize,
+    pub gru_run_count: usize,
+    #[serde(default)]
+    pub gp_run_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MiningArenaFactorItem {
+    pub arena_id: i64,
+    pub factor_id: i64,
+    pub kind: FactorKind,
+    pub name: Option<String>,
+    pub description: Option<String>,
+    pub expr_toml: Option<String>,
+    pub source: FactorSource,
+    pub source_model: Option<String>,
+    pub discovery_end_date: Option<String>,
+    pub status: MiningArenaFactorStatus,
+    pub status_note: Option<String>,
+    pub origin: MiningArenaFactorOrigin,
+    pub eval: FactorEvalSummary,
+    pub added_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct ListMiningArenaFactorsQuery {
+    pub kind: Option<FactorKind>,
+    pub status: Option<MiningArenaFactorStatus>,
+    pub origin: Option<MiningArenaFactorOrigin>,
+    pub query: Option<String>,
+    pub sort: FactorSortField,
+    pub order: Option<FactorSortOrder>,
+    pub limit: usize,
+    pub offset: usize,
+}
+
+impl Default for ListMiningArenaFactorsQuery {
+    fn default() -> Self {
+        Self {
+            kind: None,
+            status: None,
+            origin: None,
+            query: None,
+            sort: FactorSortField::Id,
+            order: None,
+            limit: 50,
+            offset: 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct MiningArenaFactorPage {
+    pub items: Vec<MiningArenaFactorItem>,
+    pub total: usize,
+    pub accepted_count: usize,
+    pub rejected_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FactorArenaMembership {
+    pub arena_id: i64,
+    pub arena_name: String,
+    pub market: String,
+    pub start_date: String,
+    pub end_date: String,
+    pub status: MiningArenaFactorStatus,
+    pub origin: MiningArenaFactorOrigin,
+    pub eval_id: i64,
+}
+
+pub enum EvalReportPayload<'a> {
+    CrossSectional(&'a qsuite_factor_types::eval::FactorEvalReport),
+    TimeSeries(&'a qsuite_factor_types::eval::TimeSeriesEvalReport),
+}
+
+pub struct SaveMinedFactorCmd<'a> {
+    pub arena_id: i64,
+    pub factor: CreateFactorCmd<'a>,
+    pub eval: EvalReportPayload<'a>,
+    pub fingerprint: Option<&'a crate::PreparedRawFingerprint<'a>>,
+    pub status: MiningArenaFactorStatus,
+    pub status_note: Option<&'a str>,
+}
+
+#[derive(Debug, Clone)]
+pub struct SaveMinedFactorOutcome {
+    pub factor: FactorRecord,
+    pub eval_id: i64,
+    pub reused_existing: bool,
+}
+
+controlled_enum!(
+    ArenaRejectionOrigin,
+    "snake_case",
+    Llm => "llm",
+    Gp => "gp"
+);
+
+impl ArenaRejectionOrigin {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Llm => "llm",
+            Self::Gp => "gp",
+        }
+    }
+}
+
+pub struct SaveArenaRejectionCmd<'a> {
+    pub arena_id: i64,
+    pub checked: &'a qsuite_factor::CheckedFactor,
+    pub origin: ArenaRejectionOrigin,
+    pub source_model: Option<&'a str>,
+    pub hypothesis: Option<&'a str>,
+    pub reason: ArenaRejectReason,
+    pub summary_json: &'a str,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ArenaCandidateMatch {
+    InArena {
+        factor_id: i64,
+        status: MiningArenaFactorStatus,
+    },
+    Rejected {
+        candidate_id: i64,
+        reason: ArenaRejectReason,
+    },
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ArenaRejectionQuery {
+    pub origin: Option<ArenaRejectionOrigin>,
+    pub reason: Option<ArenaRejectReason>,
+    pub limit: usize,
+    pub offset: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ArenaRejectionItem {
+    pub arena_id: i64,
+    pub candidate_id: i64,
+    pub expr_toml: String,
+    pub expr_hash: String,
+    pub canonical_hash: String,
+    pub oriented_canonical_hash: String,
+    pub origin: ArenaRejectionOrigin,
+    pub reason: ArenaRejectReason,
+    pub source_model: Option<String>,
+    pub hypothesis: Option<String>,
+    pub promoted_factor_id: Option<i64>,
+    pub summary_json: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ArenaRejectionPage {
+    pub items: Vec<ArenaRejectionItem>,
+    pub total: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArenaFactorHash {
+    pub factor_id: i64,
+    pub expr_hash: String,
+    pub canonical_hash: String,
+    pub oriented_canonical_hash: String,
+    pub status: MiningArenaFactorStatus,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArenaRejectionHash {
+    pub candidate_id: i64,
+    pub expr_hash: String,
+    pub canonical_hash: String,
+    pub oriented_canonical_hash: String,
+    pub reason: ArenaRejectReason,
+}

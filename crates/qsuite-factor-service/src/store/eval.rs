@@ -1,0 +1,1886 @@
+use super::*;
+use qsuite_factor_types::eval::FactorEvalReport;
+
+// Keep each archive column beside its report value. The same column list drives
+// both the insert and the update, so refreshing a report replaces every field.
+macro_rules! archive {
+    ($tx:expr, $id:expr, $hash:expr, $($column:ident => $value:expr),+ $(,)?) => {{
+        let columns = [$(stringify!($column)),+];
+        let placeholders = vec!["?"; columns.len()];
+        let excluded = [$(concat!("excluded.", stringify!($column))),+];
+        let sql = format!("INSERT INTO factor_evals (factor_id,eval_config_hash,{cols}) VALUES (?,?,{})
+                           ON CONFLICT(factor_id,eval_config_hash) DO UPDATE SET ({cols})=({}) RETURNING id",
+                           placeholders.join(","), excluded.join(","), cols=columns.join(","));
+        $tx.query_row(&sql, params![$id,$hash,$($value),+], |r| r.get::<_,i64>(0))
+    }};
+}
+
+const FACTOR_LIST_FILTERS: &str = r"
+    FROM study_factors sf JOIN factors f ON f.id=sf.factor_id
+    LEFT JOIN factor_evals e ON e.id=(
+        SELECT a.eval_id FROM study_segment_evals a JOIN factor_evals v ON v.id=a.eval_id
+        WHERE a.study_id=sf.study_id AND a.factor_id=f.id AND a.segment_seq<=?8
+          AND (?9 IS NULL OR a.segment_seq=?9) AND (?10 IS NULL OR v.end_date<=?10)
+          AND (?1 IS NULL OR v.universe=?1)
+        ORDER BY a.segment_seq DESC LIMIT 1)
+    WHERE sf.study_id=?7 AND (?1 IS NULL OR e.id IS NOT NULL) AND (?2 IS NULL OR sf.status=?2)
+        AND (?3 IS NULL OR f.source=?3) AND (?4 IS NULL OR f.created_at>=?4)
+        AND (?5 IS NULL OR f.kind=?5)
+        AND (?6 IS NULL OR CAST(f.id AS TEXT) LIKE ?6 ESCAPE '\'
+            OR coalesce(f.name, '') LIKE ?6 ESCAPE '\'
+            OR coalesce(f.description, '') LIKE ?6 ESCAPE '\'
+            OR lower(coalesce(f.source_model, '')) LIKE ?6 ESCAPE '\'
+            OR f.expr_toml LIKE ?6 ESCAPE '\')
+";
+
+struct FactorDetailParts<E> {
+    curation: Option<FactorCurationRecord>,
+    factor: FactorRecord,
+    parents: Vec<RelatedFactorSummary>,
+    children: Vec<RelatedFactorSummary>,
+    evals: Vec<E>,
+    segment_history: Vec<FactorSegmentEval>,
+    gru_spec: Option<FactorGruSpec>,
+    lgbm_spec: Option<LgbmFactorSpec>,
+    arena_memberships: Vec<FactorArenaMembership>,
+}
+
+fn arena_ids_for_factor(conn: &Connection, factor_id: i64) -> Result<Vec<i64>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT arena_id FROM mining_arena_factors WHERE factor_id=?1 ORDER BY arena_id",
+    )?;
+    Ok(stmt
+        .query_map([factor_id], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
+fn arena_memberships_for_factor(
+    conn: &Connection,
+    factor_id: i64,
+) -> Result<Vec<FactorArenaMembership>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT rf.arena_id, mr.name, mr.market, mr.start_date, mr.end_date,
+                rf.status, rf.origin, rf.eval_id
+         FROM mining_arena_factors rf
+         JOIN mining_arenas mr ON mr.id = rf.arena_id
+         WHERE rf.factor_id = ?1
+         ORDER BY rf.arena_id DESC",
+    )?;
+    let mut rows = stmt.query([factor_id])?;
+    let mut out = Vec::new();
+    while let Some(r) = rows.next()? {
+        out.push(FactorArenaMembership {
+            arena_id: r.get(0)?,
+            arena_name: r.get(1)?,
+            market: r.get(2)?,
+            start_date: r.get(3)?,
+            end_date: r.get(4)?,
+            status: parse_stored(r.get(5)?)?,
+            origin: parse_stored(r.get(6)?)?,
+            eval_id: r.get(7)?,
+        });
+    }
+    Ok(out)
+}
+
+fn check_mining_arena_window(range: &MiningArenaRecord, start: &str, end: &str) -> Result<()> {
+    if start < range.start_date.as_str() {
+        return Err(FactorServiceError::InvalidInput(format!(
+            "evaluation start {start} precedes mining range {:?} start {}",
+            range.name, range.start_date
+        )));
+    }
+    if end < start {
+        return Err(FactorServiceError::InvalidInput(format!(
+            "evaluation end {end} precedes start {start}"
+        )));
+    }
+    if end > range.end_date.as_str() {
+        return Err(FactorServiceError::InvalidInput(format!(
+            "evaluation end {end} exceeds mining range {:?} end {}",
+            range.name, range.end_date
+        )));
+    }
+    Ok(())
+}
+
+impl FactorService {
+    pub fn holdout_locked_eval_settings(
+        &self,
+        study_id: i64,
+        factor_id: i64,
+        segment_seq: i32,
+    ) -> Result<Option<HoldoutLockedEvalSettings>> {
+        let Some(mut conn) = self.open_ro_if_exists()? else {
+            return Ok(None);
+        };
+        let tx = conn.transaction()?;
+        let study = load_study(&tx, Some(study_id))?;
+        if study.phase_segment_seq(PhaseKind::HoldoutAudit) != Some(segment_seq) {
+            return Ok(None);
+        }
+        load_holdout_locked_settings(&tx, study.id, factor_id, segment_seq).map(Some)
+    }
+
+    pub fn backfill_source(
+        &self,
+        study_id: i64,
+        seq: i32,
+        factor_id: i64,
+        target: &BackfillTarget,
+    ) -> Result<FactorEvalSummary> {
+        let mut db = self
+            .open_ro_if_exists()?
+            .ok_or_else(|| FactorServiceError::NotFound("study".into()))?;
+        let tx = db.transaction()?;
+        let study = load_study(&tx, Some(study_id))?;
+        if study.status != StudyStatus::Active || study.current_segment_seq != seq {
+            return Err(FactorServiceError::StudyBoundaryViolation(
+                "backfill requires the current writable segment".into(),
+            ));
+        }
+        let eval = tx.query_row(
+            "SELECT e.* FROM study_segment_evals a JOIN factor_evals e ON e.id=a.eval_id AND e.factor_id=a.factor_id
+             WHERE a.study_id=? AND a.segment_seq=? AND a.factor_id=? AND e.id=?
+             AND e.eval_config_hash=? AND e.evaluated_at=? AND json_extract(e.detail_json, '$.research') IS NULL",
+            params![study_id,seq,factor_id,target.eval_id,target.eval_config_hash,target.evaluated_at],
+            FactorEvalSummary::from_row,
+        ).optional()?.ok_or_else(|| FactorServiceError::InvalidInput("evaluation changed or already backfilled".into()))?;
+        check_range(&study, seq, &eval.start_date, &eval.end_date)?;
+        Ok(eval)
+    }
+
+    pub fn backfill_research_in(
+        tx: &Transaction<'_>,
+        study_id: i64,
+        seq: i32,
+        factor_id: i64,
+        target: &BackfillTarget,
+        report: &FactorEvalReport,
+    ) -> Result<()> {
+        let study = load_study(tx, Some(study_id))?;
+        if study.status != StudyStatus::Active || study.current_segment_seq != seq {
+            return Err(FactorServiceError::StudyBoundaryViolation(
+                "backfill requires the current writable segment".into(),
+            ));
+        }
+        check_range(
+            &study,
+            seq,
+            &report.config.start_date.to_string(),
+            &report.config.end_date.to_string(),
+        )?;
+        check_holdout_eval_contract(tx, &study, seq, factor_id, report)?;
+        if record(tx, study_id, factor_id)?.expr_hash != report.expr_hash
+            || target.eval_config_hash != report.eval_config_hash
+        {
+            return Err(FactorServiceError::InvalidInput(
+                "backfill source, configuration or market watermark changed".into(),
+            ));
+        }
+        let metrics = report.research.as_ref().ok_or_else(|| {
+            FactorServiceError::InvalidInput("worker did not return research metrics".into())
+        })?;
+        let changed = tx.execute(
+            "UPDATE factor_evals SET detail_json=json_set(detail_json, '$.research', json(?))
+             WHERE id=? AND factor_id=? AND eval_config_hash=? AND evaluated_at=?
+             AND data_latest_date=? AND json_extract(detail_json, '$.research') IS NULL
+             AND EXISTS(SELECT 1 FROM study_segment_evals a WHERE a.study_id=? AND a.segment_seq=?
+                        AND a.factor_id=factor_evals.factor_id AND a.eval_id=factor_evals.id)",
+            params![
+                serde_json::to_string(metrics)?,
+                target.eval_id,
+                factor_id,
+                target.eval_config_hash,
+                target.evaluated_at,
+                report.config.data_latest_date.to_string(),
+                study_id,
+                seq
+            ],
+        )?;
+        if changed != 1 {
+            return Err(FactorServiceError::InvalidInput(
+                "evaluation changed or already backfilled".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn save_factor_eval(
+        &self,
+        target: &str,
+        report: &FactorEvalReport,
+    ) -> Result<(FactorRecord, i64)> {
+        self.save_factor_eval_in_study(self.resolve_study(None)?.id, None, target, report)
+    }
+    pub fn save_factor_eval_in_study(
+        &self,
+        study_id: i64,
+        segment_seq: Option<i32>,
+        target: &str,
+        report: &FactorEvalReport,
+    ) -> Result<(FactorRecord, i64)> {
+        self.require_database(target)?;
+        self.write_tx(|tx| {
+            Self::save_factor_eval_in_study_in(tx, study_id, segment_seq, target, report)
+        })
+    }
+
+    pub fn save_factor_eval_in_study_in(
+        tx: &Transaction<'_>,
+        study_id: i64,
+        segment_seq: Option<i32>,
+        target: &str,
+        report: &FactorEvalReport,
+    ) -> Result<(FactorRecord, i64)> {
+        let study = load_study(tx, Some(study_id))?;
+        if study.status != StudyStatus::Active {
+            return Err(FactorServiceError::StudyBoundaryViolation(format!(
+                "study {} is {} and read-only",
+                study.name, study.status
+            )));
+        }
+        let start = report.config.start_date.to_string();
+        let end = report.config.end_date.to_string();
+        let seq = segment_seq.unwrap_or(study.current_segment_seq);
+        if seq != study.current_segment_seq {
+            return Err(FactorServiceError::StudyBoundaryViolation(format!(
+                "segment {seq} is frozen or locked; current segment is {}",
+                study.current_segment_seq
+            )));
+        }
+        check_range(&study, seq, &start, &end)?;
+        let id = resolve_in_market(tx, &study.market, target)?;
+        let factor = match record(tx, study_id, id) {
+            Ok(f) => f,
+            Err(FactorServiceError::NotFound(_)) => {
+                let (kind, source): (String, String) =
+                    tx.query_row("SELECT kind,source FROM factors WHERE id=?", [id], |r| {
+                        Ok((r.get(0)?, r.get(1)?))
+                    })?;
+                let kind = parse_stored(kind)?;
+                require_phase(&study, production_phase_for_factor(tx, kind, id)?)?;
+                let origin = match kind {
+                    FactorKind::Lgbm | FactorKind::Linear => {
+                        check_end(
+                            &study,
+                            study.current_segment_seq,
+                            &lgbm::load_spec(tx, study.id, id)?.train_end_date,
+                        )?;
+                        StudyFactorOrigin::Combined
+                    }
+                    FactorKind::Gru => {
+                        check_end(
+                            &study,
+                            study.current_segment_seq,
+                            &gru::load_spec(tx, id)?.train_end_date,
+                        )?;
+                        if source == "gru" {
+                            StudyFactorOrigin::Mined
+                        } else {
+                            StudyFactorOrigin::Manual
+                        }
+                    }
+                    FactorKind::Expr if source == "llm" => StudyFactorOrigin::Mined,
+                    FactorKind::Expr => StudyFactorOrigin::Manual,
+                };
+                attach(tx, study_id, id, origin)?;
+                record(tx, study_id, id)?
+            }
+            Err(e) => return Err(e),
+        };
+        let eval_id = archive_eval(tx, &study, seq, &factor, report)?;
+        let factor = record(tx, study_id, id)?;
+
+        Ok((factor, eval_id))
+    }
+
+    pub fn save_time_series_eval_in_study(
+        &self,
+        study_id: i64,
+        segment_seq: Option<i32>,
+        target: &str,
+        report: &qsuite_factor_types::eval::TimeSeriesEvalReport,
+    ) -> Result<(FactorRecord, i64)> {
+        self.require_database(target)?;
+        self.write_tx(|tx| {
+            Self::save_time_series_eval_in_study_in(tx, study_id, segment_seq, target, report)
+        })
+    }
+
+    pub fn save_time_series_eval_in_study_in(
+        tx: &Transaction<'_>,
+        study_id: i64,
+        segment_seq: Option<i32>,
+        target: &str,
+        report: &qsuite_factor_types::eval::TimeSeriesEvalReport,
+    ) -> Result<(FactorRecord, i64)> {
+        let study = load_study(tx, Some(study_id))?;
+        if study.market != "crypto" {
+            return Err(FactorServiceError::InvalidInput(format!(
+                "study {} is market {:?}, not crypto",
+                study.name, study.market
+            )));
+        }
+        if study.status != StudyStatus::Active {
+            return Err(FactorServiceError::StudyBoundaryViolation(format!(
+                "study {} is {} and read-only",
+                study.name, study.status
+            )));
+        }
+        let fmt_ms = |ms: i64| -> Result<String> {
+            chrono::DateTime::from_timestamp_millis(ms)
+                .map(|dt| dt.format("%Y-%m-%d").to_string())
+                .ok_or_else(|| FactorServiceError::InvalidInput(format!("invalid epoch ms {ms}")))
+        };
+        let start = fmt_ms(report.start_time_ms)?;
+        let end = fmt_ms(report.end_time_ms)?;
+        let cutoff = fmt_ms(report.data_cutoff_time_ms)?;
+        let seq = segment_seq.unwrap_or(study.current_segment_seq);
+        if seq != study.current_segment_seq {
+            return Err(FactorServiceError::StudyBoundaryViolation(format!(
+                "segment {seq} is frozen or locked; current segment is {}",
+                study.current_segment_seq
+            )));
+        }
+        check_range(&study, seq, &start, &end)?;
+        let id = resolve_in_market(tx, &study.market, target)?;
+        let factor = match record(tx, study_id, id) {
+            Ok(f) => f,
+            Err(FactorServiceError::NotFound(_)) => {
+                let (kind, source): (String, String) =
+                    tx.query_row("SELECT kind,source FROM factors WHERE id=?", [id], |r| {
+                        Ok((r.get(0)?, r.get(1)?))
+                    })?;
+                let kind = parse_stored(kind)?;
+                require_phase(&study, production_phase_for_factor(tx, kind, id)?)?;
+                let origin = match kind {
+                    FactorKind::Lgbm | FactorKind::Linear => StudyFactorOrigin::Combined,
+                    FactorKind::Gru if source == "gru" => StudyFactorOrigin::Mined,
+                    FactorKind::Expr if source == "llm" => StudyFactorOrigin::Mined,
+                    _ => StudyFactorOrigin::Manual,
+                };
+                attach(tx, study_id, id, origin)?;
+                record(tx, study_id, id)?
+            }
+            Err(e) => return Err(e),
+        };
+        if factor.expr_hash != report.expr_hash {
+            return Err(FactorServiceError::Storage(format!(
+                "evaluation expression hash differs from factor #{id}"
+            )));
+        }
+        let ts_json = serde_json::to_string(report)?;
+        let m = &report.metrics;
+        let detail = serde_json::to_string(&StoredEvalDetail {
+            research: Default::default(),
+            yearly_breakdown: Vec::new(),
+            quantiles: None,
+        })?;
+        let timestamp = now();
+        let eval_id = archive!(tx, id, report.eval_config_hash,
+            market => "crypto",
+            bar_interval => report.interval.as_str(),
+            fee_bps => report.fee_bps,
+            ts_metrics_json => Some(ts_json),
+            data_latest_date => cutoff,
+            start_date => start,
+            end_date => end,
+            trading_days => m.days.round().max(0.0) as i64,
+            universe => study.universe.as_str(),
+            benchmark => study.benchmark.as_str(),
+            min_list_days => 0i64,
+            neutralize => "none",
+            exec_price => study.exec_price.as_str(),
+            truncation => 0.0f64,
+            decay => 0i64,
+            booksize => 1.0f64,
+            ic_horizon => 1i64,
+            param_overrides_json => "{}",
+            ic_periods => 0i64,
+            ic_mean => Option::<f64>::None,
+            ic_std => Option::<f64>::None,
+            ic_ir => Option::<f64>::None,
+            ic_ann_ir => Option::<f64>::None,
+            ic_t_stat => Option::<f64>::None,
+            ic_win_rate => Option::<f64>::None,
+            rank_ic_mean => Option::<f64>::None,
+            rank_ic_std => Option::<f64>::None,
+            rank_ic_ir => Option::<f64>::None,
+            rank_ic_ann_ir => Option::<f64>::None,
+            rank_ic_t_stat => Option::<f64>::None,
+            rank_ic_win_rate => Option::<f64>::None,
+            excess_pnl => m.excess_vs_hodl,
+            total_excess_return => m.total_net_return,
+            ann_excess_return => m.ann_net_return,
+            ann_raw_return => m.ann_net_return,
+            ann_excess_vol => Option::<f64>::None,
+            ir => m.net_sharpe.unwrap_or(0.0),
+            max_drawdown => m.max_drawdown,
+            max_dd_days => m.max_dd_duration_days.round().max(0.0) as i64,
+            calmar => m.net_calmar.unwrap_or(0.0),
+            win_days_ratio => m.positive_subperiod_ratio,
+            fitness => m.net_sharpe,
+            avg_long_count => m.active_exposure_ratio,
+            avg_pool_count => report.instruments.len() as f64,
+            one_sided_turnover => Some(m.daily_turnover),
+            two_sided_turnover => Some(m.daily_turnover),
+            margin_bps => m.net_bps_per_turnover,
+            limit_up_blocked_count => 0i64,
+            limit_up_blocked_ratio => 0.0f64,
+            limit_down_blocked_count => 0i64,
+            suspended_blocked_count => 0i64,
+            monotonicity_corr => Option::<f64>::None,
+            top_bottom_spread_ann => Option::<f64>::None,
+            detail_json => detail,
+            evaluated_at => timestamp,
+        )?;
+        tx.execute(
+            "INSERT INTO study_segment_evals(study_id,factor_id,segment_seq,eval_id)
+                 VALUES(?,?,?,?)
+                 ON CONFLICT(study_id,factor_id,segment_seq) DO UPDATE
+                 SET eval_id=excluded.eval_id",
+            params![study.id, id, seq, eval_id],
+        )?;
+        if factor.status == FactorStatus::Draft
+            && study.is_phase_active(production_phase_for_factor(tx, factor.kind, id)?)
+        {
+            tx.execute(
+                "UPDATE study_factors SET status='evaluated',updated_at=?
+                 WHERE study_id=? AND factor_id=?",
+                params![now(), study.id, id],
+            )?;
+        }
+        let factor = record(tx, study_id, id)?;
+        Ok((factor, eval_id))
+    }
+    pub fn list_factors(&self, query: &ListFactorsQuery) -> Result<Vec<FactorListItem>> {
+        Ok(self.read_factor_page(query, false)?.items)
+    }
+
+    pub fn list_factors_page(&self, query: &ListFactorsQuery) -> Result<FactorPage> {
+        self.read_factor_page(query, true)
+    }
+
+    fn read_factor_page(
+        &self,
+        query: &ListFactorsQuery,
+        include_metadata: bool,
+    ) -> Result<FactorPage> {
+        query.research.validate()?;
+        if query.kind.is_some() && !query.kinds.is_empty() {
+            return Err(FactorServiceError::InvalidInput(
+                "cannot specify both kind and kinds".into(),
+            ));
+        }
+        if query.signal_role.is_some() && query.study_id.is_none() {
+            return Err(FactorServiceError::InvalidInput(
+                "signal_role filter requires study_id".into(),
+            ));
+        }
+        let mut effective_kinds: Vec<FactorKind> = Vec::new();
+        if let Some(k) = query.kind {
+            effective_kinds.push(k);
+        } else {
+            for &k in &query.kinds {
+                if !effective_kinds.contains(&k) {
+                    effective_kinds.push(k);
+                }
+            }
+        }
+        let single_kind = if effective_kinds.len() == 1 {
+            Some(effective_kinds[0])
+        } else {
+            None
+        };
+        let since = query.since.as_deref().map(normalize_since).transpose()?;
+        let Some(mut conn) = self.open_ro_if_exists()? else {
+            return Ok(FactorPage::default());
+        };
+        let tx = conn.transaction()?;
+        if query.study_id.is_none()
+            && !tx.query_row("SELECT EXISTS(SELECT 1 FROM studies)", [], |r| {
+                r.get::<_, bool>(0)
+            })?
+        {
+            return Ok(FactorPage::default());
+        }
+        let study = load_study(&tx, query.study_id)?;
+        if let Some(seq) = query.segment_seq {
+            check_seq(&study, seq)?;
+        }
+        let max_end = study.current_segment().and_then(|s| s.end_date.as_deref());
+        let direction = match query.order.unwrap_or(match query.sort {
+            FactorSortField::Id => FactorSortOrder::Asc,
+            _ => FactorSortOrder::Desc,
+        }) {
+            FactorSortOrder::Asc => "ASC",
+            FactorSortOrder::Desc => "DESC",
+        };
+        let mut conditions = FACTOR_LIST_FILTERS.to_owned();
+        let mut values = Vec::new();
+        if effective_kinds.len() > 1 {
+            let placeholders = vec!["?"; effective_kinds.len()].join(",");
+            conditions.push_str(&format!(" AND f.kind IN ({placeholders})"));
+            for k in &effective_kinds {
+                values.push(rusqlite::types::Value::Text(k.to_string()));
+            }
+        }
+        if let Some(role) = query.signal_role {
+            conditions.push_str(signal_role_sql_clause(role));
+        }
+        if let Some(after) = query.missing_research_after {
+            if after < 0
+                || query.segment_seq != Some(study.current_segment_seq)
+                || study.status != StudyStatus::Active
+            {
+                return Err(FactorServiceError::InvalidInput(
+                    "backfill requires a nonnegative cursor and current writable segment".into(),
+                ));
+            }
+            conditions.push_str(
+                " AND f.id > ? AND e.id IS NOT NULL AND (\
+                    json_extract(e.detail_json, '$.research') IS NULL \
+                    OR json_type(e.detail_json, '$.research.top5_ir_10d') IS NULL \
+                    OR json_type(e.detail_json, '$.research.rank_ic_20d') IS NULL\
+                )",
+            );
+            values.push(rusqlite::types::Value::Integer(after));
+        }
+        for bound in query.research.bounds(&Default::default(), None) {
+            let mut field = if bound.field == "margin_bps" {
+                "e.margin_bps".to_owned()
+            } else {
+                format!("json_extract(e.detail_json, '$.research.{}')", bound.field)
+            };
+            if bound.absolute {
+                field = format!("abs({field})");
+            }
+            let op = if bound.upper { "<=" } else { ">=" };
+            conditions.push_str(&format!(" AND {field} {op} ?"));
+            values.push(rusqlite::types::Value::Real(bound.limit));
+        }
+        let order = match query.sort {
+            FactorSortField::Id => format!("f.id {direction}"),
+            FactorSortField::Ir => format!("e.ir {direction} NULLS LAST, f.id"),
+            FactorSortField::Fitness => format!("e.fitness {direction} NULLS LAST, f.id"),
+            FactorSortField::RankIcIr => format!("e.rank_ic_ir {direction} NULLS LAST, f.id"),
+            FactorSortField::AnnExcessReturn => {
+                format!("e.ann_excess_return {direction} NULLS LAST, f.id")
+            }
+            FactorSortField::MaxDrawdown => {
+                format!("e.max_drawdown {direction} NULLS LAST, f.id")
+            }
+            FactorSortField::TwoSidedTurnover => {
+                format!("e.two_sided_turnover {direction} NULLS LAST, f.id")
+            }
+            FactorSortField::NetTop5Excess5d => format!(
+                "(json_extract(e.detail_json, '$.research.top5_ann_excess_5d') - json_extract(e.detail_json, '$.research.top5_one_sided_turnover_5d') * (242.0 / 5.0) * ({DEFAULT_ROUND_TRIP_COST_BPS} / 10000.0)) {direction} NULLS LAST, f.id"
+            ),
+            FactorSortField::NetTop5Excess10d => format!(
+                "(json_extract(e.detail_json, '$.research.top5_ann_excess_10d') - json_extract(e.detail_json, '$.research.top5_one_sided_turnover_10d') * (242.0 / 10.0) * ({DEFAULT_ROUND_TRIP_COST_BPS} / 10000.0)) {direction} NULLS LAST, f.id"
+            ),
+            FactorSortField::CreatedAt => format!("f.created_at {direction}, f.id {direction}"),
+            FactorSortField::UpdatedAt => format!("f.updated_at {direction}, f.id {direction}"),
+            field => format!(
+                "json_extract(e.detail_json, '$.research.{field}') {direction} NULLS LAST, f.id"
+            ),
+        };
+        let sql = format!(
+            "SELECT f.id AS listed_id,e.* {conditions}
+             ORDER BY {order}
+             LIMIT ? OFFSET ?"
+        );
+        let filters: [&dyn rusqlite::ToSql; 10] = [
+            &query.universe,
+            &query.status.map(|status| status.to_string()),
+            &query.source.map(|source| source.to_string()),
+            &since,
+            &single_kind.map(|kind| kind.to_string()),
+            &query.query.as_deref().and_then(like_pattern),
+            &study.id,
+            &study.current_segment_seq,
+            &query.segment_seq,
+            &max_end,
+        ];
+        let bindings = || {
+            filters
+                .into_iter()
+                .chain(values.iter().map(|v| v as &dyn rusqlite::ToSql))
+        };
+        let offset = i64::try_from(query.offset).unwrap_or(i64::MAX);
+        let limit = i64::try_from(query.limit).unwrap_or(i64::MAX);
+        let mut stmt = tx.prepare(&sql)?;
+        let mut rows = stmt.query(rusqlite::params_from_iter(
+            bindings().chain([&limit as &dyn rusqlite::ToSql, &offset]),
+        ))?;
+        let mut page = FactorPage::default();
+        while let Some(row) = rows.next()? {
+            let listed_id: i64 = row.get("listed_id")?;
+            let eval = row
+                .get::<_, Option<i64>>("id")?
+                .map(|_| FactorEvalSummary::from_row(row))
+                .transpose()?;
+            page.items.push(FactorListItem {
+                factor: record(&tx, study.id, listed_id)?,
+                segment_history: segment_evals(&tx, &study, listed_id)?,
+                curation: curation::lookup(&tx, listed_id)?,
+                market: study.market.clone(),
+                arena_ids: arena_ids_for_factor(&tx, listed_id)?,
+                eval,
+            });
+        }
+        if include_metadata {
+            page.total = tx.query_row(
+                &format!("SELECT count(*) {conditions}"),
+                rusqlite::params_from_iter(bindings()),
+                |row| row.get(0),
+            )?;
+            page.universes = tx
+                .prepare(
+                    "SELECT DISTINCT e.universe
+             FROM study_segment_evals a
+             JOIN factor_evals e ON e.id=a.eval_id
+             WHERE a.study_id=?1 AND a.segment_seq<=?2
+             AND (?3 IS NULL OR e.end_date<=?3)
+             ORDER BY e.universe",
+                )?
+                .query_map(
+                    params![study.id, study.current_segment_seq, max_end],
+                    |row| row.get(0),
+                )?
+                .collect::<rusqlite::Result<_>>()?;
+            page.status_counts = status_counts(&tx, study.id, &effective_kinds, query.signal_role)?;
+        }
+        Ok(page)
+    }
+
+    pub fn get_factor_detail(&self, target: &str) -> Result<FactorDetail> {
+        self.get_factor_detail_in_study(None, target)
+    }
+    pub fn get_factor_detail_in_study(
+        &self,
+        study_id: Option<i64>,
+        target: &str,
+    ) -> Result<FactorDetail> {
+        let parts = self.read_factor_detail(study_id, target, |row| {
+            Ok(FactorEvalSummary::from_row(row)?)
+        })?;
+        let current_eval = parts.segment_history.last().map(|s| s.eval.clone());
+        Ok(FactorDetail {
+            curation: parts.curation,
+            factor: parts.factor,
+            eval: current_eval,
+            parents: parts.parents,
+            children: parts.children,
+            evals: parts.evals,
+            segment_history: parts.segment_history,
+            lgbm_spec: parts.lgbm_spec,
+            gru_spec: parts.gru_spec,
+            arena_memberships: parts.arena_memberships,
+        })
+    }
+
+    pub fn get_factor_full_detail(&self, target: &str) -> Result<FactorFullDetail> {
+        self.get_factor_full_detail_in_study(None, target)
+    }
+    pub fn get_factor_full_detail_in_study(
+        &self,
+        study_id: Option<i64>,
+        target: &str,
+    ) -> Result<FactorFullDetail> {
+        let parts = self.read_factor_detail(study_id, target, |row| {
+            let detail_json: String = row.get("detail_json")?;
+            Ok(FactorEvalWithDetail {
+                summary: FactorEvalSummary::from_row(row)?,
+                detail: serde_json::from_str(&detail_json)?,
+            })
+        })?;
+        let current_eval = parts.segment_history.last().map(|s| s.eval.clone());
+        Ok(FactorFullDetail {
+            curation: parts.curation,
+            factor: parts.factor,
+            eval: current_eval,
+            parents: parts.parents,
+            children: parts.children,
+            evals: parts.evals,
+            segment_history: parts.segment_history,
+            lgbm_spec: parts.lgbm_spec,
+            gru_spec: parts.gru_spec,
+            arena_memberships: parts.arena_memberships,
+        })
+    }
+
+    fn read_factor_detail<E>(
+        &self,
+        study_id: Option<i64>,
+        target: &str,
+        read_eval: impl Fn(&rusqlite::Row<'_>) -> Result<E>,
+    ) -> Result<FactorDetailParts<E>> {
+        let mut conn = self
+            .open_ro_if_exists()?
+            .ok_or_else(|| FactorServiceError::NotFound(target.into()))?;
+        let tx = conn.transaction()?;
+        let study = load_study(&tx, study_id)?;
+        let id = resolve_in_market(&tx, &study.market, target)?;
+        let factor = record(&tx, study.id, id)?;
+        let max_end = study.current_segment().and_then(|s| s.end_date.as_deref());
+        let mut stmt = tx.prepare(
+            "WITH anchors AS (
+    SELECT eval_id, max(segment_seq) FILTER (WHERE study_id=?3 AND segment_seq<=?4) AS visible_seq
+    FROM study_segment_evals WHERE factor_id=?1 GROUP BY eval_id
+ )
+ SELECT e.* FROM factor_evals e LEFT JOIN anchors a ON a.eval_id=e.id
+ WHERE e.factor_id=?1 AND (?2 IS NULL OR e.end_date<=?2)
+   AND (a.eval_id IS NULL OR a.visible_seq IS NOT NULL)
+ ORDER BY a.visible_seq DESC,e.evaluated_at DESC,e.id DESC",
+        )?;
+        let mut rows = stmt.query(params![id, max_end, study.id, study.current_segment_seq])?;
+        let mut evals = Vec::new();
+        while let Some(row) = rows.next()? {
+            evals.push(read_eval(row)?);
+        }
+        let segment_history = segment_evals(&tx, &study, id)?;
+        let lgbm_spec = matches!(factor.kind, FactorKind::Lgbm | FactorKind::Linear)
+            .then(|| lgbm::load_spec(&tx, study.id, id))
+            .transpose()?;
+        let gru_spec = (factor.kind == FactorKind::Gru)
+            .then(|| gru::load_spec(&tx, id))
+            .transpose()?;
+        let arena_memberships = arena_memberships_for_factor(&tx, id)?;
+        Ok(FactorDetailParts {
+            gru_spec,
+            curation: curation::lookup(&tx, id)?,
+            factor,
+            lgbm_spec,
+            parents: related(&tx, &study, id, "child_id", "parent_id")?,
+            children: related(&tx, &study, id, "parent_id", "child_id")?,
+            evals,
+            segment_history,
+            arena_memberships,
+        })
+    }
+
+    pub fn save_factor_eval_in_arena(
+        &self,
+        arena_id: i64,
+        target: &str,
+        report: &FactorEvalReport,
+    ) -> Result<(FactorRecord, i64)> {
+        self.require_database(target)?;
+        self.write_tx(|tx| Self::save_factor_eval_in_arena_in(tx, arena_id, target, report))
+    }
+
+    pub fn save_factor_eval_in_arena_in(
+        tx: &Transaction<'_>,
+        arena_id: i64,
+        target: &str,
+        report: &FactorEvalReport,
+    ) -> Result<(FactorRecord, i64)> {
+        let range = mining_arenas::load_mining_arena(tx, arena_id)?;
+        mining_arenas::require_active_arena(&range)?;
+        let id = resolve_in_market(tx, &range.market, target)?;
+        let factor = global_record(tx, id)?;
+        let eval_id = archive_arena_eval(tx, &range, &factor, report)?;
+        Ok((arena_record(tx, arena_id, id)?, eval_id))
+    }
+
+    pub fn save_time_series_eval_in_arena(
+        &self,
+        arena_id: i64,
+        target: &str,
+        report: &qsuite_factor_types::eval::TimeSeriesEvalReport,
+    ) -> Result<(FactorRecord, i64)> {
+        self.require_database(target)?;
+        self.write_tx(|tx| Self::save_time_series_eval_in_arena_in(tx, arena_id, target, report))
+    }
+
+    pub fn save_time_series_eval_in_arena_in(
+        tx: &Transaction<'_>,
+        arena_id: i64,
+        target: &str,
+        report: &qsuite_factor_types::eval::TimeSeriesEvalReport,
+    ) -> Result<(FactorRecord, i64)> {
+        let range = mining_arenas::load_mining_arena(tx, arena_id)?;
+        mining_arenas::require_active_arena(&range)?;
+        if range.market != "crypto" {
+            return Err(FactorServiceError::InvalidInput(format!(
+                "mining range {:?} is market {:?}, not crypto",
+                range.name, range.market
+            )));
+        }
+        let fmt_ms = |ms: i64| -> Result<String> {
+            chrono::DateTime::from_timestamp_millis(ms)
+                .map(|dt| dt.format("%Y-%m-%d").to_string())
+                .ok_or_else(|| FactorServiceError::InvalidInput(format!("invalid epoch ms {ms}")))
+        };
+        let start = fmt_ms(report.start_time_ms)?;
+        let end = fmt_ms(report.end_time_ms)?;
+        let cutoff = fmt_ms(report.data_cutoff_time_ms)?;
+        check_mining_arena_window(&range, &start, &end)?;
+        let id = resolve_in_market(tx, &range.market, target)?;
+        let factor = global_record(tx, id)?;
+        if factor.expr_hash != report.expr_hash {
+            return Err(FactorServiceError::Storage(format!(
+                "evaluation expression hash differs from factor #{id}"
+            )));
+        }
+        let ts_json = serde_json::to_string(report)?;
+        let m = &report.metrics;
+        let detail = serde_json::to_string(&StoredEvalDetail {
+            research: Default::default(),
+            yearly_breakdown: Vec::new(),
+            quantiles: None,
+        })?;
+        let timestamp = now();
+        let eval_id = archive!(tx, id, report.eval_config_hash,
+            market => "crypto",
+            bar_interval => report.interval.as_str(),
+            fee_bps => report.fee_bps,
+            ts_metrics_json => Some(ts_json),
+            data_latest_date => cutoff,
+            start_date => start,
+            end_date => end,
+            trading_days => m.days.round().max(0.0) as i64,
+            universe => range.universe.as_str(),
+            benchmark => range.benchmark.as_str(),
+            min_list_days => 0i64,
+            neutralize => "none",
+            exec_price => range.exec_price.as_str(),
+            truncation => 0.0f64,
+            decay => 0i64,
+            booksize => 1.0f64,
+            ic_horizon => 1i64,
+            param_overrides_json => "{}",
+            ic_periods => 0i64,
+            ic_mean => Option::<f64>::None,
+            ic_std => Option::<f64>::None,
+            ic_ir => Option::<f64>::None,
+            ic_ann_ir => Option::<f64>::None,
+            ic_t_stat => Option::<f64>::None,
+            ic_win_rate => Option::<f64>::None,
+            rank_ic_mean => Option::<f64>::None,
+            rank_ic_std => Option::<f64>::None,
+            rank_ic_ir => Option::<f64>::None,
+            rank_ic_ann_ir => Option::<f64>::None,
+            rank_ic_t_stat => Option::<f64>::None,
+            rank_ic_win_rate => Option::<f64>::None,
+            excess_pnl => m.excess_vs_hodl,
+            total_excess_return => m.total_net_return,
+            ann_excess_return => m.ann_net_return,
+            ann_raw_return => m.ann_net_return,
+            ann_excess_vol => Option::<f64>::None,
+            ir => m.net_sharpe.unwrap_or(0.0),
+            max_drawdown => m.max_drawdown,
+            max_dd_days => m.max_dd_duration_days.round().max(0.0) as i64,
+            calmar => m.net_calmar.unwrap_or(0.0),
+            win_days_ratio => m.positive_subperiod_ratio,
+            fitness => m.net_sharpe,
+            avg_long_count => m.active_exposure_ratio,
+            avg_pool_count => report.instruments.len() as f64,
+            one_sided_turnover => Some(m.daily_turnover),
+            two_sided_turnover => Some(m.daily_turnover),
+            margin_bps => m.net_bps_per_turnover,
+            limit_up_blocked_count => 0i64,
+            limit_up_blocked_ratio => 0.0f64,
+            limit_down_blocked_count => 0i64,
+            suspended_blocked_count => 0i64,
+            monotonicity_corr => Option::<f64>::None,
+            top_bottom_spread_ann => Option::<f64>::None,
+            detail_json => detail,
+            evaluated_at => timestamp,
+        )?;
+        Ok((arena_record(tx, arena_id, id)?, eval_id))
+    }
+
+    pub fn list_global_factors_page(&self, query: &ListFactorsQuery) -> Result<FactorPage> {
+        query.research.validate()?;
+        if query.signal_role.is_some() {
+            return Err(FactorServiceError::InvalidInput(
+                "signal_role filter requires study_id".into(),
+            ));
+        }
+        let since = query.since.as_deref().map(normalize_since).transpose()?;
+        let Some(mut conn) = self.open_ro_if_exists()? else {
+            return Ok(FactorPage::default());
+        };
+        let tx = conn.transaction()?;
+        let direction = match query.order.unwrap_or(match query.sort {
+            FactorSortField::Id => FactorSortOrder::Asc,
+            _ => FactorSortOrder::Desc,
+        }) {
+            FactorSortOrder::Asc => "ASC",
+            FactorSortOrder::Desc => "DESC",
+        };
+        let mut conditions = String::from(
+            r"
+            FROM factors f
+            LEFT JOIN factor_curations c ON c.factor_id = f.id
+            LEFT JOIN mining_arena_factors rf_sel ON rf_sel.arena_id = ?7 AND rf_sel.factor_id = f.id
+            LEFT JOIN factor_evals e ON e.id = COALESCE(
+                rf_sel.eval_id,
+                (SELECT v.id FROM factor_evals v
+                 WHERE v.factor_id = f.id AND (?1 IS NULL OR v.universe = ?1)
+                 ORDER BY v.evaluated_at DESC, v.id DESC LIMIT 1)
+            )
+            WHERE (?8 IS NULL OR f.market = ?8)
+              AND (?7 IS NULL OR rf_sel.factor_id IS NOT NULL)
+              AND (?1 IS NULL OR e.id IS NOT NULL)
+              AND (?3 IS NULL OR f.source = ?3)
+              AND (?4 IS NULL OR f.created_at >= ?4)
+              AND (?5 IS NULL OR f.kind = ?5)
+              AND (?6 IS NULL OR CAST(f.id AS TEXT) LIKE ?6 ESCAPE '\'
+                   OR coalesce(f.name, '') LIKE ?6 ESCAPE '\'
+                   OR coalesce(f.description, '') LIKE ?6 ESCAPE '\'
+                   OR lower(coalesce(f.source_model, '')) LIKE ?6 ESCAPE '\'
+                   OR f.expr_toml LIKE ?6 ESCAPE '\')
+              AND (?2 IS NULL OR rf_sel.status = ?2)
+            ",
+        );
+        let mut values = Vec::new();
+        if let Some(verdict) = query
+            .verdict
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            match verdict {
+                "pending" => conditions.push_str(" AND c.factor_id IS NULL"),
+                "dup" => conditions.push_str(" AND c.verdict LIKE 'dup_%'"),
+                "low_quality" => conditions.push_str(
+                    " AND c.verdict IN ('low_coverage','degenerate_ties','mixed_invalid')",
+                ),
+                other => {
+                    conditions.push_str(" AND c.verdict = ?");
+                    values.push(rusqlite::types::Value::Text(other.to_owned()));
+                }
+            }
+        }
+        for bound in query.research.bounds(&Default::default(), None) {
+            let mut field = if bound.field == "margin_bps" {
+                "e.margin_bps".to_owned()
+            } else {
+                format!("json_extract(e.detail_json, '$.research.{}')", bound.field)
+            };
+            if bound.absolute {
+                field = format!("abs({field})");
+            }
+            let op = if bound.upper { "<=" } else { ">=" };
+            conditions.push_str(&format!(" AND {field} {op} ?"));
+            values.push(rusqlite::types::Value::Real(bound.limit));
+        }
+        let order = match query.sort {
+            FactorSortField::Id => format!("f.id {direction}"),
+            FactorSortField::Ir => format!("e.ir {direction} NULLS LAST, f.id"),
+            FactorSortField::Fitness => format!("e.fitness {direction} NULLS LAST, f.id"),
+            FactorSortField::RankIcIr => format!("e.rank_ic_ir {direction} NULLS LAST, f.id"),
+            FactorSortField::AnnExcessReturn => {
+                format!("e.ann_excess_return {direction} NULLS LAST, f.id")
+            }
+            FactorSortField::MaxDrawdown => {
+                format!("e.max_drawdown {direction} NULLS LAST, f.id")
+            }
+            FactorSortField::TwoSidedTurnover => {
+                format!("e.two_sided_turnover {direction} NULLS LAST, f.id")
+            }
+            FactorSortField::NetTop5Excess5d => format!(
+                "(json_extract(e.detail_json, '$.research.top5_ann_excess_5d') - json_extract(e.detail_json, '$.research.top5_one_sided_turnover_5d') * (242.0 / 5.0) * ({DEFAULT_ROUND_TRIP_COST_BPS} / 10000.0)) {direction} NULLS LAST, f.id"
+            ),
+            FactorSortField::NetTop5Excess10d => format!(
+                "(json_extract(e.detail_json, '$.research.top5_ann_excess_10d') - json_extract(e.detail_json, '$.research.top5_one_sided_turnover_10d') * (242.0 / 10.0) * ({DEFAULT_ROUND_TRIP_COST_BPS} / 10000.0)) {direction} NULLS LAST, f.id"
+            ),
+            FactorSortField::CreatedAt => format!("f.created_at {direction}, f.id {direction}"),
+            FactorSortField::UpdatedAt => format!("f.updated_at {direction}, f.id {direction}"),
+            field => format!(
+                "json_extract(e.detail_json, '$.research.{field}') {direction} NULLS LAST, f.id"
+            ),
+        };
+        let filters: [&dyn rusqlite::ToSql; 8] = [
+            &query.universe,
+            &query.status.map(|s| s.to_string()),
+            &query.source.map(|s| s.to_string()),
+            &since,
+            &query.kind.map(|k| k.to_string()),
+            &query.query.as_deref().and_then(like_pattern),
+            &query.arena_id,
+            &query.market,
+        ];
+        let bindings = || {
+            filters
+                .into_iter()
+                .chain(values.iter().map(|v| v as &dyn rusqlite::ToSql))
+        };
+        let offset = i64::try_from(query.offset).unwrap_or(i64::MAX);
+        let limit = i64::try_from(query.limit.clamp(1, 200)).unwrap_or(50);
+        let mut stmt = tx.prepare(&format!(
+            "SELECT f.id AS listed_id, f.market AS listed_market, e.* {conditions}
+             ORDER BY {order}
+             LIMIT ? OFFSET ?"
+        ))?;
+        let mut rows = stmt.query(rusqlite::params_from_iter(
+            bindings().chain([&limit as &dyn rusqlite::ToSql, &offset]),
+        ))?;
+        let mut page = FactorPage::default();
+        while let Some(row) = rows.next()? {
+            let listed_id: i64 = row.get("listed_id")?;
+            let listed_market: String = row.get("listed_market")?;
+            let eval = row
+                .get::<_, Option<i64>>("id")?
+                .map(|_| FactorEvalSummary::from_row(row))
+                .transpose()?;
+            let factor = match query.arena_id {
+                Some(rid) => arena_record(&tx, rid, listed_id)?,
+                None => global_record(&tx, listed_id)?,
+            };
+            page.items.push(FactorListItem {
+                factor,
+                eval,
+                segment_history: Vec::new(),
+                curation: curation::lookup(&tx, listed_id)?,
+                market: listed_market,
+                arena_ids: arena_ids_for_factor(&tx, listed_id)?,
+            });
+        }
+        page.total = tx.query_row(
+            &format!("SELECT count(*) {conditions}"),
+            rusqlite::params_from_iter(bindings()),
+            |row| row.get(0),
+        )?;
+        page.universes = tx
+            .prepare(
+                "SELECT DISTINCT e.universe
+                 FROM factor_evals e
+                 WHERE (?1 IS NULL OR e.market = ?1)
+                 ORDER BY e.universe",
+            )?
+            .query_map(params![query.market.as_deref()], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        let (total_all, accepted_all, rejected_all): (usize, usize, usize) = match query.arena_id {
+            Some(rid) => tx.query_row(
+                "SELECT COUNT(*), COALESCE(SUM(status='accepted'), 0), COALESCE(SUM(status='rejected'), 0)
+                 FROM mining_arena_factors WHERE arena_id=?1",
+                [rid],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )?,
+            None => (
+                tx.query_row(
+                    "SELECT COUNT(*) FROM factors WHERE (?1 IS NULL OR market=?1) AND (?2 IS NULL OR kind=?2)",
+                    params![query.market.as_deref(), query.kind.map(|k| k.to_string())],
+                    |r| r.get(0),
+                )?,
+                0,
+                0,
+            ),
+        };
+        page.status_counts = FactorStatusCounts {
+            total: total_all,
+            draft: total_all.saturating_sub(accepted_all + rejected_all),
+            evaluated: 0,
+            accepted: accepted_all,
+            rejected: rejected_all,
+        };
+        Ok(page)
+    }
+
+    pub fn get_global_factor_detail(&self, target: &str) -> Result<FactorDetail> {
+        let parts =
+            self.read_global_factor_detail(target, |row| Ok(FactorEvalSummary::from_row(row)?))?;
+        let eval = parts.evals.first().cloned();
+        Ok(FactorDetail {
+            curation: parts.curation,
+            factor: parts.factor,
+            eval,
+            parents: parts.parents,
+            children: parts.children,
+            evals: parts.evals,
+            segment_history: Vec::new(),
+            lgbm_spec: parts.lgbm_spec,
+            gru_spec: parts.gru_spec,
+            arena_memberships: parts.arena_memberships,
+        })
+    }
+
+    pub fn get_global_factor_full_detail(&self, target: &str) -> Result<FactorFullDetail> {
+        let parts = self.read_global_factor_detail(target, |row| {
+            let detail_json: String = row.get("detail_json")?;
+            Ok(FactorEvalWithDetail {
+                summary: FactorEvalSummary::from_row(row)?,
+                detail: serde_json::from_str(&detail_json)?,
+            })
+        })?;
+        let eval = parts.evals.first().map(|e| e.summary.clone());
+        Ok(FactorFullDetail {
+            curation: parts.curation,
+            factor: parts.factor,
+            eval,
+            parents: parts.parents,
+            children: parts.children,
+            evals: parts.evals,
+            segment_history: Vec::new(),
+            lgbm_spec: parts.lgbm_spec,
+            gru_spec: parts.gru_spec,
+            arena_memberships: parts.arena_memberships,
+        })
+    }
+
+    fn read_global_factor_detail<E>(
+        &self,
+        target: &str,
+        read_eval: impl Fn(&rusqlite::Row<'_>) -> Result<E>,
+    ) -> Result<FactorDetailParts<E>> {
+        let mut conn = self
+            .open_ro_if_exists()?
+            .ok_or_else(|| FactorServiceError::NotFound(target.into()))?;
+        let tx = conn.transaction()?;
+        let id = resolve(&tx, target)?;
+        let factor = global_record(&tx, id)?;
+        let mut stmt = tx.prepare(
+            "SELECT e.* FROM factor_evals e WHERE e.factor_id=?1 ORDER BY e.evaluated_at DESC, e.id DESC",
+        )?;
+        let mut rows = stmt.query([id])?;
+        let mut evals = Vec::new();
+        while let Some(row) = rows.next()? {
+            evals.push(read_eval(row)?);
+        }
+        let gru_spec = (factor.kind == FactorKind::Gru)
+            .then(|| gru::load_spec(&tx, id))
+            .transpose()?;
+        let related_global = |from: &str, to: &str| -> Result<Vec<RelatedFactorSummary>> {
+            let mut stmt = tx.prepare(&format!(
+                "SELECT f.id, f.name, 'draft', e.universe, e.ir, e.fitness, f.kind
+                 FROM factor_parents link
+                 JOIN factors f ON f.id = link.{to}
+                 LEFT JOIN factor_evals e ON e.id = (
+                     SELECT v.id FROM factor_evals v
+                     WHERE v.factor_id = f.id
+                     ORDER BY v.evaluated_at DESC, v.id DESC LIMIT 1
+                 )
+                 WHERE link.{from} = ?1 ORDER BY f.id"
+            ))?;
+            let mut rows = stmt.query([id])?;
+            let mut items = Vec::new();
+            while let Some(row) = rows.next()? {
+                items.push(RelatedFactorSummary {
+                    id: row.get(0)?,
+                    name: row.get(1)?,
+                    status: FactorStatus::Draft,
+                    universe: row.get(3)?,
+                    ir: row.get(4)?,
+                    fitness: row.get(5)?,
+                    kind: parse_stored(row.get(6)?)?,
+                });
+            }
+            Ok(items)
+        };
+        Ok(FactorDetailParts {
+            curation: curation::lookup(&tx, id)?,
+            factor,
+            parents: related_global("child_id", "parent_id")?,
+            children: related_global("parent_id", "child_id")?,
+            evals,
+            segment_history: Vec::new(),
+            lgbm_spec: None,
+            gru_spec,
+            arena_memberships: arena_memberships_for_factor(&tx, id)?,
+        })
+    }
+
+    /// Pure SQLite lookup of a factor's source specification with CAS `BlobSha256` pointer (zero disk I/O).
+    pub fn get_factor_source_spec(
+        &self,
+        factor_id: i64,
+    ) -> Result<qsuite_factor_types::FactorSourceSpec> {
+        let Some(conn) = self.open_ro_if_exists()? else {
+            return Err(FactorServiceError::NotFound(format!("factor #{factor_id}")));
+        };
+        load_factor_source_spec_in(&conn, factor_id, None)
+    }
+
+    /// Pure SQLite lookup of a factor's source specification respecting `RollingContinuation`
+    /// segment models for a given `(study_id, segment_seq)` (zero disk I/O).
+    pub fn get_factor_source_spec_for_study_segment(
+        &self,
+        factor_id: i64,
+        study_id: i64,
+        segment_seq: i32,
+    ) -> Result<qsuite_factor_types::FactorSourceSpec> {
+        let Some(conn) = self.open_ro_if_exists()? else {
+            return Err(FactorServiceError::NotFound(format!("factor #{factor_id}")));
+        };
+        load_factor_source_spec_in(&conn, factor_id, Some((study_id, segment_seq)))
+    }
+
+    /// Batch pure SQLite lookup of factor source specifications (zero disk I/O).
+    pub fn list_factor_source_specs(
+        &self,
+        factor_ids: &[i64],
+    ) -> Result<std::collections::BTreeMap<i64, qsuite_factor_types::FactorSourceSpec>> {
+        let mut out = std::collections::BTreeMap::new();
+        if factor_ids.is_empty() {
+            return Ok(out);
+        }
+        let Some(conn) = self.open_ro_if_exists()? else {
+            return Ok(out);
+        };
+        for &id in factor_ids {
+            out.insert(id, load_factor_source_spec_in(&conn, id, None)?);
+        }
+        Ok(out)
+    }
+}
+
+fn load_factor_source_spec_in(
+    conn: &Connection,
+    factor_id: i64,
+    study_segment: Option<(i64, i32)>,
+) -> Result<qsuite_factor_types::FactorSourceSpec> {
+    use qsuite_factor_types::{BlobSha256, FactorSourceExtraInput, FactorSourceSpec};
+
+    let (kind_raw, expr_toml, expr_hash): (String, Option<String>, String) = conn
+        .query_row(
+            "SELECT kind, expr_toml, expr_hash FROM factors WHERE id = ?1",
+            [factor_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?
+        .ok_or_else(|| FactorServiceError::NotFound(format!("factor #{factor_id}")))?;
+    let kind: FactorKind = parse_stored(kind_raw)?;
+    match kind {
+        FactorKind::Expr => Ok(FactorSourceSpec::Expr {
+            factor_id,
+            expr_toml: expr_toml.ok_or_else(|| {
+                FactorServiceError::Storage(format!(
+                    "expression factor #{factor_id} missing expr_toml"
+                ))
+            })?,
+        }),
+        FactorKind::Lgbm | FactorKind::Linear => {
+            let study_id = study_segment.map_or(0, |(s, _)| s);
+            let spec = lgbm::load_spec(conn, study_id, factor_id)?;
+            let (input_factors, extra_factors, model_sha_raw) = if let Some((sid, seq)) =
+                study_segment
+            {
+                let policy_raw: Option<String> = conn
+                    .query_row(
+                        "SELECT holdout_policy FROM studies WHERE id = ?1",
+                        [sid],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                let is_rolling = policy_raw.as_deref() == Some("rolling_continuation");
+                let train_seg: Option<i32> = conn
+                        .query_row(
+                            "SELECT r.segment_seq FROM study_combine_runs r
+                             JOIN tasks t ON t.task_id = r.task_id
+                             WHERE r.study_id = ?1 AND r.result_factor_id = ?2 AND t.status = 'completed'
+                             ORDER BY r.segment_seq ASC, r.task_id ASC LIMIT 1",
+                            params![sid, factor_id],
+                            |r| r.get(0),
+                        )
+                        .optional()?
+                        .or_else(|| {
+                            conn.query_row(
+                                "SELECT MIN(segment_seq) FROM study_segment_evals
+                                 WHERE study_id = ?1 AND factor_id = ?2",
+                                params![sid, factor_id],
+                                |r| r.get::<_, Option<i32>>(0),
+                            )
+                            .ok()
+                            .flatten()
+                        });
+                if is_rolling && seq > train_seg.unwrap_or(1) {
+                    let seg_row: Option<(String, String, String)> = conn
+                        .query_row(
+                            "SELECT input_factors_json, extra_factors_json, model_blob_sha256
+                                 FROM factor_combine_segment_models
+                                 WHERE factor_id = ?1 AND study_id = ?2 AND segment_seq = ?3",
+                            params![factor_id, sid, seq],
+                            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                        )
+                        .optional()?;
+                    let (in_json, ex_json, sha) = seg_row.ok_or_else(|| {
+                        FactorServiceError::Conflict(
+                            "模型尚未完成该样本段的因果续滚评估，请先等待 SegmentEval 完成".into(),
+                        )
+                    })?;
+                    (
+                        serde_json::from_str::<Vec<LgbmInputFactorSnapshot>>(&in_json)?,
+                        serde_json::from_str::<Vec<LgbmInputFactorSnapshot>>(&ex_json)?,
+                        sha,
+                    )
+                } else {
+                    (
+                        spec.input_factors,
+                        spec.extra_factors,
+                        spec.model_blob_sha256,
+                    )
+                }
+            } else {
+                (
+                    spec.input_factors,
+                    spec.extra_factors,
+                    spec.model_blob_sha256,
+                )
+            };
+            let ts_zscore_col_indices = lgbm::resolve_ts_zscore_col_indices(
+                &input_factors,
+                &extra_factors,
+                &spec.combine_config,
+            );
+            let ts_norm_window = (!ts_zscore_col_indices.is_empty())
+                .then(|| spec.combine_config.resolved_ts_norm_window());
+            let seen_input_ids: std::collections::BTreeSet<i64> =
+                input_factors.iter().filter_map(|i| i.id).collect();
+            let input_exprs = input_factors.into_iter().map(|i| i.expr_toml).collect();
+            let extra_exprs = extra_factors
+                .into_iter()
+                .filter(|i| i.id.is_none_or(|fid| !seen_input_ids.contains(&fid)))
+                .map(|i| i.expr_toml)
+                .collect();
+            let model_blob_sha256 = BlobSha256::new(model_sha_raw.to_ascii_lowercase())
+                .map_err(FactorServiceError::InvalidInput)?;
+            Ok(FactorSourceSpec::Combine {
+                factor_id,
+                model_kind: spec.combine_config.model_kind(),
+                preprocess: spec.combine_config.effective_preprocess(),
+                sampling: spec.combine_config.sampling(),
+                signal_ema_halflife: spec.combine_config.signal_ema_halflife,
+                winsor_clip_sigma: spec.combine_config.effective_winsor_clip_sigma(),
+                train_universe: spec.train_universe,
+                train_benchmark: spec.train_benchmark,
+                train_min_list_days: spec.train_min_list_days,
+                input_exprs,
+                extra_exprs,
+                ts_norm_window,
+                ts_zscore_col_indices,
+                model_blob_sha256,
+            })
+        }
+        FactorKind::Gru => {
+            let spec = gru::load_spec(conn, factor_id)?;
+            let model_blob_sha256 = BlobSha256::new(spec.model_blob_sha256.to_ascii_lowercase())
+                .map_err(FactorServiceError::InvalidInput)?;
+            let extra_factors = spec
+                .extra_factors
+                .into_iter()
+                .map(|f| FactorSourceExtraInput {
+                    id: f.id,
+                    name: f.name,
+                    expr_toml: f.expr_toml,
+                })
+                .collect();
+            Ok(FactorSourceSpec::Gru {
+                factor_id,
+                spec_hash: expr_hash,
+                train_universe: spec.train_universe,
+                train_benchmark: spec.train_benchmark,
+                train_min_list_days: spec.train_min_list_days,
+                gru_config: spec.gru_config,
+                extra_factors,
+                model_blob_sha256,
+            })
+        }
+    }
+}
+
+pub(super) fn check_seq(study: &StudyRecord, seq: i32) -> Result<()> {
+    if !(1..=study.current_segment_seq).contains(&seq) {
+        return Err(FactorServiceError::StudyBoundaryViolation(format!(
+            "segment {seq} is locked (current_segment_seq = {})",
+            study.current_segment_seq
+        )));
+    }
+    Ok(())
+}
+pub(super) fn check_end(study: &StudyRecord, seq: i32, end: &str) -> Result<()> {
+    check_seq(study, seq)?;
+    if let Some(max) = study.segment(seq).and_then(|s| s.end_date.as_deref())
+        && end > max
+    {
+        return Err(FactorServiceError::StudyBoundaryViolation(format!(
+            "evaluation end {end} exceeds segment {seq} end {max}"
+        )));
+    }
+    Ok(())
+}
+pub(super) fn check_range(study: &StudyRecord, seq: i32, start: &str, end: &str) -> Result<()> {
+    check_seq(study, seq)?;
+    let seg = study.segment(seq).ok_or_else(|| {
+        FactorServiceError::StudyBoundaryViolation(format!("missing segment {seq}"))
+    })?;
+    if start < seg.start_date.as_str() {
+        return Err(FactorServiceError::StudyBoundaryViolation(format!(
+            "evaluation start {start} precedes segment {seq} start {}",
+            seg.start_date
+        )));
+    }
+    if end < start {
+        return Err(FactorServiceError::StudyBoundaryViolation(format!(
+            "evaluation end {end} precedes start {start}"
+        )));
+    }
+    check_end(study, seq, end)
+}
+fn segment_evals(db: &Connection, study: &StudyRecord, id: i64) -> Result<Vec<FactorSegmentEval>> {
+    let max = study.current_segment().and_then(|s| s.end_date.as_deref());
+    let mut stmt=db.prepare_cached(
+ "SELECT a.segment_seq,s.name,e.* FROM study_segment_evals a
+ JOIN study_segments s ON s.study_id=a.study_id AND s.seq=a.segment_seq
+ JOIN factor_evals e ON e.id=a.eval_id WHERE a.study_id=?1 AND a.factor_id=?2 AND a.segment_seq<=?3 AND (?4 IS NULL OR e.end_date<=?4) ORDER BY a.segment_seq")?;
+    Ok(stmt
+        .query_map(params![study.id, id, study.current_segment_seq, max], |r| {
+            Ok(FactorSegmentEval {
+                segment_seq: r.get(0)?,
+                segment_name: r.get(1)?,
+                eval: FactorEvalSummary::from_row(r)?,
+            })
+        })?
+        .collect::<rusqlite::Result<_>>()?)
+}
+pub(super) fn like_pattern(keyword: &str) -> Option<String> {
+    let keyword = keyword.trim();
+    if keyword.is_empty() {
+        return None;
+    }
+    let mut pattern = String::from("%");
+    for ch in keyword.chars() {
+        if matches!(ch, '%' | '_' | '\\') {
+            pattern.push('\\');
+        }
+        pattern.push(ch);
+    }
+    pattern.push('%');
+    Some(pattern)
+}
+
+fn signal_role_sql_clause(role: StudySignalRole) -> &'static str {
+    match role {
+        StudySignalRole::Models => {
+            " AND (f.kind IN ('lgbm','linear') OR (f.kind='gru' AND EXISTS (SELECT 1 FROM factor_gru_specs g WHERE g.factor_id=f.id AND g.factor_set_id IS NOT NULL)))"
+        }
+        StudySignalRole::Factors => {
+            " AND (f.kind='expr' OR (f.kind='gru' AND NOT EXISTS (SELECT 1 FROM factor_gru_specs g WHERE g.factor_id=f.id AND g.factor_set_id IS NOT NULL)))"
+        }
+    }
+}
+
+fn status_counts(
+    conn: &Connection,
+    study_id: i64,
+    kinds: &[FactorKind],
+    signal_role: Option<StudySignalRole>,
+) -> Result<FactorStatusCounts> {
+    let mut counts = FactorStatusCounts::default();
+    let role_clause = signal_role.map_or("", signal_role_sql_clause);
+    let (sql, args): (String, Vec<rusqlite::types::Value>) = if kinds.is_empty() {
+        (
+            format!(
+                "SELECT sf.status, count(*)
+                 FROM study_factors sf JOIN factors f ON f.id=sf.factor_id
+                 WHERE sf.study_id=?1{role_clause}
+                 GROUP BY sf.status"
+            ),
+            vec![rusqlite::types::Value::Integer(study_id)],
+        )
+    } else {
+        let placeholders = vec!["?"; kinds.len()].join(",");
+        let mut args = vec![rusqlite::types::Value::Integer(study_id)];
+        for k in kinds {
+            args.push(rusqlite::types::Value::Text(k.to_string()));
+        }
+        (
+            format!(
+                "SELECT sf.status, count(*)
+                 FROM study_factors sf JOIN factors f ON f.id=sf.factor_id
+                 WHERE sf.study_id=?1 AND f.kind IN ({placeholders}){role_clause}
+                 GROUP BY sf.status"
+            ),
+            args,
+        )
+    };
+    let mut stmt = conn.prepare(&sql)?;
+    let mut rows = stmt.query(rusqlite::params_from_iter(args))?;
+    while let Some(row) = rows.next()? {
+        let count = row.get::<_, usize>(1)?;
+        match parse_stored(row.get(0)?)? {
+            FactorStatus::Draft => counts.draft = count,
+            FactorStatus::Evaluated => counts.evaluated = count,
+            FactorStatus::Accepted => counts.accepted = count,
+            FactorStatus::Rejected => counts.rejected = count,
+        }
+        counts.total += count;
+    }
+    Ok(counts)
+}
+
+pub(super) fn archive_arena_eval(
+    tx: &Connection,
+    range: &MiningArenaRecord,
+    factor: &FactorRecord,
+    report: &FactorEvalReport,
+) -> Result<i64> {
+    if factor.expr_hash != report.expr_hash {
+        return Err(FactorServiceError::Storage(format!(
+            "evaluation expression hash differs from factor #{}",
+            factor.id
+        )));
+    }
+    let c = &report.config;
+    check_mining_arena_window(range, &c.start_date.to_string(), &c.end_date.to_string())?;
+    let detail = serde_json::to_string(&StoredEvalDetail {
+        research: report.research,
+        yearly_breakdown: report.yearly_breakdown.clone(),
+        quantiles: report.quantiles.clone(),
+    })?;
+    let p = &report.portfolio;
+    let timestamp = now();
+    let eval_id = archive!(tx, factor.id, report.eval_config_hash,
+        market => "cn_a",
+        bar_interval => "1d",
+        fee_bps => 0.0f64,
+        ts_metrics_json => Option::<String>::None,
+        data_latest_date => c.data_latest_date.to_string(),
+        start_date => c.start_date.to_string(),
+        end_date => c.end_date.to_string(),
+        trading_days => c.trading_days,
+        universe => c.universe,
+        benchmark => c.benchmark,
+        min_list_days => c.min_list_days,
+        neutralize => c.neutralize.to_string(),
+        exec_price => c.exec_price.to_string(),
+        truncation => c.truncation,
+        decay => c.decay,
+        booksize => c.booksize,
+        ic_horizon => c.ic_horizon,
+        param_overrides_json => report.param_overrides_json,
+        ic_periods => report.ic.periods,
+        ic_mean => report.ic.mean,
+        ic_std => report.ic.std,
+        ic_ir => report.ic.ir,
+        ic_ann_ir => report.ic.annualized_ir,
+        ic_t_stat => report.ic.t_stat,
+        ic_win_rate => report.ic.win_rate,
+        rank_ic_mean => report.rank_ic.mean,
+        rank_ic_std => report.rank_ic.std,
+        rank_ic_ir => report.rank_ic.ir,
+        rank_ic_ann_ir => report.rank_ic.annualized_ir,
+        rank_ic_t_stat => report.rank_ic.t_stat,
+        rank_ic_win_rate => report.rank_ic.win_rate,
+        excess_pnl => p.excess_pnl,
+        total_excess_return => p.total_excess_return,
+        ann_excess_return => p.ann_excess_return,
+        ann_raw_return => p.ann_raw_return,
+        ann_excess_vol => p.ann_excess_vol,
+        ir => p.ir,
+        max_drawdown => p.max_drawdown,
+        max_dd_days => p.max_dd_days,
+        calmar => p.calmar,
+        win_days_ratio => p.win_days_ratio,
+        fitness => p.fitness,
+        avg_long_count => p.avg_long_count,
+        avg_pool_count => p.avg_pool_count,
+        one_sided_turnover => p.one_sided_turnover,
+        two_sided_turnover => p.two_sided_turnover,
+        margin_bps => p.margin_bps,
+        limit_up_blocked_count => report.constraints.limit_up_blocked_count,
+        limit_up_blocked_ratio => report.constraints.limit_up_blocked_ratio,
+        limit_down_blocked_count => report.constraints.limit_down_blocked_count,
+        suspended_blocked_count => report.constraints.suspended_blocked_count,
+        monotonicity_corr => report.quantiles.as_ref().and_then(|q| q.monotonicity),
+        top_bottom_spread_ann => report.quantiles.as_ref().map(|q| q.top_bottom_spread_ann),
+        detail_json => detail,
+        evaluated_at => timestamp,
+    )?;
+    Ok(eval_id)
+}
+
+pub(super) fn archive_eval(
+    tx: &Connection,
+    study: &StudyRecord,
+    seq: i32,
+    factor: &FactorRecord,
+    report: &FactorEvalReport,
+) -> Result<i64> {
+    let id = factor.id;
+    let eval_id = archive_seed_eval(tx, study, seq, id, &factor.expr_hash, report)?;
+    if factor.status == FactorStatus::Draft
+        && study.is_phase_active(production_phase_for_factor(tx, factor.kind, id)?)
+    {
+        tx.execute(
+            "UPDATE study_factors SET status='evaluated',updated_at=?
+             WHERE study_id=? AND factor_id=?",
+            params![now(), study.id, id],
+        )?;
+    }
+    Ok(eval_id)
+}
+fn f64_bits(v: f64) -> u64 {
+    const NEG_ZERO_BITS: u64 = (-0.0_f64).to_bits();
+    let bits = v.to_bits();
+    if bits == NEG_ZERO_BITS {
+        0.0_f64.to_bits()
+    } else {
+        bits
+    }
+}
+
+fn load_holdout_locked_settings(
+    conn: &Connection,
+    study_id: i64,
+    factor_id: i64,
+    holdout_seq: i32,
+) -> Result<HoldoutLockedEvalSettings> {
+    let locked = conn
+        .query_row(
+            "SELECT e.param_overrides_json, e.decay, e.truncation, e.booksize, e.ic_horizon
+             FROM study_segment_evals a
+             JOIN factor_evals e ON e.id = a.eval_id
+             WHERE a.study_id = ?1 AND a.factor_id = ?2 AND a.segment_seq < ?3
+             ORDER BY a.segment_seq DESC
+             LIMIT 1",
+            params![study_id, factor_id, holdout_seq],
+            |r| {
+                Ok(HoldoutLockedEvalSettings {
+                    param_overrides_json: r.get(0)?,
+                    decay: r.get::<_, i64>(1)?.try_into().unwrap_or(0),
+                    truncation: r.get(2)?,
+                    booksize: r.get(3)?,
+                    ic_horizon: r.get::<_, i64>(4)?.try_into().unwrap_or(1),
+                })
+            },
+        )
+        .optional()?;
+    Ok(locked.unwrap_or_default())
+}
+
+fn check_holdout_eval_contract(
+    tx: &Connection,
+    study: &StudyRecord,
+    seq: i32,
+    factor_id: i64,
+    report: &FactorEvalReport,
+) -> Result<()> {
+    if study.phase_segment_seq(PhaseKind::HoldoutAudit) != Some(seq) {
+        return Ok(());
+    }
+    let c = &report.config;
+    for (mismatch, field, expected, actual) in [
+        (
+            c.universe != study.universe,
+            "universe",
+            study.universe.clone(),
+            c.universe.clone(),
+        ),
+        (
+            c.benchmark != study.benchmark,
+            "benchmark",
+            study.benchmark.clone(),
+            c.benchmark.clone(),
+        ),
+        (
+            c.min_list_days != study.min_list_days,
+            "min_list_days",
+            study.min_list_days.to_string(),
+            c.min_list_days.to_string(),
+        ),
+        (
+            c.neutralize.to_string() != study.neutralize,
+            "neutralize",
+            study.neutralize.clone(),
+            c.neutralize.to_string(),
+        ),
+        (
+            c.exec_price.to_string() != study.exec_price,
+            "exec_price",
+            study.exec_price.clone(),
+            c.exec_price.to_string(),
+        ),
+    ] {
+        if mismatch {
+            return Err(FactorServiceError::StudyBoundaryViolation(format!(
+                "holdout_audit segment {seq} locks {field} to study contract {expected}, got {actual}"
+            )));
+        }
+    }
+    let locked = load_holdout_locked_settings(tx, study.id, factor_id, seq)?;
+    if report.param_overrides_json != locked.param_overrides_json {
+        return Err(FactorServiceError::StudyBoundaryViolation(format!(
+            "holdout_audit segment {seq} locks param_overrides to {}, got {}",
+            locked.param_overrides_json, report.param_overrides_json
+        )));
+    }
+    for (mismatch, field, expected, actual) in [
+        (
+            c.decay != locked.decay,
+            "decay",
+            locked.decay.to_string(),
+            c.decay.to_string(),
+        ),
+        (
+            f64_bits(c.truncation) != f64_bits(locked.truncation),
+            "truncation",
+            locked.truncation.to_string(),
+            c.truncation.to_string(),
+        ),
+        (
+            f64_bits(c.booksize) != f64_bits(locked.booksize),
+            "booksize",
+            locked.booksize.to_string(),
+            c.booksize.to_string(),
+        ),
+        (
+            c.ic_horizon != locked.ic_horizon,
+            "ic_horizon",
+            locked.ic_horizon.to_string(),
+            c.ic_horizon.to_string(),
+        ),
+    ] {
+        if mismatch {
+            return Err(FactorServiceError::StudyBoundaryViolation(format!(
+                "holdout_audit segment {seq} locks {field} to {expected}, got {actual}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn upsert_eval_report(
+    tx: &Connection,
+    id: i64,
+    expr_hash: &str,
+    report: &FactorEvalReport,
+) -> Result<i64> {
+    if expr_hash != report.expr_hash {
+        return Err(FactorServiceError::Storage(format!(
+            "evaluation expression hash differs from factor #{id}"
+        )));
+    }
+    let detail = serde_json::to_string(&StoredEvalDetail {
+        research: report.research,
+        yearly_breakdown: report.yearly_breakdown.clone(),
+        quantiles: report.quantiles.clone(),
+    })?;
+    let c = &report.config;
+    let p = &report.portfolio;
+    let timestamp = now();
+    let eval_id = archive!(tx, id, report.eval_config_hash,
+        market => "cn_a",
+        bar_interval => "1d",
+        fee_bps => 0.0f64,
+        ts_metrics_json => Option::<String>::None,
+        data_latest_date => c.data_latest_date.to_string(),
+        start_date => c.start_date.to_string(),
+        end_date => c.end_date.to_string(),
+        trading_days => c.trading_days,
+        universe => c.universe,
+        benchmark => c.benchmark,
+        min_list_days => c.min_list_days,
+        neutralize => c.neutralize.to_string(),
+        exec_price => c.exec_price.to_string(),
+        truncation => c.truncation,
+        decay => c.decay,
+        booksize => c.booksize,
+        ic_horizon => c.ic_horizon,
+        param_overrides_json => report.param_overrides_json,
+        ic_periods => report.ic.periods,
+        ic_mean => report.ic.mean,
+        ic_std => report.ic.std,
+        ic_ir => report.ic.ir,
+        ic_ann_ir => report.ic.annualized_ir,
+        ic_t_stat => report.ic.t_stat,
+        ic_win_rate => report.ic.win_rate,
+        rank_ic_mean => report.rank_ic.mean,
+        rank_ic_std => report.rank_ic.std,
+        rank_ic_ir => report.rank_ic.ir,
+        rank_ic_ann_ir => report.rank_ic.annualized_ir,
+        rank_ic_t_stat => report.rank_ic.t_stat,
+        rank_ic_win_rate => report.rank_ic.win_rate,
+        excess_pnl => p.excess_pnl,
+        total_excess_return => p.total_excess_return,
+        ann_excess_return => p.ann_excess_return,
+        ann_raw_return => p.ann_raw_return,
+        ann_excess_vol => p.ann_excess_vol,
+        ir => p.ir,
+        max_drawdown => p.max_drawdown,
+        max_dd_days => p.max_dd_days,
+        calmar => p.calmar,
+        win_days_ratio => p.win_days_ratio,
+        fitness => p.fitness,
+        avg_long_count => p.avg_long_count,
+        avg_pool_count => p.avg_pool_count,
+        one_sided_turnover => p.one_sided_turnover,
+        two_sided_turnover => p.two_sided_turnover,
+        margin_bps => p.margin_bps,
+        limit_up_blocked_count => report.constraints.limit_up_blocked_count,
+        limit_up_blocked_ratio => report.constraints.limit_up_blocked_ratio,
+        limit_down_blocked_count => report.constraints.limit_down_blocked_count,
+        suspended_blocked_count => report.constraints.suspended_blocked_count,
+        monotonicity_corr => report.quantiles.as_ref().and_then(|q|q.monotonicity),
+        top_bottom_spread_ann => report.quantiles.as_ref().map(|q|q.top_bottom_spread_ann),
+        detail_json => detail,
+        evaluated_at => timestamp,
+    )?;
+    Ok(eval_id)
+}
+
+pub(super) fn archive_seed_eval(
+    tx: &Connection,
+    study: &StudyRecord,
+    seq: i32,
+    id: i64,
+    expr_hash: &str,
+    report: &FactorEvalReport,
+) -> Result<i64> {
+    if expr_hash != report.expr_hash {
+        return Err(FactorServiceError::Storage(format!(
+            "evaluation expression hash differs from factor #{id}"
+        )));
+    }
+    check_holdout_eval_contract(tx, study, seq, id, report)?;
+    let eval_id = upsert_eval_report(tx, id, expr_hash, report)?;
+    tx.execute(
+        "INSERT INTO study_segment_evals(study_id,factor_id,segment_seq,eval_id)
+             VALUES(?,?,?,?)
+             ON CONFLICT(study_id,factor_id,segment_seq) DO UPDATE
+             SET eval_id=excluded.eval_id",
+        params![study.id, id, seq, eval_id],
+    )?;
+    Ok(eval_id)
+}
+
+fn related(
+    conn: &Connection,
+    study: &StudyRecord,
+    id: i64,
+    from: &str,
+    to: &str,
+) -> Result<Vec<RelatedFactorSummary>> {
+    let sql = format!(
+        "SELECT f.id,f.name,sf.status,e.universe,e.ir,e.fitness,f.kind
+        FROM factor_parents link JOIN factors f ON f.id=link.{to}
+JOIN study_factors sf ON sf.factor_id=f.id AND sf.study_id=?2
+ LEFT JOIN factor_evals e ON e.id=(SELECT a.eval_id FROM study_segment_evals a JOIN factor_evals v ON v.id=a.eval_id WHERE a.factor_id=f.id AND a.study_id=?2 AND a.segment_seq<=?3 AND (?4 IS NULL OR v.end_date<=?4)
+ ORDER BY a.segment_seq DESC LIMIT 1)
+        WHERE link.{from}=?1 ORDER BY f.id"
+    );
+    let mut stmt = conn.prepare(&sql)?;
+    let mut rows = stmt.query(params![
+        id,
+        study.id,
+        study.current_segment_seq,
+        study.current_segment().and_then(|s| s.end_date.as_deref())
+    ])?;
+    let mut items = Vec::new();
+    while let Some(row) = rows.next()? {
+        items.push(RelatedFactorSummary {
+            id: row.get(0)?,
+            name: row.get(1)?,
+            status: parse_stored(row.get(2)?)?,
+            universe: row.get(3)?,
+            ir: row.get(4)?,
+            fitness: row.get(5)?,
+            kind: parse_stored(row.get(6)?)?,
+        });
+    }
+    Ok(items)
+}

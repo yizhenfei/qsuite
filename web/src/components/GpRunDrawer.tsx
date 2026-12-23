@@ -147,21 +147,21 @@ function EvolutionChart({
 }
 
 export default function GpRunDrawer({
-  rangeId,
+  arenaId,
   id,
   onClose,
   onChanged,
   notify,
 }: {
-  rangeId: number;
+  arenaId: number;
   id: number;
   onClose: () => void;
   onChanged: () => void;
   notify: Notify;
 }) {
   const read = useCallback(
-    (signal: AbortSignal) => api.rangeGpRunDetail(rangeId, id, signal),
-    [rangeId, id],
+    (signal: AbortSignal) => api.rangeGpRunDetail(arenaId, id, signal),
+    [arenaId, id],
   );
   const query = useQuery(read, { interval: gpPollInterval });
   const detail = query.data;
@@ -182,9 +182,9 @@ export default function GpRunDrawer({
     setBusy(true);
     setActionError(undefined);
     try {
-      if (kind === 'pause') await api.pauseRangeGpRun(rangeId, id);
-      else if (kind === 'resume') await api.resumeRangeGpRun(rangeId, id);
-      else await api.cancelRangeGpRun(rangeId, id);
+      if (kind === 'pause') await api.pauseRangeGpRun(arenaId, id);
+      else if (kind === 'resume') await api.resumeRangeGpRun(arenaId, id);
+      else await api.cancelRangeGpRun(arenaId, id);
       notify(
         kind === 'pause'
           ? `已请求暂停 GP 任务 #${id}`
@@ -368,7 +368,7 @@ export default function GpRunDrawer({
         <FactorDrawer
           id={selectedFactorId}
           market="cn_a"
-          rangeContext={{ rangeId, rangeName: run?.mining_range_name ?? `靶场 #${rangeId}` }}
+          rangeContext={{ arenaId, arenaName: run?.mining_arena_name ?? `靶场 #${arenaId}` }}
           onClose={() => setSelectedFactorId(undefined)}
           onNavigate={setSelectedFactorId}
           onUpdated={() => { query.retry(); onChanged(); }}

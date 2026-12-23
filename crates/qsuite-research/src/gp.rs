@@ -2,14 +2,13 @@ use super::*;
 use chrono::{Duration, NaiveDate};
 use qsuite_core::MarketDomain;
 use qsuite_factor::{FactorSpec, check_factor_for_market};
-use qsuite_factor_store::gp::{GpMiningRunRecord, InsertGpEliteInput};
+use qsuite_factor_service::{GpMiningRunRecord, InsertGpEliteInput};
 use qsuite_factor_types::gp::{
     GpEliteOutcome, GpFastMetrics, GpLiveProgress, GpMineConfig, GpSeedSource, GpStage,
 };
 use qsuite_gp::{EvalScoreInput, GpEngine, Individual, SeedInput, check_evo_val_gate};
 use qsuite_storage::blobs::put_blob;
 use qsuite_worker_proto::{DedupCandidateSpec, ExactDedupBatch};
-use rusqlite::OptionalExtension;
 use std::collections::{BTreeMap, BTreeSet};
 
 pub use qsuite_gp::GpCheckpointState;
@@ -70,7 +69,7 @@ pub fn compute_split_dates(
 }
 
 fn build_eval_config(
-    range: &MiningRangeRecord,
+    range: &MiningArenaRecord,
     start: TradeDate,
     end: TradeDate,
 ) -> Result<EvalConfig> {
@@ -186,7 +185,7 @@ fn run_gp_batch(
 
 #[allow(clippy::too_many_arguments)]
 pub fn execute_gp_run(
-    store: &FactorStore,
+    store: &FactorService,
     run_id: i64,
     backend: &mut dyn KernelBackend,
     blobs_dir: &Path,
@@ -198,10 +197,10 @@ pub fn execute_gp_run(
 ) -> Result<GpRunOutcome> {
     let run: GpMiningRunRecord = store.get_gp_mining_run_detail(run_id, None)?.run;
     let range = store
-        .get_mining_range(&run.mining_range_id.to_string())?
-        .range;
-    if range.status != MiningRangeStatus::Active {
-        return Err(FactorStoreError::Conflict(format!(
+        .get_mining_arena(&run.mining_arena_id.to_string())?
+        .arena;
+    if range.status != MiningArenaStatus::Active {
+        return Err(FactorServiceError::Conflict(format!(
             "mining range {:?} is archived and read-only",
             range.name
         )));
@@ -255,14 +254,38 @@ pub fn execute_gp_run(
             GpSeedSource::RangeAccepted => None,
         };
         let seeds: Vec<SeedInput> = store
-            .list_accepted_expr_seeds_in_range(range.id, explicit)?
+            .list_accepted_expr_seeds_in_arena(range.id, explicit)?
             .into_iter()
             .map(|(factor_id, expr_toml)| SeedInput {
                 factor_id,
                 expr_toml,
             })
             .collect();
-        let preloaded = store.list_range_canonical_hashes(range.id)?;
+        let mut preloaded = std::collections::HashSet::new();
+        let mut f_cur = None;
+        loop {
+            let page = store.list_arena_factor_hashes(range.id, f_cur, 1000)?;
+            if page.is_empty() {
+                break;
+            }
+            for row in page {
+                f_cur = Some(row.factor_id);
+                preloaded.insert(row.canonical_hash);
+                preloaded.insert(row.oriented_canonical_hash);
+            }
+        }
+        let mut r_cur = None;
+        loop {
+            let page = store.list_arena_rejection_hashes(range.id, r_cur, 1000)?;
+            if page.is_empty() {
+                break;
+            }
+            for row in page {
+                r_cur = Some(row.candidate_id);
+                preloaded.insert(row.canonical_hash);
+                preloaded.insert(row.oriented_canonical_hash);
+            }
+        }
         let (eng, _initial_batch) =
             GpEngine::new(MarketDomain::CnA, config.clone(), &seeds, preloaded)
                 .map_err(|e| invalid(e.to_string()))?;
@@ -273,8 +296,8 @@ pub fn execute_gp_run(
     // returned by the worker for `evo_train` (populated lazily from `output.meta.fp_config_hash`
     // after the first generation batch).
     let mut range_fp_hash: Option<String> = None;
-    let mut range_fp_rows: Vec<(i64, Vec<u8>)> = Vec::new();
-    let accepted_ids = store.accepted_factor_ids_in_range(range.id)?;
+    let mut range_fp_rows: Vec<qsuite_factor_types::FingerprintRecord> = Vec::new();
+    let accepted_ids = store.accepted_factor_ids_in_arena(range.id)?;
 
     // 1. Evolution loop strictly on evo_train.
     let mut best_train_icir: Option<f64> = run.best_train_icir;
@@ -345,35 +368,34 @@ pub fn execute_gp_run(
             }
         }
 
-        // Lazily load historical range fingerprints matching the worker's exact `fp_config_hash`.
+        // Lazily load historical arena fingerprints matching the worker's exact `fp_config_hash`.
         if range_fp_hash.is_none() && !accepted_ids.is_empty() {
             let hash = output.meta.fp_config_hash.clone();
-            if let Ok(rows) = store.load_raw_fingerprint_rows(&hash, &accepted_ids) {
-                range_fp_rows = rows
-                    .into_iter()
-                    .map(|row| (row.factor_id, row.compressed_blob))
-                    .collect();
+            if let Ok(rows) = store.list_fingerprints(&hash, &accepted_ids) {
+                range_fp_rows = rows;
             }
             range_fp_hash = Some(hash);
         }
 
-        // Compute coarse max absolute correlation against accepted range factors when available.
+        // Compute coarse max absolute correlation against accepted arena factors when available.
         let mut max_corr_by_key: BTreeMap<usize, f64> = BTreeMap::new();
         if !viable_fps.is_empty() && !range_fp_rows.is_empty() {
             let fp_hash = output.meta.fp_config_hash.clone();
-            let mut screen_blobs = Vec::new();
+            let blobs_dir = store.blobs_dir();
+            let mut builder =
+                BlobAttachmentBuilder::with_max_bytes(MAX_MESSAGE_BYTES - 1024 * 1024);
             let mut candidates = Vec::new();
             for (key_id, mut fp) in viable_fps {
                 let Ok(bytes) = fp.data.bytes(&output.blobs) else {
                     continue;
                 };
-                if screen_blobs.len().saturating_add(bytes.len()) > MAX_MESSAGE_BYTES / 2 {
+                if builder.len().saturating_add(bytes.len()) > MAX_MESSAGE_BYTES / 2 {
                     break;
                 }
-                let offset = screen_blobs.len() as u32;
-                let len = bytes.len() as u32;
-                screen_blobs.extend_from_slice(bytes);
-                fp.data = BlobRef { offset, len };
+                let Ok(data) = builder.attach_bytes(&fp.blob_sha256, bytes) else {
+                    continue;
+                };
+                fp.data = data;
                 candidates.push(WireCurationRep {
                     factor_id: key_id as i64,
                     fingerprint: fp,
@@ -381,43 +403,28 @@ pub fn execute_gp_run(
             }
             if !candidates.is_empty() {
                 let mut added_reps = Vec::new();
-                for (fid, blob) in &range_fp_rows {
-                    if screen_blobs.len().saturating_add(blob.len())
-                        > MAX_MESSAGE_BYTES - 1024 * 1024
-                    {
-                        break;
+                for rec in &range_fp_rows {
+                    let snap = builder.clone();
+                    match pack_wire_fingerprint(rec, &blobs_dir, &mut builder) {
+                        Ok(fingerprint) => added_reps.push(WireCurationRep {
+                            factor_id: rec.factor_id,
+                            fingerprint,
+                        }),
+                        Err(ProtoError::TooLarge) => {
+                            builder = snap;
+                            break;
+                        }
+                        Err(_) => {
+                            builder = snap;
+                        }
                     }
-                    let offset = screen_blobs.len() as u32;
-                    let len = blob.len() as u32;
-                    screen_blobs.extend_from_slice(blob);
-                    added_reps.push(WireCurationRep {
-                        factor_id: *fid,
-                        fingerprint: WireFingerprint {
-                            fp_config_hash: fp_hash.clone(),
-                            data_latest_date: split.train_end.to_string(),
-                            start_date: split.train_start.to_string(),
-                            end_date: split.train_end.to_string(),
-                            universe: range.universe.clone(),
-                            neutralize: train_eval.neutralize.unwrap_or(NeutralizeMode::None),
-                            sample_days: fp_cfg.sample_days,
-                            security_count: output.meta.expected_dims.0,
-                            coverage_ratio: 1.0,
-                            encoding: FingerprintEncoding::Zlib,
-                            expanded_len: output
-                                .meta
-                                .expected_dims
-                                .0
-                                .saturating_mul(output.meta.expected_dims.1),
-                            blob_sha256: String::new(),
-                            data: BlobRef { offset, len },
-                        },
-                    });
                 }
                 if !added_reps.is_empty() {
                     let rep_count = added_reps.len();
                     let screen_req = CurateScreenBatch {
                         bucket_key: None,
                         include_intra_candidates: false,
+                        signed: false,
                         scope: ScreenScope::Frame,
                         fp_config_hash: fp_hash,
                         threshold: config.fitness.corr_threshold,
@@ -428,7 +435,7 @@ pub fn execute_gp_run(
                         added_reps,
                         removed_rep_ids: Vec::new(),
                         candidates,
-                        blobs: screen_blobs,
+                        blobs: builder.into_bytes(),
                     };
                     if let Ok(ComputeResponse::CurationScreened(CurateScreenOutput::Screened {
                         matches,
@@ -469,7 +476,7 @@ pub fn execute_gp_run(
         let total_dedup_skipped = engine.total_dedup_skipped();
         let hof_len = engine.hall_of_fame().len();
         store.write_tx(|tx| {
-            FactorStore::record_gp_generation_in(
+            FactorService::record_gp_generation_in(
                 tx,
                 run_id,
                 &summary,
@@ -559,7 +566,7 @@ pub fn execute_gp_run(
                 let checked = check_factor_for_market(&spec, MarketDomain::CnA)
                     .map_err(|e| invalid(e.to_string()))?;
                 store.write_tx(|tx| {
-                    FactorStore::record_gp_elite_in(
+                    FactorService::record_gp_elite_in(
                         tx,
                         run_id,
                         InsertGpEliteInput {
@@ -632,7 +639,7 @@ pub fn execute_gp_run(
         return Err(invalid("expected CandidatesEvaluated"));
     };
 
-    let existing_in_range: BTreeSet<i64> = accepted_ids.iter().copied().collect();
+    let existing_in_arena: BTreeSet<i64> = accepted_ids.iter().copied().collect();
     let mut res_by_key: BTreeMap<usize, EvalCandidateResult> = cand_out
         .items
         .into_iter()
@@ -647,7 +654,6 @@ pub fn execute_gp_run(
         checked: qsuite_factor::CheckedFactor,
         expr_toml: String,
         eval_res: qsuite_worker_proto::CandidateEvaluation,
-        existing_factor_id: Option<i64>,
     }
 
     let mut gate1_passed: Vec<Gate1Survivor<'_>> = Vec::new();
@@ -665,7 +671,7 @@ pub fn execute_gp_run(
             Ok(Some(eval)) => eval,
             Ok(None) => {
                 store.write_tx(|tx| {
-                    FactorStore::record_gp_elite_in(
+                    FactorService::record_gp_elite_in(
                         tx,
                         run_id,
                         InsertGpEliteInput {
@@ -692,7 +698,7 @@ pub fn execute_gp_run(
             Err(e) => {
                 let diag = serde_json::json!({ "error": e.message }).to_string();
                 store.write_tx(|tx| {
-                    FactorStore::record_gp_elite_in(
+                    FactorService::record_gp_elite_in(
                         tx,
                         run_id,
                         InsertGpEliteInput {
@@ -720,8 +726,26 @@ pub fn execute_gp_run(
 
         if !eval_res.verdict.passed {
             let diag = serde_json::to_string(&eval_res.verdict).unwrap_or_else(|_| "{}".into());
+            let market = range
+                .market
+                .parse::<MarketDomain>()
+                .map_err(|e| invalid(e.to_string()))?;
+            let compiled = qsuite_factor::compile_expr(market, &res.expr_toml)
+                .map_err(FactorServiceError::Factor)?;
             store.write_tx(|tx| {
-                FactorStore::record_gp_elite_in(
+                FactorService::save_rejected_candidate_in(
+                    tx,
+                    qsuite_factor_service::SaveArenaRejectionCmd {
+                        arena_id: range.id,
+                        checked: &compiled,
+                        origin: qsuite_factor_service::ArenaRejectionOrigin::Gp,
+                        source_model: Some("stgp"),
+                        hypothesis: None,
+                        reason: qsuite_factor_service::ArenaRejectReason::QualityFailed,
+                        summary_json: &diag,
+                    },
+                )?;
+                FactorService::record_gp_elite_in(
                     tx,
                     run_id,
                     InsertGpEliteInput {
@@ -746,20 +770,18 @@ pub fn execute_gp_run(
             continue;
         }
 
-        let existing_factor_id: Option<i64> = store.write_tx(|tx| {
-            tx.query_row(
-                "SELECT id FROM factors WHERE market = 'cn_a' AND expr_hash = ?1",
-                [&checked.expr_hash],
-                |r| r.get(0),
-            )
-            .optional()
-            .map_err(FactorStoreError::from)
-        })?;
+        let market = range
+            .market
+            .parse::<MarketDomain>()
+            .map_err(|e| invalid(e.to_string()))?;
+        let existing_factor_id: Option<i64> = store
+            .check_expr_presence(market, &checked)
+            .map(|o| o.map(|m| m.factor_id))?;
         if let Some(fid) = existing_factor_id
-            && existing_in_range.contains(&fid)
+            && existing_in_arena.contains(&fid)
         {
             store.write_tx(|tx| {
-                FactorStore::record_gp_elite_in(
+                FactorService::record_gp_elite_in(
                     tx,
                     run_id,
                     InsertGpEliteInput {
@@ -792,7 +814,6 @@ pub fn execute_gp_run(
             checked,
             expr_toml: res.expr_toml,
             eval_res,
-            existing_factor_id,
         });
     }
 
@@ -803,26 +824,22 @@ pub fn execute_gp_run(
         let full_fp_hash = cand_out.meta.fp_config_hash.clone();
         if range_fp_hash.as_deref() != Some(full_fp_hash.as_str())
             && !accepted_ids.is_empty()
-            && let Ok(rows) = store.load_raw_fingerprint_rows(&full_fp_hash, &accepted_ids)
+            && let Ok(rows) = store.list_fingerprints(&full_fp_hash, &accepted_ids)
         {
-            range_fp_rows = rows
-                .into_iter()
-                .map(|row| (row.factor_id, row.compressed_blob))
-                .collect();
+            range_fp_rows = rows;
         }
 
-        let mut screen_blobs = Vec::new();
+        let blobs_dir = store.blobs_dir();
+        let mut builder = BlobAttachmentBuilder::with_max_bytes(MAX_MESSAGE_BYTES - 1024 * 1024);
         let mut screen_candidates = Vec::new();
         let mut cand_pos_map: Vec<usize> = Vec::new();
         for (idx, item) in gate1_passed.iter().enumerate() {
             if let Some(mut fp) = item.eval_res.fingerprint.clone()
                 && let Ok(bytes) = fp.data.bytes(&cand_out.blobs)
-                && screen_blobs.len().saturating_add(bytes.len()) <= MAX_MESSAGE_BYTES / 2
+                && builder.len().saturating_add(bytes.len()) <= MAX_MESSAGE_BYTES / 2
+                && let Ok(data) = builder.attach_bytes(&fp.blob_sha256, bytes)
             {
-                let offset = screen_blobs.len() as u32;
-                let len = bytes.len() as u32;
-                screen_blobs.extend_from_slice(bytes);
-                fp.data = BlobRef { offset, len };
+                fp.data = data;
                 // Negative candidate IDs distinguish intra-batch matches from positive DB factor IDs.
                 screen_candidates.push(WireCurationRep {
                     factor_id: -(1 + idx as i64),
@@ -841,35 +858,21 @@ pub fn execute_gp_run(
             && (!range_fp_rows.is_empty() || screen_candidates.len() > 1)
         {
             let mut added_reps = Vec::new();
-            for (fid, blob) in &range_fp_rows {
-                if screen_blobs.len().saturating_add(blob.len()) > MAX_MESSAGE_BYTES - 1024 * 1024 {
-                    break;
+            for rec in &range_fp_rows {
+                let snap = builder.clone();
+                match pack_wire_fingerprint(rec, &blobs_dir, &mut builder) {
+                    Ok(fingerprint) => added_reps.push(WireCurationRep {
+                        factor_id: rec.factor_id,
+                        fingerprint,
+                    }),
+                    Err(ProtoError::TooLarge) => {
+                        builder = snap;
+                        break;
+                    }
+                    Err(_) => {
+                        builder = snap;
+                    }
                 }
-                let offset = screen_blobs.len() as u32;
-                let len = blob.len() as u32;
-                screen_blobs.extend_from_slice(blob);
-                added_reps.push(WireCurationRep {
-                    factor_id: *fid,
-                    fingerprint: WireFingerprint {
-                        fp_config_hash: full_fp_hash.clone(),
-                        data_latest_date: range.end_date.clone(),
-                        start_date: range.start_date.clone(),
-                        end_date: range.end_date.clone(),
-                        universe: range.universe.clone(),
-                        neutralize: full_eval.neutralize.unwrap_or(NeutralizeMode::None),
-                        sample_days: fp_cfg.sample_days,
-                        security_count: cand_out.meta.expected_dims.0,
-                        coverage_ratio: 1.0,
-                        encoding: FingerprintEncoding::Zlib,
-                        expanded_len: cand_out
-                            .meta
-                            .expected_dims
-                            .0
-                            .saturating_mul(cand_out.meta.expected_dims.1),
-                        blob_sha256: String::new(),
-                        data: BlobRef { offset, len },
-                    },
-                });
             }
             let threshold =
                 (config.dedup_gate.max_abs_rank_corr - config.dedup_gate.coarse_margin).max(0.0);
@@ -877,6 +880,7 @@ pub fn execute_gp_run(
             let screen_req = CurateScreenBatch {
                 bucket_key: None,
                 include_intra_candidates: screen_candidates.len() > 1,
+                signed: false,
                 scope: ScreenScope::Frame,
                 fp_config_hash: full_fp_hash,
                 threshold,
@@ -887,7 +891,7 @@ pub fn execute_gp_run(
                 added_reps,
                 removed_rep_ids: Vec::new(),
                 candidates: screen_candidates,
-                blobs: screen_blobs,
+                blobs: builder.into_bytes(),
             };
             if let Ok(ComputeResponse::CurationScreened(CurateScreenOutput::Screened {
                 matches,
@@ -929,7 +933,7 @@ pub fn execute_gp_run(
             let historical_factors = if suspect_id_vec.is_empty() {
                 Vec::new()
             } else {
-                store.list_accepted_expr_seeds_in_range(range.id, Some(&suspect_id_vec))?
+                store.list_accepted_expr_seeds_in_arena(range.id, Some(&suspect_id_vec))?
             };
             let pos_lookup: BTreeMap<usize, &Gate1Survivor<'_>> =
                 gate1_passed.iter().map(|s| (s.pos, s)).collect();
@@ -992,12 +996,11 @@ pub fn execute_gp_run(
             checked,
             expr_toml,
             eval_res,
-            existing_factor_id,
         } = item;
 
         if accepted_count >= config.evolution.max_accepted {
             store.write_tx(|tx| {
-                FactorStore::record_gp_elite_in(
+                FactorService::record_gp_elite_in(
                     tx,
                     run_id,
                     InsertGpEliteInput {
@@ -1055,8 +1058,26 @@ pub fn execute_gp_run(
                 "threshold": max_corr_limit,
             })
             .to_string();
+            let market = range
+                .market
+                .parse::<MarketDomain>()
+                .map_err(|e| invalid(e.to_string()))?;
+            let compiled = qsuite_factor::compile_expr(market, &expr_toml)
+                .map_err(FactorServiceError::Factor)?;
             store.write_tx(|tx| {
-                FactorStore::record_gp_elite_in(
+                FactorService::save_rejected_candidate_in(
+                    tx,
+                    qsuite_factor_service::SaveArenaRejectionCmd {
+                        arena_id: range.id,
+                        checked: &compiled,
+                        origin: qsuite_factor_service::ArenaRejectionOrigin::Gp,
+                        source_model: Some("stgp"),
+                        hypothesis: None,
+                        reason: qsuite_factor_service::ArenaRejectReason::TooCorrelated,
+                        summary_json: &diag,
+                    },
+                )?;
+                FactorService::record_gp_elite_in(
                     tx,
                     run_id,
                     InsertGpEliteInput {
@@ -1096,8 +1117,7 @@ pub fn execute_gp_run(
             entry.train_icir.unwrap_or(0.0),
             val_icir
         );
-        let range_id = range.id;
-        let end_date = range.end_date.clone();
+        let arena_id = range.id;
         let ancestors = entry.individual.ancestors.clone();
         let report = eval_res.report;
         let max_range_corr = worst_hist
@@ -1108,63 +1128,59 @@ pub fn execute_gp_run(
                     .and_then(|v| v.iter().map(|(_, c)| c.abs()).reduce(f64::max))
             })
             .unwrap_or(entry.max_range_corr);
+        let market = range
+            .market
+            .parse::<MarketDomain>()
+            .map_err(|e| invalid(e.to_string()))?;
+        let compiled =
+            qsuite_factor::compile_expr(market, &expr_toml).map_err(FactorServiceError::Factor)?;
         let outcome = store.write_tx(|tx| {
-            let factor_id = if let Some(fid) = existing_factor_id {
-                fid
-            } else {
-                let stamp = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-                let fid = tx.query_row(
-                    "INSERT INTO factors(
-                        market, name, description, expr_toml, expr_hash, source,
-                        created_at, updated_at, kind, source_model, canonical_hash, discovery_end_date
-                    ) VALUES('cn_a', NULL, ?1, ?2, ?3, 'gp', ?4, ?4, 'expr', 'stgp', ?5, ?6)
-                    RETURNING id",
-                    rusqlite::params![desc, expr_toml, checked.expr_hash, stamp, checked.canonical_hash, end_date],
-                    |r| r.get::<_, i64>(0),
-                )?;
-                for &pid in &ancestors {
-                    let _ = tx.execute(
-                        "INSERT OR IGNORE INTO factor_parents(child_id, parent_id) VALUES(?1, ?2)",
-                        rusqlite::params![fid, pid],
-                    );
+            let neutralize_s = fp_sha.as_ref().map(|(_, fp)| fp.neutralize.to_string());
+            let prepared_fp = match (fp_sha.as_ref(), neutralize_s.as_deref()) {
+                (Some((sha, fp)), Some(neut)) => {
+                    Some(qsuite_factor_service::PreparedRawFingerprint {
+                        factor_id: 0,
+                        fp_config_hash: &fp.fp_config_hash,
+                        data_latest_date: &fp.data_latest_date,
+                        start_date: &fp.start_date,
+                        end_date: &fp.end_date,
+                        universe: &fp.universe,
+                        neutralize: neut,
+                        sample_days: fp.sample_days,
+                        security_count: fp.security_count,
+                        coverage_ratio: fp.coverage_ratio,
+                        blob_sha256: sha,
+                    })
                 }
-                fid
+                _ => None,
             };
-            let (_, _eval_id) = FactorStore::save_factor_eval_in_range_in(
+            let saved = FactorService::save_mined_factor_in(
                 tx,
-                range_id,
-                &factor_id.to_string(),
-                &report,
-                true,
-                MiningRangeFactorStatus::Accepted,
-                MiningRangeFactorOrigin::Gp,
-                false,
+                qsuite_factor_service::SaveMinedFactorCmd {
+                    arena_id,
+                    factor: CreateFactorCmd {
+                        market,
+                        name: None,
+                        description: Some(&desc),
+                        definition: FactorDefinition::Expr {
+                            checked: &compiled,
+                            parents: &ancestors,
+                        },
+                        origin: FactorCreateOrigin::Mined {
+                            source: MinedFactorSource::Gp,
+                            source_model: Some("stgp"),
+                            arena_id,
+                        },
+                        on_duplicate: DuplicatePolicy::ReuseOriented,
+                    },
+                    eval: qsuite_factor_service::EvalReportPayload::CrossSectional(&report),
+                    fingerprint: prepared_fp.as_ref(),
+                    status: MiningArenaFactorStatus::Accepted,
+                    status_note: None,
+                },
             )?;
-            if let Some((ref sha, ref fp)) = fp_sha {
-                let stamp = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-                let _ = tx.execute(
-                    "INSERT OR REPLACE INTO factor_fingerprints(
-                        factor_id, fp_config_hash, data_latest_date, start_date, end_date,
-                        universe, neutralize, sample_days, security_count, coverage_ratio,
-                        blob_sha256, updated_at
-                    ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
-                    rusqlite::params![
-                        factor_id,
-                        fp.fp_config_hash,
-                        fp.data_latest_date,
-                        fp.start_date,
-                        fp.end_date,
-                        fp.universe,
-                        fp.neutralize.to_string(),
-                        fp.sample_days as i64,
-                        fp.security_count as i64,
-                        fp.coverage_ratio,
-                        sha,
-                        stamp,
-                    ],
-                );
-            }
-            FactorStore::record_gp_elite_in(
+            let factor_id = saved.factor.id;
+            FactorService::record_gp_elite_in(
                 tx,
                 run_id,
                 InsertGpEliteInput {

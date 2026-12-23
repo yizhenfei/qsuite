@@ -402,6 +402,7 @@ impl DedupPanelCache {
 pub struct CoarseMatch {
     pub id: i64,
     pub approx_abs_corr: f64,
+    pub approx_corr: f64,
     pub low_coverage_fallback: bool,
 }
 
@@ -505,13 +506,18 @@ pub struct CoarseStats {
     pub skipped_days: usize,
 }
 
-fn bound_excludes(sum: f64, remaining: usize, total: usize, cutoff: f64) -> bool {
+fn bound_excludes(sum: f64, remaining: usize, total: usize, cutoff: f64, signed: bool) -> bool {
     // Exact RN bound: fold +1.0 k times (not +k) so rounding never
-    // underestimates |sum|; keep low_coverage_fallback for total_cmp.
-    let upper = (0..remaining).fold(sum.abs(), |v, _| v + 1.0);
+    // underestimates the maximum reachable sum; keep low_coverage_fallback for total_cmp.
+    let start = if signed { sum } else { sum.abs() };
+    let upper = (0..remaining).fold(start, |v, _| v + 1.0);
     upper / (total as f64) < cutoff
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal cosine kernel with optional cached norms and signed/unsigned mode"
+)]
 fn mean_cosine(
     a: &[i8],
     b: &[i8],
@@ -519,6 +525,7 @@ fn mean_cosine(
     norms: &[i64],
     other: Option<&[i64]>,
     cutoff: f64,
+    signed: bool,
     stats: &mut CoarseStats,
 ) -> Option<f64> {
     let mut sum = 0.;
@@ -557,7 +564,7 @@ fn mean_cosine(
         days += 1;
         if (days == first || days == second)
             && days < total
-            && bound_excludes(sum, total - days, total, cutoff)
+            && bound_excludes(sum, total - days, total, cutoff, signed)
         {
             stats.pruned += 1;
             stats.skipped_days += total - days;
@@ -578,6 +585,7 @@ pub fn coarse_screen(
         existing.iter().map(|&(id, fp)| (id, fp, None)),
         threshold,
         cfg,
+        false,
     )
 }
 
@@ -592,6 +600,22 @@ pub fn screen_prepared<'a>(
         existing.map(|(id, fp)| (id, &fp.raw, Some(fp.norms.as_slice()))),
         threshold,
         cfg,
+        false,
+    )
+}
+
+pub fn screen_prepared_signed<'a>(
+    candidate: &FactorFingerprint,
+    existing: impl Iterator<Item = (i64, &'a PreparedFingerprint)>,
+    threshold: f64,
+    cfg: &FingerprintConfig,
+) -> Result<Vec<CoarseMatch>, EvalError> {
+    screen(
+        candidate,
+        existing.map(|(id, fp)| (id, &fp.raw, Some(fp.norms.as_slice()))),
+        threshold,
+        cfg,
+        true,
     )
 }
 
@@ -600,6 +624,7 @@ struct FingerprintScreen<'a> {
     norms: Vec<i64>,
     cutoff: f64,
     min_coverage: f64,
+    signed: bool,
     hits: Vec<CoarseMatch>,
 }
 
@@ -608,6 +633,7 @@ impl<'a> FingerprintScreen<'a> {
         candidate: &'a FactorFingerprint,
         threshold: f64,
         cfg: &FingerprintConfig,
+        signed: bool,
     ) -> Result<Self, EvalError> {
         if candidate.sample_days.checked_mul(candidate.security_count) != Some(candidate.data.len())
         {
@@ -620,6 +646,7 @@ impl<'a> FingerprintScreen<'a> {
             norms: Vec::new(),
             cutoff: threshold - cfg.coarse_margin,
             min_coverage: cfg.low_coverage_fallback,
+            signed,
             hits: Vec::new(),
         })
     }
@@ -650,22 +677,29 @@ impl<'a> FingerprintScreen<'a> {
         } else {
             self.cutoff
         };
-        let Some(corr) = mean_cosine(
+        let Some(approx_corr) = mean_cosine(
             &a.data,
             &other.data,
             a.security_count,
             &self.norms,
             cached,
             cutoff,
+            self.signed,
             stats,
         ) else {
             return Ok(());
         };
-        let approx_abs_corr = corr.abs();
-        if approx_abs_corr >= self.cutoff || low_coverage_fallback {
+        let approx_abs_corr = approx_corr.abs();
+        let score = if self.signed {
+            approx_corr
+        } else {
+            approx_abs_corr
+        };
+        if score >= self.cutoff || (low_coverage_fallback && (!self.signed || approx_corr >= 0.0)) {
             self.hits.push(CoarseMatch {
                 id,
                 approx_abs_corr,
+                approx_corr,
                 low_coverage_fallback,
             });
         }
@@ -673,8 +707,13 @@ impl<'a> FingerprintScreen<'a> {
     }
 
     fn finish(mut self) -> Vec<CoarseMatch> {
-        self.hits
-            .sort_by(|a, b| b.approx_abs_corr.total_cmp(&a.approx_abs_corr));
+        if self.signed {
+            self.hits
+                .sort_by(|a, b| b.approx_corr.total_cmp(&a.approx_corr));
+        } else {
+            self.hits
+                .sort_by(|a, b| b.approx_abs_corr.total_cmp(&a.approx_abs_corr));
+        }
         self.hits
     }
 }
@@ -684,8 +723,9 @@ fn screen<'a>(
     existing: impl Iterator<Item = (i64, &'a FactorFingerprint, Option<&'a [i64]>)>,
     threshold: f64,
     cfg: &FingerprintConfig,
+    signed: bool,
 ) -> Result<Vec<CoarseMatch>, EvalError> {
-    let mut query = FingerprintScreen::new(candidate, threshold, cfg)?;
+    let mut query = FingerprintScreen::new(candidate, threshold, cfg, signed)?;
     let mut stats = CoarseStats::default();
     for (id, fp, cached) in existing {
         query.visit(id, fp, cached, &mut stats)?;
@@ -700,7 +740,7 @@ pub fn screen_prepared_batch<'a>(
     cfg: &FingerprintConfig,
 ) -> (Vec<Result<Vec<CoarseMatch>, EvalError>>, CoarseStats) {
     let mut screens = candidates
-        .map(|fp| FingerprintScreen::new(fp, threshold, cfg))
+        .map(|fp| FingerprintScreen::new(fp, threshold, cfg, false))
         .collect::<Vec<_>>();
     let mut stats = CoarseStats::default();
     for (id, prepared) in existing {
@@ -2318,5 +2358,46 @@ mod tests {
                     .is_err()
             );
         }
+    }
+
+    #[test]
+    fn screen_prepared_signed_rejects_negated_signal_and_matches_positive() {
+        let mk = |cov: f64, vals: Vec<i8>| FactorFingerprint {
+            fp_config_hash: "h".into(),
+            data_latest_date: "2024-01-12".parse().unwrap(),
+            start_date: "2024-01-01".parse().unwrap(),
+            end_date: "2024-01-12".parse().unwrap(),
+            universe: "all-stock".into(),
+            neutralize: NeutralizeMode::None,
+            sample_days: 12,
+            security_count: 4,
+            coverage_ratio: cov,
+            data: vals,
+        };
+        let pos: Vec<i8> = (0..12).flat_map(|_| [10, 20, -10, -20]).collect();
+        let neg: Vec<i8> = pos.iter().map(|v| -v).collect();
+        let a = mk(0.9, pos.clone());
+        let p_pos = PreparedFingerprint::new(mk(0.9, pos.clone()));
+        let p_neg = PreparedFingerprint::new(mk(0.9, neg.clone()));
+        let cfg = FingerprintConfig {
+            sample_days: 12,
+            coarse_margin: 0.0,
+            low_coverage_fallback: 0.20,
+        };
+        let unsigned =
+            screen_prepared(&a, [(1, &p_pos), (2, &p_neg)].into_iter(), 0.5, &cfg).unwrap();
+        assert_eq!(unsigned.len(), 2);
+        let signed =
+            screen_prepared_signed(&a, [(1, &p_pos), (2, &p_neg)].into_iter(), 0.5, &cfg).unwrap();
+        assert_eq!(signed.len(), 1);
+        assert_eq!(signed[0].id, 1);
+        assert!((signed[0].approx_corr - 1.0).abs() < 1e-12);
+
+        // Even under low_coverage_fallback, negated signal must NOT match in signed mode.
+        let low_a = mk(0.1, pos);
+        let low_neg = PreparedFingerprint::new(mk(0.1, neg));
+        let low_signed =
+            screen_prepared_signed(&low_a, [(2, &low_neg)].into_iter(), 0.98, &cfg).unwrap();
+        assert!(low_signed.is_empty());
     }
 }

@@ -12,9 +12,9 @@ test('parseRoute and routePath round-trip core console views', () => {
     { view: 'strategies' as const, status: 'all' as const },
     { view: 'strategies' as const, status: 'ready' as const },
     { view: 'strategy' as const, strategyId: 42 },
-    { view: 'mining-range' as const, rangeId: 7, subview: 'overview' as const },
-    { view: 'mining-range' as const, rangeId: 7, subview: 'factors' as const },
-    { view: 'mining-range' as const, rangeId: 7, subview: 'models' as const },
+    { view: 'mining-arena' as const, arenaId: 7, subview: 'overview' as const },
+    { view: 'mining-arena' as const, arenaId: 7, subview: 'factors' as const },
+    { view: 'mining-arena' as const, arenaId: 7, subview: 'models' as const },
     { view: 'tasks' as const, id: undefined },
     { view: 'tasks' as const, id: 123 },
     { view: 'workers' as const, id: undefined },
@@ -68,9 +68,9 @@ test('parseRoute handles study subviews, legacy aliases, and invalid IDs', () =>
   assert.deepEqual(parseRoute('/studies/0'), { view: 'studies', status: 'active' });
   assert.deepEqual(parseRoute('/studies/-3'), { view: 'studies', status: 'active' });
   assert.deepEqual(parseRoute('/strategies/abc'), { view: 'strategies', status: 'all' });
-  assert.deepEqual(parseRoute('/factor-library/ranges/0/factors'), {
+  assert.deepEqual(parseRoute('/factor-library/arenas/0/factors'), {
     view: 'factor-library',
-    tab: 'ranges',
+    tab: 'arenas',
   });
 });
 
@@ -80,7 +80,7 @@ test('parseRoute and routePath preserve factor-library mining query params', () 
     tab: 'mining' as const,
     miningKind: 'gru' as const,
     jobTab: 'queued' as const,
-    rangeId: 9,
+    arenaId: 9,
     jobId: 101,
     runId: 202,
   };
@@ -93,7 +93,7 @@ test('parseRoute and routePath preserve factor-library mining query params', () 
     tab: 'mining' as const,
     miningKind: 'gp' as const,
     jobTab: 'running' as const,
-    rangeId: 9,
+    arenaId: 9,
     jobId: undefined,
     runId: undefined,
     gpId: 303,
@@ -106,7 +106,7 @@ test('parseRoute and routePath preserve factor-library mining query params', () 
 test('defaultRouteForView resolves nested detail views cleanly', () => {
   assert.deepEqual(defaultRouteForView('study'), { view: 'studies', status: 'active' });
   assert.deepEqual(defaultRouteForView('strategy'), { view: 'strategies', status: 'all' });
-  assert.deepEqual(defaultRouteForView('mining-range'), {
+  assert.deepEqual(defaultRouteForView('mining-arena'), {
     view: 'factor-library',
     tab: 'research',
   });

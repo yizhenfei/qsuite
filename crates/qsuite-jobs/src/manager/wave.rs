@@ -178,7 +178,7 @@ impl JobManager {
                 client: client.as_ref(),
                 control: &control,
             };
-            let store = self.factor_store();
+            let store = self.factor_service();
             let backend = crate::cluster::ClusterComputeBackend::new(
                 self.inner.cluster.clone(),
                 crate::cluster::WorkloadId::MiningJob(job.id),
@@ -187,7 +187,7 @@ impl JobManager {
             );
             let mut miner =
                 MineOrchestrator::new(&store, config, raw, control.stop.clone(), backend)
-                    .with_mining_range_id(job.mining_range_id)
+                    .with_mining_arena_id(job.mining_arena_id)
                     .with_drain_flag(control.drain.clone())
                     .with_log(&logger);
             let run_id = Cell::new(0);

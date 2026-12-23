@@ -2,6 +2,12 @@ use super::*;
 use curation_screen::RepLibrary;
 use sha2::{Digest, Sha256};
 
+fn compile(
+    raw: &str,
+) -> std::result::Result<qsuite_factor::CheckedFactor, qsuite_factor::FactorError> {
+    qsuite_factor::FactorSpec::parse_toml(raw).and_then(|s| qsuite_factor::check_factor(&s))
+}
+
 struct Candidate {
     id: i64,
     expr: String,
@@ -10,7 +16,7 @@ struct Candidate {
 }
 
 fn backfill(
-    store: &FactorStore,
+    store: &FactorService,
     backend: &mut dyn KernelBackend,
     prepared: &PrepareSeedEvalOutput,
     jobs: &[&Candidate],
@@ -62,39 +68,46 @@ fn backfill(
 }
 
 fn pack(
-    store: &FactorStore,
+    store: &FactorService,
     hash: &str,
     wave: &[Candidate],
     stop: Option<&AtomicBool>,
 ) -> Result<(Vec<WireCurationRep>, Vec<u8>)> {
     let ids: Vec<_> = wave.iter().map(|c| c.id).collect();
-    let mut raw: HashMap<_, _> = store
-        .load_raw_fingerprint_rows(hash, &ids)?
+    let mut records: HashMap<_, _> = store
+        .list_fingerprints(hash, &ids)?
         .into_iter()
-        .map(|row| (row.factor_id, row))
+        .map(|rec| (rec.factor_id, rec))
         .collect();
+    let blobs_dir = store.blobs_dir();
     let mut wires = Vec::new();
-    let mut blobs = Vec::new();
+    let mut builder = BlobAttachmentBuilder::with_max_bytes(SCREEN_BLOB_BUDGET / 2);
     let mut expanded = 0usize;
     for id in ids {
         check_stop(stop)?;
-        let row = raw
+        let rec = records
             .remove(&id)
             .ok_or_else(|| invalid("missing candidate fingerprint"))?;
-        let size = row
-            .sample_days
-            .saturating_mul(row.security_count)
-            .max(row.compressed_blob.len());
+        let size = rec.sample_days.saturating_mul(rec.security_count);
         if !wires.is_empty() && expanded.saturating_add(size) > SCREEN_BLOB_BUDGET / 2 {
             break;
         }
+        let snap = builder.clone();
+        let fingerprint = match pack_wire_fingerprint(&rec, &blobs_dir, &mut builder) {
+            Ok(fp) => fp,
+            Err(ProtoError::TooLarge) if !wires.is_empty() => {
+                builder = snap;
+                break;
+            }
+            Err(e) => return Err(proto_error(e)),
+        };
         expanded += size;
         wires.push(WireCurationRep {
             factor_id: id,
-            fingerprint: attach_stored(row, &mut blobs)?,
+            fingerprint,
         });
     }
-    Ok((wires, blobs))
+    Ok((wires, builder.into_bytes()))
 }
 
 #[derive(Default)]
@@ -330,8 +343,8 @@ fn corr_pair_key(a: i64, b: i64) -> (i64, i64) {
 fn dispatch_corr_matrix(
     backend: &mut dyn KernelBackend,
     prepared: &PrepareSeedEvalOutput,
-    queries: Vec<(i64, WireBacktestFactorSource)>,
-    targets: Vec<(i64, WireBacktestFactorSource)>,
+    queries: Vec<(i64, WireFactorSource)>,
+    targets: Vec<(i64, WireFactorSource)>,
     stop: Option<&AtomicBool>,
 ) -> Result<Vec<SignedCorrPair>> {
     let req = ComputeRequest::EvalGru(EvalGruRequest {
@@ -354,7 +367,7 @@ fn dispatch_corr_matrix(
     reason = "exact orthogonal executor passes prepared PIT window and optional eval hash anchor"
 )]
 fn execute_exact_orthogonal(
-    store: &FactorStore,
+    store: &FactorService,
     task_id: i64,
     plan: FactorSetBuildPlan,
     prepared: PrepareSeedEvalOutput,
@@ -372,7 +385,7 @@ fn execute_exact_orthogonal(
     let mut compiled = Vec::with_capacity(plan.candidates.len());
     for c in plan.candidates {
         check_stop(stop)?;
-        let checked = compile(&c.expr_toml).map_err(FactorStoreError::Factor)?;
+        let checked = compile(&c.expr_toml).map_err(FactorServiceError::Factor)?;
         compiled.push(Candidate {
             id: c.factor_id,
             expr: c.expr_toml,
@@ -448,7 +461,7 @@ fn execute_exact_orthogonal(
                 compiled.len(),
                 &cp,
             )? {
-                return Err(FactorStoreError::Interrupted(
+                return Err(FactorServiceError::Interrupted(
                     "factor set build stopped".into(),
                 ));
             }
@@ -477,13 +490,13 @@ fn execute_exact_orthogonal(
         supply
             .0
             .report_supply(ComputeKind::EvalGru, remaining, remaining);
-        let wave_sources = |slice: &[Candidate]| -> Vec<(i64, WireBacktestFactorSource)> {
+        let wave_sources = |slice: &[Candidate]| -> Vec<(i64, WireFactorSource)> {
             slice
                 .iter()
                 .map(|c| {
                     (
                         c.id,
-                        WireBacktestFactorSource::Expr {
+                        WireFactorSource::Expr {
                             expr_toml: c.expr.clone(),
                         },
                     )
@@ -500,7 +513,7 @@ fn execute_exact_orthogonal(
                     .map(|&id| {
                         (
                             id,
-                            WireBacktestFactorSource::Expr {
+                            WireFactorSource::Expr {
                                 expr_toml: expr_by_id[&id].to_owned(),
                             },
                         )
@@ -587,7 +600,7 @@ fn execute_exact_orthogonal(
 }
 
 fn evaluate_pit_window_candidates(
-    store: &FactorStore,
+    store: &FactorService,
     backend: &mut dyn KernelBackend,
     prepared: &PrepareSeedEvalOutput,
     plan: &mut FactorSetBuildPlan,
@@ -599,7 +612,7 @@ fn evaluate_pit_window_candidates(
     let mut ordered_all = Vec::with_capacity(plan.candidates.len());
     for c in &plan.candidates {
         check_stop(stop)?;
-        let checked = compile(&c.expr_toml).map_err(FactorStoreError::Factor)?;
+        let checked = compile(&c.expr_toml).map_err(FactorServiceError::Factor)?;
         compiled_by_id.insert(c.factor_id, (c.expr_toml.clone(), checked.warmup_days));
         ordered_all.push(c.factor_id);
     }
@@ -733,14 +746,14 @@ fn evaluate_pit_window_candidates(
             items.truncate(max_f);
         }
         if items.is_empty() {
-            return Err(FactorStoreError::InvalidInput(
+            return Err(FactorServiceError::InvalidInput(
                 "factor set must contain at least one factor".into(),
             ));
         }
         return Ok(items.into_iter().map(|i| (i.factor_id, 0)).collect());
     }
     if items.is_empty() {
-        return Err(FactorStoreError::InvalidInput(
+        return Err(FactorServiceError::InvalidInput(
             "factor set must contain at least one factor".into(),
         ));
     }
@@ -766,7 +779,7 @@ fn evaluate_pit_window_candidates(
 }
 
 pub(super) fn execute(
-    store: &FactorStore,
+    store: &FactorService,
     task_id: i64,
     backend: &mut dyn KernelBackend,
     stop: Option<&AtomicBool>,
@@ -864,7 +877,7 @@ pub(super) fn execute(
     let mut compiled = Vec::with_capacity(plan.candidates.len());
     for c in plan.candidates {
         check_stop(stop)?;
-        let checked = compile(&c.expr_toml).map_err(FactorStoreError::Factor)?;
+        let checked = compile(&c.expr_toml).map_err(FactorServiceError::Factor)?;
         compiled.push(Candidate {
             id: c.factor_id,
             expr: c.expr_toml,
@@ -918,7 +931,7 @@ pub(super) fn execute(
             compiled.len(),
             &reps.snapshot(offset, &digest),
         )? {
-            return Err(FactorStoreError::Interrupted(
+            return Err(FactorServiceError::Interrupted(
                 "factor set build stopped".into(),
             ));
         }
@@ -995,6 +1008,7 @@ pub(super) fn execute(
                 &wires,
                 &blobs,
                 (limit - 0.06).max(0.01),
+                false,
                 screen_fp.clone(),
                 stop,
             )
@@ -1309,7 +1323,7 @@ pub fn select_slice_with_hysteresis(
     reason = "shared rolling slice builder used by both initial FactorSet build and SegmentEval continuation"
 )]
 fn build_rolling_slices_with_backend(
-    store: &FactorStore,
+    store: &FactorService,
     study: &StudyRecord,
     set_id: i64,
     segment_seq: i32,
@@ -1387,7 +1401,7 @@ fn build_rolling_slices_with_backend(
         let mut warmup_days = 0usize;
         let ordered_all: Vec<i64> = candidates.iter().map(|c| c.factor_id).collect();
         for c in candidates {
-            let checked = compile(&c.expr_toml).map_err(FactorStoreError::Factor)?;
+            let checked = compile(&c.expr_toml).map_err(FactorServiceError::Factor)?;
             warmup_days = warmup_days.max(checked.warmup_days);
             expr_by_id.insert(c.factor_id, c.expr_toml);
         }
@@ -1458,13 +1472,13 @@ fn build_rolling_slices_with_backend(
         );
         let mut corr_map: HashMap<(i64, i64), f64> = HashMap::new();
         if spec.max_abs_rank_corr.is_some() && items.len() > 1 {
-            let sources: Vec<(i64, WireBacktestFactorSource)> = items
+            let sources: Vec<(i64, WireFactorSource)> = items
                 .iter()
                 .filter_map(|i| {
                     let expr = expr_by_id.get(&i.factor_id)?;
                     Some((
                         i.factor_id,
-                        WireBacktestFactorSource::Expr {
+                        WireFactorSource::Expr {
                             expr_toml: expr.clone(),
                         },
                     ))
@@ -1526,7 +1540,7 @@ fn build_rolling_slices_with_backend(
 }
 
 fn execute_rolling_factor_set(
-    store: &FactorStore,
+    store: &FactorService,
     task_id: i64,
     plan: FactorSetBuildPlan,
     backend: &mut dyn KernelBackend,
@@ -1569,7 +1583,7 @@ fn execute_rolling_factor_set(
 }
 
 pub fn extend_rolling_factor_set_slices(
-    store: &FactorStore,
+    store: &FactorService,
     study_id: i64,
     set_id: i64,
     segment_seq: i32,

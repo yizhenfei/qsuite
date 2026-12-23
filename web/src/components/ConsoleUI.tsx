@@ -2,9 +2,9 @@ import { useCallback, useState, type ReactNode } from 'react';
 import { ApiRequestError, api } from '../api/client';
 import type {
   AutoscalerEventDto,
-  MiningRangeFactorOrigin,
-  MiningRangeFactorStatus,
-  MiningRangeStatus,
+  MiningArenaFactorOrigin,
+  MiningArenaFactorStatus,
+  MiningArenaStatus,
   PhaseKind,
   StudySeedRunPhase,
   TaskEventDto,
@@ -25,22 +25,21 @@ export const phaseKindLabels: Record<PhaseKind, string> = {
   strategy_backtest: '策略回测',
   holdout_audit: '样本外验收',
 };
-export const miningRangeStatusLabels: Record<MiningRangeStatus, string> = {
+export const miningArenaStatusLabels: Record<MiningArenaStatus, string> = {
   active: '启用中',
   archived: '已归档',
 };
-export const miningRangeFactorStatusLabels: Record<MiningRangeFactorStatus, string> = {
+export const miningArenaFactorStatusLabels: Record<MiningArenaFactorStatus, string> = {
   accepted: '已采纳',
   rejected: '已淘汰',
 };
-export const miningRangeFactorOriginLabels: Record<MiningRangeFactorOrigin, string> = {
+export const miningArenaFactorOriginLabels: Record<MiningArenaFactorOrigin, string> = {
   llm: 'LLM 挖掘',
   gru: 'GRU 挖掘',
   gp: 'GP 演化',
-  manual: '人工研究',
 };
-export const taskScopeLabels: Record<'mining_range' | 'study' | 'global', string> = {
-  mining_range: '挖掘靶场',
+export const taskScopeLabels: Record<'mining_arena' | 'study' | 'global', string> = {
+  mining_arena: '挖掘靶场',
   study: '研究课题',
   global: '全局',
 };

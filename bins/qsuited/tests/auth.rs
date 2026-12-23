@@ -534,7 +534,7 @@ async fn generated_tokens_enforce_roles_and_override_cookies() {
     let (status, range) = bearer_body(
         &router,
         "POST",
-        "/api/mining-ranges",
+        "/api/mining-arenas",
         &admin,
         "",
         json!({
@@ -559,12 +559,12 @@ async fn generated_tokens_enforce_roles_and_override_cookies() {
     for (method, path, body) in [
         (
             "POST",
-            "/api/mining-ranges".to_string(),
+            "/api/mining-arenas".to_string(),
             json!({"name": "x"}),
         ),
         (
             "PUT",
-            format!("/api/mining-ranges/{rid}"),
+            format!("/api/mining-arenas/{rid}"),
             json!({"description": "x"}),
         ),
         (
@@ -574,12 +574,12 @@ async fn generated_tokens_enforce_roles_and_override_cookies() {
         ),
         (
             "POST",
-            format!("/api/mining-ranges/{rid}/gru-runs"),
+            format!("/api/mining-arenas/{rid}/gru-runs"),
             json!({"mode": "train"}),
         ),
         (
             "PUT",
-            format!("/api/mining-ranges/{rid}/factors/1"),
+            format!("/api/mining-arenas/{rid}/factors/1"),
             json!({"status": "rejected"}),
         ),
     ] {
@@ -601,7 +601,7 @@ async fn generated_tokens_enforce_roles_and_override_cookies() {
     let (st, eval) = bearer_body(
         &router,
         "POST",
-        &format!("/api/mining-ranges/{rid}/factor-evals"),
+        &format!("/api/mining-arenas/{rid}/factor-evals"),
         &research,
         "",
         json!({"factor": factor["id"].to_string()}),
@@ -612,7 +612,7 @@ async fn generated_tokens_enforce_roles_and_override_cookies() {
         &router,
         "POST",
         &format!(
-            "/api/mining-ranges/{rid}/factor-evals/{}/cancel",
+            "/api/mining-arenas/{rid}/factor-evals/{}/cancel",
             eval["eval_id"].as_str().unwrap()
         ),
         &research,
@@ -746,11 +746,32 @@ async fn research_rbac_ownership_and_sanitization_matrix() {
         "/api/factors",
         &research_a,
         "",
-        json!({"study": sid.to_string(), "name": "rbac_f", "toml": "[steps]\noutput = 'close'"}),
+        json!({"name": "rbac_f", "toml": "[steps]\noutput = 'close'"}),
     )
     .await;
     assert_eq!(status, 201, "{factor}");
-    let _fid = factor["id"].as_i64().unwrap();
+    let fid = factor["id"].as_i64().unwrap();
+    let (ro_attach_status, _) = bearer_body(
+        &router,
+        "POST",
+        &format!("/api/studies/{sid}/factors"),
+        &reader,
+        "",
+        json!({"factor": fid.to_string()}),
+    )
+    .await;
+    assert_eq!(ro_attach_status, 403);
+    let (attach_status, attached) = bearer_body(
+        &router,
+        "POST",
+        &format!("/api/studies/{sid}/factors"),
+        &research_a,
+        "",
+        json!({"factor": fid.to_string()}),
+    )
+    .await;
+    assert_eq!(attach_status, 201, "{attached}");
+    let _fid = fid;
     let (status, strategy) = bearer_body(
         &router,
         "POST",
@@ -767,7 +788,7 @@ async fn research_rbac_ownership_and_sanitization_matrix() {
     let (r_status, range) = bearer_body(
         &router,
         "POST",
-        "/api/mining-ranges",
+        "/api/mining-arenas",
         &admin,
         "",
         json!({
@@ -787,13 +808,36 @@ async fn research_rbac_ownership_and_sanitization_matrix() {
     .await;
     assert_eq!(r_status, 201, "{range}");
     let rid = range["id"].as_i64().unwrap();
+    // Verify /api/mining-arenas/{id}/rejections RBAC: readable by Admin, Research, ReadOnly.
+    for tok in [&admin, &research_a, &reader] {
+        let (rej_status, rej_body) = bearer_body(
+            &router,
+            "GET",
+            &format!("/api/mining-arenas/{rid}/rejections"),
+            tok,
+            "",
+            json!(null),
+        )
+        .await;
+        assert_eq!(rej_status, 200, "{rej_body}");
+    }
+    let (ro_post, _) = bearer_body(
+        &router,
+        "POST",
+        "/api/mining-arenas",
+        &reader,
+        "",
+        json!({"name": "ro_arena"}),
+    )
+    .await;
+    assert_eq!(ro_post, 403);
     let (status, mining_job) = bearer_body(
         &router,
         "POST",
         "/api/jobs",
         &admin,
         "",
-        json!({"mining_range_id": rid, "model_id": 1, "config_toml": "[llm]\n[eval]\nuniverse='all-stock'\n", "cost_policy": {"max_cost_per_factor": "1", "window_secs": 60}}),
+        json!({"mining_arena_id": rid, "model_id": 1, "config_toml": "[llm]\n[eval]\nuniverse='all-stock'\n", "cost_policy": {"max_cost_per_factor": "1", "window_secs": 60}}),
     )
     .await;
     assert_eq!(status, 202, "{mining_job}");

@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, HashSet};
 
 use qsuite_core::MarketDomain;
 use qsuite_factor::{BuiltinField, ExprKind, FactorSpec, Op};
-use qsuite_factor_store::{FactorRecord, FactorStatus};
+use qsuite_factor_service::{FactorRecord, FactorStatus};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::{QualityFailure, QualityVerdict};
@@ -114,7 +114,9 @@ impl LibraryCoverageStats {
             if record.status != FactorStatus::Accepted || !seen_ids.insert(record.id) {
                 continue;
             }
-            stats.record_expr_toml(&record.expr_toml);
+            if let Some(expr_toml) = record.expr_toml.as_deref() {
+                stats.record_expr_toml(expr_toml);
+            }
         }
         stats
     }

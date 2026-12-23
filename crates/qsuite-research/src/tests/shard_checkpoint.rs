@@ -180,7 +180,7 @@ fn gru_sharded_config() -> RunConfig {
 fn queue_gru_range(f: &Fixture, name: &str, cfg: &RunConfig) -> i64 {
     let range = f
         .store
-        .create_mining_range(CreateMiningRangeInput {
+        .create_mining_arena(CreateMiningArenaInput {
             market: "cn_a",
             bar_interval: "1d",
             fee_bps: 0.0,
@@ -197,7 +197,7 @@ fn queue_gru_range(f: &Fixture, name: &str, cfg: &RunConfig) -> i64 {
         .unwrap();
     f.store
         .create_gru_mining_run(CreateGruMiningRunInput {
-            mining_range_id: Some(range.id),
+            mining_arena_id: Some(range.id),
             study_id: None,
             segment_seq: None,
             trials_total: 1,
@@ -596,19 +596,31 @@ fn combine_linear_sharded_checkpoint_resumes_bit_exact_and_keeps_progress() {
         contract.min_list_days = 0;
         let study = f.store.create_study(contract).unwrap();
         for expr in ["open / close", "high / close"] {
-            f.store
-                .create_factor_in_study(
-                    study.id,
-                    CreateFactorInput {
-                        name: None,
-                        description: None,
-                        expr_toml: &format!("[steps]\noutput = '{expr}'"),
+            let checked = qsuite_factor::compile_expr(
+                qsuite_core::MarketDomain::CnA,
+                &format!("[steps]\noutput = '{expr}'"),
+            )
+            .unwrap();
+            let outcome = f
+                .store
+                .create_factor(CreateFactorCmd {
+                    market: qsuite_core::MarketDomain::CnA,
+                    name: None,
+                    description: None,
+                    definition: FactorDefinition::Expr {
+                        checked: &checked,
                         parents: &[],
-                        source: FactorSource::Manual,
-                        source_model: None,
-                        is_composite: false,
                     },
-                )
+                    origin: FactorCreateOrigin::Manual { watermark: None },
+                    on_duplicate: DuplicatePolicy::ReuseOriented,
+                })
+                .unwrap();
+            let id = match outcome {
+                CreateFactorOutcome::Created { factor }
+                | CreateFactorOutcome::ReusedExisting { factor, .. } => factor.id,
+            };
+            f.store
+                .attach_factor_to_study(study.id, id, StudyFactorOrigin::Manual)
                 .unwrap();
         }
         Connection::open(f.store.path())

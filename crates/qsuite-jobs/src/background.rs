@@ -1,5 +1,5 @@
 use crate::{JobsError, Result};
-use qsuite_factor_store::CurationRunMode;
+use qsuite_factor_service::CurationRunMode;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{collections::BTreeMap, fmt, str::FromStr};
@@ -72,6 +72,7 @@ pub struct CurationTask {
     pub task_id: i64,
     /// Most recently started wave, absent until this task starts a run.
     pub curation_run_id: Option<i64>,
+    pub market: String,
     pub mode: CurationRunMode,
     pub status: BackgroundTaskStatus,
     pub scanned_count: usize,
@@ -79,8 +80,7 @@ pub struct CurationTask {
     pub dup_count: usize,
     pub low_quality_count: usize,
     pub detail: BTreeMap<String, usize>,
-    pub stock_anchor_range: Option<String>,
-    pub etf_anchor_range: Option<String>,
+    pub anchor_config: qsuite_factor_types::CurationRunAnchorConfig,
     pub elapsed_ms: u64,
     pub error_message: Option<String>,
     pub started_at: Option<String>,
@@ -94,6 +94,7 @@ impl CurationTask {
         Ok(Self {
             task_id: task.id,
             curation_run_id,
+            market: params.market.as_str().to_owned(),
             mode: params.mode,
             status: task.status,
             scanned_count: task.progress_done,
@@ -101,8 +102,7 @@ impl CurationTask {
             dup_count: summary.dup_count,
             low_quality_count: summary.low_quality_count,
             detail: summary.detail,
-            stock_anchor_range: summary.stock_anchor_range,
-            etf_anchor_range: summary.etf_anchor_range,
+            anchor_config: summary.anchor_config,
             elapsed_ms: task.active_ms,
             error_message: task.error_message,
             started_at: task.started_at,
@@ -125,10 +125,21 @@ pub struct SubmitBackgroundTaskInput {
     pub params: Value,
 }
 
+fn default_cn_a_market() -> qsuite_core::MarketDomain {
+    qsuite_core::MarketDomain::CnA
+}
+
 #[derive(Serialize, Deserialize)]
 pub(crate) struct CurationParams {
+    #[serde(
+        default = "default_cn_a_market",
+        with = "qsuite_factor_types::display_serde"
+    )]
+    pub market: qsuite_core::MarketDomain,
     #[serde(default = "incremental")]
     pub mode: CurationRunMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anchor_config: Option<qsuite_factor_types::CurationAnchorConfig>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub batch_size: Option<usize>,
 }
@@ -153,20 +164,43 @@ impl CurationParams {
         if params.batch_size == Some(0) {
             return Err(JobsError::Invalid("batch_size must be positive".into()));
         }
+        if let Some(cfg) = params.anchor_config {
+            cfg.validate().map_err(JobsError::Invalid)?;
+        }
         Ok(params)
     }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub(crate) struct CurationSummary {
+    #[serde(default = "default_cn_a_market_str")]
+    pub market: String,
     #[serde(default = "incremental")]
     pub mode: CurationRunMode,
     pub kept_count: usize,
     pub dup_count: usize,
     pub low_quality_count: usize,
     pub detail: BTreeMap<String, usize>,
-    pub stock_anchor_range: Option<String>,
-    pub etf_anchor_range: Option<String>,
+    pub anchor_config: qsuite_factor_types::CurationRunAnchorConfig,
+}
+
+impl Default for CurationSummary {
+    fn default() -> Self {
+        Self {
+            market: default_cn_a_market_str(),
+            mode: incremental(),
+            kept_count: 0,
+            dup_count: 0,
+            low_quality_count: 0,
+            detail: BTreeMap::new(),
+            anchor_config: qsuite_factor_types::CurationRunAnchorConfig::default(),
+        }
+    }
+}
+
+fn default_cn_a_market_str() -> String {
+    "cn_a".to_owned()
 }
 
 #[derive(Serialize, Deserialize)]

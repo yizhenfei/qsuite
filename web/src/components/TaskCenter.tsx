@@ -47,10 +47,10 @@ function stats(t: TaskViewDto) {
   };
 }
 function scopeLink(t: TaskViewDto): { label: string; href: string } | null {
-  if (t.scope_kind === 'mining_range' && t.scope_id != null) {
+  if (t.scope_kind === 'mining_arena' && t.scope_id != null) {
     return {
       label: t.scope_name ?? `靶场 #${t.scope_id}`,
-      href: `/factor-library/ranges/${t.scope_id}/overview`,
+      href: `/factor-library/arenas/${t.scope_id}/overview`,
     };
   }
   if (t.scope_kind === 'study' && t.scope_id != null) {
@@ -190,7 +190,7 @@ function useFilters(initial: Record<string, string>) {
 export function TaskCenter({ id, open, onOpenRoute }: { id?: number; open: Open; onOpenRoute?: OpenRoute }) {
   const command = useCommand();
   const [showShortEvals, setShowShortEvals] = useState(false);
-  const f = useFilters({ status: '', kind: '', study_id: '', mining_range_id: '', priority: '', q: '' });
+  const f = useFilters({ status: '', kind: '', study_id: '', mining_arena_id: '', priority: '', q: '' });
   const global = useQuery(
     useCallback((signal: AbortSignal) => api.tasks({ limit: 1 }, signal), []),
     { refresh: command.revision, interval: 10000 },
@@ -200,21 +200,21 @@ export function TaskCenter({ id, open, onOpenRoute }: { id?: number; open: Open;
     useCallback((signal: AbortSignal) => api.alerts({ status: 'active', limit: 1 }, signal), []),
     { interval: 10000 },
   );
-  const { status, kind, study_id, mining_range_id, priority, q: search } = f.filters;
+  const { status, kind, study_id, mining_arena_id, priority, q: search } = f.filters;
   const q = useQuery(
     useCallback(
       (signal: AbortSignal) => api.tasks({
         status: status || undefined,
         kind: kind || undefined,
         study_id: study_id || undefined,
-        mining_range_id: mining_range_id || undefined,
+        mining_arena_id: mining_arena_id || undefined,
         priority: priority || undefined,
         q: search || undefined,
         offset: f.page * size,
         limit: size,
         include_short_factor_evals: showShortEvals ? 'true' : undefined,
       }, signal),
-      [status, kind, study_id, mining_range_id, priority, search, f.page, showShortEvals],
+      [status, kind, study_id, mining_arena_id, priority, search, f.page, showShortEvals],
     ),
     { refresh: command.revision, interval: 5000 },
   );
@@ -243,7 +243,7 @@ export function TaskCenter({ id, open, onOpenRoute }: { id?: number; open: Open;
         {f.input('q', '任务名称或编号')}
         <Filter name="类型" options={taskKinds} {...f.bind('kind')} />
         <Filter name="状态" options={statuses} {...f.bind('status')} />
-        {f.input('mining_range_id', '靶场编号', true)}
+        {f.input('mining_arena_id', '靶场编号', true)}
         {f.input('study_id', '课题编号', true)}
         <Filter name="优先级" options={priorities} {...f.bind('priority')} />
         <label className="muted" style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>

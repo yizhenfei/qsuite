@@ -30,7 +30,7 @@ pub struct RunConversationRecord {
     pub model: Option<String>,
     pub status: Option<String>,
     pub started_at: Option<String>,
-    pub messages: Vec<qsuite_factor_store::MiningMessageRecord>,
+    pub messages: Vec<qsuite_factor_service::MiningMessageRecord>,
 }
 
 const NAMESPACE: &str = "jobs";
@@ -185,10 +185,17 @@ UPDATE llm_providers SET max_concurrent_requests=1 WHERE protocol='codex_cli';"}
         name: "global_mining_range_jobs",
         sql: include_str!("global_mining_range_jobs.sql"),
     },
+    Migration {
+        disable_foreign_keys: true,
+        namespace: NAMESPACE,
+        version: 20,
+        name: "rename_mining_range_to_arena",
+        sql: "",
+    },
 ];
 
 const JOB_SELECT: &str = "SELECT
-    j.task_id, j.kind, j.mining_range_id, j.model_id, j.pricing_model, j.reasoning_effort,
+    j.task_id, j.kind, j.mining_arena_id, j.model_id, j.pricing_model, j.reasoning_effort,
     j.currency, j.max_cost_per_factor, j.window_secs, j.max_total_cost,
     j.max_total_output_tokens, j.config_toml, j.total_cost, j.total_rounds,
     j.total_generated, j.total_accepted, j.total_fitness, j.total_output_tokens,
@@ -264,7 +271,7 @@ pub struct CostPolicy {
 
 #[derive(Deserialize)]
 pub struct SubmitMiningJobRequest {
-    pub mining_range_id: i64,
+    pub mining_arena_id: i64,
     pub model_id: i64,
     pub title: Option<String>,
     pub config_toml: Option<String>,
@@ -275,9 +282,205 @@ pub struct SubmitMiningJobRequest {
     pub cost_policy: CostPolicy,
 }
 
+impl Store {
+    #[expect(
+        clippy::float_arithmetic,
+        reason = "aggregating non-monetary display metrics (fitness, pass_rate, core_hours); monetary costs use Decimal"
+    )]
+    pub fn list_mining_arena_model_stats(
+        &self,
+        arena_id: i64,
+    ) -> Result<Vec<MiningArenaModelStatsItem>> {
+        let tx = self.pool.read();
+        let has_table = |name: &str| -> Result<bool> {
+            Ok(tx
+                .prepare_cached("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?1")?
+                .exists([name])?)
+        };
+        struct Acc {
+            model_id: Option<i64>,
+            pricing_model: String,
+            display_name: Option<String>,
+            provider_name: Option<String>,
+            currency: String,
+            job_count: usize,
+            total_rounds: u64,
+            total_generated: u64,
+            total_accepted: u64,
+            total_cost: Decimal,
+            total_fitness: f64,
+            has_all_fitness: bool,
+        }
+        let mut groups = std::collections::BTreeMap::<(Option<i64>, String, String), Acc>::new();
+        if has_table("jobs")? {
+            let has_models = has_table("llm_models")? && has_table("llm_providers")?;
+            let sql = if has_models {
+                "SELECT j.model_id, j.pricing_model, m.display_name, p.name, j.currency,
+                        j.total_rounds, j.total_generated, j.total_accepted, j.total_cost, j.total_fitness
+                 FROM jobs j
+                 LEFT JOIN llm_models m ON m.id = j.model_id
+                 LEFT JOIN llm_providers p ON p.id = m.provider_id
+                 WHERE j.mining_arena_id = ?1
+                 ORDER BY j.task_id ASC"
+            } else {
+                "SELECT j.model_id, j.pricing_model, NULL, NULL, j.currency,
+                        j.total_rounds, j.total_generated, j.total_accepted, j.total_cost, j.total_fitness
+                 FROM jobs j
+                 WHERE j.mining_arena_id = ?1
+                 ORDER BY j.task_id ASC"
+            };
+            let mut stmt = tx.prepare(sql)?;
+            let mut rows = stmt.query([arena_id])?;
+            while let Some(r) = rows.next()? {
+                let model_id: Option<i64> = r.get(0)?;
+                let pricing_model: String = r.get(1)?;
+                let display_name: Option<String> = r.get(2)?;
+                let provider_name: Option<String> = r.get(3)?;
+                let currency: String = r.get(4)?;
+                let rounds: u64 = r.get::<_, i64>(5)?.max(0) as u64;
+                let generated: u64 = r.get::<_, i64>(6)?.max(0) as u64;
+                let accepted: u64 = r.get::<_, i64>(7)?.max(0) as u64;
+                let cost_raw: String = r.get(8)?;
+                let cost = Decimal::from_str_exact(cost_raw.trim()).unwrap_or(Decimal::ZERO);
+                let fitness: Option<f64> = r.get(9)?;
+                let entry = groups
+                    .entry((model_id, pricing_model.clone(), currency.clone()))
+                    .or_insert_with(|| Acc {
+                        model_id,
+                        pricing_model,
+                        display_name,
+                        provider_name,
+                        currency,
+                        job_count: 0,
+                        total_rounds: 0,
+                        total_generated: 0,
+                        total_accepted: 0,
+                        total_cost: Decimal::ZERO,
+                        total_fitness: 0.0,
+                        has_all_fitness: true,
+                    });
+                entry.job_count += 1;
+                entry.total_rounds += rounds;
+                entry.total_generated += generated;
+                entry.total_accepted += accepted;
+                entry.total_cost += cost;
+                match fitness {
+                    Some(v) if v.is_finite() => entry.total_fitness += v,
+                    _ if accepted > 0 => entry.has_all_fitness = false,
+                    _ => {}
+                }
+            }
+        }
+        let mut out: Vec<MiningArenaModelStatsItem> = groups
+            .into_values()
+            .map(|a| {
+                let pass_rate = (a.total_generated > 0)
+                    .then(|| a.total_accepted as f64 / a.total_generated as f64);
+                let cost_per_factor = (a.total_accepted > 0).then(|| {
+                    (a.total_cost / Decimal::from(a.total_accepted))
+                        .round_dp(6)
+                        .to_string()
+                });
+                let total_fitness =
+                    (a.has_all_fitness && a.total_accepted > 0).then_some(a.total_fitness);
+                let fitness_cost = total_fitness
+                    .filter(|&f| f > 0.0)
+                    .and_then(|f| Decimal::try_from(f).ok())
+                    .filter(|d| !d.is_zero())
+                    .map(|d| (a.total_cost / d).round_dp(6).to_string());
+                MiningArenaModelStatsItem {
+                    model_id: a.model_id,
+                    pricing_model: a.pricing_model,
+                    model_display_name: a.display_name,
+                    provider_name: a.provider_name,
+                    currency: a.currency,
+                    job_count: a.job_count,
+                    total_rounds: a.total_rounds,
+                    total_generated: a.total_generated,
+                    total_accepted: a.total_accepted,
+                    pass_rate,
+                    total_cost: a.total_cost.round_dp(6).to_string(),
+                    cost_per_factor,
+                    total_fitness,
+                    fitness_cost,
+                }
+            })
+            .collect();
+        out.sort_by(|a, b| {
+            b.total_accepted
+                .cmp(&a.total_accepted)
+                .then_with(|| a.pricing_model.cmp(&b.pricing_model))
+        });
+        if has_table("gp_mining_runs")? {
+            let (gp_runs, gp_evaluated, gp_accepted): (usize, i64, i64) = tx.query_row(
+                "SELECT COUNT(*), COALESCE(SUM(total_evaluated), 0), COALESCE(SUM(total_accepted), 0)
+                 FROM gp_mining_runs WHERE mining_arena_id = ?1",
+                [arena_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )?;
+            if gp_runs > 0 {
+                let core_secs: f64 = if has_table("task_stats")? {
+                    tx.query_row(
+                        "SELECT COALESCE(SUM(ts.total_core_secs), 0.0)
+                         FROM gp_mining_runs r
+                         LEFT JOIN task_stats ts ON ts.task_id = r.task_id
+                         WHERE r.mining_arena_id = ?1",
+                        [arena_id],
+                        |r| r.get(0),
+                    )?
+                } else {
+                    0.0
+                };
+                let core_hours = core_secs / 3600.0;
+                let total_generated = gp_evaluated.max(0) as u64;
+                let total_accepted = gp_accepted.max(0) as u64;
+                let pass_rate =
+                    (total_generated > 0).then(|| total_accepted as f64 / total_generated as f64);
+                let cost_per_factor = (total_accepted > 0)
+                    .then(|| format!("{:.4}", core_hours / total_accepted as f64));
+                out.push(MiningArenaModelStatsItem {
+                    model_id: None,
+                    pricing_model: "gp".into(),
+                    model_display_name: Some("STGP 遗传编程 (CPU)".into()),
+                    provider_name: Some("gp".into()),
+                    currency: "CORE_H".into(),
+                    job_count: gp_runs,
+                    total_rounds: 0,
+                    total_generated,
+                    total_accepted,
+                    pass_rate,
+                    total_cost: format!("{core_hours:.4}"),
+                    cost_per_factor,
+                    total_fitness: None,
+                    fitness_cost: None,
+                });
+            }
+        }
+        Ok(out)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MiningArenaModelStatsItem {
+    pub model_id: Option<i64>,
+    pub pricing_model: String,
+    pub model_display_name: Option<String>,
+    pub provider_name: Option<String>,
+    pub currency: String,
+    pub job_count: usize,
+    pub total_rounds: u64,
+    pub total_generated: u64,
+    pub total_accepted: u64,
+    pub pass_rate: Option<f64>,
+    pub total_cost: String,
+    pub cost_per_factor: Option<String>,
+    pub total_fitness: Option<f64>,
+    pub fitness_cost: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct Job {
-    pub mining_range_id: i64,
+    pub mining_arena_id: i64,
     pub model_id: i64,
     pub pricing_model: String,
     pub reasoning_effort: Option<String>,
@@ -540,7 +743,7 @@ fn job_row(row: &Row<'_>) -> rusqlite::Result<Job> {
         .filter(|sum| *sum > Decimal::ZERO)
         .and_then(|sum| total_cost.checked_div(sum));
     Ok(Job {
-        mining_range_id: row.get("mining_range_id")?,
+        mining_arena_id: row.get("mining_arena_id")?,
         id: row.get("task_id")?,
         kind: row.get("kind")?,
         status,
@@ -919,32 +1122,86 @@ pub fn initialize_shared_database_with_options(
     initialize_with_options(db, opts)
 }
 
+fn create_accepted_attempt_fitness_view_in(
+    tx: &Transaction<'_>,
+    uses_arenas: bool,
+) -> std::result::Result<(), rusqlite::Error> {
+    if uses_arenas {
+        tx.execute_batch(
+            "DROP VIEW IF EXISTS accepted_attempt_fitness;
+             CREATE VIEW accepted_attempt_fitness AS
+             SELECT a.run_id, a.round_no, r.mining_arena_id, e.fitness
+             FROM mining_attempts a
+             JOIN mining_runs r ON r.id = a.run_id
+             JOIN mining_arena_factors af ON af.arena_id = r.mining_arena_id AND af.factor_id = a.factor_id
+             JOIN factor_evals e ON e.id = af.eval_id
+             WHERE a.outcome = 'accepted';",
+        )
+    } else {
+        tx.execute_batch(
+            "DROP VIEW IF EXISTS accepted_attempt_fitness;
+             CREATE VIEW accepted_attempt_fitness AS
+             SELECT a.run_id, a.round_no, r.mining_range_id, e.fitness
+             FROM mining_attempts a
+             JOIN mining_runs r ON r.id = a.run_id
+             JOIN mining_range_factors rf ON rf.range_id = r.mining_range_id AND rf.factor_id = a.factor_id
+             JOIN factor_evals e ON e.id = rf.eval_id
+             WHERE a.outcome = 'accepted';",
+        )
+    }
+}
+
 pub fn apply_jobs_v19(tx: &Transaction<'_>) -> std::result::Result<(), rusqlite::Error> {
-    if tx
+    let uses_arenas = tx
+        .prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='mining_arenas'")?
+        .exists([])?;
+    let has_arena_col = tx
+        .prepare("SELECT 1 FROM pragma_table_info('jobs') WHERE name='mining_arena_id'")?
+        .exists([])?;
+    let has_range_col = tx
         .prepare("SELECT 1 FROM pragma_table_info('jobs') WHERE name='mining_range_id'")?
-        .exists([])?
-    {
+        .exists([])?;
+    if has_arena_col || has_range_col {
+        create_accepted_attempt_fitness_view_in(tx, uses_arenas)?;
         return Ok(());
     }
     let has_jobs_rows: bool =
         tx.query_row("SELECT EXISTS(SELECT 1 FROM jobs)", [], |r| r.get(0))?;
-    let has_any_range: bool =
-        tx.query_row("SELECT EXISTS(SELECT 1 FROM mining_ranges)", [], |r| {
-            r.get(0)
-        })?;
-    if has_jobs_rows && !has_any_range {
+    let (target_table, target_col, target_index, gru_col) = if uses_arenas {
+        (
+            "mining_arenas",
+            "mining_arena_id",
+            "jobs_arena",
+            "mining_arena_id",
+        )
+    } else {
+        (
+            "mining_ranges",
+            "mining_range_id",
+            "jobs_range",
+            "mining_range_id",
+        )
+    };
+    let has_any_target: bool = tx.query_row(
+        &format!("SELECT EXISTS(SELECT 1 FROM {target_table})"),
+        [],
+        |r| r.get(0),
+    )?;
+    if has_jobs_rows && !has_any_target {
         let stamp = now();
         tx.execute(
-            "INSERT INTO mining_ranges(
-                id, market, bar_interval, fee_bps, name, description,
-                universe, benchmark, min_list_days, neutralize, exec_price,
-                start_date, end_date, status, created_at, updated_at
-            ) VALUES(
-                1, 'cn_a', '1d', 0.0, 'legacy_baseline_range',
-                '系统升级自动派生的存量挖掘基线靶场',
-                'all-stock', '000300.SH', 60, 'sector', 'open',
-                '1990-01-01', '1990-01-01', 'archived', ?1, ?1
-            )",
+            &format!(
+                "INSERT INTO {target_table}(
+                    id, market, bar_interval, fee_bps, name, description,
+                    universe, benchmark, min_list_days, neutralize, exec_price,
+                    start_date, end_date, status, created_at, updated_at
+                ) VALUES(
+                    1, 'cn_a', '1d', 0.0, 'legacy_baseline_range',
+                    '系统升级自动派生的存量挖掘基线靶场',
+                    'all-stock', '000300.SH', 60, 'sector', 'open',
+                    '1990-01-01', '1990-01-01', 'archived', ?1, ?1
+                )"
+            ),
             params![stamp],
         )?;
         if tx
@@ -952,22 +1209,22 @@ pub fn apply_jobs_v19(tx: &Transaction<'_>) -> std::result::Result<(), rusqlite:
             .exists([])?
         {
             let updated = tx.execute(
-                "UPDATE sqlite_sequence SET seq = MAX(seq, 1) WHERE name = 'mining_ranges'",
-                [],
+                "UPDATE sqlite_sequence SET seq = MAX(seq, 1) WHERE name = ?1",
+                [target_table],
             )?;
             if updated == 0 {
                 tx.execute(
-                    "INSERT INTO sqlite_sequence(name, seq) VALUES('mining_ranges', 1)",
-                    [],
+                    "INSERT INTO sqlite_sequence(name, seq) VALUES(?1, 1)",
+                    [target_table],
                 )?;
             }
         }
     }
-    tx.execute_batch(
+    tx.execute_batch(&format!(
         "CREATE TABLE jobs_new (
             task_id                 INTEGER PRIMARY KEY REFERENCES tasks(task_id),
             kind                    TEXT NOT NULL DEFAULT 'factor_mine',
-            mining_range_id         INTEGER NOT NULL REFERENCES mining_ranges(id),
+            {target_col}            INTEGER NOT NULL REFERENCES {target_table}(id),
             model_id                INTEGER REFERENCES llm_models(id),
             pricing_model           TEXT NOT NULL,
             reasoning_effort        TEXT,
@@ -990,15 +1247,15 @@ pub fn apply_jobs_v19(tx: &Transaction<'_>) -> std::result::Result<(), rusqlite:
             current_run_id          INTEGER
         );
         INSERT INTO jobs_new(
-            task_id, kind, mining_range_id, model_id, pricing_model, reasoning_effort,
+            task_id, kind, {target_col}, model_id, pricing_model, reasoning_effort,
             currency, max_cost_per_factor, window_secs, max_total_cost,
             max_total_output_tokens, config_toml, total_cost, total_rounds,
             total_generated, total_accepted, total_fitness, total_output_tokens,
             active_ms, waves_completed, consecutive_failures, current_run_id
         )
         SELECT task_id, kind,
-               COALESCE((SELECT mr.id FROM mining_ranges mr WHERE mr.id = study_id),
-                        (SELECT MIN(id) FROM mining_ranges)),
+               COALESCE((SELECT t.id FROM {target_table} t WHERE t.id = study_id),
+                        (SELECT MIN(id) FROM {target_table})),
                model_id, pricing_model, reasoning_effort,
                currency, max_cost_per_factor, window_secs, max_total_cost,
                max_total_output_tokens, config_toml, total_cost, total_rounds,
@@ -1008,15 +1265,35 @@ pub fn apply_jobs_v19(tx: &Transaction<'_>) -> std::result::Result<(), rusqlite:
         DROP INDEX IF EXISTS jobs_study;
         DROP INDEX IF EXISTS jobs_model;
         DROP INDEX IF EXISTS jobs_range;
+        DROP INDEX IF EXISTS jobs_arena;
         DROP TABLE jobs;
         ALTER TABLE jobs_new RENAME TO jobs;
         CREATE INDEX jobs_model ON jobs(model_id);
-        CREATE INDEX jobs_range ON jobs(mining_range_id, task_id);
+        CREATE INDEX {target_index} ON jobs({target_col}, task_id);
         UPDATE tasks SET study_id = NULL WHERE kind = 'mining';
         UPDATE tasks SET study_id = NULL
          WHERE kind = 'gru'
-           AND task_id IN (SELECT task_id FROM gru_mining_runs WHERE mining_range_id IS NOT NULL);",
-    )?;
+           AND task_id IN (SELECT task_id FROM gru_mining_runs WHERE {gru_col} IS NOT NULL);"
+    ))?;
+    create_accepted_attempt_fitness_view_in(tx, uses_arenas)?;
+    Ok(())
+}
+
+pub fn apply_jobs_v20(tx: &Transaction<'_>) -> Result<()> {
+    let has_range_col = tx
+        .prepare("SELECT 1 FROM pragma_table_info('jobs') WHERE name='mining_range_id'")?
+        .exists([])?;
+    if has_range_col {
+        tx.execute_batch(
+            "DROP VIEW IF EXISTS accepted_attempt_fitness;
+             DROP INDEX IF EXISTS jobs_range;
+             ALTER TABLE jobs RENAME COLUMN mining_range_id TO mining_arena_id;
+             CREATE INDEX IF NOT EXISTS jobs_arena ON jobs(mining_arena_id, task_id);",
+        )?;
+    }
+    create_accepted_attempt_fitness_view_in(tx, true)?;
+    qsuite_storage::tasks::verify_foreign_keys_in(tx)
+        .map_err(|e| JobsError::Invalid(e.to_string()))?;
     Ok(())
 }
 
@@ -1245,7 +1522,7 @@ fn converge_shared_db_in(tx: &Transaction<'_>) -> Result<()> {
     }
 
     // 2. Converge factor & backtest domains inside the SAME IMMEDIATE transaction.
-    qsuite_factor_store::converge_factor_tasks_in(tx, true)
+    qsuite_factor_service::converge_factor_tasks_in(tx, true)
         .map_err(|e| JobsError::Invalid(e.to_string()))?;
     qsuite_backtest_store::converge_backtest_tasks_in(tx)?;
 
@@ -1302,7 +1579,7 @@ fn converge_shared_db_in(tx: &Transaction<'_>) -> Result<()> {
     )?;
 
     // 4. Record converged domain migration versions atomically (if not already recorded).
-    let factor_v18 = &qsuite_factor_store::FACTOR_MIGRATIONS[17];
+    let factor_v18 = &qsuite_factor_service::FACTOR_MIGRATIONS[17];
     if !tx
         .prepare("SELECT 1 FROM schema_migrations WHERE namespace=?1 AND version=?2")?
         .exists(params![factor_v18.namespace, factor_v18.version])?
@@ -1344,11 +1621,11 @@ fn initialize_with_options(db: &mut Connection, opts: SharedInitOptions<'_>) -> 
     let default_blobs_dir = opts.layout.map(StorageLayout::blobs_dir);
     let legacy_models = opts.legacy_models_dir.or(default_models_dir.as_deref());
     let blobs = opts.blobs_dir.or(default_blobs_dir.as_deref());
-    qsuite_factor_store::migrate_factor_pre_convergence_with_paths(db, legacy_models, blobs)
+    qsuite_factor_service::migrate_factor_pre_convergence_with_paths(db, legacy_models, blobs)
         .map_err(|error| JobsError::Invalid(error.to_string()))?;
     qsuite_backtest_store::migrate_backtest_pre_convergence(db)?;
     let factor_ver =
-        sqlite::validate_migrations(db, "factor", qsuite_factor_store::FACTOR_MIGRATIONS)
+        sqlite::validate_migrations(db, "factor", qsuite_factor_service::FACTOR_MIGRATIONS)
             .map_err(|error| JobsError::Invalid(error.to_string()))?;
     let jobs_ver = sqlite::validate_migrations(db, NAMESPACE, JOBS_MIGRATIONS)?;
     if jobs_ver < 13 && factor_ver >= 23 {
@@ -1420,11 +1697,14 @@ fn initialize_with_options(db: &mut Connection, opts: SharedInitOptions<'_>) -> 
         })?;
     }
     // Apply any post-convergence domain migrations (factor v19..v23) before jobs v19.
-    qsuite_factor_store::migrate_factor_namespace_with_paths(db, legacy_models, blobs)
+    qsuite_factor_service::migrate_factor_namespace_with_paths(db, legacy_models, blobs)
         .map_err(|error| JobsError::Invalid(error.to_string()))?;
     sqlite::migrate_with(db, NAMESPACE, JOBS_MIGRATIONS, |tx, migration| {
         if migration.version == 19 {
             apply_jobs_v19(tx)?;
+        }
+        if migration.version == 20 {
+            apply_jobs_v20(tx)?;
         }
         Ok::<_, JobsError>(())
     })?;
@@ -1649,6 +1929,8 @@ pub struct SiteSettingsOverride {
         with = "rust_decimal::serde::str_option"
     )]
     pub usd_to_cny: Option<Decimal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub curation_anchors: Option<qsuite_factor_types::CurationAnchorConfig>,
 }
 
 pub(crate) fn cost_to_usd(amount: Decimal, currency: &str, usd_to_cny: Decimal) -> Decimal {
@@ -1793,7 +2075,7 @@ impl Store {
     ) -> Result<Job> {
         let title = req.title.clone();
         let policy = req.cost_policy.clone();
-        let mining_range_id = req.mining_range_id;
+        let mining_arena_id = req.mining_arena_id;
         let model_id = req.model_id;
         let snapshot = snapshot.to_owned();
         let reasoning_effort = reasoning_effort
@@ -1820,7 +2102,7 @@ impl Store {
             )?;
             tx.execute(
                 "INSERT INTO jobs(task_id, pricing_model, currency, max_cost_per_factor, window_secs,
-                                  max_total_cost, max_total_output_tokens, model_id, reasoning_effort, mining_range_id, config_toml)
+                                  max_total_cost, max_total_output_tokens, model_id, reasoning_effort, mining_arena_id, config_toml)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
                 params![
                     task_id,
@@ -1832,7 +2114,7 @@ impl Store {
                     policy.max_total_output_tokens,
                     model_id,
                     reasoning_effort,
-                    mining_range_id,
+                    mining_arena_id,
                     snapshot,
                 ],
             )?;
@@ -1874,13 +2156,13 @@ impl Store {
         limit: u32,
         offset: u64,
     ) -> Result<Vec<Job>> {
-        self.list_jobs_in_range(None, None, status, sort, order, usd_to_cny, (limit, offset))
+        self.list_jobs_in_arena(None, None, status, sort, order, usd_to_cny, (limit, offset))
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn list_jobs_in_range(
+    pub fn list_jobs_in_arena(
         &self,
-        mining_range_id: Option<i64>,
+        mining_arena_id: Option<i64>,
         market: Option<&str>,
         status: Option<JobStatusFilter>,
         sort: JobSortField,
@@ -1915,9 +2197,9 @@ impl Store {
                 many(
                     &db,
                     &format!(
-                        "{JOB_SELECT} JOIN mining_ranges mr ON mr.id = j.mining_range_id WHERE {where_clause} AND (?2 IS NULL OR j.mining_range_id=?2) AND (?3 IS NULL OR mr.market=?3) ORDER BY j.task_id {dir} LIMIT ?4 OFFSET ?5"
+                        "{JOB_SELECT} JOIN mining_arenas mr ON mr.id = j.mining_arena_id WHERE {where_clause} AND (?2 IS NULL OR j.mining_arena_id=?2) AND (?3 IS NULL OR mr.market=?3) ORDER BY j.task_id {dir} LIMIT ?4 OFFSET ?5"
                     ),
-                    params![single_status, mining_range_id, market, limit, offset],
+                    params![single_status, mining_arena_id, market, limit, offset],
                     job_row,
                 )?
             }
@@ -1925,9 +2207,9 @@ impl Store {
                 let mut all = many(
                     &db,
                     &format!(
-                        "{JOB_SELECT} JOIN mining_ranges mr ON mr.id = j.mining_range_id WHERE {where_clause} AND (?2 IS NULL OR j.mining_range_id=?2) AND (?3 IS NULL OR mr.market=?3) ORDER BY j.task_id DESC"
+                        "{JOB_SELECT} JOIN mining_arenas mr ON mr.id = j.mining_arena_id WHERE {where_clause} AND (?2 IS NULL OR j.mining_arena_id=?2) AND (?3 IS NULL OR mr.market=?3) ORDER BY j.task_id DESC"
                     ),
-                    params![single_status, mining_range_id, market],
+                    params![single_status, mining_arena_id, market],
                     job_row,
                 )?;
                 let dir = order.unwrap_or(JobSortOrder::Asc);
@@ -1967,21 +2249,21 @@ impl Store {
     }
 
     pub fn job_counts(&self) -> Result<std::collections::BTreeMap<JobStatus, u64>> {
-        self.job_counts_in_range(None)
+        self.job_counts_in_arena(None)
     }
 
-    pub fn job_counts_in_range(
+    pub fn job_counts_in_arena(
         &self,
-        mining_range_id: Option<i64>,
+        mining_arena_id: Option<i64>,
     ) -> Result<std::collections::BTreeMap<JobStatus, u64>> {
         let reader = self.pool.read();
         let db = reader.unchecked_transaction()?;
-        Self::job_counts_in_range_in(&db, mining_range_id)
+        Self::job_counts_in_arena_in(&db, mining_arena_id)
     }
 
-    pub fn job_counts_in_range_in(
+    pub fn job_counts_in_arena_in(
         db: &Connection,
-        mining_range_id: Option<i64>,
+        mining_arena_id: Option<i64>,
     ) -> Result<std::collections::BTreeMap<JobStatus, u64>> {
         JobStatus::ALL
             .into_iter()
@@ -1989,8 +2271,8 @@ impl Store {
                 let count = db.query_row(
                     "SELECT count(*) FROM jobs j INNER JOIN tasks t ON t.task_id = j.task_id
                      WHERE CASE t.status WHEN 'pausing' THEN 'running' WHEN 'paused' THEN 'running' WHEN 'cancelling' THEN 'running' ELSE t.status END = ?1
-                       AND (?2 IS NULL OR j.mining_range_id=?2)",
-                    params![status.as_str(), mining_range_id],
+                       AND (?2 IS NULL OR j.mining_arena_id=?2)",
+                    params![status.as_str(), mining_arena_id],
                     |row| row.get(0),
                 )?;
                 Ok((status, count))
@@ -1998,28 +2280,28 @@ impl Store {
             .collect()
     }
 
-    pub(crate) fn cancel_range_jobs(&self, mining_range_id: i64) -> Result<Vec<Job>> {
+    pub(crate) fn cancel_arena_jobs(&self, mining_arena_id: i64) -> Result<Vec<Job>> {
         self.pool
-            .write_tx(|tx| Self::cancel_range_jobs_in(tx, mining_range_id))
+            .write_tx(|tx| Self::cancel_arena_jobs_in(tx, mining_arena_id))
     }
 
-    pub(crate) fn cancel_range_jobs_in(
+    pub(crate) fn cancel_arena_jobs_in(
         tx: &Transaction<'_>,
-        mining_range_id: i64,
+        mining_arena_id: i64,
     ) -> Result<Vec<Job>> {
         use qsuite_storage::tasks::TaskStore;
         let ids: Vec<i64> = tx
             .prepare(
                 "SELECT j.task_id FROM jobs j
                  INNER JOIN tasks t ON t.task_id = j.task_id
-                 WHERE j.mining_range_id=?1 AND t.status IN ('queued','running','pausing','paused')",
+                 WHERE j.mining_arena_id=?1 AND t.status IN ('queued','running','pausing','paused')",
             )?
-            .query_map([mining_range_id], |r| r.get(0))?
+            .query_map([mining_arena_id], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?;
         let stamp = now();
         let mut jobs = Vec::with_capacity(ids.len());
         for tid in ids {
-            TaskStore::cancel_task_in(tx, tid, None, None, Some("range_archived"), &stamp)?;
+            TaskStore::cancel_task_in(tx, tid, None, None, Some("arena_archived"), &stamp)?;
             jobs.push(find_job(tx, tid)?);
         }
         Ok(jobs)
@@ -2161,7 +2443,7 @@ impl Store {
                  total_fitness = total_fitness + CASE WHEN ?5 = 0 THEN 0 ELSE (
                      SELECT CASE WHEN COUNT(fitness) = ?5 THEN SUM(fitness) END
                      FROM accepted_attempt_fitness
-                     WHERE run_id = ?2 AND round_no = ?9 AND mining_range_id = jobs.mining_range_id
+                     WHERE run_id = ?2 AND round_no = ?9 AND mining_arena_id = jobs.mining_arena_id
                  ) END
                  WHERE task_id = ?1",
                 params![
@@ -2472,15 +2754,15 @@ impl Store {
             }
             if let Some(msg_id) = row.get::<_, Option<i64>>(6)? {
                 let role: String = row.get(10)?;
-                let role: qsuite_factor_store::MiningMessageRole =
+                let role: qsuite_factor_service::MiningMessageRole =
                     role.parse()
-                        .map_err(|e: qsuite_factor_store::FactorStoreError| {
+                        .map_err(|e: qsuite_factor_service::FactorServiceError| {
                             JobsError::External(e.to_string())
                         })?;
                 out.last_mut()
                     .unwrap()
                     .messages
-                    .push(qsuite_factor_store::MiningMessageRecord {
+                    .push(qsuite_factor_service::MiningMessageRecord {
                         id: msg_id,
                         run_id: row.get(7)?,
                         round_no: row.get(8)?,

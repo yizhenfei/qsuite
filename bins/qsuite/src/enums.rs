@@ -157,7 +157,7 @@ cli_enum!(HoldoutPolicyArg {
     RollingContinuation => "rolling_continuation",
 });
 
-cli_enum!(RangeStatusArg {
+cli_enum!(ArenaStatusArg {
     Active => "active",
     Archived => "archived",
 });
@@ -266,7 +266,7 @@ mod tests {
         assert_enum_all_matches_variants::<ReportFormatArg>(ReportFormatArg::ALL);
         assert_enum_all_matches_variants::<StudyStatusArg>(StudyStatusArg::ALL);
         assert_enum_all_matches_variants::<HoldoutPolicyArg>(HoldoutPolicyArg::ALL);
-        assert_enum_all_matches_variants::<RangeStatusArg>(RangeStatusArg::ALL);
+        assert_enum_all_matches_variants::<ArenaStatusArg>(ArenaStatusArg::ALL);
         assert_enum_all_matches_variants::<CombineStatusArg>(CombineStatusArg::ALL);
         assert_enum_all_matches_variants::<TaskKindArg>(TaskKindArg::ALL);
         assert_enum_all_matches_variants::<TaskStatusArg>(TaskStatusArg::ALL);

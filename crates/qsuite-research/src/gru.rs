@@ -66,7 +66,7 @@ pub struct GruProgressEvent {
 }
 
 pub fn execute(
-    store: &FactorStore,
+    store: &FactorService,
     run_id: i64,
     backend: &mut dyn KernelBackend,
     blobs_dir: &Path,
@@ -76,7 +76,7 @@ pub fn execute(
 }
 
 pub fn execute_with_shutdown(
-    store: &FactorStore,
+    store: &FactorService,
     run_id: i64,
     backend: &mut dyn KernelBackend,
     blobs_dir: &Path,
@@ -87,7 +87,7 @@ pub fn execute_with_shutdown(
 }
 
 pub fn execute_with_progress(
-    store: &FactorStore,
+    store: &FactorService,
     run_id: i64,
     backend: &mut dyn KernelBackend,
     blobs_dir: &Path,
@@ -133,7 +133,7 @@ pub fn execute_with_progress(
     if shutdown.is_some_and(|flag| flag.load(Ordering::Acquire)) {
         return Ok(current);
     }
-    if stop.load(Ordering::Acquire) || matches!(error, FactorStoreError::Interrupted(_)) {
+    if stop.load(Ordering::Acquire) || matches!(error, FactorServiceError::Interrupted(_)) {
         return update(Status::Cancelled, None);
     }
     update(Status::Failed, Some(error.to_string()))?;
@@ -142,12 +142,12 @@ pub fn execute_with_progress(
 
 #[derive(Clone, Copy)]
 enum GruScope {
-    Range(i64),
+    Arena(i64),
     Study { study_id: i64, segment_seq: i32 },
 }
 
 struct Run<'a> {
-    store: &'a FactorStore,
+    store: &'a FactorService,
     run_id: i64,
     scope: GruScope,
     blobs_dir: &'a Path,
@@ -297,7 +297,7 @@ impl OrderedRequestSource for GruTrialSource<'_> {
 }
 
 fn run_trials(
-    store: &FactorStore,
+    store: &FactorService,
     run: &GruMiningRunRecord,
     cfg: RunConfig,
     backend: &mut dyn KernelBackend,
@@ -305,11 +305,11 @@ fn run_trials(
     stop: &AtomicBool,
     on_progress: Option<&mut dyn FnMut(GruProgressEvent)>,
 ) -> Result<Status> {
-    let scope = match (run.mining_range_id, run.study_id) {
-        (Some(range_id), None) => {
-            let range = store.get_mining_range(&range_id.to_string())?.range;
-            if range.status != MiningRangeStatus::Active {
-                return Err(FactorStoreError::Conflict(format!(
+    let scope = match (run.mining_arena_id, run.study_id) {
+        (Some(arena_id), None) => {
+            let range = store.get_mining_arena(&arena_id.to_string())?.arena;
+            if range.status != MiningArenaStatus::Active {
+                return Err(FactorServiceError::Conflict(format!(
                     "mining range {:?} is archived and read-only",
                     range.name
                 )));
@@ -317,7 +317,7 @@ fn run_trials(
             if cfg.factor_set_id.is_some() {
                 return Err(invalid("global range GRU run cannot specify factor_set_id"));
             }
-            GruScope::Range(range.id)
+            GruScope::Arena(range.id)
         }
         (None, Some(study_id)) => {
             let study = store.resolve_study(Some(&study_id.to_string()))?;
@@ -326,7 +326,7 @@ fn run_trials(
                     .segment_seq
                     .is_some_and(|seq| seq != study.current_segment_seq)
             {
-                return Err(FactorStoreError::StudyBoundaryViolation(
+                return Err(FactorServiceError::StudyBoundaryViolation(
                     "inactive GRU combine segment".into(),
                 ));
             }
@@ -340,7 +340,7 @@ fn run_trials(
         }
         _ => {
             return Err(invalid(
-                "GRU run must bind exactly one mining_range_id or study_id",
+                "GRU run must bind exactly one mining_arena_id or study_id",
             ));
         }
     };
@@ -419,7 +419,7 @@ fn run_trials(
     }
     let hashes = trials.iter().map(|t| t.hash.as_str()).collect::<Vec<_>>();
     let existing = match scope {
-        GruScope::Range(range_id) => store.lookup_factor_hashes_in_range(range_id, &hashes)?,
+        GruScope::Arena(arena_id) => store.lookup_factor_hashes_in_arena(arena_id, &hashes)?,
         GruScope::Study { study_id, .. } => {
             store.lookup_factor_hashes_in_study(study_id, &hashes)?
         }
@@ -481,7 +481,7 @@ fn run_trials(
     backend.report_supply_spec("gru_train", gru_demand_spec.clone(), units, supply_par);
 
     let mut next_commit = 0usize;
-    let mut callback_err: Option<FactorStoreError> = None;
+    let mut callback_err: Option<FactorServiceError> = None;
     let mut stopped_early = false;
     let stream_started = Instant::now();
 
@@ -510,7 +510,7 @@ fn run_trials(
                 Ok(_) => {
                     return Err(proto_error(ProtoError::Invalid("expected GruPrepared")));
                 }
-                Err(error @ FactorStoreError::Interrupted(_)) => return Err(error),
+                Err(error @ FactorServiceError::Interrupted(_)) => return Err(error),
                 Err(error) => {
                     handled_sharded = true;
                     while next_commit < target_idx {
@@ -801,7 +801,7 @@ fn run_trials(
                         compute(backend, fin_req, Some(stop))
                     };
                     match fin_res {
-                        Err(error @ FactorStoreError::Interrupted(_)) => return Err(error),
+                        Err(error @ FactorServiceError::Interrupted(_)) => return Err(error),
                         Err(error) => {
                             if let Some(epoch) = run_epoch {
                                 let _ = store.save_shard_checkpoint(run.id, epoch, None);
@@ -912,7 +912,7 @@ fn run_trials(
                 match step {
                     Ok(decision) => Ok(decision),
                     Err(err) => {
-                        let cancelled = matches!(err, FactorStoreError::Interrupted(_));
+                        let cancelled = matches!(err, FactorServiceError::Interrupted(_));
                         callback_err = Some(err);
                         if cancelled {
                             Err(ProtoError::Cancelled)
@@ -969,7 +969,7 @@ impl Run<'_> {
     fn running(&self) -> Result<()> {
         check_stop(Some(self.stop))?;
         if self.store.get_gru_mining_run(self.run_id)?.status != Status::Running {
-            return Err(FactorStoreError::Interrupted("GRU run ended".into()));
+            return Err(FactorServiceError::Interrupted("GRU run ended".into()));
         }
         Ok(())
     }
@@ -983,7 +983,7 @@ impl Run<'_> {
     ) -> Result<()> {
         check_stop(Some(self.stop))?;
         self.store.write_tx(|tx| {
-            FactorStore::record_gru_mining_attempt_in(
+            FactorService::record_gru_mining_attempt_in(
                 tx,
                 CreateGruMiningAttemptInput {
                     run_id: self.run_id,
@@ -996,34 +996,13 @@ impl Run<'_> {
                     elapsed_ms: started.elapsed().as_millis() as u64,
                 },
             )?;
-            let done: bool = tx.query_row(
-                "SELECT t.progress_done=r.trials_total
-                 FROM gru_mining_runs r
-                 INNER JOIN tasks t ON t.task_id = r.task_id
-                 WHERE r.task_id=?",
-                [self.run_id],
-                |r| r.get(0),
+            FactorService::complete_gru_run_if_done_in(
+                tx,
+                self.run_id,
+                None,
+                outcome,
+                diagnostic["error"].as_str(),
             )?;
-            if done {
-                let failed = outcome == Outcome::TrainFailed && !tx.prepare(
-                    "SELECT 1 FROM gru_mining_attempts WHERE run_id=? AND outcome!='train_failed'",
-                )?.exists([self.run_id])?;
-                FactorStore::update_gru_mining_run_in(
-                    tx,
-                    UpdateGruMiningRunInput {
-                        run_id: self.run_id,
-                        status: if failed {
-                            Status::Failed
-                        } else {
-                            Status::Completed
-                        },
-                        error_message: diagnostic["error"]
-                            .as_str()
-                            .filter(|_| failed)
-                            .map(str::to_owned),
-                    },
-                )?;
-            }
             check_stop(Some(self.stop))
         })
     }
@@ -1106,11 +1085,11 @@ impl Run<'_> {
             let result = self.store.write_tx(|tx| {
                 if self.cfg.mine.is_some() {
                     let unchanged = match self.scope {
-                        GruScope::Range(rid) => {
-                            FactorStore::accepted_factor_ids_match_in_range(tx, rid, &history)?
+                        GruScope::Arena(rid) => {
+                            FactorService::accepted_factor_ids_match_in_arena(tx, rid, &history)?
                         }
                         GruScope::Study { study_id, .. } => {
-                            FactorStore::accepted_factor_ids_match_in(tx, study_id, &history)?
+                            FactorService::accepted_factor_ids_match_in(tx, study_id, &history)?
                         }
                     };
                     if !unchanged {
@@ -1124,9 +1103,9 @@ impl Run<'_> {
                         &trial.hash[..12]
                     )
                 });
-                let (mining_range_id, study_id, segment_seq, source, factor_set_id) =
+                let (mining_arena_id, study_id, segment_seq, source, factor_set_id) =
                     match self.scope {
-                        GruScope::Range(rid) => (Some(rid), None, None, FactorSource::Gru, None),
+                        GruScope::Arena(rid) => (Some(rid), None, None, FactorSource::Gru, None),
                         GruScope::Study {
                             study_id,
                             segment_seq,
@@ -1134,11 +1113,11 @@ impl Run<'_> {
                             None,
                             Some(study_id),
                             Some(segment_seq),
-                            FactorSource::Manual,
+                            FactorSource::Combine,
                             self.cfg.factor_set_id,
                         ),
                     };
-                let (factor, _) = FactorStore::create_gru_factor_with_prepared_fp_in(
+                let (factor, _) = FactorService::create_gru_factor_with_prepared_fp_in(
                     tx,
                     CreateGruFactorInput {
                         name: generated.as_deref().or(self.cfg.name.as_deref()),
@@ -1149,7 +1128,7 @@ impl Run<'_> {
                             FactorStatus::Evaluated
                         },
                         source,
-                        mining_range_id,
+                        mining_arena_id,
                         study_id,
                         segment_seq,
                         model_blob_sha256: &sha,
@@ -1163,11 +1142,11 @@ impl Run<'_> {
                     },
                     None,
                 )?;
-                FactorStore::write_compressed_fingerprints_in(
+                FactorService::write_compressed_fingerprints_in(
                     tx,
                     &[(factor.id, &fingerprint, &prepared_fp_sha)],
                 )?;
-                FactorStore::record_gru_mining_attempt_in(
+                FactorService::record_gru_mining_attempt_in(
                     tx,
                     CreateGruMiningAttemptInput {
                         run_id: self.run_id,
@@ -1186,30 +1165,19 @@ impl Run<'_> {
                     .mine
                     .as_ref()
                     .map_or(1, |mine| mine.search.max_accepted);
-                let done: bool = tx.query_row(
-                    "SELECT t.progress_done=r.trials_total OR r.total_accepted>=?
-                     FROM gru_mining_runs r
-                     INNER JOIN tasks t ON t.task_id = r.task_id
-                     WHERE r.task_id=?",
-                    (target, self.run_id),
-                    |r| r.get(0),
+                FactorService::complete_gru_run_if_done_in(
+                    tx,
+                    self.run_id,
+                    Some(target),
+                    Outcome::Accepted,
+                    None,
                 )?;
-                if done {
-                    FactorStore::update_gru_mining_run_in(
-                        tx,
-                        UpdateGruMiningRunInput {
-                            run_id: self.run_id,
-                            status: Status::Completed,
-                            error_message: None,
-                        },
-                    )?;
-                }
                 Ok(Some(()))
             });
             match result {
                 Ok(None) => continue,
                 Ok(Some(())) => return Ok(true),
-                Err(FactorStoreError::DuplicateExprHash { existing_id, .. }) => {
+                Err(FactorServiceError::DuplicateExprHash { existing_id, .. }) => {
                     self.record(
                         trial,
                         started,
@@ -1225,109 +1193,23 @@ impl Run<'_> {
 
     fn accepted_ids(&self) -> Result<Vec<i64>> {
         match self.scope {
-            GruScope::Range(rid) => self.store.accepted_factor_ids_in_range(rid),
+            GruScope::Arena(rid) => self.store.accepted_factor_ids_in_arena(rid),
             GruScope::Study { study_id, .. } => self.store.accepted_factor_ids_in_study(study_id),
         }
     }
 
-    fn source(
-        &self,
-        id: i64,
-        blobs: &mut Vec<u8>,
-        blob_index: &mut HashMap<String, BlobRef>,
-    ) -> Result<WireBacktestFactorSource> {
+    fn source(&self, id: i64, attachments: &mut BlobAttachmentBuilder) -> Result<WireFactorSource> {
         let target = id.to_string();
-        let factor = match self.scope {
-            GruScope::Range(rid) => self.store.get_factor_in_range(rid, &target)?,
+        match self.scope {
+            GruScope::Arena(rid) => {
+                let _ = self.store.get_factor_in_arena(rid, &target)?;
+            }
             GruScope::Study { study_id, .. } => {
-                self.store.get_factor_in_study(Some(study_id), &target)?
-            }
-        };
-        let detail = || match self.scope {
-            GruScope::Range(_) => self.store.get_global_factor_detail(&target),
-            GruScope::Study { study_id, .. } => self
-                .store
-                .get_factor_detail_in_study(Some(study_id), &target),
-        };
-        match factor.kind {
-            FactorKind::Expr => Ok(WireBacktestFactorSource::Expr {
-                expr_toml: factor.expr_toml,
-            }),
-            FactorKind::Lgbm | FactorKind::Linear => {
-                let spec = detail()?
-                    .lgbm_spec
-                    .ok_or_else(|| invalid("missing combine specification"))?;
-                let bytes = read_blob(self.blobs_dir, &spec.model_blob_sha256)?;
-                let model_sha256 = spec.model_blob_sha256.to_ascii_lowercase();
-                qsuite_worker_proto::verify_blob_sha256(&bytes, &model_sha256)
-                    .map_err(proto_error)?;
-                let model_blob = qsuite_worker_proto::attach_dedup_blob(
-                    blobs,
-                    blob_index,
-                    &model_sha256,
-                    &bytes,
-                )
-                .map_err(proto_error)?;
-                let ts_zscore_col_indices = spec.ts_zscore_col_indices();
-                let ts_norm_window = (!ts_zscore_col_indices.is_empty())
-                    .then(|| spec.combine_config.resolved_ts_norm_window());
-                let seen_input_ids: std::collections::BTreeSet<i64> =
-                    spec.input_factors.iter().filter_map(|s| s.id).collect();
-                let input_exprs = spec
-                    .input_factors
-                    .into_iter()
-                    .map(|s| s.expr_toml)
-                    .collect();
-                let extra_exprs = spec
-                    .extra_factors
-                    .into_iter()
-                    .filter(|s| s.id.is_none_or(|id| !seen_input_ids.contains(&id)))
-                    .map(|s| s.expr_toml)
-                    .collect();
-                Ok(WireBacktestFactorSource::Combine {
-                    model_kind: spec.combine_config.model_kind(),
-                    preprocess: spec.combine_config.effective_preprocess(),
-                    sampling: spec.combine_config.sampling(),
-                    signal_ema_halflife: spec.combine_config.signal_ema_halflife,
-                    winsor_clip_sigma: spec.combine_config.effective_winsor_clip_sigma(),
-                    train_universe: parse_stored(spec.train_universe)?,
-                    train_benchmark: parse_stored(spec.train_benchmark)?,
-                    train_min_list_days: spec.train_min_list_days,
-                    input_exprs,
-                    extra_exprs,
-                    ts_norm_window,
-                    ts_zscore_col_indices,
-                    model_sha256,
-                    model_blob,
-                })
-            }
-            FactorKind::Gru => {
-                let spec = detail()?
-                    .gru_spec
-                    .ok_or_else(|| invalid("missing GRU specification"))?;
-                let bytes = read_blob(self.blobs_dir, &spec.model_blob_sha256)?;
-                let model_sha256 = spec.model_blob_sha256.to_ascii_lowercase();
-                qsuite_worker_proto::verify_blob_sha256(&bytes, &model_sha256)
-                    .map_err(proto_error)?;
-                let model_blob = qsuite_worker_proto::attach_dedup_blob(
-                    blobs,
-                    blob_index,
-                    &model_sha256,
-                    &bytes,
-                )
-                .map_err(proto_error)?;
-                Ok(WireBacktestFactorSource::Gru {
-                    spec_hash: factor.expr_hash,
-                    train_universe: parse_stored(spec.train_universe)?,
-                    train_benchmark: parse_stored(spec.train_benchmark)?,
-                    train_min_list_days: spec.train_min_list_days,
-                    gru_config: spec.gru_config,
-                    extra_factors: inputs(&spec.extra_factors),
-                    model_sha256,
-                    model_blob,
-                })
+                let _ = self.store.get_factor_in_study(Some(study_id), &target)?;
             }
         }
+        let spec = self.store.get_factor_source_spec(id)?;
+        pack_wire_factor_source(spec, self.blobs_dir, attachments).map_err(proto_error)
     }
 
     fn conflict(
@@ -1354,9 +1236,9 @@ impl Run<'_> {
         let mut after_id = i64::MIN;
         loop {
             let page = match self.scope {
-                GruScope::Range(range_id) => {
-                    self.store.list_accepted_fingerprint_meta_page_in_range(
-                        range_id,
+                GruScope::Arena(arena_id) => {
+                    self.store.list_accepted_fingerprint_meta_page_in_arena(
+                        arena_id,
                         &fp.fp_config_hash,
                         self.meta.expected_dims,
                         after_id,
@@ -1430,7 +1312,7 @@ impl Run<'_> {
                 })
                 .collect();
             struct GruShardProvider<'a> {
-                store: &'a FactorStore,
+                store: &'a FactorService,
                 fp_hash: &'a str,
                 dims: (usize, usize),
                 groups: &'a [Vec<i64>],
@@ -1469,22 +1351,23 @@ impl Run<'_> {
                     let batch = &ids[..ids.len().min(64)];
                     let rows = self
                         .store
-                        .load_raw_fingerprint_rows(self.fp_hash, batch)
+                        .list_fingerprints(self.fp_hash, batch)
                         .map_err(|e| ProtoError::Storage(e.to_string()))?;
                     let mut by_id: std::collections::BTreeMap<i64, _> =
                         rows.into_iter().map(|r| (r.factor_id, r)).collect();
+                    let blobs_dir = self.store.blobs_dir();
                     let mut reps = Vec::new();
-                    let mut blobs = Vec::new();
+                    let mut builder = BlobAttachmentBuilder::with_max_bytes(max_blob_bytes.max(1));
                     let mut expanded = 0usize;
                     let mut consumed = 0usize;
                     for &id in batch {
-                        let Some(row) = by_id.remove(&id) else {
+                        let Some(rec) = by_id.remove(&id) else {
                             return Err(ProtoError::Storage(format!(
                                 "missing fingerprint blob for factor #{id}"
                             )));
                         };
-                        if row.fp_config_hash != self.fp_hash
-                            || (row.security_count, row.sample_days) != self.dims
+                        if rec.fp_config_hash.as_str() != self.fp_hash
+                            || (rec.security_count, rec.sample_days) != self.dims
                         {
                             return Err(ProtoError::Storage(format!(
                                 "fingerprint context mismatch for factor #{id}"
@@ -1494,26 +1377,29 @@ impl Run<'_> {
                             .shas
                             .get(screen_shard_index(id, self.shas.len()))
                             .and_then(|m| m.get(&id))
-                            && row.blob_sha256 != *expected_sha
+                            && rec.blob_sha256.as_str() != *expected_sha
                         {
                             return Err(ProtoError::Storage(format!(
                                 "fingerprint blob sha256 mismatch for factor #{id}"
                             )));
                         }
-                        let est = row
+                        let est = rec
                             .sample_days
-                            .checked_mul(row.security_count)
-                            .ok_or(ProtoError::TooLarge)?
-                            .max(row.compressed_blob.len());
-                        if consumed > 0
-                            && (expanded.saturating_add(est) > max_expanded_bytes.max(1)
-                                || blobs.len().saturating_add(row.compressed_blob.len())
-                                    > max_blob_bytes.max(1))
+                            .checked_mul(rec.security_count)
+                            .ok_or(ProtoError::TooLarge)?;
+                        if consumed > 0 && expanded.saturating_add(est) > max_expanded_bytes.max(1)
                         {
                             break;
                         }
-                        let wire = attach_stored(row, &mut blobs)
-                            .map_err(|e| ProtoError::Storage(e.to_string()))?;
+                        let snap = builder.clone();
+                        let wire = match pack_wire_fingerprint(&rec, &blobs_dir, &mut builder) {
+                            Ok(w) => w,
+                            Err(ProtoError::TooLarge) if consumed > 0 => {
+                                builder = snap;
+                                break;
+                            }
+                            Err(e) => return Err(e),
+                        };
                         expanded = expanded.saturating_add(est);
                         reps.push(WireCurationRep {
                             factor_id: id,
@@ -1521,7 +1407,13 @@ impl Run<'_> {
                         });
                         consumed += 1;
                     }
-                    Ok((consumed, ScreenRepChunk { reps, blobs }))
+                    Ok((
+                        consumed,
+                        ScreenRepChunk {
+                            reps,
+                            blobs: builder.into_bytes(),
+                        },
+                    ))
                 }
             }
             let mut candidate_blobs = Vec::new();
@@ -1529,8 +1421,8 @@ impl Run<'_> {
                 .map_err(proto_error)?;
             let req = LogicalScreenRequest {
                 domain: match self.scope {
-                    GruScope::Range(range_id) => {
-                        format!("gru-range:{range_id}:{}", self.meta.panel_scope)
+                    GruScope::Arena(arena_id) => {
+                        format!("gru-range:{arena_id}:{}", self.meta.panel_scope)
                     }
                     GruScope::Study { study_id, .. } => {
                         format!("gru:{study_id}:{}", self.meta.panel_scope)
@@ -1542,6 +1434,7 @@ impl Run<'_> {
                 threshold,
                 fp: self.fp.clone(),
                 include_intra_candidates: false,
+                signed: false,
                 shards,
                 candidates: vec![WireCurationRep {
                     factor_id: -1,
@@ -1574,23 +1467,45 @@ impl Run<'_> {
         let mut remaining = uncached_ids.as_slice();
         while !remaining.is_empty() {
             self.running()?;
-            let mut blobs = Vec::new();
-            let mut blob_index = HashMap::new();
-            let candidate =
-                WireFingerprint::attach_compressed(fp, &mut blobs).map_err(proto_error)?;
+            let mut builder = BlobAttachmentBuilder::with_max_bytes(SCREEN_BLOB_BUDGET);
+            let data = builder
+                .attach_bytes(&fp.blob_sha256, &fp.blob_bytes)
+                .map_err(proto_error)?;
+            let candidate = WireFingerprint {
+                fp_config_hash: fp.fp_config_hash.clone(),
+                data_latest_date: fp.data_latest_date.to_string(),
+                start_date: fp.start_date.to_string(),
+                end_date: fp.end_date.to_string(),
+                universe: fp.universe.clone(),
+                neutralize: fp.neutralize,
+                sample_days: fp.sample_days,
+                security_count: fp.security_count,
+                coverage_ratio: fp.coverage_ratio,
+                encoding: FingerprintEncoding::Zlib,
+                expanded_len: fp.expanded_len,
+                blob_sha256: fp.blob_sha256.clone(),
+                data,
+            };
             let mut history = Vec::new();
             let mut json_bytes = 0usize;
             for &id in remaining {
                 check_stop(Some(self.stop))?;
-                let offset = blobs.len();
-                let source = self.source(id, &mut blobs, &mut blob_index)?;
-                json_bytes += serde_json::to_vec(&source)?.len();
-                let item = GruReference::Source(Box::new(source));
-                if !history.is_empty() && blobs.len() + json_bytes > SCREEN_BLOB_BUDGET {
-                    blobs.truncate(offset);
+                let snap = builder.clone();
+                let source = match self.source(id, &mut builder) {
+                    Ok(s) => s,
+                    Err(_) if !history.is_empty() => {
+                        builder = snap;
+                        break;
+                    }
+                    Err(e) => return Err(e),
+                };
+                let next_json = json_bytes + serde_json::to_vec(&source)?.len();
+                if !history.is_empty() && builder.len() + next_json > SCREEN_BLOB_BUDGET {
+                    builder = snap;
                     break;
                 }
-                history.push((id, item));
+                json_bytes = next_json;
+                history.push((id, GruReference::Source(Box::new(source))));
             }
             let (sent, tail) = remaining.split_at(history.len());
             remaining = tail;
@@ -1599,8 +1514,14 @@ impl Run<'_> {
                 threshold,
                 history,
             };
-            let EvalGruResponse::Screened(hits) =
-                dispatch(backend, &self.cfg.eval, &self.fp, task, blobs, self.stop)?
+            let EvalGruResponse::Screened(hits) = dispatch(
+                backend,
+                &self.cfg.eval,
+                &self.fp,
+                task,
+                builder.into_bytes(),
+                self.stop,
+            )?
             else {
                 return Err(invalid("expected GRU coarse matches"));
             };
@@ -1619,17 +1540,12 @@ impl Run<'_> {
         let mut remaining = suspects.as_slice();
         while !remaining.is_empty() {
             self.running()?;
-            let mut blobs = Vec::new();
-            let mut blob_index = HashMap::new();
+            let mut builder = BlobAttachmentBuilder::with_max_bytes(SCREEN_BLOB_BUDGET);
             let model_sha256 = qsuite_worker_proto::sha256_hex(model);
-            let model_blob = qsuite_worker_proto::attach_dedup_blob(
-                &mut blobs,
-                &mut blob_index,
-                &model_sha256,
-                model,
-            )
-            .map_err(proto_error)?;
-            let candidate = Box::new(WireBacktestFactorSource::Gru {
+            let model_blob = builder
+                .attach_bytes(&model_sha256, model)
+                .map_err(proto_error)?;
+            let candidate = Box::new(WireFactorSource::Gru {
                 spec_hash: trial.hash.clone(),
                 train_universe: self.cfg.eval.universe.clone(),
                 train_benchmark: self.cfg.eval.resolved_benchmark(),
@@ -1643,20 +1559,34 @@ impl Run<'_> {
             let mut history = Vec::new();
             for &id in remaining.iter().take(64) {
                 check_stop(Some(self.stop))?;
-                let offset = blobs.len();
-                let source = self.source(id, &mut blobs, &mut blob_index)?;
-                json_bytes += serde_json::to_vec(&source)?.len();
-                if !history.is_empty() && blobs.len() + json_bytes > SCREEN_BLOB_BUDGET {
-                    blobs.truncate(offset);
+                let snap = builder.clone();
+                let source = match self.source(id, &mut builder) {
+                    Ok(s) => s,
+                    Err(_) if !history.is_empty() => {
+                        builder = snap;
+                        break;
+                    }
+                    Err(e) => return Err(e),
+                };
+                let next_json = json_bytes + serde_json::to_vec(&source)?.len();
+                if !history.is_empty() && builder.len() + next_json > SCREEN_BLOB_BUDGET {
+                    builder = snap;
                     break;
                 }
+                json_bytes = next_json;
                 history.push((id, source));
             }
             let (sent, tail) = remaining.split_at(history.len());
             remaining = tail;
             let task = GruEvalTask::Exact { candidate, history };
-            let EvalGruResponse::Exact(rows) =
-                dispatch(backend, &self.cfg.eval, &self.fp, task, blobs, self.stop)?
+            let EvalGruResponse::Exact(rows) = dispatch(
+                backend,
+                &self.cfg.eval,
+                &self.fp,
+                task,
+                builder.into_bytes(),
+                self.stop,
+            )?
             else {
                 return Err(invalid("expected GRU exact correlations"));
             };
@@ -1681,11 +1611,11 @@ pub fn archived_source(
     spec_hash: String,
     blobs_dir: &Path,
     blobs: &mut Vec<u8>,
-) -> Result<WireBacktestFactorSource> {
+) -> Result<WireFactorSource> {
     let bytes = read_blob(blobs_dir, &spec.model_blob_sha256)?;
     let model_sha256 = spec.model_blob_sha256.to_ascii_lowercase();
     qsuite_worker_proto::verify_blob_sha256(&bytes, &model_sha256).map_err(proto_error)?;
-    Ok(WireBacktestFactorSource::Gru {
+    Ok(WireFactorSource::Gru {
         spec_hash,
         train_universe: parse_stored(spec.train_universe)?,
         train_benchmark: parse_stored(spec.train_benchmark)?,

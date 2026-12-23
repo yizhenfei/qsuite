@@ -1,7 +1,7 @@
 use qsuite_core::*;
 use qsuite_eval::{DedupPanelCache, EvalContext, FingerprintConfig};
 use qsuite_factor::{FactorSpec, check_factor};
-use qsuite_factor_store::*;
+use qsuite_factor_service::*;
 use qsuite_mining::*;
 use qsuite_storage::sqlite::{SqliteConfig, SqlitePool};
 use qsuite_store::DataStore;
@@ -36,10 +36,10 @@ impl Drop for Temp {
     }
 }
 
-fn pooled_store(path: PathBuf) -> FactorStore {
+fn pooled_store(path: PathBuf) -> FactorService {
     let pool = SqlitePool::open_with_init(path, &SqliteConfig::default(), 4, migrate_factor_schema)
         .unwrap();
-    FactorStore::from_pool(pool)
+    FactorService::from_pool(pool)
 }
 
 fn calendar_start() -> TradeDate {
@@ -231,7 +231,7 @@ fn candidate(expr_toml: &str, parent_refs: &[&str]) -> Value {
 fn mining_gates_audit_and_resume_keep_one_conversation() {
     let tmp = Temp::new();
     let data = fixture(&tmp.0.join("data"));
-    let store = FactorStore::open_pool_default(tmp.0.join("factors.db")).unwrap();
+    let store = FactorService::open_pool_default(tmp.0.join("factors.db")).unwrap();
     seed_study(&store, "default");
     let config = MineConfig::parse_toml(CONFIG).unwrap();
     let stop = Arc::new(AtomicBool::new(false));
@@ -242,20 +242,39 @@ fn mining_gates_audit_and_resume_keep_one_conversation() {
         CONFIG.into(),
         stop.clone(),
     )
-    .with_mining_range_id(1);
+    .with_mining_arena_id(1);
     let (system, _) = miner.build_dry_run_prompt().unwrap();
     assert!(store.list_accepted_expressions().unwrap().is_empty());
 
-    store
-        .create_factor(CreateFactorInput {
-            expr_toml: &expr("to_raw_number(amount)"),
+    let checked_manual = qsuite_factor::compile_expr(
+        qsuite_core::MarketDomain::CnA,
+        &expr("to_raw_number(amount)"),
+    )
+    .unwrap();
+    let created_manual = store
+        .create_factor(qsuite_factor_service::CreateFactorCmd {
+            market: qsuite_core::MarketDomain::CnA,
             name: Some("volume_signal"),
             description: None,
-            parents: &[],
-            source: FactorSource::Manual,
-            source_model: None,
-            is_composite: false,
+            definition: qsuite_factor_service::FactorDefinition::Expr {
+                checked: &checked_manual,
+                parents: &[],
+            },
+            origin: qsuite_factor_service::FactorCreateOrigin::Manual { watermark: None },
+            on_duplicate: qsuite_factor_service::DuplicatePolicy::RejectExisting,
         })
+        .unwrap();
+    let manual_id = match created_manual {
+        qsuite_factor_service::CreateFactorOutcome::Created { factor }
+        | qsuite_factor_service::CreateFactorOutcome::ReusedExisting { factor, .. } => factor.id,
+    };
+    let default_study_id = store.resolve_study(None).unwrap().id;
+    store
+        .attach_factor_to_study(
+            default_study_id,
+            manual_id,
+            qsuite_factor_service::StudyFactorOrigin::Manual,
+        )
         .unwrap();
     let signal = expr("to_raw_number(volume)");
     let mut named = candidate(&signal, &[]);
@@ -316,7 +335,7 @@ fn mining_gates_audit_and_resume_keep_one_conversation() {
     assert_eq!(attempts[0].raw_expr_toml, "[");
     assert_eq!(attempts[3].factor_id, attempts[2].factor_id);
     let accepted = attempts[2].factor_id.unwrap();
-    let named = store.get_factor_in_range(1, "volume_signal_2").unwrap();
+    let named = store.get_factor_in_arena(1, "volume_signal_2").unwrap();
     assert_eq!(named.id, accepted);
     assert_eq!(named.status, FactorStatus::Accepted);
     assert_eq!(named.description.as_deref(), Some("offline hypothesis"));
@@ -333,10 +352,10 @@ fn mining_gates_audit_and_resume_keep_one_conversation() {
     let fp_cfg = FingerprintConfig::default();
     let fp_hash = ctx.fingerprint_config_hash(&eval, &fp_cfg);
     let dims = ctx.fingerprint_dimensions(&fp_cfg);
-    let target_ids = store.accepted_factor_ids_in_range(1).unwrap();
+    let target_ids = store.accepted_factor_ids_in_arena(1).unwrap();
     let mut accepted_ids = Vec::new();
     store
-        .visit_accepted_fingerprints_in_range(1, &fp_hash, dims, &target_ids, |fid, _| {
+        .visit_accepted_fingerprints_in_arena(1, &fp_hash, dims, &target_ids, |fid, _| {
             accepted_ids.push(fid);
         })
         .unwrap();
@@ -501,7 +520,7 @@ fn mining_gates_audit_and_resume_keep_one_conversation() {
         CONFIG.into(),
         stop,
     )
-    .with_mining_range_id(1);
+    .with_mining_arena_id(1);
     assert!(matches!(
         other.run(&MockProvider::new([]), Some(resumed.run_id), None),
         Err(LlmError::Config(_))
@@ -526,7 +545,7 @@ fn feedback_from(prompt: &str, round: usize) -> Vec<Value> {
 fn malformed_completion_logs_and_continues_until_consecutive_limit() {
     let tmp = Temp::new();
     let data = DataStore::new(tmp.0.join("data"));
-    let store = FactorStore::open_pool_default(tmp.0.join("factors.db")).unwrap();
+    let store = FactorService::open_pool_default(tmp.0.join("factors.db")).unwrap();
     seed_study(&store, "default");
     let config = CONFIG.to_owned();
     let mut miner = MineOrchestrator::with_local_engine(
@@ -536,7 +555,7 @@ fn malformed_completion_logs_and_continues_until_consecutive_limit() {
         config,
         Arc::new(AtomicBool::new(false)),
     )
-    .with_mining_range_id(1);
+    .with_mining_arena_id(1);
     let raw_reply = "  malformed response\n";
     let empty = json!({"candidates": []});
     let provider = MockProvider {
@@ -584,7 +603,7 @@ fn malformed_completion_logs_and_continues_until_consecutive_limit() {
         config3,
         Arc::new(AtomicBool::new(false)),
     )
-    .with_mining_range_id(1);
+    .with_mining_arena_id(1);
     let bad_provider = MockProvider {
         responses: RefCell::new(VecDeque::from([
             raw_reply.into(),
@@ -613,7 +632,7 @@ fn malformed_completion_logs_and_continues_until_consecutive_limit() {
 fn sign_flip_and_replacement_update_the_active_library() {
     let tmp = Temp::new();
     let data = fixture(&tmp.0.join("data"));
-    let store = FactorStore::open_pool_default(tmp.0.join("factors.db")).unwrap();
+    let store = FactorService::open_pool_default(tmp.0.join("factors.db")).unwrap();
     seed_study(&store, "default");
     let raw = CONFIG
         .replace("auto_flip_sign = false", "auto_flip_sign = true")
@@ -629,7 +648,7 @@ fn sign_flip_and_replacement_update_the_active_library() {
         raw,
         Arc::new(AtomicBool::new(false)),
     )
-    .with_mining_range_id(1);
+    .with_mining_arena_id(1);
     let first = json!({"candidates": [candidate(&expr("-to_raw_number(volume)"), &[])]});
     let provider = MockProvider::new([
         first.clone(),
@@ -639,14 +658,17 @@ fn sign_flip_and_replacement_update_the_active_library() {
     assert_eq!(summary.total_accepted, 2);
     let attempts = store.list_mining_attempts(summary.run_id).unwrap();
     let old = store
-        .get_factor_in_range(1, &attempts[0].factor_id.unwrap().to_string())
+        .get_factor_in_arena(1, &attempts[0].factor_id.unwrap().to_string())
         .unwrap();
     let new = store
-        .get_factor_in_range(1, &attempts[1].factor_id.unwrap().to_string())
+        .get_factor_in_arena(1, &attempts[1].factor_id.unwrap().to_string())
         .unwrap();
     assert_eq!(attempts[0].outcome, MiningOutcome::Accepted);
     assert_eq!(attempts[1].outcome, MiningOutcome::Accepted);
-    assert_ne!(old.expr_toml, attempts[0].raw_expr_toml);
+    assert_ne!(
+        old.expr_toml.as_deref(),
+        Some(attempts[0].raw_expr_toml.as_str())
+    );
     assert_eq!(old.status, FactorStatus::Rejected);
     assert_eq!(new.status, FactorStatus::Accepted);
     assert!(new.parent_ids.is_empty());
@@ -667,10 +689,10 @@ fn sign_flip_and_replacement_update_the_active_library() {
     let fp_cfg = FingerprintConfig::default();
     let hash = ctx.fingerprint_config_hash(&eval, &fp_cfg);
     let dims = ctx.fingerprint_dimensions(&fp_cfg);
-    let target_ids = store.accepted_factor_ids_in_range(1).unwrap();
+    let target_ids = store.accepted_factor_ids_in_arena(1).unwrap();
     let mut accepted_ids = Vec::new();
     store
-        .visit_accepted_fingerprints_in_range(1, &hash, dims, &target_ids, |fid, _| {
+        .visit_accepted_fingerprints_in_arena(1, &hash, dims, &target_ids, |fid, _| {
             accepted_ids.push(fid);
         })
         .unwrap();
@@ -683,7 +705,7 @@ fn missing_or_invalid_name_keeps_an_accepted_factor_unnamed() {
     let data = fixture(&tmp.0.join("data"));
     for (index, proposed) in [None, Some("Invalid Name")].into_iter().enumerate() {
         let store =
-            FactorStore::open_pool_default(tmp.0.join(format!("factors_{index}.db"))).unwrap();
+            FactorService::open_pool_default(tmp.0.join(format!("factors_{index}.db"))).unwrap();
         seed_study(&store, "default");
         let mut config = MineConfig::parse_toml(CONFIG).unwrap();
         config.budget.max_rounds = 1;
@@ -694,7 +716,7 @@ fn missing_or_invalid_name_keeps_an_accepted_factor_unnamed() {
             CONFIG.into(),
             Arc::new(AtomicBool::new(false)),
         )
-        .with_mining_range_id(1);
+        .with_mining_arena_id(1);
         let mut item = candidate(&expr("to_raw_number(volume)"), &[]);
         if let Some(name) = proposed {
             item["name"] = json!(name);
@@ -705,7 +727,7 @@ fn missing_or_invalid_name_keeps_an_accepted_factor_unnamed() {
         assert_eq!(run.total_accepted, 1);
         let attempts = store.list_mining_attempts(run.run_id).unwrap();
         let accepted = store
-            .get_factor_in_range(1, &attempts[0].factor_id.unwrap().to_string())
+            .get_factor_in_arena(1, &attempts[0].factor_id.unwrap().to_string())
             .unwrap();
         assert_eq!(accepted.status, FactorStatus::Accepted);
         assert_eq!(accepted.name, None);
@@ -717,7 +739,7 @@ fn missing_or_invalid_name_keeps_an_accepted_factor_unnamed() {
 fn resume_replays_only_configured_feedback_window() {
     let tmp = Temp::new();
     let data = DataStore::new(tmp.0.join("data"));
-    let store = FactorStore::open_pool_default(tmp.0.join("factors.db")).unwrap();
+    let store = FactorService::open_pool_default(tmp.0.join("factors.db")).unwrap();
     seed_study(&store, "default");
     let raw = CONFIG.replace("max_rounds = 2", "max_rounds = 3");
     let config = MineConfig::parse_toml(&raw).unwrap();
@@ -729,7 +751,7 @@ fn resume_replays_only_configured_feedback_window() {
         raw,
         stop.clone(),
     )
-    .with_mining_range_id(1);
+    .with_mining_arena_id(1);
     let first = json!({"candidates": [candidate("[first", &[])]});
     let second = json!({"candidates": [candidate("[second", &[])]});
     let provider = MockProvider::new([first, second.clone()]);
@@ -766,7 +788,7 @@ fn resume_replays_only_configured_feedback_window() {
 fn dedup_gate_syncs_factors_accepted_externally_mid_run() {
     let tmp = Temp::new();
     let data = fixture(&tmp.0.join("data"));
-    let store = FactorStore::open_pool_default(tmp.0.join("factors.db")).unwrap();
+    let store = FactorService::open_pool_default(tmp.0.join("factors.db")).unwrap();
     seed_study(&store, "default");
     let config = MineConfig::parse_toml(CONFIG).unwrap();
     let mut miner = MineOrchestrator::with_local_engine(
@@ -776,7 +798,7 @@ fn dedup_gate_syncs_factors_accepted_externally_mid_run() {
         CONFIG.into(),
         Arc::new(AtomicBool::new(false)),
     )
-    .with_mining_range_id(1);
+    .with_mining_arena_id(1);
     let round1 = json!({"candidates": [candidate(&expr("to_raw_number(amount)"), &[])]});
     let round2 = json!({"candidates": [candidate(&expr("to_raw_number(volume) * 2.0"), &[])]});
     let provider = MockProvider::new([round1, round2]);
@@ -795,7 +817,7 @@ fn dedup_gate_syncs_factors_accepted_externally_mid_run() {
                         CONFIG.into(),
                         Arc::new(AtomicBool::new(false)),
                     )
-                    .with_mining_range_id(1);
+                    .with_mining_arena_id(1);
                     let peer_provider = MockProvider::new([json!({
                         "candidates": [candidate(&expr("to_raw_number(volume)"), &[])]
                     })]);
@@ -814,7 +836,7 @@ fn dedup_gate_syncs_factors_accepted_externally_mid_run() {
 fn mining_runs_until_max_rounds_without_patience_early_stop() {
     let tmp = Temp::new();
     let data = DataStore::new(tmp.0.join("data"));
-    let store = FactorStore::open_pool_default(tmp.0.join("factors.db")).unwrap();
+    let store = FactorService::open_pool_default(tmp.0.join("factors.db")).unwrap();
     seed_study(&store, "default");
     let legacy_raw = format!(
         "{}\npatience_rounds = 1\n",
@@ -831,7 +853,7 @@ fn mining_runs_until_max_rounds_without_patience_early_stop() {
         raw,
         Arc::new(AtomicBool::new(false)),
     )
-    .with_mining_range_id(1);
+    .with_mining_arena_id(1);
     let provider = MockProvider::new([
         json!({"candidates": []}),
         json!({"candidates": []}),
@@ -846,7 +868,7 @@ fn mining_runs_until_max_rounds_without_patience_early_stop() {
 fn miners_share_panels_only_within_the_same_eval_scope() {
     let tmp = Temp::new();
     let data = fixture(&tmp.0.join("data"));
-    let store = FactorStore::open_pool_default(tmp.0.join("factors.db")).unwrap();
+    let store = FactorService::open_pool_default(tmp.0.join("factors.db")).unwrap();
     seed_study(&store, "default");
     let cache = DedupPanelCache::default();
     let mine = |decay: usize, expressions: &[&str]| {
@@ -860,7 +882,7 @@ fn miners_share_panels_only_within_the_same_eval_scope() {
             raw,
             Arc::new(AtomicBool::new(false)),
         )
-        .with_mining_range_id(1)
+        .with_mining_arena_id(1)
         .with_dedup_panel_cache(&cache);
         let candidates: Vec<_> = expressions
             .iter()
@@ -904,7 +926,7 @@ fn cold_history_prefetch_respects_identity_and_keeps_conflict_id() {
     use qsuite_factor::FieldSet;
     let tmp = Temp::new();
     let data = fixture(&tmp.0.join("data"));
-    let store = FactorStore::open_pool_default(tmp.0.join("factors.db")).unwrap();
+    let store = FactorService::open_pool_default(tmp.0.join("factors.db")).unwrap();
     seed_study(&store, "default");
     let config = CONFIG.replace("max_rounds = 2", "max_rounds = 1");
     let cfg = MineConfig::parse_toml(&config).unwrap();
@@ -916,7 +938,7 @@ fn cold_history_prefetch_respects_identity_and_keeps_conflict_id() {
             config.clone(),
             Arc::new(AtomicBool::new(false)),
         )
-        .with_mining_range_id(1)
+        .with_mining_arena_id(1)
         .with_dedup_panel_cache(cache);
         let provider = MockProvider::new([json!({"candidates":[candidate(&expr(output),&[])]})]);
         let mut stats = None;
@@ -940,7 +962,7 @@ fn cold_history_prefetch_respects_identity_and_keeps_conflict_id() {
         .get_global_factor_detail(&id.to_string())
         .unwrap()
         .factor;
-    let spec = FactorSpec::parse_toml(&record.expr_toml).unwrap();
+    let spec = FactorSpec::parse_toml(record.expr_toml.as_deref().unwrap()).unwrap();
     let mut engine = qsuite_data_engine::DataEngine::new(data.clone());
     let eval = cfg.eval.to_eval_config().unwrap();
     let request = eval
@@ -953,7 +975,11 @@ fn cold_history_prefetch_respects_identity_and_keeps_conflict_id() {
     assert!(packed.heap_bytes() * 2 <= packed.raw_bytes());
     for (i, same) in [true, false].into_iter().enumerate() {
         let cache = DedupPanelCache::new(packed.raw_bytes());
-        let expression = if same { &record.expr_toml } else { "stale" };
+        let expression = if same {
+            record.expr_toml.as_deref().unwrap()
+        } else {
+            "stale"
+        };
         let source = RecomputedPanelSource::new(engine.manifest_id().unwrap(), &view, expression);
         cache.insert(&scope, id, packed.clone(), Some(source));
         cache.insert(&scope, id + 1000, packed.clone(), None);
@@ -973,7 +999,7 @@ fn cold_history_prefetch_respects_identity_and_keeps_conflict_id() {
 fn disabled_panel_cache_keeps_round_dedup_and_recomputes_history() {
     let tmp = Temp::new();
     let data = fixture(&tmp.0.join("data"));
-    let store = FactorStore::open_pool_default(tmp.0.join("factors.db")).unwrap();
+    let store = FactorService::open_pool_default(tmp.0.join("factors.db")).unwrap();
     seed_study(&store, "default");
     let cache = DedupPanelCache::new(0);
     let mut miner = MineOrchestrator::with_local_engine(
@@ -983,7 +1009,7 @@ fn disabled_panel_cache_keeps_round_dedup_and_recomputes_history() {
         CONFIG.to_owned(),
         Arc::new(AtomicBool::new(false)),
     )
-    .with_mining_range_id(1)
+    .with_mining_arena_id(1)
     .with_dedup_panel_cache(&cache);
     let provider = MockProvider::new([
         json!({"candidates":[candidate(&expr("to_raw_number(volume)"),&[]),candidate(&expr("to_raw_number(volume) * 2"),&[])]}),
@@ -1013,7 +1039,7 @@ fn disabled_panel_cache_keeps_round_dedup_and_recomputes_history() {
 fn round_telemetry_tracks_signal_reuse_and_preserves_legacy_summary() {
     let tmp = Temp::new();
     let data = fixture(&tmp.0.join("data"));
-    let store = FactorStore::open_pool_default(tmp.0.join("factors.db")).unwrap();
+    let store = FactorService::open_pool_default(tmp.0.join("factors.db")).unwrap();
     seed_study(&store, "default");
     let raw = CONFIG.replace("auto_flip_sign = false", "auto_flip_sign = true");
     let mut miner = MineOrchestrator::with_local_engine(
@@ -1023,7 +1049,7 @@ fn round_telemetry_tracks_signal_reuse_and_preserves_legacy_summary() {
         raw,
         Arc::new(AtomicBool::new(false)),
     )
-    .with_mining_range_id(1);
+    .with_mining_arena_id(1);
     let provider = MockProvider::new([
         json!({"candidates": [candidate("[", &[]), candidate(&expr("-to_raw_number(volume)"), &[])]}),
         json!({"candidates": [candidate(&expr("to_raw_number(volume) * 2"), &[])]}),
@@ -1102,7 +1128,7 @@ fn window_probe_rescues_and_audits_without_changing_feedback_schema() {
             raw,
             Arc::new(AtomicBool::new(false)),
         )
-        .with_mining_range_id(1)
+        .with_mining_arena_id(1)
         .with_compute_pool(&pool);
         let provider = MockProvider::new([
             json!({"candidates":[candidate(original,&[])]}),
@@ -1117,13 +1143,17 @@ fn window_probe_rescues_and_audits_without_changing_feedback_schema() {
         let feedback = feedback_from(&provider.prompts.borrow()[1][3].content, 1);
         assert_eq!(feedback[0], diagnostic["feedback"]);
         let record = store
-            .get_factor_in_range(1, &attempt.factor_id.unwrap().to_string())
+            .get_factor_in_arena(1, &attempt.factor_id.unwrap().to_string())
             .unwrap();
         let expected = negate_factor_toml(
             &original.replace("win = 1", if enabled { "win = 2" } else { "win = 1" }),
         )
         .unwrap();
-        assert_eq!(record.expr_toml, expected, "{diagnostic}");
+        assert_eq!(
+            record.expr_toml.as_deref(),
+            Some(expected.as_str()),
+            "{diagnostic}"
+        );
         assert_eq!(
             record.expr_hash,
             check_factor(&FactorSpec::parse_toml(&expected).unwrap())
@@ -1155,20 +1185,31 @@ fn window_probe_rescues_and_audits_without_changing_feedback_schema() {
 fn window_probe_skips_existing_and_repeated_variants_with_short_history() {
     let tmp = Temp::new();
     let data = fixture(&tmp.0.join("data"));
-    let store = FactorStore::open_pool_default(tmp.0.join("probes.db")).unwrap();
+    let store = FactorService::open_pool_default(tmp.0.join("probes.db")).unwrap();
     seed_study(&store, "default");
     let original = "[params]\nwin = 1\n[steps]\noutput = 'ts_ret(close, win)'";
-    let existing = store
-        .create_factor(CreateFactorInput {
-            expr_toml: &original.replace("win = 1", "win = 2"),
+    let existing_checked = qsuite_factor::compile_expr(
+        qsuite_core::MarketDomain::CnA,
+        &original.replace("win = 1", "win = 2"),
+    )
+    .unwrap();
+    let existing = match store
+        .create_factor(qsuite_factor_service::CreateFactorCmd {
+            market: qsuite_core::MarketDomain::CnA,
             name: None,
             description: None,
-            parents: &[],
-            source: FactorSource::Manual,
-            source_model: None,
-            is_composite: false,
+            definition: qsuite_factor_service::FactorDefinition::Expr {
+                checked: &existing_checked,
+                parents: &[],
+            },
+            origin: qsuite_factor_service::FactorCreateOrigin::Manual { watermark: None },
+            on_duplicate: qsuite_factor_service::DuplicatePolicy::RejectExisting,
         })
-        .unwrap();
+        .unwrap()
+    {
+        qsuite_factor_service::CreateFactorOutcome::Created { factor }
+        | qsuite_factor_service::CreateFactorOutcome::ReusedExisting { factor, .. } => factor,
+    };
     store
         .write_tx(|tx| {
             tx.execute(
@@ -1178,8 +1219,8 @@ fn window_probe_skips_existing_and_repeated_variants_with_short_history() {
             )?;
             let eval_id = tx.last_insert_rowid();
             tx.execute(
-                "INSERT INTO mining_range_factors(range_id,factor_id,eval_id,status,origin,added_at,updated_at)
-                 VALUES(1,?1,?2,'rejected','manual','2024-01-24T00:00:00Z','2024-01-24T00:00:00Z')",
+                "INSERT INTO mining_arena_factors(arena_id,factor_id,eval_id,status,origin,added_at,updated_at)
+                 VALUES(1,?1,?2,'rejected','llm','2024-01-24T00:00:00Z','2024-01-24T00:00:00Z')",
                 [existing.id, eval_id],
             )?;
             Ok(())
@@ -1195,7 +1236,7 @@ fn window_probe_skips_existing_and_repeated_variants_with_short_history() {
         raw,
         Arc::new(AtomicBool::new(false)),
     )
-    .with_mining_range_id(1);
+    .with_mining_arena_id(1);
     let provider = MockProvider::new([
         json!({"candidates":[candidate(original,&[]),candidate(original,&[])]}),
     ]);
@@ -1217,7 +1258,7 @@ fn probes_keep_round_columns_and_reuse_released_volume_across_rounds() {
     let shared = Arc::new(
         qsuite_data_engine::SharedDataEngine::with_field_cache_bytes(data, 64 * 1024 * 1024),
     );
-    let store = FactorStore::open_pool_default(tmp.0.join("field-cache.db")).unwrap();
+    let store = FactorService::open_pool_default(tmp.0.join("field-cache.db")).unwrap();
     seed_study(&store, "default");
     let raw = format!("{CONFIG}\n[window_probe]\nenabled = true\ngrid = [1, 2, 3]\n")
         .replace("max_rounds = 2", "max_rounds = 3")
@@ -1229,7 +1270,7 @@ fn probes_keep_round_columns_and_reuse_released_volume_across_rounds() {
         raw,
         Arc::new(AtomicBool::new(false)),
     )
-    .with_mining_range_id(1);
+    .with_mining_arena_id(1);
     let provider = MockProvider::new([
         json!({"candidates":[
             candidate("[params]\nwin = 1\n[steps]\noutput = 'ts_ret(close, win)'", &[]),
@@ -1275,7 +1316,7 @@ fn window_probe_keeps_high_water_warmup_without_rebuilding_grid_or_duplicating_f
 
     // Case 1: Empty DB -> R1 promotes warmup upward (1 -> 3) during window_probe; R1 dedup and R2
     // must keep high-water warmup=3 with zero further grid/sim rebuilds.
-    let store = FactorStore::open_pool_default(tmp.0.join("probe-promote.db")).unwrap();
+    let store = FactorService::open_pool_default(tmp.0.join("probe-promote.db")).unwrap();
     seed_study(&store, "default");
     let raw = format!("{CONFIG}\n[window_probe]\nenabled = true\ngrid = [1, 2, 3]\n")
         .replace("min_fitness = -100.0", "min_fitness = 100.0")
@@ -1287,7 +1328,7 @@ fn window_probe_keeps_high_water_warmup_without_rebuilding_grid_or_duplicating_f
         raw.clone(),
         Arc::new(AtomicBool::new(false)),
     )
-    .with_mining_range_id(1);
+    .with_mining_arena_id(1);
     let provider = MockProvider::new([
         json!({"candidates":[
             candidate("[params]\nwin = 1\n[steps]\noutput = 'ts_ret(close, win)'", &[]),
@@ -1324,7 +1365,7 @@ fn window_probe_keeps_high_water_warmup_without_rebuilding_grid_or_duplicating_f
     // smaller warmup=2 (`ts_delta(open, win)`), plus a passing `volume` candidate that enters
     // Gate 2 dedup.
     // R1 must build grid & sim only once (1, 1) and R2 must have (0, 0) rebuilds.
-    let store2 = FactorStore::open_pool_default(tmp.0.join("probe-seeded.db")).unwrap();
+    let store2 = FactorService::open_pool_default(tmp.0.join("probe-seeded.db")).unwrap();
     seed_study(&store2, "default");
     let seed_raw = CONFIG.replace("max_rounds = 2", "max_rounds = 1");
     let mut seeder = MineOrchestrator::with_local_engine(
@@ -1334,7 +1375,7 @@ fn window_probe_keeps_high_water_warmup_without_rebuilding_grid_or_duplicating_f
         seed_raw,
         Arc::new(AtomicBool::new(false)),
     )
-    .with_mining_range_id(1);
+    .with_mining_arena_id(1);
     let seed_run = seeder
         .run(
             &MockProvider::new([json!({
@@ -1356,7 +1397,7 @@ fn window_probe_keeps_high_water_warmup_without_rebuilding_grid_or_duplicating_f
         raw_sub,
         Arc::new(AtomicBool::new(false)),
     )
-    .with_mining_range_id(1);
+    .with_mining_arena_id(1);
     let provider2 = MockProvider::new([
         json!({"candidates":[
             candidate("[params]\nwin = 1\n[steps]\noutput = 'ts_ret(open, win)'", &[]),
@@ -1391,7 +1432,7 @@ fn window_probe_keeps_high_water_warmup_without_rebuilding_grid_or_duplicating_f
 fn probe_batch_reuses_immutable_columns_and_return_order() {
     let tmp = Temp::new();
     let data = fixture(&tmp.0.join("data"));
-    let store = FactorStore::open_pool_default(tmp.0.join("probe-shared.db")).unwrap();
+    let store = FactorService::open_pool_default(tmp.0.join("probe-shared.db")).unwrap();
     seed_study(&store, "default");
     let raw = format!("{CONFIG}\n[window_probe]\nenabled=true\ngrid=[1,2,3]\n")
         .replace("max_rounds = 2", "max_rounds = 1")
@@ -1404,7 +1445,7 @@ fn probe_batch_reuses_immutable_columns_and_return_order() {
         raw,
         Arc::new(AtomicBool::new(false)),
     )
-    .with_mining_range_id(1);
+    .with_mining_arena_id(1);
     let provider = MockProvider::new([json!({"candidates":[candidate(
         "[params]\nwin=1\n[steps]\noutput='ts_mean(cs_rank(volume),win)'",&[]
     )]})]);
@@ -1434,7 +1475,7 @@ fn probe_batch_reuses_immutable_columns_and_return_order() {
 
 fn ingress_round(
     data: &DataStore,
-    store: &FactorStore,
+    store: &FactorService,
     expressions: &[&str],
     flip: bool,
 ) -> (Vec<MiningAttemptRecord>, usize) {
@@ -1453,7 +1494,7 @@ fn ingress_round(
         raw,
         Arc::new(AtomicBool::new(false)),
     )
-    .with_mining_range_id(1);
+    .with_mining_arena_id(1);
     let candidates: Vec<_> = expressions
         .iter()
         .map(|e| {
@@ -1490,7 +1531,7 @@ fn ingress_round(
 fn canonical_twins_reuse_history_across_runs_and_within_rounds() {
     let tmp = Temp::new();
     let data = fixture(&tmp.0.join("data"));
-    let store = FactorStore::open_pool_default(tmp.0.join("factors.db")).unwrap();
+    let store = FactorService::open_pool_default(tmp.0.join("factors.db")).unwrap();
     seed_study(&store, "default");
     let twins = [
         "ts_corr(close, volume, 3)",
@@ -1501,7 +1542,7 @@ fn canonical_twins_reuse_history_across_runs_and_within_rounds() {
     let (first, _) = ingress_round(&data, &store, &twins, true);
     assert_eq!(first[0].outcome, MiningOutcome::QualityFailed);
     let id = first[0].factor_id.unwrap();
-    let reserve = store.get_factor_in_range(1, &id.to_string()).unwrap();
+    let reserve = store.get_factor_in_arena(1, &id.to_string()).unwrap();
     assert_eq!(reserve.status, FactorStatus::Rejected);
     assert_eq!(reserve.name.as_deref(), Some("ingress_signal"));
     assert_eq!(reserve.source_model.as_deref(), Some("mock"));
@@ -1519,7 +1560,7 @@ fn canonical_twins_reuse_history_across_runs_and_within_rounds() {
             .total,
         1
     );
-    let avoid = store.list_frequent_rejected_factors_in_range(1, 5).unwrap();
+    let avoid = store.list_rejected_avoid_candidates_in_arena(1, 5).unwrap();
     assert_eq!(avoid.len(), 1);
     assert_eq!(avoid[0].dup_count, 6);
 
@@ -1535,7 +1576,7 @@ fn canonical_twins_reuse_history_across_runs_and_within_rounds() {
     assert_eq!(suppressed[0].factor_id, None);
     assert!(
         store
-            .list_frequent_rejected_factors_in_range(1, 5)
+            .list_rejected_avoid_candidates_in_arena(1, 5)
             .unwrap()
             .iter()
             .any(|entry| entry.expr_toml == failed[0].raw_expr_toml && entry.dup_count == 2)
@@ -1559,7 +1600,7 @@ fn canonical_twins_reuse_history_across_runs_and_within_rounds() {
 fn unhealthy_panels_and_clones_only_enter_attempt_history() {
     let tmp = Temp::new();
     let data = fixture(&tmp.0.join("data"));
-    let store = FactorStore::open_pool_default(tmp.0.join("factors.db")).unwrap();
+    let store = FactorService::open_pool_default(tmp.0.join("factors.db")).unwrap();
     seed_study(&store, "default");
     let candidates = [
         "to_raw_number(volume)",
@@ -1588,8 +1629,8 @@ fn unhealthy_panels_and_clones_only_enter_attempt_history() {
         .get_global_factor_detail(&first[4].factor_id.unwrap().to_string())
         .unwrap();
     assert_eq!(
-        reserve.range_memberships[0].status,
-        MiningRangeFactorStatus::Rejected
+        reserve.arena_memberships[0].status,
+        MiningArenaFactorStatus::Rejected
     );
     assert_eq!(reserve.factor.name.as_deref(), Some("ingress_signal_2"));
     assert_eq!(reserve.factor.source_model.as_deref(), Some("mock"));
@@ -1609,7 +1650,7 @@ fn unhealthy_panels_and_clones_only_enter_attempt_history() {
         2
     );
     let avoid = store
-        .list_frequent_rejected_factors_in_range(1, 10)
+        .list_rejected_avoid_candidates_in_arena(1, 10)
         .unwrap();
     for a in &first[1..4] {
         assert!(avoid.iter().any(|item| item.expr_toml == a.raw_expr_toml
@@ -1619,13 +1660,13 @@ fn unhealthy_panels_and_clones_only_enter_attempt_history() {
 }
 
 fn seed_range(
-    store: &FactorStore,
+    store: &FactorService,
     name: &str,
     end_date: &str,
-) -> qsuite_factor_store::MiningRangeRecord {
-    use qsuite_factor_store::*;
+) -> qsuite_factor_service::MiningArenaRecord {
+    use qsuite_factor_service::*;
     store
-        .create_mining_range(CreateMiningRangeInput {
+        .create_mining_arena(CreateMiningArenaInput {
             market: "cn_a",
             bar_interval: "1d",
             fee_bps: 0.0,
@@ -1642,8 +1683,8 @@ fn seed_range(
         .unwrap()
 }
 
-fn seed_study(store: &FactorStore, name: &str) -> qsuite_factor_store::StudyRecord {
-    use qsuite_factor_store::*;
+fn seed_study(store: &FactorService, name: &str) -> qsuite_factor_service::StudyRecord {
+    use qsuite_factor_service::*;
     let study = store
         .create_study(CreateStudyInput {
             market: "cn_a",
@@ -1670,7 +1711,7 @@ fn seed_study(store: &FactorStore, name: &str) -> qsuite_factor_store::StudyReco
             }],
         })
         .unwrap();
-    if name == "default" && store.get_mining_range("1").is_err() {
+    if name == "default" && store.get_mining_arena("1").is_err() {
         seed_range(store, "default", "2024-01-24");
     }
     study
@@ -1680,7 +1721,7 @@ fn seed_study(store: &FactorStore, name: &str) -> qsuite_factor_store::StudyReco
 fn study_libraries_and_mining_boundaries_are_independent() {
     let tmp = Temp::new();
     let data = fixture(&tmp.0.join("data"));
-    let store = FactorStore::open_pool_default(tmp.0.join("studies.db")).unwrap();
+    let store = FactorService::open_pool_default(tmp.0.join("studies.db")).unwrap();
     let a = seed_range(&store, "a", "2024-01-24");
     let b = seed_range(&store, "b", "2024-01-22");
     let miner = |id, end: Option<&str>| {
@@ -1694,7 +1735,7 @@ fn study_libraries_and_mining_boundaries_are_independent() {
             CONFIG.into(),
             Arc::new(AtomicBool::new(false)),
         )
-        .with_mining_range_id(id)
+        .with_mining_arena_id(id)
     };
     let provider = || {
         MockProvider::new([json!({"candidates":[candidate(&expr("to_raw_number(volume)"),&[])]})])
@@ -1705,13 +1746,13 @@ fn study_libraries_and_mining_boundaries_are_independent() {
     assert_eq!(first.total_accepted, 1);
     assert!(
         store
-            .list_accepted_expressions_in_range(b.id)
+            .list_accepted_expressions_in_arena(b.id)
             .unwrap()
             .is_empty()
     );
     assert!(matches!(
         miner(b.id, Some("2024-01-23")).run(&provider(), None, None),
-        Err(LlmError::Store(FactorStoreError::InvalidInput(_)))
+        Err(LlmError::Store(FactorServiceError::InvalidInput(_)))
     ));
     let mut second = miner(b.id, Some("2024-01-22"));
     assert!(
@@ -1721,15 +1762,15 @@ fn study_libraries_and_mining_boundaries_are_independent() {
     assert_eq!(run.total_accepted, 1);
     for id in [a.id, b.id] {
         assert_eq!(
-            store.list_accepted_expressions_in_range(id).unwrap().len(),
+            store.list_accepted_expressions_in_arena(id).unwrap().len(),
             1
         );
     }
     store
-        .update_mining_range(
+        .update_mining_arena(
             "b",
-            qsuite_factor_store::UpdateMiningRangeInput {
-                status: Some(qsuite_factor_store::MiningRangeStatus::Archived),
+            qsuite_factor_service::UpdateMiningArenaInput {
+                status: Some(qsuite_factor_service::MiningArenaStatus::Archived),
                 ..Default::default()
             },
         )
@@ -1737,7 +1778,7 @@ fn study_libraries_and_mining_boundaries_are_independent() {
     for resume in [None, Some(run.run_id)] {
         assert!(matches!(
             second.run(&provider(), resume, None),
-            Err(LlmError::Store(FactorStoreError::Conflict(msg))) if msg.contains("archived")
+            Err(LlmError::Store(FactorServiceError::Conflict(msg))) if msg.contains("archived")
         ));
     }
 }
@@ -1858,7 +1899,7 @@ fn sharded_multi_worker_fanout_is_bit_exact_with_single_worker() {
     let cfg = MineConfig::parse_toml(&raw).unwrap();
     let run = |sharded: bool| {
         let store =
-            FactorStore::open_pool_default(tmp.0.join(format!("gold-{sharded}.db"))).unwrap();
+            FactorService::open_pool_default(tmp.0.join(format!("gold-{sharded}.db"))).unwrap();
         seed_study(&store, "default");
         let mut seed = cfg.clone();
         seed.budget.max_rounds = 1;
@@ -1869,7 +1910,7 @@ fn sharded_multi_worker_fanout_is_bit_exact_with_single_worker() {
             raw.clone(),
             Arc::new(AtomicBool::new(false)),
         )
-        .with_mining_range_id(1)
+        .with_mining_arena_id(1)
         .run(
             &MockProvider::new([json!({"candidates":[candidate(&expr("ts_ret(low, 2)"),&[])]})]),
             None,
@@ -1895,7 +1936,7 @@ fn sharded_multi_worker_fanout_is_bit_exact_with_single_worker() {
             raw.clone(),
             Arc::new(AtomicBool::new(false)),
         )
-        .with_mining_range_id(1);
+        .with_mining_arena_id(1);
         let mut miner = if sharded {
             miner.with_compute_backend(TracedBackend {
                 backend: ShardedComputeBackend::new(
@@ -1976,10 +2017,10 @@ fn sharded_multi_worker_fanout_is_bit_exact_with_single_worker() {
         let fp_cfg = FingerprintConfig::default();
         let fp_hash = ctx.fingerprint_config_hash(&eval, &fp_cfg);
         let dims = ctx.fingerprint_dimensions(&fp_cfg);
-        let ids = store.accepted_factor_ids_in_range(1).unwrap();
+        let ids = store.accepted_factor_ids_in_arena(1).unwrap();
         let mut fps = Vec::new();
         store
-            .visit_accepted_fingerprints_in_range(1, &fp_hash, dims, &ids, |id, fp| {
+            .visit_accepted_fingerprints_in_arena(1, &fp_hash, dims, &ids, |id, fp| {
                 fps.push((id, fp));
             })
             .unwrap();
@@ -2041,7 +2082,7 @@ fn concurrent_epoch_advance_catches_cross_worker_correlated_factor() {
             raw.clone(),
             Arc::new(AtomicBool::new(false)),
         )
-        .with_mining_range_id(1)
+        .with_mining_arena_id(1)
     };
     let provider = |s: &str| MockProvider::new([json!({"candidates":[candidate(&expr(s),&[])]})]);
     let peer = || {
@@ -2060,9 +2101,9 @@ fn concurrent_epoch_advance_catches_cross_worker_correlated_factor() {
         .unwrap();
     assert_eq!(checks.load(Ordering::SeqCst), 2);
     assert_eq!(run.total_accepted, 0);
-    assert_eq!(store.range_accepted_generation(1).unwrap(), 1);
+    assert_eq!(store.arena_accepted_generation(1).unwrap(), 1);
     assert_eq!(
-        store.list_accepted_expressions_in_range(1).unwrap().len(),
+        store.list_accepted_expressions_in_arena(1).unwrap().len(),
         1
     );
     assert_eq!(
@@ -2177,7 +2218,7 @@ fn exact_dedup_reuses_stashed_panels_and_recovers_from_eviction() {
 fn mid_round_stop_preserves_progress_and_resumes_remaining_candidates() {
     let tmp = Temp::new();
     let data = fixture(&tmp.0.join("data"));
-    let store = FactorStore::open_pool_default(tmp.0.join("factors.db")).unwrap();
+    let store = FactorService::open_pool_default(tmp.0.join("factors.db")).unwrap();
     seed_study(&store, "default");
     let mut config = MineConfig::parse_toml(CONFIG).unwrap();
     config.budget.max_rounds = 1;
@@ -2199,7 +2240,7 @@ fn mid_round_stop_preserves_progress_and_resumes_remaining_candidates() {
         CONFIG.into(),
         stop.clone(),
     )
-    .with_mining_range_id(1);
+    .with_mining_arena_id(1);
     // Run round 1 normally first to verify baseline, then test mid-round stop + resume on a fresh study:
     let full = miner1.run(&provider1, None, None).unwrap();
     assert_eq!(full.rounds_completed, 1);
@@ -2234,7 +2275,7 @@ fn mid_round_stop_preserves_progress_and_resumes_remaining_candidates() {
         CONFIG.into(),
         Arc::new(AtomicBool::new(false)),
     )
-    .with_mining_range_id(1);
+    .with_mining_arena_id(1);
     let resumed = miner2
         .run(&empty_provider, Some(full.run_id), None)
         .unwrap();
@@ -2337,7 +2378,7 @@ impl ComputeBackend for SpyBackend {
 fn screen_warm_zero_transfer_and_needs_full_sync_recovery() {
     let tmp = Temp::new();
     let data = fixture(&tmp.0.join("data"));
-    let store = FactorStore::open_pool_default(tmp.0.join("warm.db")).unwrap();
+    let store = FactorService::open_pool_default(tmp.0.join("warm.db")).unwrap();
     let range_id = seed_range(&store, "default", "2024-01-24").id;
     let raw = CONFIG.replace("max_rounds = 2", "max_rounds = 1");
     let cfg = MineConfig::parse_toml(&raw).unwrap();
@@ -2357,7 +2398,7 @@ fn screen_warm_zero_transfer_and_needs_full_sync_recovery() {
         Arc::new(AtomicBool::new(false)),
         RefBackend(&mut backend),
     )
-    .with_mining_range_id(range_id)
+    .with_mining_arena_id(range_id)
     .run(
         &MockProvider::new([json!({"candidates":[candidate(&expr("close"), &[])]})]),
         None,
@@ -2374,7 +2415,7 @@ fn screen_warm_zero_transfer_and_needs_full_sync_recovery() {
         Arc::new(AtomicBool::new(false)),
         RefBackend(&mut backend),
     )
-    .with_mining_range_id(range_id)
+    .with_mining_arena_id(range_id)
     .run(
         &MockProvider::new([json!({"candidates":[candidate(&expr("close * 2"), &[])]})]),
         None,
@@ -2396,7 +2437,7 @@ fn screen_warm_zero_transfer_and_needs_full_sync_recovery() {
         Arc::new(AtomicBool::new(false)),
         RefBackend(&mut backend),
     )
-    .with_mining_range_id(range_id)
+    .with_mining_arena_id(range_id)
     .run(
         &MockProvider::new([json!({"candidates":[candidate(&expr("close * 3"), &[])]})]),
         None,
@@ -2421,7 +2462,7 @@ fn screen_warm_zero_transfer_and_needs_full_sync_recovery() {
         Arc::new(AtomicBool::new(false)),
         RefBackend(&mut backend),
     )
-    .with_mining_range_id(range_id)
+    .with_mining_arena_id(range_id)
     .run(
         &MockProvider::new([json!({"candidates":[candidate(&expr("close * 4"), &[])]})]),
         None,
@@ -2440,7 +2481,7 @@ fn screen_warm_zero_transfer_and_needs_full_sync_recovery() {
 fn empty_history_still_screens_intra_round_candidates() {
     let tmp = Temp::new();
     let data = fixture(&tmp.0.join("data"));
-    let store = FactorStore::open_pool_default(tmp.0.join("empty.db")).unwrap();
+    let store = FactorService::open_pool_default(tmp.0.join("empty.db")).unwrap();
     let range_id = seed_range(&store, "default", "2024-01-24").id;
     let raw = CONFIG.replace("max_rounds = 2", "max_rounds = 1");
     let mut miner = MineOrchestrator::with_local_engine(
@@ -2450,7 +2491,7 @@ fn empty_history_still_screens_intra_round_candidates() {
         raw,
         Arc::new(AtomicBool::new(false)),
     )
-    .with_mining_range_id(range_id);
+    .with_mining_arena_id(range_id);
     let provider = MockProvider::new([json!({"candidates":[
         candidate(&expr("to_raw_number(volume)"), &[]),
         candidate(&expr("to_raw_number(volume) * 2"), &[]),
@@ -2473,7 +2514,7 @@ fn empty_history_still_screens_intra_round_candidates() {
 fn warmup_growth_across_rounds_resets_context_and_backfills() {
     let tmp = Temp::new();
     let data = fixture(&tmp.0.join("data"));
-    let store = FactorStore::open_pool_default(tmp.0.join("warmup.db")).unwrap();
+    let store = FactorService::open_pool_default(tmp.0.join("warmup.db")).unwrap();
     let range_id = seed_range(&store, "default", "2024-01-24").id;
     let mut cfg = MineConfig::parse_toml(CONFIG).unwrap();
     cfg.budget.max_rounds = 2;
@@ -2484,7 +2525,7 @@ fn warmup_growth_across_rounds_resets_context_and_backfills() {
         CONFIG.into(),
         Arc::new(AtomicBool::new(false)),
     )
-    .with_mining_range_id(range_id);
+    .with_mining_arena_id(range_id);
     let provider = MockProvider::new([
         json!({"candidates":[candidate(&expr("to_raw_number(volume)"), &[])]}),
         json!({"candidates":[candidate(&expr("ts_ret(close, 5)"), &[])]}),
@@ -2513,7 +2554,7 @@ fn warmup_growth_across_rounds_resets_context_and_backfills() {
 fn corrupt_or_missing_cas_blob_fails_explicitly() {
     let tmp = Temp::new();
     let data = fixture(&tmp.0.join("data"));
-    let store = FactorStore::open_pool_default(tmp.0.join("corrupt.db")).unwrap();
+    let store = FactorService::open_pool_default(tmp.0.join("corrupt.db")).unwrap();
     let range_id = seed_range(&store, "default", "2024-01-24").id;
     let raw = CONFIG.replace("max_rounds = 2", "max_rounds = 1");
     let cfg = MineConfig::parse_toml(&raw).unwrap();
@@ -2525,7 +2566,7 @@ fn corrupt_or_missing_cas_blob_fails_explicitly() {
         Arc::new(AtomicBool::new(false)),
         RefBackend(&mut backend),
     )
-    .with_mining_range_id(range_id)
+    .with_mining_arena_id(range_id)
     .run(
         &MockProvider::new([json!({"candidates":[candidate(&expr("close"), &[])]})]),
         None,
@@ -2544,7 +2585,7 @@ fn corrupt_or_missing_cas_blob_fails_explicitly() {
         Arc::new(AtomicBool::new(false)),
         RefBackend(&mut backend),
     )
-    .with_mining_range_id(range_id)
+    .with_mining_arena_id(range_id)
     .run(
         &MockProvider::new([json!({"candidates":[candidate(&expr("open"), &[])]})]),
         None,
@@ -2563,11 +2604,11 @@ fn corrupt_or_missing_cas_blob_fails_explicitly() {
 fn dry_run_builds_prompt_without_data_engine() {
     let tmp = Temp::new();
     let data = fixture(&tmp.0.join("data"));
-    let store = FactorStore::open_pool_default(tmp.0.join("dry.db")).unwrap();
+    let store = FactorService::open_pool_default(tmp.0.join("dry.db")).unwrap();
     let range_id = seed_range(&store, "default", "2024-01-24").id;
     let cfg = MineConfig::parse_toml(CONFIG).unwrap();
     let dry = MineOrchestrator::for_dry_run(&store, cfg.clone(), CONFIG.into())
-        .with_mining_range_id(range_id);
+        .with_mining_arena_id(range_id);
     let live = MineOrchestrator::with_local_engine(
         qsuite_data_engine::DataEngine::new(data),
         &store,
@@ -2575,7 +2616,7 @@ fn dry_run_builds_prompt_without_data_engine() {
         CONFIG.into(),
         Arc::new(AtomicBool::new(false)),
     )
-    .with_mining_range_id(range_id);
+    .with_mining_arena_id(range_id);
     assert_eq!(
         dry.build_dry_run_prompt().unwrap(),
         live.build_dry_run_prompt().unwrap()
@@ -2587,7 +2628,7 @@ fn supply_forecast_reports_and_clears_on_completion_and_cancellation() {
     use qsuite_worker_proto::ComputeKind;
     let tmp = Temp::new();
     let data = fixture(&tmp.0.join("data"));
-    let store = FactorStore::open_pool_default(tmp.0.join("supply.db")).unwrap();
+    let store = FactorService::open_pool_default(tmp.0.join("supply.db")).unwrap();
     let range_id = seed_range(&store, "default", "2024-01-24").id;
     let raw = CONFIG.replace("max_rounds = 2", "max_rounds = 1");
     let cfg = MineConfig::parse_toml(&raw).unwrap();
@@ -2606,7 +2647,7 @@ fn supply_forecast_reports_and_clears_on_completion_and_cancellation() {
         Arc::new(AtomicBool::new(false)),
         RefBackend(&mut backend),
     )
-    .with_mining_range_id(range_id)
+    .with_mining_arena_id(range_id)
     .run(
         &MockProvider::new([json!({"candidates":[candidate(&expr("close"), &[])]})]),
         None,
@@ -2623,7 +2664,7 @@ fn supply_forecast_reports_and_clears_on_completion_and_cancellation() {
         Arc::new(AtomicBool::new(false)),
         RefBackend(&mut backend),
     )
-    .with_mining_range_id(range_id)
+    .with_mining_arena_id(range_id)
     .run(
         &MockProvider::new([
             json!({"candidates":[candidate(&expr("to_raw_number(volume)"), &[])]}),
@@ -2658,7 +2699,7 @@ fn supply_forecast_reports_and_clears_on_completion_and_cancellation() {
     spy.lock().unwrap().supply_events.clear();
     let stop = Arc::new(AtomicBool::new(true));
     let _ = MineOrchestrator::new(&store, cfg, raw, stop, RefBackend(&mut backend))
-        .with_mining_range_id(range_id)
+        .with_mining_arena_id(range_id)
         .run(
             &MockProvider::new([json!({"candidates":[candidate(&expr("open"), &[])]})]),
             None,
@@ -2724,7 +2765,7 @@ fn mining_feedback_window_caps_1000_rounds_and_validates_bounds() {
 
     let tmp = Temp::new();
     let data = DataStore::new(tmp.0.join("data"));
-    let store = FactorStore::open_pool_default(tmp.0.join("factors.db")).unwrap();
+    let store = FactorService::open_pool_default(tmp.0.join("factors.db")).unwrap();
     let range_id = seed_range(&store, "default", "2024-01-24").id;
     let raw = CONFIG
         .replace("feedback_window_rounds = 1", "feedback_window_rounds = 3")
@@ -2739,7 +2780,7 @@ fn mining_feedback_window_caps_1000_rounds_and_validates_bounds() {
         raw.clone(),
         stop.clone(),
     )
-    .with_mining_range_id(range_id);
+    .with_mining_arena_id(range_id);
     let summary = miner.run(&provider, None, None).unwrap();
     assert_eq!(summary.rounds_completed, 1000);
     let calls = provider.calls.borrow();
@@ -2769,11 +2810,11 @@ fn mining_feedback_window_caps_1000_rounds_and_validates_bounds() {
         .unwrap()
         .1;
     store
-        .record_mining_message(qsuite_factor_store::CreateMiningMessageInput {
+        .record_mining_message(qsuite_factor_service::CreateMiningMessageInput {
             run_id: summary.run_id,
             round_no: 1001,
             seq: max_seq + 1,
-            role: qsuite_factor_store::MiningMessageRole::Assistant,
+            role: qsuite_factor_service::MiningMessageRole::Assistant,
             content: r#"{"candidates":[]}"#,
             reasoning_content: None,
             parse_error: None,
@@ -2784,7 +2825,7 @@ fn mining_feedback_window_caps_1000_rounds_and_validates_bounds() {
         })
         .unwrap();
     // Bump config_hash to match the extended max_rounds=1001 run record after applying range eval contract.
-    let range = store.get_mining_range(&range_id.to_string()).unwrap().range;
+    let range = store.get_mining_arena(&range_id.to_string()).unwrap().arena;
     next_cfg.eval.start_date = range.start_date;
     next_cfg.eval.end_date = Some(range.end_date);
     next_cfg.eval.universe = range.universe;
@@ -2808,7 +2849,7 @@ fn mining_feedback_window_caps_1000_rounds_and_validates_bounds() {
         next_raw,
         stop,
     )
-    .with_mining_range_id(range_id);
+    .with_mining_arena_id(range_id);
     let summary2 = resumed
         .run(&resume_provider, Some(summary.run_id), None)
         .unwrap();

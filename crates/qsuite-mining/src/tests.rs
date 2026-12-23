@@ -14,7 +14,9 @@ use qsuite_eval::{
     PortfolioMetrics, QuantileBucketMetrics, QuantileSummary, YearlyMetrics,
 };
 use qsuite_factor::{AstComplexity, BuiltinField, ExprKind, FactorSpec, Op, check_factor};
-use qsuite_factor_store::{FactorRecord, FactorSource, FactorStatus, FactorStore, MiningOutcome};
+use qsuite_factor_service::{
+    FactorRecord, FactorService, FactorSource, FactorStatus, MiningOutcome,
+};
 use qsuite_store::DataStore;
 use serde_json::json;
 
@@ -312,10 +314,11 @@ fn factor_record(id: i64, status: FactorStatus) -> FactorRecord {
         description: Some(
             "000300.SH 2018-01-01 /Volumes/TI600 沪深300 涨跌停 limit_up is_st".into(),
         ),
-        kind: qsuite_factor_store::FactorKind::Expr,
-        expr_toml: FORMULA.into(),
+        kind: qsuite_factor_service::FactorKind::Expr,
+        expr_toml: Some(FORMULA.into()),
         expr_hash: "private-expression-hash".into(),
         canonical_hash: None,
+        oriented_canonical_hash: None,
         status,
         status_note: Some("private-status-note".into()),
         source: FactorSource::Manual,
@@ -324,7 +327,6 @@ fn factor_record(id: i64, status: FactorStatus) -> FactorRecord {
         created_at: "2018-01-01".into(),
         updated_at: "2019-02-03".into(),
         parent_ids: vec![739_102],
-        is_composite: false,
     }
 }
 
@@ -341,11 +343,11 @@ fn failed_quality_gate(coverage_ratio: f64, positive_period_ratio: f64) -> Quali
 #[test]
 fn library_coverage_counts_unique_accepted_factors_and_keeps_zeroes() {
     let first = FactorRecord {
-        expr_toml: "[steps]\nfirst = 'abs(close - close)'\noutput = 'abs(first)'".into(),
+        expr_toml: Some("[steps]\nfirst = 'abs(close - close)'\noutput = 'abs(first)'".into()),
         ..factor_record(42, FactorStatus::Accepted)
     };
     let second = FactorRecord {
-        expr_toml: "[steps]\noutput = 'abs(open - limit_up)'".into(),
+        expr_toml: Some("[steps]\noutput = 'abs(open - limit_up)'".into()),
         ..factor_record(43, FactorStatus::Accepted)
     };
     let records = [
@@ -917,7 +919,7 @@ fn inline_keys_do_not_change_resume_hash_or_require_an_environment_variable() {
 struct MiningFixture {
     dir: PathBuf,
     data: DataStore,
-    store: FactorStore,
+    store: FactorService,
 }
 
 impl MiningFixture {
@@ -931,10 +933,10 @@ impl MiningFixture {
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
         let data = DataStore::new(dir.join("data"));
-        let store = FactorStore::open_pool_default(dir.join("factors.db")).unwrap();
+        let store = FactorService::open_pool_default(dir.join("factors.db")).unwrap();
         seed_study(&store, "default");
         store
-            .create_mining_range(qsuite_factor_store::CreateMiningRangeInput {
+            .create_mining_arena(qsuite_factor_service::CreateMiningArenaInput {
                 market: "cn_a",
                 bar_interval: "1d",
                 fee_bps: 0.0,
@@ -1153,7 +1155,7 @@ fn new_mining_run_uses_avoid_list_without_replaying_feedback() {
         WAVE_CONFIG.into(),
         Arc::new(AtomicBool::new(false)),
     )
-    .with_mining_range_id(1);
+    .with_mining_arena_id(1);
     let first = miner.run(&first_provider, None, None).unwrap();
     let attempts = fixture.store.list_mining_attempts(first.run_id).unwrap();
     assert_eq!(attempts[0].outcome, MiningOutcome::QualityFailed);
@@ -1381,7 +1383,7 @@ fn legacy_correlation_labels_remain_readable() {
 #[test]
 fn universe_controls_etf_share_and_sparse_note() {
     let mut record = factor_record(1, FactorStatus::Accepted);
-    record.expr_toml = "[steps]\noutput = 'etf_share'".into();
+    record.expr_toml = Some("[steps]\noutput = 'etf_share'".into());
     for (universe, etf) in [("all-stock", false), ("all-etf", true), (" All-ETF ", true)] {
         let system = build_system_prompt(
             &LlmConfig::default(),
@@ -1445,8 +1447,8 @@ fn opening_lists_use_one_json_line_per_preview() {
     );
 }
 
-fn seed_study(store: &FactorStore, name: &str) -> qsuite_factor_store::StudyRecord {
-    use qsuite_factor_store::*;
+fn seed_study(store: &FactorService, name: &str) -> qsuite_factor_service::StudyRecord {
+    use qsuite_factor_service::*;
     store
         .create_study(CreateStudyInput {
             market: "cn_a",
@@ -1552,4 +1554,37 @@ fn crypto_prompt_is_isolated_from_a_share_fields_and_cs_ops() {
             "unexpected crypto field {forbidden} in cn_a prompt"
         );
     }
+}
+
+#[test]
+fn diversify_avoid_list_rotates_across_dataset_families() {
+    use qsuite_factor_service::RejectedAvoidEntry;
+    let exprs = [
+        "cs_rank(evt_forecast_pchg) + cs_rank(margin_buy)",
+        "margin_balance",
+        "fin_roe",
+        "mf_net_amount",
+        "etf_share",
+        "open",
+        "high",
+        "low",
+    ];
+    let counts = [0usize, 0, 1, 0, 0, 2, 2, 1];
+    let mut entries: Vec<RejectedAvoidEntry> = exprs
+        .into_iter()
+        .zip(counts)
+        .enumerate()
+        .map(|(i, (expr, dup_count))| RejectedAvoidEntry {
+            factor_id: (i as i64) + 1,
+            expr_toml: format!("[steps]\noutput = \"{expr}\""),
+            dup_count,
+            reason: "rejected".into(),
+        })
+        .collect();
+    entries.sort_by_key(|a| std::cmp::Reverse((a.dup_count, a.factor_id)));
+    let ids: Vec<i64> = crate::prompt_memory::diversify_avoid_list(entries, 7)
+        .into_iter()
+        .map(|e| e.factor_id)
+        .collect();
+    assert_eq!(ids, vec![7, 3, 5, 4, 2, 1, 6]);
 }

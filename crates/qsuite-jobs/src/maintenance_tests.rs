@@ -624,7 +624,7 @@ fn in_place_upgrade_and_incremental_backup_preserve_every_referenced_model() {
     sqlite::migrate(
         &mut db,
         "factor",
-        &qsuite_factor_store::FACTOR_MIGRATIONS[..13],
+        &qsuite_factor_service::FACTOR_MIGRATIONS[..13],
     )
     .unwrap();
     sqlite::migrate(
@@ -694,7 +694,7 @@ fn in_place_upgrade_and_incremental_backup_preserve_every_referenced_model() {
     ] {
         assert!(!home.join(retired).exists());
     }
-    let sha = qsuite_factor_store::active_model_blob_hashes_in(&store.pool().read())
+    let sha = qsuite_factor_service::active_model_blob_hashes_in(&store.pool().read())
         .unwrap()
         .pop_first()
         .unwrap();
@@ -799,8 +799,8 @@ fn fingerprint_gc_and_backup_pruning_follow_independent_references() {
         .unwrap();
     let pool = worker.manager.db_pool();
     pool.write_tx(|tx| {
-        tx.execute_batch("INSERT INTO factors(id,kind,expr_toml,expr_hash,source,created_at,updated_at)
-            VALUES(7,'expr','formula','h','manual','d','d')")?;
+        tx.execute_batch("INSERT INTO factors(id,kind,expr_toml,expr_hash,canonical_hash,oriented_canonical_hash,source,created_at,updated_at)
+            VALUES(7,'expr','formula','h','h','h','manual','d','d')")?;
         tx.execute("INSERT INTO factor_fingerprints(factor_id,fp_config_hash,data_latest_date,start_date,end_date,
             universe,neutralize,sample_days,security_count,coverage_ratio,created_at,blob_sha256)
             VALUES(7,'fp','d','s','e','u','sector',1,1,1,'created',?1)", [&sha])?;
@@ -849,8 +849,8 @@ fn backup_blob_pruning_ignores_pre_cas_historical_backups() {
     let pool = worker.manager.db_pool();
     pool.write_tx(|tx| {
         tx.execute_batch(
-            "INSERT INTO factors(id,kind,expr_toml,expr_hash,source,created_at,updated_at)
-             VALUES(9,'expr','formula','h','manual','d','d')",
+            "INSERT INTO factors(id,kind,expr_toml,expr_hash,canonical_hash,oriented_canonical_hash,source,created_at,updated_at)
+             VALUES(9,'expr','formula','h','h','h','manual','d','d')",
         )?;
         tx.execute(
             "INSERT INTO factor_fingerprints(factor_id,fp_config_hash,data_latest_date,start_date,end_date,

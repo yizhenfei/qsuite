@@ -249,7 +249,7 @@ export default function JobsView({
   initialGpId?: number;
   tab: Filter;
   onTabChange: (tab: Filter) => void;
-  onOpenRange: (rangeId: number) => void;
+  onOpenRange: (arenaId: number) => void;
   status?: ServiceStatus;
   pending: number;
   openMaintenance: () => void;
@@ -286,11 +286,11 @@ export default function JobsView({
   useEffect(() => { setPage(0); }, [tab]);
 
   const readRanges = useCallback(
-    (signal: AbortSignal) => api.miningRanges({ market, limit: 200 }, signal),
+    (signal: AbortSignal) => api.miningArenas({ market, limit: 200 }, signal),
     [market],
   );
   const rangesQuery = useQuery(readRanges, { refresh: revision });
-  const allRanges = rangesQuery.data?.items.map((item) => item.range) ?? [];
+  const allRanges = rangesQuery.data?.items.map((item) => item.arena) ?? [];
   const activeRanges = allRanges.filter((r) => r.status === 'active');
   const rangeMap = new Map(allRanges.map((r) => [r.id, r]));
 
@@ -301,7 +301,7 @@ export default function JobsView({
         if (controller.signal.aborted) return;
         setKind('all');
         onTabChange(gpTab(detail.run.status));
-        setGpRangeId(detail.run.mining_range_id);
+        setGpRangeId(detail.run.mining_arena_id);
         setGpId(detail.run.task_id);
       }).catch(() => { if (!controller.signal.aborted) notify('无法加载 GP 演化任务'); });
     } else if (initialRunId && rangeFilter) {
@@ -309,7 +309,7 @@ export default function JobsView({
         if (controller.signal.aborted) return;
         setKind('all');
         onTabChange(runTab(detail));
-        setGruRangeId(detail.mining_range_id ?? rangeFilter);
+        setGruRangeId(detail.mining_arena_id ?? rangeFilter);
         setGruId(detail.id);
       }).catch(() => { if (!controller.signal.aborted) notify('无法加载 GRU 挖掘任务'); });
     } else if (initialJobId) {
@@ -324,14 +324,14 @@ export default function JobsView({
   }, [initialJobId, initialRunId, initialGpId, rangeFilter]);
 
   const readRuns = useCallback(
-    (signal: AbortSignal) => api.allRangeGruRuns({ market, mining_range_id: rangeFilter }, signal),
+    (signal: AbortSignal) => api.allRangeGruRuns({ market, mining_arena_id: rangeFilter }, signal),
     [market, rangeFilter],
   );
   const runs = useQuery(readRuns, { refresh: revision, interval: 3000, enabled: kind === 'all' || kind === 'gru' });
   const gru = kind === 'all' || kind === 'gru' ? runs.data ?? [] : [];
 
   const readGpRuns = useCallback(
-    (signal: AbortSignal) => api.allGpRuns({ market, range_id: rangeFilter, limit: 200 }, signal),
+    (signal: AbortSignal) => api.allGpRuns({ market, arena_id: rangeFilter, limit: 200 }, signal),
     [market, rangeFilter],
   );
   const gpEnabled = market === 'cn_a' && (kind === 'all' || kind === 'gp');
@@ -508,10 +508,10 @@ export default function JobsView({
           </tr></thead>
           <tbody>
             {gruPage.map((run) => {
-              const r = run.mining_range_id != null ? rangeMap.get(run.mining_range_id) : undefined;
+              const r = run.mining_arena_id != null ? rangeMap.get(run.mining_arena_id) : undefined;
               return (
                 <tr key={'gru-' + run.id} className="clickable-row" onClick={() => {
-                  setGruRangeId(run.mining_range_id ?? undefined);
+                  setGruRangeId(run.mining_arena_id ?? undefined);
                   setGruId(run.id);
                 }}>
                   <td className="job-name">
@@ -519,9 +519,9 @@ export default function JobsView({
                     <time className="mono muted" dateTime={run.started_at}>{dateLabel(run.started_at)}</time>
                   </td>
                   <td onClick={(e) => e.stopPropagation()}>
-                    {run.mining_range_id != null ? (
-                      <button type="button" className="text-button muted" onClick={() => onOpenRange(run.mining_range_id!)}>
-                        {r?.name ?? `靶场 #${run.mining_range_id}`}
+                    {run.mining_arena_id != null ? (
+                      <button type="button" className="text-button muted" onClick={() => onOpenRange(run.mining_arena_id!)}>
+                        {r?.name ?? `靶场 #${run.mining_arena_id}`}
                       </button>
                     ) : '—'}
                   </td>
@@ -541,7 +541,7 @@ export default function JobsView({
                 : statuses[run.status];
               return (
                 <tr key={'gp-' + run.task_id} className="clickable-row" onClick={() => {
-                  setGpRangeId(run.mining_range_id);
+                  setGpRangeId(run.mining_arena_id);
                   setGpId(run.task_id);
                 }}>
                   <td className="job-name">
@@ -553,8 +553,8 @@ export default function JobsView({
                     <time className="mono muted" dateTime={run.created_at}>{dateLabel(run.created_at)}</time>
                   </td>
                   <td onClick={(e) => e.stopPropagation()}>
-                    <button type="button" className="text-button muted" onClick={() => onOpenRange(run.mining_range_id)}>
-                      {run.mining_range_name || rangeMap.get(run.mining_range_id)?.name || `靶场 #${run.mining_range_id}`}
+                    <button type="button" className="text-button muted" onClick={() => onOpenRange(run.mining_arena_id)}>
+                      {run.mining_arena_name || rangeMap.get(run.mining_arena_id)?.name || `靶场 #${run.mining_arena_id}`}
                     </button>
                   </td>
                   {visible.map(({ key }) => (
@@ -573,7 +573,7 @@ export default function JobsView({
                 : (llmEnabled && jobs.error) || ((kind === 'all' || kind === 'gru') && runs.error) || (gpEnabled && gpRunsQuery.error) ? '任务列表暂不可用' : '当前筛选下暂无挖掘任务'}
             </Empty></td></tr>}
             {items.map((job) => {
-              const r = rangeMap.get(job.mining_range_id);
+              const r = rangeMap.get(job.mining_arena_id);
               return (
                 <tr key={job.id} className="clickable-row" onClick={() => setSelected(job)}>
                   <td className="job-name">
@@ -593,8 +593,8 @@ export default function JobsView({
                     </div>
                   </td>
                   <td onClick={(e) => e.stopPropagation()}>
-                    <button type="button" className="text-button muted" onClick={() => onOpenRange(job.mining_range_id)}>
-                      {r?.name ?? `靶场 #${job.mining_range_id}`}
+                    <button type="button" className="text-button muted" onClick={() => onOpenRange(job.mining_arena_id)}>
+                      {r?.name ?? `靶场 #${job.mining_arena_id}`}
                     </button>
                   </td>
                   {visible.map(({ key }) => <td key={key} className={columnSpecs[key].numeric ? 'numeric' : undefined}>{renderCell(job, key, usdToCny)}</td>)}
@@ -629,7 +629,7 @@ export default function JobsView({
       {gpId !== undefined && gpRangeId !== undefined && (
         <GpRunDrawer
           id={gpId}
-          rangeId={gpRangeId}
+          arenaId={gpRangeId}
           notify={notify}
           onClose={() => { setGpId(undefined); setGpRangeId(undefined); }}
           onChanged={refresh}
@@ -644,7 +644,7 @@ export default function JobsView({
             setCreatingGp(false);
             setKind('gp');
             selectFilter(gpTab(run.status));
-            setGpRangeId(run.mining_range_id);
+            setGpRangeId(run.mining_arena_id);
             setGpId(run.task_id);
             refresh();
           }}
@@ -653,7 +653,7 @@ export default function JobsView({
       {gruId !== undefined && gruRangeId !== undefined && (
         <GruRunDrawer
           id={gruId}
-          rangeId={gruRangeId}
+          arenaId={gruRangeId}
           canEdit={false}
           notify={notify}
           onClose={() => { setGruId(undefined); setGruRangeId(undefined); }}
@@ -670,7 +670,7 @@ export default function JobsView({
             setKind('gru');
             selectFilter(runTab(run));
             createdGruRef.current = run.id;
-            setGruRangeId(run.mining_range_id ?? undefined);
+            setGruRangeId(run.mining_arena_id ?? undefined);
             setGruId(run.id);
             refresh();
           }}

@@ -7,7 +7,7 @@ import type {
   GpMiningRunRecord,
   GpSeedMode,
   GpSeedSource,
-  MiningRangeRecord,
+  MiningArenaRecord,
 } from '../api/types';
 import { factorName } from './FactorDrawer';
 import { execPriceLabel, neutralizeLabel, useStudyLabels } from './studyLabels';
@@ -139,11 +139,11 @@ function parseWindowGrid(raw: string): number[] {
 }
 
 function SeedFactorPicker({
-  rangeId,
+  arenaId,
   selectedIds,
   onToggle,
 }: {
-  rangeId: number;
+  arenaId: number;
   selectedIds: number[];
   onToggle: (id: number) => void;
 }) {
@@ -152,8 +152,8 @@ function SeedFactorPicker({
   const [page, setPage] = useState(0);
 
   const read = useCallback(
-    (signal: AbortSignal) => api.miningRangeFactors(
-      rangeId,
+    (signal: AbortSignal) => api.miningArenaFactors(
+      arenaId,
       {
         status: 'accepted',
         kind: 'expr',
@@ -163,7 +163,7 @@ function SeedFactorPicker({
       },
       signal,
     ),
-    [rangeId, q, page],
+    [arenaId, q, page],
   );
   const query = useQuery(read);
   const items = query.data?.items ?? [];
@@ -254,8 +254,8 @@ export default function NewGpRunModal({
   onClose,
   onCreated,
 }: {
-  range?: MiningRangeRecord;
-  ranges?: MiningRangeRecord[];
+  range?: MiningArenaRecord;
+  ranges?: MiningArenaRecord[];
   onClose: () => void;
   onCreated: (run: GpMiningRunRecord) => void;
 }) {
@@ -360,7 +360,7 @@ export default function NewGpRunModal({
       cfg.dedup_gate.coarse_margin = Number(coarseMargin);
 
       setBusy(true);
-      const created = await api.startRangeGpRun(targetRange.id, {
+      const created = await api.startArenaGpRun(targetRange.id, {
         name: name.trim() || undefined,
         config: cfg,
       });
@@ -482,7 +482,7 @@ export default function NewGpRunModal({
               </div>
               {seedSource === 'explicit' && targetRange && (
                 <SeedFactorPicker
-                  rangeId={targetRange.id}
+                  arenaId={targetRange.id}
                   selectedIds={seedFactorIds}
                   onToggle={toggleSeedFactor}
                 />

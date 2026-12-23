@@ -486,10 +486,10 @@ impl ComputeRequest {
     }
     pub fn requires_lightgbm(&self) -> bool {
         use qsuite_factor_types::combine::CombineModelKind;
-        let source_needs_lgbm = |s: &WireBacktestFactorSource| {
+        let source_needs_lgbm = |s: &WireFactorSource| {
             matches!(
                 s,
-                WireBacktestFactorSource::Combine {
+                WireFactorSource::Combine {
                     model_kind: CombineModelKind::Lgbm,
                     ..
                 }
@@ -988,7 +988,7 @@ pub struct FinalizeGruRequest {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum GruReference {
     Cached(WireFingerprint),
-    Source(Box<WireBacktestFactorSource>),
+    Source(Box<WireFactorSource>),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -1002,19 +1002,19 @@ pub struct SignedCorrPair {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum GruEvalTask {
     Prepare,
-    Evaluate(Box<WireBacktestFactorSource>),
+    Evaluate(Box<WireFactorSource>),
     Screen {
         candidate: WireFingerprint,
         threshold: f64,
         history: Vec<(i64, GruReference)>,
     },
     Exact {
-        candidate: Box<WireBacktestFactorSource>,
-        history: Vec<(i64, WireBacktestFactorSource)>,
+        candidate: Box<WireFactorSource>,
+        history: Vec<(i64, WireFactorSource)>,
     },
     CorrMatrix {
-        queries: Vec<(i64, WireBacktestFactorSource)>,
-        targets: Vec<(i64, WireBacktestFactorSource)>,
+        queries: Vec<(i64, WireFactorSource)>,
+        targets: Vec<(i64, WireFactorSource)>,
     },
 }
 
@@ -1390,31 +1390,46 @@ impl WorkerToMaster {
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+fn default_cn_a_market() -> qsuite_core::MarketDomain {
+    qsuite_core::MarketDomain::CnA
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PrepareCurationRequest {
-    #[serde(default, with = "qsuite_eval::optional_display")]
-    pub stock_anchor_start: Option<TradeDate>,
-    #[serde(default, with = "qsuite_eval::optional_display")]
-    pub stock_anchor_end: Option<TradeDate>,
-    #[serde(default, with = "qsuite_eval::optional_display")]
-    pub etf_anchor_start: Option<TradeDate>,
-    #[serde(default, with = "qsuite_eval::optional_display")]
-    pub etf_anchor_end: Option<TradeDate>,
+    #[serde(default = "default_cn_a_market", with = "qsuite_eval::display_serde")]
+    pub market: qsuite_core::MarketDomain,
+    #[serde(default)]
+    pub anchor_config: qsuite_factor_types::CurationAnchorConfig,
+}
+impl Default for PrepareCurationRequest {
+    fn default() -> Self {
+        Self {
+            market: qsuite_core::MarketDomain::CnA,
+            anchor_config: qsuite_factor_types::CurationAnchorConfig::default(),
+        }
+    }
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PreparedCurationAxis {
+    pub cfg: EvalConfig,
+    #[serde(with = "qsuite_eval::display_serde")]
+    pub start: TradeDate,
+    #[serde(with = "qsuite_eval::display_serde")]
+    pub end: TradeDate,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fp_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub panel_scope: Option<String>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PrepareCurationOutput {
-    pub stock_cfg: EvalConfig,
-    #[serde(with = "qsuite_eval::display_serde")]
-    pub stock_start: TradeDate,
-    #[serde(with = "qsuite_eval::display_serde")]
-    pub stock_end: TradeDate,
-    pub stock_fp_hash: String,
-    pub stock_panel_scope: String,
-    pub etf_cfg: EvalConfig,
-    #[serde(with = "qsuite_eval::display_serde")]
-    pub etf_start: TradeDate,
-    #[serde(with = "qsuite_eval::display_serde")]
-    pub etf_end: TradeDate,
+    #[serde(default = "default_cn_a_market", with = "qsuite_eval::display_serde")]
+    pub market: qsuite_core::MarketDomain,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stock: Option<PreparedCurationAxis>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub etf: Option<PreparedCurationAxis>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crypto_window: Option<qsuite_factor_types::CurationAnchorWindow>,
 }
 fn default_true() -> bool {
     true
@@ -1430,6 +1445,8 @@ pub struct CurateScreenBatch {
     pub bucket_key: Option<String>,
     #[serde(default = "default_true")]
     pub include_intra_candidates: bool,
+    #[serde(default)]
+    pub signed: bool,
     pub scope: ScreenScope,
     pub fp_config_hash: String,
     pub threshold: f64,
@@ -1473,6 +1490,8 @@ pub enum CurateScreenOutput {
 pub struct CoarseMatchWire {
     pub id: i64,
     pub approx_abs_corr: f64,
+    #[serde(default)]
+    pub approx_corr: f64,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CurateInspectBatch {
@@ -1486,7 +1505,6 @@ pub struct CurateInspectItem {
     pub factor_id: i64,
     pub expr_toml: String,
     pub forced: bool,
-    pub shortcut: bool,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CurateInspectOutput {
@@ -1501,17 +1519,16 @@ pub enum CurateHealthVerdict {
     Keep,
     LowCoverage,
     DegenerateTies,
-    UntradableFlicker,
-    EmpiricalDeadwood,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CurateInspectResult {
     pub factor_id: i64,
     pub verdict: CurateHealthVerdict,
+    #[serde(default)]
+    pub sparse_input_exempt: bool,
     pub coverage_ratio: f64,
     pub max_tie_ratio: f64,
     pub rank_autocorr_1d: Option<f64>,
-    pub anchor_max_abs_ic: f64,
     pub fingerprint: Option<WireFingerprint>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1575,7 +1592,7 @@ use qsuite_factor_types::combine::FeaturePreprocess;
 use rust_decimal::Decimal;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[allow(clippy::large_enum_variant)]
-pub enum WireBacktestFactorSource {
+pub enum WireFactorSource {
     Expr {
         expr_toml: String,
     },
@@ -1618,7 +1635,7 @@ pub enum WireBacktestFactorSource {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WireBacktestFactor {
     pub slots: Vec<String>,
-    pub source: WireBacktestFactorSource,
+    pub source: WireFactorSource,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RunBacktestRequest {
@@ -1718,7 +1735,7 @@ pub struct ExportFactorScoresRequest {
     #[serde(default, with = "qsuite_eval::optional_display")]
     pub study_benchmark: Option<SecurityId>,
     pub study_min_list_days: i32,
-    pub source: WireBacktestFactorSource,
+    pub source: WireFactorSource,
     pub top_k: u32,
     pub bottom_k: u32,
     pub format: ExportScoreFormat,
@@ -1778,7 +1795,7 @@ fn signal_affinity_scope(
     study_universe: &UniverseSpec,
     study_benchmark: Option<SecurityId>,
     study_min_list_days: i32,
-    source: &WireBacktestFactorSource,
+    source: &WireFactorSource,
 ) -> String {
     let end = end_date.map_or_else(|| "latest".to_owned(), |d| d.to_string());
     use sha2::{Digest, Sha256};
@@ -1788,7 +1805,7 @@ fn signal_affinity_scope(
         h.update(bytes);
     };
     match source {
-        WireBacktestFactorSource::Expr { expr_toml } => {
+        WireFactorSource::Expr { expr_toml } => {
             feed(&mut h, b"expr");
             feed(&mut h, expr_toml.as_bytes());
             feed(
@@ -1806,7 +1823,7 @@ fn signal_affinity_scope(
             );
             feed(&mut h, &study_min_list_days.to_le_bytes());
         }
-        WireBacktestFactorSource::Combine {
+        WireFactorSource::Combine {
             model_kind,
             preprocess,
             sampling,
@@ -1878,7 +1895,7 @@ fn signal_affinity_scope(
             }
             feed(&mut h, model_sha256.as_bytes());
         }
-        WireBacktestFactorSource::Gru {
+        WireFactorSource::Gru {
             spec_hash,
             train_universe,
             train_benchmark,
@@ -2029,7 +2046,7 @@ impl RunBacktestRequest {
             .find(|f| {
                 matches!(
                     f.source,
-                    WireBacktestFactorSource::Combine { .. } | WireBacktestFactorSource::Gru { .. }
+                    WireFactorSource::Combine { .. } | WireFactorSource::Gru { .. }
                 )
             })
             .or_else(|| self.mounted_factors.first());
@@ -2043,7 +2060,7 @@ impl RunBacktestRequest {
             h.update(bytes);
         };
         match &factor.source {
-            WireBacktestFactorSource::Expr { expr_toml } => {
+            WireFactorSource::Expr { expr_toml } => {
                 feed(&mut h, b"expr");
                 feed(&mut h, expr_toml.as_bytes());
                 feed(
@@ -2060,7 +2077,7 @@ impl RunBacktestRequest {
                 );
                 h.update(self.study_min_list_days.to_le_bytes());
             }
-            WireBacktestFactorSource::Combine {
+            WireFactorSource::Combine {
                 model_kind,
                 preprocess,
                 sampling,
@@ -2125,7 +2142,7 @@ impl RunBacktestRequest {
                 }
                 feed(&mut h, model_sha256.as_bytes());
             }
-            WireBacktestFactorSource::Gru {
+            WireFactorSource::Gru {
                 spec_hash,
                 train_universe,
                 train_benchmark,
@@ -2449,7 +2466,7 @@ fn gru_device_and_lightgbm_requirements() {
     }
     let req = ComputeRequest::EvalGru(EvalGruRequest {
         task: GruEvalTask::Exact {
-            candidate: Box::new(WireBacktestFactorSource::Gru {
+            candidate: Box::new(WireFactorSource::Gru {
                 spec_hash: "hash".into(),
                 train_universe: eval.universe.clone(),
                 train_benchmark: eval.resolved_benchmark(),
@@ -2461,7 +2478,7 @@ fn gru_device_and_lightgbm_requirements() {
             }),
             history: vec![(
                 1,
-                WireBacktestFactorSource::Combine {
+                WireFactorSource::Combine {
                     model_kind: qsuite_factor_types::combine::CombineModelKind::Lgbm,
                     preprocess: FeaturePreprocess::CsZscore,
                     sampling: None,
@@ -2615,7 +2632,7 @@ fn backtest_affinity_scope_matches_and_distinguishes_factors() {
     let mut with_expr_a = base.clone();
     with_expr_a.mounted_factors.push(WireBacktestFactor {
         slots: vec!["alpha".into()],
-        source: WireBacktestFactorSource::Expr {
+        source: WireFactorSource::Expr {
             expr_toml: "[steps]\noutput = 'close'".into(),
         },
     });
@@ -2631,7 +2648,7 @@ fn backtest_affinity_scope_matches_and_distinguishes_factors() {
     );
 
     let mut with_expr_c = with_expr_a.clone();
-    with_expr_c.mounted_factors[0].source = WireBacktestFactorSource::Expr {
+    with_expr_c.mounted_factors[0].source = WireFactorSource::Expr {
         expr_toml: "[steps]\noutput = 'open'".into(),
     };
     assert_ne!(with_expr_a.affinity_scope(), with_expr_c.affinity_scope());
@@ -2640,7 +2657,7 @@ fn backtest_affinity_scope_matches_and_distinguishes_factors() {
     let mut with_lgbm = with_expr_a.clone();
     with_lgbm.mounted_factors.push(WireBacktestFactor {
         slots: vec!["combo".into()],
-        source: WireBacktestFactorSource::Combine {
+        source: WireFactorSource::Combine {
             model_kind: qsuite_factor_types::combine::CombineModelKind::Lgbm,
             preprocess: FeaturePreprocess::CsRank,
             sampling: None,
@@ -2660,7 +2677,7 @@ fn backtest_affinity_scope_matches_and_distinguishes_factors() {
     assert_ne!(with_expr_a.affinity_scope(), with_lgbm.affinity_scope());
 
     let mut with_lgbm_ctx = with_lgbm.clone();
-    if let WireBacktestFactorSource::Combine {
+    if let WireFactorSource::Combine {
         extra_exprs,
         ts_norm_window,
         ts_zscore_col_indices,
@@ -2673,7 +2690,7 @@ fn backtest_affinity_scope_matches_and_distinguishes_factors() {
     }
     assert_ne!(with_lgbm.affinity_scope(), with_lgbm_ctx.affinity_scope());
     let mut with_lgbm_ctx_win = with_lgbm_ctx.clone();
-    if let WireBacktestFactorSource::Combine { ts_norm_window, .. } =
+    if let WireFactorSource::Combine { ts_norm_window, .. } =
         &mut with_lgbm_ctx_win.mounted_factors[1].source
     {
         *ts_norm_window = Some(120);
@@ -2793,7 +2810,7 @@ fn model_attachments_omit_inline_payloads_and_hash_content_not_offset() {
             mounted_factors: vec![
                 WireBacktestFactor {
                     slots: vec!["a".into()],
-                    source: WireBacktestFactorSource::Combine {
+                    source: WireFactorSource::Combine {
                         model_kind: qsuite_factor_types::combine::CombineModelKind::Lgbm,
                         preprocess: FeaturePreprocess::CsRank,
                         sampling: None,
@@ -2812,7 +2829,7 @@ fn model_attachments_omit_inline_payloads_and_hash_content_not_offset() {
                 },
                 WireBacktestFactor {
                     slots: vec!["b".into()],
-                    source: WireBacktestFactorSource::Gru {
+                    source: WireFactorSource::Gru {
                         spec_hash: "gru-spec".into(),
                         train_universe: UniverseSpec::AllStock,
                         train_benchmark: "000300.SH".parse().unwrap(),
@@ -3012,7 +3029,7 @@ fn combine_affinity_scope_tracks_winsor_clip_sigma() {
     let start = TradeDate::from_ymd(2024, 1, 2).unwrap();
     let end = TradeDate::from_ymd(2024, 1, 10).unwrap();
     let bench: SecurityId = "000300.SH".parse().unwrap();
-    let mk_source = |sigma: Option<f64>| WireBacktestFactorSource::Combine {
+    let mk_source = |sigma: Option<f64>| WireFactorSource::Combine {
         model_kind: qsuite_factor_types::combine::CombineModelKind::Linear,
         preprocess: FeaturePreprocess::CsZscore,
         sampling: None,

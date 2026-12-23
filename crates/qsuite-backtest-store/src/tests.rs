@@ -8,7 +8,7 @@ use std::{
 };
 
 use qsuite_core::TradeDate;
-use qsuite_factor_store::{CreateFactorInput, CreateMiningRunInput, FactorSource, FactorStore};
+use qsuite_factor_service::{CreateMiningRunInput, FactorService};
 use qsuite_factor_types::backtest::{
     BacktestMetrics, BacktestRunInput, DailyEquityRow, StoredTradeInput,
 };
@@ -150,19 +150,42 @@ fn result() -> BacktestRunInput {
     }
 }
 
-fn create_factor(store: &FactorStore, name: &str, formula: &str, parents: &[String]) -> i64 {
-    store
-        .create_factor(CreateFactorInput {
-            expr_toml: formula,
+fn create_factor(store: &FactorService, name: &str, formula: &str, parents: &[String]) -> i64 {
+    let checked = qsuite_factor::compile_expr(qsuite_core::MarketDomain::CnA, formula).unwrap();
+    let parent_ids: Vec<i64> = parents
+        .iter()
+        .map(|p| {
+            store
+                .resolve_factor_id(qsuite_core::MarketDomain::CnA, p)
+                .unwrap()
+        })
+        .collect();
+    let outcome = store
+        .create_factor(qsuite_factor_service::CreateFactorCmd {
+            market: qsuite_core::MarketDomain::CnA,
             name: Some(name),
             description: Some("factor from test"),
-            parents,
-            source: FactorSource::Manual,
-            source_model: None,
-            is_composite: false,
+            definition: qsuite_factor_service::FactorDefinition::Expr {
+                checked: &checked,
+                parents: &parent_ids,
+            },
+            origin: qsuite_factor_service::FactorCreateOrigin::Manual { watermark: None },
+            on_duplicate: qsuite_factor_service::DuplicatePolicy::RejectExisting,
         })
-        .unwrap()
-        .id
+        .unwrap();
+    let id = match outcome {
+        qsuite_factor_service::CreateFactorOutcome::Created { factor }
+        | qsuite_factor_service::CreateFactorOutcome::ReusedExisting { factor, .. } => factor.id,
+    };
+    let study_id = store.resolve_study(None).unwrap().id;
+    store
+        .attach_factor_to_study(
+            study_id,
+            id,
+            qsuite_factor_service::StudyFactorOrigin::Manual,
+        )
+        .unwrap();
+    id
 }
 
 #[test]
@@ -170,7 +193,7 @@ fn both_stores_can_write_after_initializing_in_either_order() {
     for factors_first in [true, false] {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("db/qsuite.db");
-        let factors = FactorStore::open_pool_default(&path).unwrap();
+        let factors = FactorService::open_pool_default(&path).unwrap();
         let create_price = || {
             seed_study(&factors, "default");
             create_factor(&factors, "price", "[steps]\noutput = 'close'", &[])
@@ -214,10 +237,10 @@ const WRITES: usize = 32;
 const FACTOR_PROCESS_DB: &str = "QSUITE_TEST_FACTOR_PROCESS_DB";
 
 fn write_mining_runs(path: &Path, model: &str) {
-    let store = FactorStore::open_pool_default(path).unwrap();
+    let store = FactorService::open_pool_default(path).unwrap();
     for _ in 0..WRITES {
         store
-            .create_mining_run_in_range(
+            .create_mining_run_in_arena(
                 1,
                 CreateMiningRunInput {
                     model,
@@ -245,10 +268,10 @@ fn concurrent_readers_and_stores_share_one_database() {
     let path = layout.db_path();
     let jobs = JobManager::new(JobsConfig::new(layout)).unwrap();
     let backtests = BacktestStore::open_cli(&path).unwrap();
-    let factors = FactorStore::open_pool_default(&path).unwrap();
+    let factors = FactorService::open_pool_default(&path).unwrap();
     seed_study(&factors, "default");
     let range = factors
-        .create_mining_range(qsuite_factor_store::CreateMiningRangeInput {
+        .create_mining_arena(qsuite_factor_service::CreateMiningArenaInput {
             market: "cn_a",
             bar_interval: "1d",
             fee_bps: 0.0,
@@ -305,7 +328,7 @@ fn concurrent_readers_and_stores_share_one_database() {
                     let title = format!("job {worker}/{index}");
                     let job = jobs
                         .submit_mining_job(SubmitMiningJobRequest {
-                            mining_range_id: range.id,
+                            mining_arena_id: range.id,
                             title: Some(title.clone()),
                             config_toml: Some("[llm]".into()),
                             config_path: None,
@@ -497,8 +520,8 @@ fn rejects_unsupported_versions() {
     ));
 }
 
-fn seed_study(store: &FactorStore, name: &str) -> qsuite_factor_store::StudyRecord {
-    use qsuite_factor_store::*;
+fn seed_study(store: &FactorService, name: &str) -> qsuite_factor_service::StudyRecord {
+    use qsuite_factor_service::*;
     store
         .create_study(CreateStudyInput {
             market: "cn_a",
@@ -796,7 +819,7 @@ fn v11_to_v12_migration_backfills_phase_group_id() {
     let mut conn = Connection::open_in_memory().unwrap();
     conn.pragma_update(None, "foreign_keys", true).unwrap();
     qsuite_storage::tasks::migrate_task_schema(&mut conn).unwrap();
-    qsuite_factor_store::migrate_factor_schema(&mut conn).unwrap();
+    qsuite_factor_service::migrate_factor_schema(&mut conn).unwrap();
     qsuite_storage::sqlite::migrate_with(
         &mut conn,
         "backtest",

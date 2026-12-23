@@ -1,7 +1,7 @@
 use super::{
     ApiError, ApiJson, ApiPath, ApiQuery, AuthPrincipal, Extension, JobManager, JobsError, Json,
-    Router, State, StatusCode, StudyRecord, StudyStatus, Value, WaitQuery, blocking, factor_store,
-    get, json, mining::LogQuery, page_limit, post, reject_wait, sanitize_error_opt,
+    Router, State, StatusCode, StudyRecord, StudyStatus, Value, WaitQuery, blocking,
+    factor_service, get, json, mining::LogQuery, page_limit, post, reject_wait, sanitize_error_opt,
 };
 use qsuite_backtest_store::{
     BacktestCompareItem, BacktestExperimentPage, BacktestExperimentSort, BacktestListFilter,
@@ -11,7 +11,7 @@ use qsuite_backtest_store::{
     HoldoutBacktestPairPage, ListHoldoutBacktestsQuery, ResolvedBacktestTarget,
     UpdateBacktestMetaInput,
 };
-use qsuite_factor_store::PhaseKind;
+use qsuite_factor_service::PhaseKind;
 use qsuite_jobs::{
     BacktestReport, BacktestReportOptions, CompareTargetsRequest, DEFAULT_TOP_DD, LogChunk,
 };
@@ -88,7 +88,7 @@ async fn in_study<T: Send + 'static>(
     work: impl FnOnce(BacktestStore, StudyRecord) -> qsuite_jobs::Result<T> + Send + 'static,
 ) -> Result<Json<T>, ApiError> {
     blocking(move || {
-        let study = factor_store(&manager).resolve_study(Some(&target))?;
+        let study = factor_service(&manager).resolve_study(Some(&target))?;
         work(manager.backtest_store(), study).map(Json)
     })
     .await
@@ -745,7 +745,7 @@ async fn delete(
 ) -> Result<Json<Value>, ApiError> {
     blocking(move || {
         manager.db_pool().write_tx(|tx| {
-            let study = qsuite_factor_store::FactorStore::resolve_study_in(tx, Some(&target))?;
+            let study = qsuite_factor_service::FactorService::resolve_study_in(tx, Some(&target))?;
             if study.status != StudyStatus::Active {
                 return Err(JobsError::Conflict(
                     "课题已结束或已作废，不可删除回测记录".into(),

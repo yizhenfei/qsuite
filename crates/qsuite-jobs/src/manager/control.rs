@@ -206,7 +206,7 @@ pub struct TaskViewDto {
     pub kind: TaskKind,
     pub title: String,
     pub study_id: Option<i64>,
-    pub mining_range_id: Option<i64>,
+    pub mining_arena_id: Option<i64>,
     pub scope_kind: &'static str,
     pub scope_id: Option<i64>,
     pub scope_name: Option<String>,
@@ -391,8 +391,8 @@ fn parse_obj(raw: Option<String>) -> Value {
         .unwrap_or_else(|| json!({}))
 }
 
-const TASK_FROM: &str = "FROM tasks t LEFT JOIN task_stats s USING(task_id) LEFT JOIN jobs j USING(task_id) LEFT JOIN gru_mining_runs g USING(task_id) LEFT JOIN gp_mining_runs gpr USING(task_id) LEFT JOIN factor_eval_tasks fe USING(task_id) LEFT JOIN curation_tasks ct ON ct.task_id=t.task_id LEFT JOIN studies st ON st.id=t.study_id LEFT JOIN mining_ranges mr ON mr.id=coalesce(j.mining_range_id,g.mining_range_id,gpr.mining_range_id,fe.mining_range_id)";
-const TASK: &str = "SELECT t.task_id,t.kind,t.title,t.study_id,coalesce(j.mining_range_id,g.mining_range_id,gpr.mining_range_id,fe.mining_range_id) mining_range_id,st.name study_name,mr.name range_name,t.source_task_id,t.submitted_by,t.priority,t.status,t.stage,t.wait_reason,t.wait_started_at,t.progress_done,t.progress_total,t.progress_unit,t.run_epoch,t.state_version,t.stop_reason,t.error_message,t.created_at,t.started_at,t.finished_at,t.updated_at,coalesce(s.total_core_secs,0) total_core_secs,coalesce(s.stage_durations_json,'{}') stage_durations_json,coalesce(s.biz_counters_json,'{}') biz_counters_json,coalesce(s.llm_input_tokens,0) llm_input_tokens,coalesce(s.llm_output_tokens,0) llm_output_tokens,coalesce(s.llm_cost_usd,'0') llm_cost_usd,j.total_cost job_total_cost,j.currency job_currency,ct.params_json curation_params_json,ct.summary_json curation_summary_json,ct.active_ms curation_active_ms,json_extract(fe.request_json, '$.kind') fe_request_kind,(SELECT r.id FROM backtest_tasks bt JOIN backtest_runs r ON r.id=bt.run_id WHERE t.kind='backtest' AND bt.task_id=t.task_id) bt_run_id,(SELECT fst.set_id FROM study_factor_set_tasks fst WHERE t.kind='factor_set' AND fst.task_id=t.task_id) fs_set_id FROM tasks t LEFT JOIN task_stats s USING(task_id) LEFT JOIN jobs j USING(task_id) LEFT JOIN gru_mining_runs g USING(task_id) LEFT JOIN gp_mining_runs gpr USING(task_id) LEFT JOIN factor_eval_tasks fe USING(task_id) LEFT JOIN curation_tasks ct ON ct.task_id=t.task_id LEFT JOIN studies st ON st.id=t.study_id LEFT JOIN mining_ranges mr ON mr.id=coalesce(j.mining_range_id,g.mining_range_id,gpr.mining_range_id,fe.mining_range_id)";
+const TASK_FROM: &str = "FROM tasks t LEFT JOIN task_stats s USING(task_id) LEFT JOIN jobs j USING(task_id) LEFT JOIN gru_mining_runs g USING(task_id) LEFT JOIN gp_mining_runs gpr USING(task_id) LEFT JOIN factor_eval_tasks fe USING(task_id) LEFT JOIN curation_tasks ct ON ct.task_id=t.task_id LEFT JOIN studies st ON st.id=t.study_id LEFT JOIN mining_arenas mr ON mr.id=coalesce(j.mining_arena_id,g.mining_arena_id,gpr.mining_arena_id,fe.mining_arena_id)";
+const TASK: &str = "SELECT t.task_id,t.kind,t.title,t.study_id,coalesce(j.mining_arena_id,g.mining_arena_id,gpr.mining_arena_id,fe.mining_arena_id) mining_arena_id,st.name study_name,mr.name arena_name,t.source_task_id,t.submitted_by,t.priority,t.status,t.stage,t.wait_reason,t.wait_started_at,t.progress_done,t.progress_total,t.progress_unit,t.run_epoch,t.state_version,t.stop_reason,t.error_message,t.created_at,t.started_at,t.finished_at,t.updated_at,coalesce(s.total_core_secs,0) total_core_secs,coalesce(s.stage_durations_json,'{}') stage_durations_json,coalesce(s.biz_counters_json,'{}') biz_counters_json,coalesce(s.llm_input_tokens,0) llm_input_tokens,coalesce(s.llm_output_tokens,0) llm_output_tokens,coalesce(s.llm_cost_usd,'0') llm_cost_usd,j.total_cost job_total_cost,j.currency job_currency,ct.params_json curation_params_json,ct.summary_json curation_summary_json,ct.active_ms curation_active_ms,json_extract(fe.request_json, '$.kind') fe_request_kind,(SELECT r.id FROM backtest_tasks bt JOIN backtest_runs r ON r.id=bt.run_id WHERE t.kind='backtest' AND bt.task_id=t.task_id) bt_run_id,(SELECT fst.set_id FROM study_factor_set_tasks fst WHERE t.kind='factor_set' AND fst.task_id=t.task_id) fs_set_id FROM tasks t LEFT JOIN task_stats s USING(task_id) LEFT JOIN jobs j USING(task_id) LEFT JOIN gru_mining_runs g USING(task_id) LEFT JOIN gp_mining_runs gpr USING(task_id) LEFT JOIN factor_eval_tasks fe USING(task_id) LEFT JOIN curation_tasks ct ON ct.task_id=t.task_id LEFT JOIN studies st ON st.id=t.study_id LEFT JOIN mining_arenas mr ON mr.id=coalesce(j.mining_arena_id,g.mining_arena_id,gpr.mining_arena_id,fe.mining_arena_id)";
 
 fn decode_task_view(
     row: &rusqlite::Row<'_>,
@@ -403,11 +403,11 @@ fn decode_task_view(
     let kind: TaskKind = row.get("kind")?;
     let title: String = row.get("title")?;
     let study_id: Option<i64> = row.get("study_id")?;
-    let mining_range_id: Option<i64> = row.get("mining_range_id")?;
+    let mining_arena_id: Option<i64> = row.get("mining_arena_id")?;
     let study_name: Option<String> = row.get("study_name")?;
-    let range_name: Option<String> = row.get("range_name")?;
-    let (scope_kind, scope_id, scope_name) = if let Some(rid) = mining_range_id {
-        ("mining_range", Some(rid), range_name)
+    let arena_name: Option<String> = row.get("arena_name")?;
+    let (scope_kind, scope_id, scope_name) = if let Some(rid) = mining_arena_id {
+        ("mining_arena", Some(rid), arena_name)
     } else if let Some(sid) = study_id {
         ("study", Some(sid), study_name)
     } else {
@@ -507,12 +507,12 @@ fn decode_task_view(
         TaskKind::SegmentEval => format!("/api/studies/{study_str}"),
         TaskKind::Seed => format!("/api/studies/{study_str}/seed-runs/{task_id}"),
         TaskKind::Combine => format!("/api/studies/{study_str}/combine-runs/{task_id}"),
-        TaskKind::Gru => match mining_range_id {
-            Some(rid) => format!("/api/mining-ranges/{rid}/gru-runs/{task_id}"),
+        TaskKind::Gru => match mining_arena_id {
+            Some(rid) => format!("/api/mining-arenas/{rid}/gru-runs/{task_id}"),
             None => format!("/api/studies/{study_str}/gru-combines/{task_id}"),
         },
-        TaskKind::Gp => match mining_range_id {
-            Some(rid) => format!("/api/mining-ranges/{rid}/gp-runs/{task_id}"),
+        TaskKind::Gp => match mining_arena_id {
+            Some(rid) => format!("/api/mining-arenas/{rid}/gp-runs/{task_id}"),
             None => format!("/api/gp-runs/{task_id}"),
         },
         TaskKind::FactorEval => match fe_request_kind.as_deref() {
@@ -523,8 +523,8 @@ fn decode_task_view(
             Some("market_stats") => {
                 format!("/api/studies/{study_str}/data/market-stats/ms_{task_id}")
             }
-            _ => match mining_range_id {
-                Some(rid) => format!("/api/mining-ranges/{rid}/factor-evals/fe_{task_id}"),
+            _ => match mining_arena_id {
+                Some(rid) => format!("/api/mining-arenas/{rid}/factor-evals/fe_{task_id}"),
                 None => format!("/api/studies/{study_str}/factor-evals/fe_{task_id}"),
             },
         },
@@ -541,16 +541,16 @@ fn decode_task_view(
         TaskKind::Mining => format!("/factor-library/mining?job={task_id}"),
         TaskKind::Curation => "/factor-library/curation".to_owned(),
         TaskKind::SegmentEval => format!("/studies/{study_str}"),
-        TaskKind::Gru => match mining_range_id {
-            Some(rid) => format!("/factor-library/mining?tab=gru&range={rid}&run={task_id}"),
+        TaskKind::Gru => match mining_arena_id {
+            Some(rid) => format!("/factor-library/mining?tab=gru&arena={rid}&run={task_id}"),
             None => format!("/studies/{study_str}/combine-jobs"),
         },
-        TaskKind::Gp => match mining_range_id {
-            Some(rid) => format!("/factor-library/mining?tab=gp&range={rid}&gp={task_id}"),
+        TaskKind::Gp => match mining_arena_id {
+            Some(rid) => format!("/factor-library/mining?tab=gp&arena={rid}&gp={task_id}"),
             None => format!("/factor-library/mining?tab=gp&gp={task_id}"),
         },
-        TaskKind::FactorEval => match mining_range_id {
-            Some(rid) => format!("/factor-library/research?range={rid}"),
+        TaskKind::FactorEval => match mining_arena_id {
+            Some(rid) => format!("/factor-library/research?arena={rid}"),
             None => format!("/studies/{study_str}/screening-factors"),
         },
         TaskKind::Seed => format!("/studies/{study_str}/screening-seeds"),
@@ -563,7 +563,7 @@ fn decode_task_view(
         kind,
         title,
         study_id,
-        mining_range_id,
+        mining_arena_id,
         scope_kind,
         scope_id,
         scope_name,
@@ -657,7 +657,7 @@ impl TaskManager {
             }
             TaskKind::Combine => {
                 self.blocking(move |m| {
-                    let detail = m.factor_store().get_study_combine_run(id)?;
+                    let detail = m.factor_service().get_study_combine_run(id)?;
                     Ok(slice_text_log(&detail.log_text, offset, capped_limit))
                 })
                 .await
@@ -806,7 +806,7 @@ impl TaskManager {
         ];
         let status = choice(q, "status", &allowed_status_filters)?;
         let study = number(q, "study_id", 0, 1, i64::MAX)?;
-        let mining_range = number(q, "mining_range_id", 0, 1, i64::MAX)?;
+        let mining_arena = number(q, "mining_arena_id", 0, 1, i64::MAX)?;
         let p = q
             .get("priority")
             .map(|s| priority(s))
@@ -816,7 +816,7 @@ impl TaskManager {
         let page = number(q, "page", 1, 1, 100000000)?;
         let limit = number(q, "limit", number(q, "page_size", 50, 1, 200)?, 1, 200)?;
         let offset = number(q, "offset", (page - 1) * limit, 0, i64::MAX)?;
-        let filter = "WHERE (?1 IS NULL OR t.kind=?1) AND (?2=0 OR t.study_id=?2) AND (?3=0 OR coalesce(j.mining_range_id,g.mining_range_id,fe.mining_range_id)=?3) AND (?4 IS NULL OR t.priority=?4) AND (?5 IS NULL OR instr(lower(t.title),lower(?5)) OR cast(t.task_id AS TEXT)=?5) AND (?6=1 OR NOT (t.kind='factor_eval' AND t.status='completed')) AND (?10=0 OR t.kind!='mining')";
+        let filter = "WHERE (?1 IS NULL OR t.kind=?1) AND (?2=0 OR t.study_id=?2) AND (?3=0 OR coalesce(j.mining_arena_id,g.mining_arena_id,fe.mining_arena_id)=?3) AND (?4 IS NULL OR t.priority=?4) AND (?5 IS NULL OR instr(lower(t.title),lower(?5)) OR cast(t.task_id AS TEXT)=?5) AND (?6=1 OR NOT (t.kind='factor_eval' AND t.status='completed')) AND (?10=0 OR t.kind!='mining')";
         let conn = self.db_pool().read();
         let db = conn.unchecked_transaction()?;
         let mut counts = TaskStatusCountsDto::default();
@@ -829,7 +829,7 @@ impl TaskManager {
             let mut rows = stmt.query(params![
                 kind,
                 study,
-                mining_range,
+                mining_arena,
                 p,
                 search,
                 show_flag,
@@ -877,7 +877,7 @@ impl TaskManager {
                 params![
                     kind,
                     study,
-                    mining_range,
+                    mining_arena,
                     p,
                     search,
                     show_flag,
@@ -1168,8 +1168,8 @@ mod contract_tests {
             kind: TaskKind::Mining,
             title: "t".into(),
             study_id: Some(1),
-            mining_range_id: Some(1),
-            scope_kind: "mining_range",
+            mining_arena_id: Some(1),
+            scope_kind: "mining_arena",
             scope_id: Some(1),
             scope_name: Some("r".into()),
             source_task_id: None,

@@ -32,7 +32,7 @@ async fn study_templates(
     State(manager): State<JobManager>,
 ) -> Result<Json<Vec<StudyTemplateRecord>>, ApiError> {
     Ok(Json(
-        blocking(move || factor_store(&manager).list_study_templates()).await?,
+        blocking(move || factor_service(&manager).list_study_templates()).await?,
     ))
 }
 
@@ -71,7 +71,7 @@ async fn list_studies(
         offset: params.offset.unwrap_or_default(),
     };
     Ok(Json(
-        blocking(move || factor_store(&manager).list_studies_page(&query)).await?,
+        blocking(move || factor_service(&manager).list_studies_page(&query)).await?,
     ))
 }
 
@@ -94,7 +94,7 @@ struct CreateStudyBody {
     #[serde(default)]
     ignore_discovery_watermark: Option<bool>,
     #[serde(default)]
-    holdout_policy: Option<qsuite_factor_store::HoldoutCombinePolicy>,
+    holdout_policy: Option<qsuite_factor_service::HoldoutCombinePolicy>,
     #[serde(default)]
     set_default: bool,
 }
@@ -131,7 +131,7 @@ async fn create_study(
             .and_then(non_blank)
             .unwrap_or(if is_crypto { "none" } else { "market" });
         let min_list_days = body.min_list_days.unwrap_or(if is_crypto { 0 } else { 60 });
-        factor_store(&manager).create_study(CreateStudyInput {
+        factor_service(&manager).create_study(CreateStudyInput {
             market,
             bar_interval,
             fee_bps,
@@ -193,7 +193,7 @@ struct UpdateStudyBody {
     #[serde(default)]
     ignore_discovery_watermark: Option<bool>,
     #[serde(default)]
-    holdout_policy: Option<qsuite_factor_store::HoldoutCombinePolicy>,
+    holdout_policy: Option<qsuite_factor_service::HoldoutCombinePolicy>,
 }
 
 async fn update_study(
@@ -234,7 +234,7 @@ async fn set_default_study(
     ApiPath(target): ApiPath<String>,
 ) -> Result<Json<StudyDetailResponse>, ApiError> {
     blocking(move || {
-        let updated = factor_store(&manager).set_default_study(&target)?;
+        let updated = factor_service(&manager).set_default_study(&target)?;
         study_detail(&manager, &updated.id.to_string())
     })
     .await
@@ -349,7 +349,7 @@ async fn single_factor_benchmark(
     ApiQuery(query): ApiQuery<BenchmarkQuery>,
 ) -> Result<Json<Option<SingleFactorBenchmark>>, ApiError> {
     let benchmark = blocking(move || {
-        let store = factor_store(&manager);
+        let store = factor_service(&manager);
         let study = store.resolve_study(Some(&target))?;
         store.study_single_factor_benchmark(study.id, query.segment_seq)
     })

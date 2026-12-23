@@ -8,7 +8,7 @@ pub enum Factor {
         #[arg(long)]
         market: Option<String>,
         #[arg(long)]
-        range: Option<String>,
+        arena: Option<String>,
     },
     Create {
         file: PathBuf,
@@ -18,26 +18,20 @@ pub enum Factor {
         desc: Option<String>,
         #[arg(long)]
         parent: Vec<String>,
-        /// Mark this factor as composite (automatically set when --parent is provided)
-        #[arg(long)]
-        composite: bool,
-        #[arg(long)]
-        source: Option<enums::ManualFactorSourceArg>,
         #[arg(long)]
         market: Option<enums::MarketArg>,
+        /// Optional discovery_end_date watermark (YYYY-MM-DD) for manual factor firewalling
         #[arg(long)]
-        range: Option<String>,
-        #[arg(long)]
-        stamp_watermark: bool,
+        watermark: Option<String>,
+    },
+    /// Attach an existing global factor to the active study.
+    Attach {
+        target: String,
     },
     Eval {
         target: String,
         #[arg(long)]
-        range: Option<String>,
-        #[arg(long)]
-        register: bool,
-        #[arg(long)]
-        stamp_watermark: bool,
+        arena: Option<String>,
         #[arg(long)]
         segment: Option<i32>,
         #[arg(long)]
@@ -97,7 +91,7 @@ pub enum Factor {
         #[arg(long)]
         market: Option<enums::MarketArg>,
         #[arg(long)]
-        range: Option<i64>,
+        arena: Option<i64>,
         #[arg(long)]
         verdict: Option<String>,
         #[arg(long)]
@@ -198,14 +192,14 @@ impl Factor {
                 file,
                 param,
                 market,
-                range,
+                arena,
             } => c.post(
                 "factors/check",
                 compact(json!({
                     "toml": input(file)?,
                     "params": pairs(param)?,
                     "market": market,
-                    "mining_range": range,
+                    "mining_arena": arena,
                     "study": c.cfg.study
                 })),
             ),
@@ -214,34 +208,26 @@ impl Factor {
                 name,
                 desc,
                 parent,
-                composite,
-                source,
                 market,
-                range,
-                stamp_watermark,
-            } => {
-                let global = market.is_some() || range.is_some() || stamp_watermark;
-                c.post(
-                    "factors",
-                    compact(json!({
-                        "study": (!global).then(|| c.cfg.study.clone()).flatten(),
-                        "market": market.map(|m| m.as_str()),
-                        "mining_range": range,
-                        "stamp_watermark": stamp_watermark.then_some(true),
-                        "toml": input(file)?,
-                        "name": name,
-                        "description": desc,
-                        "parents": parent,
-                        "is_composite": composite.then_some(true),
-                        "source": source.map(|s| s.as_str())
-                    })),
-                )
-            }
+                watermark,
+            } => c.post(
+                "factors",
+                compact(json!({
+                    "market": market.map(|m| m.as_str()),
+                    "watermark": watermark,
+                    "toml": input(file)?,
+                    "name": name,
+                    "description": desc,
+                    "parents": parent,
+                })),
+            ),
+            Self::Attach { target } => c.post(
+                &format!("{}/factors", c.cfg.study_path(None)?),
+                json!({ "factor": target }),
+            ),
             Self::Eval {
                 target,
-                range,
-                register,
-                stamp_watermark,
+                arena,
                 segment,
                 param,
                 exec_price,
@@ -262,15 +248,12 @@ impl Factor {
                 ic_csv,
                 out,
             } => {
-                let path = if let Some(range_target) = &range {
+                let path = if let Some(arena_target) = &arena {
                     if segment.is_some() {
-                        return Err("--range and --segment are mutually exclusive".into());
+                        return Err("--arena and --segment are mutually exclusive".into());
                     }
-                    format!("mining-ranges/{}/factor-evals", encode(range_target))
+                    format!("mining-arenas/{}/factor-evals", encode(arena_target))
                 } else {
-                    if register || stamp_watermark {
-                        return Err("--register and --stamp-watermark require --range".into());
-                    }
                     format!("{}/factor-evals", c.cfg.study_path(None)?)
                 };
                 let overrides = compact(json!({
@@ -293,8 +276,6 @@ impl Factor {
                     "params": pairs(param)?,
                     "overrides": overrides,
                     "include_series": daily_csv.is_some()||ic_csv.is_some(),
-                    "register_in_range": register.then_some(true),
-                    "stamp_watermark": stamp_watermark.then_some(true)
                 }));
                 let job = c.post(&path, body)?;
                 if no_wait {
@@ -383,7 +364,7 @@ impl Factor {
             }
             Self::List {
                 market,
-                range,
+                arena,
                 verdict,
                 filter,
                 order,
@@ -397,13 +378,13 @@ impl Factor {
                 limit,
                 offset,
             } => {
-                let global = market.is_some() || range.is_some() || verdict.is_some();
+                let global = market.is_some() || arena.is_some() || verdict.is_some();
                 c.get(&query(
                     "factors",
                     json!({
                         "study_id": if global { None } else { study_id(c)? },
                         "market": market.map(|m| m.as_str()),
-                        "mining_range_id": range,
+                        "mining_arena_id": arena,
                         "verdict": verdict,
                         "segment_seq": segment,
                         "filter": filter,
@@ -600,8 +581,15 @@ fn ts_daily_csv(path: PathBuf, ts_report: &serde_json::Map<String, Value>) -> Re
 
 #[derive(Subcommand)]
 pub enum Curate {
-    Stats,
+    Stats {
+        #[arg(long, value_enum)]
+        market: Option<crate::enums::MarketArg>,
+    },
     Run {
+        #[arg(long, value_enum)]
+        market: Option<crate::enums::MarketArg>,
+        #[arg(long)]
+        mode: Option<String>,
         #[arg(long)]
         wait: bool,
     },
@@ -617,9 +605,19 @@ pub enum Curate {
 impl Curate {
     pub fn run(self, c: &Client) -> Result<Value> {
         match self {
-            Self::Stats => c.get("curation/stats"),
-            Self::Run { wait } => {
-                let run = c.post("curation/run", json!({"wait": false}))?;
+            Self::Stats { market } => match market {
+                Some(m) => c.get(&format!("curation/stats?market={}", m.as_str())),
+                None => c.get("curation/stats"),
+            },
+            Self::Run { market, mode, wait } => {
+                let mut body = json!({"wait": false});
+                if let Some(m) = market {
+                    body["market"] = json!(m.as_str());
+                }
+                if let Some(md) = mode {
+                    body["mode"] = json!(md);
+                }
+                let run = c.post("curation/run", body)?;
                 if wait {
                     c.poll(&format!("curation/tasks/{}", id(&run, "task_id")?), run)
                 } else {
@@ -933,28 +931,54 @@ impl Study {
     }
 }
 #[derive(Subcommand)]
-pub enum Range {
+pub enum MiningArena {
     List {
         #[arg(long)]
         market: Option<enums::MarketArg>,
         #[arg(long)]
-        status: Option<enums::RangeStatusArg>,
+        status: Option<enums::ArenaStatusArg>,
     },
     Show {
         target: String,
     },
+    Rejections {
+        target: String,
+        #[arg(long)]
+        origin: Option<String>,
+        #[arg(long)]
+        reason: Option<String>,
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..=200))]
+        limit: Option<u32>,
+        #[arg(long)]
+        offset: Option<usize>,
+    },
 }
-impl Range {
+impl MiningArena {
     pub fn run(self, c: &Client) -> Result<Value> {
         match self {
             Self::List { market, status } => c.get(&query(
-                "mining-ranges",
+                "mining-arenas",
                 json!({
                     "market": market.map(|m| m.as_str()),
                     "status": status.map(|s| s.as_str()),
                 }),
             )),
-            Self::Show { target } => c.get(&format!("mining-ranges/{}", encode(&target))),
+            Self::Show { target } => c.get(&format!("mining-arenas/{}", encode(&target))),
+            Self::Rejections {
+                target,
+                origin,
+                reason,
+                limit,
+                offset,
+            } => c.get(&query(
+                &format!("mining-arenas/{}/rejections", encode(&target)),
+                json!({
+                    "origin": origin,
+                    "reason": reason,
+                    "limit": limit,
+                    "offset": offset,
+                }),
+            )),
         }
     }
 }
@@ -1013,9 +1037,6 @@ pub enum FactorSet {
         /// Filter spec JSON or @path.json (@- for stdin)
         #[arg(long, conflicts_with = "factors")]
         spec: Option<String>,
-        /// Allow composite expression factors (is_composite=true)
-        #[arg(long)]
-        include_composites: bool,
         /// Exclude all members of the specified existing factor set IDs (comma-separated)
         #[arg(long, value_delimiter = ',')]
         exclude_set: Vec<i64>,
@@ -1138,7 +1159,6 @@ impl FactorSet {
                 name,
                 factors,
                 spec,
-                include_composites,
                 exclude_set,
                 no_wait,
                 wait: _,
@@ -1155,16 +1175,12 @@ impl FactorSet {
                             )
                             .into());
                         }
-                        let mut b = json!({
+                        json!({
                             "name": name,
                             "factor_ids": factors,
                             "description": desc,
                             "tags": tag,
-                        });
-                        if include_composites {
-                            b["include_composites"] = json!(true);
-                        }
-                        b
+                        })
                     }
                     (true, Some(raw_spec)) => {
                         let mut spec = parse_json_arg(&raw_spec)?;
@@ -1175,9 +1191,6 @@ impl FactorSet {
                             return Err("spec.exact_orthogonal must be true".into());
                         }
                         obj.insert("exact_orthogonal".into(), json!(true));
-                        if include_composites {
-                            obj.insert("include_composites".into(), json!(true));
-                        }
                         if !exclude_set.is_empty() {
                             let mut merged: Vec<i64> = obj
                                 .get("exclude_set_ids")
@@ -1199,17 +1212,13 @@ impl FactorSet {
                             }
                             obj.insert("exclude_set_ids".into(), json!(merged));
                         }
-                        let mut b = json!({
+                        json!({
                             "name": name,
                             "source_kind": "derived",
                             "description": desc,
                             "tags": tag,
                             "spec": spec,
-                        });
-                        if include_composites {
-                            b["include_composites"] = json!(true);
-                        }
-                        b
+                        })
                     }
                     (true, None) => {
                         return Err("one of --factors or --spec is required".into());

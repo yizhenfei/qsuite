@@ -2,7 +2,6 @@ use super::*;
 use axum::Extension;
 use qsuite_core::MarketDomain;
 use qsuite_factor::{FactorSpec, check_factor_for_market};
-use qsuite_factor_store::CreateFactorInput;
 use qsuite_jobs::{
     FactorCorrRecord, FactorEvalJobRecord, FactorScoreExportRecord, ScoreExportChunkRead,
     SubmitFactorCorr, SubmitFactorEval, SubmitFactorScoreExport,
@@ -108,7 +107,7 @@ pub(super) struct Check {
     #[serde(default)]
     study: Option<String>,
     #[serde(default, alias = "range")]
-    mining_range: Option<String>,
+    mining_arena: Option<String>,
 }
 
 pub(super) async fn check(
@@ -130,12 +129,12 @@ pub(super) async fn check(
                 )
             })?
         } else if let Some(target) = body
-            .mining_range
+            .mining_arena
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            let range = manager.factor_store().get_mining_range(target)?.range;
+            let range = manager.factor_service().get_mining_arena(target)?.arena;
             range.market.parse::<MarketDomain>().map_err(|_| {
                 ApiError(
                     StatusCode::BAD_REQUEST,
@@ -149,7 +148,7 @@ pub(super) async fn check(
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            let study = manager.factor_store().resolve_study(Some(target))?;
+            let study = manager.factor_service().resolve_study(Some(target))?;
             study.market.parse::<MarketDomain>().map_err(|_| {
                 ApiError(
                     StatusCode::BAD_REQUEST,
@@ -193,84 +192,114 @@ pub(super) async fn check(
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Create {
-    study: Option<String>,
     market: Option<String>,
-    #[serde(alias = "range")]
-    mining_range: Option<String>,
-    #[serde(default)]
-    stamp_watermark: bool,
+    #[serde(default, deserialize_with = "deserialize_optional_trade_date")]
+    watermark: Option<qsuite_core::TradeDate>,
     toml: String,
     name: Option<String>,
     description: Option<String>,
     #[serde(default)]
     parents: Vec<String>,
-    source: Option<FactorSource>,
-    #[serde(default)]
-    is_composite: bool,
+}
+
+fn deserialize_optional_trade_date<'de, D>(
+    deserializer: D,
+) -> Result<Option<qsuite_core::TradeDate>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let opt = Option::<String>::deserialize(deserializer)?;
+    opt.map(|raw| {
+        let trimmed = raw.trim();
+        trimmed
+            .parse::<qsuite_core::TradeDate>()
+            .map_err(|_| serde::de::Error::custom(format!("invalid watermark date {raw:?}")))
+    })
+    .transpose()
 }
 
 pub(super) async fn create(
     State(manager): State<JobManager>,
     ApiJson(body): ApiJson<Create>,
-) -> Result<(StatusCode, Json<qsuite_factor_store::FactorRecord>), ApiError> {
-    let factor =
-        blocking(move || -> Result<_, ApiError> {
-            let store = manager.factor_store();
-            let input = CreateFactorInput {
-                expr_toml: &body.toml,
-                name: body.name.as_deref(),
-                description: body.description.as_deref(),
-                parents: &body.parents,
-                source: body.source.unwrap_or(FactorSource::Manual),
-                source_model: None,
-                is_composite: body.is_composite || !body.parents.is_empty(),
-            };
-            if let Some(study_target) = body
-                .study
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                return Ok(store
-                    .create_factor_in_study(store.resolve_study(Some(study_target))?.id, input)?);
+) -> Result<(StatusCode, Json<qsuite_factor_service::FactorRecord>), ApiError> {
+    let factor = blocking(move || -> Result<_, ApiError> {
+        let store = manager.factor_service();
+        let market = match body
+            .market
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(raw) => raw.parse::<MarketDomain>().map_err(|_| {
+                ApiError(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_market",
+                    format!("invalid market {raw:?}"),
+                )
+            })?,
+            None => MarketDomain::CnA,
+        };
+        let checked = qsuite_factor::compile_expr(market, &body.toml)
+            .map_err(qsuite_factor_service::FactorServiceError::Factor)?;
+        let mut parent_ids = Vec::with_capacity(body.parents.len());
+        for parent in &body.parents {
+            parent_ids.push(store.resolve_factor_id(market, parent)?);
+        }
+        let outcome = store.create_factor(qsuite_factor_service::CreateFactorCmd {
+            market,
+            name: body.name.as_deref(),
+            description: body.description.as_deref(),
+            definition: qsuite_factor_service::FactorDefinition::Expr {
+                checked: &checked,
+                parents: &parent_ids,
+            },
+            origin: qsuite_factor_service::FactorCreateOrigin::Manual {
+                watermark: body.watermark,
+            },
+            on_duplicate: qsuite_factor_service::DuplicatePolicy::RejectExisting,
+        })?;
+        match outcome {
+            qsuite_factor_service::CreateFactorOutcome::Created { factor }
+            | qsuite_factor_service::CreateFactorOutcome::ReusedExisting { factor, .. } => {
+                Ok(factor)
             }
-            let range = body
-                .mining_range
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(|target| store.get_mining_range(target).map(|d| d.range))
-                .transpose()?;
-            let market = if let Some(raw) = body
-                .market
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                raw.parse::<MarketDomain>()
-                    .map_err(|_| {
-                        ApiError(
-                            StatusCode::BAD_REQUEST,
-                            "invalid_market",
-                            format!("invalid market {raw:?}"),
-                        )
-                    })?
-                    .as_str()
-                    .to_owned()
-            } else if let Some(ref r) = range {
-                r.market.clone()
-            } else {
-                "cn_a".to_owned()
-            };
-            Ok(store.create_global_factor(
-                &market,
-                input,
-                range.map(|r| r.id),
-                body.stamp_watermark,
-            )?)
-        })
-        .await?;
+        }
+    })
+    .await?;
     Ok((StatusCode::CREATED, Json(factor)))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct AttachFactor {
+    factor: String,
+}
+
+pub(super) async fn attach_to_study(
+    State(manager): State<JobManager>,
+    ApiPath(target): ApiPath<String>,
+    ApiJson(body): ApiJson<AttachFactor>,
+) -> Result<(StatusCode, Json<qsuite_factor_service::FactorRecord>), ApiError> {
+    let rec = blocking(move || -> Result<_, ApiError> {
+        let store = manager.factor_service();
+        let study = store.resolve_study(Some(&target))?;
+        let market = study.market.parse::<MarketDomain>().map_err(|_| {
+            ApiError(
+                StatusCode::BAD_REQUEST,
+                "invalid_market",
+                format!("invalid market {:?}", study.market),
+            )
+        })?;
+        let factor_id = store.resolve_factor_id(market, &body.factor)?;
+        let rec = store.attach_factor_to_study(
+            study.id,
+            factor_id,
+            qsuite_factor_service::StudyFactorOrigin::Manual,
+        )?;
+        Ok(rec)
+    })
+    .await?;
+    Ok((StatusCode::CREATED, Json(rec)))
 }
 
 pub(super) async fn submit(

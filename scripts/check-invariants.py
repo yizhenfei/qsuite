@@ -31,7 +31,7 @@ QWORKER_FORBIDDEN_DEPS: dict[str, str] = {
     "ureq": "qworker must not bundle outbound HTTP clients (AGENTS.md)",
     "reqwest": "qworker must not bundle outbound HTTP clients (AGENTS.md)",
     "qsuite-llm-client": "qworker must not hold LLM credentials or clients (AGENTS.md)",
-    "qsuite-factor-store": "qworker must not depend on SQLite store crates (AGENTS.md)",
+    "qsuite-factor-service": "qworker must not depend on SQLite service/store crates (AGENTS.md)",
     "qsuite-backtest-store": "qworker must not depend on SQLite store crates (AGENTS.md)",
     "qsuite-ingest": "qworker must not depend on market ingestion crates (AGENTS.md)",
     "qsuite-jobs": "keep control-plane and compilation services out of qworker",
@@ -66,8 +66,77 @@ QSUITE_CLI_FORBIDDEN_DEPS: dict[str, str] = {
     "qsuite-store": "bins/qsuite must remain a thin remote client",
     "qsuite-ingest": "bins/qsuite must remain a thin remote client",
     "qsuite-pricing": "bins/qsuite must remain a thin remote client",
+    "qsuite-factor-service": "bins/qsuite must remain a thin remote client",
 }
 QSUITE_CLI_DEP_EXCEPTIONS: dict[str, str] = {}
+
+SQLITE_FORBIDDEN_DEPS: dict[str, str] = {
+    "rusqlite": "compute and orchestration crates must not link/import SQLite directly",
+    "libsqlite3-sys": "compute and orchestration crates must not link SQLite directly",
+}
+NO_SQLITE_COMPUTE_CRATES: tuple[str, ...] = (
+    "qsuite-factor",
+    "qsuite-eval",
+    "qsuite-combine",
+    "qsuite-gru",
+    "qsuite-gp",
+)
+NO_DIRECT_SQLITE_ORCHESTRATION_CRATES: tuple[str, ...] = (
+    "qsuite-research",
+    "qsuite-mining",
+)
+
+UNIQUE_TABLE_INSERT_OWNERS: dict[str, set[str]] = {
+    "factors": {"crates/qsuite-factor-service/src/store/register.rs"},
+    "expr_candidates": {"crates/qsuite-factor-service/src/store/register.rs"},
+    "mining_arena_rejections": {"crates/qsuite-factor-service/src/store/mining_arenas.rs"},
+}
+FACTOR_SERVICE_OWNED_TABLES: frozenset[str] = frozenset(
+    {
+        "factors",
+        "factor_parents",
+        "factor_expr_analysis",
+        "expr_candidates",
+        "factor_evals",
+        "factor_fingerprints",
+        "factor_combine_specs",
+        "factor_combine_segment_models",
+        "factor_gru_specs",
+        "factor_curations",
+        "factor_curation_runs",
+        "mining_arenas",
+        "mining_arena_factors",
+        "mining_arena_rejections",
+        "mining_runs",
+        "mining_attempts",
+        "mining_messages",
+        "studies",
+        "study_segments",
+        "study_phases",
+        "study_factors",
+        "study_segment_evals",
+        "study_factor_sets",
+        "study_factor_set_items",
+        "study_factor_set_slices",
+        "gp_generation_stats",
+        "gp_mining_elites",
+    }
+)
+BACKTEST_STORE_OWNED_TABLES: frozenset[str] = frozenset(
+    {
+        "strategies",
+        "strategy_builds",
+        "backtest_runs",
+        "backtest_phase_groups",
+    }
+)
+CROSS_CRATE_FORBIDDEN_WRITES: dict[str, frozenset[str]] = {
+    "crates/qsuite-jobs/src/": FACTOR_SERVICE_OWNED_TABLES | BACKTEST_STORE_OWNED_TABLES,
+    "bins/qsuited/src/": FACTOR_SERVICE_OWNED_TABLES | BACKTEST_STORE_OWNED_TABLES,
+    "crates/qsuite-research/src/": FACTOR_SERVICE_OWNED_TABLES | BACKTEST_STORE_OWNED_TABLES,
+    "crates/qsuite-mining/src/": FACTOR_SERVICE_OWNED_TABLES | BACKTEST_STORE_OWNED_TABLES,
+    "crates/qsuite-factor-service/src/": BACKTEST_STORE_OWNED_TABLES,
+}
 
 # 3. tools/jq_reconcile/factor_core.py must stay synchronized with qsuite-factor DSL.
 #    Add an entry here ONLY when a QSuite-exclusive field/operator intentionally
@@ -200,6 +269,106 @@ def check_forbidden_deps(
             errors.append(
                 f"[{package} deps] stale exception '{dep}' is no longer needed; remove it."
             )
+    return errors
+
+
+def check_forbidden_direct_deps(
+    package: str,
+    forbidden: dict[str, str],
+    exceptions: dict[str, str],
+) -> list[str]:
+    manifest = ROOT / "crates" / package / "Cargo.toml"
+    if not manifest.is_file():
+        return []
+    data = tomllib.loads(manifest.read_text(encoding="utf-8"))
+    deps = set((data.get("dependencies") or {}).keys())
+    errors: list[str] = []
+    for dep, reason in sorted(forbidden.items()):
+        if dep in deps and dep not in exceptions:
+            errors.append(
+                f"[{package} direct deps] forbidden dependency '{dep}' in [dependencies] ({reason}). "
+                f"Move to [dev-dependencies] or remove it."
+            )
+    for dep in sorted(exceptions):
+        if dep not in deps or dep not in forbidden:
+            errors.append(
+                f"[{package} direct deps] stale exception '{dep}' is no longer needed; remove it."
+            )
+    return errors
+
+
+_RUST_TOKEN_RE = re.compile(
+    r'(?P<comment>//[^\n]*|/\*.*?\*/)|(?P<string>\b[bc]?r(?P<hashes>#{0,255})"(?P<raw>.*?)"(?P=hashes)|"(?P<quoted>(?:\\.|[^"\\])*)")',
+    re.DOTALL,
+)
+_SQL_INSERT_RE = re.compile(
+    r"\b(?:INSERT\s+(?:OR\s+(?:ABORT|FAIL|IGNORE|REPLACE|ROLLBACK)\s+)?INTO|REPLACE\s+INTO)\s+([a-z_][a-z0-9_]*)\b",
+    re.IGNORECASE,
+)
+_SQL_UPDATE_RE = re.compile(
+    r"\bUPDATE\s+(?:OR\s+(?:ABORT|FAIL|IGNORE|REPLACE|ROLLBACK)\s+)?([a-z_][a-z0-9_]*)\s+SET\b",
+    re.IGNORECASE,
+)
+_SQL_DELETE_RE = re.compile(
+    r"\bDELETE\s+FROM\s+([a-z_][a-z0-9_]*)\b",
+    re.IGNORECASE,
+)
+
+
+def _skip_write_owner_file(rel: str, path: Path) -> bool:
+    name = path.name
+    if "tests" in path.parts or name == "tests.rs" or name.endswith("_tests.rs"):
+        return True
+    if name == "convergence.rs" or name.startswith(("migrate_", "upgrade_")):
+        return True
+    return False
+
+
+def check_sql_table_write_owners() -> list[str]:
+    errors: list[str] = []
+    for base in ("crates", "bins"):
+        base_dir = ROOT / base
+        if not base_dir.is_dir():
+            continue
+        for path in sorted(base_dir.rglob("*.rs")):
+            rel = path.relative_to(ROOT).as_posix()
+            if _skip_write_owner_file(rel, path):
+                continue
+            source = _strip_cfg_test_modules(path.read_text(encoding="utf-8"))
+            forbidden_tables: frozenset[str] = frozenset()
+            for prefix, tables in CROSS_CRATE_FORBIDDEN_WRITES.items():
+                if rel.startswith(prefix):
+                    forbidden_tables = tables
+                    break
+            for match in _RUST_TOKEN_RE.finditer(source):
+                if match.group("comment") is not None:
+                    continue
+                literal = match.group("raw")
+                if literal is None:
+                    literal = match.group("quoted") or ""
+                if not literal:
+                    continue
+                line = source.count("\n", 0, match.start()) + 1
+                for m in _SQL_INSERT_RE.finditer(literal):
+                    table = m.group(1).lower()
+                    owners = UNIQUE_TABLE_INSERT_OWNERS.get(table)
+                    if owners is not None and rel not in owners:
+                        owner_list = ", ".join(sorted(owners))
+                        errors.append(
+                            f"[SQL write owner] {rel}:{line}: INSERT/REPLACE INTO '{table}' is only allowed in {owner_list}"
+                        )
+                    if table in forbidden_tables:
+                        errors.append(
+                            f"[SQL write owner] {rel}:{line}: cross-crate INSERT/REPLACE INTO '{table}' is forbidden"
+                        )
+                if forbidden_tables:
+                    for op, regex in (("UPDATE", _SQL_UPDATE_RE), ("DELETE FROM", _SQL_DELETE_RE)):
+                        for m in regex.finditer(literal):
+                            table = m.group(1).lower()
+                            if table in forbidden_tables:
+                                errors.append(
+                                    f"[SQL write owner] {rel}:{line}: cross-crate {op} '{table}' is forbidden"
+                                )
     return errors
 
 
@@ -578,7 +747,7 @@ def task_literals() -> tuple[set[str], set[str]]:
     stages, waits = set(), set()
     roots = (
         "qsuite-jobs",
-        "qsuite-factor-store",
+        "qsuite-factor-service",
         "qsuite-backtest-store",
         "qsuite-storage",
         "qsuite-research",
@@ -638,7 +807,7 @@ def task_literals() -> tuple[set[str], set[str]]:
                 stages.update(
                     re.findall(r'\bemit_progress\(\s*[^,]+,\s*"([^"]+)"', source)
                 )
-            if crate == "qsuite-factor-store":
+            if crate == "qsuite-factor-service":
                 for block in re.findall(r"let next_stage = (.*?);", source, re.DOTALL):
                     stages.update(re.findall(r'Some\(\s*"([^"]+)"', block))
                 for block in re.findall(
@@ -1288,6 +1457,23 @@ def main() -> int:
                 "qsuite", QSUITE_CLI_FORBIDDEN_DEPS, QSUITE_CLI_DEP_EXCEPTIONS
             ),
         ),
+        (
+            "compute crates SQLite-free transitive boundary",
+            lambda: [
+                err
+                for pkg in NO_SQLITE_COMPUTE_CRATES
+                for err in check_forbidden_deps(pkg, SQLITE_FORBIDDEN_DEPS, {})
+            ],
+        ),
+        (
+            "orchestration crates no direct SQLite boundary",
+            lambda: [
+                err
+                for pkg in NO_DIRECT_SQLITE_ORCHESTRATION_CRATES
+                for err in check_forbidden_direct_deps(pkg, SQLITE_FORBIDDEN_DEPS, {})
+            ],
+        ),
+        ("SQL table write ownership boundary", check_sql_table_write_owners),
         ("qsuite-factor vs factor_core.py DSL sync", check_factor_dsl_sync),
         ("unsafe_code allowlist", check_unsafe_allowlist),
         ("fixed-point domain float_* allowlist", check_fixed_point_float_allowlist),

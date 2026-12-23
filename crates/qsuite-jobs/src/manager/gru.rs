@@ -1,7 +1,7 @@
 use super::*;
 use crate::cluster::WorkloadId;
-use qsuite_factor_store::{
-    CreateGruMiningRunInput, GruMiningRunRecord as Run, MiningRangeRecord, MiningRangeStatus,
+use qsuite_factor_service::{
+    CreateGruMiningRunInput, GruMiningRunRecord as Run, MiningArenaRecord, MiningArenaStatus,
 };
 use qsuite_factor_types::gru::{
     BuiltinFeatureSet, DedupGateConfig, DevicePreference, GruMineConfig, GruMineEvalConfig,
@@ -118,7 +118,7 @@ impl MineInput {
     }
 }
 
-fn range_eval_config(range: &MiningRangeRecord) -> Result<qsuite_eval::EvalConfig> {
+fn range_eval_config(range: &MiningArenaRecord) -> Result<qsuite_eval::EvalConfig> {
     let mut eval = qsuite_eval::EvalConfig::new(range.start_date.parse().map_err(invalid)?);
     eval.end = Some(range.end_date.parse().map_err(invalid)?);
     eval.universe = range.universe.parse().map_err(invalid)?;
@@ -134,10 +134,10 @@ fn range_eval_config(range: &MiningRangeRecord) -> Result<qsuite_eval::EvalConfi
 }
 
 impl StartGruRun {
-    fn create_in_range(
+    fn create_in_arena(
         self,
         m: &JobManager,
-        range_target: &str,
+        arena_target: &str,
         submitted_by: Option<&str>,
     ) -> Result<Run> {
         if self.factor_set_id.is_some() {
@@ -146,8 +146,8 @@ impl StartGruRun {
             ));
         }
         m.db_pool().write_tx(|tx| {
-            let range = FactorStore::resolve_mining_range_in(tx, range_target)?;
-            if range.status != MiningRangeStatus::Active {
+            let range = FactorService::resolve_mining_arena_in(tx, arena_target)?;
+            if range.status != MiningArenaStatus::Active {
                 return Err(JobsError::Conflict(format!(
                     "mining range {:?} is archived and read-only",
                     range.name
@@ -216,10 +216,10 @@ impl StartGruRun {
             };
             let raw = toml::to_string(&config).map_err(invalid)?;
             let hash = format!("{:x}", Sha256::digest(raw.as_bytes()));
-            Ok(FactorStore::create_gru_mining_run_with_submitter_in(
+            Ok(FactorService::create_gru_mining_run_with_submitter_in(
                 tx,
                 CreateGruMiningRunInput {
-                    mining_range_id: Some(range.id),
+                    mining_arena_id: Some(range.id),
                     study_id: None,
                     segment_seq: None,
                     trials_total,
@@ -241,7 +241,7 @@ impl StartGruRun {
             .factor_set_id
             .ok_or_else(|| invalid("study GRU combine requires factor_set_id"))?;
         m.db_pool().write_tx(|tx| {
-            let study = FactorStore::resolve_study_in(tx, Some(study_target))?;
+            let study = FactorService::resolve_study_in(tx, Some(study_target))?;
             if !study.is_phase_active(PhaseKind::FactorCombine) {
                 return Err(JobsError::Conflict(
                     "study requires an active factor_combine phase".into(),
@@ -267,7 +267,7 @@ impl StartGruRun {
             });
             eval.exec_price = study.exec_price.parse().map_err(invalid)?;
             eval.min_list_days = study.min_list_days;
-            let extra_factors = FactorStore::gru_inputs_in(tx, &study, factor_set_id)?;
+            let extra_factors = FactorService::gru_inputs_in(tx, &study, factor_set_id)?;
             let (train, mine, device, trials_total) =
                 match (self.mode, self.gru_config, self.mine_config) {
                     (Mode::Train, config, None) => {
@@ -315,10 +315,10 @@ impl StartGruRun {
             };
             let raw = toml::to_string(&config).map_err(invalid)?;
             let hash = format!("{:x}", Sha256::digest(raw.as_bytes()));
-            Ok(FactorStore::create_gru_mining_run_with_submitter_in(
+            Ok(FactorService::create_gru_mining_run_with_submitter_in(
                 tx,
                 CreateGruMiningRunInput {
-                    mining_range_id: None,
+                    mining_arena_id: None,
                     study_id: Some(study.id),
                     segment_seq: Some(study.current_segment_seq),
                     trials_total,
@@ -342,33 +342,33 @@ impl JobManager {
     }
     pub async fn start_range_gru_run(
         &self,
-        range_target: String,
+        arena_target: String,
         input: StartGruRun,
     ) -> Result<Run> {
-        self.start_range_gru_run_for_actor(&TaskActor::Admin, range_target, input)
+        self.start_range_gru_run_for_actor(&TaskActor::Admin, arena_target, input)
             .await
     }
     pub async fn start_range_gru_run_for_actor(
         &self,
         actor: &TaskActor,
-        range_target: String,
+        arena_target: String,
         input: StartGruRun,
     ) -> Result<Run> {
         let submitter = actor.submitted_by().map(str::to_owned);
         let run = self
-            .blocking(move |m| input.create_in_range(&m, &range_target, submitter.as_deref()))
+            .blocking(move |m| input.create_in_arena(&m, &arena_target, submitter.as_deref()))
             .await?;
         self.wake_tasks();
         Ok(run)
     }
-    pub async fn cancel_range_gru_run(&self, range_target: String, id: i64) -> Result<Run> {
-        self.cancel_range_gru_run_for_actor(&TaskActor::Admin, range_target, id)
+    pub async fn cancel_range_gru_run(&self, arena_target: String, id: i64) -> Result<Run> {
+        self.cancel_range_gru_run_for_actor(&TaskActor::Admin, arena_target, id)
             .await
     }
     pub async fn cancel_range_gru_run_for_actor(
         &self,
         actor: &TaskActor,
-        range_target: String,
+        arena_target: String,
         id: i64,
     ) -> Result<Run> {
         let actor = actor.clone();
@@ -378,12 +378,12 @@ impl JobManager {
                 None,
                 Some(qsuite_storage::tasks::TaskKind::Gru),
                 |tx| {
-                    let range = FactorStore::resolve_mining_range_in(tx, &range_target)?;
-                    let _run = FactorStore::gru_run_in_range(tx, range.id, id)?;
+                    let range = FactorService::resolve_mining_arena_in(tx, &arena_target)?;
+                    let _run = FactorService::gru_run_in_arena(tx, range.id, id)?;
                     Ok((id, None))
                 },
             )?;
-            Ok(m.factor_store().get_gru_mining_run(id)?)
+            Ok(m.factor_service().get_gru_mining_run(id)?)
         })
         .await
     }
@@ -427,12 +427,12 @@ impl JobManager {
                 None,
                 Some(qsuite_storage::tasks::TaskKind::Gru),
                 |tx| {
-                    let study = FactorStore::resolve_study_in(tx, Some(&study_target))?;
-                    let _run = FactorStore::gru_run_in(tx, study.id, id)?;
+                    let study = FactorService::resolve_study_in(tx, Some(&study_target))?;
+                    let _run = FactorService::gru_run_in(tx, study.id, id)?;
                     Ok((id, Some(study.id)))
                 },
             )?;
-            Ok(m.factor_store().get_gru_mining_run(id)?)
+            Ok(m.factor_service().get_gru_mining_run(id)?)
         })
         .await
     }
@@ -501,7 +501,7 @@ impl JobManager {
                 };
                 m.with_backend(WorkloadId::GruRun(id), rx, drain, None, |backend| {
                     gru::execute_with_progress(
-                        &m.factor_store(),
+                        &m.factor_service(),
                         id,
                         backend,
                         &m.layout().blobs_dir(),

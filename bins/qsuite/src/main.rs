@@ -56,7 +56,7 @@ enum Command {
     #[command(subcommand)]
     Study(research::Study),
     #[command(subcommand)]
-    Range(research::Range),
+    MiningArena(research::MiningArena),
     #[command(subcommand)]
     Factor(research::Factor),
     #[command(subcommand)]
@@ -218,7 +218,7 @@ fn run(cli: Cli) -> Result<(String, bool)> {
         Command::Data(x) => x.run(&c),
         Command::Sdk(Sdk::Sync { dir }) => project::sync(&c, dir.as_deref().unwrap_or(&c.cfg.sdk)),
         Command::Study(x) => x.run(&c),
-        Command::Range(x) => x.run(&c),
+        Command::MiningArena(x) => x.run(&c),
         Command::Factor(x) => x.run(&c, json_flag),
         Command::Curate(x) => x.run(&c),
         Command::FactorSet(x) => x.run(&c),

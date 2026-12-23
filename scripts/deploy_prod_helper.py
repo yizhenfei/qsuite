@@ -18,7 +18,7 @@ def _is_full_image_path(path: str) -> bool:
 
 
 def _is_migration_path(path: str) -> bool:
-    if path.startswith("crates/qsuite-factor-store/src/") or path.startswith(
+    if path.startswith("crates/qsuite-factor-service/src/") or path.startswith(
         "crates/qsuite-backtest-store/src/"
     ):
         name = Path(path).name

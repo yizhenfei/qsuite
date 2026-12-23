@@ -354,13 +354,15 @@ fn factors() {
     assert_eq!(b[0], json!({"toml":"expr='x'","params":{"n":"2"}}));
     fs::write(m.path("a.toml"), "x").unwrap();
     let (_, b) = m.run(
-        "factor create a.toml --name a --study s --parent 1 --source llm",
+        "factor create a.toml --name a --parent 1",
         vec![("POST /factors", json!({"id":4}))],
     );
-    assert_eq!(
-        b[0],
-        json!({"toml":"x","study":"s","parents":["1"],"source":"llm","name":"a"})
+    assert_eq!(b[0], json!({"toml":"x","parents":["1"],"name":"a"}));
+    let (_, b) = m.run(
+        "factor attach 4 --study s",
+        vec![("POST /studies/s/factors", json!({"id":4}))],
     );
+    assert_eq!(b[0], json!({"factor":"4"}));
     let submit = (
         "POST /studies/s/factor-evals",
         json!({"eval_id":"job","status":"queued"}),
@@ -648,8 +650,11 @@ fn remaining_routes() {
         ),
         ("factor-set list", "GET /studies/s/factor-sets"),
         ("factor-set show 1", "GET /studies/s/factor-sets/1"),
-        ("range list --market cn_a", "GET /mining-ranges?market=cn_a"),
-        ("range show r1", "GET /mining-ranges/r1"),
+        (
+            "mining-arena list --market cn_a",
+            "GET /mining-arenas?market=cn_a",
+        ),
+        ("mining-arena show r1", "GET /mining-arenas/r1"),
         (
             "factor-set create --name n --factors 1,2",
             "POST /studies/s/factor-sets",
@@ -1115,9 +1120,9 @@ fn issue95_new_commands_error_envelopes_and_factor_binding() {
 fn range_list_show_and_global_factor_eval_commands() {
     let m = Mock::new();
     let (out, reqs) = m.execute(
-        m.cli("factor eval f1 --range r1 --register --stamp-watermark --no-wait"),
+        m.cli("factor eval f1 --arena r1 --no-wait"),
         vec![(
-            "POST /mining-ranges/r1/factor-evals",
+            "POST /mining-arenas/r1/factor-evals",
             json!({"eval_id":"fe_7","status":"queued"}),
         )],
         "secret",
@@ -1126,20 +1131,35 @@ fn range_list_show_and_global_factor_eval_commands() {
     assert_eq!(out["eval_id"], "fe_7");
     assert_eq!(
         reqs[0],
-        json!({"factor":"f1","params":{},"overrides":{},"include_series":false,"register_in_range":true,"stamp_watermark":true})
+        json!({"factor":"f1","params":{},"overrides":{},"include_series":false})
     );
     let m = Mock::new();
     let (out, reqs) = m.execute(
-        m.cli("factor create - --market cn_a --range r1 --stamp-watermark"),
+        m.cli("factor create - --market cn_a --watermark 2024-06-30"),
         vec![("POST /factors", json!({"id":9}))],
         "secret",
         true,
     );
     assert_eq!(out["id"], 9);
     assert_eq!(reqs[0]["market"], "cn_a");
-    assert_eq!(reqs[0]["mining_range"], "r1");
-    assert_eq!(reqs[0]["stamp_watermark"], true);
+    assert_eq!(reqs[0]["watermark"], "2024-06-30");
     assert!(reqs[0].get("study").is_none());
+    assert!(reqs[0].get("mining_range").is_none());
+    assert!(reqs[0].get("mining_arena").is_none());
+    assert!(reqs[0].get("is_composite").is_none());
+
+    // Removed legacy flags must fail CLI parsing.
+    for removed in [
+        "factor eval f1 --range r1 --no-wait",
+        "factor eval f1 --arena r1 --register",
+        "factor eval f1 --arena r1 --stamp-watermark",
+        "factor create - --composite",
+        "factor create - --arena r1",
+        "factor-set create --study s --name x --factors 1 --include-composites",
+    ] {
+        let out = m.cli(removed).output().unwrap();
+        assert!(!out.status.success(), "expected failure for: {removed}");
+    }
 }
 
 #[test]
@@ -1400,10 +1420,10 @@ fn help_enums_limits_backtest_report_group_and_factor_set_flags() {
     );
 
     let (_, fc) = m.run(
-        "factor create - --market cn_a --composite",
-        vec![("POST /factors", json!({"id":55,"is_composite":true}))],
+        "factor create - --market cn_a",
+        vec![("POST /factors", json!({"id":55}))],
     );
-    assert_eq!(fc[0]["is_composite"], true);
+    assert_eq!(fc[0]["market"], "cn_a");
 
     fs::write(
         m.path("spec.json"),
@@ -1411,11 +1431,14 @@ fn help_enums_limits_backtest_report_group_and_factor_set_flags() {
     )
     .unwrap();
     let (_, fs_body) = m.run(
-        "factor-set create --study s --name orth --spec @spec.json --include-composites --exclude-set 3,4 --no-wait",
-        vec![("POST /studies/s/factor-sets", json!({"id":18,"status":"queued","build_task_id":88}))],
+        "factor-set create --study s --name orth --spec @spec.json --exclude-set 3,4 --no-wait",
+        vec![(
+            "POST /studies/s/factor-sets",
+            json!({"id":18,"status":"queued","build_task_id":88}),
+        )],
     );
-    assert_eq!(fs_body[0]["include_composites"], true);
-    assert_eq!(fs_body[0]["spec"]["include_composites"], true);
+    assert!(fs_body[0].get("include_composites").is_none());
+    assert!(fs_body[0]["spec"].get("include_composites").is_none());
     assert_eq!(fs_body[0]["spec"]["exclude_set_ids"], json!([3, 4]));
     assert_eq!(fs_body[0]["spec"]["sort_by"], "top5_ir_10d");
 
@@ -1494,13 +1517,13 @@ fn help_enums_limits_backtest_report_group_and_factor_set_flags() {
     assert_eq!(fc_w["status"], "completed");
 
     let (_, fs_inc) = m.run(
-        "factor-set create --study s --name m --factors 1,2 --include-composites --no-wait",
+        "factor-set create --study s --name m --factors 1,2 --no-wait",
         vec![(
             "POST /studies/s/factor-sets",
             json!({"id":31,"status":"ready"}),
         )],
     );
-    assert_eq!(fs_inc[0]["include_composites"], true);
+    assert!(fs_inc[0].get("include_composites").is_none());
 
     let bad_exc = m
         .cli("factor-set create --study s --name m --spec {} --exclude-set 0")
@@ -2078,4 +2101,97 @@ fn data_commands_handle_no_wait_overwrite_and_errors() {
     assert!(!out2.status.success());
     assert!(String::from_utf8_lossy(&out2.stdout).contains("chunk 0 SHA-256 mismatch"));
     assert!(!bad_ms_out.exists());
+}
+
+#[test]
+fn gp_and_mining_arena_rejection_cli_commands() {
+    let m = Mock::new();
+    let cfg_path = m.path("gp.toml");
+    fs::write(
+        &cfg_path,
+        "[evolution]\ngenerations = 2\npopulation_size = 6\n",
+    )
+    .unwrap();
+
+    // gp list (scoped & global), show, pause, resume, cancel
+    let (listed, _) = m.run(
+        "gp list --arena r1 --status running",
+        vec![(
+            "GET /mining-arenas/r1/gp-runs?status=running",
+            json!([{"task_id": 7}]),
+        )],
+    );
+    assert_eq!(listed[0]["task_id"], 7);
+    let (listed_all, _) = m.run("gp list", vec![("GET /gp-runs", json!([{"task_id": 8}]))]);
+    assert_eq!(listed_all[0]["task_id"], 8);
+    let (shown, _) = m.run(
+        "gp show 7 --arena r1",
+        vec![("GET /mining-arenas/r1/gp-runs/7", json!({"task_id": 7}))],
+    );
+    assert_eq!(shown["task_id"], 7);
+    let (paused, _) = m.run(
+        "gp pause 7 --arena r1",
+        vec![(
+            "POST /mining-arenas/r1/gp-runs/7/pause",
+            json!({"status": "pausing"}),
+        )],
+    );
+    assert_eq!(paused["status"], "pausing");
+    let (resumed, _) = m.run(
+        "gp resume 7 --arena r1",
+        vec![(
+            "POST /mining-arenas/r1/gp-runs/7/resume",
+            json!({"status": "running"}),
+        )],
+    );
+    assert_eq!(resumed["status"], "running");
+    let (cancelled, _) = m.run(
+        "gp cancel 7 --arena r1",
+        vec![(
+            "POST /mining-arenas/r1/gp-runs/7/cancel",
+            json!({"status": "cancelled"}),
+        )],
+    );
+    assert_eq!(cancelled["status"], "cancelled");
+
+    // gp start with --config, --name, --seed-mode, --field-groups, --generations, --population
+    let (started, bodies) = m.run(
+        &format!(
+            "gp start --arena r1 --config {} --name g1 --seed-mode random --field-groups price,volume --generations 3 --population 12",
+            cfg_path.display()
+        ),
+        vec![("POST /mining-arenas/r1/gp-runs", json!({"task_id": 9}))],
+    );
+    assert_eq!(started["task_id"], 9);
+    assert_eq!(bodies[0]["name"], "g1");
+    assert_eq!(bodies[0]["config"]["evolution"]["generations"], 3);
+    assert_eq!(bodies[0]["config"]["evolution"]["population_size"], 12);
+    assert_eq!(bodies[0]["config"]["seed"]["mode"], "random");
+    assert_eq!(
+        bodies[0]["config"]["space"]["field_groups"],
+        json!(["price", "volume"])
+    );
+
+    // mining-arena rejections with filters
+    let (rejs, _) = m.run(
+        "mining-arena rejections r1 --origin gp --reason quality_failed --limit 10 --offset 5",
+        vec![(
+            "GET /mining-arenas/r1/rejections?limit=10&offset=5&origin=gp&reason=quality_failed",
+            json!({"total": 1, "items": [{"candidate_id": 42}]}),
+        )],
+    );
+    assert_eq!(rejs["total"], 1);
+    assert_eq!(rejs["items"][0]["candidate_id"], 42);
+
+    // factor eval rejects mutually exclusive --arena and --segment locally
+    let (err, _) = m.execute(
+        m.cli("factor eval 1 --arena r1 --segment 1"),
+        vec![],
+        "secret",
+        false,
+    );
+    assert!(
+        err.as_str().unwrap().contains("mutually exclusive"),
+        "{err}"
+    );
 }

@@ -1,10 +1,7 @@
 use super::*;
 use crate::cluster::WorkloadId;
 use qsuite_eval::{EvalConfig, ExecPriceMode, FactorEvalReport, NeutralizeMode};
-use qsuite_factor_store::{
-    BackfillTarget, FactorKind, FactorSource, MiningRangeFactorOrigin, MiningRangeFactorStatus,
-    MiningRangeStatus,
-};
+use qsuite_factor_service::{BackfillTarget, FactorKind, MiningArenaStatus};
 use qsuite_storage::tasks::{TaskKind, TaskPriority, TaskStore};
 use qsuite_worker_proto::{
     ComputeRequest, ComputeResponse, EvalCryptoFactorRequest, EvalGruRequest, EvalGruResponse,
@@ -27,7 +24,7 @@ pub struct FactorEvalJobRecord {
     pub eval_id: String,
     pub task_id: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub mining_range_id: Option<i64>,
+    pub mining_arena_id: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub study_id: Option<i64>,
     pub factor_id: i64,
@@ -39,7 +36,7 @@ pub struct FactorEvalJobRecord {
     pub finished_at: Option<String>,
     pub error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub eval: Option<qsuite_factor_store::FactorEvalSummary>,
+    pub eval: Option<qsuite_factor_service::FactorEvalSummary>,
     pub report: Option<FactorEvalReport>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ts_report: Option<qsuite_factor_types::eval::TimeSeriesEvalReport>,
@@ -74,10 +71,6 @@ pub struct SubmitFactorEval {
     pub include_series: bool,
     #[serde(default)]
     pub overrides: FactorEvalOverrides,
-    #[serde(default)]
-    pub register_in_range: bool,
-    #[serde(default)]
-    pub stamp_watermark: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -93,10 +86,6 @@ struct FactorEvalTaskSpec {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     instruments: Vec<String>,
     include_series: bool,
-    #[serde(default)]
-    register_in_range: bool,
-    #[serde(default)]
-    stamp_watermark: bool,
 }
 
 fn parse_eval_task_id(id: &str) -> Option<i64> {
@@ -242,15 +231,6 @@ fn has_conflicting_ts_overrides(
             .is_some_and(|z| f64_bits(z) != f64_bits(default_ts.z_max))
 }
 
-fn range_factor_origin(source: FactorSource) -> MiningRangeFactorOrigin {
-    match source {
-        FactorSource::Llm => MiningRangeFactorOrigin::Llm,
-        FactorSource::Gru => MiningRangeFactorOrigin::Gru,
-        FactorSource::Gp => MiningRangeFactorOrigin::Gp,
-        FactorSource::Manual => MiningRangeFactorOrigin::Manual,
-    }
-}
-
 #[allow(clippy::type_complexity)]
 fn decode_factor_eval_row(
     row: Option<(
@@ -269,7 +249,7 @@ fn decode_factor_eval_row(
 ) -> Result<Option<FactorEvalJobRecord>> {
     let Some((
         task_id,
-        mining_range_id,
+        mining_arena_id,
         study_id,
         factor_id,
         segment_seq,
@@ -302,7 +282,7 @@ fn decode_factor_eval_row(
         )
     };
     let eval = report.as_ref().map(|r| {
-        qsuite_factor_store::FactorEvalSummary::from_report(
+        qsuite_factor_service::FactorEvalSummary::from_report(
             0,
             r,
             finished_at.clone().unwrap_or_else(|| created_at.clone()),
@@ -311,7 +291,7 @@ fn decode_factor_eval_row(
     Ok(Some(FactorEvalJobRecord {
         eval_id: format!("fe_{task_id}"),
         task_id,
-        mining_range_id,
+        mining_arena_id,
         study_id,
         factor_id,
         factor_name: spec.factor_name,
@@ -334,7 +314,7 @@ fn load_factor_eval_row(
 ) -> Result<Option<FactorEvalJobRecord>> {
     let row = conn
         .query_row(
-            "SELECT e.task_id, e.mining_range_id, e.study_id, e.factor_id, e.segment_seq, e.request_json,
+            "SELECT e.task_id, e.mining_arena_id, e.study_id, e.factor_id, e.segment_seq, e.request_json,
                     e.result_summary_json, t.status, t.created_at, t.finished_at, t.error_message
              FROM factor_eval_tasks e
              JOIN tasks t USING(task_id)
@@ -363,17 +343,17 @@ fn load_factor_eval_row(
 
 fn load_range_factor_eval_row(
     conn: &rusqlite::Connection,
-    range_id: i64,
+    arena_id: i64,
     task_id: i64,
 ) -> Result<Option<FactorEvalJobRecord>> {
     let row = conn
         .query_row(
-            "SELECT e.task_id, e.mining_range_id, e.study_id, e.factor_id, e.segment_seq, e.request_json,
+            "SELECT e.task_id, e.mining_arena_id, e.study_id, e.factor_id, e.segment_seq, e.request_json,
                     e.result_summary_json, t.status, t.created_at, t.finished_at, t.error_message
              FROM factor_eval_tasks e
              JOIN tasks t USING(task_id)
-             WHERE e.task_id = ?1 AND e.mining_range_id = ?2",
-            params![task_id, range_id],
+             WHERE e.task_id = ?1 AND e.mining_arena_id = ?2",
+            params![task_id, arena_id],
             |r| {
                 Ok((
                     r.get(0)?,
@@ -397,7 +377,7 @@ fn load_range_factor_eval_row(
 impl JobManager {
     pub fn get_factor_eval(&self, target: &str, id: &str) -> Result<FactorEvalJobRecord> {
         let task_id = parse_eval_task_id(id).ok_or(JobsError::NotFound("factor evaluation"))?;
-        let study = self.factor_store().resolve_study(Some(target))?;
+        let study = self.factor_service().resolve_study(Some(target))?;
         let conn = self.db_pool().read();
         load_factor_eval_row(&conn, study.id, study.current_segment_seq, task_id)?
             .ok_or(JobsError::NotFound("factor evaluation"))
@@ -405,11 +385,11 @@ impl JobManager {
 
     pub fn get_range_factor_eval(
         &self,
-        range_target: &str,
+        arena_target: &str,
         id: &str,
     ) -> Result<FactorEvalJobRecord> {
         let task_id = parse_eval_task_id(id).ok_or(JobsError::NotFound("factor evaluation"))?;
-        let range = self.factor_store().get_mining_range(range_target)?.range;
+        let range = self.factor_service().get_mining_arena(arena_target)?.arena;
         let conn = self.db_pool().read();
         load_range_factor_eval_row(&conn, range.id, task_id)?
             .ok_or(JobsError::NotFound("factor evaluation"))
@@ -434,7 +414,7 @@ impl JobManager {
         self.blocking(move |m| {
             let task_id =
                 parse_eval_task_id(&id).ok_or(JobsError::NotFound("factor evaluation"))?;
-            let study = m.factor_store().resolve_study(Some(&target))?;
+            let study = m.factor_service().resolve_study(Some(&target))?;
             {
                 let conn = m.db_pool().read();
                 if load_factor_eval_row(&conn, study.id, study.current_segment_seq, task_id)?
@@ -459,13 +439,13 @@ impl JobManager {
 
     pub async fn cancel_range_factor_eval(
         &self,
-        range_target: String,
+        arena_target: String,
         id: String,
     ) -> Result<FactorEvalJobRecord> {
         self.blocking(move |m| {
             let task_id =
                 parse_eval_task_id(&id).ok_or(JobsError::NotFound("factor evaluation"))?;
-            let range = m.factor_store().get_mining_range(&range_target)?.range;
+            let range = m.factor_service().get_mining_arena(&arena_target)?.arena;
             {
                 let conn = m.db_pool().read();
                 if load_range_factor_eval_row(&conn, range.id, task_id)?.is_none() {
@@ -482,7 +462,7 @@ impl JobManager {
 
     pub fn submit_range_factor_eval(
         &self,
-        range_target: &str,
+        arena_target: &str,
         input: SubmitFactorEval,
     ) -> Result<FactorEvalJobRecord> {
         if input.backfill.is_some() {
@@ -495,9 +475,9 @@ impl JobManager {
                 "segment_seq is not supported for mining range factor evaluations".into(),
             ));
         }
-        let store = self.factor_store();
-        let range = store.get_mining_range(range_target)?.range;
-        if range.status != MiningRangeStatus::Active {
+        let store = self.factor_service();
+        let range = store.get_mining_arena(arena_target)?.arena;
+        if range.status != MiningArenaStatus::Active {
             return Err(JobsError::Conflict(format!(
                 "mining range {:?} is archived and read-only",
                 range.name
@@ -568,8 +548,6 @@ impl JobManager {
                 ts_config: Some(ts_config),
                 instruments: vec![range.universe.clone()],
                 include_series: input.include_series,
-                register_in_range: input.register_in_range,
-                stamp_watermark: input.stamp_watermark,
             }
         } else {
             if opts
@@ -645,13 +623,11 @@ impl JobManager {
                 ts_config: None,
                 instruments: Vec::new(),
                 include_series: input.include_series,
-                register_in_range: input.register_in_range,
-                stamp_watermark: input.stamp_watermark,
             }
         };
         let request_json = serde_json::to_string(&spec)?;
         let stamp = timestamp(Utc::now());
-        let range_id = range.id;
+        let arena_id = range.id;
         let task_id = self.db_pool().write_tx(|tx| {
             let task_id = TaskStore::create_task_in(
                 tx,
@@ -664,9 +640,9 @@ impl JobManager {
             )?;
             tx.execute(
                 "INSERT INTO factor_eval_tasks(
-                    task_id, mining_range_id, study_id, segment_seq, factor_id, target_kind, request_json, created_at, updated_at
+                    task_id, mining_arena_id, study_id, segment_seq, factor_id, target_kind, request_json, created_at, updated_at
                  ) VALUES (?1, ?2, NULL, NULL, ?3, ?4, ?5, ?6, ?6)",
-                params![task_id, range_id, factor_id, target_kind, request_json, stamp],
+                params![task_id, arena_id, factor_id, target_kind, request_json, stamp],
             )?;
             Ok::<_, JobsError>(task_id)
         })?;
@@ -674,7 +650,7 @@ impl JobManager {
         Ok(FactorEvalJobRecord {
             eval_id: format!("fe_{task_id}"),
             task_id,
-            mining_range_id: Some(range_id),
+            mining_arena_id: Some(arena_id),
             study_id: None,
             factor_id,
             factor_name,
@@ -701,9 +677,9 @@ impl JobManager {
         &self,
         actor: &TaskActor,
         target: &str,
-        role: Option<qsuite_factor_store::StudySignalRole>,
+        role: Option<qsuite_factor_service::StudySignalRole>,
     ) -> Result<HoldoutEvalSubmitResult> {
-        let store = self.factor_store();
+        let store = self.factor_service();
         let study = store.resolve_study(Some(target))?;
         if study.status != StudyStatus::Active {
             return Err(JobsError::Conflict(format!(
@@ -718,9 +694,9 @@ impl JobManager {
             return Err(JobsError::Conflict("当前课题尚未进入样本外验收阶段".into()));
         }
         let include_models =
-            role.is_none() || role == Some(qsuite_factor_store::StudySignalRole::Models);
+            role.is_none() || role == Some(qsuite_factor_service::StudySignalRole::Models);
         let include_factors =
-            role.is_none() || role == Some(qsuite_factor_store::StudySignalRole::Factors);
+            role.is_none() || role == Some(qsuite_factor_service::StudySignalRole::Factors);
 
         let mut segment_eval_task_id = None;
         let mut model_enqueued = 0usize;
@@ -774,7 +750,7 @@ impl JobManager {
         target: &str,
         mut input: SubmitFactorEval,
     ) -> Result<FactorEvalJobRecord> {
-        let store = self.factor_store();
+        let store = self.factor_service();
         let study = store.resolve_study(Some(target))?;
         if study.status != StudyStatus::Active {
             return Err(JobsError::Conflict(format!(
@@ -880,8 +856,6 @@ impl JobManager {
                 ts_config: Some(ts_config),
                 instruments: vec![study.universe.clone()],
                 include_series: input.include_series,
-                register_in_range: false,
-                stamp_watermark: false,
             }
         } else {
             validate_market_overrides(&study.market, &input.overrides)?;
@@ -984,8 +958,6 @@ impl JobManager {
                 ts_config: None,
                 instruments: Vec::new(),
                 include_series: input.include_series,
-                register_in_range: false,
-                stamp_watermark: false,
             }
         };
         let request_json = serde_json::to_string(&spec)?;
@@ -1003,7 +975,7 @@ impl JobManager {
             )?;
             tx.execute(
                 "INSERT INTO factor_eval_tasks(
-                    task_id, mining_range_id, study_id, segment_seq, factor_id, target_kind, request_json, created_at, updated_at
+                    task_id, mining_arena_id, study_id, segment_seq, factor_id, target_kind, request_json, created_at, updated_at
                  ) VALUES (?1, NULL, ?2, ?3, ?4, ?5, ?6, ?7, ?7)",
                 params![
                     task_id,
@@ -1021,7 +993,7 @@ impl JobManager {
         Ok(FactorEvalJobRecord {
             eval_id: format!("fe_{task_id}"),
             task_id,
-            mining_range_id: None,
+            mining_arena_id: None,
             study_id: Some(study_id),
             factor_id,
             factor_name,
@@ -1042,10 +1014,10 @@ impl JobManager {
         ctx: &TaskContext,
         shutdown: &mut watch::Receiver<bool>,
     ) -> Result<()> {
-        let (mining_range_id, study_id, segment_seq, factor_id, request_json) = self
+        let (mining_arena_id, study_id, segment_seq, factor_id, request_json) = self
             .blocking(move |m| {
                 let conn = m.db_pool().read();
-                let (mining_range_id, study_id, segment_seq, factor_id, request_json): (
+                let (mining_arena_id, study_id, segment_seq, factor_id, request_json): (
                     Option<i64>,
                     Option<i64>,
                     Option<i32>,
@@ -1053,7 +1025,7 @@ impl JobManager {
                     String,
                 ) = conn
                     .query_row(
-                        "SELECT mining_range_id, study_id, segment_seq, factor_id, request_json
+                        "SELECT mining_arena_id, study_id, segment_seq, factor_id, request_json
                          FROM factor_eval_tasks WHERE task_id = ?",
                         [task_id],
                         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
@@ -1061,7 +1033,7 @@ impl JobManager {
                     .optional()?
                     .ok_or(JobsError::NotFound("factor evaluation"))?;
                 Ok((
-                    mining_range_id,
+                    mining_arena_id,
                     study_id,
                     segment_seq,
                     factor_id,
@@ -1110,15 +1082,18 @@ impl JobManager {
             let stop = stop.clone();
             let drain = drain.clone();
             move |m| {
-                let store = m.factor_store();
-                let factor = if mining_range_id.is_some() {
+                let store = m.factor_service();
+                let factor = if mining_arena_id.is_some() {
                     store.get_global_factor(&factor_id.to_string())?
                 } else {
                     store.get_factor_in_study(study_id, &factor_id.to_string())?
                 };
                 if let Some(ts_config) = spec.ts_config {
+                    let expr_toml = factor.expr_toml.ok_or_else(|| {
+                        JobsError::Invalid("expression factor missing expr_toml".into())
+                    })?;
                     let req = ComputeRequest::EvalCryptoFactor(Box::new(EvalCryptoFactorRequest {
-                        spec_toml: factor.expr_toml,
+                        spec_toml: expr_toml,
                         params: spec.effective_params,
                         instruments: spec.instruments,
                         eval_config: ts_config,
@@ -1142,21 +1117,17 @@ impl JobManager {
                     let report_json = serde_json::to_string(&report)?;
                     let stamp = timestamp(Utc::now());
                     m.db_pool().write_tx(|tx| {
-                        if let Some(range_id) = mining_range_id {
-                            FactorStore::save_time_series_eval_in_range_in(
+                        if let Some(arena_id) = mining_arena_id {
+                            FactorService::save_time_series_eval_in_arena_in(
                                 tx,
-                                range_id,
+                                arena_id,
                                 &factor_id.to_string(),
                                 &report,
-                                spec.register_in_range,
-                                MiningRangeFactorStatus::Accepted,
-                                range_factor_origin(factor.source),
-                                spec.stamp_watermark,
                             )?;
                         } else {
                             let sid = study_id
                                 .ok_or_else(|| JobsError::Invalid("missing eval scope".into()))?;
-                            FactorStore::save_time_series_eval_in_study_in(
+                            FactorService::save_time_series_eval_in_study_in(
                                 tx,
                                 sid,
                                 segment_seq,
@@ -1179,7 +1150,7 @@ impl JobManager {
                     .ok_or_else(|| JobsError::Invalid("missing factor eval config".into()))?;
                 let request = match factor.kind {
                     FactorKind::Gru => {
-                        let detail = if mining_range_id.is_some() {
+                        let detail = if mining_arena_id.is_some() {
                             store.get_global_factor_detail(&factor_id.to_string())?
                         } else {
                             store.get_factor_detail_in_study(study_id, &factor_id.to_string())?
@@ -1202,7 +1173,7 @@ impl JobManager {
                         })
                     }
                     FactorKind::Lgbm | FactorKind::Linear => {
-                        let detail = if mining_range_id.is_some() {
+                        let detail = if mining_arena_id.is_some() {
                             store.get_global_factor_detail(&factor_id.to_string())?
                         } else {
                             store.get_factor_detail_in_study(study_id, &factor_id.to_string())?
@@ -1218,8 +1189,11 @@ impl JobManager {
                         )?
                     }
                     FactorKind::Expr => {
+                        let expr_toml = factor.expr_toml.ok_or_else(|| {
+                            JobsError::Invalid("expression factor missing expr_toml".into())
+                        })?;
                         ComputeRequest::EvalSingleFactor(Box::new(EvalSingleFactorRequest {
-                            spec_toml: factor.expr_toml,
+                            spec_toml: expr_toml,
                             params: spec.effective_params,
                             eval_config,
                             include_series: spec.include_series,
@@ -1270,16 +1244,12 @@ impl JobManager {
                 let report_json = serde_json::to_string(&report)?;
                 let stamp = timestamp(Utc::now());
                 m.db_pool().write_tx(|tx| {
-                    if let Some(range_id) = mining_range_id {
-                        FactorStore::save_factor_eval_in_range_in(
+                    if let Some(arena_id) = mining_arena_id {
+                        FactorService::save_factor_eval_in_arena_in(
                             tx,
-                            range_id,
+                            arena_id,
                             &factor_id.to_string(),
                             &report,
-                            spec.register_in_range,
-                            MiningRangeFactorStatus::Accepted,
-                            range_factor_origin(factor.source),
-                            spec.stamp_watermark,
                         )?;
                     } else {
                         let sid = study_id
@@ -1287,11 +1257,11 @@ impl JobManager {
                         let seq = segment_seq
                             .ok_or_else(|| JobsError::Invalid("missing segment_seq".into()))?;
                         if let Some(target) = &spec.backfill {
-                            FactorStore::backfill_research_in(
+                            FactorService::backfill_research_in(
                                 tx, sid, seq, factor_id, target, &report,
                             )?;
                         } else {
-                            FactorStore::save_factor_eval_in_study_in(
+                            FactorService::save_factor_eval_in_study_in(
                                 tx,
                                 sid,
                                 Some(seq),

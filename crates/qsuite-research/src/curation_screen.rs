@@ -141,12 +141,12 @@ fn shard_index(id: i64, total: usize) -> usize {
     screen_shard_index(id, total)
 }
 
-fn storage(error: FactorStoreError) -> ProtoError {
+fn storage(error: FactorServiceError) -> ProtoError {
     ProtoError::Storage(error.to_string())
 }
 
 struct LibraryProvider<'a> {
-    store: &'a FactorStore,
+    store: &'a FactorService,
     hash: &'a str,
     groups: &'a [Vec<i64>],
     unpersisted: &'a BTreeMap<i64, qsuite_factor_types::eval::CompressedFingerprint>,
@@ -193,16 +193,20 @@ impl ScreenShardProvider for LibraryProvider<'_> {
             .copied()
             .filter(|id| !self.unpersisted.contains_key(id))
             .collect();
-        let mut rows = if db_ids.is_empty() {
-            Vec::new().into_iter()
+        let mut by_id: BTreeMap<i64, qsuite_factor_types::FingerprintRecord> = if db_ids.is_empty()
+        {
+            BTreeMap::new()
         } else {
             self.store
-                .load_raw_fingerprint_rows(self.hash, &db_ids)
+                .list_fingerprints(self.hash, &db_ids)
                 .map_err(storage)?
                 .into_iter()
+                .map(|r| (r.factor_id, r))
+                .collect()
         };
+        let blobs_dir = self.store.blobs_dir();
         let mut reps = Vec::new();
-        let mut blobs = Vec::new();
+        let mut builder = BlobAttachmentBuilder::with_max_bytes(max_blob);
         let mut expanded = 0usize;
         let mut consumed = 0usize;
         for &id in batch {
@@ -214,14 +218,29 @@ impl ScreenShardProvider for LibraryProvider<'_> {
                 let blob_len = fp.blob_bytes.len();
                 if consumed > 0
                     && (expanded.saturating_add(est) > max_expanded
-                        || blobs.len().saturating_add(blob_len) > max_blob)
+                        || builder.len().saturating_add(blob_len) > max_blob)
                 {
                     break;
                 }
                 if est > max_expanded || blob_len > max_blob {
                     return Err(ProtoError::TooLarge);
                 }
-                let wire = WireFingerprint::attach_compressed(fp, &mut blobs)?;
+                let data = builder.attach_bytes(&fp.blob_sha256, &fp.blob_bytes)?;
+                let wire = WireFingerprint {
+                    fp_config_hash: fp.fp_config_hash.clone(),
+                    data_latest_date: fp.data_latest_date.to_string(),
+                    start_date: fp.start_date.to_string(),
+                    end_date: fp.end_date.to_string(),
+                    universe: fp.universe.clone(),
+                    neutralize: fp.neutralize,
+                    sample_days: fp.sample_days,
+                    security_count: fp.security_count,
+                    coverage_ratio: fp.coverage_ratio,
+                    encoding: FingerprintEncoding::Zlib,
+                    expanded_len: fp.expanded_len,
+                    blob_sha256: fp.blob_sha256.clone(),
+                    data,
+                };
                 expanded = expanded.saturating_add(est);
                 reps.push(WireCurationRep {
                     factor_id: id,
@@ -229,25 +248,25 @@ impl ScreenShardProvider for LibraryProvider<'_> {
                 });
                 consumed += 1;
             } else {
-                let row = rows
-                    .next()
-                    .filter(|row| row.factor_id == id)
+                let rec = by_id
+                    .remove(&id)
                     .ok_or(ProtoError::Invalid("missing representative fingerprint"))?;
-                let blob_len = row.compressed_blob.len();
-                let est = row
-                    .sample_days
-                    .saturating_mul(row.security_count)
-                    .max(blob_len);
-                if consumed > 0
-                    && (expanded.saturating_add(est) > max_expanded
-                        || blobs.len().saturating_add(blob_len) > max_blob)
-                {
+                let est = rec.sample_days.saturating_mul(rec.security_count).max(1);
+                if consumed > 0 && expanded.saturating_add(est) > max_expanded {
                     break;
                 }
-                if est > max_expanded || blob_len > max_blob {
+                if est > max_expanded {
                     return Err(ProtoError::TooLarge);
                 }
-                let wire = attach_stored(row, &mut blobs).map_err(storage)?;
+                let snap = builder.clone();
+                let wire = match pack_wire_fingerprint(&rec, &blobs_dir, &mut builder) {
+                    Ok(w) => w,
+                    Err(ProtoError::TooLarge) if consumed > 0 => {
+                        builder = snap;
+                        break;
+                    }
+                    Err(e) => return Err(e),
+                };
                 expanded = expanded.saturating_add(est);
                 reps.push(WireCurationRep {
                     factor_id: id,
@@ -256,7 +275,13 @@ impl ScreenShardProvider for LibraryProvider<'_> {
                 consumed += 1;
             }
         }
-        Ok((consumed, ScreenRepChunk { reps, blobs }))
+        Ok((
+            consumed,
+            ScreenRepChunk {
+                reps,
+                blobs: builder.into_bytes(),
+            },
+        ))
     }
 }
 
@@ -315,16 +340,20 @@ impl RepLibrary {
         self.shards.iter().any(Shard::has_pending_delta)
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "curation screen coordinator carrying backend, shard scope, threshold, and signed mode"
+    )]
     pub(super) fn screen(
         &mut self,
-        store: &FactorStore,
+        store: &FactorService,
         backend: &mut dyn KernelBackend,
         domain: &str,
         hash: &str,
         candidates: &[WireCurationRep],
         blobs: &[u8],
         threshold: f64,
+        signed: bool,
         fp_cfg: FingerprintConfig,
         stop: Option<&AtomicBool>,
     ) -> ScreenResult<Matches> {
@@ -397,6 +426,7 @@ impl RepLibrary {
             threshold,
             fp: fp_cfg,
             include_intra_candidates: true,
+            signed,
             shards: logical_shards.clone(),
             candidates: packed_candidates,
             candidate_blobs,
@@ -422,11 +452,19 @@ impl RepLibrary {
             }
         }
         for hits in &mut merged {
-            hits.sort_by(|a, b| {
-                b.approx_abs_corr
-                    .total_cmp(&a.approx_abs_corr)
-                    .then(a.id.cmp(&b.id))
-            });
+            if signed {
+                hits.sort_by(|a, b| {
+                    b.approx_corr
+                        .total_cmp(&a.approx_corr)
+                        .then(a.id.cmp(&b.id))
+                });
+            } else {
+                hits.sort_by(|a, b| {
+                    b.approx_abs_corr
+                        .total_cmp(&a.approx_abs_corr)
+                        .then(a.id.cmp(&b.id))
+                });
+            }
             hits.dedup_by_key(|h| h.id);
         }
         Ok(merged)

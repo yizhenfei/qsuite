@@ -50,7 +50,7 @@ class PrRiskGateTest(unittest.TestCase):
     def test_classifies_all_four_risk_domains(self) -> None:
         result = self.classify(
             [
-                "crates/qsuite-factor-store/src/store/migrate_v24.rs",
+                "crates/qsuite-factor-service/src/store/migrate_v24.rs",
                 "Dockerfile",
                 "crates/qsuite-worker-proto/src/lib.rs",
                 "crates/qsuite-factor/src/ts_ops.rs",
@@ -76,7 +76,7 @@ class PrRiskGateTest(unittest.TestCase):
     def test_destructive_ddl_detection_excludes_test_files(self) -> None:
         diff = "\n".join(
             [
-                "+++ b/crates/qsuite-factor-store/src/tests.rs",
+                "+++ b/crates/qsuite-factor-service/src/tests.rs",
                 "+DROP TABLE old_table;",
                 "+++ b/crates/qsuite-jobs/src/store/upgrade.rs",
                 "+ALTER TABLE jobs DROP COLUMN legacy_col;",

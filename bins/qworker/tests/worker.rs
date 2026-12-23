@@ -172,7 +172,7 @@ fn qworker_binary_links_no_sqlite_or_outbound_llm_http_client() {
                 "libsqlite3-sys",
                 "rusqlite",
                 "ureq",
-                "qsuite-factor-store",
+                "qsuite-factor-service",
                 "qsuite-llm-client",
                 "reqwest",
                 "hyper"

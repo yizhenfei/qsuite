@@ -1,6 +1,6 @@
 use super::*;
 use crate::cluster::WorkloadId;
-use qsuite_factor_store::{StudySeedOptions, StudySeedRunRecord, StudySeedRunStatus as Status};
+use qsuite_factor_service::{StudySeedOptions, StudySeedRunRecord, StudySeedRunStatus as Status};
 use qsuite_research::FactorResearchExt;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -28,7 +28,7 @@ impl JobManager {
         let (mut run, standalone) = self
             .blocking(move |manager| {
                 let run = manager
-                    .factor_store()
+                    .factor_service()
                     .create_study_seed_run_with_submitter(
                         Some(&target),
                         &options,
@@ -46,7 +46,7 @@ impl JobManager {
             }
             let id = run.id;
             run = self
-                .blocking(move |m| Ok(m.factor_store().get_study_seed_run(id)?))
+                .blocking(move |m| Ok(m.factor_service().get_study_seed_run(id)?))
                 .await?;
         }
         if wait
@@ -63,7 +63,7 @@ impl JobManager {
 
     pub async fn list_study_seed_runs(&self, target: String) -> Result<Vec<StudySeedRunRecord>> {
         self.blocking(move |m| {
-            let store = m.factor_store();
+            let store = m.factor_service();
             let study = store.resolve_study(Some(&target))?;
             Ok(store.list_study_seed_runs(study.id, usize::MAX)?)
         })
@@ -82,8 +82,8 @@ impl JobManager {
         .await
     }
 
-    fn seed_store_for_target(&self, target: &str, id: i64) -> Result<FactorStore> {
-        let store = self.factor_store();
+    fn seed_store_for_target(&self, target: &str, id: i64) -> Result<FactorService> {
+        let store = self.factor_service();
         let study = store.resolve_study(Some(target))?;
         if store.get_study_seed_run(id)?.study_id != study.id {
             return Err(JobsError::NotFound("study seed run"));
@@ -112,7 +112,7 @@ impl JobManager {
     ) -> Result<StudySeedRunRecord> {
         let actor = actor.clone();
         self.blocking(move |m| {
-            let store = m.factor_store();
+            let store = m.factor_service();
             let study = store.resolve_study(Some(&target))?;
             m.cancel_for_actor(
                 &actor,
@@ -205,7 +205,7 @@ impl JobManager {
         shutdown: &watch::Receiver<bool>,
     ) -> Result<Option<Duration>> {
         let run = self
-            .blocking(move |m| Ok(m.factor_store().mark_study_seed_run_running(id, resume)?))
+            .blocking(move |m| Ok(m.factor_service().mark_study_seed_run_running(id, resume)?))
             .await?;
         if run.status != Status::Running || shutting_down(shutdown) {
             return Ok(None);
@@ -219,7 +219,7 @@ impl JobManager {
             let drain = drain.clone();
             move |m| {
                 m.with_backend(WorkloadId::SeedRun(id), rx, drain, None, |backend| {
-                    Ok(m.factor_store().execute_study_seed_run_with_backend(
+                    Ok(m.factor_service().execute_study_seed_run_with_backend(
                         id,
                         backend,
                         Some(&stop),
@@ -246,7 +246,7 @@ impl JobManager {
         }
         let Err(error) = result else { return Ok(None) };
         self.blocking(move |m| {
-            let store = m.factor_store();
+            let store = m.factor_service();
             let current = store.get_study_seed_run(id)?;
             if current.status != Status::Running {
                 return Ok(None);

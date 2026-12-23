@@ -28,17 +28,18 @@ impl Representatives {
 }
 
 impl Checkpoints<'_, '_, '_> {
-    fn prepare_wave(&self, anchor: &Anchor, queue: &mut VecDeque<Target>) -> Result<PreparedBatch> {
+    fn prepare_wave(
+        &self,
+        _anchor: &Anchor,
+        queue: &mut VecDeque<Target>,
+    ) -> Result<PreparedBatch> {
         let mut batch = PreparedBatch::default();
-        let mut ranks = HashSet::new();
         let mut hashes = HashSet::new();
         let mut deferred = VecDeque::new();
         while let Some(mut t) = queue.pop_front() {
             check_stop(self.opts.stop.as_deref())?;
             let c = &t.cand.c;
-            if !t.cand.forced()
-                && (ranks.contains(&c.rank_equiv_hash) || hashes.contains(&c.canonical_hash))
-            {
+            if !t.cand.forced() && hashes.contains(&c.oriented_canonical_hash) {
                 deferred.push_back(t);
                 continue;
             }
@@ -47,31 +48,17 @@ impl Checkpoints<'_, '_, '_> {
                 batch.folded.insert(batch.len(), t.cand.c);
                 continue;
             }
-            ranks.insert(c.rank_equiv_hash.clone());
-            hashes.insert(c.canonical_hash.clone());
+            hashes.insert(c.oriented_canonical_hash.clone());
             batch.targets.push(t);
         }
         *queue = deferred;
-        let ids = batch
-            .targets
-            .iter()
-            .map(|t| t.cand.c.factor_id)
-            .collect::<Vec<_>>();
-        let evidence = self.db.curation_evidence_ids(
-            &ids,
-            &anchor.end.to_string(),
-            &anchor.cfg.universe.to_string(),
-        )?;
-        for t in &mut batch.targets {
-            t.shortcut = evidence.contains(&t.cand.c.factor_id);
-        }
         Ok(batch)
     }
 
     fn replay(
         &mut self,
         backend: &mut dyn KernelBackend,
-        anchor: &Anchor,
+        _anchor: &Anchor,
         mut batch: PreparedBatch,
         result: Option<CurateInspectOutput>,
     ) -> Result<Vec<FactorCurationRecord>> {
@@ -91,7 +78,11 @@ impl Checkpoints<'_, '_, '_> {
             let (target, item) = inspected.next().unwrap();
             let mut cand = target.cand;
             if cand.c.factor_id != item.factor_id
-                || (item.verdict == CurateHealthVerdict::Keep) != item.fingerprint.is_some()
+                || if item.sparse_input_exempt {
+                    item.verdict != CurateHealthVerdict::Keep || item.fingerprint.is_some()
+                } else {
+                    (item.verdict == CurateHealthVerdict::Keep) != item.fingerprint.is_some()
+                }
             {
                 return Err(proto_error(ProtoError::Invalid("curation item")));
             }
@@ -101,20 +92,17 @@ impl Checkpoints<'_, '_, '_> {
                 continue;
             }
             let c = &mut cand.c;
-            c.evidence_start_date = Some(anchor.start.to_string());
-            c.evidence_end_date = Some(anchor.end.to_string());
             c.coverage_ratio = Some(item.coverage_ratio);
             c.max_tie_ratio = Some(item.max_tie_ratio);
             c.rank_autocorr_1d = item.rank_autocorr_1d;
-            c.anchor_max_abs_ic = Some(item.anchor_max_abs_ic);
             c.verdict = match item.verdict {
                 CurateHealthVerdict::Keep => Keep,
                 CurateHealthVerdict::LowCoverage => LowCoverage,
                 CurateHealthVerdict::DegenerateTies => DegenerateTies,
-                CurateHealthVerdict::UntradableFlicker => UntradableFlicker,
-                CurateHealthVerdict::EmpiricalDeadwood => EmpiricalDeadwood,
             };
-            if let Some(fingerprint) = item.fingerprint {
+            if item.sparse_input_exempt {
+                slots.push(Slot::Ready(self.reps.register_sparse_exempt(cand)));
+            } else if let Some(fingerprint) = item.fingerprint {
                 candidates.push(WireCurationRep {
                     factor_id: item.factor_id,
                     fingerprint,
@@ -147,7 +135,8 @@ impl Checkpoints<'_, '_, '_> {
                                 &hash,
                                 remaining,
                                 &result.blobs,
-                                0.88,
+                                0.98,
+                                true,
                                 FP,
                                 stop,
                             )
@@ -198,7 +187,7 @@ impl Checkpoints<'_, '_, '_> {
             if let Some(seed) = self.seed
                 && seed.interrupted(self.db)?
             {
-                return Err(FactorStoreError::Interrupted("paused".into()));
+                return Err(FactorServiceError::Interrupted("paused".into()));
             }
             check_drain(self.opts)?;
             let mut wave = self.prepare_wave(anchor, &mut queue)?;
@@ -264,10 +253,9 @@ impl Checkpoints<'_, '_, '_> {
     }
     fn record_anchor(&mut self, anchor: &Anchor, etf: bool) {
         if etf {
-            self.run.etf_anchor_range = Some(anchor.range());
-            self.run.etf_fp_hash.clone_from(&anchor.hash);
+            self.run.anchor_config.etf = Some(anchor.entry());
         } else {
-            self.run.stock_fp_hash = anchor.hash.clone().unwrap();
+            self.run.anchor_config.stock = Some(anchor.entry());
         }
     }
     fn flush_screens(
@@ -285,7 +273,8 @@ impl Checkpoints<'_, '_, '_> {
                         hash,
                         &[],
                         &[],
-                        0.88,
+                        0.98,
+                        true,
                         FP,
                         stop,
                     )

@@ -138,7 +138,7 @@ fn logical_shard_delta_journal_computes_exact_net_transitions() {
 #[test]
 fn logical_screen_stream_supports_warm_hits_eviction_and_delta_updates() {
     let dir = tempfile::tempdir().unwrap();
-    let store = FactorStore::open_pool_default(dir.path().join("test.db")).unwrap();
+    let store = FactorService::open_pool_default(dir.path().join("test.db")).unwrap();
     let mut blobs = vec![];
     let candidates = (501..=516)
         .map(|factor_id| WireCurationRep {
@@ -178,6 +178,7 @@ fn logical_screen_stream_supports_warm_hits_eviction_and_delta_updates() {
             &candidates,
             &blobs,
             0.54,
+            false,
             fp_cfg.clone(),
             None,
         )
@@ -198,6 +199,7 @@ fn logical_screen_stream_supports_warm_hits_eviction_and_delta_updates() {
             &candidates,
             &blobs,
             0.54,
+            false,
             fp_cfg.clone(),
             None,
         )
@@ -225,6 +227,7 @@ fn logical_screen_stream_supports_warm_hits_eviction_and_delta_updates() {
             &candidates,
             &blobs,
             0.54,
+            false,
             fp_cfg.clone(),
             None,
         )
@@ -240,6 +243,7 @@ fn logical_screen_stream_supports_warm_hits_eviction_and_delta_updates() {
         fingerprint: WireFingerprint::attach(fp(900), &mut passthrough_blobs).unwrap(),
     }];
     let passthrough = CurateScreenBatch {
+        signed: false,
         bucket_key: Some(screen_bucket_key("curation", "fp", 0, 2)),
         include_intra_candidates: false,
         scope: ScreenScope::Frame,
@@ -271,6 +275,7 @@ fn logical_screen_stream_supports_warm_hits_eviction_and_delta_updates() {
             &candidates,
             &blobs,
             0.54,
+            false,
             fp_cfg,
             None,
         )
