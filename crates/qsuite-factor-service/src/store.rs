@@ -9,6 +9,7 @@ use std::{
 };
 
 mod study;
+mod top5_screen;
 use study::{load_study, require_phase};
 pub(crate) mod convergence;
 pub(crate) mod curation;
@@ -264,6 +265,13 @@ pub const FACTOR_MIGRATIONS: &[Migration] = &[
         version: 31,
         name: "factor_library_refactor",
         sql: include_str!("schema_v31.sql"),
+    },
+    Migration {
+        disable_foreign_keys: false,
+        namespace: NAMESPACE,
+        version: 32,
+        name: "factor_top5_screens",
+        sql: include_str!("schema_v32.sql"),
     },
 ];
 

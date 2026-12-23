@@ -1330,6 +1330,9 @@ impl KernelSession<'_> {
             ComputeRequest::EvalSeeds(req) => {
                 SeedsEvaluated(self.eval_seeds(req, stop, on_progress)?)
             }
+            ComputeRequest::ScreenTop5(req) => {
+                Top5Screened(self.screen_top5(req, stop, on_progress)?)
+            }
             ComputeRequest::ComputeFingerprints(req) => {
                 FingerprintsComputed(self.fingerprints(req, false, stop, on_progress)?)
             }

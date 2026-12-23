@@ -517,6 +517,16 @@ fn default_benchmark_string() -> String {
     qsuite_factor::DEFAULT_BENCHMARK_INDEX.to_string()
 }
 
+/// Built-in Top 5% observations for one horizon. Never a complete evaluation.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Top5Screen {
+    pub factor_id: i64,
+    pub expr_hash: String,
+    pub ann_excess: Option<f64>,
+    pub ir: Option<f64>,
+    pub one_sided_turnover: Option<f64>,
+}
+
 /// Additional, segment-local research metrics. An absent summary identifies a legacy evaluation.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]

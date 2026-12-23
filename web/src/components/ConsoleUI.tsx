@@ -57,6 +57,7 @@ export const waitReasons: Record<WaitReason, string> = {
 export const progressUnits: Record<string, string> = {
   轮: '轮',
   因子: '因子',
+  切片: '切片',
   试验: '试验',
   折: '折',
   交易日: '交易日',

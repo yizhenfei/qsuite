@@ -1,6 +1,6 @@
 use crate::{
     ComputePool, EvalConfig, EvalContext, EvalError, FactorEvalReport, FactorEvalRunTiming,
-    IcSummary, forward::ForwardReturns, timing::dur_us,
+    HeadMetrics, IcSummary, forward::ForwardReturns, research, timing::dur_us,
 };
 use qsuite_data_engine::DataView;
 use qsuite_factor::{CheckedFactor, FactorSpec, SharedExpressions};
@@ -169,19 +169,28 @@ impl EvalBatch {
         config: EvalConfig,
         batch_size: usize,
     ) -> Self {
+        let mut batch = Self::without_forward_returns(pool, view, config);
+        if batch_size >= 2 {
+            batch.forward = ForwardLease::acquire(pool, &batch.view, batch.config.ic_horizon);
+        }
+        batch
+    }
+
+    /// Head-only screening never computes IC. Keep the expression budget
+    /// without reserving a full panel of IC forward returns.
+    pub fn without_forward_returns(
+        pool: &ComputePool,
+        view: Arc<DataView>,
+        config: EvalConfig,
+    ) -> Self {
         let reservation = Reservation {
             used: pool.reserved_bytes.clone(),
             bytes: 0,
         };
-        let forward = if batch_size >= 2 {
-            ForwardLease::acquire(pool, &view, config.ic_horizon)
-        } else {
-            None
-        };
         Self {
             view,
             config,
-            forward,
+            forward: None,
             expressions: None,
             reservation,
         }
@@ -235,6 +244,31 @@ impl EvalBatch {
 
     pub fn config(&self) -> &EvalConfig {
         &self.config
+    }
+
+    /// Evaluate the built-in top 5% at a 1, 5, 10 or 20 day horizon.
+    pub fn evaluate_top5(
+        &self,
+        spec: &FactorSpec,
+        horizon: usize,
+    ) -> Result<HeadMetrics, EvalError> {
+        if !research::HORIZONS.contains(&horizon) {
+            return Err(EvalError::InvalidConfig(format!(
+                "invalid Top 5% horizon {horizon}, expected 1, 5, 10 or 20"
+            )));
+        }
+        let ctx = self.context();
+        ctx.check_config(&self.config)?;
+        let (_, checked) = crate::prepare_factor(spec, &self.config)?;
+        let (values, _) = ctx.evaluate_batch_signal(&checked, Some(self))?;
+        let values = ctx.observation_values(&values, checked.warmup_days)?;
+        Ok(research::top5(
+            &ctx,
+            values,
+            checked.warmup_days,
+            horizon,
+            &self.config,
+        ))
     }
 
     pub fn evaluate_screened(
@@ -411,6 +445,36 @@ mod tests {
 
     fn bits(v: &[f64]) -> Vec<u64> {
         v.iter().map(|x| x.to_bits()).collect()
+    }
+
+    #[test]
+    fn top5_rejects_invalid_horizons_and_preserves_missing_metrics() {
+        let (view, config) = fixture();
+        let spec = checked("cs_rank(close)").spec;
+        let batch = EvalBatch::new(&ComputePool::new(1), view, config, 1);
+        for horizon in [0, 2, 3, 6, 15, 21, usize::MAX] {
+            assert!(matches!(
+                batch.evaluate_top5(&spec, horizon),
+                Err(EvalError::InvalidConfig(msg)) if msg.contains("horizon")
+            ));
+        }
+        assert!(matches!(
+            batch.evaluate_top5(&checked("ts_delta(close, 3)").spec, 1),
+            Err(EvalError::InvalidConfig(msg)) if msg.contains("warmup")
+        ));
+        let r = batch
+            .evaluate_with_signal_and_timing(&spec)
+            .unwrap()
+            .0
+            .research
+            .unwrap();
+        let single = batch.evaluate_top5(&spec, 1).unwrap();
+        assert_eq!(single, (Some(0.), None, None));
+        assert_eq!(
+            single,
+            (r.top5_ann_excess, r.top5_ir, r.top5_one_sided_turnover)
+        );
+        assert_eq!(batch.evaluate_top5(&spec, 5).unwrap(), (None, None, None));
     }
 
     #[test]

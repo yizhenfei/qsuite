@@ -136,6 +136,7 @@ CREATE INDEX idx_factor_combine_seg_models_blob
 - `ignore_discovery_watermark == true` 时，`Study Factor Sync` 与 `Rolling FactorSet` 均跳过 `f.discovery_end_date` 过滤且 `firewall_blocked_count == 0`，但数值评测与相关性去重仍严守 `<= t_win_end(s)`。
 - `FactorSetFilterSpec` 新增 `neutralize: Option<NeutralizeMode>` 与 `rolling: Option<FactorSetRollingSpec>`（`step_bars`, `window_bars`, `eval_horizon`, `head_quantile`, `max_replacements`, `auto_import_global`）。
 - 滚动切片因果边界：`i_win_end = i_eff - (eval_horizon + 1)`，`i_win_start = i_win_end - window_bars + 1`。跨样本段续算沿同一相位步进。
+- 滚动建集复用窗口评测结果，按批保存正交筛选进度。初筛条件、相关性分块与输入变化后的恢复规则见[滚动因子集的评测、正交筛选与恢复](rolling-factor-set-performance.md)。
 - 在位留存迟滞（`max_replacements = Some(R)`）：阶段 A 保留 `include_ids` 与满足正净超额底线的前 `M_keep = |I_prev|.saturating_sub(R)` 位在位因子做正交基座；阶段 B 联合在位剩余与达标新挑战者按当期优先级降序正交补齐，新挑战者入选数严格 `<= R`。
 
 ### 3.2 模块二：样本外锁定契约两步因果续滚

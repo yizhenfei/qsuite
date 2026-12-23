@@ -1787,6 +1787,44 @@ pub struct FactorSetProgress {
     pub exact_pairs: usize,
 }
 
+pub const ROLLING_CHECKPOINT_KEY: &str = "rolling";
+pub const ROLLING_STAGE: &str = "滚动切片筛选";
+
+/// A completed empty window is significant even though it publishes no slice.
+#[derive(Debug, Clone, serde::Serialize, Deserialize, PartialEq, Eq)]
+pub struct RollingWindow {
+    pub last_candidate_id: i64,
+    pub input_digest: String,
+    pub eval_config_hash: Option<String>,
+    pub selected: Vec<i64>,
+}
+
+#[derive(Debug, Clone, Copy, serde::Serialize, Deserialize, PartialEq, Eq)]
+pub enum RollingPhase {
+    Retain,
+    Fill,
+}
+
+#[derive(Debug, Clone, serde::Serialize, Deserialize, PartialEq, Eq)]
+pub struct RollingPosition {
+    pub ranking_digest: String,
+    pub phase: RollingPhase,
+    pub next: usize,
+}
+
+#[derive(Debug, Clone, serde::Serialize, Deserialize, PartialEq, Eq)]
+pub struct RollingBuildProgress {
+    pub plan_digest: String,
+    pub completed: Vec<RollingWindow>,
+    pub current: Option<RollingWindow>,
+    pub position: Option<RollingPosition>,
+}
+
+enum SavedProgress {
+    Orthogonal(FactorSetProgress),
+    Rolling(RollingBuildProgress),
+}
+
 pub struct FactorSetFingerprint {
     pub blob_sha256: String,
     pub expanded_bytes: usize,
@@ -1798,6 +1836,7 @@ pub struct FactorSetBuildPlan {
     pub commit_seq: i64,
     pub progress: Option<FactorSetProgress>,
     pub retry_progress: Option<FactorSetProgress>,
+    pub rolling_progress: Option<RollingBuildProgress>,
     pub study: StudyRecord,
     pub set_id: i64,
     pub segment_seq: i32,
@@ -1821,17 +1860,23 @@ fn build_study(db: &Connection, id: i64, segment: i32) -> Result<StudyRecord> {
 fn build_progress(
     cp: &TaskCheckpoint,
     inputs: &serde_json::Value,
-) -> Result<Option<FactorSetProgress>> {
+) -> Result<Option<SavedProgress>> {
     let mut cursor: serde_json::Value = serde_json::from_str(&cp.cursor_json)
         .map_err(|_| InvalidInput("invalid factor set checkpoint".into()))?;
-    let progress = cursor
-        .as_object_mut()
-        .and_then(|object| object.remove("orthogonal"));
+    let progress = cursor.as_object_mut().and_then(|object| {
+        object
+            .remove("orthogonal")
+            .map(|v| serde_json::from_value(v).map(SavedProgress::Orthogonal))
+            .or_else(|| {
+                object
+                    .remove(ROLLING_CHECKPOINT_KEY)
+                    .map(|v| serde_json::from_value(v).map(SavedProgress::Rolling))
+            })
+    });
     if cp.schema_version != 1 || cp.commit_seq < 1 || &cursor != inputs {
         return Err(InvalidInput("factor set checkpoint inputs changed".into()));
     }
     progress
-        .map(serde_json::from_value)
         .transpose()
         .map_err(|_| InvalidInput("invalid factor set checkpoint progress".into()))
 }
@@ -1840,7 +1885,7 @@ fn retry_progress_in(
     tx: &Transaction<'_>,
     task_id: i64,
     inputs: &serde_json::Value,
-) -> Result<Option<FactorSetProgress>> {
+) -> Result<Option<SavedProgress>> {
     let mut previous = tx.prepare_cached(
         "SELECT p.task_id FROM tasks t
          JOIN study_factor_set_tasks cur ON cur.task_id=t.task_id AND cur.study_id=t.study_id
@@ -1893,6 +1938,17 @@ impl FactorService {
         let study = build_study(&tx, sid, segment_seq)?;
         let spec: FactorSetFilterSpec = serde_json::from_str(&json)?;
         validate(&tx, &study, &spec)?;
+        let (progress, retry_progress, rolling_progress) = match (progress, retry_progress) {
+            (None, None) => (None, None, None),
+            (Some(SavedProgress::Orthogonal(p)), _) if !spec.is_rolling() => (Some(p), None, None),
+            (_, Some(SavedProgress::Orthogonal(p))) if !spec.is_rolling() => (None, Some(p), None),
+            (Some(SavedProgress::Rolling(p)), _) | (_, Some(SavedProgress::Rolling(p)))
+                if spec.is_rolling() =>
+            {
+                (None, None, Some(p))
+            }
+            _ => return Err(InvalidInput("factor set checkpoint kind mismatch".into())),
+        };
         let pit_window = resolve_pit_window(&study, &spec)?;
         let frozen_ids: Vec<i64> = {
             let mut stmt = tx.prepare(
@@ -1919,7 +1975,7 @@ impl FactorService {
                     expr_toml: stmt.query_row([factor_id], |r| r.get(0))?,
                 });
             }
-        } else {
+        } else if !spec.is_rolling() {
             let all = pool(&tx, &study, true, None, None)?;
             if !frozen_ids.is_empty() {
                 if spec.exact_orthogonal {
@@ -1994,6 +2050,7 @@ impl FactorService {
             commit_seq,
             progress,
             retry_progress,
+            rolling_progress,
             study,
             set_id,
             segment_seq,
@@ -2069,6 +2126,62 @@ impl FactorService {
             if !TaskStore::upsert_checkpoint_in(tx,run_epoch,&cp)? {return Ok(false);}
             tx.execute("UPDATE tasks SET progress_done=?,progress_total=?,progress_unit='因子',stage='正交去重',updated_at=?
                 WHERE task_id=? AND status='running' AND run_epoch=?",params![progress.processed,total,stamp,task_id,run_epoch])?;
+            Ok(true)
+        })
+    }
+
+    /// The reports and screening rows are themselves durable. Between selection
+    /// checkpoints only update the stage text; never roll the window count back
+    /// to zero on a stage change.
+    pub fn record_rolling_progress(
+        &self,
+        task_id: i64,
+        run_epoch: i64,
+        commit_seq: Option<i64>,
+        total: usize,
+        stage: &str,
+        progress: &RollingBuildProgress,
+    ) -> Result<bool> {
+        let done = progress.completed.len();
+        if done > total || (done == total && progress.current.is_some()) {
+            return Err(InvalidInput("invalid rolling factor set progress".into()));
+        }
+        let saved = commit_seq
+            .map(|_| serde_json::to_value(progress))
+            .transpose()?;
+        self.write_tx(|tx| {
+            let Some((set_id, segment, spec)) = tx.query_row(
+                "SELECT fst.set_id, fst.segment_seq, s.spec_json
+                 FROM study_factor_set_tasks fst JOIN tasks t USING(task_id)
+                 JOIN study_factor_sets s ON s.id=fst.set_id AND s.study_id=fst.study_id
+                 WHERE fst.task_id=? AND t.status='running' AND t.run_epoch=?
+                   AND fst.task_id=(SELECT max(task_id) FROM study_factor_set_tasks WHERE set_id=fst.set_id)",
+                params![task_id, run_epoch],
+                |r| Ok((r.get::<_,i64>(0)?,r.get::<_,i32>(1)?,r.get::<_,String>(2)?)),
+            ).optional()? else {return Ok(false)};
+            let stamp = now();
+            if let (Some(seq), Some(state)) = (commit_seq, saved) {
+                let cp = TaskCheckpoint {
+                    task_id,
+                    schema_version: 1,
+                    commit_seq: seq,
+                    cursor_json: serde_json::json!({
+                        "set_id": set_id, "segment": segment, "spec": spec,
+                        (ROLLING_CHECKPOINT_KEY): state,
+                    }).to_string(),
+                    updated_at: stamp.clone(),
+                    snapshot_ref: None,
+                    artifact_refs: None,
+                };
+                if !TaskStore::upsert_checkpoint_in(tx,run_epoch,&cp)? {
+                    return Ok(false);
+                }
+            }
+            tx.execute(
+                "UPDATE tasks SET stage=?, progress_done=?, progress_total=?, progress_unit='切片', updated_at=?
+                 WHERE task_id=? AND status='running' AND run_epoch=?",
+                params![stage,done,total,stamp,task_id,run_epoch],
+            )?;
             Ok(true)
         })
     }

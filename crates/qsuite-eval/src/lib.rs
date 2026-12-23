@@ -16,6 +16,7 @@ mod metrics;
 pub use health::{SignalHealthSummary, SignalXHealthSummary};
 pub(crate) mod neutralize;
 mod research;
+pub use research::HeadMetrics;
 mod sim;
 pub mod time_series;
 mod timing;

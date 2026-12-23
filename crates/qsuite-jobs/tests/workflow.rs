@@ -812,6 +812,11 @@ fn jobs_share_the_database_with_factor_and_backtest_stores() {
                     31,
                     qsuite_factor_service::FACTOR_MIGRATIONS[30].name
                 ),
+                (
+                    "factor",
+                    32,
+                    qsuite_factor_service::FACTOR_MIGRATIONS[31].name
+                ),
                 ("jobs", 1, "init_jobs"),
                 ("jobs", 2, "storage_alerts"),
                 ("jobs", 3, "llm_providers_and_models"),
@@ -3597,12 +3602,14 @@ fn v22_jobs_v18_full_upgrade_preserves_tasks_checkpoints_and_dual_track_gru() {
     let (_dir, config) = fixture(|_| 1);
     let path = config.layout.db_path();
     fs::create_dir_all(path.parent().unwrap()).unwrap();
-    // Initialize v23 + v19 cleanly using a fresh DB then rewind to pre-v23/pre-v19 state.
+    // Rewind a fresh database to factor v22 and jobs v18.
     let mut db = Connection::open(&path).unwrap();
     qsuite_jobs::store::initialize_shared_database(&mut db, None, true).unwrap();
     db.execute_batch(
         "PRAGMA foreign_keys = OFF;
          DROP VIEW IF EXISTS accepted_attempt_fitness;
+         DROP TRIGGER trg_factors_invalidate_top5_screens;
+         DROP TABLE factor_top5_screens;
          DROP TRIGGER IF EXISTS trg_mining_range_factors_accepted_expr_insert;
          DROP TRIGGER IF EXISTS trg_mining_range_factors_accepted_expr_update;
          DROP TRIGGER IF EXISTS trg_mining_range_factors_accepted_expr_delete;
@@ -3906,16 +3913,18 @@ fn detail_route_dispatches_factor_corr_and_score_export() {
 }
 
 #[test]
-fn v30_jobs_v19_to_v31_jobs_v20_arena_migration_lossless() {
+fn v30_jobs_v19_to_v32_jobs_v20_arena_migration_lossless() {
     let (_dir, config) = fixture(|_| 1);
     let db_path = config.layout.db_path();
     std::fs::create_dir_all(db_path.parent().unwrap()).unwrap();
     let mut conn = rusqlite::Connection::open(&db_path).unwrap();
-    // Initialize fresh v31/v20 DB, then rewind strictly factor v31 -> v30 and jobs v20 -> v19.
+    // Rewind a fresh database to factor v30 and jobs v19.
     qsuite_jobs::store::initialize_shared_database(&mut conn, Some(&config.layout), false).unwrap();
     conn.execute_batch(
         "PRAGMA foreign_keys = OFF;
          DROP VIEW IF EXISTS accepted_attempt_fitness;
+         DROP TRIGGER trg_factors_invalidate_top5_screens;
+         DROP TABLE factor_top5_screens;
          DROP TRIGGER IF EXISTS trg_mining_arena_factors_accepted_expr_insert;
          DROP TRIGGER IF EXISTS trg_mining_arena_factors_accepted_expr_update;
          DROP TRIGGER IF EXISTS trg_mining_arena_factors_accepted_expr_delete;
@@ -4024,7 +4033,7 @@ fn v30_jobs_v19_to_v31_jobs_v20_arena_migration_lossless() {
              seed_run_id INTEGER REFERENCES study_seed_runs(task_id),
              curation_task_id INTEGER REFERENCES curation_tasks(task_id)
          );
-         DELETE FROM schema_migrations WHERE (namespace='factor' AND version=31) OR (namespace='jobs' AND version=20);
+         DELETE FROM schema_migrations WHERE (namespace='factor' AND version>=31) OR (namespace='jobs' AND version=20);
          PRAGMA foreign_keys = ON;",
     )
     .unwrap();
@@ -4190,7 +4199,7 @@ output=''close''','accepted','{}','2026-01-01');
 }
 
 #[test]
-fn fresh_factor_v31_then_jobs_v20_init_succeeds() {
+fn fresh_factor_v32_then_jobs_v20_init_succeeds() {
     let (_dir, config) = fixture(|_| 1);
     let db_path = config.layout.db_path();
     std::fs::create_dir_all(db_path.parent().unwrap()).unwrap();
