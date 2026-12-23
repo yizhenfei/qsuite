@@ -700,6 +700,22 @@ impl KernelSession<'_> {
                 check_stop(stop)?;
                 EvalGruResponse::Exact(rows.into_iter().collect::<Result<_, _>>()?)
             }
+            GruEvalTask::CorrPairSpill { left, right } => {
+                if !blobs.is_empty() {
+                    return Err(ProtoError::Invalid("unexpected correlation attachments"));
+                }
+                check_stop(stop)?;
+                let scratch = self.scratch.clone();
+                let (rows, _) = self.pool.evaluate_cancellable(
+                    vec![(left, right)],
+                    stop,
+                    move |(left, right), stop| {
+                        corr_pair::spill(&sessions, &eval, &left, &right, scratch.as_deref(), stop)
+                    },
+                );
+                check_stop(stop)?;
+                EvalGruResponse::CorrPairs(rows.into_iter().collect::<Result<_, _>>()?)
+            }
             GruEvalTask::CorrMatrix { queries, targets } => {
                 let has_gru = queries
                     .iter()
@@ -799,19 +815,7 @@ impl KernelSession<'_> {
                             .get(&right_id)
                             .ok_or(ProtoError::Invalid("missing right correlation panel"))?;
                         let res = left.correlate_signed_strict(right_id, right)?;
-                        let mean_rank_corr = if left_id == right_id {
-                            (res.overlap_days > 0).then_some(1.0)
-                        } else if res.overlap_days > 0 && res.mean_rank_corr.is_finite() {
-                            Some(res.mean_rank_corr.clamp(-1.0, 1.0))
-                        } else {
-                            None
-                        };
-                        Ok(SignedCorrPair {
-                            left_id,
-                            right_id,
-                            mean_rank_corr,
-                            overlap_days: res.overlap_days,
-                        })
+                        Ok(corr_pair::signed_pair(left_id, right_id, res))
                     },
                 );
                 check_stop(stop)?;

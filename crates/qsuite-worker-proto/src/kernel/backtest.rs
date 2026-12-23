@@ -1,4 +1,5 @@
 pub(super) mod archive;
+mod model;
 use super::backtest_cache::{
     BacktestSignalCache, BacktestSignalKey, CacheOrigin, MarketSnapshotCache, MarketSnapshotKey,
     SignalClaim, SignalLeaderGuard, align_calendar_month_window,
@@ -76,7 +77,7 @@ struct PreparedExprItem {
     key: BacktestSignalKey,
     sig_start: TradeDate,
     sig_end: TradeDate,
-    expr_toml: String,
+    spec: FactorSpec,
     reserve_bytes: u64,
 }
 
@@ -125,13 +126,12 @@ impl KernelSession<'_> {
             .data
             .verify_pinned_manifest()
             .map_err(ProtoError::Eval)?;
-        let panel_scope = req.affinity_scope();
-        let blobs = Arc::new(req.blobs);
+        let mut panel_scope = req.affinity_scope_for_manifest(Some(manifest_id_pinned.as_str()));
+        let blobs = req.blobs;
         let plugin_bytes = match req.plugin_blob {
             Some(blob_ref) => Some(blob_ref.bytes(&blobs)?),
             None => None,
         };
-        let attachments = blobs.clone();
         if let Some(bytes) = plugin_bytes
             && format!("{:x}", Sha256::digest(bytes)) != req.plugin_sha256.to_ascii_lowercase()
         {
@@ -202,9 +202,33 @@ impl KernelSession<'_> {
         // `OnBarOpen` lookups. Keep that session when slicing aligned cache entries.
         let prev_before_start = previous_calendar_date(cal_dates, eval_first).unwrap_or(eval_first);
         let sec_hint = security_count_hint as u64;
-        let gru_backend = qsuite_gru::probe_gru_backend();
+        let model_context = model::ModelContext {
+            cache: signal_cache,
+            manifest_id: &manifest_id,
+            calendar: cal_dates,
+            // A non-trading start/end and the corresponding trading sessions select
+            // the same grid (including T-1). Never normalize past the watermark.
+            exact: (
+                eval_first,
+                if end > latest_trade_date {
+                    end
+                } else {
+                    eval_last
+                },
+            ),
+            aligned: align_calendar_month_window(
+                cal_dates,
+                eval_first,
+                eval_last,
+                latest_trade_date,
+            ),
+            attachments: &blobs,
+            admission: admission.as_deref(),
+            sec_hint,
+            library,
+            stop,
+        };
         let sessions = self.data.session_factory();
-        let library = library.map(Path::to_owned);
 
         let mounted_factor_count = req.mounted_factors.len();
         let mut factor_cache_hits = 0usize;
@@ -228,14 +252,9 @@ impl KernelSession<'_> {
                         let spec = FactorSpec::parse_toml(&expr_toml)?;
                         let checked = check_factor(&spec)?;
                         let (sig_start, sig_end) = if checked.is_start_date_invariant() {
-                            align_calendar_month_window(
-                                cal_dates,
-                                eval_first,
-                                eval_last,
-                                latest_trade_date,
-                            )
+                            model_context.aligned
                         } else {
-                            (start, end)
+                            model_context.exact
                         };
                         let aligned_days =
                             calendar_days_in(cal_dates, sig_start, sig_end).max(1) as u64;
@@ -261,7 +280,7 @@ impl KernelSession<'_> {
                             key,
                             sig_start,
                             sig_end,
-                            expr_toml,
+                            spec,
                             reserve_bytes,
                         });
                     }
@@ -319,7 +338,6 @@ impl KernelSession<'_> {
                                 .map(|a| a.reserve_private(item.reserve_bytes))
                                 .transpose()?;
                             let mut data = pool_sessions.open();
-                            let spec = FactorSpec::parse_toml(&item.expr_toml)?;
                             let rows = match compute_factor_signals_cancellable(
                                 &mut data,
                                 item.sig_start,
@@ -327,7 +345,7 @@ impl KernelSession<'_> {
                                 &study_universe,
                                 study_benchmark,
                                 study_min_list_days,
-                                &spec,
+                                &item.spec,
                                 stop,
                             )
                             .map_err(map_combine_error)
@@ -342,6 +360,13 @@ impl KernelSession<'_> {
                                     return Err(err);
                                 }
                             };
+                            if data.manifest_id().map(|id| id.as_str())
+                                != Some(item.key.manifest_id.as_str())
+                            {
+                                return Err(ProtoError::Invalid(
+                                    "backtest market snapshot changed",
+                                ));
+                            }
                             let table = Arc::new(DailyFactorTable::from_daily_rows(rows));
                             drop(_held);
                             guard.publish(Arc::clone(&table));
@@ -394,331 +419,35 @@ impl KernelSession<'_> {
             // Phase 1b: Resolve LGBM / GRU factors outside ComputePool with dynamic multi-core
             // burst leasing (0 leased threads during DataEngine::prepare; lease dropped before
             // strategy loop).
-            for (slots, source) in model_items {
+            for (index, (slots, source)) in model_items.into_iter().enumerate() {
                 check_stop(stop)?;
                 let item_started = Instant::now();
                 let slots_copy = slots.clone();
-                let (kind, table, origin) = match source {
-                    WireFactorSource::Combine {
-                        model_kind,
-                        preprocess,
-                        sampling,
-                        signal_ema_halflife,
-                        winsor_clip_sigma,
-                        train_universe,
-                        train_benchmark,
-                        train_min_list_days,
-                        input_exprs,
-                        extra_exprs,
-                        ts_norm_window,
-                        ts_zscore_col_indices,
-                        model_sha256,
-                        model_blob,
-                    } => {
-                        let model_bytes = model_blob.bytes(&attachments)?;
-                        verify_blob_sha256(model_bytes, &model_sha256)?;
-                        let specs = input_exprs
-                            .iter()
-                            .map(|s| FactorSpec::parse_toml(s))
-                            .collect::<Result<Vec<_>, _>>()?;
-                        let checked = specs
-                            .iter()
-                            .map(check_factor)
-                            .collect::<Result<Vec<_>, _>>()?;
-                        let extra_specs = extra_exprs
-                            .iter()
-                            .map(|s| FactorSpec::parse_toml(s))
-                            .collect::<Result<Vec<_>, _>>()?;
-                        let extra_checked = extra_specs.iter().map(check_factor).collect::<Result<
-                            Vec<_>,
-                            _,
-                        >>(
-                        )?;
-                        let mut unified_checked =
-                            Vec::with_capacity(checked.len() + extra_checked.len());
-                        unified_checked.extend(checked.iter().cloned());
-                        unified_checked.extend(extra_checked.iter().cloned());
-                        let (sig_start, sig_end) = if unified_checked
-                            .iter()
-                            .all(CheckedFactor::is_start_date_invariant)
-                        {
-                            align_calendar_month_window(
-                                cal_dates,
-                                eval_first,
-                                eval_last,
-                                latest_trade_date,
-                            )
-                        } else {
-                            (start, end)
-                        };
-                        let aligned_days =
-                            calendar_days_in(cal_dates, sig_start, sig_end).max(1) as u64;
-                        let reserve_bytes = estimate_factor_signal_bytes(
-                            &WireFactorSource::Combine {
-                                model_kind,
-                                preprocess,
-                                sampling: sampling.clone(),
-                                signal_ema_halflife,
-                                winsor_clip_sigma,
-                                train_universe: train_universe.clone(),
-                                train_benchmark,
-                                train_min_list_days,
-                                input_exprs: Vec::new(),
-                                extra_exprs: extra_exprs.clone(),
-                                ts_norm_window,
-                                ts_zscore_col_indices: ts_zscore_col_indices.clone(),
-                                model_sha256: String::new(),
-                                model_blob,
-                            },
-                            aligned_days,
-                            sec_hint,
+                let mut last_hb: Option<Instant> = None;
+                let mut fold_cb = |k: usize, n: usize| {
+                    if last_hb.is_none_or(|t| t.elapsed() >= Duration::from_secs(2)) {
+                        emit_progress(
+                            &mut on_progress,
+                            "因子信号生成",
+                            0,
+                            total_days,
+                            format!("因子信号生成（{k}/{n} 折）"),
                         );
-                        let key = BacktestSignalKey::for_combine(
-                            manifest_id.clone(),
-                            sig_start,
-                            sig_end,
-                            model_kind,
-                            preprocess,
-                            sampling.as_ref(),
-                            signal_ema_halflife,
-                            winsor_clip_sigma,
-                            &train_universe,
-                            train_benchmark,
-                            train_min_list_days,
-                            &checked,
-                            &input_exprs,
-                            &extra_checked,
-                            &extra_exprs,
-                            ts_norm_window,
-                            &ts_zscore_col_indices,
-                            &model_sha256,
-                        );
-                        let mut last_hb: Option<Instant> = None;
-                        let mut fold_cb = |k: usize, n: usize| {
-                            if last_hb.is_none_or(|t| t.elapsed() >= Duration::from_secs(2)) {
-                                emit_progress(
-                                    &mut on_progress,
-                                    "因子信号生成",
-                                    0,
-                                    total_days,
-                                    format!("因子信号生成（{k}/{n} 折）"),
-                                );
-                                last_hb = Some(Instant::now());
-                            }
-                        };
-                        let (table, origin) =
-                            signal_cache.get_or_load(key, admission.as_deref(), stop, || {
-                                let _held = admission
-                                    .as_deref()
-                                    .filter(|_| reserve_bytes > 0)
-                                    .map(|a| a.reserve_private(reserve_bytes))
-                                    .transpose()?;
-                                let fold_models =
-                                    qsuite_factor_types::combine::decode_fold_models_blob(
-                                        model_bytes,
-                                    )
-                                    .map_err(|e| ProtoError::Parse(e.to_string()))?;
-                                let warmup = qsuite_combine::combine_inference_warmup(
-                                    &unified_checked,
-                                    &ts_zscore_col_indices,
-                                    ts_norm_window,
-                                );
-                                let fields = qsuite_combine::combine_fields(&unified_checked);
-                                let earliest =
-                                    fold_models.iter().map(|m| m.pred_start).min().unwrap();
-                                let extend_for_ema =
-                                    signal_ema_halflife.is_some() && earliest < sig_start;
-                                let mut data = sessions.open();
-                                let view = data.prepare(&DataRequest {
-                                    eval_start: if extend_for_ema { earliest } else { sig_start },
-                                    eval_end: Some(sig_end),
-                                    warmup_days: warmup,
-                                    universe: train_universe,
-                                    benchmark: Some(train_benchmark),
-                                    min_list_days: train_min_list_days,
-                                    fields,
-                                    sim_context: None,
-                                })?;
-                                let target_first = if extend_for_ema {
-                                    let dates = view.panel_view().cn_a_dates();
-                                    let idx = dates.partition_point(|&d| d < sig_start);
-                                    dates.get(idx.saturating_sub(1)).copied()
-                                } else {
-                                    None
-                                };
-                                check_stop(stop)?;
-                                let lease = self.lease_external(self.pool.num_threads(), stop)?;
-                                let threads = lease.as_ref().map_or_else(
-                                    || self.pool.num_threads(),
-                                    ExternalThreadLease::threads,
-                                );
-                                let mut rows = qsuite_combine::predict_on_view_with_progress(
-                                    view,
-                                    qsuite_combine::Projection {
-                                        preprocess,
-                                        sampling,
-                                        signal_ema_halflife,
-                                        winsor_clip_sigma,
-                                        ts_norm_window,
-                                        ts_zscore_col_indices,
-                                    },
-                                    &unified_checked,
-                                    &fold_models,
-                                    library.as_deref(),
-                                    Some(threads),
-                                    || stop.load(Ordering::Acquire),
-                                    Some(&mut fold_cb),
-                                )
-                                .map_err(map_combine_error)?;
-                                if let Some(first_date) = target_first {
-                                    rows.retain(|&date, _| date >= first_date);
-                                }
-                                drop(lease);
-                                Ok(Arc::new(DailyFactorTable::from_daily_rows(rows)))
-                            })?;
-                        ("lgbm", table, origin)
-                    }
-                    WireFactorSource::Gru {
-                        spec_hash,
-                        train_universe,
-                        train_benchmark,
-                        train_min_list_days,
-                        gru_config,
-                        extra_factors,
-                        model_sha256,
-                        model_blob,
-                    } => {
-                        let model_bytes = model_blob.bytes(&attachments)?;
-                        verify_blob_sha256(model_bytes, &model_sha256)?;
-                        let extra_specs = extra_factors
-                            .iter()
-                            .map(|f| FactorSpec::parse_toml(&f.expr_toml))
-                            .collect::<Result<Vec<_>, _>>()?;
-                        let extras = qsuite_gru::check_gru_extras(&extra_specs)?;
-                        let (sig_start, sig_end) =
-                            if extras.iter().all(CheckedFactor::is_start_date_invariant) {
-                                align_calendar_month_window(
-                                    cal_dates,
-                                    eval_first,
-                                    eval_last,
-                                    latest_trade_date,
-                                )
-                            } else {
-                                (start, end)
-                            };
-                        let aligned_days =
-                            calendar_days_in(cal_dates, sig_start, sig_end).max(1) as u64;
-                        let reserve_bytes = estimate_factor_signal_bytes(
-                            &WireFactorSource::Gru {
-                                spec_hash: String::new(),
-                                train_universe: train_universe.clone(),
-                                train_benchmark,
-                                train_min_list_days,
-                                gru_config: gru_config.clone(),
-                                extra_factors: Vec::new(),
-                                model_sha256: String::new(),
-                                model_blob,
-                            },
-                            aligned_days,
-                            sec_hint,
-                        );
-                        let key = BacktestSignalKey::for_gru(
-                            manifest_id.clone(),
-                            sig_start,
-                            sig_end,
-                            &spec_hash,
-                            &train_universe,
-                            train_benchmark,
-                            train_min_list_days,
-                            gru_backend,
-                            &gru_config,
-                            &extra_factors,
-                            &model_sha256,
-                        );
-                        let mut last_hb: Option<Instant> = None;
-                        let mut fold_cb = |k: usize, n: usize| {
-                            if last_hb.is_none_or(|t| t.elapsed() >= Duration::from_secs(2)) {
-                                emit_progress(
-                                    &mut on_progress,
-                                    "因子信号生成",
-                                    0,
-                                    total_days,
-                                    format!("因子信号生成（{k}/{n} 折）"),
-                                );
-                                last_hb = Some(Instant::now());
-                            }
-                        };
-                        let (table, origin) =
-                            signal_cache.get_or_load(key, admission.as_deref(), stop, || {
-                                let _held = admission
-                                    .as_deref()
-                                    .filter(|_| reserve_bytes > 0)
-                                    .map(|a| a.reserve_private(reserve_bytes))
-                                    .transpose()?;
-                                let models = qsuite_gru::decode_gru_models_blob(model_bytes)
-                                    .map_err(GruError::from)?;
-                                gru_config.validate(extras.len()).map_err(GruError::from)?;
-                                let warmup = gru_inference_warmup(
-                                    &gru_config,
-                                    extras.iter().map(|e| e.warmup_days),
-                                );
-                                let mut data = sessions.open();
-                                let view = data.prepare(&DataRequest {
-                                    eval_start: sig_start,
-                                    eval_end: Some(sig_end),
-                                    universe: train_universe,
-                                    benchmark: Some(train_benchmark),
-                                    min_list_days: train_min_list_days,
-                                    warmup_days: warmup,
-                                    fields: qsuite_gru::feature_fields(
-                                        gru_config.feature_set,
-                                        &extras,
-                                    ),
-                                    sim_context: None,
-                                })?;
-                                check_stop(stop)?;
-                                let desired = if gru_backend == GruBackendCapability::Cpu {
-                                    let folds = models
-                                        .iter()
-                                        .map(|m| m.fold_index)
-                                        .collect::<BTreeSet<_>>()
-                                        .len()
-                                        .max(1);
-                                    folds.min(self.pool.num_threads()).max(1)
-                                } else {
-                                    1
-                                };
-                                let lease = self.lease_external(desired, stop)?;
-                                let threads =
-                                    lease.as_ref().map_or(desired, ExternalThreadLease::threads);
-                                let rows = qsuite_gru::predict_gru_signals_on_view_for_backtest(
-                                    view,
-                                    &extras,
-                                    &gru_config,
-                                    &models,
-                                    Some(threads),
-                                    stop,
-                                    Some(&mut fold_cb),
-                                )?;
-                                drop(lease);
-                                Ok(Arc::new(DailyFactorTable::from_daily_rows(rows)))
-                            })?;
-                        ("gru", table, origin)
-                    }
-                    WireFactorSource::Expr { .. } => {
-                        unreachable!("expr handled in phase 1a")
+                        last_hb = Some(Instant::now());
                     }
                 };
+                let (kind, table, origin) = model_context.resolve(self, &source, &mut fold_cb)?;
+                if index == 0 && matches!(source, WireFactorSource::Combine { .. }) {
+                    signal_cache.append_model_coverage(&mut panel_scope, &table, cal_dates);
+                }
+                let visible = Arc::new(table.windowed(prev_before_start, eval_last));
+                drop(table);
                 match origin {
                     CacheOrigin::Hit => factor_cache_hits += 1,
                     CacheOrigin::SingleFlightShared => factor_single_flight_waits += 1,
                     CacheOrigin::Miss => enforce_budget(),
                 }
-                bind_slots(
-                    &mut config.factors,
-                    slots,
-                    Arc::new(table.windowed(prev_before_start, eval_last)),
-                )?;
+                bind_slots(&mut config.factors, slots, visible)?;
                 factor_details.push(FactorSignalTiming {
                     slots: slots_copy,
                     kind: kind.into(),
@@ -779,8 +508,6 @@ impl KernelSession<'_> {
         .map_err(config_error)?;
         let market_load_ms = market_started.elapsed().as_millis() as u64;
         let market_cache_status = cache_status(market_origin);
-        check_stop(stop)?;
-
         check_stop(stop)?;
         // Acquire bounded plugin handle & fresh strategy instance BEFORE leasing compute threads
         // so all-busy waits never hold thread permits or oversubscribe resources.
@@ -1026,6 +753,19 @@ mod tests {
             "expected Combine blob SHA check to pass and fail in decode_fold_models_blob, got {res:?}"
         );
 
+        let mut bad_plugin = combine_req.clone();
+        bad_plugin.blobs[0] ^= 1;
+        assert!(matches!(
+            kernel.execute(ComputeRequest::RunBacktest(Box::new(bad_plugin)), &stop),
+            Err(ProtoError::Invalid("plugin SHA-256 mismatch"))
+        ));
+        let mut stale = combine_req.clone();
+        stale.market_manifest = Some("stale".into());
+        assert!(matches!(
+            kernel.execute(ComputeRequest::RunBacktest(Box::new(stale)), &stop),
+            Err(ProtoError::Invalid("backtest market snapshot changed"))
+        ));
+
         let mut gru_builder = BlobAttachmentBuilder::new();
         let gru_plugin_blob = gru_builder
             .attach_bytes(&plugin_sha256, plugin_bytes)
@@ -1053,6 +793,8 @@ mod tests {
             "expected GRU blob SHA check to pass and fail in decode_gru_models_blob, got {res:?}"
         );
 
+        model_tests::check_mounted_request(combine_req.clone());
+
         // Reproducing the pre-fix bug (offset = 0) fails with blob sha256 mismatch.
         let mut buggy_req = combine_req;
         if let WireFactorSource::Combine { model_blob, .. } =
@@ -1067,3 +809,6 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod model_tests;

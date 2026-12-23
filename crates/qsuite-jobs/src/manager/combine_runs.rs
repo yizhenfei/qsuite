@@ -412,7 +412,7 @@ impl JobManager {
                         id,
                         0,
                         0,
-                        "正在等待 qworker 算力节点就绪（若已启用弹性云算力将自动开机接入）...\n",
+                        "正在等待 qworker 计算资源，详情见任务中心。\n",
                     ) {
                         Ok(true) => {}
                         Ok(false) => {

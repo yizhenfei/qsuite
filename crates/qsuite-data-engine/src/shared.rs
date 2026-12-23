@@ -409,6 +409,63 @@ pub struct SharedDataEngine {
     raw_sim_flights: Mutex<HashMap<BaseKey, Weak<Mutex<()>>>>,
 }
 
+impl DataEngine {
+    /// Return the admitted manifest's security count and watermark together.
+    /// A cold estimate reads only the manifest, before reserving panel memory.
+    pub fn pinned_market_shape(&self) -> Result<Option<(usize, TradeDate)>, DataEngineError> {
+        let Some(admission) = self.session.admission.as_deref() else {
+            return Ok(None);
+        };
+        let Some(expected) = admission.expected_manifest_id() else {
+            return Ok(None);
+        };
+        let id = ManifestId(
+            qsuite_store::normalize_manifest_id(expected)
+                .map_err(|e| admission.report_manifest_error(e.to_string()))?,
+        );
+        admission.check_manifest(&id)?;
+        let cached = self
+            .shared()
+            .snapshots
+            .read()
+            .unwrap()
+            .entries
+            .get(&id)
+            .map(|(_, snap)| Arc::clone(snap));
+        // Use the same manifest fields as dispatch, independent of LRU residency.
+        let manifest = match &cached {
+            Some(snap) => &snap.manifest,
+            None => &self.open_pinned_store(id.as_str())?.read_manifest()?,
+        };
+        let count = manifest
+            .tables
+            .security_info
+            .as_ref()
+            .and_then(|s| usize::try_from(s.row_count).ok())
+            .filter(|&n| n > 0)
+            .ok_or_else(|| {
+                DataEngineError::DataError("missing or invalid security_info row count".into())
+            })?;
+        Ok(Some((count, manifest.latest_trade_date()?)))
+    }
+
+    /// Count securities and available trading dates in an inclusive window
+    /// from a single snapshot, even if its LRU entry is concurrently evicted.
+    pub fn market_window_shape(
+        &self,
+        start: TradeDate,
+        end: Option<TradeDate>,
+    ) -> Result<(usize, usize), DataEngineError> {
+        let snap = self.admitted_snapshot()?;
+        let latest = snap.manifest.latest_trade_date()?;
+        let end = end.unwrap_or(latest).min(latest);
+        let dates = snap.calendar.dates();
+        let first = dates.partition_point(|d| *d < start);
+        let stop = dates.partition_point(|d| *d <= end);
+        Ok((snap.all_securities.len(), stop.saturating_sub(first)))
+    }
+}
+
 impl SharedDataEngine {
     pub fn store(&self) -> &DataStore {
         &self.store

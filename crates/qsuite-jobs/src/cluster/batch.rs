@@ -37,10 +37,25 @@ pub(super) fn result_size(out: &ComputeResponse) -> Result<usize, ProtoError> {
         })
 }
 
+pub(super) struct ReadyItem {
+    pub request: ComputeRequest,
+    pub bytes: usize,
+    eval_memory: EvalMemoryPlan,
+}
+
+impl ReadyItem {
+    pub fn new(request: ComputeRequest) -> Result<Self, ProtoError> {
+        Ok(Self {
+            bytes: OrderedStreamInput::payload_bytes(&request)?,
+            eval_memory: EvalMemoryPlan::prepare(&request)?,
+            request,
+        })
+    }
+}
+
 pub(super) struct OrderedStreamInput {
     pub specs: Vec<OrderedItemSpec>,
-    pub ready: BTreeMap<usize, (ComputeRequest, usize)>,
-    pub inflight_reqs: HashMap<usize, ComputeRequest>,
+    pub ready: BTreeMap<usize, ReadyItem>,
     pub enqueued: usize,
     pub closed: bool,
 }
@@ -50,17 +65,13 @@ impl OrderedStreamInput {
         Self {
             specs,
             ready: BTreeMap::new(),
-            inflight_reqs: HashMap::new(),
             enqueued: 0,
             closed: false,
         }
     }
 
     pub fn request_for(&self, idx: usize) -> Option<&ComputeRequest> {
-        self.ready
-            .get(&idx)
-            .map(|(r, _)| r)
-            .or_else(|| self.inflight_reqs.get(&idx))
+        self.ready.get(&idx).map(|item| &item.request)
     }
 
     pub fn payload_bytes(req: &ComputeRequest) -> Result<usize, ProtoError> {
@@ -80,6 +91,7 @@ impl OrderedStreamInput {
 
 pub(super) struct Input {
     pub payload: ComputeRequest,
+    eval_memory: EvalMemoryPlan,
     pub ordered: Option<Mutex<OrderedStreamInput>>,
     pub ordered_kind: Option<ComputeKind>,
     pub ordered_len: usize,
@@ -113,6 +125,7 @@ impl Input {
         let placeholder = ComputeRequest::FinalizeRound(FinalizeRoundBatch::default());
         Self {
             payload: placeholder,
+            eval_memory: EvalMemoryPlan::default(),
             ordered: Some(Mutex::new(OrderedStreamInput::new(specs))),
             ordered_kind: Some(kind),
             ordered_len: len,
@@ -143,10 +156,25 @@ impl Input {
             .as_ref()
             .and_then(|o| o.lock().unwrap().specs.get(idx).cloned())
     }
-    pub fn ordered_request(&self, idx: usize) -> Option<ComputeRequest> {
-        self.ordered
-            .as_ref()
-            .and_then(|o| o.lock().unwrap().request_for(idx).cloned())
+    /// The ordered producer retains a single copy until the logical item is
+    /// delivered. Admission must not clone binary attachments on each poll.
+    pub fn with_request<T>(&self, idx: usize, f: impl FnOnce(&ComputeRequest) -> T) -> Option<T> {
+        self.with_memory_plan(idx, |req, _| f(req))
+    }
+    pub fn with_memory_plan<T>(
+        &self,
+        idx: usize,
+        f: impl FnOnce(&ComputeRequest, &EvalMemoryPlan) -> T,
+    ) -> Option<T> {
+        if let Some(ordered) = &self.ordered {
+            let guard = ordered.lock().unwrap();
+            guard
+                .ready
+                .get(&idx)
+                .map(|item| f(&item.request, &item.eval_memory))
+        } else {
+            Some(f(&self.payload, &self.eval_memory))
+        }
     }
     pub fn new(payload: ComputeRequest, manifest_id: Option<String>) -> Result<Self, ProtoError> {
         let input = Self::with_max_chunk_items(payload, manifest_id, None)?;
@@ -311,6 +339,7 @@ impl Input {
                 _ => 0,
             };
         let mut input = Self {
+            eval_memory: EvalMemoryPlan::prepare(&payload)?,
             payload,
             ordered: None,
             ordered_kind: None,
@@ -413,20 +442,12 @@ impl Input {
     }
     pub fn slice(&self, range: Range<usize>) -> ComputeRequest {
         if let Some(ordered) = &self.ordered {
-            let mut guard = ordered.lock().unwrap();
-            let idx = range.start;
-            let req = if let Some((req, _)) = guard.ready.get(&idx) {
-                req.clone()
-            } else if let Some(req) = guard.inflight_reqs.get(&idx) {
-                req.clone()
-            } else {
-                panic!("missing ordered request for index {idx}");
-            };
-            guard
-                .inflight_reqs
-                .entry(idx)
-                .or_insert_with(|| req.clone());
-            return req;
+            return ordered
+                .lock()
+                .unwrap()
+                .request_for(range.start)
+                .expect("ordered request retained until completion")
+                .clone();
         }
         if let (Some(plan), ComputeRequest::ExactDedup(b)) = (&self.exact, &self.payload) {
             return ComputeRequest::ExactDedup(plan.slice(b, range));
@@ -458,8 +479,7 @@ impl Input {
             return 0;
         };
         let mut guard = ordered.lock().unwrap();
-        guard.inflight_reqs.remove(&idx);
-        guard.ready.remove(&idx).map_or(0, |(_, b)| b)
+        guard.ready.remove(&idx).map_or(0, |item| item.bytes)
     }
 }
 
@@ -641,7 +661,7 @@ fn validate_pair(
                 | (GruEvalTask::Screen { .. }, EvalGruResponse::Screened(_))
                 | (GruEvalTask::Exact { .. }, EvalGruResponse::Exact(_))
                 | (
-                    GruEvalTask::CorrMatrix { .. },
+                    GruEvalTask::CorrMatrix { .. } | GruEvalTask::CorrPairSpill { .. },
                     EvalGruResponse::CorrPairs(_)
                 )
         ),

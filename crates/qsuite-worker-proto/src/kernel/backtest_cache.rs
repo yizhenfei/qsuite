@@ -46,6 +46,31 @@ pub struct BacktestSignalKey {
     pub start_date: TradeDate,
     pub end_date: TradeDate,
     pub source_digest: [u8; 32],
+    reuse: SignalReuse,
+    // Resident/flight metadata only. A matching raw source has already been
+    // type-checked on this worker, including the choice of calendar alignment.
+    model_hint: Option<([u8; 32], bool)>,
+}
+
+// Applies to both completed entries and in-flight predictions. In particular,
+// an exact request must never follow an unrelated recursive initialization.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum SignalReuse {
+    Exact,
+    Prefix,
+    SameEnd,
+    Covering,
+}
+
+impl SignalReuse {
+    fn new(allow_later_start: bool, allow_earlier_end: bool) -> Self {
+        match (allow_later_start, allow_earlier_end) {
+            (false, false) => Self::Exact,
+            (false, true) => Self::Prefix,
+            (true, false) => Self::SameEnd,
+            (true, true) => Self::Covering,
+        }
+    }
 }
 
 fn feed_bytes(h: &mut Sha256, bytes: &[u8]) {
@@ -56,6 +81,112 @@ fn feed_bytes(h: &mut Sha256, bytes: &[u8]) {
 fn feed_json<T: serde::Serialize + ?Sized>(h: &mut Sha256, value: &T) {
     let encoded = serde_json::to_vec(value).expect("serializable signal cache key component");
     feed_bytes(h, &encoded);
+}
+
+// Threshold's wire encoding is a JSON number. In-process requests can
+// contain decimals that round to the same number but yield different masks.
+fn feed_thresholds(h: &mut Sha256, filter: &qsuite_factor_types::combine::SampleFilter) {
+    for threshold in [
+        filter.min_circ_cap_yi,
+        filter.min_circ_cap_pct,
+        filter.min_avg_amount_20d_wan,
+        filter.min_avg_amount_pct,
+        filter.min_price,
+    ] {
+        h.update([u8::from(threshold.is_some())]);
+        if let Some(value) = threshold {
+            h.update(value.0.normalize().serialize());
+        }
+    }
+}
+
+pub(super) struct CombineSource<'a> {
+    pub model_kind: qsuite_factor_types::combine::CombineModelKind,
+    pub preprocess: FeaturePreprocess,
+    pub sampling: Option<&'a qsuite_combine::Sampling>,
+    pub signal_ema_halflife: Option<f64>,
+    pub winsor_clip_sigma: Option<f64>,
+    pub train_universe: &'a UniverseSpec,
+    pub train_benchmark: SecurityId,
+    pub train_min_list_days: i32,
+    pub input_exprs: &'a [String],
+    pub extra_exprs: &'a [String],
+    pub ts_norm_window: Option<usize>,
+    pub ts_zscore_col_indices: &'a [usize],
+    pub model_sha256: &'a str,
+}
+
+impl CombineSource<'_> {
+    pub(super) fn digest(&self) -> [u8; 32] {
+        let mut h = Sha256::new();
+        feed_bytes(&mut h, b"combine:v9");
+        feed_json(&mut h, &self.model_kind);
+        feed_json(&mut h, &self.preprocess);
+        feed_json(&mut h, &self.sampling);
+        if let Some(policy) = self.sampling {
+            feed_thresholds(&mut h, &policy.filter);
+        }
+        // The two optional scalars have different semantics, even at identical bit patterns.
+        for value in [self.signal_ema_halflife, self.winsor_clip_sigma] {
+            h.update([u8::from(value.is_some())]);
+            if let Some(v) = value {
+                h.update(v.to_bits().to_le_bytes());
+            }
+        }
+        feed_json(&mut h, self.train_universe);
+        feed_bytes(&mut h, self.train_benchmark.to_string().as_bytes());
+        h.update(self.train_min_list_days.to_le_bytes());
+        for expressions in [self.input_exprs, self.extra_exprs] {
+            h.update((expressions.len() as u64).to_le_bytes());
+            for expr in expressions {
+                feed_bytes(&mut h, expr.as_bytes());
+            }
+        }
+        feed_json(&mut h, &self.ts_norm_window);
+        feed_json(&mut h, self.ts_zscore_col_indices);
+        feed_bytes(&mut h, self.model_sha256.to_ascii_lowercase().as_bytes());
+        h.finalize().into()
+    }
+
+    pub(super) fn key(
+        &self,
+        manifest_id: String,
+        (start_date, end_date): (TradeDate, TradeDate),
+        digest: [u8; 32],
+        checked_inputs: &[CheckedFactor],
+        extra_checked: &[CheckedFactor],
+    ) -> BacktestSignalKey {
+        let mut h = Sha256::new();
+        h.update(digest);
+        for factors in [checked_inputs, extra_checked] {
+            h.update((factors.len() as u64).to_le_bytes());
+            for factor in factors {
+                feed_bytes(&mut h, factor.expr_hash.as_bytes());
+            }
+        }
+        // Index projection depends on the full date range. EMA also depends on whether
+        // the first prediction date is reached. Only a decoded bundle can establish that.
+        let fixed_axis = !matches!(self.train_universe, UniverseSpec::Index(_));
+        let invariant = checked_inputs
+            .iter()
+            .chain(extra_checked)
+            .all(CheckedFactor::is_start_date_invariant);
+        BacktestSignalKey {
+            manifest_id,
+            start_date,
+            end_date,
+            model_hint: None,
+            reuse: if self.signal_ema_halflife.is_some() {
+                SignalReuse::Exact
+            } else {
+                SignalReuse::new(
+                    fixed_axis && invariant && self.ts_zscore_col_indices.is_empty(),
+                    fixed_axis,
+                )
+            },
+            source_digest: h.finalize().into(),
+        }
+    }
 }
 
 impl BacktestSignalKey {
@@ -86,6 +217,12 @@ impl BacktestSignalKey {
             manifest_id,
             start_date,
             end_date,
+            model_hint: None,
+            reuse: SignalReuse::new(
+                checked.is_start_date_invariant()
+                    && !matches!(study_universe, UniverseSpec::Index(_)),
+                !matches!(study_universe, UniverseSpec::Index(_)),
+            ),
             source_digest: h.finalize().into(),
         }
     }
@@ -111,49 +248,41 @@ impl BacktestSignalKey {
         ts_zscore_col_indices: &[usize],
         model_sha256: &str,
     ) -> Self {
-        let mut h = Sha256::new();
-        feed_bytes(&mut h, b"combine:v8");
-        feed_bytes(&mut h, model_kind.to_string().as_bytes());
-        feed_json(&mut h, &preprocess);
-        if let Some(s) = sampling {
-            feed_json(&mut h, s);
-        }
-        if let Some(hl) = signal_ema_halflife {
-            h.update(hl.to_bits().to_le_bytes());
-        }
-        if let Some(sigma) = winsor_clip_sigma {
-            h.update(sigma.to_bits().to_le_bytes());
-        }
-        feed_json(&mut h, train_universe);
-        feed_bytes(&mut h, train_benchmark.to_string().as_bytes());
-        h.update(train_min_list_days.to_le_bytes());
-        h.update((checked_inputs.len() as u64).to_le_bytes());
-        for (checked, expr) in checked_inputs.iter().zip(input_exprs) {
-            feed_bytes(&mut h, checked.expr_hash.as_bytes());
-            feed_bytes(&mut h, expr.as_bytes());
-        }
-        if !extra_checked.is_empty() || !extra_exprs.is_empty() {
-            feed_bytes(&mut h, b"extra");
-            h.update((extra_checked.len() as u64).to_le_bytes());
-            for (checked, expr) in extra_checked.iter().zip(extra_exprs) {
-                feed_bytes(&mut h, checked.expr_hash.as_bytes());
-                feed_bytes(&mut h, expr.as_bytes());
-            }
-        }
-        if !ts_zscore_col_indices.is_empty() {
-            feed_bytes(&mut h, b"ts_zscore");
-            h.update((ts_norm_window.unwrap_or(0) as u64).to_le_bytes());
-            h.update((ts_zscore_col_indices.len() as u64).to_le_bytes());
-            for &idx in ts_zscore_col_indices {
-                h.update((idx as u64).to_le_bytes());
-            }
-        }
-        feed_bytes(&mut h, model_sha256.as_bytes());
-        Self {
+        let source = CombineSource {
+            model_kind,
+            preprocess,
+            sampling,
+            signal_ema_halflife,
+            winsor_clip_sigma,
+            train_universe,
+            train_benchmark,
+            train_min_list_days,
+            input_exprs,
+            extra_exprs,
+            ts_norm_window,
+            ts_zscore_col_indices,
+            model_sha256,
+        };
+        source.key(
             manifest_id,
-            start_date,
-            end_date,
-            source_digest: h.finalize().into(),
+            (start_date, end_date),
+            source.digest(),
+            checked_inputs,
+            extra_checked,
+        )
+    }
+
+    pub(super) fn with_model_hint(mut self, digest: [u8; 32], align: bool) -> Self {
+        self.model_hint = Some((digest, align));
+        self
+    }
+
+    pub(super) fn anchor_ema(&mut self, earliest: TradeDate, fixed_axis: bool) {
+        // Before the first fold, predict_on_view takes a different EMA path if the
+        // end date never reaches that fold. Do not share across that boundary.
+        if earliest <= self.start_date {
+            self.start_date = earliest;
+            self.reuse = SignalReuse::new(true, fixed_axis);
         }
     }
 
@@ -179,22 +308,28 @@ impl BacktestSignalKey {
             GruBackendCapability::Cuda => DevicePreference::Cuda,
         };
         let mut h = Sha256::new();
-        feed_bytes(&mut h, b"gru:v3");
+        feed_bytes(&mut h, b"gru:v4");
         feed_bytes(&mut h, spec_hash.as_bytes());
         feed_json(&mut h, train_universe);
         feed_bytes(&mut h, train_benchmark.to_string().as_bytes());
         h.update(train_min_list_days.to_le_bytes());
         feed_json(&mut h, &backend);
         feed_json(&mut h, &normalized);
+        if let Some(filter) = &normalized.sample_filter {
+            feed_thresholds(&mut h, filter);
+        }
         h.update((extra_factors.len() as u64).to_le_bytes());
         for extra in extra_factors {
             feed_bytes(&mut h, extra.expr_toml.as_bytes());
         }
-        feed_bytes(&mut h, model_sha256.as_bytes());
+        feed_bytes(&mut h, model_sha256.to_ascii_lowercase().as_bytes());
         Self {
             manifest_id,
             start_date,
             end_date,
+            model_hint: None,
+            // GRU batch shapes and rolling sequence initialization depend on both ends.
+            reuse: SignalReuse::Exact,
             source_digest: h.finalize().into(),
         }
     }
@@ -202,8 +337,15 @@ impl BacktestSignalKey {
     fn covers(&self, target: &Self) -> bool {
         self.manifest_id == target.manifest_id
             && self.source_digest == target.source_digest
-            && self.start_date <= target.start_date
-            && target.end_date <= self.end_date
+            // Export requests do not validate model kind and linear dimensions.
+            // A backtest must establish those checks before serving a hot result.
+            && (target.model_hint.is_none() || self.model_hint.is_some())
+            && (self.start_date == target.start_date
+                || (self.start_date < target.start_date
+                    && matches!(self.reuse, SignalReuse::Covering | SignalReuse::SameEnd)))
+            && (target.end_date == self.end_date
+                || (target.end_date < self.end_date
+                    && matches!(self.reuse, SignalReuse::Covering | SignalReuse::Prefix)))
     }
 
     fn span_days(&self) -> i32 {
@@ -397,7 +539,7 @@ impl<K: Clone + Eq + std::hash::Hash + HasManifestId, V> CacheState<K, V> {
         self.retained_manifests.iter().any(|m| m == manifest_id)
     }
 
-    fn retain_manifest(&mut self, manifest_id: &str, retired: &mut Vec<Arc<V>>) {
+    fn touch_manifest(&mut self, manifest_id: &str) -> bool {
         if let Some(pos) = self
             .retained_manifests
             .iter()
@@ -407,6 +549,13 @@ impl<K: Clone + Eq + std::hash::Hash + HasManifestId, V> CacheState<K, V> {
                 let id = self.retained_manifests.remove(pos);
                 self.retained_manifests.push(id);
             }
+            return true;
+        }
+        false
+    }
+
+    fn retain_manifest(&mut self, manifest_id: &str, retired: &mut Vec<Arc<V>>) {
+        if self.touch_manifest(manifest_id) {
             return;
         }
         self.retained_manifests.push(manifest_id.to_owned());
@@ -792,6 +941,25 @@ pub(crate) struct SignalLeaderGuard {
 }
 
 impl SignalLeaderGuard {
+    // Move the original flight atomically once the decoded bundle establishes
+    // the EMA origin. Existing followers keep their Arc. If another request
+    // already covers it, release our reservation and retry at the new key.
+    fn promote(&mut self, key: &BacktestSignalKey) -> bool {
+        if self.key == *key {
+            return true;
+        }
+        let mut state = self.cache.lock();
+        state.flights.remove(&self.key);
+        if BacktestSignalCache::probe(&mut state, key).is_some() {
+            return false;
+        }
+        self.key = key.clone();
+        state
+            .flights
+            .insert(self.key.clone(), Arc::clone(&self.flight));
+        true
+    }
+
     pub(crate) fn publish(mut self, table: Arc<DailyFactorTable>) {
         let mut retired = Vec::new();
         let mut state = self.cache.lock();
@@ -850,6 +1018,47 @@ pub struct BacktestSignalCache {
 }
 
 impl BacktestSignalCache {
+    // Only advertise the entry actually served, after validation and any EMA
+    // promotion. A missing/evicted entry leaves the exact scope unchanged.
+    pub(super) fn append_model_coverage(
+        &self,
+        scope: &mut String,
+        table: &Arc<DailyFactorTable>,
+        calendar: &[TradeDate],
+    ) {
+        use std::fmt::Write as _;
+        let state = self.lock();
+        // A load or hit just touched the entry, so check newest first.
+        let Some(key) = state
+            .order
+            .values()
+            .rev()
+            .find(|key| key.model_hint.is_some() && Arc::ptr_eq(&state.lru[*key].value, table))
+        else {
+            return;
+        };
+        let aligned = key.model_hint.is_some_and(|(_, align)| align);
+        let (mut lower, upper) = match key.reuse {
+            SignalReuse::Exact => return,
+            SignalReuse::Prefix => (None, Some(key.end_date)),
+            SignalReuse::SameEnd => (Some(key.start_date), None),
+            SignalReuse::Covering => (Some(key.start_date), Some(key.end_date)),
+        };
+        drop(state);
+        // An EMA anchor can fall inside a month. An aligned lookup in that
+        // month would start before the anchor, even for a later requested date.
+        if aligned && let Some(start) = lower {
+            let cap = calendar.last().copied().unwrap_or(start);
+            let (first, last) = align_calendar_month_window(calendar, start, start, cap);
+            if first < start {
+                lower = last.next_day().ok();
+            }
+        }
+        // '=' requires the same requested boundary, including calendar alignment.
+        let bound = |d: Option<TradeDate>| d.map_or_else(|| "=".to_owned(), |d| d.to_string());
+        let _ = write!(scope, "|{}:{}", bound(lower), bound(upper));
+    }
+
     pub fn new() -> Self {
         Self::default()
     }
@@ -892,32 +1101,73 @@ impl BacktestSignalCache {
         drop(retired);
     }
 
+    fn probe(
+        state: &mut CacheState<BacktestSignalKey, DailyFactorTable>,
+        key: &BacktestSignalKey,
+    ) -> Option<SignalClaim> {
+        state
+            .touch_lru(key)
+            .or_else(|| state.weak.get(key).and_then(Weak::upgrade))
+            .or_else(|| state.find_superset_hit(key))
+            .map(SignalClaim::Hit)
+            .or_else(|| state.find_covering_flight(key).map(SignalClaim::Follower))
+    }
+
     pub(crate) fn claim_or_probe(self: &Arc<Self>, key: BacktestSignalKey) -> SignalClaim {
         let mut retired = Vec::new();
+        let mut state = self.lock();
+        state.retain_manifest(&key.manifest_id, &mut retired);
+        Self::probe(&mut state, &key).unwrap_or_else(|| {
+            let created = Arc::new(ArtifactFlight::new());
+            state.flights.insert(key.clone(), Arc::clone(&created));
+            SignalClaim::Leader(SignalLeaderGuard {
+                cache: Arc::clone(self),
+                key,
+                flight: created,
+                active: true,
+            })
+        })
+    }
+
+    // Inspect only validated model requests. The hint lives on the same key as
+    // the signal, so eviction/manifest changes also forget the parsed plan.
+    pub(super) fn lookup_model(
+        &self,
+        manifest: &str,
+        digest: [u8; 32],
+        exact: (TradeDate, TradeDate),
+        aligned: (TradeDate, TradeDate),
+        admission: Option<&ChunkAdmission>,
+        stop: &AtomicBool,
+    ) -> Result<Option<(Arc<DailyFactorTable>, CacheOrigin)>, ProtoError> {
         let claim = {
             let mut state = self.lock();
-            state.retain_manifest(&key.manifest_id, &mut retired);
-            if let Some(table) = state.touch_lru(&key) {
-                SignalClaim::Hit(table)
-            } else if let Some(table) = state.weak.get(&key).and_then(Weak::upgrade) {
-                SignalClaim::Hit(table)
-            } else if let Some(table) = state.find_superset_hit(&key) {
-                SignalClaim::Hit(table)
-            } else if let Some(existing) = state.find_covering_flight(&key) {
-                SignalClaim::Follower(existing)
-            } else {
-                let created = Arc::new(ArtifactFlight::new());
-                state.flights.insert(key.clone(), Arc::clone(&created));
-                SignalClaim::Leader(SignalLeaderGuard {
-                    cache: Arc::clone(self),
-                    key,
-                    flight: created,
-                    active: true,
+            let Some((key, align)) = state
+                .lru
+                .keys()
+                .chain(state.flights.keys())
+                .find_map(|key| {
+                    let (raw, align) = key.model_hint?;
+                    (raw == digest && key.manifest_id == manifest).then_some((key, align))
                 })
+            else {
+                return Ok(None);
+            };
+            let mut target = key.clone();
+            (target.start_date, target.end_date) = if align { aligned } else { exact };
+            let claim = Self::probe(&mut state, &target);
+            if claim.is_some() {
+                state.touch_manifest(manifest);
             }
+            claim
         };
-        drop(retired);
-        claim
+        match claim {
+            Some(SignalClaim::Hit(table)) => Ok(Some((table, CacheOrigin::Hit))),
+            Some(SignalClaim::Follower(flight)) => Ok(flight
+                .wait(stop, admission)?
+                .map(|table| (table, CacheOrigin::SingleFlightShared))),
+            _ => Ok(None),
+        }
     }
 
     pub(crate) fn get_or_load(
@@ -926,6 +1176,17 @@ impl BacktestSignalCache {
         admission: Option<&ChunkAdmission>,
         stop: &AtomicBool,
         load: impl FnOnce() -> Result<Arc<DailyFactorTable>, ProtoError>,
+    ) -> Result<(Arc<DailyFactorTable>, CacheOrigin), ProtoError> {
+        self.get_or_load_prepared(key, admission, stop, |_| Ok(()), |()| load())
+    }
+
+    pub(super) fn get_or_load_prepared<T>(
+        self: &Arc<Self>,
+        mut key: BacktestSignalKey,
+        admission: Option<&ChunkAdmission>,
+        stop: &AtomicBool,
+        prepare: impl Fn(&mut BacktestSignalKey) -> Result<T, ProtoError>,
+        load: impl FnOnce(T) -> Result<Arc<DailyFactorTable>, ProtoError>,
     ) -> Result<(Arc<DailyFactorTable>, CacheOrigin), ProtoError> {
         loop {
             if stop.load(Ordering::Acquire) {
@@ -938,20 +1199,32 @@ impl BacktestSignalCache {
                         return Ok((table, CacheOrigin::SingleFlightShared));
                     }
                 }
-                SignalClaim::Leader(guard) => match load() {
-                    Ok(table) => {
-                        guard.publish(Arc::clone(&table));
-                        return Ok((table, CacheOrigin::Miss));
+                SignalClaim::Leader(mut guard) => {
+                    let prepared = match prepare(&mut key) {
+                        Ok(value) if guard.promote(&key) => value,
+                        Ok(_) => continue,
+                        Err(err) => {
+                            if !matches!(err, ProtoError::Cancelled) {
+                                guard.fail(&err);
+                            }
+                            return Err(err);
+                        }
+                    };
+                    match load(prepared) {
+                        Ok(table) => {
+                            guard.publish(Arc::clone(&table));
+                            return Ok((table, CacheOrigin::Miss));
+                        }
+                        Err(ProtoError::Cancelled) => {
+                            drop(guard);
+                            return Err(ProtoError::Cancelled);
+                        }
+                        Err(err) => {
+                            guard.fail(&err);
+                            return Err(err);
+                        }
                     }
-                    Err(ProtoError::Cancelled) => {
-                        drop(guard);
-                        return Err(ProtoError::Cancelled);
-                    }
-                    Err(err) => {
-                        guard.fail(&err);
-                        return Err(err);
-                    }
-                },
+                }
             }
         }
     }
@@ -1398,6 +1671,8 @@ mod tests {
             start_date: d1,
             end_date: d2,
             source_digest: [7u8; 32],
+            model_hint: None,
+            reuse: SignalReuse::Covering,
         };
 
         // 4 concurrent callers -> 1 Miss + 3 SingleFlightShared, all sharing the same Arc.
@@ -1538,6 +1813,8 @@ mod tests {
                     start_date: d1,
                     end_date: d2,
                     source_digest: [11u8; 32],
+                    model_hint: None,
+                    reuse: SignalReuse::Covering,
                 },
                 None,
                 &stop,
@@ -1632,6 +1909,184 @@ mod tests {
     }
 
     #[test]
+    fn warm_scope_only_describes_resident_validated_model_coverage() {
+        let start = TradeDate::from_ymd(2024, 1, 2).unwrap();
+        let end = TradeDate::from_ymd(2024, 2, 29).unwrap();
+        let cache = Arc::new(BacktestSignalCache::new());
+        let advertised = |table: &Arc<DailyFactorTable>| {
+            let mut scope = "bt:exact".to_owned();
+            cache.append_model_coverage(&mut scope, table, &[]);
+            scope
+        };
+        for (i, (reuse, expected)) in [
+            (SignalReuse::Exact, "bt:exact"),
+            (SignalReuse::Prefix, "bt:exact|=:2024-02-29"),
+            (SignalReuse::SameEnd, "bt:exact|2024-01-02:="),
+            (SignalReuse::Covering, "bt:exact|2024-01-02:2024-02-29"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let key = BacktestSignalKey {
+                manifest_id: "m".into(),
+                start_date: start,
+                end_date: end,
+                source_digest: [i as u8; 32],
+                model_hint: Some(([i as u8; 32], true)),
+                reuse,
+            };
+            let table = Arc::new(DailyFactorTable::from_daily_rows(BTreeMap::new()));
+            let SignalClaim::Leader(leader) = cache.claim_or_probe(key) else {
+                panic!("expected an independent model");
+            };
+            assert_eq!(advertised(&table), "bt:exact");
+            leader.publish(Arc::clone(&table));
+            assert_eq!(advertised(&table), expected);
+            if reuse == SignalReuse::Covering {
+                let mut aligned = "bt:exact".to_owned();
+                let jan_end = TradeDate::from_ymd(2024, 1, 31).unwrap();
+                cache.append_model_coverage(
+                    &mut aligned,
+                    &table,
+                    &[start.prev_day().unwrap(), start, jan_end, end],
+                );
+                assert_eq!(aligned, "bt:exact|2024-02-01:2024-02-29");
+            }
+        }
+    }
+
+    #[test]
+    fn concurrent_ema_claims_converge_before_inference_and_release_followers() {
+        let day = |n| TradeDate::from_ymd(2024, 1, n).unwrap();
+        let key = |n| BacktestSignalKey {
+            manifest_id: "m".into(),
+            start_date: day(n),
+            end_date: day(12),
+            source_digest: [9; 32],
+            model_hint: Some(([7; 32], false)),
+            reuse: SignalReuse::Exact,
+        };
+        let cache = Arc::new(BacktestSignalCache::new());
+        let stop = AtomicBool::new(false);
+        let barrier = std::sync::Barrier::new(2);
+        let loads = AtomicUsize::new(0);
+        let run = |n| {
+            cache
+                .get_or_load_prepared(
+                    key(n),
+                    None,
+                    &stop,
+                    |key| {
+                        key.anchor_ema(day(2), true);
+                        barrier.wait();
+                        Ok(())
+                    },
+                    |()| {
+                        loads.fetch_add(1, Ordering::Relaxed);
+                        Ok(Arc::new(DailyFactorTable::from_daily_rows(BTreeMap::from(
+                            [(day(2), Vec::new())],
+                        ))))
+                    },
+                )
+                .unwrap()
+        };
+        let (a, b) = std::thread::scope(|scope| {
+            let other = scope.spawn(|| run(8));
+            (run(10), other.join().unwrap())
+        });
+        assert_eq!(loads.load(Ordering::Relaxed), 1);
+        assert_ne!(a.1, b.1);
+        assert!(Arc::ptr_eq(&a.0, &b.0));
+        let mut scope = "bt:exact".to_owned();
+        cache.append_model_coverage(&mut scope, &a.0, &[]);
+        assert_eq!(scope, "bt:exact|2024-01-02:2024-01-12");
+        assert_eq!(cache.len(), 1);
+        assert!(cache.lock().flights.is_empty());
+        assert!(matches!(
+            cache.claim_or_probe(key(1)),
+            SignalClaim::Leader(_)
+        ));
+        let mut index = key(10);
+        index.anchor_ema(day(2), false);
+        assert!(index.covers(&key(8)));
+        let mut shorter = key(8);
+        shorter.end_date = day(11);
+        assert!(!index.covers(&shorter));
+        assert!(
+            cache
+                .lookup_model(
+                    "other",
+                    [7; 32],
+                    (day(8), day(11)),
+                    (day(2), day(12)),
+                    None,
+                    &stop
+                )
+                .unwrap()
+                .is_none()
+        );
+        drop((a, b));
+        cache.evict_idle();
+        let SignalClaim::Leader(mut guard) = cache.claim_or_probe(key(10)) else {
+            panic!("expected leader")
+        };
+        let SignalClaim::Follower(follower) = cache.claim_or_probe(key(10)) else {
+            panic!("expected follower")
+        };
+        assert!(guard.promote(&index));
+        assert!(matches!(
+            cache.lookup_model(
+                "m",
+                [7; 32],
+                (day(8), day(12)),
+                (day(2), day(12)),
+                None,
+                &AtomicBool::new(true)
+            ),
+            Err(ProtoError::Cancelled)
+        ));
+        drop(guard);
+        assert!(follower.wait(&stop, None).unwrap().is_none());
+        assert!(matches!(
+            cache.claim_or_probe(key(8)),
+            SignalClaim::Leader(_)
+        ));
+    }
+
+    #[test]
+    fn recursive_expr_never_joins_a_flight_with_an_earlier_initialization() {
+        let expr = "[steps]\noutput = 'ts_sma(close, 3, 2)'";
+        let checked =
+            qsuite_factor::check_factor(&qsuite_factor::FactorSpec::parse_toml(expr).unwrap())
+                .unwrap();
+        let day = |n| TradeDate::from_ymd(2024, 1, n).unwrap();
+        let key = |a, b| {
+            BacktestSignalKey::for_expr(
+                "m".into(),
+                day(a),
+                day(b),
+                &checked,
+                expr,
+                &UniverseSpec::AllStock,
+                None,
+                0,
+            )
+        };
+        let cache = Arc::new(BacktestSignalCache::new());
+        let SignalClaim::Leader(_leader) = cache.claim_or_probe(key(2, 12)) else {
+            panic!("expected leader")
+        };
+        assert!(matches!(
+            cache.claim_or_probe(key(2, 9)),
+            SignalClaim::Follower(_)
+        ));
+        assert!(matches!(
+            cache.claim_or_probe(key(3, 9)),
+            SignalClaim::Leader(_)
+        ));
+    }
+
+    #[test]
     fn signal_cache_superset_hit_and_covering_single_flight() {
         let d1: TradeDate = "2024-01-02".parse().unwrap();
         let d2: TradeDate = "2024-01-03".parse().unwrap();
@@ -1643,18 +2098,24 @@ mod tests {
             start_date: d1,
             end_date: d3,
             source_digest: [7u8; 32],
+            model_hint: None,
+            reuse: SignalReuse::Covering,
         };
         let inner = BacktestSignalKey {
             manifest_id: "m1".into(),
             start_date: d2,
             end_date: d2,
             source_digest: [7u8; 32],
+            model_hint: None,
+            reuse: SignalReuse::Covering,
         };
         let other_digest = BacktestSignalKey {
             manifest_id: "m1".into(),
             start_date: d2,
             end_date: d2,
             source_digest: [8u8; 32],
+            model_hint: None,
+            reuse: SignalReuse::Covering,
         };
         // Covering flight: inner follows wide while wide is in flight.
         let guard = match cache.claim_or_probe(wide) {

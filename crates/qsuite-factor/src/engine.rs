@@ -463,17 +463,52 @@ pub fn required_tushare_fields(spec: &FactorSpec) -> Result<Vec<BuiltinField>, F
     Ok(checked.fields.tushare_fields().iter().copied().collect())
 }
 
-pub(crate) fn program_fields_for_market(p: &Program, market: MarketDomain) -> crate::FieldSet {
-    let uses = reachable_uses_for_market(p, market);
-    p.nodes
-        .iter()
-        .zip(uses)
-        .filter_map(|(node, count)| match node.instruction {
-            Instruction::Field(field) if count > 0 => Some(field),
-            _ => None,
-        })
-        .collect()
+pub(crate) fn program_fields_and_workspace(
+    p: &Program,
+    mut uses: Vec<usize>,
+) -> (crate::FieldSet, usize) {
+    let mut fields = crate::FieldSet::new();
+    let (mut numeric, mut boolean) = (0usize, 0usize);
+    // output_values copies a borrowed root into an owned numeric vector.
+    let (mut peak_numeric, mut peak_boolean) = (1, 0);
+    for (id, node) in p.nodes.iter().enumerate() {
+        if uses[id] == 0 {
+            continue;
+        }
+        match &node.instruction {
+            Instruction::Constant(_) => {}
+            Instruction::Field(field) => {
+                fields.insert(*field);
+            }
+            Instruction::Call(_, args) => {
+                // Execution::run takes the output before recycling any input.
+                // Even a series or scalar call can take a panel-sized buffer.
+                if node.ty.value_type == ValueType::Bool {
+                    boolean += 1;
+                    peak_boolean = peak_boolean.max(boolean);
+                } else {
+                    numeric += 1;
+                    peak_numeric = peak_numeric.max(numeric);
+                }
+                for &arg in args {
+                    uses[arg] -= 1;
+                    let input = &p.nodes[arg];
+                    if uses[arg] == 0 && matches!(input.instruction, Instruction::Call(..)) {
+                        if input.ty.value_type == ValueType::Bool {
+                            boolean -= 1;
+                        } else {
+                            numeric -= 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Pool retains recycled buffers separately, even when the peaks occur at different calls.
+    let bytes = peak_numeric * size_of::<f64>() + peak_boolean * size_of::<BoolVal>();
+    (fields, bytes)
 }
+
 pub(crate) fn reachable_uses(p: &Program) -> Vec<usize> {
     reachable_uses_for_market(p, MarketDomain::CnA)
 }

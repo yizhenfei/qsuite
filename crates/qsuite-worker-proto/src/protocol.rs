@@ -286,6 +286,12 @@ pub struct ChunkExecStats {
     pub data_fetch_ms: u64,
     pub memory_wait_ms: u64,
     pub queue_wait_ms: u64,
+    /// Wall time from worker dequeue through execution, including fetch and admission waits.
+    #[serde(default)]
+    pub worker_elapsed_ms: u64,
+    /// Maximum bytes concurrently reserved by this request's memory admission.
+    #[serde(default)]
+    pub peak_reserved_bytes: u64,
 }
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
 pub enum ComputeKind {
@@ -461,7 +467,12 @@ impl ComputeRequest {
             Self::PrepareGru(_) => ComputeKind::PrepareGru,
             Self::RunGruTrain(_) | Self::RunGruShard(_) => ComputeKind::RunGruTrain,
             Self::FinalizeGru(_) => ComputeKind::FinalizeGru,
-            Self::EvalGru(r) if matches!(r.task, GruEvalTask::CorrMatrix { .. }) => {
+            Self::EvalGru(r)
+                if matches!(
+                    r.task,
+                    GruEvalTask::CorrMatrix { .. } | GruEvalTask::CorrPairSpill { .. }
+                ) =>
+            {
                 ComputeKind::RankCorrelation
             }
             Self::EvalGru(_) => ComputeKind::EvalGru,
@@ -595,7 +606,7 @@ impl ComputeRequest {
             Self::RunGruTrain(b) => gru_training_units(&b.eval, &b.gru_config),
             Self::EvalCombine(b) => b.fold_count.unwrap_or(1).max(1),
             Self::EvalGru(b) => match &b.task {
-                GruEvalTask::Prepare => 1,
+                GruEvalTask::Prepare | GruEvalTask::CorrPairSpill { .. } => 1,
                 GruEvalTask::Evaluate(_) => 1,
                 GruEvalTask::Screen { history, .. } => history.len().max(1),
                 GruEvalTask::Exact { history, .. } => history.len().max(1),
@@ -1021,6 +1032,10 @@ pub enum GruEvalTask {
     Exact {
         candidate: Box<WireFactorSource>,
         history: Vec<(i64, WireFactorSource)>,
+    },
+    CorrPairSpill {
+        left: (i64, String),
+        right: (i64, String),
     },
     CorrMatrix {
         queries: Vec<(i64, WireFactorSource)>,
@@ -1473,6 +1488,16 @@ pub struct CurateScreenBatch {
     pub blobs: Vec<u8>,
 }
 impl CurateScreenBatch {
+    /// Compressed attachments coexist with the decoded fingerprints and their
+    /// comparison workspace. Use the same admission charge on both peers.
+    pub fn private_memory_bytes(&self) -> Result<u64, ProtoError> {
+        Ok(self
+            .blobs
+            .len()
+            .max(self.expanded_bytes()?)
+            .saturating_mul(2) as u64)
+    }
+
     pub fn expanded_bytes(&self) -> Result<usize, ProtoError> {
         self.added_reps
             .iter()
@@ -2096,6 +2121,11 @@ pub struct RunCryptoBacktestRequest {
 
 impl RunBacktestRequest {
     pub fn affinity_scope(&self) -> String {
+        self.affinity_scope_for_manifest(self.market_manifest.as_deref())
+    }
+
+    /// Use the dispatch pin even when the backtest has no explicit phase manifest.
+    pub fn affinity_scope_for_manifest(&self, pinned: Option<&str>) -> String {
         let end = self
             .end_date
             .map_or_else(|| "latest".to_owned(), |d| d.to_string());
@@ -2160,11 +2190,11 @@ impl RunBacktestRequest {
                         serde_json::to_string(s).expect("sampling").as_bytes(),
                     );
                 }
-                if let Some(hl) = signal_ema_halflife {
-                    h.update(hl.to_bits().to_le_bytes());
-                }
-                if let Some(sigma) = winsor_clip_sigma {
-                    h.update(sigma.to_bits().to_le_bytes());
+                for value in [signal_ema_halflife, winsor_clip_sigma] {
+                    h.update([u8::from(value.is_some())]);
+                    if let Some(v) = value {
+                        h.update(v.to_bits().to_le_bytes());
+                    }
                 }
                 feed(
                     &mut h,
@@ -2191,15 +2221,12 @@ impl RunBacktestRequest {
                         feed(&mut h, expr.as_bytes());
                     }
                 }
-                if !ts_zscore_col_indices.is_empty() {
-                    feed(&mut h, b"ts_zscore");
-                    h.update((ts_norm_window.unwrap_or(0) as u64).to_le_bytes());
-                    h.update((ts_zscore_col_indices.len() as u64).to_le_bytes());
-                    for &idx in ts_zscore_col_indices {
-                        h.update((idx as u64).to_le_bytes());
-                    }
+                feed(&mut h, &serde_json::to_vec(ts_norm_window).expect("window"));
+                h.update((ts_zscore_col_indices.len() as u64).to_le_bytes());
+                for &idx in ts_zscore_col_indices {
+                    h.update((idx as u64).to_le_bytes());
                 }
-                feed(&mut h, model_sha256.as_bytes());
+                feed(&mut h, model_sha256.to_ascii_lowercase().as_bytes());
             }
             WireFactorSource::Gru {
                 spec_hash,
@@ -2234,6 +2261,9 @@ impl RunBacktestRequest {
                 feed(&mut h, model_sha256.as_bytes());
             }
         }
+        if let Some(id) = pinned.or(self.market_manifest.as_deref()) {
+            feed(&mut h, id.as_bytes());
+        }
         let digest = h.finalize();
         let mut hex = String::with_capacity(16);
         for b in &digest[..8] {
@@ -2241,6 +2271,54 @@ impl RunBacktestRequest {
             let _ = write!(hex, "{b:02x}");
         }
         format!("bt:{}:{end}:{}:{hex}", self.start_date, self.lookback_days)
+    }
+
+    /// Workers advertise one string per completed backtest. Return that string
+    /// verbatim so the scheduler's ordinary warm_scopes membership test applies.
+    pub fn preferred_affinity_scope<'a>(
+        &self,
+        exact: String,
+        warm_scopes: impl Iterator<Item = &'a String>,
+    ) -> String {
+        let mut covering = None;
+        for scope in warm_scopes {
+            if scope == &exact {
+                return exact;
+            }
+            let Some((window, coverage)) = scope.split_once('|') else {
+                continue;
+            };
+            if window == exact {
+                return scope.clone();
+            }
+            if covering.is_some()
+                || !window.starts_with("bt:")
+                || window.rsplit(':').next() != exact.rsplit(':').next()
+            {
+                continue;
+            }
+            let Some((lower, upper)) = coverage.split_once(':') else {
+                continue;
+            };
+            // A fixed boundary must match the original request. Only the worker
+            // knows the trading calendar and whether EMA was anchored.
+            let same = |i| window.split(':').nth(i) == exact.split(':').nth(i);
+            let start_ok = if lower == "=" {
+                same(1)
+            } else {
+                lower
+                    .parse::<TradeDate>()
+                    .is_ok_and(|d| d <= self.start_date)
+            };
+            let end_ok = match self.end_date {
+                Some(end) if upper != "=" => upper.parse::<TradeDate>().is_ok_and(|d| d >= end),
+                _ => same(2),
+            };
+            if start_ok && end_ok {
+                covering = Some(scope);
+            }
+        }
+        covering.cloned().unwrap_or(exact)
     }
 }
 
@@ -2310,6 +2388,47 @@ fn backtest_request_uses_binary_plugin_attachment() {
     assert_eq!(decoded.slippage_bps, Decimal::new(12345, 7));
     assert_eq!(decoded.slippage_ticks, 3);
     assert_eq!(decoded.risk_free_rate, Decimal::new(2, 2));
+}
+
+#[test]
+fn chunk_stats_accept_older_frames_and_preserve_error_measurements() {
+    let old: ChunkExecStats = serde_json::from_value(serde_json::json!({
+        "compute_core_secs": 0.25,
+        "is_cpu_time_exact": false,
+        "completed_units": 0,
+        "data_fetch_ms": 11,
+        "memory_wait_ms": 23,
+        "queue_wait_ms": 37
+    }))
+    .unwrap();
+    assert_eq!((old.worker_elapsed_ms, old.peak_reserved_bytes), (0, 0));
+    let frame = WorkerToMaster::Response {
+        req_id: 7,
+        telemetry: Default::default(),
+        result: Err(ProtoError::ResourceBusy("memory".into()).into()),
+        stats: ChunkExecStats {
+            worker_elapsed_ms: 53,
+            peak_reserved_bytes: 5 << 30,
+            ..old
+        },
+    }
+    .encode()
+    .unwrap();
+    let WorkerToMaster::Response {
+        result: Err(error),
+        stats,
+        ..
+    } = WorkerToMaster::decode(&frame).unwrap()
+    else {
+        panic!("expected a failed chunk response");
+    };
+    assert_eq!(error.kind, ErrorKind::ResourceBusy);
+    assert!(error.retryable);
+    assert_eq!(stats.worker_elapsed_ms, 53);
+    assert_eq!(stats.peak_reserved_bytes, 5 << 30);
+    assert_eq!(stats.data_fetch_ms, 11);
+    assert_eq!(stats.memory_wait_ms, 23);
+    assert_eq!(stats.queue_wait_ms, 37);
 }
 
 #[test]
@@ -2649,9 +2768,9 @@ fn heterogeneous_backtest_abi_filtering_and_error_kind() {
     assert_ne!(wire.kind, ErrorKind::DeterministicInput);
 }
 
-#[test]
-fn backtest_affinity_scope_matches_and_distinguishes_factors() {
-    let base = RunBacktestRequest {
+#[cfg(test)]
+fn backtest_affinity_fixture() -> RunBacktestRequest {
+    RunBacktestRequest {
         plugin_sha256: "hash".into(),
         plugin_target_abi: WorkerTargetAbi::current(),
         plugin_blob: Some(BlobRef { offset: 0, len: 0 }),
@@ -2685,7 +2804,35 @@ fn backtest_affinity_scope_matches_and_distinguishes_factors() {
         max_volume_ratio: rust_decimal::Decimal::ONE,
         mounted_factors: vec![],
         params: Default::default(),
-    };
+    }
+}
+
+#[cfg(test)]
+fn affinity_model() -> WireBacktestFactor {
+    WireBacktestFactor {
+        slots: vec!["combo".into()],
+        source: WireFactorSource::Combine {
+            model_kind: qsuite_factor_types::combine::CombineModelKind::Lgbm,
+            preprocess: FeaturePreprocess::CsRank,
+            sampling: None,
+            signal_ema_halflife: None,
+            winsor_clip_sigma: None,
+            train_universe: UniverseSpec::AllStock,
+            train_benchmark: "000300.SH".parse().unwrap(),
+            train_min_list_days: 60,
+            input_exprs: vec!["[steps]\noutput = 'close'".into()],
+            extra_exprs: vec![],
+            ts_norm_window: None,
+            ts_zscore_col_indices: vec![],
+            model_sha256: "ab".repeat(32),
+            model_blob: BlobRef { offset: 0, len: 0 },
+        },
+    }
+}
+
+#[test]
+fn backtest_affinity_scope_matches_and_distinguishes_factors() {
+    let base = backtest_affinity_fixture();
     assert_eq!(base.affinity_scope(), "bt:2024-01-02:2024-12-31:250:none");
 
     let mut with_expr_a = base.clone();
@@ -2714,25 +2861,7 @@ fn backtest_affinity_scope_matches_and_distinguishes_factors() {
 
     // LGBM factor takes priority as primary factor over an earlier Expr factor.
     let mut with_lgbm = with_expr_a.clone();
-    with_lgbm.mounted_factors.push(WireBacktestFactor {
-        slots: vec!["combo".into()],
-        source: WireFactorSource::Combine {
-            model_kind: qsuite_factor_types::combine::CombineModelKind::Lgbm,
-            preprocess: FeaturePreprocess::CsRank,
-            sampling: None,
-            signal_ema_halflife: None,
-            winsor_clip_sigma: None,
-            train_universe: UniverseSpec::AllStock,
-            train_benchmark: "000300.SH".parse().unwrap(),
-            train_min_list_days: 60,
-            input_exprs: vec!["[steps]\noutput = 'close'".into()],
-            extra_exprs: vec![],
-            ts_norm_window: None,
-            ts_zscore_col_indices: vec![],
-            model_sha256: "0".repeat(64),
-            model_blob: BlobRef { offset: 0, len: 0 },
-        },
-    });
+    with_lgbm.mounted_factors.push(affinity_model());
     assert_ne!(with_expr_a.affinity_scope(), with_lgbm.affinity_scope());
 
     let mut with_lgbm_ctx = with_lgbm.clone();
@@ -3169,6 +3298,81 @@ fn combine_affinity_scope_tracks_winsor_clip_sigma() {
     let b_30 = bt_req(Some(3.0)).affinity_scope();
     assert_ne!(b_none, b_25);
     assert_ne!(b_25, b_30);
+
+    let mut clip_only = bt_req(Some(3.0));
+    let WireFactorSource::Combine {
+        signal_ema_halflife,
+        ..
+    } = &mut clip_only.mounted_factors[0].source
+    else {
+        unreachable!()
+    };
+    *signal_ema_halflife = None;
+    assert_ne!(b_none, clip_only.affinity_scope());
+    assert_ne!(b_30, clip_only.affinity_scope());
+}
+
+#[test]
+fn backtest_dispatch_prefers_exact_then_a_covering_scope_for_the_pinned_model() {
+    let mut req = backtest_affinity_fixture();
+    req.mounted_factors.push(affinity_model());
+    let wide = req.affinity_scope_for_manifest(Some("a"));
+    req.market_manifest = Some("a".into());
+    assert_eq!(wide, req.affinity_scope());
+    let covering = format!("{wide}|2024-01-02:2024-12-31");
+    let prefix = format!("{wide}|=:2024-12-31");
+    let same_end = format!("{wide}|2024-01-02:=");
+    let choose = |r: &RunBacktestRequest, scopes: &[&String]| {
+        r.preferred_affinity_scope(r.affinity_scope(), scopes.iter().copied())
+    };
+    let mut narrow = req.clone();
+    narrow.lookback_days = 3;
+    narrow.start_date = "2024-03-01".parse().unwrap();
+    assert_eq!(choose(&narrow, &[&same_end]), same_end);
+    narrow.end_date = Some("2024-05-31".parse().unwrap());
+    let exact = narrow.affinity_scope();
+    assert_ne!(wide, exact);
+    assert_eq!(choose(&narrow, &[&wide, &prefix, &same_end]), exact);
+    assert_eq!(choose(&narrow, &[&covering]), covering);
+    assert_eq!(
+        choose(&narrow, &[&format!("{wide}|2024-03-02:2024-12-31")]),
+        exact
+    );
+    assert_eq!(
+        choose(&narrow, &[&format!("{wide}|2024-01-02:2024-05-30")]),
+        exact
+    );
+    let annotated = format!("{exact}|2024-03-01:2024-05-31");
+    assert_eq!(choose(&narrow, &[&covering, &annotated]), annotated);
+    assert_eq!(choose(&narrow, &[&covering, &exact]), exact);
+    assert_eq!(choose(&narrow, &[&format!("{wide}|bad")]), exact);
+    narrow.start_date = req.start_date;
+    assert_eq!(choose(&narrow, &[&prefix]), prefix);
+    narrow.end_date = None;
+    assert_eq!(choose(&narrow, &[&covering]), narrow.affinity_scope());
+    req.end_date = None;
+    let latest = format!("{}|2024-01-02:2024-12-31", req.affinity_scope());
+    assert_eq!(choose(&narrow, &[&latest]), latest);
+    narrow.market_manifest = Some("b".into());
+    assert_ne!(choose(&narrow, &[&latest]), latest);
+    narrow.market_manifest = Some("a".into());
+    let WireFactorSource::Combine {
+        model_sha256,
+        model_blob,
+        ..
+    } = &mut narrow.mounted_factors[0].source
+    else {
+        unreachable!()
+    };
+    model_blob.offset = 40;
+    model_sha256.make_ascii_uppercase();
+    assert_eq!(choose(&narrow, &[&latest]), latest);
+    let WireFactorSource::Combine { model_sha256, .. } = &mut narrow.mounted_factors[0].source
+    else {
+        unreachable!()
+    };
+    *model_sha256 = "cd".repeat(32);
+    assert_ne!(choose(&narrow, &[&latest]), latest);
 }
 
 #[cfg(test)]

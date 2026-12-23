@@ -219,10 +219,15 @@ let sql = "WHERE status IN ('queued','running')";
             Path(__file__).resolve().parents[1]
             / "crates/qsuite-jobs/src/manager/wave.rs"
         )
-        self.assertIn(
-            "set_wait_reason(Some(qsuite_storage::tasks::WaitReason::Provider))",
-            wave.read_text(encoding="utf-8"),
-        )
+        source = wave.read_text(encoding="utf-8")
+        # Both clients enter the typed quota wait before acquiring a permit,
+        # and switch to the response wait only after acquisition.
+        self.assertEqual(source.count(".with_request_guard(request_guard)"), 2)
+        quota = source.index("wait.set(Some(WaitReason::Provider), None)")
+        permit = source.index("p = acquire", quota)
+        response = source.index("wait.set(Some(WaitReason::ProviderResponse), journal)")
+        self.assertLess(permit, response)
+        self.assertIn("impl Drop for ModelWait", source)
 
     def test_type_aliases_expand_without_false_positives(self):
         sample = """

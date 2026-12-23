@@ -939,7 +939,9 @@ impl FactorService {
                    AND EXISTS(SELECT 1 FROM tasks t WHERE t.task_id=?2 AND t.status='running')",
                 params![line, run_id],
             )?;
-            if changed == 1 {
+            // Log-only notifications (waiting for a worker, reconnecting)
+            // carry no fold counts. Keep the checkpoint's progress and stage.
+            if changed == 1 && (total > 0 || done > 0) {
                 let next_stage = if total > 0 && done >= total {
                     Some("评估")
                 } else if done > 0 || line.contains("滚动训练") {

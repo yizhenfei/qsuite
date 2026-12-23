@@ -1471,6 +1471,7 @@ export type WaitReason =
   | 'slot'
   | 'temporary_disk'
   | 'provider'
+  | 'provider_response'
   | 'backoff'
   | 'unknown';
 export type TaskAction = 'pause' | 'resume' | 'cancel' | 'retry';
