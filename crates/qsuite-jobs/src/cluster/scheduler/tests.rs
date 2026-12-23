@@ -2008,6 +2008,56 @@ fn scale_down_and_dispatch_use_different_horizons() {
     }
 }
 #[test]
+fn idle_without_fixed_capacity_keeps_single_dispatch_anchor_out_of_surplus() {
+    // 1. Without fixed capacity (local_enabled = false) and zero demand,
+    // all cloud workers remain scale-down candidates, yet one active anchor
+    // stays outside surplus so intermittent tiny bursts concentrate onto it.
+    let (dir, c) = cluster();
+    c.set_local_enabled(false);
+    let cfg = JobsConfig::new(StorageLayout::new(dir.path().into(), PathSource::Derived));
+    let mut receivers = vec![];
+    for id in 2..=5 {
+        let (n, rx) = node(id, 16);
+        c.nodes.lock().unwrap().insert(id, n);
+        receivers.push(rx);
+    }
+    let snapshot = crate::autoscaler::plan_four_workers(&cfg, &c);
+    assert_eq!(snapshot.desired_instances, 0);
+    assert_eq!(snapshot.decision.scale_down_candidates.len(), 4);
+    let surplus = c.scheduler.lock().unwrap().surplus.clone();
+    assert_eq!(surplus.len(), 3);
+
+    // A small burst arriving while idle (before the next autoscaler tick)
+    // must pack onto the single anchor worker instead of spraying across all 4.
+    let input = Arc::new(Input::new(seeds(200), None).unwrap());
+    c.scheduler
+        .lock()
+        .unwrap()
+        .submit(batch(1, 1, input), TaskPriority::Normal);
+    let mut workers = HashSet::new();
+    while let Some((a, _)) = c.allocate(1, None).unwrap() {
+        assert!(!surplus.contains(&a.worker));
+        workers.insert(a.worker);
+    }
+    assert_eq!(workers.len(), 1);
+
+    // 2. With fixed local capacity enabled (has_fixed = true) and zero demand,
+    // all 4 cloud workers are marked surplus so bursts pack onto local first.
+    let (dir2, c2) = cluster();
+    c2.set_local_enabled(true);
+    let cfg2 = JobsConfig::new(StorageLayout::new(dir2.path().into(), PathSource::Derived));
+    let mut receivers2 = vec![];
+    for id in 1..=5 {
+        let (n, rx) = node(id, 16);
+        c2.nodes.lock().unwrap().insert(id, n);
+        receivers2.push(rx);
+    }
+    let snapshot2 = crate::autoscaler::plan_four_workers(&cfg2, &c2);
+    assert_eq!(snapshot2.desired_instances, 0);
+    assert_eq!(snapshot2.decision.scale_down_candidates.len(), 4);
+    assert_eq!(c2.scheduler.lock().unwrap().surplus.len(), 4);
+}
+#[test]
 fn stream_watermark_allows_gap_retries() {
     let mut scheduler = ComputeScheduler::default();
     let (n, _rx) = node(1, 2);
