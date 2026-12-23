@@ -1467,6 +1467,7 @@ mod rolling_tests {
             head_quantile: 0.1,
             max_replacements: Some(1),
             auto_import_global: true,
+            watermark_mode: None,
         };
         let seg1 = compute_rolling_slice_schedule(&cal, cal[0], cal[25], &rolling, &[]).unwrap();
         assert_eq!(seg1.len(), 3);
@@ -1503,6 +1504,7 @@ mod rolling_tests {
             head_quantile: 0.1,
             max_replacements: Some(1),
             auto_import_global: true,
+            watermark_mode: None,
         };
         // Ranked order: challengers 10, 11 at top; incumbents 1 (neg net), 2 (pos), 3 (pos), 4 (pos, corr w/ 2).
         let ranked = vec![
@@ -1818,6 +1820,7 @@ mod rolling_tests {
             head_quantile: 0.1,
             max_replacements: Some(1),
             auto_import_global: true,
+            watermark_mode: None,
         };
         let spec = FactorSetFilterSpec {
             rolling: Some(rolling.clone()),

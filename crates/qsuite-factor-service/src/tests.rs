@@ -8936,6 +8936,7 @@ fn v1_v3_v5_rolling_factor_sets_segment_models_locks_and_v29_to_v30_migration() 
             head_quantile: 0.1,
             max_replacements: None,
             auto_import_global: true,
+            watermark_mode: None,
         },
         FactorSetRollingSpec {
             step_bars: 5,
@@ -8944,6 +8945,7 @@ fn v1_v3_v5_rolling_factor_sets_segment_models_locks_and_v29_to_v30_migration() 
             head_quantile: 0.1,
             max_replacements: None,
             auto_import_global: true,
+            watermark_mode: None,
         },
         FactorSetRollingSpec {
             step_bars: 5,
@@ -8952,6 +8954,7 @@ fn v1_v3_v5_rolling_factor_sets_segment_models_locks_and_v29_to_v30_migration() 
             head_quantile: 0.6,
             max_replacements: None,
             auto_import_global: true,
+            watermark_mode: None,
         },
     ] {
         let err = s.create_study_factor_set(
@@ -9000,15 +9003,21 @@ fn v1_v3_v5_rolling_factor_sets_segment_models_locks_and_v29_to_v30_migration() 
             head_quantile: 0.1,
             max_replacements: Some(1),
             auto_import_global: true,
+            watermark_mode: None,
         }),
         ..Default::default()
     };
     let cands_on = s
         .rolling_slice_candidates(
-            study.id,
+            &RollingSliceScope {
+                study_id: study.id,
+                segment_seq: 1,
+                build_segment_seq: 1,
+                window_end: "2022-01-01".parse().unwrap(),
+                resolved_segment_end: "2023-12-29".parse().unwrap(),
+                holdout_unlocked_at: Some("2024-01-02T00:00:00Z"),
+            },
             &spec_roll,
-            "2022-01-01".parse().unwrap(),
-            Some("2024-01-02T00:00:00Z"),
         )
         .unwrap();
     let ids_on: std::collections::BTreeSet<i64> = cands_on.iter().map(|c| c.factor_id).collect();
@@ -9028,19 +9037,29 @@ fn v1_v3_v5_rolling_factor_sets_segment_models_locks_and_v29_to_v30_migration() 
         .unwrap();
     let cands_off = s
         .rolling_slice_candidates(
-            study_off.id,
+            &RollingSliceScope {
+                study_id: study_off.id,
+                segment_seq: 1,
+                build_segment_seq: 1,
+                window_end: "2022-01-01".parse().unwrap(),
+                resolved_segment_end: "2023-12-29".parse().unwrap(),
+                holdout_unlocked_at: Some("2024-01-02T00:00:00Z"),
+            },
             &spec_roll,
-            "2022-01-01".parse().unwrap(),
-            Some("2024-01-02T00:00:00Z"),
         )
         .unwrap();
     assert!(cands_off.is_empty());
     let cands_off2 = s
         .rolling_slice_candidates(
-            study_off.id,
+            &RollingSliceScope {
+                study_id: study_off.id,
+                segment_seq: 1,
+                build_segment_seq: 1,
+                window_end: "2022-06-01".parse().unwrap(),
+                resolved_segment_end: "2023-12-29".parse().unwrap(),
+                holdout_unlocked_at: Some("2024-01-02T00:00:00Z"),
+            },
             &spec_roll,
-            "2022-06-01".parse().unwrap(),
-            Some("2024-01-02T00:00:00Z"),
         )
         .unwrap();
     assert_eq!(
@@ -9368,11 +9387,22 @@ fn v1_v3_v5_rolling_factor_sets_segment_models_locks_and_v29_to_v30_migration() 
             head_quantile: 0.1,
             max_replacements: Some(1),
             auto_import_global: true,
+            watermark_mode: None,
         }),
         ..Default::default()
     };
     let parent_cands = s
-        .rolling_slice_candidates(study.id, &spec_parent, "2022-06-01".parse().unwrap(), None)
+        .rolling_slice_candidates(
+            &RollingSliceScope {
+                study_id: study.id,
+                segment_seq: 1,
+                build_segment_seq: 1,
+                window_end: "2022-06-01".parse().unwrap(),
+                resolved_segment_end: "2023-12-29".parse().unwrap(),
+                holdout_unlocked_at: None,
+            },
+            &spec_parent,
+        )
         .unwrap();
     assert_eq!(
         parent_cands.iter().map(|c| c.factor_id).collect::<Vec<_>>(),
@@ -9386,15 +9416,21 @@ fn v1_v3_v5_rolling_factor_sets_segment_models_locks_and_v29_to_v30_migration() 
             head_quantile: 0.1,
             max_replacements: None,
             auto_import_global: false,
+            watermark_mode: None,
         }),
         ..Default::default()
     };
     let local_cands = s
         .rolling_slice_candidates(
-            study.id,
+            &RollingSliceScope {
+                study_id: study.id,
+                segment_seq: 1,
+                build_segment_seq: 1,
+                window_end: "2022-06-01".parse().unwrap(),
+                resolved_segment_end: "2023-12-29".parse().unwrap(),
+                holdout_unlocked_at: Some("2024-01-02T00:00:00Z"),
+            },
             &spec_local,
-            "2022-06-01".parse().unwrap(),
-            Some("2024-01-02T00:00:00Z"),
         )
         .unwrap();
     assert!(local_cands.iter().any(|c| c.factor_id == f_wm.id));
@@ -9533,6 +9569,7 @@ fn v1_v3_v5_rolling_factor_sets_segment_models_locks_and_v29_to_v30_migration() 
                         head_quantile: 0.1,
                         max_replacements: Some(0),
                         auto_import_global: true,
+                        watermark_mode: None,
                     }),
                     ..Default::default()
                 },
@@ -9567,6 +9604,7 @@ fn v1_v3_v5_rolling_factor_sets_segment_models_locks_and_v29_to_v30_migration() 
                 head_quantile: 0.1,
                 max_replacements: None,
                 auto_import_global: true,
+                watermark_mode: None,
             }),
             ..Default::default()
         },
@@ -9579,6 +9617,7 @@ fn v1_v3_v5_rolling_factor_sets_segment_models_locks_and_v29_to_v30_migration() 
                 head_quantile: 0.1,
                 max_replacements: None,
                 auto_import_global: true,
+                watermark_mode: None,
             }),
             ..Default::default()
         },
@@ -12679,4 +12718,754 @@ mod top5_screen {
                 .is_empty()
         );
     }
+}
+
+#[test]
+fn factor_set_watermark_and_source_filter_serde_validation_and_matrix() {
+    let f = Fixture::empty();
+    let s = &f.store;
+    let db = Connection::open(s.path()).unwrap();
+
+    // 1. Serde compatibility, omit defaults, null mapping, and strict rejection of "ignore".
+    let default_json = serde_json::to_value(FactorSetFilterSpec::default()).unwrap();
+    assert!(default_json.get("max_discovery_end_date").is_none());
+    assert!(default_json.get("sources").is_none());
+    assert!(default_json.get("exclude_sources").is_none());
+
+    let roll_default = serde_json::to_value(FactorSetRollingSpec {
+        step_bars: 20,
+        window_bars: 60,
+        eval_horizon: 5,
+        head_quantile: 0.05,
+        max_replacements: None,
+        auto_import_global: true,
+        watermark_mode: None,
+    })
+    .unwrap();
+    assert!(roll_default.get("watermark_mode").is_none());
+
+    let parsed_null: FactorSetFilterSpec = serde_json::from_value(serde_json::json!({
+        "max_discovery_end_date": null,
+        "sources": null,
+        "exclude_sources": null,
+        "rolling": {
+            "step_bars": 20,
+            "window_bars": 60,
+            "eval_horizon": 5,
+            "watermark_mode": null
+        }
+    }))
+    .unwrap();
+    assert!(parsed_null.max_discovery_end_date.is_none());
+    assert!(parsed_null.sources.is_empty());
+    assert!(parsed_null.exclude_sources.is_empty());
+    assert!(
+        parsed_null
+            .rolling
+            .as_ref()
+            .unwrap()
+            .watermark_mode
+            .is_none()
+    );
+
+    for mode_str in ["slice_end", "segment_end"] {
+        let parsed_mode: RollingWatermarkMode = mode_str.parse().unwrap();
+        assert_eq!(parsed_mode.to_string(), mode_str);
+        let spec: FactorSetFilterSpec = serde_json::from_value(serde_json::json!({
+            "max_discovery_end_date": "2024-12-31",
+            "sources": ["llm", "gp"],
+            "exclude_sources": ["manual"],
+            "rolling": {
+                "step_bars": 20,
+                "window_bars": 60,
+                "eval_horizon": 5,
+                "watermark_mode": mode_str
+            }
+        }))
+        .unwrap();
+        let round = serde_json::to_value(&spec).unwrap();
+        assert_eq!(round["max_discovery_end_date"], "2024-12-31");
+        assert_eq!(round["sources"], serde_json::json!(["llm", "gp"]));
+        assert_eq!(round["exclude_sources"], serde_json::json!(["manual"]));
+        assert_eq!(round["rolling"]["watermark_mode"], mode_str);
+        assert_eq!(
+            serde_json::from_value::<FactorSetFilterSpec>(round).unwrap(),
+            spec
+        );
+    }
+
+    assert!("ignore".parse::<RollingWatermarkMode>().is_err());
+    assert!(
+        serde_json::from_value::<FactorSetFilterSpec>(serde_json::json!({
+            "rolling": {
+                "step_bars": 20,
+                "window_bars": 60,
+                "eval_horizon": 5,
+                "watermark_mode": "ignore"
+            }
+        }))
+        .is_err()
+    );
+    assert!(
+        serde_json::from_value::<FactorSetFilterSpec>(serde_json::json!({
+            "unknown_watermark_field": true
+        }))
+        .is_err()
+    );
+
+    // 2. Create strict two-segment cn_a study and crypto RFC3339 study.
+    let segs = [
+        StudySegmentInput {
+            name: "Train".into(),
+            start_date: "2018-01-02".into(),
+            end_date: Some("2024-12-31".into()),
+        },
+        StudySegmentInput {
+            name: "Holdout".into(),
+            start_date: "2025-01-02".into(),
+            end_date: Some("2026-12-31".into()),
+        },
+    ];
+    let phases = [
+        binding(PhaseKind::FactorScreening, 1),
+        binding(PhaseKind::FactorCombine, 1),
+        binding(PhaseKind::HoldoutAudit, 2),
+    ];
+    let strict_study = s
+        .create_study(study_input("wm-strict", &segs, &phases))
+        .unwrap();
+    let crypto_study = s
+        .create_study(CreateStudyInput {
+            market: "crypto",
+            bar_interval: "1h",
+            fee_bps: 0.0,
+            name: "wm-crypto-strict",
+            description: "",
+            universe: "BTCUSDT-PERP.BINANCE",
+            benchmark: "BTCUSDT.BINANCE",
+            min_list_days: 0,
+            neutralize: "none",
+            exec_price: "open",
+            ignore_discovery_watermark: false,
+            holdout_policy: HoldoutCombinePolicy::FrozenLastFold,
+            set_default: false,
+            segments: &[
+                StudySegmentInput {
+                    name: "Train".into(),
+                    start_date: "2024-01-01T00:00:00Z".into(),
+                    end_date: Some("2024-12-31T23:59:59Z".into()),
+                },
+                StudySegmentInput {
+                    name: "Holdout".into(),
+                    start_date: "2025-01-01T00:00:00Z".into(),
+                    end_date: Some("2025-12-31T23:59:59Z".into()),
+                },
+            ],
+            phases: &phases,
+        })
+        .unwrap();
+
+    // Populate global factors across sources & watermarks.
+    let mk_factor = |name: &str, expr: &str, src: &str, wm: Option<&str>, created: &str| {
+        let rec = create(s, name, expr, &[]).unwrap();
+        db.execute(
+            "UPDATE factors SET source=?1, discovery_end_date=?2, created_at=?3 WHERE id=?4",
+            rusqlite::params![src, wm, created, rec.id],
+        )
+        .unwrap();
+        rec.id
+    };
+    let f_llm_2024 = mk_factor(
+        "llm_2024",
+        "close",
+        "llm",
+        Some("2024-12-14"),
+        "2024-12-15T00:00:00Z",
+    );
+    let f_gp_2024 = mk_factor(
+        "gp_2024",
+        "open",
+        "gp",
+        Some("2024-12-14"),
+        "2024-12-15T00:00:00Z",
+    );
+    let f_llm_2025 = mk_factor(
+        "llm_2025",
+        "high",
+        "llm",
+        Some("2025-12-14"),
+        "2025-12-15T00:00:00Z",
+    );
+    let f_llm_2026 = mk_factor(
+        "llm_2026",
+        "low",
+        "llm",
+        Some("2026-12-04"),
+        "2026-12-05T00:00:00Z",
+    );
+    let f_man_null_pre = mk_factor(
+        "man_null_pre",
+        "close + low",
+        "manual",
+        None,
+        "2024-06-01T00:00:00Z",
+    );
+    let f_man_2024 = mk_factor(
+        "man_2024",
+        "close + open",
+        "manual",
+        Some("2024-12-14"),
+        "2024-12-15T00:00:00Z",
+    );
+    let f_man_null_post = mk_factor(
+        "man_null_post",
+        "close + high",
+        "manual",
+        None,
+        "2025-06-01T00:00:00Z",
+    );
+
+    // Attach subset to strict_study (with evaluated status) for static, PIT, and auto_import=false tests.
+    for fid in [
+        f_llm_2024,
+        f_gp_2024,
+        f_llm_2025,
+        f_man_null_pre,
+        f_man_2024,
+    ] {
+        db.execute(
+                "INSERT INTO study_factors(study_id, factor_id, status, origin, added_at, updated_at)
+                 VALUES(?1, ?2, 'evaluated', 'manual', '2024-01-01T00:00:00Z', '2024-01-01T00:00:00Z')
+                 ON CONFLICT(study_id, factor_id) DO UPDATE SET status='evaluated'",
+                rusqlite::params![strict_study.id, fid],
+            )
+            .unwrap();
+    }
+
+    // 3. Validation error paths.
+    for bad_spec in [
+        FactorSetFilterSpec {
+            sources: vec![FactorSource::Gru],
+            ..Default::default()
+        },
+        FactorSetFilterSpec {
+            exclude_sources: vec![FactorSource::Combine],
+            ..Default::default()
+        },
+        FactorSetFilterSpec {
+            sources: vec![FactorSource::Llm],
+            exclude_sources: vec![FactorSource::Llm],
+            ..Default::default()
+        },
+        FactorSetFilterSpec {
+            exclude_sources: vec![FactorSource::Manual, FactorSource::Llm, FactorSource::Gp],
+            ..Default::default()
+        },
+        FactorSetFilterSpec {
+            max_discovery_end_date: Some("2025-01-01".parse().unwrap()),
+            ..Default::default()
+        },
+        FactorSetFilterSpec {
+            exclude_sources: vec![FactorSource::Manual],
+            include_ids: vec![f_man_2024],
+            ..Default::default()
+        },
+        FactorSetFilterSpec {
+            max_discovery_end_date: Some("2024-12-31".parse().unwrap()),
+            include_ids: vec![f_llm_2025],
+            ..Default::default()
+        },
+        FactorSetFilterSpec {
+            max_discovery_end_date: Some("2024-12-31".parse().unwrap()),
+            include_ids: vec![f_man_null_pre],
+            ..Default::default()
+        },
+    ] {
+        let err = s.create_study_factor_set(
+            Some(&strict_study.id.to_string()),
+            &CreateStudyFactorSetInput {
+                name: "invalid-wm-src".into(),
+                description: None,
+                source_kind: FactorSetSourceKind::Derived,
+                source_model_id: None,
+                spec: bad_spec,
+                factor_ids: None,
+                tags: vec![],
+            },
+        );
+        assert!(matches!(err, Err(FactorServiceError::InvalidInput(_))));
+    }
+
+    // Strict crypto study with RFC3339 end_date rejects max_discovery_end_date > segment end date.
+    let crypto_err = s.create_study_factor_set(
+        Some(&crypto_study.id.to_string()),
+        &CreateStudyFactorSetInput {
+            name: "crypto-over-end".into(),
+            description: None,
+            source_kind: FactorSetSourceKind::Derived,
+            source_model_id: None,
+            spec: FactorSetFilterSpec {
+                max_discovery_end_date: Some("2025-01-01".parse().unwrap()),
+                ..Default::default()
+            },
+            factor_ids: None,
+            tags: vec![],
+        },
+    );
+    assert!(matches!(
+        crypto_err,
+        Err(FactorServiceError::InvalidInput(_))
+    ));
+
+    // 4. Rolling candidate matrix across all 3 SQL branches (auto_import=true, parent_set_id, auto_import=false).
+    let parent_set = s
+        .create_study_factor_set(
+            Some(&strict_study.id.to_string()),
+            &CreateStudyFactorSetInput {
+                name: "wm-parent".into(),
+                description: None,
+                source_kind: FactorSetSourceKind::Manual,
+                source_model_id: None,
+                spec: FactorSetFilterSpec::default(),
+                factor_ids: Some(vec![
+                    f_llm_2024,
+                    f_gp_2024,
+                    f_llm_2025,
+                    f_man_null_pre,
+                    f_man_2024,
+                ]),
+                tags: vec![],
+            },
+        )
+        .unwrap()
+        .set;
+    let ids_of = |scope: &RollingSliceScope<'_>, spec: &FactorSetFilterSpec| {
+        s.rolling_slice_candidates(scope, spec)
+            .unwrap()
+            .into_iter()
+            .map(|c| c.factor_id)
+            .collect::<Vec<_>>()
+    };
+    let mk_roll = |mode: Option<RollingWatermarkMode>, auto_import: bool| {
+        Some(FactorSetRollingSpec {
+            step_bars: 20,
+            window_bars: 60,
+            eval_horizon: 5,
+            head_quantile: 0.05,
+            max_replacements: None,
+            auto_import_global: auto_import,
+            watermark_mode: mode,
+        })
+    };
+    let scope_seg1_2022 = RollingSliceScope {
+        study_id: strict_study.id,
+        segment_seq: 1,
+        build_segment_seq: 1,
+        window_end: "2022-12-20".parse().unwrap(),
+        resolved_segment_end: "2024-12-31".parse().unwrap(),
+        holdout_unlocked_at: Some("2025-01-02T00:00:00Z"),
+    };
+
+    // Strict study default (None) cuts at window_end=2022-12-20 -> empty.
+    assert!(
+        ids_of(
+            &scope_seg1_2022,
+            &FactorSetFilterSpec {
+                rolling: mk_roll(None, true),
+                ..Default::default()
+            },
+        )
+        .is_empty()
+    );
+    // SegmentEnd admits <= 2024-12-31 (fail-closed on NULL watermark) across all 3 branches.
+    let seg_end_global = FactorSetFilterSpec {
+        rolling: mk_roll(Some(RollingWatermarkMode::SegmentEnd), true),
+        ..Default::default()
+    };
+    assert_eq!(
+        ids_of(&scope_seg1_2022, &seg_end_global),
+        vec![f_llm_2024, f_gp_2024, f_man_2024]
+    );
+    let seg_end_no_man = FactorSetFilterSpec {
+        exclude_sources: vec![FactorSource::Manual],
+        rolling: mk_roll(Some(RollingWatermarkMode::SegmentEnd), true),
+        ..Default::default()
+    };
+    assert_eq!(
+        ids_of(&scope_seg1_2022, &seg_end_no_man),
+        vec![f_llm_2024, f_gp_2024]
+    );
+    let seg_end_only_llm = FactorSetFilterSpec {
+        sources: vec![FactorSource::Llm],
+        rolling: mk_roll(Some(RollingWatermarkMode::SegmentEnd), true),
+        ..Default::default()
+    };
+    assert_eq!(
+        ids_of(&scope_seg1_2022, &seg_end_only_llm),
+        vec![f_llm_2024]
+    );
+    let seg_end_parent = FactorSetFilterSpec {
+        parent_set_id: Some(parent_set.id),
+        exclude_sources: vec![FactorSource::Manual],
+        rolling: mk_roll(Some(RollingWatermarkMode::SegmentEnd), false),
+        ..Default::default()
+    };
+    assert_eq!(
+        ids_of(&scope_seg1_2022, &seg_end_parent),
+        vec![f_llm_2024, f_gp_2024]
+    );
+    let seg_end_local = FactorSetFilterSpec {
+        sources: vec![FactorSource::Llm],
+        rolling: mk_roll(Some(RollingWatermarkMode::SegmentEnd), false),
+        ..Default::default()
+    };
+    assert_eq!(ids_of(&scope_seg1_2022, &seg_end_local), vec![f_llm_2024]);
+
+    // Holdout continuation (segment_seq=2, build_segment_seq=1) uses max(build_seg_end, window_end).
+    let holdout_2025 = RollingSliceScope {
+        segment_seq: 2,
+        window_end: "2025-12-24".parse().unwrap(),
+        resolved_segment_end: "2026-12-31".parse().unwrap(),
+        ..scope_seg1_2022
+    };
+    assert_eq!(
+        ids_of(&holdout_2025, &seg_end_no_man),
+        vec![f_llm_2024, f_gp_2024, f_llm_2025]
+    );
+    let holdout_2026 = RollingSliceScope {
+        window_end: "2026-12-24".parse().unwrap(),
+        ..holdout_2025
+    };
+    assert_eq!(
+        ids_of(&holdout_2026, &seg_end_no_man),
+        vec![f_llm_2024, f_gp_2024, f_llm_2025, f_llm_2026]
+    );
+    let holdout_overlap = RollingSliceScope {
+        window_end: "2024-12-26".parse().unwrap(),
+        ..holdout_2025
+    };
+    assert_eq!(
+        ids_of(&holdout_overlap, &seg_end_no_man),
+        vec![f_llm_2024, f_gp_2024]
+    );
+    // Orthogonal max_discovery_end_date tightens Holdout continuation below window_end.
+    let holdout_capped = FactorSetFilterSpec {
+        max_discovery_end_date: Some("2024-12-31".parse().unwrap()),
+        exclude_sources: vec![FactorSource::Manual],
+        rolling: mk_roll(Some(RollingWatermarkMode::SegmentEnd), true),
+        ..Default::default()
+    };
+    assert_eq!(
+        ids_of(&holdout_2025, &holdout_capped),
+        vec![f_llm_2024, f_gp_2024]
+    );
+
+    // Open-ended single-segment study uses resolved_segment_end for SegmentEnd.
+    let open_study = s
+        .create_study(CreateStudyInput {
+            market: "cn_a",
+            bar_interval: "1d",
+            fee_bps: 0.0,
+            name: "wm-open-ended",
+            description: "",
+            universe: "all-stock",
+            benchmark: "000300.SH",
+            min_list_days: 0,
+            neutralize: "none",
+            exec_price: "open",
+            ignore_discovery_watermark: false,
+            holdout_policy: HoldoutCombinePolicy::FrozenLastFold,
+            set_default: false,
+            segments: &[StudySegmentInput {
+                name: "All".into(),
+                start_date: "2020-01-02".into(),
+                end_date: None,
+            }],
+            phases: &[binding(PhaseKind::FactorScreening, 1)],
+        })
+        .unwrap();
+    let open_scope = RollingSliceScope {
+        study_id: open_study.id,
+        segment_seq: 1,
+        build_segment_seq: 1,
+        window_end: "2022-01-01".parse().unwrap(),
+        resolved_segment_end: "2025-12-31".parse().unwrap(),
+        holdout_unlocked_at: None,
+    };
+    assert_eq!(
+        ids_of(&open_scope, &seg_end_no_man),
+        vec![f_llm_2024, f_gp_2024, f_llm_2025]
+    );
+
+    // Loose study (ignore_discovery_watermark=true): default admits late & pre-unlock NULL, blocks post-unlock NULL;
+    // max_discovery_end_date tightens cleanly (and allows dates past segment end in loose study); SliceEnd tightens to window_end.
+    let mut loose_in = study_input("wm-loose", &segs, &phases);
+    loose_in.ignore_discovery_watermark = true;
+    let loose_study = s.create_study(loose_in).unwrap();
+    let loose_scope = RollingSliceScope {
+        study_id: loose_study.id,
+        ..scope_seg1_2022
+    };
+    assert_eq!(
+        ids_of(
+            &loose_scope,
+            &FactorSetFilterSpec {
+                rolling: mk_roll(None, true),
+                ..Default::default()
+            },
+        ),
+        vec![
+            f_llm_2024,
+            f_gp_2024,
+            f_llm_2025,
+            f_llm_2026,
+            f_man_null_pre,
+            f_man_2024
+        ]
+    );
+    let loose_capped = FactorSetFilterSpec {
+        max_discovery_end_date: Some("2024-12-31".parse().unwrap()),
+        exclude_sources: vec![FactorSource::Manual],
+        rolling: mk_roll(None, true),
+        ..Default::default()
+    };
+    assert_eq!(
+        ids_of(&loose_scope, &loose_capped),
+        vec![f_llm_2024, f_gp_2024]
+    );
+    let loose_slice_end = FactorSetFilterSpec {
+        rolling: mk_roll(Some(RollingWatermarkMode::SliceEnd), true),
+        ..Default::default()
+    };
+    assert!(ids_of(&loose_scope, &loose_slice_end).is_empty());
+    assert_eq!(
+        ids_of(
+            &RollingSliceScope {
+                window_end: "2024-12-14".parse().unwrap(),
+                ..loose_scope
+            },
+            &loose_slice_end,
+        ),
+        vec![f_llm_2024, f_gp_2024, f_man_2024]
+    );
+    let _ = f_man_null_post;
+
+    // 5. Static preview, root/derived create, exact_orthogonal create, and PIT create filtering.
+    let prev_root = s
+        .preview_study_factor_set(
+            Some(&strict_study.id.to_string()),
+            &FactorSetFilterSpec {
+                max_discovery_end_date: Some("2024-12-31".parse().unwrap()),
+                exclude_sources: vec![FactorSource::Manual],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        prev_root
+            .items
+            .iter()
+            .map(|i| i.factor_id)
+            .collect::<Vec<_>>(),
+        vec![f_llm_2024, f_gp_2024]
+    );
+    let prev_derived = s
+        .preview_study_factor_set(
+            Some(&strict_study.id.to_string()),
+            &FactorSetFilterSpec {
+                parent_set_id: Some(parent_set.id),
+                sources: vec![FactorSource::Llm],
+                max_discovery_end_date: Some("2024-12-31".parse().unwrap()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        prev_derived
+            .items
+            .iter()
+            .map(|i| i.factor_id)
+            .collect::<Vec<_>>(),
+        vec![f_llm_2024]
+    );
+    let static_created = s
+        .create_study_factor_set(
+            Some(&strict_study.id.to_string()),
+            &CreateStudyFactorSetInput {
+                name: "static-llm-2024".into(),
+                description: None,
+                source_kind: FactorSetSourceKind::Derived,
+                source_model_id: None,
+                spec: FactorSetFilterSpec {
+                    sources: vec![FactorSource::Llm],
+                    max_discovery_end_date: Some("2024-12-31".parse().unwrap()),
+                    include_ids: vec![f_llm_2024],
+                    ..Default::default()
+                },
+                factor_ids: None,
+                tags: vec![],
+            },
+        )
+        .unwrap();
+    assert_eq!(static_created.factor_ids, vec![f_llm_2024]);
+
+    let exact_created = s
+        .create_study_factor_set(
+            Some(&strict_study.id.to_string()),
+            &CreateStudyFactorSetInput {
+                name: "exact-gp-2024".into(),
+                description: None,
+                source_kind: FactorSetSourceKind::Derived,
+                source_model_id: None,
+                spec: FactorSetFilterSpec {
+                    sources: vec![FactorSource::Gp],
+                    max_discovery_end_date: Some("2024-12-31".parse().unwrap()),
+                    exact_orthogonal: true,
+                    include_ids: vec![f_gp_2024],
+                    ..Default::default()
+                },
+                factor_ids: None,
+                tags: vec![],
+            },
+        )
+        .unwrap();
+    assert_eq!(exact_created.factor_ids, vec![f_gp_2024]);
+
+    let pit_created = s
+        .create_study_factor_set(
+            Some(&strict_study.id.to_string()),
+            &CreateStudyFactorSetInput {
+                name: "pit-no-manual-2024".into(),
+                description: None,
+                source_kind: FactorSetSourceKind::Derived,
+                source_model_id: None,
+                spec: FactorSetFilterSpec {
+                    eval_start: Some("2020-01-02".parse().unwrap()),
+                    eval_end: Some("2024-12-31".parse().unwrap()),
+                    max_discovery_end_date: Some("2024-12-31".parse().unwrap()),
+                    exclude_sources: vec![FactorSource::Manual],
+                    ..Default::default()
+                },
+                factor_ids: None,
+                tags: vec![],
+            },
+        )
+        .unwrap();
+    let pit_plan = s
+        .prepare_factor_set_build(pit_created.task_id.unwrap())
+        .unwrap();
+    assert_eq!(
+        pit_plan
+            .candidates
+            .iter()
+            .map(|c| c.factor_id)
+            .collect::<Vec<_>>(),
+        vec![f_llm_2024, f_gp_2024]
+    );
+
+    // Cover include_ids fallback insertion branches across preview (evaluate_set),
+    // exact_orthogonal create, non-exact create, and prepare_factor_set_build (both branches).
+    let prev_include = s
+        .preview_study_factor_set(
+            Some(&strict_study.id.to_string()),
+            &FactorSetFilterSpec {
+                min_ir: Some(99.0),
+                sources: vec![FactorSource::Llm],
+                max_discovery_end_date: Some("2024-12-31".parse().unwrap()),
+                include_ids: vec![f_llm_2024],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        prev_include
+            .items
+            .iter()
+            .map(|i| i.factor_id)
+            .collect::<Vec<_>>(),
+        vec![f_llm_2024]
+    );
+    let static_include = s
+        .create_study_factor_set(
+            Some(&strict_study.id.to_string()),
+            &CreateStudyFactorSetInput {
+                name: "static-include-fallback".into(),
+                description: None,
+                source_kind: FactorSetSourceKind::Derived,
+                source_model_id: None,
+                spec: FactorSetFilterSpec {
+                    min_ir: Some(99.0),
+                    sources: vec![FactorSource::Llm],
+                    max_discovery_end_date: Some("2024-12-31".parse().unwrap()),
+                    include_ids: vec![f_llm_2024],
+                    ..Default::default()
+                },
+                factor_ids: None,
+                tags: vec![],
+            },
+        )
+        .unwrap();
+    assert_eq!(static_include.factor_ids, vec![f_llm_2024]);
+    let exact_include = s
+        .create_study_factor_set(
+            Some(&strict_study.id.to_string()),
+            &CreateStudyFactorSetInput {
+                name: "exact-include-fallback".into(),
+                description: None,
+                source_kind: FactorSetSourceKind::Derived,
+                source_model_id: None,
+                spec: FactorSetFilterSpec {
+                    min_ir: Some(99.0),
+                    sources: vec![FactorSource::Gp],
+                    max_discovery_end_date: Some("2024-12-31".parse().unwrap()),
+                    exact_orthogonal: true,
+                    include_ids: vec![f_gp_2024],
+                    ..Default::default()
+                },
+                factor_ids: None,
+                tags: vec![],
+            },
+        )
+        .unwrap();
+    assert_eq!(exact_include.factor_ids, vec![f_gp_2024]);
+    let orth_with_frozen = s
+        .create_study_factor_set(
+            Some(&strict_study.id.to_string()),
+            &CreateStudyFactorSetInput {
+                name: "orth-frozen-include".into(),
+                description: None,
+                source_kind: FactorSetSourceKind::Derived,
+                source_model_id: None,
+                spec: FactorSetFilterSpec {
+                    min_ir: Some(99.0),
+                    max_abs_rank_corr: Some(0.8),
+                    sources: vec![FactorSource::Llm],
+                    max_discovery_end_date: Some("2024-12-31".parse().unwrap()),
+                    include_ids: vec![f_llm_2024],
+                    ..Default::default()
+                },
+                factor_ids: None,
+                tags: vec![],
+            },
+        )
+        .unwrap();
+    let orth_tid = orth_with_frozen.task_id.unwrap();
+    // Also cover the empty-frozen-inputs branch of prepare_factor_set_build.
+    let frozen_plan = s.prepare_factor_set_build(orth_tid).unwrap();
+    assert_eq!(frozen_plan.valid_include_ids, vec![f_llm_2024]);
+    db.execute(
+        "DELETE FROM study_factor_set_inputs WHERE task_id = ?1",
+        [orth_tid],
+    )
+    .unwrap();
+    let unfrozen_plan = s.prepare_factor_set_build(orth_tid).unwrap();
+    assert_eq!(unfrozen_plan.valid_include_ids, vec![f_llm_2024]);
+    // Cover the frozen-inputs-present + include_id-not-in-frozen-ids branch.
+    db.execute(
+        "INSERT INTO study_factor_set_inputs(task_id, seq, factor_id) VALUES(?1, 0, ?2)",
+        rusqlite::params![orth_tid, f_gp_2024],
+    )
+    .unwrap();
+    let diff_plan = s.prepare_factor_set_build(orth_tid).unwrap();
+    assert_eq!(diff_plan.valid_include_ids, vec![f_llm_2024]);
 }

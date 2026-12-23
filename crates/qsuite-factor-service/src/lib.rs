@@ -18,7 +18,7 @@ pub use store::curation::{
 pub use store::factor_sets::{
     FactorSetBuildCandidate, FactorSetBuildPlan, FactorSetFingerprint, FactorSetProgress,
     ROLLING_CHECKPOINT_KEY, ROLLING_STAGE, RollingBuildProgress, RollingPhase, RollingPosition,
-    RollingWindow, is_editable_study, passes_factor_set_incumbent_hygiene,
+    RollingSliceScope, RollingWindow, is_editable_study, passes_factor_set_incumbent_hygiene,
     passes_factor_set_scalar, passes_factor_set_scalar_with_ann, sort_factor_set_items,
     sort_factor_set_items_with_ann,
 };

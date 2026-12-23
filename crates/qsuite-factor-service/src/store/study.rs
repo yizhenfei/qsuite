@@ -149,6 +149,14 @@ fn crypto_segment_date(raw: &str) -> Result<String> {
         .map_err(|_| InvalidInput(format!("invalid crypto segment date {raw:?}")))
 }
 
+pub(super) fn segment_end_trade_date(market: &str, raw: &str) -> Result<TradeDate> {
+    if market == "crypto" {
+        date(&crypto_segment_date(raw)?)
+    } else {
+        date(raw)
+    }
+}
+
 fn validate_contract(input: &CreateStudyInput<'_>) -> Result<()> {
     if !input.fee_bps.is_finite() || !(0.0..=500.0).contains(&input.fee_bps) {
         return Err(InvalidInput(
