@@ -150,6 +150,7 @@ struct Observation {
     day: usize,
     open: Option<Price>,
     close: Option<Price>,
+    account: qsuite_strategy_sdk::AccountView,
     today_fills: Vec<FillView>,
     today_orders: Vec<OrderView>,
     open_orders: Vec<OrderView>,
@@ -165,6 +166,7 @@ impl Script {
             day,
             open: bar.and_then(|b| b.open_opt()),
             close: bar.and_then(|b| b.close_opt()),
+            account: ctx.account(),
             today_fills: ctx.today_fills().to_vec(),
             today_orders: ctx.today_orders().to_vec(),
             open_orders: ctx.open_orders().to_vec(),
@@ -467,6 +469,114 @@ fn volume_budget_is_shared_and_partial_remainder_expires() {
     assert_eq!(result.equity_curve[1].turnover_amount, Decimal::ZERO);
     assert!(strategy.saw(0, OnBarClose).open_orders.is_empty());
     assert!(strategy.saw(1, BeforeTrading).today_orders.is_empty());
+}
+
+#[test]
+fn partial_sell_participation_truncation_rounds_down_to_lot_size() {
+    let days = [date("2024-01-04"), date("2024-01-05"), date("2024-01-08")];
+    let stk = stock(STOCK);
+    let bond_etf = SecurityInfo::etf(
+        "511260.SH".parse().unwrap(),
+        "511260.SH",
+        CALENDAR_START_DATE,
+        None,
+        SettlementCycle::TPlus0,
+    )
+    .unwrap();
+    let mut rows = vec![
+        bar(&stk, days[0], "10", "10"),
+        bar(&bond_etf, days[0], "100", "100"),
+        bar(&stk, days[1], "10", "10"),
+        bar(&bond_etf, days[1], "100", "100"),
+        bar(&stk, days[2], "10", "10"),
+        bar(&bond_etf, days[2], "100", "100"),
+    ];
+    // Day 0: large volume so buys fill completely (10_000 shares each).
+    rows[0].volume = 200_000;
+    rows[1].volume = 200_000;
+    // Day 1: 10% participation = 4_760 -> partial sell must round down to 4_700.
+    rows[2].volume = 47_600;
+    rows[3].volume = 47_600;
+    // Day 2: 10% participation = 90 (< 1 lot) -> partial sell rejected with ZeroVolume.
+    rows[4].volume = 900;
+    rows[5].volume = 900;
+
+    let (_tmp, store) = fixture(&days, vec![stk, bond_etf], rows);
+    let mut strategy = Script {
+        orders: vec![
+            (0, OnBarOpen, market(STOCK, Side::Buy, 10_000)),
+            (0, OnBarOpen, market("511260.SH", Side::Buy, 10_000)),
+            (1, OnBarOpen, market(STOCK, Side::Sell, 10_000)),
+            (1, OnBarOpen, market("511260.SH", Side::Sell, 10_000)),
+            (2, OnBarOpen, market(STOCK, Side::Sell, 5_300)),
+            (2, OnBarOpen, market("511260.SH", Side::Sell, 5_300)),
+        ],
+        ..Script::default()
+    };
+    let result = strategy.run(
+        &store,
+        BacktestConfig {
+            initial_cash: d("5000000"),
+            max_volume_ratio: d("0.10"),
+            ..config(&days)
+        },
+    );
+    assert_eq!(result.orders[2].status, OrderStatus::PartiallyFilled);
+    assert_eq!(result.orders[2].filled_qty, 4_700);
+    assert_eq!(result.orders[3].status, OrderStatus::PartiallyFilled);
+    assert_eq!(result.orders[3].filled_qty, 4_700);
+    assert_eq!(result.orders[4].status, OrderStatus::Rejected);
+    assert_eq!(result.orders[4].reject_reason, RejectReason::ZeroVolume);
+    assert_eq!(result.orders[5].status, OrderStatus::Rejected);
+    assert_eq!(result.orders[5].reject_reason, RejectReason::ZeroVolume);
+}
+
+#[test]
+fn stock_account_view_total_equity_does_not_double_count_unrealized_pnl() {
+    let days = [date("2024-01-04"), date("2024-01-05"), date("2024-01-08")];
+    let stk = stock(STOCK);
+    let rows = vec![
+        bar(&stk, days[0], "10", "12"), // +200 unrealized profit on 100 shares
+        bar(&stk, days[1], "12", "8"),  // -200 unrealized loss on 100 shares
+        bar(&stk, days[2], "8", "8"),
+    ];
+    let (_tmp, store) = fixture(&days, vec![stk], rows);
+    let mut strategy = Script {
+        orders: vec![(0, OnBarOpen, market(STOCK, Side::Buy, 100))],
+        ..Script::default()
+    };
+    let result = strategy.run(
+        &store,
+        BacktestConfig {
+            initial_cash: d("10000"),
+            ..config(&days)
+        },
+    );
+    let mut saw_profit = false;
+    let mut saw_loss = false;
+    for (day, row) in result.equity_curve.iter().enumerate() {
+        for phase in [BeforeTrading, OnBarOpen, OnBarClose, AfterTrading] {
+            let snap = strategy.saw(day, phase);
+            let acc = snap.account;
+            let expected =
+                acc.available_cash.raw() + acc.frozen_cash.raw() + acc.market_value.raw();
+            assert_eq!(acc.total_equity.raw(), expected);
+            if acc.unrealized_pnl.raw() > 0 {
+                saw_profit = true;
+            }
+            if acc.unrealized_pnl.raw() < 0 {
+                saw_loss = true;
+            }
+        }
+        let close_snap = strategy.saw(day, OnBarClose);
+        let close_raw = (row.total_equity * d("10000"))
+            .round()
+            .to_string()
+            .parse::<i64>()
+            .unwrap();
+        assert_eq!(close_snap.account.total_equity.raw(), close_raw);
+    }
+    assert!(saw_profit && saw_loss);
 }
 
 #[test]
@@ -838,7 +948,7 @@ fn closed_trade_pnl_and_yearly_metrics_use_ledger_cost_and_carry_equity() {
 }
 
 #[test]
-fn odd_lot_requires_full_exit_after_volume_capped_sale() {
+fn odd_lot_requires_full_exit_and_volume_capped_sell_rejects_sub_lot() {
     let days = [date("2024-01-04"), date("2024-01-05"), date("2024-01-08")];
     let security = etf();
     let mut second = bar(&security, days[1], "10", "10");
@@ -854,7 +964,7 @@ fn odd_lot_requires_full_exit_after_volume_capped_sale() {
             (0, OnBarOpen, market(ETF, Side::Buy, 200)),
             (1, OnBarOpen, market(ETF, Side::Sell, 200)),
             (2, OnBarOpen, market(ETF, Side::Sell, 50)),
-            (2, OnBarOpen, market(ETF, Side::Sell, 150)),
+            (2, OnBarOpen, market(ETF, Side::Sell, 200)),
         ],
         ..Script::default()
     };
@@ -865,10 +975,11 @@ fn odd_lot_requires_full_exit_after_volume_capped_sale() {
             ..config(&days)
         },
     );
-    assert_eq!(result.orders[1].filled_qty, 50);
-    assert_eq!(result.orders[1].status, OrderStatus::PartiallyFilled);
+    assert_eq!(result.orders[1].filled_qty, 0);
+    assert_eq!(result.orders[1].status, OrderStatus::Rejected);
+    assert_eq!(result.orders[1].reject_reason, RejectReason::ZeroVolume);
     assert_eq!(result.orders[2].reject_reason, RejectReason::InvalidLotSize);
-    assert_eq!(result.orders[3].filled_qty, 150);
+    assert_eq!(result.orders[3].filled_qty, 200);
     assert!(result.final_positions.is_empty());
 }
 
