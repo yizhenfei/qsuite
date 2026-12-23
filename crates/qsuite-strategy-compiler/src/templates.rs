@@ -1,4 +1,4 @@
-use qsuite_factor_types::backtest::{StrategyFactorSlot, StrategyParamSpec};
+use qsuite_backtest_types::{StrategyFactorSlot, StrategyParamSpec};
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct StrategyTemplate {
     pub key: &'static str,

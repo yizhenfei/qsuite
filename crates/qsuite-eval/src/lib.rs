@@ -7,7 +7,6 @@ mod forward;
 pub use eval_batch::{EvalBatch, ScreenedEvaluation};
 use forward::ForwardReturns;
 mod dedup;
-pub use qsuite_factor_types::display_serde;
 #[cfg(test)]
 mod fingerprint_tests;
 #[allow(clippy::float_arithmetic)]

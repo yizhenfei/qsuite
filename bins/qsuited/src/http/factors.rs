@@ -246,8 +246,8 @@ async fn list_factor_sets_page(
 ) -> Result<Json<StudyFactorSetPage>, ApiError> {
     let limit = page_limit(params.limit)?;
     let offset = params.offset.unwrap_or(0);
-    let tags = qsuite_factor_types::meta::parse_tag_filter(params.tag.as_deref())
-        .map_err(JobsError::Invalid)?;
+    let tags =
+        qsuite_core::meta::parse_tag_filter(params.tag.as_deref()).map_err(JobsError::Invalid)?;
     let include_archived = params.include_archived.unwrap_or(false);
     let mut page = blocking(move || {
         let store = factor_service(&manager);
@@ -281,8 +281,8 @@ async fn list_factor_sets(
     ApiPath(target): ApiPath<String>,
     ApiQuery(params): ApiQuery<FactorSetsListParams>,
 ) -> Result<Json<Vec<StudyFactorSetRecord>>, ApiError> {
-    let tags = qsuite_factor_types::meta::parse_tag_filter(params.tag.as_deref())
-        .map_err(JobsError::Invalid)?;
+    let tags =
+        qsuite_core::meta::parse_tag_filter(params.tag.as_deref()).map_err(JobsError::Invalid)?;
     let include_archived = params.include_archived.unwrap_or(false);
     let mut result = blocking(move || {
         let store = factor_service(&manager);

@@ -1,11 +1,10 @@
 mod templates;
 pub use templates::{StrategyTemplate, builtin_strategy_templates};
 
-pub use qsuite_factor_types::backtest::{
-    CompilerDiagnostic, EMBEDDED_STRATEGY_SDK_FILES, WorkerTargetAbi, strategy_sdk_fingerprint,
-};
+pub use qsuite_backtest_types::{CompilerDiagnostic, WorkerTargetAbi};
 use qsuite_storage::{StorageLayout, fs::atomic_write_bytes};
 use qsuite_strategy_sdk::{ABI_VERSION, ffi::LAYOUT_HASH};
+pub use qsuite_strategy_sdk::{embed::EMBEDDED_STRATEGY_SDK_FILES, strategy_sdk_fingerprint};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -39,7 +38,7 @@ pub enum CompileOutcome {
         meta_version: String,
         meta_description: String,
         #[serde(default)]
-        param_specs: Vec<qsuite_factor_types::backtest::StrategyParamSpec>,
+        param_specs: Vec<qsuite_backtest_types::StrategyParamSpec>,
         diagnostics: Vec<CompilerDiagnostic>,
         compiler_output: String,
         duration_ms: u64,
@@ -339,7 +338,7 @@ struct Inspection {
     layout_hash: u64,
     metadata: Metadata,
     #[serde(default)]
-    param_specs: Vec<qsuite_factor_types::backtest::StrategyParamSpec>,
+    param_specs: Vec<qsuite_backtest_types::StrategyParamSpec>,
 }
 
 #[derive(Deserialize)]

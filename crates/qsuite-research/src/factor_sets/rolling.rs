@@ -148,8 +148,12 @@ impl Plan<'_> {
             .collect();
         let compiled = compile_candidates_skipping_legacy(candidates, &includes, self.stop)?;
         let ann = qsuite_factor_types::eval::annualization_periods(
-            &self.study.market,
-            &self.study.bar_interval,
+            self.study
+                .market_domain()
+                .map_err(FactorServiceError::Storage)?,
+            self.study
+                .bar_interval_typed()
+                .map_err(FactorServiceError::Storage)?,
         );
         let evaluation = WindowEvaluation {
             store: self.store,
@@ -250,7 +254,13 @@ pub(super) fn build_rolling_slices_with_backend(
         rolling,
         stop,
         ppy: (study.market != "cn_a").then(|| {
-            qsuite_factor_types::eval::annualization_periods(&study.market, &study.bar_interval)
+            let m = study
+                .market_domain()
+                .unwrap_or(qsuite_core::MarketDomain::CnA);
+            let iv = study
+                .bar_interval_typed()
+                .unwrap_or(qsuite_core::BarInterval::D1);
+            qsuite_factor_types::eval::annualization_periods(m, iv)
         }),
         custom_head: Some(qsuite_factor_types::eval::HeadEvalSpec {
             horizon: rolling.eval_horizon,

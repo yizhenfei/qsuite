@@ -380,24 +380,25 @@ mod tests {
 
     #[test]
     fn dynamic_annualization_periods_match_market_and_interval() {
+        use qsuite_core::{BarInterval, MarketDomain};
         assert_eq!(
-            annualization_periods("cn_a", "1d").to_bits(),
+            annualization_periods(MarketDomain::CnA, BarInterval::D1).to_bits(),
             242.0_f64.to_bits()
         );
         assert_eq!(
-            annualization_periods("crypto", "1d").to_bits(),
+            annualization_periods(MarketDomain::Crypto, BarInterval::D1).to_bits(),
             365.0_f64.to_bits()
         );
         assert_eq!(
-            annualization_periods("crypto", "4h").to_bits(),
+            annualization_periods(MarketDomain::Crypto, BarInterval::H4).to_bits(),
             2_190.0_f64.to_bits()
         );
         assert_eq!(
-            annualization_periods("crypto", "1h").to_bits(),
+            annualization_periods(MarketDomain::Crypto, BarInterval::H1).to_bits(),
             8_760.0_f64.to_bits()
         );
         assert_eq!(
-            annualization_periods("crypto", "15m").to_bits(),
+            annualization_periods(MarketDomain::Crypto, BarInterval::M15).to_bits(),
             35_040.0_f64.to_bits()
         );
     }

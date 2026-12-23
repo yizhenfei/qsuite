@@ -471,8 +471,8 @@ async fn runs(
     ApiQuery(query): ApiQuery<ListParams>,
 ) -> Result<Json<BacktestRunPage>, ApiError> {
     let limit = page_limit(query.limit)?;
-    let tags = qsuite_factor_types::meta::parse_tag_filter(query.tag.as_deref())
-        .map_err(JobsError::Invalid)?;
+    let tags =
+        qsuite_core::meta::parse_tag_filter(query.tag.as_deref()).map_err(JobsError::Invalid)?;
     let sort = query
         .sort
         .as_deref()
@@ -524,8 +524,8 @@ async fn experiments(
     ApiQuery(query): ApiQuery<ListParams>,
 ) -> Result<Json<BacktestExperimentPage>, ApiError> {
     let limit = page_limit(query.limit)?;
-    let tags = qsuite_factor_types::meta::parse_tag_filter(query.tag.as_deref())
-        .map_err(JobsError::Invalid)?;
+    let tags =
+        qsuite_core::meta::parse_tag_filter(query.tag.as_deref()).map_err(JobsError::Invalid)?;
     let sort = query
         .sort
         .as_deref()

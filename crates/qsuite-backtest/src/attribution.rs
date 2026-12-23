@@ -1,8 +1,8 @@
 use std::collections::BTreeMap;
 
 use crate::metrics::Regression;
+use qsuite_backtest_types::HoldingsAttribution;
 use qsuite_core::TradeDate;
-use qsuite_factor_types::backtest::HoldingsAttribution;
 use qsuite_strategy_sdk::{AdjustMode, PositionView, Symbol, TradeStatus};
 use rust_decimal::{Decimal, prelude::ToPrimitive};
 

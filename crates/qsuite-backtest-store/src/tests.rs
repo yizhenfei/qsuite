@@ -7,11 +7,9 @@ use std::{
     thread,
 };
 
+use qsuite_backtest_types::{BacktestMetrics, BacktestRunInput, DailyEquityRow, StoredTradeInput};
 use qsuite_core::TradeDate;
 use qsuite_factor_service::{CreateMiningRunInput, FactorService};
-use qsuite_factor_types::backtest::{
-    BacktestMetrics, BacktestRunInput, DailyEquityRow, StoredTradeInput,
-};
 use qsuite_jobs::{CostPolicy, JobManager, JobStatus, JobsConfig, SubmitMiningJobRequest};
 use qsuite_storage::{PathSource, StorageLayout, sqlite};
 
@@ -594,7 +592,7 @@ fn backtest_input_round_trips_exactly() {
 #[test]
 fn migration_v5_to_v6_preserves_timing_and_supports_fractional_crypto() {
     use crate::workbench::{CreateStrategyInput, ListStrategiesQuery};
-    use qsuite_factor_types::backtest::{BacktestTiming, CacheLookupStatus, FactorSignalTiming};
+    use qsuite_backtest_types::{BacktestTiming, CacheLookupStatus, FactorSignalTiming};
 
     let dir = tempfile::tempdir().unwrap();
     let db_path = dir.path().join("legacy_v4.sqlite");
@@ -933,7 +931,7 @@ fn v11_migration_backfills_phase_group_and_supports_resolve_leaderboard_meta() {
             m.sharpe = Some(sharpe);
             m.max_drawdown = maxdd;
             m.calmar = Some(calmar);
-            let ha = qsuite_factor_types::backtest::HoldingsAttribution {
+            let ha = qsuite_backtest_types::HoldingsAttribution {
                 capacity_wan: Some(Decimal::try_from(cap).unwrap()),
                 ..Default::default()
             };

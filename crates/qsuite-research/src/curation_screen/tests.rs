@@ -77,7 +77,7 @@ fn fp(id: i64) -> FactorFingerprint {
     let mut data = vec![0; 8];
     data[id as usize % 7] = 1;
     FactorFingerprint {
-        fp_config_hash: "fp".into(),
+        fp_config_hash: qsuite_factor_types::FingerprintConfigHash::new("fp").unwrap(),
         data_latest_date: d,
         start_date: d,
         end_date: d,

@@ -66,7 +66,7 @@ struct FactorScoreExportSpec {
     factor_version_hash: String,
     market_manifest: String,
     study_universe: qsuite_eval::UniverseSpec,
-    #[serde(default, with = "qsuite_eval::optional_display")]
+    #[serde(default)]
     study_benchmark: Option<qsuite_core::SecurityId>,
     study_min_list_days: i32,
     window_start: String,

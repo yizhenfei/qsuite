@@ -56,7 +56,7 @@ fn visible(db: &Connection, study: i64, max: i32, id: i64) -> Result<BacktestRun
     decode_summary_pair(pair.0, pair.1)
 }
 
-fn curve(db: &Connection, id: i64) -> Result<Vec<qsuite_factor_types::backtest::DailyEquityRow>> {
+fn curve(db: &Connection, id: i64) -> Result<Vec<qsuite_backtest_types::DailyEquityRow>> {
     Ok(db
         .prepare("SELECT * FROM backtest_equity WHERE run_id=? ORDER BY trade_date")?
         .query_map([id], equity_from_row)?
@@ -153,7 +153,7 @@ impl BacktestStore {
         study: i64,
         max: i32,
         run_ids: &[i64],
-    ) -> Result<BTreeMap<i64, Vec<qsuite_factor_types::backtest::DailyEquityRow>>> {
+    ) -> Result<BTreeMap<i64, Vec<qsuite_backtest_types::DailyEquityRow>>> {
         let mut unique = Vec::with_capacity(run_ids.len());
         let mut seen = HashSet::with_capacity(run_ids.len());
         for &id in run_ids {
@@ -166,8 +166,7 @@ impl BacktestStore {
         }
         let db = self.pool.read();
         let tx = db.unchecked_transaction()?;
-        let mut out: BTreeMap<i64, Vec<qsuite_factor_types::backtest::DailyEquityRow>> =
-            BTreeMap::new();
+        let mut out: BTreeMap<i64, Vec<qsuite_backtest_types::DailyEquityRow>> = BTreeMap::new();
         // Chunk IN (...) clauses so arbitrarily large queries stay under SQLite's variable limit.
         for chunk in unique.chunks(500) {
             let placeholders = std::iter::repeat_n("?", chunk.len())
@@ -732,7 +731,7 @@ impl BacktestStore {
         offset: usize,
     ) -> Result<BacktestExperimentPage> {
         let norm_tags =
-            qsuite_factor_types::meta::normalize_tags(&filter.tags).map_err(Error::InvalidInput)?;
+            qsuite_core::meta::normalize_tags(&filter.tags).map_err(Error::InvalidInput)?;
         let conn = self.pool.read();
         let tx = conn.unchecked_transaction()?;
         let runs = load_filtered_runs(&tx, study, max, filter, &norm_tags)?;
@@ -769,7 +768,7 @@ impl BacktestStore {
         offset: usize,
     ) -> Result<BacktestRunPage> {
         let norm_tags =
-            qsuite_factor_types::meta::normalize_tags(&filter.tags).map_err(Error::InvalidInput)?;
+            qsuite_core::meta::normalize_tags(&filter.tags).map_err(Error::InvalidInput)?;
         let conn = self.pool.read();
         let tx = conn.unchecked_transaction()?;
         let mut runs = load_filtered_runs(&tx, study, max, filter, &norm_tags)?;
@@ -799,8 +798,7 @@ impl BacktestStore {
     ) -> Result<ResolvedBacktestTarget> {
         let norm_note = match &input.note {
             Some(opt) => Some(
-                qsuite_factor_types::meta::normalize_note(opt.as_deref())
-                    .map_err(Error::InvalidInput)?,
+                qsuite_core::meta::normalize_note(opt.as_deref()).map_err(Error::InvalidInput)?,
             ),
             None => None,
         };
@@ -809,7 +807,7 @@ impl BacktestStore {
             let now_ts = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
             match resolved {
                 ResolvedBacktestTarget::Single { run, .. } => {
-                    let next_tags = qsuite_factor_types::meta::apply_tag_delta(
+                    let next_tags = qsuite_core::meta::apply_tag_delta(
                         &run.tags,
                         &input.add_tags,
                         &input.remove_tags,
@@ -838,7 +836,7 @@ impl BacktestStore {
                     group_id, phases, ..
                 } => {
                     let base_tags = phases.first().map_or(&[][..], |r| r.tags.as_slice());
-                    let next_tags = qsuite_factor_types::meta::apply_tag_delta(
+                    let next_tags = qsuite_core::meta::apply_tag_delta(
                         base_tags,
                         &input.add_tags,
                         &input.remove_tags,

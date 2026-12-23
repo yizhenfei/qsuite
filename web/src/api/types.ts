@@ -2458,7 +2458,7 @@ export interface FactorCheckResult {
 }
 
 export type GpSeedMode = 'random' | 'hybrid' | 'seed_only';
-export type GpSeedSource = 'range_accepted' | 'explicit';
+export type GpSeedSource = 'arena_accepted' | 'explicit';
 export type GpFieldGroup =
   | 'price_volume'
   | 'daily_basic'
@@ -2529,7 +2529,7 @@ export interface GpFitnessConfig {
   size_penalty: number;
 }
 
-export interface GpWindowProbeConfig {
+export interface WindowProbeConfig {
   enabled: boolean;
   grid: number[];
   require_neighbor_support: boolean;
@@ -2569,7 +2569,7 @@ export interface GpMineConfig {
   evolution: GpEvolutionConfig;
   split: GpSplitConfig;
   fitness: GpFitnessConfig;
-  window_probe: GpWindowProbeConfig;
+  window_probe: WindowProbeConfig;
   quality_gate: QualityGateConfig;
   dedup_gate: DedupGateConfig;
 }

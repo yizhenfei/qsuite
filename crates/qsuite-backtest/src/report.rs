@@ -271,8 +271,25 @@ fn fixed(value: Decimal) -> String {
 }
 
 use crate::RejectStatsExt;
-use qsuite_factor_types::backtest::{BacktestRunInput, StoredTradeInput};
-pub use qsuite_factor_types::backtest::{export_equity_csv, write_csv};
+use qsuite_backtest_types::{BacktestRunInput, StoredTradeInput, write_csv_rows, write_equity_csv};
+
+pub fn export_equity_csv(
+    equity: &[qsuite_backtest_types::DailyEquityRow],
+    dir: &Path,
+) -> io::Result<()> {
+    let mut file = BufWriter::new(File::create(dir.join("equity.csv"))?);
+    write_equity_csv(equity, &mut file)
+}
+
+pub fn write_csv<const N: usize>(
+    dir: &Path,
+    name: &str,
+    header: &str,
+    rows: impl IntoIterator<Item = [String; N]>,
+) -> io::Result<()> {
+    let mut file = BufWriter::new(File::create(dir.join(name))?);
+    write_csv_rows(&mut file, header, rows)
+}
 
 impl From<&BacktestResult> for BacktestRunInput {
     fn from(result: &BacktestResult) -> Self {

@@ -565,9 +565,9 @@ impl JobManager {
                 })?,
             };
             resolve_bindings(&factors, study.id, &build, &mut request)?;
-            request.tags = qsuite_factor_types::meta::normalize_tags(&request.tags)
-                .map_err(JobsError::Invalid)?;
-            request.note = qsuite_factor_types::meta::normalize_note(request.note.as_deref())
+            request.tags =
+                qsuite_core::meta::normalize_tags(&request.tags).map_err(JobsError::Invalid)?;
+            request.note = qsuite_core::meta::normalize_note(request.note.as_deref())
                 .map_err(JobsError::Invalid)?;
             let requests = manager.phase_requests(&study, request, phase_count, name.as_deref())?;
             let task = manager.db_pool().write_tx(|tx| {

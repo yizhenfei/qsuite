@@ -37,7 +37,7 @@ function defaultConfig(): GpMineConfig {
     name: '',
     seed: {
       mode: 'hybrid',
-      source: 'range_accepted',
+      source: 'arena_accepted',
       seed_factor_ids: [],
       seed_ratio: 0.30,
       building_block_prob: 0.40,
@@ -270,7 +270,7 @@ export default function NewGpRunModal({
 
   const [name, setName] = useState('');
   const [seedMode, setSeedMode] = useState<GpSeedMode>('hybrid');
-  const [seedSource, setSeedSource] = useState<GpSeedSource>('range_accepted');
+  const [seedSource, setSeedSource] = useState<GpSeedSource>('arena_accepted');
   const [seedFactorIds, setSeedFactorIds] = useState<number[]>([]);
   const [seedRatio, setSeedRatio] = useState('0.30');
   const [buildingBlockProb, setBuildingBlockProb] = useState('0.40');
@@ -454,7 +454,7 @@ export default function NewGpRunModal({
                     value={seedSource}
                     onChange={(e) => setSeedSource(e.target.value as GpSeedSource)}
                   >
-                    <option value="range_accepted">本靶场全部已采纳因子</option>
+                    <option value="arena_accepted">本靶场全部已采纳因子</option>
                     <option value="explicit">手动勾选指定因子</option>
                   </select>
                 </label>

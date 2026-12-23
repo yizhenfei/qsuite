@@ -14,12 +14,12 @@ pub use hw::*;
 pub use kernel::*;
 pub use pack::*;
 pub use protocol::*;
+pub use qsuite_backtest_types::{SubPortfolioConfig, SubPortfolioKind};
 pub use qsuite_combine::{
     ScratchVolumeStats, adaptive_combine_memory_limit_bytes, combine_scratch_required_bytes,
     default_scratch_dir, estimate_combine_window_bytes, probe_scratch_volume,
     scratch_reserve_bytes,
 };
-pub use qsuite_factor_types::backtest::{SubPortfolioConfig, SubPortfolioKind};
 pub use qsuite_gru::{
     adaptive_gru_memory_limit_bytes, candle_cpu_threads, estimate_gru_fold_bytes, is_cpu_device,
 };

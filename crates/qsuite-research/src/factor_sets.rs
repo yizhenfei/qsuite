@@ -832,10 +832,15 @@ pub(super) fn execute(
             plan.spec.neutralize,
             None,
             (plan.study.market != "cn_a").then(|| {
-                qsuite_factor_types::eval::annualization_periods(
-                    &plan.study.market,
-                    &plan.study.bar_interval,
-                )
+                let m = plan
+                    .study
+                    .market_domain()
+                    .unwrap_or(qsuite_core::MarketDomain::CnA);
+                let iv = plan
+                    .study
+                    .bar_interval_typed()
+                    .unwrap_or(qsuite_core::BarInterval::D1);
+                qsuite_factor_types::eval::annualization_periods(m, iv)
             }),
             backend,
             stop,
@@ -882,10 +887,15 @@ pub(super) fn execute(
             plan.spec.neutralize,
             None,
             (plan.study.market != "cn_a").then(|| {
-                qsuite_factor_types::eval::annualization_periods(
-                    &plan.study.market,
-                    &plan.study.bar_interval,
-                )
+                let m = plan
+                    .study
+                    .market_domain()
+                    .unwrap_or(qsuite_core::MarketDomain::CnA);
+                let iv = plan
+                    .study
+                    .bar_interval_typed()
+                    .unwrap_or(qsuite_core::BarInterval::D1);
+                qsuite_factor_types::eval::annualization_periods(m, iv)
             }),
             backend,
             stop,

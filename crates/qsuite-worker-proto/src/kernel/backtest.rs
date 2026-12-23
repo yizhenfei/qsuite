@@ -9,12 +9,12 @@ use qsuite_backtest::{
     BacktestConfig, BacktestEngine, BacktestError, DailyFactorTable, DividendTaxMode,
     MarketSnapshotBase, MarketView, StampDutyMode,
 };
+use qsuite_backtest_types::{
+    BacktestRunInput, BacktestTiming, CacheLookupStatus, FactorSignalTiming,
+};
 use qsuite_combine::{CombineError, compute_factor_signals_cancellable};
 use qsuite_core::TradeDate;
 use qsuite_data_engine::DataRequest;
-use qsuite_factor_types::backtest::{
-    BacktestRunInput, BacktestTiming, CacheLookupStatus, FactorSignalTiming,
-};
 use qsuite_gru::{GruError, gru_inference_warmup};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeSet, io::Write, path::Path};

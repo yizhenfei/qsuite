@@ -734,7 +734,6 @@ pub struct LgbmFactorSpec {
 pub struct CreateLgbmFactorInput<'a> {
     #[serde(default)]
     pub factor_set_id: Option<i64>,
-
     pub base_factor_id: Option<i64>,
     pub name: Option<&'a str>,
     pub description: Option<&'a str>,
@@ -1081,6 +1080,20 @@ pub struct StudyRecord {
     pub phases: Vec<StudyPhaseBinding>,
 }
 
+impl StudyRecord {
+    pub fn market_domain(&self) -> std::result::Result<qsuite_core::MarketDomain, String> {
+        self.market
+            .parse()
+            .map_err(|e| format!("invalid study.market {:?}: {e}", self.market))
+    }
+
+    pub fn bar_interval_typed(&self) -> std::result::Result<qsuite_core::BarInterval, String> {
+        self.bar_interval
+            .parse()
+            .map_err(|e| format!("invalid study.bar_interval {:?}: {e}", self.bar_interval))
+    }
+}
+
 controlled_enum!(
     StudySortField,
     "snake_case",
@@ -1277,7 +1290,6 @@ controlled_enum!(StudyCombineRunStatus,"snake_case",Queued=>"queued",Running=>"r
 pub struct CreateStudyCombineRunInput {
     #[serde(default)]
     pub factor_set_id: Option<i64>,
-
     pub target_name: Option<String>,
     pub description: Option<String>,
     #[serde(default)]
@@ -1290,7 +1302,6 @@ pub struct CreateStudyCombineRunInput {
 pub struct StudyCombineRunRecord {
     pub factor_set_id: Option<i64>,
     pub factor_set_name: Option<String>,
-
     pub id: i64,
     #[serde(default)]
     pub task_id: i64,
@@ -1469,27 +1480,15 @@ pub struct FactorSetFilterSpec {
     pub parent_set_id: Option<i64>,
     pub secondary_set_id: Option<i64>,
     pub combine_op: Option<FactorSetCombineOp>,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        with = "qsuite_factor_types::eval::optional_display"
-    )]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub eval_start: Option<TradeDate>,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        with = "qsuite_factor_types::eval::optional_display"
-    )]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub eval_end: Option<TradeDate>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub neutralize: Option<qsuite_factor_types::eval::NeutralizeMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rolling: Option<FactorSetRollingSpec>,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        with = "qsuite_factor_types::eval::optional_display"
-    )]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_discovery_end_date: Option<TradeDate>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sources: Vec<FactorSource>,

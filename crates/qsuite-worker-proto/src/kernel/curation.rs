@@ -795,7 +795,7 @@ fn screen_batch(
 fn test_fingerprint(id: i64) -> FactorFingerprint {
     let d = date("2024-01-01");
     FactorFingerprint {
-        fp_config_hash: "test".into(),
+        fp_config_hash: qsuite_factor_types::FingerprintConfigHash::new("test").unwrap(),
         data_latest_date: d,
         start_date: d,
         end_date: d,

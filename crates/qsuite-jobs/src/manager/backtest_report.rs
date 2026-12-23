@@ -9,8 +9,8 @@ use qsuite_backtest_store::{
     BacktestExperimentRow, BacktestExperimentSort, BacktestRunSummary, MetricSummary,
     ResolvedBacktestTarget,
 };
+use qsuite_backtest_types::{DailyEquityRow, IndexExposure, RejectStats};
 use qsuite_core::{SecurityId, TradeDate};
-use qsuite_factor_types::backtest::{DailyEquityRow, IndexExposure, RejectStats};
 use qsuite_storage::blobs::read_blob;
 use rust_decimal::{Decimal, prelude::ToPrimitive};
 use serde::Serialize;
@@ -1532,8 +1532,8 @@ impl JobManager {
 mod tests {
     use super::*;
     use flate2::{Compression, write::GzEncoder};
+    use qsuite_backtest_types::{BacktestMetrics, YearlyMetrics};
     use qsuite_core::Decimal as CoreDecimal;
-    use qsuite_factor_types::backtest::{BacktestMetrics, YearlyMetrics};
     use qsuite_storage::blobs::put_blob;
     use std::io::Write;
 

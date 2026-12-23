@@ -4,9 +4,9 @@ use std::collections::BTreeMap;
 
 use crate::RiskFreeDailyMethod;
 use crate::order::RejectCounters;
+use qsuite_backtest_types::IndexExposure;
+pub use qsuite_backtest_types::{BacktestMetrics, YearlyMetrics};
 use qsuite_core::TradeDate;
-use qsuite_factor_types::backtest::IndexExposure;
-pub use qsuite_factor_types::backtest::{BacktestMetrics, YearlyMetrics};
 use rust_decimal::{Decimal, prelude::ToPrimitive};
 
 use crate::{DailyEquityRow, FillRecord, RejectStats, SettlementEvent, broker::Broker};

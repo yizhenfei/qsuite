@@ -109,6 +109,40 @@ impl std::str::FromStr for ExprEquivalence {
     }
 }
 
+impl serde::Serialize for ExprEquivalence {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for ExprEquivalence {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        <String as serde::Deserialize>::deserialize(deserializer)?
+            .parse()
+            .map_err(serde::de::Error::custom)
+    }
+}
+
+#[cfg(test)]
+mod expr_equivalence_serde_tests {
+    use super::ExprEquivalence;
+
+    #[test]
+    fn expr_equivalence_serde_roundtrip_and_reject_invalid() {
+        for eq in [
+            ExprEquivalence::Exact,
+            ExprEquivalence::OrientedAlgebraic,
+            ExprEquivalence::SignFlipped,
+            ExprEquivalence::RankWrapper,
+        ] {
+            let json = serde_json::to_string(&eq).unwrap();
+            assert_eq!(json, format!("\"{}\"", eq.as_str()));
+            assert_eq!(serde_json::from_str::<ExprEquivalence>(&json).unwrap(), eq);
+        }
+        assert!(serde_json::from_str::<ExprEquivalence>("\"bogus\"").is_err());
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CheckedFactor {
     pub market: MarketDomain,

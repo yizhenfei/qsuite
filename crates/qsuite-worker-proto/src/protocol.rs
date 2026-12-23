@@ -327,9 +327,7 @@ pub enum ComputeKind {
     RunCryptoBacktest,
 }
 
-pub use qsuite_factor_types::backtest::{
-    CompilerDiagnostic, WorkerTargetAbi, strategy_sdk_fingerprint,
-};
+pub use qsuite_backtest_types::{CompilerDiagnostic, WorkerTargetAbi, strategy_sdk_fingerprint};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorkerCapabilities {
@@ -750,15 +748,13 @@ pub struct WireCombineInputFactor {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WireFactorSetSlice {
     pub slice_seq: usize,
-    #[serde(with = "qsuite_eval::display_serde")]
     pub effective_date: TradeDate,
     pub factor_ids: Vec<i64>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RunCombineRequest {
-    #[serde(with = "qsuite_eval::display_serde")]
     pub segment_start: TradeDate,
-    #[serde(default, with = "qsuite_eval::optional_display")]
+    #[serde(default)]
     pub segment_end: Option<TradeDate>,
     pub eval_template: EvalConfig,
     pub combine_config: qsuite_combine::CombineConfig,
@@ -774,9 +770,7 @@ pub type PrepareCombineRequest = RunCombineRequest;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PrepareCombineOutput {
     pub panel_scope: String,
-    #[serde(with = "qsuite_eval::display_serde")]
     pub resolved_start: TradeDate,
-    #[serde(with = "qsuite_eval::display_serde")]
     pub resolved_end: TradeDate,
     pub obs_days: usize,
     pub total_folds: usize,
@@ -784,9 +778,8 @@ pub struct PrepareCombineOutput {
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RunCombineShardRequest {
-    #[serde(with = "qsuite_eval::display_serde")]
     pub segment_start: TradeDate,
-    #[serde(default, with = "qsuite_eval::optional_display")]
+    #[serde(default)]
     pub segment_end: Option<TradeDate>,
     pub eval_template: EvalConfig,
     pub combine_config: qsuite_combine::CombineConfig,
@@ -841,9 +834,8 @@ pub struct WireCombineShardPart {
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FinalizeCombineRequest {
-    #[serde(with = "qsuite_eval::display_serde")]
     pub segment_start: TradeDate,
-    #[serde(default, with = "qsuite_eval::optional_display")]
+    #[serde(default)]
     pub segment_end: Option<TradeDate>,
     pub eval_template: EvalConfig,
     pub combine_config: qsuite_combine::CombineConfig,
@@ -871,9 +863,8 @@ pub struct RunCombineOutput {
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EvalCombineRequest {
-    #[serde(with = "qsuite_eval::display_serde")]
     pub segment_start: TradeDate,
-    #[serde(default, with = "qsuite_eval::optional_display")]
+    #[serde(default)]
     pub segment_end: Option<TradeDate>,
     pub eval_template: EvalConfig,
     pub factor_expr_hash: String,
@@ -1057,9 +1048,7 @@ pub enum EvalGruResponse {
     Prepared {
         meta: ContextMeta,
         universe_avg: f64,
-        #[serde(with = "qsuite_eval::display_serde")]
         resolved_end: TradeDate,
-        #[serde(with = "qsuite_eval::display_serde")]
         data_latest_date: TradeDate,
         manifest_id: String,
     },
@@ -1156,7 +1145,7 @@ pub enum CompileStrategyOutcome {
         meta_version: String,
         meta_description: String,
         #[serde(default)]
-        param_specs: Vec<qsuite_factor_types::backtest::StrategyParamSpec>,
+        param_specs: Vec<qsuite_backtest_types::StrategyParamSpec>,
         diagnostics: Vec<CompilerDiagnostic>,
         compiler_output: String,
         duration_ms: u64,
@@ -1498,7 +1487,7 @@ fn default_cn_a_market() -> qsuite_core::MarketDomain {
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PrepareCurationRequest {
-    #[serde(default = "default_cn_a_market", with = "qsuite_eval::display_serde")]
+    #[serde(default = "default_cn_a_market")]
     pub market: qsuite_core::MarketDomain,
     #[serde(default)]
     pub anchor_config: qsuite_factor_types::CurationAnchorConfig,
@@ -1514,9 +1503,7 @@ impl Default for PrepareCurationRequest {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PreparedCurationAxis {
     pub cfg: EvalConfig,
-    #[serde(with = "qsuite_eval::display_serde")]
     pub start: TradeDate,
-    #[serde(with = "qsuite_eval::display_serde")]
     pub end: TradeDate,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fp_hash: Option<String>,
@@ -1525,7 +1512,7 @@ pub struct PreparedCurationAxis {
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PrepareCurationOutput {
-    #[serde(default = "default_cn_a_market", with = "qsuite_eval::display_serde")]
+    #[serde(default = "default_cn_a_market")]
     pub market: qsuite_core::MarketDomain,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stock: Option<PreparedCurationAxis>,
@@ -1646,12 +1633,10 @@ pub struct CurateInspectResult {
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PrepareSeedEvalRequest {
-    #[serde(with = "qsuite_eval::display_serde")]
     pub segment_start: TradeDate,
-    #[serde(default, with = "qsuite_eval::optional_display")]
+    #[serde(default)]
     pub segment_end: Option<TradeDate>,
     pub universe: UniverseSpec,
-    #[serde(with = "qsuite_eval::display_serde")]
     pub benchmark: SecurityId,
     pub min_list_days: usize,
     pub neutralize: NeutralizeMode,
@@ -1664,7 +1649,6 @@ pub struct PrepareSeedEvalRequest {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PrepareSeedEvalOutput {
     pub eval: EvalConfig,
-    #[serde(with = "qsuite_eval::display_serde")]
     pub resolved_end: TradeDate,
     pub eval_config_hash: String,
     pub fp_config_hash: String,
@@ -1759,7 +1743,6 @@ pub enum WireFactorSource {
     Gru {
         spec_hash: String,
         train_universe: UniverseSpec,
-        #[serde(with = "qsuite_eval::display_serde")]
         train_benchmark: SecurityId,
         train_min_list_days: i32,
         gru_config: GruTrainConfig,
@@ -1778,7 +1761,6 @@ pub enum WireFactorSource {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         winsor_clip_sigma: Option<f64>,
         train_universe: UniverseSpec,
-        #[serde(with = "qsuite_eval::display_serde")]
         train_benchmark: SecurityId,
         train_min_list_days: i32,
         input_exprs: Vec<String>,
@@ -1806,22 +1788,18 @@ pub struct RunBacktestRequest {
     pub plugin_blob: Option<BlobRef>,
     #[serde(skip)]
     pub blobs: Vec<u8>,
-    #[serde(with = "qsuite_eval::display_serde")]
     pub start_date: TradeDate,
-    #[serde(with = "qsuite_eval::optional_display")]
     pub end_date: Option<TradeDate>,
     pub lookback_days: usize,
     pub study_universe: UniverseSpec,
-    #[serde(with = "qsuite_eval::optional_display")]
     pub study_benchmark: Option<SecurityId>,
     pub study_min_list_days: i32,
-    #[serde(with = "qsuite_eval::optional_display")]
     pub benchmark: Option<SecurityId>,
     pub stamp_duty: String,
     pub dividend_tax: String,
     pub initial_cash: Decimal,
     #[serde(default)]
-    pub subportfolios: Vec<qsuite_factor_types::backtest::SubPortfolioConfig>,
+    pub subportfolios: Vec<qsuite_backtest_types::SubPortfolioConfig>,
     #[serde(default = "default_future_margin_rate")]
     pub future_margin_rate: Decimal,
     #[serde(default = "default_future_maintenance_margin_rate")]
@@ -1883,16 +1861,12 @@ pub struct ExportFactorScoresRequest {
     #[serde(skip)]
     pub blobs: Vec<u8>,
     pub market_manifest: String,
-    #[serde(with = "qsuite_eval::display_serde")]
     pub window_start: TradeDate,
-    #[serde(with = "qsuite_eval::display_serde")]
     pub window_end: TradeDate,
-    #[serde(with = "qsuite_eval::display_serde")]
     pub export_start: TradeDate,
-    #[serde(with = "qsuite_eval::display_serde")]
     pub export_end: TradeDate,
     pub study_universe: UniverseSpec,
-    #[serde(default, with = "qsuite_eval::optional_display")]
+    #[serde(default)]
     pub study_benchmark: Option<SecurityId>,
     pub study_min_list_days: i32,
     pub source: WireFactorSource,
@@ -1930,9 +1904,7 @@ pub struct ExportFactorScoresOutput {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ComputeMarketStatsRequest {
     pub market_manifest: String,
-    #[serde(with = "qsuite_eval::display_serde")]
     pub start_date: TradeDate,
-    #[serde(with = "qsuite_eval::display_serde")]
     pub end_date: TradeDate,
     pub format: ExportScoreFormat,
 }
@@ -2100,7 +2072,7 @@ fn signal_affinity_scope(
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RunBacktestOutput {
     pub panel_scope: String,
-    pub run: qsuite_factor_types::backtest::BacktestRunInput,
+    pub run: qsuite_backtest_types::BacktestRunInput,
     pub position_chunks: Vec<u32>,
     pub log_chunks: Vec<u32>,
     #[serde(skip)]

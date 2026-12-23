@@ -1,6 +1,6 @@
 use crate::{JobsError, Result};
-use qsuite_factor_types::mining::{MineConfig, MineEvalConfig};
 use qsuite_llm_client::LlmConfig;
+use qsuite_mining::{MineConfig, MineEvalConfig};
 use serde::{Deserialize, Serialize};
 use toml::{Table, Value};
 
@@ -66,8 +66,7 @@ impl MiningDefaults {
         }
         let table: Table = toml::from_str(&self.config_toml)
             .map_err(|e| JobsError::Invalid(e.message().into()))?;
-        qsuite_factor_types::mining::check_legacy_mining_toml_keys(&table)
-            .map_err(JobsError::Invalid)?;
+        qsuite_mining::check_legacy_mining_toml_keys(&table).map_err(JobsError::Invalid)?;
         let llm = table
             .get("llm")
             .and_then(Value::as_table)
@@ -91,8 +90,7 @@ impl MiningDefaults {
     }
 
     pub(crate) fn fill_missing(&self, task: &mut Table) -> Result<()> {
-        qsuite_factor_types::mining::check_legacy_mining_toml_keys(task)
-            .map_err(JobsError::Invalid)?;
+        qsuite_mining::check_legacy_mining_toml_keys(task).map_err(JobsError::Invalid)?;
         let defaults: Table = toml::from_str(&self.config_toml)
             .map_err(|_| JobsError::Invalid("invalid stored mining defaults".into()))?;
         for (name, values) in defaults {

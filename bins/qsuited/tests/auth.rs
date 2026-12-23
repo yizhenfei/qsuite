@@ -1427,7 +1427,7 @@ async fn new_research_routes_enforce_three_role_matrix() {
     let make_run = |cagr: f64, sharpe: f64| {
         let start: qsuite_core::TradeDate = "2024-01-02".parse().unwrap();
         let end: qsuite_core::TradeDate = "2024-01-03".parse().unwrap();
-        qsuite_factor_types::backtest::BacktestRunInput {
+        qsuite_backtest_types::BacktestRunInput {
             market: "cn_a".into(),
             bar_interval: "1d".into(),
             quote_currency: "CNY".into(),
@@ -1444,7 +1444,7 @@ async fn new_research_routes_enforce_three_role_matrix() {
             initial_cash: 1_000_000.into(),
             config_json: json!({}),
             params: Default::default(),
-            metrics: qsuite_factor_types::backtest::BacktestMetrics {
+            metrics: qsuite_backtest_types::BacktestMetrics {
                 trading_days: 2,
                 start_date: start,
                 end_date: end,

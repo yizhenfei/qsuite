@@ -589,7 +589,7 @@ impl BacktestStore {
         &self,
         id: i64,
         plugin_sha256: &str,
-        run: qsuite_factor_types::backtest::BacktestRunInput,
+        run: qsuite_backtest_types::BacktestRunInput,
     ) -> Result<BacktestTaskRecord> {
         self.complete_with_archive(id, plugin_sha256, run, None)
     }
@@ -598,7 +598,7 @@ impl BacktestStore {
         &self,
         id: i64,
         plugin_sha256: &str,
-        run: qsuite_factor_types::backtest::BacktestRunInput,
+        run: qsuite_backtest_types::BacktestRunInput,
         archive: Option<&BacktestArchive>,
     ) -> Result<BacktestTaskRecord> {
         self.pool.write_tx(|tx| {

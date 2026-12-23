@@ -9,7 +9,7 @@ rust-version.workspace = true
 test-support = []
 
 [dependencies]
-qsuite-factor-types = { workspace = true, features = ["mining-config"] }
+qsuite-factor-types.workspace = true
 qsuite-worker-proto.workspace = true
 chrono.workspace = true
 log = { version = "0.4", features = ["max_level_debug"] }

@@ -1,16 +1,15 @@
 use qsuite_core::TradeDate;
+use qsuite_strategy_sdk::{ABI_VERSION, ffi::LAYOUT_HASH};
 pub use qsuite_strategy_sdk::{
     ABI_VERSION as STRATEGY_ABI_VERSION, ffi::LAYOUT_HASH as STRATEGY_LAYOUT_HASH,
+    strategy_sdk_fingerprint,
 };
-use qsuite_strategy_sdk::{ABI_VERSION, ffi::LAYOUT_HASH};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
     fmt,
-    fs::File,
-    io::{self, BufWriter, Write},
-    path::Path,
+    io::{self, Write},
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -131,69 +130,6 @@ impl fmt::Display for WorkerTargetAbi {
     }
 }
 
-pub const EMBEDDED_STRATEGY_SDK_FILES: &[(&str, &str)] = &[
-    (
-        "Cargo.toml",
-        "[package]\nname = \"qsuite-strategy-sdk\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\nqsuite-strategy-sdk-macros = { path = \"macros\" }\n",
-    ),
-    (
-        "macros/Cargo.toml",
-        "[package]\nname = \"qsuite-strategy-sdk-macros\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[lib]\nproc-macro = true\n",
-    ),
-    (
-        "macros/src/lib.rs",
-        include_str!("../../qsuite-strategy-sdk-macros/src/lib.rs"),
-    ),
-    (
-        "src/lib.rs",
-        include_str!("../../qsuite-strategy-sdk/src/lib.rs"),
-    ),
-    (
-        "src/mock.rs",
-        include_str!("../../qsuite-strategy-sdk/src/mock.rs"),
-    ),
-    (
-        "src/stats.rs",
-        include_str!("../../qsuite-strategy-sdk/src/stats.rs"),
-    ),
-    (
-        "src/tests.rs",
-        include_str!("../../qsuite-strategy-sdk/src/tests.rs"),
-    ),
-    (
-        "src/types.rs",
-        include_str!("../../qsuite-strategy-sdk/src/types.rs"),
-    ),
-    (
-        "src/context.rs",
-        include_str!("../../qsuite-strategy-sdk/src/context.rs"),
-    ),
-    (
-        "src/portfolio.rs",
-        include_str!("../../qsuite-strategy-sdk/src/portfolio.rs"),
-    ),
-    (
-        "src/portfolio/filter.rs",
-        include_str!("../../qsuite-strategy-sdk/src/portfolio/filter.rs"),
-    ),
-    (
-        "src/portfolio/allocate.rs",
-        include_str!("../../qsuite-strategy-sdk/src/portfolio/allocate.rs"),
-    ),
-    (
-        "src/portfolio/attribution.rs",
-        include_str!("../../qsuite-strategy-sdk/src/portfolio/attribution.rs"),
-    ),
-    (
-        "src/ffi.rs",
-        include_str!("../../qsuite-strategy-sdk/src/ffi.rs"),
-    ),
-];
-
-pub fn strategy_sdk_fingerprint() -> String {
-    format!("sdk-v{ABI_VERSION}-{LAYOUT_HASH:016x}")
-}
-
 fn default_liquidity_role() -> String {
     "taker".to_string()
 }
@@ -237,10 +173,47 @@ pub mod decimal_or_i64 {
     }
 }
 
+pub mod exact_decimal {
+    use rust_decimal::Decimal;
+    use serde::{Deserialize, Deserializer, Serializer, de::Error};
+
+    pub fn serialize<S: Serializer>(value: &Decimal, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(value)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Decimal, D::Error> {
+        String::deserialize(deserializer)?
+            .parse()
+            .map_err(D::Error::custom)
+    }
+}
+
+pub mod optional_decimal {
+    use rust_decimal::Decimal;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error};
+
+    pub fn serialize<S: Serializer>(
+        value: &Option<Decimal>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        value
+            .as_ref()
+            .map(ToString::to_string)
+            .serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<Decimal>, D::Error> {
+        Option::<String>::deserialize(deserializer)?
+            .map(|value| value.parse().map_err(D::Error::custom))
+            .transpose()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StoredTradeInput {
     pub order_id: u64,
-    #[serde(with = "iso_date")]
     pub trade_date: TradeDate,
     pub security_id: String,
     pub side: String,
@@ -254,7 +227,7 @@ pub struct StoredTradeInput {
     pub slippage_cost: Decimal,
     #[serde(default = "default_liquidity_role")]
     pub liquidity_role: String,
-    #[serde(default, with = "optional_string")]
+    #[serde(default, with = "optional_decimal")]
     pub realized_pnl: Option<Decimal>,
 }
 
@@ -337,11 +310,8 @@ pub struct BacktestRunInput {
     pub strategy_name: String,
     pub strategy_version: String,
     pub strategy_description: String,
-    #[serde(with = "iso_date")]
     pub start_date: TradeDate,
-    #[serde(with = "iso_date")]
     pub end_date: TradeDate,
-    #[serde(with = "iso_date")]
     pub data_latest_date: TradeDate,
     pub benchmark: Option<String>,
     pub initial_cash: Decimal,
@@ -353,9 +323,9 @@ pub struct BacktestRunInput {
     #[serde(default)]
     pub timing: Option<BacktestTiming>,
 }
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DailyEquityRow {
-    #[serde(with = "iso_date")]
     pub trade_date: TradeDate,
     #[serde(with = "exact_decimal")]
     pub cash: Decimal,
@@ -378,8 +348,6 @@ pub struct DailyEquityRow {
     #[serde(default, with = "exact_decimal")]
     pub cumulative_funding: Decimal,
 }
-
-use optional_string as optional_decimal;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RejectStats {
@@ -433,9 +401,7 @@ macro_rules! metrics_types {
 
 metrics_types! {
     trading_days: usize,
-    #[serde(with = "iso_date")]
     start_date: TradeDate,
-    #[serde(with = "iso_date")]
     end_date: TradeDate,
     #[serde(with = "exact_decimal")]
     initial_cash: Decimal,
@@ -455,11 +421,8 @@ metrics_types! {
     #[serde(alias = "sortino_ratio")]
     sortino: Option<f64>,
     max_drawdown: f64,
-    #[serde(with = "optional_string")]
     max_drawdown_peak_date: Option<TradeDate>,
-    #[serde(with = "optional_string")]
     max_drawdown_trough_date: Option<TradeDate>,
-    #[serde(with = "optional_string")]
     max_drawdown_recovery_date: Option<TradeDate>,
     max_drawdown_days: usize,
     #[serde(alias = "calmar_ratio")]
@@ -495,61 +458,9 @@ metrics_types! {
     reject_stats: RejectStats,
 }
 
-macro_rules! string_serde {
-    ($module:ident, $ty:ident) => {
-        pub mod $module {
-            use super::$ty;
-            use serde::{Deserialize, Deserializer, Serializer, de::Error};
-
-            pub fn serialize<S: Serializer>(value: &$ty, serializer: S) -> Result<S::Ok, S::Error> {
-                serializer.collect_str(value)
-            }
-
-            pub fn deserialize<'de, D: Deserializer<'de>>(
-                deserializer: D,
-            ) -> Result<$ty, D::Error> {
-                String::deserialize(deserializer)?
-                    .parse()
-                    .map_err(D::Error::custom)
-            }
-        }
-    };
-}
-
-string_serde!(iso_date, TradeDate);
-string_serde!(exact_decimal, Decimal);
-
-pub mod optional_string {
-    use std::{fmt::Display, str::FromStr};
-
-    use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error};
-
-    pub fn serialize<S: Serializer, T: Display>(
-        value: &Option<T>,
-        serializer: S,
-    ) -> Result<S::Ok, S::Error> {
-        value
-            .as_ref()
-            .map(ToString::to_string)
-            .serialize(serializer)
-    }
-
-    pub fn deserialize<'de, D: Deserializer<'de>, T: FromStr>(
-        deserializer: D,
-    ) -> Result<Option<T>, D::Error>
-    where
-        T::Err: Display,
-    {
-        Option::<String>::deserialize(deserializer)?
-            .map(|value| value.parse().map_err(D::Error::custom))
-            .transpose()
-    }
-}
-
-pub fn export_equity_csv(equity: &[DailyEquityRow], dir: &Path) -> io::Result<()> {
-    write_csv(
-        dir,
-        "equity.csv",
+pub fn write_equity_csv<W: Write>(equity: &[DailyEquityRow], out: &mut W) -> io::Result<()> {
+    write_csv_rows(
+        out,
         "trade_date,cash,market_value,total_equity,daily_return,benchmark_close,benchmark_nav,drawdown,position_count,turnover_amount",
         equity.iter().map(|row| {
             [
@@ -568,28 +479,26 @@ pub fn export_equity_csv(equity: &[DailyEquityRow], dir: &Path) -> io::Result<()
     )
 }
 
-pub fn write_csv<const N: usize>(
-    dir: &Path,
-    name: &str,
+pub fn write_csv_rows<W: Write, const N: usize>(
+    out: &mut W,
     header: &str,
     rows: impl IntoIterator<Item = [String; N]>,
 ) -> io::Result<()> {
-    let mut file = BufWriter::new(File::create(dir.join(name))?);
-    writeln!(file, "{header}")?;
+    writeln!(out, "{header}")?;
     for row in rows {
         for (index, field) in row.iter().enumerate() {
             if index > 0 {
-                file.write_all(b",")?;
+                out.write_all(b",")?;
             }
             if field.contains([',', '"', '\n', '\r']) {
-                write!(file, "\"{}\"", field.replace('"', "\"\""))?;
+                write!(out, "\"{}\"", field.replace('"', "\"\""))?;
             } else {
-                file.write_all(field.as_bytes())?;
+                out.write_all(field.as_bytes())?;
             }
         }
-        writeln!(file)?;
+        writeln!(out)?;
     }
-    file.flush()
+    out.flush()
 }
 
 fn display(value: Option<impl ToString>, missing: &str) -> String {
@@ -598,4 +507,207 @@ fn display(value: Option<impl ToString>, missing: &str) -> String {
 
 fn fixed(value: Decimal) -> String {
     format!("{value:.4}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn worker_target_abi_validate_and_display() {
+        let abi = WorkerTargetAbi::current();
+        assert!(abi.is_host());
+        abi.validate().unwrap();
+        assert_eq!(WorkerTargetAbi::default(), abi);
+        assert!(abi.to_string().contains(&abi.strategy_abi_key));
+
+        let linux = WorkerTargetAbi::for_target("linux", "x86_64");
+        assert_eq!(linux.dll_extension().unwrap(), "so");
+        assert_eq!(
+            WorkerTargetAbi::for_target("macos", "aarch64")
+                .dll_extension()
+                .unwrap(),
+            "dylib"
+        );
+        assert_eq!(
+            WorkerTargetAbi::for_target("windows", "x86_64")
+                .dll_extension()
+                .unwrap(),
+            "dll"
+        );
+        assert!(
+            WorkerTargetAbi::for_target("plan9", "x86_64")
+                .validate()
+                .is_err()
+        );
+        assert!(
+            WorkerTargetAbi::for_target("BAD OS", "x86_64")
+                .validate()
+                .is_err()
+        );
+        let mut bad_key = linux;
+        bad_key.strategy_abi_key = "wrong".into();
+        assert!(bad_key.validate().is_err());
+    }
+
+    #[test]
+    fn exact_and_optional_decimal_reject_json_floats() {
+        #[derive(Debug, PartialEq, Serialize, Deserialize)]
+        struct Sample {
+            #[serde(with = "exact_decimal")]
+            req: Decimal,
+            #[serde(with = "optional_decimal")]
+            opt: Option<Decimal>,
+            #[serde(with = "decimal_or_i64")]
+            qty: Decimal,
+        }
+
+        let s = Sample {
+            req: "123.4500".parse().unwrap(),
+            opt: Some("0.5".parse().unwrap()),
+            qty: Decimal::from(100),
+        };
+        let json = serde_json::to_string(&s).unwrap();
+        assert_eq!(json, r#"{"req":"123.4500","opt":"0.5","qty":"100"}"#);
+        assert_eq!(serde_json::from_str::<Sample>(&json).unwrap(), s);
+        assert_eq!(
+            serde_json::from_str::<Sample>(r#"{"req":"1","opt":null,"qty":50}"#)
+                .unwrap()
+                .qty,
+            Decimal::from(50)
+        );
+        assert!(serde_json::from_str::<Sample>(r#"{"req":1.23,"opt":null,"qty":"1"}"#).is_err());
+        assert!(serde_json::from_str::<Sample>(r#"{"req":"1","opt":0.5,"qty":"1"}"#).is_err());
+    }
+
+    #[test]
+    fn write_equity_csv_and_quoting() {
+        let row = DailyEquityRow {
+            trade_date: "2025-01-02".parse().unwrap(),
+            cash: Decimal::from(1000),
+            market_value: Decimal::from(500),
+            total_equity: Decimal::from(1500),
+            daily_return: Some(0.01),
+            benchmark_close: Some("3900.25".parse().unwrap()),
+            benchmark_nav: None,
+            drawdown: -0.02,
+            position_count: 3,
+            turnover_amount: Decimal::from(200),
+            unrealized_pnl: Decimal::ZERO,
+            margin_used: Decimal::ZERO,
+            cumulative_funding: Decimal::ZERO,
+        };
+        let mut buf = Vec::new();
+        write_equity_csv(&[row], &mut buf).unwrap();
+        let text = String::from_utf8(buf).unwrap();
+        assert!(text.starts_with("trade_date,cash,market_value,total_equity,daily_return,"));
+        assert!(
+            text.contains(
+                "2025-01-02,1000.0000,500.0000,1500.0000,0.01,3900.2500,,-0.02,3,200.0000"
+            )
+        );
+
+        let mut quoted = Vec::new();
+        write_csv_rows(
+            &mut quoted,
+            "a,b",
+            [[
+                String::from("plain"),
+                String::from("has,comma and \"quote\""),
+            ]],
+        )
+        .unwrap();
+        assert_eq!(
+            String::from_utf8(quoted).unwrap(),
+            "a,b\nplain,\"has,comma and \"\"quote\"\"\"\n"
+        );
+    }
+
+    #[test]
+    fn backtest_run_input_defaults_and_roundtrip() {
+        let date: TradeDate = "2025-01-02".parse().unwrap();
+        let yearly = YearlyMetrics {
+            year: 2025,
+            trading_days: 1,
+            start_date: date,
+            end_date: date,
+            initial_cash: Decimal::from(100000),
+            final_equity: Decimal::from(101000),
+            total_return: Some(0.01),
+            cagr: Some(0.01),
+            benchmark_total_return: None,
+            benchmark_annualized_return: None,
+            excess_return: None,
+            annualized_excess_return: None,
+            volatility: None,
+            sharpe: None,
+            sortino: None,
+            max_drawdown: 0.0,
+            max_drawdown_peak_date: Some(date),
+            max_drawdown_trough_date: None,
+            max_drawdown_recovery_date: None,
+            max_drawdown_days: 0,
+            calmar: None,
+            information_ratio: None,
+            daily_win_rate: None,
+            total_fills: 1,
+            closed_trades: 0,
+            trade_win_rate: None,
+            profit_loss_ratio: None,
+            avg_daily_turnover: None,
+            turnover: None,
+            utilization: None,
+            min_utilization: None,
+            utilization_error: None,
+            capacity_wan: None,
+            cost_ratio: None,
+            trades_per_year: None,
+            total_commission: Decimal::ZERO,
+            total_stamp_duty: Decimal::ZERO,
+            total_dividend_tax: Decimal::ZERO,
+            total_transfer_fee: Decimal::ZERO,
+            total_slippage_cost: Decimal::ZERO,
+            reject_stats: RejectStats::default(),
+        };
+        let input = BacktestRunInput {
+            market: default_market_cn_a(),
+            bar_interval: default_bar_interval_1d(),
+            quote_currency: default_quote_cny(),
+            max_leverage: default_one(),
+            total_funding_pnl: Decimal::ZERO,
+            liquidation_count: 0,
+            holdings_attribution: None,
+            strategy_name: "demo".into(),
+            strategy_version: "1".into(),
+            strategy_description: "desc".into(),
+            start_date: date,
+            end_date: date,
+            data_latest_date: date,
+            benchmark: None,
+            initial_cash: Decimal::from(100000),
+            config_json: serde_json::json!({}),
+            params: BTreeMap::new(),
+            metrics: yearly.clone().with_years(vec![yearly]),
+            equity_curve: Vec::new(),
+            trades: vec![StoredTradeInput {
+                order_id: 1,
+                trade_date: date,
+                security_id: "000001.SZ".into(),
+                side: "buy".into(),
+                qty: Decimal::from(100),
+                price: Decimal::TEN,
+                amount: Decimal::from(1000),
+                commission: Decimal::ZERO,
+                stamp_duty: Decimal::ZERO,
+                transfer_fee: Decimal::ZERO,
+                slippage_cost: Decimal::ZERO,
+                liquidity_role: default_liquidity_role(),
+                realized_pnl: None,
+            }],
+            timing: Some(BacktestTiming::default()),
+        };
+        let json = serde_json::to_string(&input).unwrap();
+        let decoded: BacktestRunInput = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, input);
+    }
 }

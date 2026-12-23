@@ -251,7 +251,7 @@ pub fn execute_gp_run(
     } else {
         let explicit = match config.seed.source {
             GpSeedSource::Explicit => Some(config.seed.seed_factor_ids.as_slice()),
-            GpSeedSource::RangeAccepted => None,
+            GpSeedSource::ArenaAccepted => None,
         };
         let seeds: Vec<SeedInput> = store
             .list_accepted_expr_seeds_in_arena(range.id, explicit)?

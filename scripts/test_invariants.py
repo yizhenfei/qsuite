@@ -596,3 +596,28 @@ struct Safe<T> {
         errs = guards["check_factor_ast_lexical_scan"]()
         self.assertEqual(len(errs), 1)
         self.assertIn("crates/qsuite-mining/src/bad.rs", errs[0])
+
+    def test_leaf_types_source_boundaries_guard(self):
+        # Crate-local static data and #[cfg(test)] fixtures are allowed.
+        self.write(
+            "crates/qsuite-factor-types/src/ok.rs",
+            'pub const DATA: &str = include_str!("data.json");\n'
+            '#[cfg(test)]\n'
+            'mod tests { const FIX: &str = include_str!("fixture.rs"); }\n',
+        )
+        self.assertEqual(guards["check_leaf_types_source_boundaries"](), [])
+
+        # Cross-crate traversal, non-test source embedding, std::fs, and float #[allow] fail.
+        self.write(
+            "crates/qsuite-backtest-types/src/bad.rs",
+            'use std::fs;\n'
+            'pub const X: &str = include_str!("../../other/src/lib.rs");\n'
+            'pub const Y: &str = include_str!("local.rs");\n'
+            '#[allow(clippy::float_cmp)]\n'
+            'pub fn f(a: f64, b: f64) -> bool { a == b }\n',
+        )
+        errs = guards["check_leaf_types_source_boundaries"]()
+        self.assertTrue(any("std::fs" in e for e in errs))
+        self.assertTrue(any("cross-crate include path" in e for e in errs))
+        self.assertTrue(any("non-test source embedding" in e for e in errs))
+        self.assertTrue(any("clippy::float_cmp" in e for e in errs))

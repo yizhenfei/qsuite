@@ -1,0 +1,16 @@
+[package]
+name = "qsuite-backtest-types"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+qsuite-core.workspace = true
+qsuite-strategy-sdk.workspace = true
+rust_decimal.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

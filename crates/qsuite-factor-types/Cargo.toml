@@ -7,23 +7,20 @@ rust-version.workspace = true
 
 [features]
 default = []
-mining-config = ["dep:qsuite-llm-client"]
+codec = ["dep:zstd", "dep:flate2"]
 
 [dependencies]
 qsuite-core.workspace = true
 qsuite-factor.workspace = true
-qsuite-strategy-sdk.workspace = true
-rust_decimal.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
-zstd.workspace = true
-qsuite-llm-client = { workspace = true, optional = true }
-toml = { workspace = true, features = ["display"] }
-flate2.workspace = true
-rand.workspace = true
-rand_chacha.workspace = true
+zstd = { workspace = true, optional = true }
+flate2 = { workspace = true, optional = true }
+
+[dev-dependencies]
+toml.workspace = true
 
 [lints]
 workspace = true

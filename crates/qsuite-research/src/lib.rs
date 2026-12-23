@@ -537,7 +537,7 @@ impl Representatives {
     ) {
         let id = cand.c.factor_id;
         self.libraries
-            .entry(fp.fp_config_hash.clone())
+            .entry(fp.fp_config_hash.as_str().to_owned())
             .or_default()
             .add(id, fp);
         self.register_persisted(cand, false);
@@ -621,7 +621,7 @@ impl Representatives {
         }
         cand.c.verdict = Keep;
         cand.c.canonical_factor_id = Some(id);
-        cand.c.fp_config_hash = Some(fp.fp_config_hash.clone());
+        cand.c.fp_config_hash = Some(fp.fp_config_hash.as_str().to_owned());
         self.pending.insert(id, fp.clone());
         self.register_new(cand.clone(), fp);
         Ok(cand.c)

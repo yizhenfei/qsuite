@@ -1195,7 +1195,7 @@ fn legacy_gate_aliases_are_rejected_and_upgrade_to_canonical_sections() {
     );
     let err = MineConfig::parse_toml(&legacy_raw).unwrap_err();
     assert!(err.to_string().contains("complexity_gate"), "got: {err}");
-    let upgraded = qsuite_factor_types::mining::upgrade_mining_toml(&legacy_raw).unwrap();
+    let upgraded = crate::config::upgrade_mining_toml(&legacy_raw).unwrap();
     assert!(upgraded.changed);
     let legacy = MineConfig::parse_toml(&upgraded.toml).unwrap();
     let canonical = MineConfig::parse_toml(&format!(

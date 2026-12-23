@@ -993,7 +993,14 @@ fn sort_for_study(
     study: &StudyRecord,
     s: &FactorSetFilterSpec,
 ) {
-    let ann = qsuite_factor_types::eval::annualization_periods(&study.market, &study.bar_interval);
+    let ann = qsuite_factor_types::eval::annualization_periods(
+        study
+            .market_domain()
+            .unwrap_or(qsuite_core::MarketDomain::CnA),
+        study
+            .bar_interval_typed()
+            .unwrap_or(qsuite_core::BarInterval::D1),
+    );
     let custom_h = s.rolling.as_ref().map_or(10, |r| r.eval_horizon);
     sort_factor_set_items_with_ann(
         items,
@@ -1063,7 +1070,12 @@ fn scalar_items(
     all: &Pool,
     stop: Option<&AtomicBool>,
 ) -> Result<(usize, Vec<FactorSetItemSummary>)> {
-    let ann = qsuite_factor_types::eval::annualization_periods(&study.market, &study.bar_interval);
+    let ann = qsuite_factor_types::eval::annualization_periods(
+        study.market_domain().map_err(FactorServiceError::Storage)?,
+        study
+            .bar_interval_typed()
+            .map_err(FactorServiceError::Storage)?,
+    );
     let members = |id: Option<i64>| -> Result<BTreeSet<i64>> {
         let Some(id) = id else {
             return Ok(all
@@ -1425,7 +1437,7 @@ impl FactorService {
         tags: &[String],
         include_archived: bool,
     ) -> Result<Vec<StudyFactorSetRecord>> {
-        let norm_tags = qsuite_factor_types::meta::normalize_tags(tags).map_err(InvalidInput)?;
+        let norm_tags = qsuite_core::meta::normalize_tags(tags).map_err(InvalidInput)?;
         let mut db = self.initialized_reader()?;
         let tx = db.transaction()?;
         Ok(records(&tx, &load_study(&tx, Some(study_id))?, None)?
@@ -1466,7 +1478,7 @@ impl FactorService {
         limit: usize,
         offset: usize,
     ) -> Result<StudyFactorSetPage> {
-        let norm_tags = qsuite_factor_types::meta::normalize_tags(tags).map_err(InvalidInput)?;
+        let norm_tags = qsuite_core::meta::normalize_tags(tags).map_err(InvalidInput)?;
         let mut db = self.initialized_reader()?;
         let tx = db.transaction()?;
         let study = load_study(&tx, Some(study_id))?;
@@ -1790,9 +1802,9 @@ impl FactorService {
                 ));
             }
             let stamp = now();
-            let norm_tags = qsuite_factor_types::meta::normalize_tags(&input.tags)
+            let norm_tags = qsuite_core::meta::normalize_tags(&input.tags)
                 .map_err(InvalidInput)?;
-            let norm_desc = qsuite_factor_types::meta::normalize_note(input.description.as_deref())
+            let norm_desc = qsuite_core::meta::normalize_note(input.description.as_deref())
                 .map_err(InvalidInput)?;
             db.execute(
                 "INSERT INTO study_factor_sets(study_id, name, description, tags_json,
@@ -1885,9 +1897,9 @@ impl FactorService {
         input: &UpdateAssetMetaInput,
     ) -> Result<StudyFactorSetDetail> {
         let norm_note = match &input.note {
-            Some(opt) => Some(
-                qsuite_factor_types::meta::normalize_note(opt.as_deref()).map_err(InvalidInput)?,
-            ),
+            Some(opt) => {
+                Some(qsuite_core::meta::normalize_note(opt.as_deref()).map_err(InvalidInput)?)
+            }
             None => None,
         };
         self.write_tx(|db| {
@@ -1896,7 +1908,7 @@ impl FactorService {
                 return Err(NotFound(format!("set #{id}")));
             }
             let existing = detail(db, &study, id)?.set;
-            let next_tags = qsuite_factor_types::meta::apply_tag_delta(
+            let next_tags = qsuite_core::meta::apply_tag_delta(
                 &existing.tags,
                 &input.add_tags,
                 &input.remove_tags,
@@ -2389,8 +2401,11 @@ impl FactorService {
         let blobs_dir = self.blobs_dir();
         let mut prepared_fps = Vec::with_capacity(fps.len());
         for &(factor_id, fp) in fps {
-            let sha =
-                Self::prepare_verified_zlib_blob_in(&blobs_dir, &fp.blob_bytes, &fp.blob_sha256)?;
+            let sha = Self::prepare_verified_zlib_blob_in(
+                &blobs_dir,
+                &fp.blob_bytes,
+                fp.blob_sha256.as_str(),
+            )?;
             prepared_fps.push((factor_id, fp, sha));
         }
         let fp_refs: Vec<(i64, &qsuite_factor_types::eval::CompressedFingerprint, &str)> =

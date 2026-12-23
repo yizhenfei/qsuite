@@ -758,7 +758,7 @@ mod tests {
     fn valid_fp() -> qsuite_factor_types::eval::FactorFingerprint {
         let d = "2025-01-02".parse().unwrap();
         qsuite_factor_types::eval::FactorFingerprint {
-            fp_config_hash: "fp-hash".into(),
+            fp_config_hash: qsuite_factor_types::FingerprintConfigHash::new("fp-hash").unwrap(),
             data_latest_date: d,
             start_date: d,
             end_date: d,

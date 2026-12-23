@@ -521,7 +521,7 @@ impl PreparedFingerprint {
     pub fn heap_bytes(&self) -> usize {
         self.raw.data.capacity()
             + self.norms.capacity() * size_of::<i64>()
-            + self.raw.fp_config_hash.capacity()
+            + self.raw.fp_config_hash.as_str().len()
             + self.raw.universe.capacity()
     }
 }
@@ -1298,7 +1298,10 @@ impl EvalContext<'_> {
         data: Vec<i8>,
     ) -> FactorFingerprint {
         FactorFingerprint {
-            fp_config_hash: self.fingerprint_config_hash(config, fp_config),
+            fp_config_hash: qsuite_factor_types::FingerprintConfigHash::new(
+                self.fingerprint_config_hash(config, fp_config),
+            )
+            .expect("sha256 fingerprint config hash is non-empty"),
             data_latest_date: self.latest,
             start_date: config.start,
             end_date: config.end.unwrap_or(self.latest),
@@ -2675,7 +2678,7 @@ mod tests {
     #[test]
     fn screen_prepared_signed_rejects_negated_signal_and_matches_positive() {
         let mk = |cov: f64, vals: Vec<i8>| FactorFingerprint {
-            fp_config_hash: "h".into(),
+            fp_config_hash: qsuite_factor_types::FingerprintConfigHash::new("h").unwrap(),
             data_latest_date: "2024-01-12".parse().unwrap(),
             start_date: "2024-01-01".parse().unwrap(),
             end_date: "2024-01-12".parse().unwrap(),
