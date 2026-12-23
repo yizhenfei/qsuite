@@ -859,3 +859,211 @@ impl KernelSession<'_> {
         )))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn run_backtest_verifies_offset_mounted_model_blobs_after_plugin_blob() {
+        use qsuite_core::{
+            Board, DailyBar, RiskStatus, SecurityId, SecurityInfo, TradeStatus, TradingCalendar,
+        };
+        use qsuite_eval::UniverseSpec;
+        use qsuite_factor_types::combine::{CombineModelKind, FeaturePreprocess};
+        use qsuite_factor_types::gru::GruTrainConfig;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = qsuite_store::DataStore::new(dir.path());
+        let day: TradeDate = "2024-01-02".parse().unwrap();
+        let listed: TradeDate = "2018-01-01".parse().unwrap();
+        let sec: SecurityId = "000001.SZ".parse().unwrap();
+        store
+            .publish_trading_calendar(
+                &TradingCalendar::new(vec!["1990-12-19".parse().unwrap(), day]).unwrap(),
+            )
+            .unwrap();
+        store
+            .publish_security_info(&[
+                SecurityInfo::stock(sec, Board::Main, "PingAn", listed, None).unwrap(),
+            ])
+            .unwrap();
+        store
+            .publish_market_tables(
+                &[],
+                &[(
+                    2024,
+                    vec![DailyBar {
+                        security_id: sec,
+                        trade_date: day,
+                        open: 10.into(),
+                        high: 10.into(),
+                        low: 10.into(),
+                        close: 10.into(),
+                        pre_close: 10.into(),
+                        volume: 1000,
+                        amount: 10_000.into(),
+                        has_price_limit: false,
+                        limit_up: Default::default(),
+                        limit_down: Default::default(),
+                        trade_status: TradeStatus::Trading,
+                        risk_status: RiskStatus::Normal,
+                    }],
+                )]
+                .into(),
+                true,
+            )
+            .unwrap();
+
+        let kernel = ComputeKernel::new(
+            Arc::new(SharedDataEngine::new(store)),
+            Arc::new(ComputePool::new(1)),
+            Arc::new(DedupPanelCache::new(0)),
+        );
+
+        let plugin_bytes = b"\x7fELF-fake-plugin-payload";
+        let plugin_sha256 = sha256_hex(plugin_bytes);
+        let combine_bytes = b"not-valid-fold-model-payload";
+        let combine_sha256 = sha256_hex(combine_bytes);
+        let gru_bytes = b"not-valid-gru-model-payload";
+        let gru_sha256 = sha256_hex(gru_bytes);
+
+        let roundtrip = |req: RunBacktestRequest| -> RunBacktestRequest {
+            let frame = MasterToWorker::Request {
+                req_id: 1,
+                manifest_id: None,
+                estimated_core_secs: None,
+                payload: ComputeRequest::RunBacktest(Box::new(req)),
+            }
+            .encode()
+            .unwrap();
+            let MasterToWorker::Request {
+                payload: ComputeRequest::RunBacktest(decoded),
+                ..
+            } = MasterToWorker::decode(&frame).unwrap()
+            else {
+                panic!("expected RunBacktest");
+            };
+            *decoded
+        };
+
+        let make_req =
+            |plugin_blob: BlobRef, blobs: Vec<u8>, source: WireFactorSource| RunBacktestRequest {
+                plugin_sha256: plugin_sha256.clone(),
+                plugin_target_abi: WorkerTargetAbi::current(),
+                plugin_blob: Some(plugin_blob),
+                blobs,
+                start_date: day,
+                end_date: Some(day),
+                lookback_days: 0,
+                study_universe: UniverseSpec::AllStock,
+                study_benchmark: None,
+                study_min_list_days: 0,
+                benchmark: None,
+                stamp_duty: "historical".into(),
+                dividend_tax: "statutory".into(),
+                initial_cash: rust_decimal::Decimal::from(1_000_000),
+                subportfolios: Vec::new(),
+                future_margin_rate: rust_decimal::Decimal::new(12, 2),
+                future_maintenance_margin_rate: rust_decimal::Decimal::new(8, 2),
+                future_open_commission_rate: rust_decimal::Decimal::new(23, 6),
+                future_close_yesterday_commission_rate: rust_decimal::Decimal::new(23, 6),
+                future_close_today_commission_rate: rust_decimal::Decimal::new(23, 5),
+                future_slippage_ticks: 1,
+                commission_rate: rust_decimal::Decimal::ZERO,
+                min_commission: rust_decimal::Decimal::ZERO,
+                etf_min_commission: rust_decimal::Decimal::ZERO,
+                transfer_fee_rate: rust_decimal::Decimal::ZERO,
+                slippage_bps: rust_decimal::Decimal::ZERO,
+                slippage_ticks: 0,
+                risk_free_rate: rust_decimal::Decimal::ZERO,
+                holdings_attribution: false,
+                market_manifest: None,
+                max_volume_ratio: rust_decimal::Decimal::ONE,
+                mounted_factors: vec![WireBacktestFactor {
+                    slots: vec!["alpha".into()],
+                    source,
+                }],
+                params: BTreeMap::new(),
+            };
+
+        let mut combine_builder = BlobAttachmentBuilder::new();
+        let plugin_blob = combine_builder
+            .attach_bytes(&plugin_sha256, plugin_bytes)
+            .unwrap();
+        let combine_blob = combine_builder
+            .attach_bytes(&combine_sha256, combine_bytes)
+            .unwrap();
+        assert_eq!(plugin_blob.offset, 0);
+        assert_eq!(combine_blob.offset as usize, plugin_bytes.len());
+        let combine_req = roundtrip(make_req(
+            plugin_blob,
+            combine_builder.into_bytes(),
+            WireFactorSource::Combine {
+                model_kind: CombineModelKind::Linear,
+                preprocess: FeaturePreprocess::None,
+                sampling: None,
+                signal_ema_halflife: None,
+                winsor_clip_sigma: None,
+                train_universe: UniverseSpec::AllStock,
+                train_benchmark: sec,
+                train_min_list_days: 0,
+                input_exprs: Vec::new(),
+                extra_exprs: Vec::new(),
+                ts_norm_window: None,
+                ts_zscore_col_indices: Vec::new(),
+                model_sha256: combine_sha256.clone(),
+                model_blob: combine_blob,
+            },
+        ));
+        let stop = AtomicBool::new(false);
+        let res = kernel.execute(
+            ComputeRequest::RunBacktest(Box::new(combine_req.clone())),
+            &stop,
+        );
+        assert!(
+            matches!(res, Err(ProtoError::Parse(_))),
+            "expected Combine blob SHA check to pass and fail in decode_fold_models_blob, got {res:?}"
+        );
+
+        let mut gru_builder = BlobAttachmentBuilder::new();
+        let gru_plugin_blob = gru_builder
+            .attach_bytes(&plugin_sha256, plugin_bytes)
+            .unwrap();
+        let gru_blob = gru_builder.attach_bytes(&gru_sha256, gru_bytes).unwrap();
+        assert_eq!(gru_plugin_blob.offset, 0);
+        assert_eq!(gru_blob.offset as usize, plugin_bytes.len());
+        let gru_req = roundtrip(make_req(
+            gru_plugin_blob,
+            gru_builder.into_bytes(),
+            WireFactorSource::Gru {
+                spec_hash: "spec".into(),
+                train_universe: UniverseSpec::AllStock,
+                train_benchmark: sec,
+                train_min_list_days: 0,
+                gru_config: GruTrainConfig::default(),
+                extra_factors: Vec::new(),
+                model_sha256: gru_sha256,
+                model_blob: gru_blob,
+            },
+        ));
+        let res = kernel.execute(ComputeRequest::RunBacktest(Box::new(gru_req)), &stop);
+        assert!(
+            matches!(res, Err(ProtoError::Parse(_))),
+            "expected GRU blob SHA check to pass and fail in decode_gru_models_blob, got {res:?}"
+        );
+
+        // Reproducing the pre-fix bug (offset = 0) fails with blob sha256 mismatch.
+        let mut buggy_req = combine_req;
+        if let WireFactorSource::Combine { model_blob, .. } =
+            &mut buggy_req.mounted_factors[0].source
+        {
+            model_blob.offset = 0;
+        }
+        let res = kernel.execute(ComputeRequest::RunBacktest(Box::new(buggy_req)), &stop);
+        assert!(
+            matches!(res, Err(ProtoError::Invalid("blob sha256 mismatch"))),
+            "expected blob sha256 mismatch for unshifted offset=0, got {res:?}"
+        );
+    }
+}

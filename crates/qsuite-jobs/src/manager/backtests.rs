@@ -12,8 +12,8 @@ use qsuite_backtest_store::{
 use qsuite_factor_service::{FactorKind, FactorService, StudyStatus};
 use qsuite_strategy_compiler::CompileOutcome;
 use qsuite_worker_proto::{
-    BlobRef, ComputeRequest, ComputeResponse, ProtoError, RunBacktestOutput, RunBacktestRequest,
-    RunCryptoBacktestRequest, WireBacktestFactor, WireCryptoBacktestFactor,
+    BlobAttachmentBuilder, BlobRef, ComputeRequest, ComputeResponse, ProtoError, RunBacktestOutput,
+    RunBacktestRequest, RunCryptoBacktestRequest, WireBacktestFactor, WireCryptoBacktestFactor,
 };
 use rust_decimal::Decimal;
 use std::{
@@ -1129,18 +1129,19 @@ impl JobManager {
             .current_segment()
             .filter(|s| s.seq == task.segment_seq)
             .ok_or_else(|| JobsError::Conflict("课题阶段已变更".into()))?;
-        let (plugin_blob, mut blobs) = if include_plugin_bytes {
-            let len = cached
-                .bytes
-                .len()
-                .try_into()
-                .map_err(|_| JobsError::Invalid("plugin too large".into()))?;
-            (Some(BlobRef { offset: 0, len }), cached.bytes)
+        let mut attachments = BlobAttachmentBuilder::new();
+        let plugin_blob = if include_plugin_bytes {
+            Some(
+                attachments
+                    .attach_bytes(&cached.plugin_sha256, &cached.bytes)
+                    .map_err(|e| JobsError::Invalid(format!("plugin blob: {e}")))?,
+            )
         } else {
-            (None, Vec::new())
+            None
         };
         let benchmark = Some(parse(&study.benchmark)?);
-        let mounted_factors = self.mounted_factors(task, &mut blobs)?;
+        let mounted_factors = self.mounted_factors(task, &mut attachments)?;
+        let blobs = attachments.into_bytes();
         let fut = parse_futures_config(request)?;
         Ok(RunBacktestRequest {
             plugin_sha256: cached.plugin_sha256,
@@ -1296,14 +1297,13 @@ impl JobManager {
     fn mounted_factors(
         &self,
         task: &BacktestTaskRecord,
-        blobs: &mut Vec<u8>,
+        attachments: &mut BlobAttachmentBuilder,
     ) -> Result<Vec<WireBacktestFactor>> {
         let store = self.factor_service();
         let mut grouped = BTreeMap::<_, Vec<_>>::new();
         for b in &task.request.factor_bindings {
             grouped.entry(b.factor_id).or_default().push(b.slot.clone());
         }
-        let mut builder = qsuite_worker_proto::BlobAttachmentBuilder::new();
         let mut factors = Vec::with_capacity(grouped.len());
         for (id, slots) in grouped {
             let spec = store
@@ -1312,12 +1312,11 @@ impl JobManager {
             let source = qsuite_worker_proto::pack_wire_factor_source(
                 spec,
                 &self.layout().blobs_dir(),
-                &mut builder,
+                attachments,
             )
             .map_err(|e| JobsError::Invalid(e.to_string()))?;
             factors.push(WireBacktestFactor { slots, source });
         }
-        blobs.extend_from_slice(builder.as_bytes());
         Ok(factors)
     }
 }
@@ -1757,16 +1756,22 @@ mod phase_tests {
 
         // (a) FrozenLastFold uses base model blob and deduplicates extra_exprs.
         use qsuite_worker_proto::WireFactorSource;
-        let mut blobs = Vec::new();
-        let mounted_frozen = manager.mounted_factors(&mk_task(2), &mut blobs).unwrap();
+        let mut attachments = BlobAttachmentBuilder::new();
+        let mounted_frozen = manager
+            .mounted_factors(&mk_task(2), &mut attachments)
+            .unwrap();
         match &mounted_frozen[0].source {
             WireFactorSource::Combine {
                 model_sha256,
+                model_blob,
                 extra_exprs,
                 ts_zscore_col_indices,
                 ..
             } => {
                 assert_eq!(model_sha256, &base_sha);
+                let bytes = model_blob.bytes(attachments.as_bytes()).unwrap();
+                assert_eq!(bytes, base_bytes);
+                assert!(qsuite_worker_proto::verify_blob_sha256(bytes, model_sha256).is_ok());
                 assert!(extra_exprs.is_empty());
                 assert_eq!(ts_zscore_col_indices, &vec![1]);
             }
@@ -1785,7 +1790,7 @@ mod phase_tests {
             .unwrap();
         // (b) Missing segment 2 continuation model returns JobsError::Conflict.
         let err = manager
-            .mounted_factors(&mk_task(2), &mut Vec::new())
+            .mounted_factors(&mk_task(2), &mut BlobAttachmentBuilder::new())
             .unwrap_err();
         assert!(matches!(err, JobsError::Conflict(_)));
 
@@ -1803,20 +1808,323 @@ mod phase_tests {
                 created_at: String::new(),
             })
             .unwrap();
-        let mut blobs2 = Vec::new();
-        let mounted_cont = manager.mounted_factors(&mk_task(2), &mut blobs2).unwrap();
+        let mut attachments2 = BlobAttachmentBuilder::new();
+        let mounted_cont = manager
+            .mounted_factors(&mk_task(2), &mut attachments2)
+            .unwrap();
         match &mounted_cont[0].source {
             WireFactorSource::Combine {
                 model_sha256,
+                model_blob,
                 extra_exprs,
                 ts_zscore_col_indices,
                 ..
             } => {
                 assert_eq!(model_sha256, &seg_sha);
+                let bytes = model_blob.bytes(attachments2.as_bytes()).unwrap();
+                assert_eq!(bytes, seg_bytes);
+                assert!(qsuite_worker_proto::verify_blob_sha256(bytes, model_sha256).is_ok());
                 assert!(extra_exprs.is_empty());
                 assert_eq!(ts_zscore_col_indices, &vec![1]);
             }
             _ => panic!("expected Combine source"),
         }
+    }
+
+    #[test]
+    fn backtest_request_with_plugin_offsets_mounted_model_blobs_and_roundtrips() {
+        use qsuite_factor_service::{
+            CreateStudyInput, HoldoutCombinePolicy, LgbmInputFactorSnapshot, PhaseKind,
+            StudyPhaseBinding, StudySegmentInput,
+        };
+        use qsuite_factor_types::combine::{CombineConfig, LinearMethod, LinearTrainParams};
+        use qsuite_factor_types::gru::GruTrainConfig;
+        use qsuite_storage::{PathSource, StorageLayout};
+        use qsuite_strategy_compiler::CachedPlugin;
+        use qsuite_worker_proto::{
+            MasterToWorker, WireFactorSource, WorkerTargetAbi, verify_blob_sha256,
+        };
+
+        let root = tempfile::tempdir().unwrap();
+        let layout = StorageLayout::new(root.path().join("home"), PathSource::Cli);
+        let blobs_dir = layout.blobs_dir();
+        let manager = JobManager::new(crate::JobsConfig {
+            seed_defaults: false,
+            ..crate::JobsConfig::new(layout)
+        })
+        .unwrap();
+        let fstore = manager.factor_service();
+        let study = fstore
+            .create_study(CreateStudyInput {
+                market: "cn_a",
+                bar_interval: "1d",
+                fee_bps: 0.0,
+                name: "bt-plugin-offset-test",
+                description: "",
+                universe: "all-stock",
+                benchmark: "000300.SH",
+                min_list_days: 0,
+                neutralize: "none",
+                exec_price: "open",
+                ignore_discovery_watermark: true,
+                holdout_policy: HoldoutCombinePolicy::FrozenLastFold,
+                set_default: false,
+                segments: &[StudySegmentInput {
+                    name: "train".into(),
+                    start_date: "2020-01-02".into(),
+                    end_date: Some("2022-12-30".into()),
+                }],
+                phases: &[
+                    StudyPhaseBinding {
+                        phase_kind: PhaseKind::FactorScreening,
+                        segment_seq: 1,
+                    },
+                    StudyPhaseBinding {
+                        phase_kind: PhaseKind::FactorCombine,
+                        segment_seq: 1,
+                    },
+                ],
+            })
+            .unwrap();
+        let checked = qsuite_factor::compile_expr(
+            qsuite_core::MarketDomain::CnA,
+            "[steps]\noutput = 'close'",
+        )
+        .unwrap();
+        let base_factor = match fstore
+            .create_factor(qsuite_factor_service::CreateFactorCmd {
+                market: qsuite_core::MarketDomain::CnA,
+                name: Some("base_expr"),
+                description: None,
+                definition: qsuite_factor_service::FactorDefinition::Expr {
+                    checked: &checked,
+                    parents: &[],
+                },
+                origin: qsuite_factor_service::FactorCreateOrigin::Manual { watermark: None },
+                on_duplicate: qsuite_factor_service::DuplicatePolicy::RejectExisting,
+            })
+            .unwrap()
+        {
+            qsuite_factor_service::CreateFactorOutcome::Created { factor }
+            | qsuite_factor_service::CreateFactorOutcome::ReusedExisting { factor, .. } => factor,
+        };
+        fstore
+            .attach_factor_to_study(
+                study.id,
+                base_factor.id,
+                qsuite_factor_service::StudyFactorOrigin::Manual,
+            )
+            .unwrap();
+
+        let combine_bytes = b"combine-model-blob-payload-bytes";
+        let gru_bytes = b"gru-model-blob-payload-bytes-extra";
+        let combine_sha = qsuite_storage::blobs::put_blob(&blobs_dir, combine_bytes).unwrap();
+        let gru_sha = qsuite_storage::blobs::put_blob(&blobs_dir, gru_bytes).unwrap();
+        let cfg = CombineConfig {
+            linear: Some(LinearTrainParams {
+                method: LinearMethod::EqualRank,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let snap = LgbmInputFactorSnapshot {
+            id: Some(base_factor.id),
+            name: "base_expr".into(),
+            expr_hash: base_factor.expr_hash.clone(),
+            warmup_days: 0,
+            expr_toml: base_factor.expr_toml.clone().unwrap(),
+        };
+        let inputs_json = serde_json::to_string(&vec![snap]).unwrap();
+        let gru_cfg_json = serde_json::to_string(&GruTrainConfig::default()).unwrap();
+
+        let (combine_fid, gru_fid): (i64, i64) = manager
+            .db_pool()
+            .write_tx(|tx| {
+                tx.execute(
+                    "INSERT INTO factors(market,name,expr_toml,expr_hash,kind,source,created_at,updated_at)
+                     VALUES('cn_a','lin_offset',NULL,'h_lin_offset','linear','combine','2022-01-01T00:00:00Z','2022-01-01T00:00:00Z')",
+                    [],
+                )?;
+                let cfid = tx.last_insert_rowid();
+                tx.execute(
+                    "INSERT INTO study_factors(study_id,factor_id,status,origin,added_at,updated_at)
+                     VALUES(?1,?2,'accepted','combined','2022-01-01T00:00:00Z','2022-01-01T00:00:00Z')",
+                    rusqlite::params![study.id, cfid],
+                )?;
+                tx.execute(
+                    "INSERT INTO factor_combine_specs(factor_id,train_universe,train_benchmark,train_min_list_days,train_start_date,train_end_date,combine_config_json,input_factors_json,extra_factors_json,model_blob_sha256,folds_json,feature_importance_json,oos_predicted_cells)
+                     VALUES(?1,'all-stock','000300.SH',0,'2020-01-02','2022-12-30',?2,?3,'[]',?4,'[]','[]',10)",
+                    rusqlite::params![cfid, serde_json::to_string(&cfg).unwrap(), inputs_json, combine_sha],
+                )?;
+
+                tx.execute(
+                    "INSERT INTO factors(market,name,expr_toml,expr_hash,kind,source,created_at,updated_at)
+                     VALUES('cn_a','gru_offset',NULL,'h_gru_offset','gru','gru','2022-01-01T00:00:00Z','2022-01-01T00:00:00Z')",
+                    [],
+                )?;
+                let gfid = tx.last_insert_rowid();
+                tx.execute(
+                    "INSERT INTO study_factors(study_id,factor_id,status,origin,added_at,updated_at)
+                     VALUES(?1,?2,'accepted','combined','2022-01-01T00:00:00Z','2022-01-01T00:00:00Z')",
+                    rusqlite::params![study.id, gfid],
+                )?;
+                tx.execute(
+                    "INSERT INTO factor_gru_specs(factor_id,train_universe,train_benchmark,train_min_list_days,train_start_date,train_end_date,gru_config_json,extra_factors_json,model_blob_sha256,folds_json,oos_predicted_cells,factor_set_id)
+                     VALUES(?1,'all-stock','000300.SH',0,'2020-01-02','2022-12-30',?2,'[]',?3,'[]',10,NULL)",
+                    rusqlite::params![gfid, gru_cfg_json, gru_sha],
+                )?;
+                Ok::<_, rusqlite::Error>((cfid, gfid))
+            })
+            .unwrap();
+
+        let task = BacktestTaskRecord {
+            id: 7,
+            task_id: 7,
+            study_id: study.id,
+            segment_seq: 1,
+            source_run_id: None,
+            name: None,
+            strategy_id: 1,
+            strategy_name: "s".into(),
+            strategy_build_id: 1,
+            build_seq: 1,
+            build_source_sha256: "0".repeat(64),
+            status: BacktestTaskStatus::Running,
+            request: BacktestTaskRequest {
+                factor_bindings: vec![
+                    qsuite_backtest_store::BacktestFactorBinding {
+                        slot: "alpha_combine".into(),
+                        factor_id: combine_fid,
+                        factor_name: Some("lin_offset".into()),
+                        factor_kind: "linear".into(),
+                    },
+                    qsuite_backtest_store::BacktestFactorBinding {
+                        slot: "alpha_gru".into(),
+                        factor_id: gru_fid,
+                        factor_name: Some("gru_offset".into()),
+                        factor_kind: "gru".into(),
+                    },
+                ],
+                ..BacktestTaskRequest::default()
+            },
+            run_id: None,
+            error_message: None,
+            stage: None,
+            progress_done: None,
+            progress_total: None,
+            timing: None,
+            created_at: String::new(),
+            started_at: None,
+            finished_at: None,
+            updated_at: String::new(),
+        };
+
+        let plugin_bytes = b"\x7fELF-fake-strategy-plugin-binary-payload".to_vec();
+        let plugin_sha = qsuite_worker_proto::sha256_hex(&plugin_bytes);
+        let cached = CachedPlugin {
+            target_abi: WorkerTargetAbi::current(),
+            plugin_sha256: plugin_sha.clone(),
+            bytes: plugin_bytes.clone(),
+            recompiled: true,
+        };
+
+        // Case A: include_plugin_bytes = true shifts mounted model offsets past plugin_blob.
+        let req = manager
+            .backtest_request_with_plugin(&task, cached.clone(), true)
+            .unwrap();
+        assert_eq!(
+            req.plugin_blob,
+            Some(BlobRef {
+                offset: 0,
+                len: plugin_bytes.len() as u32,
+            })
+        );
+        let frame = MasterToWorker::Request {
+            req_id: 1,
+            manifest_id: None,
+            estimated_core_secs: None,
+            payload: ComputeRequest::RunBacktest(Box::new(req)),
+        }
+        .encode()
+        .unwrap();
+        let MasterToWorker::Request {
+            payload: ComputeRequest::RunBacktest(decoded),
+            ..
+        } = MasterToWorker::decode(&frame).unwrap()
+        else {
+            panic!("expected decoded RunBacktest request");
+        };
+        let dec_plugin = decoded.plugin_blob.unwrap().bytes(&decoded.blobs).unwrap();
+        assert_eq!(dec_plugin, plugin_bytes.as_slice());
+        assert!(verify_blob_sha256(dec_plugin, &decoded.plugin_sha256).is_ok());
+
+        for mounted in &decoded.mounted_factors {
+            match &mounted.source {
+                WireFactorSource::Combine {
+                    model_sha256,
+                    model_blob,
+                    ..
+                } => {
+                    assert!(model_blob.offset as usize >= plugin_bytes.len());
+                    let bytes = model_blob.bytes(&decoded.blobs).unwrap();
+                    assert!(verify_blob_sha256(bytes, model_sha256).is_ok());
+                    assert_eq!(bytes, combine_bytes);
+                }
+                WireFactorSource::Gru {
+                    model_sha256,
+                    model_blob,
+                    ..
+                } => {
+                    assert!(model_blob.offset as usize >= plugin_bytes.len());
+                    let bytes = model_blob.bytes(&decoded.blobs).unwrap();
+                    assert!(verify_blob_sha256(bytes, model_sha256).is_ok());
+                    assert_eq!(bytes, gru_bytes);
+                }
+                other => panic!("unexpected factor source: {other:?}"),
+            }
+        }
+
+        // Case B: include_plugin_bytes = false starts mounted model blobs at offset 0.
+        let req_warm = manager
+            .backtest_request_with_plugin(&task, cached.clone(), false)
+            .unwrap();
+        assert!(req_warm.plugin_blob.is_none());
+        let first_offset = match &req_warm.mounted_factors[0].source {
+            WireFactorSource::Combine { model_blob, .. }
+            | WireFactorSource::Gru { model_blob, .. } => model_blob.offset,
+            other => panic!("unexpected factor source: {other:?}"),
+        };
+        assert_eq!(first_offset, 0);
+        for mounted in &req_warm.mounted_factors {
+            match &mounted.source {
+                WireFactorSource::Combine {
+                    model_sha256,
+                    model_blob,
+                    ..
+                } => {
+                    let bytes = model_blob.bytes(&req_warm.blobs).unwrap();
+                    assert!(verify_blob_sha256(bytes, model_sha256).is_ok());
+                    assert_eq!(bytes, combine_bytes);
+                }
+                WireFactorSource::Gru {
+                    model_sha256,
+                    model_blob,
+                    ..
+                } => {
+                    let bytes = model_blob.bytes(&req_warm.blobs).unwrap();
+                    assert!(verify_blob_sha256(bytes, model_sha256).is_ok());
+                    assert_eq!(bytes, gru_bytes);
+                }
+                other => panic!("unexpected factor source: {other:?}"),
+            }
+        }
+
+        // Case C: corrupted plugin_sha256 is rejected during packing.
+        let mut bad_cached = cached;
+        bad_cached.plugin_sha256 = "0".repeat(64);
+        assert!(matches!(
+            manager.backtest_request_with_plugin(&task, bad_cached, true),
+            Err(JobsError::Invalid(_))
+        ));
     }
 }

@@ -91,6 +91,17 @@ impl BlobAttachmentBuilder {
         }
     }
 
+    pub fn from_prefix(prefix: Vec<u8>) -> Result<Self, ProtoError> {
+        if prefix.len() > MAX_MESSAGE_BYTES {
+            return Err(ProtoError::TooLarge);
+        }
+        Ok(Self {
+            blobs: prefix,
+            index: std::collections::HashMap::new(),
+            max_bytes: MAX_MESSAGE_BYTES,
+        })
+    }
+
     pub fn len(&self) -> usize {
         self.blobs.len()
     }
@@ -570,6 +581,60 @@ mod tests {
         assert!(matches!(
             decode_frame::<()>(&f),
             Err(ProtoError::Invalid(_))
+        ));
+    }
+
+    #[test]
+    fn blob_attachment_builder_from_prefix_offsets_and_bounds() {
+        let prefix = b"fake-plugin-so-prefix".to_vec();
+        let mut b = BlobAttachmentBuilder::from_prefix(prefix.clone()).unwrap();
+        assert_eq!(b.len(), prefix.len());
+        assert!(!b.is_empty());
+        assert_eq!(b.as_bytes(), prefix.as_slice());
+
+        let m1 = b"model-blob-one";
+        let sha1 = sha256_hex(m1);
+        let r1 = b.attach_bytes(&sha1, m1).unwrap();
+        assert_eq!(
+            r1,
+            BlobRef {
+                offset: prefix.len() as u32,
+                len: m1.len() as u32,
+            }
+        );
+        assert_eq!(r1.bytes(b.as_bytes()).unwrap(), m1);
+        assert!(verify_blob_sha256(r1.bytes(b.as_bytes()).unwrap(), &sha1).is_ok());
+
+        let r1_dup = b.attach_bytes(&sha1, m1).unwrap();
+        assert_eq!(r1_dup, r1);
+        assert_eq!(b.len(), prefix.len() + m1.len());
+
+        let m2 = b"model-blob-two-longer";
+        let sha2 = sha256_hex(m2);
+        let r2 = b.attach_bytes(&sha2, m2).unwrap();
+        assert_eq!(
+            r2,
+            BlobRef {
+                offset: (prefix.len() + m1.len()) as u32,
+                len: m2.len() as u32,
+            }
+        );
+        assert_eq!(r2.bytes(b.as_bytes()).unwrap(), m2);
+        assert!(verify_blob_sha256(r2.bytes(b.as_bytes()).unwrap(), &sha2).is_ok());
+
+        let raw = b.into_bytes();
+        assert_eq!(&raw[..prefix.len()], prefix.as_slice());
+        assert_eq!(r1.bytes(&raw).unwrap(), m1);
+        assert_eq!(r2.bytes(&raw).unwrap(), m2);
+
+        assert!(matches!(
+            BlobAttachmentBuilder::from_prefix(vec![0u8; MAX_MESSAGE_BYTES + 1]),
+            Err(ProtoError::TooLarge)
+        ));
+        let mut full = BlobAttachmentBuilder::from_prefix(vec![0u8; MAX_MESSAGE_BYTES]).unwrap();
+        assert!(matches!(
+            full.attach_bytes(&sha256_hex(b"x"), b"x"),
+            Err(ProtoError::TooLarge)
         ));
     }
 }
