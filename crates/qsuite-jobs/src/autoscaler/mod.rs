@@ -275,6 +275,8 @@ struct State {
     first_seen: HashMap<String, Instant>,
     seen_connected: HashSet<String>,
     unconnected_since: HashMap<String, Instant>,
+    known_instance_names: HashMap<String, HashSet<String>>,
+    recently_vanished_names: HashMap<String, Instant>,
 
     pending: HashMap<String, CloudInstance>,
     backoff: LaunchBackoff,
@@ -347,6 +349,8 @@ impl CloudAutoscaler {
                 first_seen: Default::default(),
                 seen_connected: Default::default(),
                 unconnected_since: Default::default(),
+                known_instance_names: Default::default(),
+                recently_vanished_names: Default::default(),
                 policy: Default::default(),
                 pending: Default::default(),
                 backoff: Default::default(),
@@ -836,6 +840,7 @@ struct Plan {
 }
 
 const CONCENTRATE_HORIZON_SECS: u64 = 15;
+const VANISHED_OFFLINE_CLEAR_WINDOW: Duration = Duration::from_secs(300);
 impl State {
     fn plan(
         &mut self,
@@ -894,6 +899,40 @@ impl State {
                 ),
             })
             .collect();
+        let mut live_names = HashSet::new();
+        for node in &nodes {
+            let names = self
+                .known_instance_names
+                .entry(node.inst.instance_id.clone())
+                .or_default();
+            for candidate in [
+                node.inst.host_name.as_str(),
+                node.inst.instance_name.as_str(),
+            ]
+            .into_iter()
+            .chain(node.worker.map(|w| w.hello.name.as_str()))
+            {
+                if !candidate.is_empty() {
+                    names.insert(candidate.to_owned());
+                    live_names.insert(candidate.to_owned());
+                }
+            }
+        }
+        self.known_instance_names.retain(|id, names| {
+            if ids.contains(id.as_str()) {
+                true
+            } else {
+                for name in names.drain() {
+                    self.recently_vanished_names.insert(name, now);
+                }
+                false
+            }
+        });
+        self.recently_vanished_names.retain(|name, at| {
+            !live_names.contains(name) && now.duration_since(*at) <= VANISHED_OFFLINE_CLEAR_WINDOW
+        });
+        let clear_names: HashSet<String> = self.recently_vanished_names.keys().cloned().collect();
+        cluster.clear_offline_worker_names(&clear_names);
         for op in pending_ops {
             if op.op_kind == "delete"
                 && let Some(id) = &op.cloud_instance_id
@@ -1491,6 +1530,8 @@ pub(crate) fn plan_four_workers(cfg: &JobsConfig, cluster: &WorkerCluster) -> Au
         first_seen: Default::default(),
         seen_connected: Default::default(),
         unconnected_since: Default::default(),
+        known_instance_names: Default::default(),
+        recently_vanished_names: Default::default(),
         policy: Default::default(),
         pending: Default::default(),
         backoff: Default::default(),
@@ -1508,4 +1549,151 @@ pub(crate) fn plan_four_workers(cfg: &JobsConfig, cluster: &WorkerCluster) -> Au
         .collect();
     state.plan(cfg, cluster, &[], instances);
     state.snapshot
+}
+
+#[test]
+fn vanished_cloud_instances_clear_offline_worker_alerts_in_both_orders() {
+    use qsuite_storage::{PathSource, StorageLayout, sqlite::SqlitePool};
+    use std::sync::Arc;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = JobsConfig::new(StorageLayout::new(dir.path().into(), PathSource::Derived));
+    cfg.worker.local_enabled = false;
+    let pool = SqlitePool::open_with_init(
+        dir.path().join("autoscaler_offline.db"),
+        &Default::default(),
+        1,
+        qsuite_storage::tasks::migrate_task_schema,
+    )
+    .unwrap();
+    let cluster = WorkerCluster::new(&cfg, pool, Arc::default()).unwrap();
+
+    let mut state = State {
+        snapshot: AutoscalerSnapshot {
+            state_version: 1,
+            release_pending: false,
+            configured: true,
+            settings: AutoscalerRuntimeSettings::default(),
+            defaults: Default::default(),
+            provider: None,
+            desired_instances: 0,
+            demand_cores: 0,
+            decision: Default::default(),
+            release_summary: None,
+            instances: vec![],
+            last_action: None,
+            last_error: None,
+        },
+        release_all: false,
+        reconnect_until: None,
+        managed_workers: vec![],
+        draining_ids: Default::default(),
+        first_seen: Default::default(),
+        seen_connected: Default::default(),
+        unconnected_since: Default::default(),
+        known_instance_names: Default::default(),
+        recently_vanished_names: Default::default(),
+        policy: Default::default(),
+        pending: Default::default(),
+        backoff: Default::default(),
+        last_audited_decision: None,
+    };
+
+    let inst = |id: &str, host: &str| CloudInstance {
+        instance_id: id.into(),
+        host_name: host.into(),
+        instance_name: format!("ecs-{host}"),
+        status: "Running".into(),
+        ..Default::default()
+    };
+
+    // Empty set clear is a no-op.
+    {
+        let mut obs = cluster.observations.lock().unwrap();
+        obs.offline.insert(999, "static-worker".into());
+    }
+    cluster.clear_offline_worker_names(&HashSet::new());
+    assert!(
+        cluster
+            .observations
+            .lock()
+            .unwrap()
+            .offline
+            .contains_key(&999)
+    );
+
+    // 1. Still-running cloud instance keeps its offline alert.
+    state.plan(
+        &cfg,
+        &cluster,
+        &[],
+        vec![
+            inst("i-1", "qsuite-worker-a1"),
+            inst("i-2", "qsuite-worker-b2"),
+        ],
+    );
+    cluster
+        .observations
+        .lock()
+        .unwrap()
+        .offline
+        .insert(101, "qsuite-worker-a1".into());
+    state.plan(
+        &cfg,
+        &cluster,
+        &[],
+        vec![
+            inst("i-1", "qsuite-worker-a1"),
+            inst("i-2", "qsuite-worker-b2"),
+        ],
+    );
+    {
+        let obs = cluster.observations.lock().unwrap();
+        assert!(obs.offline.contains_key(&101));
+        assert!(obs.offline.contains_key(&999));
+    }
+
+    // 2. Disconnect-before-vanish clears i-1's offline alert; i-2 vanishes before heartbeat timeout.
+    state.plan(&cfg, &cluster, &[], vec![]);
+    {
+        let obs = cluster.observations.lock().unwrap();
+        assert!(!obs.offline.contains_key(&101));
+        assert!(obs.offline.contains_key(&999));
+    }
+
+    // 3. Vanish-before-heartbeat-timeout clears i-2's delayed offline alert on the next reconcile.
+    cluster
+        .observations
+        .lock()
+        .unwrap()
+        .offline
+        .insert(102, "qsuite-worker-b2".into());
+    state.plan(&cfg, &cluster, &[], vec![]);
+    {
+        let obs = cluster.observations.lock().unwrap();
+        assert!(!obs.offline.contains_key(&102));
+        assert!(obs.offline.contains_key(&999));
+    }
+
+    // 4. Entries older than VANISHED_OFFLINE_CLEAR_WINDOW expire cleanly.
+    let expired = Instant::now()
+        .checked_sub(VANISHED_OFFLINE_CLEAR_WINDOW + Duration::from_secs(1))
+        .unwrap();
+    state
+        .recently_vanished_names
+        .insert("qsuite-worker-expired".into(), expired);
+    state.plan(&cfg, &cluster, &[], vec![]);
+    assert!(
+        !state
+            .recently_vanished_names
+            .contains_key("qsuite-worker-expired")
+    );
+    assert!(
+        cluster
+            .observations
+            .lock()
+            .unwrap()
+            .offline
+            .contains_key(&999)
+    );
 }
