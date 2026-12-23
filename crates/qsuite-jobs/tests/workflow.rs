@@ -4433,4 +4433,157 @@ async fn gp_run_manager_lifecycle_and_model_stats_metrics() {
             .iter()
             .any(|s| s.currency == "CORE_H" && s.job_count == 1)
     );
+
+    // Second running GP run exercises pause/resume (including mismatched arena guards).
+    let mut cfg2 = qsuite_factor_types::gp::GpMineConfig {
+        name: "mgr_gp_pr".into(),
+        ..Default::default()
+    };
+    cfg2.evolution.population_size = 12;
+    cfg2.evolution.generations = 2;
+    let run2 = manager
+        .start_range_gp_run_for_actor(
+            &qsuite_jobs::TaskActor::Admin,
+            arena.name.clone(),
+            qsuite_jobs::StartGpRun {
+                name: Some("mgr_gp_pr".into()),
+                config: cfg2,
+            },
+        )
+        .await
+        .unwrap();
+    manager
+        .factor_service()
+        .write_tx(|tx| {
+            tx.execute(
+                "UPDATE tasks SET status='running', state_version=state_version+1, updated_at='2026-01-01T00:00:00Z' WHERE task_id=?1",
+                [run2.task_id],
+            )?;
+            Ok::<_, qsuite_factor_service::FactorServiceError>(())
+        })
+        .unwrap();
+    assert!(matches!(
+        manager
+            .pause_range_gp_run_for_actor(
+                &qsuite_jobs::TaskActor::Admin,
+                crypto_arena.name.clone(),
+                run2.task_id
+            )
+            .await,
+        Err(JobsError::NotFound(_))
+    ));
+    let pausing = manager
+        .pause_range_gp_run_for_actor(
+            &qsuite_jobs::TaskActor::Admin,
+            arena.name.clone(),
+            run2.task_id,
+        )
+        .await
+        .unwrap();
+    assert_eq!(pausing.task_id, run2.task_id);
+    manager
+        .factor_service()
+        .write_tx(|tx| {
+            tx.execute(
+                "UPDATE tasks SET status='paused', state_version=state_version+1, updated_at='2026-01-01T00:00:01Z' WHERE task_id=?1",
+                [run2.task_id],
+            )?;
+            Ok::<_, qsuite_factor_service::FactorServiceError>(())
+        })
+        .unwrap();
+    assert!(matches!(
+        manager
+            .resume_range_gp_run_for_actor(
+                &qsuite_jobs::TaskActor::Admin,
+                crypto_arena.name.clone(),
+                run2.task_id
+            )
+            .await,
+        Err(JobsError::NotFound(_))
+    ));
+    let resumed = manager
+        .resume_range_gp_run_for_actor(
+            &qsuite_jobs::TaskActor::Admin,
+            arena.name.clone(),
+            run2.task_id,
+        )
+        .await
+        .unwrap();
+    assert_eq!(resumed.task_id, run2.task_id);
+}
+
+#[test]
+fn apply_jobs_v19_supports_legacy_mining_ranges_schema() {
+    let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+    conn.execute_batch(
+        "CREATE TABLE mining_ranges (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            market TEXT NOT NULL,
+            bar_interval TEXT NOT NULL,
+            fee_bps REAL NOT NULL,
+            name TEXT NOT NULL,
+            description TEXT NOT NULL,
+            universe TEXT NOT NULL,
+            benchmark TEXT NOT NULL,
+            min_list_days INTEGER NOT NULL,
+            neutralize TEXT NOT NULL,
+            exec_price TEXT NOT NULL,
+            start_date TEXT NOT NULL,
+            end_date TEXT NOT NULL,
+            status TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        CREATE TABLE mining_range_factors (range_id INTEGER, factor_id INTEGER, eval_id INTEGER);
+        CREATE TABLE mining_runs (id INTEGER PRIMARY KEY, mining_range_id INTEGER);
+        CREATE TABLE mining_attempts (run_id INTEGER, round_no INTEGER, factor_id INTEGER, outcome TEXT);
+        CREATE TABLE factor_evals (id INTEGER PRIMARY KEY, fitness REAL);
+        CREATE TABLE gru_mining_runs (task_id INTEGER PRIMARY KEY, mining_range_id INTEGER);
+        CREATE TABLE tasks (task_id INTEGER PRIMARY KEY, kind TEXT NOT NULL, study_id INTEGER);
+        CREATE TABLE llm_models (id INTEGER PRIMARY KEY);
+        CREATE TABLE jobs (
+            task_id INTEGER PRIMARY KEY,
+            kind TEXT NOT NULL DEFAULT 'mining',
+            study_id INTEGER,
+            model_id INTEGER,
+            pricing_model TEXT NOT NULL DEFAULT 'm',
+            reasoning_effort TEXT,
+            currency TEXT NOT NULL DEFAULT 'CNY',
+            max_cost_per_factor TEXT NOT NULL DEFAULT '1',
+            window_secs INTEGER NOT NULL DEFAULT 60,
+            max_total_cost TEXT,
+            max_total_output_tokens INTEGER,
+            config_toml TEXT NOT NULL DEFAULT '',
+            total_cost TEXT NOT NULL DEFAULT '0',
+            total_rounds INTEGER NOT NULL DEFAULT 0,
+            total_generated INTEGER NOT NULL DEFAULT 0,
+            total_accepted INTEGER NOT NULL DEFAULT 0,
+            total_fitness REAL DEFAULT 0,
+            total_output_tokens INTEGER NOT NULL DEFAULT 0,
+            active_ms INTEGER NOT NULL DEFAULT 0,
+            waves_completed INTEGER NOT NULL DEFAULT 0,
+            consecutive_failures INTEGER NOT NULL DEFAULT 0,
+            current_run_id INTEGER
+        );
+        INSERT INTO tasks(task_id, kind, study_id) VALUES (1, 'mining', 1);
+        INSERT INTO jobs(task_id) VALUES (1);",
+    )
+    .unwrap();
+    let tx = conn.transaction().unwrap();
+    qsuite_jobs::store::apply_jobs_v19(&tx).unwrap();
+    tx.commit().unwrap();
+    let baseline: String = conn
+        .query_row("SELECT name FROM mining_ranges WHERE id=1", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(baseline, "legacy_baseline_range");
+    let view_exists: bool = conn
+        .prepare(
+            "SELECT 1 FROM sqlite_schema WHERE type='view' AND name='accepted_attempt_fitness'",
+        )
+        .unwrap()
+        .exists([])
+        .unwrap();
+    assert!(view_exists);
 }

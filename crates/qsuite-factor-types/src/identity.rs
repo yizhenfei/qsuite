@@ -527,5 +527,50 @@ mod tests {
             end_date: d1,
         };
         assert!(cfg.validate().is_err());
+
+        let stock_entry = CurationAnchorRunEntry {
+            start_date: d1,
+            end_date: d2,
+            fp_config_hash: Some("h_stock".into()),
+        };
+        let etf_entry = CurationAnchorRunEntry {
+            start_date: d1,
+            end_date: d2,
+            fp_config_hash: None,
+        };
+        let crypto_entry = CurationAnchorRunEntry {
+            start_date: TradeDate::from_ymd(2022, 1, 1).unwrap(),
+            end_date: d2,
+            fp_config_hash: None,
+        };
+        assert_eq!(stock_entry.range(), "2021-01-04..2024-12-31");
+        let empty = CurationRunAnchorConfig::default();
+        assert_eq!(empty.primary_range(), None);
+        let only_etf = CurationRunAnchorConfig {
+            etf: Some(etf_entry.clone()),
+            ..Default::default()
+        };
+        assert_eq!(
+            only_etf.primary_range().as_deref(),
+            Some("2021-01-04..2024-12-31")
+        );
+        let crypto_and_etf = CurationRunAnchorConfig {
+            etf: Some(etf_entry),
+            crypto: Some(crypto_entry.clone()),
+            ..Default::default()
+        };
+        assert_eq!(
+            crypto_and_etf.primary_range().as_deref(),
+            Some("2022-01-01..2024-12-31")
+        );
+        let all_three = CurationRunAnchorConfig {
+            stock: Some(stock_entry),
+            etf: None,
+            crypto: Some(crypto_entry),
+        };
+        assert_eq!(
+            all_three.primary_range().as_deref(),
+            Some("2021-01-04..2024-12-31")
+        );
     }
 }

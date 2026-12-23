@@ -11925,3 +11925,255 @@ fn lgbm_runs_gru_and_gp_seed_error_paths() {
         .unwrap();
     assert_eq!(explicit, all_seeds);
 }
+
+#[test]
+fn time_series_arena_eval_and_standalone_gru_paths() {
+    let f = Fixture::new();
+    let svc = &f.store;
+    let crypto_arena = svc
+        .create_mining_arena(CreateMiningArenaInput {
+            market: "crypto",
+            bar_interval: "1h",
+            fee_bps: 5.0,
+            name: "ts_crypto_arena",
+            description: "",
+            universe: "BTCUSDT-PERP.BINANCE",
+            benchmark: "BTCUSDT.BINANCE",
+            min_list_days: 0,
+            neutralize: "none",
+            exec_price: "open",
+            start_date: "2024-01-01",
+            end_date: "2024-12-31",
+        })
+        .unwrap();
+    let cn_arena = svc
+        .create_mining_arena(CreateMiningArenaInput {
+            market: "cn_a",
+            bar_interval: "1d",
+            fee_bps: 0.0,
+            name: "ts_cn_arena",
+            description: "",
+            universe: "all-stock",
+            benchmark: "000300.SH",
+            min_list_days: 60,
+            neutralize: "sector",
+            exec_price: "open",
+            start_date: "2024-01-01",
+            end_date: "2024-12-31",
+        })
+        .unwrap();
+    let crypto_checked =
+        qsuite_factor::compile_expr(qsuite_core::MarketDomain::Crypto, "[steps]\noutput='close'")
+            .unwrap();
+    let ts_report = qsuite_factor_types::eval::TimeSeriesEvalReport {
+        expr_hash: crypto_checked.expr_hash.clone(),
+        eval_config_hash: "ts_arena_cfg".into(),
+        interval: "1h".into(),
+        instruments: vec!["BTCUSDT-PERP.BINANCE".into()],
+        position_mode: qsuite_factor_types::eval::TimeSeriesPositionMode::LongShort,
+        fee_bps: 5.0,
+        start_time_ms: 1_704_067_200_000, // 2024-01-01T00:00:00Z
+        end_time_ms: 1_706_745_600_000,   // 2024-02-01T00:00:00Z
+        data_cutoff_time_ms: 1_706_745_600_000,
+        metrics: qsuite_factor_types::eval::TimeSeriesEvalMetrics {
+            bars: 744,
+            days: 31.0,
+            total_net_return: 0.12,
+            total_gross_return: 0.15,
+            total_funding_drag: 0.01,
+            total_fee_drag: 0.02,
+            ann_net_return: 1.4,
+            net_sharpe: Some(1.85),
+            gross_sharpe: Some(2.1),
+            net_sortino: Some(2.4),
+            net_calmar: Some(3.2),
+            max_drawdown: 0.08,
+            max_dd_duration_days: 5.0,
+            profit_factor: Some(1.6),
+            net_bps_per_turnover: Some(12.0),
+            daily_turnover: 0.4,
+            long_net_sharpe: Some(1.2),
+            long_net_return: 0.07,
+            short_net_sharpe: Some(1.1),
+            short_net_return: 0.05,
+            benchmark_net_return: 0.04,
+            excess_vs_hodl: 0.08,
+            positive_subperiod_ratio: 0.75,
+            worst_subperiod_sharpe: Some(0.5),
+            active_exposure_ratio: 0.9,
+            valid_coverage_ratio: 1.0,
+            first_valid_time_ms: Some(1_704_067_200_000),
+            signal_half_life_bars: Some(4.0),
+            bankrupted: false,
+            bankruptcy_time_ms: None,
+        },
+        subperiods: Vec::new(),
+        daily_curve: Vec::new(),
+    };
+    let saved = svc
+        .arenas()
+        .save_mined_factor(SaveMinedFactorCmd {
+            arena_id: crypto_arena.id,
+            factor: CreateFactorCmd {
+                market: qsuite_core::MarketDomain::Crypto,
+                name: Some("ts_arena_f"),
+                description: None,
+                definition: FactorDefinition::Expr {
+                    checked: &crypto_checked,
+                    parents: &[],
+                },
+                origin: FactorCreateOrigin::Mined {
+                    source: MinedFactorSource::Llm,
+                    source_model: Some("m1"),
+                    arena_id: crypto_arena.id,
+                },
+                on_duplicate: DuplicatePolicy::ReuseOriented,
+            },
+            eval: EvalReportPayload::TimeSeries(&ts_report),
+            fingerprint: None,
+            status: MiningArenaFactorStatus::Accepted,
+            status_note: None,
+        })
+        .unwrap();
+    assert!(saved.eval_id > 0);
+    assert_eq!(saved.factor.status, FactorStatus::Accepted);
+
+    // Non-crypto arena, invalid epoch ms, and mismatched expr_hash errors.
+    assert!(matches!(
+        svc.save_time_series_eval_in_arena(cn_arena.id, "ts_arena_f", &ts_report),
+        Err(FactorServiceError::InvalidInput(_))
+    ));
+    let mut bad_epoch = ts_report.clone();
+    bad_epoch.start_time_ms = i64::MAX;
+    assert!(matches!(
+        svc.save_time_series_eval_in_arena(crypto_arena.id, "ts_arena_f", &bad_epoch),
+        Err(FactorServiceError::InvalidInput(_))
+    ));
+    let mut bad_hash = ts_report;
+    bad_hash.expr_hash = "0".repeat(64);
+    assert!(matches!(
+        svc.save_time_series_eval_in_arena(crypto_arena.id, "ts_arena_f", &bad_hash),
+        Err(FactorServiceError::Storage(_))
+    ));
+
+    // StandaloneGru validation & collision branches in register.rs.
+    let gru_cfg = qsuite_factor_types::gru::GruTrainConfig::default();
+    let blob_sha = qsuite_factor_types::BlobSha256::new("a".repeat(64)).unwrap();
+    let make_gru_spec = || StandaloneGruSpecInput {
+        train_universe: "all-stock",
+        train_benchmark: "000300.SH",
+        train_min_list_days: 60,
+        train_start_date: "2024-01-01",
+        train_end_date: "2024-12-31",
+        gru_config: &gru_cfg,
+        extra_factors: &[],
+        folds: &[],
+        oos_predicted_cells: 16,
+    };
+    assert!(matches!(
+        svc.create_factor(CreateFactorCmd {
+            market: qsuite_core::MarketDomain::CnA,
+            name: None,
+            description: None,
+            definition: FactorDefinition::StandaloneGru {
+                spec_hash: "gru_manual_err",
+                spec: make_gru_spec(),
+                model_blob_sha256: &blob_sha,
+            },
+            origin: FactorCreateOrigin::Manual { watermark: None },
+            on_duplicate: DuplicatePolicy::RejectExisting,
+        }),
+        Err(FactorServiceError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        svc.create_factor(CreateFactorCmd {
+            market: qsuite_core::MarketDomain::CnA,
+            name: None,
+            description: None,
+            definition: FactorDefinition::StandaloneGru {
+                spec_hash: "gru_mkt_err",
+                spec: make_gru_spec(),
+                model_blob_sha256: &blob_sha,
+            },
+            origin: FactorCreateOrigin::Mined {
+                source: MinedFactorSource::Gru,
+                source_model: Some("gru_v1"),
+                arena_id: crypto_arena.id,
+            },
+            on_duplicate: DuplicatePolicy::ReuseOriented,
+        }),
+        Err(FactorServiceError::InvalidInput(_))
+    ));
+    let cn_checked =
+        qsuite_factor::compile_expr(qsuite_core::MarketDomain::CnA, "[steps]\noutput='high'")
+            .unwrap();
+    let expr_id = match svc
+        .create_factor(CreateFactorCmd {
+            market: qsuite_core::MarketDomain::CnA,
+            name: Some("collide_expr"),
+            description: None,
+            definition: FactorDefinition::Expr {
+                checked: &cn_checked,
+                parents: &[],
+            },
+            origin: FactorCreateOrigin::Manual { watermark: None },
+            on_duplicate: DuplicatePolicy::RejectExisting,
+        })
+        .unwrap()
+    {
+        CreateFactorOutcome::Created { factor } => factor.id,
+        CreateFactorOutcome::ReusedExisting { factor, .. } => factor.id,
+    };
+    assert!(matches!(
+        svc.create_factor(CreateFactorCmd {
+            market: qsuite_core::MarketDomain::CnA,
+            name: None,
+            description: None,
+            definition: FactorDefinition::StandaloneGru {
+                spec_hash: &cn_checked.expr_hash,
+                spec: make_gru_spec(),
+                model_blob_sha256: &blob_sha,
+            },
+            origin: FactorCreateOrigin::Mined {
+                source: MinedFactorSource::Gru,
+                source_model: Some("gru_v1"),
+                arena_id: cn_arena.id,
+            },
+            on_duplicate: DuplicatePolicy::ReuseOriented,
+        }),
+        Err(FactorServiceError::DuplicateFactor {
+            existing_id,
+            equivalence: qsuite_factor::ExprEquivalence::Exact,
+        }) if existing_id == expr_id
+    ));
+
+    // Empty check_candidates + update rename + unregistered finalize_status_in error.
+    assert!(
+        svc.arenas()
+            .check_candidates(cn_arena.id, &[], false)
+            .unwrap()
+            .is_empty()
+    );
+    let renamed = svc
+        .arenas()
+        .update(
+            "ts_cn_arena",
+            UpdateMiningArenaInput {
+                name: Some("ts_cn_arena_renamed"),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(renamed.arena.name, "ts_cn_arena_renamed");
+    assert!(matches!(
+        svc.write_tx(|tx| MiningArenaService::finalize_factor_status_in(
+            tx,
+            cn_arena.id,
+            expr_id,
+            MiningArenaFactorStatus::Accepted,
+            None,
+            None,
+        )),
+        Err(FactorServiceError::NotFound(_))
+    ));
+}

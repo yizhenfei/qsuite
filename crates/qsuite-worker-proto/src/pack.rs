@@ -317,11 +317,124 @@ mod tests {
                 train_min_list_days: 60,
                 gru_config: qsuite_factor_types::gru::GruTrainConfig::default(),
                 extra_factors: Vec::new(),
-                model_blob_sha256: dummy_sha,
+                model_blob_sha256: dummy_sha.clone(),
             },
             dir.path(),
             &mut attachments,
         );
         assert!(matches!(bad_gru_bench, Err(ProtoError::Config(_))));
+
+        // Valid Combine & Gru packing attach model blobs and map extra_factors cleanly.
+        let ok_combine = pack_wire_factor_source(
+            FactorSourceSpec::Combine {
+                factor_id: 5,
+                model_kind: qsuite_factor_types::combine::CombineModelKind::Linear,
+                preprocess: qsuite_factor_types::combine::FeaturePreprocess::None,
+                sampling: Default::default(),
+                signal_ema_halflife: None,
+                winsor_clip_sigma: None,
+                train_universe: "all-stock".into(),
+                train_benchmark: "000300.SH".into(),
+                train_min_list_days: 60,
+                input_exprs: Vec::new(),
+                extra_exprs: Vec::new(),
+                ts_norm_window: None,
+                ts_zscore_col_indices: Vec::new(),
+                model_blob_sha256: dummy_sha.clone(),
+            },
+            dir.path(),
+            &mut attachments,
+        )
+        .unwrap();
+        assert!(matches!(ok_combine, WireFactorSource::Combine { .. }));
+        let ok_gru = pack_wire_factor_source(
+            FactorSourceSpec::Gru {
+                factor_id: 6,
+                spec_hash: "sh".into(),
+                train_universe: "all-stock".into(),
+                train_benchmark: "000300.SH".into(),
+                train_min_list_days: 60,
+                gru_config: qsuite_factor_types::gru::GruTrainConfig::default(),
+                extra_factors: vec![qsuite_factor_types::FactorSourceExtraInput {
+                    id: Some(11),
+                    name: "ex".into(),
+                    expr_toml: "[steps]\noutput='close'".into(),
+                }],
+                model_blob_sha256: dummy_sha.clone(),
+            },
+            dir.path(),
+            &mut attachments,
+        )
+        .unwrap();
+        assert!(matches!(
+            ok_gru,
+            WireFactorSource::Gru { extra_factors, .. } if extra_factors.len() == 1 && extra_factors[0].id == Some(11)
+        ));
+
+        // Bad train_benchmark on Combine & bad train_universe on Gru return Config errors.
+        let bad_comb_bench = pack_wire_factor_source(
+            FactorSourceSpec::Combine {
+                factor_id: 7,
+                model_kind: qsuite_factor_types::combine::CombineModelKind::Linear,
+                preprocess: qsuite_factor_types::combine::FeaturePreprocess::None,
+                sampling: Default::default(),
+                signal_ema_halflife: None,
+                winsor_clip_sigma: None,
+                train_universe: "all-stock".into(),
+                train_benchmark: "bad-bench".into(),
+                train_min_list_days: 60,
+                input_exprs: Vec::new(),
+                extra_exprs: Vec::new(),
+                ts_norm_window: None,
+                ts_zscore_col_indices: Vec::new(),
+                model_blob_sha256: dummy_sha.clone(),
+            },
+            dir.path(),
+            &mut attachments,
+        );
+        assert!(matches!(bad_comb_bench, Err(ProtoError::Config(_))));
+        let bad_gru_univ = pack_wire_factor_source(
+            FactorSourceSpec::Gru {
+                factor_id: 8,
+                spec_hash: "sh".into(),
+                train_universe: "bad-univ".into(),
+                train_benchmark: "000300.SH".into(),
+                train_min_list_days: 60,
+                gru_config: qsuite_factor_types::gru::GruTrainConfig::default(),
+                extra_factors: Vec::new(),
+                model_blob_sha256: dummy_sha.clone(),
+            },
+            dir.path(),
+            &mut attachments,
+        );
+        assert!(matches!(bad_gru_univ, Err(ProtoError::Config(_))));
+
+        // Invalid neutralize in fingerprint packing & BlobAttachmentBuilder helpers.
+        let bad_neut_rec = FingerprintRecord {
+            neutralize: "not_a_mode".into(),
+            blob_sha256: write_blob(dir.path(), &zbytes),
+            ..short_rec
+        };
+        assert!(matches!(
+            pack_wire_fingerprint(&bad_neut_rec, dir.path(), &mut attachments),
+            Err(ProtoError::Invalid("invalid fingerprint neutralize mode"))
+        ));
+        let mut def_builder = BlobAttachmentBuilder::default();
+        assert!(def_builder.is_empty());
+        assert!(matches!(
+            def_builder.attach_from_blobs_dir(dir.path(), "bad-hex"),
+            Err(ProtoError::Invalid("invalid blob sha256"))
+        ));
+        assert!(
+            def_builder
+                .attach_from_blobs_dir(dir.path(), dummy_sha.as_str())
+                .unwrap()
+                .len
+                > 0
+        );
+        assert!(def_builder.contains(dummy_sha.as_str()));
+        def_builder.clear();
+        assert!(def_builder.is_empty());
+        assert!(!def_builder.contains(dummy_sha.as_str()));
     }
 }
