@@ -415,7 +415,19 @@ export interface FactorSetFilterSpec {
   min_positive_year_ratio?: number | null;
   min_net_top5_excess_5d?: number | null;
   min_net_top5_excess_10d?: number | null;
+  min_coverage?: number | null;
+  min_margin_bps?: number | null;
+  min_top5_ir?: number | null;
+  min_top5_ir_5d?: number | null;
+  min_top5_ir_10d?: number | null;
+  min_top5_ir_20d?: number | null;
+  min_top5_ann_excess_5d?: number | null;
+  min_top5_ann_excess_10d?: number | null;
+  max_top5_one_sided_turnover_5d?: number | null;
+  max_top5_one_sided_turnover_10d?: number | null;
   max_abs_rank_corr?: number | null;
+  max_factors?: number | null;
+  exact_orthogonal?: boolean;
   sort_by?: FactorSetPriority;
   include_ids?: number[];
   exclude_ids?: number[];
@@ -475,7 +487,9 @@ export interface StudyFactorSetRecord {
   secondary_set_name: string | null;
   source_model_name: string | null;
   source_seed_run_id: number | null;
+  folded_count?: number;
   factor_count: number;
+  slice_count?: number;
   mean_ir: number | null;
   mean_fitness: number | null;
   mean_turnover: number | null;
@@ -497,6 +511,15 @@ export interface StudyFactorSetDetail extends StudyFactorSetRecord {
   factor_ids: number[];
   items: FactorSetItemSummary[];
   slices?: FactorSetSliceRecord[];
+}
+
+export interface FactorSetSliceDetail {
+  slice: FactorSetSliceRecord;
+  items: FactorSetItemSummary[];
+  prev_slice_seq?: number | null;
+  added_ids?: number[];
+  dropped_ids?: number[];
+  dropped_items?: FactorSetItemSummary[];
 }
 
 export interface CreateStudyFactorSetInput {

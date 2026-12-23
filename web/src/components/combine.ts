@@ -1,5 +1,6 @@
 import { api } from '../api/client';
 import type { FactorSetFilterSpec, FactorSetItemSummary, StudyFactorSetRecord, CombineConfig, FactorListItem, StudyRecord } from '../api/types';
+import { neutralizeLabel } from '../neutralize';
 import type { Notify } from './ui';
 
 export const targets = { cs_rank: '截面收益排名', excess_return: '截面超额收益' };
@@ -76,6 +77,15 @@ export function formatFactorSetLineage(set: StudyFactorSetRecord): string {
     case 'model_prune': return set.source_model_id ? `模型 #${set.source_model_id} 剪枝` : '模型特征剪枝';
     case 'manual': return '手动挑选';
     case 'derived': {
+      if (set.spec.rolling) {
+        if (set.parent_set_id) {
+          return `因子集 ${set.parent_set_name ?? '#' + set.parent_set_id} · 滚动筛选`;
+        }
+        if (set.spec.rolling.auto_import_global !== false) {
+          return '全局因子库 · 滚动筛选';
+        }
+        return `${set.spec.accepted_only ? '仅已采纳' : '全部已评测'} · 滚动筛选`;
+      }
       const base = set.parent_set_id
         ? `因子集 ${set.parent_set_name ?? '#' + set.parent_set_id}`
         : set.spec.accepted_only ? '仅已采纳' : '全部已评测';
@@ -92,16 +102,39 @@ export function formatFactorSetRules(s: FactorSetFilterSpec): string[] {
   const add = (label: string, value?: number | null, ratio = false) => {
     if (value != null) tags.push(label + ' ' + (ratio ? Number((value * 100).toFixed(6)) + '%' : value));
   };
+  if (s.rolling) {
+    const r = s.rolling;
+    tags.push(`步长 ${r.step_bars} / 窗口 ${r.window_bars}`);
+    if (r.head_quantile != null) {
+      tags.push(`评估 ${r.eval_horizon} 日（前 ${Number((r.head_quantile * 100).toFixed(4))}%）`);
+    } else {
+      tags.push(`评估 ${r.eval_horizon} 日`);
+    }
+    if (r.max_replacements != null) {
+      tags.push(`单次最多替换 ${r.max_replacements} 项`);
+    }
+  }
+  if (s.neutralize) tags.push(`中性化：${neutralizeLabel(s.neutralize)}`);
+  add('上限', s.max_factors);
   add('IR ≥', s.min_ir);
   add('Fitness ≥', s.min_fitness);
   add('|RankIC| ≥', s.min_abs_rank_ic);
+  add('覆盖率 ≥', s.min_coverage, true);
+  add('Margin ≥', s.min_margin_bps);
+  add('5日 Top5% IR ≥', s.min_top5_ir_5d);
+  add('10日 Top5% IR ≥', s.min_top5_ir_10d);
+  add('20日 Top5% IR ≥', s.min_top5_ir_20d);
+  add('5日净超额 ≥', s.min_net_top5_excess_5d, true);
+  add('10日净超额 ≥', s.min_net_top5_excess_10d, true);
+  add('5日 Top5% 换手 ≤', s.max_top5_one_sided_turnover_5d, true);
+  add('10日 Top5% 换手 ≤', s.max_top5_one_sided_turnover_10d, true);
   add('换手 ≥', s.min_two_sided_turnover, true);
   add('换手 ≤', s.max_two_sided_turnover, true);
   add('自相关 ≥', s.min_autocorr);
   add('自相关 ≤', s.max_autocorr);
   add('正收益年 ≥', s.min_positive_year_ratio, true);
   add('秩相关 ≤', s.max_abs_rank_corr);
-  if (s.max_abs_rank_corr != null) {
+  if (s.max_abs_rank_corr != null || s.rolling != null || s.max_factors != null) {
     tags.push(priorities[s.sort_by ?? 'fitness']);
   }
   if (s.include_ids?.length) tags.push(`指定纳入 ${s.include_ids.length} 项`);

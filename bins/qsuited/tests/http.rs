@@ -6631,3 +6631,149 @@ async fn factor_create_validation_check_with_arena_and_arena_factor_filters_http
     assert_eq!(rejections["total"], 0);
     assert_eq!(rejections["items"].as_array().unwrap().len(), 0);
 }
+
+#[tokio::test]
+async fn rolling_factor_set_slice_detail_http() {
+    let (_dir, manager, r) = fixture(None);
+    let created = api(
+        &r,
+        Method::POST,
+        "/api/studies",
+        Some(json!({
+            "name": "roll_slice_http_study",
+            "universe": "000300.SH",
+            "benchmark": "000300.SH",
+            "min_list_days": 60,
+            "neutralize": "market",
+            "exec_price": "open",
+            "segments": [{"name": "研发期", "start_date": "2024-01-02", "end_date": "2024-12-31"}],
+            "phases": [
+                {"phase_kind": "factor_screening", "segment_seq": 1},
+                {"phase_kind": "factor_combine", "segment_seq": 1}
+            ]
+        })),
+        StatusCode::CREATED,
+    )
+    .await;
+    let study_id = created["id"].as_i64().unwrap();
+    let store = manager.factor_service();
+    let f1 = __test_create_in_study(
+        &store,
+        study_id,
+        Some("rs_f1"),
+        None,
+        "[steps]\noutput='close'",
+        &[],
+    );
+    let f2 = __test_create_in_study(
+        &store,
+        study_id,
+        Some("rs_f2"),
+        None,
+        "[steps]\noutput='open'",
+        &[],
+    );
+    let f3 = __test_create_in_study(
+        &store,
+        study_id,
+        Some("rs_f3"),
+        None,
+        "[steps]\noutput='high'",
+        &[],
+    );
+
+    let mut set_id = 0i64;
+    manager
+        .db_pool()
+        .write_tx(|tx| {
+            let spec = json!({
+                "rolling": {
+                    "step_bars": 20,
+                    "window_bars": 60,
+                    "eval_horizon": 5,
+                    "head_quantile": 0.05
+                }
+            })
+            .to_string();
+            tx.execute(
+                "INSERT INTO study_factor_sets(study_id,name,source_kind,spec_json,factor_count,created_at,updated_at)
+                 VALUES(?1,'roll_http','derived',?2,3,'2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')",
+                rusqlite::params![study_id, spec],
+            )?;
+            set_id = tx.last_insert_rowid();
+            for (fid, active) in [(f1.id, 1), (f2.id, 2), (f3.id, 1)] {
+                tx.execute(
+                    "INSERT INTO study_factor_set_items(set_id,factor_id,folded_count,active_slices,total_slices)
+                     VALUES(?1,?2,0,?3,2)",
+                    rusqlite::params![set_id, fid, active],
+                )?;
+            }
+            tx.execute(
+                "INSERT INTO study_factor_set_slices(set_id,segment_seq,slice_seq,window_start,window_end,effective_date,eval_config_hash,factor_ids_json,replaced_count,jaccard_prev,created_at)
+                 VALUES(?1,1,0,'2024-01-02','2024-04-01','2024-04-10','h_http_0',?2,0,NULL,'2026-01-01T00:00:00Z')",
+                rusqlite::params![set_id, json!([f1.id, f2.id]).to_string()],
+            )?;
+            tx.execute(
+                "INSERT INTO study_factor_set_slices(set_id,segment_seq,slice_seq,window_start,window_end,effective_date,eval_config_hash,factor_ids_json,replaced_count,jaccard_prev,created_at)
+                 VALUES(?1,1,1,'2024-02-01','2024-05-01','2024-05-10','h_http_1',?2,1,?3,'2026-01-01T00:00:00Z')",
+                rusqlite::params![set_id, json!([f2.id, f3.id]).to_string(), 1.0_f64 / 3.0_f64],
+            )?;
+            for (eid, fid, hash, sd, ed, ir) in [
+                (99001, f1.id, "h_http_0", "2024-01-02", "2024-04-01", 1.35),
+                (99002, f2.id, "h_http_0", "2024-01-02", "2024-04-01", 2.05),
+                (99003, f2.id, "h_http_1", "2024-02-01", "2024-05-01", 1.75),
+                (99004, f3.id, "h_http_1", "2024-02-01", "2024-05-01", 2.45),
+            ] {
+                tx.execute(
+                    "INSERT INTO factor_evals(id,factor_id,eval_config_hash,market,bar_interval,fee_bps,data_latest_date,start_date,end_date,trading_days,universe,benchmark,min_list_days,neutralize,exec_price,truncation,decay,booksize,ic_horizon,param_overrides_json,ic_periods,excess_pnl,total_excess_return,ann_excess_return,ann_raw_return,ir,max_drawdown,max_dd_days,win_days_ratio,avg_long_count,avg_pool_count,limit_up_blocked_count,limit_up_blocked_ratio,limit_down_blocked_count,suspended_blocked_count,detail_json,evaluated_at)
+                     VALUES(?1,?2,?3,'cn_a','1d',0.0,?5,?4,?5,60,'all-stock','000300.SH',0,'none','open',0.08,0,1.0,1,'{}',10,1,0.1,0.1,0.1,?6,0,0,0.5,10,100,0,0,0,0,'{}','2026-01-01T00:00:00Z')",
+                    rusqlite::params![eid, fid, hash, sd, ed, ir],
+                )?;
+            }
+            Ok::<_, rusqlite::Error>(())
+        })
+        .unwrap();
+
+    let list = get(&r, &format!("/api/studies/{study_id}/factor-sets")).await;
+    let entry = list
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["id"] == set_id)
+        .unwrap();
+    assert_eq!(entry["slice_count"], 2);
+
+    let s0 = get(
+        &r,
+        &format!("/api/studies/{study_id}/factor-sets/{set_id}/slices/0"),
+    )
+    .await;
+    assert_eq!(s0["slice"]["slice_seq"], 0);
+    assert!(s0["prev_slice_seq"].is_null());
+    assert_eq!(s0["items"][0]["factor_id"], f1.id);
+    assert_eq!(s0["items"][0]["ir"], 1.35);
+    assert_eq!(s0["items"][1]["ir"], 2.05);
+
+    let s1 = get(
+        &r,
+        &format!("/api/studies/{study_id}/factor-sets/{set_id}/slices/1"),
+    )
+    .await;
+    assert_eq!(s1["slice"]["slice_seq"], 1);
+    assert_eq!(s1["prev_slice_seq"], 0);
+    assert_eq!(s1["added_ids"], json!([f3.id]));
+    assert_eq!(s1["dropped_ids"], json!([f1.id]));
+    assert_eq!(s1["items"][0]["ir"], 1.75);
+    assert_eq!(s1["items"][1]["ir"], 2.45);
+    assert_eq!(s1["dropped_items"][0]["factor_id"], f1.id);
+    assert!(s1["dropped_items"][0]["ir"].is_null());
+
+    api(
+        &r,
+        Method::GET,
+        &format!("/api/studies/{study_id}/factor-sets/{set_id}/slices/99"),
+        None,
+        StatusCode::NOT_FOUND,
+    )
+    .await;
+}

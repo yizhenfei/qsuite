@@ -30,6 +30,10 @@ pub(super) fn routes() -> Router<JobManager> {
             axum::routing::patch(update_factor_set_meta),
         )
         .route(
+            "/studies/{target}/factor-sets/{set_id}/slices/{slice_seq}",
+            get(get_factor_set_slice),
+        )
+        .route(
             "/studies/{target}/factor-sets/{set_id}",
             get(get_factor_set)
                 .put(update_factor_set)
@@ -395,6 +399,18 @@ async fn get_factor_set(
     })
     .await?;
     sanitize_error_opt(&principal, &mut result.set.error_message);
+    Ok(Json(result))
+}
+
+async fn get_factor_set_slice(
+    State(manager): State<JobManager>,
+    ApiPath((target, set_id, slice_seq)): ApiPath<(String, i64, usize)>,
+) -> Result<Json<FactorSetSliceDetail>, ApiError> {
+    let result = blocking(move || {
+        let store = factor_service(&manager);
+        store.get_study_factor_set_slice(Some(&target), set_id, slice_seq)
+    })
+    .await?;
     Ok(Json(result))
 }
 

@@ -9134,6 +9134,10 @@ fn v1_v3_v5_rolling_factor_sets_segment_models_locks_and_v29_to_v30_migration() 
         .get_study_factor_set(Some(&study.id.to_string()), set_id)
         .unwrap();
     assert_eq!(detail.slices.len(), 2);
+    assert_eq!(detail.set.slice_count, 2);
+    let listed = s.list_study_factor_sets(study.id).unwrap();
+    let listed_roll = listed.iter().find(|r| r.id == set_id).unwrap();
+    assert_eq!(listed_roll.slice_count, 2);
     let wm_item = detail
         .items
         .iter()
@@ -9149,6 +9153,73 @@ fn v1_v3_v5_rolling_factor_sets_segment_models_locks_and_v29_to_v30_migration() 
         (before_item.active_slices, before_item.total_slices),
         (1, 2)
     );
+
+    // Insert window-specific evals for h0 and h1; omit h1 eval for dropped f_before.
+    for (eval_id, fid, hash, start_d, end_d, ir) in [
+        (9101, f_before.id, "h0", "2020-01-02", "2020-06-01", 1.25),
+        (9102, f_wm.id, "h0", "2020-01-02", "2020-06-01", 2.10),
+        (9103, f_wm.id, "h1", "2023-06-01", "2023-12-28", 1.85),
+        (9104, f_after.id, "h1", "2023-06-01", "2023-12-28", 2.50),
+    ] {
+        db.execute(
+            "INSERT INTO factor_evals(id,factor_id,eval_config_hash,market,bar_interval,fee_bps,data_latest_date,start_date,end_date,trading_days,universe,benchmark,min_list_days,neutralize,exec_price,truncation,decay,booksize,ic_horizon,param_overrides_json,ic_periods,excess_pnl,total_excess_return,ann_excess_return,ann_raw_return,ir,max_drawdown,max_dd_days,win_days_ratio,avg_long_count,avg_pool_count,limit_up_blocked_count,limit_up_blocked_ratio,limit_down_blocked_count,suspended_blocked_count,detail_json,evaluated_at)
+             VALUES(?1,?2,?3,'cn_a','1d',0.0,?5,?4,?5,100,'all-stock','000300.SH',0,'none','open',0.08,0,1.0,1,'{}',10,1,0.1,0.1,0.1,?6,0,0,0.5,10,100,0,0,0,0,'{}','2025-01-01T00:00:00Z')",
+            rusqlite::params![eval_id, fid, hash, start_d, end_d, ir],
+        )
+        .unwrap();
+    }
+
+    let sd0 = s
+        .get_study_factor_set_slice(Some(&study.id.to_string()), set_id, 0)
+        .unwrap();
+    assert_eq!(sd0.slice.slice_seq, 0);
+    assert_eq!(sd0.prev_slice_seq, None);
+    assert!(sd0.added_ids.is_empty());
+    assert!(sd0.dropped_ids.is_empty());
+    assert!(sd0.dropped_items.is_empty());
+    assert_eq!(
+        sd0.items.iter().map(|i| i.factor_id).collect::<Vec<_>>(),
+        vec![f_before.id, f_wm.id]
+    );
+    assert_eq!(sd0.items[0].ir, Some(1.25));
+    assert_eq!(sd0.items[1].ir, Some(2.10));
+    assert_eq!(
+        (sd0.items[0].active_slices, sd0.items[0].total_slices),
+        (1, 2)
+    );
+
+    let sd1 = s
+        .get_study_factor_set_slice(Some(&study.id.to_string()), set_id, 1)
+        .unwrap();
+    assert_eq!(sd1.slice.slice_seq, 1);
+    assert_eq!(sd1.prev_slice_seq, Some(0));
+    assert_eq!(sd1.added_ids, vec![f_after.id]);
+    assert_eq!(sd1.dropped_ids, vec![f_before.id]);
+    assert_eq!(
+        sd1.items.iter().map(|i| i.factor_id).collect::<Vec<_>>(),
+        vec![f_wm.id, f_after.id]
+    );
+    assert_eq!(sd1.items[0].ir, Some(1.85));
+    assert_eq!(sd1.items[1].ir, Some(2.50));
+    assert_eq!(sd1.dropped_items.len(), 1);
+    assert_eq!(sd1.dropped_items[0].factor_id, f_before.id);
+    assert_eq!(sd1.dropped_items[0].ir, None);
+    assert_eq!(
+        (
+            sd1.dropped_items[0].active_slices,
+            sd1.dropped_items[0].total_slices
+        ),
+        (1, 2)
+    );
+
+    assert!(matches!(
+        s.get_study_factor_set_slice(Some(&study.id.to_string()), set_id + 999, 0),
+        Err(FactorServiceError::NotFound(_))
+    ));
+    assert!(matches!(
+        s.get_study_factor_set_slice(Some(&study.id.to_string()), set_id, 99),
+        Err(FactorServiceError::NotFound(_))
+    ));
 
     // FactorSortField::{NetTop5Excess5d, NetTop5Excess10d} sorting with custom annualization.
     let mut sort_items = vec![
