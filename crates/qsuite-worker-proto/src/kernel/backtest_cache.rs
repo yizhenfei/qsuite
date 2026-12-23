@@ -119,7 +119,7 @@ pub(super) struct CombineSource<'a> {
 impl CombineSource<'_> {
     pub(super) fn digest(&self) -> [u8; 32] {
         let mut h = Sha256::new();
-        feed_bytes(&mut h, b"combine:v9");
+        feed_bytes(&mut h, b"combine:v10");
         feed_json(&mut h, &self.model_kind);
         feed_json(&mut h, &self.preprocess);
         feed_json(&mut h, &self.sampling);
@@ -1045,8 +1045,8 @@ impl BacktestSignalCache {
             SignalReuse::Covering => (Some(key.start_date), Some(key.end_date)),
         };
         drop(state);
-        // An EMA anchor can fall inside a month. An aligned lookup in that
-        // month would start before the anchor, even for a later requested date.
+        // For monthly lookups, advertise only months whose first trading
+        // day is covered. Exact EMA windows can start inside the month.
         if aligned && let Some(start) = lower {
             let cap = calendar.last().copied().unwrap_or(start);
             let (first, last) = align_calendar_month_window(calendar, start, start, cap);
