@@ -1078,11 +1078,20 @@ impl State {
             }
         }
         let horizon = settings.target_backlog_secs.min(CONCENTRATE_HORIZON_SECS);
-        let retained_dispatch = if horizon == settings.target_backlog_secs {
+        let mut retained_dispatch = if horizon == settings.target_backlog_secs {
             retained.clone()
         } else {
             solver::retained(&demand, &pool, &groups, horizon)
         };
+        let has_fixed = groups.first().is_some_and(|first| first.start > 0);
+        if !has_fixed
+            && !retained_dispatch.iter().any(|&keep| keep)
+            && let Some(anchor) = available
+                .iter()
+                .position(|n| n.worker.is_some_and(|w| w.state == WorkerState::Active))
+        {
+            retained_dispatch[anchor] = true;
+        }
         for (node, &keep) in available.iter().zip(&retained_dispatch) {
             if !keep && let Some(w) = node.worker {
                 surplus.insert(w.worker_id);
