@@ -565,3 +565,29 @@ struct Safe<T> {
         self.assertTrue(any("foo.rs" in e and "UPDATE 'factors'" in e for e in errs))
         self.assertTrue(any("foo.rs" in e and "DELETE FROM 'mining_arenas'" in e for e in errs))
         self.assertTrue(any("bar.rs" in e and "'backtest_runs'" in e for e in errs))
+
+    def test_factor_ast_lexical_scan_guard(self):
+        self.write(
+            "crates/qsuite-factor/src/spec.rs",
+            "fn ok() { let _ = (ExprKind::Ident, BuiltinField::from_ident); }\n",
+        )
+        self.write(
+            "crates/qsuite-gp/src/tree.rs",
+            "fn ok() { let _ = (ExprKind::Ident, BuiltinField::from_ident); }\n",
+        )
+        self.write(
+            "crates/qsuite-mining/src/clean.rs",
+            "fn ok() { let _ = spec.referenced_builtins(); }\n"
+            "#[cfg(test)]\nmod tests {\n"
+            "    fn t() { let _ = (ExprKind::Ident, BuiltinField::from_ident); }\n"
+            "}\n",
+        )
+        self.assertEqual(guards["check_factor_ast_lexical_scan"](), [])
+
+        self.write(
+            "crates/qsuite-mining/src/bad.rs",
+            "fn scan() { match k { ExprKind::Ident(n) => BuiltinField::from_ident(n), _ => None } }\n",
+        )
+        errs = guards["check_factor_ast_lexical_scan"]()
+        self.assertEqual(len(errs), 1)
+        self.assertIn("crates/qsuite-mining/src/bad.rs", errs[0])

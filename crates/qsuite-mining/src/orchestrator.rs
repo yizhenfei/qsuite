@@ -10,7 +10,7 @@ use qsuite_eval::FactorEvalRunTiming;
 use qsuite_eval::{BatchPoolStats, EvalConfig, FactorEvalReport, FingerprintConfig};
 #[cfg(any(test, feature = "test-support"))]
 use qsuite_eval::{ComputePool, DedupPanelCache, default_compute_threads};
-use qsuite_factor::{CheckedFactor, FactorSpec, FieldSet, check_factor};
+use qsuite_factor::{CheckedFactor, FactorSpec, FieldSet, check_factor_for_market};
 use qsuite_factor_service::*;
 use qsuite_worker_proto::{
     CandidateTiming, ComputeFingerprintsBatch, ComputeKind, ContextMeta, DedupCandidateSpec,
@@ -365,7 +365,7 @@ struct MiningSession<'a> {
     hashes: HistoryMatches,
 }
 
-enum Precheck {
+pub(crate) enum Precheck {
     Rejected(RejectedCandidate),
     Ready(Box<PendingCandidate>),
 }
@@ -374,8 +374,8 @@ type AttemptHashes<'a> = Option<(&'a str, &'a str)>;
 
 type AttemptOutcome = (MiningOutcome, RoundFeedbackItem);
 
-struct RejectedCandidate {
-    outcome: MiningOutcome,
+pub(crate) struct RejectedCandidate {
+    pub(crate) outcome: MiningOutcome,
     factor_id: Option<i64>,
     expr_hash: Option<String>,
     canonical_hash: Option<String>,
@@ -422,7 +422,7 @@ struct QualityEvaluation {
     fingerprint: Option<RawCandidateFingerprint>,
 }
 
-struct PendingCandidate {
+pub(crate) struct PendingCandidate {
     spec: FactorSpec,
     checked: CheckedFactor,
     expr_toml: String,
@@ -507,6 +507,70 @@ fn legacy_feedback(
         }
     };
     Ok(outcome)
+}
+
+pub(crate) fn precheck_candidate_for_market(
+    market: qsuite_core::MarketDomain,
+    raw: &str,
+    complexity_gate: &ComplexityGateConfig,
+) -> Result<Precheck, LlmError> {
+    use MiningOutcome::*;
+    let mut expr_toml = raw.to_owned();
+    let spec = match FactorSpec::parse_toml(raw) {
+        Ok(spec) => spec,
+        Err(error @ qsuite_factor::FactorError::TomlParse(_)) => {
+            match normalize_expr_toml(raw).and_then(|normalized| {
+                FactorSpec::parse_toml(&normalized)
+                    .ok()
+                    .map(|spec| (normalized, spec))
+            }) {
+                Some((normalized, spec)) => {
+                    expr_toml = normalized;
+                    spec
+                }
+                None => {
+                    return Ok(Precheck::Rejected(RejectedCandidate::invalid(
+                        ParseError, error,
+                    )));
+                }
+            }
+        }
+        Err(error) => {
+            return Ok(Precheck::Rejected(RejectedCandidate::invalid(
+                ParseError, error,
+            )));
+        }
+    };
+    if let Err(error) = spec.reject_builtin_shadowing(market) {
+        return Ok(Precheck::Rejected(RejectedCandidate::invalid(
+            ParseError, error,
+        )));
+    }
+    let checked = match check_factor_for_market(&spec, market) {
+        Ok(checked) => checked,
+        Err(error) => {
+            return Ok(Precheck::Rejected(RejectedCandidate::invalid(
+                TypeError, error,
+            )));
+        }
+    };
+    if let Err(failures) = check_complexity_gate(&spec, complexity_gate) {
+        let reasons: Vec<_> = failures
+            .iter()
+            .map(|failure| format!("{failure:?}"))
+            .collect();
+        return Ok(Precheck::Rejected(RejectedCandidate {
+            outcome: ComplexityExceeded,
+            factor_id: None,
+            expr_hash: Some(checked.expr_hash),
+            canonical_hash: Some(checked.canonical_hash),
+            detail: json!(reasons),
+            feedback: SanitizedOutcome::TooComplex { reasons },
+        }));
+    }
+    Ok(Precheck::Ready(Box::new(PendingCandidate::new(
+        spec, checked, expr_toml,
+    ))))
 }
 
 impl<'a> MineOrchestrator<'a> {
@@ -1158,12 +1222,16 @@ impl<'a> MineOrchestrator<'a> {
                 };
                 let mut stopped_mid_round = false;
                 let mut staged = Vec::with_capacity(candidates_with_indices.len());
+                let market = session
+                    .market
+                    .parse::<qsuite_core::MarketDomain>()
+                    .map_err(|e| LlmError::Config(e.to_string()))?;
                 for (index, candidate) in &candidates_with_indices {
                     if self.stop_flag.load(Ordering::Relaxed) {
                         stopped_mid_round = true;
                         break;
                     }
-                    let stage = self.precheck(&candidate.expr_toml);
+                    let stage = self.precheck(market, &candidate.expr_toml);
                     let failed = stage.is_err();
                     staged.push((*index, candidate, stage));
                     if failed {
@@ -1405,59 +1473,8 @@ impl<'a> MineOrchestrator<'a> {
         }
     }
 
-    fn precheck(&self, raw: &str) -> Result<Precheck, LlmError> {
-        use MiningOutcome::*;
-        let mut expr_toml = raw.to_owned();
-        let spec = match FactorSpec::parse_toml(raw) {
-            Ok(spec) => spec,
-            Err(error @ qsuite_factor::FactorError::TomlParse(_)) => {
-                match normalize_expr_toml(raw).and_then(|normalized| {
-                    FactorSpec::parse_toml(&normalized)
-                        .ok()
-                        .map(|spec| (normalized, spec))
-                }) {
-                    Some((normalized, spec)) => {
-                        expr_toml = normalized;
-                        spec
-                    }
-                    None => {
-                        return Ok(Precheck::Rejected(RejectedCandidate::invalid(
-                            ParseError, error,
-                        )));
-                    }
-                }
-            }
-            Err(error) => {
-                return Ok(Precheck::Rejected(RejectedCandidate::invalid(
-                    ParseError, error,
-                )));
-            }
-        };
-        let checked = match check_factor(&spec) {
-            Ok(checked) => checked,
-            Err(error) => {
-                return Ok(Precheck::Rejected(RejectedCandidate::invalid(
-                    TypeError, error,
-                )));
-            }
-        };
-        if let Err(failures) = check_complexity_gate(&spec, &self.config.complexity_gate) {
-            let reasons: Vec<_> = failures
-                .iter()
-                .map(|failure| format!("{failure:?}"))
-                .collect();
-            return Ok(Precheck::Rejected(RejectedCandidate {
-                outcome: ComplexityExceeded,
-                factor_id: None,
-                expr_hash: Some(checked.expr_hash),
-                canonical_hash: Some(checked.canonical_hash),
-                detail: json!(reasons),
-                feedback: SanitizedOutcome::TooComplex { reasons },
-            }));
-        }
-        Ok(Precheck::Ready(Box::new(PendingCandidate::new(
-            spec, checked, expr_toml,
-        ))))
+    fn precheck(&self, market: qsuite_core::MarketDomain, raw: &str) -> Result<Precheck, LlmError> {
+        precheck_candidate_for_market(market, raw, &self.config.complexity_gate)
     }
 
     fn process(
@@ -2146,6 +2163,10 @@ impl MineOrchestrator<'_> {
             .map(|(_, p)| dedup_key(&p.checked, quality.auto_flip_sign).to_owned())
             .collect();
         seen.extend(session.hashes.keys().cloned());
+        let market = session
+            .market
+            .parse::<qsuite_core::MarketDomain>()
+            .map_err(|e| LlmError::Config(e.to_string()))?;
         for group in &mut groups {
             let original = &pending[group.index].1;
             let raw = original
@@ -2159,7 +2180,7 @@ impl MineOrchestrator<'_> {
                 let Ok(toml) = replace_int_param_toml(raw, &group.param.name, w) else {
                     continue;
                 };
-                let Precheck::Ready(variant) = self.precheck(&toml)? else {
+                let Precheck::Ready(variant) = self.precheck(market, &toml)? else {
                     continue;
                 };
                 if seen.insert(dedup_key(&variant.checked, quality.auto_flip_sign).to_owned()) {
@@ -2506,7 +2527,7 @@ impl MiningSession<'_> {
             if p.expr_toml != result.expr_toml {
                 p.expr_toml = result.expr_toml;
                 p.spec = FactorSpec::parse_toml(&p.expr_toml)?;
-                p.checked = check_factor(&p.spec)?;
+                p.checked = check_factor_for_market(&p.spec, p.checked.market)?;
             }
             p.unflipped_toml = result.unflipped_toml;
             p.raw_rank_ic_mean = result.raw_rank_ic_mean;
@@ -2936,7 +2957,7 @@ mod probe_tests {
     fn screened_windows_still_support_neighbors_but_cannot_win() {
         let source = "[steps]\noutput='ts_mean(close, 20)'";
         let spec = FactorSpec::parse_toml(source).unwrap();
-        let checked = check_factor(&spec).unwrap();
+        let checked = qsuite_factor::check_factor(&spec).unwrap();
         let mut pending = PendingCandidate::new(spec, checked, source.into());
         assert!(pending.probe_sample(20).is_none());
         pending.raw_rank_ic_mean = Some(-0.03);

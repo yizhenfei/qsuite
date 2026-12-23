@@ -40,7 +40,9 @@ output       = "-cs_rank(pressure)"
 
 - `[params]`（可选）：命名数值常量表，取值为整数（`i64`）或有限浮点数（`f64`）。求值前允许由外部传入键值覆盖表替换同名参数值（覆盖值的整数/浮点类别须与原定义一致；覆盖不存在的参数名直接报错）；不允许出现未知顶层表或字段。
 - `[steps]`（必填）：有序命名计算步（按书写顺序解析键值对）。
-  - 每一步右侧表达式仅允许引用内置数据字段、`[params]` 参数及**上方已定义**的步骤名，禁止同名覆盖、循环引用或递归；
+  - **顺序词法作用域（存量向后兼容）**：`[params]` 与 `[steps]` 仅要求合法标识符（`[A-Za-z_][A-Za-z0-9_]*`）且**同公式内不重名**（禁止 `[steps]` 覆盖 `[params]` 或前序 `[steps]`，禁止前向引用或非内置自引用）。编译期解析第 $k$ 步右侧表达式时，**先查局部环境**（`[params]` 与前序步骤），**再查 `BuiltinField`**，因此后续新增任何内置字段（含跨市场字段）都不会破坏历史已入库公式的解析、`expr_hash`、依赖字段集或求值结果。
+  - **创作期按市场防撞名门禁**：新公式校验、挖掘预检及唯一落库口（`create_factor_in`）调用 `FactorSpec::reject_builtin_shadowing(market)`，拒绝 `[params]` / `[steps]` 中与当前目标 `market` 受支持的 `BuiltinField` 同名的局部定义；跨市场专属字段互不干扰。
+  - 需要提取真实内置字段依赖的下游模块统一使用 `FactorSpec::referenced_builtins()` 或 `CheckedFactor::fields`（受 `scripts/check-invariants.py` 静态守卫约束）。
   - 最后一步的名称必须为 `output`，统一约定 `output` 数值越大代表看多优先级越高（反向指标直接在表达式中取负号）。
 
 ### 2.2 规范化公式指纹（`expr_hash`）
@@ -168,4 +170,5 @@ output       = "-cs_rank(pressure)"
   - `cn_a` 拒绝 17 个加密专属字段（`funding_rate`、`mark_close`、`mark_high`、`mark_low`、`index_close`、`perp_basis`、`open_interest`、`oi_value`、`taker_buy_volume`、`taker_buy_quote`、`net_taker_vol`、`trade_count`、`top_long_short_ratio`、`long_short_ratio`、`taker_ls_vol_ratio`、`funding_cum_24h`、`is_perp`）。
   - `crypto` 拒绝 A 股专属字段（涨跌停、行业、股本、ST/停牌、ETF 份额等）与全部横截面算子（`cs_rank`、`cs_zscore`、`cs_scale`、`cs_ind_neutralize_sector`、`cs_ind_neutralize_industry`）。
 - **窗口上限按市场动态缩放**（`max_window_for_market`）：`cn_a` 保持 `252`；`crypto` 提升至 `2880`（满足 `1h` 120 天 / `15m` 30 天回看）。
+- **`FactorSpec::reject_builtin_shadowing(market)`** 仅拦截与目标 `market` 受支持的 `BuiltinField` 重名的局部 `[params]` / `[steps]` 定义，挂载于 `POST /factors/check`、`POST /factors`、LLM 挖掘 `precheck` 及唯一落库口 `create_factor_in`。存量公式编译期走顺序词法作用域（局部名优先于 `BuiltinField`），确保跨市场零串扰且新增字段永不破损历史公式。
 - `GET /api/capabilities[?market=cn_a|crypto]` 直接读取 `supported_markets()` 输出每项字段与算子的 `markets` 列表。

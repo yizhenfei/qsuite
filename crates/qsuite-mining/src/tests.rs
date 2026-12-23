@@ -1588,3 +1588,76 @@ fn diversify_avoid_list_rotates_across_dataset_families() {
         .collect();
     assert_eq!(ids, vec![7, 3, 5, 4, 2, 1, 6]);
 }
+
+#[test]
+fn lexical_scoping_in_precheck_firewall_and_prompt_memory() {
+    use qsuite_core::MarketDomain;
+    use qsuite_factor_service::RejectedAvoidEntry;
+
+    let gate = ComplexityGateConfig::default();
+    // 1. precheck rejects current-market builtin shadowing and allows cross-market names.
+    let cna_shadow = crate::orchestrator::precheck_candidate_for_market(
+        MarketDomain::CnA,
+        "[steps]\nid_vol = 'close'\noutput = 'id_vol'",
+        &gate,
+    )
+    .unwrap();
+    assert!(matches!(
+        cna_shadow,
+        crate::orchestrator::Precheck::Rejected(r) if r.outcome == MiningOutcome::ParseError
+    ));
+    let cna_fr = crate::orchestrator::precheck_candidate_for_market(
+        MarketDomain::CnA,
+        "[steps]\nfunding_rate = 'close'\noutput = 'funding_rate'",
+        &gate,
+    )
+    .unwrap();
+    assert!(matches!(cna_fr, crate::orchestrator::Precheck::Ready(_)));
+    let crypto_fr = crate::orchestrator::precheck_candidate_for_market(
+        MarketDomain::Crypto,
+        "[steps]\nfunding_rate = 'close'\noutput = 'funding_rate'",
+        &gate,
+    )
+    .unwrap();
+    assert!(matches!(
+        crypto_fr,
+        crate::orchestrator::Precheck::Rejected(r) if r.outcome == MiningOutcome::ParseError
+    ));
+
+    // 2. LibraryCoverageStats counts only real built-in references, not shadowed local steps.
+    let mut stats = LibraryCoverageStats::empty_for_market(MarketDomain::CnA, false, "all-stock");
+    stats.record_expr_toml("[steps]\nid_vol = 'close'\noutput = 'cs_rank(id_vol)'");
+    assert_eq!(stats.field_usage["close"], 1);
+    assert_eq!(stats.field_usage["id_vol"], 0);
+    stats.record_expr_toml("[steps]\nbase = 'ps'\nps = 'base * 2.0'\noutput = 'cs_rank(ps)'");
+    assert_eq!(stats.field_usage["ps"], 1);
+
+    // 3. prompt_memory classifies local `id_vol = 'close'` as OHLCV (6), not IntradayAgg (1).
+    let entries = vec![
+        RejectedAvoidEntry {
+            factor_id: 1,
+            expr_toml: "[steps]\nid_vol = 'close'\noutput = 'id_vol'".into(),
+            dup_count: 10,
+            reason: "dup".into(),
+        },
+        RejectedAvoidEntry {
+            factor_id: 2,
+            expr_toml: "[steps]\noutput = 'open'".into(),
+            dup_count: 9,
+            reason: "dup".into(),
+        },
+        RejectedAvoidEntry {
+            factor_id: 3,
+            expr_toml: "[steps]\noutput = 'id_vol'".into(),
+            dup_count: 1,
+            reason: "dup".into(),
+        },
+    ];
+    let picked: Vec<i64> = crate::prompt_memory::diversify_avoid_list(entries, 2)
+        .into_iter()
+        .map(|e| e.factor_id)
+        .collect();
+    // Both #1 (shadowed id_vol -> bucket 6) and #2 (open -> bucket 6) share bucket 6,
+    // so the second pick must come from bucket 1 (#3, real IntradayAgg id_vol).
+    assert_eq!(picked, vec![1, 3]);
+}

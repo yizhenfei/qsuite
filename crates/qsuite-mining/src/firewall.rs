@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashSet};
 
 use qsuite_core::MarketDomain;
-use qsuite_factor::{BuiltinField, ExprKind, FactorSpec, Op};
+use qsuite_factor::{BuiltinField, FactorSpec, Op};
 use qsuite_factor_service::{FactorRecord, FactorStatus};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
@@ -129,22 +129,15 @@ impl LibraryCoverageStats {
     }
 
     fn count_spec(&mut self, spec: &FactorSpec) {
-        let mut fields = HashSet::new();
         let mut operators = HashSet::new();
         let mut pending: Vec<_> = spec.steps.iter().map(|step| &step.expr).collect();
         while let Some(expr) = pending.pop() {
-            match &expr.kind {
-                ExprKind::Ident(name) => {
-                    fields.extend(BuiltinField::from_ident(name));
-                }
-                ExprKind::Call { op, args } => {
-                    operators.insert(op.func_name());
-                    pending.extend(args);
-                }
-                ExprKind::IntLit(_) | ExprKind::FloatLit(_) => {}
+            if let qsuite_factor::ExprKind::Call { op, args } = &expr.kind {
+                operators.insert(op.func_name());
+                pending.extend(args);
             }
         }
-        for field in fields {
+        for field in spec.referenced_builtins().iter() {
             if let Some(count) = self.field_usage.get_mut(field.as_str()) {
                 *count += 1;
             }

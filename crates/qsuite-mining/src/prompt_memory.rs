@@ -1,4 +1,4 @@
-use qsuite_factor::{BuiltinField, Dataset, ExprKind, FactorSpec};
+use qsuite_factor::{Dataset, FactorSpec};
 use qsuite_factor_service::RejectedAvoidEntry;
 use std::{cmp::Reverse, collections::VecDeque};
 
@@ -8,28 +8,19 @@ fn dataset_family(expr_toml: &str) -> usize {
         return 6;
     };
     let mut family = 6;
-    let mut pending: Vec<_> = spec.steps.iter().map(|step| &step.expr).collect();
-    while let Some(expr) = pending.pop() {
-        match &expr.kind {
-            ExprKind::Ident(name) => {
-                family = family.min(
-                    match BuiltinField::from_ident(name).and_then(BuiltinField::dataset) {
-                        Some(
-                            Forecast | Express | ShareFloat | HolderTrade | Repurchase | PledgeStat
-                            | HolderNumber | SecurityOwnership,
-                        ) => return 0,
-                        Some(IntradayAgg) => 1,
-                        Some(MarginTrading) => 2,
-                        Some(FinancialReport) => 3,
-                        Some(MoneyFlow) => 4,
-                        Some(DailyBasic | FundShare) => 5,
-                        None => 6,
-                    },
-                );
-            }
-            ExprKind::Call { args, .. } => pending.extend(args),
-            ExprKind::IntLit(_) | ExprKind::FloatLit(_) => {}
-        }
+    for field in spec.referenced_builtins().iter() {
+        family = family.min(match field.dataset() {
+            Some(
+                Forecast | Express | ShareFloat | HolderTrade | Repurchase | PledgeStat
+                | HolderNumber | SecurityOwnership,
+            ) => return 0,
+            Some(IntradayAgg) => 1,
+            Some(MarginTrading) => 2,
+            Some(FinancialReport) => 3,
+            Some(MoneyFlow) => 4,
+            Some(DailyBasic | FundShare) => 5,
+            None => 6,
+        });
     }
     family
 }

@@ -395,7 +395,10 @@ impl Program {
             ExprKind::IntLit(i) => return Ok(self.constant(ParamValue::Int(*i))),
             ExprKind::FloatLit(f) => return Ok(self.constant(ParamValue::Float(*f))),
             ExprKind::Ident(name) => {
-                return if let Some(f) = BuiltinField::from_ident(name) {
+                if let Some(&id) = names.get(name.as_str()) {
+                    return Ok(id);
+                }
+                if let Some(f) = BuiltinField::from_ident(name) {
                     if !f.supported_markets().supports(market) {
                         let msg = match market {
                             MarketDomain::Crypto => format!(
@@ -409,13 +412,9 @@ impl Program {
                         };
                         return Err(FactorError::ty(step, expr.offset, msg));
                     }
-                    Ok(self.push(Instruction::Field(f), f.expr_type(), 0))
-                } else {
-                    names
-                        .get(name.as_str())
-                        .copied()
-                        .ok_or_else(|| err("unknown identifier"))
-                };
+                    return Ok(self.push(Instruction::Field(f), f.expr_type(), 0));
+                }
+                return Err(err("unknown identifier"));
             }
             ExprKind::Call { op, args } => (*op, args),
         };

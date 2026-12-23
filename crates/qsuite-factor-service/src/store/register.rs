@@ -285,6 +285,13 @@ pub(crate) fn create_factor_in(
         }
     };
 
+    if let FactorDefinition::Expr { checked, .. } = &cmd.definition {
+        checked
+            .spec
+            .reject_builtin_shadowing(cmd.market)
+            .map_err(FactorServiceError::Factor)?;
+    }
+
     // Validate parents & parent watermark bound.
     let (dedup_parents, w_parent) = match &cmd.definition {
         FactorDefinition::Expr { parents, .. } => validate_parents_in(tx, market_str, parents)?,
