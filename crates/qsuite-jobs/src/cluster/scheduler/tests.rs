@@ -864,6 +864,324 @@ async fn logical_screen_stream_avoids_training_worker_and_fails_over_on_drain() 
     assert!(c.scheduler.lock().unwrap().batches.is_empty());
 }
 
+#[test]
+fn screen_worker_rank_prefers_idle_multithread_remote_over_warm_busy_local() {
+    let (mut local_busy, _) = node(1, 1);
+    let (reply, _rx) = oneshot::channel();
+    local_busy.pending.insert(
+        1,
+        Pending {
+            workload: WorkloadId::BacktestTask(1),
+            reply,
+            load: None,
+            progress_tx: None,
+        },
+    );
+    let (local_idle, _) = node(1, 1);
+    let (remote_idle_16, _) = node(2, 16);
+    let (mut remote_headroom_16, _) = node(3, 16);
+    let (reply_r, _rx_r) = oneshot::channel();
+    remote_headroom_16.pending.insert(
+        2,
+        Pending {
+            workload: WorkloadId::BacktestTask(2),
+            reply: reply_r,
+            load: Some(Load {
+                estimate: 10.0,
+                threads: 1,
+                serial: true,
+                report_seq: 0,
+            }),
+            progress_tx: None,
+        },
+    );
+    let (mut remote_sat_16, _) = node(4, 16);
+    let (reply_s, _rx_s) = oneshot::channel();
+    remote_sat_16.pending.insert(
+        3,
+        Pending {
+            workload: WorkloadId::MiningJob(1),
+            reply: reply_s,
+            load: Some(Load {
+                estimate: 10.0,
+                threads: 16,
+                serial: false,
+                report_seq: 0,
+            }),
+            progress_tx: None,
+        },
+    );
+    let (remote_idle_32, _) = node(5, 32);
+    let (remote_idle_1, _) = node(6, 1);
+    let (mut remote_pressured_16, _) = node(7, 16);
+    remote_pressured_16.telemetry.memory_pressure = true;
+    let (mut remote_telemetry_busy_16, _) = node(8, 16);
+    remote_telemetry_busy_16.telemetry.busy_threads = 16;
+
+    let rank = crate::cluster::backend::rank_screen_worker;
+    // Exact prod regression: busy warm 1-thread local loses to idle cold 16-core remote.
+    assert!(
+        rank(2, &remote_idle_16, true, false, false, false, true)
+            > rank(1, &local_busy, true, false, true, false, true)
+    );
+    // Idle 16-core remote also outranks idle warm 1-thread local.
+    assert!(
+        rank(2, &remote_idle_16, true, false, false, false, true)
+            > rank(1, &local_idle, true, false, true, false, true)
+    );
+    // Remote with free threads outranks saturated warm 1-thread local.
+    assert!(
+        rank(3, &remote_headroom_16, true, false, false, false, true)
+            > rank(1, &local_busy, true, false, true, false, true)
+    );
+    // Idle cold 16-core remote outranks saturated warm 16-core remote (pending or telemetry).
+    assert!(
+        rank(2, &remote_idle_16, true, false, false, false, true)
+            > rank(4, &remote_sat_16, true, false, true, false, true)
+    );
+    assert!(
+        rank(2, &remote_idle_16, true, false, false, false, true)
+            > rank(8, &remote_telemetry_busy_16, true, false, true, false, true)
+    );
+    // When all are idle 16-core remotes, preserve warm_exact > warm_delta > cold.
+    assert!(
+        rank(2, &remote_idle_16, true, false, true, false, true)
+            > rank(3, &remote_idle_16, true, false, false, true, true)
+    );
+    assert!(
+        rank(3, &remote_idle_16, true, false, false, true, true)
+            > rank(4, &remote_idle_16, true, false, false, false, true)
+    );
+    // Do not cold-migrate off an idle warm 16-core remote onto a larger cold 32-core remote.
+    assert!(
+        rank(2, &remote_idle_16, true, false, true, false, true)
+            > rank(5, &remote_idle_32, true, false, false, false, true)
+    );
+    // Prefer remote over local when threads and cache status match.
+    assert!(
+        rank(6, &remote_idle_1, true, false, false, false, true)
+            > rank(1, &local_idle, true, false, false, false, true)
+    );
+    // Avoid memory-pressured idle nodes when a healthy idle node exists.
+    assert!(
+        rank(2, &remote_idle_16, true, false, false, false, true)
+            > rank(7, &remote_pressured_16, true, false, true, false, false)
+    );
+    // Prefer untried workers over already-tried warm workers.
+    assert!(
+        rank(2, &remote_idle_16, true, false, false, false, true)
+            > rank(3, &remote_idle_16, false, false, true, false, true)
+    );
+    // force_passthrough disables warm_exact preference so worker ID tie-breaker wins.
+    let passthrough_warm = rank(3, &remote_idle_16, true, true, true, false, true);
+    let passthrough_cold = rank(2, &remote_idle_16, true, true, false, false, true);
+    assert!(passthrough_cold > passthrough_warm);
+    // Even when every worker is saturated, prefer 16-core remote over 1-thread local.
+    assert!(
+        rank(4, &remote_sat_16, true, false, false, false, true)
+            > rank(1, &local_busy, true, false, true, false, true)
+    );
+}
+
+#[tokio::test]
+async fn logical_screen_spills_from_busy_warm_local_to_idle_remote_and_defers_saturated_shard() {
+    struct TwoShardProvider;
+    impl ScreenShardProvider for TwoShardProvider {
+        fn delta_for(&self, _shard_id: u32, _base_revision: u64) -> Option<ScreenShardDelta> {
+            None
+        }
+        fn full_ids(&self, shard_id: u32, _range: Range<usize>) -> Result<Vec<i64>, ProtoError> {
+            Ok(vec![shard_id as i64 + 1])
+        }
+        fn load_reps(
+            &self,
+            ids: &[i64],
+            _max_expanded_bytes: usize,
+            _max_blob_bytes: usize,
+            _stop: &AtomicBool,
+        ) -> Result<(usize, ScreenRepChunk), ProtoError> {
+            let mut blobs = Vec::new();
+            let d = "2024-01-01".parse().unwrap();
+            let reps = ids
+                .iter()
+                .map(|&factor_id| {
+                    let fp = qsuite_factor_types::eval::FactorFingerprint {
+                        fp_config_hash: "fp".into(),
+                        data_latest_date: d,
+                        start_date: d,
+                        end_date: d,
+                        universe: "all-stock".into(),
+                        neutralize: qsuite_eval::NeutralizeMode::None,
+                        sample_days: 1,
+                        security_count: 4,
+                        coverage_ratio: 1.0,
+                        data: vec![1, 2, -2, -1],
+                    };
+                    WireCurationRep {
+                        factor_id,
+                        fingerprint: WireFingerprint::attach(fp, &mut blobs).unwrap(),
+                    }
+                })
+                .collect();
+            Ok((ids.len(), ScreenRepChunk { reps, blobs }))
+        }
+    }
+
+    let (_dir, c) = cluster();
+    c.set_local_enabled(true);
+    let (mut local_node, mut local_rx) = node(1, 1);
+    let (reply, _rx) = oneshot::channel();
+    local_node.pending.insert(
+        99,
+        Pending {
+            workload: WorkloadId::BacktestTask(787),
+            reply,
+            load: None,
+            progress_tx: None,
+        },
+    );
+    let (remote_node, mut remote_rx) = node(2, 16);
+    {
+        let mut nodes = c.nodes.lock().unwrap();
+        nodes.insert(1, local_node);
+        nodes.insert(2, remote_node);
+    }
+    // Seed exact warm revisions for both shards on busy 1-thread local worker 1.
+    {
+        let mut revs = c.screen_revisions.lock().unwrap();
+        revs.insert(
+            (
+                1,
+                "session1".into(),
+                "curation".into(),
+                screen_bucket_key("curation", "fp", 0, 2),
+            ),
+            11,
+        );
+        revs.insert(
+            (
+                1,
+                "session1".into(),
+                "curation".into(),
+                screen_bucket_key("curation", "fp", 1, 2),
+            ),
+            22,
+        );
+    }
+    let mut backend = backend(&c);
+    let job = tokio::task::spawn_blocking(move || {
+        let stop = AtomicBool::new(false);
+        let req = LogicalScreenRequest {
+            domain: "curation".into(),
+            snapshot_ref: None,
+            fp_config_hash: "fp".into(),
+            expected_dims: Some((4, 1)),
+            threshold: 0.5,
+            fp: qsuite_eval::FingerprintConfig {
+                sample_days: 1,
+                coarse_margin: 0.0,
+                low_coverage_fallback: 0.0,
+            },
+            include_intra_candidates: false,
+            signed: false,
+            shards: vec![
+                LogicalScreenShard {
+                    shard_id: 0,
+                    total_shards: 2,
+                    probe_base_revision: None,
+                    target_revision: 11,
+                    representative_count: 1,
+                    estimated_bytes: 1024,
+                },
+                LogicalScreenShard {
+                    shard_id: 1,
+                    total_shards: 2,
+                    probe_base_revision: None,
+                    target_revision: 22,
+                    representative_count: 1,
+                    estimated_bytes: 1024,
+                },
+            ],
+            candidates: vec![],
+            candidate_blobs: vec![],
+        };
+        let mut seen = Vec::new();
+        backend
+            .execute_screen_stream(req, &TwoShardProvider, &stop, &mut |chunk| {
+                seen.push((chunk.shard_id, chunk.target_revision));
+                Ok(StreamDecision::Continue)
+            })
+            .unwrap();
+        seen
+    });
+
+    let serve = async {
+        // Shard 0 spills to idle 16-core remote worker 2.
+        let Some((_, WsMessage::Binary(frame0))) = remote_rx.recv().await else {
+            panic!()
+        };
+        let MasterToWorker::Request { req_id: r0, .. } = MasterToWorker::decode(&frame0).unwrap()
+        else {
+            panic!()
+        };
+        // Shard 1 must wait instead of pinning onto saturated 1-thread local worker 1.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        reply_screen(
+            &c,
+            2,
+            r0,
+            CurateScreenOutput::Screened {
+                comparisons: 1,
+                matches: vec![],
+            },
+        );
+        // Once remote worker 2 completes shard 0, shard 1 runs on worker 2 as well.
+        let Some((_, WsMessage::Binary(frame1))) = remote_rx.recv().await else {
+            panic!()
+        };
+        let MasterToWorker::Request { req_id: r1, .. } = MasterToWorker::decode(&frame1).unwrap()
+        else {
+            panic!()
+        };
+        reply_screen(
+            &c,
+            2,
+            r1,
+            CurateScreenOutput::Screened {
+                comparisons: 1,
+                matches: vec![],
+            },
+        );
+        let mut seen = job.await.unwrap();
+        seen.sort();
+        assert_eq!(seen, vec![(0, 11), (1, 22)]);
+    };
+    tokio::select! {
+        _ = serve => {}
+        Some(_) = local_rx.recv() => panic!("screen pinned onto saturated 1-thread local worker"),
+        _ = tokio::time::sleep(Duration::from_secs(3)) => panic!("screen stream stalled"),
+    }
+    let revs = c.screen_revisions.lock().unwrap();
+    assert_eq!(
+        revs.get(&(
+            2,
+            "session2".into(),
+            "curation".into(),
+            screen_bucket_key("curation", "fp", 0, 2),
+        )),
+        Some(&11)
+    );
+    assert_eq!(
+        revs.get(&(
+            2,
+            "session2".into(),
+            "curation".into(),
+            screen_bucket_key("curation", "fp", 1, 2),
+        )),
+        Some(&22)
+    );
+}
+
 fn reply_screen(c: &WorkerCluster, worker: u64, req_id: u64, out: CurateScreenOutput) {
     let mut nodes = c.nodes.lock().unwrap();
     let pending = nodes.get_mut(&worker).unwrap().complete(req_id, 1).unwrap();
