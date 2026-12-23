@@ -46,7 +46,7 @@ After `git rebase origin/main`, explicitly verify every contract that Git can me
 
 ## 3. Disk-Safe Local Verification & `diff-cov`
 
-Check disk space first (`df -h /data`): a worktree `target/` (~25 GB) plus an `llvm-cov` target (~14 GB) can exhaust `/data`.
+Check disk space first (`df -h /data`): a worktree `target/debug` (~25 GB) plus `target/llvm-cov` (~14 GB) can exhaust `/data`.
 
 1. Run static + fast + full lint gates:
    ```bash
@@ -55,14 +55,11 @@ Check disk space first (`df -h /data`): a worktree `target/` (~25 GB) plus an `l
    ./scripts/qa-check.sh rust-lint
    ```
 2. Run targeted `nextest` with `QSUITE_NEXTEST_PROFILE=ci` (always read `target/nextest/ci/junit.xml` on failure instead of relying on PTY output; include `-p qsuite-strategy-compiler` whenever `qsuite-strategy-sdk` changed).
-3. Before running `diff-cov`, **commit locally** (`scripts/qa-check.sh diff-cov` diffs `origin/main...HEAD`) and remove your own redundant worktree `target/` if `/data` has `< 35 GB` free:
+3. Before running `diff-cov`, **commit locally** (`scripts/qa-check.sh diff-cov` diffs `origin/main...HEAD`); if `/data` has `< 35 GB` free, remove your own worktree `target/debug` first. `qa-check.sh diff-cov` defaults to `<worktree>/target/llvm-cov` (isolated from `target/debug` and removed with the worktree):
    ```bash
-   CARGO_TARGET_DIR=/data/build/coverage/<branch-slug> \
-   CARGO_BUILD_BUILD_DIR=/data/build/coverage/<branch-slug> \
-   QSUITE_NEXTEST_PROFILE=ci \
-   ./scripts/qa-check.sh diff-cov origin/main
+   QSUITE_NEXTEST_PROFILE=ci ./scripts/qa-check.sh diff-cov origin/main
    ```
-   Confirm `>= 90.0%`, then delete `/data/build/coverage/<branch-slug>` when done. (Never delete another session's directories.)
+   Confirm `>= 90.0%`, then delete `./target/llvm-cov` when done to reclaim disk space immediately. (Never delete another session's worktree or build directories.)
 
 ## 4. Push, Watch CI, Merge & Clean Up
 
