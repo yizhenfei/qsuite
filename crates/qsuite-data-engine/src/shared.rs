@@ -308,6 +308,7 @@ impl DatasetKey {
                         | Repurchase
                         | HolderNumber
                         | PledgeStat
+                        | SecurityOwnership
                 )
         )
     }

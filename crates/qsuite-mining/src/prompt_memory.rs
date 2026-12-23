@@ -16,7 +16,7 @@ fn dataset_family(expr_toml: &str) -> usize {
                     match BuiltinField::from_ident(name).and_then(BuiltinField::dataset) {
                         Some(
                             Forecast | Express | ShareFloat | HolderTrade | Repurchase | PledgeStat
-                            | HolderNumber,
+                            | HolderNumber | SecurityOwnership,
                         ) => return 0,
                         Some(IntradayAgg) => 1,
                         Some(MarginTrading) => 2,

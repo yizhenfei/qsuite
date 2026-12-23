@@ -26,6 +26,7 @@ pub enum Dataset {
     Futures,
     MinuteBar,
     IntradayAgg,
+    Ownership,
 }
 
 impl Dataset {
@@ -49,6 +50,7 @@ impl Dataset {
             Self::Futures => "futures",
             Self::MinuteBar => "minute-bar",
             Self::IntradayAgg => "intraday-agg",
+            Self::Ownership => "ownership",
         }
     }
 }

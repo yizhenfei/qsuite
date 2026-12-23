@@ -41,6 +41,7 @@ mod inner {
                 Dataset::MarginTrading => Some(GpFieldGroup::MarginTrading),
                 Dataset::FinancialReport => Some(GpFieldGroup::FinancialReport),
                 Dataset::IntradayAgg => Some(GpFieldGroup::Intraday),
+                Dataset::SecurityOwnership => Some(GpFieldGroup::Ownership),
                 Dataset::Forecast
                 | Dataset::Express
                 | Dataset::ShareFloat

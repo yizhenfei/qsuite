@@ -49,6 +49,8 @@ pub use industry::*;
 
 pub mod intraday;
 
+pub mod ownership;
+
 pub mod crypto;
 pub use crypto::{
     BINANCE_FAPI_HOST, BINANCE_MIN_INTERVAL_MS, BINANCE_SPOT_API_HOST, BINANCE_VISION_HOST,

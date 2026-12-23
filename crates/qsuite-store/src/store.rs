@@ -44,9 +44,10 @@ use crate::{
     express::*, forecast::*, holder_number::*, holder_trade::*, index_weight::*,
     phase2::phase2_refs, repurchase::*, share_float::*,
 };
-use qsuite_core::SecurityIndustry;
 use qsuite_core::{IndexConstituent, IndexDailyBar};
+use qsuite_core::{SecurityIndustry, SecurityOwnership};
 
+use crate::ownership::*;
 use crate::security_info::{
     SECURITY_INFO_TABLE_STEM, read_security_info_parquet, validate_security_info_table,
     write_security_info_parquet,
@@ -190,6 +191,14 @@ fn industry_refs(
     securities: &[SecurityInfo],
 ) -> Result<(), StoreError> {
     validate_security_industry_against_refs(rows, securities)
+}
+
+fn ownership_refs(
+    rows: &[SecurityOwnership],
+    calendar: &TradingCalendar,
+    securities: &[SecurityInfo],
+) -> Result<(), StoreError> {
+    validate_security_ownership_against_refs(rows, securities, Some(calendar.last()))
 }
 
 fn share_capital_refs(
@@ -756,6 +765,28 @@ impl DataStore {
         Ok(())
     }
 
+    pub(crate) fn validate_retained_ownership(
+        &self,
+        manifest: &Manifest,
+        securities: &[SecurityInfo],
+        latest_trade_date: TradeDate,
+    ) -> Result<(), StoreError> {
+        if let Some(ownership) = &manifest.tables.security_ownership {
+            let path = self.ensure_and_verify_file(
+                &ownership.path,
+                ownership.byte_size,
+                &ownership.sha256,
+            )?;
+            let existing = read_security_ownership_parquet(&path)?;
+            validate_security_ownership_against_refs(
+                &existing,
+                securities,
+                Some(latest_trade_date),
+            )?;
+        }
+        Ok(())
+    }
+
     fn validate_retained_share_capital(
         &self,
         manifest: &Manifest,
@@ -908,6 +939,19 @@ impl DataStore {
         write_security_industry_parquet,
         industry_refs,
         stage_industry
+    );
+
+    referenced_table_methods!(
+        security_ownership,
+        SecurityOwnership,
+        SECURITY_OWNERSHIP_TABLE_STEM,
+        read_security_ownership,
+        verify_security_ownership,
+        publish_security_ownership,
+        read_security_ownership_parquet,
+        write_security_ownership_parquet,
+        ownership_refs,
+        pub stage_ownership
     );
 
     referenced_table_methods!(
@@ -2370,6 +2414,7 @@ impl DataStore {
         } else {
             self.validate_retained_industry(manifest, securities)?;
         }
+        self.validate_retained_ownership(manifest, securities, calendar.last())?;
         if let Some(rows) = share_capital {
             on_stage(&format!("share_capital (rows={})", rows.len()));
             Self::stage_share_capital(session, manifest, calendar, securities, rows)?;

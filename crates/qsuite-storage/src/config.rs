@@ -441,6 +441,7 @@ pub struct ConfigFile {
     pub worker_server: Option<WorkerServerConfig>,
     pub tushare: Option<TushareConfig>,
     pub intraday: Option<IntradayConfig>,
+    pub ownership: Option<OwnershipConfig>,
     pub crypto: CryptoConfig,
     pub server: ServerConfig,
     pub binaries: BinariesConfig,
@@ -604,6 +605,26 @@ impl IntradayConfig {
             });
         }
         Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct OwnershipConfig {
+    pub baseline_path: Option<PathBuf>,
+}
+
+impl OwnershipConfig {
+    pub fn resolve_baseline_path(&self, config_path: Option<&Path>) -> Option<PathBuf> {
+        self.baseline_path.as_ref().map(|p| {
+            if p.is_absolute() {
+                p.clone()
+            } else if let Some(parent) = config_path.and_then(Path::parent) {
+                parent.join(p)
+            } else {
+                p.clone()
+            }
+        })
     }
 }
 
@@ -1060,6 +1081,29 @@ instance_types=["ecs.c8a.4xlarge"]"#;
         let debug = format!("{config:?}");
         assert!(debug.contains("[REDACTED]"));
         assert!(!debug.contains("private-value"));
+    }
+
+    #[test]
+    fn ownership_config_resolves_relative_and_absolute_baseline_paths() {
+        let abs = OwnershipConfig {
+            baseline_path: Some(PathBuf::from("/abs/baseline.parquet")),
+        };
+        assert_eq!(
+            abs.resolve_baseline_path(Some(Path::new("/etc/qsuite/qsuited.toml"))),
+            Some(PathBuf::from("/abs/baseline.parquet"))
+        );
+        let rel = OwnershipConfig {
+            baseline_path: Some(PathBuf::from("data/baseline.parquet")),
+        };
+        assert_eq!(
+            rel.resolve_baseline_path(Some(Path::new("/etc/qsuite/qsuited.toml"))),
+            Some(PathBuf::from("/etc/qsuite/data/baseline.parquet"))
+        );
+        assert_eq!(
+            rel.resolve_baseline_path(None),
+            Some(PathBuf::from("data/baseline.parquet"))
+        );
+        assert_eq!(OwnershipConfig::default().resolve_baseline_path(None), None);
     }
 
     #[test]

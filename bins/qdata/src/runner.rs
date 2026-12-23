@@ -1502,6 +1502,23 @@ fn dispatch<'a>(
             )? {
                 return Ok(());
             }
+            if crate::ownership_runner::try_run(
+                &command,
+                &store,
+                config_file
+                    .ownership
+                    .as_ref()
+                    .unwrap_or(&config::OwnershipConfig::default()),
+                config_file
+                    .tushare
+                    .as_ref()
+                    .unwrap_or(&config::TushareConfig::default()),
+                layout.config_path.as_deref(),
+                now,
+                out,
+            )? {
+                return Ok(());
+            }
             let extension = crate::tushare_runner::extension(
                 &command,
                 config_file.tushare.unwrap_or_default(),
@@ -1906,6 +1923,9 @@ fn verify_command(
         if let Some(dataset) = only.filter(|dataset| crate::intraday_runner::is_intraday(*dataset))
         {
             return crate::intraday_runner::verify_dataset(store, dataset, options, out);
+        }
+        if only.is_some_and(crate::ownership_runner::is_ownership) {
+            return crate::ownership_runner::verify_ownership(store, out);
         }
         if only == Some(Dataset::EtfNav) {
             return etf_nav_verify(store, out);

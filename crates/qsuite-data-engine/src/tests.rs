@@ -865,8 +865,8 @@ fn tushare_fields_are_nan_when_optional_tables_are_absent() {
         .iter()
         .filter(|field| field.dataset().is_some())
     {
-        let checked = if *field == BuiltinField::EvtForecastIsLoss {
-            check_factor(&formula("where(!evt_forecast_is_loss, 1.0, 0.0)")).unwrap()
+        let checked = if field.expr_type().value_type == ValueType::Bool {
+            check_factor(&formula(&format!("where(!{}, 1.0, 0.0)", field.as_str()))).unwrap()
         } else {
             check_factor(&formula(field.as_str())).unwrap()
         };
@@ -2863,4 +2863,155 @@ fn build_sim_uses_shared_cache_accounts_raw_sim_admission_and_hides_sim_fields()
             warm_plan.missing
         );
     }
+}
+
+#[test]
+fn security_ownership_pit_transitions_rename_and_absent_table() {
+    use qsuite_core::{OwnershipType, SecurityOwnership};
+    let fixture = market_fixture();
+    let id = fixture.ids[0];
+    let other = fixture.ids[1];
+    let dates = &fixture.dates;
+    let panel = load(&fixture.store, dates[0], dates[3], 0, None).unwrap();
+
+    // Absent security_ownership table evaluates to Missing / NaN cleanly.
+    let missing_loaded = load_test_columns(
+        &fixture.store,
+        &panel,
+        [BuiltinField::IsSoe, BuiltinField::OwnChangeDays],
+    )
+    .unwrap();
+    assert_eq!(
+        *missing_loaded.boolean[&BuiltinField::IsSoe].get(0, 0),
+        BoolVal::Missing
+    );
+    assert!(
+        missing_loaded.numeric[&BuiltinField::OwnChangeDays]
+            .get(0, 0)
+            .is_nan()
+    );
+
+    // Publish 4 intervals on `id`:
+    //   d0 LocalSoe "A" -> d1 LocalSoe "B" (rename only, must NOT reset own_change_days)
+    //   -> d2 NoController -> d3 Private
+    // And 1 interval on `other`: d0 CentralSoe -> open.
+    fixture
+        .store
+        .publish_security_ownership(&[
+            SecurityOwnership {
+                security_id: id,
+                in_date: dates[0],
+                out_date: Some(dates[1]),
+                ownership_type: OwnershipType::LocalSoe,
+                controller_name: "市国资委".into(),
+            },
+            SecurityOwnership {
+                security_id: id,
+                in_date: dates[1],
+                out_date: Some(dates[2]),
+                ownership_type: OwnershipType::LocalSoe,
+                controller_name: "省国资委".into(),
+            },
+            SecurityOwnership {
+                security_id: id,
+                in_date: dates[2],
+                out_date: Some(dates[3]),
+                ownership_type: OwnershipType::NoController,
+                controller_name: String::new(),
+            },
+            SecurityOwnership {
+                security_id: id,
+                in_date: dates[3],
+                out_date: None,
+                ownership_type: OwnershipType::Private,
+                controller_name: "张三".into(),
+            },
+            SecurityOwnership {
+                security_id: other,
+                in_date: dates[0],
+                out_date: None,
+                ownership_type: OwnershipType::CentralSoe,
+                controller_name: "国务院国资委".into(),
+            },
+        ])
+        .unwrap();
+
+    let col = panel
+        .securities
+        .iter()
+        .position(|s| s.security_id == id)
+        .unwrap();
+    let other_col = panel
+        .securities
+        .iter()
+        .position(|s| s.security_id == other)
+        .unwrap();
+    let loaded = load_test_columns(
+        &fixture.store,
+        &panel,
+        [
+            BuiltinField::IsSoe,
+            BuiltinField::IsCentralSoe,
+            BuiltinField::IsLocalSoe,
+            BuiltinField::IsPrivate,
+            BuiltinField::OwnChangeDays,
+        ],
+    )
+    .unwrap();
+    assert_eq!(
+        *loaded.boolean[&BuiltinField::IsSoe].get(0, col),
+        BoolVal::True
+    );
+    assert_eq!(
+        *loaded.boolean[&BuiltinField::IsLocalSoe].get(1, col),
+        BoolVal::True
+    );
+    assert_eq!(
+        *loaded.boolean[&BuiltinField::IsCentralSoe].get(0, other_col),
+        BoolVal::True
+    );
+    assert_eq!(
+        *loaded.boolean[&BuiltinField::IsSoe].get(2, col),
+        BoolVal::False
+    );
+    assert_eq!(
+        *loaded.boolean[&BuiltinField::IsPrivate].get(3, col),
+        BoolVal::True
+    );
+    // Same-type rename on d1 must NOT reset own_change_days.
+    assert!(
+        loaded.numeric[&BuiltinField::OwnChangeDays]
+            .get(0, col)
+            .is_nan()
+    );
+    assert!(
+        loaded.numeric[&BuiltinField::OwnChangeDays]
+            .get(1, col)
+            .is_nan()
+    );
+    // Type changes on d2 and d3 reset own_change_days to 0.0.
+    assert_eq!(
+        *loaded.numeric[&BuiltinField::OwnChangeDays].get(2, col),
+        0.0
+    );
+    assert_eq!(
+        *loaded.numeric[&BuiltinField::OwnChangeDays].get(3, col),
+        0.0
+    );
+
+    // Verify factor evaluation over the ownership fields.
+    assert_eq!(
+        tushare_values(&fixture.store, &panel, "where(is_soe, 1.0, 0.0)", id),
+        vec![1.0, 1.0, 0.0, 0.0]
+    );
+    let chg = tushare_values(
+        &fixture.store,
+        &panel,
+        "where(lt(own_change_days, 10), 1.0, 0.0)",
+        id,
+    );
+    assert!(chg[0].is_nan());
+    assert!(chg[1].is_nan());
+    assert_eq!(chg[2], 1.0);
+    assert_eq!(chg[3], 1.0);
 }

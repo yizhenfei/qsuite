@@ -46,6 +46,9 @@ pub use market::*;
 pub mod industry;
 pub use industry::*;
 
+pub mod ownership;
+pub use ownership::*;
+
 pub mod etf_nav;
 pub use etf_nav::*;
 pub mod share_capital;

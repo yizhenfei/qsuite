@@ -23,11 +23,11 @@ FIELDS = {name: unit for unit, names in (
         'fin_net_profit_sq fin_ocf_sq evt_forecast_net_profit evt_express_revenue '
         'evt_express_net_profit evt_repurchase_amount_90d'),
     ('raw_price', 'raw_close pre_close limit_up limit_down'),
-    ('bool', 'has_price_limit is_st evt_forecast_is_loss'),
+    ('bool', 'has_price_limit is_st evt_forecast_is_loss is_soe is_central_soe is_local_soe is_private'),
     ('number', 'list_days turnover_rate turnover_rate_f pe pe_ttm pb ps ps_ttm dv_ratio dv_ttm '
         'fin_revenue_yoy fin_net_profit_yoy fin_roe fin_roe_dt fin_roa fin_gross_margin '
         'evt_forecast_pchg evt_express_roe evt_float_ratio_30d evt_float_ratio_90d '
-        'evt_holder_net_ratio_60d evt_pledge_ratio evt_holder_num evt_holder_num_chg'),
+        'evt_holder_net_ratio_60d evt_pledge_ratio evt_holder_num evt_holder_num_chg own_change_days'),
     ('volume', 'volume short_volume short_sell_volume short_repay_volume mf_net_vol mf_main_net_vol '
         'etf_share'),
 ) for name in names.split()}

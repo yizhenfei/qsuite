@@ -96,6 +96,7 @@ pub enum Dataset {
     HolderNumber,
     FundShare,
     IntradayAgg,
+    SecurityOwnership,
 }
 
 macro_rules! define_builtins {
@@ -254,6 +255,12 @@ define_builtins!(
     (IdUpVolShare, "id_up_vol_share", IntradayAgg),
     (IdAmihud, "id_amihud", IntradayAgg),
     (IdPathEfficiency, "id_path_efficiency", IntradayAgg),
+    // Append ownership fields after IdPathEfficiency to preserve every existing BuiltinField code & expr_hash.
+    (IsSoe, "is_soe", SecurityOwnership),
+    (IsCentralSoe, "is_central_soe", SecurityOwnership),
+    (IsLocalSoe, "is_local_soe", SecurityOwnership),
+    (IsPrivate, "is_private", SecurityOwnership),
+    (OwnChangeDays, "own_change_days", SecurityOwnership),
 );
 
 macro_rules! define_ops {
@@ -446,11 +453,16 @@ mod metadata_tests {
     fn builtins_have_unique_parseable_metadata() {
         assert_eq!(
             BuiltinField::ALL.len(),
-            BuiltinField::IdPathEfficiency.code() as usize + 1
+            BuiltinField::OwnChangeDays.code() as usize + 1
         );
         assert_eq!(BuiltinField::EtfShare.code(), 78);
         assert_eq!(BuiltinField::TakerLsVolRatio.code(), 95);
         assert_eq!(BuiltinField::IdRetFirst30m.code(), 96);
+        assert_eq!(BuiltinField::IdPathEfficiency.code(), 111);
+        assert_eq!(
+            BuiltinField::OwnChangeDays.code(),
+            BuiltinField::IdPathEfficiency.code() + 5
+        );
         assert!(
             BuiltinField::AdjClose
                 .supported_markets()

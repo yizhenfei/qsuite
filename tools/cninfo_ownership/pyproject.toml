@@ -1,0 +1,24 @@
+[project]
+name = "cninfo-ownership"
+version = "0.1.0"
+description = "Zero-fee Cninfo annual-report text corpus and PIT security_ownership baseline builder for QSuite"
+requires-python = ">=3.11"
+dependencies = [
+    "httpx>=0.27",
+    "pyarrow>=16.0",
+    "pypdf>=4.0",
+    "zstandard>=0.22",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0",
+    "ruff>=0.6",
+]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]

@@ -291,6 +291,23 @@ impl DataStore {
                 validate_security_industry_against_refs(rows, s),
             );
         }
+        if let Some(entry) = &t.security_ownership {
+            let ownership = report.read(
+                root,
+                SECURITY_OWNERSHIP_TABLE_STEM,
+                Some(entry),
+                false,
+                read_security_ownership_parquet,
+                Vec::len,
+            );
+            if let (Some(rows), Some(s)) = (&ownership, &securities) {
+                report.check(
+                    SECURITY_OWNERSHIP_TABLE_STEM,
+                    "references",
+                    validate_security_ownership_against_refs(rows, s, Some(latest)),
+                );
+            }
+        }
         if let Some(entry) = &t.share_capital {
             let shares = report.read(
                 root,

@@ -53,6 +53,7 @@ pub struct Tables {
     pub trading_calendar: bool,
     pub security_info: bool,
     pub security_industry: bool,
+    pub security_ownership: bool,
     pub share_capital: bool,
     pub corporate_action: bool,
     pub index_info: bool,
@@ -178,6 +179,7 @@ impl DataStoreCapabilities {
                 trading_calendar: tables.trading_calendar.is_some(),
                 security_info: tables.security_info.is_some(),
                 security_industry: tables.security_industry.is_some(),
+                security_ownership: tables.security_ownership.is_some(),
                 share_capital: tables.share_capital.is_some(),
                 corporate_action: tables.corporate_action.is_some(),
                 index_info: tables.index_info.is_some(),
@@ -362,6 +364,7 @@ mod tests {
         assert!(!empty_tables.minute_bar);
         assert!(empty_tables.minute_bar_years.is_empty());
         assert!(!empty_tables.intraday_agg_daily);
+        assert!(!empty_tables.security_ownership);
         assert!(empty_tables.intraday_agg_daily_years.is_empty());
         assert!(empty.available_future_products.is_empty());
         let dsl = build_factor_dsl_capabilities_for_market(Some(MarketDomain::CnA));

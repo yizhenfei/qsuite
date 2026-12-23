@@ -2,8 +2,8 @@
 
 use super::{DatasetColumns, decimal, listed};
 use qsuite_core::{
-    Decimal, Express, Forecast, HolderNumber, HolderTrade, PledgeStat, Repurchase, SecurityId,
-    SecurityType, ShareFloat, TradeDate,
+    Decimal, Express, Forecast, HolderNumber, HolderTrade, OwnershipType, PledgeStat, Repurchase,
+    SecurityId, SecurityOwnership, SecurityType, ShareFloat, TradeDate,
 };
 use qsuite_factor::{BoolVal, BuiltinField, MarketPanel};
 use std::collections::BTreeMap;
@@ -262,6 +262,67 @@ pub(super) fn holder_number(
                         BuiltinField::EvtHolderNum => current as f64,
                         BuiltinField::EvtHolderNumChg => previous
                             .map_or(f64::NAN, |previous| current as f64 / previous as f64 - 1.0),
+                        _ => unreachable!(),
+                    };
+                }
+            }
+        },
+    );
+}
+
+pub(super) fn ownership(
+    panel: &MarketPanel,
+    fields: &mut DatasetColumns<'_>,
+    bool_fields: &mut [(&BuiltinField, &mut Vec<BoolVal>)],
+    rows: Vec<SecurityOwnership>,
+) {
+    stock_histories(
+        panel,
+        rows,
+        |row| (row.security_id, row.in_date),
+        |col, history| {
+            let mut idx = 0usize;
+            let mut prev_type: Option<OwnershipType> = None;
+            let mut last_type_change: Option<TradeDate> = None;
+            for (cell, date) in stock_cells(panel, col) {
+                while idx < history.len() && history[idx].out_date.is_some_and(|out| out <= date) {
+                    let ended = history[idx].ownership_type;
+                    if prev_type.is_some_and(|p| p != ended) {
+                        last_type_change = Some(history[idx].in_date);
+                    }
+                    prev_type = Some(ended);
+                    idx += 1;
+                }
+                let Some(row) = history
+                    .get(idx)
+                    .filter(|r| r.in_date <= date && r.out_date.is_none_or(|out| date < out))
+                else {
+                    continue;
+                };
+                let effective_change = match prev_type {
+                    Some(prev) if prev != row.ownership_type => Some(row.in_date),
+                    _ => last_type_change,
+                };
+                for (field, values) in &mut *bool_fields {
+                    values[cell] = match field {
+                        BuiltinField::IsSoe => row.ownership_type.is_soe().into(),
+                        BuiltinField::IsCentralSoe => {
+                            (row.ownership_type == OwnershipType::CentralSoe).into()
+                        }
+                        BuiltinField::IsLocalSoe => {
+                            (row.ownership_type == OwnershipType::LocalSoe).into()
+                        }
+                        BuiltinField::IsPrivate => {
+                            (row.ownership_type == OwnershipType::Private).into()
+                        }
+                        _ => unreachable!(),
+                    };
+                }
+                for (field, values) in &mut *fields {
+                    values[cell] = match field {
+                        BuiltinField::OwnChangeDays => {
+                            effective_change.map_or(f64::NAN, |chg| age(date, chg) as f64)
+                        }
                         _ => unreachable!(),
                     };
                 }

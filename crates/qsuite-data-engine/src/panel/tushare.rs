@@ -7,12 +7,11 @@ use arrow_array::{
 use qsuite_core::{
     Decimal, FinancialReport, SecurityId, SecurityInfo, SecurityType, TradeDate, TradeStatus,
 };
-use qsuite_factor::Dataset;
-use qsuite_factor::{BuiltinField, FactorError};
+use qsuite_factor::{BuiltinField, Dataset, FactorError, ValueType};
 use qsuite_store::{
     DataStore, EXPRESS_TABLE_STEM, FORECAST_TABLE_STEM, FUND_SHARE_TABLE_STEM,
     HOLDER_NUMBER_TABLE_STEM, HOLDER_TRADE_TABLE_STEM, PLEDGE_STAT_TABLE_STEM,
-    REPURCHASE_TABLE_STEM, SHARE_FLOAT_TABLE_STEM, StoreError,
+    REPURCHASE_TABLE_STEM, SECURITY_OWNERSHIP_TABLE_STEM, SHARE_FLOAT_TABLE_STEM, StoreError,
 };
 use std::collections::BTreeMap;
 
@@ -35,7 +34,7 @@ pub(crate) fn load_tushare_columns(
     let cells = dates.len() * panel.securities.len();
     let mut columns = Buffers::default();
     for field in fields.into_iter().filter(|field| field.dataset().is_some()) {
-        if field == BuiltinField::EvtForecastIsLoss {
+        if field.expr_type().value_type == ValueType::Bool {
             columns
                 .boolean
                 .entry(field)
@@ -72,21 +71,22 @@ pub(crate) fn load_tushare_columns(
         ),
         (Dataset::FundShare, FUND_SHARE_TABLE_STEM, (2010, 1, 4)),
         (Dataset::IntradayAgg, "intraday_agg_daily", (2010, 1, 4)),
+        (
+            Dataset::SecurityOwnership,
+            SECURITY_OWNERSHIP_TABLE_STEM,
+            (2010, 1, 4),
+        ),
     ] {
         let mut fields: Vec<_> = columns
             .numeric
             .iter_mut()
             .filter(|(field, _)| field.dataset() == Some(dataset))
             .collect();
-        let loss = if dataset == Dataset::Forecast {
-            columns
-                .boolean
-                .get_mut(&BuiltinField::EvtForecastIsLoss)
-                .map(Vec::as_mut_slice)
-        } else {
-            None
-        };
-        if fields.is_empty() && loss.is_none() {
+        let has_bool = columns
+            .boolean
+            .keys()
+            .any(|field| field.dataset() == Some(dataset));
+        if fields.is_empty() && !has_bool {
             continue;
         }
         let start_date = TradeDate::from_ymd(coverage_start.0, coverage_start.1, coverage_start.2)
@@ -110,6 +110,10 @@ pub(crate) fn load_tushare_columns(
             }
             Dataset::Forecast => {
                 if let Some(rows) = optional_table(store.read_forecast(), name)? {
+                    let loss = columns
+                        .boolean
+                        .get_mut(&BuiltinField::EvtForecastIsLoss)
+                        .map(Vec::as_mut_slice);
                     events::forecast(panel, &mut fields, loss, rows);
                 }
             }
@@ -141,6 +145,16 @@ pub(crate) fn load_tushare_columns(
             Dataset::HolderNumber => {
                 if let Some(rows) = optional_table(store.read_holder_number(), name)? {
                     events::holder_number(panel, &mut fields, rows);
+                }
+            }
+            Dataset::SecurityOwnership => {
+                if let Some(rows) = optional_table(store.read_security_ownership(), name)? {
+                    let mut bool_fields: Vec<_> = columns
+                        .boolean
+                        .iter_mut()
+                        .filter(|(field, _)| field.dataset() == Some(dataset))
+                        .collect();
+                    events::ownership(panel, &mut fields, &mut bool_fields, rows);
                 }
             }
         }
