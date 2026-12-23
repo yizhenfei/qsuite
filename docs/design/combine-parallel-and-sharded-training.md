@@ -22,7 +22,9 @@
 - **`crates/qsuite-combine`**：
   - `detect_physical_cores()`：Linux 读取 `/sys/devices/system/cpu/cpu*/topology/{physical_package_id,core_id}` 去重统计物理核数；macOS 读取 `sysctl -n hw.physicalcpu`；失败时回退至 `available_parallelism()`。
   - `plan_fold_parallelism(...)`：按物理核上限、单折内存驻留与并发预算计算 `(fold_concurrency, seed_concurrency, booster_threads)`，避免 SMT 超卖与内存膨胀。
-  - **流式有界并发管线**：主线程独占 `Features` 与 `TrainingWindow` 顺序生成 `FoldJob`（无需扩大环形窗容量），`fold_concurrency` 个工作线程在各自线程内执行 `Dataset::build_with_library` + `Booster::train_on_datasets`（多种子可按 `seed_concurrency` 共享 `Arc<Dataset>` 并行）+ 模型重载预测 + `fuse_day_members`，彻底消除主线程串行构建 `Dataset` 瓶颈。
+  - 特征准备阶段的线程数受特征列数和 16 线程上限约束。`qworker` 临时减少共享池的新工作派发，已有工作正常结束。等待 150 毫秒后，只要有空闲线程即可开始。取消和启动都会撤销临时预留。准备首折特征期间，每个计算块开始前可补充空闲线程。
+  - 首折特征就绪时按折数、内存、种子数和模型线程上限重新申请预算。分片内固定单个 Booster 的线程数，新折可以增加并发种子数。主线程独占 `Features` 和 `TrainingWindow`，构造下一折时只使用在途训练之外的线程。每折的种子训练有并发上限，结果按种子顺序汇总。
+  - 派发新折和收到折结果时按剩余工作调整租约。若有未派发的折且暂时无空闲线程，每 100 毫秒重新检查。扩租只取当时的空闲线程，收尾时归还多余线程，核秒按每段实际租用的线程数和持续时间累加。特征准备前的等待不计入训练核秒。
   - **严格按折号有序提交**：结果经 `BTreeMap<fold_index, FoldOutput>` 重排后，按升序执行 `SignalEma`、特征重要性累加、模型归档与进度回调。
   - **`run_time_series_combine`**：同步接入折级并发并在合并阶段按折号有序写回。
 - **OpenMP 线程数一致性约束（重要发现）**：实测 `lib_lightgbm.so` 4.6.0 的 `OMP_SET_NUM_THREADS` 为进程级全局状态，且 `L2Metric::Eval` 的浮点归约顺序随线程数有 1 ULP 差异。若主线程以不同于 `booster_threads` 的线程数并发调用 `Dataset::build_with_library`，会导致并发 `Booster` 的 `best_valid_loss` 出现 1 ULP 抖动。因此每次 `run_folds_inner` 内统一将 `params.num_threads = booster_threads` 用于该次运行的 `Dataset` 构建、训练与推理。
@@ -36,7 +38,7 @@
      - `plan_combine_shards(total_folds, seeds, num_factors)` 按工作量均分连续折段（最多 12 片，每片 ≥ 4 折）。
      - `Features::new_for_range` 对非递推因子直接从分片起点构建 `FactorStream`；对 `ts_sma` 等递推因子从原始起点快进（不预处理丢弃行），确保与全量运行逐位一致。
      - 分片内保留 `use_unit_rank = is_ensemble || signal_ema_halflife.is_some()` 但延迟 `SignalEma` 至 `FinalizeCombine`；同时回传逐折 `per_fold_gain` / `per_fold_split` 与 `zstd` 压缩的原始 OOS 信号附件（附 SHA-256 与 `BlobRef`）。
-     - 调度层为每个 `RunCombineShard` 保留 `combine_slots = 1` 与完整节点线程预算（`Ordered` 项 `threads = max_par.min(n.effective_threads())`），并通过 `SupplyForecast` 与 `DemandSlice.parallelism` 将跨折并行度暴露给弹性伸缩器。
+     - 每个 `RunCombineShard` 申请 1 个训练槽。调度器以折数乘种子数估算并行度，通过 `SupplyForecast` 与 `DemandSlice.parallelism` 提供给弹性伸缩器。线程由节点按本地预算分配。等待槽位时允许无需槽位的工作继续使用节点，详见[集群资源准入](cluster-resource-admission.md)。
   3. **`FinalizeCombine` → `CombineCompleted`**：在 Worker 端验签并解压各分片模型包与信号，按严格折序累加特征重要性、跨折连续运行 `SignalEma`、执行 `combo_hash` 与 `evaluate_signal_matrix`，重新打包统一模型 CAS 附件返回（不占 `combine_slots`）。
 
 ### P2：自适应内存窗口与 `fold_seed` 核秒对齐
