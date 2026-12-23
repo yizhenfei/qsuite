@@ -156,7 +156,6 @@ async fn external_cli() {
     .unwrap();
     assert_eq!(cli("factor check alpha.toml")["ok"], true);
     let id = cli("factor create alpha.toml")["id"].as_i64().unwrap();
-    cli(&format!("factor attach {id}"));
     let eval = cli(&format!(
         "factor eval {id} --wait --daily-csv daily.csv --ic-csv ic.csv --out report.json"
     ));
@@ -171,7 +170,6 @@ async fn external_cli() {
     )
     .unwrap();
     let other = cli("factor create other.toml")["id"].as_i64().unwrap();
-    cli(&format!("factor attach {other}"));
     let second_eval = cli(&format!(
         "factor eval {other} --wait --no-quantiles --min-list-days 2 --booksize 1000 --ic-horizon 1"
     ));
@@ -217,7 +215,6 @@ async fn external_cli() {
     )
     .unwrap();
     let inverse = cli("factor create inverse.toml")["id"].as_i64().unwrap();
-    cli(&format!("factor attach {inverse}"));
     cli(&format!("factor eval {inverse} --wait --neutralize market"));
     let detail = cli(&format!("factor show {inverse}"));
     assert!(detail["evals"][0]["corr_size"].as_f64().unwrap() < -0.999);
