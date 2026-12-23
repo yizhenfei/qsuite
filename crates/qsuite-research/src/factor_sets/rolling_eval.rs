@@ -305,9 +305,20 @@ impl WindowEvaluation<'_> {
         &self,
         backend: &mut dyn KernelBackend,
         required: &HashSet<i64>,
+        previous: &[i64],
         mut progress: impl FnMut(&str, usize, usize) -> Result<()>,
     ) -> Result<(Vec<FactorSetItemSummary>, EvaluationStats)> {
         let mut stats = EvaluationStats::default();
+        let prev_set: HashSet<i64> = previous.iter().copied().collect();
+        let mandatory_owned;
+        let mandatory = if prev_set.is_empty() {
+            required
+        } else {
+            let mut merged = required.clone();
+            merged.extend(prev_set.iter().copied());
+            mandatory_owned = merged;
+            &mandatory_owned
+        };
         let ids: Vec<_> = self.compiled.iter().map(|c| c.id).collect();
         let hash = &self.prepared.eval_config_hash;
         let mut reports = timed(&mut stats.read, || {
@@ -325,7 +336,7 @@ impl WindowEvaluation<'_> {
                 backend,
                 &gate,
                 &mut pending,
-                required,
+                mandatory,
                 &mut progress,
                 &mut stats,
             )?;
@@ -344,16 +355,25 @@ impl WindowEvaluation<'_> {
             reports.extend(more);
         }
         let spec = self.spec;
+        let rolling = spec
+            .rolling
+            .as_ref()
+            .ok_or_else(|| invalid("missing rolling spec"))?;
+        let allow_soft_retain =
+            rolling_select::retain_goal(spec.max_factors, rolling.max_replacements, prev_set.len())
+                > 0;
         let included: HashSet<_> = spec.include_ids.iter().copied().collect();
         let mut items: Vec<_> = reports
             .into_values()
             .filter(|item| {
                 !spec.exclude_ids.contains(&item.factor_id)
                     && (included.contains(&item.factor_id)
-                        || (passes_factor_set_scalar_with_ann(item, spec, self.ann)
-                            && spec.min_positive_year_ratio.is_none_or(|min| {
-                                item.positive_year_ratio.is_some_and(|r| r >= min)
-                            })))
+                        || rolling_select::passes_challenger_gate(item, spec, self.ann)
+                        || (allow_soft_retain
+                            && prev_set.contains(&item.factor_id)
+                            && rolling_select::passes_incumbent_retain_gate(
+                                item, spec, rolling, self.ann,
+                            )))
             })
             .collect();
         sort_factor_set_items_with_ann(
@@ -361,10 +381,7 @@ impl WindowEvaluation<'_> {
             spec.sort_by,
             spec.resolved_round_trip_cost_bps(),
             self.ann,
-            spec.rolling
-                .as_ref()
-                .ok_or_else(|| invalid("missing rolling spec"))?
-                .eval_horizon,
+            rolling.eval_horizon,
         );
         Ok((items, stats))
     }

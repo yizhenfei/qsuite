@@ -160,9 +160,10 @@ impl Plan<'_> {
             stop: self.stop,
         };
         let started = Instant::now();
-        let (ranked, stats) = evaluation.ranked(backend, required, |stage, done, total| {
-            progress.evaluation(stage, done, total)
-        })?;
+        let (ranked, stats) =
+            evaluation.ranked(backend, required, previous, |stage, done, total| {
+                progress.evaluation(stage, done, total)
+            })?;
         let evaluation_elapsed = started.elapsed().saturating_sub(stats.read + stats.write);
         let expressions = compiled.iter().map(|c| (c.id, c.expr.as_str())).collect();
         let position = progress.state.position.clone();
@@ -276,7 +277,7 @@ pub(super) fn build_rolling_slices_with_backend(
     let total = schedule.len();
     let mut digest = Sha256::new();
     digest.update(serde_json::to_vec(&(
-        "rolling_v1",
+        "rolling_v2",
         study.id,
         set_id,
         segment_seq,

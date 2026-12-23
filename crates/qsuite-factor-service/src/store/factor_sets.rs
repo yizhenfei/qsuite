@@ -796,6 +796,29 @@ pub fn passes_factor_set_scalar(i: &FactorSetItemSummary, s: &FactorSetFilterSpe
     passes_factor_set_scalar_with_ann(i, s, 242.0)
 }
 
+/// Data-hygiene and tradability hard constraints applied to incumbent retention.
+///
+/// Each configured bound is fail-closed: missing or NaN metrics reject the item.
+pub fn passes_factor_set_incumbent_hygiene(
+    i: &FactorSetItemSummary,
+    s: &FactorSetFilterSpec,
+) -> bool {
+    s.research
+        .min_coverage
+        .is_none_or(|min| i.research.coverage.is_some_and(|v| v >= min))
+        && s.research
+            .max_tie_ratio
+            .is_none_or(|max| i.research.tie_ratio.is_some_and(|v| v <= max))
+        && s.min_two_sided_turnover
+            .is_none_or(|min| i.two_sided_turnover.is_some_and(|v| v >= min))
+        && s.max_two_sided_turnover
+            .is_none_or(|max| i.two_sided_turnover.is_some_and(|v| v <= max))
+        && s.min_autocorr
+            .is_none_or(|min| i.rank_autocorr_1d.is_some_and(|v| v >= min))
+        && s.max_autocorr
+            .is_none_or(|max| i.rank_autocorr_1d.is_some_and(|v| v <= max))
+}
+
 pub fn sort_factor_set_items_with_ann(
     items: &mut [FactorSetItemSummary],
     priority: FactorSetPriority,

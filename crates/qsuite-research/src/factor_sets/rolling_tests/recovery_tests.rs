@@ -613,3 +613,376 @@ fn changed_calendar_replans_before_validating_the_old_window_count() {
     assert_eq!(detail.slices[0].window_end, "2024-01-26");
     assert_eq!(detail.slices[1].window_end, "2024-01-31");
 }
+
+struct ScenarioBackend {
+    calendar: Vec<TradeDate>,
+    slice0_end: TradeDate,
+    current_end: TradeDate,
+}
+
+impl ScenarioBackend {
+    fn metrics(&self, factor_id: i64, is_slice0: bool) -> (f64, f64, f64, f64, f64) {
+        // Returns (top5_ir_5d, top5_ann_excess_5d, rank_ic_ir_5d, custom_head_ann_excess, fitness)
+        if is_slice0 {
+            if factor_id <= 30 {
+                (3.0, 0.25, 0.5, 0.25, (101 - factor_id) as f64)
+            } else if factor_id <= 45 {
+                (3.0, 0.25, 0.5, 0.25, (81 - factor_id) as f64)
+            } else {
+                (1.0, 0.05, 0.1, 0.05, 1.0)
+            }
+        } else if factor_id <= 3 {
+            // 3 incumbents pass full challenger gate
+            (3.0, 0.25, 0.5, 0.25, (100 - factor_id) as f64)
+        } else if factor_id <= 21 {
+            // 18 incumbents pass hygiene + net_head_excess > 0, fail challenger gate
+            (1.5, 0.05, 0.1, 0.05, (90 - factor_id) as f64)
+        } else if factor_id <= 30 {
+            // 9 incumbents fail net_head_excess <= 0
+            (1.0, 0.001, 0.05, 0.001, 5.0)
+        } else if factor_id <= 45 {
+            // 15 strong challengers pass full challenger gate
+            (3.2, 0.28, 0.6, 0.28, (200 - factor_id) as f64)
+        } else {
+            // 5 weak challengers fail challenger gate
+            (1.2, 0.05, 0.1, 0.05, 10.0)
+        }
+    }
+}
+
+impl KernelBackend for ScenarioBackend {
+    fn execute_request(
+        &mut self,
+        req: ComputeRequest,
+        _stop: &AtomicBool,
+    ) -> std::result::Result<ComputeResponse, ProtoError> {
+        match req {
+            ComputeRequest::PrepareSeedEval(p) => {
+                let end = p
+                    .segment_end
+                    .unwrap_or_else(|| *self.calendar.last().unwrap());
+                self.current_end = end;
+                Ok(ComputeResponse::SeedEvalPrepared(PrepareSeedEvalOutput {
+                    eval: EvalConfig::new(end),
+                    resolved_end: end,
+                    eval_config_hash: end.to_string(),
+                    fp_config_hash: "fp-scenario".into(),
+                    panel_scope: "scope-scenario".into(),
+                    calendar_dates: self.calendar.iter().map(ToString::to_string).collect(),
+                }))
+            }
+            ComputeRequest::ScreenTop5(batch) => {
+                let is_slice0 = self.current_end == self.slice0_end;
+                let items = batch
+                    .items
+                    .into_iter()
+                    .map(|(factor_id, expr)| {
+                        let (ir, ann_excess, _, _, _) = self.metrics(factor_id, is_slice0);
+                        qsuite_factor_types::eval::Top5Screen {
+                            factor_id,
+                            expr_hash: compile(&expr).unwrap().expr_hash,
+                            ir: Some(ir),
+                            ann_excess: Some(ann_excess),
+                            one_sided_turnover: Some(0.1),
+                        }
+                    })
+                    .collect();
+                Ok(ComputeResponse::Top5Screened(ScreenTop5Output {
+                    eval_config_hash: self.current_end.to_string(),
+                    horizon: batch.horizon,
+                    items,
+                }))
+            }
+            ComputeRequest::EvalSeeds(batch) => {
+                let is_slice0 = self.current_end == self.slice0_end;
+                let end = self.current_end;
+                let ic = qsuite_factor_types::eval::IcSummary {
+                    periods: 10,
+                    mean: Some(0.05),
+                    std: Some(0.05),
+                    ir: Some(1.0),
+                    annualized_ir: Some(2.0),
+                    t_stat: Some(3.0),
+                    win_rate: Some(0.6),
+                };
+                let items = batch
+                    .items
+                    .into_iter()
+                    .map(|item| {
+                        let (top5_ir, top5_ex, rank_ic_ir, custom_ex, fitness) =
+                            self.metrics(item.factor_id, is_slice0);
+                        let checked = compile(&item.expr_toml).unwrap();
+                        EvalSeedResult {
+                            factor_id: item.factor_id,
+                            report: Some(qsuite_factor_types::eval::FactorEvalReport {
+                                research: Some(ResearchMetrics {
+                                    top5_ir_5d: Some(top5_ir),
+                                    top5_ann_excess_5d: Some(top5_ex),
+                                    top5_one_sided_turnover_5d: Some(0.1),
+                                    rank_ic_ir_5d: Some(rank_ic_ir),
+                                    coverage: Some(0.9),
+                                    tie_ratio: Some(0.05),
+                                    custom_head_ann_excess: Some(custom_ex),
+                                    custom_head_one_sided_turnover: Some(0.1),
+                                    ..Default::default()
+                                }),
+                                expr_hash: checked.expr_hash,
+                                eval_config_hash: end.to_string(),
+                                param_overrides_json: "{}".into(),
+                                config: qsuite_factor_types::eval::EvalSummaryConfig {
+                                    start_date: self.calendar[0],
+                                    end_date: end,
+                                    data_latest_date: end,
+                                    trading_days: 10,
+                                    warmup_days: 0,
+                                    universe: "all-stock".into(),
+                                    benchmark: "000300.SH".into(),
+                                    min_list_days: 0,
+                                    neutralize: NeutralizeMode::None,
+                                    exec_price: ExecPriceMode::Open,
+                                    truncation: 0.08,
+                                    decay: 0,
+                                    booksize: 10_000_000.0,
+                                    ic_horizon: 1,
+                                    quantiles: false,
+                                },
+                                ic: ic.clone(),
+                                rank_ic: ic.clone(),
+                                portfolio: qsuite_factor_types::eval::PortfolioMetrics {
+                                    excess_pnl: 1.0,
+                                    total_excess_return: 0.1,
+                                    ann_excess_return: 0.2,
+                                    ann_raw_return: 0.2,
+                                    ann_excess_vol: Some(0.1),
+                                    ir: Some(1.5),
+                                    max_drawdown: 0.05,
+                                    max_dd_days: 2,
+                                    calmar: Some(2.0),
+                                    win_days_ratio: 0.6,
+                                    fitness: Some(fitness),
+                                    avg_long_count: 50.0,
+                                    avg_pool_count: 100.0,
+                                    one_sided_turnover: Some(0.1),
+                                    two_sided_turnover: Some(0.2),
+                                    margin_bps: Some(10.0),
+                                },
+                                constraints: qsuite_factor_types::eval::ConstraintStats::default(),
+                                yearly_breakdown: Vec::new(),
+                                quantiles: None,
+                                daily: Vec::new(),
+                                ic_series: Vec::new(),
+                            }),
+                            fingerprint: None,
+                        }
+                    })
+                    .collect();
+                Ok(ComputeResponse::SeedsEvaluated(EvalSeedOutput {
+                    panel_scope: "scope-scenario".into(),
+                    items,
+                    meta: ContextMeta {
+                        warmup_days: 0,
+                        panel_scope: "scope-scenario".into(),
+                        fp_config_hash: "fp-scenario".into(),
+                        expected_dims: (1, 1),
+                    },
+                    blobs: Vec::new(),
+                }))
+            }
+            ComputeRequest::EvalGru(EvalGruRequest {
+                task: GruEvalTask::CorrMatrix { queries, targets },
+                ..
+            }) => {
+                let mut pairs = Vec::new();
+                for (i, &(left_id, _)) in queries.iter().enumerate() {
+                    let row = if targets.is_empty() {
+                        &queries[i..]
+                    } else {
+                        &targets
+                    };
+                    for &(right_id, _) in row {
+                        pairs.push(SignedCorrPair {
+                            left_id,
+                            right_id,
+                            mean_rank_corr: Some(if left_id == right_id { 1.0 } else { 0.1 }),
+                            overlap_days: 10,
+                        });
+                    }
+                }
+                Ok(ComputeResponse::EvalGru(Box::new(
+                    EvalGruResponse::CorrPairs(pairs),
+                )))
+            }
+            _ => Err(ProtoError::Invalid(
+                "unexpected request in scenario backend",
+            )),
+        }
+    }
+}
+
+fn setup_scenario_build() -> (tempfile::TempDir, FactorService, i64, ScenarioBackend) {
+    let dir = tempfile::tempdir().unwrap();
+    let store = FactorService::open_pool_default(dir.path().join("factors.db")).unwrap();
+    let base = TradeDate::from_ymd(2024, 1, 1).unwrap().days_since_epoch();
+    // window_bars = 20, eval_horizon = 5, step_bars = 5 -> Slice 0 eff idx 25 (end 19), Slice 1 eff idx 30 (end 24).
+    let calendar: Vec<_> = (0..31)
+        .map(|i| TradeDate::from_days_since_epoch(base + i).unwrap())
+        .collect();
+    store
+        .create_study(CreateStudyInput {
+            market: "cn_a",
+            bar_interval: "1d",
+            fee_bps: 0.0,
+            name: "rolling-dual-layer-e2e",
+            description: "",
+            universe: "all-stock",
+            benchmark: "000300.SH",
+            min_list_days: 0,
+            neutralize: "none",
+            exec_price: "open",
+            segments: &[StudySegmentInput {
+                name: "seg1".into(),
+                start_date: calendar[0].to_string(),
+                end_date: Some(calendar[30].to_string()),
+            }],
+            phases: &[StudyPhaseBinding {
+                phase_kind: PhaseKind::FactorScreening,
+                segment_seq: 1,
+            }],
+            set_default: true,
+            ignore_discovery_watermark: true,
+            holdout_policy: HoldoutCombinePolicy::default(),
+        })
+        .unwrap();
+    for i in 1..=50 {
+        let id = add_factor(&store, &format!("close + open * {i}"), "2024-01-01");
+        assert_eq!(id, i);
+    }
+    let created = store
+        .create_study_factor_set(
+            None,
+            &CreateStudyFactorSetInput {
+                name: "rolling-scenario".into(),
+                description: None,
+                tags: vec![],
+                source_kind: FactorSetSourceKind::Derived,
+                source_model_id: None,
+                factor_ids: None,
+                spec: FactorSetFilterSpec {
+                    research: ResearchFilter {
+                        min_top5_ir_5d: Some(2.35),
+                        min_rank_ic_ir_5d: Some(0.25),
+                        min_coverage: Some(0.7),
+                        ..Default::default()
+                    },
+                    min_net_top5_excess_5d: Some(0.10),
+                    round_trip_cost_bps: Some(35.0),
+                    max_factors: Some(30),
+                    max_abs_rank_corr: Some(0.55),
+                    sort_by: FactorSetPriority::Fitness,
+                    rolling: Some(FactorSetRollingSpec {
+                        step_bars: 5,
+                        window_bars: 20,
+                        eval_horizon: 5,
+                        head_quantile: 0.05,
+                        max_replacements: Some(8),
+                        auto_import_global: true,
+                    }),
+                    ..Default::default()
+                },
+            },
+        )
+        .unwrap();
+    let task = created.task_id.unwrap();
+    let cursor = serde_json::json!({
+        "set_id": created.set.id, "segment": 1,
+        "spec": serde_json::to_string(&created.set.spec).unwrap(),
+    });
+    store
+        .write_tx(|tx| {
+            let claimed = TaskStore::claim_next_task_in(tx, 1, NOW)?.unwrap();
+            TaskStore::bind_task_snapshot_in(
+                tx,
+                task,
+                claimed.run_epoch,
+                MANIFEST,
+                &cursor.to_string(),
+                NOW,
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let backend = ScenarioBackend {
+        slice0_end: calendar[19],
+        current_end: calendar[19],
+        calendar,
+    };
+    (dir, store, task, backend)
+}
+
+#[test]
+fn dual_layer_hysteresis_end_to_end_prevents_seat_collapse_and_resumes_bit_exact() {
+    let (_dir_clean, store_clean, task_clean, mut backend_clean) = setup_scenario_build();
+    let mut expected = store_clean
+        .execute_study_factor_set_build_with_backend(
+            task_clean,
+            &mut backend_clean,
+            None,
+            &mut |_, _, _| Ok(()),
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(expected.slices.len(), 2);
+    assert_eq!(expected.slices[0].factor_ids, (1..=30).collect::<Vec<_>>());
+    let mut want_slice1: Vec<i64> = (1..=21).collect();
+    want_slice1.extend(31..=39);
+    assert_eq!(expected.slices[1].factor_ids, want_slice1);
+    assert_eq!(expected.slices[1].replaced_count, 9);
+
+    // Interrupt during Retain, restart, interrupt during Fill, restart, and finish.
+    let (_dir, store, task, mut backend) = setup_scenario_build();
+    for stop_phase in [RollingPhase::Retain, RollingPhase::Fill] {
+        let res = store.execute_study_factor_set_build_with_backend(
+            task,
+            &mut backend,
+            None,
+            &mut |_stage, done, total| {
+                assert_eq!(total, 2);
+                if done == 1 {
+                    let saved = store
+                        .prepare_factor_set_build(task)?
+                        .rolling_progress
+                        .unwrap();
+                    if saved.position.as_ref().map(|p| p.phase) == Some(stop_phase) {
+                        return Err(FactorServiceError::Interrupted("stop-phase".into()));
+                    }
+                }
+                Ok(())
+            },
+        );
+        assert!(matches!(res, Err(FactorServiceError::Interrupted(ref s)) if s == "stop-phase"));
+        store
+            .write_tx(|tx| {
+                tx.execute(
+                    "UPDATE tasks SET status='queued' WHERE task_id=? AND status='running'",
+                    [task],
+                )?;
+                TaskStore::claim_next_task_in(tx, 1, NOW)?.unwrap();
+                Ok(())
+            })
+            .unwrap();
+    }
+    let mut resumed = store
+        .execute_study_factor_set_build_with_backend(
+            task,
+            &mut backend,
+            None,
+            &mut |_, _, _| Ok(()),
+        )
+        .unwrap()
+        .unwrap();
+    for slice in resumed.slices.iter_mut().chain(&mut expected.slices) {
+        slice.created_at.clear();
+    }
+    assert_eq!(resumed.slices, expected.slices);
+    assert_eq!(resumed.factor_ids, expected.factor_ids);
+}

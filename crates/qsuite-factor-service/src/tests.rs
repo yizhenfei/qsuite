@@ -9614,6 +9614,101 @@ fn v1_v3_v5_rolling_factor_sets_segment_models_locks_and_v29_to_v30_migration() 
     ));
 }
 
+#[test]
+fn incumbent_hygiene_checks_all_six_bounds_fail_closed_and_ignores_return_gates() {
+    let base = FactorSetItemSummary {
+        research: ResearchMetrics {
+            coverage: Some(0.8),
+            tie_ratio: Some(0.1),
+            top5_ir_5d: Some(0.5),
+            top5_ann_excess_5d: Some(0.01),
+            top5_one_sided_turnover_5d: Some(0.2),
+            rank_ic_ir_5d: Some(0.01),
+            ..Default::default()
+        },
+        margin_bps: None,
+        factor_id: 1,
+        name: None,
+        description: None,
+        ir: Some(0.1),
+        fitness: Some(0.1),
+        rank_ic_mean: Some(0.001),
+        rank_ic_ir: Some(0.01),
+        ann_excess_return: Some(0.01),
+        two_sided_turnover: Some(0.5),
+        rank_autocorr_1d: Some(0.6),
+        positive_year_ratio: Some(0.2),
+        folded_count: 0,
+        has_fingerprint: false,
+        active_slices: 0,
+        total_slices: 0,
+    };
+    let spec = FactorSetFilterSpec {
+        research: ResearchFilter {
+            min_coverage: Some(0.7),
+            max_tie_ratio: Some(0.2),
+            min_top5_ir_5d: Some(2.35),
+            min_rank_ic_ir_5d: Some(0.25),
+            ..Default::default()
+        },
+        min_net_top5_excess_5d: Some(0.10),
+        min_ir: Some(2.0),
+        min_fitness: Some(2.0),
+        min_abs_rank_ic: Some(0.05),
+        min_positive_year_ratio: Some(0.7),
+        min_two_sided_turnover: Some(0.2),
+        max_two_sided_turnover: Some(0.8),
+        min_autocorr: Some(0.3),
+        max_autocorr: Some(0.9),
+        ..Default::default()
+    };
+    // Passes all 6 hygiene bounds even though every return/IR gate fails.
+    assert!(passes_factor_set_incumbent_hygiene(&base, &spec));
+    assert!(!passes_factor_set_scalar(&base, &spec));
+    // Unconfigured bounds pass even when metrics are missing.
+    let empty_item = FactorSetItemSummary {
+        research: ResearchMetrics::default(),
+        two_sided_turnover: None,
+        rank_autocorr_1d: None,
+        ..base.clone()
+    };
+    assert!(passes_factor_set_incumbent_hygiene(
+        &empty_item,
+        &FactorSetFilterSpec::default()
+    ));
+
+    // Each of the 6 bounds rejects out-of-range, None, and NaN values, while accepting exact boundary.
+    type Mutator = fn(&mut FactorSetItemSummary, Option<f64>);
+    let cases: [(&str, f64, f64, Mutator); 6] = [
+        ("min_coverage", 0.7, 0.69, |i, v| i.research.coverage = v),
+        ("max_tie_ratio", 0.2, 0.21, |i, v| i.research.tie_ratio = v),
+        ("min_two_sided_turnover", 0.2, 0.19, |i, v| {
+            i.two_sided_turnover = v
+        }),
+        ("max_two_sided_turnover", 0.8, 0.81, |i, v| {
+            i.two_sided_turnover = v
+        }),
+        ("min_autocorr", 0.3, 0.29, |i, v| i.rank_autocorr_1d = v),
+        ("max_autocorr", 0.9, 0.91, |i, v| i.rank_autocorr_1d = v),
+    ];
+    for (name, boundary, bad, set) in cases {
+        let mut at_boundary = base.clone();
+        set(&mut at_boundary, Some(boundary));
+        assert!(
+            passes_factor_set_incumbent_hygiene(&at_boundary, &spec),
+            "{name} boundary"
+        );
+        for val in [Some(bad), None, Some(f64::NAN)] {
+            let mut item = base.clone();
+            set(&mut item, val);
+            assert!(
+                !passes_factor_set_incumbent_hygiene(&item, &spec),
+                "{name} rejected {val:?}"
+            );
+        }
+    }
+}
+
 impl FactorService {
     fn test_create_factor(
         &self,

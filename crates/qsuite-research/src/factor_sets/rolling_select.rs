@@ -1,6 +1,53 @@
 use super::*;
 use rolling_corr::WaveConflicts;
 
+pub(super) fn retain_goal(
+    max_factors: Option<usize>,
+    max_replacements: Option<usize>,
+    prev_len: usize,
+) -> usize {
+    if prev_len == 0 {
+        return 0;
+    }
+    max_replacements.map_or(0, |max_rep| {
+        max_factors.unwrap_or(prev_len).saturating_sub(max_rep)
+    })
+}
+
+pub(super) fn passes_challenger_gate(
+    item: &FactorSetItemSummary,
+    spec: &FactorSetFilterSpec,
+    ann: f64,
+) -> bool {
+    passes_factor_set_scalar_with_ann(item, spec, ann)
+        && spec
+            .min_positive_year_ratio
+            .is_none_or(|min| item.positive_year_ratio.is_some_and(|r| r >= min))
+}
+
+pub(super) fn passes_incumbent_retain_gate(
+    item: &FactorSetItemSummary,
+    spec: &FactorSetFilterSpec,
+    rolling: &FactorSetRollingSpec,
+    ann: f64,
+) -> bool {
+    passes_factor_set_incumbent_hygiene(item, spec)
+        && net_head_excess(
+            item.research.custom_head_ann_excess,
+            item.research.custom_head_one_sided_turnover,
+            rolling.eval_horizon,
+            spec.resolved_round_trip_cost_bps(),
+            ann,
+        )
+        .is_some_and(|v| v > 0.0)
+}
+
+#[derive(Clone, Copy)]
+struct Eligibility {
+    retain: bool,
+    fill: bool,
+}
+
 pub(super) struct Selection<'a> {
     pub spec: &'a FactorSetFilterSpec,
     pub rolling: &'a FactorSetRollingSpec,
@@ -10,8 +57,15 @@ pub(super) struct Selection<'a> {
 }
 
 impl Selection<'_> {
-    /// Keep the two passes separate. An incumbent ineligible for preferential
-    /// retention may still qualify in the normal ranking pass.
+    /// Two-stage dual-layer hysteresis selection:
+    /// - Stage A (`Retain`): protect up to `goal = cap.saturating_sub(R)` (or
+    ///   `prev.len().saturating_sub(R)` when `max_factors` is unset) incumbents
+    ///   satisfying hygiene bounds and `net_head_excess > 0.0`, bypassing strict
+    ///   challenger return/IR thresholds.
+    /// - Stage B (`Fill`): fill any remaining seats up to `cap` (including
+    ///   vacancies left by naturally retired incumbents) strictly from
+    ///   candidates passing the full challenger gate, without capping total
+    ///   newcomers at `R`.
     pub fn select(
         &self,
         resume: Option<(&RollingPosition, &[i64])>,
@@ -19,28 +73,30 @@ impl Selection<'_> {
         mut checkpoint: impl FnMut(&RollingPosition, &[i64]) -> Result<()>,
     ) -> Result<Vec<i64>> {
         let prev: HashSet<_> = self.previous.iter().copied().collect();
-        let max_new = self.rolling.max_replacements.filter(|_| !prev.is_empty());
-        let goal = max_new.map_or(0, |n| prev.len().saturating_sub(n));
+        let excluded: HashSet<_> = self.spec.exclude_ids.iter().copied().collect();
+        let goal = retain_goal(
+            self.spec.max_factors,
+            self.rolling.max_replacements,
+            prev.len(),
+        );
         let cap = self.spec.max_factors.unwrap_or(usize::MAX);
         let mut digest = Sha256::new();
+        digest.update(b"hysteresis_v2");
+        digest.update((goal as u64).to_le_bytes());
         for id in self.previous {
             digest.update(id.to_le_bytes());
         }
         let mut eligible = HashMap::with_capacity(self.ranked.len());
         for item in self.ranked {
             let id = item.factor_id;
-            let retain = prev.contains(&id)
-                && net_head_excess(
-                    item.research.custom_head_ann_excess,
-                    item.research.custom_head_one_sided_turnover,
-                    self.rolling.eval_horizon,
-                    self.spec.resolved_round_trip_cost_bps(),
-                    self.ann,
-                )
-                .is_none_or(|v| v > 0.);
-            eligible.insert(id, retain);
+            let not_excluded = !excluded.contains(&id);
+            let retain = not_excluded
+                && prev.contains(&id)
+                && passes_incumbent_retain_gate(item, self.spec, self.rolling, self.ann);
+            let fill = not_excluded && passes_challenger_gate(item, self.spec, self.ann);
+            eligible.insert(id, Eligibility { retain, fill });
             digest.update(id.to_le_bytes());
-            digest.update([u8::from(retain)]);
+            digest.update([(u8::from(retain) << 1) | u8::from(fill)]);
         }
         let mut cursor = RollingPosition {
             ranking_digest: format!("{:x}", digest.finalize()),
@@ -57,7 +113,7 @@ impl Selection<'_> {
             .include_ids
             .iter()
             .copied()
-            .filter(|id| eligible.contains_key(id) && chosen.insert(*id))
+            .filter(|id| !excluded.contains(id) && eligible.contains_key(id) && chosen.insert(*id))
             .collect();
         if let Some((saved, ids)) = resume
             && saved.ranking_digest == cursor.ranking_digest
@@ -74,7 +130,6 @@ impl Selection<'_> {
             cursor = saved.clone();
         }
         let mut retained = prev.intersection(&chosen).count();
-        let mut added = selected.len() - retained;
         while selected.len() < cap {
             let retaining = cursor.phase == RollingPhase::Retain;
             if retaining && (retained >= goal || cursor.next == self.ranked.len()) {
@@ -98,10 +153,9 @@ impl Selection<'_> {
             while wave.len() < width && cursor.next < self.ranked.len() {
                 let id = self.ranked[cursor.next].factor_id;
                 cursor.next += 1;
-                if chosen.contains(&id)
-                    || (retaining && !eligible[&id])
-                    || (!prev.contains(&id) && max_new.is_some_and(|n| added >= n))
-                {
+                let flags = eligible[&id];
+                let allowed = if retaining { flags.retain } else { flags.fill };
+                if chosen.contains(&id) || !allowed {
                     continue;
                 }
                 wave.push(id);
@@ -115,18 +169,13 @@ impl Selection<'_> {
             };
             let before = selected.len();
             for id in wave {
-                let incumbent = prev.contains(&id);
-                if (!incumbent && max_new.is_some_and(|n| added >= n))
-                    || conflicts.conflicts(id, &selected[before..])
-                {
+                if conflicts.conflicts(id, &selected[before..]) {
                     continue;
                 }
                 chosen.insert(id);
                 selected.push(id);
-                if incumbent {
+                if prev.contains(&id) {
                     retained += 1;
-                } else {
-                    added += 1;
                 }
             }
             checkpoint(&cursor, &selected)?;
