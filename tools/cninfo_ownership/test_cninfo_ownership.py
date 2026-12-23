@@ -878,3 +878,82 @@ def test_garbled_detection_allow_shards_and_tushare_dir(tmp_path: Path) -> None:
     assert meta["securities"] == 1
     assert meta["by_type"] == {"local_soe": 1}
     assert meta["review_items"] == 1  # only garbled_encoding, zero tushare mismatch
+
+
+def test_wrapped_header_rejected_and_same_type_churn_suppressed() -> None:
+    # Wrapped table header `居留权\n国籍` must never become controller_name='国籍'.
+    obs_hdr = extract_l1_annual_report(
+        security_id="000004.SZ",
+        report_year=2015,
+        ann_date="2016-04-30",
+        cninfo_url="u",
+        excerpt="实际控制人性质：境内自然人\n是否取得其他国家或地区居留权\n国籍\n中国 否",
+    )
+    assert obs_hdr is not None
+    assert obs_hdr.ownership_type == "private"
+    assert obs_hdr.controller_name == "自然人"
+
+    # Generic placeholder drift & unchanged abbreviation drift stay in 1 interval.
+    obs_soe = [
+        OwnershipObservation(
+            "000008.SZ", "2019-04-25", "2018-12-31", "central_soe", "国投集团",
+            "annual_report_l1", "snapshot", False, 0.95, "u1", "e1",
+        ),
+        OwnershipObservation(
+            "000008.SZ", "2022-04-29", "2021-12-31", "central_soe", "中央国资管理机构",
+            "annual_report_l1", "snapshot", False, 0.95, "u2", "e2",
+        ),
+        OwnershipObservation(
+            "000008.SZ", "2023-04-22", "2022-12-31", "central_soe", "国投集团",
+            "annual_report_l1", "snapshot", False, 0.95, "u3", "e3",
+        ),
+    ]
+    ivs_soe, _, _ = merge_security_observations("000008.SZ", "1992-05-07", obs_soe)
+    assert len(ivs_soe) == 1
+    assert ivs_soe[0].controller_name == "国投集团"
+
+    # Generic initial placeholder upgrades in place; SASAC short name does not split.
+    obs_upg = [
+        OwnershipObservation(
+            "000333.SZ", "2018-04-20", "2017-12-31", "private", "自然人",
+            "annual_report_l1", "snapshot", False, 0.93, "u1", "e1",
+        ),
+        OwnershipObservation(
+            "000333.SZ", "2019-04-20", "2018-12-31", "private", "何享健",
+            "annual_report_l1", "snapshot", False, 0.93, "u2", "e2",
+        ),
+    ]
+    ivs_upg, _, _ = merge_security_observations("000333.SZ", "2013-09-18", obs_upg)
+    assert len(ivs_upg) == 1
+    assert ivs_upg[0].controller_name == "何享健"
+
+    obs_sasac = [
+        OwnershipObservation(
+            "000006.SZ", "2022-04-20", "2021-12-31", "local_soe",
+            "深圳市人民政府国有资产监督管理委员会",
+            "annual_report_l1", "snapshot", False, 0.94, "u1", "e1",
+        ),
+        OwnershipObservation(
+            "000006.SZ", "2023-04-28", "2022-12-31", "local_soe", "深圳市人民政府",
+            "annual_report_l1", "snapshot", False, 0.94, "u2", "e2",
+        ),
+    ]
+    ivs_sasac, _, _ = merge_security_observations("000006.SZ", "1992-04-27", obs_sasac)
+    assert len(ivs_sasac) == 1
+    assert ivs_sasac[0].controller_name == "深圳市人民政府国有资产监督管理委员会"
+
+    # Genuine same-type handover with changed_in_period=True MUST split a new interval.
+    obs_hand = [
+        OwnershipObservation(
+            "000010.SZ", "2019-04-20", "2018-12-31", "private", "郑方",
+            "annual_report_l1", "snapshot", False, 0.93, "u1", "e1",
+        ),
+        OwnershipObservation(
+            "000010.SZ", "2020-05-29", "2019-12-31", "private", "蒋文",
+            "annual_report_l1", "snapshot", True, 0.93, "u2", "e2",
+        ),
+    ]
+    ivs_hand, _, _ = merge_security_observations("000010.SZ", "1995-10-27", obs_hand)
+    assert len(ivs_hand) == 2
+    assert ivs_hand[0].controller_name == "郑方"
+    assert ivs_hand[1].controller_name == "蒋文"

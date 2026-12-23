@@ -33,6 +33,22 @@ from schema import (
 )
 
 LOW_CONFIDENCE_THRESHOLD = 0.85
+GENERIC_CONTROLLER_NAMES = frozenset(
+    {
+        "自然人",
+        "境内自然人",
+        "境外自然人",
+        "中央国资管理机构",
+        "地方国资管理机构",
+        "地方国有企业",
+        "中央国有企业",
+        "国有企业",
+        "未披露",
+        "其他",
+        "法人",
+        "境外法人",
+    }
+)
 
 
 @dataclass
@@ -169,10 +185,33 @@ def merge_security_observations(
             continue
 
         last = intervals[-1]
-        if last.ownership_type == obs.ownership_type and last.controller_name == ctrl:
-            current_eff = obs.effective_as_of
-            audit.append(_audit_row(obs, "confirmed_unchanged"))
-            continue
+        if last.ownership_type == obs.ownership_type:
+            if last.controller_name == ctrl:
+                current_eff = obs.effective_as_of
+                audit.append(_audit_row(obs, "confirmed_unchanged"))
+                continue
+            if (
+                ctrl in GENERIC_CONTROLLER_NAMES
+                and last.controller_name not in GENERIC_CONTROLLER_NAMES
+            ):
+                current_eff = obs.effective_as_of
+                audit.append(_audit_row(obs, "confirmed_unchanged"))
+                continue
+            if (
+                last.controller_name in GENERIC_CONTROLLER_NAMES
+                and ctrl not in GENERIC_CONTROLLER_NAMES
+                and obs.changed_in_period is not True
+            ):
+                last.controller_name = ctrl
+                current_eff = obs.effective_as_of
+                audit.append(_audit_row(obs, "confirmed_unchanged"))
+                continue
+            if obs.changed_in_period is False:
+                if len(ctrl) > len(last.controller_name):
+                    last.controller_name = ctrl
+                current_eff = obs.effective_as_of
+                audit.append(_audit_row(obs, "confirmed_unchanged"))
+                continue
 
         if obs.ann_date <= last.in_date:
             # Same-day announcement refines the state without creating a zero-width interval.
