@@ -156,6 +156,21 @@ bedrock = "ABSK..."   # AWS Bedrock 控制台生成的 Bedrock API Key
     - 在 `qsuite-pricing` 抓取阶段增加 **AWS Price List JSON 本地预处理**：检测到 AWS Offer JSON 时，用 Rust 直接解析 `products` + `terms.OnDemand`，过滤保留按 token 计费的标准 on-demand 文本输入/缓存读/输出项（剔除 batch / priority / flex / image / video 等噪音）并将 `1K tokens` 统一折算为 `USD / 1M tokens`，把 1.5 MB 原始 JSON 压缩为**几 KB 的紧凑价目表**；
     - 再将裁剪后的紧凑表连同该 Provider 下已配置的 `llm_models` 清单交给现有 `PricingParser` LLM 做产品名到 `api_model` 的精确映射，生成标准 `ModelPriceSchedule` 并进入现有 `maintenance_events` 人工审批闭环。
 
+### 3.3 火山方舟（Coze 2.2 Turbo / Doubao Seed 2.2 Turbo）接入要点
+
+通过 `JOBS_MIGRATIONS` v21（`seed_volcengine_provider`，仅 `seed_defaults = true` 且 `INSERT OR IGNORE`）内置预置国内标准按量通道：
+
+- **Provider 预置**：`id = volcengine`、`name = 火山方舟`、`protocol = openai_compat`、`endpoint = https://ark.cn-beijing.volces.com/api/v3`、`max_concurrent_requests = 4`、`sort_order = 0`；API Key 配于 `qsuited.toml` 的 `[llm.api_keys].volcengine`。
+- **Model 预置**（无分时阶梯，币种 `CNY`，东八区 `480`，单价：缓存命中 `0.15` / 未命中 `3` / 输出 `15` 元每百万 token）：
+  - `coze-2-2-turbo-261215`（`Coze 2.2 Turbo`）
+  - `doubao-seed-2-2-turbo-261215`（`Doubao Seed 2.2 Turbo`）
+  - 能力默认值：`supports_temperature = false`（官方固定采样温度 `1.0`）、`supports_json_object = true`（若 Beta 阶段出现兼容性问题可在 Web 端关闭）、`reasoning_efforts = ["none", "low", "high", "max"]`、`default_reasoning_effort = "low"`。
+- **客户端协议与缓存适配**（`qsuite-llm-client`）：
+  - 精确识别 `volces.com` / `*.volces.com` / `bytepluses.com` / `*.bytepluses.com` 域名；
+  - `reasoning_effort = "none"` 自动转译为 `thinking: {"type": "disabled"}` 且不发送 `reasoning_effort`，其余档位原样发送 `reasoning_effort`；
+  - 为每个方舟 `OpenAiCompatClient` 实例自动生成会话级不透明 ASCII 标识（`qsuite-<pid>-<nanos>-<seq>`）并附带 `X-Prompt-Cache-Id` 请求头，提升多轮挖掘隐式前缀缓存命中率（支持通过 `with_prompt_cache_id` 显式覆写或清空）；
+  - `usage` 解析在 `prompt_tokens_details.cached_tokens` 之后补充兼容 `input_tokens_details.cached_tokens` 兜底。
+
 ---
 
 ## 4. 数据库一次性迁移方案

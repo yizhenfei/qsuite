@@ -1186,6 +1186,7 @@ IGNORED_TEST_ALLOWLIST: dict[str, str] = {
     "crates/qsuite-ingest/tests/security_reconcile.rs::live_security_sample_reconcile_and_publish": "Live security reconciliation probe",
     "crates/qsuite-ingest/tests/security_reconcile.rs::live_security_profiles_and_delisted_etfs_sample": "Live security profiles network probe",
     "crates/qsuite-mining/tests/live_probe.rs::deepseek_live_completion_probe": "Live DeepSeek API probe (requires API key)",
+    "crates/qsuite-mining/tests/live_probe.rs::volcengine_coze_live_completion_probe": "Live Volcengine Ark Coze 2.2 API probe (requires API key)",
 }
 
 

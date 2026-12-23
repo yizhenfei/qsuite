@@ -425,6 +425,182 @@ fn openrouter_reasoning_none_maps_to_disabled_object() {
 }
 
 #[test]
+fn volcengine_ark_endpoint_detection() {
+    for ark in [
+        "https://ark.cn-beijing.volces.com/api/v3",
+        "https://ark.cn-shanghai.volces.com/api/v3/chat/completions",
+        "https://ARK.CN-BEIJING.VOLCES.COM:443/api/v3",
+        "https://volces.com/api/v3",
+        "https://ark.ap-southeast.bytepluses.com/api/v3",
+        "https://bytepluses.com/api/v3",
+    ] {
+        assert!(client::is_volcengine_ark_endpoint(ark), "{ark}");
+    }
+    for non_ark in [
+        "https://api.deepseek.com/v1",
+        "https://evilvolces.com/api/v3",
+        "https://evilbytepluses.com/api/v3",
+        "https://openrouter.ai/api/v1",
+    ] {
+        assert!(!client::is_volcengine_ark_endpoint(non_ark), "{non_ark}");
+    }
+}
+
+#[test]
+fn volcengine_ark_reasoning_none_maps_to_thinking_disabled() {
+    for effort in ["none", "NONE", " none "] {
+        let cfg = LlmConfig {
+            endpoint: "https://ark.cn-beijing.volces.com/api/v3".into(),
+            reasoning_effort: Some(effort.into()),
+            ..LlmConfig::default()
+        };
+        let body = OpenAiCompatClient::with_api_key(cfg, "test".into())
+            .unwrap()
+            .payload(&[ChatMessage::user("hello")]);
+        assert!(body.get("reasoning_effort").is_none());
+        assert_eq!(body["thinking"], json!({"type": "disabled"}));
+    }
+    for effort in ["low", "high", "max"] {
+        let cfg = LlmConfig {
+            endpoint: "https://ark.cn-beijing.volces.com/api/v3".into(),
+            reasoning_effort: Some(effort.into()),
+            ..LlmConfig::default()
+        };
+        let body = OpenAiCompatClient::with_api_key(cfg, "test".into())
+            .unwrap()
+            .payload(&[ChatMessage::user("hello")]);
+        assert_eq!(body["reasoning_effort"], effort);
+        assert!(body.get("thinking").is_none());
+    }
+    let cfg = LlmConfig {
+        endpoint: "https://ark.cn-beijing.volces.com/api/v3".into(),
+        reasoning_effort: None,
+        ..LlmConfig::default()
+    };
+    let body = OpenAiCompatClient::with_api_key(cfg, "test".into())
+        .unwrap()
+        .payload(&[ChatMessage::user("hello")]);
+    assert!(body.get("reasoning_effort").is_none());
+    assert!(body.get("thinking").is_none());
+}
+
+#[test]
+fn volcengine_ark_prompt_cache_id_generation_and_header_wire() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::thread;
+    use std::time::Duration;
+
+    let ark_cfg = LlmConfig {
+        endpoint: "https://ark.cn-beijing.volces.com/api/v3".into(),
+        model: "coze-2-2-turbo-261215".into(),
+        ..LlmConfig::default()
+    };
+    let first = OpenAiCompatClient::with_api_key(ark_cfg.clone(), "test".into()).unwrap();
+    let second = OpenAiCompatClient::with_api_key(ark_cfg, "test".into()).unwrap();
+    let id1 = first.prompt_cache_id().unwrap().to_owned();
+    let id2 = second.prompt_cache_id().unwrap().to_owned();
+    assert!(id1.starts_with("qsuite-"));
+    assert!(id2.starts_with("qsuite-"));
+    assert_ne!(id1, id2);
+
+    let non_ark = OpenAiCompatClient::with_api_key(
+        LlmConfig {
+            endpoint: "https://api.deepseek.com/v1".into(),
+            ..LlmConfig::default()
+        },
+        "test".into(),
+    )
+    .unwrap();
+    assert_eq!(non_ark.prompt_cache_id(), None);
+
+    let overridden = first.with_prompt_cache_id("  custom-session-1  ");
+    assert_eq!(overridden.prompt_cache_id(), Some("custom-session-1"));
+    let cleared = overridden.with_prompt_cache_id("   ");
+    assert_eq!(cleared.prompt_cache_id(), None);
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut buf = [0u8; 4096];
+        let mut raw = Vec::new();
+        loop {
+            let n = stream.read(&mut buf).unwrap();
+            if n == 0 {
+                break;
+            }
+            raw.extend_from_slice(&buf[..n]);
+            if raw.windows(4).any(|w| w == b"\r\n\r\n") {
+                break;
+            }
+        }
+        let body = r#"{"choices":[{"message":{"content":"{\"candidates\":[]}"}}],"usage":{"prompt_tokens":10,"completion_tokens":5,"input_tokens_details":{"cached_tokens":4}}}"#;
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(response.as_bytes()).unwrap();
+        String::from_utf8_lossy(&raw).into_owned()
+    });
+
+    let wire_client = OpenAiCompatClient::with_api_key(
+        LlmConfig {
+            endpoint: format!("http://{addr}/api/v3"),
+            model: "coze-2-2-turbo-261215".into(),
+            max_retries: 0,
+            ..LlmConfig::default()
+        },
+        "test".into(),
+    )
+    .unwrap()
+    .with_prompt_cache_id("qsuite-test-cache-id");
+    let completion = wire_client.complete("sys", "user").unwrap();
+    let raw_req = handle.join().unwrap();
+    let has_cache_header = raw_req.lines().any(|line| {
+        line.split_once(':').is_some_and(|(name, value)| {
+            name.eq_ignore_ascii_case("x-prompt-cache-id") && value.trim() == "qsuite-test-cache-id"
+        })
+    });
+    assert!(has_cache_header, "missing X-Prompt-Cache-Id in:\n{raw_req}");
+    assert_eq!(completion.usage.cached_tokens, 4);
+}
+
+#[test]
+fn parse_completion_reads_input_tokens_details_cached_tokens_fallback() {
+    let input_only = client::parse_completion(
+        br#"{
+        "choices": [{"message": {"content": "ok"}}],
+        "usage": {
+            "prompt_tokens": 100,
+            "completion_tokens": 20,
+            "input_tokens_details": {"cached_tokens": 37}
+        }
+    }"#,
+    )
+    .unwrap();
+    assert_eq!(input_only.usage.cached_tokens, 37);
+    assert_eq!(input_only.usage.input_cache_miss_tokens(), 63);
+
+    let both = client::parse_completion(
+        br#"{
+        "choices": [{"message": {"content": "ok"}}],
+        "usage": {
+            "prompt_tokens": 100,
+            "completion_tokens": 20,
+            "prompt_tokens_details": {"cached_tokens": 12},
+            "input_tokens_details": {"cached_tokens": 37}
+        }
+    }"#,
+    )
+    .unwrap();
+    assert_eq!(both.usage.cached_tokens, 12);
+}
+
+#[test]
 fn openrouter_anthropic_models_enable_ephemeral_cache_control() {
     let payload_for = |endpoint: &str, model: &str| {
         let cfg = LlmConfig {

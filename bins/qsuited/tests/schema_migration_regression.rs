@@ -77,6 +77,14 @@ fn fresh_db_all_namespaces_pass_integrity_and_foreign_key_checks() {
         )
         .unwrap();
     assert_eq!(jobs_v19_checksum, PROD_JOBS_V19_CHECKSUM);
+    let volc_models: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM llm_models WHERE provider_id = 'volcengine'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(volc_models, 2);
     let view_rows: i64 = conn
         .query_row("SELECT COUNT(*) FROM accepted_attempt_fitness", [], |r| {
             r.get(0)
@@ -300,7 +308,7 @@ fn prod_factor_v30_jobs_v19_upgrades_in_place_to_v32_v20_with_original_checksum(
              seed_run_id INTEGER REFERENCES study_seed_runs(task_id),
              curation_task_id INTEGER REFERENCES curation_tasks(task_id)
          );
-         DELETE FROM schema_migrations WHERE (namespace = 'factor' AND version >= 31) OR (namespace = 'jobs' AND version = 20);
+         DELETE FROM schema_migrations WHERE (namespace = 'factor' AND version >= 31) OR (namespace = 'jobs' AND version >= 20);
          PRAGMA foreign_keys = ON;",
     )
     .unwrap();
@@ -387,6 +395,14 @@ output=''close''','accepted','{}','2026-01-01');
         )
         .unwrap();
     assert_eq!(jobs_v19_checksum, PROD_JOBS_V19_CHECKSUM);
+    let volc_models: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM llm_models WHERE provider_id = 'volcengine'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(volc_models, 2);
 
     let arena_name: String = conn
         .query_row("SELECT name FROM mining_arenas WHERE id = 1", [], |r| {

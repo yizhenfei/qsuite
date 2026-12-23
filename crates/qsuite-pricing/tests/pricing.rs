@@ -2,8 +2,8 @@ use chrono::{DateTime, Utc};
 use qsuite_llm_client::{CompletionResponse, LlmError, LlmProvider, TokenUsage};
 use qsuite_pricing::{
     ModelPriceSchedule, PriceRates, TimeWindow, Weekday, calculate_cost,
-    default_deepseek_schedules, diff_schedules, parse_pricing_with_known_models,
-    scrape::strip_html, select_rates,
+    default_deepseek_schedules, default_volcengine_schedules, diff_schedules,
+    parse_pricing_with_known_models, scrape::strip_html, select_rates,
 };
 use rust_decimal::Decimal;
 use serde_json::json;
@@ -184,4 +184,39 @@ fn html_preserves_table_rows_and_mock_llm_validates_fenced_json() {
         ),
         ("CNY", 480, "off_peak")
     );
+}
+
+#[test]
+fn volcengine_default_schedules_validate_and_calculate_exact_cost() {
+    let schedules = default_volcengine_schedules();
+    assert_eq!(
+        schedules
+            .iter()
+            .map(|s| s.model.as_str())
+            .collect::<Vec<_>>(),
+        vec!["coze-2-2-turbo-261215", "doubao-seed-2-2-turbo-261215"]
+    );
+    for schedule in &schedules {
+        schedule.validate().unwrap();
+        assert_eq!(schedule.currency, "CNY");
+        assert_eq!(schedule.timezone_offset_minutes, 480);
+        assert_eq!(schedule.default_tier_name, "standard");
+        assert!(schedule.override_rules.is_empty());
+        assert_eq!(
+            schedule.default_tier.input_cache_hit_per_1m,
+            Decimal::new(15, 2)
+        );
+        assert_eq!(
+            schedule.default_tier.input_cache_miss_per_1m,
+            Decimal::new(3, 0)
+        );
+        assert_eq!(schedule.default_tier.output_per_1m, Decimal::new(15, 0));
+        let (tier, rates) = select_rates(schedule, utc("2026-12-23T09:00:00Z"), false);
+        assert_eq!(tier, "standard");
+        // 1_000_000 hit (0.15) + 500_000 miss (1.50) + 100_000 output (1.50) = 3.15
+        assert_eq!(
+            calculate_cost(rates, 1_000_000, 500_000, 100_000),
+            Decimal::new(315, 2)
+        );
+    }
 }
