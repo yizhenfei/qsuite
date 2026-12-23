@@ -6675,6 +6675,57 @@ async fn factor_create_validation_check_with_arena_and_arena_factor_filters_http
     assert_eq!(child["parent_ids"], json!([parent_id]));
     assert_eq!(child["discovery_end_date"], "2024-06-30");
 
+    // Creating a factor with `study` attaches it atomically and rejects market mismatch without creating an orphan.
+    let study_id = create_study(&r, "create_attach_study").await;
+    let attached = api(
+        &r,
+        Method::POST,
+        "/api/factors",
+        Some(json!({
+            "toml": "[steps]\noutput = 'high - close'",
+            "name": "auto_attached_f1",
+            "study": study_id.to_string(),
+        })),
+        StatusCode::CREATED,
+    )
+    .await;
+    let attached_id = attached["id"].as_i64().unwrap();
+    let study_factors = get(&r, &format!("/api/factors?study_id={study_id}")).await;
+    let study_items = study_factors
+        .as_array()
+        .or_else(|| study_factors.get("items").and_then(Value::as_array))
+        .unwrap();
+    assert!(
+        study_items
+            .iter()
+            .any(|item| item["factor"]["id"].as_i64() == Some(attached_id)),
+        "expected factor {attached_id} in study {study_id}: {study_factors}"
+    );
+    let mismatch = api(
+        &r,
+        Method::POST,
+        "/api/factors",
+        Some(json!({
+            "market": "crypto",
+            "toml": "[steps]\noutput = 'high - low'",
+            "name": "orphan_mismatch",
+            "study": study_id.to_string(),
+        })),
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+    assert_eq!(mismatch["error"]["code"], "invalid_request");
+    let orphan_count: i64 = _m
+        .db_pool()
+        .read()
+        .query_row(
+            "SELECT COUNT(*) FROM factors WHERE name = 'orphan_mismatch'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(orphan_count, 0);
+
     // Check against an existing mining arena resolves market from arena.
     let arena_id = create_mining_arena(&r, "check_arena_http", "all-stock").await;
     let checked = api(

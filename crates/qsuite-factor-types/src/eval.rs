@@ -39,11 +39,14 @@ str_enum!(
         Industry => "industry",
         Market => "market",
         None => "none",
+        #[serde(alias = "marketsize")]
         MarketSize => "market_size",
+        #[serde(alias = "sectorsize")]
         SectorSize => "sector_size",
+        #[serde(alias = "industrysize")]
         IndustrySize => "industry_size",
     },
-    rename_all = "lowercase",
+    rename_all = "snake_case",
     err = EvalTypeError,
     make_err = |name, s| EvalTypeError::InvalidConfig(format!("invalid {name} {s}"))
 );
@@ -939,6 +942,41 @@ mod tests {
                 c.validate().is_err(),
                 "expected norm_window_bars={bad_w} to fail"
             );
+        }
+    }
+
+    #[test]
+    fn neutralize_mode_serde_snake_case_and_legacy_aliases() {
+        let cases = [
+            (NeutralizeMode::Sector, "\"sector\"", None),
+            (NeutralizeMode::Industry, "\"industry\"", None),
+            (NeutralizeMode::Market, "\"market\"", None),
+            (NeutralizeMode::None, "\"none\"", None),
+            (
+                NeutralizeMode::MarketSize,
+                "\"market_size\"",
+                Some("\"marketsize\""),
+            ),
+            (
+                NeutralizeMode::SectorSize,
+                "\"sector_size\"",
+                Some("\"sectorsize\""),
+            ),
+            (
+                NeutralizeMode::IndustrySize,
+                "\"industry_size\"",
+                Some("\"industrysize\""),
+            ),
+        ];
+        for (mode, expected_json, legacy_alias) in cases {
+            assert_eq!(serde_json::to_string(&mode).unwrap(), expected_json);
+            assert_eq!(
+                serde_json::from_str::<NeutralizeMode>(expected_json).unwrap(),
+                mode
+            );
+            if let Some(alias) = legacy_alias {
+                assert_eq!(serde_json::from_str::<NeutralizeMode>(alias).unwrap(), mode);
+            }
         }
     }
 }

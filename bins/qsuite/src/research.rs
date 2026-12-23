@@ -219,6 +219,7 @@ impl Factor {
                     "name": name,
                     "description": desc,
                     "parents": parent,
+                    "study": c.cfg.study,
                 })),
             ),
             Self::Attach { target } => c.post(

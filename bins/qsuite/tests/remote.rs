@@ -359,6 +359,14 @@ fn factors() {
     );
     assert_eq!(b[0], json!({"toml":"x","parents":["1"],"name":"a"}));
     let (_, b) = m.run(
+        "factor create a.toml --name a_study --study s",
+        vec![("POST /factors", json!({"id":5}))],
+    );
+    assert_eq!(
+        b[0],
+        json!({"toml":"x","parents":[],"name":"a_study","study":"s"})
+    );
+    let (_, b) = m.run(
         "factor attach 4 --study s",
         vec![("POST /studies/s/factors", json!({"id":4}))],
     );

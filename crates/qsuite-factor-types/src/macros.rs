@@ -24,7 +24,7 @@ macro_rules! section {
 
 macro_rules! str_enum {
     (
-        $name:ident { $($variant:ident => $label:literal),+ $(,)? },
+        $name:ident { $($(#[$meta:meta])* $variant:ident => $label:literal),+ $(,)? },
         rename_all = $rename:literal,
         err = $err:ty,
         make_err = $make_err:expr
@@ -32,7 +32,7 @@ macro_rules! str_enum {
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
         #[serde(rename_all = $rename)]
         pub enum $name {
-            $($variant),+
+            $($(#[$meta])* $variant),+
         }
 
         impl std::fmt::Display for $name {

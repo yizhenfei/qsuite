@@ -731,6 +731,14 @@ impl FactorService {
         resolve_in_market(&conn, market.as_str(), target)
     }
 
+    pub fn resolve_factor_id_in(
+        db: &Connection,
+        market: MarketDomain,
+        target: &str,
+    ) -> Result<i64> {
+        resolve_in_market(db, market.as_str(), target)
+    }
+
     pub fn check_expr_presence(
         &self,
         market: MarketDomain,

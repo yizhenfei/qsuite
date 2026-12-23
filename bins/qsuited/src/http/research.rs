@@ -203,6 +203,8 @@ pub(super) struct Create {
     description: Option<String>,
     #[serde(default)]
     parents: Vec<String>,
+    #[serde(default)]
+    study: Option<String>,
 }
 
 fn deserialize_optional_trade_date<'de, D>(
@@ -226,51 +228,95 @@ pub(super) async fn create(
     ApiJson(body): ApiJson<Create>,
 ) -> Result<(StatusCode, Json<qsuite_factor_service::FactorRecord>), ApiError> {
     let factor = blocking(move || -> Result<_, ApiError> {
-        let store = manager.factor_service();
-        let market = match body
+        let explicit_market = match body
             .market
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            Some(raw) => raw.parse::<MarketDomain>().map_err(|_| {
+            Some(raw) => Some(raw.parse::<MarketDomain>().map_err(|_| {
                 ApiError(
                     StatusCode::BAD_REQUEST,
                     "invalid_market",
                     format!("invalid market {raw:?}"),
                 )
-            })?,
-            None => MarketDomain::CnA,
+            })?),
+            None => None,
         };
-        let checked = qsuite_factor::compile_expr(market, &body.toml)
-            .and_then(|c| {
-                c.spec.reject_builtin_shadowing(market)?;
-                Ok(c)
-            })
-            .map_err(qsuite_factor_service::FactorServiceError::Factor)?;
-        let mut parent_ids = Vec::with_capacity(body.parents.len());
-        for parent in &body.parents {
-            parent_ids.push(store.resolve_factor_id(market, parent)?);
-        }
-        let outcome = store.create_factor(qsuite_factor_service::CreateFactorCmd {
-            market,
-            name: body.name.as_deref(),
-            description: body.description.as_deref(),
-            definition: qsuite_factor_service::FactorDefinition::Expr {
-                checked: &checked,
-                parents: &parent_ids,
-            },
-            origin: qsuite_factor_service::FactorCreateOrigin::Manual {
-                watermark: body.watermark,
-            },
-            on_duplicate: qsuite_factor_service::DuplicatePolicy::RejectExisting,
-        })?;
-        match outcome {
-            qsuite_factor_service::CreateFactorOutcome::Created { factor }
-            | qsuite_factor_service::CreateFactorOutcome::ReusedExisting { factor, .. } => {
-                Ok(factor)
+        let study_target = body
+            .study
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let factor = manager.db_pool().write_tx(|tx| {
+            let resolved_study = match study_target {
+                Some(target) => {
+                    let study = FactorService::resolve_study_in(tx, Some(target))?;
+                    let study_market = study.market.parse::<MarketDomain>().map_err(|_| {
+                        FactorServiceError::InvalidInput(format!(
+                            "invalid market {:?}",
+                            study.market
+                        ))
+                    })?;
+                    if let Some(m) = explicit_market
+                        && m != study_market
+                    {
+                        return Err(FactorServiceError::InvalidInput(format!(
+                            "factor market {m} does not match study {:?} market {study_market}",
+                            study.name
+                        )));
+                    }
+                    Some((study.id, study_market))
+                }
+                None => None,
+            };
+            let market = resolved_study
+                .map(|(_, m)| m)
+                .or(explicit_market)
+                .unwrap_or(MarketDomain::CnA);
+            let checked = qsuite_factor::compile_expr(market, &body.toml)
+                .and_then(|c| {
+                    c.spec.reject_builtin_shadowing(market)?;
+                    Ok(c)
+                })
+                .map_err(FactorServiceError::Factor)?;
+            let mut parent_ids = Vec::with_capacity(body.parents.len());
+            for parent in &body.parents {
+                parent_ids.push(FactorService::resolve_factor_id_in(tx, market, parent)?);
             }
-        }
+            let outcome = FactorService::create_factor_in(
+                tx,
+                qsuite_factor_service::CreateFactorCmd {
+                    market,
+                    name: body.name.as_deref(),
+                    description: body.description.as_deref(),
+                    definition: qsuite_factor_service::FactorDefinition::Expr {
+                        checked: &checked,
+                        parents: &parent_ids,
+                    },
+                    origin: qsuite_factor_service::FactorCreateOrigin::Manual {
+                        watermark: body.watermark,
+                    },
+                    on_duplicate: qsuite_factor_service::DuplicatePolicy::RejectExisting,
+                },
+            )?;
+            let factor = match outcome {
+                qsuite_factor_service::CreateFactorOutcome::Created { factor }
+                | qsuite_factor_service::CreateFactorOutcome::ReusedExisting { factor, .. } => {
+                    factor
+                }
+            };
+            if let Some((study_id, _)) = resolved_study {
+                return FactorService::attach_factor_to_study_in(
+                    tx,
+                    study_id,
+                    factor.id,
+                    qsuite_factor_service::StudyFactorOrigin::Manual,
+                );
+            }
+            Ok(factor)
+        })?;
+        Ok(factor)
     })
     .await?;
     Ok((StatusCode::CREATED, Json(factor)))
