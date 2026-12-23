@@ -597,4 +597,115 @@ output = "-cs_rank(ts_decay_linear(spread, 10))"
             Some(-1)
         );
     }
+
+    #[test]
+    fn gp_window_probe_detects_rewrites_triggers_and_selects_supported_window() {
+        use crate::{
+            GpProbeSample, find_single_window_in_expr, rewrite_window_in_expr,
+            select_best_gp_probe_window, should_trigger_gp_window_probe,
+        };
+        use qsuite_factor_types::gate::{QualityGateConfig, WindowProbeConfig};
+
+        let parse = |expr: &str| {
+            let spec = FactorSpec::parse_toml(&format!("[steps]\noutput = '{expr}'")).unwrap();
+            GpExpr::from_factor_spec(&spec, MarketDomain::CnA).unwrap()
+        };
+
+        // Single distinct window detected & rewritten (including repeated use and ts_sma).
+        let single = parse("cs_rank(ts_mean(close, 10) / ts_std(close, 10))");
+        assert_eq!(find_single_window_in_expr(&single), Some(10));
+        let rewritten = rewrite_window_in_expr(&single, 20);
+        assert_eq!(find_single_window_in_expr(&rewritten), Some(20));
+
+        let sma = parse("cs_rank(ts_sma(close, 5, 1))");
+        assert_eq!(find_single_window_in_expr(&sma), Some(5));
+        assert_eq!(
+            find_single_window_in_expr(&rewrite_window_in_expr(&sma, 15)),
+            Some(15)
+        );
+
+        // Multi-window or no-window expressions return None.
+        assert_eq!(
+            find_single_window_in_expr(&parse("ts_mean(close, 5) - ts_mean(close, 20)")),
+            None
+        );
+        assert_eq!(
+            find_single_window_in_expr(&parse("cs_rank(close - open)")),
+            None
+        );
+
+        let quality = QualityGateConfig::default();
+        let probe = WindowProbeConfig::default_gp();
+        assert!(should_trigger_gp_window_probe(
+            false,
+            false,
+            Some(quality.min_rank_ic_mean * 0.6),
+            &quality,
+            &probe,
+        ));
+        assert!(!should_trigger_gp_window_probe(
+            false,
+            false,
+            Some(quality.min_rank_ic_mean * 0.4),
+            &quality,
+            &probe,
+        ));
+        assert!(!should_trigger_gp_window_probe(
+            false,
+            true,
+            Some(quality.min_rank_ic_mean * 0.8),
+            &quality,
+            &probe,
+        ));
+        assert!(!should_trigger_gp_window_probe(
+            true,
+            false,
+            Some(quality.min_rank_ic_mean * 0.8),
+            &quality,
+            &probe,
+        ));
+
+        let samples = vec![
+            GpProbeSample {
+                window: 5,
+                raw_rank_ic_mean: 0.01,
+                passed: false,
+                fitness: f64::NEG_INFINITY,
+                two_sided_turnover: f64::INFINITY,
+            },
+            GpProbeSample {
+                window: 20,
+                raw_rank_ic_mean: 0.03,
+                passed: true,
+                fitness: 1.5,
+                two_sided_turnover: 0.4,
+            },
+            GpProbeSample {
+                window: 60,
+                raw_rank_ic_mean: 0.03,
+                passed: true,
+                fitness: 1.2,
+                two_sided_turnover: 0.2,
+            },
+            GpProbeSample {
+                window: 120,
+                raw_rank_ic_mean: -0.02,
+                passed: true,
+                fitness: 2.5,
+                two_sided_turnover: 0.1,
+            },
+        ];
+        // Window 120 has highest fitness but lacks neighbor support -> selects 20.
+        assert_eq!(
+            select_best_gp_probe_window(&samples, 5, &quality, &probe),
+            Some(20)
+        );
+        // Without neighbor support, picks highest fitness (120).
+        let mut no_support = probe;
+        no_support.require_neighbor_support = false;
+        assert_eq!(
+            select_best_gp_probe_window(&samples, 5, &quality, &no_support),
+            Some(120)
+        );
+    }
 }

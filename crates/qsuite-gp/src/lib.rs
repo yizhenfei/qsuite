@@ -6,6 +6,7 @@ mod error;
 mod generator;
 mod grammar;
 mod operators;
+mod probe;
 mod selection;
 mod simplify;
 mod tree;
@@ -21,6 +22,10 @@ pub use grammar::{GpGrammar, Production, field_group_of};
 pub use operators::{
     Individual, MAX_ANCESTORS, crossover, hoist_mutate, merge_ancestors, point_mutate,
     subtree_mutate,
+};
+pub use probe::{
+    GpProbeSample, GpWindowProbeAudit, find_single_window_in_expr, rewrite_window_in_expr,
+    select_best_gp_probe_window, should_trigger_gp_window_probe,
 };
 pub use selection::{
     HallOfFame, ScoredIndividual, check_evo_val_gate, compute_evo_fitness, double_tournament_select,

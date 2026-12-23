@@ -288,6 +288,76 @@ impl FactorService {
         Self::get_gp_mining_run_in(tx, task_id)
     }
 
+    /// Copies saved GP checkpoint, generation stats, and task progress from `old_id` to `new_id`.
+    /// Returns `Ok(true)` when a checkpoint row existed and was carried over.
+    pub fn copy_gp_checkpoint_progress_in(
+        tx: &Transaction<'_>,
+        old_id: i64,
+        new_id: i64,
+    ) -> Result<bool> {
+        let Some(old_cp) = TaskStore::get_checkpoint_in(tx, old_id)? else {
+            return Ok(false);
+        };
+        let stamp = now();
+        let new_cp = qsuite_storage::tasks::TaskCheckpoint {
+            task_id: new_id,
+            schema_version: old_cp.schema_version,
+            commit_seq: old_cp.commit_seq,
+            snapshot_ref: old_cp.snapshot_ref,
+            cursor_json: old_cp.cursor_json,
+            artifact_refs: old_cp.artifact_refs,
+            updated_at: stamp.clone(),
+        };
+        tx.execute(
+            "INSERT INTO task_checkpoints(task_id, schema_version, commit_seq, snapshot_ref, cursor_json, artifact_refs, updated_at)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                new_cp.task_id,
+                new_cp.schema_version,
+                new_cp.commit_seq,
+                new_cp.snapshot_ref,
+                new_cp.cursor_json,
+                new_cp.artifact_refs,
+                new_cp.updated_at,
+            ],
+        )?;
+        tx.execute(
+            "INSERT OR REPLACE INTO gp_generation_stats(
+                run_id, generation, evaluated_count, dedup_skipped_count, viable_count,
+                best_fitness, best_train_icir, median_train_icir,
+                mean_ast_nodes, mean_ast_depth, unique_skeletons,
+                hall_of_fame_count, elapsed_ms, created_at
+             )
+             SELECT ?1, generation, evaluated_count, dedup_skipped_count, viable_count,
+                    best_fitness, best_train_icir, median_train_icir,
+                    mean_ast_nodes, mean_ast_depth, unique_skeletons,
+                    hall_of_fame_count, elapsed_ms, created_at
+             FROM gp_generation_stats
+             WHERE run_id = ?2",
+            params![new_id, old_id],
+        )?;
+        tx.execute(
+            "UPDATE gp_mining_runs
+             SET generations_completed = (SELECT generations_completed FROM gp_mining_runs WHERE task_id = ?2),
+                 total_evaluated = (SELECT total_evaluated FROM gp_mining_runs WHERE task_id = ?2),
+                 total_dedup_skipped = (SELECT total_dedup_skipped FROM gp_mining_runs WHERE task_id = ?2),
+                 hall_of_fame_size = (SELECT hall_of_fame_size FROM gp_mining_runs WHERE task_id = ?2),
+                 best_train_icir = (SELECT best_train_icir FROM gp_mining_runs WHERE task_id = ?2),
+                 updated_at = ?3
+             WHERE task_id = ?1",
+            params![new_id, old_id, stamp],
+        )?;
+        tx.execute(
+            "UPDATE tasks
+             SET stage = COALESCE((SELECT stage FROM tasks WHERE task_id = ?2), stage),
+                 progress_done = (SELECT progress_done FROM tasks WHERE task_id = ?2),
+                 updated_at = ?3
+             WHERE task_id = ?1",
+            params![new_id, old_id, stamp],
+        )?;
+        Ok(true)
+    }
+
     pub fn get_gp_mining_run_in(tx: &Connection, task_id: i64) -> Result<GpMiningRunRecord> {
         tx.query_row(
             &format!("{GP_RUN_SELECT} WHERE r.task_id = ?1"),

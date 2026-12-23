@@ -817,6 +817,11 @@ fn jobs_share_the_database_with_factor_and_backtest_stores() {
                     32,
                     qsuite_factor_service::FACTOR_MIGRATIONS[31].name
                 ),
+                (
+                    "factor",
+                    33,
+                    qsuite_factor_service::FACTOR_MIGRATIONS[32].name
+                ),
                 ("jobs", 1, "init_jobs"),
                 ("jobs", 2, "storage_alerts"),
                 ("jobs", 3, "llm_providers_and_models"),

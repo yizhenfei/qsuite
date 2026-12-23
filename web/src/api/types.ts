@@ -2474,6 +2474,7 @@ export type GpEliteOutcome =
   | 'window_probe_failed'
   | 'gate1_failed'
   | 'gate2_dup'
+  | 'quota_exceeded'
   | 'accepted'
   | 'eval_failed';
 export type GpStage = 'gp_seeding' | 'gp_evolving' | 'gp_screening' | 'gp_finalizing';

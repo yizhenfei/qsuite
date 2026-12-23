@@ -216,12 +216,22 @@ impl KernelBackend for GpMockBackend {
                         let checked =
                             qsuite_factor::compile_expr(MarketDomain::CnA, &item.expr_toml)
                                 .unwrap();
-                        let passed = idx != 0 || item_count == 1;
+                        let passed = if batch.probe {
+                            true
+                        } else {
+                            idx != 0 || item_count == 1
+                        };
+                        let mut report = mock_report(&checked.expr_hash, &self.arena_end);
+                        if batch.probe {
+                            report.rank_ic.mean = Some(0.03);
+                            report.portfolio.fitness = Some(1.5 + idx as f64 * 0.1);
+                            report.portfolio.two_sided_turnover = Some(0.3);
+                        }
+                        if corrupt {
+                            report.expr_hash = "wrong".into();
+                        }
                         let eval = CandidateEvaluation {
-                            report: mock_report(
-                                if corrupt { "wrong" } else { &checked.expr_hash },
-                                &self.arena_end,
-                            ),
+                            report,
                             verdict: QualityVerdict {
                                 passed,
                                 coverage_ratio: 0.9,
@@ -1179,5 +1189,329 @@ fn curate_screen_propagates_errors_instead_of_silently_bypassing_gate2() {
             "must not admit elites when CurateScreen fails: {:?}",
             detail.elites
         );
+    }
+}
+
+#[test]
+fn gp_window_probe_and_quota_exceeded_are_recorded() {
+    let f = Fixture::empty();
+    let svc = &f.store;
+    let blobs_dir = f.dir.join("blobs");
+    let arena = svc
+        .create_mining_arena(CreateMiningArenaInput {
+            market: "cn_a",
+            bar_interval: "1d",
+            fee_bps: 0.0,
+            name: "gp-probe-arena",
+            description: "",
+            universe: "all-stock",
+            benchmark: "000300.SH",
+            min_list_days: 0,
+            neutralize: "market",
+            exec_price: "open",
+            start_date: "2020-01-01",
+            end_date: "2024-12-31",
+        })
+        .unwrap();
+    let seed_expr = "[steps]\noutput = 'cs_rank(ts_mean(close, 10))'";
+    let checked = qsuite_factor::compile_expr(MarketDomain::CnA, seed_expr).unwrap();
+    let seed_report = mock_report(&checked.expr_hash, "2024-12-31");
+    let saved = svc
+        .arenas()
+        .save_mined_factor(SaveMinedFactorCmd {
+            arena_id: arena.id,
+            factor: CreateFactorCmd {
+                market: MarketDomain::CnA,
+                name: Some("seed_probe"),
+                description: None,
+                definition: FactorDefinition::Expr {
+                    checked: &checked,
+                    parents: &[],
+                },
+                origin: FactorCreateOrigin::Mined {
+                    source: MinedFactorSource::Llm,
+                    source_model: Some("m1"),
+                    arena_id: arena.id,
+                },
+                on_duplicate: DuplicatePolicy::ReuseOriented,
+            },
+            eval: EvalReportPayload::CrossSectional(&seed_report),
+            fingerprint: None,
+            status: MiningArenaFactorStatus::Accepted,
+            status_note: None,
+        })
+        .unwrap();
+    let hist_fp = FactorFingerprint {
+        fp_config_hash: "gp-mock-fp".parse().unwrap(),
+        data_latest_date: "2024-12-31".parse().unwrap(),
+        start_date: "2020-01-01".parse().unwrap(),
+        end_date: "2024-12-31".parse().unwrap(),
+        universe: "all-stock".into(),
+        neutralize: NeutralizeMode::Sector,
+        sample_days: 4,
+        security_count: 4,
+        coverage_ratio: 1.0,
+        data: vec![1i8, -1, 2, -2, 1, -1, 2, -2, 1, -1, 2, -2, 1, -1, 2, -2],
+    };
+    svc.evals()
+        .upsert_fingerprints(&[(saved.factor.id, &hist_fp)])
+        .unwrap();
+
+    let cfg = GpMineConfig {
+        name: "gp_probe_quota".into(),
+        seed: GpSeedConfig {
+            mode: GpSeedMode::Hybrid,
+            source: GpSeedSource::ArenaAccepted,
+            seed_factor_ids: Vec::new(),
+            seed_ratio: 0.25,
+            building_block_prob: 0.5,
+        },
+        evolution: GpEvolutionConfig {
+            population_size: 16,
+            generations: 1,
+            rng_seed: 23,
+            elitism_count: 4,
+            tournament_size: 2,
+            max_accepted: 1,
+            ..Default::default()
+        },
+        window_probe: qsuite_factor_types::gate::WindowProbeConfig {
+            enabled: true,
+            grid: vec![5, 10, 20, 40],
+            require_neighbor_support: true,
+        },
+        dedup_gate: qsuite_factor_types::gate::DedupGateConfig {
+            max_abs_rank_corr: 0.99,
+            coarse_margin: 0.01,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+
+    struct ProbeBackend {
+        arena_end: String,
+        blobs_dir: std::path::PathBuf,
+        probe_calls: usize,
+        probe_pass: bool,
+        seq: AtomicUsize,
+    }
+    impl KernelBackend for ProbeBackend {
+        fn execute_request(
+            &mut self,
+            req: ComputeRequest,
+            _stop: &AtomicBool,
+        ) -> Result<ComputeResponse, ProtoError> {
+            match req {
+                ComputeRequest::EvalGpBatch(batch) => {
+                    let mut builder = BlobAttachmentBuilder::new();
+                    let items = batch
+                        .items
+                        .into_iter()
+                        .map(|item| {
+                            let k = self.seq.fetch_add(1, Ordering::Relaxed);
+                            EvalGpBatchItemResult {
+                                key_id: item.key_id,
+                                metrics: Ok(GpFastMetrics {
+                                    coverage_ratio: 0.9,
+                                    max_tie_ratio: 0.05,
+                                    ic_periods: 120,
+                                    rank_ic_mean: Some(0.05),
+                                    rank_ic_std: Some(0.06),
+                                    rank_ic_ann_ir: Some(1.2 + (k % 10) as f64 * 0.1),
+                                    pos_subperiod_ratio: 0.75,
+                                    rank_autocorr_1d: Some(0.5),
+                                    viable: true,
+                                }),
+                                fingerprint: batch.fp.as_ref().map(|_| {
+                                    mock_wire_fp("gp-mock-fp", &self.blobs_dir, &mut builder)
+                                }),
+                            }
+                        })
+                        .collect();
+                    Ok(ComputeResponse::GpBatchEvaluated(EvalGpBatchOutput {
+                        meta: ContextMeta {
+                            warmup_days: batch.warmup_days,
+                            fp_config_hash: "gp-mock-fp".into(),
+                            panel_scope: "probe_scope".into(),
+                            expected_dims: (4, 4),
+                        },
+                        items,
+                        perf: DataEnginePerf::default(),
+                        batch: EvalBatchPerf::default(),
+                        blobs: builder.into_bytes(),
+                    }))
+                }
+                ComputeRequest::EvalCandidates(batch) => {
+                    if batch.probe {
+                        self.probe_calls += 1;
+                    }
+                    let mut builder = BlobAttachmentBuilder::new();
+                    let items = batch
+                        .items
+                        .into_iter()
+                        .enumerate()
+                        .map(|(idx, item)| {
+                            if batch.probe && idx == 0 {
+                                return EvalCandidateResult {
+                                    key_id: item.key_id,
+                                    expr_toml: item.expr_toml,
+                                    unflipped_toml: None,
+                                    raw_rank_ic_mean: Some(0.01),
+                                    evaluation: Ok(None),
+                                };
+                            }
+                            if batch.probe && !self.probe_pass && idx == 2 {
+                                return EvalCandidateResult {
+                                    key_id: item.key_id,
+                                    expr_toml: item.expr_toml,
+                                    unflipped_toml: None,
+                                    raw_rank_ic_mean: None,
+                                    evaluation: Err(ProtoError::Invalid("probe err").into()),
+                                };
+                            }
+                            let expr_toml = if batch.probe && self.probe_pass && idx == 1 {
+                                "[steps]\noutput = 'cs_rank(ts_mean(close, 10))'".to_owned()
+                            } else {
+                                item.expr_toml
+                            };
+                            let checked =
+                                qsuite_factor::compile_expr(MarketDomain::CnA, &expr_toml).unwrap();
+                            let mut report = mock_report(&checked.expr_hash, &self.arena_end);
+                            report.rank_ic.mean = Some(0.03);
+                            report.portfolio.fitness =
+                                Some(if batch.probe && self.probe_pass && idx == 1 {
+                                    10.0
+                                } else {
+                                    1.5 + idx as f64 * 0.1
+                                });
+                            report.portfolio.two_sided_turnover = Some(0.3);
+                            let passed = if batch.probe {
+                                self.probe_pass
+                            } else {
+                                idx >= 2
+                            };
+                            let failures = if passed {
+                                Vec::new()
+                            } else {
+                                vec![qsuite_worker_proto::QualityFailure::LowRankIcIr]
+                            };
+                            let eval = CandidateEvaluation {
+                                report,
+                                verdict: QualityVerdict {
+                                    passed,
+                                    coverage_ratio: 0.9,
+                                    positive_period_ratio: 0.7,
+                                    max_single_period_share: 0.2,
+                                    failures,
+                                },
+                                health: SignalHealthSummary {
+                                    valid_days: 120,
+                                    coverage_ratio: 0.9,
+                                    max_tie_ratio: 0.05,
+                                    rank_autocorr_1d: Some(0.5),
+                                    max_pos_rank_ic: 0.06,
+                                    max_pos_rank_ic_t_stat: 4.0,
+                                    max_abs_rank_ic: 0.06,
+                                    max_abs_rank_ic_t_stat: 4.0,
+                                },
+                                universe_avg: 100.0,
+                                fingerprint: Some(mock_wire_fp(
+                                    "gp-mock-fp",
+                                    &self.blobs_dir,
+                                    &mut builder,
+                                )),
+                            };
+                            EvalCandidateResult {
+                                key_id: item.key_id,
+                                expr_toml,
+                                unflipped_toml: None,
+                                raw_rank_ic_mean: Some(0.03),
+                                evaluation: Ok(Some(eval)),
+                            }
+                        })
+                        .collect();
+                    Ok(ComputeResponse::CandidatesEvaluated(EvalCandidatesOutput {
+                        meta: ContextMeta {
+                            warmup_days: batch.warmup_days,
+                            fp_config_hash: "gp-mock-fp".into(),
+                            panel_scope: "probe_scope".into(),
+                            expected_dims: (4, 4),
+                        },
+                        items,
+                        perf: DataEnginePerf::default(),
+                        batch: EvalBatchPerf::default(),
+                        memory: None,
+                        blobs: builder.into_bytes(),
+                    }))
+                }
+                ComputeRequest::CurateScreen(batch) => {
+                    let matches = vec![Vec::new(); batch.candidates.len()];
+                    Ok(ComputeResponse::CurationScreened(
+                        CurateScreenOutput::Screened {
+                            comparisons: batch.candidates.len() as u64,
+                            matches,
+                        },
+                    ))
+                }
+                ComputeRequest::ExactDedup(_) => {
+                    Ok(ComputeResponse::DedupCompleted(ExactDedupOutput::default()))
+                }
+                _ => Err(ProtoError::Invalid("unexpected request in probe test")),
+            }
+        }
+    }
+
+    for (label, probe_pass) in [("pass", true), ("fail", false)] {
+        let run = svc
+            .create_gp_mining_run(CreateGpMiningRunInput {
+                mining_arena_id: arena.id,
+                name: &format!("gp_probe_{label}"),
+                config: &cfg,
+                submitted_by: None,
+            })
+            .unwrap();
+        let mut backend = ProbeBackend {
+            arena_end: "2024-12-31".into(),
+            blobs_dir: blobs_dir.clone(),
+            probe_calls: 0,
+            probe_pass,
+            seq: AtomicUsize::new(0),
+        };
+        let stop = AtomicBool::new(false);
+        let pause = AtomicBool::new(false);
+        let outcome = execute_gp_run(
+            svc,
+            run.task_id,
+            &mut backend,
+            &blobs_dir,
+            None,
+            &stop,
+            &pause,
+            |_| Ok(()),
+            None,
+        )
+        .unwrap();
+        assert_eq!(outcome, GpRunOutcome::Completed);
+        let detail = svc
+            .get_gp_mining_run_detail(run.task_id, Some(arena.id))
+            .unwrap();
+        assert!(
+            detail
+                .elites
+                .iter()
+                .any(|e| e.outcome == GpEliteOutcome::QuotaExceeded),
+            "expected QuotaExceeded elite in {label}: {:?}",
+            detail.elites
+        );
+        if !probe_pass && backend.probe_calls > 0 {
+            assert!(
+                detail
+                    .elites
+                    .iter()
+                    .any(|e| e.outcome == GpEliteOutcome::WindowProbeFailed),
+                "expected WindowProbeFailed elite: {:?}",
+                detail.elites
+            );
+        }
     }
 }

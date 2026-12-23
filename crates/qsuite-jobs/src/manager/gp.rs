@@ -184,7 +184,7 @@ impl TaskManager {
         let actor = actor.clone();
         let rec = self
             .blocking(move |m| {
-                let version = m.db_pool().write_tx(|tx| {
+                let (status, version, has_checkpoint) = m.db_pool().write_tx(|tx| {
                     let range = FactorService::resolve_mining_arena_in(tx, &arena_target)?;
                     let run = FactorService::get_gp_mining_run_in(tx, run_id)?;
                     if run.mining_arena_id != range.id {
@@ -197,8 +197,19 @@ impl TaskManager {
                     {
                         return Err(JobsError::Forbidden("cannot resume this GP task".into()));
                     }
-                    Ok(task.state_version)
+                    let has_cp = TaskStore::get_checkpoint_in(tx, run_id)?.is_some();
+                    Ok((task.status, task.state_version, has_cp))
                 })?;
+                if status == qsuite_storage::tasks::TaskStatus::Failed && has_checkpoint {
+                    let (_rec, resumed_run) = m.retry_for_actor_with_snapshot(
+                        &actor,
+                        run_id,
+                        &format!("gp-resume-{run_id}-v{version}"),
+                        Some(version),
+                        |conn, rec| Ok(FactorService::get_gp_mining_run_in(conn, rec.task_id)?),
+                    )?;
+                    return Ok(resumed_run);
+                }
                 m.task_command_for(
                     &TaskActor::Admin,
                     run_id,

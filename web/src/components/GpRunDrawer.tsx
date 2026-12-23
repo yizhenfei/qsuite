@@ -23,6 +23,7 @@ const outcomeLabels: Record<GpEliteOutcome, string> = {
   val_failed: '盲测未过',
   gate1_failed: '质量未过',
   gate2_dup: '排斥圈重复',
+  quota_exceeded: '配额已满',
   hash_dup: '哈希重复',
   window_probe_failed: '窗口探针未过',
   eval_failed: '评测失败',
@@ -301,7 +302,7 @@ export default function GpRunDrawer({
                 <div className="toolbar">
                   <strong style={{ fontSize: 13 }}>精英审计 ({detail.elites.length})</strong>
                   <div className="filter-list" style={{ flexWrap: 'wrap' }}>
-                    {(['all', 'accepted', 'val_failed', 'gate1_failed', 'gate2_dup', 'hash_dup', 'window_probe_failed', 'eval_failed'] as const).map((k) => (
+                    {(['all', 'accepted', 'val_failed', 'gate1_failed', 'gate2_dup', 'quota_exceeded', 'hash_dup', 'window_probe_failed', 'eval_failed'] as const).map((k) => (
                       <button
                         type="button"
                         key={k}
