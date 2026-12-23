@@ -8,6 +8,22 @@ use qsuite_combine::{
 };
 use qsuite_core::TradeDate;
 
+fn acquire_combine_features(
+    broker: Option<&Arc<ExecutionBroker>>,
+    pool: &ComputePool,
+    features: usize,
+    stop: &AtomicBool,
+) -> Result<(Option<usize>, Option<ExternalThreadLease>), qsuite_combine::CombineError> {
+    let lease = broker
+        .map(|b| b.lease_combine_features(features, stop))
+        .transpose()
+        .map_err(|_| qsuite_combine::CombineError::Cancelled)?;
+    let threads = lease
+        .as_ref()
+        .map_or_else(|| pool.effective_threads(), ExternalThreadLease::threads);
+    Ok((Some(threads), lease))
+}
+
 fn parse_slices(items: Vec<WireFactorSetSlice>) -> Vec<CombineSlice> {
     items
         .into_iter()
@@ -141,16 +157,12 @@ impl KernelSession<'_> {
             &req.combine_config,
             self.lgbm_library_path,
             || {
-                let lease = self
-                    .broker
-                    .map(|b| b.lease_external(self.pool.num_threads(), stop))
-                    .transpose()
-                    .map_err(|_| qsuite_combine::CombineError::Cancelled)?;
-                let threads = lease.as_ref().map_or_else(
-                    || self.pool.effective_threads(),
-                    ExternalThreadLease::threads,
-                );
-                Ok((Some(threads), lease))
+                acquire_combine_features(
+                    self.broker,
+                    self.pool,
+                    inputs.len() + extra_inputs.len(),
+                    stop,
+                )
             },
             || stop.load(Ordering::Acquire),
             Some(&mut |event| {
@@ -227,16 +239,12 @@ impl KernelSession<'_> {
             self.lgbm_library_path,
             req.fold_start..req.fold_end,
             || {
-                let lease = self
-                    .broker
-                    .map(|b| b.lease_external(self.pool.num_threads(), stop))
-                    .transpose()
-                    .map_err(|_| qsuite_combine::CombineError::Cancelled)?;
-                let threads = lease.as_ref().map_or_else(
-                    || self.pool.effective_threads(),
-                    ExternalThreadLease::threads,
-                );
-                Ok((Some(threads), lease))
+                acquire_combine_features(
+                    self.broker,
+                    self.pool,
+                    inputs.len() + extra_inputs.len(),
+                    stop,
+                )
             },
             || stop.load(Ordering::Acquire),
             Some(&mut |event| {
@@ -478,5 +486,31 @@ impl KernelSession<'_> {
             panel_scope: ctx.panel_cache_scope(&eval),
             report,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use qsuite_combine::{CombineError, MAX_FEATURE_THREADS};
+
+    #[test]
+    fn combine_feature_budget_caps_worker_lease_and_preserves_fixed_local_budget() {
+        let pool = Arc::new(ComputePool::new(MAX_FEATURE_THREADS + 1));
+        let broker = Arc::new(ExecutionBroker::new(pool.clone()));
+        let stop = AtomicBool::new(false);
+        let (threads, lease) = acquire_combine_features(Some(&broker), &pool, 100, &stop).unwrap();
+        assert_eq!(threads, Some(MAX_FEATURE_THREADS));
+        assert_eq!(pool.effective_threads(), 1);
+        drop(lease);
+        let (threads, fixed) = acquire_combine_features(None, &pool, 100, &stop).unwrap();
+        assert_eq!(threads, Some(MAX_FEATURE_THREADS + 1));
+        assert!(fixed.is_none());
+        stop.store(true, Ordering::Release);
+        assert!(matches!(
+            acquire_combine_features(Some(&broker), &pool, 100, &stop),
+            Err(CombineError::Cancelled)
+        ));
+        assert_eq!(pool.effective_threads(), MAX_FEATURE_THREADS + 1);
     }
 }

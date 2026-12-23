@@ -14,7 +14,7 @@ pub use spill::{
 };
 use spill::{Spill, WindowFile};
 
-const MAX_FEATURE_THREADS: usize = 16;
+pub const MAX_FEATURE_THREADS: usize = 16;
 const MAX_BLOCK_DAYS: usize = 64;
 const BLOCK_BYTES: usize = 256 * 1024 * 1024;
 const IO_BYTES: usize = 8 * 1024 * 1024;
@@ -259,6 +259,10 @@ pub(super) struct Features<'a> {
 }
 
 impl<'a> Features<'a> {
+    pub(super) fn set_threads(&mut self, threads: usize) {
+        self.threads = threads.clamp(1, MAX_FEATURE_THREADS);
+    }
+
     #[cfg(test)]
     pub fn new(
         panel: &'a MarketPanel,

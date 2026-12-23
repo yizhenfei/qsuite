@@ -2104,6 +2104,22 @@ fn stream_watermark_allows_gap_retries() {
     scheduler.submit(b, TaskPriority::Normal);
     let now = Instant::now();
     assert!(scheduler.next(&mut nodes, true, now).unwrap().is_none());
+    // A previous resource wait must not reserve the worker while the stream
+    // is backpressured. A retry that fills a gap can still use its turn.
+    scheduler.batches.get_mut(&1).unwrap().wait_started_at = Some(now);
+    scheduler.submit(
+        batch(2, 2, Arc::new(Input::new(seeds(1), None).unwrap())),
+        TaskPriority::Normal,
+    );
+    let now = now + scheduler.starvation_threshold;
+    assert_eq!(
+        scheduler
+            .next(&mut nodes, true, now)
+            .unwrap()
+            .unwrap()
+            .batch,
+        2
+    );
     scheduler.batches.get_mut(&1).unwrap().retries.push(Chunk {
         chunk_id: 0,
         range: 0..2,
