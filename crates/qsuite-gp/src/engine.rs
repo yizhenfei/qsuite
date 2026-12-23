@@ -211,13 +211,16 @@ mod inner {
                                 entry.max_range_corr,
                                 &self.config.fitness,
                             );
-                            if fit.is_some() {
-                                viable_icirs.push(m.rank_ic_ann_ir.abs());
+                            let ic_ir = m.rank_ic_ann_ir.filter(|v| v.is_finite());
+                            if fit.is_some()
+                                && let Some(ir) = ic_ir
+                            {
+                                viable_icirs.push(ir.abs());
                             }
                             (
                                 fit,
-                                m.rank_ic_ann_ir.is_finite().then_some(m.rank_ic_ann_ir),
-                                m.rank_autocorr_1d.is_finite().then_some(m.rank_autocorr_1d),
+                                ic_ir,
+                                m.rank_autocorr_1d.filter(|v| v.is_finite()),
                                 entry.max_range_corr,
                             )
                         }
