@@ -1382,6 +1382,13 @@ fn default_true_flag() -> bool {
     true
 }
 
+controlled_enum!(
+    RollingWatermarkMode,
+    "snake_case",
+    SliceEnd => "slice_end",
+    SegmentEnd => "segment_end"
+);
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FactorSetRollingSpec {
@@ -1394,6 +1401,8 @@ pub struct FactorSetRollingSpec {
     pub max_replacements: Option<usize>,
     #[serde(default = "default_true_flag")]
     pub auto_import_global: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub watermark_mode: Option<RollingWatermarkMode>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1476,6 +1485,16 @@ pub struct FactorSetFilterSpec {
     pub neutralize: Option<qsuite_factor_types::eval::NeutralizeMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rolling: Option<FactorSetRollingSpec>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "qsuite_factor_types::eval::optional_display"
+    )]
+    pub max_discovery_end_date: Option<TradeDate>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sources: Vec<FactorSource>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exclude_sources: Vec<FactorSource>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub round_trip_cost_bps: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1514,6 +1533,9 @@ const FACTOR_SET_SPEC_OWN_FIELDS: &[&str] = &[
     "eval_end",
     "neutralize",
     "rolling",
+    "max_discovery_end_date",
+    "sources",
+    "exclude_sources",
     "round_trip_cost_bps",
     "min_net_top5_excess_5d",
     "min_net_top5_excess_10d",
@@ -1585,6 +1607,12 @@ impl<'de> Deserialize<'de> for FactorSetFilterSpec {
                 .transpose()?,
             neutralize: take(&mut map, "neutralize")?,
             rolling: take(&mut map, "rolling")?,
+            max_discovery_end_date: take::<String, _>(&mut map, "max_discovery_end_date")?
+                .map(|s| s.parse().map_err(serde::de::Error::custom))
+                .transpose()?,
+            sources: take::<Vec<FactorSource>, _>(&mut map, "sources")?.unwrap_or_default(),
+            exclude_sources: take::<Vec<FactorSource>, _>(&mut map, "exclude_sources")?
+                .unwrap_or_default(),
             round_trip_cost_bps: take(&mut map, "round_trip_cost_bps")?,
             min_net_top5_excess_5d: take(&mut map, "min_net_top5_excess_5d")?,
             min_net_top5_excess_10d: take(&mut map, "min_net_top5_excess_10d")?,
@@ -1632,6 +1660,11 @@ impl FactorSetFilterSpec {
     pub fn resolved_round_trip_cost_bps(&self) -> f64 {
         self.round_trip_cost_bps
             .unwrap_or(DEFAULT_ROUND_TRIP_COST_BPS)
+    }
+
+    pub fn allows_source(&self, source: FactorSource) -> bool {
+        (self.sources.is_empty() || self.sources.contains(&source))
+            && !self.exclude_sources.contains(&source)
     }
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

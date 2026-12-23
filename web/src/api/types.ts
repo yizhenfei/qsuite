@@ -372,6 +372,8 @@ export type FactorSetPriority =
   | 'net_top5_excess_5d'
   | 'net_top5_excess_10d';
 
+export type RollingWatermarkMode = 'slice_end' | 'segment_end';
+
 export interface FactorSetRollingSpec {
   step_bars: number;
   window_bars: number;
@@ -379,6 +381,7 @@ export interface FactorSetRollingSpec {
   head_quantile?: number;
   max_replacements?: number | null;
   auto_import_global?: boolean;
+  watermark_mode?: RollingWatermarkMode | null;
 }
 
 export interface FactorSetSliceRecord {
@@ -404,6 +407,9 @@ export interface FactorSetFilterSpec {
   eval_end?: string | null;
   neutralize?: string | null;
   rolling?: FactorSetRollingSpec | null;
+  max_discovery_end_date?: string | null;
+  sources?: FactorSource[];
+  exclude_sources?: FactorSource[];
   round_trip_cost_bps?: number | null;
   min_ir?: number | null;
   min_fitness?: number | null;

@@ -3,7 +3,7 @@ import type { FormEvent, ReactNode } from 'react';
 import { api } from '../api/client';
 import type {
   CurationAssetScope, CurationOverride, CurationVerdict, FactorCurationRecord,
-  FactorEvalWithDetail, FactorFullDetail, FactorKind, FactorArenaMembership, FactorRecord, FactorSource,
+  FactorEvalWithDetail, FactorFullDetail, FactorKind, FactorArenaMembership, FactorRecord,
   FactorStatus, GruFactorSpec, LgbmFactorSpec, MarketDomain, MiningArenaFactorStatus, QuantileSummary,
   RelatedFactorSummary, UpdateFactor,
 } from '../api/types';
@@ -12,6 +12,8 @@ import { Dialog, Empty, ErrorText, dateLabel, errorMessage, useQuery } from './u
 import CombineDiffCard from './CombineDiffCard';
 import { features, losses } from './gru';
 import { preprocessing, targets, windows } from './combine';
+import { factorSources } from './rollingFactorSet';
+export { factorSources };
 import { useStudyLabels, universeLabel, neutralizeLabel, execPriceLabel } from './studyLabels';
 import { barIntervalLabel, parseTsEval } from './crypto';
 import type { Notify } from './ui';
@@ -22,8 +24,6 @@ export const factorStatuses = {
   draft: { label: '草稿', tone: 'amber' },
   rejected: { label: '已拒绝', tone: 'red' },
 } satisfies Record<FactorStatus, { label: string; tone: string }>;
-
-export const factorSources: Record<FactorSource, string> = { manual: '人工', llm: 'LLM 挖掘', gru: 'GRU 挖掘', gp: 'GP 演化', combine: '课题合成' };
 
 const curationScopes: Record<CurationAssetScope, string> = {
   universal: '通用量价',

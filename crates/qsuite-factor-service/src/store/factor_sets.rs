@@ -17,6 +17,65 @@ struct PoolEntry {
     item: FactorSetItemSummary,
     eval_id: Option<i64>,
     accepted: bool,
+    source: FactorSource,
+    discovery_end_date: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct RollingSliceScope<'a> {
+    pub study_id: i64,
+    pub segment_seq: i32,
+    pub build_segment_seq: i32,
+    pub window_end: TradeDate,
+    pub resolved_segment_end: TradeDate,
+    pub holdout_unlocked_at: Option<&'a str>,
+}
+
+const fn is_expr_source(src: FactorSource) -> bool {
+    matches!(
+        src,
+        FactorSource::Manual | FactorSource::Llm | FactorSource::Gp
+    )
+}
+
+fn passes_max_watermark(discovery_end_date: Option<&str>, max_wm: Option<&str>) -> bool {
+    max_wm.is_none_or(|cutoff| discovery_end_date.is_some_and(|d| d <= cutoff))
+}
+
+fn entry_passes_filters(e: &PoolEntry, s: &FactorSetFilterSpec, max_wm: Option<&str>) -> bool {
+    s.allows_source(e.source) && passes_max_watermark(e.discovery_end_date.as_deref(), max_wm)
+}
+
+fn resolve_rolling_watermark_cutoff(
+    study: &StudyRecord,
+    spec: &FactorSetFilterSpec,
+    scope: &RollingSliceScope<'_>,
+) -> Result<Option<TradeDate>> {
+    let mode = spec.rolling.as_ref().and_then(|r| r.watermark_mode);
+    let auto_cutoff = match mode {
+        Some(RollingWatermarkMode::SliceEnd) => Some(scope.window_end),
+        Some(RollingWatermarkMode::SegmentEnd) => {
+            let build_seg_end = study
+                .segment(scope.build_segment_seq)
+                .and_then(|seg| seg.end_date.as_deref())
+                .map(|raw| study::segment_end_trade_date(&study.market, raw))
+                .transpose()?;
+            if scope.segment_seq > scope.build_segment_seq {
+                Some(
+                    build_seg_end.map_or(scope.window_end, |seg_end| seg_end.max(scope.window_end)),
+                )
+            } else {
+                Some(build_seg_end.unwrap_or(scope.resolved_segment_end))
+            }
+        }
+        None => (!study.ignore_discovery_watermark).then_some(scope.window_end),
+    };
+    Ok(match (auto_cutoff, spec.max_discovery_end_date) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    })
 }
 
 type Pool = BTreeMap<i64, PoolEntry>;
@@ -298,6 +357,74 @@ fn validate(db: &Connection, study: &StudyRecord, s: &FactorSetFilterSpec) -> Re
             "include_ids and exclude_ids must be positive integers".into(),
         ));
     }
+    if let Some(src) = s
+        .sources
+        .iter()
+        .chain(s.exclude_sources.iter())
+        .copied()
+        .find(|&src| !is_expr_source(src))
+    {
+        return Err(InvalidInput(format!(
+            "factor set source filter only supports expr sources (manual, llm, gp), got '{src}'"
+        )));
+    }
+    if s.sources.iter().any(|src| s.exclude_sources.contains(src)) {
+        return Err(InvalidInput(
+            "sources and exclude_sources cannot overlap".into(),
+        ));
+    }
+    if s.sources.is_empty()
+        && [FactorSource::Manual, FactorSource::Llm, FactorSource::Gp]
+            .iter()
+            .all(|src| s.exclude_sources.contains(src))
+    {
+        return Err(InvalidInput(
+            "exclude_sources cannot exclude all expr factor sources".into(),
+        ));
+    }
+    if let Some(max_wm) = s.max_discovery_end_date
+        && !study.ignore_discovery_watermark
+        && let Some(raw_end) = study
+            .current_segment()
+            .and_then(|seg| seg.end_date.as_deref())
+    {
+        let seg_end = study::segment_end_trade_date(&study.market, raw_end)?;
+        if max_wm > seg_end {
+            return Err(InvalidInput(format!(
+                "max_discovery_end_date {max_wm} exceeds current segment end {seg_end} in strict watermark study"
+            )));
+        }
+    }
+    if !s.include_ids.is_empty()
+        && (!s.sources.is_empty()
+            || !s.exclude_sources.is_empty()
+            || s.max_discovery_end_date.is_some())
+    {
+        let max_wm_str = s.max_discovery_end_date.map(|d| d.to_string());
+        let mut stmt =
+            db.prepare_cached("SELECT source, discovery_end_date FROM factors WHERE id = ?1")?;
+        for &id in &s.include_ids {
+            if let Some((raw_source, disc)) = stmt
+                .query_row([id], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+                })
+                .optional()?
+            {
+                let source: FactorSource = parse_stored(raw_source)?;
+                if !s.allows_source(source) {
+                    return Err(InvalidInput(format!(
+                        "include_ids factor #{id} source '{source}' conflicts with factor set source filter"
+                    )));
+                }
+                if !passes_max_watermark(disc.as_deref(), max_wm_str.as_deref()) {
+                    return Err(InvalidInput(format!(
+                        "include_ids factor #{id} violates max_discovery_end_date {}",
+                        s.max_discovery_end_date.unwrap()
+                    )));
+                }
+            }
+        }
+    }
     if !s.include_ids.is_empty() && (!s.exclude_ids.is_empty() || !s.exclude_set_ids.is_empty()) {
         let excluded = expand_excluded_ids(db, s)?;
         let overlap: Vec<i64> = s
@@ -438,7 +565,7 @@ fn pool(
             JOIN study_factor_sets fs ON fs.id=i.set_id WHERE fs.study_id=?1 AND (?2 IS NULL OR i.set_id=?2))"
     };
     let mut stmt = db.prepare(&format!(
-        "SELECT f.id,f.name,f.description,sf.status='accepted',c.rank_autocorr_1d
+        "SELECT f.id,f.name,f.description,sf.status='accepted',c.rank_autocorr_1d,f.source,f.discovery_end_date
         FROM study_factors sf JOIN factors f ON f.id=sf.factor_id
         LEFT JOIN factor_curations c ON c.factor_id=f.id WHERE sf.study_id=?1 AND {filter}"
     ))?;
@@ -484,6 +611,8 @@ fn pool(
                 },
                 eval_id: ev.map(|e| e.eval_id),
                 accepted: r.get(3)?,
+                source: parse_stored(r.get(5)?)?,
+                discovery_end_date: r.get(6)?,
             },
         );
     }
@@ -563,10 +692,12 @@ fn static_eligible_pool(
     db: &Connection,
     s: &StudyRecord,
     end_bound: Option<&str>,
+    spec: &FactorSetFilterSpec,
     stop: Option<&AtomicBool>,
 ) -> Result<BTreeMap<i64, bool>> {
+    let max_wm = spec.max_discovery_end_date.map(|d| d.to_string());
     let mut stmt = db.prepare(&format!(
-        "SELECT f.id, sf.status='accepted'
+        "SELECT f.id, sf.status='accepted', f.source, f.discovery_end_date
         FROM study_factors sf JOIN factors f ON f.id=sf.factor_id
         LEFT JOIN factor_curations c ON c.factor_id=f.id WHERE sf.study_id=?1 AND {ELIGIBLE}"
     ))?;
@@ -578,6 +709,12 @@ fn static_eligible_pool(
             check_stop(stop)?;
         }
         n += 1;
+        let source: FactorSource = parse_stored(r.get(2)?)?;
+        let disc: Option<String> = r.get(3)?;
+        if !spec.allows_source(source) || !passes_max_watermark(disc.as_deref(), max_wm.as_deref())
+        {
+            continue;
+        }
         out.insert(r.get(0)?, r.get(1)?);
     }
     Ok(out)
@@ -940,9 +1077,12 @@ fn scalar_items(
             .collect::<rusqlite::Result<_>>()?)
     };
     check_stop(stop)?;
+    let max_wm = s.max_discovery_end_date.map(|d| d.to_string());
     let mut items: Vec<_> = if s.parent_set_id.is_none() && s.secondary_set_id.is_none() {
         all.values()
-            .filter(|e| !s.accepted_only || e.accepted)
+            .filter(|e| {
+                (!s.accepted_only || e.accepted) && entry_passes_filters(e, s, max_wm.as_deref())
+            })
             .map(|e| e.item.clone())
             .collect()
     } else {
@@ -957,7 +1097,11 @@ fn scalar_items(
             }
         }
         ids.iter()
-            .filter_map(|id| all.get(id).map(|e| e.item.clone()))
+            .filter_map(|id| {
+                all.get(id)
+                    .filter(|e| entry_passes_filters(e, s, max_wm.as_deref()))
+                    .map(|e| e.item.clone())
+            })
             .collect()
     };
     let source_count = items.len();
@@ -983,10 +1127,13 @@ fn evaluate_set(
         items.retain(|i| !excluded.contains(&i.factor_id));
     }
     if !s.include_ids.is_empty() {
+        let max_wm = s.max_discovery_end_date.map(|d| d.to_string());
         let mut seen: HashSet<_> = items.iter().map(|i| i.factor_id).collect();
         for id in &s.include_ids {
             if seen.insert(*id)
-                && let Some(e) = all.get(id)
+                && let Some(e) = all
+                    .get(id)
+                    .filter(|e| entry_passes_filters(e, s, max_wm.as_deref()))
             {
                 items.push(e.item.clone());
             }
@@ -1556,7 +1703,7 @@ impl FactorService {
                 let end_bound = pit_window
                     .and_then(|(_, end)| end)
                     .map(|d| d.to_string());
-                let eligible = static_eligible_pool(db, &study, end_bound.as_deref(), None)?;
+                let eligible = static_eligible_pool(db, &study, end_bound.as_deref(), spec, None)?;
                 for &id in &spec.include_ids {
                     if !eligible.contains_key(&id) {
                         return Err(InvalidInput(format!(
@@ -1594,10 +1741,15 @@ impl FactorService {
                     if !excluded.is_empty() {
                         items.retain(|i| !excluded.contains(&i.factor_id));
                     }
+                    let max_wm = spec.max_discovery_end_date.map(|d| d.to_string());
                     let mut seen: HashSet<_> = items.iter().map(|i| i.factor_id).collect();
                     for &id in &spec.include_ids {
-                        if seen.insert(id) {
-                            items.push(all[&id].item.clone());
+                        if seen.insert(id)
+                            && let Some(entry) = all
+                                .get(&id)
+                                .filter(|e| entry_passes_filters(e, spec, max_wm.as_deref()))
+                        {
+                            items.push(entry.item.clone());
                         }
                     }
                     sort_for_study(&mut items, &study, spec);
@@ -1619,10 +1771,14 @@ impl FactorService {
                     for id in &excluded {
                         ids.remove(id);
                     }
+                    let max_wm = spec.max_discovery_end_date.map(|d| d.to_string());
                     ids.extend(
                         spec.include_ids
                             .iter()
-                            .filter(|id| all.contains_key(id))
+                            .filter(|id| {
+                                all.get(id)
+                                    .is_some_and(|e| entry_passes_filters(e, spec, max_wm.as_deref()))
+                            })
                             .copied(),
                     );
                     (ids, frozen_candidates, count)
@@ -1987,7 +2143,7 @@ impl FactorService {
         let mut stmt = tx.prepare("SELECT expr_toml FROM factors WHERE id=?")?;
         if let Some((_, pit_end)) = pit_window {
             let end_bound = pit_end.map(|d| d.to_string());
-            let eligible = static_eligible_pool(&tx, &study, end_bound.as_deref(), None)?;
+            let eligible = static_eligible_pool(&tx, &study, end_bound.as_deref(), &spec, None)?;
             for (rank, factor_id) in frozen_ids.into_iter().enumerate() {
                 final_rank.insert(factor_id, rank);
                 if included.contains(&factor_id) && eligible.contains_key(&factor_id) {
@@ -2017,11 +2173,12 @@ impl FactorService {
                             items.push(entry.item.clone());
                         }
                     }
-                    items.extend(
-                        included
-                            .difference(&candidate_ids)
-                            .filter_map(|id| all.get(id).map(|e| e.item.clone())),
-                    );
+                    let max_wm = spec.max_discovery_end_date.map(|d| d.to_string());
+                    items.extend(included.difference(&candidate_ids).filter_map(|id| {
+                        all.get(id)
+                            .filter(|e| entry_passes_filters(e, &spec, max_wm.as_deref()))
+                            .map(|e| e.item.clone())
+                    }));
                     sort_for_study(&mut items, &study, &spec);
                     for (rank, item) in items.into_iter().enumerate() {
                         let factor_id = item.factor_id;
@@ -2046,11 +2203,12 @@ impl FactorService {
             } else {
                 let (_, mut items) = scalar_items(&tx, &study, &spec, &all, None)?;
                 let candidate_ids: HashSet<_> = items.iter().map(|i| i.factor_id).collect();
-                items.extend(
-                    included
-                        .difference(&candidate_ids)
-                        .filter_map(|id| all.get(id).map(|e| e.item.clone())),
-                );
+                let max_wm = spec.max_discovery_end_date.map(|d| d.to_string());
+                items.extend(included.difference(&candidate_ids).filter_map(|id| {
+                    all.get(id)
+                        .filter(|e| entry_passes_filters(e, &spec, max_wm.as_deref()))
+                        .map(|e| e.item.clone())
+                }));
                 sort_for_study(&mut items, &study, &spec);
                 for (rank, item) in items.into_iter().enumerate() {
                     let factor_id = item.factor_id;
@@ -2321,22 +2479,21 @@ impl FactorService {
 
     pub fn rolling_slice_candidates(
         &self,
-        study_id: i64,
+        scope_ctx: &RollingSliceScope<'_>,
         spec: &FactorSetFilterSpec,
-        window_end: TradeDate,
-        holdout_unlocked_at: Option<&str>,
     ) -> Result<Vec<FactorSetBuildCandidate>> {
         let mut reader = self.initialized_reader()?;
         let db = reader.transaction()?;
-        let study = load_study(&db, Some(study_id))?;
-        let win_end_str = window_end.to_string();
+        let study = load_study(&db, Some(scope_ctx.study_id))?;
+        let effective_cutoff =
+            resolve_rolling_watermark_cutoff(&study, spec, scope_ctx)?.map(|d| d.to_string());
+        let win_end_str = scope_ctx.window_end.to_string();
         let excluded = expand_excluded_ids(&db, spec)?;
         let auto_import = spec.rolling.as_ref().is_some_and(|r| r.auto_import_global);
         let scope_val = scope(&study);
-        let mut candidates = Vec::new();
-        if let Some(parent_id) = spec.parent_set_id {
+        let candidates = if let Some(parent_id) = spec.parent_set_id {
             let mut stmt = db.prepare(
-                "SELECT f.id, f.expr_toml, f.discovery_end_date, f.created_at
+                "SELECT f.id, f.expr_toml, f.source, f.discovery_end_date, f.created_at
                  FROM study_factor_set_items i
                  JOIN factors f ON f.id = i.factor_id
                  LEFT JOIN factor_curations c ON c.factor_id = f.id
@@ -2348,31 +2505,17 @@ impl FactorService {
                    AND (c.factor_id IS NULL OR c.manual_override = 'force_keep' OR c.verdict = 'keep')
                  ORDER BY f.id ASC",
             )?;
-            let mut rows = stmt.query(params![parent_id, study.market, scope_val])?;
-            while let Some(r) = rows.next()? {
-                let id: i64 = r.get(0)?;
-                if excluded.contains(&id) {
-                    continue;
-                }
-                let disc: Option<String> = r.get(2)?;
-                let created_at: String = r.get(3)?;
-                if !passes_rolling_firewall(
-                    study.ignore_discovery_watermark,
-                    disc.as_deref(),
-                    &created_at,
-                    &win_end_str,
-                    holdout_unlocked_at,
-                ) {
-                    continue;
-                }
-                candidates.push(FactorSetBuildCandidate {
-                    factor_id: id,
-                    expr_toml: r.get(1)?,
-                });
-            }
+            let rows = stmt.query(params![parent_id, study.market, scope_val])?;
+            collect_rolling_candidates(
+                rows,
+                &excluded,
+                spec,
+                effective_cutoff.as_deref(),
+                scope_ctx.holdout_unlocked_at,
+            )?
         } else if auto_import {
             let mut stmt = db.prepare(
-                "SELECT f.id, f.expr_toml, f.discovery_end_date, f.created_at
+                "SELECT f.id, f.expr_toml, f.source, f.discovery_end_date, f.created_at
                  FROM factors f
                  LEFT JOIN factor_curations c ON c.factor_id = f.id
                  WHERE f.market = ?1
@@ -2382,31 +2525,17 @@ impl FactorService {
                    AND (c.factor_id IS NULL OR c.manual_override = 'force_keep' OR c.verdict = 'keep')
                  ORDER BY f.id ASC",
             )?;
-            let mut rows = stmt.query(params![study.market, scope_val])?;
-            while let Some(r) = rows.next()? {
-                let id: i64 = r.get(0)?;
-                if excluded.contains(&id) {
-                    continue;
-                }
-                let disc: Option<String> = r.get(2)?;
-                let created_at: String = r.get(3)?;
-                if !passes_rolling_firewall(
-                    study.ignore_discovery_watermark,
-                    disc.as_deref(),
-                    &created_at,
-                    &win_end_str,
-                    holdout_unlocked_at,
-                ) {
-                    continue;
-                }
-                candidates.push(FactorSetBuildCandidate {
-                    factor_id: id,
-                    expr_toml: r.get(1)?,
-                });
-            }
+            let rows = stmt.query(params![study.market, scope_val])?;
+            collect_rolling_candidates(
+                rows,
+                &excluded,
+                spec,
+                effective_cutoff.as_deref(),
+                scope_ctx.holdout_unlocked_at,
+            )?
         } else {
             let mut stmt = db.prepare(&format!(
-                "SELECT f.id, f.expr_toml, f.discovery_end_date, f.created_at
+                "SELECT f.id, f.expr_toml, f.source, f.discovery_end_date, f.created_at
                  FROM study_factors sf
                  JOIN factors f ON f.id = sf.factor_id
                  LEFT JOIN factor_curations c ON c.factor_id = f.id
@@ -2414,29 +2543,15 @@ impl FactorService {
                    AND {ELIGIBLE}
                  ORDER BY f.id ASC"
             ))?;
-            let mut rows = stmt.query(params![study.id, win_end_str, scope_val])?;
-            while let Some(r) = rows.next()? {
-                let id: i64 = r.get(0)?;
-                if excluded.contains(&id) {
-                    continue;
-                }
-                let disc: Option<String> = r.get(2)?;
-                let created_at: String = r.get(3)?;
-                if !passes_rolling_firewall(
-                    study.ignore_discovery_watermark,
-                    disc.as_deref(),
-                    &created_at,
-                    &win_end_str,
-                    holdout_unlocked_at,
-                ) {
-                    continue;
-                }
-                candidates.push(FactorSetBuildCandidate {
-                    factor_id: id,
-                    expr_toml: r.get(1)?,
-                });
-            }
-        }
+            let rows = stmt.query(params![study.id, win_end_str, scope_val])?;
+            collect_rolling_candidates(
+                rows,
+                &excluded,
+                spec,
+                effective_cutoff.as_deref(),
+                scope_ctx.holdout_unlocked_at,
+            )?
+        };
         Ok(candidates)
     }
 
@@ -2534,11 +2649,45 @@ impl FactorService {
     }
 }
 
+fn collect_rolling_candidates(
+    mut rows: rusqlite::Rows<'_>,
+    excluded: &HashSet<i64>,
+    spec: &FactorSetFilterSpec,
+    effective_cutoff: Option<&str>,
+    holdout_unlocked_at: Option<&str>,
+) -> Result<Vec<FactorSetBuildCandidate>> {
+    let mut candidates = Vec::new();
+    while let Some(r) = rows.next()? {
+        let id: i64 = r.get(0)?;
+        if excluded.contains(&id) {
+            continue;
+        }
+        let source: FactorSource = parse_stored(r.get(2)?)?;
+        if !spec.allows_source(source) {
+            continue;
+        }
+        let disc: Option<String> = r.get(3)?;
+        let created_at: String = r.get(4)?;
+        if !passes_rolling_firewall(
+            effective_cutoff,
+            disc.as_deref(),
+            &created_at,
+            holdout_unlocked_at,
+        ) {
+            continue;
+        }
+        candidates.push(FactorSetBuildCandidate {
+            factor_id: id,
+            expr_toml: r.get(1)?,
+        });
+    }
+    Ok(candidates)
+}
+
 fn passes_rolling_firewall(
-    ignore_discovery_watermark: bool,
+    effective_cutoff: Option<&str>,
     discovery_end_date: Option<&str>,
     created_at: &str,
-    window_end: &str,
     holdout_unlocked_at: Option<&str>,
 ) -> bool {
     if let Some(unlocked_at) = holdout_unlocked_at
@@ -2547,10 +2696,7 @@ fn passes_rolling_firewall(
     {
         return false;
     }
-    if ignore_discovery_watermark {
-        return true;
-    }
-    discovery_end_date.is_some_and(|d| d <= window_end)
+    passes_max_watermark(discovery_end_date, effective_cutoff)
 }
 
 fn load_slice_factor_summaries_in(

@@ -5,6 +5,7 @@ import type { FactorSetItemSummary, FactorSetSliceRecord } from '../api/types.ts
 import {
   computeSliceDiffs,
   filterRollingSlices,
+  formatWatermarkAndSourceTags,
   isRollingFactorSet,
   segmentDisplayName,
   sortUnionItems,
@@ -169,4 +170,23 @@ test('sortUnionItems sorts by active_slices, ir, and fitness with nullable metri
   assert.deepEqual(sortUnionItems(items, 'active_desc').map(i => i.factor_id), [2, 3, 1]);
   assert.deepEqual(sortUnionItems(items, 'ir_desc').map(i => i.factor_id), [1, 2, 3]);
   assert.deepEqual(sortUnionItems(items, 'fitness_desc').map(i => i.factor_id), [2, 1, 3]);
+});
+
+test('formatWatermarkAndSourceTags formats watermark mode, max cutoff, and source filters', () => {
+  assert.deepEqual(formatWatermarkAndSourceTags({}), []);
+  assert.deepEqual(
+    formatWatermarkAndSourceTags({
+      rolling: { step_bars: 20, window_bars: 60, eval_horizon: 5, watermark_mode: 'segment_end' },
+      max_discovery_end_date: '2024-12-31',
+      sources: ['llm', 'gp'],
+      exclude_sources: ['manual'],
+    }),
+    ['水印：按样本段截止日', '水印 ≤ 2024-12-31', '仅来源：LLM 挖掘 / GP 演化', '排除来源：人工'],
+  );
+  assert.deepEqual(
+    formatWatermarkAndSourceTags({
+      rolling: { step_bars: 20, window_bars: 60, eval_horizon: 5, watermark_mode: 'slice_end' },
+    }),
+    ['水印：按切片截止日'],
+  );
 });
