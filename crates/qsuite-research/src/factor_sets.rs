@@ -1230,55 +1230,50 @@ pub fn compute_rolling_slice_schedule(
 }
 
 #[cfg(test)]
-#[expect(
-    clippy::too_many_arguments,
-    reason = "reference implementation for rolling selection parity"
-)]
 pub fn select_slice_with_hysteresis(
     ranked: &[FactorSetItemSummary],
     prev_ids: &[i64],
-    include_ids: &[i64],
+    spec: &FactorSetFilterSpec,
     rolling: &FactorSetRollingSpec,
-    max_factors: Option<usize>,
-    max_abs_rank_corr: Option<f64>,
+    ann: f64,
     mut corr_fn: impl FnMut(i64, i64) -> f64,
-    mut net_excess_fn: impl FnMut(&FactorSetItemSummary) -> Option<f64>,
 ) -> (Vec<i64>, usize, Option<f64>) {
     let prev_set: HashSet<i64> = prev_ids.iter().copied().collect();
+    let excluded: HashSet<i64> = spec.exclude_ids.iter().copied().collect();
     let ranked_by_id: HashMap<i64, &FactorSetItemSummary> =
         ranked.iter().map(|i| (i.factor_id, i)).collect();
     let mut selected: Vec<i64> = Vec::new();
     let mut selected_set: HashSet<i64> = HashSet::new();
     let is_orth = |cand: i64, sel: &[i64], corr_fn: &mut dyn FnMut(i64, i64) -> f64| {
-        let Some(limit) = max_abs_rank_corr else {
+        let Some(limit) = spec.max_abs_rank_corr else {
             return true;
         };
         sel.iter().all(|&s| corr_fn(cand, s).abs() <= limit)
     };
-    let at_cap = |sel: &[i64]| max_factors.is_some_and(|cap| sel.len() >= cap);
+    let at_cap = |sel: &[i64]| spec.max_factors.is_some_and(|cap| sel.len() >= cap);
 
-    // Always lock include_ids present in this slice's candidate pool first.
-    for &id in include_ids {
-        if ranked_by_id.contains_key(&id) && selected_set.insert(id) {
+    // Always lock non-excluded include_ids present in this slice's candidate pool first.
+    for &id in &spec.include_ids {
+        if !excluded.contains(&id) && ranked_by_id.contains_key(&id) && selected_set.insert(id) {
             selected.push(id);
         }
     }
 
-    if let Some(max_rep) = rolling.max_replacements
-        && !prev_set.is_empty()
-    {
-        // Stage A: retain qualifying incumbents up to M_keep = |I_prev| - R.
-        let m_keep = prev_ids.len().saturating_sub(max_rep);
+    let goal =
+        rolling_select::retain_goal(spec.max_factors, rolling.max_replacements, prev_set.len());
+    if goal > 0 {
+        // Stage A: protect up to goal incumbents meeting hygiene + net_head_excess > 0.
         let mut retained = selected.iter().filter(|id| prev_set.contains(id)).count();
         for item in ranked {
-            if retained >= m_keep || at_cap(&selected) {
+            if retained >= goal || at_cap(&selected) {
                 break;
             }
             let fid = item.factor_id;
-            if !prev_set.contains(&fid) || selected_set.contains(&fid) {
-                continue;
-            }
-            if net_excess_fn(item).is_some_and(|v| v <= 0.0) {
+            if excluded.contains(&fid)
+                || !prev_set.contains(&fid)
+                || selected_set.contains(&fid)
+                || !rolling_select::passes_incumbent_retain_gate(item, spec, rolling, ann)
+            {
                 continue;
             }
             if is_orth(fid, &selected, &mut corr_fn) {
@@ -1287,60 +1282,27 @@ pub fn select_slice_with_hysteresis(
                 retained += 1;
             }
         }
-        // Stage B: fill remaining slots with incumbents + challengers, capping new challengers <= R.
-        let mut added_challengers = selected.iter().filter(|id| !prev_set.contains(id)).count();
-        for item in ranked {
-            if at_cap(&selected) {
-                break;
-            }
-            let fid = item.factor_id;
-            if selected_set.contains(&fid) {
-                continue;
-            }
-            let is_challenger = !prev_set.contains(&fid);
-            if is_challenger && added_challengers >= max_rep {
-                continue;
-            }
-            if is_orth(fid, &selected, &mut corr_fn) {
-                selected_set.insert(fid);
-                selected.push(fid);
-                if is_challenger {
-                    added_challengers += 1;
-                }
-            }
+    }
+    // Stage B: refill remaining slots up to max_factors strictly with candidates
+    // passing the full challenger gate (no vacancy-refill cap at max_replacements).
+    for item in ranked {
+        if at_cap(&selected) {
+            break;
         }
-    } else {
-        for item in ranked {
-            if at_cap(&selected) {
-                break;
-            }
-            let fid = item.factor_id;
-            if selected_set.contains(&fid) {
-                continue;
-            }
-            if is_orth(fid, &selected, &mut corr_fn) {
-                selected_set.insert(fid);
-                selected.push(fid);
-            }
+        let fid = item.factor_id;
+        if excluded.contains(&fid)
+            || selected_set.contains(&fid)
+            || !rolling_select::passes_challenger_gate(item, spec, ann)
+        {
+            continue;
+        }
+        if is_orth(fid, &selected, &mut corr_fn) {
+            selected_set.insert(fid);
+            selected.push(fid);
         }
     }
 
-    let replaced_count = if prev_set.is_empty() {
-        0
-    } else {
-        selected.iter().filter(|id| !prev_set.contains(id)).count()
-    };
-    let jaccard_prev = if prev_set.is_empty() {
-        None
-    } else {
-        let union = prev_set.union(&selected_set).count();
-        let inter = prev_set.intersection(&selected_set).count();
-        Some(if union == 0 {
-            1.0
-        } else {
-            inter as f64 / union as f64
-        })
-    };
+    let (replaced_count, jaccard_prev) = rolling_select::changes(prev_ids, &selected);
     (selected, replaced_count, jaccard_prev)
 }
 
@@ -1553,57 +1515,85 @@ mod rolling_tests {
             mk_item(99, 0.60), // locked include_id
         ];
         let prev_ids = vec![1, 2, 3];
-        let (sel, replaced, jaccard) = select_slice_with_hysteresis(
-            &ranked,
-            &prev_ids,
-            &[99],
-            &rolling,
-            Some(3),
-            Some(0.7),
-            |a, b| {
+        let mut spec = FactorSetFilterSpec {
+            max_factors: Some(3),
+            max_abs_rank_corr: Some(0.7),
+            include_ids: vec![99],
+            rolling: Some(rolling.clone()),
+            ..Default::default()
+        };
+        let (sel, replaced, jaccard) =
+            select_slice_with_hysteresis(&ranked, &prev_ids, &spec, &rolling, 242.0, |a, b| {
                 if (a == 2 && b == 4) || (a == 4 && b == 2) {
                     0.9
                 } else {
                     0.1
                 }
-            },
-            |item| item.research.custom_head_ann_excess,
-        );
-        // include_id 99 is locked (counts as 1 challenger == max_replacements=1).
-        // Stage A retains incumbents 2 and 3 (m_keep = 3 - 1 = 2), skipping incumbent 1 (negative net excess).
+            });
+        // include_id 99 is locked; Stage A retains incumbents 2 and 3 (goal = 3 - 1 = 2), skipping 1 (negative net excess).
         assert_eq!(sel, vec![99, 2, 3]);
         assert_eq!(replaced, 1);
         assert!((jaccard.unwrap() - 0.5).abs() < 1e-12); // |{2,3}| / |{1,2,3,99}| = 2/4
 
-        // Without include_id: Stage A retains 2 & 3; Stage B adds at most 1 challenger (10), skipping 11.
-        let (sel2, replaced2, jaccard2) = select_slice_with_hysteresis(
-            &ranked,
-            &prev_ids,
-            &[],
-            &rolling,
-            Some(3),
-            Some(0.7),
-            |_, _| 0.1,
-            |item| item.research.custom_head_ann_excess,
-        );
+        // Without include_id: Stage A retains 2 & 3; Stage B adds 10 to fill cap=3.
+        spec.include_ids.clear();
+        let (sel2, replaced2, jaccard2) =
+            select_slice_with_hysteresis(&ranked, &prev_ids, &spec, &rolling, 242.0, |_, _| 0.1);
         assert_eq!(sel2, vec![2, 3, 10]);
         assert_eq!(replaced2, 1);
         assert!((jaccard2.unwrap() - 0.5).abs() < 1e-12);
 
         // First slice (no prev_ids) selects top orthogonal items directly, replaced=0, jaccard=None.
-        let (first, rep0, jac0) = select_slice_with_hysteresis(
-            &ranked,
-            &[],
-            &[],
-            &rolling,
-            Some(2),
-            Some(0.7),
-            |_, _| 0.1,
-            |item| item.research.custom_head_ann_excess,
-        );
+        spec.max_factors = Some(2);
+        let (first, rep0, jac0) =
+            select_slice_with_hysteresis(&ranked, &[], &spec, &rolling, 242.0, |_, _| 0.1);
         assert_eq!(first, vec![10, 11]);
         assert_eq!(rep0, 0);
         assert!(jac0.is_none());
+
+        // Dual-layer gating + vacancy refill:
+        // Two incumbents (1: neg net, 2: fails hygiene) die naturally despite max_replacements=1.
+        // Incumbent 3 fails challenger IR gate but passes hygiene + net>0, so Stage A retains it.
+        // Stage B refills both vacant seats with gate-passing challengers (10, 12), skipping weak challenger 11.
+        let mut dual_ranked = vec![
+            mk_item(10, 0.50),
+            mk_item(11, 0.45),
+            mk_item(12, 0.40),
+            mk_item(1, -0.02),
+            mk_item(2, 0.25),
+            mk_item(3, 0.20),
+            mk_item(4, 0.18),
+        ];
+        for item in &mut dual_ranked {
+            item.research.coverage = Some(if item.factor_id == 2 { 0.5 } else { 0.9 });
+            item.research.top5_ir_5d = Some(if matches!(item.factor_id, 10 | 12) {
+                3.0
+            } else {
+                1.5
+            });
+        }
+        let dual_spec = FactorSetFilterSpec {
+            max_factors: Some(3),
+            max_abs_rank_corr: Some(0.7),
+            research: ResearchFilter {
+                min_coverage: Some(0.7),
+                min_top5_ir_5d: Some(2.35),
+                ..Default::default()
+            },
+            rolling: Some(rolling.clone()),
+            ..Default::default()
+        };
+        let (dual_sel, dual_rep, dual_jac) = select_slice_with_hysteresis(
+            &dual_ranked,
+            &prev_ids,
+            &dual_spec,
+            &rolling,
+            242.0,
+            |_, _| 0.1,
+        );
+        assert_eq!(dual_sel, vec![3, 10, 12]);
+        assert_eq!(dual_rep, 2);
+        assert!((dual_jac.unwrap() - 0.2).abs() < 1e-12); // |{3}| / |{1,2,3,10,12}| = 1/5
     }
 
     #[test]

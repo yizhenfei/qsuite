@@ -137,7 +137,7 @@ CREATE INDEX idx_factor_combine_seg_models_blob
 - `FactorSetFilterSpec` 新增 `neutralize: Option<NeutralizeMode>` 与 `rolling: Option<FactorSetRollingSpec>`（`step_bars`, `window_bars`, `eval_horizon`, `head_quantile`, `max_replacements`, `auto_import_global`）。
 - 滚动切片因果边界：`i_win_end = i_eff - (eval_horizon + 1)`，`i_win_start = i_win_end - window_bars + 1`。跨样本段续算沿同一相位步进。
 - 滚动建集复用窗口评测结果，按批保存正交筛选进度。初筛条件、相关性分块与输入变化后的恢复规则见[滚动因子集的评测、正交筛选与恢复](rolling-factor-set-performance.md)。
-- 在位留存迟滞（`max_replacements = Some(R)`）：阶段 A 保留 `include_ids` 与满足正净超额底线的前 `M_keep = |I_prev|.saturating_sub(R)` 位在位因子做正交基座；阶段 B 联合在位剩余与达标新挑战者按当期优先级降序正交补齐，新挑战者入选数严格 `<= R`。
+- 在位留存迟滞（`max_replacements = Some(R)`）：先锁定非排除的 `include_ids`；阶段 A（`Retain`）中上一期在位因子不受收益/IR 类挑战者高准入门槛限制，仅需满足数据卫生与可交易硬约束（`min_coverage`、`max_tie_ratio`、`min/max_two_sided_turnover`、`min/max_autocorr`）、扣费头部净超额 `net_head_excess > 0` 与正交约束，最多优先保护 `goal = cap.saturating_sub(R)`（未设 `max_factors` 时退化为 `|I_prev|.saturating_sub(R)`）个席位；阶段 B（`Fill`）中所有剩余候选（含未获保护名额的在位因子与新挑战者）均须完整通过 `passes_factor_set_scalar_with_ann`（及 `min_positive_year_ratio`）与正交约束，继续回填至 `max_factors`（含自然淘汰腾出的空缺席位，不再以 `added < R` 拦截回填）。
 
 ### 3.2 模块二：样本外锁定契约两步因果续滚
 - 课题 `holdout_policy == RollingContinuation` 推进至后置样本段时，在 `SegmentEval` 中对已采纳 `Lgbm` / `Linear` 模型执行：
