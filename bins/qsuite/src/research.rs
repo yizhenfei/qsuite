@@ -1291,6 +1291,9 @@ pub enum Combine {
     Run {
         #[arg(long)]
         factor_set: i64,
+        /// Target result factor name (overrides auto-naming)
+        #[arg(long, value_name = "TARGET_NAME")]
+        name: Option<String>,
         /// Shortcut for model family: lgbm, ridge, elastic_net, huber, equal_rank, winsor_zscore, ic_ir_linear
         #[arg(
             long,
@@ -1385,6 +1388,7 @@ impl Combine {
             ),
             Self::Run {
                 factor_set,
+                name,
                 model_type,
                 no_wait,
                 tag,
@@ -1403,6 +1407,19 @@ impl Combine {
                     let fields = parsed.as_object_mut().ok_or_else(|| {
                         CliError::invalid_argument("--overrides must contain a JSON object")
                     })?;
+                    if let Some(name) = name {
+                        let trimmed = name.trim();
+                        if trimmed.is_empty() {
+                            return Err(CliError::invalid_argument("--name cannot be empty").into());
+                        }
+                        if fields.get("target_name").is_some_and(|v| !v.is_null()) {
+                            return Err(CliError::invalid_argument(
+                                "cannot specify both --name and overrides.target_name",
+                            )
+                            .into());
+                        }
+                        fields.insert("target_name".into(), json!(trimmed));
+                    }
                     if !tag.is_empty() {
                         fields.insert("tags".into(), json!(tag));
                     }
@@ -2146,6 +2163,31 @@ mod tests {
                 assert_eq!(overrides["ts_norm_window"], json!(120));
                 assert_eq!(overrides["monotone_by_factor"]["11"], json!(1));
                 assert_eq!(overrides["lgbm"]["monotone_constraints"], json!([1, -1]));
+            }
+            _ => panic!("expected combine run command"),
+        }
+        let cli = Cli::try_parse_from([
+            "qsuite",
+            "combine",
+            "run",
+            "--factor-set",
+            "7",
+            "--name",
+            "ridge_custom_v1",
+            "--model-type",
+            "ridge",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Combine(Combine::Run {
+                factor_set,
+                name,
+                model_type,
+                ..
+            }) => {
+                assert_eq!(factor_set, 7);
+                assert_eq!(name.as_deref(), Some("ridge_custom_v1"));
+                assert_eq!(model_type.as_deref(), Some("ridge"));
             }
             _ => panic!("expected combine run command"),
         }

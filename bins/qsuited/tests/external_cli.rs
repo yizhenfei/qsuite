@@ -544,6 +544,15 @@ async fn external_cli() {
     ));
     assert_eq!(combine_dry["valid"], true);
     assert!(combine_dry["resolved_config"].is_object());
+    let named_dry = cli(&format!(
+        "combine run --factor-set {set_id} --name cli_named_eq --model-type equal_rank --dry-run"
+    ));
+    assert_eq!(named_dry["valid"], true);
+    let named_combine = cli(&format!(
+        "combine run --factor-set {set_id} --name cli_named_eq --model-type equal_rank --no-wait"
+    ));
+    assert_eq!(named_combine["target_name"], "cli_named_eq");
+    assert_eq!(named_combine["status"], "queued");
     cli_ro_forbidden(&format!(
         "combine run --factor-set {set_id} --model-type equal_rank --dry-run"
     ));

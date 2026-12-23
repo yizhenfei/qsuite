@@ -8774,6 +8774,217 @@ fn combine_run_context_inputs_and_complete_lineage() {
 }
 
 #[test]
+fn combine_run_auto_naming_uses_model_method_prefix() {
+    use qsuite_factor_types::combine::{
+        CombineConfig, CombineFactorMeta, CombineReport, LinearLoss, LinearMethod,
+        LinearTrainParams,
+    };
+
+    let f = Fixture::empty();
+    let s = &f.store;
+    let segments = [StudySegmentInput {
+        name: "seg1".into(),
+        start_date: "2020-01-02".into(),
+        end_date: Some("2025-12-31".into()),
+    }];
+    let phases = [
+        binding(PhaseKind::FactorScreening, 1),
+        binding(PhaseKind::FactorCombine, 1),
+    ];
+    let mut input = study_input("combine-auto-naming", &segments, &phases);
+    input.min_list_days = 0;
+    input.neutralize = "none";
+    let study = s.create_study(input).unwrap();
+    let create_accepted = |name: &str, expr: &str| {
+        let rec = s
+            .test_create_factor_in_study(
+                study.id,
+                CreateFactorInput {
+                    expr_toml: expr,
+                    name: Some(name),
+                    description: None,
+                    parents: &[],
+                    source: FactorSource::Manual,
+                    source_model: None,
+                },
+            )
+            .unwrap();
+        let rep = report(&rec, "000300.SH");
+        s.save_factor_eval_in_study(study.id, Some(1), &rec.id.to_string(), &rep)
+            .unwrap();
+        s.update_factor_status_in_study(
+            study.id,
+            UpdateStatusInput {
+                target: &rec.id.to_string(),
+                new_status: FactorStatus::Accepted,
+                status_note: None,
+                name: None,
+                description: None,
+            },
+        )
+        .unwrap();
+        rec
+    };
+    let a = create_accepted("na", "[steps]\noutput = 'close'");
+    let b = create_accepted("nb", "[steps]\noutput = 'open'");
+
+    let make_snap = |r: &FactorRecord| LgbmInputFactorSnapshot {
+        id: Some(r.id),
+        name: r.name.clone().expect("named factor"),
+        expr_hash: r.expr_hash.clone(),
+        warmup_days: 0,
+        expr_toml: r.expr_toml.clone().unwrap_or_default(),
+    };
+    let make_meta = |r: &FactorRecord| CombineFactorMeta {
+        id: Some(r.id),
+        name: r.name.clone().expect("named factor"),
+        expr_hash: r.expr_hash.clone(),
+        warmup_days: 0,
+    };
+    let snaps = [make_snap(&a), make_snap(&b)];
+    let make_report = |hash: &str, cfg: &CombineConfig| {
+        let mut ev = report(&a, "000300.SH");
+        ev.expr_hash = hash.into();
+        CombineReport {
+            combo_hash: hash.into(),
+            factors: vec![make_meta(&a), make_meta(&b)],
+            extra_factors: vec![],
+            combine_config: cfg.clone(),
+            eval: ev,
+            folds: vec![],
+            fold_models: vec![],
+            feature_importance: vec![],
+            oos_predicted_cells: 10,
+        }
+    };
+    let create_run = |target_name: Option<&str>, cfg: &CombineConfig| {
+        s.create_study_combine_run(
+            Some(&study.id.to_string()),
+            &CreateStudyCombineRunInput {
+                target_name: target_name.map(str::to_owned),
+                description: None,
+                base_factor_id: None,
+                factor_set_id: None,
+                input_factor_ids: Some(vec![a.id, b.id]),
+                combine_config: cfg.clone(),
+                tags: vec![],
+            },
+        )
+        .unwrap()
+    };
+    let complete_run = |run_id: i64, hash: &str, cfg: &CombineConfig, idx: u8| {
+        s.mark_study_combine_run_running(run_id).unwrap();
+        s.complete_study_combine_run(
+            run_id,
+            &make_report(hash, cfg),
+            &snaps,
+            &format!("{idx:02x}").repeat(32),
+            None,
+        )
+        .unwrap()
+        .unwrap()
+    };
+
+    let ridge_cfg = |alpha: f64| CombineConfig {
+        linear: Some(LinearTrainParams {
+            method: LinearMethod::Regularized,
+            loss: LinearLoss::Squared,
+            l1_ratio: 0.0,
+            alpha,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let cases = [
+        ("lgbm", CombineConfig::default(), "lgbm_5d_f2_v1"),
+        ("ridge", ridge_cfg(1.0), "ridge_5d_f2_v1"),
+        (
+            "enet",
+            CombineConfig {
+                linear: Some(LinearTrainParams {
+                    method: LinearMethod::Regularized,
+                    loss: LinearLoss::Squared,
+                    l1_ratio: 0.5,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            "enet_5d_f2_v1",
+        ),
+        (
+            "huber",
+            CombineConfig {
+                linear: Some(LinearTrainParams {
+                    method: LinearMethod::Regularized,
+                    loss: LinearLoss::Huber,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            "huber_5d_f2_v1",
+        ),
+        (
+            "icir",
+            CombineConfig {
+                valid_window: 0,
+                linear: Some(LinearTrainParams {
+                    method: LinearMethod::IcIrLinear,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            "icir_5d_f2_v1",
+        ),
+        (
+            "eqrank",
+            CombineConfig {
+                linear: Some(LinearTrainParams {
+                    method: LinearMethod::EqualRank,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            "eqrank_f2_v1",
+        ),
+        (
+            "wzscore",
+            CombineConfig {
+                linear: Some(LinearTrainParams {
+                    method: LinearMethod::WinsorZscore,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            "wzscore_f2_v1",
+        ),
+    ];
+
+    for (idx, (label, cfg, expected)) in cases.iter().enumerate() {
+        let run = create_run(None, cfg);
+        let done = complete_run(run.id, &format!("combo_auto_{label}"), cfg, (idx + 1) as u8);
+        assert_eq!(done.result_factor_name.as_deref(), Some(*expected));
+    }
+
+    // Reserve ridge_5d_f2_v2 via an active queued run; unnamed ridge must skip to v3.
+    let ridge_v2_cfg = ridge_cfg(2.0);
+    let reserved = create_run(Some("ridge_5d_f2_v2"), &ridge_v2_cfg);
+    let ridge_v3_cfg = ridge_cfg(3.0);
+    let unnamed_ridge = create_run(None, &ridge_v3_cfg);
+    let done_v3 = complete_run(unnamed_ridge.id, "combo_auto_ridge_v3", &ridge_v3_cfg, 10);
+    assert_eq!(
+        done_v3.result_factor_name.as_deref(),
+        Some("ridge_5d_f2_v3")
+    );
+
+    // Completing the explicitly named run preserves target_name.
+    let done_v2 = complete_run(reserved.id, "combo_auto_ridge_v2", &ridge_v2_cfg, 11);
+    assert_eq!(
+        done_v2.result_factor_name.as_deref(),
+        Some("ridge_5d_f2_v2")
+    );
+}
+
+#[test]
 fn v1_v3_v5_rolling_factor_sets_segment_models_locks_and_v29_to_v30_migration() {
     // 1. Explicit v29 -> v30 schema migration preserves study & renames context_factors_json -> extra_factors_json.
     let mig_dir = Fixture::empty_dir();
