@@ -10,6 +10,7 @@ pub enum CoreError {
     /// Security metadata or trading rules are inconsistent.
     InvalidSecurityInfo(String),
     InvalidSecurityIndustry(String),
+    InvalidSecurityOwnership(String),
     InvalidShareCapital(String),
     InvalidEtfNav(String),
     /// Index daily bar violates a price or turnover invariant.
@@ -53,6 +54,7 @@ impl fmt::Display for CoreError {
             Self::InvalidDate(m) => write!(f, "invalid date: {m}"),
             Self::InvalidSecurityId(m) => write!(f, "invalid security id: {m}"),
             Self::InvalidSecurityIndustry(m) => write!(f, "invalid security industry: {m}"),
+            Self::InvalidSecurityOwnership(m) => write!(f, "invalid security ownership: {m}"),
             Self::InvalidEtfNav(m) => write!(f, "invalid ETF NAV: {m}"),
             Self::InvalidShareCapital(m) => write!(f, "invalid share capital: {m}"),
             Self::InvalidSecurityInfo(m) => write!(f, "invalid security info: {m}"),

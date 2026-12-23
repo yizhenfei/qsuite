@@ -188,7 +188,8 @@ impl BuiltinField {
             | TakerBuyAmount
             | OpenInterestValue => ValueType::Amount,
             RawClose | PreClose | LimitUp | LimitDown => ValueType::RawPrice,
-            HasPriceLimit | IsSt | EvtForecastIsLoss => ValueType::Bool,
+            HasPriceLimit | IsSt | EvtForecastIsLoss | IsSoe | IsCentralSoe | IsLocalSoe
+            | IsPrivate => ValueType::Bool,
             ListDays | TurnoverRate | TurnoverRateF | Pe | PeTtm | Pb | Ps | PsTtm | DvRatio
             | DvTtm | FinRevenueYoy | FinNetProfitYoy | FinRoe | FinRoeDt | FinRoa
             | FinGrossMargin | EvtForecastPchg | EvtExpressRoe | EvtFloatRatio30d
@@ -198,7 +199,7 @@ impl BuiltinField {
             | IdRetFirst30m | IdRetLast30m | IdVolShareFirst30m | IdVolShareLast30m | IdVol
             | IdSkew | IdKurt | IdDownVolShare | IdCorrCloseVol | IdCorrRetVol
             | IdCorrRetVolLag1 | IdSmartVwapRatio | IdSmartQVwapRatio | IdUpVolShare | IdAmihud
-            | IdPathEfficiency => ValueType::Number,
+            | IdPathEfficiency | OwnChangeDays => ValueType::Number,
             AdjVolume | ShortVolume | ShortSellVolume | ShortRepayVolume | MfNetVol
             | MfMainNetVol | EtfShare | TakerBuyVol | NetTakerVol | SpotVolume | OpenInterest => {
                 ValueType::AdjVolume
@@ -671,6 +672,7 @@ enum Group {
     Fundamental,
     FlowMargin,
     Intraday,
+    Ownership,
     Event,
     Etf,
     CryptoOrderflow,
@@ -688,6 +690,7 @@ impl Group {
             Self::Fundamental => "fundamental",
             Self::FlowMargin => "flow_margin",
             Self::Intraday => "intraday",
+            Self::Ownership => "ownership",
             Self::Event => "event",
             Self::Etf => "etf",
             Self::CryptoOrderflow => "crypto_orderflow",
@@ -715,6 +718,7 @@ impl Group {
                 Some(Dataset::FinancialReport) => Self::Fundamental,
                 Some(Dataset::MarginTrading | Dataset::MoneyFlow) => Self::FlowMargin,
                 Some(Dataset::IntradayAgg) => Self::Intraday,
+                Some(Dataset::SecurityOwnership) => Self::Ownership,
                 Some(
                     Dataset::Forecast
                     | Dataset::Express

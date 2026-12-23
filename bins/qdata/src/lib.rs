@@ -2,6 +2,7 @@ pub mod cli;
 pub mod crypto_runner;
 pub mod cutoff;
 mod intraday_runner;
+mod ownership_runner;
 pub mod runner;
 mod status;
 mod tushare_runner;

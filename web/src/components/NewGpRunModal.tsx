@@ -23,6 +23,7 @@ const fieldGroupOptions: [GpFieldGroup, string][] = [
   ['financial_report', '财报基本面'],
   ['events', '事件特征'],
   ['intraday', '日内量价'],
+  ['ownership', '企业属性'],
 ];
 
 const seedModeOptions: [GpSeedMode, string, string][] = [

@@ -36,6 +36,8 @@ pub struct ManifestTables {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub security_industry: Option<TableEntry>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub security_ownership: Option<TableEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub share_capital: Option<TableEntry>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub etf_nav: Option<TableEntry>,
@@ -264,6 +266,7 @@ impl Manifest {
             self.tables.trading_calendar.as_ref(),
             self.tables.security_info.as_ref(),
             self.tables.security_industry.as_ref(),
+            self.tables.security_ownership.as_ref(),
             self.tables.share_capital.as_ref(),
             self.tables.etf_nav.as_ref(),
             self.tables.corporate_action.as_ref(),
@@ -348,6 +351,7 @@ impl ManifestTables {
 
     pub(crate) fn has_non_index_dependencies(&self) -> bool {
         self.security_industry.is_some()
+            || self.security_ownership.is_some()
             || self.share_capital.is_some()
             || self.etf_nav.is_some()
             || self.corporate_action.is_some()

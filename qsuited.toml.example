@@ -77,6 +77,10 @@ idle_timeout_secs = 300
 # [crypto]
 # symbols = ["BTCUSDT"]
 
+# 可选：A 股企业所有制 PIT 历史基线路径（由 tools/cninfo_ownership 离线构建）
+# [ownership]
+# baseline_path = "/data/datasets/cninfo_filings/ownership_baseline/baseline.parquet"
+
 [llm.api_keys]
 # deepseek = "sk-deepseek-..."
 # kimi = "sk-..."

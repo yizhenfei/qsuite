@@ -588,6 +588,11 @@ fn phase2_field_metadata_has_the_expected_panel_types() {
         ("evt_holder_num", ValueType::Number),
         ("evt_holder_num_chg", ValueType::Number),
         ("etf_share", ValueType::AdjVolume),
+        ("is_soe", ValueType::Bool),
+        ("is_central_soe", ValueType::Bool),
+        ("is_local_soe", ValueType::Bool),
+        ("is_private", ValueType::Bool),
+        ("own_change_days", ValueType::Number),
     ] {
         assert_eq!(
             BuiltinField::from_ident(name).unwrap().expr_type(),
@@ -598,6 +603,17 @@ fn phase2_field_metadata_has_the_expected_panel_types() {
             "{name}",
         );
     }
+    let checked = check_factor(&formula("where(is_soe, cs_rank(close), 0.0)")).unwrap();
+    assert_eq!(checked.asset_scope, AssetScope::StockOnly);
+    assert!(checked.field_groups.contains(&"ownership"));
+    let ev = check_factor(&formula("where(lt(own_change_days, 120), 1.0, 0.0)")).unwrap();
+    assert_eq!(ev.asset_scope, AssetScope::StockOnly);
+    assert!(ev.field_groups.contains(&"ownership"));
+    let err = check_factor_for_market(
+        &formula("where(is_soe, 1.0, 0.0)"),
+        qsuite_core::MarketDomain::Crypto,
+    );
+    assert!(err.is_err());
 }
 
 #[test]
