@@ -15,6 +15,44 @@ struct Candidate {
     warmup: usize,
 }
 
+fn compile_candidates_skipping_legacy(
+    candidates: &[FactorSetBuildCandidate],
+    explicit_includes: &HashSet<i64>,
+    stop: Option<&AtomicBool>,
+) -> Result<Vec<Candidate>> {
+    let mut compiled = Vec::with_capacity(candidates.len());
+    for c in candidates {
+        check_stop(stop)?;
+        match compile(&c.expr_toml) {
+            Ok(checked) => compiled.push(Candidate {
+                id: c.factor_id,
+                expr: c.expr_toml.clone(),
+                hash: checked.expr_hash,
+                warmup: checked.warmup_days,
+            }),
+            Err(err) if explicit_includes.contains(&c.factor_id) => {
+                return Err(FactorServiceError::Factor(err));
+            }
+            Err(_) => {}
+        }
+    }
+    Ok(compiled)
+}
+
+fn compile_non_empty_candidates(
+    candidates: &[FactorSetBuildCandidate],
+    explicit_includes: &HashSet<i64>,
+    stop: Option<&AtomicBool>,
+) -> Result<Vec<Candidate>> {
+    let compiled = compile_candidates_skipping_legacy(candidates, explicit_includes, stop)?;
+    if compiled.is_empty() {
+        return Err(FactorServiceError::InvalidInput(
+            "factor set must contain at least one factor".into(),
+        ));
+    }
+    Ok(compiled)
+}
+
 fn backfill(
     store: &FactorService,
     backend: &mut dyn KernelBackend,
@@ -382,17 +420,8 @@ fn execute_exact_orthogonal(
         .max_abs_rank_corr
         .ok_or_else(|| invalid("missing max_abs_rank_corr"))?;
     let max_factors = plan.spec.max_factors;
-    let mut compiled = Vec::with_capacity(plan.candidates.len());
-    for c in plan.candidates {
-        check_stop(stop)?;
-        let checked = compile(&c.expr_toml).map_err(FactorServiceError::Factor)?;
-        compiled.push(Candidate {
-            id: c.factor_id,
-            expr: c.expr_toml,
-            hash: checked.expr_hash,
-            warmup: checked.warmup_days,
-        });
-    }
+    let explicit_includes: HashSet<i64> = plan.valid_include_ids.iter().copied().collect();
+    let compiled = compile_non_empty_candidates(&plan.candidates, &explicit_includes, stop)?;
     let mut digest = Sha256::new();
     digest.update(serde_json::to_vec(&(
         "exact_orthogonal",
@@ -608,13 +637,13 @@ fn evaluate_pit_window_candidates(
     stop: Option<&AtomicBool>,
     progress: &mut dyn FnMut(&str, usize, usize) -> Result<()>,
 ) -> Result<Vec<(i64, usize)>> {
-    let mut compiled_by_id = HashMap::with_capacity(plan.candidates.len());
-    let mut ordered_all = Vec::with_capacity(plan.candidates.len());
-    for c in &plan.candidates {
-        check_stop(stop)?;
-        let checked = compile(&c.expr_toml).map_err(FactorServiceError::Factor)?;
-        compiled_by_id.insert(c.factor_id, (c.expr_toml.clone(), checked.warmup_days));
-        ordered_all.push(c.factor_id);
+    let explicit_includes: HashSet<i64> = plan.valid_include_ids.iter().copied().collect();
+    let compiled = compile_candidates_skipping_legacy(&plan.candidates, &explicit_includes, stop)?;
+    let mut compiled_by_id = HashMap::with_capacity(compiled.len());
+    let mut ordered_all = Vec::with_capacity(compiled.len());
+    for c in compiled {
+        compiled_by_id.insert(c.id, (c.expr, c.warmup));
+        ordered_all.push(c.id);
     }
     let mut eval_map = store.load_window_evals_by_hash(&prepared.eval_config_hash, &ordered_all)?;
     let fp_map = if need_fingerprints {
@@ -874,17 +903,8 @@ pub(super) fn execute(
         .spec
         .max_abs_rank_corr
         .ok_or_else(|| invalid("missing max_abs_rank_corr"))?;
-    let mut compiled = Vec::with_capacity(plan.candidates.len());
-    for c in plan.candidates {
-        check_stop(stop)?;
-        let checked = compile(&c.expr_toml).map_err(FactorServiceError::Factor)?;
-        compiled.push(Candidate {
-            id: c.factor_id,
-            expr: c.expr_toml,
-            hash: checked.expr_hash,
-            warmup: checked.warmup_days,
-        });
-    }
+    let explicit_includes: HashSet<i64> = plan.valid_include_ids.iter().copied().collect();
+    let compiled = compile_non_empty_candidates(&plan.candidates, &explicit_includes, stop)?;
     let hash = &prepared.fp_config_hash;
     let ids = compiled.iter().map(|c| c.id).collect::<Vec<_>>();
     let mut fingerprints = store.factor_set_fingerprints(hash, &ids)?;
@@ -1397,13 +1417,25 @@ fn build_rolling_slices_with_backend(
             stop,
         )?;
         last_hash = Some(prepared.eval_config_hash.clone());
-        let mut expr_by_id: HashMap<i64, String> = HashMap::with_capacity(candidates.len());
+        let excluded: HashSet<i64> = spec.exclude_ids.iter().copied().collect();
+        let explicit_includes: HashSet<i64> = spec
+            .include_ids
+            .iter()
+            .copied()
+            .filter(|id| !excluded.contains(id))
+            .collect();
+        let compiled = compile_candidates_skipping_legacy(&candidates, &explicit_includes, stop)?;
+        if compiled.is_empty() {
+            progress("滚动切片筛选", idx + 1, total_slices)?;
+            continue;
+        }
+        let mut expr_by_id: HashMap<i64, String> = HashMap::with_capacity(compiled.len());
         let mut warmup_days = 0usize;
-        let ordered_all: Vec<i64> = candidates.iter().map(|c| c.factor_id).collect();
-        for c in candidates {
-            let checked = compile(&c.expr_toml).map_err(FactorServiceError::Factor)?;
-            warmup_days = warmup_days.max(checked.warmup_days);
-            expr_by_id.insert(c.factor_id, c.expr_toml);
+        let mut ordered_all: Vec<i64> = Vec::with_capacity(compiled.len());
+        for c in compiled {
+            warmup_days = warmup_days.max(c.warmup);
+            expr_by_id.insert(c.id, c.expr);
+            ordered_all.push(c.id);
         }
         let mut eval_map =
             store.load_window_evals_by_hash(&prepared.eval_config_hash, &ordered_all)?;
@@ -1419,13 +1451,16 @@ fn build_rolling_slices_with_backend(
             }
         }
         if !jobs.is_empty() {
+            let total = jobs.len();
+            let supply = SupplyClear(backend, ComputeKind::EvalSeeds);
+            supply.0.report_supply(ComputeKind::EvalSeeds, total, total);
             let req = ComputeRequest::EvalSeeds(EvalSeedBatch {
                 eval: prepared.eval.clone(),
                 warmup_days,
                 fp: FingerprintConfig::default(),
                 items: jobs,
             });
-            stream_compute(backend, req, None, stop, |_b, _r, resp| {
+            stream_compute(supply.0, req, None, stop, |backend, range, resp| {
                 let ComputeResponse::SeedsEvaluated(out) = resp else {
                     return Err(invalid("expected SeedsEvaluated for rolling slice"));
                 };
@@ -1438,11 +1473,12 @@ fn build_rolling_slices_with_backend(
                 let refs: Vec<(i64, &qsuite_factor_types::eval::FactorEvalReport)> =
                     reports.iter().map(|(id, r)| (*id, r)).collect();
                 store.upsert_window_evals_and_fingerprints(&refs, &[])?;
+                let left = total - range.end;
+                backend.report_supply(ComputeKind::EvalSeeds, left, left);
                 Ok(())
             })?;
             eval_map = store.load_window_evals_by_hash(&prepared.eval_config_hash, &ordered_all)?;
         }
-        let excluded: HashSet<i64> = spec.exclude_ids.iter().copied().collect();
         let mut items: Vec<FactorSetItemSummary> = ordered_all
             .iter()
             .filter(|id| !excluded.contains(id))
@@ -1758,5 +1794,308 @@ mod rolling_tests {
         assert_eq!(first, vec![10, 11]);
         assert_eq!(rep0, 0);
         assert!(jac0.is_none());
+    }
+
+    #[test]
+    fn compile_candidates_skips_legacy_reserved_step_names_unless_explicitly_included() {
+        let candidates = vec![
+            FactorSetBuildCandidate {
+                factor_id: 1,
+                expr_toml: "[steps]\nid_vol = 'close'\noutput = 'id_vol'".into(),
+            },
+            FactorSetBuildCandidate {
+                factor_id: 2,
+                expr_toml: "[steps]\nfunding_rate = 'close'\noutput = 'funding_rate'".into(),
+            },
+            FactorSetBuildCandidate {
+                factor_id: 3,
+                expr_toml: "[steps]\nps = 'close'\noutput = 'ps'".into(),
+            },
+            FactorSetBuildCandidate {
+                factor_id: 4,
+                expr_toml: "[steps]\noutput = 'close'".into(),
+            },
+        ];
+
+        let compiled =
+            compile_candidates_skipping_legacy(&candidates, &HashSet::new(), None).unwrap();
+        assert_eq!(compiled.iter().map(|c| c.id).collect::<Vec<_>>(), vec![4]);
+
+        let err = compile_candidates_skipping_legacy(&candidates, &HashSet::from([1]), None)
+            .err()
+            .expect("explicitly included legacy factor must fail fast");
+        assert!(matches!(err, FactorServiceError::Factor(_)));
+
+        let only_legacy = &candidates[..3];
+        let empty_err = compile_non_empty_candidates(only_legacy, &HashSet::new(), None)
+            .err()
+            .expect("all-legacy candidate pool must return InvalidInput");
+        assert!(matches!(empty_err, FactorServiceError::InvalidInput(_)));
+
+        let non_empty = compile_non_empty_candidates(&candidates, &HashSet::new(), None).unwrap();
+        assert_eq!(non_empty.len(), 1);
+        assert_eq!(non_empty[0].id, 4);
+    }
+
+    struct RollingMockBackend {
+        calendar: Vec<TradeDate>,
+        eval_config_hash: String,
+        supply_calls: Vec<(usize, usize)>,
+        evaluated_ids: Vec<i64>,
+    }
+
+    impl KernelBackend for RollingMockBackend {
+        fn report_supply(&mut self, kind: ComputeKind, units: usize, parallelism: usize) {
+            if kind == ComputeKind::EvalSeeds {
+                self.supply_calls.push((units, parallelism));
+            }
+        }
+
+        fn execute_request(
+            &mut self,
+            req: ComputeRequest,
+            _stop: &AtomicBool,
+        ) -> std::result::Result<ComputeResponse, ProtoError> {
+            match req {
+                ComputeRequest::PrepareSeedEval(p) => {
+                    let end = p
+                        .segment_end
+                        .unwrap_or_else(|| *self.calendar.last().unwrap());
+                    Ok(ComputeResponse::SeedEvalPrepared(PrepareSeedEvalOutput {
+                        eval: EvalConfig::new(end),
+                        resolved_end: end,
+                        eval_config_hash: self.eval_config_hash.clone(),
+                        fp_config_hash: "fp-mock".into(),
+                        panel_scope: "scope-mock".into(),
+                        calendar_dates: self.calendar.iter().map(ToString::to_string).collect(),
+                    }))
+                }
+                ComputeRequest::EvalSeeds(batch) => {
+                    let end = *self.calendar.last().unwrap();
+                    let ic = qsuite_factor_types::eval::IcSummary {
+                        periods: 10,
+                        mean: Some(0.05),
+                        std: Some(0.05),
+                        ir: Some(1.0),
+                        annualized_ir: Some(2.0),
+                        t_stat: Some(3.0),
+                        win_rate: Some(0.6),
+                    };
+                    let mut items = Vec::with_capacity(batch.items.len());
+                    for item in batch.items {
+                        self.evaluated_ids.push(item.factor_id);
+                        let checked = compile(&item.expr_toml).unwrap();
+                        items.push(EvalSeedResult {
+                            factor_id: item.factor_id,
+                            report: Some(qsuite_factor_types::eval::FactorEvalReport {
+                                research: Some(ResearchMetrics {
+                                    custom_head_ann_excess: Some(0.25),
+                                    custom_head_ir: Some(1.2),
+                                    custom_head_one_sided_turnover: Some(0.1),
+                                    ..Default::default()
+                                }),
+                                expr_hash: checked.expr_hash,
+                                eval_config_hash: self.eval_config_hash.clone(),
+                                param_overrides_json: "{}".into(),
+                                config: qsuite_factor_types::eval::EvalSummaryConfig {
+                                    start_date: self.calendar[0],
+                                    end_date: end,
+                                    data_latest_date: end,
+                                    trading_days: 10,
+                                    warmup_days: 0,
+                                    universe: "all-stock".into(),
+                                    benchmark: "000300.SH".into(),
+                                    min_list_days: 0,
+                                    neutralize: NeutralizeMode::None,
+                                    exec_price: ExecPriceMode::Open,
+                                    truncation: 0.08,
+                                    decay: 0,
+                                    booksize: 10_000_000.0,
+                                    ic_horizon: 1,
+                                    quantiles: false,
+                                },
+                                ic: ic.clone(),
+                                rank_ic: ic.clone(),
+                                portfolio: qsuite_factor_types::eval::PortfolioMetrics {
+                                    excess_pnl: 1.0,
+                                    total_excess_return: 0.1,
+                                    ann_excess_return: 0.2,
+                                    ann_raw_return: 0.2,
+                                    ann_excess_vol: Some(0.1),
+                                    ir: Some(1.5),
+                                    max_drawdown: 0.05,
+                                    max_dd_days: 2,
+                                    calmar: Some(2.0),
+                                    win_days_ratio: 0.6,
+                                    fitness: Some(1.8),
+                                    avg_long_count: 50.0,
+                                    avg_pool_count: 100.0,
+                                    one_sided_turnover: Some(0.1),
+                                    two_sided_turnover: Some(0.2),
+                                    margin_bps: Some(10.0),
+                                },
+                                constraints: qsuite_factor_types::eval::ConstraintStats::default(),
+                                yearly_breakdown: Vec::new(),
+                                quantiles: None,
+                                daily: Vec::new(),
+                                ic_series: Vec::new(),
+                            }),
+                            fingerprint: None,
+                        });
+                    }
+                    Ok(ComputeResponse::SeedsEvaluated(EvalSeedOutput {
+                        panel_scope: "scope-mock".into(),
+                        items,
+                        meta: ContextMeta {
+                            warmup_days: 0,
+                            panel_scope: "scope-mock".into(),
+                            fp_config_hash: "fp-mock".into(),
+                            expected_dims: (1, 1),
+                        },
+                        blobs: Vec::new(),
+                    }))
+                }
+                _ => Err(ProtoError::Invalid("unexpected request in rolling mock")),
+            }
+        }
+    }
+
+    #[test]
+    fn rolling_slice_build_skips_legacy_uncompilable_candidates_and_reports_supply() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = FactorService::open_pool_default(tmp.path().join("factors.db")).unwrap();
+        let base = TradeDate::from_ymd(2024, 1, 1).unwrap().days_since_epoch();
+        let calendar: Vec<TradeDate> = (0..20)
+            .map(|i| TradeDate::from_days_since_epoch(base + i).unwrap())
+            .collect();
+        let seg_start = calendar[0].to_string();
+        let seg_end = calendar[19].to_string();
+        let study = store
+            .create_study(CreateStudyInput {
+                market: "cn_a",
+                bar_interval: "1d",
+                fee_bps: 0.0,
+                name: "rolling-legacy-test",
+                description: "",
+                universe: "all-stock",
+                benchmark: "000300.SH",
+                min_list_days: 0,
+                neutralize: "none",
+                exec_price: "open",
+                segments: &[StudySegmentInput {
+                    name: "seg1".into(),
+                    start_date: seg_start,
+                    end_date: Some(seg_end),
+                }],
+                phases: &[StudyPhaseBinding {
+                    phase_kind: PhaseKind::FactorScreening,
+                    segment_seq: 1,
+                }],
+                set_default: false,
+                ignore_discovery_watermark: true,
+                holdout_policy: HoldoutCombinePolicy::default(),
+            })
+            .unwrap();
+
+        let rolling = FactorSetRollingSpec {
+            step_bars: 5,
+            window_bars: 10,
+            eval_horizon: 1,
+            head_quantile: 0.1,
+            max_replacements: Some(1),
+            auto_import_global: true,
+        };
+        let spec = FactorSetFilterSpec {
+            rolling: Some(rolling.clone()),
+            ..Default::default()
+        };
+
+        // Insert only legacy colliding factors first to exercise `compiled.is_empty()`.
+        store
+            .write_tx(|tx| {
+                tx.execute(
+                    "INSERT INTO factors(market,kind,expr_toml,expr_hash,canonical_hash,oriented_canonical_hash,source,created_at,updated_at)
+                     VALUES('cn_a','expr',\"[steps]\\nid_vol = 'close'\\noutput = 'id_vol'\",'h-idvol','c-idvol','o-idvol','manual','2024-01-01','2024-01-01')",
+                    [],
+                )?;
+                tx.execute(
+                    "INSERT INTO factors(market,kind,expr_toml,expr_hash,canonical_hash,oriented_canonical_hash,source,created_at,updated_at)
+                     VALUES('cn_a','expr',\"[steps]\\nfunding_rate = 'close'\\noutput = 'funding_rate'\",'h-fr','c-fr','o-fr','manual','2024-01-01','2024-01-01')",
+                    [],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        let mut backend = RollingMockBackend {
+            calendar: calendar.clone(),
+            eval_config_hash: "eval-mock".into(),
+            supply_calls: Vec::new(),
+            evaluated_ids: Vec::new(),
+        };
+        let mut progress_steps = Vec::new();
+        let (empty_slices, _) = build_rolling_slices_with_backend(
+            &store,
+            &study,
+            1,
+            1,
+            &spec,
+            &rolling,
+            &[],
+            &mut backend,
+            None,
+            &mut |_stage, done, total| {
+                progress_steps.push((done, total));
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(empty_slices.is_empty());
+        assert!(backend.evaluated_ids.is_empty());
+        assert!(backend.supply_calls.is_empty());
+        assert_eq!(progress_steps.last().copied(), Some((2, 2)));
+
+        // Add one valid factor alongside the legacy colliding rows and re-run.
+        let valid_expr = "[steps]\noutput = 'close'";
+        let checked =
+            qsuite_factor::compile_expr(qsuite_core::MarketDomain::CnA, valid_expr).unwrap();
+        let valid_id = match store
+            .create_factor(CreateFactorCmd {
+                market: qsuite_core::MarketDomain::CnA,
+                name: Some("valid_close"),
+                description: None,
+                definition: FactorDefinition::Expr {
+                    checked: &checked,
+                    parents: &[],
+                },
+                origin: FactorCreateOrigin::Manual { watermark: None },
+                on_duplicate: DuplicatePolicy::RejectExisting,
+            })
+            .unwrap()
+        {
+            CreateFactorOutcome::Created { factor }
+            | CreateFactorOutcome::ReusedExisting { factor, .. } => factor.id,
+        };
+
+        let (slices, last_hash) = build_rolling_slices_with_backend(
+            &store,
+            &study,
+            1,
+            1,
+            &spec,
+            &rolling,
+            &[],
+            &mut backend,
+            None,
+            &mut |_stage, _done, _total| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(last_hash.as_deref(), Some("eval-mock"));
+        assert_eq!(slices.len(), 2);
+        assert_eq!(slices[0].factor_ids, vec![valid_id]);
+        assert_eq!(backend.evaluated_ids, vec![valid_id]);
+        // First slice evaluates the valid factor (1->0, cleared to 0 by SupplyClear);
+        // second slice reuses cached eval for the same mock eval_config_hash.
+        assert_eq!(backend.supply_calls, vec![(1, 1), (0, 0), (0, 0)]);
     }
 }
