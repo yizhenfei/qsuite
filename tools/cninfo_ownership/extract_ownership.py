@@ -7,6 +7,8 @@ import json
 import os
 import re
 import sqlite3
+import threading
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -15,6 +17,24 @@ import httpx
 from schema import OWNERSHIP_TYPES
 
 PROMPT_VERSION = "ownership-v1"
+
+TOC_RE = re.compile(r"目\s*录")
+STRONG_CTRL_HEADER_RE = re.compile(
+    r"(?:[（(][二三四][）)]|[234]、|\d+\.\d+\s*)\s*(?:公司)?(?:控股股东及)?实际控制人"
+    r"(?:情况|及其一致行动人|简介|和公司控股股东)"
+)
+DECOY_STRONG_TOKENS = ("承诺事项履行情况", "对外担保", "关联交易", "担保总额")
+DECOY_MILD_TOKENS = (
+    "前十名股东",
+    "前 10 名",
+    "普通股股东总数",
+    "股东和实际控制人情况",
+    "股东及实际控制人情况",
+)
+SAME_AS_CTRL_SH_RE = re.compile(
+    r"(?:实际控制人与(?:公司)?控股股东一致|与(?:公司)?控股股东一致|同控股股东|见上表)"
+)
+GARBLED_ANCHORS = ("公司", "股东", "报告", "财务", "董事", "股份")
 
 NON_TRANSITION_TITLE_RE = re.compile(
     r"(拟(?:发生)?变更|筹划|框架协议|提示性公告|进展公告|未发生变更|法律意见书|停牌|问询函|核查意见|回复)"
@@ -26,34 +46,117 @@ DATE_CN_RE = re.compile(r"(20\d{2})\s*年\s*(\d{1,2})\s*月\s*(\d{1,2})\s*日")
 
 CENTRAL_SOE_RE = re.compile(
     r"(国务院国有资产监督管理委员会|国务院国资委|中央国资|财政部|中央汇金|中国科学院|"
-    r"中国电子|中国航天|中国石油|中国石化|中国移动|中国联通|中国电信|中国船舶|中国中车|"
+    r"中央人民政府|国务院|全国社会保障基金|"
+    r"中国电子|中国航天|中国航空工业|中国石油|中国石化|中国移动|中国联通|中国电信|"
+    r"中国船舶|中国中车|中国宝武|中国五矿|中国建筑|中国交建|中国铁建|中国中铁|"
+    r"中国电建|中国能建|中国华电|中国大唐|中国华能|国家电投|中国一汽|东风汽车|"
+    r"中国通用|中国医药集团|国药集团|中远海运|中国远洋|中国邮政|中国烟草|中国铁路|"
     r"招商局集团|保利集团|华润集团|中信集团|中粮集团|国家能源|国家电网|中国兵器|中国核工业)"
 )
 LOCAL_SOE_RE = re.compile(
     r"(地方国资|[\u4e00-\u9fff]{2,8}(?:省|市|区|县)(?:人民政府)?(?:国有资产监督管理委员会|"
-    r"国资委|财政厅|财政局|人民政府|国资管理机构|国资局)|国资运营|国有资产经营)"
+    r"国有资产管理委员会|国资委|财政厅|财政局|人民政府|国资管理机构|国资局)|"
+    r"国有资产监督管理委员会|国有资产管理委员会|国资委|国资运营|国有资本运营|国有资产经营)"
 )
 UNIVERSITY_RE = re.compile(r"(大学|高校|学院|科研院所|教育部|集体企业|职工持股会)")
-FOREIGN_RE = re.compile(r"(境外自然人|境外法人|外资|外商|港澳台|新加坡|美国|英国|日本|开曼|维尔京)")
+FOREIGN_RE = re.compile(
+    r"(境外自然人|境外法人|外资|外商|港澳台|香港|澳门|台湾|"
+    r"新加坡|美国|英国|日本|德国|法国|加拿大|澳大利亚|新西兰|韩国|马来西亚|开曼|维尔京)"
+)
 PRIVATE_RE = re.compile(r"(境内自然人|自然人|民营企业|私营企业)")
+
+SSE_NO_CTRL_BOILERPLATE_RE = re.compile(
+    r"(?:\d+\s*)?公司不存在(?:控股股东(?:[、和及与或]|及)?)?实际控制人情况的特别说明"
+    r"[\s\S]{0,30}?□\s*适用\s*[√✓☑]\s*不适用"
+)
+SSE_NO_CTRL_APPLICABLE_RE = re.compile(
+    r"(?:\d+\s*)?公司不存在实际控制人情况的特别说明[\s\S]{0,30}?[√✓☑]\s*适用"
+)
 NO_CTRL_RE = re.compile(
-    r"(无控股股东[、和及与]?实际控制人|无实际控制人|不存在实际控制人|公司无实际控制人)"
+    r"(不存在控股股东(?:[、和及与或]|及)?实际控制人|"
+    r"无控股股东(?:[、和及与或]无?)?实际控制人|"
+    r"无实际控制人|不存在实际控制人|公司无实际控制人)"
 )
 
 SZSE_NATURE_RE = re.compile(r"实际控制人性质[：:]\s*([^\n\r。；]{2,30})")
 SZSE_NAME_RE = re.compile(
-    r"实际控制人名称[\s\S]{0,120}?(?:主要经营业务\s+)?"
-    r"([\u4e00-\u9fff]{2,30}(?:国有资产监督管理委员会|委员会|国资委|政府|财政厅|财政局|集团|公司|大学))"
+    r"实际控制人名称[\s\S]{0,160}?(?:主要经营业务\s+|注册资本\s+|组织机构代码\s+)?"
+    r"([\u4e00-\u9fff（）()]{2,35}(?:国有资产监督管理委员会|国有资产管理委员会|委员会|"
+    r"国资委|人民政府|政府|财政厅|财政局|集团|公司|大学|管理机构|投资控股|资产经营))"
+)
+INVALID_PERSON_TOKENS = frozenset(
+    {
+        "国籍",
+        "与实际控制人关系",
+        "是否取得",
+        "其他国家",
+        "其他国家或地区",
+        "居留权",
+        "自然人",
+        "境内自然人",
+        "境外自然人",
+        "主要职业",
+        "主要职业及职务",
+        "职务",
+        "不适用",
+        "适用",
+        "无",
+        "否",
+        "是",
+        "中国",
+        "姓名",
+        "名称",
+    }
+)
+NAT_TOKEN_PAT = (
+    r"(中国(?:大陆|香港|澳门|台湾)?|香港|澳门|台湾|美国|英国|日本|新加坡|澳大利亚|"
+    r"加拿大|德国|法国|新西兰|韩国|马来西亚|开曼|维尔京|意大利|瑞士|荷兰|比利时|瑞典|境外)"
+)
+SZSE_NAT_TABLE_RE = re.compile(
+    r"实际控制人姓名[\s\S]{0,80}?国籍[\s\S]{0,80}?居留权\s+([^\s\d]{2,20})\s+"
+    + NAT_TOKEN_PAT
 )
 SSE_CTRL_SECTION_RE = re.compile(
-    r"\([二三]\)?\s*实际控制人情况([\s\S]{0,1200})"
+    r"(?:[（(][二三][）)]|[23]、)?\s*实际控制人情况([\s\S]{0,1800})"
 )
-SSE_NAME_RE = re.compile(r"名称\s+([^\n\r\s]{2,40})")
+SSE_LEGAL_APPLICABLE_RE = re.compile(r"1\s*法人[\s\S]{0,30}?[√✓☑]\s*适用([\s\S]{0,500})")
+SSE_LEGAL_FALLBACK_RE = re.compile(r"法人[\s\S]{0,100}?名称\s+([^\n\r\s]{2,50})")
+SSE_NAT_APPLICABLE_RE = re.compile(r"2\s*自然人[\s\S]{0,30}?[√✓☑]\s*适用([\s\S]{0,500})")
+SSE_NAT_FALLBACK_RE = re.compile(r"自然人[\s\S]{0,80}?姓名\s+([^\n\r\s]{2,20})([\s\S]{0,200})")
+SSE_NAME_RE = re.compile(r"名称\s+([^\n\r\s]{2,50})")
+SSE_PERSON_NAME_RE = re.compile(r"姓名\s+([^\n\r\s]{2,20})")
+SSE_PERSON_NAT_RE = re.compile(r"国籍\s+([^\n\r\s]{2,15})")
+SAME_SH_NAME_RE = re.compile(
+    r"控股股东名称[\s\S]{0,180}?(?:主要经营业务\s+|注册资本\s+|组织机构代码\s+)?"
+    r"([\u4e00-\u9fff（）()]{2,35}(?:国有资产监督管理委员会|国有资产管理委员会|委员会|"
+    r"国资委|人民政府|政府|财政厅|财政局|集团|公司|大学|管理机构|投资控股|资产经营))"
+)
+SAME_SH_INLINE_RE = re.compile(
+    r"控股股东(?:名称)?[：:为是]\s*([\u4e00-\u9fff（）()]{2,35})"
+)
+PROSE_CTRL_RE = re.compile(
+    r"(?:公司)?实际控制人(?:为|是|[：:])\s*([\u4e00-\u9fff（）()]{2,35})"
+)
 UNCHANGED_RE = re.compile(
-    r"(报告期(?:内)?实际控制人未发生变更|□\s*适用\s*√\s*不适用[\s\S]{0,40}实际控制人)"
+    r"(报告期(?:内)?实际控制人(?:未发生变更|未发生变化|没有发生变更|无变更)|"
+    r"□\s*适用\s*[√✓☑]\s*不适用[\s\S]{0,40}实际控制人|"
+    r"报告期内公司控制权发生变更的情况说明[\s\S]{0,30}?□\s*适用\s*[√✓☑]\s*不适用|"
+    r"(?:实际控制人报告期内变更|报告期(?:内)?实际控制人变更)"
+    r"[\s\S]{0,30}?□\s*适用\s*[√✓☑]\s*不适用)"
 )
 CHANGED_RE = re.compile(
-    r"(实际控制人报告期内变更\s*√\s*适用|报告期内实际控制人变更情况索引[\s\S]{0,20}√\s*适用)"
+    r"(实际控制人报告期内变更\s*[√✓☑]\s*适用|"
+    r"报告期内实际控制人变更情况索引[\s\S]{0,20}?[√✓☑]\s*适用|"
+    r"报告期内公司控制权发生变更的情况说明[\s\S]{0,20}?[√✓☑]\s*适用)"
+)
+
+TABLE_HEADER_PREFIXES = (
+    "主要经营业务",
+    "组织机构代码",
+    "成立日期",
+    "法定代表人",
+    "单位负责人",
+    "注册资本",
 )
 
 
@@ -72,41 +175,146 @@ class OwnershipObservation:
     evidence_excerpt: str
 
 
-def locate_controller_excerpt(pages_text: list[str], *, max_chars: int = 2400) -> str:
-    """Locates statutory actual-controller disclosure pages while skipping table of contents."""
-    scored: list[tuple[int, int, str]] = []
+def is_garbled_pdf_text(pages_text: list[str]) -> bool:
+    """Detects legacy broken-CMap PDFs whose extracted characters are mostly gibberish."""
+    sample = "\n".join(p for p in pages_text[:15] if p)
+    non_ws = len(re.sub(r"\s+", "", sample))
+    if non_ws < 200:
+        return False
+    return not any(tok in sample for tok in GARBLED_ANCHORS)
+
+
+def _score_controller_page(idx: int, text: str) -> int:
+    if not text or "实际控制人" not in text:
+        return -999
+    if idx < 10 and TOC_RE.search(text[:300]):
+        return -999
+    has_strong_header = bool(STRONG_CTRL_HEADER_RE.search(text))
+    has_no_ctrl_decl = bool(NO_CTRL_RE.search(SSE_NO_CTRL_BOILERPLATE_RE.sub("", text)))
+    has_strong_signal = (
+        "实际控制人性质" in text
+        or has_strong_header
+        or has_no_ctrl_decl
+        or "实际控制人名称" in text
+        or "实际控制人姓名" in text
+        or "公司不存在实际控制人情况的特别说明" in text
+        or bool(SAME_AS_CTRL_SH_RE.search(text))
+    )
+    score = 0
+    if "实际控制人性质" in text:
+        score += 12
+    if has_strong_header:
+        score += 11
+    if has_no_ctrl_decl:
+        score += 10
+    if "实际控制人名称" in text or "实际控制人姓名" in text:
+        score += 9
+    if (
+        "公司不存在实际控制人情况的特别说明" in text
+        or bool(SAME_AS_CTRL_SH_RE.search(text))
+    ):
+        score += 8
+    if any(
+        tok in text
+        for tok in (
+            "实际控制人报告期内变更",
+            "报告期实际控制人变更",
+            "报告期内公司控制权发生变更的情况说明",
+            "变更情况索引",
+        )
+    ):
+        score += 4
+    if (
+        "公司与实际控制人之间的产权及控制关系" in text
+        or "公司与实际控制人之间的产权和控制关系" in text
+    ):
+        score += 4
+    if any(
+        tok in text for tok in ("实际控制人情况", "控股股东及实际控制人情况", "实际控制人简介")
+    ):
+        score += 3
+    if "实际控制人" in text:
+        score += 1
+    if not has_strong_signal:
+        if any(tok in text for tok in DECOY_STRONG_TOKENS):
+            score -= 10
+        if any(tok in text for tok in DECOY_MILD_TOKENS):
+            score -= 6
+    return score
+
+
+def locate_controller_excerpt(pages_text: list[str], *, max_chars: int = 3000) -> str:
+    """Locates statutory actual-controller disclosure pages while avoiding TOC and decoys."""
+    scored: list[tuple[int, int]] = []
     for idx, text in enumerate(pages_text):
-        if not text:
-            continue
-        if idx < 5 and "目录" in text:
-            continue
-        score = 0
-        if "实际控制人性质" in text:
-            score += 5
-        if "实际控制人情况" in text or "控股股东及实际控制人情况" in text:
-            score += 4
-        if "实际控制人及其一致行动人" in text:
-            score += 3
-        if "报告期内变更" in text or "变更情况索引" in text:
-            score += 2
-        if "实际控制人" in text:
-            score += 1
-        if score >= 3:
-            scored.append((score, -idx, text))
+        sc = _score_controller_page(idx, text)
+        if sc >= 1:
+            scored.append((sc, -idx))
     if not scored:
-        # Fallback for short control-change announcements: concatenate leading pages.
-        joined = "\n".join(pages_text[:2])
-        return joined[:max_chars]
-    scored.sort(reverse=True)
-    top_idx = -scored[0][1]
+        return "\n".join(pages_text[:2])[:max_chars]
+
+    strong = [item for item in scored if item[0] >= 3]
+    best_score, neg_idx = max(strong if strong else scored)
+    del best_score
+    top_idx = -neg_idx
     window = "\n".join(pages_text[top_idx : top_idx + 2])
-    pos = window.find("实际控制人情况")
-    if pos == -1:
-        pos = window.find("实际控制人性质")
-    if pos == -1:
-        pos = window.find("实际控制人")
-    start = max(0, pos - 80) if pos != -1 else 0
-    return window[start : start + max_chars].strip()
+
+    m = STRONG_CTRL_HEADER_RE.search(window)
+    if m:
+        anchor = m.start()
+    else:
+        anchor = -1
+        for key in (
+            "实际控制人性质",
+            "实际控制人名称",
+            "实际控制人姓名",
+            "实际控制人情况",
+            "实际控制人",
+        ):
+            pos = window.find(key)
+            if pos != -1:
+                anchor = pos
+                break
+    start = max(0, anchor - 80) if anchor != -1 else 0
+    excerpt = window[start : start + max_chars].strip()
+
+    if SAME_AS_CTRL_SH_RE.search(excerpt):
+        prev_prefix = pages_text[top_idx - 1][-1200:] if top_idx > 0 else ""
+        local_prefix = window[max(0, start - 1200) : start]
+        ctx_prefix = (prev_prefix + "\n" + local_prefix)[-1200:].strip()
+        if ctx_prefix:
+            excerpt = f"{ctx_prefix}\n{excerpt}"[: max_chars + 1200]
+    return excerpt
+
+
+def _valid_person_name(raw: str) -> str:
+    cleaned = re.sub(r"\s+", "", raw).strip("。，；：:、（）()")
+    if (
+        not cleaned
+        or cleaned in INVALID_PERSON_TOKENS
+        or cleaned.startswith(("是否", "与实际", "国籍"))
+    ):
+        return ""
+    return cleaned
+
+
+def _clean_entity_name(raw: str) -> str:
+    cleaned = re.sub(r"\s+", "", raw)
+    for hdr in TABLE_HEADER_PREFIXES:
+        if hdr in cleaned:
+            cleaned = cleaned.split(hdr)[-1]
+    return cleaned.strip("。，；：:")
+
+
+def _classify_nationality(nat: str) -> tuple[str, float]:
+    n = nat.strip()
+    if any(tok in n for tok in ("香港", "澳门", "台湾")):
+        return "foreign", 0.91
+    if n.startswith("中国") or "境内" in n:
+        return "private", 0.93
+    if FOREIGN_RE.search(n):
+        return "foreign", 0.91
+    return "foreign", 0.85
 
 
 def classify_controller_text(nature: str, name: str) -> tuple[str | None, float]:
@@ -138,6 +346,82 @@ def _parse_effective_date(excerpt: str, fallback: str) -> str:
     return fallback
 
 
+def _make_ar_obs(
+    security_id: str,
+    ann_date: str,
+    eff: str,
+    kind: str,
+    ctrl: str,
+    changed: bool | None,
+    conf: float,
+    cninfo_url: str,
+    excerpt: str,
+) -> OwnershipObservation:
+    return OwnershipObservation(
+        security_id=security_id,
+        ann_date=ann_date,
+        effective_as_of=eff,
+        ownership_type=kind,
+        controller_name="" if kind == "no_controller" else ctrl,
+        source="annual_report_l1",
+        event_status="snapshot",
+        changed_in_period=changed,
+        confidence=conf,
+        cninfo_url=cninfo_url,
+        evidence_excerpt=excerpt[:2000],
+    )
+
+
+def _detect_changed_flag(excerpt: str) -> bool | None:
+    if CHANGED_RE.search(excerpt):
+        return True
+    if UNCHANGED_RE.search(excerpt) or "未发生变更" in excerpt:
+        return False
+    return None
+
+
+def _extract_sse_structured(block: str) -> tuple[str, str, float] | None:
+    if SSE_NO_CTRL_APPLICABLE_RE.search(block):
+        return "no_controller", "", 0.95
+    nat_m = SSE_NAT_APPLICABLE_RE.search(block)
+    if nat_m:
+        sub = nat_m.group(1)
+        person_m = SSE_PERSON_NAME_RE.search(sub)
+        country_m = SSE_PERSON_NAT_RE.search(sub)
+        name = _valid_person_name(person_m.group(1)) if person_m else ""
+        if not name:
+            name = "自然人"
+        if country_m:
+            kind, conf = _classify_nationality(country_m.group(1))
+        else:
+            kind, conf = "private", 0.90
+        return kind, name, conf
+    legal_m = SSE_LEGAL_APPLICABLE_RE.search(block)
+    if legal_m:
+        nm = SSE_NAME_RE.search(legal_m.group(1))
+        if nm:
+            name = _clean_entity_name(nm.group(1))
+            kind, conf = classify_controller_text("", name)
+            if kind is not None:
+                return kind, name, conf
+    legal_fb = SSE_LEGAL_FALLBACK_RE.search(block)
+    if legal_fb:
+        name = _clean_entity_name(legal_fb.group(1))
+        kind, conf = classify_controller_text("", name)
+        if kind is not None:
+            return kind, name, conf
+    nat_fb = SSE_NAT_FALLBACK_RE.search(block)
+    if nat_fb:
+        name = _valid_person_name(nat_fb.group(1)) or "自然人"
+        country_m = SSE_PERSON_NAT_RE.search(nat_fb.group(2))
+        if country_m:
+            kind, conf = _classify_nationality(country_m.group(1))
+        else:
+            kind, conf = "private", 0.90
+        return kind, name, conf
+    return None
+
+
 def extract_l1_annual_report(
     *,
     security_id: str,
@@ -148,85 +432,108 @@ def extract_l1_annual_report(
 ) -> OwnershipObservation | None:
     """Deterministic L1 extractor for SZSE/SSE statutory annual-report controller tables."""
     eff = f"{report_year}-12-31"
-    changed: bool | None = None
-    if CHANGED_RE.search(excerpt):
-        changed = True
-    elif "未发生变更" in excerpt or UNCHANGED_RE.search(excerpt):
-        changed = False
+    changed = _detect_changed_flag(excerpt)
+    stripped = SSE_NO_CTRL_BOILERPLATE_RE.sub("", excerpt)
 
-    if NO_CTRL_RE.search(excerpt) and "实际控制人性质" not in excerpt and "名称" not in excerpt:
-        return OwnershipObservation(
-            security_id=security_id,
-            ann_date=ann_date,
-            effective_as_of=eff,
-            ownership_type="no_controller",
-            controller_name="",
-            source="annual_report_l1",
-            event_status="snapshot",
-            changed_in_period=changed,
-            confidence=0.92,
-            cninfo_url=cninfo_url,
-            evidence_excerpt=excerpt[:2000],
+    # 1. Explicit no_controller disclosure (boilerplate already stripped above).
+    if SSE_NO_CTRL_APPLICABLE_RE.search(stripped):
+        return _make_ar_obs(
+            security_id, ann_date, eff, "no_controller", "", changed, 0.95, cninfo_url, excerpt
+        )
+    if (
+        NO_CTRL_RE.search(stripped)
+        and "实际控制人性质" not in stripped
+        and not SSE_LEGAL_APPLICABLE_RE.search(stripped)
+        and not SSE_NAT_APPLICABLE_RE.search(stripped)
+    ):
+        return _make_ar_obs(
+            security_id, ann_date, eff, "no_controller", "", changed, 0.92, cninfo_url, excerpt
         )
 
-    # SZSE structured pattern.
+    # 2. SZSE structured pattern (`实际控制人性质：...`).
     nature_m = SZSE_NATURE_RE.search(excerpt)
     if nature_m:
         nature = nature_m.group(1).strip()
         name = ""
         if "自然人" in nature:
-            nm = re.search(r"居留权\s+([^\s\d]{2,10})", excerpt)
-            name = nm.group(1).strip() if nm else "自然人"
+            nm = re.search(r"实际控制人姓名[\s\S]{0,80}?居留权\s+([^\s\d]{2,12})", excerpt)
+            if not nm:
+                nm = re.search(r"居留权\s+([^\s\d]{2,12})", excerpt)
+            name = _valid_person_name(nm.group(1)) if nm else ""
+            if not name:
+                name = "自然人"
         else:
             nm = SZSE_NAME_RE.search(excerpt)
             if nm:
-                raw_name = re.sub(r"\s+", "", nm.group(1))
-                for hdr in ("主要经营业务", "组织机构代码", "成立日期", "法定代表人", "单位负责人"):
-                    if hdr in raw_name:
-                        raw_name = raw_name.split(hdr)[-1]
-                name = raw_name
+                name = _clean_entity_name(nm.group(1))
         kind, conf = classify_controller_text(nature, name)
         if kind is not None:
-            ctrl = "" if kind == "no_controller" else (name or nature)
-            return OwnershipObservation(
-                security_id=security_id,
-                ann_date=ann_date,
-                effective_as_of=eff,
-                ownership_type=kind,
-                controller_name=ctrl,
-                source="annual_report_l1",
-                event_status="snapshot",
-                changed_in_period=changed,
-                confidence=conf,
-                cninfo_url=cninfo_url,
-                evidence_excerpt=excerpt[:2000],
+            return _make_ar_obs(
+                security_id, ann_date, eff, kind, name or nature, changed, conf, cninfo_url, excerpt
             )
 
-    # SSE structured pattern.
-    sse_m = SSE_CTRL_SECTION_RE.search(excerpt)
+    # 3. SSE structured pattern (`(二) 实际控制人情况`).
+    sse_m = SSE_CTRL_SECTION_RE.search(stripped)
     if sse_m:
-        block = sse_m.group(1)
-        nm = SSE_NAME_RE.search(block)
-        if nm:
-            name = nm.group(1).strip()
+        parsed_sse = _extract_sse_structured(sse_m.group(1))
+        if parsed_sse is not None:
+            kind, name, conf = parsed_sse
+            return _make_ar_obs(
+                security_id, ann_date, eff, kind, name, changed, conf, cninfo_url, excerpt
+            )
+
+    # 4. Natural-person table without `实际控制人性质` (e.g., SZSE 2012-2018 tables).
+    nat_tbl_m = SZSE_NAT_TABLE_RE.search(excerpt)
+    if nat_tbl_m:
+        name = _valid_person_name(nat_tbl_m.group(1)) or "自然人"
+        kind, conf = _classify_nationality(nat_tbl_m.group(2))
+        return _make_ar_obs(
+            security_id, ann_date, eff, kind, name, changed, conf, cninfo_url, excerpt
+        )
+
+    # 5. SZSE 2012-2014 legal-person table (`实际控制人名称`).
+    legal_tbl_m = SZSE_NAME_RE.search(excerpt)
+    if legal_tbl_m:
+        name = _clean_entity_name(legal_tbl_m.group(1))
+        kind, conf = classify_controller_text("", name)
+        if kind is not None:
+            return _make_ar_obs(
+                security_id, ann_date, eff, kind, name, changed, conf, cninfo_url, excerpt
+            )
+
+    # 6. Same-as-controlling-shareholder (`实际控制人与控股股东一致` / `同控股股东`).
+    if SAME_AS_CTRL_SH_RE.search(excerpt):
+        sh_m = SAME_SH_NAME_RE.search(excerpt) or SAME_SH_INLINE_RE.search(excerpt)
+        if sh_m:
+            name = _clean_entity_name(sh_m.group(1))
             kind, conf = classify_controller_text("", name)
-            if kind is None and "自然人" in block and "√适用" in block[:200]:
-                kind, conf = "private", 0.90
             if kind is not None:
-                ctrl = "" if kind == "no_controller" else name
-                return OwnershipObservation(
-                    security_id=security_id,
-                    ann_date=ann_date,
-                    effective_as_of=eff,
-                    ownership_type=kind,
-                    controller_name=ctrl,
-                    source="annual_report_l1",
-                    event_status="snapshot",
-                    changed_in_period=changed,
-                    confidence=conf,
-                    cninfo_url=cninfo_url,
-                    evidence_excerpt=excerpt[:2000],
+                return _make_ar_obs(
+                    security_id, ann_date, eff, kind, name, changed, conf, cninfo_url, excerpt
                 )
+
+    # 7. 2010-2011 prose fallback (`公司实际控制人为XXX` / `实际控制人：XXX`).
+    for pm in PROSE_CTRL_RE.finditer(stripped):
+        raw_name = _clean_entity_name(pm.group(1))
+        if not raw_name or raw_name in ("一致行动人", "情况", "及控股股东"):
+            continue
+        if raw_name.endswith(("先生", "女士")):
+            return _make_ar_obs(
+                security_id,
+                ann_date,
+                eff,
+                "private",
+                raw_name[:-2],
+                changed,
+                0.90,
+                cninfo_url,
+                excerpt,
+            )
+        kind, conf = classify_controller_text("", raw_name)
+        if kind is not None:
+            return _make_ar_obs(
+                security_id, ann_date, eff, kind, raw_name, changed, conf, cninfo_url, excerpt
+            )
     return None
 
 
@@ -273,7 +580,7 @@ def extract_l1_notice(
 
 
 class LlmExtractor:
-    """OpenAI-compatible structured JSON extractor with SQLite SHA-256 cache."""
+    """Thread-safe OpenAI-compatible structured JSON extractor with SQLite SHA-256 cache."""
 
     def __init__(
         self,
@@ -282,15 +589,18 @@ class LlmExtractor:
         api_key: str,
         model: str,
         cache_path: Path,
+        max_retries: int = 4,
         http_client: httpx.Client | None = None,
     ) -> None:
         self._base_url = base_url.rstrip("/")
         self._api_key = api_key
         self._model = model
+        self._max_retries = max(1, max_retries)
         self._owns = http_client is None
         self._client = http_client or httpx.Client(timeout=60.0)
+        self._lock = threading.Lock()
         cache_path.parent.mkdir(parents=True, exist_ok=True)
-        self._conn = sqlite3.connect(cache_path)
+        self._conn = sqlite3.connect(cache_path, check_same_thread=False)
         self._conn.execute(
             "CREATE TABLE IF NOT EXISTS llm_cache (cache_key TEXT PRIMARY KEY, response_json TEXT)"
         )
@@ -306,13 +616,36 @@ class LlmExtractor:
         return cls(base_url=base, api_key=key, model=model, cache_path=cache_path)
 
     def close(self) -> None:
-        self._conn.close()
+        with self._lock:
+            self._conn.close()
         if self._owns:
             self._client.close()
 
     def _cache_key(self, kind: str, title: str, excerpt: str) -> str:
         raw = f"{self._model}|{PROMPT_VERSION}|{kind}|{title}|{excerpt}"
         return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+    def _post_with_retry(self, body: dict[str, object]) -> dict[str, object]:
+        last_exc: Exception | None = None
+        for attempt in range(self._max_retries):
+            try:
+                resp = self._client.post(
+                    f"{self._base_url}/chat/completions",
+                    headers={"Authorization": f"Bearer {self._api_key}"},
+                    json=body,
+                )
+                if resp.status_code in (429, 500, 502, 503, 504):
+                    time.sleep(min(16.0, 0.8 * (2**attempt)))
+                    continue
+                resp.raise_for_status()
+                content = resp.json()["choices"][0]["message"]["content"]
+                return json.loads(content)
+            except (httpx.HTTPError, ValueError, KeyError, IndexError) as exc:
+                last_exc = exc
+                time.sleep(min(16.0, 0.8 * (2**attempt)))
+        raise RuntimeError(
+            f"LLM extraction failed after {self._max_retries} retries"
+        ) from last_exc
 
     def extract(
         self,
@@ -326,9 +659,10 @@ class LlmExtractor:
         excerpt: str,
     ) -> OwnershipObservation:
         ckey = self._cache_key(kind, title, excerpt)
-        cached = self._conn.execute(
-            "SELECT response_json FROM llm_cache WHERE cache_key = ?", (ckey,)
-        ).fetchone()
+        with self._lock:
+            cached = self._conn.execute(
+                "SELECT response_json FROM llm_cache WHERE cache_key = ?", (ckey,)
+            ).fetchone()
         if cached:
             payload = json.loads(cached[0])
         else:
@@ -344,10 +678,8 @@ class LlmExtractor:
                 f"类型={kind}\n股票={security_id}\n公告日={ann_date}\n"
                 f"标题={title}\n原文:\n{excerpt}"
             )
-            resp = self._client.post(
-                f"{self._base_url}/chat/completions",
-                headers={"Authorization": f"Bearer {self._api_key}"},
-                json={
+            payload = self._post_with_retry(
+                {
                     "model": self._model,
                     "temperature": 0,
                     "response_format": {"type": "json_object"},
@@ -355,16 +687,14 @@ class LlmExtractor:
                         {"role": "system", "content": system_msg},
                         {"role": "user", "content": user_msg},
                     ],
-                },
+                }
             )
-            resp.raise_for_status()
-            content = resp.json()["choices"][0]["message"]["content"]
-            payload = json.loads(content)
-            self._conn.execute(
-                "INSERT OR REPLACE INTO llm_cache VALUES (?, ?)",
-                (ckey, json.dumps(payload, ensure_ascii=False)),
-            )
-            self._conn.commit()
+            with self._lock:
+                self._conn.execute(
+                    "INSERT OR REPLACE INTO llm_cache VALUES (?, ?)",
+                    (ckey, json.dumps(payload, ensure_ascii=False)),
+                )
+                self._conn.commit()
 
         own_type = str(payload.get("ownership_type", "other")).strip()
         if own_type not in OWNERSHIP_TYPES:

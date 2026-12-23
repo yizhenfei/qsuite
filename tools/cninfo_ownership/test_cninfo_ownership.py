@@ -26,6 +26,8 @@ from extract_ownership import (
     OwnershipObservation,
     extract_l1_annual_report,
     extract_l1_notice,
+    is_garbled_pdf_text,
+    locate_controller_excerpt,
 )
 from fetch_corpus import (
     SecurityRow,
@@ -653,3 +655,305 @@ def test_poisoned_row_flush_is_isolated_without_cascade(
     assert errs[0][0] == "annual_report_flush"
     assert errs[0][1] == "000078.SZ"
     assert "surrogates" in errs[0][2]
+
+
+def test_l1_sse_decoy_avoidance_and_2010_2023_templates() -> None:
+    # SSE 2023 legal-person with Top-10 decoy page and boilerplate `□适用 √不适用`.
+    sse_2023_pages = [
+        "目录\n第六节 股份变动及股东情况",
+        "三、股东和实际控制人情况\n前十名股东持股情况\n普通股股东总数 161,640",
+        (
+            "(二) 实际控制人情况\n1 法人\n√适用 □不适用\n"
+            "名称 贵州省人民政府国有资产监督管理委员会\n"
+            "2 自然人\n□适用 √不适用\n"
+            "3 公司不存在实际控制人情况的特别说明\n□适用 √不适用\n"
+            "4 报告期内公司控制权发生变更的情况说明\n□适用 √不适用"
+        ),
+    ]
+    ex_mt = locate_controller_excerpt(sse_2023_pages)
+    obs_mt = extract_l1_annual_report(
+        security_id="600519.SH",
+        report_year=2023,
+        ann_date="2024-04-03",
+        cninfo_url="u",
+        excerpt=ex_mt,
+    )
+    assert obs_mt is not None
+    assert obs_mt.ownership_type == "local_soe"
+    assert obs_mt.controller_name == "贵州省人民政府国有资产监督管理委员会"
+    assert obs_mt.changed_in_period is False
+
+    # SSE 2023 & 2012 natural-person layouts.
+    obs_hr23 = extract_l1_annual_report(
+        security_id="600276.SH",
+        report_year=2023,
+        ann_date="2024-04-18",
+        cninfo_url="u",
+        excerpt=(
+            "(二) 实际控制人情况\n1 法人\n□适用 √不适用\n"
+            "2 自然人\n√适用 □不适用\n姓名 孙飘扬\n国籍 中国\n"
+            "4 报告期内公司控制权发生变更的情况说明\n□适用 √不适用"
+        ),
+    )
+    assert obs_hr23 is not None
+    assert obs_hr23.ownership_type == "private"
+    assert obs_hr23.controller_name == "孙飘扬"
+    assert obs_hr23.changed_in_period is False
+
+    obs_hr12 = extract_l1_annual_report(
+        security_id="600276.SH",
+        report_year=2012,
+        ann_date="2013-04-10",
+        cninfo_url="u",
+        excerpt=(
+            "(二) 实际控制人情况\n1、自然人\n姓名 孙飘扬\n国籍 中国\n"
+            "是否取得其他国家或地区居留权 无"
+        ),
+    )
+    assert obs_hr12 is not None
+    assert obs_hr12.ownership_type == "private"
+    assert obs_hr12.controller_name == "孙飘扬"
+
+    # SZSE natural-person table without `实际控制人性质` (domestic + foreign).
+    obs_md = extract_l1_annual_report(
+        security_id="000333.SZ",
+        report_year=2018,
+        ann_date="2019-04-20",
+        cninfo_url="u",
+        excerpt=(
+            "3、公司实际控制人及其一致行动人\n"
+            "实际控制人姓名 国籍 是否取得其他国家或地区居留权\n何享健 中国 否"
+        ),
+    )
+    assert obs_md is not None
+    assert obs_md.ownership_type == "private"
+    assert obs_md.controller_name == "何享健"
+
+    obs_fg = extract_l1_annual_report(
+        security_id="000999.SZ",
+        report_year=2018,
+        ann_date="2019-04-20",
+        cninfo_url="u",
+        excerpt="实际控制人姓名 国籍 是否取得其他国家或地区居留权\nJohn 美国 否",
+    )
+    assert obs_fg is not None and obs_fg.ownership_type == "foreign"
+
+    # SZSE 2012/2023 `实际控制人与(公司)控股股东一致` pulling previous page table.
+    same_sh_pages = [
+        "控股股东名称\n深圳市人民政府国有资产监督管理委员会\n主要经营业务 不适用",
+        (
+            "3、公司实际控制人及其一致行动人\n公司实际控制人与公司控股股东一致。\n"
+            "实际控制人报告期内变更\n□适用 ☑不适用"
+        ),
+    ]
+    ex_same = locate_controller_excerpt(same_sh_pages)
+    obs_same = extract_l1_annual_report(
+        security_id="000006.SZ",
+        report_year=2023,
+        ann_date="2024-04-16",
+        cninfo_url="u",
+        excerpt=ex_same,
+    )
+    assert obs_same is not None
+    assert obs_same.ownership_type == "local_soe"
+    assert obs_same.changed_in_period is False
+
+    # SZSE 2012 legal-person table & 2010-2011 prose.
+    obs_sz12 = extract_l1_annual_report(
+        security_id="000014.SZ",
+        report_year=2012,
+        ann_date="2013-04-10",
+        cninfo_url="u",
+        excerpt=(
+            "3、公司实际控制人情况\n法人\n实际控制人名称\n深圳市国资委\n"
+            "报告期实际控制人变更 □适用 √不适用"
+        ),
+    )
+    assert obs_sz12 is not None and obs_sz12.ownership_type == "local_soe"
+
+    obs_cm = extract_l1_annual_report(
+        security_id="000024.SZ",
+        report_year=2010,
+        ann_date="2011-03-22",
+        cninfo_url="u",
+        excerpt="2、实际控制人：招商局集团\n法定代表人：傅育宁",
+    )
+    assert obs_cm is not None and obs_cm.ownership_type == "central_soe"
+
+    obs_pr = extract_l1_annual_report(
+        security_id="000502.SZ",
+        report_year=2010,
+        ann_date="2011-04-12",
+        cninfo_url="u",
+        excerpt="公司实际控制人为余斌先生。",
+    )
+    assert obs_pr is not None
+    assert obs_pr.ownership_type == "private"
+    assert obs_pr.controller_name == "余斌"
+
+    # SSE bank 7.3 no_controller.
+    bank_pages = [
+        "6.8 上市公司及实际控制人涉嫌违法违规\n6.9 关联交易事项",
+        "7.3 控股股东及实际控制人情况\n公司不存在控股股东或实际控制人。",
+    ]
+    ex_bank = locate_controller_excerpt(bank_pages)
+    obs_bank = extract_l1_annual_report(
+        security_id="600000.SH",
+        report_year=2023,
+        ann_date="2024-04-29",
+        cninfo_url="u",
+        excerpt=ex_bank,
+    )
+    assert obs_bank is not None and obs_bank.ownership_type == "no_controller"
+
+
+def test_garbled_detection_allow_shards_and_tushare_dir(tmp_path: Path) -> None:
+    gibberish = ["⏅ഇᏖ໽ഄ䲚ಶ" * 40]
+    assert is_garbled_pdf_text(gibberish) is True
+    assert is_garbled_pdf_text(["深圳市公司股东年度报告" * 20]) is False
+
+    shard_dir = tmp_path / "annual_reports" / "shards" / "2023"
+    shard_dir.mkdir(parents=True)
+    rows = [
+        {
+            "security_id": "000001.SZ",
+            "report_year": 2023,
+            "ann_date": date(2024, 3, 15),
+            "announcement_id": "g1",
+            "title": "2023年年度报告",
+            "is_revision": False,
+            "cninfo_url": "u_g",
+            "pdf_sha256": "0" * 64,
+            "page_count": 1,
+            "extract_status": "ok",
+            "pages_text": gibberish,
+        },
+        {
+            "security_id": "600519.SH",
+            "report_year": 2023,
+            "ann_date": date(2024, 4, 3),
+            "announcement_id": "m1",
+            "title": "2023年年度报告",
+            "is_revision": False,
+            "cninfo_url": "u_m",
+            "pdf_sha256": "1" * 64,
+            "page_count": 1,
+            "extract_status": "ok",
+            "pages_text": [
+                "(二) 实际控制人情况\n1 法人\n√适用 □不适用\n"
+                "名称 贵州省人民政府国有资产监督管理委员会\n"
+                "3 公司不存在实际控制人情况的特别说明\n□适用 √不适用\n"
+                "4 报告期内公司控制权发生变更的情况说明\n□适用 √不适用"
+            ],
+        },
+    ]
+    pq.write_table(
+        pa.Table.from_pylist(rows, schema=ANNUAL_REPORT_SCHEMA),
+        shard_dir / "part_00000.parquet",
+    )
+
+    ts_dir = tmp_path / "stock_basic_2024-04-03"
+    ts_dir.mkdir()
+    (ts_dir / "status=L.json").write_text(
+        json.dumps(
+            {
+                "data": {
+                    "fields": ["ts_code", "act_name", "act_ent_type"],
+                    "items": [["600519.SH", "贵州省国资委", "地方国有企业"]],
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    out_dir = tmp_path / "out"
+    meta = build_baseline_from_corpus(
+        corpus_dir=tmp_path,
+        list_dates={"600519.SH": "2001-08-27"},
+        out_dir=out_dir,
+        tushare_snapshot_path=ts_dir,
+        allow_shards=True,
+    )
+    assert meta["garbled"] == 1
+    assert meta["l1_matched"] == 1
+    assert meta["securities"] == 1
+    assert meta["by_type"] == {"local_soe": 1}
+    assert meta["review_items"] == 1  # only garbled_encoding, zero tushare mismatch
+
+
+def test_wrapped_header_rejected_and_same_type_churn_suppressed() -> None:
+    # Wrapped table header `居留权\n国籍` must never become controller_name='国籍'.
+    obs_hdr = extract_l1_annual_report(
+        security_id="000004.SZ",
+        report_year=2015,
+        ann_date="2016-04-30",
+        cninfo_url="u",
+        excerpt="实际控制人性质：境内自然人\n是否取得其他国家或地区居留权\n国籍\n中国 否",
+    )
+    assert obs_hdr is not None
+    assert obs_hdr.ownership_type == "private"
+    assert obs_hdr.controller_name == "自然人"
+
+    # Generic placeholder drift & unchanged abbreviation drift stay in 1 interval.
+    obs_soe = [
+        OwnershipObservation(
+            "000008.SZ", "2019-04-25", "2018-12-31", "central_soe", "国投集团",
+            "annual_report_l1", "snapshot", False, 0.95, "u1", "e1",
+        ),
+        OwnershipObservation(
+            "000008.SZ", "2022-04-29", "2021-12-31", "central_soe", "中央国资管理机构",
+            "annual_report_l1", "snapshot", False, 0.95, "u2", "e2",
+        ),
+        OwnershipObservation(
+            "000008.SZ", "2023-04-22", "2022-12-31", "central_soe", "国投集团",
+            "annual_report_l1", "snapshot", False, 0.95, "u3", "e3",
+        ),
+    ]
+    ivs_soe, _, _ = merge_security_observations("000008.SZ", "1992-05-07", obs_soe)
+    assert len(ivs_soe) == 1
+    assert ivs_soe[0].controller_name == "国投集团"
+
+    # Generic initial placeholder upgrades in place; SASAC short name does not split.
+    obs_upg = [
+        OwnershipObservation(
+            "000333.SZ", "2018-04-20", "2017-12-31", "private", "自然人",
+            "annual_report_l1", "snapshot", False, 0.93, "u1", "e1",
+        ),
+        OwnershipObservation(
+            "000333.SZ", "2019-04-20", "2018-12-31", "private", "何享健",
+            "annual_report_l1", "snapshot", False, 0.93, "u2", "e2",
+        ),
+    ]
+    ivs_upg, _, _ = merge_security_observations("000333.SZ", "2013-09-18", obs_upg)
+    assert len(ivs_upg) == 1
+    assert ivs_upg[0].controller_name == "何享健"
+
+    obs_sasac = [
+        OwnershipObservation(
+            "000006.SZ", "2022-04-20", "2021-12-31", "local_soe",
+            "深圳市人民政府国有资产监督管理委员会",
+            "annual_report_l1", "snapshot", False, 0.94, "u1", "e1",
+        ),
+        OwnershipObservation(
+            "000006.SZ", "2023-04-28", "2022-12-31", "local_soe", "深圳市人民政府",
+            "annual_report_l1", "snapshot", False, 0.94, "u2", "e2",
+        ),
+    ]
+    ivs_sasac, _, _ = merge_security_observations("000006.SZ", "1992-04-27", obs_sasac)
+    assert len(ivs_sasac) == 1
+    assert ivs_sasac[0].controller_name == "深圳市人民政府国有资产监督管理委员会"
+
+    # Genuine same-type handover with changed_in_period=True MUST split a new interval.
+    obs_hand = [
+        OwnershipObservation(
+            "000010.SZ", "2019-04-20", "2018-12-31", "private", "郑方",
+            "annual_report_l1", "snapshot", False, 0.93, "u1", "e1",
+        ),
+        OwnershipObservation(
+            "000010.SZ", "2020-05-29", "2019-12-31", "private", "蒋文",
+            "annual_report_l1", "snapshot", True, 0.93, "u2", "e2",
+        ),
+    ]
+    ivs_hand, _, _ = merge_security_observations("000010.SZ", "1995-10-27", obs_hand)
+    assert len(ivs_hand) == 2
+    assert ivs_hand[0].controller_name == "郑方"
+    assert ivs_hand[1].controller_name == "蒋文"

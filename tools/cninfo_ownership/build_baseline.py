@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import csv
 import hashlib
 import json
+from collections import Counter
+from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
@@ -18,6 +21,7 @@ from extract_ownership import (
     OwnershipObservation,
     extract_l1_annual_report,
     extract_l1_notice,
+    is_garbled_pdf_text,
     locate_controller_excerpt,
 )
 from schema import (
@@ -29,6 +33,22 @@ from schema import (
 )
 
 LOW_CONFIDENCE_THRESHOLD = 0.85
+GENERIC_CONTROLLER_NAMES = frozenset(
+    {
+        "自然人",
+        "境内自然人",
+        "境外自然人",
+        "中央国资管理机构",
+        "地方国资管理机构",
+        "地方国有企业",
+        "中央国有企业",
+        "国有企业",
+        "未披露",
+        "其他",
+        "法人",
+        "境外法人",
+    }
+)
 
 
 @dataclass
@@ -40,8 +60,64 @@ class Interval:
     controller_name: str
 
 
+@dataclass(frozen=True)
+class _LlmCandidate:
+    security_id: str
+    kind: str  # "annual_report" | "notice"
+    title: str
+    ann_date: str
+    default_eff_date: str
+    cninfo_url: str
+    excerpt: str
+
+
 def _parse_date(s: str) -> date:
     return date.fromisoformat(s)
+
+
+def _resolve_security_info_path(market_dir: Path) -> Path:
+    manifest = json.loads((market_dir / "manifest.json").read_text(encoding="utf-8"))
+    return market_dir / manifest["tables"]["security_info"]["path"]
+
+
+def _iter_corpus_rows(
+    base_dir: Path, *, allow_shards: bool = False
+) -> Iterator[dict[str, object]]:
+    if not base_dir.is_dir():
+        return
+    compacted_years: set[str] = set()
+    seen_ids: set[str] = set()
+    for path in sorted(base_dir.glob("*.parquet")):
+        if path.name.endswith(".tmp.parquet"):
+            continue
+        compacted_years.add(path.stem)
+        pf = pq.ParquetFile(path)
+        for batch in pf.iter_batches(batch_size=128):
+            for row in batch.to_pylist():
+                ann_id = str(row["announcement_id"])
+                if ann_id in seen_ids:
+                    continue
+                seen_ids.add(ann_id)
+                yield row
+    if not allow_shards:
+        return
+    shards_root = base_dir / "shards"
+    if not shards_root.is_dir():
+        return
+    for year_dir in sorted(shards_root.iterdir()):
+        if not year_dir.is_dir() or year_dir.name in compacted_years:
+            continue
+        for shard in sorted(year_dir.glob("part_*.parquet")):
+            if shard.name.endswith(".tmp.parquet"):
+                continue
+            pf = pq.ParquetFile(shard)
+            for batch in pf.iter_batches(batch_size=128):
+                for row in batch.to_pylist():
+                    ann_id = str(row["announcement_id"])
+                    if ann_id in seen_ids:
+                        continue
+                    seen_ids.add(ann_id)
+                    yield row
 
 
 def merge_security_observations(
@@ -109,10 +185,33 @@ def merge_security_observations(
             continue
 
         last = intervals[-1]
-        if last.ownership_type == obs.ownership_type and last.controller_name == ctrl:
-            current_eff = obs.effective_as_of
-            audit.append(_audit_row(obs, "confirmed_unchanged"))
-            continue
+        if last.ownership_type == obs.ownership_type:
+            if last.controller_name == ctrl:
+                current_eff = obs.effective_as_of
+                audit.append(_audit_row(obs, "confirmed_unchanged"))
+                continue
+            if (
+                ctrl in GENERIC_CONTROLLER_NAMES
+                and last.controller_name not in GENERIC_CONTROLLER_NAMES
+            ):
+                current_eff = obs.effective_as_of
+                audit.append(_audit_row(obs, "confirmed_unchanged"))
+                continue
+            if (
+                last.controller_name in GENERIC_CONTROLLER_NAMES
+                and ctrl not in GENERIC_CONTROLLER_NAMES
+                and obs.changed_in_period is not True
+            ):
+                last.controller_name = ctrl
+                current_eff = obs.effective_as_of
+                audit.append(_audit_row(obs, "confirmed_unchanged"))
+                continue
+            if obs.changed_in_period is False:
+                if len(ctrl) > len(last.controller_name):
+                    last.controller_name = ctrl
+                current_eff = obs.effective_as_of
+                audit.append(_audit_row(obs, "confirmed_unchanged"))
+                continue
 
         if obs.ann_date <= last.in_date:
             # Same-day announcement refines the state without creating a zero-width interval.
@@ -189,29 +288,39 @@ def apply_overrides_csv(
     return by_stock
 
 
+def _iter_tushare_items(tushare_snapshot_path: Path) -> Iterator[tuple[str, str | None, str]]:
+    if tushare_snapshot_path.is_dir():
+        files = sorted(tushare_snapshot_path.glob("status=*.json"))
+    elif tushare_snapshot_path.is_file():
+        files = [tushare_snapshot_path]
+    else:
+        return
+    for path in files:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        data = raw.get("data", raw)
+        fields = data["fields"]
+        ts_idx = fields.index("ts_code")
+        type_idx = fields.index("act_ent_type")
+        name_idx = fields.index("act_name") if "act_name" in fields else None
+        for item in data["items"]:
+            sec_id = str(item[ts_idx])
+            ts_type = normalize_tushare_ent_type(item[type_idx])
+            ts_name = str(item[name_idx] or "") if name_idx is not None else ""
+            yield sec_id, ts_type, ts_name
+
+
 def reconcile_with_tushare(
     by_stock: dict[str, list[Interval]],
     tushare_snapshot_path: Path,
 ) -> list[dict[str, str]]:
-    if not tushare_snapshot_path.is_file():
-        return []
-    raw = json.loads(tushare_snapshot_path.read_text(encoding="utf-8"))
-    data = raw.get("data", raw)
-    fields = data["fields"]
-    ts_idx = fields.index("ts_code")
-    type_idx = fields.index("act_ent_type")
-    name_idx = fields.index("act_name") if "act_name" in fields else None
     mismatches: list[dict[str, str]] = []
-    for item in data["items"]:
-        sec_id = str(item[ts_idx])
-        if sec_id not in by_stock:
+    seen: set[str] = set()
+    for sec_id, ts_type, ts_name in _iter_tushare_items(tushare_snapshot_path):
+        if sec_id not in by_stock or sec_id in seen or ts_type is None:
             continue
-        ts_type = normalize_tushare_ent_type(item[type_idx])
-        if ts_type is None:
-            continue
+        seen.add(sec_id)
         last = by_stock[sec_id][-1]
         if last.ownership_type != ts_type:
-            ts_name = str(item[name_idx] or "") if name_idx is not None else ""
             mismatches.append(
                 {
                     "security_id": sec_id,
@@ -235,94 +344,170 @@ def build_baseline_from_corpus(
     overrides_path: Path | None = None,
     tushare_snapshot_path: Path | None = None,
     llm: LlmExtractor | None = None,
+    allow_shards: bool = False,
+    llm_workers: int = 8,
 ) -> dict[str, object]:
     """Extracts observations from persisted corpus Parquet files and writes baseline artifacts."""
     obs_by_stock: dict[str, list[OwnershipObservation]] = {}
     review: list[dict[str, str]] = []
+    llm_candidates: list[_LlmCandidate] = []
+    counters: Counter[str] = Counter()
+    by_type: Counter[str] = Counter()
 
-    for ar_file in sorted((corpus_dir / "annual_reports").glob("*.parquet")):
-        for row in pq.read_table(ar_file).to_pylist():
-            sec_id = row["security_id"]
-            ann_date = row["ann_date"].isoformat()
-            if row["extract_status"] != "ok":
-                review.append(
-                    {
-                        "security_id": sec_id,
-                        "reason": row["extract_status"],
-                        "ann_date": ann_date,
-                        "detail": f"annual_report {row['report_year']} {row['title']}",
-                        "cninfo_url": row["cninfo_url"],
-                    }
-                )
-                continue
-            excerpt = locate_controller_excerpt(row["pages_text"])
-            obs = extract_l1_annual_report(
-                security_id=sec_id,
-                report_year=int(row["report_year"]),
-                ann_date=ann_date,
-                cninfo_url=row["cninfo_url"],
-                excerpt=excerpt,
+    for row in _iter_corpus_rows(corpus_dir / "annual_reports", allow_shards=allow_shards):
+        sec_id = str(row["security_id"])
+        ann_date = row["ann_date"].isoformat()
+        status = str(row["extract_status"])
+        title = str(row["title"])
+        cninfo_url = str(row["cninfo_url"])
+        rep_year = int(row["report_year"])
+        if status != "ok":
+            counters[status] += 1
+            review.append(
+                {
+                    "security_id": sec_id,
+                    "reason": status,
+                    "ann_date": ann_date,
+                    "detail": f"annual_report {rep_year} {title}",
+                    "cninfo_url": cninfo_url,
+                }
             )
-            if obs is None and llm is not None:
-                obs = llm.extract(
+            continue
+        pages_text = row["pages_text"]
+        if is_garbled_pdf_text(pages_text):
+            counters["garbled"] += 1
+            review.append(
+                {
+                    "security_id": sec_id,
+                    "reason": "garbled_encoding",
+                    "ann_date": ann_date,
+                    "detail": f"annual_report {rep_year} {title}",
+                    "cninfo_url": cninfo_url,
+                }
+            )
+            continue
+        excerpt = locate_controller_excerpt(pages_text)
+        obs = extract_l1_annual_report(
+            security_id=sec_id,
+            report_year=rep_year,
+            ann_date=ann_date,
+            cninfo_url=cninfo_url,
+            excerpt=excerpt,
+        )
+        if obs is not None:
+            counters["l1_matched"] += 1
+            obs_by_stock.setdefault(sec_id, []).append(obs)
+        elif llm is not None:
+            llm_candidates.append(
+                _LlmCandidate(
                     security_id=sec_id,
                     kind="annual_report",
-                    title=row["title"],
+                    title=title,
                     ann_date=ann_date,
-                    default_eff_date=f"{row['report_year']}-12-31",
-                    cninfo_url=row["cninfo_url"],
-                    excerpt=excerpt,
+                    default_eff_date=f"{rep_year}-12-31",
+                    cninfo_url=cninfo_url,
+                    excerpt=excerpt[:2400],
                 )
-            if obs is not None:
-                obs_by_stock.setdefault(sec_id, []).append(obs)
-            else:
-                review.append(
-                    {
-                        "security_id": sec_id,
-                        "reason": "l1_unmatched_no_llm",
-                        "ann_date": ann_date,
-                        "detail": f"annual_report {row['report_year']} {row['title']}",
-                        "cninfo_url": row["cninfo_url"],
-                    }
-                )
+            )
+        else:
+            counters["unmatched"] += 1
+            review.append(
+                {
+                    "security_id": sec_id,
+                    "reason": "l1_unmatched_no_llm",
+                    "ann_date": ann_date,
+                    "detail": f"annual_report {rep_year} {title}",
+                    "cninfo_url": cninfo_url,
+                }
+            )
 
-    notices_dir = corpus_dir / "control_notices"
-    if notices_dir.is_dir():
-        for nf in sorted(notices_dir.glob("*.parquet")):
-            for row in pq.read_table(nf).to_pylist():
-                sec_id = row["security_id"]
-                ann_date = row["ann_date"].isoformat()
-                if row["extract_status"] != "ok":
+    for row in _iter_corpus_rows(corpus_dir / "control_notices", allow_shards=allow_shards):
+        sec_id = str(row["security_id"])
+        ann_date = row["ann_date"].isoformat()
+        status = str(row["extract_status"])
+        title = str(row["title"])
+        cninfo_url = str(row["cninfo_url"])
+        if status != "ok":
+            counters[status] += 1
+            review.append(
+                {
+                    "security_id": sec_id,
+                    "reason": status,
+                    "ann_date": ann_date,
+                    "detail": f"notice {title}",
+                    "cninfo_url": cninfo_url,
+                }
+            )
+            continue
+        pages_text = row["pages_text"]
+        if is_garbled_pdf_text(pages_text):
+            counters["garbled"] += 1
+            review.append(
+                {
+                    "security_id": sec_id,
+                    "reason": "garbled_encoding",
+                    "ann_date": ann_date,
+                    "detail": f"notice {title}",
+                    "cninfo_url": cninfo_url,
+                }
+            )
+            continue
+        excerpt = locate_controller_excerpt(pages_text)
+        obs = extract_l1_notice(
+            security_id=sec_id,
+            title=title,
+            ann_date=ann_date,
+            cninfo_url=cninfo_url,
+            excerpt=excerpt,
+        )
+        if obs is not None:
+            counters["l1_matched"] += 1
+            obs_by_stock.setdefault(sec_id, []).append(obs)
+        elif llm is not None:
+            llm_candidates.append(
+                _LlmCandidate(
+                    security_id=sec_id,
+                    kind="notice",
+                    title=title,
+                    ann_date=ann_date,
+                    default_eff_date=ann_date,
+                    cninfo_url=cninfo_url,
+                    excerpt=excerpt[:2400],
+                )
+            )
+
+    if llm is not None and llm_candidates:
+        def _run_llm(cand: _LlmCandidate) -> OwnershipObservation:
+            return llm.extract(
+                security_id=cand.security_id,
+                kind=cand.kind,
+                title=cand.title,
+                ann_date=cand.ann_date,
+                default_eff_date=cand.default_eff_date,
+                cninfo_url=cand.cninfo_url,
+                excerpt=cand.excerpt,
+            )
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, llm_workers)) as pool:
+            futs = {pool.submit(_run_llm, c): c for c in llm_candidates}
+            for fut in concurrent.futures.as_completed(futs):
+                cand = futs[fut]
+                try:
+                    obs = fut.result()
+                except Exception as exc:
+                    counters["unmatched"] += 1
                     review.append(
                         {
-                            "security_id": sec_id,
-                            "reason": row["extract_status"],
-                            "ann_date": ann_date,
-                            "detail": f"notice {row['title']}",
-                            "cninfo_url": row["cninfo_url"],
+                            "security_id": cand.security_id,
+                            "reason": "llm_error",
+                            "ann_date": cand.ann_date,
+                            "detail": f"{cand.kind} {cand.title}: {str(exc)[:200]}",
+                            "cninfo_url": cand.cninfo_url,
                         }
                     )
                     continue
-                excerpt = locate_controller_excerpt(row["pages_text"])
-                obs = extract_l1_notice(
-                    security_id=sec_id,
-                    title=row["title"],
-                    ann_date=ann_date,
-                    cninfo_url=row["cninfo_url"],
-                    excerpt=excerpt,
-                )
-                if obs is None and llm is not None:
-                    obs = llm.extract(
-                        security_id=sec_id,
-                        kind="notice",
-                        title=row["title"],
-                        ann_date=ann_date,
-                        default_eff_date=ann_date,
-                        cninfo_url=row["cninfo_url"],
-                        excerpt=excerpt,
-                    )
-                if obs is not None:
-                    obs_by_stock.setdefault(sec_id, []).append(obs)
+                counters["l2_matched"] += 1
+                obs_by_stock.setdefault(cand.security_id, []).append(obs)
 
     by_stock: dict[str, list[Interval]] = {}
     audit_rows: list[dict[str, object]] = []
@@ -337,6 +522,7 @@ def build_baseline_from_corpus(
         intervals, audit, rev = merge_security_observations(sec_id, ld, obs_list)
         if intervals:
             by_stock[sec_id] = intervals
+            by_type[intervals[-1].ownership_type] += 1
         audit_rows.extend(audit)
         review.extend(rev)
 
@@ -378,11 +564,18 @@ def build_baseline_from_corpus(
         writer.writerows(review)
 
     sha = hashlib.sha256(base_path.read_bytes()).hexdigest()
-    meta = {
+    meta: dict[str, object] = {
         "baseline_cutoff_date": max_ann_date,
         "securities": len(by_stock),
         "rows": len(flat_rows),
         "review_items": len(review),
+        "l1_matched": counters["l1_matched"],
+        "l2_matched": counters["l2_matched"],
+        "unmatched": counters["unmatched"],
+        "garbled": counters["garbled"],
+        "needs_ocr": counters["needs_ocr"],
+        "parse_error": counters["parse_error"],
+        "by_type": dict(sorted(by_type.items())),
         "sha256": sha,
     }
     (out_dir / "baseline.meta.json").write_text(
@@ -394,14 +587,19 @@ def build_baseline_from_corpus(
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description="Build PIT ownership baseline from corpus")
     parser.add_argument("--corpus-dir", type=Path, default=Path("/data/datasets/cninfo_filings"))
-    parser.add_argument("--security-info", type=Path, required=True)
+    src = parser.add_mutually_exclusive_group(required=True)
+    src.add_argument("--security-info", type=Path, help="Path to QSuite security_info Parquet")
+    src.add_argument("--market-dir", type=Path, help="Path to QSuite market dir with manifest.json")
     parser.add_argument("--out-dir", type=Path, default=None)
     parser.add_argument("--overrides", type=Path, default=None)
     parser.add_argument("--tushare-snapshot", type=Path, default=None)
     parser.add_argument("--enable-llm", action="store_true")
+    parser.add_argument("--allow-shards", action="store_true")
+    parser.add_argument("--llm-workers", type=int, default=8)
     args = parser.parse_args(argv)
 
-    sec_table = pq.read_table(args.security_info, columns=["security_id", "list_date"])
+    sec_path = args.security_info or _resolve_security_info_path(args.market_dir)
+    sec_table = pq.read_table(sec_path, columns=["security_id", "list_date"])
     list_dates = {
         r["security_id"]: r["list_date"].isoformat() for r in sec_table.to_pylist()
     }
@@ -419,6 +617,8 @@ def main(argv: list[str] | None = None) -> None:
             overrides_path=args.overrides,
             tushare_snapshot_path=args.tushare_snapshot,
             llm=llm,
+            allow_shards=args.allow_shards,
+            llm_workers=args.llm_workers,
         )
     finally:
         if llm is not None:
