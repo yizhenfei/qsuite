@@ -518,12 +518,14 @@ fn prepare_fill<'a>(
         return Ok(Match::Reject(Suspended));
     }
     let qty = order.order_qty;
-    match order.side {
-        Side::Buy
+    let sellable = match order.side {
+        Side::Buy => {
             if round_buy_qty(Qty::shares(qty), Qty::shares(min_qty), Qty::shares(step))
-                != Qty::shares(qty) =>
-        {
-            return Ok(Match::Reject(InvalidLotSize));
+                != Qty::shares(qty)
+            {
+                return Ok(Match::Reject(InvalidLotSize));
+            }
+            0
         }
         Side::Sell => {
             let sellable = account
@@ -536,9 +538,9 @@ fn prepare_fill<'a>(
             if qty < sellable && qty % step != 0 {
                 return Ok(Match::Reject(InvalidLotSize));
             }
+            sellable
         }
-        Side::Buy => {}
-    }
+    };
 
     if bar.has_price_limit
         && order
@@ -569,10 +571,16 @@ fn prepare_fill<'a>(
     if config.max_volume_ratio > Decimal::ZERO {
         let limit = participation_limit(bar.volume, config.max_volume_ratio);
         qty = qty.min(limit - filled_volume.get(&order.symbol).copied().unwrap_or(0));
-        if order.side == Side::Buy {
-            qty = round_buy_qty(Qty::shares(qty), Qty::shares(min_qty), Qty::shares(step))
-                .to_whole_shares()
-                .unwrap_or(0);
+        match order.side {
+            Side::Buy => {
+                qty = round_buy_qty(Qty::shares(qty), Qty::shares(min_qty), Qty::shares(step))
+                    .to_whole_shares()
+                    .unwrap_or(0);
+            }
+            Side::Sell if qty > 0 && qty < sellable && step > 0 => {
+                qty = (qty / step) * step;
+            }
+            Side::Sell => {}
         }
     }
     if bar.volume <= 0 || qty <= 0 {
@@ -759,5 +767,101 @@ mod tests {
         let almost_one = Decimal::ONE - Decimal::new(1, 28);
         assert_eq!(participation_limit(i64::MAX, almost_one), i64::MAX - 1);
         assert_eq!(participation_limit(i64::MAX, Decimal::ONE), i64::MAX);
+    }
+
+    #[test]
+    fn odd_lot_full_sell_respects_participation_cap_and_lot_rounding() {
+        use qsuite_core::{
+            DailyBar, RiskStatus, SecurityInfo, SettlementCycle, TradeStatus, TradingCalendar,
+        };
+
+        let date: TradeDate = "2024-01-04".parse().unwrap();
+        let security_id: qsuite_core::SecurityId = "511260.SH".parse().unwrap();
+        let symbol = crate::symbol_from_security_id(security_id);
+        let info = SecurityInfo::etf(
+            security_id,
+            "511260.SH",
+            date,
+            None,
+            SettlementCycle::TPlus0,
+        )
+        .unwrap();
+        for (volume, expected_qty) in [(2_000_i64, Some(150_i64)), (1_300, Some(100)), (800, None)]
+        {
+            let tmp = tempfile::tempdir().unwrap();
+            let store = qsuite_store::DataStore::new(tmp.path());
+            let cal = TradingCalendar::new(vec![qsuite_core::CALENDAR_START_DATE, date]).unwrap();
+            store.publish_trading_calendar(&cal).unwrap();
+            store
+                .publish_security_info(std::slice::from_ref(&info))
+                .unwrap();
+            let bar = DailyBar {
+                security_id,
+                trade_date: date,
+                pre_close: Decimal::from(100),
+                open: Decimal::from(100),
+                high: Decimal::from(100),
+                low: Decimal::from(100),
+                close: Decimal::from(100),
+                volume,
+                amount: Decimal::from(volume * 100),
+                trade_status: TradeStatus::Trading,
+                risk_status: RiskStatus::Normal,
+                has_price_limit: false,
+                limit_up: Decimal::ZERO,
+                limit_down: Decimal::ZERO,
+            };
+            let mut parts = BTreeMap::new();
+            parts.insert(date.year(), vec![bar]);
+            store.publish_market_tables(&[], &parts, true).unwrap();
+            let market = MarketView::load(&store, date, date, 0).unwrap();
+
+            let mut account = Account::new(Decimal::from(100_000)).unwrap();
+            account.positions.insert(
+                symbol,
+                crate::Position {
+                    symbol,
+                    security_id,
+                    settlement_cycle: SettlementCycle::TPlus0,
+                    total_qty: 150,
+                    sellable_qty: 150,
+                    today_bought_qty: 0,
+                    frozen_sell_qty: 0,
+                    avg_cost: Decimal::from(100),
+                    total_cost: Decimal::from(15_000),
+                    last_price: Decimal::from(100),
+                    lots: Vec::new(),
+                },
+            );
+            let order = OrderRecord {
+                order_id: 1,
+                submitted_date: date,
+                submitted_phase: TradingPhase::OnBarOpen,
+                target_date: Some(date),
+                symbol,
+                side: Side::Sell,
+                order_kind: OrderKind::Market,
+                limit_price: None,
+                order_qty: 150,
+                filled_qty: 0,
+                avg_fill_price: None,
+                status: OrderStatus::Pending,
+                reject_reason: RejectReason::None,
+                subportfolio_index: 0,
+                position_side: PositionSide::Long,
+                position_effect: PositionEffect::Auto,
+                tag: String::new(),
+            };
+            let config = BacktestConfig {
+                max_volume_ratio: Decimal::new(10, 2),
+                ..BacktestConfig::new(date, date)
+            };
+            let m =
+                prepare_fill(&order, &market, &account, &config, date, &BTreeMap::new()).unwrap();
+            match expected_qty {
+                Some(q) => assert!(matches!(m, Match::Fill(_, got, _, _, _) if got == q)),
+                None => assert!(matches!(m, Match::Reject(RejectReason::ZeroVolume))),
+            }
+        }
     }
 }
