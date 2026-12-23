@@ -99,7 +99,6 @@ class ClassifyCiChangesTest(unittest.TestCase):
         for path in (
             ".github/workflows/nightly.yml",
             "scripts/deploy-prod.sh",
-            "scripts/prod-patrol.py",
             "scripts/check-pr-risk.py",
             ".cargo/mutants.toml",
             ".githooks/pre-commit",
