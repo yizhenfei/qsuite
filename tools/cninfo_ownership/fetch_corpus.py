@@ -11,9 +11,11 @@ import concurrent.futures
 import json
 import re
 import sqlite3
+import sys
 import threading
+import time
 from dataclasses import dataclass
-from datetime import date, timedelta
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 
 import pyarrow as pa
@@ -131,6 +133,18 @@ class FetchLedger:
             )
             """
         )
+        self._conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS fetch_errors (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                kind TEXT NOT NULL,
+                security_id TEXT NOT NULL,
+                announcement_id TEXT NOT NULL,
+                detail TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            )
+            """
+        )
         self._conn.commit()
 
     def close(self) -> None:
@@ -169,6 +183,22 @@ class FetchLedger:
                 self._conn.executemany(
                     "INSERT OR REPLACE INTO fetched VALUES (?, ?, ?, ?, ?)",
                     records,
+                )
+
+    def record_error(
+        self,
+        kind: str,
+        security_id: str,
+        announcement_id: str,
+        detail: str,
+    ) -> None:
+        ts = datetime.now(tz=UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+        with self._lock:
+            with self._conn:
+                self._conn.execute(
+                    "INSERT INTO fetch_errors (kind, security_id, announcement_id, detail, "
+                    "created_at) VALUES (?, ?, ?, ?, ?)",
+                    (kind, security_id, announcement_id, detail[:500], ts),
                 )
 
 
@@ -312,7 +342,7 @@ def fetch_corpus(
 ) -> dict[str, int]:
     """Downloads annual reports & control notices with bounded memory and shard flushing."""
     ledger = FetchLedger(corpus_dir / "state" / "fetch_ledger.sqlite")
-    stats = {"annual_reports": 0, "control_notices": 0, "needs_ocr": 0, "skipped": 0}
+    stats = {"annual_reports": 0, "control_notices": 0, "needs_ocr": 0, "skipped": 0, "errors": 0}
     ar_buffers: dict[int, list[dict[str, object]]] = {}
     ar_seqs: dict[int, int] = {}
     touched_ar_years: set[int] = set()
@@ -321,6 +351,9 @@ def fetch_corpus(
     touched_notice_years: set[int] = set()
     lock = threading.Lock()
     code_to_sec = {s.code: s for s in securities}
+    total_stocks = len(securities)
+    done_stocks = 0
+    started = time.monotonic()
 
     def flush_ar_locked(year: int) -> None:
         buf = ar_buffers.get(year)
@@ -389,16 +422,24 @@ def fetch_corpus(
                     with lock:
                         stats["skipped"] += 1
                     continue
-                row = _process_one_pdf(
-                    client,
-                    corpus_dir,
-                    keep_pdfs_dir,
-                    sec.security_id,
-                    sec.code,
-                    rep_year,
-                    ann,
-                    {"report_year": rep_year, "is_revision": is_rev},
-                )
+                try:
+                    row = _process_one_pdf(
+                        client,
+                        corpus_dir,
+                        keep_pdfs_dir,
+                        sec.security_id,
+                        sec.code,
+                        rep_year,
+                        ann,
+                        {"report_year": rep_year, "is_revision": is_rev},
+                    )
+                except Exception as exc:
+                    ledger.record_error(
+                        "annual_report_pdf", sec.security_id, ann.announcement_id, str(exc)
+                    )
+                    with lock:
+                        stats["errors"] += 1
+                    continue
                 with lock:
                     buf = ar_buffers.setdefault(rep_year, [])
                     buf.append(row)
@@ -407,8 +448,25 @@ def fetch_corpus(
                         stats["needs_ocr"] += 1
                     if len(buf) >= max(1, ar_batch_size):
                         flush_ar_locked(rep_year)
+        except Exception as exc:
+            ledger.record_error("stock_lookup", sec.security_id, "", str(exc))
+            with lock:
+                stats["errors"] += 1
         finally:
             client.close()
+            with lock:
+                nonlocal done_stocks
+                done_stocks += 1
+                if done_stocks % 50 == 0 or done_stocks == total_stocks:
+                    elapsed = time.monotonic() - started
+                    print(
+                        f"[fetch] stocks={done_stocks}/{total_stocks} "
+                        f"ar={stats['annual_reports']} ocr={stats['needs_ocr']} "
+                        f"skipped={stats['skipped']} errors={stats['errors']} "
+                        f"elapsed={elapsed:.0f}s",
+                        file=sys.stderr,
+                        flush=True,
+                    )
 
     try:
         with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
@@ -429,13 +487,20 @@ def fetch_corpus(
                 for notice_year in range(start_year, end_year + 2):
                     se_date = f"{notice_year}-01-01~{notice_year}-12-31"
                     for kw in CONTROL_NOTICE_KEYWORDS:
-                        anns = client.query_announcements(
-                            column="szse",
-                            plate="sz;sh",
-                            searchkey=kw,
-                            se_date=se_date,
-                            page_size=50,
-                        )
+                        try:
+                            anns = client.query_announcements(
+                                column="szse",
+                                plate="sz;sh",
+                                searchkey=kw,
+                                se_date=se_date,
+                                page_size=50,
+                            )
+                        except Exception as exc:
+                            ledger.record_error(
+                                "control_notice_query", "", f"{notice_year}:{kw}", str(exc)
+                            )
+                            stats["errors"] += 1
+                            continue
                         for ann in anns:
                             sec = code_to_sec.get(ann.sec_code)
                             if sec is None:
@@ -443,16 +508,26 @@ def fetch_corpus(
                             if ledger.has_fetched(ann.announcement_id):
                                 stats["skipped"] += 1
                                 continue
-                            row = _process_one_pdf(
-                                client,
-                                corpus_dir,
-                                keep_pdfs_dir,
-                                sec.security_id,
-                                sec.code,
-                                notice_year,
-                                ann,
-                                {"notice_year": notice_year},
-                            )
+                            try:
+                                row = _process_one_pdf(
+                                    client,
+                                    corpus_dir,
+                                    keep_pdfs_dir,
+                                    sec.security_id,
+                                    sec.code,
+                                    notice_year,
+                                    ann,
+                                    {"notice_year": notice_year},
+                                )
+                            except Exception as exc:
+                                ledger.record_error(
+                                    "control_notice_pdf",
+                                    sec.security_id,
+                                    ann.announcement_id,
+                                    str(exc),
+                                )
+                                stats["errors"] += 1
+                                continue
                             buf = notice_buffers.setdefault(notice_year, [])
                             buf.append(row)
                             stats["control_notices"] += 1
@@ -460,6 +535,14 @@ def fetch_corpus(
                                 stats["needs_ocr"] += 1
                             if len(buf) >= max(1, notice_batch_size):
                                 flush_notice(notice_year)
+                    flush_notice(notice_year)
+                    elapsed = time.monotonic() - started
+                    print(
+                        f"[fetch] notice_year={notice_year} notices={stats['control_notices']} "
+                        f"errors={stats['errors']} elapsed={elapsed:.0f}s",
+                        file=sys.stderr,
+                        flush=True,
+                    )
             finally:
                 client.close()
 

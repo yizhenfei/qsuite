@@ -396,7 +396,13 @@ def test_shard_flush_compaction_resumable_and_keep_pdfs(
         ar_batch_size=1,
         client_factory=FakeClient,
     )
-    assert stats1 == {"annual_reports": 2, "control_notices": 0, "needs_ocr": 1, "skipped": 0}
+    assert stats1 == {
+        "annual_reports": 2,
+        "control_notices": 0,
+        "needs_ocr": 1,
+        "skipped": 0,
+        "errors": 0,
+    }
     # Compaction removes shard files and leaves one sorted Parquet per year.
     shard_dir = corpus_dir / "annual_reports" / "shards" / "2018"
     assert list(shard_dir.glob("part_*.parquet")) == []
@@ -419,4 +425,80 @@ def test_shard_flush_compaction_resumable_and_keep_pdfs(
         ar_batch_size=1,
         client_factory=FakeClient,
     )
-    assert stats2 == {"annual_reports": 0, "control_notices": 0, "needs_ocr": 0, "skipped": 2}
+    assert stats2 == {
+        "annual_reports": 0,
+        "control_notices": 0,
+        "needs_ocr": 0,
+        "skipped": 2,
+        "errors": 0,
+    }
+
+
+def test_fetch_error_is_recorded_and_crawl_continues(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import sqlite3
+
+    import fetch_corpus as fc
+
+    monkeypatch.setattr(
+        fc,
+        "extract_pdf_pages",
+        lambda _b: (["目录", "实际控制人性质：境内自然人"], "ok"),
+    )
+
+    class FlakyClient:
+        def __init__(self, min_interval_secs: float = 0.0) -> None:
+            pass
+
+        def close(self) -> None:
+            pass
+
+        def lookup_org_id(self, sec_code: str) -> str:
+            return f"org_{sec_code}"
+
+        def query_announcements(self, *, stock: str | None = None, **_: object) -> list:
+            code = stock.split(",")[0]
+            return [
+                fc.AnnouncementMeta(
+                    announcement_id=f"ann_{code}",
+                    sec_code=code,
+                    sec_name=code,
+                    title="2018年年度报告",
+                    ann_date="2019-04-20",
+                    adjunct_url=f"finalpage/{code}.PDF",
+                )
+            ]
+
+        def download_pdf(self, adjunct_url: str) -> tuple[bytes, str]:
+            if "000018" in adjunct_url:
+                raise RuntimeError("HTTP 404 simulated")
+            return b"%PDF-OK", "b" * 64
+
+    secs = [
+        SecurityRow("000018.SZ", "000018", "SZSE", "1992-06-16", "2020-01-07"),
+        SecurityRow("000651.SZ", "000651", "SZSE", "1996-11-18", None),
+    ]
+    corpus_dir = tmp_path / "corpus"
+    stats = fetch_corpus(
+        securities=secs,
+        corpus_dir=corpus_dir,
+        start_year=2018,
+        end_year=2018,
+        workers=2,
+        min_interval_secs=0.0,
+        include_notices=False,
+        ar_batch_size=1,
+        client_factory=FlakyClient,
+    )
+    assert stats["annual_reports"] == 1
+    assert stats["errors"] == 1
+    ar = pq.read_table(corpus_dir / "annual_reports" / "2018.parquet").to_pylist()
+    assert [r["security_id"] for r in ar] == ["000651.SZ"]
+    conn = sqlite3.connect(corpus_dir / "state" / "fetch_ledger.sqlite")
+    errs = conn.execute("SELECT kind, security_id, detail FROM fetch_errors").fetchall()
+    conn.close()
+    assert len(errs) == 1
+    assert errs[0][0] == "annual_report_pdf"
+    assert errs[0][1] == "000018.SZ"
+    assert "404" in errs[0][2]
