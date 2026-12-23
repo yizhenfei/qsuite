@@ -833,8 +833,8 @@ impl MarketView {
     }
 
     /// Returns dominant contract for `product`, preventing same-day volume look-ahead in
-    /// `BeforeTrading` / `OnBarOpen` by using `T-1` dominant (falling back to `T` only if
-    /// the prior dominant contract has expired before today).
+    /// `BeforeTrading` / `OnBarOpen` by using `T-1` dominant (falling back to `T` when
+    /// the prior dominant contract expires on or before today).
     pub fn dominant_future(&self, product: FutureProduct) -> Option<Symbol> {
         if self.phase == TradingPhase::Finish {
             return None;
@@ -854,7 +854,7 @@ impl MarketView {
                     && let Some(sym) = exact_or_prior(prev_date)
                     && self
                         .future_contract_core(sym)
-                        .is_some_and(|c| c.delist_date >= today)
+                        .is_some_and(|c| c.delist_date > today)
                 {
                     return Some(sym);
                 }

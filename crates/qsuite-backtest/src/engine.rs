@@ -270,21 +270,39 @@ impl BacktestEngine {
                 }
             }
             for ev in &eod_events {
-                if let SettlementEvent::FutureForceClose(fc) = ev {
-                    ctx.logs.emit(
-                        date,
-                        TradingPhase::OnBarClose,
-                        LogLevel::Warn,
-                        format!(
-                            "future force close sub={} {} {:?} qty={} px={} shortfall={}",
-                            fc.subportfolio_index,
-                            fc.symbol,
-                            fc.side,
-                            fc.qty,
-                            fc.close_price,
-                            fc.equity_shortfall
-                        ),
-                    );
+                match ev {
+                    SettlementEvent::FutureDelivery(fd) if fd.missing_bar => {
+                        ctx.logs.emit(
+                            date,
+                            TradingPhase::OnBarClose,
+                            LogLevel::Warn,
+                            format!(
+                                "future expiry delivery fallback sub={} {} {:?} qty={} settle_px={} (missing delist bar)",
+                                fd.subportfolio_index,
+                                fd.symbol,
+                                fd.side,
+                                fd.qty,
+                                fd.settle_price
+                            ),
+                        );
+                    }
+                    SettlementEvent::FutureForceClose(fc) => {
+                        ctx.logs.emit(
+                            date,
+                            TradingPhase::OnBarClose,
+                            LogLevel::Warn,
+                            format!(
+                                "future force close sub={} {} {:?} qty={} px={} shortfall={}",
+                                fc.subportfolio_index,
+                                fc.symbol,
+                                fc.side,
+                                fc.qty,
+                                fc.close_price,
+                                fc.equity_shortfall
+                            ),
+                        );
+                    }
+                    _ => {}
                 }
             }
             settlement_events.extend(eod_events);

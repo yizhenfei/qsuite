@@ -1000,3 +1000,366 @@ fn futures_edge_cases_limits_close_today_yesterday_and_market_views() {
     );
     assert_eq!(fa.position_views(0).len(), 1);
 }
+
+#[test]
+fn expiry_delivery_falls_back_to_pre_settle_when_delist_bar_missing() {
+    let d0 = day("2019-01-17");
+    let d1 = day("2019-01-18");
+    let d2 = day("2019-01-21");
+    let dates = vec![d0, d1, d2];
+    let contracts = vec![
+        if_contract("IC1901.CCFX", "2018-11-19", "2019-01-18"),
+        if_contract("IC1902.CCFX", "2018-12-24", "2019-02-15"),
+    ];
+    let mut bars = BTreeMap::new();
+    bars.insert(
+        2019,
+        vec![
+            fbar(
+                "IC1901.CCFX",
+                d0,
+                "4300",
+                "4314.4",
+                "4307.4",
+                "4314.4",
+                ("3870", "4730"),
+            ),
+            // Intentionally omit IC1901.CCFX bar on delist_date (d1).
+            fbar(
+                "IC1902.CCFX",
+                d0,
+                "4300",
+                "4300",
+                "4300",
+                "4300",
+                ("3870", "4730"),
+            ),
+            fbar(
+                "IC1902.CCFX",
+                d1,
+                "4300",
+                "4300",
+                "4320",
+                "4320",
+                ("3870", "4730"),
+            ),
+            fbar(
+                "IC1902.CCFX",
+                d2,
+                "4320",
+                "4320",
+                "4310",
+                "4310",
+                ("3888", "4752"),
+            ),
+        ],
+    );
+    let dominant = vec![
+        FutureDominant {
+            product: FutureProduct::Ic,
+            trade_date: d0,
+            dominant_contract_id: "IC1901.CCFX".parse().unwrap(),
+        },
+        FutureDominant {
+            product: FutureProduct::Ic,
+            trade_date: d1,
+            dominant_contract_id: "IC1902.CCFX".parse().unwrap(),
+        },
+        FutureDominant {
+            product: FutureProduct::Ic,
+            trade_date: d2,
+            dominant_contract_id: "IC1902.CCFX".parse().unwrap(),
+        },
+    ];
+    let (_dir, store, _) = futures_store(&dates, &contracts, &bars, &dominant);
+
+    struct MissingDelistBarStrat;
+    impl Strategy for MissingDelistBarStrat {
+        type Params = qsuite_strategy_sdk::NoParams;
+        fn metadata(&self) -> StrategyMeta {
+            StrategyMeta {
+                name: "missing_delist_bar".into(),
+                version: "1.0.0".into(),
+                description: "fallback expiry delivery".into(),
+            }
+        }
+        fn on_before_trading(&mut self, ctx: &mut BeforeTradingContext<'_>) -> StrategyResult<()> {
+            match ctx.trade_day_index() {
+                0 => {
+                    ctx.submit_order_in(
+                        0,
+                        &OrderRequest::future_open(
+                            Symbol::from_str("IC1901.CCFX"),
+                            PositionSide::Short,
+                            1,
+                            OrderType::Market,
+                        ),
+                    )?;
+                }
+                2 => {
+                    ctx.submit_order_in(
+                        0,
+                        &OrderRequest::future_open(
+                            Symbol::from_str("IC1902.CCFX"),
+                            PositionSide::Short,
+                            1,
+                            OrderType::Market,
+                        ),
+                    )?;
+                }
+                _ => {}
+            }
+            Ok(())
+        }
+    }
+
+    // 150,000 allows 1 lot IC (~103,545.6 margin) but NOT 2 lots, proving zombie margin was freed.
+    let mut cfg = BacktestConfig::new(d0, d2);
+    cfg.benchmark = None;
+    cfg.initial_cash = d("150000");
+    cfg.future_slippage_ticks = 0;
+    cfg.subportfolios = vec![SubPortfolioConfig {
+        kind: SubPortfolioKind::IndexFutures,
+        initial_cash: d("150000"),
+    }];
+    let res = BacktestEngine::run_with_log_writer::<_, Vec<u8>>(
+        &store,
+        cfg.clone(),
+        &mut MissingDelistBarStrat,
+        &BTreeMap::new(),
+        None,
+    )
+    .unwrap();
+
+    let deliveries: Vec<_> = res
+        .settlement_events
+        .iter()
+        .filter_map(|e| match e {
+            SettlementEvent::FutureDelivery(ev) => Some(ev),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(deliveries.len(), 1);
+    assert_eq!(deliveries[0].date, d1);
+    assert_eq!(deliveries[0].symbol, Symbol::from_str("IC1901.CCFX"));
+    assert_eq!(deliveries[0].settle_price, d("4314.4"));
+    assert!(deliveries[0].missing_bar);
+
+    assert!(res.logs.iter().any(|l| {
+        l.level == qsuite_strategy_sdk::LogLevel::Warn
+            && l.message.contains("IC1901.CCFX")
+            && l.message.contains("4314.4")
+    }));
+
+    assert_eq!(res.equity_curve[1].margin_used, Decimal::ZERO);
+    assert_eq!(res.equity_curve[1].position_count, 0);
+    for row in &res.equity_curve {
+        assert_eq!(
+            row.cash + row.margin_used + row.market_value,
+            row.total_equity
+        );
+    }
+
+    assert_eq!(res.metrics.reject_stats.insufficient_margin, 0);
+    assert_eq!(res.metrics.reject_stats.not_listed_or_delisted, 0);
+    assert!(res.equity_curve[2].margin_used > Decimal::ZERO);
+    assert_eq!(res.equity_curve[2].position_count, 1);
+
+    // Direct FutureAccount test: fallback to last_price when pre_settle == 0 and delist bar missing.
+    let mut market = crate::MarketView::load(&store, d0, d2, 0).unwrap();
+    market
+        .set_day_phase(d1, qsuite_strategy_sdk::TradingPhase::OnBarClose)
+        .unwrap();
+    let mut fa = crate::FutureAccount::new(d("150000")).unwrap();
+    let ic1901 = Symbol::from_str("IC1901.CCFX");
+    fa.apply_open_fill(crate::futures_account::FutureOpenFill {
+        symbol: ic1901,
+        contract: &contracts[0],
+        side: PositionSide::Short,
+        qty: 1,
+        price: d("4300"),
+        margin: d("103200"),
+        commission: d("19.78"),
+        slippage_cost: Decimal::ZERO,
+        pre_settle: Decimal::ZERO,
+    })
+    .unwrap();
+    let (events, closed) = fa.settle_eod(0, &market, &cfg, d1).unwrap();
+    assert_eq!(closed.len(), 1);
+    assert_eq!(events.len(), 1);
+    match &events[0] {
+        SettlementEvent::FutureDelivery(ev) => {
+            assert_eq!(ev.settle_price, d("4300"));
+            assert!(ev.missing_bar);
+        }
+        other => panic!("expected FutureDelivery, got {other:?}"),
+    }
+    assert_eq!(fa.margin_used, Decimal::ZERO);
+    assert!(fa.positions.is_empty());
+}
+
+#[test]
+fn dominant_future_switches_to_next_contract_on_delist_date_open() {
+    let d0 = day("2024-03-14");
+    let d1 = day("2024-03-15");
+    let dates = vec![d0, d1];
+    let contracts = vec![
+        if_contract("IF2403.CCFX", "2023-07-24", "2024-03-15"),
+        if_contract("IF2406.CCFX", "2023-10-23", "2024-06-21"),
+    ];
+    let mut bars = BTreeMap::new();
+    bars.insert(
+        2024,
+        vec![
+            fbar(
+                "IF2403.CCFX",
+                d0,
+                "3500",
+                "3500",
+                "3500",
+                "3500",
+                ("3150", "3850"),
+            ),
+            fbar(
+                "IF2406.CCFX",
+                d0,
+                "3480",
+                "3480",
+                "3480",
+                "3480",
+                ("3132", "3828"),
+            ),
+            fbar(
+                "IF2403.CCFX",
+                d1,
+                "3500",
+                "3500",
+                "3510",
+                "3510",
+                ("3150", "3850"),
+            ),
+            fbar(
+                "IF2406.CCFX",
+                d1,
+                "3480",
+                "3480",
+                "3490",
+                "3490",
+                ("3132", "3828"),
+            ),
+        ],
+    );
+    let dominant = vec![
+        FutureDominant {
+            product: FutureProduct::If,
+            trade_date: d0,
+            dominant_contract_id: "IF2403.CCFX".parse().unwrap(),
+        },
+        FutureDominant {
+            product: FutureProduct::If,
+            trade_date: d1,
+            dominant_contract_id: "IF2406.CCFX".parse().unwrap(),
+        },
+    ];
+    let (_dir, store, _) = futures_store(&dates, &contracts, &bars, &dominant);
+
+    #[derive(Default)]
+    struct RollStrat {
+        dom_d0_pre: Option<Symbol>,
+        dom_d0_open: Option<Symbol>,
+        dom_d1_pre: Option<Symbol>,
+        dom_d1_open: Option<Symbol>,
+    }
+    impl Strategy for RollStrat {
+        type Params = qsuite_strategy_sdk::NoParams;
+        fn metadata(&self) -> StrategyMeta {
+            StrategyMeta {
+                name: "roll_on_delist".into(),
+                version: "1.0.0".into(),
+                description: "dominant rollover on delist date".into(),
+            }
+        }
+        fn on_before_trading(&mut self, ctx: &mut BeforeTradingContext<'_>) -> StrategyResult<()> {
+            let dom = ctx.dominant_future(SdkFutureProduct::If);
+            match ctx.trade_day_index() {
+                0 => {
+                    self.dom_d0_pre = dom;
+                    if let Some(sym) = dom {
+                        ctx.submit_order_in(
+                            0,
+                            &OrderRequest::future_open(
+                                sym,
+                                PositionSide::Short,
+                                1,
+                                OrderType::Market,
+                            ),
+                        )?;
+                    }
+                }
+                1 => {
+                    self.dom_d1_pre = dom;
+                    // Roll at open from expiring IF2403 to new dominant IF2406.
+                    ctx.submit_order_in(
+                        0,
+                        &OrderRequest::future_close(
+                            Symbol::from_str("IF2403.CCFX"),
+                            PositionSide::Short,
+                            1,
+                            OrderType::Market,
+                        ),
+                    )?;
+                    if let Some(sym) = dom {
+                        ctx.submit_order_in(
+                            0,
+                            &OrderRequest::future_open(
+                                sym,
+                                PositionSide::Short,
+                                1,
+                                OrderType::Market,
+                            ),
+                        )?;
+                    }
+                }
+                _ => {}
+            }
+            Ok(())
+        }
+        fn on_bar_open(&mut self, ctx: &mut BarOpenContext<'_>) -> StrategyResult<()> {
+            match ctx.trade_day_index() {
+                0 => self.dom_d0_open = ctx.dominant_future(SdkFutureProduct::If),
+                1 => self.dom_d1_open = ctx.dominant_future(SdkFutureProduct::If),
+                _ => {}
+            }
+            Ok(())
+        }
+    }
+
+    let mut cfg = BacktestConfig::new(d0, d1);
+    cfg.benchmark = None;
+    cfg.initial_cash = d("500000");
+    cfg.future_slippage_ticks = 0;
+    cfg.subportfolios = vec![SubPortfolioConfig {
+        kind: SubPortfolioKind::IndexFutures,
+        initial_cash: d("500000"),
+    }];
+    let mut strat = RollStrat::default();
+    let res = BacktestEngine::run_with_log_writer::<_, Vec<u8>>(
+        &store,
+        cfg,
+        &mut strat,
+        &BTreeMap::new(),
+        None,
+    )
+    .unwrap();
+
+    assert_eq!(strat.dom_d0_pre, Some(Symbol::from_str("IF2403.CCFX")));
+    assert_eq!(strat.dom_d0_open, Some(Symbol::from_str("IF2403.CCFX")));
+    assert_eq!(strat.dom_d1_pre, Some(Symbol::from_str("IF2406.CCFX")));
+    assert_eq!(strat.dom_d1_open, Some(Symbol::from_str("IF2406.CCFX")));
+    assert!(
+        !res.settlement_events
+            .iter()
+            .any(|e| matches!(e, SettlementEvent::FutureDelivery(_)))
+    );
+    assert_eq!(res.equity_curve[1].position_count, 1);
+}

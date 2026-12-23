@@ -60,6 +60,7 @@ pub struct FutureDeliveryEvent {
     pub settle_price: Decimal,
     pub commission: Decimal,
     pub realized_pnl: Decimal,
+    pub missing_bar: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
