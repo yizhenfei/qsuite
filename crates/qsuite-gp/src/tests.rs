@@ -494,4 +494,107 @@ output = "-cs_rank(ts_decay_linear(spread, 10))"
             assert_eq!(g1, g2, "{shadowed}");
         }
     }
+
+    #[test]
+    fn simplify_and_banned_root_block_microcap_volume_clones_and_normalize_ops() {
+        let parse = |expr: &str| {
+            let spec = FactorSpec::parse_toml(&format!("[steps]\noutput = '{expr}'")).unwrap();
+            GpExpr::from_factor_spec(&spec, MarketDomain::CnA).unwrap()
+        };
+
+        // Banned bare roots including volume, const scale, and E12/E18/E19 clones.
+        for banned in [
+            "volume",
+            "mul(3.0, volume)",
+            "mul(amount, -2.0)",
+            "safe_div(free_cap, 2.0)",
+            "neg(cs_scale(add(amount, amount)))",
+            "neg(cs_ind_neutralize_industry(cs_rank(volume)))",
+            "neg(cs_ind_neutralize_industry(abs(cs_rank(add(volume, volume)))))",
+        ] {
+            let g = parse(banned);
+            assert!(simplify(g).is_none(), "expected banned/pruned: {banned}");
+        }
+        // Unit-agnostic wrapper peeling (log1p / sqrt / sign) in is_banned_bare_root.
+        for op in [Op::Log1p, Op::Sqrt, Op::Sign] {
+            let g = GpExpr::call(op, vec![GpExpr::Field("volume".into())]);
+            assert!(
+                simplify(g).is_none(),
+                "expected banned wrapper: {}",
+                op.func_name()
+            );
+        }
+
+        // Canonicalization of non-banned expressions.
+        assert_eq!(
+            simplify(parse("abs(ts_std(close, 5))")).unwrap(),
+            parse("ts_std(close, 5)")
+        );
+        assert_eq!(
+            simplify(parse("abs(log1p(abs(safe_div(sub(close, open), close))))")).unwrap(),
+            parse("log1p(abs(safe_div(sub(close, open), close)))")
+        );
+        assert_eq!(
+            simplify(parse("ts_std(neg(close), 5)")).unwrap(),
+            parse("ts_std(close, 5)")
+        );
+        assert_eq!(
+            simplify(parse("abs(neg(sub(close, open)))")).unwrap(),
+            parse("abs(sub(close, open))")
+        );
+        assert_eq!(
+            simplify(parse("abs(abs(sub(close, open)))")).unwrap(),
+            parse("abs(sub(close, open))")
+        );
+        assert_eq!(
+            simplify(parse("cs_ind_neutralize_industry(neg(sub(close, open)))")).unwrap(),
+            simplify(parse("neg(cs_ind_neutralize_industry(sub(close, open)))")).unwrap()
+        );
+        assert_eq!(
+            simplify(parse("cs_scale(mul(3.0, sub(close, open)))")).unwrap(),
+            parse("cs_scale(sub(close, open))")
+        );
+        assert_eq!(
+            simplify(parse("cs_scale(mul(sub(close, open), -2.0))")).unwrap(),
+            parse("neg(cs_scale(sub(close, open)))")
+        );
+        assert_eq!(
+            simplify(parse("cs_zscore(safe_div(sub(close, open), -4.0))")).unwrap(),
+            parse("neg(cs_zscore(sub(close, open)))")
+        );
+        assert_eq!(
+            simplify(parse("cs_rank(safe_div(sub(close, open), 2.0))")).unwrap(),
+            parse("cs_rank(sub(close, open))")
+        );
+        // Negative scale inside cs_rank must NOT drop the negative sign.
+        assert_ne!(
+            simplify(parse("cs_rank(mul(-2.0, sub(close, open)))")).unwrap(),
+            parse("cs_rank(sub(close, open))")
+        );
+        assert_eq!(
+            simplify(parse("ts_mean(neg(sub(close, open)), 5)")).unwrap(),
+            parse("neg(ts_mean(sub(close, open), 5))")
+        );
+        assert_eq!(
+            simplify(parse("neg(neg(sub(close, open)))")).unwrap(),
+            parse("sub(close, open)")
+        );
+        assert_eq!(
+            simplify(parse("add(sub(close, open), sub(close, open))")).unwrap(),
+            parse("mul(2, sub(close, open))")
+        );
+
+        // Literal sign edge cases (float non-finite & zero).
+        assert_eq!(GpExpr::IntLit(0).literal_sign(), Some(0));
+        assert_eq!(
+            GpExpr::FloatLit((-5.0_f64).to_bits()).literal_sign(),
+            Some(-1)
+        );
+        assert_eq!(GpExpr::FloatLit(f64::NAN.to_bits()).literal_sign(), None);
+        assert_eq!(GpExpr::FloatLit(0.0_f64.to_bits()).literal_sign(), Some(0));
+        assert_eq!(
+            GpExpr::call(Op::Neg, vec![GpExpr::IntLit(3)]).literal_sign(),
+            Some(-1)
+        );
+    }
 }

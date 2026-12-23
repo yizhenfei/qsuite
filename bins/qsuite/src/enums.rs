@@ -51,6 +51,7 @@ cli_enum!(FactorSourceArg {
     Manual => "manual",
     Llm => "llm",
     Gru => "gru",
+    Gp => "gp",
 });
 
 cli_enum!(FactorSortArg {
@@ -257,6 +258,7 @@ mod tests {
         assert_enum_all_matches_variants::<FactorKindArg>(FactorKindArg::ALL);
         assert_enum_all_matches_variants::<FactorStatusArg>(FactorStatusArg::ALL);
         assert_enum_all_matches_variants::<FactorSourceArg>(FactorSourceArg::ALL);
+        assert!(FactorSourceArg::ALL.contains(&"gp"));
         assert_enum_all_matches_variants::<FactorSortArg>(FactorSortArg::ALL);
         assert_enum_all_matches_variants::<SortOrderArg>(SortOrderArg::ALL);
         assert_enum_all_matches_variants::<NeutralizeArg>(NeutralizeArg::ALL);

@@ -453,23 +453,41 @@ mod inner {
             out
         }
 
-        /// Checks whether an expression is a bare size/amount micro-cap trap.
+        /// Checks whether an expression is a bare size/amount/volume micro-cap trap.
         pub fn is_banned_bare_root(expr: &crate::GpExpr) -> bool {
             let mut cur = expr;
             loop {
                 match cur {
                     crate::GpExpr::Field(name) => {
-                        return matches!(name.as_str(), "cap" | "circ_cap" | "free_cap" | "amount");
+                        return matches!(
+                            name.as_str(),
+                            "cap" | "circ_cap" | "free_cap" | "amount" | "volume"
+                        );
                     }
                     crate::GpExpr::Call { op, args } if args.len() == 1 => match op.as_str() {
                         "neg"
                         | "abs"
+                        | "sign"
+                        | "log1p"
+                        | "sqrt"
                         | "cs_rank"
                         | "cs_zscore"
                         | "cs_scale"
                         | "cs_ind_neutralize_sector"
                         | "cs_ind_neutralize_industry"
                         | "cs_ind_neutralize_subindustry" => {
+                            cur = &args[0];
+                        }
+                        _ => return false,
+                    },
+                    crate::GpExpr::Call { op, args } if args.len() == 2 => match op.as_str() {
+                        "mul" if args[0].is_const_literal() => {
+                            cur = &args[1];
+                        }
+                        "mul" if args[1].is_const_literal() => {
+                            cur = &args[0];
+                        }
+                        "safe_div" if args[1].is_const_literal() => {
                             cur = &args[0];
                         }
                         _ => return false,
