@@ -452,11 +452,11 @@ mod inner {
         pub coverage_ratio: f64,
         pub max_tie_ratio: f64,
         pub ic_periods: usize,
-        pub rank_ic_mean: f64,
-        pub rank_ic_std: f64,
-        pub rank_ic_ann_ir: f64,
+        pub rank_ic_mean: Option<f64>,
+        pub rank_ic_std: Option<f64>,
+        pub rank_ic_ann_ir: Option<f64>,
         pub pos_subperiod_ratio: f64,
-        pub rank_autocorr_1d: f64,
+        pub rank_autocorr_1d: Option<f64>,
         pub viable: bool,
     }
 

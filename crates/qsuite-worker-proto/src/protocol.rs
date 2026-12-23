@@ -1286,6 +1286,30 @@ pub struct EvalGpBatchOutput {
     #[serde(skip)]
     pub blobs: Vec<u8>,
 }
+impl EvalGpBatchOutput {
+    /// Rejects non-finite floats before `serde_json` turns them into JSON `null`.
+    pub fn validate_metrics(&self) -> Result<(), ProtoError> {
+        for item in &self.items {
+            if let Ok(m) = &item.metrics
+                && ([m.coverage_ratio, m.max_tie_ratio, m.pos_subperiod_ratio]
+                    .into_iter()
+                    .any(|v| !v.is_finite())
+                    || [
+                        m.rank_ic_mean,
+                        m.rank_ic_std,
+                        m.rank_ic_ann_ir,
+                        m.rank_autocorr_1d,
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .any(|v| !v.is_finite()))
+            {
+                return Err(ProtoError::Invalid("non-finite GP fast metric"));
+            }
+        }
+        Ok(())
+    }
+}
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DedupCandidateSpec {
     pub candidate_pos: usize,
@@ -1402,7 +1426,43 @@ impl WorkerToMaster {
             None
         }
     }
+    /// Replaces non-finite telemetry/progress floats so `serde_json` never emits `null` for plain `f64` fields.
+    pub fn sanitize_non_finite_telemetry(&mut self) {
+        let fix_telemetry = |t: &mut WorkerTelemetry| {
+            if !t.remaining_core_secs.is_finite() || t.remaining_core_secs < 0.0 {
+                t.remaining_core_secs = 0.0;
+            }
+            t.request_progress.retain(|_, v| v.is_finite());
+        };
+        match self {
+            Self::Telemetry(t) => fix_telemetry(t),
+            Self::Response {
+                telemetry, stats, ..
+            } => {
+                fix_telemetry(telemetry);
+                if !stats.compute_core_secs.is_finite() || stats.compute_core_secs < 0.0 {
+                    stats.compute_core_secs = 0.0;
+                }
+            }
+            Self::Progress { fraction, .. } => {
+                *fraction = fraction.filter(|v| v.is_finite());
+            }
+            Self::Hello(_) | Self::Draining => {}
+        }
+    }
     pub fn encode(mut self) -> Result<Vec<u8>, ProtoError> {
+        self.sanitize_non_finite_telemetry();
+        if let Self::Response {
+            result: Ok(response),
+            ..
+        } = &self
+        {
+            match response {
+                ComputeResponse::GpBatchEvaluated(out) => out.validate_metrics()?,
+                ComputeResponse::Top5Screened(out) => out.validate_metrics()?,
+                _ => {}
+            }
+        }
         let blobs = self.attachments().map(std::mem::take).unwrap_or_default();
         encode_frame(&self, &[&blobs])
     }
@@ -1415,6 +1475,22 @@ impl WorkerToMaster {
         }
         Ok(msg)
     }
+}
+
+/// Best-effort extraction of `req_id` from a `WorkerToMaster::Response` frame that failed full decode.
+pub fn peek_worker_response_req_id(bytes: &[u8]) -> Option<u64> {
+    #[derive(Deserialize)]
+    struct Envelope {
+        #[serde(rename = "Response")]
+        response: Option<RespHeader>,
+    }
+    #[derive(Deserialize)]
+    struct RespHeader {
+        req_id: u64,
+    }
+    decode_frame::<Envelope>(bytes)
+        .ok()
+        .and_then(|(env, _)| env.response.map(|r| r.req_id))
 }
 
 fn default_cn_a_market() -> qsuite_core::MarketDomain {
@@ -3158,11 +3234,11 @@ fn eval_gp_batch_uses_binary_attachment_and_protocol_v28() {
                     coverage_ratio: 0.9,
                     max_tie_ratio: 0.1,
                     ic_periods: 80,
-                    rank_ic_mean: 0.03,
-                    rank_ic_std: 0.08,
-                    rank_ic_ann_ir: 1.5,
+                    rank_ic_mean: Some(0.03),
+                    rank_ic_std: Some(0.08),
+                    rank_ic_ann_ir: Some(1.5),
                     pos_subperiod_ratio: 0.67,
-                    rank_autocorr_1d: 0.85,
+                    rank_autocorr_1d: Some(0.85),
                     viable: true,
                 }),
                 fingerprint: Some(WireFingerprint {
@@ -3210,6 +3286,182 @@ fn eval_gp_batch_uses_binary_attachment_and_protocol_v28() {
             .unwrap(),
         fp_bytes
     );
+
+    // Optional missing GP metrics round-trip cleanly as JSON null -> None.
+    let missing_gp = |metrics: qsuite_factor_types::gp::GpFastMetrics| WorkerToMaster::Response {
+        req_id: 78,
+        telemetry: Default::default(),
+        stats: Default::default(),
+        result: Ok(ComputeResponse::GpBatchEvaluated(EvalGpBatchOutput {
+            meta: ContextMeta {
+                warmup_days: 0,
+                fp_config_hash: "fp_hash".into(),
+                panel_scope: "cn_a:test".into(),
+                expected_dims: (1, 1),
+            },
+            items: vec![EvalGpBatchItemResult {
+                key_id: 1,
+                metrics: Ok(metrics),
+                fingerprint: None,
+            }],
+            perf: Default::default(),
+            batch: Default::default(),
+            blobs: Vec::new(),
+        })),
+    };
+    let none_metrics = qsuite_factor_types::gp::GpFastMetrics {
+        coverage_ratio: 0.5,
+        max_tie_ratio: 0.2,
+        ic_periods: 0,
+        rank_ic_mean: None,
+        rank_ic_std: None,
+        rank_ic_ann_ir: None,
+        pos_subperiod_ratio: 0.0,
+        rank_autocorr_1d: None,
+        viable: false,
+    };
+    let none_frame = missing_gp(none_metrics.clone()).encode().unwrap();
+    let WorkerToMaster::Response {
+        result: Ok(ComputeResponse::GpBatchEvaluated(decoded_none)),
+        ..
+    } = WorkerToMaster::decode(&none_frame).unwrap()
+    else {
+        panic!("expected GpBatchEvaluated");
+    };
+    assert_eq!(
+        decoded_none.items[0].metrics.as_ref().unwrap(),
+        &none_metrics
+    );
+
+    // Non-finite floats in GpFastMetrics are rejected on encode rather than emitting JSON null for f64.
+    for bad in [
+        qsuite_factor_types::gp::GpFastMetrics {
+            coverage_ratio: f64::NAN,
+            ..none_metrics.clone()
+        },
+        qsuite_factor_types::gp::GpFastMetrics {
+            max_tie_ratio: f64::INFINITY,
+            ..none_metrics.clone()
+        },
+        qsuite_factor_types::gp::GpFastMetrics {
+            pos_subperiod_ratio: f64::NEG_INFINITY,
+            ..none_metrics.clone()
+        },
+        qsuite_factor_types::gp::GpFastMetrics {
+            rank_ic_mean: Some(f64::NAN),
+            ..none_metrics.clone()
+        },
+        qsuite_factor_types::gp::GpFastMetrics {
+            rank_ic_std: Some(f64::INFINITY),
+            ..none_metrics.clone()
+        },
+        qsuite_factor_types::gp::GpFastMetrics {
+            rank_ic_ann_ir: Some(f64::NAN),
+            ..none_metrics.clone()
+        },
+        qsuite_factor_types::gp::GpFastMetrics {
+            rank_autocorr_1d: Some(f64::NEG_INFINITY),
+            ..none_metrics.clone()
+        },
+    ] {
+        assert!(matches!(
+            missing_gp(bad).encode(),
+            Err(ProtoError::Invalid("non-finite GP fast metric"))
+        ));
+    }
+
+    // Non-finite telemetry/stats/progress floats are sanitized before encode so decode always succeeds.
+    let bad_telemetry = WorkerTelemetry {
+        remaining_core_secs: f64::INFINITY,
+        request_progress: BTreeMap::from([(1, f64::NAN), (2, 0.5)]),
+        ..Default::default()
+    };
+    let bad_stats = ChunkExecStats {
+        compute_core_secs: f64::NAN,
+        ..Default::default()
+    };
+    let resp_frame = WorkerToMaster::Response {
+        req_id: 79,
+        telemetry: bad_telemetry.clone(),
+        stats: bad_stats,
+        result: Ok(ComputeResponse::RoundFinalized),
+    }
+    .encode()
+    .unwrap();
+    let WorkerToMaster::Response {
+        telemetry: dec_t,
+        stats: dec_s,
+        ..
+    } = WorkerToMaster::decode(&resp_frame).unwrap()
+    else {
+        panic!("expected Response");
+    };
+    assert_eq!(dec_t.remaining_core_secs, 0.0);
+    assert_eq!(dec_t.request_progress, BTreeMap::from([(2, 0.5)]));
+    assert_eq!(dec_s.compute_core_secs, 0.0);
+
+    let prog_frame = WorkerToMaster::Progress {
+        req_id: 80,
+        stage: None,
+        done: 1,
+        total: 2,
+        line: "hi".into(),
+        fraction: Some(f64::INFINITY),
+    }
+    .encode()
+    .unwrap();
+    let WorkerToMaster::Progress { fraction, .. } = WorkerToMaster::decode(&prog_frame).unwrap()
+    else {
+        panic!("expected Progress");
+    };
+    assert_eq!(fraction, None);
+
+    // Malformed Response with JSON null in a plain f64 field still yields req_id via peek helper.
+    let malformed = encode_frame(
+        &serde_json::json!({
+            "Response": {
+                "req_id": 999,
+                "result": {
+                    "Ok": {
+                        "GpBatchEvaluated": {
+                            "meta": {
+                                "warmup_days": 0,
+                                "fp_config_hash": "h",
+                                "panel_scope": "s",
+                                "expected_dims": [1, 1]
+                            },
+                            "items": [{
+                                "key_id": 0,
+                                "metrics": {
+                                    "Ok": {
+                                        "coverage_ratio": null,
+                                        "max_tie_ratio": 0.0,
+                                        "ic_periods": 0,
+                                        "rank_ic_mean": null,
+                                        "rank_ic_std": null,
+                                        "rank_ic_ann_ir": null,
+                                        "pos_subperiod_ratio": 0.0,
+                                        "rank_autocorr_1d": null,
+                                        "viable": false
+                                    }
+                                },
+                                "fingerprint": null
+                            }],
+                            "perf": {},
+                            "batch": {}
+                        }
+                    }
+                },
+                "telemetry": serde_json::to_value(WorkerTelemetry::default()).unwrap(),
+                "stats": serde_json::to_value(ChunkExecStats::default()).unwrap(),
+            }
+        }),
+        &[],
+    )
+    .unwrap();
+    assert!(WorkerToMaster::decode(&malformed).is_err());
+    assert_eq!(peek_worker_response_req_id(&malformed), Some(999));
+    assert_eq!(peek_worker_response_req_id(b"corrupt"), None);
 }
 
 #[test]

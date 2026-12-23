@@ -543,11 +543,11 @@ pub fn execute_gp_run(
             coverage_ratio: 1.0,
             max_tie_ratio: 0.0,
             ic_periods: config.fitness.min_ic_periods,
-            rank_ic_mean: ir,
-            rank_ic_std: 1.0,
-            rank_ic_ann_ir: ir,
+            rank_ic_mean: Some(ir),
+            rank_ic_std: Some(1.0),
+            rank_ic_ann_ir: Some(ir),
             pos_subperiod_ratio: 1.0,
-            rank_autocorr_1d: entry.rank_autocorr_1d.unwrap_or(0.0),
+            rank_autocorr_1d: entry.rank_autocorr_1d,
             viable: true,
         });
         let gate_res = match (train_m.as_ref(), val_m) {
@@ -556,7 +556,7 @@ pub fn execute_gp_run(
         };
         match gate_res {
             Ok(()) => {
-                let val_icir = val_m.map_or(0.0, |v| v.rank_ic_ann_ir);
+                let val_icir = val_m.and_then(|v| v.rank_ic_ann_ir).unwrap_or(0.0);
                 survivors.push((idx, entry, val_icir));
             }
             Err(reason) => {
@@ -579,7 +579,7 @@ pub fn execute_gp_run(
                             ast_nodes: entry.individual.ast_nodes,
                             ast_depth: entry.individual.ast_depth,
                             train_icir: entry.train_icir,
-                            val_icir: val_m.map(|v| v.rank_ic_ann_ir),
+                            val_icir: val_m.and_then(|v| v.rank_ic_ann_ir),
                             rank_autocorr_1d: entry.rank_autocorr_1d,
                             max_range_corr: Some(entry.max_range_corr),
                             outcome: GpEliteOutcome::ValFailed,

@@ -57,11 +57,11 @@ output = "cs_zscore(ts_mean(amp, 5))"
                         coverage_ratio: 0.92,
                         max_tie_ratio: 0.05,
                         ic_periods: 300,
-                        rank_ic_mean: 0.025 + (i % 5) as f64 * 0.002,
-                        rank_ic_std: 0.08,
-                        rank_ic_ann_ir: base_ir,
+                        rank_ic_mean: Some(0.025 + (i % 5) as f64 * 0.002),
+                        rank_ic_std: Some(0.08),
+                        rank_ic_ann_ir: Some(base_ir),
                         pos_subperiod_ratio: 0.72,
-                        rank_autocorr_1d: 0.80,
+                        rank_autocorr_1d: Some(0.80),
                         viable: true,
                     }),
                     max_range_corr: (i % 10) as f64 * 0.07,
@@ -400,11 +400,11 @@ output = "-cs_rank(ts_decay_linear(spread, 10))"
             coverage_ratio: 0.90,
             max_tie_ratio: 0.05,
             ic_periods: 200,
-            rank_ic_mean: 0.03,
-            rank_ic_std: 0.08,
-            rank_ic_ann_ir: 2.0,
+            rank_ic_mean: Some(0.03),
+            rank_ic_std: Some(0.08),
+            rank_ic_ann_ir: Some(2.0),
             pos_subperiod_ratio: 0.70,
-            rank_autocorr_1d: 0.85,
+            rank_autocorr_1d: Some(0.85),
             viable: true,
         };
         let f_clean = compute_evo_fitness(&good, 10, 0.20, &cfg).unwrap();
@@ -418,24 +418,39 @@ output = "-cs_rank(ts_decay_linear(spread, 10))"
         low_cov.coverage_ratio = 0.50;
         assert!(compute_evo_fitness(&low_cov, 10, 0.20, &cfg).is_none());
 
+        let mut missing_ac = good.clone();
+        missing_ac.rank_autocorr_1d = None;
+        assert!(compute_evo_fitness(&missing_ac, 10, 0.20, &cfg).is_none());
+
+        let mut missing_std = good.clone();
+        missing_std.rank_ic_std = Some(f64::NAN);
+        assert!(compute_evo_fitness(&missing_std, 10, 0.20, &cfg).is_none());
+
         let split = GpSplitConfig::default();
         let val_ok = GpFastMetrics {
-            rank_ic_mean: 0.02,
-            rank_ic_ann_ir: 1.0,
+            rank_ic_mean: Some(0.02),
+            rank_ic_ann_ir: Some(1.0),
             ..good.clone()
         };
         assert!(check_evo_val_gate(&good, &val_ok, &split).is_ok());
 
+        let val_missing = GpFastMetrics {
+            rank_ic_mean: None,
+            rank_ic_ann_ir: None,
+            ..good.clone()
+        };
+        assert!(check_evo_val_gate(&good, &val_missing, &split).is_err());
+
         let val_flip = GpFastMetrics {
-            rank_ic_mean: -0.02,
-            rank_ic_ann_ir: -1.0,
+            rank_ic_mean: Some(-0.02),
+            rank_ic_ann_ir: Some(-1.0),
             ..good.clone()
         };
         assert!(check_evo_val_gate(&good, &val_flip, &split).is_err());
 
         let val_decay = GpFastMetrics {
-            rank_ic_mean: 0.005,
-            rank_ic_ann_ir: 0.4,
+            rank_ic_mean: Some(0.005),
+            rank_ic_ann_ir: Some(0.4),
             ..good
         };
         assert!(check_evo_val_gate(&good, &val_decay, &split).is_err());
