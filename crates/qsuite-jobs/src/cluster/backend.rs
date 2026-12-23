@@ -1989,6 +1989,59 @@ impl ClusterComputeBackend {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct ScreenWorkerRank {
+    untried: bool,
+    is_idle: bool,
+    has_free_threads: bool,
+    not_pressured: bool,
+    fits_cache: bool,
+    multi_thread: bool,
+    warm_exact: bool,
+    warm_delta: bool,
+    is_remote: bool,
+    effective_threads: usize,
+    reverse_active_threads: std::cmp::Reverse<usize>,
+    reverse_pending_load: std::cmp::Reverse<usize>,
+    reverse_worker_id: std::cmp::Reverse<u64>,
+}
+
+pub(super) fn rank_screen_worker(
+    wid: u64,
+    node: &Node,
+    untried: bool,
+    force_passthrough: bool,
+    warm_exact: bool,
+    warm_delta: bool,
+    fits_cache: bool,
+) -> ScreenWorkerRank {
+    let pending_load = node.pending.len();
+    let effective_threads = node.effective_threads();
+    let pending_threads: usize = node
+        .pending
+        .values()
+        .map(|p| p.load.map_or(1, |l| l.threads.max(1)))
+        .sum();
+    let active_threads = pending_threads.max(node.telemetry.busy_threads);
+    let is_idle = pending_load == 0 && node.telemetry.busy_threads == 0;
+    let has_free_threads = is_idle || active_threads < effective_threads;
+    ScreenWorkerRank {
+        untried,
+        is_idle,
+        has_free_threads,
+        not_pressured: !node.telemetry.memory_pressure,
+        fits_cache,
+        multi_thread: effective_threads > 1,
+        warm_exact: !force_passthrough && warm_exact && fits_cache,
+        warm_delta: !force_passthrough && warm_delta && fits_cache,
+        is_remote: node.remote(),
+        effective_threads,
+        reverse_active_threads: std::cmp::Reverse(active_threads),
+        reverse_pending_load: std::cmp::Reverse(pending_load),
+        reverse_worker_id: std::cmp::Reverse(wid),
+    }
+}
+
 fn run_until_cancelled<T>(
     mut cancel: watch::Receiver<bool>,
     stop: &AtomicBool,
@@ -2311,26 +2364,33 @@ impl KernelBackend for ClusterComputeBackend {
                                     && used.saturating_add(shard_info.shard.estimated_bytes)
                                         <= budget;
                                 let untried = !shard_info.tried_workers.contains(&wid);
-                                let pending_load = n.pending.len();
+                                let rank = rank_screen_worker(
+                                    wid,
+                                    n,
+                                    untried,
+                                    shard_info.force_passthrough,
+                                    warm_exact,
+                                    warm_delta,
+                                    fits_cache,
+                                );
                                 ranked.push((
                                     wid,
                                     n.hello.session_id.clone(),
                                     cached_rev,
                                     fits_cache,
-                                    (
-                                        warm_exact && fits_cache,
-                                        warm_delta && fits_cache,
-                                        untried,
-                                        fits_cache,
-                                        std::cmp::Reverse(pending_load),
-                                        std::cmp::Reverse(wid),
-                                    ),
+                                    rank,
                                 ));
                             }
-                            if let Some((wid, session_id, cached_rev, fits_cache, _)) =
+                            if let Some((wid, session_id, cached_rev, fits_cache, rank)) =
                                 ranked.into_iter().max_by_key(|x| x.4)
                             {
-                                Ok(Some((wid, session_id, cached_rev, fits_cache)))
+                                // Wait for an in-flight shard of this wave instead of pinning
+                                // another shard onto a saturated worker.
+                                if !rank.is_idle && !rank.has_free_threads && !inflight.is_empty() {
+                                    Ok(None)
+                                } else {
+                                    Ok(Some((wid, session_id, cached_rev, fits_cache)))
+                                }
                             } else if busy_workers.is_empty()
                                 && nodes.values().any(|n| n.usable(local))
                             {
