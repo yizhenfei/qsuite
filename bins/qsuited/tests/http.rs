@@ -5886,6 +5886,17 @@ async fn cli_ux_dry_run_backtest_groups_and_task_logs_http() {
     let t1 = bt_store
         .create_backtest_task(study, 2, None, strat.strategy.id, build_id, &req_p(1))
         .unwrap();
+    // Claim both synthetic tasks immediately so the background dispatcher cannot
+    // fail them on the dummy strategy source under slow instrumentation.
+    fstore
+        .write_tx(|tx| {
+            tx.execute(
+                "UPDATE tasks SET status='running' WHERE task_id IN (?1, ?2) AND status='queued'",
+                rusqlite::params![t0.id, t1.id],
+            )?;
+            Ok::<_, qsuite_factor_service::FactorServiceError>(())
+        })
+        .unwrap();
 
     // Generic task event log endpoint works on queued non-combine task too.
     fstore
@@ -6013,15 +6024,6 @@ async fn cli_ux_dry_run_backtest_groups_and_task_logs_http() {
             holdings_attribution: None,
         }
     };
-    fstore
-        .write_tx(|tx| {
-            tx.execute(
-                "UPDATE tasks SET status='running' WHERE task_id IN (?1, ?2) AND status='queued'",
-                rusqlite::params![t0.id, t1.id],
-            )?;
-            Ok::<_, qsuite_factor_service::FactorServiceError>(())
-        })
-        .unwrap();
     bt_store
         .save_and_complete_backtest_task(t0.id, "p0", make_run(0.10, 1.0))
         .unwrap();
@@ -6523,4 +6525,109 @@ fn __test_create_default(
 ) -> qsuite_factor_service::FactorRecord {
     let study_id = store.resolve_study(None).unwrap().id;
     __test_create_in_study(store, study_id, name, description, expr_toml, parents)
+}
+
+#[tokio::test]
+async fn factor_create_validation_check_with_arena_and_arena_factor_filters_http() {
+    let (_dir, _m, r) = fixture(None);
+
+    // Invalid watermark date -> 422.
+    let bad_wm = api(
+        &r,
+        Method::POST,
+        "/api/factors",
+        Some(json!({
+            "toml": "[steps]\noutput = 'close'",
+            "watermark": "not-a-date"
+        })),
+        StatusCode::UNPROCESSABLE_ENTITY,
+    )
+    .await;
+    assert!(
+        bad_wm["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("invalid watermark date"),
+        "{bad_wm}"
+    );
+
+    // Invalid market on POST /api/factors -> 400.
+    let bad_mkt = api(
+        &r,
+        Method::POST,
+        "/api/factors",
+        Some(json!({
+            "market": "mars",
+            "toml": "[steps]\noutput = 'close'"
+        })),
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+    assert_eq!(bad_mkt["error"]["code"], "invalid_market");
+
+    // Valid parent + valid watermark -> 201, child references parent id.
+    let parent = api(
+        &r,
+        Method::POST,
+        "/api/factors",
+        Some(json!({
+            "name": "p_base",
+            "toml": "[steps]\noutput = 'close'",
+            "watermark": "2024-06-30"
+        })),
+        StatusCode::CREATED,
+    )
+    .await;
+    let parent_id = parent["id"].as_i64().unwrap();
+    assert_eq!(parent["discovery_end_date"], "2024-06-30");
+
+    let child = api(
+        &r,
+        Method::POST,
+        "/api/factors",
+        Some(json!({
+            "name": "c_derived",
+            "toml": "[steps]\noutput = 'open'",
+            "watermark": "2024-05-01",
+            "parents": [parent_id.to_string()]
+        })),
+        StatusCode::CREATED,
+    )
+    .await;
+    assert_eq!(child["parent_ids"], json!([parent_id]));
+    assert_eq!(child["discovery_end_date"], "2024-06-30");
+
+    // Check against an existing mining arena resolves market from arena.
+    let arena_id = create_mining_arena(&r, "check_arena_http", "all-stock").await;
+    let checked = api(
+        &r,
+        Method::POST,
+        "/api/factors/check",
+        Some(json!({
+            "toml": "[steps]\noutput = 'high'",
+            "mining_arena": arena_id.to_string()
+        })),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(checked["ok"], true);
+    assert_eq!(checked["market"], "cn_a");
+
+    // Mining arena factors & rejections endpoints accept query filters cleanly.
+    let factors = get(
+        &r,
+        &format!("/api/mining-arenas/{arena_id}/factors?status=accepted&limit=20&offset=0"),
+    )
+    .await;
+    assert_eq!(factors["total"], 0);
+    assert_eq!(factors["items"].as_array().unwrap().len(), 0);
+    let rejections = get(
+        &r,
+        &format!(
+            "/api/mining-arenas/{arena_id}/rejections?origin=llm&reason=quality_failed&limit=20&offset=0"
+        ),
+    )
+    .await;
+    assert_eq!(rejections["total"], 0);
+    assert_eq!(rejections["items"].as_array().unwrap().len(), 0);
 }

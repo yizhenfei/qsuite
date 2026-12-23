@@ -2429,5 +2429,6 @@ fn rolling_factor_set_combine_and_holdout_continuation_e2e() {
     assert_eq!(slices_before, slices_after);
 }
 
+mod gp;
 mod gru;
 mod shard_checkpoint;

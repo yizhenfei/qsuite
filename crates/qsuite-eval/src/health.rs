@@ -506,4 +506,58 @@ mod tests {
             sparse_health.min_input_coverage
         );
     }
+
+    #[test]
+    fn x_health_handles_boolean_fields_empty_window_and_size_neutralize() {
+        use qsuite_factor::{BoolVal, BuiltinField, FieldSet};
+        let (mut view, _c) = fixture(6, 4);
+        let rows = view.panel.rows();
+        let cols = view.panel.securities.len();
+        let mut bool_data = vec![BoolVal::False; rows * cols];
+        // Make half the cells missing -> 50% coverage for boolean builtin field.
+        for t in 0..rows {
+            bool_data[t * cols] = BoolVal::Missing;
+            bool_data[t * cols + 1] = BoolVal::Missing;
+        }
+        view.panel.loaded.boolean.insert(
+            BuiltinField::IsSt,
+            ColumnBuffer::contiguous(bool_data, cols),
+        );
+        view.sim_context = Some(qsuite_data_engine::SimContextRequest {
+            neutralize: NeutralizeMode::SectorSize,
+            exec_price: crate::ExecPriceMode::Open,
+            decay: 1,
+            history_days: None,
+        });
+        view.obs_groups = vec![vec![1; cols]; 6];
+        let mut circ = vec![100.0; rows * cols];
+        for t in 0..rows {
+            circ[t * cols + 3] = f64::NAN;
+        }
+        view.panel
+            .loaded
+            .numeric
+            .insert(BuiltinField::CircCap, ColumnBuffer::contiguous(circ, cols));
+        let mut fields = FieldSet::new();
+        fields.insert(BuiltinField::IsSt);
+        let ctx = EvalContext(&view);
+        let signal = [1.0, 2.0, 3.0, 4.0].repeat(6);
+        let h = ctx.inspect_signal_x_health(&signal, 0, &fields).unwrap();
+        // Investable columns exclude index 3 (NaN CircCap); indices 0,1 are Missing, 2 is False -> 1/3.
+        assert!((h.min_input_coverage - (1.0 / 3.0)).abs() < 1e-12);
+
+        // warmup_days exceeding context maximum fails with InvalidConfig cleanly.
+        let empty = ctx.inspect_signal_x_health(&signal, 99, &fields);
+        assert!(matches!(empty, Err(EvalError::InvalidConfig(_))));
+
+        // Zero investable rows (all CircCap NaN) yields 0.0 min_input_coverage.
+        view.panel.loaded.numeric.insert(
+            BuiltinField::CircCap,
+            ColumnBuffer::contiguous(vec![f64::NAN; rows * cols], cols),
+        );
+        let none_inv = EvalContext(&view)
+            .inspect_signal_x_health(&signal, 0, &fields)
+            .unwrap();
+        assert_eq!(none_inv.min_input_coverage, 0.0);
+    }
 }

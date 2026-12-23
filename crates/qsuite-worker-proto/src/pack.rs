@@ -228,5 +228,100 @@ mod tests {
         assert_eq!(wire.encoding, FingerprintEncoding::Zlib);
         assert_eq!(wire.expanded_len, 4);
         assert_eq!(wire.unpack(attachments.as_bytes()).unwrap().data, raw);
+
+        // Invalid zlib header must be rejected before returning WireFingerprint.
+        let bad_bytes = b"not-zlib-at-all";
+        let bad_sha = write_blob(dir.path(), bad_bytes);
+        let bad_rec = FingerprintRecord {
+            blob_sha256: bad_sha,
+            ..rec.clone()
+        };
+        assert!(matches!(
+            pack_wire_fingerprint(&bad_rec, dir.path(), &mut attachments),
+            Err(ProtoError::Invalid("invalid zlib fingerprint header"))
+        ));
+
+        // Short blob fails header length guard (< 6 bytes).
+        let short_sha = write_blob(dir.path(), b"abc");
+        let short_rec = FingerprintRecord {
+            blob_sha256: short_sha,
+            ..rec
+        };
+        assert!(matches!(
+            pack_wire_fingerprint(&short_rec, dir.path(), &mut attachments),
+            Err(ProtoError::Invalid("invalid zlib fingerprint header"))
+        ));
+
+        // Builder capacity overflow returns TooLarge cleanly.
+        let mut tiny = BlobAttachmentBuilder::with_max_bytes(4);
+        let big = b"0123456789";
+        let big_sha = write_blob(dir.path(), big);
+        assert!(matches!(
+            tiny.attach_bytes(big_sha.as_str(), big),
+            Err(ProtoError::TooLarge)
+        ));
+
+        // Missing blob returns an error on Combine/GRU packing.
+        let missing_sha = BlobSha256::new("f".repeat(64)).unwrap();
+        let err = pack_wire_factor_source(
+            FactorSourceSpec::Combine {
+                factor_id: 2,
+                model_kind: qsuite_factor_types::combine::CombineModelKind::Linear,
+                preprocess: qsuite_factor_types::combine::FeaturePreprocess::None,
+                sampling: Default::default(),
+                signal_ema_halflife: None,
+                winsor_clip_sigma: None,
+                train_universe: "all-stock".into(),
+                train_benchmark: "000300.SH".into(),
+                train_min_list_days: 60,
+                input_exprs: Vec::new(),
+                extra_exprs: Vec::new(),
+                ts_norm_window: None,
+                ts_zscore_col_indices: Vec::new(),
+                model_blob_sha256: missing_sha,
+            },
+            dir.path(),
+            &mut attachments,
+        );
+        assert!(err.is_err());
+
+        // Invalid train_universe / train_benchmark in Combine & Gru specs return ProtoError::Config.
+        let dummy_sha = write_blob(dir.path(), b"dummy-model");
+        let bad_univ = pack_wire_factor_source(
+            FactorSourceSpec::Combine {
+                factor_id: 3,
+                model_kind: qsuite_factor_types::combine::CombineModelKind::Linear,
+                preprocess: qsuite_factor_types::combine::FeaturePreprocess::None,
+                sampling: Default::default(),
+                signal_ema_halflife: None,
+                winsor_clip_sigma: None,
+                train_universe: "not-a-universe".into(),
+                train_benchmark: "000300.SH".into(),
+                train_min_list_days: 60,
+                input_exprs: Vec::new(),
+                extra_exprs: Vec::new(),
+                ts_norm_window: None,
+                ts_zscore_col_indices: Vec::new(),
+                model_blob_sha256: dummy_sha.clone(),
+            },
+            dir.path(),
+            &mut attachments,
+        );
+        assert!(matches!(bad_univ, Err(ProtoError::Config(_))));
+        let bad_gru_bench = pack_wire_factor_source(
+            FactorSourceSpec::Gru {
+                factor_id: 4,
+                spec_hash: "sh".into(),
+                train_universe: "all-stock".into(),
+                train_benchmark: "bad-bench".into(),
+                train_min_list_days: 60,
+                gru_config: qsuite_factor_types::gru::GruTrainConfig::default(),
+                extra_factors: Vec::new(),
+                model_blob_sha256: dummy_sha,
+            },
+            dir.path(),
+            &mut attachments,
+        );
+        assert!(matches!(bad_gru_bench, Err(ProtoError::Config(_))));
     }
 }

@@ -2102,3 +2102,96 @@ fn data_commands_handle_no_wait_overwrite_and_errors() {
     assert!(String::from_utf8_lossy(&out2.stdout).contains("chunk 0 SHA-256 mismatch"));
     assert!(!bad_ms_out.exists());
 }
+
+#[test]
+fn gp_and_mining_arena_rejection_cli_commands() {
+    let m = Mock::new();
+    let cfg_path = m.path("gp.toml");
+    fs::write(
+        &cfg_path,
+        "[evolution]\ngenerations = 2\npopulation_size = 6\n",
+    )
+    .unwrap();
+
+    // gp list (scoped & global), show, pause, resume, cancel
+    let (listed, _) = m.run(
+        "gp list --arena r1 --status running",
+        vec![(
+            "GET /mining-arenas/r1/gp-runs?status=running",
+            json!([{"task_id": 7}]),
+        )],
+    );
+    assert_eq!(listed[0]["task_id"], 7);
+    let (listed_all, _) = m.run("gp list", vec![("GET /gp-runs", json!([{"task_id": 8}]))]);
+    assert_eq!(listed_all[0]["task_id"], 8);
+    let (shown, _) = m.run(
+        "gp show 7 --arena r1",
+        vec![("GET /mining-arenas/r1/gp-runs/7", json!({"task_id": 7}))],
+    );
+    assert_eq!(shown["task_id"], 7);
+    let (paused, _) = m.run(
+        "gp pause 7 --arena r1",
+        vec![(
+            "POST /mining-arenas/r1/gp-runs/7/pause",
+            json!({"status": "pausing"}),
+        )],
+    );
+    assert_eq!(paused["status"], "pausing");
+    let (resumed, _) = m.run(
+        "gp resume 7 --arena r1",
+        vec![(
+            "POST /mining-arenas/r1/gp-runs/7/resume",
+            json!({"status": "running"}),
+        )],
+    );
+    assert_eq!(resumed["status"], "running");
+    let (cancelled, _) = m.run(
+        "gp cancel 7 --arena r1",
+        vec![(
+            "POST /mining-arenas/r1/gp-runs/7/cancel",
+            json!({"status": "cancelled"}),
+        )],
+    );
+    assert_eq!(cancelled["status"], "cancelled");
+
+    // gp start with --config, --name, --seed-mode, --field-groups, --generations, --population
+    let (started, bodies) = m.run(
+        &format!(
+            "gp start --arena r1 --config {} --name g1 --seed-mode random --field-groups price,volume --generations 3 --population 12",
+            cfg_path.display()
+        ),
+        vec![("POST /mining-arenas/r1/gp-runs", json!({"task_id": 9}))],
+    );
+    assert_eq!(started["task_id"], 9);
+    assert_eq!(bodies[0]["name"], "g1");
+    assert_eq!(bodies[0]["config"]["evolution"]["generations"], 3);
+    assert_eq!(bodies[0]["config"]["evolution"]["population_size"], 12);
+    assert_eq!(bodies[0]["config"]["seed"]["mode"], "random");
+    assert_eq!(
+        bodies[0]["config"]["space"]["field_groups"],
+        json!(["price", "volume"])
+    );
+
+    // mining-arena rejections with filters
+    let (rejs, _) = m.run(
+        "mining-arena rejections r1 --origin gp --reason quality_failed --limit 10 --offset 5",
+        vec![(
+            "GET /mining-arenas/r1/rejections?limit=10&offset=5&origin=gp&reason=quality_failed",
+            json!({"total": 1, "items": [{"candidate_id": 42}]}),
+        )],
+    );
+    assert_eq!(rejs["total"], 1);
+    assert_eq!(rejs["items"][0]["candidate_id"], 42);
+
+    // factor eval rejects mutually exclusive --arena and --segment locally
+    let (err, _) = m.execute(
+        m.cli("factor eval 1 --arena r1 --segment 1"),
+        vec![],
+        "secret",
+        false,
+    );
+    assert!(
+        err.as_str().unwrap().contains("mutually exclusive"),
+        "{err}"
+    );
+}

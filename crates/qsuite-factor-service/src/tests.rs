@@ -10924,3 +10924,1004 @@ fn six_facade_handles_cover_all_domain_boundaries() {
     let _ = sync.estimate_study_seed_candidates(study.id).unwrap();
     let _ = sync.list_study_seed_runs(study.id, 10).unwrap();
 }
+
+#[test]
+fn facade_registry_and_sync_port_contract() {
+    let f = Fixture::new();
+    let svc = &f.store;
+    let market = qsuite_core::MarketDomain::CnA;
+    let registry = svc.registry();
+    let sync = svc.sync_export();
+    let studies = svc.studies();
+
+    let study = studies.resolve(None).unwrap();
+    let checked = qsuite_factor::compile_expr(market, "[steps]\noutput='close'").unwrap();
+    let created = svc
+        .write_tx(|tx| {
+            let outcome = FactorRegistry::create_factor_in(
+                tx,
+                CreateFactorCmd {
+                    market,
+                    name: Some("reg_base"),
+                    description: Some("initial"),
+                    definition: FactorDefinition::Expr {
+                        checked: &checked,
+                        parents: &[],
+                    },
+                    origin: FactorCreateOrigin::Manual {
+                        watermark: Some("2024-06-30".parse().unwrap()),
+                    },
+                    on_duplicate: DuplicatePolicy::RejectExisting,
+                },
+            )?;
+            let matched = FactorRegistry::check_expr_presence_in(tx, market, &checked)?;
+            let ids = match outcome {
+                CreateFactorOutcome::Created { factor } => vec![factor.id],
+                CreateFactorOutcome::ReusedExisting { factor, .. } => vec![factor.id],
+            };
+            let listed = FactorRegistry::list_factors_by_ids_in(tx, market, &ids, None)?;
+            let updated = FactorRegistry::update_factor_meta_in(
+                tx,
+                ids[0],
+                FactorMetaPatch {
+                    name: Some(Some("reg_renamed")),
+                    description: Some(Some("updated desc")),
+                },
+            )?;
+            Ok::<_, FactorServiceError>((matched, listed, updated))
+        })
+        .unwrap();
+    assert_eq!(created.0.unwrap().factor_id, created.2.id);
+    assert_eq!(created.1.len(), 1);
+    assert_eq!(created.2.name.as_deref(), Some("reg_renamed"));
+    assert_eq!(created.2.description.as_deref(), Some("updated desc"));
+
+    let full = registry.get_factor_full_detail("reg_renamed").unwrap();
+    assert_eq!(full.factor.id, created.2.id);
+    assert_eq!(full.evals.len(), 0);
+
+    let cand_checked = qsuite_factor::compile_expr(market, "[steps]\noutput='volume'").unwrap();
+    let c1 = registry
+        .save_expr_candidate(SaveExprCandidateCmd {
+            market,
+            checked: &cand_checked,
+            source: "llm",
+            source_model: Some("m1"),
+            hypothesis: Some("hyp"),
+            generated_end_date: Some("2024-06-30".parse().unwrap()),
+        })
+        .unwrap();
+    let c2 = svc
+        .write_tx(|tx| {
+            FactorRegistry::save_expr_candidate_in(
+                tx,
+                SaveExprCandidateCmd {
+                    market,
+                    checked: &cand_checked,
+                    source: "llm",
+                    source_model: Some("m1"),
+                    hypothesis: Some("hyp2"),
+                    generated_end_date: Some("2024-03-31".parse().unwrap()),
+                },
+            )
+        })
+        .unwrap();
+    assert_eq!(c1, c2);
+    let unpromoted = registry
+        .list_unpromoted_candidates(market, Some("2024-04-01".parse().unwrap()), None, 10)
+        .unwrap();
+    assert_eq!(unpromoted.len(), 1);
+    assert_eq!(
+        unpromoted[0].generated_end_date.as_deref(),
+        Some("2024-03-31")
+    );
+
+    // Attach via StudyService and test FactorSyncPort segment & seed run helpers.
+    let attached = studies
+        .attach_factor(study.id, created.2.id, StudyFactorOrigin::Manual)
+        .unwrap();
+    assert_eq!(attached.id, created.2.id);
+    let seg_spec = sync
+        .get_factor_source_spec_for_study_segment(created.2.id, study.id, study.current_segment_seq)
+        .unwrap();
+    assert!(matches!(
+        seg_spec,
+        qsuite_factor_types::FactorSourceSpec::Expr { factor_id, .. } if factor_id == created.2.id
+    ));
+    let seed_run = sync
+        .create_study_seed_run(Some(&study.id.to_string()), &StudySeedOptions::default())
+        .unwrap();
+    assert_eq!(
+        sync.get_study_seed_run(seed_run.id).unwrap().id,
+        seed_run.id
+    );
+    assert_eq!(sync.list_study_seed_runs(study.id, 10).unwrap().len(), 1);
+}
+
+#[test]
+fn facade_arenas_and_evals_contract() {
+    let f = Fixture::new();
+    let svc = &f.store;
+    let market = qsuite_core::MarketDomain::CnA;
+    let arenas = svc.arenas();
+    let evals = svc.evals();
+
+    let (arena, resolved) = svc
+        .write_tx(|tx| {
+            let a = MiningArenaService::create_in(
+                tx,
+                CreateMiningArenaInput {
+                    market: "cn_a",
+                    bar_interval: "1d",
+                    fee_bps: 0.0,
+                    name: "fac_arena",
+                    description: "d1",
+                    universe: "all-stock",
+                    benchmark: "000300.SH",
+                    min_list_days: 60,
+                    neutralize: "sector",
+                    exec_price: "open",
+                    start_date: "2024-01-01",
+                    end_date: "2024-12-31",
+                },
+            )?;
+            let r = MiningArenaService::resolve_in(tx, "fac_arena")?;
+            Ok::<_, FactorServiceError>((a, r))
+        })
+        .unwrap();
+    assert_eq!(arena.id, resolved.id);
+
+    let updated = arenas
+        .update(
+            "fac_arena",
+            UpdateMiningArenaInput {
+                description: Some("d2"),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(updated.arena.description, "d2");
+
+    let (upd_id, cancelled_ids) = svc
+        .write_tx(|tx| {
+            MiningArenaService::update_in(
+                tx,
+                "fac_arena",
+                UpdateMiningArenaInput {
+                    description: Some("d3"),
+                    ..Default::default()
+                },
+            )
+        })
+        .unwrap();
+    assert_eq!(upd_id, arena.id);
+    assert!(cancelled_ids.is_empty());
+
+    let checked = qsuite_factor::compile_expr(market, "[steps]\noutput='high'").unwrap();
+    let rej_checked = qsuite_factor::compile_expr(market, "[steps]\noutput='low'").unwrap();
+    let dummy_rec = svc
+        .registry()
+        .create_factor(CreateFactorCmd {
+            market,
+            name: Some("eval_dummy"),
+            description: None,
+            definition: FactorDefinition::Expr {
+                checked: &qsuite_factor::compile_expr(market, "[steps]\noutput='vwap'").unwrap(),
+                parents: &[],
+            },
+            origin: FactorCreateOrigin::Manual { watermark: None },
+            on_duplicate: DuplicatePolicy::RejectExisting,
+        })
+        .unwrap();
+    let dummy_id = match dummy_rec {
+        CreateFactorOutcome::Created { factor } => factor.id,
+        CreateFactorOutcome::ReusedExisting { factor, .. } => factor.id,
+    };
+    let mut ev = report(
+        &svc.registry()
+            .get_factor_full_detail("eval_dummy")
+            .unwrap()
+            .factor,
+        "all-stock",
+    );
+    ev.expr_hash = checked.expr_hash.clone();
+    ev.config.start_date = "2024-01-01".parse().unwrap();
+    ev.config.end_date = "2024-12-31".parse().unwrap();
+    ev.config.data_latest_date = "2024-12-31".parse().unwrap();
+
+    let (mined, rej_id, matches_in, got_in, gen_in, acc_in, updated_st) = svc
+        .write_tx(|tx| {
+            let m = MiningArenaService::save_mined_factor_in(
+                tx,
+                SaveMinedFactorCmd {
+                    arena_id: arena.id,
+                    factor: CreateFactorCmd {
+                        market,
+                        name: Some("mined_fac"),
+                        description: None,
+                        definition: FactorDefinition::Expr {
+                            checked: &checked,
+                            parents: &[],
+                        },
+                        origin: FactorCreateOrigin::Mined {
+                            source: MinedFactorSource::Gp,
+                            source_model: None,
+                            arena_id: arena.id,
+                        },
+                        on_duplicate: DuplicatePolicy::ReuseOriented,
+                    },
+                    eval: EvalReportPayload::CrossSectional(&ev),
+                    fingerprint: None,
+                    status: MiningArenaFactorStatus::Rejected,
+                    status_note: Some("init"),
+                },
+            )?;
+            let r_id = MiningArenaService::save_rejected_candidate_in(
+                tx,
+                SaveArenaRejectionCmd {
+                    arena_id: arena.id,
+                    checked: &rej_checked,
+                    origin: ArenaRejectionOrigin::Gp,
+                    source_model: None,
+                    hypothesis: None,
+                    reason: ArenaRejectReason::QualityFailed,
+                    summary_json: "{}",
+                },
+            )?;
+            let hits = MiningArenaService::check_candidates_in(tx, arena.id, &[&checked], false)?;
+            let got = MiningArenaService::get_factor_in(tx, arena.id, &m.factor.id.to_string())?;
+            let st = MiningArenaService::update_factor_status_in(
+                tx,
+                arena.id,
+                m.factor.id,
+                MiningArenaFactorStatus::Accepted,
+                Some("ok"),
+                Some("mined_fac_acc"),
+            )?;
+            let g = MiningArenaService::accepted_generation_in(tx, arena.id)?;
+            let a = MiningArenaService::is_factor_accepted_in(tx, arena.id, m.factor.id)?;
+            Ok::<_, FactorServiceError>((m, r_id, hits, got, g, a, st))
+        })
+        .unwrap();
+    assert!(rej_id > 0);
+    assert!(matches!(
+        matches_in[0],
+        Some(ArenaCandidateMatch::InArena { factor_id, .. }) if factor_id == mined.factor.id
+    ));
+    assert_eq!(got_in.id, mined.factor.id);
+    assert_eq!(updated_st.name.as_deref(), Some("mined_fac_acc"));
+    assert!(gen_in >= 1);
+    assert!(acc_in);
+
+    arenas
+        .update_factor_status(
+            "fac_arena",
+            &mined.factor.id.to_string(),
+            MiningArenaFactorStatus::Accepted,
+            Some("reaffirmed"),
+        )
+        .unwrap();
+    let page = arenas
+        .list_factors("fac_arena", &ListMiningArenaFactorsQuery::default())
+        .unwrap();
+    assert_eq!(page.total, 1);
+    assert_eq!(page.items[0].factor_id, mined.factor.id);
+
+    // FactorEvalArchive compressed + raw fingerprint write paths and detail helpers.
+    let fp = fingerprint("fac-fp-1");
+    let expected_sha =
+        FactorService::prepare_fingerprint_blob_in(&f.dir.join("fp_src"), &fp).unwrap();
+    let blob_bytes = std::fs::read(
+        qsuite_storage::blobs::blob_path(&f.dir.join("fp_src"), &expected_sha).unwrap(),
+    )
+    .unwrap();
+    let compressed = qsuite_factor_types::eval::CompressedFingerprint {
+        fp_config_hash: fp.fp_config_hash,
+        data_latest_date: fp.data_latest_date,
+        start_date: fp.start_date,
+        end_date: fp.end_date,
+        universe: fp.universe,
+        neutralize: fp.neutralize,
+        sample_days: fp.sample_days,
+        security_count: fp.security_count,
+        coverage_ratio: fp.coverage_ratio,
+        expanded_len: fp.data.len(),
+        blob_sha256: expected_sha.clone(),
+        blob_bytes,
+    };
+    let stored_sha = evals
+        .prepare_verified_zlib_blob(&compressed.blob_bytes, &expected_sha)
+        .unwrap();
+    assert_eq!(stored_sha, expected_sha);
+    evals
+        .upsert_compressed_fingerprints(&[(mined.factor.id, &compressed)])
+        .unwrap();
+    svc.write_tx(|tx| {
+        FactorEvalArchive::write_compressed_fingerprints_in(
+            tx,
+            &[(dummy_id, &compressed, &stored_sha)],
+        )?;
+        let raw_fp = PreparedRawFingerprint {
+            factor_id: dummy_id,
+            fp_config_hash: "fac-fp-raw",
+            data_latest_date: "2024-12-31",
+            start_date: "2024-01-01",
+            end_date: "2024-12-31",
+            universe: "all-stock",
+            neutralize: "sector",
+            sample_days: compressed.sample_days,
+            security_count: compressed.security_count,
+            coverage_ratio: compressed.coverage_ratio,
+            blob_sha256: &stored_sha,
+        };
+        FactorEvalArchive::write_prepared_raw_fingerprints_in(tx, &[raw_fp])
+    })
+    .unwrap();
+    let meta = arenas
+        .list_accepted_fingerprints(
+            arena.id,
+            "fac-fp-1",
+            (compressed.sample_days, compressed.security_count),
+            0,
+            10,
+        )
+        .unwrap();
+    assert_eq!(meta.len(), 1);
+    assert_eq!(meta[0].factor_id, mined.factor.id);
+    assert_eq!(
+        evals.get_factor_detail("eval_dummy").unwrap().factor.id,
+        dummy_id
+    );
+}
+
+#[test]
+fn facade_curation_and_studies_contract() {
+    let f = Fixture::new();
+    let svc = &f.store;
+    let market = qsuite_core::MarketDomain::CnA;
+    let curation = svc.curation();
+    let studies = svc.studies();
+
+    let s_list = studies.list_templates().unwrap();
+    assert!(!s_list.is_empty());
+    let segs = vec![
+        StudySegmentInput {
+            name: "s1".into(),
+            start_date: "2024-01-01".into(),
+            end_date: Some("2024-06-30".into()),
+        },
+        StudySegmentInput {
+            name: "s2".into(),
+            start_date: "2024-07-01".into(),
+            end_date: None,
+        },
+    ];
+    let phases = vec![
+        StudyPhaseBinding {
+            phase_kind: PhaseKind::FactorScreening,
+            segment_seq: 1,
+        },
+        StudyPhaseBinding {
+            phase_kind: PhaseKind::FactorCombine,
+            segment_seq: 2,
+        },
+    ];
+    let st = studies
+        .create(CreateStudyInput {
+            market: "cn_a",
+            bar_interval: "1d",
+            fee_bps: 0.0,
+            name: "fac_study",
+            description: "d1",
+            universe: "all-stock",
+            benchmark: "000300.SH",
+            min_list_days: 60,
+            neutralize: "sector",
+            exec_price: "open",
+            segments: &segs,
+            phases: &phases,
+            ignore_discovery_watermark: false,
+            holdout_policy: HoldoutCombinePolicy::default(),
+            set_default: false,
+        })
+        .unwrap();
+    assert_eq!(
+        studies
+            .resolve_for_market(Some("fac_study"), Some("cn_a"))
+            .unwrap()
+            .id,
+        st.id
+    );
+    assert_eq!(studies.get_detail("fac_study").unwrap().study.id, st.id);
+    assert!(
+        studies
+            .list(&ListStudiesQuery::default())
+            .unwrap()
+            .items
+            .iter()
+            .any(|i| i.study.id == st.id)
+    );
+    assert!(
+        studies
+            .list_page(&ListStudiesQuery::default())
+            .unwrap()
+            .total
+            >= 2
+    );
+    let updated_st = studies
+        .update(
+            "fac_study",
+            UpdateStudyInput {
+                description: Some("d2"),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(updated_st.description, "d2");
+    assert_eq!(studies.set_default("fac_study").unwrap().id, st.id);
+
+    let checked = qsuite_factor::compile_expr(market, "[steps]\noutput='close'").unwrap();
+    let fid = match svc
+        .registry()
+        .create_factor(CreateFactorCmd {
+            market,
+            name: Some("cur_fac"),
+            description: None,
+            definition: FactorDefinition::Expr {
+                checked: &checked,
+                parents: &[],
+            },
+            origin: FactorCreateOrigin::Manual { watermark: None },
+            on_duplicate: DuplicatePolicy::RejectExisting,
+        })
+        .unwrap()
+    {
+        CreateFactorOutcome::Created { factor } => factor.id,
+        CreateFactorOutcome::ReusedExisting { factor, .. } => factor.id,
+    };
+    svc.write_tx(|tx| StudyService::attach_factor_in(tx, st.id, fid, StudyFactorOrigin::Manual))
+        .unwrap();
+    assert_eq!(
+        studies
+            .list_factors(&ListFactorsQuery {
+                study_id: Some(st.id),
+                ..Default::default()
+            })
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        studies
+            .list_factors_page(&ListFactorsQuery {
+                study_id: Some(st.id),
+                ..Default::default()
+            })
+            .unwrap()
+            .total,
+        1
+    );
+    assert_eq!(
+        studies
+            .get_factor_detail(Some(st.id), "cur_fac")
+            .unwrap()
+            .factor
+            .id,
+        fid
+    );
+    let advanced = studies.advance("fac_study").unwrap();
+    assert_eq!(advanced.current_segment_seq, 2);
+
+    // FactorCurationService lifecycle
+    assert_eq!(curation.stats().unwrap().total_expr_factors, 1);
+    let owned = curation
+        .start_owned_run(market, CurationRunMode::Incremental, None)
+        .unwrap();
+    assert_eq!(owned.status, CurationRunStatus::Running);
+    svc.write_tx(|tx| {
+        let n = FactorCurationService::fail_running_runs_in(tx, "restart test")?;
+        assert_eq!(n, 1);
+        Ok::<_, FactorServiceError>(())
+    })
+    .unwrap();
+    let r2 = curation.start_run(CurationRunMode::Incremental).unwrap();
+    curation.fail_run(r2.id, "manual fail").unwrap();
+    assert_eq!(
+        curation.get_run(r2.id).unwrap().status,
+        CurationRunStatus::Failed
+    );
+    let r3 = curation.start_run(CurationRunMode::Incremental).unwrap();
+    svc.write_tx(|tx| FactorCurationService::fail_run_in(tx, r3.id, "tx fail"))
+        .unwrap();
+    assert_eq!(
+        curation.get_run(r3.id).unwrap().status,
+        CurationRunStatus::Failed
+    );
+    let task_run = svc
+        .write_tx(|tx| {
+            let tid = qsuite_storage::tasks::TaskStore::create_task_in(
+                tx,
+                qsuite_storage::tasks::TaskKind::Curation,
+                "cur",
+                None,
+                qsuite_storage::tasks::TaskPriority::Normal,
+                None,
+                "2026-01-01T00:00:00Z",
+            )?;
+            tx.execute("INSERT INTO curation_tasks(task_id) VALUES (?1)", [tid])?;
+            FactorCurationService::start_run_for_task_in(
+                tx,
+                tid,
+                market,
+                CurationRunMode::FullRebuild,
+            )
+        })
+        .unwrap();
+    assert_eq!(task_run.status, CurationRunStatus::Running);
+    curation.fail_run(task_run.id, "done").unwrap();
+    let _ = curation
+        .set_override("cur_fac", Some(CurationOverride::ForceKeep))
+        .unwrap();
+    assert_eq!(
+        curation
+            .get_factor_curation("cur_fac")
+            .unwrap()
+            .unwrap()
+            .manual_override,
+        Some(CurationOverride::ForceKeep)
+    );
+    svc.write_tx(|tx| FactorCurationService::reset_in(tx, Some(market)))
+        .unwrap();
+    curation.reset_for_full_rebuild().unwrap();
+    assert_eq!(
+        curation
+            .get_factor_curation("cur_fac")
+            .unwrap()
+            .unwrap()
+            .manual_override,
+        Some(CurationOverride::ForceKeep)
+    );
+    let session = curation.research_session(true).unwrap();
+    assert!(matches!(
+        session.sync_study(st.id),
+        Err(FactorServiceError::StudyBoundaryViolation(_))
+    ));
+}
+
+#[test]
+fn register_and_arena_validation_error_paths() {
+    let f = Fixture::new();
+    let svc = &f.store;
+    let cn = qsuite_core::MarketDomain::CnA;
+    let crypto = qsuite_core::MarketDomain::Crypto;
+    let checked_cn = qsuite_factor::compile_expr(cn, "[steps]\noutput='close'").unwrap();
+    let checked_crypto = qsuite_factor::compile_expr(crypto, "[steps]\noutput='close'").unwrap();
+
+    // check_expr_presence market mismatch
+    assert!(matches!(
+        svc.check_expr_presence(crypto, &checked_cn),
+        Err(FactorServiceError::InvalidInput(_))
+    ));
+    // list_factors_by_ids empty / missing / wrong market / watermark bound
+    assert!(svc.list_factors_by_ids(cn, &[], None).unwrap().is_empty());
+    assert!(matches!(
+        svc.list_factors_by_ids(cn, &[99999], None),
+        Err(FactorServiceError::NotFound(_))
+    ));
+    let cn_arena = svc
+        .create_mining_arena(CreateMiningArenaInput {
+            market: "cn_a",
+            bar_interval: "1d",
+            fee_bps: 0.0,
+            name: "err_cn_arena",
+            description: "",
+            universe: "all-stock",
+            benchmark: "000300.SH",
+            min_list_days: 60,
+            neutralize: "sector",
+            exec_price: "open",
+            start_date: "2024-01-01",
+            end_date: "2024-06-30",
+        })
+        .unwrap();
+    let crypto_arena = svc
+        .create_mining_arena(CreateMiningArenaInput {
+            market: "crypto",
+            bar_interval: "1h",
+            fee_bps: 5.0,
+            name: "err_crypto_arena",
+            description: "",
+            universe: "BTCUSDT-PERP.BINANCE",
+            benchmark: "BTCUSDT.BINANCE",
+            min_list_days: 0,
+            neutralize: "none",
+            exec_price: "open",
+            start_date: "2024-01-01",
+            end_date: "2024-06-30",
+        })
+        .unwrap();
+
+    // create_factor origin & market mismatch errors
+    let bad_manual_mkt = svc.create_factor(CreateFactorCmd {
+        market: crypto,
+        name: None,
+        description: None,
+        definition: FactorDefinition::Expr {
+            checked: &checked_cn,
+            parents: &[],
+        },
+        origin: FactorCreateOrigin::Manual { watermark: None },
+        on_duplicate: DuplicatePolicy::RejectExisting,
+    });
+    assert!(matches!(
+        bad_manual_mkt,
+        Err(FactorServiceError::InvalidInput(_))
+    ));
+    let bad_expr_gru = svc.create_factor(CreateFactorCmd {
+        market: cn,
+        name: None,
+        description: None,
+        definition: FactorDefinition::Expr {
+            checked: &checked_cn,
+            parents: &[],
+        },
+        origin: FactorCreateOrigin::Mined {
+            source: MinedFactorSource::Gru,
+            source_model: None,
+            arena_id: cn_arena.id,
+        },
+        on_duplicate: DuplicatePolicy::ReuseOriented,
+    });
+    assert!(matches!(
+        bad_expr_gru,
+        Err(FactorServiceError::InvalidInput(_))
+    ));
+    let bad_mined_arena_mkt = svc.create_factor(CreateFactorCmd {
+        market: cn,
+        name: None,
+        description: None,
+        definition: FactorDefinition::Expr {
+            checked: &checked_cn,
+            parents: &[],
+        },
+        origin: FactorCreateOrigin::Mined {
+            source: MinedFactorSource::Llm,
+            source_model: None,
+            arena_id: crypto_arena.id,
+        },
+        on_duplicate: DuplicatePolicy::ReuseOriented,
+    });
+    assert!(matches!(
+        bad_mined_arena_mkt,
+        Err(FactorServiceError::InvalidInput(_))
+    ));
+    let bad_parent_missing = svc.create_factor(CreateFactorCmd {
+        market: cn,
+        name: None,
+        description: None,
+        definition: FactorDefinition::Expr {
+            checked: &checked_cn,
+            parents: &[99999],
+        },
+        origin: FactorCreateOrigin::Manual { watermark: None },
+        on_duplicate: DuplicatePolicy::RejectExisting,
+    });
+    assert!(matches!(
+        bad_parent_missing,
+        Err(FactorServiceError::NotFound(_))
+    ));
+
+    // Create valid CN factor with late watermark -> reject cross-market parent & arena bound & study bound.
+    let late_id = match svc
+        .create_factor(CreateFactorCmd {
+            market: cn,
+            name: Some("late_wm"),
+            description: None,
+            definition: FactorDefinition::Expr {
+                checked: &checked_cn,
+                parents: &[],
+            },
+            origin: FactorCreateOrigin::Manual {
+                watermark: Some("2025-12-31".parse().unwrap()),
+            },
+            on_duplicate: DuplicatePolicy::RejectExisting,
+        })
+        .unwrap()
+    {
+        CreateFactorOutcome::Created { factor } => factor.id,
+        CreateFactorOutcome::ReusedExisting { factor, .. } => factor.id,
+    };
+    assert!(matches!(
+        svc.list_factors_by_ids(crypto, &[late_id], None),
+        Err(FactorServiceError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        svc.list_factors_by_ids(cn, &[late_id], Some("2024-12-31".parse().unwrap())),
+        Err(FactorServiceError::InvalidInput(_))
+    ));
+    let other_cn = qsuite_factor::compile_expr(cn, "[steps]\noutput='open'").unwrap();
+    assert!(matches!(
+        svc.create_factor(CreateFactorCmd {
+            market: cn,
+            name: None,
+            description: None,
+            definition: FactorDefinition::Expr {
+                checked: &other_cn,
+                parents: &[late_id],
+            },
+            origin: FactorCreateOrigin::Mined {
+                source: MinedFactorSource::Llm,
+                source_model: None,
+                arena_id: cn_arena.id,
+            },
+            on_duplicate: DuplicatePolicy::ReuseOriented,
+        }),
+        Err(FactorServiceError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        svc.create_factor(CreateFactorCmd {
+            market: crypto,
+            name: None,
+            description: None,
+            definition: FactorDefinition::Expr {
+                checked: &checked_crypto,
+                parents: &[late_id],
+            },
+            origin: FactorCreateOrigin::Manual { watermark: None },
+            on_duplicate: DuplicatePolicy::RejectExisting,
+        }),
+        Err(FactorServiceError::InvalidInput(_))
+    ));
+
+    // Candidate validation errors + unpromoted limit guards.
+    assert!(matches!(
+        svc.save_expr_candidate(SaveExprCandidateCmd {
+            market: crypto,
+            checked: &checked_cn,
+            source: "llm",
+            source_model: None,
+            hypothesis: None,
+            generated_end_date: None,
+        }),
+        Err(FactorServiceError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        svc.save_expr_candidate(SaveExprCandidateCmd {
+            market: cn,
+            checked: &checked_cn,
+            source: "invalid",
+            source_model: None,
+            hypothesis: None,
+            generated_end_date: None,
+        }),
+        Err(FactorServiceError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        svc.list_unpromoted_candidates(cn, None, None, 0),
+        Err(FactorServiceError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        svc.list_unpromoted_candidates(cn, None, None, 10000),
+        Err(FactorServiceError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        svc.save_rejected_candidate(SaveArenaRejectionCmd {
+            arena_id: cn_arena.id,
+            checked: &checked_crypto,
+            origin: ArenaRejectionOrigin::Llm,
+            source_model: None,
+            hypothesis: None,
+            reason: ArenaRejectReason::QualityFailed,
+            summary_json: "{}",
+        }),
+        Err(FactorServiceError::InvalidInput(_))
+    ));
+
+    // Study attach guards: already attached & unregistered factor status update.
+    let study = svc.resolve_study(None).unwrap();
+    svc.attach_factor_to_study(study.id, late_id, StudyFactorOrigin::Manual)
+        .unwrap();
+    assert!(matches!(
+        svc.attach_factor_to_study(study.id, late_id, StudyFactorOrigin::Manual),
+        Err(FactorServiceError::Conflict(_))
+    ));
+    assert!(matches!(
+        svc.update_mining_arena_factor_status(
+            "err_cn_arena",
+            &late_id.to_string(),
+            MiningArenaFactorStatus::Accepted,
+            None,
+        ),
+        Err(FactorServiceError::NotFound(_))
+    ));
+    assert_eq!(
+        svc.get_factor_in_arena(cn_arena.id, &late_id.to_string())
+            .unwrap()
+            .id,
+        late_id
+    );
+    assert!(matches!(
+        svc.list_factor_source_specs(&[99999]),
+        Err(FactorServiceError::NotFound(_))
+    ));
+    assert!(svc.list_factor_source_specs(&[]).unwrap().is_empty());
+
+    // Archive arena cancels queued jobs referencing it.
+    let job_tid = svc
+        .write_tx(|tx| {
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS jobs(
+                task_id INTEGER PRIMARY KEY,
+                mining_arena_id INTEGER,
+                pricing_model TEXT,
+                currency TEXT,
+                max_cost_per_factor TEXT,
+                window_secs INTEGER,
+                total_cost TEXT,
+                created_at TEXT,
+                updated_at TEXT
+            );",
+        )?;
+        let tid = qsuite_storage::tasks::TaskStore::create_task_in(
+            tx,
+            qsuite_storage::tasks::TaskKind::Mining,
+            "m",
+            None,
+            qsuite_storage::tasks::TaskPriority::Normal,
+            None,
+            "2026-01-01T00:00:00Z",
+        )?;
+        tx.execute(
+            "INSERT INTO jobs(task_id,mining_arena_id,pricing_model,currency,max_cost_per_factor,window_secs,total_cost,created_at,updated_at)
+             VALUES(?1,?2,'m','CNY','10',60,'0','2026-01-01','2026-01-01')",
+            rusqlite::params![tid, cn_arena.id],
+        )?;
+        Ok::<_, FactorServiceError>(tid)
+    })
+    .unwrap();
+    let (_, cancelled) = svc
+        .write_tx(|tx| {
+            FactorService::update_mining_arena_in(
+                tx,
+                "err_cn_arena",
+                UpdateMiningArenaInput {
+                    status: Some(MiningArenaStatus::Archived),
+                    ..Default::default()
+                },
+            )
+        })
+        .unwrap();
+    assert_eq!(cancelled, vec![job_tid]);
+}
+
+#[test]
+fn lgbm_runs_gru_and_gp_seed_error_paths() {
+    let f = Fixture::new();
+    let svc = &f.store;
+    assert!(matches!(
+        svc.get_study_combine_run(99999),
+        Err(FactorServiceError::NotFound(_))
+    ));
+    assert!(matches!(
+        svc.cancel_study_combine_run(None, 99999),
+        Err(FactorServiceError::NotFound(_))
+    ));
+    assert!(matches!(
+        svc.mark_study_combine_run_running(99999),
+        Err(FactorServiceError::NotFound(_))
+    ));
+    assert!(matches!(
+        svc.study_single_factor_benchmark(99999, Some(1)),
+        Err(FactorServiceError::StudyNotFound(_))
+    ));
+    assert!(matches!(
+        svc.pending_lgbm_evaluations(99999, 1),
+        Err(FactorServiceError::StudyNotFound(_))
+    ));
+    assert!(matches!(
+        svc.pending_gru_evaluations(99999, 1),
+        Err(FactorServiceError::StudyNotFound(_))
+    ));
+    assert!(matches!(
+        svc.get_segment_eval_task(99999),
+        Err(FactorServiceError::NotFound(_))
+    ));
+    assert!(matches!(
+        svc.pending_accepted_single_factors(99999, 1),
+        Err(FactorServiceError::StudyNotFound(_))
+    ));
+    assert!(matches!(
+        svc.get_gru_mining_run(99999),
+        Err(FactorServiceError::Storage(ref msg)) if msg.contains("no rows")
+    ));
+    assert!(matches!(
+        svc.create_gru_mining_run(CreateGruMiningRunInput {
+            mining_arena_id: Some(1),
+            study_id: Some(1),
+            segment_seq: None,
+            trials_total: 1,
+            config_hash: "h",
+            config_toml: "",
+        }),
+        Err(FactorServiceError::InvalidInput(_))
+    ));
+
+    let arena = svc
+        .create_mining_arena(CreateMiningArenaInput {
+            market: "cn_a",
+            bar_interval: "1d",
+            fee_bps: 0.0,
+            name: "gp_seed_arena",
+            description: "",
+            universe: "all-stock",
+            benchmark: "000300.SH",
+            min_list_days: 60,
+            neutralize: "sector",
+            exec_price: "open",
+            start_date: "2024-01-01",
+            end_date: "2024-12-31",
+        })
+        .unwrap();
+    let market = qsuite_core::MarketDomain::CnA;
+    let c = qsuite_factor::compile_expr(market, "[steps]\noutput='close'").unwrap();
+    let created = svc
+        .registry()
+        .create_factor(CreateFactorCmd {
+            market,
+            name: Some("seed_dummy"),
+            description: None,
+            definition: FactorDefinition::Expr {
+                checked: &c,
+                parents: &[],
+            },
+            origin: FactorCreateOrigin::Mined {
+                source: MinedFactorSource::Gp,
+                source_model: None,
+                arena_id: arena.id,
+            },
+            on_duplicate: DuplicatePolicy::ReuseOriented,
+        })
+        .unwrap();
+    let factor = match created {
+        CreateFactorOutcome::Created { factor }
+        | CreateFactorOutcome::ReusedExisting { factor, .. } => factor,
+    };
+    let mut ev = report(&factor, "all-stock");
+    ev.expr_hash = c.expr_hash.clone();
+    ev.config.start_date = "2024-01-01".parse().unwrap();
+    ev.config.end_date = "2024-12-31".parse().unwrap();
+    ev.config.data_latest_date = "2024-12-31".parse().unwrap();
+    svc.arenas()
+        .save_mined_factor(SaveMinedFactorCmd {
+            arena_id: arena.id,
+            factor: CreateFactorCmd {
+                market,
+                name: None,
+                description: None,
+                definition: FactorDefinition::Expr {
+                    checked: &c,
+                    parents: &[],
+                },
+                origin: FactorCreateOrigin::Mined {
+                    source: MinedFactorSource::Gp,
+                    source_model: None,
+                    arena_id: arena.id,
+                },
+                on_duplicate: DuplicatePolicy::ReuseOriented,
+            },
+            eval: EvalReportPayload::CrossSectional(&ev),
+            fingerprint: None,
+            status: MiningArenaFactorStatus::Accepted,
+            status_note: None,
+        })
+        .unwrap();
+    let all_seeds = svc
+        .list_accepted_expr_seeds_in_arena(arena.id, None)
+        .unwrap();
+    assert_eq!(all_seeds.len(), 1);
+    assert_eq!(all_seeds[0].0, factor.id);
+    let explicit = svc
+        .list_accepted_expr_seeds_in_arena(arena.id, Some(&[factor.id]))
+        .unwrap();
+    assert_eq!(explicit, all_seeds);
+}

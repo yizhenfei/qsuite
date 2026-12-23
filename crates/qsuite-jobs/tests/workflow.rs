@@ -4279,3 +4279,158 @@ fn list_mining_arena_model_stats_aggregates_llm_and_gp() {
     );
     assert!(stats.iter().any(|m| m.model_id == Some(model.id)));
 }
+
+#[tokio::test]
+async fn gp_run_manager_lifecycle_and_model_stats_metrics() {
+    let (_dir, config) = fixture(|_| 1);
+    let manager = JobManager::new(config).unwrap();
+    let arena = manager
+        .factor_service()
+        .create_mining_arena(qsuite_factor_service::CreateMiningArenaInput {
+            market: "cn_a",
+            bar_interval: "1d",
+            fee_bps: 0.0,
+            name: "gp_mgr_arena",
+            description: "",
+            universe: "all-stock",
+            benchmark: "000300.SH",
+            min_list_days: 60,
+            neutralize: "sector",
+            exec_price: "open",
+            start_date: "2020-01-01",
+            end_date: "2024-12-31",
+        })
+        .unwrap();
+    let crypto_arena = manager
+        .factor_service()
+        .create_mining_arena(qsuite_factor_service::CreateMiningArenaInput {
+            market: "crypto",
+            bar_interval: "1h",
+            fee_bps: 5.0,
+            name: "gp_mgr_crypto",
+            description: "",
+            universe: "BTCUSDT-PERP.BINANCE",
+            benchmark: "BTCUSDT.BINANCE",
+            min_list_days: 0,
+            neutralize: "none",
+            exec_price: "open",
+            start_date: "2020-01-01",
+            end_date: "2024-12-31",
+        })
+        .unwrap();
+    let mut cfg = qsuite_factor_types::gp::GpMineConfig {
+        name: "mgr_gp".into(),
+        ..Default::default()
+    };
+    cfg.evolution.population_size = 12;
+    cfg.evolution.generations = 2;
+
+    // Crypto arena rejected.
+    let bad = manager
+        .start_range_gp_run_for_actor(
+            &qsuite_jobs::TaskActor::Admin,
+            crypto_arena.name.clone(),
+            qsuite_jobs::StartGpRun {
+                name: Some("bad".into()),
+                config: cfg.clone(),
+            },
+        )
+        .await;
+    assert!(matches!(bad, Err(JobsError::Invalid(_))));
+
+    // Active cn_a arena succeeds; list, get detail (match & mismatch), cancel work cleanly.
+    let run = manager
+        .start_range_gp_run_for_actor(
+            &qsuite_jobs::TaskActor::Admin,
+            arena.name.clone(),
+            qsuite_jobs::StartGpRun {
+                name: Some("mgr_gp".into()),
+                config: cfg,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(run.mining_arena_id, arena.id);
+    assert_eq!(
+        manager
+            .list_gp_runs(Some(arena.name.clone()), None, None, 20, 0)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        manager
+            .list_gp_runs(None, None, None, 20, 0)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        manager
+            .get_gp_run_detail(Some(arena.name.clone()), run.task_id)
+            .await
+            .unwrap()
+            .detail
+            .run
+            .task_id,
+        run.task_id
+    );
+    assert!(matches!(
+        manager
+            .get_gp_run_detail(Some(crypto_arena.name.clone()), run.task_id)
+            .await,
+        Err(JobsError::NotFound(_))
+    ));
+    let cancelled = manager
+        .cancel_range_gp_run_for_actor(
+            &qsuite_jobs::TaskActor::Admin,
+            arena.name.clone(),
+            run.task_id,
+        )
+        .await
+        .unwrap();
+    assert_eq!(cancelled.task_id, run.task_id);
+
+    // Rich LLM model stats aggregation: pass_rate, cost_per_factor, fitness_cost, missing fitness.
+    let model = manager.store().list_models().unwrap().remove(0);
+    let job = manager
+        .submit_mining_job(SubmitMiningJobRequest {
+            mining_arena_id: arena.id,
+            model_id: model.id,
+            title: Some("rich-llm".into()),
+            config_toml: Some("[llm]\nbatch_size=1\n".into()),
+            config_path: None,
+            extra_prompt: None,
+            cost_policy: CostPolicy {
+                max_cost_per_factor: None,
+                window_secs: 3600,
+                max_total_cost: None,
+                max_total_output_tokens: None,
+            },
+        })
+        .unwrap();
+    manager
+        .factor_service()
+        .write_tx(|tx| {
+            tx.execute(
+                "UPDATE jobs SET total_rounds=2, total_generated=10, total_accepted=2, total_cost='4.000000', total_fitness=2.0 WHERE task_id=?1",
+                [job.id],
+            )?;
+            Ok::<_, qsuite_factor_service::FactorServiceError>(())
+        })
+        .unwrap();
+    let stats = manager.list_mining_arena_model_stats(&arena.name).unwrap();
+    let llm_row = stats.iter().find(|s| s.model_id == Some(model.id)).unwrap();
+    assert_eq!(llm_row.total_generated, 10);
+    assert_eq!(llm_row.total_accepted, 2);
+    assert!((llm_row.pass_rate.unwrap() - 0.2).abs() < 1e-12);
+    assert_eq!(llm_row.cost_per_factor.as_deref(), Some("2.000000"));
+    assert_eq!(llm_row.fitness_cost.as_deref(), Some("2.000000"));
+    assert!(
+        stats
+            .iter()
+            .any(|s| s.currency == "CORE_H" && s.job_count == 1)
+    );
+}
