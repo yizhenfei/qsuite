@@ -148,6 +148,9 @@ impl From<ComputeKind> for CostBucket {
         match kind {
             ComputeKind::EvalCombine => Self::LgbmFold,
             ComputeKind::RunCombine => Self::CombineFoldSeed,
+            // Ordered batches have no single payload. Charge each pair to
+            // the same bucket as a directly submitted correlation matrix.
+            ComputeKind::RankCorrelation => Self::GruExact,
             _ => Self::Kind(kind),
         }
     }
@@ -213,6 +216,7 @@ fn cold(kind: ComputeKind) -> (&'static str, f64) {
         EvalSingleFactor | EvalCombine | EvalCryptoFactor => ("segment", 3.),
         ExactDedup | CurateScreen => ("comparison", 0.001),
         EvalCandidates | EvalSeeds => ("factor", 0.5),
+        ScreenTop5 => ("factor", 0.15),
         EvalGpBatch => ("factor", 0.15),
         ComputeFingerprints | RefreshFingerprints | CurateInspect => ("factor", 0.2),
         _ => ("request", 0.1),
@@ -967,6 +971,7 @@ impl ComputeScheduler {
                             | ComputeKind::EvalSingleFactor
                             | ComputeKind::EvalCombine
                             | ComputeKind::EvalGru
+                            | ComputeKind::RankCorrelation
                     ) {
                         f.max_parallelism = f.max_parallelism.saturating_sub(parallelism_delta);
                     }
@@ -1000,6 +1005,7 @@ impl ComputeScheduler {
                             | ComputeKind::EvalSingleFactor
                             | ComputeKind::EvalCombine
                             | ComputeKind::EvalGru
+                            | ComputeKind::RankCorrelation
                     ) {
                         f.max_parallelism = f.max_parallelism.saturating_sub(1);
                     }

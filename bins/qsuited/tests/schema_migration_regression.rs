@@ -86,16 +86,18 @@ fn fresh_db_all_namespaces_pass_integrity_and_foreign_key_checks() {
 }
 
 #[test]
-fn prod_factor_v30_jobs_v19_upgrades_in_place_to_v31_v20_with_original_checksum() {
+fn prod_factor_v30_jobs_v19_upgrades_in_place_to_v32_v20_with_original_checksum() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("prod_v30_v19_upgrade.db");
     let mut conn = open_fk_conn(&path);
     initialize_shared_database(&mut conn, None, true).unwrap();
 
-    // Rewind strictly factor v31 -> v30 and jobs v20 -> v19 to match production state.
+    // Rewind a fresh database to factor v30 and jobs v19.
     conn.execute_batch(
         "PRAGMA foreign_keys = OFF;
          DROP VIEW IF EXISTS accepted_attempt_fitness;
+         DROP TRIGGER trg_factors_invalidate_top5_screens;
+         DROP TABLE factor_top5_screens;
          DROP TRIGGER IF EXISTS trg_study_factors_accepted_expr_insert;
          DROP TRIGGER IF EXISTS trg_study_factors_accepted_expr_update;
          DROP TRIGGER IF EXISTS trg_study_factors_accepted_expr_delete;
@@ -298,7 +300,7 @@ fn prod_factor_v30_jobs_v19_upgrades_in_place_to_v31_v20_with_original_checksum(
              seed_run_id INTEGER REFERENCES study_seed_runs(task_id),
              curation_task_id INTEGER REFERENCES curation_tasks(task_id)
          );
-         DELETE FROM schema_migrations WHERE (namespace = 'factor' AND version = 31) OR (namespace = 'jobs' AND version = 20);
+         DELETE FROM schema_migrations WHERE (namespace = 'factor' AND version >= 31) OR (namespace = 'jobs' AND version = 20);
          PRAGMA foreign_keys = ON;",
     )
     .unwrap();
@@ -369,7 +371,7 @@ output=''close''','accepted','{}','2026-01-01');
     let factor_ver = max_migration_version(&conn, "factor");
     let jobs_ver = max_migration_version(&conn, "jobs");
     assert_eq!(factor_ver, FACTOR_MIGRATIONS.last().unwrap().version);
-    assert!(factor_ver >= 31);
+    assert!(factor_ver >= 32);
     assert_eq!(jobs_ver, JOBS_MIGRATIONS.last().unwrap().version);
     assert!(jobs_ver >= 20);
     assert_eq!(

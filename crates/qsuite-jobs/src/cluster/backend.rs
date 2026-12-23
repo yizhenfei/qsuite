@@ -705,8 +705,10 @@ impl Dispatch {
                 b.buffered_result_count += 1;
             }
         }
+        // Ordered inputs have a placeholder payload. Validate the actual
+        // item's work (e.g. correlation pairs), not the placeholder's one unit.
         if stats.completed_units > 0
-            && stats.completed_units == response.completed_units(input.work_units)
+            && stats.completed_units == response.completed_units(input.units(a.chunk.range.clone()))
         {
             accounting.samples.push(stats);
         }

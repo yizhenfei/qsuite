@@ -1,6 +1,6 @@
 use super::*;
 use qsuite_combine::{decode_signals_blob, encode_signals_blob, signal_matrix};
-use qsuite_eval::{DedupRankPanel, coarse_screen};
+use qsuite_eval::coarse_screen;
 use qsuite_gru::{
     DevicePreference, GruError, GruRuntimeOptions, GruShardFinalInput, GruTrainConfig,
     GruTrainOutput, GruTrainPhase, decode_gru_models_blob, encode_gru_models_blob,
@@ -86,28 +86,30 @@ fn gru_signals<'a>(
     Ok((ctx, signals, warmup))
 }
 
-#[expect(clippy::too_many_arguments)]
-fn dedup_panel_and_fp(
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the signal source, model data, observation grid, and projection share a single worker lifetime"
+)]
+fn project_source<T>(
     data: &mut DataEngine,
     base: &DataView,
     eval: &EvalConfig,
-    fp: &FingerprintConfig,
     source: &WireFactorSource,
     blobs: &[u8],
     library: Option<&Path>,
     clip_pre_fold: bool,
     stop: &AtomicBool,
-) -> Result<(DedupRankPanel, FactorFingerprint), ProtoError> {
+    project: impl FnOnce(&[f64]) -> Result<T, qsuite_eval::EvalError>,
+) -> Result<T, ProtoError> {
     check_stop(stop)?;
+    let view;
     let (ctx, values) = match source {
         WireFactorSource::Expr { expr_toml } => {
             let checked = check_factor(&FactorSpec::parse_toml(expr_toml)?)?;
-            let ctx = EvalContext::prepare(
-                data,
-                eval,
-                checked.warmup_days,
-                FieldSet::from_checked(&checked),
+            view = data.prepare_projection_shared(
+                &eval.signal_data_request(checked.warmup_days, FieldSet::from_checked(&checked))?,
             )?;
+            let ctx = EvalContext(&view);
             let mut values =
                 qsuite_factor::evaluate_on_panel(&checked, ctx.panel(), ctx.mask())?.values;
             values.truncate(ctx.obs_dates().len() * ctx.0.securities().len());
@@ -198,7 +200,7 @@ fn dedup_panel_and_fp(
     };
     check_stop(stop)?;
     let aligned = qsuite_eval::aligned_signals(ctx.0, base, &values)?;
-    Ok(EvalContext(base).dedup_panel_and_fingerprint(&aligned, 0, eval, fp)?)
+    Ok(project(&aligned)?)
 }
 
 impl KernelSession<'_> {
@@ -617,16 +619,19 @@ impl KernelSession<'_> {
                                 let base = base
                                     .as_deref()
                                     .ok_or(ProtoError::Invalid("missing GRU base view"))?;
-                                dedup_panel_and_fp(
+                                project_source(
                                     &mut data,
                                     base,
                                     &eval,
-                                    &fp,
                                     &source,
                                     &blobs,
                                     library.as_deref(),
                                     false,
                                     stop,
+                                    |signals| {
+                                        EvalContext(base)
+                                            .dedup_panel_and_fingerprint(signals, 0, &eval, &fp)
+                                    },
                                 )?
                                 .1
                             }
@@ -658,33 +663,35 @@ impl KernelSession<'_> {
                 };
                 let base = sessions
                     .open()
-                    .prepare_shared(&eval.data_request(0, FieldSet::new())?)?;
-                let (candidate, _) = dedup_panel_and_fp(
+                    .prepare_projection_shared(&eval.signal_data_request(0, FieldSet::new())?)?;
+                let candidate = project_source(
                     self.data,
                     &base,
                     &eval,
-                    &fp,
                     &candidate,
                     &blobs,
                     library.as_deref(),
                     false,
                     stop,
+                    |signals| EvalContext(&base).extract_dedup_panel_from_signals(signals, &eval),
                 )?;
                 let (rows, _) = self.pool.evaluate_cancellable(
                     history,
                     stop,
                     move |(id, source), stop| -> Result<_, ProtoError> {
                         let mut data = sessions.open();
-                        let (other, _) = dedup_panel_and_fp(
+                        let other = project_source(
                             &mut data,
                             &base,
                             &eval,
-                            &fp,
                             &source,
                             &blobs,
                             library.as_deref(),
                             false,
                             stop,
+                            |signals| {
+                                EvalContext(&base).extract_dedup_panel_from_signals(signals, &eval)
+                            },
                         )?;
                         check_stop(stop)?;
                         Ok((id, candidate.correlate(id, &other)?.abs_mean_rank_corr))
@@ -705,37 +712,59 @@ impl KernelSession<'_> {
                 };
                 let base = sessions
                     .open()
-                    .prepare_shared(&eval.data_request(0, FieldSet::new())?)?;
+                    .prepare_projection_shared(&eval.signal_data_request(0, FieldSet::new())?)?;
+                // A matrix uses signals aligned to the base grid. Keep these
+                // separate from the mining panels built on the source grid.
+                let scope = format!("corr_v1:{}", EvalContext(&base).panel_cache_scope(&eval));
                 let mut seen = HashSet::new();
+                let mut panels = HashMap::new();
                 let mut unique_sources = Vec::new();
                 for (id, source) in queries.iter().chain(targets.iter()) {
-                    if seen.insert(*id) {
-                        unique_sources.push((*id, source.clone()));
+                    check_stop(stop)?;
+                    if !seen.insert(*id) {
+                        continue;
                     }
+                    // Model sources must still verify and evaluate their blobs.
+                    let origin = if let WireFactorSource::Expr { expr_toml } = source {
+                        let key = RecomputedPanelSource::new(&base.manifest_id, &base, expr_toml);
+                        if let Some(panel) = self.panel_cache.reusable(&scope, *id, &key) {
+                            panels.insert(*id, panel);
+                            continue;
+                        }
+                        Some(key)
+                    } else {
+                        None
+                    };
+                    unique_sources.push((*id, source.clone(), origin));
                 }
                 let (panel_rows, _) = self.pool.evaluate_cancellable(
                     unique_sources,
                     stop,
-                    move |(id, source), stop| -> Result<_, ProtoError> {
+                    move |(id, source, origin), stop| -> Result<_, ProtoError> {
                         let mut data = sessions.open();
-                        let (panel, _) = dedup_panel_and_fp(
+                        let panel = project_source(
                             &mut data,
                             &base,
                             &eval,
-                            &fp,
                             &source,
                             &blobs,
                             library.as_deref(),
                             true,
                             stop,
+                            |signals| {
+                                EvalContext(&base).extract_dedup_panel_from_signals(signals, &eval)
+                            },
                         )?;
-                        Ok((id, panel))
+                        Ok((id, panel, origin))
                     },
                 );
                 check_stop(stop)?;
-                let mut panels = HashMap::with_capacity(panel_rows.len());
                 for row in panel_rows {
-                    let (id, panel) = row?;
+                    let (id, panel, origin) = row?;
+                    if let Some(origin) = origin {
+                        self.panel_cache
+                            .insert_reusable(&scope, id, panel.clone(), origin);
+                    }
                     panels.insert(id, panel);
                 }
                 let pairs: Vec<(i64, i64)> = if targets.is_empty() {
@@ -792,4 +821,61 @@ impl KernelSession<'_> {
         check_stop(stop)?;
         Ok(output)
     }
+}
+
+#[test]
+fn correlation_panels_reuse_only_matching_expressions_and_windows() {
+    let (_dir, mut data) = super::curation::seed_market();
+    let mut eval = EvalConfig::new("2024-01-03".parse().unwrap());
+    eval.universe = qsuite_eval::UniverseSpec::AllStock;
+    eval.neutralize = Some(qsuite_eval::NeutralizeMode::None);
+    eval.min_list_days = 0;
+    KernelSession::with_local_cache(&mut data, &ComputePool::new(2), |session| {
+        let source = |id, expr| {
+            (
+                id,
+                WireFactorSource::Expr {
+                    expr_toml: format!("[steps]\noutput='{expr}'"),
+                },
+            )
+        };
+        let cache = session.panel_cache;
+        let mut run = |cfg: &EvalConfig, expr| {
+            let out = session
+                .eval_gru(
+                    EvalGruRequest {
+                        eval: cfg.clone(),
+                        fp: FingerprintConfig::default(),
+                        task: GruEvalTask::CorrMatrix {
+                            queries: vec![source(1, "close")],
+                            targets: vec![source(2, expr)],
+                        },
+                        blobs: vec![],
+                    },
+                    &AtomicBool::new(false),
+                )
+                .unwrap();
+            let EvalGruResponse::CorrPairs(pairs) = out else {
+                panic!()
+            };
+            assert_eq!(pairs.len(), 1);
+            pairs[0].clone()
+        };
+        let cold = run(&eval, "open");
+        assert_eq!(cache.len(), 2);
+        assert!(cold.mean_rank_corr.is_some_and(|r| r > 0.99));
+        assert_eq!(run(&eval, "open"), cold);
+        assert_eq!(cache.len(), 2);
+        let changed = run(&eval, "-open");
+        assert!(changed.mean_rank_corr.is_some_and(|r| r < -0.99));
+        assert_eq!(cache.len(), 2);
+        eval.start = "2024-01-07".parse().unwrap();
+        let later = run(&eval, "-open");
+        assert!(later.overlap_days < changed.overlap_days);
+        assert_eq!(cache.len(), 4);
+        cache.set_resident_target(0);
+        assert!(cache.is_empty());
+        assert_eq!(run(&eval, "-open"), later);
+        assert!(cache.is_empty());
+    });
 }

@@ -2671,6 +2671,24 @@ fn idle_release_and_budget_changes_rebuild_identical_columns() {
 }
 
 #[test]
+fn calendar_lookup_matches_available_dates_without_loading_a_panel() {
+    let fixture = market_fixture();
+    let mut engine = super::DataEngine::new(fixture.store.clone());
+    let dates = engine.trading_dates_from(fixture.dates[1]).unwrap();
+    assert!(engine.resident_view().is_none());
+    let mut req = request(&fixture, []);
+    req.eval_end = None;
+    assert_eq!(dates, engine.prepare(&req).unwrap().eval_dates);
+    assert_eq!(dates.first(), Some(&fixture.dates[1]));
+    assert!(
+        engine
+            .trading_dates_from("2100-01-01".parse().unwrap())
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
 fn concurrent_dual_snapshot_barrier_and_tampered_pin_failure() {
     use crate::{DataEngineError, LoadAdmission, LoadPlan, ManifestId};
     use BuiltinField::AdjClose;
@@ -2768,6 +2786,8 @@ fn concurrent_dual_snapshot_barrier_and_tampered_pin_failure() {
         .new_session()
         .with_admission(Arc::new(PinAdmission(v1_id)));
     assert!(s_tampered.prepare(&req).is_err());
+    let engine: super::DataEngine = s_tampered.into();
+    assert!(engine.trading_dates_from(req.eval_start).is_err());
 }
 
 #[test]

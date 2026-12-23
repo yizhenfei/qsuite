@@ -368,6 +368,14 @@ impl<'a> EvalContext<'a> {
             .collect();
         Sample {
             observations,
+            ..self.sample_window(warmup_days)
+        }
+    }
+
+    /// Borrow the trading window without materializing any signal observations.
+    pub(crate) fn sample_window(&self, warmup_days: usize) -> Sample<'_> {
+        Sample {
+            observations: Vec::new(),
             first: self.first,
             dates: Cow::Borrowed(&self.eval_dates),
             prices: Cow::Borrowed(&self.prices),

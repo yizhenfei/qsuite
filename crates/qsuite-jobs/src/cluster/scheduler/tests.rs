@@ -456,6 +456,7 @@ use qsuite_storage::{PathSource, StorageLayout};
 
 fn seeds(len: usize) -> ComputeRequest {
     ComputeRequest::EvalSeeds(EvalSeedBatch {
+        omit_series: false,
         eval: qsuite_eval::EvalConfig::new("2025-01-02".parse().unwrap()),
         warmup_days: 0,
         fp: Default::default(),
@@ -2040,6 +2041,177 @@ fn stream_watermark_allows_gap_retries() {
         Some(0)
     );
 }
+fn top5_request() -> ScreenTop5Batch {
+    ScreenTop5Batch {
+        eval: qsuite_eval::EvalConfig::new("2025-01-02".parse().unwrap()),
+        warmup_days: 5,
+        horizon: 5,
+        items: [9, 3, 6, 1]
+            .map(|id| (id, "[steps]\noutput='close'".into()))
+            .to_vec(),
+    }
+}
+
+fn top5_reply(batch: &ScreenTop5Batch) -> ScreenTop5Output {
+    ScreenTop5Output {
+        eval_config_hash: "a".repeat(64),
+        horizon: batch.horizon,
+        items: batch
+            .items
+            .iter()
+            .map(|(id, expr)| qsuite_factor_types::eval::Top5Screen {
+                factor_id: *id,
+                expr_hash: qsuite_factor::check_factor(
+                    &qsuite_factor::FactorSpec::parse_toml(expr).unwrap(),
+                )
+                .unwrap()
+                .expr_hash,
+                ann_excess: None,
+                ir: Some(2.8),
+                one_sided_turnover: None,
+            })
+            .collect(),
+    }
+}
+
+#[test]
+fn top5_rejects_invalid_input_ranges_and_misaligned_results() {
+    let mut bad = top5_request();
+    bad.items[3].0 = bad.items[0].0;
+    assert!(matches!(
+        Input::new(ComputeRequest::ScreenTop5(bad), None),
+        Err(ProtoError::Invalid("invalid or duplicate Top 5% input"))
+    ));
+    let batch = top5_request();
+    let out = top5_reply(&batch);
+    let input = Input::new(ComputeRequest::ScreenTop5(batch), None).unwrap();
+    assert_eq!(input.units(1..4), 3);
+    let valid = |range, out| {
+        input
+            .validate(range, &ComputeResponse::Top5Screened(out))
+            .is_ok()
+    };
+    assert!(valid(0..4, out.clone()));
+    assert!(!valid(1..4, out.clone()));
+    assert!(!valid(1..5, out.clone()));
+    let mut wrong = out.clone();
+    wrong.items.swap(0, 1);
+    assert!(!valid(0..4, wrong));
+    let mut wrong = out.clone();
+    wrong.items[1].factor_id = wrong.items[0].factor_id;
+    assert!(!valid(0..4, wrong));
+    let mut wrong = out.clone();
+    wrong.items[1].expr_hash.clear();
+    assert!(!valid(0..4, wrong));
+    let mut wrong = out.clone();
+    wrong.items[0].ann_excess = Some(f64::NAN);
+    assert!(!valid(0..4, wrong));
+    assert!(!valid(
+        0..4,
+        ScreenTop5Output {
+            horizon: 10,
+            ..out.clone()
+        }
+    ));
+    assert!(!valid(
+        0..4,
+        ScreenTop5Output {
+            eval_config_hash: String::new(),
+            ..out
+        }
+    ));
+}
+
+#[tokio::test]
+async fn top5_stream_orders_shards_and_accounts_separately_from_seeds() {
+    let (_dir, c) = cluster();
+    let (task_id, mut backend) = task_backend(&c);
+    let mut local = attach(&c, 1);
+    let mut remote = attach(&c, 2);
+    backend.report_supply(ComputeKind::ScreenTop5, 4, 4);
+    assert_eq!(c.demand_snapshot().forecast_core_secs, 0.6);
+    backend.report_supply(ComputeKind::ScreenTop5, 0, 0);
+    let run = tokio::task::spawn_blocking(move || {
+        let mut ids = Vec::new();
+        backend
+            .execute_request_stream(
+                RequestStream::Request {
+                    req: ComputeRequest::ScreenTop5(top5_request()),
+                    max_chunk_items: Some(2),
+                },
+                &AtomicBool::new(false),
+                &mut |_, range, response| {
+                    let ComputeResponse::Top5Screened(out) = response? else {
+                        panic!()
+                    };
+                    assert_eq!(range, ids.len()..ids.len() + 2);
+                    ids.extend(out.items.into_iter().map(|item| item.factor_id));
+                    Ok(StreamDecision::Continue)
+                },
+            )
+            .unwrap();
+        ids
+    });
+    let mut replies = Vec::new();
+    for (worker, rx) in [(1, &mut local), (2, &mut remote)] {
+        let Some((_, WsMessage::Binary(data))) =
+            timeout(Duration::from_secs(3), rx.recv()).await.unwrap()
+        else {
+            panic!()
+        };
+        let MasterToWorker::Request {
+            req_id,
+            payload: ComputeRequest::ScreenTop5(part),
+            ..
+        } = MasterToWorker::decode(&data).unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(part.items.len(), 2);
+        assert_eq!((part.horizon, part.warmup_days), (5, 5));
+        replies.push((
+            worker,
+            req_id,
+            ComputeResponse::Top5Screened(top5_reply(&part)),
+        ));
+    }
+    for (worker, req_id, response) in replies.into_iter().rev() {
+        let pending = c
+            .nodes
+            .lock()
+            .unwrap()
+            .get_mut(&worker)
+            .unwrap()
+            .pending
+            .remove(&req_id)
+            .unwrap();
+        let stats = ChunkExecStats {
+            compute_core_secs: 1.,
+            completed_units: response.completed_units(0),
+            ..Default::default()
+        };
+        pending.reply.send((Ok(response), stats)).unwrap();
+        c.changed();
+    }
+    assert_eq!(
+        timeout(Duration::from_secs(3), run).await.unwrap().unwrap(),
+        [9, 3, 6, 1]
+    );
+    let s = ComputeScheduler::load(&c.pool).unwrap();
+    assert_eq!(s.costs["ScreenTop5"].sample_count, 2);
+    assert!(!s.costs.contains_key("EvalSeeds"));
+    let total: f64 = c
+        .pool
+        .read()
+        .query_row(
+            "SELECT total_core_secs FROM task_stats WHERE task_id=? AND last_run_epoch=1",
+            [task_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(total, 2.);
+}
+
 #[tokio::test]
 async fn seed_stream_recycles_bytes_and_cancels_outstanding_work() {
     let (_dir, c) = cluster();
@@ -2703,6 +2875,14 @@ fn gru_eval_buckets_and_lgbm_folds_learn_independently() {
     }
     assert_eq!(s.costs["EvalCombine.Fold"].work_unit, "fold");
     assert_eq!(s.costs["EvalGru.Screen"].work_unit, "comparison");
+    assert_eq!(
+        s.unit(ComputeKind::RankCorrelation),
+        s.unit(CostBucket::GruExact)
+    );
+    assert_ne!(
+        s.unit(ComputeKind::RankCorrelation),
+        s.unit(ComputeKind::EvalGru)
+    );
     assert_eq!(s.costs.len(), 5);
 }
 

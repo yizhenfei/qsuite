@@ -299,6 +299,7 @@ impl KernelBackend for ShardedComputeBackend {
             | ComputeFingerprints(_)
             | RefreshFingerprints(_)
             | CurateInspect(_)
+            | ScreenTop5(_)
             | EvalSeeds(_) => {
                 let weights: Vec<usize> = self.workers.iter().map(|w| w.0).collect();
                 let requests = split_compute_request(req, &weights);

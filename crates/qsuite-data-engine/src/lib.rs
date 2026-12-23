@@ -240,14 +240,24 @@ impl DataEngine {
     pub fn fork_admitted_session(&self) -> Self {
         self.session_factory().open()
     }
+    fn admitted_snapshot(&self) -> Result<Arc<ManifestSnapshot>, DataEngineError> {
+        self.session
+            .shared
+            .snapshot_for_admitted(self.session.admission.as_deref())
+    }
     /// Verifies that the requested/current market manifest matches this session's pinned
     /// `LoadAdmission` manifest (if any) and returns the active `ManifestId`.
     pub fn verify_pinned_manifest(&self) -> Result<ManifestId, DataEngineError> {
-        let snap = self
-            .session
-            .shared
-            .snapshot_for_admitted(self.session.admission.as_deref())?;
-        Ok(snap.id.clone())
+        Ok(self.admitted_snapshot()?.id.clone())
+    }
+    /// Read just the session's trading dates up to its data watermark. Calendar
+    /// lookups must not materialize a market panel for every security and day.
+    pub fn trading_dates_from(&self, start: TradeDate) -> Result<Vec<TradeDate>, DataEngineError> {
+        let snapshot = self.admitted_snapshot()?;
+        let latest = snapshot.manifest.latest_trade_date()?;
+        let dates = snapshot.calendar.dates();
+        let available = &dates[..dates.partition_point(|d| *d <= latest)];
+        Ok(available[available.partition_point(|d| *d < start)..].to_vec())
     }
     /// Opens a read-only `DataStore` pinned to `manifest_id`, reporting manifest errors via
     /// the session's `LoadAdmission`.
