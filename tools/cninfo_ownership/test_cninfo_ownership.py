@@ -20,7 +20,7 @@ from build_baseline import (
     merge_security_observations,
     reconcile_with_tushare,
 )
-from cninfo_client import extract_pdf_pages
+from cninfo_client import extract_pdf_pages, extract_pdf_pages_pypdf, sanitize_utf8
 from extract_ownership import (
     LlmExtractor,
     OwnershipObservation,
@@ -502,3 +502,154 @@ def test_fetch_error_is_recorded_and_crawl_continues(
     assert errs[0][0] == "annual_report_pdf"
     assert errs[0][1] == "000018.SZ"
     assert "404" in errs[0][2]
+
+
+def _make_minimal_pdf(text: str) -> bytes:
+    safe_text = text.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
+    stream = f"BT /F1 10 Tf 36 720 Td ({safe_text}) Tj ET".encode("ascii")
+    objects = [
+        b"1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n",
+        b"2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n",
+        (
+            b"3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] "
+            b"/Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >> endobj\n"
+        ),
+        b"4 0 obj << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> endobj\n",
+        (
+            f"5 0 obj << /Length {len(stream)} >> stream\n".encode("ascii")
+            + stream
+            + b"\nendstream endobj\n"
+        ),
+    ]
+    buf = bytearray(b"%PDF-1.4\n")
+    offsets = [0]
+    for obj in objects:
+        offsets.append(len(buf))
+        buf.extend(obj)
+    xref_pos = len(buf)
+    buf.extend(f"xref\n0 {len(offsets)}\n0000000000 65535 f \n".encode("ascii"))
+    for off in offsets[1:]:
+        buf.extend(f"{off:010d} 00000 n \n".encode("ascii"))
+    buf.extend(
+        (
+            f"trailer << /Size {len(offsets)} /Root 1 0 R >>\n"
+            f"startxref\n{xref_pos}\n%%EOF\n"
+        ).encode("ascii")
+    )
+    return bytes(buf)
+
+
+def test_sanitize_utf8_and_arrow_serialization() -> None:
+    cleaned = sanitize_utf8("hello\x00world\r\nbad\ud835surrogate\rline")
+    assert cleaned == "helloworld\nbadsurrogate\nline"
+    row = {
+        "security_id": "000001.SZ",
+        "report_year": 2020,
+        "ann_date": date(2021, 4, 1),
+        "announcement_id": "a1",
+        "title": cleaned,
+        "is_revision": False,
+        "cninfo_url": "finalpage/2021-04-01/1.PDF",
+        "pdf_sha256": "0" * 64,
+        "page_count": 1,
+        "extract_status": "ok",
+        "pages_text": [cleaned],
+    }
+    table = pa.Table.from_pylist([row], schema=ANNUAL_REPORT_SCHEMA)
+    assert table.num_rows == 1
+
+
+def test_pdfium_pypdf_and_spawn_pool_extract_pdf() -> None:
+    import fetch_corpus as fc
+
+    payload = "Actual controller report text " * 25
+    pdf_bytes = _make_minimal_pdf(payload)
+
+    pages_default, status_default = extract_pdf_pages(pdf_bytes)
+    assert status_default == "ok"
+    assert len(pages_default) == 1
+    assert "Actual controller report text" in pages_default[0]
+
+    pages_pypdf, status_pypdf = extract_pdf_pages_pypdf(pdf_bytes)
+    assert status_pypdf == "ok"
+    assert len(pages_pypdf) == 1
+    assert "Actual controller report text" in pages_pypdf[0]
+
+    pool = fc._PdfExtractorPool(max_workers=2)
+    try:
+        pages_pool, status_pool = pool.extract(pdf_bytes)
+        assert status_pool == "ok"
+        assert len(pages_pool) == 1
+        assert "Actual controller report text" in pages_pool[0]
+    finally:
+        pool.close()
+
+
+def test_poisoned_row_flush_is_isolated_without_cascade(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import sqlite3
+
+    import fetch_corpus as fc
+
+    def fake_extract(pdf_bytes: bytes) -> tuple[list[str], str]:
+        if b"BAD" in pdf_bytes:
+            return ["bad\ud835page"], "ok"
+        return ["healthy page"], "ok"
+
+    monkeypatch.setattr(fc, "extract_pdf_pages", fake_extract)
+
+    class MixedClient:
+        def __init__(self, min_interval_secs: float = 0.0) -> None:
+            pass
+
+        def close(self) -> None:
+            pass
+
+        def lookup_org_id(self, sec_code: str) -> str:
+            return f"org_{sec_code}"
+
+        def query_announcements(self, *, stock: str | None = None, **_: object) -> list:
+            code = stock.split(",")[0]
+            return [
+                fc.AnnouncementMeta(
+                    announcement_id=f"ann_{code}",
+                    sec_code=code,
+                    sec_name=code,
+                    title="2018年年度报告",
+                    ann_date="2019-04-20",
+                    adjunct_url=f"finalpage/{code}.PDF",
+                )
+            ]
+
+        def download_pdf(self, adjunct_url: str) -> tuple[bytes, str]:
+            return (b"%PDF-BAD" if "000078" in adjunct_url else b"%PDF-OK"), "c" * 64
+
+    secs = [
+        SecurityRow("000078.SZ", "000078", "SZSE", "1997-01-01", None),
+        SecurityRow("000079.SZ", "000079", "SZSE", "1997-01-01", None),
+        SecurityRow("000080.SZ", "000080", "SZSE", "1997-01-01", None),
+    ]
+    corpus_dir = tmp_path / "corpus"
+    stats = fetch_corpus(
+        securities=secs,
+        corpus_dir=corpus_dir,
+        start_year=2018,
+        end_year=2018,
+        workers=1,
+        min_interval_secs=0.0,
+        include_notices=False,
+        ar_batch_size=2,
+        client_factory=MixedClient,
+    )
+    assert stats["annual_reports"] == 2
+    assert stats["errors"] == 1
+    ar = pq.read_table(corpus_dir / "annual_reports" / "2018.parquet").to_pylist()
+    assert [r["security_id"] for r in ar] == ["000079.SZ", "000080.SZ"]
+    conn = sqlite3.connect(corpus_dir / "state" / "fetch_ledger.sqlite")
+    errs = conn.execute("SELECT kind, security_id, detail FROM fetch_errors").fetchall()
+    conn.close()
+    assert len(errs) == 1
+    assert errs[0][0] == "annual_report_flush"
+    assert errs[0][1] == "000078.SZ"
+    assert "surrogates" in errs[0][2]
