@@ -27,7 +27,7 @@ qsuite combine list --json
 qsuite combine show "$RUN_ID" --json
 ```
 
-第一条命令提交计算任务。用返回的 `id` 设置 `RUN_ID`。希望同步等待时给提交命令加 `--wait`，客户端超时后先查询原任务。`--overrides` 接受 JSON 对象，例如 `'{"target_name":"weekly_model","combine_config":{}}'`。留空的配置对象采用服务端默认值。保存本次输入编号、样本段、训练配置与运行编号，以便复查。
+第一条命令提交计算任务。用返回的 `id` 设置 `RUN_ID`。希望同步等待时给提交命令加 `--wait`，客户端超时后先查询原任务。可通过 `--name <TARGET_NAME>` 直接指定结果因子名（留空则按真实模型方法自动命名：`lgbm_` / `ridge_` / `enet_` / `huber_` / `icir_` / `eqrank_` / `wzscore_`）。`--overrides` 接受 JSON 对象，例如 `'{"target_name":"weekly_model","combine_config":{}}'`。留空的配置对象采用服务端默认值。保存本次输入编号、样本段、训练配置与运行编号，以便复查。
 
 在「合成任务」查看 `done_folds`、`total_folds` 与失败信息。等待算力时核对「全局任务中心」和节点能力。相同输入与配置的任务已排队时复用原任务。发现输入错误且确定允许取消时，用 `qsuite combine cancel "$RUN_ID"` 并查询终态。
 

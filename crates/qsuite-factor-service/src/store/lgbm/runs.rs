@@ -806,11 +806,9 @@ impl FactorService {
 }
 
 fn generated_name(db: &Connection, run: &StudyCombineRunRecord) -> Result<String> {
-    let prefix = format!(
-        "lgbm_{}d_f{}_v",
-        run.combine_config.label_horizon,
-        run.input_factor_ids.len()
-    );
+    let prefix = run
+        .combine_config
+        .auto_name_base(run.input_factor_ids.len());
     let mut stmt = db.prepare("SELECT EXISTS(SELECT 1 FROM factors WHERE name=?1) OR EXISTS(SELECT 1 FROM study_combine_runs r INNER JOIN tasks t ON t.task_id=r.task_id WHERE r.target_name=?1 AND t.status IN ('running','queued','pausing','paused'))")?;
     for seq in 1.. {
         let name = format!("{prefix}{seq}");

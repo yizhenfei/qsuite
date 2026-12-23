@@ -859,6 +859,36 @@ impl CombineConfig {
         )
     }
 
+    pub fn auto_name_prefix(&self) -> &'static str {
+        let Some(linear) = &self.linear else {
+            return "lgbm";
+        };
+        match linear.method {
+            LinearMethod::EqualRank => "eqrank",
+            LinearMethod::WinsorZscore => "wzscore",
+            LinearMethod::IcIrLinear => "icir",
+            LinearMethod::Regularized => match linear.loss {
+                LinearLoss::Huber => "huber",
+                LinearLoss::Squared => {
+                    if linear.l1_ratio > 0.0 {
+                        "enet"
+                    } else {
+                        "ridge"
+                    }
+                }
+            },
+        }
+    }
+
+    pub fn auto_name_base(&self, feature_count: usize) -> String {
+        let prefix = self.auto_name_prefix();
+        if self.is_zero_param_linear() {
+            format!("{prefix}_f{feature_count}_v")
+        } else {
+            format!("{prefix}_{}d_f{feature_count}_v", self.label_horizon)
+        }
+    }
+
     pub fn effective_preprocess(&self) -> FeaturePreprocess {
         match self.linear_method() {
             Some(LinearMethod::EqualRank) => FeaturePreprocess::CsRank,
@@ -1941,5 +1971,97 @@ mod bundle_tests {
         assert!(validate_fold_models(&[mk_lin(0, vec![2, 1])]).is_ok());
         assert!(validate_fold_models(&[mk_lin(0, vec![1, 1])]).is_err());
         assert!(validate_fold_models(&[mk_lin(0, vec![0])]).is_err());
+    }
+
+    #[test]
+    fn combine_config_auto_name_prefix_and_base() {
+        let lgbm = CombineConfig::default();
+        assert_eq!(lgbm.auto_name_prefix(), "lgbm");
+        assert_eq!(lgbm.auto_name_base(87), "lgbm_5d_f87_v");
+
+        let ridge = CombineConfig {
+            linear: Some(LinearTrainParams {
+                method: LinearMethod::Regularized,
+                loss: LinearLoss::Squared,
+                l1_ratio: 0.0,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(ridge.auto_name_prefix(), "ridge");
+        assert_eq!(ridge.auto_name_base(87), "ridge_5d_f87_v");
+
+        let enet = CombineConfig {
+            linear: Some(LinearTrainParams {
+                method: LinearMethod::Regularized,
+                loss: LinearLoss::Squared,
+                l1_ratio: 0.5,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(enet.auto_name_prefix(), "enet");
+        assert_eq!(enet.auto_name_base(87), "enet_5d_f87_v");
+
+        let lasso = CombineConfig {
+            label_horizon: 10,
+            linear: Some(LinearTrainParams {
+                method: LinearMethod::Regularized,
+                loss: LinearLoss::Squared,
+                l1_ratio: 1.0,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(lasso.auto_name_prefix(), "enet");
+        assert_eq!(lasso.auto_name_base(12), "enet_10d_f12_v");
+
+        for l1_ratio in [0.0, 0.3] {
+            let huber = CombineConfig {
+                linear: Some(LinearTrainParams {
+                    method: LinearMethod::Regularized,
+                    loss: LinearLoss::Huber,
+                    l1_ratio,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            assert_eq!(huber.auto_name_prefix(), "huber");
+            assert_eq!(huber.auto_name_base(87), "huber_5d_f87_v");
+        }
+
+        let icir = CombineConfig {
+            valid_window: 0,
+            linear: Some(LinearTrainParams {
+                method: LinearMethod::IcIrLinear,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(icir.auto_name_prefix(), "icir");
+        assert_eq!(icir.auto_name_base(87), "icir_5d_f87_v");
+
+        for horizon in [5, 0] {
+            let eqrank = CombineConfig {
+                label_horizon: horizon,
+                linear: Some(LinearTrainParams {
+                    method: LinearMethod::EqualRank,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            assert_eq!(eqrank.auto_name_prefix(), "eqrank");
+            assert_eq!(eqrank.auto_name_base(87), "eqrank_f87_v");
+        }
+
+        let wzscore = CombineConfig {
+            linear: Some(LinearTrainParams {
+                method: LinearMethod::WinsorZscore,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(wzscore.auto_name_prefix(), "wzscore");
+        assert_eq!(wzscore.auto_name_base(87), "wzscore_f87_v");
     }
 }

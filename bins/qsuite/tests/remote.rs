@@ -2195,3 +2195,97 @@ fn gp_and_mining_arena_rejection_cli_commands() {
         "{err}"
     );
 }
+
+#[test]
+fn combine_run_name_flag_forwarding_and_validation() {
+    let m = Mock::new();
+    let (_, b1) = m.run(
+        "combine run --study s --factor-set 5 --name my_ridge_v1 --model-type ridge --no-wait",
+        vec![(
+            "POST /studies/s/combine-runs",
+            json!({"id": 21, "task_id": 21, "status": "queued", "target_name": "my_ridge_v1"}),
+        )],
+    );
+    assert_eq!(b1[0]["factor_set_id"], 5);
+    assert_eq!(b1[0]["target_name"], "my_ridge_v1");
+    assert!(b1[0]["combine_config"].get("target_name").is_none());
+    assert_eq!(b1[0]["combine_config"]["linear"]["method"], "regularized");
+
+    let (_, b2) = m.run(
+        "combine run --study s --factor-set 5 --name my_eq_dry --model-type equal_rank --dry-run",
+        vec![(
+            "POST /studies/s/combine-runs/dry-run",
+            json!({"valid": true, "resolved_config": {"linear": {"method": "equal_rank"}}}),
+        )],
+    );
+    assert_eq!(b2[0]["target_name"], "my_eq_dry");
+    assert_eq!(b2[0]["combine_config"]["linear"]["method"], "equal_rank");
+
+    let mut trimmed_cmd = m.base_cli();
+    trimmed_cmd.args([
+        "--json",
+        "combine",
+        "run",
+        "--study",
+        "s",
+        "--factor-set",
+        "5",
+        "--name",
+        "  trimmed_combo  ",
+        "--overrides",
+        r#"{"target_name":null}"#,
+        "--no-wait",
+    ]);
+    let (_, b3) = m.execute(
+        trimmed_cmd,
+        vec![(
+            "POST /studies/s/combine-runs",
+            json!({"id": 22, "task_id": 22, "status": "queued", "target_name": "trimmed_combo"}),
+        )],
+        "secret",
+        true,
+    );
+    assert_eq!(b3[0]["target_name"], "trimmed_combo");
+
+    let mut empty_cmd = m.base_cli();
+    empty_cmd.args([
+        "--json",
+        "combine",
+        "run",
+        "--study",
+        "s",
+        "--factor-set",
+        "5",
+        "--name",
+        "   ",
+        "--no-wait",
+    ]);
+    let (err_empty, _) = m.execute(empty_cmd, vec![], "secret", false);
+    assert!(
+        err_empty.to_string().contains("--name cannot be empty"),
+        "{err_empty}"
+    );
+
+    let mut conflict_cmd = m.base_cli();
+    conflict_cmd.args([
+        "--json",
+        "combine",
+        "run",
+        "--study",
+        "s",
+        "--factor-set",
+        "5",
+        "--name",
+        "foo",
+        "--overrides",
+        r#"{"target_name":"bar"}"#,
+        "--no-wait",
+    ]);
+    let (err_conflict, _) = m.execute(conflict_cmd, vec![], "secret", false);
+    assert!(
+        err_conflict
+            .to_string()
+            .contains("cannot specify both --name and overrides.target_name"),
+        "{err_conflict}"
+    );
+}
