@@ -1116,6 +1116,7 @@ fn execute_seed_inner(
         let seed_spec = qsuite_worker_proto::ComputeDemandSpec::for_kind(ComputeKind::EvalSeeds);
         backend.report_supply_spec("seed", seed_spec.clone(), seed_units, seed_units);
         let req = ComputeRequest::EvalSeeds(EvalSeedBatch {
+            omit_series: false,
             eval: prepared.eval.clone(),
             warmup_days,
             fp: FingerprintConfig::default(),

@@ -348,9 +348,36 @@ impl DedupPanelCache {
         factor_id: i64,
         source: &RecomputedPanelSource,
     ) -> Option<DedupRankPanel> {
-        let state = self.lock();
-        let entry = state.entries.get(&(scope.to_owned(), factor_id))?;
-        (entry.source.as_ref() == Some(source)).then(|| entry.panel.clone())
+        let mut state = self.lock();
+        let CacheState {
+            entries,
+            secondary,
+            tick,
+            ..
+        } = &mut *state;
+        let entry = entries.get_mut(&(scope.to_owned(), factor_id))?;
+        if entry.source.as_ref() != Some(source) {
+            return None;
+        }
+        if let Some(key) = secondary.remove(&entry.tick) {
+            *tick += 1;
+            entry.tick = *tick;
+            entry.last_used = std::time::Instant::now();
+            secondary.insert(*tick, key);
+        }
+        Some(entry.panel.clone())
+    }
+
+    /// Recomputed panels may use spare memory without changing the priority
+    /// order used for early-exit deduplication. Pressure can evict them all.
+    pub fn insert_reusable(
+        &self,
+        scope: &str,
+        factor_id: i64,
+        panel: DedupRankPanel,
+        source: RecomputedPanelSource,
+    ) {
+        self.store_panel((scope.to_owned(), factor_id), panel, Some(source), false);
     }
 
     pub fn insert(
@@ -360,17 +387,39 @@ impl DedupPanelCache {
         panel: DedupRankPanel,
         source: Option<RecomputedPanelSource>,
     ) {
-        let key = (scope.to_owned(), factor_id);
+        self.store_panel((scope.to_owned(), factor_id), panel, source, true);
+    }
+
+    fn store_panel(
+        &self,
+        key: PanelKey,
+        panel: DedupRankPanel,
+        source: Option<RecomputedPanelSource>,
+        priority: bool,
+    ) {
         let mut state = self.lock();
+        if !priority
+            && (panel.heap_bytes() > state.target.unwrap_or(self.max_bytes)
+                || state
+                    .entries
+                    .get(&key)
+                    .is_some_and(|e| state.priority.contains_key(&e.tick)))
+        {
+            return;
+        }
         state.remove(&key);
-        if panel.raw_bytes() > self.max_bytes {
+        if priority && panel.raw_bytes() > self.max_bytes {
             return;
         }
         debug_assert!(panel.heap_bytes() <= panel.raw_bytes());
         state.tick += 1;
         let tick = state.tick;
-        state.priority.insert(tick, key.clone());
-        state.priority_bytes += panel.raw_bytes();
+        if priority {
+            state.priority.insert(tick, key.clone());
+            state.priority_bytes += panel.raw_bytes();
+        } else {
+            state.secondary.insert(tick, key.clone());
+        }
         state.used_bytes += panel.heap_bytes();
         state.entries.insert(
             key,
@@ -1067,7 +1116,27 @@ impl EvalContext<'_> {
         self.check_projection_config(config)?;
         let (_, checked) = prepare_factor(spec, config)?;
         let (values, _) = self.evaluate_factor_signal(&checked)?;
-        let signal = self.observation_values(&values, checked.warmup_days)?;
+        self.rank_panel(&values, checked.warmup_days, config)
+    }
+
+    /// Project a signal already aligned to this view. Matrix comparisons
+    /// consume ranks only and can use a view without simulation prices.
+    pub fn extract_dedup_panel_from_signals(
+        &self,
+        values: &[f64],
+        config: &EvalConfig,
+    ) -> Result<DedupRankPanel, EvalError> {
+        self.check_projection_config(config)?;
+        self.rank_panel(values, 0, config)
+    }
+
+    fn rank_panel(
+        &self,
+        values: &[f64],
+        warmup_days: usize,
+        config: &EvalConfig,
+    ) -> Result<DedupRankPanel, EvalError> {
+        let signal = self.observation_values(values, warmup_days)?;
         // Stream signal into Dense codes, avoiding the 60MiB CSR peak.
         if let Some(builder) = rank_panel::PanelBuilder::new(
             self.sample_observation_range().len(),
@@ -1076,8 +1145,7 @@ impl EvalContext<'_> {
         {
             return Ok(panel);
         }
-        let raw =
-            self.extract_neutralized_panel_from_signal(signal, checked.warmup_days, config)?;
+        let raw = self.extract_neutralized_panel_from_signal(signal, warmup_days, config)?;
         Ok(DedupRankPanel::new(Arc::new(raw)))
     }
 
@@ -1438,6 +1506,35 @@ mod tests {
         cache.insert("a", 33, p.clone(), None);
         assert!(cache.reusable("a", 33, &source).is_none());
         assert!(cache.get("a", 33).is_some());
+    }
+
+    #[test]
+    fn matrix_panels_share_the_budget_without_displacing_priority_entries() {
+        let p = DedupRankPanel::new(Arc::new(panel(
+            1024,
+            vec![(0..1024).map(|i| (i, i as f64)).collect()],
+        )));
+        let cache = DedupPanelCache::new(p.raw_bytes());
+        cache.insert("mining", 1, p.clone(), None);
+        cache.set_resident_target(3 * p.heap_bytes());
+        let source = panel_source();
+        let put = |scope, id| cache.insert_reusable(scope, id, p.clone(), source.clone());
+        put("mining", 1);
+        assert!(cache.reusable("mining", 1, &source).is_none());
+        put("corr", 1);
+        put("corr", 2);
+        assert_eq!(cache.len(), 3);
+        assert!(cache.get("corr", 1).is_none());
+        assert!(cache.reusable("corr", 1, &source).is_some());
+        put("corr", 3);
+        assert!(cache.reusable("corr", 1, &source).is_some());
+        assert!(cache.reusable("corr", 2, &source).is_none());
+        assert!(cache.reusable("corr", 3, &source).is_some());
+        assert_eq!(cache.used_bytes(), 3 * p.heap_bytes());
+        cache.set_resident_target(0);
+        put("corr", 2);
+        assert_eq!(cache.len(), 1);
+        assert!(cache.get("mining", 1).is_some());
     }
 
     #[test]

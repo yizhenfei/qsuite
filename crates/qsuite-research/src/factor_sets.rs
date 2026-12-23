@@ -1,5 +1,10 @@
+mod rolling;
+mod rolling_corr;
+mod rolling_eval;
+mod rolling_select;
 use super::*;
 use curation_screen::RepLibrary;
+use rolling::build_rolling_slices_with_backend;
 use sha2::{Digest, Sha256};
 
 fn compile(
@@ -506,7 +511,7 @@ fn execute_exact_orthogonal(
         }
         checkpoint(&kept, exact_pairs, offset)?;
     }
-    let supply = SupplyClear(backend, ComputeKind::EvalGru);
+    let supply = SupplyClear(backend, ComputeKind::RankCorrelation);
     progress("正交去重", offset, compiled.len())?;
     while offset < compiled.len() {
         check_stop(stop)?;
@@ -515,10 +520,9 @@ fn execute_exact_orthogonal(
         }
         let end = (offset + EXACT_ORTH_WAVE).min(compiled.len());
         let wave = &compiled[offset..end];
-        let remaining = compiled.len() - offset;
-        supply
-            .0
-            .report_supply(ComputeKind::EvalGru, remaining, remaining);
+        let n = wave.len();
+        let units = n * kept.len() + if n > 1 { n * (n + 1) / 2 } else { 0 };
+        supply.0.report_supply(supply.1, units, units);
         let wave_sources = |slice: &[Candidate]| -> Vec<(i64, WireFactorSource)> {
             slice
                 .iter()
@@ -677,6 +681,7 @@ fn evaluate_pit_window_candidates(
             .map(|j| (j.factor_id, (j.need_eval, j.need_fingerprint)))
             .collect();
         let req = ComputeRequest::EvalSeeds(EvalSeedBatch {
+            omit_series: false,
             eval: prepared.eval.clone(),
             warmup_days,
             fp: FingerprintConfig::default(),
@@ -1224,9 +1229,10 @@ pub fn compute_rolling_slice_schedule(
     Ok(out)
 }
 
+#[cfg(test)]
 #[expect(
     clippy::too_many_arguments,
-    reason = "pure hysteresis selection kernel parameterized for unit testing"
+    reason = "reference implementation for rolling selection parity"
 )]
 pub fn select_slice_with_hysteresis(
     ranked: &[FactorSetItemSummary],
@@ -1338,243 +1344,6 @@ pub fn select_slice_with_hysteresis(
     (selected, replaced_count, jaccard_prev)
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "shared rolling slice builder used by both initial FactorSet build and SegmentEval continuation"
-)]
-fn build_rolling_slices_with_backend(
-    store: &FactorService,
-    study: &StudyRecord,
-    set_id: i64,
-    segment_seq: i32,
-    spec: &FactorSetFilterSpec,
-    rolling: &FactorSetRollingSpec,
-    prev_slices: &[FactorSetSliceRecord],
-    backend: &mut dyn KernelBackend,
-    stop: Option<&AtomicBool>,
-    progress: &mut dyn FnMut(&str, usize, usize) -> Result<()>,
-) -> Result<(Vec<FactorSetSliceRecord>, Option<String>)> {
-    let seg = study
-        .segment(segment_seq)
-        .ok_or_else(|| invalid("missing segment for rolling factor set"))?;
-    let seg_start: TradeDate = parse_stored(seg.start_date.clone())?;
-    let ppy = (study.market != "cn_a").then(|| {
-        qsuite_factor_types::eval::annualization_periods(&study.market, &study.bar_interval)
-    });
-    let ann = qsuite_factor_types::eval::annualization_periods(&study.market, &study.bar_interval);
-    let custom_head = Some(qsuite_factor_types::eval::HeadEvalSpec {
-        horizon: rolling.eval_horizon,
-        head_quantile: rolling.head_quantile,
-    });
-    let cal_prep = prepare_seed_eval_with_overrides(
-        study,
-        seg_start,
-        seg.end_date.clone().map(parse_stored).transpose()?,
-        spec.neutralize,
-        custom_head,
-        ppy,
-        backend,
-        stop,
-    )?;
-    let calendar: Vec<TradeDate> = cal_prep
-        .calendar_dates
-        .iter()
-        .map(|s| parse_stored(s.clone()))
-        .collect::<Result<Vec<_>>>()?;
-    let seg_end = cal_prep.resolved_end;
-    let schedule =
-        compute_rolling_slice_schedule(&calendar, seg_start, seg_end, rolling, prev_slices)?;
-    if schedule.is_empty() {
-        return Ok((Vec::new(), None));
-    }
-    let holdout_unlocked_at = study
-        .segments
-        .iter()
-        .find(|s| s.seq > 1 && s.unlocked_at.is_some())
-        .and_then(|s| s.unlocked_at.as_deref());
-    let mut prev_ids: Vec<i64> = prev_slices
-        .last()
-        .map_or_else(Vec::new, |s| s.factor_ids.clone());
-    let mut built = Vec::with_capacity(schedule.len());
-    let mut last_hash = None;
-    let total_slices = schedule.len();
-    for (idx, (slice_seq, win_start, win_end, eff_date)) in schedule.into_iter().enumerate() {
-        check_stop(stop)?;
-        progress("滚动切片筛选", idx, total_slices)?;
-        let candidates =
-            store.rolling_slice_candidates(study.id, spec, win_end, holdout_unlocked_at)?;
-        if candidates.is_empty() {
-            continue;
-        }
-        let prepared = prepare_seed_eval_with_overrides(
-            study,
-            win_start,
-            Some(win_end),
-            spec.neutralize,
-            custom_head,
-            ppy,
-            backend,
-            stop,
-        )?;
-        last_hash = Some(prepared.eval_config_hash.clone());
-        let excluded: HashSet<i64> = spec.exclude_ids.iter().copied().collect();
-        let explicit_includes: HashSet<i64> = spec
-            .include_ids
-            .iter()
-            .copied()
-            .filter(|id| !excluded.contains(id))
-            .collect();
-        let compiled = compile_candidates_skipping_legacy(&candidates, &explicit_includes, stop)?;
-        if compiled.is_empty() {
-            progress("滚动切片筛选", idx + 1, total_slices)?;
-            continue;
-        }
-        let mut expr_by_id: HashMap<i64, String> = HashMap::with_capacity(compiled.len());
-        let mut warmup_days = 0usize;
-        let mut ordered_all: Vec<i64> = Vec::with_capacity(compiled.len());
-        for c in compiled {
-            warmup_days = warmup_days.max(c.warmup);
-            expr_by_id.insert(c.id, c.expr);
-            ordered_all.push(c.id);
-        }
-        let mut eval_map =
-            store.load_window_evals_by_hash(&prepared.eval_config_hash, &ordered_all)?;
-        let mut jobs = Vec::new();
-        for &fid in &ordered_all {
-            if !eval_map.contains_key(&fid) {
-                jobs.push(EvalSeedItem {
-                    factor_id: fid,
-                    expr_toml: expr_by_id[&fid].clone(),
-                    need_eval: true,
-                    need_fingerprint: false,
-                });
-            }
-        }
-        if !jobs.is_empty() {
-            let total = jobs.len();
-            let supply = SupplyClear(backend, ComputeKind::EvalSeeds);
-            supply.0.report_supply(ComputeKind::EvalSeeds, total, total);
-            let req = ComputeRequest::EvalSeeds(EvalSeedBatch {
-                eval: prepared.eval.clone(),
-                warmup_days,
-                fp: FingerprintConfig::default(),
-                items: jobs,
-            });
-            stream_compute(supply.0, req, None, stop, |backend, range, resp| {
-                let ComputeResponse::SeedsEvaluated(out) = resp else {
-                    return Err(invalid("expected SeedsEvaluated for rolling slice"));
-                };
-                let mut reports = Vec::new();
-                for item in out.items {
-                    if let Some(report) = item.report {
-                        reports.push((item.factor_id, report));
-                    }
-                }
-                let refs: Vec<(i64, &qsuite_factor_types::eval::FactorEvalReport)> =
-                    reports.iter().map(|(id, r)| (*id, r)).collect();
-                store.upsert_window_evals_and_fingerprints(&refs, &[])?;
-                let left = total - range.end;
-                backend.report_supply(ComputeKind::EvalSeeds, left, left);
-                Ok(())
-            })?;
-            eval_map = store.load_window_evals_by_hash(&prepared.eval_config_hash, &ordered_all)?;
-        }
-        let mut items: Vec<FactorSetItemSummary> = ordered_all
-            .iter()
-            .filter(|id| !excluded.contains(id))
-            .filter_map(|id| eval_map.get(id).cloned())
-            .filter(|item| {
-                passes_factor_set_scalar_with_ann(item, spec, ann)
-                    && spec.min_positive_year_ratio.is_none_or(|min_pyr| {
-                        item.positive_year_ratio.is_some_and(|v| v >= min_pyr)
-                    })
-            })
-            .collect();
-        let mut seen: HashSet<i64> = items.iter().map(|i| i.factor_id).collect();
-        for &id in &spec.include_ids {
-            if !excluded.contains(&id)
-                && seen.insert(id)
-                && let Some(item) = eval_map.get(&id)
-            {
-                items.push(item.clone());
-            }
-        }
-        sort_factor_set_items_with_ann(
-            &mut items,
-            spec.sort_by,
-            spec.resolved_round_trip_cost_bps(),
-            ann,
-            rolling.eval_horizon,
-        );
-        let mut corr_map: HashMap<(i64, i64), f64> = HashMap::new();
-        if spec.max_abs_rank_corr.is_some() && items.len() > 1 {
-            let sources: Vec<(i64, WireFactorSource)> = items
-                .iter()
-                .filter_map(|i| {
-                    let expr = expr_by_id.get(&i.factor_id)?;
-                    Some((
-                        i.factor_id,
-                        WireFactorSource::Expr {
-                            expr_toml: expr.clone(),
-                        },
-                    ))
-                })
-                .collect();
-            for chunk in sources.chunks(EXACT_ORTH_TARGET_CHUNK) {
-                let pairs = dispatch_corr_matrix(
-                    backend,
-                    &prepared,
-                    chunk.to_vec(),
-                    sources.clone(),
-                    stop,
-                )?;
-                for pair in pairs {
-                    if let Some(corr) = pair.mean_rank_corr {
-                        corr_map.insert(corr_pair_key(pair.left_id, pair.right_id), corr);
-                    }
-                }
-            }
-        }
-        let cost_bps = spec.resolved_round_trip_cost_bps();
-        let (selected, replaced_count, jaccard_prev) = select_slice_with_hysteresis(
-            &items,
-            &prev_ids,
-            &spec.include_ids,
-            rolling,
-            spec.max_factors,
-            spec.max_abs_rank_corr,
-            |a, b| corr_map.get(&corr_pair_key(a, b)).copied().unwrap_or(0.0),
-            |item| {
-                net_head_excess(
-                    item.research.custom_head_ann_excess,
-                    item.research.custom_head_one_sided_turnover,
-                    rolling.eval_horizon,
-                    cost_bps,
-                    ann,
-                )
-            },
-        );
-        if !selected.is_empty() {
-            prev_ids = selected.clone();
-            built.push(FactorSetSliceRecord {
-                set_id,
-                segment_seq,
-                slice_seq,
-                window_start: win_start.to_string(),
-                window_end: win_end.to_string(),
-                effective_date: eff_date.to_string(),
-                eval_config_hash: prepared.eval_config_hash,
-                factor_ids: selected,
-                replaced_count,
-                jaccard_prev,
-                created_at: String::new(),
-            });
-        }
-        progress("滚动切片筛选", idx + 1, total_slices)?;
-    }
-    Ok((built, last_hash))
-}
-
 fn execute_rolling_factor_set(
     store: &FactorService,
     task_id: i64,
@@ -1596,11 +1365,18 @@ fn execute_rolling_factor_set(
         &plan.spec,
         rolling,
         &[],
+        Some(rolling::BuildTask {
+            id: task_id,
+            epoch: plan.run_epoch,
+            commit_seq: plan.commit_seq,
+            saved: plan.rolling_progress,
+        }),
         backend,
         stop,
         progress,
     )?;
     check_stop(stop)?;
+    let publication = Instant::now();
     if !store.complete_rolling_factor_set_build(
         task_id,
         plan.run_epoch,
@@ -1612,6 +1388,13 @@ fn execute_rolling_factor_set(
     )? {
         return Ok(None);
     }
+    tracing::info!(
+        task_id,
+        set_id = plan.set_id,
+        slices = slices.len(),
+        publication_ms = publication.elapsed().as_millis(),
+        "rolling factor set published"
+    );
     Ok(Some(store.get_study_factor_set(
         Some(&plan.study.id.to_string()),
         plan.set_id,
@@ -1644,6 +1427,7 @@ pub fn extend_rolling_factor_set_slices(
         &detail.set.spec,
         &rolling,
         &prev_slices,
+        None,
         backend,
         stop,
         &mut noop,
@@ -1653,8 +1437,34 @@ pub fn extend_rolling_factor_set_slices(
 
 #[cfg(test)]
 mod rolling_tests {
+    mod recovery_tests;
+    mod screen_tests;
+    mod selection_tests;
     use super::*;
     use qsuite_factor_types::eval::ResearchMetrics;
+
+    fn add_factor(store: &FactorService, expr: &str, discovered: &str) -> i64 {
+        let checked = compile(&format!("[steps]\noutput = '{expr}'")).unwrap();
+        let CreateFactorOutcome::Created { factor } = store
+            .create_factor(CreateFactorCmd {
+                market: qsuite_core::MarketDomain::CnA,
+                name: None,
+                description: None,
+                definition: FactorDefinition::Expr {
+                    checked: &checked,
+                    parents: &[],
+                },
+                origin: FactorCreateOrigin::Manual {
+                    watermark: Some(discovered.parse().unwrap()),
+                },
+                on_duplicate: DuplicatePolicy::RejectExisting,
+            })
+            .unwrap()
+        else {
+            panic!("expected distinct expressions")
+        };
+        factor.id
+    }
 
     fn mk_item(factor_id: i64, custom_head_ann_excess: f64) -> FactorSetItemSummary {
         FactorSetItemSummary {
@@ -2042,6 +1852,7 @@ mod rolling_tests {
             &spec,
             &rolling,
             &[],
+            None,
             &mut backend,
             None,
             &mut |_stage, done, total| {
@@ -2085,6 +1896,7 @@ mod rolling_tests {
             &spec,
             &rolling,
             &[],
+            None,
             &mut backend,
             None,
             &mut |_stage, _done, _total| Ok(()),

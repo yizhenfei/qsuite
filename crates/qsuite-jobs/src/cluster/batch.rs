@@ -167,6 +167,10 @@ impl Input {
             CurateInspect(b) => offsets(&b.items)?,
             ComputeFingerprints(b) | RefreshFingerprints(b) => offsets(&b.items)?,
             EvalSeeds(b) => offsets(&b.items)?,
+            ScreenTop5(b) => {
+                b.validate()?;
+                offsets(&b.items)?
+            }
             EvalGpBatch(b) => offsets(&b.items)?,
             EvalCandidates(b) => {
                 if b.probe {
@@ -488,6 +492,22 @@ fn validate_pair(
         range
     };
     let valid = match (payload, out) {
+        (ScreenTop5(b), Top5Screened(o)) => {
+            // The research caller has the prepared snapshot and compiled expression
+            // hashes. Check the wire contract here without compiling factors again.
+            let hash = |s: &str| s.len() == 64 && s.bytes().all(|c| c.is_ascii_hexdigit());
+            o.validate_metrics()?;
+            b.horizon == o.horizon
+                && hash(&o.eval_config_hash)
+                && b.items.get(range).is_some_and(|expected| {
+                    !expected.is_empty()
+                        && expected.len() == o.items.len()
+                        && expected
+                            .iter()
+                            .zip(&o.items)
+                            .all(|((id, _), item)| *id == item.factor_id && hash(&item.expr_hash))
+                })
+        }
         (EvalSeeds(b), SeedsEvaluated(o)) => {
             check_blobs(
                 &o.meta,
@@ -495,6 +515,11 @@ fn validate_pair(
                 o.items.iter().filter_map(|i| i.fingerprint.as_ref()),
             )?;
             o.panel_scope == o.meta.panel_scope
+                && (!b.omit_series
+                    || o.items
+                        .iter()
+                        .filter_map(|i| i.report.as_ref())
+                        .all(|r| r.daily.is_empty() && r.ic_series.is_empty()))
                 && b.items[range]
                     .iter()
                     .map(|i| (i.factor_id, i.need_eval, i.need_fingerprint))

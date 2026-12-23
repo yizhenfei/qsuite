@@ -98,6 +98,7 @@ FACTOR_SERVICE_OWNED_TABLES: frozenset[str] = frozenset(
         "factor_expr_analysis",
         "expr_candidates",
         "factor_evals",
+        "factor_top5_screens",
         "factor_fingerprints",
         "factor_combine_specs",
         "factor_combine_segment_models",

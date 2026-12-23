@@ -326,6 +326,151 @@ fn issue_21_batch_matches_individual_signals_and_reports() {
 }
 
 #[test]
+fn top5_matches_individual_reports_with_shared_expressions_and_overrides() {
+    use qsuite_eval::NeutralizeMode;
+    use qsuite_factor::ColumnBuffer;
+    use qsuite_factor_types::eval::HeadEvalSpec;
+    use std::sync::Arc;
+
+    let (_fixture, store, mut config) = long_market();
+    config.start = TradeDate::from_ymd(1992, 3, 2).unwrap();
+    config.ic_horizon = 3;
+    config.periods_per_year = Some(365.);
+    config.custom_head = Some(HeadEvalSpec {
+        horizon: 5,
+        head_quantile: 0.4,
+    });
+    config.param_overrides = vec![("w".into(), "3".into())];
+    let variants = ["", "-"].map(|sign| {
+        let spec = FactorSpec::parse_toml(&format!(
+            "[params]\nw=2\n[steps]\noutput='{sign}cs_rank(ts_delta(close, w))'"
+        ))
+        .unwrap();
+        check_factor(&spec).unwrap()
+    });
+    let pool = ComputePool::new(1);
+    for mode in [
+        NeutralizeMode::None,
+        NeutralizeMode::Market,
+        NeutralizeMode::Sector,
+        NeutralizeMode::Industry,
+        NeutralizeMode::MarketSize,
+        NeutralizeMode::SectorSize,
+        NeutralizeMode::IndustrySize,
+    ] {
+        config.neutralize = Some(mode);
+        let request = config
+            .data_request(8, FieldSet::from_batch(&variants))
+            .unwrap();
+        let screen_request = config
+            .signal_data_request(8, FieldSet::from_batch(&variants))
+            .unwrap();
+        assert_eq!(screen_request.sim_context, request.sim_context);
+        assert_eq!(
+            screen_request.fields.contains(&BuiltinField::CircCap),
+            mode.uses_size()
+        );
+        assert!(!screen_request.fields.contains(&BuiltinField::Amount));
+        assert!(request.fields.contains(&BuiltinField::Amount));
+        let explicit = config
+            .signal_data_request(
+                8,
+                [BuiltinField::Amount, BuiltinField::CircCap]
+                    .into_iter()
+                    .collect(),
+            )
+            .unwrap();
+        assert!(
+            explicit.fields.contains(&BuiltinField::Amount)
+                && explicit.fields.contains(&BuiltinField::CircCap)
+        );
+        let mut view = DataEngine::new(store.clone())
+            .prepare_shared(&request)
+            .unwrap();
+        let data = Arc::make_mut(&mut view);
+        assert!(data.first > 0 && data.panel.eval_start_idx > 3);
+        let width = data.securities().len();
+        let caps = (0..width).map(|i| (i * i) as f64).collect::<Vec<_>>();
+        data.panel.loaded.numeric.insert(
+            BuiltinField::CircCap,
+            ColumnBuffer::contiguous(caps.repeat(data.panel.rows()), width),
+        );
+        data.initial_price_history[1] = Some((0, 6));
+        data.prices[5][2] = f64::NAN;
+        let spec = &variants[0].spec;
+        let report = EvalContext(&view).evaluate(spec, &config).unwrap();
+        let mut narrow = DataEngine::new(store.clone())
+            .prepare_shared(&screen_request)
+            .unwrap();
+        let data = Arc::make_mut(&mut narrow);
+        if mode.uses_size() {
+            data.panel.loaded.numeric.insert(
+                BuiltinField::CircCap,
+                view.panel.loaded.numeric[&BuiltinField::CircCap].clone(),
+            );
+        }
+        data.initial_price_history[1] = Some((0, 6));
+        data.prices[5][2] = f64::NAN;
+        let screen = EvalBatch::without_forward_returns(&pool, narrow, config.clone());
+        let batch = EvalBatch::new(&pool, view, config.clone(), 2);
+        assert_eq!(screen.reserved_bytes(), 0);
+        assert!(batch.reserved_bytes() > 0);
+        let screen = screen.with_shared_expressions(&variants);
+        let batch = batch.with_shared_expressions(&variants);
+        assert_eq!(report.config.warmup_days, 3);
+        let r = report.research.unwrap();
+        assert_ne!(
+            r.custom_head_ir.map(f64::to_bits),
+            r.top5_ir_5d.map(f64::to_bits)
+        );
+        for (h, expected) in [
+            (1, [r.top5_ann_excess, r.top5_ir, r.top5_one_sided_turnover]),
+            (
+                5,
+                [
+                    r.top5_ann_excess_5d,
+                    r.top5_ir_5d,
+                    r.top5_one_sided_turnover_5d,
+                ],
+            ),
+            (
+                10,
+                [
+                    r.top5_ann_excess_10d,
+                    r.top5_ir_10d,
+                    r.top5_one_sided_turnover_10d,
+                ],
+            ),
+            (
+                20,
+                [
+                    r.top5_ann_excess_20d,
+                    r.top5_ir_20d,
+                    r.top5_one_sided_turnover_20d,
+                ],
+            ),
+        ] {
+            assert!(expected.iter().all(Option::is_some), "{mode:?} {h}");
+            for inputs in [&screen, &batch] {
+                let (ann, ir, turnover) = inputs.evaluate_top5(spec, h).unwrap();
+                assert_eq!(
+                    [ann, ir, turnover].map(|x| x.map(f64::to_bits)),
+                    expected.map(|x| x.map(f64::to_bits)),
+                    "{mode:?} {h}"
+                );
+            }
+        }
+        let (_, _, timing) = batch
+            .evaluate_with_signal_and_timing(&variants[1].spec)
+            .unwrap();
+        assert!(timing.expr_eval.shared_hits > 0);
+        // Screening warmed the expression cache but left the IC return rows unbuilt.
+        assert!(timing.simulate.forward_rows_built > 0);
+        assert_eq!(timing.simulate.forward_rows_reused, 0);
+    }
+}
+
+#[test]
 fn shared_context_matches_individual_reports() {
     let (_fixture, store, dates) = fixture();
     let mut config = EvalConfig::new(dates[5]);

@@ -611,7 +611,11 @@ impl TaskExecutor for FactorSetExecutor {
         let mut shutdown = ctx.shutdown.clone();
         let res = async {
             if checkpoint.is_none() {
-                let (stage, unit) = initial_stage(self.kind());
+                let (stage, unit) = if ctx.task.progress_unit.as_deref() == Some("切片") {
+                    (qsuite_factor_service::ROLLING_STAGE, "切片")
+                } else {
+                    initial_stage(self.kind())
+                };
                 ctx.update_stage_async(stage, unit).await?;
                 let cursor_json = manager
                     .blocking(move |m| {
@@ -1390,6 +1394,7 @@ fn checkpoint_inputs(kind: TaskKind, checkpoint: &TaskCheckpoint) -> Result<serd
     if let Some(inputs) = cursor.as_object_mut() {
         if kind == TaskKind::FactorSet {
             inputs.remove("orthogonal");
+            inputs.remove(qsuite_factor_service::ROLLING_CHECKPOINT_KEY);
         }
         if matches!(kind, TaskKind::Gru | TaskKind::Combine) {
             inputs.remove(qsuite_factor_service::SHARD_CHECKPOINT_KEY);
@@ -1763,7 +1768,7 @@ impl TaskManager {
                          SELECT ?1, seq, factor_id FROM study_factor_set_inputs WHERE task_id=?2",
                         params![new, id],
                     )?;
-                    tx.execute("UPDATE tasks SET stage='排队等待执行',progress_total=?,progress_unit='因子' WHERE task_id=?",params![old.progress_total,new])?;
+                    tx.execute("UPDATE tasks SET stage='排队等待执行',progress_total=?,progress_unit=? WHERE task_id=?",params![old.progress_total,old.progress_unit.as_deref().unwrap_or("因子"),new])?;
                     None
                 }
                 TaskKind::Mining=>{

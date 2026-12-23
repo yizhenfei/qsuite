@@ -1,4 +1,4 @@
-pub const CURRENT_DB_VERSION: i32 = 31;
+pub const CURRENT_DB_VERSION: i32 = 32;
 
 mod error;
 mod facades;
@@ -17,7 +17,8 @@ pub use store::curation::{
 };
 pub use store::factor_sets::{
     FactorSetBuildCandidate, FactorSetBuildPlan, FactorSetFingerprint, FactorSetProgress,
-    is_editable_study, passes_factor_set_scalar, passes_factor_set_scalar_with_ann,
+    ROLLING_CHECKPOINT_KEY, ROLLING_STAGE, RollingBuildProgress, RollingPhase, RollingPosition,
+    RollingWindow, is_editable_study, passes_factor_set_scalar, passes_factor_set_scalar_with_ann,
     sort_factor_set_items, sort_factor_set_items_with_ann,
 };
 pub use store::gp::{

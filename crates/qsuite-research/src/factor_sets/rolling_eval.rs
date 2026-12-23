@@ -1,0 +1,371 @@
+use super::*;
+use qsuite_factor_types::eval::Top5Screen;
+use std::time::Duration;
+
+#[derive(Default)]
+pub(super) struct EvaluationStats {
+    pub screened: usize,
+    pub evaluated: usize,
+    pub read: Duration,
+    pub write: Duration,
+}
+
+fn timed<T>(elapsed: &mut Duration, operation: impl FnOnce() -> Result<T>) -> Result<T> {
+    let start = Instant::now();
+    let result = operation();
+    *elapsed += start.elapsed();
+    result
+}
+
+struct Gate {
+    horizon: usize,
+    min_ir: Option<f64>,
+    min_net: Option<f64>,
+    cost_bps: f64,
+    ann: f64,
+}
+
+impl Gate {
+    fn for_spec(spec: &FactorSetFilterSpec, ann: f64) -> Option<Self> {
+        let r = &spec.research;
+        let options = [
+            (5, r.min_top5_ir_5d, spec.min_net_top5_excess_5d),
+            (10, r.min_top5_ir_10d, spec.min_net_top5_excess_10d),
+            (20, r.min_top5_ir_20d, None),
+            (1, r.min_top5_ir, None),
+        ];
+        let (horizon, min_ir, min_net) = options
+            .into_iter()
+            .find(|v| v.1.is_some())
+            .or_else(|| options.into_iter().find(|v| v.2.is_some()))?;
+        Some(Self {
+            horizon,
+            min_ir,
+            min_net,
+            cost_bps: spec.resolved_round_trip_cost_bps(),
+            ann,
+        })
+    }
+
+    fn rejects(&self, item: &Top5Screen) -> bool {
+        // A full report also passes through JSON in storage. Resolve ties and
+        // possible round-trip differences (including cancellation) there.
+        let below = |metric: Option<f64>, bound: Option<f64>, scale: f64| {
+            bound.is_some_and(|limit| {
+                metric.is_none_or(|v| {
+                    let tolerance =
+                        16. * f64::EPSILON * scale.max(v.abs()).max(limit.abs()).max(1.);
+                    v + tolerance < limit
+                })
+            })
+        };
+        below(item.ir, self.min_ir, 1.)
+            || below(
+                net_head_excess(
+                    item.ann_excess,
+                    item.one_sided_turnover,
+                    self.horizon,
+                    self.cost_bps,
+                    self.ann,
+                ),
+                self.min_net,
+                item.ann_excess.unwrap_or_default().abs(),
+            )
+    }
+}
+
+#[test]
+fn gate_uses_only_configured_thresholds_and_defers_rounding_boundaries() {
+    let mut item = Top5Screen {
+        factor_id: 1,
+        expr_hash: "expr".into(),
+        ir: Some(2.8),
+        ann_excess: Some(0.25),
+        one_sided_turnover: Some(0.4),
+    };
+    assert!(Gate::for_spec(&FactorSetFilterSpec::default(), 242.).is_none());
+    for (field, horizon) in [
+        ("min_top5_ir", 1),
+        ("min_top5_ir_5d", 5),
+        ("min_top5_ir_10d", 10),
+        ("min_top5_ir_20d", 20),
+    ] {
+        let spec = serde_json::from_value(serde_json::json!({ (field): 2.8 })).unwrap();
+        let gate = Gate::for_spec(&spec, 242.).unwrap();
+        assert_eq!(gate.horizon, horizon);
+        for (ir, reject) in [
+            (Some(2.8), false),
+            (Some(2.8_f64.next_down()), false),
+            (Some(2.7), true),
+            (None, true),
+        ] {
+            item.ir = ir;
+            assert_eq!(gate.rejects(&item), reject);
+        }
+    }
+    for (field, horizon) in [
+        ("min_net_top5_excess_5d", 5),
+        ("min_net_top5_excess_10d", 10),
+    ] {
+        let bound = net_head_excess(Some(0.25), Some(0.4), horizon, 30., 365.).unwrap();
+        let spec = serde_json::from_value(serde_json::json!({
+            (field):bound, "round_trip_cost_bps":30.
+        }))
+        .unwrap();
+        let gate = Gate::for_spec(&spec, 365.).unwrap();
+        assert_eq!(gate.horizon, horizon);
+        assert!(gate.min_ir.is_none());
+        for (turnover, reject) in [
+            (Some(0.4), false),
+            (Some(0.4_f64.next_up()), false),
+            (Some(0.5), true),
+            (None, true),
+        ] {
+            item.one_sided_turnover = turnover;
+            assert_eq!(gate.rejects(&item), reject);
+        }
+    }
+}
+
+pub(super) struct WindowEvaluation<'a> {
+    pub store: &'a FactorService,
+    pub prepared: &'a PrepareSeedEvalOutput,
+    pub spec: &'a FactorSetFilterSpec,
+    pub compiled: &'a [Candidate],
+    pub ann: f64,
+    pub stop: Option<&'a AtomicBool>,
+}
+
+type StageProgress<'a> = dyn FnMut(&str, usize, usize) -> Result<()> + 'a;
+
+impl WindowEvaluation<'_> {
+    /// Only missing, non-mandatory reports are eligible for early rejection.
+    fn screen(
+        &self,
+        backend: &mut dyn KernelBackend,
+        gate: &Gate,
+        pending: &mut Vec<&Candidate>,
+        required: &HashSet<i64>,
+        progress: &mut StageProgress<'_>,
+        stats: &mut EvaluationStats,
+    ) -> Result<()> {
+        let hash = &self.prepared.eval_config_hash;
+        let ids: Vec<_> = pending
+            .iter()
+            .map(|c| c.id)
+            .filter(|id| !required.contains(id))
+            .collect();
+        let mut screens = timed(&mut stats.read, || {
+            self.store.load_top5_screens(hash, gate.horizon, &ids)
+        })?;
+        let missing: Vec<_> = pending
+            .iter()
+            .copied()
+            .filter(|c| !required.contains(&c.id) && !screens.contains_key(&c.id))
+            .collect();
+        let total = missing.len();
+        stats.screened = total;
+        if total > 0 {
+            let stage = format!("{} 日 Top 5% 初筛", gate.horizon);
+            let count = self
+                .compiled
+                .iter()
+                .filter(|c| !required.contains(&c.id))
+                .count();
+            progress(&stage, count - total, count)?;
+            let supply = SupplyClear(backend, ComputeKind::ScreenTop5);
+            supply.0.report_supply(supply.1, total, total);
+            let req = ComputeRequest::ScreenTop5(ScreenTop5Batch {
+                eval: self.prepared.eval.clone(),
+                warmup_days: self.warmup_days(),
+                horizon: gate.horizon,
+                items: missing.iter().map(|c| (c.id, c.expr.clone())).collect(),
+            });
+            stream_compute(
+                supply.0,
+                req,
+                Some(512),
+                self.stop,
+                |backend, range, resp| {
+                    let ComputeResponse::Top5Screened(out) = resp else {
+                        return Err(invalid("expected Top5Screened"));
+                    };
+                    if out.eval_config_hash != *hash
+                        || out.horizon != gate.horizon
+                        || out.items.len() != range.len()
+                        || out
+                            .items
+                            .iter()
+                            .zip(&missing[range.clone()])
+                            .any(|(item, c)| item.factor_id != c.id || item.expr_hash != c.hash)
+                    {
+                        return Err(invalid("rolling Top 5% batch mismatch"));
+                    }
+                    check_stop(self.stop)?;
+                    timed(&mut stats.write, || {
+                        self.store
+                            .upsert_top5_screens(hash, gate.horizon, &out.items)
+                    })?;
+                    screens.extend(out.items.into_iter().map(|s| (s.factor_id, s)));
+                    let left = total - range.end;
+                    backend.report_supply(ComputeKind::ScreenTop5, left, left);
+                    progress(&stage, count - left, count)
+                },
+            )?;
+        }
+        pending.retain(|c| {
+            required.contains(&c.id)
+                || !screens
+                    .get(&c.id)
+                    .is_some_and(|s| s.expr_hash == c.hash && gate.rejects(s))
+        });
+        Ok(())
+    }
+
+    fn warmup_days(&self) -> usize {
+        self.compiled
+            .iter()
+            .map(|c| c.warmup)
+            .max()
+            .unwrap_or_default()
+    }
+
+    fn evaluate_full(
+        &self,
+        backend: &mut dyn KernelBackend,
+        pending: &[&Candidate],
+        cached: usize,
+        progress: &mut StageProgress<'_>,
+        stats: &mut EvaluationStats,
+    ) -> Result<()> {
+        let total = pending.len();
+        stats.evaluated = total;
+        let prep = self.prepared;
+        let supply = SupplyClear(backend, ComputeKind::EvalSeeds);
+        supply.0.report_supply(supply.1, total, total);
+        let req = ComputeRequest::EvalSeeds(EvalSeedBatch {
+            eval: prep.eval.clone(),
+            warmup_days: self.warmup_days(),
+            fp: FingerprintConfig::default(),
+            omit_series: true,
+            items: pending
+                .iter()
+                .map(|c| EvalSeedItem {
+                    factor_id: c.id,
+                    expr_toml: c.expr.clone(),
+                    need_eval: true,
+                    need_fingerprint: false,
+                })
+                .collect(),
+        });
+        progress("完整评测", cached, cached + total)?;
+        stream_compute(
+            supply.0,
+            req,
+            Some(256),
+            self.stop,
+            |backend, range, resp| {
+                let ComputeResponse::SeedsEvaluated(out) = resp else {
+                    return Err(invalid("expected SeedsEvaluated for rolling slice"));
+                };
+                if out.panel_scope != prep.panel_scope
+                    || out.meta.panel_scope != prep.panel_scope
+                    || out.meta.fp_config_hash != prep.fp_config_hash
+                    || out.items.len() != range.len()
+                {
+                    return Err(invalid("rolling eval batch mismatch"));
+                }
+                let mut reports = Vec::with_capacity(out.items.len());
+                for (item, c) in out.items.iter().zip(&pending[range.clone()]) {
+                    let report = item
+                        .report
+                        .as_ref()
+                        .ok_or_else(|| invalid("missing rolling evaluation"))?;
+                    if item.factor_id != c.id
+                        || report.expr_hash != c.hash
+                        || report.eval_config_hash != prep.eval_config_hash
+                    {
+                        return Err(invalid("rolling factor or evaluation hash mismatch"));
+                    }
+                    reports.push((item.factor_id, report));
+                }
+                check_stop(self.stop)?;
+                timed(&mut stats.write, || {
+                    self.store
+                        .upsert_window_evals_and_fingerprints(&reports, &[])
+                })?;
+                let left = total - range.end;
+                backend.report_supply(ComputeKind::EvalSeeds, left, left);
+                progress("完整评测", cached + range.end, cached + total)
+            },
+        )
+    }
+
+    pub fn ranked(
+        &self,
+        backend: &mut dyn KernelBackend,
+        required: &HashSet<i64>,
+        mut progress: impl FnMut(&str, usize, usize) -> Result<()>,
+    ) -> Result<(Vec<FactorSetItemSummary>, EvaluationStats)> {
+        let mut stats = EvaluationStats::default();
+        let ids: Vec<_> = self.compiled.iter().map(|c| c.id).collect();
+        let hash = &self.prepared.eval_config_hash;
+        let mut reports = timed(&mut stats.read, || {
+            self.store.load_window_evals_by_hash(hash, &ids)
+        })?;
+        let mut pending: Vec<_> = self
+            .compiled
+            .iter()
+            .filter(|c| !reports.contains_key(&c.id))
+            .collect();
+        if !pending.is_empty()
+            && let Some(gate) = Gate::for_spec(self.spec, self.ann)
+        {
+            self.screen(
+                backend,
+                &gate,
+                &mut pending,
+                required,
+                &mut progress,
+                &mut stats,
+            )?;
+        }
+        if !pending.is_empty() {
+            self.evaluate_full(backend, &pending, reports.len(), &mut progress, &mut stats)?;
+            // Read back only the newly written rows, using the same stored
+            // representation and rounding as historical reports.
+            let written: Vec<_> = pending.iter().map(|c| c.id).collect();
+            let more = timed(&mut stats.read, || {
+                self.store.load_window_evals_by_hash(hash, &written)
+            })?;
+            if more.len() != written.len() {
+                return Err(invalid("incomplete rolling evaluation cache"));
+            }
+            reports.extend(more);
+        }
+        let spec = self.spec;
+        let included: HashSet<_> = spec.include_ids.iter().copied().collect();
+        let mut items: Vec<_> = reports
+            .into_values()
+            .filter(|item| {
+                !spec.exclude_ids.contains(&item.factor_id)
+                    && (included.contains(&item.factor_id)
+                        || (passes_factor_set_scalar_with_ann(item, spec, self.ann)
+                            && spec.min_positive_year_ratio.is_none_or(|min| {
+                                item.positive_year_ratio.is_some_and(|r| r >= min)
+                            })))
+            })
+            .collect();
+        sort_factor_set_items_with_ann(
+            &mut items,
+            spec.sort_by,
+            spec.resolved_round_trip_cost_bps(),
+            self.ann,
+            spec.rolling
+                .as_ref()
+                .ok_or_else(|| invalid("missing rolling spec"))?
+                .eval_horizon,
+        );
+        Ok((items, stats))
+    }
+}

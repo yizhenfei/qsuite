@@ -293,6 +293,7 @@ pub enum ComputeKind {
     RunGruTrain,
     FinalizeGru,
     EvalGru,
+    RankCorrelation,
     PrepareCombine,
     RunCombine,
     FinalizeCombine,
@@ -305,6 +306,7 @@ pub enum ComputeKind {
     CurateScreen,
     PrepareSeedEval,
     EvalSeeds,
+    ScreenTop5,
     ComputeFingerprints,
     EvalCandidates,
     EvalGpBatch,
@@ -350,11 +352,13 @@ impl WorkerCapabilities {
             RunGruTrain,
             FinalizeGru,
             EvalGru,
+            RankCorrelation,
             PrepareCuration,
             CurateInspect,
             CurateScreen,
             PrepareSeedEval,
             EvalSeeds,
+            ScreenTop5,
             ComputeFingerprints,
             EvalCandidates,
             EvalGpBatch,
@@ -457,6 +461,9 @@ impl ComputeRequest {
             Self::PrepareGru(_) => ComputeKind::PrepareGru,
             Self::RunGruTrain(_) | Self::RunGruShard(_) => ComputeKind::RunGruTrain,
             Self::FinalizeGru(_) => ComputeKind::FinalizeGru,
+            Self::EvalGru(r) if matches!(r.task, GruEvalTask::CorrMatrix { .. }) => {
+                ComputeKind::RankCorrelation
+            }
             Self::EvalGru(_) => ComputeKind::EvalGru,
             Self::PrepareCombine(_) => ComputeKind::PrepareCombine,
             Self::RunCombine(_) | Self::RunCombineShard(_) => ComputeKind::RunCombine,
@@ -471,6 +478,7 @@ impl ComputeRequest {
             Self::CurateScreen(_) => ComputeKind::CurateScreen,
             Self::PrepareSeedEval(_) => ComputeKind::PrepareSeedEval,
             Self::EvalSeeds(_) => ComputeKind::EvalSeeds,
+            Self::ScreenTop5(_) => ComputeKind::ScreenTop5,
             Self::ComputeFingerprints(_) => ComputeKind::ComputeFingerprints,
             Self::EvalCandidates(_) => ComputeKind::EvalCandidates,
             Self::EvalGpBatch(_) => ComputeKind::EvalGpBatch,
@@ -526,6 +534,7 @@ impl ComputeRequest {
         match self {
             Self::CurateInspect(b) => b.items.len(),
             Self::EvalSeeds(b) => b.items.len(),
+            Self::ScreenTop5(b) => b.items.len(),
             Self::EvalCandidates(b) => b.items.len(),
             Self::EvalGpBatch(b) => b.items.len(),
             Self::ComputeFingerprints(b) | Self::RefreshFingerprints(b) => b.items.len(),
@@ -652,6 +661,7 @@ impl ComputeResponse {
             Self::BacktestCompleted(b) => b.run.equity_curve.len() as u64,
             Self::CurationInspected(b) => b.items.len() as u64,
             Self::SeedsEvaluated(b) => b.items.len() as u64,
+            Self::Top5Screened(b) => b.items.len() as u64,
             Self::CandidatesEvaluated(b) => b.items.len() as u64,
             Self::GpBatchEvaluated(b) => b.items.len() as u64,
             Self::FingerprintsComputed(b) | Self::FingerprintsRefreshed(b) => {
@@ -1064,6 +1074,7 @@ pub enum ComputeRequest {
     CurateScreen(CurateScreenBatch),
     PrepareSeedEval(PrepareSeedEvalRequest),
     EvalSeeds(EvalSeedBatch),
+    ScreenTop5(ScreenTop5Batch),
     ComputeFingerprints(ComputeFingerprintsBatch),
     EvalCandidates(EvalCandidatesBatch),
     EvalGpBatch(EvalGpBatchRequest),
@@ -1095,6 +1106,7 @@ pub enum ComputeResponse {
     CurationScreened(CurateScreenOutput),
     SeedEvalPrepared(PrepareSeedEvalOutput),
     SeedsEvaluated(EvalSeedOutput),
+    Top5Screened(ScreenTop5Output),
     FingerprintsComputed(ComputeFingerprintsOutput),
     CandidatesEvaluated(EvalCandidatesOutput),
     GpBatchEvaluated(EvalGpBatchOutput),
@@ -1564,6 +1576,8 @@ pub struct EvalSeedBatch {
     pub fp: FingerprintConfig,
     pub eval: EvalConfig,
     pub warmup_days: usize,
+    /// Release daily and IC series after computing the full report.
+    pub omit_series: bool,
     pub items: Vec<EvalSeedItem>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1586,6 +1600,51 @@ pub struct EvalSeedResult {
     pub factor_id: i64,
     pub report: Option<FactorEvalReport>,
     pub fingerprint: Option<WireFingerprint>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScreenTop5Batch {
+    pub eval: EvalConfig,
+    pub warmup_days: usize,
+    pub horizon: usize,
+    pub items: Vec<(i64, String)>,
+}
+impl ScreenTop5Batch {
+    pub fn validate(&self) -> Result<(), ProtoError> {
+        if !matches!(self.horizon, 1 | 5 | 10 | 20) {
+            return Err(ProtoError::Invalid("invalid Top 5% horizon"));
+        }
+        let mut ids = std::collections::HashSet::with_capacity(self.items.len());
+        if self.items.is_empty()
+            || self
+                .items
+                .iter()
+                .any(|(id, expr)| *id <= 0 || expr.trim().is_empty() || !ids.insert(*id))
+        {
+            return Err(ProtoError::Invalid("invalid or duplicate Top 5% input"));
+        }
+        Ok(())
+    }
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScreenTop5Output {
+    pub eval_config_hash: String,
+    pub horizon: usize,
+    pub items: Vec<qsuite_factor_types::eval::Top5Screen>,
+}
+impl ScreenTop5Output {
+    // Reject non-finite values before JSON turns them into missing observations.
+    pub fn validate_metrics(&self) -> Result<(), ProtoError> {
+        if self.items.iter().any(|item| {
+            [item.ann_excess, item.ir, item.one_sided_turnover]
+                .into_iter()
+                .flatten()
+                .any(|v| !v.is_finite())
+        }) {
+            return Err(ProtoError::Invalid("non-finite Top 5% metric"));
+        }
+        Ok(())
+    }
 }
 
 use qsuite_factor_types::combine::FeaturePreprocess;

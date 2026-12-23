@@ -3,6 +3,13 @@ use qsuite_data_engine::{DataRequest, SimContextRequest};
 pub use qsuite_data_engine::{ExecPriceMode, NeutralizeMode, UniverseSpec};
 pub use qsuite_factor_types::eval::{EvalConfig, EvalTypeError, optional_display};
 pub trait EvalConfigExt {
+    /// Request formula and neutralization inputs without report-only exposures.
+    fn signal_data_request(
+        &self,
+        warmup_days: usize,
+        fields: qsuite_factor::FieldSet,
+    ) -> Result<DataRequest, EvalError>;
+
     fn data_request(
         &self,
         warmup_days: usize,
@@ -20,6 +27,18 @@ impl EvalConfigExt for EvalConfig {
         for field in [AdjClose, Amount, CircCap] {
             fields.insert(field);
         }
+        self.signal_data_request(warmup_days, fields)
+    }
+
+    fn signal_data_request(
+        &self,
+        warmup_days: usize,
+        mut fields: qsuite_factor::FieldSet,
+    ) -> Result<DataRequest, EvalError> {
+        let neutralize = self.validate_mode()?;
+        if neutralize.uses_size() {
+            fields.insert(qsuite_factor::BuiltinField::CircCap);
+        }
         Ok(DataRequest {
             eval_start: self.start,
             eval_end: self.end,
@@ -29,7 +48,7 @@ impl EvalConfigExt for EvalConfig {
             benchmark: self.benchmark,
             min_list_days: self.min_list_days,
             sim_context: Some(SimContextRequest {
-                neutralize: self.validate_mode()?,
+                neutralize,
                 exec_price: self.exec_price,
                 decay: self.decay,
                 history_days: None,
