@@ -4,7 +4,7 @@ use rust_decimal::Decimal;
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error};
 use std::{collections::BTreeMap, sync::Arc};
 
-use qsuite_factor_types::backtest::{exact_decimal, iso_date, optional_string};
+use qsuite_backtest_types::exact_decimal;
 
 use crate::{BacktestError, sdk_raw};
 
@@ -184,14 +184,12 @@ pub enum RiskFreeDailyMethod {
     Simple252,
 }
 
-pub use qsuite_factor_types::backtest::{SubPortfolioConfig, SubPortfolioKind};
+pub use qsuite_backtest_types::{SubPortfolioConfig, SubPortfolioKind};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(remote = "Self")]
 pub struct BacktestConfig {
-    #[serde(with = "iso_date")]
     pub start_date: TradeDate,
-    #[serde(with = "iso_date")]
     pub end_date: TradeDate,
     pub lookback_days: usize,
     #[serde(default)]
@@ -224,7 +222,7 @@ pub struct BacktestConfig {
     pub future_close_today_commission_rate: Decimal,
     #[serde(default = "default_future_slippage_ticks")]
     pub future_slippage_ticks: u32,
-    #[serde(default, with = "optional_string")]
+    #[serde(default)]
     pub benchmark: Option<SecurityId>,
     #[serde(with = "exact_decimal")]
     pub commission_rate: Decimal,

@@ -1,7 +1,7 @@
 use crate::EvalError;
 use qsuite_data_engine::{DataRequest, SimContextRequest};
 pub use qsuite_data_engine::{ExecPriceMode, NeutralizeMode, UniverseSpec};
-pub use qsuite_factor_types::eval::{EvalConfig, EvalTypeError, optional_display};
+pub use qsuite_factor_types::eval::{EvalConfig, EvalTypeError};
 pub trait EvalConfigExt {
     /// Request formula and neutralization inputs without report-only exposures.
     fn signal_data_request(

@@ -22,7 +22,8 @@ parquet = { workspace = true, optional = true }
 qsuite-strategy-sdk.workspace = true
 rust_decimal.workspace = true
 tempfile = { workspace = true, optional = true }
-qsuite-factor-types.workspace = true
+qsuite-backtest-types.workspace = true
+qsuite-factor-types = { workspace = true, features = ["codec"] }
 qsuite-core.workspace = true
 qsuite-store.workspace = true
 qsuite-data-engine.workspace = true

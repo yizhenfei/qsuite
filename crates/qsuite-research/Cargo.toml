@@ -21,7 +21,9 @@ qsuite-data-engine.workspace = true
 qsuite-eval.workspace = true
 qsuite-factor.workspace = true
 qsuite-factor-service.workspace = true
-qsuite-factor-types.workspace = true
+qsuite-factor-types = { workspace = true, features = ["codec"] }
+rand.workspace = true
+rand_chacha.workspace = true
 qsuite-gp.workspace = true
 serde.workspace = true
 serde_json.workspace = true

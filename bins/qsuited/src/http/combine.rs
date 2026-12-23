@@ -42,8 +42,8 @@ async fn list_combine_runs(
     ApiPath(target): ApiPath<String>,
     ApiQuery(query): ApiQuery<CombineRunsQuery>,
 ) -> Result<Json<Vec<StudyCombineRunRecord>>, ApiError> {
-    let tags = qsuite_factor_types::meta::parse_tag_filter(query.tag.as_deref())
-        .map_err(JobsError::Invalid)?;
+    let tags =
+        qsuite_core::meta::parse_tag_filter(query.tag.as_deref()).map_err(JobsError::Invalid)?;
     let mut runs = manager
         .list_study_combine_runs_with_meta(
             target,

@@ -510,9 +510,8 @@ impl FactorService {
                 "UPDATE tasks SET progress_unit='折', updated_at=?1 WHERE task_id=?2",
                 params![stamp, task_id],
             )?;
-            let norm_tags =
-                qsuite_factor_types::meta::normalize_tags(&input.tags).map_err(InvalidInput)?;
-            let norm_desc = qsuite_factor_types::meta::normalize_note(input.description.as_deref())
+            let norm_tags = qsuite_core::meta::normalize_tags(&input.tags).map_err(InvalidInput)?;
+            let norm_desc = qsuite_core::meta::normalize_note(input.description.as_deref())
                 .map_err(InvalidInput)?;
             tx.execute(
                 "INSERT INTO study_combine_runs(
@@ -567,7 +566,7 @@ impl FactorService {
         limit: usize,
         offset: usize,
     ) -> Result<Vec<StudyCombineRunRecord>> {
-        let norm_tags = qsuite_factor_types::meta::normalize_tags(tags).map_err(InvalidInput)?;
+        let norm_tags = qsuite_core::meta::normalize_tags(tags).map_err(InvalidInput)?;
         self.list_combine_runs(
             study_id,
             status,
@@ -595,9 +594,9 @@ impl FactorService {
         input: &UpdateAssetMetaInput,
     ) -> Result<StudyCombineRunRecord> {
         let norm_note = match &input.note {
-            Some(opt) => Some(
-                qsuite_factor_types::meta::normalize_note(opt.as_deref()).map_err(InvalidInput)?,
-            ),
+            Some(opt) => {
+                Some(qsuite_core::meta::normalize_note(opt.as_deref()).map_err(InvalidInput)?)
+            }
             None => None,
         };
         self.write_tx(|tx| {
@@ -606,7 +605,7 @@ impl FactorService {
             if existing.study_id != study.id {
                 return Err(FactorServiceError::NotFound(format!("combine run #{run_id}")));
             }
-            let next_tags = qsuite_factor_types::meta::apply_tag_delta(
+            let next_tags = qsuite_core::meta::apply_tag_delta(
                 &existing.tags,
                 &input.add_tags,
                 &input.remove_tags,

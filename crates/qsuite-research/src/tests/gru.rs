@@ -71,7 +71,7 @@ fn queue(f: &Fixture, cfg: &RunConfig) -> i64 {
             trials_total: cfg
                 .mine
                 .as_ref()
-                .map_or(1, |m| m.expand_candidates().unwrap().len()),
+                .map_or(1, |m| crate::gru::expand_gru_candidates(m).unwrap().len()),
             config_hash: "test",
             config_toml: &toml::to_string(cfg).unwrap(),
         })
@@ -289,7 +289,7 @@ fn gru_train_archive_replay_and_cancel() {
 }
 
 fn mine_config() -> RunConfig {
-    let mine = GruMineConfig::deserialize_toml(
+    let mine: GruMineConfig = toml::from_str(
         r#"
 [eval]
 start_date="2020-01-01"
@@ -501,7 +501,7 @@ fn gru_gate_two_recomputes_missing_expression_and_lgbm_fingerprints() {
                 trials_total: cfg
                     .mine
                     .as_ref()
-                    .map_or(1, |m| m.expand_candidates().unwrap().len()),
+                    .map_or(1, |m| crate::gru::expand_gru_candidates(m).unwrap().len()),
                 config_hash: "test",
                 config_toml: &toml::to_string(&cfg).unwrap(),
             })
@@ -635,4 +635,58 @@ fn plan_gru_shards_partitions_evenly_and_respects_threshold() {
     let min_len = s16_2s.iter().map(|r| r.len()).min().unwrap();
     let max_len = s16_2s.iter().map(|r| r.len()).max().unwrap();
     assert!(max_len - min_len <= 1);
+}
+
+#[test]
+fn expand_gru_candidates_grid_and_random_prefix() {
+    use crate::gru::expand_gru_candidates;
+    let mut cfg = mine_config().mine.unwrap();
+    cfg.search.feature_sets = vec![
+        BuiltinFeatureSet::OhlcvBasic,
+        BuiltinFeatureSet::PriceVolumeStd,
+    ];
+    cfg.search.seq_lens = vec![5, 10];
+    cfg.search.hidden_sizes = vec![16, 32];
+    cfg.search.label_horizons = vec![5, 10];
+    cfg.search.seeds_groups = vec![vec![42], vec![43]];
+    cfg.search.max_trials = 3;
+    cfg.search.strategy = GruSearchStrategy::Grid;
+
+    let grid = expand_gru_candidates(&cfg).unwrap();
+    assert_eq!(grid.len(), 3);
+    assert_eq!(
+        grid.iter().map(|c| c.trial_index).collect::<Vec<_>>(),
+        vec![0, 1, 2]
+    );
+    assert_eq!(
+        serde_json::to_vec(&grid).unwrap(),
+        serde_json::to_vec(&expand_gru_candidates(&cfg).unwrap()).unwrap()
+    );
+
+    cfg.search.strategy = GruSearchStrategy::Random;
+    let hash = cfg.config_hash().unwrap();
+    let prefix = expand_gru_candidates(&cfg).unwrap();
+    cfg.search.max_trials = 100;
+    cfg.search.max_accepted = 100;
+    cfg.search.device = DevicePreference::Auto;
+    assert_eq!(cfg.config_hash().unwrap(), hash);
+    let all = expand_gru_candidates(&cfg).unwrap();
+    assert_eq!(all.len(), cfg.space_size().unwrap());
+    for (p, e) in prefix.iter().zip(&all) {
+        assert_eq!(p.train_config.seq_len, e.train_config.seq_len);
+        assert_eq!(p.train_config.feature_set, e.train_config.feature_set);
+        assert_eq!(p.train_config.label_horizon, e.train_config.label_horizon);
+        assert_eq!(p.train_config.gru.seeds, e.train_config.gru.seeds);
+    }
+    let distinct: std::collections::HashSet<_> = all
+        .iter()
+        .map(|c| serde_json::to_string(&c.train_config).unwrap())
+        .collect();
+    assert_eq!(distinct.len(), all.len());
+    cfg.search.search_seed += 1;
+    assert_ne!(cfg.config_hash().unwrap(), hash);
+    assert_ne!(
+        serde_json::to_vec(&all).unwrap(),
+        serde_json::to_vec(&expand_gru_candidates(&cfg).unwrap()).unwrap()
+    );
 }

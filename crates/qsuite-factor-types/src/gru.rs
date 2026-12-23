@@ -1,12 +1,10 @@
 use std::collections::BTreeSet;
 
 use qsuite_core::TradeDate;
-use rand::{Rng, SeedableRng};
-use rand_chacha::ChaCha8Rng;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::combine::{CombineConfig, display_serde};
+use crate::combine::CombineConfig;
 pub use crate::combine::{FeaturePreprocess, LabelMode, WindowMode};
 use crate::eval::{EvalConfig, ExecPriceMode, NeutralizeMode, UniverseSpec};
 pub use crate::gate::{DedupGateConfig, QualityGateConfig};
@@ -312,17 +310,11 @@ pub struct GruSeedSummary {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GruFoldSummary {
     pub fold_index: usize,
-    #[serde(with = "display_serde")]
     pub train_start: TradeDate,
-    #[serde(with = "display_serde")]
     pub train_end: TradeDate,
-    #[serde(with = "display_serde::optional")]
     pub valid_start: Option<TradeDate>,
-    #[serde(with = "display_serde::optional")]
     pub valid_end: Option<TradeDate>,
-    #[serde(with = "display_serde")]
     pub pred_start: TradeDate,
-    #[serde(with = "display_serde")]
     pub pred_end: TradeDate,
     pub train_samples: usize,
     pub valid_samples: usize,
@@ -347,9 +339,7 @@ pub struct GruModelEntry {
 pub struct GruModelHeaderEntry {
     pub fold_index: usize,
     pub seed: u64,
-    #[serde(with = "display_serde")]
     pub pred_start: TradeDate,
-    #[serde(with = "display_serde")]
     pub pred_end: TradeDate,
     pub best_epoch: usize,
     pub offset: u64,
@@ -359,7 +349,9 @@ pub struct GruModelHeaderEntry {
 
 pub const GRU_BLOB_MAGIC: &[u8; 4] = b"QGRU";
 pub const GRU_BLOB_VERSION_V2: u32 = 2;
+#[cfg(feature = "codec")]
 const GRU_BLOB_VERSION_V1: u64 = 1;
+#[cfg(feature = "codec")]
 const GRU_HEADER_PREFIX_LEN: usize = 12;
 pub const MAX_GRU_HEADER_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_GRU_MODELS: usize = 4096;
@@ -393,10 +385,12 @@ pub struct TsGruModelEntry {
     pub safetensors_bytes: Vec<u8>,
 }
 
+#[cfg(feature = "codec")]
 fn is_hex_sha256(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+#[cfg(feature = "codec")]
 fn parse_v2_header(bytes: &[u8]) -> Result<(Vec<GruModelHeaderEntry>, usize, usize), GruTypeError> {
     if bytes.len() <= GRU_HEADER_PREFIX_LEN {
         return Err(GruTypeError::InvalidBlob("truncated v2 header prefix"));
@@ -448,6 +442,7 @@ fn parse_v2_header(bytes: &[u8]) -> Result<(Vec<GruModelHeaderEntry>, usize, usi
     Ok((headers, payload_start, cursor as usize))
 }
 
+#[cfg(feature = "codec")]
 fn decode_v1_gru_models(bytes: &[u8]) -> Result<Vec<GruModelEntry>, GruTypeError> {
     use std::io::Read;
     let max_json = MAX_GRU_TOTAL_BYTES
@@ -547,6 +542,7 @@ fn decode_v1_gru_models(bytes: &[u8]) -> Result<Vec<GruModelEntry>, GruTypeError
     Ok(models)
 }
 
+#[cfg(feature = "codec")]
 pub fn encode_gru_models_blob(models: &[GruModelEntry]) -> Result<Vec<u8>, GruTypeError> {
     use std::io::Write;
     if models.is_empty() {
@@ -603,6 +599,7 @@ pub fn encode_gru_models_blob(models: &[GruModelEntry]) -> Result<Vec<u8>, GruTy
     Ok(encoder.finish()?)
 }
 
+#[cfg(feature = "codec")]
 pub fn inspect_gru_models_header(bytes: &[u8]) -> Result<Vec<GruModelHeaderEntry>, GruTypeError> {
     if bytes.starts_with(GRU_BLOB_MAGIC) {
         return parse_v2_header(bytes).map(|(headers, _, _)| headers);
@@ -634,6 +631,7 @@ pub fn inspect_gru_models_header(bytes: &[u8]) -> Result<Vec<GruModelHeaderEntry
     ))
 }
 
+#[cfg(feature = "codec")]
 pub fn decode_gru_models_blob(bytes: &[u8]) -> Result<Vec<GruModelEntry>, GruTypeError> {
     use std::io::Read;
     if bytes.starts_with(GRU_BLOB_MAGIC) {
@@ -841,10 +839,6 @@ pub struct GruMineCandidate {
 }
 
 impl GruMineConfig {
-    pub fn deserialize_toml(raw: &str) -> Result<Self, GruTypeError> {
-        toml::from_str(raw).map_err(|err| invalid(err.to_string()))
-    }
-
     pub fn validate(&self) -> Result<(), GruTypeError> {
         self.eval.to_eval_config()?;
         let search = &self.search;
@@ -896,41 +890,7 @@ impl GruMineConfig {
         Ok(self.search.max_trials.min(self.space_size()?))
     }
 
-    pub fn expand_candidates(&self) -> Result<Vec<GruMineCandidate>, GruTypeError> {
-        let trials = self.trial_count()?;
-        let total = self.space_size()?;
-        // Keep a stable prefix when the trial limit changes during resume.
-        let mut sampled = std::collections::HashMap::new();
-        let mut rng = ChaCha8Rng::seed_from_u64(self.search.search_seed);
-        let lengths = self.search.lengths();
-        Ok((0..trials)
-            .map(|trial_index| {
-                let mut position = match self.search.strategy {
-                    GruSearchStrategy::Grid => trial_index,
-                    GruSearchStrategy::Random => {
-                        let chosen = rng.random_range(trial_index..total);
-                        let position = sampled.remove(&chosen).unwrap_or(chosen);
-                        let first = sampled.remove(&trial_index).unwrap_or(trial_index);
-                        if chosen != trial_index {
-                            sampled.insert(chosen, first);
-                        }
-                        position
-                    }
-                };
-                let mut indices = [0; 9];
-                for (index, length) in indices.iter_mut().zip(lengths).rev() {
-                    *index = position % length;
-                    position /= length;
-                }
-                GruMineCandidate {
-                    trial_index,
-                    train_config: self.train_config(indices),
-                }
-            })
-            .collect())
-    }
-
-    fn space_size(&self) -> Result<usize, GruTypeError> {
+    pub fn space_size(&self) -> Result<usize, GruTypeError> {
         self.search
             .lengths()
             .into_iter()
@@ -938,7 +898,7 @@ impl GruMineConfig {
             .ok_or_else(|| invalid("search space exceeds the supported size"))
     }
 
-    fn train_config(
+    pub fn train_config(
         &self,
         [
             feature,
@@ -989,7 +949,7 @@ impl GruMineConfig {
 }
 
 impl GruSearchConfig {
-    fn lengths(&self) -> [usize; 9] {
+    pub fn lengths(&self) -> [usize; 9] {
         [
             self.feature_sets.len(),
             self.seq_lens.len(),
@@ -1013,41 +973,6 @@ fn validate_fields(fields: &[(bool, &str)]) -> Result<(), GruTypeError> {
         Some((_, field)) => Err(invalid(*field)),
         None => Ok(()),
     }
-}
-
-pub fn check_legacy_gru_toml_keys(table: &toml::Table) -> Result<(), String> {
-    for (old, new) in [("gate1", "quality_gate"), ("gate2", "dedup_gate")] {
-        if table.contains_key(old) {
-            return Err(format!(
-                "legacy GRU section [{old}] has been replaced by [{new}]"
-            ));
-        }
-    }
-    Ok(())
-}
-
-pub fn upgrade_gru_toml(raw: &str) -> Result<crate::gate::UpgradeTomlOutcome, String> {
-    let mut table: toml::Table =
-        toml::from_str(raw).map_err(|e| format!("invalid GRU TOML: {}", e.message()))?;
-    let mut renamed_sections = Vec::new();
-    for (old, new) in [("gate1", "quality_gate"), ("gate2", "dedup_gate")] {
-        if crate::gate::rename_toml_section_strict(&mut table, old, new)? {
-            renamed_sections.push((old.to_owned(), new.to_owned()));
-        }
-    }
-    let changed = !renamed_sections.is_empty();
-    let upgraded_toml = if changed {
-        toml::to_string(&table)
-            .map_err(|e| format!("failed to serialize upgraded GRU TOML: {e}"))?
-    } else {
-        raw.to_owned()
-    };
-    Ok(crate::gate::UpgradeTomlOutcome {
-        toml: upgraded_toml,
-        changed,
-        renamed_sections,
-        removed_keys: Vec::new(),
-    })
 }
 
 #[cfg(test)]
@@ -1108,7 +1033,7 @@ sample_days = 60
 
     #[test]
     fn parses_schema_and_validates_all_search_choices() {
-        let cfg = GruMineConfig::deserialize_toml(CONFIG).unwrap();
+        let cfg: GruMineConfig = toml::from_str(CONFIG).unwrap();
         cfg.validate().unwrap();
         let eval = cfg.eval.to_eval_config().unwrap();
         assert!(eval.quantiles);
@@ -1127,81 +1052,21 @@ sample_days = 60
             ),
         ] {
             assert!(
-                GruMineConfig::deserialize_toml(&CONFIG.replace(before, after))
+                toml::from_str::<GruMineConfig>(&CONFIG.replace(before, after))
                     .unwrap()
                     .validate()
                     .is_err(),
                 "{after}"
             );
         }
-        assert!(GruMineConfig::deserialize_toml(&format!("{CONFIG}\nunknown = 1")).is_err());
-    }
-
-    #[test]
-    fn grid_is_ordered_and_bounded() {
-        let cfg = GruMineConfig::deserialize_toml(CONFIG).unwrap();
-        let candidates = cfg.expand_candidates().unwrap();
-        assert_eq!(candidates.len(), 3);
-        assert_eq!(
-            candidates
-                .iter()
-                .map(|candidate| candidate.trial_index)
-                .collect::<Vec<_>>(),
-            [0, 1, 2]
-        );
-        assert_eq!(candidates[0].train_config.gru.seeds, [42, 43]);
-        assert_eq!(candidates[1].train_config.gru.seeds, [44]);
-        assert_eq!(candidates[2].train_config.label_horizon, 10);
-        assert_eq!(
-            serde_json::to_vec(&candidates).unwrap(),
-            serde_json::to_vec(&cfg.expand_candidates().unwrap()).unwrap()
-        );
-    }
-
-    #[test]
-    fn random_is_reproducible_unique_and_keeps_prefix_on_resume() {
-        let mut cfg = GruMineConfig::deserialize_toml(CONFIG).unwrap();
-        cfg.search.strategy = GruSearchStrategy::Random;
-        let hash = cfg.config_hash().unwrap();
-        let prefix = cfg.expand_candidates().unwrap();
-        cfg.search.max_trials = 100;
-        cfg.search.max_accepted = 100;
-        cfg.search.device = DevicePreference::Auto;
-        assert_eq!(cfg.config_hash().unwrap(), hash);
-        let candidates = cfg.expand_candidates().unwrap();
-        assert_eq!(candidates.len(), 16);
-        for (first, expanded) in prefix.iter().zip(&candidates) {
-            assert_eq!(first.train_config.seq_len, expanded.train_config.seq_len);
-            assert_eq!(
-                first.train_config.feature_set,
-                expanded.train_config.feature_set
-            );
-            assert_eq!(
-                first.train_config.label_horizon,
-                expanded.train_config.label_horizon
-            );
-            assert_eq!(
-                first.train_config.gru.seeds,
-                expanded.train_config.gru.seeds
-            );
-        }
-        let distinct: std::collections::HashSet<_> = candidates
-            .iter()
-            .map(|candidate| serde_json::to_string(&candidate.train_config).unwrap())
-            .collect();
-        assert_eq!(distinct.len(), 16);
-        cfg.search.search_seed += 1;
-        assert_ne!(cfg.config_hash().unwrap(), hash);
-        assert_ne!(
-            serde_json::to_vec(&candidates).unwrap(),
-            serde_json::to_vec(&cfg.expand_candidates().unwrap()).unwrap()
-        );
+        assert!(toml::from_str::<GruMineConfig>(&format!("{CONFIG}\nunknown = 1")).is_err());
     }
 }
 
 #[cfg(test)]
 mod contract_tests {
     use super::*;
+    #[cfg(feature = "codec")]
     #[test]
     fn archive_preserves_metadata_and_binary_weights() {
         let entry = GruModelEntry {

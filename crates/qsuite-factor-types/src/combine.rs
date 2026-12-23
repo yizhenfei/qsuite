@@ -238,40 +238,36 @@ fn checked_int(value: usize, name: &str) -> Result<c_int, TrainTypeError> {
     })
 }
 
-macro_rules! modes {
-    ($name:ident { $($variant:ident => $label:literal),+ }) => {
-        #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-        #[serde(rename_all = "snake_case")]
-        pub enum $name {
-            $($variant),+
-        }
-
-        impl fmt::Display for $name {
-            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str(match self {
-                    $(Self::$variant => $label),+
-                })
-            }
-        }
-
-        impl FromStr for $name {
-            type Err = CombineTypeError;
-
-            fn from_str(value: &str) -> Result<Self, Self::Err> {
-                match value {
-                    $($label => Ok(Self::$variant),)+
-                    _ => Err(CombineTypeError::InvalidConfig(format!(
-                        "invalid {} {value:?}", stringify!($name)
-                    ))),
-                }
-            }
-        }
-    };
-}
-
-modes!(WindowMode { Rolling => "rolling", Expanding => "expanding" });
-modes!(LabelMode { ExcessReturn => "excess_return", CsRank => "cs_rank", VolScaledReturn => "vol_scaled_return" });
-modes!(FeaturePreprocess { None => "none", CsZscore => "cs_zscore", CsRank => "cs_rank", TsZscore => "ts_zscore" });
+str_enum!(
+    WindowMode {
+        Rolling => "rolling",
+        Expanding => "expanding",
+    },
+    rename_all = "snake_case",
+    err = CombineTypeError,
+    make_err = |name, value| CombineTypeError::InvalidConfig(format!("invalid {name} {value:?}"))
+);
+str_enum!(
+    LabelMode {
+        ExcessReturn => "excess_return",
+        CsRank => "cs_rank",
+        VolScaledReturn => "vol_scaled_return",
+    },
+    rename_all = "snake_case",
+    err = CombineTypeError,
+    make_err = |name, value| CombineTypeError::InvalidConfig(format!("invalid {name} {value:?}"))
+);
+str_enum!(
+    FeaturePreprocess {
+        None => "none",
+        CsZscore => "cs_zscore",
+        CsRank => "cs_rank",
+        TsZscore => "ts_zscore",
+    },
+    rename_all = "snake_case",
+    err = CombineTypeError,
+    make_err = |name, value| CombineTypeError::InvalidConfig(format!("invalid {name} {value:?}"))
+);
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CombineModelKind {
@@ -496,7 +492,6 @@ impl LinearTrainParams {
         grid
     }
 
-    #[allow(clippy::float_cmp, clippy::float_cmp_const)]
     pub fn validate(&self, valid_window: usize) -> Result<(), CombineTypeError> {
         if !(self.min_valid_feature_ratio.is_finite()
             && (0.0..=1.0).contains(&self.min_valid_feature_ratio))
@@ -1151,17 +1146,13 @@ pub struct CombineFactorMeta {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FoldSummary {
     pub fold_index: usize,
-    #[serde(with = "display_serde")]
     pub train_start: TradeDate,
-    #[serde(with = "display_serde")]
     pub train_end: TradeDate,
-    #[serde(default, with = "display_serde::optional")]
+    #[serde(default)]
     pub valid_start: Option<TradeDate>,
-    #[serde(default, with = "display_serde::optional")]
+    #[serde(default)]
     pub valid_end: Option<TradeDate>,
-    #[serde(with = "display_serde")]
     pub pred_start: TradeDate,
-    #[serde(with = "display_serde")]
     pub pred_end: TradeDate,
     pub train_samples: usize,
     pub valid_samples: usize,
@@ -1193,9 +1184,7 @@ pub struct FoldMemberModel {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FoldModelSnapshot {
     pub fold_index: usize,
-    #[serde(with = "display_serde")]
     pub pred_start: TradeDate,
-    #[serde(with = "display_serde")]
     pub pred_end: TradeDate,
     pub best_iteration: usize,
     pub model_str: String,
@@ -1223,13 +1212,12 @@ impl FoldModelSnapshot {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LgbmFoldMeta {
     pub fold_index: usize,
-    #[serde(with = "display_serde")]
     pub pred_start: TradeDate,
-    #[serde(with = "display_serde")]
     pub pred_end: TradeDate,
     pub best_iteration: usize,
 }
 
+#[cfg(feature = "codec")]
 #[derive(Serialize, Deserialize)]
 struct ModelBundle<T> {
     version: u32,
@@ -1244,7 +1232,6 @@ fn bundle_error(error: impl fmt::Display) -> CombineTypeError {
     CombineTypeError::InvalidConfig(format!("invalid fold model bundle: {error}"))
 }
 
-#[allow(clippy::float_cmp, clippy::float_cmp_const)]
 pub fn validate_linear_fold_model(model: &LinearFoldModel) -> Result<usize, CombineTypeError> {
     let f = model.weights.len();
     if f < 2 || model.feature_means.len() != f || model.feature_scales.len() != f {
@@ -1358,14 +1345,43 @@ pub fn validate_fold_models(folds: &[FoldModelSnapshot]) -> Result<u32, CombineT
     Ok(MODEL_BUNDLE_VERSION_V2)
 }
 
+#[cfg(feature = "codec")]
+pub const MAX_FOLD_MODELS_JSON_BYTES: usize = 512 * 1024 * 1024;
+
+#[cfg(feature = "codec")]
 pub fn encode_fold_models_blob(folds: &[FoldModelSnapshot]) -> Result<Vec<u8>, CombineTypeError> {
     let version = validate_fold_models(folds)?;
     let json = serde_json::to_vec(&ModelBundle { version, folds }).map_err(bundle_error)?;
     zstd::stream::encode_all(json.as_slice(), 3).map_err(bundle_error)
 }
 
-pub fn decode_fold_models_blob(bytes: &[u8]) -> Result<Vec<FoldModelSnapshot>, CombineTypeError> {
-    let json = zstd::stream::decode_all(bytes).map_err(bundle_error)?;
+#[cfg(feature = "codec")]
+fn decode_fold_models_blob_with_limit(
+    bytes: &[u8],
+    max_bytes: usize,
+) -> Result<Vec<FoldModelSnapshot>, CombineTypeError> {
+    use std::io::Read;
+    let cursor = std::io::Cursor::new(bytes);
+    let mut decoder = zstd::stream::read::Decoder::with_buffer(cursor).map_err(bundle_error)?;
+    let mut json = Vec::new();
+    decoder
+        .by_ref()
+        .take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut json)
+        .map_err(bundle_error)?;
+    if json.len() > max_bytes {
+        return Err(bundle_error(
+            "fold model bundle exceeds maximum decompressed size",
+        ));
+    }
+    let mut probe = [0u8; 1];
+    if decoder.read(&mut probe).map_err(bundle_error)? != 0 {
+        return Err(bundle_error("fold model bundle has trailing bytes"));
+    }
+    let cursor = decoder.finish();
+    if cursor.position() as usize != bytes.len() {
+        return Err(bundle_error("zstd stream has trailing data"));
+    }
     let bundle: ModelBundle<Vec<FoldModelSnapshot>> =
         serde_json::from_slice(&json).map_err(bundle_error)?;
     let expected_version = validate_fold_models(&bundle.folds)?;
@@ -1376,6 +1392,11 @@ pub fn decode_fold_models_blob(bytes: &[u8]) -> Result<Vec<FoldModelSnapshot>, C
         )));
     }
     Ok(bundle.folds)
+}
+
+#[cfg(feature = "codec")]
+pub fn decode_fold_models_blob(bytes: &[u8]) -> Result<Vec<FoldModelSnapshot>, CombineTypeError> {
+    decode_fold_models_blob_with_limit(bytes, MAX_FOLD_MODELS_JSON_BYTES)
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1469,42 +1490,7 @@ pub struct TsCombineReport {
     pub oos_predicted_cells: usize,
 }
 
-pub(crate) mod display_serde {
-    use super::TradeDate;
-    use serde::{Deserialize, Deserializer, Serializer, de::Error};
-
-    pub fn serialize<S: Serializer>(date: &TradeDate, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.collect_str(date)
-    }
-
-    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<TradeDate, D::Error> {
-        String::deserialize(deserializer)?
-            .parse()
-            .map_err(D::Error::custom)
-    }
-
-    pub mod optional {
-        use super::*;
-        use serde::Serialize;
-
-        pub fn serialize<S: Serializer>(
-            date: &Option<TradeDate>,
-            serializer: S,
-        ) -> Result<S::Ok, S::Error> {
-            date.map(|date| date.to_string()).serialize(serializer)
-        }
-
-        pub fn deserialize<'de, D: Deserializer<'de>>(
-            deserializer: D,
-        ) -> Result<Option<TradeDate>, D::Error> {
-            Option::<String>::deserialize(deserializer)?
-                .map(|date| date.parse().map_err(D::Error::custom))
-                .transpose()
-        }
-    }
-}
-
-#[cfg(test)]
+#[cfg(all(test, feature = "codec"))]
 mod bundle_tests {
     use super::*;
 
@@ -1524,6 +1510,10 @@ mod bundle_tests {
         assert_eq!(bytes, encode_fold_models_blob(&folds).unwrap());
         assert_eq!(decode_fold_models_blob(&bytes).unwrap(), folds);
         assert!(decode_fold_models_blob(b"bad").is_err());
+        assert!(decode_fold_models_blob_with_limit(&bytes, 8).is_err());
+        let mut trailing = bytes.clone();
+        trailing.extend_from_slice(b"junk");
+        assert!(decode_fold_models_blob(&trailing).is_err());
         for json in [
             serde_json::json!({"version": 2, "folds": folds}),
             serde_json::json!({"version": 1, "folds": []}),

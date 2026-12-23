@@ -2310,8 +2310,8 @@ name = "qsuite-backtest"
 version = "0.1.0"
 dependencies = [
  "proptest",
+ "qsuite-backtest-types",
  "qsuite-core",
- "qsuite-factor-types",
  "qsuite-store",
  "qsuite-strategy-sdk",
  "rust_decimal",
@@ -2326,10 +2326,10 @@ name = "qsuite-backtest-store"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "qsuite-backtest-types",
  "qsuite-core",
  "qsuite-factor",
  "qsuite-factor-service",
- "qsuite-factor-types",
  "qsuite-jobs",
  "qsuite-storage",
  "rusqlite",
@@ -2337,6 +2337,17 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+]
+
+[[package]]
+name = "qsuite-backtest-types"
+version = "0.1.0"
+dependencies = [
+ "qsuite-core",
+ "qsuite-strategy-sdk",
+ "rust_decimal",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -2366,6 +2377,8 @@ dependencies = [
  "chrono",
  "proptest",
  "rust_decimal",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -2405,6 +2418,8 @@ version = "0.1.0"
 dependencies = [
  "proptest",
  "qsuite-core",
+ "serde",
+ "serde_json",
  "sha2",
  "toml",
 ]
@@ -2434,11 +2449,6 @@ dependencies = [
  "flate2",
  "qsuite-core",
  "qsuite-factor",
- "qsuite-llm-client",
- "qsuite-strategy-sdk",
- "rand 0.9.5",
- "rand_chacha 0.9.0",
- "rust_decimal",
  "serde",
  "serde_json",
  "sha2",
@@ -2520,6 +2530,7 @@ dependencies = [
  "hyper-util",
  "percent-encoding",
  "qsuite-backtest-store",
+ "qsuite-backtest-types",
  "qsuite-core",
  "qsuite-data-engine",
  "qsuite-eval",
@@ -2645,6 +2656,8 @@ dependencies = [
  "qsuite-storage",
  "qsuite-store",
  "qsuite-worker-proto",
+ "rand 0.9.5",
+ "rand_chacha 0.9.0",
  "rusqlite",
  "rust_decimal",
  "serde",
@@ -2690,7 +2703,7 @@ dependencies = [
 name = "qsuite-strategy-compiler"
 version = "0.1.0"
 dependencies = [
- "qsuite-factor-types",
+ "qsuite-backtest-types",
  "qsuite-storage",
  "qsuite-strategy-sdk",
  "serde",
@@ -2721,6 +2734,7 @@ dependencies = [
  "flate2",
  "parquet",
  "qsuite-backtest",
+ "qsuite-backtest-types",
  "qsuite-combine",
  "qsuite-core",
  "qsuite-data-engine",
@@ -2757,12 +2771,14 @@ dependencies = [
  "hmac",
  "libc",
  "qsuite-backtest-store",
+ "qsuite-backtest-types",
  "qsuite-core",
  "qsuite-factor",
  "qsuite-factor-service",
  "qsuite-factor-types",
  "qsuite-jobs",
  "qsuite-llm-client",
+ "qsuite-mining",
  "qsuite-pricing",
  "qsuite-research",
  "qsuite-storage",
@@ -2816,6 +2832,7 @@ name = "qworker"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "qsuite-backtest-types",
  "qsuite-data-engine",
  "qsuite-eval",
  "qsuite-factor-types",

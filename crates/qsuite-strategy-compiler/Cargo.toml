@@ -6,9 +6,9 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
-qsuite-factor-types.workspace = true
+qsuite-backtest-types.workspace = true
 qsuite-storage = { workspace = true, default-features = false }
-qsuite-strategy-sdk.workspace = true
+qsuite-strategy-sdk = { workspace = true, features = ["embed-sources"] }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

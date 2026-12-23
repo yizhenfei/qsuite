@@ -1,5 +1,5 @@
+pub use qsuite_backtest_types::{DailyEquityRow, RejectStats};
 use qsuite_core::TradeDate;
-pub use qsuite_factor_types::backtest::{DailyEquityRow, RejectStats};
 use qsuite_strategy_sdk::{
     FillView, LiquidityRole, LogLevel, Money, OrderId, OrderKind, OrderRequest, OrderStatus,
     OrderType, OrderView, PositionEffect, PositionSide, Price, Qty, RejectReason, Side, Symbol,

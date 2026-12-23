@@ -2,8 +2,47 @@ use super::*;
 use GruMiningOutcome as Outcome;
 use GruMiningRunStatus as Status;
 use qsuite_factor_types::gru::{
-    DevicePreference, GruMineCandidate, GruMineConfig, GruTrainConfig, inspect_gru_models_header,
+    DevicePreference, GruMineCandidate, GruMineConfig, GruSearchStrategy, GruTrainConfig,
+    GruTypeError, inspect_gru_models_header,
 };
+use rand::{Rng, SeedableRng};
+use rand_chacha::ChaCha8Rng;
+
+pub fn expand_gru_candidates(
+    cfg: &GruMineConfig,
+) -> std::result::Result<Vec<GruMineCandidate>, GruTypeError> {
+    let trials = cfg.trial_count()?;
+    let total = cfg.space_size()?;
+    // Keep a stable prefix when the trial limit changes during resume.
+    let mut sampled = std::collections::HashMap::new();
+    let mut rng = ChaCha8Rng::seed_from_u64(cfg.search.search_seed);
+    let lengths = cfg.search.lengths();
+    Ok((0..trials)
+        .map(|trial_index| {
+            let mut position = match cfg.search.strategy {
+                GruSearchStrategy::Grid => trial_index,
+                GruSearchStrategy::Random => {
+                    let chosen = rng.random_range(trial_index..total);
+                    let position = sampled.remove(&chosen).unwrap_or(chosen);
+                    let first = sampled.remove(&trial_index).unwrap_or(trial_index);
+                    if chosen != trial_index {
+                        sampled.insert(chosen, first);
+                    }
+                    position
+                }
+            };
+            let mut indices = [0; 9];
+            for (index, length) in indices.iter_mut().zip(lengths).rev() {
+                *index = position % length;
+                position /= length;
+            }
+            GruMineCandidate {
+                trial_index,
+                train_config: cfg.train_config(indices),
+            }
+        })
+        .collect())
+}
 use qsuite_storage::blobs::{put_blob, read_blob};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -354,7 +393,7 @@ fn run_trials(
             FingerprintConfig::default(),
         ),
         (None, Some(mine)) => (
-            mine.expand_candidates().map_err(invalid)?,
+            expand_gru_candidates(mine).map_err(invalid)?,
             mine.search.max_accepted,
             FingerprintConfig {
                 sample_days: mine.dedup_gate.sample_days,
@@ -1079,9 +1118,10 @@ impl Run<'_> {
             }
             self.running()?;
             put_blob(self.blobs_dir, bytes)?;
-            let prepared_fp_sha = self
-                .store
-                .prepare_verified_zlib_blob(&fingerprint.blob_bytes, &fingerprint.blob_sha256)?;
+            let prepared_fp_sha = self.store.prepare_verified_zlib_blob(
+                &fingerprint.blob_bytes,
+                fingerprint.blob_sha256.as_str(),
+            )?;
             let result = self.store.write_tx(|tx| {
                 if self.cfg.mine.is_some() {
                     let unchanged = match self.scope {
@@ -1239,7 +1279,7 @@ impl Run<'_> {
                 GruScope::Arena(arena_id) => {
                     self.store.list_accepted_fingerprint_meta_page_in_arena(
                         arena_id,
-                        &fp.fp_config_hash,
+                        fp.fp_config_hash.as_str(),
                         self.meta.expected_dims,
                         after_id,
                         256,
@@ -1248,7 +1288,7 @@ impl Run<'_> {
                 GruScope::Study { study_id, .. } => {
                     self.store.list_accepted_fingerprint_meta_page(
                         study_id,
-                        &fp.fp_config_hash,
+                        fp.fp_config_hash.as_str(),
                         self.meta.expected_dims,
                         after_id,
                         256,
@@ -1294,7 +1334,7 @@ impl Run<'_> {
                 .filter(|(_, g)| !g.is_empty())
                 .map(|(idx, g)| {
                     let target_revision = compute_screen_shard_revision(
-                        &fp.fp_config_hash,
+                        fp.fp_config_hash.as_str(),
                         idx,
                         total,
                         g.iter()
@@ -1429,7 +1469,7 @@ impl Run<'_> {
                     }
                 },
                 snapshot_ref: None,
-                fp_config_hash: fp.fp_config_hash.clone(),
+                fp_config_hash: fp.fp_config_hash.as_str().to_owned(),
                 expected_dims: Some(self.meta.expected_dims),
                 threshold,
                 fp: self.fp.clone(),
@@ -1444,7 +1484,7 @@ impl Run<'_> {
             };
             let provider = GruShardProvider {
                 store: self.store,
-                fp_hash: &fp.fp_config_hash,
+                fp_hash: fp.fp_config_hash.as_str(),
                 dims: self.meta.expected_dims,
                 groups: &groups,
                 shas: &shas,
@@ -1469,10 +1509,10 @@ impl Run<'_> {
             self.running()?;
             let mut builder = BlobAttachmentBuilder::with_max_bytes(SCREEN_BLOB_BUDGET);
             let data = builder
-                .attach_bytes(&fp.blob_sha256, &fp.blob_bytes)
+                .attach_bytes(fp.blob_sha256.as_str(), &fp.blob_bytes)
                 .map_err(proto_error)?;
             let candidate = WireFingerprint {
-                fp_config_hash: fp.fp_config_hash.clone(),
+                fp_config_hash: fp.fp_config_hash.as_str().to_owned(),
                 data_latest_date: fp.data_latest_date.to_string(),
                 start_date: fp.start_date.to_string(),
                 end_date: fp.end_date.to_string(),
@@ -1483,7 +1523,7 @@ impl Run<'_> {
                 coverage_ratio: fp.coverage_ratio,
                 encoding: FingerprintEncoding::Zlib,
                 expanded_len: fp.expanded_len,
-                blob_sha256: fp.blob_sha256.clone(),
+                blob_sha256: fp.blob_sha256.as_str().to_owned(),
                 data,
             };
             let mut history = Vec::new();

@@ -46,12 +46,6 @@ pub fn pack_wire_factor_source(
         } => {
             let model_sha256 = model_blob_sha256.into_inner();
             let model_blob = attachments.attach_from_blobs_dir(blobs_dir, &model_sha256)?;
-            let train_universe = train_universe.parse().map_err(|_| {
-                ProtoError::Config(format!("invalid train_universe {train_universe:?}"))
-            })?;
-            let train_benchmark = train_benchmark.parse().map_err(|_| {
-                ProtoError::Config(format!("invalid train_benchmark {train_benchmark:?}"))
-            })?;
             Ok(WireFactorSource::Combine {
                 model_kind,
                 preprocess,
@@ -81,12 +75,6 @@ pub fn pack_wire_factor_source(
         } => {
             let model_sha256 = model_blob_sha256.into_inner();
             let model_blob = attachments.attach_from_blobs_dir(blobs_dir, &model_sha256)?;
-            let train_universe = train_universe.parse().map_err(|_| {
-                ProtoError::Config(format!("invalid train_universe {train_universe:?}"))
-            })?;
-            let train_benchmark = train_benchmark.parse().map_err(|_| {
-                ProtoError::Config(format!("invalid train_benchmark {train_benchmark:?}"))
-            })?;
             let extra_factors = extra_factors
                 .into_iter()
                 .map(|f| WireCombineInputFactor {
@@ -124,10 +112,7 @@ pub fn pack_wire_fingerprint(
         .checked_mul(record.security_count)
         .filter(|&n| n <= crate::MAX_MESSAGE_BYTES)
         .ok_or(ProtoError::Invalid("fingerprint dimensions"))?;
-    let neutralize = record
-        .neutralize
-        .parse()
-        .map_err(|_| ProtoError::Invalid("invalid fingerprint neutralize mode"))?;
+    let neutralize = record.neutralize;
     let blob_sha256 = record.blob_sha256.as_str().to_owned();
     let data = attachments.attach_from_blobs_dir(blobs_dir, &blob_sha256)?;
     let bytes = data.bytes(attachments.as_bytes())?;
@@ -136,9 +121,9 @@ pub fn pack_wire_fingerprint(
     }
     Ok(WireFingerprint {
         fp_config_hash: record.fp_config_hash.as_str().to_owned(),
-        data_latest_date: record.data_latest_date.clone(),
-        start_date: record.start_date.clone(),
-        end_date: record.end_date.clone(),
+        data_latest_date: record.data_latest_date.to_string(),
+        start_date: record.start_date.to_string(),
+        end_date: record.end_date.to_string(),
         universe: record.universe.clone(),
         neutralize,
         sample_days: record.sample_days,
@@ -214,11 +199,11 @@ mod tests {
         let rec = FingerprintRecord {
             factor_id: 7,
             fp_config_hash: FingerprintConfigHash::new("fp_hash").unwrap(),
-            data_latest_date: "2024-01-02".into(),
-            start_date: "2024-01-01".into(),
-            end_date: "2024-01-02".into(),
+            data_latest_date: "2024-01-02".parse().unwrap(),
+            start_date: "2024-01-01".parse().unwrap(),
+            end_date: "2024-01-02".parse().unwrap(),
             universe: "all-stock".into(),
-            neutralize: "none".into(),
+            neutralize: qsuite_factor_types::eval::NeutralizeMode::None,
             sample_days: 2,
             security_count: 2,
             coverage_ratio: 0.9,
@@ -271,8 +256,8 @@ mod tests {
                 sampling: Default::default(),
                 signal_ema_halflife: None,
                 winsor_clip_sigma: None,
-                train_universe: "all-stock".into(),
-                train_benchmark: "000300.SH".into(),
+                train_universe: qsuite_factor_types::eval::UniverseSpec::AllStock,
+                train_benchmark: "000300.SH".parse().unwrap(),
                 train_min_list_days: 60,
                 input_exprs: Vec::new(),
                 extra_exprs: Vec::new(),
@@ -285,44 +270,7 @@ mod tests {
         );
         assert!(err.is_err());
 
-        // Invalid train_universe / train_benchmark in Combine & Gru specs return ProtoError::Config.
         let dummy_sha = write_blob(dir.path(), b"dummy-model");
-        let bad_univ = pack_wire_factor_source(
-            FactorSourceSpec::Combine {
-                factor_id: 3,
-                model_kind: qsuite_factor_types::combine::CombineModelKind::Linear,
-                preprocess: qsuite_factor_types::combine::FeaturePreprocess::None,
-                sampling: Default::default(),
-                signal_ema_halflife: None,
-                winsor_clip_sigma: None,
-                train_universe: "not-a-universe".into(),
-                train_benchmark: "000300.SH".into(),
-                train_min_list_days: 60,
-                input_exprs: Vec::new(),
-                extra_exprs: Vec::new(),
-                ts_norm_window: None,
-                ts_zscore_col_indices: Vec::new(),
-                model_blob_sha256: dummy_sha.clone(),
-            },
-            dir.path(),
-            &mut attachments,
-        );
-        assert!(matches!(bad_univ, Err(ProtoError::Config(_))));
-        let bad_gru_bench = pack_wire_factor_source(
-            FactorSourceSpec::Gru {
-                factor_id: 4,
-                spec_hash: "sh".into(),
-                train_universe: "all-stock".into(),
-                train_benchmark: "bad-bench".into(),
-                train_min_list_days: 60,
-                gru_config: qsuite_factor_types::gru::GruTrainConfig::default(),
-                extra_factors: Vec::new(),
-                model_blob_sha256: dummy_sha.clone(),
-            },
-            dir.path(),
-            &mut attachments,
-        );
-        assert!(matches!(bad_gru_bench, Err(ProtoError::Config(_))));
 
         // Valid Combine & Gru packing attach model blobs and map extra_factors cleanly.
         let ok_combine = pack_wire_factor_source(
@@ -333,8 +281,8 @@ mod tests {
                 sampling: Default::default(),
                 signal_ema_halflife: None,
                 winsor_clip_sigma: None,
-                train_universe: "all-stock".into(),
-                train_benchmark: "000300.SH".into(),
+                train_universe: qsuite_factor_types::eval::UniverseSpec::AllStock,
+                train_benchmark: "000300.SH".parse().unwrap(),
                 train_min_list_days: 60,
                 input_exprs: Vec::new(),
                 extra_exprs: Vec::new(),
@@ -351,8 +299,8 @@ mod tests {
             FactorSourceSpec::Gru {
                 factor_id: 6,
                 spec_hash: "sh".into(),
-                train_universe: "all-stock".into(),
-                train_benchmark: "000300.SH".into(),
+                train_universe: qsuite_factor_types::eval::UniverseSpec::AllStock,
+                train_benchmark: "000300.SH".parse().unwrap(),
                 train_min_list_days: 60,
                 gru_config: qsuite_factor_types::gru::GruTrainConfig::default(),
                 extra_factors: vec![qsuite_factor_types::FactorSourceExtraInput {
@@ -371,54 +319,8 @@ mod tests {
             WireFactorSource::Gru { extra_factors, .. } if extra_factors.len() == 1 && extra_factors[0].id == Some(11)
         ));
 
-        // Bad train_benchmark on Combine & bad train_universe on Gru return Config errors.
-        let bad_comb_bench = pack_wire_factor_source(
-            FactorSourceSpec::Combine {
-                factor_id: 7,
-                model_kind: qsuite_factor_types::combine::CombineModelKind::Linear,
-                preprocess: qsuite_factor_types::combine::FeaturePreprocess::None,
-                sampling: Default::default(),
-                signal_ema_halflife: None,
-                winsor_clip_sigma: None,
-                train_universe: "all-stock".into(),
-                train_benchmark: "bad-bench".into(),
-                train_min_list_days: 60,
-                input_exprs: Vec::new(),
-                extra_exprs: Vec::new(),
-                ts_norm_window: None,
-                ts_zscore_col_indices: Vec::new(),
-                model_blob_sha256: dummy_sha.clone(),
-            },
-            dir.path(),
-            &mut attachments,
-        );
-        assert!(matches!(bad_comb_bench, Err(ProtoError::Config(_))));
-        let bad_gru_univ = pack_wire_factor_source(
-            FactorSourceSpec::Gru {
-                factor_id: 8,
-                spec_hash: "sh".into(),
-                train_universe: "bad-univ".into(),
-                train_benchmark: "000300.SH".into(),
-                train_min_list_days: 60,
-                gru_config: qsuite_factor_types::gru::GruTrainConfig::default(),
-                extra_factors: Vec::new(),
-                model_blob_sha256: dummy_sha.clone(),
-            },
-            dir.path(),
-            &mut attachments,
-        );
-        assert!(matches!(bad_gru_univ, Err(ProtoError::Config(_))));
-
-        // Invalid neutralize in fingerprint packing & BlobAttachmentBuilder helpers.
-        let bad_neut_rec = FingerprintRecord {
-            neutralize: "not_a_mode".into(),
-            blob_sha256: write_blob(dir.path(), &zbytes),
-            ..short_rec
-        };
-        assert!(matches!(
-            pack_wire_fingerprint(&bad_neut_rec, dir.path(), &mut attachments),
-            Err(ProtoError::Invalid("invalid fingerprint neutralize mode"))
-        ));
+        // BlobAttachmentBuilder helpers.
+        let _ = (short_rec, zbytes);
         let mut def_builder = BlobAttachmentBuilder::default();
         assert!(def_builder.is_empty());
         assert!(matches!(

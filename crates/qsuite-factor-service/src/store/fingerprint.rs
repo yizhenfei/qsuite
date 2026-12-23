@@ -66,8 +66,11 @@ impl FactorService {
         let blobs_dir = self.blobs_dir();
         let mut prepared = Vec::with_capacity(batch.len());
         for &(factor_id, fp) in batch {
-            let sha =
-                Self::prepare_verified_zlib_blob_in(&blobs_dir, &fp.blob_bytes, &fp.blob_sha256)?;
+            let sha = Self::prepare_verified_zlib_blob_in(
+                &blobs_dir,
+                &fp.blob_bytes,
+                fp.blob_sha256.as_str(),
+            )?;
             prepared.push((factor_id, fp, sha));
         }
         let refs: Vec<(i64, &CompressedFingerprint, &str)> = prepared
@@ -105,7 +108,7 @@ impl FactorService {
             }
             stmt.execute(params![
                 factor_id,
-                fp.fp_config_hash,
+                fp.fp_config_hash.as_str(),
                 fp.data_latest_date.to_string(),
                 fp.start_date.to_string(),
                 fp.end_date.to_string(),
@@ -170,7 +173,7 @@ impl FactorService {
             }
             stmt.execute(params![
                 factor_id,
-                fp.fp_config_hash,
+                fp.fp_config_hash.as_str(),
                 fp.data_latest_date.to_string(),
                 fp.start_date.to_string(),
                 fp.end_date.to_string(),
@@ -501,7 +504,8 @@ impl RawFingerprintRow {
         Ok((
             factor_id,
             FactorFingerprint {
-                fp_config_hash,
+                fp_config_hash: qsuite_factor_types::FingerprintConfigHash::new(fp_config_hash)
+                    .map_err(FactorServiceError::Storage)?,
                 data_latest_date: parse_stored(data_latest_date)?,
                 start_date: parse_stored(start_date)?,
                 end_date: parse_stored(end_date)?,
@@ -891,11 +895,21 @@ impl FactorService {
                     factor_id: m.factor_id,
                     fp_config_hash: FingerprintConfigHash::new(m.fp_config_hash)
                         .map_err(FactorServiceError::Storage)?,
-                    data_latest_date: m.data_latest_date,
-                    start_date: m.start_date,
-                    end_date: m.end_date,
+                    data_latest_date: m.data_latest_date.parse().map_err(|e| {
+                        FactorServiceError::Storage(format!(
+                            "factor_fingerprints.data_latest_date: {e}"
+                        ))
+                    })?,
+                    start_date: m.start_date.parse().map_err(|e| {
+                        FactorServiceError::Storage(format!("factor_fingerprints.start_date: {e}"))
+                    })?,
+                    end_date: m.end_date.parse().map_err(|e| {
+                        FactorServiceError::Storage(format!("factor_fingerprints.end_date: {e}"))
+                    })?,
                     universe: m.universe,
-                    neutralize: m.neutralize,
+                    neutralize: m.neutralize.parse().map_err(|e| {
+                        FactorServiceError::Storage(format!("factor_fingerprints.neutralize: {e}"))
+                    })?,
                     sample_days: m.sample_days,
                     security_count: m.security_count,
                     coverage_ratio: m.coverage_ratio,

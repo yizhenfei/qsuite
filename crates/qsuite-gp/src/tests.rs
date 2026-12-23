@@ -106,7 +106,7 @@ output = "cs_zscore(ts_mean(amp, 5))"
             let mut cfg = GpMineConfig::default();
             cfg.seed.mode = mode;
             cfg.seed.source = if mode == GpSeedMode::Random {
-                GpSeedSource::RangeAccepted
+                GpSeedSource::ArenaAccepted
             } else {
                 GpSeedSource::Explicit
             };

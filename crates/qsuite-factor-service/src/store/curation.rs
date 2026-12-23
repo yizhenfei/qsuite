@@ -682,7 +682,7 @@ impl ResearchSession {
             let sha = FactorService::prepare_verified_zlib_blob_in(
                 &self.blobs_dir,
                 &fp.blob_bytes,
-                &fp.blob_sha256,
+                fp.blob_sha256.as_str(),
             )?;
             prepared.push((id, fp, sha));
         }
@@ -1111,7 +1111,7 @@ impl SeedExecution<'_> {
                     FactorService::prepare_verified_zlib_blob_in(
                         &db.blobs_dir,
                         &fp.blob_bytes,
-                        &fp.blob_sha256,
+                        fp.blob_sha256.as_str(),
                     )
                 })
                 .transpose()?;

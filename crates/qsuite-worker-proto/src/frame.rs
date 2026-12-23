@@ -301,7 +301,7 @@ impl WireFingerprint {
         };
         blobs.extend_from_slice(&compressed);
         Ok(Self {
-            fp_config_hash: fp.fp_config_hash,
+            fp_config_hash: fp.fp_config_hash.into_inner(),
             data_latest_date: fp.data_latest_date.to_string(),
             start_date: fp.start_date.to_string(),
             end_date: fp.end_date.to_string(),
@@ -380,8 +380,8 @@ impl WireFingerprint {
         if !valid_zlib_header(&fp.blob_bytes) {
             return Err(ProtoError::Invalid("invalid zlib fingerprint header"));
         }
-        if fp.blob_sha256.len() != 64
-            || !sha256_hex_slice(&fp.blob_bytes).eq_ignore_ascii_case(&fp.blob_sha256)
+        if fp.blob_sha256.as_str().len() != 64
+            || !sha256_hex_slice(&fp.blob_bytes).eq_ignore_ascii_case(fp.blob_sha256.as_str())
         {
             return Err(ProtoError::Invalid("fingerprint blob digest mismatch"));
         }
@@ -395,7 +395,7 @@ impl WireFingerprint {
         };
         blobs.extend_from_slice(&fp.blob_bytes);
         Ok(Self {
-            fp_config_hash: fp.fp_config_hash.clone(),
+            fp_config_hash: fp.fp_config_hash.as_str().to_owned(),
             data_latest_date: fp.data_latest_date.to_string(),
             start_date: fp.start_date.to_string(),
             end_date: fp.end_date.to_string(),
@@ -406,7 +406,7 @@ impl WireFingerprint {
             coverage_ratio: fp.coverage_ratio,
             encoding: FingerprintEncoding::Zlib,
             expanded_len: expected,
-            blob_sha256: fp.blob_sha256.clone(),
+            blob_sha256: fp.blob_sha256.as_str().to_owned(),
             data,
         })
     }
@@ -419,7 +419,8 @@ impl WireFingerprint {
         let bytes = self.verify_compressed_attachment(blobs)?.to_vec();
         let date = |s: String| s.parse().map_err(|_| ProtoError::Invalid("date"));
         Ok(qsuite_factor_types::eval::CompressedFingerprint {
-            fp_config_hash: self.fp_config_hash,
+            fp_config_hash: qsuite_factor_types::FingerprintConfigHash::new(self.fp_config_hash)
+                .map_err(|_| ProtoError::Invalid("fp_config_hash"))?,
             data_latest_date: date(self.data_latest_date)?,
             start_date: date(self.start_date)?,
             end_date: date(self.end_date)?,
@@ -429,7 +430,8 @@ impl WireFingerprint {
             security_count: self.security_count,
             coverage_ratio: self.coverage_ratio,
             expanded_len: self.expanded_len,
-            blob_sha256: self.blob_sha256,
+            blob_sha256: qsuite_factor_types::BlobSha256::new(self.blob_sha256)
+                .map_err(|_| ProtoError::Invalid("blob_sha256"))?,
             blob_bytes: bytes,
         })
     }
@@ -466,7 +468,8 @@ impl WireFingerprint {
         }
         let date = |s: String| s.parse().map_err(|_| ProtoError::Invalid("date"));
         Ok(FactorFingerprint {
-            fp_config_hash: self.fp_config_hash,
+            fp_config_hash: qsuite_factor_types::FingerprintConfigHash::new(self.fp_config_hash)
+                .map_err(|_| ProtoError::Invalid("fp_config_hash"))?,
             data_latest_date: date(self.data_latest_date)?,
             start_date: date(self.start_date)?,
             end_date: date(self.end_date)?,
@@ -492,7 +495,8 @@ mod tests {
             .map(|v| {
                 WireFingerprint::attach(
                     FactorFingerprint {
-                        fp_config_hash: "a".into(),
+                        fp_config_hash: qsuite_factor_types::FingerprintConfigHash::new("a")
+                            .unwrap(),
                         data_latest_date: date,
                         start_date: date,
                         end_date: date,

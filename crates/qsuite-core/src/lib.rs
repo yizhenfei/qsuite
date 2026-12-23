@@ -69,8 +69,98 @@ pub use crypto::{
     CryptoProductKind, CryptoTradeStatus, DAY_MS, MINUTE_MS, MarketDomain, UTC_PLUS_8_MS,
 };
 
+pub mod meta;
+
 pub mod futures;
 pub use futures::{
     FutureContract, FutureContractId, FutureDailyBar, FutureDominant, FutureProduct,
     cffex_index_future_limits,
 };
+
+macro_rules! impl_str_serde {
+    ($($ty:ty),+ $(,)?) => {
+        $(
+            impl serde::Serialize for $ty {
+                fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                    serializer.collect_str(self)
+                }
+            }
+
+            impl<'de> serde::Deserialize<'de> for $ty {
+                fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+                    <String as serde::Deserialize>::deserialize(deserializer)?
+                        .parse()
+                        .map_err(serde::de::Error::custom)
+                }
+            }
+        )+
+    };
+}
+
+impl_str_serde!(
+    TradeDate,
+    SecurityId,
+    MarketDomain,
+    BarInterval,
+    CryptoInstrumentId
+);
+
+#[cfg(test)]
+mod serde_tests {
+    use super::*;
+
+    #[test]
+    fn core_value_types_serde_roundtrip_and_reject_invalid() {
+        let date: TradeDate = "2025-01-02".parse().unwrap();
+        let date_json = serde_json::to_string(&date).unwrap();
+        assert_eq!(date_json, "\"2025-01-02\"");
+        assert_eq!(serde_json::from_str::<TradeDate>(&date_json).unwrap(), date);
+        assert!(serde_json::from_str::<TradeDate>("\"not-a-date\"").is_err());
+
+        let opt_date: Option<TradeDate> = Some(date);
+        assert_eq!(serde_json::to_string(&opt_date).unwrap(), "\"2025-01-02\"");
+        assert_eq!(
+            serde_json::from_str::<Option<TradeDate>>("null").unwrap(),
+            None
+        );
+
+        let sec: SecurityId = "000300.SH".parse().unwrap();
+        let sec_json = serde_json::to_string(&sec).unwrap();
+        assert_eq!(sec_json, "\"000300.SH\"");
+        assert_eq!(serde_json::from_str::<SecurityId>(&sec_json).unwrap(), sec);
+        assert!(serde_json::from_str::<SecurityId>("\"BAD\"").is_err());
+
+        let opt_sec: Option<SecurityId> = None;
+        assert_eq!(serde_json::to_string(&opt_sec).unwrap(), "null");
+        assert_eq!(
+            serde_json::from_str::<Option<SecurityId>>("\"600000.SH\"").unwrap(),
+            Some("600000.SH".parse().unwrap())
+        );
+
+        for (val, expected) in [
+            (MarketDomain::CnA, "\"cn_a\""),
+            (MarketDomain::Crypto, "\"crypto\""),
+        ] {
+            let s = serde_json::to_string(&val).unwrap();
+            assert_eq!(s, expected);
+            assert_eq!(serde_json::from_str::<MarketDomain>(&s).unwrap(), val);
+        }
+        assert!(serde_json::from_str::<MarketDomain>("\"unknown\"").is_err());
+
+        for iv in BarInterval::KLINE_INTERVALS {
+            let s = serde_json::to_string(&iv).unwrap();
+            assert_eq!(s, format!("\"{}\"", iv.as_str()));
+            assert_eq!(serde_json::from_str::<BarInterval>(&s).unwrap(), iv);
+        }
+        assert!(serde_json::from_str::<BarInterval>("\"2d\"").is_err());
+
+        let cid: CryptoInstrumentId = "BTCUSDT-PERP.BINANCE".parse().unwrap();
+        let cid_json = serde_json::to_string(&cid).unwrap();
+        assert_eq!(cid_json, "\"BTCUSDT-PERP.BINANCE\"");
+        assert_eq!(
+            serde_json::from_str::<CryptoInstrumentId>(&cid_json).unwrap(),
+            cid
+        );
+        assert!(serde_json::from_str::<CryptoInstrumentId>("\"invalid\"").is_err());
+    }
+}

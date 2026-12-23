@@ -5,6 +5,9 @@ version.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
+[features]
+embed-sources = []
+
 [dependencies]
 qsuite-strategy-sdk-macros = { path = "../qsuite-strategy-sdk-macros" }
 

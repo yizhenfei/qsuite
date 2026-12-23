@@ -7,6 +7,7 @@ rust-version.workspace = true
 
 [dependencies]
 qsuite-research.workspace = true
+qsuite-mining.workspace = true
 qsuite-factor.workspace = true
 qsuite-strategy-sdk.workspace = true
 qsuite-factor-types.workspace = true
@@ -20,6 +21,7 @@ sha2.workspace = true
 axum.workspace = true
 clap.workspace = true
 chrono.workspace = true
+qsuite-backtest-types.workspace = true
 qsuite-backtest-store.workspace = true
 qsuite-strategy-compiler.workspace = true
 qsuite-factor-service.workspace = true

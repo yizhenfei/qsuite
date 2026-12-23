@@ -33,7 +33,7 @@ pub struct BacktestResult {
     pub params: BTreeMap<String, String>,
     pub data_latest_date: TradeDate,
     pub metrics: BacktestMetrics,
-    pub holdings_attribution: Option<qsuite_factor_types::backtest::HoldingsAttribution>,
+    pub holdings_attribution: Option<qsuite_backtest_types::HoldingsAttribution>,
     pub equity_curve: Vec<DailyEquityRow>,
     pub orders: Vec<OrderRecord>,
     pub fills: Vec<FillRecord>,

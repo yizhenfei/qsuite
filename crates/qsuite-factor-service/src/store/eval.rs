@@ -1346,8 +1346,16 @@ fn load_factor_source_spec_in(
                 sampling: spec.combine_config.sampling(),
                 signal_ema_halflife: spec.combine_config.signal_ema_halflife,
                 winsor_clip_sigma: spec.combine_config.effective_winsor_clip_sigma(),
-                train_universe: spec.train_universe,
-                train_benchmark: spec.train_benchmark,
+                train_universe: spec.train_universe.parse().map_err(|e| {
+                    FactorServiceError::Storage(format!(
+                        "factor_combine_specs.train_universe (factor_id={factor_id}): {e}"
+                    ))
+                })?,
+                train_benchmark: spec.train_benchmark.parse().map_err(|e| {
+                    FactorServiceError::Storage(format!(
+                        "factor_combine_specs.train_benchmark (factor_id={factor_id}): {e}"
+                    ))
+                })?,
                 train_min_list_days: spec.train_min_list_days,
                 input_exprs,
                 extra_exprs,
@@ -1372,8 +1380,16 @@ fn load_factor_source_spec_in(
             Ok(FactorSourceSpec::Gru {
                 factor_id,
                 spec_hash: expr_hash,
-                train_universe: spec.train_universe,
-                train_benchmark: spec.train_benchmark,
+                train_universe: spec.train_universe.parse().map_err(|e| {
+                    FactorServiceError::Storage(format!(
+                        "factor_gru_specs.train_universe (factor_id={factor_id}): {e}"
+                    ))
+                })?,
+                train_benchmark: spec.train_benchmark.parse().map_err(|e| {
+                    FactorServiceError::Storage(format!(
+                        "factor_gru_specs.train_benchmark (factor_id={factor_id}): {e}"
+                    ))
+                })?,
                 train_min_list_days: spec.train_min_list_days,
                 gru_config: spec.gru_config,
                 extra_factors,

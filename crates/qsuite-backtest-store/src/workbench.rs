@@ -1,5 +1,5 @@
 use crate::{BacktestRunSummary, StoredBacktestTrade};
-use qsuite_factor_types::backtest::{BacktestTiming, DailyEquityRow};
+use qsuite_backtest_types::{BacktestTiming, DailyEquityRow};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Copy, Eq)]
@@ -26,9 +26,7 @@ pub enum BacktestTaskStatus {
     Failed,
     Cancelled,
 }
-pub use qsuite_factor_types::backtest::{
-    CompilerDiagnostic, StrategyFactorSlot, StrategyParamSpec,
-};
+pub use qsuite_backtest_types::{CompilerDiagnostic, StrategyFactorSlot, StrategyParamSpec};
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StrategyBuildSummary {
     pub id: i64,

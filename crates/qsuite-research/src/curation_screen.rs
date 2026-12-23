@@ -225,9 +225,9 @@ impl ScreenShardProvider for LibraryProvider<'_> {
                 if est > max_expanded || blob_len > max_blob {
                     return Err(ProtoError::TooLarge);
                 }
-                let data = builder.attach_bytes(&fp.blob_sha256, &fp.blob_bytes)?;
+                let data = builder.attach_bytes(fp.blob_sha256.as_str(), &fp.blob_bytes)?;
                 let wire = WireFingerprint {
-                    fp_config_hash: fp.fp_config_hash.clone(),
+                    fp_config_hash: fp.fp_config_hash.as_str().to_owned(),
                     data_latest_date: fp.data_latest_date.to_string(),
                     start_date: fp.start_date.to_string(),
                     end_date: fp.end_date.to_string(),
@@ -238,7 +238,7 @@ impl ScreenShardProvider for LibraryProvider<'_> {
                     coverage_ratio: fp.coverage_ratio,
                     encoding: FingerprintEncoding::Zlib,
                     expanded_len: fp.expanded_len,
-                    blob_sha256: fp.blob_sha256.clone(),
+                    blob_sha256: fp.blob_sha256.as_str().to_owned(),
                     data,
                 };
                 expanded = expanded.saturating_add(est);

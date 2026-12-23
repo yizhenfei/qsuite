@@ -2,8 +2,8 @@
 
 use std::collections::BTreeMap;
 
+use qsuite_backtest_types::{DailyEquityRow, RejectStats};
 use qsuite_core::{BarInterval, DAY_MS, TradeDate};
-use qsuite_factor_types::backtest::{DailyEquityRow, RejectStats};
 use qsuite_strategy_sdk::{OrderStatus, RejectReason};
 use rust_decimal::{Decimal, prelude::ToPrimitive};
 use serde::{Deserialize, Serialize};
@@ -266,11 +266,9 @@ fn date_from_ms(ms: i64) -> TradeDate {
     TradeDate::from_days_since_epoch(day).unwrap_or(qsuite_core::CALENDAR_START_DATE)
 }
 
-impl From<&crate::crypto::CryptoBacktestResult>
-    for qsuite_factor_types::backtest::BacktestRunInput
-{
+impl From<&crate::crypto::CryptoBacktestResult> for qsuite_backtest_types::BacktestRunInput {
     fn from(result: &crate::crypto::CryptoBacktestResult) -> Self {
-        use qsuite_factor_types::backtest::{BacktestMetrics, StoredTradeInput};
+        use qsuite_backtest_types::{BacktestMetrics, StoredTradeInput};
         use qsuite_strategy_sdk::LiquidityRole;
 
         let start_date = date_from_ms(result.config.start_time_ms);

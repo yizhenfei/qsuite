@@ -288,8 +288,8 @@ pub fn run(Command::Storage(operation): Command) -> Result<()> {
         } => {
             let raw = fs::read_to_string(&input)?;
             let outcome = match kind.as_str() {
-                "mining" => qsuite_factor_types::mining::upgrade_mining_toml(&raw)?,
-                "gru" => qsuite_factor_types::gru::upgrade_gru_toml(&raw)?,
+                "mining" => qsuite_mining::upgrade_mining_toml(&raw)?,
+                "gru" => upgrade_gru_toml_local(&raw)?,
                 other => return Err(format!("unsupported config kind: {other}").into()),
             };
             if let Some(dest) = output {
@@ -468,9 +468,79 @@ fn check_database_schema(db: &Connection, schema: &str) -> Result<()> {
     Ok(())
 }
 
+fn upgrade_gru_toml_local(
+    raw: &str,
+) -> std::result::Result<qsuite_mining::UpgradeTomlOutcome, String> {
+    let mut table: toml::Table =
+        toml::from_str(raw).map_err(|e| format!("invalid GRU TOML: {}", e.message()))?;
+    let mut renamed_sections = Vec::new();
+    for (old, new) in [("gate1", "quality_gate"), ("gate2", "dedup_gate")] {
+        let Some(old_val) = table.remove(old) else {
+            continue;
+        };
+        if let Some(existing) = table.get_mut(new) {
+            if let (Some(old_tbl), Some(new_tbl)) = (old_val.as_table(), existing.as_table_mut()) {
+                for (k, v) in old_tbl {
+                    match new_tbl.get(k) {
+                        Some(cur) if cur != v => {
+                            return Err(format!(
+                                "conflicting synonym field [{old}].{k} vs [{new}].{k}"
+                            ));
+                        }
+                        Some(_) => {}
+                        None => {
+                            new_tbl.insert(k.clone(), v.clone());
+                        }
+                    }
+                }
+            } else if *existing != old_val {
+                return Err(format!("conflicting synonym sections [{old}] and [{new}]"));
+            }
+        } else {
+            table.insert(new.to_owned(), old_val);
+        }
+        renamed_sections.push((old.to_owned(), new.to_owned()));
+    }
+    let changed = !renamed_sections.is_empty();
+    let upgraded_toml = if changed {
+        toml::to_string(&table)
+            .map_err(|e| format!("failed to serialize upgraded GRU TOML: {e}"))?
+    } else {
+        raw.to_owned()
+    };
+    Ok(qsuite_mining::UpgradeTomlOutcome {
+        toml: upgraded_toml,
+        changed,
+        renamed_sections,
+        removed_keys: Vec::new(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn upgrade_gru_toml_local_renames_legacy_sections() {
+        let out =
+            upgrade_gru_toml_local("[gate1]\nmin_ir = 0.8\n[gate2]\nsample_days = 60\n").unwrap();
+        assert!(out.changed);
+        assert!(out.toml.contains("[quality_gate]"));
+        assert!(out.toml.contains("[dedup_gate]"));
+        let unchanged = upgrade_gru_toml_local("[quality_gate]\nmin_ir = 0.8\n").unwrap();
+        assert!(!unchanged.changed);
+        let merged = upgrade_gru_toml_local(
+            "[gate1]\nmin_ir = 0.8\nmin_fitness = 0.3\n[quality_gate]\nmin_ir = 0.8\n",
+        )
+        .unwrap();
+        assert!(merged.changed);
+        assert!(merged.toml.contains("min_fitness = 0.3"));
+        assert!(upgrade_gru_toml_local("gate1 = 1\n[quality_gate]\nmin_ir = 1.0\n").is_err());
+        assert!(
+            upgrade_gru_toml_local("[gate1]\nmin_ir = 0.8\n[quality_gate]\nmin_ir = 1.0\n")
+                .is_err()
+        );
+    }
 
     #[test]
     fn gc_compiler_bins_use_configured_or_default_qworker_not_qsuite() {

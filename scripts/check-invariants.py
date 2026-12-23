@@ -86,6 +86,44 @@ NO_DIRECT_SQLITE_ORCHESTRATION_CRATES: tuple[str, ...] = (
     "qsuite-mining",
 )
 
+FACTOR_TYPES_FORBIDDEN_DEPS: dict[str, str] = {
+    "qsuite-strategy-sdk": "qsuite-factor-types must stay decoupled from strategy SDK",
+    "qsuite-strategy-sdk-macros": "qsuite-factor-types must stay decoupled from strategy SDK macros",
+    "qsuite-llm-client": "qsuite-factor-types must not depend on outbound LLM clients",
+    "ureq": "qsuite-factor-types must not bundle outbound HTTP clients",
+    "reqwest": "qsuite-factor-types must not bundle outbound HTTP clients",
+    "rusqlite": "qsuite-factor-types must not link SQLite",
+    "libsqlite3-sys": "qsuite-factor-types must not link SQLite",
+    "rand": "search RNG belongs in orchestration crates, not qsuite-factor-types",
+    "rand_chacha": "search RNG belongs in orchestration crates, not qsuite-factor-types",
+    "zstd": "compression codecs must stay gated behind opt-in feature `codec`",
+    "flate2": "compression codecs must stay gated behind opt-in feature `codec`",
+}
+FACTOR_TYPES_FORBIDDEN_DIRECT_DEPS: dict[str, str] = {
+    "toml": "TOML parsing/migration belongs in callers/qsuite-mining, not runtime qsuite-factor-types (qsuite-factor pulls it transitively)",
+    "rust_decimal": "backtest decimal types belong in qsuite-backtest-types, not qsuite-factor-types (qsuite-core pulls it transitively)",
+}
+
+BACKTEST_TYPES_FORBIDDEN_DEPS: dict[str, str] = {
+    "qsuite-factor-types": "qsuite-backtest-types must stay decoupled from factor-domain contracts",
+    "qsuite-factor": "qsuite-backtest-types must stay decoupled from factor DSL",
+    "qsuite-llm-client": "qsuite-backtest-types must not depend on outbound LLM clients",
+    "ureq": "qsuite-backtest-types must not bundle outbound HTTP clients",
+    "reqwest": "qsuite-backtest-types must not bundle outbound HTTP clients",
+    "rusqlite": "qsuite-backtest-types must not link SQLite",
+    "libsqlite3-sys": "qsuite-backtest-types must not link SQLite",
+    "zstd": "qsuite-backtest-types must not pull compression codecs",
+    "flate2": "qsuite-backtest-types must not pull compression codecs",
+    "rand": "qsuite-backtest-types must not pull RNG crates",
+    "rand_chacha": "qsuite-backtest-types must not pull RNG crates",
+    "toml": "qsuite-backtest-types must not pull TOML crates",
+}
+
+LEAF_TYPES_DIRS: tuple[str, ...] = (
+    "crates/qsuite-factor-types/src",
+    "crates/qsuite-backtest-types/src",
+)
+
 UNIQUE_TABLE_INSERT_OWNERS: dict[str, set[str]] = {
     "factors": {"crates/qsuite-factor-service/src/store/register.rs"},
     "expr_candidates": {"crates/qsuite-factor-service/src/store/register.rs"},
@@ -221,12 +259,13 @@ FLOAT_ALLOWLIST_IN_FIXED_POINT_DIRS: dict[str, str] = {
 }
 
 
-def cargo_normal_deps(package: str) -> set[str]:
+def cargo_normal_deps(package: str, *, no_default_features: bool = False) -> set[str]:
     cmd = [
         "cargo",
         "tree",
         "-p",
         package,
+        *(["--no-default-features"] if no_default_features else []),
         "--edges",
         "normal",
         "--prefix",
@@ -256,9 +295,11 @@ def check_forbidden_deps(
     package: str,
     forbidden: dict[str, str],
     exceptions: dict[str, str],
+    *,
+    no_default_features: bool = False,
 ) -> list[str]:
     errors: list[str] = []
-    deps = cargo_normal_deps(package)
+    deps = cargo_normal_deps(package, no_default_features=no_default_features)
     for dep, reason in sorted(forbidden.items()):
         if dep in deps and dep not in exceptions:
             errors.append(
@@ -768,6 +809,7 @@ def check_binary_attachments() -> list[str]:
     for directory in (
         "crates/qsuite-worker-proto/src",
         "crates/qsuite-factor-types/src",
+        "crates/qsuite-backtest-types/src",
     ):
         for path in (ROOT / directory).rglob("*.rs"):
             rel = path.relative_to(ROOT).as_posix()
@@ -1482,6 +1524,114 @@ def check_assertionless_rust_tests() -> list[str]:
     ]
 
 
+def _strip_rust_comments_keep_strings(source: str) -> str:
+    """Removes line and block comments while preserving string literals intact."""
+    out: list[str] = []
+    i = 0
+    n = len(source)
+    while i < n:
+        ch = source[i]
+        nxt = source[i + 1] if i + 1 < n else ""
+        if ch == "/" and nxt == "/":
+            i += 2
+            while i < n and source[i] != "\n":
+                i += 1
+        elif ch == "/" and nxt == "*":
+            depth = 1
+            i += 2
+            while i < n and depth > 0:
+                if source[i] == "/" and i + 1 < n and source[i + 1] == "*":
+                    depth += 1
+                    i += 2
+                elif source[i] == "*" and i + 1 < n and source[i + 1] == "/":
+                    depth -= 1
+                    i += 2
+                else:
+                    if source[i] == "\n":
+                        out.append("\n")
+                    i += 1
+        elif ch == "r" and (nxt == '"' or nxt == "#"):
+            hashes = 0
+            j = i + 1
+            while j < n and source[j] == "#":
+                hashes += 1
+                j += 1
+            if j < n and source[j] == '"':
+                out.append(source[i : j + 1])
+                i = j + 1
+                closer = '"' + ("#" * hashes)
+                end = source.find(closer, i)
+                if end == -1:
+                    out.append(source[i:])
+                    break
+                out.append(source[i : end + len(closer)])
+                i = end + len(closer)
+            else:
+                out.append(ch)
+                i += 1
+        elif ch == '"':
+            out.append(ch)
+            i += 1
+            while i < n:
+                c = source[i]
+                out.append(c)
+                if c == "\\" and i + 1 < n:
+                    out.append(source[i + 1])
+                    i += 2
+                    continue
+                i += 1
+                if c == '"':
+                    break
+        else:
+            out.append(ch)
+            i += 1
+    return "".join(out)
+
+
+def check_leaf_types_source_boundaries() -> list[str]:
+    errors: list[str] = []
+    include_re = re.compile(r'\binclude_(?:str|bytes)!\s*\(\s*"([^"]*)"')
+    fs_re = re.compile(r"\bstd::fs\b|\bfs::File\b")
+    for directory in LEAF_TYPES_DIRS:
+        base = ROOT / directory
+        if not base.is_dir():
+            continue
+        for path in sorted(base.rglob("*.rs")):
+            rel = path.relative_to(ROOT).as_posix()
+            raw = path.read_text(encoding="utf-8")
+            comment_stripped = _strip_rust_comments_keep_strings(raw)
+            prod_with_strings = _strip_cfg_test_modules(comment_stripped)
+            prod_no_strings = _strip_cfg_test_modules(
+                _strip_rust_comments_and_strings(raw)
+            )
+            for match in fs_re.finditer(prod_no_strings):
+                lineno = prod_no_strings.count("\n", 0, match.start()) + 1
+                errors.append(
+                    f"[leaf types boundary] {rel}:{lineno}: forbidden filesystem I/O '{match.group(0)}' in non-test code"
+                )
+            for match in include_re.finditer(comment_stripped):
+                inc_path = match.group(1)
+                lineno = comment_stripped.count("\n", 0, match.start()) + 1
+                if ".." in Path(inc_path).parts:
+                    errors.append(
+                        f"[leaf types boundary] {rel}:{lineno}: forbidden cross-crate include path '{inc_path}'"
+                    )
+            for match in include_re.finditer(prod_with_strings):
+                inc_path = match.group(1)
+                lineno = prod_with_strings.count("\n", 0, match.start()) + 1
+                if inc_path.endswith(".rs") or Path(inc_path).name == "Cargo.toml":
+                    errors.append(
+                        f"[leaf types boundary] {rel}:{lineno}: forbidden non-test source embedding '{inc_path}'"
+                    )
+            cleaned_all = _strip_rust_comments_and_strings(raw)
+            for lineno, lint in _iter_allow_lints(cleaned_all):
+                if lint.startswith("clippy::float_"):
+                    errors.append(
+                        f"[leaf types boundary] {rel}:{lineno}: use scoped #[expect({lint}, reason = \"...\")] instead of #[allow]"
+                    )
+    return errors
+
+
 def main() -> int:
     checks = [
         (
@@ -1495,6 +1645,32 @@ def main() -> int:
             lambda: check_forbidden_deps(
                 "qsuite", QSUITE_CLI_FORBIDDEN_DEPS, QSUITE_CLI_DEP_EXCEPTIONS
             ),
+        ),
+        (
+            "qsuite-factor-types pure contract dependency boundary",
+            lambda: check_forbidden_deps(
+                "qsuite-factor-types",
+                FACTOR_TYPES_FORBIDDEN_DEPS,
+                {},
+                no_default_features=True,
+            )
+            + check_forbidden_direct_deps(
+                "qsuite-factor-types",
+                FACTOR_TYPES_FORBIDDEN_DIRECT_DEPS,
+                {},
+            ),
+        ),
+        (
+            "qsuite-backtest-types pure contract dependency boundary",
+            lambda: check_forbidden_deps(
+                "qsuite-backtest-types",
+                BACKTEST_TYPES_FORBIDDEN_DEPS,
+                {},
+            ),
+        ),
+        (
+            "leaf contract types source boundaries",
+            check_leaf_types_source_boundaries,
         ),
         (
             "compute crates SQLite-free transitive boundary",

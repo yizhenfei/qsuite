@@ -351,7 +351,7 @@ fn read_only_missing_db_never_creates_file_and_open_pool_validates_schema() {
 
 fn fingerprint(hash: &str) -> FactorFingerprint {
     FactorFingerprint {
-        fp_config_hash: hash.into(),
+        fp_config_hash: qsuite_factor_types::FingerprintConfigHash::new(hash).unwrap(),
         data_latest_date: "2025-02-03".parse().unwrap(),
         start_date: "2025-01-02".parse().unwrap(),
         end_date: "2025-01-31".parse().unwrap(),
@@ -528,7 +528,7 @@ fn curation_prepares_blobs_before_writer_and_reuses_them_after_contention() {
         security_count: fp.security_count,
         coverage_ratio: fp.coverage_ratio,
         expanded_len: fp.data.len(),
-        blob_sha256: sha.clone(),
+        blob_sha256: qsuite_factor_types::BlobSha256::new(sha.clone()).unwrap(),
         blob_bytes,
     };
     let path = qsuite_storage::blobs::blob_path(&store.blobs_dir(), &sha).unwrap();
@@ -1441,7 +1441,7 @@ fn v2_migrates_and_persists_mining_audit() {
     conn.execute(
         "INSERT INTO factor_fingerprints VALUES(1,1,?,?,?,?,?,?,?,?,?,?,'start')",
         rusqlite::params![
-            fp.fp_config_hash,
+            fp.fp_config_hash.as_str(),
             fp.data_latest_date.to_string(),
             fp.start_date.to_string(),
             fp.end_date.to_string(),
@@ -3869,12 +3869,12 @@ fn decode_fingerprint_record(
         .unwrap();
     assert_eq!(bytes.len(), expected);
     FactorFingerprint {
-        fp_config_hash: rec.fp_config_hash.as_str().to_owned(),
-        data_latest_date: rec.data_latest_date.parse().unwrap(),
-        start_date: rec.start_date.parse().unwrap(),
-        end_date: rec.end_date.parse().unwrap(),
+        fp_config_hash: rec.fp_config_hash.clone(),
+        data_latest_date: rec.data_latest_date,
+        start_date: rec.start_date,
+        end_date: rec.end_date,
         universe: rec.universe.clone(),
-        neutralize: rec.neutralize.parse().unwrap(),
+        neutralize: rec.neutralize,
         sample_days: rec.sample_days,
         security_count: rec.security_count,
         coverage_ratio: rec.coverage_ratio,
@@ -3992,6 +3992,76 @@ fn source_specs_and_fingerprints_load_pure_sqlite_without_touching_blobs() {
         .list_factor_source_specs(&[gru_id, expr.id, combine_id])
         .unwrap();
     assert_eq!(batch.len(), 3);
+
+    // Malformed stored neutralize / date / universe / benchmark rows are rejected at the SQLite boundary.
+    for (col, val) in [
+        ("neutralize", "not_a_mode"),
+        ("data_latest_date", "bad-date"),
+        ("start_date", "bad-date"),
+        ("end_date", "bad-date"),
+    ] {
+        s.write_tx(|tx| {
+            tx.execute(
+                &format!("UPDATE factor_fingerprints SET {col} = ?1 WHERE factor_id = ?2"),
+                rusqlite::params![val, expr.id],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        assert!(
+            s.list_fingerprints("spec_cfg", &[expr.id]).is_err(),
+            "{col}"
+        );
+        s.write_tx(|tx| {
+            let restore = if col == "neutralize" {
+                "none"
+            } else {
+                "2024-01-02"
+            };
+            tx.execute(
+                &format!("UPDATE factor_fingerprints SET {col} = ?1 WHERE factor_id = ?2"),
+                rusqlite::params![restore, expr.id],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    }
+    s.write_tx(|tx| {
+        tx.execute(
+            "UPDATE factor_combine_specs SET train_universe = 'bad-univ' WHERE factor_id = ?1",
+            [combine_id],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    assert!(s.get_factor_source_spec(combine_id).is_err());
+    s.write_tx(|tx| {
+        tx.execute(
+            "UPDATE factor_combine_specs SET train_universe = 'all-stock', train_benchmark = 'bad-bench' WHERE factor_id = ?1",
+            [combine_id],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    assert!(s.get_factor_source_spec(combine_id).is_err());
+    s.write_tx(|tx| {
+        tx.execute(
+            "UPDATE factor_gru_specs SET train_benchmark = 'bad-bench' WHERE factor_id = ?1",
+            [gru_id],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    assert!(s.get_factor_source_spec(gru_id).is_err());
+    s.write_tx(|tx| {
+        tx.execute(
+            "UPDATE factor_gru_specs SET train_universe = 'bad-univ', train_benchmark = '000300.SH' WHERE factor_id = ?1",
+            [gru_id],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    assert!(s.get_factor_source_spec(gru_id).is_err());
 }
 
 #[test]
@@ -4856,7 +4926,7 @@ fn factor_set_preview_has_fingerprint_isolates_future_and_other_study_fingerprin
 
     // 2. Build fingerprints only for Study B (2024-07-01..2024-12-31) + a mismatched neutralize in Study A's dates.
     let fp_b = FactorFingerprint {
-        fp_config_hash: "fp_b_h2".into(),
+        fp_config_hash: qsuite_factor_types::FingerprintConfigHash::new("fp_b_h2").unwrap(),
         data_latest_date: "2024-12-31".parse().unwrap(),
         start_date: "2024-07-01".parse().unwrap(),
         end_date: "2024-12-31".parse().unwrap(),
@@ -4868,7 +4938,8 @@ fn factor_set_preview_has_fingerprint_isolates_future_and_other_study_fingerprin
         data: vec![-100, 0, 100, -100, 0, 100],
     };
     let mut fp_wrong_neut = fp_b.clone();
-    fp_wrong_neut.fp_config_hash = "fp_a_sector".into();
+    fp_wrong_neut.fp_config_hash =
+        qsuite_factor_types::FingerprintConfigHash::new("fp_a_sector").unwrap();
     fp_wrong_neut.start_date = "2024-01-02".parse().unwrap();
     fp_wrong_neut.end_date = "2024-06-28".parse().unwrap();
     fp_wrong_neut.neutralize = NeutralizeMode::Sector;
@@ -4892,7 +4963,7 @@ fn factor_set_preview_has_fingerprint_isolates_future_and_other_study_fingerprin
 
     // 3. Build fingerprints for Study A (2024-01-02..2024-06-28, matching neutralize): both A and B now show has_fingerprint=true.
     let mut fp_a1 = fp_b.clone();
-    fp_a1.fp_config_hash = "fp_a_h1".into();
+    fp_a1.fp_config_hash = qsuite_factor_types::FingerprintConfigHash::new("fp_a_h1").unwrap();
     fp_a1.start_date = "2024-01-02".parse().unwrap();
     fp_a1.end_date = "2024-06-28".parse().unwrap();
     fp_a1.data = vec![-100, 0, 100, -100, 0, 100];
@@ -11649,7 +11720,7 @@ fn facade_arenas_and_evals_contract() {
         security_count: fp.security_count,
         coverage_ratio: fp.coverage_ratio,
         expanded_len: fp.data.len(),
-        blob_sha256: expected_sha.clone(),
+        blob_sha256: qsuite_factor_types::BlobSha256::new(expected_sha.clone()).unwrap(),
         blob_bytes,
     };
     let stored_sha = evals

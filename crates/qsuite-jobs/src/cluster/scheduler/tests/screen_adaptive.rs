@@ -9,7 +9,7 @@ fn packed(ids: &[i64]) -> ScreenRepChunk {
         .iter()
         .map(|&factor_id| {
             let fp = qsuite_factor_types::eval::FactorFingerprint {
-                fp_config_hash: "fp".into(),
+                fp_config_hash: qsuite_factor_types::FingerprintConfigHash::new("fp").unwrap(),
                 data_latest_date: date,
                 start_date: date,
                 end_date: date,
@@ -571,7 +571,7 @@ async fn candidate_ranges_reuse_revision_and_emit_cross_range_pairs_once() {
     req.candidate_blobs.clear();
     let fp = WireFingerprint::attach(
         qsuite_factor_types::eval::FactorFingerprint {
-            fp_config_hash: "fp".into(),
+            fp_config_hash: qsuite_factor_types::FingerprintConfigHash::new("fp").unwrap(),
             data_latest_date: date,
             start_date: date,
             end_date: date,

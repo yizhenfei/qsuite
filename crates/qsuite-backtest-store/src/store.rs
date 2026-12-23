@@ -4,7 +4,22 @@ use std::{
     path::Path,
 };
 
-use qsuite_factor_types::backtest::{BacktestRunInput, export_equity_csv, write_csv};
+use qsuite_backtest_types::{BacktestRunInput, DailyEquityRow, write_csv_rows, write_equity_csv};
+
+fn export_equity_csv(equity: &[DailyEquityRow], dir: &Path) -> std::io::Result<()> {
+    let mut file = BufWriter::new(File::create(dir.join("equity.csv"))?);
+    write_equity_csv(equity, &mut file)
+}
+
+fn write_csv<const N: usize>(
+    dir: &Path,
+    name: &str,
+    header: &str,
+    rows: impl IntoIterator<Item = [String; N]>,
+) -> std::io::Result<()> {
+    let mut file = BufWriter::new(File::create(dir.join(name))?);
+    write_csv_rows(&mut file, header, rows)
+}
 use qsuite_storage::sqlite::{self, Migration, SqliteConfig, SqlitePool};
 use rusqlite::{Connection, OptionalExtension, params};
 
@@ -408,10 +423,10 @@ impl BacktestStore {
                 "上游回测 #{src_id} 已在当前样本外段完成重放"
             )));
         }
-        let tags_norm = qsuite_factor_types::meta::normalize_tags(tags)
-            .map_err(BacktestStoreError::InvalidInput)?;
-        let note_norm = qsuite_factor_types::meta::normalize_note(note)
-            .map_err(BacktestStoreError::InvalidInput)?;
+        let tags_norm =
+            qsuite_core::meta::normalize_tags(tags).map_err(BacktestStoreError::InvalidInput)?;
+        let note_norm =
+            qsuite_core::meta::normalize_note(note).map_err(BacktestStoreError::InvalidInput)?;
         let phase_group_id = phase.map(|p| p.group_id.as_str());
         let phase_offset = phase.map(|p| i64::from(p.offset));
         let phase_count = phase.map(|p| i64::from(p.count));

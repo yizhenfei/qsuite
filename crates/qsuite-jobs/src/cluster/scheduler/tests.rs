@@ -304,7 +304,8 @@ async fn binary_fingerprints_preserve_bytes_and_offsets_across_nodes() {
                 .map(|(factor, _)| {
                     let wire = WireFingerprint::attach(
                         qsuite_factor_types::eval::FactorFingerprint {
-                            fp_config_hash: "fp".into(),
+                            fp_config_hash: qsuite_factor_types::FingerprintConfigHash::new("fp")
+                                .unwrap(),
                             data_latest_date: "2025-01-02".parse().unwrap(),
                             start_date: "2025-01-02".parse().unwrap(),
                             end_date: "2025-01-02".parse().unwrap(),
@@ -728,7 +729,7 @@ async fn logical_screen_stream_avoids_training_worker_and_fails_over_on_drain() 
             let mut reps = Vec::new();
             for &id in ids {
                 let fp = qsuite_factor_types::eval::FactorFingerprint {
-                    fp_config_hash: "fp".into(),
+                    fp_config_hash: qsuite_factor_types::FingerprintConfigHash::new("fp").unwrap(),
                     data_latest_date: d,
                     start_date: d,
                     end_date: d,
@@ -1013,7 +1014,8 @@ async fn logical_screen_spills_from_busy_warm_local_to_idle_remote_and_defers_sa
                 .iter()
                 .map(|&factor_id| {
                     let fp = qsuite_factor_types::eval::FactorFingerprint {
-                        fp_config_hash: "fp".into(),
+                        fp_config_hash: qsuite_factor_types::FingerprintConfigHash::new("fp")
+                            .unwrap(),
                         data_latest_date: d,
                         start_date: d,
                         end_date: d,
@@ -1222,7 +1224,8 @@ async fn logical_screen_rebuilds_only_missed_shard_and_absorbs_new_worker() {
                 .iter()
                 .map(|&factor_id| {
                     let fp = qsuite_factor_types::eval::FactorFingerprint {
-                        fp_config_hash: "fp".into(),
+                        fp_config_hash: qsuite_factor_types::FingerprintConfigHash::new("fp")
+                            .unwrap(),
                         data_latest_date: d,
                         start_date: d,
                         end_date: d,
@@ -2741,7 +2744,7 @@ async fn screen_passthrough_respects_zero_and_tight_dedup_cache_budget() {
             let mut blobs = Vec::new();
             let d = "2024-01-01".parse().unwrap();
             let fp = qsuite_factor_types::eval::FactorFingerprint {
-                fp_config_hash: "fp".into(),
+                fp_config_hash: qsuite_factor_types::FingerprintConfigHash::new("fp").unwrap(),
                 data_latest_date: d,
                 start_date: d,
                 end_date: d,
@@ -3344,7 +3347,8 @@ async fn logical_screen_runs_multiple_shards_in_parallel_across_workers() {
                 .iter()
                 .map(|&factor_id| {
                     let fp = qsuite_factor_types::eval::FactorFingerprint {
-                        fp_config_hash: "fp".into(),
+                        fp_config_hash: qsuite_factor_types::FingerprintConfigHash::new("fp")
+                            .unwrap(),
                         data_latest_date: d,
                         start_date: d,
                         end_date: d,

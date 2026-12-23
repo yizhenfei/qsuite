@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
+use qsuite_backtest_types::exact_decimal;
 use qsuite_core::{BarInterval, CryptoInstrumentId};
-use qsuite_factor_types::backtest::{exact_decimal, optional_string};
 use qsuite_strategy_sdk::{FactorView, LogLevel};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
@@ -10,14 +10,13 @@ use crate::BacktestError;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CryptoBacktestConfig {
-    #[serde(with = "qsuite_factor_types::display_serde")]
     pub interval: BarInterval,
     pub start_time_ms: i64,
     pub end_time_ms: i64,
     pub lookback_bars: usize,
     #[serde(with = "exact_decimal")]
     pub initial_cash: Decimal,
-    #[serde(default, with = "optional_string")]
+    #[serde(default)]
     pub benchmark: Option<CryptoInstrumentId>,
     #[serde(with = "exact_decimal")]
     pub spot_maker_fee_rate: Decimal,

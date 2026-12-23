@@ -7,7 +7,7 @@ use std::{fmt, str::FromStr};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum UniverseSpec {
-    Index(#[serde(with = "crate::display_serde")] SecurityId),
+    Index(SecurityId),
     AllStock,
     AllEtf,
 }
@@ -33,34 +33,29 @@ impl fmt::Display for UniverseSpec {
         }
     }
 }
-macro_rules! modes {
-    ($name:ident { $($variant:ident => $label:literal),+ })=>{
-        #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-        #[serde(rename_all="lowercase")]
-        pub enum $name { $($variant),+ }
-        impl fmt::Display for $name {
-            fn fmt(&self,f:&mut fmt::Formatter<'_>)->fmt::Result{
-                f.write_str(match self {$(Self::$variant => $label),+})
-            }
-        }
-        impl FromStr for $name {
-            type Err=EvalTypeError;
-            fn from_str(s:&str)->Result<Self,EvalTypeError>{
-                match s {$($label=>Ok(Self::$variant),)+ _=>Err(EvalTypeError::InvalidConfig(format!("invalid {} {s}",stringify!($name))))}
-            }
-        }
-    }
-}
-modes!(NeutralizeMode {
-    Sector=>"sector",
-    Industry=>"industry",
-    Market=>"market",
-    None=>"none",
-    MarketSize=>"market_size",
-    SectorSize=>"sector_size",
-    IndustrySize=>"industry_size"
-});
-modes!(ExecPriceMode {Open=>"open",Vwap=>"vwap"});
+str_enum!(
+    NeutralizeMode {
+        Sector => "sector",
+        Industry => "industry",
+        Market => "market",
+        None => "none",
+        MarketSize => "market_size",
+        SectorSize => "sector_size",
+        IndustrySize => "industry_size",
+    },
+    rename_all = "lowercase",
+    err = EvalTypeError,
+    make_err = |name, s| EvalTypeError::InvalidConfig(format!("invalid {name} {s}"))
+);
+str_enum!(
+    ExecPriceMode {
+        Open => "open",
+        Vwap => "vwap",
+    },
+    rename_all = "lowercase",
+    err = EvalTypeError,
+    make_err = |name, s| EvalTypeError::InvalidConfig(format!("invalid {name} {s}"))
+);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NeutralizeGroupLevel {
@@ -115,24 +110,23 @@ pub struct HeadEvalSpec {
 }
 
 /// Returns the annualization periods per year for a market domain and bar interval.
-pub fn annualization_periods(market: &str, bar_interval: &str) -> f64 {
+pub fn annualization_periods(
+    market: qsuite_core::MarketDomain,
+    bar_interval: qsuite_core::BarInterval,
+) -> f64 {
     match market {
-        "crypto" => bar_interval
-            .parse::<qsuite_core::BarInterval>()
-            .map(|i| i.crypto_bars_per_year() as f64)
-            .unwrap_or(365.0),
-        _ => 242.0,
+        qsuite_core::MarketDomain::CnA => 242.0,
+        qsuite_core::MarketDomain::Crypto => bar_interval.crypto_bars_per_year() as f64,
     }
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct EvalConfig {
-    #[serde(with = "crate::display_serde")]
     pub start: TradeDate,
-    #[serde(default, with = "optional_display")]
+    #[serde(default)]
     pub end: Option<TradeDate>,
     pub universe: UniverseSpec,
-    #[serde(default, with = "optional_display")]
+    #[serde(default)]
     pub benchmark: Option<SecurityId>,
     pub min_list_days: i32,
     pub neutralize: Option<NeutralizeMode>,
@@ -337,7 +331,6 @@ impl From<ExprEvalTiming> for ExprEvalTimingSummary {
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IcPeriodRow {
-    #[serde(with = "crate::display_serde")]
     pub obs_date: TradeDate,
     pub sample_count: usize,
     pub ic: f64,
@@ -421,7 +414,6 @@ pub struct SignalHealthSummary {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DailyEvalRow {
-    #[serde(with = "crate::display_serde")]
     pub date: TradeDate,
     pub excess_pnl: f64,
     pub cum_excess_pnl: f64,
@@ -459,12 +451,9 @@ impl Default for FingerprintConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FactorFingerprint {
-    pub fp_config_hash: String,
-    #[serde(with = "crate::display_serde")]
+    pub fp_config_hash: crate::FingerprintConfigHash,
     pub data_latest_date: TradeDate,
-    #[serde(with = "crate::display_serde")]
     pub start_date: TradeDate,
-    #[serde(with = "crate::display_serde")]
     pub end_date: TradeDate,
     pub universe: String,
     pub neutralize: NeutralizeMode,
@@ -477,7 +466,7 @@ pub struct FactorFingerprint {
 /// Wire-verified Zlib-compressed fingerprint ready for zero-recompression CAS persistence.
 #[derive(Debug, Clone)]
 pub struct CompressedFingerprint {
-    pub fp_config_hash: String,
+    pub fp_config_hash: crate::FingerprintConfigHash,
     pub data_latest_date: TradeDate,
     pub start_date: TradeDate,
     pub end_date: TradeDate,
@@ -487,17 +476,14 @@ pub struct CompressedFingerprint {
     pub security_count: usize,
     pub coverage_ratio: f64,
     pub expanded_len: usize,
-    pub blob_sha256: String,
+    pub blob_sha256: crate::BlobSha256,
     pub blob_bytes: Vec<u8>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EvalSummaryConfig {
-    #[serde(with = "crate::display_serde")]
     pub start_date: TradeDate,
-    #[serde(with = "crate::display_serde")]
     pub end_date: TradeDate,
-    #[serde(with = "crate::display_serde")]
     pub data_latest_date: TradeDate,
     pub trading_days: usize,
     pub warmup_days: usize,
@@ -617,22 +603,6 @@ impl SignalHealthSummary {
     }
 }
 
-pub mod optional_display {
-    use serde::{Deserialize, Deserializer, Serialize, Serializer};
-    use std::{fmt::Display, str::FromStr};
-    pub fn serialize<T: Display, S: Serializer>(v: &Option<T>, s: S) -> Result<S::Ok, S::Error> {
-        v.as_ref().map(ToString::to_string).serialize(s)
-    }
-    pub fn deserialize<'de, T: FromStr, D: Deserializer<'de>>(d: D) -> Result<Option<T>, D::Error>
-    where
-        T::Err: Display,
-    {
-        Option::<String>::deserialize(d)?
-            .map(|s| s.parse().map_err(serde::de::Error::custom))
-            .transpose()
-    }
-}
-
 /// Position mode for crypto / CTA time-series evaluation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -679,7 +649,6 @@ pub const fn default_norm_window_bars(interval: qsuite_core::BarInterval) -> usi
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TimeSeriesEvalConfig {
-    #[serde(with = "crate::display_serde")]
     pub interval: qsuite_core::BarInterval,
     pub start_time_ms: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]

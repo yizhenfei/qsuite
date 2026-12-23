@@ -1,7 +1,7 @@
-use qsuite_factor_types::backtest::{
-    CompilerDiagnostic, EMBEDDED_STRATEGY_SDK_FILES, WorkerTargetAbi, strategy_sdk_fingerprint,
+use qsuite_backtest_types::{CompilerDiagnostic, WorkerTargetAbi};
+use qsuite_strategy_sdk::{
+    ABI_VERSION, embed::EMBEDDED_STRATEGY_SDK_FILES, ffi::LAYOUT_HASH, strategy_sdk_fingerprint,
 };
-use qsuite_strategy_sdk::{ABI_VERSION, ffi::LAYOUT_HASH};
 use qsuite_worker_proto::{
     BlobRef, CompileStrategyOutcome, CompileStrategyOutput, CompileStrategyRequest, ProtoError,
 };
@@ -43,7 +43,7 @@ struct Inspection {
     layout_hash: u64,
     metadata: InspectionMetadata,
     #[serde(default)]
-    param_specs: Vec<qsuite_factor_types::backtest::StrategyParamSpec>,
+    param_specs: Vec<qsuite_backtest_types::StrategyParamSpec>,
 }
 
 #[derive(Deserialize)]

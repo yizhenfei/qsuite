@@ -2,7 +2,7 @@ use super::{JobManager, JobsError, Result};
 use qsuite_backtest_store::{
     RecordBuildFailureInput, RecordBuildSuccessInput, StrategyDetail, UpdateStrategyInput,
 };
-use qsuite_factor_types::backtest::{STRATEGY_ABI_VERSION, STRATEGY_LAYOUT_HASH};
+use qsuite_backtest_types::{STRATEGY_ABI_VERSION, STRATEGY_LAYOUT_HASH};
 use qsuite_strategy_compiler::{CachedPlugin, CompileOutcome, StrategyCompiler};
 use qsuite_worker_proto::{
     CompileStrategyOutcome, CompileStrategyRequest, WorkerTargetAbi, strategy_sdk_fingerprint,

@@ -119,7 +119,6 @@ impl FromStr for BlobSha256 {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ExprMatch {
     pub factor_id: i64,
-    #[serde(with = "crate::display_serde")]
     pub equivalence: ExprEquivalence,
 }
 
@@ -213,9 +212,7 @@ impl FromStr for ArenaRejectReason {
 /// Closed date window used as a stable anchor for global factor curation fingerprints.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct CurationAnchorWindow {
-    #[serde(with = "crate::display_serde")]
     pub start_date: TradeDate,
-    #[serde(with = "crate::display_serde")]
     pub end_date: TradeDate,
 }
 
@@ -286,9 +283,7 @@ impl CurationAnchorConfig {
 /// Resolved anchor window and optional fingerprint configuration hash recorded per curation run.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CurationAnchorRunEntry {
-    #[serde(with = "crate::display_serde")]
     pub start_date: TradeDate,
-    #[serde(with = "crate::display_serde")]
     pub end_date: TradeDate,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fp_config_hash: Option<String>,
@@ -346,8 +341,8 @@ pub enum FactorSourceSpec {
         signal_ema_halflife: Option<f64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         winsor_clip_sigma: Option<f64>,
-        train_universe: String,
-        train_benchmark: String,
+        train_universe: crate::eval::UniverseSpec,
+        train_benchmark: qsuite_core::SecurityId,
         train_min_list_days: i32,
         input_exprs: Vec<String>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -361,8 +356,8 @@ pub enum FactorSourceSpec {
     Gru {
         factor_id: i64,
         spec_hash: String,
-        train_universe: String,
-        train_benchmark: String,
+        train_universe: crate::eval::UniverseSpec,
+        train_benchmark: qsuite_core::SecurityId,
         train_min_list_days: i32,
         gru_config: GruTrainConfig,
         extra_factors: Vec<FactorSourceExtraInput>,
@@ -375,11 +370,11 @@ pub enum FactorSourceSpec {
 pub struct FingerprintRecord {
     pub factor_id: i64,
     pub fp_config_hash: FingerprintConfigHash,
-    pub data_latest_date: String,
-    pub start_date: String,
-    pub end_date: String,
+    pub data_latest_date: TradeDate,
+    pub start_date: TradeDate,
+    pub end_date: TradeDate,
     pub universe: String,
-    pub neutralize: String,
+    pub neutralize: crate::eval::NeutralizeMode,
     pub sample_days: usize,
     pub security_count: usize,
     pub coverage_ratio: f64,

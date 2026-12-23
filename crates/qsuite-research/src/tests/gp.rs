@@ -3,7 +3,7 @@ use crate::gp::{GpCheckpointState, GpRunOutcome, execute_gp_run};
 use qsuite_core::MarketDomain;
 use qsuite_factor_types::gp::{
     GpEliteOutcome, GpEvolutionConfig, GpFastMetrics, GpMineConfig, GpSeedConfig, GpSeedMode,
-    GpSeedSource, GpWindowProbeConfig,
+    GpSeedSource,
 };
 use qsuite_worker_proto::*;
 use std::collections::BTreeMap;
@@ -98,7 +98,7 @@ fn mock_wire_fp(
     builder: &mut BlobAttachmentBuilder,
 ) -> WireFingerprint {
     let fp = FactorFingerprint {
-        fp_config_hash: tag.to_owned(),
+        fp_config_hash: qsuite_factor_types::FingerprintConfigHash::new(tag).unwrap(),
         data_latest_date: "2024-12-31".parse().unwrap(),
         start_date: "2020-01-01".parse().unwrap(),
         end_date: "2024-12-31".parse().unwrap(),
@@ -360,7 +360,7 @@ fn execute_gp_run_covers_seeding_screening_dedup_admission_and_guards() {
     let seed_checked = qsuite_factor::compile_expr(MarketDomain::CnA, seed_expr).unwrap();
     let seed_report = mock_report(&seed_checked.expr_hash, "2024-12-31");
     let fp = FactorFingerprint {
-        fp_config_hash: "gp-mock-fp".into(),
+        fp_config_hash: qsuite_factor_types::FingerprintConfigHash::new("gp-mock-fp").unwrap(),
         data_latest_date: "2024-12-31".parse().unwrap(),
         start_date: "2020-01-01".parse().unwrap(),
         end_date: "2024-12-31".parse().unwrap(),
@@ -417,7 +417,7 @@ fn execute_gp_run_covers_seeding_screening_dedup_admission_and_guards() {
         name: "gp_mock_run".into(),
         seed: GpSeedConfig {
             mode: GpSeedMode::Hybrid,
-            source: GpSeedSource::RangeAccepted,
+            source: GpSeedSource::ArenaAccepted,
             seed_factor_ids: Vec::new(),
             seed_ratio: 0.25,
             building_block_prob: 0.5,
@@ -431,7 +431,7 @@ fn execute_gp_run_covers_seeding_screening_dedup_admission_and_guards() {
             max_accepted: 5,
             ..Default::default()
         },
-        window_probe: GpWindowProbeConfig {
+        window_probe: qsuite_factor_types::gate::WindowProbeConfig {
             enabled: false,
             ..Default::default()
         },

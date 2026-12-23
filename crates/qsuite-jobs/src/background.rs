@@ -131,10 +131,7 @@ fn default_cn_a_market() -> qsuite_core::MarketDomain {
 
 #[derive(Serialize, Deserialize)]
 pub(crate) struct CurationParams {
-    #[serde(
-        default = "default_cn_a_market",
-        with = "qsuite_factor_types::display_serde"
-    )]
+    #[serde(default = "default_cn_a_market")]
     pub market: qsuite_core::MarketDomain,
     #[serde(default = "incremental")]
     pub mode: CurationRunMode,

@@ -8,9 +8,11 @@ rust-version.workspace = true
 [dependencies]
 chrono.workspace = true
 rust_decimal.workspace = true
+serde = { workspace = true, default-features = false }
 
 [dev-dependencies]
 proptest.workspace = true
+serde_json.workspace = true
 
 [lints]
 workspace = true

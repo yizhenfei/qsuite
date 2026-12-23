@@ -1764,7 +1764,7 @@ fn seed_codex_defaults(tx: &Transaction<'_>) -> Result<()> {
 }
 
 fn upgrade_jobs_v18_in(tx: &Transaction<'_>) -> Result<()> {
-    use qsuite_factor_types::mining::{redact_mining_toml, upgrade_mining_toml};
+    use qsuite_mining::{redact_mining_toml, upgrade_mining_toml};
     let mut job_updates = Vec::new();
     {
         let mut stmt = tx.prepare(
