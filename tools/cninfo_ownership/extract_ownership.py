@@ -84,8 +84,37 @@ SZSE_NAME_RE = re.compile(
     r"([\u4e00-\u9fff（）()]{2,35}(?:国有资产监督管理委员会|国有资产管理委员会|委员会|"
     r"国资委|人民政府|政府|财政厅|财政局|集团|公司|大学|管理机构|投资控股|资产经营))"
 )
+INVALID_PERSON_TOKENS = frozenset(
+    {
+        "国籍",
+        "与实际控制人关系",
+        "是否取得",
+        "其他国家",
+        "其他国家或地区",
+        "居留权",
+        "自然人",
+        "境内自然人",
+        "境外自然人",
+        "主要职业",
+        "主要职业及职务",
+        "职务",
+        "不适用",
+        "适用",
+        "无",
+        "否",
+        "是",
+        "中国",
+        "姓名",
+        "名称",
+    }
+)
+NAT_TOKEN_PAT = (
+    r"(中国(?:大陆|香港|澳门|台湾)?|香港|澳门|台湾|美国|英国|日本|新加坡|澳大利亚|"
+    r"加拿大|德国|法国|新西兰|韩国|马来西亚|开曼|维尔京|意大利|瑞士|荷兰|比利时|瑞典|境外)"
+)
 SZSE_NAT_TABLE_RE = re.compile(
-    r"实际控制人姓名[\s\S]{0,80}?国籍[\s\S]{0,80}?居留权\s+([^\s\d]{2,20})\s+([^\s\d]{2,15})"
+    r"实际控制人姓名[\s\S]{0,80}?国籍[\s\S]{0,80}?居留权\s+([^\s\d]{2,20})\s+"
+    + NAT_TOKEN_PAT
 )
 SSE_CTRL_SECTION_RE = re.compile(
     r"(?:[（(][二三][）)]|[23]、)?\s*实际控制人情况([\s\S]{0,1800})"
@@ -156,7 +185,7 @@ def is_garbled_pdf_text(pages_text: list[str]) -> bool:
 
 
 def _score_controller_page(idx: int, text: str) -> int:
-    if not text:
+    if not text or "实际控制人" not in text:
         return -999
     if idx < 10 and TOC_RE.search(text[:300]):
         return -999
@@ -258,6 +287,17 @@ def locate_controller_excerpt(pages_text: list[str], *, max_chars: int = 3000) -
     return excerpt
 
 
+def _valid_person_name(raw: str) -> str:
+    cleaned = re.sub(r"\s+", "", raw).strip("。，；：:、（）()")
+    if (
+        not cleaned
+        or cleaned in INVALID_PERSON_TOKENS
+        or cleaned.startswith(("是否", "与实际", "国籍"))
+    ):
+        return ""
+    return cleaned
+
+
 def _clean_entity_name(raw: str) -> str:
     cleaned = re.sub(r"\s+", "", raw)
     for hdr in TABLE_HEADER_PREFIXES:
@@ -348,7 +388,9 @@ def _extract_sse_structured(block: str) -> tuple[str, str, float] | None:
         sub = nat_m.group(1)
         person_m = SSE_PERSON_NAME_RE.search(sub)
         country_m = SSE_PERSON_NAT_RE.search(sub)
-        name = person_m.group(1).strip() if person_m else "自然人"
+        name = _valid_person_name(person_m.group(1)) if person_m else ""
+        if not name:
+            name = "自然人"
         if country_m:
             kind, conf = _classify_nationality(country_m.group(1))
         else:
@@ -370,7 +412,7 @@ def _extract_sse_structured(block: str) -> tuple[str, str, float] | None:
             return kind, name, conf
     nat_fb = SSE_NAT_FALLBACK_RE.search(block)
     if nat_fb:
-        name = nat_fb.group(1).strip()
+        name = _valid_person_name(nat_fb.group(1)) or "自然人"
         country_m = SSE_PERSON_NAT_RE.search(nat_fb.group(2))
         if country_m:
             kind, conf = _classify_nationality(country_m.group(1))
@@ -417,7 +459,9 @@ def extract_l1_annual_report(
             nm = re.search(r"实际控制人姓名[\s\S]{0,80}?居留权\s+([^\s\d]{2,12})", excerpt)
             if not nm:
                 nm = re.search(r"居留权\s+([^\s\d]{2,12})", excerpt)
-            name = nm.group(1).strip() if nm else "自然人"
+            name = _valid_person_name(nm.group(1)) if nm else ""
+            if not name:
+                name = "自然人"
         else:
             nm = SZSE_NAME_RE.search(excerpt)
             if nm:
@@ -441,7 +485,7 @@ def extract_l1_annual_report(
     # 4. Natural-person table without `实际控制人性质` (e.g., SZSE 2012-2018 tables).
     nat_tbl_m = SZSE_NAT_TABLE_RE.search(excerpt)
     if nat_tbl_m:
-        name = nat_tbl_m.group(1).strip()
+        name = _valid_person_name(nat_tbl_m.group(1)) or "自然人"
         kind, conf = _classify_nationality(nat_tbl_m.group(2))
         return _make_ar_obs(
             security_id, ann_date, eff, kind, name, changed, conf, cninfo_url, excerpt
