@@ -67,7 +67,20 @@ PRIVATE_RE = re.compile(r"(境内自然人|自然人|民营企业|私营企业)"
 
 SSE_NO_CTRL_BOILERPLATE_RE = re.compile(
     r"(?:\d+\s*)?公司不存在(?:控股股东(?:[、和及与或]|及)?)?实际控制人情况的特别说明"
-    r"[\s\S]{0,30}?□\s*适用\s*[√✓☑]\s*不适用"
+    r"[\s\S]{0,30}?(?:□\s*适用\s*[√✓☑]\s*不适用|(?<!\S)不适用)"
+)
+INVALID_ENTITY_SUBSTRINGS = (
+    "境内外上市公司",
+    "境内上市公司",
+    "信托或其他",
+    "资产管理方式",
+    "报告期内变更",
+    "报告期内控制",
+    "未知实际控制人",
+    "未获知实际控制人",
+    "实际控制人性质",
+    "实际控制人通过",
+    "一致行动人",
 )
 SSE_NO_CTRL_APPLICABLE_RE = re.compile(
     r"(?:\d+\s*)?公司不存在实际控制人情况的特别说明[\s\S]{0,30}?[√✓☑]\s*适用"
@@ -303,7 +316,10 @@ def _clean_entity_name(raw: str) -> str:
     for hdr in TABLE_HEADER_PREFIXES:
         if hdr in cleaned:
             cleaned = cleaned.split(hdr)[-1]
-    return cleaned.strip("。，；：:")
+    cleaned = cleaned.strip("。，；：:")
+    if any(bad in cleaned for bad in INVALID_ENTITY_SUBSTRINGS):
+        return ""
+    return cleaned
 
 
 def _classify_nationality(nat: str) -> tuple[str, float]:
@@ -401,15 +417,17 @@ def _extract_sse_structured(block: str) -> tuple[str, str, float] | None:
         nm = SSE_NAME_RE.search(legal_m.group(1))
         if nm:
             name = _clean_entity_name(nm.group(1))
-            kind, conf = classify_controller_text("", name)
-            if kind is not None:
-                return kind, name, conf
+            if name:
+                kind, conf = classify_controller_text("", name)
+                if kind is not None:
+                    return kind, name, conf
     legal_fb = SSE_LEGAL_FALLBACK_RE.search(block)
     if legal_fb:
         name = _clean_entity_name(legal_fb.group(1))
-        kind, conf = classify_controller_text("", name)
-        if kind is not None:
-            return kind, name, conf
+        if name:
+            kind, conf = classify_controller_text("", name)
+            if kind is not None:
+                return kind, name, conf
     nat_fb = SSE_NAT_FALLBACK_RE.search(block)
     if nat_fb:
         name = _valid_person_name(nat_fb.group(1)) or "自然人"
@@ -495,22 +513,24 @@ def extract_l1_annual_report(
     legal_tbl_m = SZSE_NAME_RE.search(excerpt)
     if legal_tbl_m:
         name = _clean_entity_name(legal_tbl_m.group(1))
-        kind, conf = classify_controller_text("", name)
-        if kind is not None:
-            return _make_ar_obs(
-                security_id, ann_date, eff, kind, name, changed, conf, cninfo_url, excerpt
-            )
+        if name:
+            kind, conf = classify_controller_text("", name)
+            if kind is not None:
+                return _make_ar_obs(
+                    security_id, ann_date, eff, kind, name, changed, conf, cninfo_url, excerpt
+                )
 
     # 6. Same-as-controlling-shareholder (`实际控制人与控股股东一致` / `同控股股东`).
     if SAME_AS_CTRL_SH_RE.search(excerpt):
         sh_m = SAME_SH_NAME_RE.search(excerpt) or SAME_SH_INLINE_RE.search(excerpt)
         if sh_m:
             name = _clean_entity_name(sh_m.group(1))
-            kind, conf = classify_controller_text("", name)
-            if kind is not None:
-                return _make_ar_obs(
-                    security_id, ann_date, eff, kind, name, changed, conf, cninfo_url, excerpt
-                )
+            if name:
+                kind, conf = classify_controller_text("", name)
+                if kind is not None:
+                    return _make_ar_obs(
+                        security_id, ann_date, eff, kind, name, changed, conf, cninfo_url, excerpt
+                    )
 
     # 7. 2010-2011 prose fallback (`公司实际控制人为XXX` / `实际控制人：XXX`).
     for pm in PROSE_CTRL_RE.finditer(stripped):

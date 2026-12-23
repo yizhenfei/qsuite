@@ -957,3 +957,38 @@ def test_wrapped_header_rejected_and_same_type_churn_suppressed() -> None:
     assert len(ivs_hand) == 2
     assert ivs_hand[0].controller_name == "郑方"
     assert ivs_hand[1].controller_name == "蒋文"
+
+
+def test_2015_sse_plain_na_boilerplate_and_invalid_entity_filter() -> None:
+    # 2015 SSE format uses `2 公司不存在实际控制人情况的特别说明\n不适用` (no checkbox).
+    obs_hr15 = extract_l1_annual_report(
+        security_id="600276.SH",
+        report_year=2015,
+        ann_date="2016-04-13",
+        cninfo_url="u",
+        excerpt=(
+            "(二) 实际控制人情况\n1 自然人\n姓名 孙飘扬\n国籍 中国\n"
+            "2 公司不存在实际控制人情况的特别说明\n不适用\n"
+            "3 报告期内实际控制人变更情况索引及日期\n不适用"
+        ),
+    )
+    assert obs_hr15 is not None
+    assert obs_hr15.ownership_type == "private"
+    assert obs_hr15.controller_name == "孙飘扬"
+
+    # SZSE legal-person boilerplate phrases must never be captured as controller_name.
+    obs_bp = extract_l1_annual_report(
+        security_id="000001.SZ",
+        report_year=2020,
+        ann_date="2021-04-20",
+        cninfo_url="u",
+        excerpt=(
+            "实际控制人性质：地方国资管理机构\n"
+            "实际控制人名称\n"
+            "实际控制人通过信托或其他资产管理方式控制公司\n"
+            "报告期内控制的其他境内外上市公司"
+        ),
+    )
+    assert obs_bp is not None
+    assert obs_bp.ownership_type == "local_soe"
+    assert obs_bp.controller_name == "地方国资管理机构"

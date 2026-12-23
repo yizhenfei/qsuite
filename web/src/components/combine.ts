@@ -1,5 +1,5 @@
 import { api } from '../api/client';
-import type { FactorSetFilterSpec, FactorSetItemSummary, StudyFactorSetRecord, CombineConfig, FactorListItem, StudyRecord } from '../api/types';
+import type { FactorSetFilterSpec, FactorSetItemSummary, StudyFactorSetRecord, CombineConfig, FactorListItem, LinearMethod, StudyRecord } from '../api/types';
 import { neutralizeLabel } from '../neutralize';
 import { formatWatermarkAndSourceTags } from './rollingFactorSet';
 import type { Notify } from './ui';
@@ -9,6 +9,26 @@ export const preprocessing = { cs_zscore: '缩尾标准化', cs_rank: '截面排
 export const windows = { rolling: '滚动窗口', expanding: '扩展窗口' };
 export const objectives = { regression: '均方误差', huber: '抗噪回归 (Huber)' };
 export const combineModelKinds = { lgbm: 'LightGBM', linear: '线性 / 统计合成' } as const;
+
+export function combineAutoNamePrefix(config: CombineConfig): string {
+  const lin = config.linear;
+  if (!lin) return 'lgbm';
+  const method: LinearMethod = lin.method ?? 'regularized';
+  if (method === 'equal_rank') return 'eqrank';
+  if (method === 'winsor_zscore') return 'wzscore';
+  if (method === 'ic_ir_linear') return 'icir';
+  if (lin.loss === 'huber') return 'huber';
+  return lin.l1_ratio > 0 ? 'enet' : 'ridge';
+}
+
+export function combineAutoNamePlaceholder(config: CombineConfig, featureCount: number): string {
+  const prefix = combineAutoNamePrefix(config);
+  const lin = config.linear;
+  const isZeroParam = lin != null && (lin.method === 'equal_rank' || lin.method === 'winsor_zscore');
+  return isZeroParam
+    ? `${prefix}_f${featureCount}_v1`
+    : `${prefix}_${config.label_horizon || 5}d_f${featureCount}_v1`;
+}
 export const linearMethods = {
   regularized: '正则化回归（Ridge / ElasticNet / Huber）',
   equal_rank: '等权截面秩（零参数全段）',

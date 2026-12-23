@@ -5,7 +5,7 @@ import type { CombineConfig, LgbmTrainParams, StudyRecord, StudyCombineRunRecord
 import { Dialog, Empty, ErrorText, Pagination, errorMessage, useQuery } from './ui';
 import { SetTable } from './FactorSetTables';
 import { factorName, metric, percent } from './FactorDrawer';
-import { combineModelKinds, linearLosses, linearMethods, linearValidMetrics, loadFactors, objectives, preprocessing, targets, toggleId, windows } from './combine';
+import { combineAutoNamePlaceholder, combineModelKinds, linearLosses, linearMethods, linearValidMetrics, loadFactors, objectives, preprocessing, targets, toggleId, windows } from './combine';
 import type { CombineModalDraft } from './combine';
 import { useStudyLabels } from './studyLabels';
 import type { LinearMethod, LinearTrainParams } from '../api/types';
@@ -295,7 +295,7 @@ export default function NewCombineModal({ study, draft, onClose, onSubmitted }: 
         </dl>
         <div className="field-grid two">
           <label>目标模型名称（留空自动命名）<input name="name" defaultValue={draft.initialName}
-            placeholder={`${config.linear ? 'linear' : 'lgbm'}_${config.label_horizon || 5}d_f${activeCount}`} /></label>
+            placeholder={combineAutoNamePlaceholder(config, activeCount)} /></label>
           <label>实验备注（选填）<input name="description" defaultValue={draft.initialDescription} /></label>
         </div>
         <div className="toolbar">
