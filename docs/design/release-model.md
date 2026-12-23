@@ -309,7 +309,7 @@ flowchart TD
 重耗时、趋势型检查独立于 PR 主链路，避免拖慢日常迭代：
 
 - 通过计划工作流 `.github/workflows/nightly.yml`（夜间或每周定时运行，亦支持手动触发）或按需本地执行：
-  1. **覆盖率趋势**：使用 `cargo llvm-cov` + `nextest`（遵循 `AGENTS.md` 目录约定，临时数据放 `/data/build/coverage`，报告归档 `/data/reports/qsuite`），重点跟踪核心引擎与新增改动覆盖率；
+  1. **覆盖率趋势**：使用 `cargo llvm-cov` + `nextest`（临时数据默认放在当前 worktree 下的 `target/llvm-cov`，报告归档 `/data/reports/qsuite`），重点跟踪核心引擎与新增改动覆盖率；
   2. **依赖安全与重复版本**：`cargo audit` / `cargo deny` 巡检漏洞与重复大版本；
   3. **Shell 严格审阅**：`scripts/qa-check.sh shell-review`（检查额外 masked returns 与 `set -e` 抑制项）；
   4. **性能微基准跟踪**：关键因子算子与回测核心路径耗时回归监测；
