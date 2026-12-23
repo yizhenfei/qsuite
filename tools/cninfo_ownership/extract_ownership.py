@@ -156,7 +156,7 @@ def is_garbled_pdf_text(pages_text: list[str]) -> bool:
 
 
 def _score_controller_page(idx: int, text: str) -> int:
-    if not text:
+    if not text or "实际控制人" not in text:
         return -999
     if idx < 10 and TOC_RE.search(text[:300]):
         return -999
