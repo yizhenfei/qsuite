@@ -89,6 +89,33 @@ mod inner {
             }
         }
 
+        /// Returns `Some(1)` for positive finite literals, `Some(-1)` for negative, `Some(0)` for zero.
+        pub fn literal_sign(&self) -> Option<i8> {
+            match self {
+                Self::IntLit(v) => Some(v.signum() as i8),
+                Self::FloatLit(bits) => {
+                    let v = f64::from_bits(*bits);
+                    if !v.is_finite() {
+                        None
+                    } else if v > 0.0 {
+                        Some(1)
+                    } else if v < 0.0 {
+                        Some(-1)
+                    } else {
+                        Some(0)
+                    }
+                }
+                Self::Call { op, args } if op == "neg" && args.len() == 1 => {
+                    args[0].literal_sign().map(|s| -s)
+                }
+                _ => None,
+            }
+        }
+
+        pub fn is_const_literal(&self) -> bool {
+            self.literal_sign().is_some()
+        }
+
         pub fn node_count(&self) -> usize {
             match self {
                 Self::Call { args, .. } => 1 + args.iter().map(Self::node_count).sum::<usize>(),
