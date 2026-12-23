@@ -22,6 +22,8 @@ description: >-
   - Schema migration ledger: `schema_migrations` (`namespace`, `version`, `name`, `checksum_sha256`, `applied_at` — filter by `namespace = 'factor'` / `'backtest'` / `'jobs'`, not `name`).
   - Elastic compute lifecycle: `cloud_instance_ops` (`create` / `delete` cadence; a 7-minute create/delete cycle indicates `boot_timeout_secs = 420` expiry before `qworker` connects), `autoscaler_events`, and `system_alerts`.
   - Host memory pressure: check `qsuited` vs local `qworker` RSS; local `qworker` on the master node is toggled via Web `全站配置` (`/settings` -> `site_settings.local_enabled`).
+- **Standard Patrol Snapshot**:
+  Run `./scripts/prod-patrol.py --host qsuite-prod --pretty` to collect a compact, read-only JSON snapshot (host/disk/container health, active/stalled/waiting tasks, grouped recent failures and restarts, active alerts, Spot boot-timeout loops, `worker_metrics` efficiency, `mining_round_metrics`, and deduplicated `findings` with `suggested_tier`).
 
 ## 2. Private `registry:2` & Docker 29 (`containerd` Store) Invariants
 

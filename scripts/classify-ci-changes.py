@@ -22,6 +22,8 @@ NON_RUST_SAFE_EXACT_FILES: frozenset[str] = frozenset(
         "scripts/deploy_prod_helper.py",
         "scripts/deploy-local.sh",
         "scripts/test_deploy_guards.py",
+        "scripts/prod-patrol.py",
+        "scripts/test_prod_patrol.py",
         "scripts/init-dev-home.sh",
         "scripts/install-hooks.sh",
         "scripts/test_hooks.py",
