@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import io
+import threading
 import time
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -11,6 +12,13 @@ from typing import Any
 
 import httpx
 from pypdf import PdfReader
+
+try:
+    import pypdfium2 as _pdfium
+except ImportError:  # pragma: no cover - optional fast backend fallback
+    _pdfium = None
+
+_PDFIUM_LOCK = threading.Lock()
 
 TOP_SEARCH_URL = "http://www.cninfo.com.cn/new/information/topSearch/query"
 ANNOUNCEMENT_URL = "http://www.cninfo.com.cn/new/hisAnnouncement/query"
@@ -38,18 +46,66 @@ def millis_to_cn_date(ts_ms: int) -> str:
     return dt.strftime("%Y-%m-%d")
 
 
-def extract_pdf_pages(pdf_bytes: bytes) -> tuple[list[str], str]:
-    """Extracts per-page UTF-8 text and classifies as ok / needs_ocr / parse_error."""
-    try:
-        reader = PdfReader(io.BytesIO(pdf_bytes))
-        pages = [(page.extract_text() or "").replace("\x00", "") for page in reader.pages]
-    except Exception:
-        return [], "parse_error"
+def sanitize_utf8(text: str) -> str:
+    """Normalizes line endings, strips NULs, and drops lone UTF-16 surrogates."""
+    return (
+        text.replace("\x00", "")
+        .replace("\r\n", "\n")
+        .replace("\r", "\n")
+        .encode("utf-8", errors="ignore")
+        .decode("utf-8")
+    )
+
+
+def _classify_pages(pages: list[str]) -> tuple[list[str], str]:
     page_count = len(pages)
     total_chars = sum(len(p.strip()) for p in pages)
     if page_count > 0 and (total_chars < 500 or total_chars / page_count < 30):
         return pages, "needs_ocr"
     return pages, "ok"
+
+
+def extract_pdf_pages_pypdf(pdf_bytes: bytes) -> tuple[list[str], str]:
+    """Fallback pure-Python extractor via pypdf with UTF-8 sanitization."""
+    try:
+        reader = PdfReader(io.BytesIO(pdf_bytes))
+        pages = [sanitize_utf8(page.extract_text() or "") for page in reader.pages]
+    except Exception:
+        return [], "parse_error"
+    return _classify_pages(pages)
+
+
+def _extract_pages_pdfium(pdf_bytes: bytes) -> list[str]:
+    assert _pdfium is not None
+    # PDFium is not thread-safe within a single process; use separate processes for parallelism.
+    with _PDFIUM_LOCK:
+        doc = _pdfium.PdfDocument(pdf_bytes)
+        try:
+            pages: list[str] = []
+            for idx in range(len(doc)):
+                page = doc[idx]
+                try:
+                    textpage = page.get_textpage()
+                    try:
+                        pages.append(sanitize_utf8(textpage.get_text_range() or ""))
+                    finally:
+                        textpage.close()
+                finally:
+                    page.close()
+            return pages
+        finally:
+            doc.close()
+
+
+def extract_pdf_pages(pdf_bytes: bytes) -> tuple[list[str], str]:
+    """Extracts per-page UTF-8 text and classifies as ok / needs_ocr / parse_error."""
+    if _pdfium is not None:
+        try:
+            pages = _extract_pages_pdfium(pdf_bytes)
+        except Exception:
+            return [], "parse_error"
+        return _classify_pages(pages)
+    return extract_pdf_pages_pypdf(pdf_bytes)
 
 
 class CninfoClient:
@@ -167,8 +223,8 @@ class CninfoClient:
                     AnnouncementMeta(
                         announcement_id=ann_id,
                         sec_code=str(row.get("secCode") or ""),
-                        sec_name=str(row.get("secName") or ""),
-                        title=str(row.get("announcementTitle") or "").strip(),
+                        sec_name=sanitize_utf8(str(row.get("secName") or "")),
+                        title=sanitize_utf8(str(row.get("announcementTitle") or "").strip()),
                         ann_date=millis_to_cn_date(int(row["announcementTime"])),
                         adjunct_url=adjunct,
                     )
