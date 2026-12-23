@@ -179,6 +179,22 @@ impl TaskContext {
 
 const FACTOR_SET_INPUTS:&str="SELECT json_object('set_id',fst.set_id,'segment',fst.segment_seq,'spec',s.spec_json)
     FROM study_factor_set_tasks fst JOIN study_factor_sets s ON s.id=fst.set_id WHERE fst.task_id=?";
+// Recovery and claiming both advance the execution epoch. Keep only the
+// latest record for each unfinished chunk. Paused time does not accrue.
+fn resume_resource_waits(tx: &Transaction<'_>, id: i64, epoch: i64) -> Result<()> {
+    tx.execute(
+        "DELETE FROM task_resource_waits AS w WHERE task_id=?1 AND run_epoch < (
+            SELECT MAX(run_epoch) FROM task_resource_waits
+            WHERE task_id=?1 AND chunk_key=w.chunk_key
+        )",
+        [id],
+    )?;
+    tx.execute(
+        "UPDATE task_resource_waits SET run_epoch=?2 WHERE task_id=?1 AND run_epoch<?2",
+        params![id, epoch],
+    )?;
+    Ok(())
+}
 struct MiningExecutor;
 struct CurationExecutor;
 struct SeedExecutor;
@@ -1148,11 +1164,11 @@ impl TaskManager {
         let runtime = self.inner.runtime.read().unwrap();
         self.db_pool().write_tx(|tx| {
             reconcile_seed_curation_prereqs_in(tx)?;
-            Ok(TaskStore::claim_next_task_in(
-                tx,
-                runtime.max_active_tasks,
-                &now(),
-            )?)
+            let task = TaskStore::claim_next_task_in(tx, runtime.max_active_tasks, &now())?;
+            if let Some(task) = &task {
+                resume_resource_waits(tx, task.task_id, task.run_epoch)?;
+            }
+            Ok(task)
         })
     }
     pub(super) fn wake_tasks(&self) -> Option<tokio::task::JoinHandle<()>> {
@@ -1337,6 +1353,9 @@ impl TaskManager {
             };
             let stamp = now();
             TaskStore::transition_task_state_in(tx, id, row.state_version, next, &stamp)?;
+            if matches!(next, Completed | Failed | Cancelled) {
+                tx.execute("DELETE FROM task_resource_waits WHERE task_id=?", [id])?;
+            }
             match (task.kind, next) {
                 (TaskKind::Curation, Paused) => {
                     tx.execute(
@@ -2079,6 +2098,38 @@ fn reconcile_seed_curation_prereqs_in(tx: &Transaction<'_>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recovery_carries_the_latest_unfinished_wait_per_chunk_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = StorageLayout::new(dir.path().to_path_buf(), PathSource::Cli);
+        let store = crate::store::Store::open(&layout, &StorageSettings::default(), false).unwrap();
+        store.pool().write_tx(|tx| {
+        tx.execute_batch(
+            "INSERT INTO tasks(task_id,kind,title,priority,status,run_epoch,created_at,enqueued_at,updated_at)
+             VALUES(42,'combine','training',2,'running',4,'1','1','1'),(43,'seed','other',2,'paused',3,'1','1','1');
+             INSERT INTO task_resource_waits VALUES(42,1,'a',9000,'memory','1'),
+               (42,2,'a',100,'slot','2'),(42,2,'b',320,'temporary_disk','2'),
+               (42,4,'b',450,'memory','3'),(43,1,'a',9900,'worker','1');"
+        )?;
+        resume_resource_waits(tx, 42, 4)?;
+        resume_resource_waits(tx, 42, 4)?;
+        Ok::<_, JobsError>(())
+        }).unwrap();
+        let db = store.pool().read();
+        let rows:Vec<(i64,i64,String,i64,String)>=db.prepare(
+            "SELECT task_id,run_epoch,chunk_key,elapsed_wait_ms,last_reason FROM task_resource_waits ORDER BY task_id,chunk_key"
+        ).unwrap().query_map([],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?))).unwrap()
+            .collect::<rusqlite::Result<_>>().unwrap();
+        assert_eq!(
+            rows,
+            [
+                (42, 4, "a".into(), 100, "slot".into()),
+                (42, 4, "b".into(), 450, "memory".into()),
+                (43, 1, "a".into(), 9900, "worker".into()),
+            ]
+        );
+    }
     use qsuite_factor_service::{
         CreateStudyInput, FactorService, PhaseKind, StudyPhaseBinding, StudySeedOptions,
         StudySegmentInput,

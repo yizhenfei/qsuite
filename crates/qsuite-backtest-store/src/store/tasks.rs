@@ -683,8 +683,8 @@ impl BacktestStore {
                     "INSERT INTO task_stats(task_id, stage_durations_json, biz_counters_json, updated_at)
                      VALUES(?1, ?2, ?3, ?4)
                      ON CONFLICT(task_id) DO UPDATE SET
-                         stage_durations_json = excluded.stage_durations_json,
-                         biz_counters_json = excluded.biz_counters_json,
+                         stage_durations_json = json_patch(task_stats.stage_durations_json, excluded.stage_durations_json),
+                         biz_counters_json = json_patch(task_stats.biz_counters_json, excluded.biz_counters_json),
                          updated_at = excluded.updated_at",
                     params![id, stage_durations, biz_counters, ts],
                 )?;

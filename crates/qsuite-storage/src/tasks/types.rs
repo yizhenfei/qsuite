@@ -104,6 +104,7 @@ pub enum WaitReason {
     Slot,
     TemporaryDisk,
     Provider,
+    ProviderResponse,
     Backoff,
 }
 impl WaitReason {
@@ -114,6 +115,7 @@ impl WaitReason {
             Self::Slot => "slot",
             Self::TemporaryDisk => "temporary_disk",
             Self::Provider => "provider",
+            Self::ProviderResponse => "provider_response",
             Self::Backoff => "backoff",
         }
     }
@@ -124,6 +126,7 @@ impl WaitReason {
             "slot" => Some(Self::Slot),
             "temporary_disk" => Some(Self::TemporaryDisk),
             "provider" | "等待模型请求额度" => Some(Self::Provider),
+            "provider_response" => Some(Self::ProviderResponse),
             "backoff" => Some(Self::Backoff),
             _ => None,
         }

@@ -151,16 +151,19 @@ impl OrderedRequestSource for CorrSource<'_> {
     }
 }
 
-pub(super) fn compare_wave(
-    backend: &mut dyn KernelBackend,
-    prepared: &PrepareSeedEvalOutput,
-    expressions: &HashMap<i64, &str>,
-    mut wave: &[i64],
-    kept: &[i64],
-    limit: f64,
-    stop: Option<&AtomicBool>,
-) -> Result<WaveConflicts> {
-    check_stop(stop)?;
+fn kept_blocks<'a>(wave: &'a [i64], kept: &'a [i64]) -> Vec<CorrBlock<'a>> {
+    wave.chunks(QUERY_CHUNK)
+        .flat_map(|queries| {
+            kept.chunks(TARGET_CHUNK).map(move |targets| CorrBlock {
+                queries,
+                targets,
+                against_kept: true,
+            })
+        })
+        .collect()
+}
+
+fn peer_blocks(mut wave: &[i64]) -> Vec<CorrBlock<'_>> {
     let mut blocks = Vec::new();
     while !wave.is_empty() {
         let (queries, rest) = wave.split_at(QUERY_CHUNK.min(wave.len()));
@@ -173,23 +176,52 @@ pub(super) fn compare_wave(
                 against_kept: false,
             });
         }
-        for (ids, against_kept) in [(rest, false), (kept, true)] {
-            for targets in ids.chunks(TARGET_CHUNK) {
-                blocks.push(CorrBlock {
-                    queries,
-                    targets,
-                    against_kept,
-                });
-            }
+        for targets in rest.chunks(TARGET_CHUNK) {
+            blocks.push(CorrBlock {
+                queries,
+                targets,
+                against_kept: false,
+            });
         }
         wave = rest;
     }
+    blocks
+}
+
+/// A nonempty target list requests only the cross product. With no targets,
+/// compare the surviving candidates with one another, as in CorrMatrix.
+pub(super) fn compare_wave(
+    backend: &mut dyn KernelBackend,
+    prepared: &PrepareSeedEvalOutput,
+    expressions: &HashMap<i64, &str>,
+    wave: &[i64],
+    kept: &[i64],
+    limit: f64,
+    stop: Option<&AtomicBool>,
+) -> Result<WaveConflicts> {
+    let blocks = if kept.is_empty() {
+        peer_blocks(wave)
+    } else {
+        kept_blocks(wave, kept)
+    };
+    compare_blocks(backend, prepared, expressions, &blocks, limit, stop)
+}
+
+fn compare_blocks(
+    backend: &mut dyn KernelBackend,
+    prepared: &PrepareSeedEvalOutput,
+    expressions: &HashMap<i64, &str>,
+    blocks: &[CorrBlock<'_>],
+    limit: f64,
+    stop: Option<&AtomicBool>,
+) -> Result<WaveConflicts> {
+    check_stop(stop)?;
     let mut conflicts = WaveConflicts::default();
     if blocks.is_empty() {
         return Ok(conflicts);
     }
     let mut source = CorrSource {
-        blocks: &blocks,
+        blocks,
         eval: &prepared.eval,
         expressions,
     };
@@ -394,7 +426,9 @@ mod tests {
             .map(|&id| (id, id.to_string()))
             .collect();
         let expressions = raw.iter().map(|(id, expr)| (*id, expr.as_str())).collect();
-        compare_wave(mock, &prepared(), &expressions, wave, kept, 0.8, stop)
+        let mut blocks = peer_blocks(wave);
+        blocks.extend(kept_blocks(wave, kept));
+        compare_blocks(mock, &prepared(), &expressions, &blocks, 0.8, stop)
     }
 
     #[test]

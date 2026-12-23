@@ -1,9 +1,12 @@
 use super::*;
 use rolling_select::{Selection, changes};
 
+type Correlation = fn(i64, i64) -> Option<f64>;
+
 #[derive(Clone)]
 struct Pairs {
-    value: fn(i64, i64) -> Option<f64>,
+    value: Correlation,
+    invalid_expr: Option<i64>,
     comparisons: usize,
     requests: usize,
     largest: usize,
@@ -22,8 +25,17 @@ impl KernelBackend for Pairs {
         else {
             panic!()
         };
+        assert!((1..=8).contains(&queries.len()));
+        assert!(targets.len() <= 16);
         self.requests += 1;
         self.largest = self.largest.max(queries.len() + targets.len());
+        if queries
+            .iter()
+            .chain(&targets)
+            .any(|(id, _)| Some(*id) == self.invalid_expr)
+        {
+            return Err(ProtoError::Parse("invalid expression in precheck".into()));
+        }
         let mut pairs = Vec::new();
         for (i, (a, _)) in queries.iter().enumerate() {
             let row = if targets.is_empty() {
@@ -53,11 +65,52 @@ impl KernelBackend for Pairs {
     }
 }
 
+impl Pairs {
+    fn new(value: Correlation) -> Self {
+        Self {
+            value,
+            invalid_expr: None,
+            comparisons: 0,
+            requests: 0,
+            largest: 0,
+        }
+    }
+
+    fn select(
+        &mut self,
+        selection: &Selection<'_>,
+        resume: Option<(&RollingPosition, &[i64])>,
+        checkpoint: impl FnMut(&RollingPosition, &[i64]) -> Result<()>,
+    ) -> Result<Vec<i64>> {
+        let end = TradeDate::from_ymd(2024, 1, 2).unwrap();
+        let prep = PrepareSeedEvalOutput {
+            eval: EvalConfig::new(end),
+            resolved_end: end,
+            eval_config_hash: String::new(),
+            fp_config_hash: String::new(),
+            panel_scope: String::new(),
+            calendar_dates: vec![],
+        };
+        let exprs = selection
+            .ranked
+            .iter()
+            .map(|r| (r.factor_id, "close"))
+            .collect();
+        selection.select(
+            resume,
+            |wave, kept, limit| {
+                rolling_corr::compare_wave(self, &prep, &exprs, wave, kept, limit, None)
+            },
+            checkpoint,
+        )
+    }
+}
+
 fn compare_to_reference(
     spec: &FactorSetFilterSpec,
     ranked: &[FactorSetItemSummary],
     previous: &[i64],
-    correlation: fn(i64, i64) -> Option<f64>,
+    correlation: Correlation,
 ) -> (Vec<i64>, Pairs) {
     let rolling = spec.rolling.as_ref().unwrap();
     let expected = select_slice_with_hysteresis(ranked, previous, spec, rolling, 242., |a, b| {
@@ -71,28 +124,10 @@ fn compare_to_reference(
         previous,
         ranked,
     };
-    let end = TradeDate::from_ymd(2024, 1, 2).unwrap();
-    let prep = PrepareSeedEvalOutput {
-        eval: EvalConfig::new(end),
-        resolved_end: end,
-        eval_config_hash: String::new(),
-        fp_config_hash: String::new(),
-        panel_scope: String::new(),
-        calendar_dates: vec![],
-    };
-    let exprs = ranked.iter().map(|r| (r.factor_id, "close")).collect();
-    let mut backend = Pairs {
-        value: correlation,
-        comparisons: 0,
-        requests: 0,
-        largest: 0,
-    };
-    let mut compare = |wave: &[i64], kept: &[i64], limit| {
-        rolling_corr::compare_wave(&mut backend, &prep, &exprs, wave, kept, limit, None)
-    };
+    let mut backend = Pairs::new(correlation);
     let mut saves = vec![];
-    let actual = selection
-        .select(None, &mut compare, |p, ids| {
+    let actual = backend
+        .select(&selection, None, |p, ids| {
             saves.push((p.clone(), ids.to_vec()));
             Ok(())
         })
@@ -101,14 +136,8 @@ fn compare_to_reference(
     assert_eq!((&actual, n, j), (&expected.0, expected.1, expected.2));
     let stats = backend.clone();
     for (p, ids) in &saves {
-        let restarted = selection
-            .select(
-                Some((p, ids)),
-                |wave, kept, limit| {
-                    rolling_corr::compare_wave(&mut backend, &prep, &exprs, wave, kept, limit, None)
-                },
-                |_, _| Ok(()),
-            )
+        let restarted = backend
+            .select(&selection, Some((p, ids)), |_, _| Ok(()))
             .unwrap();
         assert_eq!(restarted, actual);
     }
@@ -465,4 +494,200 @@ fn retention_enforces_hygiene_excludes_recovery_and_fill_digest() {
     r1.push(strong.clone());
     r2.push(strong);
     assert_ne!(capture(&r1), capture(&r2));
+}
+
+#[test]
+fn incident_792_bounds_work_and_restarts_from_one_checkpoint() {
+    let cfg = spec();
+    let ranked: Vec<_> = (1..=10_916).map(|id| mk_item(id, 0.25)).collect();
+    let selection = Selection {
+        spec: &cfg,
+        rolling: cfg.rolling.as_ref().unwrap(),
+        ann: 242.,
+        previous: &[],
+        ranked: &ranked,
+    };
+    // Non-diagonal comparisons include speculative checks against kept members.
+    let cases: [(Correlation, i64, usize, usize, usize); 3] = [
+        (|_, _| Some(0.), 30, 435, 8, 2),
+        (|_, _| Some(1.), 1, 11_168, 1_367, 455),
+        (
+            |a, b| Some(f64::from(a == 1 && b >= 30)),
+            29,
+            316_124,
+            2_730,
+            456,
+        ),
+    ];
+    for (value, count, comparisons, requests, checkpoints) in cases {
+        let mut backend = Pairs::new(value);
+        let mut saved = None;
+        let mut saves = 0;
+        let ids = backend
+            .select(&selection, None, |cursor, ids| {
+                saves += 1;
+                if saves == checkpoints / 2 {
+                    saved = Some((cursor.clone(), ids.to_vec()));
+                }
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(ids, (1..=count).collect::<Vec<_>>());
+        assert_eq!(
+            (backend.comparisons, backend.requests, saves),
+            (comparisons, requests, checkpoints)
+        );
+        assert!(backend.largest <= 24);
+        let (position, prefix) = saved.unwrap();
+        let replay = backend
+            .select(&selection, Some((&position, &prefix)), |_, _| Ok(()))
+            .unwrap();
+        assert_eq!(ids, replay);
+    }
+}
+
+#[test]
+fn shuffled_small_pools_match_greedy_reference_with_missing_and_boundary_signals() {
+    let ranked: Vec<_> = [9, 4, 7, 3, 1, 5, 8, 2, 6]
+        .into_iter()
+        .map(|id| mk_item(id, if id == 4 { -1. } else { 0.25 }))
+        .collect();
+    let signals: [Correlation; 3] = [
+        |_, _| None,
+        |a, b| Some(if (a + b) % 2 == 0 { 0.55 } else { -0.55 }),
+        |a, b| match (a + b) % 4 {
+            0 => None,
+            1 => Some(-0.55),
+            2 => Some(0.55),
+            _ => Some(-0.550_001),
+        },
+    ];
+    let old = [4, 6, 3, 7];
+    for cap in [1, 2, 3, 5] {
+        for replacements in [None, Some(0), Some(1), Some(2), Some(5)] {
+            for include_ids in [vec![], vec![6], vec![8, 4, 8, 99]] {
+                let mut cfg = spec();
+                cfg.max_factors = Some(cap);
+                cfg.rolling.as_mut().unwrap().max_replacements = replacements;
+                cfg.include_ids = include_ids;
+                for value in signals {
+                    let (ids, _) = compare_to_reference(&cfg, &ranked, &old, value);
+                    assert_eq!(
+                        ids.iter()
+                            .copied()
+                            .collect::<std::collections::HashSet<_>>()
+                            .len(),
+                        ids.len()
+                    );
+                    assert!(
+                        ids.iter()
+                            .all(|id| ranked.iter().any(|item| item.factor_id == *id))
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn expanded_wave_stops_at_the_exact_rank_in_both_passes() {
+    let ranked: Vec<_> = [7, 8, 3, 1, 4, 2, 6, 5]
+        .into_iter()
+        .map(|id| mk_item(id, 0.25))
+        .collect();
+    let mut cfg = spec();
+    cfg.include_ids = vec![1];
+    cfg.max_factors = Some(3);
+    cfg.rolling.as_mut().unwrap().max_replacements = Some(1);
+    let selection = Selection {
+        spec: &cfg,
+        rolling: cfg.rolling.as_ref().unwrap(),
+        ann: 242.,
+        previous: &[1, 7, 4, 6, 5],
+        ranked: &ranked,
+    };
+    // Retain rejects 7 then takes 4, skipping new IDs. Fill rejects 7
+    // again, then takes 8. Both have more candidates in the precheck.
+    let value: Correlation = |a, b| Some(if (a, b) == (1, 7) { -0.6 } else { 0.55 });
+    let mut backend = Pairs::new(value);
+    let mut saves = Vec::new();
+    let actual = backend
+        .select(&selection, None, |p, ids| {
+            saves.push((p.phase, p.next, ids.to_vec()));
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(
+        saves,
+        [
+            (RollingPhase::Retain, 1, vec![1]),
+            (RollingPhase::Retain, 5, vec![1, 4]),
+            (RollingPhase::Fill, 1, vec![1, 4]),
+            (RollingPhase::Fill, 2, vec![1, 4, 8]),
+        ]
+    );
+    assert_eq!(actual, [1, 4, 8]);
+    assert_eq!((backend.requests, backend.comparisons), (4, 16));
+    compare_to_reference(&cfg, &ranked, selection.previous, value);
+}
+
+#[test]
+fn precheck_failure_never_commits_a_partial_wave() {
+    let ranked: Vec<_> = (1..=5).map(|id| mk_item(id, 0.25)).collect();
+    let mut cfg = spec();
+    cfg.max_factors = Some(2);
+    cfg.include_ids = vec![1];
+    let selection = Selection {
+        spec: &cfg,
+        rolling: cfg.rolling.as_ref().unwrap(),
+        ann: 242.,
+        previous: &[],
+        ranked: &ranked,
+    };
+    let mut backend = Pairs::new(|a, b| Some(f64::from((a, b) == (1, 2))));
+    // 3 would fill the last slot, but the same precheck fails on 5.
+    backend.invalid_expr = Some(5);
+    let mut saved = None;
+    let error = backend
+        .select(&selection, None, |p, ids| {
+            saved = Some((p.clone(), ids.to_vec()));
+            Ok(())
+        })
+        .unwrap_err();
+    backend.invalid_expr = None;
+    assert_eq!(error, invalid("invalid expression in precheck"));
+    let (cursor, prefix) = saved.unwrap();
+    assert_eq!((cursor.next, prefix.as_slice()), (2, &[1][..]));
+    let ids = backend
+        .select(&selection, Some((&cursor, &prefix)), |_, _| Ok(()))
+        .unwrap();
+    assert_eq!(ids, [1, 3]);
+}
+
+#[test]
+fn one_vacancy_needs_no_challenger_pairs() {
+    let ranked: Vec<_> = (1..=9).map(|id| mk_item(id, 0.25)).collect();
+    let mut cfg = spec();
+    cfg.max_factors = Some(2);
+    cfg.rolling.as_mut().unwrap().max_replacements = Some(1);
+    let (ids, backend) = compare_to_reference(&cfg, &ranked, &[1, 10], |a, b| {
+        assert_eq!(a, 1);
+        Some(f64::from(b < 5))
+    });
+    assert_eq!(ids, [1, 5]);
+    assert_eq!((backend.requests, backend.comparisons), (2, 8));
+}
+
+#[test]
+fn peer_conflict_in_expanded_wave_keeps_the_unconsumed_suffix() {
+    let ranked: Vec<_> = (1..=12).map(|id| mk_item(id, 0.25)).collect();
+    let mut cfg = spec();
+    cfg.include_ids = vec![1];
+    cfg.max_factors = Some(3);
+    // First wave rejects both. The precheck then passes 4 and 5 against 1,
+    // but 5 conflicts with the newly selected 4, so 6 must still be visited.
+    let (ids, _) = compare_to_reference(&cfg, &ranked, &[], |a, b| {
+        Some(f64::from(matches!((a, b), (1, 2 | 3) | (4, 5))))
+    });
+    assert_eq!(ids, [1, 4, 6]);
 }

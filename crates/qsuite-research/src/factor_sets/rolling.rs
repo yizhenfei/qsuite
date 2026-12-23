@@ -194,11 +194,11 @@ impl Plan<'_> {
                     self.stop,
                 )?;
                 correlation += started.elapsed();
-                waves += 1;
                 Ok(result)
             },
             |cursor, ids| {
                 check_stop(self.stop)?;
+                waves += usize::from(self.spec.max_abs_rank_corr.is_some());
                 progress.wave(cursor, ids, ranked.len())
             },
         )?;

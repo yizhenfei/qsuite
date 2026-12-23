@@ -50,7 +50,8 @@ export const waitReasons: Record<WaitReason, string> = {
   memory: '等待内存',
   slot: '等待训练槽位',
   temporary_disk: '等待临时盘空间',
-  provider: '等待模型服务',
+  provider: '等待模型额度',
+  provider_response: '等待模型响应',
   backoff: '等待重试',
   unknown: '未知等待原因',
 };
@@ -125,6 +126,7 @@ const words: Record<string, string> = {
   llm_reconcile_discard_and_resume: '丢弃重跑',
   llm_reconcile_abort: '对账中止',
   task_stalled: '任务长时间无进展',
+  resource_wait_prolonged: '任务持续等待计算资源',
   worker_offline: '节点离线',
   capacity_capped: '达到实例上限且算力不足',
   cloud_op_failed: '云实例操作失败',

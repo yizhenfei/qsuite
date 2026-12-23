@@ -135,6 +135,9 @@ async fn task_command_errors_include_the_envelope_and_conflict_snapshot() {
 #[tokio::test]
 async fn global_task_controls_and_observation() {
     let (_dir, m, r) = fixture(None);
+    // These synthetic jobs exercise queue controls. A detached dispatcher can
+    // finish the first retry and release its reservation before the next POST.
+    m.disable_auto_dispatch();
     let id=m.db_pool().write_tx(|tx|->Result<i64,qsuite_jobs::JobsError>{
 tx.execute_batch("INSERT INTO worker_metrics VALUES('1m','42','2026-01-01T00:00:00Z','remote',30,120,30,90,2,50,100,4,5,12,9);
 INSERT INTO tasks(kind,title,priority,status,created_at,enqueued_at,updated_at) VALUES('curation','scope a',2,'queued','2026-01-01','2026-01-01','2026-01-01'),('curation','scope b',2,'queued','2026-01-01','2026-01-01','2026-01-01');")?;
@@ -402,6 +405,10 @@ Ok(tx.last_insert_rowid())
         )
         .await["task_id"],
         retried_combo_id
+    );
+    assert_eq!(
+        get(&r, &format!("/api/tasks/{retried_combo_id}")).await["status"],
+        "queued"
     );
     let reserved = api(
         &r,

@@ -89,6 +89,9 @@ FROM runtime-base AS worker-runtime
 
 COPY --from=rust-builder /out/qworker /usr/local/bin/qworker
 
+# Match the local worker's glibc policy. Repeated projections on different
+# pool threads should return large, temporary buffers to the OS.
+ENV MALLOC_MMAP_THRESHOLD_=1048576 MALLOC_ARENA_MAX=4 MALLOC_TRIM_THRESHOLD_=131072
 ENV RUST_LOG=info CANDLE_NUM_THREADS=1 RAYON_NUM_THREADS=1
 ENTRYPOINT ["/usr/bin/tini", "--"]
 CMD ["qworker", "--config", "/etc/qsuite/qworker.toml"]
