@@ -1,8 +1,8 @@
-import { useCallback, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { api } from '../api/client';
 import type { SystemAlertDto, TaskAction, TaskViewDto } from '../api/types';
 import { AppLink } from './AppLink';
-import { Dialog, ErrorText, dateLabel, durationLabel, money, useQuery } from './ui';
+import { Dialog, ErrorText, dateLabel, money, useQuery } from './ui';
 import {
   Events,
   Filter,
@@ -20,10 +20,37 @@ import {
 } from './ConsoleUI';
 
 const priorities: Record<number, string> = { 4: '高', 2: '普通', 1: '低' };
-function stats(t: TaskViewDto) {
+const timingNote = '总耗时从提交开始计算，包含排队。等待时长从本次进入该等待状态开始计算。';
+
+function elapsed(start: string | null, end: number) {
+  if (!start) return null;
+  const ms = end - Date.parse(start);
+  if (!Number.isFinite(ms)) return null;
+  const seconds = Math.max(0, Math.floor(ms / 1000));
+  if (seconds < 60) return `${seconds}秒`;
+  const minutes = Math.floor(seconds / 60);
+  const hours = Math.floor(minutes / 60);
+  const prefix = hours ? `${hours}小时${String(minutes % 60).padStart(2, '0')}` : minutes;
+  return `${prefix}分${String(seconds % 60).padStart(2, '0')}秒`;
+}
+
+function currentWait(t: TaskViewDto, now: number) {
+  if (t.status !== 'running') return '—';
+  if (!t.wait_reason) return <span className="green">执行中</span>;
+  const duration = elapsed(t.wait_started_at, now);
+  return (
+    <span className="amber">
+      {waitReasonLabel(t.wait_reason)}{duration && ` · ${duration}`}
+    </span>
+  );
+}
+
+function stats(t: TaskViewDto, now: number) {
   const p = t.progress;
   const status = statuses[t.status];
   const stage = label(t.stage);
+  const terminal = t.status === 'completed' || t.status === 'failed' || t.status === 'cancelled';
+  const end = t.finished_at != null ? Date.parse(t.finished_at) : terminal ? NaN : now;
   const hasTokens = t.llm_input_tokens !== undefined || t.llm_output_tokens !== undefined;
   const tokenTotal = hasTokens ? (t.llm_input_tokens ?? 0) + (t.llm_output_tokens ?? 0) : null;
   const cost = t.llm_cost ?? t.llm_cost_usd;
@@ -31,21 +58,26 @@ function stats(t: TaskViewDto) {
     状态: status,
     阶段: stage === status ? '—' : stage,
     进度: number(p.done) + ' / ' + (p.total ? number(p.total) : '待定') + ' ' + label(p.unit, ''),
-    等待原因: waitReasonLabel(t.wait_reason),
-    耗时: durationLabel(
-      Math.max(
-        0,
-        Math.floor(
-          ((t.finished_at ? Date.parse(t.finished_at) : Date.now()) - Date.parse(t.started_at || t.created_at)) /
-            1000,
-        ),
-      ),
-    ),
+    等待原因: currentWait(t, now),
+    总耗时: elapsed(t.created_at, end) ?? '—',
     累计核秒: number(t.total_core_secs),
     '模型 Token': tokenTotal === null ? '—' : number(tokenTotal),
     模型费用: cost === undefined ? '—' : money(cost, t.llm_currency ?? 'USD', 4),
   };
 }
+
+export function TaskSummary({ t, now }: { t: TaskViewDto; now: number }) {
+  const resourceWait = t.status === 'running' && t.wait_reason &&
+    ['memory', 'worker', 'slot', 'temporary_disk', 'provider'].includes(t.wait_reason);
+  return (
+    <>
+      <Stats values={stats(t, now)} />
+      {resourceWait && <div>已完成的进度会保留，资源可用后自动继续。</div>}
+      <div className="muted">{timingNote}</div>
+    </>
+  );
+}
+
 function scopeLink(t: TaskViewDto): { label: string; href: string } | null {
   if (t.scope_kind === 'mining_arena' && t.scope_id != null) {
     return {
@@ -64,8 +96,9 @@ function scopeLink(t: TaskViewDto): { label: string; href: string } | null {
 
 type Open = (id?: number) => void;
 type OpenRoute = (href: string) => void;
-function Detail({ t, open, onOpenRoute, command }: {
+function Detail({ t, now, open, onOpenRoute, command }: {
   t: TaskViewDto;
+  now: number;
   open: Open;
   onOpenRoute?: OpenRoute;
   command: ReturnType<typeof useCommand>;
@@ -94,7 +127,7 @@ function Detail({ t, open, onOpenRoute, command }: {
   const href = t.ui_route || null;
   return (
     <>
-      <Stats values={stats(t)} />
+      <TaskSummary t={t} now={now} />
       {t.status === 'failed' && t.error_message && <ErrorText message={t.error_message} />}
       <div className="toolbar-actions">
         <span>提交于 {dateLabel(t.created_at)}</span>
@@ -147,8 +180,9 @@ function Detail({ t, open, onOpenRoute, command }: {
     </>
   );
 }
-function TaskDrawer({ id, open, onOpenRoute, command }: {
+function TaskDrawer({ id, now, open, onOpenRoute, command }: {
   id: number;
+  now: number;
   open: Open;
   onOpenRoute?: OpenRoute;
   command: ReturnType<typeof useCommand>;
@@ -161,7 +195,7 @@ function TaskDrawer({ id, open, onOpenRoute, command }: {
     <Dialog drawer title={'任务 #' + id + ' ' + (q.data?.title ?? '')} onClose={() => open()} busy={command.busy}>
       <div className="drawer-body view">
         <ErrorText message={q.error || command.error} retry={q.error ? q.retry : undefined} />
-        {q.data && <Detail t={q.data} open={open} onOpenRoute={onOpenRoute} command={command} />}
+        {q.data && <Detail t={q.data} now={now} open={open} onOpenRoute={onOpenRoute} command={command} />}
       </div>
     </Dialog>
   );
@@ -188,6 +222,11 @@ function useFilters(initial: Record<string, string>) {
   return { filters, page, change, bind, input };
 }
 export function TaskCenter({ id, open, onOpenRoute }: { id?: number; open: Open; onOpenRoute?: OpenRoute }) {
+  const [now, setNow] = useState(Date.now);
+  useEffect(() => {
+    const timer = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, []);
   const command = useCommand();
   const [showShortEvals, setShowShortEvals] = useState(false);
   const f = useFilters({ status: '', kind: '', study_id: '', mining_arena_id: '', priority: '', q: '' });
@@ -270,7 +309,7 @@ export function TaskCenter({ id, open, onOpenRoute }: { id?: number; open: Open;
           '阶段',
           '进度',
           '等待原因',
-          '耗时',
+          '总耗时',
           '累计核秒',
           '模型 Token',
           '模型费用',
@@ -290,14 +329,15 @@ export function TaskCenter({ id, open, onOpenRoute }: { id?: number; open: Open;
             ) : <span className="muted">全局</span>,
             taskKinds[t.kind],
             priorities[t.priority],
-            ...Object.values(stats(t)),
+            ...Object.values(stats(t, now)),
           ];
         })}
         page={f.page}
         change={f.change}
         next={(f.page + 1) * size < (q.data?.total ?? 0)}
       />
-      {id && <TaskDrawer key={id} id={id} open={navigate} onOpenRoute={onOpenRoute} command={command} />}
+      <div className="muted">{timingNote}</div>
+      {id && <TaskDrawer key={id} id={id} now={now} open={navigate} onOpenRoute={onOpenRoute} command={command} />}
     </section>
   );
 }

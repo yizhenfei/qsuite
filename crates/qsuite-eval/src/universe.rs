@@ -306,12 +306,21 @@ impl<'a> EvalContext<'a> {
         &'s self,
         values: &'s [f64],
         o: usize,
+        members: Vec<usize>,
+    ) -> Observation<'s> {
+        let n = self.security_count();
+        self.observation_row(&values[o * n..(o + 1) * n], o, members)
+    }
+
+    pub(crate) fn observation_row<'s>(
+        &'s self,
+        signal: &'s [f64],
+        o: usize,
         mut members: Vec<usize>,
     ) -> Observation<'s> {
         let n = self.security_count();
         let row = self.panel.eval_start_idx + o;
         let mask = self.mask.row(row);
-        let signal = &values[o * n..(o + 1) * n];
         let groups = &self.obs_groups[o];
         let risk = self.panel.risk_status.row(row);
         let mode = self.mode();

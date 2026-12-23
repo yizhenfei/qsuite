@@ -1008,7 +1008,10 @@ impl JobManager {
                 return;
             }
             if is_waiting && !waiting.swap(true, Ordering::Relaxed) {
-                append_log(&log, "[qsuited] 等待算力节点 (qworker) 接入...");
+                append_log(
+                    &log,
+                    "[qsuited] 正在等待算力节点提供计算资源，详情见任务中心。",
+                );
                 changes.send_replace(());
             }
         });

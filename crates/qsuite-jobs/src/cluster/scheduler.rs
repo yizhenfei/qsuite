@@ -162,7 +162,9 @@ impl From<&ComputeRequest> for CostBucket {
                 GruEvalTask::Prepare => Self::GruPrepare,
                 GruEvalTask::Evaluate(_) => Self::GruEvaluate,
                 GruEvalTask::Screen { .. } => Self::GruScreen,
-                GruEvalTask::Exact { .. } | GruEvalTask::CorrMatrix { .. } => Self::GruExact,
+                GruEvalTask::Exact { .. }
+                | GruEvalTask::CorrMatrix { .. }
+                | GruEvalTask::CorrPairSpill { .. } => Self::GruExact,
             },
             ComputeRequest::RunCombine(r) if r.combine_config.is_linear() => {
                 Self::CombineLinearFold
@@ -256,6 +258,35 @@ pub(super) struct AttemptLease {
     pub cancelled: bool,
 }
 
+/// A worker that rejected an indivisible request should only see it again
+/// after usable capacity changes, reconnect, or a low-frequency probe. Do
+/// not keep a lease or create artificial demand for a physical worker slot.
+#[derive(Clone, Debug)]
+struct Rejection {
+    session: String,
+    available: u64,
+    until: Instant,
+    reason: BlockedReason,
+}
+
+fn available(n: &Node, reason: BlockedReason) -> u64 {
+    let t = &n.telemetry;
+    if reason == BlockedReason::TemporaryDisk {
+        t.scratch_available_bytes.saturating_sub(
+            t.scratch_reserved_bytes
+                .saturating_sub(t.scratch_written_bytes),
+        )
+    } else {
+        let safe = if t.memory_safe_limit_mb == 0 {
+            n.hello.memory_limit_mb
+        } else {
+            t.memory_safe_limit_mb.min(n.hello.memory_limit_mb)
+        };
+        safe.saturating_sub(t.memory_used_mb)
+            .saturating_sub(t.memory_reserved_mb)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(super) struct Chunk {
     pub chunk_id: u64,
@@ -267,9 +298,70 @@ pub(super) struct Chunk {
     pub min_memory_mb: u64,
     pub min_scratch_bytes: u64,
     pub busy_retries: u32,
-    pub busy_retry: bool,
+    // A worker that cannot hold two panels may still run the disk-backed
+    // equivalent, and a scratch refusal need not block regular execution.
+    rejected: HashMap<(u64, bool), Rejection>,
     pub avoid: Option<u64>,
 }
+impl Chunk {
+    pub fn probe_after(&self, now: Instant) -> Option<Duration> {
+        self.rejected
+            .values()
+            .map(|r| r.until)
+            .chain([self.retry_at])
+            .filter_map(|deadline| deadline.checked_duration_since(now))
+            .min()
+    }
+
+    pub fn reject(
+        &mut self,
+        nodes: &BTreeMap<u64, Node>,
+        (id, spill): (u64, bool),
+        session: &str,
+        reason: BlockedReason,
+        cooldown: Duration,
+    ) {
+        self.rejected.retain(|(wid, _), r| {
+            nodes
+                .get(wid)
+                .is_some_and(|n| n.hello.session_id == r.session)
+        });
+        if let Some(n) = nodes.get(&id).filter(|n| n.hello.session_id == session) {
+            self.rejected.insert(
+                (id, spill),
+                Rejection {
+                    session: session.to_owned(),
+                    available: available(n, reason),
+                    reason,
+                    until: Instant::now() + cooldown,
+                },
+            );
+        }
+    }
+
+    fn blocked(&self, id: u64, node: &Node, now: Instant, spill: bool) -> Option<BlockedReason> {
+        self.rejected
+            .get(&(id, spill))
+            .filter(|r| {
+                node.hello.session_id == r.session
+                    && now < r.until
+                    && available(node, r.reason) <= r.available
+            })
+            .map(|r| r.reason)
+    }
+
+    pub fn resized(&mut self) {
+        self.rejected.clear();
+        self.min_memory_mb = 0;
+        self.min_scratch_bytes = 0;
+        self.busy_retries = 0;
+        self.failures = 0;
+        self.retry_at = Instant::now();
+        self.avoid = None;
+        self.memory_retry = false;
+    }
+}
+
 pub(super) struct ComputeBatch {
     pub streaming: bool,
     pub backpressure_paused: bool,
@@ -290,11 +382,19 @@ pub(super) struct ComputeBatch {
     pub pinned_worker: Option<u64>,
     pub bytes: usize,
     pub blocked_reason: Option<BlockedReason>,
+    pub shortage: Option<ResourceDemand>,
     pub wait_started_at: Option<Instant>,
     pub hard_error: Option<ProtoError>,
     pub explicit_demand: Option<ResourceDemand>,
+    pub market: correlation::MarketShape,
+    pub matrices: HashMap<usize, correlation::Plan>,
 }
 impl ComputeBatch {
+    fn spilling(&self, idx: usize) -> bool {
+        self.matrices
+            .get(&idx)
+            .is_some_and(|plan| plan.tile().spill)
+    }
     pub fn pending(&self) -> bool {
         self.cursor < self.input.ordered_enqueued() || !self.retries.is_empty()
     }
@@ -320,7 +420,7 @@ impl ComputeBatch {
                 || (self.streaming && self.buffered_result_bytes >= STREAM_BUFFER_WATERMARK))
     }
     pub fn blocked_reason(&self) -> Option<BlockedReason> {
-        self.blocked_reason
+        self.blocked_reason.filter(|_| self.active.is_empty())
     }
     pub fn retry_smaller(&mut self, mut chunk: Chunk, mid: usize) {
         let right = mid..chunk.range.end;
@@ -329,8 +429,9 @@ impl ComputeBatch {
             chunk.estimate * self.input.units(right.clone()) as f64 / total.max(1) as f64;
         chunk.range.end = mid;
         chunk.estimate -= estimate;
-        chunk.failures = 0;
-        chunk.retry_at = Instant::now();
+        let rejected_worker = chunk.avoid;
+        chunk.resized();
+        chunk.avoid = rejected_worker;
         self.retries.push(Chunk {
             range: right,
             chunk_id: mid as u64,
@@ -343,13 +444,19 @@ impl ComputeBatch {
 #[derive(Clone)]
 pub(super) struct Attempt {
     pub batch_id: u64,
+    pub kind: ComputeKind,
+    pub started_at: Instant,
+    pub request_bytes: u64,
     pub run_epoch: i64,
     pub chunk: Chunk,
+    pub tile: Option<correlation::Tile>,
     pub attempt_id: u64,
     pub worker: u64,
     pub session_id: String,
     pub req_id: u64,
-    pub memory: u64,
+    pub worker_limit_mb: u64,
+    // The server releases the lease before handing the reply to Dispatch.
+    pub requested_mb: u64,
     pub weight: f64,
     pub deadline: Instant,
     pub load: Load,
@@ -482,6 +589,7 @@ impl Default for ComputeScheduler {
 
 #[derive(Clone, Copy, Debug)]
 struct NodeBudget {
+    demand: ResourceDemand,
     current_mem_avail_mb: u64,
     idle_mem_limit_mb: u64,
     slots_avail: usize,
@@ -494,15 +602,17 @@ struct NodeBudget {
 }
 
 impl NodeBudget {
-    fn idle_fits(self, d: ResourceDemand) -> bool {
+    fn idle_fits(self) -> bool {
+        let d = self.demand;
         d.memory_mb <= self.idle_mem_limit_mb
             && d.combine_slots <= self.idle_slots_limit
             && (d.scratch_bytes == 0
                 || !self.scratch_known
                 || d.scratch_bytes <= self.idle_scratch_limit)
     }
-    fn now_fits(self, d: ResourceDemand) -> bool {
-        self.idle_fits(d)
+    fn now_fits(self) -> bool {
+        let d = self.demand;
+        self.idle_fits()
             && (d.memory_mb == 0 || d.memory_mb <= self.current_mem_avail_mb)
             && d.combine_slots <= self.slots_avail
             && (d.scratch_bytes == 0
@@ -531,8 +641,15 @@ fn node_budget(
                 && (l.report_seq_at_grant >= t.report_seq || l.cancelled)
         })
         .fold(0u64, |acc, l| acc.saturating_add(l.memory_mb));
+    // A lone admitted request can ask the local guard to evict idle caches.
+    // Never lend the same reclaimable bytes to a second in-flight request.
+    let reclaimable = if node.pending.is_empty() && unacked_mem_mb == 0 {
+        t.reclaimable_cache_mb
+    } else {
+        0
+    };
     let current_mem_avail_mb = effective_safe_mb
-        .saturating_sub(t.memory_used_mb)
+        .saturating_sub(t.memory_used_mb.saturating_sub(reclaimable))
         .saturating_sub(t.memory_reserved_mb)
         .saturating_sub(unacked_mem_mb);
     let idle_mem_limit_mb = effective_safe_mb.saturating_sub(t.non_reclaimable_baseline_mb);
@@ -617,6 +734,7 @@ fn node_budget(
     let mem_pressured = t.memory_pressure || t.wait_reason.as_deref() == Some("memory");
     let report_complete = t.report_seq > 0 && (demand.scratch_bytes == 0 || scratch_known);
     NodeBudget {
+        demand,
         current_mem_avail_mb,
         idle_mem_limit_mb,
         slots_avail,
@@ -632,85 +750,72 @@ fn node_budget(
 fn demand_for_batch(
     batch: &ComputeBatch,
     chunk: Option<&Chunk>,
-    _ordered_spec: Option<&OrderedItemSpec>,
     sec_hint: usize,
-) -> ResourceDemand {
-    const MIB: u64 = 1024 * 1024;
-    const SPILL_CAP_BYTES: u64 = 512 * MIB;
+    threads: usize,
+    safe_limit_bytes: u64,
+) -> Result<ResourceDemand, ProtoError> {
     let min_scratch = chunk.map_or(0, |c| c.min_scratch_bytes);
     if let Some(d) = batch.explicit_demand {
-        return ResourceDemand {
-            memory_mb: d.memory_mb,
+        return Ok(ResourceDemand {
             scratch_bytes: d.scratch_bytes.max(min_scratch),
-            combine_slots: d.combine_slots,
-            exact: d.exact,
-        };
+            ..d
+        });
     }
-    let ordered_req = if batch.input.is_ordered() {
-        let idx = chunk.map_or(batch.cursor, |c| c.range.start);
-        batch.input.ordered_request(idx)
+    let idx = chunk.map_or(batch.cursor, |c| c.range.start);
+    let sec = if batch.market.securities == 0 {
+        sec_hint
     } else {
-        None
+        batch.market.securities
     };
-    let req_ref = ordered_req.as_ref().unwrap_or(&batch.input.payload);
+    batch.input.with_memory_plan(idx, |req, memory_plan| {
+        if let ComputeRequest::EvalGru(eval) = req {
+            let days = batch.market.days(eval);
+            let plan = batch.matrices.get(&idx);
+            let projected = plan.map(|plan| plan.projected(req)).transpose()?;
+            let (eval, attachments) = projected.as_ref().map_or((eval, 0), |(r, bytes)| (r, *bytes));
+            let memory = memory_plan.estimate(eval, days, sec as u64, threads)?
+                .saturating_add(attachments);
+            let scratch = if matches!(&eval.task, GruEvalTask::CorrPairSpill { left, right } if left.0 != right.0) {
+                corr_pair_scratch_bytes(days, sec as u64)?
+            } else { 0 };
+            return Ok(ResourceDemand {
+                memory_mb: memory.div_ceil(1024 * 1024),
+                scratch_bytes: scratch.max(min_scratch),
+                combine_slots: 0,
+                exact: false,
+            });
+        }
+        Ok(request_demand(
+            req,
+            sec,
+            batch.market.latest,
+            min_scratch,
+            safe_limit_bytes,
+        ))
+    }).unwrap_or_else(|| Ok(ResourceDemand::default()))
+}
+
+fn request_demand(
+    req_ref: &ComputeRequest,
+    sec_hint: usize,
+    latest: Option<qsuite_core::TradeDate>,
+    min_scratch: u64,
+    safe_limit_bytes: u64,
+) -> ResourceDemand {
+    const MIB: u64 = 1024 * 1024;
+    let training = |estimate: CombineResourceEstimate| ResourceDemand {
+        memory_mb: estimate.private_bytes.div_ceil(MIB),
+        scratch_bytes: estimate.scratch_bytes.max(min_scratch),
+        combine_slots: estimate.combine_slots,
+        exact: sec_hint > 0,
+    };
     match req_ref {
         ComputeRequest::RunCombine(r) => {
-            let max_fold_days = r
-                .combine_config
-                .train_window
-                .saturating_add(r.combine_config.valid_window)
-                .max(1);
-            let features = r.inputs.len().max(1);
-            let logical = qsuite_worker_proto::estimate_combine_window_bytes(
-                max_fold_days,
-                sec_hint,
-                features,
-            )
-            .unwrap_or(u64::MAX);
-            let scratch_bytes =
-                qsuite_worker_proto::combine_scratch_required_bytes(logical, SPILL_CAP_BYTES)
-                    .unwrap_or(u64::MAX)
-                    .max(min_scratch);
-            let mem_bytes = if logical == u64::MAX {
-                SPILL_CAP_BYTES.saturating_mul(2)
-            } else {
-                logical.min(SPILL_CAP_BYTES).saturating_mul(2)
-            };
-            ResourceDemand {
-                memory_mb: mem_bytes.div_ceil(MIB),
-                scratch_bytes,
-                combine_slots: 1,
-                exact: sec_hint > 0,
-            }
+            let days = estimate_trading_days(r.segment_start, r.segment_end, latest);
+            training(r.estimate_resources(days, sec_hint, safe_limit_bytes))
         }
         ComputeRequest::RunCombineShard(r) => {
-            let max_fold_days = r
-                .combine_config
-                .train_window
-                .saturating_add(r.combine_config.valid_window)
-                .max(1);
-            let features = r.inputs.len().max(1);
-            let logical = qsuite_worker_proto::estimate_combine_window_bytes(
-                max_fold_days,
-                sec_hint,
-                features,
-            )
-            .unwrap_or(u64::MAX);
-            let scratch_bytes =
-                qsuite_worker_proto::combine_scratch_required_bytes(logical, SPILL_CAP_BYTES)
-                    .unwrap_or(u64::MAX)
-                    .max(min_scratch);
-            let mem_bytes = if logical == u64::MAX {
-                SPILL_CAP_BYTES.saturating_mul(2)
-            } else {
-                logical.min(SPILL_CAP_BYTES).saturating_mul(2)
-            };
-            ResourceDemand {
-                memory_mb: mem_bytes.div_ceil(MIB),
-                scratch_bytes,
-                combine_slots: 1,
-                exact: sec_hint > 0,
-            }
+            training(r.estimate_resources(sec_hint, safe_limit_bytes))
         }
         ComputeRequest::FinalizeCombine(r) => {
             let mem_bytes = (r.blobs.len() as u64).saturating_mul(4);
@@ -830,13 +935,12 @@ fn hard_limit_error(demand: ResourceDemand, budgets: &[(u64, NodeBudget)]) -> Pr
         .map(|(_, b)| b.idle_scratch_limit)
         .max()
         .unwrap_or(0);
-    let scratch_only = demand.scratch_bytes > 0
-        && budgets.iter().all(|(_, b)| {
-            demand.memory_mb <= b.idle_mem_limit_mb
-                && demand.combine_slots <= b.idle_slots_limit
-                && b.scratch_known
-                && demand.scratch_bytes > b.idle_scratch_limit
-        });
+    let scratch_only = budgets.iter().all(|(_, b)| {
+        b.demand.memory_mb <= b.idle_mem_limit_mb
+            && b.demand.combine_slots <= b.idle_slots_limit
+            && b.scratch_known
+            && b.demand.scratch_bytes > b.idle_scratch_limit
+    });
     let summary = format!(
         "no online node can jointly satisfy demand (mem={}MiB, slots={}, scratch={}B); \
          per-node idle max: mem={}MiB, slots={}, scratch={}B (nodes={})",
@@ -862,6 +966,7 @@ struct Choice {
     end: usize,
     estimate: f64,
     finish: f64,
+    demand: ResourceDemand,
 }
 impl ComputeScheduler {
     pub fn load(pool: &SqlitePool) -> crate::Result<Self> {
@@ -1015,6 +1120,113 @@ impl ComputeScheduler {
         self.flows.entry(b.task_id.flow_key()).or_default().weight = weight(priority);
         self.batches.insert(b.batch_id, b);
     }
+    /// Use the worker's pool size, not the number of nodes, for the peak
+    /// concurrent projections. Recompute after each bisection until a node
+    /// fits. A full cluster should finish its current work before spilling.
+    fn budgets(
+        &mut self,
+        bid: u64,
+        retry: Option<usize>,
+        eligible: &[u64],
+        nodes: &BTreeMap<u64, Node>,
+        now: Instant,
+    ) -> Result<Vec<(u64, NodeBudget)>, ProtoError> {
+        let batch = self.batches.get_mut(&bid).unwrap();
+        let idx = retry.map_or(batch.cursor, |i| batch.retries[i].range.start);
+        // Reconsider this pair when capacity changes. The only available
+        // disk might be full while another node can hold both panels.
+        let mut reconsider = batch.spilling(idx) && !eligible.is_empty();
+        let mut ram_fallback = None;
+        let training =
+            batch.input.kind() == ComputeKind::RunCombine && batch.explicit_demand.is_none();
+        if reconsider {
+            batch.matrices.get_mut(&idx).unwrap().set_spill(false);
+        }
+        loop {
+            let chunk = retry.map(|i| &batch.retries[i]);
+            let mut budgets = Vec::with_capacity(eligible.len());
+            let mut sizes = HashMap::new();
+            for &id in eligible {
+                let node = &nodes[&id];
+                let threads = node.hello.compute_threads.max(1);
+                // Only combination training varies with the worker's spill threshold.
+                let safe = if training {
+                    node.hello.static_safe_limit_bytes()
+                } else {
+                    0
+                };
+                let demand = match sizes.entry((threads, safe)) {
+                    std::collections::hash_map::Entry::Occupied(e) => *e.get(),
+                    std::collections::hash_map::Entry::Vacant(e) => *e.insert(demand_for_batch(
+                        batch,
+                        chunk,
+                        self.security_count_hint,
+                        threads,
+                        safe,
+                    )?),
+                };
+                let mut budget = node_budget(id, node, nodes, &self.leases, demand);
+                if let Some(cap) = batch
+                    .matrices
+                    .get(&idx)
+                    .and_then(|p| p.tile_limit(id, &node.hello.session_id))
+                {
+                    budget.idle_mem_limit_mb = budget.idle_mem_limit_mb.min(cap);
+                    budget.current_mem_avail_mb = budget.current_mem_avail_mb.min(cap);
+                }
+                budgets.push((id, budget));
+            }
+            if let Some(ram) = ram_fallback {
+                if budgets.iter().any(|(id, b)| {
+                    b.now_fits()
+                        && chunk.is_none_or(|c| c.blocked(*id, &nodes[id], now, true).is_none())
+                }) {
+                    return Ok(budgets);
+                }
+                batch.matrices.get_mut(&idx).unwrap().set_spill(false);
+                return Ok(ram);
+            }
+            if reconsider {
+                reconsider = false;
+                if !budgets.iter().any(|(id, b)| {
+                    b.now_fits()
+                        && chunk.is_none_or(|c| c.blocked(*id, &nodes[id], now, false).is_none())
+                }) {
+                    batch.matrices.get_mut(&idx).unwrap().set_spill(true);
+                    continue;
+                }
+            }
+            if budgets.is_empty() {
+                return Ok(budgets);
+            }
+            if budgets.iter().any(|(_, b)| b.now_fits()) {
+                // Don't make every sibling pay for the same failed load.
+                // Try scratch first only if all eligible sessions declined
+                // a similar singleton and a disk-backed tile is possible.
+                if batch.matrices.get(&idx).is_some_and(|plan| {
+                    budgets.iter().all(|(id, b)| {
+                        plan.prefers_spill(*id, &nodes[id].hello.session_id, b.demand.memory_mb)
+                    })
+                }) && batch.shrink_matrix(idx, true)
+                {
+                    ram_fallback = Some(budgets);
+                    continue;
+                }
+                return Ok(budgets);
+            }
+            let no_idle_fit = budgets.iter().all(|(_, b)| !b.idle_fits());
+            let idle_memory_shortage = budgets.iter().any(|(id, b)| {
+                nodes[id].pending.is_empty() && b.current_mem_avail_mb < b.demand.memory_mb
+            });
+            // A worker can be otherwise idle yet below its theoretical idle
+            // limit because of non-evictable allocations. Do not wait forever
+            // for those bytes when a disk-backed pair would already fit.
+            if !(no_idle_fit || idle_memory_shortage) || !batch.shrink_matrix(idx, true) {
+                return Ok(budgets);
+            }
+        }
+    }
+
     fn next(
         &mut self,
         nodes: &mut BTreeMap<u64, Node>,
@@ -1045,6 +1257,9 @@ impl ComputeScheduler {
         for (_, bid) in starving {
             let b = &self.batches[&bid];
             let retry = b.retry(now);
+            if retry.is_none() && b.cursor >= b.input.ordered_enqueued() {
+                continue;
+            }
             let c = retry.map(|i| &b.retries[i]);
             let is_ordered = b.input.is_ordered();
             let ordered_spec = is_ordered
@@ -1053,11 +1268,13 @@ impl ComputeScheduler {
                     b.input.ordered_spec(idx)
                 })
                 .flatten();
-            let demand = demand_for_batch(b, c, ordered_spec.as_ref(), self.security_count_hint);
             let candidate_node = nodes
                 .iter()
                 .filter(|(id, n)| {
                     !reserved_for_starving.contains_key(*id)
+                        && c.is_none_or(|c| {
+                            c.blocked(**id, n, now, b.spilling(c.range.start)).is_none()
+                        })
                         && n.usable(local)
                         && b.pinned_worker.is_none_or(|target| **id == target)
                         && if let Some(spec) = &ordered_spec {
@@ -1066,8 +1283,18 @@ impl ComputeScheduler {
                             n.hello.capabilities.supports(&b.input.payload)
                         }
                 })
-                .map(|(id, n)| (*id, node_budget(*id, n, nodes, &self.leases, demand)))
-                .find(|(_, budget)| budget.idle_fits(demand));
+                .filter_map(|(id, n)| {
+                    let demand = demand_for_batch(
+                        b,
+                        c,
+                        self.security_count_hint,
+                        n.hello.compute_threads,
+                        n.hello.static_safe_limit_bytes(),
+                    )
+                    .ok()?;
+                    Some((*id, node_budget(*id, n, nodes, &self.leases, demand)))
+                })
+                .find(|(_, budget)| budget.idle_fits());
             if let Some((wid, _)) = candidate_node {
                 reserved_for_starving.insert(wid, bid);
             }
@@ -1080,7 +1307,6 @@ impl ComputeScheduler {
             refs.sort_by_key(|b| (b.streaming, b.batch_id));
             refs.into_iter().map(|b| b.batch_id).collect()
         };
-        let sec_hint = self.security_count_hint;
         let cloud_enabled = self.cloud_enabled;
         for bid in batch_ids.drain(..) {
             let b = &self.batches[&bid];
@@ -1113,52 +1339,90 @@ impl ComputeScheduler {
             if is_ordered && ordered_spec.is_none() {
                 continue;
             }
-            let eligible = |id: u64, n: &Node| {
-                b.pinned_worker.is_none_or(|target| id == target)
-                    && if let Some(spec) = &ordered_spec {
-                        n.hello.capabilities.supports_ordered_item(spec)
-                    } else {
-                        n.hello.capabilities.supports(&b.input.payload)
-                    }
-            };
-            let demand = demand_for_batch(b, c, ordered_spec.as_ref(), sec_hint);
-            let eligible_budgets: Vec<(u64, NodeBudget)> = nodes
+            let eligible_ids: Vec<_> = nodes
                 .iter()
-                .filter(|(id, n)| n.usable(local) && eligible(**id, n))
-                .map(|(id, n)| (*id, node_budget(*id, n, nodes, &self.leases, demand)))
+                .filter_map(|(&id, n)| {
+                    let capable = ordered_spec.as_ref().map_or_else(
+                        || n.hello.capabilities.supports(&b.input.payload),
+                        |spec| n.hello.capabilities.supports_ordered_item(spec),
+                    );
+                    (n.usable(local)
+                        && b.pinned_worker.is_none_or(|target| id == target)
+                        && capable)
+                        .then_some(id)
+                })
                 .collect();
-            let idle_feasible: Vec<(u64, NodeBudget)> = eligible_budgets
+            let eligible_budgets = match self.budgets(bid, retry, &eligible_ids, nodes, now) {
+                Ok(budgets) => budgets,
+                Err(error) => {
+                    self.batches.get_mut(&bid).unwrap().hard_error = Some(error);
+                    continue;
+                }
+            };
+            let b = &self.batches[&bid];
+            let c = retry.map(|i| &b.retries[i]);
+            let rejected = |id| {
+                c.and_then(|chunk| {
+                    chunk.blocked(id, &nodes[&id], now, b.spilling(chunk.range.start))
+                })
+            };
+            let idle_feasible: Vec<_> = eligible_budgets
                 .iter()
                 .copied()
-                .filter(|(_, budget)| budget.idle_fits(demand))
+                .filter(|(_, budget)| budget.idle_fits())
                 .collect();
             let memory_retry = c.is_some_and(|c| c.memory_retry);
             let exact = !is_ordered && matches!(b.input.payload, ComputeRequest::ExactDedup(_));
             let retained_capable = !memory_retry
                 && !exact
                 && !self.surplus.is_empty()
-                && nodes.iter().any(|(id, n)| {
-                    !self.surplus.contains(id) && n.usable(local) && eligible(*id, n)
+                && idle_feasible.iter().any(|(id, budget)| {
+                    !self.surplus.contains(id) && rejected(*id).is_none() && budget.now_fits()
                 });
             let mut candidates: Vec<_> = gaps
                 .iter()
                 .filter(|(id, _)| {
                     (!retained_capable || !self.surplus.contains(id))
-                        && eligible(**id, &nodes[id])
+                        && rejected(**id).is_none()
                         && reserved_for_starving
                             .get(*id)
                             .is_none_or(|&owner| owner == bid)
                         && idle_feasible
                             .iter()
-                            .any(|(fid, budget)| fid == *id && budget.now_fits(demand))
+                            .any(|(fid, budget)| fid == *id && budget.now_fits())
                 })
                 .collect();
             if candidates.is_empty() {
                 if !eligible_budgets.is_empty() {
+                    let demand = eligible_budgets
+                        .iter()
+                        .map(|(_, bg)| bg.demand)
+                        .min_by_key(|d| d.memory_mb)
+                        .unwrap();
+                    // A pinned history frame is owned by the outer shard loop.
+                    // Let it bisect or choose another replica instead of waiting
+                    // here for a particular worker while holding the frame.
+                    if b.screen_group.is_some()
+                        && b.pinned_worker.is_some()
+                        && eligible_budgets.iter().all(|(_, bg)| {
+                            bg.current_mem_avail_mb < bg.demand.memory_mb || !bg.idle_fits()
+                        })
+                    {
+                        self.batches.get_mut(&bid).unwrap().hard_error =
+                            Some(ProtoError::InsufficientMemory(
+                                "screen frame exceeds worker capacity".into(),
+                            ));
+                        continue;
+                    }
                     let all_complete = eligible_budgets.iter().all(|(_, bg)| bg.report_complete);
                     let chunk_range = c.map_or(b.cursor..b.cursor + 1, |ch| ch.range.clone());
                     let splittable = b.input.split_point(&chunk_range).is_some();
-                    if idle_feasible.is_empty() && all_complete && !cloud_enabled && !splittable {
+                    if idle_feasible.is_empty()
+                        && all_complete
+                        && !cloud_enabled
+                        && !splittable
+                        && (b.task_id.task_id().is_none() || b.pinned_worker.is_some())
+                    {
                         let err = hard_limit_error(demand, &eligible_budgets);
                         let bm = self.batches.get_mut(&bid).unwrap();
                         bm.hard_error = Some(err);
@@ -1171,28 +1435,39 @@ impl ComputeScheduler {
                     } else {
                         &idle_feasible
                     };
-                    let blocked = if demand.combine_slots > 0
+                    let declined = check_set
+                        .iter()
+                        .filter(|(_, bg)| bg.now_fits())
+                        .find_map(|(id, _)| rejected(*id));
+                    let mut scratch_candidates = check_set
+                        .iter()
+                        .filter(|(_, bg)| {
+                            bg.slots_avail >= bg.demand.combine_slots
+                                && bg.current_mem_avail_mb >= bg.demand.memory_mb
+                        })
+                        .peekable();
+                    let blocked = if declined.is_some() {
+                        declined
+                    } else if demand.combine_slots > 0
                         && check_set
                             .iter()
                             .all(|(_, bg)| bg.slots_avail < demand.combine_slots)
                     {
                         Some(BlockedReason::Slot)
-                    } else if demand.scratch_bytes > 0
-                        && check_set
-                            .iter()
-                            .any(|(_, bg)| bg.slots_avail >= demand.combine_slots)
-                        && check_set
-                            .iter()
-                            .filter(|(_, bg)| bg.slots_avail >= demand.combine_slots)
-                            .all(|(_, bg)| {
-                                !bg.scratch_known || bg.current_scratch_avail < demand.scratch_bytes
-                            })
+                    } else if (demand.scratch_bytes > 0 || demand.combine_slots > 0)
+                        && scratch_candidates.peek().is_some()
+                        && scratch_candidates.all(|(_, bg)| {
+                            bg.demand.scratch_bytes > 0
+                                && (!bg.scratch_known
+                                    || bg.current_scratch_avail < bg.demand.scratch_bytes)
+                        })
                     {
                         Some(BlockedReason::TemporaryDisk)
-                    } else if (demand.memory_mb > 0
-                        && check_set.iter().all(|(_, bg)| {
-                            bg.current_mem_avail_mb < demand.memory_mb || bg.mem_pressured
-                        }))
+                    } else if idle_feasible.is_empty()
+                        || (demand.memory_mb > 0
+                            && check_set.iter().all(|(_, bg)| {
+                                bg.current_mem_avail_mb < bg.demand.memory_mb || bg.mem_pressured
+                            }))
                         || (!idle_feasible.is_empty()
                             && check_set.iter().all(|(_, bg)| bg.mem_pressured))
                     {
@@ -1202,6 +1477,7 @@ impl ComputeScheduler {
                     };
                     let bm = self.batches.get_mut(&bid).unwrap();
                     bm.blocked_reason = blocked;
+                    bm.shortage = blocked.map(|_| demand);
                     if blocked.is_some() {
                         bm.wait_started_at.get_or_insert(now);
                     }
@@ -1216,7 +1492,7 @@ impl ComputeScheduler {
                             .filter(|(id, n)| {
                                 (!retained_capable || !self.surplus.contains(id))
                                     && n.usable(local)
-                                    && eligible(**id, n)
+                                    && eligible_ids.contains(id)
                             })
                             .map(|(_, n)| n.effective_threads())
                             .sum::<usize>(),
@@ -1227,6 +1503,7 @@ impl ComputeScheduler {
             {
                 let bm = self.batches.get_mut(&bid).unwrap();
                 bm.blocked_reason = None;
+                bm.shortage = None;
                 bm.wait_started_at = None;
                 bm.hard_error = None;
             }
@@ -1332,6 +1609,10 @@ impl ComputeScheduler {
                     let end = b.input.end(b.cursor, target.min(share))?;
                     (end, b.input.units(b.cursor..end) as f64 * unit)
                 };
+                let estimate = b
+                    .matrices
+                    .get(&c.map_or(b.cursor, |c| c.range.start))
+                    .map_or(estimate, |p| p.tile().units() as f64 * unit);
                 let item_max_par = ordered_spec
                     .as_ref()
                     .map_or(b.input.max_parallelism, |s| s.max_parallelism);
@@ -1367,6 +1648,12 @@ impl ComputeScheduler {
                         end,
                         estimate,
                         finish,
+                        demand: idle_feasible
+                            .iter()
+                            .find(|(wid, _)| *wid == id)
+                            .unwrap()
+                            .1
+                            .demand,
                     });
                 }
             }
@@ -1415,7 +1702,9 @@ impl ComputeScheduler {
     ) -> Attempt {
         let b = self.batches.get_mut(&choice.batch).unwrap();
         let chunk = if let Some(i) = choice.retry {
-            b.retries.remove(i)
+            let mut chunk = b.retries.remove(i);
+            chunk.estimate = choice.estimate;
+            chunk
         } else {
             let start = std::mem::replace(&mut b.cursor, choice.end);
             Chunk {
@@ -1428,19 +1717,14 @@ impl ComputeScheduler {
                 min_memory_mb: 0,
                 min_scratch_bytes: 0,
                 busy_retries: 0,
-                busy_retry: false,
+                rejected: HashMap::new(),
                 avoid: None,
             }
         };
         let flow = self.flows.get_mut(&b.task_id.flow_key()).unwrap();
         flow.service += chunk.estimate / flow.weight;
         let item_spec = b.input.ordered_spec(chunk.range.start);
-        let demand = demand_for_batch(
-            b,
-            Some(&chunk),
-            item_spec.as_ref(),
-            self.security_count_hint,
-        );
+        let demand = choice.demand;
         let volume_id = n
             .telemetry
             .scratch_volume_id
@@ -1551,13 +1835,21 @@ impl ComputeScheduler {
             );
         let attempt = Attempt {
             batch_id: b.batch_id,
+            kind: item_kind,
+            started_at: now,
+            request_bytes: 0,
             run_epoch: b.run_epoch,
+            tile: b
+                .matrices
+                .get(&chunk.range.start)
+                .map(|plan| plan.tile().clone()),
             chunk,
             attempt_id,
             worker: choice.worker,
             session_id: n.hello.session_id.clone(),
             req_id,
-            memory: n.hello.memory_limit_mb,
+            worker_limit_mb: n.hello.memory_limit_mb,
+            requested_mb: demand.memory_mb,
             weight: flow.weight,
             deadline,
             load,
@@ -1687,9 +1979,18 @@ impl ComputeScheduler {
                 || b.input.payload.requires_lightgbm(),
                 |s| s.requires_lightgbm,
             );
-            let base_mem_mb =
-                demand_for_batch(b, None, ordered_first.as_ref(), self.security_count_hint)
-                    .memory_mb;
+            // Forecast the minimum across possible workers. The smallest positive
+            // budget selects the adaptive spill floor (zero selects the legacy cap).
+            const MIN_POSITIVE_LIMIT_BYTES: u64 = 1;
+            let base_mem_mb = demand_for_batch(
+                b,
+                None,
+                self.security_count_hint,
+                1,
+                MIN_POSITIVE_LIMIT_BYTES,
+            )
+            .unwrap_or_default()
+            .memory_mb;
             let slice = |core_secs, parallelism: usize, min_memory_mb: u64| DemandSlice {
                 task_id: b.task_id.task_id(),
                 kind: batch_kind,
@@ -1730,14 +2031,25 @@ impl ComputeScheduler {
                 ));
             }
             for c in &b.retries {
-                s.unassigned += c.estimate;
+                let w = b.matrices.get(&c.range.start).map_or(c.estimate, |p| {
+                    p.remaining_units() as f64 * self.unit(batch_kind)
+                });
+                s.unassigned += w;
                 s.work.push(slice(
-                    c.estimate,
+                    w,
                     c.range.len().min(b.input.max_parallelism),
                     c.min_memory_mb,
                 ));
             }
             for a in b.active.values() {
+                if let Some(p) = b.matrices.get(&a.chunk.range.start) {
+                    let tail = p.remaining_units() - p.tile().units();
+                    if tail > 0 {
+                        let w = tail as f64 * self.unit(batch_kind);
+                        s.unassigned += w;
+                        s.work.push(slice(w, 1, 0));
+                    }
+                }
                 let Some(n) = nodes.get(&a.worker) else {
                     s.unassigned += a.chunk.estimate;
                     s.work.push(slice(
@@ -1884,10 +2196,10 @@ impl WorkerCluster {
         &self,
         kind: impl Into<CostBucket>,
         samples: &[ChunkExecStats],
-        task: Option<(i64, i64)>,
+        task: Option<&backend::accounting::TaskMetrics>,
         core_secs: f64,
     ) {
-        let task = task.filter(|_| core_secs > 0.);
+        let task = task.filter(|t| !t.is_empty() || core_secs > 0.);
         if samples.is_empty() && task.is_none() {
             return;
         }
@@ -1909,14 +2221,8 @@ impl WorkerCluster {
             if let Some(row) = row {
                 TaskStore::upsert_compute_cost_stat_in(tx, &row)?;
             }
-            if let Some((task_id, run_epoch)) = task {
-                TaskStore::add_task_core_secs_in(
-                    tx,
-                    task_id,
-                    run_epoch,
-                    core_secs,
-                    &Utc::now().to_rfc3339(),
-                )?;
+            if let Some(task) = task {
+                task.persist_in(tx, core_secs, &Utc::now().to_rfc3339())?;
             }
             Ok(())
         }) {

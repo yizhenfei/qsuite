@@ -1933,6 +1933,41 @@ async fn remote_combine_progress_and_holdout_use_cas_without_local_capacity() {
     assert!(log_text.contains("正在使用 4 线程"));
     assert!(log_text.contains("Fold 1/"));
     assert_eq!(log_text.matches("正在等待 qworker").count(), 1);
+    // One disconnected worker, then a real qworker. The durable totals must
+    // include both attempts, and the measured peak comes from the successful
+    // worker rather than the admission estimate.
+    let (attempts, failures, bytes, peak, worker_ms, round_trip_ms): (
+        u64,
+        u64,
+        u64,
+        u64,
+        u64,
+        u64,
+    ) = db
+        .query_row(
+            "SELECT json_extract(biz_counters_json, '$.compute.RunCombine.attempts'),
+                    json_extract(biz_counters_json, '$.compute.RunCombine.failures'),
+                    json_extract(biz_counters_json, '$.compute.RunCombine.request_bytes'),
+                    json_extract(biz_counters_json, '$.compute.RunCombine.peak_reserved_bytes'),
+                    json_extract(stage_durations_json, '$.compute.RunCombine.worker_elapsed_ms'),
+                    json_extract(stage_durations_json, '$.compute.RunCombine.round_trip_ms')
+               FROM task_stats WHERE task_id=?",
+            [run.id],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            },
+        )
+        .unwrap();
+    assert_eq!((attempts, failures), (2, 1));
+    assert!(bytes > 0 && peak > 0);
+    assert!(round_trip_ms >= worker_ms);
     let streamed: Vec<usize> = db
         .prepare("SELECT done FROM streamed WHERE total=? ORDER BY rowid")
         .unwrap()

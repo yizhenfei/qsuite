@@ -218,6 +218,66 @@ fn formula(expr: &str) -> FactorSpec {
 }
 
 #[test]
+fn panel_workspace_counts_owned_call_buffers_and_root_copy() {
+    for (expr, bytes) in [
+        ("close", 8),
+        ("close + open", 8),
+        ("where(is_st, close, 0)", 8),
+        ("cs_rank(abs(ts_mean(close, 5)))", 16),
+        ("abs(close) + abs(close)", 24),
+        ("(close - open) + ((high - low) + (open - close))", 32),
+        ("close + ts_mean(bench_close, 5)", 16),
+        ("close * (2 + 3)", 16),
+        // Three boolean buffers peak at &&, three numeric buffers later at where.
+        (
+            "where(close > open && high > low, abs(close), abs(open))",
+            27,
+        ),
+    ] {
+        assert_eq!(
+            checked(expr).panel_workspace_bytes_per_cell,
+            bytes,
+            "{expr}"
+        );
+    }
+}
+
+#[test]
+fn panel_workspace_recycles_shared_steps_only_after_the_last_reference() {
+    for (steps, bytes) in [
+        ("x='abs(close)'\noutput='abs(x + x)'", 16),
+        // x is still live alongside twice and left when right is allocated.
+        (
+            "x='close-open'\ntwice='x+x'\nleft='abs(x)'\nright='abs(twice)'\noutput='left+right+x'",
+            32,
+        ),
+        (
+            "cond='close>open'\na='where(cond && cond,close,open)'\noutput='where(cond || is_st,a,close)'",
+            18,
+        ),
+    ] {
+        let factor = compile_expr(MarketDomain::CnA, &format!("[steps]\n{steps}")).unwrap();
+        assert_eq!(factor.panel_workspace_bytes_per_cell, bytes, "{steps}");
+    }
+}
+
+#[test]
+fn panel_workspace_and_fields_skip_unreachable_steps_with_overrides() {
+    let factor = compile_expr_with_overrides(
+        MarketDomain::Crypto,
+        "[params]\nw=5\n[steps]\nx='ts_mean(close,w)'\ndead='where(open>low,abs(high),abs(low))'\noutput='x'",
+        &[("w".into(), "300".into())],
+    )
+    .unwrap();
+    assert_eq!(factor.warmup_days, 300);
+    assert_eq!(factor.panel_workspace_bytes_per_cell, 8);
+    assert_eq!(
+        factor.fields,
+        [BuiltinField::AdjClose].into_iter().collect()
+    );
+}
+
+#[test]
 fn builtin_typing_metadata_matches_the_typechecker() {
     for &field in BuiltinField::ALL {
         let spec = FactorSpec::parse_toml(&format!(

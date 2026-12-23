@@ -1134,10 +1134,16 @@ mod contract_tests {
             WaitReason::Slot,
             WaitReason::TemporaryDisk,
             WaitReason::Provider,
+            WaitReason::ProviderResponse,
             WaitReason::Backoff,
         ] {
             let lit = format!("'{}'", wait.as_str());
             assert!(ts.contains(&lit), "TS missing WaitReason {lit}");
+            assert_eq!(serde_json::to_value(wait).unwrap(), wait.as_str());
+            assert_eq!(
+                normalize_wait_reason_view(Some(wait.to_string())).as_deref(),
+                Some(wait.as_str())
+            );
         }
 
         for action in [

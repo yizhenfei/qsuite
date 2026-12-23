@@ -376,8 +376,12 @@ pub(crate) struct ChunkAdmission {
     stop: Arc<AtomicBool>,
     drain: Arc<AtomicBool>,
     manifest: Option<String>,
+    // Many pool threads may open sessions for one request. Only one can
+    // transition that request between executing and waiting at a time.
+    acquisition: Mutex<()>,
     // Includes entry, data loads and private scratch. Updated under the guard mutex.
     owned: Arc<AtomicU64>,
+    peak_owned: AtomicU64,
     entry_reserved: AtomicU64,
     pub(crate) failure: Mutex<Option<ProtoError>>,
     pub(crate) wait: Mutex<Duration>,
@@ -506,7 +510,9 @@ impl IncrementalMemoryGuard {
             stop,
             drain,
             manifest,
+            acquisition: Mutex::default(),
             owned: Arc::default(),
+            peak_owned: AtomicU64::new(0),
             entry_reserved: AtomicU64::new(0),
             failure: Mutex::default(),
             wait: Mutex::default(),
@@ -541,6 +547,9 @@ impl IncrementalMemoryGuard {
     }
 }
 impl ChunkAdmission {
+    pub(crate) fn peak_reserved_bytes(&self) -> u64 {
+        self.peak_owned.load(Ordering::Relaxed)
+    }
     pub(crate) fn guard(&self) -> &Arc<IncrementalMemoryGuard> {
         &self.guard
     }
@@ -550,6 +559,9 @@ impl ChunkAdmission {
             .pressured(rss, safe, self.guard.lock_state().reserved)
     }
     fn acquire(&self, plan: &mut dyn FnMut() -> LoadPlan) -> Result<Reservation, ProtoError> {
+        // Drop this lock before returning the reservation. Loading, use and
+        // release of different fields can still overlap within this chunk.
+        let _acquiring = self.acquisition.lock().unwrap_or_else(|p| p.into_inner());
         let g = &self.guard;
         let mut state = g.lock_state();
         let mut evicted = false;
@@ -572,7 +584,9 @@ impl ChunkAdmission {
                     <= safe
                 {
                     state.reserved += pending.peak_bytes;
-                    self.owned.fetch_add(pending.peak_bytes, Ordering::Relaxed);
+                    let previous = self.owned.fetch_add(pending.peak_bytes, Ordering::Relaxed);
+                    self.peak_owned
+                        .fetch_max(previous + pending.peak_bytes, Ordering::Relaxed);
                     state.flights.extend(pending.missing.iter().cloned());
                     state.requests += pending.requests as u64;
                     state.hits += pending.requests.saturating_sub(pending.missing.len()) as u64;
@@ -595,8 +609,12 @@ impl ChunkAdmission {
                 let stalled = state.executing == 1
                     && (state.waiting == 0 || waited)
                     && (peers == 0 || (owned > 0 && peers == state.waiting_bytes()));
-                if stalled {
-                    if peers == 0
+                // A peer may need this very pool slot before it can release
+                // its reservation. Yield to the scheduler instead of parking
+                // every thread behind an executing (but queued) peer.
+                if stalled || qsuite_eval::ComputePool::is_worker_thread() {
+                    if stalled
+                        && peers == 0
                         && let Some(evict) = last_resort.take()
                     {
                         drop(state);
@@ -610,7 +628,7 @@ impl ChunkAdmission {
                         pending.peak_bytes.div_ceil(MIB),
                         safe / MIB
                     );
-                    if peers > 0 {
+                    if !stalled || peers > 0 {
                         return Err(ProtoError::ResourceBusy(msg));
                     }
                     return Err(ProtoError::InsufficientMemory(msg));
@@ -847,6 +865,35 @@ mod admission_tests {
         )
     }
     #[test]
+    fn peak_counts_only_overlapping_reservations_of_one_admission() {
+        let g = guard(Arc::default());
+        let c = chunk(&g);
+        let peer = g.enter(1, Arc::default(), Arc::default(), None);
+        let other = peer.reserve_private(GB).unwrap();
+        let entry = c.reserve_entry(GB).unwrap();
+        let load = c
+            .reserve(&mut || LoadPlan {
+                peak_bytes: 2 * GB,
+                missing: vec![key()],
+                requests: 1,
+            })
+            .unwrap();
+        let scratch = c.reserve_private(GB + 7).unwrap();
+        assert_eq!(c.peak_reserved_bytes(), 4 * GB + 7);
+        assert_eq!(peer.peak_reserved_bytes(), GB);
+        drop((load, scratch, other, peer));
+        drop(c.reserve_private(3 * GB).unwrap());
+        assert!(matches!(
+            c.reserve_private(6 * GB),
+            Err(ProtoError::InsufficientMemory(_))
+        ));
+        drop(entry);
+        assert_eq!(g.lock_state().reserved, 0);
+        assert_eq!(c.peak_reserved_bytes(), 4 * GB + 7);
+        assert_eq!(chunk(&g).peak_reserved_bytes(), 0);
+    }
+
+    #[test]
     fn cached_increment_and_idle_rejection() {
         let evictions = Arc::new(AtomicUsize::new(0));
         let g = guard(evictions.clone());
@@ -926,6 +973,90 @@ mod admission_tests {
     }
 
     #[test]
+    fn pool_load_yields_to_a_queued_peer_instead_of_blocking_its_only_slot() {
+        let g = guard(Arc::default());
+        let pool = qsuite_eval::ComputePool::new(1);
+        let c = g.enter(17, Arc::default(), Arc::default(), None);
+        let peer = g.enter(18, Arc::default(), Arc::default(), None);
+        let held = peer.reserve_entry(3 * GB).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let requesting = c.clone();
+            let running = scope.spawn(|| {
+                pool.evaluate(vec![()], move |_| {
+                    tx.send(matches!(
+                        requesting.reserve_private(5 * GB),
+                        Err(ProtoError::ResourceBusy(_))
+                    ))
+                    .unwrap();
+                })
+            });
+            let yielded = rx.recv_timeout(Duration::from_secs(2));
+            drop((held, peer));
+            running.join().unwrap();
+            assert_eq!(yielded, Ok(true));
+        });
+        assert_eq!(g.lock_state().waiting, 0);
+        let (alone, _) = pool.evaluate(vec![()], move |_| {
+            matches!(
+                c.reserve_private(7 * GB),
+                Err(ProtoError::InsufficientMemory(_))
+            ) && c.reserve_private(5 * GB).is_ok()
+        });
+        assert_eq!(alone, [true]);
+        assert_eq!(g.lock_state().reserved, 0);
+    }
+
+    #[test]
+    fn parallel_field_loads_wait_as_one_chunk_and_release_on_pressure() {
+        // CorrMatrix opens one admitted data session per pool thread. All
+        // sessions belong to one request and share the entry reservation.
+        let g = guard(Arc::default());
+        let detached = chunk(&g).reserve_private(3 * GB).unwrap();
+        let c = g.enter(42, Arc::default(), Arc::default(), None);
+        let entry = c.reserve_entry(2 * GB).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        const THREADS: usize = 16;
+        let ready = std::sync::Barrier::new(THREADS + 1);
+        std::thread::scope(|scope| {
+            for _ in 0..THREADS {
+                let (ready, c, tx) = (&ready, c.clone(), tx.clone());
+                scope.spawn(move || {
+                    ready.wait();
+                    let held = c.acquire(&mut || LoadPlan {
+                        peak_bytes: 5 * GB,
+                        requests: 1,
+                        ..Default::default()
+                    });
+                    tx.send(matches!(held, Err(ProtoError::InsufficientMemory(_))))
+                        .unwrap();
+                });
+            }
+            ready.wait();
+            wait(&g);
+            let mut stats = WorkerTelemetry::default();
+            g.report(&mut stats);
+            let early = rx.recv_timeout(Duration::from_millis(80));
+            drop(detached);
+            let completed =
+                (0..THREADS).all(|_| rx.recv_timeout(Duration::from_secs(2)) == Ok(true));
+            c.stop.store(true, Ordering::Release);
+            g.wake_waiters();
+            assert_eq!(stats.inflight_chunks, 1);
+            assert_eq!(stats.memory_waiters, vec![42]);
+            assert_eq!(stats.memory_reserved_mb, 5 * 1024);
+            assert_eq!(early, Err(std::sync::mpsc::RecvTimeoutError::Timeout));
+            assert!(completed);
+        });
+        assert_eq!(g.lock_state().executing, 1);
+        assert_eq!(g.lock_state().waiting, 0);
+        assert!(g.lock_state().memory_waiters.is_empty());
+        drop((entry, c));
+        assert_eq!(g.lock_state().reserved, 0);
+        assert_eq!(g.lock_state().executing, 0);
+    }
+
+    #[test]
     fn flight_park_allows_leader_last_resort_and_does_not_report_memory_wait() {
         let mut g = guard(Arc::default());
         let last_resort_calls = Arc::new(AtomicUsize::new(0));
@@ -983,6 +1114,8 @@ mod admission_tests {
         p1.resume().unwrap();
         p2.resume().unwrap();
         assert_eq!(g.lock_state().reserved, 144 * MIB);
+        assert_eq!(leader.peak_reserved_bytes(), 331 * MIB);
+        assert_eq!(f1.peak_reserved_bytes(), 48 * MIB);
         // Cancelled follower drops FlightParkGuard without calling resume().
         drop(p3);
         drop(e3);

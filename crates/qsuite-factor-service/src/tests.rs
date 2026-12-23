@@ -7878,6 +7878,13 @@ fn shard_checkpoint_persists_fences_epoch_preserves_progress_and_tracks_gc_blobs
             .record_study_combine_run_progress(combine_run.id, 4, 12, "progress\n")
             .unwrap()
     );
+    assert!(
+        store
+            .record_study_combine_run_progress(combine_run.id, 0, 0, "waiting for memory\n")
+            .unwrap()
+    );
+    let waiting = store.get_study_combine_run(combine_run.id).unwrap().run;
+    assert_eq!((waiting.done_folds, waiting.total_folds), (4, 12));
     db.execute(
         "UPDATE tasks SET status='queued', run_epoch=run_epoch+1 WHERE task_id=?",
         [combine_run.id],

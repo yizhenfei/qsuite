@@ -30,6 +30,16 @@ pub trait ScratchAdmission: Send + Sync {
     ) -> Result<Box<dyn ScratchLease>, CombineError>;
 }
 
+impl dyn ScratchAdmission {
+    /// Create an anonymous file on the same volume as window spills. The caller
+    /// owns the reservation and handles quota errors from both allocation and writes.
+    pub fn preallocated_file(bytes: u64) -> io::Result<File> {
+        let mut file = tempfile::tempfile_in(default_scratch_dir())?;
+        file.preallocate(bytes)?;
+        Ok(file)
+    }
+}
+
 pub fn default_scratch_dir() -> PathBuf {
     tempfile::env::temp_dir()
 }

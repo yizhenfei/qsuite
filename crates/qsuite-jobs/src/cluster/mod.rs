@@ -6,8 +6,10 @@ pub(crate) struct Observations {
     pub completed: HashMap<String, (u64, f64)>,
 }
 mod batch;
+mod correlation;
 mod scheduler;
 mod server;
+mod waits;
 use crate::{JobsConfig, JobsError};
 pub(crate) use backend::ClusterComputeBackend;
 use chrono::{DateTime, Utc};
@@ -282,9 +284,23 @@ impl WorkerRegistry {
 pub(crate) struct ManifestPin {
     cluster: Arc<WorkerCluster>,
     manifest_id: String,
+    shape: std::sync::OnceLock<correlation::MarketShape>,
 }
 
 impl ManifestPin {
+    fn shape(&self) -> correlation::MarketShape {
+        *self.shape.get_or_init(|| {
+            let store = qsuite_store::DataStore::new(&self.cluster.root);
+            store
+                .open_snapshot(Some(self.manifest_id()))
+                .and_then(|(_, bound)| bound.read_manifest())
+                .map(|m| correlation::MarketShape {
+                    latest: m.latest_trade_date().ok(),
+                    securities: m.tables.security_info.map_or(0, |s| s.row_count as usize),
+                })
+                .unwrap_or_default()
+        })
+    }
     pub(crate) fn manifest_id(&self) -> &str {
         &self.manifest_id
     }
@@ -315,6 +331,7 @@ pub(crate) struct WorkerCluster {
     cost_writer: Mutex<()>,
     retry_backoff_base: Mutex<Duration>,
     resource_wait_timeout: Mutex<Duration>,
+    waiters: waits::Waiters,
     security_count_hint: Mutex<Option<(std::time::Instant, usize)>>,
     pub(crate) observations: Mutex<Observations>,
     last_job_workers: Mutex<HashMap<i64, JobWorkers>>,
@@ -374,6 +391,7 @@ impl WorkerCluster {
             resource_wait_timeout: Mutex::new(Duration::from_secs(
                 cfg.worker.resource_wait_timeout_secs.max(1),
             )),
+            waiters: Default::default(),
             security_count_hint: Mutex::default(),
             observations: Mutex::default(),
             scale_wake: Notify::new(),
@@ -429,7 +447,7 @@ impl WorkerCluster {
     pub(super) fn retry_backoff_base(&self) -> Duration {
         *self.retry_backoff_base.lock().unwrap()
     }
-    pub(super) fn resource_wait_timeout(&self) -> Duration {
+    pub(crate) fn resource_wait_timeout(&self) -> Duration {
         *self.resource_wait_timeout.lock().unwrap()
     }
     #[cfg(test)]
@@ -493,7 +511,8 @@ impl WorkerCluster {
         if let Err(error) = self.pool.write_tx(|tx| -> qsuite_storage::Result<()> {
             tx.execute(
                 "INSERT INTO task_resource_waits(task_id,run_epoch,chunk_key,elapsed_wait_ms,last_reason,updated_at)
-                 VALUES(?1,?2,?3,?4,?5,?6)
+                 SELECT ?1,?2,?3,?4,?5,?6
+                 WHERE EXISTS(SELECT 1 FROM tasks WHERE task_id=?1 AND run_epoch=?2 AND status='running')
                  ON CONFLICT(task_id,run_epoch,chunk_key) DO UPDATE SET
                      elapsed_wait_ms=excluded.elapsed_wait_ms,
                      last_reason=excluded.last_reason,
@@ -583,6 +602,7 @@ impl WorkerCluster {
         ManifestPin {
             cluster: self.clone(),
             manifest_id: normalized,
+            shape: Default::default(),
         }
     }
     pub(crate) fn pin_manifest(self: &Arc<Self>, manifest_id: String) -> ManifestPin {

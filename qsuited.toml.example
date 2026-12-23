@@ -64,6 +64,8 @@ boot_estimate_secs = 120
 [worker]
 local_enabled = true
 idle_timeout_secs = 300
+# 持续等待内存、算力节点、训练槽位或临时盘时发出告警，托管任务继续等待。
+# resource_wait_timeout_secs = 1800
 # 下列均为可选覆盖。线程数至少为 1，内存预算至少为 512 MiB。
 # compute_threads = 7
 # memory_limit_mb = 8192
