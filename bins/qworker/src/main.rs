@@ -87,7 +87,11 @@ fn update_remaining(
                     let elapsed = interval.as_secs_f64();
                     let threads = share.min(est.parallelism.max(1) as f64);
                     est.consumed_core_secs += elapsed * threads;
-                    let e0 = est.initial_est_core_secs.max(0.0);
+                    let e0 = if est.initial_est_core_secs.is_finite() {
+                        est.initial_est_core_secs.max(0.0)
+                    } else {
+                        0.0
+                    };
                     let min_floor = e0.min(0.001);
                     let overrun_floor = e0.min(est.parallelism.max(1) as f64 * (REFILL_SECS * 0.5));
                     est.est_core_secs =
@@ -95,7 +99,8 @@ fn update_remaining(
                             Some(raw_f) => {
                                 let f = raw_f.clamp(0.0, 1.0);
                                 let total_est = e0.max(est.consumed_core_secs / f);
-                                (total_est * (1.0 - f)).max(min_floor)
+                                let rem = (total_est * (1.0 - f)).max(min_floor);
+                                if rem.is_finite() { rem } else { min_floor }
                             }
                             None => (e0 - est.consumed_core_secs).max(overrun_floor),
                         };
@@ -104,9 +109,16 @@ fn update_remaining(
                     .request_running_ms
                     .insert(*id, est.active_time.as_millis() as u64);
             }
-            est.est_core_secs
+            if est.est_core_secs.is_finite() {
+                est.est_core_secs.max(0.0)
+            } else {
+                0.0
+            }
         })
         .sum::<f64>();
+    if !telemetry.remaining_core_secs.is_finite() {
+        telemetry.remaining_core_secs = 0.0;
+    }
 }
 
 #[test]
@@ -182,6 +194,30 @@ fn remaining_core_secs_uses_min_of_time_and_progress_and_freezes_on_memory_wait(
     update_remaining(&mut estimates, &mut t);
     assert_eq!(t.remaining_core_secs, 0.0);
     assert!(t.request_progress.is_empty());
+
+    // Non-finite initial estimates and consumed times never leak NaN/Inf into telemetry.
+    for (bad, consumed) in [
+        (f64::NAN, 0.0),
+        (f64::INFINITY, 0.0),
+        (f64::NEG_INFINITY, 0.0),
+        (10.0, f64::INFINITY),
+    ] {
+        let mut bad_est = HashMap::from([(
+            3,
+            InflightEstimate {
+                active_time: Duration::ZERO,
+                last_update: Some(Instant::now() - Duration::from_secs(1)),
+                initial_est_core_secs: bad,
+                consumed_core_secs: consumed,
+                est_core_secs: bad,
+                progress_fraction: Some(0.5),
+                parallelism: 1,
+            },
+        )]);
+        update_remaining(&mut bad_est, &mut t);
+        assert!(t.remaining_core_secs.is_finite());
+        assert!(t.remaining_core_secs >= 0.0);
+    }
 }
 
 #[test]
@@ -224,6 +260,89 @@ fn remaining_core_secs_extrapolates_slow_progress_and_holds_overrun_floor() {
         assert!((t.remaining_core_secs - 40.0).abs() < 1e-6);
     }
 }
+fn encode_worker_response(
+    req_id: u64,
+    result: Result<ComputeResponse, ComputeErrorWire>,
+    stats: ChunkExecStats,
+    telemetry: WorkerTelemetry,
+) -> Result<Vec<u8>, ProtoError> {
+    WorkerToMaster::Response {
+        req_id,
+        result,
+        stats,
+        telemetry: telemetry.clone(),
+    }
+    .encode()
+    .or_else(|error| match error {
+        ProtoError::TooLarge | ProtoError::Invalid(_) | ProtoError::Json(_) => {
+            WorkerToMaster::Response {
+                req_id,
+                result: Err(error.into()),
+                stats: ChunkExecStats {
+                    completed_units: 0,
+                    ..stats
+                },
+                telemetry,
+            }
+            .encode()
+        }
+        other => Err(other),
+    })
+}
+
+#[test]
+fn encode_worker_response_converts_encode_error_to_per_request_failure() {
+    let bad = ComputeResponse::GpBatchEvaluated(EvalGpBatchOutput {
+        meta: ContextMeta {
+            warmup_days: 0,
+            fp_config_hash: "h".into(),
+            panel_scope: "s".into(),
+            expected_dims: (1, 1),
+        },
+        items: vec![EvalGpBatchItemResult {
+            key_id: 0,
+            metrics: Ok(qsuite_factor_types::gp::GpFastMetrics {
+                coverage_ratio: f64::NAN,
+                max_tie_ratio: 0.0,
+                ic_periods: 0,
+                rank_ic_mean: None,
+                rank_ic_std: None,
+                rank_ic_ann_ir: None,
+                pos_subperiod_ratio: 0.0,
+                rank_autocorr_1d: None,
+                viable: false,
+            }),
+            fingerprint: None,
+        }],
+        perf: Default::default(),
+        batch: Default::default(),
+        blobs: Vec::new(),
+    });
+    let frame = encode_worker_response(
+        55,
+        Ok(bad),
+        ChunkExecStats {
+            completed_units: 3,
+            ..Default::default()
+        },
+        WorkerTelemetry::default(),
+    )
+    .unwrap();
+    let WorkerToMaster::Response {
+        req_id,
+        result: Err(err),
+        stats,
+        ..
+    } = WorkerToMaster::decode(&frame).unwrap()
+    else {
+        panic!("expected per-request error response");
+    };
+    assert_eq!(req_id, 55);
+    assert_eq!(stats.completed_units, 0);
+    assert_eq!(err.kind, ErrorKind::DeterministicInput);
+    assert!(err.message.contains("non-finite GP fast metric"));
+}
+
 struct SessionReports {
     session_id: String,
     sequence: Mutex<u64>,
@@ -274,29 +393,10 @@ impl SessionReports {
             Ordering::Release,
         );
         let frame = if let Some((req_id, result, stats)) = done {
-            WorkerToMaster::Response {
-                req_id,
-                result,
-                stats,
-                telemetry: telemetry.clone(),
-            }
-            .encode()
-            .or_else(|error| match error {
-                ProtoError::TooLarge => WorkerToMaster::Response {
-                    req_id,
-                    result: Err(error.into()),
-                    stats: ChunkExecStats {
-                        completed_units: 0,
-                        ..stats
-                    },
-                    telemetry,
-                }
-                .encode(),
-                other => Err(other),
-            })?
+            encode_worker_response(req_id, result, stats, telemetry)
         } else {
-            WorkerToMaster::Telemetry(telemetry).encode()?
-        };
+            WorkerToMaster::Telemetry(telemetry).encode()
+        }?;
         self.output
             .send(WsMessage::Binary(frame))
             .map_err(|_| ProtoError::Invalid("writer closed"))
@@ -495,7 +595,7 @@ impl Worker {
                         done,
                         total,
                         line,
-                        fraction,
+                        fraction: fraction.filter(|f| f.is_finite()),
                     }
                     .encode();
                     if !frame.is_ok_and(|data| reports.output.send(WsMessage::Binary(data)).is_ok())

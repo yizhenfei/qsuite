@@ -506,7 +506,13 @@ async fn pump<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
                 }
                 WsMessage::Close(_) => return Ok(()),
                 WsMessage::Binary(data) => {
-                    let msg = WorkerToMaster::decode(&data)?;
+                    let msg = match WorkerToMaster::decode(&data) {
+                        Ok(msg) => msg,
+                        Err(error) => {
+                            fail_malformed_frame(&cluster, id, peer, &data, error);
+                            continue;
+                        }
+                    };
                     let mut nodes = cluster.nodes.lock().unwrap();
                     let Some(node) = nodes.get_mut(&id) else {
                         return Ok(());
@@ -619,6 +625,41 @@ async fn pump<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
         result = reader => result,
         result = writer => result,
         _ = closing.wait_for(|s| *s) => Ok(())
+    }
+}
+
+fn fail_malformed_frame(
+    cluster: &WorkerCluster,
+    id: u64,
+    peer: SocketAddr,
+    data: &[u8],
+    error: ProtoError,
+) {
+    let Some(req_id) = peek_worker_response_req_id(data) else {
+        eprintln!("qworker {peer}: dropping malformed frame: {error}");
+        return;
+    };
+    let (sid, completed) = {
+        let mut nodes = cluster.nodes.lock().unwrap();
+        let Some(node) = nodes.get_mut(&id) else {
+            return;
+        };
+        (
+            node.hello.session_id.clone(),
+            node.complete(req_id, cluster.grace),
+        )
+    };
+    eprintln!("qworker {peer}: malformed response for req {req_id}: {error}");
+    cluster.release_lease_by_req(id, &sid, req_id);
+    if let Some(pending) = completed {
+        let err = ComputeErrorWire {
+            kind: ErrorKind::DeterministicInput,
+            message: format!("malformed worker response for req {req_id}: {error}"),
+            cancelled: false,
+            retryable: false,
+        };
+        let _ = pending.reply.send((Err(err), ChunkExecStats::default()));
+        cluster.updates.send_replace(());
     }
 }
 
@@ -894,4 +935,172 @@ async fn historical_cas_manifest_endpoint_serves_archived_snapshot_and_pin_regis
     // Dropping ManifestPin releases the reference cleanly.
     drop(pin_v1);
     assert!(!cluster.active_pinned_manifests().contains(&id_v1));
+}
+
+#[tokio::test]
+async fn malformed_response_fails_only_target_request_and_keeps_worker_alive() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = crate::JobsConfig::new(qsuite_storage::StorageLayout::new(
+        dir.path().to_path_buf(),
+        qsuite_storage::PathSource::Derived,
+    ));
+    cfg.worker.local_enabled = false;
+    let pool = SqlitePool::open_with_init(
+        cfg.layout.db_path(),
+        &Default::default(),
+        1,
+        qsuite_storage::tasks::migrate_task_schema,
+    )
+    .unwrap();
+    let cluster = WorkerCluster::new(&cfg, pool, Arc::new(Notify::new())).unwrap();
+    let (server_io, client_io) = tokio::io::duplex(64 * 1024);
+    let server_ws = WebSocket::new(server_io, WsRole::Server);
+    let mut client_ws = WebSocket::new(client_io, WsRole::Client);
+    let peer: SocketAddr = "127.0.0.1:41234".parse().unwrap();
+    let server_task = tokio::spawn({
+        let cluster = cluster.clone();
+        async move { pump(cluster, server_ws, peer, WorkerKind::Remote).await }
+    });
+
+    let hello = WorkerHello {
+        worker_id: "w-malformed".into(),
+        session_id: "sess-1".into(),
+        memory_limit_mb: 768,
+        capabilities: WorkerCapabilities::new(false),
+        name: "w-malformed".into(),
+        kind: WorkerKind::Remote,
+        build_id: QSUITE_BUILD_ID.into(),
+        protocol_version: PROTOCOL_VERSION,
+        pid: 1,
+        cpu_cores: 2,
+        compute_threads: 2,
+        total_memory_mb: 1024,
+        field_cache_limit_mb: 128,
+        dedup_cache_limit_mb: 128,
+        cas_disk_limit_mb: 0,
+        combine_slots: 1,
+        scratch_volume_id: None,
+        scratch_total_bytes: 0,
+        scratch_reserve_bytes: 0,
+    };
+    client_ws
+        .send(WsMessage::Binary(
+            WorkerToMaster::Hello(hello).encode().unwrap(),
+        ))
+        .await
+        .unwrap();
+
+    let (id, rx1, rx2) = loop {
+        let maybe_id = {
+            let mut nodes = cluster.nodes.lock().unwrap();
+            if let Some((&id, node)) = nodes.iter_mut().next() {
+                let (tx1, rx1) = oneshot::channel();
+                let (tx2, rx2) = oneshot::channel();
+                node.pending.insert(
+                    1,
+                    Pending {
+                        load: None,
+                        progress_tx: None,
+                        workload: WorkloadId::GpRun(1),
+                        reply: tx1,
+                    },
+                );
+                node.pending.insert(
+                    2,
+                    Pending {
+                        load: None,
+                        progress_tx: None,
+                        workload: WorkloadId::BacktestTask(2),
+                        reply: tx2,
+                    },
+                );
+                Some((id, rx1, rx2))
+            } else {
+                None
+            }
+        };
+        if let Some(found) = maybe_id {
+            break found;
+        }
+        tokio::task::yield_now().await;
+    };
+
+    // 1. Corrupt non-JSON frame is dropped without closing the worker socket.
+    client_ws
+        .send(WsMessage::Binary(b"not-a-qsw1-frame".to_vec()))
+        .await
+        .unwrap();
+
+    // 2. Malformed Response (JSON null in plain f64 field) fails only req_id = 1.
+    let bad_resp = encode_frame(
+        &serde_json::json!({
+            "Response": {
+                "req_id": 1,
+                "result": {
+                    "Ok": {
+                        "GpBatchEvaluated": {
+                            "meta": {
+                                "warmup_days": 0,
+                                "fp_config_hash": "h",
+                                "panel_scope": "s",
+                                "expected_dims": [1, 1]
+                            },
+                            "items": [{
+                                "key_id": 0,
+                                "metrics": {
+                                    "Ok": {
+                                        "coverage_ratio": null,
+                                        "max_tie_ratio": 0.0,
+                                        "ic_periods": 0,
+                                        "rank_ic_mean": null,
+                                        "rank_ic_std": null,
+                                        "rank_ic_ann_ir": null,
+                                        "pos_subperiod_ratio": 0.0,
+                                        "rank_autocorr_1d": null,
+                                        "viable": false
+                                    }
+                                },
+                                "fingerprint": null
+                            }],
+                            "perf": {},
+                            "batch": {}
+                        }
+                    }
+                },
+                "telemetry": serde_json::to_value(WorkerTelemetry::default()).unwrap(),
+                "stats": serde_json::to_value(ChunkExecStats::default()).unwrap()
+            }
+        }),
+        &[],
+    )
+    .unwrap();
+    client_ws.send(WsMessage::Binary(bad_resp)).await.unwrap();
+
+    let (res1, _) = timeout(Duration::from_secs(5), rx1).await.unwrap().unwrap();
+    let err1 = res1.unwrap_err();
+    assert_eq!(err1.kind, ErrorKind::DeterministicInput);
+    assert!(!err1.retryable);
+    assert!(err1.message.contains("malformed worker response for req 1"));
+
+    // Worker stays registered and healthy co-located req_id = 2 succeeds.
+    assert!(cluster.nodes.lock().unwrap().contains_key(&id));
+    let good_resp = WorkerToMaster::Response {
+        req_id: 2,
+        result: Ok(ComputeResponse::RoundFinalized),
+        telemetry: WorkerTelemetry {
+            session_id: "sess-1".into(),
+            report_seq: 1,
+            ..Default::default()
+        },
+        stats: ChunkExecStats::default(),
+    }
+    .encode()
+    .unwrap();
+    client_ws.send(WsMessage::Binary(good_resp)).await.unwrap();
+
+    let (res2, _) = timeout(Duration::from_secs(5), rx2).await.unwrap().unwrap();
+    assert!(matches!(res2, Ok(ComputeResponse::RoundFinalized)));
+
+    client_ws.send(WsMessage::Close(None)).await.unwrap();
+    server_task.await.unwrap().unwrap();
 }
