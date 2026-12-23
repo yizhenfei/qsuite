@@ -148,12 +148,38 @@ impl Fixture {
         (source, bytes)
     }
 
+    fn start_invariant_linear(&self, ema: Option<f64>) -> (WireFactorSource, Vec<u8>) {
+        let (mut source, bytes) = self.linear(ema);
+        let WireFactorSource::Combine {
+            input_exprs,
+            ts_zscore_col_indices,
+            ..
+        } = &mut source
+        else {
+            unreachable!()
+        };
+        input_exprs[0] = "[steps]\noutput = 'volume'".into();
+        ts_zscore_col_indices.clear();
+        (source, bytes)
+    }
+
     fn resolve(
         &self,
         cache: &Arc<BacktestSignalCache>,
         source: &WireFactorSource,
         bytes: &[u8],
         range: (usize, usize),
+    ) -> Result<(Arc<DailyFactorTable>, CacheOrigin, usize), ProtoError> {
+        self.resolve_with_window(cache, source, bytes, range, true)
+    }
+
+    fn resolve_with_window(
+        &self,
+        cache: &Arc<BacktestSignalCache>,
+        source: &WireFactorSource,
+        bytes: &[u8],
+        range: (usize, usize),
+        allow_alignment: bool,
     ) -> Result<(Arc<DailyFactorTable>, CacheOrigin, usize), ProtoError> {
         let mut data = DataEngine::new(self.store.clone());
         let pool = ComputePool::new(2);
@@ -163,7 +189,11 @@ impl Fixture {
             manifest_id: &self.manifest,
             calendar: &self.dates,
             exact: (a, b),
-            aligned: align_calendar_month_window(&self.dates, a, b, self.dates[59]),
+            aligned: if allow_alignment {
+                align_calendar_month_window(&self.dates, a, b, self.dates[59])
+            } else {
+                (a, b)
+            },
             attachments: bytes,
             admission: None,
             sec_hint: 6,
@@ -187,7 +217,11 @@ impl Fixture {
     ) {
         let (hot, status, calls) = self.resolve(cache, source, bytes, range).unwrap();
         assert_eq!((status, calls), (CacheOrigin::Hit, 0));
-        let (cold, status, calls) = self.resolve(&Arc::default(), source, bytes, range).unwrap();
+        // A fresh cache alone still exercises the same monthly expansion.
+        // Force the original dates for the reference, including T-1.
+        let (cold, status, calls) = self
+            .resolve_with_window(&Arc::default(), source, bytes, range, false)
+            .unwrap();
         assert_eq!(status, CacheOrigin::Miss);
         assert!(calls > 0);
         assert!(!cold.is_empty());
@@ -298,6 +332,24 @@ impl Strategy for TradeSignals {
         ctx.order_target_qty(signal.symbol, Qty::shares(qty), OrderType::Market)?;
         Ok(())
     }
+}
+
+#[test]
+fn ema_preserves_the_requested_window_across_the_first_fold() {
+    let fixture = Fixture::new();
+    let (source, bytes) = fixture.start_invariant_linear(Some(3.0));
+    let cache = Arc::default();
+
+    // The first prediction is at 16. A cached window that reaches the fold
+    // must not seed a shorter request ending before it. The final case also
+    // checks that a month entirely before the fold keeps its own EMA start.
+    for range in [(13, 16), (13, 15), (16, 22), (17, 23), (28, 34), (6, 8)] {
+        let (_, status, _) = fixture.resolve(&cache, &source, &bytes, range).unwrap();
+        fixture.check_hot(&cache, &source, &bytes, range);
+        assert_eq!(status, CacheOrigin::Miss, "{range:?}");
+    }
+    // With the same anchored history, the wider post-fold request is reusable.
+    fixture.check_hot(&cache, &source, &bytes, (17, 22));
 }
 
 #[test]
@@ -542,16 +594,7 @@ fn lgbm_ema_and_shifted_attachment_reuse_the_same_warmup() {
 fn aligned_model_reuses_month_and_checks_extra_inputs_and_exact_filter_values() {
     use qsuite_factor_types::combine::Threshold;
     let fixture = Fixture::new();
-    let (mut source, bytes) = fixture.linear(None);
-    if let WireFactorSource::Combine {
-        input_exprs,
-        ts_zscore_col_indices,
-        ..
-    } = &mut source
-    {
-        input_exprs[0] = "[steps]\noutput = 'volume'".into();
-        ts_zscore_col_indices.clear();
-    }
+    let (mut source, bytes) = fixture.start_invariant_linear(None);
     let cache = Arc::default();
     assert_eq!(
         fixture

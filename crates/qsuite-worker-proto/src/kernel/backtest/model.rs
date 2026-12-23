@@ -114,7 +114,11 @@ impl ModelContext<'_> {
                     .chain(extra_exprs)
                     .map(|expr| check_factor(&FactorSpec::parse_toml(expr)?))
                     .collect::<Result<Vec<_>, _>>()?;
-                let align = checked.iter().all(CheckedFactor::is_start_date_invariant);
+                // Expanding either edge can move the EMA origin or make the
+                // window reach the first prediction fold. Only the decoded
+                // model can establish a safe history anchor below.
+                let align = signal_ema_halflife.is_none()
+                    && checked.iter().all(CheckedFactor::is_start_date_invariant);
                 let window = if align { self.aligned } else { self.exact };
                 let (inputs, extras) = checked.split_at(input_exprs.len());
                 let key = identity
