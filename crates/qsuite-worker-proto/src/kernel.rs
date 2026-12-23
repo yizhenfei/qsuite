@@ -810,6 +810,7 @@ impl ComputeKernel {
             ComputeRequest::RunCombine(_)
             | ComputeRequest::RunCombineShard(_)
             | ComputeRequest::EvalCombine(_)
+            | ComputeRequest::EvalGpBatch(_)
             | ComputeRequest::RunGruTrain(_)
             | ComputeRequest::RunGruShard(_) => self.market_hint(data)?,
             _ => (0, None),
@@ -852,6 +853,11 @@ impl ComputeKernel {
                     .saturating_mul(4)
                     .min(SPILL_CAP_BYTES)
                     .saturating_add(sample_bytes(r.sampling.is_some(), days, sec))
+            }
+            ComputeRequest::EvalGpBatch(r) => {
+                let days =
+                    trading_days(r.eval.start, r.eval.end).saturating_add(r.warmup_days as u64);
+                estimate_eval_gp_batch_private_bytes(r, days, sec, self.pool.num_threads())
             }
             ComputeRequest::PrepareGru(_) => 0,
             ComputeRequest::FinalizeGru(r) => (r.blobs.len() as u64).saturating_mul(4),
@@ -2579,6 +2585,32 @@ fn estimate_source_recompute_bytes(
 /// Checked peak private host memory estimate for `EvalGruRequest` across all sub-modes.
 /// Counts `req.blobs` exactly once, sums coexisting allocations, and takes the max across
 /// mutually exclusive phases. Shared market cache hits are not double-counted.
+fn estimate_eval_gp_batch_private_bytes(
+    r: &EvalGpBatchRequest,
+    days: u64,
+    securities: u64,
+    threads: usize,
+) -> u64 {
+    let grid = days.saturating_mul(securities);
+    let f64_grid = grid.saturating_mul(8);
+    let fields = 8u64.saturating_add(r.extra_fields.len() as u64);
+    let panel_bytes = f64_grid.saturating_mul(fields);
+    let worker_lanes = (threads.max(1) as u64).min(r.items.len().max(1) as u64);
+    let scratch_bytes = f64_grid.saturating_mul(4).saturating_mul(worker_lanes);
+    let shared_forward_bytes = if r.items.len() >= 2 {
+        f64_grid.saturating_mul(2)
+    } else {
+        0
+    };
+    let cse_bytes = (r.items.len() as u64)
+        .saturating_mul(f64_grid / 4)
+        .min(panel_bytes);
+    panel_bytes
+        .saturating_add(shared_forward_bytes)
+        .saturating_add(scratch_bytes)
+        .saturating_add(cse_bytes)
+}
+
 pub fn estimate_eval_gru_private_bytes(
     req: &EvalGruRequest,
     days: u64,
@@ -3597,5 +3629,56 @@ mod broker_tests {
                 + t.signal_cache_bytes
         );
         assert_eq!(t.reclaimable_cache_bytes, size as u64);
+    }
+
+    #[test]
+    fn estimate_private_bytes_models_eval_gp_batch_and_scales_with_inputs() {
+        let (_dir, _day, kernel) = admission_fixture();
+        let make_req = |start: &str, end: &str, warmup: usize, extra: usize, items: usize| {
+            let mut eval = EvalConfig::new(start.parse().unwrap());
+            eval.end = Some(end.parse().unwrap());
+            EvalGpBatchRequest {
+                eval,
+                fp: None,
+                warmup_days: warmup,
+                extra_fields: (0..extra).map(|i| format!("f{i}")).collect(),
+                subperiod_count: 4,
+                min_coverage_ratio: 0.5,
+                max_tie_ratio: 0.5,
+                min_ic_periods: 10,
+                min_rank_autocorr: 0.0,
+                items: (0..items)
+                    .map(|key_id| EvalGpBatchItem {
+                        key_id,
+                        expr_toml: "expr = 'close'".into(),
+                    })
+                    .collect(),
+            }
+        };
+        let req_1 = ComputeRequest::EvalGpBatch(make_req("2024-01-01", "2024-03-31", 20, 0, 1));
+        assert!(kernel.estimate_private_bytes(&req_1).unwrap() > 0);
+
+        let est = |days, sec, extra, items| {
+            let req = make_req("2024-01-01", "2024-03-31", 20, extra, items);
+            estimate_eval_gp_batch_private_bytes(&req, days, sec, 4)
+        };
+        let base = est(60, 500, 0, 1);
+        let more_items = est(60, 500, 0, 4);
+        let more_fields = est(60, 500, 4, 4);
+        let longer_span = est(240, 500, 4, 4);
+        let large_batch = est(240, 500, 4, 128);
+        assert!(base > 0);
+        assert!(more_items > base);
+        assert!(more_fields > more_items);
+        assert!(longer_span > more_fields);
+        assert!(large_batch > longer_span);
+        assert!(large_batch < longer_span * 4);
+        // More warmup days strictly increases estimate_private_bytes.
+        let r_short = ComputeRequest::EvalGpBatch(make_req("2024-01-01", "2024-03-31", 20, 2, 4));
+        let r_warm = ComputeRequest::EvalGpBatch(make_req("2024-01-01", "2024-03-31", 60, 2, 4));
+        assert!(
+            kernel.estimate_private_bytes(&r_warm).unwrap()
+                > kernel.estimate_private_bytes(&r_short).unwrap()
+        );
     }
 }
