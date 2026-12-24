@@ -325,6 +325,18 @@ pub enum Backtest {
         /// Extra adverse ticks per fill (default 0)
         #[arg(long)]
         slippage_ticks: Option<u32>,
+        /// One-way slippage in basis points for ETFs (defaults to --slippage-bps)
+        #[arg(long, value_parser = slippage)]
+        etf_slippage_bps: Option<String>,
+        /// Extra adverse ticks per ETF fill (defaults to --slippage-ticks)
+        #[arg(long)]
+        etf_slippage_ticks: Option<u32>,
+        /// One-way slippage in basis points for money-market ETFs (defaults to --etf-slippage-bps then --slippage-bps)
+        #[arg(long, value_parser = slippage)]
+        money_market_etf_slippage_bps: Option<String>,
+        /// Extra adverse ticks per money-market ETF fill (defaults to --etf-slippage-ticks then --slippage-ticks)
+        #[arg(long)]
+        money_market_etf_slippage_ticks: Option<u32>,
         /// Annual risk-free rate, e.g. 0.02 for 2%, divided by 252 (default 0)
         #[arg(long, allow_hyphen_values = true, value_parser = annual_rate)]
         risk_free_rate: Option<String>,
@@ -442,6 +454,14 @@ pub enum Backtest {
         slippage_bps: Option<String>,
         #[arg(long)]
         slippage_ticks: Option<u32>,
+        #[arg(long, value_parser = slippage)]
+        etf_slippage_bps: Option<String>,
+        #[arg(long)]
+        etf_slippage_ticks: Option<u32>,
+        #[arg(long, value_parser = slippage)]
+        money_market_etf_slippage_bps: Option<String>,
+        #[arg(long)]
+        money_market_etf_slippage_ticks: Option<u32>,
         #[arg(long, allow_hyphen_values = true, value_parser = annual_rate)]
         risk_free_rate: Option<String>,
         #[arg(long)]
@@ -555,6 +575,10 @@ impl Backtest {
                 future_slippage_ticks,
                 slippage_bps,
                 slippage_ticks,
+                etf_slippage_bps,
+                etf_slippage_ticks,
+                money_market_etf_slippage_bps,
+                money_market_etf_slippage_ticks,
                 risk_free_rate,
                 phase_sweep,
                 holdings_attribution,
@@ -580,6 +604,10 @@ impl Backtest {
                     "future_slippage_ticks": future_slippage_ticks,
                     "slippage_bps": slippage_bps,
                     "slippage_ticks": slippage_ticks,
+                    "etf_slippage_bps": etf_slippage_bps,
+                    "etf_slippage_ticks": etf_slippage_ticks,
+                    "money_market_etf_slippage_bps": money_market_etf_slippage_bps,
+                    "money_market_etf_slippage_ticks": money_market_etf_slippage_ticks,
                     "holdings_attribution": holdings_attribution || phase_sweep.is_some(),
                     "risk_free_rate": risk_free_rate,
                     "tags": (!tag.is_empty()).then_some(tag),
@@ -810,6 +838,10 @@ impl Backtest {
                 cash,
                 slippage_bps,
                 slippage_ticks,
+                etf_slippage_bps,
+                etf_slippage_ticks,
+                money_market_etf_slippage_bps,
+                money_market_etf_slippage_ticks,
                 risk_free_rate,
                 holdings_attribution,
                 grid,
@@ -831,6 +863,10 @@ impl Backtest {
                     cash,
                     slippage_bps,
                     slippage_ticks,
+                    etf_slippage_bps,
+                    etf_slippage_ticks,
+                    money_market_etf_slippage_bps,
+                    money_market_etf_slippage_ticks,
                     risk_free_rate,
                     holdings_attribution,
                     grid,

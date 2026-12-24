@@ -587,7 +587,7 @@ fn prepare_fill<'a>(
         return Ok(Match::Reject(ZeroVolume));
     }
 
-    let mut price = slipped_price(config, base, tick, order.side)?;
+    let mut price = slipped_price(config, fee_type, base, tick, order.side)?;
     if bar.has_price_limit {
         price = price.clamp(bar.limit_down, bar.limit_up);
     }
@@ -622,12 +622,14 @@ fn prepare_fill<'a>(
 
 fn slipped_price(
     config: &BacktestConfig,
+    fee_type: FeeType,
     base: Decimal,
     tick: Decimal,
     side: Side,
 ) -> Result<Decimal, CoreError> {
-    let bps_offset = base * config.slippage_bps / Decimal::from(10_000);
-    let tick_offset = tick * Decimal::from(config.slippage_ticks);
+    let (slippage_bps, slippage_ticks) = config.effective_slippage(fee_type);
+    let bps_offset = base * slippage_bps / Decimal::from(10_000);
+    let tick_offset = tick * Decimal::from(slippage_ticks);
     let offset = bps_offset + tick_offset;
     let shifted = match side {
         Side::Buy => base + offset,
@@ -727,12 +729,100 @@ mod tests {
         ] {
             let [base, tick, buy, sell] =
                 [base, tick, buy, sell].map(|value| Decimal::from_str_exact(value).unwrap());
-            assert_eq!(slipped_price(&config, base, tick, Side::Buy).unwrap(), buy);
             assert_eq!(
-                slipped_price(&config, base, tick, Side::Sell).unwrap(),
+                slipped_price(&config, FeeType::Stock, base, tick, Side::Buy).unwrap(),
+                buy
+            );
+            assert_eq!(
+                slipped_price(&config, FeeType::Stock, base, tick, Side::Sell).unwrap(),
                 sell
             );
         }
+    }
+
+    #[test]
+    fn effective_slippage_routes_and_falls_back_by_fee_type() {
+        let date = "2024-01-04".parse().unwrap();
+        let dec = |s| Decimal::from_str_exact(s).unwrap();
+
+        // All optional overrides unset -> Stock, Etf, and MoneyMarketEtf share global slippage.
+        let global_only = BacktestConfig {
+            slippage_bps: dec("15"),
+            slippage_ticks: 2,
+            ..BacktestConfig::new(date, date)
+        };
+        for ft in [FeeType::Stock, FeeType::Etf, FeeType::MoneyMarketEtf] {
+            assert_eq!(global_only.effective_slippage(ft), (dec("15"), 2));
+        }
+
+        // ETF override applies to Etf and as fallback for MoneyMarketEtf; Stock stays global.
+        let etf_only = BacktestConfig {
+            etf_slippage_bps: Some(dec("1.5")),
+            etf_slippage_ticks: Some(1),
+            ..global_only.clone()
+        };
+        assert_eq!(etf_only.effective_slippage(FeeType::Stock), (dec("15"), 2));
+        assert_eq!(etf_only.effective_slippage(FeeType::Etf), (dec("1.5"), 1));
+        assert_eq!(
+            etf_only.effective_slippage(FeeType::MoneyMarketEtf),
+            (dec("1.5"), 1)
+        );
+
+        // Money-market override takes precedence over ETF; bps and ticks fall back independently.
+        let mmf_partial = BacktestConfig {
+            money_market_etf_slippage_bps: Some(dec("0.1")),
+            money_market_etf_slippage_ticks: Some(0),
+            ..etf_only
+        };
+        assert_eq!(
+            mmf_partial.effective_slippage(FeeType::MoneyMarketEtf),
+            (dec("0.1"), 0)
+        );
+        // Stock (15 bps + 2 ticks) vs ETF (1.5 bps + 1 tick) vs MMF (0.1 bps + 0 ticks).
+        assert_eq!(
+            slipped_price(
+                &mmf_partial,
+                FeeType::Stock,
+                dec("10.00"),
+                dec("0.01"),
+                Side::Buy
+            )
+            .unwrap(),
+            dec("10.04")
+        );
+        assert_eq!(
+            slipped_price(
+                &mmf_partial,
+                FeeType::Etf,
+                dec("1.000"),
+                dec("0.001"),
+                Side::Buy
+            )
+            .unwrap(),
+            dec("1.001")
+        );
+        assert_eq!(
+            slipped_price(
+                &mmf_partial,
+                FeeType::MoneyMarketEtf,
+                dec("100.000"),
+                dec("0.001"),
+                Side::Buy
+            )
+            .unwrap(),
+            dec("100.001")
+        );
+        assert_eq!(
+            slipped_price(
+                &mmf_partial,
+                FeeType::MoneyMarketEtf,
+                dec("100.000"),
+                dec("0.001"),
+                Side::Sell
+            )
+            .unwrap(),
+            dec("99.999")
+        );
     }
 
     #[test]

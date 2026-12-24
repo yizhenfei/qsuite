@@ -1818,6 +1818,22 @@ pub struct RunBacktestRequest {
     pub transfer_fee_rate: Decimal,
     pub slippage_bps: Decimal,
     pub slippage_ticks: u32,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "qsuite_backtest_types::optional_decimal"
+    )]
+    pub etf_slippage_bps: Option<Decimal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub etf_slippage_ticks: Option<u32>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "qsuite_backtest_types::optional_decimal"
+    )]
+    pub money_market_etf_slippage_bps: Option<Decimal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub money_market_etf_slippage_ticks: Option<u32>,
     pub risk_free_rate: Decimal,
     pub max_volume_ratio: Decimal,
     pub holdings_attribution: bool,
@@ -2410,6 +2426,10 @@ fn backtest_request_uses_binary_plugin_attachment() {
             transfer_fee_rate: Decimal::new(1, 5),
             slippage_bps: Decimal::new(12345, 7),
             slippage_ticks: 3,
+            etf_slippage_bps: Some(Decimal::new(15, 1)),
+            etf_slippage_ticks: Some(1),
+            money_market_etf_slippage_bps: Some(Decimal::new(1, 1)),
+            money_market_etf_slippage_ticks: Some(0),
             risk_free_rate: Decimal::new(2, 2),
             holdings_attribution: false,
             market_manifest: None,
@@ -2435,6 +2455,13 @@ fn backtest_request_uses_binary_plugin_attachment() {
     );
     assert_eq!(decoded.slippage_bps, Decimal::new(12345, 7));
     assert_eq!(decoded.slippage_ticks, 3);
+    assert_eq!(decoded.etf_slippage_bps, Some(Decimal::new(15, 1)));
+    assert_eq!(decoded.etf_slippage_ticks, Some(1));
+    assert_eq!(
+        decoded.money_market_etf_slippage_bps,
+        Some(Decimal::new(1, 1))
+    );
+    assert_eq!(decoded.money_market_etf_slippage_ticks, Some(0));
     assert_eq!(decoded.risk_free_rate, Decimal::new(2, 2));
 }
 
@@ -2791,6 +2818,10 @@ fn heterogeneous_backtest_abi_filtering_and_error_kind() {
         transfer_fee_rate: rust_decimal::Decimal::ZERO,
         slippage_bps: rust_decimal::Decimal::ZERO,
         slippage_ticks: 0,
+        etf_slippage_bps: None,
+        etf_slippage_ticks: None,
+        money_market_etf_slippage_bps: None,
+        money_market_etf_slippage_ticks: None,
         risk_free_rate: Decimal::ZERO,
         holdings_attribution: false,
         market_manifest: None,
@@ -2846,6 +2877,10 @@ fn backtest_affinity_fixture() -> RunBacktestRequest {
         transfer_fee_rate: rust_decimal::Decimal::ZERO,
         slippage_bps: rust_decimal::Decimal::ZERO,
         slippage_ticks: 0,
+        etf_slippage_bps: None,
+        etf_slippage_ticks: None,
+        money_market_etf_slippage_bps: None,
+        money_market_etf_slippage_ticks: None,
         risk_free_rate: Decimal::ZERO,
         holdings_attribution: false,
         market_manifest: None,
@@ -3039,6 +3074,10 @@ fn model_attachments_omit_inline_payloads_and_hash_content_not_offset() {
             transfer_fee_rate: Decimal::ZERO,
             slippage_bps: Decimal::ZERO,
             slippage_ticks: 0,
+            etf_slippage_bps: None,
+            etf_slippage_ticks: None,
+            money_market_etf_slippage_bps: None,
+            money_market_etf_slippage_ticks: None,
             risk_free_rate: Decimal::ZERO,
             holdings_attribution: false,
             market_manifest: None,
@@ -3117,6 +3156,10 @@ fn model_attachments_omit_inline_payloads_and_hash_content_not_offset() {
                     transfer_fee_rate: Decimal::ZERO,
                     slippage_bps: Decimal::ZERO,
                     slippage_ticks: 0,
+                    etf_slippage_bps: None,
+                    etf_slippage_ticks: None,
+                    money_market_etf_slippage_bps: None,
+                    money_market_etf_slippage_ticks: None,
                     risk_free_rate: Decimal::ZERO,
                     holdings_attribution: false,
                     market_manifest: None,
@@ -3507,6 +3550,10 @@ fn combine_affinity_scope_tracks_winsor_clip_sigma() {
         transfer_fee_rate: Decimal::ZERO,
         slippage_bps: Decimal::ZERO,
         slippage_ticks: 0,
+        etf_slippage_bps: None,
+        etf_slippage_ticks: None,
+        money_market_etf_slippage_bps: None,
+        money_market_etf_slippage_ticks: None,
         risk_free_rate: Decimal::ZERO,
         holdings_attribution: false,
         market_manifest: None,

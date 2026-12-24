@@ -32,7 +32,14 @@ fn date(value: &str) -> Result<TradeDate> {
         .map_err(|_| JobsError::Invalid(format!("invalid date {value:?}")))
 }
 
-fn cost_parameters(request: &BacktestTaskRequest) -> Result<(Decimal, Decimal)> {
+struct CostParameters {
+    slippage_bps: Decimal,
+    etf_slippage_bps: Option<Decimal>,
+    money_market_etf_slippage_bps: Option<Decimal>,
+    risk_free_rate: Decimal,
+}
+
+fn cost_parameters(request: &BacktestTaskRequest) -> Result<CostParameters> {
     let decimal = |field: &str, raw: Option<&str>| {
         let value = raw.unwrap_or("0").trim();
         if value.contains('_')
@@ -44,19 +51,39 @@ fn cost_parameters(request: &BacktestTaskRequest) -> Result<(Decimal, Decimal)> 
         }
         Decimal::from_str_exact(value).map_err(|_| JobsError::Invalid(format!("invalid {field}")))
     };
-    let bps = decimal("slippage_bps", request.slippage_bps.as_deref())?;
-    let rate = decimal("risk_free_rate", request.risk_free_rate.as_deref())?;
-    if !(Decimal::ZERO..Decimal::from(10_000)).contains(&bps) {
+    let optional_bps = |field: &str, raw: Option<&str>| -> Result<Option<Decimal>> {
+        let Some(value) = raw else {
+            return Ok(None);
+        };
+        let parsed = decimal(field, Some(value))?;
+        if !(Decimal::ZERO..Decimal::from(10_000)).contains(&parsed) {
+            return Err(JobsError::Invalid(format!("{field} must be in [0, 10000)")));
+        }
+        Ok(Some(parsed))
+    };
+    let slippage_bps = decimal("slippage_bps", request.slippage_bps.as_deref())?;
+    let risk_free_rate = decimal("risk_free_rate", request.risk_free_rate.as_deref())?;
+    if !(Decimal::ZERO..Decimal::from(10_000)).contains(&slippage_bps) {
         return Err(JobsError::Invalid(
             "slippage_bps must be in [0, 10000)".into(),
         ));
     }
-    if rate <= -Decimal::ONE {
+    let etf_slippage_bps = optional_bps("etf_slippage_bps", request.etf_slippage_bps.as_deref())?;
+    let money_market_etf_slippage_bps = optional_bps(
+        "money_market_etf_slippage_bps",
+        request.money_market_etf_slippage_bps.as_deref(),
+    )?;
+    if risk_free_rate <= -Decimal::ONE {
         return Err(JobsError::Invalid(
             "risk_free_rate must be greater than -1".into(),
         ));
     }
-    Ok((bps, rate))
+    Ok(CostParameters {
+        slippage_bps,
+        etf_slippage_bps,
+        money_market_etf_slippage_bps,
+        risk_free_rate,
+    })
 }
 
 fn validate_cross_market_request(market: &str, request: &BacktestTaskRequest) -> Result<()> {
@@ -84,6 +111,18 @@ fn validate_cross_market_request(market: &str, request: &BacktestTaskRequest) ->
     }
     if request.future_slippage_ticks.is_some() {
         unsupported.push("future_slippage_ticks");
+    }
+    if request.etf_slippage_bps.is_some() {
+        unsupported.push("etf_slippage_bps");
+    }
+    if request.etf_slippage_ticks.is_some() {
+        unsupported.push("etf_slippage_ticks");
+    }
+    if request.money_market_etf_slippage_bps.is_some() {
+        unsupported.push("money_market_etf_slippage_bps");
+    }
+    if request.money_market_etf_slippage_ticks.is_some() {
+        unsupported.push("money_market_etf_slippage_ticks");
     }
     if !unsupported.is_empty() {
         return Err(JobsError::Invalid(format!(
@@ -307,6 +346,16 @@ fn reconstruct_replay_request(
             slippage_bps: str_field("slippage_bps"),
             slippage_ticks: cfg
                 .get("slippage_ticks")
+                .and_then(serde_json::Value::as_u64)
+                .and_then(|v| u32::try_from(v).ok()),
+            etf_slippage_bps: str_field("etf_slippage_bps"),
+            etf_slippage_ticks: cfg
+                .get("etf_slippage_ticks")
+                .and_then(serde_json::Value::as_u64)
+                .and_then(|v| u32::try_from(v).ok()),
+            money_market_etf_slippage_bps: str_field("money_market_etf_slippage_bps"),
+            money_market_etf_slippage_ticks: cfg
+                .get("money_market_etf_slippage_ticks")
                 .and_then(serde_json::Value::as_u64)
                 .and_then(|v| u32::try_from(v).ok()),
             risk_free_rate: str_field("risk_free_rate"),
@@ -1124,7 +1173,7 @@ impl JobManager {
         include_plugin_bytes: bool,
     ) -> Result<RunBacktestRequest> {
         let request = &task.request;
-        let (slippage_bps, risk_free_rate) = cost_parameters(request)?;
+        let costs = cost_parameters(request)?;
         let study = self
             .factor_service()
             .resolve_study(Some(&task.study_id.to_string()))?;
@@ -1175,9 +1224,13 @@ impl JobManager {
             min_commission: parse(setting(&request.min_commission, "5"))?,
             etf_min_commission: parse(setting(&request.etf_min_commission, "5"))?,
             transfer_fee_rate: parse(setting(&request.transfer_fee_rate, "0.00001"))?,
-            slippage_bps,
+            slippage_bps: costs.slippage_bps,
             slippage_ticks: request.slippage_ticks.unwrap_or_default(),
-            risk_free_rate,
+            etf_slippage_bps: costs.etf_slippage_bps,
+            etf_slippage_ticks: request.etf_slippage_ticks,
+            money_market_etf_slippage_bps: costs.money_market_etf_slippage_bps,
+            money_market_etf_slippage_ticks: request.money_market_etf_slippage_ticks,
+            risk_free_rate: costs.risk_free_rate,
             holdings_attribution: request.holdings_attribution,
             market_manifest: request.phase.as_ref().map(|p| p.manifest_id.clone()),
             max_volume_ratio: parse(setting(&request.max_volume_ratio, "0.10"))?,
@@ -1571,6 +1624,105 @@ mod phase_tests {
         assert!(cm.contains("future_close_yesterday_commission_rate"));
         assert!(cm.contains("future_close_today_commission_rate"));
         assert!(cm.contains("future_maintenance_margin_rate"));
+
+        // Optional ETF / money-market ETF slippage fields are rejected for crypto
+        // and validated in 0..10000 for cn_a.
+        let etf_crypto = BacktestTaskRequest {
+            etf_slippage_bps: Some("1.5".into()),
+            etf_slippage_ticks: Some(1),
+            money_market_etf_slippage_bps: Some("0.1".into()),
+            money_market_etf_slippage_ticks: Some(0),
+            ..BacktestTaskRequest::default()
+        };
+        let cm_etf = validate_cross_market_request("crypto", &etf_crypto)
+            .unwrap_err()
+            .to_string();
+        for field in [
+            "etf_slippage_bps",
+            "etf_slippage_ticks",
+            "money_market_etf_slippage_bps",
+            "money_market_etf_slippage_ticks",
+        ] {
+            assert!(cm_etf.contains(field), "missing {field} in {cm_etf}");
+        }
+        assert!(validate_cross_market_request("cn_a", &etf_crypto).is_ok());
+
+        let costs = cost_parameters(&etf_crypto).unwrap();
+        assert_eq!(
+            costs.etf_slippage_bps,
+            Some(Decimal::from_str_exact("1.5").unwrap())
+        );
+        assert_eq!(
+            costs.money_market_etf_slippage_bps,
+            Some(Decimal::from_str_exact("0.1").unwrap())
+        );
+        for bad in ["-0.1", "10000", "1_0"] {
+            let bad_etf = BacktestTaskRequest {
+                etf_slippage_bps: Some(bad.into()),
+                ..BacktestTaskRequest::default()
+            };
+            assert!(matches!(
+                cost_parameters(&bad_etf),
+                Err(JobsError::Invalid(_))
+            ));
+            let bad_mmf = BacktestTaskRequest {
+                money_market_etf_slippage_bps: Some(bad.into()),
+                ..BacktestTaskRequest::default()
+            };
+            assert!(matches!(
+                cost_parameters(&bad_mmf),
+                Err(JobsError::Invalid(_))
+            ));
+        }
+
+        // reconstruct_replay_request preserves optional ETF slippage from summary config JSON.
+        let dummy_study = StudyRecord {
+            id: 1,
+            is_default: false,
+            market: "cn_a".into(),
+            bar_interval: "1d".into(),
+            fee_bps: 0.0,
+            name: "s".into(),
+            description: String::new(),
+            universe: "all-stock".into(),
+            benchmark: "000300.SH".into(),
+            min_list_days: 0,
+            neutralize: "none".into(),
+            exec_price: "open".into(),
+            ignore_discovery_watermark: false,
+            holdout_policy: qsuite_factor_service::HoldoutCombinePolicy::FrozenLastFold,
+            status: StudyStatus::Active,
+            current_segment_seq: 1,
+            segments: vec![],
+            phases: vec![],
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        let mut run = crate::manager::backtest_report::tests::dummy_run(10, None, None);
+        run.config = serde_json::json!({
+            "slippage_bps": "15",
+            "slippage_ticks": 0,
+            "etf_slippage_bps": "1.5",
+            "etf_slippage_ticks": 1,
+            "money_market_etf_slippage_bps": 0.1,
+            "money_market_etf_slippage_ticks": 0,
+        });
+        let mut replay_src = qsuite_backtest_store::UpstreamReplaySource {
+            run,
+            persisted_request: None,
+        };
+        let replayed = reconstruct_replay_request(&dummy_study, &replay_src);
+        assert_eq!(replayed.etf_slippage_bps.as_deref(), Some("1.5"));
+        assert_eq!(replayed.etf_slippage_ticks, Some(1));
+        assert_eq!(
+            replayed.money_market_etf_slippage_bps.as_deref(),
+            Some("0.1")
+        );
+        assert_eq!(replayed.money_market_etf_slippage_ticks, Some(0));
+        replay_src.run.config = serde_json::json!({});
+        let empty_replayed = reconstruct_replay_request(&dummy_study, &replay_src);
+        assert_eq!(empty_replayed.etf_slippage_bps, None);
+        assert_eq!(empty_replayed.money_market_etf_slippage_ticks, None);
     }
 
     #[test]

@@ -128,6 +128,10 @@ fn config_defaults_and_validation() {
     assert_eq!(config.stamp_duty, StampDutyMode::Historical);
     assert_eq!(config.slippage_bps, Decimal::ZERO);
     assert_eq!(config.slippage_ticks, 0);
+    assert_eq!(config.etf_slippage_bps, None);
+    assert_eq!(config.etf_slippage_ticks, None);
+    assert_eq!(config.money_market_etf_slippage_bps, None);
+    assert_eq!(config.money_market_etf_slippage_ticks, None);
     assert_eq!(config.max_volume_ratio, d("0.10"));
     assert_eq!(config.delist_recovery_ratio, Decimal::ONE);
     assert_eq!(config.log_level, qsuite_strategy_sdk::LogLevel::Info);
@@ -185,6 +189,22 @@ fn config_defaults_and_validation() {
         },
         BacktestConfig {
             slippage_bps: Decimal::from(10_000),
+            ..config.clone()
+        },
+        BacktestConfig {
+            etf_slippage_bps: Some(d("-0.1")),
+            ..config.clone()
+        },
+        BacktestConfig {
+            etf_slippage_bps: Some(Decimal::from(10_000)),
+            ..config.clone()
+        },
+        BacktestConfig {
+            money_market_etf_slippage_bps: Some(d("-0.1")),
+            ..config.clone()
+        },
+        BacktestConfig {
+            money_market_etf_slippage_bps: Some(Decimal::from(10_000)),
             ..config
         },
     ] {
@@ -218,4 +238,40 @@ fn old_run_config_defaults_to_statutory_dividend_tax() {
         serde_json::from_value::<BacktestConfig>(serde_json::to_value(&restored).unwrap()).unwrap(),
         restored
     );
+}
+
+#[test]
+fn optional_etf_slippage_serde_and_report_config_roundtrip() {
+    let default_report = crate::report::report_config(&BacktestConfig::default());
+    for key in [
+        "etf_slippage_bps",
+        "etf_slippage_ticks",
+        "money_market_etf_slippage_bps",
+        "money_market_etf_slippage_ticks",
+    ] {
+        assert!(default_report.get(key).is_none(), "unexpected key {key}");
+    }
+
+    let mut raw = default_report.clone();
+    raw["etf_slippage_bps"] = 2.into();
+    raw["etf_slippage_ticks"] = 1.into();
+    raw["money_market_etf_slippage_bps"] = serde_json::Value::Null;
+    raw["money_market_etf_slippage_ticks"] = serde_json::Value::Null;
+    let parsed: BacktestConfig = serde_json::from_value(raw).unwrap();
+    assert_eq!(parsed.etf_slippage_bps, Some(Decimal::TWO));
+    assert_eq!(parsed.etf_slippage_ticks, Some(1));
+    assert_eq!(parsed.money_market_etf_slippage_bps, None);
+    assert_eq!(parsed.money_market_etf_slippage_ticks, None);
+    parsed.validate().unwrap();
+
+    let with_mmf = BacktestConfig {
+        money_market_etf_slippage_bps: Some(d("0.1")),
+        money_market_etf_slippage_ticks: Some(0),
+        ..parsed
+    };
+    let emitted = crate::report::report_config(&with_mmf);
+    assert_eq!(emitted["etf_slippage_bps"], "2");
+    assert_eq!(emitted["etf_slippage_ticks"], 1);
+    assert_eq!(emitted["money_market_etf_slippage_bps"], "0.1");
+    assert_eq!(emitted["money_market_etf_slippage_ticks"], 0);
 }

@@ -18,6 +18,11 @@ pub(super) const METRICS: [&str; 12] = [
 
 fn warnings(a: &Value, b: &Value) -> Vec<String> {
     let mut warnings = Vec::new();
+    let numeric = |v: &Value| match v {
+        Value::String(s) => decimal_parts(s),
+        Value::Number(n) => decimal_parts(&n.to_string()),
+        _ => None,
+    };
     for field in [
         "slippage_bps",
         "slippage_ticks",
@@ -30,19 +35,31 @@ fn warnings(a: &Value, b: &Value) -> Vec<String> {
             "slippage_limit_policy" | "risk_free_daily_method" => {
                 left.as_str().zip(right.as_str()).map(|(x, y)| x == y)
             }
-            _ => {
-                let numeric = |v: &Value| match v {
-                    Value::String(s) => decimal_parts(s),
-                    Value::Number(n) => decimal_parts(&n.to_string()),
-                    _ => None,
-                };
-                numeric(left).zip(numeric(right)).map(|(x, y)| x == y)
-            }
+            _ => numeric(left).zip(numeric(right)).map(|(x, y)| x == y),
         };
         match same {
             Some(true) => {}
             Some(false) => warnings.push(format!("{field} differs (A={left}, B={right})")),
             None => warnings.push(format!("{field} unknown (A={left}, B={right})")),
+        }
+    }
+    for field in [
+        "etf_slippage_bps",
+        "etf_slippage_ticks",
+        "money_market_etf_slippage_bps",
+        "money_market_etf_slippage_ticks",
+    ] {
+        let (left, right) = (&a[field], &b[field]);
+        match (left.is_null(), right.is_null()) {
+            (true, true) => {}
+            (true, false) | (false, true) => {
+                warnings.push(format!("{field} differs (A={left}, B={right})"));
+            }
+            (false, false) => match numeric(left).zip(numeric(right)).map(|(x, y)| x == y) {
+                Some(true) => {}
+                Some(false) => warnings.push(format!("{field} differs (A={left}, B={right})")),
+                None => warnings.push(format!("{field} unknown (A={left}, B={right})")),
+            },
         }
     }
     warnings
@@ -383,5 +400,44 @@ mod tests {
         assert!(multi_comparison(summaries.clone(), &[1, 2], 99, None).is_err());
         assert!(multi_comparison(summaries.clone(), &[1, 1], 1, None).is_err());
         assert!(multi_comparison(summaries, &[1, 2], 1, Some("bad_metric")).is_err());
+    }
+
+    #[test]
+    fn optional_etf_slippage_warnings_ignore_both_absent_and_flag_mismatch() {
+        let base = json!({"slippage_bps":"15","slippage_ticks":0,"risk_free_rate":"0.02",
+            "slippage_limit_policy":"clamp","risk_free_daily_method":"simple_252"});
+        assert!(warnings(&base, &base).is_empty());
+
+        let mut eq_a = base.clone();
+        let mut eq_b = base.clone();
+        eq_a["etf_slippage_bps"] = json!("1.5");
+        eq_b["etf_slippage_bps"] = json!("1.50");
+        assert!(warnings(&eq_a, &eq_b).is_empty());
+
+        let mut one_set = base.clone();
+        one_set["etf_slippage_bps"] = json!("1.5");
+        let w = warnings(&base, &one_set);
+        assert!(
+            w.iter().any(|m| m.contains("etf_slippage_bps differs")),
+            "{w:?}"
+        );
+
+        let mut diff = eq_a.clone();
+        diff["etf_slippage_bps"] = json!("2.0");
+        let w = warnings(&eq_a, &diff);
+        assert!(
+            w.iter().any(|m| m.contains("etf_slippage_bps differs")),
+            "{w:?}"
+        );
+
+        let mut bad = eq_a.clone();
+        bad["money_market_etf_slippage_bps"] = json!("oops");
+        eq_a["money_market_etf_slippage_bps"] = json!("0.1");
+        let w = warnings(&eq_a, &bad);
+        assert!(
+            w.iter()
+                .any(|m| m.contains("money_market_etf_slippage_bps unknown")),
+            "{w:?}"
+        );
     }
 }

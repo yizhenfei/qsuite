@@ -229,6 +229,10 @@ pub(super) struct SweepSpec {
     pub cash: Option<String>,
     pub slippage_bps: Option<String>,
     pub slippage_ticks: Option<u32>,
+    pub etf_slippage_bps: Option<String>,
+    pub etf_slippage_ticks: Option<u32>,
+    pub money_market_etf_slippage_bps: Option<String>,
+    pub money_market_etf_slippage_ticks: Option<u32>,
     pub risk_free_rate: Option<String>,
     pub holdings_attribution: bool,
     pub grid: Vec<String>,
@@ -457,6 +461,18 @@ pub(super) fn run_sweep(c: &Client, spec: SweepSpec) -> Result<Value> {
         }
         if let Some(v) = spec.slippage_ticks {
             req["slippage_ticks"] = json!(v);
+        }
+        if let Some(v) = &spec.etf_slippage_bps {
+            req["etf_slippage_bps"] = json!(v);
+        }
+        if let Some(v) = spec.etf_slippage_ticks {
+            req["etf_slippage_ticks"] = json!(v);
+        }
+        if let Some(v) = &spec.money_market_etf_slippage_bps {
+            req["money_market_etf_slippage_bps"] = json!(v);
+        }
+        if let Some(v) = spec.money_market_etf_slippage_ticks {
+            req["money_market_etf_slippage_ticks"] = json!(v);
         }
         if let Some(v) = &spec.risk_free_rate {
             req["risk_free_rate"] = json!(v);

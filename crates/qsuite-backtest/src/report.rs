@@ -231,7 +231,7 @@ pub fn report_config(c: &crate::BacktestConfig) -> serde_json::Value {
         StampDutyMode::Historical => json!("Historical"),
         StampDutyMode::Fixed(rate) => json!({"Fixed": rate.to_string()}),
     };
-    json!({
+    let mut out = json!({
         "start_date": c.start_date.to_string(),
         "end_date": c.end_date.to_string(),
         "lookback_days": c.lookback_days,
@@ -252,7 +252,24 @@ pub fn report_config(c: &crate::BacktestConfig) -> serde_json::Value {
         "log_level": if c.log_enabled { format!("{:?}", c.log_level) } else { "Off".into() },
         "risk_free_rate": c.risk_free_rate.to_string(),
         "risk_free_daily_method": c.risk_free_daily_method,
-    })
+    });
+    let obj = out.as_object_mut().expect("report_config is an object");
+    if let Some(bps) = c.etf_slippage_bps {
+        obj.insert("etf_slippage_bps".into(), json!(bps.to_string()));
+    }
+    if let Some(ticks) = c.etf_slippage_ticks {
+        obj.insert("etf_slippage_ticks".into(), json!(ticks));
+    }
+    if let Some(bps) = c.money_market_etf_slippage_bps {
+        obj.insert(
+            "money_market_etf_slippage_bps".into(),
+            json!(bps.to_string()),
+        );
+    }
+    if let Some(ticks) = c.money_market_etf_slippage_ticks {
+        obj.insert("money_market_etf_slippage_ticks".into(), json!(ticks));
+    }
+    out
 }
 
 fn write_summary(result: &BacktestResult, dir: &Path) -> io::Result<()> {
