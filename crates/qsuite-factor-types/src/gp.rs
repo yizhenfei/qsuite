@@ -104,6 +104,7 @@ gp_enum!(
     WindowProbeFailed => "window_probe_failed",
     Gate1Failed => "gate1_failed",
     Gate2Dup => "gate2_dup",
+    QuotaExceeded => "quota_exceeded",
     Accepted => "accepted",
     EvalFailed => "eval_failed",
 );

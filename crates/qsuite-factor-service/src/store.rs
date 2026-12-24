@@ -273,6 +273,13 @@ pub const FACTOR_MIGRATIONS: &[Migration] = &[
         name: "factor_top5_screens",
         sql: include_str!("schema_v32.sql"),
     },
+    Migration {
+        disable_foreign_keys: true,
+        namespace: NAMESPACE,
+        version: 33,
+        name: "gp_elite_quota_exceeded",
+        sql: include_str!("schema_v33.sql"),
+    },
 ];
 
 fn needs_backfill(conn: &Connection) -> Result<bool> {

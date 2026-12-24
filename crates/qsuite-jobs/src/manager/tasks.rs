@@ -1787,8 +1787,12 @@ impl TaskManager {
                 }
                 TaskKind::Gp=>{
                     tx.execute("UPDATE tasks SET stage='gp_seeding', progress_unit='generations', progress_total=?2 WHERE task_id=?1",params![new, old.progress_total])?;
-                    Some("INSERT INTO gp_mining_runs(task_id,mining_arena_id,name,config_hash,config_json,seed_mode,rng_seed,generations_total,generations_completed,population_size,created_at,updated_at)
-                          SELECT ?1,mining_arena_id,name,config_hash,config_json,seed_mode,rng_seed,generations_total,0,population_size,?2,?2 FROM gp_mining_runs WHERE task_id=?3")
+                    if tx.execute("INSERT INTO gp_mining_runs(task_id,mining_arena_id,name,config_hash,config_json,seed_mode,rng_seed,generations_total,generations_completed,population_size,created_at,updated_at)
+                          SELECT ?1,mining_arena_id,name,config_hash,config_json,seed_mode,rng_seed,generations_total,0,population_size,?2,?2 FROM gp_mining_runs WHERE task_id=?3",params![new,stamp,id])?!=1{return Err(conflict(id))}
+                    if matches!(old.status, Failed | Cancelled) {
+                        FactorService::copy_gp_checkpoint_progress_in(tx, id, new)?;
+                    }
+                    None
                 }
                 TaskKind::FactorSet=>{
                     if tx.execute("INSERT INTO study_factor_set_tasks(task_id,study_id,set_id,segment_seq)
@@ -2621,5 +2625,94 @@ mod tests {
                 .and_then(|s| s.payload)
                 .is_none()
         );
+    }
+
+    #[tokio::test]
+    async fn gp_retry_and_resume_failed_preserve_checkpoint_and_progress() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = StorageLayout::new(dir.path().to_path_buf(), PathSource::Cli);
+        let manager = TaskManager::new(crate::JobsConfig::new(layout)).unwrap();
+        let factors = manager.factor_service();
+        let arena = factors
+            .create_mining_arena(qsuite_factor_service::CreateMiningArenaInput {
+                market: "cn_a",
+                bar_interval: "1d",
+                fee_bps: 0.0,
+                name: "gp-resume-arena",
+                description: "",
+                start_date: "2024-01-01",
+                end_date: "2024-12-31",
+                universe: "all-stock",
+                benchmark: "000300.SH",
+                neutralize: "market",
+                exec_price: "open",
+                min_list_days: 0,
+            })
+            .unwrap();
+        let cfg = qsuite_factor_types::gp::GpMineConfig::default();
+        let run = factors
+            .create_gp_mining_run(qsuite_factor_service::CreateGpMiningRunInput {
+                mining_arena_id: arena.id,
+                name: "gp-resume-run",
+                config: &cfg,
+                submitted_by: None,
+            })
+            .unwrap();
+        manager
+            .db_pool()
+            .write_tx(|tx| {
+                qsuite_factor_service::FactorService::record_gp_generation_in(
+                    tx,
+                    run.task_id,
+                    &qsuite_factor_types::gp::GpGenerationSummary {
+                        generation: 0,
+                        evaluated_count: 15,
+                        dedup_skipped_count: 3,
+                        viable_count: 5,
+                        best_fitness: Some(1.4),
+                        best_train_icir: Some(1.1),
+                        median_train_icir: Some(0.5),
+                        mean_ast_nodes: 6.0,
+                        mean_ast_depth: 3.0,
+                        unique_skeletons: 12,
+                        hall_of_fame_count: 4,
+                        elapsed_ms: 40,
+                    },
+                    15,
+                    3,
+                    4,
+                    Some(1.1),
+                )?;
+                tx.execute(
+                    "INSERT INTO task_checkpoints(task_id, schema_version, commit_seq, snapshot_ref, cursor_json, artifact_refs, updated_at)
+                     VALUES(?1, 1, 1, NULL, '{\"gen\":1}', NULL, ?2)",
+                    params![run.task_id, now()],
+                )?;
+                tx.execute(
+                    "UPDATE tasks SET status = 'failed', stage = 'gp_evolving', state_version = 3 WHERE task_id = ?1",
+                    [run.task_id],
+                )?;
+                Ok::<_, JobsError>(())
+            })
+            .unwrap();
+
+        let resumed = manager
+            .resume_range_gp_run_for_actor(
+                &crate::TaskActor::Admin,
+                arena.id.to_string(),
+                run.task_id,
+            )
+            .await
+            .unwrap();
+        assert_ne!(resumed.task_id, run.task_id);
+        assert_eq!(resumed.generations_completed, 1);
+        assert_eq!(resumed.total_evaluated, 15);
+        assert_eq!(resumed.total_dedup_skipped, 3);
+        assert_eq!(resumed.stage.as_deref(), Some("gp_evolving"));
+        let copied_cp = manager
+            .db_pool()
+            .write_tx(|tx| TaskStore::get_checkpoint_in(tx, resumed.task_id))
+            .unwrap();
+        assert!(copied_cp.is_some());
     }
 }

@@ -8061,7 +8061,7 @@ fn shard_checkpoint_persists_fences_epoch_preserves_progress_and_tracks_gc_blobs
 
 #[test]
 fn v27_experiment_assets_tags_archive_and_validate_link() {
-    assert_eq!(CURRENT_DB_VERSION, 32);
+    assert_eq!(CURRENT_DB_VERSION, 33);
     let f = Fixture::empty();
     let s = &f.store;
     let study = s
@@ -12883,7 +12883,7 @@ mod top5_screen {
         db.execute_batch(
             "DROP TRIGGER trg_factors_invalidate_top5_screens;
              DROP TABLE factor_top5_screens;
-             DELETE FROM schema_migrations WHERE namespace='factor' AND version=32;",
+             DELETE FROM schema_migrations WHERE namespace='factor' AND version>=32;",
         )
         .unwrap();
         assert_eq!(factor_version(&db), 31);
@@ -13847,4 +13847,134 @@ fn factor_set_watermark_and_source_filter_serde_validation_and_matrix() {
     .unwrap();
     let diff_plan = s.prepare_factor_set_build(orth_tid).unwrap();
     assert_eq!(diff_plan.valid_include_ids, vec![f_llm_2024]);
+}
+
+#[test]
+fn gp_schema_v33_quota_exceeded_and_copy_checkpoint_progress() {
+    let f = Fixture::new();
+    let s = &f.store;
+    let arena = s
+        .create_mining_arena(CreateMiningArenaInput {
+            market: "cn_a",
+            bar_interval: "1d",
+            fee_bps: 0.0,
+            name: "gp-v33-arena",
+            description: "",
+            universe: "all-stock",
+            benchmark: "000300.SH",
+            min_list_days: 0,
+            neutralize: "market",
+            exec_price: "open",
+            start_date: "2024-01-01",
+            end_date: "2024-12-31",
+        })
+        .unwrap();
+    let cfg = qsuite_factor_types::gp::GpMineConfig::default();
+    let old_run = s
+        .create_gp_mining_run(CreateGpMiningRunInput {
+            mining_arena_id: arena.id,
+            name: "gp-old",
+            config: &cfg,
+            submitted_by: None,
+        })
+        .unwrap();
+    let new_run = s
+        .create_gp_mining_run(CreateGpMiningRunInput {
+            mining_arena_id: arena.id,
+            name: "gp-new",
+            config: &cfg,
+            submitted_by: None,
+        })
+        .unwrap();
+
+    // No checkpoint -> returns false.
+    let copied_empty = s
+        .write_tx(|tx| {
+            FactorService::copy_gp_checkpoint_progress_in(tx, old_run.task_id, new_run.task_id)
+        })
+        .unwrap();
+    assert!(!copied_empty);
+
+    // Record QuotaExceeded elite (requires schema_v33 CHECK constraint).
+    s.write_tx(|tx| {
+        FactorService::record_gp_elite_in(
+            tx,
+            old_run.task_id,
+            InsertGpEliteInput {
+                elite_index: 0,
+                generation_found: 0,
+                factor_id: None,
+                expr_hash: "h-quota",
+                expr_toml: "[steps]\noutput = 'close - open'",
+                parent_factor_ids: &[],
+                ast_nodes: 3,
+                ast_depth: 2,
+                train_icir: Some(1.2),
+                val_icir: Some(0.9),
+                rank_autocorr_1d: Some(0.7),
+                max_range_corr: Some(0.2),
+                outcome: qsuite_factor_types::gp::GpEliteOutcome::QuotaExceeded,
+                diagnostic_json: r#"{"reason":"max_accepted_reached"}"#,
+                elapsed_ms: 0,
+            },
+        )?;
+        FactorService::record_gp_generation_in(
+            tx,
+            old_run.task_id,
+            &qsuite_factor_types::gp::GpGenerationSummary {
+                generation: 0,
+                evaluated_count: 10,
+                dedup_skipped_count: 2,
+                viable_count: 4,
+                best_fitness: Some(1.5),
+                best_train_icir: Some(1.2),
+                median_train_icir: Some(0.4),
+                mean_ast_nodes: 5.0,
+                mean_ast_depth: 3.0,
+                unique_skeletons: 8,
+                hall_of_fame_count: 3,
+                elapsed_ms: 50,
+            },
+            10,
+            2,
+            3,
+            Some(1.2),
+        )?;
+        tx.execute(
+            "INSERT INTO task_checkpoints(task_id, schema_version, commit_seq, snapshot_ref, cursor_json, artifact_refs, updated_at)
+             VALUES(?1, 1, 2, NULL, '{\"gen\":1}', NULL, '2024-01-01T00:00:00Z')",
+            [old_run.task_id],
+        )?;
+        tx.execute(
+            "UPDATE tasks SET stage = 'gp_evolving' WHERE task_id = ?1",
+            [old_run.task_id],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    let old_detail = s
+        .get_gp_mining_run_detail(old_run.task_id, Some(arena.id))
+        .unwrap();
+    assert_eq!(old_detail.elites.len(), 1);
+    assert_eq!(
+        old_detail.elites[0].outcome,
+        qsuite_factor_types::gp::GpEliteOutcome::QuotaExceeded
+    );
+
+    // Copy checkpoint & generation stats to new_run.
+    let copied = s
+        .write_tx(|tx| {
+            FactorService::copy_gp_checkpoint_progress_in(tx, old_run.task_id, new_run.task_id)
+        })
+        .unwrap();
+    assert!(copied);
+    let new_detail = s
+        .get_gp_mining_run_detail(new_run.task_id, Some(arena.id))
+        .unwrap();
+    assert_eq!(new_detail.run.generations_completed, 1);
+    assert_eq!(new_detail.run.total_evaluated, 10);
+    assert_eq!(new_detail.run.total_dedup_skipped, 2);
+    assert_eq!(new_detail.run.stage.as_deref(), Some("gp_evolving"));
+    assert_eq!(new_detail.run.progress_done, 1);
+    assert_eq!(new_detail.generations.len(), 1);
 }

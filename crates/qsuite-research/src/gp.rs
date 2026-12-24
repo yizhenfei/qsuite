@@ -6,7 +6,11 @@ use qsuite_factor_service::{GpMiningRunRecord, InsertGpEliteInput};
 use qsuite_factor_types::gp::{
     GpEliteOutcome, GpFastMetrics, GpLiveProgress, GpMineConfig, GpSeedSource, GpStage,
 };
-use qsuite_gp::{EvalScoreInput, GpEngine, Individual, SeedInput, check_evo_val_gate};
+use qsuite_gp::{
+    EvalScoreInput, GpEngine, GpProbeSample, GpWindowProbeAudit, Individual, SeedInput,
+    check_evo_val_gate, find_single_window_in_expr, rewrite_window_in_expr,
+    select_best_gp_probe_window, should_trigger_gp_window_probe,
+};
 use qsuite_storage::blobs::put_blob;
 use qsuite_worker_proto::{DedupCandidateSpec, ExactDedupBatch};
 use std::collections::{BTreeMap, BTreeSet};
@@ -1222,9 +1226,27 @@ pub fn execute_gp_run(
         checked: qsuite_factor::CheckedFactor,
         expr_toml: String,
         eval_res: qsuite_worker_proto::CandidateEvaluation,
+        from_probe: bool,
+    }
+
+    struct ProbeCandidate<'a> {
+        pos: usize,
+        elite_index: usize,
+        entry: &'a qsuite_gp::ScoredIndividual,
+        val_icir: f64,
+        original_window: i64,
+        original_ic: f64,
+        original_expr_hash: String,
+        original_expr_toml: String,
+        original_diag: String,
+        candidate_windows: Vec<i64>,
+        variants: Vec<(i64, String, usize)>,
     }
 
     let mut gate1_passed: Vec<Gate1Survivor<'_>> = Vec::new();
+    let mut probe_candidates: Vec<ProbeCandidate<'_>> = Vec::new();
+    let mut probe_items: Vec<EvalCandidateItem> = Vec::new();
+    let mut probe_warmup: usize = cand_out.meta.warmup_days;
     for (pos, (elite_index, entry, val_icir)) in survivors.into_iter().enumerate() {
         if stop.load(Ordering::Acquire) {
             return Ok(GpRunOutcome::Cancelled);
@@ -1295,6 +1317,66 @@ pub fn execute_gp_run(
 
         if !eval_res.verdict.passed {
             let diag = finalists.diagnostic(pos, serde_json::json!(eval_res.verdict));
+            let orig_ic = res.raw_rank_ic_mean.or(eval_res.report.rank_ic.mean);
+            let has_blocking = eval_res.verdict.failures.iter().any(|f| {
+                matches!(
+                    f,
+                    qsuite_worker_proto::QualityFailure::LowCoverage
+                        | qsuite_worker_proto::QualityFailure::InsufficientPeriods
+                        | qsuite_worker_proto::QualityFailure::HighExecutionFriction
+                )
+            });
+            if should_trigger_gp_window_probe(
+                eval_res.verdict.passed,
+                has_blocking,
+                orig_ic,
+                &config.quality_gate,
+                &config.window_probe,
+            ) && let Some(orig_w) = find_single_window_in_expr(&entry.individual.expr)
+            {
+                let mut cand_windows: Vec<i64> = config
+                    .window_probe
+                    .grid
+                    .iter()
+                    .copied()
+                    .filter(|&w| w > 0 && w != orig_w)
+                    .collect();
+                cand_windows.sort_unstable();
+                cand_windows.dedup();
+                if !cand_windows.is_empty() {
+                    let mut variants = Vec::with_capacity(cand_windows.len());
+                    for &w in &cand_windows {
+                        let rewritten = rewrite_window_in_expr(&entry.individual.expr, w);
+                        let toml_str = rewritten.to_expr_toml();
+                        let key_id = probe_items.len();
+                        let w_usize = usize::try_from(w).unwrap_or(0);
+                        probe_warmup = probe_warmup.max(w_usize.saturating_add(20));
+                        probe_items.push(EvalCandidateItem {
+                            key_id,
+                            candidate_index: key_id,
+                            expr_toml: toml_str.clone(),
+                            unflipped_toml: None,
+                        });
+                        variants.push((w, toml_str, key_id));
+                    }
+                    if !variants.is_empty() {
+                        probe_candidates.push(ProbeCandidate {
+                            pos,
+                            elite_index,
+                            entry,
+                            val_icir,
+                            original_window: orig_w,
+                            original_ic: orig_ic.unwrap_or(0.0),
+                            original_expr_hash: checked.expr_hash.clone(),
+                            original_expr_toml: res.expr_toml.clone(),
+                            original_diag: diag,
+                            candidate_windows: cand_windows,
+                            variants,
+                        });
+                        continue;
+                    }
+                }
+            }
             store.write_tx(|tx| {
                 FactorService::save_rejected_candidate_in(
                     tx,
@@ -1373,7 +1455,200 @@ pub fn execute_gp_run(
             checked,
             expr_toml: res.expr_toml,
             eval_res,
+            from_probe: false,
         });
+    }
+
+    // Step 9: Optional batched window_probe for single-window elites near Gate 1 threshold.
+    let mut probe_blobs: Vec<u8> = Vec::new();
+    if !probe_candidates.is_empty() && !probe_items.is_empty() {
+        let probe_req = EvalCandidatesBatch {
+            eval: full_eval.clone(),
+            fp: fp_cfg.clone(),
+            quality_gate: config.quality_gate.clone(),
+            warmup_days: probe_warmup,
+            probe: true,
+            extra_fields: Vec::new(),
+            items: probe_items,
+        };
+        let ComputeResponse::CandidatesEvaluated(probe_out) = compute(
+            backend,
+            ComputeRequest::EvalCandidates(probe_req),
+            Some(stop),
+        )?
+        else {
+            return Err(invalid("expected CandidatesEvaluated for window_probe"));
+        };
+        probe_blobs = probe_out.blobs;
+        let mut probe_by_key: BTreeMap<usize, EvalCandidateResult> = probe_out
+            .items
+            .into_iter()
+            .map(|it| (it.key_id, it))
+            .collect();
+        let market = range
+            .market
+            .parse::<MarketDomain>()
+            .map_err(|e| invalid(e.to_string()))?;
+        for pc in probe_candidates {
+            if stop.load(Ordering::Acquire) {
+                return Ok(GpRunOutcome::Cancelled);
+            }
+            let mut samples = vec![GpProbeSample {
+                window: pc.original_window,
+                raw_rank_ic_mean: pc.original_ic,
+                passed: false,
+                fitness: f64::NEG_INFINITY,
+                two_sided_turnover: f64::INFINITY,
+            }];
+            let mut tested_windows = Vec::new();
+            let mut passed_evals: BTreeMap<
+                i64,
+                (String, qsuite_worker_proto::CandidateEvaluation),
+            > = BTreeMap::new();
+            for (w, _toml, key_id) in &pc.variants {
+                let Some(p_res) = probe_by_key.remove(key_id) else {
+                    continue;
+                };
+                match p_res.evaluation {
+                    Ok(None) => {
+                        tested_windows.push(*w);
+                        samples.push(GpProbeSample {
+                            window: *w,
+                            raw_rank_ic_mean: p_res.raw_rank_ic_mean.unwrap_or(0.0),
+                            passed: false,
+                            fitness: f64::NEG_INFINITY,
+                            two_sided_turnover: f64::INFINITY,
+                        });
+                    }
+                    Ok(Some(ev)) => {
+                        tested_windows.push(*w);
+                        let ic = p_res
+                            .raw_rank_ic_mean
+                            .or(ev.report.rank_ic.mean)
+                            .unwrap_or(0.0);
+                        samples.push(GpProbeSample {
+                            window: *w,
+                            raw_rank_ic_mean: ic,
+                            passed: ev.verdict.passed,
+                            fitness: ev.report.portfolio.fitness.unwrap_or(f64::NEG_INFINITY),
+                            two_sided_turnover: ev
+                                .report
+                                .portfolio
+                                .two_sided_turnover
+                                .unwrap_or(f64::INFINITY),
+                        });
+                        if ev.verdict.passed {
+                            passed_evals.insert(*w, (p_res.expr_toml, ev));
+                        }
+                    }
+                    Err(_) => {}
+                }
+            }
+            let selected = select_best_gp_probe_window(
+                &samples,
+                pc.original_window,
+                &config.quality_gate,
+                &config.window_probe,
+            );
+            if let Some(best_w) = selected
+                && let Some((win_toml, win_ev)) = passed_evals.remove(&best_w)
+            {
+                let spec = FactorSpec::parse_toml(&win_toml).map_err(|e| invalid(e.to_string()))?;
+                let checked =
+                    check_factor_for_market(&spec, market).map_err(|e| invalid(e.to_string()))?;
+                let existing_fid = store
+                    .check_expr_presence(market, &checked)
+                    .map(|o| o.map(|m| m.factor_id))?;
+                if let Some(fid) = existing_fid
+                    && existing_in_arena.contains(&fid)
+                {
+                    store.write_tx(|tx| {
+                        FactorService::record_gp_elite_in(
+                            tx,
+                            run_id,
+                            InsertGpEliteInput {
+                                elite_index: pc.elite_index,
+                                generation_found: pc.entry.individual.generation_found,
+                                factor_id: Some(fid),
+                                expr_hash: &checked.expr_hash,
+                                expr_toml: &win_toml,
+                                parent_factor_ids: &pc.entry.individual.ancestors,
+                                ast_nodes: pc.entry.individual.ast_nodes,
+                                ast_depth: pc.entry.individual.ast_depth,
+                                train_icir: pc.entry.train_icir,
+                                val_icir: Some(pc.val_icir),
+                                rank_autocorr_1d: pc.entry.rank_autocorr_1d,
+                                max_range_corr: Some(pc.entry.max_range_corr),
+                                outcome: GpEliteOutcome::HashDup,
+                                diagnostic_json: "{}",
+                                elapsed_ms: 0,
+                            },
+                        )
+                    })?;
+                    continue;
+                }
+                gate1_passed.push(Gate1Survivor {
+                    pos: pc.pos,
+                    elite_index: pc.elite_index,
+                    entry: pc.entry,
+                    val_icir: pc.val_icir,
+                    checked,
+                    expr_toml: win_toml,
+                    eval_res: win_ev,
+                    from_probe: true,
+                });
+            } else {
+                let audit = GpWindowProbeAudit {
+                    original_window: pc.original_window,
+                    selected_window: None,
+                    candidate_windows: pc.candidate_windows,
+                    tested_windows,
+                };
+                let diag = serde_json::json!({
+                    "window_probe": audit,
+                    "gate1": serde_json::from_str::<serde_json::Value>(&pc.original_diag)
+                        .unwrap_or(serde_json::Value::Null),
+                })
+                .to_string();
+                let compiled = qsuite_factor::compile_expr(market, &pc.original_expr_toml)
+                    .map_err(FactorServiceError::Factor)?;
+                store.write_tx(|tx| {
+                    FactorService::save_rejected_candidate_in(
+                        tx,
+                        qsuite_factor_service::SaveArenaRejectionCmd {
+                            arena_id: range.id,
+                            checked: &compiled,
+                            origin: qsuite_factor_service::ArenaRejectionOrigin::Gp,
+                            source_model: Some("stgp"),
+                            hypothesis: None,
+                            reason: qsuite_factor_service::ArenaRejectReason::QualityFailed,
+                            summary_json: &diag,
+                        },
+                    )?;
+                    FactorService::record_gp_elite_in(
+                        tx,
+                        run_id,
+                        InsertGpEliteInput {
+                            elite_index: pc.elite_index,
+                            generation_found: pc.entry.individual.generation_found,
+                            factor_id: None,
+                            expr_hash: &pc.original_expr_hash,
+                            expr_toml: &pc.original_expr_toml,
+                            parent_factor_ids: &pc.entry.individual.ancestors,
+                            ast_nodes: pc.entry.individual.ast_nodes,
+                            ast_depth: pc.entry.individual.ast_depth,
+                            train_icir: pc.entry.train_icir,
+                            val_icir: Some(pc.val_icir),
+                            rank_autocorr_1d: pc.entry.rank_autocorr_1d,
+                            max_range_corr: Some(pc.entry.max_range_corr),
+                            outcome: GpEliteOutcome::WindowProbeFailed,
+                            diagnostic_json: &diag,
+                            elapsed_ms: 0,
+                        },
+                    )
+                })?;
+            }
+        }
     }
 
     // Gate 2: coarse fingerprint screening + exact rank correlation dedup against range & intra-batch survivors.
@@ -1393,12 +1668,13 @@ pub fn execute_gp_run(
         let mut cand_pos_map: Vec<usize> = Vec::new();
         for (idx, item) in gate1_passed.iter().enumerate() {
             if let Some(fp) = item.eval_res.fingerprint.clone() {
+                let blob_src = if item.from_probe {
+                    &probe_blobs
+                } else {
+                    &cand_out.blobs
+                };
                 // Negative candidate IDs distinguish intra-batch matches from positive DB factor IDs.
-                screen_candidates.push(ScreenCandidate::new(
-                    -(1 + idx as i64),
-                    fp,
-                    &cand_out.blobs,
-                )?);
+                screen_candidates.push(ScreenCandidate::new(-(1 + idx as i64), fp, blob_src)?);
                 cand_pos_map.push(item.pos);
             }
         }
@@ -1450,7 +1726,7 @@ pub fn execute_gp_run(
                     eval: full_eval.clone(),
                     fp: fp_cfg.clone(),
                     dedup_gate,
-                    warmup_days: cand_out.meta.warmup_days,
+                    warmup_days: probe_warmup,
                     panel_scope: cand_out.meta.panel_scope.clone(),
                     candidates,
                     historical_factors,
@@ -1490,6 +1766,7 @@ pub fn execute_gp_run(
             checked,
             expr_toml,
             eval_res,
+            from_probe: _,
         } = item;
 
         if accepted_count >= config.evolution.max_accepted {
@@ -1510,7 +1787,7 @@ pub fn execute_gp_run(
                         val_icir: Some(val_icir),
                         rank_autocorr_1d: entry.rank_autocorr_1d,
                         max_range_corr: Some(entry.max_range_corr),
-                        outcome: GpEliteOutcome::Gate1Failed,
+                        outcome: GpEliteOutcome::QuotaExceeded,
                         diagnostic_json: &finalists
                             .diagnostic(pos, serde_json::json!({"reason":"max_accepted_reached"})),
                         elapsed_ms: 0,

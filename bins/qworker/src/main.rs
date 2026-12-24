@@ -290,6 +290,47 @@ fn encode_worker_response(
     })
 }
 
+fn response_panel_scope(result: &Result<ComputeResponse, ProtoError>) -> Option<&str> {
+    match result {
+        Ok(ComputeResponse::CombinePrepared(out)) => Some(&out.panel_scope),
+        Ok(ComputeResponse::CombineShardCompleted(out)) => Some(&out.panel_scope),
+        Ok(ComputeResponse::CombineCompleted(out)) => Some(&out.panel_scope),
+        Ok(ComputeResponse::CombineEvaluated(out)) => Some(&out.panel_scope),
+        Ok(ComputeResponse::CurationPrepared(out)) => {
+            out.stock.as_ref().and_then(|s| s.panel_scope.as_deref())
+        }
+        Ok(ComputeResponse::CurationInspected(out)) => Some(&out.meta.panel_scope),
+        Ok(ComputeResponse::SeedEvalPrepared(out)) => Some(&out.panel_scope),
+        Ok(ComputeResponse::BacktestCompleted(out)) => Some(&out.panel_scope),
+        Ok(ComputeResponse::FactorScoresExported(out)) => Some(&out.panel_scope),
+        Ok(ComputeResponse::SeedsEvaluated(out)) => Some(&out.panel_scope),
+        Ok(ComputeResponse::CandidatesEvaluated(out)) => Some(&out.meta.panel_scope),
+        Ok(ComputeResponse::GpBatchEvaluated(out)) => Some(&out.meta.panel_scope),
+        Ok(
+            ComputeResponse::FingerprintsComputed(out)
+            | ComputeResponse::FingerprintsRefreshed(out),
+        ) => Some(&out.meta.panel_scope),
+        _ => None,
+    }
+}
+
+#[test]
+fn response_panel_scope_registers_gp_batch_evaluated() {
+    let out = ComputeResponse::GpBatchEvaluated(EvalGpBatchOutput {
+        meta: ContextMeta {
+            warmup_days: 0,
+            fp_config_hash: "h".into(),
+            panel_scope: "gp-scope-1".into(),
+            expected_dims: (1, 1),
+        },
+        items: Vec::new(),
+        perf: Default::default(),
+        batch: Default::default(),
+        blobs: Vec::new(),
+    });
+    assert_eq!(response_panel_scope(&Ok(out)), Some("gp-scope-1"));
+}
+
 #[test]
 fn encode_worker_response_converts_encode_error_to_per_request_failure() {
     let bad = ComputeResponse::GpBatchEvaluated(EvalGpBatchOutput {
@@ -614,29 +655,9 @@ impl Worker {
         }
         {
             let mut warm = self.warm.lock().unwrap();
-            let scope = match &result {
-                Ok(ComputeResponse::CombinePrepared(out)) => Some(&out.panel_scope),
-                Ok(ComputeResponse::CombineShardCompleted(out)) => Some(&out.panel_scope),
-                Ok(ComputeResponse::CombineCompleted(out)) => Some(&out.panel_scope),
-                Ok(ComputeResponse::CombineEvaluated(out)) => Some(&out.panel_scope),
-                Ok(ComputeResponse::CurationPrepared(out)) => {
-                    out.stock.as_ref().and_then(|s| s.panel_scope.as_ref())
-                }
-                Ok(ComputeResponse::CurationInspected(out)) => Some(&out.meta.panel_scope),
-                Ok(ComputeResponse::SeedEvalPrepared(out)) => Some(&out.panel_scope),
-                Ok(ComputeResponse::BacktestCompleted(out)) => Some(&out.panel_scope),
-                Ok(ComputeResponse::FactorScoresExported(out)) => Some(&out.panel_scope),
-                Ok(ComputeResponse::SeedsEvaluated(out)) => Some(&out.panel_scope),
-                Ok(ComputeResponse::CandidatesEvaluated(out)) => Some(&out.meta.panel_scope),
-                Ok(
-                    ComputeResponse::FingerprintsComputed(out)
-                    | ComputeResponse::FingerprintsRefreshed(out),
-                ) => Some(&out.meta.panel_scope),
-                _ => None,
-            };
-            if let Some(scope) = scope {
+            if let Some(scope) = response_panel_scope(&result) {
                 warm.retain(|s| s != scope);
-                warm.insert(0, scope.clone());
+                warm.insert(0, scope.to_owned());
                 warm.truncate(32)
             }
         }
