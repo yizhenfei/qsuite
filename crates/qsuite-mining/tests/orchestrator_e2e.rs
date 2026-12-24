@@ -1810,7 +1810,9 @@ fn oriented_twins_reuse_the_global_factor_and_archive_each_arena_eval() {
         if expected == MiningOutcome::QualityFailed {
             cfg.quality_gate.min_fitness = 1_000_000.0;
         }
-        let provider = MockProvider::new([json!({"candidates": [candidate(raw, &[])]})]);
+        let mut proposal = candidate(raw, &[]);
+        proposal["name"] = json!(format!("signal_{name}"));
+        let provider = MockProvider::new([json!({"candidates": [proposal]})]);
         let mut trace = Trace::default();
         let run = MineOrchestrator::new(
             &store,
@@ -1841,6 +1843,7 @@ fn oriented_twins_reuse_the_global_factor_and_archive_each_arena_eval() {
         assert_eq!(page.items.len(), 1);
         let factor = &page.items[0];
         assert_eq!(attempts[0].factor_id, Some(factor.factor_id));
+        assert_eq!(factor.name.as_deref(), Some("signal_a"));
         assert_eq!(
             factor.status,
             if accepted {

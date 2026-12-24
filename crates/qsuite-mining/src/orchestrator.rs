@@ -1756,7 +1756,7 @@ impl<'a> MineOrchestrator<'a> {
                             return Ok(AtomicProcessOutcome::GenerationMismatch);
                         }
                     }
-                    let factor_id = if persist {
+                    let (factor_id, proposed_name) = if persist {
                         let market = session
                             .market
                             .parse::<qsuite_core::MarketDomain>()
@@ -1860,9 +1860,10 @@ impl<'a> MineOrchestrator<'a> {
                                 status_note: None,
                             },
                         )?;
-                        Some(saved.factor.id)
+                        let name = candidate.name.as_deref().filter(|_| !saved.reused_existing);
+                        (Some(saved.factor.id), name)
                     } else {
-                        None
+                        (None, None)
                     };
                     let mut replaced_expr = false;
                     let (outcome, detail, feedback_outcome, accepted) =
@@ -1874,7 +1875,7 @@ impl<'a> MineOrchestrator<'a> {
                                 id,
                                 MiningArenaFactorStatus::Accepted,
                                 None,
-                                candidate.name.as_deref(),
+                                proposed_name,
                             )?;
                             if let Some((old, _)) = conflict {
                                 MiningArenaService::update_factor_status_in(
@@ -1902,7 +1903,7 @@ impl<'a> MineOrchestrator<'a> {
                                     id,
                                     MiningArenaFactorStatus::Rejected,
                                     Some(&format!("dup of #{old} (corr={corr:.3})")),
-                                    candidate.name.as_deref(),
+                                    proposed_name,
                                 )?;
                             }
                             let feedback =
@@ -1921,7 +1922,7 @@ impl<'a> MineOrchestrator<'a> {
                                     id,
                                     MiningArenaFactorStatus::Rejected,
                                     None,
-                                    candidate.name.as_deref(),
+                                    proposed_name,
                                 )?;
                             }
                             let detail = json!({

@@ -285,11 +285,19 @@ pub(crate) fn create_factor_in(
         }
     };
 
-    if let FactorDefinition::Expr { checked, .. } = &cmd.definition {
-        checked
-            .spec
-            .reject_builtin_shadowing(cmd.market)
-            .map_err(FactorServiceError::Factor)?;
+    if let FactorDefinition::Expr { checked, .. } = &cmd.definition
+        && let Err(error) = checked.spec.reject_builtin_shadowing(cmd.market)
+    {
+        // A local name in a stored program may predate a newly introduced field.
+        // Only allow replay of that exact immutable source during mined reuse.
+        let replay = arena_end.is_some()
+            && cmd.on_duplicate == DuplicatePolicy::ReuseOriented
+            && tx.prepare_cached(
+                "SELECT 1 FROM factors WHERE market=?1 AND kind='expr' AND expr_hash=?2 AND expr_toml=?3",
+            )?.exists(params![market_str, checked.expr_hash, checked.expr_toml])?;
+        if !replay {
+            return Err(FactorServiceError::Factor(error));
+        }
     }
 
     // Validate parents & parent watermark bound.

@@ -12707,6 +12707,62 @@ fn time_series_arena_eval_and_standalone_gru_paths() {
 }
 
 #[test]
+fn mined_reuse_can_replay_only_the_stored_source_with_a_legacy_local_name() {
+    let fixture = Fixture::empty();
+    let svc = &fixture.store;
+    let arena = test_range(svc, "legacy");
+    let market = qsuite_core::MarketDomain::CnA;
+    let create = |checked: &qsuite_factor::CheckedFactor| {
+        svc.create_factor(CreateFactorCmd {
+            market,
+            name: None,
+            description: None,
+            definition: FactorDefinition::Expr {
+                checked,
+                parents: &[],
+            },
+            origin: FactorCreateOrigin::Mined {
+                source: MinedFactorSource::Llm,
+                source_model: None,
+                arena_id: arena.id,
+            },
+            on_duplicate: DuplicatePolicy::ReuseOriented,
+        })
+    };
+    let legacy =
+        qsuite_factor::compile_expr(market, "[steps]\nid_vol = 'close'\noutput = 'id_vol'")
+            .unwrap();
+    assert!(matches!(
+        create(&legacy),
+        Err(FactorServiceError::Factor(_))
+    ));
+    let valid = qsuite_factor::compile_expr(market, "[steps]\noutput = 'close'").unwrap();
+    let CreateFactorOutcome::Created { factor } = create(&valid).unwrap() else {
+        panic!("expected a new factor");
+    };
+    // Simulate an expression written before id_vol became a built-in field.
+    svc.write_tx(|tx| {
+        tx.execute(
+            "UPDATE factors SET expr_toml=?1, expr_hash=?2 WHERE id=?3",
+            rusqlite::params![legacy.expr_toml, legacy.expr_hash, factor.id],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    let twin = qsuite_factor::compile_expr(market, "[steps]\noutput = '-neg(close)'").unwrap();
+    let stored = svc.stored_equivalent_expr(&twin).unwrap().unwrap();
+    assert!(matches!(create(&stored).unwrap(),
+        CreateFactorOutcome::ReusedExisting { factor: reused, .. } if reused.id == factor.id));
+    let edited =
+        qsuite_factor::compile_expr(market, &format!("{}\n# edited", legacy.expr_toml)).unwrap();
+    assert_eq!(edited.expr_hash, legacy.expr_hash);
+    assert!(matches!(
+        create(&edited),
+        Err(FactorServiceError::Factor(_))
+    ));
+}
+
+#[test]
 fn create_factor_enforces_market_scoped_builtin_shadowing_guard() {
     let fixture = Fixture::empty();
     let svc = &fixture.store;
