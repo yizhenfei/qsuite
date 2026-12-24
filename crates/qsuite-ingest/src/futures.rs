@@ -75,7 +75,11 @@ fn fut_daily_slices(cutoff: TradeDate) -> Vec<DailySliceSpec> {
 }
 
 fn mapping_key(product: FutureProduct, year: i32) -> String {
-    format!("futures/{FUT_MAPPING_API}/{product}/{year}")
+    let stem = product
+        .tushare_continuous_code()
+        .strip_suffix(".CFX")
+        .unwrap_or(product.as_str());
+    format!("futures/{FUT_MAPPING_API}/{stem}/{year}")
 }
 
 fn row_decimal(row: Row<'_>, field: &str) -> Option<Decimal> {
@@ -564,7 +568,9 @@ mod tests {
                             ["IFL.CFX", "IFL", "CFFEX", "沪深300主力", "IF", 300, "指数点", 300, "指数点", "20100416", "20991231", "20991231"],
                             ["TS2406.CFX", "TS2406", "CFFEX", "2年国债2406", "TS", 2000000, "手", 1, "元", "20230911", "20240614", "20240619"],
                             ["T2406.CFX", "T2406", "CFFEX", "10年国债2406", "T", 1000000, "手", 1, "元", "20230911", "20240614", "20240619"],
-                            ["TL.CFX", "TL", "CFFEX", "30年国债主力", "TL", 1000000, "手", 1, "元", "20230421", "20991231", "20991231"],
+                            ["TL2406.CFX", "TL2406", "CFFEX", "30年国债2406", "TL", 1000000, "手", 1, "元", "20230911", "20240614", "20240619"],
+                            ["TL.CFX", "TL", "CFFEX", "10年国债当季连续", "T", 1000000, "手", 1, "元", "20150320", "20991231", "20991231"],
+                            ["TL0.CFX", "TL0", "CFFEX", "30年国债主力", "TL", 1000000, "手", 1, "元", "20230421", "20991231", "20991231"],
                             ["CU2406.SHF", "CU2406", "SHFE", "沪铜2406", "CU", 5, "吨", 5, "元/吨", "20230616", "20240617", "20240621"],
                         ],
                         "has_more": false,
@@ -644,6 +650,34 @@ mod tests {
                                 48000,
                                 4997520.0,
                                 91000
+                            ],
+                            [
+                                "TL2406.CFX",
+                                "20240506",
+                                106.5,
+                                106.5,
+                                106.6,
+                                106.9,
+                                106.4,
+                                106.8,
+                                106.78,
+                                25000,
+                                2669500.0,
+                                55000
+                            ],
+                            [
+                                "TL2406.CFX",
+                                "20240507",
+                                106.8,
+                                106.78,
+                                106.8,
+                                107.1,
+                                106.7,
+                                107.02,
+                                107.01,
+                                26000,
+                                2782260.0,
+                                56000
                             ] // Note: TS2406.CFX is omitted on 20240507 to exercise zero-trade ffill!
                         ])
                     } else {
@@ -676,6 +710,13 @@ mod tests {
                             ["T.CFX", "20240506", "T2406.CFX"],
                             ["T.CFX", "20240507", "T2406.CFX"],
                         ])
+                    } else if ts_code == "TL0.CFX" && start.starts_with("2024") {
+                        json!([
+                            ["TL0.CFX", "20240506", "TL2406.CFX"],
+                            ["TL0.CFX", "20240507", "TL2406.CFX"],
+                        ])
+                    } else if ts_code == "TL.CFX" {
+                        panic!("must not query TL.CFX (10Y front-quarter continuous) for 30Y TL");
                     } else {
                         json!([])
                     };
@@ -732,7 +773,7 @@ mod tests {
         assert!(manifest.tables.future_dominant.is_some());
 
         let contracts = store.read_future_contract().unwrap();
-        assert_eq!(contracts.len(), 3);
+        assert_eq!(contracts.len(), 4);
         assert_eq!(contracts[0].contract_id.to_string(), "IF2406.CCFX");
         assert_eq!(contracts[0].multiplier, 300);
         assert_eq!(
@@ -750,8 +791,13 @@ mod tests {
         assert_eq!(contracts[2].tick_size, "0.0050".parse::<Decimal>().unwrap());
         assert_eq!(contracts[2].underlying_index, None);
 
+        assert_eq!(contracts[3].contract_id.to_string(), "TL2406.CCFX");
+        assert_eq!(contracts[3].multiplier, 10_000);
+        assert_eq!(contracts[3].tick_size, "0.0100".parse::<Decimal>().unwrap());
+        assert_eq!(contracts[3].underlying_index, None);
+
         let bars = store.read_future_daily_bar_year(2024).unwrap();
-        assert_eq!(bars.len(), 6);
+        assert_eq!(bars.len(), 8);
         let if_d1 = bars
             .iter()
             .find(|b| b.contract_id.to_string() == "IF2406.CCFX" && b.trade_date == d1)
@@ -797,10 +843,16 @@ mod tests {
         assert_eq!(ts_d2.open_interest, 12000);
 
         let dom = store.read_future_dominant().unwrap();
-        assert_eq!(dom.len(), 6);
+        assert_eq!(dom.len(), 8);
         assert_eq!(dom[0].dominant_contract_id.to_string(), "IF2406.CCFX");
         assert_eq!(dom[2].dominant_contract_id.to_string(), "TS2406.CCFX");
         assert_eq!(dom[4].dominant_contract_id.to_string(), "T2406.CCFX");
+        assert_eq!(dom[6].dominant_contract_id.to_string(), "TL2406.CCFX");
+        assert!(
+            cache
+                .data_path("tushare/futures/fut_mapping/TL0/2024.done.json")
+                .is_file()
+        );
 
         let report = store
             .verify_all_report_with_options(VerifyOptions::default())

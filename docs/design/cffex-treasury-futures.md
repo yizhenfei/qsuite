@@ -29,7 +29,7 @@
 | `Ts` | `"TS"` | 2年期国债期货 | `2018-08-17` | `"TS.CFX"` | `None` | `20_000` | `0.0020` | `0.005`（±0.5%） |
 | `Tf` | `"TF"` | 5年期国债期货 | `2013-09-06` | `"TF.CFX"` | `None` | `10_000` | `0.0050` | `0.012`（±1.2%） |
 | `T` | `"T"` | 10年期国债期货 | `2015-03-20` | `"T.CFX"` | `None` | `10_000` | `0.0050` | `0.020`（±2.0%） |
-| `Tl` | `"TL"` | 30年期国债期货 | `2023-04-21` | `"TL.CFX"` | `None` | `10_000` | `0.0100` | `0.035`（±3.5%） |
+| `Tl` | `"TL"` | 30年期国债期货 | `2023-04-21` | `"TL0.CFX"`（注：Tushare 历史上将 `"TL.CFX"` 分配给 10 年期当季连续 `fut_code='T'`，30 年期主连实为 `"TL0.CFX"`） | `None` | `10_000` | `0.0100` | `0.035`（±3.5%） |
 
 ### 2.2 `FutureContractId` 与通用限价带公式
 - **`FutureContractId::parse_stem`**：仅接受总长度 `5` 或 `6` 的 ASCII 词干，按 `split = stem.len() - 4` 切分为 `product_str = &stem[..split]`（长度 `1` 或 `2`）与 `yymm = &stem[split..]`（严格 4 位 ASCII 数字且月份 `01..=12`）。所有 Tushare 主连/次主连虚拟代码（`T.CFX`、`TL.CFX`、`TLL.CFX`、`TL1.CFX`、`TSL.CFX`、`IFL1.CFX` 等）均被确定性拒绝。
@@ -47,7 +47,7 @@
 
 ## 4. Tushare 采集与离线构建清洗规则（`qsuite-ingest`）
 
-1. **原始缓存复用与增量主连拉取**：保留 `futures/fut_basic` 与 `futures/fut_daily/{YYYY-MM-h1|h2}` 缓存键不变，已冻结切片零重抓；按各品种 `launch_date().year()..=cutoff.year()` 增量抓取 `futures/fut_mapping/{TS,TF,T,TL}/{year}`。
+1. **原始缓存复用与增量主连拉取**：保留 `futures/fut_basic` 与 `futures/fut_daily/{YYYY-MM-h1|h2}` 缓存键不变，已冻结切片零重抓；按各品种主连词干 `launch_date().year()..=cutoff.year()` 增量抓取 `futures/fut_mapping/{TS,TF,T,TL0}/{year}`。
 2. **合约乘数规范化**：对国债期货品种（`product.is_treasury()`）或源端 `multiplier == product.default_multiplier() * 100`（Tushare 面值口径 `2,000,000 / 1,000,000`）统一归一化为每百元报价点值乘数 `20,000 / 10,000`。
 3. **远月零成交清洗与单合约缺行补齐**：
    - `pre_settle` 缺失时按 `pre_close -> open -> close -> settle` 依次回退并记录 `fut_daily_pre_settle_fallback`。
