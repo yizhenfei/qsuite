@@ -476,7 +476,9 @@ impl FutureAccount {
                     Some((c, b)) => (b.settle, c.tick_size, b.limit_down, b.limit_up),
                     None => (
                         pos.last_price,
-                        Decimal::new(2, 1),
+                        market
+                            .future_contract_core(sym)
+                            .map_or(Decimal::new(2, 1), |c| c.tick_size),
                         Decimal::ZERO,
                         pos.last_price * Decimal::from(2),
                     ),

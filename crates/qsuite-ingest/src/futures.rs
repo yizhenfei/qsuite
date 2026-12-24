@@ -1,11 +1,11 @@
-//! Tushare Pro ingestion for CFFEX equity index futures (`IF`, `IH`, `IC`, `IM`).
+//! Tushare Pro ingestion for CFFEX financial futures (`IF`, `IH`, `IC`, `IM`, `TS`, `TF`, `T`, `TL`).
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::Utc;
 use qsuite_core::{
     Decimal, FutureContract, FutureContractId, FutureDailyBar, FutureDominant, FutureProduct,
-    PRICE_SCALE, TradeDate, cffex_index_future_limits, parse_decimal_flexible, round_half_up,
+    PRICE_SCALE, TradeDate, cffex_future_limits, parse_decimal_flexible, round_half_up,
 };
 use qsuite_store::{DataStore, Manifest};
 use serde_json::{Map, json};
@@ -35,8 +35,16 @@ struct DailySliceSpec {
     frozen: bool,
 }
 
+fn earliest_cffex_launch() -> TradeDate {
+    FutureProduct::ALL
+        .into_iter()
+        .map(FutureProduct::launch_date)
+        .min()
+        .expect("non-empty FutureProduct::ALL")
+}
+
 fn fut_daily_slices(cutoff: TradeDate) -> Vec<DailySliceSpec> {
-    let launch = FutureProduct::If.launch_date();
+    let launch = earliest_cffex_launch();
     if cutoff < launch {
         return Vec::new();
     }
@@ -111,7 +119,7 @@ pub fn fetch(
     progress: impl FnMut(FetchProgress),
 ) -> Result<(), IngestError> {
     let cutoff = options.cutoff;
-    let first_year = FutureProduct::If.launch_date().year();
+    let first_year = earliest_cffex_launch().year();
     let mut slices = vec![FetchSlice {
         key: FUT_BASIC_KEY.into(),
         api: FUT_BASIC_API,
@@ -174,7 +182,7 @@ pub fn stage(
     let calendar = store.read_trading_calendar()?;
     let cache = RawCache::new(store.raw_dir());
 
-    // 1. Parse fut_basic contracts (filtered strictly to IF/IH/IC/IM).
+    // 1. Parse fut_basic contracts (filtered strictly to IF/IH/IC/IM/TS/TF/T/TL).
     let mut contract_map: BTreeMap<FutureContractId, FutureContract> = BTreeMap::new();
     read_pages(&cache, FUT_BASIC_KEY, |page| {
         for values in &page.items {
@@ -208,14 +216,22 @@ pub fn stage(
             if list_date > delist_date {
                 continue;
             }
-            let multiplier = row_decimal(row, "multiplier")
-                .and_then(|v| {
-                    let r = round_half_up(v, 0).ok()?;
-                    let n = r.mantissa().checked_div(10_i128.pow(r.scale()))?;
-                    i32::try_from(n).ok()
-                })
-                .filter(|&m| m > 0)
-                .unwrap_or_else(|| product.default_multiplier());
+            // Tushare fut_basic reports face value (2,000,000 / 1,000,000) in `multiplier` for
+            // treasury bond futures whereas `fut_daily` quotes prices per 100 CNY face value.
+            // Normalize treasury products to per-quoted-point CNY multiplier (20,000 / 10,000).
+            let default_mult = product.default_multiplier();
+            let multiplier = if product.is_treasury() {
+                default_mult
+            } else {
+                row_decimal(row, "multiplier")
+                    .and_then(|v| {
+                        let r = round_half_up(v, 0).ok()?;
+                        let n = r.mantissa().checked_div(10_i128.pow(r.scale()))?;
+                        i32::try_from(n).ok()
+                    })
+                    .filter(|&m| m > 0)
+                    .unwrap_or(default_mult)
+            };
             let name = row
                 .text("name")
                 .map(str::trim)
@@ -245,6 +261,7 @@ pub fn stage(
     let mut year_maps: BTreeMap<i32, BTreeMap<(TradeDate, FutureContractId), FutureDailyBar>> =
         BTreeMap::new();
     let mut bar_keys: BTreeSet<(FutureContractId, TradeDate)> = BTreeSet::new();
+    let mut active_cffex_dates: BTreeSet<TradeDate> = BTreeSet::new();
     for spec in fut_daily_slices(cutoff) {
         read_pages(&cache, &spec.key, |page| {
             for values in &page.items {
@@ -271,34 +288,72 @@ pub fn stage(
                 }) else {
                     continue;
                 };
-                let Some(pre_settle) = parse_positive_decimal(row, "pre_settle", PRICE_SCALE)
-                else {
-                    continue;
-                };
-                let pre_close =
-                    parse_positive_decimal(row, "pre_close", PRICE_SCALE).unwrap_or(pre_settle);
-                let (Some(open), Some(high), Some(low), Some(close)) = (
-                    parse_positive_decimal(row, "open", PRICE_SCALE),
-                    parse_positive_decimal(row, "high", PRICE_SCALE),
-                    parse_positive_decimal(row, "low", PRICE_SCALE),
-                    parse_positive_decimal(row, "close", PRICE_SCALE),
-                ) else {
-                    continue;
-                };
-                let settle = match parse_positive_decimal(row, "settle", PRICE_SCALE) {
-                    Some(settle) => settle,
+                let pre_settle_opt = parse_positive_decimal(row, "pre_settle", PRICE_SCALE);
+                let pre_close_opt = parse_positive_decimal(row, "pre_close", PRICE_SCALE);
+                let open_opt = parse_positive_decimal(row, "open", PRICE_SCALE);
+                let high_opt = parse_positive_decimal(row, "high", PRICE_SCALE);
+                let low_opt = parse_positive_decimal(row, "low", PRICE_SCALE);
+                let close_opt = parse_positive_decimal(row, "close", PRICE_SCALE);
+                let settle_opt = parse_positive_decimal(row, "settle", PRICE_SCALE);
+
+                let pre_settle = match pre_settle_opt {
+                    Some(ps) => ps,
                     None => {
+                        let Some(fallback) =
+                            pre_close_opt.or(open_opt).or(close_opt).or(settle_opt)
+                        else {
+                            continue;
+                        };
                         audit.record(AuditEvent::SpecialRuleApplied {
                             entity: FUT_DAILY_API.into(),
                             key: format!("{contract_id}/{trade_date}"),
-                            rule: "fut_daily_settle_fallback_close".into(),
+                            rule: "fut_daily_pre_settle_fallback".into(),
                             detail: format!(
-                                "missing settle in fut_daily; fell back to close={close}"
+                                "missing pre_settle in fut_daily; fell back to {fallback}"
                             ),
                         })?;
-                        close
+                        fallback
                     }
                 };
+                let pre_close = pre_close_opt.unwrap_or(pre_settle);
+                let (open, high, low, close, settle) =
+                    if let (Some(open), Some(high), Some(low), Some(close)) =
+                        (open_opt, high_opt, low_opt, close_opt)
+                    {
+                        let settle = match settle_opt {
+                            Some(settle) => settle,
+                            None => {
+                                audit.record(AuditEvent::SpecialRuleApplied {
+                                    entity: FUT_DAILY_API.into(),
+                                    key: format!("{contract_id}/{trade_date}"),
+                                    rule: "fut_daily_settle_fallback_close".into(),
+                                    detail: format!(
+                                        "missing settle in fut_daily; fell back to close={close}"
+                                    ),
+                                })?;
+                                close
+                            }
+                        };
+                        (open, high, low, close, settle)
+                    } else {
+                        // Illiquid / zero-volume contract day (common on back-month or delivery-month
+                        // treasury bond futures): CFFEX publishes settlement price while OHLC is null.
+                        let ref_px = close_opt.or(settle_opt).unwrap_or(pre_settle);
+                        let close = close_opt.unwrap_or(ref_px);
+                        let open = open_opt.unwrap_or(close);
+                        let high = high_opt.unwrap_or(close).max(open).max(close);
+                        let low = low_opt.unwrap_or(close).min(open).min(close);
+                        let settle = settle_opt.unwrap_or(close);
+                        audit.record(AuditEvent::SpecialRuleApplied {
+                            entity: FUT_DAILY_API.into(),
+                            key: format!("{contract_id}/{trade_date}"),
+                            rule: "fut_daily_null_ohlc_fallback".into(),
+                            detail: format!(
+                                "null OHLC on illiquid fut_daily row; filled from settle={settle}"
+                            ),
+                        })?;
+                        (open, high, low, close, settle)
+                    };
                 let volume = parse_nonneg_i64(row, "vol");
                 let open_interest = parse_nonneg_i64(row, "oi");
                 // Tushare fut_daily reports `amount` in 10,000 CNY (万元).
@@ -311,14 +366,19 @@ pub fn stage(
                     })
                     .unwrap_or(Decimal::ZERO);
                 warnings.record(audit, FUT_DAILY_API, format!("{contract_id}/{trade_date}"))?;
-                let (up, down) = cffex_index_future_limits(pre_settle, contract.tick_size)?;
-                // Widen synthetic ±10% band on extreme historical limit days so real OHLC stays valid.
+                let (up, down) = cffex_future_limits(
+                    pre_settle,
+                    contract.product.default_price_limit_ratio(),
+                    contract.tick_size,
+                )?;
+                // Widen synthetic limit band on listing double-limit days or historical rule changes so real OHLC stays valid.
                 let mut limit_up = up.max(high);
                 let mut limit_down = down.min(low);
                 limit_up.rescale(PRICE_SCALE);
                 limit_down.rescale(PRICE_SCALE);
                 let high = high.max(open).max(close);
                 let low = low.min(open).min(close);
+                active_cffex_dates.insert(trade_date);
                 bar_keys.insert((contract_id, trade_date));
                 year_maps.entry(spec.year).or_default().insert(
                     (trade_date, contract_id),
@@ -343,6 +403,67 @@ pub fn stage(
             Ok(())
         })?;
     }
+
+    // Forward-fill zero-volume contract days omitted by Tushare when CFFEX traded normally on `d`.
+    // Never synthesizes on dates without any CFFEX `fut_daily` rows, preserving missing-slice checks.
+    let cal_dates = calendar.dates();
+    for contract in &contracts {
+        let start = contract.list_date;
+        let end = cutoff.min(contract.delist_date);
+        if start > end {
+            continue;
+        }
+        let lo = cal_dates.partition_point(|&d| d < start);
+        let hi = cal_dates.partition_point(|&d| d <= end);
+        let mut last_state: Option<(Decimal, i64)> = None;
+        for &d in &cal_dates[lo..hi] {
+            if let Some(existing) = year_maps
+                .get(&d.year())
+                .and_then(|m| m.get(&(d, contract.contract_id)))
+            {
+                last_state = Some((existing.settle, existing.open_interest));
+                continue;
+            }
+            if active_cffex_dates.contains(&d)
+                && let Some((prev_settle, prev_oi)) = last_state
+            {
+                let (limit_up, limit_down) = cffex_future_limits(
+                    prev_settle,
+                    contract.product.default_price_limit_ratio(),
+                    contract.tick_size,
+                )?;
+                audit.record(AuditEvent::SpecialRuleApplied {
+                    entity: FUT_DAILY_API.into(),
+                    key: format!("{}/{d}", contract.contract_id),
+                    rule: "fut_daily_missing_contract_day_ffill".into(),
+                    detail: format!(
+                        "omitted zero-trade contract row on active CFFEX date; forward-filled settle={prev_settle}"
+                    ),
+                })?;
+                bar_keys.insert((contract.contract_id, d));
+                year_maps.entry(d.year()).or_default().insert(
+                    (d, contract.contract_id),
+                    FutureDailyBar {
+                        contract_id: contract.contract_id,
+                        trade_date: d,
+                        pre_close: prev_settle,
+                        pre_settle: prev_settle,
+                        open: prev_settle,
+                        high: prev_settle,
+                        low: prev_settle,
+                        close: prev_settle,
+                        settle: prev_settle,
+                        volume: 0,
+                        amount: Decimal::ZERO,
+                        open_interest: prev_oi,
+                        limit_up,
+                        limit_down,
+                    },
+                );
+            }
+        }
+    }
+
     let bars_by_year: BTreeMap<i32, Vec<FutureDailyBar>> = year_maps
         .into_iter()
         .filter(|(_, m)| !m.is_empty())
@@ -441,7 +562,10 @@ mod tests {
                         "items": [
                             ["IF2406.CFX", "IF2406", "CFFEX", "沪深300股指2406", "IF", 300, "指数点", 300, "指数点", "20231023", "20240621", "20240621"],
                             ["IFL.CFX", "IFL", "CFFEX", "沪深300主力", "IF", 300, "指数点", 300, "指数点", "20100416", "20991231", "20991231"],
-                            ["T2406.CFX", "T2406", "CFFEX", "10年国债2406", "T", 10000, "元", 10000, "元", "20230911", "20240614", "20240614"],
+                            ["TS2406.CFX", "TS2406", "CFFEX", "2年国债2406", "TS", 2000000, "手", 1, "元", "20230911", "20240614", "20240619"],
+                            ["T2406.CFX", "T2406", "CFFEX", "10年国债2406", "T", 1000000, "手", 1, "元", "20230911", "20240614", "20240619"],
+                            ["TL.CFX", "TL", "CFFEX", "30年国债主力", "TL", 1000000, "手", 1, "元", "20230421", "20991231", "20991231"],
+                            ["CU2406.SHF", "CU2406", "SHFE", "沪铜2406", "CU", 5, "吨", 5, "元/吨", "20230616", "20240617", "20240621"],
                         ],
                         "has_more": false,
                     }
@@ -473,10 +597,25 @@ mod tests {
                                 104.2,
                                 103.9,
                                 104.1,
-                                104.05,
+                                104.055,
                                 50000,
-                                520000.0,
+                                5202750.0,
                                 90000
+                            ],
+                            [
+                                // Zero-volume day with null OHLC and null pre_settle on TS2406.
+                                "TS2406.CFX",
+                                "20240506",
+                                101.8,
+                                null,
+                                null,
+                                null,
+                                null,
+                                null,
+                                101.812,
+                                0,
+                                0.0,
+                                12000
                             ],
                             [
                                 "IF2406.CFX",
@@ -492,6 +631,20 @@ mod tests {
                                 2100000.0,
                                 46000
                             ],
+                            [
+                                "T2406.CFX",
+                                "20240507",
+                                104.1,
+                                104.055,
+                                104.06,
+                                104.15,
+                                104.01,
+                                104.12,
+                                104.115,
+                                48000,
+                                4997520.0,
+                                91000
+                            ] // Note: TS2406.CFX is omitted on 20240507 to exercise zero-trade ffill!
                         ])
                     } else {
                         json!([])
@@ -512,6 +665,16 @@ mod tests {
                         json!([
                             ["IF.CFX", "20240506", "IF2406.CFX"],
                             ["IF.CFX", "20240507", "IF2406.CFX"],
+                        ])
+                    } else if ts_code == "TS.CFX" && start.starts_with("2024") {
+                        json!([
+                            ["TS.CFX", "20240506", "TS2406.CFX"],
+                            ["TS.CFX", "20240507", "TS2406.CFX"],
+                        ])
+                    } else if ts_code == "T.CFX" && start.starts_with("2024") {
+                        json!([
+                            ["T.CFX", "20240506", "T2406.CFX"],
+                            ["T.CFX", "20240507", "T2406.CFX"],
                         ])
                     } else {
                         json!([])
@@ -535,7 +698,7 @@ mod tests {
     }
 
     #[test]
-    fn fetch_build_and_verify_filters_normalizes_and_converts_amount() {
+    fn fetch_build_and_verify_handles_index_and_treasury_futures_end_to_end() {
         let dir = tempfile::tempdir().unwrap();
         let store = DataStore::new(dir.path());
         let d1: TradeDate = "2024-05-06".parse().unwrap();
@@ -561,33 +724,83 @@ mod tests {
         fetch(&mut client, &cache, options, |_| {}).unwrap();
 
         let mut audit = AuditLog::create(&store.logs_dir(), "futures-test").unwrap();
+        let audit_path = audit.path().to_path_buf();
         let manifest = build(&store, d2, &mut audit).unwrap();
+        drop(audit);
         assert!(manifest.tables.future_contract.is_some());
         assert!(manifest.tables.future_daily_bar.is_some());
         assert!(manifest.tables.future_dominant.is_some());
 
         let contracts = store.read_future_contract().unwrap();
-        assert_eq!(contracts.len(), 1);
+        assert_eq!(contracts.len(), 3);
         assert_eq!(contracts[0].contract_id.to_string(), "IF2406.CCFX");
         assert_eq!(contracts[0].multiplier, 300);
+        assert_eq!(
+            contracts[0].underlying_index,
+            Some("000300.SH".parse().unwrap())
+        );
+
+        assert_eq!(contracts[1].contract_id.to_string(), "TS2406.CCFX");
+        assert_eq!(contracts[1].multiplier, 20_000);
+        assert_eq!(contracts[1].tick_size, "0.0020".parse::<Decimal>().unwrap());
+        assert_eq!(contracts[1].underlying_index, None);
+
+        assert_eq!(contracts[2].contract_id.to_string(), "T2406.CCFX");
+        assert_eq!(contracts[2].multiplier, 10_000);
+        assert_eq!(contracts[2].tick_size, "0.0050".parse::<Decimal>().unwrap());
+        assert_eq!(contracts[2].underlying_index, None);
 
         let bars = store.read_future_daily_bar_year(2024).unwrap();
-        assert_eq!(bars.len(), 2);
+        assert_eq!(bars.len(), 6);
+        let if_d1 = bars
+            .iter()
+            .find(|b| b.contract_id.to_string() == "IF2406.CCFX" && b.trade_date == d1)
+            .unwrap();
         // pre_close fell back to pre_settle on day 1; amount converted from 万元 to 元.
-        assert_eq!(bars[0].pre_close, "3500.0000".parse::<Decimal>().unwrap());
-        assert_eq!(
-            bars[0].amount,
-            "13098765000.0000".parse::<Decimal>().unwrap()
-        );
-        assert_eq!(bars[0].volume, 12345);
-        assert_eq!(bars[0].open_interest, 45678);
+        assert_eq!(if_d1.pre_close, "3500.0000".parse::<Decimal>().unwrap());
+        assert_eq!(if_d1.amount, "13098765000.0000".parse::<Decimal>().unwrap());
+        assert_eq!(if_d1.volume, 12345);
+        assert_eq!(if_d1.open_interest, 45678);
+
+        let if_d2 = bars
+            .iter()
+            .find(|b| b.contract_id.to_string() == "IF2406.CCFX" && b.trade_date == d2)
+            .unwrap();
         // Extreme day 2 widened limits to include actual high/low.
-        assert_eq!(bars[1].limit_up, "3950.0000".parse::<Decimal>().unwrap());
-        assert_eq!(bars[1].limit_down, "3100.0000".parse::<Decimal>().unwrap());
+        assert_eq!(if_d2.limit_up, "3950.0000".parse::<Decimal>().unwrap());
+        assert_eq!(if_d2.limit_down, "3100.0000".parse::<Decimal>().unwrap());
+
+        // 10Y Treasury (T2406) uses ±2% statutory limit rounded inward to 0.005 tick.
+        let t_d1 = bars
+            .iter()
+            .find(|b| b.contract_id.to_string() == "T2406.CCFX" && b.trade_date == d1)
+            .unwrap();
+        assert_eq!(t_d1.settle, "104.0550".parse::<Decimal>().unwrap());
+        assert_eq!(t_d1.limit_up, "106.0800".parse::<Decimal>().unwrap());
+        assert_eq!(t_d1.limit_down, "101.9200".parse::<Decimal>().unwrap());
+
+        // 2Y Treasury (TS2406) day 1 filled null OHLC from settle; day 2 forward-filled omitted row.
+        let ts_d1 = bars
+            .iter()
+            .find(|b| b.contract_id.to_string() == "TS2406.CCFX" && b.trade_date == d1)
+            .unwrap();
+        assert_eq!(ts_d1.pre_settle, "101.8000".parse::<Decimal>().unwrap());
+        assert_eq!(ts_d1.open, "101.8120".parse::<Decimal>().unwrap());
+        assert_eq!(ts_d1.settle, "101.8120".parse::<Decimal>().unwrap());
+
+        let ts_d2 = bars
+            .iter()
+            .find(|b| b.contract_id.to_string() == "TS2406.CCFX" && b.trade_date == d2)
+            .unwrap();
+        assert_eq!(ts_d2.settle, "101.8120".parse::<Decimal>().unwrap());
+        assert_eq!(ts_d2.volume, 0);
+        assert_eq!(ts_d2.open_interest, 12000);
 
         let dom = store.read_future_dominant().unwrap();
-        assert_eq!(dom.len(), 2);
+        assert_eq!(dom.len(), 6);
         assert_eq!(dom[0].dominant_contract_id.to_string(), "IF2406.CCFX");
+        assert_eq!(dom[2].dominant_contract_id.to_string(), "TS2406.CCFX");
+        assert_eq!(dom[4].dominant_contract_id.to_string(), "T2406.CCFX");
 
         let report = store
             .verify_all_report_with_options(VerifyOptions::default())
@@ -606,6 +819,10 @@ mod tests {
                 .data_path("tushare/futures/fut_daily/2024-05-h1.done.json")
                 .is_file()
         );
+        let audit_text = std::fs::read_to_string(audit_path).unwrap();
+        assert!(audit_text.contains("fut_daily_pre_settle_fallback"));
+        assert!(audit_text.contains("fut_daily_null_ohlc_fallback"));
+        assert!(audit_text.contains("fut_daily_missing_contract_day_ffill"));
     }
 
     #[test]

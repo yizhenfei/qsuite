@@ -1935,9 +1935,44 @@ fn abi_v5_future_orders_mock_subportfolios_and_phase_masks() {
     {
         let ic = InitContext::new(&mut ctx);
         assert_eq!(ic.subportfolios().len(), 2);
-        assert!(ic.future_info(if_sym).is_some());
+        let if_info = ic.future_info(if_sym).unwrap();
+        assert_eq!(if_info.underlying_index_opt(), Some(idx_sym));
+        assert!(!idx_sym.is_none());
+        assert!(idx_sym.is_some());
         assert_eq!(ic.dominant_future(FutureProduct::If), Some(if_sym));
     }
+
+    // Exercise Symbol::NONE and treasury FutureProduct metadata / underlying_index_opt().
+    assert!(Symbol::NONE.is_none());
+    assert!(!Symbol::NONE.is_some());
+    assert_eq!(Symbol::NONE.as_str(), "");
+    for (p, code, is_eq) in [
+        (FutureProduct::If, "IF", true),
+        (FutureProduct::Ih, "IH", true),
+        (FutureProduct::Ic, "IC", true),
+        (FutureProduct::Im, "IM", true),
+        (FutureProduct::Ts, "TS", false),
+        (FutureProduct::Tf, "TF", false),
+        (FutureProduct::T, "T", false),
+        (FutureProduct::Tl, "TL", false),
+    ] {
+        assert_eq!(p.as_str(), code);
+        assert_eq!(p.to_string(), code);
+        assert_eq!(p.is_equity_index(), is_eq);
+        assert_eq!(p.is_treasury(), !is_eq);
+    }
+    let t_sym = Symbol::from_str("T2406.CCFX");
+    let t_info = FutureInfoView {
+        symbol: t_sym,
+        product: FutureProduct::T,
+        underlying_index: Symbol::NONE,
+        multiplier: 10_000,
+        tick_size: Price::cny_raw(50),
+        list_date: d0,
+        delist_date: DateInt::from_ymd(2024, 6, 14).unwrap(),
+        last_delivery_date: DateInt::from_ymd(2024, 6, 19).unwrap(),
+    };
+    assert_eq!(t_info.underlying_index_opt(), None);
 
     // Exercise FfiContext transfer_cash through HostVTable.
     let mut test_ctx = TestContext::default();

@@ -1,4 +1,4 @@
-//! Parquet storage, validation, and cross-table invariants for CFFEX index futures tables.
+//! Parquet storage, validation, and cross-table invariants for CFFEX financial futures tables.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
@@ -11,7 +11,7 @@ use qsuite_core::{
     PRICE_SCALE, TradeDate, TradingCalendar, round_half_up,
 };
 
-use crate::security_info::{column, read_rows, write_columns};
+use crate::security_info::{column, optional, read_rows, read_rows_with_schemas, write_columns};
 use crate::{ManifestTables, StoreError, VerifyOptions, VerifyReport};
 
 pub const FUTURE_CONTRACT_TABLE_STEM: &str = "future_contract";
@@ -62,11 +62,11 @@ fn check_strictly_sorted<K: Ord>(
 // future_contract
 // =============================================================================
 
-fn future_contract_schema() -> Schema {
+fn future_contract_schema(nullable_underlying: bool) -> Schema {
     Schema::new(vec![
         Field::new("contract_id", DataType::Utf8, false),
         Field::new("product", DataType::Utf8, false),
-        Field::new("underlying_index", DataType::Utf8, false),
+        Field::new("underlying_index", DataType::Utf8, nullable_underlying),
         Field::new("name", DataType::Utf8, false),
         Field::new("multiplier", DataType::Int32, false),
         Field::new(
@@ -94,7 +94,7 @@ pub fn validate_future_contract_table(rows: &[FutureContract]) -> Result<(), Sto
         }
         if row.underlying_index != row.product.underlying_index() {
             return Err(invariant(format!(
-                "future_contract {}: underlying_index {} mismatches product {}",
+                "future_contract {}: underlying_index {:?} mismatches product {}",
                 row.contract_id, row.underlying_index, row.product
             )));
         }
@@ -131,13 +131,17 @@ pub fn write_future_contract_parquet(
     rows: &[FutureContract],
 ) -> Result<(), StoreError> {
     validate_future_contract_table(rows)?;
-    let schema = future_contract_schema();
+    let schema = future_contract_schema(true);
     let tick_values: Result<Vec<i128>, _> = rows
         .iter()
         .map(|r| decimal_to_i128(r.tick_size, PRICE_SCALE, PRICE_PRECISION))
         .collect();
     let tick_arr = Decimal128Array::from_iter_values(tick_values?)
         .with_precision_and_scale(PRICE_PRECISION, PRICE_SCALE as i8)?;
+    let underlying_strings: Vec<Option<String>> = rows
+        .iter()
+        .map(|r| r.underlying_index.map(|u| u.to_string()))
+        .collect();
     let cols: Vec<ArrayRef> = vec![
         Arc::new(StringArray::from_iter_values(
             rows.iter().map(|r| r.contract_id.to_string()),
@@ -145,8 +149,8 @@ pub fn write_future_contract_parquet(
         Arc::new(StringArray::from_iter_values(
             rows.iter().map(|r| r.product.as_parquet_str()),
         )),
-        Arc::new(StringArray::from_iter_values(
-            rows.iter().map(|r| r.underlying_index.to_string()),
+        Arc::new(StringArray::from_iter(
+            underlying_strings.iter().map(Option::as_deref),
         )),
         Arc::new(StringArray::from_iter_values(
             rows.iter().map(|r| r.name.as_str()),
@@ -169,9 +173,9 @@ pub fn write_future_contract_parquet(
 }
 
 pub fn read_future_contract_parquet(path: &Path) -> Result<Vec<FutureContract>, StoreError> {
-    read_rows(
+    read_rows_with_schemas(
         path,
-        future_contract_schema(),
+        &[future_contract_schema(true), future_contract_schema(false)],
         |batch, rows| {
             let contract_ids = column::<StringArray>(batch, "contract_id")?;
             let products = column::<StringArray>(batch, "product")?;
@@ -187,7 +191,7 @@ pub fn read_future_contract_parquet(path: &Path) -> Result<Vec<FutureContract>, 
                 rows.push(FutureContract {
                     contract_id: contract_ids.value(i).parse()?,
                     product: FutureProduct::from_parquet_str(products.value(i))?,
-                    underlying_index: underlyings.value(i).parse()?,
+                    underlying_index: optional(underlyings, i).map(str::parse).transpose()?,
                     name: names.value(i).to_owned(),
                     multiplier: multipliers.value(i),
                     tick_size: i128_to_decimal(ticks.value(i), PRICE_SCALE),
@@ -721,5 +725,46 @@ pub(crate) fn verify_futures(
                 report.check(FUTURE_DOMINANT_TABLE_STEM, "coverage", cov_res);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_future_contract_accepts_legacy_non_nullable_underlying_schema() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("legacy_future_contract.parquet");
+        let cid: FutureContractId = "IF2406.CCFX".parse().unwrap();
+        let idx = FutureProduct::If.underlying_index().unwrap();
+        let list_date: TradeDate = "2023-10-23".parse().unwrap();
+        let delist_date: TradeDate = "2024-06-21".parse().unwrap();
+        let tick_arr = Decimal128Array::from_iter_values([2000_i128])
+            .with_precision_and_scale(PRICE_PRECISION, PRICE_SCALE as i8)
+            .unwrap();
+        let cols: Vec<ArrayRef> = vec![
+            Arc::new(StringArray::from_iter_values([cid.to_string()])),
+            Arc::new(StringArray::from_iter_values(["IF"])),
+            Arc::new(StringArray::from_iter_values([idx.to_string()])),
+            Arc::new(StringArray::from_iter_values(["沪深300股指2406"])),
+            Arc::new(Int32Array::from_iter_values([300])),
+            Arc::new(tick_arr),
+            Arc::new(Date32Array::from_iter_values(
+                [list_date.days_since_epoch()],
+            )),
+            Arc::new(Date32Array::from_iter_values([
+                delist_date.days_since_epoch()
+            ])),
+            Arc::new(Date32Array::from_iter_values([
+                delist_date.days_since_epoch()
+            ])),
+        ];
+        write_columns(&path, future_contract_schema(false), cols).unwrap();
+
+        let rows = read_future_contract_parquet(&path).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].contract_id, cid);
+        assert_eq!(rows[0].underlying_index, Some(idx));
     }
 }

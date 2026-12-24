@@ -246,6 +246,21 @@ impl AbiLayout for Symbol {
 }
 
 impl Symbol {
+    /// Empty sentinel symbol (`len == 0`), e.g. for physical-basket treasury bond futures
+    /// whose `FutureInfoView::underlying_index` has no cash equity index.
+    pub const NONE: Self = Self {
+        bytes: [0; 24],
+        len: 0,
+    };
+
+    pub const fn is_none(&self) -> bool {
+        self.len == 0
+    }
+
+    pub const fn is_some(&self) -> bool {
+        self.len > 0
+    }
+
     #[expect(clippy::should_implement_trait)]
     pub fn from_str(text: &str) -> Self {
         Self::parse(text).expect("invalid symbol")
@@ -432,7 +447,10 @@ abi_enums! {
     enum FeeType { Stock = 1, Etf = 2, MoneyMarketEtf = 3, CryptoSpot = 4, CryptoPerp = 5, IndexFuture = 6 }
     enum TradeStatus { Trading = 1, Suspended = 2, Halted = 3 }
     enum RiskStatus { Normal = 0, St = 1, Delisting = 2 }
-    enum FutureProduct { If = 1, Ih = 2, Ic = 3, Im = 4 }
+    enum FutureProduct {
+        If = 1, Ih = 2, Ic = 3, Im = 4,
+        Ts = 5, Tf = 6, T = 7, Tl = 8,
+    }
     enum SubPortfolioKind { Stock = 1, IndexFutures = 2 }
     enum PositionSide { Long = 0, Short = 1 }
     enum PositionEffect { Auto = 0, Open = 1, Close = 2, CloseToday = 3, CloseYesterday = 4 }
@@ -451,6 +469,35 @@ impl Currency {
 }
 
 impl fmt::Display for Currency {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FutureProduct {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::If => "IF",
+            Self::Ih => "IH",
+            Self::Ic => "IC",
+            Self::Im => "IM",
+            Self::Ts => "TS",
+            Self::Tf => "TF",
+            Self::T => "T",
+            Self::Tl => "TL",
+        }
+    }
+
+    pub const fn is_equity_index(self) -> bool {
+        matches!(self, Self::If | Self::Ih | Self::Ic | Self::Im)
+    }
+
+    pub const fn is_treasury(self) -> bool {
+        matches!(self, Self::Ts | Self::Tf | Self::T | Self::Tl)
+    }
+}
+
+impl fmt::Display for FutureProduct {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
     }
@@ -1154,6 +1201,18 @@ abi_structs! {
         total_qty: Qty, yesterday_qty: Qty, today_qty: Qty, multiplier: i32,
         avg_open_price: Price, pre_settle: Price, last_price: Price,
         notional_value: Money, margin_used: Money, unrealized_pnl: Money,
+    }
+}
+
+impl FutureInfoView {
+    /// Returns `Some(underlying_index)` for equity index futures, or `None` when
+    /// `underlying_index == Symbol::NONE` (physical-basket treasury bond futures).
+    pub const fn underlying_index_opt(&self) -> Option<Symbol> {
+        if self.underlying_index.is_none() {
+            None
+        } else {
+            Some(self.underlying_index)
+        }
     }
 }
 

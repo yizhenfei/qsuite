@@ -1475,3 +1475,154 @@ fn dual_subportfolio_stock_plus_futures_computes_capacity_wan_and_routes_rebalan
     let attr = res.holdings_attribution.expect("holdings_attribution");
     assert!(attr.capacity_wan.is_some());
 }
+
+#[test]
+fn treasury_bond_futures_mtm_dominant_and_null_underlying_index() {
+    let d0 = day("2024-05-06");
+    let d1 = day("2024-05-07");
+    let dates = [d0, d1];
+    let contracts = [
+        if_contract("TS2406.CCFX", "2023-09-11", "2024-06-14"),
+        if_contract("TF2406.CCFX", "2023-09-11", "2024-06-14"),
+        if_contract("T2406.CCFX", "2023-09-11", "2024-06-14"),
+        if_contract("TL2406.CCFX", "2023-09-11", "2024-06-14"),
+    ];
+    let mut bars = BTreeMap::new();
+    bars.insert(
+        2024,
+        vec![
+            fbar(
+                "TS2406.CCFX",
+                d0,
+                "101.8000",
+                "101.8100",
+                "101.8200",
+                "101.8160",
+                ("101.2920", "102.3080"),
+            ),
+            fbar(
+                "T2406.CCFX",
+                d0,
+                "104.0000",
+                "104.0000",
+                "104.0800",
+                "104.0550",
+                ("101.9200", "106.0800"),
+            ),
+            fbar(
+                "TS2406.CCFX",
+                d1,
+                "101.8160",
+                "101.8200",
+                "101.8400",
+                "101.8360",
+                ("101.3080", "102.3240"),
+            ),
+            fbar(
+                "T2406.CCFX",
+                d1,
+                "104.0550",
+                "104.0600",
+                "104.1200",
+                "104.1050",
+                ("101.9750", "106.1350"),
+            ),
+        ],
+    );
+    let dominant = [
+        FutureDominant {
+            product: FutureProduct::Ts,
+            trade_date: d0,
+            dominant_contract_id: "TS2406.CCFX".parse().unwrap(),
+        },
+        FutureDominant {
+            product: FutureProduct::Ts,
+            trade_date: d1,
+            dominant_contract_id: "TS2406.CCFX".parse().unwrap(),
+        },
+        FutureDominant {
+            product: FutureProduct::T,
+            trade_date: d0,
+            dominant_contract_id: "T2406.CCFX".parse().unwrap(),
+        },
+        FutureDominant {
+            product: FutureProduct::T,
+            trade_date: d1,
+            dominant_contract_id: "T2406.CCFX".parse().unwrap(),
+        },
+    ];
+    let (_dir, store, _sec) = futures_store(&dates, &contracts, &bars, &dominant);
+
+    struct TreasuryStrat {
+        saw_null_underlying: bool,
+    }
+    impl Strategy for TreasuryStrat {
+        type Params = qsuite_strategy_sdk::NoParams;
+        fn metadata(&self) -> StrategyMeta {
+            StrategyMeta {
+                name: "treasury_mtm".into(),
+                version: "1.0.0".into(),
+                description: "10Y + 2Y treasury bond futures MTM".into(),
+            }
+        }
+        fn on_bar_open(&mut self, ctx: &mut BarOpenContext<'_>) -> StrategyResult<()> {
+            if ctx.trade_day_index() == 0 {
+                let dom_t = ctx.dominant_future(SdkFutureProduct::T).unwrap();
+                let dom_ts = ctx.dominant_future(SdkFutureProduct::Ts).unwrap();
+                assert!(ctx.dominant_future(SdkFutureProduct::Tf).is_none());
+                assert!(ctx.dominant_future(SdkFutureProduct::Tl).is_none());
+                assert_eq!(dom_t, Symbol::from_str("T2406.CCFX"));
+                assert_eq!(dom_ts, Symbol::from_str("TS2406.CCFX"));
+                let info_t = ctx.future_info(dom_t).unwrap();
+                let info_ts = ctx.future_info(dom_ts).unwrap();
+                let info_tf = ctx.future_info(Symbol::from_str("TF2406.CCFX")).unwrap();
+                let info_tl = ctx.future_info(Symbol::from_str("TL2406.CCFX")).unwrap();
+                assert_eq!(info_tf.product, SdkFutureProduct::Tf);
+                assert_eq!(info_tl.product, SdkFutureProduct::Tl);
+                assert_eq!(info_t.multiplier, 10_000);
+                assert_eq!(info_ts.multiplier, 20_000);
+                assert!(info_t.underlying_index.is_none());
+                assert_eq!(info_t.underlying_index_opt(), None);
+                assert_eq!(info_ts.underlying_index_opt(), None);
+                assert_eq!(info_tf.underlying_index_opt(), None);
+                assert_eq!(info_tl.underlying_index_opt(), None);
+                self.saw_null_underlying = true;
+                ctx.submit_order_in(
+                    0,
+                    &OrderRequest::future_open(dom_t, PositionSide::Long, 1, OrderType::Market),
+                )?;
+            }
+            Ok(())
+        }
+    }
+
+    let mut cfg = BacktestConfig::new(d0, d1);
+    cfg.benchmark = None;
+    cfg.initial_cash = d("500000");
+    cfg.future_margin_rate = d("0.02");
+    cfg.future_maintenance_margin_rate = d("0.015");
+    cfg.future_open_commission_rate = Decimal::ZERO;
+    cfg.future_close_yesterday_commission_rate = Decimal::ZERO;
+    cfg.future_close_today_commission_rate = Decimal::ZERO;
+    cfg.future_slippage_ticks = 1; // +0.005 on 104.0000 -> fill at 104.0050
+    cfg.subportfolios = vec![SubPortfolioConfig {
+        kind: SubPortfolioKind::IndexFutures,
+        initial_cash: d("500000"),
+    }];
+    let mut strat = TreasuryStrat {
+        saw_null_underlying: false,
+    };
+    let res = BacktestEngine::run_with_log_writer::<_, Vec<u8>>(
+        &store,
+        cfg,
+        &mut strat,
+        &BTreeMap::new(),
+        None,
+    )
+    .unwrap();
+    assert!(strat.saw_null_underlying);
+    // Open at 104.0050; D0 EOD settle = 104.0550 (+0.0500 * 10,000 = +500 CNY);
+    // D1 EOD settle = 104.1050 (+0.0500 * 10,000 = +500 CNY) -> final equity = 501,000 CNY.
+    assert_eq!(res.equity_curve[0].total_equity, d("500500"));
+    assert_eq!(res.equity_curve[1].total_equity, d("501000"));
+}
