@@ -74,7 +74,7 @@ enum Command {
     #[command(subcommand)]
     Strategy(strategy::Strategy),
     #[command(subcommand)]
-    Backtest(backtest::Backtest),
+    Backtest(Box<backtest::Backtest>),
 }
 
 #[derive(Subcommand)]
@@ -182,29 +182,32 @@ fn run(cli: Cli) -> Result<(String, bool)> {
         })
     };
     let output_format = match &cli.command {
-        Command::Backtest(backtest::Backtest::Compare { format, .. }) => resolve_report_format(
-            *format,
-            OutputFormat::CompareMarkdown,
-            OutputFormat::Compare,
-        )?,
-        Command::Backtest(backtest::Backtest::Report { format, .. }) => {
-            resolve_report_format(*format, OutputFormat::ReportMarkdown, OutputFormat::Report)?
-        }
+        Command::Backtest(bt) => match bt.as_ref() {
+            backtest::Backtest::Compare { format, .. } => resolve_report_format(
+                *format,
+                OutputFormat::CompareMarkdown,
+                OutputFormat::Compare,
+            )?,
+            backtest::Backtest::Report { format, .. } => {
+                resolve_report_format(*format, OutputFormat::ReportMarkdown, OutputFormat::Report)?
+            }
+            _ if json_flag => OutputFormat::Json,
+            backtest::Backtest::Sweep { .. } => OutputFormat::Sweep,
+            backtest::Backtest::HoldoutList { .. }
+            | backtest::Backtest::Replay { wait: true, .. } => OutputFormat::Holdout,
+            backtest::Backtest::List {
+                expand_phases: false,
+                ..
+            } => OutputFormat::Experiments,
+            _ => OutputFormat::PrettyJson,
+        },
         _ if json_flag => OutputFormat::Json,
-        Command::Backtest(backtest::Backtest::Sweep { .. }) => OutputFormat::Sweep,
-        Command::Backtest(
-            backtest::Backtest::HoldoutList { .. } | backtest::Backtest::Replay { wait: true, .. },
-        ) => OutputFormat::Holdout,
-        Command::Backtest(backtest::Backtest::List {
-            expand_phases: false,
-            ..
-        }) => OutputFormat::Experiments,
         Command::Strategy(strategy::Strategy::Check { .. }) => OutputFormat::StrategyCheck,
         _ => OutputFormat::PrettyJson,
     };
     let sweep_cmd = matches!(
         &cli.command,
-        Command::Backtest(backtest::Backtest::Sweep { .. })
+        Command::Backtest(bt) if matches!(bt.as_ref(), backtest::Backtest::Sweep { .. })
     );
     let v = match cli.command {
         Command::Init { no_sdk, force } => project::init(&c, no_sdk, force),

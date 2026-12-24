@@ -1810,6 +1810,10 @@ export interface BacktestTaskRequest {
   transfer_fee_rate?: string | null;
   slippage_bps?: string | null;
   slippage_ticks?: number | null;
+  etf_slippage_bps?: string | null;
+  etf_slippage_ticks?: number | null;
+  money_market_etf_slippage_bps?: string | null;
+  money_market_etf_slippage_ticks?: number | null;
   risk_free_rate?: string | null;
   max_volume_ratio?: string | null;
   bar_interval?: string | null;

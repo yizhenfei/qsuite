@@ -253,6 +253,14 @@ pub struct BacktestTaskRequest {
     pub transfer_fee_rate: Option<String>,
     pub slippage_bps: Option<String>,
     pub slippage_ticks: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub etf_slippage_bps: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub etf_slippage_ticks: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub money_market_etf_slippage_bps: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub money_market_etf_slippage_ticks: Option<u32>,
     pub risk_free_rate: Option<String>,
     pub max_volume_ratio: Option<String>,
     pub bar_interval: Option<String>,

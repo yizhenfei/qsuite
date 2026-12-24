@@ -563,7 +563,7 @@ fn tasks_cancel_and_poll_ready_paused() {
 fn backtest() {
     let m = Mock::new();
     let (v, b) = m.run(
-        "backtest run --study s --strategy a --build-id 1 --factor signal=2 --param n=3 --wait --slippage-bps 15.5 --slippage-ticks 1 --risk-free-rate 0.02",
+        "backtest run --study s --strategy a --build-id 1 --factor signal=2 --param n=3 --wait --slippage-bps 15.5 --slippage-ticks 1 --etf-slippage-bps 1.5 --etf-slippage-ticks 1 --money-market-etf-slippage-bps 0.1 --money-market-etf-slippage-ticks 0 --risk-free-rate 0.02",
         vec![
             (
                 "POST /studies/s/backtest-tasks",
@@ -582,6 +582,10 @@ fn backtest() {
     assert_eq!(b[0]["request"]["params"]["n"], "3");
     assert_eq!(b[0]["request"]["slippage_bps"], "15.5");
     assert_eq!(b[0]["request"]["slippage_ticks"], 1);
+    assert_eq!(b[0]["request"]["etf_slippage_bps"], "1.5");
+    assert_eq!(b[0]["request"]["etf_slippage_ticks"], 1);
+    assert_eq!(b[0]["request"]["money_market_etf_slippage_bps"], "0.1");
+    assert_eq!(b[0]["request"]["money_market_etf_slippage_ticks"], 0);
     assert_eq!(b[0]["request"]["risk_free_rate"], "0.02");
     assert_eq!(
         b[0]["request"]["factor_bindings"],
@@ -589,6 +593,36 @@ fn backtest() {
     );
     assert_eq!(v["summary"]["id"], 99);
     assert_eq!(v["id"], 99);
+    let (sweep, _) = m.run(
+        "backtest sweep --study s --strategy a --build-id 1 --grid n=1,2 --etf-slippage-bps 1.5 --etf-slippage-ticks 1 --money-market-etf-slippage-bps 0.1 --money-market-etf-slippage-ticks 0 --dry-run",
+        vec![
+            (
+                "GET /studies/s",
+                json!({
+                    "study": {
+                        "id": 3,
+                        "status": "active",
+                        "current_segment_seq": 1,
+                        "phases": [{"phase_kind": "strategy_backtest", "segment_seq": 1}],
+                        "segments": [{"seq": 1, "start_date": "2024-01-02", "end_date": "2024-12-31"}],
+                    }
+                }),
+            ),
+            (
+                "GET /strategies/a",
+                json!({"strategy": {"id": 10}, "latest_build": null}),
+            ),
+            (
+                "GET /strategies/10/builds/1",
+                json!({"id": 1, "param_specs": [], "factor_slots": []}),
+            ),
+        ],
+    );
+    let req0 = &sweep["cases"][0]["request"];
+    assert_eq!(req0["etf_slippage_bps"], "1.5");
+    assert_eq!(req0["etf_slippage_ticks"], 1);
+    assert_eq!(req0["money_market_etf_slippage_bps"], "0.1");
+    assert_eq!(req0["money_market_etf_slippage_ticks"], 0);
     let export = json!({"trades":[{"id":42}]});
     m.run(
         "backtest export 99 --study s --out nested/dir",

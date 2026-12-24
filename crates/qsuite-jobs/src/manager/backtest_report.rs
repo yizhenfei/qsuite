@@ -1379,7 +1379,15 @@ impl JobManager {
                         base_summary.start_date, base_summary.end_date, s.start_date, s.end_date
                     ));
                 }
-                for field in ["slippage_bps", "slippage_ticks", "risk_free_rate"] {
+                for field in [
+                    "slippage_bps",
+                    "slippage_ticks",
+                    "etf_slippage_bps",
+                    "etf_slippage_ticks",
+                    "money_market_etf_slippage_bps",
+                    "money_market_etf_slippage_ticks",
+                    "risk_free_rate",
+                ] {
                     if s.config.get(field) != base_summary.config.get(field) {
                         row_warnings.push(format!(
                             "{field} differs (baseline={}, target={})",
@@ -1529,7 +1537,7 @@ impl JobManager {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use flate2::{Compression, write::GzEncoder};
     use qsuite_backtest_types::{BacktestMetrics, YearlyMetrics};
@@ -1567,7 +1575,11 @@ mod tests {
         }
     }
 
-    fn dummy_run(id: i64, phase_offset: Option<u8>, task_id: Option<i64>) -> BacktestRunSummary {
+    pub(crate) fn dummy_run(
+        id: i64,
+        phase_offset: Option<u8>,
+        task_id: Option<i64>,
+    ) -> BacktestRunSummary {
         let ym = YearlyMetrics {
             year: 2024,
             trading_days: 5,

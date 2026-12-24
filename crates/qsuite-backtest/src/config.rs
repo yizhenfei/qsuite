@@ -1,10 +1,10 @@
-use qsuite_core::{CALENDAR_START_DATE, SecurityId, TradeDate};
+use qsuite_core::{CALENDAR_START_DATE, FeeType, SecurityId, TradeDate};
 use qsuite_strategy_sdk::{FactorView, LogLevel};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error};
 use std::{collections::BTreeMap, sync::Arc};
 
-use qsuite_backtest_types::exact_decimal;
+use qsuite_backtest_types::{exact_decimal, optional_decimal};
 
 use crate::{BacktestError, sdk_raw};
 
@@ -238,6 +238,22 @@ pub struct BacktestConfig {
     #[serde(with = "exact_decimal")]
     pub slippage_bps: Decimal,
     pub slippage_ticks: u32,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "optional_decimal"
+    )]
+    pub etf_slippage_bps: Option<Decimal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub etf_slippage_ticks: Option<u32>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "optional_decimal"
+    )]
+    pub money_market_etf_slippage_bps: Option<Decimal>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub money_market_etf_slippage_ticks: Option<u32>,
     #[serde(with = "exact_decimal")]
     pub max_volume_ratio: Decimal,
     #[serde(with = "exact_decimal")]
@@ -304,11 +320,14 @@ impl<'de> Deserialize<'de> for BacktestConfig {
             value["log_level"] = "Error".into();
             value["log_enabled"] = false.into();
         }
-        if let Some(number) = value
-            .get("slippage_bps")
-            .and_then(serde_json::Value::as_number)
-        {
-            value["slippage_bps"] = number.to_string().into();
+        for key in [
+            "slippage_bps",
+            "etf_slippage_bps",
+            "money_market_etf_slippage_bps",
+        ] {
+            if let Some(number) = value.get(key).and_then(serde_json::Value::as_number) {
+                value[key] = number.to_string().into();
+            }
         }
         BacktestConfig::deserialize(value).map_err(D::Error::custom)
     }
@@ -339,6 +358,10 @@ impl Default for BacktestConfig {
             transfer_fee_rate: Decimal::new(1, 5),
             slippage_bps: Decimal::ZERO,
             slippage_ticks: 0,
+            etf_slippage_bps: None,
+            etf_slippage_ticks: None,
+            money_market_etf_slippage_bps: None,
+            money_market_etf_slippage_ticks: None,
             max_volume_ratio: Decimal::new(10, 2),
             delist_recovery_ratio: Decimal::ONE,
             log_level: LogLevel::Info,
@@ -385,6 +408,24 @@ impl BacktestConfig {
         self.subportfolios
             .iter()
             .any(|s| s.kind == SubPortfolioKind::IndexFutures)
+    }
+
+    pub fn effective_slippage(&self, fee_type: FeeType) -> (Decimal, u32) {
+        match fee_type {
+            FeeType::MoneyMarketEtf => (
+                self.money_market_etf_slippage_bps
+                    .or(self.etf_slippage_bps)
+                    .unwrap_or(self.slippage_bps),
+                self.money_market_etf_slippage_ticks
+                    .or(self.etf_slippage_ticks)
+                    .unwrap_or(self.slippage_ticks),
+            ),
+            FeeType::Etf => (
+                self.etf_slippage_bps.unwrap_or(self.slippage_bps),
+                self.etf_slippage_ticks.unwrap_or(self.slippage_ticks),
+            ),
+            _ => (self.slippage_bps, self.slippage_ticks),
+        }
     }
 
     pub fn validate(&self) -> Result<(), BacktestError> {
@@ -465,10 +506,12 @@ impl BacktestConfig {
         if let StampDutyMode::Fixed(rate) = self.stamp_duty {
             validate_ratio("fixed stamp duty", rate)?;
         }
-        if !(Decimal::ZERO..Decimal::from(10_000)).contains(&self.slippage_bps) {
-            return Err(BacktestError::InvalidConfig(
-                "slippage_bps must be greater than or equal to 0 and less than 10000".into(),
-            ));
+        validate_slippage_bps("slippage_bps", self.slippage_bps)?;
+        if let Some(bps) = self.etf_slippage_bps {
+            validate_slippage_bps("etf_slippage_bps", bps)?;
+        }
+        if let Some(bps) = self.money_market_etf_slippage_bps {
+            validate_slippage_bps("money_market_etf_slippage_bps", bps)?;
         }
         if self.risk_free_rate <= -Decimal::ONE {
             return Err(BacktestError::InvalidConfig(
@@ -492,6 +535,15 @@ pub(crate) fn validate_ratio(name: &str, value: Decimal) -> Result<(), BacktestE
     if !(Decimal::ZERO..=Decimal::ONE).contains(&value) {
         return Err(BacktestError::InvalidConfig(format!(
             "{name} must be between 0 and 1"
+        )));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_slippage_bps(name: &str, value: Decimal) -> Result<(), BacktestError> {
+    if !(Decimal::ZERO..Decimal::from(10_000)).contains(&value) {
+        return Err(BacktestError::InvalidConfig(format!(
+            "{name} must be greater than or equal to 0 and less than 10000"
         )));
     }
     Ok(())
