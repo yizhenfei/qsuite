@@ -285,11 +285,19 @@ pub(crate) fn create_factor_in(
         }
     };
 
-    if let FactorDefinition::Expr { checked, .. } = &cmd.definition {
-        checked
-            .spec
-            .reject_builtin_shadowing(cmd.market)
-            .map_err(FactorServiceError::Factor)?;
+    if let FactorDefinition::Expr { checked, .. } = &cmd.definition
+        && let Err(error) = checked.spec.reject_builtin_shadowing(cmd.market)
+    {
+        // A local name in a stored program may predate a newly introduced field.
+        // Only allow replay of that exact immutable source during mined reuse.
+        let replay = arena_end.is_some()
+            && cmd.on_duplicate == DuplicatePolicy::ReuseOriented
+            && tx.prepare_cached(
+                "SELECT 1 FROM factors WHERE market=?1 AND kind='expr' AND expr_hash=?2 AND expr_toml=?3",
+            )?.exists(params![market_str, checked.expr_hash, checked.expr_toml])?;
+        if !replay {
+            return Err(FactorServiceError::Factor(error));
+        }
     }
 
     // Validate parents & parent watermark bound.
@@ -748,6 +756,37 @@ impl FactorService {
             return Ok(None);
         };
         check_expr_presence_in(&conn, market, checked)
+    }
+
+    /// Recompile the stored representative only for a non-exact, same-direction match.
+    pub fn stored_equivalent_expr(&self, checked: &CheckedFactor) -> Result<Option<CheckedFactor>> {
+        let (factor_id, expr_toml, expr_hash) = {
+            let Some(conn) = self.open_ro_if_exists()? else {
+                return Ok(None);
+            };
+            let Some(ExprMatch {
+                factor_id,
+                equivalence: ExprEquivalence::OrientedAlgebraic,
+            }) = check_expr_presence_in(&conn, checked.market, checked)?
+            else {
+                return Ok(None);
+            };
+            conn.query_row(
+                "SELECT expr_toml, expr_hash FROM factors WHERE id = ?1",
+                [factor_id],
+                |r| Ok((factor_id, r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+            )?
+        };
+        let stored = qsuite_factor::compile_expr(checked.market, &expr_toml)
+            .map_err(FactorServiceError::Factor)?;
+        if stored.expr_hash != expr_hash
+            || stored.oriented_canonical_hash != checked.oriented_canonical_hash
+        {
+            return Err(FactorServiceError::Storage(format!(
+                "stored expression hash mismatch for factor {factor_id}"
+            )));
+        }
+        Ok(Some(stored))
     }
 
     pub fn check_expr_presence_in(

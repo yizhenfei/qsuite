@@ -740,6 +740,82 @@ fn run_gp_batch(
     Ok(out)
 }
 
+#[derive(Debug, Default)]
+pub(crate) struct GpFinalists {
+    pub(crate) checked: BTreeMap<usize, qsuite_factor::CheckedFactor>,
+    proposals: BTreeMap<usize, String>,
+}
+
+impl GpFinalists {
+    pub(crate) fn diagnostic(&self, pos: usize, mut detail: serde_json::Value) -> String {
+        if let Some(raw) = self.proposals.get(&pos) {
+            detail["raw_expr_toml"] = raw.as_str().into();
+        }
+        detail.to_string()
+    }
+}
+
+pub(crate) fn eval_gp_finalists(
+    store: &FactorService,
+    backend: &mut dyn KernelBackend,
+    stop: &AtomicBool,
+    mut batch: EvalCandidatesBatch,
+) -> Result<(EvalCandidatesOutput, GpFinalists)> {
+    let mut evaluate =
+        |req| match compute(backend, ComputeRequest::EvalCandidates(req), Some(stop))? {
+            ComputeResponse::CandidatesEvaluated(out) => Ok(out),
+            _ => Err(invalid("expected CandidatesEvaluated")),
+        };
+    let mut out = evaluate(batch.clone())?;
+    let mut finalists = GpFinalists::default();
+    for item in &out.items {
+        let mut factor = qsuite_factor::compile_expr(MarketDomain::CnA, &item.expr_toml)
+            .map_err(FactorServiceError::Factor)?;
+        if let Ok(Some(eval)) = &item.evaluation {
+            if eval.report.expr_hash != factor.expr_hash {
+                return Err(invalid("GP candidate report hash mismatch"));
+            }
+            if let Some(old) = store.stored_equivalent_expr(&factor)? {
+                factor = old;
+                finalists.proposals.insert(
+                    item.key_id,
+                    item.unflipped_toml
+                        .as_ref()
+                        .unwrap_or(&item.expr_toml)
+                        .clone(),
+                );
+            }
+        }
+        finalists.checked.insert(item.key_id, factor);
+    }
+    if !finalists.proposals.is_empty() {
+        // Keep one panel scope and attachment buffer for all Gate 2 candidates.
+        batch.quality_gate.auto_flip_sign = false;
+        for item in &mut batch.items {
+            let factor = finalists
+                .checked
+                .get(&item.key_id)
+                .ok_or_else(|| invalid("missing GP candidate"))?;
+            batch.warmup_days = batch.warmup_days.max(factor.warmup_days);
+            item.expr_toml.clone_from(&factor.expr_toml);
+        }
+        drop(out);
+        out = evaluate(batch)?;
+        for item in &out.items {
+            let factor = finalists
+                .checked
+                .get(&item.key_id)
+                .ok_or_else(|| invalid("unknown GP candidate"))?;
+            if item.expr_toml != factor.expr_toml
+                || matches!(&item.evaluation, Ok(Some(eval)) if eval.report.expr_hash != factor.expr_hash)
+            {
+                return Err(invalid("GP candidate expression or report hash mismatch"));
+            }
+        }
+    }
+    Ok((out, finalists))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn execute_gp_run(
     store: &FactorService,
@@ -1129,14 +1205,7 @@ pub fn execute_gp_run(
         extra_fields: Vec::new(),
         items: cand_items,
     };
-    let ComputeResponse::CandidatesEvaluated(cand_out) = compute(
-        backend,
-        ComputeRequest::EvalCandidates(eval_req),
-        Some(stop),
-    )?
-    else {
-        return Err(invalid("expected CandidatesEvaluated"));
-    };
+    let (cand_out, mut finalists) = eval_gp_finalists(store, backend, stop, eval_req)?;
 
     let existing_in_arena: BTreeSet<i64> = accepted_ids.iter().copied().collect();
     let mut res_by_key: BTreeMap<usize, EvalCandidateResult> = cand_out
@@ -1163,9 +1232,10 @@ pub fn execute_gp_run(
         let Some(res) = res_by_key.remove(&pos) else {
             continue;
         };
-        let spec = FactorSpec::parse_toml(&res.expr_toml).map_err(|e| invalid(e.to_string()))?;
-        let checked = check_factor_for_market(&spec, MarketDomain::CnA)
-            .map_err(|e| invalid(e.to_string()))?;
+        let checked = finalists
+            .checked
+            .remove(&pos)
+            .ok_or_else(|| invalid("missing checked GP candidate"))?;
         let eval_res = match res.evaluation {
             Ok(Some(eval)) => eval,
             Ok(None) => {
@@ -1187,7 +1257,7 @@ pub fn execute_gp_run(
                             rank_autocorr_1d: entry.rank_autocorr_1d,
                             max_range_corr: Some(entry.max_range_corr),
                             outcome: GpEliteOutcome::Gate1Failed,
-                            diagnostic_json: "{}",
+                            diagnostic_json: &finalists.diagnostic(pos, serde_json::json!({})),
                             elapsed_ms: 0,
                         },
                     )
@@ -1195,7 +1265,7 @@ pub fn execute_gp_run(
                 continue;
             }
             Err(e) => {
-                let diag = serde_json::json!({ "error": e.message }).to_string();
+                let diag = finalists.diagnostic(pos, serde_json::json!({ "error": e.message }));
                 store.write_tx(|tx| {
                     FactorService::record_gp_elite_in(
                         tx,
@@ -1224,19 +1294,13 @@ pub fn execute_gp_run(
         };
 
         if !eval_res.verdict.passed {
-            let diag = serde_json::to_string(&eval_res.verdict).unwrap_or_else(|_| "{}".into());
-            let market = range
-                .market
-                .parse::<MarketDomain>()
-                .map_err(|e| invalid(e.to_string()))?;
-            let compiled = qsuite_factor::compile_expr(market, &res.expr_toml)
-                .map_err(FactorServiceError::Factor)?;
+            let diag = finalists.diagnostic(pos, serde_json::json!(eval_res.verdict));
             store.write_tx(|tx| {
                 FactorService::save_rejected_candidate_in(
                     tx,
                     qsuite_factor_service::SaveArenaRejectionCmd {
                         arena_id: range.id,
-                        checked: &compiled,
+                        checked: &checked,
                         origin: qsuite_factor_service::ArenaRejectionOrigin::Gp,
                         source_model: Some("stgp"),
                         hypothesis: None,
@@ -1269,12 +1333,8 @@ pub fn execute_gp_run(
             continue;
         }
 
-        let market = range
-            .market
-            .parse::<MarketDomain>()
-            .map_err(|e| invalid(e.to_string()))?;
         let existing_factor_id: Option<i64> = store
-            .check_expr_presence(market, &checked)
+            .check_expr_presence(checked.market, &checked)
             .map(|o| o.map(|m| m.factor_id))?;
         if let Some(fid) = existing_factor_id
             && existing_in_arena.contains(&fid)
@@ -1297,7 +1357,7 @@ pub fn execute_gp_run(
                         rank_autocorr_1d: entry.rank_autocorr_1d,
                         max_range_corr: Some(entry.max_range_corr),
                         outcome: GpEliteOutcome::HashDup,
-                        diagnostic_json: "{}",
+                        diagnostic_json: &finalists.diagnostic(pos, serde_json::json!({})),
                         elapsed_ms: 0,
                     },
                 )
@@ -1390,7 +1450,7 @@ pub fn execute_gp_run(
                     eval: full_eval.clone(),
                     fp: fp_cfg.clone(),
                     dedup_gate,
-                    warmup_days: cand_warmup,
+                    warmup_days: cand_out.meta.warmup_days,
                     panel_scope: cand_out.meta.panel_scope.clone(),
                     candidates,
                     historical_factors,
@@ -1451,7 +1511,8 @@ pub fn execute_gp_run(
                         rank_autocorr_1d: entry.rank_autocorr_1d,
                         max_range_corr: Some(entry.max_range_corr),
                         outcome: GpEliteOutcome::Gate1Failed,
-                        diagnostic_json: r#"{"reason":"max_accepted_reached"}"#,
+                        diagnostic_json: &finalists
+                            .diagnostic(pos, serde_json::json!({"reason":"max_accepted_reached"})),
                         elapsed_ms: 0,
                     },
                 )
@@ -1486,24 +1547,17 @@ pub fn execute_gp_run(
                 .into_iter()
                 .chain(worst_intra.map(|(_, c)| c))
                 .fold(entry.max_range_corr, f64::max);
-            let diag = serde_json::json!({
+            let diag = finalists.diagnostic(pos, serde_json::json!({
                 "historical_conflict": worst_hist.map(|(fid, c)| serde_json::json!({"factor_id": fid, "abs_corr": c})),
                 "intra_conflict": worst_intra.map(|(other_pos, c)| serde_json::json!({"candidate_pos": other_pos, "abs_corr": c})),
                 "threshold": max_corr_limit,
-            })
-            .to_string();
-            let market = range
-                .market
-                .parse::<MarketDomain>()
-                .map_err(|e| invalid(e.to_string()))?;
-            let compiled = qsuite_factor::compile_expr(market, &expr_toml)
-                .map_err(FactorServiceError::Factor)?;
+            }));
             store.write_tx(|tx| {
                 FactorService::save_rejected_candidate_in(
                     tx,
                     qsuite_factor_service::SaveArenaRejectionCmd {
                         arena_id: range.id,
-                        checked: &compiled,
+                        checked: &checked,
                         origin: qsuite_factor_service::ArenaRejectionOrigin::Gp,
                         source_model: Some("stgp"),
                         hypothesis: None,
@@ -1562,12 +1616,6 @@ pub fn execute_gp_run(
                     .and_then(|v| v.iter().map(|(_, c)| c.abs()).reduce(f64::max))
             })
             .unwrap_or(entry.max_range_corr);
-        let market = range
-            .market
-            .parse::<MarketDomain>()
-            .map_err(|e| invalid(e.to_string()))?;
-        let compiled =
-            qsuite_factor::compile_expr(market, &expr_toml).map_err(FactorServiceError::Factor)?;
         let outcome = store.write_tx(|tx| {
             let neutralize_s = fp_sha.as_ref().map(|(_, fp)| fp.neutralize.to_string());
             let prepared_fp = match (fp_sha.as_ref(), neutralize_s.as_deref()) {
@@ -1593,11 +1641,11 @@ pub fn execute_gp_run(
                 qsuite_factor_service::SaveMinedFactorCmd {
                     arena_id,
                     factor: CreateFactorCmd {
-                        market,
+                        market: checked.market,
                         name: None,
                         description: Some(&desc),
                         definition: FactorDefinition::Expr {
-                            checked: &compiled,
+                            checked: &checked,
                             parents: &ancestors,
                         },
                         origin: FactorCreateOrigin::Mined {
@@ -1631,7 +1679,7 @@ pub fn execute_gp_run(
                     rank_autocorr_1d: entry.rank_autocorr_1d,
                     max_range_corr: Some(max_range_corr),
                     outcome: GpEliteOutcome::Accepted,
-                    diagnostic_json: "{}",
+                    diagnostic_json: &finalists.diagnostic(pos, serde_json::json!({})),
                     elapsed_ms: 0,
                 },
             )?;

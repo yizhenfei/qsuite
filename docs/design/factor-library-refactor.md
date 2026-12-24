@@ -196,6 +196,9 @@ list_factors_by_ids(
 // ExprMatch { factor_id: FactorId, equivalence: ExprEquivalence /* Exact | OrientedAlgebraic */ }
 check_expr_presence(market: MarketDomain, checked: &CheckedFactor) -> Result<Option<ExprMatch>>;
 
+// 仅当命中同向代数等价且精确哈希不同的全局因子时，返回按其已存 TOML 编译的表达式。
+stored_equivalent_expr(checked: &CheckedFactor) -> Result<Option<CheckedFactor>>;
+
 // ---- 唯一公开写口（底层收敛至 crate 内部 pub(crate) store/register.rs::insert_factor_row_in）----
 // 说明：课题私有合成模型（lgbm / linear / 带 factor_set_id 的课题 gru）不挂在公开 FactorRegistry，
 // 而由下游 svc.studies() 归档，两者在 crate 内部共享同一 insert_factor_row_in。
@@ -339,6 +342,11 @@ list_factor_hashes(
 // 靶场跨模型费用与效率对比报表（聚合 jobs / llm_models / llm_providers / gp_mining_runs）归 qsuite-jobs。
 
 // ---- 准入裁决（严格仅限自动挖掘；彻底移除人工/外部 Agent 写入靶场名册的能力）----
+// LLM 与 GP 在确定最终方向和窗口后、相关性去重前检查全局复用。
+// 同向等价且精确哈希不同的候选交由 qworker 按已有因子的表达式和当前靶场口径重新评估，
+// 固定已选方向，用重评结果进行质量判定、指纹比对和归档。复用时保留全局名称，原始提案单独留痕。
+// 历史公式若含后来新增的内置字段同名局部变量，仅允许自动挖掘复用已存原文和精确哈希一致的资产。
+// 归档事务仍要求报告的 expr_hash 与目标因子完全一致，遇到并发写入导致的错配时回滚。
 // 唯一闭合入靶场接口（仅服务 LLM / GP / 靶场纯行情 GRU）：
 // • save_mined_factor：内部自开单次 write_tx，供零 rusqlite 依赖的 qsuite-mining / qsuite-research 直接调用
 // • save_mined_factor_in(tx, ...)：供 qsuite-jobs 跨表大事务复用

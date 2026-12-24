@@ -1783,6 +1783,85 @@ fn study_libraries_and_mining_boundaries_are_independent() {
     }
 }
 
+#[test]
+fn oriented_twins_reuse_the_global_factor_and_archive_each_arena_eval() {
+    let tmp = Temp::new();
+    let data = fixture(&tmp.0.join("data"));
+    let store = FactorService::open_pool_default(tmp.0.join("factors.db")).unwrap();
+    let original = expr("to_raw_number(volume)");
+    let positive = expr("-neg(to_raw_number(volume))");
+    let negative = expr("-to_raw_number(volume)");
+    let check = |raw: &str| check_factor(&FactorSpec::parse_toml(raw).unwrap()).unwrap();
+    let stored = check(&original);
+    for twin in [
+        check(&positive),
+        check(&negate_factor_toml(&negative).unwrap()),
+    ] {
+        assert_ne!(twin.expr_hash, stored.expr_hash);
+        assert_eq!(twin.oriented_canonical_hash, stored.oriented_canonical_hash);
+    }
+
+    let mine = |name, end: &str, raw: &str, flip, expected| {
+        let arena = seed_range(&store, name, end);
+        let mut cfg = MineConfig::parse_toml(CONFIG).unwrap();
+        cfg.eval.end_date = Some(end.to_owned());
+        cfg.budget.max_rounds = 1;
+        cfg.quality_gate.auto_flip_sign = flip;
+        if expected == MiningOutcome::QualityFailed {
+            cfg.quality_gate.min_fitness = 1_000_000.0;
+        }
+        let mut proposal = candidate(raw, &[]);
+        proposal["name"] = json!(format!("signal_{name}"));
+        let provider = MockProvider::new([json!({"candidates": [proposal]})]);
+        let mut trace = Trace::default();
+        let run = MineOrchestrator::new(
+            &store,
+            cfg,
+            CONFIG.into(),
+            Arc::new(AtomicBool::new(false)),
+            TracedBackend {
+                backend: LocalComputeBackend::new(isolated_kernel(&data, 2)),
+                trace: &mut trace,
+                wire: false,
+            },
+        )
+        .with_mining_arena_id(arena.id)
+        .run(&provider, None, None)
+        .unwrap();
+        let accepted = expected == MiningOutcome::Accepted;
+        assert_eq!(run.total_accepted, usize::from(accepted));
+        let report: Value = serde_json::from_slice(trace.reports.last().unwrap()).unwrap();
+        assert_eq!(report["expr_hash"], stored.expr_hash);
+        let attempts = store.list_mining_attempts(run.run_id).unwrap();
+        assert_eq!(attempts.len(), 1);
+        assert_eq!(attempts[0].outcome, expected);
+        assert_eq!(attempts[0].expr_hash.as_ref(), Some(&stored.expr_hash));
+        assert_eq!(attempts[0].raw_expr_toml, raw);
+        let page = store
+            .list_mining_arena_factors(name, &Default::default())
+            .unwrap();
+        assert_eq!(page.items.len(), 1);
+        let factor = &page.items[0];
+        assert_eq!(attempts[0].factor_id, Some(factor.factor_id));
+        assert_eq!(factor.name.as_deref(), Some("signal_a"));
+        assert_eq!(
+            factor.status,
+            if accepted {
+                MiningArenaFactorStatus::Accepted
+            } else {
+                MiningArenaFactorStatus::Rejected
+            }
+        );
+        assert_eq!(factor.expr_toml.as_deref(), Some(original.as_str()));
+        assert_eq!(factor.eval.end_date, end);
+        factor.factor_id
+    };
+    use MiningOutcome::{Accepted, QualityFailed};
+    let id = mine("a", "2024-01-24", &original, false, QualityFailed);
+    assert_eq!(mine("b", "2024-01-22", &positive, false, QualityFailed), id);
+    assert_eq!(mine("c", "2024-01-23", &negative, true, Accepted), id);
+}
+
 fn isolated_kernel(data: &DataStore, threads: usize) -> qsuite_worker_proto::ComputeKernel {
     qsuite_worker_proto::ComputeKernel::new(
         Arc::new(qsuite_data_engine::SharedDataEngine::new(data.clone())),

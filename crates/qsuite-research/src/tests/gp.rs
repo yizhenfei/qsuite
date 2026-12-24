@@ -19,7 +19,9 @@ use std::sync::{
 #[derive(Default)]
 struct GpMockTrace {
     eval_gp_calls: usize,
-    eval_cand_calls: usize,
+    candidate_batches: Vec<EvalCandidatesBatch>,
+    flip_candidates: bool,
+    corrupt_batch: Option<usize>,
     screen_calls: usize,
     exact_dedup_calls: usize,
 }
@@ -190,20 +192,36 @@ impl KernelBackend for GpMockBackend {
                 }))
             }
             ComputeRequest::EvalCandidates(batch) => {
-                self.trace.lock().unwrap().eval_cand_calls += 1;
+                let (flip, corrupt) = {
+                    let mut trace = self.trace.lock().unwrap();
+                    trace.candidate_batches.push(batch.clone());
+                    (
+                        trace.flip_candidates && batch.quality_gate.auto_flip_sign,
+                        trace.corrupt_batch == Some(trace.candidate_batches.len()),
+                    )
+                };
                 let mut builder = BlobAttachmentBuilder::new();
                 let item_count = batch.items.len();
                 let items = batch
                     .items
                     .into_iter()
                     .enumerate()
-                    .map(|(idx, item)| {
+                    .map(|(idx, mut item)| {
+                        if flip {
+                            item.unflipped_toml = Some(item.expr_toml.clone());
+                            item.expr_toml =
+                                qsuite_worker_proto::gate::negate_factor_toml(&item.expr_toml)
+                                    .unwrap();
+                        }
                         let checked =
                             qsuite_factor::compile_expr(MarketDomain::CnA, &item.expr_toml)
                                 .unwrap();
                         let passed = idx != 0 || item_count == 1;
                         let eval = CandidateEvaluation {
-                            report: mock_report(&checked.expr_hash, &self.arena_end),
+                            report: mock_report(
+                                if corrupt { "wrong" } else { &checked.expr_hash },
+                                &self.arena_end,
+                            ),
                             verdict: QualityVerdict {
                                 passed,
                                 coverage_ratio: 0.9,
@@ -231,7 +249,7 @@ impl KernelBackend for GpMockBackend {
                         EvalCandidateResult {
                             key_id: item.key_id,
                             expr_toml: item.expr_toml,
-                            unflipped_toml: None,
+                            unflipped_toml: item.unflipped_toml,
                             raw_rank_ic_mean: Some(0.05),
                             evaluation: Ok(Some(eval)),
                         }
@@ -313,6 +331,92 @@ impl KernelBackend for GpMockBackend {
             ))),
         }
     }
+}
+
+#[test]
+fn gp_finalists_retry_stored_equivalent_after_flip_and_keep_other_direction() {
+    let f = Fixture::new();
+    let id = expression(&f.store, "close - open", FactorSource::Manual);
+    let mut backend = GpMockBackend {
+        hist_factor_id: id,
+        arena_end: "2024-12-31".into(),
+        blobs_dir: f.store.blobs_dir(),
+        trace: Default::default(),
+        eval_seq: Default::default(),
+        fail_screen_on_call: None,
+        fail_screen_kind: ScreenFailKind::TooLarge,
+    };
+    backend.trace.lock().unwrap().flip_candidates = true;
+    let mut quality_gate = GpMineConfig::default().quality_gate;
+    quality_gate.auto_flip_sign = true;
+    let batch = EvalCandidatesBatch {
+        eval: EvalConfig::new("2020-01-01".parse().unwrap()),
+        fp: FingerprintConfig::default(),
+        quality_gate,
+        warmup_days: 7,
+        probe: false,
+        extra_fields: vec![],
+        items: ["close", "open - close"]
+            .into_iter()
+            .enumerate()
+            .map(|(pos, expr)| EvalCandidateItem {
+                key_id: pos,
+                candidate_index: pos,
+                expr_toml: format!("[steps]\noutput = '{expr}'"),
+                unflipped_toml: None,
+            })
+            .collect(),
+    };
+    let stop = AtomicBool::new(false);
+    let (out, finalists) =
+        crate::gp::eval_gp_finalists(&f.store, &mut backend, &stop, batch.clone()).unwrap();
+    let mut trace = backend.trace.lock().unwrap();
+    assert_eq!(trace.candidate_batches.len(), 2);
+    let retry = &trace.candidate_batches[1];
+    assert!(!retry.quality_gate.auto_flip_sign);
+    assert_eq!(retry.warmup_days, 7);
+    assert_eq!(retry.items.len(), 2);
+    assert_eq!(
+        retry.items[0].expr_toml,
+        qsuite_worker_proto::gate::negate_factor_toml(&batch.items[0].expr_toml).unwrap()
+    );
+    assert_eq!(retry.items[1].expr_toml, "[steps]\noutput = 'close - open'");
+    assert_eq!(out.items.len(), 2);
+    for (pos, item) in out.items.iter().enumerate() {
+        assert_eq!((item.key_id, retry.items[pos].candidate_index), (pos, pos));
+        assert_eq!(item.expr_toml, retry.items[pos].expr_toml);
+        let eval = item.evaluation.as_ref().unwrap().as_ref().unwrap();
+        assert_eq!(eval.report.expr_hash, finalists.checked[&pos].expr_hash);
+        assert!(
+            !eval
+                .fingerprint
+                .as_ref()
+                .unwrap()
+                .data
+                .bytes(&out.blobs)
+                .unwrap()
+                .is_empty()
+        );
+    }
+    let diagnostic = |pos| {
+        serde_json::from_str::<serde_json::Value>(
+            &finalists.diagnostic(pos, serde_json::json!({"reason": "test"})),
+        )
+        .unwrap()
+    };
+    assert_eq!(
+        diagnostic(1),
+        serde_json::json!({"reason":"test", "raw_expr_toml":batch.items[1].expr_toml})
+    );
+    assert_eq!(diagnostic(0), serde_json::json!({"reason":"test"}));
+    trace.corrupt_batch = Some(4);
+    drop(trace);
+    let err =
+        crate::gp::eval_gp_finalists(&f.store, &mut backend, &stop, batch.clone()).unwrap_err();
+    assert!(err.to_string().contains("report hash mismatch"));
+    backend.trace.lock().unwrap().corrupt_batch = Some(5);
+    let err = crate::gp::eval_gp_finalists(&f.store, &mut backend, &stop, batch).unwrap_err();
+    assert!(err.to_string().contains("report hash mismatch"));
 }
 
 #[test]
@@ -535,7 +639,7 @@ fn execute_gp_run_covers_seeding_screening_dedup_admission_and_guards() {
     );
     let trace = backend.trace.lock().unwrap();
     assert!(trace.eval_gp_calls >= 2);
-    assert_eq!(trace.eval_cand_calls, 1);
+    assert_eq!(trace.candidate_batches.len(), 1);
 }
 
 struct RecordedFrame {

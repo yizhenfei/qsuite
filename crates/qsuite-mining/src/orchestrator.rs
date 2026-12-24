@@ -1327,6 +1327,13 @@ impl<'a> MineOrchestrator<'a> {
                             session.perf.eval.probe_wall_ms.saturating_add(probe_ms);
                     }
 
+                    timed(&mut round.timing.eval_ms, || {
+                        session.reevaluate_stored_exprs(
+                            store,
+                            &mut pending,
+                            &self.config.quality_gate,
+                        )
+                    })?;
                     timed(&mut round.timing.dedup_ms, || {
                         session.prepare_dedup_gate(store, &self.config.dedup_gate, pending)
                     })?;
@@ -1749,7 +1756,7 @@ impl<'a> MineOrchestrator<'a> {
                             return Ok(AtomicProcessOutcome::GenerationMismatch);
                         }
                     }
-                    let factor_id = if persist {
+                    let (factor_id, proposed_name) = if persist {
                         let market = session
                             .market
                             .parse::<qsuite_core::MarketDomain>()
@@ -1853,9 +1860,10 @@ impl<'a> MineOrchestrator<'a> {
                                 status_note: None,
                             },
                         )?;
-                        Some(saved.factor.id)
+                        let name = candidate.name.as_deref().filter(|_| !saved.reused_existing);
+                        (Some(saved.factor.id), name)
                     } else {
-                        None
+                        (None, None)
                     };
                     let mut replaced_expr = false;
                     let (outcome, detail, feedback_outcome, accepted) =
@@ -1867,7 +1875,7 @@ impl<'a> MineOrchestrator<'a> {
                                 id,
                                 MiningArenaFactorStatus::Accepted,
                                 None,
-                                candidate.name.as_deref(),
+                                proposed_name,
                             )?;
                             if let Some((old, _)) = conflict {
                                 MiningArenaService::update_factor_status_in(
@@ -1895,7 +1903,7 @@ impl<'a> MineOrchestrator<'a> {
                                     id,
                                     MiningArenaFactorStatus::Rejected,
                                     Some(&format!("dup of #{old} (corr={corr:.3})")),
-                                    candidate.name.as_deref(),
+                                    proposed_name,
                                 )?;
                             }
                             let feedback =
@@ -1914,7 +1922,7 @@ impl<'a> MineOrchestrator<'a> {
                                     id,
                                     MiningArenaFactorStatus::Rejected,
                                     None,
-                                    candidate.name.as_deref(),
+                                    proposed_name,
                                 )?;
                             }
                             let detail = json!({
@@ -2579,6 +2587,41 @@ impl MiningSession<'_> {
             .collect::<Vec<_>>();
         self.round_fields = batch_fields(&self.eval, jobs.iter().map(|(_, p)| &p.spec))?;
         self.evaluate(&mut jobs, quality, warmup_days, false)?;
+        Ok(())
+    }
+    // Resolve identity after sign selection and window probing. A global factor can
+    // be algebraically equivalent without owning the candidate's exact program.
+    fn reevaluate_stored_exprs(
+        &mut self,
+        store: &FactorService,
+        pending: &mut [(usize, &mut PendingCandidate)],
+        quality: &QualityGateConfig,
+    ) -> Result<(), LlmError> {
+        let mut jobs = Vec::new();
+        for (index, p) in pending.iter_mut() {
+            if matches!(p.evaluation, Some(Ok(_)))
+                && let Some(stored) = store.stored_equivalent_expr(&p.checked)?
+            {
+                p.spec = stored.spec.clone();
+                p.expr_toml.clone_from(&stored.expr_toml);
+                p.checked = stored;
+                p.unflipped_toml = None;
+                jobs.push((*index, &mut **p));
+            }
+        }
+        let Some(days) = jobs.iter().map(|(_, p)| p.checked.warmup_days).max() else {
+            return Ok(());
+        };
+        let loaded = self.context().warmup_days;
+        if days > loaded {
+            self.context = None;
+        }
+        let mut fixed = quality.clone();
+        fixed.auto_flip_sign = false;
+        let meta = self.evaluate(&mut jobs, &fixed, loaded.max(days), false)?;
+        if days > loaded {
+            self.promote_warmup(store, meta, pending)?;
+        }
         Ok(())
     }
     fn promote_warmup(

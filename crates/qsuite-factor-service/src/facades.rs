@@ -88,6 +88,10 @@ impl FactorRegistry<'_> {
         self.0.check_expr_presence(market, checked)
     }
 
+    pub fn stored_equivalent_expr(&self, checked: &CheckedFactor) -> Result<Option<CheckedFactor>> {
+        self.0.stored_equivalent_expr(checked)
+    }
+
     pub fn check_expr_presence_in(
         db: &Connection,
         market: MarketDomain,
