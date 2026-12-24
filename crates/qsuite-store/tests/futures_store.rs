@@ -62,6 +62,8 @@ fn publish_read_range_and_verify_futures_tables() {
     let contracts = vec![
         sample_contract("IF2403.CCFX", "2023-07-24", "2024-03-15"),
         sample_contract("IM2503.CCFX", "2024-07-22", "2025-03-21"),
+        sample_contract("TS2403.CCFX", "2023-06-12", "2024-03-08"),
+        sample_contract("T2503.CCFX", "2024-06-17", "2025-03-14"),
     ];
     store.publish_future_contract(&contracts).unwrap();
 
@@ -70,12 +72,17 @@ fn publish_read_range_and_verify_futures_tables() {
         2024,
         vec![
             sample_bar("IF2403.CCFX", "2024-01-02", "3400.2000"),
+            sample_bar("TS2403.CCFX", "2024-01-02", "101.2340"),
             sample_bar("IF2403.CCFX", "2024-01-03", "3410.4000"),
+            sample_bar("TS2403.CCFX", "2024-01-03", "101.2500"),
         ],
     );
     bars.insert(
         2025,
-        vec![sample_bar("IM2503.CCFX", "2025-01-02", "5800.0000")],
+        vec![
+            sample_bar("IM2503.CCFX", "2025-01-02", "5800.0000"),
+            sample_bar("T2503.CCFX", "2025-01-02", "108.4550"),
+        ],
     );
     store.publish_future_daily_bar(&bars).unwrap();
 
@@ -95,14 +102,32 @@ fn publish_read_range_and_verify_futures_tables() {
             trade_date: d3,
             dominant_contract_id: "IM2503.CCFX".parse().unwrap(),
         },
+        FutureDominant {
+            product: FutureProduct::Ts,
+            trade_date: d1,
+            dominant_contract_id: "TS2403.CCFX".parse().unwrap(),
+        },
+        FutureDominant {
+            product: FutureProduct::Ts,
+            trade_date: d2,
+            dominant_contract_id: "TS2403.CCFX".parse().unwrap(),
+        },
+        FutureDominant {
+            product: FutureProduct::T,
+            trade_date: d3,
+            dominant_contract_id: "T2503.CCFX".parse().unwrap(),
+        },
     ];
     store.publish_future_dominant(&dominant).unwrap();
 
-    assert_eq!(store.read_future_contract().unwrap(), contracts);
-    assert_eq!(store.read_future_daily_bar_year(2024).unwrap().len(), 2);
+    let read_contracts = store.read_future_contract().unwrap();
+    assert_eq!(read_contracts, contracts);
+    assert_eq!(read_contracts[2].underlying_index, None);
+    assert_eq!(read_contracts[3].underlying_index, None);
+    assert_eq!(store.read_future_daily_bar_year(2024).unwrap().len(), 4);
     assert_eq!(
         store.read_future_daily_bar_range(2024, 2025).unwrap().len(),
-        3
+        6
     );
     assert_eq!(store.read_future_dominant().unwrap(), dominant);
 
@@ -183,8 +208,16 @@ fn validators_reject_malformed_futures_rows() {
     assert!(validate_future_contract_table(&[bad_c2]).is_err());
 
     let mut bad_c3 = c.clone();
-    bad_c3.underlying_index = "000905.SH".parse().unwrap();
+    bad_c3.underlying_index = Some("000905.SH".parse().unwrap());
     assert!(validate_future_contract_table(&[bad_c3]).is_err());
+
+    let mut bad_c3_none = c.clone();
+    bad_c3_none.underlying_index = None;
+    assert!(validate_future_contract_table(&[bad_c3_none]).is_err());
+
+    let mut bad_treasury = sample_contract("T2403.CCFX", "2023-06-19", "2024-03-08");
+    bad_treasury.underlying_index = Some("000300.SH".parse().unwrap());
+    assert!(validate_future_contract_table(&[bad_treasury]).is_err());
 
     let mut bad_c4 = c.clone();
     bad_c4.name = "   ".into();

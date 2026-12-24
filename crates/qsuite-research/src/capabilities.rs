@@ -396,7 +396,11 @@ mod tests {
             }
         };
         store
-            .publish_future_contract(&[make_contract("IF2403.CCFX"), make_contract("IM2403.CCFX")])
+            .publish_future_contract(&[
+                make_contract("IF2403.CCFX"),
+                make_contract("IM2403.CCFX"),
+                make_contract("T2403.CCFX"),
+            ])
             .unwrap();
         let p = Decimal::from(3400);
         let mut bars = BTreeMap::new();
@@ -435,6 +439,6 @@ mod tests {
         assert!(tables.future_contract);
         assert!(tables.future_daily_bar);
         assert!(tables.future_dominant);
-        assert_eq!(caps.available_future_products, vec!["IF", "IM"]);
+        assert_eq!(caps.available_future_products, vec!["IF", "IM", "T"]);
     }
 }

@@ -74,7 +74,7 @@ pub mod meta;
 pub mod futures;
 pub use futures::{
     FutureContract, FutureContractId, FutureDailyBar, FutureDominant, FutureProduct,
-    cffex_index_future_limits,
+    cffex_future_limits, cffex_index_future_limits,
 };
 
 macro_rules! impl_str_serde {

@@ -226,6 +226,10 @@ fn sdk_future_product(p: core::FutureProduct) -> FutureProduct {
         core::FutureProduct::Ih => FutureProduct::Ih,
         core::FutureProduct::Ic => FutureProduct::Ic,
         core::FutureProduct::Im => FutureProduct::Im,
+        core::FutureProduct::Ts => FutureProduct::Ts,
+        core::FutureProduct::Tf => FutureProduct::Tf,
+        core::FutureProduct::T => FutureProduct::T,
+        core::FutureProduct::Tl => FutureProduct::Tl,
     }
 }
 
@@ -235,6 +239,10 @@ fn core_future_product(p: FutureProduct) -> core::FutureProduct {
         FutureProduct::Ih => core::FutureProduct::Ih,
         FutureProduct::Ic => core::FutureProduct::Ic,
         FutureProduct::Im => core::FutureProduct::Im,
+        FutureProduct::Ts => core::FutureProduct::Ts,
+        FutureProduct::Tf => core::FutureProduct::Tf,
+        FutureProduct::T => core::FutureProduct::T,
+        FutureProduct::Tl => core::FutureProduct::Tl,
     }
 }
 
@@ -781,7 +789,7 @@ impl MarketView {
         Some(FutureInfoView {
             symbol: sym,
             product: sdk_future_product(c.product),
-            underlying_index: symbol(c.underlying_index),
+            underlying_index: c.underlying_index.map_or(Symbol::NONE, symbol),
             multiplier: c.multiplier,
             tick_size: crate::cny_price(c.tick_size),
             list_date: date_int(c.list_date),
