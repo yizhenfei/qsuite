@@ -10417,6 +10417,17 @@ output = 'open - close'",
         other => panic!("expected Created, got {other:?}"),
     };
 
+    let registry = s.registry();
+    assert!(registry.stored_equivalent_expr(&c_pos).unwrap().is_none());
+    assert!(registry.stored_equivalent_expr(&c_neg).unwrap().is_none());
+    let stored = registry
+        .stored_equivalent_expr(&c_oriented)
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.expr_toml, c_pos.expr_toml);
+    assert_eq!(stored.expr_hash, c_pos.expr_hash);
+    assert_ne!(stored.expr_hash, c_oriented.expr_hash);
+
     // Exact match rejected on RejectExisting.
     assert!(matches!(
         s.create_factor(CreateFactorCmd {
@@ -10478,6 +10489,29 @@ output = 'open - close'",
         other => panic!("expected Created for -F, got {other:?}"),
     };
     assert_ne!(created_neg.id, created_pos.id);
+
+    let db = Connection::open(s.path()).unwrap();
+    db.execute(
+        "UPDATE factors SET expr_hash = 'corrupt' WHERE id = ?1",
+        [created_pos.id],
+    )
+    .unwrap();
+    assert!(matches!(
+        registry.stored_equivalent_expr(&c_oriented),
+        Err(FactorServiceError::Storage(_))
+    ));
+
+    // A self-consistent exact hash must still agree with the oriented index.
+    let other = qsuite_factor::compile_expr(m, "[steps]\noutput = 'high'").unwrap();
+    db.execute(
+        "UPDATE factors SET expr_toml = ?1, expr_hash = ?2 WHERE id = ?3",
+        rusqlite::params![other.expr_toml, other.expr_hash, created_pos.id],
+    )
+    .unwrap();
+    assert!(matches!(
+        registry.stored_equivalent_expr(&c_oriented),
+        Err(FactorServiceError::Storage(_))
+    ));
 }
 
 #[test]

@@ -1327,6 +1327,13 @@ impl<'a> MineOrchestrator<'a> {
                             session.perf.eval.probe_wall_ms.saturating_add(probe_ms);
                     }
 
+                    timed(&mut round.timing.eval_ms, || {
+                        session.reevaluate_stored_exprs(
+                            store,
+                            &mut pending,
+                            &self.config.quality_gate,
+                        )
+                    })?;
                     timed(&mut round.timing.dedup_ms, || {
                         session.prepare_dedup_gate(store, &self.config.dedup_gate, pending)
                     })?;
@@ -2579,6 +2586,41 @@ impl MiningSession<'_> {
             .collect::<Vec<_>>();
         self.round_fields = batch_fields(&self.eval, jobs.iter().map(|(_, p)| &p.spec))?;
         self.evaluate(&mut jobs, quality, warmup_days, false)?;
+        Ok(())
+    }
+    // Resolve identity after sign selection and window probing. A global factor can
+    // be algebraically equivalent without owning the candidate's exact program.
+    fn reevaluate_stored_exprs(
+        &mut self,
+        store: &FactorService,
+        pending: &mut [(usize, &mut PendingCandidate)],
+        quality: &QualityGateConfig,
+    ) -> Result<(), LlmError> {
+        let mut jobs = Vec::new();
+        for (index, p) in pending.iter_mut() {
+            if matches!(p.evaluation, Some(Ok(_)))
+                && let Some(stored) = store.stored_equivalent_expr(&p.checked)?
+            {
+                p.spec = stored.spec.clone();
+                p.expr_toml.clone_from(&stored.expr_toml);
+                p.checked = stored;
+                p.unflipped_toml = None;
+                jobs.push((*index, &mut **p));
+            }
+        }
+        let Some(days) = jobs.iter().map(|(_, p)| p.checked.warmup_days).max() else {
+            return Ok(());
+        };
+        let loaded = self.context().warmup_days;
+        if days > loaded {
+            self.context = None;
+        }
+        let mut fixed = quality.clone();
+        fixed.auto_flip_sign = false;
+        let meta = self.evaluate(&mut jobs, &fixed, loaded.max(days), false)?;
+        if days > loaded {
+            self.promote_warmup(store, meta, pending)?;
+        }
         Ok(())
     }
     fn promote_warmup(

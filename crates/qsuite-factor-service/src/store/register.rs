@@ -750,6 +750,37 @@ impl FactorService {
         check_expr_presence_in(&conn, market, checked)
     }
 
+    /// Recompile the stored representative only for a non-exact, same-direction match.
+    pub fn stored_equivalent_expr(&self, checked: &CheckedFactor) -> Result<Option<CheckedFactor>> {
+        let (factor_id, expr_toml, expr_hash) = {
+            let Some(conn) = self.open_ro_if_exists()? else {
+                return Ok(None);
+            };
+            let Some(ExprMatch {
+                factor_id,
+                equivalence: ExprEquivalence::OrientedAlgebraic,
+            }) = check_expr_presence_in(&conn, checked.market, checked)?
+            else {
+                return Ok(None);
+            };
+            conn.query_row(
+                "SELECT expr_toml, expr_hash FROM factors WHERE id = ?1",
+                [factor_id],
+                |r| Ok((factor_id, r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+            )?
+        };
+        let stored = qsuite_factor::compile_expr(checked.market, &expr_toml)
+            .map_err(FactorServiceError::Factor)?;
+        if stored.expr_hash != expr_hash
+            || stored.oriented_canonical_hash != checked.oriented_canonical_hash
+        {
+            return Err(FactorServiceError::Storage(format!(
+                "stored expression hash mismatch for factor {factor_id}"
+            )));
+        }
+        Ok(Some(stored))
+    }
+
     pub fn check_expr_presence_in(
         db: &Connection,
         market: MarketDomain,
