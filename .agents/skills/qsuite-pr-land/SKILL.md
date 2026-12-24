@@ -55,11 +55,11 @@ Check disk space first (`df -h /data`): a worktree `target/debug` (~25 GB) plus 
    ./scripts/qa-check.sh rust-lint
    ```
 2. Run targeted `nextest` with `QSUITE_NEXTEST_PROFILE=ci` (always read `target/nextest/ci/junit.xml` on failure instead of relying on PTY output; include `-p qsuite-strategy-compiler` whenever `qsuite-strategy-sdk` changed).
-3. Before running `diff-cov`, **commit locally** (`scripts/qa-check.sh diff-cov` diffs `origin/main...HEAD`); if `/data` has `< 35 GB` free, remove your own worktree `target/debug` first. `qa-check.sh diff-cov` defaults to `<worktree>/target/llvm-cov` (isolated from `target/debug` and removed with the worktree):
+3. Before running `diff-cov`, **commit locally** (`scripts/qa-check.sh diff-cov` diffs `origin/main...HEAD`); if `/data` has `< 40 GB` free, remove your own worktree `target/debug` or `target/llvm-cov` first. `qa-check.sh diff-cov` defaults to `<worktree>/target/llvm-cov` (isolated from `target/debug` and removed with the worktree):
    ```bash
    QSUITE_NEXTEST_PROFILE=ci ./scripts/qa-check.sh diff-cov origin/main
    ```
-   Confirm `>= 90.0%`, then delete `./target/llvm-cov` when done to reclaim disk space immediately. (Never delete another session's worktree or build directories.)
+   Confirm `>= 90.0%`. When `/data` has `>= 40 GB` free, **keep and reuse `<worktree>/target/llvm-cov`** across PRs in the same worktree instead of creating disposable per-PR `/data/build/coverage/<branch>` directories that force full cold recompiles; delete `./target/llvm-cov` only when `/data` drops `< 40 GB` or when tearing down the worktree. When `sccache` is configured globally, multi-worktree builds automatically share cached crates. (Never delete another session's worktree or build directories.)
 
 ## 4. Push, Watch CI, Merge & Clean Up
 
@@ -68,7 +68,7 @@ Check disk space first (`df -h /data`): a worktree `target/debug` (~25 GB) plus 
    ```bash
    gh pr checks <num> --repo yizhenfei/qsuite --watch --interval 15
    ```
-3. Merge using `--merge` only (do not run `deploy-prod.sh`):
+3. Merge using `--merge` only (do not run `deploy-prod.sh`). When running as a Worker under `qsuite-batch-fix`, **skip `gh pr merge`** and report Ready to Merge back to the Coordinator for Merge Train serialization:
    ```bash
    gh pr merge <num> --repo yizhenfei/qsuite --merge
    ```
