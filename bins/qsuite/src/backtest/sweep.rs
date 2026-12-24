@@ -227,6 +227,15 @@ pub(super) struct SweepSpec {
     pub start: Option<String>,
     pub end: Option<String>,
     pub cash: Option<String>,
+    pub subportfolio: Vec<String>,
+    pub future_margin_rate: Option<String>,
+    pub future_maintenance_margin_rate: Option<String>,
+    pub future_open_commission_rate: Option<String>,
+    pub future_close_yesterday_commission_rate: Option<String>,
+    pub future_close_today_commission_rate: Option<String>,
+    pub future_slippage_ticks: Option<u32>,
+    pub future_margin: Vec<String>,
+    pub future_commission: Vec<String>,
     pub slippage_bps: Option<String>,
     pub slippage_ticks: Option<u32>,
     pub etf_slippage_bps: Option<String>,
@@ -300,6 +309,9 @@ pub(super) fn run_sweep(c: &Client, spec: SweepSpec) -> Result<Value> {
     }
     let common_factors = parse_common_factors(spec.factor)?;
     let common_params = parse_common_params(spec.param)?;
+    let subportfolios = super::parse_subportfolios(&spec.subportfolio)?;
+    let future_product_overrides =
+        super::parse_future_product_overrides(&spec.future_margin, &spec.future_commission)?;
 
     // Read-only preflight
     let root = c.cfg.study_path(None)?;
@@ -455,6 +467,30 @@ pub(super) fn run_sweep(c: &Client, spec: SweepSpec) -> Result<Value> {
         });
         if let Some(v) = &spec.cash {
             req["initial_cash"] = json!(v);
+        }
+        if !subportfolios.is_empty() {
+            req["subportfolios"] = json!(subportfolios);
+        }
+        if let Some(v) = &spec.future_margin_rate {
+            req["future_margin_rate"] = json!(v);
+        }
+        if let Some(v) = &spec.future_maintenance_margin_rate {
+            req["future_maintenance_margin_rate"] = json!(v);
+        }
+        if let Some(v) = &spec.future_open_commission_rate {
+            req["future_open_commission_rate"] = json!(v);
+        }
+        if let Some(v) = &spec.future_close_yesterday_commission_rate {
+            req["future_close_yesterday_commission_rate"] = json!(v);
+        }
+        if let Some(v) = &spec.future_close_today_commission_rate {
+            req["future_close_today_commission_rate"] = json!(v);
+        }
+        if let Some(v) = spec.future_slippage_ticks {
+            req["future_slippage_ticks"] = json!(v);
+        }
+        if !future_product_overrides.is_empty() {
+            req["future_product_overrides"] = json!(future_product_overrides);
         }
         if let Some(v) = &spec.slippage_bps {
             req["slippage_bps"] = json!(v);

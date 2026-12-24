@@ -1995,3 +1995,62 @@ fn abi_v5_future_orders_mock_subportfolios_and_phase_masks() {
     assert!(ffi_ctx.future_history(if_sym, 5).is_empty());
     assert_eq!(ffi_ctx.positions_in(1).len(), 0);
 }
+
+#[test]
+fn cffex_futures_alias_and_product_defaults_keep_abi_v5() {
+    assert_eq!(ABI_VERSION, 5);
+    assert_eq!(
+        SubPortfolioKind::CFFEX_FUTURES,
+        SubPortfolioKind::IndexFutures
+    );
+    assert!(SubPortfolioKind::Stock.is_stock());
+    assert!(!SubPortfolioKind::Stock.is_futures());
+    assert!(!SubPortfolioKind::IndexFutures.is_stock());
+    assert!(SubPortfolioKind::CFFEX_FUTURES.is_futures());
+
+    assert_eq!(FutureProduct::ALL.len(), 8);
+    for (p, mult, init_bps, maint_bps) in [
+        (FutureProduct::If, 300, 1_200, 800),
+        (FutureProduct::Ih, 300, 1_200, 800),
+        (FutureProduct::Ic, 200, 1_200, 800),
+        (FutureProduct::Im, 200, 1_200, 800),
+        (FutureProduct::Ts, 20_000, 100, 50),
+        (FutureProduct::Tf, 10_000, 200, 120),
+        (FutureProduct::T, 10_000, 350, 200),
+        (FutureProduct::Tl, 10_000, 450, 350),
+    ] {
+        assert_eq!(FutureProduct::parse(p.as_str()), Some(p));
+        assert_eq!(p.as_str().parse::<FutureProduct>(), Ok(p));
+        assert_eq!(p.default_multiplier(), mult);
+        assert_eq!(p.default_initial_margin_rate_bps(), init_bps);
+        assert_eq!(p.default_maintenance_margin_rate_bps(), maint_bps);
+    }
+    assert_eq!(FutureProduct::parse("CU"), None);
+    assert!("if".parse::<FutureProduct>().is_err());
+
+    // Same CFFEX futures subportfolio can hold both IF and T contracts simultaneously.
+    let if_sym = Symbol::from_str("IF2406.CCFX");
+    let t_sym = Symbol::from_str("T2406.CCFX");
+    let mut ctx = crate::mock::MockContext::synthetic("cn_a", &[])
+        .with_futures_subportfolio(Money::cny_yuan(500_000));
+    let mk_pos = |symbol: Symbol, mult: i32, notional: i64, margin: i64| FuturePositionView {
+        subportfolio_index: 1,
+        symbol,
+        side: PositionSide::Long,
+        total_qty: Qty::shares(1),
+        yesterday_qty: Qty::shares(1),
+        today_qty: Qty::shares(0),
+        multiplier: mult,
+        avg_open_price: Price::cny_raw(100 * 10_000),
+        pre_settle: Price::cny_raw(100 * 10_000),
+        last_price: Price::cny_raw(100 * 10_000),
+        notional_value: Money::cny_yuan(notional),
+        margin_used: Money::cny_yuan(margin),
+        unrealized_pnl: Money::cny_yuan(0),
+    };
+    ctx.set_future_position(1, mk_pos(if_sym, 300, 1_050_000, 126_000));
+    ctx.set_future_position(1, mk_pos(t_sym, 10_000, 1_040_000, 36_400));
+    assert_eq!(ctx.future_positions(1).len(), 2);
+    assert!(ctx.future_position(1, if_sym, PositionSide::Long).is_some());
+    assert!(ctx.future_position(1, t_sym, PositionSide::Long).is_some());
+}

@@ -1812,6 +1812,9 @@ pub struct RunBacktestRequest {
     pub future_close_today_commission_rate: Decimal,
     #[serde(default = "default_future_slippage_ticks")]
     pub future_slippage_ticks: u32,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub future_product_overrides:
+        BTreeMap<qsuite_core::FutureProduct, qsuite_backtest_types::FutureProductRuleOverride>,
     pub commission_rate: Decimal,
     pub min_commission: Decimal,
     pub etf_min_commission: Decimal,
@@ -2420,6 +2423,17 @@ fn backtest_request_uses_binary_plugin_attachment() {
             ),
             future_close_today_commission_rate: default_future_close_today_commission_rate(),
             future_slippage_ticks: default_future_slippage_ticks(),
+            future_product_overrides: BTreeMap::from([(
+                qsuite_core::FutureProduct::T,
+                qsuite_backtest_types::FutureProductRuleOverride {
+                    margin_rate: Some(Decimal::new(4, 2)),
+                    maintenance_margin_rate: Some(Decimal::new(25, 3)),
+                    commission_mode: Some(qsuite_backtest_types::FutureCommissionMode::PerLot),
+                    open_commission: Some(Decimal::new(35, 1)),
+                    close_yesterday_commission: Some(Decimal::new(35, 1)),
+                    close_today_commission: Some(Decimal::ZERO),
+                },
+            )]),
             commission_rate: Decimal::new(25, 5),
             min_commission: Decimal::from(5),
             etf_min_commission: Decimal::from(5),
@@ -2463,6 +2477,20 @@ fn backtest_request_uses_binary_plugin_attachment() {
     );
     assert_eq!(decoded.money_market_etf_slippage_ticks, Some(0));
     assert_eq!(decoded.risk_free_rate, Decimal::new(2, 2));
+    assert_eq!(
+        decoded
+            .future_product_overrides
+            .get(&qsuite_core::FutureProduct::T)
+            .and_then(|o| o.margin_rate),
+        Some(Decimal::new(4, 2))
+    );
+    assert_eq!(
+        decoded
+            .future_product_overrides
+            .get(&qsuite_core::FutureProduct::T)
+            .and_then(|o| o.commission_mode),
+        Some(qsuite_backtest_types::FutureCommissionMode::PerLot)
+    );
 }
 
 #[test]
@@ -2812,6 +2840,7 @@ fn heterogeneous_backtest_abi_filtering_and_error_kind() {
         future_close_yesterday_commission_rate: default_future_close_yesterday_commission_rate(),
         future_close_today_commission_rate: default_future_close_today_commission_rate(),
         future_slippage_ticks: default_future_slippage_ticks(),
+        future_product_overrides: BTreeMap::new(),
         commission_rate: rust_decimal::Decimal::ZERO,
         min_commission: rust_decimal::Decimal::ZERO,
         etf_min_commission: rust_decimal::Decimal::ZERO,
@@ -2871,6 +2900,7 @@ fn backtest_affinity_fixture() -> RunBacktestRequest {
         future_close_yesterday_commission_rate: default_future_close_yesterday_commission_rate(),
         future_close_today_commission_rate: default_future_close_today_commission_rate(),
         future_slippage_ticks: default_future_slippage_ticks(),
+        future_product_overrides: BTreeMap::new(),
         commission_rate: rust_decimal::Decimal::ZERO,
         min_commission: rust_decimal::Decimal::ZERO,
         etf_min_commission: rust_decimal::Decimal::ZERO,
@@ -3068,6 +3098,7 @@ fn model_attachments_omit_inline_payloads_and_hash_content_not_offset() {
             ),
             future_close_today_commission_rate: default_future_close_today_commission_rate(),
             future_slippage_ticks: default_future_slippage_ticks(),
+            future_product_overrides: BTreeMap::new(),
             commission_rate: Decimal::ZERO,
             min_commission: Decimal::ZERO,
             etf_min_commission: Decimal::ZERO,
@@ -3150,6 +3181,7 @@ fn model_attachments_omit_inline_payloads_and_hash_content_not_offset() {
                     future_close_today_commission_rate: default_future_close_today_commission_rate(
                     ),
                     future_slippage_ticks: default_future_slippage_ticks(),
+                    future_product_overrides: BTreeMap::new(),
                     commission_rate: Decimal::ZERO,
                     min_commission: Decimal::ZERO,
                     etf_min_commission: Decimal::ZERO,
@@ -3544,6 +3576,7 @@ fn combine_affinity_scope_tracks_winsor_clip_sigma() {
         future_close_yesterday_commission_rate: default_future_close_yesterday_commission_rate(),
         future_close_today_commission_rate: default_future_close_today_commission_rate(),
         future_slippage_ticks: default_future_slippage_ticks(),
+        future_product_overrides: BTreeMap::new(),
         commission_rate: Decimal::ZERO,
         min_commission: Decimal::ZERO,
         etf_min_commission: Decimal::ZERO,

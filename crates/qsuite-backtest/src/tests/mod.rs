@@ -275,3 +275,54 @@ fn optional_etf_slippage_serde_and_report_config_roundtrip() {
     assert_eq!(emitted["money_market_etf_slippage_bps"], "0.1");
     assert_eq!(emitted["money_market_etf_slippage_ticks"], 0);
 }
+
+#[test]
+fn report_config_futures_overrides_and_cffex_alias_roundtrip() {
+    // Pure stock default omits all futures keys.
+    let base = crate::report::report_config(&BacktestConfig::default());
+    assert!(base.get("subportfolios").is_none());
+    assert!(base.get("future_margin_rate").is_none());
+    assert!(base.get("future_product_overrides").is_none());
+
+    let mut cfg = BacktestConfig {
+        subportfolios: vec![
+            crate::SubPortfolioConfig {
+                kind: crate::SubPortfolioKind::Stock,
+                initial_cash: d("700000"),
+            },
+            crate::SubPortfolioConfig {
+                kind: crate::SubPortfolioKind::CFFEX_FUTURES,
+                initial_cash: d("300000"),
+            },
+        ],
+        ..BacktestConfig::default()
+    };
+    cfg.future_product_overrides.insert(
+        qsuite_core::FutureProduct::T,
+        crate::FutureProductRuleOverride {
+            margin_rate: Some(d("0.04")),
+            maintenance_margin_rate: Some(d("0.025")),
+            commission_mode: Some(crate::FutureCommissionMode::PerLot),
+            open_commission: Some(d("3.5")),
+            close_yesterday_commission: Some(d("3.5")),
+            close_today_commission: Some(Decimal::ZERO),
+        },
+    );
+    let mut emitted = crate::report::report_config(&cfg);
+    assert_eq!(emitted["future_margin_rate"], "0.12");
+    assert_eq!(emitted["subportfolios"][1]["kind"], "index_futures");
+    assert_eq!(
+        emitted["future_product_overrides"]["T"]["margin_rate"],
+        "0.04"
+    );
+    // Numeric JSON literals and "cffex_futures" alias deserialize cleanly.
+    emitted["subportfolios"][1]["kind"] = "cffex_futures".into();
+    emitted["future_product_overrides"]["T"]["open_commission"] = serde_json::json!(3.5);
+    let restored: BacktestConfig = serde_json::from_value(emitted).unwrap();
+    assert_eq!(restored.subportfolios, cfg.subportfolios);
+    assert_eq!(
+        restored.future_product_overrides,
+        cfg.future_product_overrides
+    );
+    restored.validate().unwrap();
+}

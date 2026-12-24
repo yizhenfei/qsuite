@@ -14,7 +14,9 @@ pub use hw::*;
 pub use kernel::*;
 pub use pack::*;
 pub use protocol::*;
-pub use qsuite_backtest_types::{SubPortfolioConfig, SubPortfolioKind};
+pub use qsuite_backtest_types::{
+    FutureCommissionMode, FutureProductRuleOverride, SubPortfolioConfig, SubPortfolioKind,
+};
 pub use qsuite_combine::{
     ScratchVolumeStats, adaptive_combine_memory_limit_bytes, combine_scratch_required_bytes,
     default_scratch_dir, estimate_combine_window_bytes, probe_scratch_volume,
@@ -26,7 +28,7 @@ pub use qsuite_gru::{
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 pub const QSUITE_BUILD_ID: &str = env!("QSUITE_RESOLVED_BUILD_ID");
-pub const PROTOCOL_VERSION: u32 = 44;
+pub const PROTOCOL_VERSION: u32 = 45;
 pub const EXIT_UPGRADE_REQUIRED: i32 = 75;
 pub fn verify_auth_token(expected: &str, provided: &str) -> bool {
     !expected.trim().is_empty()

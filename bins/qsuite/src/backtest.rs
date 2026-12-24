@@ -12,13 +12,15 @@ fn parse_subportfolios(raw: &[String]) -> Result<Vec<Value>> {
     let mut out = Vec::with_capacity(raw.len());
     for entry in raw {
         let (kind, cash) = entry.split_once(':').ok_or_else(|| {
-            CliError::invalid_argument("expected --subportfolio KIND:CASH (stock or index_futures)")
+            CliError::invalid_argument(
+                "expected --subportfolio KIND:CASH (stock, index_futures, or cffex_futures)",
+            )
         })?;
         let kind = kind.trim().to_ascii_lowercase();
         let cash = cash.trim();
-        if !matches!(kind.as_str(), "stock" | "index_futures") {
+        if !matches!(kind.as_str(), "stock" | "index_futures" | "cffex_futures") {
             return Err(CliError::invalid_argument(format!(
-                "unknown subportfolio kind '{kind}' (expected stock or index_futures)"
+                "unknown subportfolio kind '{kind}' (expected stock, index_futures, or cffex_futures)"
             ))
             .into());
         }
@@ -31,6 +33,120 @@ fn parse_subportfolios(raw: &[String]) -> Result<Vec<Value>> {
         out.push(json!({"kind": kind, "initial_cash": cash}));
     }
     Ok(out)
+}
+
+fn expand_future_product_target(raw: &str) -> Result<&'static [&'static str]> {
+    match raw.trim().to_ascii_uppercase().as_str() {
+        "IF" => Ok(&["IF"]),
+        "IH" => Ok(&["IH"]),
+        "IC" => Ok(&["IC"]),
+        "IM" => Ok(&["IM"]),
+        "TS" => Ok(&["TS"]),
+        "TF" => Ok(&["TF"]),
+        "T" => Ok(&["T"]),
+        "TL" => Ok(&["TL"]),
+        "TREASURY" => Ok(&["TS", "TF", "T", "TL"]),
+        "EQUITY_INDEX" => Ok(&["IF", "IH", "IC", "IM"]),
+        other => Err(CliError::invalid_argument(format!(
+            "unknown future product '{other}' (expected IF, IH, IC, IM, TS, TF, T, TL, TREASURY, or EQUITY_INDEX)"
+        ))
+        .into()),
+    }
+}
+
+fn parse_non_negative_decimal_arg(label: &str, raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if decimal_parts(trimmed).is_some_and(|(value, _)| value >= 0) {
+        Ok(trimmed.to_owned())
+    } else {
+        Err(CliError::invalid_argument(format!(
+            "invalid {label} '{raw}': expected non-negative exact decimal"
+        ))
+        .into())
+    }
+}
+
+fn parse_future_product_overrides(
+    margins: &[String],
+    commissions: &[String],
+) -> Result<std::collections::BTreeMap<String, Value>> {
+    use std::collections::{BTreeMap, HashSet};
+    let mut out: BTreeMap<String, serde_json::Map<String, Value>> = BTreeMap::new();
+    let mut seen_margin: HashSet<&'static str> = HashSet::new();
+    let mut seen_commission: HashSet<&'static str> = HashSet::new();
+
+    for entry in margins {
+        let parts: Vec<&str> = entry.split(':').collect();
+        if !matches!(parts.len(), 2 | 3) {
+            return Err(CliError::invalid_argument(
+                "expected --future-margin PRODUCT:INIT[:MAINT]",
+            )
+            .into());
+        }
+        let products = expand_future_product_target(parts[0])?;
+        let init = parse_non_negative_decimal_arg("future margin_rate", parts[1])?;
+        let maint = if parts.len() == 3 {
+            Some(parse_non_negative_decimal_arg(
+                "future maintenance_margin_rate",
+                parts[2],
+            )?)
+        } else {
+            None
+        };
+        for &product in products {
+            if !seen_margin.insert(product) {
+                return Err(CliError::invalid_argument(format!(
+                    "duplicate --future-margin override for product {product}"
+                ))
+                .into());
+            }
+            let obj = out.entry(product.to_owned()).or_default();
+            obj.insert("margin_rate".into(), json!(init));
+            if let Some(ref m) = maint {
+                obj.insert("maintenance_margin_rate".into(), json!(m));
+            }
+        }
+    }
+
+    for entry in commissions {
+        let parts: Vec<&str> = entry.split(':').collect();
+        if parts.len() != 5 {
+            return Err(CliError::invalid_argument(
+                "expected --future-commission PRODUCT:MODE:OPEN:CLOSE_YESTERDAY:CLOSE_TODAY",
+            )
+            .into());
+        }
+        let products = expand_future_product_target(parts[0])?;
+        let mode = parts[1].trim().to_ascii_lowercase();
+        if !matches!(mode.as_str(), "by_notional" | "per_lot") {
+            return Err(CliError::invalid_argument(format!(
+                "unknown future commission mode '{mode}' (expected by_notional or per_lot)"
+            ))
+            .into());
+        }
+        let open = parse_non_negative_decimal_arg("future open_commission", parts[2])?;
+        let close_y =
+            parse_non_negative_decimal_arg("future close_yesterday_commission", parts[3])?;
+        let close_t = parse_non_negative_decimal_arg("future close_today_commission", parts[4])?;
+        for &product in products {
+            if !seen_commission.insert(product) {
+                return Err(CliError::invalid_argument(format!(
+                    "duplicate --future-commission override for product {product}"
+                ))
+                .into());
+            }
+            let obj = out.entry(product.to_owned()).or_default();
+            obj.insert("commission_mode".into(), json!(mode));
+            obj.insert("open_commission".into(), json!(open));
+            obj.insert("close_yesterday_commission".into(), json!(close_y));
+            obj.insert("close_today_commission".into(), json!(close_t));
+        }
+    }
+
+    Ok(out
+        .into_iter()
+        .map(|(k, v)| (k, Value::Object(v)))
+        .collect())
 }
 
 fn parse_factor_binding_pairs(raw: &[String]) -> Result<Vec<(String, String)>> {
@@ -298,27 +414,33 @@ pub enum Backtest {
         end: Option<String>,
         #[arg(long)]
         cash: Option<String>,
-        /// Repeatable subportfolio allocation in `<kind>:<cash>` format (`stock` or `index_futures`)
+        /// Repeatable subportfolio allocation in `<kind>:<cash>` format (`stock`, `index_futures`, or `cffex_futures`)
         #[arg(long)]
         subportfolio: Vec<String>,
-        /// Initial margin rate for CFFEX index futures (default 0.12)
+        /// Initial margin rate for CFFEX equity index futures (default 0.12)
         #[arg(long)]
         future_margin_rate: Option<String>,
-        /// Maintenance margin rate triggering forced liquidation (default 0.08)
+        /// Maintenance margin rate for CFFEX equity index futures (default 0.08)
         #[arg(long)]
         future_maintenance_margin_rate: Option<String>,
-        /// Open commission rate for index futures (default 0.000023)
+        /// Open commission rate for CFFEX equity index futures (default 0.000023)
         #[arg(long)]
         future_open_commission_rate: Option<String>,
-        /// Close-yesterday commission rate for index futures (default 0.000023)
+        /// Close-yesterday commission rate for CFFEX equity index futures (default 0.000023)
         #[arg(long)]
         future_close_yesterday_commission_rate: Option<String>,
-        /// Close-today commission rate for index futures (default 0.00023)
+        /// Close-today commission rate for CFFEX equity index futures (default 0.00023)
         #[arg(long)]
         future_close_today_commission_rate: Option<String>,
-        /// Extra adverse ticks per index futures fill (default 1)
+        /// Extra adverse ticks per futures fill (default 1)
         #[arg(long)]
         future_slippage_ticks: Option<u32>,
+        /// Repeatable per-product margin override `<PRODUCT>:<INIT>[:<MAINT>]` (supports TREASURY/EQUITY_INDEX)
+        #[arg(long)]
+        future_margin: Vec<String>,
+        /// Repeatable per-product commission override `<PRODUCT>:<MODE>:<OPEN>:<CLOSE_Y>:<CLOSE_T>`
+        #[arg(long)]
+        future_commission: Vec<String>,
         /// One-way slippage in basis points, added to ticks and clamped to price limits (default 0)
         #[arg(long, value_parser = slippage)]
         slippage_bps: Option<String>,
@@ -450,6 +572,33 @@ pub enum Backtest {
         end: Option<String>,
         #[arg(long)]
         cash: Option<String>,
+        /// Repeatable subportfolio allocation in `<kind>:<cash>` format (`stock`, `index_futures`, or `cffex_futures`)
+        #[arg(long)]
+        subportfolio: Vec<String>,
+        /// Initial margin rate for CFFEX equity index futures (default 0.12)
+        #[arg(long)]
+        future_margin_rate: Option<String>,
+        /// Maintenance margin rate for CFFEX equity index futures (default 0.08)
+        #[arg(long)]
+        future_maintenance_margin_rate: Option<String>,
+        /// Open commission rate for CFFEX equity index futures (default 0.000023)
+        #[arg(long)]
+        future_open_commission_rate: Option<String>,
+        /// Close-yesterday commission rate for CFFEX equity index futures (default 0.000023)
+        #[arg(long)]
+        future_close_yesterday_commission_rate: Option<String>,
+        /// Close-today commission rate for CFFEX equity index futures (default 0.00023)
+        #[arg(long)]
+        future_close_today_commission_rate: Option<String>,
+        /// Extra adverse ticks per futures fill (default 1)
+        #[arg(long)]
+        future_slippage_ticks: Option<u32>,
+        /// Repeatable per-product margin override `<PRODUCT>:<INIT>[:<MAINT>]` (supports TREASURY/EQUITY_INDEX)
+        #[arg(long)]
+        future_margin: Vec<String>,
+        /// Repeatable per-product commission override `<PRODUCT>:<MODE>:<OPEN>:<CLOSE_Y>:<CLOSE_T>`
+        #[arg(long)]
+        future_commission: Vec<String>,
         #[arg(long, value_parser = slippage)]
         slippage_bps: Option<String>,
         #[arg(long)]
@@ -573,6 +722,8 @@ impl Backtest {
                 future_close_yesterday_commission_rate,
                 future_close_today_commission_rate,
                 future_slippage_ticks,
+                future_margin,
+                future_commission,
                 slippage_bps,
                 slippage_ticks,
                 etf_slippage_bps,
@@ -589,6 +740,8 @@ impl Backtest {
             } => {
                 let factors = resolve_factor_bindings(c, factor)?;
                 let subportfolios = parse_subportfolios(&subportfolio)?;
+                let future_product_overrides =
+                    parse_future_product_overrides(&future_margin, &future_commission)?;
                 let request = compact(json!({
                     "factor_bindings": factors,
                     "params": pairs(param)?,
@@ -602,6 +755,7 @@ impl Backtest {
                     "future_close_yesterday_commission_rate": future_close_yesterday_commission_rate,
                     "future_close_today_commission_rate": future_close_today_commission_rate,
                     "future_slippage_ticks": future_slippage_ticks,
+                    "future_product_overrides": (!future_product_overrides.is_empty()).then_some(future_product_overrides),
                     "slippage_bps": slippage_bps,
                     "slippage_ticks": slippage_ticks,
                     "etf_slippage_bps": etf_slippage_bps,
@@ -836,6 +990,15 @@ impl Backtest {
                 start,
                 end,
                 cash,
+                subportfolio,
+                future_margin_rate,
+                future_maintenance_margin_rate,
+                future_open_commission_rate,
+                future_close_yesterday_commission_rate,
+                future_close_today_commission_rate,
+                future_slippage_ticks,
+                future_margin,
+                future_commission,
                 slippage_bps,
                 slippage_ticks,
                 etf_slippage_bps,
@@ -861,6 +1024,15 @@ impl Backtest {
                     start,
                     end,
                     cash,
+                    subportfolio,
+                    future_margin_rate,
+                    future_maintenance_margin_rate,
+                    future_open_commission_rate,
+                    future_close_yesterday_commission_rate,
+                    future_close_today_commission_rate,
+                    future_slippage_ticks,
+                    future_margin,
+                    future_commission,
                     slippage_bps,
                     slippage_ticks,
                     etf_slippage_bps,

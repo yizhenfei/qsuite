@@ -149,7 +149,7 @@ impl BacktestEngine {
         check_stop()?;
         if config.has_futures_subportfolio() && !market.has_futures_tables() {
             return Err(BacktestError::InvalidConfig(
-                "index_futures subportfolio requires future_contract, future_daily_bar, and future_dominant tables".into(),
+                "futures subportfolio (index_futures / cffex_futures) requires future_contract, future_daily_bar, and future_dominant tables".into(),
             ));
         }
         let trading_days = market.trading_days().to_vec();

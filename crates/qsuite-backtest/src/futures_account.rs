@@ -1,8 +1,8 @@
 use std::collections::BTreeMap;
 
 use qsuite_core::{
-    CoreError, FutureContract, FutureDailyBar, PRICE_SCALE, TradeDate, round_half_up,
-    round_to_tick_half_up,
+    CoreError, FutureContract, FutureDailyBar, FutureProduct, PRICE_SCALE, TradeDate,
+    round_half_up, round_to_tick_half_up,
 };
 use qsuite_strategy_sdk::{
     Currency, FuturePositionView, Money, PositionEffect, PositionSide, Price, Qty,
@@ -48,10 +48,11 @@ fn future_notional(price: Decimal, qty: i64, multiplier: i32) -> Result<Decimal,
     price.checked_mul(qty_m).ok_or(CoreError::DecimalOverflow)
 }
 
-/// Independent long or short position bucket for a single CFFEX index futures contract.
+/// Independent long or short position bucket for a single CFFEX financial futures contract.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FuturePosition {
     pub symbol: Symbol,
+    pub product: FutureProduct,
     pub side: PositionSide,
     pub multiplier: i32,
     pub yesterday_qty: i64,
@@ -248,6 +249,7 @@ impl FutureAccount {
             .entry((symbol, side_key(side)))
             .or_insert_with(|| FuturePosition {
                 symbol,
+                product: contract.product,
                 side,
                 multiplier: contract.multiplier,
                 yesterday_qty: 0,
@@ -312,11 +314,10 @@ impl FutureAccount {
         };
         let gross_pnl = round_money(pnl_y + pnl_t)?;
 
-        let notional_y = price * Decimal::from(k_y) * mult;
-        let notional_t = price * Decimal::from(k_t) * mult;
-        let comm_y = round_money(notional_y * config.future_close_yesterday_commission_rate)?;
-        let comm_t = round_money(notional_t * config.future_close_today_commission_rate)?;
-        let commission = comm_y + comm_t;
+        let rule = config.effective_future_rule(pos.product)?;
+        let commission = rule
+            .commission
+            .close_commission(price, pos.multiplier, k_y, k_t)?;
 
         let released_margin = if qty == prev_total {
             pos.margin_used
@@ -378,9 +379,9 @@ impl FutureAccount {
             let t_pnl =
                 s * (settle * Decimal::from(pos.today_qty) * mult - pos.today_open_notional);
             let mtm_pnl = round_money(y_pnl + t_pnl)?;
+            let margin_rate = config.effective_future_rule(pos.product)?.margin_rate;
             let new_margin = round_money(
-                future_notional(settle, pos.total_qty(), pos.multiplier)?
-                    * config.future_margin_rate,
+                future_notional(settle, pos.total_qty(), pos.multiplier)? * margin_rate,
             )?;
             let old_margin = pos.margin_used;
             self.available_cash += mtm_pnl - (new_margin - old_margin);
@@ -441,32 +442,41 @@ impl FutureAccount {
             }));
         }
 
-        // 3. Maintenance margin forced liquidation (descending notional order).
+        // 3. Maintenance margin forced liquidation (descending margin_used, then notional order).
         loop {
             if self.positions.is_empty() {
                 break;
             }
-            let total_notional: Decimal = self
-                .positions
-                .values()
-                .map(FuturePosition::notional_value)
-                .sum();
-            let maint_margin = round_money(total_notional * config.future_maintenance_margin_rate)?;
+            let mut maint_margin_raw = Decimal::ZERO;
+            for pos in self.positions.values() {
+                let rate = config
+                    .effective_future_rule(pos.product)?
+                    .maintenance_margin_rate;
+                let contrib = pos
+                    .notional_value()
+                    .checked_mul(rate)
+                    .ok_or(CoreError::DecimalOverflow)?;
+                maint_margin_raw = maint_margin_raw
+                    .checked_add(contrib)
+                    .ok_or(CoreError::DecimalOverflow)?;
+            }
+            let maint_margin = round_money(maint_margin_raw)?;
             let equity = self.total_equity();
             if equity >= maint_margin && equity > Decimal::ZERO {
                 break;
             }
-            let mut order: Vec<(Decimal, Symbol, PositionSide)> = self
+            let mut order: Vec<(Decimal, Decimal, Symbol, PositionSide)> = self
                 .positions
                 .values()
-                .map(|p| (p.notional_value(), p.symbol, p.side))
+                .map(|p| (p.margin_used, p.notional_value(), p.symbol, p.side))
                 .collect();
             order.sort_by(|a, b| {
                 b.0.cmp(&a.0)
-                    .then_with(|| a.1.cmp(&b.1))
-                    .then_with(|| (a.2 as u8).cmp(&(b.2 as u8)))
+                    .then_with(|| b.1.cmp(&a.1))
+                    .then_with(|| a.2.cmp(&b.2))
+                    .then_with(|| (a.3 as u8).cmp(&(b.3 as u8)))
             });
-            let Some((_, sym, side)) = order.into_iter().next() else {
+            let Some((_, _, sym, side)) = order.into_iter().next() else {
                 break;
             };
             let (close_price, slippage_cost, qty) = {
@@ -478,7 +488,7 @@ impl FutureAccount {
                         pos.last_price,
                         market
                             .future_contract_core(sym)
-                            .map_or(Decimal::new(2, 1), |c| c.tick_size),
+                            .map_or_else(|| pos.product.default_tick_size(), |c| c.tick_size),
                         Decimal::ZERO,
                         pos.last_price * Decimal::from(2),
                     ),

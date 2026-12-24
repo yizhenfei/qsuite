@@ -109,6 +109,31 @@ impl FutureProduct {
         }
     }
 
+    /// Default initial margin ratio (equity index futures: `12%`; treasury bond futures with
+    /// broker safety buffer: `TS 1.0%`, `TF 2.0%`, `T 3.5%`, `TL 4.5%`).
+    pub const fn default_initial_margin_rate(self) -> Decimal {
+        match self {
+            Self::If | Self::Ih | Self::Ic | Self::Im => Decimal::from_parts(12, 0, 0, false, 2),
+            Self::Ts => Decimal::from_parts(10, 0, 0, false, 3),
+            Self::Tf => Decimal::from_parts(20, 0, 0, false, 3),
+            Self::T => Decimal::from_parts(35, 0, 0, false, 3),
+            Self::Tl => Decimal::from_parts(45, 0, 0, false, 3),
+        }
+    }
+
+    /// Default maintenance margin ratio triggering forced liquidation (equity index futures:
+    /// `8%`; CFFEX statutory standards for treasury bond futures: `TS 0.5%`, `TF 1.2%`,
+    /// `T 2.0%`, `TL 3.5%`).
+    pub const fn default_maintenance_margin_rate(self) -> Decimal {
+        match self {
+            Self::If | Self::Ih | Self::Ic | Self::Im => Decimal::from_parts(8, 0, 0, false, 2),
+            Self::Ts => Decimal::from_parts(5, 0, 0, false, 3),
+            Self::Tf => Decimal::from_parts(12, 0, 0, false, 3),
+            Self::T => Decimal::from_parts(20, 0, 0, false, 3),
+            Self::Tl => Decimal::from_parts(35, 0, 0, false, 3),
+        }
+    }
+
     /// Statutory regular daily price limit ratio relative to `pre_settle`
     /// (`±10%` for equity index futures; `±0.5% / ±1.2% / ±2.0% / ±3.5%` for `TS / TF / T / TL`).
     pub const fn default_price_limit_ratio(self) -> Decimal {
@@ -500,6 +525,22 @@ mod tests {
             assert_eq!(p.is_treasury(), !is_eq);
         }
         assert!(FutureProduct::ALL.is_sorted());
+        for (p, init, maint) in [
+            (FutureProduct::If, "0.12", "0.08"),
+            (FutureProduct::Ih, "0.12", "0.08"),
+            (FutureProduct::Ic, "0.12", "0.08"),
+            (FutureProduct::Im, "0.12", "0.08"),
+            (FutureProduct::Ts, "0.010", "0.005"),
+            (FutureProduct::Tf, "0.020", "0.012"),
+            (FutureProduct::T, "0.035", "0.020"),
+            (FutureProduct::Tl, "0.045", "0.035"),
+        ] {
+            let init_d: Decimal = init.parse().unwrap();
+            let maint_d: Decimal = maint.parse().unwrap();
+            assert_eq!(p.default_initial_margin_rate(), init_d);
+            assert_eq!(p.default_maintenance_margin_rate(), maint_d);
+            assert!(maint_d > Decimal::ZERO && maint_d <= init_d && init_d <= Decimal::ONE);
+        }
         assert!(FutureProduct::from_str("CU").is_err());
         assert!(FutureProduct::from_str("TT").is_err());
     }
