@@ -338,11 +338,21 @@ async fn remote_fanout_cas_and_capacity() {
                 .exists()
         );
     }
+    let workers = m.cluster_status().workers;
     assert!(
-        m.cluster_status()
-            .workers
+        workers.iter().all(|w| w.telemetry.field_cache_blocks > 0),
+        "expected field_cache_blocks > 0 on all workers: {:?}",
+        workers
             .iter()
-            .all(|w| w.telemetry.field_cache_blocks > 0)
+            .map(|w| (
+                &w.hello.name,
+                w.telemetry.report_seq,
+                w.telemetry.field_cache_blocks,
+                w.telemetry.field_cache_bytes,
+                w.telemetry.memory_pressure,
+                &w.telemetry.warm_scopes,
+            ))
+            .collect::<Vec<_>>()
     );
     cluster.finish().await;
 }
