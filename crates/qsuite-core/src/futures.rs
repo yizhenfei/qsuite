@@ -122,6 +122,10 @@ impl FutureProduct {
     }
 
     /// Tushare Pro continuous main-contract code for `fut_mapping`.
+    ///
+    /// Note: Tushare historically assigned `"TL.CFX"` (`fut_code = "T"`) to 10-year treasury
+    /// front-quarter continuous (`10年期国债期货当季连续`) in 2015, so 30-year treasury bond
+    /// futures (`fut_code = "TL"`, launched 2023-04-21) use `"TL0.CFX"` for main continuous.
     pub const fn tushare_continuous_code(self) -> &'static str {
         match self {
             Self::If => "IF.CFX",
@@ -131,7 +135,7 @@ impl FutureProduct {
             Self::Ts => "TS.CFX",
             Self::Tf => "TF.CFX",
             Self::T => "T.CFX",
-            Self::Tl => "TL.CFX",
+            Self::Tl => "TL0.CFX",
         }
     }
 
@@ -471,7 +475,7 @@ mod tests {
                 10_000,
                 "0.01",
                 "0.035",
-                "TL.CFX",
+                "TL0.CFX",
                 "2023-04-21",
                 false,
             ),
