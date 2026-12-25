@@ -37,7 +37,7 @@ impl Regression {
         let valid = self.pairs >= 2 && self.xx > 0.;
         IndexExposure {
             pairs: self.pairs,
-            beta: valid.then(|| self.xy / self.xx),
+            beta: valid.then_some(self.xy / self.xx),
             correlation: (valid && self.yy > 0.)
                 .then(|| (self.xy / (self.xx * self.yy).sqrt()).clamp(-1., 1.)),
         }
@@ -477,7 +477,7 @@ fn annualized_ratio(numerator: Option<f64>, denominator: Option<f64>) -> Option<
 }
 
 fn proportion(count: usize, total: usize) -> Option<f64> {
-    (total > 0).then(|| count as f64 / total as f64)
+    (total > 0).then_some(count as f64 / total as f64)
 }
 
 fn mean(values: &[f64]) -> Option<f64> {

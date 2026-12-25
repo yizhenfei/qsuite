@@ -382,7 +382,7 @@ impl Store {
             .into_values()
             .map(|a| {
                 let pass_rate = (a.total_generated > 0)
-                    .then(|| a.total_accepted as f64 / a.total_generated as f64);
+                    .then_some(a.total_accepted as f64 / a.total_generated as f64);
                 let cost_per_factor = (a.total_accepted > 0).then(|| {
                     (a.total_cost / Decimal::from(a.total_accepted))
                         .round_dp(6)
@@ -442,7 +442,7 @@ impl Store {
                 let total_generated = gp_evaluated.max(0) as u64;
                 let total_accepted = gp_accepted.max(0) as u64;
                 let pass_rate =
-                    (total_generated > 0).then(|| total_accepted as f64 / total_generated as f64);
+                    (total_generated > 0).then_some(total_accepted as f64 / total_generated as f64);
                 let cost_per_factor = (total_accepted > 0)
                     .then(|| format!("{:.4}", core_hours / total_accepted as f64));
                 out.push(MiningArenaModelStatsItem {

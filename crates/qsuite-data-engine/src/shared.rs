@@ -889,7 +889,7 @@ impl SharedDataEngine {
             err.into()
         };
         let (target_id, pinned_store) = if let Some(req) = expected {
-            let norm = qsuite_store::normalize_manifest_id(req).map_err(&report_if_manifest)?;
+            let norm = qsuite_store::normalize_manifest_id(req).map_err(report_if_manifest)?;
             let id = ManifestId(norm.clone());
             if let Some(hit) = self.snapshots.write().unwrap().get(&id) {
                 self.retain_manifest(&hit.id);
@@ -902,7 +902,7 @@ impl SharedDataEngine {
                 id,
                 self.store
                     .open_snapshot(Some(&norm))
-                    .map_err(&report_if_manifest)?
+                    .map_err(report_if_manifest)?
                     .1,
             )
         } else {

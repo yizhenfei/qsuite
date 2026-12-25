@@ -565,7 +565,7 @@ pub fn evaluate_time_series_positions(
     let net_sortino =
         (downside_std > ZERO_STD_EPS).then(|| mean_net / downside_std * ann_bars.sqrt());
     let (max_drawdown, max_dd_duration_days) = max_dd_and_duration_days(&net_rets, bar_days);
-    let net_calmar = (max_drawdown > ZERO_STD_EPS).then(|| ann_net_return / max_drawdown);
+    let net_calmar = (max_drawdown > ZERO_STD_EPS).then_some(ann_net_return / max_drawdown);
 
     let gain_sum: f64 = net_rets.iter().filter(|&&r| r > 0.0).sum();
     let loss_sum: f64 = net_rets
@@ -582,7 +582,7 @@ pub fn evaluate_time_series_positions(
     };
 
     let net_bps_per_turnover =
-        (total_turnover > ZERO_STD_EPS).then(|| total_net_sum / total_turnover * 10_000.0);
+        (total_turnover > ZERO_STD_EPS).then_some(total_net_sum / total_turnover * 10_000.0);
     let daily_turnover = total_turnover / days;
     let long_net_sharpe = sharpe_of(&long_rets, ann_bars);
     let short_net_sharpe = sharpe_of(&short_rets, ann_bars);

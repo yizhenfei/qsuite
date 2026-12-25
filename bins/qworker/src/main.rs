@@ -522,186 +522,6 @@ impl SessionReports {
     }
 }
 
-#[cfg(test)]
-mod session_report_tests {
-    use super::*;
-    use std::sync::Barrier;
-
-    fn make_reports() -> (Arc<SessionReports>, mpsc::UnboundedReceiver<WsMessage>) {
-        let (output, rx) = mpsc::unbounded_channel();
-        let reports = Arc::new(SessionReports {
-            session_id: "sess-1".into(),
-            order: Mutex::default(),
-            drain: Arc::default(),
-            last_degraded: AtomicBool::new(false),
-            estimates: Mutex::default(),
-            output,
-        });
-        (reports, rx)
-    }
-
-    fn decode_seq_and_blocks(msg: WsMessage) -> (u64, usize, bool) {
-        let WsMessage::Binary(bytes) = msg else {
-            panic!("expected binary telemetry frame");
-        };
-        let WorkerToMaster::Telemetry(t) = WorkerToMaster::decode(&bytes).unwrap() else {
-            panic!("expected telemetry frame");
-        };
-        (t.report_seq, t.field_cache_blocks, t.memory_pressure)
-    }
-
-    #[test]
-    fn session_reports_order_snapshots_last_degraded_and_frames_with_off_lock_encode() {
-        let (reports, mut rx) = make_reports();
-        let entered_snapshot = Arc::new(Barrier::new(2));
-        let release_snapshot = Arc::new(Barrier::new(2));
-        let t1_snapshot_done = Arc::new(AtomicBool::new(false));
-        let entered_encode = Arc::new(Barrier::new(2));
-        let release_encode = Arc::new(Barrier::new(2));
-
-        let t1 = std::thread::spawn({
-            let reports = reports.clone();
-            let entered_snapshot = entered_snapshot.clone();
-            let release_snapshot = release_snapshot.clone();
-            let t1_snapshot_done = t1_snapshot_done.clone();
-            let entered_encode = entered_encode.clone();
-            let release_encode = release_encode.clone();
-            move || {
-                reports
-                    .send_with(
-                        None,
-                        4,
-                        || {
-                            entered_snapshot.wait();
-                            release_snapshot.wait();
-                            t1_snapshot_done.store(true, Ordering::Release);
-                            WorkerTelemetry {
-                                field_cache_blocks: 0,
-                                memory_pressure: true,
-                                effective_threads: 2,
-                                ..Default::default()
-                            }
-                        },
-                        |t| {
-                            entered_encode.wait();
-                            release_encode.wait();
-                            WorkerToMaster::Telemetry(t).encode()
-                        },
-                    )
-                    .unwrap();
-            }
-        });
-
-        // Wait until thread 1 holds `order` inside `snapshot`, then start thread 2.
-        entered_snapshot.wait();
-        let t2_started = Arc::new(AtomicBool::new(false));
-        let t2 = std::thread::spawn({
-            let reports = reports.clone();
-            let t2_started = t2_started.clone();
-            let t1_snapshot_done = t1_snapshot_done.clone();
-            move || {
-                t2_started.store(true, Ordering::Release);
-                reports
-                    .send_with(
-                        None,
-                        4,
-                        || {
-                            assert!(t1_snapshot_done.load(Ordering::Acquire));
-                            WorkerTelemetry {
-                                field_cache_blocks: 5,
-                                memory_pressure: false,
-                                effective_threads: 4,
-                                ..Default::default()
-                            }
-                        },
-                        |t| WorkerToMaster::Telemetry(t).encode(),
-                    )
-                    .unwrap();
-            }
-        });
-        while !t2_started.load(Ordering::Acquire) {
-            std::thread::yield_now();
-        }
-        std::thread::sleep(Duration::from_millis(20));
-        // Thread 2 cannot overtake thread 1's snapshot to steal a lower report_seq.
-        release_snapshot.wait();
-        // Thread 1 is now encoding off-lock; thread 2 must complete snapshot + encode + return
-        // without blocking on thread 1's encode.
-        entered_encode.wait();
-        t2.join().unwrap();
-        assert!(!reports.needs_recovery_report());
-        // Thread 2's seq=2 frame must remain buffered until thread 1 finishes seq=1.
-        assert!(rx.try_recv().is_err());
-
-        release_encode.wait();
-        t1.join().unwrap();
-        assert!(!reports.needs_recovery_report());
-        assert_eq!(decode_seq_and_blocks(rx.try_recv().unwrap()), (1, 0, true));
-        assert_eq!(decode_seq_and_blocks(rx.try_recv().unwrap()), (2, 5, false));
-        assert!(rx.try_recv().is_err());
-    }
-
-    #[test]
-    fn session_reports_encode_failure_advances_sequence_and_detects_closed_writer() {
-        let (reports, mut rx) = make_reports();
-        let entered_encode = Arc::new(Barrier::new(2));
-        let release_encode = Arc::new(Barrier::new(2));
-
-        let t1 = std::thread::spawn({
-            let reports = reports.clone();
-            let entered_encode = entered_encode.clone();
-            let release_encode = release_encode.clone();
-            move || {
-                reports.send_with(
-                    None,
-                    4,
-                    || WorkerTelemetry {
-                        field_cache_blocks: 1,
-                        effective_threads: 4,
-                        ..Default::default()
-                    },
-                    |_| {
-                        entered_encode.wait();
-                        release_encode.wait();
-                        Err(ProtoError::Invalid("encode failed"))
-                    },
-                )
-            }
-        });
-        entered_encode.wait();
-        reports
-            .send_with(
-                None,
-                4,
-                || WorkerTelemetry {
-                    field_cache_blocks: 9,
-                    effective_threads: 4,
-                    ..Default::default()
-                },
-                |t| WorkerToMaster::Telemetry(t).encode(),
-            )
-            .unwrap();
-        assert!(rx.try_recv().is_err());
-
-        release_encode.wait();
-        assert!(t1.join().unwrap().is_err());
-        assert_eq!(decode_seq_and_blocks(rx.try_recv().unwrap()), (2, 9, false));
-
-        drop(rx);
-        let err = reports
-            .send_with(
-                None,
-                4,
-                || WorkerTelemetry {
-                    effective_threads: 4,
-                    ..Default::default()
-                },
-                |t| WorkerToMaster::Telemetry(t).encode(),
-            )
-            .unwrap_err();
-        assert!(err.to_string().contains("writer closed"));
-    }
-}
 struct Worker {
     kernel: ComputeKernel,
     cas: Option<Arc<CasMarketStore>>,
@@ -1285,4 +1105,185 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     };
     std::process::exit(code)
+}
+
+#[cfg(test)]
+mod session_report_tests {
+    use super::*;
+    use std::sync::Barrier;
+
+    fn make_reports() -> (Arc<SessionReports>, mpsc::UnboundedReceiver<WsMessage>) {
+        let (output, rx) = mpsc::unbounded_channel();
+        let reports = Arc::new(SessionReports {
+            session_id: "sess-1".into(),
+            order: Mutex::default(),
+            drain: Arc::default(),
+            last_degraded: AtomicBool::new(false),
+            estimates: Mutex::default(),
+            output,
+        });
+        (reports, rx)
+    }
+
+    fn decode_seq_and_blocks(msg: WsMessage) -> (u64, usize, bool) {
+        let WsMessage::Binary(bytes) = msg else {
+            panic!("expected binary telemetry frame");
+        };
+        let WorkerToMaster::Telemetry(t) = WorkerToMaster::decode(&bytes).unwrap() else {
+            panic!("expected telemetry frame");
+        };
+        (t.report_seq, t.field_cache_blocks, t.memory_pressure)
+    }
+
+    #[test]
+    fn session_reports_order_snapshots_last_degraded_and_frames_with_off_lock_encode() {
+        let (reports, mut rx) = make_reports();
+        let entered_snapshot = Arc::new(Barrier::new(2));
+        let release_snapshot = Arc::new(Barrier::new(2));
+        let t1_snapshot_done = Arc::new(AtomicBool::new(false));
+        let entered_encode = Arc::new(Barrier::new(2));
+        let release_encode = Arc::new(Barrier::new(2));
+
+        let t1 = std::thread::spawn({
+            let reports = reports.clone();
+            let entered_snapshot = entered_snapshot.clone();
+            let release_snapshot = release_snapshot.clone();
+            let t1_snapshot_done = t1_snapshot_done.clone();
+            let entered_encode = entered_encode.clone();
+            let release_encode = release_encode.clone();
+            move || {
+                reports
+                    .send_with(
+                        None,
+                        4,
+                        || {
+                            entered_snapshot.wait();
+                            release_snapshot.wait();
+                            t1_snapshot_done.store(true, Ordering::Release);
+                            WorkerTelemetry {
+                                field_cache_blocks: 0,
+                                memory_pressure: true,
+                                effective_threads: 2,
+                                ..Default::default()
+                            }
+                        },
+                        |t| {
+                            entered_encode.wait();
+                            release_encode.wait();
+                            WorkerToMaster::Telemetry(t).encode()
+                        },
+                    )
+                    .unwrap();
+            }
+        });
+
+        // Wait until thread 1 holds `order` inside `snapshot`, then start thread 2.
+        entered_snapshot.wait();
+        let t2_started = Arc::new(AtomicBool::new(false));
+        let t2 = std::thread::spawn({
+            let reports = reports.clone();
+            let t2_started = t2_started.clone();
+            let t1_snapshot_done = t1_snapshot_done.clone();
+            move || {
+                t2_started.store(true, Ordering::Release);
+                reports
+                    .send_with(
+                        None,
+                        4,
+                        || {
+                            assert!(t1_snapshot_done.load(Ordering::Acquire));
+                            WorkerTelemetry {
+                                field_cache_blocks: 5,
+                                memory_pressure: false,
+                                effective_threads: 4,
+                                ..Default::default()
+                            }
+                        },
+                        |t| WorkerToMaster::Telemetry(t).encode(),
+                    )
+                    .unwrap();
+            }
+        });
+        while !t2_started.load(Ordering::Acquire) {
+            std::thread::yield_now();
+        }
+        std::thread::sleep(Duration::from_millis(20));
+        // Thread 2 cannot overtake thread 1's snapshot to steal a lower report_seq.
+        release_snapshot.wait();
+        // Thread 1 is now encoding off-lock; thread 2 must complete snapshot + encode + return
+        // without blocking on thread 1's encode.
+        entered_encode.wait();
+        t2.join().unwrap();
+        assert!(!reports.needs_recovery_report());
+        // Thread 2's seq=2 frame must remain buffered until thread 1 finishes seq=1.
+        assert!(rx.try_recv().is_err());
+
+        release_encode.wait();
+        t1.join().unwrap();
+        assert!(!reports.needs_recovery_report());
+        assert_eq!(decode_seq_and_blocks(rx.try_recv().unwrap()), (1, 0, true));
+        assert_eq!(decode_seq_and_blocks(rx.try_recv().unwrap()), (2, 5, false));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn session_reports_encode_failure_advances_sequence_and_detects_closed_writer() {
+        let (reports, mut rx) = make_reports();
+        let entered_encode = Arc::new(Barrier::new(2));
+        let release_encode = Arc::new(Barrier::new(2));
+
+        let t1 = std::thread::spawn({
+            let reports = reports.clone();
+            let entered_encode = entered_encode.clone();
+            let release_encode = release_encode.clone();
+            move || {
+                reports.send_with(
+                    None,
+                    4,
+                    || WorkerTelemetry {
+                        field_cache_blocks: 1,
+                        effective_threads: 4,
+                        ..Default::default()
+                    },
+                    |_| {
+                        entered_encode.wait();
+                        release_encode.wait();
+                        Err(ProtoError::Invalid("encode failed"))
+                    },
+                )
+            }
+        });
+        entered_encode.wait();
+        reports
+            .send_with(
+                None,
+                4,
+                || WorkerTelemetry {
+                    field_cache_blocks: 9,
+                    effective_threads: 4,
+                    ..Default::default()
+                },
+                |t| WorkerToMaster::Telemetry(t).encode(),
+            )
+            .unwrap();
+        assert!(rx.try_recv().is_err());
+
+        release_encode.wait();
+        assert!(t1.join().unwrap().is_err());
+        assert_eq!(decode_seq_and_blocks(rx.try_recv().unwrap()), (2, 9, false));
+
+        drop(rx);
+        let err = reports
+            .send_with(
+                None,
+                4,
+                || WorkerTelemetry {
+                    effective_threads: 4,
+                    ..Default::default()
+                },
+                |t| WorkerToMaster::Telemetry(t).encode(),
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("writer closed"));
+    }
 }
