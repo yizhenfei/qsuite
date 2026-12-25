@@ -683,6 +683,10 @@ pub struct HoldingsAttribution {
     pub mean_top3_sector_weight: Option<f64>,
     pub peak_sector_weight: Option<f64>,
     pub mean_sector_count: Option<f64>,
+    #[serde(default)]
+    pub ownership_coverage: Option<f64>,
+    #[serde(default)]
+    pub ownership_weights: Option<BTreeMap<String, f64>>,
     pub amount_coverage: Option<f64>,
     pub mean_amount_20d_wan: Option<Decimal>,
     pub p10_amount_20d_wan: Option<Decimal>,

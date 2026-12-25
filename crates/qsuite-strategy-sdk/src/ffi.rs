@@ -66,7 +66,7 @@ pub const LAYOUT_HASH: u64 = layout_hash! {
     OrderRequest, OrderView, FillView,
     TradingPhase, AdjustMode, Side, OrderKind, OrderStatus, RejectReason, LogLevel, SecurityType,
     Exchange, Board, SettlementCycle, FeeType, TradeStatus, RiskStatus,
-    FutureProduct, SubPortfolioKind, PositionSide, PositionEffect,
+    FutureProduct, SubPortfolioKind, PositionSide, PositionEffect, OwnershipType,
     FfiSlice<u8>, FfiStr, FfiParam, FfiMetaOut, FfiErrorOut, HostVTable, HostContextHandle, PluginDescriptor,
 };
 

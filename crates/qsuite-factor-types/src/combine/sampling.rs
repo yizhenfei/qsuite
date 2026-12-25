@@ -1,5 +1,5 @@
 use super::{CombineTypeError, FeaturePreprocess};
-use qsuite_core::{Decimal, parse_decimal_flexible};
+use qsuite_core::{Decimal, OwnershipType, parse_decimal_flexible};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,6 +46,8 @@ pub struct SampleFilter {
     pub exclude_bj: bool,
     pub exclude_suspended: bool,
     pub exclude_entry_limit_up: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ownership_types: Option<Vec<OwnershipType>>,
 }
 impl Default for SampleFilter {
     fn default() -> Self {
@@ -61,6 +63,7 @@ impl Default for SampleFilter {
             exclude_bj: false,
             exclude_suspended: true,
             exclude_entry_limit_up: false,
+            ownership_types: None,
         }
     }
 }
@@ -99,6 +102,11 @@ impl Sampling {
                     "invalid sample_filter.{key}: expected nonnegative fixed-point threshold or percentile in [0,1)"
                 )));
             }
+        }
+        if f.ownership_types.as_ref().is_some_and(Vec::is_empty) {
+            return Err(CombineTypeError::InvalidConfig(
+                "invalid sample_filter.ownership_types: must be non-empty when specified".into(),
+            ));
         }
         Ok(())
     }
@@ -164,6 +172,7 @@ mod tests {
             r#"{"sample_filter":{"min_avg_amount_pct":1.0}}"#,
             r#"{"sample_filter":{"min_circ_cap_pct":-0.01}}"#,
             r#"{"sample_filter":{"min_avg_amount_20d_wan":9999999999999999}}"#,
+            r#"{"sample_filter":{"ownership_types":[]}}"#,
             r#"{"predict_scope":"all"}"#,
             r#"{"rank_within_filtered":false}"#,
         ] {
@@ -183,6 +192,36 @@ mod tests {
         }
         assert!(
             serde_json::from_str::<CombineConfig>(r#"{"sample_filter":{"bad_key":1}}"#).is_err()
+        );
+        assert!(
+            serde_json::from_str::<CombineConfig>(
+                r#"{"sample_filter":{"ownership_types":["soe"]}}"#
+            )
+            .is_err()
+        );
+        let with_own: CombineConfig = serde_json::from_str(
+            r#"{"sample_filter":{"ownership_types":["central_soe","local_soe"]}}"#,
+        )
+        .unwrap();
+        with_own.sampling().unwrap().validate().unwrap();
+        assert_eq!(
+            with_own
+                .sampling()
+                .unwrap()
+                .filter
+                .ownership_types
+                .as_deref(),
+            Some(&[OwnershipType::CentralSoe, OwnershipType::LocalSoe][..])
+        );
+        let own_json = serde_json::to_string(&with_own).unwrap();
+        assert!(own_json.contains("\"ownership_types\":[\"central_soe\",\"local_soe\"]"));
+        let null_own: CombineConfig =
+            serde_json::from_str(r#"{"sample_filter":{"ownership_types":null}}"#).unwrap();
+        assert_eq!(null_own.sampling().unwrap().filter.ownership_types, None);
+        assert!(
+            !serde_json::to_string(&null_own)
+                .unwrap()
+                .contains("ownership_types")
         );
         let good: CombineConfig = serde_json::from_str(
             r#"{"sample_filter":{"min_price":2.0001,"min_circ_cap_pct":0.3}}"#,

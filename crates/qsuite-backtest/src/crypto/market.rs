@@ -356,6 +356,9 @@ impl CryptoMarketView {
     }
 
     pub fn all_securities(&self, filter: &SecurityFilter) -> &[Symbol] {
+        if filter.ownership_mask != 0 {
+            return &[];
+        }
         let spot = filter.security_type_mask & SecurityType::CryptoSpot as u8 != 0;
         let perp = filter.security_type_mask & SecurityType::CryptoPerp as u8 != 0;
         match (spot, perp) {
@@ -400,6 +403,9 @@ impl CryptoMarketView {
     }
 
     pub fn all_bars(&self, filter: &SecurityFilter) -> &[BarView] {
+        if filter.ownership_mask != 0 {
+            return &[];
+        }
         let spot = filter.security_type_mask & SecurityType::CryptoSpot as u8 != 0;
         let perp = filter.security_type_mask & SecurityType::CryptoPerp as u8 != 0;
         match (spot, perp) {

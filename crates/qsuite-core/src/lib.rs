@@ -103,7 +103,8 @@ impl_str_serde!(
     MarketDomain,
     BarInterval,
     CryptoInstrumentId,
-    FutureProduct
+    FutureProduct,
+    OwnershipType
 );
 
 #[cfg(test)]
@@ -170,5 +171,12 @@ mod serde_tests {
             assert_eq!(serde_json::from_str::<FutureProduct>(&s).unwrap(), p);
         }
         assert!(serde_json::from_str::<FutureProduct>("\"CU\"").is_err());
+
+        for kind in OwnershipType::ALL {
+            let s = serde_json::to_string(&kind).unwrap();
+            assert_eq!(s, format!("\"{}\"", kind.as_str()));
+            assert_eq!(serde_json::from_str::<OwnershipType>(&s).unwrap(), kind);
+        }
+        assert!(serde_json::from_str::<OwnershipType>("\"soe\"").is_err());
     }
 }

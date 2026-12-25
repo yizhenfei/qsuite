@@ -1145,7 +1145,7 @@ fn three_pass_executor_rotates_staggered_stocks_and_safe_haven_etf_zero_insuffic
         WeightAllocator, select_topk_with_buffer,
     };
 
-    assert_eq!(ABI_VERSION, 5);
+    assert_eq!(ABI_VERSION, 6);
 
     struct StockAndEtfStrategy {
         book: StaggeredWeightBook,

@@ -53,7 +53,7 @@ fn symbol_inline_ascii_and_checked_parsing() {
 
 #[test]
 fn abi_v3_fixed_point_sizes_currency_safety_and_cross_scale_math() {
-    assert_eq!(ABI_VERSION, 5);
+    assert_eq!(ABI_VERSION, 6);
     assert_eq!(size_of::<Money>(), 16);
     assert_eq!(align_of::<Money>(), 8);
     assert_eq!(size_of::<Price>(), 16);
@@ -392,6 +392,9 @@ impl StrategyContext for TestContext {
     }
     fn industry(&self, _: Symbol) -> Option<IndustryView> {
         None
+    }
+    fn ownership(&self, symbol: Symbol) -> Option<OwnershipType> {
+        (symbol == self.universe[0]).then_some(OwnershipType::CentralSoe)
     }
     fn share_capital(&self, _: Symbol) -> Option<ShareCapitalView> {
         None
@@ -921,6 +924,8 @@ fn ffi_context_roundtrips_queries_trades_and_logs() {
     assert!(ctx.all_securities(&SecurityFilter::etfs_only()).is_empty());
     assert_eq!(ctx.index_constituents(sym), [sym]);
     assert!(ctx.industry(sym).is_none());
+    assert_eq!(ctx.ownership(sym), Some(OwnershipType::CentralSoe));
+    assert_eq!(ctx.ownership(Symbol::from_str("000001.SZ")), None);
     assert!(ctx.share_capital(sym).is_none());
     assert_eq!(
         ctx.bar(sym),
@@ -1557,6 +1562,7 @@ fn mock_context_crypto_builders_and_all_phase_contexts_work() {
         assert_eq!(ic.all_securities(&SecurityFilter::all_tradable()).len(), 3);
         assert_eq!(ic.index_constituents(idx).len(), 3);
         assert!(ic.industry(perp).is_none());
+        assert!(ic.ownership(perp).is_none());
         assert!(!ic.account().total_equity.is_none());
         ic.info("init");
         ic.debug("d");
@@ -1579,6 +1585,7 @@ fn mock_context_crypto_builders_and_all_phase_contexts_work() {
         assert_eq!(bc.all_securities(&SecurityFilter::all_tradable()).len(), 3);
         assert_eq!(bc.index_constituents(idx).len(), 3);
         assert!(bc.industry(perp).is_none());
+        assert!(bc.ownership(perp).is_none());
         assert!(bc.history(perp, 5, AdjustMode::Raw).is_empty());
         assert!(bc.crypto_quote(perp).is_some());
         assert!(bc.index_history(idx, 5).is_empty());
@@ -1998,7 +2005,7 @@ fn abi_v5_future_orders_mock_subportfolios_and_phase_masks() {
 
 #[test]
 fn cffex_futures_alias_and_product_defaults_keep_abi_v5() {
-    assert_eq!(ABI_VERSION, 5);
+    assert_eq!(ABI_VERSION, 6);
     assert_eq!(
         SubPortfolioKind::CFFEX_FUTURES,
         SubPortfolioKind::IndexFutures
@@ -2053,4 +2060,42 @@ fn cffex_futures_alias_and_product_defaults_keep_abi_v5() {
     assert_eq!(ctx.future_positions(1).len(), 2);
     assert!(ctx.future_position(1, if_sym, PositionSide::Long).is_some());
     assert!(ctx.future_position(1, t_sym, PositionSide::Long).is_some());
+}
+
+#[test]
+fn ownership_type_masks_parse_display_and_mock_context() {
+    assert_eq!(OwnershipType::ALL.len(), 6);
+    assert_eq!(
+        OwnershipType::MASK_SOE,
+        OwnershipType::MASK_CENTRAL_SOE | OwnershipType::MASK_LOCAL_SOE
+    );
+    let mut union = 0u8;
+    for kind in OwnershipType::ALL {
+        let s = kind.as_str();
+        assert_eq!(kind.to_string(), s);
+        assert_eq!(OwnershipType::parse(s), Some(kind));
+        assert_eq!(s.parse::<OwnershipType>(), Ok(kind));
+        assert_eq!(
+            kind.is_soe(),
+            matches!(kind, OwnershipType::CentralSoe | OwnershipType::LocalSoe)
+        );
+        union |= kind.bit();
+    }
+    assert_eq!(union, OwnershipType::MASK_ALL);
+    assert_eq!(OwnershipType::parse("soe"), None);
+    assert!("soe".parse::<OwnershipType>().is_err());
+
+    let f = SecurityFilter::stocks_only().with_ownership_mask(OwnershipType::MASK_SOE);
+    assert_eq!(f.ownership_mask, OwnershipType::MASK_SOE);
+    assert_eq!(SecurityFilter::default().ownership_mask, 0);
+
+    let sym = Symbol::from_str("600000.SH");
+    let mut ctx = crate::mock::MockContext::synthetic("cn_a", &[]);
+    assert_eq!(ctx.ownership(sym), None);
+    ctx.set_ownership(sym, OwnershipType::LocalSoe);
+    ctx.set_day_phase(0, TradingPhase::Init);
+    assert_eq!(
+        InitContext::new(&mut ctx).ownership(sym),
+        Some(OwnershipType::LocalSoe)
+    );
 }

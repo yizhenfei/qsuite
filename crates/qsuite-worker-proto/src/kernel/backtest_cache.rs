@@ -2405,4 +2405,84 @@ mod tests {
         );
         assert_ne!(k_none, k_ts);
     }
+
+    #[test]
+    fn signal_cache_keys_track_sample_filter_ownership_types() {
+        use qsuite_core::OwnershipType;
+        use qsuite_factor_types::combine::{PredictScope, SampleFilter, Sampling};
+
+        let start = TradeDate::from_ymd(2024, 1, 2).unwrap();
+        let end = TradeDate::from_ymd(2024, 1, 10).unwrap();
+        let bench: SecurityId = "000300.SH".parse().unwrap();
+        let expr = "[steps]\noutput = 'close'".to_string();
+        let checked = vec![
+            qsuite_factor::check_factor(&qsuite_factor::FactorSpec::parse_toml(&expr).unwrap())
+                .unwrap(),
+        ];
+        let exprs = vec![expr];
+        let mk_sampling = |types: Option<Vec<OwnershipType>>| Sampling {
+            filter: Box::new(SampleFilter {
+                ownership_types: types,
+                ..Default::default()
+            }),
+            rank_within_filtered: true,
+            predict_scope: PredictScope::Filtered,
+        };
+        let combine_key = |types: Option<Vec<OwnershipType>>| {
+            let sampling = mk_sampling(types);
+            BacktestSignalKey::for_combine(
+                "m1".into(),
+                start,
+                end,
+                qsuite_factor_types::combine::CombineModelKind::Linear,
+                FeaturePreprocess::CsZscore,
+                Some(&sampling),
+                None,
+                None,
+                &UniverseSpec::AllStock,
+                bench,
+                60,
+                &checked,
+                &exprs,
+                &[],
+                &[],
+                None,
+                &[],
+                "sha-1",
+            )
+        };
+        let c_none = combine_key(None);
+        let c_central = combine_key(Some(vec![OwnershipType::CentralSoe]));
+        let c_private = combine_key(Some(vec![OwnershipType::Private]));
+        assert_ne!(c_none, c_central);
+        assert_ne!(c_central, c_private);
+
+        let gru_key = |types: Option<Vec<OwnershipType>>| {
+            let cfg = GruTrainConfig {
+                sample_filter: Some(Box::new(SampleFilter {
+                    ownership_types: types,
+                    ..Default::default()
+                })),
+                ..Default::default()
+            };
+            BacktestSignalKey::for_gru(
+                "m1".into(),
+                start,
+                end,
+                "spec-1",
+                &UniverseSpec::AllStock,
+                bench,
+                60,
+                GruBackendCapability::Cpu,
+                &cfg,
+                &[],
+                "sha-1",
+            )
+        };
+        let g_none = gru_key(None);
+        let g_central = gru_key(Some(vec![OwnershipType::CentralSoe]));
+        let g_private = gru_key(Some(vec![OwnershipType::Private]));
+        assert_ne!(g_none, g_central);
+        assert_ne!(g_central, g_private);
+    }
 }

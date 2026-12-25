@@ -156,6 +156,17 @@ impl StartGruRun {
         }
         m.db_pool().write_tx(|tx| {
             let range = FactorService::resolve_mining_arena_in(tx, arena_target)?;
+            if range.market == "crypto"
+                && self
+                    .gru_config
+                    .as_ref()
+                    .and_then(|c| c.sample_filter.as_ref())
+                    .is_some_and(|f| f.ownership_types.is_some())
+            {
+                return Err(invalid(
+                    "sample_filter.ownership_types is only supported on market cn_a (not crypto)",
+                ));
+            }
             if range.status != MiningArenaStatus::Active {
                 return Err(JobsError::Conflict(format!(
                     "mining range {:?} is archived and read-only",
@@ -252,6 +263,17 @@ impl StartGruRun {
             .ok_or_else(|| invalid("study GRU combine requires factor_set_id"))?;
         m.db_pool().write_tx(|tx| {
             let study = FactorService::resolve_study_in(tx, Some(study_target))?;
+            if study.market == "crypto"
+                && self
+                    .gru_config
+                    .as_ref()
+                    .and_then(|c| c.sample_filter.as_ref())
+                    .is_some_and(|f| f.ownership_types.is_some())
+            {
+                return Err(invalid(
+                    "sample_filter.ownership_types is only supported on market cn_a (not crypto)",
+                ));
+            }
             if !study.is_phase_active(PhaseKind::FactorCombine) {
                 return Err(JobsError::Conflict(
                     "study requires an active factor_combine phase".into(),
@@ -876,5 +898,93 @@ mod tests {
                 .unwrap()
         );
         assert_eq!(manager.gru_progress_marker(run.id), (2, 0));
+    }
+
+    #[test]
+    fn crypto_gru_rejects_ownership_sample_filter_before_locks() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = StorageLayout::new(dir.path().to_path_buf(), qsuite_storage::PathSource::Cli);
+        let manager = TaskManager::new(crate::JobsConfig::new(layout)).unwrap();
+        let factors = manager.factor_service();
+        let arena = factors
+            .create_mining_arena(qsuite_factor_service::CreateMiningArenaInput {
+                market: "crypto",
+                bar_interval: "1h",
+                fee_bps: 5.0,
+                name: "crypto-gru-arena",
+                description: "",
+                start_date: "2024-01-01",
+                end_date: "2024-01-31",
+                universe: "BTCUSDT-PERP.BINANCE",
+                benchmark: "BTCUSDT.BINANCE",
+                neutralize: "none",
+                exec_price: "open",
+                min_list_days: 0,
+            })
+            .unwrap();
+        factors
+            .update_mining_arena(
+                &arena.id.to_string(),
+                qsuite_factor_service::UpdateMiningArenaInput {
+                    status: Some(MiningArenaStatus::Archived),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let study = factors
+            .create_study(qsuite_factor_service::CreateStudyInput {
+                market: "crypto",
+                bar_interval: "1h",
+                fee_bps: 5.0,
+                name: "crypto-gru-study",
+                description: "",
+                universe: "BTCUSDT-PERP.BINANCE",
+                benchmark: "BTCUSDT.BINANCE",
+                min_list_days: 0,
+                neutralize: "none",
+                exec_price: "open",
+                segments: &[qsuite_factor_service::StudySegmentInput {
+                    name: "Mining".into(),
+                    start_date: "2024-01-01".into(),
+                    end_date: None,
+                }],
+                phases: &[qsuite_factor_service::StudyPhaseBinding {
+                    phase_kind: PhaseKind::FactorScreening,
+                    segment_seq: 1,
+                }],
+                ignore_discovery_watermark: false,
+                holdout_policy: qsuite_factor_service::HoldoutCombinePolicy::default(),
+                set_default: true,
+            })
+            .unwrap();
+        let mk_input = |factor_set_id: Option<i64>| {
+            let gru_config = GruTrainConfig {
+                sample_filter: Some(Box::new(qsuite_factor_types::combine::SampleFilter {
+                    ownership_types: Some(vec![qsuite_core::OwnershipType::Private]),
+                    ..Default::default()
+                })),
+                ..Default::default()
+            };
+            StartGruRun {
+                mode: Mode::Train,
+                gru_config: Some(gru_config),
+                mine_config: None,
+                factor_set_id,
+                device: None,
+                name: None,
+                description: None,
+            }
+        };
+        let arena_err = mk_input(None)
+            .create_in_arena(&manager, &arena.id.to_string(), None)
+            .unwrap_err();
+        assert!(matches!(arena_err, JobsError::Invalid(_)));
+        assert!(arena_err.to_string().contains("ownership_types"));
+
+        let study_err = mk_input(Some(1))
+            .create_in_study_combine(&manager, &study.id.to_string(), None)
+            .unwrap_err();
+        assert!(matches!(study_err, JobsError::Invalid(_)));
+        assert!(study_err.to_string().contains("ownership_types"));
     }
 }

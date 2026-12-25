@@ -1,10 +1,14 @@
 use std::fs;
 
 use qsuite_core::{
-    ActionKind, Board, CALENDAR_START_DATE, IndexConstituent, IndexDailyBar, RiskStatus,
-    SecurityIndustry, SecurityInfo, SettlementCycle, ShareCapital, TradeStatus,
+    ActionKind, Board, CALENDAR_START_DATE, IndexConstituent, IndexDailyBar, OwnershipType,
+    RiskStatus, SecurityIndustry, SecurityInfo, SecurityOwnership, SettlementCycle, ShareCapital,
+    TradeStatus,
 };
-use qsuite_strategy_sdk::{AdjustMode, Money, Price, Qty, SecurityFilter, Symbol, TradingPhase};
+use qsuite_strategy_sdk::{
+    AdjustMode, Money, OwnershipType as SdkOwnershipType, Price, Qty, SecurityFilter, Symbol,
+    TradingPhase,
+};
 use rust_decimal::Decimal;
 
 use super::{ETF, INDEX, STOCK, action, bar, change_manifest, d, day, fixture, id, stock};
@@ -432,6 +436,124 @@ fn point_in_time_membership_industry_and_share_capital() {
     assert_eq!(cap.total_market_cap, Money::cny_yuan(24_000));
     assert!(cap.circulating_market_cap.is_none());
     assert_eq!(market.last_known_close(a, last), Some(d("12")));
+}
+
+#[test]
+fn point_in_time_ownership_lookup_and_security_filter_mask() {
+    let dates = ["2024-01-02", "2024-01-03", "2024-01-05"].map(day);
+    let [d0, d1, d2] = dates;
+    let a = stock();
+    let b = SecurityInfo::stock(id("600001.SH"), Board::Main, "priv", d0, None).unwrap();
+    let c = SecurityInfo::stock(id("600002.SH"), Board::Main, "miss", d1, None).unwrap();
+    let etf = SecurityInfo::etf(id(ETF), "etf", d0, None, SettlementCycle::TPlus0).unwrap();
+    let (_tmp, store) = fixture(
+        &dates,
+        vec![a.clone(), b.clone(), c.clone(), etf.clone()],
+        vec![
+            bar(&a, d0, "10", "10"),
+            bar(&a, d1, "10", "10"),
+            bar(&a, d2, "10", "10"),
+            bar(&b, d0, "10", "10"),
+            bar(&b, d1, "10", "10"),
+            bar(&b, d2, "10", "10"),
+            bar(&c, d1, "10", "10"),
+            bar(&c, d2, "10", "10"),
+            bar(&etf, d0, "5", "5"),
+            bar(&etf, d1, "5", "5"),
+            bar(&etf, d2, "5", "5"),
+        ],
+        vec![],
+    );
+    let (sa, sb, sc, se) = (
+        Symbol::from_str(STOCK),
+        Symbol::from_str("600001.SH"),
+        Symbol::from_str("600002.SH"),
+        Symbol::from_str(ETF),
+    );
+    // Absent security_ownership table returns None for all and excludes under non-zero mask.
+    let mut absent = MarketView::load(&store, d0, d2, 0).unwrap();
+    absent.set_day_phase(d0, TradingPhase::OnBarClose).unwrap();
+    assert_eq!(absent.ownership(sa), None);
+    assert!(
+        absent
+            .all_securities(
+                &SecurityFilter::stocks_only().with_ownership_mask(SdkOwnershipType::MASK_SOE)
+            )
+            .is_empty()
+    );
+    assert_eq!(
+        absent.all_securities(&SecurityFilter::stocks_only()),
+        &[sa, sb]
+    );
+
+    store
+        .publish_security_ownership(&[
+            SecurityOwnership {
+                security_id: a.security_id,
+                in_date: d0,
+                out_date: Some(d2),
+                ownership_type: OwnershipType::LocalSoe,
+                controller_name: "市国资委".into(),
+            },
+            SecurityOwnership {
+                security_id: a.security_id,
+                in_date: d2,
+                out_date: None,
+                ownership_type: OwnershipType::NoController,
+                controller_name: String::new(),
+            },
+            SecurityOwnership {
+                security_id: b.security_id,
+                in_date: d1,
+                out_date: None,
+                ownership_type: OwnershipType::Private,
+                controller_name: "张三".into(),
+            },
+        ])
+        .unwrap();
+
+    let mut market = MarketView::load(&store, d0, d2, 0).unwrap();
+    // d0: a is LocalSoe, b has no record yet (in_date=d1), c is pre-list.
+    market.set_day_phase(d0, TradingPhase::OnBarClose).unwrap();
+    assert_eq!(market.ownership(sa), Some(SdkOwnershipType::LocalSoe));
+    assert_eq!(market.ownership(sb), None);
+    assert_eq!(market.ownership(sc), None);
+    assert_eq!(market.ownership(se), None);
+    let soe_filter = SecurityFilter::all_tradable().with_ownership_mask(SdkOwnershipType::MASK_SOE);
+    let priv_filter =
+        SecurityFilter::all_tradable().with_ownership_mask(SdkOwnershipType::MASK_PRIVATE);
+    assert_eq!(market.all_securities(&soe_filter), &[sa]);
+    assert_eq!(market.all_bars(&soe_filter).len(), 1);
+    assert_eq!(market.all_securities(&priv_filter), &[]);
+    assert_eq!(
+        market.all_securities(&SecurityFilter::all_tradable()),
+        &[se, sa, sb]
+    );
+
+    // d1: a is LocalSoe, b becomes Private, c is listed but missing ownership.
+    market.set_day_phase(d1, TradingPhase::OnBarClose).unwrap();
+    assert_eq!(market.ownership(sb), Some(SdkOwnershipType::Private));
+    assert_eq!(market.ownership(sc), None);
+    assert_eq!(market.all_securities(&soe_filter), &[sa]);
+    assert_eq!(market.all_securities(&priv_filter), &[sb]);
+    assert_eq!(
+        market.all_securities(
+            &SecurityFilter::stocks_only().with_ownership_mask(SdkOwnershipType::MASK_ALL)
+        ),
+        &[sa, sb]
+    );
+
+    // d2: a transitions to NoController (half-open [d0, d2)).
+    market.set_day_phase(d2, TradingPhase::OnBarClose).unwrap();
+    assert_eq!(market.ownership(sa), Some(SdkOwnershipType::NoController));
+    assert_eq!(market.all_securities(&soe_filter), &[]);
+    assert_eq!(
+        market.all_securities(
+            &SecurityFilter::stocks_only()
+                .with_ownership_mask(SdkOwnershipType::MASK_NO_CONTROLLER)
+        ),
+        &[sa]
+    );
 }
 
 #[test]

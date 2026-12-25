@@ -7,8 +7,8 @@ use qsuite_core::{
 use qsuite_store::{CryptoDataStore, CryptoSnapshotInput};
 use qsuite_strategy_sdk::{
     BarCloseContext, BarOpenContext, BaseContext, BeforeTradingContext, InitContext, LiquidityRole,
-    NoParams, OrderRequest, OrderStatus, OrderType, Price, Qty, SecurityFilter, Side, Strategy,
-    StrategyMeta, StrategyResult, Symbol, TradingContext, TradingPhase,
+    NoParams, OrderRequest, OrderStatus, OrderType, OwnershipType, Price, Qty, SecurityFilter,
+    Side, Strategy, StrategyMeta, StrategyResult, Symbol, TradingContext, TradingPhase,
 };
 use rust_decimal::Decimal;
 use tempfile::TempDir;
@@ -217,12 +217,26 @@ fn multi_leg_visibility_and_spot_perp_carry_arb_funding_and_margin_constraints()
                 ctx.all_securities(&SecurityFilter::crypto_spot_only()) == [spot_sym];
             self.saw_perp_only =
                 ctx.all_securities(&SecurityFilter::crypto_perp_only()) == [perp_sym];
+            assert_eq!(ctx.ownership(spot_sym), None);
+            assert_eq!(ctx.ownership(perp_sym), None);
+            assert!(
+                ctx.all_securities(
+                    &SecurityFilter::crypto_all().with_ownership_mask(OwnershipType::MASK_SOE)
+                )
+                .is_empty()
+            );
             Ok(())
         }
         fn on_bar_open(&mut self, ctx: &mut BarOpenContext<'_>) -> StrategyResult<()> {
             let spot_sym = self.spot_sym.unwrap();
             let perp_sym = self.perp_sym.unwrap();
             if ctx.trade_day_index() == 0 {
+                assert!(
+                    ctx.all_bars(
+                        &SecurityFilter::crypto_all().with_ownership_mask(OwnershipType::MASK_ALL)
+                    )
+                    .is_empty()
+                );
                 // Buy 5 BTC spot ($50,000) + short 5 BTC perp ($50,000 notional @ 1x => $50,000 IM)
                 ctx.submit_order(&OrderRequest::new(
                     spot_sym,

@@ -14,9 +14,9 @@ use qsuite_strategy_sdk::{
     BarView, BeforeTradingContext, CryptoQuoteView, Currency, DateInt, FactorView, FillView,
     FinishContext, FutureBarView, FutureInfoView, FuturePositionView, FutureProduct, HistoryBar,
     IndexBarView, IndustryView, InitContext, LogLevel, Money, OrderId, OrderRequest, OrderStatus,
-    OrderView, PositionSide, PositionView, SecurityFilter, SecurityInfoView, ShareCapitalView,
-    Strategy, StrategyContext, StrategyMeta, StrategyResult, SubPortfolioView, Symbol,
-    TradingPhase,
+    OrderView, OwnershipType, PositionSide, PositionView, SecurityFilter, SecurityInfoView,
+    ShareCapitalView, Strategy, StrategyContext, StrategyMeta, StrategyResult, SubPortfolioView,
+    Symbol, TradingPhase,
 };
 use rust_decimal::Decimal;
 
@@ -617,6 +617,7 @@ impl StrategyContext for EngineContext<'_> {
         all_securities(filter: &SecurityFilter) -> &[Symbol];
         index_constituents(index_id: Symbol) -> &[Symbol];
         industry(symbol: Symbol) -> Option<IndustryView>;
+        ownership(symbol: Symbol) -> Option<OwnershipType>;
         share_capital(symbol: Symbol) -> Option<ShareCapitalView>;
         bar(symbol: Symbol) -> Option<BarView>;
         all_bars(filter: &SecurityFilter) -> &[BarView];

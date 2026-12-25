@@ -1813,6 +1813,9 @@ mod tests {
         fn industry(&self, _: Symbol) -> Option<crate::types::IndustryView> {
             None
         }
+        fn ownership(&self, _: Symbol) -> Option<crate::types::OwnershipType> {
+            None
+        }
         fn share_capital(&self, _: Symbol) -> Option<crate::types::ShareCapitalView> {
             None
         }
@@ -2473,6 +2476,7 @@ mod tests {
         bars: BTreeMap<Symbol, BarView>,
         infos: BTreeMap<Symbol, SecurityInfoView>,
         industries: BTreeMap<Symbol, IndustryView>,
+        ownerships: BTreeMap<Symbol, OwnershipType>,
         caps: BTreeMap<Symbol, ShareCapitalView>,
         history: BTreeMap<Symbol, Vec<HistoryBar>>,
         orders: Vec<OrderRequest>,
@@ -2520,6 +2524,9 @@ mod tests {
         }
         fn industry(&self, symbol: Symbol) -> Option<IndustryView> {
             self.industries.get(&symbol).copied()
+        }
+        fn ownership(&self, symbol: Symbol) -> Option<OwnershipType> {
+            self.ownerships.get(&symbol).copied()
         }
         fn share_capital(&self, symbol: Symbol) -> Option<ShareCapitalView> {
             self.caps.get(&symbol).copied()
@@ -2763,6 +2770,7 @@ mod tests {
                 (s4, mk_sector(s4, "CONS")),
                 (s_chinext, mk_sector(s_chinext, "HEALTH")),
             ]),
+            ownerships: BTreeMap::new(),
             caps: BTreeMap::from([
                 (s1, mk_cap(s1, 50, 50)),
                 (s2, mk_cap(s2, 50, 50)),
@@ -2920,6 +2928,7 @@ mod tests {
                 (etf, mk_etf_info(etf)),
             ]),
             industries: BTreeMap::new(),
+            ownerships: BTreeMap::new(),
             caps: BTreeMap::new(),
             history: BTreeMap::from([
                 (
@@ -3180,6 +3189,7 @@ mod tests {
                 (c, mk_sector(c, "IND")),
                 (a, mk_sector(a, "IND")),
             ]),
+            ownerships: BTreeMap::from([(a, OwnershipType::CentralSoe)]),
             caps: BTreeMap::from([
                 (a, mk_cap(a, 50, 50)),
                 (c, cap_no_curr),
@@ -3231,6 +3241,24 @@ mod tests {
             PoolFilter::default()
                 .with_min_circ_cap(Money::cny_yuan(900_000_000_000))
                 .check_eligible(&ctx, a)
+                .is_none()
+        );
+        assert!(
+            PoolFilter::default()
+                .with_ownership_mask(OwnershipType::MASK_SOE)
+                .check_eligible(&ctx, a)
+                .is_some()
+        );
+        assert!(
+            PoolFilter::default()
+                .with_ownership_mask(OwnershipType::MASK_PRIVATE)
+                .check_eligible(&ctx, a)
+                .is_none()
+        );
+        assert!(
+            PoolFilter::default()
+                .with_ownership_mask(OwnershipType::MASK_ALL)
+                .check_eligible(&ctx, c)
                 .is_none()
         );
 
@@ -3319,7 +3347,7 @@ mod tests {
     #[test]
     fn v6_signed_rolling_book_deadband_merge_flip_margin_unlock_and_attribution() {
         // ABI version untouched.
-        assert_eq!(crate::ABI_VERSION, 5);
+        assert_eq!(crate::ABI_VERSION, 6);
 
         let a = sym("BTCUSDT-PERP.BINANCE");
         let b = sym("ETHUSDT-PERP.BINANCE");
@@ -3716,6 +3744,9 @@ mod tests {
                 &[]
             }
             fn industry(&self, _: Symbol) -> Option<IndustryView> {
+                None
+            }
+            fn ownership(&self, _: Symbol) -> Option<OwnershipType> {
                 None
             }
             fn share_capital(&self, _: Symbol) -> Option<ShareCapitalView> {

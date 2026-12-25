@@ -11,8 +11,9 @@ use qsuite_strategy_sdk::{
     BarView, BeforeTradingContext, CryptoQuoteView, DateInt, FactorView, FillView, FinishContext,
     FutureBarView, FutureInfoView, FuturePositionView, FutureProduct, HistoryBar, IndexBarView,
     IndustryView, InitContext, LogLevel, Money, OrderId, OrderRequest, OrderStatus, OrderView,
-    PositionSide, PositionView, SecurityFilter, SecurityInfoView, ShareCapitalView, Strategy,
-    StrategyContext, StrategyMeta, StrategyResult, SubPortfolioView, Symbol, TradingPhase,
+    OwnershipType, PositionSide, PositionView, SecurityFilter, SecurityInfoView, ShareCapitalView,
+    Strategy, StrategyContext, StrategyMeta, StrategyResult, SubPortfolioView, Symbol,
+    TradingPhase,
 };
 
 use crate::{
@@ -373,6 +374,10 @@ impl StrategyContext for CryptoEngineContext<'_> {
     }
 
     fn industry(&self, _symbol: Symbol) -> Option<IndustryView> {
+        None
+    }
+
+    fn ownership(&self, _symbol: Symbol) -> Option<OwnershipType> {
         None
     }
 

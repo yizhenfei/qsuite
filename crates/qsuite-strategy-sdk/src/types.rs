@@ -7,7 +7,7 @@ use std::{
     str,
 };
 
-pub const ABI_VERSION: u32 = 5;
+pub const ABI_VERSION: u32 = 6;
 pub const PRICE_SCALE_FACTOR: i64 = 10_000;
 pub const CRYPTO_PRICE_SCALE: u8 = 4;
 pub const CRYPTO_QTY_SCALE: u8 = 8;
@@ -454,6 +454,84 @@ abi_enums! {
     enum SubPortfolioKind { Stock = 1, IndexFutures = 2 }
     enum PositionSide { Long = 0, Short = 1 }
     enum PositionEffect { Auto = 0, Open = 1, Close = 2, CloseToday = 3, CloseYesterday = 4 }
+    enum OwnershipType {
+        CentralSoe = 1,
+        LocalSoe = 2,
+        Private = 3,
+        Foreign = 4,
+        NoController = 5,
+        Other = 6,
+    }
+}
+
+impl OwnershipType {
+    pub const ALL: [Self; 6] = [
+        Self::CentralSoe,
+        Self::LocalSoe,
+        Self::Private,
+        Self::Foreign,
+        Self::NoController,
+        Self::Other,
+    ];
+
+    pub const MASK_CENTRAL_SOE: u8 = 1 << 0;
+    pub const MASK_LOCAL_SOE: u8 = 1 << 1;
+    pub const MASK_PRIVATE: u8 = 1 << 2;
+    pub const MASK_FOREIGN: u8 = 1 << 3;
+    pub const MASK_NO_CONTROLLER: u8 = 1 << 4;
+    pub const MASK_OTHER: u8 = 1 << 5;
+    pub const MASK_SOE: u8 = Self::MASK_CENTRAL_SOE | Self::MASK_LOCAL_SOE;
+    pub const MASK_ALL: u8 = Self::MASK_CENTRAL_SOE
+        | Self::MASK_LOCAL_SOE
+        | Self::MASK_PRIVATE
+        | Self::MASK_FOREIGN
+        | Self::MASK_NO_CONTROLLER
+        | Self::MASK_OTHER;
+
+    pub const fn bit(self) -> u8 {
+        1 << (self as u8 - 1)
+    }
+
+    pub const fn is_soe(self) -> bool {
+        matches!(self, Self::CentralSoe | Self::LocalSoe)
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::CentralSoe => "central_soe",
+            Self::LocalSoe => "local_soe",
+            Self::Private => "private",
+            Self::Foreign => "foreign",
+            Self::NoController => "no_controller",
+            Self::Other => "other",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "central_soe" => Some(Self::CentralSoe),
+            "local_soe" => Some(Self::LocalSoe),
+            "private" => Some(Self::Private),
+            "foreign" => Some(Self::Foreign),
+            "no_controller" => Some(Self::NoController),
+            "other" => Some(Self::Other),
+            _ => None,
+        }
+    }
+}
+
+impl str::FromStr for OwnershipType {
+    type Err = &'static str;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse(s).ok_or("invalid ownership type")
+    }
+}
+
+impl fmt::Display for OwnershipType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
 }
 
 impl Currency {
@@ -1190,7 +1268,7 @@ macro_rules! abi_structs {
 abi_structs! {
     struct SecurityFilter {
         security_type_mask: u8, exclude_st: bool, exclude_delisting: bool, exclude_suspended: bool,
-        min_list_days: i32,
+        ownership_mask: u8, min_list_days: i32,
     }
     struct SecurityInfoView {
         symbol: Symbol, security_type: SecurityType, exchange: Exchange, board: Board,
@@ -1304,6 +1382,7 @@ impl SecurityFilter {
             exclude_st: false,
             exclude_delisting: true,
             exclude_suspended: true,
+            ownership_mask: 0,
             min_list_days: 0,
         }
     }
@@ -1328,8 +1407,14 @@ impl SecurityFilter {
             exclude_st: false,
             exclude_delisting: false,
             exclude_suspended: true,
+            ownership_mask: 0,
             min_list_days: 0,
         }
+    }
+
+    pub const fn with_ownership_mask(mut self, ownership_mask: u8) -> Self {
+        self.ownership_mask = ownership_mask;
+        self
     }
 
     pub const fn crypto_spot_only() -> Self {

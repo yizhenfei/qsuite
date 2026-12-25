@@ -501,6 +501,50 @@ fn end_of_day_exposures_use_only_current_and_previous_sessions() {
     let mut cfg = BacktestConfig::new(days[19], days[22]);
     cfg.holdings_attribution = true;
     cfg.initial_cash = d("10000");
+    let absent_res = BacktestEngine::run(
+        &store,
+        cfg.clone(),
+        &mut Equal(syms.clone()),
+        &BTreeMap::new(),
+    )
+    .unwrap();
+    let absent_attr = absent_res.holdings_attribution.unwrap();
+    assert_eq!(absent_attr.ownership_coverage, Some(0.0));
+    assert_eq!(absent_attr.ownership_weights, None);
+
+    store
+        .publish_security_ownership(&[
+            qsuite_core::SecurityOwnership {
+                security_id: id("600000.SH"),
+                in_date: days[0],
+                out_date: Some(days[21]),
+                ownership_type: qsuite_core::OwnershipType::CentralSoe,
+                controller_name: "国务院国资委".into(),
+            },
+            qsuite_core::SecurityOwnership {
+                security_id: id("600000.SH"),
+                in_date: days[21],
+                out_date: None,
+                ownership_type: qsuite_core::OwnershipType::LocalSoe,
+                controller_name: "省国资委".into(),
+            },
+            qsuite_core::SecurityOwnership {
+                security_id: id("600001.SH"),
+                in_date: days[0],
+                out_date: None,
+                ownership_type: qsuite_core::OwnershipType::Private,
+                controller_name: "张三".into(),
+            },
+            qsuite_core::SecurityOwnership {
+                security_id: id("600002.SH"),
+                in_date: days[0],
+                out_date: None,
+                ownership_type: qsuite_core::OwnershipType::Foreign,
+                controller_name: "外资控股".into(),
+            },
+            // Leave 600003.SH uncovered to assert partial coverage (0.75).
+        ])
+        .unwrap();
     let r = BacktestEngine::run(&store, cfg, &mut Equal(syms), &BTreeMap::new()).unwrap();
     let a = r.holdings_attribution.unwrap();
     assert_eq!(a.invested_days, 4);
@@ -508,6 +552,17 @@ fn end_of_day_exposures_use_only_current_and_previous_sessions() {
     assert_eq!(a.cap_weights, Some([0.25; 4]));
     assert_eq!(a.mean_top3_sector_weight, Some(0.75));
     assert_eq!(a.mean_sector_count, Some(4.0));
+    assert_eq!(a.ownership_coverage, Some(0.75));
+    let own = a.ownership_weights.as_ref().unwrap();
+    assert_eq!(own.len(), 6);
+    assert_eq!(own["central_soe"], 0.125);
+    assert_eq!(own["local_soe"], 0.125);
+    assert_eq!(own["private"], 0.25);
+    assert_eq!(own["foreign"], 0.25);
+    assert_eq!(own["no_controller"], 0.0);
+    assert_eq!(own["other"], 0.0);
+    let own_sum: f64 = own.values().sum();
+    assert!((own_sum - a.ownership_coverage.unwrap()).abs() < 1e-12);
     assert_eq!(a.mean_amount_20d_wan, Some(d("1000")));
     assert_eq!(a.p10_amount_20d_wan, Some(d("1000")));
     assert_eq!(a.capacity_wan, Some(d("1000")));

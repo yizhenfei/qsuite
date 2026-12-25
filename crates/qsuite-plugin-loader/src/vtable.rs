@@ -2,7 +2,7 @@ use qsuite_strategy_sdk::{
     AccountView, AdjustMode, BarIntervalView, BarView, CryptoQuoteView, DATE_NONE, DateInt,
     FactorView, FillView, FutureBarView, FutureInfoView, FuturePositionView, FutureProduct,
     HistoryBar, IndexBarView, IndustryView, LogLevel, Money, OrderId, OrderRequest, OrderView,
-    PositionSide, PositionView, SecurityFilter, SecurityInfoView, ShareCapitalView,
+    OwnershipType, PositionSide, PositionView, SecurityFilter, SecurityInfoView, ShareCapitalView,
     StrategyContext, SubPortfolioView, Symbol, TradingPhase,
     ffi::{FfiErrorOut, FfiSlice, FfiStr, HostContextHandle, HostVTable},
 };
@@ -84,6 +84,7 @@ host_queries! {
     all_securities(filter: &SecurityFilter) -> slice Symbol;
     index_constituents(index_id: Symbol) -> slice Symbol;
     industry(symbol: Symbol) -> optional IndustryView;
+    ownership(symbol: Symbol) -> optional OwnershipType;
     share_capital(symbol: Symbol) -> optional ShareCapitalView;
 
     bar(symbol: Symbol) -> optional BarView;
