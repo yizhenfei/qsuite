@@ -1,11 +1,12 @@
 //! Tushare `stock_basic` incremental snapshot fetching and offline PIT `security_ownership` builder.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use qsuite_core::{
-    OwnershipType, SecurityId, SecurityInfo, SecurityOwnership, SecurityType, TradeDate,
+    OwnershipType, SECURITY_OWNERSHIP_START_DATE, SecurityId, SecurityInfo, SecurityOwnership,
+    SecurityType, TradeDate,
 };
 use qsuite_store::{
     DataStore, read_security_ownership_parquet, validate_security_ownership_against_refs,
@@ -20,6 +21,9 @@ pub const STOCK_BASIC_RAW_SUBDIR: &str = "stock_basic";
 pub const STOCK_BASIC_FIELDS: &str =
     "ts_code,list_status,list_date,delist_date,act_name,act_ent_type";
 pub const OWNERSHIP_OVERRIDES_FILE: &str = "ownership_overrides.csv";
+/// Maximum lag (days) between a stock's `list_date` and its first populated
+/// Tushare `stock_basic` snapshot for anchoring back to `list_date`.
+pub const IPO_ANCHOR_MAX_LAG_DAYS: i32 = 365;
 const LIST_STATUSES: [&str; 3] = ["L", "D", "P"];
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -33,6 +37,7 @@ pub struct OwnershipFetchReport {
 pub struct OwnershipBuildReport {
     pub baseline_rows: usize,
     pub snapshots_applied: usize,
+    pub ipo_anchored: usize,
     pub overrides_applied: usize,
     pub blank_skipped: usize,
     pub output_rows: usize,
@@ -311,16 +316,18 @@ fn resolve_overrides_path(store: &DataStore, patch_dir: Option<&Path>) -> Option
 
 fn apply_snapshot(
     by_stock: &mut BTreeMap<SecurityId, Vec<SecurityOwnership>>,
-    stocks: &HashSet<SecurityId>,
+    stock_list_dates: &HashMap<SecurityId, TradeDate>,
+    start_floor: TradeDate,
     snapshot_date: TradeDate,
     rows: Vec<SnapshotRow>,
     audit: &mut AuditLog,
-) -> Result<usize, IngestError> {
+) -> Result<(usize, usize), IngestError> {
     let mut blank_skipped = 0usize;
+    let mut ipo_anchored = 0usize;
     for row in rows {
-        if !stocks.contains(&row.security_id) {
+        let Some(&list_date) = stock_list_dates.get(&row.security_id) else {
             continue;
-        }
+        };
         let Some(ownership_type) = normalize_tushare_ent_type(&row.act_ent_type)? else {
             blank_skipped += 1;
             let _ = audit.record(AuditEvent::SpecialRuleApplied {
@@ -365,16 +372,32 @@ fn apply_snapshot(
                 });
             }
         } else {
+            let lag_days = snapshot_date.days_since_epoch() - list_date.days_since_epoch();
+            let in_date = if (0..=IPO_ANCHOR_MAX_LAG_DAYS).contains(&lag_days) {
+                let anchored = list_date.max(start_floor);
+                ipo_anchored += 1;
+                let _ = audit.record(AuditEvent::SpecialRuleApplied {
+                    entity: "security_ownership".into(),
+                    key: format!("{}:{snapshot_date}", row.security_id),
+                    rule: "ipo_list_date_anchored".into(),
+                    detail: format!(
+                        "anchored new IPO from snapshot {snapshot_date} to {anchored} (lag={lag_days}d)"
+                    ),
+                });
+                anchored
+            } else {
+                snapshot_date
+            };
             intervals.push(SecurityOwnership {
                 security_id: row.security_id,
-                in_date: snapshot_date,
+                in_date,
                 out_date: None,
                 ownership_type,
                 controller_name,
             });
         }
     }
-    Ok(blank_skipped)
+    Ok((blank_skipped, ipo_anchored))
 }
 
 /// Pure offline deterministic builder merging baseline, incremental Tushare snapshots, and overrides.
@@ -386,15 +409,20 @@ pub fn build_security_ownership(
     cutoff: TradeDate,
     audit: &mut AuditLog,
 ) -> Result<(Vec<SecurityOwnership>, OwnershipBuildReport), IngestError> {
-    let stocks: HashSet<SecurityId> = securities
+    let stock_list_dates: HashMap<SecurityId, TradeDate> = securities
         .iter()
         .filter(|s| s.security_type == SecurityType::Stock)
-        .map(|s| s.security_id)
+        .map(|s| (s.security_id, s.list_date))
         .collect();
+    let start_floor = TradeDate::from_ymd(
+        SECURITY_OWNERSHIP_START_DATE.0,
+        SECURITY_OWNERSHIP_START_DATE.1,
+        SECURITY_OWNERSHIP_START_DATE.2,
+    )?;
     let (baseline_rows, baseline_cutoff) = load_baseline(baseline_path)?;
     let mut by_stock: BTreeMap<SecurityId, Vec<SecurityOwnership>> = BTreeMap::new();
     for row in baseline_rows {
-        if stocks.contains(&row.security_id) && row.in_date <= cutoff {
+        if stock_list_dates.contains_key(&row.security_id) && row.in_date <= cutoff {
             by_stock.entry(row.security_id).or_default().push(row);
         }
     }
@@ -403,15 +431,25 @@ pub fn build_security_ownership(
     let cache = RawCache::new(store.raw_dir());
     let snapshot_dates = discover_snapshot_dates(&cache, baseline_cutoff, cutoff)?;
     let mut blank_skipped = 0usize;
+    let mut ipo_anchored = 0usize;
     for date in &snapshot_dates {
         let rows = read_snapshot_rows(&cache, *date)?;
-        blank_skipped += apply_snapshot(&mut by_stock, &stocks, *date, rows, audit)?;
+        let (blanks, anchored) = apply_snapshot(
+            &mut by_stock,
+            &stock_list_dates,
+            start_floor,
+            *date,
+            rows,
+            audit,
+        )?;
+        blank_skipped += blanks;
+        ipo_anchored += anchored;
     }
 
     let mut overrides_applied = 0usize;
     if let Some(overrides_path) = resolve_overrides_path(store, patch_dir) {
         for (security_id, mut replacement) in load_overrides(&overrides_path)? {
-            if !stocks.contains(&security_id) {
+            if !stock_list_dates.contains_key(&security_id) {
                 continue;
             }
             replacement.retain(|r| r.in_date <= cutoff);
@@ -455,6 +493,7 @@ pub fn build_security_ownership(
     let report = OwnershipBuildReport {
         baseline_rows: baseline_count,
         snapshots_applied: snapshot_dates.len(),
+        ipo_anchored,
         overrides_applied,
         blank_skipped,
         output_rows: output.len(),
@@ -743,5 +782,127 @@ mod tests {
             build_security_ownership(&bn_store, &securities, None, None, d5, &mut audit).unwrap();
         assert_eq!(bn_rows.len(), 1);
         assert_eq!(bn_rows[0].controller_name, "未披露");
+    }
+
+    #[test]
+    fn ipo_first_snapshot_anchors_within_365d_and_guards_boundaries() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = DataStore::new(dir.path().join("market"));
+        let mk = |code: &str, ld: &str| {
+            SecurityInfo::stock(
+                SecurityId::parse(code).unwrap(),
+                Board::Main,
+                code,
+                ld.parse().unwrap(),
+                None,
+            )
+            .unwrap()
+        };
+        let securities = vec![
+            mk("605901.SH", "2026-06-15"), // IPO lag 193d -> anchor to 2026-06-15
+            mk("605902.SH", "2025-12-25"), // exact 365d -> anchor to 2025-12-25
+            mk("605903.SH", "2025-12-24"), // 366d -> keep snapshot_date 2026-12-25
+            mk("605904.SH", "2009-10-01"), // pre-2010 IPO snapshot 2010-02-01 -> clamp 2010-01-04
+        ];
+        let cache = RawCache::new(store.raw_dir());
+        let responses = VecDeque::from(vec![
+            // 2010-02-01 snapshot for pre-2010 IPO clamping check.
+            page(json!([[
+                "605904.SH",
+                "L",
+                "20091001",
+                null,
+                "张三",
+                "民营企业"
+            ]])),
+            page(json!([])),
+            page(json!([])),
+            // 2026-06-15 day-1 blank snapshot for 605901.SH.
+            page(json!([["605901.SH", "L", "20260615", null, "", ""]])),
+            page(json!([])),
+            page(json!([])),
+            // 2026-12-25 populated snapshot.
+            page(json!([
+                ["605901.SH", "L", "20260615", null, "李四", "民营企业"],
+                [
+                    "605902.SH",
+                    "L",
+                    "20251225",
+                    null,
+                    "国务院国资委",
+                    "中央国有企业"
+                ],
+                [
+                    "605903.SH",
+                    "L",
+                    "20251224",
+                    null,
+                    "上海市国资委",
+                    "地方国有企业"
+                ]
+            ])),
+            page(json!([])),
+            page(json!([])),
+            // 2026-12-28 subsequent transition for 605901.SH.
+            page(json!([[
+                "605901.SH",
+                "L",
+                "20260615",
+                null,
+                "北京市国资委",
+                "地方国有企业"
+            ]])),
+            page(json!([])),
+            page(json!([])),
+        ]);
+        let mut client =
+            TushareClient::with_transport("tok".into(), 0, 5000, MockTransport(responses)).unwrap();
+        let d_2010: TradeDate = "2010-02-01".parse().unwrap();
+        let d_ipo: TradeDate = "2026-06-15".parse().unwrap();
+        let d_pop: TradeDate = "2026-12-25".parse().unwrap();
+        let d_chg: TradeDate = "2026-12-28".parse().unwrap();
+        for d in [d_2010, d_ipo, d_pop, d_chg] {
+            fetch_stock_basic_snapshot(&mut client, &cache, d, false).unwrap();
+        }
+        let mut audit = AuditLog::create(&store.logs_dir(), "ipo_anchor_test").unwrap();
+
+        // --until 2026-06-20 must NOT see 2026-12-25 populated snapshot.
+        let (early, early_rep) = build_security_ownership(
+            &store,
+            &securities,
+            None,
+            None,
+            "2026-06-20".parse().unwrap(),
+            &mut audit,
+        )
+        .unwrap();
+        assert_eq!(early.len(), 1); // only 605904.SH
+        assert_eq!(early[0].in_date, "2010-01-04".parse().unwrap());
+        assert_eq!(early_rep.blank_skipped, 1);
+        assert_eq!(early_rep.ipo_anchored, 1);
+
+        let (rows, rep) =
+            build_security_ownership(&store, &securities, None, None, d_chg, &mut audit).unwrap();
+        assert_eq!(rep.blank_skipped, 1);
+        assert_eq!(rep.ipo_anchored, 3); // 605904, 605901, 605902 (NOT 605903 lag=366d)
+        let by_id = |code: &str| -> Vec<&SecurityOwnership> {
+            let id = SecurityId::parse(code).unwrap();
+            rows.iter().filter(|r| r.security_id == id).collect()
+        };
+        let s1 = by_id("605901.SH");
+        assert_eq!(s1.len(), 2);
+        assert_eq!(s1[0].in_date, d_ipo);
+        assert_eq!(s1[0].out_date, Some(d_chg));
+        assert_eq!(s1[1].in_date, d_chg);
+        assert_eq!(s1[1].ownership_type, OwnershipType::LocalSoe);
+
+        let s2 = by_id("605902.SH");
+        assert_eq!(s2[0].in_date, "2025-12-25".parse().unwrap());
+
+        let s3 = by_id("605903.SH");
+        assert_eq!(s3[0].in_date, d_pop);
+
+        let s4 = by_id("605904.SH");
+        assert_eq!(s4[0].in_date, "2010-01-04".parse().unwrap());
     }
 }
