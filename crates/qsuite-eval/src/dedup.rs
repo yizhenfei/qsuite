@@ -309,7 +309,7 @@ impl DedupPanelCache {
     }
 
     pub fn get(&self, scope: &str, factor_id: i64) -> Option<DedupRankPanel> {
-        self.get_checked(scope, factor_id, None, None)
+        self.get_checked(scope, factor_id, None, None, None)
     }
 
     pub fn get_checked(
@@ -318,6 +318,7 @@ impl DedupPanelCache {
         factor_id: i64,
         expected_expr: Option<&str>,
         expected_manifest: Option<&str>,
+        expected_width: Option<usize>,
     ) -> Option<DedupRankPanel> {
         let key = (scope.to_owned(), factor_id);
         let mut state = self.lock();
@@ -328,6 +329,9 @@ impl DedupPanelCache {
             ..
         } = &mut *state;
         let entry = entries.get_mut(&key)?;
+        if expected_width.is_some_and(|w| entry.panel.security_count() != w) {
+            return None;
+        }
         if let Some(src) = &entry.source
             && (expected_expr.is_some_and(|e| src.expression.as_ref() != e)
                 || expected_manifest.is_some_and(|m| src.manifest != m))
@@ -996,7 +1000,7 @@ impl EvalContext<'_> {
 
     pub fn panel_cache_scope(&self, config: &EvalConfig) -> String {
         let bytes = serde_json::to_vec(&(
-            "panel_v2",
+            "panel_v3",
             self.manifest_id.as_str(),
             self.latest.to_string(),
             config.start.to_string(),
@@ -1005,7 +1009,6 @@ impl EvalContext<'_> {
             config.min_list_days,
             self.mode(),
             config.decay,
-            self.security_count(),
             config.resolved_benchmark().to_string(),
             &config.param_overrides,
         ))
@@ -1673,17 +1676,22 @@ mod tests {
         assert!(cache.get("a", 3).is_some());
         assert!(
             cache
-                .get_checked("a", 3, Some("close"), Some("snapshot"))
+                .get_checked("a", 3, Some("close"), Some("snapshot"), Some(768))
                 .is_some()
         );
         assert!(
             cache
-                .get_checked("a", 3, Some("open"), Some("snapshot"))
+                .get_checked("a", 3, Some("close"), Some("snapshot"), Some(769))
                 .is_none()
         );
         assert!(
             cache
-                .get_checked("a", 3, Some("close"), Some("backfilled"))
+                .get_checked("a", 3, Some("open"), Some("snapshot"), Some(768))
+                .is_none()
+        );
+        assert!(
+            cache
+                .get_checked("a", 3, Some("close"), Some("backfilled"), Some(768))
                 .is_none()
         );
         assert!(cache.reusable("a", 1, &source).is_some());
@@ -2547,6 +2555,34 @@ mod tests {
         assert_eq!(hash, format!("{:x}", Sha256::digest(scope)));
         assert_eq!(hash, ctx.fingerprint_config_hash(&config, &fp_config));
         let panel_scope = ctx.panel_cache_scope(&config);
+        let expected_panel_scope = serde_json::to_vec(&(
+            "panel_v3",
+            view.manifest_id.as_str(),
+            "2024-01-06",
+            "2024-01-04",
+            "2024-01-06",
+            "all-stock",
+            60,
+            "none",
+            0,
+            config.resolved_benchmark().to_string(),
+            &config.param_overrides,
+        ))
+        .unwrap();
+        assert_eq!(
+            panel_scope,
+            format!("{:x}", Sha256::digest(expected_panel_scope))
+        );
+        let mut widened = view.clone();
+        widened
+            .panel
+            .securities
+            .push(widened.panel.securities[0].clone());
+        assert_ne!(ctx.security_count(), EvalContext(&widened).security_count());
+        assert_eq!(
+            panel_scope,
+            EvalContext(&widened).panel_cache_scope(&config)
+        );
         let mut backfilled = view.clone();
         backfilled.manifest_id = qsuite_data_engine::ManifestId::digest(b"backfilled");
         assert_ne!(

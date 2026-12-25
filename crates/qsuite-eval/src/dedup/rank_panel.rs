@@ -194,6 +194,13 @@ impl DedupRankPanel {
         }
     }
 
+    pub fn security_count(&self) -> usize {
+        match &self.0 {
+            Representation::Raw(p) => p.security_count,
+            Representation::Dense(p) => p.width,
+        }
+    }
+
     fn dates(&self) -> &[TradeDate] {
         match &self.0 {
             Representation::Raw(p) => &p.dates,
@@ -610,10 +617,17 @@ mod tests {
         compare(&unsorted, &dense);
         let mut invalid = (*dense).clone();
         invalid.dates.clear();
-        let a = DedupRankPanel::new(dense);
+        let invalid_width = invalid.security_count;
+        let a = DedupRankPanel::new(dense.clone());
         let b = DedupRankPanel::new(Arc::new(invalid));
         assert!(a.correlate(1, &b).is_err());
         assert!(b.correlate(1, &b).is_err());
+        let mut wider = (*dense).clone();
+        wider.security_count += 1;
+        let wider = DedupRankPanel::new(Arc::new(wider));
+        assert_eq!(a.security_count(), dense.security_count);
+        assert_eq!(b.security_count(), invalid_width);
+        assert_eq!(wider.security_count(), dense.security_count + 1);
     }
 
     #[test]
