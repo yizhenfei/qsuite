@@ -2446,3 +2446,190 @@ fn gru_slice_active_extra_indices_matches_subset_bit_exact_and_supports_mixed_wi
     .unwrap();
     assert!(mixed_pred.iter().any(|v| v.is_finite()));
 }
+
+#[test]
+fn gru_non_sharded_and_sharded_rolling_slices_late_start_bit_exact() {
+    let (_dir, store, dates) = sized_market(16, false);
+    let eval = eval_config(&dates);
+    let n = 16usize;
+    let mut cfg = GruTrainConfig {
+        feature_set: BuiltinFeatureSet::None,
+        train_window: 10,
+        valid_window: 0,
+        retrain_every: 1,
+        embargo_days: Some(2),
+        label_horizon: 1,
+        seq_len: 3,
+        min_valid_steps_ratio: 0.5,
+        ..Default::default()
+    };
+    cfg.gru.hidden_size = 4;
+    cfg.gru.num_layers = 1;
+    cfg.gru.epochs = 1;
+    cfg.gru.days_per_batch = 2;
+    cfg.gru.seeds = vec![17];
+    cfg.gru.device = DevicePreference::Cpu;
+
+    let extra = vec![
+        FactorSpec::parse_toml("[steps]\noutput = 'close'").unwrap(),
+        FactorSpec::parse_toml("[steps]\noutput = 'open'").unwrap(),
+    ];
+    // First rolling slice starts strictly after eval.start (dates[30]) so oos_row_start > 0.
+    let slices = vec![
+        GruSlice {
+            slice_seq: 0,
+            effective_date: dates[34],
+            extra_indices: vec![0],
+        },
+        GruSlice {
+            slice_seq: 1,
+            effective_date: dates[38],
+            extra_indices: vec![0, 1],
+        },
+    ];
+    let fp_cfg = qsuite_eval::FingerprintConfig::default();
+    let stop = AtomicBool::new(false);
+    let opts = GruRuntimeOptions {
+        compute_threads: Some(2),
+        train_memory_budget_bytes: 512 * 1024 * 1024,
+    };
+
+    let mut full_engine = DataEngine::new(store.clone());
+    let full = run_gru_train_with_slices_options(
+        &mut full_engine,
+        &extra,
+        &slices,
+        0,
+        &eval,
+        &cfg,
+        Some(&fp_cfg),
+        opts,
+        &stop,
+        None,
+    )
+    .unwrap();
+
+    let mut prep_engine = DataEngine::new(store.clone());
+    let info =
+        prepare_gru_schedule_with_slices(&mut prep_engine, &extra, &slices, &eval, &cfg, &stop)
+            .unwrap();
+    assert!(info.total_folds >= 4);
+    let mid = info.total_folds / 2;
+    let mut s1_engine = DataEngine::new(store.clone());
+    let s1 = run_gru_shard_with_slices_options(
+        &mut s1_engine,
+        &extra,
+        &slices,
+        0,
+        &eval,
+        &cfg,
+        0..mid,
+        info.total_folds,
+        opts,
+        &stop,
+        None,
+    )
+    .unwrap();
+    assert!(s1.oos_row_start > 0);
+    let mut s2_engine = DataEngine::new(store.clone());
+    let s2 = run_gru_shard_with_slices_options(
+        &mut s2_engine,
+        &extra,
+        &slices,
+        0,
+        &eval,
+        &cfg,
+        mid..info.total_folds,
+        info.total_folds,
+        opts,
+        &stop,
+        None,
+    )
+    .unwrap();
+
+    let mut fin_engine = DataEngine::new(store);
+    let sharded = finalize_gru_shards_with_slices(
+        &mut fin_engine,
+        &extra,
+        &slices,
+        0,
+        &eval,
+        &cfg,
+        Some(&fp_cfg),
+        vec![
+            GruShardFinalInput {
+                fold_start: s1.fold_start,
+                fold_end: s1.fold_end,
+                oos_row_start: s1.oos_row_start,
+                oos_row_end: s1.oos_row_end,
+                securities_count: s1.securities_count,
+                oos_predicted_cells: s1.oos_predicted_cells,
+                folds: s1.folds,
+                fold_models: s1.fold_models,
+                oos_signals_slice: s1.oos_signals_slice,
+            },
+            GruShardFinalInput {
+                fold_start: s2.fold_start,
+                fold_end: s2.fold_end,
+                oos_row_start: s2.oos_row_start,
+                oos_row_end: s2.oos_row_end,
+                securities_count: s2.securities_count,
+                oos_predicted_cells: s2.oos_predicted_cells,
+                folds: s2.folds,
+                fold_models: s2.fold_models,
+                oos_signals_slice: s2.oos_signals_slice,
+            },
+        ],
+        &stop,
+    )
+    .unwrap();
+
+    assert_eq!(full.oos_signals.len(), sharded.oos_signals.len());
+    assert_eq!(full.oos_signals.len() % n, 0);
+    assert!(full.oos_signals.len() > s1.oos_row_start * n);
+    assert!(
+        full.oos_signals[..s1.oos_row_start * n]
+            .iter()
+            .all(|v| v.is_nan())
+    );
+    assert!(
+        full.oos_signals[s1.oos_row_start * n..]
+            .iter()
+            .any(|v| v.is_finite())
+    );
+    assert_eq!(full.spec_hash, sharded.spec_hash);
+    assert_eq!(full.oos_predicted_cells, sharded.oos_predicted_cells);
+    assert_eq!(full.folds, sharded.folds);
+    assert_eq!(full.fold_models.len(), sharded.fold_models.len());
+    for (a, b) in full.fold_models.iter().zip(&sharded.fold_models) {
+        assert_eq!(a.fold_index, b.fold_index);
+        assert_eq!(a.seed, b.seed);
+        assert_eq!(a.best_epoch, b.best_epoch);
+        assert_eq!(a.active_extra_indices, b.active_extra_indices);
+        assert_eq!(a.safetensors_bytes, b.safetensors_bytes);
+    }
+    assert_eq!(
+        full.oos_signals
+            .iter()
+            .map(|v| v.to_bits())
+            .collect::<Vec<_>>(),
+        sharded
+            .oos_signals
+            .iter()
+            .map(|v| v.to_bits())
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        full.eval.rank_ic.mean.map(f64::to_bits),
+        sharded.eval.rank_ic.mean.map(f64::to_bits)
+    );
+    assert_eq!(
+        full.eval.portfolio.ir.map(f64::to_bits),
+        sharded.eval.portfolio.ir.map(f64::to_bits)
+    );
+    assert!(full.fingerprint.is_some());
+    assert_eq!(
+        serde_json::to_vec(&full.fingerprint).unwrap(),
+        serde_json::to_vec(&sharded.fingerprint).unwrap()
+    );
+}
