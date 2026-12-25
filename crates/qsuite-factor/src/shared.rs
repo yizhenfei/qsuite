@@ -196,6 +196,23 @@ impl SharedExpressions {
         &self,
         factor: &CheckedFactor,
     ) -> Result<(FactorOutput, ExprEvalTiming), FactorError> {
+        self.evaluate_inner(factor, None)
+    }
+
+    /// Same mask and output layout as [`crate::evaluate_on_panel_for_rows`].
+    pub fn evaluate_for_rows(
+        &self,
+        factor: &CheckedFactor,
+        rows: &[bool],
+    ) -> Result<Vec<f64>, FactorError> {
+        Ok(self.evaluate_inner(factor, Some(rows))?.0.values)
+    }
+
+    fn evaluate_inner(
+        &self,
+        factor: &CheckedFactor,
+        rows: Option<&[bool]>,
+    ) -> Result<(FactorOutput, ExprEvalTiming), FactorError> {
         let (panel, mask) = self.inputs.factor_inputs();
         let plan = self.plans.iter().find(|plan| plan.spec == factor.spec);
         engine::evaluate_planned(
@@ -205,6 +222,7 @@ impl SharedExpressions {
             panel.eval_start_idx,
             &panel.loaded,
             plan.map(|p| (&p.program, p.shared.as_slice())),
+            rows,
         )
     }
 }

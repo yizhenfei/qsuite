@@ -143,10 +143,11 @@ export function Cluster({ id, open }: { id?: string; open: (id?: string) => void
               节点数: s.node_count,
               '可接单 / 已连接线程': s.effective_threads + ' / ' + (s.connected_threads ?? s.effective_threads),
               利用率: percent(s.utilization),
-              剩余核秒: number(s.remaining_core_secs),
+              当前积压核秒: number(s.remaining_core_secs),
               预计消化时间: duration(s.eta_secs),
             }}
           />
+          <div className="muted">按可接单线程数估算当前积压的消化时间。尚未满足执行条件的后续阶段不计入。</div>
         </div>
       )}
       <div className="toolbar-actions">
@@ -345,12 +346,13 @@ export function Autoscaler() {
               目标窗口: d.target_backlog_secs + ' 秒',
               启动估计: duration(d.boot_estimate_secs),
               取数耗时: number(d.demand.data_fetch_ms) + ' ms',
-              预计完工: duration(d.eta_secs),
+              当前积压预计耗时: duration(d.eta_secs),
               扩容后预计耗时: duration(d.projected_eta_secs),
               计划新增: d.requested_instances,
               目标实例: s.desired_instances,
             }}
           />
+          <div className="muted">扩容前后均按当前可调度的同一批工作估时，考虑任务并行度、节点能力和启动时间。</div>
         </section>
       )}
       {base && (

@@ -45,8 +45,6 @@ enum Command {
     },
 }
 
-const REFILL_SECS: f64 = 5.0;
-
 struct InflightEstimate {
     active_time: Duration,
     last_update: Option<Instant>,
@@ -76,7 +74,7 @@ fn update_remaining(
     telemetry.remaining_core_secs = estimates
         .iter_mut()
         .map(|(id, est)| {
-            if let Some(frac) = est.progress_fraction {
+            if let Some(frac) = est.progress_fraction.filter(|f| f.is_finite()) {
                 telemetry.request_progress.insert(*id, frac);
             }
             if let Some(previous) = est.last_update {
@@ -87,23 +85,12 @@ fn update_remaining(
                     let elapsed = interval.as_secs_f64();
                     let threads = share.min(est.parallelism.max(1) as f64);
                     est.consumed_core_secs += elapsed * threads;
-                    let e0 = if est.initial_est_core_secs.is_finite() {
-                        est.initial_est_core_secs.max(0.0)
-                    } else {
-                        0.0
-                    };
-                    let min_floor = e0.min(0.001);
-                    let overrun_floor = e0.min(est.parallelism.max(1) as f64 * (REFILL_SECS * 0.5));
-                    est.est_core_secs =
-                        match est.progress_fraction.filter(|f| f.is_finite() && *f > 0.0) {
-                            Some(raw_f) => {
-                                let f = raw_f.clamp(0.0, 1.0);
-                                let total_est = e0.max(est.consumed_core_secs / f);
-                                let rem = (total_est * (1.0 - f)).max(min_floor);
-                                if rem.is_finite() { rem } else { min_floor }
-                            }
-                            None => (e0 - est.consumed_core_secs).max(overrun_floor),
-                        };
+                    est.est_core_secs = estimate_remaining_core_secs(
+                        est.initial_est_core_secs,
+                        est.consumed_core_secs,
+                        est.progress_fraction,
+                        est.parallelism,
+                    );
                 }
                 telemetry
                     .request_running_ms
@@ -218,6 +205,35 @@ fn remaining_core_secs_uses_min_of_time_and_progress_and_freezes_on_memory_wait(
         assert!(t.remaining_core_secs.is_finite());
         assert!(t.remaining_core_secs >= 0.0);
     }
+}
+
+#[test]
+fn telemetry_preserves_tiny_progress_and_ignores_invalid_fractions() {
+    let tiny = f64::from_bits(1);
+    let mut estimates = HashMap::from([(
+        1,
+        InflightEstimate {
+            active_time: Duration::from_secs(10),
+            last_update: Some(Instant::now()),
+            initial_est_core_secs: 160.,
+            consumed_core_secs: 160.,
+            est_core_secs: 160.,
+            progress_fraction: Some(tiny),
+            parallelism: 16,
+        },
+    )]);
+    let mut t = WorkerTelemetry {
+        effective_threads: 16,
+        ..Default::default()
+    };
+    update_remaining(&mut estimates, &mut t);
+    assert_eq!(t.request_progress[&1], tiny);
+    assert_eq!(t.remaining_core_secs, 160.);
+
+    estimates.get_mut(&1).unwrap().progress_fraction = Some(f64::NAN);
+    update_remaining(&mut estimates, &mut t);
+    assert!(t.request_progress.is_empty());
+    assert_eq!(t.remaining_core_secs, 40.);
 }
 
 #[test]

@@ -22,9 +22,9 @@ mod typecheck;
 pub use ast::{BuiltinField, Dataset, Expr, ExprKind, FloatBits, MarketMask, Op, ParamValue};
 pub use engine::{
     ExprEvalTiming, FactorOutput, FactorStream, OpTiming, evaluate_on_panel,
-    evaluate_on_panel_from, evaluate_on_panel_from_with_loaded, evaluate_on_panel_with_loaded,
-    evaluate_on_panel_with_loaded_and_timing, evaluate_on_panel_with_timing,
-    required_tushare_fields,
+    evaluate_on_panel_for_rows, evaluate_on_panel_from, evaluate_on_panel_from_with_loaded,
+    evaluate_on_panel_with_loaded, evaluate_on_panel_with_loaded_and_timing,
+    evaluate_on_panel_with_timing, required_tushare_fields,
 };
 pub use error::FactorError;
 

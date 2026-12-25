@@ -71,6 +71,7 @@ pub use tasks::{
 };
 mod curation;
 mod factor_sets;
+mod rolling_eta;
 mod seed_runs;
 mod wave;
 
@@ -152,6 +153,7 @@ struct Inner {
     codex_probe_cache: Mutex<HashMap<String, (std::time::Instant, CodexLoginProbe)>>,
     market_data: DataStore,
     calendar: Mutex<CalendarCache>,
+    rolling_estimates: rolling_eta::RollingEstimates,
     gru_live_progress: Mutex<HashMap<i64, GruLiveProgress>>,
     gp_live_progress: Mutex<HashMap<i64, qsuite_factor_types::gp::GpLiveProgress>>,
     started: Instant,
@@ -532,6 +534,7 @@ impl JobManager {
                 sync_lock: Mutex::new(()),
                 market_data,
                 calendar: Mutex::new(CalendarCache::default()),
+                rolling_estimates: Default::default(),
                 gru_live_progress: Mutex::default(),
                 gp_live_progress: Mutex::default(),
                 started: Instant::now(),

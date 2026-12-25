@@ -67,6 +67,10 @@ impl Progress<'_> {
         {
             return Ok(());
         }
+        // A waiting task has no dispatched work to count.
+        if total == 0 {
+            return self.save(label, false);
+        }
         self.last_display = Some(Instant::now());
         self.save(&format!("{label} {done}/{total} 个因子"), false)
     }
@@ -99,6 +103,88 @@ fn candidate_digest(candidates: &[FactorSetBuildCandidate]) -> String {
     format!("{:x}", hash.finalize())
 }
 
+// The explicit includes are fixed for the lifetime of this plan. A skipped
+// legacy expression leaves a shorter compiled list, so it cannot mask an edit.
+fn refresh_compiled(
+    compiled: &mut Vec<Candidate>,
+    candidates: &[FactorSetBuildCandidate],
+    spec: &FactorSetFilterSpec,
+    stop: Option<&AtomicBool>,
+) -> Result<bool> {
+    let mut reuse = compiled.len() == candidates.len();
+    if reuse {
+        for (cached, input) in compiled.iter().zip(candidates) {
+            check_stop(stop)?;
+            if cached.id != input.factor_id || cached.expr != input.expr_toml {
+                reuse = false;
+                break;
+            }
+        }
+    }
+    if !reuse {
+        // Release the previous window before allocating its replacement.
+        *compiled = Vec::new();
+        let includes = spec
+            .include_ids
+            .iter()
+            .filter(|id| !spec.exclude_ids.contains(id))
+            .copied()
+            .collect();
+        *compiled = compile_candidates_skipping_legacy(candidates, &includes, stop)?;
+    }
+    Ok(reuse)
+}
+
+#[test]
+fn compilation_reuse_requires_matching_ordered_inputs_and_honors_stop() {
+    let spec = FactorSetFilterSpec {
+        include_ids: vec![1],
+        ..Default::default()
+    };
+    let stop = AtomicBool::new(false);
+    let refresh = |cache: &mut Vec<Candidate>, inputs: &[FactorSetBuildCandidate]| {
+        refresh_compiled(cache, inputs, &spec, Some(&stop))
+    };
+    let mut inputs = [
+        FactorSetBuildCandidate {
+            factor_id: 1,
+            expr_toml: "[steps]\noutput = 'close'".into(),
+        },
+        FactorSetBuildCandidate {
+            factor_id: 2,
+            expr_toml: "[steps]\noutput = 'open'".into(),
+        },
+    ];
+    let mut cache = Vec::new();
+    assert!(!refresh(&mut cache, &inputs).unwrap());
+    assert!(refresh(&mut cache, &inputs).unwrap());
+    stop.store(true, Ordering::Release);
+    assert!(matches!(
+        refresh(&mut cache, &inputs),
+        Err(FactorServiceError::Interrupted(_))
+    ));
+    stop.store(false, Ordering::Release);
+    inputs[1].expr_toml.push(' ');
+    assert!(!refresh(&mut cache, &inputs).unwrap());
+    assert_eq!(cache[1].expr, inputs[1].expr_toml);
+    inputs[1].factor_id = 3;
+    assert!(!refresh(&mut cache, &inputs).unwrap());
+    assert_eq!(cache[1].id, 3);
+    inputs.swap(0, 1);
+    assert!(!refresh(&mut cache, &inputs).unwrap());
+    assert_eq!(cache[0].id, 3);
+    inputs[0].expr_toml = "invalid".into();
+    assert!(!refresh(&mut cache, &inputs).unwrap());
+    assert_eq!(cache.len(), 1);
+    assert!(!refresh(&mut cache, &inputs).unwrap());
+    inputs[1].expr_toml = "invalid".into();
+    assert!(matches!(
+        refresh(&mut cache, &inputs),
+        Err(FactorServiceError::Factor(_))
+    ));
+    assert!(cache.is_empty());
+}
+
 type Window = (usize, TradeDate, TradeDate, TradeDate);
 
 struct Plan<'a> {
@@ -107,6 +193,7 @@ struct Plan<'a> {
     spec: &'a FactorSetFilterSpec,
     rolling: &'a FactorSetRollingSpec,
     stop: Option<&'a AtomicBool>,
+    compiled: Vec<Candidate>,
     ppy: Option<f64>,
     custom_head: Option<qsuite_factor_types::eval::HeadEvalSpec>,
 }
@@ -131,7 +218,7 @@ impl Plan<'_> {
     }
 
     fn run_window(
-        &self,
+        &mut self,
         backend: &mut dyn KernelBackend,
         prepared: &PrepareSeedEvalOutput,
         candidates: &[FactorSetBuildCandidate],
@@ -139,14 +226,9 @@ impl Plan<'_> {
         required: &HashSet<i64>,
         progress: &mut Progress<'_>,
     ) -> Result<Vec<i64>> {
-        let includes = self
-            .spec
-            .include_ids
-            .iter()
-            .filter(|id| !self.spec.exclude_ids.contains(id))
-            .copied()
-            .collect();
-        let compiled = compile_candidates_skipping_legacy(candidates, &includes, self.stop)?;
+        let compilation_reused =
+            refresh_compiled(&mut self.compiled, candidates, self.spec, self.stop)?;
+        let compiled = &self.compiled;
         let ann = qsuite_factor_types::eval::annualization_periods(
             self.study
                 .market_domain()
@@ -155,11 +237,13 @@ impl Plan<'_> {
                 .bar_interval_typed()
                 .map_err(FactorServiceError::Storage)?,
         );
+        let input_digest = progress.current()?.input_digest.clone();
         let evaluation = WindowEvaluation {
             store: self.store,
             prepared,
             spec: self.spec,
-            compiled: &compiled,
+            compiled,
+            input_digest: &input_digest,
             ann,
             stop: self.stop,
         };
@@ -211,12 +295,14 @@ impl Plan<'_> {
             study_id = self.study.id,
             window_end = %prepared.resolved_end,
             candidates = compiled.len(),
+            compilation_reused,
             screened = stats.screened,
             evaluated = stats.evaluated,
             qualified = ranked.len(),
             selected = selected.len(),
             waves,
             evaluation_and_ranking_ms = evaluation_elapsed.as_millis(),
+            same_window_wait_ms = stats.wait.as_millis(),
             cache_read_ms = stats.read.as_millis(),
             cache_write_ms = stats.write.as_millis(),
             correlation_ms = correlation.as_millis(),
@@ -247,12 +333,13 @@ pub(super) fn build_rolling_slices_with_backend(
         .segment(segment_seq)
         .ok_or_else(|| invalid("missing segment for rolling factor set"))?;
     let seg_start: TradeDate = parse_stored(seg.start_date.clone())?;
-    let plan = Plan {
+    let mut plan = Plan {
         store,
         study,
         spec,
         rolling,
         stop,
+        compiled: Vec::new(),
         ppy: (study.market != "cn_a").then(|| {
             let m = study
                 .market_domain()

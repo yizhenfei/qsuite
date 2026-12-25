@@ -22,7 +22,6 @@ const TASK_BYTES: usize = 4 * MAX_MESSAGE_BYTES;
 pub(super) const STREAM_BUFFER_WATERMARK: usize = TASK_BYTES / 2;
 const GLOBAL_BYTES: usize = 16 * MAX_MESSAGE_BYTES;
 const WINDOW: f64 = 10.;
-const REFILL: f64 = 5.;
 
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct SchedulerDemandSnapshot {
@@ -495,23 +494,13 @@ impl Load {
             .filter(|id| !t.memory_waiters.contains(id))
             .count();
         let share = (n.effective_threads() as f64 / active.max(1) as f64).min(self.threads as f64);
-        let e0 = self.estimate.max(0.0);
         let consumed = ms as f64 * share / 1000.;
-        let min_floor = e0.min(0.001);
-        let overrun_floor = e0.min(self.threads.max(1) as f64 * (REFILL * 0.5));
-        let rem = match t
-            .request_progress
-            .get(&req)
-            .copied()
-            .filter(|f| f.is_finite() && *f > 0.0)
-        {
-            Some(raw_f) => {
-                let f = raw_f.clamp(0.0, 1.0);
-                let total_est = e0.max(consumed / f);
-                (total_est * (1.0 - f)).max(min_floor)
-            }
-            None => (e0 - consumed).max(overrun_floor),
-        };
+        let rem = estimate_remaining_core_secs(
+            self.estimate,
+            consumed,
+            t.request_progress.get(&req).copied(),
+            self.threads,
+        );
         (rem, true, false)
     }
     fn reserve(self, remaining: f64) -> f64 {
@@ -552,7 +541,7 @@ impl Node {
             return None;
         }
         let seconds = used / threads;
-        if seconds < REFILL {
+        if seconds < WORKER_REFILL_SECS {
             self.refilling = true;
         }
         if seconds >= WINDOW {
@@ -1389,16 +1378,22 @@ impl ComputeScheduler {
                         .get(&id)
                         .is_none_or(|&owner| owner == bid)
             };
-            let retained_capable = !memory_retry
+            // Unrelated long requests can keep a retained node's refill window
+            // closed despite enough free memory. Keep bursts concentrated while
+            // a retained node can take work or is already advancing this batch.
+            let concentrate = !memory_retry
                 && !exact
                 && !self.surplus.is_empty()
-                && idle_feasible
-                    .iter()
-                    .any(|(id, budget)| !self.surplus.contains(id) && can_admit(*id, *budget));
+                && idle_feasible.iter().any(|(id, budget)| {
+                    !self.surplus.contains(id)
+                        && can_admit(*id, *budget)
+                        && (gaps.contains_key(id) || b.active.values().any(|a| a.worker == *id))
+                });
+            let in_dispatch_pool = |id: &u64| !concentrate || !self.surplus.contains(id);
             let mut candidates: Vec<_> = gaps
                 .iter()
                 .filter(|(id, _)| {
-                    (!retained_capable || !self.surplus.contains(id))
+                    in_dispatch_pool(id)
                         && idle_feasible
                             .iter()
                             .any(|(fid, budget)| fid == *id && can_admit(*fid, *budget))
@@ -1502,9 +1497,7 @@ impl ComputeScheduler {
                         nodes
                             .iter()
                             .filter(|(id, n)| {
-                                (!retained_capable || !self.surplus.contains(id))
-                                    && n.usable(local)
-                                    && eligible_ids.contains(id)
+                                in_dispatch_pool(id) && n.usable(local) && eligible_ids.contains(id)
                             })
                             .map(|(_, n)| n.effective_threads())
                             .sum::<usize>(),

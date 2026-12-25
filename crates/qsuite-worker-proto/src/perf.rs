@@ -1,5 +1,78 @@
 use qsuite_eval::{BatchPoolStats, FactorEvalRunTiming, PrepareStats};
 use std::collections::HashMap;
+
+pub const WORKER_REFILL_SECS: f64 = 5.0;
+
+/// Remaining work for one active request, before the scheduler caps its reservation.
+#[expect(
+    clippy::float_arithmetic,
+    reason = "Worker telemetry and scheduling estimate remaining work in core-seconds"
+)]
+pub fn estimate_remaining_core_secs(
+    initial: f64,
+    consumed: f64,
+    progress: Option<f64>,
+    parallelism: usize,
+) -> f64 {
+    const FULL_WEIGHT: f64 = 0.1;
+    let nonnegative = |v: f64| if v.is_finite() { v.max(0.) } else { 0. };
+    let initial = nonnegative(initial);
+    let consumed = nonnegative(consumed);
+    let Some(f) = progress.filter(|f| f.is_finite() && *f > 0.) else {
+        let floor = initial.min(parallelism.max(1) as f64 * (WORKER_REFILL_SECS * 0.5));
+        return (initial - consumed).max(floor);
+    };
+    let f = f.min(1.);
+    let total = if f < FULL_WEIGHT {
+        // Weight only the excess above the initial estimate by (f / FULL_WEIGHT)^2.
+        // Cancel the divisor f in consumed / f before evaluating tiny fractions.
+        let excess = (consumed - initial * f).max(0.);
+        initial + excess * (f / FULL_WEIGHT) / FULL_WEIGHT
+    } else {
+        initial.max(consumed / f)
+    };
+    let total = if total.is_finite() { total } else { initial };
+    (total * (1. - f)).max(initial.min(0.001))
+}
+
+#[test]
+fn early_progress_weights_only_excess_and_meets_full_extrapolation_at_ten_percent() {
+    let remaining = |consumed, f| estimate_remaining_core_secs(160., consumed, Some(f), 16);
+    assert_eq!(remaining(160., f64::from_bits(1)), 160.);
+    assert_eq!(remaining(4., 0.05), 152.);
+    // At 5% the observed total of 3200 gets a quarter weight, giving 920 * 0.95.
+    assert_eq!(remaining(160., 0.05), 874.);
+    assert!((1439.999..=1440.001).contains(&remaining(160., 0.1_f64.next_down())));
+    assert_eq!(remaining(160., 0.1), 1440.);
+    assert_eq!(remaining(160., 0.2), 640.);
+    assert_eq!(remaining(160., 1.), 0.001);
+    assert_eq!(remaining(160., 1.1), 0.001);
+}
+
+#[test]
+fn invalid_progress_keeps_the_overrun_floor_and_estimates_stay_finite() {
+    for progress in [
+        None,
+        Some(0.),
+        Some(-0.5),
+        Some(f64::NAN),
+        Some(f64::INFINITY),
+    ] {
+        assert_eq!(estimate_remaining_core_secs(160., 200., progress, 16), 40.);
+        assert_eq!(estimate_remaining_core_secs(160., 10., progress, 16), 150.);
+    }
+    assert_eq!(estimate_remaining_core_secs(1., 5., None, 1), 1.);
+    assert_eq!(estimate_remaining_core_secs(f64::NAN, 1., None, 1), 0.);
+    assert_eq!(
+        estimate_remaining_core_secs(10., f64::INFINITY, None, 1),
+        10.
+    );
+    assert_eq!(
+        estimate_remaining_core_secs(160., f64::MAX, Some(0.1), 16),
+        144.
+    );
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct DataEnginePerf {
     #[serde(default)]

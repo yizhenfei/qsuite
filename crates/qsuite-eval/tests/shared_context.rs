@@ -411,6 +411,7 @@ fn top5_matches_individual_reports_with_shared_expressions_and_overrides() {
         }
         data.initial_price_history[1] = Some((0, 6));
         data.prices[5][2] = f64::NAN;
+        let standalone = EvalBatch::without_forward_returns(&pool, narrow.clone(), config.clone());
         let screen = EvalBatch::without_forward_returns(&pool, narrow, config.clone());
         let batch = EvalBatch::new(&pool, view, config.clone(), 2);
         assert_eq!(screen.reserved_bytes(), 0);
@@ -451,7 +452,7 @@ fn top5_matches_individual_reports_with_shared_expressions_and_overrides() {
             ),
         ] {
             assert!(expected.iter().all(Option::is_some), "{mode:?} {h}");
-            for inputs in [&screen, &batch] {
+            for inputs in [&standalone, &screen, &batch] {
                 let (ann, ir, turnover) = inputs.evaluate_top5(spec, h).unwrap();
                 assert_eq!(
                     [ann, ir, turnover].map(|x| x.map(f64::to_bits)),
@@ -467,6 +468,64 @@ fn top5_matches_individual_reports_with_shared_expressions_and_overrides() {
         // Screening warmed the expression cache but left the IC return rows unbuilt.
         assert!(timing.simulate.forward_rows_built > 0);
         assert_eq!(timing.simulate.forward_rows_reused, 0);
+    }
+}
+
+#[test]
+fn sampled_cross_sections_keep_temporal_inputs_and_shared_columns_dense() {
+    use qsuite_factor::{SharedExpressions, evaluate_on_panel, evaluate_on_panel_for_rows};
+
+    let (_fixture, store, config) = long_market();
+    let factors = [
+        "cs_rank(close)",
+        "cs_zscore(r + ts_mean(r, 5))",
+        "cs_ind_neutralize_sector(ts_sma(-r, 3, 1))",
+        "cs_rank(ts_regbeta_if(r, cs_rank(open), r > 0.2, 7))",
+    ]
+    .map(|expr| {
+        let spec = FactorSpec::parse_toml(&format!("[steps]\nr='cs_rank(close)'\noutput='{expr}'"))
+            .unwrap();
+        check_factor(&spec).unwrap()
+    });
+    let warmup = factors.iter().map(|f| f.warmup_days).max().unwrap();
+    let request = config
+        .signal_data_request(warmup, FieldSet::from_batch(&factors))
+        .unwrap();
+    let view = DataEngine::new(store).prepare_shared(&request).unwrap();
+    let panel = view.panel();
+    let mask = view.mask();
+    let width = panel.cols();
+    let start = panel.eval_start_idx;
+    let mut rows = vec![false; panel.rows()];
+    for t in (start + view.first..panel.rows()).step_by(5) {
+        rows[t] = true;
+    }
+    assert!(evaluate_on_panel_for_rows(&factors[0], panel, mask, &rows[1..]).is_err());
+    let shared = SharedExpressions::new(view.clone(), &factors, usize::MAX).unwrap();
+    // Start by sampling the shared root. Later factors consume its history.
+    for factor in &factors {
+        let full = evaluate_on_panel(factor, panel, mask).unwrap().values;
+        let sampled = evaluate_on_panel_for_rows(factor, panel, mask, &rows).unwrap();
+        let cached = shared.evaluate_for_rows(factor, &rows).unwrap();
+        assert!(sampled.iter().any(|v| v.is_finite()));
+        assert_eq!(sampled.len(), full.len());
+        for (i, value) in full.iter().enumerate() {
+            if rows[start + i / width] {
+                assert_eq!(sampled[i].to_bits(), value.to_bits());
+                assert_eq!(cached[i].to_bits(), value.to_bits());
+            } else {
+                // Each standalone expression ends in a sparse cross-section.
+                assert!(sampled[i].is_nan());
+            }
+        }
+        let dense = shared.evaluate(factor).unwrap().0;
+        assert!(
+            dense
+                .values
+                .iter()
+                .zip(&full)
+                .all(|(a, b)| a.to_bits() == b.to_bits())
+        );
     }
 }
 

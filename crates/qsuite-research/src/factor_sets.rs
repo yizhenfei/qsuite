@@ -81,7 +81,7 @@ fn backfill(
         ComputeRequest::ComputeFingerprints(req),
         Some(128),
         stop,
-        |backend, range, resp| {
+        |_backend, range, resp| {
             let ComputeResponse::FingerprintsComputed(out) = resp else {
                 return Err(invalid("expected FingerprintsComputed"));
             };
@@ -103,8 +103,6 @@ fn backfill(
             store.upsert_compressed_fingerprints(
                 &fps.iter().map(|(id, fp)| (*id, fp)).collect::<Vec<_>>(),
             )?;
-            let left = total - range.end;
-            backend.report_supply(ComputeKind::ComputeFingerprints, left, left);
             progress("补齐截面指纹", range.end, total)
         },
     )
@@ -687,7 +685,7 @@ fn evaluate_pit_window_candidates(
             fp: FingerprintConfig::default(),
             items: jobs,
         });
-        stream_compute(supply.0, req, None, stop, |backend, range, resp| {
+        stream_compute(supply.0, req, None, stop, |_backend, range, resp| {
             let ComputeResponse::SeedsEvaluated(out) = resp else {
                 return Err(invalid("expected SeedsEvaluated"));
             };
@@ -729,8 +727,6 @@ fn evaluate_pit_window_candidates(
             let fp_refs: Vec<(i64, &qsuite_factor_types::eval::CompressedFingerprint)> =
                 fps.iter().map(|(id, fp)| (*id, fp)).collect();
             store.upsert_window_evals_and_fingerprints(&report_refs, &fp_refs)?;
-            let left = total - range.end;
-            backend.report_supply(ComputeKind::EvalSeeds, left, left);
             progress("时点截断评测", range.end, total)
         })?;
         eval_map = store.load_window_evals_by_hash(&prepared.eval_config_hash, &ordered_all)?;
@@ -1666,15 +1662,13 @@ mod rolling_tests {
     struct RollingMockBackend {
         calendar: Vec<TradeDate>,
         eval_config_hash: String,
-        supply_calls: Vec<(usize, usize)>,
+        supply_calls: Vec<(ComputeKind, usize, usize)>,
         evaluated_ids: Vec<i64>,
     }
 
     impl KernelBackend for RollingMockBackend {
         fn report_supply(&mut self, kind: ComputeKind, units: usize, parallelism: usize) {
-            if kind == ComputeKind::EvalSeeds {
-                self.supply_calls.push((units, parallelism));
-            }
+            self.supply_calls.push((kind, units, parallelism));
         }
 
         fn execute_request(
@@ -1695,6 +1689,45 @@ mod rolling_tests {
                         panel_scope: "scope-mock".into(),
                         calendar_dates: self.calendar.iter().map(ToString::to_string).collect(),
                     }))
+                }
+                // Force the stream to bisect static requests before returning results.
+                ComputeRequest::EvalSeeds(batch) if !batch.omit_series && batch.items.len() > 1 => {
+                    Err(ProtoError::TooLarge)
+                }
+                ComputeRequest::ComputeFingerprints(batch) => {
+                    if batch.items.len() > 1 {
+                        return Err(ProtoError::TooLarge);
+                    }
+                    let end = *self.calendar.last().unwrap();
+                    let mut blobs = Vec::new();
+                    let wire = WireFingerprint::attach(
+                        qsuite_factor_types::eval::FactorFingerprint {
+                            fp_config_hash: "fp-mock".parse().unwrap(),
+                            data_latest_date: end,
+                            start_date: end,
+                            end_date: end,
+                            universe: "all-stock".into(),
+                            neutralize: NeutralizeMode::None,
+                            sample_days: 1,
+                            security_count: 1,
+                            coverage_ratio: 1.0,
+                            data: vec![1],
+                        },
+                        &mut blobs,
+                    )?;
+                    Ok(ComputeResponse::FingerprintsComputed(
+                        ComputeFingerprintsOutput {
+                            meta: ContextMeta {
+                                warmup_days: 0,
+                                panel_scope: "scope-mock".into(),
+                                fp_config_hash: "fp-mock".into(),
+                                expected_dims: (1, 1),
+                            },
+                            fingerprints: vec![(batch.items[0].0, wire)],
+                            perf: Default::default(),
+                            blobs,
+                        },
+                    ))
                 }
                 ComputeRequest::EvalSeeds(batch) => {
                     let end = *self.calendar.last().unwrap();
@@ -1963,8 +1996,13 @@ mod rolling_tests {
         actual_eval_ids.sort_unstable();
         assert_eq!(actual_eval_ids, expected_ids);
         assert_eq!(slices[0].factor_ids.len(), 3);
-        // First slice evaluates the 3 compilable factors (3->0, cleared to 0 by SupplyClear);
-        // second slice reuses cached eval for the same mock eval_config_hash.
-        assert_eq!(backend.supply_calls, vec![(3, 3), (0, 0), (0, 0)]);
+        // One forecast and its guard's cleanup. The second slice is a cache hit.
+        assert_eq!(
+            backend.supply_calls,
+            [
+                (ComputeKind::EvalSeeds, 3, 3),
+                (ComputeKind::EvalSeeds, 0, 0)
+            ]
+        );
     }
 }
