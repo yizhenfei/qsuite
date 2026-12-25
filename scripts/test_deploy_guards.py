@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import os
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -699,6 +701,339 @@ git() {
             )
             self.assertEqual(missing.returncode, 0, missing.stderr)
             self.assertIn("WARN: 未检测到本机 cargo", missing.stdout)
+
+    def test_helper_resolve_backup_keep(self) -> None:
+        self.assertEqual(
+            self.run_helper("resolve-backup-keep", "--value", "").stdout.strip(),
+            "2",
+        )
+        self.assertEqual(
+            self.run_helper("resolve-backup-keep", "--value", "1").stdout.strip(),
+            "1",
+        )
+        self.assertEqual(
+            self.run_helper("resolve-backup-keep", "--value", "5").stdout.strip(),
+            "5",
+        )
+        for bad in ("0", "-1", "abc", "2.5"):
+            with self.subTest(bad=bad):
+                proc = self.run_helper("resolve-backup-keep", "--value", bad)
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertIn("DEPLOY_PRE_RELEASE_BACKUP_KEEP", proc.stderr)
+
+    def test_deploy_prod_backup_keep_env_guard(self) -> None:
+        script = SCRIPTS / "deploy-prod.sh"
+        help_proc = subprocess.run(
+            ["/bin/bash", str(script), "--help"],
+            text=True,
+            capture_output=True,
+            check=False,
+            timeout=10,
+        )
+        self.assertEqual(help_proc.returncode, 0, help_proc.stderr)
+        self.assertIn("DEPLOY_PRE_RELEASE_BACKUP_KEEP", help_proc.stdout)
+
+        for bad in ("0", "-2", "abc"):
+            with self.subTest(bad=bad):
+                env = os.environ.copy()
+                env["DEPLOY_PRE_RELEASE_BACKUP_KEEP"] = bad
+                proc = subprocess.run(
+                    ["/bin/bash", str(script), "--status"],
+                    text=True,
+                    capture_output=True,
+                    env=env,
+                    check=False,
+                    timeout=10,
+                )
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertIn("DEPLOY_PRE_RELEASE_BACKUP_KEEP 必须为正整数", proc.stderr)
+
+    def test_helper_prune_pre_release_backups(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            # 1. Missing directory is a clean no-op.
+            missing_dir = root / "does-not-exist"
+            res = self.run_helper(
+                "prune-pre-release-backups",
+                "--backups-dir",
+                str(missing_dir),
+                "--keep",
+                "2",
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(
+                json.loads(res.stdout),
+                {
+                    "backups_dir": str(missing_dir),
+                    "keep": 2,
+                    "kept": [],
+                    "deleted": [],
+                    "freed_bytes": 0,
+                    "freed_human": "0 B",
+                    "errors": [],
+                },
+            )
+
+            # 2. Dry-run and real prune with non-matching entries ignored.
+            backups = root / "backups"
+            backups.mkdir()
+            (backups / "daily").mkdir()
+            daily_file = backups / "daily" / "2026-12-25.db"
+            daily_file.write_bytes(b"daily")
+            (backups / "weekly").mkdir()
+            weekly_file = backups / "weekly" / "w1.db"
+            weekly_file.write_bytes(b"weekly")
+            other_file = backups / "other.db"
+            other_file.write_bytes(b"other")
+            dir_match = backups / "pre-release-dir.db"
+            dir_match.mkdir()
+
+            specs = [
+                ("pre-release-1-to-2.db", 100, 1000),
+                ("pre-release-2-to-3.db", 200, 2000),
+                ("pre-release-3-to-4.db", 300, 3000),
+                ("pre-release-4-to-5.db", 400, 4000),
+            ]
+            for name, mtime, size in specs:
+                f = backups / name
+                f.write_bytes(b"x" * size)
+                os.utime(f, (mtime, mtime))
+
+            link_match = backups / "pre-release-link.db"
+            link_match.symlink_to(backups / "pre-release-4-to-5.db")
+
+            dry = self.run_helper(
+                "prune-pre-release-backups",
+                "--backups-dir",
+                str(backups),
+                "--keep",
+                "2",
+                "--dry-run",
+            )
+            self.assertEqual(dry.returncode, 0, dry.stderr)
+            dry_doc = json.loads(dry.stdout)
+            self.assertEqual(
+                dry_doc["kept"], ["pre-release-4-to-5.db", "pre-release-3-to-4.db"]
+            )
+            self.assertEqual(
+                dry_doc["deleted"], ["pre-release-2-to-3.db", "pre-release-1-to-2.db"]
+            )
+            self.assertEqual(dry_doc["freed_bytes"], 3000)
+            self.assertTrue((backups / "pre-release-1-to-2.db").exists())
+
+            real = self.run_helper(
+                "prune-pre-release-backups",
+                "--backups-dir",
+                str(backups),
+                "--keep",
+                "2",
+            )
+            self.assertEqual(real.returncode, 0, real.stderr)
+            real_doc = json.loads(real.stdout)
+            self.assertEqual(
+                real_doc["deleted"], ["pre-release-2-to-3.db", "pre-release-1-to-2.db"]
+            )
+            self.assertEqual(real_doc["freed_bytes"], 3000)
+            self.assertFalse((backups / "pre-release-1-to-2.db").exists())
+            self.assertFalse((backups / "pre-release-2-to-3.db").exists())
+            self.assertTrue((backups / "pre-release-3-to-4.db").exists())
+            self.assertTrue((backups / "pre-release-4-to-5.db").exists())
+            self.assertTrue(daily_file.exists())
+            self.assertTrue(weekly_file.exists())
+            self.assertTrue(other_file.exists())
+            self.assertTrue(dir_match.is_dir())
+            self.assertTrue(link_match.is_symlink())
+
+            # 3. Protection override keeps oldest explicitly protected file.
+            prot_dir = root / "prot"
+            prot_dir.mkdir()
+            for name, mtime in [
+                ("pre-release-oldest.db", 10),
+                ("pre-release-mid.db", 20),
+                ("pre-release-newest.db", 30),
+            ]:
+                p = prot_dir / name
+                p.write_bytes(b"data")
+                os.utime(p, (mtime, mtime))
+
+            prot = self.run_helper(
+                "prune-pre-release-backups",
+                "--backups-dir",
+                str(prot_dir),
+                "--keep",
+                "2",
+                "--protect",
+                str(prot_dir / "pre-release-oldest.db"),
+            )
+            self.assertEqual(prot.returncode, 0, prot.stderr)
+            prot_doc = json.loads(prot.stdout)
+            self.assertEqual(
+                prot_doc["kept"], ["pre-release-newest.db", "pre-release-oldest.db"]
+            )
+            self.assertEqual(prot_doc["deleted"], ["pre-release-mid.db"])
+            self.assertTrue((prot_dir / "pre-release-oldest.db").exists())
+            self.assertFalse((prot_dir / "pre-release-mid.db").exists())
+            self.assertTrue((prot_dir / "pre-release-newest.db").exists())
+
+            # 4. Deterministic tie-breaking on identical mtime_ns.
+            tie_dir = root / "tie"
+            tie_dir.mkdir()
+            for name in (
+                "pre-release-a.db",
+                "pre-release-b.db",
+                "pre-release-c.db",
+            ):
+                p = tie_dir / name
+                p.write_bytes(b"t")
+                os.utime(p, ns=(1_700_000_000_000_000_000, 1_700_000_000_000_000_000))
+
+            tie = self.run_helper(
+                "prune-pre-release-backups",
+                "--backups-dir",
+                str(tie_dir),
+                "--keep",
+                "2",
+            )
+            self.assertEqual(tie.returncode, 0, tie.stderr)
+            tie_doc = json.loads(tie.stdout)
+            self.assertEqual(tie_doc["kept"], ["pre-release-c.db", "pre-release-b.db"])
+            self.assertEqual(tie_doc["deleted"], ["pre-release-a.db"])
+
+            # 5. --config-b64 handles spaces, $1, and single quotes cleanly.
+            weird_dir = root / "compose $1 'quoted' dir" / "backups"
+            weird_dir.mkdir(parents=True)
+            for name, mtime in [
+                ("pre-release-w1.db", 10),
+                ("pre-release-w2.db", 20),
+                ("pre-release-w3.db", 30),
+            ]:
+                p = weird_dir / name
+                p.write_bytes(b"w" * 1024)
+                os.utime(p, (mtime, mtime))
+
+            cfg_b64 = base64.b64encode(
+                json.dumps(
+                    {
+                        "backups_dir": str(weird_dir),
+                        "keep": 2,
+                        "protect": [str(weird_dir / "pre-release-w1.db")],
+                    }
+                ).encode("utf-8")
+            ).decode("ascii")
+            b64_res = self.run_helper("prune-pre-release-backups", "--config-b64", cfg_b64)
+            self.assertEqual(b64_res.returncode, 0, b64_res.stderr)
+            b64_doc = json.loads(b64_res.stdout)
+            self.assertEqual(
+                b64_doc["kept"], ["pre-release-w3.db", "pre-release-w1.db"]
+            )
+            self.assertEqual(b64_doc["deleted"], ["pre-release-w2.db"])
+            self.assertEqual(b64_doc["freed_human"], "1.0 KiB")
+
+    def test_prune_remote_pre_release_backups_behavior(self) -> None:
+        script = SCRIPTS / "deploy-prod.sh"
+        source = script.read_text(encoding="utf-8")
+        marker_start = "prune_remote_pre_release_backups() {"
+        marker_end = "\n}\n\ninstall_local_cli() {"
+        self.assertIn(marker_start, source)
+        self.assertIn(marker_end, source)
+        func_source = source[
+            source.index(marker_start) : source.index(marker_end) + len("\n}")
+        ]
+
+        # Static wiring assertions: called exactly once, after succeeded ledger append, never in rollback.
+        rollback_block = source.split("# 模式 2: --rollback", 1)[1].split(
+            "# 模式 3: 标准构建 / 生产发布", 1
+        )[0]
+        self.assertNotIn("prune_remote_pre_release_backups", rollback_block)
+        succeeded_marker = (
+            'append_remote_ledger "deploy" "${TARGET_SHA}" "${BUILD_SHA}" "${BUILD_ID}" '
+            '"${LIVE_SHA}" "${FULL_IMAGE}" "${HAS_MIGRATION}" "${BACKUP_PATH}" '
+            '"${CI_VERIFIED}" "succeeded"'
+        )
+        self.assertIn(succeeded_marker, source)
+        after_ledger = source.split(succeeded_marker, 1)[1]
+        self.assertIn("\n  prune_remote_pre_release_backups\n", after_ledger)
+        call_lines = [
+            line.strip()
+            for line in source.splitlines()
+            if line.strip() == "prune_remote_pre_release_backups"
+        ]
+        self.assertEqual(call_lines, ["prune_remote_pre_release_backups"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            compose_dir = Path(tmp) / "compose $1 'quoted'"
+            backups = compose_dir / "backups"
+            backups.mkdir(parents=True)
+            (backups / "daily").mkdir()
+            daily_file = backups / "daily" / "d1.db"
+            daily_file.write_bytes(b"daily")
+            other_file = backups / "other.db"
+            other_file.write_bytes(b"other")
+
+            for name, mtime in [
+                ("pre-release-1-to-2.db", 10),
+                ("pre-release-2-to-3.db", 20),
+                ("pre-release-3-to-4.db", 30),
+                ("pre-release-4-to-5.db", 40),
+            ]:
+                p = backups / name
+                p.write_bytes(b"z" * 2048)
+                os.utime(p, (mtime, mtime))
+
+            protected_backup = str(backups / "pre-release-1-to-2.db")
+            harness = (
+                "set -euo pipefail\n"
+                f"HELPER={shlex.quote(str(HELPER))}\n"
+                f"DEPLOY_COMPOSE_DIR={shlex.quote(str(compose_dir))}\n"
+                "DEPLOY_PRE_RELEASE_BACKUP_KEEP=2\n"
+                f"BACKUP_PATH={shlex.quote(protected_backup)}\n"
+                "DEPLOY_SSH_TARGET=fake-host\n"
+                "SSH_OPTS=(-o BatchMode=yes)\n"
+                'log() { printf "%s\\n" "$*"; }\n'
+                "ssh() {\n"
+                "  while [[ $# -gt 0 ]]; do\n"
+                '    case "$1" in\n'
+                "      -o) shift 2 ;;\n"
+                "      fake-host) shift; break ;;\n"
+                "      *) shift ;;\n"
+                "    esac\n"
+                "  done\n"
+                '  local remote_cmd="$*"\n'
+                '  /bin/sh -c "$remote_cmd"\n'
+                "}\n"
+                + func_source
+                + "\nprune_remote_pre_release_backups\n"
+            )
+            ok = self.run_bash(harness)
+            self.assertEqual(ok.returncode, 0, ok.stderr)
+            self.assertIn("已清理旧迁移前备份 2 个", ok.stdout)
+            self.assertIn("保留最新 2 个", ok.stdout)
+            self.assertIn("pre-release-3-to-4.db", ok.stdout)
+            self.assertIn("pre-release-2-to-3.db", ok.stdout)
+            self.assertTrue((backups / "pre-release-1-to-2.db").exists())
+            self.assertTrue((backups / "pre-release-4-to-5.db").exists())
+            self.assertFalse((backups / "pre-release-2-to-3.db").exists())
+            self.assertFalse((backups / "pre-release-3-to-4.db").exists())
+            self.assertTrue(daily_file.exists())
+            self.assertTrue(other_file.exists())
+
+            fail_harness = (
+                "set -euo pipefail\n"
+                f"HELPER={shlex.quote(str(HELPER))}\n"
+                f"DEPLOY_COMPOSE_DIR={shlex.quote(str(compose_dir))}\n"
+                "DEPLOY_PRE_RELEASE_BACKUP_KEEP=2\n"
+                'BACKUP_PATH=""\n'
+                "DEPLOY_SSH_TARGET=fake-host\n"
+                "SSH_OPTS=(-o BatchMode=yes)\n"
+                'log() { printf "%s\\n" "$*"; }\n'
+                "ssh() { return 255; }\n"
+                + func_source
+                + "\nprune_remote_pre_release_backups\n"
+            )
+            warn = self.run_bash(fail_harness)
+            self.assertEqual(warn.returncode, 0, warn.stderr)
+            self.assertIn("WARN: 自动清理旧迁移前备份失败（生产部署已成功）", warn.stdout)
 
 
 if __name__ == "__main__":

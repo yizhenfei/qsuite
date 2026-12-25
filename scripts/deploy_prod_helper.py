@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import fnmatch
 import json
 import re
@@ -266,6 +267,118 @@ def format_status(
     return "\n".join(lines)
 
 
+DEFAULT_PRE_RELEASE_BACKUP_KEEP = 2
+
+
+def resolve_backup_keep(raw: str | None) -> int:
+    if raw is None or raw == "":
+        return DEFAULT_PRE_RELEASE_BACKUP_KEEP
+    if not re.fullmatch(r"[1-9][0-9]*", raw):
+        raise ValueError(
+            f"DEPLOY_PRE_RELEASE_BACKUP_KEEP must be a positive integer, got: {raw!r}"
+        )
+    return int(raw)
+
+
+def _is_pre_release_backup_name(name: str) -> bool:
+    return (
+        name.startswith("pre-release-")
+        and name.endswith(".db")
+        and len(name) > len("pre-release-.db")
+    )
+
+
+def _format_bytes(num_bytes: int) -> str:
+    if num_bytes >= 1024**3:
+        return f"{num_bytes / 1024**3:.2f} GiB"
+    if num_bytes >= 1024**2:
+        return f"{num_bytes / 1024**2:.1f} MiB"
+    if num_bytes >= 1024:
+        return f"{num_bytes / 1024:.1f} KiB"
+    return f"{num_bytes} B"
+
+
+def prune_pre_release_backups(
+    backups_dir: Path,
+    keep: int = DEFAULT_PRE_RELEASE_BACKUP_KEEP,
+    protect: list[str] | None = None,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    if isinstance(keep, bool) or not isinstance(keep, int) or keep < 1:
+        raise ValueError(f"keep must be a positive integer, got: {keep!r}")
+    if not backups_dir.is_dir():
+        return {
+            "backups_dir": str(backups_dir),
+            "keep": keep,
+            "kept": [],
+            "deleted": [],
+            "freed_bytes": 0,
+            "freed_human": "0 B",
+            "errors": [],
+        }
+
+    backups_root = backups_dir.resolve()
+    protected_names: set[str] = set()
+    for raw_item in protect or []:
+        item = raw_item.strip()
+        if not item:
+            continue
+        p = Path(item)
+        if len(p.parts) == 1 or p.parent.resolve() == backups_root:
+            protected_names.add(p.name)
+
+    candidates: list[tuple[int, str, Path, int]] = []
+    for entry in backups_dir.iterdir():
+        if not _is_pre_release_backup_name(entry.name):
+            continue
+        if entry.is_symlink() or not entry.is_file():
+            continue
+        try:
+            st = entry.stat()
+        except FileNotFoundError:
+            continue
+        candidates.append((st.st_mtime_ns, entry.name, entry, st.st_size))
+
+    candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
+
+    kept_set = {name for _, name, _, _ in candidates if name in protected_names}
+    for _, name, _, _ in candidates:
+        if len(kept_set) >= keep:
+            break
+        kept_set.add(name)
+
+    kept = [name for _, name, _, _ in candidates if name in kept_set]
+    to_delete = [item for item in candidates if item[1] not in kept_set]
+
+    deleted: list[str] = []
+    freed_bytes = 0
+    errors: list[dict[str, str]] = []
+    for _, name, path, size in to_delete:
+        if dry_run:
+            deleted.append(name)
+            freed_bytes += size
+            continue
+        try:
+            path.unlink()
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            errors.append({"name": name, "error": str(exc)})
+            continue
+        deleted.append(name)
+        freed_bytes += size
+
+    return {
+        "backups_dir": str(backups_dir),
+        "keep": keep,
+        "kept": kept,
+        "deleted": deleted,
+        "freed_bytes": freed_bytes,
+        "freed_human": _format_bytes(freed_bytes),
+        "errors": errors,
+    }
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -307,6 +420,16 @@ def main() -> int:
     p_status.add_argument("--last-sha", default="")
     p_status.add_argument("--health", default="")
     p_status.add_argument("--behind-count", default="")
+
+    p_keep = sub.add_parser("resolve-backup-keep")
+    p_keep.add_argument("--value", default="")
+
+    p_prune = sub.add_parser("prune-pre-release-backups")
+    p_prune.add_argument("--config-b64", default="")
+    p_prune.add_argument("--backups-dir", type=Path, default=None)
+    p_prune.add_argument("--keep", default=str(DEFAULT_PRE_RELEASE_BACKUP_KEEP))
+    p_prune.add_argument("--protect", action="append", default=[])
+    p_prune.add_argument("--dry-run", action="store_true")
 
     args = parser.parse_args()
 
@@ -357,6 +480,66 @@ def main() -> int:
     if args.cmd == "format-status":
         raw_ledger = args.ledger_file.read_text(encoding="utf-8") if args.ledger_file.is_file() else ""
         print(format_status(raw_ledger, args.last_sha, args.health, args.behind_count))
+        return 0
+
+    if args.cmd == "resolve-backup-keep":
+        try:
+            print(resolve_backup_keep(args.value))
+        except ValueError as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
+        return 0
+
+    if args.cmd == "prune-pre-release-backups":
+        try:
+            if args.config_b64:
+                cfg = json.loads(base64.b64decode(args.config_b64).decode("utf-8"))
+                if not isinstance(cfg, dict):
+                    raise ValueError("--config-b64 must decode to a JSON object")
+                raw_dir = cfg.get("backups_dir")
+                if not isinstance(raw_dir, str) or not raw_dir.strip():
+                    raise ValueError("config.backups_dir must be a non-empty string")
+                backups_dir = Path(raw_dir)
+                raw_keep = cfg.get("keep", DEFAULT_PRE_RELEASE_BACKUP_KEEP)
+                if isinstance(raw_keep, bool) or not isinstance(raw_keep, (int, str)):
+                    raise ValueError(
+                        f"DEPLOY_PRE_RELEASE_BACKUP_KEEP must be a positive integer, got: {raw_keep!r}"
+                    )
+                keep = resolve_backup_keep(str(raw_keep))
+                raw_protect = cfg.get("protect", [])
+                if not isinstance(raw_protect, list) or not all(
+                    isinstance(x, str) for x in raw_protect
+                ):
+                    raise ValueError("config.protect must be a list of strings")
+                protect = raw_protect
+                dry_run = cfg.get("dry_run", False)
+                if not isinstance(dry_run, bool):
+                    raise ValueError("config.dry_run must be a boolean")
+            else:
+                if args.backups_dir is None:
+                    raise ValueError("--backups-dir or --config-b64 is required")
+                backups_dir = args.backups_dir
+                keep = resolve_backup_keep(args.keep)
+                protect = args.protect
+                dry_run = args.dry_run
+        except (ValueError, json.JSONDecodeError, UnicodeDecodeError) as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
+
+        result = prune_pre_release_backups(
+            backups_dir=backups_dir,
+            keep=keep,
+            protect=protect,
+            dry_run=dry_run,
+        )
+        print(json.dumps(result, ensure_ascii=False, separators=(",", ":")))
+        if result["errors"]:
+            for err in result["errors"]:
+                print(
+                    f"failed to delete {err['name']}: {err['error']}",
+                    file=sys.stderr,
+                )
+            return 1
         return 0
 
     return 2
