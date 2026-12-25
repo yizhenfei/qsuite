@@ -864,7 +864,7 @@ fn request_demand(
             exact: false,
         },
         ComputeRequest::RunBacktest(r) => {
-            let mem_bytes = (r.blobs.len() as u64).saturating_add(64 * MIB);
+            let mem_bytes = estimate_backtest_memory_bytes(r, latest, sec_hint as u64);
             ResourceDemand {
                 memory_mb: mem_bytes.div_ceil(MIB),
                 scratch_bytes: min_scratch,
@@ -1440,9 +1440,34 @@ impl ComputeScheduler {
             };
             // Unrelated long requests can keep a retained node's refill window
             // closed despite enough free memory. Keep bursts concentrated while
-            // a retained node can take work or is already advancing this batch.
+            // a retained node can take work or is already advancing this batch,
+            // except when an indivisible multi-core mounted backtest can run
+            // wider on an already-online idle surplus worker (letting EFT pick).
+            let surplus_wider_for_backtest = !is_ordered
+                && matches!(&b.input.payload, ComputeRequest::RunBacktest(r) if r.estimated_parallelism() > 1)
+                && {
+                    let best_retained_par = idle_feasible
+                        .iter()
+                        .filter(|(id, budget)| {
+                            !self.surplus.contains(id)
+                                && can_admit(*id, *budget)
+                                && gaps.contains_key(id)
+                        })
+                        .map(|(id, _)| nodes[id].effective_threads().min(b.input.max_parallelism))
+                        .max()
+                        .unwrap_or(0);
+                    self.surplus.iter().any(|id| {
+                        gaps.contains_key(id)
+                            && idle_feasible
+                                .iter()
+                                .any(|(fid, budget)| fid == id && can_admit(*fid, *budget))
+                            && nodes[id].effective_threads().min(b.input.max_parallelism)
+                                > best_retained_par
+                    })
+                };
             let concentrate = !memory_retry
                 && !exact
+                && !surplus_wider_for_backtest
                 && !self.surplus.is_empty()
                 && idle_feasible.iter().any(|(id, budget)| {
                     !self.surplus.contains(id)
@@ -1898,9 +1923,15 @@ impl ComputeScheduler {
                     if matches!(r.task, GruEvalTask::Prepare | GruEvalTask::Evaluate(_))
             )
         };
+        let mounted_parallel_backtest = matches!(
+            &b.input.payload,
+            ComputeRequest::RunBacktest(r) if r.estimated_parallelism() > 1
+        );
         // Match the worker's external lease budget: RunGruShard and closed-end
         // RunGruTrain cap at fold*seed parallelism; open-ended RunGruTrain and
-        // RunCryptoGru lease the full effective CPU budget.
+        // RunCryptoGru lease the full effective CPU budget. Mounted multi-core
+        // RunBacktest holds its capped parallel factor-gen budget until the
+        // lone single-threaded strategy phase reports progress > 0.
         let (occupancy, reserved) = if training && !gru_uses_gpu {
             let capped_to_units = item_kind == ComputeKind::RunGruTrain
                 && (b.input.is_ordered()
@@ -1914,6 +1945,8 @@ impl ComputeScheduler {
                 n.effective_threads()
             };
             (Occupancy::CpuTraining, lease_threads)
+        } else if mounted_parallel_backtest {
+            (Occupancy::CpuTraining, threads)
         } else if serial || gru_uses_gpu {
             (Occupancy::Serial, threads)
         } else {

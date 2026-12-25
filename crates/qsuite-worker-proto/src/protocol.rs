@@ -1892,6 +1892,11 @@ pub struct RunBacktestRequest {
     pub params: BTreeMap<String, String>,
 }
 pub const BACKTEST_CHUNK_SIZE: usize = 256 * 1024;
+/// Default intra-node CPU parallelism budget for a backtest mounting model
+/// factors (`Combine` or `Gru`). Matches the ~12–17 cores sustained by mounted
+/// factor generation on multi-core workers so 4C workers reserve the whole node
+/// while 64C workers pack 4 concurrent backtests across the 10s refill window.
+pub const MOUNTED_BACKTEST_MODEL_PARALLELISM: usize = 16;
 
 fn default_future_margin_rate() -> Decimal {
     Decimal::new(12, 2)
@@ -2234,6 +2239,27 @@ pub struct RunCryptoBacktestRequest {
 }
 
 impl RunBacktestRequest {
+    pub fn has_mounted_model_factors(&self) -> bool {
+        self.mounted_factors.iter().any(|f| {
+            matches!(
+                f.source,
+                WireFactorSource::Combine { .. } | WireFactorSource::Gru { .. }
+            )
+        })
+    }
+
+    pub fn estimated_parallelism(&self) -> usize {
+        if self.has_mounted_model_factors() {
+            return MOUNTED_BACKTEST_MODEL_PARALLELISM;
+        }
+        let exprs = self
+            .mounted_factors
+            .iter()
+            .filter(|f| matches!(f.source, WireFactorSource::Expr { .. }))
+            .count();
+        exprs.clamp(1, MOUNTED_BACKTEST_MODEL_PARALLELISM)
+    }
+
     pub fn affinity_scope(&self) -> String {
         self.affinity_scope_for_manifest(self.market_manifest.as_deref())
     }
