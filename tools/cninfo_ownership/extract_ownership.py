@@ -16,7 +16,7 @@ import httpx
 
 from schema import OWNERSHIP_TYPES
 
-PROMPT_VERSION = "ownership-v1"
+PROMPT_VERSION = "ownership-v2"
 
 TOC_RE = re.compile(r"目\s*录")
 STRONG_CTRL_HEADER_RE = re.compile(
@@ -652,6 +652,7 @@ class LlmExtractor:
         self._lock = threading.Lock()
         cache_path.parent.mkdir(parents=True, exist_ok=True)
         self._conn = sqlite3.connect(cache_path, check_same_thread=False)
+        self._conn.execute("PRAGMA journal_mode=WAL;")
         self._conn.execute(
             "CREATE TABLE IF NOT EXISTS llm_cache (cache_key TEXT PRIMARY KEY, response_json TEXT)"
         )
@@ -719,7 +720,17 @@ class LlmExtractor:
         else:
             system_msg = (
                 "你是中国A股信息披露抽取助手。仅根据给定原文严格输出JSON对象，禁止编造。"
-                f"ownership_type 必须为 {list(OWNERSHIP_TYPES)} 之一。"
+                f"ownership_type 必须为 {list(OWNERSHIP_TYPES)} 之一："
+                "central_soe(央企/国务院国资委/财政部/中央汇金/中央部委)；"
+                "local_soe(地方政府/地方国资委/地方财政/地方国资运营)；"
+                "private(境内自然人/民营/私营/家族企业)；"
+                "foreign(外资/港澳台/境外自然人或境外法人)；"
+                "no_controller(明确无实际控制人/不存在实际控制人)；"
+                "other(高校/科研院所/集体企业/无法判断)。"
+                "对控制权变更公告，仅在完成过户登记或正式完成变更时设为 completed；"
+                "拟变更、筹划、框架协议、进展、提示性公告、问询回复一律设为 non_transitioning。"
+                "若原文未披露实际控制人信息（例如仅含目录、方框图空壳或无关段落），"
+                "请设 ownership_type='other'、confidence<=0.3，严禁猜测。"
                 '字段: {"ownership_type": str, "controller_name": str, '
                 '"event_status": "snapshot"|"completed"|"non_transitioning", '
                 '"effective_as_of": "YYYY-MM-DD", "changed_in_period": bool|null, '
