@@ -653,7 +653,7 @@ fn ordered_correlations_use_surplus_while_backtests_hold_the_retained_window() {
                 load: Some(Load {
                     estimate: 400.,
                     threads: 1,
-                    serial: true,
+                    occupancy: Occupancy::Serial,
                     report_seq: 0,
                 }),
             },

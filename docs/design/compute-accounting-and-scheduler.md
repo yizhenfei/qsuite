@@ -14,7 +14,7 @@
 | **Worker 无状态定位** | 保留 `qworker` 零 SQLite、零凭证、QSW1 双通道与 `active_batches == 0` 缩容门禁 | 补齐空闲高压解除遥测、`Draining` 显式拒绝帧、消除持锁编帧与锁内 `fork` |
 | **CloudAutoscaler** | 保留串行决策、60s 防抖、300s 目标窗口、600s 空闲归零与四重删除护栏 | 补齐 `DemandSlice` 的硬件设备偏好与 `min_memory_mb`；5s 去抖节流与状态变更审计；降 `max_instances` 改用无超时优雅 `retire` |
 
-> **核心拍板决策**：CPU 环境下单次 GRU 训练（`RunGruTrain`）保持严格单核执行（`max_parallelism = 1, serial = true`），不开启 `candle` BLAS/Accelerate/MKL，确保零外部数值库依赖与跨平台确定性；依靠多 trial 无栅栏滑动窗口并发铺满 CPU 集群多核，仅在 GPU（CUDA / Metal）节点上对单 trial 进行硬件加速。
+CPU 上的 GRU 训练在一个节点内按折和种子并行计算。排队时估算的工作单元数用于计算成本，执行时由节点线程预算限制并发。GPU 训练使用一个主机线程。
 
 ---
 
@@ -53,7 +53,7 @@ flowchart TB
 ## 2. 核心设计规范
 
 ### 2.1 `ExecutionBroker` 与外部引擎统一线程预算
-1. **全局预算守恒**：单台 `qworker` 上任意时刻满足 $N_{\text{pool\_busy}} + N_{\text{external\_leased}} \le C_{\text{eff}}$。外部多线程引擎（`RunCombine` / `EvalLgbm`）通过 `ExecutionBroker::lease_external(desired)` 租赁线程，Drop 时自动归还并结算 `leased_threads * wall_secs` 核秒；串行外部引擎（CPU `RunGruTrain`、`EvalGru::Evaluate`、`RunBacktest` 主循环、`EvalSingleFactor`）固定租赁 `1` 线程。
+1. 单台 `qworker` 满足 $N_{\text{pool\_busy}} + N_{\text{external\_leased}} \le C_{\text{eff}}$。CPU 上的 GRU 训练向 `ExecutionBroker` 申请节点线程池大小的租约，以实际空闲预算为限。`EvalGru::Evaluate`、`RunBacktest` 主循环和 `EvalSingleFactor` 各申请一个线程。租约归还时按实际线程数和持有时间结算核秒。
 2. **杜绝 LightGBM 嵌套超卖**：`qsuite-lgbm::Booster::predict_matrix_with_threads` 向 `LGBM_BoosterPredictForMat` 显式透传 `num_threads=<N>`（替代空字符串 `c""`）；`RunBacktest` 挂载因子与 `EvalGru(Screen/Exact)` 在 `ComputePool` 工作线程内调用 LGBM 推理与特征计算时固定传 `Some(1)`。
 3. **统一遥测真相源**：
    - `ComputeKernel::report()` 汇报 `busy_threads = min(C_eff, pool.busy_threads() + broker.external_leased_threads())`；
@@ -61,7 +61,8 @@ flowchart TB
    - `WorkerNodeSnapshot` 新增 `active_task_ids: Vec<i64>` 覆盖全部任务类型（保留 `active_jobs` 兼容挖掘任务）。
 
 ### 2.2 全任务统一 `work_units`、并行度、核秒与两级超时
-- `RunCombine`：`estimated_units()` 按 `planned_folds` 返回预估折数（对齐 `completed_units() = fold_models.len()`）；`RunGruTrain` 按预估折×种子数估算且 `max_parallelism = 1, serial = true`；`EvalGru(Evaluate)`、`EvalSingleFactor`、`RunBacktest` 均为 `max_parallelism = 1, serial = true`。
+- `RunCombine` 和 `RunGruTrain` 以折和种子估算工作量。开放日期的 GRU 可能只预估一折。派发时保留原有成本模型和超时计算，单独按节点的有效线程数预留 CPU 训练容量。整次训练、训练分片和有序流采用同一口径。
+- 每个已运行的 GRU 请求固定在原节点，按剩余核秒和线程数估算容量释放时间。调度器按预留线程限制补货，避免单因子评测在执行端等待租约超时。扩容模拟仅在对应时间后使用这些线程，训练自身不再计入可扩容需求。单独运行的训练不会触发额外开机。有其他任务排队时，求解器按现有积压目标、冷启动耗时和防抖时间判断加机收益。
 - 递增对应 `compute_cost_stats.cost_version` 防止旧版本低估历史 EMA 污染新统计。
 - 废除 300s 统一钳位误杀：心跳保活超时（45s 无单调遥测即判断线）与按计算类型分级的有界绝对执行上限解耦（`RunGruTrain >= 7200s`、`RunCombine >= 3600s`、`RunBacktest >= 3600s`），同时 `RunGruTrain` 与 `RunBacktest` 周期回报进度心跳帧。
 
