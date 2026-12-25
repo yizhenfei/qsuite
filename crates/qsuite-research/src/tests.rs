@@ -3460,6 +3460,392 @@ fn gru_rolling_continuation_sharded_and_idempotent_with_seg3_chain() {
     assert!(seg3.folds.last().unwrap().pred_start >= seg3_start);
 }
 
+#[test]
+fn segment_eval_allows_cross_study_static_factor_set_and_rejects_cross_study_rolling() {
+    use qsuite_combine::{CombineConfig, LinearMethod, LinearTrainParams};
+    use qsuite_core::*;
+    use qsuite_factor_types::gru::{BuiltinFeatureSet, DevicePreference, GruTrainConfig};
+    use qsuite_storage::blobs::put_blob;
+    use qsuite_worker_proto::{ComputeRequest, ComputeResponse, KernelBackend, RunGruTrainRequest};
+    use std::sync::atomic::AtomicBool;
+
+    let f = Fixture::empty();
+    let blobs_dir = f.dir.join("blobs");
+    std::fs::create_dir_all(&blobs_dir).unwrap();
+    let first = TradeDate::from_ymd(2023, 1, 2).unwrap().days_since_epoch();
+    let dates: Vec<TradeDate> = (0..65)
+        .map(|i| TradeDate::from_days_since_epoch(first + i + (i / 5) * 2).unwrap())
+        .collect();
+    let mut data = build_style_market(&f.dir, 14, &dates);
+    let seg1_start = dates[20];
+    let seg1_end = dates[44];
+    let seg2_start = dates[45];
+    let seg2_end = dates[64];
+    let mk_study = |name: &str, set_default: bool| {
+        f.store
+            .create_study(CreateStudyInput {
+                market: "cn_a",
+                bar_interval: "1d",
+                fee_bps: 0.0,
+                name,
+                description: "",
+                universe: "all-stock",
+                benchmark: "000300.SH",
+                min_list_days: 0,
+                neutralize: "none",
+                exec_price: "open",
+                segments: &[
+                    StudySegmentInput {
+                        name: "s1".into(),
+                        start_date: seg1_start.to_string(),
+                        end_date: Some(seg1_end.to_string()),
+                    },
+                    StudySegmentInput {
+                        name: "s2".into(),
+                        start_date: seg2_start.to_string(),
+                        end_date: Some(seg2_end.to_string()),
+                    },
+                ],
+                phases: &[
+                    StudyPhaseBinding {
+                        phase_kind: PhaseKind::FactorScreening,
+                        segment_seq: 1,
+                    },
+                    StudyPhaseBinding {
+                        phase_kind: PhaseKind::FactorCombine,
+                        segment_seq: 1,
+                    },
+                    StudyPhaseBinding {
+                        phase_kind: PhaseKind::HoldoutAudit,
+                        segment_seq: 2,
+                    },
+                ],
+                ignore_discovery_watermark: true,
+                holdout_policy: HoldoutCombinePolicy::RollingContinuation,
+                set_default,
+            })
+            .unwrap()
+    };
+    let study_a = mk_study("source_study", false);
+    let study_b = mk_study("target_study", true);
+
+    let f1_id = expression(&f.store, "close", FactorSource::Manual);
+    let f2_id = expression(&f.store, "open", FactorSource::Manual);
+    f.store
+        .write_tx(|tx| {
+            for sid in [study_a.id, study_b.id] {
+                for fid in [f1_id, f2_id] {
+                    tx.execute(
+                        "INSERT INTO study_factors(study_id, factor_id, status, origin, added_at, updated_at)
+                         VALUES(?1, ?2, 'accepted', 'manual', '2023-01-01', '2023-01-01')
+                         ON CONFLICT(study_id, factor_id) DO UPDATE SET status='accepted'",
+                        [sid, fid],
+                    )?;
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+
+    // Create a static factor set and a rolling factor set (with a slice row) owned by study_a.
+    let static_set = f
+        .store
+        .create_study_factor_set(
+            Some(&study_a.id.to_string()),
+            &CreateStudyFactorSetInput {
+                name: "study_a_static".into(),
+                description: None,
+                source_kind: FactorSetSourceKind::Manual,
+                source_model_id: None,
+                spec: FactorSetFilterSpec::default(),
+                factor_ids: Some(vec![f1_id, f2_id]),
+                tags: vec![],
+            },
+        )
+        .unwrap();
+    let static_set_id = static_set.set.id;
+
+    let rolling_set = f
+        .store
+        .create_study_factor_set(
+            Some(&study_a.id.to_string()),
+            &CreateStudyFactorSetInput {
+                name: "study_a_rolling".into(),
+                description: None,
+                source_kind: FactorSetSourceKind::Derived,
+                source_model_id: None,
+                spec: FactorSetFilterSpec {
+                    include_ids: vec![f1_id, f2_id],
+                    rolling: Some(FactorSetRollingSpec {
+                        step_bars: 20,
+                        window_bars: 25,
+                        eval_horizon: 1,
+                        head_quantile: 0.25,
+                        max_replacements: None,
+                        auto_import_global: false,
+                        watermark_mode: None,
+                    }),
+                    ..Default::default()
+                },
+                factor_ids: None,
+                tags: vec![],
+            },
+        )
+        .unwrap();
+    let rolling_set_id = rolling_set.set.id;
+    f.store
+        .append_rolling_factor_set_slices(
+            study_a.id,
+            rolling_set_id,
+            1,
+            &[FactorSetSliceRecord {
+                set_id: rolling_set_id,
+                segment_seq: 1,
+                slice_seq: 0,
+                window_start: seg1_start.to_string(),
+                window_end: seg1_end.to_string(),
+                effective_date: seg1_start.to_string(),
+                eval_config_hash: "h_cross_rolling".into(),
+                factor_ids: vec![f1_id, f2_id],
+                replaced_count: 0,
+                jaccard_prev: None,
+                created_at: String::new(),
+            }],
+        )
+        .unwrap();
+
+    // Train a Linear combine model in study_b and point its factor_set_id to study_a's static set.
+    let mut lin_cfg = CombineConfig {
+        train_window: 0,
+        valid_window: 0,
+        retrain_every: 10,
+        label_horizon: 1,
+        preprocess: qsuite_combine::FeaturePreprocess::None,
+        ..Default::default()
+    };
+    lin_cfg.linear = Some(LinearTrainParams {
+        method: LinearMethod::EqualRank,
+        ..Default::default()
+    });
+    let lin_run = f
+        .store
+        .create_study_combine_run(
+            Some(&study_b.id.to_string()),
+            &CreateStudyCombineRunInput {
+                target_name: Some("cross_static_lin".into()),
+                description: None,
+                base_factor_id: None,
+                factor_set_id: None,
+                input_factor_ids: Some(vec![f1_id, f2_id]),
+                combine_config: lin_cfg,
+                tags: vec![],
+            },
+        )
+        .unwrap();
+    let lin_done = f
+        .store
+        .execute_study_combine_run(lin_run.id, &mut data, &blobs_dir, None, None, None)
+        .unwrap();
+    let lin_fid = lin_done.result_factor_id.expect("linear result factor");
+
+    // Train a standalone GRU model in study_b and point its factor_set_id to study_a's static set.
+    let mut gru_cfg = GruTrainConfig {
+        feature_set: BuiltinFeatureSet::OhlcvBasic,
+        train_window: 10,
+        valid_window: 0,
+        retrain_every: 10,
+        embargo_days: Some(2),
+        label_horizon: 1,
+        seq_len: 2,
+        min_valid_steps_ratio: 0.5,
+        ..Default::default()
+    };
+    gru_cfg.gru.hidden_size = 4;
+    gru_cfg.gru.num_layers = 1;
+    gru_cfg.gru.epochs = 1;
+    gru_cfg.gru.days_per_batch = 3;
+    gru_cfg.gru.seeds = vec![7];
+    gru_cfg.gru.device = DevicePreference::Cpu;
+    let seg1_eval = crate::segment_template(&study_b, 1).unwrap();
+    let pool = ComputePool::new(2);
+    let gru_out =
+        qsuite_worker_proto::KernelSession::with_local_cache(&mut data, &pool, |backend| {
+            let stop = AtomicBool::new(false);
+            let res = backend
+                .execute_request(
+                    ComputeRequest::RunGruTrain(RunGruTrainRequest {
+                        eval: seg1_eval,
+                        gru_config: gru_cfg.clone(),
+                        extra_factors: vec![],
+                        device_preference: DevicePreference::Cpu,
+                        fingerprint: None,
+                        factor_set_slices: vec![],
+                        fold_index_offset: 0,
+                    }),
+                    &stop,
+                )
+                .unwrap();
+            let ComputeResponse::RunGruTrain(out) = res else {
+                panic!("expected RunGruTrain");
+            };
+            Ok::<_, FactorServiceError>(*out)
+        })
+        .unwrap();
+    let gru_sha = put_blob(
+        &blobs_dir,
+        gru_out.model_blob.bytes(&gru_out.blobs).unwrap(),
+    )
+    .unwrap();
+    let gru_fid = 999_101_i64;
+    let gru_cfg_json = serde_json::to_string(&gru_cfg).unwrap();
+    let gru_folds_json = serde_json::to_string(&gru_out.folds).unwrap();
+    f.store
+        .write_tx(|tx| {
+            tx.execute(
+                "UPDATE factor_combine_specs SET factor_set_id = ?1 WHERE factor_id = ?2",
+                [static_set_id, lin_fid],
+            )?;
+            tx.execute(
+                "UPDATE study_factors SET status='accepted' WHERE study_id = ?1 AND factor_id = ?2",
+                [study_b.id, lin_fid],
+            )?;
+            tx.execute(
+                "INSERT INTO factors(id, market, name, kind, expr_toml, expr_hash, canonical_hash, oriented_canonical_hash, source, created_at, updated_at)
+                 VALUES(?1, 'cn_a', 'cross_static_gru', 'gru', NULL, ?2, NULL, NULL, 'gru', '2023-01-01', '2023-01-01')",
+                rusqlite::params![gru_fid, gru_out.report.expr_hash],
+            )?;
+            tx.execute(
+                "INSERT INTO factor_gru_specs(factor_id, train_universe, train_benchmark, train_min_list_days, train_start_date, train_end_date, gru_config_json, extra_factors_json, model_blob_sha256, folds_json, oos_predicted_cells, factor_set_id)
+                 VALUES(?1, 'all-stock', '000300.SH', 0, ?2, ?3, ?4, '[]', ?5, ?6, ?7, ?8)",
+                rusqlite::params![
+                    gru_fid,
+                    seg1_start.to_string(),
+                    seg1_end.to_string(),
+                    gru_cfg_json,
+                    gru_sha,
+                    gru_folds_json,
+                    gru_out.oos_predicted_cells as i64,
+                    static_set_id,
+                ],
+            )?;
+            tx.execute(
+                "INSERT INTO study_factors(study_id, factor_id, status, origin, added_at, updated_at)
+                 VALUES(?1, ?2, 'accepted', 'seeded', '2023-01-01', '2023-01-01')",
+                rusqlite::params![study_b.id, gru_fid],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    // Advance study_b to segment 2: cross-study static factor_set_id must NOT abort segment_eval.
+    f.store.advance_study(&study_b.id.to_string()).unwrap();
+    let done = f
+        .store
+        .evaluate_accepted_lgbm_on_segment(study_b.id, 2, &mut data, &blobs_dir, None, None)
+        .unwrap();
+    assert_eq!(done, 2);
+    assert!(
+        f.store
+            .get_segment_combine_model(lin_fid, study_b.id, 2)
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        f.store
+            .get_segment_gru_model(gru_fid, study_b.id, 2)
+            .unwrap()
+            .is_some()
+    );
+
+    // Cross-study rolling factor_set_id (with slices) must fail explicitly with context on both paths.
+    f.store
+        .write_tx(|tx| {
+            tx.execute(
+                "UPDATE factor_combine_specs SET factor_set_id = ?1 WHERE factor_id = ?2",
+                [rolling_set_id, lin_fid],
+            )?;
+            tx.execute(
+                "UPDATE factor_gru_specs SET factor_set_id = ?1 WHERE factor_id = ?2",
+                [rolling_set_id, gru_fid],
+            )?;
+            tx.execute(
+                "DELETE FROM factor_combine_segment_models WHERE factor_id = ?1 AND study_id = ?2 AND segment_seq = 2",
+                [lin_fid, study_b.id],
+            )?;
+            tx.execute(
+                "DELETE FROM factor_gru_segment_models WHERE factor_id = ?1 AND study_id = ?2 AND segment_seq = 2",
+                [gru_fid, study_b.id],
+            )?;
+            tx.execute(
+                "DELETE FROM study_segment_evals WHERE study_id = ?1 AND segment_seq = 2 AND factor_id IN (?2, ?3)",
+                [study_b.id, lin_fid, gru_fid],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let (study_b_s2, lgbm_pending) = f.store.pending_lgbm_evaluations(study_b.id, 2).unwrap();
+    let (_, gru_pending) = f.store.pending_gru_evaluations(study_b.id, 2).unwrap();
+    let (lin_rec, mut lin_spec) = lgbm_pending.into_iter().next().expect("pending linear");
+    let (gru_rec, gru_spec) = gru_pending.into_iter().next().expect("pending gru");
+    assert_eq!(gru_spec.factor_set_id, Some(rolling_set_id));
+    // lgbm::load_spec masks foreign factor_set_id to None via LEFT JOIN on study_id;
+    // set it directly here so both continuation paths enforce the cross-study rolling guard.
+    lin_spec.factor_set_id = Some(rolling_set_id);
+    let (lin_err, gru_err, lin_static_ok) =
+        qsuite_worker_proto::KernelSession::with_local_cache(&mut data, &pool, |backend| {
+            let stop = AtomicBool::new(false);
+            let e1 = crate::combine::ensure_segment_continuation_model(
+                &f.store,
+                &study_b_s2,
+                2,
+                &lin_rec,
+                &lin_spec,
+                backend,
+                &blobs_dir,
+                &stop,
+            )
+            .unwrap_err();
+            let e2 = crate::combine::ensure_segment_gru_continuation_model(
+                &f.store,
+                &study_b_s2,
+                2,
+                &gru_rec,
+                &gru_spec,
+                backend,
+                &blobs_dir,
+                &stop,
+            )
+            .unwrap_err();
+            lin_spec.factor_set_id = Some(static_set_id);
+            let ok = crate::combine::ensure_segment_continuation_model(
+                &f.store,
+                &study_b_s2,
+                2,
+                &lin_rec,
+                &lin_spec,
+                backend,
+                &blobs_dir,
+                &stop,
+            )?;
+            Ok::<_, FactorServiceError>((e1, e2, ok))
+        })
+        .unwrap();
+    assert!(lin_static_ok.folds.len() >= 2);
+    for err in [lin_err, gru_err] {
+        let msg = err.to_string();
+        assert!(
+            matches!(err, FactorServiceError::InvalidInput(_)),
+            "expected InvalidInput, got {err:?}"
+        );
+        assert!(
+            msg.contains(&format!("rolling factor set #{rolling_set_id}")),
+            "{msg}"
+        );
+        assert!(msg.contains(&format!("study #{}", study_b.id)), "{msg}");
+        assert!(!msg.to_lowercase().contains("not found"), "{msg}");
+    }
+}
+
 mod gp;
 mod gru;
 mod shard_checkpoint;

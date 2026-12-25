@@ -841,11 +841,58 @@ fn unified_snapshot_ids(
     out
 }
 
+fn load_continuation_factor_set_slices(
+    store: &FactorService,
+    study_id: i64,
+    factor_set_id: Option<i64>,
+    segment_seq: i32,
+    backend: &mut dyn KernelBackend,
+    stop: &AtomicBool,
+) -> Result<(Vec<FactorSetSliceRecord>, Vec<WireFactorSetSlice>)> {
+    let Some(set_id) = factor_set_id else {
+        return Ok((Vec::new(), Vec::new()));
+    };
+    let is_rolling = match store.get_study_factor_set(Some(&study_id.to_string()), set_id) {
+        Ok(fs) => fs.set.spec.is_rolling(),
+        Err(FactorServiceError::NotFound(_)) => {
+            if !store.load_factor_set_slices(set_id)?.is_empty() {
+                return Err(invalid(format!(
+                    "rolling factor set #{set_id} does not belong to study #{study_id} and cannot be extended for segment #{segment_seq}"
+                )));
+            }
+            return Ok((Vec::new(), Vec::new()));
+        }
+        Err(err) => return Err(err),
+    };
+    if !is_rolling {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    let slice_records = crate::factor_sets::extend_rolling_factor_set_slices(
+        store,
+        study_id,
+        set_id,
+        segment_seq,
+        backend,
+        Some(stop),
+    )?;
+    let wire_slices = slice_records
+        .iter()
+        .map(|s| {
+            Ok(WireFactorSetSlice {
+                slice_seq: s.slice_seq,
+                effective_date: parse_stored(s.effective_date.clone())?,
+                factor_ids: s.factor_ids.clone(),
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok((slice_records, wire_slices))
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "builds segment continuation model by extending rolling slices and concatenating prior and new folds"
 )]
-fn ensure_segment_continuation_model(
+pub(crate) fn ensure_segment_continuation_model(
     store: &FactorService,
     study: &StudyRecord,
     segment_seq: i32,
@@ -858,31 +905,14 @@ fn ensure_segment_continuation_model(
     if let Some(existing) = store.get_segment_combine_model(factor.id, study.id, segment_seq)? {
         return Ok(existing);
     }
-    let mut wire_slices: Vec<WireFactorSetSlice> = Vec::new();
-    let mut slice_records: Vec<FactorSetSliceRecord> = Vec::new();
-    if let Some(set_id) = spec.factor_set_id {
-        let fs = store.get_study_factor_set(Some(&study.id.to_string()), set_id)?;
-        if fs.set.spec.is_rolling() {
-            slice_records = crate::factor_sets::extend_rolling_factor_set_slices(
-                store,
-                study.id,
-                set_id,
-                segment_seq,
-                backend,
-                Some(stop),
-            )?;
-            wire_slices = slice_records
-                .iter()
-                .map(|s| {
-                    Ok(WireFactorSetSlice {
-                        slice_seq: s.slice_seq,
-                        effective_date: parse_stored(s.effective_date.clone())?,
-                        factor_ids: s.factor_ids.clone(),
-                    })
-                })
-                .collect::<Result<Vec<_>>>()?;
-        }
-    }
+    let (slice_records, wire_slices) = load_continuation_factor_set_slices(
+        store,
+        study.id,
+        spec.factor_set_id,
+        segment_seq,
+        backend,
+        stop,
+    )?;
     let (prev_inputs, prev_extra, prev_sha, prev_summaries, prev_cells) = if let Some(prev) =
         store.latest_segment_combine_model_up_to(factor.id, study.id, segment_seq - 1)?
     {
@@ -1046,31 +1076,14 @@ pub(crate) fn ensure_segment_gru_continuation_model(
     if let Some(existing) = store.get_segment_gru_model(factor.id, study.id, segment_seq)? {
         return Ok(existing);
     }
-    let mut wire_slices: Vec<WireFactorSetSlice> = Vec::new();
-    let mut slice_records: Vec<FactorSetSliceRecord> = Vec::new();
-    if let Some(set_id) = spec.factor_set_id {
-        let fs = store.get_study_factor_set(Some(&study.id.to_string()), set_id)?;
-        if fs.set.spec.is_rolling() {
-            slice_records = crate::factor_sets::extend_rolling_factor_set_slices(
-                store,
-                study.id,
-                set_id,
-                segment_seq,
-                backend,
-                Some(stop),
-            )?;
-            wire_slices = slice_records
-                .iter()
-                .map(|s| {
-                    Ok(WireFactorSetSlice {
-                        slice_seq: s.slice_seq,
-                        effective_date: parse_stored(s.effective_date.clone())?,
-                        factor_ids: s.factor_ids.clone(),
-                    })
-                })
-                .collect::<Result<Vec<_>>>()?;
-        }
-    }
+    let (slice_records, wire_slices) = load_continuation_factor_set_slices(
+        store,
+        study.id,
+        spec.factor_set_id,
+        segment_seq,
+        backend,
+        stop,
+    )?;
     let (prev_extra, prev_sha, prev_folds, prev_cells) = if let Some(prev) =
         store.latest_segment_gru_model_up_to(factor.id, study.id, segment_seq - 1)?
     {

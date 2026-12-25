@@ -1180,17 +1180,14 @@ fn train_checked(
     stop: &AtomicBool,
     emitter: &mut ProgressEmitter<'_>,
 ) -> Result<GruTrainOutput, GruError> {
+    let n = ctx.panel().securities.len();
+    let obs_days = ctx.obs_dates().len();
     let history = config.required_history_days();
     let feature_start = ctx.panel().eval_start_idx - history;
     let dates = &ctx.dates()[feature_start..];
     let common = config.walk_forward();
-    let folds_total = schedule_gru_with_slices(
-        history..history + ctx.obs_dates().len(),
-        dates,
-        &common,
-        slices,
-    )
-    .len();
+    let folds_total =
+        schedule_gru_with_slices(history..history + obs_days, dates, &common, slices).len();
     let inference_warmup = gru_inference_warmup(config, extras.iter().map(|e| e.warmup_days));
     let shard = run_fold_range(
         ctx,
@@ -1223,24 +1220,24 @@ fn train_checked(
         },
         true,
     );
+    // Pad the predicted fold slice onto the full evaluation matrix so rolling
+    // factor sets whose first effective slice starts after eval.start keep NaN
+    // in leading/trailing uncovered rows, matching finalize_gru_shards_with_slices.
+    let mut oos_signals = vec![f64::NAN; obs_days * n];
+    let target_start = shard.oos_row_start * n;
+    oos_signals[target_start..target_start + shard.oos_signals_slice.len()]
+        .copy_from_slice(&shard.oos_signals_slice);
     let eval = ctx.evaluate_signal_matrix(
-        &shard.oos_signals_slice,
+        &oos_signals,
         &shard.spec_hash,
         inference_warmup,
         eval_config,
     )?;
     Ok(GruTrainOutput {
         fingerprint: fingerprint
-            .map(|fp| {
-                ctx.fingerprint_from_signal(
-                    &shard.oos_signals_slice,
-                    inference_warmup,
-                    eval_config,
-                    fp,
-                )
-            })
+            .map(|fp| ctx.fingerprint_from_signal(&oos_signals, inference_warmup, eval_config, fp))
             .transpose()?,
-        oos_signals: shard.oos_signals_slice,
+        oos_signals,
         eval,
         folds: shard.folds,
         fold_models: shard.fold_models,
