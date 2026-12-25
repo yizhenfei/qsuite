@@ -770,7 +770,11 @@ class LlmExtractor:
         status = str(payload.get("event_status") or default_status)
         if status not in ("snapshot", "completed", "non_transitioning"):
             status = "non_transitioning"
-        eff = str(payload.get("effective_as_of") or default_eff_date).strip()
+        eff = (
+            default_eff_date
+            if kind == "annual_report"
+            else str(payload.get("effective_as_of") or default_eff_date).strip()
+        )
         if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", eff):
             eff = default_eff_date
         changed = payload.get("changed_in_period")
