@@ -1178,7 +1178,12 @@ pub(crate) fn ensure_segment_gru_continuation_model(
     let seeds = train_cfg.gru.seeds.len().max(1);
     let epochs = train_cfg.gru.epochs.max(1);
     let estimated_folds = units / seeds;
-    let out = if estimated_folds >= crate::gru::MIN_GRU_SHARD_FOLDS {
+    let out = if crate::gru::should_prepare_gru_continuation(
+        train_eval.end.is_none(),
+        estimated_folds,
+        seeds,
+        epochs,
+    ) {
         let prep_res = _supply_clear
             .0
             .execute_request(ComputeRequest::PrepareGru(single_req.clone()), stop);
@@ -1186,7 +1191,15 @@ pub(crate) fn ensure_segment_gru_continuation_model(
         else {
             return Err(invalid("expected GruPrepared for continuation"));
         };
-        let shard_ranges = crate::gru::plan_gru_shards(prep.total_folds, seeds, epochs);
+        let total_units = prep.total_folds.max(1).saturating_mul(seeds);
+        _supply_clear.0.report_supply_spec(
+            "gru_continuation",
+            _supply_clear.1.clone(),
+            total_units,
+            total_units,
+        );
+        let shard_ranges =
+            crate::gru::plan_gru_continuation_shards(prep.total_folds, seeds, epochs);
         if shard_ranges.len() > 1 {
             let mut source = crate::gru::GruShardSource {
                 eval: train_eval.clone(),

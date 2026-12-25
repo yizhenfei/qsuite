@@ -4706,4 +4706,335 @@ fn linear_combine_routes_without_lightgbm_and_uses_separate_cost_bucket() {
     assert_eq!(lin_bucket.cold(), ("fold", 1.0));
     assert_eq!(lgbm_bucket, CostBucket::CombineFoldSeed);
 }
+
+#[test]
+fn open_ended_gru_uses_latest_market_date_blocks_gap_and_sets_worker_wait() {
+    let mut s = ComputeScheduler::default();
+    let (n, _rx) = node(1, 4);
+    let mut nodes = BTreeMap::from([(1, n)]);
+
+    let mut cfg = qsuite_factor_types::gru::GruTrainConfig {
+        retrain_every: 120,
+        ..Default::default()
+    };
+    cfg.gru.seeds = vec![42, 1024];
+    let eval = qsuite_eval::EvalConfig::new("2025-01-02".parse().unwrap());
+    let gru_req = ComputeRequest::RunGruTrain(RunGruTrainRequest {
+        eval,
+        gru_config: cfg,
+        extra_factors: vec![],
+        device_preference: qsuite_factor_types::gru::DevicePreference::Auto,
+        fingerprint: None,
+        factor_set_slices: vec![],
+        fold_index_offset: 0,
+    });
+    let mut gru_batch = batch(1, 1, Arc::new(Input::new(gru_req, None).unwrap()));
+    gru_batch.market.latest = Some("2026-12-25".parse().unwrap());
+
+    let gru_key = (
+        1,
+        "gru_continuation".to_owned(),
+        ComputeDemandSpec::for_kind(ComputeKind::RunGruTrain).key(),
+    );
+    s.forecasts.insert(
+        gru_key.clone(),
+        SupplyForecast::legacy(
+            1,
+            gru_batch.run_epoch,
+            ComputeKind::RunGruTrain,
+            10,
+            10,
+            Instant::now() + Duration::from_secs(60),
+        ),
+    );
+    s.submit(gru_batch, TaskPriority::Normal);
+    assert_eq!(s.forecasts[&gru_key].units, 0);
+
+    let snap = s.snapshot(&nodes, true, Instant::now());
+    assert_eq!(snap.unassigned, 10.0 * 60.0);
+    assert_eq!(snap.work[0].parallelism, 10);
+
+    let now = Instant::now();
+    let c = s.next(&mut nodes, true, now).unwrap().unwrap();
+    assert_eq!(c.estimate, 10.0 * 60.0);
+    let a = s.charge(c, &nodes[&1], 1, 10, now);
+    assert_eq!(a.load.threads, 4);
+    assert_eq!(a.load.occupancy, Occupancy::CpuTraining);
+    let (reply, _rx1) = oneshot::channel();
+    nodes.get_mut(&1).unwrap().pending.insert(
+        10,
+        Pending {
+            workload: WorkloadId::SegmentLgbmEval(1, 1, 2),
+            load: Some(a.load),
+            progress_tx: None,
+            reply,
+        },
+    );
+
+    // Even after an overdue telemetry report without progress, full-worker GRU keeps gap closed.
+    {
+        let node = nodes.get_mut(&1).unwrap();
+        node.telemetry.report_seq = 1;
+        node.telemetry.request_running_ms.insert(10, 30_000);
+        assert!(node.gap().is_none());
+    }
+
+    let eval_req = ComputeRequest::EvalSingleFactor(Box::new(EvalSingleFactorRequest {
+        spec_toml: "[steps]\noutput='close'".into(),
+        eval_config: qsuite_eval::EvalConfig::new("2025-01-02".parse().unwrap()),
+        params: std::collections::BTreeMap::new(),
+        include_series: false,
+    }));
+    let mut eval_batch = batch(2, 2, Arc::new(Input::new(eval_req, None).unwrap()));
+    eval_batch.task_id = WorkloadId::FactorEval(2);
+    s.submit(eval_batch, TaskPriority::Normal);
+    assert!(s.next(&mut nodes, true, now).unwrap().is_none());
+    assert_eq!(s.batches[&2].blocked_reason(), Some(BlockedReason::Worker));
+    assert_eq!(s.batches[&2].shortage, None);
+    assert!(s.batches[&2].wait_started_at.is_some());
+
+    // Two 2-thread CPU GRU shards saturate a 4-core worker but leave headroom on a 64-core worker.
+    let (mut n4, _) = node(2, 4);
+    let (mut n64, _) = node(3, 64);
+    for req_id in [20, 21] {
+        let (r, _) = oneshot::channel();
+        n4.pending.insert(
+            req_id,
+            Pending {
+                workload: WorkloadId::SegmentLgbmEval(1, 1, 2),
+                load: Some(Load {
+                    estimate: 10.,
+                    threads: 2,
+                    occupancy: Occupancy::CpuTraining,
+                    report_seq: 0,
+                }),
+                progress_tx: None,
+                reply: r,
+            },
+        );
+    }
+    n4.telemetry.report_seq = 1;
+    n4.telemetry.request_running_ms.insert(20, 30_000);
+    n4.telemetry.request_running_ms.insert(21, 30_000);
+    assert!(n4.gap().is_none());
+
+    let (r64, _) = oneshot::channel();
+    n64.pending.insert(
+        22,
+        Pending {
+            workload: WorkloadId::SegmentLgbmEval(1, 1, 2),
+            load: Some(Load {
+                estimate: 10.,
+                threads: 2,
+                occupancy: Occupancy::CpuTraining,
+                report_seq: 0,
+            }),
+            progress_tx: None,
+            reply: r64,
+        },
+    );
+    assert!(n64.gap().is_some());
+
+    // Non-training saturation also reports BlockedReason::Worker with no resource shortage.
+    let mut s_busy = ComputeScheduler::default();
+    let (mut n_shared, _) = node(4, 4);
+    let (rs, _) = oneshot::channel();
+    n_shared.pending.insert(
+        30,
+        Pending {
+            workload: WorkloadId::SeedRun(1),
+            load: Some(Load {
+                estimate: 400.,
+                threads: 4,
+                occupancy: Occupancy::Shared,
+                report_seq: 0,
+            }),
+            progress_tx: None,
+            reply: rs,
+        },
+    );
+    let mut shared_nodes = BTreeMap::from([(4, n_shared)]);
+    let eval_req2 = ComputeRequest::EvalSingleFactor(Box::new(EvalSingleFactorRequest {
+        spec_toml: "[steps]\noutput='close'".into(),
+        eval_config: qsuite_eval::EvalConfig::new("2025-01-02".parse().unwrap()),
+        params: std::collections::BTreeMap::new(),
+        include_series: false,
+    }));
+    let mut eval_b2 = batch(3, 3, Arc::new(Input::new(eval_req2, None).unwrap()));
+    eval_b2.task_id = WorkloadId::FactorEval(3);
+    s_busy.submit(eval_b2, TaskPriority::Normal);
+    assert!(s_busy.next(&mut shared_nodes, true, now).unwrap().is_none());
+    assert_eq!(
+        s_busy.batches[&3].blocked_reason(),
+        Some(BlockedReason::Worker)
+    );
+    assert_eq!(s_busy.batches[&3].shortage, None);
+}
+
+#[tokio::test]
+async fn saturated_worker_projects_worker_wait_and_preserves_backoff_precedence() {
+    let (_d, c) = cluster();
+    let (id, mut eval_backend) = task_backend(&c);
+    let (mut w, mut rx) = node(1, 4);
+    let (gru_tx, _gru_rx) = oneshot::channel();
+    w.pending.insert(
+        99,
+        Pending {
+            workload: WorkloadId::SegmentLgbmEval(99, 1, 2),
+            load: Some(Load {
+                estimate: 600.,
+                threads: 4,
+                occupancy: Occupancy::CpuTraining,
+                report_seq: 0,
+            }),
+            progress_tx: None,
+            reply: gru_tx,
+        },
+    );
+    c.nodes.lock().unwrap().insert(1, w);
+
+    let eval_req = ComputeRequest::EvalSingleFactor(Box::new(EvalSingleFactorRequest {
+        spec_toml: "[steps]\noutput='close'".into(),
+        eval_config: qsuite_eval::EvalConfig::new("2025-01-02".parse().unwrap()),
+        params: std::collections::BTreeMap::new(),
+        include_series: false,
+    }));
+    let release = async {
+        loop {
+            let wait: Option<String> = c
+                .pool
+                .read()
+                .query_row("SELECT wait_reason FROM tasks WHERE task_id=?", [id], |r| {
+                    r.get(0)
+                })
+                .unwrap();
+            if wait.as_deref() == Some("worker") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            rx.try_recv().is_err(),
+            "EvalSingleFactor must not oversubscribe"
+        );
+        c.nodes
+            .lock()
+            .unwrap()
+            .get_mut(&1)
+            .unwrap()
+            .complete(99, c.grace);
+        c.updates.send_replace(());
+        let Some((_, WsMessage::Binary(frame))) =
+            timeout(Duration::from_secs(2), rx.recv()).await.unwrap()
+        else {
+            panic!("expected EvalSingleFactor after GRU finishes");
+        };
+        let MasterToWorker::Request { req_id, .. } = MasterToWorker::decode(&frame).unwrap() else {
+            panic!("expected Request");
+        };
+        let day: qsuite_core::TradeDate = "2025-01-02".parse().unwrap();
+        let ic = qsuite_eval::IcSummary {
+            periods: 1,
+            mean: None,
+            std: None,
+            ir: None,
+            annualized_ir: None,
+            t_stat: None,
+            win_rate: None,
+        };
+        let report = qsuite_eval::FactorEvalReport {
+            research: None,
+            expr_hash: "0".repeat(64),
+            eval_config_hash: "0".repeat(64),
+            param_overrides_json: "{}".into(),
+            config: qsuite_eval::EvalSummaryConfig {
+                start_date: day,
+                end_date: day,
+                data_latest_date: day,
+                trading_days: 1,
+                warmup_days: 0,
+                universe: "all-stock".into(),
+                benchmark: "000300.SH".into(),
+                min_list_days: 0,
+                neutralize: qsuite_eval::NeutralizeMode::None,
+                exec_price: qsuite_eval::ExecPriceMode::Open,
+                truncation: 0.08,
+                decay: 0,
+                booksize: 10_000_000.0,
+                ic_horizon: 1,
+                quantiles: false,
+            },
+            ic: ic.clone(),
+            rank_ic: ic,
+            portfolio: qsuite_eval::PortfolioMetrics {
+                excess_pnl: 0.0,
+                total_excess_return: 0.0,
+                ann_excess_return: 0.0,
+                ann_raw_return: 0.0,
+                ann_excess_vol: None,
+                ir: None,
+                max_drawdown: 0.0,
+                max_dd_days: 0,
+                calmar: None,
+                win_days_ratio: 0.0,
+                fitness: None,
+                avg_long_count: 0.0,
+                avg_pool_count: 0.0,
+                one_sided_turnover: None,
+                two_sided_turnover: None,
+                margin_bps: None,
+            },
+            constraints: qsuite_eval::ConstraintStats::default(),
+            yearly_breakdown: Vec::new(),
+            quantiles: None,
+            daily: Vec::new(),
+            ic_series: Vec::new(),
+        };
+        let pending = c
+            .nodes
+            .lock()
+            .unwrap()
+            .get_mut(&1)
+            .unwrap()
+            .complete(req_id, c.grace)
+            .unwrap();
+        pending
+            .reply
+            .send((
+                Ok(ComputeResponse::SingleFactorEvaluated(Box::new(
+                    EvalSingleFactorOutput { report },
+                ))),
+                Default::default(),
+            ))
+            .unwrap();
+    };
+    let (out, ()) = timeout(Duration::from_secs(5), async {
+        tokio::join!(eval_backend.compute(eval_req, None), release)
+    })
+    .await
+    .unwrap();
+    assert!(matches!(out, Ok(ComputeResponse::SingleFactorEvaluated(_))));
+    let wait: Option<String> = c
+        .pool
+        .read()
+        .query_row("SELECT wait_reason FROM tasks WHERE task_id=?", [id], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(wait, None);
+
+    // Backoff must still win over a stale BlockedReason::Worker.
+    assert_eq!(
+        eval_backend
+            .wait_reason_for_test(Some(BlockedReason::Worker), false, true)
+            .await,
+        Some(qsuite_storage::tasks::WaitReason::Backoff)
+    );
+    assert_eq!(
+        eval_backend
+            .wait_reason_for_test(Some(BlockedReason::Worker), false, false)
+            .await,
+        Some(qsuite_storage::tasks::WaitReason::Worker)
+    );
+}
 mod screen_adaptive;

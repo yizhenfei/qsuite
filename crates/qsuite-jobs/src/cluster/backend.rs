@@ -1653,6 +1653,30 @@ impl ClusterComputeBackend {
     ) -> Result<ComputeResponse, ProtoError> {
         self.compute_on(req, None, progress_tx).await
     }
+    #[cfg(test)]
+    pub(super) async fn wait_reason_for_test(
+        &self,
+        blocked: Option<scheduler::BlockedReason>,
+        waiting_for_memory: bool,
+        waiting_for_backoff: bool,
+    ) -> Option<qsuite_storage::tasks::WaitReason> {
+        let mut state = self.dispatch.worker_wait(999);
+        self.dispatch
+            .workers_ready(
+                &mut state,
+                None,
+                None,
+                None,
+                blocked,
+                waiting_for_memory,
+                waiting_for_backoff,
+            )
+            .await
+            .unwrap();
+        let reason = state.reason;
+        state.set(None);
+        reason
+    }
     pub(super) async fn compute_on(
         &mut self,
         req: ComputeRequest,

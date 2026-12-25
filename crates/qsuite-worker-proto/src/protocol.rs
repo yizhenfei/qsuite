@@ -622,7 +622,15 @@ impl ComputeRequest {
     }
 }
 pub fn gru_training_units(eval: &EvalConfig, config: &GruTrainConfig) -> usize {
-    let days = eval.end.map_or(0, |end| {
+    gru_training_units_with_latest(eval, config, None)
+}
+
+pub fn gru_training_units_with_latest(
+    eval: &EvalConfig,
+    config: &GruTrainConfig,
+    latest: Option<TradeDate>,
+) -> usize {
+    let days = eval.end.or(latest).map_or(0, |end| {
         ((end.as_naive_date() - eval.start.as_naive_date())
             .num_days()
             .max(0)
@@ -632,6 +640,33 @@ pub fn gru_training_units(eval: &EvalConfig, config: &GruTrainConfig) -> usize {
     days.div_ceil(config.retrain_every.max(1))
         .max(1)
         .saturating_mul(config.gru.seeds.len().max(1))
+}
+
+pub fn gru_train_cpu_threads(
+    eval: &EvalConfig,
+    config: &GruTrainConfig,
+    pool_threads: usize,
+) -> usize {
+    let threads = pool_threads.max(1);
+    if eval.end.is_some() {
+        threads.min(gru_training_units(eval, config)).max(1)
+    } else {
+        threads
+    }
+}
+
+pub fn gru_shard_cpu_threads(
+    fold_start: usize,
+    fold_end: usize,
+    config: &GruTrainConfig,
+    pool_threads: usize,
+) -> usize {
+    let max_useful = fold_end
+        .saturating_sub(fold_start)
+        .max(1)
+        .saturating_mul(config.gru.seeds.len().max(1))
+        .max(1);
+    pool_threads.max(1).min(max_useful).max(1)
 }
 
 impl ComputeResponse {
@@ -3748,4 +3783,41 @@ fn market_stats_wire_round_trip_with_binary_payload() {
         }
         other => panic!("unexpected decoded message: {other:?}"),
     }
+}
+
+#[cfg(test)]
+#[test]
+fn gru_training_units_with_latest_and_cpu_thread_helpers() {
+    let mut cfg = GruTrainConfig {
+        retrain_every: 120,
+        ..Default::default()
+    };
+    cfg.gru.seeds = vec![42, 1024];
+
+    let open = EvalConfig::new("2025-01-02".parse().unwrap());
+    assert_eq!(gru_training_units(&open, &cfg), 2);
+    assert_eq!(gru_training_units_with_latest(&open, &cfg, None), 2);
+
+    let latest: TradeDate = "2026-12-25".parse().unwrap();
+    // 722 calendar days * 5 / 7 = 515 weekdays -> ceil(515 / 120) = 5 folds * 2 seeds = 10.
+    assert_eq!(
+        gru_training_units_with_latest(&open, &cfg, Some(latest)),
+        10
+    );
+
+    let mut closed = open.clone();
+    closed.end = Some("2025-06-02".parse().unwrap());
+    assert_eq!(
+        gru_training_units_with_latest(&closed, &cfg, Some(latest)),
+        gru_training_units(&closed, &cfg)
+    );
+    assert_eq!(gru_training_units(&closed, &cfg), 2);
+
+    assert_eq!(gru_train_cpu_threads(&open, &cfg, 4), 4);
+    assert_eq!(gru_train_cpu_threads(&closed, &cfg, 4), 2);
+    assert_eq!(gru_train_cpu_threads(&open, &cfg, 0), 1);
+
+    assert_eq!(gru_shard_cpu_threads(0, 1, &cfg, 64), 2);
+    assert_eq!(gru_shard_cpu_threads(0, 2, &cfg, 64), 4);
+    assert_eq!(gru_shard_cpu_threads(0, 2, &cfg, 3), 3);
 }

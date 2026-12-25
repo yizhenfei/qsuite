@@ -279,8 +279,24 @@ struct Trial {
 }
 
 pub(crate) const MIN_GRU_SHARD_FOLDS: usize = 8;
+pub(crate) const MIN_GRU_CONTINUATION_SHARD_FOLDS: usize = 2;
+pub(crate) const MIN_GRU_CONTINUATION_SHARD_WORK: usize = 8;
 pub(crate) const FINALIZE_BLOB_BUDGET: usize =
     qsuite_worker_proto::MAX_MESSAGE_BYTES - 4 * 1024 * 1024;
+
+fn split_fold_ranges(total_folds: usize, shard_count: usize) -> Vec<std::ops::Range<usize>> {
+    let base = total_folds / shard_count;
+    let rem = total_folds % shard_count;
+    let mut ranges = Vec::with_capacity(shard_count);
+    let mut start = 0usize;
+    for i in 0..shard_count {
+        let len = base + usize::from(i < rem);
+        let end = start + len;
+        ranges.push(start..end);
+        start = end;
+    }
+    ranges
+}
 
 pub fn plan_gru_shards(
     total_folds: usize,
@@ -301,17 +317,44 @@ pub fn plan_gru_shards(
     if shard_count <= 1 {
         return std::iter::once(0..total_folds).collect();
     }
-    let base = total_folds / shard_count;
-    let rem = total_folds % shard_count;
-    let mut ranges = Vec::with_capacity(shard_count);
-    let mut start = 0usize;
-    for i in 0..shard_count {
-        let len = base + usize::from(i < rem);
-        let end = start + len;
-        ranges.push(start..end);
-        start = end;
+    split_fold_ranges(total_folds, shard_count)
+}
+
+pub(crate) fn should_prepare_gru_continuation(
+    eval_end_open: bool,
+    estimated_folds: usize,
+    seeds: usize,
+    epochs: usize,
+) -> bool {
+    let epoch_weight = epochs.max(1).div_ceil(10);
+    let effective_work = estimated_folds
+        .saturating_mul(seeds.max(1))
+        .saturating_mul(epoch_weight);
+    eval_end_open
+        || estimated_folds >= MIN_GRU_SHARD_FOLDS
+        || (estimated_folds >= MIN_GRU_CONTINUATION_SHARD_FOLDS
+            && effective_work >= MIN_GRU_CONTINUATION_SHARD_WORK)
+}
+
+pub(crate) fn plan_gru_continuation_shards(
+    total_folds: usize,
+    seeds: usize,
+    epochs: usize,
+) -> Vec<std::ops::Range<usize>> {
+    if total_folds >= MIN_GRU_SHARD_FOLDS {
+        return plan_gru_shards(total_folds, seeds, epochs);
     }
-    ranges
+    let epoch_weight = epochs.max(1).div_ceil(10);
+    let effective_work = total_folds
+        .saturating_mul(seeds.max(1))
+        .saturating_mul(epoch_weight);
+    if total_folds < MIN_GRU_CONTINUATION_SHARD_FOLDS
+        || effective_work < MIN_GRU_CONTINUATION_SHARD_WORK
+    {
+        return std::iter::once(0..total_folds).collect();
+    }
+    let shard_count = (effective_work / 4).clamp(2, 12).min(total_folds).max(1);
+    split_fold_ranges(total_folds, shard_count)
 }
 
 pub(crate) struct GruShardSource {

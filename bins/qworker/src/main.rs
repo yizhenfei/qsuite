@@ -920,7 +920,11 @@ async fn session(
                                     if gpu {
                                         1
                                     } else {
-                                        worker.kernel.num_threads().max(1)
+                                        gru_train_cpu_threads(
+                                            &r.eval,
+                                            &r.gru_config,
+                                            worker.kernel.num_threads(),
+                                        )
                                     }
                                 }
                                 ComputeRequest::RunGruShard(r) => {
@@ -934,7 +938,12 @@ async fn session(
                                     if gpu {
                                         1
                                     } else {
-                                        worker.kernel.num_threads().max(1)
+                                        gru_shard_cpu_threads(
+                                            r.fold_start,
+                                            r.fold_end,
+                                            &r.gru_config,
+                                            worker.kernel.num_threads(),
+                                        )
                                     }
                                 }
                                 ComputeRequest::RunCryptoGru(r) => {
