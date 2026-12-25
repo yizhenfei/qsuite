@@ -280,6 +280,13 @@ pub const FACTOR_MIGRATIONS: &[Migration] = &[
         name: "gp_elite_quota_exceeded",
         sql: include_str!("schema_v33.sql"),
     },
+    Migration {
+        disable_foreign_keys: false,
+        namespace: NAMESPACE,
+        version: 34,
+        name: "factor_gru_segment_models",
+        sql: include_str!("schema_v34.sql"),
+    },
 ];
 
 fn needs_backfill(conn: &Connection) -> Result<bool> {

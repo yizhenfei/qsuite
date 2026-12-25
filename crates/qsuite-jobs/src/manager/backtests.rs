@@ -2471,4 +2471,187 @@ mod phase_tests {
             Err(JobsError::Invalid(_))
         ));
     }
+
+    #[test]
+    fn mounted_factors_resolves_gru_continuation_or_conflicts() {
+        use crate::JobsConfig;
+        use qsuite_backtest_store::BacktestFactorBinding;
+        use qsuite_factor_service::{
+            CreateStudyInput, GruExtraFactorSnapshot, HoldoutCombinePolicy, PhaseKind,
+            SegmentGruModelRecord, StudyPhaseBinding, StudySegmentInput, UpdateStudyInput,
+        };
+        use qsuite_factor_types::gru::GruTrainConfig;
+        use qsuite_storage::{PathSource, StorageLayout};
+        use qsuite_worker_proto::WireFactorSource;
+
+        let dir = tempfile::tempdir().unwrap();
+        let layout = StorageLayout::new(dir.path().join("home"), PathSource::Cli);
+        layout.ensure_dirs().unwrap();
+        let cfg = JobsConfig::new(layout.clone());
+        let manager = JobManager::new(cfg).unwrap();
+        let fstore = manager.factor_service();
+        let study = fstore
+            .create_study(CreateStudyInput {
+                market: "cn_a",
+                bar_interval: "1d",
+                fee_bps: 0.0,
+                name: "gru_mount_study",
+                description: "",
+                universe: "all-stock",
+                benchmark: "000300.SH",
+                min_list_days: 0,
+                neutralize: "none",
+                exec_price: "open",
+                segments: &[
+                    StudySegmentInput {
+                        name: "s1".into(),
+                        start_date: "2023-01-03".into(),
+                        end_date: Some("2024-12-31".into()),
+                    },
+                    StudySegmentInput {
+                        name: "s2".into(),
+                        start_date: "2025-01-02".into(),
+                        end_date: Some("2026-12-18".into()),
+                    },
+                ],
+                phases: &[
+                    StudyPhaseBinding {
+                        phase_kind: PhaseKind::FactorScreening,
+                        segment_seq: 1,
+                    },
+                    StudyPhaseBinding {
+                        phase_kind: PhaseKind::HoldoutAudit,
+                        segment_seq: 2,
+                    },
+                ],
+                ignore_discovery_watermark: false,
+                holdout_policy: HoldoutCombinePolicy::RollingContinuation,
+                set_default: true,
+            })
+            .unwrap();
+        let base_bytes = b"gru-base-seg1-blob".to_vec();
+        let seg_bytes = b"gru-cont-seg2-blob".to_vec();
+        let base_sha = qsuite_storage::blobs::put_blob(&layout.blobs_dir(), &base_bytes).unwrap();
+        let seg_sha = qsuite_storage::blobs::put_blob(&layout.blobs_dir(), &seg_bytes).unwrap();
+        let gru_cfg = serde_json::to_string(&GruTrainConfig::default()).unwrap();
+        let gru_id = 601_i64;
+        manager
+            .db_pool()
+            .write_tx(|tx| -> Result<()> {
+                tx.execute(
+                    "INSERT INTO factors(id, market, name, kind, expr_toml, expr_hash, canonical_hash, oriented_canonical_hash, source, created_at, updated_at)
+                     VALUES(?1, 'cn_a', 'gru_m', 'gru', NULL, 'gru_hash_601', NULL, NULL, 'gru', '2024-01-01', '2024-01-01')",
+                    [gru_id],
+                )?;
+                tx.execute(
+                    "INSERT INTO factor_gru_specs(factor_id, train_universe, train_benchmark, train_min_list_days, train_start_date, train_end_date, gru_config_json, extra_factors_json, model_blob_sha256, folds_json, oos_predicted_cells, factor_set_id)
+                     VALUES(?1, 'all-stock', '000300.SH', 0, '2023-01-03', '2024-08-30', ?2, '[]', ?3, '[]', 10, NULL)",
+                    rusqlite::params![gru_id, gru_cfg, base_sha],
+                )?;
+                tx.execute(
+                    "INSERT INTO study_factors(study_id, factor_id, status, origin, added_at, updated_at)
+                     VALUES(?1, ?2, 'accepted', 'seeded', '2024-01-01', '2024-01-01')",
+                    rusqlite::params![study.id, gru_id],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let mk_task = |segment_seq: i32| BacktestTaskRecord {
+            id: 1,
+            task_id: 1,
+            study_id: study.id,
+            segment_seq,
+            source_run_id: None,
+            name: None,
+            strategy_id: 1,
+            strategy_name: "s".into(),
+            strategy_build_id: 1,
+            build_seq: 1,
+            build_source_sha256: "0".repeat(64),
+            status: BacktestTaskStatus::Running,
+            request: BacktestTaskRequest {
+                factor_bindings: vec![BacktestFactorBinding {
+                    slot: "alpha".into(),
+                    factor_id: gru_id,
+                    factor_name: Some("gru_m".into()),
+                    factor_kind: "gru".into(),
+                }],
+                ..BacktestTaskRequest::default()
+            },
+            run_id: None,
+            error_message: None,
+            stage: None,
+            progress_done: None,
+            progress_total: None,
+            timing: None,
+            created_at: String::new(),
+            started_at: None,
+            finished_at: None,
+            updated_at: String::new(),
+        };
+        // (a) Segment 1 mounts base GRU blob.
+        let mut att1 = BlobAttachmentBuilder::new();
+        let m1 = manager.mounted_factors(&mk_task(1), &mut att1).unwrap();
+        match &m1[0].source {
+            WireFactorSource::Gru {
+                model_sha256,
+                model_blob,
+                ..
+            } => {
+                assert_eq!(model_sha256, &base_sha);
+                assert_eq!(model_blob.bytes(att1.as_bytes()).unwrap(), base_bytes);
+            }
+            _ => panic!("expected Gru source"),
+        }
+        // (b) Segment 2 without continuation returns Conflict.
+        assert!(matches!(
+            manager.mounted_factors(&mk_task(2), &mut BlobAttachmentBuilder::new()),
+            Err(JobsError::Conflict(_))
+        ));
+        // (c) Segment 2 with continuation mounts new blob and extra_factors.
+        fstore
+            .save_segment_gru_model(&SegmentGruModelRecord {
+                factor_id: gru_id,
+                study_id: study.id,
+                segment_seq: 2,
+                extra_factors: vec![GruExtraFactorSnapshot {
+                    id: Some(901),
+                    name: "ext".into(),
+                    expr_hash: "h901".into(),
+                    expr_toml: "[steps]\noutput = 'close'".into(),
+                    warmup_days: 0,
+                }],
+                model_blob_sha256: seg_sha.clone(),
+                folds: vec![],
+                oos_predicted_cells: 20,
+                created_at: String::new(),
+            })
+            .unwrap();
+        let mut att2 = BlobAttachmentBuilder::new();
+        let m2 = manager.mounted_factors(&mk_task(2), &mut att2).unwrap();
+        match &m2[0].source {
+            WireFactorSource::Gru {
+                model_sha256,
+                model_blob,
+                extra_factors,
+                ..
+            } => {
+                assert_eq!(model_sha256, &seg_sha);
+                assert_eq!(model_blob.bytes(att2.as_bytes()).unwrap(), seg_bytes);
+                assert_eq!(extra_factors.len(), 1);
+            }
+            _ => panic!("expected Gru source"),
+        }
+        // (d) Policy cannot be changed back after segment GRU model exists.
+        assert!(matches!(
+            fstore.update_study(
+                &study.id.to_string(),
+                UpdateStudyInput {
+                    holdout_policy: Some(HoldoutCombinePolicy::FrozenLastFold),
+                    ..Default::default()
+                },
+            ),
+            Err(qsuite_factor_service::FactorServiceError::StudyBoundaryViolation(_))
+        ));
+    }
 }

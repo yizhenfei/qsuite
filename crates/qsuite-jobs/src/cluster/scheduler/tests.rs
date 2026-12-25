@@ -2492,6 +2492,8 @@ fn gru_idle_device_order_and_explicit_routing() {
             extra_factors: vec![],
             device_preference: device,
             fingerprint: None,
+            factor_set_slices: vec![],
+            fold_index_offset: 0,
         });
         s.submit(
             batch(1, 1, Arc::new(Input::new(request, None).unwrap())),
@@ -2581,6 +2583,8 @@ fn long_indivisible_compute_deadlines_exceed_300s_and_run_gru_is_serial() {
         extra_factors: vec![],
         device_preference: qsuite_factor_types::gru::DevicePreference::Cpu,
         fingerprint: None,
+        factor_set_slices: vec![],
+        fold_index_offset: 0,
     });
     let expected_units = gru_req.estimated_units();
     let gru_in = Arc::new(Input::new(gru_req, None).unwrap());
@@ -2625,6 +2629,8 @@ fn long_indivisible_compute_deadlines_exceed_300s_and_run_gru_is_serial() {
         extra_factors: vec![],
         device_preference: qsuite_factor_types::gru::DevicePreference::Cuda,
         fingerprint: None,
+        factor_set_slices: vec![],
+        fold_index_offset: 0,
     });
     let gpu_in = Arc::new(Input::new(gpu_req, None).unwrap());
     assert_eq!(gpu_in.max_parallelism, 1);
@@ -2736,6 +2742,8 @@ async fn cuda_gru_fails_fast_when_only_cpu_cloud_specs_configured() {
         extra_factors: vec![],
         device_preference: qsuite_factor_types::gru::DevicePreference::Cuda,
         fingerprint: None,
+        factor_set_slices: vec![],
+        fold_index_offset: 0,
     });
     assert!(matches!(
         backend.compute(req, None).await,

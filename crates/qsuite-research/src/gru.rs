@@ -60,7 +60,7 @@ pub struct RunConfig {
     pub description: Option<String>,
 }
 
-fn inputs(extras: &[GruExtraFactorSnapshot]) -> Vec<WireCombineInputFactor> {
+pub(crate) fn inputs(extras: &[GruExtraFactorSnapshot]) -> Vec<WireCombineInputFactor> {
     extras
         .iter()
         .map(|e| WireCombineInputFactor {
@@ -139,7 +139,7 @@ fn is_transient_proto_error(err: &ProtoError) -> bool {
     )
 }
 
-fn gru_proto_error(err: ProtoError) -> FactorServiceError {
+pub(crate) fn gru_proto_error(err: ProtoError) -> FactorServiceError {
     match err {
         ProtoError::Cancelled => FactorServiceError::Interrupted("paused".into()),
         other if is_transient_proto_error(&other) => FactorServiceError::Storage(other.to_string()),
@@ -264,6 +264,7 @@ struct Run<'a> {
     blobs_dir: &'a Path,
     stop: &'a AtomicBool,
     cfg: RunConfig,
+    wire_slices: Vec<WireFactorSetSlice>,
     meta: ContextMeta,
     universe_avg: f64,
     fp: FingerprintConfig,
@@ -277,8 +278,9 @@ struct Trial {
     duplicate: bool,
 }
 
-const MIN_GRU_SHARD_FOLDS: usize = 8;
-const FINALIZE_BLOB_BUDGET: usize = qsuite_worker_proto::MAX_MESSAGE_BYTES - 4 * 1024 * 1024;
+pub(crate) const MIN_GRU_SHARD_FOLDS: usize = 8;
+pub(crate) const FINALIZE_BLOB_BUDGET: usize =
+    qsuite_worker_proto::MAX_MESSAGE_BYTES - 4 * 1024 * 1024;
 
 pub fn plan_gru_shards(
     total_folds: usize,
@@ -312,15 +314,17 @@ pub fn plan_gru_shards(
     ranges
 }
 
-struct GruShardSource {
-    eval: EvalConfig,
-    gru_config: GruTrainConfig,
-    extra_factors: Vec<WireCombineInputFactor>,
-    device_preference: DevicePreference,
-    all_ranges: Vec<std::ops::Range<usize>>,
-    pending_indices: Vec<usize>,
-    total_folds: usize,
-    seeds: usize,
+pub(crate) struct GruShardSource {
+    pub eval: EvalConfig,
+    pub gru_config: GruTrainConfig,
+    pub extra_factors: Vec<WireCombineInputFactor>,
+    pub device_preference: DevicePreference,
+    pub factor_set_slices: Vec<WireFactorSetSlice>,
+    pub fold_index_offset: usize,
+    pub all_ranges: Vec<std::ops::Range<usize>>,
+    pub pending_indices: Vec<usize>,
+    pub total_folds: usize,
+    pub seeds: usize,
 }
 
 impl OrderedRequestSource for GruShardSource {
@@ -361,6 +365,8 @@ impl OrderedRequestSource for GruShardSource {
                 fold_start: range.start,
                 fold_end: range.end,
                 total_folds: self.total_folds,
+                factor_set_slices: self.factor_set_slices.clone(),
+                fold_index_offset: self.fold_index_offset,
             },
         ))
     }
@@ -499,6 +505,17 @@ fn run_trials(
     else {
         return Err(invalid("expected GRU evaluation context"));
     };
+    let (wire_slices, gru_slices): (
+        Vec<WireFactorSetSlice>,
+        Vec<qsuite_factor_types::gru::GruSlice>,
+    ) = if let GruScope::Study { .. } = scope
+        && let Some(set_id) = cfg.factor_set_id
+    {
+        let records = store.load_factor_set_slices(set_id)?;
+        resolve_study_gru_slices(records, &cfg.extra_factors)?
+    } else {
+        (Vec::new(), Vec::new())
+    };
     let extra_hashes = cfg
         .extra_factors
         .iter()
@@ -513,8 +530,9 @@ fn run_trials(
         candidate.train_config.gru.device = cfg.device;
         let hash = candidate
             .train_config
-            .spec_hash(
+            .spec_hash_with_slices(
                 &extra_hashes,
+                &gru_slices,
                 &cfg.eval,
                 resolved_end,
                 data_latest_date,
@@ -545,6 +563,7 @@ fn run_trials(
         blobs_dir,
         stop,
         cfg,
+        wire_slices,
         meta,
         universe_avg,
         fp,
@@ -729,6 +748,8 @@ fn run_trials(
                             gru_config: trial.candidate.train_config.clone(),
                             extra_factors: inputs(&ctx.cfg.extra_factors),
                             device_preference: ctx.cfg.device,
+                            factor_set_slices: ctx.wire_slices.clone(),
+                            fold_index_offset: 0,
                             all_ranges: shard_ranges.clone(),
                             pending_indices: pending_indices.clone(),
                             total_folds: prep.total_folds,
@@ -915,6 +936,8 @@ fn run_trials(
                                 device_preference: ctx.cfg.device,
                                 fingerprint: Some(ctx.fp.clone()),
                                 shards: finalize_parts,
+                                factor_set_slices: ctx.wire_slices.clone(),
+                                fold_index_offset: 0,
                                 blobs: finalize_blobs,
                             });
                         backend.execute_request(fin_req, stop).map_err(|err| {
@@ -1095,6 +1118,8 @@ impl Run<'_> {
             extra_factors: inputs(&self.cfg.extra_factors),
             fingerprint: Some(self.fp.clone()),
             device_preference: self.cfg.device,
+            factor_set_slices: self.wire_slices.clone(),
+            fold_index_offset: 0,
         }
     }
 
@@ -1739,22 +1764,96 @@ impl Run<'_> {
     }
 }
 
+pub(crate) fn resolve_study_gru_slices(
+    records: Vec<qsuite_factor_service::FactorSetSliceRecord>,
+    extra_factors: &[GruExtraFactorSnapshot],
+) -> Result<(
+    Vec<WireFactorSetSlice>,
+    Vec<qsuite_factor_types::gru::GruSlice>,
+)> {
+    let mut id_to_pos = std::collections::HashMap::with_capacity(extra_factors.len());
+    for (idx, f) in extra_factors.iter().enumerate() {
+        if let Some(id) = f.id {
+            id_to_pos.entry(id).or_insert(idx);
+        }
+    }
+    let mut w_out = Vec::with_capacity(records.len());
+    let mut g_out = Vec::with_capacity(records.len());
+    for s in records {
+        let effective_date: TradeDate = parse_stored(s.effective_date)?;
+        let mut extra_indices = Vec::with_capacity(s.factor_ids.len());
+        let mut seen = std::collections::BTreeSet::new();
+        for &fid in &s.factor_ids {
+            let &pos = id_to_pos.get(&fid).ok_or_else(|| {
+                invalid(format!(
+                    "GRU slice #{} references unknown factor #{fid}",
+                    s.slice_seq
+                ))
+            })?;
+            let idx =
+                u16::try_from(pos).map_err(|_| invalid("GRU extra factor index exceeds u16"))?;
+            if seen.insert(idx) {
+                extra_indices.push(idx);
+            }
+        }
+        g_out.push(qsuite_factor_types::gru::GruSlice {
+            slice_seq: s.slice_seq,
+            effective_date,
+            extra_indices,
+        });
+        w_out.push(WireFactorSetSlice {
+            slice_seq: s.slice_seq,
+            effective_date,
+            factor_ids: s.factor_ids,
+        });
+    }
+    Ok((w_out, g_out))
+}
+
 pub fn archived_source(
     spec: FactorGruSpec,
     spec_hash: String,
     blobs_dir: &Path,
     blobs: &mut Vec<u8>,
 ) -> Result<WireFactorSource> {
-    let bytes = read_blob(blobs_dir, &spec.model_blob_sha256)?;
-    let model_sha256 = spec.model_blob_sha256.to_ascii_lowercase();
+    archived_source_for_model(
+        spec.train_universe,
+        spec.train_benchmark,
+        spec.train_min_list_days,
+        spec.gru_config,
+        spec.extra_factors,
+        spec.model_blob_sha256,
+        spec_hash,
+        blobs_dir,
+        blobs,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "builds WireFactorSource::Gru from either base FactorGruSpec or SegmentGruModelRecord"
+)]
+pub fn archived_source_for_model(
+    train_universe: String,
+    train_benchmark: String,
+    train_min_list_days: i32,
+    gru_config: GruTrainConfig,
+    extra_factors: Vec<GruExtraFactorSnapshot>,
+    model_blob_sha256: String,
+    spec_hash: String,
+    blobs_dir: &Path,
+    blobs: &mut Vec<u8>,
+) -> Result<WireFactorSource> {
+    let bytes = read_blob(blobs_dir, &model_blob_sha256)?;
+    let model_sha256 = model_blob_sha256.to_ascii_lowercase();
     qsuite_worker_proto::verify_blob_sha256(&bytes, &model_sha256).map_err(proto_error)?;
     Ok(WireFactorSource::Gru {
         spec_hash,
-        train_universe: parse_stored(spec.train_universe)?,
-        train_benchmark: parse_stored(spec.train_benchmark)?,
-        train_min_list_days: spec.train_min_list_days,
-        gru_config: spec.gru_config,
-        extra_factors: inputs(&spec.extra_factors),
+        train_universe: parse_stored(train_universe)?,
+        train_benchmark: parse_stored(train_benchmark)?,
+        train_min_list_days,
+        gru_config,
+        extra_factors: inputs(&extra_factors),
         model_sha256,
         model_blob: attach(&bytes, blobs)?,
     })

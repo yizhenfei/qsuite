@@ -1151,7 +1151,7 @@ impl FactorService {
                  JOIN factors f ON f.id = sf.factor_id
                  JOIN factor_gru_specs g ON g.factor_id = f.id
                  WHERE sf.study_id=?1 AND sf.status='accepted'
-                   AND f.kind='gru' AND g.factor_set_id IS NOT NULL
+                   AND f.kind='gru'
                    AND NOT EXISTS(
                        SELECT 1 FROM study_segment_evals
                        WHERE study_id=?1 AND factor_id=f.id AND segment_seq=?2
@@ -1263,16 +1263,7 @@ impl FactorService {
              JOIN factors f ON f.id = sf.factor_id
              WHERE sf.study_id = ?1
                AND sf.status = 'accepted'
-               AND (
-                   f.kind = 'expr'
-                   OR (
-                       f.kind = 'gru'
-                       AND NOT EXISTS (
-                           SELECT 1 FROM factor_gru_specs g
-                           WHERE g.factor_id = f.id AND g.factor_set_id IS NOT NULL
-                       )
-                   )
-               )
+               AND f.kind = 'expr'
                AND NOT EXISTS (
                    SELECT 1 FROM study_segment_evals sse
                    WHERE sse.study_id = ?1 AND sse.factor_id = f.id AND sse.segment_seq = ?2
@@ -1315,16 +1306,7 @@ pub(crate) fn enqueue_segment_eval_in(
              JOIN factors f ON f.id = sf.factor_id
              WHERE sf.study_id = ?1
                AND sf.status = 'accepted'
-               AND (
-                   f.kind IN ('lgbm', 'linear')
-                   OR (
-                       f.kind = 'gru'
-                       AND EXISTS (
-                           SELECT 1 FROM factor_gru_specs g
-                           WHERE g.factor_id = f.id AND g.factor_set_id IS NOT NULL
-                       )
-                   )
-               )
+               AND f.kind IN ('lgbm', 'linear', 'gru')
                AND NOT EXISTS(
                    SELECT 1 FROM study_segment_evals sse
                    WHERE sse.study_id = ?1 AND sse.factor_id = f.id AND sse.segment_seq = ?2

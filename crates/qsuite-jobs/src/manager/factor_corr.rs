@@ -1,7 +1,4 @@
-use super::{
-    factor_score_exports::{factor_version_hash, parse_iso_date},
-    *,
-};
+use super::{factor_score_exports::parse_iso_date, *};
 use crate::cluster::WorkloadId;
 use qsuite_eval::{EvalConfig, FingerprintConfig};
 use qsuite_factor_service::{FactorDetail, FactorKind, FactorSetStatus};
@@ -509,8 +506,38 @@ impl JobManager {
         let mut factor_hashes = BTreeMap::new();
         for id in unique_ids {
             let detail = store.get_factor_detail_in_study(Some(study.id), &id.to_string())?;
-            validate_model_bounds(&detail, segment_seq, seg_max_date)?;
-            factor_hashes.insert(id, factor_version_hash(&detail)?);
+            let source_spec = store
+                .sync_export()
+                .get_factor_source_spec_for_study_segment(id, study.id, segment_seq)?;
+            let is_rolling = study.holdout_policy
+                == qsuite_factor_service::HoldoutCombinePolicy::RollingContinuation;
+            let skip_base_bounds = match detail.factor.kind {
+                FactorKind::Lgbm | FactorKind::Linear => {
+                    is_rolling
+                        && segment_seq
+                            > store
+                                .factor_combine_train_segment_seq(study.id, id)?
+                                .unwrap_or(1)
+                }
+                FactorKind::Gru => {
+                    is_rolling
+                        && segment_seq
+                            > store
+                                .factor_gru_train_segment_seq(study.id, id)?
+                                .unwrap_or(1)
+                }
+                FactorKind::Expr => false,
+            };
+            if !skip_base_bounds {
+                validate_model_bounds(&detail, segment_seq, seg_max_date)?;
+            }
+            factor_hashes.insert(
+                id,
+                super::factor_score_exports::source_spec_version_hash(
+                    &source_spec,
+                    &detail.factor.expr_hash,
+                ),
+            );
             details.insert(id, detail);
         }
         let first_detail = &details[&input.factor_ids[0]];
@@ -663,17 +690,27 @@ impl JobManager {
                     return Err(JobsError::Conflict("segment is not unlocked".into()));
                 }
                 let spec_ids: Vec<i64> = spec.factor_hashes.keys().copied().collect();
+                let source_specs = store
+                    .sync_export()
+                    .list_factor_source_specs_for_study_segment(&spec_ids, study_id, segment_seq)?;
                 for (&id, expected_hash) in &spec.factor_hashes {
                     let detail =
                         store.get_factor_detail_in_study(Some(study_id), &id.to_string())?;
-                    let actual_hash = factor_version_hash(&detail)?;
+                    let actual_hash = source_specs
+                        .get(&id)
+                        .map(|s| {
+                            super::factor_score_exports::source_spec_version_hash(
+                                s,
+                                &detail.factor.expr_hash,
+                            )
+                        })
+                        .unwrap_or_else(|| detail.factor.expr_hash.clone());
                     if &actual_hash != expected_hash {
                         return Err(JobsError::Conflict(format!(
                             "factor #{id} version changed after correlation query was queued"
                         )));
                     }
                 }
-                let source_specs = store.sync_export().list_factor_source_specs(&spec_ids)?;
                 let blobs_dir = m.layout().blobs_dir();
                 let q_blocks = pack_blocks(&spec.factor_ids, &source_specs, &blobs_dir)?;
                 let t_blocks = if spec.target_ids.is_empty() {
@@ -886,5 +923,253 @@ impl JobManager {
             return Ok(());
         }
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use qsuite_core::{
+        Board, DailyBar, Decimal, RiskStatus, SecurityInfo, TradeDate, TradeStatus, TradingCalendar,
+    };
+    use qsuite_factor_service::{
+        CreateStudyInput, HoldoutCombinePolicy, PhaseKind, SegmentGruModelRecord,
+        StudyPhaseBinding, StudySegmentInput,
+    };
+    use qsuite_factor_types::gru::{GruFoldSummary, GruTrainConfig};
+    use qsuite_storage::PathSource;
+
+    #[test]
+    fn factor_corr_requires_and_pins_gru_continuation_on_segment_2() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = StorageLayout::new(dir.path().join("home"), PathSource::Cli);
+        layout.ensure_dirs().unwrap();
+        let market = qsuite_store::DataStore::new(layout.market_dir());
+        let dates = [
+            "2024-12-30".parse::<TradeDate>().unwrap(),
+            "2024-12-31".parse().unwrap(),
+            "2025-01-02".parse().unwrap(),
+            "2025-01-03".parse().unwrap(),
+        ];
+        let id = "600000.SH".parse().unwrap();
+        market
+            .publish_trading_calendar(
+                &TradingCalendar::new(
+                    std::iter::once(qsuite_core::CALENDAR_START_DATE)
+                        .chain(dates.iter().copied())
+                        .collect(),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        market
+            .publish_security_info(&[
+                SecurityInfo::index("000300.SH".parse().unwrap(), "Idx", dates[0], None).unwrap(),
+                SecurityInfo::stock(id, Board::Main, "Stock", dates[0], None).unwrap(),
+            ])
+            .unwrap();
+        let mut bars = BTreeMap::<i32, Vec<DailyBar>>::new();
+        for &d in &dates {
+            bars.entry(d.year()).or_default().push(DailyBar {
+                security_id: id,
+                trade_date: d,
+                open: Decimal::from(10),
+                high: Decimal::from(11),
+                low: Decimal::from(9),
+                close: Decimal::from(10),
+                pre_close: Decimal::from(10),
+                volume: 100,
+                amount: Decimal::from(1000),
+                has_price_limit: false,
+                limit_up: Decimal::ZERO,
+                limit_down: Decimal::ZERO,
+                trade_status: TradeStatus::Trading,
+                risk_status: RiskStatus::Normal,
+            });
+        }
+        market.publish_market_tables(&[], &bars, true).unwrap();
+
+        let manager = JobManager::new(crate::JobsConfig::new(layout)).unwrap();
+        let fstore = manager.factor_service();
+        let study = fstore
+            .create_study(CreateStudyInput {
+                market: "cn_a",
+                bar_interval: "1d",
+                fee_bps: 0.0,
+                name: "gru_corr_study",
+                description: "",
+                universe: "all-stock",
+                benchmark: "000300.SH",
+                min_list_days: 0,
+                neutralize: "none",
+                exec_price: "open",
+                segments: &[
+                    StudySegmentInput {
+                        name: "s1".into(),
+                        start_date: "2024-12-30".into(),
+                        end_date: Some("2024-12-31".into()),
+                    },
+                    StudySegmentInput {
+                        name: "s2".into(),
+                        start_date: "2025-01-02".into(),
+                        end_date: Some("2025-01-03".into()),
+                    },
+                ],
+                phases: &[
+                    StudyPhaseBinding {
+                        phase_kind: PhaseKind::FactorScreening,
+                        segment_seq: 1,
+                    },
+                    StudyPhaseBinding {
+                        phase_kind: PhaseKind::HoldoutAudit,
+                        segment_seq: 2,
+                    },
+                ],
+                ignore_discovery_watermark: false,
+                holdout_policy: HoldoutCombinePolicy::RollingContinuation,
+                set_default: true,
+            })
+            .unwrap();
+        let base_sha = "1".repeat(64);
+        let cont_sha = "2".repeat(64);
+        let gru_cfg = serde_json::to_string(&GruTrainConfig::default()).unwrap();
+        let (g1, g2) = (901_i64, 902_i64);
+        manager
+            .db_pool()
+            .write_tx(|tx| -> Result<()> {
+                for (fid, name, hash) in [(g1, "gc1", "gc_h1"), (g2, "gc2", "gc_h2")] {
+                    tx.execute(
+                        "INSERT INTO factors(id, market, name, kind, expr_toml, expr_hash, canonical_hash, oriented_canonical_hash, source, created_at, updated_at)
+                         VALUES(?1, 'cn_a', ?2, 'gru', NULL, ?3, NULL, NULL, 'gru', '2024-12-30', '2024-12-30')",
+                        rusqlite::params![fid, name, hash],
+                    )?;
+                    tx.execute(
+                        "INSERT INTO factor_gru_specs(factor_id, train_universe, train_benchmark, train_min_list_days, train_start_date, train_end_date, gru_config_json, extra_factors_json, model_blob_sha256, folds_json, oos_predicted_cells, factor_set_id)
+                         VALUES(?1, 'all-stock', '000300.SH', 0, '2024-12-30', '2024-12-31', ?2, '[]', ?3, '[]', 2, NULL)",
+                        rusqlite::params![fid, gru_cfg, base_sha],
+                    )?;
+                    tx.execute(
+                        "INSERT INTO study_factors(study_id, factor_id, status, origin, added_at, updated_at)
+                         VALUES(?1, ?2, 'accepted', 'seeded', '2024-12-30', '2024-12-30')",
+                        rusqlite::params![study.id, fid],
+                    )?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        fstore.advance_study(&study.id.to_string()).unwrap();
+
+        let submit = || {
+            manager.submit_factor_corr(
+                &study.id.to_string(),
+                SubmitFactorCorr {
+                    factor_ids: vec![g1, g2],
+                    segment_seq: Some(2),
+                    against_set_id: None,
+                },
+            )
+        };
+        assert!(matches!(submit(), Err(JobsError::Conflict(_))));
+        for fid in [g1, g2] {
+            fstore
+                .save_segment_gru_model(&SegmentGruModelRecord {
+                    factor_id: fid,
+                    study_id: study.id,
+                    segment_seq: 2,
+                    extra_factors: vec![],
+                    model_blob_sha256: cont_sha.clone(),
+                    folds: vec![GruFoldSummary {
+                        fold_index: 0,
+                        slice_seq: None,
+                        train_start: dates[0],
+                        train_end: dates[1],
+                        valid_start: None,
+                        valid_end: None,
+                        pred_start: dates[2],
+                        pred_end: dates[3],
+                        train_samples: 1,
+                        valid_samples: 0,
+                        pred_samples: 2,
+                        pool: None,
+                        seeds: vec![],
+                    }],
+                    oos_predicted_cells: 2,
+                    created_at: String::new(),
+                })
+                .unwrap();
+        }
+        let rec = submit().unwrap();
+        let req_json: String = manager
+            .db_pool()
+            .read()
+            .query_row(
+                "SELECT request_json FROM factor_eval_tasks WHERE task_id = ?1",
+                [rec.task_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let parsed: FactorCorrSpec = serde_json::from_str(&req_json).unwrap();
+        assert_eq!(parsed.factor_hashes[&g1], cont_sha);
+        assert_eq!(parsed.factor_hashes[&g2], cont_sha);
+
+        // Also cover LGBM continuation skip_base_bounds path in submit_factor_corr.
+        let l1 = 903_i64;
+        let l_cfg =
+            serde_json::to_string(&qsuite_factor_types::combine::CombineConfig::default()).unwrap();
+        manager
+            .db_pool()
+            .write_tx(|tx| -> Result<()> {
+                tx.execute(
+                    "INSERT INTO factors(id, market, name, kind, expr_toml, expr_hash, canonical_hash, oriented_canonical_hash, source, created_at, updated_at)
+                     VALUES(?1, 'cn_a', 'lc1', 'lgbm', NULL, 'lc_h1', NULL, NULL, 'combine', '2024-12-30', '2024-12-30')",
+                    [l1],
+                )?;
+                tx.execute(
+                    "INSERT INTO factor_combine_specs(factor_id, train_universe, train_benchmark, train_min_list_days, train_start_date, train_end_date, combine_config_json, input_factors_json, extra_factors_json, model_blob_sha256, folds_json, feature_importance_json, oos_predicted_cells)
+                     VALUES(?1, 'all-stock', '000300.SH', 0, '2024-12-30', '2024-12-31', ?2, '[]', '[]', ?3, '[]', '[]', 2)",
+                    rusqlite::params![l1, l_cfg, base_sha],
+                )?;
+                tx.execute(
+                    "INSERT INTO study_factors(study_id, factor_id, status, origin, added_at, updated_at)
+                     VALUES(?1, ?2, 'accepted', 'seeded', '2024-12-30', '2024-12-30')",
+                    rusqlite::params![study.id, l1],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        fstore
+            .save_segment_combine_model(&qsuite_factor_service::SegmentCombineModelRecord {
+                factor_id: l1,
+                study_id: study.id,
+                segment_seq: 2,
+                input_factors: vec![],
+                extra_factors: vec![],
+                model_blob_sha256: cont_sha.clone(),
+                folds: vec![],
+                oos_predicted_cells: 2,
+                created_at: String::new(),
+            })
+            .unwrap();
+        let lrec = manager
+            .submit_factor_corr(
+                &study.id.to_string(),
+                SubmitFactorCorr {
+                    factor_ids: vec![g1, l1],
+                    segment_seq: Some(2),
+                    against_set_id: None,
+                },
+            )
+            .unwrap();
+        let lreq_json: String = manager
+            .db_pool()
+            .read()
+            .query_row(
+                "SELECT request_json FROM factor_eval_tasks WHERE task_id = ?1",
+                [lrec.task_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let lparsed: FactorCorrSpec = serde_json::from_str(&lreq_json).unwrap();
+        assert_eq!(lparsed.factor_hashes[&l1], cont_sha);
     }
 }

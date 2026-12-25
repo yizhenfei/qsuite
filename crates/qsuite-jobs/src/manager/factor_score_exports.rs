@@ -1,7 +1,7 @@
 use super::*;
 use crate::cluster::WorkloadId;
 use chrono::TimeDelta;
-use qsuite_factor_service::{FactorDetail, FactorKind};
+use qsuite_factor_service::FactorKind;
 use qsuite_storage::{
     blobs::{put_blob, read_blob},
     tasks::{TaskKind, TaskPriority, TaskStore},
@@ -133,19 +133,18 @@ fn is_expired(expires_at: &str) -> bool {
         .unwrap_or(true)
 }
 
-pub(super) fn factor_version_hash(detail: &FactorDetail) -> Result<String> {
-    match detail.factor.kind {
-        FactorKind::Expr => Ok(detail.factor.expr_hash.clone()),
-        FactorKind::Lgbm | FactorKind::Linear => detail
-            .lgbm_spec
-            .as_ref()
-            .map(|s| s.model_blob_sha256.to_ascii_lowercase())
-            .ok_or_else(|| JobsError::Invalid("missing combine specification".into())),
-        FactorKind::Gru => detail
-            .gru_spec
-            .as_ref()
-            .map(|s| s.model_blob_sha256.to_ascii_lowercase())
-            .ok_or_else(|| JobsError::Invalid("missing GRU specification".into())),
+pub(super) fn source_spec_version_hash(
+    spec: &qsuite_factor_types::FactorSourceSpec,
+    expr_hash: &str,
+) -> String {
+    match spec {
+        qsuite_factor_types::FactorSourceSpec::Expr { .. } => expr_hash.to_owned(),
+        qsuite_factor_types::FactorSourceSpec::Combine {
+            model_blob_sha256, ..
+        }
+        | qsuite_factor_types::FactorSourceSpec::Gru {
+            model_blob_sha256, ..
+        } => model_blob_sha256.as_str().to_ascii_lowercase(),
     }
 }
 
@@ -297,7 +296,10 @@ impl JobManager {
             .find(|s| s.seq == segment_seq)
             .ok_or_else(|| JobsError::Invalid(format!("segment {segment_seq} not found")))?;
         let detail = store.get_factor_detail_in_study(Some(study.id), &input.factor)?;
-        let version_hash = factor_version_hash(&detail)?;
+        let source_spec = store
+            .sync_export()
+            .get_factor_source_spec_for_study_segment(detail.factor.id, study.id, segment_seq)?;
+        let version_hash = source_spec_version_hash(&source_spec, &detail.factor.expr_hash);
 
         // Freeze market manifest and trading calendar
         let market_store = &self.inner.market_data;
@@ -368,6 +370,8 @@ impl JobManager {
         }
 
         // Validate trained model temporal bounds against unlocked segment
+        let is_rolling = study.holdout_policy
+            == qsuite_factor_service::HoldoutCombinePolicy::RollingContinuation;
         match detail.factor.kind {
             FactorKind::Expr => {}
             FactorKind::Lgbm | FactorKind::Linear => {
@@ -375,18 +379,34 @@ impl JobManager {
                     .lgbm_spec
                     .as_ref()
                     .ok_or_else(|| JobsError::Invalid("missing LightGBM specification".into()))?;
-                let train_end = parse_iso_date("lgbm.train_end_date", &spec.train_end_date)?;
-                if spec.folds.is_empty() {
+                let train_seg = store
+                    .factor_combine_train_segment_seq(study.id, detail.factor.id)?
+                    .unwrap_or(1);
+                let folds = if is_rolling && segment_seq > train_seg {
+                    store
+                        .get_segment_combine_model(detail.factor.id, study.id, segment_seq)?
+                        .map(|m| m.folds)
+                        .ok_or_else(|| {
+                            JobsError::Conflict(
+                                "模型尚未完成该样本段的因果续滚评估，请先等待 SegmentEval 完成"
+                                    .into(),
+                            )
+                        })?
+                } else {
+                    let train_end = parse_iso_date("lgbm.train_end_date", &spec.train_end_date)?;
+                    if train_end > seg_max_date {
+                        return Err(JobsError::Conflict(format!(
+                            "LightGBM model trained through {train_end}, exceeding segment {segment_seq} end {seg_max_date}"
+                        )));
+                    }
+                    spec.folds.clone()
+                };
+                if folds.is_empty() {
                     return Err(JobsError::Invalid(
                         "LightGBM model has no verifiable folds".into(),
                     ));
                 }
-                if train_end > seg_max_date {
-                    return Err(JobsError::Conflict(format!(
-                        "LightGBM model trained through {train_end}, exceeding segment {segment_seq} end {seg_max_date}"
-                    )));
-                }
-                for fold in &spec.folds {
+                for fold in &folds {
                     if fold.train_end > seg_max_date
                         || fold.valid_end.is_some_and(|d| d > seg_max_date)
                     {
@@ -396,8 +416,7 @@ impl JobManager {
                         )));
                     }
                 }
-                let earliest_pred = spec
-                    .folds
+                let earliest_pred = folds
                     .iter()
                     .map(|f| f.pred_start)
                     .min()
@@ -413,18 +432,34 @@ impl JobManager {
                     .gru_spec
                     .as_ref()
                     .ok_or_else(|| JobsError::Invalid("missing GRU specification".into()))?;
-                let train_end = parse_iso_date("gru.train_end_date", &spec.train_end_date)?;
-                if spec.folds.is_empty() {
+                let train_seg = store
+                    .factor_gru_train_segment_seq(study.id, detail.factor.id)?
+                    .unwrap_or(1);
+                let folds = if is_rolling && segment_seq > train_seg {
+                    store
+                        .get_segment_gru_model(detail.factor.id, study.id, segment_seq)?
+                        .map(|m| m.folds)
+                        .ok_or_else(|| {
+                            JobsError::Conflict(
+                                "模型尚未完成该样本段的因果续滚评估，请先等待 SegmentEval 完成"
+                                    .into(),
+                            )
+                        })?
+                } else {
+                    let train_end = parse_iso_date("gru.train_end_date", &spec.train_end_date)?;
+                    if train_end > seg_max_date {
+                        return Err(JobsError::Conflict(format!(
+                            "GRU model trained through {train_end}, exceeding segment {segment_seq} end {seg_max_date}"
+                        )));
+                    }
+                    spec.folds.clone()
+                };
+                if folds.is_empty() {
                     return Err(JobsError::Invalid(
                         "GRU model has no verifiable folds".into(),
                     ));
                 }
-                if train_end > seg_max_date {
-                    return Err(JobsError::Conflict(format!(
-                        "GRU model trained through {train_end}, exceeding segment {segment_seq} end {seg_max_date}"
-                    )));
-                }
-                for fold in &spec.folds {
+                for fold in &folds {
                     if fold.train_end > seg_max_date
                         || fold.valid_end.is_some_and(|d| d > seg_max_date)
                     {
@@ -660,39 +695,18 @@ impl JobManager {
                 if segment_seq > study.current_segment_seq {
                     return Err(JobsError::Conflict("segment is not unlocked".into()));
                 }
-                let mut detail =
+                let detail =
                     store.get_factor_detail_in_study(Some(study_id), &factor_id.to_string())?;
-                let actual_hash = factor_version_hash(&detail)?;
+                let source_spec = store
+                    .sync_export()
+                    .get_factor_source_spec_for_study_segment(factor_id, study_id, segment_seq)?;
+                let actual_hash = source_spec_version_hash(&source_spec, &detail.factor.expr_hash);
                 if actual_hash != spec.factor_version_hash {
                     return Err(JobsError::Conflict(
                         "factor version changed after export was queued".into(),
                     ));
                 }
-                if matches!(detail.factor.kind, FactorKind::Lgbm | FactorKind::Linear)
-                    && study.holdout_policy
-                        == qsuite_factor_service::HoldoutCombinePolicy::RollingContinuation
-                {
-                    let train_seg = store
-                        .factor_combine_train_segment_seq(study.id, detail.factor.id)?
-                        .unwrap_or(1);
-                    if segment_seq > train_seg {
-                        let seg_model = store
-                            .get_segment_combine_model(detail.factor.id, study.id, segment_seq)?
-                            .ok_or_else(|| {
-                                JobsError::Conflict(
-                                    "模型尚未完成该样本段的因果续滚评估，请先等待 SegmentEval 完成"
-                                        .into(),
-                                )
-                            })?;
-                        if let Some(ref mut lgbm_spec) = detail.lgbm_spec {
-                            lgbm_spec.input_factors = seg_model.input_factors;
-                            lgbm_spec.extra_factors = seg_model.extra_factors;
-                            lgbm_spec.model_blob_sha256 = seg_model.model_blob_sha256;
-                        }
-                    }
-                }
                 let mut builder = BlobAttachmentBuilder::new();
-                let source_spec = store.sync_export().get_factor_source_spec(factor_id)?;
                 let source =
                     pack_wire_factor_source(source_spec, &m.layout().blobs_dir(), &mut builder)
                         .map_err(|e| JobsError::Invalid(e.to_string()))?;
@@ -805,5 +819,406 @@ impl JobManager {
             return Ok(());
         }
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use qsuite_core::{
+        Board, DailyBar, Decimal, RiskStatus, SecurityInfo, TradeStatus, TradingCalendar,
+    };
+    use qsuite_factor_service::{
+        CreateStudyInput, HoldoutCombinePolicy, PhaseKind, SegmentGruModelRecord,
+        StudyPhaseBinding, StudySegmentInput,
+    };
+    use qsuite_factor_types::gru::{GruFoldSummary, GruTrainConfig};
+    use qsuite_storage::PathSource;
+
+    #[test]
+    fn score_export_requires_and_pins_gru_continuation_model_on_segment_2() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = StorageLayout::new(dir.path().join("home"), PathSource::Cli);
+        layout.ensure_dirs().unwrap();
+        let market = qsuite_store::DataStore::new(layout.market_dir());
+        let dates = [
+            "2024-12-30".parse::<TradeDate>().unwrap(),
+            "2024-12-31".parse().unwrap(),
+            "2025-01-02".parse().unwrap(),
+            "2025-01-03".parse().unwrap(),
+        ];
+        let id = "600000.SH".parse().unwrap();
+        market
+            .publish_trading_calendar(
+                &TradingCalendar::new(
+                    std::iter::once(qsuite_core::CALENDAR_START_DATE)
+                        .chain(dates.iter().copied())
+                        .collect(),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        market
+            .publish_security_info(&[
+                SecurityInfo::index("000300.SH".parse().unwrap(), "Idx", dates[0], None).unwrap(),
+                SecurityInfo::stock(id, Board::Main, "Stock", dates[0], None).unwrap(),
+            ])
+            .unwrap();
+        let mut bars = BTreeMap::<i32, Vec<DailyBar>>::new();
+        for &d in &dates {
+            bars.entry(d.year()).or_default().push(DailyBar {
+                security_id: id,
+                trade_date: d,
+                open: Decimal::from(10),
+                high: Decimal::from(11),
+                low: Decimal::from(9),
+                close: Decimal::from(10),
+                pre_close: Decimal::from(10),
+                volume: 100,
+                amount: Decimal::from(1000),
+                has_price_limit: false,
+                limit_up: Decimal::ZERO,
+                limit_down: Decimal::ZERO,
+                trade_status: TradeStatus::Trading,
+                risk_status: RiskStatus::Normal,
+            });
+        }
+        market.publish_market_tables(&[], &bars, true).unwrap();
+
+        let manager = JobManager::new(JobsConfig::new(layout.clone())).unwrap();
+        let fstore = manager.factor_service();
+        let study = fstore
+            .create_study(CreateStudyInput {
+                market: "cn_a",
+                bar_interval: "1d",
+                fee_bps: 0.0,
+                name: "gru_export_study",
+                description: "",
+                universe: "all-stock",
+                benchmark: "000300.SH",
+                min_list_days: 0,
+                neutralize: "none",
+                exec_price: "open",
+                segments: &[
+                    StudySegmentInput {
+                        name: "s1".into(),
+                        start_date: "2024-12-30".into(),
+                        end_date: Some("2024-12-31".into()),
+                    },
+                    StudySegmentInput {
+                        name: "s2".into(),
+                        start_date: "2025-01-02".into(),
+                        end_date: Some("2025-01-03".into()),
+                    },
+                ],
+                phases: &[
+                    StudyPhaseBinding {
+                        phase_kind: PhaseKind::FactorScreening,
+                        segment_seq: 1,
+                    },
+                    StudyPhaseBinding {
+                        phase_kind: PhaseKind::HoldoutAudit,
+                        segment_seq: 2,
+                    },
+                ],
+                ignore_discovery_watermark: false,
+                holdout_policy: HoldoutCombinePolicy::RollingContinuation,
+                set_default: true,
+            })
+            .unwrap();
+        let base_sha = "a".repeat(64);
+        let cont_sha = "b".repeat(64);
+        let gru_cfg = serde_json::to_string(&GruTrainConfig::default()).unwrap();
+        let gru_id = 701_i64;
+        manager
+            .db_pool()
+            .write_tx(|tx| -> Result<()> {
+                tx.execute(
+                    "INSERT INTO factors(id, market, name, kind, expr_toml, expr_hash, canonical_hash, oriented_canonical_hash, source, created_at, updated_at)
+                     VALUES(?1, 'cn_a', 'gru_exp', 'gru', NULL, 'gru_hash_701', NULL, NULL, 'gru', '2024-12-30', '2024-12-30')",
+                    [gru_id],
+                )?;
+                tx.execute(
+                    "INSERT INTO factor_gru_specs(factor_id, train_universe, train_benchmark, train_min_list_days, train_start_date, train_end_date, gru_config_json, extra_factors_json, model_blob_sha256, folds_json, oos_predicted_cells, factor_set_id)
+                     VALUES(?1, 'all-stock', '000300.SH', 0, '2024-12-30', '2024-12-31', ?2, '[]', ?3, '[]', 2, NULL)",
+                    rusqlite::params![gru_id, gru_cfg, base_sha],
+                )?;
+                tx.execute(
+                    "INSERT INTO study_factors(study_id, factor_id, status, origin, added_at, updated_at)
+                     VALUES(?1, ?2, 'accepted', 'seeded', '2024-12-30', '2024-12-30')",
+                    rusqlite::params![study.id, gru_id],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        fstore.advance_study(&study.id.to_string()).unwrap();
+
+        let submit = || {
+            manager.submit_factor_score_export(
+                &study.id.to_string(),
+                SubmitFactorScoreExport {
+                    factor: gru_id.to_string(),
+                    segment_seq: Some(2),
+                    start_date: None,
+                    end_date: None,
+                    top_k: 1,
+                    bottom_k: 0,
+                    format: ExportScoreFormat::Csv,
+                },
+            )
+        };
+        assert!(matches!(submit(), Err(JobsError::Conflict(_))));
+
+        fstore
+            .save_segment_gru_model(&SegmentGruModelRecord {
+                factor_id: gru_id,
+                study_id: study.id,
+                segment_seq: 2,
+                extra_factors: vec![],
+                model_blob_sha256: cont_sha.clone(),
+                folds: vec![GruFoldSummary {
+                    fold_index: 0,
+                    slice_seq: None,
+                    train_start: dates[0],
+                    train_end: dates[1],
+                    valid_start: None,
+                    valid_end: None,
+                    pred_start: dates[2],
+                    pred_end: dates[3],
+                    train_samples: 1,
+                    valid_samples: 0,
+                    pred_samples: 2,
+                    pool: None,
+                    seeds: vec![],
+                }],
+                oos_predicted_cells: 2,
+                created_at: String::new(),
+            })
+            .unwrap();
+        let rec = submit().unwrap();
+        let req_json: String = manager
+            .db_pool()
+            .read()
+            .query_row(
+                "SELECT request_json FROM factor_eval_tasks WHERE task_id = ?1",
+                [rec.task_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let parsed: FactorScoreExportSpec = serde_json::from_str(&req_json).unwrap();
+        assert_eq!(parsed.factor_version_hash, cont_sha);
+
+        // Also cover LGBM continuation Conflict + pinned export on segment 2.
+        let lgbm_id = 702_i64;
+        let lgbm_base = "c".repeat(64);
+        let lgbm_cont = "d".repeat(64);
+        let lgbm_cfg =
+            serde_json::to_string(&qsuite_factor_types::combine::CombineConfig::default()).unwrap();
+        manager
+            .db_pool()
+            .write_tx(|tx| -> Result<()> {
+                tx.execute(
+                    "INSERT INTO factors(id, market, name, kind, expr_toml, expr_hash, canonical_hash, oriented_canonical_hash, source, created_at, updated_at)
+                     VALUES(?1, 'cn_a', 'lgbm_exp', 'lgbm', NULL, 'lgbm_hash_702', NULL, NULL, 'combine', '2024-12-30', '2024-12-30')",
+                    [lgbm_id],
+                )?;
+                tx.execute(
+                    "INSERT INTO factor_combine_specs(factor_id, train_universe, train_benchmark, train_min_list_days, train_start_date, train_end_date, combine_config_json, input_factors_json, extra_factors_json, model_blob_sha256, folds_json, feature_importance_json, oos_predicted_cells)
+                     VALUES(?1, 'all-stock', '000300.SH', 0, '2024-12-30', '2024-12-31', ?2, '[]', '[]', ?3, '[]', '[]', 2)",
+                    rusqlite::params![lgbm_id, lgbm_cfg, lgbm_base],
+                )?;
+                tx.execute(
+                    "INSERT INTO study_factors(study_id, factor_id, status, origin, added_at, updated_at)
+                     VALUES(?1, ?2, 'accepted', 'seeded', '2024-12-30', '2024-12-30')",
+                    rusqlite::params![study.id, lgbm_id],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let submit_lgbm = || {
+            manager.submit_factor_score_export(
+                &study.id.to_string(),
+                SubmitFactorScoreExport {
+                    factor: lgbm_id.to_string(),
+                    segment_seq: Some(2),
+                    start_date: None,
+                    end_date: None,
+                    top_k: 1,
+                    bottom_k: 0,
+                    format: ExportScoreFormat::Csv,
+                },
+            )
+        };
+        assert!(matches!(submit_lgbm(), Err(JobsError::Conflict(_))));
+        fstore
+            .save_segment_combine_model(&qsuite_factor_service::SegmentCombineModelRecord {
+                factor_id: lgbm_id,
+                study_id: study.id,
+                segment_seq: 2,
+                input_factors: vec![],
+                extra_factors: vec![],
+                model_blob_sha256: lgbm_cont.clone(),
+                folds: vec![qsuite_factor_types::combine::FoldSummary {
+                    fold_index: 0,
+                    train_start: dates[0],
+                    train_end: dates[1],
+                    valid_start: None,
+                    valid_end: None,
+                    pred_start: dates[2],
+                    pred_end: dates[3],
+                    train_samples: 1,
+                    valid_samples: 0,
+                    pred_samples: 2,
+                    pool: None,
+                    iterations_run: 1,
+                    best_iteration: 1,
+                    best_valid_loss: None,
+                    neutralize_fallbacks: 0,
+                    member_best_iterations: vec![],
+                    selected_alpha: None,
+                    active_features: None,
+                    slice_seq: None,
+                }],
+                oos_predicted_cells: 2,
+                created_at: String::new(),
+            })
+            .unwrap();
+        let lgbm_rec = submit_lgbm().unwrap();
+        let lgbm_req_json: String = manager
+            .db_pool()
+            .read()
+            .query_row(
+                "SELECT request_json FROM factor_eval_tasks WHERE task_id = ?1",
+                [lgbm_rec.task_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let parsed_lgbm: FactorScoreExportSpec = serde_json::from_str(&lgbm_req_json).unwrap();
+        assert_eq!(parsed_lgbm.factor_version_hash, lgbm_cont);
+
+        // Segment 1 (non-continuation) rejects LGBM/GRU models whose train_end_date exceeds segment 1 end,
+        // and Segment 2 accepts a valid non-rolling GRU or rejects empty folds.
+        let lgbm_future_id = 704_i64;
+        manager
+            .db_pool()
+            .write_tx(|tx| -> Result<()> {
+                tx.execute(
+                    "INSERT INTO factors(id, market, name, kind, expr_toml, expr_hash, canonical_hash, oriented_canonical_hash, source, created_at, updated_at)
+                     VALUES(?1, 'cn_a', 'lgbm_future', 'lgbm', NULL, 'lgbm_hash_704', NULL, NULL, 'combine', '2024-12-30', '2024-12-30')",
+                    [lgbm_future_id],
+                )?;
+                tx.execute(
+                    "INSERT INTO factor_combine_specs(factor_id, train_universe, train_benchmark, train_min_list_days, train_start_date, train_end_date, combine_config_json, input_factors_json, extra_factors_json, model_blob_sha256, folds_json, feature_importance_json, oos_predicted_cells)
+                     VALUES(?1, 'all-stock', '000300.SH', 0, '2024-12-30', '2025-01-03', ?2, '[]', '[]', ?3, '[]', '[]', 2)",
+                    rusqlite::params![lgbm_future_id, lgbm_cfg, lgbm_base],
+                )?;
+                tx.execute(
+                    "INSERT INTO study_factors(study_id, factor_id, status, origin, added_at, updated_at)
+                     VALUES(?1, ?2, 'accepted', 'seeded', '2024-12-30', '2024-12-30')",
+                    rusqlite::params![study.id, lgbm_future_id],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        assert!(matches!(
+            manager.submit_factor_score_export(
+                &study.id.to_string(),
+                SubmitFactorScoreExport {
+                    factor: lgbm_future_id.to_string(),
+                    segment_seq: Some(1),
+                    start_date: None,
+                    end_date: None,
+                    top_k: 1,
+                    bottom_k: 0,
+                    format: ExportScoreFormat::Csv,
+                },
+            ),
+            Err(JobsError::Conflict(_))
+        ));
+        let gru_future_id = 703_i64;
+        let gru_seg1_folds = serde_json::to_string(&vec![GruFoldSummary {
+            fold_index: 0,
+            slice_seq: None,
+            train_start: dates[0],
+            train_end: dates[1],
+            valid_start: None,
+            valid_end: None,
+            pred_start: dates[0],
+            pred_end: dates[1],
+            train_samples: 1,
+            valid_samples: 0,
+            pred_samples: 1,
+            pool: None,
+            seeds: vec![],
+        }])
+        .unwrap();
+        manager
+            .db_pool()
+            .write_tx(|tx| -> Result<()> {
+                tx.execute(
+                    "INSERT INTO factors(id, market, name, kind, expr_toml, expr_hash, canonical_hash, oriented_canonical_hash, source, created_at, updated_at)
+                     VALUES(?1, 'cn_a', 'gru_future', 'gru', NULL, 'gru_hash_703', NULL, NULL, 'gru', '2024-12-30', '2024-12-30')",
+                    [gru_future_id],
+                )?;
+                tx.execute(
+                    "INSERT INTO factor_gru_specs(factor_id, train_universe, train_benchmark, train_min_list_days, train_start_date, train_end_date, gru_config_json, extra_factors_json, model_blob_sha256, folds_json, oos_predicted_cells, factor_set_id)
+                     VALUES(?1, 'all-stock', '000300.SH', 0, '2024-12-30', '2025-01-03', ?2, '[]', ?3, ?4, 2, NULL)",
+                    rusqlite::params![gru_future_id, gru_cfg, base_sha, gru_seg1_folds],
+                )?;
+                tx.execute(
+                    "INSERT INTO study_factors(study_id, factor_id, status, origin, added_at, updated_at)
+                     VALUES(?1, ?2, 'accepted', 'seeded', '2024-12-30', '2024-12-30')",
+                    rusqlite::params![study.id, gru_future_id],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        assert!(matches!(
+            manager.submit_factor_score_export(
+                &study.id.to_string(),
+                SubmitFactorScoreExport {
+                    factor: gru_future_id.to_string(),
+                    segment_seq: Some(1),
+                    start_date: None,
+                    end_date: None,
+                    top_k: 1,
+                    bottom_k: 0,
+                    format: ExportScoreFormat::Csv,
+                },
+            ),
+            Err(JobsError::Conflict(_))
+        ));
+        // Empty folds on segment 1 (non-continuation) returns Invalid.
+        assert!(matches!(
+            manager.submit_factor_score_export(
+                &study.id.to_string(),
+                SubmitFactorScoreExport {
+                    factor: gru_id.to_string(),
+                    segment_seq: Some(1),
+                    start_date: None,
+                    end_date: None,
+                    top_k: 1,
+                    bottom_k: 0,
+                    format: ExportScoreFormat::Csv,
+                },
+            ),
+            Err(JobsError::Invalid(_))
+        ));
+        // Segment 1 valid LGBM with empty folds returns Invalid (exercises lines 389-402).
+        assert!(matches!(
+            manager.submit_factor_score_export(
+                &study.id.to_string(),
+                SubmitFactorScoreExport {
+                    factor: lgbm_id.to_string(),
+                    segment_seq: Some(1),
+                    start_date: None,
+                    end_date: None,
+                    top_k: 1,
+                    bottom_k: 0,
+                    format: ExportScoreFormat::Csv,
+                },
+            ),
+            Err(JobsError::Invalid(_))
+        ));
     }
 }

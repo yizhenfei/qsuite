@@ -916,6 +916,10 @@ pub struct RunGruTrainRequest {
     pub extra_factors: Vec<WireCombineInputFactor>,
     pub device_preference: DevicePreference,
     pub fingerprint: Option<FingerprintConfig>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub factor_set_slices: Vec<WireFactorSetSlice>,
+    #[serde(default)]
+    pub fold_index_offset: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -950,6 +954,10 @@ pub struct RunGruShardRequest {
     pub fold_start: usize,
     pub fold_end: usize,
     pub total_folds: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub factor_set_slices: Vec<WireFactorSetSlice>,
+    #[serde(default)]
+    pub fold_index_offset: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -993,6 +1001,10 @@ pub struct FinalizeGruRequest {
     pub device_preference: DevicePreference,
     pub fingerprint: Option<FingerprintConfig>,
     pub shards: Vec<WireGruShardPart>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub factor_set_slices: Vec<WireFactorSetSlice>,
+    #[serde(default)]
+    pub fold_index_offset: usize,
     #[serde(skip)]
     pub blobs: Vec<u8>,
 }
@@ -2579,6 +2591,8 @@ fn gru_shard_messages_round_trip_with_binary_attachments() {
             extra_factors: vec![],
             device_preference: DevicePreference::Cpu,
             fingerprint: None,
+            factor_set_slices: vec![],
+            fold_index_offset: 0,
         }),
     };
     let MasterToWorker::Request {
@@ -2622,6 +2636,8 @@ fn gru_shard_messages_round_trip_with_binary_attachments() {
             fold_start: 0,
             fold_end: 4,
             total_folds: 11,
+            factor_set_slices: vec![],
+            fold_index_offset: 0,
         }),
     };
     let MasterToWorker::Request {
@@ -2702,6 +2718,8 @@ fn gru_shard_messages_round_trip_with_binary_attachments() {
                 signal_sha256: signal_sha,
                 signal_blob,
             }],
+            factor_set_slices: vec![],
+            fold_index_offset: 0,
             blobs: blobs.clone(),
         }),
     };
@@ -2725,6 +2743,8 @@ fn gru_device_and_lightgbm_requirements() {
             extra_factors: vec![],
             device_preference,
             fingerprint: None,
+            factor_set_slices: vec![],
+            fold_index_offset: 0,
         })
     };
     let mut caps = WorkerCapabilities::new(false);

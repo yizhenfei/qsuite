@@ -762,7 +762,168 @@ pub(super) fn load_spec(conn: &Connection, id: i64) -> Result<FactorGruSpec> {
     })
 }
 
+fn read_segment_gru_model(row: &rusqlite::Row<'_>) -> Result<SegmentGruModelRecord> {
+    Ok(SegmentGruModelRecord {
+        factor_id: row.get("factor_id")?,
+        study_id: row.get("study_id")?,
+        segment_seq: row.get("segment_seq")?,
+        extra_factors: serde_json::from_str(&row.get::<_, String>("extra_factors_json")?)?,
+        model_blob_sha256: row.get("model_blob_sha256")?,
+        folds: serde_json::from_str(&row.get::<_, String>("folds_json")?)?,
+        oos_predicted_cells: row.get("oos_predicted_cells")?,
+        created_at: row.get("created_at")?,
+    })
+}
+
+pub(super) fn load_segment_gru_model_in(
+    conn: &Connection,
+    factor_id: i64,
+    study_id: i64,
+    segment_seq: i32,
+) -> Result<Option<SegmentGruModelRecord>> {
+    let mut stmt = conn.prepare(
+        "SELECT * FROM factor_gru_segment_models
+         WHERE factor_id = ?1 AND study_id = ?2 AND segment_seq = ?3",
+    )?;
+    let mut rows = stmt.query(params![factor_id, study_id, segment_seq])?;
+    rows.next()?.map(read_segment_gru_model).transpose()
+}
+
+pub(super) fn factor_gru_train_segment_seq_in(
+    conn: &Connection,
+    study_id: i64,
+    factor_id: i64,
+) -> Result<Option<i32>> {
+    let from_run: Option<i32> = conn
+        .query_row(
+            "SELECT r.segment_seq
+             FROM gru_mining_attempts a
+             JOIN gru_mining_runs r ON r.task_id = a.run_id
+             WHERE r.study_id = ?1 AND a.factor_id = ?2 AND a.outcome = 'accepted'
+             ORDER BY r.segment_seq ASC, r.task_id ASC LIMIT 1",
+            params![study_id, factor_id],
+            |r| r.get(0),
+        )
+        .optional()?
+        .flatten();
+    if from_run.is_some() {
+        return Ok(from_run);
+    }
+    let train_end_date: Option<String> = conn
+        .query_row(
+            "SELECT train_end_date FROM factor_gru_specs WHERE factor_id = ?1",
+            [factor_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(end) = train_end_date.as_deref().filter(|s| !s.is_empty()) {
+        let matched: Option<i32> = conn
+            .query_row(
+                "SELECT seq FROM study_segments
+                 WHERE study_id = ?1 AND (end_date IS NULL OR ?2 <= end_date)
+                 ORDER BY seq ASC LIMIT 1",
+                params![study_id, end],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if matched.is_some() {
+            return Ok(matched);
+        }
+    }
+    Ok(conn
+        .query_row(
+            "SELECT MIN(sse.segment_seq)
+             FROM study_segment_evals sse
+             WHERE sse.study_id = ?1 AND sse.factor_id = ?2
+               AND NOT EXISTS (
+                   SELECT 1 FROM factor_gru_segment_models m
+                   WHERE m.factor_id = sse.factor_id
+                     AND m.study_id = sse.study_id
+                     AND m.segment_seq = sse.segment_seq
+               )",
+            params![study_id, factor_id],
+            |r| r.get::<_, Option<i32>>(0),
+        )?
+        .filter(|&seq| seq >= 1))
+}
+
 impl FactorService {
+    pub fn save_segment_gru_model(&self, rec: &SegmentGruModelRecord) -> Result<()> {
+        validate_sha256(&rec.model_blob_sha256).map_err(|e| InvalidInput(e.to_string()))?;
+        let extra_json = serde_json::to_string(&rec.extra_factors)?;
+        let folds_json = serde_json::to_string(&rec.folds)?;
+        let created_at = if rec.created_at.is_empty() {
+            now()
+        } else {
+            rec.created_at.clone()
+        };
+        self.write_tx(|tx| {
+            tx.execute(
+                "INSERT INTO factor_gru_segment_models (
+                    factor_id, study_id, segment_seq, extra_factors_json,
+                    model_blob_sha256, folds_json, oos_predicted_cells, created_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                 ON CONFLICT(factor_id, study_id, segment_seq) DO UPDATE SET
+                    extra_factors_json = excluded.extra_factors_json,
+                    model_blob_sha256 = excluded.model_blob_sha256,
+                    folds_json = excluded.folds_json,
+                    oos_predicted_cells = excluded.oos_predicted_cells",
+                params![
+                    rec.factor_id,
+                    rec.study_id,
+                    rec.segment_seq,
+                    extra_json,
+                    rec.model_blob_sha256,
+                    folds_json,
+                    rec.oos_predicted_cells,
+                    created_at,
+                ],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn get_segment_gru_model(
+        &self,
+        factor_id: i64,
+        study_id: i64,
+        segment_seq: i32,
+    ) -> Result<Option<SegmentGruModelRecord>> {
+        let Some(conn) = self.open_ro_if_exists()? else {
+            return Ok(None);
+        };
+        load_segment_gru_model_in(&conn, factor_id, study_id, segment_seq)
+    }
+
+    pub fn latest_segment_gru_model_up_to(
+        &self,
+        factor_id: i64,
+        study_id: i64,
+        max_segment_seq: i32,
+    ) -> Result<Option<SegmentGruModelRecord>> {
+        let Some(conn) = self.open_ro_if_exists()? else {
+            return Ok(None);
+        };
+        let mut stmt = conn.prepare(
+            "SELECT * FROM factor_gru_segment_models
+             WHERE factor_id = ?1 AND study_id = ?2 AND segment_seq <= ?3
+             ORDER BY segment_seq DESC LIMIT 1",
+        )?;
+        let mut rows = stmt.query(params![factor_id, study_id, max_segment_seq])?;
+        rows.next()?.map(read_segment_gru_model).transpose()
+    }
+
+    pub fn factor_gru_train_segment_seq(
+        &self,
+        study_id: i64,
+        factor_id: i64,
+    ) -> Result<Option<i32>> {
+        let Some(conn) = self.open_ro_if_exists()? else {
+            return Ok(None);
+        };
+        factor_gru_train_segment_seq_in(&conn, study_id, factor_id)
+    }
+
     pub fn gru_inputs_in(
         tx: &Connection,
         study: &StudyRecord,

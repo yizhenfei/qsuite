@@ -954,6 +954,15 @@ pub fn passes_factor_set_incumbent_hygiene(
             .is_none_or(|min| i.rank_autocorr_1d.is_some_and(|v| v >= min))
         && s.max_autocorr
             .is_none_or(|max| i.rank_autocorr_1d.is_some_and(|v| v <= max))
+        && s.research
+            .bounds(&i.research, i.margin_bps)
+            .filter(|b| matches!(b.field, "corr_size" | "corr_liq" | "corr_vol"))
+            .all(|b| {
+                b.value.is_some_and(|v| {
+                    let v = if b.absolute { v.abs() } else { v };
+                    if b.upper { v <= b.limit } else { v >= b.limit }
+                })
+            })
 }
 
 pub fn sort_factor_set_items_with_ann(

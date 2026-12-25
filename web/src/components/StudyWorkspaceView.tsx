@@ -56,7 +56,7 @@ function Overview({ detail, canSync, syncBusy, hasActiveSync, onSync, onVoid }: 
       <div className="toolbar">
         <span className="muted">
           课题原料池 <span className="mono">{detail.evaluated_expr_count}</span> 个公式因子
-          {(detail.accepted_gru_count ?? 0) > 0 && <> · <span className="mono">{detail.accepted_gru_count}</span> 个纯行情 GRU</>}
+          {(detail.accepted_gru_count ?? 0) > 0 && <> · <span className="mono">{detail.accepted_gru_count}</span> 个 GRU 模型</>}
           {detail.pending_sync_count > 0 && <> · 待同步 <span className="mono">+{detail.pending_sync_count}</span></>}
           {(detail.firewall_blocked_count ?? 0) > 0 && <> · 时间防火墙已过滤 <span className="mono">{detail.firewall_blocked_count}</span> 项</>}
         </span>

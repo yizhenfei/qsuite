@@ -822,6 +822,11 @@ fn jobs_share_the_database_with_factor_and_backtest_stores() {
                     33,
                     qsuite_factor_service::FACTOR_MIGRATIONS[32].name
                 ),
+                (
+                    "factor",
+                    34,
+                    qsuite_factor_service::FACTOR_MIGRATIONS[33].name
+                ),
                 ("jobs", 1, "init_jobs"),
                 ("jobs", 2, "storage_alerts"),
                 ("jobs", 3, "llm_providers_and_models"),
@@ -3712,6 +3717,8 @@ fn v22_jobs_v18_full_upgrade_preserves_tasks_checkpoints_and_dual_track_gru() {
          DROP INDEX IF EXISTS idx_factors_discovery_end;
          DROP INDEX IF EXISTS idx_factor_combine_seg_models_blob;
          DROP TABLE IF EXISTS factor_combine_segment_models;
+         DROP INDEX IF EXISTS idx_factor_gru_seg_models_blob;
+         DROP TABLE IF EXISTS factor_gru_segment_models;
          DROP INDEX IF EXISTS idx_study_factor_set_slices_seg;
          DROP TABLE IF EXISTS study_factor_set_slices;
          ALTER TABLE study_factor_set_items DROP COLUMN active_slices;
@@ -4125,6 +4132,8 @@ fn v30_jobs_v19_to_v32_jobs_v20_arena_migration_lossless() {
              seed_run_id INTEGER REFERENCES study_seed_runs(task_id),
              curation_task_id INTEGER REFERENCES curation_tasks(task_id)
          );
+         DROP INDEX IF EXISTS idx_factor_gru_seg_models_blob;
+         DROP TABLE IF EXISTS factor_gru_segment_models;
          DELETE FROM schema_migrations WHERE (namespace='factor' AND version>=31) OR (namespace='jobs' AND version>=20);
          PRAGMA foreign_keys = ON;",
     )

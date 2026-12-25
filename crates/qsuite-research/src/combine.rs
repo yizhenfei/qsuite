@@ -1020,6 +1020,353 @@ fn ensure_segment_continuation_model(
     Ok(rec)
 }
 
+struct GruContinuationSupplyClear<'a>(&'a mut dyn KernelBackend, ComputeDemandSpec);
+
+impl Drop for GruContinuationSupplyClear<'_> {
+    fn drop(&mut self) {
+        self.0
+            .report_supply_spec("gru_continuation", self.1.clone(), 0, 0);
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "builds segment GRU continuation model by extending rolling slices and concatenating prior and new folds"
+)]
+pub(crate) fn ensure_segment_gru_continuation_model(
+    store: &FactorService,
+    study: &StudyRecord,
+    segment_seq: i32,
+    factor: &FactorRecord,
+    spec: &FactorGruSpec,
+    backend: &mut dyn KernelBackend,
+    blobs_dir: &Path,
+    stop: &AtomicBool,
+) -> Result<SegmentGruModelRecord> {
+    if let Some(existing) = store.get_segment_gru_model(factor.id, study.id, segment_seq)? {
+        return Ok(existing);
+    }
+    let mut wire_slices: Vec<WireFactorSetSlice> = Vec::new();
+    let mut slice_records: Vec<FactorSetSliceRecord> = Vec::new();
+    if let Some(set_id) = spec.factor_set_id {
+        let fs = store.get_study_factor_set(Some(&study.id.to_string()), set_id)?;
+        if fs.set.spec.is_rolling() {
+            slice_records = crate::factor_sets::extend_rolling_factor_set_slices(
+                store,
+                study.id,
+                set_id,
+                segment_seq,
+                backend,
+                Some(stop),
+            )?;
+            wire_slices = slice_records
+                .iter()
+                .map(|s| {
+                    Ok(WireFactorSetSlice {
+                        slice_seq: s.slice_seq,
+                        effective_date: parse_stored(s.effective_date.clone())?,
+                        factor_ids: s.factor_ids.clone(),
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?;
+        }
+    }
+    let (prev_extra, prev_sha, prev_folds, prev_cells) = if let Some(prev) =
+        store.latest_segment_gru_model_up_to(factor.id, study.id, segment_seq - 1)?
+    {
+        (
+            prev.extra_factors,
+            prev.model_blob_sha256,
+            prev.folds,
+            prev.oos_predicted_cells,
+        )
+    } else {
+        (
+            spec.extra_factors.clone(),
+            spec.model_blob_sha256.clone(),
+            spec.folds.clone(),
+            spec.oos_predicted_cells,
+        )
+    };
+    let prev_bytes = read_blob(blobs_dir, &prev_sha)?;
+    qsuite_worker_proto::verify_blob_sha256(&prev_bytes, &prev_sha).map_err(combine_error)?;
+    let mut prev_models = qsuite_factor_types::gru::decode_gru_models_blob(&prev_bytes)
+        .map_err(|e| FactorServiceError::Storage(e.to_string()))?;
+    let mut new_extra = prev_extra.clone();
+    let mut known_ids: std::collections::BTreeSet<i64> =
+        new_extra.iter().filter_map(|f| f.id).collect();
+    if !slice_records.is_empty() {
+        let mut extra_needed = Vec::new();
+        for s in &slice_records {
+            for &fid in &s.factor_ids {
+                if known_ids.insert(fid) {
+                    extra_needed.push(fid);
+                }
+            }
+        }
+        for fid in extra_needed {
+            let rec = store.get_factor_in_study(Some(study.id), &fid.to_string())?;
+            let expr_toml = rec.expr_toml.ok_or_else(|| {
+                FactorServiceError::InvalidInput(format!("factor #{fid} missing expr_toml"))
+            })?;
+            let checked = qsuite_factor::check_factor(
+                &qsuite_factor::FactorSpec::parse_toml(&expr_toml)
+                    .map_err(FactorServiceError::Factor)?,
+            )
+            .map_err(FactorServiceError::Factor)?;
+            new_extra.push(GruExtraFactorSnapshot {
+                id: Some(rec.id),
+                name: rec.name.unwrap_or_else(|| format!("#{fid}")),
+                expr_hash: rec.expr_hash,
+                expr_toml,
+                warmup_days: checked.warmup_days,
+            });
+        }
+    }
+    if new_extra.len() != prev_extra.len() {
+        let prev_indices: Vec<u16> = (0..prev_extra.len())
+            .map(|i| u16::try_from(i).map_err(|_| invalid("GRU extra factor index exceeds u16")))
+            .collect::<Result<Vec<_>>>()?;
+        for model in &mut prev_models {
+            if model.active_extra_indices.is_none() {
+                model.active_extra_indices = Some(prev_indices.clone());
+            }
+        }
+    }
+    let mut train_eval = segment_template(study, segment_seq)?;
+    train_eval.universe = parse_stored(spec.train_universe.clone())?;
+    train_eval.benchmark = Some(parse_stored(spec.train_benchmark.clone())?);
+    train_eval.min_list_days = spec.train_min_list_days;
+    let mut train_cfg = spec.gru_config.clone();
+    train_cfg.gru.device = qsuite_factor_types::gru::DevicePreference::Auto;
+    let extra_wire = crate::gru::inputs(&new_extra);
+    let fold_offset = prev_folds.len();
+    let single_req = qsuite_worker_proto::RunGruTrainRequest {
+        eval: train_eval.clone(),
+        gru_config: train_cfg.clone(),
+        extra_factors: extra_wire.clone(),
+        device_preference: qsuite_factor_types::gru::DevicePreference::Auto,
+        fingerprint: None,
+        factor_set_slices: wire_slices.clone(),
+        fold_index_offset: fold_offset,
+    };
+    let demand_spec = ComputeDemandSpec {
+        kind: ComputeKind::RunGruTrain,
+        requires_lightgbm: false,
+        required_gru_backend: None,
+        required_target_abi: None,
+        min_memory_mb: 0,
+    };
+    let units = ComputeRequest::RunGruTrain(single_req.clone())
+        .estimated_units()
+        .max(1);
+    backend.report_supply_spec("gru_continuation", demand_spec.clone(), units, units);
+    let _supply_clear = GruContinuationSupplyClear(backend, demand_spec);
+    let seeds = train_cfg.gru.seeds.len().max(1);
+    let epochs = train_cfg.gru.epochs.max(1);
+    let estimated_folds = units / seeds;
+    let out = if estimated_folds >= crate::gru::MIN_GRU_SHARD_FOLDS {
+        let prep_res = _supply_clear
+            .0
+            .execute_request(ComputeRequest::PrepareGru(single_req.clone()), stop);
+        let ComputeResponse::GruPrepared(prep) = prep_res.map_err(crate::gru::gru_proto_error)?
+        else {
+            return Err(invalid("expected GruPrepared for continuation"));
+        };
+        let shard_ranges = crate::gru::plan_gru_shards(prep.total_folds, seeds, epochs);
+        if shard_ranges.len() > 1 {
+            let mut source = crate::gru::GruShardSource {
+                eval: train_eval.clone(),
+                gru_config: train_cfg.clone(),
+                extra_factors: extra_wire.clone(),
+                device_preference: qsuite_factor_types::gru::DevicePreference::Auto,
+                factor_set_slices: wire_slices.clone(),
+                fold_index_offset: fold_offset,
+                all_ranges: shard_ranges.clone(),
+                pending_indices: (0..shard_ranges.len()).collect(),
+                total_folds: prep.total_folds,
+                seeds,
+            };
+            let mut parts: Vec<Option<qsuite_worker_proto::WireGruShardPart>> =
+                vec![None; shard_ranges.len()];
+            let mut shard_blobs: Vec<u8> = Vec::new();
+            let mut shard_err: Option<ProtoError> = None;
+            let stream_res = _supply_clear.0.execute_request_stream(
+                RequestStream::Ordered {
+                    source: &mut source,
+                    on_progress: None,
+                },
+                stop,
+                &mut |_b, range, res| {
+                    let s = match res {
+                        Ok(ComputeResponse::GruShardCompleted(s)) => s,
+                        Ok(_) => {
+                            shard_err = Some(ProtoError::Invalid("expected GruShardCompleted"));
+                            return Ok(StreamDecision::Stop);
+                        }
+                        Err(ProtoError::Cancelled) => return Err(ProtoError::Cancelled),
+                        Err(err) => {
+                            shard_err = Some(err);
+                            return Ok(StreamDecision::Stop);
+                        }
+                    };
+                    let orig_idx = range.start;
+                    let expected = &shard_ranges[orig_idx];
+                    if s.fold_start != expected.start || s.fold_end != expected.end {
+                        shard_err =
+                            Some(ProtoError::Invalid("GRU continuation shard range mismatch"));
+                        return Ok(StreamDecision::Stop);
+                    }
+                    let model_bytes = s.model_blob.bytes(&s.blobs)?;
+                    let signal_bytes = s.signal_blob.bytes(&s.blobs)?;
+                    qsuite_worker_proto::verify_blob_sha256(model_bytes, &s.model_sha256)?;
+                    qsuite_worker_proto::verify_blob_sha256(signal_bytes, &s.signal_sha256)?;
+                    let next_total = shard_blobs
+                        .len()
+                        .saturating_add(model_bytes.len())
+                        .saturating_add(signal_bytes.len());
+                    if next_total > crate::gru::FINALIZE_BLOB_BUDGET {
+                        shard_err = Some(ProtoError::TooLarge);
+                        return Ok(StreamDecision::Stop);
+                    }
+                    let model_offset =
+                        u32::try_from(shard_blobs.len()).map_err(|_| ProtoError::TooLarge)?;
+                    let model_len =
+                        u32::try_from(model_bytes.len()).map_err(|_| ProtoError::TooLarge)?;
+                    shard_blobs.extend_from_slice(model_bytes);
+                    let signal_offset =
+                        u32::try_from(shard_blobs.len()).map_err(|_| ProtoError::TooLarge)?;
+                    let signal_len =
+                        u32::try_from(signal_bytes.len()).map_err(|_| ProtoError::TooLarge)?;
+                    shard_blobs.extend_from_slice(signal_bytes);
+                    parts[orig_idx] = Some(qsuite_worker_proto::WireGruShardPart {
+                        fold_start: s.fold_start,
+                        fold_end: s.fold_end,
+                        oos_row_start: s.oos_row_start,
+                        oos_row_end: s.oos_row_end,
+                        securities_count: s.securities_count,
+                        oos_predicted_cells: s.oos_predicted_cells,
+                        folds: s.folds,
+                        model_sha256: s.model_sha256,
+                        model_blob: qsuite_worker_proto::BlobRef {
+                            offset: model_offset,
+                            len: model_len,
+                        },
+                        signal_sha256: s.signal_sha256,
+                        signal_blob: qsuite_worker_proto::BlobRef {
+                            offset: signal_offset,
+                            len: signal_len,
+                        },
+                    });
+                    Ok(StreamDecision::Continue)
+                },
+            );
+            stream_res.map_err(crate::gru::gru_proto_error)?;
+            if let Some(err) = shard_err {
+                return Err(crate::gru::gru_proto_error(err));
+            }
+            let ordered_parts = parts
+                .into_iter()
+                .map(|p| p.ok_or_else(|| invalid("missing GRU continuation shard")))
+                .collect::<Result<Vec<_>>>()?;
+            let fin_req = ComputeRequest::FinalizeGru(qsuite_worker_proto::FinalizeGruRequest {
+                eval: train_eval.clone(),
+                gru_config: train_cfg,
+                extra_factors: extra_wire,
+                device_preference: qsuite_factor_types::gru::DevicePreference::Auto,
+                fingerprint: None,
+                shards: ordered_parts,
+                factor_set_slices: wire_slices,
+                fold_index_offset: fold_offset,
+                blobs: shard_blobs,
+            });
+            let fin_res = _supply_clear.0.execute_request(fin_req, stop);
+            let ComputeResponse::RunGruTrain(out) = fin_res.map_err(crate::gru::gru_proto_error)?
+            else {
+                return Err(invalid("expected RunGruTrain for continuation finalize"));
+            };
+            *out
+        } else {
+            let res = _supply_clear.0.execute_request_with_progress(
+                ComputeRequest::RunGruTrain(single_req),
+                stop,
+                None,
+            );
+            let ComputeResponse::RunGruTrain(out) = res.map_err(crate::gru::gru_proto_error)?
+            else {
+                return Err(invalid("expected RunGruTrain for continuation"));
+            };
+            *out
+        }
+    } else {
+        let res = _supply_clear.0.execute_request_with_progress(
+            ComputeRequest::RunGruTrain(single_req),
+            stop,
+            None,
+        );
+        let ComputeResponse::RunGruTrain(out) = res.map_err(crate::gru::gru_proto_error)? else {
+            return Err(invalid("expected RunGruTrain for continuation"));
+        };
+        *out
+    };
+    let new_model_bytes = out
+        .model_blob
+        .bytes(&out.blobs)
+        .map_err(crate::gru::gru_proto_error)?;
+    qsuite_worker_proto::verify_blob_sha256(new_model_bytes, &out.model_sha256)
+        .map_err(crate::gru::gru_proto_error)?;
+    let new_models = qsuite_factor_types::gru::decode_gru_models_blob(new_model_bytes)
+        .map_err(|e| FactorServiceError::Storage(e.to_string()))?;
+    if out.folds.is_empty() {
+        return Err(invalid("GRU continuation produced no folds"));
+    }
+    for (offset, fold) in out.folds.iter().enumerate() {
+        let monotone = if offset == 0 {
+            prev_folds
+                .last()
+                .is_none_or(|prev| fold.pred_start >= prev.pred_start)
+        } else {
+            fold.pred_start >= out.folds[offset - 1].pred_start
+        };
+        if fold.fold_index != fold_offset + offset
+            || fold.train_end >= fold.pred_start
+            || fold.valid_end.is_some_and(|v| v >= fold.pred_start)
+            || fold.pred_end < train_eval.start
+            || !monotone
+        {
+            return Err(invalid(format!(
+                "GRU continuation fold failed causality check: idx={} expected={} train_end={} valid_end={:?} pred_start={} pred_end={} seg_start={}",
+                fold.fold_index,
+                fold_offset + offset,
+                fold.train_end,
+                fold.valid_end,
+                fold.pred_start,
+                fold.pred_end,
+                train_eval.start
+            )));
+        }
+    }
+    let mut combined_models = prev_models;
+    combined_models.extend(new_models);
+    let mut combined_folds = prev_folds;
+    combined_folds.extend(out.folds);
+    let combined_bytes =
+        qsuite_factor_types::gru::encode_gru_models_blob(&combined_models).map_err(invalid)?;
+    let combined_sha = put_blob(blobs_dir, &combined_bytes)?;
+    let rec = SegmentGruModelRecord {
+        factor_id: factor.id,
+        study_id: study.id,
+        segment_seq,
+        extra_factors: new_extra,
+        model_blob_sha256: combined_sha,
+        folds: combined_folds,
+        oos_predicted_cells: prev_cells.saturating_add(out.oos_predicted_cells),
+        created_at: String::new(),
+    };
+    store.save_segment_gru_model(&rec)?;
+    Ok(rec)
+}
+
 pub(super) fn evaluate_accepted_lgbm_on_segment_with_backend(
     store: &FactorService,
     study_id: i64,
@@ -1159,9 +1506,39 @@ pub(super) fn evaluate_frozen_lgbm_on_segment_with_backend(
             cfg.booksize = locked.booksize;
             cfg.ic_horizon = locked.ic_horizon;
         }
+        let train_seg = store
+            .factor_gru_train_segment_seq(study_id, factor.id)?
+            .unwrap_or(1);
         let mut blobs = Vec::new();
-        let source = crate::gru::archived_source(spec, factor.expr_hash, blobs_dir, &mut blobs)
-            .map_err(|e| invalid(e.to_string()))?;
+        let source = if study.holdout_policy == HoldoutCombinePolicy::RollingContinuation
+            && segment_seq > train_seg
+        {
+            let seg_model = ensure_segment_gru_continuation_model(
+                store,
+                &study,
+                segment_seq,
+                &factor,
+                &spec,
+                backend,
+                blobs_dir,
+                stop,
+            )?;
+            crate::gru::archived_source_for_model(
+                spec.train_universe,
+                spec.train_benchmark,
+                spec.train_min_list_days,
+                spec.gru_config,
+                seg_model.extra_factors,
+                seg_model.model_blob_sha256,
+                factor.expr_hash,
+                blobs_dir,
+                &mut blobs,
+            )
+            .map_err(|e| invalid(e.to_string()))?
+        } else {
+            crate::gru::archived_source(spec, factor.expr_hash, blobs_dir, &mut blobs)
+                .map_err(|e| invalid(e.to_string()))?
+        };
         let req = ComputeRequest::EvalGru(qsuite_worker_proto::EvalGruRequest {
             eval: cfg,
             fp: Default::default(),

@@ -700,7 +700,7 @@ impl JobManager {
 
         let mut segment_eval_task_id = None;
         let mut model_enqueued = 0usize;
-        if include_models && study.phase_segment_seq(PhaseKind::FactorCombine).is_some() {
+        if include_models {
             let pending_lgbm = store
                 .pending_lgbm_evaluations(study.id, holdout_seq)?
                 .1
@@ -1148,58 +1148,18 @@ impl JobManager {
                 let eval_config = spec
                     .eval_config
                     .ok_or_else(|| JobsError::Invalid("missing factor eval config".into()))?;
-                let request = match factor.kind {
-                    FactorKind::Gru => {
-                        let detail = if mining_arena_id.is_some() {
-                            store.get_global_factor_detail(&factor_id.to_string())?
-                        } else {
-                            store.get_factor_detail_in_study(study_id, &factor_id.to_string())?
-                        };
-                        let gru_spec = detail.gru_spec.ok_or_else(|| {
-                            JobsError::Invalid("missing GRU specification".into())
-                        })?;
-                        let mut blobs = Vec::new();
-                        let source = qsuite_research::gru::archived_source(
-                            gru_spec,
-                            factor.expr_hash,
-                            &m.layout().blobs_dir(),
-                            &mut blobs,
-                        )?;
-                        ComputeRequest::EvalGru(EvalGruRequest {
-                            eval: eval_config,
-                            fp: Default::default(),
-                            task: GruEvalTask::Evaluate(Box::new(source)),
-                            blobs,
-                        })
-                    }
-                    FactorKind::Lgbm | FactorKind::Linear => {
-                        let detail = if mining_arena_id.is_some() {
-                            store.get_global_factor_detail(&factor_id.to_string())?
-                        } else {
-                            store.get_factor_detail_in_study(study_id, &factor_id.to_string())?
-                        };
-                        let lgbm_spec = detail.lgbm_spec.ok_or_else(|| {
-                            JobsError::Invalid("missing LightGBM specification".into())
-                        })?;
-                        qsuite_research::lgbm_eval_request(
-                            lgbm_spec,
-                            factor.expr_hash,
-                            eval_config,
-                            &m.layout().blobs_dir(),
-                        )?
-                    }
-                    FactorKind::Expr => {
-                        let expr_toml = factor.expr_toml.ok_or_else(|| {
-                            JobsError::Invalid("expression factor missing expr_toml".into())
-                        })?;
-                        ComputeRequest::EvalSingleFactor(Box::new(EvalSingleFactorRequest {
-                            spec_toml: expr_toml,
-                            params: spec.effective_params,
-                            eval_config,
-                            include_series: spec.include_series,
-                        }))
-                    }
-                };
+                let request = build_factor_eval_request(
+                    &store,
+                    &m.layout().blobs_dir(),
+                    &factor,
+                    factor_id,
+                    study_id,
+                    segment_seq,
+                    mining_arena_id,
+                    eval_config,
+                    spec.effective_params,
+                    spec.include_series,
+                )?;
                 let mut report = m.with_backend(
                     WorkloadId::FactorEval(task_id as u64),
                     rx,
@@ -1305,6 +1265,133 @@ impl JobManager {
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "builds segment-aware ComputeRequest for single-factor, combine, and GRU evaluations"
+)]
+fn build_factor_eval_request(
+    store: &FactorService,
+    blobs_dir: &std::path::Path,
+    factor: &qsuite_factor_service::FactorRecord,
+    factor_id: i64,
+    study_id: Option<i64>,
+    segment_seq: Option<i32>,
+    mining_arena_id: Option<i64>,
+    eval_config: EvalConfig,
+    effective_params: BTreeMap<String, String>,
+    include_series: bool,
+) -> Result<ComputeRequest> {
+    match factor.kind {
+        FactorKind::Gru => {
+            let mut builder = qsuite_worker_proto::BlobAttachmentBuilder::new();
+            let source_spec = if let (Some(sid), Some(seq)) = (study_id, segment_seq) {
+                store
+                    .sync_export()
+                    .get_factor_source_spec_for_study_segment(factor_id, sid, seq)?
+            } else {
+                store.sync_export().get_factor_source_spec(factor_id)?
+            };
+            let source =
+                qsuite_worker_proto::pack_wire_factor_source(source_spec, blobs_dir, &mut builder)
+                    .map_err(|e| JobsError::Invalid(e.to_string()))?;
+            Ok(ComputeRequest::EvalGru(EvalGruRequest {
+                eval: eval_config,
+                fp: Default::default(),
+                task: GruEvalTask::Evaluate(Box::new(source)),
+                blobs: builder.into_bytes(),
+            }))
+        }
+        FactorKind::Lgbm | FactorKind::Linear => {
+            if let (Some(sid), Some(seq)) = (study_id, segment_seq) {
+                let source_spec = store
+                    .sync_export()
+                    .get_factor_source_spec_for_study_segment(factor_id, sid, seq)?;
+                let mut builder = qsuite_worker_proto::BlobAttachmentBuilder::new();
+                let source = qsuite_worker_proto::pack_wire_factor_source(
+                    source_spec,
+                    blobs_dir,
+                    &mut builder,
+                )
+                .map_err(|e| JobsError::Invalid(e.to_string()))?;
+                let qsuite_worker_proto::WireFactorSource::Combine {
+                    model_kind,
+                    preprocess,
+                    sampling,
+                    signal_ema_halflife,
+                    winsor_clip_sigma,
+                    input_exprs,
+                    extra_exprs,
+                    ts_norm_window,
+                    ts_zscore_col_indices,
+                    model_sha256,
+                    model_blob,
+                    ..
+                } = source
+                else {
+                    return Err(JobsError::Invalid(
+                        "expected Combine source specification".into(),
+                    ));
+                };
+                let to_wire = |expr_toml: String| qsuite_worker_proto::WireCombineInputFactor {
+                    id: None,
+                    name: String::new(),
+                    expr_toml,
+                };
+                Ok(ComputeRequest::EvalCombine(
+                    qsuite_worker_proto::EvalCombineRequest {
+                        segment_start: eval_config.start,
+                        segment_end: eval_config.end,
+                        eval_template: eval_config,
+                        factor_expr_hash: factor.expr_hash.clone(),
+                        model_kind,
+                        preprocess,
+                        sampling,
+                        signal_ema_halflife,
+                        winsor_clip_sigma,
+                        ts_norm_window,
+                        ts_zscore_col_indices,
+                        inputs: input_exprs.into_iter().map(to_wire).collect(),
+                        extra_inputs: extra_exprs.into_iter().map(to_wire).collect(),
+                        fold_count: None,
+                        model_sha256,
+                        model_blob,
+                        blobs: builder.into_bytes(),
+                    },
+                ))
+            } else {
+                let detail = if mining_arena_id.is_some() {
+                    store.get_global_factor_detail(&factor_id.to_string())?
+                } else {
+                    store.get_factor_detail_in_study(study_id, &factor_id.to_string())?
+                };
+                let lgbm_spec = detail
+                    .lgbm_spec
+                    .ok_or_else(|| JobsError::Invalid("missing LightGBM specification".into()))?;
+                Ok(qsuite_research::lgbm_eval_request(
+                    lgbm_spec,
+                    factor.expr_hash.clone(),
+                    eval_config,
+                    blobs_dir,
+                )?)
+            }
+        }
+        FactorKind::Expr => {
+            let expr_toml = factor
+                .expr_toml
+                .clone()
+                .ok_or_else(|| JobsError::Invalid("expression factor missing expr_toml".into()))?;
+            Ok(ComputeRequest::EvalSingleFactor(Box::new(
+                EvalSingleFactorRequest {
+                    spec_toml: expr_toml,
+                    params: effective_params,
+                    eval_config,
+                    include_series,
+                },
+            )))
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1364,5 +1451,279 @@ mod tests {
         assert_eq!(crypto.norm_window_bars, Some(360));
         assert_eq!(crypto.z_max, Some(2.5));
         assert_eq!(crypto.exec_price, Some(ExecPriceMode::Vwap));
+    }
+
+    #[test]
+    fn build_factor_eval_request_resolves_segment_gru_and_lgbm_continuation() {
+        use qsuite_factor_service::{
+            CreateStudyInput, HoldoutCombinePolicy, PhaseKind, SegmentCombineModelRecord,
+            SegmentGruModelRecord, StudyPhaseBinding, StudySegmentInput,
+        };
+        use qsuite_factor_types::combine::CombineConfig;
+        use qsuite_factor_types::gru::GruTrainConfig;
+        use qsuite_storage::{PathSource, StorageLayout};
+
+        let dir = tempfile::tempdir().unwrap();
+        let layout = StorageLayout::new(dir.path().join("home"), PathSource::Cli);
+        layout.ensure_dirs().unwrap();
+        let manager = JobManager::new(crate::JobsConfig::new(layout.clone())).unwrap();
+        let fstore = manager.factor_service();
+        let study = fstore
+            .create_study(CreateStudyInput {
+                market: "cn_a",
+                bar_interval: "1d",
+                fee_bps: 0.0,
+                name: "fe_seg_study",
+                description: "",
+                universe: "all-stock",
+                benchmark: "000300.SH",
+                min_list_days: 0,
+                neutralize: "none",
+                exec_price: "open",
+                segments: &[
+                    StudySegmentInput {
+                        name: "s1".into(),
+                        start_date: "2024-01-02".into(),
+                        end_date: Some("2024-12-31".into()),
+                    },
+                    StudySegmentInput {
+                        name: "s2".into(),
+                        start_date: "2025-01-02".into(),
+                        end_date: Some("2025-12-31".into()),
+                    },
+                ],
+                phases: &[
+                    StudyPhaseBinding {
+                        phase_kind: PhaseKind::FactorScreening,
+                        segment_seq: 1,
+                    },
+                    StudyPhaseBinding {
+                        phase_kind: PhaseKind::HoldoutAudit,
+                        segment_seq: 2,
+                    },
+                ],
+                ignore_discovery_watermark: false,
+                holdout_policy: HoldoutCombinePolicy::RollingContinuation,
+                set_default: true,
+            })
+            .unwrap();
+        let blobs_dir = layout.blobs_dir();
+        let g_base = qsuite_storage::blobs::put_blob(&blobs_dir, b"g1").unwrap();
+        let g_seg2 = qsuite_storage::blobs::put_blob(&blobs_dir, b"g2").unwrap();
+        let l_base = qsuite_storage::blobs::put_blob(&blobs_dir, b"l1").unwrap();
+        let l_seg2 = qsuite_storage::blobs::put_blob(&blobs_dir, b"l2").unwrap();
+        let g_cfg = serde_json::to_string(&GruTrainConfig::default()).unwrap();
+        let l_cfg = serde_json::to_string(&CombineConfig::default()).unwrap();
+        let (gru_id, lgbm_id) = (801_i64, 802_i64);
+        manager
+            .db_pool()
+            .write_tx(|tx| -> Result<()> {
+                tx.execute(
+                    "INSERT INTO factors(id, market, name, kind, expr_toml, expr_hash, canonical_hash, oriented_canonical_hash, source, created_at, updated_at)
+                     VALUES(?1, 'cn_a', 'fe_gru', 'gru', NULL, 'fe_gru_h', NULL, NULL, 'gru', '2024-01-01', '2024-01-01')",
+                    [gru_id],
+                )?;
+                tx.execute(
+                    "INSERT INTO factor_gru_specs(factor_id, train_universe, train_benchmark, train_min_list_days, train_start_date, train_end_date, gru_config_json, extra_factors_json, model_blob_sha256, folds_json, oos_predicted_cells, factor_set_id)
+                     VALUES(?1, 'all-stock', '000300.SH', 0, '2024-01-02', '2024-12-31', ?2, '[]', ?3, '[]', 2, NULL)",
+                    rusqlite::params![gru_id, g_cfg, g_base],
+                )?;
+                tx.execute(
+                    "INSERT INTO factors(id, market, name, kind, expr_toml, expr_hash, canonical_hash, oriented_canonical_hash, source, created_at, updated_at)
+                     VALUES(?1, 'cn_a', 'fe_lgbm', 'lgbm', NULL, 'fe_lgbm_h', NULL, NULL, 'combine', '2024-01-01', '2024-01-01')",
+                    [lgbm_id],
+                )?;
+                tx.execute(
+                    "INSERT INTO factor_combine_specs(factor_id, train_universe, train_benchmark, train_min_list_days, train_start_date, train_end_date, combine_config_json, input_factors_json, extra_factors_json, model_blob_sha256, folds_json, feature_importance_json, oos_predicted_cells)
+                     VALUES(?1, 'all-stock', '000300.SH', 0, '2024-01-02', '2024-12-31', ?2, '[]', '[]', ?3, '[]', '[]', 2)",
+                    rusqlite::params![lgbm_id, l_cfg, l_base],
+                )?;
+                for fid in [gru_id, lgbm_id] {
+                    tx.execute(
+                        "INSERT INTO study_factors(study_id, factor_id, status, origin, added_at, updated_at)
+                         VALUES(?1, ?2, 'accepted', 'seeded', '2024-01-01', '2024-01-01')",
+                        rusqlite::params![study.id, fid],
+                    )?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        let eval_cfg = EvalConfig::new("2025-01-02".parse().unwrap());
+        let gru_rec = fstore
+            .get_factor_in_study(Some(study.id), &gru_id.to_string())
+            .unwrap();
+        let lgbm_rec = fstore
+            .get_factor_in_study(Some(study.id), &lgbm_id.to_string())
+            .unwrap();
+
+        // Missing continuation returns Conflict on seg 2.
+        assert!(matches!(
+            build_factor_eval_request(
+                &fstore,
+                &blobs_dir,
+                &gru_rec,
+                gru_id,
+                Some(study.id),
+                Some(2),
+                None,
+                eval_cfg.clone(),
+                BTreeMap::new(),
+                false,
+            ),
+            Err(JobsError::Conflict(_))
+        ));
+
+        fstore
+            .save_segment_gru_model(&SegmentGruModelRecord {
+                factor_id: gru_id,
+                study_id: study.id,
+                segment_seq: 2,
+                extra_factors: vec![],
+                model_blob_sha256: g_seg2.clone(),
+                folds: vec![],
+                oos_predicted_cells: 2,
+                created_at: String::new(),
+            })
+            .unwrap();
+        fstore
+            .save_segment_combine_model(&SegmentCombineModelRecord {
+                factor_id: lgbm_id,
+                study_id: study.id,
+                segment_seq: 2,
+                input_factors: vec![],
+                extra_factors: vec![],
+                model_blob_sha256: l_seg2.clone(),
+                folds: vec![],
+                oos_predicted_cells: 2,
+                created_at: String::new(),
+            })
+            .unwrap();
+
+        let g_req = build_factor_eval_request(
+            &fstore,
+            &blobs_dir,
+            &gru_rec,
+            gru_id,
+            Some(study.id),
+            Some(2),
+            None,
+            eval_cfg.clone(),
+            BTreeMap::new(),
+            false,
+        )
+        .unwrap();
+        match g_req {
+            ComputeRequest::EvalGru(r) => match r.task {
+                GruEvalTask::Evaluate(src) => match *src {
+                    qsuite_worker_proto::WireFactorSource::Gru { model_sha256, .. } => {
+                        assert_eq!(model_sha256, g_seg2);
+                    }
+                    _ => panic!("expected Gru"),
+                },
+                _ => panic!("expected Evaluate"),
+            },
+            _ => panic!("expected EvalGru"),
+        }
+        // Global (no study/segment) GRU path uses base spec.
+        let g_global = build_factor_eval_request(
+            &fstore,
+            &blobs_dir,
+            &gru_rec,
+            gru_id,
+            None,
+            None,
+            None,
+            eval_cfg.clone(),
+            BTreeMap::new(),
+            false,
+        )
+        .unwrap();
+        assert!(matches!(g_global, ComputeRequest::EvalGru(_)));
+
+        let l_req = build_factor_eval_request(
+            &fstore,
+            &blobs_dir,
+            &lgbm_rec,
+            lgbm_id,
+            Some(study.id),
+            Some(2),
+            None,
+            eval_cfg.clone(),
+            BTreeMap::new(),
+            false,
+        )
+        .unwrap();
+        match l_req {
+            ComputeRequest::EvalCombine(r) => assert_eq!(r.model_sha256, l_seg2),
+            _ => panic!("expected EvalCombine"),
+        }
+
+        // Global LGBM fallback path (also with Expr factor + arena scope).
+        let l_global = build_factor_eval_request(
+            &fstore,
+            &blobs_dir,
+            &lgbm_rec,
+            lgbm_id,
+            None,
+            None,
+            None,
+            eval_cfg.clone(),
+            BTreeMap::new(),
+            false,
+        );
+        match l_global {
+            Ok(ComputeRequest::EvalCombine(r)) => assert_eq!(r.model_sha256, l_base),
+            other => panic!("expected Ok(EvalCombine) for global lgbm, got {other:?}"),
+        }
+        let l_arena = build_factor_eval_request(
+            &fstore,
+            &blobs_dir,
+            &lgbm_rec,
+            lgbm_id,
+            None,
+            None,
+            Some(99),
+            eval_cfg.clone(),
+            BTreeMap::new(),
+            false,
+        );
+        assert!(matches!(
+            l_arena,
+            Err(JobsError::Invalid(msg)) if msg == "missing LightGBM specification"
+        ));
+        let expr_id = 803_i64;
+        manager
+            .db_pool()
+            .write_tx(|tx| -> Result<()> {
+                tx.execute(
+                    "INSERT INTO factors(id, market, name, kind, expr_toml, expr_hash, canonical_hash, oriented_canonical_hash, source, created_at, updated_at)
+                     VALUES(?1, 'cn_a', 'fe_expr', 'expr', '[steps]\noutput = ''close''', 'fe_expr_h', 'fe_expr_h', 'fe_expr_h', 'manual', '2024-01-01', '2024-01-01')",
+                    [expr_id],
+                )?;
+                tx.execute(
+                    "INSERT INTO study_factors(study_id, factor_id, status, origin, added_at, updated_at)
+                     VALUES(?1, ?2, 'accepted', 'manual', '2024-01-01', '2024-01-01')",
+                    rusqlite::params![study.id, expr_id],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let expr_rec = fstore
+            .get_factor_in_study(Some(study.id), &expr_id.to_string())
+            .unwrap();
+        let e_req = build_factor_eval_request(
+            &fstore,
+            &blobs_dir,
+            &expr_rec,
+            expr_id,
+            Some(study.id),
+            Some(1),
+            None,
+            eval_cfg,
+            BTreeMap::new(),
+            true,
+        )
+        .unwrap();
+        assert!(matches!(e_req, ComputeRequest::EvalSingleFactor(_)));
     }
 }

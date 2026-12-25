@@ -2633,6 +2633,833 @@ fn rolling_factor_set_segment_end_and_exclude_manual_e2e() {
     }
 }
 
+fn build_style_market(
+    dir: &std::path::Path,
+    width: u32,
+    dates: &[qsuite_core::TradeDate],
+) -> qsuite_data_engine::DataEngine {
+    use qsuite_core::*;
+    let market = qsuite_store::DataStore::new(dir.join("market"));
+    let listed = dates[0];
+    let mut securities =
+        vec![SecurityInfo::index("000300.SH".parse().unwrap(), "Index", listed, None).unwrap()];
+    let mut bars_by_year: std::collections::BTreeMap<i32, Vec<DailyBar>> =
+        std::collections::BTreeMap::new();
+    for i in 0..width {
+        let id = format!("600{:03}.SH", i).parse().unwrap();
+        securities.push(SecurityInfo::stock(id, Board::Main, "Stock", listed, None).unwrap());
+        for (t, &td) in dates.iter().enumerate() {
+            let t = t as u32;
+            let base = 100 + i * 25 + (t * 7 + i * 13) % 41;
+            let close = base + ((t * t + i * 17) % 19);
+            let vol = 1000 + i * 300 + (t * 11 + i * 5) % 97;
+            bars_by_year.entry(td.year()).or_default().push(DailyBar {
+                security_id: id,
+                trade_date: td,
+                open: base.into(),
+                high: (base.max(close) + 10).into(),
+                low: base.min(close).saturating_sub(10).max(1).into(),
+                close: close.into(),
+                pre_close: base.into(),
+                volume: vol.into(),
+                amount: (vol * close).into(),
+                has_price_limit: false,
+                limit_up: Decimal::ZERO,
+                limit_down: Decimal::ZERO,
+                trade_status: TradeStatus::Trading,
+                risk_status: RiskStatus::Normal,
+            });
+        }
+    }
+    market
+        .publish_trading_calendar(
+            &TradingCalendar::new(
+                std::iter::once(CALENDAR_START_DATE)
+                    .chain(dates.iter().copied())
+                    .collect(),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    securities.sort_by_key(|s| s.security_id);
+    market.publish_security_info(&securities).unwrap();
+    market
+        .publish_market_tables(&[], &bars_by_year, true)
+        .unwrap();
+    qsuite_data_engine::DataEngine::new(market)
+}
+
+#[test]
+fn rolling_factor_set_enforces_corr_size_liq_vol_in_seg1_and_seg2() {
+    use qsuite_core::*;
+    let f = Fixture::empty();
+    let first = TradeDate::from_ymd(2023, 1, 2).unwrap().days_since_epoch();
+    let dates: Vec<TradeDate> = (0..180)
+        .map(|i| TradeDate::from_days_since_epoch(first + i + (i / 5) * 2).unwrap())
+        .collect();
+    let mut data = build_style_market(&f.dir, 36, &dates);
+    let seg1_end = dates[119];
+    let seg2_start = dates[120];
+    let seg2_end = *dates.last().unwrap();
+    let segments = [
+        StudySegmentInput {
+            name: "s1".into(),
+            start_date: dates[0].to_string(),
+            end_date: Some(seg1_end.to_string()),
+        },
+        StudySegmentInput {
+            name: "s2".into(),
+            start_date: seg2_start.to_string(),
+            end_date: Some(seg2_end.to_string()),
+        },
+    ];
+    let study = f
+        .store
+        .create_study(CreateStudyInput {
+            market: "cn_a",
+            bar_interval: "1d",
+            fee_bps: 0.0,
+            name: "style_roll_study",
+            description: "",
+            universe: "all-stock",
+            benchmark: "000300.SH",
+            min_list_days: 0,
+            neutralize: "none",
+            exec_price: "open",
+            segments: &segments,
+            phases: &[
+                StudyPhaseBinding {
+                    phase_kind: PhaseKind::FactorScreening,
+                    segment_seq: 1,
+                },
+                StudyPhaseBinding {
+                    phase_kind: PhaseKind::HoldoutAudit,
+                    segment_seq: 2,
+                },
+            ],
+            ignore_discovery_watermark: true,
+            holdout_policy: HoldoutCombinePolicy::RollingContinuation,
+            set_default: true,
+        })
+        .unwrap();
+    // Positive-liq/low-vol factor vs negatively correlated amount factor.
+    let f_good_id = expression(&f.store, "amount", FactorSource::Manual);
+    let f_bad_id = expression(&f.store, "neg(amount)", FactorSource::Manual);
+    let f_good = f
+        .store
+        .get_factor_in_study(Some(study.id), &f_good_id.to_string())
+        .unwrap();
+    let f_bad = f
+        .store
+        .get_factor_in_study(Some(study.id), &f_bad_id.to_string())
+        .unwrap();
+    let db = Connection::open(f.dir.join("factors.db")).unwrap();
+    for fid in [f_good.id, f_bad.id] {
+        db.execute(
+            "INSERT INTO study_factors(study_id, factor_id, status, origin, added_at, updated_at)
+             VALUES(?1, ?2, 'accepted', 'manual', '2023-01-01', '2023-01-01')
+             ON CONFLICT(study_id, factor_id) DO UPDATE SET status='accepted'",
+            [study.id, fid],
+        )
+        .unwrap();
+    }
+    let spec = FactorSetFilterSpec {
+        include_ids: vec![],
+        research: ResearchFilter {
+            min_corr_liq: Some(0.5),
+            max_abs_corr_vol: Some(1.0),
+            ..Default::default()
+        },
+        rolling: Some(FactorSetRollingSpec {
+            step_bars: 30,
+            window_bars: 40,
+            eval_horizon: 1,
+            head_quantile: 0.2,
+            max_replacements: Some(1),
+            auto_import_global: false,
+            watermark_mode: None,
+        }),
+        ..Default::default()
+    };
+    let created = f
+        .store
+        .create_study_factor_set(
+            Some(&study.id.to_string()),
+            &CreateStudyFactorSetInput {
+                name: "style_roll".into(),
+                description: None,
+                source_kind: FactorSetSourceKind::Derived,
+                source_model_id: None,
+                spec,
+                factor_ids: None,
+                tags: vec![],
+            },
+        )
+        .unwrap();
+    let set_id = created.set.id;
+    let task_id = created.set.build_task_id.unwrap();
+    db.execute(
+        "UPDATE tasks SET status='running' WHERE task_id=?",
+        [task_id],
+    )
+    .unwrap();
+    let built = f
+        .store
+        .execute_study_factor_set_build(task_id, &mut data, Some(&ComputePool::new(2)), None)
+        .unwrap()
+        .unwrap();
+    db.execute(
+        "UPDATE tasks SET status='completed' WHERE task_id=?",
+        [task_id],
+    )
+    .unwrap();
+    assert!(!built.slices.is_empty());
+    for slice in &built.slices {
+        assert_eq!(slice.factor_ids, vec![f_good.id]);
+        let evals = f
+            .store
+            .load_window_evals_by_hash(&slice.eval_config_hash, &[f_good.id, f_bad.id])
+            .unwrap();
+        assert!(
+            evals[&f_good.id]
+                .research
+                .corr_liq
+                .is_some_and(|v| v >= 0.5)
+        );
+        assert!(evals[&f_good.id].research.corr_vol.is_some());
+        assert!(evals[&f_bad.id].research.corr_liq.is_some_and(|v| v < 0.5));
+    }
+
+    // Advance to segment 2 and extend rolling slices; style exposure bounds remain enforced.
+    f.store.advance_study(&study.id.to_string()).unwrap();
+    let pool = ComputePool::new(2);
+    let extended =
+        qsuite_worker_proto::KernelSession::with_local_cache(&mut data, &pool, |backend| {
+            crate::factor_sets::extend_rolling_factor_set_slices(
+                &f.store, study.id, set_id, 2, backend, None,
+            )
+        })
+        .unwrap();
+    let seg2_slices: Vec<_> = extended.iter().filter(|s| s.segment_seq == 2).collect();
+    assert!(!seg2_slices.is_empty());
+    for s2 in seg2_slices {
+        assert_eq!(s2.factor_ids, vec![f_good.id]);
+    }
+}
+
+#[test]
+fn gru_rolling_continuation_combo_with_slice_extension_and_standalone_e2e() {
+    use qsuite_core::*;
+    use qsuite_factor_types::gru::{BuiltinFeatureSet, DevicePreference, GruTrainConfig};
+    use qsuite_storage::blobs::put_blob;
+    use qsuite_worker_proto::{ComputeRequest, ComputeResponse, KernelBackend, RunGruTrainRequest};
+    use std::sync::atomic::AtomicBool;
+
+    let f = Fixture::empty();
+    let blobs_dir = f.dir.join("blobs");
+    std::fs::create_dir_all(&blobs_dir).unwrap();
+    let first = TradeDate::from_ymd(2023, 1, 2).unwrap().days_since_epoch();
+    let dates: Vec<TradeDate> = (0..130)
+        .map(|i| TradeDate::from_days_since_epoch(first + i + (i / 5) * 2).unwrap())
+        .collect();
+    let mut data = build_style_market(&f.dir, 14, &dates);
+    let seg1_start = dates[30];
+    let seg1_end = dates[84];
+    let seg2_start = dates[85];
+    let seg2_end = *dates.last().unwrap();
+    let study = f
+        .store
+        .create_study(CreateStudyInput {
+            market: "cn_a",
+            bar_interval: "1d",
+            fee_bps: 0.0,
+            name: "gru_cont_e2e",
+            description: "",
+            universe: "all-stock",
+            benchmark: "000300.SH",
+            min_list_days: 0,
+            neutralize: "none",
+            exec_price: "open",
+            segments: &[
+                StudySegmentInput {
+                    name: "s1".into(),
+                    start_date: seg1_start.to_string(),
+                    end_date: Some(seg1_end.to_string()),
+                },
+                StudySegmentInput {
+                    name: "s2".into(),
+                    start_date: seg2_start.to_string(),
+                    end_date: Some(seg2_end.to_string()),
+                },
+            ],
+            phases: &[
+                StudyPhaseBinding {
+                    phase_kind: PhaseKind::FactorScreening,
+                    segment_seq: 1,
+                },
+                StudyPhaseBinding {
+                    phase_kind: PhaseKind::FactorCombine,
+                    segment_seq: 1,
+                },
+                StudyPhaseBinding {
+                    phase_kind: PhaseKind::HoldoutAudit,
+                    segment_seq: 2,
+                },
+            ],
+            ignore_discovery_watermark: true,
+            holdout_policy: HoldoutCombinePolicy::RollingContinuation,
+            set_default: true,
+        })
+        .unwrap();
+    let f1_id = expression(&f.store, "close", FactorSource::Manual);
+    let f2_id = expression(&f.store, "open", FactorSource::Manual);
+    let f3_id = expression(&f.store, "high", FactorSource::Manual);
+    let f1 = f
+        .store
+        .get_factor_in_study(Some(study.id), &f1_id.to_string())
+        .unwrap();
+    let f2 = f
+        .store
+        .get_factor_in_study(Some(study.id), &f2_id.to_string())
+        .unwrap();
+    let f3 = f
+        .store
+        .get_factor_in_study(Some(study.id), &f3_id.to_string())
+        .unwrap();
+    f.store
+        .write_tx(|tx| {
+            for fid in [f1.id, f2.id, f3.id] {
+                tx.execute(
+                    "INSERT INTO study_factors(study_id, factor_id, status, origin, added_at, updated_at)
+                     VALUES(?1, ?2, 'accepted', 'manual', '2023-01-01', '2023-01-01')
+                     ON CONFLICT(study_id, factor_id) DO UPDATE SET status='accepted'",
+                    [study.id, fid],
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    // Create a rolling factor set with initial slice containing [f1, f2].
+    let created_set = f
+        .store
+        .create_study_factor_set(
+            Some(&study.id.to_string()),
+            &CreateStudyFactorSetInput {
+                name: "gru_roll_fs".into(),
+                description: None,
+                source_kind: FactorSetSourceKind::Derived,
+                source_model_id: None,
+                spec: FactorSetFilterSpec {
+                    include_ids: vec![f1.id, f2.id],
+                    rolling: Some(FactorSetRollingSpec {
+                        step_bars: 20,
+                        window_bars: 25,
+                        eval_horizon: 1,
+                        head_quantile: 0.25,
+                        max_replacements: None,
+                        auto_import_global: false,
+                        watermark_mode: None,
+                    }),
+                    ..Default::default()
+                },
+                factor_ids: None,
+                tags: vec![],
+            },
+        )
+        .unwrap();
+    let set_id = created_set.set.id;
+    let set_task_id = created_set.set.build_task_id.unwrap();
+    let db = Connection::open(f.dir.join("factors.db")).unwrap();
+    db.execute(
+        "UPDATE tasks SET status='running' WHERE task_id=?",
+        [set_task_id],
+    )
+    .unwrap();
+    f.store
+        .execute_study_factor_set_build(set_task_id, &mut data, Some(&ComputePool::new(2)), None)
+        .unwrap()
+        .unwrap();
+    db.execute(
+        "UPDATE tasks SET status='completed' WHERE task_id=?",
+        [set_task_id],
+    )
+    .unwrap();
+
+    // Small fast GRU config.
+    let mut gru_cfg = GruTrainConfig {
+        feature_set: BuiltinFeatureSet::None,
+        train_window: 15,
+        valid_window: 0,
+        retrain_every: 15,
+        embargo_days: Some(2),
+        label_horizon: 1,
+        seq_len: 3,
+        min_valid_steps_ratio: 0.5,
+        ..Default::default()
+    };
+    gru_cfg.gru.hidden_size = 4;
+    gru_cfg.gru.num_layers = 1;
+    gru_cfg.gru.epochs = 1;
+    gru_cfg.gru.days_per_batch = 3;
+    gru_cfg.gru.seeds = vec![11];
+    gru_cfg.gru.device = DevicePreference::Cpu;
+
+    let mut pv_cfg = gru_cfg.clone();
+    pv_cfg.feature_set = BuiltinFeatureSet::OhlcvBasic;
+
+    let seg1_eval = crate::segment_template(&study, 1).unwrap();
+    let extra_snaps = vec![
+        GruExtraFactorSnapshot {
+            id: Some(f1.id),
+            name: "f_one".into(),
+            expr_hash: f1.expr_hash.clone(),
+            expr_toml: f1.expr_toml.clone().unwrap(),
+            warmup_days: 0,
+        },
+        GruExtraFactorSnapshot {
+            id: Some(f2.id),
+            name: "f_two".into(),
+            expr_hash: f2.expr_hash.clone(),
+            expr_toml: f2.expr_toml.clone().unwrap(),
+            warmup_days: 0,
+        },
+    ];
+    let pool = ComputePool::new(2);
+    let (combo_out, pv_out) =
+        qsuite_worker_proto::KernelSession::with_local_cache(&mut data, &pool, |backend| {
+            let stop = AtomicBool::new(false);
+            let r1 = backend
+                .execute_request(
+                    ComputeRequest::RunGruTrain(RunGruTrainRequest {
+                        eval: seg1_eval.clone(),
+                        gru_config: gru_cfg.clone(),
+                        extra_factors: crate::gru::inputs(&extra_snaps),
+                        device_preference: DevicePreference::Cpu,
+                        fingerprint: None,
+                        factor_set_slices: vec![],
+                        fold_index_offset: 0,
+                    }),
+                    &stop,
+                )
+                .unwrap();
+            let ComputeResponse::RunGruTrain(c_out) = r1 else {
+                panic!("expected RunGruTrain");
+            };
+            let r2 = backend
+                .execute_request(
+                    ComputeRequest::RunGruTrain(RunGruTrainRequest {
+                        eval: seg1_eval,
+                        gru_config: pv_cfg.clone(),
+                        extra_factors: vec![],
+                        device_preference: DevicePreference::Cpu,
+                        fingerprint: None,
+                        factor_set_slices: vec![],
+                        fold_index_offset: 0,
+                    }),
+                    &stop,
+                )
+                .unwrap();
+            let ComputeResponse::RunGruTrain(p_out) = r2 else {
+                panic!("expected RunGruTrain");
+            };
+            Ok::<_, FactorServiceError>((*c_out, *p_out))
+        })
+        .unwrap();
+
+    let combo_sha = put_blob(
+        &blobs_dir,
+        combo_out.model_blob.bytes(&combo_out.blobs).unwrap(),
+    )
+    .unwrap();
+    let pv_sha = put_blob(&blobs_dir, pv_out.model_blob.bytes(&pv_out.blobs).unwrap()).unwrap();
+    let (combo_fac, _) = f
+        .store
+        .create_gru_factor(CreateGruFactorInput {
+            name: Some("combo_gru"),
+            description: None,
+            status: FactorStatus::Accepted,
+            source: FactorSource::Combine,
+            mining_arena_id: None,
+            study_id: Some(study.id),
+            segment_seq: Some(1),
+            model_blob_sha256: &combo_sha,
+            factor_set_id: Some(set_id),
+            gru_config: &gru_cfg,
+            extra_factors: &extra_snaps,
+            folds: &combo_out.folds,
+            oos_predicted_cells: combo_out.oos_predicted_cells,
+            report: &combo_out.report,
+            fingerprint: None,
+        })
+        .unwrap();
+    // Register standalone PV GRU (factor_set_id = NULL) directly in factors + study_factors (accepted).
+    let pv_fid = 777_i64;
+    let pv_cfg_json = serde_json::to_string(&pv_cfg).unwrap();
+    let pv_folds_json = serde_json::to_string(&pv_out.folds).unwrap();
+    f.store
+        .write_tx(|tx| {
+            tx.execute(
+                "INSERT INTO factors(id, market, name, kind, expr_toml, expr_hash, canonical_hash, oriented_canonical_hash, source, created_at, updated_at)
+                 VALUES(?1, 'cn_a', 'pv_gru_standalone', 'gru', NULL, ?2, NULL, NULL, 'gru', '2023-01-01', '2023-01-01')",
+                rusqlite::params![pv_fid, pv_out.report.expr_hash],
+            )?;
+            tx.execute(
+                "INSERT INTO factor_gru_specs(factor_id, train_universe, train_benchmark, train_min_list_days, train_start_date, train_end_date, gru_config_json, extra_factors_json, model_blob_sha256, folds_json, oos_predicted_cells, factor_set_id)
+                 VALUES(?1, 'all-stock', '000300.SH', 0, ?2, ?3, ?4, '[]', ?5, ?6, ?7, NULL)",
+                rusqlite::params![
+                    pv_fid,
+                    seg1_start.to_string(),
+                    seg1_end.to_string(),
+                    pv_cfg_json,
+                    pv_sha,
+                    pv_folds_json,
+                    pv_out.oos_predicted_cells as i64,
+                ],
+            )?;
+            tx.execute(
+                "INSERT INTO study_factors(study_id, factor_id, status, origin, added_at, updated_at)
+                 VALUES(?1, ?2, 'accepted', 'seeded', '2023-01-01', '2023-01-01')",
+                rusqlite::params![study.id, pv_fid],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    // Advance to Seg 2 (HoldoutAudit) and append a Seg 2 slice introducing brand-new f3.
+    f.store.advance_study(&study.id.to_string()).unwrap();
+    let prev_slices = f.store.load_factor_set_slices(set_id).unwrap();
+    let next_slice_seq = prev_slices.last().map_or(0, |s| s.slice_seq + 1);
+    f.store
+        .append_rolling_factor_set_slices(
+            study.id,
+            set_id,
+            2,
+            &[FactorSetSliceRecord {
+                set_id,
+                segment_seq: 2,
+                slice_seq: next_slice_seq,
+                window_start: seg1_start.to_string(),
+                window_end: seg1_end.to_string(),
+                effective_date: seg2_start.to_string(),
+                eval_config_hash: "h_gru_seg2".into(),
+                factor_ids: vec![f1.id, f3.id],
+                replaced_count: 1,
+                jaccard_prev: Some(1.0 / 3.0),
+                created_at: String::new(),
+            }],
+        )
+        .unwrap();
+
+    // Both combo GRU and standalone PV GRU are pending for Seg 2 SegmentEval.
+    let pending_gru: Vec<i64> = f
+        .store
+        .pending_gru_evaluations(study.id, 2)
+        .unwrap()
+        .1
+        .into_iter()
+        .map(|(rec, _)| rec.id)
+        .collect();
+    assert_eq!(pending_gru, vec![combo_fac.id, pv_fid]);
+
+    // Trigger continuation + EvalGru for both models!
+    let done_count = f
+        .store
+        .evaluate_accepted_lgbm_on_segment(study.id, 2, &mut data, &blobs_dir, None, None)
+        .unwrap();
+    assert_eq!(done_count, 2);
+
+    // Verify combo GRU continuation record pinned old folds to [0, 1] and added new f3 + seg2 folds.
+    let combo_seg2 = f
+        .store
+        .get_segment_gru_model(combo_fac.id, study.id, 2)
+        .unwrap()
+        .expect("combo gru seg2 model");
+    assert!(combo_seg2.extra_factors.iter().any(|e| e.id == Some(f3.id)));
+    assert_ne!(combo_seg2.model_blob_sha256, combo_sha);
+    assert!(combo_seg2.folds.len() > combo_out.folds.len());
+    let last_combo_fold = combo_seg2.folds.last().unwrap();
+    assert!(last_combo_fold.pred_start >= seg2_start);
+    assert!(last_combo_fold.train_end < last_combo_fold.pred_start);
+    let combo_bytes =
+        qsuite_storage::blobs::read_blob(&blobs_dir, &combo_seg2.model_blob_sha256).unwrap();
+    let combo_headers = qsuite_factor_types::gru::inspect_gru_models_header(&combo_bytes).unwrap();
+    assert_eq!(combo_headers[0].active_extra_indices, Some(vec![0, 1]));
+    assert_eq!(
+        combo_headers.last().unwrap().active_extra_indices,
+        Some(vec![0, 2])
+    );
+
+    // Verify standalone PV GRU continuation record covers Seg 2 dates.
+    let pv_seg2 = f
+        .store
+        .get_segment_gru_model(pv_fid, study.id, 2)
+        .unwrap()
+        .expect("standalone pv gru seg2 model");
+    assert_ne!(pv_seg2.model_blob_sha256, pv_sha);
+    assert!(pv_seg2.folds.len() > pv_out.folds.len());
+    assert!(pv_seg2.folds.last().unwrap().pred_start >= seg2_start);
+
+    // Re-check idempotency: no pending GRU evals remain.
+    assert!(
+        f.store
+            .pending_gru_evaluations(study.id, 2)
+            .unwrap()
+            .1
+            .is_empty()
+    );
+
+    // Verify study GRU slice resolver maps valid IDs, deduplicates, and rejects unknown IDs.
+    let (wire_s, gru_s) = crate::gru::resolve_study_gru_slices(
+        vec![FactorSetSliceRecord {
+            set_id,
+            segment_seq: 1,
+            slice_seq: 0,
+            window_start: seg1_start.to_string(),
+            window_end: seg1_end.to_string(),
+            effective_date: seg1_start.to_string(),
+            eval_config_hash: "h".into(),
+            factor_ids: vec![f1.id, f2.id, f1.id],
+            replaced_count: 0,
+            jaccard_prev: None,
+            created_at: String::new(),
+        }],
+        &extra_snaps,
+    )
+    .unwrap();
+    assert_eq!(wire_s.len(), 1);
+    assert_eq!(gru_s[0].extra_indices, vec![0, 1]);
+    assert!(
+        crate::gru::resolve_study_gru_slices(
+            vec![FactorSetSliceRecord {
+                set_id,
+                segment_seq: 1,
+                slice_seq: 1,
+                window_start: seg1_start.to_string(),
+                window_end: seg1_end.to_string(),
+                effective_date: seg1_start.to_string(),
+                eval_config_hash: "h".into(),
+                factor_ids: vec![999_999],
+                replaced_count: 0,
+                jaccard_prev: None,
+                created_at: String::new(),
+            }],
+            &extra_snaps,
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn gru_rolling_continuation_sharded_and_idempotent_with_seg3_chain() {
+    use qsuite_core::*;
+    use qsuite_factor_types::gru::{BuiltinFeatureSet, DevicePreference, GruTrainConfig};
+    use qsuite_storage::blobs::put_blob;
+    use qsuite_worker_proto::{ComputeRequest, ComputeResponse, KernelBackend, RunGruTrainRequest};
+    use std::sync::atomic::AtomicBool;
+
+    let f = Fixture::empty();
+    let blobs_dir = f.dir.join("blobs");
+    std::fs::create_dir_all(&blobs_dir).unwrap();
+    let first = TradeDate::from_ymd(2023, 1, 2).unwrap().days_since_epoch();
+    let dates: Vec<TradeDate> = (0..75)
+        .map(|i| TradeDate::from_days_since_epoch(first + i + (i / 5) * 2).unwrap())
+        .collect();
+    let mut data = build_style_market(&f.dir, 14, &dates);
+    let seg1_start = dates[20];
+    let seg1_end = dates[35];
+    let seg2_start = dates[36];
+    let seg2_end = dates[59];
+    let seg3_start = dates[60];
+    let seg3_end = dates[74];
+    let study = f
+        .store
+        .create_study(CreateStudyInput {
+            market: "cn_a",
+            bar_interval: "1d",
+            fee_bps: 0.0,
+            name: "gru_sharded_e2e",
+            description: "",
+            universe: "all-stock",
+            benchmark: "000300.SH",
+            min_list_days: 0,
+            neutralize: "none",
+            exec_price: "open",
+            segments: &[
+                StudySegmentInput {
+                    name: "s1".into(),
+                    start_date: seg1_start.to_string(),
+                    end_date: Some(seg1_end.to_string()),
+                },
+                StudySegmentInput {
+                    name: "s2".into(),
+                    start_date: seg2_start.to_string(),
+                    end_date: Some(seg2_end.to_string()),
+                },
+                StudySegmentInput {
+                    name: "s3".into(),
+                    start_date: seg3_start.to_string(),
+                    end_date: Some(seg3_end.to_string()),
+                },
+            ],
+            phases: &[
+                StudyPhaseBinding {
+                    phase_kind: PhaseKind::FactorScreening,
+                    segment_seq: 1,
+                },
+                StudyPhaseBinding {
+                    phase_kind: PhaseKind::FactorCombine,
+                    segment_seq: 2,
+                },
+                StudyPhaseBinding {
+                    phase_kind: PhaseKind::HoldoutAudit,
+                    segment_seq: 3,
+                },
+            ],
+            ignore_discovery_watermark: true,
+            holdout_policy: HoldoutCombinePolicy::RollingContinuation,
+            set_default: true,
+        })
+        .unwrap();
+
+    // retrain_every = 2 over 24 Seg 2 days -> >= 12 folds >= MIN_GRU_SHARD_FOLDS (8) -> sharded!
+    let mut cfg = GruTrainConfig {
+        feature_set: BuiltinFeatureSet::OhlcvBasic,
+        train_window: 10,
+        valid_window: 0,
+        retrain_every: 2,
+        embargo_days: Some(2),
+        label_horizon: 1,
+        seq_len: 2,
+        min_valid_steps_ratio: 0.5,
+        ..Default::default()
+    };
+    cfg.gru.hidden_size = 4;
+    cfg.gru.num_layers = 1;
+    cfg.gru.epochs = 1;
+    cfg.gru.days_per_batch = 3;
+    cfg.gru.seeds = vec![7];
+    cfg.gru.device = DevicePreference::Cpu;
+
+    let seg1_eval = crate::segment_template(&study, 1).unwrap();
+    let pool = ComputePool::new(2);
+    let base_out =
+        qsuite_worker_proto::KernelSession::with_local_cache(&mut data, &pool, |backend| {
+            let stop = AtomicBool::new(false);
+            let res = backend
+                .execute_request(
+                    ComputeRequest::RunGruTrain(RunGruTrainRequest {
+                        eval: seg1_eval,
+                        gru_config: cfg.clone(),
+                        extra_factors: vec![],
+                        device_preference: DevicePreference::Cpu,
+                        fingerprint: None,
+                        factor_set_slices: vec![],
+                        fold_index_offset: 0,
+                    }),
+                    &stop,
+                )
+                .unwrap();
+            let ComputeResponse::RunGruTrain(out) = res else {
+                panic!("expected RunGruTrain");
+            };
+            Ok::<_, FactorServiceError>(*out)
+        })
+        .unwrap();
+    let base_sha = put_blob(
+        &blobs_dir,
+        base_out.model_blob.bytes(&base_out.blobs).unwrap(),
+    )
+    .unwrap();
+    let fid = 888_i64;
+    let cfg_json = serde_json::to_string(&cfg).unwrap();
+    let folds_json = serde_json::to_string(&base_out.folds).unwrap();
+    f.store
+        .write_tx(|tx| {
+            tx.execute(
+                "INSERT INTO factors(id, market, name, kind, expr_toml, expr_hash, canonical_hash, oriented_canonical_hash, source, created_at, updated_at)
+                 VALUES(?1, 'cn_a', 'pv_sharded', 'gru', NULL, ?2, NULL, NULL, 'gru', '2023-01-01', '2023-01-01')",
+                rusqlite::params![fid, base_out.report.expr_hash],
+            )?;
+            tx.execute(
+                "INSERT INTO factor_gru_specs(factor_id, train_universe, train_benchmark, train_min_list_days, train_start_date, train_end_date, gru_config_json, extra_factors_json, model_blob_sha256, folds_json, oos_predicted_cells, factor_set_id)
+                 VALUES(?1, 'all-stock', '000300.SH', 0, ?2, ?3, ?4, '[]', ?5, ?6, ?7, NULL)",
+                rusqlite::params![
+                    fid,
+                    seg1_start.to_string(),
+                    seg1_end.to_string(),
+                    cfg_json,
+                    base_sha,
+                    folds_json,
+                    base_out.oos_predicted_cells as i64,
+                ],
+            )?;
+            tx.execute(
+                "INSERT INTO study_factors(study_id, factor_id, status, origin, added_at, updated_at)
+                 VALUES(?1, ?2, 'accepted', 'seeded', '2023-01-01', '2023-01-01')",
+                rusqlite::params![study.id, fid],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    // Advance to Seg 2 and trigger sharded continuation.
+    f.store.advance_study(&study.id.to_string()).unwrap();
+    let done2 = f
+        .store
+        .evaluate_accepted_lgbm_on_segment(study.id, 2, &mut data, &blobs_dir, None, None)
+        .unwrap();
+    assert_eq!(done2, 1);
+    let seg2 = f
+        .store
+        .get_segment_gru_model(fid, study.id, 2)
+        .unwrap()
+        .expect("sharded seg2 model");
+    assert!(seg2.folds.len() >= base_out.folds.len() + crate::gru::MIN_GRU_SHARD_FOLDS);
+
+    // Direct re-entry is idempotent and returns the persisted seg2 record.
+    let study_s2 = f.store.resolve_study(Some(&study.id.to_string())).unwrap();
+    let factor_rec = f
+        .store
+        .get_factor_in_study(Some(study.id), &fid.to_string())
+        .unwrap();
+    let gru_spec = f
+        .store
+        .get_factor_detail_in_study(Some(study.id), &fid.to_string())
+        .unwrap()
+        .gru_spec
+        .unwrap();
+    let cached =
+        qsuite_worker_proto::KernelSession::with_local_cache(&mut data, &pool, |backend| {
+            crate::combine::ensure_segment_gru_continuation_model(
+                &f.store,
+                &study_s2,
+                2,
+                &factor_rec,
+                &gru_spec,
+                backend,
+                &blobs_dir,
+                &AtomicBool::new(false),
+            )
+        })
+        .unwrap();
+    assert_eq!(cached.model_blob_sha256, seg2.model_blob_sha256);
+
+    // Advance to Seg 3 to verify chaining from latest_segment_gru_model_up_to(seg 2).
+    f.store.advance_study(&study.id.to_string()).unwrap();
+    let done3 = f
+        .store
+        .evaluate_accepted_lgbm_on_segment(study.id, 3, &mut data, &blobs_dir, None, None)
+        .unwrap();
+    assert_eq!(done3, 1);
+    let seg3 = f
+        .store
+        .get_segment_gru_model(fid, study.id, 3)
+        .unwrap()
+        .expect("seg3 chained model");
+    assert!(seg3.folds.len() > seg2.folds.len());
+    assert!(seg3.folds.last().unwrap().pred_start >= seg3_start);
+}
+
 mod gp;
 mod gru;
 mod shard_checkpoint;

@@ -1227,6 +1227,29 @@ impl FactorService {
         }
         Ok(out)
     }
+
+    /// Batch pure SQLite lookup of factor source specs respecting `RollingContinuation` for `(study_id, segment_seq)`.
+    pub fn list_factor_source_specs_for_study_segment(
+        &self,
+        factor_ids: &[i64],
+        study_id: i64,
+        segment_seq: i32,
+    ) -> Result<std::collections::BTreeMap<i64, qsuite_factor_types::FactorSourceSpec>> {
+        let mut out = std::collections::BTreeMap::new();
+        if factor_ids.is_empty() {
+            return Ok(out);
+        }
+        let Some(conn) = self.open_ro_if_exists()? else {
+            return Ok(out);
+        };
+        for &id in factor_ids {
+            out.insert(
+                id,
+                load_factor_source_spec_in(&conn, id, Some((study_id, segment_seq)))?,
+            );
+        }
+        Ok(out)
+    }
 }
 
 fn load_factor_source_spec_in(
@@ -1366,10 +1389,34 @@ fn load_factor_source_spec_in(
         }
         FactorKind::Gru => {
             let spec = gru::load_spec(conn, factor_id)?;
-            let model_blob_sha256 = BlobSha256::new(spec.model_blob_sha256.to_ascii_lowercase())
+            let (raw_extra, model_sha_raw) = if let Some((sid, seq)) = study_segment {
+                let policy_raw: Option<String> = conn
+                    .query_row(
+                        "SELECT holdout_policy FROM studies WHERE id = ?1",
+                        [sid],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                let is_rolling = policy_raw.as_deref() == Some("rolling_continuation");
+                let train_seg = gru::factor_gru_train_segment_seq_in(conn, sid, factor_id)?;
+                if is_rolling && seq > train_seg.unwrap_or(1) {
+                    let seg_model = gru::load_segment_gru_model_in(conn, factor_id, sid, seq)?
+                        .ok_or_else(|| {
+                            FactorServiceError::Conflict(
+                                "模型尚未完成该样本段的因果续滚评估，请先等待 SegmentEval 完成"
+                                    .into(),
+                            )
+                        })?;
+                    (seg_model.extra_factors, seg_model.model_blob_sha256)
+                } else {
+                    (spec.extra_factors, spec.model_blob_sha256)
+                }
+            } else {
+                (spec.extra_factors, spec.model_blob_sha256)
+            };
+            let model_blob_sha256 = BlobSha256::new(model_sha_raw.to_ascii_lowercase())
                 .map_err(FactorServiceError::InvalidInput)?;
-            let extra_factors = spec
-                .extra_factors
+            let extra_factors = raw_extra
                 .into_iter()
                 .map(|f| FactorSourceExtraInput {
                     id: f.id,
@@ -1471,12 +1518,8 @@ pub(super) fn like_pattern(keyword: &str) -> Option<String> {
 
 fn signal_role_sql_clause(role: StudySignalRole) -> &'static str {
     match role {
-        StudySignalRole::Models => {
-            " AND (f.kind IN ('lgbm','linear') OR (f.kind='gru' AND EXISTS (SELECT 1 FROM factor_gru_specs g WHERE g.factor_id=f.id AND g.factor_set_id IS NOT NULL)))"
-        }
-        StudySignalRole::Factors => {
-            " AND (f.kind='expr' OR (f.kind='gru' AND NOT EXISTS (SELECT 1 FROM factor_gru_specs g WHERE g.factor_id=f.id AND g.factor_set_id IS NOT NULL)))"
-        }
+        StudySignalRole::Models => " AND f.kind IN ('lgbm','linear','gru')",
+        StudySignalRole::Factors => " AND f.kind='expr'",
     }
 }
 

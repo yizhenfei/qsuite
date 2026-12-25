@@ -2,10 +2,11 @@ use super::*;
 use qsuite_combine::{decode_signals_blob, encode_signals_blob, signal_matrix};
 use qsuite_eval::coarse_screen;
 use qsuite_gru::{
-    DevicePreference, GruError, GruRuntimeOptions, GruShardFinalInput, GruTrainConfig,
+    DevicePreference, GruError, GruRuntimeOptions, GruShardFinalInput, GruSlice, GruTrainConfig,
     GruTrainOutput, GruTrainPhase, decode_gru_models_blob, encode_gru_models_blob,
-    finalize_gru_shards, gru_inference_warmup, is_cpu_device, predict_gru_signals_cancellable,
-    prepare_gru_schedule, run_gru_shard_with_options, run_gru_train_with_options,
+    finalize_gru_shards_with_slices, gru_inference_warmup, is_cpu_device,
+    predict_gru_signals_cancellable, prepare_gru_schedule_with_slices,
+    run_gru_shard_with_slices_options, run_gru_train_with_slices_options,
 };
 
 fn emit_progress(
@@ -45,6 +46,42 @@ fn parse_inputs(inputs: &[WireCombineInputFactor]) -> Result<Vec<FactorSpec>, Pr
         .iter()
         .map(|f| Ok(FactorSpec::parse_toml(&f.expr_toml)?))
         .collect()
+}
+
+pub(crate) fn resolve_gru_slices(
+    extra_factors: &[WireCombineInputFactor],
+    wire_slices: &[WireFactorSetSlice],
+) -> Result<Vec<GruSlice>, ProtoError> {
+    if wire_slices.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut id_to_pos = std::collections::HashMap::with_capacity(extra_factors.len());
+    for (idx, f) in extra_factors.iter().enumerate() {
+        if let Some(id) = f.id {
+            id_to_pos.entry(id).or_insert(idx);
+        }
+    }
+    let mut out = Vec::with_capacity(wire_slices.len());
+    for slice in wire_slices {
+        let mut indices = Vec::with_capacity(slice.factor_ids.len());
+        let mut seen = std::collections::BTreeSet::new();
+        for &fid in &slice.factor_ids {
+            let &pos = id_to_pos.get(&fid).ok_or(ProtoError::Invalid(
+                "GRU factor_set_slice references unknown factor",
+            ))?;
+            let idx = u16::try_from(pos)
+                .map_err(|_| ProtoError::Invalid("GRU extra factor index exceeds u16"))?;
+            if seen.insert(idx) {
+                indices.push(idx);
+            }
+        }
+        out.push(GruSlice {
+            slice_seq: slice.slice_seq,
+            effective_date: slice.effective_date,
+            extra_indices: indices,
+        });
+    }
+    Ok(out)
 }
 
 fn gru_signals<'a>(
@@ -226,7 +263,7 @@ impl KernelSession<'_> {
             .iter()
             .map(check_factor)
             .collect::<Result<Vec<_>, _>>()?;
-        let feature_count = match gru_config.feature_set {
+        let builtin_count = match gru_config.feature_set {
             qsuite_gru::BuiltinFeatureSet::None => 0,
             qsuite_gru::BuiltinFeatureSet::OhlcvBasic => {
                 qsuite_gru::features::OHLCV_BASIC_FEATURES.len()
@@ -235,11 +272,29 @@ impl KernelSession<'_> {
                 qsuite_gru::features::OHLCV_BASIC_FEATURES.len()
                     + qsuite_gru::features::PRICE_VOLUME_EXTRA_FEATURES.len()
             }
-        } + extra_checked.len();
+        };
         let cpu_dev = qsuite_gru::resolve_device(DevicePreference::Cpu)?;
         for model in fold_models {
             if model.safetensors_bytes.is_empty() {
                 return Err(ProtoError::Invalid("empty trained GRU weights"));
+            }
+            let extra_len = match &model.active_extra_indices {
+                Some(indices) => {
+                    if indices
+                        .iter()
+                        .any(|&idx| usize::from(idx) >= extra_checked.len())
+                    {
+                        return Err(ProtoError::Invalid(
+                            "GRU model active_extra_indices out of bounds",
+                        ));
+                    }
+                    indices.len()
+                }
+                None => extra_checked.len(),
+            };
+            let feature_count = builtin_count + extra_len;
+            if feature_count == 0 {
+                return Err(ProtoError::Invalid("GRU model has zero features"));
             }
             qsuite_gru::GruModel::from_bytes(
                 feature_count,
@@ -368,9 +423,11 @@ impl KernelSession<'_> {
     ) -> Result<PrepareGruOutput, ProtoError> {
         check_stop(stop)?;
         req.gru_config.gru.device = req.device_preference;
-        let info = prepare_gru_schedule(
+        let slices = resolve_gru_slices(&req.extra_factors, &req.factor_set_slices)?;
+        let info = prepare_gru_schedule_with_slices(
             self.data,
             &parse_inputs(&req.extra_factors)?,
+            &slices,
             &req.eval,
             &req.gru_config,
             stop,
@@ -401,11 +458,14 @@ impl KernelSession<'_> {
         let lease = self.lease_external(desired, stop)?;
         let leased_threads = lease.as_ref().map_or(desired, ExternalThreadLease::threads);
         let options = self.gru_runtime_options(leased_threads);
+        let slices = resolve_gru_slices(&req.extra_factors, &req.factor_set_slices)?;
         let out = {
             let mut forward = Self::forward_gru_progress(&mut on_progress, None);
-            run_gru_train_with_options(
+            run_gru_train_with_slices_options(
                 self.data,
                 &parse_inputs(&req.extra_factors)?,
+                &slices,
+                req.fold_index_offset,
                 &req.eval,
                 &req.gru_config,
                 None,
@@ -441,11 +501,14 @@ impl KernelSession<'_> {
         let lease = self.lease_external(desired, stop)?;
         let leased_threads = lease.as_ref().map_or(desired, ExternalThreadLease::threads);
         let options = self.gru_runtime_options(leased_threads);
+        let slices = resolve_gru_slices(&req.extra_factors, &req.factor_set_slices)?;
         let shard = {
             let mut forward = Self::forward_gru_progress(&mut on_progress, Some(req.total_folds));
-            run_gru_shard_with_options(
+            run_gru_shard_with_slices_options(
                 self.data,
                 &parse_inputs(&req.extra_factors)?,
+                &slices,
+                req.fold_index_offset,
                 &req.eval,
                 &req.gru_config,
                 req.fold_start..req.fold_end,
@@ -528,9 +591,12 @@ impl KernelSession<'_> {
                 oos_signals_slice,
             });
         }
-        let out = finalize_gru_shards(
+        let slices = resolve_gru_slices(&req.extra_factors, &req.factor_set_slices)?;
+        let out = finalize_gru_shards_with_slices(
             self.data,
             &parse_inputs(&req.extra_factors)?,
+            &slices,
+            req.fold_index_offset,
             &req.eval,
             &req.gru_config,
             None,
