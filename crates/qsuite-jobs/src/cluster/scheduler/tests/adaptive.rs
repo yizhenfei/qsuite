@@ -629,6 +629,51 @@ impl OrderedRequestSource for Matrices {
 }
 
 #[test]
+fn prefetch_yields_to_later_correlation_waves_on_the_same_flow() {
+    let mut scheduler = ComputeScheduler::default();
+    let (node, _rx) = node(8, THREADS);
+    let mut nodes = BTreeMap::from([(8, node)]);
+    let mut background = batch(1, 1, Arc::new(Input::new(seeds(20), None).unwrap()));
+    background.task_id = WorkloadId::FactorSetBuild(1);
+    background.streaming = true;
+    background.prefetch = true;
+    let now = Instant::now();
+    background.wait_started_at = Some(now);
+    scheduler.submit(background, TaskPriority::Normal);
+
+    let input = Input::ordered(Matrices.kind(), vec![Matrices.item_spec(0)], None);
+    {
+        let mut queue = input.ordered.as_ref().unwrap().lock().unwrap();
+        let request = Matrices.build_request(0).unwrap();
+        queue
+            .ready
+            .insert(0, crate::cluster::batch::ReadyItem::new(request).unwrap());
+        queue.enqueued = 1;
+        queue.closed = true;
+    }
+    let mut current = batch(1, 2, Arc::new(input));
+    current.task_id = WorkloadId::FactorSetBuild(1);
+    current.streaming = true;
+    current.market.securities = SECURITIES;
+    scheduler.submit(current, TaskPriority::Normal);
+    // Even a long memory reservation by the next slice cannot block the current one.
+    for at in [now, now + scheduler.starvation_threshold] {
+        let choice = scheduler.next(&mut nodes, true, at).unwrap().unwrap();
+        assert_eq!(choice.batch, 2);
+    }
+    scheduler.batches.get_mut(&2).unwrap().backpressure_paused = true;
+    assert_eq!(
+        scheduler
+            .next(&mut nodes, true, now)
+            .unwrap()
+            .unwrap()
+            .batch,
+        1
+    );
+    assert_eq!(scheduler.flows.len(), 1);
+}
+
+#[test]
 fn ordered_correlations_use_surplus_while_backtests_hold_the_retained_window() {
     let (dir, c) = cluster();
     let (mut local, _local_rx) = node(1, 4);
@@ -781,6 +826,49 @@ async fn ordered_matrices_complete_out_of_order_but_deliver_one_result_per_input
     assert_eq!(result.unwrap(), reference);
     let s = c.scheduler.lock().unwrap();
     assert!(s.leases.is_empty() && s.batches.is_empty());
+}
+
+#[tokio::test]
+async fn prefetch_yields_on_resource_wait_without_projecting_a_task_wait() {
+    let (_dir, c) = cluster();
+    setup(&c);
+    let (id, backend) = task_backend(&c);
+    let rx = worker(&c, 1, 1, 0);
+    let notified = Arc::new(AtomicBool::new(false));
+    let mut backend = backend.with_on_waiting(Box::new({
+        let notified = notified.clone();
+        move |_| notified.store(true, Ordering::Release)
+    }));
+    let stop = Arc::new(AtomicBool::new(false));
+    let run = tokio::task::spawn_blocking({
+        let stop = stop.clone();
+        move || {
+            let mut result = None;
+            backend.with_prefetch(&stop, &mut |_| true, &mut |next, cancel| {
+                result = Some(next.execute_request(matrix(1..2, 2..3), cancel));
+            });
+            result
+        }
+    });
+    let out = timeout(Duration::from_secs(5), run).await;
+    stop.store(true, Ordering::Release);
+    assert!(matches!(
+        out.unwrap().unwrap(),
+        Some(Err(ProtoError::Cancelled))
+    ));
+    assert!(!notified.load(Ordering::Acquire));
+    assert!(rx.is_empty());
+    assert!(c.scheduler.lock().unwrap().batches.is_empty());
+    let waits: i64 = c
+        .pool
+        .read()
+        .query_row(
+            "SELECT count(*) FROM task_events WHERE task_id=? AND event_kind='wait'",
+            [id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(waits, 0);
 }
 
 #[tokio::test]

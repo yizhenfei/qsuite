@@ -171,6 +171,9 @@ fn concurrent_fills_share_only_committed_rows_and_keep_independent_gates() {
                 (first, result)
             });
             started.recv_timeout(timeout).unwrap();
+            // A speculative fill never queues behind another owner.
+            follower.prefetch(&mut second).unwrap();
+            assert!(second.screened.is_empty() && second.forecasts.is_empty());
             let required = other.include_ids.iter().copied().collect();
             let result = follower
                 .ranked(&mut second, &required, &[], |stage, done, total| {

@@ -3,6 +3,7 @@ use super::*;
 mod adaptive;
 mod combine_demand;
 mod gru_occupancy;
+mod prefetch;
 
 fn exact_sample(replace: bool) -> ExactDedupBatch {
     ExactDedupBatch {
@@ -477,6 +478,7 @@ fn seeds(len: usize) -> ComputeRequest {
 }
 fn batch(task: i64, id: u64, input: Arc<Input>) -> ComputeBatch {
     ComputeBatch {
+        prefetch: false,
         streaming: false,
         backpressure_paused: false,
         buffered_result_bytes: 0,
@@ -4578,6 +4580,7 @@ fn ordered_combine_shards_enforce_slot_expose_parallelism_and_use_fold_seed_cost
     }
 
     let b = ComputeBatch {
+        prefetch: false,
         streaming: true,
         backpressure_paused: false,
         buffered_result_bytes: 0,

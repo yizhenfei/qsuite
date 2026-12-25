@@ -2388,6 +2388,32 @@ impl FactorService {
         })
     }
 
+    /// Probe the unique (factor_id, eval_config_hash) index without loading
+    /// the full reports twice when overlapping adjacent rolling windows.
+    pub fn cached_window_eval_ids(
+        &self,
+        eval_config_hash: &str,
+        factor_ids: &[i64],
+    ) -> Result<HashSet<i64>> {
+        let reader = self.initialized_reader()?;
+        let mut probe = reader.prepare_cached(
+            "SELECT value FROM json_each(?1) ids WHERE EXISTS (
+                 SELECT 1 FROM factor_evals
+                 WHERE factor_id=ids.value AND eval_config_hash=?2
+             )",
+        )?;
+        let mut present = HashSet::new();
+        for chunk in factor_ids.chunks(SQL_BATCH_SIZE) {
+            for id in probe.query_map(
+                params![serde_json::to_string(chunk)?, eval_config_hash],
+                |r| r.get::<_, i64>(0),
+            )? {
+                present.insert(id?);
+            }
+        }
+        Ok(present)
+    }
+
     pub fn load_window_evals_by_hash(
         &self,
         eval_config_hash: &str,

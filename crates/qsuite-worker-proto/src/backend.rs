@@ -671,7 +671,21 @@ pub fn screen_cache_budget_bytes(
     }
 }
 
+pub type PrefetchCallback<'a> = dyn FnMut(&mut dyn KernelBackend, &AtomicBool) + Send + 'a;
+
 pub trait KernelBackend: AsKernelBackend {
+    /// Run the foreground exactly once. A cluster may concurrently fill an
+    /// independent cache using a different compute kind on the same snapshot.
+    /// Returning false cancels that work. Neither callback outlives this call.
+    fn with_prefetch(
+        &mut self,
+        _stop: &AtomicBool,
+        foreground: &mut dyn FnMut(&mut dyn KernelBackend) -> bool,
+        _prefetch: &mut PrefetchCallback<'_>,
+    ) {
+        foreground(self.as_kernel_backend());
+    }
+
     fn execute_request_stream(
         &mut self,
         stream: RequestStream<'_>,
