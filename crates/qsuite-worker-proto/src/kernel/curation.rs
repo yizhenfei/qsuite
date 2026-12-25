@@ -1167,6 +1167,252 @@ fn fingerprint_only_seeds_skip_forward_batch() {
 }
 
 #[test]
+fn index_universe_keeps_panel_scope_consistent_across_warmup_turnover() {
+    use qsuite_core::*;
+    let dir = tempfile::tempdir().unwrap();
+    let store = qsuite_store::DataStore::new(dir.path());
+    let days = (1..=20)
+        .map(|day| TradeDate::from_ymd(2024, 1, day).unwrap())
+        .collect::<Vec<_>>();
+    let index: SecurityId = "000300.SH".parse().unwrap();
+    let listed = date("2020-01-01");
+    let mut securities = vec![SecurityInfo::index(index, "Index", listed, None).unwrap()];
+    let mut constituents = Vec::new();
+    let mut bars = Vec::new();
+    let mut industries = Vec::new();
+    for i in 0..8u32 {
+        let id: SecurityId = format!("6000{i:02}.SH").parse().unwrap();
+        securities.push(SecurityInfo::stock(id, Board::Main, "Stock", listed, None).unwrap());
+        // Stock 0 exits during the warmup lookback [days[2], days[8]), so warmup=5 includes it
+        // while warmup=0 excludes it; stock 1 stays throughout.
+        let out_date = (i == 0).then_some(days[5]);
+        constituents.push(IndexConstituent::new(index, id, days[0], out_date).unwrap());
+        industries.push(SecurityIndustry {
+            security_id: id,
+            in_date: listed,
+            out_date: None,
+            sector: if i % 2 == 0 { "A" } else { "B" }.into(),
+            industry: if i % 2 == 0 { "A1" } else { "B1" }.into(),
+            subindustry: "S1".into(),
+        });
+        let mut previous = 10000 + i;
+        for (t, &trade_date) in days.iter().enumerate() {
+            let price = 10000 + i * (1 + t as u32) + (t as u32 % 3) * 10;
+            bars.push(DailyBar {
+                security_id: id,
+                trade_date,
+                open: price.into(),
+                high: price.into(),
+                low: price.into(),
+                close: price.into(),
+                pre_close: previous.into(),
+                volume: 1000.into(),
+                amount: (1000 * price).into(),
+                has_price_limit: false,
+                limit_up: Default::default(),
+                limit_down: Default::default(),
+                trade_status: TradeStatus::Trading,
+                risk_status: RiskStatus::Normal,
+            });
+            previous = price;
+        }
+    }
+    store
+        .publish_trading_calendar(
+            &TradingCalendar::new(
+                std::iter::once(date("1990-12-19"))
+                    .chain(days.clone())
+                    .collect(),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    store.publish_security_info(&securities).unwrap();
+    store.publish_security_industry(&industries).unwrap();
+    let idx_bars: Vec<_> = days
+        .iter()
+        .map(|&d| {
+            IndexDailyBar::new(
+                index,
+                d,
+                10.into(),
+                8.into(),
+                10.into(),
+                8.into(),
+                10.into(),
+                100,
+                1000.into(),
+            )
+            .unwrap()
+        })
+        .collect();
+    store
+        .publish_index_tables(&idx_bars, &constituents)
+        .unwrap();
+    store
+        .publish_market_tables(&[], &[(2024, bars)].into(), true)
+        .unwrap();
+    let mut data = DataEngine::new(store);
+    let stop = AtomicBool::new(false);
+    KernelSession::with_local_cache(&mut data, &ComputePool::new(2), |session| {
+        let prepared = session
+            .prepare_seed_eval(PrepareSeedEvalRequest {
+                segment_start: days[8],
+                segment_end: Some(days[19]),
+                universe: UniverseSpec::Index(index),
+                benchmark: index,
+                min_list_days: 0,
+                neutralize: NeutralizeMode::Sector,
+                exec_price: qsuite_eval::ExecPriceMode::Open,
+                custom_head: None,
+                periods_per_year: Some(242.0),
+            })
+            .unwrap();
+        let close_fields: FieldSet = [qsuite_factor::BuiltinField::AdjClose]
+            .into_iter()
+            .collect();
+        let narrow_view = session
+            .data
+            .prepare_projection_shared(
+                &prepared
+                    .eval
+                    .signal_data_request(0, close_fields.clone())
+                    .unwrap(),
+            )
+            .unwrap();
+        let wide_view = session
+            .data
+            .prepare_projection_shared(&prepared.eval.signal_data_request(5, close_fields).unwrap())
+            .unwrap();
+        assert_eq!(narrow_view.securities().len(), 7);
+        assert_eq!(wide_view.securities().len(), 8);
+        assert_eq!(
+            EvalContext(&narrow_view).panel_cache_scope(&prepared.eval),
+            prepared.panel_scope
+        );
+        assert_eq!(
+            EvalContext(&wide_view).panel_cache_scope(&prepared.eval),
+            prepared.panel_scope
+        );
+
+        let expr_short = "[steps]\noutput='close'";
+        let expr_warm = "[steps]\noutput='ts_mean(close, 5)'";
+        for omit_series in [true, false] {
+            let ComputeResponse::SeedsEvaluated(out) = session
+                .execute(
+                    ComputeRequest::EvalSeeds(EvalSeedBatch {
+                        eval: prepared.eval.clone(),
+                        warmup_days: 5,
+                        omit_series,
+                        fp: FingerprintConfig::default(),
+                        items: vec![
+                            EvalSeedItem {
+                                factor_id: 1,
+                                expr_toml: expr_warm.into(),
+                                need_eval: true,
+                                need_fingerprint: !omit_series,
+                            },
+                            EvalSeedItem {
+                                factor_id: 2,
+                                expr_toml: expr_short.into(),
+                                need_eval: true,
+                                need_fingerprint: false,
+                            },
+                        ],
+                    }),
+                    &stop,
+                )
+                .unwrap()
+            else {
+                panic!("expected SeedsEvaluated")
+            };
+            assert_eq!(out.panel_scope, prepared.panel_scope);
+            assert_eq!(out.meta.panel_scope, prepared.panel_scope);
+            assert_eq!(out.meta.fp_config_hash, prepared.fp_config_hash);
+            assert_eq!(
+                out.items[0].report.as_ref().unwrap().eval_config_hash,
+                prepared.eval_config_hash
+            );
+        }
+
+        // Seed the shared cache with a narrower warmup=0 panel for factor 2, then run ExactDedup
+        // at warmup=5 with prepared.panel_scope. It must accept panel_scope, bypass the mismatched
+        // width-7 cache entry, recompute at width-8, and return exact correlation cleanly.
+        let narrow_panel = EvalContext(&narrow_view)
+            .extract_dedup_panel(&FactorSpec::parse_toml(expr_short).unwrap(), &prepared.eval)
+            .unwrap();
+        let wide_short = EvalContext(&wide_view)
+            .extract_dedup_panel(&FactorSpec::parse_toml(expr_short).unwrap(), &prepared.eval)
+            .unwrap();
+        let wide_warm = EvalContext(&wide_view)
+            .extract_dedup_panel(&FactorSpec::parse_toml(expr_warm).unwrap(), &prepared.eval)
+            .unwrap();
+        assert_eq!(narrow_panel.security_count(), 7);
+        assert_eq!(wide_short.security_count(), 8);
+        let expected_corr = wide_warm
+            .correlate(2, &wide_short)
+            .unwrap()
+            .abs_mean_rank_corr;
+        session.panel_cache.insert(
+            &prepared.panel_scope,
+            2,
+            narrow_panel,
+            Some(RecomputedPanelSource::new(
+                narrow_view.manifest_id(),
+                &narrow_view,
+                expr_short,
+            )),
+        );
+        let warm_checked = check_factor(&FactorSpec::parse_toml(expr_warm).unwrap()).unwrap();
+        let ComputeResponse::DedupCompleted(dedup) = session
+            .execute(
+                ComputeRequest::ExactDedup(ExactDedupBatch {
+                    eval: prepared.eval.clone(),
+                    fp: FingerprintConfig::default(),
+                    panel_scope: prepared.panel_scope.clone(),
+                    warmup_days: 5,
+                    dedup_gate: DedupGateConfig {
+                        max_abs_rank_corr: 0.0,
+                        allow_replace: false,
+                        ..Default::default()
+                    },
+                    candidates: vec![DedupCandidateSpec {
+                        candidate_pos: 0,
+                        expr_toml: expr_warm.into(),
+                        expr_hash: warm_checked.expr_hash,
+                        historical_suspect_ids: vec![2],
+                    }],
+                    historical_factors: vec![(2, expr_short.into())],
+                    intra_round_pairs: vec![],
+                }),
+                &stop,
+            )
+            .unwrap()
+        else {
+            panic!("expected DedupCompleted")
+        };
+        let hits = &dedup.historical_conflicts_by_pos[&0];
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].0, 2);
+        assert_eq!(hits[0].1.to_bits(), expected_corr.to_bits());
+        assert_eq!(
+            session
+                .panel_cache
+                .get_checked(
+                    &prepared.panel_scope,
+                    2,
+                    Some(expr_short),
+                    Some(wide_view.manifest_id().as_str()),
+                    Some(8),
+                )
+                .unwrap()
+                .security_count(),
+            8
+        );
+    });
+}
+
+#[test]
 fn top5_matches_prepared_seed_metrics_and_omission_preserves_fingerprints() {
     let (dir, mut data) = seed_market();
     KernelSession::with_local_cache(&mut data, &ComputePool::new(2), |session| {

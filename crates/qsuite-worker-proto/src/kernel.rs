@@ -2190,6 +2190,7 @@ impl DedupWork<'_> {
         stop: &AtomicBool,
     ) -> Result<(), ProtoError> {
         let panel_scope = &req.panel_scope;
+        let expected_width = panels.values().next().map(DedupRankPanel::security_count);
         let gate = &req.dedup_gate;
         let mut priority_hits = HashMap::new();
         let mut cached = Vec::new();
@@ -2204,6 +2205,7 @@ impl DedupWork<'_> {
                         id,
                         self.accepted.get(&id).copied(),
                         data.manifest_id().map(|m| m.as_str()),
+                        expected_width,
                     )
                 {
                     slot.insert(other);
