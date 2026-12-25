@@ -1394,6 +1394,46 @@ async fn rolling_factor_set_restart_preserves_six_windows_while_waiting_for_a_wo
     cluster.finish().await;
 }
 
+fn assert_rolling_evals_match(actual: &FactorService, expected: &FactorService) {
+    use rusqlite::{Connection, OpenFlags, types::ValueRef};
+
+    let open = |store: &FactorService| {
+        Connection::open_with_flags(store.path(), OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap()
+    };
+    let actual_db = open(actual);
+    let expected_db = open(expected);
+    let sql = "SELECT * FROM factor_evals ORDER BY factor_id, eval_config_hash";
+    let mut actual_stmt = actual_db.prepare(sql).unwrap();
+    let mut expected_stmt = expected_db.prepare(sql).unwrap();
+    assert!(actual_stmt.column_names().eq(expected_stmt.column_names()));
+    let mut actual_rows = actual_stmt.query([]).unwrap();
+    let mut expected_rows = expected_stmt.query([]).unwrap();
+    let mut count = 0;
+    while let Some(expected) = expected_rows.next().unwrap() {
+        let actual = actual_rows.next().unwrap().expect("missing factor_eval");
+        let factor = expected.get::<_, i64>("factor_id").unwrap();
+        let hash = expected.get::<_, String>("eval_config_hash").unwrap();
+        for (i, name) in expected.as_ref().column_names().enumerate() {
+            if matches!(name, "id" | "evaluated_at") {
+                continue;
+            }
+            let a = actual.get_ref(i).unwrap();
+            let b = expected.get_ref(i).unwrap();
+            // ValueRef compares Text and Blob as raw bytes, including JSON.
+            match (a, b) {
+                (ValueRef::Real(x), ValueRef::Real(y)) => {
+                    assert_eq!(x.to_bits(), y.to_bits(), "{factor}/{hash}: {name}");
+                }
+                _ => assert_eq!(a, b, "{factor}/{hash}: {name}"),
+            }
+        }
+        count += 1;
+    }
+    assert!(actual_rows.next().unwrap().is_none(), "extra factor_eval");
+    // Close and volume in all eight windows, plus the forced member in the last five.
+    assert!(count >= 2 * 8 + 5, "only {count} factor_evals");
+}
+
 #[tokio::test]
 async fn rolling_factor_set_distributed_matches_single_worker_and_tracks_slice_progress() {
     use qsuite_storage::tasks::{TaskStatus, TaskStore};
@@ -1433,6 +1473,13 @@ async fn rolling_factor_set_distributed_matches_single_worker_and_tracks_slice_p
     assert_eq!(sizes, [1, 1, 1, 2, 2, 2, 2, 2]);
     assert_eq!(actual.slices[3].replaced_count, 1);
     assert_eq!(actual.slices[3].jaccard_prev, Some(0.5));
+    // A calendar request and eight foreground prepares are mandatory. Each
+    // non-final window may also prefetch unless resource pressure prevents it.
+    let prepare = &state.biz_counters["compute"]["PrepareSeedEval"];
+    let retries =
+        prepare["failures"].as_u64().unwrap() + prepare["resource_rejections"].as_u64().unwrap();
+    let prepared = prepare["attempts"].as_u64().unwrap() - retries;
+    assert!((10..=16).contains(&prepared), "{prepare}");
     cluster.finish().await;
 
     // Keep the reference cold so it cannot reuse the distributed screens or reports.
@@ -1461,11 +1508,30 @@ async fn rolling_factor_set_distributed_matches_single_worker_and_tracks_slice_p
         )
         .unwrap()
         .unwrap();
+    assert_rolling_evals_match(&store, &reference);
+    let completed = |db: &FactorService, task_id| {
+        db.prepare_factor_set_build(task_id)
+            .unwrap()
+            .rolling_progress
+            .unwrap()
+            .completed
+    };
+    let actual_windows = completed(&store, task);
+    let expected_windows = completed(&reference, id);
+    assert_eq!(actual_windows.len(), 8);
+    assert_eq!(actual_windows, expected_windows);
     for slice in actual.slices.iter_mut().chain(&mut expected.slices) {
         slice.created_at.clear();
     }
     assert_eq!(actual.factor_ids, expected.factor_ids);
     assert_eq!(actual.slices, expected.slices);
+    for (window, slice) in actual_windows.iter().zip(&actual.slices) {
+        assert_eq!(window.selected, slice.factor_ids);
+    }
+    assert_eq!(
+        serde_json::to_string(&actual.slices).unwrap(),
+        serde_json::to_string(&expected.slices).unwrap()
+    );
 }
 
 #[tokio::test]

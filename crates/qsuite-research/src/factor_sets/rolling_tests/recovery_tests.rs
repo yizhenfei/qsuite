@@ -1148,3 +1148,130 @@ fn dual_layer_hysteresis_end_to_end_prevents_seat_collapse_and_resumes_bit_exact
     assert_eq!(resumed.slices, expected.slices);
     assert_eq!(resumed.factor_ids, expected.factor_ids);
 }
+
+// Run the speculative branch to completion before letting selection advance.
+// This forces the largest possible lead without depending on thread scheduling.
+struct Ahead<'a> {
+    front: &'a mut Backend,
+    next: &'a mut Backend,
+    cancel: bool,
+}
+
+impl KernelBackend for Ahead<'_> {
+    fn with_prefetch(
+        &mut self,
+        stop: &AtomicBool,
+        foreground: &mut dyn FnMut(&mut dyn KernelBackend) -> bool,
+        prefetch: &mut PrefetchCallback<'_>,
+    ) {
+        prefetch(
+            self.next,
+            &AtomicBool::new(self.cancel || stop.load(Ordering::Acquire)),
+        );
+        foreground(self.front);
+    }
+
+    fn execute_request(
+        &mut self,
+        request: ComputeRequest,
+        stop: &AtomicBool,
+    ) -> std::result::Result<ComputeResponse, ProtoError> {
+        self.front.execute_request(request, stop)
+    }
+}
+
+#[test]
+fn prefetch_defers_incumbent_backfill_and_keeps_future_imports_visible_on_resume() {
+    let mut build = Build::with_ir_gate(Some(2.8));
+    let mut other = Build::new();
+    let store = &build.store;
+    let task = build.task;
+    let result = store.execute_study_factor_set_build_with_backend(
+        task,
+        &mut Ahead {
+            front: &mut build.backend,
+            next: &mut other.backend,
+            cancel: false,
+        },
+        None,
+        &mut |_, done, _| {
+            if done == 2 {
+                return Err(FactorServiceError::Interrupted(
+                    "pause before next window".into(),
+                ));
+            }
+            Ok(())
+        },
+    );
+    assert!(matches!(result, Err(FactorServiceError::Interrupted(_))));
+    let saved = build.plan().rolling_progress.unwrap();
+    assert_eq!(saved.completed.len(), 2);
+    assert!(saved.current.is_none() && saved.position.is_none());
+    assert_eq!(saved.completed[1].selected, [1, 2, 3]);
+    // The early screen rejected 3. Only the foreground knows it was selected.
+    assert_eq!(other.backend.inner.evaluated_ids, [1, 2, 4, 5]);
+    assert_eq!(add_factor(store, "close / open", "2024-01-30"), 6);
+    build.restart();
+    build.backend.inner.evaluated_ids.clear();
+    let actual = build.finish();
+    assert_eq!(build.backend.inner.evaluated_ids, [3, 6, 1, 2, 3, 4, 5, 6]);
+    let slice = build
+        .store
+        .get_study_factor_set_slice(None, actual.set.id, actual.slices[1].slice_seq)
+        .unwrap();
+    assert_eq!(slice.dropped_items[0].factor_id, 3);
+    assert_eq!(slice.dropped_items[0].research.top5_ir_5d, Some(1.25));
+    let mut serial = Build::with_ir_gate(Some(2.8));
+    add_factor(&serial.store, "close / open", "2024-01-30");
+    let expected = serial.finish();
+    assert_eq!(actual.items, expected.items);
+    assert_eq!(actual.factor_ids, expected.factor_ids);
+    assert_eq!(
+        build.plan().rolling_progress.unwrap().completed,
+        serial.plan().rolling_progress.unwrap().completed
+    );
+}
+
+#[test]
+fn cancelled_or_successful_prefetch_does_not_change_selection() {
+    for cancel in [false, true] {
+        let mut build = Build::new();
+        let mut other = Build::new();
+        let mut serial = Build::new();
+        let expected = serial.finish();
+        let mut next = Ahead {
+            front: &mut build.backend,
+            next: &mut other.backend,
+            cancel,
+        };
+        let got = build
+            .store
+            .execute_study_factor_set_build_with_backend(
+                build.task,
+                &mut next,
+                None,
+                &mut |_, _, _| Ok(()),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(got.factor_ids, expected.factor_ids);
+        if cancel {
+            assert_eq!(
+                next.front.inner.evaluated_ids,
+                serial.backend.inner.evaluated_ids
+            );
+            assert!(next.next.inner.evaluated_ids.is_empty());
+        } else {
+            assert_eq!(next.front.inner.evaluated_ids, [1, 2, 3, 4]);
+            assert_eq!(
+                next.next.inner.evaluated_ids,
+                [1, 2, 3, 4, 5, 1, 2, 3, 4, 5]
+            );
+        }
+        assert_eq!(build.backend.comparisons, serial.backend.comparisons);
+        assert_eq!(
+            build.plan().rolling_progress.unwrap().completed,
+            serial.plan().rolling_progress.unwrap().completed
+        );
+    }
+}

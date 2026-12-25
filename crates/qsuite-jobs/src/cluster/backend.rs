@@ -366,6 +366,7 @@ fn wire_error(e: ComputeErrorWire) -> ProtoError {
 struct Dispatch {
     cluster: Arc<WorkerCluster>,
     workload: WorkloadId,
+    prefetch: bool,
     manifest: Option<String>,
     manifest_pin: Option<Arc<ManifestPin>>,
     scope: String,
@@ -399,7 +400,12 @@ impl Dispatch {
         WorkerWait {
             id,
             cluster: self.cluster.clone(),
-            task: self.workload.task_id().zip(self.epoch),
+            // Only foreground waits belong in task progress and retry budgets.
+            task: self
+                .workload
+                .task_id()
+                .zip(self.epoch)
+                .filter(|_| !self.prefetch),
             on_waiting: self.on_waiting.clone(),
             reason: None,
             startup_failed: false,
@@ -507,6 +513,7 @@ impl Dispatch {
                     scheduler.submit(
                         ComputeBatch {
                             task_id: self.workload,
+                            prefetch: self.prefetch,
                             run_epoch,
                             batch_id,
                             submitted_at: Instant::now(),
@@ -537,6 +544,11 @@ impl Dispatch {
                     cluster.scale_wake.notify_one();
                     cluster.updates.send_replace(());
                     return Ok(Ticket(cluster.clone(), batch_id));
+                }
+                // Speculative cache fills must not queue behind the foreground
+                // when the task or cluster input budget has been exhausted.
+                if self.prefetch {
+                    return Err(ProtoError::Cancelled);
                 }
             }
             let _ = updates.changed().await;
@@ -1499,6 +1511,7 @@ impl ClusterComputeBackend {
             .clone()
             .or_else(|| tokio::runtime::Handle::try_current().ok());
         fork.dispatch.on_waiting = self.dispatch.on_waiting.clone();
+        fork.dispatch.prefetch = self.dispatch.prefetch;
         fork.dispatch.epoch = self.dispatch.epoch;
         fork.dispatch.manifest = self.dispatch.manifest.clone();
         fork.dispatch.manifest_pin = self.dispatch.manifest_pin.clone();
@@ -1520,6 +1533,7 @@ impl ClusterComputeBackend {
             dispatch: Dispatch {
                 cluster,
                 workload,
+                prefetch: false,
                 on_waiting: None,
                 epoch: None,
                 #[cfg(test)]
@@ -2292,7 +2306,58 @@ fn run_until_cancelled<T>(
     })
 }
 
+// Signal the child before thread::scope joins it, including during unwinding.
+struct StopPrefetch<'a>(&'a AtomicBool);
+
+impl Drop for StopPrefetch<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
 impl KernelBackend for ClusterComputeBackend {
+    fn with_prefetch(
+        &mut self,
+        stop: &AtomicBool,
+        foreground: &mut dyn FnMut(&mut dyn KernelBackend) -> bool,
+        prefetch: &mut PrefetchCallback<'_>,
+    ) {
+        if self.dispatch.prefetch || stop.load(Ordering::Acquire) || *self.cancel.borrow() {
+            foreground(self);
+            return;
+        }
+        let mut fork = self.fork_backend();
+        fork.dispatch.prefetch = true;
+        let waiting = Arc::new(AtomicBool::new(false));
+        fork.dispatch.on_waiting = Some(Arc::new({
+            let waiting = waiting.clone();
+            move |value| waiting.store(value, Ordering::Release)
+        }));
+        let child_stop = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let child = std::thread::Builder::new()
+                .spawn_scoped(scope, || prefetch(&mut fork, &child_stop));
+            let cancel = StopPrefetch(&child_stop);
+            let success = foreground(self);
+            if let Ok(child) = child {
+                // The fork shares the cancel watch. Callers can also stop a
+                // task using only the borrowed atomic while we wait for it.
+                while success
+                    && !child.is_finished()
+                    && !waiting.load(Ordering::Acquire)
+                    && !stop.load(Ordering::Acquire)
+                    && !*self.cancel.borrow()
+                {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                drop(cancel);
+                if child.join().is_err() {
+                    tracing::warn!("cache prefetch panicked; foreground will recheck missing data");
+                }
+            }
+        });
+    }
+
     fn execute_exact_stream(
         &mut self,
         stop: &AtomicBool,

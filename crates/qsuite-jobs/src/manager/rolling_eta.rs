@@ -1,5 +1,5 @@
-//! Display-only wall-clock estimates. Future windows are dependent and must
-//! never enter the scheduler's queue of executable work.
+//! Display-only wall-clock estimates. Only independently verified cache misses
+//! can be scheduled ahead of selection, never the extrapolated window count.
 use std::{
     collections::HashMap,
     sync::Mutex,

@@ -363,6 +363,7 @@ impl Chunk {
 }
 
 pub(super) struct ComputeBatch {
+    pub prefetch: bool,
     pub streaming: bool,
     pub backpressure_paused: bool,
     pub buffered_result_bytes: usize,
@@ -1357,12 +1358,14 @@ impl ComputeScheduler {
                 reserved_for_starving.insert(wid, bid);
             }
         }
+        // Within a flow, use spare capacity for prefetch only after checking
+        // foreground batches. The flow's service weight and accounting are unchanged.
         // Prioritize non-streaming nested child batches (e.g. CurateScreen submitted inside
         // CurateInspect's on_chunk callback) over outer streaming batches of the same flow,
         // and skip any streaming batch currently blocked on channel backpressure.
         let mut batch_ids: Vec<u64> = {
             let mut refs: Vec<&ComputeBatch> = self.batches.values().collect();
-            refs.sort_by_key(|b| (b.streaming, b.batch_id));
+            refs.sort_by_key(|b| (b.prefetch, b.streaming, b.batch_id));
             refs.into_iter().map(|b| b.batch_id).collect()
         };
         let cloud_enabled = self.cloud_enabled;
@@ -1427,9 +1430,12 @@ impl ComputeScheduler {
             let can_admit = |id: u64, budget: NodeBudget| {
                 budget.now_fits()
                     && rejected(id).is_none()
-                    && reserved_for_starving
-                        .get(&id)
-                        .is_none_or(|&owner| owner == bid)
+                    && reserved_for_starving.get(&id).is_none_or(|&owner| {
+                        owner == bid
+                            || (!b.prefetch
+                                && self.batches[&owner].prefetch
+                                && self.batches[&owner].task_id == b.task_id)
+                    })
             };
             // Unrelated long requests can keep a retained node's refill window
             // closed despite enough free memory. Keep bursts concentrated while

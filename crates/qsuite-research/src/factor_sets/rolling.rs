@@ -103,6 +103,23 @@ fn candidate_digest(candidates: &[FactorSetBuildCandidate]) -> String {
     format!("{:x}", hash.finalize())
 }
 
+fn same_candidates(
+    compiled: &[Candidate],
+    candidates: &[FactorSetBuildCandidate],
+    stop: Option<&AtomicBool>,
+) -> Result<bool> {
+    if compiled.len() != candidates.len() {
+        return Ok(false);
+    }
+    for (cached, input) in compiled.iter().zip(candidates) {
+        check_stop(stop)?;
+        if cached.id != input.factor_id || cached.expr != input.expr_toml {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 // The explicit includes are fixed for the lifetime of this plan. A skipped
 // legacy expression leaves a shorter compiled list, so it cannot mask an edit.
 fn refresh_compiled(
@@ -111,16 +128,7 @@ fn refresh_compiled(
     spec: &FactorSetFilterSpec,
     stop: Option<&AtomicBool>,
 ) -> Result<bool> {
-    let mut reuse = compiled.len() == candidates.len();
-    if reuse {
-        for (cached, input) in compiled.iter().zip(candidates) {
-            check_stop(stop)?;
-            if cached.id != input.factor_id || cached.expr != input.expr_toml {
-                reuse = false;
-                break;
-            }
-        }
-    }
+    let reuse = same_candidates(compiled, candidates, stop)?;
     if !reuse {
         // Release the previous window before allocating its replacement.
         *compiled = Vec::new();
@@ -217,6 +225,52 @@ impl Plan<'_> {
         )
     }
 
+    fn prefetch(
+        &self,
+        backend: &mut dyn KernelBackend,
+        start: TradeDate,
+        scope: RollingSliceScope<'_>,
+        ann: f64,
+        stop: &AtomicBool,
+    ) -> Result<()> {
+        check_stop(Some(stop))?;
+        let candidates = self.store.rolling_slice_candidates(&scope, self.spec)?;
+        if candidates.is_empty() {
+            return Ok(());
+        }
+        let prepared = prepare_seed_eval_with_overrides(
+            self.study,
+            start,
+            Some(scope.window_end),
+            self.spec.neutralize,
+            self.custom_head,
+            self.ppy,
+            backend,
+            Some(stop),
+        )?;
+        let mut changed = Vec::new();
+        let compiled = if same_candidates(&self.compiled, &candidates, Some(stop))? {
+            &self.compiled
+        } else {
+            refresh_compiled(&mut changed, &candidates, self.spec, Some(stop))?;
+            &changed
+        };
+        WindowEvaluation {
+            store: self.store,
+            prepared: &prepared,
+            spec: self.spec,
+            compiled,
+            input_digest: &candidate_digest(&candidates),
+            ann,
+            stop: Some(stop),
+        }
+        .prefetch(backend)
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the independent next window has no selection or checkpoint state"
+    )]
     fn run_window(
         &mut self,
         backend: &mut dyn KernelBackend,
@@ -225,6 +279,7 @@ impl Plan<'_> {
         previous: &[i64],
         required: &HashSet<i64>,
         progress: &mut Progress<'_>,
+        next: Option<(TradeDate, RollingSliceScope<'_>)>,
     ) -> Result<Vec<i64>> {
         let compilation_reused =
             refresh_compiled(&mut self.compiled, candidates, self.spec, self.stop)?;
@@ -268,28 +323,54 @@ impl Plan<'_> {
         };
         let mut correlation = Duration::ZERO;
         let mut waves = 0;
-        let selected = selection.select(
-            position.as_ref().map(|p| (p, saved_ids.as_slice())),
-            |wave, kept, limit| {
-                let started = Instant::now();
-                let result = rolling_corr::compare_wave(
-                    backend,
-                    prepared,
-                    &expressions,
-                    wave,
-                    kept,
-                    limit,
-                    self.stop,
-                )?;
-                correlation += started.elapsed();
-                Ok(result)
-            },
-            |cursor, ids| {
-                check_stop(self.stop)?;
-                waves += usize::from(self.spec.max_abs_rank_corr.is_some());
-                progress.wave(cursor, ids, ranked.len())
-            },
-        )?;
+        let mut select = |backend: &mut dyn KernelBackend| {
+            selection.select(
+                position.as_ref().map(|p| (p, saved_ids.as_slice())),
+                |wave, kept, limit| {
+                    let started = Instant::now();
+                    let result = rolling_corr::compare_wave(
+                        backend,
+                        prepared,
+                        &expressions,
+                        wave,
+                        kept,
+                        limit,
+                        self.stop,
+                    )?;
+                    correlation += started.elapsed();
+                    Ok(result)
+                },
+                |cursor, ids| {
+                    check_stop(self.stop)?;
+                    waves += usize::from(self.spec.max_abs_rank_corr.is_some());
+                    progress.wave(cursor, ids, ranked.len())
+                },
+            )
+        };
+        let selected = if let Some((start, scope)) = next
+            && self.spec.max_abs_rank_corr.is_some()
+            && ranked.len() > 1
+        {
+            let mut result = None;
+            backend.with_prefetch(
+                self.stop.unwrap_or(&AtomicBool::new(false)),
+                &mut |backend| {
+                    let outcome = select(backend);
+                    let ok = outcome.is_ok();
+                    result = Some(outcome);
+                    ok
+                },
+                &mut |backend, stop| {
+                    if let Err(error) = self.prefetch(backend, start, scope, ann, stop) {
+                        tracing::debug!(%error, window_end = %scope.window_end,
+                            "rolling prefetch stopped; foreground will recheck the cache");
+                    }
+                },
+            );
+            result.ok_or_else(|| invalid("missing foreground rolling selection"))??
+        } else {
+            select(backend)?
+        };
         tracing::info!(
             task_id = ?progress.task.as_ref().map(|t| t.id),
             study_id = self.study.id,
@@ -417,20 +498,18 @@ pub(super) fn build_rolling_slices_with_backend(
         .last()
         .map_or_else(Vec::new, |r| r.factor_ids.clone());
     let mut last_hash = None;
-    for (idx, window) in schedule.into_iter().enumerate() {
+    let scope = |window_end| RollingSliceScope {
+        study_id: study.id,
+        segment_seq,
+        build_segment_seq,
+        window_end,
+        resolved_segment_end: calendar.resolved_end,
+        holdout_unlocked_at: holdout,
+    };
+    for (idx, window) in schedule.iter().copied().enumerate() {
         check_stop(stop)?;
         let (_, start, end, _) = window;
-        let mut candidates = store.rolling_slice_candidates(
-            &RollingSliceScope {
-                study_id: study.id,
-                segment_seq,
-                build_segment_seq,
-                window_end: end,
-                resolved_segment_end: calendar.resolved_end,
-                holdout_unlocked_at: holdout,
-            },
-            spec,
-        )?;
+        let mut candidates = store.rolling_slice_candidates(&scope(end), spec)?;
         // A restart must not add newly imported factors to a window already
         // started. Still honor edits to existing expressions and governance.
         let saved = tracker
@@ -497,6 +576,9 @@ pub(super) fn build_rolling_slices_with_backend(
                     &previous,
                     &required,
                     &mut tracker,
+                    schedule
+                        .get(idx + 1)
+                        .map(|&(_, start, end, _)| (start, scope(end))),
                 )?;
                 tracker.current()?.selected = ids;
             }

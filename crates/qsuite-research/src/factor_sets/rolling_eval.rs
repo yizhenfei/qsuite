@@ -406,6 +406,58 @@ impl WindowEvaluation<'_> {
         )
     }
 
+    fn key(&self, gate: Option<&Gate>) -> WindowKey {
+        WindowKey {
+            db: self.store.path().to_owned(),
+            eval: self.prepared.eval_config_hash.clone(),
+            candidates: self.input_digest.to_owned(),
+            horizon: gate.map(|g| g.horizon),
+        }
+    }
+
+    /// Fill only independent caches. The foreground always re-reads the
+    /// window and backfills incumbents and final-window detail rows.
+    pub(super) fn prefetch(&self, backend: &mut dyn KernelBackend) -> Result<()> {
+        let gate = Gate::for_spec(self.spec, self.ann);
+        let Some(_fill) = self.key(gate.as_ref()).try_start() else {
+            return Ok(());
+        };
+        let ids: Vec<_> = self.compiled.iter().map(|c| c.id).collect();
+        let cached = self
+            .store
+            .cached_window_eval_ids(&self.prepared.eval_config_hash, &ids)?;
+        let mut pending: Vec<_> = self
+            .compiled
+            .iter()
+            .filter(|c| !cached.contains(&c.id))
+            .collect();
+        let mut stats = EvaluationStats::default();
+        let mut silent = |_: &str, _, _| Ok(());
+        if !pending.is_empty()
+            && let Some(gate) = &gate
+        {
+            let known = self.spec.include_ids.iter().copied().collect();
+            self.screen(
+                Some(backend),
+                gate,
+                &mut pending,
+                &known,
+                &mut silent,
+                &mut stats,
+            )?;
+        }
+        if !pending.is_empty() {
+            self.evaluate_full(backend, &pending, cached.len(), &mut silent, &mut stats)?;
+        }
+        tracing::info!(
+            window_end = %self.prepared.resolved_end,
+            screened = stats.screened,
+            evaluated = stats.evaluated,
+            "rolling window prefetch completed"
+        );
+        Ok(())
+    }
+
     pub fn ranked(
         &self,
         backend: &mut dyn KernelBackend,
@@ -427,12 +479,7 @@ impl WindowEvaluation<'_> {
         let ids: Vec<_> = self.compiled.iter().map(|c| c.id).collect();
         let hash = &self.prepared.eval_config_hash;
         let gate = Gate::for_spec(self.spec, self.ann);
-        let key = WindowKey {
-            db: self.store.path().to_owned(),
-            eval: hash.clone(),
-            candidates: self.input_digest.to_owned(),
-            horizon: gate.as_ref().map(|g| g.horizon),
-        };
+        let key = self.key(gate.as_ref());
         // Claim before reading so the uncontended path needs a single lookup.
         // A concurrent reader can still finish on a warm cache without waiting.
         let mut fill = key.try_start();
