@@ -9,6 +9,7 @@ HELPER="${SCRIPT_DIR}/deploy_prod_helper.py"
 
 DEPLOY_SSH_TARGET="${DEPLOY_SSH_TARGET:-aliyun}"
 DEPLOY_COMPOSE_DIR="${DEPLOY_COMPOSE_DIR:-/data/qsuite}"
+DEPLOY_PRE_RELEASE_BACKUP_KEEP="${DEPLOY_PRE_RELEASE_BACKUP_KEEP:-2}"
 MASTER_REPO="qsuite"
 WORKER_REPO="qsuite-worker"
 MASTER_BASE_IMAGE_TAG="qsuite-runtime-base:latest"
@@ -47,6 +48,9 @@ usage() {
   --after-db-restore        仅与 --rollback 联用：确认已完成停服整库备份回档后允许切回旧镜像
   --skip-local-cli          部署完成后跳过在本机（DevBox）安装最新 qsuite CLI
   -h, --help                显示此帮助信息
+
+环境变量:
+  DEPLOY_PRE_RELEASE_BACKUP_KEEP  发版成功后保留的最新 pre-release-*.db 热备份数（默认: 2）
 
 示例:
   ./scripts/deploy-prod.sh
@@ -152,6 +156,8 @@ if [[ -n "${HEALTH_TIMEOUT_OVERRIDE}" ]]; then
   python3 "${HELPER}" resolve-health-timeout --has-migration 0 --override "${HEALTH_TIMEOUT_OVERRIDE}" >/dev/null \
     || fail "--health-timeout 必须为正整数: ${HEALTH_TIMEOUT_OVERRIDE}"
 fi
+DEPLOY_PRE_RELEASE_BACKUP_KEEP="$(python3 "${HELPER}" resolve-backup-keep --value "${DEPLOY_PRE_RELEASE_BACKUP_KEEP}")" \
+  || fail "DEPLOY_PRE_RELEASE_BACKUP_KEEP 必须为正整数: ${DEPLOY_PRE_RELEASE_BACKUP_KEEP}"
 
 cd "${REPO_ROOT}"
 
@@ -452,6 +458,46 @@ if not live and last_path.is_file():
     live = last_path.read_text(encoding="utf-8").strip()
 print(live)
 PY
+}
+
+prune_remote_pre_release_backups() {
+  local cfg_b64
+  cfg_b64="$(python3 - "${DEPLOY_COMPOSE_DIR}/backups" "${DEPLOY_PRE_RELEASE_BACKUP_KEEP}" "${BACKUP_PATH:-}" <<'PY'
+import base64, json, sys
+backups_dir, keep_str, backup_path = sys.argv[1], sys.argv[2], sys.argv[3]
+cfg = {
+    "backups_dir": backups_dir,
+    "keep": int(keep_str),
+    "protect": [backup_path] if backup_path else [],
+}
+print(base64.b64encode(json.dumps(cfg, ensure_ascii=False).encode("utf-8")).decode("ascii"))
+PY
+)"
+  local prune_out
+  if prune_out="$(ssh "${SSH_OPTS[@]}" "${DEPLOY_SSH_TARGET}" \
+    python3 - prune-pre-release-backups --config-b64 "${cfg_b64}" < "${HELPER}")"; then
+    local summary
+    summary="$(python3 - "${prune_out}" <<'PY'
+import json, sys
+try:
+    doc = json.loads(sys.argv[1])
+except json.JSONDecodeError:
+    sys.exit(0)
+deleted = doc.get("deleted") or []
+if deleted:
+    kept = doc.get("kept") or []
+    print(
+        f"已清理旧迁移前备份 {len(deleted)} 个（释放 {doc.get('freed_human', '0 B')}），"
+        f"保留最新 {len(kept)} 个: {', '.join(deleted)}"
+    )
+PY
+)"
+    if [[ -n "${summary}" ]]; then
+      log "${summary}"
+    fi
+  else
+    log "WARN: 自动清理旧迁移前备份失败（生产部署已成功），请手动检查 ${DEPLOY_COMPOSE_DIR}/backups"
+  fi
 }
 
 install_local_cli() {
@@ -1075,6 +1121,7 @@ REMOTE_RESTART
   "${MASTER_REPO}" "${WORKER_REPO}" "${HEALTH_TIMEOUT}"
 then
   append_remote_ledger "deploy" "${TARGET_SHA}" "${BUILD_SHA}" "${BUILD_ID}" "${LIVE_SHA}" "${FULL_IMAGE}" "${HAS_MIGRATION}" "${BACKUP_PATH}" "${CI_VERIFIED}" "succeeded"
+  prune_remote_pre_release_backups
   log "部署完成！当前运行版本: ${BUILD_SHA} (build_id=${BUILD_ID}, repos: ${MASTER_REPO}, ${WORKER_REPO})"
   install_local_cli
   if [[ "${NOTIFY_PROTOCOL_CLI}" -eq 1 ]]; then
