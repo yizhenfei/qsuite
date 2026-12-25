@@ -992,3 +992,83 @@ def test_2015_sse_plain_na_boilerplate_and_invalid_entity_filter() -> None:
     assert obs_bp is not None
     assert obs_bp.ownership_type == "local_soe"
     assert obs_bp.controller_name == "地方国资管理机构"
+
+
+def test_sse_multipage_table_and_reverse_prose() -> None:
+    # Multi-page SSE legal-person spill-over (600019.SH style): page P must outscore P+1.
+    pages_legal = [
+        "封面",
+        (
+            "(二) 实际控制人情况\n1 法人\n√适用 □不适用\n"
+            "名称 中国宝武钢铁集团有限公司\n单位负责人 胡望明\n"
+        ),
+        (
+            "2 自然人\n□适用 √不适用\n"
+            "3 公司不存在实际控制人情况的特别说明\n□适用 √不适用\n"
+            "4 报告期内公司控制权发生变更的情况说明\n□适用 √不适用\n"
+            "5 公司与实际控制人之间的产权及控制关系的方框图\n√适用 □不适用\n"
+            "6 实际控制人通过信托或其他资产管理方式控制公司\n□适用 √不适用\n"
+            "(三) 控股股东及实际控制人其他情况介绍\n□适用 √不适用"
+        ),
+    ]
+    ex_legal = locate_controller_excerpt(pages_legal)
+    obs_legal = extract_l1_annual_report(
+        security_id="600019.SH",
+        report_year=2023,
+        ann_date="2024-04-27",
+        cninfo_url="u",
+        excerpt=ex_legal,
+    )
+    assert obs_legal is not None
+    assert obs_legal.ownership_type == "central_soe"
+    assert obs_legal.controller_name == "中国宝武钢铁集团有限公司"
+    assert obs_legal.changed_in_period is False
+
+    # Multi-page SSE natural-person spill-over (688013.SH style).
+    pages_nat = [
+        "封面",
+        (
+            "(二) 实际控制人情况\n1 法人\n□适用 √不适用\n"
+            "2 自然人\n√适用 □不适用\n姓名 陈望东\n国籍 中国\n"
+        ),
+        (
+            "3 公司不存在实际控制人情况的特别说明\n□适用 √不适用\n"
+            "4 报告期内公司控制权发生变更的情况说明\n□适用 √不适用\n"
+            "5 公司与实际控制人之间的产权及控制关系的方框图\n√适用 □不适用"
+        ),
+    ]
+    ex_nat = locate_controller_excerpt(pages_nat)
+    obs_nat = extract_l1_annual_report(
+        security_id="688013.SH",
+        report_year=2023,
+        ann_date="2024-04-20",
+        cninfo_url="u",
+        excerpt=ex_nat,
+    )
+    assert obs_nat is not None
+    assert obs_nat.ownership_type == "private"
+    assert obs_nat.controller_name == "陈望东"
+    assert obs_nat.changed_in_period is False
+
+    # Reverse prose phrasing (600028.SH / 600018.SH styles).
+    obs_sinopec = extract_l1_annual_report(
+        security_id="600028.SH",
+        report_year=2023,
+        ann_date="2024-03-25",
+        cninfo_url="u",
+        excerpt="(3) 实际控制人情况\n中国石化集团公司是中国石化的实际控制人。",
+    )
+    assert obs_sinopec is not None
+    assert obs_sinopec.ownership_type == "central_soe"
+    assert obs_sinopec.controller_name == "中国石化集团公司"
+
+    obs_sipg = extract_l1_annual_report(
+        security_id="600018.SH",
+        report_year=2014,
+        ann_date="2015-03-28",
+        cninfo_url="u",
+        excerpt="(一) 实际控制人情况\n上海市国有资产监督管理委员会是本公司的控股股东和实际控制人。",
+    )
+    assert obs_sipg is not None
+    assert obs_sipg.ownership_type == "local_soe"
+    assert obs_sipg.controller_name == "上海市国有资产监督管理委员会"

@@ -20,7 +20,7 @@ PROMPT_VERSION = "ownership-v1"
 
 TOC_RE = re.compile(r"目\s*录")
 STRONG_CTRL_HEADER_RE = re.compile(
-    r"(?:[（(][二三四][）)]|[234]、|\d+\.\d+\s*)\s*(?:公司)?(?:控股股东及)?实际控制人"
+    r"(?:[（(][一二三四1234][）)]|[1234]、|\d+\.\d+\s*)\s*(?:公司)?(?:控股股东及)?实际控制人"
     r"(?:情况|及其一致行动人|简介|和公司控股股东)"
 )
 DECOY_STRONG_TOKENS = ("承诺事项履行情况", "对外担保", "关联交易", "担保总额")
@@ -130,7 +130,7 @@ SZSE_NAT_TABLE_RE = re.compile(
     + NAT_TOKEN_PAT
 )
 SSE_CTRL_SECTION_RE = re.compile(
-    r"(?:[（(][二三][）)]|[23]、)?\s*实际控制人情况([\s\S]{0,1800})"
+    r"(?:[（(][一二三123][）)]|[123]、)?\s*实际控制人情况([\s\S]{0,2400})"
 )
 SSE_LEGAL_APPLICABLE_RE = re.compile(r"1\s*法人[\s\S]{0,30}?[√✓☑]\s*适用([\s\S]{0,500})")
 SSE_LEGAL_FALLBACK_RE = re.compile(r"法人[\s\S]{0,100}?名称\s+([^\n\r\s]{2,50})")
@@ -149,6 +149,10 @@ SAME_SH_INLINE_RE = re.compile(
 )
 PROSE_CTRL_RE = re.compile(
     r"(?:公司)?实际控制人(?:为|是|[：:])\s*([\u4e00-\u9fff（）()]{2,35})"
+)
+REVERSE_PROSE_CTRL_RE = re.compile(
+    r"([\u4e00-\u9fff（）()]{2,35})(?:为|是)(?:本公司|公司|[\u4e00-\u9fff]{2,10})的"
+    r"(?:控股股东(?:[、和及与]|及)?)?实际控制人"
 )
 UNCHANGED_RE = re.compile(
     r"(报告期(?:内)?实际控制人(?:未发生变更|未发生变化|没有发生变更|无变更)|"
@@ -202,31 +206,38 @@ def _score_controller_page(idx: int, text: str) -> int:
         return -999
     if idx < 10 and TOC_RE.search(text[:300]):
         return -999
+    stripped = SSE_NO_CTRL_BOILERPLATE_RE.sub("", text)
     has_strong_header = bool(STRONG_CTRL_HEADER_RE.search(text))
-    has_no_ctrl_decl = bool(NO_CTRL_RE.search(SSE_NO_CTRL_BOILERPLATE_RE.sub("", text)))
+    has_applicable_sse = bool(
+        SSE_LEGAL_APPLICABLE_RE.search(text) or SSE_NAT_APPLICABLE_RE.search(text)
+    )
+    has_no_ctrl_applicable = bool(SSE_NO_CTRL_APPLICABLE_RE.search(stripped))
+    has_no_ctrl_decl = bool(NO_CTRL_RE.search(stripped))
     has_strong_signal = (
         "实际控制人性质" in text
         or has_strong_header
+        or has_applicable_sse
+        or has_no_ctrl_applicable
         or has_no_ctrl_decl
         or "实际控制人名称" in text
         or "实际控制人姓名" in text
-        or "公司不存在实际控制人情况的特别说明" in text
         or bool(SAME_AS_CTRL_SH_RE.search(text))
     )
     score = 0
     if "实际控制人性质" in text:
-        score += 12
+        score += 25
     if has_strong_header:
-        score += 11
+        score += 25
+    if has_applicable_sse:
+        score += 14
+    if has_no_ctrl_applicable:
+        score += 14
+    if "实际控制人名称" in text or "实际控制人姓名" in text:
+        score += 12
     if has_no_ctrl_decl:
         score += 10
-    if "实际控制人名称" in text or "实际控制人姓名" in text:
-        score += 9
-    if (
-        "公司不存在实际控制人情况的特别说明" in text
-        or bool(SAME_AS_CTRL_SH_RE.search(text))
-    ):
-        score += 8
+    if SAME_AS_CTRL_SH_RE.search(text):
+        score += 10
     if any(
         tok in text
         for tok in (
@@ -236,17 +247,17 @@ def _score_controller_page(idx: int, text: str) -> int:
             "变更情况索引",
         )
     ):
-        score += 4
+        score += 2
     if (
         "公司与实际控制人之间的产权及控制关系" in text
         or "公司与实际控制人之间的产权和控制关系" in text
     ):
-        score += 4
+        score += 2
     if any(
-        tok in text for tok in ("实际控制人情况", "控股股东及实际控制人情况", "实际控制人简介")
+        tok in stripped for tok in ("实际控制人情况", "控股股东及实际控制人情况", "实际控制人简介")
     ):
         score += 3
-    if "实际控制人" in text:
+    if "实际控制人" in stripped:
         score += 1
     if not has_strong_signal:
         if any(tok in text for tok in DECOY_STRONG_TOKENS):
@@ -256,7 +267,7 @@ def _score_controller_page(idx: int, text: str) -> int:
     return score
 
 
-def locate_controller_excerpt(pages_text: list[str], *, max_chars: int = 3000) -> str:
+def locate_controller_excerpt(pages_text: list[str], *, max_chars: int = 3600) -> str:
     """Locates statutory actual-controller disclosure pages while avoiding TOC and decoys."""
     scored: list[tuple[int, int]] = []
     for idx, text in enumerate(pages_text):
@@ -270,7 +281,24 @@ def locate_controller_excerpt(pages_text: list[str], *, max_chars: int = 3000) -
     best_score, neg_idx = max(strong if strong else scored)
     del best_score
     top_idx = -neg_idx
+    top_pg = pages_text[top_idx]
+    if (
+        top_idx > 0
+        and not STRONG_CTRL_HEADER_RE.search(top_pg)
+        and "实际控制人性质" not in top_pg
+    ):
+        prev_pg = pages_text[top_idx - 1]
+        if (
+            STRONG_CTRL_HEADER_RE.search(prev_pg)
+            or SSE_LEGAL_APPLICABLE_RE.search(prev_pg)
+            or SSE_NAT_APPLICABLE_RE.search(prev_pg)
+            or "实际控制人情况" in prev_pg
+        ):
+            top_idx -= 1
+
     window = "\n".join(pages_text[top_idx : top_idx + 2])
+    if len(window) < max_chars and top_idx + 2 < len(pages_text):
+        window = window + "\n" + pages_text[top_idx + 2]
 
     m = STRONG_CTRL_HEADER_RE.search(window)
     if m:
@@ -317,6 +345,8 @@ def _clean_entity_name(raw: str) -> str:
         if hdr in cleaned:
             cleaned = cleaned.split(hdr)[-1]
     cleaned = cleaned.strip("。，；：:")
+    if cleaned in {"无", "不适用", "其他情况说明"}:
+        return ""
     if any(bad in cleaned for bad in INVALID_ENTITY_SUBSTRINGS):
         return ""
     return cleaned
@@ -532,28 +562,29 @@ def extract_l1_annual_report(
                         security_id, ann_date, eff, kind, name, changed, conf, cninfo_url, excerpt
                     )
 
-    # 7. 2010-2011 prose fallback (`公司实际控制人为XXX` / `实际控制人：XXX`).
-    for pm in PROSE_CTRL_RE.finditer(stripped):
-        raw_name = _clean_entity_name(pm.group(1))
-        if not raw_name or raw_name in ("一致行动人", "情况", "及控股股东"):
-            continue
-        if raw_name.endswith(("先生", "女士")):
-            return _make_ar_obs(
-                security_id,
-                ann_date,
-                eff,
-                "private",
-                raw_name[:-2],
-                changed,
-                0.90,
-                cninfo_url,
-                excerpt,
-            )
-        kind, conf = classify_controller_text("", raw_name)
-        if kind is not None:
-            return _make_ar_obs(
-                security_id, ann_date, eff, kind, raw_name, changed, conf, cninfo_url, excerpt
-            )
+    # 7. Prose fallback (`公司实际控制人为XXX` / `XXX是公司的实际控制人`).
+    for pat in (PROSE_CTRL_RE, REVERSE_PROSE_CTRL_RE):
+        for pm in pat.finditer(stripped):
+            raw_name = _clean_entity_name(pm.group(1))
+            if not raw_name or raw_name in ("一致行动人", "情况", "及控股股东"):
+                continue
+            if raw_name.endswith(("先生", "女士")):
+                return _make_ar_obs(
+                    security_id,
+                    ann_date,
+                    eff,
+                    "private",
+                    raw_name[:-2],
+                    changed,
+                    0.90,
+                    cninfo_url,
+                    excerpt,
+                )
+            kind, conf = classify_controller_text("", raw_name)
+            if kind is not None:
+                return _make_ar_obs(
+                    security_id, ann_date, eff, kind, raw_name, changed, conf, cninfo_url, excerpt
+                )
     return None
 
 
