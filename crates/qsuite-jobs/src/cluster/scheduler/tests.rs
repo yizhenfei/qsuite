@@ -2,6 +2,7 @@ use super::*;
 
 mod adaptive;
 mod combine_demand;
+mod gru_occupancy;
 
 fn exact_sample(replace: bool) -> ExactDedupBatch {
     ExactDedupBatch {
@@ -897,7 +898,7 @@ fn screen_worker_rank_prefers_idle_multithread_remote_over_warm_busy_local() {
             load: Some(Load {
                 estimate: 10.0,
                 threads: 1,
-                serial: true,
+                occupancy: Occupancy::Serial,
                 report_seq: 0,
             }),
             progress_tx: None,
@@ -913,7 +914,7 @@ fn screen_worker_rank_prefers_idle_multithread_remote_over_warm_busy_local() {
             load: Some(Load {
                 estimate: 10.0,
                 threads: 16,
-                serial: false,
+                occupancy: Occupancy::Shared,
                 report_seq: 0,
             }),
             progress_tx: None,
@@ -1754,7 +1755,7 @@ fn exact_waves_spread_before_reusing_a_warm_worker_with_overdue_requests() {
                 load: Some(Load {
                     estimate: 2.,
                     threads: 16,
-                    serial: false,
+                    occupancy: Occupancy::Shared,
                     report_seq: 0,
                 }),
                 progress_tx: None,
@@ -1784,7 +1785,7 @@ fn exact_work_avoids_training_even_when_the_trainer_has_a_free_slot() {
             load: Some(Load {
                 estimate: 0.001,
                 threads: 16,
-                serial: false,
+                occupancy: Occupancy::Shared,
                 report_seq: 0,
             }),
             progress_tx: None,
@@ -1932,7 +1933,7 @@ fn reserve_hysteresis_serial_capacity_and_monotonic_demand() {
             load: Some(Load {
                 estimate: 100.,
                 threads: 1,
-                serial: true,
+                occupancy: Occupancy::Serial,
                 report_seq: 0,
             }),
             reply,
@@ -2618,8 +2619,8 @@ fn long_indivisible_compute_deadlines_exceed_300s_and_run_gru_is_serial() {
     let now = Instant::now();
     let c = s.next(&mut nodes, true, now).unwrap().unwrap();
     let a = s.charge(c, &nodes[&1], 1, 1, now);
-    assert!(!a.load.serial);
-    assert_eq!(a.load.threads, expected_units.min(16));
+    assert_eq!(a.load.occupancy, Occupancy::CpuTraining);
+    assert_eq!(a.load.threads, 16);
     assert!(a.deadline >= now + Duration::from_secs(7200));
 
     // Explicit GPU preference remains serial / 1 host thread.
@@ -2641,7 +2642,7 @@ fn long_indivisible_compute_deadlines_exceed_300s_and_run_gru_is_serial() {
     gpu_s.submit(batch(12, 12, gpu_in), TaskPriority::Normal);
     let c_gpu = gpu_s.next(&mut gpu_nodes, true, now).unwrap().unwrap();
     let a_gpu = gpu_s.charge(c_gpu, &gpu_nodes[&2], 3, 3, now);
-    assert!(a_gpu.load.serial);
+    assert_eq!(a_gpu.load.occupancy, Occupancy::Serial);
     assert_eq!(a_gpu.load.threads, 1);
 
     let comb_req = ComputeRequest::RunCombine(RunCombineRequest {
@@ -2762,7 +2763,7 @@ fn active_task_ids_tracks_all_task_kinds_and_retire_waits_for_inflight() {
             load: Some(Load {
                 estimate: 100.,
                 threads: 1,
-                serial: true,
+                occupancy: Occupancy::Serial,
                 report_seq: 0,
             }),
             progress_tx: None,
@@ -4287,7 +4288,11 @@ fn unresolved_overrun_floor_caps_full_worker_at_two_attempts_and_keeps_serial_op
     let mk = |estimate: f64, threads: usize, serial: bool| Load {
         estimate,
         threads,
-        serial,
+        occupancy: if serial {
+            Occupancy::Serial
+        } else {
+            Occupancy::Shared
+        },
         report_seq: 0,
     };
     n.telemetry.report_seq = 1;
@@ -4614,7 +4619,7 @@ fn ordered_combine_shards_enforce_slot_expose_parallelism_and_use_fold_seed_cost
     assert_ne!(a1.worker, a2.worker);
     assert_eq!(a1.load.threads, 8);
     assert_eq!(a2.load.threads, 8);
-    assert!(!a1.load.serial);
+    assert_eq!(a1.load.occupancy, Occupancy::Shared);
     // Third shard must block because both 1-slot nodes are occupied.
     assert!(c.allocate(99, None).unwrap().is_none());
 

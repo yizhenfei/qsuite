@@ -981,6 +981,8 @@ impl Dispatch {
                 Some(qsuite_storage::tasks::WaitReason::Memory)
             } else if waiting_for_backoff {
                 Some(qsuite_storage::tasks::WaitReason::Backoff)
+            } else if blocked == Some(scheduler::BlockedReason::Worker) {
+                Some(qsuite_storage::tasks::WaitReason::Worker)
             } else {
                 None
             };

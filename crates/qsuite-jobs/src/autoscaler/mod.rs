@@ -761,7 +761,10 @@ fn estimated_memory(ty: &str) -> u64 {
     infer_instance_vcpus(ty) as u64 * ratio * 4 / 5
 }
 
-fn worker_capacity(w: &WorkerNodeSnapshot, d: &crate::SchedulerDemandSnapshot) -> Vec<Capacity> {
+pub(crate) fn worker_capacity(
+    w: &WorkerNodeSnapshot,
+    d: &crate::SchedulerDemandSnapshot,
+) -> Vec<Capacity> {
     if w.state != WorkerState::Active {
         return vec![];
     }

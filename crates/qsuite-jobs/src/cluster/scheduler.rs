@@ -239,6 +239,7 @@ pub(super) struct ResourceDemand {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum BlockedReason {
+    Worker,
     Slot,
     TemporaryDisk,
     Memory,
@@ -465,11 +466,18 @@ pub(super) struct Attempt {
     pub deadline: Instant,
     pub load: Load,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Occupancy {
+    Shared,
+    Serial,
+    CpuTraining,
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct Load {
     pub estimate: f64,
     pub threads: usize,
-    pub serial: bool,
+    occupancy: Occupancy,
     pub report_seq: u64,
 }
 impl Load {
@@ -493,7 +501,13 @@ impl Load {
             .keys()
             .filter(|id| !t.memory_waiters.contains(id))
             .count();
-        let share = (n.effective_threads() as f64 / active.max(1) as f64).min(self.threads as f64);
+        let share = if self.occupancy == Occupancy::CpuTraining {
+            // Extrapolate this fixed request in wall time. Dividing the node
+            // equally among peers would shorten its ETA when a peer arrives.
+            self.threads as f64
+        } else {
+            (n.effective_threads() as f64 / active.max(1) as f64).min(self.threads as f64)
+        };
         let consumed = ms as f64 * share / 1000.;
         let rem = estimate_remaining_core_secs(
             self.estimate,
@@ -502,6 +516,22 @@ impl Load {
             self.threads,
         );
         (rem, true, false)
+    }
+    // The broker holds a CPU training lease until the request returns, even
+    // when a short or open-ended fold estimate has already been consumed.
+    fn reservation(self, n: &Node, req: u64) -> usize {
+        let t = &n.telemetry;
+        if self.occupancy == Occupancy::CpuTraining
+            && t.report_seq > self.report_seq
+            && t.request_running_ms.len() == 1
+            && t.request_running_ms.contains_key(&req)
+            && t.request_progress.get(&req).is_some_and(|&f| f > 0.)
+            && t.busy_threads > 0
+        {
+            // Only a lone, progressing request can own the entire busy count.
+            return self.threads.min(t.busy_threads);
+        }
+        self.threads
     }
     fn reserve(self, remaining: f64) -> f64 {
         remaining.min(self.threads as f64 * WINDOW)
@@ -516,6 +546,12 @@ impl Node {
             .sum::<usize>()
             .div_ceil(self.effective_threads().max(1))
     }
+    fn training_occupied(&self) -> bool {
+        self.pending.values().any(|p| {
+            p.load
+                .is_some_and(|load| load.occupancy == Occupancy::CpuTraining)
+        })
+    }
     fn gap(&mut self) -> Option<(f64, f64)> {
         let threads = self.effective_threads() as f64;
         if !self.active() || threads == 0. {
@@ -523,9 +559,15 @@ impl Node {
         }
         let mut used = 0.;
         let mut count = 0;
+        let mut training = false;
         for (&req, p) in &self.pending {
             if let Some(load) = p.load {
                 count += 1;
+                if load.occupancy == Occupancy::CpuTraining {
+                    training = true;
+                    used += load.reservation(self, req) as f64 * WINDOW;
+                    continue;
+                }
                 used += load.reserve(if p.reply.is_closed() {
                     load.estimate
                 } else {
@@ -541,7 +583,7 @@ impl Node {
             return None;
         }
         let seconds = used / threads;
-        if seconds < WORKER_REFILL_SECS {
+        if seconds < WORKER_REFILL_SECS || training {
             self.refilling = true;
         }
         if seconds >= WINDOW {
@@ -1479,12 +1521,20 @@ impl ComputeScheduler {
                             && check_set.iter().all(|(_, bg)| bg.mem_pressured))
                     {
                         Some(BlockedReason::Memory)
+                    } else if b.active.is_empty()
+                        && check_set
+                            .iter()
+                            .all(|(id, _)| !gaps.contains_key(id) && nodes[id].training_occupied())
+                    {
+                        Some(BlockedReason::Worker)
                     } else {
                         None
                     };
                     let bm = self.batches.get_mut(&bid).unwrap();
                     bm.blocked_reason = blocked;
-                    bm.shortage = blocked.map(|_| demand);
+                    bm.shortage = blocked
+                        .filter(|reason| *reason != BlockedReason::Worker)
+                        .map(|_| demand);
                     if blocked.is_some() {
                         bm.wait_started_at.get_or_insert(now);
                     }
@@ -1764,6 +1814,7 @@ impl ComputeScheduler {
                 match &b.input.payload {
                     ComputeRequest::RunGruTrain(r) => Some(r.device_preference),
                     ComputeRequest::RunGruShard(r) => Some(r.device_preference),
+                    ComputeRequest::RunCryptoGru(r) => Some(r.gru_config.gru.device),
                     _ => None,
                 }
             };
@@ -1773,7 +1824,11 @@ impl ComputeScheduler {
                         && n.hello.capabilities.gru_backend != GruBackendCapability::Cpu)
             })
         };
-        let threads = if item_kind == ComputeKind::RunGruTrain && gru_uses_gpu {
+        let training = matches!(
+            item_kind,
+            ComputeKind::RunGruTrain | ComputeKind::RunCryptoGru
+        );
+        let threads = if training && gru_uses_gpu {
             1
         } else if b.input.is_ordered() {
             max_par.min(n.effective_threads()).max(1)
@@ -1798,7 +1853,7 @@ impl ComputeScheduler {
                     | ComputeKind::FinalizeCombine
                     | ComputeKind::PrepareGru
                     | ComputeKind::FinalizeGru
-            ) || (item_kind == ComputeKind::RunGruTrain && gru_uses_gpu)
+            )
         } else {
             matches!(
                 b.input.payload,
@@ -1811,20 +1866,25 @@ impl ComputeScheduler {
                     | ComputeRequest::FinalizeCombine(_)
                     | ComputeRequest::PrepareGru(_)
                     | ComputeRequest::FinalizeGru(_)
-            ) || (matches!(
-                b.input.payload,
-                ComputeRequest::RunGruTrain(_) | ComputeRequest::RunGruShard(_)
-            ) && gru_uses_gpu)
-                || matches!(
-                    &b.input.payload,
-                    ComputeRequest::EvalGru(r)
-                        if matches!(r.task, GruEvalTask::Prepare | GruEvalTask::Evaluate(_))
-                )
+            ) || matches!(
+                &b.input.payload,
+                ComputeRequest::EvalGru(r)
+                    if matches!(r.task, GruEvalTask::Prepare | GruEvalTask::Evaluate(_))
+            )
+        };
+        // Fold/seed parallelism determines the existing timeout. The worker
+        // requests the whole effective CPU budget for the external GRU lease.
+        let (occupancy, reserved) = if training && !gru_uses_gpu {
+            (Occupancy::CpuTraining, n.effective_threads())
+        } else if serial || gru_uses_gpu {
+            (Occupancy::Serial, threads)
+        } else {
+            (Occupancy::Shared, threads)
         };
         let load = Load {
             estimate: chunk.estimate,
-            threads,
-            serial,
+            threads: reserved,
+            occupancy,
             report_seq: n.telemetry.report_seq,
         };
         let min_deadline = match item_kind {
@@ -1926,22 +1986,41 @@ impl ComputeScheduler {
             if !n.active() || (!local && !n.remote()) {
                 continue;
             }
-            let mut reserved = 0;
+            // A CPU training request can receive a partial lease alongside
+            // earlier work. Account fixed reservations first, in stable order.
+            let mut fixed = Vec::new();
             for (&req, p) in &n.pending {
-                if let Some(load) = p.load
-                    && (p.reply.is_closed() || (load.serial && load.remaining(n, req).1))
-                {
-                    reserved += load.threads;
-                    s.releases.entry(id).or_default().push((
-                        load.threads,
-                        load.remaining(n, req).0 / load.threads.max(1) as f64,
+                let Some(load) = p.load else { continue };
+                if load.occupancy == Occupancy::Shared && !p.reply.is_closed() {
+                    continue;
+                }
+                let (remaining, running, _) = load.remaining(n, req);
+                if running || p.reply.is_closed() {
+                    fixed.push((
+                        load.occupancy == Occupancy::CpuTraining,
+                        req,
+                        load,
+                        remaining,
                     ));
-                    if load.serial {
-                        s.serial_threads += 1;
-                    }
                 }
             }
-            s.available_threads += n.effective_threads().saturating_sub(reserved);
+            fixed.sort_unstable_by_key(|&(training, req, ..)| (training, req));
+            let mut free = n.effective_threads();
+            for (_, req, load, remaining) in fixed {
+                if free == 0 {
+                    break;
+                }
+                let reserved = load.reservation(n, req).min(free);
+                free -= reserved;
+                s.releases
+                    .entry(id)
+                    .or_default()
+                    .push((reserved, remaining / load.threads.max(1) as f64));
+                if load.occupancy == Occupancy::Serial {
+                    s.serial_threads += 1;
+                }
+            }
+            s.available_threads += free;
         }
         for b in self.batches.values() {
             let is_ordered = b.input.is_ordered();
@@ -2069,7 +2148,7 @@ impl ComputeScheduler {
                     continue;
                 }
                 let (remaining, running, waiting) = a.load.remaining(n, a.req_id);
-                if !waiting && (!running || !a.load.serial) {
+                if !waiting && (!running || a.load.occupancy == Occupancy::Shared) {
                     s.work
                         .push(slice(remaining, a.load.threads, a.chunk.min_memory_mb));
                 }
@@ -2077,7 +2156,7 @@ impl ComputeScheduler {
                     s.memory_wait_core_secs += remaining;
                 } else if !running {
                     s.worker_queued += remaining;
-                } else if !a.load.serial {
+                } else if a.load.occupancy == Occupancy::Shared {
                     s.in_flight_remaining += remaining;
                 }
             }
