@@ -2736,12 +2736,7 @@ impl EvalMemoryPlan {
     }
 }
 
-#[cfg(any(feature = "backtest", test))]
-pub(crate) fn estimate_factor_signal_bytes(
-    source: &WireFactorSource,
-    eval_days: u64,
-    sec: u64,
-) -> u64 {
+fn factor_signal_memory_parts(source: &WireFactorSource, eval_days: u64, sec: u64) -> (u64, u64) {
     const SPILL_CAP_BYTES: u64 = 512 * 1024 * 1024;
     let retained_signals = eval_days.saturating_mul(sec).saturating_mul(24);
     let signal_gen = match source {
@@ -2779,9 +2774,52 @@ pub(crate) fn estimate_factor_signal_bytes(
         WireFactorSource::Gru { gru_config, .. } => gru_config.sample_filter.is_some(),
         _ => false,
     };
-    retained_signals
-        .saturating_add(signal_gen)
-        .saturating_add(sample_bytes(filtered, eval_days, sec))
+    (
+        retained_signals,
+        signal_gen.saturating_add(sample_bytes(filtered, eval_days, sec)),
+    )
+}
+
+pub fn estimate_factor_signal_bytes(source: &WireFactorSource, eval_days: u64, sec: u64) -> u64 {
+    let (retained, transient) = factor_signal_memory_parts(source, eval_days, sec);
+    retained.saturating_add(transient)
+}
+
+/// Peak memory estimate for admission and scheduling of a `RunBacktestRequest`.
+///
+/// Worker `reserve_entry` only reserves `blobs.len() + 64 MiB` because shared
+/// market and factor caches are reserved on demand on cache miss. Before
+/// dispatch the scheduler cannot assume warm caches, so it accounts for the
+/// market base snapshot, retained mounted factor signals, and peak transient
+/// signal-generation workspace.
+pub fn estimate_backtest_memory_bytes(
+    req: &RunBacktestRequest,
+    latest: Option<qsuite_core::TradeDate>,
+    sec: u64,
+) -> u64 {
+    const MIB: u64 = 1024 * 1024;
+    const PER_TASK_SCRATCH: u64 = 64 * MIB;
+    // MarketSnapshotBase::load_range reserves 192 B/cell over eval + lookback trading days.
+    const MARKET_BYTES_PER_CELL: u64 = 192;
+    let base = (req.blobs.len() as u64).saturating_add(PER_TASK_SCRATCH);
+    if sec == 0 {
+        return base;
+    }
+    let eval_days = estimate_trading_days(req.start_date, req.end_date, latest);
+    let mkt_days = eval_days.saturating_add(req.lookback_days as u64);
+    let market_bytes = mkt_days
+        .saturating_mul(sec)
+        .saturating_mul(MARKET_BYTES_PER_CELL);
+    let mut retained_factors = 0u64;
+    let mut peak_gen = 0u64;
+    for factor in &req.mounted_factors {
+        let (retained, transient) = factor_signal_memory_parts(&factor.source, eval_days, sec);
+        retained_factors = retained_factors.saturating_add(retained);
+        peak_gen = peak_gen.max(transient);
+    }
+    base.saturating_add(market_bytes)
+        .saturating_add(retained_factors)
+        .saturating_add(peak_gen)
 }
 
 #[cfg(test)]
@@ -3346,6 +3384,65 @@ mod broker_tests {
         let lgbm_120 = estimate_factor_signal_bytes(&lgbm_source(120), eval_days, 100);
         assert!(lgbm_58 > 0);
         assert!(lgbm_120 > lgbm_58);
+
+        let expr_source = |i: usize| WireBacktestFactor {
+            slots: vec![format!("e{i}")],
+            source: WireFactorSource::Expr {
+                expr_toml: format!("[steps]\noutput = 'close + {i}'"),
+            },
+        };
+        let gru_source = WireBacktestFactor {
+            slots: vec!["g".into()],
+            source: WireFactorSource::Gru {
+                spec_hash: "spec".into(),
+                train_universe: qsuite_eval::UniverseSpec::AllStock,
+                train_benchmark: "000300.SH".parse().unwrap(),
+                train_min_list_days: 0,
+                gru_config: qsuite_factor_types::gru::GruTrainConfig::default(),
+                extra_factors: vec![],
+                model_sha256: "1".repeat(64),
+                model_blob: BlobRef { offset: 0, len: 0 },
+            },
+        };
+        let mounted_req = |factors| {
+            let ComputeRequest::RunBacktest(r) = make_req(factors) else {
+                unreachable!()
+            };
+            *r
+        };
+        let unmounted = mounted_req(vec![]);
+        let single_expr = mounted_req(vec![expr_source(0)]);
+        let three_exprs = mounted_req((0..3).map(expr_source).collect());
+        let twenty_exprs = mounted_req((0..20).map(expr_source).collect());
+        let full_mounted = mounted_req(vec![
+            expr_source(0),
+            gru_source,
+            WireBacktestFactor {
+                slots: vec!["alpha".into()],
+                source: lgbm_source(40),
+            },
+        ]);
+        assert!(!unmounted.has_mounted_model_factors());
+        assert_eq!(unmounted.estimated_parallelism(), 1);
+        assert_eq!(single_expr.estimated_parallelism(), 1);
+        assert_eq!(three_exprs.estimated_parallelism(), 3);
+        assert_eq!(
+            twenty_exprs.estimated_parallelism(),
+            MOUNTED_BACKTEST_MODEL_PARALLELISM
+        );
+        assert!(full_mounted.has_mounted_model_factors());
+        assert_eq!(
+            full_mounted.estimated_parallelism(),
+            MOUNTED_BACKTEST_MODEL_PARALLELISM
+        );
+        assert_eq!(
+            estimate_backtest_memory_bytes(&full_mounted, Some(end), 0),
+            64 * 1024 * 1024
+        );
+        let unmounted_mem = estimate_backtest_memory_bytes(&unmounted, Some(end), 5500);
+        let mounted_mem = estimate_backtest_memory_bytes(&full_mounted, Some(end), 5500);
+        assert!(unmounted_mem > 100 * 1024 * 1024);
+        assert!(mounted_mem > unmounted_mem);
     }
 
     #[test]

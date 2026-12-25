@@ -228,7 +228,7 @@ impl Input {
                     .map_or_else(|| Utc::now().date_naive(), |d| d.as_naive_date());
                 work_units =
                     (((end - b.start_date.as_naive_date()).num_days() + 1) * 5 / 7).max(1) as usize;
-                max_parallelism = 1;
+                max_parallelism = b.estimated_parallelism();
                 Vec::new()
             }
             ExportFactorScores(b) => {

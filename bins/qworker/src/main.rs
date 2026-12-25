@@ -960,8 +960,10 @@ async fn session(
                                         worker.kernel.num_threads().max(1)
                                     }
                                 }
-                                ComputeRequest::RunBacktest(_)
-                                | ComputeRequest::ExportFactorScores(_)
+                                ComputeRequest::RunBacktest(r) => r
+                                    .estimated_parallelism()
+                                    .min(worker.kernel.num_threads().max(1)),
+                                ComputeRequest::ExportFactorScores(_)
                                 | ComputeRequest::EvalSingleFactor(_)
                                 | ComputeRequest::PrepareCuration(_)
                                 | ComputeRequest::PrepareSeedEval(_) => 1,

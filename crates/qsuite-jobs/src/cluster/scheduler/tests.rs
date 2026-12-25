@@ -5040,4 +5040,299 @@ async fn saturated_worker_projects_worker_wait_and_preserves_backoff_precedence(
         Some(qsuite_storage::tasks::WaitReason::Worker)
     );
 }
+
+fn backtest_req(mounted_factors: Vec<WireBacktestFactor>) -> ComputeRequest {
+    ComputeRequest::RunBacktest(Box::new(RunBacktestRequest {
+        plugin_sha256: "0".repeat(64),
+        plugin_target_abi: WorkerTargetAbi::current(),
+        plugin_blob: None,
+        blobs: vec![],
+        start_date: "2021-01-04".parse().unwrap(),
+        end_date: Some("2025-12-31".parse().unwrap()),
+        lookback_days: 60,
+        study_universe: qsuite_eval::UniverseSpec::AllStock,
+        study_benchmark: None,
+        study_min_list_days: 0,
+        benchmark: None,
+        stamp_duty: "historical".into(),
+        dividend_tax: "statutory".into(),
+        initial_cash: rust_decimal::Decimal::from(1_000_000),
+        subportfolios: Vec::new(),
+        future_margin_rate: rust_decimal::Decimal::new(12, 2),
+        future_maintenance_margin_rate: rust_decimal::Decimal::new(8, 2),
+        future_open_commission_rate: rust_decimal::Decimal::new(23, 6),
+        future_close_yesterday_commission_rate: rust_decimal::Decimal::new(23, 6),
+        future_close_today_commission_rate: rust_decimal::Decimal::new(23, 5),
+        future_slippage_ticks: 1,
+        future_product_overrides: std::collections::BTreeMap::new(),
+        commission_rate: rust_decimal::Decimal::ZERO,
+        min_commission: rust_decimal::Decimal::ZERO,
+        etf_min_commission: rust_decimal::Decimal::ZERO,
+        transfer_fee_rate: rust_decimal::Decimal::ZERO,
+        slippage_bps: rust_decimal::Decimal::ZERO,
+        slippage_ticks: 0,
+        etf_slippage_bps: None,
+        etf_slippage_ticks: None,
+        money_market_etf_slippage_bps: None,
+        money_market_etf_slippage_ticks: None,
+        risk_free_rate: rust_decimal::Decimal::ZERO,
+        holdings_attribution: false,
+        market_manifest: None,
+        max_volume_ratio: rust_decimal::Decimal::ONE,
+        mounted_factors,
+        params: std::collections::BTreeMap::new(),
+    }))
+}
+
+fn heavy_mounted_factors() -> Vec<WireBacktestFactor> {
+    vec![
+        WireBacktestFactor {
+            slots: vec!["expr_a".into()],
+            source: WireFactorSource::Expr {
+                expr_toml: "[steps]\noutput = 'close'".into(),
+            },
+        },
+        WireBacktestFactor {
+            slots: vec!["gru_a".into()],
+            source: WireFactorSource::Gru {
+                spec_hash: "spec".into(),
+                train_universe: qsuite_eval::UniverseSpec::AllStock,
+                train_benchmark: "000300.SH".parse().unwrap(),
+                train_min_list_days: 0,
+                gru_config: qsuite_factor_types::gru::GruTrainConfig::default(),
+                extra_factors: vec![],
+                model_sha256: "1".repeat(64),
+                model_blob: BlobRef { offset: 0, len: 0 },
+            },
+        },
+        WireBacktestFactor {
+            slots: vec!["lgbm_a".into()],
+            source: WireFactorSource::Combine {
+                model_kind: qsuite_factor_types::combine::CombineModelKind::Lgbm,
+                preprocess: qsuite_factor_types::combine::FeaturePreprocess::CsRank,
+                sampling: None,
+                signal_ema_halflife: None,
+                winsor_clip_sigma: None,
+                train_universe: qsuite_eval::UniverseSpec::AllStock,
+                train_benchmark: "000300.SH".parse().unwrap(),
+                train_min_list_days: 0,
+                input_exprs: (0..40).map(|i| format!("close + {i}")).collect(),
+                extra_exprs: vec![],
+                ts_norm_window: None,
+                ts_zscore_col_indices: vec![],
+                model_sha256: "2".repeat(64),
+                model_blob: BlobRef { offset: 0, len: 0 },
+            },
+        },
+    ]
+}
+
+fn attach_pending(node: &mut Node, req_id: u64, workload: WorkloadId, load: Load) {
+    let (reply, _rx) = oneshot::channel();
+    node.pending.insert(
+        req_id,
+        Pending {
+            workload,
+            load: Some(load),
+            progress_tx: None,
+            reply,
+        },
+    );
+}
+
+#[test]
+fn mounted_backtests_prefer_idle_64c_surplus_over_4c_retained_and_cap_4c_to_one() {
+    let make_nodes = |local_threads: usize, local_used_mb: u64| {
+        let (mut local, _rx1) = node(1, local_threads);
+        local.hello.kind = WorkerKind::Local;
+        local.hello.memory_limit_mb = 24_780;
+        local.telemetry.memory_safe_limit_mb = 23_756;
+        local.telemetry.memory_used_mb = local_used_mb;
+        local.telemetry.report_seq = 1;
+        local
+            .hello
+            .capabilities
+            .compute_kinds
+            .push(ComputeKind::RunBacktest);
+
+        let (mut remote, _rx2) = node(2, 64);
+        remote.hello.kind = WorkerKind::Remote;
+        remote.hello.memory_limit_mb = 251_904;
+        remote.telemetry.memory_safe_limit_mb = 250_880;
+        remote.telemetry.report_seq = 1;
+        remote
+            .hello
+            .capabilities
+            .compute_kinds
+            .push(ComputeKind::RunBacktest);
+        BTreeMap::from([(1, local), (2, remote)])
+    };
+
+    let mounted_batch = |id: u64, factors: Vec<WireBacktestFactor>| {
+        let mut b = batch(
+            id as i64,
+            id,
+            Arc::new(Input::new(backtest_req(factors), None).unwrap()),
+        );
+        b.task_id = WorkloadId::BacktestTask(id as i64);
+        b.market = correlation::MarketShape {
+            securities: 5500,
+            latest: Some("2025-12-31".parse().unwrap()),
+        };
+        b
+    };
+
+    let mut s = ComputeScheduler {
+        security_count_hint: 5500,
+        surplus: HashSet::from([2]),
+        ..Default::default()
+    };
+    // Reflect the observed heavy mounted backtest cost (~700 core-secs / ~1212 trading days).
+    s.sample(
+        ComputeKind::RunBacktest,
+        ChunkExecStats {
+            compute_core_secs: 700.0,
+            completed_units: 1212,
+            ..Default::default()
+        },
+    );
+    let mut nodes = make_nodes(4, 0);
+    let now = Instant::now();
+    for id in 1..=9 {
+        s.submit(
+            mounted_batch(id, heavy_mounted_factors()),
+            TaskPriority::Normal,
+        );
+    }
+
+    let snap = s.snapshot(&nodes, true, now);
+    assert_eq!(snap.work.len(), 9);
+    assert!(
+        snap.work
+            .iter()
+            .all(|w| w.parallelism == MOUNTED_BACKTEST_MODEL_PARALLELISM)
+    );
+    assert!(
+        snap.work.iter().all(|w| w.min_memory_mb > 2_000),
+        "expected realistic mounted backtest RAM estimate, got {:?}",
+        snap.work
+            .iter()
+            .map(|w| w.min_memory_mb)
+            .collect::<Vec<_>>()
+    );
+
+    // First 4 mounted backtests pack onto idle 64C surplus worker 2 (16 threads each = 64C).
+    for expected_idx in 1..=4 {
+        let choice = s.next(&mut nodes, true, now).unwrap().unwrap();
+        assert_eq!(
+            choice.worker, 2,
+            "task {expected_idx} should pick 64C surplus"
+        );
+        assert!(choice.demand.memory_mb > 2_000);
+        let req_id = 100 + expected_idx;
+        let a = s.charge(choice, &nodes[&2], expected_idx, req_id, now);
+        assert_eq!(a.load.occupancy, Occupancy::CpuTraining);
+        assert_eq!(a.load.threads, 16);
+        attach_pending(
+            nodes.get_mut(&2).unwrap(),
+            req_id,
+            WorkloadId::BacktestTask(a.batch_id as i64),
+            a.load,
+        );
+    }
+    assert!(nodes.get_mut(&2).unwrap().gap().is_none());
+
+    // 5th mounted backtest spills to idle 4C worker 1 (4 threads, full 40 core-sec window).
+    let fifth = s.next(&mut nodes, true, now).unwrap().unwrap();
+    assert_eq!(fifth.worker, 1);
+    let a5 = s.charge(fifth, &nodes[&1], 5, 105, now);
+    assert_eq!(a5.load.occupancy, Occupancy::CpuTraining);
+    assert_eq!(a5.load.threads, 4);
+    attach_pending(
+        nodes.get_mut(&1).unwrap(),
+        105,
+        WorkloadId::BacktestTask(a5.batch_id as i64),
+        a5.load,
+    );
+    assert!(nodes.get_mut(&1).unwrap().gap().is_none());
+
+    // Even after long Phase 1 elapsed time with fraction=0.0, 4C stays closed.
+    {
+        let t = &mut nodes.get_mut(&1).unwrap().telemetry;
+        t.report_seq = 2;
+        t.request_running_ms.insert(105, 300_000);
+        t.request_progress.insert(105, 0.0);
+    }
+    assert!(nodes.get_mut(&1).unwrap().gap().is_none());
+
+    // Remaining 4 tasks cannot stack onto 4C worker 1 or 64C worker 2.
+    assert!(s.next(&mut nodes, true, now).unwrap().is_none());
+    for b in s.batches.values().filter(|b| b.active.is_empty()) {
+        assert_eq!(b.blocked_reason(), Some(BlockedReason::Worker));
+    }
+
+    // Once Phase 2 strategy loop reports progress > 0 with 1 busy thread, reservation shrinks to 1.
+    {
+        let t = &mut nodes.get_mut(&1).unwrap().telemetry;
+        t.report_seq = 3;
+        t.request_progress.insert(105, 0.2);
+        t.busy_threads = 1;
+    }
+    assert!(nodes.get_mut(&1).unwrap().gap().is_some());
+
+    // High local RAM usage prevents dispatching a mounted backtest onto 4C local worker 1.
+    let mut mem_s = ComputeScheduler {
+        security_count_hint: 5500,
+        surplus: HashSet::from([2]),
+        ..Default::default()
+    };
+    let mut tight_nodes = make_nodes(4, 22_000);
+    tight_nodes.get_mut(&2).unwrap().state = WorkerState::Draining;
+    mem_s.submit(
+        mounted_batch(20, heavy_mounted_factors()),
+        TaskPriority::Normal,
+    );
+    assert!(mem_s.next(&mut tight_nodes, true, now).unwrap().is_none());
+    assert_eq!(
+        mem_s.batches[&20].blocked_reason(),
+        Some(BlockedReason::Memory)
+    );
+
+    // Unmounted backtest stays serial (1 thread) and concentrates on retained 4C worker 1.
+    let mut unmounted_s = ComputeScheduler {
+        security_count_hint: 5500,
+        surplus: HashSet::from([2]),
+        ..Default::default()
+    };
+    let mut clean_nodes = make_nodes(4, 0);
+    unmounted_s.submit(mounted_batch(30, vec![]), TaskPriority::Normal);
+    let c_un = unmounted_s
+        .next(&mut clean_nodes, true, now)
+        .unwrap()
+        .unwrap();
+    assert_eq!(c_un.worker, 1);
+    let a_un = unmounted_s.charge(c_un, &clean_nodes[&1], 30, 130, now);
+    assert_eq!(a_un.load.occupancy, Occupancy::Serial);
+    assert_eq!(a_un.load.threads, 1);
+
+    // Retained 16C matches mounted backtest parallelism (16), so surplus 64C stays protected.
+    let mut equal_s = ComputeScheduler {
+        security_count_hint: 5500,
+        surplus: HashSet::from([2]),
+        ..Default::default()
+    };
+    let mut equal_nodes = make_nodes(16, 0);
+    equal_s.submit(
+        mounted_batch(40, heavy_mounted_factors()),
+        TaskPriority::Normal,
+    );
+    assert_eq!(
+        equal_s
+            .next(&mut equal_nodes, true, now)
+            .unwrap()
+            .unwrap()
+            .worker,
+        1
+    );
+}
 mod screen_adaptive;
