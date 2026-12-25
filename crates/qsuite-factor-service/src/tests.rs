@@ -14329,3 +14329,56 @@ fn gp_schema_v33_quota_exceeded_and_copy_checkpoint_progress() {
     assert_eq!(new_detail.run.progress_done, 1);
     assert_eq!(new_detail.generations.len(), 1);
 }
+
+#[test]
+fn crypto_study_rejects_ownership_sample_filter_before_phase_conflict() {
+    let f = Fixture::new();
+    let s = &f.store;
+    let crypto_study = s
+        .create_study(CreateStudyInput {
+            market: "crypto",
+            bar_interval: "1h",
+            fee_bps: 5.0,
+            name: "crypto-own-reject",
+            description: "",
+            universe: "BTCUSDT-PERP.BINANCE",
+            benchmark: "BTCUSDT.BINANCE",
+            min_list_days: 0,
+            neutralize: "none",
+            exec_price: "open",
+            segments: &[StudySegmentInput {
+                name: "Mining".into(),
+                start_date: "2024-01-01".into(),
+                end_date: None,
+            }],
+            phases: &[StudyPhaseBinding {
+                phase_kind: PhaseKind::FactorScreening,
+                segment_seq: 1,
+            }],
+            ignore_discovery_watermark: false,
+            holdout_policy: HoldoutCombinePolicy::default(),
+            set_default: true,
+        })
+        .unwrap();
+    let cfg = qsuite_factor_types::combine::CombineConfig {
+        sample_filter: Some(Box::new(qsuite_factor_types::combine::SampleFilter {
+            ownership_types: Some(vec![qsuite_core::OwnershipType::CentralSoe]),
+            ..Default::default()
+        })),
+        ..Default::default()
+    };
+    let input = CreateStudyCombineRunInput {
+        combine_config: cfg,
+        ..Default::default()
+    };
+    let dry_err = s
+        .dry_run_study_combine(Some(&crypto_study.id.to_string()), &input)
+        .unwrap_err();
+    assert!(matches!(dry_err, FactorServiceError::InvalidInput(_)));
+    assert!(dry_err.to_string().contains("ownership_types"));
+    let create_err = s
+        .create_study_combine_run(Some(&crypto_study.id.to_string()), &input)
+        .unwrap_err();
+    assert!(matches!(create_err, FactorServiceError::InvalidInput(_)));
+    assert!(create_err.to_string().contains("ownership_types"));
+}

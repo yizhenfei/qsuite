@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use crate::metrics::Regression;
 use qsuite_backtest_types::HoldingsAttribution;
 use qsuite_core::{SecurityType, TradeDate};
-use qsuite_strategy_sdk::{AdjustMode, PositionView, Symbol, TradeStatus};
+use qsuite_strategy_sdk::{AdjustMode, OwnershipType, PositionView, Symbol, TradeStatus};
 use rust_decimal::{Decimal, prelude::ToPrimitive};
 
 use crate::{FillRecord, MarketView};
@@ -84,6 +84,9 @@ pub(super) struct Attribution {
     top3: Decimal,
     peak: Decimal,
     sectors: usize,
+    ownership_days: usize,
+    ownership_coverage: Decimal,
+    ownership_weights: [Decimal; 6],
     exposure: [Regression; 2],
     limit: Option<(Decimal, TradeDate, Symbol)>,
     missing_trades: bool,
@@ -144,6 +147,8 @@ impl Attribution {
         let mut caps = Vec::with_capacity(positions.len());
         let mut amounts = Vec::with_capacity(positions.len());
         let mut sectors = BTreeMap::<_, i128>::new();
+        let mut ownerships = [0i128; 6];
+        let mut ownership_valid = 0i128;
         for p in positions {
             let value = p.market_value.raw();
             if value <= 0 {
@@ -162,6 +167,10 @@ impl Attribution {
             if let Some(i) = market.industry(symbol).filter(|i| i.sector_len > 0) {
                 *sectors.entry(i.sector_code).or_default() += i128::from(value);
             }
+            if let Some(own) = market.ownership(symbol) {
+                ownerships[(own as u8 - 1) as usize] += i128::from(value);
+                ownership_valid += i128::from(value);
+            }
             let amount = amount_wan(market, symbol);
             if let Some(v) = amount {
                 amounts.push((v, value));
@@ -178,6 +187,7 @@ impl Attribution {
             self.cap.observe(&mut caps, total, 50);
             self.amount.observe(&mut amounts, total, 10);
             self.observe_sectors(sectors.into_values().collect(), total);
+            self.observe_ownership(ownerships, ownership_valid, total);
             if let Some(prev) = market.previous_session(1)
                 && let Some(y) = relative(equity, self.previous)
             {
@@ -209,6 +219,19 @@ impl Attribution {
         self.top3 += Decimal::from(values.iter().take(3).sum::<i128>()) / Decimal::from(total);
     }
 
+    fn observe_ownership(&mut self, values: [i128; 6], valid: i128, total: i128) {
+        if valid == 0 {
+            return;
+        }
+        self.ownership_days += 1;
+        self.ownership_coverage += Decimal::from(valid) / Decimal::from(total);
+        for (slot, value) in self.ownership_weights.iter_mut().zip(values) {
+            if value > 0 {
+                *slot += Decimal::from(value) / Decimal::from(total);
+            }
+        }
+    }
+
     pub(super) fn finish(self) -> HoldingsAttribution {
         let coverage = |v: Decimal| v.checked_div(Decimal::from(self.days))?.to_f64();
         let sector_mean = |v: Decimal| v.checked_div(Decimal::from(self.sector_days))?.to_f64();
@@ -233,6 +256,19 @@ impl Attribution {
             mean_top3_sector_weight: sector_mean(self.top3),
             peak_sector_weight: (self.sector_days > 0).then(|| self.peak.to_f64()).flatten(),
             mean_sector_count: sector_mean(Decimal::from(self.sectors)),
+            ownership_coverage: coverage(self.ownership_coverage),
+            ownership_weights: (self.ownership_days > 0).then(|| {
+                OwnershipType::ALL
+                    .into_iter()
+                    .zip(self.ownership_weights)
+                    .map(|(kind, w)| {
+                        (
+                            kind.as_str().to_owned(),
+                            coverage(w).expect("nonempty sample"),
+                        )
+                    })
+                    .collect()
+            }),
             amount_coverage: coverage(self.amount.coverage),
             mean_amount_20d_wan: self.amount.mean(self.amount.weighted),
             p10_amount_20d_wan: self.amount.mean(self.amount.quantile),
@@ -269,6 +305,7 @@ mod tests {
         a.cap.observe(&mut rows, 100, 50);
         a.amount.observe(&mut rows, 100, 10);
         a.observe_sectors(vec![10, 20, 40, 30], 100);
+        a.observe_ownership([25, 25, 25, 0, 0, 0], 75, 100);
         let date = "2024-01-10".parse().unwrap();
         a.capacity(
             date,
@@ -284,6 +321,15 @@ mod tests {
         assert_eq!(r.mean_top3_sector_weight, Some(0.9));
         assert_eq!(r.peak_sector_weight, Some(0.4));
         assert_eq!(r.mean_sector_count, Some(4.));
+        assert_eq!(r.ownership_coverage, Some(0.75));
+        let own = r.ownership_weights.as_ref().unwrap();
+        assert_eq!(own.len(), 6);
+        assert_eq!(own["central_soe"], 0.25);
+        assert_eq!(own["local_soe"], 0.25);
+        assert_eq!(own["private"], 0.25);
+        assert_eq!(own["foreign"], 0.0);
+        assert_eq!(own["no_controller"], 0.0);
+        assert_eq!(own["other"], 0.0);
         assert_eq!(r.capacity_wan, Some(Decimal::from(2000)));
     }
     #[test]
@@ -309,6 +355,8 @@ mod tests {
         let out = a.finish();
         assert_eq!(out.invested_days, 0);
         assert_eq!(out.cap_weights, None);
+        assert_eq!(out.ownership_coverage, None);
+        assert_eq!(out.ownership_weights, None);
         assert_eq!(
             out.capacity_unavailable.as_deref(),
             Some("incomplete_trade_data")

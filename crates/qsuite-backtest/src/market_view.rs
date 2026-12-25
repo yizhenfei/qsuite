@@ -15,8 +15,8 @@ use qsuite_store::{DataStore, StoreError};
 use qsuite_strategy_sdk::{
     AdjustMode, BarIntervalView, BarView, Board, CryptoQuoteView, Currency, DATE_NONE, DateInt,
     Exchange, FeeType, FutureBarView, FutureInfoView, FutureProduct, HistoryBar, IndexBarView,
-    IndustryView, Money, Price, Qty, RiskStatus, SecurityFilter, SecurityInfoView, SecurityType,
-    SettlementCycle, ShareCapitalView, Symbol, TradeStatus, TradingPhase,
+    IndustryView, Money, OwnershipType, Price, Qty, RiskStatus, SecurityFilter, SecurityInfoView,
+    SecurityType, SettlementCycle, ShareCapitalView, Symbol, TradeStatus, TradingPhase,
 };
 use rust_decimal::Decimal;
 use sha2::{Digest, Sha256};
@@ -65,6 +65,7 @@ struct SecurityBuilder {
     rule_flags: Vec<u8>,
     factors: Vec<(DateInt, i64)>,
     industry: Vec<SecurityIndustry>,
+    ownership: Vec<(TradeDate, Option<TradeDate>, core::OwnershipType)>,
     capital: Vec<ShareCapital>,
 }
 
@@ -78,6 +79,7 @@ impl SecurityBuilder {
             rule_flags: Vec::new(),
             factors: Vec::new(),
             industry: Vec::new(),
+            ownership: Vec::new(),
             capital: Vec::new(),
         }
     }
@@ -108,6 +110,7 @@ impl SecurityBuilder {
             rule_flags: self.rule_flags.into_boxed_slice(),
             factors: self.factors.into_boxed_slice(),
             industry: self.industry.into_boxed_slice(),
+            ownership: self.ownership.into_boxed_slice(),
             capital: self.capital.into_boxed_slice(),
         }
     }
@@ -121,10 +124,16 @@ struct SecurityBase {
     rule_flags: Box<[u8]>,
     factors: Box<[(DateInt, i64)]>,
     industry: Box<[SecurityIndustry]>,
+    ownership: Box<[(TradeDate, Option<TradeDate>, core::OwnershipType)]>,
     capital: Box<[ShareCapital]>,
 }
 
 impl SecurityBase {
+    fn ownership_on(&self, date: TradeDate) -> Option<OwnershipType> {
+        latest_on(&self.ownership, date, |row| row.0)
+            .filter(|row| row.1.is_none_or(|out| date < out))
+            .map(|row| sdk_ownership_type(row.2))
+    }
     fn row_on(&self, date: TradeDate) -> Option<usize> {
         self.history
             .binary_search_by_key(&date_int(date), |bar| bar.trade_date)
@@ -168,6 +177,7 @@ impl SecurityBase {
             + std::mem::size_of_val(&*self.rule_flags)
             + std::mem::size_of_val(&*self.factors)
             + std::mem::size_of_val(&*self.industry)
+            + std::mem::size_of_val(&*self.ownership)
             + std::mem::size_of_val(&*self.capital)
     }
 }
@@ -218,6 +228,17 @@ impl FutureBase {
 
 fn future_symbol(id: core::FutureContractId) -> Symbol {
     Symbol::parse(&id.to_string()).expect("valid FutureContractId symbol")
+}
+
+fn sdk_ownership_type(kind: core::OwnershipType) -> OwnershipType {
+    match kind {
+        core::OwnershipType::CentralSoe => OwnershipType::CentralSoe,
+        core::OwnershipType::LocalSoe => OwnershipType::LocalSoe,
+        core::OwnershipType::Private => OwnershipType::Private,
+        core::OwnershipType::Foreign => OwnershipType::Foreign,
+        core::OwnershipType::NoController => OwnershipType::NoController,
+        core::OwnershipType::Other => OwnershipType::Other,
+    }
 }
 
 fn sdk_future_product(p: core::FutureProduct) -> FutureProduct {
@@ -396,6 +417,15 @@ impl MarketSnapshotBase {
                     security_builder_mut(&mut securities, row.security_id)?
                         .industry
                         .push(row);
+                }
+            }
+        }
+        if manifest.tables.security_ownership.is_some() {
+            for row in store.read_security_ownership()? {
+                if row.in_date <= last_date && row.out_date.is_none_or(|date| date > first_date) {
+                    security_builder_mut(&mut securities, row.security_id)?
+                        .ownership
+                        .push((row.in_date, row.out_date, row.ownership_type));
                 }
             }
         }
@@ -1050,6 +1080,10 @@ impl MarketView {
                             || !listed_on(&sec.info, date)
                             || date.days_since_epoch() - sec.info.list_date.days_since_epoch()
                                 < filter.min_list_days
+                            || (filter.ownership_mask != 0
+                                && !sec
+                                    .ownership_on(date)
+                                    .is_some_and(|own| filter.ownership_mask & own.bit() != 0))
                         {
                             return None;
                         }
@@ -1119,6 +1153,15 @@ impl MarketView {
             industry_code,
             industry_len,
         })
+    }
+
+    pub fn ownership(&self, sym: Symbol) -> Option<OwnershipType> {
+        let sec = self.base.security(sym)?;
+        let date = self.date();
+        if !listed_on(&sec.info, date) {
+            return None;
+        }
+        sec.ownership_on(date)
     }
 
     pub fn share_capital(&self, sym: Symbol) -> Option<ShareCapitalView> {

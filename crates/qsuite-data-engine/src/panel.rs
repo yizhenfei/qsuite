@@ -42,6 +42,9 @@ pub(crate) struct Metadata {
     actions: HashMap<SecurityId, Vec<qsuite_core::CorporateAction>>,
     assignments: HashMap<SecurityId, Vec<Window>>,
     pub(super) shares: HashMap<SecurityId, Vec<qsuite_core::ShareCapital>>,
+    pub(super) has_security_ownership: bool,
+    pub(super) ownership:
+        HashMap<SecurityId, Vec<(TradeDate, Option<TradeDate>, qsuite_core::OwnershipType)>>,
 }
 
 pub(crate) mod tushare;
@@ -258,11 +261,30 @@ mod math {
             for r in records {
                 shares.entry(r.security_id).or_insert_with(Vec::new).push(r);
             }
+            let (has_security_ownership, ownership_records) = match store.read_security_ownership()
+            {
+                Ok(records) => (true, records),
+                Err(StoreError::InvariantViolation(msg))
+                    if msg == "security_ownership missing from manifest" =>
+                {
+                    (false, Vec::new())
+                }
+                Err(e) => return Err(e.into()),
+            };
+            let mut ownership = HashMap::new();
+            for r in ownership_records {
+                ownership
+                    .entry(r.security_id)
+                    .or_insert_with(Vec::new)
+                    .push((r.in_date, r.out_date, r.ownership_type));
+            }
 
             Ok(Self {
                 actions,
                 assignments,
                 shares,
+                has_security_ownership,
+                ownership,
             })
         }
     }

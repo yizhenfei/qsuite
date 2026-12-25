@@ -21,6 +21,7 @@ pub struct MockContext {
     share_capitals: BTreeMap<Symbol, ShareCapitalView>,
     crypto_quotes: BTreeMap<Symbol, CryptoQuoteView>,
     industries: BTreeMap<Symbol, IndustryView>,
+    ownerships: BTreeMap<Symbol, OwnershipType>,
     factors: BTreeMap<String, Vec<FactorView>>,
     queried_slots: RefCell<BTreeSet<String>>,
     account: AccountView,
@@ -63,6 +64,7 @@ impl MockContext {
             share_capitals: BTreeMap::new(),
             crypto_quotes: BTreeMap::new(),
             industries: BTreeMap::new(),
+            ownerships: BTreeMap::new(),
             factors: BTreeMap::new(),
             queried_slots: RefCell::new(BTreeSet::new()),
             account: AccountView {
@@ -329,6 +331,10 @@ impl MockContext {
         self.share_capitals.insert(view.symbol, view);
     }
 
+    pub fn set_ownership(&mut self, symbol: Symbol, ownership: OwnershipType) {
+        self.ownerships.insert(symbol, ownership);
+    }
+
     pub fn set_factor(&mut self, slot: &str, symbol: Symbol, value: f64) {
         let entries = self.factors.entry(slot.to_owned()).or_default();
         if let Some(existing) = entries.iter_mut().find(|v| v.symbol == symbol) {
@@ -544,6 +550,9 @@ impl StrategyContext for MockContext {
     }
     fn industry(&self, symbol: Symbol) -> Option<IndustryView> {
         self.industries.get(&symbol).copied()
+    }
+    fn ownership(&self, symbol: Symbol) -> Option<OwnershipType> {
+        self.ownerships.get(&symbol).copied()
     }
     fn share_capital(&self, symbol: Symbol) -> Option<ShareCapitalView> {
         let mut sc = self.share_capitals.get(&symbol).copied()?;

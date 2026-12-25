@@ -1239,3 +1239,50 @@ fn experiment_sort_parses_all_aliases_and_rejects_unknown() {
     );
     assert!(BacktestExperimentSort::from_str("bogus").is_err());
 }
+
+#[test]
+fn holdings_attribution_ownership_fields_are_backwards_compatible() {
+    let legacy_json = r#"{
+        "invested_days": 2,
+        "cap_coverage": 1.0,
+        "mean_circ_cap_yi": "100",
+        "median_circ_cap_yi": "100",
+        "cap_weights": [0.5, 0.5, 0.0, 0.0],
+        "sector_coverage": 1.0,
+        "mean_top3_sector_weight": 1.0,
+        "peak_sector_weight": 0.5,
+        "mean_sector_count": 2.0,
+        "amount_coverage": 1.0,
+        "mean_amount_20d_wan": "500",
+        "p10_amount_20d_wan": "500",
+        "capacity_wan": "1000",
+        "capacity_limit_date": "2024-01-02",
+        "capacity_limit_symbol": "600000.SH",
+        "capacity_unavailable": null,
+        "index_exposures": {}
+    }"#;
+    let legacy: qsuite_backtest_types::HoldingsAttribution =
+        serde_json::from_str(legacy_json).unwrap();
+    assert_eq!(legacy.ownership_coverage, None);
+    assert_eq!(legacy.ownership_weights, None);
+
+    let mut weights = std::collections::BTreeMap::new();
+    for (k, v) in [
+        ("central_soe", 0.5),
+        ("local_soe", 0.25),
+        ("private", 0.0),
+        ("foreign", 0.0),
+        ("no_controller", 0.0),
+        ("other", 0.0),
+    ] {
+        weights.insert(k.to_owned(), v);
+    }
+    let with_own = qsuite_backtest_types::HoldingsAttribution {
+        ownership_coverage: Some(0.75),
+        ownership_weights: Some(weights),
+        ..legacy
+    };
+    let roundtrip: qsuite_backtest_types::HoldingsAttribution =
+        serde_json::from_str(&serde_json::to_string(&with_own).unwrap()).unwrap();
+    assert_eq!(roundtrip, with_own);
+}

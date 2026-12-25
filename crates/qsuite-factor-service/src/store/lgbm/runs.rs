@@ -345,6 +345,18 @@ impl FactorService {
         let mut conn = self.initialized_reader()?;
         let tx = conn.transaction()?;
         let study = load_study(&tx, Some(study::resolve_id(&tx, study_target)?))?;
+        if study.market == "crypto"
+            && input
+                .combine_config
+                .sample_filter
+                .as_ref()
+                .is_some_and(|f| f.ownership_types.is_some())
+        {
+            return Err(InvalidInput(
+                "sample_filter.ownership_types is only supported on market cn_a (not crypto)"
+                    .into(),
+            ));
+        }
         require_phase(&study, PhaseKind::FactorCombine)?;
         input
             .combine_config
@@ -440,6 +452,18 @@ impl FactorService {
     ) -> Result<StudyCombineRunRecord> {
         self.write_tx(|tx| {
             let study = load_study(tx, Some(study::resolve_id(tx, study_target)?))?;
+            if study.market == "crypto"
+                && input
+                    .combine_config
+                    .sample_filter
+                    .as_ref()
+                    .is_some_and(|f| f.ownership_types.is_some())
+            {
+                return Err(InvalidInput(
+                    "sample_filter.ownership_types is only supported on market cn_a (not crypto)"
+                        .into(),
+                ));
+            }
             require_phase(&study, PhaseKind::FactorCombine)?;
             input
                 .combine_config

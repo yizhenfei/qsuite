@@ -153,6 +153,7 @@ pub struct PoolFilter {
     pub exclude_chinext: bool,
     pub exclude_st: bool,
     pub exclude_suspended: bool,
+    pub ownership_mask: u8,
 }
 
 impl Default for PoolFilter {
@@ -169,6 +170,7 @@ impl Default for PoolFilter {
             exclude_chinext: false,
             exclude_st: true,
             exclude_suspended: true,
+            ownership_mask: 0,
         }
     }
 }
@@ -222,6 +224,11 @@ impl PoolFilter {
 
     pub fn with_exclude_suspended(mut self, exclude: bool) -> Self {
         self.exclude_suspended = exclude;
+        self
+    }
+
+    pub fn with_ownership_mask(mut self, ownership_mask: u8) -> Self {
+        self.ownership_mask = ownership_mask;
         self
     }
 
@@ -358,6 +365,13 @@ impl PoolFilter {
             return None;
         }
         if self.exclude_chinext && info.board == Board::ChiNext {
+            return None;
+        }
+        if self.ownership_mask != 0
+            && !c
+                .ownership(symbol)
+                .is_some_and(|own| (self.ownership_mask & own.bit()) != 0)
+        {
             return None;
         }
         let bar = c.bar(symbol)?;

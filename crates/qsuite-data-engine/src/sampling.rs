@@ -111,6 +111,16 @@ impl DataView {
             DataEngineError::DataError("sample_filter needs a market snapshot".into())
         })?;
         let snap = source.snapshot_for(Some(self.manifest_id.as_str()))?;
+        let ownership_mask = f.ownership_types.as_deref().map_or(0u8, |kinds| {
+            kinds
+                .iter()
+                .fold(0u8, |acc, &k| acc | (1u8 << (k as u8 - 1)))
+        });
+        if ownership_mask != 0 && !snap.metadata.has_security_ownership {
+            return Err(DataEngineError::DataError(
+                "sample_filter.ownership_types requires security_ownership table in market snapshot".into(),
+            ));
+        }
         let panel = &self.panel;
         let dates = panel.cn_a_dates();
         let n = panel.securities.len();
@@ -252,6 +262,19 @@ impl DataView {
                             .days_since_epoch()
                             .abs_diff(s.list_date.days_since_epoch())
                             < f.min_list_days.unwrap_or_default()
+                        || (ownership_mask != 0
+                            && !snap
+                                .metadata
+                                .ownership
+                                .get(&s.security_id)
+                                .is_some_and(|list| {
+                                    let end = list.partition_point(|x| x.0 <= date);
+                                    end.checked_sub(1).is_some_and(|idx| {
+                                        let row = list[idx];
+                                        row.1.is_none_or(|out| date < out)
+                                            && (ownership_mask & (1u8 << (row.2 as u8 - 1))) != 0
+                                    })
+                                }))
                     {
                         continue;
                     }

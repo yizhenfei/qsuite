@@ -284,6 +284,14 @@ export interface LgbmTrainParams {
   num_threads: number;
 }
 
+export type OwnershipType =
+  | 'central_soe'
+  | 'local_soe'
+  | 'private'
+  | 'foreign'
+  | 'no_controller'
+  | 'other';
+
 export interface SampleFilter {
   min_circ_cap_yi?: number | null;
   min_circ_cap_pct?: number | null;
@@ -296,6 +304,7 @@ export interface SampleFilter {
   exclude_bj?: boolean;
   exclude_suspended?: boolean;
   exclude_entry_limit_up?: boolean;
+  ownership_types?: OwnershipType[] | null;
 }
 
 export interface SampleOptions {
@@ -2008,6 +2017,8 @@ export interface HoldingsAttribution {
   mean_top3_sector_weight: number | null;
   peak_sector_weight: number | null;
   mean_sector_count: number | null;
+  ownership_coverage?: number | null;
+  ownership_weights?: Record<OwnershipType, number> | null;
   amount_coverage: number | null;
   mean_amount_20d_wan: Decimal | null;
   p10_amount_20d_wan: Decimal | null;

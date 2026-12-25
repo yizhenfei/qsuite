@@ -102,6 +102,7 @@ macro_rules! context_queries {
             all_securities(filter: &SecurityFilter) -> slice Symbol;
             index_constituents(index_id: Symbol) -> slice Symbol;
             industry(symbol: Symbol) -> optional IndustryView;
+            ownership(symbol: Symbol) -> optional OwnershipType;
             share_capital(symbol: Symbol) -> optional ShareCapitalView;
 
             bar(symbol: Symbol) -> optional BarView;
@@ -256,6 +257,7 @@ pub trait BaseContext {
     fn all_securities(&self, filter: &SecurityFilter) -> &[Symbol];
     fn index_constituents(&self, index_id: Symbol) -> &[Symbol];
     fn industry(&self, symbol: Symbol) -> Option<IndustryView>;
+    fn ownership(&self, symbol: Symbol) -> Option<OwnershipType>;
 
     fn history(&self, symbol: Symbol, count: usize, adj: AdjustMode) -> &[HistoryBar];
     fn crypto_quote(&self, symbol: Symbol) -> Option<CryptoQuoteView>;
@@ -371,6 +373,9 @@ macro_rules! impl_phase_base {
             }
             fn industry(&self, symbol: Symbol) -> Option<IndustryView> {
                 self.inner.industry(symbol)
+            }
+            fn ownership(&self, symbol: Symbol) -> Option<OwnershipType> {
+                self.inner.ownership(symbol)
             }
 
             fn history(&self, symbol: Symbol, count: usize, adj: AdjustMode) -> &[HistoryBar] {
@@ -578,6 +583,9 @@ impl InitContext<'_> {
     }
     pub fn industry(&self, symbol: Symbol) -> Option<IndustryView> {
         self.inner.industry(symbol)
+    }
+    pub fn ownership(&self, symbol: Symbol) -> Option<OwnershipType> {
+        self.inner.ownership(symbol)
     }
     pub fn account(&self) -> AccountView {
         self.inner.account()

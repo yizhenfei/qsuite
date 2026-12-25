@@ -3035,3 +3035,138 @@ fn security_ownership_pit_transitions_rename_and_absent_table() {
     assert_eq!(chg[2], 1.0);
     assert_eq!(chg[3], 1.0);
 }
+
+#[test]
+fn sample_pool_ownership_types_pit_missing_and_absent_table() {
+    use qsuite_core::{OwnershipType, SecurityOwnership, ShareCapital};
+    use qsuite_factor_types::combine::{PredictScope, SampleFilter, Sampling, Threshold};
+
+    let fixture = market_fixture();
+    let id_a = fixture.ids[0];
+    let id_b = fixture.ids[1];
+    let dates = &fixture.dates;
+
+    let req = request(&fixture, [BuiltinField::AdjVolume]);
+    let mk_sampling = |types: Option<Vec<OwnershipType>>, pct: Option<&str>| Sampling {
+        filter: Box::new(SampleFilter {
+            exclude_suspended: false,
+            exclude_st: false,
+            ownership_types: types,
+            min_circ_cap_pct: pct.map(|s| Threshold(s.parse().unwrap())),
+            ..Default::default()
+        }),
+        rank_within_filtered: true,
+        predict_scope: PredictScope::Filtered,
+    };
+
+    // Absent security_ownership table succeeds when ownership_types is None,
+    // and fails cleanly with DataError when ownership_types is Some(...).
+    let mut engine_absent = super::DataEngine::new(fixture.store.clone());
+    let view_absent = engine_absent.prepare(&req).unwrap();
+    assert!(
+        view_absent
+            .sample_pool(Some(mk_sampling(None, None)), false)
+            .unwrap()
+            .is_some()
+    );
+    let err = view_absent
+        .sample_pool(
+            Some(mk_sampling(Some(vec![OwnershipType::CentralSoe]), None)),
+            false,
+        )
+        .err()
+        .expect("expected DataError when security_ownership table is absent");
+    assert!(err.to_string().contains("security_ownership"));
+
+    // Publish share capital (id_a has larger cap than id_b) and PIT ownership:
+    //   id_a: [d0, d2) CentralSoe -> [d2, open) Private
+    //   id_b: [d1, open) CentralSoe (missing on d0)
+    fixture
+        .store
+        .publish_share_capital(&[
+            ShareCapital {
+                security_id: id_a,
+                change_date: dates[0],
+                total_shares: 1000,
+                circulating_shares: 1000,
+            },
+            ShareCapital {
+                security_id: id_b,
+                change_date: dates[0],
+                total_shares: 100,
+                circulating_shares: 100,
+            },
+        ])
+        .unwrap();
+    fixture
+        .store
+        .publish_security_ownership(&[
+            SecurityOwnership {
+                security_id: id_a,
+                in_date: dates[0],
+                out_date: Some(dates[2]),
+                ownership_type: OwnershipType::CentralSoe,
+                controller_name: "国务院国资委".into(),
+            },
+            SecurityOwnership {
+                security_id: id_a,
+                in_date: dates[2],
+                out_date: None,
+                ownership_type: OwnershipType::Private,
+                controller_name: "张三".into(),
+            },
+            SecurityOwnership {
+                security_id: id_b,
+                in_date: dates[1],
+                out_date: None,
+                ownership_type: OwnershipType::CentralSoe,
+                controller_name: "国务院国资委".into(),
+            },
+        ])
+        .unwrap();
+
+    let mut engine = super::DataEngine::new(fixture.store.clone());
+    let view = engine.prepare(&req).unwrap();
+    let n = view.securities().len();
+    let col_a = view
+        .securities()
+        .iter()
+        .position(|s| s.security_id == id_a)
+        .unwrap();
+    let col_b = view
+        .securities()
+        .iter()
+        .position(|s| s.security_id == id_b)
+        .unwrap();
+    let pool = view
+        .sample_pool(
+            Some(mk_sampling(Some(vec![OwnershipType::CentralSoe]), None)),
+            false,
+        )
+        .unwrap()
+        .unwrap();
+    // d0: id_a=CentralSoe (in), id_b=missing (out).
+    assert!(pool.members[col_a]);
+    assert!(!pool.members[col_b]);
+    // d1: both CentralSoe (in).
+    assert!(pool.members[n + col_a]);
+    assert!(pool.members[n + col_b]);
+    // d2: id_a transitioned to Private (out), id_b=CentralSoe (in).
+    assert!(!pool.members[2 * n + col_a]);
+    assert!(pool.members[2 * n + col_b]);
+
+    // Cross-sectional percentile (0.5) runs over ownership-filtered candidates:
+    // On d2, only id_b is CentralSoe, so it survives 50th percentile despite smaller cap than id_a.
+    let pct_pool = view
+        .sample_pool(
+            Some(mk_sampling(
+                Some(vec![OwnershipType::CentralSoe]),
+                Some("0.5"),
+            )),
+            false,
+        )
+        .unwrap()
+        .unwrap();
+    assert!(!pct_pool.members[2 * n + col_a]);
+    assert!(pct_pool.members[2 * n + col_b]);
+}

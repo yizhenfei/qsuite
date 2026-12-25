@@ -1,6 +1,6 @@
 # A 股企业所有制（`security_ownership`）PIT 历史底座与年报语料库技术设计
 
-> **状态**：已确认（Phase 1 实施中；Phase 2 待 Phase 1 实测数据质量验收后启动）。
+> **状态**：已确认（Phase 1 与 Phase 2 均已实施合入）。
 >
 > **关联文档**：
 > - 底层基础行情与 Parquet 物理格式：[回测历史数据结构设计](backtest-data.md)
@@ -173,11 +173,21 @@ pub struct SecurityOwnership {
 | `is_private` | `Bool` | 仅 `Private` |
 | `own_change_days` | `Number` | 距最近一次 `ownership_type` 变化的自然日数（首次初始区间或仅同类别内改名不重置，未发生类型变化时为 `NaN`） |
 
-### 4.4 Phase 2 消费链路蓝图（Phase 1 数据验收后启动）
+### 4.4 Phase 2 消费链路（已落地）
 
-1. **策略 SDK**：`ctx.ownership(symbol) -> Option<OwnershipType>` 与 `SecurityFilter.ownership_mask: u8`（同步更新 `EMBEDDED_STRATEGY_SDK_FILES`）。
-2. **多因子训练过滤**：`SampleFilter.ownership_types: Option<Vec<OwnershipType>>`。
-3. **持仓风格归因**：`HoldingsAttribution.ownership_coverage: Option<f64>` 与 `ownership_weights: Option<BTreeMap<String, f64>>`。
+1. **策略 SDK 与插件加载器（`ABI_VERSION = 6`）**：
+   - `OwnershipType`（6 枚举 + `MASK_CENTRAL_SOE` / `MASK_LOCAL_SOE` / `MASK_PRIVATE` / `MASK_FOREIGN` / `MASK_NO_CONTROLLER` / `MASK_OTHER` / `MASK_SOE` / `MASK_ALL`、`bit()`、`is_soe()`、`as_str()`、`parse()`、`Display`/`FromStr`）；
+   - `ctx.ownership(symbol) -> Option<OwnershipType>`（`StrategyContext` / `BaseContext` / `InitContext` / `HostVTable` / `MockContext`）；
+   - `SecurityFilter.ownership_mask: u8`（`with_ownership_mask`）与 `PoolFilter.ownership_mask: u8`（`0` 表示不限制，非 `0` 时排除缺失或未命中标的）；`CryptoMarketView` 在 `ownership_mask != 0` 时返回空集、`ownership()` 固定返回 `None`；
+   - 未新增 SDK 源码文件，`EMBEDDED_STRATEGY_SDK_FILES` 无需扩展，但 `LAYOUT_HASH` 与 `ABI_VERSION` 均已更新。
+2. **多因子 / GRU 训练样本过滤（`PROTOCOL_VERSION = 47`）**：
+   - `SampleFilter.ownership_types: Option<Vec<OwnershipType>>`（`#[serde(default, skip_serializing_if = "Option::is_none")]`，空数组 `[]` 校验报错；未携带时保持既有序列化字节不变）；
+   - `qsuite-data-engine` 在截面分位阈值之前按严格 PIT 半开区间 `[in_date, out_date)` 过滤，若启用 `ownership_types` 但快照缺少 `security_ownership` 表则返回 `DataEngineError::DataError`；
+   - `crypto` 市场的 combine / GRU 入口在业务锁校验之前先拒绝 `sample_filter.ownership_types` 并返回参数错误（`InvalidInput` / `JobsError::Invalid`）；
+   - `qsuite-worker-proto` 缓存键摘要覆盖 `ownership_types`。
+3. **持仓风格归因**：
+   - `HoldingsAttribution.ownership_coverage: Option<f64>` 与 `ownership_weights: Option<BTreeMap<String, f64>>`（均带 `#[serde(default)]` 兼容历史 `metrics_json`）；
+   - 有持仓但无覆盖时 `ownership_coverage = Some(0.0)`、`ownership_weights = None`；有覆盖时 `ownership_weights` 固定包含全部 6 个规范 `snake_case` 键且权重之和等于 `ownership_coverage`。
 
 ---
 
