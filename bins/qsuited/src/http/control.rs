@@ -2,7 +2,7 @@ use super::*;
 type Filters = ApiQuery<BTreeMap<String, String>>;
 #[allow(clippy::float_arithmetic)]
 pub(super) fn ratio(n: f64, d: u64) -> Option<f64> {
-    (d > 0).then(|| n / d as f64)
+    (d > 0).then_some(n / d as f64)
 }
 pub(super) fn routes() -> Router<JobManager> {
     Router::new()

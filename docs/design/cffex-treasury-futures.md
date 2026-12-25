@@ -62,3 +62,52 @@
 2. **Strategy SDK FFI 值内哨兵 `Symbol::NONE`**：`FutureInfoView` 为跨越动态库边界的 `#[repr(C)]` 结构体，采用 `Symbol::NONE`（`len = 0`）+ `underlying_index_opt()` 既保持 C ABI 稳定，又对访问 `info.underlying_index` 的既有策略源码 100% 兼容；`FutureProduct` 追加 `Ts = 5, Tf = 6, T = 7, Tl = 8` 自动触发 `LAYOUT_HASH` 轮换与插件透明重编。
 3. **`FutureProduct` 尾部追加保序**：`Ord` 派生顺序为 `If < Ih < Ic < Im < Ts < Tf < T < Tl`，使既有仅含股指四品种的历史 Parquet 分区无需重写即可继续满足严格单调主键校验。
 4. **`PROTOCOL_VERSION` 递增（`42 -> 43`）**：保证控制面与算力节点对新增 `FutureProduct` 枚举值的 Parquet 解码能力严格同步。
+
+---
+
+## 6. 回测撮合与统一保证金清算扩展（`index_futures` / `cffex_futures`）
+
+### 6.1 统一保证金子账户（100% 向下兼容）
+
+- 继续复用单一 `SubPortfolioKind::IndexFutures`（序列化规范字面量保持 `"index_futures"`），在同一个期货子账户内同时持有并统一逐日无负债盯市结算股指期货（`IF / IH / IC / IM`）与国债期货（`TS / TF / T / TL`）。
+- 兼容别名：JSON/API/CLI 接受 `"cffex_futures"` 作为 `IndexFutures` 的输入别名（`#[serde(alias = "cffex_futures")]`），CLI `--subportfolio` 同时接受 `index_futures:<cash>` 与 `cffex_futures:<cash>`；`qsuite-strategy-sdk` 提供零 ABI 变更常量别名 `SubPortfolioKind::CFFEX_FUTURES` 与 `is_futures()` / `is_stock()`。
+
+### 6.2 按品种默认保证金率与手续费矩阵
+
+| 品种 | 品类 | 默认初始保证金率 | 默认维持保证金率（中金所标准） | 默认手续费模式 | 开仓 | 平昨 | 平今 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `IF / IH / IC / IM` | 股指期货 | `12.0%`（可由标量 `future_margin_rate` 覆盖） | `8.0%`（可由标量 `future_maintenance_margin_rate` 覆盖） | `by_notional` | `0.000023`（`0.23 bps`） | `0.000023`（`0.23 bps`） | `0.00023`（`2.3 bps`） |
+| `TS` | 2Y 国债 | `1.0%` | `0.5%` | `per_lot` | `3` 元/手 | `3` 元/手 | `0` 元/手 |
+| `TF` | 5Y 国债 | `2.0%` | `1.2%` | `per_lot` | `3` 元/手 | `3` 元/手 | `0` 元/手 |
+| `T` | 10Y 国债 | `3.5%` | `2.0%` | `per_lot` | `3` 元/手 | `3` 元/手 | `0` 元/手 |
+| `TL` | 30Y 国债 | `4.5%` | `3.5%` | `per_lot` | `3` 元/手 | `3` 元/手 | `0` 元/手 |
+
+- 既有标量字段（`future_margin_rate`、`future_maintenance_margin_rate`、`future_open_commission_rate`、`future_close_yesterday_commission_rate`、`future_close_today_commission_rate`）**仅作为股指四品种（`IF / IH / IC / IM`）默认值**，不污染国债期货；纯股指期货历史回测保持 **100% bit-exact**。
+- **盯市与强平**：
+  - `FuturePosition` 记录 `product: FutureProduct`，开仓与 EOD 盯市按 `effective_future_rule(product).margin_rate` 计提保证金。
+  - 账户维持保证金为各持仓分品种求和后一次四舍五入：
+    $$G_{\text{maint}} = \text{round}\left(\sum_p V_p \cdot r_{\text{maint}}(\text{product}_p)\right)$$
+  - 强平候选排序为 `(margin_used DESC, notional_value DESC, symbol ASC, side ASC)`：混合账户优先释放保证金占用最高的股指仓位；同质股指账户与旧行为一致。
+- **手续费模型（`FutureCommissionModel`）**：
+  - `ByNotional`：开仓 `round(notional * open)`；平仓分腿计算 `round(notional_y * close_yesterday) + round(notional_t * close_today)`。
+  - `PerLot`：开仓 `round(qty * open)`；平仓分腿计算 `round(k_y * close_yesterday) + round(k_t * close_today)`；到期交割复用平仓路径按平昨标准计费（国债默认 `3.0000` 元/手）。
+
+### 6.3 按品种覆盖契约（`future_product_overrides`）与校验不变量
+
+- `BacktestConfig` / `RunBacktestRequest` / `BacktestTaskRequest` 新增可选映射 `future_product_overrides`（`#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]`，条目 `FutureProductRuleOverride` 启用 `#[serde(default, deny_unknown_fields)]`）。
+- 单一校验真源位于 `qsuite-backtest-types::{resolve_future_product_rule, validate_all_future_product_rules}`：
+  1. 若覆盖项将 `commission_mode` 切换为不同于品种默认的模式（如国债改 `by_notional`），必须显式提供 `open_commission`、`close_yesterday_commission`、`close_today_commission` 全部三腿，防止跨量纲误用。
+  2. 对 `FutureProduct::ALL` 全部 8 品种校验 $0 < r_{\text{maint}} \le r_{\text{init}} \le 1$；`by_notional` 各腿 $\in [0, 1]$；`per_lot` 各腿 $\ge 0$ 且可表示为 `PRICE_SCALE` 定点金额。
+  3. 跨市场防呆：`crypto` 课题传入 `future_product_overrides` 时，在锁冲突检查前显式返回 `Invalid`。
+
+### 6.4 SDK、CLI、报告与版本影响
+
+- **Strategy SDK**：保持 `ABI_VERSION = 5` 与 `LAYOUT_HASH` 不变；`SubPortfolioKind` 新增 `CFFEX_FUTURES` / `is_stock()` / `is_futures()`；`FutureProduct` 新增 `ALL`、`default_multiplier()`、`default_initial_margin_rate_bps()`、`default_maintenance_margin_rate_bps()`、`parse()` 与 `FromStr`。
+- **CLI（`bins/qsuite`）**：`backtest run` 与 `backtest sweep` 新增可重复参数 `--future-margin <PRODUCT>:<INIT>[:<MAINT>]` 与 `--future-commission <PRODUCT>:<MODE>:<OPEN>:<CLOSE_YESTERDAY>:<CLOSE_TODAY>`（支持 `IF..TL` 与组简写 `TREASURY` / `EQUITY_INDEX`，大小写不敏感，拒绝重复规格）；`backtest sweep` 同步补齐 `--subportfolio` 与既有 `--future-*` 参数；`backtest compare` 对期货配置字段差异发出告警。
+- **报告与协议**：`report_config` 对纯股票默认回测零新增字段，含期货子账户/覆盖时完整输出以支持回放重建；**零 SQLite Schema 迁移**；`PROTOCOL_VERSION` 递增（`44 -> 45`）。
+
+### 6.5 Design Rationale、Non-Goals 与防退化门禁
+
+- **Design Rationale**：单一子账户复用 `SubPortfolioKind::IndexFutures` + 别名 `"cffex_futures"` 既对齐中金所实盘单一保证金账户制度，又维持零 Schema 迁移、零 ABI 轮换和历史策略 100% 兼容；规则解析与校验下沉至 `qsuite-backtest-types`，杜绝 `qsuite-jobs` 与 `qsuite-backtest` 校验漂移。
+- **Non-Goals**：不新增独立国债期货子账户枚举值；不实现国债期货实物交割（CTD 现券交割与转换因子），到期未平仓沿用结算价平仓交割。
+- **防退化门禁**：`#[serde(deny_unknown_fields)]`、`FutureProduct::ALL` 穷举校验、`FIXED_POINT_DIRS` 零浮点静态守卫，以及纯股指 bit-exact、股指+国债混合盯市/强平/到期/平今免佣与跨模式覆盖回归测试。

@@ -14,8 +14,10 @@ pub mod report;
 
 pub use account::{Account, FillFees, Position, PositionLot};
 pub use config::{
-    BacktestConfig, DailyFactorTable, DividendTaxMode, RiskFreeDailyMethod, StampDutyMode,
-    SubPortfolioConfig, SubPortfolioKind,
+    BacktestConfig, DailyFactorTable, DividendTaxMode, EffectiveFutureRule,
+    EquityIndexFutureDefaults, FutureCommissionMode, FutureCommissionModel,
+    FutureProductRuleOverride, RiskFreeDailyMethod, StampDutyMode, SubPortfolioConfig,
+    SubPortfolioKind,
 };
 pub use corporate_action::{
     CashTransferEvent, CorporateActionEvent, DelistEvent, FutureDeliveryEvent,

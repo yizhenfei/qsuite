@@ -112,6 +112,9 @@ fn validate_cross_market_request(market: &str, request: &BacktestTaskRequest) ->
     if request.future_slippage_ticks.is_some() {
         unsupported.push("future_slippage_ticks");
     }
+    if !request.future_product_overrides.is_empty() {
+        unsupported.push("future_product_overrides");
+    }
     if request.etf_slippage_bps.is_some() {
         unsupported.push("etf_slippage_bps");
     }
@@ -142,6 +145,8 @@ struct ParsedFuturesConfig {
     close_yesterday_commission_rate: Decimal,
     close_today_commission_rate: Decimal,
     slippage_ticks: u32,
+    product_overrides:
+        BTreeMap<qsuite_core::FutureProduct, qsuite_worker_proto::FutureProductRuleOverride>,
 }
 
 fn parse_futures_config(request: &BacktestTaskRequest) -> Result<ParsedFuturesConfig> {
@@ -157,10 +162,12 @@ fn parse_futures_config(request: &BacktestTaskRequest) -> Result<ParsedFuturesCo
     for spec in &request.subportfolios {
         let kind = match spec.kind.trim().to_ascii_lowercase().as_str() {
             "stock" => qsuite_worker_proto::SubPortfolioKind::Stock,
-            "index_futures" => qsuite_worker_proto::SubPortfolioKind::IndexFutures,
+            "index_futures" | "cffex_futures" => {
+                qsuite_worker_proto::SubPortfolioKind::IndexFutures
+            }
             other => {
                 return Err(JobsError::Invalid(format!(
-                    "unknown subportfolio kind {other:?} (expected stock or index_futures)"
+                    "unknown subportfolio kind {other:?} (expected stock, index_futures, or cffex_futures)"
                 )));
             }
         };
@@ -217,20 +224,61 @@ fn parse_futures_config(request: &BacktestTaskRequest) -> Result<ParsedFuturesCo
         "future_close_today_commission_rate",
         setting(&request.future_close_today_commission_rate, "0.00023"),
     )?;
-    if maint <= Decimal::ZERO || maint > margin || margin > Decimal::ONE {
-        return Err(JobsError::Invalid(
-            "must satisfy 0 < future_maintenance_margin_rate <= future_margin_rate <= 1".into(),
-        ));
-    }
-    for (name, val) in [
-        ("future_open_commission_rate", open_comm),
-        ("future_close_yesterday_commission_rate", cy_comm),
-        ("future_close_today_commission_rate", ct_comm),
-    ] {
-        if !(Decimal::ZERO..=Decimal::ONE).contains(&val) {
-            return Err(JobsError::Invalid(format!("{name} must be in [0, 1]")));
+    let mut product_overrides = BTreeMap::new();
+    for (raw_product, spec) in &request.future_product_overrides {
+        let code = raw_product.trim().to_ascii_uppercase();
+        let product: qsuite_core::FutureProduct = code.parse().map_err(|_| {
+            JobsError::Invalid(format!(
+                "unknown future product {raw_product:?} in future_product_overrides (expected IF, IH, IC, IM, TS, TF, T, or TL)"
+            ))
+        })?;
+        let prefix = format!("future_product_overrides.{product}");
+        let parse_opt = |field: &str, raw: Option<&str>| -> Result<Option<Decimal>> {
+            raw.map(|v| parse_dec(&format!("{prefix}.{field}"), v))
+                .transpose()
+        };
+        let commission_mode = spec
+            .commission_mode
+            .as_deref()
+            .map(|raw| {
+                raw.trim()
+                    .to_ascii_lowercase()
+                    .parse::<qsuite_worker_proto::FutureCommissionMode>()
+                    .map_err(|e| JobsError::Invalid(format!("{prefix}.commission_mode: {e}")))
+            })
+            .transpose()?;
+        let parsed_override = qsuite_worker_proto::FutureProductRuleOverride {
+            margin_rate: parse_opt("margin_rate", spec.margin_rate.as_deref())?,
+            maintenance_margin_rate: parse_opt(
+                "maintenance_margin_rate",
+                spec.maintenance_margin_rate.as_deref(),
+            )?,
+            commission_mode,
+            open_commission: parse_opt("open_commission", spec.open_commission.as_deref())?,
+            close_yesterday_commission: parse_opt(
+                "close_yesterday_commission",
+                spec.close_yesterday_commission.as_deref(),
+            )?,
+            close_today_commission: parse_opt(
+                "close_today_commission",
+                spec.close_today_commission.as_deref(),
+            )?,
+        };
+        if product_overrides.insert(product, parsed_override).is_some() {
+            return Err(JobsError::Invalid(format!(
+                "duplicate future product override for {product}"
+            )));
         }
     }
+    let equity_defaults = qsuite_backtest_types::EquityIndexFutureDefaults {
+        margin_rate: margin,
+        maintenance_margin_rate: maint,
+        open_commission_rate: open_comm,
+        close_yesterday_commission_rate: cy_comm,
+        close_today_commission_rate: ct_comm,
+    };
+    qsuite_backtest_types::validate_all_future_product_rules(equity_defaults, &product_overrides)
+        .map_err(JobsError::Invalid)?;
     let slip_ticks = request.future_slippage_ticks.unwrap_or(1);
     Ok(ParsedFuturesConfig {
         initial_cash,
@@ -241,6 +289,7 @@ fn parse_futures_config(request: &BacktestTaskRequest) -> Result<ParsedFuturesCo
         close_yesterday_commission_rate: cy_comm,
         close_today_commission_rate: ct_comm,
         slippage_ticks: slip_ticks,
+        product_overrides,
     })
 }
 
@@ -337,6 +386,41 @@ fn reconstruct_replay_request(
                 .get("future_slippage_ticks")
                 .and_then(serde_json::Value::as_u64)
                 .and_then(|v| u32::try_from(v).ok()),
+            future_product_overrides: cfg
+                .get("future_product_overrides")
+                .and_then(serde_json::Value::as_object)
+                .map(|map| {
+                    let val_str = |obj: &serde_json::Map<String, serde_json::Value>, k: &str| {
+                        match obj.get(k) {
+                            Some(serde_json::Value::String(s)) => Some(s.clone()),
+                            Some(serde_json::Value::Number(n)) => Some(n.to_string()),
+                            _ => None,
+                        }
+                    };
+                    map.iter()
+                        .filter_map(|(product, entry)| {
+                            let obj = entry.as_object()?;
+                            Some((
+                                product.clone(),
+                                qsuite_backtest_store::FutureProductRuleOverrideSpec {
+                                    margin_rate: val_str(obj, "margin_rate"),
+                                    maintenance_margin_rate: val_str(
+                                        obj,
+                                        "maintenance_margin_rate",
+                                    ),
+                                    commission_mode: val_str(obj, "commission_mode"),
+                                    open_commission: val_str(obj, "open_commission"),
+                                    close_yesterday_commission: val_str(
+                                        obj,
+                                        "close_yesterday_commission",
+                                    ),
+                                    close_today_commission: val_str(obj, "close_today_commission"),
+                                },
+                            ))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
             commission_rate: str_field("commission_rate"),
             min_commission: str_field("min_commission"),
             etf_min_commission: str_field("etf_min_commission"),
@@ -1220,6 +1304,7 @@ impl JobManager {
             future_close_yesterday_commission_rate: fut.close_yesterday_commission_rate,
             future_close_today_commission_rate: fut.close_today_commission_rate,
             future_slippage_ticks: fut.slippage_ticks,
+            future_product_overrides: fut.product_overrides,
             commission_rate: parse(setting(&request.commission_rate, "0.00025"))?,
             min_commission: parse(setting(&request.min_commission, "5"))?,
             etf_min_commission: parse(setting(&request.etf_min_commission, "5"))?,
@@ -1625,6 +1710,89 @@ mod phase_tests {
         assert!(cm.contains("future_close_today_commission_rate"));
         assert!(cm.contains("future_maintenance_margin_rate"));
 
+        // cffex_futures alias & future_product_overrides validation + crypto rejection.
+        let mut ov_req = BacktestTaskRequest {
+            subportfolios: vec![qsuite_backtest_store::SubPortfolioSpec {
+                kind: "cffex_futures".into(),
+                initial_cash: "500000".into(),
+            }],
+            future_product_overrides: BTreeMap::from([(
+                "t".into(),
+                qsuite_backtest_store::FutureProductRuleOverrideSpec {
+                    margin_rate: Some("0.04".into()),
+                    maintenance_margin_rate: Some("0.025".into()),
+                    commission_mode: Some("per_lot".into()),
+                    open_commission: Some("3.5".into()),
+                    close_yesterday_commission: Some("3.5".into()),
+                    close_today_commission: Some("0".into()),
+                },
+            )]),
+            ..BacktestTaskRequest::default()
+        };
+        let ov_crypto = validate_cross_market_request("crypto", &ov_req)
+            .unwrap_err()
+            .to_string();
+        assert!(ov_crypto.contains("future_product_overrides"));
+        let parsed_ov = parse_futures_config(&ov_req).unwrap();
+        assert_eq!(
+            parsed_ov.subportfolios[0].kind,
+            qsuite_worker_proto::SubPortfolioKind::IndexFutures
+        );
+        assert_eq!(
+            parsed_ov
+                .product_overrides
+                .get(&qsuite_core::FutureProduct::T)
+                .and_then(|o| o.margin_rate),
+            Some(Decimal::new(4, 2))
+        );
+        // Case-insensitive duplicate keys rejected.
+        ov_req.future_product_overrides.insert(
+            "T".into(),
+            qsuite_backtest_store::FutureProductRuleOverrideSpec {
+                margin_rate: Some("0.05".into()),
+                ..Default::default()
+            },
+        );
+        assert!(matches!(
+            parse_futures_config(&ov_req),
+            Err(JobsError::Invalid(_))
+        ));
+        // Unknown product and cross-mode missing legs rejected.
+        ov_req.future_product_overrides.clear();
+        ov_req.future_product_overrides.insert(
+            "CU".into(),
+            qsuite_backtest_store::FutureProductRuleOverrideSpec::default(),
+        );
+        assert!(matches!(
+            parse_futures_config(&ov_req),
+            Err(JobsError::Invalid(_))
+        ));
+        ov_req.future_product_overrides.clear();
+        ov_req.future_product_overrides.insert(
+            "T".into(),
+            qsuite_backtest_store::FutureProductRuleOverrideSpec {
+                commission_mode: Some("by_notional".into()),
+                open_commission: Some("0.00001".into()),
+                ..Default::default()
+            },
+        );
+        assert!(matches!(
+            parse_futures_config(&ov_req),
+            Err(JobsError::Invalid(_))
+        ));
+        // Invalid commission_mode string rejected.
+        ov_req.future_product_overrides.insert(
+            "T".into(),
+            qsuite_backtest_store::FutureProductRuleOverrideSpec {
+                commission_mode: Some("flat".into()),
+                ..Default::default()
+            },
+        );
+        assert!(matches!(
+            parse_futures_config(&ov_req),
+            Err(JobsError::Invalid(_))
+        ));
+
         // Optional ETF / money-market ETF slippage fields are rejected for crypto
         // and validated in 0..10000 for cn_a.
         let etf_crypto = BacktestTaskRequest {
@@ -1706,6 +1874,17 @@ mod phase_tests {
             "etf_slippage_ticks": 1,
             "money_market_etf_slippage_bps": 0.1,
             "money_market_etf_slippage_ticks": 0,
+            "subportfolios": [{"kind": "cffex_futures", "initial_cash": "500000"}],
+            "future_product_overrides": {
+                "T": {
+                    "margin_rate": "0.04",
+                    "maintenance_margin_rate": 0.025,
+                    "commission_mode": "per_lot",
+                    "open_commission": 3.5,
+                    "close_yesterday_commission": "3.5",
+                    "close_today_commission": 0,
+                }
+            },
         });
         let mut replay_src = qsuite_backtest_store::UpstreamReplaySource {
             run,
@@ -1719,10 +1898,20 @@ mod phase_tests {
             Some("0.1")
         );
         assert_eq!(replayed.money_market_etf_slippage_ticks, Some(0));
+        assert_eq!(replayed.subportfolios.len(), 1);
+        assert_eq!(replayed.subportfolios[0].kind, "cffex_futures");
+        let ov_t = replayed.future_product_overrides.get("T").unwrap();
+        assert_eq!(ov_t.margin_rate.as_deref(), Some("0.04"));
+        assert_eq!(ov_t.maintenance_margin_rate.as_deref(), Some("0.025"));
+        assert_eq!(ov_t.commission_mode.as_deref(), Some("per_lot"));
+        assert_eq!(ov_t.open_commission.as_deref(), Some("3.5"));
+        assert_eq!(ov_t.close_yesterday_commission.as_deref(), Some("3.5"));
+        assert_eq!(ov_t.close_today_commission.as_deref(), Some("0"));
         replay_src.run.config = serde_json::json!({});
         let empty_replayed = reconstruct_replay_request(&dummy_study, &replay_src);
         assert_eq!(empty_replayed.etf_slippage_bps, None);
         assert_eq!(empty_replayed.money_market_etf_slippage_ticks, None);
+        assert!(empty_replayed.future_product_overrides.is_empty());
     }
 
     #[test]

@@ -475,6 +475,17 @@ impl fmt::Display for Currency {
 }
 
 impl FutureProduct {
+    pub const ALL: [Self; 8] = [
+        Self::If,
+        Self::Ih,
+        Self::Ic,
+        Self::Im,
+        Self::Ts,
+        Self::Tf,
+        Self::T,
+        Self::Tl,
+    ];
+
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::If => "IF",
@@ -488,12 +499,79 @@ impl FutureProduct {
         }
     }
 
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "IF" => Some(Self::If),
+            "IH" => Some(Self::Ih),
+            "IC" => Some(Self::Ic),
+            "IM" => Some(Self::Im),
+            "TS" => Some(Self::Ts),
+            "TF" => Some(Self::Tf),
+            "T" => Some(Self::T),
+            "TL" => Some(Self::Tl),
+            _ => None,
+        }
+    }
+
     pub const fn is_equity_index(self) -> bool {
         matches!(self, Self::If | Self::Ih | Self::Ic | Self::Im)
     }
 
     pub const fn is_treasury(self) -> bool {
         matches!(self, Self::Ts | Self::Tf | Self::T | Self::Tl)
+    }
+
+    /// Standard CFFEX contract multiplier in CNY per 1.00 quoted price unit.
+    pub const fn default_multiplier(self) -> i32 {
+        match self {
+            Self::If | Self::Ih => 300,
+            Self::Ic | Self::Im => 200,
+            Self::Ts => 20_000,
+            Self::Tf | Self::T | Self::Tl => 10_000,
+        }
+    }
+
+    /// Default initial margin ratio expressed in basis points (1 bps = 0.01%).
+    pub const fn default_initial_margin_rate_bps(self) -> i64 {
+        match self {
+            Self::If | Self::Ih | Self::Ic | Self::Im => 1_200,
+            Self::Ts => 100,
+            Self::Tf => 200,
+            Self::T => 350,
+            Self::Tl => 450,
+        }
+    }
+
+    /// Default maintenance margin ratio expressed in basis points (1 bps = 0.01%).
+    pub const fn default_maintenance_margin_rate_bps(self) -> i64 {
+        match self {
+            Self::If | Self::Ih | Self::Ic | Self::Im => 800,
+            Self::Ts => 50,
+            Self::Tf => 120,
+            Self::T => 200,
+            Self::Tl => 350,
+        }
+    }
+}
+
+impl str::FromStr for FutureProduct {
+    type Err = &'static str;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse(s).ok_or("invalid future product")
+    }
+}
+
+impl SubPortfolioKind {
+    /// Unified CFFEX financial futures margin sub-account alias (equity index + treasury bond).
+    pub const CFFEX_FUTURES: Self = Self::IndexFutures;
+
+    pub const fn is_stock(self) -> bool {
+        matches!(self, Self::Stock)
+    }
+
+    pub const fn is_futures(self) -> bool {
+        matches!(self, Self::IndexFutures)
     }
 }
 

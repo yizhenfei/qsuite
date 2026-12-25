@@ -222,6 +222,23 @@ pub struct SubPortfolioSpec {
     pub initial_cash: String,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct FutureProductRuleOverrideSpec {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub margin_rate: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub maintenance_margin_rate: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub commission_mode: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub open_commission: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub close_yesterday_commission: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub close_today_commission: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct BacktestTaskRequest {
@@ -245,6 +262,8 @@ pub struct BacktestTaskRequest {
     pub future_close_today_commission_rate: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub future_slippage_ticks: Option<u32>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub future_product_overrides: BTreeMap<String, FutureProductRuleOverrideSpec>,
     pub commission_rate: Option<String>,
     pub min_commission: Option<String>,
     pub etf_min_commission: Option<String>,

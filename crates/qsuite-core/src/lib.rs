@@ -102,7 +102,8 @@ impl_str_serde!(
     SecurityId,
     MarketDomain,
     BarInterval,
-    CryptoInstrumentId
+    CryptoInstrumentId,
+    FutureProduct
 );
 
 #[cfg(test)]
@@ -162,5 +163,12 @@ mod serde_tests {
             cid
         );
         assert!(serde_json::from_str::<CryptoInstrumentId>("\"invalid\"").is_err());
+
+        for p in FutureProduct::ALL {
+            let s = serde_json::to_string(&p).unwrap();
+            assert_eq!(s, format!("\"{}\"", p.as_str()));
+            assert_eq!(serde_json::from_str::<FutureProduct>(&s).unwrap(), p);
+        }
+        assert!(serde_json::from_str::<FutureProduct>("\"CU\"").is_err());
     }
 }

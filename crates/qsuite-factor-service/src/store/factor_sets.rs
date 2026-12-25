@@ -631,7 +631,7 @@ fn parse_positive_year_ratio(raw: &str) -> Option<f64> {
             }
         }
     }
-    (total > 0).then(|| positive as f64 / total as f64)
+    (total > 0).then_some(positive as f64 / total as f64)
 }
 
 fn populate_positive_year_ratios(
@@ -1019,7 +1019,7 @@ fn mean(
         .iter()
         .filter_map(f)
         .fold((0., 0usize), |(sum, n), x| (sum + x, n + 1));
-    (n > 0).then(|| sum / n as f64)
+    (n > 0).then_some(sum / n as f64)
 }
 
 fn summarize_cycle_mix(items: &[FactorSetItemSummary]) -> Option<String> {

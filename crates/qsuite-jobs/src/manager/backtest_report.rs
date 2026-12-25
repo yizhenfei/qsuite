@@ -201,7 +201,7 @@ impl WelfordOls {
         let valid = self.pairs >= 2 && self.xx > 0.0;
         IndexExposure {
             pairs: self.pairs,
-            beta: valid.then(|| self.xy / self.xx),
+            beta: valid.then_some(self.xy / self.xx),
             correlation: (valid && self.yy > 0.0)
                 .then(|| (self.xy / (self.xx * self.yy).sqrt()).clamp(-1.0, 1.0)),
         }

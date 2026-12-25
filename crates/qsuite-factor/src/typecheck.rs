@@ -123,26 +123,6 @@ impl<'de> serde::Deserialize<'de> for ExprEquivalence {
     }
 }
 
-#[cfg(test)]
-mod expr_equivalence_serde_tests {
-    use super::ExprEquivalence;
-
-    #[test]
-    fn expr_equivalence_serde_roundtrip_and_reject_invalid() {
-        for eq in [
-            ExprEquivalence::Exact,
-            ExprEquivalence::OrientedAlgebraic,
-            ExprEquivalence::SignFlipped,
-            ExprEquivalence::RankWrapper,
-        ] {
-            let json = serde_json::to_string(&eq).unwrap();
-            assert_eq!(json, format!("\"{}\"", eq.as_str()));
-            assert_eq!(serde_json::from_str::<ExprEquivalence>(&json).unwrap(), eq);
-        }
-        assert!(serde_json::from_str::<ExprEquivalence>("\"bogus\"").is_err());
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CheckedFactor {
     pub market: MarketDomain,
@@ -1236,4 +1216,24 @@ fn check_factor_for_market_with_raw(
         warmup_days: node.warmup,
         expr_hash,
     })
+}
+
+#[cfg(test)]
+mod expr_equivalence_serde_tests {
+    use super::ExprEquivalence;
+
+    #[test]
+    fn expr_equivalence_serde_roundtrip_and_reject_invalid() {
+        for eq in [
+            ExprEquivalence::Exact,
+            ExprEquivalence::OrientedAlgebraic,
+            ExprEquivalence::SignFlipped,
+            ExprEquivalence::RankWrapper,
+        ] {
+            let json = serde_json::to_string(&eq).unwrap();
+            assert_eq!(json, format!("\"{}\"", eq.as_str()));
+            assert_eq!(serde_json::from_str::<ExprEquivalence>(&json).unwrap(), eq);
+        }
+        assert!(serde_json::from_str::<ExprEquivalence>("\"bogus\"").is_err());
+    }
 }

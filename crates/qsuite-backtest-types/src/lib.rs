@@ -1,4 +1,4 @@
-use qsuite_core::TradeDate;
+use qsuite_core::{CoreError, FutureProduct, PRICE_SCALE, TradeDate, round_half_up, to_scaled_i64};
 use qsuite_strategy_sdk::{ABI_VERSION, ffi::LAYOUT_HASH};
 pub use qsuite_strategy_sdk::{
     ABI_VERSION as STRATEGY_ABI_VERSION, ffi::LAYOUT_HASH as STRATEGY_LAYOUT_HASH,
@@ -10,13 +10,24 @@ use std::{
     collections::BTreeMap,
     fmt,
     io::{self, Write},
+    str::FromStr,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SubPortfolioKind {
     Stock,
+    #[serde(alias = "cffex_futures")]
     IndexFutures,
+}
+
+impl SubPortfolioKind {
+    /// Unified CFFEX financial futures margin sub-account alias.
+    pub const CFFEX_FUTURES: Self = Self::IndexFutures;
+
+    pub const fn is_futures(self) -> bool {
+        matches!(self, Self::IndexFutures)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -24,6 +35,397 @@ pub struct SubPortfolioConfig {
     pub kind: SubPortfolioKind,
     #[serde(with = "exact_decimal")]
     pub initial_cash: Decimal,
+}
+
+pub const DEFAULT_EQUITY_INDEX_FUTURE_MARGIN_RATE: Decimal =
+    Decimal::from_parts(12, 0, 0, false, 2);
+pub const DEFAULT_EQUITY_INDEX_FUTURE_MAINTENANCE_MARGIN_RATE: Decimal =
+    Decimal::from_parts(8, 0, 0, false, 2);
+pub const DEFAULT_EQUITY_INDEX_FUTURE_OPEN_COMMISSION_RATE: Decimal =
+    Decimal::from_parts(23, 0, 0, false, 6);
+pub const DEFAULT_EQUITY_INDEX_FUTURE_CLOSE_YESTERDAY_COMMISSION_RATE: Decimal =
+    Decimal::from_parts(23, 0, 0, false, 6);
+pub const DEFAULT_EQUITY_INDEX_FUTURE_CLOSE_TODAY_COMMISSION_RATE: Decimal =
+    Decimal::from_parts(23, 0, 0, false, 5);
+pub const DEFAULT_TREASURY_FUTURE_OPEN_FEE_PER_LOT: Decimal =
+    Decimal::from_parts(3, 0, 0, false, 0);
+pub const DEFAULT_TREASURY_FUTURE_CLOSE_YESTERDAY_FEE_PER_LOT: Decimal =
+    Decimal::from_parts(3, 0, 0, false, 0);
+pub const DEFAULT_TREASURY_FUTURE_CLOSE_TODAY_FEE_PER_LOT: Decimal = Decimal::ZERO;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FutureCommissionMode {
+    ByNotional,
+    PerLot,
+}
+
+impl FutureCommissionMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ByNotional => "by_notional",
+            Self::PerLot => "per_lot",
+        }
+    }
+}
+
+impl fmt::Display for FutureCommissionMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for FutureCommissionMode {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "by_notional" => Ok(Self::ByNotional),
+            "per_lot" => Ok(Self::PerLot),
+            other => Err(format!(
+                "unknown future commission mode {other:?} (expected by_notional or per_lot)"
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FutureCommissionModel {
+    ByNotional {
+        open: Decimal,
+        close_yesterday: Decimal,
+        close_today: Decimal,
+    },
+    PerLot {
+        open: Decimal,
+        close_yesterday: Decimal,
+        close_today: Decimal,
+    },
+}
+
+impl FutureCommissionModel {
+    pub const fn mode(self) -> FutureCommissionMode {
+        match self {
+            Self::ByNotional { .. } => FutureCommissionMode::ByNotional,
+            Self::PerLot { .. } => FutureCommissionMode::PerLot,
+        }
+    }
+
+    pub const fn legs(self) -> (Decimal, Decimal, Decimal) {
+        match self {
+            Self::ByNotional {
+                open,
+                close_yesterday,
+                close_today,
+            }
+            | Self::PerLot {
+                open,
+                close_yesterday,
+                close_today,
+            } => (open, close_yesterday, close_today),
+        }
+    }
+
+    /// Computes opening commission rounded half-up to `PRICE_SCALE`.
+    pub fn open_commission(self, notional: Decimal, qty: i64) -> Result<Decimal, CoreError> {
+        let raw = match self {
+            Self::ByNotional { open, .. } => notional
+                .checked_mul(open)
+                .ok_or(CoreError::DecimalOverflow)?,
+            Self::PerLot { open, .. } => Decimal::from(qty)
+                .checked_mul(open)
+                .ok_or(CoreError::DecimalOverflow)?,
+        };
+        round_half_up(raw, PRICE_SCALE)
+    }
+
+    /// Computes closing commission across yesterday and today legs, rounding each leg half-up to
+    /// `PRICE_SCALE` before summing (bit-exact with legacy equity index future settlement).
+    pub fn close_commission(
+        self,
+        price: Decimal,
+        multiplier: i32,
+        k_y: i64,
+        k_t: i64,
+    ) -> Result<Decimal, CoreError> {
+        let (raw_y, raw_t) = match self {
+            Self::ByNotional {
+                close_yesterday,
+                close_today,
+                ..
+            } => {
+                let mult = Decimal::from(multiplier);
+                let notional_y = price
+                    .checked_mul(Decimal::from(k_y))
+                    .and_then(|v| v.checked_mul(mult))
+                    .ok_or(CoreError::DecimalOverflow)?;
+                let notional_t = price
+                    .checked_mul(Decimal::from(k_t))
+                    .and_then(|v| v.checked_mul(mult))
+                    .ok_or(CoreError::DecimalOverflow)?;
+                (
+                    notional_y
+                        .checked_mul(close_yesterday)
+                        .ok_or(CoreError::DecimalOverflow)?,
+                    notional_t
+                        .checked_mul(close_today)
+                        .ok_or(CoreError::DecimalOverflow)?,
+                )
+            }
+            Self::PerLot {
+                close_yesterday,
+                close_today,
+                ..
+            } => (
+                Decimal::from(k_y)
+                    .checked_mul(close_yesterday)
+                    .ok_or(CoreError::DecimalOverflow)?,
+                Decimal::from(k_t)
+                    .checked_mul(close_today)
+                    .ok_or(CoreError::DecimalOverflow)?,
+            ),
+        };
+        let mut comm_y = round_half_up(raw_y, PRICE_SCALE)?;
+        comm_y.rescale(PRICE_SCALE);
+        let mut comm_t = round_half_up(raw_t, PRICE_SCALE)?;
+        comm_t.rescale(PRICE_SCALE);
+        comm_y.checked_add(comm_t).ok_or(CoreError::DecimalOverflow)
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct FutureProductRuleOverride {
+    #[serde(skip_serializing_if = "Option::is_none", with = "optional_decimal")]
+    pub margin_rate: Option<Decimal>,
+    #[serde(skip_serializing_if = "Option::is_none", with = "optional_decimal")]
+    pub maintenance_margin_rate: Option<Decimal>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub commission_mode: Option<FutureCommissionMode>,
+    #[serde(skip_serializing_if = "Option::is_none", with = "optional_decimal")]
+    pub open_commission: Option<Decimal>,
+    #[serde(skip_serializing_if = "Option::is_none", with = "optional_decimal")]
+    pub close_yesterday_commission: Option<Decimal>,
+    #[serde(skip_serializing_if = "Option::is_none", with = "optional_decimal")]
+    pub close_today_commission: Option<Decimal>,
+}
+
+impl FutureProductRuleOverride {
+    pub const fn is_empty(&self) -> bool {
+        self.margin_rate.is_none()
+            && self.maintenance_margin_rate.is_none()
+            && self.commission_mode.is_none()
+            && self.open_commission.is_none()
+            && self.close_yesterday_commission.is_none()
+            && self.close_today_commission.is_none()
+    }
+}
+
+/// Legacy scalar defaults applied exclusively to equity index futures (`IF/IH/IC/IM`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EquityIndexFutureDefaults {
+    pub margin_rate: Decimal,
+    pub maintenance_margin_rate: Decimal,
+    pub open_commission_rate: Decimal,
+    pub close_yesterday_commission_rate: Decimal,
+    pub close_today_commission_rate: Decimal,
+}
+
+impl Default for EquityIndexFutureDefaults {
+    fn default() -> Self {
+        Self {
+            margin_rate: DEFAULT_EQUITY_INDEX_FUTURE_MARGIN_RATE,
+            maintenance_margin_rate: DEFAULT_EQUITY_INDEX_FUTURE_MAINTENANCE_MARGIN_RATE,
+            open_commission_rate: DEFAULT_EQUITY_INDEX_FUTURE_OPEN_COMMISSION_RATE,
+            close_yesterday_commission_rate:
+                DEFAULT_EQUITY_INDEX_FUTURE_CLOSE_YESTERDAY_COMMISSION_RATE,
+            close_today_commission_rate: DEFAULT_EQUITY_INDEX_FUTURE_CLOSE_TODAY_COMMISSION_RATE,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EffectiveFutureRule {
+    pub margin_rate: Decimal,
+    pub maintenance_margin_rate: Decimal,
+    pub commission: FutureCommissionModel,
+}
+
+fn validate_unit_ratio(name: &str, value: Decimal) -> Result<(), String> {
+    if !(Decimal::ZERO..=Decimal::ONE).contains(&value) {
+        return Err(format!("{name} must be between 0 and 1"));
+    }
+    Ok(())
+}
+
+fn validate_per_lot_fee(name: &str, value: Decimal) -> Result<(), String> {
+    if value < Decimal::ZERO || to_scaled_i64(value, PRICE_SCALE).is_err() {
+        return Err(format!("{name} must be nonnegative and representable"));
+    }
+    Ok(())
+}
+
+/// Resolves and validates the effective margin and commission rule for a single CFFEX product.
+pub fn resolve_future_product_rule(
+    product: FutureProduct,
+    equity_defaults: EquityIndexFutureDefaults,
+    override_rule: Option<&FutureProductRuleOverride>,
+) -> Result<EffectiveFutureRule, String> {
+    let (default_init, default_maint, default_commission) = if product.is_equity_index() {
+        (
+            equity_defaults.margin_rate,
+            equity_defaults.maintenance_margin_rate,
+            FutureCommissionModel::ByNotional {
+                open: equity_defaults.open_commission_rate,
+                close_yesterday: equity_defaults.close_yesterday_commission_rate,
+                close_today: equity_defaults.close_today_commission_rate,
+            },
+        )
+    } else {
+        (
+            product.default_initial_margin_rate(),
+            product.default_maintenance_margin_rate(),
+            FutureCommissionModel::PerLot {
+                open: DEFAULT_TREASURY_FUTURE_OPEN_FEE_PER_LOT,
+                close_yesterday: DEFAULT_TREASURY_FUTURE_CLOSE_YESTERDAY_FEE_PER_LOT,
+                close_today: DEFAULT_TREASURY_FUTURE_CLOSE_TODAY_FEE_PER_LOT,
+            },
+        )
+    };
+
+    let (margin_rate, maintenance_margin_rate, commission) = if let Some(ov) = override_rule {
+        let margin_rate = ov.margin_rate.unwrap_or(default_init);
+        let maintenance_margin_rate = ov.maintenance_margin_rate.unwrap_or(default_maint);
+        let default_mode = default_commission.mode();
+        let mode = ov.commission_mode.unwrap_or(default_mode);
+        let (open, close_yesterday, close_today) = if mode != default_mode {
+            match (
+                ov.open_commission,
+                ov.close_yesterday_commission,
+                ov.close_today_commission,
+            ) {
+                (Some(o), Some(cy), Some(ct)) => (o, cy, ct),
+                _ => {
+                    return Err(format!(
+                        "future_product_overrides.{product}: switching commission_mode from {default_mode} to {mode} requires open_commission, close_yesterday_commission, and close_today_commission"
+                    ));
+                }
+            }
+        } else {
+            let (def_o, def_cy, def_ct) = default_commission.legs();
+            (
+                ov.open_commission.unwrap_or(def_o),
+                ov.close_yesterday_commission.unwrap_or(def_cy),
+                ov.close_today_commission.unwrap_or(def_ct),
+            )
+        };
+        let commission = match mode {
+            FutureCommissionMode::ByNotional => FutureCommissionModel::ByNotional {
+                open,
+                close_yesterday,
+                close_today,
+            },
+            FutureCommissionMode::PerLot => FutureCommissionModel::PerLot {
+                open,
+                close_yesterday,
+                close_today,
+            },
+        };
+        (margin_rate, maintenance_margin_rate, commission)
+    } else {
+        (default_init, default_maint, default_commission)
+    };
+
+    let prefix = if override_rule.is_some() {
+        format!("future_product_overrides.{product}.")
+    } else {
+        String::new()
+    };
+    validate_unit_ratio(&format!("{prefix}margin_rate"), margin_rate)?;
+    validate_unit_ratio(
+        &format!("{prefix}maintenance_margin_rate"),
+        maintenance_margin_rate,
+    )?;
+    if maintenance_margin_rate <= Decimal::ZERO
+        || maintenance_margin_rate > margin_rate
+        || margin_rate > Decimal::ONE
+    {
+        return Err(if override_rule.is_some() {
+            format!(
+                "future_product_overrides.{product}: must satisfy 0 < maintenance_margin_rate <= margin_rate <= 1"
+            )
+        } else {
+            "must satisfy 0 < future_maintenance_margin_rate <= future_margin_rate <= 1".into()
+        });
+    }
+    match commission {
+        FutureCommissionModel::ByNotional {
+            open,
+            close_yesterday,
+            close_today,
+        } => {
+            validate_unit_ratio(&format!("{prefix}open_commission"), open)?;
+            validate_unit_ratio(
+                &format!("{prefix}close_yesterday_commission"),
+                close_yesterday,
+            )?;
+            validate_unit_ratio(&format!("{prefix}close_today_commission"), close_today)?;
+        }
+        FutureCommissionModel::PerLot {
+            open,
+            close_yesterday,
+            close_today,
+        } => {
+            validate_per_lot_fee(&format!("{prefix}open_commission"), open)?;
+            validate_per_lot_fee(
+                &format!("{prefix}close_yesterday_commission"),
+                close_yesterday,
+            )?;
+            validate_per_lot_fee(&format!("{prefix}close_today_commission"), close_today)?;
+        }
+    }
+
+    Ok(EffectiveFutureRule {
+        margin_rate,
+        maintenance_margin_rate,
+        commission,
+    })
+}
+
+/// Validates legacy equity index scalar defaults and all 8 CFFEX products with optional overrides.
+pub fn validate_all_future_product_rules(
+    equity_defaults: EquityIndexFutureDefaults,
+    overrides: &BTreeMap<FutureProduct, FutureProductRuleOverride>,
+) -> Result<(), String> {
+    validate_unit_ratio("future_margin_rate", equity_defaults.margin_rate)?;
+    validate_unit_ratio(
+        "future_maintenance_margin_rate",
+        equity_defaults.maintenance_margin_rate,
+    )?;
+    validate_unit_ratio(
+        "future_open_commission_rate",
+        equity_defaults.open_commission_rate,
+    )?;
+    validate_unit_ratio(
+        "future_close_yesterday_commission_rate",
+        equity_defaults.close_yesterday_commission_rate,
+    )?;
+    validate_unit_ratio(
+        "future_close_today_commission_rate",
+        equity_defaults.close_today_commission_rate,
+    )?;
+    if equity_defaults.maintenance_margin_rate <= Decimal::ZERO
+        || equity_defaults.maintenance_margin_rate > equity_defaults.margin_rate
+        || equity_defaults.margin_rate > Decimal::ONE
+    {
+        return Err(
+            "must satisfy 0 < future_maintenance_margin_rate <= future_margin_rate <= 1".into(),
+        );
+    }
+    for product in FutureProduct::ALL {
+        let _ = resolve_future_product_rule(product, equity_defaults, overrides.get(&product))?;
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -709,5 +1111,134 @@ mod tests {
         let json = serde_json::to_string(&input).unwrap();
         let decoded: BacktestRunInput = serde_json::from_str(&json).unwrap();
         assert_eq!(decoded, input);
+    }
+
+    #[test]
+    fn subportfolio_alias_and_future_product_rules() {
+        assert_eq!(
+            SubPortfolioKind::CFFEX_FUTURES,
+            SubPortfolioKind::IndexFutures
+        );
+        assert!(SubPortfolioKind::IndexFutures.is_futures());
+        assert!(!SubPortfolioKind::Stock.is_futures());
+        assert_eq!(
+            serde_json::from_str::<SubPortfolioKind>("\"cffex_futures\"").unwrap(),
+            SubPortfolioKind::IndexFutures
+        );
+        assert_eq!(
+            serde_json::to_string(&SubPortfolioKind::IndexFutures).unwrap(),
+            "\"index_futures\""
+        );
+        assert_eq!(
+            "by_notional".parse::<FutureCommissionMode>().unwrap(),
+            FutureCommissionMode::ByNotional
+        );
+        assert_eq!(
+            "per_lot".parse::<FutureCommissionMode>().unwrap(),
+            FutureCommissionMode::PerLot
+        );
+        assert_eq!(FutureCommissionMode::PerLot.to_string(), "per_lot");
+        assert!("flat".parse::<FutureCommissionMode>().is_err());
+
+        let defaults = EquityIndexFutureDefaults::default();
+        assert!(validate_all_future_product_rules(defaults, &BTreeMap::new()).is_ok());
+
+        for p in FutureProduct::ALL {
+            let rule = resolve_future_product_rule(p, defaults, None).unwrap();
+            if p.is_equity_index() {
+                assert_eq!(rule.margin_rate, "0.12".parse::<Decimal>().unwrap());
+                assert_eq!(
+                    rule.maintenance_margin_rate,
+                    "0.08".parse::<Decimal>().unwrap()
+                );
+                assert_eq!(rule.commission.mode(), FutureCommissionMode::ByNotional);
+                // 3510 * 300 = 1,053,000 -> open/cy = 24.2190, ct = 242.1900
+                assert_eq!(
+                    rule.commission
+                        .open_commission("1053000".parse().unwrap(), 1)
+                        .unwrap(),
+                    "24.2190".parse::<Decimal>().unwrap()
+                );
+                assert_eq!(
+                    rule.commission
+                        .close_commission("3510".parse().unwrap(), 300, 1, 1)
+                        .unwrap(),
+                    "266.4090".parse::<Decimal>().unwrap()
+                );
+            } else {
+                assert_eq!(rule.margin_rate, p.default_initial_margin_rate());
+                assert_eq!(
+                    rule.maintenance_margin_rate,
+                    p.default_maintenance_margin_rate()
+                );
+                assert_eq!(rule.commission.mode(), FutureCommissionMode::PerLot);
+                assert_eq!(
+                    rule.commission
+                        .open_commission("1040000".parse().unwrap(), 2)
+                        .unwrap(),
+                    Decimal::from(6)
+                );
+                assert_eq!(
+                    rule.commission
+                        .close_commission("104".parse().unwrap(), 10_000, 2, 3)
+                        .unwrap(),
+                    Decimal::from(6)
+                );
+            }
+        }
+
+        // Cross-mode override without all 3 legs must fail.
+        let missing_legs = FutureProductRuleOverride {
+            commission_mode: Some(FutureCommissionMode::ByNotional),
+            open_commission: Some("0.00001".parse().unwrap()),
+            ..FutureProductRuleOverride::default()
+        };
+        assert!(
+            resolve_future_product_rule(FutureProduct::T, defaults, Some(&missing_legs)).is_err()
+        );
+
+        // Cross-mode override with all 3 legs succeeds.
+        let full_cross = FutureProductRuleOverride {
+            margin_rate: Some("0.04".parse().unwrap()),
+            maintenance_margin_rate: Some("0.025".parse().unwrap()),
+            commission_mode: Some(FutureCommissionMode::ByNotional),
+            open_commission: Some("0.00001".parse().unwrap()),
+            close_yesterday_commission: Some("0.00001".parse().unwrap()),
+            close_today_commission: Some(Decimal::ZERO),
+        };
+        assert!(!full_cross.is_empty());
+        assert!(FutureProductRuleOverride::default().is_empty());
+        let resolved =
+            resolve_future_product_rule(FutureProduct::T, defaults, Some(&full_cross)).unwrap();
+        assert_eq!(resolved.commission.mode(), FutureCommissionMode::ByNotional);
+        assert_eq!(resolved.margin_rate, "0.04".parse::<Decimal>().unwrap());
+
+        // Negative per-lot fee and maint > init rejected.
+        let bad_fee = FutureProductRuleOverride {
+            open_commission: Some("-1".parse().unwrap()),
+            ..FutureProductRuleOverride::default()
+        };
+        assert!(resolve_future_product_rule(FutureProduct::Ts, defaults, Some(&bad_fee)).is_err());
+        let bad_maint = FutureProductRuleOverride {
+            margin_rate: Some("0.02".parse().unwrap()),
+            maintenance_margin_rate: Some("0.03".parse().unwrap()),
+            ..FutureProductRuleOverride::default()
+        };
+        assert!(
+            resolve_future_product_rule(FutureProduct::Tf, defaults, Some(&bad_maint)).is_err()
+        );
+
+        // Legacy scalar invalid order rejected.
+        let bad_eq = EquityIndexFutureDefaults {
+            margin_rate: "0.05".parse().unwrap(),
+            maintenance_margin_rate: "0.08".parse().unwrap(),
+            ..defaults
+        };
+        assert!(validate_all_future_product_rules(bad_eq, &BTreeMap::new()).is_err());
+
+        // Unknown field denied.
+        assert!(
+            serde_json::from_str::<FutureProductRuleOverride>(r#"{"unknown_field":"1"}"#).is_err()
+        );
     }
 }

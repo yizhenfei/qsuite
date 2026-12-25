@@ -269,6 +269,44 @@ pub fn report_config(c: &crate::BacktestConfig) -> serde_json::Value {
     if let Some(ticks) = c.money_market_etf_slippage_ticks {
         obj.insert("money_market_etf_slippage_ticks".into(), json!(ticks));
     }
+    if !c.subportfolios.is_empty() {
+        obj.insert("subportfolios".into(), json!(c.subportfolios));
+    }
+    if c.has_futures_subportfolio()
+        || !c.future_product_overrides.is_empty()
+        || c.has_non_default_future_scalars()
+    {
+        obj.insert(
+            "future_margin_rate".into(),
+            json!(c.future_margin_rate.to_string()),
+        );
+        obj.insert(
+            "future_maintenance_margin_rate".into(),
+            json!(c.future_maintenance_margin_rate.to_string()),
+        );
+        obj.insert(
+            "future_open_commission_rate".into(),
+            json!(c.future_open_commission_rate.to_string()),
+        );
+        obj.insert(
+            "future_close_yesterday_commission_rate".into(),
+            json!(c.future_close_yesterday_commission_rate.to_string()),
+        );
+        obj.insert(
+            "future_close_today_commission_rate".into(),
+            json!(c.future_close_today_commission_rate.to_string()),
+        );
+        obj.insert(
+            "future_slippage_ticks".into(),
+            json!(c.future_slippage_ticks),
+        );
+    }
+    if !c.future_product_overrides.is_empty() {
+        obj.insert(
+            "future_product_overrides".into(),
+            json!(c.future_product_overrides),
+        );
+    }
     out
 }
 

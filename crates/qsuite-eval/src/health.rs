@@ -79,7 +79,7 @@ pub(crate) fn autocorrelation(days: &[Observation<'_>]) -> Option<f64> {
             }
         }
     }
-    (count >= 3).then(|| sum / count as f64)
+    (count >= 3).then_some(sum / count as f64)
 }
 
 impl EvalContext<'_> {

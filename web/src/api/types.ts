@@ -1785,8 +1785,21 @@ export interface BacktestTradePage {
 }
 
 export interface SubPortfolioSpec {
-  kind: 'stock' | 'index_futures';
+  kind: 'stock' | 'index_futures' | 'cffex_futures';
   initial_cash: string;
+}
+
+export type FutureCommissionMode = 'by_notional' | 'per_lot';
+
+export type FutureProductCode = 'IF' | 'IH' | 'IC' | 'IM' | 'TS' | 'TF' | 'T' | 'TL';
+
+export interface FutureProductRuleOverrideSpec {
+  margin_rate?: string | null;
+  maintenance_margin_rate?: string | null;
+  commission_mode?: FutureCommissionMode | null;
+  open_commission?: string | null;
+  close_yesterday_commission?: string | null;
+  close_today_commission?: string | null;
 }
 
 export interface BacktestTaskRequest {
@@ -1802,6 +1815,7 @@ export interface BacktestTaskRequest {
   future_close_yesterday_commission_rate?: string | null;
   future_close_today_commission_rate?: string | null;
   future_slippage_ticks?: number | null;
+  future_product_overrides?: Partial<Record<FutureProductCode, FutureProductRuleOverrideSpec>>;
   commission_rate?: string | null;
   min_commission?: string | null;
   etf_min_commission?: string | null;

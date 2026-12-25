@@ -1,4 +1,4 @@
-use qsuite_core::{CALENDAR_START_DATE, FeeType, SecurityId, TradeDate};
+use qsuite_core::{CALENDAR_START_DATE, FeeType, FutureProduct, SecurityId, TradeDate};
 use qsuite_strategy_sdk::{FactorView, LogLevel};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error};
@@ -184,7 +184,14 @@ pub enum RiskFreeDailyMethod {
     Simple252,
 }
 
-pub use qsuite_backtest_types::{SubPortfolioConfig, SubPortfolioKind};
+pub use qsuite_backtest_types::{
+    DEFAULT_EQUITY_INDEX_FUTURE_CLOSE_TODAY_COMMISSION_RATE,
+    DEFAULT_EQUITY_INDEX_FUTURE_CLOSE_YESTERDAY_COMMISSION_RATE,
+    DEFAULT_EQUITY_INDEX_FUTURE_MAINTENANCE_MARGIN_RATE, DEFAULT_EQUITY_INDEX_FUTURE_MARGIN_RATE,
+    DEFAULT_EQUITY_INDEX_FUTURE_OPEN_COMMISSION_RATE, EffectiveFutureRule,
+    EquityIndexFutureDefaults, FutureCommissionMode, FutureCommissionModel,
+    FutureProductRuleOverride, SubPortfolioConfig, SubPortfolioKind,
+};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(remote = "Self")]
@@ -222,6 +229,8 @@ pub struct BacktestConfig {
     pub future_close_today_commission_rate: Decimal,
     #[serde(default = "default_future_slippage_ticks")]
     pub future_slippage_ticks: u32,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub future_product_overrides: BTreeMap<FutureProduct, FutureProductRuleOverride>,
     #[serde(default)]
     pub benchmark: Option<SecurityId>,
     #[serde(with = "exact_decimal")]
@@ -284,23 +293,23 @@ const fn logging_enabled() -> bool {
 }
 
 fn default_future_margin_rate() -> Decimal {
-    Decimal::new(12, 2)
+    DEFAULT_EQUITY_INDEX_FUTURE_MARGIN_RATE
 }
 
 fn default_future_maintenance_margin_rate() -> Decimal {
-    Decimal::new(8, 2)
+    DEFAULT_EQUITY_INDEX_FUTURE_MAINTENANCE_MARGIN_RATE
 }
 
 fn default_future_open_commission_rate() -> Decimal {
-    Decimal::new(23, 6)
+    DEFAULT_EQUITY_INDEX_FUTURE_OPEN_COMMISSION_RATE
 }
 
 fn default_future_close_yesterday_commission_rate() -> Decimal {
-    Decimal::new(23, 6)
+    DEFAULT_EQUITY_INDEX_FUTURE_CLOSE_YESTERDAY_COMMISSION_RATE
 }
 
 fn default_future_close_today_commission_rate() -> Decimal {
-    Decimal::new(23, 5)
+    DEFAULT_EQUITY_INDEX_FUTURE_CLOSE_TODAY_COMMISSION_RATE
 }
 
 const fn default_future_slippage_ticks() -> u32 {
@@ -329,6 +338,27 @@ impl<'de> Deserialize<'de> for BacktestConfig {
                 value[key] = number.to_string().into();
             }
         }
+        if let Some(overrides) = value
+            .get_mut("future_product_overrides")
+            .and_then(serde_json::Value::as_object_mut)
+        {
+            for entry in overrides.values_mut() {
+                let Some(obj) = entry.as_object_mut() else {
+                    continue;
+                };
+                for key in [
+                    "margin_rate",
+                    "maintenance_margin_rate",
+                    "open_commission",
+                    "close_yesterday_commission",
+                    "close_today_commission",
+                ] {
+                    if let Some(number) = obj.get(key).and_then(serde_json::Value::as_number) {
+                        obj.insert(key.into(), number.to_string().into());
+                    }
+                }
+            }
+        }
         BacktestConfig::deserialize(value).map_err(D::Error::custom)
     }
 }
@@ -349,6 +379,7 @@ impl Default for BacktestConfig {
             ),
             future_close_today_commission_rate: default_future_close_today_commission_rate(),
             future_slippage_ticks: default_future_slippage_ticks(),
+            future_product_overrides: BTreeMap::new(),
             benchmark: Some(SecurityId::parse("000300.SH").expect("valid default benchmark")),
             commission_rate: Decimal::new(25, 5),
             min_commission: Decimal::from(5),
@@ -405,9 +436,34 @@ impl BacktestConfig {
     }
 
     pub fn has_futures_subportfolio(&self) -> bool {
-        self.subportfolios
-            .iter()
-            .any(|s| s.kind == SubPortfolioKind::IndexFutures)
+        self.subportfolios.iter().any(|s| s.kind.is_futures())
+    }
+
+    pub fn equity_index_future_defaults(&self) -> EquityIndexFutureDefaults {
+        EquityIndexFutureDefaults {
+            margin_rate: self.future_margin_rate,
+            maintenance_margin_rate: self.future_maintenance_margin_rate,
+            open_commission_rate: self.future_open_commission_rate,
+            close_yesterday_commission_rate: self.future_close_yesterday_commission_rate,
+            close_today_commission_rate: self.future_close_today_commission_rate,
+        }
+    }
+
+    pub fn has_non_default_future_scalars(&self) -> bool {
+        self.equity_index_future_defaults() != EquityIndexFutureDefaults::default()
+            || self.future_slippage_ticks != default_future_slippage_ticks()
+    }
+
+    pub fn effective_future_rule(
+        &self,
+        product: FutureProduct,
+    ) -> Result<EffectiveFutureRule, BacktestError> {
+        qsuite_backtest_types::resolve_future_product_rule(
+            product,
+            self.equity_index_future_defaults(),
+            self.future_product_overrides.get(&product),
+        )
+        .map_err(BacktestError::InvalidConfig)
     }
 
     pub fn effective_slippage(&self, fee_type: FeeType) -> (Decimal, u32) {
@@ -457,34 +513,11 @@ impl BacktestConfig {
                 )));
             }
         }
-        for (name, value) in [
-            ("future_margin_rate", self.future_margin_rate),
-            (
-                "future_maintenance_margin_rate",
-                self.future_maintenance_margin_rate,
-            ),
-            (
-                "future_open_commission_rate",
-                self.future_open_commission_rate,
-            ),
-            (
-                "future_close_yesterday_commission_rate",
-                self.future_close_yesterday_commission_rate,
-            ),
-            (
-                "future_close_today_commission_rate",
-                self.future_close_today_commission_rate,
-            ),
-        ] {
-            validate_ratio(name, value)?;
-        }
-        if self.future_maintenance_margin_rate <= Decimal::ZERO
-            || self.future_maintenance_margin_rate > self.future_margin_rate
-        {
-            return Err(BacktestError::InvalidConfig(
-                "must satisfy 0 < future_maintenance_margin_rate <= future_margin_rate <= 1".into(),
-            ));
-        }
+        qsuite_backtest_types::validate_all_future_product_rules(
+            self.equity_index_future_defaults(),
+            &self.future_product_overrides,
+        )
+        .map_err(BacktestError::InvalidConfig)?;
         for (name, value) in [
             ("min_commission", self.min_commission),
             ("etf_min_commission", self.etf_min_commission),

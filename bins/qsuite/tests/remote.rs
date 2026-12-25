@@ -623,6 +623,98 @@ fn backtest() {
     assert_eq!(req0["etf_slippage_ticks"], 1);
     assert_eq!(req0["money_market_etf_slippage_bps"], "0.1");
     assert_eq!(req0["money_market_etf_slippage_ticks"], 0);
+
+    // Unified CFFEX futures subportfolio alias and per-product overrides in run & sweep.
+    let (_, fb) = m.run(
+        "backtest run --study s --strategy a --build-id 1 --no-wait --subportfolio stock:700000 --subportfolio cffex_futures:300000 --future-margin T:0.04:0.025 --future-commission TREASURY:per_lot:3.5:3.5:0",
+        vec![("POST /studies/s/backtest-tasks", json!({"id": 77, "task_id": 77}))],
+    );
+    let freq = &fb[0]["request"];
+    assert_eq!(
+        freq["subportfolios"],
+        json!([
+            {"kind": "stock", "initial_cash": "700000"},
+            {"kind": "cffex_futures", "initial_cash": "300000"},
+        ])
+    );
+    assert_eq!(freq["future_product_overrides"]["T"]["margin_rate"], "0.04");
+    assert_eq!(
+        freq["future_product_overrides"]["T"]["maintenance_margin_rate"],
+        "0.025"
+    );
+    assert_eq!(
+        freq["future_product_overrides"]["T"]["commission_mode"],
+        "per_lot"
+    );
+    assert_eq!(
+        freq["future_product_overrides"]["T"]["open_commission"],
+        "3.5"
+    );
+    assert_eq!(
+        freq["future_product_overrides"]["TL"]["close_today_commission"],
+        "0"
+    );
+
+    let (fsweep, _) = m.run(
+        "backtest sweep --study s --strategy a --build-id 1 --grid n=1,2 --subportfolio cffex_futures:500000 --future-margin-rate 0.15 --future-maintenance-margin-rate 0.10 --future-open-commission-rate 0.00002 --future-close-yesterday-commission-rate 0.00002 --future-close-today-commission-rate 0.0002 --future-slippage-ticks 2 --future-margin EQUITY_INDEX:0.14 --future-commission TS:per_lot:3:3:0 --dry-run",
+        vec![
+            (
+                "GET /studies/s",
+                json!({
+                    "study": {
+                        "id": 3,
+                        "status": "active",
+                        "current_segment_seq": 1,
+                        "phases": [{"phase_kind": "strategy_backtest", "segment_seq": 1}],
+                        "segments": [{"seq": 1, "start_date": "2024-01-02", "end_date": "2024-12-31"}],
+                    }
+                }),
+            ),
+            (
+                "GET /strategies/a",
+                json!({"strategy": {"id": 10}, "latest_build": null}),
+            ),
+            (
+                "GET /strategies/10/builds/1",
+                json!({"id": 1, "param_specs": [], "factor_slots": []}),
+            ),
+        ],
+    );
+    let sreq = &fsweep["cases"][0]["request"];
+    assert_eq!(sreq["subportfolios"][0]["kind"], "cffex_futures");
+    assert_eq!(sreq["future_margin_rate"], "0.15");
+    assert_eq!(sreq["future_slippage_ticks"], 2);
+    assert_eq!(
+        sreq["future_product_overrides"]["IF"]["margin_rate"],
+        "0.14"
+    );
+    assert_eq!(
+        sreq["future_product_overrides"]["IM"]["margin_rate"],
+        "0.14"
+    );
+    assert_eq!(
+        sreq["future_product_overrides"]["TS"]["commission_mode"],
+        "per_lot"
+    );
+
+    for bad_args in [
+        "backtest run --study s --strategy a --subportfolio options:100",
+        "backtest run --study s --strategy a --future-margin T:0.04:0.02:0.01",
+        "backtest run --study s --strategy a --future-margin T:0.04 --future-margin TREASURY:0.03",
+        "backtest run --study s --strategy a --future-margin BAD:0.04",
+        "backtest run --study s --strategy a --future-margin T:-0.04",
+        "backtest run --study s --strategy a --future-commission T:flat:3:3:0",
+        "backtest run --study s --strategy a --future-commission T:per_lot:3:3",
+        "backtest run --study s --strategy a --future-commission T:per_lot:3:3:0 --future-commission TREASURY:per_lot:3:3:0",
+    ] {
+        let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_qsuite"));
+        cmd.env("QSUITE_HOME", m.dir.path());
+        cmd.args(bad_args.split_whitespace());
+        assert!(
+            !cmd.output().unwrap().status.success(),
+            "expected failure for {bad_args}"
+        );
+    }
     let export = json!({"trades":[{"id":42}]});
     m.run(
         "backtest export 99 --study s --out nested/dir",

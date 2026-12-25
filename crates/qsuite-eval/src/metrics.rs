@@ -331,7 +331,7 @@ pub(crate) fn portfolio_with_ann(
         ir,
         max_drawdown: dd,
         max_dd_days: longest,
-        calmar: (dd > 1e-15).then(|| ann / dd),
+        calmar: (dd > 1e-15).then_some(ann / dd),
         win_days_ratio: rows.iter().filter(|r| r.excess_pnl > 0.0).count() as f64 / l,
         avg_long_count: rows.iter().map(|r| r.long_count).sum::<usize>() as f64 / l,
         avg_pool_count: rows.iter().map(|r| r.pool_count).sum::<usize>() as f64 / l,

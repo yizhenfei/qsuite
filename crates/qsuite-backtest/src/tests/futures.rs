@@ -1599,14 +1599,14 @@ fn treasury_bond_futures_mtm_dominant_and_null_underlying_index() {
     let mut cfg = BacktestConfig::new(d0, d1);
     cfg.benchmark = None;
     cfg.initial_cash = d("500000");
-    cfg.future_margin_rate = d("0.02");
-    cfg.future_maintenance_margin_rate = d("0.015");
-    cfg.future_open_commission_rate = Decimal::ZERO;
-    cfg.future_close_yesterday_commission_rate = Decimal::ZERO;
-    cfg.future_close_today_commission_rate = Decimal::ZERO;
+    cfg.future_margin_rate = d("0.12"); // Legacy scalar applies ONLY to equity index futures.
+    cfg.future_maintenance_margin_rate = d("0.08");
+    cfg.future_open_commission_rate = d("0.000023");
+    cfg.future_close_yesterday_commission_rate = d("0.000023");
+    cfg.future_close_today_commission_rate = d("0.00023");
     cfg.future_slippage_ticks = 1; // +0.005 on 104.0000 -> fill at 104.0050
     cfg.subportfolios = vec![SubPortfolioConfig {
-        kind: SubPortfolioKind::IndexFutures,
+        kind: SubPortfolioKind::CFFEX_FUTURES,
         initial_cash: d("500000"),
     }];
     let mut strat = TreasuryStrat {
@@ -1621,8 +1621,600 @@ fn treasury_bond_futures_mtm_dominant_and_null_underlying_index() {
     )
     .unwrap();
     assert!(strat.saw_null_underlying);
-    // Open at 104.0050; D0 EOD settle = 104.0550 (+0.0500 * 10,000 = +500 CNY);
-    // D1 EOD settle = 104.1050 (+0.0500 * 10,000 = +500 CNY) -> final equity = 501,000 CNY.
-    assert_eq!(res.equity_curve[0].total_equity, d("500500"));
-    assert_eq!(res.equity_curve[1].total_equity, d("501000"));
+    // Open T at 104.0050 with default treasury fee 3.0000 CNY/lot and default 3.5% margin;
+    // D0 EOD settle = 104.0550 (+0.0500 * 10,000 = +500 CNY -> 500,497 CNY);
+    // D1 EOD settle = 104.1050 (+0.0500 * 10,000 = +500 CNY -> 500,997 CNY).
+    assert_eq!(res.fills[0].commission, d("3.0000"));
+    assert_eq!(res.equity_curve[0].margin_used, d("36419.2500"));
+    assert_eq!(res.equity_curve[0].total_equity, d("500497.0000"));
+    assert_eq!(res.equity_curve[1].margin_used, d("36436.7500"));
+    assert_eq!(res.equity_curve[1].total_equity, d("500997.0000"));
+}
+
+#[test]
+fn unified_cffex_subportfolio_mixed_margins_per_lot_fees_and_isolation() {
+    let d0 = day("2024-05-06");
+    let d1 = day("2024-05-07");
+    let d2 = day("2024-05-08");
+    let dates = [d0, d1, d2];
+    let contracts = [
+        if_contract("IF2406.CCFX", "2023-10-23", "2024-06-21"),
+        if_contract("TS2406.CCFX", "2023-09-11", "2024-06-14"),
+        if_contract("TF2406.CCFX", "2023-09-11", "2024-06-14"),
+        if_contract("T2406.CCFX", "2023-09-11", "2024-06-14"),
+        if_contract("TL2406.CCFX", "2023-09-11", "2024-06-14"),
+    ];
+    let mut bars = BTreeMap::new();
+    bars.insert(
+        2024,
+        vec![
+            fbar(
+                "IF2406.CCFX",
+                d0,
+                "3500",
+                "3500",
+                "3500",
+                "3500",
+                ("3150", "3850"),
+            ),
+            fbar(
+                "TS2406.CCFX",
+                d0,
+                "100",
+                "100",
+                "100",
+                "100",
+                ("99.5", "100.5"),
+            ),
+            fbar(
+                "TF2406.CCFX",
+                d0,
+                "100",
+                "100",
+                "100",
+                "100",
+                ("98.8", "101.2"),
+            ),
+            fbar(
+                "T2406.CCFX",
+                d0,
+                "100",
+                "100",
+                "100",
+                "100",
+                ("98.0", "102.0"),
+            ),
+            fbar(
+                "TL2406.CCFX",
+                d0,
+                "100",
+                "100",
+                "100",
+                "100",
+                ("96.5", "103.5"),
+            ),
+            fbar(
+                "IF2406.CCFX",
+                d1,
+                "3500",
+                "3500",
+                "3500",
+                "3500",
+                ("3150", "3850"),
+            ),
+            fbar(
+                "TS2406.CCFX",
+                d1,
+                "100",
+                "100",
+                "100.1",
+                "100",
+                ("99.5", "100.5"),
+            ),
+            fbar(
+                "TF2406.CCFX",
+                d1,
+                "100",
+                "100",
+                "100",
+                "100",
+                ("98.8", "101.2"),
+            ),
+            fbar(
+                "T2406.CCFX",
+                d1,
+                "100",
+                "100",
+                "100.1",
+                "100",
+                ("98.0", "102.0"),
+            ),
+            fbar(
+                "TL2406.CCFX",
+                d1,
+                "100",
+                "100",
+                "100",
+                "100",
+                ("96.5", "103.5"),
+            ),
+            fbar(
+                "IF2406.CCFX",
+                d2,
+                "3500",
+                "3500",
+                "3500",
+                "3500",
+                ("3150", "3850"),
+            ),
+            fbar(
+                "TS2406.CCFX",
+                d2,
+                "100",
+                "100",
+                "100",
+                "100",
+                ("99.5", "100.5"),
+            ),
+            fbar(
+                "TF2406.CCFX",
+                d2,
+                "100",
+                "100",
+                "100",
+                "100",
+                ("98.8", "101.2"),
+            ),
+            fbar(
+                "T2406.CCFX",
+                d2,
+                "100",
+                "100",
+                "100",
+                "100",
+                ("98.0", "102.0"),
+            ),
+            fbar(
+                "TL2406.CCFX",
+                d2,
+                "100",
+                "100",
+                "100",
+                "100",
+                ("96.5", "103.5"),
+            ),
+        ],
+    );
+    let (_dir, store, _sec) = futures_store(&dates, &contracts, &bars, &[]);
+
+    struct MixedStrat;
+    impl Strategy for MixedStrat {
+        type Params = qsuite_strategy_sdk::NoParams;
+        fn metadata(&self) -> StrategyMeta {
+            StrategyMeta {
+                name: "mixed_cffex".into(),
+                version: "1.0.0".into(),
+                description: "unified equity index + treasury subportfolio".into(),
+            }
+        }
+        fn on_before_trading(&mut self, ctx: &mut BeforeTradingContext<'_>) -> StrategyResult<()> {
+            match ctx.trade_day_index() {
+                0 => {
+                    for sym in [
+                        "IF2406.CCFX",
+                        "TS2406.CCFX",
+                        "TF2406.CCFX",
+                        "T2406.CCFX",
+                        "TL2406.CCFX",
+                    ] {
+                        ctx.submit_order_in(
+                            0,
+                            &OrderRequest::future_open(
+                                Symbol::from_str(sym),
+                                PositionSide::Long,
+                                1,
+                                OrderType::Market,
+                            ),
+                        )?;
+                    }
+                }
+                1 => {
+                    // Use intraday touch limit (100.1000 > open 100.0000) so closes execute in Batch 2
+                    // AFTER Batch 1 opens fill.
+                    let touch_close = OrderType::Limit {
+                        price: qsuite_strategy_sdk::Price::cny_raw(1_001_000),
+                    };
+                    // Open 1 more T today, then close 1 with CloseToday (0 fee).
+                    let t_sym = Symbol::from_str("T2406.CCFX");
+                    ctx.submit_order_in(
+                        0,
+                        &OrderRequest::future_open(t_sym, PositionSide::Long, 1, OrderType::Market),
+                    )?;
+                    ctx.submit_order_in(
+                        0,
+                        &OrderRequest::future_close_today(
+                            t_sym,
+                            PositionSide::Long,
+                            1,
+                            touch_close,
+                        ),
+                    )?;
+                    // Open 1 TS today (now 1 yesterday + 1 today), then FIFO Close 2 lots -> 1*3 + 1*0 = 3 CNY.
+                    let ts_sym = Symbol::from_str("TS2406.CCFX");
+                    ctx.submit_order_in(
+                        0,
+                        &OrderRequest::future_open(
+                            ts_sym,
+                            PositionSide::Long,
+                            1,
+                            OrderType::Market,
+                        ),
+                    )?;
+                    ctx.submit_order_in(
+                        0,
+                        &OrderRequest::future_close(ts_sym, PositionSide::Long, 2, touch_close),
+                    )?;
+                    // Close yesterday TF -> 3 CNY.
+                    ctx.submit_order_in(
+                        0,
+                        &OrderRequest::future_close_yesterday(
+                            Symbol::from_str("TF2406.CCFX"),
+                            PositionSide::Long,
+                            1,
+                            OrderType::Market,
+                        ),
+                    )?;
+                }
+                _ => {}
+            }
+            Ok(())
+        }
+    }
+
+    // Override legacy scalar future_margin_rate to 0.20: must affect ONLY IF, never TS/TF/T/TL.
+    let mut cfg = BacktestConfig::new(d0, d2);
+    cfg.benchmark = None;
+    cfg.initial_cash = d("1000000");
+    cfg.future_margin_rate = d("0.20");
+    cfg.future_maintenance_margin_rate = d("0.15");
+    cfg.future_slippage_ticks = 0;
+    cfg.subportfolios = vec![SubPortfolioConfig {
+        kind: SubPortfolioKind::CFFEX_FUTURES,
+        initial_cash: d("1000000"),
+    }];
+    let res = BacktestEngine::run_with_log_writer::<_, Vec<u8>>(
+        &store,
+        cfg,
+        &mut MixedStrat,
+        &BTreeMap::new(),
+        None,
+    )
+    .unwrap();
+
+    // Day 0 margin:
+    // IF: 3500 * 300 * 0.20 = 210,000
+    // TS: 100 * 20,000 * 0.010 = 20,000
+    // TF: 100 * 10,000 * 0.020 = 20,000
+    // T : 100 * 10,000 * 0.035 = 35,000
+    // TL: 100 * 10,000 * 0.045 = 45,000
+    // Sum = 330,000
+    assert_eq!(res.equity_curve[0].margin_used, d("330000.0000"));
+    assert_eq!(res.equity_curve[0].position_count, 5);
+
+    // Day 0 commissions: IF 1,050,000 * 0.000023 = 24.15 + 4 * 3 = 36.15.
+    let d0_comm: Decimal = res
+        .fills
+        .iter()
+        .filter(|f| f.trade_date == d0)
+        .map(|f| f.commission)
+        .sum();
+    assert_eq!(d0_comm, d("36.1500"));
+
+    // Day 1 fills: open T (3), close_today T (0), open TS (3), close TS 2 lots FIFO (3 + 0 = 3),
+    // close_yesterday TF (3) -> total 12.0000.
+    let d1_fills: Vec<_> = res.fills.iter().filter(|f| f.trade_date == d1).collect();
+    let d1_t_close = d1_fills
+        .iter()
+        .find(|f| f.symbol == Symbol::from_str("T2406.CCFX") && f.side == Side::Sell)
+        .unwrap();
+    assert_eq!(d1_t_close.commission, d("0.0000"));
+    let d1_ts_close = d1_fills
+        .iter()
+        .find(|f| f.symbol == Symbol::from_str("TS2406.CCFX") && f.side == Side::Sell)
+        .unwrap();
+    assert_eq!(d1_ts_close.commission, d("3.0000"));
+    let d1_tf_close = d1_fills
+        .iter()
+        .find(|f| f.symbol == Symbol::from_str("TF2406.CCFX") && f.side == Side::Sell)
+        .unwrap();
+    assert_eq!(d1_tf_close.commission, d("3.0000"));
+
+    // Equity conservation across all days.
+    for row in &res.equity_curve {
+        assert_eq!(
+            row.cash + row.margin_used + row.market_value,
+            row.total_equity
+        );
+    }
+    assert_eq!(res.metrics.final_equity, d("1004951.8500"));
+}
+
+#[test]
+fn mixed_force_close_prioritizes_higher_margin_used_and_treasury_expiry_fee() {
+    // TS notional = 2,000,000 (maint 0.5% = 10,000, init 1.0% = 20,000)
+    // IF notional = 1,050,000 (maint 8.0% = 84,000, init 12.0% = 126,000)
+    // Unified maint = 94,000. When IF drops 200 pts (-60,000) on 150,000 account -> equity 90,000 < 94,000.
+    // IF has LOWER notional than TS, but HIGHER margin_used -> IF MUST be liquidated first, TS stays open!
+    let d0 = day("2024-06-13");
+    let d1 = day("2024-06-14");
+    let dates = [d0, d1];
+    let contracts = [
+        if_contract("IF2406.CCFX", "2023-10-23", "2024-06-21"),
+        if_contract("TS2406.CCFX", "2023-09-11", "2024-06-21"),
+    ];
+    let mut bars = BTreeMap::new();
+    bars.insert(
+        2024,
+        vec![
+            fbar(
+                "IF2406.CCFX",
+                d0,
+                "3500",
+                "3500",
+                "3500",
+                "3500",
+                ("3150", "3850"),
+            ),
+            fbar(
+                "TS2406.CCFX",
+                d0,
+                "100",
+                "100",
+                "100",
+                "100",
+                ("99.5", "100.5"),
+            ),
+            fbar(
+                "IF2406.CCFX",
+                d1,
+                "3500",
+                "3400",
+                "3250",
+                "3250",
+                ("3150", "3850"),
+            ),
+            fbar(
+                "TS2406.CCFX",
+                d1,
+                "100",
+                "100",
+                "100",
+                "100",
+                ("99.5", "100.5"),
+            ),
+        ],
+    );
+    let (_dir, store, _) = futures_store(&dates, &contracts, &bars, &[]);
+
+    struct MixedForceStrat;
+    impl Strategy for MixedForceStrat {
+        type Params = qsuite_strategy_sdk::NoParams;
+        fn metadata(&self) -> StrategyMeta {
+            StrategyMeta {
+                name: "mixed_fc".into(),
+                version: "1.0.0".into(),
+                description: "mixed force close ordering".into(),
+            }
+        }
+        fn on_before_trading(&mut self, ctx: &mut BeforeTradingContext<'_>) -> StrategyResult<()> {
+            if ctx.trade_day_index() == 0 {
+                ctx.submit_order_in(
+                    0,
+                    &OrderRequest::future_open(
+                        Symbol::from_str("IF2406.CCFX"),
+                        PositionSide::Long,
+                        1,
+                        OrderType::Market,
+                    ),
+                )?;
+                ctx.submit_order_in(
+                    0,
+                    &OrderRequest::future_open(
+                        Symbol::from_str("TS2406.CCFX"),
+                        PositionSide::Long,
+                        1,
+                        OrderType::Market,
+                    ),
+                )?;
+            }
+            Ok(())
+        }
+    }
+
+    let mut cfg = BacktestConfig::new(d0, d1);
+    cfg.benchmark = None;
+    cfg.initial_cash = d("150000");
+    cfg.future_slippage_ticks = 0;
+    cfg.subportfolios = vec![SubPortfolioConfig {
+        kind: SubPortfolioKind::CFFEX_FUTURES,
+        initial_cash: d("150000"),
+    }];
+    let res = BacktestEngine::run_with_log_writer::<_, Vec<u8>>(
+        &store,
+        cfg,
+        &mut MixedForceStrat,
+        &BTreeMap::new(),
+        None,
+    )
+    .unwrap();
+    let fcs: Vec<_> = res
+        .settlement_events
+        .iter()
+        .filter_map(|e| match e {
+            SettlementEvent::FutureForceClose(ev) => Some(ev),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(fcs.len(), 1);
+    assert_eq!(fcs[0].symbol, Symbol::from_str("IF2406.CCFX"));
+    assert_eq!(res.equity_curve[1].position_count, 1);
+    assert_eq!(res.equity_curve[1].margin_used, d("20000.0000"));
+
+    // Treasury expiry delivery charges 3.0000 CNY/lot.
+    let e0 = day("2024-06-13");
+    let e1 = day("2024-06-14");
+    let econtracts = [if_contract("T2406.CCFX", "2023-09-11", "2024-06-14")];
+    let mut ebars = BTreeMap::new();
+    ebars.insert(
+        2024,
+        vec![
+            fbar(
+                "T2406.CCFX",
+                e0,
+                "104",
+                "104",
+                "104",
+                "104",
+                ("101.92", "106.08"),
+            ),
+            fbar(
+                "T2406.CCFX",
+                e1,
+                "104",
+                "104",
+                "104.5",
+                "104.5",
+                ("101.92", "106.08"),
+            ),
+        ],
+    );
+    let (_edir, estore, _) = futures_store(&[e0, e1], &econtracts, &ebars, &[]);
+    struct HoldT;
+    impl Strategy for HoldT {
+        type Params = qsuite_strategy_sdk::NoParams;
+        fn metadata(&self) -> StrategyMeta {
+            StrategyMeta {
+                name: "hold_t".into(),
+                version: "1.0.0".into(),
+                description: "treasury expiry".into(),
+            }
+        }
+        fn on_before_trading(&mut self, ctx: &mut BeforeTradingContext<'_>) -> StrategyResult<()> {
+            if ctx.trade_day_index() == 0 {
+                ctx.submit_order_in(
+                    0,
+                    &OrderRequest::future_open(
+                        Symbol::from_str("T2406.CCFX"),
+                        PositionSide::Long,
+                        2,
+                        OrderType::Market,
+                    ),
+                )?;
+            }
+            Ok(())
+        }
+    }
+    let mut ecfg = BacktestConfig::new(e0, e1);
+    ecfg.benchmark = None;
+    ecfg.initial_cash = d("200000");
+    ecfg.future_slippage_ticks = 0;
+    ecfg.subportfolios = vec![SubPortfolioConfig {
+        kind: SubPortfolioKind::CFFEX_FUTURES,
+        initial_cash: d("200000"),
+    }];
+    let eres = BacktestEngine::run_with_log_writer::<_, Vec<u8>>(
+        &estore,
+        ecfg,
+        &mut HoldT,
+        &BTreeMap::new(),
+        None,
+    )
+    .unwrap();
+    let deliveries: Vec<_> = eres
+        .settlement_events
+        .iter()
+        .filter_map(|e| match e {
+            SettlementEvent::FutureDelivery(ev) => Some(ev),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(deliveries.len(), 1);
+    assert_eq!(deliveries[0].commission, d("6.0000"));
+    assert_eq!(eres.equity_curve[1].margin_used, Decimal::ZERO);
+    // +0.5 * 10,000 * 2 = +10,000 gross; open 6 + delivery 6 = 12 fee -> 209,988.
+    assert_eq!(eres.metrics.final_equity, d("209988.0000"));
+}
+
+#[test]
+fn future_product_overrides_custom_per_lot_and_cross_mode_by_notional() {
+    let d0 = day("2024-05-06");
+    let d1 = day("2024-05-07");
+    let dates = [d0, d1];
+    let contracts = [if_contract("T2406.CCFX", "2023-09-11", "2024-06-14")];
+    let mut bars = BTreeMap::new();
+    bars.insert(
+        2024,
+        vec![
+            fbar("T2406.CCFX", d0, "100", "100", "100", "100", ("98", "102")),
+            fbar("T2406.CCFX", d1, "100", "100", "100", "100", ("98", "102")),
+        ],
+    );
+    let (_dir, store, _) = futures_store(&dates, &contracts, &bars, &[]);
+
+    struct OpenT;
+    impl Strategy for OpenT {
+        type Params = qsuite_strategy_sdk::NoParams;
+        fn metadata(&self) -> StrategyMeta {
+            StrategyMeta {
+                name: "ov_t".into(),
+                version: "1.0.0".into(),
+                description: "override T".into(),
+            }
+        }
+        fn on_before_trading(&mut self, ctx: &mut BeforeTradingContext<'_>) -> StrategyResult<()> {
+            if ctx.trade_day_index() == 0 {
+                ctx.submit_order_in(
+                    0,
+                    &OrderRequest::future_open(
+                        Symbol::from_str("T2406.CCFX"),
+                        PositionSide::Long,
+                        1,
+                        OrderType::Market,
+                    ),
+                )?;
+            }
+            Ok(())
+        }
+    }
+
+    let mut cfg = BacktestConfig::new(d0, d1);
+    cfg.benchmark = None;
+    cfg.initial_cash = d("200000");
+    cfg.future_slippage_ticks = 0;
+    cfg.subportfolios = vec![SubPortfolioConfig {
+        kind: SubPortfolioKind::CFFEX_FUTURES,
+        initial_cash: d("200000"),
+    }];
+    cfg.future_product_overrides.insert(
+        FutureProduct::T,
+        crate::FutureProductRuleOverride {
+            margin_rate: Some(d("0.04")),
+            maintenance_margin_rate: Some(d("0.025")),
+            commission_mode: Some(crate::FutureCommissionMode::ByNotional),
+            open_commission: Some(d("0.00001")),
+            close_yesterday_commission: Some(d("0.00001")),
+            close_today_commission: Some(Decimal::ZERO),
+        },
+    );
+    let res = BacktestEngine::run_with_log_writer::<_, Vec<u8>>(
+        &store,
+        cfg,
+        &mut OpenT,
+        &BTreeMap::new(),
+        None,
+    )
+    .unwrap();
+    // 100 * 10,000 * 0.04 = 40,000 margin; 1,000,000 * 0.00001 = 10 CNY fee.
+    assert_eq!(res.equity_curve[0].margin_used, d("40000.0000"));
+    assert_eq!(res.fills[0].commission, d("10.0000"));
 }

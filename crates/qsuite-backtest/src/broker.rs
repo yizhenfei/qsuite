@@ -463,8 +463,9 @@ fn prepare_future_fill<'a>(
     )?;
 
     if is_open {
-        let margin = round_half_up(value * config.future_margin_rate, PRICE_SCALE)?;
-        let commission = round_half_up(value * config.future_open_commission_rate, PRICE_SCALE)?;
+        let rule = config.effective_future_rule(contract.product)?;
+        let margin = round_half_up(value * rule.margin_rate, PRICE_SCALE)?;
+        let commission = rule.commission.open_commission(value, qty)?;
         if account.available_cash < margin + commission {
             return Ok(FutureMatch::Reject(InsufficientMargin));
         }

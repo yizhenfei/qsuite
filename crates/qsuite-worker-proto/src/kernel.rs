@@ -3285,6 +3285,7 @@ mod broker_tests {
                 future_close_yesterday_commission_rate: rust_decimal::Decimal::new(23, 6),
                 future_close_today_commission_rate: rust_decimal::Decimal::new(23, 5),
                 future_slippage_ticks: 1,
+                future_product_overrides: BTreeMap::new(),
                 commission_rate: rust_decimal::Decimal::ZERO,
                 min_commission: rust_decimal::Decimal::ZERO,
                 etf_min_commission: rust_decimal::Decimal::ZERO,

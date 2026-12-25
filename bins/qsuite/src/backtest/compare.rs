@@ -48,6 +48,12 @@ fn warnings(a: &Value, b: &Value) -> Vec<String> {
         "etf_slippage_ticks",
         "money_market_etf_slippage_bps",
         "money_market_etf_slippage_ticks",
+        "future_margin_rate",
+        "future_maintenance_margin_rate",
+        "future_open_commission_rate",
+        "future_close_yesterday_commission_rate",
+        "future_close_today_commission_rate",
+        "future_slippage_ticks",
     ] {
         let (left, right) = (&a[field], &b[field]);
         match (left.is_null(), right.is_null()) {
@@ -60,6 +66,14 @@ fn warnings(a: &Value, b: &Value) -> Vec<String> {
                 Some(false) => warnings.push(format!("{field} differs (A={left}, B={right})")),
                 None => warnings.push(format!("{field} unknown (A={left}, B={right})")),
             },
+        }
+    }
+    for field in ["subportfolios", "future_product_overrides"] {
+        let (left, right) = (&a[field], &b[field]);
+        match (left.is_null(), right.is_null()) {
+            (true, true) => {}
+            _ if left != right => warnings.push(format!("{field} differs (A={left}, B={right})")),
+            _ => {}
         }
     }
     warnings
@@ -439,5 +453,29 @@ mod tests {
                 .any(|m| m.contains("money_market_etf_slippage_bps unknown")),
             "{w:?}"
         );
+    }
+
+    #[test]
+    fn futures_config_warnings_flag_scalar_and_override_differences() {
+        let base = json!({"slippage_bps":"0","slippage_ticks":0,"risk_free_rate":"0",
+            "slippage_limit_policy":"clamp","risk_free_daily_method":"simple_252"});
+        let mut a = base.clone();
+        a["subportfolios"] = json!([{"kind":"cffex_futures","initial_cash":"1000000"}]);
+        a["future_margin_rate"] = json!("0.12");
+        a["future_product_overrides"] = json!({"T":{"margin_rate":"0.04"}});
+        assert!(warnings(&a, &a).is_empty());
+
+        let mut b = a.clone();
+        b["future_margin_rate"] = json!("0.15");
+        b["future_product_overrides"] = json!({"T":{"margin_rate":"0.05"}});
+        let w = warnings(&a, &b);
+        assert!(w.iter().any(|m| m.contains("future_margin_rate differs")));
+        assert!(
+            w.iter()
+                .any(|m| m.contains("future_product_overrides differs"))
+        );
+
+        let w_absent = warnings(&base, &a);
+        assert!(w_absent.iter().any(|m| m.contains("subportfolios differs")));
     }
 }
