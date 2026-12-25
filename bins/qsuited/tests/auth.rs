@@ -355,7 +355,10 @@ async fn generated_tokens_enforce_roles_and_override_cookies() {
     let file = home.join("qsuited.toml");
     fs::write(&file, settings).unwrap();
     let cfg = config::load(Some(file.clone())).unwrap().0.auth.unwrap();
-    let manager = JobManager::new(JobsConfig::new(config::resolve(Some(file)).unwrap())).unwrap();
+    let mut jobs_cfg = JobsConfig::new(config::resolve(Some(file)).unwrap());
+    jobs_cfg.worker.local_enabled = false;
+    let manager = JobManager::new(jobs_cfg).unwrap();
+    manager.disable_auto_dispatch();
     let service = AuthService::from_config(cfg, &manager.layout().home_dir).unwrap();
     let router = build_router_with_auth(manager, home.join("web"), service);
     let (headers, _) = call(
@@ -609,7 +612,7 @@ async fn generated_tokens_enforce_roles_and_override_cookies() {
     )
     .await;
     assert_eq!(st, 202, "{eval}");
-    let (st, _) = bearer_body(
+    let (st, cancel) = bearer_body(
         &router,
         "POST",
         &format!(
@@ -621,7 +624,7 @@ async fn generated_tokens_enforce_roles_and_override_cookies() {
         json!({}),
     )
     .await;
-    assert_eq!(st, 200);
+    assert_eq!(st, 200, "{cancel}");
 }
 
 async fn bearer_status(router: &Router, method: &str, path: &str, token: &str) -> u16 {
