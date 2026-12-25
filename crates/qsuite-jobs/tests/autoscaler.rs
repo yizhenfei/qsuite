@@ -800,6 +800,56 @@ fn demand(w: f64, parallelism: usize) -> SchedulerDemandSnapshot {
     }
 }
 #[test]
+fn rolling_backlog_respects_boot_capacity_and_adds_nodes_for_sustained_work() {
+    let cfg = AutoscalerRuntimeSettings {
+        enabled: true,
+        max_instances: 16,
+        ..Default::default()
+    };
+    let start = Instant::now();
+    let mut policy = ScalingPolicy::default();
+    let candidate = capacity(64, 120.);
+    let local = [capacity(4, 0.)];
+    let online = [local[0].clone(), capacity(64, 0.), capacity(64, 0.)];
+    let mut tick = |t, pool: &[Capacity], queued, in_flight| {
+        let mut d = demand(queued, 17_956);
+        d.work[0].kind = ComputeKind::ScreenTop5;
+        if let Some(core_secs) = in_flight {
+            d.in_flight_remaining = core_secs;
+            d.work.push(DemandSlice {
+                core_secs,
+                parallelism: 16,
+                ..d.work[0].clone()
+            });
+        }
+        policy.decide(
+            start + Duration::from_secs(t),
+            &cfg,
+            d,
+            pool,
+            &candidate,
+            pool.len() - 1,
+        )
+    };
+    // Model the recorded aggregate as fully parallel work on a homogeneous pool.
+    assert_eq!(tick(0, &local, 6_170., None).reason, "debouncing");
+    let first = tick(60, &local, 19_820., None);
+    assert_eq!(first.requested_instances, 2);
+    assert_eq!(first.gap_core_secs, 18_620.);
+    assert!((266.0..267.0).contains(&first.projected_eta_secs.unwrap()));
+    let booting = [local[0].clone(), candidate.clone(), candidate.clone()];
+    assert_eq!(tick(61, &booting, 19_820., None).reason, "within_target");
+    let early = estimate_remaining_core_secs(160., 160., Some(1. / 512.), 16);
+    assert_eq!(
+        tick(180, &online, 38_000., Some(early)).reason,
+        "within_target"
+    );
+    assert_eq!(tick(185, &online, 45_000., None).reason, "debouncing");
+    assert_eq!(tick(244, &online, 45_000., None).requested_instances, 0);
+    assert_eq!(tick(245, &online, 45_000., None).requested_instances, 1);
+}
+
+#[test]
 fn local_mining_and_llm_wait_clear_gap_across_task_changes() {
     let cfg = AutoscalerRuntimeSettings {
         enabled: true,

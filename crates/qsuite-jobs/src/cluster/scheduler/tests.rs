@@ -1821,6 +1821,40 @@ fn scaling_candidates_receive_no_new_chunks_until_retained_again() {
     let second = scheduler.next(&mut nodes, true, now).unwrap().unwrap();
     assert_eq!(second.worker, 2);
 }
+
+#[test]
+fn retained_worker_keeps_a_burst_while_its_first_chunk_is_in_flight() {
+    let (_dir, c) = cluster();
+    let _local = attach(&c, 1);
+    let _remote = attach(&c, 2);
+    c.concentrate(HashSet::from([2]));
+    let input = Arc::new(Input::new(seeds(50), None).unwrap());
+    c.scheduler
+        .lock()
+        .unwrap()
+        .submit(batch(1, 1, input), TaskPriority::Normal);
+
+    let (first, _rx) = c.allocate(1, None).unwrap().unwrap();
+    assert_eq!((first.worker, first.chunk.range.clone()), (1, 0..40));
+    assert!(c.allocate(1, None).unwrap().is_none());
+    c.nodes
+        .lock()
+        .unwrap()
+        .get_mut(&1)
+        .unwrap()
+        .pending
+        .remove(&first.req_id)
+        .unwrap();
+    assert!(
+        c.scheduler
+            .lock()
+            .unwrap()
+            .settle(&first, Default::default(), true, true)
+    );
+    let (last, _rx) = c.allocate(1, None).unwrap().unwrap();
+    assert_eq!((last.worker, last.chunk.range), (1, 40..50));
+}
+
 #[test]
 fn pinned_work_keeps_its_turn_while_its_worker_is_busy() {
     let mut s = ComputeScheduler::default();
@@ -2226,6 +2260,31 @@ fn top5_rejects_invalid_input_ranges_and_misaligned_results() {
     ));
 }
 
+#[test]
+fn split_top5_requests_transfer_only_the_submitted_part_of_the_forecast() {
+    let (_dir, c) = cluster();
+    let (id, mut backend) = task_backend(&c);
+    let input = Input::new(ComputeRequest::ScreenTop5(top5_request()), None).unwrap();
+    backend.report_supply(ComputeKind::ScreenTop5, 4, 4);
+    let full = c.demand_snapshot().forecast_core_secs;
+    assert_eq!(full, 0.6);
+    for (bid, range) in [(1, 0..2), (2, 2..4)] {
+        let half = Input::new(input.slice(range), None).unwrap();
+        c.scheduler
+            .lock()
+            .unwrap()
+            .submit(batch(id, bid, Arc::new(half)), TaskPriority::Normal);
+        let pending = c.demand_snapshot();
+        assert_eq!(pending.unassigned, full / 2.);
+        assert_eq!(
+            pending.forecast_core_secs,
+            if bid == 1 { full / 2. } else { 0. }
+        );
+        c.scheduler.lock().unwrap().batches.remove(&bid);
+    }
+    assert_eq!(c.demand_snapshot().scalable_core_secs(), 0.);
+}
+
 #[tokio::test]
 async fn top5_stream_orders_shards_and_accounts_separately_from_seeds() {
     let (_dir, c) = cluster();
@@ -2234,7 +2293,6 @@ async fn top5_stream_orders_shards_and_accounts_separately_from_seeds() {
     let mut remote = attach(&c, 2);
     backend.report_supply(ComputeKind::ScreenTop5, 4, 4);
     assert_eq!(c.demand_snapshot().forecast_core_secs, 0.6);
-    backend.report_supply(ComputeKind::ScreenTop5, 0, 0);
     let run = tokio::task::spawn_blocking(move || {
         let mut ids = Vec::new();
         backend
@@ -2279,6 +2337,9 @@ async fn top5_stream_orders_shards_and_accounts_separately_from_seeds() {
             ComputeResponse::Top5Screened(top5_reply(&part)),
         ));
     }
+    let queued = c.demand_snapshot();
+    assert_eq!(queued.forecast_core_secs, 0.);
+    assert_eq!(queued.scalable_core_secs(), 0.6);
     for (worker, req_id, response) in replies.into_iter().rev() {
         let pending = c
             .nodes
@@ -4162,12 +4223,26 @@ fn reserve_window_extrapolates_slow_progress_and_opens_near_completion() {
     let (a, _reply) = c.allocate(1, None).unwrap().unwrap();
     assert_eq!(a.chunk.estimate, 160.);
 
-    // 10s elapsed (160 core-secs consumed) at 15% progress implies ~1067 total -> ~907 remaining.
+    // One completion out of 512 after startup must not imply 81,760 remaining core-seconds.
     {
         let mut nodes = c.nodes.lock().unwrap();
         let n = nodes.get_mut(&1).unwrap();
         n.telemetry.report_seq = 1;
         n.telemetry.request_running_ms.insert(a.req_id, 10_000);
+        n.telemetry.request_progress.insert(a.req_id, 1. / 512.);
+        let (rem, running, waiting) = a.load.remaining(n, a.req_id);
+        assert!(running && !waiting);
+        assert!((190.8..191.).contains(&rem));
+        assert_eq!(a.load.reserve(rem), 160.);
+        assert!(n.gap().is_none());
+    }
+    assert!((190.8..191.).contains(&c.demand_snapshot().in_flight_remaining));
+
+    // 10s elapsed (160 core-secs consumed) at 15% progress implies ~1067 total -> ~907 remaining.
+    {
+        let mut nodes = c.nodes.lock().unwrap();
+        let n = nodes.get_mut(&1).unwrap();
+        n.telemetry.report_seq = 2;
         n.telemetry.request_progress.insert(a.req_id, 0.15);
         let (rem, running, waiting) = a.load.remaining(n, a.req_id);
         assert!(running && !waiting);
@@ -4180,16 +4255,18 @@ fn reserve_window_extrapolates_slow_progress_and_opens_near_completion() {
     let snap = c.demand_snapshot();
     assert!(snap.in_flight_remaining > 900.);
 
-    // Near completion (97% done -> ~4.95s < REFILL=5s on 16 threads): reserve opens to prefetch.
+    // At 97% the remaining ~4.95 core-seconds fit below the 16-thread refill threshold.
     {
         let mut nodes = c.nodes.lock().unwrap();
         let n = nodes.get_mut(&1).unwrap();
-        n.telemetry.report_seq = 2;
+        n.telemetry.report_seq = 3;
         n.telemetry.request_progress.insert(a.req_id, 0.97);
         assert!(
             n.gap().is_some(),
             "near-complete chunk must open prefetch window"
         );
+        n.telemetry.request_progress.insert(a.req_id, 1.);
+        assert_eq!(a.load.remaining(n, a.req_id).0, 0.001);
     }
 }
 

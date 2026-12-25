@@ -220,6 +220,8 @@ pub struct TaskViewDto {
     pub progress_total: Option<i64>,
     pub progress_unit: Option<String>,
     pub progress: TaskProgressDto,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub estimated_remaining_secs: Option<u64>,
     pub run_epoch: i64,
     pub state_version: i64,
     pub stop_reason: Option<String>,
@@ -398,6 +400,7 @@ fn decode_task_view(
     row: &rusqlite::Row<'_>,
     usd_to_cny: rust_decimal::Decimal,
     actor: &TaskActor,
+    estimates: &super::rolling_eta::RollingEstimates,
 ) -> rusqlite::Result<TaskViewDto> {
     let task_id: i64 = row.get("task_id")?;
     let kind: TaskKind = row.get("kind")?;
@@ -558,6 +561,22 @@ fn decode_task_view(
         TaskKind::Combine => format!("/studies/{study_str}/combine-jobs"),
         TaskKind::Backtest => format!("/studies/{study_str}/backtest-runs"),
     };
+    let estimated_remaining_secs = if kind == TaskKind::FactorSet
+        && status == TaskStatus::Running
+        && wait_reason.is_none()
+        && progress_unit.as_deref() == Some("切片")
+        && let Some(total) = progress_total
+    {
+        estimates.seconds(
+            task_id,
+            run_epoch,
+            progress_done,
+            total,
+            std::time::Instant::now(),
+        )
+    } else {
+        None
+    };
     Ok(TaskViewDto {
         task_id,
         kind,
@@ -575,6 +594,7 @@ fn decode_task_view(
         wait_started_at,
         progress_done,
         progress_total,
+        estimated_remaining_secs,
         progress_unit: progress_unit.clone(),
         progress: TaskProgressDto {
             done: progress_done,
@@ -619,7 +639,7 @@ impl TaskManager {
         let rate = self.usd_to_cny();
         let dto = db
             .query_row(&format!("{TASK} WHERE t.task_id=?"), [id], |row| {
-                decode_task_view(row, rate, actor)
+                decode_task_view(row, rate, actor, &self.inner.rolling_estimates)
             })
             .optional()?
             .ok_or(JobsError::NotFound("task"))?;
@@ -886,7 +906,7 @@ impl TaskManager {
                     offset,
                     non_admin_flag
                 ],
-                |row| decode_task_view(row, rate, actor),
+                |row| decode_task_view(row, rate, actor, &self.inner.rolling_estimates),
             )?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(TaskPageDto {
@@ -1080,6 +1100,44 @@ mod contract_tests {
     use crate::MiningLlmReconcileAction;
     use std::path::Path;
 
+    #[test]
+    fn rolling_eta_is_scoped_to_running_task_views_and_suppressed_while_waiting() {
+        use qsuite_storage::{PathSource, StorageLayout, tasks::TaskStore};
+        use std::time::{Duration, Instant};
+        let dir = tempfile::tempdir().unwrap();
+        let layout = StorageLayout::new(dir.path().to_path_buf(), PathSource::Cli);
+        let manager = TaskManager::new(crate::JobsConfig::new(layout)).unwrap();
+        let task = manager.db_pool().write_tx(|tx| {
+            TaskStore::create_task_in(tx, TaskKind::FactorSet, "roll", None, TaskPriority::Normal, None, "1")?;
+            let task = TaskStore::claim_next_task_in(tx, 1, "2")?.unwrap();
+            tx.execute("UPDATE tasks SET progress_done=2, progress_total=8, progress_unit='切片' WHERE task_id=?", [task.task_id])?;
+            Ok::<_, qsuite_storage::StorageError>(task)
+        }).unwrap();
+        let id = task.task_id;
+        let read = || serde_json::to_value(manager.task_view(id).unwrap()).unwrap();
+        assert!(read().get("estimated_remaining_secs").is_none());
+        let pace = manager.inner.rolling_estimates.attempt(id, task.run_epoch);
+        let now = Instant::now();
+        pace.observe(0, 8, now - Duration::from_secs(500));
+        pace.observe(1, 8, now - Duration::from_secs(210));
+        pace.observe(2, 8, now);
+        let seconds = read()["estimated_remaining_secs"].as_u64().unwrap();
+        assert!((1250..=1260).contains(&seconds));
+        let page = manager.task_page(&Filters::default()).unwrap();
+        assert_eq!(page.items[0].task_id, id);
+        assert!((1250..=1260).contains(&page.items[0].estimated_remaining_secs.unwrap()));
+        manager
+            .db_pool()
+            .write_tx(|tx| {
+                tx.execute(
+                    "UPDATE tasks SET wait_reason='worker' WHERE task_id=?",
+                    [id],
+                )
+            })
+            .unwrap();
+        assert!(read().get("estimated_remaining_secs").is_none());
+    }
+
     fn assert_keys_in_ts(ts: &str, dto_name: &str, value: &Value) {
         let obj = value.as_object().expect("dto must serialize as object");
         for key in obj.keys() {
@@ -1187,6 +1245,7 @@ mod contract_tests {
             progress_done: 0,
             progress_total: Some(10),
             progress_unit: Some("轮".into()),
+            estimated_remaining_secs: Some(120),
             progress: TaskProgressDto {
                 done: 0,
                 total: Some(10),

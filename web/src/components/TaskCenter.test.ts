@@ -36,6 +36,20 @@ test('task center renders live waits and wall time from submission', async (cont
   const list = renderToStaticMarkup(createElement(TaskCenter, { open: () => {} }));
   assert.match(list, /等待原因.*总耗时.*累计核秒.*模型 Token.*模型费用/);
   assert.match(list, /总耗时从提交开始计算，包含排队/);
+  assert.doesNotMatch(list, /预计剩余/);
+  const rolling = {
+    kind: 'factor_set',
+    progress: { done: 2, total: 8, unit: '切片' },
+    wait_reason: null,
+    estimated_remaining_secs: 1260,
+  } as const;
+  assert.match(summary(rolling), /2 \/ 8 切片.*总耗时.*预计剩余.*约21分00秒.*近期完整切片/);
+  for (const estimated_remaining_secs of [undefined, 0, -1]) {
+    assert.doesNotMatch(summary({ ...rolling, estimated_remaining_secs }), /预计剩余/);
+  }
+  assert.doesNotMatch(summary({ ...rolling, status: 'completed' }), /预计剩余/);
+  assert.doesNotMatch(summary({ ...rolling, wait_reason: 'worker' }), /预计剩余/);
+  assert.doesNotMatch(summary({ ...rolling, kind: 'combine' }), /预计剩余/);
   assert.match(summary(), /运行中.*生成候选.*8 \/ 50 轮.*class="amber">等待模型响应 · 2分05秒.*10分15秒.*5,271/);
   assert.doesNotMatch(summary(), /资源可用后/);
   assert.match(summary({}, now + 1000), /等待模型响应 · 2分06秒.*10分16秒/);

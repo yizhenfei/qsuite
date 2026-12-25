@@ -1,11 +1,115 @@
 use super::*;
 use qsuite_factor_types::eval::Top5Screen;
-use std::time::Duration;
+use std::{
+    path::PathBuf,
+    sync::{Condvar, LazyLock, Mutex, MutexGuard},
+    time::Duration,
+};
+
+// The registry coordinates writers only. Each task reads its own persisted
+// reports and applies its own gates, mandatory members and ranking.
+#[derive(Clone, Eq, Hash, PartialEq)]
+struct WindowKey {
+    db: PathBuf,
+    eval: String,
+    candidates: String,
+    horizon: Option<usize>,
+}
+
+static FILLING: LazyLock<Mutex<HashSet<WindowKey>>> = LazyLock::new(Mutex::default);
+static FILL_FINISHED: Condvar = Condvar::new();
+
+fn filling() -> MutexGuard<'static, HashSet<WindowKey>> {
+    FILLING.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+struct CacheFill(WindowKey);
+
+impl WindowKey {
+    fn try_start(&self) -> Option<CacheFill> {
+        filling()
+            .insert(self.clone())
+            .then(|| CacheFill(self.clone()))
+    }
+
+    fn wait(
+        &self,
+        stop: Option<&AtomicBool>,
+        notify: impl FnOnce() -> Result<()>,
+    ) -> Result<CacheFill> {
+        let mut active = filling();
+        if active.contains(self) {
+            drop(active);
+            notify()?;
+            active = filling();
+            while active.contains(self) {
+                check_stop(stop)?;
+                active = FILL_FINISHED
+                    .wait_timeout(active, Duration::from_millis(100))
+                    .unwrap_or_else(|e| e.into_inner())
+                    .0;
+            }
+        }
+        check_stop(stop)?;
+        active.insert(self.clone());
+        Ok(CacheFill(self.clone()))
+    }
+}
+
+impl Drop for CacheFill {
+    fn drop(&mut self) {
+        filling().remove(&self.0);
+        FILL_FINISHED.notify_all();
+    }
+}
+
+#[test]
+fn window_registration_is_scoped_and_unwind_safe() {
+    let key = WindowKey {
+        db: "one.db".into(),
+        eval: "first".into(),
+        candidates: "set".into(),
+        horizon: Some(5),
+    };
+    let guard = key.try_start().unwrap();
+    assert!(key.try_start().is_none());
+    for independent in [
+        WindowKey {
+            db: "two.db".into(),
+            ..key.clone()
+        },
+        WindowKey {
+            eval: "second".into(),
+            ..key.clone()
+        },
+        WindowKey {
+            candidates: "other".into(),
+            ..key.clone()
+        },
+        WindowKey {
+            horizon: Some(10),
+            ..key.clone()
+        },
+        WindowKey {
+            horizon: None,
+            ..key.clone()
+        },
+    ] {
+        assert!(independent.try_start().is_some());
+    }
+    let result = std::panic::catch_unwind(move || {
+        let _guard = guard;
+        panic!("simulated backend panic");
+    });
+    assert!(result.is_err());
+    assert!(key.try_start().is_some());
+}
 
 #[derive(Default)]
 pub(super) struct EvaluationStats {
     pub screened: usize,
     pub evaluated: usize,
+    pub wait: Duration,
     pub read: Duration,
     pub write: Duration,
 }
@@ -132,6 +236,7 @@ pub(super) struct WindowEvaluation<'a> {
     pub prepared: &'a PrepareSeedEvalOutput,
     pub spec: &'a FactorSetFilterSpec,
     pub compiled: &'a [Candidate],
+    pub input_digest: &'a str,
     pub ann: f64,
     pub stop: Option<&'a AtomicBool>,
 }
@@ -140,9 +245,10 @@ type StageProgress<'a> = dyn FnMut(&str, usize, usize) -> Result<()> + 'a;
 
 impl WindowEvaluation<'_> {
     /// Only missing, non-mandatory reports are eligible for early rejection.
+    /// Without a backend, apply cached screens only and leave all misses pending.
     fn screen(
         &self,
-        backend: &mut dyn KernelBackend,
+        backend: Option<&mut dyn KernelBackend>,
         gate: &Gate,
         pending: &mut Vec<&Candidate>,
         required: &HashSet<i64>,
@@ -164,8 +270,10 @@ impl WindowEvaluation<'_> {
             .filter(|c| !required.contains(&c.id) && !screens.contains_key(&c.id))
             .collect();
         let total = missing.len();
-        stats.screened = total;
-        if total > 0 {
+        if total > 0
+            && let Some(backend) = backend
+        {
+            stats.screened = total;
             let stage = format!("{} 日 Top 5% 初筛", gate.horizon);
             let count = self
                 .compiled
@@ -186,7 +294,7 @@ impl WindowEvaluation<'_> {
                 req,
                 Some(512),
                 self.stop,
-                |backend, range, resp| {
+                |_backend, range, resp| {
                     let ComputeResponse::Top5Screened(out) = resp else {
                         return Err(invalid("expected Top5Screened"));
                     };
@@ -208,7 +316,6 @@ impl WindowEvaluation<'_> {
                     })?;
                     screens.extend(out.items.into_iter().map(|s| (s.factor_id, s)));
                     let left = total - range.end;
-                    backend.report_supply(ComputeKind::ScreenTop5, left, left);
                     progress(&stage, count - left, count)
                 },
             )?;
@@ -264,7 +371,7 @@ impl WindowEvaluation<'_> {
             req,
             Some(256),
             self.stop,
-            |backend, range, resp| {
+            |_backend, range, resp| {
                 let ComputeResponse::SeedsEvaluated(out) = resp else {
                     return Err(invalid("expected SeedsEvaluated for rolling slice"));
                 };
@@ -294,8 +401,6 @@ impl WindowEvaluation<'_> {
                     self.store
                         .upsert_window_evals_and_fingerprints(&reports, &[])
                 })?;
-                let left = total - range.end;
-                backend.report_supply(ComputeKind::EvalSeeds, left, left);
                 progress("完整评测", cached + range.end, cached + total)
             },
         )
@@ -321,26 +426,53 @@ impl WindowEvaluation<'_> {
         };
         let ids: Vec<_> = self.compiled.iter().map(|c| c.id).collect();
         let hash = &self.prepared.eval_config_hash;
-        let mut reports = timed(&mut stats.read, || {
-            self.store.load_window_evals_by_hash(hash, &ids)
-        })?;
-        let mut pending: Vec<_> = self
-            .compiled
-            .iter()
-            .filter(|c| !reports.contains_key(&c.id))
-            .collect();
-        if !pending.is_empty()
-            && let Some(gate) = Gate::for_spec(self.spec, self.ann)
-        {
-            self.screen(
-                backend,
-                &gate,
-                &mut pending,
-                mandatory,
-                &mut progress,
-                &mut stats,
-            )?;
-        }
+        let gate = Gate::for_spec(self.spec, self.ann);
+        let key = WindowKey {
+            db: self.store.path().to_owned(),
+            eval: hash.clone(),
+            candidates: self.input_digest.to_owned(),
+            horizon: gate.as_ref().map(|g| g.horizon),
+        };
+        // Claim before reading so the uncontended path needs a single lookup.
+        // A concurrent reader can still finish on a warm cache without waiting.
+        let mut fill = key.try_start();
+        let (mut reports, pending) = loop {
+            check_stop(self.stop)?;
+            let reports = timed(&mut stats.read, || {
+                self.store.load_window_evals_by_hash(hash, &ids)
+            })?;
+            let mut pending: Vec<_> = self
+                .compiled
+                .iter()
+                .filter(|c| !reports.contains_key(&c.id))
+                .collect();
+            if !pending.is_empty()
+                && let Some(gate) = &gate
+            {
+                self.screen(
+                    if fill.is_some() {
+                        Some(&mut *backend)
+                    } else {
+                        None
+                    },
+                    gate,
+                    &mut pending,
+                    mandatory,
+                    &mut progress,
+                    &mut stats,
+                )?;
+            }
+            if pending.is_empty() || fill.is_some() {
+                break (reports, pending);
+            }
+            // The preceding fill may have committed only part of the window.
+            // Discard the probe and reload under our own registration.
+            drop(pending);
+            drop(reports);
+            fill = Some(timed(&mut stats.wait, || {
+                key.wait(self.stop, || progress("等待同窗评测", 0, 0))
+            })?);
+        };
         if !pending.is_empty() {
             self.evaluate_full(backend, &pending, reports.len(), &mut progress, &mut stats)?;
             // Read back only the newly written rows, using the same stored
@@ -354,6 +486,7 @@ impl WindowEvaluation<'_> {
             }
             reports.extend(more);
         }
+        drop(fill);
         let spec = self.spec;
         let rolling = spec
             .rolling

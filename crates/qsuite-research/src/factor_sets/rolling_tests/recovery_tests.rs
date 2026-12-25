@@ -307,6 +307,166 @@ impl Build {
 }
 
 #[test]
+fn bisected_pit_and_backfill_requests_forecast_only_once_per_stream() {
+    use ComputeKind::{ComputeFingerprints, EvalSeeds};
+    let mut build = Build::new();
+    let mut plan = build.plan();
+    plan.spec = FactorSetFilterSpec::default();
+    plan.candidates = [(1, "close"), (2, "open")]
+        .into_iter()
+        .map(|(factor_id, expr)| FactorSetBuildCandidate {
+            factor_id,
+            expr_toml: format!("[steps]\noutput = '{expr}'"),
+        })
+        .collect();
+    let prepared = prepare_seed_eval(&plan.study, 1, &mut build.backend, None).unwrap();
+    let backend = &mut build.backend.inner;
+    let mut steps = vec![];
+    let mut progress = |_: &str, done, total| {
+        steps.push((done, total));
+        Ok(())
+    };
+    let ranked = evaluate_pit_window_candidates(
+        &build.store,
+        backend,
+        &prepared,
+        &mut plan,
+        false,
+        None,
+        &mut progress,
+    )
+    .unwrap();
+    assert_eq!(ranked.len(), 2);
+    let compiled = compile_non_empty_candidates(&plan.candidates, &HashSet::new(), None).unwrap();
+    backfill(
+        &build.store,
+        backend,
+        &prepared,
+        &compiled.iter().collect::<Vec<_>>(),
+        None,
+        &mut progress,
+    )
+    .unwrap();
+    assert_eq!(steps, [(0, 2), (1, 2), (2, 2), (0, 2), (1, 2), (2, 2)]);
+    assert_eq!(
+        backend.supply_calls,
+        [
+            (EvalSeeds, 2, 2),
+            (EvalSeeds, 0, 0),
+            (ComputeFingerprints, 2, 2),
+            (ComputeFingerprints, 0, 0),
+        ]
+    );
+}
+
+#[test]
+fn waiting_for_another_set_updates_stage_without_advancing_the_checkpoint() {
+    let mut build = Build::with_ir_gate(Some(2.8));
+    let store = &build.store;
+    let plan = build.plan();
+    let peer = store
+        .create_study_factor_set(
+            None,
+            &CreateStudyFactorSetInput {
+                name: "same window".into(),
+                description: None,
+                tags: vec![],
+                source_kind: FactorSetSourceKind::Derived,
+                source_model_id: None,
+                factor_ids: None,
+                spec: plan.spec,
+            },
+        )
+        .unwrap();
+    let peer_task = peer.task_id.unwrap();
+    store
+        .write_tx(|tx| {
+            assert_eq!(
+                TaskStore::claim_next_task_in(tx, 2, NOW)?.unwrap().task_id,
+                peer_task
+            );
+            Ok(())
+        })
+        .unwrap();
+    let mut worker = Backend {
+        inner: RollingMockBackend {
+            calendar: build.backend.inner.calendar.clone(),
+            eval_config_hash: String::new(),
+            supply_calls: vec![],
+            evaluated_ids: vec![],
+        },
+        changed_end: None,
+        comparisons: vec![],
+    };
+    let stop = AtomicBool::new(false);
+    let mut before = None;
+    let mut on_peer = |_: &str, done, total| {
+        let state = store.prepare_factor_set_build(peer_task)?;
+        let progress = state.rolling_progress.unwrap();
+        if done == 1 && progress.current.is_some() {
+            let detail = store.get_study_factor_set(None, peer.set.id)?;
+            let checkpoint = (state.commit_seq, progress);
+            if let Some(expected) = &before {
+                assert_eq!(&checkpoint, expected);
+                assert_eq!((done, total), (1, 4));
+                assert_eq!(
+                    detail.set.build_stage.as_deref(),
+                    Some("第 2/4 片 · 等待同窗评测")
+                );
+                stop.store(true, Ordering::Release);
+            } else {
+                before = Some(checkpoint);
+            }
+        }
+        Ok(())
+    };
+    // Start the second task during the first one's initial screening callback.
+    let result = store
+        .execute_study_factor_set_build_with_backend(
+            build.task,
+            &mut build.backend,
+            None,
+            &mut |_, done, _| {
+                if done == 1
+                    && !stop.load(Ordering::Acquire)
+                    && store
+                        .get_study_factor_set(None, plan.set_id)?
+                        .set
+                        .build_stage
+                        .unwrap()
+                        .contains("初筛")
+                {
+                    let outcome = store.execute_study_factor_set_build_with_backend(
+                        peer_task,
+                        &mut worker,
+                        Some(&stop),
+                        &mut on_peer,
+                    );
+                    assert!(matches!(outcome, Err(FactorServiceError::Interrupted(_))));
+                }
+                Ok(())
+            },
+        )
+        .unwrap()
+        .unwrap();
+    assert!(stop.load(Ordering::Acquire));
+    assert!(worker.inner.evaluated_ids.is_empty());
+    assert_eq!(result.slices.len(), 3);
+    let resumed = store
+        .execute_study_factor_set_build_with_backend(
+            peer_task,
+            &mut worker,
+            None,
+            &mut |_, _, _| Ok(()),
+        )
+        .unwrap()
+        .unwrap();
+    assert!(worker.inner.evaluated_ids.is_empty());
+    assert_eq!(resumed.factor_ids, result.factor_ids);
+    assert_eq!(resumed.items, result.items);
+}
+
+#[test]
 fn early_rejection_preserves_current_window_metrics_for_dropped_members() {
     let mut build = Build::with_ir_gate(Some(2.8));
     let result = build.finish();

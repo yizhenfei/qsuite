@@ -241,6 +241,7 @@ struct CrossSection<'a> {
     offset: usize,
     calendar_offset: usize,
     mask: &'a UniverseMask,
+    selected_rows: Option<&'a [bool]>,
     adj_factor: &'a ColumnBuffer<f64>,
     sector_group: &'a ColumnBuffer<u16>,
     industry_group: &'a ColumnBuffer<u16>,
@@ -327,6 +328,9 @@ fn execute_call(
             };
             let mut scratch = ops::CrossScratch::default();
             for (t, row) in out.chunks_exact_mut(width).enumerate().skip(first) {
+                if cross.selected_rows.is_some_and(|rows| !rows[t]) {
+                    continue;
+                }
                 let mut input_row = input.row(t, width);
                 if let Some(buf) = &mut row_buf {
                     for ((value, &input), &factor) in buf
@@ -403,6 +407,27 @@ pub fn evaluate_on_panel(
     universe: &UniverseMask,
 ) -> Result<FactorOutput, FactorError> {
     evaluate_on_panel_with_timing(checked, panel, universe).map(|(out, _)| out)
+}
+
+/// Evaluate a subset of output rows. The mask covers the entire panel, including
+/// warmup. The result keeps the usual layout starting at `panel.eval_start_idx`.
+/// Only selected rows have defined values.
+pub fn evaluate_on_panel_for_rows(
+    checked: &CheckedFactor,
+    panel: &MarketPanel,
+    universe: &UniverseMask,
+    rows: &[bool],
+) -> Result<Vec<f64>, FactorError> {
+    let (output, _) = evaluate_planned(
+        checked,
+        panel,
+        universe,
+        panel.eval_start_idx,
+        &panel.loaded,
+        None,
+        Some(rows),
+    )?;
+    Ok(output.values)
 }
 
 pub fn evaluate_on_panel_with_timing(
@@ -574,7 +599,7 @@ fn evaluate_on_panel_from_with_timing(
     start_idx: usize,
     datasets: &LoadedColumns,
 ) -> Result<(FactorOutput, ExprEvalTiming), FactorError> {
-    evaluate_planned(checked, panel, universe, start_idx, datasets, None)
+    evaluate_planned(checked, panel, universe, start_idx, datasets, None, None)
 }
 
 pub(crate) fn evaluate_planned(
@@ -584,12 +609,17 @@ pub(crate) fn evaluate_planned(
     start_idx: usize,
     datasets: &LoadedColumns,
     plan: Option<(&Program, &[Option<SharedColumn>])>,
+    selected_rows: Option<&[bool]>,
 ) -> Result<(FactorOutput, ExprEvalTiming), FactorError> {
     let started = Instant::now();
     let rows = panel.rows();
     let cols = panel.cols();
     validate_panel(panel, universe, start_idx)?;
-    let cross = CrossSection::new(panel, universe, 0);
+    if selected_rows.is_some_and(|mask| mask.len() != rows) {
+        return Err(FactorError::DataError("incorrect row mask length".into()));
+    }
+    let mut cross = CrossSection::new(panel, universe, 0);
+    cross.selected_rows = selected_rows;
     let stage = Instant::now();
     let compiled;
     let (p, shared) = if let Some(plan) = plan {
@@ -668,6 +698,7 @@ impl<'a> CrossSection<'a> {
             offset,
             calendar_offset: panel.calendar_offset + offset,
             mask: universe,
+            selected_rows: None,
             adj_factor: &panel.adj_factor,
             sector_group: &panel.sector_group,
             industry_group: &panel.industry_group,
@@ -684,6 +715,23 @@ struct Execution<'a> {
     rows: usize,
     cols: usize,
     shared: &'a [Option<SharedColumn>],
+}
+
+// A node can feed both a pointwise path to the output and a temporal operator.
+// Propagate the latter's need for all rows to every ancestor in reverse DAG order.
+fn temporal_inputs(program: &Program, uses: &[usize]) -> Vec<bool> {
+    let mut daily = vec![false; program.nodes.len()];
+    for (id, node) in program.nodes.iter().enumerate().rev() {
+        if uses[id] != 0
+            && let Instruction::Call(op, args) = &node.instruction
+            && (daily[id] || op.rolling() || matches!(op, Op::TsSma | Op::TsRegBetaIf))
+        {
+            for &arg in args {
+                daily[arg] = true;
+            }
+        }
+    }
+    daily
 }
 
 impl<'a> Execution<'a> {
@@ -744,6 +792,14 @@ impl<'a> Execution<'a> {
             stream.as_ref().is_some_and(|s| s.continuing),
             |id| cached(id).is_some(),
         );
+        // Shared columns may serve later evaluations with different row masks.
+        // Build them in full, including dependencies, even on the first sparse use.
+        let daily =
+            (reuse_root && self.cross.selected_rows.is_some()).then(|| temporal_inputs(p, &uses));
+        let all_rows = CrossSection {
+            selected_rows: None,
+            ..self.cross
+        };
         let mut slots: Vec<Option<Data>> = (0..p.nodes.len()).map(|_| None).collect();
         let mut pool = Pool::default();
         for (id, node) in p.nodes.iter().enumerate() {
@@ -803,7 +859,11 @@ impl<'a> Execution<'a> {
                                 0
                             },
                         ),
-                        &self.cross,
+                        if daily.as_ref().is_some_and(|daily| !daily[id]) {
+                            &self.cross
+                        } else {
+                            &all_rows
+                        },
                         &mut pool,
                         stream.as_deref_mut().and_then(|s| s.sma.get_mut(&id)),
                     );
@@ -955,6 +1015,7 @@ mod tests {
             offset: 0,
             calendar_offset: 0,
             mask: &universe,
+            selected_rows: None,
             adj_factor: &ColumnBuffer::contiguous(vec![], 2),
             sector_group: &ColumnBuffer::contiguous(vec![], 2),
             industry_group: &ColumnBuffer::contiguous(vec![], 2),

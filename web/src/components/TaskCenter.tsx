@@ -26,7 +26,10 @@ function elapsed(start: string | null, end: number) {
   if (!start) return null;
   const ms = end - Date.parse(start);
   if (!Number.isFinite(ms)) return null;
-  const seconds = Math.max(0, Math.floor(ms / 1000));
+  return duration(Math.max(0, Math.floor(ms / 1000)));
+}
+
+function duration(seconds: number) {
   if (seconds < 60) return `${seconds}秒`;
   const minutes = Math.floor(seconds / 60);
   const hours = Math.floor(minutes / 60);
@@ -45,7 +48,7 @@ function currentWait(t: TaskViewDto, now: number) {
   );
 }
 
-function stats(t: TaskViewDto, now: number) {
+function stats(t: TaskViewDto, now: number, remaining?: number) {
   const p = t.progress;
   const status = statuses[t.status];
   const stage = label(t.stage);
@@ -60,6 +63,7 @@ function stats(t: TaskViewDto, now: number) {
     进度: number(p.done) + ' / ' + (p.total ? number(p.total) : '待定') + ' ' + label(p.unit, ''),
     等待原因: currentWait(t, now),
     总耗时: elapsed(t.created_at, end) ?? '—',
+    ...(remaining ? { 预计剩余: '约' + duration(remaining) } : {}),
     累计核秒: number(t.total_core_secs),
     '模型 Token': tokenTotal === null ? '—' : number(tokenTotal),
     模型费用: cost === undefined ? '—' : money(cost, t.llm_currency ?? 'USD', 4),
@@ -69,11 +73,14 @@ function stats(t: TaskViewDto, now: number) {
 export function TaskSummary({ t, now }: { t: TaskViewDto; now: number }) {
   const resourceWait = t.status === 'running' && t.wait_reason &&
     ['memory', 'worker', 'slot', 'temporary_disk', 'provider'].includes(t.wait_reason);
+  const secs = t.estimated_remaining_secs;
+  const remaining = t.kind === 'factor_set' && t.progress.unit === '切片' && t.status === 'running' &&
+    !t.wait_reason && secs != null && Number.isSafeInteger(secs) && secs > 0 ? secs : undefined;
   return (
     <>
-      <Stats values={stats(t, now)} />
+      <Stats values={stats(t, now, remaining)} />
       {resourceWait && <div>已完成的进度会保留，资源可用后自动继续。</div>}
-      <div className="muted">{timingNote}</div>
+      <div className="muted">{timingNote}{remaining && '预计剩余时间按近期完整切片的实际耗时估算。'}</div>
     </>
   );
 }

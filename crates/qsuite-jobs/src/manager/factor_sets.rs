@@ -236,6 +236,7 @@ impl TaskManager {
             let ctx = ctx.clone();
             move |m| {
                 let mut current = String::new();
+                let pace = m.inner.rolling_estimates.attempt(id, ctx.task.run_epoch);
                 m.with_backend(WorkloadId::FactorSetBuild(id), rx, drain, None, |backend| {
                     Ok(m.factor_service()
                         .execute_study_factor_set_build_with_backend(
@@ -245,6 +246,7 @@ impl TaskManager {
                             &mut |stage, done, total| {
                                 // Rolling progress is committed together with its checkpoint.
                                 if stage == qsuite_factor_service::ROLLING_STAGE {
+                                    pace.observe(done, total, std::time::Instant::now());
                                     return Ok(());
                                 }
                                 if stage == "正交去重" {

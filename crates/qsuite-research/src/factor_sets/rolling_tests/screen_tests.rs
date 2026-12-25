@@ -5,7 +5,24 @@ use rolling_eval::WindowEvaluation;
 struct Worker {
     full: RollingMockBackend,
     screened: Vec<i64>,
+    forecasts: Vec<(ComputeKind, usize, usize)>,
     corrupt: Option<fn(&mut ComputeResponse)>,
+}
+
+impl Worker {
+    fn new(prepared: &PrepareSeedEvalOutput) -> Self {
+        Self {
+            full: RollingMockBackend {
+                calendar: vec![prepared.resolved_end],
+                eval_config_hash: prepared.eval_config_hash.clone(),
+                supply_calls: vec![],
+                evaluated_ids: vec![],
+            },
+            screened: vec![],
+            forecasts: vec![],
+            corrupt: None,
+        }
+    }
 }
 
 fn metrics(factor_id: i64, expr_hash: String) -> Top5Screen {
@@ -25,6 +42,10 @@ fn metrics(factor_id: i64, expr_hash: String) -> Top5Screen {
 }
 
 impl KernelBackend for Worker {
+    fn report_supply(&mut self, kind: ComputeKind, units: usize, parallelism: usize) {
+        self.forecasts.push((kind, units, parallelism));
+    }
+
     fn execute_request(
         &mut self,
         req: ComputeRequest,
@@ -90,21 +111,8 @@ fn fixture(store: &FactorService, n: usize) -> (Vec<Candidate>, PrepareSeedEvalO
         panel_scope: "scope-mock".into(),
         calendar_dates: vec![],
     };
-    let full = RollingMockBackend {
-        calendar: vec![end],
-        eval_config_hash: prep.eval_config_hash.clone(),
-        supply_calls: vec![],
-        evaluated_ids: vec![],
-    };
-    (
-        compiled,
-        prep,
-        Worker {
-            full,
-            screened: vec![],
-            corrupt: None,
-        },
-    )
+    let worker = Worker::new(&prep);
+    (compiled, prep, worker)
 }
 
 fn spec() -> FactorSetFilterSpec {
@@ -116,7 +124,157 @@ fn spec() -> FactorSetFilterSpec {
 }
 
 #[test]
+fn concurrent_fills_share_only_committed_rows_and_keep_independent_gates() {
+    use std::{sync::mpsc, time::Duration};
+    // Hold the leader until the second task has probed the cold cache. Release
+    // it via the wait callback, so this cannot pass by running sequentially.
+    for (relaxed, interrupt) in [(false, false), (true, false), (false, true)] {
+        let dir = tempfile::tempdir().unwrap();
+        let store = FactorService::open_pool_default(dir.path().join("f.db")).unwrap();
+        let n = if interrupt { 520 } else { 7 };
+        let (compiled, prepared, mut first) = fixture(&store, n);
+        let mut second = Worker::new(&prepared);
+        let strict = spec();
+        let mut other = strict.clone();
+        if relaxed {
+            other.research.min_top5_ir_5d = Some(2.);
+            other.include_ids = vec![5]; // lacks IR, but still needs a report
+        }
+        let leader = WindowEvaluation {
+            store: &store,
+            prepared: &prepared,
+            compiled: &compiled,
+            input_digest: "candidates",
+            spec: &strict,
+            ann: 242.,
+            stop: None,
+        };
+        let follower = WindowEvaluation {
+            spec: &other,
+            ..leader
+        };
+        let (begin, started) = mpsc::channel();
+        let (resume, waiting) = mpsc::channel();
+        let timeout = Duration::from_secs(10);
+        let (first, owner, (ranked, stats)) = std::thread::scope(|scope| {
+            let task = scope.spawn(move || {
+                let result = leader.ranked(&mut first, &HashSet::new(), &[], |stage, done, _| {
+                    if stage.ends_with("初筛") && done == 0 {
+                        begin.send(()).unwrap();
+                        waiting.recv_timeout(timeout).unwrap();
+                    }
+                    if interrupt && done == 512 {
+                        return Err(FactorServiceError::Interrupted("test stop".into()));
+                    }
+                    Ok(())
+                });
+                (first, result)
+            });
+            started.recv_timeout(timeout).unwrap();
+            let required = other.include_ids.iter().copied().collect();
+            let result = follower
+                .ranked(&mut second, &required, &[], |stage, done, total| {
+                    if stage == "等待同窗评测" {
+                        assert_eq!((done, total), (0, 0));
+                        resume.send(()).unwrap();
+                    }
+                    Ok(())
+                })
+                .unwrap();
+            let (first, owner) = task.join().unwrap();
+            (first, owner, result)
+        });
+        assert_eq!(first.forecasts[0], (ComputeKind::ScreenTop5, n, n));
+        assert!(!stats.wait.is_zero());
+        assert_eq!(
+            first
+                .screened
+                .iter()
+                .chain(&second.screened)
+                .copied()
+                .collect::<Vec<_>>(),
+            (1..=n as i64).collect::<Vec<_>>()
+        );
+        let ids = ranked.iter().map(|i| i.factor_id).collect::<Vec<_>>();
+        if interrupt {
+            assert!(matches!(owner, Err(FactorServiceError::Interrupted(_))));
+            assert_eq!((stats.screened, stats.evaluated), (8, 3));
+            assert!(first.full.evaluated_ids.is_empty());
+            assert_eq!(second.full.evaluated_ids, [1, 2, 3]);
+            assert_eq!(ids, [1, 2]);
+        } else {
+            let (prior, owner_stats) = owner.unwrap();
+            assert!(owner_stats.wait.is_zero());
+            assert_eq!(first.full.evaluated_ids, [1, 2, 3]);
+            if relaxed {
+                assert_eq!((stats.screened, stats.evaluated), (0, 3));
+                assert_eq!(second.full.evaluated_ids, [5, 6, 7]);
+                assert_eq!(second.forecasts[0], (ComputeKind::EvalSeeds, 3, 3));
+                assert_eq!(ids, [1, 2, 3, 5, 6, 7]);
+            } else {
+                assert_eq!((stats.screened, stats.evaluated), (0, 0));
+                assert!(second.forecasts.is_empty());
+                assert_eq!(ranked, prior);
+            }
+        }
+    }
+}
+
+#[test]
+fn cancelling_a_waiter_preserves_the_fill_and_warm_readers_can_finish_early() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = FactorService::open_pool_default(dir.path().join("f.db")).unwrap();
+    let (compiled, prepared, mut worker) = fixture(&store, 7);
+    let mut peer = Worker::new(&prepared);
+    let filter = spec();
+    let window = WindowEvaluation {
+        store: &store,
+        prepared: &prepared,
+        compiled: &compiled,
+        input_digest: "candidates",
+        spec: &filter,
+        ann: 242.,
+        stop: None,
+    };
+    let stop = AtomicBool::new(false);
+    let waiter = WindowEvaluation {
+        stop: Some(&stop),
+        ..window
+    };
+    let mut warm = None;
+    let required = HashSet::new();
+    let (ranked, _) = window
+        .ranked(&mut worker, &required, &[], |stage, done, total| {
+            if stage == "完整评测" && done == 0 {
+                let cancelled = waiter.ranked(&mut peer, &required, &[], |stage, _, _| {
+                    assert_eq!(stage, "等待同窗评测");
+                    stop.store(true, Ordering::Release);
+                    Ok(())
+                });
+                assert!(matches!(cancelled, Err(FactorServiceError::Interrupted(_))));
+            }
+            if stage == "完整评测" && done == total {
+                // The final write committed, but the primary task still owns the registration.
+                warm = Some(
+                    window
+                        .ranked(&mut peer, &required, &[], |_, _, _| {
+                            panic!("warm cache must not wait")
+                        })?
+                        .0,
+                );
+            }
+            Ok(())
+        })
+        .unwrap();
+    assert!(stop.load(Ordering::Acquire));
+    assert_eq!(warm, Some(ranked));
+    assert_eq!(worker.full.evaluated_ids, [1, 2, 3]);
+    assert!(peer.forecasts.is_empty());
+}
+
+#[test]
 fn interrupted_screen_reuses_completed_rows_and_preserves_mandatory_full_reports() {
+    use ComputeKind::{EvalSeeds, ScreenTop5};
     let dir = tempfile::tempdir().unwrap();
     let store = FactorService::open_pool_default(dir.path().join("f.db")).unwrap();
     let (compiled, prepared, mut worker) = fixture(&store, 520);
@@ -127,6 +285,7 @@ fn interrupted_screen_reuses_completed_rows_and_preserves_mandatory_full_reports
         prepared: &prepared,
         spec: &spec,
         compiled: &compiled,
+        input_digest: "candidates",
         ann: 242.,
         stop: None,
     };
@@ -199,6 +358,22 @@ fn interrupted_screen_reuses_completed_rows_and_preserves_mandatory_full_reports
             .0,
         resumed
     );
+    // Each stream forecasts its cache misses once and clears even on interruption.
+    assert_eq!(
+        worker.forecasts,
+        [
+            (ScreenTop5, 518, 518),
+            (ScreenTop5, 0, 0),
+            (ScreenTop5, 6, 6),
+            (ScreenTop5, 0, 0),
+            (EvalSeeds, 5, 5),
+            (EvalSeeds, 0, 0),
+            (EvalSeeds, 513, 513),
+            (EvalSeeds, 0, 0),
+            (EvalSeeds, 2, 2),
+            (EvalSeeds, 0, 0),
+        ]
+    );
 }
 
 #[test]
@@ -212,6 +387,7 @@ fn malformed_worker_results_cannot_pollute_either_cache() {
         prepared: &prepared,
         spec: &filter,
         compiled: &compiled,
+        input_digest: "candidates",
         ann: 242.,
         stop: None,
     };
@@ -385,6 +561,7 @@ fn soft_retaining_incumbents_bypass_challenger_screen_and_scalar_gate() {
         prepared: &prepared,
         spec: &spec,
         compiled: &compiled,
+        input_digest: "candidates",
         ann: 242.,
         stop: None,
     };

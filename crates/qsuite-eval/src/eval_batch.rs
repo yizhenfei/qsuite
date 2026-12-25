@@ -260,7 +260,21 @@ impl EvalBatch {
         let ctx = self.context();
         ctx.check_config(&self.config)?;
         let (_, checked) = crate::prepare_factor(spec, &self.config)?;
-        let (values, _) = ctx.evaluate_batch_signal(&checked, Some(self))?;
+        ctx.check_warmup(checked.warmup_days)?;
+        let mut rows = vec![false; ctx.panel.rows()];
+        // Rebalance dates are relative to the sample, after the decay prefix.
+        for (_, o) in research::top5_observations(&ctx, horizon) {
+            rows[ctx.panel.eval_start_idx + o] = true;
+        }
+        let values = match &self.expressions {
+            Some(plan) => plan.evaluate_for_rows(&checked, &rows)?,
+            None => qsuite_factor::evaluate_on_panel_for_rows(
+                &checked,
+                ctx.panel_view(),
+                ctx.mask(),
+                &rows,
+            )?,
+        };
         let values = ctx.observation_values(&values, checked.warmup_days)?;
         Ok(research::top5(
             &ctx,

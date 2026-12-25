@@ -49,7 +49,8 @@ flowchart TD
 - **`stderr` 紧凑进度与 ETA**：
   - 仅写 `stderr`，`stdout` 保持 100% 纯净最终 JSON。
   - 首次等待满 5s 后开始，每 5–10s（或在 `status / stage / wait_reason` 变化时）打印一行：`[task 801] running | 13/21 folds | elapsed 4m12s | ETA ~2m35s`。
-  - 当 `status == "running"` 且 `progress_done > 0`、`progress_total > progress_done` 且活跃时长 ≥ 5s 时按线性估算 ETA（优先基于服务端 `started_at`）。
+  - [滚动建集](rolling-task-eta.md)按服务端 `estimated_remaining_secs` 显示剩余时间。等待资源或缺少完整窗口样本时省略 ETA。
+  - 其他任务在 `status == "running"`、`progress_done > 0`、`progress_total > progress_done` 且活跃时长 ≥ 5s 时按进度线性估算 ETA，优先使用服务端 `started_at`。
 - **通用挂接与便捷别名**：
   - 新增 `qsuite tasks wait <task_id>`：轮询 `GET /api/tasks/{task_id}`，完成后按 `TaskViewDto.detail_route` 拉取业务终态结果。
   - 修复 `TaskViewDto.detail_route` 对 `TaskKind::FactorEval` 的子类型分流（区分 `factor_corr` / `factor_score_export` / `factor_eval`）。

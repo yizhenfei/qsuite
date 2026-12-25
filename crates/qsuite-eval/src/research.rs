@@ -80,6 +80,16 @@ enum HeadSize {
     Custom(f64),
 }
 
+impl HeadSize {
+    fn count(self, n: usize) -> usize {
+        match self {
+            Self::Top5 => n.div_ceil(20),
+            Self::Top10 => n.div_ceil(10),
+            Self::Custom(q) => ((n as f64) * q).ceil().clamp(1.0, n as f64) as usize,
+        }
+    }
+}
+
 struct HeadWorkspace {
     neutralizer: CrossSectionNeutralizer,
     alpha: Vec<f64>,
@@ -97,11 +107,18 @@ impl HeadWorkspace {
         }
     }
 
-    fn rank(&mut self, obs: &Observation<'_>, mode: NeutralizeMode) {
+    fn rank(&mut self, obs: &Observation<'_>, mode: NeutralizeMode, needed: usize) {
         sim::prepare_alpha(obs, mode, &mut self.neutralizer, &mut self.alpha);
         self.sorted.clone_from(&obs.members);
-        self.sorted
-            .sort_unstable_by(|&a, &b| self.alpha[b].total_cmp(&self.alpha[a]).then(a.cmp(&b)));
+        let by_rank =
+            |&a: &usize, &b: &usize| self.alpha[b].total_cmp(&self.alpha[a]).then(a.cmp(&b));
+        // The column tiebreaker makes the prefix unique. Sort it before summing
+        // returns and turnover so both use the full report's accumulation order.
+        if needed < self.sorted.len() {
+            self.sorted.select_nth_unstable_by(needed, by_rank);
+            self.sorted.truncate(needed);
+        }
+        self.sorted.sort_unstable_by(by_rank);
     }
 
     fn rebalance<'a>(
@@ -112,7 +129,7 @@ impl HeadWorkspace {
         h: usize,
         heads: impl IntoIterator<Item = (&'a mut Head, HeadSize)>,
     ) {
-        let n = self.sorted.len();
+        let n = obs.members.len();
         if n == 0 {
             for (head, _) in heads {
                 head.previous.clear();
@@ -128,11 +145,7 @@ impl HeadWorkspace {
         }
         let benchmark = sum / n as f64;
         for (head, size) in heads {
-            let count = match size {
-                HeadSize::Top5 => n.div_ceil(20),
-                HeadSize::Top10 => n.div_ceil(10),
-                HeadSize::Custom(q) => ((n as f64) * q).ceil().clamp(1.0, n as f64) as usize,
-            };
+            let count = size.count(n);
             head.rebalance(&self.sorted[..count], &self.returns, benchmark, h > 1);
         }
     }
@@ -140,6 +153,18 @@ impl HeadWorkspace {
 
 fn is_rebalance(sample: &Sample<'_>, t: usize, h: usize) -> bool {
     t.is_multiple_of(h) && t + h < sample.prices.len()
+}
+
+/// Pair trade dates relative to the sample with their signal row after the decay prefix.
+pub(crate) fn top5_observations(
+    ctx: &EvalContext<'_>,
+    h: usize,
+) -> impl Iterator<Item = (usize, usize)> {
+    let end = ctx.prices.len().saturating_sub(h);
+    ctx.sample_observation_range()
+        .take(end)
+        .enumerate()
+        .step_by(h)
 }
 
 pub(crate) fn top5(
@@ -153,12 +178,9 @@ pub(crate) fn top5(
     let mut workspace = HeadWorkspace::new(sample.prices[0].len());
     let mut head = Head::default();
     let mut members = Vec::new();
-    for (t, o) in ctx.sample_observation_range().enumerate() {
-        if !is_rebalance(&sample, t, h) {
-            continue;
-        }
+    for (t, o) in top5_observations(ctx, h) {
         let obs = ctx.observation_at(values, o, members);
-        workspace.rank(&obs, ctx.mode());
+        workspace.rank(&obs, ctx.mode(), HeadSize::Top5.count(obs.members.len()));
         workspace.rebalance(&sample, &obs, t, h, [(&mut head, HeadSize::Top5)]);
         members = obs.members;
     }
@@ -278,7 +300,7 @@ pub(crate) fn summarize(
     for (t, obs) in days.iter().enumerate() {
         pool.push(obs.members.len() as f64);
         exposure.observe(ctx, obs, sample.first, t);
-        workspace.rank(obs, ctx.mode());
+        workspace.rank(obs, ctx.mode(), obs.members.len());
         for (h, [top5, top10]) in HORIZONS.into_iter().zip(&mut heads) {
             if is_rebalance(sample, t, h) {
                 workspace.rebalance(
@@ -377,6 +399,32 @@ pub(crate) fn summarize(
 mod tests {
     use super::*;
     use qsuite_factor_types::eval::{HeadEvalSpec, annualization_periods};
+
+    #[test]
+    fn screened_prefix_matches_full_rank_with_ties_and_sparse_members() {
+        let width = 8193;
+        let mut workspace = HeadWorkspace::new(width);
+        let date = qsuite_core::TradeDate::from_ymd(2024, 1, 2).unwrap();
+        for signal in [
+            vec![1.; width],
+            (0..width).map(|i| [-0., 0.][(i / 2) % 2]).collect(),
+            (0..width).map(|i| ((i * 997) % 73) as f64).collect(),
+        ] {
+            for n in [0, 1, 2, 19, 20, 21, 40, 41, 4096] {
+                let obs = Observation {
+                    date,
+                    members: (0..n).rev().map(|i| 2 * i + 1).collect(),
+                    signal: &signal,
+                    groups: &[],
+                    circ_cap: None,
+                };
+                let mut full = obs.members.clone();
+                full.sort_unstable_by(|&a, &b| signal[b].total_cmp(&signal[a]).then(a.cmp(&b)));
+                workspace.rank(&obs, NeutralizeMode::None, HeadSize::Top5.count(n));
+                assert_eq!(workspace.sorted, full[..n.div_ceil(20)]);
+            }
+        }
+    }
 
     #[test]
     fn dynamic_annualization_periods_match_market_and_interval() {

@@ -1512,6 +1512,7 @@ export interface TaskViewDto {
   progress_total: number | null;
   progress_unit: string | null;
   progress: TaskProgressDto;
+  estimated_remaining_secs?: number;
   run_epoch: number;
   state_version: number;
   stop_reason: string | null;

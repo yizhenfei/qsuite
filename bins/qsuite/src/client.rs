@@ -626,7 +626,8 @@ pub fn format_progress_line(task_id: &str, v: &Value, wall_elapsed: Duration) ->
     } else {
         "in progress".to_owned()
     };
-    let elapsed_str = format_duration(active_elapsed_for_eta(v, wall_elapsed));
+    let active = active_elapsed_for_eta(v, wall_elapsed);
+    let elapsed_str = format_duration(active);
     let mut line =
         format!("[task {task_id}] {status}{wait_suffix} | {detail} | elapsed {elapsed_str}");
     if status == "running"
@@ -634,10 +635,19 @@ pub fn format_progress_line(task_id: &str, v: &Value, wall_elapsed: Duration) ->
         && let Some(tot) = total
         && tot > done
     {
-        let active = active_elapsed_for_eta(v, wall_elapsed);
-        if active >= Duration::from_secs(5) {
+        // Only rolling builds use 切片. Older progress responses can omit kind.
+        let rolling = unit == "切片" && matches!(v["kind"].as_str(), Some("factor_set") | None);
+        let remaining = if rolling {
+            v["estimated_remaining_secs"]
+                .as_u64()
+                .filter(|&secs| secs > 0 && wait_suffix.is_empty())
+        } else if active >= Duration::from_secs(5) {
             let rem_ms = active.as_millis().saturating_mul((tot - done) as u128) / done as u128;
-            let rem_secs = u64::try_from(rem_ms / 1000).unwrap_or(u64::MAX);
+            Some(u64::try_from(rem_ms / 1000).unwrap_or(u64::MAX))
+        } else {
+            None
+        };
+        if let Some(rem_secs) = remaining {
             line.push_str(&format!(
                 " | ETA ~{}",
                 format_duration(Duration::from_secs(rem_secs))
@@ -682,6 +692,31 @@ mod tests {
         }
         let io_err = std::io::Error::new(std::io::ErrorKind::ConnectionReset, "peer reset");
         assert!(is_retryable_poll_error(&io_err));
+    }
+
+    #[test]
+    fn rolling_progress_only_uses_the_server_estimate() {
+        let mut task = json!({
+            "kind": "factor_set",
+            "status": "running",
+            "progress_done": 2,
+            "progress_total": 8,
+            "progress_unit": "切片",
+        });
+        let line = |task: &Value| format_progress_line("1712", task, Duration::from_secs(737));
+        assert!(!line(&task).contains("ETA"));
+        task["estimated_remaining_secs"] = json!(1260);
+        assert!(line(&task).ends_with("ETA ~21m00s"));
+        task["wait_reason"] = json!("worker");
+        assert!(!line(&task).contains("ETA"));
+        task["wait_reason"] = Value::Null;
+        task["estimated_remaining_secs"] = json!(0);
+        assert!(!line(&task).contains("ETA"));
+        task.as_object_mut().unwrap().remove("kind");
+        assert!(!line(&task).contains("ETA"));
+        task["kind"] = json!("factor_set");
+        task["progress_unit"] = json!("因子");
+        assert!(line(&task).ends_with("ETA ~36m51s"));
     }
 
     #[test]

@@ -628,6 +628,99 @@ impl OrderedRequestSource for Matrices {
     }
 }
 
+#[test]
+fn ordered_correlations_use_surplus_while_backtests_hold_the_retained_window() {
+    let (dir, c) = cluster();
+    let (mut local, _local_rx) = node(1, 4);
+    let (remote, _remote_rx) = node(2, 64);
+    let (mut spare, _spare_rx) = node(3, 64);
+    spare.hello.memory_limit_mb = 8192;
+    // After a full window drains down to two long serial requests, the
+    // remaining 20 core seconds sit exactly at the 5s refill boundary.
+    local.refilling = false;
+    local.telemetry.report_seq = 1;
+    let mut replies = Vec::new();
+    for req in [100, 101] {
+        let (reply, rx) = oneshot::channel();
+        replies.push(rx);
+        local.telemetry.request_running_ms.insert(req, 200_000);
+        local.pending.insert(
+            req,
+            Pending {
+                workload: WorkloadId::BacktestTask(req as i64),
+                reply,
+                progress_tx: None,
+                load: Some(Load {
+                    estimate: 400.,
+                    threads: 1,
+                    serial: true,
+                    report_seq: 0,
+                }),
+            },
+        );
+    }
+    assert!(local.gap().is_none());
+    c.nodes
+        .lock()
+        .unwrap()
+        .extend([(1, local), (2, remote), (3, spare)]);
+
+    let kind = ComputeKind::RankCorrelation;
+    let spec = OrderedItemSpec {
+        work_units: 28,
+        max_parallelism: 28,
+        ..Matrices.item_spec(0)
+    };
+    // The ninth item exceeds the retained node's two-wave lookahead.
+    let input = Input::ordered(kind, vec![spec; 9], None);
+    {
+        let mut stream = input.ordered.as_ref().unwrap().lock().unwrap();
+        for idx in 0..input.len() {
+            let start = 7 * idx as i64 + 1;
+            let request = market_matrix(start..start + 7, 0..0);
+            assert_eq!(request.estimated_units(), 28);
+            stream
+                .ready
+                .insert(idx, crate::cluster::batch::ReadyItem::new(request).unwrap());
+        }
+        stream.enqueued = input.len();
+        stream.closed = true;
+    }
+    let mut work = batch(1, 1, Arc::new(input));
+    work.task_id = WorkloadId::FactorSetBuild(1);
+    work.market.securities = SECURITIES;
+    work.streaming = true;
+    c.scheduler
+        .lock()
+        .unwrap()
+        .submit(work, TaskPriority::Normal);
+    let cfg = JobsConfig::new(StorageLayout::new(dir.path().into(), PathSource::Derived));
+    crate::autoscaler::plan_four_workers(&cfg, &c);
+    assert_eq!(c.scheduler.lock().unwrap().surplus, HashSet::from([2, 3]));
+    {
+        let mut nodes = c.nodes.lock().unwrap();
+        nodes.get_mut(&2).unwrap().state = WorkerState::Draining;
+        nodes.get_mut(&3).unwrap().telemetry.memory_used_mb = 8192;
+    }
+    assert!(c.allocate(1, None).unwrap().is_none());
+    c.nodes
+        .lock()
+        .unwrap()
+        .get_mut(&3)
+        .unwrap()
+        .telemetry
+        .memory_used_mb = 0;
+    for idx in 0..9 {
+        let (a, rx) = c
+            .allocate(1, None)
+            .unwrap()
+            .expect("remote window available");
+        replies.push(rx);
+        assert_eq!((a.kind, a.worker, a.chunk.range), (kind, 3, idx..idx + 1));
+        assert!(a.requested_mb > 0);
+    }
+}
+
 #[tokio::test]
 async fn ordered_matrices_complete_out_of_order_but_deliver_one_result_per_input() {
     let (_dir, c) = cluster();
