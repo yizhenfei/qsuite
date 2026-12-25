@@ -457,6 +457,12 @@ research_filters! {
     min_corr_size => corr_size,
     max_corr_size => corr_size,
     max_abs_corr_size => corr_size,
+    min_corr_liq => corr_liq,
+    max_corr_liq => corr_liq,
+    max_abs_corr_liq => corr_liq,
+    min_corr_vol => corr_vol,
+    max_corr_vol => corr_vol,
+    max_abs_corr_vol => corr_vol,
     min_top5_ann_excess => top5_ann_excess,
     min_top5_ir => top5_ir,
     max_top5_one_sided_turnover => top5_one_sided_turnover,
@@ -494,9 +500,6 @@ fn research_filter_accepts_json_decimal_tokens_in_nested_specs() {
 
 impl ResearchFilter {
     pub(crate) fn validate(&self) -> Result<(), FactorServiceError> {
-        let abs = self.max_abs_corr_size.unwrap_or(1.);
-        let min = self.min_corr_size.unwrap_or(-1.);
-        let max = self.max_corr_size.unwrap_or(1.);
         if self.bounds(&Default::default(), None).any(|b| {
             !b.limit.is_finite()
                 || (b.absolute
@@ -507,15 +510,33 @@ impl ResearchFilter {
                     && !b.field.contains("_ir_")
                     && !b.absolute
                     && !(-1.0..=1.0).contains(&b.limit))
-        }) || !(-1.0..=1.0).contains(&min)
-            || !(-1.0..=1.0).contains(&max)
-            || min > max
-            || min > abs
-            || (max < 0. && max.abs() > abs)
-        {
+        }) {
             return Err(FactorServiceError::InvalidInput(
                 "invalid research filter bounds".into(),
             ));
+        }
+        for (min_opt, max_opt, abs_opt) in [
+            (
+                self.min_corr_size,
+                self.max_corr_size,
+                self.max_abs_corr_size,
+            ),
+            (self.min_corr_liq, self.max_corr_liq, self.max_abs_corr_liq),
+            (self.min_corr_vol, self.max_corr_vol, self.max_abs_corr_vol),
+        ] {
+            let abs = abs_opt.unwrap_or(1.0);
+            let min = min_opt.unwrap_or(-1.0);
+            let max = max_opt.unwrap_or(1.0);
+            if !(-1.0..=1.0).contains(&min)
+                || !(-1.0..=1.0).contains(&max)
+                || min > max
+                || min > abs
+                || (max < 0.0 && max.abs() > abs)
+            {
+                return Err(FactorServiceError::InvalidInput(
+                    "invalid research filter bounds".into(),
+                ));
+            }
         }
         Ok(())
     }
@@ -755,6 +776,18 @@ pub struct SegmentCombineModelRecord {
     pub extra_factors: Vec<LgbmInputFactorSnapshot>,
     pub model_blob_sha256: String,
     pub folds: Vec<FoldSummary>,
+    pub oos_predicted_cells: usize,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SegmentGruModelRecord {
+    pub factor_id: i64,
+    pub study_id: i64,
+    pub segment_seq: i32,
+    pub extra_factors: Vec<GruExtraFactorSnapshot>,
+    pub model_blob_sha256: String,
+    pub folds: Vec<qsuite_factor_types::gru::GruFoldSummary>,
     pub oos_predicted_cells: usize,
     pub created_at: String,
 }

@@ -308,6 +308,8 @@ fn prod_factor_v30_jobs_v19_upgrades_in_place_to_v32_v20_with_original_checksum(
              seed_run_id INTEGER REFERENCES study_seed_runs(task_id),
              curation_task_id INTEGER REFERENCES curation_tasks(task_id)
          );
+         DROP INDEX IF EXISTS idx_factor_gru_seg_models_blob;
+         DROP TABLE IF EXISTS factor_gru_segment_models;
          DELETE FROM schema_migrations WHERE (namespace = 'factor' AND version >= 31) OR (namespace = 'jobs' AND version >= 20);
          PRAGMA foreign_keys = ON;",
     )

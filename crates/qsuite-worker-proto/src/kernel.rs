@@ -3135,6 +3135,8 @@ mod broker_tests {
             extra_factors: vec![],
             device_preference: qsuite_factor_types::gru::DevicePreference::Cpu,
             fingerprint: None,
+            factor_set_slices: vec![],
+            fold_index_offset: 0,
         });
         assert!(kernel.estimate_private_bytes(&gru_req).unwrap() > 0);
         let combine_req = ComputeRequest::RunCombine(RunCombineRequest {

@@ -87,9 +87,10 @@ export default function StudySignalAuditView({
   const holdoutSeq = phaseSeq(study, 'holdout_audit') ?? study.current_segment_seq;
   const holdoutSeg = study.segments.find((s) => s.seq === holdoutSeq) ?? study.segments[study.segments.length - 1];
   const hasCombine = phaseSeq(study, 'factor_combine') != null;
+  const showModels = hasCombine || (evalStatus?.accepted_model_count ?? 0) > 0;
 
   const [role, setRole] = useState<StudySignalRole>(() => {
-    if (!hasCombine) return 'factors';
+    if (!showModels) return 'factors';
     if ((evalStatus?.accepted_model_count ?? 1) === 0 && (evalStatus?.accepted_factor_count ?? 0) > 0) {
       return 'factors';
     }
@@ -103,11 +104,11 @@ export default function StudySignalAuditView({
   const [selected, setSelected] = useState<number>();
   const [submitting, setSubmitting] = useState(false);
 
-  const effectiveRole: StudySignalRole = hasCombine ? role : 'factors';
+  const effectiveRole: StudySignalRole = showModels ? role : 'factors';
   const activeEvalTasks = (evalStatus?.active_eval_task_count ?? 0) > 0;
   const missingModels = Math.max(0, (evalStatus?.accepted_model_count ?? 0) - (evalStatus?.evaluated_model_count ?? 0));
   const missingFactors = Math.max(0, (evalStatus?.accepted_factor_count ?? 0) - (evalStatus?.evaluated_factor_count ?? 0));
-  const missingTotal = (hasCombine ? missingModels : 0) + missingFactors;
+  const missingTotal = (showModels ? missingModels : 0) + missingFactors;
 
   useEffect(() => {
     const timer = window.setTimeout(() => {
@@ -204,7 +205,7 @@ export default function StudySignalAuditView({
     <section className="view combine-view" aria-label="信号验收">
       <div className="toolbar">
         <div className="toolbar-actions study-tools">
-          {hasCombine && (
+          {showModels && (
             <div className="filter-list">
               <button
                 type="button"

@@ -531,6 +531,16 @@ impl FactorSyncPort<'_> {
         self.0.list_factor_source_specs(factor_ids)
     }
 
+    pub fn list_factor_source_specs_for_study_segment(
+        &self,
+        factor_ids: &[i64],
+        study_id: i64,
+        segment_seq: i32,
+    ) -> Result<BTreeMap<i64, FactorSourceSpec>> {
+        self.0
+            .list_factor_source_specs_for_study_segment(factor_ids, study_id, segment_seq)
+    }
+
     pub fn estimate_study_seed_candidates(&self, study_id: i64) -> Result<usize> {
         self.0.estimate_study_seed_candidates(study_id)
     }

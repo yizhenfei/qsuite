@@ -142,17 +142,20 @@ CREATE INDEX idx_factor_combine_seg_models_blob
 - **表达式来源过滤（`sources` / `exclude_sources`）**：仅接受 `expr` 合法来源（`manual | llm | gp`），禁止白名单与黑名单重叠、禁止黑名单清空全部来源，且 `include_ids` 不得与来源或水印截断冲突；全路径（静态 / 预览 / PIT / 滚动）生效。
 - 滚动切片因果边界：`i_win_end = i_eff - (eval_horizon + 1)`，`i_win_start = i_win_end - window_bars + 1`。跨样本段续算沿同一相位步进。
 - 滚动建集复用窗口评测结果，按批保存正交筛选进度。初筛条件、相关性分块与输入变化后的恢复规则见[滚动因子集的评测、正交筛选与恢复](rolling-factor-set-performance.md)。
-- 在位留存迟滞（`max_replacements = Some(R)`）：先锁定非排除的 `include_ids`；阶段 A（`Retain`）中上一期在位因子不受收益/IR 类挑战者高准入门槛限制，仅需满足数据卫生与可交易硬约束（`min_coverage`、`max_tie_ratio`、`min/max_two_sided_turnover`、`min/max_autocorr`）、扣费头部净超额 `net_head_excess > 0` 与正交约束，最多优先保护 `goal = cap.saturating_sub(R)`（未设 `max_factors` 时退化为 `|I_prev|.saturating_sub(R)`）个席位；阶段 B（`Fill`）中所有剩余候选（含未获保护名额的在位因子与新挑战者）均须完整通过 `passes_factor_set_scalar_with_ann`（及 `min_positive_year_ratio`）与正交约束，继续回填至 `max_factors`（含自然淘汰腾出的空缺席位，不再以 `added < R` 拦截回填）。
+- **在位留存迟滞与风格硬约束（`max_replacements = Some(R)`）**：先锁定非排除的 `include_ids`；阶段 A（`Retain`）中上一期在位因子不受收益/IR 类挑战者高准入门槛限制，仅需满足数据卫生与可交易硬约束（`min_coverage`、`max_tie_ratio`、`min/max_two_sided_turnover`、`min/max_autocorr`）、已配置的风格暴露硬约束（`corr_size` / `corr_liq` / `corr_vol` 的 `min / max / max_abs`，缺失或 `NaN` 一律 fail-closed）、扣费头部净超额 `net_head_excess > 0` 与正交约束，最多优先保护 `goal = cap.saturating_sub(R)`（未设 `max_factors` 时退化为 `|I_prev|.saturating_sub(R)`）个席位；阶段 B（`Fill`）中所有剩余候选（含未获保护名额的在位因子与新挑战者）均须完整通过 `passes_factor_set_scalar_with_ann`（及 `min_positive_year_ratio`）与正交约束，继续回填至 `max_factors`（含自然淘汰腾出的空缺席位，不再以 `added < R` 拦截回填）。
 
-### 3.2 模块二：样本外锁定契约两步因果续滚
-- 课题 `holdout_policy == RollingContinuation` 推进至后置样本段时，在 `SegmentEval` 中对已采纳 `Lgbm` / `Linear` 模型执行：
+### 3.2 模块二：样本外锁定契约两步因果续滚（含 `GRU` & Migration `v34` / `PROTOCOL_VERSION = 46`）
+- 课题 `holdout_policy == RollingContinuation` 推进至后置样本段时，在 `SegmentEval` 中对全部已采纳 `Lgbm` / `Linear` / `Gru` 模型（含绑定因子集的 combo GRU 与 `factor_set_id IS NULL` 的独立 PV GRU）执行：
   1. 若绑定滚动 `FactorSet`，幂等续算该段新切片（同一滚动集仅执行一次，前序段切片只读）；
-  2. 基于锁定契约续训该段折模型（`fold_index_offset = prev_folds.len()`），保持前序段 `input_factors` 在 `0..M_prev`、新并集因子追加在 `M_prev..M_new`，串联 `[prev_folds..., new_folds...]` 写 CAS Blob 并登记至 `factor_combine_segment_models`；
-  3. 用该扩展模型包执行 `EvalCombine`，回测装配按同源 `(factor_id, study_id, segment_seq)` 加载（缺失时返回 `409 Conflict`，不静默降级）。
+  2. 基于锁定契约续训该段折模型（`fold_index_offset = prev_folds.len()`）：
+     - `Lgbm` / `Linear`：保持前序段 `input_factors` 在 `0..M_prev`、新并集因子追加在 `M_prev..M_new`，串联 `[prev_folds..., new_folds...]` 写 CAS Blob 并登记至 `factor_combine_segment_models`；
+     - `Gru`：`GruModelEntry` / `GruModelHeaderEntry` 新增向后兼容可选字段 `active_extra_indices: Option<Vec<u16>>`，`GruFoldSummary` 新增 `slice_seq: Option<usize>`，`RunGruTrain` / `RunGruShard` / `FinalizeGru` 新增 `factor_set_slices` 与 `fold_index_offset`；前序段 `extra_factors` 固定于 `0..M_prev`（当并集扩展时将旧折显式钉死至 `0..M_prev`），串联 `[prev_models..., new_models...]` 写 CAS Blob 并登记至 `factor_gru_segment_models`（`factor` Migration `v34`，同步纳入 `active_model_blob_hashes_in` GC 保护、`FACTOR_SERVICE_OWNED_TABLES` 与 `holdout_policy` 修改锁）；
+  3. 用该扩展模型包执行 `EvalCombine` / `EvalGru`；下游回测装配（`mounted_factors`）、`factor export-scores`、`factor eval` 与 `factor corr` 统一通过 `get_factor_source_spec_for_study_segment` 按 `(factor_id, study_id, segment_seq)` 加载（缺失时返回 `409 Conflict`，严禁静默回退至旧段权重）。
 
 ### 3.3 模块三：`Combine` 按片查表、`monotone_by_factor` 与逐列因果 `TsZscore`
 - `CombineConfig` 移除 `context_factor_ids`，新增 `extra_factor_ids`、`ts_zscore_factor_ids`、`monotone_by_factor`（仅 `Lgbm`，与 `lgbm.monotone_constraints` 互斥且滚动集强制用前者）。
 - `FoldModelSnapshot` 新增 `active_input_indices: Option<Vec<u16>>`，`FoldSummary` 新增 `slice_seq: Option<usize>`。
+- `ResearchFilter`（`research_filters!`）对称支持 `corr_size`、`corr_liq`、`corr_vol` 三组风格暴露过滤（`min_*` / `max_*` / `max_abs_*`），全链路覆盖 `factor list --filter`、静态/PIT `FactorSet` 以及滚动 `FactorSet` 的挑战者筛选与在位留存阶段。
 - 折查表截止日 `t_lookup(f) = valid.start`（`valid_window > 0`）或 `pred.start`（`valid_window == 0`），取满足 `effective_date <= t_lookup(f)` 的最新切片。
 - `window::Features` 逐列因果 `ts_zscore_column`：当整段每一日所有证券位模式恒同时自动折叠为单序列广播后结果逐位一致。
 

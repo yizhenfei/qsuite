@@ -141,6 +141,7 @@ FACTOR_SERVICE_OWNED_TABLES: frozenset[str] = frozenset(
         "factor_combine_specs",
         "factor_combine_segment_models",
         "factor_gru_specs",
+        "factor_gru_segment_models",
         "factor_curations",
         "factor_curation_runs",
         "mining_arenas",

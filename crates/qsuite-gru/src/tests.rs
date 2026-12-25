@@ -1153,7 +1153,7 @@ fn rolling_feature_window_matches_feature_grid_bit_exact_with_recursive_and_orig
     for day in origin..panel.rows() {
         rolling.advance_to(day + 1, 1, &stop).unwrap();
         let expected_members: Vec<usize> = grid.sequence_members(day).collect();
-        let actual_members: Vec<usize> = rolling.sequence_members(day).collect();
+        let actual_members: Vec<usize> = rolling.sequence_members_active(day, None).collect();
         assert_eq!(actual_members, expected_members, "day {day} members");
 
         let expected = grid.sequence_window(day);
@@ -1396,7 +1396,7 @@ fn base_investable_and_sample_filter_match_across_combine_and_gru() {
         .map(|c| panel.securities[c].security_id.to_string())
         .collect();
     let roll_ids: Vec<_> = rolling
-        .sequence_members(row)
+        .sequence_members_active(row, None)
         .map(|c| panel.securities[c].security_id.to_string())
         .collect();
     assert_eq!(grid_ids, ["600000.SH"]);
@@ -2286,4 +2286,163 @@ fn p2_sharded_gru_train_and_finalize_is_bit_exact_with_recursive_extra_and_filte
         sharded.eval.portfolio.ir.map(f64::to_bits),
         full.eval.portfolio.ir.map(f64::to_bits)
     );
+}
+
+#[test]
+fn gru_slice_active_extra_indices_matches_subset_bit_exact_and_supports_mixed_widths() {
+    let (_dir, store, dates) = sized_market(16, false);
+    let eval = eval_config(&dates);
+    let mut cfg = GruTrainConfig {
+        feature_set: BuiltinFeatureSet::None,
+        train_window: 10,
+        valid_window: 0,
+        retrain_every: 5,
+        embargo_days: Some(2),
+        label_horizon: 1,
+        seq_len: 3,
+        min_valid_steps_ratio: 0.5,
+        ..Default::default()
+    };
+    cfg.gru.hidden_size = 4;
+    cfg.gru.num_layers = 1;
+    cfg.gru.epochs = 2;
+    cfg.gru.days_per_batch = 2;
+    cfg.gru.seeds = vec![7];
+    cfg.gru.device = DevicePreference::Cpu;
+
+    let f0 = FactorSpec::parse_toml("[steps]\noutput = 'close'").unwrap();
+    let f1 = FactorSpec::parse_toml("[steps]\noutput = 'open'").unwrap();
+    let f2 = FactorSpec::parse_toml("[steps]\noutput = 'high'").unwrap();
+    let stop = AtomicBool::new(false);
+
+    // Baseline: trained directly on [f0, f1] without slices.
+    let mut engine_sub = DataEngine::new(store.clone());
+    let subset_out = run_gru_train_with_slices_options(
+        &mut engine_sub,
+        &[f0.clone(), f1.clone()],
+        &[],
+        0,
+        &eval,
+        &cfg,
+        None,
+        GruRuntimeOptions::default(),
+        &stop,
+        None,
+    )
+    .unwrap();
+
+    // Sliced: trained on [f0, f1, f2] with GruSlice picking only [0, 1].
+    let slices = vec![GruSlice {
+        slice_seq: 0,
+        effective_date: dates[0],
+        extra_indices: vec![0, 1],
+    }];
+    let mut engine_sliced = DataEngine::new(store.clone());
+    let sliced_out = run_gru_train_with_slices_options(
+        &mut engine_sliced,
+        &[f0.clone(), f1.clone(), f2.clone()],
+        &slices,
+        0,
+        &eval,
+        &cfg,
+        None,
+        GruRuntimeOptions::default(),
+        &stop,
+        None,
+    )
+    .unwrap();
+
+    assert_eq!(sliced_out.fold_models.len(), subset_out.fold_models.len());
+    for (s, b) in sliced_out.fold_models.iter().zip(&subset_out.fold_models) {
+        assert_eq!(s.active_extra_indices, Some(vec![0, 1]));
+        assert_eq!(b.active_extra_indices, None);
+        assert_eq!(s.safetensors_bytes, b.safetensors_bytes);
+    }
+    assert_eq!(
+        sliced_out
+            .oos_signals
+            .iter()
+            .map(|v| v.to_bits())
+            .collect::<Vec<_>>(),
+        subset_out
+            .oos_signals
+            .iter()
+            .map(|v| v.to_bits())
+            .collect::<Vec<_>>()
+    );
+    // Inference with sliced models matches direct subset inference bit-exact.
+    let mut engine_p1 = DataEngine::new(store.clone());
+    let pred_sub = predict_gru_signals_cancellable(
+        &mut engine_p1,
+        &eval,
+        &[f0.clone(), f1.clone()],
+        &cfg,
+        &subset_out.fold_models,
+        &stop,
+    )
+    .unwrap();
+    let mut engine_p2 = DataEngine::new(store.clone());
+    let pred_sliced = predict_gru_signals_cancellable(
+        &mut engine_p2,
+        &eval,
+        &[f0.clone(), f1.clone(), f2.clone()],
+        &cfg,
+        &sliced_out.fold_models,
+        &stop,
+    )
+    .unwrap();
+    assert_eq!(
+        pred_sliced.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        pred_sub.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+    );
+
+    // Mixed-width folds in a single bundle: slice 0 uses [0, 1], slice 1 uses [0, 1, 2].
+    let mixed_slices = vec![
+        GruSlice {
+            slice_seq: 0,
+            effective_date: dates[0],
+            extra_indices: vec![0, 1],
+        },
+        GruSlice {
+            slice_seq: 1,
+            effective_date: dates[35],
+            extra_indices: vec![0, 1, 2],
+        },
+    ];
+    let mut engine_mixed = DataEngine::new(store.clone());
+    let mixed_out = run_gru_train_with_slices_options(
+        &mut engine_mixed,
+        &[f0.clone(), f1.clone(), f2.clone()],
+        &mixed_slices,
+        4,
+        &eval,
+        &cfg,
+        None,
+        GruRuntimeOptions::default(),
+        &stop,
+        None,
+    )
+    .unwrap();
+    assert!(mixed_out.folds.len() >= 2);
+    assert_eq!(mixed_out.folds[0].fold_index, 4);
+    assert_eq!(mixed_out.folds[0].slice_seq, Some(0));
+    assert_eq!(
+        mixed_out.fold_models[0].active_extra_indices,
+        Some(vec![0, 1])
+    );
+    let last_m = mixed_out.fold_models.last().unwrap();
+    assert_eq!(last_m.active_extra_indices, Some(vec![0, 1, 2]));
+    let blob = encode_gru_models_blob(&mixed_out.fold_models).unwrap();
+    let decoded = decode_gru_models_blob(&blob).unwrap();
+    let mut engine_mp = DataEngine::new(store);
+    let mixed_pred = predict_gru_signals_cancellable(
+        &mut engine_mp,
+        &eval,
+        &[f0, f1, f2],
+        &cfg,
+        &decoded,
+        &stop,
+    )
+    .unwrap();
+    assert!(mixed_pred.iter().any(|v| v.is_finite()));
 }

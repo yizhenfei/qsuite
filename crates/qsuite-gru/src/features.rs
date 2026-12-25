@@ -325,6 +325,7 @@ impl FeatureGrid {
                 &mut daily,
                 &mut section,
                 valid_row,
+                None,
                 out_row,
             );
         }
@@ -392,6 +393,8 @@ impl FeatureGrid {
 struct DayFeatureRow {
     members: Vec<bool>,
     valid: Vec<bool>,
+    builtin_valid: Vec<bool>,
+    extra_valid: Vec<bool>,
     values: Vec<f32>,
 }
 
@@ -558,9 +561,16 @@ impl<'a> RollingFeatureWindow<'a> {
             };
             for day in chunk_start..chunk_end {
                 let extra_row = (day - chunk_start) * self.securities;
+                let extra_count = self.features - self.builtin_count;
                 let mut members = vec![false; self.securities];
                 fill_base_investable_row(self.panel, self.mask, day, &mut members);
                 let mut valid = vec![false; self.securities];
+                let mut builtin_valid = vec![false; self.securities];
+                let mut extra_valid = if extra_count > 0 {
+                    vec![false; self.securities * extra_count]
+                } else {
+                    Vec::new()
+                };
                 let mut values = vec![0.0_f32; self.securities * self.features];
                 fill_day_features(
                     self.panel,
@@ -575,6 +585,7 @@ impl<'a> RollingFeatureWindow<'a> {
                     &mut self.daily,
                     &mut self.section,
                     &mut valid,
+                    Some((&mut builtin_valid, &mut extra_valid)),
                     &mut values,
                 );
                 if let Some(pool) = self.pool {
@@ -586,6 +597,8 @@ impl<'a> RollingFeatureWindow<'a> {
                 self.window.push_back(DayFeatureRow {
                     members,
                     valid,
+                    builtin_valid,
+                    extra_valid,
                     values,
                 });
             }
@@ -608,7 +621,37 @@ impl<'a> RollingFeatureWindow<'a> {
         self.window.get(idx)
     }
 
-    pub(crate) fn sequence_members(&self, day: usize) -> impl Iterator<Item = usize> + '_ {
+    pub(crate) fn fold_feature_count(&self, active: Option<&[u16]>) -> usize {
+        self.builtin_count + active.map_or(self.features - self.builtin_count, <[u16]>::len)
+    }
+
+    fn col_valid_for_active(
+        &self,
+        row: &DayFeatureRow,
+        col: usize,
+        active: Option<&[u16]>,
+    ) -> bool {
+        let Some(indices) = active else {
+            return row.valid[col];
+        };
+        if row.builtin_valid[col] {
+            return true;
+        }
+        let extra_count = self.features - self.builtin_count;
+        if extra_count == 0 {
+            return false;
+        }
+        let base = col * extra_count;
+        indices
+            .iter()
+            .any(|&idx| row.extra_valid[base + usize::from(idx)])
+    }
+
+    pub(crate) fn sequence_members_active<'b>(
+        &'b self,
+        day: usize,
+        active: Option<&'b [u16]>,
+    ) -> impl Iterator<Item = usize> + 'b {
         let start = day.saturating_add(1).saturating_sub(self.config.seq_len);
         let ok = day < self.rows
             && day + 1 >= self.config.seq_len
@@ -625,7 +668,10 @@ impl<'a> RollingFeatureWindow<'a> {
                 return false;
             }
             let valid_steps = (day + 1 - seq_len..=day)
-                .filter(|&row| self.day_row(row).is_some_and(|r| r.valid[col]))
+                .filter(|&row| {
+                    self.day_row(row)
+                        .is_some_and(|r| self.col_valid_for_active(r, col, active))
+                })
                 .count();
             valid_steps as f64 / seq_len as f64 >= ratio
         })
@@ -636,11 +682,12 @@ impl<'a> RollingFeatureWindow<'a> {
         self.window_filter(day, |_| true)
     }
 
-    pub(crate) fn extract_labeled_day_section(
+    pub(crate) fn extract_labeled_day_section_active(
         &self,
         day: usize,
         labels: &[f32],
         min_samples: usize,
+        active: Option<&[u16]>,
     ) -> Option<CachedDaySection> {
         let seq_len = self.config.seq_len;
         if day >= self.rows || day + 1 < seq_len {
@@ -661,7 +708,7 @@ impl<'a> RollingFeatureWindow<'a> {
             }
             let valid_steps = rows_in_seq
                 .iter()
-                .filter(|r| r.is_some_and(|row| row.valid[col]))
+                .filter(|r| r.is_some_and(|row| self.col_valid_for_active(row, col, active)))
                 .count();
             if valid_steps as f64 / seq_len as f64 >= ratio {
                 cols.push(col);
@@ -672,7 +719,8 @@ impl<'a> RollingFeatureWindow<'a> {
         }
         let n_cols = cols.len();
         let f_len = self.features;
-        let mut values = vec![0.0_f32; seq_len * f_len * n_cols];
+        let out_f_len = self.fold_feature_count(active);
+        let mut values = vec![0.0_f32; seq_len * out_f_len * n_cols];
         let targets: Vec<f32> = cols.iter().map(|&col| labels[col]).collect();
         for (offset, row_opt) in rows_in_seq.iter().enumerate() {
             let row = start + offset;
@@ -680,11 +728,21 @@ impl<'a> RollingFeatureWindow<'a> {
                 continue;
             }
             let r = row_opt.expect("rolling window row retained");
-            let t_base = offset * f_len * n_cols;
+            let t_base = offset * out_f_len * n_cols;
             for (i, &col) in cols.iter().enumerate() {
                 let src = &r.values[col * f_len..(col + 1) * f_len];
-                for f in 0..f_len {
-                    values[t_base + f * n_cols + i] = src[f];
+                if let Some(indices) = active {
+                    for f in 0..self.builtin_count {
+                        values[t_base + f * n_cols + i] = src[f];
+                    }
+                    for (pos, &extra_idx) in indices.iter().enumerate() {
+                        values[t_base + (self.builtin_count + pos) * n_cols + i] =
+                            src[self.builtin_count + usize::from(extra_idx)];
+                    }
+                } else {
+                    for f in 0..f_len {
+                        values[t_base + f * n_cols + i] = src[f];
+                    }
                 }
             }
         }
@@ -695,7 +753,11 @@ impl<'a> RollingFeatureWindow<'a> {
         })
     }
 
-    pub(crate) fn extract_predict_day_tfb(&self, day: usize) -> PredictDaySection {
+    pub(crate) fn extract_predict_day_tfb_active(
+        &self,
+        day: usize,
+        active: Option<&[u16]>,
+    ) -> PredictDaySection {
         let seq_len = self.config.seq_len;
         if day >= self.rows || day + 1 < seq_len {
             return PredictDaySection {
@@ -720,13 +782,13 @@ impl<'a> RollingFeatureWindow<'a> {
         let rows_in_seq: Vec<Option<&DayFeatureRow>> =
             (start..=day).map(|r| self.day_row(r)).collect();
         let mut cols = Vec::with_capacity(self.securities);
-        for col in 0..self.securities {
-            if !today.members[col] {
+        for (col, &is_member) in today.members.iter().enumerate().take(self.securities) {
+            if !is_member {
                 continue;
             }
             let valid_steps = rows_in_seq
                 .iter()
-                .filter(|r| r.is_some_and(|row| row.valid[col]))
+                .filter(|r| r.is_some_and(|row| self.col_valid_for_active(row, col, active)))
                 .count();
             if valid_steps as f64 / seq_len as f64 >= ratio {
                 cols.push(col);
@@ -734,18 +796,29 @@ impl<'a> RollingFeatureWindow<'a> {
         }
         let n_cols = cols.len();
         let f_len = self.features;
-        let mut values = vec![0.0_f32; seq_len * f_len * n_cols];
+        let out_f_len = self.fold_feature_count(active);
+        let mut values = vec![0.0_f32; seq_len * out_f_len * n_cols];
         for (offset, row_opt) in rows_in_seq.iter().enumerate() {
             let row = start + offset;
             if row < self.origin {
                 continue;
             }
             let r = row_opt.expect("rolling window row retained");
-            let t_base = offset * f_len * n_cols;
+            let t_base = offset * out_f_len * n_cols;
             for (i, &col) in cols.iter().enumerate() {
                 let src = &r.values[col * f_len..(col + 1) * f_len];
-                for f in 0..f_len {
-                    values[t_base + f * n_cols + i] = src[f];
+                if let Some(indices) = active {
+                    for f in 0..self.builtin_count {
+                        values[t_base + f * n_cols + i] = src[f];
+                    }
+                    for (pos, &extra_idx) in indices.iter().enumerate() {
+                        values[t_base + (self.builtin_count + pos) * n_cols + i] =
+                            src[self.builtin_count + usize::from(extra_idx)];
+                    }
+                } else {
+                    for f in 0..f_len {
+                        values[t_base + f * n_cols + i] = src[f];
+                    }
                 }
             }
         }
@@ -828,9 +901,11 @@ fn fill_day_features(
     daily: &mut [f64],
     section: &mut Vec<(usize, f64)>,
     valid_row: &mut [bool],
+    mut per_channel_valid: Option<(&mut [bool], &mut [bool])>,
     out_row: &mut [f32],
 ) {
     let securities = panel.securities.len();
+    let extra_count = features - builtin_count;
     daily.fill(f64::NAN);
     for col in 0..securities {
         if !member_row[col] {
@@ -843,7 +918,19 @@ fn fill_day_features(
         for (f, slot) in raw[builtin_count..].iter_mut().enumerate() {
             *slot = extra_at(f, col);
         }
-        valid_row[col] = raw.iter().any(|value| value.is_finite());
+        let b_valid = raw[..builtin_count].iter().any(|value| value.is_finite());
+        let mut any_extra = false;
+        if let Some((ref mut builtin_valid, ref mut extra_valid)) = per_channel_valid {
+            builtin_valid[col] = b_valid;
+            for (f, value) in raw[builtin_count..].iter().enumerate() {
+                let finite = value.is_finite();
+                extra_valid[col * extra_count + f] = finite;
+                any_extra |= finite;
+            }
+        } else {
+            any_extra = raw[builtin_count..].iter().any(|value| value.is_finite());
+        }
+        valid_row[col] = b_valid || any_extra;
     }
     for feature in 0..features {
         section.clear();

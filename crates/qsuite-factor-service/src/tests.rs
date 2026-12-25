@@ -7372,7 +7372,7 @@ fn holdout_signal_role_filter_and_gru_combine_segment_eval_auto_enqueue() {
     })
     .unwrap();
 
-    // Verify signal_role=Models vs Factors pagination & status_counts.
+    // Verify signal_role=Models vs Factors pagination & status_counts (D2 Option A: all GRU in Models).
     let models_page = s
         .list_factors_page(&ListFactorsQuery {
             study_id: Some(study.id),
@@ -7383,9 +7383,9 @@ fn holdout_signal_role_filter_and_gru_combine_segment_eval_auto_enqueue() {
         })
         .unwrap();
     let model_ids: Vec<i64> = models_page.items.iter().map(|i| i.factor.id).collect();
-    assert_eq!(model_ids, vec![203, 204, 205]);
-    assert_eq!(models_page.total, 3);
-    assert_eq!(models_page.status_counts.accepted, 3);
+    assert_eq!(model_ids, vec![202, 203, 204, 205]);
+    assert_eq!(models_page.total, 4);
+    assert_eq!(models_page.status_counts.accepted, 4);
 
     let factors_page = s
         .list_factors_page(&ListFactorsQuery {
@@ -7397,9 +7397,9 @@ fn holdout_signal_role_filter_and_gru_combine_segment_eval_auto_enqueue() {
         })
         .unwrap();
     let factor_ids: Vec<i64> = factors_page.items.iter().map(|i| i.factor.id).collect();
-    assert_eq!(factor_ids, vec![201, 202]);
-    assert_eq!(factors_page.total, 2);
-    assert_eq!(factors_page.status_counts.accepted, 2);
+    assert_eq!(factor_ids, vec![201]);
+    assert_eq!(factors_page.total, 1);
+    assert_eq!(factors_page.status_counts.accepted, 1);
 
     // Global query without study_id rejects signal_role.
     assert!(matches!(
@@ -7410,7 +7410,8 @@ fn holdout_signal_role_filter_and_gru_combine_segment_eval_auto_enqueue() {
         Err(FactorServiceError::InvalidInput(_))
     ));
 
-    // Advancing to HoldoutAudit (segment 3) auto-enqueues LGBM (203), study-combine GRU (204), and Linear (205).
+    // Advancing to HoldoutAudit (segment 3) auto-enqueues standalone PV GRU (202),
+    // LGBM (203), study-combine GRU (204), and Linear (205).
     s.advance_study("role_audit_study").unwrap();
     let task_id: i64 = pool
         .read()
@@ -7421,23 +7422,24 @@ fn holdout_signal_role_filter_and_gru_combine_segment_eval_auto_enqueue() {
         )
         .unwrap();
     let rec = s.get_segment_eval_task(task_id).unwrap();
-    assert_eq!(rec.factor_ids, vec![203, 204, 205]);
+    assert_eq!(rec.factor_ids, vec![202, 203, 204, 205]);
 
-    // Pending single factors returns [201, 202].
+    // Pending single factors returns [201] (expr only).
     let pending_single: Vec<i64> = s
         .pending_accepted_single_factors(study.id, 3)
         .unwrap()
         .into_iter()
         .map(|r| r.id)
         .collect();
-    assert_eq!(pending_single, vec![201, 202]);
+    assert_eq!(pending_single, vec![201]);
 
     // StudyDetail reports holdout_eval_status & active task warning.
     let detail = s.get_study_detail("role_audit_study").unwrap();
+    assert_eq!(detail.accepted_gru_count, 2);
     let eval_st = detail.holdout_eval_status.unwrap();
-    assert_eq!(eval_st.accepted_model_count, 3);
+    assert_eq!(eval_st.accepted_model_count, 4);
     assert_eq!(eval_st.evaluated_model_count, 0);
-    assert_eq!(eval_st.accepted_factor_count, 2);
+    assert_eq!(eval_st.accepted_factor_count, 1);
     assert_eq!(eval_st.evaluated_factor_count, 0);
     assert_eq!(eval_st.active_eval_task_count, 1);
     assert!(
@@ -8061,7 +8063,7 @@ fn shard_checkpoint_persists_fences_epoch_preserves_progress_and_tracks_gc_blobs
 
 #[test]
 fn v27_experiment_assets_tags_archive_and_validate_link() {
-    assert_eq!(CURRENT_DB_VERSION, 33);
+    assert_eq!(CURRENT_DB_VERSION, 34);
     let f = Fixture::empty();
     let s = &f.store;
     let study = s
@@ -9977,6 +9979,12 @@ fn incumbent_hygiene_checks_all_six_bounds_fail_closed_and_ignores_return_gates(
             max_tie_ratio: Some(0.2),
             min_top5_ir_5d: Some(2.35),
             min_rank_ic_ir_5d: Some(0.25),
+            min_corr_size: Some(-0.1),
+            max_corr_size: Some(0.2),
+            max_abs_corr_size: Some(0.2),
+            min_corr_liq: Some(-0.3),
+            max_abs_corr_liq: Some(0.4),
+            max_abs_corr_vol: Some(0.45),
             ..Default::default()
         },
         min_net_top5_excess_5d: Some(0.10),
@@ -9990,7 +9998,11 @@ fn incumbent_hygiene_checks_all_six_bounds_fail_closed_and_ignores_return_gates(
         max_autocorr: Some(0.9),
         ..Default::default()
     };
-    // Passes all 6 hygiene bounds even though every return/IR gate fails.
+    let mut base = base;
+    base.research.corr_size = Some(0.05);
+    base.research.corr_liq = Some(-0.15);
+    base.research.corr_vol = Some(-0.2);
+    // Passes all 6 hygiene bounds + style exposure bounds even though every return/IR gate fails.
     assert!(passes_factor_set_incumbent_hygiene(&base, &spec));
     assert!(!passes_factor_set_scalar(&base, &spec));
     // Unconfigured bounds pass even when metrics are missing.
@@ -10005,9 +10017,9 @@ fn incumbent_hygiene_checks_all_six_bounds_fail_closed_and_ignores_return_gates(
         &FactorSetFilterSpec::default()
     ));
 
-    // Each of the 6 bounds rejects out-of-range, None, and NaN values, while accepting exact boundary.
+    // Each hygiene & style bound rejects out-of-range, None, and NaN values, while accepting exact boundary.
     type Mutator = fn(&mut FactorSetItemSummary, Option<f64>);
-    let cases: [(&str, f64, f64, Mutator); 6] = [
+    let cases: [(&str, f64, f64, Mutator); 9] = [
         ("min_coverage", 0.7, 0.69, |i, v| i.research.coverage = v),
         ("max_tie_ratio", 0.2, 0.21, |i, v| i.research.tie_ratio = v),
         ("min_two_sided_turnover", 0.2, 0.19, |i, v| {
@@ -10018,6 +10030,9 @@ fn incumbent_hygiene_checks_all_six_bounds_fail_closed_and_ignores_return_gates(
         }),
         ("min_autocorr", 0.3, 0.29, |i, v| i.rank_autocorr_1d = v),
         ("max_autocorr", 0.9, 0.91, |i, v| i.rank_autocorr_1d = v),
+        ("corr_size", -0.1, -0.11, |i, v| i.research.corr_size = v),
+        ("corr_liq", -0.3, -0.31, |i, v| i.research.corr_liq = v),
+        ("corr_vol", -0.45, 0.46, |i, v| i.research.corr_vol = v),
     ];
     for (name, boundary, bad, set) in cases {
         let mut at_boundary = base.clone();
@@ -10035,6 +10050,340 @@ fn incumbent_hygiene_checks_all_six_bounds_fail_closed_and_ignores_return_gates(
             );
         }
     }
+}
+
+#[test]
+fn research_filter_corr_liq_and_corr_vol_validate_and_screen() {
+    let f = Fixture::new();
+    let s = &f.store;
+    let a = create_accepted(s, "liq_a", "close");
+    let b = create_accepted(s, "liq_b", "open");
+    let c = create_accepted(s, "liq_c", "high");
+    let d = create_accepted(s, "liq_d", "low");
+    for (fac, liq, vol) in [
+        (&a, Some(-0.2), Some(-0.3)),
+        (&b, Some(-0.5), Some(0.1)),
+        (&c, Some(0.1), Some(0.6)),
+        (&d, None, Some(0.1)),
+    ] {
+        let mut r = report(fac, "stocks");
+        r.research = Some(ResearchMetrics {
+            corr_liq: liq,
+            corr_vol: vol,
+            coverage: Some(0.9),
+            ..Default::default()
+        });
+        s.save_factor_eval(&fac.id.to_string(), &r).unwrap();
+    }
+    let spec: FactorSetFilterSpec = serde_json::from_value(serde_json::json!({
+        "include_ids": [],
+        "min_corr_liq": -0.30,
+        "max_corr_liq": 0.20,
+        "max_abs_corr_vol": 0.45
+    }))
+    .unwrap();
+    let preview = s.preview_study_factor_set(None, &spec).unwrap();
+    assert_eq!(
+        preview
+            .items
+            .iter()
+            .map(|i| i.factor_id)
+            .collect::<Vec<_>>(),
+        vec![a.id]
+    );
+    let page = s
+        .list_factors_page(&ListFactorsQuery {
+            research: spec.research.clone(),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(page.total, 1);
+    assert_eq!(page.items[0].factor.id, a.id);
+
+    // Invalid bounds across corr_liq and corr_vol.
+    for bad in [
+        ResearchFilter {
+            min_corr_liq: Some(-1.1),
+            ..Default::default()
+        },
+        ResearchFilter {
+            max_corr_liq: Some(1.1),
+            ..Default::default()
+        },
+        ResearchFilter {
+            max_abs_corr_liq: Some(-0.1),
+            ..Default::default()
+        },
+        ResearchFilter {
+            min_corr_liq: Some(0.3),
+            max_corr_liq: Some(0.1),
+            ..Default::default()
+        },
+        ResearchFilter {
+            min_corr_liq: Some(0.5),
+            max_abs_corr_liq: Some(0.2),
+            ..Default::default()
+        },
+        ResearchFilter {
+            max_corr_liq: Some(-0.5),
+            max_abs_corr_liq: Some(0.2),
+            ..Default::default()
+        },
+        ResearchFilter {
+            min_corr_vol: Some(f64::NAN),
+            ..Default::default()
+        },
+        ResearchFilter {
+            max_corr_vol: Some(f64::INFINITY),
+            ..Default::default()
+        },
+        ResearchFilter {
+            max_abs_corr_vol: Some(1.2),
+            ..Default::default()
+        },
+        ResearchFilter {
+            min_corr_vol: Some(0.4),
+            max_abs_corr_vol: Some(0.3),
+            ..Default::default()
+        },
+        ResearchFilter {
+            max_corr_vol: Some(-0.4),
+            max_abs_corr_vol: Some(0.3),
+            ..Default::default()
+        },
+    ] {
+        assert!(bad.validate().is_err(), "expected invalid: {bad:?}");
+    }
+}
+
+#[test]
+fn v33_to_v34_gru_segment_models_crud_gc_lock_and_source_spec() {
+    let dir = Fixture::empty_dir();
+    let _guard = DirGuard(dir.clone());
+    std::fs::create_dir_all(&dir).unwrap();
+    let db_path = dir.join("factors.db");
+    let mut conn = rusqlite::Connection::open(&db_path).unwrap();
+    conn.pragma_update(None, "foreign_keys", true).unwrap();
+    qsuite_storage::tasks::migrate_task_schema(&mut conn).unwrap();
+    qsuite_storage::sqlite::migrate(&mut conn, "factor", &FACTOR_MIGRATIONS[..17]).unwrap();
+    qsuite_storage::sqlite::migrate_with(&mut conn, "factor", &FACTOR_MIGRATIONS[..33], |tx, m| {
+        if m.version == 18 {
+            crate::store::convergence::converge_factor_tasks_in(tx, false)?;
+        } else if m.version == 20 {
+            crate::store::upgrade_v20::upgrade_factor_v20_in(tx)?;
+        } else if m.version == 21 {
+            crate::store::upgrade_v21::upgrade_factor_v21_in(tx)?;
+        } else if m.version == 23 {
+            crate::store::migrate_v23::apply(tx)?;
+        } else if m.version == 31 {
+            crate::store::migrate_v31::apply(tx)?;
+        }
+        Ok::<_, FactorServiceError>(())
+    })
+    .unwrap();
+    assert_eq!(factor_version(&conn), 33);
+    drop(conn);
+
+    let s = FactorService::open_pool_default(&db_path).unwrap();
+    let check_conn = rusqlite::Connection::open(&db_path).unwrap();
+    assert_eq!(factor_version(&check_conn), CURRENT_DB_VERSION);
+    drop(check_conn);
+    let study = s
+        .create_study(study_input(
+            "gru_seg_v34",
+            &[
+                StudySegmentInput {
+                    name: "s1".into(),
+                    start_date: "2020-01-02".into(),
+                    end_date: Some("2024-12-31".into()),
+                },
+                StudySegmentInput {
+                    name: "s2".into(),
+                    start_date: "2025-01-02".into(),
+                    end_date: Some("2026-12-18".into()),
+                },
+            ],
+            &[
+                binding(PhaseKind::FactorScreening, 1),
+                binding(PhaseKind::HoldoutAudit, 2),
+            ],
+        ))
+        .unwrap();
+    let base_sha = "1".repeat(64);
+    let cont_sha = "2".repeat(64);
+    let gru_cfg =
+        serde_json::to_string(&qsuite_factor_types::gru::GruTrainConfig::default()).unwrap();
+    let extra_snap = GruExtraFactorSnapshot {
+        id: Some(901),
+        name: "ext_a".into(),
+        expr_hash: "h901".into(),
+        expr_toml: "[steps]\noutput = 'close'".into(),
+        warmup_days: 0,
+    };
+    let gru_fid = 500_i64;
+    s.write_tx(|tx| -> Result<(), FactorServiceError> {
+            tx.execute(
+                "INSERT INTO factors(id, market, name, kind, expr_toml, expr_hash, canonical_hash, oriented_canonical_hash, source, created_at, updated_at)
+                 VALUES(?1, 'cn_a', 'pv_gru', 'gru', NULL, 'gru_hash_500', NULL, NULL, 'gru', '2024-01-01', '2024-01-01')",
+                [gru_fid],
+            )?;
+            tx.execute(
+                "INSERT INTO factor_gru_specs(factor_id, train_universe, train_benchmark, train_min_list_days, train_start_date, train_end_date, gru_config_json, extra_factors_json, model_blob_sha256, folds_json, oos_predicted_cells, factor_set_id)
+                 VALUES(?1, 'all-stock', '000300.SH', 0, '2020-01-02', '2024-08-30', ?2, '[]', ?3, '[]', 100, NULL)",
+                rusqlite::params![gru_fid, gru_cfg, base_sha],
+            )?;
+            tx.execute(
+                "INSERT INTO study_factors(study_id, factor_id, status, origin, added_at, updated_at)
+                 VALUES(?1, ?2, 'accepted', 'seeded', '2024-01-01', '2024-01-01')",
+                rusqlite::params![study.id, gru_fid],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    // FrozenLastFold loads base spec even on segment 2.
+    match s
+        .get_factor_source_spec_for_study_segment(gru_fid, study.id, 2)
+        .unwrap()
+    {
+        qsuite_factor_types::FactorSourceSpec::Gru {
+            model_blob_sha256, ..
+        } => assert_eq!(model_blob_sha256.as_str(), base_sha),
+        _ => panic!("expected Gru source"),
+    }
+    // Switch to RollingContinuation before holdout_audit.
+    s.update_study(
+        &study.id.to_string(),
+        UpdateStudyInput {
+            holdout_policy: Some(HoldoutCombinePolicy::RollingContinuation),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    // Standalone PV GRU without a Seg 1 eval resolves train_seg=1 from train_end_date (2024-08-30 <= 2024-12-31).
+    assert_eq!(
+        s.factor_gru_train_segment_seq(study.id, gru_fid).unwrap(),
+        Some(1)
+    );
+    // Segment 1 still loads base spec; Segment 2 returns Conflict when continuation is missing.
+    match s
+        .get_factor_source_spec_for_study_segment(gru_fid, study.id, 1)
+        .unwrap()
+    {
+        qsuite_factor_types::FactorSourceSpec::Gru {
+            model_blob_sha256, ..
+        } => assert_eq!(model_blob_sha256.as_str(), base_sha),
+        _ => panic!("expected Gru source"),
+    }
+    assert!(matches!(
+        s.get_factor_source_spec_for_study_segment(gru_fid, study.id, 2),
+        Err(FactorServiceError::Conflict(_))
+    ));
+    // Save continuation record -> GC protects cont_sha, source spec loads cont_sha + extra_factors, and holdout_policy is locked.
+    let rec = SegmentGruModelRecord {
+        factor_id: gru_fid,
+        study_id: study.id,
+        segment_seq: 2,
+        extra_factors: vec![extra_snap.clone()],
+        model_blob_sha256: cont_sha.clone(),
+        folds: vec![],
+        oos_predicted_cells: 42,
+        created_at: String::new(),
+    };
+    s.save_segment_gru_model(&rec).unwrap();
+    let loaded = s
+        .get_segment_gru_model(gru_fid, study.id, 2)
+        .unwrap()
+        .unwrap();
+    assert_eq!(loaded.model_blob_sha256, cont_sha);
+    assert_eq!(loaded.extra_factors.len(), 1);
+    assert!(
+        s.latest_segment_gru_model_up_to(gru_fid, study.id, 2)
+            .unwrap()
+            .is_some()
+    );
+    assert!(s.active_model_blob_hashes().unwrap().contains(&cont_sha));
+    match s
+        .list_factor_source_specs_for_study_segment(&[gru_fid], study.id, 2)
+        .unwrap()
+        .get(&gru_fid)
+        .unwrap()
+    {
+        qsuite_factor_types::FactorSourceSpec::Gru {
+            model_blob_sha256,
+            extra_factors,
+            ..
+        } => {
+            assert_eq!(model_blob_sha256.as_str(), cont_sha);
+            assert_eq!(extra_factors.len(), 1);
+        }
+        _ => panic!("expected Gru source"),
+    }
+    // Even if a study_segment_eval exists only on segment 2, train_seg stays 1!
+    s.write_tx(|tx| -> Result<(), FactorServiceError> {
+        tx.execute(
+            "INSERT INTO factor_evals(factor_id,eval_config_hash,data_latest_date,start_date,end_date,trading_days,universe,benchmark,min_list_days,neutralize,exec_price,truncation,decay,booksize,ic_horizon,param_overrides_json,ic_periods,excess_pnl,total_excess_return,ann_excess_return,ann_raw_return,max_drawdown,max_dd_days,win_days_ratio,avg_long_count,avg_pool_count,limit_up_blocked_count,limit_up_blocked_ratio,limit_down_blocked_count,suspended_blocked_count,detail_json,evaluated_at)
+             VALUES(?1,'eh2','2026-12-18','2025-01-02','2025-06-01',10,'all-stock','000300.SH',0,'none','open',0.08,0,1.0,5,'{}',10,0,0,0,0,0,0,0.5,5,10,0,0,0,0,'{}','2025-06-02')",
+            [gru_fid],
+        )?;
+        let eval_id = tx.last_insert_rowid();
+        tx.execute(
+            "INSERT INTO study_segment_evals(study_id, factor_id, segment_seq, eval_id) VALUES(?1, ?2, 2, ?3)",
+            rusqlite::params![study.id, gru_fid, eval_id],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(
+        s.factor_gru_train_segment_seq(study.id, gru_fid).unwrap(),
+        Some(1)
+    );
+    // Cover fallback via study_segment_evals excluding factor_gru_segment_models when train_end_date is empty.
+    s.write_tx(|tx| -> Result<(), FactorServiceError> {
+        tx.execute(
+            "UPDATE factor_gru_specs SET train_end_date = '' WHERE factor_id = ?1",
+            [gru_fid],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(
+        s.factor_gru_train_segment_seq(study.id, gru_fid).unwrap(),
+        None
+    );
+    // Cover from_run branch via accepted gru_mining_attempts.
+    s.write_tx(|tx| -> Result<(), FactorServiceError> {
+        tx.execute(
+            "INSERT INTO tasks(task_id, kind, title, priority, status, created_at, enqueued_at, updated_at)
+             VALUES(9001, 'gru', 'g', 10, 'completed', '2024-01-01', '2024-01-01', '2024-01-01')",
+            [],
+        )?;
+        tx.execute(
+            "INSERT INTO gru_mining_runs(task_id, study_id, segment_seq, config_hash, config_toml, trials_total, total_accepted)
+             VALUES(9001, ?1, 1, 'cfg_h', '', 1, 1)",
+            [study.id],
+        )?;
+        tx.execute(
+            "INSERT INTO gru_mining_attempts(run_id, trial_index, factor_id, spec_hash, candidate_json, outcome, diagnostic_json, elapsed_ms, created_at)
+             VALUES(9001, 0, ?1, 'sp_h', '{}', 'accepted', '{}', 1, '2024-01-01')",
+            [gru_fid],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(
+        s.factor_gru_train_segment_seq(study.id, gru_fid).unwrap(),
+        Some(1)
+    );
+    assert!(matches!(
+        s.update_study(
+            &study.id.to_string(),
+            UpdateStudyInput {
+                holdout_policy: Some(HoldoutCombinePolicy::FrozenLastFold),
+                ..Default::default()
+            },
+        ),
+        Err(FactorServiceError::StudyBoundaryViolation(_))
+    ));
 }
 
 impl FactorService {
@@ -12883,6 +13232,8 @@ mod top5_screen {
         db.execute_batch(
             "DROP TRIGGER trg_factors_invalidate_top5_screens;
              DROP TABLE factor_top5_screens;
+             DROP INDEX IF EXISTS idx_factor_gru_seg_models_blob;
+             DROP TABLE IF EXISTS factor_gru_segment_models;
              DELETE FROM schema_migrations WHERE namespace='factor' AND version>=32;",
         )
         .unwrap();

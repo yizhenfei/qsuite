@@ -595,8 +595,7 @@ impl FactorService {
         let accepted_gru_count: usize = tx.query_row(
             "SELECT count(*) FROM study_factors sf
              JOIN factors f ON f.id=sf.factor_id
-             JOIN factor_gru_specs g ON g.factor_id=f.id
-             WHERE sf.study_id=? AND sf.status='accepted' AND f.kind='gru' AND g.factor_set_id IS NOT NULL",
+             WHERE sf.study_id=? AND sf.status='accepted' AND f.kind='gru'",
             [study.id],
             |r| r.get(0),
         )?;
@@ -716,16 +715,7 @@ impl FactorService {
                  JOIN study_segment_evals sse
                    ON sse.study_id = sf.study_id AND sse.factor_id = f.id AND sse.segment_seq = ?2
                  WHERE sf.study_id = ?1 AND sf.status = 'accepted'
-                   AND (
-                       f.kind IN ('lgbm', 'linear')
-                       OR (
-                           f.kind = 'gru'
-                           AND EXISTS (
-                               SELECT 1 FROM factor_gru_specs g
-                               WHERE g.factor_id = f.id AND g.factor_set_id IS NOT NULL
-                           )
-                       )
-                   )",
+                   AND f.kind IN ('lgbm', 'linear', 'gru')",
                 params![study.id, seq],
                 |r| r.get(0),
             )?;
@@ -734,16 +724,7 @@ impl FactorService {
                  FROM study_factors sf
                  JOIN factors f ON f.id = sf.factor_id
                  WHERE sf.study_id = ?1 AND sf.status = 'accepted'
-                   AND (
-                       f.kind = 'expr'
-                       OR (
-                           f.kind = 'gru'
-                           AND NOT EXISTS (
-                               SELECT 1 FROM factor_gru_specs g
-                               WHERE g.factor_id = f.id AND g.factor_set_id IS NOT NULL
-                           )
-                       )
-                   )",
+                   AND f.kind = 'expr'",
                 [study.id],
                 |r| r.get(0),
             )?;
@@ -754,16 +735,7 @@ impl FactorService {
                  JOIN study_segment_evals sse
                    ON sse.study_id = sf.study_id AND sse.factor_id = f.id AND sse.segment_seq = ?2
                  WHERE sf.study_id = ?1 AND sf.status = 'accepted'
-                   AND (
-                       f.kind = 'expr'
-                       OR (
-                           f.kind = 'gru'
-                           AND NOT EXISTS (
-                               SELECT 1 FROM factor_gru_specs g
-                               WHERE g.factor_id = f.id AND g.factor_set_id IS NOT NULL
-                           )
-                       )
-                   )",
+                   AND f.kind = 'expr'",
                 params![study.id, seq],
                 |r| r.get(0),
             )?;
@@ -1063,7 +1035,8 @@ impl FactorService {
         }
         if input.holdout_policy.is_some_and(|v| v != s.holdout_policy) {
             let has_seg_models: bool = tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM factor_combine_segment_models WHERE study_id=?1)",
+                "SELECT EXISTS(SELECT 1 FROM factor_combine_segment_models WHERE study_id=?1)
+                     OR EXISTS(SELECT 1 FROM factor_gru_segment_models WHERE study_id=?1)",
                 [id],
                 |r| r.get(0),
             )?;

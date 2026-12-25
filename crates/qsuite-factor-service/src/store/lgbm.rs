@@ -119,6 +119,7 @@ pub fn active_model_blob_hashes_in(conn: &Connection) -> Result<BTreeSet<String>
         "factor_combine_segment_models",
         "factor_lgbm_specs",
         "factor_gru_specs",
+        "factor_gru_segment_models",
     ] {
         let has_col = conn
             .prepare(&format!(

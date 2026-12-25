@@ -480,6 +480,7 @@ fn gru_reuses_validated_window_and_rejects_corrupt_attachment() {
         pred_start: fixture.dates[9],
         pred_end: fixture.dates[59],
         best_epoch: 1,
+        active_extra_indices: None,
         safetensors_bytes: model.to_bytes().unwrap(),
     }])
     .unwrap();

@@ -161,11 +161,11 @@ CREATE UNIQUE INDEX idx_backtest_runs_unique_source
 
 ### 4.2 `factor` 命名空间查询扩展（保持 `CURRENT_DB_VERSION = 26`）
 
-1. **`enqueue_segment_eval_in` 统一覆盖 `LGBM`、`Linear` 与课题合成 `GRU`**：
-   同时选取 `f.kind IN ('lgbm', 'linear')` 与 `f.kind = 'gru' AND EXISTS (SELECT 1 FROM factor_gru_specs g WHERE g.factor_id = f.id AND g.factor_set_id IS NOT NULL)` 的 `accepted` 模型入队 `study_segment_eval_tasks`。
-2. **`GET /api/factors` 新增可选 `signal_role` 过滤参数（`models` | `factors`）**：
-   - `models`：`f.kind IN ('lgbm', 'linear') OR (f.kind = 'gru' AND EXISTS (SELECT 1 FROM factor_gru_specs g WHERE g.factor_id = f.id AND g.factor_set_id IS NOT NULL))`；
-   - `factors`：`f.kind = 'expr' OR (f.kind = 'gru' AND NOT EXISTS (SELECT 1 FROM factor_gru_specs g WHERE g.factor_id = f.id AND g.factor_set_id IS NOT NULL))`。
+1. **`enqueue_segment_eval_in` 统一覆盖全部可训练模型（`LGBM` / `Linear` / 全部 `GRU`）**：
+   自 `factor` Migration `v34` 起，全部已采纳 `f.kind IN ('lgbm', 'linear', 'gru')`（含绑定因子集的 combo GRU 与 `factor_set_id IS NULL` 的独立 PV GRU）统一归入 `SegmentEval`（在 `RollingContinuation` 下自动触发跨样本段因果滚动重训）并计入 `accepted_gru_count` / `evaluated_model_count`。
+2. **`GET /api/factors` 的 `signal_role` 过滤口径（`models` | `factors`）与执行边界 `1:1` 对齐**：
+   - `models`：`f.kind IN ('lgbm', 'linear', 'gru')`；
+   - `factors`：`f.kind = 'expr'`。
 3. **`StudyDetail` 补充 `complete_warnings` 与 `holdout_eval_status`**：
    在末段 `active` 课题下输出非阻断完成提示（在途任务、未执行样本外回测、未补齐样本外信号评测）及全课题已采纳模型/单因子评测完备度计数。
 

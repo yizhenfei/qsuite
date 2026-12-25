@@ -251,6 +251,29 @@ impl GruTrainConfig {
         Ok(())
     }
 
+    pub fn spec_hash_with_slices(
+        &self,
+        extra_hashes: &[&str],
+        slices: &[GruSlice],
+        eval: &EvalConfig,
+        resolved_end: TradeDate,
+        data_latest_date: TradeDate,
+        manifest_id: &str,
+    ) -> Result<String, GruTypeError> {
+        let base_hash = self.spec_hash(
+            extra_hashes,
+            eval,
+            resolved_end,
+            data_latest_date,
+            manifest_id,
+        )?;
+        if slices.is_empty() {
+            return Ok(base_hash);
+        }
+        let bytes = serde_json::to_vec(&("gru_v3_sliced", base_hash, slices))?;
+        Ok(sha256(&bytes))
+    }
+
     pub fn spec_hash(
         &self,
         extra_hashes: &[&str],
@@ -307,9 +330,18 @@ pub struct GruSeedSummary {
     pub best_valid_loss: Option<f64>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GruSlice {
+    pub slice_seq: usize,
+    pub effective_date: TradeDate,
+    pub extra_indices: Vec<u16>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GruFoldSummary {
     pub fold_index: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slice_seq: Option<usize>,
     pub train_start: TradeDate,
     pub train_end: TradeDate,
     pub valid_start: Option<TradeDate>,
@@ -331,6 +363,7 @@ pub struct GruModelEntry {
     pub pred_start: TradeDate,
     pub pred_end: TradeDate,
     pub best_epoch: usize,
+    pub active_extra_indices: Option<Vec<u16>>,
     pub safetensors_bytes: Vec<u8>,
 }
 
@@ -342,6 +375,8 @@ pub struct GruModelHeaderEntry {
     pub pred_start: TradeDate,
     pub pred_end: TradeDate,
     pub best_epoch: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_extra_indices: Option<Vec<u16>>,
     pub offset: u64,
     pub len: u64,
     pub sha256: String,
@@ -431,6 +466,12 @@ fn parse_v2_header(bytes: &[u8]) -> Result<(Vec<GruModelHeaderEntry>, usize, usi
         }
         if !is_hex_sha256(&entry.sha256) {
             return Err(GruTypeError::InvalidBlob("invalid v2 entry sha256"));
+        }
+        if let Some(indices) = &entry.active_extra_indices {
+            let mut uniq = std::collections::BTreeSet::new();
+            if indices.iter().any(|&idx| !uniq.insert(idx)) {
+                return Err(GruTypeError::InvalidBlob("duplicate active_extra_indices"));
+            }
         }
         cursor = cursor
             .checked_add(entry.len)
@@ -536,6 +577,7 @@ fn decode_v1_gru_models(bytes: &[u8]) -> Result<Vec<GruModelEntry>, GruTypeError
             pred_start,
             pred_end,
             best_epoch,
+            active_extra_indices: None,
             safetensors_bytes,
         });
     }
@@ -571,12 +613,19 @@ pub fn encode_gru_models_blob(models: &[GruModelEntry]) -> Result<Vec<u8>, GruTy
         if next > MAX_GRU_TOTAL_BYTES as u64 {
             return Err(GruTypeError::InvalidBlob("GRU payload exceeds limit"));
         }
+        if let Some(indices) = &model.active_extra_indices {
+            let mut uniq = std::collections::BTreeSet::new();
+            if indices.iter().any(|&idx| !uniq.insert(idx)) {
+                return Err(GruTypeError::InvalidBlob("duplicate active_extra_indices"));
+            }
+        }
         headers.push(GruModelHeaderEntry {
             fold_index: model.fold_index,
             seed: model.seed,
             pred_start: model.pred_start,
             pred_end: model.pred_end,
             best_epoch: model.best_epoch,
+            active_extra_indices: model.active_extra_indices.clone(),
             offset,
             len: len as u64,
             sha256: sha256(&model.safetensors_bytes),
@@ -616,6 +665,7 @@ pub fn inspect_gru_models_header(bytes: &[u8]) -> Result<Vec<GruModelHeaderEntry
                 pred_start: m.pred_start,
                 pred_end: m.pred_end,
                 best_epoch: m.best_epoch,
+                active_extra_indices: None,
                 offset,
                 len,
                 sha256: sha256(&m.safetensors_bytes),
@@ -671,6 +721,7 @@ pub fn decode_gru_models_blob(bytes: &[u8]) -> Result<Vec<GruModelEntry>, GruTyp
                 pred_start: entry.pred_start,
                 pred_end: entry.pred_end,
                 best_epoch: entry.best_epoch,
+                active_extra_indices: entry.active_extra_indices,
                 safetensors_bytes: slice.to_vec(),
             });
         }
@@ -1075,6 +1126,7 @@ mod contract_tests {
             pred_start: "2025-01-02".parse().unwrap(),
             pred_end: "2025-02-03".parse().unwrap(),
             best_epoch: 4,
+            active_extra_indices: None,
             safetensors_bytes: (0..=255).collect(),
         };
         let models = [entry.clone(), GruModelEntry { seed: 43, ..entry }];
@@ -1143,6 +1195,38 @@ mod contract_tests {
         gapped.extend_from_slice(&blob[12 + hlen..]);
         assert!(inspect_gru_models_header(&gapped).is_err());
         assert!(decode_gru_models_blob(&gapped).is_err());
+
+        // active_extra_indices round-trips cleanly and rejects duplicates.
+        let sliced = [
+            GruModelEntry {
+                fold_index: 0,
+                seed: 42,
+                pred_start: "2025-01-02".parse().unwrap(),
+                pred_end: "2025-01-31".parse().unwrap(),
+                best_epoch: 2,
+                active_extra_indices: Some(vec![0, 2]),
+                safetensors_bytes: (0..64).collect(),
+            },
+            GruModelEntry {
+                fold_index: 1,
+                seed: 42,
+                pred_start: "2025-02-01".parse().unwrap(),
+                pred_end: "2025-02-28".parse().unwrap(),
+                best_epoch: 3,
+                active_extra_indices: Some(vec![1]),
+                safetensors_bytes: (64..128).collect(),
+            },
+        ];
+        let sliced_blob = encode_gru_models_blob(&sliced).unwrap();
+        assert_eq!(decode_gru_models_blob(&sliced_blob).unwrap(), sliced);
+        let sliced_headers = inspect_gru_models_header(&sliced_blob).unwrap();
+        assert_eq!(sliced_headers[0].active_extra_indices, Some(vec![0, 2]));
+        assert_eq!(sliced_headers[1].active_extra_indices, Some(vec![1]));
+        let dup_entry = [GruModelEntry {
+            active_extra_indices: Some(vec![1, 1]),
+            ..sliced[0].clone()
+        }];
+        assert!(encode_gru_models_blob(&dup_entry).is_err());
     }
     #[test]
     fn validate_and_hash_training_specs() {
