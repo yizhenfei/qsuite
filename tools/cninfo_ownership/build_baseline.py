@@ -7,6 +7,8 @@ import concurrent.futures
 import csv
 import hashlib
 import json
+import sys
+import time
 from collections import Counter
 from collections.abc import Iterator
 from dataclasses import dataclass
@@ -33,6 +35,7 @@ from schema import (
 )
 
 LOW_CONFIDENCE_THRESHOLD = 0.85
+MIN_APPLY_CONFIDENCE = 0.70
 GENERIC_CONTROLLER_NAMES = frozenset(
     {
         "自然人",
@@ -148,8 +151,6 @@ def merge_security_observations(
         if obs.event_status == "non_transitioning":
             audit.append(_audit_row(obs, "ignored_non_transitioning"))
             continue
-        if obs.event_status == "completed":
-            has_seen_notice = True
         if obs.confidence < LOW_CONFIDENCE_THRESHOLD:
             review.append(
                 {
@@ -163,6 +164,15 @@ def merge_security_observations(
                     "cninfo_url": obs.cninfo_url,
                 }
             )
+        if obs.confidence < MIN_APPLY_CONFIDENCE or (
+            obs.source.endswith("_l2")
+            and obs.ownership_type == "other"
+            and obs.confidence < LOW_CONFIDENCE_THRESHOLD
+        ):
+            audit.append(_audit_row(obs, "ignored_low_confidence"))
+            continue
+        if obs.event_status == "completed":
+            has_seen_notice = True
         if current_eff is not None and obs.effective_as_of < current_eff:
             audit.append(_audit_row(obs, "ignored_stale_effective_date"))
             continue
@@ -488,13 +498,20 @@ def build_baseline_from_corpus(
                 excerpt=cand.excerpt,
             )
 
+        total_llm = len(llm_candidates)
+        llm_done = 0
+        llm_ok = 0
+        llm_err = 0
+        llm_started = time.monotonic()
         with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, llm_workers)) as pool:
             futs = {pool.submit(_run_llm, c): c for c in llm_candidates}
             for fut in concurrent.futures.as_completed(futs):
                 cand = futs[fut]
+                llm_done += 1
                 try:
                     obs = fut.result()
                 except Exception as exc:
+                    llm_err += 1
                     counters["unmatched"] += 1
                     review.append(
                         {
@@ -505,9 +522,18 @@ def build_baseline_from_corpus(
                             "cninfo_url": cand.cninfo_url,
                         }
                     )
-                    continue
-                counters["l2_matched"] += 1
-                obs_by_stock.setdefault(cand.security_id, []).append(obs)
+                else:
+                    llm_ok += 1
+                    counters["l2_matched"] += 1
+                    obs_by_stock.setdefault(cand.security_id, []).append(obs)
+                if llm_done % 200 == 0 or llm_done == total_llm:
+                    elapsed = time.monotonic() - llm_started
+                    print(
+                        f"[llm] done={llm_done}/{total_llm} ok={llm_ok} "
+                        f"err={llm_err} elapsed={elapsed:.0f}s",
+                        file=sys.stderr,
+                        flush=True,
+                    )
 
     by_stock: dict[str, list[Interval]] = {}
     audit_rows: list[dict[str, object]] = []

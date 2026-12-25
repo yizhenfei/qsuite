@@ -1072,3 +1072,56 @@ def test_sse_multipage_table_and_reverse_prose() -> None:
     assert obs_sipg is not None
     assert obs_sipg.ownership_type == "local_soe"
     assert obs_sipg.controller_name == "上海市国有资产监督管理委员会"
+
+
+def test_low_confidence_l2_is_ignored_without_overwriting_state() -> None:
+    obs = [
+        OwnershipObservation(
+            security_id="600019.SH",
+            ann_date="2020-04-20",
+            effective_as_of="2019-12-31",
+            ownership_type="central_soe",
+            controller_name="国务院国资委",
+            source="annual_report_l1",
+            event_status="snapshot",
+            changed_in_period=False,
+            confidence=0.95,
+            cninfo_url="u1",
+            evidence_excerpt="e1",
+        ),
+        OwnershipObservation(
+            security_id="600019.SH",
+            ann_date="2021-04-20",
+            effective_as_of="2020-12-31",
+            ownership_type="other",
+            controller_name="",
+            source="annual_report_l2",
+            event_status="snapshot",
+            changed_in_period=None,
+            confidence=0.25,
+            cninfo_url="u2",
+            evidence_excerpt="e2",
+        ),
+        OwnershipObservation(
+            security_id="600019.SH",
+            ann_date="2022-04-20",
+            effective_as_of="2021-12-31",
+            ownership_type="other",
+            controller_name="未知",
+            source="annual_report_l2",
+            event_status="snapshot",
+            changed_in_period=None,
+            confidence=0.75,
+            cninfo_url="u3",
+            evidence_excerpt="e3",
+        ),
+    ]
+    intervals, audit, review = merge_security_observations("600019.SH", "2000-12-12", obs)
+    assert len(intervals) == 1
+    assert intervals[0].ownership_type == "central_soe"
+    assert [a["disposition"] for a in audit] == [
+        "applied_initial",
+        "ignored_low_confidence",
+        "ignored_low_confidence",
+    ]
+    assert [r["reason"] for r in review] == ["low_confidence", "low_confidence"]
