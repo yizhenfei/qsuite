@@ -509,6 +509,11 @@ impl Dispatch {
                     count_new = false;
                     fits_bytes = input.bytes;
                 }
+                // Leave room for the next foreground stream and its replies
+                // even if this speculative request has a large expression list.
+                if self.prefetch {
+                    fits_bytes = fits_bytes.saturating_add(scheduler::STREAM_BUFFER_WATERMARK);
+                }
                 if scheduler.fits(self.workload, fits_bytes, count_new) {
                     scheduler.submit(
                         ComputeBatch {

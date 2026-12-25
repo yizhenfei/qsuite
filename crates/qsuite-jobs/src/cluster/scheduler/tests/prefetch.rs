@@ -97,3 +97,35 @@ fn prefetch_skips_cancelled_tasks_and_isolates_cache_failures() {
     }
     assert_eq!((current, attempts), (2, 1));
 }
+
+#[tokio::test]
+async fn prefetch_leaves_foreground_buffer_space_without_waiting_for_admission() {
+    let (_dir, c) = cluster();
+    let (id, mut backend) = task_backend(&c);
+    let mut current = batch(id, 900, Arc::new(Input::new(seeds(1), None).unwrap()));
+    current.bytes = STREAM_BUFFER_WATERMARK;
+    c.scheduler
+        .lock()
+        .unwrap()
+        .submit(current, TaskPriority::Normal);
+    let stop = Arc::new(AtomicBool::new(false));
+    let run = tokio::task::spawn_blocking({
+        let stop = stop.clone();
+        move || {
+            let mut result = None;
+            backend.with_prefetch(&stop, &mut |_| true, &mut |next, cancel| {
+                result = Some(next.execute_request(seeds(1), cancel));
+            });
+            result
+        }
+    });
+    let outcome = timeout(Duration::from_secs(5), run).await;
+    stop.store(true, Ordering::Release);
+    assert!(matches!(
+        outcome.unwrap().unwrap(),
+        Some(Err(ProtoError::Cancelled))
+    ));
+    let scheduler = c.scheduler.lock().unwrap();
+    assert_eq!(scheduler.batches.len(), 1);
+    assert!(scheduler.fits(WorkloadId::SeedRun(id), STREAM_BUFFER_WATERMARK, true));
+}

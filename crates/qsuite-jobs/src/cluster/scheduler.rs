@@ -1294,7 +1294,11 @@ impl ComputeScheduler {
             .batches
             .values()
             .filter_map(|b| {
-                if b.backpressure_paused || b.hard_error.is_some() || !b.active.is_empty() {
+                if b.prefetch
+                    || b.backpressure_paused
+                    || b.hard_error.is_some()
+                    || !b.active.is_empty()
+                {
                     return None;
                 }
                 let since = b.wait_started_at?;
@@ -1430,12 +1434,9 @@ impl ComputeScheduler {
             let can_admit = |id: u64, budget: NodeBudget| {
                 budget.now_fits()
                     && rejected(id).is_none()
-                    && reserved_for_starving.get(&id).is_none_or(|&owner| {
-                        owner == bid
-                            || (!b.prefetch
-                                && self.batches[&owner].prefetch
-                                && self.batches[&owner].task_id == b.task_id)
-                    })
+                    && reserved_for_starving
+                        .get(&id)
+                        .is_none_or(|&owner| owner == bid)
             };
             // Unrelated long requests can keep a retained node's refill window
             // closed despite enough free memory. Keep bursts concentrated while

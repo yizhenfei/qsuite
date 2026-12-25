@@ -55,6 +55,18 @@ impl Progress<'_> {
         (self.notify)(ROLLING_STAGE, done, self.total)
     }
 
+    fn complete_window(&mut self, selected: Vec<i64>) -> Result<()> {
+        let mut done = self
+            .state
+            .current
+            .take()
+            .ok_or_else(|| invalid("missing completed rolling window"))?;
+        done.selected = selected;
+        self.state.completed.push(done);
+        self.state.position = None;
+        self.save("", true)
+    }
+
     fn evaluation(&mut self, label: &str, done: usize, total: usize) -> Result<()> {
         // On recovery, cached evaluation rows are read before continuing the
         // selection pass. Don't replace a later stage with cache-read counters.
@@ -280,7 +292,7 @@ impl Plan<'_> {
         required: &HashSet<i64>,
         progress: &mut Progress<'_>,
         next: Option<(TradeDate, RollingSliceScope<'_>)>,
-    ) -> Result<Vec<i64>> {
+    ) -> Result<()> {
         let compilation_reused =
             refresh_compiled(&mut self.compiled, candidates, self.spec, self.stop)?;
         let compiled = &self.compiled;
@@ -324,7 +336,7 @@ impl Plan<'_> {
         let mut correlation = Duration::ZERO;
         let mut waves = 0;
         let mut select = |backend: &mut dyn KernelBackend| {
-            selection.select(
+            let selected = selection.select(
                 position.as_ref().map(|p| (p, saved_ids.as_slice())),
                 |wave, kept, limit| {
                     let started = Instant::now();
@@ -345,7 +357,12 @@ impl Plan<'_> {
                     waves += usize::from(self.spec.max_abs_rank_corr.is_some());
                     progress.wave(cursor, ids, ranked.len())
                 },
-            )
+            )?;
+            let count = selected.len();
+            // Persist the ordered boundary as soon as selection finishes,
+            // even if the independent fill for the next window is still running.
+            progress.complete_window(selected)?;
+            Ok::<_, FactorServiceError>(count)
         };
         let selected = if let Some((start, scope)) = next
             && self.spec.max_abs_rank_corr.is_some()
@@ -380,7 +397,7 @@ impl Plan<'_> {
             screened = stats.screened,
             evaluated = stats.evaluated,
             qualified = ranked.len(),
-            selected = selected.len(),
+            selected,
             waves,
             evaluation_and_ranking_ms = evaluation_elapsed.as_millis(),
             same_window_wait_ms = stats.wait.as_millis(),
@@ -389,7 +406,7 @@ impl Plan<'_> {
             correlation_ms = correlation.as_millis(),
             "rolling factor selection completed"
         );
-        Ok(selected)
+        Ok(())
     }
 }
 
@@ -569,7 +586,7 @@ pub(super) fn build_rolling_slices_with_backend(
                             .flat_map(|s| s.factor_ids.iter().copied()),
                     );
                 }
-                let ids = plan.run_window(
+                plan.run_window(
                     backend,
                     &prepared,
                     &candidates,
@@ -580,16 +597,9 @@ pub(super) fn build_rolling_slices_with_backend(
                         .get(idx + 1)
                         .map(|&(_, start, end, _)| (start, scope(end))),
                 )?;
-                tracker.current()?.selected = ids;
+            } else {
+                tracker.complete_window(Vec::new())?;
             }
-            let done = tracker
-                .state
-                .current
-                .take()
-                .ok_or_else(|| invalid("missing completed rolling window"))?;
-            tracker.state.completed.push(done);
-            tracker.state.position = None;
-            tracker.save("", true)?;
         }
         let done = &tracker.state.completed[idx];
         if let Some(hash) = &done.eval_config_hash {
