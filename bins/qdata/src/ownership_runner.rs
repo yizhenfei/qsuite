@@ -52,9 +52,10 @@ fn run_build(
     session.commit(manifest)?;
     writeln!(
         out,
-        "command=build dataset=ownership baseline_rows={} snapshots_applied={} overrides_applied={} blank_skipped={} rows={}",
+        "command=build dataset=ownership baseline_rows={} snapshots_applied={} ipo_anchored={} overrides_applied={} blank_skipped={} rows={}",
         report.baseline_rows,
         report.snapshots_applied,
+        report.ipo_anchored,
         report.overrides_applied,
         report.blank_skipped,
         report.output_rows
@@ -243,7 +244,9 @@ mod tests {
         )
         .unwrap();
         assert!(handled);
-        assert!(String::from_utf8_lossy(&out).contains("dataset=ownership"));
+        let build_out = String::from_utf8_lossy(&out);
+        assert!(build_out.contains("dataset=ownership"));
+        assert!(build_out.contains("ipo_anchored=0"));
 
         out.clear();
         let handled = try_run(

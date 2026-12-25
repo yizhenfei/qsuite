@@ -1125,3 +1125,73 @@ def test_low_confidence_l2_is_ignored_without_overwriting_state() -> None:
         "ignored_low_confidence",
     ]
     assert [r["reason"] for r in review] == ["low_confidence", "low_confidence"]
+
+
+def test_backfill_recent_ipos_in_build_baseline(tmp_path: Path) -> None:
+    ar_dir = tmp_path / "annual_reports"
+    ar_dir.mkdir()
+    pq.write_table(
+        pa.Table.from_pylist(
+            [
+                {
+                    "security_id": "600519.SH",
+                    "report_year": 2023,
+                    "ann_date": date(2024, 4, 3),
+                    "announcement_id": "m1",
+                    "title": "2023年年度报告",
+                    "is_revision": False,
+                    "cninfo_url": "u",
+                    "pdf_sha256": "0" * 64,
+                    "page_count": 1,
+                    "extract_status": "ok",
+                    "pages_text": [
+                        "(二) 实际控制人情况\n1 法人\n√适用 □不适用\n"
+                        "名称 贵州省人民政府国有资产监督管理委员会\n"
+                        "4 报告期内公司控制权发生变更的情况说明\n□适用 √不适用"
+                    ],
+                }
+            ],
+            schema=ANNUAL_REPORT_SCHEMA,
+        ),
+        ar_dir / "2023.parquet",
+    )
+    snap_dir = tmp_path / "2026-12-25"
+    snap_dir.mkdir()
+    (snap_dir / "status=L.json").write_text(
+        json.dumps(
+            {
+                "data": {
+                    "fields": ["ts_code", "act_name", "act_ent_type"],
+                    "items": [
+                        ["600519.SH", "其他误报", "民营企业"],
+                        ["605901.SH", "李四", "民营企业"],
+                        ["600999.SH", "老股", "地方国有企业"],
+                    ],
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    out_dir = tmp_path / "out"
+    meta = build_baseline_from_corpus(
+        corpus_dir=tmp_path,
+        list_dates={
+            "600519.SH": "2001-08-27",
+            "605901.SH": "2026-06-15",
+            "600999.SH": "2005-01-01",
+        },
+        out_dir=out_dir,
+        tushare_snapshot_path=snap_dir,
+    )
+    assert meta["ipo_backfilled"] == 1
+    assert meta["securities"] == 2
+    assert meta["by_type"] == {"local_soe": 1, "private": 1}
+    rows = {r["security_id"]: r for r in pq.read_table(out_dir / "baseline.parquet").to_pylist()}
+    assert rows["600519.SH"]["ownership_type"] == "local_soe"
+    assert rows["605901.SH"]["in_date"] == date(2026, 6, 15)
+    assert "600999.SH" not in rows
+    audit = pq.read_table(out_dir / "evidence_audit.parquet").to_pylist()
+    assert any(
+        r["source"] == "tushare_ipo_backfill" and r["security_id"] == "605901.SH"
+        for r in audit
+    )

@@ -7,6 +7,7 @@ import concurrent.futures
 import csv
 import hashlib
 import json
+import re
 import sys
 import time
 from collections import Counter
@@ -36,6 +37,8 @@ from schema import (
 
 LOW_CONFIDENCE_THRESHOLD = 0.85
 MIN_APPLY_CONFIDENCE = 0.70
+IPO_ANCHOR_MAX_LAG_DAYS = 365
+ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 GENERIC_CONTROLLER_NAMES = frozenset(
     {
         "自然人",
@@ -319,6 +322,55 @@ def _iter_tushare_items(tushare_snapshot_path: Path) -> Iterator[tuple[str, str 
             yield sec_id, ts_type, ts_name
 
 
+def _infer_snapshot_date(tushare_snapshot_path: Path, explicit: str | None = None) -> date:
+    if explicit:
+        return date.fromisoformat(explicit)
+    if ISO_DATE_RE.match(tushare_snapshot_path.name):
+        return date.fromisoformat(tushare_snapshot_path.name)
+    return date.today()
+
+
+def backfill_recent_ipos(
+    by_stock: dict[str, list[Interval]],
+    list_dates: dict[str, str],
+    tushare_snapshot_path: Path,
+    snapshot_date: date,
+) -> tuple[int, list[dict[str, object]]]:
+    """Anchors recent IPOs absent from the annual-report corpus to max(start_floor, list_date)."""
+    backfilled = 0
+    audit_rows: list[dict[str, object]] = []
+    seen: set[str] = set()
+    for sec_id, ts_type, ts_name in _iter_tushare_items(tushare_snapshot_path):
+        if sec_id in by_stock or sec_id in seen or ts_type is None:
+            continue
+        ld = list_dates.get(sec_id)
+        if not ld:
+            continue
+        seen.add(sec_id)
+        lag_days = (snapshot_date - _parse_date(ld)).days
+        if not (0 <= lag_days <= IPO_ANCHOR_MAX_LAG_DAYS):
+            continue
+        in_date = max(SECURITY_OWNERSHIP_START_DATE, ld)
+        ctrl = "" if ts_type == "no_controller" else (ts_name or "未披露")
+        by_stock[sec_id] = [Interval(sec_id, in_date, None, ts_type, ctrl)]
+        backfilled += 1
+        audit_rows.append(
+            {
+                "security_id": sec_id,
+                "in_date": snapshot_date,
+                "effective_as_of": _parse_date(in_date),
+                "ownership_type": ts_type,
+                "controller_name": ctrl,
+                "source": "tushare_ipo_backfill",
+                "confidence": 0.95,
+                "cninfo_url": "",
+                "evidence_excerpt": f"tushare_ipo_backfill list_date={ld} lag={lag_days}d",
+                "disposition": "applied_ipo_backfill",
+            }
+        )
+    return backfilled, audit_rows
+
+
 def reconcile_with_tushare(
     by_stock: dict[str, list[Interval]],
     tushare_snapshot_path: Path,
@@ -353,6 +405,7 @@ def build_baseline_from_corpus(
     out_dir: Path,
     overrides_path: Path | None = None,
     tushare_snapshot_path: Path | None = None,
+    tushare_snapshot_date: str | None = None,
     llm: LlmExtractor | None = None,
     allow_shards: bool = False,
     llm_workers: int = 8,
@@ -548,14 +601,23 @@ def build_baseline_from_corpus(
         intervals, audit, rev = merge_security_observations(sec_id, ld, obs_list)
         if intervals:
             by_stock[sec_id] = intervals
-            by_type[intervals[-1].ownership_type] += 1
         audit_rows.extend(audit)
         review.extend(rev)
 
+    ipo_backfilled = 0
+    if tushare_snapshot_path is not None:
+        snap_date = _infer_snapshot_date(tushare_snapshot_path, tushare_snapshot_date)
+        ipo_backfilled, bf_audit = backfill_recent_ipos(
+            by_stock, list_dates, tushare_snapshot_path, snap_date
+        )
+        audit_rows.extend(bf_audit)
     if overrides_path is not None:
         apply_overrides_csv(by_stock, overrides_path)
     if tushare_snapshot_path is not None:
         review.extend(reconcile_with_tushare(by_stock, tushare_snapshot_path))
+    for intervals in by_stock.values():
+        if intervals:
+            by_type[intervals[-1].ownership_type] += 1
 
     out_dir.mkdir(parents=True, exist_ok=True)
     flat_rows = [
@@ -597,6 +659,7 @@ def build_baseline_from_corpus(
         "review_items": len(review),
         "l1_matched": counters["l1_matched"],
         "l2_matched": counters["l2_matched"],
+        "ipo_backfilled": ipo_backfilled,
         "unmatched": counters["unmatched"],
         "garbled": counters["garbled"],
         "needs_ocr": counters["needs_ocr"],
@@ -619,6 +682,7 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--out-dir", type=Path, default=None)
     parser.add_argument("--overrides", type=Path, default=None)
     parser.add_argument("--tushare-snapshot", type=Path, default=None)
+    parser.add_argument("--tushare-snapshot-date", type=str, default=None)
     parser.add_argument("--enable-llm", action="store_true")
     parser.add_argument("--allow-shards", action="store_true")
     parser.add_argument("--llm-workers", type=int, default=8)
@@ -642,6 +706,7 @@ def main(argv: list[str] | None = None) -> None:
             out_dir=out_dir,
             overrides_path=args.overrides,
             tushare_snapshot_path=args.tushare_snapshot,
+            tushare_snapshot_date=args.tushare_snapshot_date,
             llm=llm,
             allow_shards=args.allow_shards,
             llm_workers=args.llm_workers,

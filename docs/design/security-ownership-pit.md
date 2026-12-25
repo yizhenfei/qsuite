@@ -96,6 +96,7 @@ flowchart TB
 5. **退市/重新上市代码防串号**：从 QSuite `SecurityInfo` 导出全量沪深 A 股（含退市），巨潮查询窗口严格裁剪在 `[list_date - 30d, delist_date + 180d]`。
 6. **增量快照防抖与显式失败**：`qdata build` 仅处理 `snapshot_date > baseline_cutoff_date`；Tushare `act_ent_type` 为空/null 时**绝不覆写**已有状态（仅记审计告警）；遇未登记的新枚举字符串直接报错阻断。
 7. **`--until` 历史重放一致性**：`qdata build --until D` 丢弃 `in_date > D` 的区间，并将 `out_date > D` 的区间置为 `None`。
+8. **新股首快照回锚上市日（`ipo_list_date_anchored`）**：对于尚无任何历史区间的新上市股票（含尚未披露首份年报的新股及 Tushare 字段上市初期滞后补齐的场景），若首次非空 `stock_basic` 快照满足 `0 <= snapshot_date - list_date <= 365` 天，依据 A 股招股书上市前已公开披露且实控人股份法定锁定 36 个月的事实，将初始区间 `in_date` 回锚至 `max(2010-01-04, list_date)` 并记录审计事件（Rust `qdata` 与 Python `build_baseline.py` 同口径）。对滞后超过 365 天的老股严禁回锚（严格保持 `in_date = snapshot_date`），防止引入前视偏差；`--until D` 仅消费 `<= D` 快照，确保历史重放零泄漏。
 
 ---
 
