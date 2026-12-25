@@ -3,6 +3,10 @@ use crate::autoscaler::{AutoscalerRuntimeSettings, ScalingPolicy, worker_capacit
 use qsuite_factor_types::gru::{DevicePreference, GruTrainConfig};
 
 fn training(ordered: bool) -> Input {
+    training_folds(ordered, 1)
+}
+
+fn training_folds(ordered: bool, folds: usize) -> Input {
     let mut eval = qsuite_eval::EvalConfig::new("2024-01-02".parse().unwrap());
     eval.end = None;
     let mut gru_config = GruTrainConfig::default();
@@ -21,22 +25,22 @@ fn training(ordered: bool) -> Input {
         return Input::new(req, None).unwrap();
     }
 
-    // The broker requests the full budget even for a single known fold.
+    let units = folds.max(1).saturating_mul(gru_config.gru.seeds.len());
     let req = ComputeRequest::RunGruShard(RunGruShardRequest {
         eval,
         gru_config,
         extra_factors: vec![],
         device_preference,
         fold_start: 0,
-        fold_end: 1,
-        total_folds: 1,
+        fold_end: folds,
+        total_folds: folds,
         factor_set_slices: vec![],
         fold_index_offset: 0,
     });
     let spec = OrderedItemSpec {
         kind: req.kind(),
-        work_units: 2,
-        max_parallelism: 2,
+        work_units: units,
+        max_parallelism: units,
         requires_lightgbm: false,
         device_preference: Some(device_preference),
         required_gru_backend: None,
@@ -216,7 +220,7 @@ fn auto_gpu_and_partial_cpu_lease_leave_room_for_local_evals() {
         submit_training(&c, backend, ordered);
         let (a, _reply) = c.allocate(1, None).unwrap().unwrap();
         if backend == Cpu {
-            assert_eq!(a.load.threads, 4);
+            assert_eq!(a.load.threads, 2);
             c.nodes
                 .lock()
                 .unwrap()
@@ -233,12 +237,52 @@ fn auto_gpu_and_partial_cpu_lease_leave_room_for_local_evals() {
         submit_evals(&c, 2..3);
         assert_eq!(c.allocate(2, None).unwrap().unwrap().0.worker, 1);
     }
+
+    // Four 1-fold x 2-seed CPU shards run concurrently on a 64-core Spot node.
+    let (_dir, c) = cluster();
+    let (mut spot, _rx) = node(9, 64);
+    spot.hello.capabilities.gru_backend = GruBackendCapability::Cpu;
+    spot.hello.memory_limit_mb = 256 * 1024;
+    c.nodes.lock().unwrap().insert(9, spot);
+    let mut replies = Vec::new();
+    for id in 1..=4 {
+        let mut b = batch(id as i64, id, Arc::new(training_folds(true, 1)));
+        b.task_id = WorkloadId::GruRun(id as i64);
+        b.streaming = true;
+        c.scheduler.lock().unwrap().submit(b, TaskPriority::Normal);
+        let (a, rx) = c
+            .allocate(id, None)
+            .unwrap()
+            .expect("shard fits on 64-core");
+        assert_eq!(a.worker, 9);
+        assert_eq!(a.load.threads, 2);
+        report_halfway_on(&c, 9, a.req_id);
+        replies.push(rx);
+    }
+    let snap = c.demand_snapshot();
+    assert_eq!(snap.available_threads, 56);
+    assert_eq!(snap.releases[&9].len(), 4);
+}
+
+fn report_halfway_on(c: &WorkerCluster, worker_id: u64, req: u64) {
+    let mut nodes = c.nodes.lock().unwrap();
+    let t = &mut nodes.get_mut(&worker_id).unwrap().telemetry;
+    t.report_seq += 1;
+    t.request_running_ms.insert(req, 600_000);
+    t.request_progress.insert(req, 0.5);
 }
 
 #[test]
 fn partial_gru_and_other_reservations_never_exceed_the_node_budget() {
     let (_dir, c) = cluster();
-    submit_training(&c, GruBackendCapability::Cpu, true);
+    let (mut n, _rx) = node(1, 4);
+    n.hello.capabilities.gru_backend = GruBackendCapability::Cpu;
+    n.hello.memory_limit_mb = 8192;
+    c.nodes.lock().unwrap().insert(1, n);
+    let mut b = batch(1, 1, Arc::new(training_folds(true, 2)));
+    b.task_id = WorkloadId::GruRun(1);
+    b.streaming = true;
+    c.scheduler.lock().unwrap().submit(b, TaskPriority::Normal);
     submit_evals(&c, 2..3);
     // Dispatch a short request first, then let training take the remaining threads.
     let mut s = c.scheduler.lock().unwrap();

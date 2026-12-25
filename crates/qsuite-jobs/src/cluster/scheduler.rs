@@ -546,12 +546,6 @@ impl Node {
             .sum::<usize>()
             .div_ceil(self.effective_threads().max(1))
     }
-    fn training_occupied(&self) -> bool {
-        self.pending.values().any(|p| {
-            p.load
-                .is_some_and(|load| load.occupancy == Occupancy::CpuTraining)
-        })
-    }
     fn gap(&mut self) -> Option<(f64, f64)> {
         let threads = self.effective_threads() as f64;
         if !self.active() || threads == 0. {
@@ -1004,6 +998,23 @@ struct Choice {
     finish: f64,
     demand: ResourceDemand,
 }
+
+fn gru_batch_units(b: &ComputeBatch) -> Option<usize> {
+    if b.input.is_ordered() {
+        return None;
+    }
+    let ComputeRequest::RunGruTrain(r) = &b.input.payload else {
+        return None;
+    };
+    if r.eval.end.is_some() {
+        return None;
+    }
+    Some(gru_training_units_with_latest(
+        &r.eval,
+        &r.gru_config,
+        b.market.latest,
+    ))
+}
 impl ComputeScheduler {
     pub fn load(pool: &SqlitePool) -> crate::Result<Self> {
         let mut db = pool.read();
@@ -1125,7 +1136,7 @@ impl ComputeScheduler {
             && let Some(id) = b.task_id.task_id()
         {
             let kind = b.input.payload.kind();
-            let mut rem = b.input.work_units;
+            let mut rem = gru_batch_units(&b).unwrap_or(b.input.work_units);
             for f in self.forecasts.values_mut() {
                 if rem == 0 {
                     break;
@@ -1521,14 +1532,8 @@ impl ComputeScheduler {
                             && check_set.iter().all(|(_, bg)| bg.mem_pressured))
                     {
                         Some(BlockedReason::Memory)
-                    } else if b.active.is_empty()
-                        && check_set
-                            .iter()
-                            .all(|(id, _)| !gaps.contains_key(id) && nodes[id].training_occupied())
-                    {
-                        Some(BlockedReason::Worker)
                     } else {
-                        None
+                        Some(BlockedReason::Worker)
                     };
                     let bm = self.batches.get_mut(&bid).unwrap();
                     bm.blocked_reason = blocked;
@@ -1661,15 +1666,26 @@ impl ComputeScheduler {
                         share
                     };
                     let end = b.input.end(b.cursor, target.min(share))?;
-                    (end, b.input.units(b.cursor..end) as f64 * unit)
+                    let units = gru_batch_units(b).unwrap_or_else(|| b.input.units(b.cursor..end));
+                    (end, units as f64 * unit)
                 };
                 let estimate = b
                     .matrices
                     .get(&c.map_or(b.cursor, |c| c.range.start))
                     .map_or(estimate, |p| p.tile().units() as f64 * unit);
-                let item_max_par = ordered_spec
-                    .as_ref()
-                    .map_or(b.input.max_parallelism, |s| s.max_parallelism);
+                let open_ended_gru_uses_gpu = device_pref.is_some_and(|p| {
+                    matches!(p, DevicePreference::Cuda | DevicePreference::Metal)
+                        || (p == DevicePreference::Auto
+                            && n.hello.capabilities.gru_backend != GruBackendCapability::Cpu)
+                });
+                let item_max_par = ordered_spec.as_ref().map_or_else(
+                    || match gru_batch_units(b) {
+                        Some(_) if open_ended_gru_uses_gpu => 1,
+                        Some(_) => threads,
+                        None => b.input.max_parallelism,
+                    },
+                    |s| s.max_parallelism,
+                );
                 let parallel = item_max_par.min(threads).min(if b.input.len() > 1 {
                     c.map_or_else(|| end - b.cursor, |x| x.range.len())
                 } else {
@@ -1828,8 +1844,11 @@ impl ComputeScheduler {
             item_kind,
             ComputeKind::RunGruTrain | ComputeKind::RunCryptoGru
         );
+        let open_ended_cpu_gru = !gru_uses_gpu && gru_batch_units(b).is_some();
         let threads = if training && gru_uses_gpu {
             1
+        } else if open_ended_cpu_gru {
+            n.effective_threads().max(1)
         } else if b.input.is_ordered() {
             max_par.min(n.effective_threads()).max(1)
         } else {
@@ -1872,10 +1891,22 @@ impl ComputeScheduler {
                     if matches!(r.task, GruEvalTask::Prepare | GruEvalTask::Evaluate(_))
             )
         };
-        // Fold/seed parallelism determines the existing timeout. The worker
-        // requests the whole effective CPU budget for the external GRU lease.
+        // Match the worker's external lease budget: RunGruShard and closed-end
+        // RunGruTrain cap at fold*seed parallelism; open-ended RunGruTrain and
+        // RunCryptoGru lease the full effective CPU budget.
         let (occupancy, reserved) = if training && !gru_uses_gpu {
-            (Occupancy::CpuTraining, n.effective_threads())
+            let capped_to_units = item_kind == ComputeKind::RunGruTrain
+                && (b.input.is_ordered()
+                    || matches!(
+                        &b.input.payload,
+                        ComputeRequest::RunGruTrain(r) if r.eval.end.is_some()
+                    ));
+            let lease_threads = if capped_to_units {
+                threads
+            } else {
+                n.effective_threads()
+            };
+            (Occupancy::CpuTraining, lease_threads)
         } else if serial || gru_uses_gpu {
             (Occupancy::Serial, threads)
         } else {
@@ -2090,7 +2121,9 @@ impl ComputeScheduler {
             };
             let enqueued = b.input.ordered_enqueued();
             if b.cursor < enqueued {
-                let w = b.input.units(b.cursor..enqueued) as f64 * self.unit(batch_kind);
+                let open_gru_units = gru_batch_units(b);
+                let units = open_gru_units.unwrap_or_else(|| b.input.units(b.cursor..enqueued));
+                let w = units as f64 * self.unit(batch_kind);
                 s.unassigned += w;
                 let limit = if b.input.is_ordered() {
                     (b.cursor..enqueued)
@@ -2103,17 +2136,24 @@ impl ComputeScheduler {
                 } else if b.input.len() > 1 {
                     enqueued - b.cursor
                 } else {
-                    b.input.work_units
+                    units
                 };
-                s.work.push(slice(
-                    w,
-                    if b.input.is_ordered() {
-                        limit.max(1)
-                    } else {
-                        b.input.max_parallelism.min(limit)
-                    },
-                    0,
-                ));
+                let open_cpu_gru = open_gru_units.is_some()
+                    && !matches!(
+                        &b.input.payload,
+                        ComputeRequest::RunGruTrain(r)
+                            if matches!(
+                                r.device_preference,
+                                qsuite_factor_types::gru::DevicePreference::Cuda
+                                    | qsuite_factor_types::gru::DevicePreference::Metal
+                            )
+                    );
+                let par = if b.input.is_ordered() || open_cpu_gru {
+                    limit.max(1)
+                } else {
+                    b.input.max_parallelism.min(limit)
+                };
+                s.work.push(slice(w, par, 0));
             }
             for c in &b.retries {
                 let w = b.matrices.get(&c.range.start).map_or(c.estimate, |p| {

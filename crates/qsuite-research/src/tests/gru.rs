@@ -638,6 +638,29 @@ fn plan_gru_shards_partitions_evenly_and_respects_threshold() {
 }
 
 #[test]
+fn plan_gru_continuation_shards_and_prepare_gate() {
+    use crate::gru::{plan_gru_continuation_shards, should_prepare_gru_continuation};
+    assert!(should_prepare_gru_continuation(true, 1, 2, 15));
+    assert!(should_prepare_gru_continuation(false, 4, 2, 15));
+    assert!(should_prepare_gru_continuation(false, 8, 1, 1));
+    assert!(!should_prepare_gru_continuation(false, 2, 1, 1));
+    assert!(!should_prepare_gru_continuation(false, 1, 2, 15));
+
+    assert_eq!(plan_gru_continuation_shards(1, 2, 15), vec![0..1]);
+    assert_eq!(plan_gru_continuation_shards(2, 1, 1), vec![0..2]);
+    assert_eq!(
+        plan_gru_continuation_shards(4, 2, 15),
+        vec![0..1, 1..2, 2..3, 3..4]
+    );
+    assert_eq!(
+        plan_gru_continuation_shards(5, 2, 15),
+        vec![0..1, 1..2, 2..3, 3..4, 4..5]
+    );
+    assert_eq!(plan_gru_continuation_shards(4, 1, 20), vec![0..2, 2..4]);
+    assert_eq!(plan_gru_continuation_shards(8, 1, 12), vec![0..4, 4..8]);
+}
+
+#[test]
 fn expand_gru_candidates_grid_and_random_prefix() {
     use crate::gru::expand_gru_candidates;
     let mut cfg = mine_config().mine.unwrap();

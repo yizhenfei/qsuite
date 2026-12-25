@@ -451,7 +451,7 @@ impl KernelSession<'_> {
         req.gru_config.gru.device = req.device_preference;
         let is_cpu = is_cpu_device(req.device_preference)?;
         let desired = if is_cpu {
-            self.pool.num_threads().max(1)
+            gru_train_cpu_threads(&req.eval, &req.gru_config, self.pool.num_threads())
         } else {
             1
         };
@@ -494,7 +494,12 @@ impl KernelSession<'_> {
         req.gru_config.gru.device = req.device_preference;
         let is_cpu = is_cpu_device(req.device_preference)?;
         let desired = if is_cpu {
-            self.pool.num_threads().max(1)
+            gru_shard_cpu_threads(
+                req.fold_start,
+                req.fold_end,
+                &req.gru_config,
+                self.pool.num_threads(),
+            )
         } else {
             1
         };
