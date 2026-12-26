@@ -46,6 +46,10 @@ def _preflight_payload(
     prev_sha: str = SHA_B,
     target_sha: str = SHA_C,
     ledger_sha256: str = "1" * 64,
+    ledger_writable: bool = True,
+    ledger_write_error: str = "",
+    live_health_reachable: bool = True,
+    live_health_build_id: str | None = None,
     ledger_has_migration: bool = False,
     effective_has_migration: bool = True,
     duplicate_rollback_error: str = "",
@@ -68,11 +72,18 @@ def _preflight_payload(
     target_short = target_sha[:12]
     bk_name = f"pre-release-{prev_short}-to-{target_short}.db"
     bk_path = f"/data/qsuite/backups/{bk_name}"
+    if live_health_build_id is None:
+        live_health_build_id = f"{target_short}-linux-x86_64" if live_health_reachable else ""
     return {
         "ledger_sha256": ledger_sha256,
         "ledger_entry_count": 2,
+        "ledger_writable": ledger_writable,
+        "ledger_write_error": ledger_write_error,
+        "live_health_reachable": live_health_reachable,
+        "live_health_build_id": live_health_build_id,
         "rollback_mode": rollback_mode,
         "restore_sha": prev_sha,
+        "resolved_prev_short": prev_short,
         "resolved_target_short": target_short,
         "resolved_target_sha": target_sha,
         "latest_succeeded_short": target_short if rollback_mode == "ledger_rollback_from_target" else prev_short,
@@ -87,6 +98,8 @@ def _preflight_payload(
         "docker_image_errors": [] if docker_images_ok else [f"local docker image missing: 127.0.0.1:5000/qsuite-worker:{prev_short}"],
         "db_path": "/data/qsuite/db/qsuite.db",
         "db_path_error": db_path_error,
+        "db_parent_chain": [[".", 100, 1], ["db", 100, 2]],
+        "backups_parent_chain": [[".", 100, 1], ["backups", 100, 3]],
         "allowed_backups_root": "/data/qsuite/backups",
         "evidence_dir": "/data/qsuite/backups/rolled-back-rel-99",
         "evidence_lexists": evidence_lexists,
@@ -124,9 +137,17 @@ def _step2_ok_payload(sha256: str = "a" * 64, dev: int = 100, ino: int = 98765, 
 def _step3_ok_payload(
     *,
     ledger_sha256: str = "1" * 64,
+    ledger_writable: bool = True,
+    live_health_reachable: bool = True,
+    live_health_build_id: str | None = None,
     evidence_lexists: bool = False,
+    db_parent_chain: list[list[Any]] | None = None,
+    backups_parent_chain: list[list[Any]] | None = None,
     docker_images_ok: bool = True,
     db_is_regular: bool = True,
+    sidecars_ok: bool = True,
+    sidecar_error: str = "",
+    backup_sha256: str = "a" * 64,
     size: int = 4096,
     dev: int = 100,
     ino: int = 98765,
@@ -134,16 +155,28 @@ def _step3_ok_payload(
     live: int = 4096,
     free: int = 50_000,
 ) -> str:
+    if live_health_build_id is None:
+        live_health_build_id = f"{SHA_C[:12]}-linux-x86_64" if live_health_reachable else ""
     return json.dumps(
         {
             "ledger_sha256": ledger_sha256,
+            "ledger_writable": ledger_writable,
+            "live_health_reachable": live_health_reachable,
+            "live_health_build_id": live_health_build_id,
             "evidence_lexists": evidence_lexists,
+            "db_parent_chain": db_parent_chain if db_parent_chain is not None else [[".", 100, 1], ["db", 100, 2]],
+            "db_parent_error": "",
+            "backups_parent_chain": backups_parent_chain if backups_parent_chain is not None else [[".", 100, 1], ["backups", 100, 3]],
+            "backups_parent_error": "",
             "backup_size_bytes": size,
             "backup_dev": dev,
             "backup_ino": ino,
             "backup_nlink": nlink,
+            "backup_sha256": backup_sha256,
             "backup_is_symlink": False,
             "db_is_regular": db_is_regular,
+            "sidecars_ok": sidecars_ok,
+            "sidecar_error": sidecar_error,
             "docker_images_ok": docker_images_ok,
             "docker_image_errors": [] if docker_images_ok else ["missing worker:B"],
             "live_db_size_bytes": live,
@@ -178,13 +211,43 @@ def _run_local_step1(
         host="local",
         compose_dir=str(compose_dir),
         db_relpath=db_relpath,
-        prev_short=prev_short,
-        target_short=target_short,
+        prev_prefix=prev_short,
+        target_prefix=target_short,
         prev_sha=prev_sha,
         target_sha=target_sha,
         release_id=release_id,
         has_migration=has_migration,
         explicit_backup=explicit_backup,
+        runner=local_ssh_runner,
+    )
+
+
+def _run_local_step3(
+    compose_dir: Path,
+    *,
+    backup_real_path: Path,
+    evidence_dir: Path,
+    prev_short: str = SHA_B[:12],
+    db_relpath: str = "db/qsuite.db",
+) -> dict[str, Any]:
+    def local_ssh_runner(cmd, **kwargs):
+        parts = cmd[-1].split()
+        b64_arg = parts[2].strip("'")
+        return subprocess.run(
+            [sys.executable, "-", b64_arg],
+            input=kwargs.get("input"),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    return rollback._step3_recheck_before_stop(
+        host="local",
+        compose_dir=str(compose_dir),
+        db_relpath=db_relpath,
+        backup_real_path=str(backup_real_path),
+        evidence_dir=str(evidence_dir),
+        prev_short=prev_short,
         runner=local_ssh_runner,
     )
 
@@ -198,7 +261,9 @@ def test_rollback_passes_locked_target_flags_to_deploy_prod_sh(tmp_path: Path) -
             remote = cmd[-1]
             if "--step3-disk-check" in remote:
                 events.append("step3")
-                return subprocess.CompletedProcess(cmd, 0, stdout=_step3_ok_payload(), stderr="")
+                return subprocess.CompletedProcess(
+                    cmd, 0, stdout=_step3_ok_payload(backup_sha256=sha), stderr=""
+                )
             if remote.startswith("python3 - "):
                 events.append("step1")
                 return subprocess.CompletedProcess(
@@ -346,7 +411,7 @@ def test_blocker2_omitted_or_wrong_target_short_sha_prefix_collision_and_unrecor
         encoding="utf-8",
     )
     pre_bad_short = _run_local_step1(compose)
-    assert "does not match target_sha prefix" in pre_bad_short["sha_conflict_error"]
+    assert "not a strict prefix of target_sha" in pre_bad_short["sha_conflict_error"]
 
     # 5. C unrecorded in ledger, caller passes explicit --backup-path WITHOUT --has-migration ->
     #    MUST NOT ignore backup (effective_has_migration=True) and must bind backup!
@@ -589,7 +654,9 @@ def test_illegal_release_ids_blank_factors_hash_uri_and_direct_restore_happy_pat
         remote = cmd[-1]
         if "--step3-disk-check" in remote:
             events.append("step3")
-            return subprocess.CompletedProcess(cmd, 0, stdout=_step3_ok_payload(), stderr="")
+            return subprocess.CompletedProcess(
+                cmd, 0, stdout=_step3_ok_payload(backup_sha256=sha), stderr=""
+            )
         if remote.startswith("python3 - "):
             events.append("step1")
             return subprocess.CompletedProcess(
@@ -630,3 +697,381 @@ def test_illegal_release_ids_blank_factors_hash_uri_and_direct_restore_happy_pat
     )
     assert res["status"] == "rolled_back" and res["rollback_mode"] == "direct_restore_to_baseline"
     assert events == ["step1", "step2", "step3", "step4", "step5", "step6_direct_restore", "step7"]
+
+
+def test_r4_invariant1_live_running_version_and_readonly_ledger_gate(
+    tmp_path: Path,
+) -> None:
+    # 1. Read-only (0400) release-history.jsonl detected in Step 1 -> halted before stop!
+    compose = tmp_path / "qsuite"
+    (compose / "backups").mkdir(parents=True)
+    (compose / "db").mkdir(parents=True)
+    _seed_valid_qsuite_db(compose / "db" / "qsuite.db", "B-current")
+    ledger = compose / "release-history.jsonl"
+    ledger.write_text(
+        json.dumps({"action": "deploy", "target_sha": SHA_B, "short_sha": SHA_B[:12], "prev_sha": SHA_A, "result": "succeeded"}) + "\n",
+        encoding="utf-8",
+    )
+    os.chmod(ledger, 0o400)
+    try:
+        pre_ro = _run_local_step1(compose, has_migration=False)
+        assert pre_ro["ledger_writable"] is False
+        assert "read-only" in pre_ro["ledger_write_error"]
+    finally:
+        os.chmod(ledger, 0o644)
+
+    r_ro = rollback.rollback_release(
+        prev_short=SHA_B[:12],
+        target_short=SHA_C[:12],
+        has_migration=True,
+        repo_root=tmp_path,
+        runner=lambda cmd, **kw: subprocess.CompletedProcess(
+            cmd,
+            0,
+            stdout=json.dumps(_preflight_payload(ledger_writable=False, ledger_write_error="read-only")),
+            stderr="",
+        ),
+    )
+    assert r_ro["status"] == "halted" and r_ro["halted_at_step"] == 1 and r_ro["stopped_service"] is False
+
+    # 2. Live /api/health already running B across ALL modes (trailing failed, unrecorded C,
+    #    ledger_rollback_from_target after failed ledger write + chmod restore + new release_id) -> halted!
+    for mode in ("direct_restore_to_baseline", "ledger_rollback_from_target"):
+        for has_mig in (False, True):
+            r_live_b = rollback.rollback_release(
+                prev_short=SHA_B[:12],
+                target_short=SHA_C[:12],
+                has_migration=has_mig,
+                release_id="retry-new-rid",
+                repo_root=tmp_path,
+                runner=lambda cmd, _m=mode, _hm=has_mig, **kw: subprocess.CompletedProcess(
+                    cmd,
+                    0,
+                    stdout=json.dumps(
+                        _preflight_payload(
+                            rollback_mode=_m,
+                            effective_has_migration=_hm,
+                            live_health_reachable=True,
+                            live_health_build_id=f"{SHA_B[:12]}-linux-x86_64",
+                        )
+                    ),
+                    stderr="",
+                ),
+            )
+            assert r_live_b["status"] == "halted"
+            assert r_live_b["halted_at_step"] == 1
+            assert r_live_b["stopped_service"] is False
+            assert "already running target B" in r_live_b["reason"]
+
+    # 3. Unrecorded C (or failed C) when live /api/health is running unexpected version D -> halted!
+    r_live_d = rollback.rollback_release(
+        prev_short=SHA_B[:12],
+        target_short=SHA_C[:12],
+        has_migration=True,
+        repo_root=tmp_path,
+        runner=lambda cmd, **kw: subprocess.CompletedProcess(
+            cmd,
+            0,
+            stdout=json.dumps(
+                _preflight_payload(
+                    rollback_mode="direct_restore_to_baseline",
+                    live_health_reachable=True,
+                    live_health_build_id=f"{SHA_D[:12]}-linux-x86_64",
+                )
+            ),
+            stderr="",
+        ),
+    )
+    assert r_live_d["status"] == "halted"
+    assert r_live_d["halted_at_step"] == 1
+    assert r_live_d["stopped_service"] is False
+    assert "unexpected version" in r_live_d["reason"]
+
+
+def test_r4_invariant2_contiguous_bc_contradictions_and_zero_truncation_prefix(
+    tmp_path: Path, capsys
+) -> None:
+    compose = tmp_path / "qsuite"
+    (compose / "backups").mkdir(parents=True)
+    (compose / "db").mkdir(parents=True)
+    _seed_valid_qsuite_db(compose / "db" / "qsuite.db", "live-C")
+    bk_bc = compose / "backups" / f"pre-release-{SHA_B[:12]}-to-{SHA_C[:12]}.db"
+    _seed_valid_qsuite_db(bk_bc, "backup-B")
+
+    # 1. Two consecutive failed B->C deploys: first has_migration=True + backup,
+    #    second has_migration=False + backup=null; caller omits --has-migration -> HALTED!
+    (compose / "release-history.jsonl").write_text(
+        "\n".join(
+            [
+                json.dumps({"action": "deploy", "target_sha": SHA_B, "short_sha": SHA_B[:12], "prev_sha": SHA_A, "has_migration": False, "result": "succeeded"}),
+                json.dumps({"action": "deploy", "target_sha": SHA_C, "short_sha": SHA_C[:12], "prev_sha": SHA_B, "has_migration": True, "pre_migration_backup": str(bk_bc), "result": "failed"}),
+                json.dumps({"action": "deploy", "target_sha": SHA_C, "short_sha": SHA_C[:12], "prev_sha": SHA_B, "has_migration": False, "pre_migration_backup": None, "result": "failed"}),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    pre_contra_failed = _run_local_step1(compose, has_migration=False)
+    assert "conflicting has_migration" in pre_contra_failed["sha_conflict_error"]
+
+    # 2. Contradictory B->C sequence ending in succeeded (first failed had migration, second succeeded had none) -> HALTED!
+    (compose / "release-history.jsonl").write_text(
+        "\n".join(
+            [
+                json.dumps({"action": "deploy", "target_sha": SHA_B, "short_sha": SHA_B[:12], "prev_sha": SHA_A, "has_migration": False, "result": "succeeded"}),
+                json.dumps({"action": "deploy", "target_sha": SHA_C, "short_sha": SHA_C[:12], "prev_sha": SHA_B, "has_migration": True, "pre_migration_backup": str(bk_bc), "result": "failed"}),
+                json.dumps({"action": "deploy", "target_sha": SHA_C, "short_sha": SHA_C[:12], "prev_sha": SHA_B, "has_migration": False, "pre_migration_backup": None, "result": "succeeded"}),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    pre_contra_succ = _run_local_step1(compose, has_migration=False)
+    assert "conflicting has_migration" in pre_contra_succ["sha_conflict_error"]
+
+    # 3. Strict zero-truncation prefix check: B[:12] + "9"*52 with --prev-sha B (and same for target) -> HALTED!
+    def never_called(cmd, **kwargs):
+        raise AssertionError(f"must halt at step 0 without SSH: {cmd}")
+
+    evil_prev = SHA_B[:12] + "9" * 52
+    evil_target = SHA_C[:12] + "9" * 52
+    for argv in (
+        ["--prev-short", evil_prev, "--prev-sha", SHA_B, "--target-short", SHA_C[:12], "--json"],
+        ["--prev-short", SHA_B[:12], "--target-short", evil_target, "--target-sha", SHA_C, "--json"],
+    ):
+        rc = rollback.main(argv)
+        assert rc == 2
+        doc = json.loads(capsys.readouterr().out)
+        assert doc["status"] == "halted" and doc["stopped_service"] is False
+        assert "strict prefix" in doc["reason"]
+
+    # 4. 16-char mismatched prefix WITHOUT --prev-sha / --target-sha must NOT be truncated to 12 chars!
+    (compose / "release-history.jsonl").write_text(
+        "\n".join(
+            [
+                json.dumps({"action": "deploy", "target_sha": SHA_B, "short_sha": SHA_B[:12], "prev_sha": SHA_A, "has_migration": False, "result": "succeeded"}),
+                json.dumps({"action": "deploy", "target_sha": SHA_C, "short_sha": SHA_C[:12], "prev_sha": SHA_B, "has_migration": True, "pre_migration_backup": str(bk_bc), "result": "succeeded"}),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    pre_bad_prev16 = _run_local_step1(compose, prev_short=SHA_B[:12] + "9999", prev_sha="", target_short=SHA_C[:12], target_sha="")
+    assert pre_bad_prev16["rollback_mode"] == "mismatch"
+    pre_bad_target16 = _run_local_step1(compose, prev_short=SHA_B[:12], prev_sha="", target_short=SHA_C[:12] + "9999", target_sha="")
+    assert pre_bad_target16["rollback_mode"] == "mismatch"
+
+
+def test_r4_invariant3_step3_mandatory_ledger_sha_inplace_overwrite_parent_symlink_and_sidecars(
+    tmp_path: Path,
+) -> None:
+    # 1. Step 3 missing ledger_sha256 MUST halt before stop (never skipped!)
+    def runner_missing_ledger_sha(cmd, **kwargs):
+        remote = cmd[-1]
+        if cmd[0] == "ssh" and "--step3-disk-check" in remote:
+            doc = json.loads(_step3_ok_payload())
+            del doc["ledger_sha256"]
+            return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(doc), stderr="")
+        if cmd[0] == "ssh" and remote.startswith("python3 - "):
+            return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(_preflight_payload()), stderr="")
+        if cmd[0] == "ssh" and ":/backups:ro" in remote:
+            return subprocess.CompletedProcess(cmd, 0, stdout=_step2_ok_payload(), stderr="")
+        raise AssertionError(f"must halt at step 3 when ledger_sha256 missing: {cmd}")
+
+    r_miss = rollback.rollback_release(
+        prev_short=SHA_B[:12],
+        target_short=SHA_C[:12],
+        has_migration=True,
+        repo_root=tmp_path,
+        runner=runner_missing_ledger_sha,
+    )
+    assert r_miss["status"] == "halted" and r_miss["halted_at_step"] == 3 and r_miss["stopped_service"] is False
+
+    # Real local Step 1 + Step 3 execution for filesystem tampering between Step 1/2 and Step 3!
+    compose = tmp_path / "qsuite"
+    backups = compose / "backups"
+    db_dir = compose / "db"
+    backups.mkdir(parents=True)
+    db_dir.mkdir(parents=True)
+    _seed_valid_qsuite_db(db_dir / "qsuite.db", "live-C")
+    bk_ab = backups / f"pre-release-{SHA_A[:12]}-to-{SHA_B[:12]}.db"
+    bk_bc = backups / f"pre-release-{SHA_B[:12]}-to-{SHA_C[:12]}.db"
+    _seed_valid_qsuite_db(bk_ab, "data-A")
+    _seed_valid_qsuite_db(bk_bc, "data-B")
+    (compose / "release-history.jsonl").write_text(
+        "\n".join(
+            [
+                json.dumps({"action": "deploy", "target_sha": SHA_B, "short_sha": SHA_B[:12], "prev_sha": SHA_A, "has_migration": False, "result": "succeeded"}),
+                json.dumps({"action": "deploy", "target_sha": SHA_C, "short_sha": SHA_C[:12], "prev_sha": SHA_B, "has_migration": True, "pre_migration_backup": str(bk_bc), "result": "succeeded"}),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    # 2. In-place same-size overwrite of backup AFTER Step 1/2 -> caught by Step 3 fresh sha256!
+    pre1 = _run_local_step1(compose)
+    assert pre1["backup_sha256"]
+    orig_bytes = bk_bc.read_bytes()
+    alt_bytes = bk_ab.read_bytes()
+    assert len(orig_bytes) == len(alt_bytes)
+    with open(bk_bc, "r+b") as fh:
+        fh.seek(0)
+        fh.write(alt_bytes)
+    s3_inplace = _run_local_step3(
+        compose, backup_real_path=bk_bc, evidence_dir=backups / "rolled-back-r-ip"
+    )
+    assert s3_inplace["backup_sha256"] != pre1["backup_sha256"]
+    assert s3_inplace["backup_size_bytes"] == pre1["backup_size_bytes"]
+    assert s3_inplace["backup_ino"] == pre1["backup_ino"]
+    # Restore original bytes
+    with open(bk_bc, "r+b") as fh:
+        fh.seek(0)
+        fh.write(orig_bytes)
+
+    # 3. Replacing db/ or backups/ parent dir with symlink to same real dir -> caught by Step 3!
+    real_db_moved = tmp_path / "db_moved_target"
+    db_dir.rename(real_db_moved)
+    db_dir.symlink_to(real_db_moved)
+    s3_db_sym = _run_local_step3(
+        compose, backup_real_path=bk_bc, evidence_dir=backups / "rolled-back-r-dbsym"
+    )
+    assert "must not be a symlink" in s3_db_sym["db_parent_error"]
+    db_dir.unlink()
+    real_db_moved.rename(db_dir)
+
+    real_bk_moved = tmp_path / "backups_moved_target"
+    backups.rename(real_bk_moved)
+    backups.symlink_to(real_bk_moved)
+    s3_bk_sym = _run_local_step3(
+        compose, backup_real_path=real_bk_moved / bk_bc.name, evidence_dir=backups / "rolled-back-r-bksym"
+    )
+    assert "must not be a symlink" in s3_bk_sym["backups_parent_error"]
+    backups.unlink()
+    real_bk_moved.rename(backups)
+
+    # 4. Dangling symlink at db/qsuite.db-wal or db/qsuite.db-shm -> caught by Step 3!
+    for suffix in ("-wal", "-shm"):
+        sidecar = db_dir / f"qsuite.db{suffix}"
+        sidecar.symlink_to(tmp_path / f"nonexistent{suffix}")
+        try:
+            s3_sc = _run_local_step3(
+                compose, backup_real_path=bk_bc, evidence_dir=backups / f"rolled-back-r-sc{suffix}"
+            )
+            assert s3_sc["sidecars_ok"] is False
+            assert "sidecar must be regular file" in s3_sc["sidecar_error"]
+        finally:
+            sidecar.unlink()
+
+
+def test_r4_invariant4_single_service_stopped_state_machine_and_strict_json(
+    tmp_path: Path, capsys
+) -> None:
+    # 1. Step 1 backup_size_bytes="bad" -> halted, stopped_service=False, exit=2!
+    def runner_s1_bad_type(cmd, **kwargs):
+        doc = _preflight_payload()
+        doc["backup_size_bytes"] = "bad"
+        return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(doc), stderr="")
+
+    r1 = rollback.rollback_release(
+        prev_short=SHA_B[:12], target_short=SHA_C[:12], has_migration=True, repo_root=tmp_path, runner=runner_s1_bad_type
+    )
+    assert r1["status"] == "halted" and r1["stopped_service"] is False and r1["qsuited_stopped"] is False
+
+    # 2. Step 1 missing evidence_dir -> halted, stopped_service=False, exit=2!
+    def runner_s1_missing_ev(cmd, **kwargs):
+        doc = _preflight_payload()
+        del doc["evidence_dir"]
+        return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(doc), stderr="")
+
+    r2 = rollback.rollback_release(
+        prev_short=SHA_B[:12], target_short=SHA_C[:12], has_migration=True, repo_root=tmp_path, runner=runner_s1_missing_ev
+    )
+    assert r2["status"] == "halted" and r2["stopped_service"] is False and r2["qsuited_stopped"] is False
+
+    # 3. Step 3 backup_size_bytes="bad" -> halted, stopped_service=False, exit=2!
+    def runner_s3_bad_type(cmd, **kwargs):
+        remote = cmd[-1]
+        if cmd[0] == "ssh" and "--step3-disk-check" in remote:
+            doc = json.loads(_step3_ok_payload())
+            doc["backup_size_bytes"] = "bad"
+            return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(doc), stderr="")
+        if cmd[0] == "ssh" and remote.startswith("python3 - "):
+            return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(_preflight_payload()), stderr="")
+        if cmd[0] == "ssh" and ":/backups:ro" in remote:
+            return subprocess.CompletedProcess(cmd, 0, stdout=_step2_ok_payload(), stderr="")
+        raise AssertionError(f"must halt at step 3 on bad type: {cmd}")
+
+    r3 = rollback.rollback_release(
+        prev_short=SHA_B[:12], target_short=SHA_C[:12], has_migration=True, repo_root=tmp_path, runner=runner_s3_bad_type
+    )
+    assert r3["status"] == "halted" and r3["halted_at_step"] == 3 and r3["stopped_service"] is False
+
+    # 4. Path A (no migration, ledger_rollback_from_target): D appended after Step 1 so
+    #    deploy-prod.sh --rollback exits 4 with PRE_STOP_HALTED -> halted, stopped_service=False, exit=2!
+    def runner_path_a_d_appended(cmd, **kwargs):
+        if cmd[0] == "ssh" and cmd[-1].startswith("python3 - "):
+            return subprocess.CompletedProcess(
+                cmd,
+                0,
+                stdout=json.dumps(
+                    _preflight_payload(
+                        rollback_mode="ledger_rollback_from_target",
+                        effective_has_migration=False,
+                        ledger_has_migration=False,
+                    )
+                ),
+                stderr="",
+            )
+        if cmd[0].endswith("deploy-prod.sh"):
+            return subprocess.CompletedProcess(
+                cmd,
+                4,
+                stdout="",
+                stderr="ERROR: 锁定目标不匹配，拒绝重新选版\nPRE_STOP_HALTED: select-rollback rejected before stopping qsuited (rc=4)\n",
+            )
+        raise AssertionError(f"unexpected command: {cmd}")
+
+    r4 = rollback.rollback_release(
+        prev_short=SHA_B[:12],
+        target_short=SHA_C[:12],
+        has_migration=False,
+        repo_root=tmp_path,
+        runner=runner_path_a_d_appended,
+    )
+    assert r4["status"] == "halted" and r4["stopped_service"] is False and r4["qsuited_stopped"] is False
+
+    # 5. Path A (no migration, direct_restore_to_baseline): D appended after Step 1 so
+    #    direct restore pre-stop guard exits 4 with PRE_STOP_HALTED -> halted, stopped_service=False!
+    def runner_path_a_direct_d_appended(cmd, **kwargs):
+        remote = cmd[-1]
+        if cmd[0] == "ssh" and remote.startswith("python3 - "):
+            return subprocess.CompletedProcess(
+                cmd,
+                0,
+                stdout=json.dumps(
+                    _preflight_payload(
+                        rollback_mode="direct_restore_to_baseline",
+                        effective_has_migration=False,
+                        ledger_has_migration=False,
+                    )
+                ),
+                stderr="",
+            )
+        if cmd[0] == "ssh" and remote.startswith("bash -s -- "):
+            return subprocess.CompletedProcess(
+                cmd,
+                4,
+                stdout="",
+                stderr="PRE_STOP_HALTED: release-history.jsonl changed before direct restore\n",
+            )
+        raise AssertionError(f"unexpected command: {cmd}")
+
+    r5 = rollback.rollback_release(
+        prev_short=SHA_B[:12],
+        target_short=SHA_C[:12],
+        has_migration=False,
+        repo_root=tmp_path,
+        runner=runner_path_a_direct_d_appended,
+    )
+    assert r5["status"] == "halted" and r5["stopped_service"] is False and r5["qsuited_stopped"] is False

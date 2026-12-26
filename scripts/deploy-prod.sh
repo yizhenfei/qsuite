@@ -232,13 +232,19 @@ append_remote_ledger() {
 set -euo pipefail
 mkdir -p "$1"
 python3 - "$1/release-history.jsonl" "$2" <<'PY'
-import base64, json, sys
+import base64, json, os, stat, sys
 
 ledger_path, payload_b64 = sys.argv[1], sys.argv[2]
 entry = base64.b64decode(payload_b64).decode("utf-8")
 json.loads(entry)
+if os.path.lexists(ledger_path):
+    st = os.lstat(ledger_path)
+    if not stat.S_ISREG(st.st_mode) or not (st.st_mode & 0o222):
+        raise PermissionError(f"release-history.jsonl is not writable: {ledger_path}")
 with open(ledger_path, "a", encoding="utf-8") as f:
     f.write(entry.rstrip("\r\n") + "\n")
+    f.flush()
+    os.fsync(f.fileno())
 PY
 REMOTE_LEDGER
 }
@@ -585,6 +591,7 @@ if [[ "${MODE_ROLLBACK}" -eq 1 ]]; then
   rb_rc=$?
   set -e
   if [[ "${rb_rc}" -ne 0 ]]; then
+    printf 'PRE_STOP_HALTED: select-rollback rejected before stopping qsuited (rc=%s)\n' "${rb_rc}" >&2
     exit "${rb_rc}"
   fi
   read -r CURRENT_SHA PREV_SHA PREV_SHORT PREV_BUILD_ID PREV_HAS_MIG PREV_BACKUP < <(
@@ -647,7 +654,9 @@ REMOTE_ROLLBACK
     "${DEPLOY_COMPOSE_DIR}" "${PREV_SHORT}" "${PREV_BUILD_ID}" \
     "${MASTER_REPO}" "${WORKER_REPO}" "${ROLLBACK_TIMEOUT}"
   then
-    append_remote_ledger "rollback" "${PREV_SHA}" "${PREV_SHORT}" "${PREV_BUILD_ID}" "${CURRENT_SHA}" 0 "${PREV_HAS_MIG}" "${PREV_BACKUP}" 0 "succeeded"
+    if ! append_remote_ledger "rollback" "${PREV_SHA}" "${PREV_SHORT}" "${PREV_BUILD_ID}" "${CURRENT_SHA}" 0 "${PREV_HAS_MIG}" "${PREV_BACKUP}" 0 "succeeded"; then
+      fail "回滚切流完成但追加 release-history.jsonl 台账失败，请立即人工核实线上状态并补录台账"
+    fi
     log "回滚成功！当前运行版本: ${PREV_SHORT}"
     exit 0
   else

@@ -1,27 +1,26 @@
 #!/usr/bin/env python3
 """Deterministic production rollback runner (fast image path & 7-step migration recovery).
 
-Safety & integrity invariants:
-- Default production SQLite path is ``<compose_dir>/db/qsuite.db`` (overridable via
-  ``--db-path``, strictly confined inside ``<compose_dir>``, must be a regular file
-  never a directory or symlink, and non-overlapping with the backup file).
-- Full-SHA identity everywhere (40/64-char hex, zero 12-char prefix equality); checks
-  ledger tail to refuse duplicate rollbacks that would overwrite post-recovery writes
-  (``B-current``), and re-verifies ledger fingerprint before stopping so concurrent
-  deployments (e.g. ``D``) halt cleanly without re-selecting versions.
-- Authoritative migration enforcement: ledger ``has_migration=true`` or explicit
-  ``--backup-path`` always forces Path B DB restore even if ``--has-migration`` or
-  ``--target-short`` was omitted; missing/null ledger ``pre_migration_backup`` halts.
-- Backup anti-tamper: rejects symlinks AND hardlink aliases (``st_nlink != 1``) AND
-  earlier-backup inode collisions; locks ``(sha256, dev, ino, size)`` in Step 1 and
-  enforces exact match across Step 2, Step 3, and Step 5 exclusive ``O_CREAT|O_EXCL|O_NOFOLLOW``
-  restore staging.
-- Pre-stop dual-repo checks verify non-empty ``layers``, ``size > 0``, bidirectional
-  ``Content-Range`` byte equality, and local Docker engine presence for BOTH
-  ``qsuite:<B>`` and ``qsuite-worker:<B>``.
-- Unified pre-stop contract: EVERY failure before Step 4 (including argparse errors,
-  SSH non-zero exit/timeout, bad JSON, or preflight mismatch) returns structured JSON
-  with ``status="halted"`` and ``stopped_service=false`` (exit code 2).
+Single-invariant safety architecture:
+1. ``service_stopped`` state machine: initialized ``False`` and set ``True`` ONLY when
+   production container stop/cutover is actually invoked. ANY validation failure,
+   malformed remote JSON, type error, SSH error, or pre-stop deploy-prod refusal while
+   ``service_stopped == False`` ALWAYS returns ``{"status": "halted", "stopped_service": false, ...}``
+   with exit code ``2``.
+2. Universal live running-version & ledger-writability gate: across ALL rollback paths
+   (fast, migration, direct baseline restore, unrecorded C), Step 1 & Step 3 probe
+   ``/api/health`` and refuse to stop/overwrite if production is already running target
+   ``B`` or running an unexpected version (e.g. ``D != C``), and verify
+   ``release-history.jsonl`` is writable before stopping (never swallowing append errors).
+3. Strict full-SHA & prefix matching (zero truncation) + contiguous ``B->C`` ledger scan:
+   every ``short_sha`` must be lowercase hex with ``full_sha.startswith(short_sha)``;
+   conflicting ``has_migration`` or ``pre_migration_backup`` values across multiple
+   records of the same ``B->C`` release immediately halt before stop.
+4. Step 3 final pre-stop gate: requires ``ledger_sha256`` match, freshly re-computed
+   backup ``sha256`` + ``(dev, ino, size, st_nlink==1)``, real-directory parent chains
+   (``db/``, ``backups/`` non-symlink with unchanged ``(dev, ino)``), regular-file live
+   DB and ``-wal``/``-shm`` sidecars (rejecting dangling symlinks), ``lexists`` evidence
+   non-existence, local Docker dual-image presence, and ``>= 1.5x`` free space.
 """
 
 from __future__ import annotations
@@ -58,8 +57,9 @@ DEFAULT_HEALTH_TIMEOUT = 180
 DISK_SAFETY_MULTIPLIER = 1.5
 REQUIRED_NONEMPTY_TABLES: tuple[str, ...] = ("schema_migrations", "factors")
 
-HEX_SHA_RE = re.compile(r"^[0-9a-fA-F]{12,64}$")
-FULL_HEX_SHA_RE = re.compile(r"^[0-9a-fA-F]{40}$|^[0-9a-fA-F]{64}$")
+HEX_PREFIX_RE = re.compile(r"^[0-9a-f]{7,64}$")
+FULL_HEX_SHA_RE = re.compile(r"^[0-9a-f]{40}$|^[0-9a-f]{64}$")
+SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 SAFE_RELEASE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 REGISTRY_ACCEPT = ", ".join(
     [
@@ -84,7 +84,7 @@ SSH_BASE_OPTS: tuple[str, ...] = (
 
 
 class _PreStopHaltError(Exception):
-    """Internal exception raised for pre-stop SSH/JSON/CLI failures."""
+    """Internal exception raised for pre-stop SSH/JSON/CLI/validation failures."""
 
     def __init__(self, step: int, reason: str) -> None:
         super().__init__(reason)
@@ -119,6 +119,91 @@ def sha256_file(path: str | Path) -> str:
 
 def canonical_backup_filename(prev_short: str, target_short: str) -> str:
     return f"pre-release-{prev_short}-to-{target_short}.db"
+
+
+def _req_int(doc: dict[str, Any], key: str, *, min_value: int = 0) -> int:
+    if key not in doc:
+        raise ValueError(f"remote payload missing required integer field {key!r}")
+    val = doc[key]
+    if isinstance(val, bool) or not isinstance(val, int):
+        raise ValueError(
+            f"remote payload field {key!r} must be an integer, got {type(val).__name__}: {val!r}"
+        )
+    if val < min_value:
+        raise ValueError(f"remote payload field {key!r} must be >= {min_value}, got {val}")
+    return val
+
+
+def _req_bool(doc: dict[str, Any], key: str) -> bool:
+    if key not in doc:
+        raise ValueError(f"remote payload missing required boolean field {key!r}")
+    val = doc[key]
+    if not isinstance(val, bool):
+        raise ValueError(
+            f"remote payload field {key!r} must be a boolean, got {type(val).__name__}: {val!r}"
+        )
+    return val
+
+
+def _req_str(doc: dict[str, Any], key: str, *, allow_empty: bool = False) -> str:
+    if key not in doc:
+        raise ValueError(f"remote payload missing required string field {key!r}")
+    val = doc[key]
+    if not isinstance(val, str):
+        raise ValueError(
+            f"remote payload field {key!r} must be a string, got {type(val).__name__}: {val!r}"
+        )
+    if not allow_empty and not val.strip():
+        raise ValueError(f"remote payload field {key!r} must be non-empty")
+    return val
+
+
+def _req_dir_chain(doc: dict[str, Any], key: str) -> list[list[Any]]:
+    if key not in doc:
+        raise ValueError(f"remote payload missing required directory chain {key!r}")
+    val = doc[key]
+    if not isinstance(val, list) or not val:
+        raise ValueError(f"remote payload field {key!r} must be a non-empty list")
+    for item in val:
+        if (
+            not isinstance(item, list)
+            or len(item) != 3
+            or not isinstance(item[0], str)
+            or isinstance(item[1], bool)
+            or not isinstance(item[1], int)
+            or isinstance(item[2], bool)
+            or not isinstance(item[2], int)
+        ):
+            raise ValueError(f"malformed directory chain item in {key!r}: {item!r}")
+    return val
+
+
+def _check_live_version_gate(
+    *,
+    live_health_reachable: bool,
+    live_health_build_id: str,
+    expected_b_build_id: str,
+    expected_c_build_id: str,
+) -> str | None:
+    """Return halt reason if live /api/health indicates rollback is unsafe/duplicate."""
+    if not live_health_reachable or not live_health_build_id:
+        return None
+    if live_health_build_id == expected_b_build_id:
+        return (
+            f"live qsuited is already running target B ({expected_b_build_id}); "
+            "refusing rollback to protect live B / post-recovery writes"
+        )
+    if not expected_c_build_id:
+        return (
+            f"live qsuited is running {live_health_build_id!r}, but failed target C is unknown/unrecorded; "
+            "refusing blind rollback"
+        )
+    if live_health_build_id != expected_c_build_id:
+        return (
+            f"live qsuited is running unexpected version {live_health_build_id!r} "
+            f"(expected failed release C {expected_c_build_id!r}); refusing to overwrite live service"
+        )
+    return None
 
 
 def _has_symlink_component(root: Path, target: Path) -> bool:
@@ -220,66 +305,78 @@ def validate_rollback_args(
     compose_dir: str,
     db_path: str | None,
 ) -> tuple[str, str, str, str, str, str, str]:
-    """Validate all rollback parameters strictly before touching remote state."""
+    """Strictly validate all rollback parameters WITHOUT truncating SHA prefixes."""
     p_raw = (prev_short or "").strip()
-    if not HEX_SHA_RE.fullmatch(p_raw):
+    if not HEX_PREFIX_RE.fullmatch(p_raw):
         raise ValueError(
-            f"prev_short must be 12..64 hex characters, got: {prev_short!r}"
+            f"prev_short must be 7..64 lowercase hex characters, got: {prev_short!r}"
         )
-    norm_prev = p_raw[:12].lower()
+    prev_prefix = p_raw
 
     norm_prev_sha = ""
     if prev_sha is not None and prev_sha.strip():
-        ps = prev_sha.strip().lower()
+        ps = prev_sha.strip()
         if not FULL_HEX_SHA_RE.fullmatch(ps):
-            raise ValueError(f"prev_sha must be 40 or 64 hex chars, got: {prev_sha!r}")
-        if ps[:12] != norm_prev:
             raise ValueError(
-                f"prev_sha ({ps[:12]}...) conflicts with prev_short ({norm_prev})"
+                f"prev_sha must be 40 or 64 lowercase hex chars, got: {prev_sha!r}"
+            )
+        # Strict prefix check: NEVER slice prev_prefix[:12]!
+        if len(prev_prefix) > len(ps) or not ps.startswith(prev_prefix):
+            raise ValueError(
+                f"prev_short ({prev_prefix!r}) is not a strict prefix of prev_sha ({ps!r})"
             )
         norm_prev_sha = ps
-    elif len(p_raw) in (40, 64):
-        norm_prev_sha = p_raw.lower()
+    elif len(prev_prefix) in (40, 64):
+        norm_prev_sha = prev_prefix
 
     t_raw = (target_short or "").strip()
-    norm_target = ""
+    target_prefix = ""
     if t_raw:
-        if not HEX_SHA_RE.fullmatch(t_raw):
+        if not HEX_PREFIX_RE.fullmatch(t_raw):
             raise ValueError(
-                f"target_short must be 12..64 hex characters, got: {target_short!r}"
+                f"target_short must be 7..64 lowercase hex characters, got: {target_short!r}"
             )
-        norm_target = t_raw[:12].lower()
-        if norm_target == norm_prev:
-            raise ValueError(
-                f"target_short ({norm_target}) must differ from prev_short ({norm_prev})"
-            )
+        target_prefix = t_raw
 
     norm_target_sha = ""
     if target_sha is not None and target_sha.strip():
-        ts = target_sha.strip().lower()
+        ts = target_sha.strip()
         if not FULL_HEX_SHA_RE.fullmatch(ts):
             raise ValueError(
-                f"target_sha must be 40 or 64 hex chars, got: {target_sha!r}"
+                f"target_sha must be 40 or 64 lowercase hex chars, got: {target_sha!r}"
             )
-        if norm_target and ts[:12] != norm_target:
+        if target_prefix and (len(target_prefix) > len(ts) or not ts.startswith(target_prefix)):
             raise ValueError(
-                f"target_sha ({ts[:12]}...) conflicts with target_short ({norm_target})"
+                f"target_short ({target_prefix!r}) is not a strict prefix of target_sha ({ts!r})"
             )
-        norm_target = ts[:12]
-        if norm_target == norm_prev:
-            raise ValueError(
-                f"target_sha ({norm_target}) must differ from prev_short ({norm_prev})"
-            )
+        if not target_prefix:
+            target_prefix = ts
         norm_target_sha = ts
-    elif len(t_raw) in (40, 64):
-        norm_target_sha = t_raw.lower()
+    elif len(target_prefix) in (40, 64):
+        norm_target_sha = target_prefix
 
-    canonical_build_id = f"{norm_prev}-linux-x86_64"
+    if norm_prev_sha and norm_target_sha and norm_prev_sha == norm_target_sha:
+        raise ValueError(
+            f"target_sha ({norm_target_sha}) must differ from prev_sha ({norm_prev_sha})"
+        )
+    if target_prefix and prev_prefix == target_prefix:
+        raise ValueError(
+            f"target_short ({target_prefix}) must differ from prev_short ({prev_prefix})"
+        )
+
+    expected_build_id = ""
+    if norm_prev_sha:
+        expected_build_id = f"{norm_prev_sha[:12]}-linux-x86_64"
+    elif len(prev_prefix) >= 12:
+        expected_build_id = f"{prev_prefix[:12]}-linux-x86_64"
+
     if prev_build_id is not None and prev_build_id.strip():
-        if prev_build_id.strip() != canonical_build_id:
+        pb = prev_build_id.strip()
+        if expected_build_id and pb != expected_build_id:
             raise ValueError(
-                f"prev_build_id ({prev_build_id!r}) does not match expected {canonical_build_id!r}"
+                f"prev_build_id ({pb!r}) does not match expected {expected_build_id!r}"
             )
+        expected_build_id = pb
 
     if (
         isinstance(health_timeout, bool)
@@ -313,7 +410,7 @@ def validate_rollback_args(
                 f"invalid release_id (must match {SAFE_RELEASE_ID_RE.pattern} without '..'): {release_id!r}"
             )
     else:
-        rid = f"{norm_target or 'unknown'}-to-{norm_prev}"
+        rid = f"{(target_prefix[:12] or 'unknown')}-to-{prev_prefix[:12]}"
 
     comp = compose_dir.rstrip("/") or "/data/qsuite"
     if db_path:
@@ -337,19 +434,17 @@ def validate_rollback_args(
         db_rel = DEFAULT_DB_RELPATH
 
     return (
-        norm_prev,
-        norm_target,
+        prev_prefix,
+        target_prefix,
         norm_prev_sha,
         norm_target_sha,
-        canonical_build_id,
+        expected_build_id,
         rid,
         db_rel,
     )
 
 
 # Executed inside Step 2 read-only container (`127.0.0.1:5000/qsuite:<prev_short>`).
-# Verifies exact Step 1 locked (sha256, dev, ino, size), no symlinks, no hardlink aliases
-# (st_nlink == 1), PRAGMA quick_check == ok, and non-empty core tables.
 CONTAINER_QUICK_CHECK_PY = r"""
 import hashlib, json, os, sqlite3, stat, sys, urllib.parse
 
@@ -454,8 +549,6 @@ finally:
 """
 
 # Executed inside Step 5 one-shot container mounting `/data/qsuite`.
-# Enforces regular live DB, exclusive O_CREAT|O_EXCL|O_NOFOLLOW random temp file,
-# restoring_sha256 == locked_sha256, and atomic live DB rollback on any post-move error.
 CONTAINER_RESTORE_PY = r"""
 import hashlib, json, os, secrets, shutil, sqlite3, stat, sys, urllib.parse
 from pathlib import Path
@@ -542,7 +635,6 @@ for sidecar in (f"{db_name}-wal", f"{db_name}-shm"):
         if not stat.S_ISREG(st_s.st_mode):
             raise SystemExit(f"sidecar must be a regular file: {sp}")
 
-# 1. Exclusively create unique staging file with O_CREAT|O_EXCL|O_NOFOLLOW BEFORE touching live DB.
 tmp_db = db_parent / f".{db_name}.restoring.{os.getpid()}.{secrets.token_hex(12)}"
 open_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
 fd = os.open(str(tmp_db), open_flags, 0o600)
@@ -603,7 +695,6 @@ except Exception:
     tmp_db.unlink(missing_ok=True)
     raise
 
-# 2. Only after sha256 & integrity pass: move live DB to evidence dir and promote tmp_db.
 os.mkdir(evidence_dir)
 moved_files = []
 try:
@@ -625,7 +716,6 @@ except Exception:
         pass
     raise
 
-# 3. Auto-GC rolled-back-* directories keeping at most `keep_rolled_back` newest.
 candidates = []
 for entry in real_backups.iterdir():
     if entry.is_symlink() or not entry.is_dir():
@@ -645,7 +735,6 @@ for _, name, path in candidates:
         shutil.rmtree(path)
         gc_deleted.append(name)
 
-# 4. Final quick_check on live db_path
 live_uri = f"file:{urllib.parse.quote(str(db_path), safe='/')}?mode=ro"
 conn2 = sqlite3.connect(live_uri, uri=True, timeout=30)
 try:
@@ -862,7 +951,6 @@ def restore_db_in_dir(
         if os.path.lexists(str(sp)) and not stat.S_ISREG(os.lstat(str(sp)).st_mode):
             raise ValueError(f"sidecar must be a regular file: {sp}")
 
-    # 1. Exclusively create unique temp file (O_CREAT|O_EXCL|O_NOFOLLOW) and hash BEFORE touching live DB.
     tmp_db = db_parent / f".{db_name}.restoring.{os.getpid()}.{secrets.token_hex(12)}"
     open_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
     fd = os.open(str(tmp_db), open_flags, 0o600)
@@ -937,7 +1025,6 @@ def restore_db_in_dir(
         tmp_db.unlink(missing_ok=True)
         raise
 
-    # 2. Move live DB to evidence_dir and atomically promote tmp_db.
     os.mkdir(evidence_dir)
     moved_files: list[str] = []
     try:
@@ -1040,6 +1127,7 @@ def _run_deploy_rollback(
     locked_target_sha: str,
     locked_build_id: str,
     locked_from_sha: str,
+    service_already_stopped: bool,
     runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
 ) -> dict[str, Any]:
     script = repo_root / "scripts" / "deploy-prod.sh"
@@ -1064,6 +1152,19 @@ def _run_deploy_rollback(
     proc = runner(cmd, capture_output=True, text=True, check=False)
     if proc.returncode != 0:
         detail = (proc.stderr or proc.stdout).strip()
+        is_pre_stop_reject = (
+            not service_already_stopped
+            and (
+                proc.returncode in (3, 4)
+                or "PRE_STOP_HALTED" in detail
+                or "拒绝重新选版" in detail
+                or "拒绝执行裸镜像回滚" in detail
+            )
+        )
+        if is_pre_stop_reject:
+            raise _PreStopHaltError(
+                2, f"deploy-prod.sh --rollback rejected before stopping service: {detail}"
+            )
         raise RuntimeError(f"deploy-prod.sh --rollback failed: {detail}")
     return {"cmd": cmd, "stdout_tail": (proc.stdout or "").strip()[-400:]}
 
@@ -1080,9 +1181,11 @@ def _run_direct_restore_to_baseline(
     has_migration: bool,
     backup_path: str | None,
     health_timeout: int,
+    expected_ledger_sha256: str = "",
+    service_already_stopped: bool = False,
     runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
 ) -> dict[str, Any]:
-    """Directly restore qsuited/worker tags to explicit baseline ``B`` and record rollback in ledger."""
+    """Directly restore qsuited/worker tags to explicit baseline ``B`` and strictly append ledger."""
     cfg = {
         "compose_dir": compose_dir,
         "restore_short": restore_short,
@@ -1093,6 +1196,8 @@ def _run_direct_restore_to_baseline(
         "has_migration": has_migration,
         "backup_path": backup_path or "",
         "health_timeout": health_timeout,
+        "expected_ledger_sha256": expected_ledger_sha256,
+        "service_already_stopped": service_already_stopped,
     }
     cfg_b64 = base64.b64encode(json.dumps(cfg).encode("utf-8")).decode("ascii")
     remote_script = r"""
@@ -1106,6 +1211,28 @@ print(c["compose_dir"], c["restore_short"], c["restore_build_id"], c["health_tim
 ' "${CFG_B64}"
 )
 cd "${COMPOSE_DIR}"
+
+# Pre-stop guard when qsuited is still running (Path A): verify ledger unchanged & writable
+python3 - "${CFG_B64}" <<'PY'
+import base64, hashlib, json, os, stat, sys
+from pathlib import Path
+
+c = json.loads(base64.b64decode(sys.argv[1]).decode("utf-8"))
+if not c.get("service_already_stopped"):
+    ledger = Path(c["compose_dir"]) / "release-history.jsonl"
+    exp = str(c.get("expected_ledger_sha256") or "")
+    if exp:
+        raw = ledger.read_bytes() if ledger.is_file() else b""
+        cur = hashlib.sha256(raw).hexdigest()
+        if cur != exp:
+            print("PRE_STOP_HALTED: release-history.jsonl changed before direct restore", file=sys.stderr)
+            sys.exit(4)
+    if os.path.lexists(str(ledger)):
+        st = os.lstat(str(ledger))
+        if not stat.S_ISREG(st.st_mode) or not (st.st_mode & 0o222):
+            print("PRE_STOP_HALTED: release-history.jsonl is not writable", file=sys.stderr)
+            sys.exit(4)
+PY
 
 docker tag "127.0.0.1:5000/qsuite:${RESTORE_SHORT}" "127.0.0.1:5000/qsuite:latest"
 docker tag "127.0.0.1:5000/qsuite-worker:${RESTORE_SHORT}" "127.0.0.1:5000/qsuite-worker:latest"
@@ -1147,14 +1274,18 @@ fi
 printf '%s\n' "${RESTORE_SHORT}" > .last_deployed_sha.tmp
 mv .last_deployed_sha.tmp .last_deployed_sha
 
-# Record completed direct rollback in release-history.jsonl so duplicate retries halt cleanly!
+# Strictly append completed direct rollback to release-history.jsonl (never swallow write failures!).
 python3 - "${CFG_B64}" <<'PY'
-import base64, json, sys
+import base64, json, os, stat, sys
 from datetime import datetime, timezone
 from pathlib import Path
 
 c = json.loads(base64.b64decode(sys.argv[1]).decode("utf-8"))
 ledger = Path(c["compose_dir"]) / "release-history.jsonl"
+if os.path.lexists(str(ledger)):
+    st = os.lstat(str(ledger))
+    if not stat.S_ISREG(st.st_mode) or not (st.st_mode & 0o222):
+        raise PermissionError(f"release-history.jsonl is not writable: {ledger}")
 entry = {
     "deployed_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
     "action": "rollback",
@@ -1170,6 +1301,8 @@ entry = {
 }
 with open(ledger, "a", encoding="utf-8") as fh:
     fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+    fh.flush()
+    os.fsync(fh.fileno())
 PY
 echo "direct_restore_ok:${RESTORE_BUILD_ID}"
 """
@@ -1181,6 +1314,12 @@ echo "direct_restore_ok:${RESTORE_BUILD_ID}"
     )
     if proc.returncode != 0:
         detail = (proc.stderr or proc.stdout).strip()
+        if not service_already_stopped and (
+            proc.returncode in (3, 4) or "PRE_STOP_HALTED" in detail
+        ):
+            raise _PreStopHaltError(
+                2, f"direct baseline restore rejected before stopping service: {detail}"
+            )
         raise RuntimeError(
             f"direct restore to baseline {restore_short} failed: {detail}"
         )
@@ -1195,8 +1334,8 @@ def _step1_preflight_remote(
     host: str,
     compose_dir: str,
     db_relpath: str,
-    prev_short: str,
-    target_short: str,
+    prev_prefix: str,
+    target_prefix: str,
     prev_sha: str,
     target_sha: str,
     release_id: str,
@@ -1204,13 +1343,13 @@ def _step1_preflight_remote(
     explicit_backup: str | None,
     runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
 ) -> dict[str, Any]:
-    """Pre-stop full inspection of ledger tail, full-SHA integrity, registry + local Docker images,
-    live DB regular-file check, evidence lexists, and backup sha256/hardlink/inode locking."""
+    """Pre-stop full inspection of ledger tail, contiguous B->C contradictions, live health,
+    ledger writability, registry + local Docker images, parent dir chains, sidecars, and backup lock."""
     cfg = {
         "compose_dir": compose_dir,
         "db_relpath": db_relpath,
-        "prev_short": prev_short,
-        "target_short": target_short,
+        "prev_prefix": prev_prefix,
+        "target_prefix": target_prefix,
         "prev_sha": prev_sha,
         "target_sha": target_sha,
         "release_id": release_id,
@@ -1223,21 +1362,69 @@ import base64, hashlib, json, os, re, shutil, stat, subprocess, sys, urllib.erro
 from pathlib import Path
 
 FULL_HEX_RE = re.compile(r"^[0-9a-f]{40}$|^[0-9a-f]{64}$")
+HEX_PREFIX_RE = re.compile(r"^[0-9a-f]{7,64}$")
 
 cfg = json.loads(base64.b64decode(sys.argv[1]).decode("utf-8"))
 compose_dir = Path(cfg["compose_dir"])
 real_compose = Path(os.path.realpath(str(compose_dir)))
 db_relpath = cfg["db_relpath"]
-prev_short = cfg["prev_short"]
-target_short_arg = cfg["target_short"]
-prev_sha_arg = cfg["prev_sha"].lower()
-target_sha_arg = cfg["target_sha"].lower()
+prev_prefix = cfg["prev_prefix"]
+target_prefix_arg = cfg["target_prefix"]
+prev_sha_arg = cfg["prev_sha"]
+target_sha_arg = cfg["target_sha"]
 release_id = cfg["release_id"]
 caller_has_migration = bool(cfg["has_migration"])
 explicit_backup = cfg["explicit_backup"].strip()
 
-# 1. Read release-history.jsonl + compute ledger fingerprint
+def check_dir_chain(root_dir, target_path):
+    # Verify every directory from root_dir to target_path.parent is a real directory (not symlink).
+    chain = []
+    rel_parts = Path(os.path.relpath(str(target_path.parent), str(root_dir))).parts
+    cur = Path(str(root_dir))
+    if not os.path.lexists(str(cur)) or os.path.islink(str(cur)) or not stat.S_ISDIR(os.lstat(str(cur)).st_mode):
+        return None, f"root directory is missing or symlink: {cur}"
+    st0 = os.lstat(str(cur))
+    chain.append([".", st0.st_dev, st0.st_ino])
+    for part in rel_parts:
+        if part == ".":
+            continue
+        if part == "..":
+            return None, f"parent path escapes root: {target_path}"
+        cur = cur / part
+        if not os.path.lexists(str(cur)):
+            return None, f"parent directory does not exist: {cur}"
+        if os.path.islink(str(cur)):
+            return None, f"parent directory must not be a symlink: {cur}"
+        st = os.lstat(str(cur))
+        if not stat.S_ISDIR(st.st_mode):
+            return None, f"parent component is not a directory: {cur}"
+        chain.append([os.path.relpath(str(cur), str(root_dir)), st.st_dev, st.st_ino])
+    return chain, ""
+
+# 1. Read release-history.jsonl + compute ledger sha256 + check writability
 ledger_path = real_compose / "release-history.jsonl"
+ledger_writable = False
+ledger_write_error = ""
+if os.path.lexists(str(ledger_path)):
+    st_l = os.lstat(str(ledger_path))
+    if not stat.S_ISREG(st_l.st_mode):
+        ledger_write_error = f"release-history.jsonl is not a regular file: {ledger_path}"
+    elif not (st_l.st_mode & 0o222):
+        ledger_write_error = f"release-history.jsonl is read-only (mode={oct(st_l.st_mode & 0o777)}): {ledger_path}"
+    else:
+        try:
+            with open(ledger_path, "ab"):
+                pass
+            ledger_writable = True
+        except OSError as exc:
+            ledger_write_error = f"release-history.jsonl not writable: {exc}"
+else:
+    st_d = os.lstat(str(real_compose))
+    if bool(st_d.st_mode & 0o222) and os.access(str(real_compose), os.W_OK):
+        ledger_writable = True
+    else:
+        ledger_write_error = f"compose directory not writable for release-history.jsonl: {real_compose}"
+
 ledger_raw = b""
 entries = []
 if ledger_path.is_file():
@@ -1256,41 +1443,39 @@ if ledger_path.is_file():
 ledger_sha256 = hashlib.sha256(ledger_raw).hexdigest()
 ledger_entry_count = len(entries)
 
-# Validate internal SHA consistency helper
 def validate_entry_shas(entry, label):
-    tsha = str(entry.get("target_sha") or "").strip().lower()
-    short = str(entry.get("short_sha") or "").strip().lower()
-    psha = str(entry.get("prev_sha") or "").strip().lower()
+    tsha = str(entry.get("target_sha") or "").strip()
+    short = str(entry.get("short_sha") or "").strip()
+    psha = str(entry.get("prev_sha") or "").strip()
     bid = str(entry.get("build_id") or "").strip()
     if not FULL_HEX_RE.fullmatch(tsha):
-        return f"{label}: invalid or missing full target_sha ({tsha!r})"
-    if short and short != tsha[:12]:
-        return f"{label}: short_sha ({short}) does not match target_sha prefix ({tsha[:12]})"
+        return f"{label}: invalid or missing full lowercase target_sha ({tsha!r})"
+    if short and (not HEX_PREFIX_RE.fullmatch(short) or len(short) > len(tsha) or not tsha.startswith(short)):
+        return f"{label}: short_sha ({short!r}) is not a strict prefix of target_sha ({tsha!r})"
     if bid and bid != f"{tsha[:12]}-linux-x86_64":
-        return f"{label}: build_id ({bid}) conflicts with target_sha ({tsha[:12]})"
+        return f"{label}: build_id ({bid!r}) conflicts with target_sha ({tsha[:12]!r})"
     if psha and not FULL_HEX_RE.fullmatch(psha):
-        return f"{label}: invalid full prev_sha ({psha!r})"
+        return f"{label}: invalid full lowercase prev_sha ({psha!r})"
     return ""
 
-# Detect short-SHA prefix collisions across ledger entries
-prefix_to_fulls = {}
+# Check strict prefix ambiguity across ledger SHAs
+all_full_shas = set()
 for e in entries:
     for field in ("target_sha", "prev_sha"):
-        v = str(e.get(field) or "").strip().lower()
+        v = str(e.get(field) or "").strip()
         if FULL_HEX_RE.fullmatch(v):
-            prefix_to_fulls.setdefault(v[:12], set()).add(v)
+            all_full_shas.add(v)
 
 sha_conflict_error = ""
-if not prev_sha_arg and len(prefix_to_fulls.get(prev_short, set())) > 1:
-    sha_conflict_error = (
-        f"ambiguous prev_short ({prev_short}) matches multiple full SHAs in ledger; pass full --prev-sha"
-    )
-if target_short_arg and not target_sha_arg and len(prefix_to_fulls.get(target_short_arg, set())) > 1:
-    sha_conflict_error = (
-        f"ambiguous target_short ({target_short_arg}) matches multiple full SHAs in ledger; pass full --target-sha"
-    )
+if not prev_sha_arg:
+    prev_matches_all = [s for s in all_full_shas if s.startswith(prev_prefix)]
+    if len(prev_matches_all) > 1:
+        sha_conflict_error = f"ambiguous prev_short ({prev_prefix}) matches multiple full SHAs in ledger; pass full --prev-sha"
+if not sha_conflict_error and target_prefix_arg and not target_sha_arg:
+    target_matches_all = [s for s in all_full_shas if s.startswith(target_prefix_arg)]
+    if len(target_matches_all) > 1:
+        sha_conflict_error = f"ambiguous target_short ({target_prefix_arg}) matches multiple full SHAs in ledger; pass full --target-sha"
 
-# Find latest succeeded entry & trailing entries after it
 latest_succeeded_idx = -1
 for idx in range(len(entries) - 1, -1, -1):
     if entries[idx].get("result") == "succeeded":
@@ -1300,39 +1485,51 @@ for idx in range(len(entries) - 1, -1, -1):
 latest_succeeded = entries[latest_succeeded_idx] if latest_succeeded_idx >= 0 else None
 trailing_entries = entries[latest_succeeded_idx + 1 :] if latest_succeeded_idx >= 0 else list(entries)
 
-# Also probe live /api/health to detect already-recovered baseline when ledger has no failed tail
+# Probe live /api/health
+live_health_reachable = False
 live_health_build_id = ""
 try:
     opener_h = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     with opener_h.open(urllib.request.Request("http://127.0.0.1:7878/api/health"), timeout=2) as hresp:
         hdoc = json.loads(hresp.read().decode("utf-8"))
-        if isinstance(hdoc, dict) and hdoc.get("status") == "ok":
-            live_health_build_id = str(hdoc.get("build_id") or "")
+        if isinstance(hdoc, dict) and hdoc.get("build_id"):
+            live_health_reachable = True
+            live_health_build_id = str(hdoc["build_id"]).strip()
 except Exception:
     pass
 
 rollback_mode = "mismatch"
 restore_sha = ""
-resolved_target_short = target_short_arg
+resolved_target_short = target_prefix_arg[:12] if len(target_prefix_arg) >= 12 else ""
 resolved_target_sha = target_sha_arg
 latest_short = ""
 latest_prev_short = ""
 duplicate_rollback_error = ""
-active_target_entry = None
+bc_group_entries = []
+
+def check_bc_group_contradictions(group):
+    if len(group) <= 1:
+        return ""
+    mig_set = {bool(e.get("has_migration")) for e in group}
+    if len(mig_set) > 1:
+        return "conflicting has_migration values across multiple B->C ledger records"
+    bk_set = {str(e.get("pre_migration_backup") or "").strip() for e in group}
+    if len(bk_set) > 1:
+        return "conflicting pre_migration_backup values across multiple B->C ledger records"
+    return ""
 
 if not sha_conflict_error and latest_succeeded is not None:
     err_ls = validate_entry_shas(latest_succeeded, "latest_succeeded")
     if err_ls:
         sha_conflict_error = err_ls
     else:
-        ls_tsha = str(latest_succeeded.get("target_sha") or "").strip().lower()
+        ls_tsha = str(latest_succeeded.get("target_sha") or "").strip()
         ls_short = ls_tsha[:12]
-        ls_psha = str(latest_succeeded.get("prev_sha") or "").strip().lower()
+        ls_psha = str(latest_succeeded.get("prev_sha") or "").strip()
         ls_action = str(latest_succeeded.get("action") or "deploy").strip().lower()
         latest_short = ls_short
         latest_prev_short = ls_psha[:12] if ls_psha else ""
 
-        # Check trailing failed deploy entries after latest_succeeded
         trailing_failed_deploys = [
             e for e in trailing_entries
             if str(e.get("action") or "deploy").strip().lower() == "deploy"
@@ -1345,61 +1542,56 @@ if not sha_conflict_error and latest_succeeded is not None:
                 break
 
         if not sha_conflict_error:
-            # Case 1: latest_succeeded is ALREADY B (either via rollback or original deploy)
             b_matches_ls = (
                 (prev_sha_arg and ls_tsha == prev_sha_arg)
-                or (not prev_sha_arg and ls_short == prev_short)
+                or (not prev_sha_arg and ls_tsha.startswith(prev_prefix))
             )
             if b_matches_ls:
                 if trailing_failed_deploys:
-                    # There is an active un-recovered failed deploy after B!
                     distinct_failed_targets = {
-                        str(e.get("target_sha") or "").strip().lower()
-                        for e in trailing_failed_deploys
+                        str(e.get("target_sha") or "").strip() for e in trailing_failed_deploys
                     }
                     if len(distinct_failed_targets) > 1:
                         sha_conflict_error = "multiple conflicting failed deploys after baseline B in ledger"
                     else:
+                        bad_prev = [
+                            str(e.get("prev_sha") or "").strip()
+                            for e in trailing_failed_deploys
+                            if str(e.get("prev_sha") or "").strip() != ls_tsha
+                        ]
                         fe = trailing_failed_deploys[-1]
-                        fe_tsha = str(fe.get("target_sha") or "").strip().lower()
-                        fe_psha = str(fe.get("prev_sha") or "").strip().lower()
-                        if fe_psha != ls_tsha:
+                        fe_tsha = str(fe.get("target_sha") or "").strip()
+                        if bad_prev:
                             sha_conflict_error = (
-                                f"failed deploy prev_sha ({fe_psha}) does not match full baseline B target_sha ({ls_tsha})"
+                                f"failed deploy prev_sha ({bad_prev[0]}) does not match full baseline B target_sha ({ls_tsha})"
                             )
                         elif target_sha_arg and fe_tsha != target_sha_arg:
                             sha_conflict_error = (
                                 f"caller target_sha ({target_sha_arg}) contradicts ledger failed deploy ({fe_tsha})"
                             )
-                        elif target_short_arg and fe_tsha[:12] != target_short_arg:
+                        elif target_prefix_arg and not fe_tsha.startswith(target_prefix_arg):
                             sha_conflict_error = (
-                                f"caller target_short ({target_short_arg}) contradicts ledger failed deploy ({fe_tsha[:12]})"
+                                f"caller target_short ({target_prefix_arg}) contradicts ledger failed deploy ({fe_tsha})"
                             )
                         else:
-                            rollback_mode = "direct_restore_to_baseline"
-                            restore_sha = ls_tsha
-                            resolved_target_sha = fe_tsha
-                            resolved_target_short = fe_tsha[:12]
-                            active_target_entry = fe
+                            contra = check_bc_group_contradictions(trailing_failed_deploys)
+                            if contra:
+                                sha_conflict_error = contra
+                            else:
+                                rollback_mode = "direct_restore_to_baseline"
+                                restore_sha = ls_tsha
+                                resolved_target_sha = fe_tsha
+                                resolved_target_short = fe_tsha[:12]
+                                bc_group_entries = trailing_failed_deploys
                 elif ls_action == "rollback":
-                    # Tail is ALREADY a completed rollback to B -> NEVER overwrite B-current!
                     duplicate_rollback_error = (
                         f"ledger tail is already a completed rollback to {ls_short}; refusing duplicate rollback"
                     )
-                elif live_health_build_id == f"{ls_short}-linux-x86_64":
-                    # No failed deploy C recorded AND production is ALREADY healthy on B!
-                    duplicate_rollback_error = (
-                        f"production is already healthy on target baseline {ls_short} with no pending failed deploy; "
-                        "refusing duplicate rollback that could overwrite new writes"
-                    )
                 else:
-                    # Unrecorded failed cutover while live service is NOT healthy on B
                     rollback_mode = "direct_restore_to_baseline"
                     restore_sha = ls_tsha
             else:
-                # Case 2: latest_succeeded is C (deployed over B) -> ledger_rollback_from_target
                 if trailing_failed_deploys:
-                    # A newer deploy D was attempted after C -> ledger tail moved past C!
                     sha_conflict_error = (
                         "ledger has trailing failed deploy after latest succeeded release; refusing ambiguous rollback"
                     )
@@ -1408,37 +1600,55 @@ if not sha_conflict_error and latest_succeeded is not None:
                 else:
                     prev_matches = (
                         (prev_sha_arg and ls_psha == prev_sha_arg)
-                        or (not prev_sha_arg and ls_psha[:12] == prev_short)
+                        or (not prev_sha_arg and ls_psha.startswith(prev_prefix))
                     )
                     target_matches = (
                         (not target_sha_arg or ls_tsha == target_sha_arg)
-                        and (not target_short_arg or ls_short == target_short_arg)
+                        and (not target_prefix_arg or ls_tsha.startswith(target_prefix_arg))
                     )
                     if prev_matches and target_matches:
-                        # Also verify full-SHA chain link against prior succeeded entry for B if present
-                        prior_b_shas = {
-                            str(e.get("target_sha") or "").strip().lower()
-                            for e in entries[:latest_succeeded_idx]
-                            if e.get("result") == "succeeded"
-                            and str(e.get("target_sha") or "").strip().lower()[:12] == prev_short
-                        }
+                        prior_b_idx = -1
+                        prior_b_shas = set()
+                        for idx_p in range(latest_succeeded_idx):
+                            pe = entries[idx_p]
+                            pt = str(pe.get("target_sha") or "").strip()
+                            if pe.get("result") == "succeeded" and pt.startswith(prev_prefix):
+                                prior_b_idx = idx_p
+                                prior_b_shas.add(pt)
                         if prior_b_shas and ls_psha not in prior_b_shas:
                             sha_conflict_error = (
-                                f"ledger prev_sha ({ls_psha}) does not match prior full SHA for {prev_short} ({sorted(prior_b_shas)})"
+                                f"ledger prev_sha ({ls_psha}) does not match prior full SHA for {prev_prefix} ({sorted(prior_b_shas)})"
                             )
                         else:
-                            rollback_mode = "ledger_rollback_from_target"
-                            restore_sha = ls_psha
-                            resolved_target_sha = ls_tsha
-                            resolved_target_short = ls_short
-                            active_target_entry = latest_succeeded
+                            # Scan ALL contiguous B->C deploy entries since prior_b_idx for contradictions!
+                            group = [
+                                e for e in entries[prior_b_idx + 1 : latest_succeeded_idx + 1]
+                                if str(e.get("action") or "deploy").strip().lower() == "deploy"
+                                and str(e.get("target_sha") or "").strip() == ls_tsha
+                                and str(e.get("prev_sha") or "").strip() == ls_psha
+                            ]
+                            for idx_g, ge in enumerate(group):
+                                err_g = validate_entry_shas(ge, f"bc_group[{idx_g}]")
+                                if err_g:
+                                    sha_conflict_error = err_g
+                                    break
+                            if not sha_conflict_error:
+                                contra = check_bc_group_contradictions(group)
+                                if contra:
+                                    sha_conflict_error = contra
+                                else:
+                                    rollback_mode = "ledger_rollback_from_target"
+                                    restore_sha = ls_psha
+                                    resolved_target_sha = ls_tsha
+                                    resolved_target_short = ls_short
+                                    bc_group_entries = group
 
-# Authoritative migration decision:
-# True if caller passed --has-migration OR active ledger release has has_migration=true OR caller passed explicit --backup-path!
-ledger_has_migration = bool(active_target_entry.get("has_migration")) if active_target_entry is not None else False
+active_target_entry = bc_group_entries[-1] if bc_group_entries else None
+ledger_has_migration = any(bool(e.get("has_migration")) for e in bc_group_entries)
 effective_has_migration = caller_has_migration or ledger_has_migration or bool(explicit_backup)
+resolved_prev_short = restore_sha[:12] if FULL_HEX_RE.fullmatch(restore_sha) else (prev_prefix[:12] if len(prev_prefix) >= 12 else "")
 
-# 2. Strict dual-repo registry check (non-empty layers, size > 0, exact Content-Range) + local Docker image check
+# 2. Strict dual-repo registry + local Docker engine check
 ACCEPT = ", ".join([
     "application/vnd.oci.image.index.v1+json",
     "application/vnd.docker.distribution.manifest.list.v2+json",
@@ -1484,62 +1694,50 @@ def check_repo_tag(repo, tag):
             if len(body) != 1 or actual != expected:
                 raise RuntimeError(f"{repo}:{tag} blob {d} size mismatch (expected={expected}, actual={actual}, read={len(body)})")
 
-for repo in ("qsuite", "qsuite-worker"):
-    try:
-        check_repo_tag(repo, prev_short)
-    except Exception as exc:
-        registry_ok = False
-        registry_errors.append(f"{repo}:{prev_short}: {exc}")
-
-# Verify BOTH qsuite:<prev_short> and qsuite-worker:<prev_short> exist in local Docker engine before stopping!
 docker_images_ok = True
 docker_image_errors = []
-for repo in ("qsuite", "qsuite-worker"):
-    img = f"127.0.0.1:5000/{repo}:{prev_short}"
-    dproc = subprocess.run(
-        ["docker", "image", "inspect", img],
-        capture_output=True,
-        text=True,
-        timeout=10,
-        check=False,
-    )
-    if dproc.returncode != 0:
-        docker_images_ok = False
-        docker_image_errors.append(f"local docker image missing: {img}")
+if resolved_prev_short:
+    for repo in ("qsuite", "qsuite-worker"):
+        try:
+            check_repo_tag(repo, resolved_prev_short)
+        except Exception as exc:
+            registry_ok = False
+            registry_errors.append(f"{repo}:{resolved_prev_short}: {exc}")
+        img = f"127.0.0.1:5000/{repo}:{resolved_prev_short}"
+        dproc = subprocess.run(["docker", "image", "inspect", img], capture_output=True, text=True, timeout=10, check=False)
+        if dproc.returncode != 0:
+            docker_images_ok = False
+            docker_image_errors.append(f"local docker image missing: {img}")
+else:
+    registry_ok = False
+    docker_images_ok = False
+    registry_errors.append("cannot resolve 12-char prev_short for registry check")
 
-# 3. Validate db_path: no symlink component, confined in real_compose, and MUST be regular file (not dir/symlink!)
+# 3. Validate db_path, parent directory chain, AND sidecars (-wal / -shm)!
 db_path = real_compose / db_relpath
-db_path_error = ""
-cur = db_path
-while True:
-    if os.path.islink(str(cur)):
-        db_path_error = f"db_path or parent directory is a symlink: {cur}"
-        break
-    if os.path.abspath(str(cur)) == os.path.abspath(str(real_compose)):
-        break
-    if cur.parent == cur:
-        break
-    cur = cur.parent
+db_parent_chain, db_path_error = check_dir_chain(real_compose, db_path)
 if not db_path_error:
-    real_db_parent = os.path.realpath(str(db_path.parent))
-    try:
-        if os.path.commonpath([str(real_compose), real_db_parent]) != str(real_compose):
-            db_path_error = f"db_path parent escapes compose_dir: {real_db_parent}"
-    except ValueError:
-        db_path_error = f"db_path parent escapes compose_dir: {real_db_parent}"
-if not db_path_error and os.path.lexists(str(db_path)):
-    st_live_db = os.lstat(str(db_path))
-    if not stat.S_ISREG(st_live_db.st_mode):
-        db_path_error = f"db_path must be a regular file (not directory/symlink/special): {db_path}"
+    if os.path.islink(str(db_path)):
+        db_path_error = f"db_path must not be a symlink: {db_path}"
+    elif os.path.lexists(str(db_path)):
+        if not stat.S_ISREG(os.lstat(str(db_path)).st_mode):
+            db_path_error = f"db_path must be a regular file (not directory/symlink/special): {db_path}"
+if not db_path_error:
+    for suffix in ("-wal", "-shm"):
+        sp = Path(f"{db_path}{suffix}")
+        if os.path.lexists(str(sp)):
+            if os.path.islink(str(sp)) or not stat.S_ISREG(os.lstat(str(sp)).st_mode):
+                db_path_error = f"db sidecar must be a regular file (not symlink/dangling/dir): {sp}"
+                break
 
-# 4. Evidence non-clobber check (os.path.lexists catches dangling symlinks too!)
+# 4. Validate backups/ parent directory chain + evidence lexists
 backups_dir = real_compose / "backups"
-backups_is_symlink = os.path.islink(str(backups_dir))
+backups_parent_chain, backups_dir_error = check_dir_chain(real_compose, backups_dir / "placeholder")
 allowed_backups_root = os.path.realpath(str(backups_dir)) if backups_dir.exists() else os.path.normpath(str(backups_dir))
 evidence_dir = backups_dir / f"rolled-back-{release_id}"
 evidence_lexists = os.path.lexists(str(evidence_dir))
 
-# 5. Strict backup identity binding + hardlink ban + Step 1 sha256 locking
+# 5. Strict backup identity binding + hardlink ban + Step 1 sha256 lock
 backup_path = ""
 backup_real_path = ""
 expected_backup_name = ""
@@ -1553,12 +1751,12 @@ backup_sha256 = ""
 backup_error = ""
 
 if effective_has_migration:
-    if backups_is_symlink:
-        backup_error = f"backups directory must not be a symlink: {backups_dir}"
-    elif not resolved_target_short:
-        backup_error = "cannot determine failed target_short for canonical backup binding"
+    if backups_dir_error:
+        backup_error = backups_dir_error
+    elif not resolved_target_short or not resolved_prev_short:
+        backup_error = "cannot determine canonical prev/target short SHA for backup binding"
     else:
-        expected_backup_name = f"pre-release-{prev_short}-to-{resolved_target_short}.db"
+        expected_backup_name = f"pre-release-{resolved_prev_short}-to-{resolved_target_short}.db"
         ledger_bk = None
         if active_target_entry is not None:
             raw_bk = active_target_entry.get("pre_migration_backup")
@@ -1628,9 +1826,8 @@ if effective_has_migration:
                             if (st_db.st_dev, st_db.st_ino) == (st.st_dev, st.st_ino):
                                 backup_error = "backup and target db_path share the same inode"
                         if not backup_error:
-                            # Check against earlier ledger backup paths for inode/path collision
                             for e in entries:
-                                if e is active_target_entry:
+                                if e in bc_group_entries:
                                     continue
                                 eb = str(e.get("pre_migration_backup") or "").strip()
                                 if not eb or os.path.normpath(eb) == os.path.normpath(real_p):
@@ -1655,7 +1852,6 @@ if effective_has_migration:
                 else:
                     backup_error = f"pre-migration backup not found: {backup_path}"
 
-# 6. Measure live db/qsuite.db{,-wal,-shm} and /data free bytes
 live_db_size = 0
 for suffix in ("", "-wal", "-shm"):
     p = Path(f"{db_path}{suffix}")
@@ -1670,8 +1866,13 @@ free_bytes = shutil.disk_usage(disk_root).free
 print(json.dumps({
     "ledger_sha256": ledger_sha256,
     "ledger_entry_count": ledger_entry_count,
+    "ledger_writable": ledger_writable,
+    "ledger_write_error": ledger_write_error,
+    "live_health_reachable": live_health_reachable,
+    "live_health_build_id": live_health_build_id,
     "rollback_mode": rollback_mode,
     "restore_sha": restore_sha,
+    "resolved_prev_short": resolved_prev_short,
     "resolved_target_short": resolved_target_short,
     "resolved_target_sha": resolved_target_sha,
     "latest_succeeded_short": latest_short,
@@ -1686,6 +1887,8 @@ print(json.dumps({
     "docker_image_errors": docker_image_errors,
     "db_path": str(db_path),
     "db_path_error": db_path_error,
+    "db_parent_chain": db_parent_chain or [],
+    "backups_parent_chain": backups_parent_chain or [],
     "allowed_backups_root": allowed_backups_root,
     "evidence_dir": str(evidence_dir),
     "evidence_lexists": evidence_lexists,
@@ -1720,7 +1923,9 @@ print(json.dumps({
     try:
         doc = json.loads(proc.stdout)
     except json.JSONDecodeError as exc:
-        raise _PreStopHaltError(1, f"step 1 preflight returned invalid JSON: {exc}") from exc
+        raise _PreStopHaltError(
+            1, f"step 1 preflight returned invalid JSON: {exc}"
+        ) from exc
     if not isinstance(doc, dict):
         raise _PreStopHaltError(1, "step 1 preflight payload is not a JSON object")
     return doc
@@ -1736,8 +1941,9 @@ def _step3_recheck_before_stop(
     prev_short: str,
     runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
 ) -> dict[str, Any]:
-    """Fresh pre-stop check of ledger tail, evidence lexists, backup identity, local Docker images,
-    live DB regular-file type, and /data disk space immediately before stopping ``qsuited``."""
+    """Final pre-stop gate: ledger sha256 & writability, live health, backup fresh sha256 +
+    (dev,ino,size,nlink), real-dir parent chains, regular db + sidecars, evidence lexists,
+    local Docker images, and /data disk space."""
     cfg = {
         "compose_dir": compose_dir,
         "db_relpath": db_relpath,
@@ -1747,7 +1953,7 @@ def _step3_recheck_before_stop(
     }
     cfg_b64 = base64.b64encode(json.dumps(cfg).encode("utf-8")).decode("ascii")
     remote_py = r"""
-import base64, hashlib, json, os, shutil, stat, subprocess, sys
+import base64, hashlib, json, os, shutil, stat, subprocess, sys, urllib.request
 from pathlib import Path
 
 cfg = json.loads(base64.b64decode(sys.argv[1]).decode("utf-8"))
@@ -1757,16 +1963,69 @@ bk_path = Path(cfg["backup_real_path"])
 evidence_dir = cfg["evidence_dir"]
 prev_short = cfg["prev_short"]
 
+def check_dir_chain(root_dir, target_path):
+    chain = []
+    rel_parts = Path(os.path.relpath(str(target_path.parent), str(root_dir))).parts
+    cur = Path(str(root_dir))
+    if not os.path.lexists(str(cur)) or os.path.islink(str(cur)) or not stat.S_ISDIR(os.lstat(str(cur)).st_mode):
+        return None, f"root directory is missing or symlink: {cur}"
+    st0 = os.lstat(str(cur))
+    chain.append([".", st0.st_dev, st0.st_ino])
+    for part in rel_parts:
+        if part == ".":
+            continue
+        if part == "..":
+            return None, f"parent path escapes root: {target_path}"
+        cur = cur / part
+        if not os.path.lexists(str(cur)):
+            return None, f"parent directory does not exist: {cur}"
+        if os.path.islink(str(cur)):
+            return None, f"parent directory must not be a symlink: {cur}"
+        st = os.lstat(str(cur))
+        if not stat.S_ISDIR(st.st_mode):
+            return None, f"parent component is not a directory: {cur}"
+        chain.append([os.path.relpath(str(cur), str(root_dir)), st.st_dev, st.st_ino])
+    return chain, ""
+
 ledger_path = compose_dir / "release-history.jsonl"
 ledger_raw = ledger_path.read_bytes() if ledger_path.is_file() else b""
 ledger_sha256 = hashlib.sha256(ledger_raw).hexdigest()
+ledger_writable = False
+if os.path.lexists(str(ledger_path)):
+    st_l = os.lstat(str(ledger_path))
+    if stat.S_ISREG(st_l.st_mode) and bool(st_l.st_mode & 0o222):
+        try:
+            with open(ledger_path, "ab"):
+                pass
+            ledger_writable = True
+        except OSError:
+            pass
+else:
+    st_d = os.lstat(str(compose_dir))
+    ledger_writable = bool(st_d.st_mode & 0o222) and os.access(str(compose_dir), os.W_OK)
+
+live_health_reachable = False
+live_health_build_id = ""
+try:
+    opener_h = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    with opener_h.open(urllib.request.Request("http://127.0.0.1:7878/api/health"), timeout=2) as hresp:
+        hdoc = json.loads(hresp.read().decode("utf-8"))
+        if isinstance(hdoc, dict) and hdoc.get("build_id"):
+            live_health_reachable = True
+            live_health_build_id = str(hdoc["build_id"]).strip()
+except Exception:
+    pass
 
 evidence_lexists = os.path.lexists(evidence_dir) if evidence_dir else False
+
+db_parent_chain, db_parent_error = check_dir_chain(compose_dir, db_path)
+backups_parent_chain, backups_parent_error = check_dir_chain(compose_dir, compose_dir / "backups" / "placeholder")
 
 backup_size = 0
 backup_dev = 0
 backup_ino = 0
 backup_nlink = 0
+backup_sha256 = ""
 backup_is_symlink = os.path.islink(str(bk_path)) if str(bk_path) else False
 if str(bk_path) and not backup_is_symlink and os.path.lexists(str(bk_path)):
     st = os.lstat(bk_path)
@@ -1775,10 +2034,28 @@ if str(bk_path) and not backup_is_symlink and os.path.lexists(str(bk_path)):
         backup_dev = st.st_dev
         backup_ino = st.st_ino
         backup_nlink = st.st_nlink
+        h = hashlib.sha256()
+        with open(bk_path, "rb") as fh:
+            while True:
+                chunk = fh.read(1024 * 1024)
+                if not chunk:
+                    break
+                h.update(chunk)
+        backup_sha256 = h.hexdigest()
 
 db_is_regular = True
 if os.path.lexists(str(db_path)):
-    db_is_regular = stat.S_ISREG(os.lstat(str(db_path)).st_mode)
+    db_is_regular = (not os.path.islink(str(db_path))) and stat.S_ISREG(os.lstat(str(db_path)).st_mode)
+
+sidecars_ok = True
+sidecar_error = ""
+for suffix in ("-wal", "-shm"):
+    sp = Path(f"{db_path}{suffix}")
+    if os.path.lexists(str(sp)):
+        if os.path.islink(str(sp)) or not stat.S_ISREG(os.lstat(str(sp)).st_mode):
+            sidecars_ok = False
+            sidecar_error = f"sidecar must be regular file (not symlink/dangling/dir): {sp}"
+            break
 
 live_db_size = 0
 for suffix in ("", "-wal", "-shm"):
@@ -1801,13 +2078,23 @@ disk_root = "/data" if os.path.exists("/data") else str(compose_dir)
 free_bytes = shutil.disk_usage(disk_root).free
 print(json.dumps({
     "ledger_sha256": ledger_sha256,
+    "ledger_writable": ledger_writable,
+    "live_health_reachable": live_health_reachable,
+    "live_health_build_id": live_health_build_id,
     "evidence_lexists": evidence_lexists,
+    "db_parent_chain": db_parent_chain or [],
+    "db_parent_error": db_parent_error,
+    "backups_parent_chain": backups_parent_chain or [],
+    "backups_parent_error": backups_parent_error,
     "backup_size_bytes": backup_size,
     "backup_dev": backup_dev,
     "backup_ino": backup_ino,
     "backup_nlink": backup_nlink,
+    "backup_sha256": backup_sha256,
     "backup_is_symlink": backup_is_symlink,
     "db_is_regular": db_is_regular,
+    "sidecars_ok": sidecars_ok,
+    "sidecar_error": sidecar_error,
     "docker_images_ok": docker_images_ok,
     "docker_image_errors": docker_image_errors,
     "live_db_size_bytes": live_db_size,
@@ -1830,7 +2117,9 @@ print(json.dumps({
     try:
         doc = json.loads(proc.stdout)
     except json.JSONDecodeError as exc:
-        raise _PreStopHaltError(3, f"step 3 pre-stop check returned invalid JSON: {exc}") from exc
+        raise _PreStopHaltError(
+            3, f"step 3 pre-stop check returned invalid JSON: {exc}"
+        ) from exc
     if not isinstance(doc, dict):
         raise _PreStopHaltError(3, "step 3 pre-stop check payload is not a JSON object")
     return doc
@@ -1875,10 +2164,14 @@ def rollback_release(
 ) -> dict[str, Any]:
     """Execute deterministic Path A (no migration) or Path B (7-step migration) rollback.
 
-    EVERY failure before Step 4 uniformly returns ``status="halted"``,
-    ``stopped_service=False``, ``qsuited_stopped=False``.
+    Single state-machine invariant: ``service_stopped`` starts ``False`` and becomes
+    ``True`` ONLY once production service stop/cutover actually begins. Any failure
+    while ``service_stopped == False`` ALWAYS returns ``status="halted"``,
+    ``stopped_service=False``.
     """
-    initial_path = (
+    service_stopped = False
+    current_step = 0
+    path_label = (
         "migration_7step_restore"
         if (has_migration or bool(backup_path))
         else "no_migration_fast_rollback"
@@ -1887,11 +2180,11 @@ def rollback_release(
 
     try:
         (
-            norm_prev,
-            norm_target,
+            prev_prefix,
+            target_prefix,
             norm_prev_sha,
             norm_target_sha,
-            expected_build_id,
+            expected_build_id_hint,
             rid,
             db_relpath,
         ) = validate_rollback_args(
@@ -1906,18 +2199,15 @@ def rollback_release(
             compose_dir=compose_dir,
             db_path=db_path,
         )
-    except ValueError as exc:
-        steps.append({"step": 0, "name": "validate_args", "ok": False, "reason": str(exc)})
-        return _halted(path=initial_path, step=0, reason=str(exc), steps=steps)
 
-    # Step 1: Pre-stop full triple, ledger tail, registry + local Docker & backup lock
-    try:
+        # Step 1: Pre-stop full triple, ledger tail, live health, writability, images & backup lock
+        current_step = 1
         pre = _step1_preflight_remote(
             host=host,
             compose_dir=compose_dir,
             db_relpath=db_relpath,
-            prev_short=norm_prev,
-            target_short=norm_target,
+            prev_prefix=prev_prefix,
+            target_prefix=target_prefix,
             prev_sha=norm_prev_sha,
             target_sha=norm_target_sha,
             release_id=rid,
@@ -1925,109 +2215,537 @@ def rollback_release(
             explicit_backup=backup_path,
             runner=runner,
         )
-    except _PreStopHaltError as exc:
-        steps.append({"step": 1, "name": "preflight_triple_check", "ok": False, "reason": exc.reason})
-        return _halted(path=initial_path, step=1, reason=exc.reason, steps=steps)
 
-    effective_has_migration = (
-        bool(has_migration)
-        or bool(backup_path)
-        or bool(pre.get("effective_has_migration"))
-        or bool(pre.get("ledger_has_migration"))
-    )
-    path_label = (
-        "migration_7step_restore"
-        if effective_has_migration
-        else "no_migration_fast_rollback"
-    )
+        # Strict schema validation on required Step 1 fields!
+        step1_ledger_sha256 = _req_str(pre, "ledger_sha256")
+        if not SHA256_HEX_RE.fullmatch(step1_ledger_sha256):
+            raise ValueError(f"step 1 ledger_sha256 is not a valid 64-char sha256: {step1_ledger_sha256!r}")
+        ledger_writable = _req_bool(pre, "ledger_writable")
+        live_health_reachable = _req_bool(pre, "live_health_reachable")
+        live_health_build_id = _req_str(pre, "live_health_build_id", allow_empty=True)
+        rollback_mode = _req_str(pre, "rollback_mode")
+        registry_ok = _req_bool(pre, "registry_ok")
+        docker_images_ok = _req_bool(pre, "docker_images_ok")
+        evidence_dir_str = _req_str(pre, "evidence_dir")
+        evidence_lexists = _req_bool(pre, "evidence_lexists")
 
-    if pre.get("duplicate_rollback_error"):
-        steps.append({"step": 1, "name": "preflight_triple_check", "ok": False, "detail": pre})
-        return _halted(
-            path=path_label, step=1, reason=str(pre["duplicate_rollback_error"]), steps=steps
+        effective_has_migration = (
+            bool(has_migration)
+            or bool(backup_path)
+            or _req_bool(pre, "effective_has_migration")
+            or _req_bool(pre, "ledger_has_migration")
+        )
+        path_label = (
+            "migration_7step_restore"
+            if effective_has_migration
+            else "no_migration_fast_rollback"
         )
 
-    if pre.get("sha_conflict_error"):
-        steps.append({"step": 1, "name": "preflight_triple_check", "ok": False, "detail": pre})
-        return _halted(
-            path=path_label, step=1, reason=str(pre["sha_conflict_error"]), steps=steps
+        if pre.get("duplicate_rollback_error"):
+            steps.append({"step": 1, "name": "preflight_triple_check", "ok": False, "detail": pre})
+            return _halted(
+                path=path_label, step=1, reason=str(pre["duplicate_rollback_error"]), steps=steps
+            )
+
+        if pre.get("sha_conflict_error"):
+            steps.append({"step": 1, "name": "preflight_triple_check", "ok": False, "detail": pre})
+            return _halted(
+                path=path_label, step=1, reason=str(pre["sha_conflict_error"]), steps=steps
+            )
+
+        if not ledger_writable:
+            steps.append({"step": 1, "name": "preflight_triple_check", "ok": False, "detail": pre})
+            return _halted(
+                path=path_label,
+                step=1,
+                reason=str(pre.get("ledger_write_error") or "release-history.jsonl is not writable"),
+                steps=steps,
+            )
+
+        if rollback_mode not in {"ledger_rollback_from_target", "direct_restore_to_baseline"}:
+            steps.append({"step": 1, "name": "preflight_triple_check", "ok": False, "detail": pre})
+            return _halted(
+                path=path_label,
+                step=1,
+                reason=(
+                    f"ledger target mismatch: expected restore={prev_prefix} (from target={target_prefix or '*'}), "
+                    f"but latest succeeded is {pre.get('latest_succeeded_short')!r} "
+                    f"(prev={pre.get('latest_succeeded_prev_short')!r}); refusing to roll back wrong version"
+                ),
+                steps=steps,
+            )
+
+        restore_full_sha = _req_str(pre, "restore_sha", allow_empty=True).strip() or norm_prev_sha
+        if not FULL_HEX_SHA_RE.fullmatch(restore_full_sha) or not restore_full_sha.startswith(prev_prefix):
+            steps.append({"step": 1, "name": "preflight_triple_check", "ok": False, "detail": pre})
+            return _halted(
+                path=path_label,
+                step=1,
+                reason=f"cannot lock valid full restore SHA matching prefix {prev_prefix!r} (got {restore_full_sha!r})",
+                steps=steps,
+            )
+        norm_prev = restore_full_sha[:12]
+        expected_build_id = f"{norm_prev}-linux-x86_64"
+        if expected_build_id_hint and expected_build_id_hint != expected_build_id:
+            steps.append({"step": 1, "name": "preflight_triple_check", "ok": False, "detail": pre})
+            return _halted(
+                path=path_label,
+                step=1,
+                reason=f"prev_build_id ({expected_build_id_hint!r}) conflicts with resolved {expected_build_id!r}",
+                steps=steps,
+            )
+
+        resolved_target_full_sha = _req_str(pre, "resolved_target_sha", allow_empty=True).strip() or norm_target_sha
+        resolved_target_short = _req_str(pre, "resolved_target_short", allow_empty=True).strip()
+        if resolved_target_full_sha:
+            if not FULL_HEX_SHA_RE.fullmatch(resolved_target_full_sha):
+                raise ValueError(f"invalid resolved_target_sha: {resolved_target_full_sha!r}")
+            if target_prefix and not resolved_target_full_sha.startswith(target_prefix):
+                raise ValueError(
+                    f"target_short ({target_prefix!r}) is not a prefix of resolved_target_sha ({resolved_target_full_sha!r})"
+                )
+            resolved_target_short = resolved_target_full_sha[:12]
+        elif not resolved_target_short and len(target_prefix) >= 12:
+            resolved_target_short = target_prefix[:12]
+
+        expected_c_build_id = (
+            f"{resolved_target_short}-linux-x86_64" if len(resolved_target_short) == 12 else ""
         )
 
-    rollback_mode = str(pre.get("rollback_mode") or "mismatch")
-    if rollback_mode not in {"ledger_rollback_from_target", "direct_restore_to_baseline"}:
-        steps.append({"step": 1, "name": "preflight_triple_check", "ok": False, "detail": pre})
-        return _halted(
-            path=path_label,
-            step=1,
-            reason=(
-                f"ledger target mismatch: expected restore={norm_prev} (from target={norm_target or '*'}), "
-                f"but latest succeeded is {pre.get('latest_succeeded_short')!r} "
-                f"(prev={pre.get('latest_succeeded_prev_short')!r}); refusing to roll back wrong version"
-            ),
-            steps=steps,
+        # Universal live running version check across ALL paths!
+        live_err = _check_live_version_gate(
+            live_health_reachable=live_health_reachable,
+            live_health_build_id=live_health_build_id,
+            expected_b_build_id=expected_build_id,
+            expected_c_build_id=expected_c_build_id,
         )
+        if live_err:
+            steps.append({"step": 1, "name": "preflight_triple_check", "ok": False, "detail": pre})
+            return _halted(path=path_label, step=1, reason=live_err, steps=steps)
 
-    restore_full_sha = str(pre.get("restore_sha") or norm_prev_sha).strip().lower()
-    if not FULL_HEX_SHA_RE.fullmatch(restore_full_sha) or restore_full_sha[:12] != norm_prev:
-        steps.append({"step": 1, "name": "preflight_triple_check", "ok": False, "detail": pre})
-        return _halted(
-            path=path_label,
-            step=1,
-            reason=f"cannot lock valid full restore SHA for {norm_prev} (got {restore_full_sha!r})",
-            steps=steps,
-        )
+        if not registry_ok:
+            steps.append({"step": 1, "name": "preflight_triple_check", "ok": False, "detail": pre})
+            return _halted(
+                path=path_label,
+                step=1,
+                reason=f"registry verification failed for {norm_prev}: {pre.get('registry_errors')}",
+                steps=steps,
+            )
 
-    resolved_target_full_sha = str(pre.get("resolved_target_sha") or norm_target_sha).strip().lower()
-    resolved_target_short = str(pre.get("resolved_target_short") or norm_target).strip().lower()
-    step1_ledger_sha256 = str(pre.get("ledger_sha256") or "")
+        if not docker_images_ok:
+            steps.append({"step": 1, "name": "preflight_triple_check", "ok": False, "detail": pre})
+            return _halted(
+                path=path_label,
+                step=1,
+                reason=f"local docker engine missing required rollback images: {pre.get('docker_image_errors')}",
+                steps=steps,
+            )
 
-    if not pre.get("registry_ok", False):
-        steps.append({"step": 1, "name": "preflight_triple_check", "ok": False, "detail": pre})
-        return _halted(
-            path=path_label,
-            step=1,
-            reason=f"registry verification failed for {norm_prev}: {pre.get('registry_errors')}",
-            steps=steps,
-        )
+        if pre.get("db_path_error"):
+            steps.append({"step": 1, "name": "preflight_triple_check", "ok": False, "detail": pre})
+            return _halted(
+                path=path_label, step=1, reason=str(pre["db_path_error"]), steps=steps
+            )
 
-    if not pre.get("docker_images_ok", True):
-        steps.append({"step": 1, "name": "preflight_triple_check", "ok": False, "detail": pre})
-        return _halted(
-            path=path_label,
-            step=1,
-            reason=f"local docker engine missing required rollback images: {pre.get('docker_image_errors')}",
-            steps=steps,
-        )
+        # ---------------------------------------------------------------------
+        # Path A: No migration (confirmed by caller, ledger, and no explicit backup)
+        # ---------------------------------------------------------------------
+        if not effective_has_migration:
+            steps.append(
+                {
+                    "step": 1,
+                    "name": "preflight_triple_check",
+                    "ok": True,
+                    "rollback_mode": rollback_mode,
+                    "locked_restore_sha": restore_full_sha,
+                }
+            )
+            current_step = 2
+            try:
+                if rollback_mode == "ledger_rollback_from_target":
+                    # _run_deploy_rollback raises _PreStopHaltError if deploy-prod.sh rejects before stop!
+                    switch_out = _run_deploy_rollback(
+                        repo_root=repo_root,
+                        host=host,
+                        compose_dir=compose_dir,
+                        after_db_restore=False,
+                        health_timeout=health_timeout,
+                        locked_target_sha=restore_full_sha,
+                        locked_build_id=expected_build_id,
+                        locked_from_sha=resolved_target_full_sha,
+                        service_already_stopped=False,
+                        runner=runner,
+                    )
+                else:
+                    switch_out = _run_direct_restore_to_baseline(
+                        host=host,
+                        compose_dir=compose_dir,
+                        restore_short=norm_prev,
+                        restore_sha=restore_full_sha,
+                        restore_build_id=expected_build_id,
+                        failed_target_sha=resolved_target_full_sha,
+                        failed_target_short=resolved_target_short,
+                        has_migration=False,
+                        backup_path=None,
+                        health_timeout=health_timeout,
+                        expected_ledger_sha256=step1_ledger_sha256,
+                        service_already_stopped=False,
+                        runner=runner,
+                    )
+                service_stopped = True
+            except _PreStopHaltError:
+                raise
+            except Exception:
+                service_stopped = True
+                raise
+            steps.append(
+                {"step": 2, "name": "switch_to_prev_image", "ok": True, "detail": switch_out}
+            )
 
-    if pre.get("db_path_error"):
-        steps.append({"step": 1, "name": "preflight_triple_check", "ok": False, "detail": pre})
-        return _halted(
-            path=path_label, step=1, reason=str(pre["db_path_error"]), steps=steps
-        )
+            current_step = 3
+            health_doc = _verify_live_build_id(host, expected_build_id, runner=runner)
+            steps.append(
+                {"step": 3, "name": "verify_prev_build_id", "ok": True, "health": health_doc}
+            )
+            return {
+                "status": "rolled_back",
+                "path": path_label,
+                "rollback_mode": rollback_mode,
+                "prev_short": norm_prev,
+                "prev_sha": restore_full_sha,
+                "prev_build_id": expected_build_id,
+                "verified_build_id": health_doc.get("build_id"),
+                "steps": steps,
+            }
 
-    # -------------------------------------------------------------------------
-    # Path A: No migration (confirmed by caller, ledger, and no explicit backup)
-    # -------------------------------------------------------------------------
-    if not effective_has_migration:
+        # ---------------------------------------------------------------------
+        # Path B: With migration -> STRICT 7-step container atomic recovery
+        # ---------------------------------------------------------------------
+        step1_db_parent_chain = _req_dir_chain(pre, "db_parent_chain")
+        step1_backups_parent_chain = _req_dir_chain(pre, "backups_parent_chain")
+
+        if evidence_lexists:
+            steps.append({"step": 1, "name": "locate_backup", "ok": False, "detail": pre})
+            return _halted(
+                path=path_label,
+                step=1,
+                reason=f"evidence path already exists (including dangling symlink): {evidence_dir_str}",
+                steps=steps,
+            )
+
+        backup_exists = _req_bool(pre, "backup_exists")
+        backup_contained = _req_bool(pre, "backup_contained")
+        backup_is_reg = _req_bool(pre, "backup_is_reg")
+        step1_size = _req_int(pre, "backup_size_bytes", min_value=0)
+        step1_dev = _req_int(pre, "backup_dev", min_value=0)
+        step1_ino = _req_int(pre, "backup_ino", min_value=0)
+        step1_sha256 = _req_str(pre, "backup_sha256", allow_empty=True)
+
+        if (
+            pre.get("backup_error")
+            or not backup_exists
+            or not backup_contained
+            or not backup_is_reg
+            or step1_size <= 0
+            or not SHA256_HEX_RE.fullmatch(step1_sha256)
+        ):
+            steps.append({"step": 1, "name": "locate_backup", "ok": False, "detail": pre})
+            return _halted(
+                path=path_label,
+                step=1,
+                reason=str(pre.get("backup_error") or f"invalid backup: {pre.get('backup_path')}"),
+                steps=steps,
+            )
+
+        allowed_backups_root = _req_str(pre, "allowed_backups_root")
+        backup_real_path = _req_str(pre, "backup_real_path")
+        expected_backup_name = _req_str(pre, "expected_backup_name")
+        prev_image = f"127.0.0.1:5000/qsuite:{norm_prev}"
+
         steps.append(
             {
                 "step": 1,
-                "name": "preflight_triple_check",
+                "name": "locate_backup",
                 "ok": True,
                 "rollback_mode": rollback_mode,
                 "locked_restore_sha": restore_full_sha,
+                "forced_migration_from_ledger": (not has_migration) and effective_has_migration,
+                "backup_real_path": backup_real_path,
+                "backup_sha256": step1_sha256,
+                "backup_size_bytes": step1_size,
             }
         )
+
+        # Step 2: Pre-stop read-only container check asserting exact Step 1 (sha256, dev, ino, size)
+        current_step = 2
+        qc_b64 = base64.b64encode(CONTAINER_QUICK_CHECK_PY.encode("utf-8")).decode("ascii")
+        req_tables_csv = ",".join(REQUIRED_NONEMPTY_TABLES)
+        step2_cmd = (
+            f"docker run --rm -v {shlex.quote(allowed_backups_root)}:/backups:ro "
+            f"--entrypoint python3 {shlex.quote(prev_image)} "
+            f"-c \"import base64; exec(base64.b64decode('{qc_b64}').decode())\" "
+            f"/backups {shlex.quote(expected_backup_name)} {shlex.quote(step1_sha256)} "
+            f"{step1_dev} {step1_ino} {step1_size} {shlex.quote(req_tables_csv)}"
+        )
+        qc_proc = _ssh_exec(host, step2_cmd, runner=runner)
+        qc_ok = False
+        qc_doc: dict[str, Any] = {}
+        qc_detail: Any = (qc_proc.stderr or qc_proc.stdout).strip()
+        if qc_proc.returncode == 0:
+            try:
+                parsed = json.loads(qc_proc.stdout)
+                if isinstance(parsed, dict):
+                    qc_doc = parsed
+                    qc_ok = (
+                        parsed.get("ok") is True
+                        and str(parsed.get("sha256") or "") == step1_sha256
+                    )
+                    qc_detail = parsed
+            except json.JSONDecodeError:
+                qc_ok = False
+        if not qc_ok:
+            steps.append(
+                {
+                    "step": 2,
+                    "name": "verify_backup_pre_stop",
+                    "ok": False,
+                    "image": prev_image,
+                    "detail": qc_detail,
+                }
+            )
+            return _halted(
+                path=path_label,
+                step=2,
+                reason=f"pre-stop backup verification failed (qsuited left running): {qc_detail}",
+                steps=steps,
+            )
+
+        verified_sha256 = _req_str(qc_doc, "sha256")
+        verified_dev = _req_int(qc_doc, "st_dev", min_value=0) if "st_dev" in qc_doc else step1_dev
+        verified_ino = _req_int(qc_doc, "st_ino", min_value=0) if "st_ino" in qc_doc else step1_ino
+        verified_size = _req_int(qc_doc, "size_bytes", min_value=1) if "size_bytes" in qc_doc else step1_size
+        steps.append(
+            {
+                "step": 2,
+                "name": "verify_backup_pre_stop",
+                "ok": True,
+                "image": prev_image,
+                "sha256": verified_sha256,
+                "detail": qc_detail,
+            }
+        )
+
+        # Step 3: FINAL PRE-STOP GATE (all fields strictly required & validated!)
+        current_step = 3
+        recheck = _step3_recheck_before_stop(
+            host=host,
+            compose_dir=compose_dir,
+            db_relpath=db_relpath,
+            backup_real_path=backup_real_path,
+            evidence_dir=evidence_dir_str,
+            prev_short=norm_prev,
+            runner=runner,
+        )
+
+        # 3.1 Mandatory ledger_sha256 + ledger_writable + live health version check
+        recheck_ledger_sha256 = _req_str(recheck, "ledger_sha256")
+        if not SHA256_HEX_RE.fullmatch(recheck_ledger_sha256) or recheck_ledger_sha256 != step1_ledger_sha256:
+            steps.append({"step": 3, "name": "check_disk_space", "ok": False, "detail": recheck})
+            return _halted(
+                path=path_label,
+                step=3,
+                reason="release-history.jsonl changed after preflight (concurrent release detected); halting before stop",
+                steps=steps,
+            )
+
+        if not _req_bool(recheck, "ledger_writable"):
+            steps.append({"step": 3, "name": "check_disk_space", "ok": False, "detail": recheck})
+            return _halted(
+                path=path_label,
+                step=3,
+                reason="release-history.jsonl became unwritable before stop; halting",
+                steps=steps,
+            )
+
+        s3_live_err = _check_live_version_gate(
+            live_health_reachable=_req_bool(recheck, "live_health_reachable"),
+            live_health_build_id=_req_str(recheck, "live_health_build_id", allow_empty=True),
+            expected_b_build_id=expected_build_id,
+            expected_c_build_id=expected_c_build_id,
+        )
+        if s3_live_err:
+            steps.append({"step": 3, "name": "check_disk_space", "ok": False, "detail": recheck})
+            return _halted(path=path_label, step=3, reason=s3_live_err, steps=steps)
+
+        # 3.2 Evidence lexists + parent directory chains (no symlinks, unchanged dev/ino)
+        if _req_bool(recheck, "evidence_lexists"):
+            steps.append({"step": 3, "name": "check_disk_space", "ok": False, "detail": recheck})
+            return _halted(
+                path=path_label,
+                step=3,
+                reason=f"evidence path appeared after preflight (including dangling symlink): {evidence_dir_str}",
+                steps=steps,
+            )
+
+        if recheck.get("db_parent_error") or recheck.get("backups_parent_error"):
+            steps.append({"step": 3, "name": "check_disk_space", "ok": False, "detail": recheck})
+            return _halted(
+                path=path_label,
+                step=3,
+                reason=str(recheck.get("db_parent_error") or recheck.get("backups_parent_error")),
+                steps=steps,
+            )
+
+        s3_db_chain = _req_dir_chain(recheck, "db_parent_chain")
+        s3_bk_chain = _req_dir_chain(recheck, "backups_parent_chain")
+        if s3_db_chain != step1_db_parent_chain or s3_bk_chain != step1_backups_parent_chain:
+            steps.append({"step": 3, "name": "check_disk_space", "ok": False, "detail": recheck})
+            return _halted(
+                path=path_label,
+                step=3,
+                reason="db/ or backups/ parent directory chain changed (dev/ino or symlink swap) before stop; halting",
+                steps=steps,
+            )
+
+        # 3.3 Local Docker images + regular db_path + regular sidecars (-wal/-shm)
+        if not _req_bool(recheck, "docker_images_ok"):
+            steps.append({"step": 3, "name": "check_disk_space", "ok": False, "detail": recheck})
+            return _halted(
+                path=path_label,
+                step=3,
+                reason=f"local docker engine missing required rollback images before stop: {recheck.get('docker_image_errors')}",
+                steps=steps,
+            )
+
+        if not _req_bool(recheck, "db_is_regular"):
+            steps.append({"step": 3, "name": "check_disk_space", "ok": False, "detail": recheck})
+            return _halted(
+                path=path_label,
+                step=3,
+                reason="db_path is not a regular file before stop; halting",
+                steps=steps,
+            )
+
+        if not _req_bool(recheck, "sidecars_ok"):
+            steps.append({"step": 3, "name": "check_disk_space", "ok": False, "detail": recheck})
+            return _halted(
+                path=path_label,
+                step=3,
+                reason=str(recheck.get("sidecar_error") or "db -wal/-shm sidecar is symlink or non-regular file"),
+                steps=steps,
+            )
+
+        # 3.4 Backup fresh sha256 + (dev, ino, size, nlink==1, non-symlink)
+        recheck_size = _req_int(recheck, "backup_size_bytes", min_value=0)
+        recheck_dev = _req_int(recheck, "backup_dev", min_value=0)
+        recheck_ino = _req_int(recheck, "backup_ino", min_value=0)
+        recheck_nlink = _req_int(recheck, "backup_nlink", min_value=0)
+        recheck_bk_sha = _req_str(recheck, "backup_sha256")
+        if (
+            _req_bool(recheck, "backup_is_symlink")
+            or recheck_nlink != 1
+            or recheck_size != verified_size
+            or recheck_bk_sha != verified_sha256
+            or (verified_ino > 0 and recheck_ino != verified_ino)
+            or (verified_dev > 0 and recheck_dev != verified_dev)
+        ):
+            steps.append({"step": 3, "name": "check_disk_space", "ok": False, "detail": recheck})
+            return _halted(
+                path=path_label,
+                step=3,
+                reason=(
+                    "backup content (sha256) or identity (dev/ino/size/nlink/symlink) changed after "
+                    "pre-stop verification; halting before stopping qsuited"
+                ),
+                steps=steps,
+            )
+
+        # 3.5 Fresh /data disk space >= 1.5 * max(live_db_size, backup_size)
+        live_db_size = _req_int(recheck, "live_db_size_bytes", min_value=0)
+        free_bytes = _req_int(recheck, "free_bytes", min_value=0)
+        db_size = max(recheck_size, live_db_size)
+        required_bytes = math.ceil(db_size * DISK_SAFETY_MULTIPLIER)
+        if recheck_size <= 0 or free_bytes < required_bytes:
+            detail = {
+                "free_bytes": free_bytes,
+                "live_db_size_bytes": live_db_size,
+                "backup_size_bytes": recheck_size,
+                "db_size_bytes": db_size,
+                "required_bytes": required_bytes,
+                "multiplier": DISK_SAFETY_MULTIPLIER,
+            }
+            steps.append({"step": 3, "name": "check_disk_space", "ok": False, "detail": detail})
+            return _halted(
+                path=path_label,
+                step=3,
+                reason=(
+                    f"insufficient /data free space (free={free_bytes} < required={required_bytes} "
+                    f"= 1.5 * max(db={live_db_size}, backup={recheck_size})); qsuited left running"
+                ),
+                steps=steps,
+            )
+        steps.append(
+            {
+                "step": 3,
+                "name": "check_disk_space",
+                "ok": True,
+                "free_bytes": free_bytes,
+                "required_bytes": required_bytes,
+            }
+        )
+
+        # =====================================================================
+        # CROSS STOP BOUNDARY: service_stopped transitions False -> True HERE!
+        # =====================================================================
+        current_step = 4
+        service_stopped = True
+        stop_cmd = (
+            f"cd {shlex.quote(compose_dir)} && "
+            "docker compose -f docker-compose.yml stop qsuited"
+        )
+        stop_proc = _ssh_exec(host, stop_cmd, runner=runner)
+        if stop_proc.returncode != 0:
+            detail = (stop_proc.stderr or stop_proc.stdout).strip()
+            steps.append({"step": 4, "name": "stop_qsuited", "ok": False, "detail": detail})
+            raise RuntimeError(f"step 4 docker compose stop qsuited failed: {detail}")
+        steps.append({"step": 4, "name": "stop_qsuited", "ok": True})
+
+        # Step 5: One-shot container atomic restore cryptographically bound to locked sha256
+        current_step = 5
+        restore_b64 = base64.b64encode(CONTAINER_RESTORE_PY.encode("utf-8")).decode("ascii")
+        step5_cmd = (
+            f"docker run --rm -v {shlex.quote(compose_dir)}:/data/qsuite "
+            f"--entrypoint python3 {shlex.quote(prev_image)} "
+            f"-c \"import base64; exec(base64.b64decode('{restore_b64}').decode())\" "
+            f"/data/qsuite {shlex.quote(db_relpath)} {shlex.quote(expected_backup_name)} "
+            f"{shlex.quote(rid)} {keep_rolled_back} {shlex.quote(verified_sha256)} "
+            f"{verified_dev} {verified_ino} {verified_size} {shlex.quote(req_tables_csv)}"
+        )
+        restore_proc = _ssh_exec(host, step5_cmd, runner=runner)
+        if restore_proc.returncode != 0:
+            detail = (restore_proc.stderr or restore_proc.stdout).strip()
+            steps.append(
+                {"step": 5, "name": "container_restore_db", "ok": False, "detail": detail}
+            )
+            raise RuntimeError(f"step 5 container DB restore failed: {detail}")
+        restore_doc = json.loads(restore_proc.stdout)
+        steps.append(
+            {"step": 5, "name": "container_restore_db", "ok": True, "detail": restore_doc}
+        )
+
+        # Step 6: Switch back to locked target B
+        current_step = 6
         if rollback_mode == "ledger_rollback_from_target":
             switch_out = _run_deploy_rollback(
                 repo_root=repo_root,
                 host=host,
                 compose_dir=compose_dir,
-                after_db_restore=False,
+                after_db_restore=True,
                 health_timeout=health_timeout,
                 locked_target_sha=restore_full_sha,
                 locked_build_id=expected_build_id,
                 locked_from_sha=resolved_target_full_sha,
+                service_already_stopped=True,
                 runner=runner,
             )
         else:
@@ -2039,19 +2757,29 @@ def rollback_release(
                 restore_build_id=expected_build_id,
                 failed_target_sha=resolved_target_full_sha,
                 failed_target_short=resolved_target_short,
-                has_migration=False,
-                backup_path=None,
+                has_migration=True,
+                backup_path=backup_real_path,
                 health_timeout=health_timeout,
+                service_already_stopped=True,
                 runner=runner,
             )
         steps.append(
-            {"step": 2, "name": "switch_to_prev_image", "ok": True, "detail": switch_out}
+            {
+                "step": 6,
+                "name": "switch_to_prev_image_after_db_restore",
+                "ok": True,
+                "rollback_mode": rollback_mode,
+                "detail": switch_out,
+            }
         )
 
+        # Step 7: Secondary independent live verification of prev_build_id
+        current_step = 7
         health_doc = _verify_live_build_id(host, expected_build_id, runner=runner)
         steps.append(
-            {"step": 3, "name": "verify_prev_build_id", "ok": True, "health": health_doc}
+            {"step": 7, "name": "verify_prev_build_id", "ok": True, "health": health_doc}
         )
+
         return {
             "status": "rolled_back",
             "path": path_label,
@@ -2060,321 +2788,18 @@ def rollback_release(
             "prev_sha": restore_full_sha,
             "prev_build_id": expected_build_id,
             "verified_build_id": health_doc.get("build_id"),
+            "verified_sha256": verified_sha256,
+            "evidence_dir": restore_doc.get("evidence_dir"),
+            "restored_from": backup_real_path,
             "steps": steps,
         }
-
-    # -------------------------------------------------------------------------
-    # Path B: With migration -> STRICT 7-step container atomic recovery
-    # -------------------------------------------------------------------------
-    if pre.get("evidence_lexists", False):
-        steps.append({"step": 1, "name": "locate_backup", "ok": False, "detail": pre})
-        return _halted(
-            path=path_label,
-            step=1,
-            reason=f"evidence path already exists (including dangling symlink): {pre.get('evidence_dir')}",
-            steps=steps,
-        )
-
-    if (
-        pre.get("backup_error")
-        or not pre.get("backup_exists")
-        or not pre.get("backup_contained")
-        or not pre.get("backup_is_reg")
-        or int(pre.get("backup_size_bytes") or 0) <= 0
-        or not pre.get("backup_sha256")
-    ):
-        steps.append({"step": 1, "name": "locate_backup", "ok": False, "detail": pre})
-        return _halted(
-            path=path_label,
-            step=1,
-            reason=str(pre.get("backup_error") or f"invalid backup: {pre.get('backup_path')}"),
-            steps=steps,
-        )
-
-    allowed_backups_root = str(pre["allowed_backups_root"])
-    backup_real_path = str(pre["backup_real_path"])
-    expected_backup_name = str(pre["expected_backup_name"])
-    evidence_dir_str = str(pre["evidence_dir"])
-    step1_sha256 = str(pre["backup_sha256"])
-    step1_dev = int(pre.get("backup_dev") or 0)
-    step1_ino = int(pre.get("backup_ino") or 0)
-    step1_size = int(pre["backup_size_bytes"])
-    prev_image = f"127.0.0.1:5000/qsuite:{norm_prev}"
-
-    steps.append(
-        {
-            "step": 1,
-            "name": "locate_backup",
-            "ok": True,
-            "rollback_mode": rollback_mode,
-            "locked_restore_sha": restore_full_sha,
-            "forced_migration_from_ledger": (not has_migration) and effective_has_migration,
-            "backup_real_path": backup_real_path,
-            "backup_sha256": step1_sha256,
-            "backup_size_bytes": step1_size,
-        }
-    )
-
-    # Step 2: Pre-stop read-only container check asserting exact Step 1 (sha256, dev, ino, size)
-    qc_b64 = base64.b64encode(CONTAINER_QUICK_CHECK_PY.encode("utf-8")).decode("ascii")
-    req_tables_csv = ",".join(REQUIRED_NONEMPTY_TABLES)
-    step2_cmd = (
-        f"docker run --rm -v {shlex.quote(allowed_backups_root)}:/backups:ro "
-        f"--entrypoint python3 {shlex.quote(prev_image)} "
-        f"-c \"import base64; exec(base64.b64decode('{qc_b64}').decode())\" "
-        f"/backups {shlex.quote(expected_backup_name)} {shlex.quote(step1_sha256)} "
-        f"{step1_dev} {step1_ino} {step1_size} {shlex.quote(req_tables_csv)}"
-    )
-    try:
-        qc_proc = _ssh_exec(host, step2_cmd, runner=runner)
-    except (subprocess.SubprocessError, OSError) as exc:
-        steps.append({"step": 2, "name": "verify_backup_pre_stop", "ok": False, "reason": str(exc)})
-        return _halted(path=path_label, step=2, reason=f"step 2 SSH error: {exc}", steps=steps)
-
-    qc_ok = False
-    qc_doc: dict[str, Any] = {}
-    qc_detail: Any = (qc_proc.stderr or qc_proc.stdout).strip()
-    if qc_proc.returncode == 0:
-        try:
-            parsed = json.loads(qc_proc.stdout)
-            if isinstance(parsed, dict):
-                qc_doc = parsed
-                qc_ok = (
-                    bool(parsed.get("ok"))
-                    and str(parsed.get("sha256") or "") == step1_sha256
-                )
-                qc_detail = parsed
-        except json.JSONDecodeError:
-            qc_ok = False
-    if not qc_ok:
-        steps.append(
-            {
-                "step": 2,
-                "name": "verify_backup_pre_stop",
-                "ok": False,
-                "image": prev_image,
-                "detail": qc_detail,
-            }
-        )
-        return _halted(
-            path=path_label,
-            step=2,
-            reason=f"pre-stop backup verification failed (qsuited left running): {qc_detail}",
-            steps=steps,
-        )
-
-    verified_sha256 = str(qc_doc["sha256"])
-    verified_dev = int(qc_doc.get("st_dev") or step1_dev)
-    verified_ino = int(qc_doc.get("st_ino") or step1_ino)
-    verified_size = int(qc_doc.get("size_bytes") or step1_size)
-    steps.append(
-        {
-            "step": 2,
-            "name": "verify_backup_pre_stop",
-            "ok": True,
-            "image": prev_image,
-            "sha256": verified_sha256,
-            "detail": qc_detail,
-        }
-    )
-
-    # Step 3: Fresh pre-stop re-check of ledger tail, evidence lexists, backup identity,
-    #         local Docker images, live DB type, and /data disk space!
-    try:
-        recheck = _step3_recheck_before_stop(
-            host=host,
-            compose_dir=compose_dir,
-            db_relpath=db_relpath,
-            backup_real_path=backup_real_path,
-            evidence_dir=evidence_dir_str,
-            prev_short=norm_prev,
-            runner=runner,
-        )
-    except _PreStopHaltError as exc:
-        steps.append({"step": 3, "name": "check_disk_space", "ok": False, "reason": exc.reason})
-        return _halted(path=path_label, step=3, reason=exc.reason, steps=steps)
-
-    if step1_ledger_sha256 and recheck.get("ledger_sha256") and recheck["ledger_sha256"] != step1_ledger_sha256:
-        steps.append({"step": 3, "name": "check_disk_space", "ok": False, "detail": recheck})
-        return _halted(
-            path=path_label,
-            step=3,
-            reason="release-history.jsonl changed after preflight (concurrent release detected); halting before stop",
-            steps=steps,
-        )
-
-    if recheck.get("evidence_lexists", False):
-        steps.append({"step": 3, "name": "check_disk_space", "ok": False, "detail": recheck})
-        return _halted(
-            path=path_label,
-            step=3,
-            reason=f"evidence path appeared after preflight (including dangling symlink): {evidence_dir_str}",
-            steps=steps,
-        )
-
-    if not recheck.get("docker_images_ok", True):
-        steps.append({"step": 3, "name": "check_disk_space", "ok": False, "detail": recheck})
-        return _halted(
-            path=path_label,
-            step=3,
-            reason=f"local docker engine missing required rollback images before stop: {recheck.get('docker_image_errors')}",
-            steps=steps,
-        )
-
-    if not recheck.get("db_is_regular", True):
-        steps.append({"step": 3, "name": "check_disk_space", "ok": False, "detail": recheck})
-        return _halted(
-            path=path_label,
-            step=3,
-            reason="db_path is not a regular file before stop; halting",
-            steps=steps,
-        )
-
-    recheck_size = int(recheck.get("backup_size_bytes") or 0)
-    recheck_dev = int(recheck.get("backup_dev") or 0)
-    recheck_ino = int(recheck.get("backup_ino") or 0)
-    recheck_nlink = int(recheck.get("backup_nlink") or 1)
-    if (
-        recheck.get("backup_is_symlink")
-        or recheck_nlink != 1
-        or recheck_size != verified_size
-        or (verified_ino > 0 and recheck_ino > 0 and recheck_ino != verified_ino)
-        or (verified_dev > 0 and recheck_dev > 0 and recheck_dev != verified_dev)
-    ):
-        steps.append({"step": 3, "name": "check_disk_space", "ok": False, "detail": recheck})
-        return _halted(
-            path=path_label,
-            step=3,
-            reason=(
-                "backup identity (dev/ino/size/nlink/symlink) changed after pre-stop verification; "
-                "halting before stopping qsuited"
-            ),
-            steps=steps,
-        )
-
-    live_db_size = int(recheck.get("live_db_size_bytes") or 0)
-    db_size = max(recheck_size, live_db_size)
-    required_bytes = math.ceil(db_size * DISK_SAFETY_MULTIPLIER)
-    free_bytes = int(recheck.get("free_bytes") or 0)
-    if recheck_size <= 0 or free_bytes < required_bytes:
-        detail = {
-            "free_bytes": free_bytes,
-            "live_db_size_bytes": live_db_size,
-            "backup_size_bytes": recheck_size,
-            "db_size_bytes": db_size,
-            "required_bytes": required_bytes,
-            "multiplier": DISK_SAFETY_MULTIPLIER,
-        }
-        steps.append({"step": 3, "name": "check_disk_space", "ok": False, "detail": detail})
-        return _halted(
-            path=path_label,
-            step=3,
-            reason=(
-                f"insufficient /data free space (free={free_bytes} < required={required_bytes} "
-                f"= 1.5 * max(db={live_db_size}, backup={recheck_size})); qsuited left running"
-            ),
-            steps=steps,
-        )
-    steps.append(
-        {
-            "step": 3,
-            "name": "check_disk_space",
-            "ok": True,
-            "free_bytes": free_bytes,
-            "required_bytes": required_bytes,
-        }
-    )
-
-    # Step 4: Stop qsuited to halt database writes
-    stop_cmd = (
-        f"cd {shlex.quote(compose_dir)} && "
-        "docker compose -f docker-compose.yml stop qsuited"
-    )
-    stop_proc = _ssh_exec(host, stop_cmd, runner=runner)
-    if stop_proc.returncode != 0:
-        detail = (stop_proc.stderr or stop_proc.stdout).strip()
-        steps.append({"step": 4, "name": "stop_qsuited", "ok": False, "detail": detail})
-        raise RuntimeError(f"step 4 docker compose stop qsuited failed: {detail}")
-    steps.append({"step": 4, "name": "stop_qsuited", "ok": True})
-
-    # Step 5: One-shot container atomic restore cryptographically bound to locked sha256
-    restore_b64 = base64.b64encode(CONTAINER_RESTORE_PY.encode("utf-8")).decode("ascii")
-    step5_cmd = (
-        f"docker run --rm -v {shlex.quote(compose_dir)}:/data/qsuite "
-        f"--entrypoint python3 {shlex.quote(prev_image)} "
-        f"-c \"import base64; exec(base64.b64decode('{restore_b64}').decode())\" "
-        f"/data/qsuite {shlex.quote(db_relpath)} {shlex.quote(expected_backup_name)} "
-        f"{shlex.quote(rid)} {keep_rolled_back} {shlex.quote(verified_sha256)} "
-        f"{verified_dev} {verified_ino} {verified_size} {shlex.quote(req_tables_csv)}"
-    )
-    restore_proc = _ssh_exec(host, step5_cmd, runner=runner)
-    if restore_proc.returncode != 0:
-        detail = (restore_proc.stderr or restore_proc.stdout).strip()
-        steps.append(
-            {"step": 5, "name": "container_restore_db", "ok": False, "detail": detail}
-        )
-        raise RuntimeError(f"step 5 container DB restore failed: {detail}")
-    restore_doc = json.loads(restore_proc.stdout)
-    steps.append(
-        {"step": 5, "name": "container_restore_db", "ok": True, "detail": restore_doc}
-    )
-
-    # Step 6: Switch back to locked target B (NEVER re-select version from ledger!)
-    if rollback_mode == "ledger_rollback_from_target":
-        switch_out = _run_deploy_rollback(
-            repo_root=repo_root,
-            host=host,
-            compose_dir=compose_dir,
-            after_db_restore=True,
-            health_timeout=health_timeout,
-            locked_target_sha=restore_full_sha,
-            locked_build_id=expected_build_id,
-            locked_from_sha=resolved_target_full_sha,
-            runner=runner,
-        )
-    else:
-        switch_out = _run_direct_restore_to_baseline(
-            host=host,
-            compose_dir=compose_dir,
-            restore_short=norm_prev,
-            restore_sha=restore_full_sha,
-            restore_build_id=expected_build_id,
-            failed_target_sha=resolved_target_full_sha,
-            failed_target_short=resolved_target_short,
-            has_migration=True,
-            backup_path=backup_real_path,
-            health_timeout=health_timeout,
-            runner=runner,
-        )
-    steps.append(
-        {
-            "step": 6,
-            "name": "switch_to_prev_image_after_db_restore",
-            "ok": True,
-            "rollback_mode": rollback_mode,
-            "detail": switch_out,
-        }
-    )
-
-    # Step 7: Secondary independent live verification of prev_build_id
-    health_doc = _verify_live_build_id(host, expected_build_id, runner=runner)
-    steps.append(
-        {"step": 7, "name": "verify_prev_build_id", "ok": True, "health": health_doc}
-    )
-
-    return {
-        "status": "rolled_back",
-        "path": path_label,
-        "rollback_mode": rollback_mode,
-        "prev_short": norm_prev,
-        "prev_sha": restore_full_sha,
-        "prev_build_id": expected_build_id,
-        "verified_build_id": health_doc.get("build_id"),
-        "verified_sha256": verified_sha256,
-        "evidence_dir": restore_doc.get("evidence_dir"),
-        "restored_from": backup_real_path,
-        "steps": steps,
-    }
+    except Exception as exc:
+        if not service_stopped:
+            halt_step = exc.step if isinstance(exc, _PreStopHaltError) else current_step
+            reason = exc.reason if isinstance(exc, _PreStopHaltError) else str(exc)
+            steps.append({"step": halt_step, "name": "pre_stop_halt", "ok": False, "reason": reason})
+            return _halted(path=path_label, step=halt_step, reason=reason, steps=steps)
+        raise
 
 
 def _parse_int_arg(raw: str, name: str) -> int:
@@ -2395,10 +2820,10 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="Override remote SQLite DB path (default: <compose-dir>/db/qsuite.db)",
     )
-    parser.add_argument("--prev-short", required=True, help="Target stable 12-char or full SHA (B)")
-    parser.add_argument("--target-short", default="", help="Failed release 12-char or full SHA (C)")
-    parser.add_argument("--prev-sha", default=None, help="Optional full SHA of B for strict consistency check")
-    parser.add_argument("--target-sha", default=None, help="Optional full SHA of C for strict consistency check")
+    parser.add_argument("--prev-short", required=True, help="Target stable prefix or full SHA (B)")
+    parser.add_argument("--target-short", default="", help="Failed release prefix or full SHA (C)")
+    parser.add_argument("--prev-sha", default=None, help="Optional full SHA of B for strict prefix check")
+    parser.add_argument("--target-sha", default=None, help="Optional full SHA of C for strict prefix check")
     parser.add_argument(
         "--prev-build-id",
         default=None,
