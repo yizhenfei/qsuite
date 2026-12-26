@@ -1101,7 +1101,7 @@ impl JobManager {
             .map_err(|e| JobsError::Invalid(e.to_string()))?;
         range.tighten_quality_gate(&mut parameters.quality_gate);
         parameters
-            .validate_parameters()
+            .validate_parameters_for_market(arena_market)
             .map_err(|e| JobsError::Invalid(e.to_string()))?;
         let qg_table = config
             .entry("quality_gate")

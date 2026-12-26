@@ -3705,6 +3705,7 @@ fn qa_crypto_execution_enters_generation_loop_with_btcusdt_benchmark() {
             exec_price: "open",
             start_date: "2023-01-01",
             end_date: "2023-12-31",
+            ..Default::default()
         })
         .unwrap();
 

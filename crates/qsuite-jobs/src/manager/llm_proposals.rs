@@ -514,12 +514,13 @@ fn synthesize_targeted_mine_config(
         .filter(|&v| v > 0)
         .unwrap_or(qsuite_mining::LlmConfig::default().batch_size);
 
-    // Monotonically tighten complexity_gate and quality_gate.max_two_sided_turnover
-    let base_config = qsuite_mining::MineConfig::deserialize_toml(
+    // Monotonically tighten complexity_gate and quality_gate (including arena admission gates)
+    let mut base_config = qsuite_mining::MineConfig::deserialize_toml(
         &toml::to_string(&table)
             .map_err(|_| JobsError::Invalid("could not encode base mining defaults".into()))?,
     )
     .map_err(|e| JobsError::Invalid(e.to_string()))?;
+    arena.tighten_quality_gate(&mut base_config.quality_gate);
 
     let effective_nodes = proposal
         .max_ast_nodes
@@ -564,6 +565,13 @@ fn synthesize_targeted_mine_config(
                 "max_two_sided_turnover".into(),
                 toml::Value::Float(turnover),
             );
+        }
+        quality.insert(
+            "min_margin_bps".into(),
+            toml::Value::Float(base_config.quality_gate.min_margin_bps),
+        );
+        if let Some(floor) = base_config.quality_gate.min_rank_autocorr_1d {
+            quality.insert("min_rank_autocorr_1d".into(), toml::Value::Float(floor));
         }
     }
 

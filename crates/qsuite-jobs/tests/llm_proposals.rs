@@ -44,6 +44,7 @@ fn make_manager_with_hook(
             exec_price: "open",
             start_date: "2018-01-01",
             end_date: "2023-12-31",
+            ..Default::default()
         })
         .unwrap();
     (manager, arena.id)
@@ -720,6 +721,7 @@ fn approval_inherits_model_defaults_converts_cny_cost_and_supports_crypto_arena(
             exec_price: "open",
             start_date: "2018-01-01",
             end_date: "2023-12-31",
+            ..Default::default()
         })
         .unwrap();
     let crypto_arena = manager
@@ -737,6 +739,7 @@ fn approval_inherits_model_defaults_converts_cny_cost_and_supports_crypto_arena(
             exec_price: "open",
             start_date: "2023-01-01",
             end_date: "2023-12-31",
+            ..Default::default()
         })
         .unwrap();
 
@@ -989,6 +992,7 @@ fn budget_decimal_validation_and_safe_cny_fx_edge_cases() {
             exec_price: "open",
             start_date: "2018-01-01",
             end_date: "2023-12-31",
+            ..Default::default()
         })
         .unwrap();
 

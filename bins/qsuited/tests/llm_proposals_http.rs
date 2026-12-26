@@ -63,6 +63,7 @@ async fn llm_proposals_http_rbac_matrix_and_sanitization() {
             exec_price: "open",
             start_date: "2019-01-01",
             end_date: "2023-12-31",
+            ..Default::default()
         })
         .unwrap();
 
@@ -305,6 +306,7 @@ async fn llm_proposals_http_rbac_matrix_and_sanitization() {
             exec_price: "open",
             start_date: "2023-01-01",
             end_date: "2023-12-31",
+            ..Default::default()
         })
         .unwrap();
     let (st, cp) = send(
