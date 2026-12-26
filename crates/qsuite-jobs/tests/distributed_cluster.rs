@@ -2257,7 +2257,7 @@ async fn post_advance_lgbm_eval_recovers_after_daemon_restart_without_workers() 
 
 #[tokio::test]
 async fn worker_ids_and_metrics_persist_per_node_across_daemon_restarts() {
-    use chrono::TimeZone as _;
+    use chrono::Timelike as _;
     use std::collections::BTreeMap;
 
     let server = Server::new(0).await;
@@ -2269,9 +2269,14 @@ async fn worker_ids_and_metrics_persist_per_node_across_daemon_restarts() {
     let id_a = m.cluster_status().workers[0].worker_id;
     assert_eq!(id_a, 1);
 
-    let t0 = chrono::Utc
-        .with_ymd_and_hms(2026, 12, 19, 11, 26, 30)
-        .unwrap();
+    // Anchor sample timestamps relative to Utc::now() (within the 1d/7d retention window)
+    // so the background monitor's wall-clock cleanup never purges t0's 1h rollup bucket.
+    let base_hour = chrono::Utc::now() - chrono::Duration::hours(3);
+    let t0 = base_hour
+        .date_naive()
+        .and_hms_opt(base_hour.hour(), 26, 30)
+        .unwrap()
+        .and_utc();
     m.sample_worker_metrics_at(t0).unwrap();
     let q_1m = BTreeMap::from([("granularity".to_string(), "1m".to_string())]);
     let series_a = m.metric_series(&id_a.to_string(), &q_1m).unwrap();
@@ -2292,14 +2297,13 @@ async fn worker_ids_and_metrics_persist_per_node_across_daemon_restarts() {
     let before_b_sample = rm.metric_series(&id_b.to_string(), &q_1m).unwrap();
     assert_eq!(before_b_sample.items.len(), 0);
 
-    let t1 = chrono::Utc
-        .with_ymd_and_hms(2026, 12, 19, 12, 1, 30)
-        .unwrap();
+    let t1 = t0 + chrono::Duration::minutes(35);
+    let expected_b_bucket = t1.format("%Y-%m-%dT%H:%M:00Z").to_string();
     rm.sample_worker_metrics_at(t1).unwrap();
     let q_1h = BTreeMap::from([("granularity".to_string(), "1h".to_string())]);
     let series_b_1m = rm.metric_series(&id_b.to_string(), &q_1m).unwrap();
     assert_eq!(series_b_1m.items.len(), 1);
-    assert_eq!(series_b_1m.items[0].bucket_utc, "2026-12-19T12:01:00Z");
+    assert_eq!(series_b_1m.items[0].bucket_utc, expected_b_bucket);
     let series_b_1h = rm.metric_series(&id_b.to_string(), &q_1h).unwrap();
     assert_eq!(series_b_1h.items.len(), 0);
     let series_a_1h = rm.metric_series(&id_a.to_string(), &q_1h).unwrap();

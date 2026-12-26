@@ -802,6 +802,7 @@ impl TaskManager {
                 "backtest",
                 "factor_set",
                 "gru",
+                "gp",
                 "factor_eval",
                 "segment_eval",
             ],
@@ -836,7 +837,7 @@ impl TaskManager {
         let page = number(q, "page", 1, 1, 100000000)?;
         let limit = number(q, "limit", number(q, "page_size", 50, 1, 200)?, 1, 200)?;
         let offset = number(q, "offset", (page - 1) * limit, 0, i64::MAX)?;
-        let filter = "WHERE (?1 IS NULL OR t.kind=?1) AND (?2=0 OR t.study_id=?2) AND (?3=0 OR coalesce(j.mining_arena_id,g.mining_arena_id,fe.mining_arena_id)=?3) AND (?4 IS NULL OR t.priority=?4) AND (?5 IS NULL OR instr(lower(t.title),lower(?5)) OR cast(t.task_id AS TEXT)=?5) AND (?6=1 OR NOT (t.kind='factor_eval' AND t.status='completed')) AND (?10=0 OR t.kind!='mining')";
+        let filter = "WHERE (?1 IS NULL OR t.kind=?1) AND (?2=0 OR t.study_id=?2) AND (?3=0 OR coalesce(j.mining_arena_id,g.mining_arena_id,gpr.mining_arena_id,fe.mining_arena_id)=?3) AND (?4 IS NULL OR t.priority=?4) AND (?5 IS NULL OR instr(lower(t.title),lower(?5)) OR cast(t.task_id AS TEXT)=?5) AND (?6=1 OR NOT (t.kind='factor_eval' AND t.status='completed')) AND (?10=0 OR t.kind!='mining')";
         let conn = self.db_pool().read();
         let db = conn.unchecked_transaction()?;
         let mut counts = TaskStatusCountsDto::default();

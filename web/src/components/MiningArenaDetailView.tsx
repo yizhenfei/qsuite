@@ -64,6 +64,17 @@ function RangeOverview({
         ['成交价口径', execPriceLabel(r.exec_price)],
       ];
 
+  const gateEntries: [string, string][] = [];
+  if (r.max_two_sided_turnover != null) {
+    gateEntries.push(['最大双边换手', `<= ${r.max_two_sided_turnover}`]);
+  }
+  if (r.min_margin_bps != null) {
+    gateEntries.push(['最低单位换手收益', `>= ${r.min_margin_bps} bps`]);
+  }
+  if (r.min_rank_autocorr_1d != null) {
+    gateEntries.push(['最低 1 日秩自相关', `>= ${r.min_rank_autocorr_1d}`]);
+  }
+
   return (
     <section className="view" aria-label="靶场概览">
       <div className="toolbar">
@@ -95,6 +106,17 @@ function RangeOverview({
           </dl>
         ))}
       </div>
+
+      {gateEntries.length > 0 && (
+        <div className="factor-grid">
+          {gateEntries.map(([k, v]) => (
+            <dl className="surface factor-card" key={k}>
+              <dt className="muted">{k}</dt>
+              <dd className="mono">{v}</dd>
+            </dl>
+          ))}
+        </div>
+      )}
 
       <div className="field-grid two">
         <dl className="surface factor-card">

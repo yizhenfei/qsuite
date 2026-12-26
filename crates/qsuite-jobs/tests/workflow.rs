@@ -117,6 +117,7 @@ fn seed_range(
             exec_price: "open",
             start_date,
             end_date,
+            ..Default::default()
         })
         .unwrap()
 }
@@ -831,6 +832,11 @@ fn jobs_share_the_database_with_factor_and_backtest_stores() {
                     "factor",
                     35,
                     qsuite_factor_service::FACTOR_MIGRATIONS[34].name
+                ),
+                (
+                    "factor",
+                    36,
+                    qsuite_factor_service::FACTOR_MIGRATIONS[35].name
                 ),
                 ("jobs", 1, "init_jobs"),
                 ("jobs", 2, "storage_alerts"),
@@ -4139,6 +4145,9 @@ fn v30_jobs_v19_to_v32_jobs_v20_arena_migration_lossless() {
          );
          DROP INDEX IF EXISTS idx_factor_gru_seg_models_blob;
          DROP TABLE IF EXISTS factor_gru_segment_models;
+         ALTER TABLE mining_ranges DROP COLUMN max_two_sided_turnover;
+         ALTER TABLE mining_ranges DROP COLUMN min_margin_bps;
+         ALTER TABLE mining_ranges DROP COLUMN min_rank_autocorr_1d;
          DELETE FROM schema_migrations WHERE (namespace='factor' AND version>=31) OR (namespace='jobs' AND version>=20);
          PRAGMA foreign_keys = ON;",
     )
@@ -4348,6 +4357,7 @@ fn list_mining_arena_model_stats_aggregates_llm_and_gp() {
             exec_price: "open",
             start_date: "2020-01-01",
             end_date: "2024-12-31",
+            ..Default::default()
         })
         .unwrap();
     let model = manager.store().list_models().unwrap().remove(0);
@@ -4415,6 +4425,7 @@ async fn gp_run_manager_lifecycle_and_model_stats_metrics() {
             exec_price: "open",
             start_date: "2020-01-01",
             end_date: "2024-12-31",
+            ..Default::default()
         })
         .unwrap();
     let crypto_arena = manager
@@ -4432,6 +4443,7 @@ async fn gp_run_manager_lifecycle_and_model_stats_metrics() {
             exec_price: "open",
             start_date: "2020-01-01",
             end_date: "2024-12-31",
+            ..Default::default()
         })
         .unwrap();
     let mut cfg = qsuite_factor_types::gp::GpMineConfig {

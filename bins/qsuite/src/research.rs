@@ -948,6 +948,103 @@ pub enum MiningArena {
     Show {
         target: String,
     },
+    Create {
+        #[arg(long)]
+        name: String,
+        #[arg(long)]
+        description: Option<String>,
+        #[arg(long)]
+        market: Option<enums::MarketArg>,
+        #[arg(long)]
+        bar_interval: Option<String>,
+        #[arg(long)]
+        fee_bps: Option<serde_json::Number>,
+        #[arg(long)]
+        universe: String,
+        #[arg(long)]
+        benchmark: String,
+        #[arg(long)]
+        min_list_days: Option<i32>,
+        #[arg(long)]
+        neutralize: Option<enums::NeutralizeArg>,
+        #[arg(long)]
+        exec_price: Option<enums::ExecPriceArg>,
+        #[arg(long)]
+        start_date: String,
+        #[arg(long)]
+        end_date: String,
+        #[arg(long)]
+        max_turnover: Option<serde_json::Number>,
+        #[arg(long)]
+        min_margin_bps: Option<serde_json::Number>,
+        #[arg(long, allow_hyphen_values = true)]
+        min_rank_autocorr: Option<serde_json::Number>,
+    },
+    Update {
+        target: String,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        description: Option<String>,
+        #[arg(long)]
+        bar_interval: Option<String>,
+        #[arg(long)]
+        fee_bps: Option<serde_json::Number>,
+        #[arg(long)]
+        universe: Option<String>,
+        #[arg(long)]
+        benchmark: Option<String>,
+        #[arg(long)]
+        min_list_days: Option<i32>,
+        #[arg(long)]
+        neutralize: Option<enums::NeutralizeArg>,
+        #[arg(long)]
+        exec_price: Option<enums::ExecPriceArg>,
+        #[arg(long)]
+        start_date: Option<String>,
+        #[arg(long)]
+        end_date: Option<String>,
+        #[arg(long)]
+        status: Option<enums::ArenaStatusArg>,
+        #[arg(long, conflicts_with = "clear_max_turnover")]
+        max_turnover: Option<serde_json::Number>,
+        #[arg(long)]
+        clear_max_turnover: bool,
+        #[arg(long, conflicts_with = "clear_min_margin_bps")]
+        min_margin_bps: Option<serde_json::Number>,
+        #[arg(long)]
+        clear_min_margin_bps: bool,
+        #[arg(
+            long,
+            allow_hyphen_values = true,
+            conflicts_with = "clear_min_rank_autocorr"
+        )]
+        min_rank_autocorr: Option<serde_json::Number>,
+        #[arg(long)]
+        clear_min_rank_autocorr: bool,
+    },
+    Archive {
+        target: String,
+    },
+    Factors {
+        target: String,
+        #[arg(long)]
+        kind: Option<enums::FactorKindArg>,
+        #[arg(long)]
+        status: Option<enums::ArenaFactorStatusArg>,
+        #[arg(long)]
+        origin: Option<enums::ArenaFactorOriginArg>,
+        #[arg(long)]
+        q: Option<String>,
+        #[arg(long)]
+        sort: Option<enums::FactorSortArg>,
+        #[arg(long)]
+        order: Option<enums::SortOrderArg>,
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..=200))]
+        limit: Option<u32>,
+        #[arg(long)]
+        offset: Option<usize>,
+    },
     Rejections {
         target: String,
         #[arg(long)]
@@ -971,6 +1068,120 @@ impl MiningArena {
                 }),
             )),
             Self::Show { target } => c.get(&format!("mining-arenas/{}", encode(&target))),
+            Self::Create {
+                name,
+                description,
+                market,
+                bar_interval,
+                fee_bps,
+                universe,
+                benchmark,
+                min_list_days,
+                neutralize,
+                exec_price,
+                start_date,
+                end_date,
+                max_turnover,
+                min_margin_bps,
+                min_rank_autocorr,
+            } => c.post(
+                "mining-arenas",
+                compact(json!({
+                    "name": name,
+                    "description": description,
+                    "market": market.map(|m| m.as_str()),
+                    "bar_interval": bar_interval,
+                    "fee_bps": fee_bps,
+                    "universe": universe,
+                    "benchmark": benchmark,
+                    "min_list_days": min_list_days,
+                    "neutralize": neutralize.map(|n| n.as_str()),
+                    "exec_price": exec_price.map(|e| e.as_str()),
+                    "start_date": start_date,
+                    "end_date": end_date,
+                    "max_two_sided_turnover": max_turnover,
+                    "min_margin_bps": min_margin_bps,
+                    "min_rank_autocorr_1d": min_rank_autocorr,
+                })),
+            ),
+            Self::Update {
+                target,
+                name,
+                description,
+                bar_interval,
+                fee_bps,
+                universe,
+                benchmark,
+                min_list_days,
+                neutralize,
+                exec_price,
+                start_date,
+                end_date,
+                status,
+                max_turnover,
+                clear_max_turnover,
+                min_margin_bps,
+                clear_min_margin_bps,
+                min_rank_autocorr,
+                clear_min_rank_autocorr,
+            } => {
+                let mut body = compact(json!({
+                    "name": name,
+                    "description": description,
+                    "bar_interval": bar_interval,
+                    "fee_bps": fee_bps,
+                    "universe": universe,
+                    "benchmark": benchmark,
+                    "min_list_days": min_list_days,
+                    "neutralize": neutralize.map(|n| n.as_str()),
+                    "exec_price": exec_price.map(|e| e.as_str()),
+                    "start_date": start_date,
+                    "end_date": end_date,
+                    "status": status.map(|s| s.as_str()),
+                    "max_two_sided_turnover": max_turnover,
+                    "min_margin_bps": min_margin_bps,
+                    "min_rank_autocorr_1d": min_rank_autocorr,
+                }));
+                if let Some(obj) = body.as_object_mut() {
+                    if clear_max_turnover {
+                        obj.insert("max_two_sided_turnover".into(), Value::Null);
+                    }
+                    if clear_min_margin_bps {
+                        obj.insert("min_margin_bps".into(), Value::Null);
+                    }
+                    if clear_min_rank_autocorr {
+                        obj.insert("min_rank_autocorr_1d".into(), Value::Null);
+                    }
+                }
+                c.put(&format!("mining-arenas/{}", encode(&target)), body)
+            }
+            Self::Archive { target } => c.put(
+                &format!("mining-arenas/{}", encode(&target)),
+                json!({ "status": "archived" }),
+            ),
+            Self::Factors {
+                target,
+                kind,
+                status,
+                origin,
+                q,
+                sort,
+                order,
+                limit,
+                offset,
+            } => c.get(&query(
+                &format!("mining-arenas/{}/factors", encode(&target)),
+                json!({
+                    "kind": kind.map(|k| k.as_str()),
+                    "status": status.map(|s| s.as_str()),
+                    "origin": origin.map(|o| o.as_str()),
+                    "q": q,
+                    "sort": sort.map(|s| s.as_str()),
+                    "order": order.map(|o| o.as_str()),
+                    "limit": limit,
+                    "offset": offset,
+                }),
+            )),
             Self::Rejections {
                 target,
                 origin,

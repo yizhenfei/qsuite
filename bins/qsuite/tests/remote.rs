@@ -2335,6 +2335,83 @@ fn gp_and_mining_arena_rejection_cli_commands() {
     assert_eq!(rejs["total"], 1);
     assert_eq!(rejs["items"][0]["candidate_id"], 42);
 
+    // mining-arena create, update (set & clear), archive, and factors
+    let (created, c_bodies) = m.run(
+        "mining-arena create --name cn_a_sector_size_2018_2024 --description strict --market cn_a --universe all-stock --benchmark 000300.SH --neutralize sector_size --exec-price open --min-list-days 60 --fee-bps 0 --start-date 2018-01-02 --end-date 2024-12-31 --max-turnover 0.6 --min-margin-bps 15 --min-rank-autocorr -0.1",
+        vec![("POST /mining-arenas", json!({"id": 4, "name": "cn_a_sector_size_2018_2024"}))],
+    );
+    assert_eq!(created["id"], 4);
+    assert_eq!(
+        c_bodies[0],
+        json!({
+            "name": "cn_a_sector_size_2018_2024",
+            "description": "strict",
+            "market": "cn_a",
+            "fee_bps": 0,
+            "universe": "all-stock",
+            "benchmark": "000300.SH",
+            "min_list_days": 60,
+            "neutralize": "sector_size",
+            "exec_price": "open",
+            "start_date": "2018-01-02",
+            "end_date": "2024-12-31",
+            "max_two_sided_turnover": 0.6,
+            "min_margin_bps": 15,
+            "min_rank_autocorr_1d": -0.1,
+        })
+    );
+
+    let (updated, u_bodies) = m.run(
+        "mining-arena update 4 --description updated --clear-max-turnover --min-margin-bps 20 --clear-min-rank-autocorr",
+        vec![("PUT /mining-arenas/4", json!({"arena": {"id": 4}}))],
+    );
+    assert_eq!(updated["arena"]["id"], 4);
+    assert_eq!(
+        u_bodies[0],
+        json!({
+            "description": "updated",
+            "max_two_sided_turnover": null,
+            "min_margin_bps": 20,
+            "min_rank_autocorr_1d": null,
+        })
+    );
+
+    let (cleared_margin, cm_bodies) = m.run(
+        "mining-arena update 4 --clear-min-margin-bps",
+        vec![("PUT /mining-arenas/4", json!({"arena": {"id": 4}}))],
+    );
+    assert_eq!(cleared_margin["arena"]["id"], 4);
+    assert_eq!(cm_bodies[0], json!({"min_margin_bps": null}));
+
+    let (archived, a_bodies) = m.run(
+        "mining-arena archive 4",
+        vec![(
+            "PUT /mining-arenas/4",
+            json!({"arena": {"id": 4, "status": "archived"}}),
+        )],
+    );
+    assert_eq!(archived["arena"]["status"], "archived");
+    assert_eq!(a_bodies[0], json!({"status": "archived"}));
+
+    let (factors, _) = m.run(
+        "mining-arena factors 4 --kind expr --status accepted --origin gp --q mom --sort fitness --order desc --limit 20 --offset 10",
+        vec![(
+            "GET /mining-arenas/4/factors?kind=expr&limit=20&offset=10&order=desc&origin=gp&q=mom&sort=fitness&status=accepted",
+            json!({"total": 1, "accepted_count": 1, "rejected_count": 0, "items": [{"factor_id": 99}]}),
+        )],
+    );
+    assert_eq!(factors["total"], 1);
+    assert_eq!(factors["items"][0]["factor_id"], 99);
+
+    // Invalid NaN float is rejected locally by serde_json::Number parser.
+    let (bad_num, _) = m.execute(
+        m.cli("mining-arena create --name x --universe all-stock --benchmark 000300.SH --start-date 2020-01-02 --end-date 2024-12-31 --max-turnover NaN"),
+        vec![],
+        "secret",
+        false,
+    );
+    assert!(bad_num.as_str().is_some(), "{bad_num}");
+
     // factor eval rejects mutually exclusive --arena and --segment locally
     let (err, _) = m.execute(
         m.cli("factor eval 1 --arena r1 --segment 1"),

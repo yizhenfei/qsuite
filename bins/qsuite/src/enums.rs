@@ -163,6 +163,17 @@ cli_enum!(ArenaStatusArg {
     Archived => "archived",
 });
 
+cli_enum!(ArenaFactorStatusArg {
+    Accepted => "accepted",
+    Rejected => "rejected",
+});
+
+cli_enum!(ArenaFactorOriginArg {
+    Llm => "llm",
+    Gp => "gp",
+    Gru => "gru",
+});
+
 cli_enum!(CombineStatusArg {
     Queued => "queued",
     Running => "running",
@@ -269,6 +280,8 @@ mod tests {
         assert_enum_all_matches_variants::<StudyStatusArg>(StudyStatusArg::ALL);
         assert_enum_all_matches_variants::<HoldoutPolicyArg>(HoldoutPolicyArg::ALL);
         assert_enum_all_matches_variants::<ArenaStatusArg>(ArenaStatusArg::ALL);
+        assert_enum_all_matches_variants::<ArenaFactorStatusArg>(ArenaFactorStatusArg::ALL);
+        assert_enum_all_matches_variants::<ArenaFactorOriginArg>(ArenaFactorOriginArg::ALL);
         assert_enum_all_matches_variants::<CombineStatusArg>(CombineStatusArg::ALL);
         assert_enum_all_matches_variants::<TaskKindArg>(TaskKindArg::ALL);
         assert_enum_all_matches_variants::<TaskStatusArg>(TaskStatusArg::ALL);

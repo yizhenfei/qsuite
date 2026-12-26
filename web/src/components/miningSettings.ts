@@ -16,8 +16,8 @@ type Field = {
 
 const integer = (key: string, label: string, min = 0, max?: number, optional = false): Field =>
   ({ key, label, kind: 'integer', min, max, optional });
-const decimal = (key: string, label: string, min?: number, max?: number): Field =>
-  ({ key, label, kind: 'float', min, max });
+const decimal = (key: string, label: string, min?: number, max?: number, optional = false): Field =>
+  ({ key, label, kind: 'float', min, max, optional });
 const toggle = (key: string, label: string): Field => ({ key, label, kind: 'boolean' });
 
 export const sections: { name: string; title: string; fields: Field[] }[] = [
@@ -64,6 +64,7 @@ export const sections: { name: string; title: string; fields: Field[] }[] = [
     decimal('min_fitness', '最低 Fitness'),
     decimal('min_margin_bps', '最低单位交易收益（基点）'),
     decimal('max_two_sided_turnover', '最大双边换手', 0),
+    decimal('min_rank_autocorr_1d', '最低 1 日秩自相关', -1, 1, true),
     decimal('min_positive_year_ratio', '最低正收益年占比', 0, 1),
     decimal('max_single_year_pnl_share', '单年盈亏占比上限', 0, 1),
     toggle('auto_flip_sign', '自动翻转负号'),

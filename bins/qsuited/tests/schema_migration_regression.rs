@@ -310,6 +310,9 @@ fn prod_factor_v30_jobs_v19_upgrades_in_place_to_v32_v20_with_original_checksum(
          );
          DROP INDEX IF EXISTS idx_factor_gru_seg_models_blob;
          DROP TABLE IF EXISTS factor_gru_segment_models;
+         ALTER TABLE mining_ranges DROP COLUMN max_two_sided_turnover;
+         ALTER TABLE mining_ranges DROP COLUMN min_margin_bps;
+         ALTER TABLE mining_ranges DROP COLUMN min_rank_autocorr_1d;
          DELETE FROM schema_migrations WHERE (namespace = 'factor' AND version >= 31) OR (namespace = 'jobs' AND version >= 20);
          PRAGMA foreign_keys = ON;",
     )

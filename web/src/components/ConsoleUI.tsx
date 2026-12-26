@@ -6,6 +6,7 @@ import type {
   MiningArenaFactorStatus,
   MiningArenaStatus,
   PhaseKind,
+  QualityFailure,
   StudySeedRunPhase,
   TaskEventDto,
   TaskKind,
@@ -37,6 +38,22 @@ export const miningArenaFactorOriginLabels: Record<MiningArenaFactorOrigin, stri
   llm: 'LLM 挖掘',
   gru: 'GRU 挖掘',
   gp: 'GP 演化',
+};
+export const qualityFailureLabels: Record<QualityFailure, string> = {
+  low_coverage: '覆盖率过低',
+  insufficient_periods: 'IC 期数不足',
+  high_execution_friction: '涨停受阻过高',
+  weak_rank_ic: 'RankIC 过弱',
+  low_rank_ic_ir: 'RankIC IR 过低',
+  low_rank_ic_t_stat: 'RankIC 显著性不足',
+  poor_monotonicity: '分组单调性不足',
+  low_portfolio_ir: '组合 IR 过低',
+  low_fitness: 'Fitness 过低',
+  low_turnover_margin: '单位换手收益过低',
+  high_turnover: '双边换手过高',
+  low_rank_autocorr: '1 日秩自相关过低',
+  unstable_periods: '分年稳定性不足',
+  single_period_concentration: '单年收益过度集中',
 };
 export const taskScopeLabels: Record<'mining_arena' | 'study' | 'global', string> = {
   mining_arena: '挖掘靶场',
@@ -118,6 +135,7 @@ const words: Record<string, string> = {
   ...reasons,
   ...waitReasons,
   ...progressUnits,
+  ...qualityFailureLabels,
   delete: '释放',
   status: '状态变化',
   stage: '阶段变化',

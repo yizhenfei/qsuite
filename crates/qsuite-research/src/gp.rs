@@ -847,8 +847,10 @@ pub fn execute_gp_run(
             "GP mining currently supports cn_a mining ranges only",
         ));
     }
-    let config: GpMineConfig = serde_json::from_str(&run.config_json)
+    let mut config: GpMineConfig = serde_json::from_str(&run.config_json)
         .map_err(|e| invalid(format!("invalid gp config_json: {e}")))?;
+    config.validate().map_err(invalid)?;
+    range.tighten_gp_config(&mut config);
     config.validate().map_err(invalid)?;
 
     let split = compute_split_dates(
