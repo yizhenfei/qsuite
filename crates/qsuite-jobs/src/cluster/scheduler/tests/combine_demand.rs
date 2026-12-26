@@ -406,3 +406,375 @@ fn pinned_training_waits_for_probe_then_reports_disk_shortage() {
         Some(ProtoError::InsufficientTemporaryDisk(_))
     ));
 }
+
+fn hetero_combine_worker(
+    id: u64,
+    kind: WorkerKind,
+    threads: usize,
+    limit_mb: u64,
+    session_id: &str,
+) -> Node {
+    let (mut n, _rx) = node(id, threads);
+    n.hello.kind = kind;
+    n.hello.session_id = session_id.to_owned();
+    n.hello.memory_limit_mb = limit_mb;
+    n.hello.combine_slots = 1;
+    n.hello.capabilities.lightgbm_available = true;
+    n.hello
+        .capabilities
+        .compute_kinds
+        .push(ComputeKind::RunCombine);
+    n.telemetry.memory_safe_limit_mb = n.hello.static_safe_limit_bytes() / MIB;
+    n.telemetry.report_seq = 1;
+    n
+}
+
+fn combine_shard_batch(
+    batch_id: u64,
+    shard_count: usize,
+    folds_per_shard: usize,
+    linear: bool,
+    explicit_lgbm_threads: i32,
+) -> ComputeBatch {
+    let start: qsuite_core::TradeDate = "2024-01-02".parse().unwrap();
+    let end = Some("2025-01-02".parse().unwrap());
+    let inputs: Vec<WireCombineInputFactor> = (0..32)
+        .map(|id| WireCombineInputFactor {
+            id: Some(id),
+            name: id.to_string(),
+            expr_toml: "[steps]\noutput = 'close'".into(),
+        })
+        .collect();
+    let mut combine_config = qsuite_factor_types::combine::CombineConfig {
+        train_window: 120,
+        valid_window: 20,
+        retrain_every: 20,
+        ..Default::default()
+    };
+    combine_config.lgbm.num_threads = explicit_lgbm_threads;
+    if linear {
+        combine_config.linear = Some(qsuite_factor_types::combine::LinearTrainParams::default());
+    }
+    let total_folds = shard_count * folds_per_shard;
+    let specs: Vec<OrderedItemSpec> = (0..shard_count)
+        .map(|_| OrderedItemSpec {
+            kind: ComputeKind::RunCombine,
+            work_units: folds_per_shard,
+            max_parallelism: folds_per_shard,
+            requires_lightgbm: !linear,
+            device_preference: None,
+            required_gru_backend: None,
+            required_target_abi: None,
+        })
+        .collect();
+    let input = Input::ordered(ComputeKind::RunCombine, specs, None);
+    {
+        let mut stream = input.ordered.as_ref().unwrap().lock().unwrap();
+        for idx in 0..shard_count {
+            let req = ComputeRequest::RunCombineShard(RunCombineShardRequest {
+                segment_start: start,
+                segment_end: end,
+                eval_template: qsuite_eval::EvalConfig::new(start),
+                combine_config: combine_config.clone(),
+                inputs: inputs.clone(),
+                extra_inputs: vec![],
+                factor_set_slices: vec![],
+                fold_index_offset: 0,
+                fold_start: idx * folds_per_shard,
+                fold_end: (idx + 1) * folds_per_shard,
+                total_folds,
+            });
+            stream
+                .ready
+                .insert(idx, crate::cluster::batch::ReadyItem::new(req).unwrap());
+        }
+        stream.enqueued = shard_count;
+        stream.closed = true;
+    }
+    let mut b = batch(batch_id as i64, batch_id, Arc::new(input));
+    b.task_id = WorkloadId::CombineRun(batch_id as i64);
+    b.streaming = true;
+    b.market = correlation::MarketShape {
+        securities: 2048,
+        latest: Some("2025-01-02".parse().unwrap()),
+    };
+    b
+}
+
+#[test]
+fn combine_shards_prefer_64c_surplus_and_hold_tail_against_4c_straggler() {
+    let mut s = ComputeScheduler {
+        surplus: HashSet::from([2]),
+        // Simulate a polluted global cold_fetch EMA from earlier slow local fetches.
+        cold_fetch_secs: 15.0,
+        ..Default::default()
+    };
+    let mut nodes = BTreeMap::from([
+        (
+            1,
+            hetero_combine_worker(1, WorkerKind::Local, 4, 24_000, "s1"),
+        ),
+        (
+            2,
+            hetero_combine_worker(2, WorkerKind::Remote, 64, 128_000, "s2"),
+        ),
+    ]);
+    let now = Instant::now();
+
+    // 1. Reproduce prod #2703: 8 folds -> 2 shards of 4 folds.
+    // Shard 0 must pick idle 64C surplus worker 2 despite 4C retained worker 1 and cold_fetch_secs=15.
+    s.submit(combine_shard_batch(1, 2, 4, false, 0), TaskPriority::Normal);
+    let c0 = s.next(&mut nodes, true, now).unwrap().unwrap();
+    assert_eq!(c0.worker, 2);
+    let a0 = s.charge(c0, &nodes[&2], 1, 101, now);
+    attach_pending(
+        nodes.get_mut(&2).unwrap(),
+        101,
+        WorkloadId::CombineRun(1),
+        a0.load,
+    );
+
+    // Shard 1 must wait for busy 64C worker 2 rather than spilling onto idle 4C local worker 1.
+    assert!(s.next(&mut nodes, true, now).unwrap().is_none());
+    assert_eq!(s.batches[&1].blocked_reason, Some(BlockedReason::Worker));
+
+    // Settle shard 0 on 64C worker 2 with actual prod telemetry (25.78s wall, 284ms fetch, 150.7 core_secs).
+    let stats_64c = ChunkExecStats {
+        compute_core_secs: 150.7,
+        completed_units: 4,
+        data_fetch_ms: 284,
+        worker_elapsed_ms: 25_780,
+        ..Default::default()
+    };
+    nodes.get_mut(&2).unwrap().pending.remove(&101);
+    assert!(s.settle(&a0, stats_64c, true, true));
+    assert!((s.observed_fetch_secs(2, "s2").unwrap() - 0.284).abs() < 1e-6);
+    assert!(
+        (s.observed_combine_unit_wall(2, "s2", CostBucket::CombineFoldSeed)
+            .unwrap()
+            - (25.496 / 4.0))
+            .abs()
+            < 1e-4
+    );
+
+    // Shard 1 now dispatches to 64C worker 2.
+    let c1 = s.next(&mut nodes, true, now).unwrap().unwrap();
+    assert_eq!(c1.worker, 2);
+    let a1 = s.charge(c1, &nodes[&2], 2, 102, now);
+    attach_pending(
+        nodes.get_mut(&2).unwrap(),
+        102,
+        WorkloadId::CombineRun(1),
+        a1.load,
+    );
+
+    // 2. While 64C #2 is busy with shard 1 and 4C #1 is STILL unmeasured, a new 2-shard job
+    // (#2704) must also hold back for #2 via peer-ratio fallback instead of locking onto #1.
+    s.submit(combine_shard_batch(2, 2, 4, false, 0), TaskPriority::Normal);
+    assert!(s.next(&mut nodes, true, now).unwrap().is_none());
+
+    // Progress report on #2 (50% done at 15s) keeps holding #1.
+    {
+        let t = &mut nodes.get_mut(&2).unwrap().telemetry;
+        t.report_seq = 2;
+        t.request_running_ms.insert(102, 15_000);
+        t.request_progress.insert(102, 0.5);
+    }
+    assert!(s.next(&mut nodes, true, now).unwrap().is_none());
+
+    // Stalled #2 (>2x expected duration with 0 progress) stops holding back and fails over to #1.
+    {
+        let t = &mut nodes.get_mut(&2).unwrap().telemetry;
+        t.report_seq = 3;
+        t.request_running_ms.insert(102, 60_000);
+        t.request_progress.remove(&102);
+    }
+    let failover = s.next(&mut nodes, true, now).unwrap().unwrap();
+    assert_eq!(failover.worker, 1);
+    let a_fail = s.charge(failover, &nodes[&1], 3, 103, now);
+    // Record #1's actual prod telemetry (139.58s wall, 32.606s fetch, 299.8 core_secs) and clear #2 progress.
+    let stats_4c = ChunkExecStats {
+        compute_core_secs: 299.8,
+        completed_units: 4,
+        data_fetch_ms: 32_606,
+        worker_elapsed_ms: 139_580,
+        ..Default::default()
+    };
+    assert!(s.settle(&a_fail, stats_4c, true, true));
+    nodes
+        .get_mut(&2)
+        .unwrap()
+        .telemetry
+        .request_running_ms
+        .clear();
+    // Second sample checks EMA smoothing.
+    assert!(s.observed_fetch_secs(1, "s1").unwrap() > 30.0);
+    assert!(
+        s.observed_combine_unit_wall(1, "s1", CostBucket::CombineFoldSeed)
+            .unwrap()
+            > 25.0
+    );
+
+    // Clear batch 2 so batch 3 and 4 test exact threshold behavior cleanly.
+    s.batches.remove(&2);
+    // Reset #2 telemetry report seq to keep #2 healthy running req 102.
+    {
+        let t = &mut nodes.get_mut(&2).unwrap().telemetry;
+        t.report_seq = 4;
+        t.request_running_ms.insert(102, 5_000);
+    }
+
+    // 3. 16 folds (4 shards of 4 folds): 64C finishes 16 folds (102s) faster than 4C finishes 1 shard (139.6s) -> hold.
+    s.submit(combine_shard_batch(3, 4, 4, false, 0), TaskPriority::Normal);
+    assert!(s.next(&mut nodes, true, now).unwrap().is_none());
+    s.batches.remove(&3);
+
+    // 4. 24 folds (6 shards of 4 folds): 4C finishes 1 shard (139.6s) faster than 64C finishes all 6 (153s+) -> spill 1 shard to 4C.
+    s.submit(combine_shard_batch(4, 6, 4, false, 0), TaskPriority::Normal);
+    let spill = s.next(&mut nodes, true, now).unwrap().unwrap();
+    assert_eq!(spill.worker, 1);
+    s.batches.remove(&4);
+
+    // 5. Retry with avoid=Some(2) immediately dispatches to 4C without waiting for #2.
+    let mut b_retry = combine_shard_batch(5, 1, 4, false, 0);
+    b_retry.cursor = 1;
+    b_retry.retries.push(Chunk {
+        chunk_id: 0,
+        range: 0..1,
+        estimate: 60.0,
+        failures: 1,
+        retry_at: now,
+        memory_retry: false,
+        min_memory_mb: 0,
+        min_scratch_bytes: 0,
+        busy_retries: 0,
+        rejected: HashMap::new(),
+        avoid: Some(2),
+    });
+    s.submit(b_retry, TaskPriority::Normal);
+    assert_eq!(s.next(&mut nodes, true, now).unwrap().unwrap().worker, 1);
+    s.batches.remove(&5);
+
+    // 6. Session mismatch resets old worker perf; forget_worker removes worker perf completely.
+    let mut n1_new = hetero_combine_worker(1, WorkerKind::Local, 4, 24_000, "s1-new");
+    n1_new.telemetry.report_seq = 1;
+    assert_eq!(s.observed_fetch_secs(1, "s1-new"), None);
+    let a_new = Attempt {
+        session_id: "s1-new".into(),
+        ..a_fail
+    };
+    s.record_worker_perf(
+        1,
+        &a_new.session_id,
+        CostBucket::CombineFoldSeed,
+        ChunkExecStats {
+            completed_units: 4,
+            data_fetch_ms: 500,
+            worker_elapsed_ms: 10_500,
+            ..Default::default()
+        },
+        true,
+    );
+    assert!((s.observed_fetch_secs(1, "s1-new").unwrap() - 0.5).abs() < 1e-6);
+    s.record_worker_perf(
+        1,
+        &a_new.session_id,
+        CostBucket::CombineFoldSeed,
+        ChunkExecStats {
+            completed_units: 4,
+            data_fetch_ms: 1500,
+            worker_elapsed_ms: 21_500,
+            ..Default::default()
+        },
+        true,
+    );
+    assert!((s.observed_fetch_secs(1, "s1-new").unwrap() - 0.8).abs() < 1e-6);
+    assert!(
+        (s.observed_combine_unit_wall(1, "s1-new", CostBucket::CombineFoldSeed)
+            .unwrap()
+            - 3.25)
+            .abs()
+            < 1e-6
+    );
+    s.forget_worker(2);
+    assert_eq!(s.observed_fetch_secs(2, "s2"), None);
+}
+
+#[test]
+fn combine_eft_parallelism_and_retained_16c_surplus_protection() {
+    let mut s = ComputeScheduler {
+        surplus: HashSet::from([2]),
+        ..Default::default()
+    };
+    let mut nodes = BTreeMap::from([
+        (
+            1,
+            hetero_combine_worker(1, WorkerKind::Local, 16, 64_000, "s16"),
+        ),
+        (
+            2,
+            hetero_combine_worker(2, WorkerKind::Remote, 64, 128_000, "s64"),
+        ),
+    ]);
+    let now = Instant::now();
+    // Retained 16C matches combine_eft_parallelism (16) for 4 folds x 1 seed, so surplus 64C stays protected.
+    s.submit(
+        combine_shard_batch(10, 2, 4, false, 0),
+        TaskPriority::Normal,
+    );
+    assert_eq!(s.next(&mut nodes, true, now).unwrap().unwrap().worker, 1);
+    s.batches.remove(&10);
+
+    // Non-sharded RunCombine (2024-01-01..2025-01-01 ~= 14 folds x 1 seed x 4 = 56) and linear/explicit-thread bounds.
+    let mut full_batch = training_batch(false);
+    full_batch.batch_id = 11;
+    full_batch.task_id = WorkloadId::CombineRun(11);
+    s.submit(full_batch, TaskPriority::Normal);
+    assert_eq!(
+        combine_eft_parallelism(&s.batches[&11].input.payload, 64),
+        Some(56)
+    );
+    assert_eq!(
+        combine_eft_parallelism(&s.batches[&11].input.payload, 4),
+        Some(4)
+    );
+    s.batches.remove(&11);
+
+    let lin = combine_shard_batch(12, 1, 4, true, 0);
+    assert_eq!(
+        lin.input
+            .with_request(0, |r| combine_eft_parallelism(r, 64))
+            .flatten(),
+        Some(16)
+    );
+    let exp = combine_shard_batch(13, 1, 2, false, 2);
+    assert_eq!(
+        exp.input
+            .with_request(0, |r| combine_eft_parallelism(r, 64))
+            .flatten(),
+        Some(16)
+    );
+    let mut non_combine = training_batch(false);
+    non_combine.input = Arc::new(Input::new(seeds(1), None).unwrap());
+    assert_eq!(
+        combine_eft_parallelism(&non_combine.input.payload, 64),
+        None
+    );
+
+    // Unmeasured 4C vs 64C with non-sharded RunCombine picks 64C.
+    let mut nodes4 = BTreeMap::from([
+        (
+            1,
+            hetero_combine_worker(1, WorkerKind::Local, 4, 24_000, "s4"),
+        ),
+        (
+            2,
+            hetero_combine_worker(2, WorkerKind::Remote, 64, 128_000, "s64"),
+        ),
+    ]);
+    let mut full2 = training_batch(false);
+    full2.batch_id = 14;
+    full2.task_id = WorkloadId::CombineRun(14);
+    s.submit(full2, TaskPriority::Normal);
+    assert_eq!(s.next(&mut nodes4, true, now).unwrap().unwrap().worker, 2);
+}

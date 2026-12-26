@@ -367,6 +367,7 @@ struct Registration(Arc<WorkerCluster>, u64);
 impl Drop for Registration {
     fn drop(&mut self) {
         self.0.clear_screen_revisions(self.1);
+        self.0.scheduler.lock().unwrap().forget_worker(self.1);
         let session_id = {
             let mut nodes = self.0.nodes.lock().unwrap();
             nodes.remove(&self.1).map(|n| {
