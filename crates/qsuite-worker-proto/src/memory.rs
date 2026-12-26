@@ -148,6 +148,7 @@ use std::{
 #[derive(Default)]
 struct AdmissionState {
     memory_waiters: HashMap<u64, Arc<AtomicU64>>,
+    flight_waiters: HashMap<u64, Arc<AtomicU64>>,
     reserved: u64,
     flights: HashSet<LoadKey>,
     executing: usize,
@@ -158,10 +159,13 @@ struct AdmissionState {
 }
 impl AdmissionState {
     // A detached reservation can still be released when every admission
-    // is waiting. Read live balances under the same lock as Reservation::drop.
+    // is waiting (on memory or an in-flight key). Read live balances under
+    // the same lock as Reservation::drop so deadlock detection sees bytes
+    // held by both waiter sets without reporting flight waiters as memory waits.
     fn waiting_bytes(&self) -> u64 {
         self.memory_waiters
             .values()
+            .chain(self.flight_waiters.values())
             .map(|bytes| bytes.load(Ordering::Relaxed))
             .sum()
     }
@@ -637,20 +641,33 @@ impl ChunkAdmission {
             if self.drain.load(Ordering::Acquire) {
                 return Err(ProtoError::Cancelled);
             }
-            let start = Instant::now();
+            let memory_wait_start = (!conflict).then(Instant::now);
             state.executing -= 1;
-            state.waiting += 1;
-            state.memory_waiters.insert(self.req_id, self.owned.clone());
+            if conflict {
+                state.flight_waiting += 1;
+                state.flight_waiters.insert(self.req_id, self.owned.clone());
+                g.wake.notify_all();
+            } else {
+                state.waiting += 1;
+                state.memory_waiters.insert(self.req_id, self.owned.clone());
+            }
             waited = true;
             state = g
                 .wake
                 .wait_timeout(state, Duration::from_millis(50))
                 .unwrap_or_else(|p| p.into_inner())
                 .0;
-            state.waiting -= 1;
-            state.memory_waiters.remove(&self.req_id);
+            if conflict {
+                state.flight_waiting -= 1;
+                state.flight_waiters.remove(&self.req_id);
+            } else {
+                state.waiting -= 1;
+                state.memory_waiters.remove(&self.req_id);
+            }
             state.executing += 1;
-            *self.wait.lock().unwrap() += start.elapsed();
+            if let Some(start) = memory_wait_start {
+                *self.wait.lock().unwrap() += start.elapsed();
+            }
             evicted = false;
         }
     }
@@ -853,6 +870,13 @@ mod admission_tests {
     fn wait(g: &IncrementalMemoryGuard) {
         let start = Instant::now();
         while g.lock_state().waiting == 0 {
+            assert!(start.elapsed() < Duration::from_secs(2));
+            std::thread::yield_now();
+        }
+    }
+    fn wait_flight(g: &IncrementalMemoryGuard, expected: usize) {
+        let start = Instant::now();
+        while g.lock_state().flight_waiting < expected {
             assert!(start.elapsed() < Duration::from_secs(2));
             std::thread::yield_now();
         }
@@ -1293,7 +1317,7 @@ mod admission_tests {
     fn shared_load_rechecks_after_publish_or_failure() {
         for success in [true, false] {
             let g = guard(Arc::default());
-            let c = chunk(&g);
+            let c = g.enter(1, Arc::default(), Arc::default(), None);
             let cached = AtomicBool::new(false);
             let plan = || {
                 if cached.load(Ordering::Acquire) {
@@ -1310,18 +1334,231 @@ mod admission_tests {
                 }
             };
             let leader = c.acquire(&mut { plan }).unwrap();
-            let other = chunk(&g);
+            let other = g.enter(2, Arc::default(), Arc::default(), None);
             std::thread::scope(|scope| {
                 let waiter = scope.spawn(|| other.acquire(&mut { plan }).unwrap());
-                wait(&g);
+                wait_flight(&g, 1);
+                let mut stats = WorkerTelemetry::default();
+                g.report(&mut stats);
+                assert_eq!(stats.wait_reason, None);
+                assert!(stats.memory_waiters.is_empty());
+                assert_eq!(stats.inflight_chunks, 2);
+                assert_eq!(g.lock_state().waiting, 0);
+                assert!(g.lock_state().memory_waiters.is_empty());
+                assert!(g.lock_state().flight_waiters.contains_key(&2));
                 assert_eq!(g.lock_state().reserved, 2 * GB);
                 cached.store(success, Ordering::Release);
                 drop(leader);
                 let _second = waiter.join().unwrap();
                 assert_eq!(g.lock_state().reserved, if success { 0 } else { 2 * GB });
+                assert!(other.wait.lock().unwrap().is_zero());
             });
             assert!(g.lock_state().flights.is_empty());
+            assert_eq!(g.lock_state().flight_waiting, 0);
+            assert!(g.lock_state().flight_waiters.is_empty());
         }
+    }
+
+    #[test]
+    fn single_flight_conflict_tracks_flight_waiting_not_memory_wait() {
+        let g = guard(Arc::default());
+        let cached = AtomicBool::new(false);
+        let plan = || {
+            if cached.load(Ordering::Acquire) {
+                LoadPlan {
+                    requests: 1,
+                    ..Default::default()
+                }
+            } else {
+                LoadPlan {
+                    peak_bytes: GB,
+                    missing: vec![key()],
+                    requests: 1,
+                }
+            }
+        };
+        let leader = g.enter(2681, Arc::default(), Arc::default(), None);
+        let followers =
+            [2678, 2679, 2680].map(|id| g.enter(id, Arc::default(), Arc::default(), None));
+        let held = leader.acquire(&mut { plan }).unwrap();
+        std::thread::scope(|scope| {
+            let handles = followers.each_ref().map(|f| {
+                let plan_ref = &plan;
+                scope.spawn(move || f.acquire(&mut { plan_ref }).map(drop))
+            });
+            wait_flight(&g, 3);
+            // Cross at least one 50 ms wait_timeout poll while the flight is held.
+            std::thread::sleep(Duration::from_millis(75));
+            let mut stats = WorkerTelemetry::default();
+            g.report(&mut stats);
+            assert_eq!(stats.wait_reason, None);
+            assert!(stats.memory_waiters.is_empty());
+            assert_eq!(stats.inflight_chunks, 4);
+            {
+                let state = g.lock_state();
+                assert_eq!(state.executing, 1);
+                assert_eq!(state.waiting, 0);
+                assert_eq!(state.flight_waiting, 3);
+                assert!(state.memory_waiters.is_empty());
+                assert_eq!(state.flight_waiters.len(), 3);
+            }
+            cached.store(true, Ordering::Release);
+            let cleared = Instant::now();
+            drop(held);
+            for h in handles {
+                assert!(h.join().unwrap().is_ok());
+            }
+            assert!(cleared.elapsed() < Duration::from_secs(1));
+        });
+        assert!(followers.iter().all(|f| f.wait.lock().unwrap().is_zero()));
+        assert_eq!(g.lock_state().hits, 3);
+        assert_eq!(g.lock_state().flight_waiting, 0);
+        assert!(g.lock_state().flight_waiters.is_empty());
+        assert_eq!(g.lock_state().executing, 4);
+    }
+
+    #[test]
+    fn single_flight_conflict_supports_cancel_drain_and_leader_last_resort() {
+        for action in 0..2 {
+            let mut g = guard(Arc::default());
+            let last_resort_calls = Arc::new(AtomicUsize::new(0));
+            let calls = last_resort_calls.clone();
+            Arc::get_mut(&mut g).unwrap().last_resort = Some(Box::new(move || {
+                calls.fetch_add(1, Ordering::Relaxed);
+            }));
+            let leader = g.enter(1, Arc::default(), Arc::default(), None);
+            let follower = g.enter(2, Arc::default(), Arc::default(), None);
+            let held = leader
+                .acquire(&mut || LoadPlan {
+                    peak_bytes: 0,
+                    missing: vec![key()],
+                    requests: 1,
+                })
+                .unwrap();
+            std::thread::scope(|scope| {
+                let waiter = scope.spawn(|| {
+                    follower.acquire(&mut || LoadPlan {
+                        peak_bytes: GB,
+                        missing: vec![key()],
+                        requests: 1,
+                    })
+                });
+                wait_flight(&g, 1);
+                // Follower holds 0 bytes and is flight-waiting, so leader can still run last_resort.
+                let res = leader.reserve_private(7 * GB);
+                assert!(matches!(res, Err(ProtoError::InsufficientMemory(_))));
+                assert_eq!(last_resort_calls.load(Ordering::Relaxed), 1);
+                if action == 0 {
+                    follower.stop.store(true, Ordering::Release);
+                } else {
+                    follower.drain.store(true, Ordering::Release);
+                }
+                g.wake_waiters();
+                assert!(matches!(waiter.join().unwrap(), Err(ProtoError::Cancelled)));
+            });
+            drop(held);
+            assert!(follower.wait.lock().unwrap().is_zero());
+            assert_eq!(g.lock_state().waiting, 0);
+            assert_eq!(g.lock_state().flight_waiting, 0);
+            assert!(g.lock_state().flight_waiters.is_empty());
+            assert_eq!(g.lock_state().executing, 2);
+        }
+    }
+
+    #[test]
+    fn single_flight_waiter_holding_entry_allows_leader_to_break_cycle() {
+        let mut g = guard(Arc::default());
+        Arc::get_mut(&mut g).unwrap().safe_static = 25 * GB;
+        let leader = g.enter(1, Arc::default(), Arc::default(), None);
+        let follower = g.enter(2, Arc::default(), Arc::default(), None);
+        let held = leader
+            .acquire(&mut || LoadPlan {
+                peak_bytes: 2 * GB,
+                missing: vec![key()],
+                requests: 1,
+            })
+            .unwrap();
+        let entry = follower.reserve_entry(2 * GB).unwrap();
+        let cached = AtomicBool::new(false);
+        std::thread::scope(|scope| {
+            let waiter = scope.spawn(|| {
+                follower.acquire(&mut || {
+                    if cached.load(Ordering::Acquire) {
+                        LoadPlan {
+                            requests: 1,
+                            ..Default::default()
+                        }
+                    } else {
+                        LoadPlan {
+                            peak_bytes: 2 * GB,
+                            missing: vec![key()],
+                            requests: 1,
+                        }
+                    }
+                })
+            });
+            wait_flight(&g, 1);
+            let mut stats = WorkerTelemetry::default();
+            g.report(&mut stats);
+            assert_eq!(stats.wait_reason, None);
+            assert!(stats.memory_waiters.is_empty());
+            assert_eq!(stats.inflight_chunks, 2);
+            // rss=20 + leader=2 + follower_entry=2 + req=2 = 26 > 25; cycle must yield ResourceBusy.
+            let res = leader.reserve_private(2 * GB);
+            assert!(matches!(res, Err(ProtoError::ResourceBusy(_))));
+            cached.store(true, Ordering::Release);
+            drop(held);
+            assert!(waiter.join().unwrap().is_ok());
+        });
+        drop(entry);
+        assert!(follower.wait.lock().unwrap().is_zero());
+        assert_eq!(g.lock_state().reserved, 0);
+        assert_eq!(g.lock_state().waiting, 0);
+        assert_eq!(g.lock_state().flight_waiting, 0);
+        assert!(g.lock_state().flight_waiters.is_empty());
+        assert_eq!(g.lock_state().executing, 2);
+    }
+
+    #[test]
+    fn flight_wait_then_memory_wait_records_only_memory_wait() {
+        let g = guard(Arc::default());
+        let detached = chunk(&g).reserve_private(4 * GB).unwrap();
+        let leader = g.enter(1, Arc::default(), Arc::default(), None);
+        let follower = g.enter(2, Arc::default(), Arc::default(), None);
+        let held = leader
+            .acquire(&mut || LoadPlan {
+                peak_bytes: 2 * GB,
+                missing: vec![key()],
+                requests: 1,
+            })
+            .unwrap();
+        std::thread::scope(|scope| {
+            let waiter = scope.spawn(|| {
+                follower.acquire(&mut || LoadPlan {
+                    peak_bytes: 3 * GB,
+                    missing: vec![key()],
+                    requests: 1,
+                })
+            });
+            wait_flight(&g, 1);
+            assert_eq!(g.lock_state().waiting, 0);
+            assert!(follower.wait.lock().unwrap().is_zero());
+            // Flight fails without caching; now 20 + 4 (detached) + 3 (follower) = 27 > 26 safe (20+8-2).
+            drop(held);
+            wait(&g);
+            let mut stats = WorkerTelemetry::default();
+            g.report(&mut stats);
+            assert_eq!(stats.wait_reason.as_deref(), Some("memory"));
+            assert_eq!(stats.memory_waiters, vec![2]);
+            assert_eq!(g.lock_state().flight_waiting, 0);
+            assert!(g.lock_state().flight_waiters.is_empty());
+            drop(detached);
+            assert!(waiter.join().unwrap().is_ok());
+        });
+        assert!(!follower.wait.lock().unwrap().is_zero());
+        assert_eq!(g.lock_state().reserved, 0);
+        assert_eq!(g.lock_state().waiting, 0);
+        assert!(g.lock_state().memory_waiters.is_empty());
     }
 }
 #[cfg(test)]
