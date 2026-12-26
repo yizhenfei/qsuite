@@ -13077,6 +13077,7 @@ fn time_series_arena_eval_and_standalone_gru_paths() {
                 status_note: None,
                 source: FactorSource::Llm,
                 source_model: None,
+                field_groups: vec![],
                 parent_ids: vec![],
                 created_at: String::new(),
                 updated_at: String::new(),

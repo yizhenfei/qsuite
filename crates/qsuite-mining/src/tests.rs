@@ -1748,11 +1748,11 @@ fn lexical_scoping_in_precheck_firewall_and_prompt_memory() {
 
 #[test]
 fn targeted_research_brief_field_groups_and_max_candidates_budget() {
-    let all_groups: Vec<String> = crate::CANONICAL_FIELD_GROUPS
-        .iter()
-        .map(|s| (*s).to_owned())
+    let all_groups: Vec<String> = crate::canonical_field_groups()
+        .into_iter()
+        .map(str::to_owned)
         .collect();
-    assert_eq!(all_groups.len(), 13);
+    assert_eq!(all_groups.len(), qsuite_factor::FieldGroup::ALL.len());
     let normalized = crate::normalize_preferred_field_groups(&[
         " fundamental ".into(),
         "event".into(),
@@ -1783,6 +1783,38 @@ fn targeted_research_brief_field_groups_and_max_candidates_budget() {
     assert!(brief.contains("two-sided turnover <= 0.650"));
     assert!(brief.contains("AST nodes <= 32"));
     assert!(brief.contains("AST depth <= 6"));
+
+    let crypto_brief = crate::format_targeted_research_brief_for_market(
+        qsuite_core::MarketDomain::Crypto,
+        "永续资金费率与成交量失衡",
+        &["crypto_perp".into(), "crypto_orderflow".into()],
+        None,
+        None,
+        None,
+        None,
+    );
+    assert!(crypto_brief.contains("funding_rate"));
+    assert!(!crypto_brief.contains("cap/industry"));
+    assert!(!crypto_brief.contains("pe_ttm"));
+
+    let crypto_coverage = LibraryCoverageStats::empty_for_market(
+        qsuite_core::MarketDomain::Crypto,
+        false,
+        "BTCUSDT-PERP.BINANCE",
+    );
+    let crypto_opening = crate::build_opening_user_prompt_for_market(
+        qsuite_core::MarketDomain::Crypto,
+        8,
+        Some(&crypto_brief),
+        &crypto_coverage,
+        &[],
+        &[],
+    );
+    assert!(crypto_opening.contains("funding_rate"));
+    assert!(!crypto_opening.contains("\"cap\""));
+    assert!(!crypto_opening.contains("pe_ttm"));
+    assert!(!crypto_opening.contains("cs_rank"));
+    assert!(!crypto_opening.contains("cross-sectional"));
 
     let minimal =
         crate::format_targeted_research_brief("简单主题", &[], Some("  "), None, None, None);

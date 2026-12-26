@@ -3749,3 +3749,449 @@ max_candidates = 2
     );
     assert_eq!(store.list_mining_attempts(summary.run_id).unwrap().len(), 1);
 }
+
+#[test]
+fn qa_abrupt_parse_resumes_persisted_invalid_json_without_replay_or_double_tokens() {
+    let tmp = Temp::new();
+    let data = fixture(&tmp.0.join("data"));
+    let store = FactorService::open_pool_default(tmp.0.join("factors.db")).unwrap();
+    seed_study(&store, "default");
+    let arena = store.get_mining_arena("1").unwrap().arena;
+
+    let mut config = MineConfig::parse_toml(CONFIG).unwrap();
+    config.budget.max_rounds = 1;
+    let raw = toml::to_string(&config).unwrap();
+
+    let mut cfg_for_hash = config.clone();
+    cfg_for_hash.eval.start_date = arena.start_date.clone();
+    cfg_for_hash.eval.end_date = Some(arena.end_date.clone());
+    cfg_for_hash.eval.universe = arena.universe.clone();
+    cfg_for_hash.eval.benchmark = Some(arena.benchmark.clone());
+    cfg_for_hash.eval.min_list_days = arena.min_list_days;
+    cfg_for_hash.eval.neutralize = Some(arena.neutralize.clone());
+    cfg_for_hash.eval.exec_price = arena.exec_price.clone();
+    let run = store
+        .create_mining_run_in_arena(
+            arena.id,
+            CreateMiningRunInput {
+                model: &cfg_for_hash.llm.model,
+                endpoint: &cfg_for_hash.llm.endpoint,
+                config_hash: &cfg_for_hash.config_hash(),
+                config_toml: &raw,
+            },
+        )
+        .unwrap();
+    store
+        .record_mining_message(CreateMiningMessageInput {
+            run_id: run.id,
+            round_no: 0,
+            seq: 1,
+            role: MiningMessageRole::System,
+            content: "sys",
+            reasoning_content: None,
+            parse_error: None,
+            prompt_tokens: None,
+            cached_tokens: None,
+            completion_tokens: None,
+            llm_ms: None,
+        })
+        .unwrap();
+    store
+        .record_mining_message(CreateMiningMessageInput {
+            run_id: run.id,
+            round_no: 0,
+            seq: 2,
+            role: MiningMessageRole::User,
+            content: "opening",
+            reasoning_content: None,
+            parse_error: None,
+            prompt_tokens: None,
+            cached_tokens: None,
+            completion_tokens: None,
+            llm_ms: None,
+        })
+        .unwrap();
+    store
+        .record_mining_message(CreateMiningMessageInput {
+            run_id: run.id,
+            round_no: 1,
+            seq: 3,
+            role: MiningMessageRole::Assistant,
+            content: "{not-valid-json",
+            reasoning_content: None,
+            parse_error: Some("invalid JSON response"),
+            prompt_tokens: Some(80),
+            cached_tokens: Some(0),
+            completion_tokens: Some(10),
+            llm_ms: Some(9),
+        })
+        .unwrap();
+    store
+        .update_mining_run(UpdateMiningRunInput {
+            run_id: run.id,
+            status: MiningRunStatus::Stopped,
+            rounds_completed: 0,
+            total_generated: 0,
+            total_accepted: 0,
+            prompt_tokens: 80,
+            completion_tokens: 10,
+        })
+        .unwrap();
+
+    let provider = MockProvider::new(vec![json!({
+        "candidates": [candidate(&expr("ts_ret(close, 5)"), &[])]
+    })]);
+    let mut observed: Vec<(usize, u64, u64)> = Vec::new();
+    let mut on_round = |r: &RoundSummary| {
+        observed.push((r.round_no, r.usage.prompt_tokens, r.usage.completion_tokens));
+    };
+    let mut miner = MineOrchestrator::with_local_engine(
+        qsuite_data_engine::DataEngine::new(data),
+        &store,
+        config,
+        raw,
+        Arc::new(AtomicBool::new(false)),
+    )
+    .with_mining_arena_id(arena.id);
+    let summary = miner
+        .run(&provider, Some(run.id), Some(&mut on_round))
+        .unwrap();
+    assert_eq!(summary.status, MiningRunStatus::Completed);
+    assert_eq!(summary.rounds_completed, 1);
+    assert_eq!(summary.usage.prompt_tokens, 80);
+    assert_eq!(summary.usage.completion_tokens, 10);
+    assert_eq!(observed, vec![(1, 80, 10)]);
+    assert_eq!(
+        provider.prompts.borrow().len(),
+        0,
+        "persisted invalid JSON assistant message must not replay LLM request"
+    );
+    let (msgs, _) = store
+        .list_recent_mining_messages_for_resume(run.id, 1, 4)
+        .unwrap();
+    let round1_assistants: Vec<_> = msgs
+        .iter()
+        .filter(|m| m.round_no == 1 && m.role == MiningMessageRole::Assistant)
+        .collect();
+    assert_eq!(
+        round1_assistants.len(),
+        1,
+        "must not insert a duplicate assistant message on resume"
+    );
+    assert_eq!(store.sum_mining_message_tokens(run.id).unwrap(), (80, 10));
+}
+
+#[test]
+fn qa_crypto_opening_and_execution_evaluates_valid_time_series_candidate() {
+    use qsuite_core::{
+        BarInterval, CryptoExchange, CryptoInstrument, CryptoInstrumentId, CryptoKline,
+        CryptoMarkIndexKline, CryptoProductKind, CryptoTradeStatus,
+    };
+    use qsuite_store::{CryptoDataStore, CryptoSnapshotInput};
+    use rust_decimal::Decimal;
+    use std::collections::BTreeMap;
+
+    let tmp = Temp::new();
+    let data_root = tmp.0.join("data");
+    let data = fixture(&data_root);
+    let crypto_store = CryptoDataStore::new(data_root.join("crypto"));
+    let start_ms = chrono::NaiveDate::from_ymd_opt(2024, 1, 1)
+        .unwrap()
+        .and_hms_opt(0, 0, 0)
+        .unwrap()
+        .and_utc()
+        .timestamp_millis();
+    let h1_ms = 3_600_000_i64;
+    let hours = 30 * 24_i64;
+    let perp_id = CryptoInstrumentId::new(
+        "BTCUSDT",
+        CryptoProductKind::UsdtPerp,
+        CryptoExchange::Binance,
+    )
+    .unwrap();
+    let perp = CryptoInstrument {
+        instrument_id: perp_id,
+        product_kind: CryptoProductKind::UsdtPerp,
+        exchange: CryptoExchange::Binance,
+        symbol: "BTCUSDT".into(),
+        base_asset: "BTC".into(),
+        quote_asset: "USDT".into(),
+        list_time_ms: start_ms - h1_ms * 100,
+        delist_time_ms: None,
+        tick_size: Decimal::from_str_exact("0.01").unwrap(),
+        min_order_qty: Decimal::from_str_exact("0.001").unwrap(),
+        order_qty_step: Decimal::from_str_exact("0.001").unwrap(),
+        default_maker_fee_rate: Decimal::from_str_exact("0.0002").unwrap(),
+        default_taker_fee_rate: Decimal::from_str_exact("0.0005").unwrap(),
+        maintenance_margin_rate: Decimal::from_str_exact("0.005").unwrap(),
+    };
+    let mut klines_2024 = Vec::new();
+    let mut marks_2024 = Vec::new();
+    for i in 0..hours {
+        let t = start_ms + i * h1_ms;
+        let price = Decimal::from(50_000 + (i % 37) * 15 + (i / 12) * 3);
+        let close = price + Decimal::from(((i % 5) - 2) * 10);
+        let vol = Decimal::from(100 + (i % 19) * 10);
+        klines_2024.push(CryptoKline {
+            instrument_id: perp_id,
+            open_time_ms: t,
+            open: price,
+            high: price.max(close) + Decimal::from(20),
+            low: price.min(close) - Decimal::from(20),
+            close,
+            volume: vol,
+            quote_amount: vol * close,
+            trade_count: 100,
+            taker_buy_volume: vol / Decimal::from(2),
+            taker_buy_quote_amount: (vol / Decimal::from(2)) * close,
+            trade_status: CryptoTradeStatus::Trading,
+        });
+        marks_2024.push(CryptoMarkIndexKline {
+            instrument_id: perp_id,
+            open_time_ms: t,
+            mark_open: price,
+            mark_high: price.max(close) + Decimal::from(20),
+            mark_low: price.min(close) - Decimal::from(20),
+            mark_close: close,
+            index_open: Some(price),
+            index_high: Some(price.max(close) + Decimal::from(20)),
+            index_low: Some(price.min(close) - Decimal::from(20)),
+            index_close: Some(close),
+        });
+    }
+    crypto_store
+        .publish_snapshot(&CryptoSnapshotInput {
+            symbols: vec!["BTCUSDT".into()],
+            cutoff_time_ms: start_ms + hours * h1_ms,
+            instruments: vec![perp],
+            funding_rates: Vec::new(),
+            klines: BTreeMap::from([(BarInterval::H1, BTreeMap::from([(2024, klines_2024)]))]),
+            mark_index: BTreeMap::from([(BarInterval::H1, BTreeMap::from([(2024, marks_2024)]))]),
+            oi_metrics: BTreeMap::new(),
+        })
+        .unwrap();
+
+    let store = FactorService::open_pool_default(tmp.0.join("factors.db")).unwrap();
+    let crypto_arena = store
+        .create_mining_arena(CreateMiningArenaInput {
+            market: "crypto",
+            bar_interval: "1h",
+            fee_bps: 5.0,
+            name: "qa_crypto_ts_exec",
+            description: "btc perp 1h",
+            universe: "BTCUSDT-PERP.BINANCE",
+            benchmark: "BTCUSDT.BINANCE",
+            min_list_days: 0,
+            neutralize: "none",
+            exec_price: "open",
+            start_date: "2024-01-01",
+            end_date: "2024-01-30",
+            ..Default::default()
+        })
+        .unwrap();
+
+    let raw = r#"
+[llm]
+endpoint = "http://localhost"
+model = "mock"
+[eval]
+start_date = "2024-01-01"
+end_date = "2024-01-30"
+universe = "BTCUSDT-PERP.BINANCE"
+benchmark = "BTCUSDT.BINANCE"
+min_list_days = 0
+neutralize = "none"
+exec_price = "open"
+[budget]
+max_rounds = 1
+max_candidates = 2
+"#;
+    let config = MineConfig::deserialize_toml(raw).unwrap();
+    let dry = MineOrchestrator::for_dry_run(&store, config.clone(), raw.into())
+        .with_mining_arena_id(crypto_arena.id);
+    let (sys_prompt, opening_prompt) = dry.build_dry_run_prompt().unwrap();
+    assert!(sys_prompt.contains("funding_rate"));
+    assert!(opening_prompt.contains("funding_rate"));
+    assert!(!opening_prompt.contains("\"cap\""));
+    assert!(!opening_prompt.contains("pe_ttm"));
+    assert!(!opening_prompt.contains("cs_rank"));
+    assert!(!opening_prompt.contains("cross-sectional"));
+
+    let provider = MockProvider::new(vec![json!({
+        "candidates": [candidate("[steps]\noutput = 'to_raw_number(volume)'", &[])]
+    })]);
+    let mut miner = MineOrchestrator::with_local_engine(
+        qsuite_data_engine::DataEngine::new(data),
+        &store,
+        config,
+        raw.into(),
+        Arc::new(AtomicBool::new(false)),
+    )
+    .with_mining_arena_id(crypto_arena.id);
+    let summary = miner.run(&provider, None, None).unwrap();
+    assert_eq!(summary.status, MiningRunStatus::Completed);
+    assert_eq!(summary.rounds_completed, 1);
+    assert_eq!(summary.total_generated, 1);
+    let sent = &provider.prompts.borrow()[0];
+    assert!(sent[1].content.contains("funding_rate"));
+    assert!(!sent[1].content.contains("\"cap\""));
+    assert!(!sent[1].content.contains("pe_ttm"));
+    assert!(!sent[1].content.contains("cs_rank"));
+
+    let attempts = store.list_mining_attempts(summary.run_id).unwrap();
+    assert_eq!(attempts.len(), 1);
+    assert!(
+        matches!(
+            attempts[0].outcome,
+            MiningOutcome::Accepted | MiningOutcome::QualityFailed
+        ),
+        "valid crypto expression must reach time-series evaluation, got {:?}",
+        attempts[0].outcome
+    );
+}
+
+#[test]
+fn qa_crypto_accepted_sign_flip_and_duplicate_persist_llm_source_and_watermark() {
+    use qsuite_eval::{TimeSeriesEvalMetrics, TimeSeriesEvalReport, TimeSeriesPositionMode};
+    use qsuite_worker_proto::{ComputeRequest, ComputeResponse};
+
+    struct MockCryptoBackend;
+    impl qsuite_mining::ComputeBackend for MockCryptoBackend {
+        fn execute(
+            &mut self,
+            req: ComputeRequest,
+            _stop: &AtomicBool,
+        ) -> Result<ComputeResponse, LlmError> {
+            let ComputeRequest::EvalCryptoFactor(eval_req) = req else {
+                return Err(LlmError::Config("unexpected non-crypto request".into()));
+            };
+            let checked =
+                qsuite_factor::compile_expr(qsuite_core::MarketDomain::Crypto, &eval_req.spec_toml)
+                    .map_err(|e| LlmError::Config(e.to_string()))?;
+            let flipped = eval_req.spec_toml.contains("-(");
+            let sharpe = if flipped { 2.1 } else { -2.1 };
+            let report = TimeSeriesEvalReport {
+                expr_hash: checked.expr_hash,
+                eval_config_hash: "mock-crypto-cfg".into(),
+                interval: eval_req.eval_config.interval.to_string(),
+                instruments: eval_req.instruments,
+                position_mode: TimeSeriesPositionMode::LongShort,
+                fee_bps: eval_req.eval_config.fee_bps,
+                start_time_ms: eval_req.eval_config.start_time_ms,
+                end_time_ms: eval_req.eval_config.end_time_ms.unwrap(),
+                data_cutoff_time_ms: eval_req.eval_config.end_time_ms.unwrap(),
+                metrics: TimeSeriesEvalMetrics {
+                    bars: 720,
+                    days: 30.0,
+                    total_net_return: if flipped { 0.35 } else { -0.35 },
+                    total_gross_return: if flipped { 0.40 } else { -0.30 },
+                    total_funding_drag: 0.01,
+                    total_fee_drag: 0.04,
+                    ann_net_return: if flipped { 1.2 } else { -1.2 },
+                    net_sharpe: Some(sharpe),
+                    gross_sharpe: Some(sharpe + 0.1),
+                    net_sortino: Some(sharpe + 0.2),
+                    net_calmar: Some(if flipped { 2.5 } else { -2.5 }),
+                    max_drawdown: 0.08,
+                    max_dd_duration_days: 4.0,
+                    profit_factor: Some(if flipped { 1.6 } else { 0.6 }),
+                    net_bps_per_turnover: Some(if flipped { 8.0 } else { -8.0 }),
+                    daily_turnover: 0.4,
+                    long_net_sharpe: Some(sharpe),
+                    long_net_return: if flipped { 0.20 } else { -0.20 },
+                    short_net_sharpe: Some(sharpe),
+                    short_net_return: if flipped { 0.15 } else { -0.15 },
+                    benchmark_net_return: 0.10,
+                    excess_vs_hodl: if flipped { 0.25 } else { -0.45 },
+                    positive_subperiod_ratio: if flipped { 0.8 } else { 0.2 },
+                    worst_subperiod_sharpe: Some(if flipped { 0.5 } else { -3.0 }),
+                    active_exposure_ratio: 0.75,
+                    valid_coverage_ratio: 0.95,
+                    first_valid_time_ms: Some(eval_req.eval_config.start_time_ms),
+                    signal_half_life_bars: Some(12.0),
+                    bankrupted: false,
+                    bankruptcy_time_ms: None,
+                },
+                subperiods: Vec::new(),
+                daily_curve: Vec::new(),
+            };
+            Ok(ComputeResponse::CryptoFactorEvaluated(Box::new(report)))
+        }
+    }
+
+    let tmp = Temp::new();
+    let store = FactorService::open_pool_default(tmp.0.join("factors.db")).unwrap();
+    let crypto_arena = store
+        .create_mining_arena(CreateMiningArenaInput {
+            market: "crypto",
+            bar_interval: "1h",
+            fee_bps: 5.0,
+            name: "qa_crypto_accept",
+            description: "btc perp 1h accept",
+            universe: "BTCUSDT-PERP.BINANCE",
+            benchmark: "BTCUSDT.BINANCE",
+            min_list_days: 0,
+            neutralize: "none",
+            exec_price: "open",
+            start_date: "2024-01-01",
+            end_date: "2024-01-30",
+            ..Default::default()
+        })
+        .unwrap();
+
+    let raw = r#"
+[llm]
+endpoint = "http://localhost"
+model = "mock"
+[eval]
+start_date = "2024-01-01"
+end_date = "2024-01-30"
+universe = "BTCUSDT-PERP.BINANCE"
+benchmark = "BTCUSDT.BINANCE"
+min_list_days = 0
+neutralize = "none"
+exec_price = "open"
+[quality_gate]
+auto_flip_sign = true
+[budget]
+max_rounds = 1
+max_candidates = 4
+"#;
+    let config = MineConfig::deserialize_toml(raw).unwrap();
+    let provider = MockProvider::new(vec![json!({
+        "candidates": [
+            candidate("[steps]\noutput = 'to_raw_number(volume)'", &[]),
+            candidate("[steps]\noutput = 'to_raw_number(volume)'", &[])
+        ]
+    })]);
+    let mut miner = MineOrchestrator::new(
+        &store,
+        config,
+        raw.into(),
+        Arc::new(AtomicBool::new(false)),
+        MockCryptoBackend,
+    )
+    .with_mining_arena_id(crypto_arena.id);
+    let summary = miner.run(&provider, None, None).unwrap();
+    assert_eq!(summary.status, MiningRunStatus::Completed);
+    assert_eq!(summary.total_generated, 2);
+    assert_eq!(summary.total_accepted, 1);
+
+    let attempts = store.list_mining_attempts(summary.run_id).unwrap();
+    assert_eq!(attempts.len(), 2);
+    assert_eq!(attempts[0].outcome, MiningOutcome::Accepted);
+    assert_eq!(attempts[1].outcome, MiningOutcome::HashDup);
+
+    let arena_factors = store
+        .list_mining_arena_factors(&crypto_arena.id.to_string(), &Default::default())
+        .unwrap();
+    assert_eq!(arena_factors.items.len(), 1);
+    assert_eq!(
+        arena_factors.items[0].source,
+        qsuite_factor_service::FactorSource::Llm
+    );
+    assert_eq!(
+        arena_factors.items[0].discovery_end_date.as_deref(),
+        Some("2024-01-30")
+    );
+}

@@ -229,6 +229,45 @@ impl SanitizedOutcome {
         }
     }
 
+    pub(crate) fn from_time_series_quality_verdict(
+        report: &qsuite_eval::TimeSeriesEvalReport,
+        verdict: &qsuite_worker_proto::TimeSeriesQualityVerdict,
+    ) -> Self {
+        let mut failed_checks = Vec::with_capacity(verdict.failures.len());
+        for failure in &verdict.failures {
+            let mapped = match failure {
+                qsuite_worker_proto::TimeSeriesQualityFailure::LowValidCoverage
+                | qsuite_worker_proto::TimeSeriesQualityFailure::LowActiveExposure => {
+                    QualityFailure::LowCoverage
+                }
+                qsuite_worker_proto::TimeSeriesQualityFailure::LowNetSharpe => {
+                    QualityFailure::LowPortfolioIr
+                }
+                qsuite_worker_proto::TimeSeriesQualityFailure::LowProfitFactor
+                | qsuite_worker_proto::TimeSeriesQualityFailure::Bankrupted => {
+                    QualityFailure::LowFitness
+                }
+                qsuite_worker_proto::TimeSeriesQualityFailure::LowNetBpsPerTurnover => {
+                    QualityFailure::LowTurnoverMargin
+                }
+                qsuite_worker_proto::TimeSeriesQualityFailure::UnstableSubperiods => {
+                    QualityFailure::UnstablePeriods
+                }
+                qsuite_worker_proto::TimeSeriesQualityFailure::ExcessiveDrawdown => {
+                    QualityFailure::HighExecutionFriction
+                }
+            };
+            if !failed_checks.contains(&mapped) {
+                failed_checks.push(mapped);
+            }
+        }
+        Self::QualityFailed {
+            coverage: bucket(report.metrics.valid_coverage_ratio, 0.25, 0.8),
+            stability: bucket(report.metrics.positive_subperiod_ratio, 0.5, 0.85),
+            failed_checks,
+        }
+    }
+
     pub(crate) fn from_correlated_conflict(
         mut conflict_expr_preview: String,
         abs_corr: f64,

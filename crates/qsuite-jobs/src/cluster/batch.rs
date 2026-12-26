@@ -699,7 +699,11 @@ fn validate_pair(
         (PrepareSeedEval(_), SeedEvalPrepared(_))
         | (PrepareCuration(_), CurationPrepared(_))
         | (RunBacktest(_), BacktestCompleted(_))
+        | (RunCryptoBacktest(_), BacktestCompleted(_))
         | (EvalSingleFactor(_), SingleFactorEvaluated(_))
+        | (EvalCryptoFactor(_), CryptoFactorEvaluated(_))
+        | (RunCryptoCombine(_), CryptoCombineCompleted(_))
+        | (RunCryptoGru(_), CryptoGruCompleted(_))
         | (EvalCombine(_), CombineEvaluated(_)) => true,
         (CompileStrategy(req), StrategyCompiled(out)) => {
             out.request_id == req.request_id

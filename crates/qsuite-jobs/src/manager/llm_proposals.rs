@@ -1,6 +1,6 @@
 use super::*;
 use qsuite_factor_service::MiningArenaStatus;
-use qsuite_mining::{format_targeted_research_brief, normalize_preferred_field_groups};
+use qsuite_mining::{format_targeted_research_brief_for_market, normalize_preferred_field_groups};
 use qsuite_storage::tasks::{TaskStatus, TaskStore};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use rust_decimal::Decimal;
@@ -575,8 +575,14 @@ fn synthesize_targeted_mine_config(
         }
     }
 
+    let market = arena
+        .market
+        .parse::<qsuite_core::MarketDomain>()
+        .map_err(|e| JobsError::Invalid(e.to_string()))?;
+
     // Soft-guidance prompt brief injected into [llm].extra_prompt
-    let brief = format_targeted_research_brief(
+    let brief = format_targeted_research_brief_for_market(
+        market,
         &proposal.topic,
         &proposal.preferred_field_groups,
         proposal.guidance_notes.as_deref(),
@@ -640,10 +646,6 @@ fn synthesize_targeted_mine_config(
     let snapshot = toml::to_string(&table)
         .map_err(|_| JobsError::Invalid("could not encode targeted mining TOML".into()))?;
     let parsed = qsuite_mining::MineConfig::deserialize_toml(&snapshot)
-        .map_err(|e| JobsError::Invalid(e.to_string()))?;
-    let market = arena
-        .market
-        .parse::<qsuite_core::MarketDomain>()
         .map_err(|e| JobsError::Invalid(e.to_string()))?;
     parsed
         .validate_parameters_for_market(market)

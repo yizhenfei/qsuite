@@ -1,7 +1,7 @@
 use std::fmt::Write;
 
 use qsuite_core::{BarInterval, MarketDomain};
-use qsuite_factor::dsl_typing_rules;
+use qsuite_factor::{FieldGroup, dsl_typing_rules};
 
 use crate::{
     ComplexityGateConfig, LibraryCoverageStats, LlmConfig, RoundFeedbackItem, SanitizedAvoidEntry,
@@ -10,21 +10,13 @@ use crate::{
     is_etf_universe,
 };
 
-pub const CANONICAL_FIELD_GROUPS: &[&str] = &[
-    "ohlcv",
-    "benchmark",
-    "industry",
-    "cap_valuation",
-    "fundamental",
-    "flow_margin",
-    "intraday",
-    "ownership",
-    "event",
-    "etf",
-    "crypto_orderflow",
-    "crypto_perp",
-    "crypto_sentiment",
-];
+pub fn canonical_field_groups() -> Vec<&'static str> {
+    FieldGroup::ALL
+        .iter()
+        .copied()
+        .map(FieldGroup::as_str)
+        .collect()
+}
 
 pub fn normalize_preferred_field_groups(groups: &[String]) -> Result<Vec<String>, String> {
     let mut normalized = Vec::with_capacity(groups.len());
@@ -33,14 +25,18 @@ pub fn normalize_preferred_field_groups(groups: &[String]) -> Result<Vec<String>
         if name.is_empty() {
             return Err("preferred_field_groups cannot contain blank entries".into());
         }
-        if !CANONICAL_FIELD_GROUPS.contains(&name) {
-            return Err(format!(
+        let parsed = name.parse::<FieldGroup>().map_err(|_| {
+            format!(
                 "unknown field group '{name}'; expected one of: {}",
-                CANONICAL_FIELD_GROUPS.join(", ")
-            ));
-        }
-        if !normalized.iter().any(|existing: &String| existing == name) {
-            normalized.push(name.to_owned());
+                canonical_field_groups().join(", ")
+            )
+        })?;
+        let canonical = parsed.as_str();
+        if !normalized
+            .iter()
+            .any(|existing: &String| existing == canonical)
+        {
+            normalized.push(canonical.to_owned());
         }
     }
     Ok(normalized)
@@ -54,11 +50,35 @@ pub fn format_targeted_research_brief(
     max_ast_nodes: Option<usize>,
     max_ast_depth: Option<usize>,
 ) -> String {
+    format_targeted_research_brief_for_market(
+        MarketDomain::CnA,
+        topic,
+        preferred_field_groups,
+        guidance_notes,
+        max_two_sided_turnover,
+        max_ast_nodes,
+        max_ast_depth,
+    )
+}
+
+pub fn format_targeted_research_brief_for_market(
+    market: MarketDomain,
+    topic: &str,
+    preferred_field_groups: &[String],
+    guidance_notes: Option<&str>,
+    max_two_sided_turnover: Option<f64>,
+    max_ast_nodes: Option<usize>,
+    max_ast_depth: Option<usize>,
+) -> String {
     let mut brief = format!("Targeted Research Brief\n- Topic: {}", topic.trim());
     if !preferred_field_groups.is_empty() {
+        let baseline = match market {
+            MarketDomain::CnA => "baseline price/volume/cap/industry fields",
+            MarketDomain::Crypto => "baseline OHLCV, funding_rate, and perpetual/orderflow fields",
+        };
         write!(
             brief,
-            "\n- Preferred field groups (soft preference; combining with baseline price/volume/cap/industry fields is allowed): {}",
+            "\n- Preferred field groups (soft preference; combining with {baseline} is allowed): {}",
             preferred_field_groups.join(", ")
         )
         .expect("write to String");
@@ -282,9 +302,32 @@ pub fn build_opening_user_prompt(
     crowded_list: &[SanitizedCrowdedEntry],
     avoid_list: &[SanitizedAvoidEntry],
 ) -> String {
-    let mut prompt = format!(
-        "Propose {batch_size} diverse, novel candidate factors. Aim for signals orthogonal to the existing library and to each other. Avoid trivial single-field cross-sectional ranks/neutralizations or textbook two-field bare ratios, which have already been exhaustively tested; build multi-step signals combining economic interactions, time-series dynamics, or conditional regimes."
-    );
+    build_opening_user_prompt_for_market(
+        MarketDomain::CnA,
+        batch_size,
+        extra_prompt,
+        coverage,
+        crowded_list,
+        avoid_list,
+    )
+}
+
+pub fn build_opening_user_prompt_for_market(
+    market: MarketDomain,
+    batch_size: usize,
+    extra_prompt: Option<&str>,
+    coverage: &LibraryCoverageStats,
+    crowded_list: &[SanitizedCrowdedEntry],
+    avoid_list: &[SanitizedAvoidEntry],
+) -> String {
+    let mut prompt = match market {
+        MarketDomain::CnA => format!(
+            "Propose {batch_size} diverse, novel candidate factors. Aim for signals orthogonal to the existing library and to each other. Avoid trivial single-field cross-sectional ranks/neutralizations or textbook two-field bare ratios, which have already been exhaustively tested; build multi-step signals combining economic interactions, time-series dynamics, or conditional regimes."
+        ),
+        MarketDomain::Crypto => format!(
+            "Propose {batch_size} diverse, novel crypto CTA / time-series candidate factors. Aim for signals orthogonal to the existing library and to each other. Avoid trivial single-bar momentum or bare ratio templates; build multi-step time-series signals combining price/volume structure, funding_rate, perpetual basis, orderflow, or volatility regimes."
+        ),
+    };
     if let Some(guidance) = extra_prompt.map(str::trim).filter(|text| !text.is_empty()) {
         write!(prompt, "\n\nTask guidance:\n{guidance}").expect("write to String");
     }

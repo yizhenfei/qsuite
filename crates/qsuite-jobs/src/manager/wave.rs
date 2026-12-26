@@ -6,6 +6,7 @@ use qsuite_storage::tasks::WaitReason;
 use serde_json::{Value, json};
 use std::{
     cell::{Cell, RefCell},
+    collections::HashSet,
     sync::atomic::{AtomicBool, Ordering},
 };
 
@@ -126,6 +127,17 @@ impl JobManager {
         start: Instant,
         ctx: TaskContext,
     ) -> Result<WaveExit> {
+        if self.reconcile_unbilled_completed_rounds(
+            job,
+            elapsed_active_ms(job, start, Instant::now()),
+        )? {
+            control.cancel();
+            return Ok(WaveExit {
+                code: 0,
+                interrupted: true,
+                stop_reason: None,
+            });
+        }
         let write = {
             let wave = wave.clone();
             move |line: String| {
@@ -313,6 +325,195 @@ impl JobManager {
         };
         failure.into_inner().map_or(Ok(exit), Err)
     }
+
+    fn reconcile_unbilled_completed_rounds(&self, job: &Job, active_ms: u64) -> Result<bool> {
+        let Some(run_id) = job.current_run_id else {
+            return Ok(false);
+        };
+        struct PendingRoundLedger {
+            round_no: u64,
+            generated: u64,
+            accepted: u64,
+            quality_failed: u64,
+            too_correlated: u64,
+            hash_dup: u64,
+            rejected_syntax: u64,
+            usage: qsuite_mining::TokenUsage,
+            llm_ms: u64,
+            timestamp: DateTime<Utc>,
+        }
+        let unbilled = {
+            let conn = self.db_pool().read();
+            let rounds_completed: i64 = conn
+                .query_row(
+                    "SELECT rounds_completed FROM mining_runs WHERE id = ?1",
+                    [run_id],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .unwrap_or(0);
+            if rounds_completed <= 0 {
+                return Ok(false);
+            }
+            let mut stmt = conn.prepare(
+                "SELECT round_no FROM mining_round_metrics
+                 WHERE job_id = ?1 AND run_id = ?2",
+            )?;
+            let billed: HashSet<i64> = stmt
+                .query_map(params![job.id, run_id], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            let mut items = Vec::new();
+            for round_no in 1..=rounds_completed {
+                if billed.contains(&round_no) {
+                    continue;
+                }
+                let req_row: Option<(String, String)> = conn
+                    .query_row(
+                        "SELECT response_json, updated_at FROM mining_requests
+                         WHERE task_id = ?1 AND run_id = ?2 AND round_no = ?3
+                           AND reconcile_status != 'discarded' AND response_json IS NOT NULL",
+                        params![job.id, run_id, round_no],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()?;
+                let (req_usage, req_time) = match req_row {
+                    Some((raw, updated_at)) => (
+                        serde_json::from_str::<CompletionResponse>(&raw)
+                            .ok()
+                            .map(|resp| resp.usage),
+                        DateTime::parse_from_rfc3339(&updated_at)
+                            .ok()
+                            .map(|dt| dt.with_timezone(&Utc)),
+                    ),
+                    None => (None, None),
+                };
+                struct AssistantMsgRow {
+                    prompt: Option<i64>,
+                    cached: Option<i64>,
+                    completion: Option<i64>,
+                    llm_ms: Option<i64>,
+                    created_at: String,
+                }
+                let msg_row: Option<AssistantMsgRow> = conn
+                    .query_row(
+                        "SELECT prompt_tokens, cached_tokens, completion_tokens, llm_ms, created_at
+                         FROM mining_messages
+                         WHERE run_id = ?1 AND round_no = ?2 AND role = 'assistant'
+                         ORDER BY seq DESC, id DESC LIMIT 1",
+                        params![run_id, round_no],
+                        |r| {
+                            Ok(AssistantMsgRow {
+                                prompt: r.get(0)?,
+                                cached: r.get(1)?,
+                                completion: r.get(2)?,
+                                llm_ms: r.get(3)?,
+                                created_at: r.get(4)?,
+                            })
+                        },
+                    )
+                    .optional()?;
+                let (msg_usage, msg_llm_ms, msg_time) = match msg_row {
+                    Some(row) => (
+                        Some(qsuite_mining::TokenUsage {
+                            prompt_tokens: row.prompt.unwrap_or(0).max(0) as u64,
+                            cached_tokens: row.cached.unwrap_or(0).max(0) as u64,
+                            prompt_cache_miss_tokens: None,
+                            completion_tokens: row.completion.unwrap_or(0).max(0) as u64,
+                            reported_cost: None,
+                        }),
+                        row.llm_ms.unwrap_or(0).max(0) as u64,
+                        DateTime::parse_from_rfc3339(&row.created_at)
+                            .ok()
+                            .map(|dt| dt.with_timezone(&Utc)),
+                    ),
+                    None => (None, 0, None),
+                };
+                let (
+                    generated,
+                    accepted,
+                    quality_failed,
+                    too_correlated,
+                    hash_dup,
+                    rejected_syntax,
+                ): (i64, i64, i64, i64, i64, i64) = conn.query_row(
+                    "SELECT
+                        COUNT(*),
+                        COALESCE(SUM(CASE WHEN outcome = 'accepted' THEN 1 ELSE 0 END), 0),
+                        COALESCE(SUM(CASE WHEN outcome = 'quality_failed' THEN 1 ELSE 0 END), 0),
+                        COALESCE(SUM(CASE WHEN outcome = 'too_correlated' THEN 1 ELSE 0 END), 0),
+                        COALESCE(SUM(CASE WHEN outcome = 'hash_dup' THEN 1 ELSE 0 END), 0),
+                        COALESCE(SUM(CASE WHEN outcome NOT IN ('accepted', 'quality_failed', 'too_correlated', 'hash_dup') THEN 1 ELSE 0 END), 0)
+                     FROM mining_attempts
+                     WHERE run_id = ?1 AND round_no = ?2",
+                    params![run_id, round_no],
+                    |r| {
+                        Ok((
+                            r.get(0)?,
+                            r.get(1)?,
+                            r.get(2)?,
+                            r.get(3)?,
+                            r.get(4)?,
+                            r.get(5)?,
+                        ))
+                    },
+                )?;
+                if req_usage.is_none() && msg_usage.is_none() && generated == 0 {
+                    continue;
+                }
+                items.push(PendingRoundLedger {
+                    round_no: round_no as u64,
+                    generated: generated.max(0) as u64,
+                    accepted: accepted.max(0) as u64,
+                    quality_failed: quality_failed.max(0) as u64,
+                    too_correlated: too_correlated.max(0) as u64,
+                    hash_dup: hash_dup.max(0) as u64,
+                    rejected_syntax: rejected_syntax.max(0) as u64,
+                    usage: req_usage.or(msg_usage).unwrap_or_default(),
+                    llm_ms: msg_llm_ms,
+                    timestamp: req_time.or(msg_time).unwrap_or_else(Utc::now),
+                });
+            }
+            items
+        };
+        let mut should_stop = false;
+        for item in unbilled {
+            let reported_cost = item.usage.reported_cost;
+            let time = item.timestamp;
+            let holiday = self.is_cn_holiday(time);
+            let metrics = RoundMetrics {
+                id: 0,
+                job_id: job.id,
+                wave_no: job.waves_completed + 1,
+                run_id,
+                round_no: item.round_no,
+                recorded_at: timestamp(time),
+                generated: item.generated,
+                accepted: item.accepted,
+                quality_failed: item.quality_failed,
+                too_correlated: item.too_correlated,
+                hash_dup: item.hash_dup,
+                rejected_syntax: item.rejected_syntax,
+                input_cache_hit_tokens: item.usage.cached_tokens,
+                input_cache_miss_tokens: item.usage.input_cache_miss_tokens(),
+                output_tokens: item.usage.completion_tokens,
+                pricing_tier: String::new(),
+                round_cost: Decimal::ZERO,
+                currency: job.currency.clone(),
+                active_ms,
+                timing: json!({ "llm_ms": item.llm_ms }),
+            };
+            let stop = self
+                .store()
+                .record_round(metrics, move |schedule, metrics| {
+                    price_round(schedule, metrics, time, holiday, reported_cost)
+                })?;
+            if stop.is_some() {
+                should_stop = true;
+            }
+        }
+        Ok(should_stop)
+    }
+
     fn on_progress(
         &self,
         job: &Job,
