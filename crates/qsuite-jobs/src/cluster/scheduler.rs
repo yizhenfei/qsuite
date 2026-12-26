@@ -129,8 +129,76 @@ fn weight(p: TaskPriority) -> f64 {
 }
 const MIN_BACKTEST_EMA_DAYS: u64 = 60;
 const BACKTEST_OUTLIER_FACTOR: f64 = 4.0;
+const COMBINE_FEATURE_PREP_THREADS: usize = 16; // Matches qsuite_combine::MAX_FEATURE_THREADS.
+const MAX_COMBINE_EFT_THREADS_PER_UNIT: usize = 4;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+fn combine_eft_parallelism(req: &ComputeRequest, threads: usize) -> Option<usize> {
+    let (folds, seeds, features, explicit_lgbm_threads, is_linear) = match req {
+        ComputeRequest::RunCombineShard(r) => {
+            let folds = r.fold_end.saturating_sub(r.fold_start).max(1);
+            let seeds = r
+                .combine_config
+                .resolved_seeds()
+                .map_or(1, |s| s.len().max(1));
+            let features = r.inputs.len().saturating_add(r.extra_inputs.len());
+            (
+                folds,
+                seeds,
+                features,
+                r.combine_config.lgbm.num_threads,
+                r.combine_config.is_linear(),
+            )
+        }
+        ComputeRequest::RunCombine(r) => {
+            let folds = r
+                .segment_end
+                .map(|end| {
+                    let days = ((end.as_naive_date() - r.segment_start.as_naive_date())
+                        .num_days()
+                        .max(0)
+                        * 5
+                        / 7) as usize;
+                    days.div_ceil(r.combine_config.retrain_every.max(1)).max(1)
+                })
+                .unwrap_or(1);
+            let seeds = r
+                .combine_config
+                .resolved_seeds()
+                .map_or(1, |s| s.len().max(1));
+            let features = r.inputs.len().saturating_add(r.extra_inputs.len());
+            (
+                folds,
+                seeds,
+                features,
+                r.combine_config.lgbm.num_threads,
+                r.combine_config.is_linear(),
+            )
+        }
+        _ => return None,
+    };
+    let threads = threads.max(1);
+    let feature_cap = features.clamp(1, COMBINE_FEATURE_PREP_THREADS);
+    let train_cap = if is_linear {
+        folds
+    } else {
+        let per_unit = if explicit_lgbm_threads > 0 {
+            explicit_lgbm_threads as usize
+        } else {
+            MAX_COMBINE_EFT_THREADS_PER_UNIT
+        };
+        folds.saturating_mul(seeds).saturating_mul(per_unit)
+    };
+    Some(feature_cap.max(train_cap).min(threads).max(1))
+}
+
+#[derive(Clone, Debug, Default)]
+struct WorkerPerf {
+    session_id: String,
+    fetch_secs: Option<f64>,
+    unit_wall_secs: HashMap<CostBucket, f64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) enum CostBucket {
     Kind(ComputeKind),
     GruPrepare,
@@ -451,6 +519,7 @@ impl ComputeBatch {
 pub(super) struct Attempt {
     pub batch_id: u64,
     pub kind: ComputeKind,
+    pub cost_bucket: CostBucket,
     pub started_at: Instant,
     pub request_bytes: u64,
     pub run_epoch: i64,
@@ -595,6 +664,7 @@ pub(super) struct ComputeScheduler {
     stats: SchedulerDemandSnapshot,
     surplus: HashSet<u64>,
     cold_fetch_secs: f64,
+    worker_perf: HashMap<u64, WorkerPerf>,
     pub leases: HashMap<u64, AttemptLease>,
     pub starvation_threshold: Duration,
     pub security_count_hint: usize,
@@ -610,6 +680,7 @@ impl Default for ComputeScheduler {
             stats: SchedulerDemandSnapshot::default(),
             surplus: HashSet::new(),
             cold_fetch_secs: 0.0,
+            worker_perf: HashMap::new(),
             leases: HashMap::new(),
             starvation_threshold: Duration::from_secs(30),
             security_count_hint: 0,
@@ -1017,6 +1088,323 @@ fn gru_batch_units(b: &ComputeBatch) -> Option<usize> {
     ))
 }
 impl ComputeScheduler {
+    pub(super) fn forget_worker(&mut self, id: u64) {
+        self.worker_perf.remove(&id);
+    }
+    fn observed_fetch_secs(&self, id: u64, session_id: &str) -> Option<f64> {
+        self.worker_perf
+            .get(&id)
+            .filter(|p| p.session_id == session_id)
+            .and_then(|p| p.fetch_secs)
+    }
+    fn observed_combine_unit_wall(
+        &self,
+        id: u64,
+        session_id: &str,
+        bucket: CostBucket,
+    ) -> Option<f64> {
+        self.worker_perf
+            .get(&id)
+            .filter(|p| p.session_id == session_id)
+            .and_then(|p| p.unit_wall_secs.get(&bucket).copied())
+    }
+    fn record_worker_perf(
+        &mut self,
+        worker_id: u64,
+        session_id: &str,
+        bucket: CostBucket,
+        stats: ChunkExecStats,
+        success: bool,
+    ) {
+        let entry = self
+            .worker_perf
+            .entry(worker_id)
+            .or_insert_with(|| WorkerPerf {
+                session_id: session_id.to_owned(),
+                ..Default::default()
+            });
+        if entry.session_id != session_id {
+            *entry = WorkerPerf {
+                session_id: session_id.to_owned(),
+                ..Default::default()
+            };
+        }
+        if stats.data_fetch_ms > 0 {
+            let obs = (stats.data_fetch_ms as f64 / 1000.).clamp(0.01, 60.0);
+            entry.fetch_secs = Some(match entry.fetch_secs {
+                Some(prev) => 0.7 * prev + 0.3 * obs,
+                None => obs,
+            });
+        }
+        if success
+            && matches!(
+                bucket,
+                CostBucket::CombineFoldSeed | CostBucket::CombineLinearFold
+            )
+            && stats.completed_units > 0
+            && stats.worker_elapsed_ms > 0
+        {
+            let compute_ms = stats
+                .worker_elapsed_ms
+                .saturating_sub(stats.data_fetch_ms)
+                .saturating_sub(stats.memory_wait_ms)
+                .saturating_sub(stats.queue_wait_ms);
+            if compute_ms > 0 {
+                let obs =
+                    (compute_ms as f64 / 1000. / stats.completed_units as f64).clamp(0.001, 3600.0);
+                entry
+                    .unit_wall_secs
+                    .entry(bucket)
+                    .and_modify(|prev| *prev = 0.7 * *prev + 0.3 * obs)
+                    .or_insert(obs);
+            }
+        }
+    }
+    fn fetch_secs(&self, b: &ComputeBatch, id: u64, n: &Node, is_combine: bool) -> f64 {
+        let warm = b.affinity == Some(id) || n.telemetry.warm_scopes.contains(&b.scope);
+        if warm {
+            return 0.;
+        }
+        if let Some(obs) = self.observed_fetch_secs(id, &n.hello.session_id) {
+            return obs;
+        }
+        let base = if self.cold_fetch_secs > 0. {
+            self.cold_fetch_secs
+        } else {
+            0.05
+        };
+        if !is_combine && !n.remote() {
+            base * 0.5
+        } else {
+            base
+        }
+    }
+    fn combine_unit_wall_secs(
+        &self,
+        id: u64,
+        n: &Node,
+        own_par: usize,
+        bucket: CostBucket,
+        unit_core_secs: f64,
+        fallback_ref: Option<(f64, usize)>,
+    ) -> f64 {
+        if let Some(unit_wall) = self.observed_combine_unit_wall(id, &n.hello.session_id, bucket) {
+            return unit_wall;
+        }
+        let own_par = own_par.max(1) as f64;
+        if let Some((ref_unit_wall, ref_par)) = fallback_ref {
+            return ref_unit_wall * (ref_par.max(1) as f64 / own_par);
+        }
+        unit_core_secs / own_par
+    }
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "checks heterogeneous combine EFT against busy faster workers"
+    )]
+    fn should_wait_for_faster_combine_worker(
+        &self,
+        b: &ComputeBatch,
+        item_idx: usize,
+        is_ordered: bool,
+        best: &Choice,
+        best_queue: f64,
+        best_fetch: f64,
+        best_avoid_penalty: f64,
+        idle_feasible: &[(u64, NodeBudget)],
+        candidates_ids: &HashSet<u64>,
+        nodes: &BTreeMap<u64, Node>,
+        rejected: impl Fn(u64) -> Option<BlockedReason>,
+        avoid: Option<u64>,
+        reserved_for_starving: &HashMap<u64, u64>,
+        bucket: CostBucket,
+        unit_core_secs: f64,
+    ) -> bool {
+        if !b
+            .input
+            .with_request(item_idx, |req| combine_eft_parallelism(req, 1).is_some())
+            .unwrap_or(false)
+        {
+            return false;
+        }
+        let item_units = if is_ordered {
+            b.input.units(item_idx..item_idx + 1)
+        } else {
+            b.input.units(b.cursor..best.end)
+        };
+        let pending_units = if is_ordered {
+            let tail = b.input.units(b.cursor..b.input.len());
+            let retries: usize = b
+                .retries
+                .iter()
+                .map(|r| b.input.units(r.range.clone()))
+                .sum();
+            if b.cursor < b.input.len() {
+                tail.saturating_add(retries)
+            } else {
+                retries
+            }
+            .max(item_units)
+        } else {
+            item_units
+        };
+        let par_for = |threads: usize| {
+            b.input
+                .with_request(item_idx, |req| combine_eft_parallelism(req, threads))
+                .flatten()
+                .unwrap_or(1)
+        };
+        let best_node = &nodes[&best.worker];
+        let best_par = par_for(best_node.effective_threads());
+        let best_obs =
+            self.observed_combine_unit_wall(best.worker, &best_node.hello.session_id, bucket);
+
+        for &(fast_id, fast_budget) in idle_feasible {
+            if fast_id == best.worker
+                || candidates_ids.contains(&fast_id)
+                || avoid == Some(fast_id)
+                || rejected(fast_id).is_some()
+                || reserved_for_starving
+                    .get(&fast_id)
+                    .is_some_and(|&owner| owner != b.batch_id)
+            {
+                continue;
+            }
+            let fast = &nodes[&fast_id];
+            if !fast.active()
+                || fast.telemetry.memory_pressure
+                || fast.telemetry.wait_reason.as_deref() == Some("memory")
+                || fast_budget.slots_avail >= fast_budget.demand.combine_slots
+            {
+                continue;
+            }
+            let fast_par = par_for(fast.effective_threads());
+            let fast_obs = self.observed_combine_unit_wall(fast_id, &fast.hello.session_id, bucket);
+            let fallback_ref = match (fast_obs, best_obs) {
+                (Some(f), None) => Some((f, fast_par)),
+                (None, Some(be)) => Some((be, best_par)),
+                _ => None,
+            };
+            let fast_unit_wall = self.combine_unit_wall_secs(
+                fast_id,
+                fast,
+                fast_par,
+                bucket,
+                unit_core_secs,
+                fallback_ref,
+            );
+            let best_unit_wall = self.combine_unit_wall_secs(
+                best.worker,
+                best_node,
+                best_par,
+                bucket,
+                unit_core_secs,
+                fallback_ref,
+            );
+            // Compute shortest remaining wall time until one tracked combine slot clears.
+            let mut fast_wait: Option<f64> = None;
+            let mut stalled = false;
+            for lease in self.leases.values() {
+                if lease.worker_id != fast_id
+                    || lease.session_id != fast.hello.session_id
+                    || lease.combine_slots == 0
+                    || lease.cancelled
+                {
+                    continue;
+                }
+                let Some(p) = fast.pending.get(&lease.req_id) else {
+                    continue;
+                };
+                let Some(load) = p.load else {
+                    continue;
+                };
+                let active_match = self.batches.values().find_map(|ob| {
+                    ob.active
+                        .values()
+                        .find(|a| a.worker == fast_id && a.req_id == lease.req_id)
+                        .map(|a| (ob, a))
+                });
+                let inflight_dur = if let Some((ob, a)) = active_match {
+                    if matches!(
+                        a.cost_bucket,
+                        CostBucket::CombineFoldSeed | CostBucket::CombineLinearFold
+                    ) {
+                        let a_units = ob.input.units(a.chunk.range.clone()).max(1);
+                        let a_par = ob
+                            .input
+                            .with_request(a.chunk.range.start, |req| {
+                                combine_eft_parallelism(req, fast.effective_threads())
+                            })
+                            .flatten()
+                            .unwrap_or(fast_par);
+                        let a_ref = if a.cost_bucket == bucket {
+                            fallback_ref
+                        } else {
+                            None
+                        };
+                        a_units as f64
+                            * self.combine_unit_wall_secs(
+                                fast_id,
+                                fast,
+                                a_par,
+                                a.cost_bucket,
+                                a.chunk.estimate / a_units as f64,
+                                a_ref,
+                            )
+                    } else {
+                        load.estimate / load.threads.max(1) as f64
+                    }
+                } else {
+                    load.estimate / load.threads.max(1) as f64
+                };
+                let t = &fast.telemetry;
+                let elapsed = t
+                    .request_running_ms
+                    .get(&lease.req_id)
+                    .filter(|_| t.report_seq > load.report_seq)
+                    .map(|&ms| ms as f64 / 1000.);
+                let rem = match elapsed {
+                    None => inflight_dur,
+                    Some(el) => {
+                        let prog = t
+                            .request_progress
+                            .get(&lease.req_id)
+                            .copied()
+                            .filter(|v| v.is_finite() && *v > 0.);
+                        if let Some(f) = prog {
+                            estimate_remaining_core_secs(inflight_dur, el, Some(f), 1)
+                        } else if el > inflight_dur * 2.0 {
+                            stalled = true;
+                            break;
+                        } else {
+                            (inflight_dur - el).max(inflight_dur.min(WORKER_REFILL_SECS * 0.5))
+                        }
+                    }
+                };
+                fast_wait = Some(fast_wait.map_or(rem, |prev| prev.min(rem)));
+            }
+            if stalled {
+                continue;
+            }
+            let Some(fast_wait_secs) = fast_wait else {
+                continue;
+            };
+            let fast_fetch = if b.active.values().any(|a| a.worker == fast_id) {
+                0.
+            } else {
+                self.fetch_secs(b, fast_id, fast, true)
+            };
+            let best_finish = best_queue
+                + best_fetch
+                + item_units.max(1) as f64 * best_unit_wall
+                + best_avoid_penalty;
+            let fast_finish_all =
+                fast_wait_secs + fast_fetch + pending_units.max(1) as f64 * fast_unit_wall;
+            if fast_finish_all < best_finish {
+                return true;
+            }
+        }
+        false
+    }
     pub fn load(pool: &SqlitePool) -> crate::Result<Self> {
         let mut db = pool.read();
         let tx = db.transaction()?;
@@ -1441,33 +1829,47 @@ impl ComputeScheduler {
             // Unrelated long requests can keep a retained node's refill window
             // closed despite enough free memory. Keep bursts concentrated while
             // a retained node can take work or is already advancing this batch,
-            // except when an indivisible multi-core mounted backtest can run
-            // wider on an already-online idle surplus worker (letting EFT pick).
-            let surplus_wider_for_backtest = !is_ordered
-                && matches!(&b.input.payload, ComputeRequest::RunBacktest(r) if r.estimated_parallelism() > 1)
-                && {
-                    let best_retained_par = idle_feasible
-                        .iter()
-                        .filter(|(id, budget)| {
-                            !self.surplus.contains(id)
-                                && can_admit(*id, *budget)
-                                && gaps.contains_key(id)
-                        })
-                        .map(|(id, _)| nodes[id].effective_threads().min(b.input.max_parallelism))
-                        .max()
-                        .unwrap_or(0);
-                    self.surplus.iter().any(|id| {
-                        gaps.contains_key(id)
-                            && idle_feasible
-                                .iter()
-                                .any(|(fid, budget)| fid == id && can_admit(*fid, *budget))
-                            && nodes[id].effective_threads().min(b.input.max_parallelism)
-                                > best_retained_par
+            // except when an indivisible multi-core mounted backtest or combine
+            // task/shard can run wider on an already-online idle surplus worker
+            // (letting EFT pick).
+            let item_idx = c.map_or(b.cursor, |chunk| chunk.range.start);
+            let is_combine = b
+                .input
+                .with_request(item_idx, |req| combine_eft_parallelism(req, 1).is_some())
+                .unwrap_or(false);
+            let wider_par_for = |threads: usize| -> Option<usize> {
+                if !is_ordered
+                    && matches!(&b.input.payload, ComputeRequest::RunBacktest(r) if r.estimated_parallelism() > 1)
+                {
+                    return Some(threads.min(b.input.max_parallelism));
+                }
+                b.input
+                    .with_request(item_idx, |req| combine_eft_parallelism(req, threads))
+                    .flatten()
+            };
+            let surplus_wider = !self.surplus.is_empty() && {
+                let best_retained_par = idle_feasible
+                    .iter()
+                    .filter(|(id, budget)| {
+                        !self.surplus.contains(id)
+                            && can_admit(*id, *budget)
+                            && gaps.contains_key(id)
                     })
-                };
+                    .filter_map(|(id, _)| wider_par_for(nodes[id].effective_threads()))
+                    .max()
+                    .unwrap_or(0);
+                self.surplus.iter().any(|id| {
+                    gaps.contains_key(id)
+                        && idle_feasible
+                            .iter()
+                            .any(|(fid, budget)| fid == id && can_admit(*fid, *budget))
+                        && wider_par_for(nodes[id].effective_threads())
+                            .is_some_and(|p| p > best_retained_par)
+                })
+            };
             let concentrate = !memory_retry
                 && !exact
-                && !surplus_wider_for_backtest
+                && !surplus_wider
                 && !self.surplus.is_empty()
                 && idle_feasible.iter().any(|(id, budget)| {
                     !self.surplus.contains(id)
@@ -1674,20 +2076,56 @@ impl ComputeScheduler {
                 .iter()
                 .filter(|(_, (_, queue))| *queue == 0.)
                 .count();
-            let mut best: Option<Choice> = None;
-            let unit = if let Some(spec) = &ordered_spec {
+            let mut best: Option<(Choice, f64, f64, f64)> = None;
+            let cost_bucket = b
+                .input
+                .with_request(item_idx, |req| CostBucket::from(req))
+                .unwrap_or_else(|| {
+                    ordered_spec
+                        .as_ref()
+                        .map_or_else(|| b.input.kind().into(), |s| s.kind.into())
+                });
+            let unit = if is_combine {
+                self.unit(cost_bucket)
+            } else if let Some(spec) = &ordered_spec {
                 self.unit(spec.kind)
             } else {
                 self.unit(&b.input.payload)
             };
-            for (&id, &(gap, queue)) in candidates {
+            let combine_fallback_ref = is_combine
+                .then(|| {
+                    candidates
+                        .iter()
+                        .filter_map(|&(&id, _)| {
+                            let n = &nodes[&id];
+                            let obs = self.observed_combine_unit_wall(
+                                id,
+                                &n.hello.session_id,
+                                cost_bucket,
+                            )?;
+                            let par = b
+                                .input
+                                .with_request(item_idx, |req| {
+                                    combine_eft_parallelism(req, n.effective_threads())
+                                })
+                                .flatten()
+                                .unwrap_or(1);
+                            Some((par, obs))
+                        })
+                        .max_by_key(|&(par, _)| par)
+                        .map(|(par, obs)| (obs, par))
+                })
+                .flatten();
+            for &(&id, &(gap, queue)) in &candidates {
                 let n = &nodes[&id];
                 let threads = n.effective_threads();
-                let (end, estimate) = if let Some(c) = c {
-                    (c.range.end, c.estimate)
+                let (end, units, estimate) = if let Some(c) = c {
+                    let units = b.input.units(c.range.clone());
+                    (c.range.end, units, c.estimate)
                 } else if is_ordered {
                     let end = b.cursor + 1;
-                    (end, b.input.units(b.cursor..end) as f64 * unit)
+                    let units = b.input.units(b.cursor..end);
+                    (end, units, units as f64 * unit)
                 } else {
                     let left = b.input.len() - b.cursor;
                     let target = ((gap / unit).floor() as usize).max(1);
@@ -1699,7 +2137,7 @@ impl ComputeScheduler {
                     };
                     let end = b.input.end(b.cursor, target.min(share))?;
                     let units = gru_batch_units(b).unwrap_or_else(|| b.input.units(b.cursor..end));
-                    (end, units as f64 * unit)
+                    (end, units, units as f64 * unit)
                 };
                 let estimate = b
                     .matrices
@@ -1710,56 +2148,99 @@ impl ComputeScheduler {
                         || (p == DevicePreference::Auto
                             && n.hello.capabilities.gru_backend != GruBackendCapability::Cpu)
                 });
-                let item_max_par = ordered_spec.as_ref().map_or_else(
-                    || match gru_batch_units(b) {
-                        Some(_) if open_ended_gru_uses_gpu => 1,
-                        Some(_) => threads,
-                        None => b.input.max_parallelism,
-                    },
-                    |s| s.max_parallelism,
-                );
-                let parallel = item_max_par.min(threads).min(if b.input.len() > 1 {
-                    c.map_or_else(|| end - b.cursor, |x| x.range.len())
+                let fetch = self.fetch_secs(b, id, n, is_combine);
+                let avoid_penalty = if c.is_some_and(|c| c.avoid == Some(id)) {
+                    WINDOW
                 } else {
-                    usize::MAX
-                });
-                let warm = b.affinity == Some(id) || n.telemetry.warm_scopes.contains(&b.scope);
-                let fetch = if warm {
                     0.
-                } else {
-                    let base = if self.cold_fetch_secs > 0. {
-                        self.cold_fetch_secs
-                    } else {
-                        0.05
-                    };
-                    if n.remote() { base } else { base * 0.5 }
                 };
-                let finish = queue
-                    + fetch
-                    + estimate / parallel.max(1) as f64
-                    + if c.is_some_and(|c| c.avoid == Some(id)) {
-                        WINDOW
+                let compute_secs = if is_combine {
+                    let own_par = b
+                        .input
+                        .with_request(item_idx, |req| combine_eft_parallelism(req, threads))
+                        .flatten()
+                        .unwrap_or(1);
+                    units.max(1) as f64
+                        * self.combine_unit_wall_secs(
+                            id,
+                            n,
+                            own_par,
+                            cost_bucket,
+                            estimate / units.max(1) as f64,
+                            combine_fallback_ref,
+                        )
+                } else {
+                    let item_max_par = ordered_spec.as_ref().map_or_else(
+                        || match gru_batch_units(b) {
+                            Some(_) if open_ended_gru_uses_gpu => 1,
+                            Some(_) => threads,
+                            None => b.input.max_parallelism,
+                        },
+                        |s| s.max_parallelism,
+                    );
+                    let parallel = item_max_par.min(threads).min(if b.input.len() > 1 {
+                        c.map_or_else(|| end - b.cursor, |x| x.range.len())
                     } else {
-                        0.
-                    };
-                if best.as_ref().is_none_or(|v| finish < v.finish) {
-                    best = Some(Choice {
-                        worker: id,
-                        batch: b.batch_id,
-                        retry,
-                        end,
-                        estimate,
-                        finish,
-                        demand: idle_feasible
-                            .iter()
-                            .find(|(wid, _)| *wid == id)
-                            .unwrap()
-                            .1
-                            .demand,
+                        usize::MAX
                     });
+                    estimate / parallel.max(1) as f64
+                };
+                let finish = queue + fetch + compute_secs + avoid_penalty;
+                if best.as_ref().is_none_or(|(v, ..)| finish < v.finish) {
+                    best = Some((
+                        Choice {
+                            worker: id,
+                            batch: b.batch_id,
+                            retry,
+                            end,
+                            estimate,
+                            finish,
+                            demand: idle_feasible
+                                .iter()
+                                .find(|(wid, _)| *wid == id)
+                                .unwrap()
+                                .1
+                                .demand,
+                        },
+                        queue,
+                        fetch,
+                        avoid_penalty,
+                    ));
                 }
             }
-            if let Some(choice) = best {
+            if let Some((choice, best_queue, best_fetch, best_avoid_penalty)) = best {
+                if is_combine {
+                    let candidate_ids: HashSet<u64> =
+                        candidates.iter().map(|(id, _)| **id).collect();
+                    let rejected_after = |id| {
+                        c.and_then(|chunk| {
+                            chunk.blocked(id, &nodes[&id], now, b.spilling(chunk.range.start))
+                        })
+                    };
+                    if self.should_wait_for_faster_combine_worker(
+                        b,
+                        item_idx,
+                        is_ordered,
+                        &choice,
+                        best_queue,
+                        best_fetch,
+                        best_avoid_penalty,
+                        &idle_feasible,
+                        &candidate_ids,
+                        nodes,
+                        rejected_after,
+                        c.and_then(|chunk| chunk.avoid),
+                        &reserved_for_starving,
+                        cost_bucket,
+                        unit,
+                    ) {
+                        let bm = self.batches.get_mut(&bid).unwrap();
+                        bm.blocked_reason = Some(BlockedReason::Worker);
+                        bm.shortage = None;
+                        bm.wait_started_at.get_or_insert(now);
+                        continue;
+                    }
+                }
                 choices.insert(flow_key, choice);
             }
         }
@@ -1970,9 +2451,14 @@ impl ComputeScheduler {
             + Duration::from_secs_f64(
                 (chunk.estimate * 10. / threads.max(1) as f64).clamp(min_deadline, 86400.),
             );
+        let cost_bucket = b
+            .input
+            .with_request(chunk.range.start, |req| CostBucket::from(req))
+            .unwrap_or_else(|| item_kind.into());
         let attempt = Attempt {
             batch_id: b.batch_id,
             kind: item_kind,
+            cost_bucket,
             started_at: now,
             request_bytes: 0,
             run_epoch: b.run_epoch,
@@ -2044,6 +2530,7 @@ impl ComputeScheduler {
             .stats
             .memory_wait_ms
             .saturating_add(stats.memory_wait_ms);
+        self.record_worker_perf(a.worker, &a.session_id, a.cost_bucket, stats, success);
         true
     }
     fn snapshot(
