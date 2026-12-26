@@ -44,6 +44,7 @@ pub enum QualityFailure {
     LowFitness,
     LowTurnoverMargin,
     HighTurnover,
+    LowRankAutocorr,
     UnstablePeriods,
     SinglePeriodConcentration,
 }
@@ -123,6 +124,10 @@ pub fn evaluate_quality_gate(
     let turnover_ok = cfg
         .max_two_sided_turnover
         .is_none_or(|max| at_most(p.two_sided_turnover, max));
+    let rank_autocorr_1d = report.research.as_ref().and_then(|r| r.rank_autocorr_1d);
+    let autocorr_ok = cfg
+        .min_rank_autocorr_1d
+        .is_none_or(|min| at_least(rank_autocorr_1d, min));
     let mut failures = Vec::new();
     macro_rules! check {
         ($($reason:ident: $passed:expr,)*) => {
@@ -144,6 +149,7 @@ pub fn evaluate_quality_gate(
         LowFitness: at_least(p.fitness, cfg.min_fitness),
         LowTurnoverMargin: at_least(p.margin_bps, cfg.min_margin_bps),
         HighTurnover: turnover_ok,
+        LowRankAutocorr: autocorr_ok,
         UnstablePeriods: yearly_valid && positive_period_ratio >= cfg.min_positive_year_ratio,
         SinglePeriodConcentration: share_valid && max_single_period_share <= cfg.max_single_year_pnl_share,
     }

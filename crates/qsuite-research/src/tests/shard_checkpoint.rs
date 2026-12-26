@@ -213,6 +213,7 @@ fn queue_gru_range(f: &Fixture, name: &str, cfg: &RunConfig) -> i64 {
             exec_price: "open",
             start_date: "2024-01-01",
             end_date: "2024-01-31",
+            ..Default::default()
         })
         .unwrap();
     f.store

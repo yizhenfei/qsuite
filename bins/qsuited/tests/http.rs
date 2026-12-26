@@ -635,6 +635,7 @@ fn factor_library(manager: &JobManager) -> (i64, i64) {
             exec_price: "open",
             start_date: "2020-01-01",
             end_date: "2024-01-17",
+            ..Default::default()
         })
         .unwrap();
     let parent_checked = qsuite_factor::compile_expr(
@@ -7473,6 +7474,225 @@ async fn factor_set_neutralize_enum_validation_and_override_semantics() {
         &format!("/api/studies/{crypto_id}/factor-sets/preview"),
         Some(json!({"neutralize": "none"})),
         StatusCode::OK,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn mining_arena_admission_gates_http_tighten_pipelines_and_gp_task_filter() {
+    let (_dir, manager, router) = fixture(None);
+    // 1. Default neutralization & min_list_days align with HTTP / Web UI (sector, 60).
+    let def_arena = api(
+        &router,
+        Method::POST,
+        "/api/mining-arenas",
+        Some(json!({
+            "name": "default_contract_arena",
+            "universe": "all-stock",
+            "benchmark": "000300.SH",
+            "start_date": "2020-01-02",
+            "end_date": "2024-12-31"
+        })),
+        StatusCode::CREATED,
+    )
+    .await;
+    assert_eq!(def_arena["neutralize"], "sector");
+    assert_eq!(def_arena["min_list_days"], 60);
+    assert!(def_arena["max_two_sided_turnover"].is_null());
+
+    // 2. Create sector_size arena with admission gates, update & clear while unlocked.
+    let arena = api(
+        &router,
+        Method::POST,
+        "/api/mining-arenas",
+        Some(json!({
+            "name": "cn_a_sector_size_2018_2024",
+            "description": "strict sector_size arena",
+            "market": "cn_a",
+            "universe": "all-stock",
+            "benchmark": "000300.SH",
+            "neutralize": "sector_size",
+            "exec_price": "open",
+            "min_list_days": 60,
+            "fee_bps": 0.0,
+            "start_date": "2018-01-02",
+            "end_date": "2024-12-31",
+            "max_two_sided_turnover": 0.60,
+            "min_margin_bps": 15.0,
+            "min_rank_autocorr_1d": 0.50
+        })),
+        StatusCode::CREATED,
+    )
+    .await;
+    let arena_id = arena["id"].as_i64().unwrap();
+    assert_eq!(arena["neutralize"], "sector_size");
+    assert_eq!(arena["max_two_sided_turnover"], 0.60);
+    assert_eq!(arena["min_margin_bps"], 15.0);
+    assert_eq!(arena["min_rank_autocorr_1d"], 0.50);
+
+    // Clear one field via explicit null, leave others omitted.
+    let cleared = api(
+        &router,
+        Method::PUT,
+        &format!("/api/mining-arenas/{arena_id}"),
+        Some(json!({ "max_two_sided_turnover": null })),
+        StatusCode::OK,
+    )
+    .await;
+    assert!(cleared["arena"]["max_two_sided_turnover"].is_null());
+    assert_eq!(cleared["arena"]["min_margin_bps"], 15.0);
+    assert_eq!(cleared["arena"]["min_rank_autocorr_1d"], 0.50);
+
+    // Restore max_two_sided_turnover before submitting tasks.
+    let restored = api(
+        &router,
+        Method::PUT,
+        &format!("/api/mining-arenas/{arena_id}"),
+        Some(json!({ "max_two_sided_turnover": 0.60 })),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(restored["arena"]["max_two_sided_turnover"], 0.60);
+
+    // 3. Submit GP run with looser gate -> persisted config must be tightened, and GET /api/tasks?mining_arena_id= must include it.
+    let gp = api(
+        &router,
+        Method::POST,
+        &format!("/api/mining-arenas/{arena_id}/gp-runs"),
+        Some(json!({
+            "name": "gp_tighten_check",
+            "config": {
+                "fitness": { "min_rank_autocorr": 0.20 },
+                "quality_gate": {
+                    "max_two_sided_turnover": 1.50,
+                    "min_margin_bps": 1.0,
+                    "min_rank_autocorr_1d": 0.10
+                }
+            }
+        })),
+        StatusCode::ACCEPTED,
+    )
+    .await;
+    let gp_task_id = gp["task_id"].as_i64().unwrap();
+    let gp_cfg: serde_json::Value =
+        serde_json::from_str(gp["config_json"].as_str().unwrap()).unwrap();
+    assert_eq!(gp_cfg["quality_gate"]["max_two_sided_turnover"], 0.60);
+    assert_eq!(gp_cfg["quality_gate"]["min_margin_bps"], 15.0);
+    assert_eq!(gp_cfg["quality_gate"]["min_rank_autocorr_1d"], 0.50);
+    assert_eq!(gp_cfg["fitness"]["min_rank_autocorr"], 0.50);
+
+    // Regression: GET /api/tasks?mining_arena_id={arena_id} must return GP runs!
+    let arena_tasks = get(
+        &router,
+        &format!("/api/tasks?mining_arena_id={arena_id}&kind=gp"),
+    )
+    .await;
+    let items = arena_tasks["items"].as_array().unwrap();
+    assert!(
+        items
+            .iter()
+            .any(|t| t["task_id"].as_i64() == Some(gp_task_id)),
+        "expected GP task #{gp_task_id} in filtered tasks: {arena_tasks}"
+    );
+
+    // 4. Submit GRU mine run with looser gate -> persisted config_toml must be tightened.
+    let gru = api(
+        &router,
+        Method::POST,
+        &format!("/api/mining-arenas/{arena_id}/gru-runs"),
+        Some(json!({
+            "mode": "mine",
+            "device": "cpu",
+            "mine_config": {
+                "walk_forward": {
+                    "window_mode": "rolling",
+                    "train_window": 240,
+                    "valid_window": 40,
+                    "retrain_every": 20,
+                    "embargo_days": 11,
+                    "label_mode": "cs_rank",
+                    "preprocess": "cs_zscore"
+                },
+                "search": {
+                    "strategy": "grid",
+                    "max_trials": 1,
+                    "max_accepted": 1,
+                    "search_seed": 1,
+                    "device": "cpu",
+                    "feature_sets": ["ohlcv_basic"],
+                    "seq_lens": [10],
+                    "hidden_sizes": [16],
+                    "num_layers": [1],
+                    "dropouts": [0.1],
+                    "losses": ["ic_loss"],
+                    "label_horizons": [5],
+                    "learning_rates": [0.001],
+                    "epochs": 2,
+                    "early_stopping_patience": 1,
+                    "days_per_batch": 4,
+                    "seeds_groups": [[42]]
+                },
+                "quality_gate": {
+                    "max_two_sided_turnover": 1.80,
+                    "min_margin_bps": 2.0
+                }
+            }
+        })),
+        StatusCode::ACCEPTED,
+    )
+    .await;
+    let gru_toml: toml::Value = toml::from_str(gru["config_toml"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        gru_toml["mine"]["quality_gate"]["max_two_sided_turnover"].as_float(),
+        Some(0.60)
+    );
+    assert_eq!(
+        gru_toml["mine"]["quality_gate"]["min_margin_bps"].as_float(),
+        Some(15.0)
+    );
+    assert_eq!(
+        gru_toml["mine"]["quality_gate"]["min_rank_autocorr_1d"].as_float(),
+        Some(0.50)
+    );
+
+    // 5. Submit LLM mining job with looser gate -> persisted config_toml must be tightened.
+    let model = manager
+        .store()
+        .list_models()
+        .unwrap()
+        .into_iter()
+        .next()
+        .unwrap();
+    let llm_job = api(
+        &router,
+        Method::POST,
+        "/api/jobs",
+        Some(json!({
+            "mining_arena_id": arena_id,
+            "title": "llm_tighten_check",
+            "model_id": model.id,
+            "config_toml": "[llm]\nbatch_size = 2\n[quality_gate]\nmax_two_sided_turnover = 1.5\nmin_margin_bps = 2.0\n",
+            "cost_policy": { "window_secs": 3600 }
+        })),
+        StatusCode::ACCEPTED,
+    )
+    .await;
+    let job_id = llm_job["id"].as_i64().unwrap();
+    let job_detail = get(&router, &format!("/api/jobs/{job_id}")).await;
+    let llm_cfg =
+        qsuite_mining::MineConfig::deserialize_toml(job_detail["config_toml"].as_str().unwrap())
+            .unwrap();
+    assert_eq!(llm_cfg.quality_gate.max_two_sided_turnover, Some(0.60));
+    assert_eq!(llm_cfg.quality_gate.min_margin_bps, 15.0);
+    assert_eq!(llm_cfg.quality_gate.min_rank_autocorr_1d, Some(0.50));
+
+    // 6. Locked arena rejects modifying admission gates with 409 Conflict.
+    api(
+        &router,
+        Method::PUT,
+        &format!("/api/mining-arenas/{arena_id}"),
+        Some(json!({ "min_margin_bps": 5.0 })),
+        StatusCode::CONFLICT,
     )
     .await;
 }

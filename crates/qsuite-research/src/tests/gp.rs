@@ -447,6 +447,7 @@ fn execute_gp_run_covers_seeding_screening_dedup_admission_and_guards() {
             exec_price: "open",
             start_date: "2020-01-01",
             end_date: "2024-12-31",
+            ..Default::default()
         })
         .unwrap();
     let crypto_arena = svc
@@ -463,6 +464,7 @@ fn execute_gp_run_covers_seeding_screening_dedup_admission_and_guards() {
             exec_price: "open",
             start_date: "2020-01-01",
             end_date: "2024-12-31",
+            ..Default::default()
         })
         .unwrap();
     let archived_arena = svc
@@ -479,6 +481,7 @@ fn execute_gp_run_covers_seeding_screening_dedup_admission_and_guards() {
             exec_price: "open",
             start_date: "2020-01-01",
             end_date: "2024-12-31",
+            ..Default::default()
         })
         .unwrap();
     svc.update_mining_arena(
@@ -1058,6 +1061,7 @@ fn curate_screen_propagates_errors_instead_of_silently_bypassing_gate2() {
             exec_price: "open",
             start_date: "2020-01-01",
             end_date: "2024-12-31",
+            ..Default::default()
         })
         .unwrap();
     let seed_checked =
@@ -1211,6 +1215,7 @@ fn gp_window_probe_and_quota_exceeded_are_recorded() {
             exec_price: "open",
             start_date: "2020-01-01",
             end_date: "2024-12-31",
+            ..Default::default()
         })
         .unwrap();
     let seed_expr = "[steps]\noutput = 'cs_rank(ts_mean(close, 10))'";

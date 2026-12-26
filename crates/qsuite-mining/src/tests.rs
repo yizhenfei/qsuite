@@ -819,6 +819,48 @@ fn quality_gate_handles_missing_and_nonfinite_data() {
 }
 
 #[test]
+fn quality_gate_enforces_min_rank_autocorr_1d_and_allows_window_probe() {
+    use QualityFailure::LowRankAutocorr;
+    let mut report = boundary_report();
+    let mut cfg = QualityGateConfig::default();
+    assert!(evaluate_quality_gate(&report, 100.0, &cfg).passed);
+
+    cfg.min_rank_autocorr_1d = Some(0.50);
+    cfg.validate().unwrap();
+    // Missing research summary fails when min_rank_autocorr_1d is set.
+    let v_missing = evaluate_quality_gate(&report, 100.0, &cfg);
+    assert!(!v_missing.passed);
+    assert_eq!(v_missing.failures, [LowRankAutocorr]);
+
+    // Below threshold fails, and LowRankAutocorr does NOT block window_probe.
+    report.research = Some(qsuite_factor_types::eval::ResearchMetrics {
+        rank_autocorr_1d: Some(0.49),
+        ..Default::default()
+    });
+    let v_low = evaluate_quality_gate(&report, 100.0, &cfg);
+    assert!(!v_low.passed);
+    assert_eq!(v_low.failures, [LowRankAutocorr]);
+    assert!(crate::probe::should_trigger_window_probe(
+        &v_low,
+        &report,
+        &cfg,
+        &WindowProbeConfig::default(),
+    ));
+
+    // At threshold passes.
+    report.research.as_mut().unwrap().rank_autocorr_1d = Some(0.50);
+    assert!(evaluate_quality_gate(&report, 100.0, &cfg).passed);
+
+    // Invalid bounds fail validation.
+    cfg.min_rank_autocorr_1d = Some(1.1);
+    assert_eq!(cfg.validate(), Err("quality_gate.min_rank_autocorr_1d"));
+    cfg.min_rank_autocorr_1d = Some(-1.1);
+    assert_eq!(cfg.validate(), Err("quality_gate.min_rank_autocorr_1d"));
+    cfg.min_rank_autocorr_1d = Some(f64::NAN);
+    assert_eq!(cfg.validate(), Err("quality_gate.min_rank_autocorr_1d"));
+}
+
+#[test]
 fn flip_sign_requires_a_negative_ic_at_or_beyond_the_cutoff() {
     let mut report = boundary_report();
     let mut cfg = QualityGateConfig::default();
@@ -949,6 +991,7 @@ impl MiningFixture {
                 exec_price: "open",
                 start_date: "2024-01-05",
                 end_date: "2024-01-24",
+                ..Default::default()
             })
             .unwrap();
         let fixture = Self { dir, data, store };

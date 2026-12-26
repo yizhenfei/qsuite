@@ -1679,6 +1679,7 @@ fn seed_range(
             exec_price: "open",
             start_date: "2024-01-05",
             end_date,
+            ..Default::default()
         })
         .unwrap()
 }

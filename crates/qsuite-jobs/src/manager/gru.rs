@@ -199,6 +199,7 @@ impl StartGruRun {
                         range.min_list_days,
                         &eval,
                     );
+                    range.tighten_quality_gate(&mut cfg.quality_gate);
                     if !cfg.search.extra_factors.is_empty() {
                         return Err(invalid(
                             "global range GRU mining cannot specify extra_factors",
@@ -859,6 +860,7 @@ mod tests {
                 neutralize: "market",
                 exec_price: "open",
                 min_list_days: 0,
+                ..Default::default()
             })
             .unwrap();
         let run = factors
@@ -920,6 +922,7 @@ mod tests {
                 neutralize: "none",
                 exec_price: "open",
                 min_list_days: 0,
+                ..Default::default()
             })
             .unwrap();
         factors

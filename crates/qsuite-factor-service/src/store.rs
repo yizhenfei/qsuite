@@ -294,6 +294,13 @@ pub const FACTOR_MIGRATIONS: &[Migration] = &[
         name: "factor_eval_tasks_allow_linear",
         sql: include_str!("schema_v35.sql"),
     },
+    Migration {
+        disable_foreign_keys: false,
+        namespace: NAMESPACE,
+        version: 36,
+        name: "mining_arena_admission_gates",
+        sql: include_str!("schema_v36.sql"),
+    },
 ];
 
 fn needs_backfill(conn: &Connection) -> Result<bool> {

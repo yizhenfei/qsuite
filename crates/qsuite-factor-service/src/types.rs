@@ -2056,12 +2056,48 @@ pub struct MiningArenaRecord {
     pub exec_price: String,
     pub start_date: String,
     pub end_date: String,
+    #[serde(default)]
+    pub max_two_sided_turnover: Option<f64>,
+    #[serde(default)]
+    pub min_margin_bps: Option<f64>,
+    #[serde(default)]
+    pub min_rank_autocorr_1d: Option<f64>,
     pub status: MiningArenaStatus,
     pub created_at: String,
     pub updated_at: String,
 }
 
-#[derive(Debug, Clone, Copy)]
+impl MiningArenaRecord {
+    /// Tightens a cross-sectional quality gate with this arena's optional admission floors/caps.
+    /// Per-job/run settings may tighten further, but can never relax past the arena contract.
+    pub fn tighten_quality_gate(&self, gate: &mut qsuite_factor_types::gate::QualityGateConfig) {
+        if let Some(cap) = self.max_two_sided_turnover {
+            gate.max_two_sided_turnover = Some(match gate.max_two_sided_turnover {
+                Some(cur) => cur.min(cap),
+                None => cap,
+            });
+        }
+        if let Some(floor) = self.min_margin_bps {
+            gate.min_margin_bps = gate.min_margin_bps.max(floor);
+        }
+        if let Some(floor) = self.min_rank_autocorr_1d {
+            gate.min_rank_autocorr_1d = Some(match gate.min_rank_autocorr_1d {
+                Some(cur) => cur.max(floor),
+                None => floor,
+            });
+        }
+    }
+
+    /// Tightens a GP run's quality gate and evolution-stage `fitness.min_rank_autocorr`.
+    pub fn tighten_gp_config(&self, cfg: &mut qsuite_factor_types::gp::GpMineConfig) {
+        self.tighten_quality_gate(&mut cfg.quality_gate);
+        if let Some(floor) = self.min_rank_autocorr_1d {
+            cfg.fitness.min_rank_autocorr = cfg.fitness.min_rank_autocorr.max(floor);
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
 pub struct CreateMiningArenaInput<'a> {
     pub market: &'a str,
     pub bar_interval: &'a str,
@@ -2075,6 +2111,9 @@ pub struct CreateMiningArenaInput<'a> {
     pub exec_price: &'a str,
     pub start_date: &'a str,
     pub end_date: &'a str,
+    pub max_two_sided_turnover: Option<f64>,
+    pub min_margin_bps: Option<f64>,
+    pub min_rank_autocorr_1d: Option<f64>,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -2090,6 +2129,9 @@ pub struct UpdateMiningArenaInput<'a> {
     pub exec_price: Option<&'a str>,
     pub start_date: Option<&'a str>,
     pub end_date: Option<&'a str>,
+    pub max_two_sided_turnover: Option<Option<f64>>,
+    pub min_margin_bps: Option<Option<f64>>,
+    pub min_rank_autocorr_1d: Option<Option<f64>>,
     pub status: Option<MiningArenaStatus>,
 }
 

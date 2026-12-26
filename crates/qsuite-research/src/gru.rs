@@ -459,7 +459,7 @@ impl OrderedRequestSource for GruTrialSource<'_> {
 fn run_trials(
     store: &FactorService,
     run: &GruMiningRunRecord,
-    cfg: RunConfig,
+    mut cfg: RunConfig,
     backend: &mut dyn KernelBackend,
     blobs_dir: &Path,
     stop: &AtomicBool,
@@ -476,6 +476,9 @@ fn run_trials(
             }
             if cfg.factor_set_id.is_some() {
                 return Err(invalid("global range GRU run cannot specify factor_set_id"));
+            }
+            if let Some(mine) = &mut cfg.mine {
+                range.tighten_quality_gate(&mut mine.quality_gate);
             }
             GruScope::Arena(range.id)
         }

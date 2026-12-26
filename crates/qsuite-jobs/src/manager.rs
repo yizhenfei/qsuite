@@ -1083,11 +1083,29 @@ impl JobManager {
         }
         let snapshot = toml::to_string(&config)
             .map_err(|_| JobsError::Invalid("could not encode mining TOML".into()))?;
-        let parameters = qsuite_mining::MineConfig::deserialize_toml(&snapshot)
+        let mut parameters = qsuite_mining::MineConfig::deserialize_toml(&snapshot)
             .map_err(|e| JobsError::Invalid(e.to_string()))?;
+        range.tighten_quality_gate(&mut parameters.quality_gate);
         parameters
             .validate_parameters()
             .map_err(|e| JobsError::Invalid(e.to_string()))?;
+        let qg_table = config
+            .entry("quality_gate")
+            .or_insert_with(|| toml::Value::Table(toml::Table::new()))
+            .as_table_mut()
+            .ok_or_else(|| JobsError::Invalid("quality_gate must be a table".into()))?;
+        if let Some(cap) = parameters.quality_gate.max_two_sided_turnover {
+            qg_table.insert("max_two_sided_turnover".into(), cap.into());
+        }
+        qg_table.insert(
+            "min_margin_bps".into(),
+            parameters.quality_gate.min_margin_bps.into(),
+        );
+        if let Some(floor) = parameters.quality_gate.min_rank_autocorr_1d {
+            qg_table.insert("min_rank_autocorr_1d".into(), floor.into());
+        }
+        let snapshot = toml::to_string(&config)
+            .map_err(|_| JobsError::Invalid("could not encode mining TOML".into()))?;
         if range.market != "crypto"
             && let Ok(index) = parameters.eval.universe.parse::<qsuite_core::SecurityId>()
         {

@@ -19,6 +19,8 @@ section! { QualityGateConfig, "quality_gate",
     min_fitness: f64 = 0.25 => |v| v.is_finite(),
     min_margin_bps: f64 = 2.0 => |v| v.is_finite(),
     max_two_sided_turnover: Option<f64> = Some(1.20) => |v| v.is_none_or(nonnegative),
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    min_rank_autocorr_1d: Option<f64> = None => |v| v.is_none_or(|x| x.is_finite() && (-1.0..=1.0).contains(&x)),
     min_positive_year_ratio: f64 = 0.60 => |v| (0.0..=1.0).contains(v),
     max_single_year_pnl_share: f64 = 0.60 => |v| (0.0..=1.0).contains(v),
 }

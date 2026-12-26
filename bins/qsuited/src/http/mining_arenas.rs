@@ -108,13 +108,20 @@ fn default_bar_interval() -> String {
     "1d".into()
 }
 fn default_min_list_days() -> i32 {
-    120
+    60
 }
 fn default_neutralize() -> String {
-    "industry".into()
+    "sector".into()
 }
 fn default_exec_price() -> String {
     "open".into()
+}
+
+fn deserialize_double_option_f64<'de, D>(deserializer: D) -> Result<Option<Option<f64>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<f64>::deserialize(deserializer).map(Some)
 }
 
 #[derive(Deserialize)]
@@ -139,6 +146,12 @@ struct CreateRangeBody {
     exec_price: String,
     start_date: String,
     end_date: String,
+    #[serde(default)]
+    max_two_sided_turnover: Option<f64>,
+    #[serde(default)]
+    min_margin_bps: Option<f64>,
+    #[serde(default)]
+    min_rank_autocorr_1d: Option<f64>,
 }
 
 async fn create(
@@ -161,6 +174,9 @@ async fn create(
                 exec_price: &body.exec_price,
                 start_date: &body.start_date,
                 end_date: &body.end_date,
+                max_two_sided_turnover: body.max_two_sided_turnover,
+                min_margin_bps: body.min_margin_bps,
+                min_rank_autocorr_1d: body.min_rank_autocorr_1d,
             })
     })
     .await?;
@@ -190,6 +206,12 @@ struct UpdateRangeBody {
     exec_price: Option<String>,
     start_date: Option<String>,
     end_date: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_double_option_f64")]
+    max_two_sided_turnover: Option<Option<f64>>,
+    #[serde(default, deserialize_with = "deserialize_double_option_f64")]
+    min_margin_bps: Option<Option<f64>>,
+    #[serde(default, deserialize_with = "deserialize_double_option_f64")]
+    min_rank_autocorr_1d: Option<Option<f64>>,
     status: Option<MiningArenaStatus>,
 }
 
@@ -214,6 +236,9 @@ async fn update(
                     exec_price: body.exec_price.as_deref(),
                     start_date: body.start_date.as_deref(),
                     end_date: body.end_date.as_deref(),
+                    max_two_sided_turnover: body.max_two_sided_turnover,
+                    min_margin_bps: body.min_margin_bps,
+                    min_rank_autocorr_1d: body.min_rank_autocorr_1d,
                     status: body.status,
                 },
             )

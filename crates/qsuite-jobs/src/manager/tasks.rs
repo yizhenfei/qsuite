@@ -2517,6 +2517,7 @@ mod tests {
                 neutralize: "market",
                 exec_price: "open",
                 min_list_days: 0,
+                ..Default::default()
             })
             .unwrap();
 
@@ -2647,6 +2648,7 @@ mod tests {
                 neutralize: "market",
                 exec_price: "open",
                 min_list_days: 0,
+                ..Default::default()
             })
             .unwrap();
         let cfg = qsuite_factor_types::gp::GpMineConfig::default();
