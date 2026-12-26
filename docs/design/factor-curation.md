@@ -304,7 +304,7 @@ CREATE TABLE factor_curation_runs (
 2. **源头符号校准与同步零克隆边界**：
    - 反向有效公式的符号校准（`auto_flip_sign`）严格归属上游**因子生成（LLM 挖掘）**阶段在入库源头完成；「因子同步」严守只读评估既有全局公式资产的职责边界，**绝不向 `factors` 主表克隆写入 `-(expr)` 派生记录**（下游 LightGBM 分裂与 `|corr|` 聚类对特征正负号天然对称不变）。
 3. **`evaluated` 与 `accepted` 双态隔离**：
-   - 同步入池的全局代表因子在 `study_factors` 中统一标记为 **`status = 'evaluated'`（`origin = 'seeded'`）**，不自动晋升为 `'accepted'`。由此确保上千条宽口径同步原料不会污染课题精选名册，也不会堵塞同一课题内 LLM 挖掘任务的 Gate 2 相关性排斥圈（挖掘去重仅排斥 `'accepted'`）；同时「因子集」默认以课题内全部已评测公式因子（`status IN ('evaluated', 'accepted')`）作为筛选基底，并支持按需将选定因子集一键批量晋升为 `'accepted'`。
+   - 同步入池的全局代表因子在 `study_factors` 中统一标记为 **`status = 'evaluated'`（`origin = 'seeded'`）**，不自动晋升为 `'accepted'`。由此确保上千条宽口径同步原料不会污染课题精选名册，也不会堵塞同一课题内 LLM 挖掘任务的 Gate 2 相关性排斥圈（挖掘去重仅排斥 `'accepted'`）；同时「因子集」默认以课题内全部已评测公式因子（`status IN ('evaluated', 'accepted')`）作为筛选基底（注：早期版本曾提供将因子集批量晋升为 `'accepted'` 的 `/factor-sets/{set_id}/accept` 接口及按钮，后续已随单因子挖掘迁出课题并在 `docs/design/global-factor-mining.md` 中正式废弃移除）。
 
 ### 6.2 阶段准入与增量同步流水线
 

@@ -1796,7 +1796,7 @@ async fn background_recovery_reconciles_unreported_commits_and_preserves_pause()
 }
 
 #[tokio::test]
-async fn factor_set_accept_promotes_evaluated_members_once() {
+async fn factor_set_accept_route_returns_not_found() {
     let (_dir, manager, router) = fixture(None);
     let study = create_study(&router, "accept").await;
     let (id, _) = factor_library(&manager);
@@ -7241,6 +7241,238 @@ async fn factor_set_watermark_mode_and_source_filter_http_contract() {
             }
         })),
         StatusCode::BAD_REQUEST,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn factor_set_neutralize_enum_validation_and_override_semantics() {
+    let (_dir, manager, r) = fixture(None);
+    let created = api(
+        &r,
+        Method::POST,
+        "/api/studies",
+        Some(json!({
+            "name": "neut_http_study",
+            "universe": "all-stock",
+            "benchmark": "000300.SH",
+            "neutralize": "sector_size",
+            "exec_price": "open",
+            "segments": [
+                {"name": "train", "start_date": "2018-01-02", "end_date": "2024-12-31"}
+            ],
+            "phases": [
+                {"phase_kind": "factor_screening", "segment_seq": 1},
+                {"phase_kind": "factor_combine", "segment_seq": 1}
+            ]
+        })),
+        StatusCode::CREATED,
+    )
+    .await;
+    let study_id = created["id"].as_i64().unwrap();
+    let store = manager.factor_service();
+    let f1 = __test_create_in_study(
+        &store,
+        study_id,
+        Some("neut_http_f1"),
+        None,
+        "[steps]\noutput='close'",
+        &[],
+    );
+    manager
+        .db_pool()
+        .write_tx(|tx| {
+            tx.execute(
+                "UPDATE study_factors SET status='evaluated' WHERE study_id=?1 AND factor_id=?2",
+                rusqlite::params![study_id, f1.id],
+            )?;
+            Ok::<_, rusqlite::Error>(())
+        })
+        .unwrap();
+
+    // Preview with canonical snake_case matching study neutralize succeeds.
+    let p_same = api(
+        &r,
+        Method::POST,
+        &format!("/api/studies/{study_id}/factor-sets/preview"),
+        Some(json!({"neutralize": "sector_size"})),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(p_same["selected_count"], 1);
+
+    // Preview with legacy lowercase alias matching study neutralize succeeds.
+    let p_alias = api(
+        &r,
+        Method::POST,
+        &format!("/api/studies/{study_id}/factor-sets/preview"),
+        Some(json!({"neutralize": "sectorsize"})),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(p_alias["selected_count"], 1);
+
+    // Preview with explicit null neutralize succeeds.
+    let p_null = api(
+        &r,
+        Method::POST,
+        &format!("/api/studies/{study_id}/factor-sets/preview"),
+        Some(json!({"neutralize": null})),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(p_null["selected_count"], 1);
+
+    // Preview with a different neutralize mode is rejected rather than silently ignored.
+    let p_override = api(
+        &r,
+        Method::POST,
+        &format!("/api/studies/{study_id}/factor-sets/preview"),
+        Some(json!({"neutralize": "market"})),
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+    assert!(
+        p_override["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("neutralize override preview is not supported")
+    );
+
+    // Static create with same neutralize as study succeeds synchronously (201, ready, no async task).
+    let same_created = api(
+        &r,
+        Method::POST,
+        &format!("/api/studies/{study_id}/factor-sets"),
+        Some(json!({
+            "name": "same_neut_static",
+            "source_kind": "derived",
+            "spec": {"neutralize": "sector_size"}
+        })),
+        StatusCode::CREATED,
+    )
+    .await;
+    assert_eq!(same_created["status"], "ready");
+    assert!(same_created["build_task_id"].is_null());
+    assert_eq!(same_created["spec"]["neutralize"], "sector_size");
+
+    // Legacy lowercase alias is accepted and serialized canonically as snake_case.
+    let alias_created = api(
+        &r,
+        Method::POST,
+        &format!("/api/studies/{study_id}/factor-sets"),
+        Some(json!({
+            "name": "alias_neut_static",
+            "source_kind": "derived",
+            "spec": {"neutralize": "sectorsize"}
+        })),
+        StatusCode::CREATED,
+    )
+    .await;
+    assert_eq!(alias_created["status"], "ready");
+    assert_eq!(alias_created["spec"]["neutralize"], "sector_size");
+
+    // Static create overriding neutralize without PIT or rolling is rejected with 400.
+    let bad_override = api(
+        &r,
+        Method::POST,
+        &format!("/api/studies/{study_id}/factor-sets"),
+        Some(json!({
+            "name": "bad_override_static",
+            "source_kind": "derived",
+            "spec": {"neutralize": "market"}
+        })),
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+    assert!(
+        bad_override["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("point-in-time")
+    );
+
+    // PIT create overriding neutralize is accepted asynchronously (202).
+    let pit_override = api(
+        &r,
+        Method::POST,
+        &format!("/api/studies/{study_id}/factor-sets"),
+        Some(json!({
+            "name": "pit_override",
+            "source_kind": "derived",
+            "spec": {"neutralize": "market", "eval_end": "2023-12-29"}
+        })),
+        StatusCode::ACCEPTED,
+    )
+    .await;
+    assert_eq!(pit_override["spec"]["neutralize"], "market");
+    assert!(pit_override["build_task_id"].is_i64());
+
+    // Crypto study must reject non-'none' neutralize on both preview and create.
+    let crypto_created = api(
+        &r,
+        Method::POST,
+        "/api/studies",
+        Some(json!({
+            "market": "crypto",
+            "bar_interval": "1h",
+            "fee_bps": 5.0,
+            "name": "crypto_neut_http",
+            "universe": "BTCUSDT-PERP.BINANCE",
+            "benchmark": "BTCUSDT.BINANCE",
+            "min_list_days": 0,
+            "neutralize": "none",
+            "exec_price": "open",
+            "segments": [
+                {"name": "train", "start_date": "2024-01-01", "end_date": "2024-12-31"}
+            ],
+            "phases": [
+                {"phase_kind": "factor_screening", "segment_seq": 1},
+                {"phase_kind": "factor_combine", "segment_seq": 1}
+            ]
+        })),
+        StatusCode::CREATED,
+    )
+    .await;
+    let crypto_id = crypto_created["id"].as_i64().unwrap();
+    let crypto_preview_err = api(
+        &r,
+        Method::POST,
+        &format!("/api/studies/{crypto_id}/factor-sets/preview"),
+        Some(json!({"neutralize": "sector_size"})),
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+    assert!(
+        crypto_preview_err["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("crypto")
+    );
+    let crypto_create_err = api(
+        &r,
+        Method::POST,
+        &format!("/api/studies/{crypto_id}/factor-sets"),
+        Some(json!({
+            "name": "bad_crypto_neut",
+            "source_kind": "derived",
+            "spec": {"neutralize": "sector_size"}
+        })),
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+    assert!(
+        crypto_create_err["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("crypto")
+    );
+    api(
+        &r,
+        Method::POST,
+        &format!("/api/studies/{crypto_id}/factor-sets/preview"),
+        Some(json!({"neutralize": "none"})),
+        StatusCode::OK,
     )
     .await;
 }

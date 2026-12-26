@@ -1122,12 +1122,13 @@ fn issue95_new_commands_error_envelopes_and_factor_binding() {
         )],
     );
     let (_, bodies) = m.run(
-        "study create --name z --template x --universe abc --segment 2020-01-01: --exec-price vwap --min-list-days 20 --fee-bps 7.5",
+        "study create --name z --template x --universe abc --neutralize sector_size --segment 2020-01-01: --exec-price vwap --min-list-days 20 --fee-bps 7.5",
         vec![
             ("GET /study-templates", json!([{"key":"x","segments":[{"seq":1,"name":"research"}],"phases":[]}])),
             ("POST /studies", json!({"id":2})),
         ],
     );
+    assert_eq!(bodies[1]["neutralize"], "sector_size");
     assert_eq!(bodies[1]["exec_price"], "vwap");
     assert_eq!(bodies[1]["min_list_days"], 20);
     assert_eq!(bodies[1]["fee_bps"], 7.5);
@@ -1576,7 +1577,7 @@ fn help_enums_limits_backtest_report_group_and_factor_set_flags() {
 
     fs::write(
         m.path("spec.json"),
-        r#"{"sort_by":"top5_ir_10d","min_rank_ic_10d":0.02,"exclude_set_ids":[3]}"#,
+        r#"{"sort_by":"top5_ir_10d","min_rank_ic_10d":0.02,"exclude_set_ids":[3],"neutralize":"sector_size"}"#,
     )
     .unwrap();
     let (_, fs_body) = m.run(
@@ -1590,11 +1591,13 @@ fn help_enums_limits_backtest_report_group_and_factor_set_flags() {
     assert!(fs_body[0]["spec"].get("include_composites").is_none());
     assert_eq!(fs_body[0]["spec"]["exclude_set_ids"], json!([3, 4]));
     assert_eq!(fs_body[0]["spec"]["sort_by"], "top5_ir_10d");
+    assert_eq!(fs_body[0]["spec"]["neutralize"], "sector_size");
 
     // Validation & stdin edge cases
     for bad in [
         "backtest report 0 --study s",
         "backtest compare 42 --study s",
+        "factor-set accept 1 --study s",
         "factor-set create --study s --name x --factors 1 --exclude-set 2",
         "factor-set create --study s --name x --factors 1 --spec {}",
         "factor-set create --study s --name x",

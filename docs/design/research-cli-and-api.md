@@ -34,7 +34,7 @@ HTTP 各域注册路由时同步指定操作标识。认证中间件解析身份
 | factor eval-show、eval-cancel | 使用课题内 factor-evals 的评测 ID 读取或取消，结果保留原报告结构 |
 | study seed-runs list、show、cancel、retry | 使用课题下 seed-runs，重试轮询新返回的运行 ID |
 | study create、update、single-factor-benchmark | 创建增加 --exec-price 和 --min-list-days。更新仅发送显式字段，拒绝空更新。基准查询可选 segment_seq，无记录返回 null |
-| factor-set create、show、cancel、retry、update | 异步创建和重试支持 --wait，保留手工建集、预览与验收操作。只发送服务端允许更新的元数据。已同步完成的集合直接返回 |
+| factor-set create、show、cancel、retry、update | 异步创建和重试支持 --wait，保留手工建集与预览操作。只发送服务端允许更新的元数据。已同步完成的集合直接返回 |
 | universes、benchmarks | 分别调用 mining/universes 和 mining/benchmarks，保留服务端范围与覆盖信息 |
 | study list、combine list、factor list | 支持 --q、--status、--limit、--offset。Study 支持 universe，Factor 保留来源、类型、样本段、排序等已有筛选。Combine 在存储查询补关键词和偏移，沿用原列表响应，先过滤后分页，以唯一 ID 作并列排序键 |
 | backtest run --factor SLOT=TARGET | 兼容正整数 ID，名称按当前课题与已解锁段精确解析。支持 name: 前缀区分纯数字名称。重复槽位、空名、歧义、无权限或越界时在提交前失败，提交事务复核最终绑定 ID |

@@ -298,6 +298,30 @@ fn resolve_pit_window(
     Ok(Some((start, end)))
 }
 
+fn effective_neutralize_override(
+    study: &StudyRecord,
+    spec: &FactorSetFilterSpec,
+) -> Option<qsuite_factor_types::eval::NeutralizeMode> {
+    spec.neutralize
+        .filter(|mode| mode.to_string() != study.neutralize)
+}
+
+fn validate_neutralize_for_study(study: &StudyRecord, spec: &FactorSetFilterSpec) -> Result<()> {
+    if let Some(mode) = spec.neutralize {
+        if study.market == "crypto" && mode != qsuite_factor_types::eval::NeutralizeMode::None {
+            return Err(InvalidInput(format!(
+                "neutralize mode {mode} is not supported for crypto studies; must be 'none'"
+            )));
+        }
+        if study.universe == "all-etf" && mode.requires_stock_universe() {
+            return Err(InvalidInput(format!(
+                "neutralize mode {mode} is not supported for all-etf studies"
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn validate(db: &Connection, study: &StudyRecord, s: &FactorSetFilterSpec) -> Result<()> {
     let sid = study.id;
     s.research.validate()?;
@@ -315,13 +339,12 @@ fn validate(db: &Connection, study: &StudyRecord, s: &FactorSetFilterSpec) -> Re
         }
         require_ready(db, id)?;
     }
-    if let Some(mode) = s.neutralize
-        && study.universe == "all-etf"
-        && mode.requires_stock_universe()
+    validate_neutralize_for_study(study, s)?;
+    if effective_neutralize_override(study, s).is_some() && !s.is_point_in_time() && !s.is_rolling()
     {
-        return Err(InvalidInput(format!(
-            "neutralize mode {mode:?} is not supported for all-etf studies"
-        )));
+        return Err(InvalidInput(
+            "neutralize override requires a point-in-time window (eval_start/eval_end) or rolling spec".into(),
+        ));
     }
     if let Some(r) = &s.rolling {
         if r.step_bars < 1
@@ -835,6 +858,7 @@ fn load_window_evals_by_hash_in(
 fn populate_has_fingerprint_bounded(
     db: &Connection,
     study: &StudyRecord,
+    neutralize: &str,
     min_start: &str,
     max_end: Option<&str>,
     items: &mut [FactorSetItemSummary],
@@ -859,7 +883,7 @@ fn populate_has_fingerprint_bounded(
                AND factor_id IN ({placeholders})"
         ))?;
         stmt.raw_bind_parameter(1, &study.universe)?;
-        stmt.raw_bind_parameter(2, &study.neutralize)?;
+        stmt.raw_bind_parameter(2, neutralize)?;
         stmt.raw_bind_parameter(3, min_start)?;
         stmt.raw_bind_parameter(4, max_end)?;
         for (idx, fid) in chunk.iter().enumerate() {
@@ -879,11 +903,12 @@ fn populate_has_fingerprint_bounded(
 fn populate_has_fingerprint(
     db: &Connection,
     study: &StudyRecord,
+    neutralize: &str,
     items: &mut [FactorSetItemSummary],
     stop: Option<&AtomicBool>,
 ) -> Result<()> {
     let (min_start, max_end) = study_fingerprint_bounds(study);
-    populate_has_fingerprint_bounded(db, study, min_start, max_end, items, stop)
+    populate_has_fingerprint_bounded(db, study, neutralize, min_start, max_end, items, stop)
 }
 
 pub fn passes_factor_set_scalar_with_ann(
@@ -1172,7 +1197,11 @@ fn evaluate_set(
     let items_truncated = items.len() > PREVIEW_ITEMS_LIMIT;
     items.truncate(PREVIEW_ITEMS_LIMIT);
     populate_positive_year_ratios(db, &mut items, all, stop)?;
-    populate_has_fingerprint(db, study, &mut items, stop)?;
+    let effective_neutralize = s
+        .neutralize
+        .map(|m| m.to_string())
+        .unwrap_or_else(|| study.neutralize.clone());
+    populate_has_fingerprint(db, study, &effective_neutralize, &mut items, stop)?;
     Ok(FactorSetPreview {
         source_count,
         metric_passed_count,
@@ -1288,6 +1317,10 @@ fn records(
                 }
             }
             if include_items {
+                let effective_neutralize = spec
+                    .neutralize
+                    .map(|m| m.to_string())
+                    .unwrap_or_else(|| study.neutralize.clone());
                 let bounds: Option<(String, String)> = db
                     .query_row(
                         "SELECT start_date, end_date FROM factor_evals WHERE eval_config_hash=? LIMIT 1",
@@ -1299,6 +1332,7 @@ fn records(
                     populate_has_fingerprint_bounded(
                         db,
                         study,
+                        &effective_neutralize,
                         &start_d,
                         Some(end_d.as_str()),
                         &mut items,
@@ -1318,8 +1352,12 @@ fn records(
                 }
             }
             if include_items {
+                let effective_neutralize = spec
+                    .neutralize
+                    .map(|m| m.to_string())
+                    .unwrap_or_else(|| study.neutralize.clone());
                 populate_positive_year_ratios(db, &mut items, &all, None)?;
-                populate_has_fingerprint(db, study, &mut items, None)?;
+                populate_has_fingerprint(db, study, &effective_neutralize, &mut items, None)?;
                 sort_for_study(&mut items, study, &spec);
             }
         }
@@ -1428,6 +1466,13 @@ impl FactorService {
         if spec.is_rolling() {
             return Err(InvalidInput(
                 "rolling factor set preview is not supported; use factor-set create with --wait"
+                    .into(),
+            ));
+        }
+        validate_neutralize_for_study(&study, spec)?;
+        if effective_neutralize_override(&study, spec).is_some() {
+            return Err(InvalidInput(
+                "neutralize override preview is not supported; use factor-set create with --wait"
                     .into(),
             ));
         }
@@ -1716,7 +1761,7 @@ impl FactorService {
                 && (spec.max_abs_rank_corr.is_some()
                     || is_pit
                     || is_rolling
-                    || spec.neutralize.is_some());
+                    || effective_neutralize_override(&study, spec).is_some());
             let excluded = expand_excluded_ids(db, spec)?;
             let (ids, frozen_candidates, metric_passed_count) = if is_rolling && build {
                 (BTreeSet::new(), Vec::new(), 0)
