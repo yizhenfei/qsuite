@@ -70,6 +70,8 @@ enum Command {
     #[command(subcommand)]
     Gp(ops::Gp),
     #[command(subcommand)]
+    LlmMine(ops::LlmMine),
+    #[command(subcommand)]
     Tasks(ops::Tasks),
     #[command(subcommand)]
     Strategy(strategy::Strategy),
@@ -228,6 +230,7 @@ fn run(cli: Cli) -> Result<(String, bool)> {
         Command::Combine(x) => x.run(&c),
         Command::Gru(x) => x.run(&c),
         Command::Gp(x) => x.run(&c),
+        Command::LlmMine(x) => x.run(&c),
         Command::Tasks(x) => x.run(&c),
         Command::Strategy(x) => x.run(&c),
         Command::Backtest(x) => x.run(&c, json_flag),

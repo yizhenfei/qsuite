@@ -2438,3 +2438,210 @@ fn combine_run_name_flag_forwarding_and_validation() {
         "{err_conflict}"
     );
 }
+
+#[test]
+fn llm_mine_cli_commands() {
+    let m = Mock::new();
+
+    // propose with full typed flags
+    let (created, bodies) = m.run(
+        "llm-mine propose --arena r1 --topic low_turnover_growth --title t1 --prefer-groups fundamental,event --guidance focus_earnings --max-candidates 50 --max-rounds 6 --max-turnover 0.65 --max-ast-nodes 32 --max-ast-depth 6 --max-total-cost 5.5 --max-output-tokens 100000 --model-id 2",
+        vec![(
+            "POST /mining-arenas/r1/llm-proposals",
+            json!({"id": 11, "status": "pending", "max_candidates": 50}),
+        )],
+    );
+    assert_eq!(created["id"], 11);
+    assert_eq!(bodies[0]["topic"], "low_turnover_growth");
+    assert_eq!(bodies[0]["title"], "t1");
+    assert_eq!(
+        bodies[0]["preferred_field_groups"],
+        json!(["fundamental", "event"])
+    );
+    assert_eq!(bodies[0]["guidance_notes"], "focus_earnings");
+    assert_eq!(bodies[0]["max_candidates"], 50);
+    assert_eq!(bodies[0]["max_rounds"], 6);
+    assert_eq!(bodies[0]["max_two_sided_turnover"], 0.65);
+    assert_eq!(bodies[0]["max_ast_nodes"], 32);
+    assert_eq!(bodies[0]["max_ast_depth"], 6);
+    assert_eq!(bodies[0]["max_total_cost"], "5.5");
+    assert_eq!(bodies[0]["max_total_output_tokens"], 100000);
+    assert_eq!(bodies[0]["requested_model_id"], 2);
+
+    // NaN rejected at CLI parsing level by Option<serde_json::Number>
+    let (err_nan, _) = m.execute(
+        m.cli("llm-mine propose --arena r1 --topic x --max-turnover NaN"),
+        vec![],
+        "secret",
+        false,
+    );
+    assert!(!err_nan.to_string().is_empty());
+
+    // list, show, cancel, approve, reject
+    let (listed, _) = m.run(
+        "llm-mine list --status pending --arena r1 --limit 20",
+        vec![(
+            "GET /llm-proposals?arena=r1&limit=20&status=pending",
+            json!([{"id": 11, "status": "pending"}]),
+        )],
+    );
+    assert_eq!(listed[0]["id"], 11);
+
+    let (shown, _) = m.run(
+        "llm-mine show 11",
+        vec![(
+            "GET /llm-proposals/11",
+            json!({"id": 11, "status": "pending"}),
+        )],
+    );
+    assert_eq!(shown["id"], 11);
+
+    let (approved, approve_bodies) = m.run(
+        "llm-mine approve 11 --model-id 3 --max-candidates 40 --max-total-cost 4.25 --max-output-tokens 80000 --note approved_ok",
+        vec![(
+            "POST /llm-proposals/11/approve",
+            json!({"id": 11, "status": "approved", "job_id": 99}),
+        )],
+    );
+    assert_eq!(approved["job_id"], 99);
+    assert_eq!(approve_bodies[0]["model_id"], 3);
+    assert_eq!(approve_bodies[0]["max_candidates"], 40);
+    assert_eq!(approve_bodies[0]["max_total_cost"], "4.25");
+    assert_eq!(approve_bodies[0]["max_total_output_tokens"], 80000);
+    assert_eq!(approve_bodies[0]["review_note"], "approved_ok");
+
+    let (rejected, reject_bodies) = m.run(
+        "llm-mine reject 12 --note out_of_scope",
+        vec![(
+            "POST /llm-proposals/12/reject",
+            json!({"id": 12, "status": "rejected"}),
+        )],
+    );
+    assert_eq!(rejected["status"], "rejected");
+    assert_eq!(reject_bodies[0]["review_note"], "out_of_scope");
+
+    let (cancelled, _) = m.run(
+        "llm-mine cancel 11",
+        vec![(
+            "POST /llm-proposals/11/cancel",
+            json!({"id": 11, "status": "cancelled"}),
+        )],
+    );
+    assert_eq!(cancelled["status"], "cancelled");
+
+    // wait polls pending -> approved/running -> approved/completed
+    let (waited, _) = m.run(
+        "llm-mine wait 11",
+        vec![
+            ("GET /llm-proposals/11", json!({"id": 11, "status": "pending"})),
+            (
+                "GET /llm-proposals/11",
+                json!({
+                    "id": 11,
+                    "status": "approved",
+                    "job_progress": {"job_status": "running", "generated_candidates": 8, "accepted_count": 1}
+                }),
+            ),
+            (
+                "GET /llm-proposals/11",
+                json!({
+                    "id": 11,
+                    "status": "approved",
+                    "job_progress": {"job_status": "completed", "generated_candidates": 40, "accepted_count": 5}
+                }),
+            ),
+        ],
+    );
+    assert_eq!(waited["job_progress"]["job_status"], "completed");
+
+    // wait exits non-zero when rejected or cancelled
+    let (err_rej, _) = m.execute(
+        m.cli("llm-mine wait 12"),
+        vec![(
+            "GET /llm-proposals/12",
+            json!({"id": 12, "status": "rejected", "review_note": "nope"}),
+        )],
+        "secret",
+        false,
+    );
+    assert!(err_rej.to_string().contains("rejected"), "{err_rej}");
+
+    let (err_can, _) = m.execute(
+        m.cli("llm-mine wait 13"),
+        vec![(
+            "GET /llm-proposals/13",
+            json!({"id": 13, "status": "cancelled"}),
+        )],
+        "secret",
+        false,
+    );
+    assert!(err_can.to_string().contains("cancelled"), "{err_can}");
+
+    // wait exits non-zero when approved job fails, is cancelled, returns unknown status, or times out
+    let (err_job_fail, _) = m.execute(
+        m.cli("llm-mine wait 14"),
+        vec![(
+            "GET /llm-proposals/14",
+            json!({"id": 14, "status": "approved", "job_progress": {"job_status": "failed"}}),
+        )],
+        "secret",
+        false,
+    );
+    assert!(
+        err_job_fail.to_string().contains("mining job failed"),
+        "{err_job_fail}"
+    );
+
+    let (err_job_can, _) = m.execute(
+        m.cli("llm-mine wait 15"),
+        vec![(
+            "GET /llm-proposals/15",
+            json!({"id": 15, "status": "approved", "job_progress": {"job_status": "cancelled"}}),
+        )],
+        "secret",
+        false,
+    );
+    assert!(
+        err_job_can.to_string().contains("mining job cancelled"),
+        "{err_job_can}"
+    );
+
+    let (err_unknown, _) = m.execute(
+        m.cli("llm-mine wait 16"),
+        vec![(
+            "GET /llm-proposals/16",
+            json!({"id": 16, "status": "mystery"}),
+        )],
+        "secret",
+        false,
+    );
+    assert!(
+        err_unknown.to_string().contains("unexpected status"),
+        "{err_unknown}"
+    );
+
+    let mut timeout_cmd = m.base_cli();
+    timeout_cmd.args([
+        "--json",
+        "--wait-timeout-secs",
+        "1",
+        "llm-mine",
+        "wait",
+        "17",
+        "--interval",
+        "1",
+    ]);
+    let (err_timeout, _) = m.execute(
+        timeout_cmd,
+        vec![(
+            "GET /llm-proposals/17",
+            json!({"id": 17, "status": "pending"}),
+        )],
+        "secret",
+        false,
+    );
+    assert!(
+        err_timeout.to_string().contains("wait timeout"),
+        "{err_timeout}"
+    );
+}

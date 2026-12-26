@@ -23,18 +23,21 @@ pub use mining_defaults::MiningDefaults;
 pub use config::JobsConfig;
 pub use job_logs::{JobLogFailure, JobLogReport, maintain_job_logs, preview_job_logs_in};
 pub use manager::{
-    AutoscalerEventDto, AutoscalerEventPageDto, BacktestReport, BacktestReportOptions,
-    CombineRunListFilter, CompareTargetsRequest, CompositeGroupMetrics, CorrelationMatrix,
-    DEFAULT_TOP_DD, DrawdownEpisode, ExcessVsBaseline, FactorCorrNeighbor, FactorCorrRecord,
-    FactorCorrResult, FactorEvalJobRecord, FactorEvalOverrides, FactorScoreExportRecord,
-    GpMiningRunDetailResponse, GruLiveProgress, HoldoutEvalSubmitResult, IndexDataExport,
-    JobManager, LogChunk, LogDiagnostics, MAX_TOP_DD, MarketStatsExportRecord, PeriodAttribution,
-    ProviderKeyStatus, RejectBucket, RejectReport, RiskSummaryEntry, ScoreExportChunkRead,
-    ServiceStatus, SiteSettings, SiteSettingsValues, StartGpRun, StartGruRun, StudyDataBounds,
-    SubmitFactorCorr, SubmitFactorEval, SubmitFactorScoreExport, SubmitMarketStatsExport,
-    SystemAlertDto, SystemAlertPageDto, TaskAction, TaskActor, TaskEventDto, TaskEventPageDto,
-    TaskPageDto, TaskProgressDto, TaskStatusCountsDto, TaskViewDto, UpdateSiteSettingsInput,
-    WorkerMetricDto, WorkerMetricSeriesDto, gp_status_filter_valid, sanitize_public_text,
+    ApproveLlmMiningProposalInput, AutoscalerEventDto, AutoscalerEventPageDto, BacktestReport,
+    BacktestReportOptions, CombineRunListFilter, CompareTargetsRequest, CompositeGroupMetrics,
+    CorrelationMatrix, CreateLlmMiningProposalInput, DEFAULT_TOP_DD, DrawdownEpisode,
+    ExcessVsBaseline, FactorCorrNeighbor, FactorCorrRecord, FactorCorrResult, FactorEvalJobRecord,
+    FactorEvalOverrides, FactorScoreExportRecord, GpMiningRunDetailResponse, GruLiveProgress,
+    HoldoutEvalSubmitResult, IndexDataExport, JobManager, ListLlmMiningProposalsQuery,
+    LlmMiningProposalRecord, LlmMiningProposalStatus, LlmProposalJobProgress, LogChunk,
+    LogDiagnostics, MAX_TOP_DD, MarketStatsExportRecord, PeriodAttribution, ProviderKeyStatus,
+    RejectBucket, RejectLlmMiningProposalInput, RejectReport, RiskSummaryEntry,
+    ScoreExportChunkRead, ServiceStatus, SiteSettings, SiteSettingsValues, StartGpRun, StartGruRun,
+    StudyDataBounds, SubmitFactorCorr, SubmitFactorEval, SubmitFactorScoreExport,
+    SubmitMarketStatsExport, SystemAlertDto, SystemAlertPageDto, TaskAction, TaskActor,
+    TaskEventDto, TaskEventPageDto, TaskPageDto, TaskProgressDto, TaskStatusCountsDto, TaskViewDto,
+    UpdateSiteSettingsInput, WorkerMetricDto, WorkerMetricSeriesDto, gp_status_filter_valid,
+    sanitize_public_text,
 };
 pub use store::{
     CostPolicy, EventPayload, JOBS_MIGRATIONS, Job, JobRunRef, JobSortField, JobSortOrder,

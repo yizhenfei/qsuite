@@ -1100,6 +1100,14 @@ impl<'a> MineOrchestrator<'a> {
                     _ if self
                         .config
                         .budget
+                        .max_candidates
+                        .is_some_and(|limit| run.total_generated >= limit) =>
+                    {
+                        "max_candidates_reached"
+                    }
+                    _ if self
+                        .config
+                        .budget
                         .max_total_tokens
                         .is_some_and(|limit| usage.total() >= limit) =>
                     {

@@ -2298,6 +2298,61 @@ export type StartGruRunRequest = {
 
 export type MiningArenaStatus = 'active' | 'archived';
 export type MiningArenaFactorStatus = 'accepted' | 'rejected';
+
+export type LlmMiningProposalStatus = 'pending' | 'approved' | 'rejected' | 'cancelled';
+
+export interface LlmProposalJobProgress {
+  job_status: JobStatus;
+  rounds_completed: number;
+  generated_candidates: number;
+  accepted_count: number;
+  stop_reason: string | null;
+  started_at: string | null;
+  finished_at: string | null;
+}
+
+export interface LlmMiningProposalRecord {
+  id: number;
+  mining_arena_id: number;
+  mining_arena_name: string;
+  status: LlmMiningProposalStatus;
+  submitted_by_subject: string;
+  title: string | null;
+  topic: string;
+  preferred_field_groups: string[];
+  guidance_notes: string | null;
+  max_two_sided_turnover: number | null;
+  max_ast_nodes: number | null;
+  max_ast_depth: number | null;
+  max_candidates: number;
+  max_rounds: number | null;
+  max_total_cost: string | null;
+  max_total_output_tokens: number | null;
+  requested_model_id: number | null;
+  approved_model_id: number | null;
+  job_id: number | null;
+  task_id: string | null;
+  reviewer_subject: string | null;
+  review_note: string | null;
+  reviewed_at: string | null;
+  created_at: string;
+  updated_at: string;
+  job_progress?: LlmProposalJobProgress;
+}
+
+export interface ApproveLlmMiningProposalInput {
+  model_id?: number;
+  batch_size?: number;
+  max_candidates?: number;
+  max_rounds?: number;
+  max_total_cost?: string;
+  max_total_output_tokens?: number;
+  review_note?: string;
+}
+
+export interface RejectLlmMiningProposalInput {
+  review_note?: string;
+}
 export type MiningArenaFactorOrigin = 'llm' | 'gru' | 'gp';
 
 export interface MiningArenaRecord {

@@ -43,6 +43,7 @@ mod factor_evals;
 mod factor_score_exports;
 mod gp;
 mod gru;
+mod llm_proposals;
 mod study_data;
 pub use combine_runs::CombineRunListFilter;
 pub use factor_corr::*;
@@ -50,6 +51,11 @@ pub use factor_evals::*;
 pub use factor_score_exports::*;
 pub use gp::{GpMiningRunDetailResponse, StartGpRun, gp_status_filter_valid};
 pub use gru::{GruLiveProgress, StartGruRun};
+pub use llm_proposals::{
+    ApproveLlmMiningProposalInput, CreateLlmMiningProposalInput, ListLlmMiningProposalsQuery,
+    LlmMiningProposalRecord, LlmMiningProposalStatus, LlmProposalJobProgress,
+    RejectLlmMiningProposalInput,
+};
 pub use study_data::*;
 mod background;
 mod backtest_report;
@@ -389,6 +395,7 @@ struct RoundProgress {
 struct WaveExit {
     code: i32,
     interrupted: bool,
+    stop_reason: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -1541,6 +1548,14 @@ impl JobManager {
             if job.stop_reason.is_some() || *signal.borrow() != ControlSignal::Run {
                 return self.stop_job(id, None).await;
             }
+            if job
+                .max_waves
+                .is_some_and(|limit| job.waves_completed >= limit)
+            {
+                self.blocking(move |manager| manager.store().mark_max_waves_reached(id))
+                    .await?;
+                return self.stop_job(id, None).await;
+            }
             if shutting_down(&shutdown) {
                 return Ok(());
             }
@@ -1568,8 +1583,13 @@ impl JobManager {
                 return self.stop_job(id, None).await;
             }
             if exit.code == 0 && !exit.interrupted {
-                self.blocking(move |manager| manager.store().complete_wave(id))
+                let reason = exit.stop_reason.clone();
+                let reached_max_waves = self
+                    .blocking(move |manager| manager.store().complete_wave(id, reason.as_deref()))
                     .await?;
+                if reached_max_waves {
+                    return self.stop_job(id, None).await;
+                }
             }
             if shutting_down(&shutdown) {
                 return Ok(());
