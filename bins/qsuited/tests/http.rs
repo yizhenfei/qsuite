@@ -5267,6 +5267,36 @@ async fn capabilities_use_index_metadata_and_report_all_extensions() {
         caps["protocol_version"],
         qsuite_worker_proto::PROTOCOL_VERSION
     );
+    let combine = &caps["combine"];
+    assert_eq!(combine["model_kinds"], json!(["lgbm", "linear"]));
+    assert!(
+        combine["config_fields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "post_neutralize")
+    );
+    assert_eq!(combine["post_neutralize"]["markets"], json!(["cn_a"]));
+    assert_eq!(combine["post_neutralize"]["styles"], json!(["vol"]));
+    assert_eq!(
+        combine["post_neutralize"]["controls"],
+        json!(["sector_size", "none"])
+    );
+    assert_eq!(combine["post_neutralize"]["default_lookback_days"], 20);
+    assert_eq!(
+        combine["post_neutralize"]["recommended_lookback_days"],
+        json!([20, 60])
+    );
+    assert_eq!(
+        combine["post_neutralize"]["lookback_days_range"],
+        json!([5, 250])
+    );
+    assert_eq!(combine["post_neutralize"]["strength_range"], "(0.0, 1.0]");
+    let crypto_caps = get(&router, "/api/capabilities?market=crypto").await;
+    assert_eq!(
+        crypto_caps["combine"]["linear_methods"],
+        json!(["regularized"])
+    );
     let data = &caps["data_store"];
     assert_eq!(data["available_index_universes"], json!(["000905.SH"]));
     assert_eq!(data["available_benchmarks"], json!(["000905.SH"]));
@@ -5287,6 +5317,127 @@ async fn capabilities_use_index_metadata_and_report_all_extensions() {
         "holder_number",
     ] {
         assert_eq!(data["tables"][table], false, "{table}");
+    }
+}
+
+#[tokio::test]
+async fn combine_post_neutralize_http_validation_and_crypto_rejection() {
+    use qsuite_factor_service::*;
+    let (_dir, manager, router) = study_fixture();
+    let cn_study = combine_study(&manager, "pn-cna");
+
+    // 1. Valid post_neutralize dry-run succeeds on cn_a and returns resolved_config.
+    let valid_body = json!({
+        "combine_config": {
+            "linear": {"method": "equal_rank"},
+            "post_neutralize": {"style": "vol", "lookback_days": 20, "strength": 0.5, "controls": "sector_size"}
+        }
+    });
+    let ok_res = api(
+        &router,
+        Method::POST,
+        &format!("/api/studies/{cn_study}/combine-runs/dry-run"),
+        Some(valid_body),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(ok_res["valid"], true);
+    assert_eq!(
+        ok_res["resolved_config"]["post_neutralize"]["strength"],
+        0.5
+    );
+    assert_eq!(
+        ok_res["resolved_config"]["post_neutralize"]["controls"],
+        "sector_size"
+    );
+
+    // 2. Invalid strength / lookback_days rejected with 400; unknown field rejected with 422.
+    for bad in [
+        json!({"combine_config": {"post_neutralize": {"style": "vol", "lookback_days": 20, "strength": 0.0}}}),
+        json!({"combine_config": {"post_neutralize": {"style": "vol", "lookback_days": 20, "strength": -0.1}}}),
+        json!({"combine_config": {"post_neutralize": {"style": "vol", "lookback_days": 20, "strength": 1.1}}}),
+        json!({"combine_config": {"post_neutralize": {"style": "vol", "lookback_days": 4, "strength": 0.5}}}),
+        json!({"combine_config": {"post_neutralize": {"style": "vol", "lookback_days": 251, "strength": 0.5}}}),
+    ] {
+        api(
+            &router,
+            Method::POST,
+            &format!("/api/studies/{cn_study}/combine-runs/dry-run"),
+            Some(bad),
+            StatusCode::BAD_REQUEST,
+        )
+        .await;
+    }
+    api(
+        &router,
+        Method::POST,
+        &format!("/api/studies/{cn_study}/combine-runs/dry-run"),
+        Some(json!({"combine_config": {"post_neutralize": {"style": "vol", "strength": 0.5, "unknown_key": 1}}})),
+        StatusCode::UNPROCESSABLE_ENTITY,
+    )
+    .await;
+
+    // 3. Crypto study rejects post_neutralize on both dry-run and create with 400.
+    let store = FactorService::open_pool_default(manager.layout().db_path()).unwrap();
+    let crypto_study = store
+        .create_study(CreateStudyInput {
+            market: "crypto",
+            bar_interval: "1d",
+            fee_bps: 4.0,
+            name: "pn-crypto",
+            description: "",
+            universe: "BTCUSDT-PERP.BINANCE",
+            benchmark: "BTCUSDT.BINANCE",
+            min_list_days: 0,
+            neutralize: "none",
+            exec_price: "open",
+            ignore_discovery_watermark: false,
+            holdout_policy: HoldoutCombinePolicy::default(),
+            set_default: false,
+            segments: &[StudySegmentInput {
+                name: "train".into(),
+                start_date: "2024-01-01".into(),
+                end_date: Some("2024-06-01".into()),
+            }],
+            phases: &[
+                StudyPhaseBinding {
+                    phase_kind: PhaseKind::FactorScreening,
+                    segment_seq: 1,
+                },
+                StudyPhaseBinding {
+                    phase_kind: PhaseKind::FactorCombine,
+                    segment_seq: 1,
+                },
+            ],
+        })
+        .unwrap();
+    let crypto_body = json!({
+        "combine_config": {
+            "preprocess": "none",
+            "label_mode": "vol_scaled_return",
+            "post_neutralize": {"style": "vol", "lookback_days": 20, "strength": 0.5}
+        }
+    });
+    for suffix in ["dry-run", ""] {
+        let path = if suffix.is_empty() {
+            format!("/api/studies/{}/combine-runs", crypto_study.id)
+        } else {
+            format!("/api/studies/{}/combine-runs/{suffix}", crypto_study.id)
+        };
+        let err = api(
+            &router,
+            Method::POST,
+            &path,
+            Some(crypto_body.clone()),
+            StatusCode::BAD_REQUEST,
+        )
+        .await;
+        assert!(
+            err["error"]["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("post_neutralize")
+        );
     }
 }
 

@@ -199,6 +199,7 @@ pub fn evaluate_archived_lgbm_factor(
         preprocess: spec.combine_config.effective_preprocess(),
         sampling: spec.combine_config.sampling(),
         signal_ema_halflife: spec.combine_config.signal_ema_halflife,
+        post_neutralize: spec.combine_config.post_neutralize.clone(),
         winsor_clip_sigma: spec.combine_config.effective_winsor_clip_sigma(),
         ts_norm_window: (!ts_cols.is_empty())
             .then(|| spec.combine_config.resolved_ts_norm_window()),
@@ -812,6 +813,7 @@ pub fn lgbm_eval_request_for_model(
         preprocess: combine_config.effective_preprocess(),
         sampling: combine_config.sampling(),
         signal_ema_halflife: combine_config.signal_ema_halflife,
+        post_neutralize: combine_config.post_neutralize.clone(),
         winsor_clip_sigma: combine_config.effective_winsor_clip_sigma(),
         ts_norm_window,
         ts_zscore_col_indices,

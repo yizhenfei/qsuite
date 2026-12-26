@@ -741,6 +741,7 @@ mod tests {
                 preprocess: FeaturePreprocess::None,
                 sampling: None,
                 signal_ema_halflife: None,
+                post_neutralize: None,
                 winsor_clip_sigma: None,
                 train_universe: UniverseSpec::AllStock,
                 train_benchmark: sec,

@@ -353,6 +353,15 @@ export interface LinearTrainParams {
   tol: number;
 }
 
+export type PostNeutralizeStyle = 'vol';
+export type PostNeutralizeControls = 'sector_size' | 'none';
+export interface PostNeutralizeConfig {
+  style: PostNeutralizeStyle;
+  lookback_days?: number;
+  strength: number;
+  controls?: PostNeutralizeControls;
+}
+
 export interface CombineConfig extends SampleOptions {
   window_mode: WindowMode;
   train_window: number;
@@ -362,6 +371,7 @@ export interface CombineConfig extends SampleOptions {
   label_horizon: number;
   label_mode: LabelMode;
   signal_ema_halflife?: number | null;
+  post_neutralize?: PostNeutralizeConfig | null;
   extra_factor_ids?: number[] | null;
   ts_zscore_factor_ids?: number[] | null;
   monotone_by_factor?: Record<string, number> | null;

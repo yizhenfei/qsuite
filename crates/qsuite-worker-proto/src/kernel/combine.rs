@@ -1,8 +1,8 @@
 use super::*;
 use qsuite_combine::{
     CombineInputFactor, CombineRuntimeOptions, CombineShardFinalInput, CombineSlice,
-    combine_inference_warmup, decode_signals_blob, encode_signals_blob,
-    finalize_combine_shards_with_extra, predict_on_view_with_progress,
+    combine_fields_for_projection, combine_inference_warmup_for_projection, decode_signals_blob,
+    encode_signals_blob, finalize_combine_shards_with_extra, predict_on_view_with_progress,
     prepare_combine_schedule_with_extra, run_combine_shard_with_extra_options,
     run_combine_with_extra_options, signal_matrix,
 };
@@ -426,10 +426,21 @@ impl KernelSession<'_> {
             req.segment_end,
             req.eval_template,
         )?;
+        if req
+            .post_neutralize
+            .as_ref()
+            .is_some_and(|p| p.validate().is_err())
+        {
+            return Err(ProtoError::Invalid("invalid combine post_neutralize"));
+        }
         let checked = unify_checked_inputs(&req.inputs, &req.extra_inputs)?;
-        let warmup =
-            combine_inference_warmup(&checked, &req.ts_zscore_col_indices, req.ts_norm_window);
-        let fields = qsuite_combine::combine_fields(&checked);
+        let warmup = combine_inference_warmup_for_projection(
+            &checked,
+            &req.ts_zscore_col_indices,
+            req.ts_norm_window,
+            req.post_neutralize.as_ref(),
+        );
+        let fields = combine_fields_for_projection(&checked, req.post_neutralize.as_ref());
         check_stop(stop)?;
         let earliest = fold_models.iter().map(|m| m.pred_start).min().unwrap();
         let mut pred_engine = self.data.fork_admitted_session();
@@ -446,6 +457,7 @@ impl KernelSession<'_> {
             preprocess: req.preprocess,
             sampling: req.sampling,
             signal_ema_halflife: req.signal_ema_halflife,
+            post_neutralize: req.post_neutralize,
             winsor_clip_sigma: req.winsor_clip_sigma,
             ts_norm_window: req.ts_norm_window,
             ts_zscore_col_indices: req.ts_zscore_col_indices,

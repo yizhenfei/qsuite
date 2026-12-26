@@ -156,6 +156,7 @@ fn project_source<T>(
             preprocess,
             sampling,
             signal_ema_halflife,
+            post_neutralize,
             winsor_clip_sigma,
             input_exprs,
             extra_exprs,
@@ -174,12 +175,16 @@ fn project_source<T>(
                 .chain(extra_exprs.iter())
                 .map(|s| check_factor(&FactorSpec::parse_toml(s)?))
                 .collect::<Result<Vec<_>, _>>()?;
-            let warmup = qsuite_combine::combine_inference_warmup(
+            let warmup = qsuite_combine::combine_inference_warmup_for_projection(
                 &unified_checked,
                 ts_zscore_col_indices,
                 *ts_norm_window,
+                post_neutralize.as_ref(),
             );
-            let fields = qsuite_combine::combine_fields(&unified_checked);
+            let fields = qsuite_combine::combine_fields_for_projection(
+                &unified_checked,
+                post_neutralize.as_ref(),
+            );
             let mut pred_engine = data.fork_admitted_session();
             let ctx = EvalContext::prepare(data, eval, warmup, fields.clone())?;
             let earliest = fold_models
@@ -191,6 +196,7 @@ fn project_source<T>(
                 preprocess: *preprocess,
                 sampling: sampling.clone(),
                 signal_ema_halflife: *signal_ema_halflife,
+                post_neutralize: post_neutralize.clone(),
                 winsor_clip_sigma: *winsor_clip_sigma,
                 ts_norm_window: *ts_norm_window,
                 ts_zscore_col_indices: ts_zscore_col_indices.clone(),

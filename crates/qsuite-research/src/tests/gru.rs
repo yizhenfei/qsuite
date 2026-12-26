@@ -242,6 +242,7 @@ fn gru_train_archive_replay_and_cancel() {
             preprocess: qsuite_factor_types::combine::FeaturePreprocess::CsZscore,
             sampling: None,
             signal_ema_halflife: None,
+            post_neutralize: None,
             winsor_clip_sigma: None,
             ts_norm_window: None,
             ts_zscore_col_indices: vec![],

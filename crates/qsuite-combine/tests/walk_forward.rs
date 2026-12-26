@@ -1436,6 +1436,7 @@ fn v2_rolling_slices_lookup_linear_split_monotone_and_predict_parity() {
             preprocess: FeaturePreprocess::None,
             sampling: None,
             signal_ema_halflife: None,
+            post_neutralize: None,
             winsor_clip_sigma: None,
             ts_norm_window: Some(12),
             ts_zscore_col_indices: ts_cols,
@@ -1535,4 +1536,486 @@ fn v2_rolling_slices_lookup_linear_split_monotone_and_predict_parity() {
         rep_lin.fold_models[1].active_input_indices,
         Some(vec![1, 2])
     );
+}
+
+#[test]
+fn post_neutralize_all_models_sharded_replay_warmup_and_hash_parity() {
+    use qsuite_combine::{
+        CombineConfig, CombineInputFactor, CombineRuntimeOptions, CombineShardFinalInput,
+        LinearLoss, LinearMethod, LinearTrainParams, PostNeutralizeConfig, PostNeutralizeControls,
+        PostNeutralizeStyle, Projection, TrainParams, combine_fields_for_projection,
+        combine_inference_warmup_for_projection, finalize_combine_shards_with_extra,
+        predict_combo_signals, predict_on_view_with_progress, run_combine_shard_with_extra_options,
+        run_combine_with_extra_options, signal_matrix,
+    };
+    use qsuite_core::{
+        Board, DailyBar, Decimal, IndexConstituent, IndexDailyBar, RiskStatus, SecurityIndustry,
+        SecurityInfo, ShareCapital, TradeDate, TradeStatus, TradingCalendar,
+    };
+    use qsuite_data_engine::DataEngine;
+    use qsuite_eval::{EvalConfig, EvalContext, NeutralizeMode, UniverseSpec};
+    use qsuite_factor::{FactorSpec, check_factor};
+    use qsuite_store::DataStore;
+
+    let build_vol_market = |tamper_future: bool| {
+        let dir = tempfile::tempdir().unwrap();
+        let store = DataStore::new(dir.path());
+        let days = 95i32;
+        let width = 40u32;
+        let first = TradeDate::from_ymd(1990, 12, 19)
+            .unwrap()
+            .days_since_epoch();
+        let dates: Vec<_> = (0..days)
+            .map(|i| TradeDate::from_days_since_epoch(first + i + (i + 2) / 5 * 2).unwrap())
+            .collect();
+        let index = "000300.SH".parse().unwrap();
+        let mut securities = vec![SecurityInfo::index(index, "Bench", dates[0], None).unwrap()];
+        let index_bars: Vec<_> = dates
+            .iter()
+            .enumerate()
+            .map(|(row, &date)| {
+                let p = Decimal::from(1000 + row as i32);
+                IndexDailyBar::new(index, date, p, p, p, p, p, 100, p).unwrap()
+            })
+            .collect();
+        let mut bars = BTreeMap::<_, Vec<_>>::new();
+        let mut members = Vec::new();
+        let mut industries = Vec::new();
+        let mut capitals = Vec::new();
+        let sector_names = ["银行", "电子", "医药", "化工", "机械"];
+        for col in 0..width {
+            let id = format!("6000{col:02}.SH").parse().unwrap();
+            securities.push(SecurityInfo::stock(id, Board::Main, "Stock", dates[0], None).unwrap());
+            members.push(IndexConstituent::new(index, id, dates[0], None).unwrap());
+            let sec = sector_names[(col % 5) as usize];
+            industries.push(SecurityIndustry {
+                security_id: id,
+                in_date: dates[0],
+                out_date: None,
+                sector: sec.into(),
+                industry: format!("{sec}细分"),
+                subindustry: format!("{sec}三级"),
+            });
+            capitals.push(ShareCapital {
+                security_id: id,
+                change_date: dates[0],
+                total_shares: 1_000_000_000 + i64::from(width - col) * 50_000_000,
+                circulating_shares: 800_000_000 + i64::from(width - col) * 40_000_000,
+            });
+            // Higher `col` -> higher realized volatility; volumes inversely related to vol
+            let base_vol = 0.008 + 0.0012 * f64::from(col);
+            let mut px = 20.0_f64 + f64::from(col % 7);
+            for (row, &date) in dates.iter().enumerate() {
+                let sign = if (row + col as usize).is_multiple_of(2) {
+                    1.0
+                } else {
+                    -1.0
+                };
+                let ret = if tamper_future && row >= 72 {
+                    sign * 0.09
+                } else {
+                    sign * base_vol * if row.is_multiple_of(3) { 0.6 } else { 1.0 }
+                };
+                px = (px * (1.0 + ret)).max(1.0);
+                let close_dec = Decimal::new((px * 100.0).round() as i64, 2);
+                let open_dec = Decimal::new(((px * 0.999) * 100.0).round() as i64, 2);
+                // Pure volume/amount features combining orthogonal alpha with low-vol tilt (~ -0.55)
+                let orth = ((col * 17 + row as u32 * 7) % width) as i64;
+                let vol_qty = 10_000_i64
+                    + i64::from(width - col) * 450
+                    + orth * 420
+                    + (row as i64 * 17 % 200);
+                let amt_val = vol_qty
+                    * (100 + i64::from(width - col) * 4 + orth * 5 + ((row as i64 * 7) % 13));
+                bars.entry(date.year()).or_default().push(DailyBar {
+                    security_id: id,
+                    trade_date: date,
+                    open: open_dec,
+                    high: close_dec.max(open_dec),
+                    low: close_dec.min(open_dec),
+                    close: close_dec,
+                    pre_close: open_dec,
+                    volume: vol_qty,
+                    amount: Decimal::from(amt_val),
+                    has_price_limit: false,
+                    limit_up: Decimal::ZERO,
+                    limit_down: Decimal::ZERO,
+                    trade_status: TradeStatus::Trading,
+                    risk_status: RiskStatus::Normal,
+                });
+            }
+        }
+        store
+            .publish_trading_calendar(&TradingCalendar::new(dates.clone()).unwrap())
+            .unwrap();
+        securities.sort_by_key(|s| s.security_id);
+        store.publish_security_info(&securities).unwrap();
+        store.publish_index_tables(&index_bars, &members).unwrap();
+        store.publish_security_industry(&industries).unwrap();
+        store.publish_share_capital(&capitals).unwrap();
+        store.publish_market_tables(&[], &bars, true).unwrap();
+        (dir, store, dates)
+    };
+
+    let (_dir, store, dates) = build_vol_market(false);
+    let (_tdir, tampered_store, _) = build_vol_market(true);
+    // Pure volume/amount factors: ZERO AdjClose and ZERO CircCap references in DSL!
+    let pure_vol_inputs = [
+        CombineInputFactor {
+            id: Some(11),
+            name: "PureVolA".into(),
+            spec: FactorSpec::parse_toml("[steps]\noutput = 'volume'").unwrap(),
+        },
+        CombineInputFactor {
+            id: Some(12),
+            name: "PureAmtRatio".into(),
+            spec: FactorSpec::parse_toml("[steps]\noutput = 'amount'").unwrap(),
+        },
+    ];
+    let checked: Vec<_> = pure_vol_inputs
+        .iter()
+        .map(|f| check_factor(&f.spec).unwrap())
+        .collect();
+    assert_eq!(checked.iter().map(|c| c.warmup_days).max().unwrap(), 0);
+
+    let mut eval = EvalConfig::new(dates[55]);
+    eval.end = Some(dates[88]);
+    eval.universe = UniverseSpec::AllStock;
+    eval.neutralize = Some(NeutralizeMode::SectorSize);
+    eval.min_list_days = 0;
+    eval.decay = 0;
+
+    let pn_ss = PostNeutralizeConfig {
+        style: PostNeutralizeStyle::Vol,
+        lookback_days: 20,
+        strength: 0.75,
+        controls: PostNeutralizeControls::SectorSize,
+    };
+    let pn_none = PostNeutralizeConfig {
+        style: PostNeutralizeStyle::Vol,
+        lookback_days: 20,
+        strength: 1.0,
+        controls: PostNeutralizeControls::None,
+    };
+
+    // 1. Baseline vs post_neutralize on EqualRank: verify corr_vol drops & combo_hash changes.
+    let base_eq_cfg = CombineConfig {
+        linear: Some(LinearTrainParams {
+            method: LinearMethod::EqualRank,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let (_, base_eq) = run_combine_with_extra_options(
+        &mut DataEngine::new(store.clone()),
+        &pure_vol_inputs,
+        &[],
+        &[],
+        0,
+        &eval,
+        &base_eq_cfg,
+        None,
+        || Ok((Some(1), ())),
+        || false,
+        None,
+        None,
+        CombineRuntimeOptions::default(),
+    )
+    .unwrap();
+    let base_corr_vol = base_eq.eval.research.as_ref().unwrap().corr_vol.unwrap();
+    assert!(
+        base_corr_vol.abs() > 0.5,
+        "expected strong baseline corr_vol, got {base_corr_vol}"
+    );
+
+    let mut pn_none_cfg = base_eq_cfg.clone();
+    pn_none_cfg.post_neutralize = Some(pn_none);
+    let (_, pn_eq) = run_combine_with_extra_options(
+        &mut DataEngine::new(store.clone()),
+        &pure_vol_inputs,
+        &[],
+        &[],
+        0,
+        &eval,
+        &pn_none_cfg,
+        None,
+        || Ok((Some(1), ())),
+        || false,
+        None,
+        None,
+        CombineRuntimeOptions::default(),
+    )
+    .unwrap();
+    assert_ne!(base_eq.combo_hash, pn_eq.combo_hash);
+    let pn_corr_vol = pn_eq.eval.research.as_ref().unwrap().corr_vol.unwrap();
+    assert!(
+        pn_corr_vol.abs() < 0.25 && pn_corr_vol.abs() < base_corr_vol.abs(),
+        "expected post_neutralize to cut |corr_vol| below 0.25, got {pn_corr_vol} (base {base_corr_vol})"
+    );
+
+    // 2. Verify pure volume/amount factors auto-load AdjClose+CircCap+warmup in predict_combo_signals
+    //    so even the FIRST OOS day (dates[54]) is post-neutralized and matches training bit-exact!
+    let specs: Vec<_> = pure_vol_inputs.iter().map(|f| f.spec.clone()).collect();
+    let replayed_first_day_base = predict_combo_signals(
+        &mut DataEngine::new(store.clone()),
+        eval.start,
+        eval.end.unwrap(),
+        &eval.universe,
+        eval.benchmark,
+        eval.min_list_days,
+        base_eq_cfg.projection(),
+        &specs,
+        &base_eq.fold_models,
+        None,
+    )
+    .unwrap();
+    let replayed_first_day_pn = predict_combo_signals(
+        &mut DataEngine::new(store.clone()),
+        eval.start,
+        eval.end.unwrap(),
+        &eval.universe,
+        eval.benchmark,
+        eval.min_list_days,
+        pn_none_cfg.projection(),
+        &specs,
+        &pn_eq.fold_models,
+        None,
+    )
+    .unwrap();
+    let first_obs = dates[54];
+    assert_ne!(
+        replayed_first_day_base[&first_obs], replayed_first_day_pn[&first_obs],
+        "first OOS day must be post-neutralized (not silently skipped due to missing AdjClose/warmup)"
+    );
+
+    // 3. Test ALL 6 models: single-machine == sharded == predict_on_view_with_progress bit-exact!
+    let make_wf = |linear: Option<LinearTrainParams>, ema: Option<f64>| CombineConfig {
+        train_window: 20,
+        valid_window: 6,
+        retrain_every: 10,
+        label_horizon: 1,
+        embargo_days: Some(2),
+        signal_ema_halflife: ema,
+        post_neutralize: Some(pn_ss.clone()),
+        lgbm: TrainParams {
+            num_boost_round: 6,
+            early_stopping_rounds: 3,
+            min_data_in_leaf: 5,
+            num_threads: 1,
+            ..Default::default()
+        },
+        linear,
+        ..Default::default()
+    };
+    let model_configs: Vec<(&str, CombineConfig)> = vec![
+        (
+            "equal_rank",
+            make_wf(
+                Some(LinearTrainParams {
+                    method: LinearMethod::EqualRank,
+                    ..Default::default()
+                }),
+                None,
+            ),
+        ),
+        (
+            "winsor_zscore",
+            make_wf(
+                Some(LinearTrainParams {
+                    method: LinearMethod::WinsorZscore,
+                    ..Default::default()
+                }),
+                None,
+            ),
+        ),
+        (
+            "ic_ir_linear",
+            make_wf(
+                Some(LinearTrainParams {
+                    method: LinearMethod::IcIrLinear,
+                    ..Default::default()
+                }),
+                Some(2.0),
+            ),
+        ),
+        (
+            "ridge",
+            make_wf(
+                Some(LinearTrainParams {
+                    method: LinearMethod::Regularized,
+                    loss: LinearLoss::Squared,
+                    alpha: 1.0,
+                    ..Default::default()
+                }),
+                None,
+            ),
+        ),
+        (
+            "huber",
+            make_wf(
+                Some(LinearTrainParams {
+                    method: LinearMethod::Regularized,
+                    loss: LinearLoss::Huber,
+                    alpha: 1.0,
+                    ..Default::default()
+                }),
+                None,
+            ),
+        ),
+        ("lgbm", make_wf(None, Some(2.0))),
+    ];
+
+    for (label, cfg) in model_configs {
+        let (_, single) = run_combine_with_extra_options(
+            &mut DataEngine::new(store.clone()),
+            &pure_vol_inputs,
+            &[],
+            &[],
+            0,
+            &eval,
+            &cfg,
+            None,
+            || Ok((Some(1), ())),
+            || false,
+            None,
+            None,
+            CombineRuntimeOptions::default(),
+        )
+        .unwrap();
+
+        // Sharded execution (2 shards when folds >= 2, else 1 shard)
+        let total_folds = single.folds.len();
+        let ranges: Vec<std::ops::Range<usize>> = if total_folds >= 2 {
+            let mid = total_folds / 2;
+            vec![0..mid, mid..total_folds]
+        } else {
+            std::iter::once(0..total_folds).collect()
+        };
+        let mut shard_inputs = Vec::new();
+        for range in ranges {
+            let s = run_combine_shard_with_extra_options(
+                &mut DataEngine::new(store.clone()),
+                &pure_vol_inputs,
+                &[],
+                &[],
+                0,
+                &eval,
+                &cfg,
+                None,
+                range,
+                || Ok((Some(1), ())),
+                || false,
+                None,
+                None,
+                CombineRuntimeOptions::default(),
+            )
+            .unwrap();
+            shard_inputs.push(CombineShardFinalInput {
+                fold_start: s.fold_start,
+                fold_end: s.fold_end,
+                oos_row_start: s.oos_row_start,
+                oos_row_end: s.oos_row_end,
+                securities_count: s.securities_count,
+                folds: s.folds,
+                fold_models: s.fold_models,
+                per_fold_gain: s.per_fold_gain,
+                per_fold_split: s.per_fold_split,
+                oos_raw_signals: s.oos_raw_signals,
+            });
+        }
+        let (_, sharded) = finalize_combine_shards_with_extra(
+            &mut DataEngine::new(store.clone()),
+            &pure_vol_inputs,
+            &[],
+            &[],
+            &eval,
+            &cfg,
+            single.factors.clone(),
+            Vec::new(),
+            shard_inputs,
+            || false,
+        )
+        .unwrap();
+        assert_eq!(
+            serde_json::to_vec(&single.eval.daily).unwrap(),
+            serde_json::to_vec(&sharded.eval.daily).unwrap(),
+            "{label}: sharded vs single mismatch"
+        );
+
+        // Inference replay via predict_on_view_with_progress matches training OOS bit-exact
+        let warmup = combine_inference_warmup_for_projection(
+            &checked,
+            &[],
+            None,
+            cfg.post_neutralize.as_ref(),
+        );
+        assert!(warmup >= 20);
+        let fields = combine_fields_for_projection(&checked, cfg.post_neutralize.as_ref());
+        let mut eng = DataEngine::new(store.clone());
+        let ctx = EvalContext::prepare(&mut eng, &eval, warmup, fields).unwrap();
+        let proj = Projection {
+            preprocess: cfg.effective_preprocess(),
+            sampling: cfg.sampling(),
+            signal_ema_halflife: cfg.signal_ema_halflife,
+            post_neutralize: cfg.post_neutralize.clone(),
+            winsor_clip_sigma: cfg.effective_winsor_clip_sigma(),
+            ts_zscore_col_indices: Vec::new(),
+            ts_norm_window: None,
+        };
+        let replayed = predict_on_view_with_progress(
+            ctx.0,
+            proj,
+            &checked,
+            &single.fold_models,
+            None,
+            Some(1),
+            || false,
+            None,
+        )
+        .unwrap();
+        let mat = signal_matrix(&ctx, replayed);
+        let replayed_eval = ctx
+            .evaluate_signal_matrix(&mat, &single.combo_hash, warmup, &eval)
+            .unwrap();
+        assert_eq!(
+            serde_json::to_vec(&single.eval.daily).unwrap(),
+            serde_json::to_vec(&replayed_eval.daily).unwrap(),
+            "{label}: replay vs training OOS mismatch"
+        );
+    }
+
+    // 4. Strict PIT causal check: tampering prices at row >= 72 must not change signals on <= dates[71]
+    let sig_clean = predict_combo_signals(
+        &mut DataEngine::new(store),
+        dates[55],
+        dates[85],
+        &eval.universe,
+        eval.benchmark,
+        eval.min_list_days,
+        pn_none_cfg.projection(),
+        &specs,
+        &pn_eq.fold_models,
+        None,
+    )
+    .unwrap();
+    let sig_tampered = predict_combo_signals(
+        &mut DataEngine::new(tampered_store),
+        dates[55],
+        dates[85],
+        &eval.universe,
+        eval.benchmark,
+        eval.min_list_days,
+        pn_none_cfg.projection(),
+        &specs,
+        &pn_eq.fold_models,
+        None,
+    )
+    .unwrap();
+    for (&date, clean_row) in sig_clean.range(..=dates[71]) {
+        assert_eq!(
+            clean_row, &sig_tampered[&date],
+            "future price tampering leaked into {date}"
+        );
+    }
+    assert_ne!(sig_clean[&dates[80]], sig_tampered[&dates[80]]);
 }

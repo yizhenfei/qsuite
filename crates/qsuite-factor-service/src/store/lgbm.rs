@@ -406,6 +406,17 @@ fn param_changes(base: &CombineConfig, current: &CombineConfig) -> Vec<CombinePa
             .map_or_else(|| "关闭".into(), |h| h.to_string()),
     );
     compare(
+        "post_neutralize",
+        "组合输出后正交化",
+        base.post_neutralize
+            .as_ref()
+            .map_or_else(|| "关闭".into(), ToString::to_string),
+        current
+            .post_neutralize
+            .as_ref()
+            .map_or_else(|| "关闭".into(), ToString::to_string),
+    );
+    compare(
         "extra_factor_ids",
         "常驻扩展特征",
         base.extra_factor_ids
@@ -666,6 +677,12 @@ impl LgbmFactorSpec {
             })
             .max()
             .unwrap_or(0)
+            .max(
+                self.combine_config
+                    .post_neutralize
+                    .as_ref()
+                    .map_or(0, |p| p.lookback_days),
+            )
     }
     pub fn checked_inputs(&self) -> Result<Vec<qsuite_factor::CheckedFactor>> {
         self.input_factors
@@ -976,5 +993,30 @@ mod tests {
         assert_eq!(find("lgbm.monotone_constraints").after, "[1]");
         assert_eq!(find("monotone_by_factor").before, "关闭");
         assert_eq!(find("monotone_by_factor").after, "{1: 1}");
+
+        let pn_cfg = qsuite_factor_types::combine::PostNeutralizeConfig {
+            style: qsuite_factor_types::combine::PostNeutralizeStyle::Vol,
+            lookback_days: 60,
+            strength: 0.5,
+            controls: qsuite_factor_types::combine::PostNeutralizeControls::SectorSize,
+        };
+        spec.combine_config.ts_zscore_factor_ids = None;
+        spec.combine_config.post_neutralize = Some(pn_cfg.clone());
+        assert_eq!(spec.warmup_days(), 60);
+
+        let with_pn = CombineConfig {
+            post_neutralize: Some(pn_cfg),
+            ..Default::default()
+        };
+        let pn_changes = param_changes(&base, &with_pn);
+        let pn_diff = pn_changes
+            .iter()
+            .find(|c| c.field == "post_neutralize")
+            .unwrap();
+        assert_eq!(pn_diff.before, "关闭");
+        assert_eq!(
+            pn_diff.after,
+            "vol(lookback=60, strength=0.5, controls=sector_size)"
+        );
     }
 }
