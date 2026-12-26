@@ -134,6 +134,48 @@ pub fn combine_inference_warmup_for_projection(
     base_warmup.max(ts_warmup)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CombineWarmupPlan {
+    /// Walk-forward training/validation history days required before `eval_start`.
+    history_days: usize,
+    /// Hard minimum prior rows required before `eval_start`: `factor_warmup + history_days`.
+    /// Excludes `post_neutralize.lookback_days`, since early days with fewer than
+    /// `lookback_days` prior rows gracefully skip `post_neutralize`.
+    required_history: usize,
+    /// Inference/report warmup including `post_neutralize.lookback_days`:
+    /// `max(factor_warmup, post_neutralize.lookback_days)`.
+    inference_warmup: usize,
+    /// Best-effort `DataRequest.warmup_days` to prefetch before `eval_start`:
+    /// `max(required_history, inference_warmup)`.
+    load_warmup: usize,
+}
+
+fn plan_combine_warmup(
+    checked: &[CheckedFactor],
+    ts_cols: &[usize],
+    combine_config: &CombineConfig,
+) -> Result<CombineWarmupPlan, CombineError> {
+    let ts_norm_window = (!ts_cols.is_empty()).then(|| combine_config.resolved_ts_norm_window());
+    let factor_warmup = combine_inference_warmup(checked, ts_cols, ts_norm_window);
+    let inference_warmup = combine_inference_warmup_for_projection(
+        checked,
+        ts_cols,
+        ts_norm_window,
+        combine_config.post_neutralize.as_ref(),
+    );
+    let history_days = combine_config.required_history_days();
+    let required_history = factor_warmup.checked_add(history_days).ok_or_else(|| {
+        CombineError::InvalidConfig("total warmup exceeds the supported range".into())
+    })?;
+    let load_warmup = required_history.max(inference_warmup);
+    Ok(CombineWarmupPlan {
+        history_days,
+        required_history,
+        inference_warmup,
+        load_warmup,
+    })
+}
+
 pub fn resolve_ts_zscore_col_indices(
     factor_ids: &[Option<i64>],
     ts_zscore_factor_ids: Option<&[i64]>,
@@ -1584,22 +1626,13 @@ pub fn prepare_combine_schedule_with_extra(
         .iter()
         .map(|input| check_factor(&input.spec))
         .collect::<Result<Vec<_>, _>>()?;
-    let max_factor_warmup = combine_inference_warmup_for_projection(
-        &checked,
-        &ts_cols,
-        (!ts_cols.is_empty()).then(|| combine_config.resolved_ts_norm_window()),
-        combine_config.post_neutralize.as_ref(),
-    );
-    let history_days = combine_config.required_history_days();
-    let total_warmup = max_factor_warmup.checked_add(history_days).ok_or_else(|| {
-        CombineError::InvalidConfig("total warmup exceeds the supported range".into())
-    })?;
-    let request = eval_config.data_request(total_warmup, FieldSet::new())?;
+    let plan = plan_combine_warmup(&checked, &ts_cols, combine_config)?;
+    let request = eval_config.data_request(plan.load_warmup, FieldSet::new())?;
     let ctx = EvalContext(store.prepare(&request)?);
     let panel = ctx.panel();
-    if panel.eval_start_idx < total_warmup {
+    if panel.eval_start_idx < plan.required_history {
         return Err(CombineError::InsufficientHistory {
-            required: total_warmup,
+            required: plan.required_history,
             available: panel.eval_start_idx,
         });
     }
@@ -1608,6 +1641,7 @@ pub fn prepare_combine_schedule_with_extra(
         return Err(CombineError::Data("market panel has no securities".into()));
     }
     let obs_days = ctx.obs_dates().len();
+    let history_days = plan.history_days;
     let feature_start_idx = panel.eval_start_idx - history_days;
     let dates = &ctx.dates()[feature_start_idx..];
     let total_folds = schedule_with_slices(
@@ -1701,25 +1735,16 @@ pub fn run_combine_shard_with_extra_options<L: CombineThreadLease>(
         .iter()
         .map(|input| check_factor(&input.spec))
         .collect::<Result<Vec<_>, _>>()?;
-    let max_factor_warmup = combine_inference_warmup_for_projection(
-        &checked,
-        &ts_cols,
-        (!ts_cols.is_empty()).then(|| combine_config.resolved_ts_norm_window()),
-        combine_config.post_neutralize.as_ref(),
-    );
-    let history_days = combine_config.required_history_days();
-    let total_warmup = max_factor_warmup.checked_add(history_days).ok_or_else(|| {
-        CombineError::InvalidConfig("total warmup exceeds the supported range".into())
-    })?;
+    let plan = plan_combine_warmup(&checked, &ts_cols, combine_config)?;
     let mut request = eval_config.data_request(
-        total_warmup,
+        plan.load_warmup,
         combine_fields_with_extra(&checked, &[], combine_config),
     )?;
     request
         .sim_context
         .as_mut()
         .expect("evaluation request")
-        .history_days = Some(history_days);
+        .history_days = Some(plan.history_days);
     let ctx = EvalContext(store.prepare(&request)?);
     check_stop()?;
     let (compute_threads, mut lease) = acquire()?;
@@ -1823,20 +1848,18 @@ pub fn finalize_combine_shards_with_extra(
         .iter()
         .map(|input| check_factor(&input.spec))
         .collect::<Result<Vec<_>, _>>()?;
-    let max_factor_warmup = combine_inference_warmup_for_projection(
-        &checked,
-        &ts_cols,
-        (!ts_cols.is_empty()).then(|| combine_config.resolved_ts_norm_window()),
-        combine_config.post_neutralize.as_ref(),
-    );
-    let history_days = combine_config.required_history_days();
-    let total_warmup = max_factor_warmup.checked_add(history_days).ok_or_else(|| {
-        CombineError::InvalidConfig("total warmup exceeds the supported range".into())
-    })?;
-    let request = eval_config.data_request(total_warmup, FieldSet::new())?;
+    let plan = plan_combine_warmup(&checked, &ts_cols, combine_config)?;
+    let request = eval_config.data_request(plan.load_warmup, FieldSet::new())?;
     let ctx = EvalContext(store.prepare(&request)?);
+    if ctx.panel().eval_start_idx < plan.required_history {
+        return Err(CombineError::InsufficientHistory {
+            required: plan.required_history,
+            available: ctx.panel().eval_start_idx,
+        });
+    }
     let n = ctx.panel().securities.len();
     let obs_days = ctx.obs_dates().len();
+    let history_days = plan.history_days;
     let feature_start_idx = ctx.panel().eval_start_idx - history_days;
     let dates = &ctx.dates()[feature_start_idx..];
     let scheduled = schedule_with_slices(
@@ -1958,7 +1981,7 @@ pub fn finalize_combine_shards_with_extra(
     )?;
     check_stop()?;
     let eval =
-        ctx.evaluate_signal_matrix(&oos_signal, &combo_hash, max_factor_warmup, eval_config)?;
+        ctx.evaluate_signal_matrix(&oos_signal, &combo_hash, plan.inference_warmup, eval_config)?;
     let oos_predicted_cells = oos_signal
         .iter()
         .filter(|signal| signal.is_finite())
@@ -2473,15 +2496,9 @@ fn run_folds_inner(
     let check_stop = || check_stop(&stopped);
     check_stop()?;
     let total_feature_count = all_inputs.len();
-    let max_factor_warmup = combine_inference_warmup(
-        &checked,
-        ts_cols,
-        (!ts_cols.is_empty()).then(|| combine_config.resolved_ts_norm_window()),
-    );
-    let history_days = combine_config.required_history_days();
-    let total_warmup = max_factor_warmup.checked_add(history_days).ok_or_else(|| {
-        CombineError::InvalidConfig("total warmup exceeds the supported range".into())
-    })?;
+    let plan = plan_combine_warmup(&checked, ts_cols, combine_config)?;
+    let history_days = plan.history_days;
+    let total_warmup = plan.required_history;
     let explicit_lgbm_threads = combine_config.lgbm.num_threads;
     let threads = compute_threads
         .unwrap_or_else(qsuite_eval::default_compute_threads)
@@ -3148,18 +3165,10 @@ fn run_inner<L: CombineThreadLease>(
         .iter()
         .map(|input| check_factor(&input.spec))
         .collect::<Result<Vec<_>, _>>()?;
-    let max_factor_warmup = combine_inference_warmup_for_projection(
-        &checked,
-        &ts_cols,
-        (!ts_cols.is_empty()).then(|| combine_config.resolved_ts_norm_window()),
-        combine_config.post_neutralize.as_ref(),
-    );
-    let history_days = combine_config.required_history_days();
-    let total_warmup = max_factor_warmup.checked_add(history_days).ok_or_else(|| {
-        CombineError::InvalidConfig("total warmup exceeds the supported range".into())
-    })?;
+    let plan = plan_combine_warmup(&checked, &ts_cols, combine_config)?;
+    let history_days = plan.history_days;
     let mut request = eval_config.data_request(
-        total_warmup,
+        plan.load_warmup,
         combine_fields_with_extra(&checked, &[], combine_config),
     )?;
     request
@@ -3169,8 +3178,14 @@ fn run_inner<L: CombineThreadLease>(
         .history_days = Some(history_days);
     let ctx = EvalContext(store.prepare(&request)?);
     check_stop()?;
+    if ctx.panel().eval_start_idx < plan.required_history {
+        return Err(CombineError::InsufficientHistory {
+            required: plan.required_history,
+            available: ctx.panel().eval_start_idx,
+        });
+    }
     let (compute_threads, mut lease) = acquire()?;
-    let feature_start_idx = ctx.panel().eval_start_idx.saturating_sub(history_days);
+    let feature_start_idx = ctx.panel().eval_start_idx - history_days;
     let dates = &ctx.dates()[feature_start_idx..];
     let total_folds = schedule_with_slices(
         history_days..history_days + ctx.obs_dates().len(),
@@ -3232,7 +3247,7 @@ fn run_inner<L: CombineThreadLease>(
         &ctx,
     )?;
     let eval =
-        ctx.evaluate_signal_matrix(&full_oos, &combo_hash, max_factor_warmup, eval_config)?;
+        ctx.evaluate_signal_matrix(&full_oos, &combo_hash, plan.inference_warmup, eval_config)?;
     let oos_predicted_cells = full_oos.iter().filter(|signal| signal.is_finite()).count();
     Ok((
         out.panel_scope,
@@ -3487,6 +3502,10 @@ pub fn predict_on_view_with_progress(
     mut on_progress: Option<&mut dyn FnMut(usize, usize)>,
 ) -> Result<Signals, CombineError> {
     check_stop(&stopped)?;
+    let projection = preprocess.into();
+    if let Some(pn) = &projection.post_neutralize {
+        pn.validate()?;
+    }
     if checked.len() < 2 || fold_models.is_empty() {
         return Err(CombineError::InvalidConfig(
             "prediction requires two inputs and a fold model".into(),
@@ -3529,7 +3548,6 @@ pub fn predict_on_view_with_progress(
     let threads = compute_threads
         .unwrap_or_else(qsuite_eval::default_compute_threads)
         .max(1);
-    let projection = preprocess.into();
     let pool = view.sample_pool(projection.sampling, false)?;
     let mut features = Features::new_with_ts_cols(
         panel,

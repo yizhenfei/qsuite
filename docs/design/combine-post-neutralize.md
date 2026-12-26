@@ -18,7 +18,7 @@
 | --- | --- | --- |
 | **业务语义闭环** | 直接作用于组合输出的 `obs.signal`，同步降低 `report.research.corr_vol`、对齐 `qsuite-eval` 模拟与 `qsuite-backtest` 策略信号。 | `report.research.corr_vol` 定义在原始未中性化 `obs.signal` 上（[size-neutralization.md](size-neutralization.md#37-原始风格诊断保留)），且 `qsuite-backtest` 不执行 `NeutralizeMode`；无法直接压降报告 `corr_vol` 或保护回测持仓。 |
 | **可控强度与窗口** | 支持连续收缩强度 $\lambda \in (0, 1]$ 与窗口 `lookback_days ∈ 5..=250`，温和控拥挤而不强行归零。 | 枚举写死 $\lambda = 1.0$ 硬剥离与固定窗口，容易过度扼杀低波 Alpha。 |
-| **数据库与缓存影响** | **零 SQLite 迁移**（复用 `combine_config_json`）、**零 `eval_v4` / `fp_v2` / `panel_v2` 缓存失效**，既有 `sector_size` 课题、因子库与指纹 100% 复用。 | 须触发 `factor` Schema 迁移重建 `mining_arenas` 表与 7 个触发器；全库评测与排斥圈指纹失效；已有课题不可原地切换。 |
+| **数据库与缓存影响** | **零 SQLite 迁移**（复用 `combine_config_json`）、**零 `eval_v4` / `fp_v2` / `panel_v3` 缓存失效**，既有 `sector_size` 课题、因子库与指纹 100% 复用。 | 须触发 `factor` Schema 迁移重建 `mining_arenas` 表与 7 个触发器；全库评测与排斥圈指纹失效；已有课题不可原地切换。 |
 | **模型覆盖与兼容性** | 100% 覆盖全部 6 种组合模型（`equal_rank` / `winsor_zscore` / `ic_ir_linear` / `ridge` / `huber` / `lgbm`）；`post_neutralize: None` 时历史配置、序列化与 `combo_hash` 逐字节不变。 | 仅影响评测模拟器，且须改动 `EvalConfig`、`MineEvalConfig`、`GruTrainConfig`、靶场与前端大量表单。 |
 
 ### 1.3 为何在 `controls` 默认引入 `sector_size` 协变量正交？
@@ -128,7 +128,7 @@ pub struct PostNeutralizeConfig {
      $$r_{d, i} = \frac{\text{AdjClose}_{d, i}}{\text{AdjClose}_{d-1, i}} - 1, \qquad d \in [\text{abs\_row} - L + 1,\; \text{abs\_row}]$$
      若窗口内任一日 `AdjClose <= 0` 或非有限值，则股票 $i$ 当日波动率视为缺失（不补零、不缩窗），不进入拟合子集 $I_{\text{valid}}$。
    - 使用 Welford 在线算法求无偏样本标准差 $\sigma_i = \sqrt{M_2 / (L - 1)}$；仅保留 `sigma_i.is_finite() && sigma_i > 1e-12` 且 `fused_row[i].is_finite()` 的股票；
-   - 当 `controls == SectorSize` 时，拟合子集 $I_{\text{valid}}$ 额外要求 `circ_cap[abs_row, i]` 有限且 `> 0.0`（与 `qsuite-eval::neutralize` 保持同源）；
+   - 当 `controls == SectorSize` 时，拟合子集 $I_{\text{valid}}$ 额外要求行业归属有效（`panel.sector_group[abs_row, i] != MISSING_GROUP`）且流通市值 `circ_cap[abs_row, i]` 有限且 `> 0.0`（缺失行业或市值的股票不进入拟合子集，保持其原始信号不变、不被置 `NaN` 截断）；
    - 若 $|I_{\text{valid}}| < 30$，当日安全跳过不修改 `fused_row`（绝不将缺失波动率或市值的股票置 `NaN` 截断）。
 2. **对数波动率变换、MAD 缩尾与标准化**：
    - 取 $x_i = \ln(\sigma_i)$（$i \in I_{\text{valid}}$），执行 MAD($k=5$) 双边缩尾（$\text{MAD} \le 10^{-12}$ 时回退 1%/99% 线性分位数缩尾；若退化为常数则跳过当日），再经 `standardize_moments` / `apply_standardize` 标准化为 $z^{\text{vol}}_i$（标准差 $\le 10^{-12}$ 时跳过当日）。
@@ -145,6 +145,7 @@ pub struct PostNeutralizeConfig {
      $$\hat{\beta} = \frac{\sum_{i \in I_{\text{valid}}} s^{\text{win}}_i \cdot v_{\perp, i}}{\sum_{i \in I_{\text{valid}}} v_{\perp, i}^2}$$
    - 仅对 $i \in I_{\text{valid}}$ 更新信号，其余有限股票保持原值不动：
      $$s'_i = s_i - \lambda \cdot \hat{\beta} \cdot v_{\perp, i}, \qquad \lambda = \text{strength} \in (0, 1]$$
+   - **口径说明**：`strength` 收缩的是「受控风格偏回归斜率」，与逐日 Spearman 秩相关 `corr_vol` 呈平滑单调压降关系（而非按比例直接缩放逐日 `corr_vol`）；不同 `controls` 与因子池下达成目标 `|corr_vol|` 对应的推荐 `strength` 应由样本内实证选定，不承诺任意档位在任意交易日绝对值均 `<= 0.25`。
 
 ---
 
@@ -152,6 +153,6 @@ pub struct PostNeutralizeConfig {
 
 1. **字段与预热补齐**：
    - `combine_fields_for_projection`（及 `combine_fields_with_extra`）：启用 `post_neutralize` 时自动加入 `BuiltinField::AdjClose`，当 `controls == SectorSize` 时同步加入 `BuiltinField::CircCap`（`panel.sector_group` 属 `PartitionBase` 始终常驻）；
-   - `combine_inference_warmup` 与 `LgbmFactorSpec::warmup_days`：取 `max(existing_warmup, lookback_days)`，确保训练 OOS、Holdout、回测与导出首日即具备完整 `L` 日波动率窗口。
+   - **硬准入与尽力预取解耦**：训练/预调度/分片/汇总统一以 `required_history = factor_warmup + history_days` 作为硬历史准入门槛，以 `load_warmup = max(required_history, lookback_days)` 向 `DataEngine` 尽力预取前导行情；当可用历史介于 `[required_history, load_warmup)` 时不拒绝任务，前导不足 `L` 日的早期 OOS 日按第 4 节规则优雅跳过后正交、累计满 `L` 日后自然生效；推理与评估侧通过 `combine_inference_warmup_for_projection` / `LgbmFactorSpec::warmup_days` 取 `max(existing_warmup, lookback_days)` 尽力预取。
 2. **`GET /api/capabilities` 透出 `"combine"` 能力段**：
    - 在 `crates/qsuite-research/src/capabilities.rs` 新增 `CombineCapabilities` 与 `build_combine_capabilities_for_market(market: Option<MarketDomain>)`，在 `bins/qsuited/src/http/research.rs` 返回顶层 `"combine"` 字段，动态引用 `COMBINE_CONFIG_FIELDS` 并完整声明 `post_neutralize` 参数契约与合法区间。

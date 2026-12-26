@@ -185,6 +185,9 @@ pub fn evaluate_archived_lgbm_factor(
     config: &EvalConfig,
     factor: &FactorRecord,
 ) -> Result<FactorEvalReport> {
+    if let Some(pn) = &spec.combine_config.post_neutralize {
+        pn.validate().map_err(invalid)?;
+    }
     let mut checked = spec.checked_inputs()?;
     let seen_ids: std::collections::BTreeSet<i64> =
         spec.input_factors.iter().filter_map(|f| f.id).collect();
@@ -776,6 +779,9 @@ pub fn lgbm_eval_request_for_model(
     eval_template: EvalConfig,
     blobs_dir: &Path,
 ) -> Result<ComputeRequest> {
+    if let Some(pn) = &combine_config.post_neutralize {
+        pn.validate().map_err(invalid)?;
+    }
     let blobs = read_blob(blobs_dir, &model_blob_sha256)?;
     let model_sha256 = model_blob_sha256.to_ascii_lowercase();
     qsuite_worker_proto::verify_blob_sha256(&blobs, &model_sha256).map_err(combine_error)?;

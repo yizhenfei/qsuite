@@ -4438,6 +4438,53 @@ fn rolling_continuation_inherits_post_neutralize_and_preserves_segment1() {
         }
         other => panic!("expected Combine source spec, got {other:?}"),
     }
+
+    // lgbm_eval_request_for_model & evaluate_archived_lgbm_factor must reject invalid post_neutralize upfront.
+    let mut bad_cfg = seg1_spec_after.combine_config.clone();
+    bad_cfg.post_neutralize = Some(PostNeutralizeConfig {
+        style: PostNeutralizeStyle::Vol,
+        lookback_days: 20,
+        strength: 0.0,
+        controls: PostNeutralizeControls::SectorSize,
+    });
+    assert!(
+        crate::combine::lgbm_eval_request_for_model(
+            seg1_spec_after.input_factors.clone(),
+            seg1_spec_after.extra_factors.clone(),
+            seg1_spec_after.model_blob_sha256.clone(),
+            bad_cfg.clone(),
+            vec![],
+            "hash".into(),
+            EvalConfig::new(dates[0]),
+            &blobs_dir,
+        )
+        .is_err()
+    );
+    let mut bad_spec = seg1_spec_after.clone();
+    bad_spec.combine_config = bad_cfg;
+    let factor_rec = f
+        .store
+        .get_factor_detail_in_study(Some(study.id), &fid.to_string())
+        .unwrap()
+        .factor;
+    let mut eval_check = EvalConfig::new(dates[40]);
+    eval_check.end = Some(dates[50]);
+    eval_check.universe = UniverseSpec::AllStock;
+    eval_check.neutralize = Some(NeutralizeMode::SectorSize);
+    eval_check.min_list_days = 0;
+    let ctx_check =
+        EvalContext::prepare(&mut data, &eval_check, 0, qsuite_factor::FieldSet::new()).unwrap();
+    assert!(
+        crate::combine::evaluate_archived_lgbm_factor(
+            &bad_spec,
+            &blobs_dir,
+            None,
+            &ctx_check,
+            &eval_check,
+            &factor_rec,
+        )
+        .is_err()
+    );
 }
 
 mod gp;

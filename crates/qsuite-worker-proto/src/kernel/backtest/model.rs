@@ -1,7 +1,7 @@
 use super::super::backtest_cache::CombineSource;
 use super::*;
 use qsuite_eval::UniverseSpec;
-use qsuite_factor_types::combine::{CombineModelKind, FeaturePreprocess, decode_fold_models_blob};
+use qsuite_factor_types::combine::{CombineModelKind, decode_fold_models_blob};
 
 pub(super) struct ModelContext<'a> {
     pub cache: &'a Arc<BacktestSignalCache>,
@@ -82,18 +82,9 @@ impl ModelContext<'_> {
                 model_sha256,
                 model_blob,
             } => {
+                source.validate_combine_projection()?;
                 let model_bytes = model_blob.bytes(self.attachments)?;
                 verify_blob_sha256(model_bytes, model_sha256)?;
-                if *preprocess == FeaturePreprocess::TsZscore
-                    || [signal_ema_halflife, winsor_clip_sigma]
-                        .into_iter()
-                        .any(|v| v.is_some_and(|x| !x.is_finite() || x <= 0.0))
-                    || post_neutralize
-                        .as_ref()
-                        .is_some_and(|p| p.validate().is_err())
-                {
-                    return Err(ProtoError::Invalid("invalid combine projection"));
-                }
                 let identity = CombineSource {
                     model_kind: *model_kind,
                     preprocess: *preprocess,

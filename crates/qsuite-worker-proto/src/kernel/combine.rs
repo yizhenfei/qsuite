@@ -403,6 +403,8 @@ impl KernelSession<'_> {
         req: EvalCombineRequest,
         stop: &AtomicBool,
     ) -> Result<EvalCombineOutput, ProtoError> {
+        check_stop(stop)?;
+        req.validate_projection()?;
         let model_bytes = req.model_blob.bytes(&req.blobs)?;
         verify_blob_sha256(model_bytes, &req.model_sha256)?;
         let fold_models = qsuite_factor_types::combine::decode_fold_models_blob(model_bytes)
@@ -426,13 +428,6 @@ impl KernelSession<'_> {
             req.segment_end,
             req.eval_template,
         )?;
-        if req
-            .post_neutralize
-            .as_ref()
-            .is_some_and(|p| p.validate().is_err())
-        {
-            return Err(ProtoError::Invalid("invalid combine post_neutralize"));
-        }
         let checked = unify_checked_inputs(&req.inputs, &req.extra_inputs)?;
         let warmup = combine_inference_warmup_for_projection(
             &checked,

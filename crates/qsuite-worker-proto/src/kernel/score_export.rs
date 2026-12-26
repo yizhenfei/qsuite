@@ -196,6 +196,7 @@ impl KernelSession<'_> {
         enforce_budget: impl Fn(),
     ) -> Result<ComputeResponse, ProtoError> {
         check_stop(stop)?;
+        req.source.validate_combine_projection()?;
         if !(1..=500).contains(&req.top_k) {
             return Err(ProtoError::Invalid("top_k must be in 1..=500"));
         }
@@ -1240,7 +1241,7 @@ mod tests {
                 preprocess: cfg.effective_preprocess(),
                 sampling: cfg.sampling(),
                 signal_ema_halflife: cfg.signal_ema_halflife,
-                post_neutralize: Some(pn),
+                post_neutralize: Some(pn.clone()),
                 winsor_clip_sigma: cfg.effective_winsor_clip_sigma(),
                 train_universe: eval.universe.clone(),
                 train_benchmark: eval.resolved_benchmark(),
@@ -1344,5 +1345,126 @@ mod tests {
         }
         assert!(seen > 0);
         assert_eq!(seen, direct_map.len());
+
+        // Invalid post_neutralize values must be rejected upfront in both EvalCombine and ExportScores.
+        let mut session = KernelSession {
+            lgbm_library_path: None,
+            crypto_store: None,
+            data: &mut engine,
+            pool: &pool,
+            broker: None,
+            panel_cache: &panel_cache,
+            stash: &stash,
+            curation: &curation,
+            scratch: None,
+            combine_memory_limit_bytes: None,
+            gru_memory_limit_bytes: None,
+        };
+        let invalid_pns = [
+            PostNeutralizeConfig {
+                strength: 0.0,
+                ..pn.clone()
+            },
+            PostNeutralizeConfig {
+                strength: -0.1,
+                ..pn.clone()
+            },
+            PostNeutralizeConfig {
+                strength: 1.1,
+                ..pn.clone()
+            },
+            PostNeutralizeConfig {
+                strength: f64::NAN,
+                ..pn.clone()
+            },
+            PostNeutralizeConfig {
+                strength: f64::INFINITY,
+                ..pn.clone()
+            },
+            PostNeutralizeConfig {
+                lookback_days: 4,
+                ..pn.clone()
+            },
+            PostNeutralizeConfig {
+                lookback_days: 251,
+                ..pn
+            },
+        ];
+        for bad_pn in invalid_pns {
+            let bad_eval = EvalCombineRequest {
+                segment_start: eval.start,
+                segment_end: eval.end,
+                eval_template: eval.clone(),
+                factor_expr_hash: ran.report.combo_hash.clone(),
+                model_kind: cfg.model_kind(),
+                preprocess: cfg.effective_preprocess(),
+                sampling: cfg.sampling(),
+                signal_ema_halflife: cfg.signal_ema_halflife,
+                post_neutralize: Some(bad_pn.clone()),
+                winsor_clip_sigma: cfg.effective_winsor_clip_sigma(),
+                ts_norm_window: None,
+                ts_zscore_col_indices: vec![],
+                inputs: pure_inputs.clone(),
+                extra_inputs: vec![],
+                fold_count: Some(ran.fold_summaries.len()),
+                model_sha256: ran.model_sha256.clone(),
+                model_blob: ran.model_blob,
+                blobs: ran.blobs.clone(),
+            };
+            assert!(
+                matches!(
+                    session.eval_combine(bad_eval, &stop),
+                    Err(ProtoError::Invalid("invalid combine projection"))
+                ),
+                "eval_combine must reject {bad_pn:?}"
+            );
+
+            let bad_export = ExportFactorScoresRequest {
+                blobs: ran.blobs.clone(),
+                market_manifest: manifest_id.as_str().to_owned(),
+                window_start: eval.start,
+                window_end: eval.end.unwrap(),
+                export_start: eval.start,
+                export_end: eval.end.unwrap(),
+                study_universe: eval.universe.clone(),
+                study_benchmark: eval.benchmark,
+                study_min_list_days: eval.min_list_days,
+                source: WireFactorSource::Combine {
+                    model_kind: cfg.model_kind(),
+                    preprocess: cfg.effective_preprocess(),
+                    sampling: cfg.sampling(),
+                    signal_ema_halflife: cfg.signal_ema_halflife,
+                    post_neutralize: Some(bad_pn.clone()),
+                    winsor_clip_sigma: cfg.effective_winsor_clip_sigma(),
+                    train_universe: eval.universe.clone(),
+                    train_benchmark: eval.resolved_benchmark(),
+                    train_min_list_days: eval.min_list_days,
+                    input_exprs: input_exprs.clone(),
+                    extra_exprs: vec![],
+                    ts_norm_window: None,
+                    ts_zscore_col_indices: vec![],
+                    model_sha256: ran.model_sha256.clone(),
+                    model_blob: ran.model_blob,
+                },
+                top_k: 50,
+                bottom_k: 50,
+                format: ExportScoreFormat::Csv,
+            };
+            assert!(
+                matches!(
+                    session.export_factor_scores(
+                        bad_export,
+                        &stop,
+                        None,
+                        &signal_cache,
+                        None,
+                        10,
+                        || {}
+                    ),
+                    Err(ProtoError::Invalid("invalid combine projection"))
+                ),
+                "export_factor_scores must reject {bad_pn:?}"
+            );
+        }
     }
 }

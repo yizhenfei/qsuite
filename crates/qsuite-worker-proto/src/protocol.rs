@@ -927,6 +927,22 @@ pub struct EvalCombineRequest {
     #[serde(skip)]
     pub blobs: Vec<u8>,
 }
+impl EvalCombineRequest {
+    pub fn validate_projection(&self) -> Result<(), ProtoError> {
+        if self.preprocess == qsuite_combine::FeaturePreprocess::TsZscore
+            || [self.signal_ema_halflife, self.winsor_clip_sigma]
+                .into_iter()
+                .any(|v| v.is_some_and(|x| !x.is_finite() || x <= 0.0))
+            || self
+                .post_neutralize
+                .as_ref()
+                .is_some_and(|p| p.validate().is_err())
+        {
+            return Err(ProtoError::Invalid("invalid combine projection"));
+        }
+        Ok(())
+    }
+}
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EvalCombineOutput {
     pub panel_scope: String,
@@ -1824,6 +1840,28 @@ pub enum WireFactorSource {
         model_sha256: String,
         model_blob: BlobRef,
     },
+}
+impl WireFactorSource {
+    pub fn validate_combine_projection(&self) -> Result<(), ProtoError> {
+        if let Self::Combine {
+            preprocess,
+            signal_ema_halflife,
+            post_neutralize,
+            winsor_clip_sigma,
+            ..
+        } = self
+            && (*preprocess == FeaturePreprocess::TsZscore
+                || [signal_ema_halflife, winsor_clip_sigma]
+                    .into_iter()
+                    .any(|v| v.is_some_and(|x| !x.is_finite() || x <= 0.0))
+                || post_neutralize
+                    .as_ref()
+                    .is_some_and(|p| p.validate().is_err()))
+        {
+            return Err(ProtoError::Invalid("invalid combine projection"));
+        }
+        Ok(())
+    }
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WireBacktestFactor {

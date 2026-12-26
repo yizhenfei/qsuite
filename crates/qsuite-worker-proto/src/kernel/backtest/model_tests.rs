@@ -676,3 +676,66 @@ pub(super) fn check_mounted_request(mut req: RunBacktestRequest) {
     kernel.enforce_shared_cache_budget(0);
     assert!(kernel.signal_cache.is_empty());
 }
+
+#[test]
+fn resolve_rejects_invalid_combine_post_neutralize() {
+    use qsuite_factor_types::combine::{
+        PostNeutralizeConfig, PostNeutralizeControls, PostNeutralizeStyle,
+    };
+
+    let fixture = Fixture::new();
+    let (base_source, bytes) = fixture.start_invariant_linear(None);
+    let cache = Arc::default();
+    let valid = PostNeutralizeConfig {
+        style: PostNeutralizeStyle::Vol,
+        lookback_days: 20,
+        strength: 0.5,
+        controls: PostNeutralizeControls::SectorSize,
+    };
+    for bad in [
+        PostNeutralizeConfig {
+            strength: 0.0,
+            ..valid.clone()
+        },
+        PostNeutralizeConfig {
+            strength: -0.1,
+            ..valid.clone()
+        },
+        PostNeutralizeConfig {
+            strength: 1.1,
+            ..valid.clone()
+        },
+        PostNeutralizeConfig {
+            strength: f64::NAN,
+            ..valid.clone()
+        },
+        PostNeutralizeConfig {
+            strength: f64::INFINITY,
+            ..valid.clone()
+        },
+        PostNeutralizeConfig {
+            lookback_days: 4,
+            ..valid.clone()
+        },
+        PostNeutralizeConfig {
+            lookback_days: 251,
+            ..valid
+        },
+    ] {
+        let mut src = base_source.clone();
+        if let WireFactorSource::Combine {
+            post_neutralize, ..
+        } = &mut src
+        {
+            *post_neutralize = Some(bad.clone());
+        }
+        let err = fixture
+            .resolve(&cache, &src, &bytes, (15, 41))
+            .expect_err(&format!("resolve must reject {bad:?}"));
+        assert!(
+            matches!(err, ProtoError::Invalid("invalid combine projection")),
+            "expected invalid combine projection for {bad:?}, got {err:?}"
+        );
+    }
+    assert!(cache.is_empty());
+}

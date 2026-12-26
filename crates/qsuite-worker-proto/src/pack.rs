@@ -45,6 +45,16 @@ pub fn pack_wire_factor_source(
             model_blob_sha256,
             ..
         } => {
+            if preprocess == qsuite_factor_types::combine::FeaturePreprocess::TsZscore
+                || [signal_ema_halflife, winsor_clip_sigma]
+                    .into_iter()
+                    .any(|v| v.is_some_and(|x| !x.is_finite() || x <= 0.0))
+                || post_neutralize
+                    .as_ref()
+                    .is_some_and(|p| p.validate().is_err())
+            {
+                return Err(ProtoError::Invalid("invalid combine projection"));
+            }
             let model_sha256 = model_blob_sha256.into_inner();
             let model_blob = attachments.attach_from_blobs_dir(blobs_dir, &model_sha256)?;
             Ok(WireFactorSource::Combine {
@@ -299,6 +309,78 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(ok_combine, WireFactorSource::Combine { .. }));
+
+        // Invalid post_neutralize must be rejected before reading/attaching blobs.
+        for bad_pn in [
+            qsuite_factor_types::combine::PostNeutralizeConfig {
+                style: qsuite_factor_types::combine::PostNeutralizeStyle::Vol,
+                lookback_days: 20,
+                strength: 0.0,
+                controls: qsuite_factor_types::combine::PostNeutralizeControls::SectorSize,
+            },
+            qsuite_factor_types::combine::PostNeutralizeConfig {
+                style: qsuite_factor_types::combine::PostNeutralizeStyle::Vol,
+                lookback_days: 20,
+                strength: -0.1,
+                controls: qsuite_factor_types::combine::PostNeutralizeControls::SectorSize,
+            },
+            qsuite_factor_types::combine::PostNeutralizeConfig {
+                style: qsuite_factor_types::combine::PostNeutralizeStyle::Vol,
+                lookback_days: 20,
+                strength: 1.1,
+                controls: qsuite_factor_types::combine::PostNeutralizeControls::SectorSize,
+            },
+            qsuite_factor_types::combine::PostNeutralizeConfig {
+                style: qsuite_factor_types::combine::PostNeutralizeStyle::Vol,
+                lookback_days: 20,
+                strength: f64::NAN,
+                controls: qsuite_factor_types::combine::PostNeutralizeControls::SectorSize,
+            },
+            qsuite_factor_types::combine::PostNeutralizeConfig {
+                style: qsuite_factor_types::combine::PostNeutralizeStyle::Vol,
+                lookback_days: 20,
+                strength: f64::INFINITY,
+                controls: qsuite_factor_types::combine::PostNeutralizeControls::SectorSize,
+            },
+            qsuite_factor_types::combine::PostNeutralizeConfig {
+                style: qsuite_factor_types::combine::PostNeutralizeStyle::Vol,
+                lookback_days: 4,
+                strength: 0.5,
+                controls: qsuite_factor_types::combine::PostNeutralizeControls::SectorSize,
+            },
+            qsuite_factor_types::combine::PostNeutralizeConfig {
+                style: qsuite_factor_types::combine::PostNeutralizeStyle::Vol,
+                lookback_days: 251,
+                strength: 0.5,
+                controls: qsuite_factor_types::combine::PostNeutralizeControls::SectorSize,
+            },
+        ] {
+            let err = pack_wire_factor_source(
+                FactorSourceSpec::Combine {
+                    factor_id: 5,
+                    model_kind: qsuite_factor_types::combine::CombineModelKind::Linear,
+                    preprocess: qsuite_factor_types::combine::FeaturePreprocess::None,
+                    sampling: Default::default(),
+                    signal_ema_halflife: None,
+                    post_neutralize: Some(bad_pn),
+                    winsor_clip_sigma: None,
+                    train_universe: qsuite_factor_types::eval::UniverseSpec::AllStock,
+                    train_benchmark: "000300.SH".parse().unwrap(),
+                    train_min_list_days: 60,
+                    input_exprs: Vec::new(),
+                    extra_exprs: Vec::new(),
+                    ts_norm_window: None,
+                    ts_zscore_col_indices: Vec::new(),
+                    model_blob_sha256: dummy_sha.clone(),
+                },
+                dir.path(),
+                &mut attachments,
+            );
+            assert!(matches!(
+                err,
+                Err(ProtoError::Invalid("invalid combine projection"))
+            ));
+        }
         let ok_gru = pack_wire_factor_source(
             FactorSourceSpec::Gru {
                 factor_id: 6,

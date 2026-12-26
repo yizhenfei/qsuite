@@ -2019,3 +2019,660 @@ fn post_neutralize_all_models_sharded_replay_warmup_and_hash_parity() {
     }
     assert_ne!(sig_clean[&dates[80]], sig_tampered[&dates[80]]);
 }
+
+fn build_post_neutralize_fixture(
+    width: u32,
+    days: i32,
+) -> (
+    tempfile::TempDir,
+    qsuite_store::DataStore,
+    Vec<qsuite_core::TradeDate>,
+) {
+    use qsuite_core::{
+        Board, DailyBar, Decimal, IndexConstituent, IndexDailyBar, RiskStatus, SecurityIndustry,
+        SecurityInfo, ShareCapital, TradeDate, TradeStatus, TradingCalendar,
+    };
+    use qsuite_store::DataStore;
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = DataStore::new(dir.path());
+    let first = TradeDate::from_ymd(1990, 12, 19)
+        .unwrap()
+        .days_since_epoch();
+    let dates: Vec<_> = (0..days)
+        .map(|i| TradeDate::from_days_since_epoch(first + i + (i + 2) / 5 * 2).unwrap())
+        .collect();
+    let index = "000300.SH".parse().unwrap();
+    let mut securities = vec![SecurityInfo::index(index, "Bench", dates[0], None).unwrap()];
+    let index_bars: Vec<_> = dates
+        .iter()
+        .enumerate()
+        .map(|(row, &date)| {
+            let p = Decimal::from(1000 + row as i32);
+            IndexDailyBar::new(index, date, p, p, p, p, p, 100, p).unwrap()
+        })
+        .collect();
+    let mut bars = BTreeMap::<_, Vec<_>>::new();
+    let mut members = Vec::new();
+    let mut industries = Vec::new();
+    let mut capitals = Vec::new();
+    let sector_names = ["银行", "电子", "医药", "化工", "机械"];
+    for col in 0..width {
+        let id = format!("6000{col:02}.SH").parse().unwrap();
+        securities.push(SecurityInfo::stock(id, Board::Main, "Stock", dates[0], None).unwrap());
+        members.push(IndexConstituent::new(index, id, dates[0], None).unwrap());
+        let sec = sector_names[(col % 5) as usize];
+        industries.push(SecurityIndustry {
+            security_id: id,
+            in_date: dates[0],
+            out_date: None,
+            sector: sec.into(),
+            industry: format!("{sec}细分"),
+            subindustry: format!("{sec}三级"),
+        });
+        capitals.push(ShareCapital {
+            security_id: id,
+            change_date: dates[0],
+            total_shares: 1_000_000_000 + i64::from(width - col) * 50_000_000,
+            circulating_shares: 800_000_000 + i64::from(width - col) * 40_000_000,
+        });
+        let base_vol = 0.008 + 0.0012 * f64::from(col);
+        let mut px = 20.0_f64 + f64::from(col % 7);
+        for (row, &date) in dates.iter().enumerate() {
+            let sign = if (row + col as usize).is_multiple_of(2) {
+                1.0
+            } else {
+                -1.0
+            };
+            let ret = sign * base_vol * if row.is_multiple_of(3) { 0.6 } else { 1.0 };
+            px = (px * (1.0 + ret)).max(1.0);
+            let close_dec = Decimal::new((px * 100.0).round() as i64, 2);
+            let open_dec = Decimal::new(((px * 0.999) * 100.0).round() as i64, 2);
+            let orth = ((col * 17 + row as u32 * 7) % width) as i64;
+            let vol_qty =
+                10_000_i64 + i64::from(width - col) * 450 + orth * 420 + (row as i64 * 17 % 200);
+            let amt_val =
+                vol_qty * (100 + i64::from(width - col) * 4 + orth * 5 + ((row as i64 * 7) % 13));
+            bars.entry(date.year()).or_default().push(DailyBar {
+                security_id: id,
+                trade_date: date,
+                open: open_dec,
+                high: close_dec.max(open_dec),
+                low: close_dec.min(open_dec),
+                close: close_dec,
+                pre_close: open_dec,
+                volume: vol_qty,
+                amount: Decimal::from(amt_val),
+                has_price_limit: false,
+                limit_up: Decimal::ZERO,
+                limit_down: Decimal::ZERO,
+                trade_status: TradeStatus::Trading,
+                risk_status: RiskStatus::Normal,
+            });
+        }
+    }
+    store
+        .publish_trading_calendar(&TradingCalendar::new(dates.clone()).unwrap())
+        .unwrap();
+    securities.sort_by_key(|s| s.security_id);
+    store.publish_security_info(&securities).unwrap();
+    store.publish_index_tables(&index_bars, &members).unwrap();
+    store.publish_security_industry(&industries).unwrap();
+    store.publish_share_capital(&capitals).unwrap();
+    store.publish_market_tables(&[], &bars, true).unwrap();
+    (dir, store, dates)
+}
+
+#[test]
+fn short_history_post_neutralize_unifies_prepare_single_sharded_and_replay() {
+    use qsuite_combine::{
+        CombineConfig, CombineError, CombineInputFactor, CombineRuntimeOptions,
+        CombineShardFinalInput, LinearLoss, LinearMethod, LinearTrainParams, PostNeutralizeConfig,
+        PostNeutralizeControls, PostNeutralizeStyle, combine_fields_for_projection,
+        combine_inference_warmup_for_projection, finalize_combine_shards_with_extra,
+        predict_on_view_with_progress, prepare_combine_schedule,
+        run_combine_shard_with_extra_options, run_combine_with_extra_options, signal_matrix,
+    };
+    use qsuite_data_engine::DataEngine;
+    use qsuite_eval::{EvalConfig, EvalContext, NeutralizeMode, UniverseSpec};
+    use qsuite_factor::{FactorSpec, check_factor};
+
+    let (_dir, store, dates) = build_post_neutralize_fixture(48, 85);
+    let pure_vol_inputs = [
+        CombineInputFactor {
+            id: Some(11),
+            name: "PureVolA".into(),
+            spec: FactorSpec::parse_toml("[steps]\noutput = 'volume'").unwrap(),
+        },
+        CombineInputFactor {
+            id: Some(12),
+            name: "PureAmtA".into(),
+            spec: FactorSpec::parse_toml("[steps]\noutput = 'amount'").unwrap(),
+        },
+    ];
+    let checked: Vec<_> = pure_vol_inputs
+        .iter()
+        .map(|f| check_factor(&f.spec).unwrap())
+        .collect();
+    let pn = PostNeutralizeConfig {
+        style: PostNeutralizeStyle::Vol,
+        lookback_days: 20,
+        strength: 0.75,
+        controls: PostNeutralizeControls::SectorSize,
+    };
+
+    // Case 1: EqualRank (history_days = 0), L = 20, available prior history = 19 days.
+    // eval.start = dates[20] => first obs date = dates[19] (19 prior days < 20).
+    let mut eval_eq = EvalConfig::new(dates[20]);
+    eval_eq.end = Some(dates[55]);
+    eval_eq.universe = UniverseSpec::AllStock;
+    eval_eq.neutralize = Some(NeutralizeMode::SectorSize);
+    eval_eq.min_list_days = 0;
+    eval_eq.decay = 0;
+
+    let eq_base_cfg = CombineConfig {
+        retrain_every: 5,
+        linear: Some(LinearTrainParams {
+            method: LinearMethod::EqualRank,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let mut eq_pn_cfg = eq_base_cfg.clone();
+    eq_pn_cfg.post_neutralize = Some(pn.clone());
+
+    let prep_eq = prepare_combine_schedule(
+        &mut DataEngine::new(store.clone()),
+        &pure_vol_inputs,
+        &eval_eq,
+        &eq_pn_cfg,
+    )
+    .expect("EqualRank with 19d history and L=20 must pass prepare_combine_schedule");
+
+    let (_, eq_base) = run_combine_with_extra_options(
+        &mut DataEngine::new(store.clone()),
+        &pure_vol_inputs,
+        &[],
+        &[],
+        0,
+        &eval_eq,
+        &eq_base_cfg,
+        None,
+        || Ok((Some(1), ())),
+        || false,
+        None,
+        None,
+        CombineRuntimeOptions::default(),
+    )
+    .unwrap();
+    let (_, eq_single) = run_combine_with_extra_options(
+        &mut DataEngine::new(store.clone()),
+        &pure_vol_inputs,
+        &[],
+        &[],
+        0,
+        &eval_eq,
+        &eq_pn_cfg,
+        None,
+        || Ok((Some(1), ())),
+        || false,
+        None,
+        None,
+        CombineRuntimeOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(prep_eq.total_folds, eq_single.folds.len());
+    assert_eq!(prep_eq.obs_days, 35);
+    assert_eq!(eq_single.oos_predicted_cells, 48 * 35);
+
+    // Sharded execution matches single-machine bit-exact on short history.
+    let ranges: Vec<std::ops::Range<usize>> = if eq_single.folds.len() >= 2 {
+        let mid = eq_single.folds.len() / 2;
+        vec![0..mid, mid..eq_single.folds.len()]
+    } else {
+        std::iter::once(0..eq_single.folds.len()).collect()
+    };
+    let mut shards = Vec::new();
+    for range in ranges {
+        let s = run_combine_shard_with_extra_options(
+            &mut DataEngine::new(store.clone()),
+            &pure_vol_inputs,
+            &[],
+            &[],
+            0,
+            &eval_eq,
+            &eq_pn_cfg,
+            None,
+            range,
+            || Ok((Some(1), ())),
+            || false,
+            None,
+            None,
+            CombineRuntimeOptions::default(),
+        )
+        .unwrap();
+        shards.push(CombineShardFinalInput {
+            fold_start: s.fold_start,
+            fold_end: s.fold_end,
+            oos_row_start: s.oos_row_start,
+            oos_row_end: s.oos_row_end,
+            securities_count: s.securities_count,
+            folds: s.folds,
+            fold_models: s.fold_models,
+            per_fold_gain: s.per_fold_gain,
+            per_fold_split: s.per_fold_split,
+            oos_raw_signals: s.oos_raw_signals,
+        });
+    }
+    let (_, eq_sharded) = finalize_combine_shards_with_extra(
+        &mut DataEngine::new(store.clone()),
+        &pure_vol_inputs,
+        &[],
+        &[],
+        &eval_eq,
+        &eq_pn_cfg,
+        eq_single.factors.clone(),
+        Vec::new(),
+        shards,
+        || false,
+    )
+    .unwrap();
+    assert_eq!(
+        serde_json::to_vec(&eq_single.eval.daily).unwrap(),
+        serde_json::to_vec(&eq_sharded.eval.daily).unwrap()
+    );
+
+    // Replay verifies first OOS day (19 prior days < 20) has 0/48 changed and last day has 48/48 changed.
+    let warmup = combine_inference_warmup_for_projection(&checked, &[], None, Some(&pn));
+    let fields = combine_fields_for_projection(&checked, Some(&pn));
+    let mut eng = DataEngine::new(store.clone());
+    let ctx = EvalContext::prepare(&mut eng, &eval_eq, warmup, fields).unwrap();
+    assert_eq!(ctx.panel().eval_start_idx, 19);
+    let base_sig = predict_on_view_with_progress(
+        ctx.0,
+        eq_base_cfg.projection(),
+        &checked,
+        &eq_base.fold_models,
+        None,
+        Some(1),
+        || false,
+        None,
+    )
+    .unwrap();
+    let pn_sig = predict_on_view_with_progress(
+        ctx.0,
+        eq_pn_cfg.projection(),
+        &checked,
+        &eq_single.fold_models,
+        None,
+        Some(1),
+        || false,
+        None,
+    )
+    .unwrap();
+    let first_obs = dates[19];
+    let last_obs = dates[53];
+    let first_changed = base_sig[&first_obs]
+        .iter()
+        .zip(&pn_sig[&first_obs])
+        .filter(|((_, a), (_, b))| a.to_bits() != b.to_bits())
+        .count();
+    let last_changed = base_sig[&last_obs]
+        .iter()
+        .zip(&pn_sig[&last_obs])
+        .filter(|((_, a), (_, b))| a.to_bits() != b.to_bits())
+        .count();
+    assert_eq!(first_changed, 0, "first day (<20 prior days) must skip");
+    assert_eq!(last_changed, 48, "later days (>=20 prior days) must apply");
+    let mat = signal_matrix(&ctx, pn_sig);
+    let replay_eval = ctx
+        .evaluate_signal_matrix(&mat, &eq_single.combo_hash, warmup, &eval_eq)
+        .unwrap();
+    assert_eq!(
+        serde_json::to_vec(&eq_single.eval.daily).unwrap(),
+        serde_json::to_vec(&replay_eval.daily).unwrap()
+    );
+
+    // Case 2: Ridge (required_history_days = 22), L = 20, available prior history = 41 days (< 42).
+    // eval.start = dates[42] => first obs date = dates[41] (41 prior days >= 22 and >= 20).
+    let mut eval_ridge = EvalConfig::new(dates[42]);
+    eval_ridge.end = Some(dates[76]);
+    eval_ridge.universe = UniverseSpec::AllStock;
+    eval_ridge.neutralize = Some(NeutralizeMode::SectorSize);
+    eval_ridge.min_list_days = 0;
+    eval_ridge.decay = 0;
+
+    let ridge_base_cfg = CombineConfig {
+        train_window: 14,
+        valid_window: 4,
+        retrain_every: 5,
+        embargo_days: Some(2),
+        label_horizon: 1,
+        linear: Some(LinearTrainParams {
+            method: LinearMethod::Regularized,
+            loss: LinearLoss::Squared,
+            alpha: 1.0,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    assert_eq!(ridge_base_cfg.required_history_days(), 22);
+    let mut ridge_pn_cfg = ridge_base_cfg.clone();
+    ridge_pn_cfg.post_neutralize = Some(pn.clone());
+
+    let prep_ridge = prepare_combine_schedule(
+        &mut DataEngine::new(store.clone()),
+        &pure_vol_inputs,
+        &eval_ridge,
+        &ridge_pn_cfg,
+    )
+    .expect("Ridge with history=22, L=20, available=41 must pass prepare_combine_schedule");
+
+    let (_, ridge_base) = run_combine_with_extra_options(
+        &mut DataEngine::new(store.clone()),
+        &pure_vol_inputs,
+        &[],
+        &[],
+        0,
+        &eval_ridge,
+        &ridge_base_cfg,
+        None,
+        || Ok((Some(1), ())),
+        || false,
+        None,
+        None,
+        CombineRuntimeOptions::default(),
+    )
+    .unwrap();
+    let (_, ridge_single) = run_combine_with_extra_options(
+        &mut DataEngine::new(store.clone()),
+        &pure_vol_inputs,
+        &[],
+        &[],
+        0,
+        &eval_ridge,
+        &ridge_pn_cfg,
+        None,
+        || Ok((Some(1), ())),
+        || false,
+        None,
+        None,
+        CombineRuntimeOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(prep_ridge.total_folds, ridge_single.folds.len());
+
+    let rmid = ridge_single.folds.len() / 2;
+    let mut rshards = Vec::new();
+    for range in [0..rmid, rmid..ridge_single.folds.len()] {
+        let s = run_combine_shard_with_extra_options(
+            &mut DataEngine::new(store.clone()),
+            &pure_vol_inputs,
+            &[],
+            &[],
+            0,
+            &eval_ridge,
+            &ridge_pn_cfg,
+            None,
+            range,
+            || Ok((Some(1), ())),
+            || false,
+            None,
+            None,
+            CombineRuntimeOptions::default(),
+        )
+        .unwrap();
+        rshards.push(CombineShardFinalInput {
+            fold_start: s.fold_start,
+            fold_end: s.fold_end,
+            oos_row_start: s.oos_row_start,
+            oos_row_end: s.oos_row_end,
+            securities_count: s.securities_count,
+            folds: s.folds,
+            fold_models: s.fold_models,
+            per_fold_gain: s.per_fold_gain,
+            per_fold_split: s.per_fold_split,
+            oos_raw_signals: s.oos_raw_signals,
+        });
+    }
+    let (_, ridge_sharded) = finalize_combine_shards_with_extra(
+        &mut DataEngine::new(store.clone()),
+        &pure_vol_inputs,
+        &[],
+        &[],
+        &eval_ridge,
+        &ridge_pn_cfg,
+        ridge_single.factors.clone(),
+        Vec::new(),
+        rshards.clone(),
+        || false,
+    )
+    .unwrap();
+    assert_eq!(
+        serde_json::to_vec(&ridge_single.eval.daily).unwrap(),
+        serde_json::to_vec(&ridge_sharded.eval.daily).unwrap()
+    );
+
+    // First OOS day for Ridge already has >= 20 prior rows, so 48/48 stocks are post-neutralized.
+    let mut reng = DataEngine::new(store.clone());
+    let rctx = EvalContext::prepare(
+        &mut reng,
+        &eval_ridge,
+        warmup,
+        combine_fields_for_projection(&checked, Some(&pn)),
+    )
+    .unwrap();
+    let rbase_sig = predict_on_view_with_progress(
+        rctx.0,
+        ridge_base_cfg.projection(),
+        &checked,
+        &ridge_base.fold_models,
+        None,
+        Some(1),
+        || false,
+        None,
+    )
+    .unwrap();
+    let rpn_sig = predict_on_view_with_progress(
+        rctx.0,
+        ridge_pn_cfg.projection(),
+        &checked,
+        &ridge_single.fold_models,
+        None,
+        Some(1),
+        || false,
+        None,
+    )
+    .unwrap();
+    let ridge_first_obs = dates[41];
+    let ridge_first_changed = rbase_sig[&ridge_first_obs]
+        .iter()
+        .zip(&rpn_sig[&ridge_first_obs])
+        .filter(|((_, a), (_, b))| a.to_bits() != b.to_bits())
+        .count();
+    assert_eq!(ridge_first_changed, 48);
+
+    // Case 3: True insufficient history (< required_history_days = 22) is still rejected consistently.
+    let mut eval_too_short = eval_ridge.clone();
+    eval_too_short.start = dates[22]; // obs_dates[0] = dates[21] => available = 21 < 22
+    assert!(matches!(
+        prepare_combine_schedule(
+            &mut DataEngine::new(store.clone()),
+            &pure_vol_inputs,
+            &eval_too_short,
+            &ridge_pn_cfg,
+        ),
+        Err(CombineError::InsufficientHistory {
+            required: 22,
+            available: 21
+        })
+    ));
+    assert!(matches!(
+        run_combine_with_extra_options(
+            &mut DataEngine::new(store.clone()),
+            &pure_vol_inputs,
+            &[],
+            &[],
+            0,
+            &eval_too_short,
+            &ridge_pn_cfg,
+            None,
+            || Ok((Some(1), ())),
+            || false,
+            None,
+            None,
+            CombineRuntimeOptions::default(),
+        ),
+        Err(CombineError::InsufficientHistory {
+            required: 22,
+            available: 21
+        })
+    ));
+    assert!(matches!(
+        finalize_combine_shards_with_extra(
+            &mut DataEngine::new(store),
+            &pure_vol_inputs,
+            &[],
+            &[],
+            &eval_too_short,
+            &ridge_pn_cfg,
+            ridge_single.factors,
+            Vec::new(),
+            rshards,
+            || false,
+        ),
+        Err(CombineError::InsufficientHistory {
+            required: 22,
+            available: 21
+        })
+    ));
+}
+
+#[test]
+fn predict_on_view_rejects_invalid_post_neutralize() {
+    use qsuite_combine::{
+        CombineConfig, CombineError, CombineInputFactor, CombineRuntimeOptions, LinearMethod,
+        LinearTrainParams, PostNeutralizeConfig, PostNeutralizeControls, PostNeutralizeStyle,
+        Projection, combine_fields_for_projection, predict_on_view_with_progress,
+        run_combine_with_extra_options,
+    };
+    use qsuite_data_engine::DataEngine;
+    use qsuite_eval::{EvalConfig, EvalContext, NeutralizeMode, UniverseSpec};
+    use qsuite_factor::{FactorSpec, check_factor};
+
+    let (_dir, store, dates) = build_post_neutralize_fixture(40, 60);
+    let inputs = [
+        CombineInputFactor {
+            id: Some(1),
+            name: "Vol".into(),
+            spec: FactorSpec::parse_toml("[steps]\noutput = 'volume'").unwrap(),
+        },
+        CombineInputFactor {
+            id: Some(2),
+            name: "Amt".into(),
+            spec: FactorSpec::parse_toml("[steps]\noutput = 'amount'").unwrap(),
+        },
+    ];
+    let checked: Vec<_> = inputs
+        .iter()
+        .map(|f| check_factor(&f.spec).unwrap())
+        .collect();
+    let mut eval = EvalConfig::new(dates[30]);
+    eval.end = Some(dates[55]);
+    eval.universe = UniverseSpec::AllStock;
+    eval.neutralize = Some(NeutralizeMode::SectorSize);
+    eval.min_list_days = 0;
+
+    let cfg = CombineConfig {
+        linear: Some(LinearTrainParams {
+            method: LinearMethod::EqualRank,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let (_, report) = run_combine_with_extra_options(
+        &mut DataEngine::new(store.clone()),
+        &inputs,
+        &[],
+        &[],
+        0,
+        &eval,
+        &cfg,
+        None,
+        || Ok((Some(1), ())),
+        || false,
+        None,
+        None,
+        CombineRuntimeOptions::default(),
+    )
+    .unwrap();
+
+    let valid_pn = PostNeutralizeConfig {
+        style: PostNeutralizeStyle::Vol,
+        lookback_days: 20,
+        strength: 0.5,
+        controls: PostNeutralizeControls::SectorSize,
+    };
+    let mut eng = DataEngine::new(store);
+    let ctx = EvalContext::prepare(
+        &mut eng,
+        &eval,
+        20,
+        combine_fields_for_projection(&checked, Some(&valid_pn)),
+    )
+    .unwrap();
+
+    let bad_configs = [
+        PostNeutralizeConfig {
+            strength: 0.0,
+            ..valid_pn.clone()
+        },
+        PostNeutralizeConfig {
+            strength: -0.1,
+            ..valid_pn.clone()
+        },
+        PostNeutralizeConfig {
+            strength: 1.1,
+            ..valid_pn.clone()
+        },
+        PostNeutralizeConfig {
+            strength: f64::NAN,
+            ..valid_pn.clone()
+        },
+        PostNeutralizeConfig {
+            strength: f64::INFINITY,
+            ..valid_pn.clone()
+        },
+        PostNeutralizeConfig {
+            lookback_days: 4,
+            ..valid_pn.clone()
+        },
+        PostNeutralizeConfig {
+            lookback_days: 251,
+            ..valid_pn
+        },
+    ];
+    for bad in bad_configs {
+        let proj = Projection {
+            post_neutralize: Some(bad.clone()),
+            ..cfg.projection()
+        };
+        let err = predict_on_view_with_progress(
+            ctx.0,
+            proj,
+            &checked,
+            &report.fold_models,
+            None,
+            Some(1),
+            || false,
+            None,
+        )
+        .expect_err(&format!(
+            "expected invalid post_neutralize error for {bad:?}"
+        ));
+        assert!(
+            matches!(err, CombineError::InvalidConfig(_)),
+            "expected InvalidConfig for {bad:?}, got {err:?}"
+        );
+    }
+}
