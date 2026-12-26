@@ -142,7 +142,7 @@ pub struct AuthPrincipal {
 | `GET /api/capabilities`、`GET /api/strategy-sdk`、`GET /api/auth/me` | 允许 | 允许 | 允许 |
 | 各类只读查询（`GET /studies*`、`/factors*`、`/strategies*`、`/backtests*`、`/curation*`、`/mining/universes`、`/mining/benchmarks`、`/jobs*`、`/tasks*`、`/status`） | 允许 | 允许 | 允许 |
 | 因子静态检查、注册、单因子评测、状态/精选更新（`POST /factors/check`、`POST /factors`、`PUT /factors/{t}`、`POST /studies/{t}/factor-evals`、`POST /curation/run`、`PUT /factors/{t}/curation-override`） | 拒绝 (`403`) | 允许 | 允许 |
-| Study 创建与基础信息修改、Seed、Factor Set CRUD/Accept、Combine 启动/取消 | 拒绝 (`403`) | 允许 | 允许 |
+| Study 创建与基础信息修改、Seed、Factor Set CRUD、Combine 启动/取消 | 拒绝 (`403`) | 允许 | 允许 |
 | 策略创建、更新、触发在线编译（`POST /strategies`、`PUT /strategies/{t}`、`POST /strategies/{t}/compile`） | 拒绝 (`403`) | 允许 | 允许 |
 | 课题回测提交与取消（`POST /studies/{t}/backtest-tasks`、`POST .../cancel`） | 拒绝 (`403`) | 允许 | 允许 |
 | **LLM 自动挖掘任务写操作**（`POST /jobs`、`/jobs/{id}/cancel`、`/jobs/{id}/retry`、`/jobs/{id}/cost-policy`） | 拒绝 (`403`) | **拒绝 (`403`)** | 允许 |
@@ -316,7 +316,7 @@ pub struct AuthPrincipal {
 | `qsuite factor eval <id_or_name> [--wait] [--daily-csv <p>] [--ic-csv <p>] [--json]` | 在 Study 当前样本段通过 `qworker` 评测已入库因子并持久化记录 |
 | `qsuite factor list \| show \| status` | 查询因子库与更新因子评审状态 |
 | `qsuite curate stats \| run [--wait] \| show <factor> \| override <factor>` | 因子精选统计、触发精选计算与查看/覆盖精选状态 |
-| `qsuite factor-set list \| show \| create \| preview \| accept` | 管理课题候选因子集 |
+| `qsuite factor-set list \| show \| create \| preview` | 管理课题候选因子集 |
 | `qsuite combine run --factor-set <id> --wait [--json]` / `list` / `show` | 触发与查看 LightGBM 因子组合训练与评测 |
 | `qsuite strategy templates` / `init <dir> --template <key>` | 列出内置策略模板，或生成声明式策略目录与本地 `Cargo.toml` |
 | `qsuite strategy push <dir_or_toml> [--compile] [--force-compile] [--wait] [--json]` | 幂等 upsert 本地 `strategy.toml` + `strategy.rs` 至 prod；源码未变且已有成功 build 时默认复用已有产物，传入 `--force-compile` 强制重编 |

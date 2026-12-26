@@ -459,7 +459,6 @@ qfactor study void <STUDY>
 | `POST /api/studies/{id}/set-default` | 将指定课题设为当前默认活跃课题 |
 | `POST /api/studies/{id}/advance` | 定版推进 `current_segment_seq` 至下一样本段（若有在途挖掘/种子/合成任务一并终止，解锁下一段并冻结前序环节产出，同时由后台 `qworker` 自动异步为本课题 `已采纳` 的组合模型补跑新解锁样本段的选折推理评测） |
 | `GET /api/studies/{id}/combine-runs` / `POST /api/studies/{id}/combine-runs` | 查询课题下的异步合成任务列表，或提交新的单模型合成任务（指定 `factor_set_id` 或显式特征列表时允许引用课题内全部已评测公式因子 `status IN ('evaluated', 'accepted')`，未指定时默认取 `accepted` 公式因子；评测模拟口径与课题单因子评测 100% 锁定一致，支持幂等查重与 `base_factor_id` 派生谱系记录） |
-| `POST /api/studies/{id}/factor-sets/{set_id}/accept` | 在单因子挖掘准入开放阶段，将指定因子集中的 `evaluated` 公式因子一键批量晋升为 `accepted`（供后续 LLM 挖掘作为 Gate 2 相关性去重排斥基准） |
 | `GET /api/studies/{id}/combine-runs/{run_id}` / `POST .../cancel` | 获取单个合成任务详情（含实时折进度、运行日志与结构化派生 Diff）或取消在途合成任务 |
 | `GET /api/factors?study_id={id}&segment_seq={seq}&kind=&...` | 按课题查询因子分页列表（如 `kind=expr` 或 `kind=lgbm`），仅返回 `seq <= current_segment_seq` 的已解锁样本段成绩映射 |
 | `PUT /api/factors/{target}?study_id={id}` | 更新因子在该课题内的 `status` / `status_note`（仅当对应生产环节仍处于当前活跃样本段时允许修改） |

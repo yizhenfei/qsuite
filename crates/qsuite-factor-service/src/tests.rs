@@ -14601,3 +14601,225 @@ fn migration_v35_allows_linear_target_kind_preserving_rows_indexes_and_fks() {
         .unwrap();
     assert_eq!(remaining, 0);
 }
+
+#[test]
+fn factor_set_neutralize_same_mode_static_override_guard_and_fingerprint_scope() {
+    use qsuite_factor_types::eval::NeutralizeMode;
+    let f = Fixture::new();
+    let s = &f.store;
+    let study = s
+        .create_study(CreateStudyInput {
+            market: "cn_a",
+            bar_interval: "1d",
+            fee_bps: 0.0,
+            name: "neut_service_study",
+            description: "",
+            universe: "000300.SH",
+            benchmark: "000300.SH",
+            min_list_days: 60,
+            neutralize: "sector_size",
+            exec_price: "open",
+            ignore_discovery_watermark: false,
+            holdout_policy: HoldoutCombinePolicy::FrozenLastFold,
+            set_default: true,
+            segments: &[StudySegmentInput {
+                name: "Train".into(),
+                start_date: "2024-01-02".into(),
+                end_date: Some("2024-06-28".into()),
+            }],
+            phases: &[
+                binding(PhaseKind::FactorScreening, 1),
+                binding(PhaseKind::FactorCombine, 1),
+            ],
+        })
+        .unwrap();
+    let fac = s
+        .test_create_factor_in_study(
+            study.id,
+            CreateFactorInput {
+                name: Some("neut_svc_f1"),
+                ..expr_input("[steps]\noutput='close'")
+            },
+        )
+        .unwrap();
+    s.write_tx(|tx| {
+        tx.execute(
+            "UPDATE study_factors SET status='evaluated' WHERE study_id=?1 AND factor_id=?2",
+            rusqlite::params![study.id, fac.id],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+
+    // 1. Same neutralize mode as study: static create stays synchronous (ready, no build_task_id).
+    let same_set = s
+        .create_study_factor_set(
+            Some(&study.id.to_string()),
+            &CreateStudyFactorSetInput {
+                name: "same_neut".into(),
+                description: None,
+                source_kind: FactorSetSourceKind::Derived,
+                source_model_id: None,
+                spec: FactorSetFilterSpec {
+                    neutralize: Some(NeutralizeMode::SectorSize),
+                    ..Default::default()
+                },
+                factor_ids: None,
+                tags: vec![],
+            },
+        )
+        .unwrap();
+    assert_eq!(same_set.set.status, FactorSetStatus::Ready);
+    assert!(same_set.set.build_task_id.is_none());
+    assert_eq!(same_set.factor_ids, vec![fac.id]);
+
+    // 2. Cross-mode neutralize without PIT/rolling is rejected by validate() and preview().
+    let cross_spec = FactorSetFilterSpec {
+        neutralize: Some(NeutralizeMode::Market),
+        ..Default::default()
+    };
+    let preview_err = s
+        .preview_study_factor_set(Some(&study.id.to_string()), &cross_spec)
+        .unwrap_err();
+    assert!(matches!(preview_err, FactorServiceError::InvalidInput(_)));
+    assert!(
+        preview_err
+            .to_string()
+            .contains("neutralize override preview is not supported")
+    );
+    let create_err = s
+        .create_study_factor_set(
+            Some(&study.id.to_string()),
+            &CreateStudyFactorSetInput {
+                name: "cross_static_bad".into(),
+                description: None,
+                source_kind: FactorSetSourceKind::Derived,
+                source_model_id: None,
+                spec: cross_spec,
+                factor_ids: None,
+                tags: vec![],
+            },
+        )
+        .unwrap_err();
+    assert!(matches!(create_err, FactorServiceError::InvalidInput(_)));
+    assert!(create_err.to_string().contains("point-in-time"));
+
+    // 3. all-etf error uses Display format (`sector_size`) rather than Debug (`SectorSize`).
+    let etf = s
+        .create_study(CreateStudyInput {
+            market: "cn_a",
+            bar_interval: "1d",
+            fee_bps: 0.0,
+            name: "etf_fmt_study",
+            description: "",
+            universe: "all-etf",
+            benchmark: "000300.SH",
+            min_list_days: 0,
+            neutralize: "market",
+            exec_price: "open",
+            ignore_discovery_watermark: false,
+            holdout_policy: HoldoutCombinePolicy::FrozenLastFold,
+            set_default: false,
+            segments: &[StudySegmentInput {
+                name: "Train".into(),
+                start_date: "2024-01-02".into(),
+                end_date: Some("2024-06-28".into()),
+            }],
+            phases: &[binding(PhaseKind::FactorScreening, 1)],
+        })
+        .unwrap();
+    let etf_err = s
+        .preview_study_factor_set(
+            Some(&etf.id.to_string()),
+            &FactorSetFilterSpec {
+                neutralize: Some(NeutralizeMode::SectorSize),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+    let etf_msg = etf_err.to_string();
+    assert!(etf_msg.contains("sector_size"), "got {etf_msg}");
+    assert!(!etf_msg.contains("SectorSize"), "got {etf_msg}");
+
+    // 4. records() resolves has_fingerprint using spec.neutralize rather than study.neutralize.
+    let mut pit_eval = report(&fac, "000300.SH");
+    pit_eval.eval_config_hash = "pit_market_eval_hash".into();
+    pit_eval.config.start_date = "2024-01-02".parse().unwrap();
+    pit_eval.config.end_date = "2024-05-31".parse().unwrap();
+    pit_eval.config.data_latest_date = "2024-05-31".parse().unwrap();
+    pit_eval.config.neutralize = NeutralizeMode::Market;
+    s.save_factor_eval(&fac.id.to_string(), &pit_eval).unwrap();
+
+    let pit_set = s
+        .create_study_factor_set(
+            Some(&study.id.to_string()),
+            &CreateStudyFactorSetInput {
+                name: "pit_market_override".into(),
+                description: None,
+                source_kind: FactorSetSourceKind::Derived,
+                source_model_id: None,
+                spec: FactorSetFilterSpec {
+                    eval_end: Some("2024-05-31".parse().unwrap()),
+                    neutralize: Some(NeutralizeMode::Market),
+                    ..Default::default()
+                },
+                factor_ids: None,
+                tags: vec![],
+            },
+        )
+        .unwrap();
+    let task_id = pit_set.set.build_task_id.expect("PIT async task");
+    s.write_tx(|tx| {
+        tx.execute(
+            "UPDATE tasks SET status='running' WHERE task_id=?",
+            [task_id],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    let run_epoch = s.prepare_factor_set_build(task_id).unwrap().run_epoch;
+    assert!(
+        s.complete_factor_set_build(
+            task_id,
+            run_epoch,
+            study.id,
+            1,
+            pit_set.set.id,
+            &[(fac.id, 0)],
+            Some("pit_market_eval_hash"),
+        )
+        .unwrap()
+    );
+
+    // Fingerprint for study.neutralize (sector_size) MUST NOT match spec.neutralize (market).
+    let fp_study_neut = FactorFingerprint {
+        fp_config_hash: qsuite_factor_types::FingerprintConfigHash::new("fp_pit_ss").unwrap(),
+        data_latest_date: "2024-05-31".parse().unwrap(),
+        start_date: "2024-01-02".parse().unwrap(),
+        end_date: "2024-05-31".parse().unwrap(),
+        universe: "000300.SH".into(),
+        neutralize: NeutralizeMode::SectorSize,
+        sample_days: 2,
+        security_count: 3,
+        coverage_ratio: 1.0,
+        data: vec![-100, 0, 100, -100, 0, 100],
+    };
+    s.upsert_fingerprints(&[(fac.id, &fp_study_neut)]).unwrap();
+    let before = s
+        .get_study_factor_set(Some(&study.id.to_string()), pit_set.set.id)
+        .unwrap();
+    assert_eq!(before.items.len(), 1);
+    assert!(!before.items[0].has_fingerprint);
+
+    // Fingerprint matching spec.neutralize (market) flips has_fingerprint to true.
+    let mut fp_spec_neut = fp_study_neut;
+    fp_spec_neut.fp_config_hash =
+        qsuite_factor_types::FingerprintConfigHash::new("fp_pit_mkt").unwrap();
+    fp_spec_neut.neutralize = NeutralizeMode::Market;
+    s.upsert_fingerprints(&[(fac.id, &fp_spec_neut)]).unwrap();
+    let after = s
+        .get_study_factor_set(Some(&study.id.to_string()), pit_set.set.id)
+        .unwrap();
+    assert_eq!(after.items.len(), 1);
+    assert!(after.items[0].has_fingerprint);
+}

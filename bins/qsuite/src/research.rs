@@ -1003,9 +1003,6 @@ pub enum FactorSet {
     Wait {
         set_id: i64,
     },
-    Accept {
-        set_id: i64,
-    },
     Cancel {
         set_id: i64,
     },
@@ -1098,7 +1095,6 @@ impl FactorSet {
                     c.poll(&format!("{path}/{set_id}"), current)
                 }
             }
-            Self::Accept { set_id } => c.post(&format!("{path}/{set_id}/accept"), json!({})),
             Self::Cancel { set_id } => c.post(&format!("{path}/{set_id}/cancel"), json!({})),
             Self::Retry { set_id, wait } => {
                 let retried = c.post(&format!("{path}/{set_id}/retry"), json!({}))?;
