@@ -866,6 +866,52 @@ fn gru_train_and_mine_enforce_arena_admission_gates_consistently() {
         assert!(matches!(err, FactorServiceError::InvalidInput(_)), "{err}");
         assert!(err.to_string().contains("min_rank_autocorr_1d"), "{err}");
 
+        // 2b. Runtime train validation rejects invalid persisted arena_admission_gate snapshots BEFORE tightening.
+        for (idx, (bad_gate, expected_field)) in [
+            (
+                qsuite_factor_types::gate::ArenaAdmissionGate {
+                    min_rank_autocorr_1d: Some(-1.1),
+                    ..Default::default()
+                },
+                "arena_admission_gate.min_rank_autocorr_1d",
+            ),
+            (
+                qsuite_factor_types::gate::ArenaAdmissionGate {
+                    max_two_sided_turnover: Some(2.1),
+                    ..Default::default()
+                },
+                "arena_admission_gate.max_two_sided_turnover",
+            ),
+            (
+                qsuite_factor_types::gate::ArenaAdmissionGate {
+                    min_margin_bps: Some(-1.0),
+                    ..Default::default()
+                },
+                "arena_admission_gate.min_margin_bps",
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut bad_train = train_cfg.clone();
+            bad_train.arena_admission_gate = Some(bad_gate);
+            let bad_train_id = queue_in(
+                strict_arena.id,
+                &bad_train,
+                &format!("strict-bad-train-gate-{idx}"),
+            );
+            let train_err =
+                execute(&f.store, bad_train_id, &mut backend, &blobs, &stop).unwrap_err();
+            assert!(
+                matches!(train_err, FactorServiceError::InvalidInput(_)),
+                "{train_err}"
+            );
+            assert!(
+                train_err.to_string().contains(expected_field),
+                "expected {expected_field}, got {train_err}"
+            );
+        }
+
         // 3. Positive control: when candidate satisfies all 3 arena admission gates, train admits.
         let pass_arena = f
             .store

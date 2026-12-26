@@ -482,10 +482,15 @@ fn run_trials(
             if let Some(mine) = &mut cfg.mine {
                 mine.quality_gate.validate().map_err(invalid)?;
                 range.tighten_quality_gate(&mut mine.quality_gate);
-            } else if let Some(arena_gate) = range.admission_gate() {
-                match &mut cfg.arena_admission_gate {
-                    Some(existing) => existing.tighten(arena_gate),
-                    None => cfg.arena_admission_gate = Some(arena_gate),
+            } else {
+                if let Some(existing) = &cfg.arena_admission_gate {
+                    existing.validate().map_err(invalid)?;
+                }
+                if let Some(arena_gate) = range.admission_gate() {
+                    match &mut cfg.arena_admission_gate {
+                        Some(existing) => existing.tighten(arena_gate),
+                        None => cfg.arena_admission_gate = Some(arena_gate),
+                    }
                 }
             }
             GruScope::Arena(range.id)

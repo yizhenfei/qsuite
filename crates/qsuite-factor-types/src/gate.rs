@@ -104,6 +104,25 @@ impl ArenaAdmissionGate {
             && self.min_rank_autocorr_1d.is_none()
     }
 
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if let Some(v) = self.max_two_sided_turnover
+            && (!v.is_finite() || v <= 0.0 || v > 2.0)
+        {
+            return Err("arena_admission_gate.max_two_sided_turnover");
+        }
+        if let Some(v) = self.min_margin_bps
+            && (!v.is_finite() || v < 0.0)
+        {
+            return Err("arena_admission_gate.min_margin_bps");
+        }
+        if let Some(v) = self.min_rank_autocorr_1d
+            && (!v.is_finite() || !(-1.0..=1.0).contains(&v))
+        {
+            return Err("arena_admission_gate.min_rank_autocorr_1d");
+        }
+        Ok(())
+    }
+
     pub fn tighten(&mut self, other: Self) {
         if let Some(cap) = other.max_two_sided_turnover {
             self.max_two_sided_turnover = Some(match self.max_two_sided_turnover {

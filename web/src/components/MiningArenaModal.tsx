@@ -270,15 +270,15 @@ export default function MiningArenaModal({
                   </div>
                   <div className="field-grid three">
                     <label>最大双边换手（可选）
-                      <input className="mono" type="number" {...ARENA_GATE_INPUT_ATTRS.maxTurnover} placeholder="不限"
+                      <input className="mono" {...ARENA_GATE_INPUT_ATTRS.maxTurnover}
                         value={maxTurnover} onChange={(e) => setMaxTurnover(e.target.value)} />
                     </label>
                     <label>最低单位换手收益 bps（可选）
-                      <input className="mono" type="number" {...ARENA_GATE_INPUT_ATTRS.minMarginBps} placeholder="不限"
+                      <input className="mono" {...ARENA_GATE_INPUT_ATTRS.minMarginBps}
                         value={minMarginBps} onChange={(e) => setMinMarginBps(e.target.value)} />
                     </label>
                     <label>最低 1 日秩自相关（可选）
-                      <input className="mono" type="number" {...ARENA_GATE_INPUT_ATTRS.minRankAutocorr} placeholder="不限"
+                      <input className="mono" {...ARENA_GATE_INPUT_ATTRS.minRankAutocorr}
                         value={minRankAutocorr} onChange={(e) => setMinRankAutocorr(e.target.value)} />
                     </label>
                   </div>
