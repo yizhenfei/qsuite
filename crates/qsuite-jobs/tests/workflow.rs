@@ -827,6 +827,11 @@ fn jobs_share_the_database_with_factor_and_backtest_stores() {
                     34,
                     qsuite_factor_service::FACTOR_MIGRATIONS[33].name
                 ),
+                (
+                    "factor",
+                    35,
+                    qsuite_factor_service::FACTOR_MIGRATIONS[34].name
+                ),
                 ("jobs", 1, "init_jobs"),
                 ("jobs", 2, "storage_alerts"),
                 ("jobs", 3, "llm_providers_and_models"),
@@ -4697,4 +4702,98 @@ fn apply_jobs_v19_supports_legacy_mining_ranges_schema() {
         .exists([])
         .unwrap();
     assert!(view_exists);
+}
+
+#[test]
+fn submit_linear_factor_eval_succeeds_in_study_and_arena() {
+    let (_dir, config) = fixture(|_| 1);
+    let manager = JobManager::new(config).unwrap();
+    let store = manager.factor_service();
+    let study = store
+        .create_study(qsuite_factor_service::CreateStudyInput {
+            market: "cn_a",
+            bar_interval: "1d",
+            fee_bps: 0.0,
+            name: "linear_eval_study",
+            description: "",
+            universe: "all-stock",
+            benchmark: "000300.SH",
+            min_list_days: 60,
+            neutralize: "sector",
+            exec_price: "open",
+            segments: &[qsuite_factor_service::StudySegmentInput {
+                name: "Train".into(),
+                start_date: "2020-01-01".into(),
+                end_date: Some("2024-12-31".into()),
+            }],
+            phases: &[
+                qsuite_factor_service::StudyPhaseBinding {
+                    phase_kind: qsuite_factor_service::PhaseKind::FactorScreening,
+                    segment_seq: 1,
+                },
+                qsuite_factor_service::StudyPhaseBinding {
+                    phase_kind: qsuite_factor_service::PhaseKind::FactorCombine,
+                    segment_seq: 1,
+                },
+            ],
+            ignore_discovery_watermark: false,
+            holdout_policy: qsuite_factor_service::HoldoutCombinePolicy::default(),
+            set_default: false,
+        })
+        .unwrap();
+    let arena = seed_range(&store, "linear_eval_arena", "2020-01-01", "2024-12-31");
+    let factor_id: i64 = store
+        .write_tx(|tx| {
+            tx.execute(
+                "INSERT INTO factors(market,name,kind,source,expr_toml,expr_hash,canonical_hash,oriented_canonical_hash,created_at,updated_at)
+                 VALUES('cn_a','f007_ridge_nn_td242','linear','combine',NULL,'eh_linear_eval',NULL,NULL,'2026-12-23T11:28:00Z','2026-12-23T11:28:00Z')",
+                [],
+            )?;
+            let id = tx.last_insert_rowid();
+            tx.execute(
+                "INSERT INTO study_factors(study_id,factor_id,status,origin,added_at,updated_at)
+                 VALUES(?1,?2,'accepted','combined','2026-12-23T11:29:00Z','2026-12-23T11:29:00Z')",
+                params![study.id, id],
+            )?;
+            Ok::<_, qsuite_factor_service::FactorServiceError>(id)
+        })
+        .unwrap();
+
+    let study_job = manager
+        .submit_factor_eval(
+            &study.id.to_string(),
+            qsuite_jobs::SubmitFactorEval {
+                factor: "f007_ridge_nn_td242".into(),
+                ..qsuite_jobs::SubmitFactorEval::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(study_job.status, "queued");
+    assert_eq!(study_job.study_id, Some(study.id));
+    assert_eq!(study_job.factor_id, factor_id);
+
+    let arena_job = manager
+        .submit_range_factor_eval(
+            &arena.id.to_string(),
+            qsuite_jobs::SubmitFactorEval {
+                factor: "f007_ridge_nn_td242".into(),
+                ..qsuite_jobs::SubmitFactorEval::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(arena_job.status, "queued");
+    assert_eq!(arena_job.mining_arena_id, Some(arena.id));
+    assert_eq!(arena_job.factor_id, factor_id);
+
+    let conn = manager.db_pool().read();
+    for task_id in [study_job.task_id, arena_job.task_id] {
+        let target_kind: String = conn
+            .query_row(
+                "SELECT target_kind FROM factor_eval_tasks WHERE task_id=?1",
+                [task_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(target_kind, "linear");
+    }
 }

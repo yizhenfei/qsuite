@@ -8126,7 +8126,7 @@ fn shard_checkpoint_persists_fences_epoch_preserves_progress_and_tracks_gc_blobs
 
 #[test]
 fn v27_experiment_assets_tags_archive_and_validate_link() {
-    assert_eq!(CURRENT_DB_VERSION, 34);
+    assert_eq!(CURRENT_DB_VERSION, 35);
     let f = Fixture::empty();
     let s = &f.store;
     let study = s
@@ -14444,4 +14444,160 @@ fn crypto_study_rejects_ownership_sample_filter_before_phase_conflict() {
         .unwrap_err();
     assert!(matches!(create_err, FactorServiceError::InvalidInput(_)));
     assert!(create_err.to_string().contains("ownership_types"));
+}
+
+#[test]
+fn migration_v35_allows_linear_target_kind_preserving_rows_indexes_and_fks() {
+    let f = Fixture::new();
+    let mut db = Connection::open(f.store.path()).unwrap();
+    db.pragma_update(None, "foreign_keys", true).unwrap();
+    db.execute_batch(
+        "PRAGMA foreign_keys = OFF;
+         DROP TABLE factor_eval_tasks;
+         CREATE TABLE factor_eval_tasks (
+             task_id             INTEGER PRIMARY KEY REFERENCES tasks(task_id) ON DELETE CASCADE,
+             mining_arena_id     INTEGER REFERENCES mining_arenas(id) ON DELETE CASCADE,
+             study_id            INTEGER REFERENCES studies(id) ON DELETE CASCADE,
+             segment_seq         INTEGER,
+             factor_id           INTEGER REFERENCES factors(id) ON DELETE SET NULL,
+             target_kind         TEXT    NOT NULL CHECK (target_kind IN ('expr', 'lgbm', 'gru')),
+             request_json        TEXT    NOT NULL,
+             result_summary_json TEXT,
+             created_at          TEXT    NOT NULL,
+             updated_at          TEXT    NOT NULL,
+             CHECK (
+                 (mining_arena_id IS NOT NULL AND study_id IS NULL AND segment_seq IS NULL)
+                 OR (mining_arena_id IS NULL AND study_id IS NOT NULL AND segment_seq IS NOT NULL)
+             )
+         );
+         CREATE INDEX idx_factor_eval_tasks_arena
+             ON factor_eval_tasks(mining_arena_id, task_id DESC)
+             WHERE mining_arena_id IS NOT NULL;
+         CREATE INDEX idx_factor_eval_tasks_study
+             ON factor_eval_tasks(study_id, segment_seq, task_id DESC);
+         DELETE FROM schema_migrations WHERE namespace='factor' AND version=35;
+         PRAGMA foreign_keys = ON;
+         INSERT INTO mining_arenas(id,market,bar_interval,fee_bps,name,description,universe,benchmark,min_list_days,neutralize,exec_price,start_date,end_date,status,created_at,updated_at)
+         VALUES(91,'cn_a','1d',0.0,'arena_v34','','all-stock','000300.SH',60,'sector','open','2020-01-01','2024-12-31','active','2026-01-01','2026-01-01');
+         INSERT INTO studies(id,market,name,description,universe,benchmark,min_list_days,neutralize,exec_price,current_segment_seq,status,created_at,updated_at)
+         VALUES(91,'cn_a','study_v34','','all-stock','000300.SH',60,'sector','open',1,'active','2026-01-01','2026-01-01');
+         INSERT INTO factors(id,market,name,kind,source,expr_toml,expr_hash,canonical_hash,oriented_canonical_hash,created_at,updated_at)
+         VALUES
+           (91,'cn_a','f_expr_v34','expr','manual','[steps]\noutput=''close''','eh_expr_v34','ch_expr_v34','och_expr_v34','2026-01-01','2026-01-01'),
+           (92,'cn_a','f_linear_v34','linear','combine',NULL,'eh_lin_v34',NULL,NULL,'2026-01-01','2026-01-01');
+         INSERT INTO tasks(task_id,kind,title,priority,status,created_at,enqueued_at,updated_at)
+         VALUES
+           (901,'factor_eval','study eval',10,'completed','2026-01-01','2026-01-01','2026-01-01'),
+           (902,'factor_eval','arena eval',10,'queued','2026-01-01','2026-01-01','2026-01-01'),
+           (903,'factor_eval','linear eval',10,'queued','2026-01-01','2026-01-01','2026-01-01');
+         INSERT INTO factor_eval_tasks(task_id,mining_arena_id,study_id,segment_seq,factor_id,target_kind,request_json,result_summary_json,created_at,updated_at)
+         VALUES
+           (901,NULL,91,1,91,'expr','{\"k\":\"study\"}','{\"ok\":true}','2026-01-01','2026-01-02'),
+           (902,91,NULL,NULL,91,'lgbm','{\"k\":\"arena\"}',NULL,'2026-01-03','2026-01-04');",
+    )
+    .unwrap();
+    assert_eq!(factor_version(&db), 34);
+
+    let before_err = db
+        .execute(
+            "INSERT INTO factor_eval_tasks(task_id,study_id,segment_seq,factor_id,target_kind,request_json,created_at,updated_at)
+             VALUES(903,91,1,92,'linear','{}','2026-01-05','2026-01-05')",
+            [],
+        )
+        .unwrap_err();
+    assert!(before_err.to_string().contains("CHECK constraint failed"));
+
+    let snapshot = |conn: &Connection| {
+        conn.prepare(
+            "SELECT task_id, mining_arena_id, study_id, segment_seq, factor_id,
+                    target_kind, request_json, result_summary_json, created_at, updated_at
+             FROM factor_eval_tasks
+             ORDER BY task_id",
+        )
+        .unwrap()
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, Option<i64>>(1)?,
+                r.get::<_, Option<i64>>(2)?,
+                r.get::<_, Option<i64>>(3)?,
+                r.get::<_, Option<i64>>(4)?,
+                r.get::<_, String>(5)?,
+                r.get::<_, String>(6)?,
+                r.get::<_, Option<String>>(7)?,
+                r.get::<_, String>(8)?,
+                r.get::<_, String>(9)?,
+            ))
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap()
+    };
+    let rows_before = snapshot(&db);
+
+    migrate_factor_schema(&mut db).unwrap();
+    assert_eq!(factor_version(&db), CURRENT_DB_VERSION);
+    assert_fk(&db);
+    assert_eq!(snapshot(&db), rows_before);
+
+    let arena_idx_sql: String = db
+        .query_row(
+            "SELECT sql FROM sqlite_schema WHERE type='index' AND name='idx_factor_eval_tasks_arena'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(arena_idx_sql.contains("WHERE mining_arena_id IS NOT NULL"));
+    let study_idx_exists: bool = db
+        .prepare(
+            "SELECT 1 FROM sqlite_schema WHERE type='index' AND name='idx_factor_eval_tasks_study'",
+        )
+        .unwrap()
+        .exists([])
+        .unwrap();
+    assert!(study_idx_exists);
+
+    db.execute(
+        "INSERT INTO factor_eval_tasks(task_id,study_id,segment_seq,factor_id,target_kind,request_json,created_at,updated_at)
+         VALUES(903,91,1,92,'linear','{\"k\":\"lin\"}','2026-01-05','2026-01-05')",
+        [],
+    )
+    .unwrap();
+    assert!(
+        db.execute(
+            "INSERT INTO factor_eval_tasks(task_id,study_id,segment_seq,factor_id,target_kind,request_json,created_at,updated_at)
+             VALUES(904,91,1,92,'bogus','{}','2026-01-05','2026-01-05')",
+            [],
+        )
+        .is_err()
+    );
+    assert!(
+        db.execute(
+            "INSERT INTO factor_eval_tasks(task_id,mining_arena_id,study_id,segment_seq,factor_id,target_kind,request_json,created_at,updated_at)
+             VALUES(904,91,91,1,92,'linear','{}','2026-01-05','2026-01-05')",
+            [],
+        )
+        .is_err()
+    );
+
+    // Foreign keys remain active: factor deletion sets NULL; task deletion cascades.
+    db.execute("DELETE FROM factors WHERE id=92", []).unwrap();
+    let factor_after: Option<i64> = db
+        .query_row(
+            "SELECT factor_id FROM factor_eval_tasks WHERE task_id=903",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(factor_after, None);
+    db.execute("DELETE FROM tasks WHERE task_id=903", [])
+        .unwrap();
+    let remaining: i64 = db
+        .query_row(
+            "SELECT COUNT(*) FROM factor_eval_tasks WHERE task_id=903",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(remaining, 0);
 }
