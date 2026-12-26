@@ -144,6 +144,20 @@ impl FactorService {
             MiningAttemptRecord::read,
         )?)
     }
+    pub fn count_mining_attempts(&self, run_id: i64) -> Result<(usize, usize)> {
+        let Some(conn) = self.open_ro_if_exists()? else {
+            return Ok((0, 0));
+        };
+        let (total, accepted): (i64, i64) = conn.query_row(
+            "SELECT COUNT(*), COALESCE(SUM(CASE WHEN outcome = 'accepted' THEN 1 ELSE 0 END), 0)
+             FROM mining_attempts
+             WHERE run_id = ?1",
+            [run_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        Ok((total.max(0) as usize, accepted.max(0) as usize))
+    }
+
     pub fn list_mining_attempts(&self, run_id: i64) -> Result<Vec<MiningAttemptRecord>> {
         let Some(conn) = self.open_ro_if_exists()? else {
             return Ok(Vec::new());

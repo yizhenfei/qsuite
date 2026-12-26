@@ -351,6 +351,22 @@ fn check_proposal_visibility(actor: &TaskActor, row: &StoredProposalRow) -> Resu
     Ok(())
 }
 
+fn cost_usd_to_currency(amount_usd: Decimal, currency: &str, usd_to_cny: Decimal) -> Decimal {
+    if currency.eq_ignore_ascii_case("CNY") && usd_to_cny > Decimal::ZERO {
+        let raw = amount_usd * usd_to_cny;
+        let rounded =
+            raw.round_dp_with_strategy(2, rust_decimal::RoundingStrategy::MidpointNearestEven);
+        if rounded.is_zero() && raw > Decimal::ZERO {
+            raw.round_dp_with_strategy(6, rust_decimal::RoundingStrategy::MidpointNearestEven)
+                .normalize()
+        } else {
+            rounded
+        }
+    } else {
+        amount_usd
+    }
+}
+
 fn synthesize_targeted_mine_config(
     defaults: &crate::MiningDefaults,
     arena: &qsuite_factor_service::MiningArenaRecord,
@@ -358,11 +374,47 @@ fn synthesize_targeted_mine_config(
     proposal: &LlmMiningProposalRecord,
     approve: &ApproveLlmMiningProposalInput,
 ) -> Result<(String, Option<String>, usize)> {
-    let mut table: toml::Table = toml::from_str(&defaults.config_toml)
-        .map_err(|_| JobsError::Invalid("invalid stored mining defaults".into()))?;
+    let mut table = toml::Table::new();
+    {
+        let llm = table
+            .entry("llm")
+            .or_insert_with(|| toml::Value::Table(toml::Table::new()))
+            .as_table_mut()
+            .expect("inserted llm table");
+        if let Some(effort) = &model.default_reasoning_effort {
+            llm.entry("reasoning_effort")
+                .or_insert_with(|| toml::Value::String(effort.clone()));
+        }
+        if let Some(value) = model.default_temperature {
+            llm.entry("temperature")
+                .or_insert(toml::Value::Float(value));
+        }
+        for (key, value) in [
+            ("max_tokens", model.default_max_tokens),
+            ("batch_size", model.default_batch_size),
+            ("timeout_secs", model.timeout_secs),
+            ("max_retries", model.max_retries),
+        ] {
+            if let Some(value) = value {
+                llm.entry(key).or_insert(toml::Value::Integer(value.into()));
+            }
+        }
+        if let Some(batch_size) = approve.batch_size {
+            llm.insert("batch_size".into(), toml::Value::Integer(batch_size as i64));
+        }
+        if let Some(toml::Value::String(value)) = llm.get_mut("reasoning_effort") {
+            if value.trim().is_empty() {
+                llm.remove("reasoning_effort");
+            } else {
+                *value = value.trim().to_owned();
+            }
+        }
+        validate_effort(llm, model)?;
+    }
+
     defaults.fill_missing(&mut table)?;
 
-    // Sanitize and configure [llm]
+    // Sanitize [llm] after filling site defaults
     let llm = table
         .entry("llm")
         .or_insert_with(|| toml::Value::Table(toml::Table::new()))
@@ -372,34 +424,20 @@ fn synthesize_targeted_mine_config(
     llm.remove("model");
     llm.remove("api_key");
     llm.remove("api_key_env");
-    if let Some(effort) = &model.default_reasoning_effort {
-        llm.entry("reasoning_effort")
-            .or_insert_with(|| toml::Value::String(effort.clone()));
-    }
-    if let Some(value) = model.default_temperature {
-        llm.entry("temperature")
-            .or_insert(toml::Value::Float(value));
-    }
-    for (key, value) in [
-        ("max_tokens", model.default_max_tokens),
-        ("batch_size", model.default_batch_size),
-        ("timeout_secs", model.timeout_secs),
-        ("max_retries", model.max_retries),
-    ] {
-        if let Some(value) = value {
-            llm.entry(key).or_insert(toml::Value::Integer(value.into()));
+    if let Some(toml::Value::String(value)) = llm.get_mut("reasoning_effort") {
+        if value.trim().is_empty() {
+            llm.remove("reasoning_effort");
+        } else {
+            *value = value.trim().to_owned();
         }
     }
-    if let Some(batch_size) = approve.batch_size {
-        llm.insert("batch_size".into(), toml::Value::Integer(batch_size as i64));
-    }
+    validate_effort(llm, model)?;
     let effective_batch_size = llm
         .get("batch_size")
         .and_then(toml::Value::as_integer)
         .and_then(|v| usize::try_from(v).ok())
         .filter(|&v| v > 0)
         .unwrap_or(qsuite_mining::LlmConfig::default().batch_size);
-    validate_effort(llm, model)?;
 
     // Monotonically tighten complexity_gate and quality_gate.max_two_sided_turnover
     let base_config = qsuite_mining::MineConfig::deserialize_toml(
@@ -520,8 +558,12 @@ fn synthesize_targeted_mine_config(
         .map_err(|_| JobsError::Invalid("could not encode targeted mining TOML".into()))?;
     let parsed = qsuite_mining::MineConfig::deserialize_toml(&snapshot)
         .map_err(|e| JobsError::Invalid(e.to_string()))?;
+    let market = arena
+        .market
+        .parse::<qsuite_core::MarketDomain>()
+        .map_err(|e| JobsError::Invalid(e.to_string()))?;
     parsed
-        .validate_parameters()
+        .validate_parameters_for_market(market)
         .map_err(|e| JobsError::Invalid(e.to_string()))?;
     Ok((snapshot, effort, effective_max_candidates))
 }
@@ -820,10 +862,12 @@ impl JobManager {
                 "max_total_output_tokens must be >= 1".into(),
             ));
         }
-        let defaults = self.get_mining_defaults()?;
+        let fallback_usd_to_cny = self.inner.cfg.usd_to_cny;
         let reviewer = reviewer_subject.trim().to_owned();
         let review_note = clean_opt_text(input.review_note.as_deref());
         let record = self.db_pool().write_tx(move |tx| {
+            let defaults = Store::mining_defaults_in(tx)?;
+            let usd_to_cny = Store::effective_usd_to_cny_in(tx, fallback_usd_to_cny);
             let row = load_proposal_in(tx, proposal_id)?;
             if row.record.status != LlmMiningProposalStatus::Pending {
                 return Err(JobsError::Conflict(format!(
@@ -847,7 +891,9 @@ impl JobManager {
             };
             let (snapshot, effort, effective_max_candidates) =
                 synthesize_targeted_mine_config(&defaults, &arena, &model, &row.record, &input)?;
-            let effective_cost = input.max_total_cost.or(row.record.max_total_cost);
+            let effective_cost_usd = input.max_total_cost.or(row.record.max_total_cost);
+            let job_max_total_cost = effective_cost_usd
+                .map(|usd| cost_usd_to_currency(usd, &model.schedule.currency, usd_to_cny));
             let effective_tokens = input
                 .max_total_output_tokens
                 .or(row.record.max_total_output_tokens);
@@ -867,7 +913,7 @@ impl JobManager {
                 cost_policy: CostPolicy {
                     max_cost_per_factor: None,
                     window_secs: defaults.window_secs,
-                    max_total_cost: effective_cost,
+                    max_total_cost: job_max_total_cost,
                     max_total_output_tokens: effective_tokens,
                 },
             };
@@ -900,7 +946,7 @@ impl JobManager {
                     model.id,
                     effective_max_candidates as i64,
                     effective_rounds.map(|v| v as i64),
-                    effective_cost.map(|d| d.to_string()),
+                    effective_cost_usd.map(|d| d.to_string()),
                     effective_tokens,
                     job.id,
                     job.id.to_string(),

@@ -224,8 +224,12 @@ async fn proposal_approval_monotonic_tightening_and_single_wave_stop() {
     assert_eq!(job.max_waves, Some(1));
     assert_eq!(job.mining_arena_id, arena_id);
     assert_eq!(
-        job.cost_policy.max_total_cost,
+        approved.max_total_cost,
         Some(Decimal::from_str("5.00").unwrap())
+    );
+    assert_eq!(
+        job.cost_policy.max_total_cost,
+        Some(Decimal::from_str("33.40").unwrap())
     );
     assert_eq!(job.cost_policy.max_total_output_tokens, Some(200_000));
 
@@ -688,4 +692,276 @@ async fn proposal_validation_filters_explicit_model_and_crash_recovery_max_waves
         manager.cancel_llm_mining_proposal(&research, p.id),
         Err(JobsError::Conflict(_))
     ));
+}
+
+#[test]
+fn approval_inherits_model_defaults_converts_cny_cost_and_supports_crypto_arena() {
+    let tmp = tempdir().unwrap();
+    let layout = StorageLayout::new(tmp.path().join("home"), PathSource::Cli);
+    layout.ensure_dirs().unwrap();
+    let mut cfg = JobsConfig::new(layout);
+    cfg.usd_to_cny = Decimal::from_str("6.68").unwrap();
+    cfg.llm_api_keys
+        .insert("deepseek".into(), "test-key".into());
+    let manager = JobManager::new(cfg).unwrap();
+
+    let cn_arena = manager
+        .factor_service()
+        .create_mining_arena(CreateMiningArenaInput {
+            market: "cn_a",
+            bar_interval: "1d",
+            fee_bps: 0.0,
+            name: "qa_cn_arena",
+            description: "",
+            universe: "all-stock",
+            benchmark: "000300.SH",
+            min_list_days: 60,
+            neutralize: "industry",
+            exec_price: "open",
+            start_date: "2018-01-01",
+            end_date: "2023-12-31",
+        })
+        .unwrap();
+    let crypto_arena = manager
+        .factor_service()
+        .create_mining_arena(CreateMiningArenaInput {
+            market: "crypto",
+            bar_interval: "1h",
+            fee_bps: 5.0,
+            name: "qa_crypto_arena",
+            description: "btc perp arena",
+            universe: "BTCUSDT-PERP.BINANCE",
+            benchmark: "BTCUSDT.BINANCE",
+            min_list_days: 0,
+            neutralize: "none",
+            exec_price: "open",
+            start_date: "2023-01-01",
+            end_date: "2023-12-31",
+        })
+        .unwrap();
+
+    // Create a CNY model with explicit non-default LLM parameters.
+    let mut cny_schedule = manager.store().list_models().unwrap()[0].schedule.clone();
+    cny_schedule.currency = "CNY".into();
+    let cny_model = manager
+        .store()
+        .create_model(&qsuite_jobs::LlmModelInput {
+            provider_id: "deepseek".into(),
+            api_model: "deepseek-cny-custom".into(),
+            display_name: "DeepSeek CNY Custom".into(),
+            schedule: cny_schedule,
+            supports_temperature: true,
+            supports_json_object: true,
+            reasoning_efforts: vec!["medium".into(), "high".into()],
+            default_reasoning_effort: Some("high".into()),
+            default_temperature: Some(0.35),
+            default_max_tokens: Some(12345),
+            default_batch_size: Some(4),
+            timeout_secs: Some(240),
+            max_retries: Some(5),
+            pricing_source_id: None,
+            sort_order: 99,
+        })
+        .unwrap();
+
+    let research = research_actor("pid-qa-defaults");
+    let proposal = manager
+        .create_llm_mining_proposal(
+            &research,
+            "alice",
+            &cn_arena.name,
+            CreateLlmMiningProposalInput {
+                title: Some("QA model defaults and CNY".into()),
+                topic: "测试模型默认参数与 CNY 汇率折算".into(),
+                preferred_field_groups: vec!["fundamental".into()],
+                guidance_notes: None,
+                max_two_sided_turnover: None,
+                max_ast_nodes: None,
+                max_ast_depth: None,
+                max_candidates: 24,
+                max_rounds: None,
+                max_total_cost: Some(Decimal::from_str("5.00").unwrap()),
+                max_total_output_tokens: None,
+                requested_model_id: Some(cny_model.id),
+            },
+        )
+        .unwrap();
+    let approved = manager
+        .approve_llm_mining_proposal(
+            &TaskActor::Admin,
+            "admin",
+            proposal.id,
+            ApproveLlmMiningProposalInput::default(),
+        )
+        .unwrap();
+    assert_eq!(approved.status, LlmMiningProposalStatus::Approved);
+    assert_eq!(
+        approved.max_total_cost,
+        Some(Decimal::from_str("5.00").unwrap())
+    );
+    let job = manager.store().get_job(approved.job_id.unwrap()).unwrap();
+    assert_eq!(job.currency, "CNY");
+    assert_eq!(
+        job.cost_policy.max_total_cost,
+        Some(Decimal::from_str("33.40").unwrap()),
+        "5.00 USD * 6.68 must convert to 33.40 CNY on the CNY job"
+    );
+    assert_eq!(job.reasoning_effort.as_deref(), Some("high"));
+    let parsed_cfg = qsuite_mining::MineConfig::deserialize_toml(&job.config_toml).unwrap();
+    assert_eq!(parsed_cfg.llm.reasoning_effort.as_deref(), Some("high"));
+    assert_eq!(parsed_cfg.llm.temperature, Some(0.35));
+    assert_eq!(parsed_cfg.llm.max_tokens, Some(12345));
+    assert_eq!(parsed_cfg.llm.batch_size, 4);
+    assert_eq!(parsed_cfg.llm.timeout_secs, 240);
+    assert_eq!(parsed_cfg.llm.max_retries, 5);
+    assert_eq!(parsed_cfg.budget.max_rounds, 24usize.div_ceil(4) + 2);
+
+    // Crypto arena with BTCUSDT.BINANCE benchmark must propose and approve cleanly.
+    let crypto_prop = manager
+        .create_llm_mining_proposal(
+            &research,
+            "alice",
+            &crypto_arena.name,
+            CreateLlmMiningProposalInput {
+                title: Some("Crypto perp orderflow".into()),
+                topic: "永续资金费率与订单流反转".into(),
+                preferred_field_groups: vec!["crypto_perp".into(), "crypto_orderflow".into()],
+                guidance_notes: None,
+                max_two_sided_turnover: None,
+                max_ast_nodes: Some(24),
+                max_ast_depth: Some(5),
+                max_candidates: 16,
+                max_rounds: Some(3),
+                max_total_cost: Some(Decimal::from_str("2.50").unwrap()),
+                max_total_output_tokens: None,
+                requested_model_id: None,
+            },
+        )
+        .unwrap();
+    let crypto_approved = manager
+        .approve_llm_mining_proposal(
+            &TaskActor::Admin,
+            "admin",
+            crypto_prop.id,
+            ApproveLlmMiningProposalInput::default(),
+        )
+        .unwrap();
+    assert_eq!(crypto_approved.status, LlmMiningProposalStatus::Approved);
+    let crypto_job = manager
+        .store()
+        .get_job(crypto_approved.job_id.unwrap())
+        .unwrap();
+    let crypto_cfg = qsuite_mining::MineConfig::deserialize_toml(&crypto_job.config_toml).unwrap();
+    assert_eq!(crypto_cfg.eval.universe, "BTCUSDT-PERP.BINANCE");
+    assert_eq!(
+        crypto_cfg.eval.benchmark.as_deref(),
+        Some("BTCUSDT.BINANCE")
+    );
+    assert_eq!(crypto_cfg.eval.min_list_days, 0);
+    assert_eq!(crypto_cfg.eval.neutralize.as_deref(), Some("none"));
+    assert!(
+        crypto_cfg
+            .validate_parameters_for_market(qsuite_core::MarketDomain::Crypto)
+            .is_ok()
+    );
+}
+
+#[test]
+fn approval_reads_mining_defaults_inside_write_tx_preventing_toctou() {
+    let tmp = tempdir().unwrap();
+    let (manager, _arena_id) = make_manager_with_hook(tmp.path(), None);
+    let research = research_actor("pid-toctou");
+    let proposal = manager
+        .create_llm_mining_proposal(
+            &research,
+            "alice",
+            "a_2023",
+            CreateLlmMiningProposalInput {
+                title: None,
+                topic: "TOCTOU 并发收紧站点默认门槛".into(),
+                preferred_field_groups: vec![],
+                guidance_notes: None,
+                max_two_sided_turnover: Some(1.5),
+                max_ast_nodes: Some(48),
+                max_ast_depth: Some(8),
+                max_candidates: 20,
+                max_rounds: None,
+                max_total_cost: None,
+                max_total_output_tokens: None,
+                requested_model_id: None,
+            },
+        )
+        .unwrap();
+
+    // Acquire the SQLite write lock first and tighten mining_defaults right before releasing,
+    // while another thread calls approve_llm_mining_proposal concurrently. Because approval reads
+    // mining_defaults inside the same IMMEDIATE write_tx, it must observe the tightened values.
+    let barrier = Arc::new(std::sync::Barrier::new(2));
+    let m_approve = manager.clone();
+    let b_approve = barrier.clone();
+    let prop_id = proposal.id;
+    let handle = std::thread::spawn(move || {
+        b_approve.wait();
+        m_approve
+            .approve_llm_mining_proposal(
+                &TaskActor::Admin,
+                "admin",
+                prop_id,
+                ApproveLlmMiningProposalInput::default(),
+            )
+            .unwrap()
+    });
+
+    manager
+        .db_pool()
+        .write_tx(|tx| {
+            // Signal the approval thread to begin while we hold the SQLite write lock.
+            barrier.wait();
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            let mut cur: qsuite_jobs::MiningDefaults = tx.query_row(
+                "SELECT value_json FROM settings WHERE key='mining_defaults'",
+                [],
+                |row| {
+                    let raw: String = row.get(0)?;
+                    serde_json::from_str(&raw).map_err(|e| {
+                        rusqlite::Error::FromSqlConversionFailure(
+                            0,
+                            rusqlite::types::Type::Text,
+                            Box::new(e),
+                        )
+                    })
+                },
+            )?;
+            let mut tbl: toml::Table = toml::from_str(&cur.config_toml).unwrap();
+            tbl.entry("complexity_gate")
+                .or_insert_with(|| toml::Value::Table(toml::Table::new()))
+                .as_table_mut()
+                .unwrap()
+                .insert("max_ast_nodes".into(), toml::Value::Integer(18));
+            tbl.entry("quality_gate")
+                .or_insert_with(|| toml::Value::Table(toml::Table::new()))
+                .as_table_mut()
+                .unwrap()
+                .insert("max_two_sided_turnover".into(), toml::Value::Float(0.45));
+            cur.config_toml = toml::to_string(&tbl).unwrap();
+            tx.execute(
+                "UPDATE settings SET value_json=?1 WHERE key='mining_defaults'",
+                [serde_json::to_string(&cur)?],
+            )?;
+            Ok::<_, JobsError>(())
+        })
+        .unwrap();
+
+    let approved = handle.join().unwrap();
+    let job = manager.store().get_job(approved.job_id.unwrap()).unwrap();
+    let cfg = qsuite_mining::MineConfig::deserialize_toml(&job.config_toml).unwrap();
+    assert_eq!(
+        cfg.complexity_gate.max_ast_nodes, 18,
+        "approval must observe concurrently tightened site max_ast_nodes inside write_tx"
+    );
+    assert_eq!(
+        cfg.quality_gate.max_two_sided_turnover,
+        Some(0.45),
+        "approval must observe concurrently tightened site max_two_sided_turnover inside write_tx"
+    );
 }

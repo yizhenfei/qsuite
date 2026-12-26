@@ -2746,9 +2746,9 @@ fn cli_factor_list_server_filters_encoding_and_validation() {
 fn llm_mine_cli_commands() {
     let m = Mock::new();
 
-    // propose with full typed flags
+    // propose with full typed flags (exact decimal string preserved without f64 truncation)
     let (created, bodies) = m.run(
-        "llm-mine propose --arena r1 --topic low_turnover_growth --title t1 --prefer-groups fundamental,event --guidance focus_earnings --max-candidates 50 --max-rounds 6 --max-turnover 0.65 --max-ast-nodes 32 --max-ast-depth 6 --max-total-cost 5.5 --max-output-tokens 100000 --model-id 2",
+        "llm-mine propose --arena r1 --topic low_turnover_growth --title t1 --prefer-groups fundamental,event --guidance focus_earnings --max-candidates 50 --max-rounds 6 --max-turnover 0.65 --max-ast-nodes 32 --max-ast-depth 6 --max-total-cost 5.00 --max-output-tokens 100000 --model-id 2",
         vec![(
             "POST /mining-arenas/r1/llm-proposals",
             json!({"id": 11, "status": "pending", "max_candidates": 50}),
@@ -2767,9 +2767,35 @@ fn llm_mine_cli_commands() {
     assert_eq!(bodies[0]["max_two_sided_turnover"], 0.65);
     assert_eq!(bodies[0]["max_ast_nodes"], 32);
     assert_eq!(bodies[0]["max_ast_depth"], 6);
-    assert_eq!(bodies[0]["max_total_cost"], "5.5");
+    assert_eq!(bodies[0]["max_total_cost"], "5.00");
     assert_eq!(bodies[0]["max_total_output_tokens"], 100000);
     assert_eq!(bodies[0]["requested_model_id"], 2);
+
+    // High-precision decimal string must pass verbatim without binary64 rounding
+    let (_, hp_bodies) = m.run(
+        "llm-mine propose --arena r1 --topic precision --max-total-cost 12.3456789012345678",
+        vec![(
+            "POST /mining-arenas/r1/llm-proposals",
+            json!({"id": 19, "status": "pending"}),
+        )],
+    );
+    assert_eq!(hp_bodies[0]["max_total_cost"], "12.3456789012345678");
+
+    // Non-positive or malformed decimals rejected at CLI parse time
+    for bad in ["0", "0.00", "-1.5", "NaN", "1e2", ".5", "5."] {
+        let (err_cost, _) = m.execute(
+            m.cli(&format!(
+                "llm-mine propose --arena r1 --topic x --max-total-cost {bad}"
+            )),
+            vec![],
+            "secret",
+            false,
+        );
+        assert!(
+            !err_cost.to_string().is_empty(),
+            "expected error for --max-total-cost {bad}"
+        );
+    }
 
     // NaN rejected at CLI parsing level by Option<serde_json::Number>
     let (err_nan, _) = m.execute(
@@ -2800,7 +2826,7 @@ fn llm_mine_cli_commands() {
     assert_eq!(shown["id"], 11);
 
     let (approved, approve_bodies) = m.run(
-        "llm-mine approve 11 --model-id 3 --max-candidates 40 --max-total-cost 4.25 --max-output-tokens 80000 --note approved_ok",
+        "llm-mine approve 11 --model-id 3 --max-candidates 40 --max-total-cost 4.2500 --max-output-tokens 80000 --note approved_ok",
         vec![(
             "POST /llm-proposals/11/approve",
             json!({"id": 11, "status": "approved", "job_id": 99}),
@@ -2809,7 +2835,7 @@ fn llm_mine_cli_commands() {
     assert_eq!(approved["job_id"], 99);
     assert_eq!(approve_bodies[0]["model_id"], 3);
     assert_eq!(approve_bodies[0]["max_candidates"], 40);
-    assert_eq!(approve_bodies[0]["max_total_cost"], "4.25");
+    assert_eq!(approve_bodies[0]["max_total_cost"], "4.2500");
     assert_eq!(approve_bodies[0]["max_total_output_tokens"], 80000);
     assert_eq!(approve_bodies[0]["review_note"], "approved_ok");
 
@@ -2880,32 +2906,54 @@ fn llm_mine_cli_commands() {
     );
     assert!(err_can.to_string().contains("cancelled"), "{err_can}");
 
-    // wait exits non-zero when approved job fails, is cancelled, returns unknown status, or times out
+    // wait exits non-zero when approved job fails, including linked task_id in message and JSON
+    let mut fail_cmd = m.base_cli();
+    fail_cmd.args(["--json", "llm-mine", "wait", "14"]);
     let (err_job_fail, _) = m.execute(
-        m.cli("llm-mine wait 14"),
+        fail_cmd,
         vec![(
             "GET /llm-proposals/14",
-            json!({"id": 14, "status": "approved", "job_progress": {"job_status": "failed"}}),
+            json!({
+                "id": 14,
+                "status": "approved",
+                "job_id": 420,
+                "task_id": "420",
+                "job_progress": {"job_status": "failed"}
+            }),
         )],
         "secret",
         false,
     );
     assert!(
-        err_job_fail.to_string().contains("mining job failed"),
+        err_job_fail
+            .as_str()
+            .unwrap()
+            .contains("mining job failed (task_id=420)"),
         "{err_job_fail}"
     );
 
+    let mut can_cmd = m.base_cli();
+    can_cmd.args(["--json", "llm-mine", "wait", "15"]);
     let (err_job_can, _) = m.execute(
-        m.cli("llm-mine wait 15"),
+        can_cmd,
         vec![(
             "GET /llm-proposals/15",
-            json!({"id": 15, "status": "approved", "job_progress": {"job_status": "cancelled"}}),
+            json!({
+                "id": 15,
+                "status": "approved",
+                "job_id": 421,
+                "task_id": "421",
+                "job_progress": {"job_status": "cancelled"}
+            }),
         )],
         "secret",
         false,
     );
     assert!(
-        err_job_can.to_string().contains("mining job cancelled"),
+        err_job_can
+            .as_str()
+            .unwrap()
+            .contains("mining job cancelled (task_id=421)"),
         "{err_job_can}"
     );
 
@@ -2946,5 +2994,123 @@ fn llm_mine_cli_commands() {
     assert!(
         err_timeout.to_string().contains("wait timeout"),
         "{err_timeout}"
+    );
+}
+
+#[test]
+fn llm_mine_wait_retries_502_503_504_and_keeps_stdout_clean_json() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("client.toml"),
+        format!("default_profile='p'\n[profiles.p]\nurl='{url}'\ntoken='secret'\n"),
+    )
+    .unwrap();
+    let server = thread::spawn(move || {
+        let respond = |mut sock: std::net::TcpStream, status: u16, body: &str| {
+            let mut reader = BufReader::new(sock.try_clone().unwrap());
+            let mut line = String::new();
+            let _ = reader.read_line(&mut line);
+            loop {
+                let mut h = String::new();
+                if reader.read_line(&mut h).unwrap_or(0) == 0 || h == "\r\n" {
+                    break;
+                }
+            }
+            let _ = write!(
+                sock,
+                "HTTP/1.1 {status} Reply\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            line
+        };
+        for status in [502u16, 503, 504] {
+            let (sock, _) = listener.accept().unwrap();
+            assert!(
+                respond(
+                    sock,
+                    status,
+                    r#"{"error":{"code":"transient","message":"retry"}}"#
+                )
+                .starts_with("GET /api/llm-proposals/88 ")
+            );
+        }
+        let (sock, _) = listener.accept().unwrap();
+        assert!(
+            respond(
+                sock,
+                200,
+                r#"{"id":88,"status":"approved","job_id":901,"task_id":"901","job_progress":{"job_status":"completed","generated_candidates":16,"accepted_count":3}}"#
+            )
+            .starts_with("GET /api/llm-proposals/88 ")
+        );
+    });
+    let out = Command::new(env!("CARGO_BIN_EXE_qsuite"))
+        .current_dir(dir.path())
+        .env("QSUITE_CLIENT_CONFIG", dir.path().join("client.toml"))
+        .env("NO_PROXY", "*")
+        .env("no_proxy", "*")
+        .args(["--json", "llm-mine", "wait", "88", "--interval", "1"])
+        .output()
+        .unwrap();
+    server.join().unwrap();
+    assert!(
+        out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let parsed: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(parsed["id"], 88);
+    assert_eq!(parsed["job_progress"]["job_status"], "completed");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("retry 1/10"), "{stderr}");
+    assert!(stderr.contains("retry 3/10"), "{stderr}");
+
+    // Verify raw JSON error envelope carries linked task_id on job failure.
+    let fail_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let fail_url = format!("http://{}", fail_listener.local_addr().unwrap());
+    fs::write(
+        dir.path().join("client.toml"),
+        format!("default_profile='p'\n[profiles.p]\nurl='{fail_url}'\ntoken='secret'\n"),
+    )
+    .unwrap();
+    let fail_server = thread::spawn(move || {
+        let (mut sock, _) = fail_listener.accept().unwrap();
+        let mut reader = BufReader::new(sock.try_clone().unwrap());
+        let mut line = String::new();
+        let _ = reader.read_line(&mut line);
+        loop {
+            let mut h = String::new();
+            if reader.read_line(&mut h).unwrap_or(0) == 0 || h == "\r\n" {
+                break;
+            }
+        }
+        let body = r#"{"id":89,"status":"approved","job_id":902,"task_id":"902","job_progress":{"job_status":"failed"}}"#;
+        let _ = write!(
+            sock,
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+    });
+    let fail_out = Command::new(env!("CARGO_BIN_EXE_qsuite"))
+        .current_dir(dir.path())
+        .env("QSUITE_CLIENT_CONFIG", dir.path().join("client.toml"))
+        .env("NO_PROXY", "*")
+        .env("no_proxy", "*")
+        .args(["--json", "llm-mine", "wait", "89", "--interval", "1"])
+        .output()
+        .unwrap();
+    fail_server.join().unwrap();
+    assert!(!fail_out.status.success());
+    let fail_json: Value = serde_json::from_slice(&fail_out.stdout).unwrap();
+    assert_eq!(fail_json["error"]["code"], "task_failed");
+    assert_eq!(fail_json["error"]["task_id"], "902");
+    assert!(
+        fail_json["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("task_id=902"),
+        "{fail_json}"
     );
 }

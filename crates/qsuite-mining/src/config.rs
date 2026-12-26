@@ -1,5 +1,7 @@
-use qsuite_core::TradeDate;
-use qsuite_factor_types::eval::{EvalConfig, EvalTypeError, NeutralizeMode, UniverseSpec};
+use qsuite_core::{CryptoInstrumentId, MarketDomain, TradeDate};
+use qsuite_factor_types::eval::{
+    EvalConfig, EvalTypeError, ExecPriceMode, NeutralizeMode, UniverseSpec,
+};
 pub use qsuite_factor_types::gate::*;
 use qsuite_llm_client::{LlmConfig, LlmError};
 use serde::{Deserialize, Serialize};
@@ -120,6 +122,54 @@ impl MineEvalConfig {
         }
         Ok(eval)
     }
+
+    pub fn validate_for_market(&self, market: MarketDomain) -> Result<(), LlmError> {
+        match market {
+            MarketDomain::CnA => self.to_eval_config().map(|_| ()),
+            MarketDomain::Crypto => {
+                self.validate()?;
+                let date = |value: &str, field: &str| {
+                    value
+                        .parse::<TradeDate>()
+                        .map_err(|_| LlmError::Config(field.into()))
+                };
+                let start = date(&self.start_date, "eval.start_date")?;
+                let end = self
+                    .end_date
+                    .as_deref()
+                    .map(|v| date(v, "eval.end_date"))
+                    .transpose()?;
+                if end.is_some_and(|e| e < start) {
+                    return Err(LlmError::Config("eval.end_date precedes start_date".into()));
+                }
+                self.universe
+                    .trim()
+                    .parse::<CryptoInstrumentId>()
+                    .map_err(|e| LlmError::Config(format!("eval.universe: {e}")))?;
+                if let Some(benchmark) = self.benchmark.as_deref() {
+                    benchmark
+                        .trim()
+                        .parse::<CryptoInstrumentId>()
+                        .map_err(|e| LlmError::Config(format!("eval.benchmark: {e}")))?;
+                }
+                if self.min_list_days != 0 {
+                    return Err(LlmError::Config(
+                        "eval.min_list_days must be 0 for crypto".into(),
+                    ));
+                }
+                if let Some(neutralize) = self.neutralize.as_deref() {
+                    let mode = neutralize.parse::<NeutralizeMode>().map_err(eval_err)?;
+                    if mode != NeutralizeMode::None {
+                        return Err(LlmError::Config(
+                            "eval.neutralize must be 'none' for crypto".into(),
+                        ));
+                    }
+                }
+                self.exec_price.parse::<ExecPriceMode>().map_err(eval_err)?;
+                Ok(())
+            }
+        }
+    }
 }
 
 impl MineConfig {
@@ -133,18 +183,26 @@ impl MineConfig {
     }
 
     pub fn validate(&self) -> Result<(), LlmError> {
+        self.validate_for_market(MarketDomain::CnA)
+    }
+
+    pub fn validate_for_market(&self, market: MarketDomain) -> Result<(), LlmError> {
         if self.llm.endpoint.trim().is_empty() {
             return Err(LlmError::Config("llm.endpoint".into()));
         }
         if self.llm.model.trim().is_empty() {
             return Err(LlmError::Config("llm.model".into()));
         }
-        self.validate_parameters()
+        self.validate_parameters_for_market(market)
     }
 
     pub fn validate_parameters(&self) -> Result<(), LlmError> {
+        self.validate_parameters_for_market(MarketDomain::CnA)
+    }
+
+    pub fn validate_parameters_for_market(&self, market: MarketDomain) -> Result<(), LlmError> {
         self.llm.validate()?;
-        self.eval.to_eval_config()?;
+        self.eval.validate_for_market(market)?;
         self.complexity_gate
             .validate()
             .map_err(|field| LlmError::Config(field.into()))?;

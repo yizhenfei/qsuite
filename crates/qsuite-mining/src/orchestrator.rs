@@ -856,9 +856,13 @@ impl<'a> MineOrchestrator<'a> {
         self.config.eval.min_list_days = range.min_list_days;
         self.config.eval.neutralize = Some(range.neutralize.clone());
         self.config.eval.exec_price = range.exec_price.clone();
-        self.config.validate()?;
+        let arena_market = range
+            .market
+            .parse::<qsuite_core::MarketDomain>()
+            .map_err(|e| LlmError::Config(e.to_string()))?;
+        self.config.validate_for_market(arena_market)?;
         range.tighten_quality_gate(&mut self.config.quality_gate);
-        self.config.validate()?;
+        self.config.validate_for_market(arena_market)?;
         let mut backend = self.backend.borrow_mut();
         #[cfg(any(test, feature = "test-support"))]
         let mut local_data = self.local_engine.borrow_mut();
@@ -1093,25 +1097,39 @@ impl<'a> MineOrchestrator<'a> {
             }
             let mut messages =
                 build_feedback_window_messages(&system, &opening, &completed_window, window_rounds);
+            if resume_run_id.is_some() {
+                let (persisted_attempts, persisted_accepted) =
+                    store.count_mining_attempts(run.id)?;
+                run.total_generated = run.total_generated.max(persisted_attempts);
+                run.total_accepted = run.total_accepted.max(persisted_accepted);
+            }
             let mut consecutive_parse_errors = 0usize;
             loop {
+                let next_round = run.rounds_completed + 1;
+                let has_pending_round = pending_assistant_by_round.contains_key(&next_round);
                 let reason = match () {
                     _ if self.stop_flag.load(Ordering::Relaxed) => "stop_requested",
                     _ if self.drain_flag.load(Ordering::Relaxed) => "drain_requested",
-                    _ if run.rounds_completed >= self.config.budget.max_rounds => "max_rounds",
-                    _ if self
-                        .config
-                        .budget
-                        .max_candidates
-                        .is_some_and(|limit| run.total_generated >= limit) =>
+                    _ if !has_pending_round
+                        && self
+                            .config
+                            .budget
+                            .max_candidates
+                            .is_some_and(|limit| run.total_generated >= limit) =>
                     {
                         "max_candidates_reached"
                     }
-                    _ if self
-                        .config
-                        .budget
-                        .max_total_tokens
-                        .is_some_and(|limit| usage.total() >= limit) =>
+                    _ if !has_pending_round
+                        && run.rounds_completed >= self.config.budget.max_rounds =>
+                    {
+                        "max_rounds"
+                    }
+                    _ if !has_pending_round
+                        && self
+                            .config
+                            .budget
+                            .max_total_tokens
+                            .is_some_and(|limit| usage.total() >= limit) =>
                     {
                         "max_total_tokens"
                     }
@@ -1383,6 +1401,10 @@ impl<'a> MineOrchestrator<'a> {
                         && recorded.feedback.is_empty()
                         && self.stop_flag.load(Ordering::Relaxed))
                 {
+                    let (persisted_attempts, persisted_accepted) =
+                        store.count_mining_attempts(run.id)?;
+                    run.total_generated = run.total_generated.max(persisted_attempts);
+                    run.total_accepted = run.total_accepted.max(persisted_accepted);
                     return Ok("stop_requested");
                 }
                 recorded.feedback.sort_by_key(|item| item.candidate_index);
@@ -1400,6 +1422,10 @@ impl<'a> MineOrchestrator<'a> {
                     &completed_window,
                     window_rounds,
                 );
+                let (persisted_attempts, persisted_accepted) =
+                    store.count_mining_attempts(run.id)?;
+                run.total_generated = run.total_generated.max(persisted_attempts);
+                run.total_accepted = run.total_accepted.max(persisted_accepted);
                 run.rounds_completed = round.round_no;
                 save_run(store, &run, usage)?;
                 round.timing.total_ms = elapsed_ms(round_start);

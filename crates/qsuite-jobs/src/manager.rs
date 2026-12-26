@@ -1092,8 +1092,12 @@ impl JobManager {
             .map_err(|_| JobsError::Invalid("could not encode mining TOML".into()))?;
         let mut parameters = qsuite_mining::MineConfig::deserialize_toml(&snapshot)
             .map_err(|e| JobsError::Invalid(e.to_string()))?;
+        let arena_market = range
+            .market
+            .parse::<qsuite_core::MarketDomain>()
+            .map_err(|e| JobsError::Invalid(e.to_string()))?;
         parameters
-            .validate_parameters()
+            .validate_parameters_for_market(arena_market)
             .map_err(|e| JobsError::Invalid(e.to_string()))?;
         range.tighten_quality_gate(&mut parameters.quality_gate);
         parameters

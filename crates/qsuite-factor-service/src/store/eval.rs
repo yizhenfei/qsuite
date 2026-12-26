@@ -875,6 +875,24 @@ impl FactorService {
                 range.name, range.market
             )));
         }
+        if report.interval != range.bar_interval {
+            return Err(FactorServiceError::InvalidInput(format!(
+                "evaluation bar_interval {:?} does not match mining arena {:?} contract {:?}",
+                report.interval, range.name, range.bar_interval
+            )));
+        }
+        if !report.fee_bps.is_finite() || f64_bits(report.fee_bps) != f64_bits(range.fee_bps) {
+            return Err(FactorServiceError::InvalidInput(format!(
+                "evaluation fee_bps {} does not match mining arena {:?} contract {}",
+                report.fee_bps, range.name, range.fee_bps
+            )));
+        }
+        if report.instruments.len() != 1 || report.instruments[0] != range.universe {
+            return Err(FactorServiceError::InvalidInput(format!(
+                "evaluation instruments {:?} do not match mining arena {:?} universe {:?}",
+                report.instruments, range.name, range.universe
+            )));
+        }
         let fmt_ms = |ms: i64| -> Result<String> {
             chrono::DateTime::from_timestamp_millis(ms)
                 .map(|dt| dt.format("%Y-%m-%d").to_string())
@@ -1646,6 +1664,63 @@ fn status_counts(
     Ok(counts)
 }
 
+fn check_mining_arena_contract(
+    range: &MiningArenaRecord,
+    c: &qsuite_factor_types::eval::EvalSummaryConfig,
+) -> Result<()> {
+    if range.market != "cn_a" {
+        return Err(FactorServiceError::InvalidInput(format!(
+            "mining range {:?} is market {:?}, not cn_a",
+            range.name, range.market
+        )));
+    }
+    check_mining_arena_window(range, &c.start_date.to_string(), &c.end_date.to_string())?;
+    let expected_min_list = range.min_list_days.to_string();
+    let actual_min_list = c.min_list_days.to_string();
+    let actual_neutralize = c.neutralize.to_string();
+    let actual_exec_price = c.exec_price.to_string();
+    for (mismatch, field, expected, actual) in [
+        (
+            c.universe != range.universe,
+            "universe",
+            range.universe.as_str(),
+            c.universe.as_str(),
+        ),
+        (
+            c.benchmark != range.benchmark,
+            "benchmark",
+            range.benchmark.as_str(),
+            c.benchmark.as_str(),
+        ),
+        (
+            c.min_list_days != range.min_list_days,
+            "min_list_days",
+            expected_min_list.as_str(),
+            actual_min_list.as_str(),
+        ),
+        (
+            actual_neutralize != range.neutralize,
+            "neutralize",
+            range.neutralize.as_str(),
+            actual_neutralize.as_str(),
+        ),
+        (
+            actual_exec_price != range.exec_price,
+            "exec_price",
+            range.exec_price.as_str(),
+            actual_exec_price.as_str(),
+        ),
+    ] {
+        if mismatch {
+            return Err(FactorServiceError::InvalidInput(format!(
+                "evaluation {field} {actual:?} does not match mining arena {:?} contract {expected:?}",
+                range.name
+            )));
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn archive_arena_eval(
     tx: &Connection,
     range: &MiningArenaRecord,
@@ -1659,7 +1734,7 @@ pub(super) fn archive_arena_eval(
         )));
     }
     let c = &report.config;
-    check_mining_arena_window(range, &c.start_date.to_string(), &c.end_date.to_string())?;
+    check_mining_arena_contract(range, c)?;
     let detail = serde_json::to_string(&StoredEvalDetail {
         research: report.research,
         yearly_breakdown: report.yearly_breakdown.clone(),

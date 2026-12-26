@@ -2016,18 +2016,7 @@ pub(crate) fn cost_to_usd(amount: Decimal, currency: &str, usd_to_cny: Decimal) 
 }
 
 fn effective_usd_to_cny(tx: &Transaction<'_>) -> Decimal {
-    tx.query_row(
-        "SELECT value_json FROM settings WHERE key = 'site_settings'",
-        [],
-        |row| row.get::<_, String>(0),
-    )
-    .optional()
-    .ok()
-    .flatten()
-    .and_then(|raw| serde_json::from_str::<SiteSettingsOverride>(&raw).ok())
-    .and_then(|s| s.usd_to_cny)
-    .filter(|&r| r > Decimal::ZERO)
-    .unwrap_or(crate::config::DEFAULT_USD_TO_CNY)
+    Store::effective_usd_to_cny_in(tx, crate::config::DEFAULT_USD_TO_CNY)
 }
 
 fn job_cost_cny(job: &Job, sort: JobSortField, usd_to_cny: Decimal) -> Option<Decimal> {
@@ -3128,12 +3117,31 @@ impl Store {
         })
     }
 
-    pub fn mining_defaults(&self) -> Result<crate::MiningDefaults> {
-        Ok(self.pool.read().query_row(
+    pub(crate) fn effective_usd_to_cny_in(conn: &Connection, fallback: Decimal) -> Decimal {
+        conn.query_row(
+            "SELECT value_json FROM settings WHERE key = 'site_settings'",
+            [],
+            |row| row.get::<_, String>(0),
+        )
+        .optional()
+        .ok()
+        .flatten()
+        .and_then(|raw| serde_json::from_str::<SiteSettingsOverride>(&raw).ok())
+        .and_then(|s| s.usd_to_cny)
+        .filter(|&r| r > Decimal::ZERO)
+        .unwrap_or(fallback)
+    }
+
+    pub(crate) fn mining_defaults_in(conn: &Connection) -> Result<crate::MiningDefaults> {
+        Ok(conn.query_row(
             "SELECT value_json FROM settings WHERE key='mining_defaults'",
             [],
             |row| json_field(row, "value_json"),
         )?)
+    }
+
+    pub fn mining_defaults(&self) -> Result<crate::MiningDefaults> {
+        Self::mining_defaults_in(&self.pool.read())
     }
 
     pub fn set_mining_defaults(

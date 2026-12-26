@@ -85,7 +85,7 @@ async fn llm_proposals_http_rbac_matrix_and_sanitization() {
         &manager.layout().home_dir,
     )
     .unwrap();
-    let router = build_router_with_auth(manager, tmp.path().join("web"), auth);
+    let router = build_router_with_auth(manager.clone(), tmp.path().join("web"), auth);
 
     // Existing admin-only endpoints remain strictly 403 for research
     for (method, path, payload) in [
@@ -288,4 +288,50 @@ async fn llm_proposals_http_rbac_matrix_and_sanitization() {
     .await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(ro_detail["id"], p1_id);
+
+    // Crypto arena (BTCUSDT.BINANCE benchmark) + exact Decimal string cost roundtrip via HTTP
+    manager
+        .factor_service()
+        .create_mining_arena(CreateMiningArenaInput {
+            market: "crypto",
+            bar_interval: "1h",
+            fee_bps: 5.0,
+            name: "crypto_2023",
+            description: "crypto perp arena",
+            universe: "BTCUSDT-PERP.BINANCE",
+            benchmark: "BTCUSDT.BINANCE",
+            min_list_days: 0,
+            neutralize: "none",
+            exec_price: "open",
+            start_date: "2023-01-01",
+            end_date: "2023-12-31",
+        })
+        .unwrap();
+    let (st, cp) = send(
+        &router,
+        Method::POST,
+        "/api/mining-arenas/crypto_2023/llm-proposals",
+        "research-a",
+        Some(json!({
+            "topic": "BTC 永续资金费率均值回归",
+            "preferred_field_groups": ["crypto_perp"],
+            "max_candidates": 16,
+            "max_total_cost": "12.34567890"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{cp}");
+    assert_eq!(cp["max_total_cost"], "12.34567890");
+    let cp_id = cp["id"].as_i64().unwrap();
+    let (st, cp_approved) = send(
+        &router,
+        Method::POST,
+        &format!("/api/llm-proposals/{cp_id}/approve"),
+        "admin-key",
+        Some(json!({ "max_total_cost": "5.00" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{cp_approved}");
+    assert_eq!(cp_approved["status"], "approved");
+    assert_eq!(cp_approved["max_total_cost"], "5.00");
 }

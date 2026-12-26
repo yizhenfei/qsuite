@@ -18,15 +18,16 @@
    - `research` 仅可向活跃靶场提交结构化申请单、查询/等待/撤回本人申请；真实 `jobs` 与 `tasks(kind='mining')` 仅在 `Admin` 显式批准时由服务端单事务合成并创建，保持 `POST /api/jobs`、`GET /api/llm/models|providers`、`GET /api/settings/mining` 继续严格 `AdminOnly`。
 2. **保留 `batch_size = 8` 与双层硬止损（`max_candidates` + `max_waves = 1`）**：
    - `LlmConfig.batch_size` 维持默认 `8`，不因小预算牺牲单轮批量去重效率与前缀缓存摊薄；
-   - `BudgetConfig` 新增可选 `max_candidates: Option<usize>`。`MineOrchestrator::run_with_hooks` 在每轮开始前校验 `run.total_generated >= max_candidates`：当某一轮完成后累计生成候选数达到上限，立即以 `"max_candidates_reached"` 正常结束当前波次，**绝不丢弃当轮已评估的合规因子**；
+   - `BudgetConfig` 新增可选 `max_candidates: Option<usize>`。`MineOrchestrator::run_with_hooks` 在恢复路径上先完成已持久化待评候选的评测，并以 `mining_attempts` 实际持久化计数为权威真源核算预算；当 `max_candidates` 与 `max_rounds` 同轮触发时优先记录 `"max_candidates_reached"`，且绝不丢弃当轮已评估的合规因子；
    - `jobs` 表新增可空列 `max_waves`（`>= 1`）。`JobManager::run_job_inner` 在每次 `complete_wave` 后校验 `waves_completed >= max_waves`，到达上限后直接以该波次的 `stop_reason`（缺省 `"max_waves_reached"`）正常结束任务，彻底杜绝自动接力跑批；所有经审批创建的定向挖掘任务强制锁定 `max_waves = 1`。
 3. **纯软提示引导（不裁剪 `firewall.rs` 允许字段表）**：
    - 基本面（`fundamental`）与事件（`event`）因子往往需要与 `close` / `cap` / `amount` 等基础价量、市值字段做比值或标准化。若在 AST 层硬拦截未选中族系，容易误杀合理跨族系经济公式。
    - 因此保留 `firewall.rs` 既有允许字段全集，将 `topic`、`preferred_field_groups`、`guidance_notes` 与目标约束格式化为结构化 `Targeted Research Brief` 注入 opening prompt 的 `Task guidance:` 段落。
    - `preferred_field_groups` 校验统一采用全仓规范的 13 个 `snake_case` 族系名（`ohlcv`, `benchmark`, `industry`, `cap_valuation`, `fundamental`, `flow_margin`, `intraday`, `ownership`, `event`, `etf`, `crypto_orderflow`, `crypto_perp`, `crypto_sentiment`）。
-4. **单调收紧换手/复杂度，严禁放宽质量门槛与穿透水印**：
-   - 审批合成 `MineConfig` 时，基准配置完全来自服务端 `MiningDefaults`，申请单中的 `max_two_sided_turnover`、`max_ast_nodes`、`max_ast_depth` 仅按 `min(default_limit, requested)` 单调收紧；其他 Gate 1/2 质量与去重门槛绝不允许放宽；
-   - `eval` 全部 7 个契约字段（含闭合 `end_date`）继续受提交层、执行层与入库层三重锁死，新产出因子自动标注 `source = 'llm'` 并继承 `discovery_end_date = arena.end_date`。
+4. **单调收紧换手/复杂度、单事务读配置与多币种/多市场契约**：
+   - 审批合成 `MineConfig` 在同一 `IMMEDIATE` 写事务内读取最新 `MiningDefaults` 与 `usd_to_cny`（杜绝 TOCTOU 竞态）；先继承所选模型默认参数再按 `MiningDefaults::fill_missing` 补齐站点默认项；申请单中的 `max_two_sided_turnover`、`max_ast_nodes`、`max_ast_depth` 仅按 `min(default_limit, requested)` 单调收紧；其他 Gate 1/2 质量与去重门槛绝不允许放宽；
+   - 申请单 `max_total_cost` 统一按 USD 十进制字符串透传并存储；若审批绑定 `CNY` 计价模型，则按事务内最新 `usd_to_cny` 汇率折算写入 `jobs.max_total_cost`；
+   - `eval` 契约在提交层、执行层与入库层三重锁死，并兼容 `cn_a` 与 `crypto`（如 `BTCUSDT.BINANCE`）靶场；入库层 `archive_arena_eval` 对起止日期执行真实交易日窗口包含校验（`start_date >= arena.start_date && end_date <= arena.end_date && start_date <= end_date`，兼容节假日/周末边界）并对 `universe`、`benchmark`、`min_list_days`、`neutralize`、`exec_price`（以及 `market`、加密 `bar_interval`/`fee_bps`/`instruments`）执行逐项全等拦截；新产出因子自动标注 `source = 'llm'` 并继承 `discovery_end_date = arena.end_date`。
 
 ---
 

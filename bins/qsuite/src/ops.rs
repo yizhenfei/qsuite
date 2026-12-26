@@ -234,6 +234,31 @@ impl Gp {
     }
 }
 
+fn parse_positive_decimal_arg(raw: &str) -> std::result::Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("expected a positive decimal number".into());
+    }
+    let mut parts = trimmed.split('.');
+    let int_part = parts.next().unwrap_or_default();
+    let frac_part = parts.next();
+    if parts.next().is_some()
+        || int_part.is_empty()
+        || !int_part.bytes().all(|b| b.is_ascii_digit())
+        || frac_part.is_some_and(|f| f.is_empty() || !f.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return Err(format!(
+            "invalid positive decimal value '{trimmed}' (expected plain digits like 5 or 5.00)"
+        ));
+    }
+    let non_zero = int_part.bytes().any(|b| b != b'0')
+        || frac_part.is_some_and(|f| f.bytes().any(|b| b != b'0'));
+    if !non_zero {
+        return Err("value must be greater than 0".into());
+    }
+    Ok(trimmed.to_owned())
+}
+
 #[derive(Subcommand)]
 pub enum LlmMine {
     Propose {
@@ -257,8 +282,8 @@ pub enum LlmMine {
         max_ast_nodes: Option<usize>,
         #[arg(long)]
         max_ast_depth: Option<usize>,
-        #[arg(long)]
-        max_total_cost: Option<serde_json::Number>,
+        #[arg(long, value_parser = parse_positive_decimal_arg)]
+        max_total_cost: Option<String>,
         #[arg(long)]
         max_output_tokens: Option<u64>,
         #[arg(long)]
@@ -295,8 +320,8 @@ pub enum LlmMine {
         max_candidates: Option<usize>,
         #[arg(long)]
         max_rounds: Option<usize>,
-        #[arg(long)]
-        max_total_cost: Option<serde_json::Number>,
+        #[arg(long, value_parser = parse_positive_decimal_arg)]
+        max_total_cost: Option<String>,
         #[arg(long)]
         max_output_tokens: Option<u64>,
         #[arg(long)]
@@ -342,7 +367,7 @@ impl LlmMine {
                     "max_two_sided_turnover": max_turnover,
                     "max_ast_nodes": max_ast_nodes,
                     "max_ast_depth": max_ast_depth,
-                    "max_total_cost": max_total_cost.map(|n| n.to_string()),
+                    "max_total_cost": max_total_cost,
                     "max_total_output_tokens": max_output_tokens,
                     "requested_model_id": model_id,
                 }));
@@ -384,7 +409,7 @@ impl LlmMine {
                     "batch_size": batch_size,
                     "max_candidates": max_candidates,
                     "max_rounds": max_rounds,
-                    "max_total_cost": max_total_cost.map(|n| n.to_string()),
+                    "max_total_cost": max_total_cost,
                     "max_total_output_tokens": max_output_tokens,
                     "review_note": note,
                 }));
@@ -404,15 +429,75 @@ impl LlmMine {
                     .unwrap_or_else(|| c.interval());
                 let start = std::time::Instant::now();
                 let mut last_sig: Option<(String, Option<String>, u64, u64)> = None;
+                let mut consecutive_errors = 0u32;
+                let mut last_task_id: Option<String> = None;
+                let mut last_status: Option<String> = None;
+                let pid = Some(proposal_id.to_string());
                 loop {
-                    let left = c.limit().map(|d| d.saturating_sub(start.elapsed()));
-                    let value = c.get_with_limit(&path, left)?;
+                    let left = || c.limit().map(|d| d.saturating_sub(start.elapsed()));
+                    let value = match c.get_with_limit(&path, left()) {
+                        Ok(v) => {
+                            consecutive_errors = 0;
+                            v
+                        }
+                        Err(err) if crate::client::is_retryable_poll_error(err.as_ref()) => {
+                            consecutive_errors += 1;
+                            let err_task_id = last_task_id.clone().or_else(|| pid.clone());
+                            if consecutive_errors > crate::client::MAX_POLL_RETRIES {
+                                let ctx = last_task_id
+                                    .as_deref()
+                                    .map(|tid| format!(" (task_id={tid})"))
+                                    .unwrap_or_default();
+                                return Err(CliError::task_error(
+                                    "poll_retries_exhausted",
+                                    format!(
+                                        "polling {path}{ctx} failed {} times in a row ({err})",
+                                        crate::client::MAX_POLL_RETRIES
+                                    ),
+                                    err_task_id,
+                                    last_status.clone(),
+                                )
+                                .into());
+                            }
+                            let delay = crate::client::backoff_delay(consecutive_errors);
+                            eprintln!(
+                                "[proposal {proposal_id}] poll error ({err}); retry {consecutive_errors}/{} in {}s",
+                                crate::client::MAX_POLL_RETRIES,
+                                delay.as_secs()
+                            );
+                            let sleep_for = left().map_or(delay, |rem| rem.min(delay));
+                            std::thread::sleep(sleep_for);
+                            if left() == Some(std::time::Duration::ZERO) {
+                                let ctx = last_task_id
+                                    .as_deref()
+                                    .map(|tid| format!(" (task_id={tid})"))
+                                    .unwrap_or_default();
+                                return Err(CliError::timeout(
+                                    format!("wait timeout for proposal #{proposal_id}{ctx}"),
+                                    err_task_id,
+                                    last_status.clone(),
+                                )
+                                .into());
+                            }
+                            continue;
+                        }
+                        Err(err) => return Err(err),
+                    };
                     let status = value["status"].as_str().unwrap_or_default().to_owned();
                     let job_status = value
                         .get("job_progress")
                         .and_then(|p| p.get("job_status"))
                         .and_then(Value::as_str)
                         .map(str::to_owned);
+                    let linked_task_id = value["task_id"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                        .or_else(|| value["job_id"].as_i64().map(|id| id.to_string()));
+                    if linked_task_id.is_some() {
+                        last_task_id.clone_from(&linked_task_id);
+                    }
+                    last_status = Some(job_status.clone().unwrap_or_else(|| status.clone()));
                     let generated = value
                         .get("job_progress")
                         .and_then(|p| p.get("generated_candidates"))
@@ -423,7 +508,11 @@ impl LlmMine {
                         .and_then(|p| p.get("accepted_count"))
                         .and_then(Value::as_u64)
                         .unwrap_or(0);
-                    let pid = Some(proposal_id.to_string());
+                    let err_task_id = linked_task_id.clone().or_else(|| pid.clone());
+                    let task_ctx = linked_task_id
+                        .as_deref()
+                        .map(|tid| format!(" (task_id={tid})"))
+                        .unwrap_or_default();
                     match status.as_str() {
                         "rejected" => {
                             let note = value["review_note"].as_str().unwrap_or("rejected");
@@ -438,8 +527,8 @@ impl LlmMine {
                         "cancelled" => {
                             return Err(CliError::task_error(
                                 "task_cancelled",
-                                format!("proposal #{proposal_id} cancelled"),
-                                pid,
+                                format!("proposal #{proposal_id} cancelled{task_ctx}"),
+                                err_task_id,
                                 Some(status),
                             )
                             .into());
@@ -449,8 +538,8 @@ impl LlmMine {
                             Some("failed") => {
                                 return Err(CliError::task_error(
                                     "task_failed",
-                                    format!("proposal #{proposal_id} mining job failed"),
-                                    pid,
+                                    format!("proposal #{proposal_id} mining job failed{task_ctx}"),
+                                    err_task_id,
                                     Some("failed".into()),
                                 )
                                 .into());
@@ -458,8 +547,10 @@ impl LlmMine {
                             Some("cancelled") => {
                                 return Err(CliError::task_error(
                                     "task_cancelled",
-                                    format!("proposal #{proposal_id} mining job cancelled"),
-                                    pid,
+                                    format!(
+                                        "proposal #{proposal_id} mining job cancelled{task_ctx}"
+                                    ),
+                                    err_task_id,
                                     Some("cancelled".into()),
                                 )
                                 .into());
@@ -485,13 +576,12 @@ impl LlmMine {
                         eprintln!("[proposal {proposal_id}] {status} | {detail}");
                         last_sig = Some(sig);
                     }
-                    let left = || c.limit().map(|d| d.saturating_sub(start.elapsed()));
                     let sleep_for = left().map_or(poll_step, |rem| rem.min(poll_step));
                     std::thread::sleep(sleep_for);
                     if left() == Some(std::time::Duration::ZERO) {
                         return Err(CliError::timeout(
-                            format!("wait timeout for proposal #{proposal_id}"),
-                            pid,
+                            format!("wait timeout for proposal #{proposal_id}{task_ctx}"),
+                            err_task_id,
                             Some(status),
                         )
                         .into());

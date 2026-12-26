@@ -1803,4 +1803,53 @@ fn targeted_research_brief_field_groups_and_max_candidates_budget() {
 
     let zero_toml = format!("{base_toml}[budget]\nmax_candidates = 0\n");
     assert!(MineConfig::parse_toml(&zero_toml).is_err());
+
+    let crypto_toml = r#"
+[llm]
+endpoint = "https://example.test/v1"
+model = "test-model"
+[eval]
+start_date = "2023-01-01"
+end_date = "2023-12-31"
+universe = "BTCUSDT-PERP.BINANCE"
+benchmark = "BTCUSDT.BINANCE"
+min_list_days = 0
+neutralize = "none"
+exec_price = "open"
+"#;
+    let crypto_cfg = MineConfig::deserialize_toml(crypto_toml).unwrap();
+    assert!(
+        crypto_cfg
+            .validate_for_market(qsuite_core::MarketDomain::Crypto)
+            .is_ok()
+    );
+    assert!(crypto_cfg.validate().is_err());
+    let mut bad_crypto = crypto_cfg.clone();
+    bad_crypto.eval.end_date = Some("2022-12-31".into());
+    assert!(
+        bad_crypto
+            .validate_for_market(qsuite_core::MarketDomain::Crypto)
+            .is_err()
+    );
+    let mut bad_crypto = crypto_cfg.clone();
+    bad_crypto.eval.benchmark = Some("NOT_CRYPTO".into());
+    assert!(
+        bad_crypto
+            .validate_for_market(qsuite_core::MarketDomain::Crypto)
+            .is_err()
+    );
+    let mut bad_crypto = crypto_cfg.clone();
+    bad_crypto.eval.min_list_days = 10;
+    assert!(
+        bad_crypto
+            .validate_for_market(qsuite_core::MarketDomain::Crypto)
+            .is_err()
+    );
+    let mut bad_crypto = crypto_cfg;
+    bad_crypto.eval.neutralize = Some("sector".into());
+    assert!(
+        bad_crypto
+            .validate_for_market(qsuite_core::MarketDomain::Crypto)
+            .is_err()
+    );
 }

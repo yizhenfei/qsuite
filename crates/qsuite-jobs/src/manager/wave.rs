@@ -174,7 +174,15 @@ impl JobManager {
                 config.llm.supports_json_object = false;
             }
             config.llm.api_key = Some(wave.api_key.clone());
-            config.validate()?;
+            let arena_market = self
+                .factor_service()
+                .get_mining_arena(&job.mining_arena_id.to_string())
+                .map_err(|e| LlmError::Config(e.to_string()))?
+                .arena
+                .market
+                .parse::<qsuite_core::MarketDomain>()
+                .map_err(|e| LlmError::Config(e.to_string()))?;
+            config.validate_for_market(arena_market)?;
             let pending = Arc::new(Mutex::new(None));
             let request_guard = guard(
                 ctx.clone(),
