@@ -1830,6 +1830,7 @@ fn test_range(store: &FactorService, name: &str) -> MiningArenaRecord {
             exec_price: "open",
             start_date: "2020-01-01",
             end_date: "2025-12-31",
+            ..Default::default()
         })
         .unwrap()
 }
@@ -6584,6 +6585,7 @@ fn mining_range_lifecycle_watermark_firewall_and_model_prune_rule() {
             exec_price: "open",
             start_date: "2023-01-01",
             end_date: "2022-12-31",
+            ..Default::default()
         })
         .is_err()
     );
@@ -6601,6 +6603,7 @@ fn mining_range_lifecycle_watermark_firewall_and_model_prune_rule() {
             exec_price: "open",
             start_date: "2018-01-01",
             end_date: "2021-12-31",
+            ..Default::default()
         })
         .unwrap();
     let late = s
@@ -6617,6 +6620,7 @@ fn mining_range_lifecycle_watermark_firewall_and_model_prune_rule() {
             exec_price: "open",
             start_date: "2018-01-01",
             end_date: "2024-12-31",
+            ..Default::default()
         })
         .unwrap();
     let updated = s
@@ -6859,6 +6863,7 @@ fn v24_migration_accepts_size_neutralize_modes_and_rejects_subindustry() {
                 exec_price: "open",
                 start_date: "2018-01-02",
                 end_date: "2022-12-30",
+                ..Default::default()
             })
             .unwrap();
         assert_eq!(range.neutralize, mode);
@@ -6876,6 +6881,7 @@ fn v24_migration_accepts_size_neutralize_modes_and_rejects_subindustry() {
                 exec_price: "open",
                 start_date: "2018-01-02",
                 end_date: "2022-12-30",
+                ..Default::default()
             }),
             Err(FactorServiceError::InvalidInput(_))
         ));
@@ -7031,6 +7037,7 @@ fn v26_migration_and_gp_mining_store_roundtrip() {
             exec_price: "open",
             start_date: "2018-01-02",
             end_date: "2022-12-30",
+            ..Default::default()
         })
         .unwrap();
     let crypto_range = s
@@ -7047,6 +7054,7 @@ fn v26_migration_and_gp_mining_store_roundtrip() {
             exec_price: "open",
             start_date: "2021-01-01",
             end_date: "2022-12-30",
+            ..Default::default()
         })
         .unwrap();
     let cfg = GpMineConfig::default();
@@ -8126,7 +8134,7 @@ fn shard_checkpoint_persists_fences_epoch_preserves_progress_and_tracks_gc_blobs
 
 #[test]
 fn v27_experiment_assets_tags_archive_and_validate_link() {
-    assert_eq!(CURRENT_DB_VERSION, 35);
+    assert_eq!(CURRENT_DB_VERSION, 36);
     let f = Fixture::empty();
     let s = &f.store;
     let study = s
@@ -10522,6 +10530,7 @@ impl FactorService {
                             exec_price: "open",
                             start_date: "2020-01-01",
                             end_date: "2024-01-01",
+                            ..Default::default()
                         })
                         .unwrap()
                         .id
@@ -10945,6 +10954,7 @@ fn register_watermark_scheme_b_and_parent_propagation() {
             exec_price: "open",
             start_date: "2020-01-01",
             end_date: "2022-12-31",
+            ..Default::default()
         })
         .unwrap();
     let r_late = s
@@ -10961,6 +10971,7 @@ fn register_watermark_scheme_b_and_parent_propagation() {
             exec_price: "open",
             start_date: "2020-01-01",
             end_date: "2024-12-31",
+            ..Default::default()
         })
         .unwrap();
 
@@ -11693,6 +11704,7 @@ fn six_facade_handles_cover_all_domain_boundaries() {
             exec_price: "open",
             start_date: "2020-01-01",
             end_date: "2024-12-31",
+            ..Default::default()
         })
         .unwrap();
     assert_eq!(arenas.get("facade_arena").unwrap().arena.id, arena.id);
@@ -12003,6 +12015,7 @@ fn facade_arenas_and_evals_contract() {
                     exec_price: "open",
                     start_date: "2024-01-01",
                     end_date: "2024-12-31",
+                    ..Default::default()
                 },
             )?;
             let r = MiningArenaService::resolve_in(tx, "fac_arena")?;
@@ -12462,6 +12475,7 @@ fn register_and_arena_validation_error_paths() {
             exec_price: "open",
             start_date: "2024-01-01",
             end_date: "2024-06-30",
+            ..Default::default()
         })
         .unwrap();
     let crypto_arena = svc
@@ -12478,6 +12492,7 @@ fn register_and_arena_validation_error_paths() {
             exec_price: "open",
             start_date: "2024-01-01",
             end_date: "2024-06-30",
+            ..Default::default()
         })
         .unwrap();
 
@@ -12800,6 +12815,7 @@ fn lgbm_runs_gru_and_gp_seed_error_paths() {
             exec_price: "open",
             start_date: "2024-01-01",
             end_date: "2024-12-31",
+            ..Default::default()
         })
         .unwrap();
     let market = qsuite_core::MarketDomain::CnA;
@@ -12884,6 +12900,7 @@ fn time_series_arena_eval_and_standalone_gru_paths() {
             exec_price: "open",
             start_date: "2024-01-01",
             end_date: "2024-12-31",
+            ..Default::default()
         })
         .unwrap();
     let cn_arena = svc
@@ -12900,6 +12917,7 @@ fn time_series_arena_eval_and_standalone_gru_paths() {
             exec_price: "open",
             start_date: "2024-01-01",
             end_date: "2024-12-31",
+            ..Default::default()
         })
         .unwrap();
     let crypto_checked =
@@ -13297,6 +13315,9 @@ mod top5_screen {
              DROP TABLE factor_top5_screens;
              DROP INDEX IF EXISTS idx_factor_gru_seg_models_blob;
              DROP TABLE IF EXISTS factor_gru_segment_models;
+             ALTER TABLE mining_arenas DROP COLUMN max_two_sided_turnover;
+             ALTER TABLE mining_arenas DROP COLUMN min_margin_bps;
+             ALTER TABLE mining_arenas DROP COLUMN min_rank_autocorr_1d;
              DELETE FROM schema_migrations WHERE namespace='factor' AND version>=32;",
         )
         .unwrap();
@@ -14281,6 +14302,7 @@ fn gp_schema_v33_quota_exceeded_and_copy_checkpoint_progress() {
             exec_price: "open",
             start_date: "2024-01-01",
             end_date: "2024-12-31",
+            ..Default::default()
         })
         .unwrap();
     let cfg = qsuite_factor_types::gp::GpMineConfig::default();
@@ -14475,7 +14497,10 @@ fn migration_v35_allows_linear_target_kind_preserving_rows_indexes_and_fks() {
              WHERE mining_arena_id IS NOT NULL;
          CREATE INDEX idx_factor_eval_tasks_study
              ON factor_eval_tasks(study_id, segment_seq, task_id DESC);
-         DELETE FROM schema_migrations WHERE namespace='factor' AND version=35;
+         ALTER TABLE mining_arenas DROP COLUMN max_two_sided_turnover;
+         ALTER TABLE mining_arenas DROP COLUMN min_margin_bps;
+         ALTER TABLE mining_arenas DROP COLUMN min_rank_autocorr_1d;
+         DELETE FROM schema_migrations WHERE namespace='factor' AND version>=35;
          PRAGMA foreign_keys = ON;
          INSERT INTO mining_arenas(id,market,bar_interval,fee_bps,name,description,universe,benchmark,min_list_days,neutralize,exec_price,start_date,end_date,status,created_at,updated_at)
          VALUES(91,'cn_a','1d',0.0,'arena_v34','','all-stock','000300.SH',60,'sector','open','2020-01-01','2024-12-31','active','2026-01-01','2026-01-01');
@@ -14822,4 +14847,261 @@ fn factor_set_neutralize_same_mode_static_override_guard_and_fingerprint_scope()
         .unwrap();
     assert_eq!(after.items.len(), 1);
     assert!(after.items[0].has_fingerprint);
+}
+
+#[test]
+fn v36_mining_arena_admission_gates_validation_locking_and_tightening() {
+    let f = Fixture::empty();
+    let s = &f.store;
+
+    // 1. Create cn_a sector_size arena with all 3 optional admission gates.
+    let arena = s
+        .create_mining_arena(CreateMiningArenaInput {
+            market: "cn_a",
+            bar_interval: "1d",
+            fee_bps: 0.0,
+            name: "cn_a_sector_size_2018_2024",
+            description: "sector_size strict arena",
+            universe: "all-stock",
+            benchmark: "000300.SH",
+            min_list_days: 60,
+            neutralize: "sector_size",
+            exec_price: "open",
+            start_date: "2018-01-02",
+            end_date: "2024-12-31",
+            max_two_sided_turnover: Some(0.60),
+            min_margin_bps: Some(15.0),
+            min_rank_autocorr_1d: Some(0.50),
+        })
+        .unwrap();
+    assert_eq!(arena.neutralize, "sector_size");
+    assert_eq!(arena.max_two_sided_turnover, Some(0.60));
+    assert_eq!(arena.min_margin_bps, Some(15.0));
+    assert_eq!(arena.min_rank_autocorr_1d, Some(0.50));
+
+    // 2. Boundary validation failures on cn_a.
+    for (max_to, min_mb, min_ac, expected_substr) in [
+        (Some(0.0), None, None, "max_two_sided_turnover"),
+        (Some(2.01), None, None, "max_two_sided_turnover"),
+        (Some(f64::NAN), None, None, "max_two_sided_turnover"),
+        (None, Some(-0.01), None, "min_margin_bps"),
+        (None, Some(f64::INFINITY), None, "min_margin_bps"),
+        (None, None, Some(-1.01), "min_rank_autocorr_1d"),
+        (None, None, Some(1.01), "min_rank_autocorr_1d"),
+        (None, None, Some(f64::NAN), "min_rank_autocorr_1d"),
+    ] {
+        let err = s
+            .create_mining_arena(CreateMiningArenaInput {
+                market: "cn_a",
+                bar_interval: "1d",
+                fee_bps: 0.0,
+                name: "bad_gate_arena",
+                description: "",
+                universe: "all-stock",
+                benchmark: "000300.SH",
+                min_list_days: 60,
+                neutralize: "sector_size",
+                exec_price: "open",
+                start_date: "2018-01-02",
+                end_date: "2024-12-31",
+                max_two_sided_turnover: max_to,
+                min_margin_bps: min_mb,
+                min_rank_autocorr_1d: min_ac,
+            })
+            .unwrap_err();
+        assert!(matches!(err, FactorServiceError::InvalidInput(_)), "{err}");
+        assert!(err.to_string().contains(expected_substr), "{err}");
+    }
+
+    // 3. Crypto arena rejects cross-sectional admission gates with explicit field list.
+    let crypto_err = s
+        .create_mining_arena(CreateMiningArenaInput {
+            market: "crypto",
+            bar_interval: "1h",
+            fee_bps: 5.0,
+            name: "crypto_bad_gate",
+            description: "",
+            universe: "BTCUSDT-PERP.BINANCE",
+            benchmark: "BTCUSDT-PERP.BINANCE",
+            min_list_days: 0,
+            neutralize: "none",
+            exec_price: "open",
+            start_date: "2023-01-01",
+            end_date: "2024-12-31",
+            max_two_sided_turnover: Some(0.8),
+            min_margin_bps: Some(5.0),
+            min_rank_autocorr_1d: Some(0.3),
+        })
+        .unwrap_err();
+    assert!(matches!(crypto_err, FactorServiceError::InvalidInput(_)));
+    let msg = crypto_err.to_string();
+    assert!(msg.contains("max_two_sided_turnover"), "{msg}");
+    assert!(msg.contains("min_margin_bps"), "{msg}");
+    assert!(msg.contains("min_rank_autocorr_1d"), "{msg}");
+
+    // 4. Unlocked update can modify and clear admission gates; locked arena rejects gate edits.
+    let cleared = s
+        .update_mining_arena(
+            &arena.id.to_string(),
+            UpdateMiningArenaInput {
+                max_two_sided_turnover: Some(None),
+                min_margin_bps: Some(Some(20.0)),
+                min_rank_autocorr_1d: Some(Some(-0.2)),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(cleared.arena.max_two_sided_turnover, None);
+    assert_eq!(cleared.arena.min_margin_bps, Some(20.0));
+    assert_eq!(cleared.arena.min_rank_autocorr_1d, Some(-0.2));
+
+    let restored = s
+        .update_mining_arena(
+            &arena.id.to_string(),
+            UpdateMiningArenaInput {
+                max_two_sided_turnover: Some(Some(0.60)),
+                min_margin_bps: Some(Some(15.0)),
+                min_rank_autocorr_1d: Some(Some(0.50)),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    // Lock the arena via a GP run and verify gate changes are rejected with Conflict.
+    let gp_cfg = qsuite_factor_types::gp::GpMineConfig::default();
+    s.create_gp_mining_run(CreateGpMiningRunInput {
+        mining_arena_id: arena.id,
+        name: "lock_gp",
+        config: &gp_cfg,
+        submitted_by: None,
+    })
+    .unwrap();
+    for patch in [
+        UpdateMiningArenaInput {
+            max_two_sided_turnover: Some(Some(0.80)),
+            ..Default::default()
+        },
+        UpdateMiningArenaInput {
+            min_margin_bps: Some(None),
+            ..Default::default()
+        },
+        UpdateMiningArenaInput {
+            min_rank_autocorr_1d: Some(Some(0.20)),
+            ..Default::default()
+        },
+    ] {
+        let err = s
+            .update_mining_arena(&arena.id.to_string(), patch)
+            .unwrap_err();
+        assert!(matches!(err, FactorServiceError::Conflict(_)), "{err}");
+    }
+    // Name/description edits remain allowed on locked arenas, and locked gate values stayed unchanged.
+    let meta_ok = s
+        .update_mining_arena(
+            &arena.id.to_string(),
+            UpdateMiningArenaInput {
+                description: Some("updated desc"),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(meta_ok.arena.description, "updated desc");
+    assert_eq!(meta_ok.arena.max_two_sided_turnover, Some(0.60));
+    assert_eq!(meta_ok.arena.min_margin_bps, Some(15.0));
+    assert_eq!(meta_ok.arena.min_rank_autocorr_1d, Some(0.50));
+
+    // 4b. Locked crypto arena PUT with non-null cross-sectional gates returns InvalidInput
+    //     naming unsupported fields BEFORE lock Conflict.
+    let crypto_arena = s
+        .create_mining_arena(CreateMiningArenaInput {
+            market: "crypto",
+            bar_interval: "1h",
+            fee_bps: 5.0,
+            name: "crypto_locked_gate_check",
+            description: "",
+            universe: "BTCUSDT-PERP.BINANCE",
+            benchmark: "BTCUSDT-PERP.BINANCE",
+            min_list_days: 0,
+            neutralize: "none",
+            exec_price: "open",
+            start_date: "2023-01-01",
+            end_date: "2024-12-31",
+            ..Default::default()
+        })
+        .unwrap();
+    s.create_mining_run_in_arena(
+        crypto_arena.id,
+        CreateMiningRunInput {
+            model: "test-model",
+            endpoint: "http://localhost",
+            config_hash: "crypto-lock-hash",
+            config_toml: "",
+        },
+    )
+    .unwrap();
+    let locked_crypto_gate_err = s
+        .update_mining_arena(
+            &crypto_arena.id.to_string(),
+            UpdateMiningArenaInput {
+                max_two_sided_turnover: Some(Some(0.50)),
+                min_margin_bps: Some(Some(10.0)),
+                min_rank_autocorr_1d: Some(Some(0.30)),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+    assert!(
+        matches!(locked_crypto_gate_err, FactorServiceError::InvalidInput(_)),
+        "expected InvalidInput before lock Conflict, got {locked_crypto_gate_err}"
+    );
+    let cmsg = locked_crypto_gate_err.to_string();
+    assert!(cmsg.contains("max_two_sided_turnover"), "{cmsg}");
+    assert!(cmsg.contains("min_margin_bps"), "{cmsg}");
+    assert!(cmsg.contains("min_rank_autocorr_1d"), "{cmsg}");
+    // Regular locked contract edit on the same crypto arena still returns Conflict.
+    let locked_crypto_window_err = s
+        .update_mining_arena(
+            &crypto_arena.id.to_string(),
+            UpdateMiningArenaInput {
+                end_date: Some("2024-11-30"),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+    assert!(
+        matches!(locked_crypto_window_err, FactorServiceError::Conflict(_)),
+        "{locked_crypto_window_err}"
+    );
+
+    // 5. tighten_quality_gate and tighten_gp_config enforce tighten-only inheritance.
+    let mut loose = qsuite_factor_types::gate::QualityGateConfig {
+        max_two_sided_turnover: None,
+        min_margin_bps: 2.0,
+        min_rank_autocorr_1d: None,
+        ..Default::default()
+    };
+    restored.arena.tighten_quality_gate(&mut loose);
+    assert_eq!(loose.max_two_sided_turnover, Some(0.60));
+    assert_eq!(loose.min_margin_bps, 15.0);
+    assert_eq!(loose.min_rank_autocorr_1d, Some(0.50));
+
+    let mut stricter = qsuite_factor_types::gate::QualityGateConfig {
+        max_two_sided_turnover: Some(0.40),
+        min_margin_bps: 25.0,
+        min_rank_autocorr_1d: Some(0.70),
+        ..Default::default()
+    };
+    restored.arena.tighten_quality_gate(&mut stricter);
+    assert_eq!(stricter.max_two_sided_turnover, Some(0.40));
+    assert_eq!(stricter.min_margin_bps, 25.0);
+    assert_eq!(stricter.min_rank_autocorr_1d, Some(0.70));
+
+    let mut gp_loose = qsuite_factor_types::gp::GpMineConfig::default();
+    gp_loose.fitness.min_rank_autocorr = 0.25;
+    gp_loose.quality_gate.max_two_sided_turnover = Some(1.20);
+    restored.arena.tighten_gp_config(&mut gp_loose);
+    assert_eq!(gp_loose.quality_gate.max_two_sided_turnover, Some(0.60));
+    assert_eq!(gp_loose.quality_gate.min_margin_bps, 15.0);
+    assert_eq!(gp_loose.quality_gate.min_rank_autocorr_1d, Some(0.50));
+    assert_eq!(gp_loose.fitness.min_rank_autocorr, 0.50);
 }

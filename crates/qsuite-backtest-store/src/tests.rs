@@ -282,6 +282,7 @@ fn concurrent_readers_and_stores_share_one_database() {
             exec_price: "open",
             start_date: "2024-01-02",
             end_date: "2024-12-31",
+            ..Default::default()
         })
         .unwrap();
     let mut factor_process = Command::new(env::current_exe().unwrap())

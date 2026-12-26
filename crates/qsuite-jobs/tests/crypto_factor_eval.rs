@@ -573,6 +573,7 @@ fn crypto_mining_range_locks_all_cta_overrides_and_uses_inclusive_end() {
             exec_price: "open",
             start_date: "2024-12-01",
             end_date: "2024-12-31",
+            ..Default::default()
         })
         .unwrap();
     let checked =
@@ -724,6 +725,7 @@ fn cross_market_override_mutual_exclusion() {
             exec_price: "open",
             start_date: "2024-12-01",
             end_date: "2024-12-31",
+            ..Default::default()
         })
         .unwrap();
     let cn_range = store
@@ -740,6 +742,7 @@ fn cross_market_override_mutual_exclusion() {
             exec_price: "open",
             start_date: "2024-01-01",
             end_date: "2024-12-31",
+            ..Default::default()
         })
         .unwrap();
 

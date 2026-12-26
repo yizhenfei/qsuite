@@ -73,17 +73,20 @@ impl TaskManager {
                             "GP mining currently supports cn_a mining ranges only".into(),
                         ));
                     }
+                    let mut gp_config = body.config;
+                    range.tighten_gp_config(&mut gp_config);
+                    gp_config.validate().map_err(JobsError::Invalid)?;
                     let name = body
                         .name
                         .as_deref()
-                        .unwrap_or(body.config.name.as_str())
+                        .unwrap_or(gp_config.name.as_str())
                         .trim();
                     Ok(FactorService::create_gp_mining_run_in(
                         tx,
                         CreateGpMiningRunInput {
                             mining_arena_id: range.id,
                             name,
-                            config: &body.config,
+                            config: &gp_config,
                             submitted_by: actor.submitted_by(),
                         },
                     )?)

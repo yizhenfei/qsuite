@@ -857,6 +857,8 @@ impl<'a> MineOrchestrator<'a> {
         self.config.eval.neutralize = Some(range.neutralize.clone());
         self.config.eval.exec_price = range.exec_price.clone();
         self.config.validate()?;
+        range.tighten_quality_gate(&mut self.config.quality_gate);
+        self.config.validate()?;
         let mut backend = self.backend.borrow_mut();
         #[cfg(any(test, feature = "test-support"))]
         let mut local_data = self.local_engine.borrow_mut();

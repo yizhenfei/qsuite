@@ -2314,6 +2314,9 @@ export interface MiningArenaRecord {
   exec_price: string;
   start_date: string;
   end_date: string;
+  max_two_sided_turnover?: number | null;
+  min_margin_bps?: number | null;
+  min_rank_autocorr_1d?: number | null;
   status: MiningArenaStatus;
   created_at: string;
   updated_at: string;
@@ -2332,6 +2335,9 @@ export interface CreateMiningArenaInput {
   exec_price: string;
   start_date: string;
   end_date: string;
+  max_two_sided_turnover?: number | null;
+  min_margin_bps?: number | null;
+  min_rank_autocorr_1d?: number | null;
 }
 
 export interface UpdateMiningArenaInput {
@@ -2346,6 +2352,9 @@ export interface UpdateMiningArenaInput {
   exec_price?: string;
   start_date?: string;
   end_date?: string;
+  max_two_sided_turnover?: number | null;
+  min_margin_bps?: number | null;
+  min_rank_autocorr_1d?: number | null;
   status?: MiningArenaStatus;
 }
 
@@ -2566,6 +2575,22 @@ export interface WindowProbeConfig {
   require_neighbor_support: boolean;
 }
 
+export type QualityFailure =
+  | 'low_coverage'
+  | 'insufficient_periods'
+  | 'high_execution_friction'
+  | 'weak_rank_ic'
+  | 'low_rank_ic_ir'
+  | 'low_rank_ic_t_stat'
+  | 'poor_monotonicity'
+  | 'low_portfolio_ir'
+  | 'low_fitness'
+  | 'low_turnover_margin'
+  | 'high_turnover'
+  | 'low_rank_autocorr'
+  | 'unstable_periods'
+  | 'single_period_concentration';
+
 export interface QualityGateConfig {
   auto_flip_sign: boolean;
   min_coverage_ratio: number;
@@ -2579,6 +2604,7 @@ export interface QualityGateConfig {
   min_fitness: number;
   min_margin_bps: number;
   max_two_sided_turnover: number | null;
+  min_rank_autocorr_1d?: number | null;
   min_positive_year_ratio: number;
   max_single_year_pnl_share: number;
 }

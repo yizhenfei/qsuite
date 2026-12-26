@@ -53,6 +53,8 @@ pub struct RunConfig {
     pub eval: EvalConfig,
     pub train: Option<GruTrainConfig>,
     pub mine: Option<GruMineConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arena_admission_gate: Option<ArenaAdmissionGate>,
     pub factor_set_id: Option<i64>,
     pub extra_factors: Vec<GruExtraFactorSnapshot>,
     pub device: DevicePreference,
@@ -459,7 +461,7 @@ impl OrderedRequestSource for GruTrialSource<'_> {
 fn run_trials(
     store: &FactorService,
     run: &GruMiningRunRecord,
-    cfg: RunConfig,
+    mut cfg: RunConfig,
     backend: &mut dyn KernelBackend,
     blobs_dir: &Path,
     stop: &AtomicBool,
@@ -476,6 +478,15 @@ fn run_trials(
             }
             if cfg.factor_set_id.is_some() {
                 return Err(invalid("global range GRU run cannot specify factor_set_id"));
+            }
+            if let Some(mine) = &mut cfg.mine {
+                mine.quality_gate.validate().map_err(invalid)?;
+                range.tighten_quality_gate(&mut mine.quality_gate);
+            } else if let Some(arena_gate) = range.admission_gate() {
+                match &mut cfg.arena_admission_gate {
+                    Some(existing) => existing.tighten(arena_gate),
+                    None => cfg.arena_admission_gate = Some(arena_gate),
+                }
             }
             GruScope::Arena(range.id)
         }
@@ -1247,6 +1258,13 @@ impl Run<'_> {
         let mut diagnostic = json!({"oos_predicted_cells": output.oos_predicted_cells, "rank_ic": report.rank_ic, "portfolio": report.portfolio});
         if let Some(mine) = &self.cfg.mine {
             let verdict = evaluate_quality_gate(report, self.universe_avg, &mine.quality_gate);
+            diagnostic["quality_gate"] = json!(verdict);
+            if !verdict.passed {
+                self.record(trial, started, Outcome::QualityFailed, diagnostic)?;
+                return Ok(false);
+            }
+        } else if let Some(gate) = self.cfg.arena_admission_gate {
+            let verdict = evaluate_arena_admission_gate(report, self.universe_avg, &gate);
             diagnostic["quality_gate"] = json!(verdict);
             if !verdict.passed {
                 self.record(trial, started, Outcome::QualityFailed, diagnostic)?;

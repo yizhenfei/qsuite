@@ -127,6 +127,7 @@ pub fn seed_range(
             exec_price: "open",
             start_date,
             end_date,
+            ..Default::default()
         })
         .unwrap()
 }

@@ -5,6 +5,7 @@ import type { MarketDomain, MiningArenaDetail, MiningArenaRecord } from '../api/
 import { marketLabels } from './crypto';
 import { Dialog, ErrorText, errorMessage, useQuery } from './ui';
 import { execPriceLabel, isStockOnlyNeutralize, neutralizeLabel, neutralizeOptions } from './studyLabels';
+import { ARENA_GATE_INPUT_ATTRS, parseArenaAdmissionGates } from './miningArenaForm';
 
 const cryptoBarIntervals = ['15m', '1h', '4h', '1d'];
 const cnAIntervals = ['1d'];
@@ -46,6 +47,15 @@ export default function MiningArenaModal({
   const [execPrice, setExecPrice] = useState(existing?.arena.exec_price ?? 'open');
   const [startDate, setStartDate] = useState(existing?.arena.start_date ?? (isCrypto ? '2023-01-01' : '2016-01-04'));
   const [endDate, setEndDate] = useState(existing?.arena.end_date ?? (isCrypto ? '2024-12-31' : '2022-12-30'));
+  const [maxTurnover, setMaxTurnover] = useState(
+    existing?.arena.max_two_sided_turnover != null ? String(existing.arena.max_two_sided_turnover) : '',
+  );
+  const [minMarginBps, setMinMarginBps] = useState(
+    existing?.arena.min_margin_bps != null ? String(existing.arena.min_margin_bps) : '',
+  );
+  const [minRankAutocorr, setMinRankAutocorr] = useState(
+    existing?.arena.min_rank_autocorr_1d != null ? String(existing.arena.min_rank_autocorr_1d) : '',
+  );
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string>();
 
@@ -54,6 +64,9 @@ export default function MiningArenaModal({
     setError(undefined);
     const trimmedName = name.trim();
     if (!trimmedName) return setError('请输入靶场名称');
+    let parsedMaxTurnover: number | null = null;
+    let parsedMinMarginBps: number | null = null;
+    let parsedMinRankAutocorr: number | null = null;
     if (!isLocked) {
       if (!startDate || !endDate) return setError('挖掘靶场必须指定闭合时间窗（起止日期均必填）');
       if (startDate > endDate) return setError('起始日期不能晚于截止日期');
@@ -63,6 +76,13 @@ export default function MiningArenaModal({
       const parsedDays = Number(minListDays);
       if (!isCrypto && (!Number.isInteger(parsedDays) || parsedDays < 0)) {
         return setError('最小上市天数须为非负整数');
+      }
+      if (!isCrypto) {
+        const gates = parseArenaAdmissionGates({ maxTurnover, minMarginBps, minRankAutocorr });
+        if (!gates.ok) return setError(gates.error);
+        parsedMaxTurnover = gates.value.max_two_sided_turnover;
+        parsedMinMarginBps = gates.value.min_margin_bps;
+        parsedMinRankAutocorr = gates.value.min_rank_autocorr_1d;
       }
     }
 
@@ -83,6 +103,11 @@ export default function MiningArenaModal({
               exec_price: execPrice,
               start_date: startDate,
               end_date: endDate,
+              ...(isCrypto ? {} : {
+                max_two_sided_turnover: parsedMaxTurnover,
+                min_margin_bps: parsedMinMarginBps,
+                min_rank_autocorr_1d: parsedMinRankAutocorr,
+              }),
             });
         onSaved(updated.arena);
       } else {
@@ -99,6 +124,11 @@ export default function MiningArenaModal({
           exec_price: execPrice,
           start_date: startDate,
           end_date: endDate,
+          ...(isCrypto ? {} : {
+            max_two_sided_turnover: parsedMaxTurnover ?? undefined,
+            min_margin_bps: parsedMinMarginBps ?? undefined,
+            min_rank_autocorr_1d: parsedMinRankAutocorr ?? undefined,
+          }),
         });
         onSaved(created);
       }
@@ -143,6 +173,15 @@ export default function MiningArenaModal({
                 {!isCrypto && <span>中性化 {neutralizeLabel(existing.arena.neutralize)}</span>}
                 <span>成交价 {execPriceLabel(existing.arena.exec_price)}</span>
                 <span>窗口 {existing.arena.start_date} ~ {existing.arena.end_date}</span>
+                {existing.arena.max_two_sided_turnover != null && (
+                  <span>最大双边换手 {existing.arena.max_two_sided_turnover}</span>
+                )}
+                {existing.arena.min_margin_bps != null && (
+                  <span>最低单位换手收益 {existing.arena.min_margin_bps} bps</span>
+                )}
+                {existing.arena.min_rank_autocorr_1d != null && (
+                  <span>最低 1 日秩自相关 {existing.arena.min_rank_autocorr_1d}</span>
+                )}
               </div>
             </div>
           ) : (
@@ -213,21 +252,37 @@ export default function MiningArenaModal({
               </div>
 
               {!isCrypto && (
-                <div className="field-grid two">
-                  <label>中性化方式
-                    <select value={neutralize} onChange={(e) => setNeutralize(e.target.value)}>
-                      {neutralizeOptions.map((n) => (
-                        <option key={n} value={n} disabled={universe === 'all-etf' && isStockOnlyNeutralize(n)}>
-                          {neutralizeLabel(n)}
-                        </option>
-                      ))}
-                    </select>
-                  </label>
-                  <label>最小上市天数
-                    <input className="mono" type="number" min="0" step="1" value={minListDays}
-                      onChange={(e) => setMinListDays(e.target.value)} />
-                  </label>
-                </div>
+                <>
+                  <div className="field-grid two">
+                    <label>中性化方式
+                      <select value={neutralize} onChange={(e) => setNeutralize(e.target.value)}>
+                        {neutralizeOptions.map((n) => (
+                          <option key={n} value={n} disabled={universe === 'all-etf' && isStockOnlyNeutralize(n)}>
+                            {neutralizeLabel(n)}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                    <label>最小上市天数
+                      <input className="mono" type="number" min="0" step="1" value={minListDays}
+                        onChange={(e) => setMinListDays(e.target.value)} />
+                    </label>
+                  </div>
+                  <div className="field-grid three">
+                    <label>最大双边换手（可选）
+                      <input className="mono" type="number" {...ARENA_GATE_INPUT_ATTRS.maxTurnover} placeholder="不限"
+                        value={maxTurnover} onChange={(e) => setMaxTurnover(e.target.value)} />
+                    </label>
+                    <label>最低单位换手收益 bps（可选）
+                      <input className="mono" type="number" {...ARENA_GATE_INPUT_ATTRS.minMarginBps} placeholder="不限"
+                        value={minMarginBps} onChange={(e) => setMinMarginBps(e.target.value)} />
+                    </label>
+                    <label>最低 1 日秩自相关（可选）
+                      <input className="mono" type="number" {...ARENA_GATE_INPUT_ATTRS.minRankAutocorr} placeholder="不限"
+                        value={minRankAutocorr} onChange={(e) => setMinRankAutocorr(e.target.value)} />
+                    </label>
+                  </div>
+                </>
               )}
 
               <div className="field-grid two">

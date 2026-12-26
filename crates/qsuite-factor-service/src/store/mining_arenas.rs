@@ -41,6 +41,30 @@ fn validate_arena_name(db: &Connection, name: &str, skip_id: i64) -> Result<Stri
     Ok(name.to_owned())
 }
 
+fn validate_crypto_no_cross_sectional_gates(
+    max_two_sided_turnover: Option<f64>,
+    min_margin_bps: Option<f64>,
+    min_rank_autocorr_1d: Option<f64>,
+) -> Result<()> {
+    let mut unsupported = Vec::new();
+    if max_two_sided_turnover.is_some() {
+        unsupported.push("max_two_sided_turnover");
+    }
+    if min_margin_bps.is_some() {
+        unsupported.push("min_margin_bps");
+    }
+    if min_rank_autocorr_1d.is_some() {
+        unsupported.push("min_rank_autocorr_1d");
+    }
+    if !unsupported.is_empty() {
+        return Err(InvalidInput(format!(
+            "crypto mining arenas do not support cross-sectional admission gate fields: {}",
+            unsupported.join(", ")
+        )));
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn validate_arena_contract(
     market: &str,
@@ -53,6 +77,9 @@ fn validate_arena_contract(
     exec_price: &str,
     start_date: &str,
     end_date: &str,
+    max_two_sided_turnover: Option<f64>,
+    min_margin_bps: Option<f64>,
+    min_rank_autocorr_1d: Option<f64>,
 ) -> Result<(String, String)> {
     if !fee_bps.is_finite() || !(0.0..=500.0).contains(&fee_bps) {
         return Err(InvalidInput(
@@ -86,8 +113,34 @@ fn validate_arena_contract(
             {
                 return Err(InvalidInput("invalid exec_price".into()));
             }
+            if let Some(v) = max_two_sided_turnover
+                && (!v.is_finite() || v <= 0.0 || v > 2.0)
+            {
+                return Err(InvalidInput(
+                    "max_two_sided_turnover must be finite and within (0.0, 2.0]".into(),
+                ));
+            }
+            if let Some(v) = min_margin_bps
+                && (!v.is_finite() || v < 0.0)
+            {
+                return Err(InvalidInput(
+                    "min_margin_bps must be finite and >= 0.0".into(),
+                ));
+            }
+            if let Some(v) = min_rank_autocorr_1d
+                && (!v.is_finite() || !(-1.0..=1.0).contains(&v))
+            {
+                return Err(InvalidInput(
+                    "min_rank_autocorr_1d must be finite and within [-1.0, 1.0]".into(),
+                ));
+            }
         }
         "crypto" => {
+            validate_crypto_no_cross_sectional_gates(
+                max_two_sided_turnover,
+                min_margin_bps,
+                min_rank_autocorr_1d,
+            )?;
             if !matches!(bar_interval, "15m" | "1h" | "4h" | "1d") {
                 return Err(InvalidInput(
                     "crypto mining ranges must use bar_interval in 15m/1h/4h/1d".into(),
@@ -146,6 +199,9 @@ fn read_range(r: &rusqlite::Row<'_>) -> Result<MiningArenaRecord> {
         exec_price: r.get("exec_price")?,
         start_date: r.get("start_date")?,
         end_date: r.get("end_date")?,
+        max_two_sided_turnover: r.get("max_two_sided_turnover")?,
+        min_margin_bps: r.get("min_margin_bps")?,
+        min_rank_autocorr_1d: r.get("min_rank_autocorr_1d")?,
         status: parse_stored(r.get("status")?)?,
         created_at: r.get("created_at")?,
         updated_at: r.get("updated_at")?,
@@ -537,14 +593,19 @@ impl FactorService {
             input.exec_price,
             input.start_date,
             input.end_date,
+            input.max_two_sided_turnover,
+            input.min_margin_bps,
+            input.min_rank_autocorr_1d,
         )?;
         let stamp = now();
         let id = tx.query_row(
             "INSERT INTO mining_arenas(
                 market, bar_interval, fee_bps, name, description,
                 universe, benchmark, min_list_days, neutralize, exec_price,
-                start_date, end_date, status, created_at, updated_at
-            ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,'active',?13,?13)
+                start_date, end_date,
+                max_two_sided_turnover, min_margin_bps, min_rank_autocorr_1d,
+                status, created_at, updated_at
+            ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,'active',?16,?16)
             RETURNING id",
             params![
                 input.market,
@@ -559,6 +620,9 @@ impl FactorService {
                 input.exec_price,
                 start,
                 end,
+                input.max_two_sided_turnover,
+                input.min_margin_bps,
+                input.min_rank_autocorr_1d,
                 stamp,
             ],
             |r| r.get::<_, i64>(0),
@@ -723,7 +787,17 @@ impl FactorService {
     ) -> Result<(i64, Vec<i64>)> {
         let id = resolve_mining_arena_id(tx, target)?;
         let existing = load_mining_arena(tx, id)?;
+        if existing.market == "crypto" {
+            validate_crypto_no_cross_sectional_gates(
+                input.max_two_sided_turnover.flatten(),
+                input.min_margin_bps.flatten(),
+                input.min_rank_autocorr_1d.flatten(),
+            )?;
+        }
         let locked = is_arena_locked_in(tx, id)?;
+        let opt_f64_changed = |incoming: Option<Option<f64>>, existing: Option<f64>| {
+            incoming.is_some_and(|v| v.map(f64::to_bits) != existing.map(f64::to_bits))
+        };
         let contract_changed = input
             .bar_interval
             .is_some_and(|v| v != existing.bar_interval)
@@ -746,7 +820,13 @@ impl FactorService {
                 .is_some_and(|v| v.trim() != existing.start_date)
             || input
                 .end_date
-                .is_some_and(|v| v.trim() != existing.end_date);
+                .is_some_and(|v| v.trim() != existing.end_date)
+            || opt_f64_changed(
+                input.max_two_sided_turnover,
+                existing.max_two_sided_turnover,
+            )
+            || opt_f64_changed(input.min_margin_bps, existing.min_margin_bps)
+            || opt_f64_changed(input.min_rank_autocorr_1d, existing.min_rank_autocorr_1d);
         if locked && contract_changed {
             return Err(Conflict(format!(
                 "mining range {:?} is locked after first task or factor and its contract/window cannot be modified",
@@ -768,6 +848,13 @@ impl FactorService {
         let min_list_days = input.min_list_days.unwrap_or(existing.min_list_days);
         let neutralize = input.neutralize.unwrap_or(&existing.neutralize);
         let exec_price = input.exec_price.unwrap_or(&existing.exec_price);
+        let max_two_sided_turnover = input
+            .max_two_sided_turnover
+            .unwrap_or(existing.max_two_sided_turnover);
+        let min_margin_bps = input.min_margin_bps.unwrap_or(existing.min_margin_bps);
+        let min_rank_autocorr_1d = input
+            .min_rank_autocorr_1d
+            .unwrap_or(existing.min_rank_autocorr_1d);
         let (start_date, end_date) = validate_arena_contract(
             &existing.market,
             bar_interval,
@@ -779,13 +866,18 @@ impl FactorService {
             exec_price,
             input.start_date.unwrap_or(&existing.start_date),
             input.end_date.unwrap_or(&existing.end_date),
+            max_two_sided_turnover,
+            min_margin_bps,
+            min_rank_autocorr_1d,
         )?;
         let status = input.status.unwrap_or(existing.status);
         tx.execute(
             "UPDATE mining_arenas SET
                 bar_interval=?2, fee_bps=?3, name=?4, description=?5,
                 universe=?6, benchmark=?7, min_list_days=?8, neutralize=?9, exec_price=?10,
-                start_date=?11, end_date=?12, status=?13, updated_at=?14
+                start_date=?11, end_date=?12,
+                max_two_sided_turnover=?13, min_margin_bps=?14, min_rank_autocorr_1d=?15,
+                status=?16, updated_at=?17
              WHERE id=?1",
             params![
                 id,
@@ -800,6 +892,9 @@ impl FactorService {
                 exec_price,
                 start_date,
                 end_date,
+                max_two_sided_turnover,
+                min_margin_bps,
+                min_rank_autocorr_1d,
                 status.to_string(),
                 now(),
             ],

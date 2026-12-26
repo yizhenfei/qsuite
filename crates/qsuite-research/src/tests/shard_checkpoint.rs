@@ -189,6 +189,7 @@ fn gru_sharded_config() -> RunConfig {
         eval,
         train: Some(train),
         mine: None,
+        arena_admission_gate: None,
         factor_set_id: None,
         device: DevicePreference::Cpu,
         extra_factors: vec![],
@@ -213,6 +214,7 @@ fn queue_gru_range(f: &Fixture, name: &str, cfg: &RunConfig) -> i64 {
             exec_price: "open",
             start_date: "2024-01-01",
             end_date: "2024-01-31",
+            ..Default::default()
         })
         .unwrap();
     f.store
