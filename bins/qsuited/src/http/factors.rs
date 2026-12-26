@@ -57,6 +57,7 @@ struct ListFactorsParams {
     signal_role: Option<StudySignalRole>,
     status: Option<FactorStatus>,
     source: Option<FactorSource>,
+    field_group: Option<qsuite_factor_service::FieldGroup>,
     universe: Option<String>,
     q: Option<String>,
     sort: Option<FactorSortField>,
@@ -118,6 +119,7 @@ async fn list_factors(
         signal_role: params.signal_role,
         status: params.status,
         source: params.source,
+        field_group: params.field_group,
         universe: params
             .universe
             .as_deref()

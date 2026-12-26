@@ -186,6 +186,7 @@ pub(super) async fn check(
             .collect::<Vec<_>>();
         Ok::<_, ApiError>(Json(json!({
             "ok": true, "market": market.as_str(), "expr_hash": checked.expr_hash,
+            "field_groups": checked.field_groups,
             "warmup_days": checked.warmup_days, "steps": steps
         })))
     })

@@ -96,13 +96,15 @@ impl Pairs {
             .iter()
             .map(|r| (r.factor_id, "close"))
             .collect();
-        selection.select(
-            resume,
-            |wave, kept, limit| {
-                rolling_corr::compare_wave(self, &prep, &exprs, wave, kept, limit, None)
-            },
-            checkpoint,
-        )
+        selection
+            .select(
+                resume,
+                |wave, kept, limit| {
+                    rolling_corr::compare_wave(self, &prep, &exprs, wave, kept, limit, None)
+                },
+                checkpoint,
+            )
+            .map(|(selected, _)| selected)
     }
 }
 
@@ -690,4 +692,130 @@ fn peer_conflict_in_expanded_wave_keeps_the_unconsumed_suffix() {
         Some(f64::from(matches!((a, b), (1, 2 | 3) | (4, 5))))
     });
     assert_eq!(ids, [1, 4, 6]);
+}
+
+#[test]
+fn field_group_quotas_multilabel_min_reserve_backfill_and_resume_bit_exact() {
+    use qsuite_factor::FieldGroup;
+    let make = |id: i64, groups: Vec<FieldGroup>| {
+        let mut item = mk_item(id, 0.25);
+        fill_challenger_pass(&mut item);
+        item.field_groups = groups;
+        item
+    };
+    // Ranked pool:
+    // 1, 2, 3, 4: pure ohlcv (1, 2, 3 are previous incumbents)
+    // 5: ohlcv + intraday (multi-label, conflicts with 2)
+    // 6: pure intraday
+    // 7: pure fundamental (only 1 fundamental in pool, so fundamental.min=2 triggers Backfill!)
+    // 8: pure flow_margin
+    // 9: pure ohlcv (blocked by ohlcv.max=3 once 3 ohlcv chosen)
+    let ranked = vec![
+        make(1, vec![FieldGroup::Ohlcv]),
+        make(2, vec![FieldGroup::Ohlcv]),
+        make(3, vec![FieldGroup::Ohlcv]),
+        make(4, vec![FieldGroup::Ohlcv]),
+        make(5, vec![FieldGroup::Ohlcv, FieldGroup::Intraday]),
+        make(6, vec![FieldGroup::Intraday]),
+        make(7, vec![FieldGroup::Fundamental]),
+        make(8, vec![FieldGroup::FlowMargin]),
+        make(9, vec![FieldGroup::Ohlcv]),
+    ];
+    let mut cfg = dual_spec();
+    cfg.max_factors = Some(5);
+    cfg.rolling.as_mut().unwrap().max_replacements = Some(2); // goal = 3
+    cfg.field_group_quotas.insert(
+        FieldGroup::Ohlcv,
+        FieldGroupQuota {
+            max: Some(2),
+            ..Default::default()
+        },
+    );
+    cfg.field_group_quotas.insert(
+        FieldGroup::Intraday,
+        FieldGroupQuota {
+            min: Some(1),
+            ..Default::default()
+        },
+    );
+    cfg.field_group_quotas.insert(
+        FieldGroup::Fundamental,
+        FieldGroupQuota {
+            min: Some(2),
+            ..Default::default()
+        },
+    );
+    let selection = Selection {
+        spec: &cfg,
+        rolling: cfg.rolling.as_ref().unwrap(),
+        ann: 242.,
+        previous: &[1, 2, 3],
+        ranked: &ranked,
+    };
+    let corr_fn: Correlation = |a, b| Some(if (a, b) == (2, 5) { 0.85 } else { 0.1 });
+    let mut backend = Pairs::new(corr_fn);
+    let end = TradeDate::from_ymd(2024, 1, 2).unwrap();
+    let prep = PrepareSeedEvalOutput {
+        eval: EvalConfig::new(end),
+        resolved_end: end,
+        eval_config_hash: String::new(),
+        fp_config_hash: String::new(),
+        panel_scope: String::new(),
+        calendar_dates: vec![],
+    };
+    let exprs: HashMap<i64, &str> = ranked.iter().map(|r| (r.factor_id, "close")).collect();
+    let mut saves = Vec::new();
+    let (actual, shortfalls) = selection
+        .select(
+            None,
+            |wave, kept, limit| {
+                rolling_corr::compare_wave(&mut backend, &prep, &exprs, wave, kept, limit, None)
+            },
+            |p, ids| {
+                saves.push((p.clone(), ids.to_vec()));
+                Ok(())
+            },
+        )
+        .unwrap();
+
+    // Retain admits 1, 2 (hits ohlcv.max=2 so 3 is blocked!).
+    // Fill has rem=3, deficit=intraday(1)+fundamental(2)=3 -> min-reserved!
+    // 4 (ohlcv) rejected by upper; 5 (ohlcv+intraday) rejected by ohlcv.max=2;
+    // 6 (intraday) admitted (rem=2, def=2); 7 (fundamental) admitted (rem=1, def=1);
+    // 8 (flow_margin) deferred to Backfill; 9 (ohlcv) rejected by upper.
+    // Backfill runs on [8] -> admits 8 (fills cap=5!).
+    assert_eq!(actual, vec![1, 2, 6, 7, 8]);
+    assert_eq!(
+        shortfalls,
+        vec![FieldGroupQuotaShortfall {
+            field_group: FieldGroup::Fundamental,
+            required_min: 2,
+            actual_count: 1,
+        }]
+    );
+    assert!(saves.iter().any(|(p, _)| p.phase == RollingPhase::Backfill));
+
+    // Resuming from EVERY saved checkpoint (Retain, Fill, and Backfill) yields bit-exact result.
+    for (p, ids) in &saves {
+        let mut replay_backend = Pairs::new(corr_fn);
+        let (restarted, restarted_sf) = selection
+            .select(
+                Some((p, ids)),
+                |wave, kept, limit| {
+                    rolling_corr::compare_wave(
+                        &mut replay_backend,
+                        &prep,
+                        &exprs,
+                        wave,
+                        kept,
+                        limit,
+                        None,
+                    )
+                },
+                |_, _| Ok(()),
+            )
+            .unwrap();
+        assert_eq!(restarted, actual, "mismatch resuming from {p:?}");
+        assert_eq!(restarted_sf, shortfalls, "shortfall mismatch from {p:?}");
+    }
 }

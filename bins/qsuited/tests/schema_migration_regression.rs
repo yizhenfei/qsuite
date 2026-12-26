@@ -313,6 +313,8 @@ fn prod_factor_v30_jobs_v19_upgrades_in_place_to_v32_v20_with_original_checksum(
          ALTER TABLE mining_ranges DROP COLUMN max_two_sided_turnover;
          ALTER TABLE mining_ranges DROP COLUMN min_margin_bps;
          ALTER TABLE mining_ranges DROP COLUMN min_rank_autocorr_1d;
+         ALTER TABLE study_factor_sets DROP COLUMN quota_shortfalls_json;
+         ALTER TABLE study_factor_set_slices DROP COLUMN quota_shortfalls_json;
          DELETE FROM schema_migrations WHERE (namespace = 'factor' AND version >= 31) OR (namespace = 'jobs' AND version >= 20);
          PRAGMA foreign_keys = ON;",
     )

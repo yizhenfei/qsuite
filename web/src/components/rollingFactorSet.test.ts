@@ -186,7 +186,22 @@ test('formatWatermarkAndSourceTags formats watermark mode, max cutoff, and sourc
   assert.deepEqual(
     formatWatermarkAndSourceTags({
       rolling: { step_bars: 20, window_bars: 60, eval_horizon: 5, watermark_mode: 'slice_end' },
+      include_field_groups: ['intraday', 'flow_margin'],
+      exclude_field_groups: ['event'],
+      field_group_quotas: {
+        intraday: { min: 10, max_ratio: 0.6 },
+        ohlcv: { min_ratio: 0.125, max: 20 },
+        fundamental: { min_ratio: 0.004, max_ratio: 0.29 },
+        event: { min_ratio: 0.00004, max_ratio: 0.99999 },
+        ownership: { min_ratio: 0.3, max_ratio: 1 },
+        etf: { min_ratio: 4e-7 },
+      },
     }),
-    ['水印：按切片截止日'],
+    [
+      '水印：按切片截止日',
+      '仅族系：日内高频 / 资金流/两融',
+      '排除族系：事件公告',
+      '族系配额：日内高频(≥10,≤60%) · 日频量价(≤20,≥12.5%) · 财务基本面(≥0.4%,≤29%) · 事件公告(≥0.004%,≤99.999%) · 股权属性(≥30%,≤100%) · ETF 份额(≥0.00004%)',
+    ],
   );
 });
