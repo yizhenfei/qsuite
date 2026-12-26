@@ -437,7 +437,9 @@ REMOTE_HEALTH
 read_remote_baseline() {
   local ledger_out="${TMP_DIR}/release-history.jsonl"
   local last_out="${TMP_DIR}/last-deployed-sha.txt"
-  ssh "${SSH_OPTS[@]}" "${DEPLOY_SSH_TARGET}" bash -s -- "${DEPLOY_COMPOSE_DIR}" <<'REMOTE_READ' > "${TMP_DIR}/baseline.txt"
+  local writable_out="${TMP_DIR}/ledger-writable.txt"
+  local ssh_rc=0
+  ssh "${SSH_OPTS[@]}" "${DEPLOY_SSH_TARGET}" bash -s -- "${DEPLOY_COMPOSE_DIR}" <<'REMOTE_READ' > "${TMP_DIR}/baseline.txt" || ssh_rc=$?
 set -euo pipefail
 COMPOSE_DIR="$1"
 echo "__LEDGER_START__"
@@ -454,8 +456,45 @@ echo "__HEALTH_START__"
 curl --noproxy '*' -fsS --max-time 2 http://127.0.0.1:7878/api/health 2>/dev/null || true
 echo ""
 echo "__HEALTH_END__"
+echo "__LEDGER_WRITABLE_START__"
+python3 - "${COMPOSE_DIR}" <<'PY'
+import os, stat, sys
+from pathlib import Path
+cdir = Path(sys.argv[1])
+lp = cdir / "release-history.jsonl"
+if os.path.lexists(str(lp)):
+    st = os.lstat(str(lp))
+    if not stat.S_ISREG(st.st_mode):
+        print("0:release-history.jsonl is not a regular file")
+    elif not (st.st_mode & 0o222):
+        print(f"0:release-history.jsonl is read-only (mode={oct(st.st_mode & 0o777)})")
+    else:
+        try:
+            with open(lp, "ab"):
+                pass
+            st_d = os.lstat(str(cdir))
+            if not (st_d.st_mode & 0o222) or not os.access(str(cdir), os.W_OK):
+                print("0:compose directory is not writable")
+            else:
+                print("1")
+        except OSError as exc:
+            print(f"0:{exc}")
+else:
+    if os.path.isdir(str(cdir)):
+        st_d = os.lstat(str(cdir))
+        if (st_d.st_mode & 0o222) and os.access(str(cdir), os.W_OK):
+            print("1")
+        else:
+            print("0:compose directory is not writable")
+    else:
+        print("0:compose directory does not exist")
+PY
+echo "__LEDGER_WRITABLE_END__"
 REMOTE_READ
-  python3 - "${TMP_DIR}/baseline.txt" "${ledger_out}" "${last_out}" "${TMP_DIR}/health.json" <<'PY'
+  if [[ "${ssh_rc}" -ne 0 ]]; then
+    return "${ssh_rc}"
+  fi
+  python3 - "${TMP_DIR}/baseline.txt" "${ledger_out}" "${last_out}" "${TMP_DIR}/health.json" "${writable_out}" <<'PY'
 import sys
 from pathlib import Path
 raw = Path(sys.argv[1]).read_text(encoding="utf-8")
@@ -466,6 +505,7 @@ def extract(start, end):
 Path(sys.argv[2]).write_text(extract("__LEDGER_START__", "__LEDGER_END__") + "\n", encoding="utf-8")
 Path(sys.argv[3]).write_text(extract("__LAST_SHA_START__", "__LAST_SHA_END__"), encoding="utf-8")
 Path(sys.argv[4]).write_text(extract("__HEALTH_START__", "__HEALTH_END__"), encoding="utf-8")
+Path(sys.argv[5]).write_text(extract("__LEDGER_WRITABLE_START__", "__LEDGER_WRITABLE_END__"), encoding="utf-8")
 PY
 }
 
@@ -580,7 +620,14 @@ fi
 # 模式 2: --rollback
 # =============================================================================
 if [[ "${MODE_ROLLBACK}" -eq 1 ]]; then
+  set +e
   read_remote_baseline
+  bl_rc=$?
+  set -e
+  if [[ "${bl_rc}" -ne 0 ]]; then
+    printf 'PRE_STOP_HALTED: read_remote_baseline failed before stopping qsuited (rc=%s)\n' "${bl_rc}" >&2
+    exit "${bl_rc}"
+  fi
   set +e
   rb_json="$(python3 "${HELPER}" select-rollback \
     --after-db-restore "${AFTER_DB_RESTORE}" \
@@ -608,10 +655,57 @@ print(
 )
 ' "${rb_json}"
   )
+  CURRENT_BUILD_ID="${CURRENT_SHA:0:12}-linux-x86_64"
+
+  # 停服前独立复核 1：台账及父目录必须真实可写
+  LEDGER_WRITABLE_STATUS="$(cat "${TMP_DIR}/ledger-writable.txt" 2>/dev/null || echo '0:unknown')"
+  if [[ "${LEDGER_WRITABLE_STATUS}" != "1" ]]; then
+    printf 'PRE_STOP_HALTED: release-history.jsonl is not writable before rollback (%s)\n' "${LEDGER_WRITABLE_STATUS}" >&2
+    exit 2
+  fi
+
+  # 停服前独立复核 2（未停服场景）：Fail-Closed 核对线上运行版本精确匹配预期来源 C
+  if [[ "${AFTER_DB_RESTORE}" -eq 0 ]]; then
+    set +e
+    live_check_msg="$(python3 - "${TMP_DIR}/health.json" "${CURRENT_BUILD_ID}" "${PREV_BUILD_ID}" <<'PY'
+import json, sys
+from pathlib import Path
+raw = Path(sys.argv[1]).read_text(encoding="utf-8").strip()
+expected_c, target_b = sys.argv[2], sys.argv[3]
+if not raw:
+    print("PRE_STOP_HALTED: live /api/health is unreachable or empty; refusing fail-closed rollback", file=sys.stderr)
+    sys.exit(2)
+try:
+    doc = json.loads(raw)
+except json.JSONDecodeError as exc:
+    print(f"PRE_STOP_HALTED: live /api/health returned invalid JSON ({exc}); refusing fail-closed rollback", file=sys.stderr)
+    sys.exit(2)
+if not isinstance(doc, dict) or not isinstance(doc.get("build_id"), str) or not doc["build_id"].strip():
+    print("PRE_STOP_HALTED: live /api/health missing build_id; refusing fail-closed rollback", file=sys.stderr)
+    sys.exit(2)
+bid = doc["build_id"].strip()
+if bid == target_b:
+    print(f"PRE_STOP_HALTED: live qsuited is already running target B ({target_b}); refusing rollback", file=sys.stderr)
+    sys.exit(2)
+if bid != expected_c:
+    print(f"PRE_STOP_HALTED: live qsuited is running unexpected version {bid} (expected {expected_c}); refusing rollback", file=sys.stderr)
+    sys.exit(2)
+print(bid)
+PY
+)"
+    live_check_rc=$?
+    set -e
+    if [[ "${live_check_rc}" -ne 0 ]]; then
+      exit 2
+    fi
+    log "停服前独立复核通过: 当前运行版本=${live_check_msg}, 台账可写"
+  fi
+
   ROLLBACK_TIMEOUT="$(python3 "${HELPER}" resolve-health-timeout --has-migration 0 --override "${HEALTH_TIMEOUT_OVERRIDE}")"
   log "开始回滚生产版本: ${CURRENT_SHA:0:12} -> ${PREV_SHORT} (build_id=${PREV_BUILD_ID}, timeout=${ROLLBACK_TIMEOUT}s)"
 
-  if {
+  set +e
+  {
     registry_repair_and_push_script
     health_check_script
     cat <<'REMOTE_ROLLBACK'
@@ -622,7 +716,56 @@ PREV_BUILD_ID="$3"
 MASTER_REPO="$4"
 WORKER_REPO="$5"
 TIMEOUT_SECS="$6"
+AFTER_DB_RESTORE_REMOTE="$7"
+EXPECTED_CURRENT_BUILD_ID="$8"
 cd "${COMPOSE_DIR}"
+
+# 远端停服前二次复核：台账可写性 +（未停服时）线上运行版本 Fail-Closed 校验
+python3 - "${COMPOSE_DIR}" "${AFTER_DB_RESTORE_REMOTE}" "${EXPECTED_CURRENT_BUILD_ID}" "${PREV_BUILD_ID}" <<'PY'
+import json, os, stat, sys, urllib.request
+from pathlib import Path
+
+cdir = Path(sys.argv[1])
+after_db_restore = sys.argv[2] == "1"
+expected_c = sys.argv[3]
+target_b = sys.argv[4]
+
+lp = cdir / "release-history.jsonl"
+if os.path.lexists(str(lp)):
+    st = os.lstat(str(lp))
+    if not stat.S_ISREG(st.st_mode) or not (st.st_mode & 0o222):
+        print(f"PRE_STOP_HALTED: release-history.jsonl is not writable on remote host: {lp}", file=sys.stderr)
+        sys.exit(2)
+    try:
+        with open(lp, "ab"):
+            pass
+    except OSError as exc:
+        print(f"PRE_STOP_HALTED: release-history.jsonl append check failed: {exc}", file=sys.stderr)
+        sys.exit(2)
+st_d = os.lstat(str(cdir))
+if not (st_d.st_mode & 0o222) or not os.access(str(cdir), os.W_OK):
+    print(f"PRE_STOP_HALTED: compose directory is not writable: {cdir}", file=sys.stderr)
+    sys.exit(2)
+
+if not after_db_restore:
+    try:
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(urllib.request.Request("http://127.0.0.1:7878/api/health"), timeout=2) as resp:
+            doc = json.loads(resp.read().decode("utf-8"))
+    except Exception as exc:
+        print(f"PRE_STOP_HALTED: remote live /api/health unreachable ({exc}); refusing fail-closed rollback", file=sys.stderr)
+        sys.exit(2)
+    if not isinstance(doc, dict) or not isinstance(doc.get("build_id"), str) or not doc["build_id"].strip():
+        print("PRE_STOP_HALTED: remote live /api/health missing build_id; refusing fail-closed rollback", file=sys.stderr)
+        sys.exit(2)
+    bid = doc["build_id"].strip()
+    if bid == target_b:
+        print(f"PRE_STOP_HALTED: remote live qsuited is already running target B ({target_b}); refusing rollback", file=sys.stderr)
+        sys.exit(2)
+    if bid != expected_c:
+        print(f"PRE_STOP_HALTED: remote live qsuited is running unexpected version {bid} (expected {expected_c}); refusing rollback", file=sys.stderr)
+        sys.exit(2)
+PY
 
 verify_repo_tags "${MASTER_REPO}" "${PREV_SHORT}"
 verify_repo_tags "${WORKER_REPO}" "${PREV_SHORT}"
@@ -643,6 +786,7 @@ override=$(mktemp)
 trap 'rm -f "$override"' EXIT
 printf 'services:\n  qsuited:\n    image: 127.0.0.1:5000/%s:%s\n' "${MASTER_REPO}" "${PREV_SHORT}" > "${override}"
 docker compose -f docker-compose.yml -f "${override}" pull qsuited
+echo "QSUITE_STOP_SERVICE_BEGIN" >&2
 docker compose -f docker-compose.yml -f "${override}" up -d qsuited
 expected_image="$(docker image inspect --format '{{.Id}}' "127.0.0.1:5000/${MASTER_REPO}:${PREV_SHORT}")"
 wait_for_health_and_verify "${PREV_BUILD_ID}" "${expected_image}" "${TIMEOUT_SECS}"
@@ -652,13 +796,19 @@ mv .last_deployed_sha.tmp .last_deployed_sha
 REMOTE_ROLLBACK
   } | ssh "${SSH_OPTS[@]}" "${DEPLOY_SSH_TARGET}" bash -s -- \
     "${DEPLOY_COMPOSE_DIR}" "${PREV_SHORT}" "${PREV_BUILD_ID}" \
-    "${MASTER_REPO}" "${WORKER_REPO}" "${ROLLBACK_TIMEOUT}"
-  then
+    "${MASTER_REPO}" "${WORKER_REPO}" "${ROLLBACK_TIMEOUT}" \
+    "${AFTER_DB_RESTORE}" "${CURRENT_BUILD_ID}"
+  rb_ssh_rc=$?
+  set -e
+
+  if [[ "${rb_ssh_rc}" -eq 0 ]]; then
     if ! append_remote_ledger "rollback" "${PREV_SHA}" "${PREV_SHORT}" "${PREV_BUILD_ID}" "${CURRENT_SHA}" 0 "${PREV_HAS_MIG}" "${PREV_BACKUP}" 0 "succeeded"; then
       fail "回滚切流完成但追加 release-history.jsonl 台账失败，请立即人工核实线上状态并补录台账"
     fi
     log "回滚成功！当前运行版本: ${PREV_SHORT}"
     exit 0
+  elif [[ "${AFTER_DB_RESTORE}" -eq 0 && ( "${rb_ssh_rc}" -eq 2 || "${rb_ssh_rc}" -eq 255 ) ]]; then
+    exit "${rb_ssh_rc}"
   else
     append_remote_ledger "rollback" "${PREV_SHA}" "${PREV_SHORT}" "${PREV_BUILD_ID}" "${CURRENT_SHA}" 0 "${PREV_HAS_MIG}" "${PREV_BACKUP}" 0 "failed" || true
     fail "回滚失败，请检查上述容器日志"
