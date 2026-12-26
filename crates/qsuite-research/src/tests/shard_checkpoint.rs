@@ -189,6 +189,7 @@ fn gru_sharded_config() -> RunConfig {
         eval,
         train: Some(train),
         mine: None,
+        arena_admission_gate: None,
         factor_set_id: None,
         device: DevicePreference::Cpu,
         extra_factors: vec![],

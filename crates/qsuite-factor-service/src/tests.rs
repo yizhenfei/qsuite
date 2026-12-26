@@ -14995,7 +14995,7 @@ fn v36_mining_arena_admission_gates_validation_locking_and_tightening() {
             .unwrap_err();
         assert!(matches!(err, FactorServiceError::Conflict(_)), "{err}");
     }
-    // Name/description edits remain allowed on locked arenas.
+    // Name/description edits remain allowed on locked arenas, and locked gate values stayed unchanged.
     let meta_ok = s
         .update_mining_arena(
             &arena.id.to_string(),
@@ -15006,6 +15006,72 @@ fn v36_mining_arena_admission_gates_validation_locking_and_tightening() {
         )
         .unwrap();
     assert_eq!(meta_ok.arena.description, "updated desc");
+    assert_eq!(meta_ok.arena.max_two_sided_turnover, Some(0.60));
+    assert_eq!(meta_ok.arena.min_margin_bps, Some(15.0));
+    assert_eq!(meta_ok.arena.min_rank_autocorr_1d, Some(0.50));
+
+    // 4b. Locked crypto arena PUT with non-null cross-sectional gates returns InvalidInput
+    //     naming unsupported fields BEFORE lock Conflict.
+    let crypto_arena = s
+        .create_mining_arena(CreateMiningArenaInput {
+            market: "crypto",
+            bar_interval: "1h",
+            fee_bps: 5.0,
+            name: "crypto_locked_gate_check",
+            description: "",
+            universe: "BTCUSDT-PERP.BINANCE",
+            benchmark: "BTCUSDT-PERP.BINANCE",
+            min_list_days: 0,
+            neutralize: "none",
+            exec_price: "open",
+            start_date: "2023-01-01",
+            end_date: "2024-12-31",
+            ..Default::default()
+        })
+        .unwrap();
+    s.create_mining_run_in_arena(
+        crypto_arena.id,
+        CreateMiningRunInput {
+            model: "test-model",
+            endpoint: "http://localhost",
+            config_hash: "crypto-lock-hash",
+            config_toml: "",
+        },
+    )
+    .unwrap();
+    let locked_crypto_gate_err = s
+        .update_mining_arena(
+            &crypto_arena.id.to_string(),
+            UpdateMiningArenaInput {
+                max_two_sided_turnover: Some(Some(0.50)),
+                min_margin_bps: Some(Some(10.0)),
+                min_rank_autocorr_1d: Some(Some(0.30)),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+    assert!(
+        matches!(locked_crypto_gate_err, FactorServiceError::InvalidInput(_)),
+        "expected InvalidInput before lock Conflict, got {locked_crypto_gate_err}"
+    );
+    let cmsg = locked_crypto_gate_err.to_string();
+    assert!(cmsg.contains("max_two_sided_turnover"), "{cmsg}");
+    assert!(cmsg.contains("min_margin_bps"), "{cmsg}");
+    assert!(cmsg.contains("min_rank_autocorr_1d"), "{cmsg}");
+    // Regular locked contract edit on the same crypto arena still returns Conflict.
+    let locked_crypto_window_err = s
+        .update_mining_arena(
+            &crypto_arena.id.to_string(),
+            UpdateMiningArenaInput {
+                end_date: Some("2024-11-30"),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+    assert!(
+        matches!(locked_crypto_window_err, FactorServiceError::Conflict(_)),
+        "{locked_crypto_window_err}"
+    );
 
     // 5. tighten_quality_gate and tighten_gp_config enforce tighten-only inheritance.
     let mut loose = qsuite_factor_types::gate::QualityGateConfig {

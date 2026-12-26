@@ -62,6 +62,34 @@ fn at_least(value: Option<f64>, min: f64) -> bool {
     value.is_some_and(|x| x.is_finite() && x >= min)
 }
 
+fn at_most(value: Option<f64>, max: f64) -> bool {
+    value.is_some_and(|x| x.is_finite() && x <= max)
+}
+
+fn yearly_period_stats(report: &FactorEvalReport) -> (bool, bool, f64, f64) {
+    let (mut positive, mut total, mut largest) = (0, 0.0, 0.0_f64);
+    let years = &report.yearly_breakdown;
+    let yearly_valid = !years.is_empty() && years.iter().all(|y| y.excess_pnl.is_finite());
+    for pnl in years.iter().map(|y| y.excess_pnl).filter(|&pnl| pnl > 0.0) {
+        positive += 1;
+        total += pnl;
+        largest = largest.max(pnl);
+    }
+    let positive_period_ratio = if yearly_valid {
+        positive as f64 / years.len() as f64
+    } else {
+        0.0
+    };
+    let share_valid = yearly_valid && total.is_finite() && total > 0.0;
+    let max_single_period_share = if share_valid { largest / total } else { 1.0 };
+    (
+        yearly_valid,
+        share_valid,
+        positive_period_ratio,
+        max_single_period_share,
+    )
+}
+
 fn signal_checks(
     ic: &IcSummary,
     avg_pool_count: f64,
@@ -104,22 +132,8 @@ pub fn evaluate_quality_gate(
     let ic = &report.rank_ic;
     let (coverage_ratio, [coverage, periods, mean, ir, t_stat]) =
         signal_checks(ic, p.avg_pool_count, universe_avg_size, cfg);
-    let (mut positive, mut total, mut largest) = (0, 0.0, 0.0_f64);
-    let years = &report.yearly_breakdown;
-    let yearly_valid = !years.is_empty() && years.iter().all(|y| y.excess_pnl.is_finite());
-    for pnl in years.iter().map(|y| y.excess_pnl).filter(|&pnl| pnl > 0.0) {
-        positive += 1;
-        total += pnl;
-        largest = largest.max(pnl);
-    }
-    let positive_period_ratio = if yearly_valid {
-        positive as f64 / years.len() as f64
-    } else {
-        0.0
-    };
-    let share_valid = yearly_valid && total.is_finite() && total > 0.0;
-    let max_single_period_share = if share_valid { largest / total } else { 1.0 };
-    let at_most = |v: Option<f64>, max| v.is_some_and(|x| x.is_finite() && x <= max);
+    let (yearly_valid, share_valid, positive_period_ratio, max_single_period_share) =
+        yearly_period_stats(report);
     let monotonicity = report.quantiles.as_ref().and_then(|q| q.monotonicity);
     let turnover_ok = cfg
         .max_two_sided_turnover
@@ -152,6 +166,52 @@ pub fn evaluate_quality_gate(
         LowRankAutocorr: autocorr_ok,
         UnstablePeriods: yearly_valid && positive_period_ratio >= cfg.min_positive_year_ratio,
         SinglePeriodConcentration: share_valid && max_single_period_share <= cfg.max_single_year_pnl_share,
+    }
+    QualityVerdict {
+        passed: failures.is_empty(),
+        coverage_ratio,
+        positive_period_ratio,
+        max_single_period_share,
+        failures,
+    }
+}
+
+/// Evaluates only the mining arena's configured cross-sectional admission gates
+/// (`min_margin_bps`, `max_two_sided_turnover`, `min_rank_autocorr_1d`).
+/// Used by single-run GRU `train` inside a gated arena so it can never bypass arena gates
+/// without spuriously applying multi-trial `mine` defaults on ungated arenas.
+pub fn evaluate_arena_admission_gate(
+    report: &FactorEvalReport,
+    universe_avg_size: f64,
+    gate: &ArenaAdmissionGate,
+) -> QualityVerdict {
+    let p = &report.portfolio;
+    let coverage = p.avg_pool_count / universe_avg_size;
+    let coverage_ratio = if valid_nonnegative(coverage)
+        && universe_avg_size.is_finite()
+        && universe_avg_size > 0.0
+    {
+        coverage
+    } else {
+        0.0
+    };
+    let (_, _, positive_period_ratio, max_single_period_share) = yearly_period_stats(report);
+    let rank_autocorr_1d = report.research.as_ref().and_then(|r| r.rank_autocorr_1d);
+    let mut failures = Vec::new();
+    if let Some(min_margin) = gate.min_margin_bps
+        && !at_least(p.margin_bps, min_margin)
+    {
+        failures.push(QualityFailure::LowTurnoverMargin);
+    }
+    if let Some(max_turnover) = gate.max_two_sided_turnover
+        && !at_most(p.two_sided_turnover, max_turnover)
+    {
+        failures.push(QualityFailure::HighTurnover);
+    }
+    if let Some(min_autocorr) = gate.min_rank_autocorr_1d
+        && !at_least(rank_autocorr_1d, min_autocorr)
+    {
+        failures.push(QualityFailure::LowRankAutocorr);
     }
     QualityVerdict {
         passed: failures.is_empty(),

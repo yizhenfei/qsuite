@@ -2068,23 +2068,21 @@ pub struct MiningArenaRecord {
 }
 
 impl MiningArenaRecord {
+    /// Returns this arena's configured cross-sectional admission gates, if any are set.
+    pub fn admission_gate(&self) -> Option<qsuite_factor_types::gate::ArenaAdmissionGate> {
+        let gate = qsuite_factor_types::gate::ArenaAdmissionGate {
+            max_two_sided_turnover: self.max_two_sided_turnover,
+            min_margin_bps: self.min_margin_bps,
+            min_rank_autocorr_1d: self.min_rank_autocorr_1d,
+        };
+        (!gate.is_empty()).then_some(gate)
+    }
+
     /// Tightens a cross-sectional quality gate with this arena's optional admission floors/caps.
     /// Per-job/run settings may tighten further, but can never relax past the arena contract.
     pub fn tighten_quality_gate(&self, gate: &mut qsuite_factor_types::gate::QualityGateConfig) {
-        if let Some(cap) = self.max_two_sided_turnover {
-            gate.max_two_sided_turnover = Some(match gate.max_two_sided_turnover {
-                Some(cur) => cur.min(cap),
-                None => cap,
-            });
-        }
-        if let Some(floor) = self.min_margin_bps {
-            gate.min_margin_bps = gate.min_margin_bps.max(floor);
-        }
-        if let Some(floor) = self.min_rank_autocorr_1d {
-            gate.min_rank_autocorr_1d = Some(match gate.min_rank_autocorr_1d {
-                Some(cur) => cur.max(floor),
-                None => floor,
-            });
+        if let Some(arena_gate) = self.admission_gate() {
+            arena_gate.tighten_quality_gate(gate);
         }
     }
 

@@ -199,6 +199,7 @@ impl StartGruRun {
                         range.min_list_days,
                         &eval,
                     );
+                    cfg.quality_gate.validate().map_err(invalid)?;
                     range.tighten_quality_gate(&mut cfg.quality_gate);
                     if !cfg.search.extra_factors.is_empty() {
                         return Err(invalid(
@@ -225,10 +226,16 @@ impl StartGruRun {
                     ));
                 }
             };
+            let arena_admission_gate = if mine.is_none() {
+                range.admission_gate()
+            } else {
+                None
+            };
             let config = RunConfig {
                 eval,
                 train,
                 mine,
+                arena_admission_gate,
                 device,
                 extra_factors: Vec::new(),
                 factor_set_id: None,
@@ -340,6 +347,7 @@ impl StartGruRun {
                 eval,
                 train,
                 mine,
+                arena_admission_gate: None,
                 device,
                 extra_factors,
                 factor_set_id: Some(factor_set_id),

@@ -28,6 +28,7 @@ fn config() -> RunConfig {
         eval,
         train: Some(train),
         mine: None,
+        arena_admission_gate: None,
         factor_set_id: None,
         device: DevicePreference::Cpu,
         extra_factors: vec![],
@@ -713,4 +714,193 @@ fn expand_gru_candidates_grid_and_random_prefix() {
         serde_json::to_vec(&all).unwrap(),
         serde_json::to_vec(&expand_gru_candidates(&cfg).unwrap()).unwrap()
     );
+}
+
+#[test]
+fn gru_train_and_mine_enforce_arena_admission_gates_consistently() {
+    struct MetricOverride<'a> {
+        inner: &'a mut dyn KernelBackend,
+        turnover: f64,
+        margin_bps: f64,
+        rank_autocorr_1d: f64,
+    }
+    impl KernelBackend for MetricOverride<'_> {
+        fn execute_request(
+            &mut self,
+            req: ComputeRequest,
+            stop: &AtomicBool,
+        ) -> Result<ComputeResponse, ProtoError> {
+            let mut result = self.inner.execute_request(req, stop)?;
+            if let ComputeResponse::RunGruTrain(out) = &mut result {
+                let r = &mut out.report;
+                r.portfolio.avg_pool_count = 40.0;
+                r.portfolio.ir = Some(2.0);
+                r.portfolio.fitness = Some(2.0);
+                r.portfolio.margin_bps = Some(self.margin_bps);
+                r.portfolio.two_sided_turnover = Some(self.turnover);
+                r.rank_ic.periods = 300;
+                r.rank_ic.mean = Some(0.2);
+                r.rank_ic.annualized_ir = Some(3.0);
+                r.rank_ic.t_stat = Some(3.0);
+                r.quantiles.as_mut().unwrap().monotonicity = Some(0.9);
+                r.yearly_breakdown[0].metrics.excess_pnl = 10.0;
+                r.research = Some(qsuite_factor_types::eval::ResearchMetrics {
+                    rank_autocorr_1d: Some(self.rank_autocorr_1d),
+                    ..Default::default()
+                });
+            }
+            Ok(result)
+        }
+    }
+
+    let f = Fixture::new();
+    let blobs = f.dir.join("blobs");
+    let stop = AtomicBool::new(false);
+
+    // 1. Strict arena where the candidate fails all 3 admission gates
+    //    (candidate: turnover=0.2836, margin=195.09, autocorr=0.7213).
+    let strict_arena = f
+        .store
+        .create_mining_arena(qsuite_factor_service::CreateMiningArenaInput {
+            market: "cn_a",
+            bar_interval: "1d",
+            fee_bps: 0.0,
+            name: "strict_gru_gate_arena",
+            description: "",
+            universe: "all-stock",
+            benchmark: "000300.SH",
+            min_list_days: 0,
+            neutralize: "market",
+            exec_price: "open",
+            start_date: "2024-01-01",
+            end_date: "2024-12-31",
+            max_two_sided_turnover: Some(0.10),
+            min_margin_bps: Some(300.0),
+            min_rank_autocorr_1d: Some(1.0),
+        })
+        .unwrap();
+
+    // Build equivalent train and 1-trial mine configs sharing the same GRU candidate parameters.
+    let mut train_cfg = config();
+    train_cfg.name = Some("gru_train_gated".into());
+    let mut mine_cfg = mine_config();
+    let mine = mine_cfg.mine.as_mut().unwrap();
+    mine.search.max_trials = 1;
+    mine.search.max_accepted = 1;
+    mine.search.seeds_groups = vec![vec![42]];
+    mine.quality_gate.max_two_sided_turnover = Some(1.20);
+    mine.quality_gate.min_margin_bps = 2.0;
+    mine.quality_gate.min_rank_autocorr_1d = None;
+
+    let queue_in = |arena_id: i64, cfg: &RunConfig, hash: &str| {
+        f.store
+            .create_gru_mining_run(CreateGruMiningRunInput {
+                mining_arena_id: Some(arena_id),
+                study_id: None,
+                segment_seq: None,
+                trials_total: 1,
+                config_hash: hash,
+                config_toml: &toml::to_string(cfg).unwrap(),
+            })
+            .unwrap()
+            .id
+    };
+
+    let train_run_id = queue_in(strict_arena.id, &train_cfg, "strict-train");
+    let mine_run_id = queue_in(strict_arena.id, &mine_cfg, "strict-mine");
+
+    let mut data = curation_market(&f);
+    KernelSession::with_local_cache(&mut data, &ComputePool::new(2), |kernel| {
+        let mut backend = MetricOverride {
+            inner: kernel,
+            turnover: 0.2836,
+            margin_bps: 195.09,
+            rank_autocorr_1d: 0.7213,
+        };
+
+        // Both train and mine MUST reject with QualityFailed and admit 0 factors.
+        for (label, run_id) in [("train", train_run_id), ("mine", mine_run_id)] {
+            let run = execute(&f.store, run_id, &mut backend, &blobs, &stop).unwrap();
+            assert_eq!(run.status, GruMiningRunStatus::Completed, "{label}");
+            assert_eq!(run.total_accepted, 0, "{label} must not admit factor");
+            assert_eq!(run.trials_completed, 1, "{label}");
+            let attempts = f.store.list_gru_mining_attempts(run_id).unwrap();
+            assert_eq!(attempts.len(), 1, "{label}");
+            assert_eq!(
+                attempts[0].outcome,
+                GruMiningOutcome::QualityFailed,
+                "{label}"
+            );
+            assert!(attempts[0].factor_id.is_none(), "{label}");
+            let diag: serde_json::Value =
+                serde_json::from_str(&attempts[0].diagnostic_json).unwrap();
+            assert_eq!(diag["quality_gate"]["passed"], false, "{label}: {diag}");
+            let failures = diag["quality_gate"]["failures"].as_array().unwrap();
+            for expected in ["low_turnover_margin", "high_turnover", "low_rank_autocorr"] {
+                assert!(
+                    failures.iter().any(|v| v == expected),
+                    "{label} missing {expected}: {failures:?}"
+                );
+            }
+        }
+        assert!(
+            !blobs.exists(),
+            "rejected GRU train/mine must not persist model blobs"
+        );
+        let arena_factors = f
+            .store
+            .list_mining_arena_factors(&strict_arena.id.to_string(), &Default::default())
+            .unwrap();
+        assert_eq!(arena_factors.accepted_count, 0);
+
+        // 2. Runtime mine validation rejects out-of-range raw quality_gate BEFORE tightening.
+        let mut bad_mine_cfg = mine_cfg.clone();
+        bad_mine_cfg
+            .mine
+            .as_mut()
+            .unwrap()
+            .quality_gate
+            .min_rank_autocorr_1d = Some(-1.5);
+        let bad_run_id = queue_in(strict_arena.id, &bad_mine_cfg, "strict-bad-raw-gate");
+        let err = execute(&f.store, bad_run_id, &mut backend, &blobs, &stop).unwrap_err();
+        assert!(matches!(err, FactorServiceError::InvalidInput(_)), "{err}");
+        assert!(err.to_string().contains("min_rank_autocorr_1d"), "{err}");
+
+        // 3. Positive control: when candidate satisfies all 3 arena admission gates, train admits.
+        let pass_arena = f
+            .store
+            .create_mining_arena(qsuite_factor_service::CreateMiningArenaInput {
+                market: "cn_a",
+                bar_interval: "1d",
+                fee_bps: 0.0,
+                name: "pass_gru_gate_arena",
+                description: "",
+                universe: "all-stock",
+                benchmark: "000300.SH",
+                min_list_days: 0,
+                neutralize: "market",
+                exec_price: "open",
+                start_date: "2024-01-01",
+                end_date: "2024-12-31",
+                max_two_sided_turnover: Some(0.50),
+                min_margin_bps: Some(100.0),
+                min_rank_autocorr_1d: Some(0.50),
+            })
+            .unwrap();
+        let mut pass_train = train_cfg.clone();
+        pass_train.arena_admission_gate = Some(qsuite_factor_types::gate::ArenaAdmissionGate {
+            max_two_sided_turnover: Some(0.80),
+            min_margin_bps: Some(50.0),
+            min_rank_autocorr_1d: Some(0.20),
+        });
+        let pass_run_id = queue_in(pass_arena.id, &pass_train, "pass-train");
+        let pass_run = execute(&f.store, pass_run_id, &mut backend, &blobs, &stop).unwrap();
+        assert_eq!(pass_run.status, GruMiningRunStatus::Completed);
+        assert_eq!(pass_run.total_accepted, 1);
+        let pass_attempts = f.store.list_gru_mining_attempts(pass_run_id).unwrap();
+        assert_eq!(pass_attempts[0].outcome, GruMiningOutcome::Accepted);
+        let pass_diag: serde_json::Value =
+            serde_json::from_str(&pass_attempts[0].diagnostic_json).unwrap();
+        assert_eq!(pass_diag["quality_gate"]["passed"], true);
+    });
 }

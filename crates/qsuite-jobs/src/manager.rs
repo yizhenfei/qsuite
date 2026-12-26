@@ -1085,6 +1085,9 @@ impl JobManager {
             .map_err(|_| JobsError::Invalid("could not encode mining TOML".into()))?;
         let mut parameters = qsuite_mining::MineConfig::deserialize_toml(&snapshot)
             .map_err(|e| JobsError::Invalid(e.to_string()))?;
+        parameters
+            .validate_parameters()
+            .map_err(|e| JobsError::Invalid(e.to_string()))?;
         range.tighten_quality_gate(&mut parameters.quality_gate);
         parameters
             .validate_parameters()

@@ -5,6 +5,7 @@ import type { MarketDomain, MiningArenaDetail, MiningArenaRecord } from '../api/
 import { marketLabels } from './crypto';
 import { Dialog, ErrorText, errorMessage, useQuery } from './ui';
 import { execPriceLabel, isStockOnlyNeutralize, neutralizeLabel, neutralizeOptions } from './studyLabels';
+import { ARENA_GATE_INPUT_ATTRS, parseArenaAdmissionGates } from './miningArenaForm';
 
 const cryptoBarIntervals = ['15m', '1h', '4h', '1d'];
 const cnAIntervals = ['1d'];
@@ -77,24 +78,11 @@ export default function MiningArenaModal({
         return setError('最小上市天数须为非负整数');
       }
       if (!isCrypto) {
-        if (maxTurnover.trim()) {
-          parsedMaxTurnover = Number(maxTurnover);
-          if (!Number.isFinite(parsedMaxTurnover) || parsedMaxTurnover <= 0 || parsedMaxTurnover > 2) {
-            return setError('最大双边换手须在 (0, 2] 之间');
-          }
-        }
-        if (minMarginBps.trim()) {
-          parsedMinMarginBps = Number(minMarginBps);
-          if (!Number.isFinite(parsedMinMarginBps) || parsedMinMarginBps < 0) {
-            return setError('最低单位换手收益须为非负数值');
-          }
-        }
-        if (minRankAutocorr.trim()) {
-          parsedMinRankAutocorr = Number(minRankAutocorr);
-          if (!Number.isFinite(parsedMinRankAutocorr) || parsedMinRankAutocorr < -1 || parsedMinRankAutocorr > 1) {
-            return setError('最低 1 日秩自相关须在 [-1, 1] 之间');
-          }
-        }
+        const gates = parseArenaAdmissionGates({ maxTurnover, minMarginBps, minRankAutocorr });
+        if (!gates.ok) return setError(gates.error);
+        parsedMaxTurnover = gates.value.max_two_sided_turnover;
+        parsedMinMarginBps = gates.value.min_margin_bps;
+        parsedMinRankAutocorr = gates.value.min_rank_autocorr_1d;
       }
     }
 
@@ -282,15 +270,15 @@ export default function MiningArenaModal({
                   </div>
                   <div className="field-grid three">
                     <label>最大双边换手（可选）
-                      <input className="mono" type="number" min="0.01" max="2" step="any" placeholder="不限"
+                      <input className="mono" type="number" {...ARENA_GATE_INPUT_ATTRS.maxTurnover} placeholder="不限"
                         value={maxTurnover} onChange={(e) => setMaxTurnover(e.target.value)} />
                     </label>
                     <label>最低单位换手收益 bps（可选）
-                      <input className="mono" type="number" min="0" step="any" placeholder="不限"
+                      <input className="mono" type="number" {...ARENA_GATE_INPUT_ATTRS.minMarginBps} placeholder="不限"
                         value={minMarginBps} onChange={(e) => setMinMarginBps(e.target.value)} />
                     </label>
                     <label>最低 1 日秩自相关（可选）
-                      <input className="mono" type="number" min="-1" max="1" step="any" placeholder="不限"
+                      <input className="mono" type="number" {...ARENA_GATE_INPUT_ATTRS.minRankAutocorr} placeholder="不限"
                         value={minRankAutocorr} onChange={(e) => setMinRankAutocorr(e.target.value)} />
                     </label>
                   </div>

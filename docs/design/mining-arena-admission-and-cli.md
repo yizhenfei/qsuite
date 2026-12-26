@@ -21,7 +21,7 @@
    - 默认阈值（`max_two_sided_turnover = 1.20`、`min_margin_bps = 2.0`，且无 `rank_autocorr_1d` 下限）允许高换手噪声因子主导挖掘筛选与 Gate 2 排斥圈占用。
 2. **远程 CLI 缺少管理员靶场运维入口**：
    - `bins/qsuite` 仅暴露只读 `qsuite mining-arena list | show | rejections`，管理员无法通过 CLI 脚本化创建、更新、归档靶场或查询靶场因子名册；
-   - HTTP `CreateRangeBody` 缺省值（`neutralize = "industry"`, `min_list_days = 120`）与 SQLite DDL / Web 控制台（`neutralize = "sector"`, `min_list_days = 60`）不一致；
+   - HTTP `CreateRangeBody` 缺省值（`neutralize = "industry"`, `min_list_days = 120`）与 Web 控制台（`neutralize = "sector"`, `min_list_days = 60`）及 SQLite DDL（`min_list_days DEFAULT 60`；`neutralize` 列本身无 `DEFAULT`，需由应用/HTTP 层提供默认值）不一致；
    - `TaskManager::list_tasks` 按 `mining_arena_id` 筛选时遗漏 `gp_mining_runs.mining_arena_id`。
 
 ### 设计目标与边界
@@ -68,7 +68,8 @@ ALTER TABLE mining_arenas ADD COLUMN min_rank_autocorr_1d REAL;
   - `market == "crypto"`：三者须均为 `None`，否则返回 `InvalidInput` 并列出不支持的字段名。
 - **锁定边界（`update_mining_arena_in`）**：
   - 三列均采用 `Option<Option<f64>>` 三态更新语义（省略不改、`null` 清空、数值覆写）；
-  - 任意一列与现有值比特位不同即判定 `contract_changed = true`；若 `is_arena_locked_in()` 为真则返回 `409 Conflict`。
+  - 针对 `crypto` 靶场，若请求体携带任意非空横截面门槛字段，**先于锁检查**直接返回 `400 InvalidInput` 并点名不支持的字段（遵循跨市场参数校验先于业务锁冲突原则）；
+  - 针对 `cn_a` 靶场，任意一列与现有值比特位不同即判定 `contract_changed = true`；若 `is_arena_locked_in()` 为真则返回 `409 Conflict` 且原数据不变。
 
 ---
 
@@ -101,13 +102,15 @@ $$\begin{aligned}
 
 $$\text{gp.fitness.min\_rank\_autocorr}' = \max(\text{gp.fitness.min\_rank\_autocorr},\ a_{\text{autocorr}}) \quad (\text{when } a_{\text{autocorr}} = \text{Some})$$
 
-### 4.3 三条挖掘管线的双层收口（提交落库 + 执行兜底）
+### 4.3 三条挖掘管线的双层收口（先校验原始阈值、再收紧继承）
 
-| 挖掘管线 | 提交入口（写库前收紧持久化快照） | 执行入口（运行期幂等兜底） |
+全部 3 条管线均严格按「**先校验调用方原始配置合法性 → 再执行靶场只许收紧继承 → 复验落库/执行**」顺序执行，防止越界或非有限原始阈值被靶场值覆盖后绕过 `400 InvalidInput` 校验；其中 GRU 的 `train` 与 `mine` 两条路径均在入池前强制执行靶场入池门槛校验（`mine` 走 `tighten_quality_gate` + `evaluate_quality_gate`，`train` 在配置了靶场门槛时走 `evaluate_arena_admission_gate`，未达标记录 `Outcome::QualityFailed` 与 `diagnostic.quality_gate` 且不落盘 CAS / 不入池）：
+
+| 挖掘管线 | 提交入口（先校验后收紧并持久化快照） | 执行入口（运行期幂等兜底与入池拦截） |
 | :--- | :--- | :--- |
 | **LLM** | `TaskManager::submit_mining_job_with_window`（`crates/qsuite-jobs/src/manager.rs`） | `MineOrchestrator::run_with_hooks`（`crates/qsuite-mining/src/orchestrator.rs`） |
 | **GP** | `TaskManager::start_range_gp_run_for_actor`（`crates/qsuite-jobs/src/manager/gp.rs`） | `gp::execute_gp_run`（`crates/qsuite-research/src/gp.rs`） |
-| **GRU** | `StartGruRun::create_in_arena`（`crates/qsuite-jobs/src/manager/gru.rs`） | `gru::execute_run`（`crates/qsuite-research/src/gru.rs`） |
+| **GRU（`mine` & `train`）** | `StartGruRun::create_in_arena`（`crates/qsuite-jobs/src/manager/gru.rs`） | `gru::execute_run` / `Run::decide`（`crates/qsuite-research/src/gru.rs`） |
 
 ---
 
@@ -117,7 +120,7 @@ $$\text{gp.fitness.min\_rank\_autocorr}' = \max(\text{gp.fitness.min\_rank\_auto
 
 - `POST /api/mining-arenas`（**Admin-only**）：
   - `CreateRangeBody` 新增可选 `max_two_sided_turnover`、`min_margin_bps`、`min_rank_autocorr_1d`；
-  - 缺省值对齐：`default_neutralize() = "sector"`、`default_min_list_days() = 60`（与 DDL / Web 一致）。
+  - 缺省值对齐：`default_neutralize() = "sector"`（HTTP 层默认值，与 Web 控制台一致；SQLite `mining_arenas.neutralize` 表列本身无 `DEFAULT`，仅约束 `NOT NULL CHECK(...)`）、`default_min_list_days() = 60`（与 SQLite DDL `DEFAULT 60` 及 Web 控制台一致）。
 - `PUT /api/mining-arenas/{target}`（**Admin-only**）：
   - `UpdateRangeBody` 使用三态反序列化 `Option<Option<f64>>` 支持修改或显式传 `null` 清空（仅未锁定时允许）。
 - `GET /api/tasks?mining_arena_id=<id>`：

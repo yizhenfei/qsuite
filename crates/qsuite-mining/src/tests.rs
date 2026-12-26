@@ -858,6 +858,47 @@ fn quality_gate_enforces_min_rank_autocorr_1d_and_allows_window_probe() {
     assert_eq!(cfg.validate(), Err("quality_gate.min_rank_autocorr_1d"));
     cfg.min_rank_autocorr_1d = Some(f64::NAN);
     assert_eq!(cfg.validate(), Err("quality_gate.min_rank_autocorr_1d"));
+
+    // ArenaAdmissionGate evaluate_arena_admission_gate + tighten coverage.
+    let mut g_report = boundary_report();
+    g_report.portfolio.two_sided_turnover = Some(0.2836);
+    g_report.portfolio.margin_bps = Some(195.09);
+    g_report.research = Some(qsuite_factor_types::eval::ResearchMetrics {
+        rank_autocorr_1d: Some(0.7213),
+        ..Default::default()
+    });
+    let strict = qsuite_worker_proto::gate::ArenaAdmissionGate {
+        max_two_sided_turnover: Some(0.10),
+        min_margin_bps: Some(300.0),
+        min_rank_autocorr_1d: Some(1.0),
+    };
+    let fail = qsuite_worker_proto::gate::evaluate_arena_admission_gate(&g_report, 100.0, &strict);
+    assert!(!fail.passed);
+    assert_eq!(
+        fail.failures,
+        vec![
+            QualityFailure::LowTurnoverMargin,
+            QualityFailure::HighTurnover,
+            QualityFailure::LowRankAutocorr,
+        ]
+    );
+    let mut loose = qsuite_worker_proto::gate::ArenaAdmissionGate {
+        max_two_sided_turnover: Some(0.50),
+        min_margin_bps: Some(100.0),
+        min_rank_autocorr_1d: Some(0.50),
+    };
+    let pass = qsuite_worker_proto::gate::evaluate_arena_admission_gate(&g_report, 100.0, &loose);
+    assert!(pass.passed);
+    loose.tighten(strict);
+    assert_eq!(loose, strict);
+    let mut empty = qsuite_worker_proto::gate::ArenaAdmissionGate::default();
+    assert!(empty.is_empty());
+    empty.tighten(strict);
+    assert_eq!(empty, strict);
+    g_report.yearly_breakdown.clear();
+    let zero_cov = qsuite_worker_proto::gate::evaluate_arena_admission_gate(&g_report, 0.0, &empty);
+    assert_eq!(zero_cov.coverage_ratio, 0.0);
+    assert_eq!(zero_cov.positive_period_ratio, 0.0);
 }
 
 #[test]

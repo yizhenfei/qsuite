@@ -85,3 +85,61 @@ section! { TimeSeriesDedupGateConfig, "ts_dedup_gate",
 fn nonnegative(value: f64) -> bool {
     value.is_finite() && value >= 0.0
 }
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ArenaAdmissionGate {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_two_sided_turnover: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_margin_bps: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_rank_autocorr_1d: Option<f64>,
+}
+
+impl ArenaAdmissionGate {
+    pub fn is_empty(&self) -> bool {
+        self.max_two_sided_turnover.is_none()
+            && self.min_margin_bps.is_none()
+            && self.min_rank_autocorr_1d.is_none()
+    }
+
+    pub fn tighten(&mut self, other: Self) {
+        if let Some(cap) = other.max_two_sided_turnover {
+            self.max_two_sided_turnover = Some(match self.max_two_sided_turnover {
+                Some(cur) => cur.min(cap),
+                None => cap,
+            });
+        }
+        if let Some(floor) = other.min_margin_bps {
+            self.min_margin_bps = Some(match self.min_margin_bps {
+                Some(cur) => cur.max(floor),
+                None => floor,
+            });
+        }
+        if let Some(floor) = other.min_rank_autocorr_1d {
+            self.min_rank_autocorr_1d = Some(match self.min_rank_autocorr_1d {
+                Some(cur) => cur.max(floor),
+                None => floor,
+            });
+        }
+    }
+
+    pub fn tighten_quality_gate(&self, gate: &mut QualityGateConfig) {
+        if let Some(cap) = self.max_two_sided_turnover {
+            gate.max_two_sided_turnover = Some(match gate.max_two_sided_turnover {
+                Some(cur) => cur.min(cap),
+                None => cap,
+            });
+        }
+        if let Some(floor) = self.min_margin_bps {
+            gate.min_margin_bps = gate.min_margin_bps.max(floor);
+        }
+        if let Some(floor) = self.min_rank_autocorr_1d {
+            gate.min_rank_autocorr_1d = Some(match gate.min_rank_autocorr_1d {
+                Some(cur) => cur.max(floor),
+                None => floor,
+            });
+        }
+    }
+}

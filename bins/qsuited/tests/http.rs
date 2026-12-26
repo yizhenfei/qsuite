@@ -7655,6 +7655,83 @@ async fn mining_arena_admission_gates_http_tighten_pipelines_and_gp_task_filter(
         Some(0.50)
     );
 
+    // 4b. GRU train run in gated arena persists arena_admission_gate in config_toml.
+    let gru_train = api(
+        &router,
+        Method::POST,
+        &format!("/api/mining-arenas/{arena_id}/gru-runs"),
+        Some(json!({
+            "mode": "train",
+            "device": "cpu",
+            "name": "gru_train_gate_persist"
+        })),
+        StatusCode::ACCEPTED,
+    )
+    .await;
+    let gru_train_toml: toml::Value =
+        toml::from_str(gru_train["config_toml"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        gru_train_toml["arena_admission_gate"]["max_two_sided_turnover"].as_float(),
+        Some(0.60)
+    );
+    assert_eq!(
+        gru_train_toml["arena_admission_gate"]["min_margin_bps"].as_float(),
+        Some(15.0)
+    );
+    assert_eq!(
+        gru_train_toml["arena_admission_gate"]["min_rank_autocorr_1d"].as_float(),
+        Some(0.50)
+    );
+
+    // 4c. Out-of-range raw quality_gate thresholds on GRU mine MUST fail 400 BEFORE arena tightening.
+    for bad_gate in [
+        json!({ "min_rank_autocorr_1d": -1.5 }),
+        json!({ "max_two_sided_turnover": -0.1 }),
+    ] {
+        api(
+            &router,
+            Method::POST,
+            &format!("/api/mining-arenas/{arena_id}/gru-runs"),
+            Some(json!({
+                "mode": "mine",
+                "device": "cpu",
+                "mine_config": {
+                    "walk_forward": {
+                        "window_mode": "rolling",
+                        "train_window": 240,
+                        "valid_window": 40,
+                        "retrain_every": 20,
+                        "embargo_days": 11,
+                        "label_mode": "cs_rank",
+                        "preprocess": "cs_zscore"
+                    },
+                    "search": {
+                        "strategy": "grid",
+                        "max_trials": 1,
+                        "max_accepted": 1,
+                        "search_seed": 1,
+                        "device": "cpu",
+                        "feature_sets": ["ohlcv_basic"],
+                        "seq_lens": [10],
+                        "hidden_sizes": [16],
+                        "num_layers": [1],
+                        "dropouts": [0.1],
+                        "losses": ["ic_loss"],
+                        "label_horizons": [5],
+                        "learning_rates": [0.001],
+                        "epochs": 2,
+                        "early_stopping_patience": 1,
+                        "days_per_batch": 4,
+                        "seeds_groups": [[42]]
+                    },
+                    "quality_gate": bad_gate
+                }
+            })),
+            StatusCode::BAD_REQUEST,
+        )
+        .await;
+    }
+
     // 5. Submit LLM mining job with looser gate -> persisted config_toml must be tightened.
     let model = manager
         .store()
@@ -7663,6 +7740,26 @@ async fn mining_arena_admission_gates_http_tighten_pipelines_and_gp_task_filter(
         .into_iter()
         .next()
         .unwrap();
+    // Out-of-range raw quality_gate thresholds on LLM MUST fail 400 BEFORE arena tightening.
+    for bad_toml in [
+        "[llm]\nbatch_size = 2\n[quality_gate]\nmin_rank_autocorr_1d = -1.5\n",
+        "[llm]\nbatch_size = 2\n[quality_gate]\nmax_two_sided_turnover = -0.1\n",
+    ] {
+        api(
+            &router,
+            Method::POST,
+            "/api/jobs",
+            Some(json!({
+                "mining_arena_id": arena_id,
+                "title": "llm_bad_raw_gate",
+                "model_id": model.id,
+                "config_toml": bad_toml,
+                "cost_policy": { "window_secs": 3600 }
+            })),
+            StatusCode::BAD_REQUEST,
+        )
+        .await;
+    }
     let llm_job = api(
         &router,
         Method::POST,
@@ -7686,13 +7783,75 @@ async fn mining_arena_admission_gates_http_tighten_pipelines_and_gp_task_filter(
     assert_eq!(llm_cfg.quality_gate.min_margin_bps, 15.0);
     assert_eq!(llm_cfg.quality_gate.min_rank_autocorr_1d, Some(0.50));
 
-    // 6. Locked arena rejects modifying admission gates with 409 Conflict.
-    api(
+    // 6. Locked cn_a arena rejects modifying or clearing admission gates with 409 Conflict, leaving DB unchanged.
+    for body in [
+        json!({ "min_margin_bps": 5.0 }),
+        json!({ "min_margin_bps": null }),
+    ] {
+        api(
+            &router,
+            Method::PUT,
+            &format!("/api/mining-arenas/{arena_id}"),
+            Some(body),
+            StatusCode::CONFLICT,
+        )
+        .await;
+    }
+    let after_locked = get(&router, &format!("/api/mining-arenas/{arena_id}")).await;
+    assert_eq!(after_locked["arena"]["min_margin_bps"], 15.0);
+    assert_eq!(after_locked["arena"]["max_two_sided_turnover"], 0.60);
+    assert_eq!(after_locked["arena"]["min_rank_autocorr_1d"], 0.50);
+
+    // 7. Locked crypto arena PUT with non-null cross-sectional gates returns 400 naming unsupported fields BEFORE 409.
+    let crypto_arena = api(
         &router,
-        Method::PUT,
-        &format!("/api/mining-arenas/{arena_id}"),
-        Some(json!({ "min_margin_bps": 5.0 })),
-        StatusCode::CONFLICT,
+        Method::POST,
+        "/api/mining-arenas",
+        Some(json!({
+            "market": "crypto",
+            "bar_interval": "1h",
+            "fee_bps": 5.0,
+            "name": "crypto_locked_http_gate",
+            "universe": "BTCUSDT-PERP.BINANCE",
+            "benchmark": "BTCUSDT-PERP.BINANCE",
+            "min_list_days": 0,
+            "neutralize": "none",
+            "exec_price": "open",
+            "start_date": "2023-01-01",
+            "end_date": "2024-12-31"
+        })),
+        StatusCode::CREATED,
     )
     .await;
+    let crypto_id = crypto_arena["id"].as_i64().unwrap();
+    manager
+        .factor_service()
+        .create_mining_run_in_arena(
+            crypto_id,
+            qsuite_factor_service::CreateMiningRunInput {
+                model: "test-model",
+                endpoint: "http://localhost",
+                config_hash: "crypto-http-lock",
+                config_toml: "",
+            },
+        )
+        .unwrap();
+    let crypto_bad_put = api(
+        &router,
+        Method::PUT,
+        &format!("/api/mining-arenas/{crypto_id}"),
+        Some(json!({
+            "max_two_sided_turnover": 0.50,
+            "min_margin_bps": 10.0,
+            "min_rank_autocorr_1d": 0.40
+        })),
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+    let err_msg = crypto_bad_put["error"]["message"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(err_msg.contains("max_two_sided_turnover"), "{err_msg}");
+    assert!(err_msg.contains("min_margin_bps"), "{err_msg}");
+    assert!(err_msg.contains("min_rank_autocorr_1d"), "{err_msg}");
 }

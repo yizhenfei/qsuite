@@ -41,6 +41,30 @@ fn validate_arena_name(db: &Connection, name: &str, skip_id: i64) -> Result<Stri
     Ok(name.to_owned())
 }
 
+fn validate_crypto_no_cross_sectional_gates(
+    max_two_sided_turnover: Option<f64>,
+    min_margin_bps: Option<f64>,
+    min_rank_autocorr_1d: Option<f64>,
+) -> Result<()> {
+    let mut unsupported = Vec::new();
+    if max_two_sided_turnover.is_some() {
+        unsupported.push("max_two_sided_turnover");
+    }
+    if min_margin_bps.is_some() {
+        unsupported.push("min_margin_bps");
+    }
+    if min_rank_autocorr_1d.is_some() {
+        unsupported.push("min_rank_autocorr_1d");
+    }
+    if !unsupported.is_empty() {
+        return Err(InvalidInput(format!(
+            "crypto mining arenas do not support cross-sectional admission gate fields: {}",
+            unsupported.join(", ")
+        )));
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn validate_arena_contract(
     market: &str,
@@ -112,22 +136,11 @@ fn validate_arena_contract(
             }
         }
         "crypto" => {
-            let mut unsupported = Vec::new();
-            if max_two_sided_turnover.is_some() {
-                unsupported.push("max_two_sided_turnover");
-            }
-            if min_margin_bps.is_some() {
-                unsupported.push("min_margin_bps");
-            }
-            if min_rank_autocorr_1d.is_some() {
-                unsupported.push("min_rank_autocorr_1d");
-            }
-            if !unsupported.is_empty() {
-                return Err(InvalidInput(format!(
-                    "crypto mining arenas do not support cross-sectional admission gate fields: {}",
-                    unsupported.join(", ")
-                )));
-            }
+            validate_crypto_no_cross_sectional_gates(
+                max_two_sided_turnover,
+                min_margin_bps,
+                min_rank_autocorr_1d,
+            )?;
             if !matches!(bar_interval, "15m" | "1h" | "4h" | "1d") {
                 return Err(InvalidInput(
                     "crypto mining ranges must use bar_interval in 15m/1h/4h/1d".into(),
@@ -774,6 +787,13 @@ impl FactorService {
     ) -> Result<(i64, Vec<i64>)> {
         let id = resolve_mining_arena_id(tx, target)?;
         let existing = load_mining_arena(tx, id)?;
+        if existing.market == "crypto" {
+            validate_crypto_no_cross_sectional_gates(
+                input.max_two_sided_turnover.flatten(),
+                input.min_margin_bps.flatten(),
+                input.min_rank_autocorr_1d.flatten(),
+            )?;
+        }
         let locked = is_arena_locked_in(tx, id)?;
         let opt_f64_changed = |incoming: Option<Option<f64>>, existing: Option<f64>| {
             incoming.is_some_and(|v| v.map(f64::to_bits) != existing.map(f64::to_bits))
