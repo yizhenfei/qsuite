@@ -83,6 +83,7 @@ class DeployGuardsTest(unittest.TestCase):
         cases = [
             (["--allow-dirty"], "--allow-dirty 仅允许与 --build-only 联用"),
             (["--after-db-restore"], "--after-db-restore 仅允许与 --rollback 联用"),
+            (["--rollback-target", "1" * 64], "仅允许与 --rollback 联用"),
             (["--status", "--rollback"], "不能同时指定"),
             (["--status", "--build-only"], "不能同时指定"),
             (["--health-timeout", "0"], "--health-timeout 必须为正整数"),
@@ -326,6 +327,37 @@ class DeployGuardsTest(unittest.TestCase):
 
         allowed = self.run_helper("select-rollback", "--after-db-restore", "1", stdin_text=mig_entry)
         self.assertEqual(allowed.returncode, 0, allowed.stderr)
+
+        # Locked rollback target mode: succeeds when ledger tail matches, refuses when D appended!
+        locked_ok = self.run_helper(
+            "select-rollback",
+            "--after-db-restore", "1",
+            "--locked-target-sha", prev,
+            "--locked-build-id", f"{prev[:12]}-linux-x86_64",
+            "--locked-from-sha", curr,
+            stdin_text=mig_entry,
+        )
+        self.assertEqual(locked_ok.returncode, 0, locked_ok.stderr)
+        locked_payload = json.loads(locked_ok.stdout)
+        self.assertEqual(locked_payload["prev_sha"], prev)
+
+        newer_d = json.dumps({
+            "target_sha": "4" * 64,
+            "short_sha": "4" * 12,
+            "prev_sha": curr,
+            "has_migration": False,
+            "result": "succeeded",
+        })
+        locked_refused = self.run_helper(
+            "select-rollback",
+            "--after-db-restore", "1",
+            "--locked-target-sha", prev,
+            "--locked-build-id", f"{prev[:12]}-linux-x86_64",
+            "--locked-from-sha", curr,
+            stdin_text=mig_entry + "\n" + newer_d + "\n",
+        )
+        self.assertEqual(locked_refused.returncode, 4)
+        self.assertIn("拒绝重新选版", locked_refused.stderr)
 
         entry_proc = self.run_helper(
             "format-ledger-entry",

@@ -140,11 +140,49 @@ def latest_succeeded(entries: list[dict[str, Any]]) -> dict[str, Any] | None:
     return None
 
 
-def select_rollback(raw_ledger: str, after_db_restore: int) -> tuple[int, dict[str, Any] | None, str]:
+def select_rollback(
+    raw_ledger: str,
+    after_db_restore: int,
+    *,
+    locked_target_sha: str = "",
+    locked_build_id: str = "",
+    locked_from_sha: str = "",
+) -> tuple[int, dict[str, Any] | None, str]:
     entries = parse_ledger(raw_ledger)
     current = latest_succeeded(entries)
     if current is None:
         return 1, None, "release-history.jsonl 中没有可用的成功发布记录，无法回滚"
+
+    locked_target = locked_target_sha.strip().lower()
+    locked_bid = locked_build_id.strip()
+    locked_from = locked_from_sha.strip().lower()
+    locked_mode = bool(locked_target or locked_bid or locked_from)
+
+    if locked_mode:
+        if not locked_target or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", locked_target):
+            return 4, None, f"锁定回滚模式要求完整 40/64 位 --rollback-target SHA，收到: {locked_target_sha!r}"
+        expected_bid = f"{locked_target[:12]}-linux-x86_64"
+        if locked_bid and locked_bid != expected_bid:
+            return 4, None, f"锁定 --rollback-build-id ({locked_bid!r}) 与 --rollback-target ({expected_bid!r}) 不一致"
+        if locked_from and not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", locked_from):
+            return 4, None, f"锁定 --rollback-from 必须为完整 40/64 位 SHA，收到: {locked_from_sha!r}"
+        actual_curr = str(current.get("target_sha") or "").strip().lower()
+        actual_prev = str(current.get("prev_sha") or "").strip().lower()
+        if locked_from and actual_curr != locked_from:
+            return (
+                4,
+                None,
+                f"拒绝重新选版：台账最新成功版本已变为 {actual_curr[:12] or 'none'}，"
+                f"与锁定的待回滚版本 {locked_from[:12]} 不一致",
+            )
+        if actual_prev != locked_target:
+            return (
+                4,
+                None,
+                f"拒绝重新选版：台账当前上一版本为 {actual_prev[:12] or 'none'}，"
+                f"与锁定的回滚目标 {locked_target[:12]} 不一致",
+            )
+
     prev_sha = current.get("prev_sha")
     if not prev_sha or not isinstance(prev_sha, str):
         return 1, None, "无上一可回退版本（当前成功记录缺少 prev_sha）"
@@ -161,14 +199,15 @@ def select_rollback(raw_ledger: str, after_db_restore: int) -> tuple[int, dict[s
             ]
         )
         return 3, None, msg
-    prev_short = prev_sha[:12]
-    prev_build_id = f"{prev_short}-linux-x86_64"
+    resolved_prev_sha = locked_target if locked_mode else prev_sha
+    prev_short = resolved_prev_sha[:12]
+    prev_build_id = locked_bid or f"{prev_short}-linux-x86_64"
     return (
         0,
         {
             "current_sha": current.get("target_sha"),
             "current_short": current.get("short_sha"),
-            "prev_sha": prev_sha,
+            "prev_sha": resolved_prev_sha,
             "prev_short": prev_short,
             "prev_build_id": prev_build_id,
             "has_migration": has_migration,
@@ -397,6 +436,9 @@ def main() -> int:
 
     p_rb = sub.add_parser("select-rollback")
     p_rb.add_argument("--after-db-restore", type=int, choices=(0, 1), default=0)
+    p_rb.add_argument("--locked-target-sha", default="")
+    p_rb.add_argument("--locked-build-id", default="")
+    p_rb.add_argument("--locked-from-sha", default="")
 
     p_proto = sub.add_parser("extract-protocol-version")
     p_proto.add_argument("path", type=Path)
@@ -462,7 +504,13 @@ def main() -> int:
         return code
 
     if args.cmd == "select-rollback":
-        code, payload, msg = select_rollback(sys.stdin.read(), args.after_db_restore)
+        code, payload, msg = select_rollback(
+            sys.stdin.read(),
+            args.after_db_restore,
+            locked_target_sha=args.locked_target_sha,
+            locked_build_id=args.locked_build_id,
+            locked_from_sha=args.locked_from_sha,
+        )
         if code != 0:
             print(msg, file=sys.stderr)
             return code

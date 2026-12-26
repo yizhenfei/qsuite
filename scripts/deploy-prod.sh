@@ -26,6 +26,9 @@ HEALTH_TIMEOUT_OVERRIDE=""
 MODE_STATUS=0
 MODE_ROLLBACK=0
 AFTER_DB_RESTORE=0
+ROLLBACK_TARGET_SHA=""
+ROLLBACK_BUILD_ID_ARG=""
+ROLLBACK_FROM_SHA=""
 SKIP_LOCAL_CLI=0
 
 usage() {
@@ -46,6 +49,9 @@ usage() {
   --status                  只读查看生产运行版本、落后 PR 数、最近 5 条台账与回滚可用性
   --rollback                回滚至 release-history.jsonl 记录的上一版本（含迁移时拒绝裸回退）
   --after-db-restore        仅与 --rollback 联用：确认已完成停服整库备份回档后允许切回旧镜像
+  --rollback-target <sha>   仅与 --rollback 联用：锁定精确回滚目标完整 SHA（严禁执行期重新选版）
+  --rollback-build-id <id>  仅与 --rollback 联用：锁定精确回滚目标 build_id
+  --rollback-from <sha>     仅与 --rollback 联用：锁定待回滚当前版本完整 SHA（防并发推进）
   --skip-local-cli          部署完成后跳过在本机（DevBox）安装最新 qsuite CLI
   -h, --help                显示此帮助信息
 
@@ -128,6 +134,21 @@ while [[ $# -gt 0 ]]; do
       AFTER_DB_RESTORE=1
       shift
       ;;
+    --rollback-target)
+      [[ $# -ge 2 ]] || fail "--rollback-target 需要参数"
+      ROLLBACK_TARGET_SHA="$2"
+      shift 2
+      ;;
+    --rollback-build-id)
+      [[ $# -ge 2 ]] || fail "--rollback-build-id 需要参数"
+      ROLLBACK_BUILD_ID_ARG="$2"
+      shift 2
+      ;;
+    --rollback-from)
+      [[ $# -ge 2 ]] || fail "--rollback-from 需要参数"
+      ROLLBACK_FROM_SHA="$2"
+      shift 2
+      ;;
     --skip-local-cli)
       SKIP_LOCAL_CLI=1
       shift
@@ -148,6 +169,9 @@ if [[ "${ALLOW_DIRTY}" -eq 1 && "${BUILD_ONLY}" -ne 1 ]]; then
 fi
 if [[ "${AFTER_DB_RESTORE}" -eq 1 && "${MODE_ROLLBACK}" -ne 1 ]]; then
   fail "--after-db-restore 仅允许与 --rollback 联用"
+fi
+if [[ ( -n "${ROLLBACK_TARGET_SHA}" || -n "${ROLLBACK_BUILD_ID_ARG}" || -n "${ROLLBACK_FROM_SHA}" ) && "${MODE_ROLLBACK}" -ne 1 ]]; then
+  fail "--rollback-target / --rollback-build-id / --rollback-from 仅允许与 --rollback 联用"
 fi
 if (( MODE_STATUS + MODE_ROLLBACK + BUILD_ONLY > 1 )); then
   fail "--status、--rollback 与 --build-only 不能同时指定"
@@ -303,14 +327,19 @@ for tag in dict.fromkeys(tags):
         if not amd64:
             raise SystemExit(f"registry 校验失败: {repo}:{tag} 缺少 linux/amd64 子 manifest")
         digest, doc = get_manifest(amd64[0])
-    for item in [doc["config"], *(doc.get("layers") or [])]:
-        blob_digest, expected = item["digest"], item["size"]
+    layers = doc.get("layers")
+    if not isinstance(layers, list) or len(layers) == 0:
+        raise SystemExit(f"registry 校验失败: {repo}:{tag} 缺少非空 layers 列表")
+    for item in [doc["config"], *layers]:
+        blob_digest, expected = item["digest"], int(item["size"])
+        if expected <= 0:
+            raise SystemExit(f"registry 校验失败: {repo} blob {blob_digest} 声明大小非法 (expected={expected})")
         req = urllib.request.Request(f"{REPO}/blobs/{blob_digest}", headers={"Range": "bytes=0-0"})
         with opener.open(req, timeout=5) as resp:
             cr = resp.headers.get("Content-Range", "")
             actual = int(cr.split("/")[-1]) if "/" in cr else int(resp.headers.get("Content-Length", "0"))
             body = resp.read()
-            if expected > 0 and (len(body) != 1 or actual != expected):
+            if len(body) != 1 or actual != expected:
                 raise SystemExit(f"registry 校验失败: {repo} blob {blob_digest} 磁盘大小异常 (expected={expected}, actual={actual}, read={len(body)})")
     print(f"verified {repo}:{tag} {digest}")
 PY
@@ -547,7 +576,12 @@ fi
 if [[ "${MODE_ROLLBACK}" -eq 1 ]]; then
   read_remote_baseline
   set +e
-  rb_json="$(python3 "${HELPER}" select-rollback --after-db-restore "${AFTER_DB_RESTORE}" < "${TMP_DIR}/release-history.jsonl")"
+  rb_json="$(python3 "${HELPER}" select-rollback \
+    --after-db-restore "${AFTER_DB_RESTORE}" \
+    --locked-target-sha "${ROLLBACK_TARGET_SHA}" \
+    --locked-build-id "${ROLLBACK_BUILD_ID_ARG}" \
+    --locked-from-sha "${ROLLBACK_FROM_SHA}" \
+    < "${TMP_DIR}/release-history.jsonl")"
   rb_rc=$?
   set -e
   if [[ "${rb_rc}" -ne 0 ]]; then
@@ -585,6 +619,13 @@ cd "${COMPOSE_DIR}"
 
 verify_repo_tags "${MASTER_REPO}" "${PREV_SHORT}"
 verify_repo_tags "${WORKER_REPO}" "${PREV_SHORT}"
+
+if ! docker image inspect "127.0.0.1:5000/${MASTER_REPO}:${PREV_SHORT}" >/dev/null 2>&1; then
+  docker pull "127.0.0.1:5000/${MASTER_REPO}:${PREV_SHORT}"
+fi
+if ! docker image inspect "127.0.0.1:5000/${WORKER_REPO}:${PREV_SHORT}" >/dev/null 2>&1; then
+  docker pull "127.0.0.1:5000/${WORKER_REPO}:${PREV_SHORT}"
+fi
 
 docker tag "127.0.0.1:5000/${MASTER_REPO}:${PREV_SHORT}" "127.0.0.1:5000/${MASTER_REPO}:latest"
 docker tag "127.0.0.1:5000/${WORKER_REPO}:${PREV_SHORT}" "127.0.0.1:5000/${WORKER_REPO}:latest"
