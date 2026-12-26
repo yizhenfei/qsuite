@@ -19,6 +19,7 @@ pub(crate) struct RawFactorInsert<'a> {
     pub expr_hash: &'a str,
     pub canonical_hash: Option<&'a str>,
     pub oriented_canonical_hash: Option<&'a str>,
+    pub field_groups_json: Option<&'a str>,
     pub discovery_end_date: Option<&'a str>,
 }
 
@@ -29,8 +30,8 @@ pub(crate) fn insert_factor_row_in(tx: &Transaction<'_>, row: RawFactorInsert<'_
         "INSERT INTO factors (
              market, name, description, kind, source, source_model,
              expr_toml, expr_hash, canonical_hash, oriented_canonical_hash,
-             discovery_end_date, created_at, updated_at
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?12)",
+             field_groups_json, discovery_end_date, created_at, updated_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?13)",
         params![
             row.market,
             row.name,
@@ -42,6 +43,7 @@ pub(crate) fn insert_factor_row_in(tx: &Transaction<'_>, row: RawFactorInsert<'_
             row.expr_hash,
             row.canonical_hash,
             row.oriented_canonical_hash,
+            row.field_groups_json,
             row.discovery_end_date,
             stamp,
         ],
@@ -384,6 +386,7 @@ pub(crate) fn create_factor_in(
 
     let factor_id = match cmd.definition {
         FactorDefinition::Expr { checked, .. } => {
+            let fg_json = serde_json::to_string(&checked.field_groups)?;
             let id = insert_factor_row_in(
                 tx,
                 RawFactorInsert {
@@ -397,6 +400,7 @@ pub(crate) fn create_factor_in(
                     expr_hash: &checked.expr_hash,
                     canonical_hash: Some(&checked.canonical_hash),
                     oriented_canonical_hash: Some(&checked.oriented_canonical_hash),
+                    field_groups_json: Some(fg_json.as_str()),
                     discovery_end_date: initial_watermark_str.as_deref(),
                 },
             )?;
@@ -428,6 +432,7 @@ pub(crate) fn create_factor_in(
                     expr_hash: spec_hash,
                     canonical_hash: None,
                     oriented_canonical_hash: None,
+                    field_groups_json: None,
                     discovery_end_date: initial_watermark_str.as_deref(),
                 },
             )?;

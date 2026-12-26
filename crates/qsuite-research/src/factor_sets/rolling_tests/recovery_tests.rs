@@ -317,6 +317,7 @@ fn bisected_pit_and_backfill_requests_forecast_only_once_per_stream() {
         .map(|(factor_id, expr)| FactorSetBuildCandidate {
             factor_id,
             expr_toml: format!("[steps]\noutput = '{expr}'"),
+            field_groups: vec![FieldGroup::Ohlcv],
         })
         .collect();
     let prepared = prepare_seed_eval(&plan.study, 1, &mut build.backend, None).unwrap();
@@ -326,7 +327,7 @@ fn bisected_pit_and_backfill_requests_forecast_only_once_per_stream() {
         steps.push((done, total));
         Ok(())
     };
-    let ranked = evaluate_pit_window_candidates(
+    let (ranked, shortfalls) = evaluate_pit_window_candidates(
         &build.store,
         backend,
         &prepared,
@@ -337,6 +338,7 @@ fn bisected_pit_and_backfill_requests_forecast_only_once_per_stream() {
     )
     .unwrap();
     assert_eq!(ranked.len(), 2);
+    assert!(shortfalls.is_empty());
     let compiled = compile_non_empty_candidates(&plan.candidates, &HashSet::new(), None).unwrap();
     backfill(
         &build.store,
@@ -1273,5 +1275,1005 @@ fn cancelled_or_successful_prefetch_does_not_change_selection() {
             build.plan().rolling_progress.unwrap().completed,
             serial.plan().rolling_progress.unwrap().completed
         );
+    }
+}
+
+#[test]
+fn rolling_slice_prefilters_field_groups_and_persists_slice_counts_and_shortfalls() {
+    use qsuite_factor::FieldGroup;
+    let dir = tempfile::tempdir().unwrap();
+    let store = FactorService::open_pool_default(dir.path().join("factors.db")).unwrap();
+    let base = TradeDate::from_ymd(2024, 1, 1).unwrap().days_since_epoch();
+    let calendar: Vec<_> = (0..37)
+        .map(|i| TradeDate::from_days_since_epoch(base + i).unwrap())
+        .collect();
+    store
+        .create_study(CreateStudyInput {
+            market: "cn_a",
+            bar_interval: "1d",
+            fee_bps: 0.0,
+            name: "rolling-fg",
+            description: "",
+            universe: "all-stock",
+            benchmark: "000300.SH",
+            min_list_days: 0,
+            neutralize: "none",
+            exec_price: "open",
+            segments: &[StudySegmentInput {
+                name: "seg1".into(),
+                start_date: calendar[0].to_string(),
+                end_date: Some(calendar[36].to_string()),
+            }],
+            phases: &[StudyPhaseBinding {
+                phase_kind: PhaseKind::FactorScreening,
+                segment_seq: 1,
+            }],
+            set_default: true,
+            ignore_discovery_watermark: false,
+            holdout_policy: HoldoutCombinePolicy::default(),
+        })
+        .unwrap();
+
+    // Seed 5 factors across ohlcv, intraday, fundamental, event.
+    let f_o1 = add_factor(&store, "close", "2024-01-25");
+    let f_o2 = add_factor(&store, "open", "2024-01-25");
+    let f_id = add_factor(&store, "id_ret_first30m", "2024-01-25");
+    let f_fund = add_factor(&store, "fin_roe", "2024-01-25");
+    let f_evt = add_factor(&store, "evt_holder_num", "2024-01-25");
+
+    let mut quotas = BTreeMap::new();
+    quotas.insert(
+        FieldGroup::Ohlcv,
+        FieldGroupQuota {
+            max: Some(1),
+            ..Default::default()
+        },
+    );
+    quotas.insert(
+        FieldGroup::Intraday,
+        FieldGroupQuota {
+            min: Some(1),
+            ..Default::default()
+        },
+    );
+    quotas.insert(
+        FieldGroup::Fundamental,
+        FieldGroupQuota {
+            min: Some(2), // infeasible: only 1 fundamental factor exists
+            ..Default::default()
+        },
+    );
+    let created = store
+        .create_study_factor_set(
+            None,
+            &CreateStudyFactorSetInput {
+                name: "rolling-quotas".into(),
+                description: None,
+                tags: vec![],
+                source_kind: FactorSetSourceKind::Derived,
+                source_model_id: None,
+                factor_ids: None,
+                spec: FactorSetFilterSpec {
+                    exclude_field_groups: vec![FieldGroup::Event],
+                    field_group_quotas: quotas,
+                    max_factors: Some(3),
+                    max_abs_rank_corr: Some(0.7),
+                    sort_by: FactorSetPriority::Fitness,
+                    rolling: Some(FactorSetRollingSpec {
+                        step_bars: 5,
+                        window_bars: 20,
+                        eval_horizon: 1,
+                        head_quantile: 0.1,
+                        max_replacements: Some(1),
+                        auto_import_global: true,
+                        watermark_mode: None,
+                    }),
+                    ..Default::default()
+                },
+            },
+        )
+        .unwrap();
+    let task = created.task_id.unwrap();
+    let cursor = serde_json::json!({
+        "set_id": created.set.id, "segment": 1,
+        "spec": serde_json::to_string(&created.set.spec).unwrap(),
+    });
+    store
+        .write_tx(|tx| {
+            let claimed = TaskStore::claim_next_task_in(tx, 1, NOW)?.unwrap();
+            TaskStore::bind_task_snapshot_in(
+                tx,
+                task,
+                claimed.run_epoch,
+                MANIFEST,
+                &cursor.to_string(),
+                NOW,
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    let mut backend = Backend {
+        inner: RollingMockBackend {
+            calendar,
+            eval_config_hash: String::new(),
+            supply_calls: vec![],
+            evaluated_ids: vec![],
+        },
+        changed_end: None,
+        comparisons: vec![],
+    };
+    let detail = store
+        .execute_study_factor_set_build_with_backend(
+            task,
+            &mut backend,
+            None,
+            &mut |_, _, _| Ok(()),
+        )
+        .unwrap()
+        .unwrap();
+
+    // Event factor was pre-filtered BEFORE worker evaluation!
+    assert!(!backend.inner.evaluated_ids.contains(&f_evt));
+    assert!(!detail.slices.is_empty());
+    for slice in &detail.slices {
+        assert_eq!(slice.factor_ids.len(), 3);
+        assert!(slice.factor_ids.contains(&f_id));
+        assert!(slice.factor_ids.contains(&f_fund));
+        assert!(!slice.factor_ids.contains(&f_evt));
+        // Only 1 of f_o1/f_o2 admitted due to ohlcv.max=1.
+        assert_eq!(
+            usize::from(slice.factor_ids.contains(&f_o1))
+                + usize::from(slice.factor_ids.contains(&f_o2)),
+            1
+        );
+        assert_eq!(slice.field_group_counts.get(&FieldGroup::Ohlcv), Some(&1));
+        assert_eq!(
+            slice.field_group_counts.get(&FieldGroup::Intraday),
+            Some(&1)
+        );
+        assert_eq!(
+            slice.field_group_counts.get(&FieldGroup::Fundamental),
+            Some(&1)
+        );
+        assert_eq!(
+            slice.quota_shortfalls,
+            vec![FieldGroupQuotaShortfall {
+                field_group: FieldGroup::Fundamental,
+                required_min: 2,
+                actual_count: 1,
+            }]
+        );
+    }
+    assert_eq!(detail.quota_shortfalls.len(), 1);
+    let slice_detail = store
+        .get_study_factor_set_slice(None, created.set.id, detail.slices[0].slice_seq)
+        .unwrap();
+    assert_eq!(
+        slice_detail.slice.quota_shortfalls,
+        detail.slices[0].quota_shortfalls
+    );
+    assert_eq!(
+        slice_detail.slice.field_group_counts,
+        detail.slices[0].field_group_counts
+    );
+}
+
+#[test]
+fn exact_orthogonal_and_pit_with_field_group_quotas_backfill_and_resume() {
+    use qsuite_factor::FieldGroup;
+    let dir = tempfile::tempdir().unwrap();
+    let store = FactorService::open_pool_default(dir.path().join("factors.db")).unwrap();
+    let base = TradeDate::from_ymd(2024, 1, 1).unwrap().days_since_epoch();
+    let calendar: Vec<_> = (0..37)
+        .map(|i| TradeDate::from_days_since_epoch(base + i).unwrap())
+        .collect();
+    let study = store
+        .create_study(CreateStudyInput {
+            market: "cn_a",
+            bar_interval: "1d",
+            fee_bps: 0.0,
+            name: "exact-orth-quotas",
+            description: "",
+            universe: "all-stock",
+            benchmark: "000300.SH",
+            min_list_days: 0,
+            neutralize: "none",
+            exec_price: "open",
+            segments: &[StudySegmentInput {
+                name: "seg1".into(),
+                start_date: calendar[0].to_string(),
+                end_date: Some(calendar[36].to_string()),
+            }],
+            phases: &[StudyPhaseBinding {
+                phase_kind: PhaseKind::FactorScreening,
+                segment_seq: 1,
+            }],
+            set_default: true,
+            ignore_discovery_watermark: false,
+            holdout_policy: HoldoutCombinePolicy::default(),
+        })
+        .unwrap();
+
+    let f_o1 = add_factor(&store, "close", "2024-01-10");
+    let f_o2 = add_factor(&store, "open", "2024-01-10");
+    let f_id = add_factor(&store, "id_vol", "2024-01-10");
+    let f_fund = add_factor(&store, "fin_roe", "2024-01-10");
+    let f_flow = add_factor(&store, "mf_net_amount", "2024-01-10");
+    let f_flow2 = add_factor(&store, "margin_balance", "2024-01-10");
+    for (fid, fitness) in [
+        (f_o1, 6.0),
+        (f_o2, 5.0),
+        (f_flow, 4.0),
+        (f_flow2, 3.5),
+        (f_id, 3.0),
+        (f_fund, 2.0),
+    ] {
+        store
+            .attach_factor_to_study(study.id, fid, StudyFactorOrigin::Manual)
+            .unwrap();
+        let db = store.write_tx(|tx| {
+            tx.execute(
+                "INSERT INTO factor_evals(factor_id,eval_config_hash,market,bar_interval,fee_bps,data_latest_date,start_date,end_date,trading_days,universe,benchmark,min_list_days,neutralize,exec_price,truncation,decay,booksize,ic_horizon,param_overrides_json,ic_periods,excess_pnl,total_excess_return,ann_excess_return,ann_raw_return,ir,fitness,max_drawdown,max_dd_days,win_days_ratio,avg_long_count,avg_pool_count,limit_up_blocked_count,limit_up_blocked_ratio,limit_down_blocked_count,suspended_blocked_count,detail_json,evaluated_at)
+                 VALUES(?1,'h_stat','cn_a','1d',0.0,'2024-02-06','2024-01-01','2024-02-06',30,'all-stock','000300.SH',0,'none','open',0.08,0,1.0,1,'{}',10,1,0.1,0.1,0.1,2.0,?2,0,0,0.5,10,100,0,0,0,0,'{}','2025-01-01T00:00:00Z')",
+                rusqlite::params![fid, fitness],
+            )?;
+            let eval_id = tx.last_insert_rowid();
+            tx.execute(
+                "INSERT INTO study_segment_evals(study_id,factor_id,segment_seq,eval_id) VALUES(?1,?2,1,?3)",
+                rusqlite::params![study.id, fid, eval_id],
+            )?;
+            tx.execute(
+                "UPDATE study_factors SET status='accepted' WHERE study_id=?1 AND factor_id=?2",
+                rusqlite::params![study.id, fid],
+            )?;
+            Ok(())
+        });
+        db.unwrap();
+    }
+
+    let mut quotas = BTreeMap::new();
+    quotas.insert(
+        FieldGroup::Ohlcv,
+        FieldGroupQuota {
+            max: Some(1),
+            ..Default::default()
+        },
+    );
+    quotas.insert(
+        FieldGroup::Intraday,
+        FieldGroupQuota {
+            min: Some(1),
+            ..Default::default()
+        },
+    );
+    quotas.insert(
+        FieldGroup::Fundamental,
+        FieldGroupQuota {
+            min: Some(2), // infeasible: triggers deferred backfill of f_flow
+            ..Default::default()
+        },
+    );
+    let created = store
+        .create_study_factor_set(
+            None,
+            &CreateStudyFactorSetInput {
+                name: "orth-quotas".into(),
+                description: None,
+                tags: vec![],
+                source_kind: FactorSetSourceKind::Derived,
+                source_model_id: None,
+                factor_ids: None,
+                spec: FactorSetFilterSpec {
+                    exact_orthogonal: true,
+                    max_abs_rank_corr: Some(0.7),
+                    max_factors: Some(4),
+                    sort_by: FactorSetPriority::Fitness,
+                    include_ids: vec![f_o1],
+                    field_group_quotas: quotas.clone(),
+                    ..Default::default()
+                },
+            },
+        )
+        .unwrap();
+    let task = created.task_id.unwrap();
+    let cursor = serde_json::json!({
+        "set_id": created.set.id, "segment": 1,
+        "spec": serde_json::to_string(&created.set.spec).unwrap(),
+    });
+    store
+        .write_tx(|tx| {
+            let claimed = TaskStore::claim_next_task_in(tx, 1, NOW)?.unwrap();
+            TaskStore::bind_task_snapshot_in(
+                tx,
+                task,
+                claimed.run_epoch,
+                MANIFEST,
+                &cursor.to_string(),
+                NOW,
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    let mut backend = Backend {
+        inner: RollingMockBackend {
+            calendar: calendar.clone(),
+            eval_config_hash: String::new(),
+            supply_calls: vec![],
+            evaluated_ids: vec![],
+        },
+        changed_end: None,
+        comparisons: vec![],
+    };
+    // First attempt interrupts right after primary scan completes (before Backfill starts)
+    // to verify checkpoint save + restore across primary -> Backfill transition.
+    let mut paused = false;
+    let first = store.execute_study_factor_set_build_with_backend(
+        task,
+        &mut backend,
+        None,
+        &mut |_, done, total| {
+            if !paused && total > 0 && done == total {
+                paused = true;
+                return Err(FactorServiceError::Interrupted(
+                    "pause before backfill".into(),
+                ));
+            }
+            Ok(())
+        },
+    );
+    assert!(matches!(first, Err(FactorServiceError::Interrupted(_))));
+    assert!(paused);
+
+    // Second attempt resumes from persisted checkpoint, runs Backfill (hitting cap=4 before f_flow2),
+    // and completes bit-exact.
+    let detail = store
+        .execute_study_factor_set_build_with_backend(
+            task,
+            &mut backend,
+            None,
+            &mut |_, _, _| Ok(()),
+        )
+        .unwrap()
+        .unwrap();
+
+    // f_o1 pre-included (ohlcv=1 hits max=1 -> f_o2, f_o3 rejected by upper);
+    // rem=3, deficit=intraday(1)+fundamental(2)=3 -> min-reserved!
+    // f_flow & f_flow2 deferred, f_id & f_fund admitted, then Backfill admits f_flow and stops at cap=4.
+    // get_study_factor_set returns items sorted by spec.sort_by (fitness desc): [f_o1, f_flow, f_id, f_fund].
+    assert_eq!(detail.factor_ids, vec![f_o1, f_flow, f_id, f_fund]);
+    assert!(!detail.factor_ids.contains(&f_flow2));
+    assert!(!detail.factor_ids.contains(&f_o2));
+    assert_eq!(
+        detail.quota_shortfalls,
+        vec![FieldGroupQuotaShortfall {
+            field_group: FieldGroup::Fundamental,
+            required_min: 2,
+            actual_count: 1,
+        }]
+    );
+    assert_eq!(detail.field_group_counts.get(&FieldGroup::Ohlcv), Some(&1));
+    assert_eq!(
+        detail.field_group_counts.get(&FieldGroup::Intraday),
+        Some(&1)
+    );
+    assert_eq!(
+        detail.field_group_counts.get(&FieldGroup::Fundamental),
+        Some(&1)
+    );
+    assert_eq!(
+        detail.field_group_counts.get(&FieldGroup::FlowMargin),
+        Some(&1)
+    );
+
+    // Also test PIT without max_abs_rank_corr with field_group_quotas.
+    let pit_created = store
+        .create_study_factor_set(
+            None,
+            &CreateStudyFactorSetInput {
+                name: "pit-quotas".into(),
+                description: None,
+                tags: vec![],
+                source_kind: FactorSetSourceKind::Derived,
+                source_model_id: None,
+                factor_ids: None,
+                spec: FactorSetFilterSpec {
+                    eval_start: Some(calendar[0]),
+                    eval_end: Some(calendar[25]),
+                    exact_orthogonal: true,
+                    max_factors: Some(3),
+                    sort_by: FactorSetPriority::Fitness,
+                    field_group_quotas: quotas,
+                    ..Default::default()
+                },
+            },
+        )
+        .unwrap();
+    let pit_task = pit_created.task_id.unwrap();
+    let pit_cursor = serde_json::json!({
+        "set_id": pit_created.set.id, "segment": 1,
+        "spec": serde_json::to_string(&pit_created.set.spec).unwrap(),
+    });
+    store
+        .write_tx(|tx| {
+            let claimed = TaskStore::claim_next_task_in(tx, 2, NOW)?.unwrap();
+            TaskStore::bind_task_snapshot_in(
+                tx,
+                pit_task,
+                claimed.run_epoch,
+                MANIFEST,
+                &pit_cursor.to_string(),
+                NOW,
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let pit_detail = store
+        .execute_study_factor_set_build_with_backend(
+            pit_task,
+            &mut backend,
+            None,
+            &mut |_, _, _| Ok(()),
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(pit_detail.factor_ids.len(), 3);
+    assert!(pit_detail.factor_ids.contains(&f_id));
+    assert!(pit_detail.factor_ids.contains(&f_fund));
+    assert_eq!(pit_detail.quota_shortfalls.len(), 1);
+}
+
+#[test]
+fn exact_orthogonal_with_quotas_and_include_ids_deduplicates_correlated_pair() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = FactorService::open_pool_default(dir.path().join("factors.db")).unwrap();
+    let base = TradeDate::from_ymd(2024, 1, 1).unwrap().days_since_epoch();
+    let calendar: Vec<TradeDate> = (0..40)
+        .map(|i| TradeDate::from_days_since_epoch(base + i).unwrap())
+        .collect();
+    let study = store
+        .create_study(CreateStudyInput {
+            market: "cn_a",
+            bar_interval: "1d",
+            fee_bps: 0.0,
+            name: "orth-include-dedup",
+            description: "",
+            universe: "all-stock",
+            benchmark: "000300.SH",
+            min_list_days: 0,
+            neutralize: "none",
+            exec_price: "open",
+            segments: &[StudySegmentInput {
+                name: "seg1".into(),
+                start_date: calendar[0].to_string(),
+                end_date: Some(calendar[36].to_string()),
+            }],
+            phases: &[StudyPhaseBinding {
+                phase_kind: PhaseKind::FactorScreening,
+                segment_seq: 1,
+            }],
+            set_default: true,
+            ignore_discovery_watermark: false,
+            holdout_policy: HoldoutCombinePolicy::default(),
+        })
+        .unwrap();
+
+    let f1 = add_factor(&store, "close / open - 1.0", "2024-01-10");
+    let f2 = add_factor(&store, "(close / open - 1.0) * 1.001", "2024-01-10");
+    for (fid, fitness) in [(f1, 5.0), (f2, 4.0)] {
+        store
+            .attach_factor_to_study(study.id, fid, StudyFactorOrigin::Manual)
+            .unwrap();
+        store
+            .write_tx(|tx| {
+                tx.execute(
+                    "INSERT INTO factor_evals(factor_id,eval_config_hash,market,bar_interval,fee_bps,data_latest_date,start_date,end_date,trading_days,universe,benchmark,min_list_days,neutralize,exec_price,truncation,decay,booksize,ic_horizon,param_overrides_json,ic_periods,excess_pnl,total_excess_return,ann_excess_return,ann_raw_return,ir,fitness,max_drawdown,max_dd_days,win_days_ratio,avg_long_count,avg_pool_count,limit_up_blocked_count,limit_up_blocked_ratio,limit_down_blocked_count,suspended_blocked_count,detail_json,evaluated_at)
+                     VALUES(?1,'h_inc','cn_a','1d',0.0,'2024-02-06','2024-01-01','2024-02-06',30,'all-stock','000300.SH',0,'none','open',0.08,0,1.0,1,'{}',10,1,0.1,0.1,0.1,2.0,?2,0,0,0.5,10,100,0,0,0,0,'{}','2025-01-01T00:00:00Z')",
+                    rusqlite::params![fid, fitness],
+                )?;
+                let eval_id = tx.last_insert_rowid();
+                tx.execute(
+                    "INSERT INTO study_segment_evals(study_id,factor_id,segment_seq,eval_id) VALUES(?1,?2,1,?3)",
+                    rusqlite::params![study.id, fid, eval_id],
+                )?;
+                tx.execute(
+                    "UPDATE study_factors SET status='accepted' WHERE study_id=?1 AND factor_id=?2",
+                    rusqlite::params![study.id, fid],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    // Backend marks (f1, f2) as 100% correlated (corr = 1.0 > 0.7).
+    struct PairConflictBackend {
+        inner: RollingMockBackend,
+        pair: (i64, i64),
+    }
+    impl KernelBackend for PairConflictBackend {
+        fn execute_request(
+            &mut self,
+            req: ComputeRequest,
+            stop: &AtomicBool,
+        ) -> std::result::Result<ComputeResponse, ProtoError> {
+            if let ComputeRequest::PrepareSeedEval(p) = &req {
+                self.inner.eval_config_hash = p.segment_end.unwrap().to_string();
+            }
+            if let ComputeRequest::EvalGru(EvalGruRequest {
+                task: GruEvalTask::CorrMatrix { queries, targets },
+                ..
+            }) = req
+            {
+                let mut pairs = Vec::new();
+                for (i, &(left_id, _)) in queries.iter().enumerate() {
+                    let row = if targets.is_empty() {
+                        &queries[i..]
+                    } else {
+                        &targets
+                    };
+                    for &(right_id, _) in row {
+                        let conflict = left_id == right_id
+                            || (left_id == self.pair.0 && right_id == self.pair.1)
+                            || (left_id == self.pair.1 && right_id == self.pair.0);
+                        pairs.push(SignedCorrPair {
+                            left_id,
+                            right_id,
+                            mean_rank_corr: Some(if conflict { 1.0 } else { 0.0 }),
+                            overlap_days: 22,
+                        });
+                    }
+                }
+                return Ok(ComputeResponse::EvalGru(Box::new(
+                    EvalGruResponse::CorrPairs(pairs),
+                )));
+            }
+            let mut resp = self.inner.execute_request(req, stop)?;
+            if let ComputeResponse::SeedsEvaluated(out) = &mut resp {
+                for item in &mut out.items {
+                    item.report.as_mut().unwrap().portfolio.fitness =
+                        Some(if item.factor_id == self.pair.0 {
+                            5.0
+                        } else {
+                            4.0
+                        });
+                }
+            }
+            Ok(resp)
+        }
+    }
+
+    let mut quotas = BTreeMap::new();
+    quotas.insert(
+        FieldGroup::Ohlcv,
+        FieldGroupQuota {
+            max: Some(2),
+            ..Default::default()
+        },
+    );
+    let mut backend = PairConflictBackend {
+        inner: RollingMockBackend {
+            calendar: calendar.clone(),
+            eval_config_hash: String::new(),
+            supply_calls: vec![],
+            evaluated_ids: vec![],
+        },
+        pair: (f1, f2),
+    };
+
+    for (idx, (name, eval_start, eval_end)) in [
+        ("static-inc-quota-dedup", None, None),
+        ("pit-inc-quota-dedup", Some(calendar[0]), Some(calendar[25])),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let created = store
+            .create_study_factor_set(
+                None,
+                &CreateStudyFactorSetInput {
+                    name: name.into(),
+                    description: None,
+                    tags: vec![],
+                    source_kind: FactorSetSourceKind::Derived,
+                    source_model_id: None,
+                    factor_ids: None,
+                    spec: FactorSetFilterSpec {
+                        eval_start,
+                        eval_end,
+                        exact_orthogonal: true,
+                        max_abs_rank_corr: Some(0.7),
+                        max_factors: Some(2),
+                        sort_by: FactorSetPriority::Fitness,
+                        include_ids: vec![f1, f2],
+                        field_group_quotas: quotas.clone(),
+                        ..Default::default()
+                    },
+                },
+            )
+            .unwrap();
+        let task = created.task_id.unwrap();
+        let cursor = serde_json::json!({
+            "set_id": created.set.id, "segment": 1,
+            "spec": serde_json::to_string(&created.set.spec).unwrap(),
+        });
+        store
+            .write_tx(|tx| {
+                let claimed = TaskStore::claim_next_task_in(tx, (idx + 1) as u32, NOW)?.unwrap();
+                TaskStore::bind_task_snapshot_in(
+                    tx,
+                    task,
+                    claimed.run_epoch,
+                    MANIFEST,
+                    &cursor.to_string(),
+                    NOW,
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let detail = store
+            .execute_study_factor_set_build_with_backend(
+                task,
+                &mut backend,
+                None,
+                &mut |_, _, _| Ok(()),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(detail.factor_ids, vec![f1], "case={name}");
+        assert_eq!(detail.items.len(), 1, "case={name}");
+        assert_eq!(detail.items[0].folded_count, 1, "case={name}");
+    }
+}
+
+#[test]
+fn non_exact_orthogonal_static_and_pit_enforce_field_group_quotas_and_shortfalls() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = FactorService::open_pool_default(dir.path().join("factors.db")).unwrap();
+    let base = TradeDate::from_ymd(2024, 1, 1).unwrap().days_since_epoch();
+    let calendar: Vec<TradeDate> = (0..40)
+        .map(|i| TradeDate::from_days_since_epoch(base + i).unwrap())
+        .collect();
+    let study = store
+        .create_study(CreateStudyInput {
+            market: "cn_a",
+            bar_interval: "1d",
+            fee_bps: 0.0,
+            name: "non-exact-quotas",
+            description: "",
+            universe: "all-stock",
+            benchmark: "000300.SH",
+            min_list_days: 0,
+            neutralize: "none",
+            exec_price: "open",
+            segments: &[StudySegmentInput {
+                name: "seg1".into(),
+                start_date: calendar[0].to_string(),
+                end_date: Some(calendar[36].to_string()),
+            }],
+            phases: &[StudyPhaseBinding {
+                phase_kind: PhaseKind::FactorScreening,
+                segment_seq: 1,
+            }],
+            set_default: true,
+            ignore_discovery_watermark: false,
+            holdout_policy: HoldoutCombinePolicy::default(),
+        })
+        .unwrap();
+
+    let f_low = add_factor(&store, "low", "2024-01-10");
+    let f_close = add_factor(&store, "close", "2024-01-10");
+    for (fid, fitness) in [(f_low, 5.0), (f_close, 4.0)] {
+        store
+            .attach_factor_to_study(study.id, fid, StudyFactorOrigin::Manual)
+            .unwrap();
+        store
+            .write_tx(|tx| {
+                tx.execute(
+                    "INSERT INTO factor_evals(factor_id,eval_config_hash,market,bar_interval,fee_bps,data_latest_date,start_date,end_date,trading_days,universe,benchmark,min_list_days,neutralize,exec_price,truncation,decay,booksize,ic_horizon,param_overrides_json,ic_periods,excess_pnl,total_excess_return,ann_excess_return,ann_raw_return,ir,fitness,max_drawdown,max_dd_days,win_days_ratio,avg_long_count,avg_pool_count,limit_up_blocked_count,limit_up_blocked_ratio,limit_down_blocked_count,suspended_blocked_count,detail_json,evaluated_at)
+                     VALUES(?1,'h_non_ex','cn_a','1d',0.0,'2024-02-06','2024-01-01','2024-02-06',30,'all-stock','000300.SH',0,'none','open',0.08,0,1.0,1,'{}',10,1,0.1,0.1,0.1,2.0,?2,0,0,0.5,10,100,0,0,0,0,'{}','2025-01-01T00:00:00Z')",
+                    rusqlite::params![fid, fitness],
+                )?;
+                let eval_id = tx.last_insert_rowid();
+                tx.execute(
+                    "INSERT INTO study_segment_evals(study_id,factor_id,segment_seq,eval_id) VALUES(?1,?2,1,?3)",
+                    rusqlite::params![study.id, fid, eval_id],
+                )?;
+                tx.execute(
+                    "UPDATE study_factors SET status='accepted' WHERE study_id=?1 AND factor_id=?2",
+                    rusqlite::params![study.id, fid],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    struct NonExactBackend {
+        inner: RollingMockBackend,
+        first_id: i64,
+    }
+    impl KernelBackend for NonExactBackend {
+        fn execute_request(
+            &mut self,
+            req: ComputeRequest,
+            stop: &AtomicBool,
+        ) -> std::result::Result<ComputeResponse, ProtoError> {
+            match req {
+                ComputeRequest::PrepareSeedEval(ref p) => {
+                    self.inner.eval_config_hash = p.segment_end.unwrap().to_string();
+                    self.inner.execute_request(req, stop)
+                }
+                ComputeRequest::CurateScreen(batch) => Ok(ComputeResponse::CurationScreened(
+                    CurateScreenOutput::Screened {
+                        comparisons: batch.candidates.len() as u64,
+                        matches: vec![Vec::new(); batch.candidates.len()],
+                    },
+                )),
+                ComputeRequest::ExactDedup(_) => {
+                    Ok(ComputeResponse::DedupCompleted(ExactDedupOutput {
+                        historical_conflicts_by_pos: BTreeMap::new(),
+                        intra_round_corrs: Vec::new(),
+                        replacement_portfolios: BTreeMap::new(),
+                        perf: DataEnginePerf::default(),
+                        dedup: DedupWorkerPerf::default(),
+                    }))
+                }
+                other => {
+                    let mut resp = self.inner.execute_request(other, stop)?;
+                    if let ComputeResponse::SeedsEvaluated(out) = &mut resp {
+                        for item in &mut out.items {
+                            item.report.as_mut().unwrap().portfolio.fitness =
+                                Some(if item.factor_id == self.first_id {
+                                    5.0
+                                } else {
+                                    4.0
+                                });
+                        }
+                    }
+                    Ok(resp)
+                }
+            }
+        }
+    }
+
+    let mut quotas = BTreeMap::new();
+    quotas.insert(
+        FieldGroup::Ohlcv,
+        FieldGroupQuota {
+            max: Some(1),
+            ..Default::default()
+        },
+    );
+    quotas.insert(
+        FieldGroup::Intraday,
+        FieldGroupQuota {
+            min: Some(1),
+            ..Default::default()
+        },
+    );
+    let mut backend = NonExactBackend {
+        inner: RollingMockBackend {
+            calendar: calendar.clone(),
+            eval_config_hash: String::new(),
+            supply_calls: vec![],
+            evaluated_ids: vec![],
+        },
+        first_id: f_low,
+    };
+
+    for (idx, (name, eval_start, eval_end)) in [
+        ("static-non-exact-quotas", None, None),
+        (
+            "pit-non-exact-quotas",
+            Some(calendar[0]),
+            Some(calendar[25]),
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let created = store
+            .create_study_factor_set(
+                None,
+                &CreateStudyFactorSetInput {
+                    name: name.into(),
+                    description: None,
+                    tags: vec![],
+                    source_kind: FactorSetSourceKind::Derived,
+                    source_model_id: None,
+                    factor_ids: None,
+                    spec: FactorSetFilterSpec {
+                        eval_start,
+                        eval_end,
+                        exact_orthogonal: false,
+                        max_abs_rank_corr: Some(0.99),
+                        max_factors: Some(2),
+                        sort_by: FactorSetPriority::Fitness,
+                        field_group_quotas: quotas.clone(),
+                        ..Default::default()
+                    },
+                },
+            )
+            .unwrap();
+        let task = created.task_id.unwrap();
+        let cursor = serde_json::json!({
+            "set_id": created.set.id, "segment": 1,
+            "spec": serde_json::to_string(&created.set.spec).unwrap(),
+        });
+        store
+            .write_tx(|tx| {
+                let claimed = TaskStore::claim_next_task_in(tx, (idx + 1) as u32, NOW)?.unwrap();
+                TaskStore::bind_task_snapshot_in(
+                    tx,
+                    task,
+                    claimed.run_epoch,
+                    MANIFEST,
+                    &cursor.to_string(),
+                    NOW,
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let detail = store
+            .execute_study_factor_set_build_with_backend(
+                task,
+                &mut backend,
+                None,
+                &mut |_, _, _| Ok(()),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(detail.factor_ids, vec![f_low], "case={name}");
+        assert_eq!(
+            detail.field_group_counts.get(&FieldGroup::Ohlcv),
+            Some(&1),
+            "case={name}"
+        );
+        assert_eq!(
+            detail.quota_shortfalls,
+            vec![FieldGroupQuotaShortfall {
+                field_group: FieldGroup::Intraday,
+                required_min: 1,
+                actual_count: 0,
+            }],
+            "case={name}"
+        );
+    }
+
+    // Also verify non-derived source_kind=manual omitting factor_ids in PIT mode runs the build
+    // task, enforces quotas, and persists shortfalls; and verify exact_orthogonal=true with no
+    // corr threshold + loose quota preserves pure ranking even when include_ids names a lower rank.
+    let manual_pit = store
+        .create_study_factor_set(
+            None,
+            &CreateStudyFactorSetInput {
+                name: "manual-pit-quotas".into(),
+                description: None,
+                tags: vec![],
+                source_kind: FactorSetSourceKind::Manual,
+                source_model_id: None,
+                factor_ids: None,
+                spec: FactorSetFilterSpec {
+                    eval_start: Some(calendar[0]),
+                    eval_end: Some(calendar[25]),
+                    exact_orthogonal: false,
+                    max_abs_rank_corr: None,
+                    max_factors: Some(2),
+                    sort_by: FactorSetPriority::Fitness,
+                    field_group_quotas: quotas,
+                    ..Default::default()
+                },
+            },
+        )
+        .unwrap();
+    let manual_task = manual_pit.task_id.unwrap();
+    let manual_cursor = serde_json::json!({
+        "set_id": manual_pit.set.id, "segment": 1,
+        "spec": serde_json::to_string(&manual_pit.set.spec).unwrap(),
+    });
+    store
+        .write_tx(|tx| {
+            let claimed = TaskStore::claim_next_task_in(tx, 3, NOW)?.unwrap();
+            TaskStore::bind_task_snapshot_in(
+                tx,
+                manual_task,
+                claimed.run_epoch,
+                MANIFEST,
+                &manual_cursor.to_string(),
+                NOW,
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let manual_detail = store
+        .execute_study_factor_set_build_with_backend(
+            manual_task,
+            &mut backend,
+            None,
+            &mut |_, _, _| Ok(()),
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(manual_detail.factor_ids, vec![f_low]);
+    assert_eq!(
+        manual_detail.quota_shortfalls,
+        vec![FieldGroupQuotaShortfall {
+            field_group: FieldGroup::Intraday,
+            required_min: 1,
+            actual_count: 0,
+        }]
+    );
+
+    // PIT exact_orthogonal=true, max_abs_rank_corr=None, max_factors=1, include_ids=[f_close]:
+    // loose quota ohlcv.max=2 must keep [f_low] (identical to no-quota ranking).
+    let mut loose_quota = BTreeMap::new();
+    loose_quota.insert(
+        FieldGroup::Ohlcv,
+        FieldGroupQuota {
+            max: Some(2),
+            ..Default::default()
+        },
+    );
+    for (offset, (name, q)) in [
+        ("pit-exact-no-corr-no-quota", BTreeMap::new()),
+        ("pit-exact-no-corr-loose-quota", loose_quota),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let created = store
+            .create_study_factor_set(
+                None,
+                &CreateStudyFactorSetInput {
+                    name: name.into(),
+                    description: None,
+                    tags: vec![],
+                    source_kind: FactorSetSourceKind::Derived,
+                    source_model_id: None,
+                    factor_ids: None,
+                    spec: FactorSetFilterSpec {
+                        eval_start: Some(calendar[0]),
+                        eval_end: Some(calendar[25]),
+                        exact_orthogonal: true,
+                        max_abs_rank_corr: None,
+                        max_factors: Some(1),
+                        sort_by: FactorSetPriority::Fitness,
+                        include_ids: vec![f_close],
+                        field_group_quotas: q,
+                        ..Default::default()
+                    },
+                },
+            )
+            .unwrap();
+        let task = created.task_id.unwrap();
+        let cursor = serde_json::json!({
+            "set_id": created.set.id, "segment": 1,
+            "spec": serde_json::to_string(&created.set.spec).unwrap(),
+        });
+        store
+            .write_tx(|tx| {
+                let claimed = TaskStore::claim_next_task_in(tx, (offset + 4) as u32, NOW)?.unwrap();
+                TaskStore::bind_task_snapshot_in(
+                    tx,
+                    task,
+                    claimed.run_epoch,
+                    MANIFEST,
+                    &cursor.to_string(),
+                    NOW,
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let detail = store
+            .execute_study_factor_set_build_with_backend(
+                task,
+                &mut backend,
+                None,
+                &mut |_, _, _| Ok(()),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(detail.factor_ids, vec![f_low], "case={name}");
+        assert!(detail.quota_shortfalls.is_empty(), "case={name}");
     }
 }

@@ -319,6 +319,7 @@ fn factor_record(id: i64, status: FactorStatus) -> FactorRecord {
         expr_hash: "private-expression-hash".into(),
         canonical_hash: None,
         oriented_canonical_hash: None,
+        field_groups: Vec::new(),
         status,
         status_note: Some("private-status-note".into()),
         source: FactorSource::Manual,

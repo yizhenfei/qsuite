@@ -109,6 +109,8 @@ pub enum Factor {
         #[arg(long)]
         source: Option<enums::FactorSourceArg>,
         #[arg(long)]
+        field_group: Option<enums::FieldGroupArg>,
+        #[arg(long)]
         q: Option<String>,
         #[arg(long)]
         sort: Option<enums::FactorSortArg>,
@@ -374,6 +376,7 @@ impl Factor {
                 signal_role,
                 status,
                 source,
+                field_group,
                 q,
                 sort,
                 limit,
@@ -394,6 +397,7 @@ impl Factor {
                         "signal_role": signal_role,
                         "status": status.map(|s| s.as_str()),
                         "source": source.map(|s| s.as_str()),
+                        "field_group": field_group.map(|g| g.as_str()),
                         "q": q,
                         "sort": sort.map(|s| s.as_str()),
                         "limit": limit,
