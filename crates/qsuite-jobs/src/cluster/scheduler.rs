@@ -195,6 +195,7 @@ fn combine_eft_parallelism(req: &ComputeRequest, threads: usize) -> Option<usize
 struct WorkerPerf {
     session_id: String,
     fetch_secs: Option<f64>,
+    combine_fetch_secs: Option<f64>,
     unit_wall_secs: HashMap<CostBucket, f64>,
 }
 
@@ -1087,6 +1088,50 @@ fn gru_batch_units(b: &ComputeBatch) -> Option<usize> {
         b.market.latest,
     ))
 }
+fn pending_combine_shards(b: &ComputeBatch, is_ordered: bool, item_units: usize) -> Vec<usize> {
+    if is_ordered && let Some(ordered) = &b.input.ordered {
+        let guard = ordered.lock().unwrap();
+        let mut shards = Vec::with_capacity(
+            b.retries
+                .len()
+                .saturating_add(b.input.len().saturating_sub(b.cursor)),
+        );
+        for retry in &b.retries {
+            let units = retry
+                .range
+                .clone()
+                .filter_map(|i| guard.specs.get(i).map(|s| s.work_units.max(1)))
+                .sum::<usize>()
+                .max(1);
+            shards.push(units);
+        }
+        for i in b.cursor..b.input.len() {
+            if let Some(spec) = guard.specs.get(i) {
+                shards.push(spec.work_units.max(1));
+            }
+        }
+        if !shards.is_empty() {
+            return shards;
+        }
+    }
+    vec![item_units.max(1)]
+}
+
+fn aggregate_combine_finish(workers: &[(f64, f64)], pending_shards: &[usize]) -> f64 {
+    let mut next_ready: Vec<(f64, f64)> = workers.to_vec();
+    let mut finish = 0.0_f64;
+    for &units in pending_shards {
+        let u = units.max(1) as f64;
+        let best = next_ready
+            .iter_mut()
+            .min_by(|a, b| (a.0 + u * a.1).total_cmp(&(b.0 + u * b.1)))
+            .expect("non-empty workers");
+        best.0 += u * best.1;
+        finish = finish.max(best.0);
+    }
+    finish
+}
+
 impl ComputeScheduler {
     pub(super) fn forget_worker(&mut self, id: u64) {
         self.worker_perf.remove(&id);
@@ -1096,6 +1141,12 @@ impl ComputeScheduler {
             .get(&id)
             .filter(|p| p.session_id == session_id)
             .and_then(|p| p.fetch_secs)
+    }
+    fn observed_combine_fetch_secs(&self, id: u64, session_id: &str) -> Option<f64> {
+        self.worker_perf
+            .get(&id)
+            .filter(|p| p.session_id == session_id)
+            .and_then(|p| p.combine_fetch_secs.or(p.fetch_secs))
     }
     fn observed_combine_unit_wall(
         &self,
@@ -1129,21 +1180,25 @@ impl ComputeScheduler {
                 ..Default::default()
             };
         }
+        let is_combine_train = matches!(
+            bucket,
+            CostBucket::CombineFoldSeed | CostBucket::CombineLinearFold
+        );
         if stats.data_fetch_ms > 0 {
             let obs = (stats.data_fetch_ms as f64 / 1000.).clamp(0.01, 60.0);
             entry.fetch_secs = Some(match entry.fetch_secs {
                 Some(prev) => 0.7 * prev + 0.3 * obs,
                 None => obs,
             });
+            // Keep combine training fetch EMA isolated from PrepareCombine (FieldSet::new()).
+            if is_combine_train {
+                entry.combine_fetch_secs = Some(match entry.combine_fetch_secs {
+                    Some(prev) => 0.7 * prev + 0.3 * obs,
+                    None => obs,
+                });
+            }
         }
-        if success
-            && matches!(
-                bucket,
-                CostBucket::CombineFoldSeed | CostBucket::CombineLinearFold
-            )
-            && stats.completed_units > 0
-            && stats.worker_elapsed_ms > 0
-        {
+        if success && is_combine_train && stats.completed_units > 0 && stats.worker_elapsed_ms > 0 {
             let compute_ms = stats
                 .worker_elapsed_ms
                 .saturating_sub(stats.data_fetch_ms)
@@ -1161,11 +1216,19 @@ impl ComputeScheduler {
         }
     }
     fn fetch_secs(&self, b: &ComputeBatch, id: u64, n: &Node, is_combine: bool) -> f64 {
-        let warm = b.affinity == Some(id) || n.telemetry.warm_scopes.contains(&b.scope);
+        // PrepareCombine registers panel_scope with FieldSet::new(), so warm_scopes
+        // does not mean full combine factor panels are resident on the worker.
+        let warm =
+            b.affinity == Some(id) || (!is_combine && n.telemetry.warm_scopes.contains(&b.scope));
         if warm {
             return 0.;
         }
-        if let Some(obs) = self.observed_fetch_secs(id, &n.hello.session_id) {
+        let obs = if is_combine {
+            self.observed_combine_fetch_secs(id, &n.hello.session_id)
+        } else {
+            self.observed_fetch_secs(id, &n.hello.session_id)
+        };
+        if let Some(obs) = obs {
             return obs;
         }
         let base = if self.cold_fetch_secs > 0. {
@@ -1231,22 +1294,8 @@ impl ComputeScheduler {
         } else {
             b.input.units(b.cursor..best.end)
         };
-        let pending_units = if is_ordered {
-            let tail = b.input.units(b.cursor..b.input.len());
-            let retries: usize = b
-                .retries
-                .iter()
-                .map(|r| b.input.units(r.range.clone()))
-                .sum();
-            if b.cursor < b.input.len() {
-                tail.saturating_add(retries)
-            } else {
-                retries
-            }
-            .max(item_units)
-        } else {
-            item_units
-        };
+        let pending_shards = pending_combine_shards(b, is_ordered, item_units);
+        let pending_units = pending_shards.iter().sum::<usize>().max(item_units.max(1));
         let par_for = |threads: usize| {
             b.input
                 .with_request(item_idx, |req| combine_eft_parallelism(req, threads))
@@ -1258,6 +1307,7 @@ impl ComputeScheduler {
         let best_obs =
             self.observed_combine_unit_wall(best.worker, &best_node.hello.session_id, bucket);
 
+        let mut eligible = Vec::new();
         for &(fast_id, fast_budget) in idle_feasible {
             if fast_id == best.worker
                 || candidates_ids.contains(&fast_id)
@@ -1279,23 +1329,41 @@ impl ComputeScheduler {
             }
             let fast_par = par_for(fast.effective_threads());
             let fast_obs = self.observed_combine_unit_wall(fast_id, &fast.hello.session_id, bucket);
-            let fallback_ref = match (fast_obs, best_obs) {
-                (Some(f), None) => Some((f, fast_par)),
-                (None, Some(be)) => Some((be, best_par)),
-                _ => None,
+            eligible.push((fast_id, fast, fast_par, fast_obs));
+        }
+        if eligible.is_empty() {
+            return false;
+        }
+        let peer_ref = eligible
+            .iter()
+            .filter_map(|&(_, _, par, obs)| obs.map(|w| (par, w)))
+            .max_by_key(|&(par, _)| par)
+            .map(|(par, w)| (w, par));
+        let best_fallback_ref = if best_obs.is_some() { None } else { peer_ref };
+        let best_unit_wall = self.combine_unit_wall_secs(
+            best.worker,
+            best_node,
+            best_par,
+            bucket,
+            unit_core_secs,
+            best_fallback_ref,
+        );
+        let best_finish = best_queue
+            + best_fetch
+            + item_units.max(1) as f64 * best_unit_wall
+            + best_avoid_penalty;
+        let mut faster_workers = Vec::new();
+
+        for (fast_id, fast, fast_par, fast_obs) in eligible {
+            let fallback_ref = if fast_obs.is_some() {
+                None
+            } else {
+                peer_ref.or_else(|| best_obs.map(|be| (be, best_par)))
             };
             let fast_unit_wall = self.combine_unit_wall_secs(
                 fast_id,
                 fast,
                 fast_par,
-                bucket,
-                unit_core_secs,
-                fallback_ref,
-            );
-            let best_unit_wall = self.combine_unit_wall_secs(
-                best.worker,
-                best_node,
-                best_par,
                 bucket,
                 unit_core_secs,
                 fallback_ref,
@@ -1393,17 +1461,16 @@ impl ComputeScheduler {
             } else {
                 self.fetch_secs(b, fast_id, fast, true)
             };
-            let best_finish = best_queue
-                + best_fetch
-                + item_units.max(1) as f64 * best_unit_wall
-                + best_avoid_penalty;
-            let fast_finish_all =
-                fast_wait_secs + fast_fetch + pending_units.max(1) as f64 * fast_unit_wall;
-            if fast_finish_all < best_finish {
+            let fast_ready = fast_wait_secs + fast_fetch;
+            if fast_ready + pending_units.max(1) as f64 * fast_unit_wall < best_finish {
                 return true;
             }
+            if fast_unit_wall < best_unit_wall {
+                faster_workers.push((fast_ready, fast_unit_wall));
+            }
         }
-        false
+        faster_workers.len() >= 2
+            && aggregate_combine_finish(&faster_workers, &pending_shards) < best_finish
     }
     pub fn load(pool: &SqlitePool) -> crate::Result<Self> {
         let mut db = pool.read();
