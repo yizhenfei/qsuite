@@ -235,6 +235,13 @@ cli_enum!(GpSeedModeArg {
     SeedOnly => "seed_only",
 });
 
+cli_enum!(LlmProposalStatusArg {
+    Pending => "pending",
+    Approved => "approved",
+    Rejected => "rejected",
+    Cancelled => "cancelled",
+});
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -279,6 +286,7 @@ mod tests {
         assert_enum_all_matches_variants::<TradeSideArg>(TradeSideArg::ALL);
         assert_enum_all_matches_variants::<ManualFactorSourceArg>(ManualFactorSourceArg::ALL);
         assert_enum_all_matches_variants::<GpSeedModeArg>(GpSeedModeArg::ALL);
+        assert_enum_all_matches_variants::<LlmProposalStatusArg>(LlmProposalStatusArg::ALL);
         assert!(FactorSortArg::ALL.contains(&"rank_ic_10d"));
         assert!(FactorSortArg::ALL.contains(&"top5_ir_10d"));
         assert!(FactorSortArg::ALL.contains(&"rank_ic_20d"));

@@ -22,6 +22,7 @@ import type {
   LlmModelInput, LlmProvider, LlmProviderInput, PricingParserSetting, PricingSource, RoundMetrics,
   MiningBenchmark, MiningSettings, MiningSettingsInput, MiningUniverse, ServiceStatus, SiteSettings, SourceInput,
   StudySeedInput, StudySeedRunRecord, SubmitJobInput, UpdateCostPolicyInput, UpdateFactor, UpdateSiteSettings,
+  LlmMiningProposalStatus, LlmMiningProposalRecord, ApproveLlmMiningProposalInput, RejectLlmMiningProposalInput,
 } from './types';
 
 export class ApiRequestError extends Error {
@@ -374,4 +375,16 @@ export const api = {
     write<PricingSource>(`/pricing/sources/${id}`, 'PUT', input),
   deleteSource: (id: number) => write<{ id: number; deleted: true }>(`/pricing/sources/${id}`, 'DELETE'),
   syncSource: (id: number) => write<MaintenanceEvent>(`/pricing/sources/${id}/sync`, 'POST'),
+  llmProposals: (
+    params: { status?: LlmMiningProposalStatus; arena?: string | number; limit?: number; offset?: number },
+    signal?: AbortSignal,
+  ) => request<LlmMiningProposalRecord[]>(`/llm-proposals${queryString(params)}`, { signal }),
+  llmProposal: (id: number, signal?: AbortSignal) =>
+    request<LlmMiningProposalRecord>(`/llm-proposals/${id}`, { signal }),
+  approveLlmProposal: (id: number, input: ApproveLlmMiningProposalInput = {}) =>
+    write<LlmMiningProposalRecord>(`/llm-proposals/${id}/approve`, 'POST', input),
+  rejectLlmProposal: (id: number, input: RejectLlmMiningProposalInput = {}) =>
+    write<LlmMiningProposalRecord>(`/llm-proposals/${id}/reject`, 'POST', input),
+  cancelLlmProposal: (id: number) =>
+    write<LlmMiningProposalRecord>(`/llm-proposals/${id}/cancel`, 'POST', {}),
 };

@@ -6,6 +6,7 @@ mod curation;
 mod data;
 mod factors;
 mod gru;
+mod llm_proposals;
 mod mining;
 mod mining_arenas;
 mod research;
@@ -75,6 +76,7 @@ pub fn build_router_with_auth(manager: JobManager, web_dir: PathBuf, auth: AuthS
         .merge(data::routes())
         .merge(mining::routes())
         .merge(mining_arenas::routes())
+        .merge(llm_proposals::routes())
         .merge(settings::routes())
         .route(
             "/studies/{target}/gru-combines",

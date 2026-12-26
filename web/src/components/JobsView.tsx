@@ -10,6 +10,7 @@ import NewGpRunModal from './NewGpRunModal';
 import NewGruRunModal from './NewGruRunModal';
 import { runTab } from './gru';
 import JobDrawer from './JobDrawer';
+import LlmProposalsCard from './LlmProposalsCard';
 import NewJobModal from './NewJobModal';
 import {
   Costs, DEFAULT_USD_TO_CNY, Empty, ErrorText, Icon, JobState, Pagination, ReasoningBadge, averageMoney,
@@ -479,6 +480,14 @@ export default function JobsView({
       {llmEnabled && <ErrorText message={jobs.error} retry={jobs.retry} />}
       {(kind === 'all' || kind === 'gru') && <ErrorText message={runs.error} retry={runs.retry} />}
       {gpEnabled && <ErrorText message={gpRunsQuery.error} retry={gpRunsQuery.retry} />}
+      {llmEnabled && (
+        <LlmProposalsCard
+          arenaFilter={rangeFilter}
+          revision={revision}
+          onChanged={refresh}
+          notify={notify}
+        />
+      )}
       <div className="surface table-scroll">
         <table className="data-table jobs-table" aria-label="任务列表">
           <thead><tr>

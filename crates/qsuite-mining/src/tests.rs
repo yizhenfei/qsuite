@@ -1658,6 +1658,64 @@ fn lexical_scoping_in_precheck_firewall_and_prompt_memory() {
         .map(|e| e.factor_id)
         .collect();
     // Both #1 (shadowed id_vol -> bucket 6) and #2 (open -> bucket 6) share bucket 6,
-    // so the second pick must come from bucket 1 (#3, real IntradayAgg id_vol).
     assert_eq!(picked, vec![1, 3]);
+}
+
+#[test]
+fn targeted_research_brief_field_groups_and_max_candidates_budget() {
+    let all_groups: Vec<String> = crate::CANONICAL_FIELD_GROUPS
+        .iter()
+        .map(|s| (*s).to_owned())
+        .collect();
+    assert_eq!(all_groups.len(), 13);
+    let normalized = crate::normalize_preferred_field_groups(&[
+        " fundamental ".into(),
+        "event".into(),
+        "fundamental".into(),
+        "intraday".into(),
+        "flow_margin".into(),
+    ])
+    .unwrap();
+    assert_eq!(
+        normalized,
+        vec!["fundamental", "event", "intraday", "flow_margin"]
+    );
+    assert!(crate::normalize_preferred_field_groups(&["   ".into()]).is_err());
+    assert!(crate::normalize_preferred_field_groups(&["nonexistent_group".into()]).is_err());
+
+    let brief = crate::format_targeted_research_brief(
+        "低换手盈利成长与业绩超预期",
+        &normalized,
+        Some("优先结合季度财报同比增速与公告后漂移"),
+        Some(0.65),
+        Some(32),
+        Some(6),
+    );
+    assert!(brief.contains("Targeted Research Brief"));
+    assert!(brief.contains("Topic: 低换手盈利成长与业绩超预期"));
+    assert!(brief.contains("fundamental, event, intraday, flow_margin"));
+    assert!(brief.contains("Additional guidance: 优先结合季度财报同比增速与公告后漂移"));
+    assert!(brief.contains("two-sided turnover <= 0.650"));
+    assert!(brief.contains("AST nodes <= 32"));
+    assert!(brief.contains("AST depth <= 6"));
+
+    let minimal =
+        crate::format_targeted_research_brief("简单主题", &[], Some("  "), None, None, None);
+    assert_eq!(minimal, "Targeted Research Brief\n- Topic: 简单主题");
+
+    let coverage = LibraryCoverageStats::empty_for_universe(true, "all-stock");
+    let opening = crate::build_opening_user_prompt(8, Some(&brief), &coverage, &[], &[]);
+    assert!(opening.contains("Task guidance:\nTargeted Research Brief"));
+
+    let base_toml = "[llm]\nendpoint = 'https://example.test/v1'\nmodel = 'test-model'\n[eval]\nstart_date = '2020-01-01'\n";
+    let base_cfg = MineConfig::parse_toml(base_toml).unwrap();
+    assert_eq!(base_cfg.budget.max_candidates, None);
+
+    let capped_toml = format!("{base_toml}[budget]\nmax_candidates = 48\n");
+    let capped_cfg = MineConfig::parse_toml(&capped_toml).unwrap();
+    assert_eq!(capped_cfg.budget.max_candidates, Some(48));
+    assert_ne!(base_cfg.config_hash(), capped_cfg.config_hash());
+
+    let zero_toml = format!("{base_toml}[budget]\nmax_candidates = 0\n");
+    assert!(MineConfig::parse_toml(&zero_toml).is_err());
 }

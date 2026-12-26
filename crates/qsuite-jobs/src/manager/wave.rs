@@ -85,7 +85,11 @@ impl JobManager {
                     Ok(result) => result,
                     Err(_) => {
                         write_wave_log(log, wave, "mining wave panicked").await?;
-                        Ok(WaveExit { code: 3, interrupted: false })
+                        Ok(WaveExit {
+                            code: 3,
+                            interrupted: false,
+                            stop_reason: None,
+                        })
                     }
                 },
                 _ = shutdown_requested(&mut shutdown), if deadline.is_none() => {
@@ -255,13 +259,19 @@ impl JobManager {
                 code,
                 interrupted: control.stop.load(Ordering::Acquire)
                     || control.drain.load(Ordering::Acquire),
+                stop_reason: None,
             }
         } else {
             match run() {
-                Ok(reason) => WaveExit {
-                    code: 0,
-                    interrupted: matches!(reason.as_str(), "stop_requested" | "drain_requested"),
-                },
+                Ok(reason) => {
+                    let interrupted =
+                        matches!(reason.as_str(), "stop_requested" | "drain_requested");
+                    WaveExit {
+                        code: 0,
+                        interrupted,
+                        stop_reason: (!interrupted && !reason.is_empty()).then_some(reason),
+                    }
+                }
                 Err(err) => {
                     write(err.to_string())?;
                     let code = match err {
@@ -272,6 +282,7 @@ impl JobManager {
                     WaveExit {
                         code,
                         interrupted: false,
+                        stop_reason: None,
                     }
                 }
             }

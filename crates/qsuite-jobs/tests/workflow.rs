@@ -853,6 +853,7 @@ fn jobs_share_the_database_with_factor_and_backtest_stores() {
                 ("jobs", 19, "global_mining_range_jobs"),
                 ("jobs", 20, "rename_mining_range_to_arena"),
                 ("jobs", 21, "seed_volcengine_provider"),
+                ("jobs", 22, "targeted_llm_mining_proposals"),
                 ("tasks", 1, "init_tasks"),
                 ("tasks", 2, "task_submitted_by"),
                 ("tasks", 3, "normalize_wait_reason_and_curation_stage"),
@@ -2103,7 +2104,7 @@ fn v20_to_v21_seeds_volcengine_idempotently_and_respects_seed_defaults() {
     )
     .unwrap();
     db.execute(
-        "DELETE FROM schema_migrations WHERE namespace = 'jobs' AND version = 21",
+        "DELETE FROM schema_migrations WHERE namespace = 'jobs' AND version >= 21",
         [],
     )
     .unwrap();

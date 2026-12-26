@@ -386,6 +386,8 @@ pub(crate) fn authorize(
                     _
                 ]
                 | ["gru-runs" | "gp-runs"]
+                | ["llm-proposals"]
+                | ["llm-proposals", _]
         );
         return if read_allowed {
             Ok(())
@@ -417,6 +419,8 @@ pub(crate) fn authorize(
             | ["tasks", _, "cancel"]
             | ["mining-arenas", _, "factor-evals"]
             | ["mining-arenas", _, "factor-evals", _, "cancel"]
+            | ["mining-arenas", _, "llm-proposals"]
+            | ["llm-proposals", _, "cancel"]
             | ["mining-arenas", _, "gp-runs"]
             | [
                 "mining-arenas",
@@ -1718,6 +1722,29 @@ mod tests {
             (
                 "DELETE",
                 "/studies/{target}/factor-sets/{set_id}",
+                Uniform(RoleAccess::AdminOnly),
+            ),
+            // --- llm_proposals.rs ---
+            (
+                "POST",
+                "/mining-arenas/{target}/llm-proposals",
+                Uniform(RoleAccess::ResearchOnly),
+            ),
+            ("GET", "/llm-proposals", Uniform(RoleAccess::ReadAll)),
+            ("GET", "/llm-proposals/{id}", Uniform(RoleAccess::ReadAll)),
+            (
+                "POST",
+                "/llm-proposals/{id}/cancel",
+                Uniform(RoleAccess::ResearchOnly),
+            ),
+            (
+                "POST",
+                "/llm-proposals/{id}/approve",
+                Uniform(RoleAccess::AdminOnly),
+            ),
+            (
+                "POST",
+                "/llm-proposals/{id}/reject",
                 Uniform(RoleAccess::AdminOnly),
             ),
             // --- mining.rs ---

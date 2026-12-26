@@ -2938,3 +2938,83 @@ fn mining_feedback_window_caps_1000_rounds_and_validates_bounds() {
         "resume should reuse persisted pending assistant response without re-calling LLM"
     );
 }
+
+#[test]
+fn max_candidates_stops_after_round_and_preserves_llm_source_and_watermark() {
+    let tmp = Temp::new();
+    let data = fixture(&tmp.0.join("data"));
+    let store = FactorService::open_pool_default(tmp.0.join("factors.db")).unwrap();
+    seed_study(&store, "default");
+    let arena = store.get_mining_arena("1").unwrap().arena;
+
+    let mut config = MineConfig::parse_toml(CONFIG).unwrap();
+    config.budget.max_rounds = 10;
+    config.budget.max_candidates = Some(2);
+    config.llm.extra_prompt = Some(qsuite_mining::format_targeted_research_brief(
+        "低换手盈利成长与业绩超预期",
+        &["fundamental".into(), "event".into()],
+        Some("聚焦季度业绩超预期"),
+        Some(0.8),
+        Some(32),
+        Some(6),
+    ));
+    let raw = toml::to_string(&config).unwrap();
+
+    // Round 1 yields 2 candidates (hits max_candidates = 2); Round 2 response must never be consumed.
+    let provider = MockProvider::new(vec![
+        json!({
+            "candidates": [
+                candidate(&expr("ts_ret(close, 1)"), &[]),
+                candidate(&expr("safe_div(sub(close, open), open)"), &[])
+            ]
+        }),
+        json!({
+            "candidates": [
+                candidate(&expr("ts_ret(close, 2)"), &[])
+            ]
+        }),
+    ]);
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut miner = MineOrchestrator::with_local_engine(
+        qsuite_data_engine::DataEngine::new(data),
+        &store,
+        config,
+        raw,
+        stop,
+    )
+    .with_mining_arena_id(arena.id);
+
+    let summary = miner.run(&provider, None, None).unwrap();
+    assert_eq!(summary.stop_reason, "max_candidates_reached");
+    assert_eq!(summary.status, MiningRunStatus::Completed);
+    assert_eq!(summary.rounds_completed, 1);
+    assert_eq!(summary.total_generated, 2);
+    assert_eq!(
+        provider.prompts.borrow().len(),
+        1,
+        "must not issue a second LLM round once max_candidates is reached"
+    );
+
+    // Verify soft-guidance brief entered the opening prompt while full allowed fields remain intact.
+    let sent_messages = &provider.prompts.borrow()[0];
+    assert!(sent_messages[0].content.contains("Allowed fields:"));
+    assert!(sent_messages[1].content.contains("Targeted Research Brief"));
+    assert!(sent_messages[1].content.contains("fundamental, event"));
+
+    // Verify any persisted mined factor inherits source = llm and discovery_end_date = arena.end_date.
+    let arena_factors = store
+        .list_mining_arena_factors(&arena.id.to_string(), &Default::default())
+        .unwrap();
+    assert!(
+        !arena_factors.items.is_empty(),
+        "candidates evaluated in the final round must be preserved"
+    );
+    for item in &arena_factors.items {
+        assert_eq!(item.source, qsuite_factor_service::FactorSource::Llm);
+        assert_eq!(
+            item.discovery_end_date.as_deref(),
+            Some(arena.end_date.as_str())
+        );
+    }
+}

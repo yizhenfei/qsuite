@@ -10,6 +10,79 @@ use crate::{
     is_etf_universe,
 };
 
+pub const CANONICAL_FIELD_GROUPS: &[&str] = &[
+    "ohlcv",
+    "benchmark",
+    "industry",
+    "cap_valuation",
+    "fundamental",
+    "flow_margin",
+    "intraday",
+    "ownership",
+    "event",
+    "etf",
+    "crypto_orderflow",
+    "crypto_perp",
+    "crypto_sentiment",
+];
+
+pub fn normalize_preferred_field_groups(groups: &[String]) -> Result<Vec<String>, String> {
+    let mut normalized = Vec::with_capacity(groups.len());
+    for raw in groups {
+        let name = raw.trim();
+        if name.is_empty() {
+            return Err("preferred_field_groups cannot contain blank entries".into());
+        }
+        if !CANONICAL_FIELD_GROUPS.contains(&name) {
+            return Err(format!(
+                "unknown field group '{name}'; expected one of: {}",
+                CANONICAL_FIELD_GROUPS.join(", ")
+            ));
+        }
+        if !normalized.iter().any(|existing: &String| existing == name) {
+            normalized.push(name.to_owned());
+        }
+    }
+    Ok(normalized)
+}
+
+pub fn format_targeted_research_brief(
+    topic: &str,
+    preferred_field_groups: &[String],
+    guidance_notes: Option<&str>,
+    max_two_sided_turnover: Option<f64>,
+    max_ast_nodes: Option<usize>,
+    max_ast_depth: Option<usize>,
+) -> String {
+    let mut brief = format!("Targeted Research Brief\n- Topic: {}", topic.trim());
+    if !preferred_field_groups.is_empty() {
+        write!(
+            brief,
+            "\n- Preferred field groups (soft preference; combining with baseline price/volume/cap/industry fields is allowed): {}",
+            preferred_field_groups.join(", ")
+        )
+        .expect("write to String");
+    }
+    if let Some(notes) = guidance_notes.map(str::trim).filter(|s| !s.is_empty()) {
+        write!(brief, "\n- Additional guidance: {notes}").expect("write to String");
+    }
+    let mut constraints = Vec::new();
+    if let Some(turnover) = max_two_sided_turnover {
+        constraints.push(format!("two-sided turnover <= {turnover:.3}"));
+    }
+    if let Some(nodes) = max_ast_nodes {
+        constraints.push(format!("AST nodes <= {nodes}"));
+    }
+    if let Some(depth) = max_ast_depth {
+        constraints.push(format!("AST depth <= {depth}"));
+    }
+    if !constraints.is_empty() {
+        write!(brief, "\n- Constraint targets: {}", constraints.join(", "))
+            .expect("write to String");
+    }
+    brief
+}
+
 pub fn build_system_prompt_for_market(
     cfg: &LlmConfig,
     complexity_gate: &ComplexityGateConfig,
