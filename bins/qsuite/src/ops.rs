@@ -235,6 +235,274 @@ impl Gp {
 }
 
 #[derive(Subcommand)]
+pub enum LlmMine {
+    Propose {
+        #[arg(long)]
+        arena: String,
+        #[arg(long)]
+        topic: String,
+        #[arg(long)]
+        title: Option<String>,
+        #[arg(long, value_delimiter = ',')]
+        prefer_groups: Vec<String>,
+        #[arg(long)]
+        guidance: Option<String>,
+        #[arg(long)]
+        max_candidates: Option<usize>,
+        #[arg(long)]
+        max_rounds: Option<usize>,
+        #[arg(long)]
+        max_turnover: Option<serde_json::Number>,
+        #[arg(long)]
+        max_ast_nodes: Option<usize>,
+        #[arg(long)]
+        max_ast_depth: Option<usize>,
+        #[arg(long)]
+        max_total_cost: Option<serde_json::Number>,
+        #[arg(long)]
+        max_output_tokens: Option<u64>,
+        #[arg(long)]
+        model_id: Option<i64>,
+    },
+    List {
+        #[arg(long)]
+        status: Option<enums::LlmProposalStatusArg>,
+        #[arg(long)]
+        arena: Option<String>,
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..=200))]
+        limit: Option<u32>,
+        #[arg(long)]
+        offset: Option<usize>,
+    },
+    Show {
+        proposal_id: i64,
+    },
+    Wait {
+        proposal_id: i64,
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1..=3600))]
+        interval: Option<u64>,
+    },
+    Cancel {
+        proposal_id: i64,
+    },
+    Approve {
+        proposal_id: i64,
+        #[arg(long)]
+        model_id: Option<i64>,
+        #[arg(long)]
+        batch_size: Option<usize>,
+        #[arg(long)]
+        max_candidates: Option<usize>,
+        #[arg(long)]
+        max_rounds: Option<usize>,
+        #[arg(long)]
+        max_total_cost: Option<serde_json::Number>,
+        #[arg(long)]
+        max_output_tokens: Option<u64>,
+        #[arg(long)]
+        note: Option<String>,
+    },
+    Reject {
+        proposal_id: i64,
+        #[arg(long)]
+        note: String,
+    },
+}
+
+impl LlmMine {
+    pub fn run(self, c: &Client) -> Result<Value> {
+        match self {
+            Self::Propose {
+                arena,
+                topic,
+                title,
+                prefer_groups,
+                guidance,
+                max_candidates,
+                max_rounds,
+                max_turnover,
+                max_ast_nodes,
+                max_ast_depth,
+                max_total_cost,
+                max_output_tokens,
+                model_id,
+            } => {
+                let groups: Vec<String> = prefer_groups
+                    .into_iter()
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                let body = compact(json!({
+                    "title": title,
+                    "topic": topic,
+                    "preferred_field_groups": if groups.is_empty() { Value::Null } else { json!(groups) },
+                    "guidance_notes": guidance,
+                    "max_candidates": max_candidates,
+                    "max_rounds": max_rounds,
+                    "max_two_sided_turnover": max_turnover,
+                    "max_ast_nodes": max_ast_nodes,
+                    "max_ast_depth": max_ast_depth,
+                    "max_total_cost": max_total_cost.map(|n| n.to_string()),
+                    "max_total_output_tokens": max_output_tokens,
+                    "requested_model_id": model_id,
+                }));
+                c.post(
+                    &format!("mining-arenas/{}/llm-proposals", encode(&arena)),
+                    body,
+                )
+            }
+            Self::List {
+                status,
+                arena,
+                limit,
+                offset,
+            } => c.get(&query(
+                "llm-proposals",
+                json!({
+                    "status": status.map(|s| s.as_str()),
+                    "arena": arena,
+                    "limit": limit,
+                    "offset": offset,
+                }),
+            )),
+            Self::Show { proposal_id } => c.get(&format!("llm-proposals/{proposal_id}")),
+            Self::Cancel { proposal_id } => {
+                c.post(&format!("llm-proposals/{proposal_id}/cancel"), json!({}))
+            }
+            Self::Approve {
+                proposal_id,
+                model_id,
+                batch_size,
+                max_candidates,
+                max_rounds,
+                max_total_cost,
+                max_output_tokens,
+                note,
+            } => {
+                let body = compact(json!({
+                    "model_id": model_id,
+                    "batch_size": batch_size,
+                    "max_candidates": max_candidates,
+                    "max_rounds": max_rounds,
+                    "max_total_cost": max_total_cost.map(|n| n.to_string()),
+                    "max_total_output_tokens": max_output_tokens,
+                    "review_note": note,
+                }));
+                c.post(&format!("llm-proposals/{proposal_id}/approve"), body)
+            }
+            Self::Reject { proposal_id, note } => c.post(
+                &format!("llm-proposals/{proposal_id}/reject"),
+                json!({ "review_note": note }),
+            ),
+            Self::Wait {
+                proposal_id,
+                interval,
+            } => {
+                let path = format!("llm-proposals/{proposal_id}");
+                let poll_step = interval
+                    .map(std::time::Duration::from_secs)
+                    .unwrap_or_else(|| c.interval());
+                let start = std::time::Instant::now();
+                let mut last_sig: Option<(String, Option<String>, u64, u64)> = None;
+                loop {
+                    let left = c.limit().map(|d| d.saturating_sub(start.elapsed()));
+                    let value = c.get_with_limit(&path, left)?;
+                    let status = value["status"].as_str().unwrap_or_default().to_owned();
+                    let job_status = value
+                        .get("job_progress")
+                        .and_then(|p| p.get("job_status"))
+                        .and_then(Value::as_str)
+                        .map(str::to_owned);
+                    let generated = value
+                        .get("job_progress")
+                        .and_then(|p| p.get("generated_candidates"))
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    let accepted = value
+                        .get("job_progress")
+                        .and_then(|p| p.get("accepted_count"))
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    let pid = Some(proposal_id.to_string());
+                    match status.as_str() {
+                        "rejected" => {
+                            let note = value["review_note"].as_str().unwrap_or("rejected");
+                            return Err(CliError::task_error(
+                                "proposal_rejected",
+                                format!("proposal #{proposal_id} rejected: {note}"),
+                                pid,
+                                Some(status),
+                            )
+                            .into());
+                        }
+                        "cancelled" => {
+                            return Err(CliError::task_error(
+                                "task_cancelled",
+                                format!("proposal #{proposal_id} cancelled"),
+                                pid,
+                                Some(status),
+                            )
+                            .into());
+                        }
+                        "approved" => match job_status.as_deref() {
+                            Some("completed") => return Ok(value),
+                            Some("failed") => {
+                                return Err(CliError::task_error(
+                                    "task_failed",
+                                    format!("proposal #{proposal_id} mining job failed"),
+                                    pid,
+                                    Some("failed".into()),
+                                )
+                                .into());
+                            }
+                            Some("cancelled") => {
+                                return Err(CliError::task_error(
+                                    "task_cancelled",
+                                    format!("proposal #{proposal_id} mining job cancelled"),
+                                    pid,
+                                    Some("cancelled".into()),
+                                )
+                                .into());
+                            }
+                            _ => {}
+                        },
+                        "pending" => {}
+                        _ => {
+                            return Err(CliError::invalid_response(format!(
+                                "unexpected status '{status}' in response from {path}"
+                            ))
+                            .into());
+                        }
+                    }
+                    let sig = (status.clone(), job_status.clone(), generated, accepted);
+                    if last_sig.as_ref() != Some(&sig) {
+                        let detail = match &job_status {
+                            Some(js) => {
+                                format!("job={js} generated={generated} accepted={accepted}")
+                            }
+                            None => "waiting for admin approval".into(),
+                        };
+                        eprintln!("[proposal {proposal_id}] {status} | {detail}");
+                        last_sig = Some(sig);
+                    }
+                    let left = || c.limit().map(|d| d.saturating_sub(start.elapsed()));
+                    let sleep_for = left().map_or(poll_step, |rem| rem.min(poll_step));
+                    std::thread::sleep(sleep_for);
+                    if left() == Some(std::time::Duration::ZERO) {
+                        return Err(CliError::timeout(
+                            format!("wait timeout for proposal #{proposal_id}"),
+                            pid,
+                            Some(status),
+                        )
+                        .into());
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[derive(Subcommand)]
 pub enum Tasks {
     List {
         #[arg(long)]

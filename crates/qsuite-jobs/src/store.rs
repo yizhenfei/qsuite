@@ -199,12 +199,19 @@ UPDATE llm_providers SET max_concurrent_requests=1 WHERE protocol='codex_cli';"}
         name: "seed_volcengine_provider",
         sql: include_str!("seed_volcengine_provider.sql"),
     },
+    Migration {
+        disable_foreign_keys: false,
+        namespace: NAMESPACE,
+        version: 22,
+        name: "targeted_llm_mining_proposals",
+        sql: include_str!("targeted_llm_mining_proposals.sql"),
+    },
 ];
 
 const JOB_SELECT: &str = "SELECT
     j.task_id, j.kind, j.mining_arena_id, j.model_id, j.pricing_model, j.reasoning_effort,
     j.currency, j.max_cost_per_factor, j.window_secs, j.max_total_cost,
-    j.max_total_output_tokens, j.config_toml, j.total_cost, j.total_rounds,
+    j.max_total_output_tokens, j.max_waves, j.config_toml, j.total_cost, j.total_rounds,
     j.total_generated, j.total_accepted, j.total_fitness, j.total_output_tokens,
     j.active_ms, j.active_secs, j.waves_completed, j.consecutive_failures, j.current_run_id,
     t.title,
@@ -516,6 +523,8 @@ pub struct Job {
     pub total_output_tokens: u64,
     pub active_secs: u64,
     pub waves_completed: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_waves: Option<u64>,
     pub consecutive_failures: u64,
     pub current_run_id: Option<i64>,
     pub error_message: Option<String>,
@@ -793,6 +802,7 @@ fn job_row(row: &Row<'_>) -> rusqlite::Result<Job> {
         active_secs: row.get("active_secs")?,
         active_ms,
         waves_completed: row.get("waves_completed")?,
+        max_waves: row.get("max_waves")?,
         consecutive_failures: row.get("consecutive_failures")?,
         current_run_id: row.get("current_run_id")?,
         error_message: row.get("error_message")?,
@@ -1719,6 +1729,15 @@ fn initialize_with_options(db: &mut Connection, opts: SharedInitOptions<'_>) -> 
         if migration.version == 21 && opts.seed_defaults {
             seed_volcengine_defaults(tx)?;
         }
+        if migration.version == 22
+            && !tx
+                .prepare("SELECT 1 FROM pragma_table_info('jobs') WHERE name = 'max_waves'")?
+                .exists([])?
+        {
+            tx.execute_batch(
+                "ALTER TABLE jobs ADD COLUMN max_waves INTEGER CHECK (max_waves IS NULL OR max_waves >= 1);",
+            )?;
+        }
         Ok::<_, JobsError>(())
     })?;
     qsuite_backtest_store::migrate_backtest_schema(db)
@@ -2113,6 +2132,78 @@ impl Store {
         })
     }
 
+    pub(crate) fn find_model_in(tx: &Connection, id: i64) -> Result<LlmModelRecord> {
+        find_model(tx, id)
+    }
+
+    pub(crate) fn find_default_model_in(tx: &Connection) -> Result<LlmModelRecord> {
+        let model_id: Option<i64> = tx
+            .query_row(
+                "SELECT m.id
+                 FROM llm_models m
+                 JOIN llm_providers p ON p.id = m.provider_id
+                 ORDER BY m.sort_order ASC, m.id ASC
+                 LIMIT 1",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let id = model_id.ok_or_else(|| {
+            JobsError::Invalid("no LLM model configured; specify model_id".into())
+        })?;
+        find_model(tx, id)
+    }
+
+    pub(crate) fn submit_in(
+        tx: &Transaction<'_>,
+        req: &SubmitMiningJobRequest,
+        snapshot: &str,
+        reasoning_effort: Option<&str>,
+        submitted_by: Option<&str>,
+        max_waves: Option<u64>,
+    ) -> Result<Job> {
+        let model = find_model(tx, req.model_id)?;
+        use qsuite_storage::tasks::{TaskKind, TaskPriority, TaskStore};
+        let stamp = now();
+        let task_id = TaskStore::create_task_with_submitter_in(
+            tx,
+            TaskKind::Mining,
+            req.title.as_deref().unwrap_or(&model.display_name),
+            None,
+            TaskPriority::Normal,
+            None,
+            submitted_by,
+            &stamp,
+        )?;
+        tx.execute(
+            "UPDATE tasks SET progress_unit='轮', updated_at=?1 WHERE task_id=?2",
+            params![stamp, task_id],
+        )?;
+        tx.execute(
+            "INSERT INTO jobs(task_id, pricing_model, currency, max_cost_per_factor, window_secs,
+                              max_total_cost, max_total_output_tokens, max_waves, model_id,
+                              reasoning_effort, mining_arena_id, config_toml)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            params![
+                task_id,
+                model.display_name,
+                model.schedule.currency,
+                req.cost_policy
+                    .max_cost_per_factor
+                    .map_or_else(String::new, |v| v.to_string()),
+                req.cost_policy.window_secs,
+                req.cost_policy.max_total_cost.map(|cost| cost.to_string()),
+                req.cost_policy.max_total_output_tokens,
+                max_waves,
+                req.model_id,
+                reasoning_effort.map(str::trim).filter(|s| !s.is_empty()),
+                req.mining_arena_id,
+                snapshot,
+            ],
+        )?;
+        find_job(tx, task_id)
+    }
+
     pub(crate) fn submit(
         &self,
         req: &SubmitMiningJobRequest,
@@ -2128,45 +2219,24 @@ impl Store {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
-        self.pool.with_writer(move |db| {
-            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let model = find_model(&tx, model_id)?;
-            use qsuite_storage::tasks::{TaskKind, TaskPriority, TaskStore};
-            let stamp = now();
-            let task_id = TaskStore::create_task_in(
-                &tx,
-                TaskKind::Mining,
-                title.as_deref().unwrap_or(&model.display_name),
+        let owned_req = SubmitMiningJobRequest {
+            mining_arena_id,
+            model_id,
+            title,
+            config_toml: None,
+            config_path: None,
+            extra_prompt: None,
+            cost_policy: policy,
+        };
+        self.pool.write_tx(move |tx| {
+            Self::submit_in(
+                tx,
+                &owned_req,
+                &snapshot,
+                reasoning_effort.as_deref(),
                 None,
-                TaskPriority::Normal,
                 None,
-                &stamp,
-            )?;
-            tx.execute(
-                "UPDATE tasks SET progress_unit='轮', updated_at=?1 WHERE task_id=?2",
-                params![stamp, task_id],
-            )?;
-            tx.execute(
-                "INSERT INTO jobs(task_id, pricing_model, currency, max_cost_per_factor, window_secs,
-                                  max_total_cost, max_total_output_tokens, model_id, reasoning_effort, mining_arena_id, config_toml)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-                params![
-                    task_id,
-                    model.display_name,
-                    model.schedule.currency,
-                    policy.max_cost_per_factor.map_or_else(String::new, |v| v.to_string()),
-                    policy.window_secs,
-                    policy.max_total_cost.map(|cost| cost.to_string()),
-                    policy.max_total_output_tokens,
-                    model_id,
-                    reasoning_effort,
-                    mining_arena_id,
-                    snapshot,
-                ],
-            )?;
-            let job = find_job(&tx, task_id)?;
-            tx.commit()?;
-            Ok(job)
+            )
         })
     }
 
@@ -2549,7 +2619,11 @@ impl Store {
         })
     }
 
-    pub(crate) fn complete_wave(&self, id: i64) -> Result<()> {
+    pub(crate) fn complete_wave(&self, id: i64, stop_reason: Option<&str>) -> Result<bool> {
+        let stop_reason = stop_reason
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
         self.pool.write_tx(move |tx| {
             let stamp = now();
             tx.execute(
@@ -2557,16 +2631,28 @@ impl Store {
                  consecutive_failures = 0 WHERE task_id = ?1",
                 params![id],
             )?;
-            tx.execute(
-                "UPDATE tasks SET error_message = NULL, updated_at = ?2 WHERE task_id = ?1",
-                params![id, &stamp],
-            )?;
-            let cursor_json: String = tx.query_row(
-                "SELECT json_object('run', current_run_id, 'rounds', total_rounds, 'waves', waves_completed)
-                 FROM jobs WHERE task_id = ?1",
-                [id],
-                |r| r.get(0),
-            )?;
+            let (waves_completed, max_waves, cursor_json): (u64, Option<u64>, String) =
+                tx.query_row(
+                    "SELECT waves_completed, max_waves,
+                            json_object('run', current_run_id, 'rounds', total_rounds, 'waves', waves_completed)
+                     FROM jobs WHERE task_id = ?1",
+                    [id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )?;
+            let reached_max_waves = max_waves.is_some_and(|limit| waves_completed >= limit);
+            if reached_max_waves {
+                let reason = stop_reason.as_deref().unwrap_or("max_waves_reached");
+                tx.execute(
+                    "UPDATE tasks SET stop_reason = coalesce(stop_reason, ?2),
+                     error_message = NULL, updated_at = ?3 WHERE task_id = ?1",
+                    params![id, reason, &stamp],
+                )?;
+            } else {
+                tx.execute(
+                    "UPDATE tasks SET error_message = NULL, updated_at = ?2 WHERE task_id = ?1",
+                    params![id, &stamp],
+                )?;
+            }
             tx.execute(
                 "INSERT INTO task_checkpoints(task_id, schema_version, commit_seq, cursor_json, updated_at)
                  VALUES(?1, 1, 1, ?2, ?3)
@@ -2575,6 +2661,17 @@ impl Store {
                      cursor_json = excluded.cursor_json,
                      updated_at = excluded.updated_at",
                 params![id, cursor_json, &stamp],
+            )?;
+            Ok(reached_max_waves)
+        })
+    }
+
+    pub(crate) fn mark_max_waves_reached(&self, id: i64) -> Result<()> {
+        self.pool.write_tx(move |tx| {
+            tx.execute(
+                "UPDATE tasks SET stop_reason = coalesce(stop_reason, 'max_waves_reached'),
+                 error_message = NULL, updated_at = ?2 WHERE task_id = ?1",
+                params![id, now()],
             )?;
             Ok(())
         })

@@ -65,6 +65,8 @@ section! { BudgetConfig, "budget",
     max_rounds: usize = 100 => |v| *v > 0,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     max_total_tokens: Option<u64> = None => |v| v.is_none_or(|n| n > 0),
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    max_candidates: Option<usize> = None => |v| v.is_none_or(|n| n > 0),
 }
 
 fn eval_err(err: EvalTypeError) -> LlmError {
