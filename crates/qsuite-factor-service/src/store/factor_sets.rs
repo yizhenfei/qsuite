@@ -43,7 +43,52 @@ fn passes_max_watermark(discovery_end_date: Option<&str>, max_wm: Option<&str>) 
 }
 
 fn entry_passes_filters(e: &PoolEntry, s: &FactorSetFilterSpec, max_wm: Option<&str>) -> bool {
-    s.allows_source(e.source) && passes_max_watermark(e.discovery_end_date.as_deref(), max_wm)
+    s.allows_source(e.source)
+        && s.allows_field_groups(&e.item.field_groups)
+        && passes_max_watermark(e.discovery_end_date.as_deref(), max_wm)
+}
+
+fn parse_shortfalls_json(raw: Option<String>) -> Result<Vec<FieldGroupQuotaShortfall>> {
+    match raw {
+        None => Ok(Vec::new()),
+        Some(text) => Ok(serde_json::from_str(&text)?),
+    }
+}
+
+fn serialize_shortfalls_json(shortfalls: &[FieldGroupQuotaShortfall]) -> Result<Option<String>> {
+    if shortfalls.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(serde_json::to_string(shortfalls)?))
+    }
+}
+
+fn load_factor_field_groups_map_in(
+    db: &Connection,
+    factor_ids: &[i64],
+) -> Result<HashMap<i64, Vec<FieldGroup>>> {
+    let mut out = HashMap::new();
+    if factor_ids.is_empty() {
+        return Ok(out);
+    }
+    let mut unique: Vec<i64> = factor_ids.to_vec();
+    unique.sort_unstable();
+    unique.dedup();
+    for chunk in unique.chunks(SQL_BATCH_SIZE) {
+        let placeholders = vec!["?"; chunk.len()].join(",");
+        let mut stmt = db.prepare_cached(&format!(
+            "SELECT id, field_groups_json FROM factors WHERE id IN ({placeholders})"
+        ))?;
+        for (idx, fid) in chunk.iter().enumerate() {
+            stmt.raw_bind_parameter(idx + 1, fid)?;
+        }
+        let mut rows = stmt.raw_query();
+        while let Some(r) = rows.next()? {
+            let fid: i64 = r.get(0)?;
+            out.insert(fid, parse_field_groups_json(r.get(1)?)?);
+        }
+    }
+    Ok(out)
 }
 
 fn resolve_rolling_watermark_cutoff(
@@ -405,6 +450,23 @@ fn validate(db: &Connection, study: &StudyRecord, s: &FactorSetFilterSpec) -> Re
             "exclude_sources cannot exclude all expr factor sources".into(),
         ));
     }
+    if s.include_field_groups
+        .iter()
+        .any(|g| s.exclude_field_groups.contains(g))
+    {
+        return Err(InvalidInput(
+            "include_field_groups and exclude_field_groups cannot overlap".into(),
+        ));
+    }
+    let resolved_quotas = s.resolved_field_group_quotas().map_err(InvalidInput)?;
+    for (&group, quota) in &resolved_quotas {
+        if quota.min > 0 && s.exclude_field_groups.contains(&group) {
+            return Err(InvalidInput(format!(
+                "field_group_quotas.{group} requires min={} but '{group}' is in exclude_field_groups",
+                quota.min
+            )));
+        }
+    }
     if let Some(max_wm) = s.max_discovery_end_date
         && !study.ignore_discovery_watermark
         && let Some(raw_end) = study
@@ -421,15 +483,28 @@ fn validate(db: &Connection, study: &StudyRecord, s: &FactorSetFilterSpec) -> Re
     if !s.include_ids.is_empty()
         && (!s.sources.is_empty()
             || !s.exclude_sources.is_empty()
-            || s.max_discovery_end_date.is_some())
+            || s.max_discovery_end_date.is_some()
+            || !s.include_field_groups.is_empty()
+            || !s.exclude_field_groups.is_empty()
+            || !resolved_quotas.is_empty())
     {
         let max_wm_str = s.max_discovery_end_date.map(|d| d.to_string());
-        let mut stmt =
-            db.prepare_cached("SELECT source, discovery_end_date FROM factors WHERE id = ?1")?;
+        let mut stmt = db.prepare_cached(
+            "SELECT source, discovery_end_date, field_groups_json FROM factors WHERE id = ?1",
+        )?;
+        let mut seen_includes = HashSet::new();
+        let mut include_group_counts: BTreeMap<FieldGroup, usize> = BTreeMap::new();
         for &id in &s.include_ids {
-            if let Some((raw_source, disc)) = stmt
+            if !seen_includes.insert(id) {
+                continue;
+            }
+            if let Some((raw_source, disc, fg_raw)) = stmt
                 .query_row([id], |r| {
-                    Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, Option<String>>(1)?,
+                        r.get::<_, Option<String>>(2)?,
+                    ))
                 })
                 .optional()?
             {
@@ -444,6 +519,23 @@ fn validate(db: &Connection, study: &StudyRecord, s: &FactorSetFilterSpec) -> Re
                         "include_ids factor #{id} violates max_discovery_end_date {}",
                         s.max_discovery_end_date.unwrap()
                     )));
+                }
+                let groups = parse_field_groups_json(fg_raw)?;
+                if !s.allows_field_groups(&groups) {
+                    return Err(InvalidInput(format!(
+                        "include_ids factor #{id} field_groups {groups:?} conflicts with factor set field group filter"
+                    )));
+                }
+                for &g in &groups {
+                    let count = include_group_counts.entry(g).or_insert(0);
+                    *count += 1;
+                    if let Some(max) = resolved_quotas.get(&g).and_then(|q| q.max)
+                        && *count > max
+                    {
+                        return Err(InvalidInput(format!(
+                            "include_ids exceed field_group_quotas.{g} max ({max})"
+                        )));
+                    }
                 }
             }
         }
@@ -588,7 +680,7 @@ fn pool(
             JOIN study_factor_sets fs ON fs.id=i.set_id WHERE fs.study_id=?1 AND (?2 IS NULL OR i.set_id=?2))"
     };
     let mut stmt = db.prepare(&format!(
-        "SELECT f.id,f.name,f.description,sf.status='accepted',c.rank_autocorr_1d,f.source,f.discovery_end_date
+        "SELECT f.id,f.name,f.description,sf.status='accepted',c.rank_autocorr_1d,f.source,f.discovery_end_date,f.field_groups_json
         FROM study_factors sf JOIN factors f ON f.id=sf.factor_id
         LEFT JOIN factor_curations c ON c.factor_id=f.id WHERE sf.study_id=?1 AND {filter}"
     ))?;
@@ -610,6 +702,7 @@ fn pool(
         n += 1;
         let factor_id: i64 = r.get(0)?;
         let ev = evals.get(&factor_id).copied();
+        let field_groups = parse_field_groups_json(r.get(7)?)?;
         out.insert(
             factor_id,
             PoolEntry {
@@ -617,6 +710,7 @@ fn pool(
                     factor_id,
                     name: r.get(1)?,
                     description: r.get(2)?,
+                    field_groups,
                     research: ev.map(|e| e.research).unwrap_or_default(),
                     margin_bps: ev.and_then(|e| e.margin_bps),
                     ir: ev.and_then(|e| e.ir),
@@ -720,7 +814,7 @@ fn static_eligible_pool(
 ) -> Result<BTreeMap<i64, bool>> {
     let max_wm = spec.max_discovery_end_date.map(|d| d.to_string());
     let mut stmt = db.prepare(&format!(
-        "SELECT f.id, sf.status='accepted', f.source, f.discovery_end_date
+        "SELECT f.id, sf.status='accepted', f.source, f.discovery_end_date, f.field_groups_json
         FROM study_factors sf JOIN factors f ON f.id=sf.factor_id
         LEFT JOIN factor_curations c ON c.factor_id=f.id WHERE sf.study_id=?1 AND {ELIGIBLE}"
     ))?;
@@ -734,7 +828,10 @@ fn static_eligible_pool(
         n += 1;
         let source: FactorSource = parse_stored(r.get(2)?)?;
         let disc: Option<String> = r.get(3)?;
-        if !spec.allows_source(source) || !passes_max_watermark(disc.as_deref(), max_wm.as_deref())
+        let groups = parse_field_groups_json(r.get(4)?)?;
+        if !spec.allows_source(source)
+            || !spec.allows_field_groups(&groups)
+            || !passes_max_watermark(disc.as_deref(), max_wm.as_deref())
         {
             continue;
         }
@@ -805,7 +902,8 @@ fn load_window_evals_by_hash_in(
         let placeholders = vec!["?"; chunk.len()].join(",");
         let mut stmt = db.prepare_cached(&format!(
             "SELECT f.id, f.name, f.description, v.ir, v.fitness, v.rank_ic_mean, v.rank_ic_ir,
-                    v.ann_excess_return, v.two_sided_turnover, v.margin_bps, v.detail_json
+                    v.ann_excess_return, v.two_sided_turnover, v.margin_bps, v.detail_json,
+                    f.field_groups_json
              FROM factor_evals v JOIN factors f ON f.id=v.factor_id
              WHERE v.eval_config_hash=?1 AND v.factor_id IN ({placeholders})"
         ))?;
@@ -817,6 +915,7 @@ fn load_window_evals_by_hash_in(
         while let Some(r) = rows.next()? {
             let factor_id: i64 = r.get(0)?;
             let raw_detail: String = r.get(10)?;
+            let field_groups = parse_field_groups_json(r.get(11)?)?;
             let research: ResearchMetrics = {
                 #[derive(Deserialize)]
                 struct Slice {
@@ -834,6 +933,7 @@ fn load_window_evals_by_hash_in(
                     factor_id,
                     name: r.get(1)?,
                     description: r.get(2)?,
+                    field_groups,
                     rank_autocorr_1d: research.rank_autocorr_1d,
                     research,
                     margin_bps: r.get(9)?,
@@ -1188,6 +1288,7 @@ fn evaluate_set(
     sort_for_study(&mut items, study, s);
 
     let selected_count = items.len();
+    let field_group_counts = count_field_groups(items.iter().map(|i| i.field_groups.as_slice()));
     let mean_ir = mean(&items, |i| i.ir);
     let mean_fitness = mean(&items, |i| i.fitness);
     let mean_turnover = mean(&items, |i| i.two_sided_turnover);
@@ -1214,6 +1315,7 @@ fn evaluate_set(
         mean_fitness,
         mean_turnover,
         mean_autocorr,
+        field_group_counts,
         items,
     })
 }
@@ -1281,14 +1383,15 @@ fn records(
             }
             if !missing_ids.is_empty() {
                 for (fid, folded, active_slices, total_slices) in missing_ids {
-                    if let Some((name, desc)) = db
+                    if let Some((name, desc, fg_raw)) = db
                         .query_row(
-                            "SELECT name, description FROM factors WHERE id=?",
+                            "SELECT name, description, field_groups_json FROM factors WHERE id=?",
                             [fid],
                             |row| {
                                 Ok((
                                     row.get::<_, Option<String>>(0)?,
                                     row.get::<_, Option<String>>(1)?,
+                                    row.get::<_, Option<String>>(2)?,
                                 ))
                             },
                         )
@@ -1298,6 +1401,7 @@ fn records(
                             factor_id: fid,
                             name,
                             description: desc,
+                            field_groups: parse_field_groups_json(fg_raw)?,
                             research: ResearchMetrics::default(),
                             margin_bps: None,
                             ir: None,
@@ -1410,6 +1514,12 @@ fn records(
             created_at: r.get("created_at")?,
             updated_at: r.get("updated_at")?,
         };
+        let field_group_counts = if include_items {
+            count_field_groups(items.iter().map(|i| i.field_groups.as_slice()))
+        } else {
+            BTreeMap::new()
+        };
+        let quota_shortfalls = parse_shortfalls_json(r.get("quota_shortfalls_json")?)?;
         if !include_items {
             items = Vec::new();
         }
@@ -1423,6 +1533,8 @@ fn records(
             set,
             task_id,
             factor_ids: items.iter().map(|i| i.factor_id).collect(),
+            field_group_counts,
+            quota_shortfalls,
             items,
             slices,
         });
@@ -1597,7 +1709,8 @@ impl FactorService {
         let slice = tx
             .query_row(
                 "SELECT set_id, segment_seq, slice_seq, window_start, window_end, effective_date,
-                        eval_config_hash, factor_ids_json, replaced_count, jaccard_prev, created_at
+                        eval_config_hash, factor_ids_json, quota_shortfalls_json,
+                        replaced_count, jaccard_prev, created_at
                  FROM study_factor_set_slices
                  WHERE set_id = ?1 AND slice_seq = ?2",
                 params![set_id, slice_seq as i64],
@@ -1612,14 +1725,22 @@ impl FactorService {
                         r.get::<_, String>(5)?,
                         r.get::<_, String>(6)?,
                         raw_ids,
-                        r.get::<_, i64>(8)?.max(0) as usize,
-                        r.get::<_, Option<f64>>(9)?,
-                        r.get::<_, String>(10)?,
+                        r.get::<_, Option<String>>(8)?,
+                        r.get::<_, i64>(9)?.max(0) as usize,
+                        r.get::<_, Option<f64>>(10)?,
+                        r.get::<_, String>(11)?,
                     ))
                 },
             )
             .optional()?
             .ok_or_else(|| NotFound(format!("slice #{slice_seq} in set #{set_id}")))?;
+        let factor_ids: Vec<i64> = serde_json::from_str(&slice.7)?;
+        let fg_map = load_factor_field_groups_map_in(&tx, &factor_ids)?;
+        let field_group_counts = count_field_groups(
+            factor_ids
+                .iter()
+                .filter_map(|fid| fg_map.get(fid).map(Vec::as_slice)),
+        );
         let slice = FactorSetSliceRecord {
             set_id: slice.0,
             segment_seq: slice.1,
@@ -1628,10 +1749,12 @@ impl FactorService {
             window_end: slice.4,
             effective_date: slice.5,
             eval_config_hash: slice.6,
-            factor_ids: serde_json::from_str(&slice.7)?,
-            replaced_count: slice.8,
-            jaccard_prev: slice.9,
-            created_at: slice.10,
+            factor_ids,
+            field_group_counts,
+            quota_shortfalls: parse_shortfalls_json(slice.8)?,
+            replaced_count: slice.9,
+            jaccard_prev: slice.10,
+            created_at: slice.11,
         };
         let prev_row: Option<(usize, Vec<i64>)> = tx
             .query_row(
@@ -1763,6 +1886,7 @@ impl FactorService {
                     || is_rolling
                     || effective_neutralize_override(&study, spec).is_some());
             let excluded = expand_excluded_ids(db, spec)?;
+            let mut static_shortfalls: Vec<FieldGroupQuotaShortfall> = Vec::new();
             let (ids, frozen_candidates, metric_passed_count) = if is_rolling && build {
                 (BTreeSet::new(), Vec::new(), 0)
             } else if is_pit && build {
@@ -1795,7 +1919,7 @@ impl FactorService {
                         }
                     }
                     (ids.iter().copied().collect(), Vec::new(), 0)
-                } else if spec.exact_orthogonal {
+                } else if spec.exact_orthogonal || !spec.field_group_quotas.is_empty() {
                     for &id in &spec.include_ids {
                         if !all.contains_key(&id) {
                             return Err(InvalidInput(format!(
@@ -1819,10 +1943,35 @@ impl FactorService {
                         }
                     }
                     sort_for_study(&mut items, &study, spec);
-                    if spec.max_abs_rank_corr.is_none()
-                        && let Some(limit) = spec.max_factors
-                    {
-                        items.truncate(limit);
+                    if spec.max_abs_rank_corr.is_none() {
+                        if !spec.field_group_quotas.is_empty() {
+                            let resolved_quotas =
+                                spec.resolved_field_group_quotas().map_err(InvalidInput)?;
+                            let include_set: HashSet<i64> =
+                                spec.include_ids.iter().copied().collect();
+                            let preselected: Vec<usize> = items
+                                .iter()
+                                .enumerate()
+                                .filter_map(|(idx, item)| {
+                                    include_set.contains(&item.factor_id).then_some(idx)
+                                })
+                                .collect();
+                            let (picked, shortfalls) = select_indices_with_quotas(
+                                &items,
+                                |i| i.field_groups.as_slice(),
+                                &preselected,
+                                resolved_quotas,
+                                spec.max_factors,
+                            );
+                            static_shortfalls = shortfalls;
+                            let mut next = Vec::with_capacity(picked.len());
+                            for idx in picked {
+                                next.push(items[idx].clone());
+                            }
+                            items = next;
+                        } else if let Some(limit) = spec.max_factors {
+                            items.truncate(limit);
+                        }
                     }
                     let frozen_candidates: Vec<i64> = items.iter().map(|i| i.factor_id).collect();
                     let count = frozen_candidates.len();
@@ -1860,11 +2009,16 @@ impl FactorService {
                 .map_err(InvalidInput)?;
             let norm_desc = qsuite_core::meta::normalize_note(input.description.as_deref())
                 .map_err(InvalidInput)?;
+            let shortfalls_json = if build {
+                None
+            } else {
+                serialize_shortfalls_json(&static_shortfalls)?
+            };
             db.execute(
                 "INSERT INTO study_factor_sets(study_id, name, description, tags_json,
                 source_kind, parent_set_id, secondary_set_id, source_model_id,
-                spec_json, factor_count, created_at, updated_at) VALUES(?1, ?2,
-                ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11)",
+                spec_json, quota_shortfalls_json, factor_count, created_at, updated_at) VALUES(?1, ?2,
+                ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?12)",
                 params![
                     sid,
                     name,
@@ -1875,6 +2029,7 @@ impl FactorService {
                     spec.secondary_set_id,
                     input.source_model_id,
                     serde_json::to_string(spec)?,
+                    shortfalls_json,
                     if build { 0 } else { ids.len() },
                     stamp
                 ],
@@ -2019,9 +2174,14 @@ impl FactorService {
     }
 }
 
+fn is_zero_usize(v: &usize) -> bool {
+    *v == 0
+}
+
 pub struct FactorSetBuildCandidate {
     pub factor_id: i64,
     pub expr_toml: String,
+    pub field_groups: Vec<FieldGroup>,
 }
 
 #[derive(serde::Serialize, Deserialize)]
@@ -2030,6 +2190,12 @@ pub struct FactorSetProgress {
     pub processed: usize,
     pub representatives: Vec<(i64, usize)>,
     pub exact_pairs: usize,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub in_backfill: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deferred_indices: Vec<usize>,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub backfill_processed: usize,
 }
 
 pub const ROLLING_CHECKPOINT_KEY: &str = "rolling";
@@ -2042,12 +2208,15 @@ pub struct RollingWindow {
     pub input_digest: String,
     pub eval_config_hash: Option<String>,
     pub selected: Vec<i64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub quota_shortfalls: Vec<FieldGroupQuotaShortfall>,
 }
 
 #[derive(Debug, Clone, Copy, serde::Serialize, Deserialize, PartialEq, Eq)]
 pub enum RollingPhase {
     Retain,
     Fill,
+    Backfill,
 }
 
 #[derive(Debug, Clone, serde::Serialize, Deserialize, PartialEq, Eq)]
@@ -2055,6 +2224,8 @@ pub struct RollingPosition {
     pub ranking_digest: String,
     pub phase: RollingPhase,
     pub next: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub backfill_candidates: Vec<usize>,
 }
 
 #[derive(Debug, Clone, serde::Serialize, Deserialize, PartialEq, Eq)]
@@ -2206,7 +2377,16 @@ impl FactorService {
         let mut valid_include_ids = Vec::new();
         let mut final_rank = HashMap::new();
         let mut candidates = Vec::new();
-        let mut stmt = tx.prepare("SELECT expr_toml FROM factors WHERE id=?")?;
+        let mut stmt = tx.prepare("SELECT expr_toml, field_groups_json FROM factors WHERE id=?")?;
+        let mut load_cand = |factor_id: i64| -> Result<FactorSetBuildCandidate> {
+            let (expr_toml, fg_raw): (String, Option<String>) =
+                stmt.query_row([factor_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            Ok(FactorSetBuildCandidate {
+                factor_id,
+                expr_toml,
+                field_groups: parse_field_groups_json(fg_raw)?,
+            })
+        };
         if let Some((_, pit_end)) = pit_window {
             let end_bound = pit_end.map(|d| d.to_string());
             let eligible = static_eligible_pool(&tx, &study, end_bound.as_deref(), &spec, None)?;
@@ -2215,10 +2395,7 @@ impl FactorService {
                 if included.contains(&factor_id) && eligible.contains_key(&factor_id) {
                     valid_include_ids.push(factor_id);
                 }
-                candidates.push(FactorSetBuildCandidate {
-                    factor_id,
-                    expr_toml: stmt.query_row([factor_id], |r| r.get(0))?,
-                });
+                candidates.push(load_cand(factor_id)?);
             }
         } else if !spec.is_rolling() {
             let all = pool(&tx, &study, true, None, None)?;
@@ -2226,10 +2403,10 @@ impl FactorService {
                 if spec.exact_orthogonal {
                     for (rank, factor_id) in frozen_ids.into_iter().enumerate() {
                         final_rank.insert(factor_id, rank);
-                        candidates.push(FactorSetBuildCandidate {
-                            factor_id,
-                            expr_toml: stmt.query_row([factor_id], |r| r.get(0))?,
-                        });
+                        if included.contains(&factor_id) {
+                            valid_include_ids.push(factor_id);
+                        }
+                        candidates.push(load_cand(factor_id)?);
                     }
                 } else {
                     let candidate_ids: HashSet<_> = frozen_ids.iter().copied().collect();
@@ -2260,10 +2437,7 @@ impl FactorService {
                         {
                             valid_include_ids.push(factor_id);
                         }
-                        candidates.push(FactorSetBuildCandidate {
-                            factor_id,
-                            expr_toml: stmt.query_row([factor_id], |r| r.get(0))?,
-                        });
+                        candidates.push(load_cand(factor_id)?);
                     }
                 }
             } else {
@@ -2283,10 +2457,7 @@ impl FactorService {
                         valid_include_ids.push(factor_id);
                     }
                     if candidate_ids.contains(&factor_id) {
-                        candidates.push(FactorSetBuildCandidate {
-                            factor_id,
-                            expr_toml: stmt.query_row([factor_id], |r| r.get(0))?,
-                        });
+                        candidates.push(load_cand(factor_id)?);
                     }
                 }
             }
@@ -2511,7 +2682,7 @@ impl FactorService {
 
     #[expect(
         clippy::too_many_arguments,
-        reason = "existing build completion signature extended with PIT eval_config_hash anchor"
+        reason = "existing build completion signature extended with PIT eval_config_hash anchor and quota shortfalls"
     )]
     pub fn complete_factor_set_build(
         &self,
@@ -2522,7 +2693,9 @@ impl FactorService {
         set_id: i64,
         items: &[(i64, usize)],
         eval_config_hash: Option<&str>,
+        quota_shortfalls: &[FieldGroupQuotaShortfall],
     ) -> Result<bool> {
+        let shortfalls_json = serialize_shortfalls_json(quota_shortfalls)?;
         self.write_tx(|db| {
             let current = db
                 .prepare(
@@ -2547,8 +2720,8 @@ impl FactorService {
             )?;
             save_items(db, set_id, items.iter().copied())?;
             db.execute(
-                "UPDATE study_factor_sets SET factor_count=?, eval_config_hash=?, updated_at=? WHERE id=?",
-                params![items.len(), eval_config_hash, now(), set_id],
+                "UPDATE study_factor_sets SET factor_count=?1, eval_config_hash=?2, quota_shortfalls_json=?3, updated_at=?4 WHERE id=?5",
+                params![items.len(), eval_config_hash, shortfalls_json, now(), set_id],
             )?;
             Ok(true)
         })
@@ -2588,7 +2761,7 @@ impl FactorService {
         let scope_val = scope(&study);
         let candidates = if let Some(parent_id) = spec.parent_set_id {
             let mut stmt = db.prepare(
-                "SELECT f.id, f.expr_toml, f.source, f.discovery_end_date, f.created_at
+                "SELECT f.id, f.expr_toml, f.source, f.discovery_end_date, f.created_at, f.field_groups_json
                  FROM study_factor_set_items i
                  JOIN factors f ON f.id = i.factor_id
                  LEFT JOIN factor_curations c ON c.factor_id = f.id
@@ -2610,7 +2783,7 @@ impl FactorService {
             )?
         } else if auto_import {
             let mut stmt = db.prepare(
-                "SELECT f.id, f.expr_toml, f.source, f.discovery_end_date, f.created_at
+                "SELECT f.id, f.expr_toml, f.source, f.discovery_end_date, f.created_at, f.field_groups_json
                  FROM factors f
                  LEFT JOIN factor_curations c ON c.factor_id = f.id
                  WHERE f.market = ?1
@@ -2630,7 +2803,7 @@ impl FactorService {
             )?
         } else {
             let mut stmt = db.prepare(&format!(
-                "SELECT f.id, f.expr_toml, f.source, f.discovery_end_date, f.created_at
+                "SELECT f.id, f.expr_toml, f.source, f.discovery_end_date, f.created_at, f.field_groups_json
                  FROM study_factors sf
                  JOIN factors f ON f.id = sf.factor_id
                  LEFT JOIN factor_curations c ON c.factor_id = f.id
@@ -2694,9 +2867,14 @@ impl FactorService {
                     "rolling factor set must select at least one factor across slices".into(),
                 ));
             }
+            let last_shortfalls_json = slices
+                .last()
+                .map(|s| serialize_shortfalls_json(&s.quota_shortfalls))
+                .transpose()?
+                .flatten();
             db.execute(
-                "UPDATE study_factor_sets SET factor_count=?1, eval_config_hash=?2, updated_at=?3 WHERE id=?4",
-                params![union_count, last_eval_config_hash, stamp, set_id],
+                "UPDATE study_factor_sets SET factor_count=?1, eval_config_hash=?2, quota_shortfalls_json=?3, updated_at=?4 WHERE id=?5",
+                params![union_count, last_eval_config_hash, last_shortfalls_json, stamp, set_id],
             )?;
             Ok(true)
         })
@@ -2734,9 +2912,14 @@ impl FactorService {
                 let stamp = now();
                 insert_slices_in(db, set_id, new_slices, &stamp)?;
                 let union_count = recompute_rolling_items_in(db, study_id, set_id, &stamp)?;
+                let last_shortfalls_json = new_slices
+                    .last()
+                    .map(|s| serialize_shortfalls_json(&s.quota_shortfalls))
+                    .transpose()?
+                    .flatten();
                 db.execute(
-                    "UPDATE study_factor_sets SET factor_count=?1, updated_at=?2 WHERE id=?3",
-                    params![union_count, stamp, set_id],
+                    "UPDATE study_factor_sets SET factor_count=?1, quota_shortfalls_json=?2, updated_at=?3 WHERE id=?4",
+                    params![union_count, last_shortfalls_json, stamp, set_id],
                 )?;
             }
             load_factor_set_slices_in(db, set_id)
@@ -2761,6 +2944,10 @@ fn collect_rolling_candidates(
         if !spec.allows_source(source) {
             continue;
         }
+        let field_groups = parse_field_groups_json(r.get(5)?)?;
+        if !spec.allows_field_groups(&field_groups) {
+            continue;
+        }
         let disc: Option<String> = r.get(3)?;
         let created_at: String = r.get(4)?;
         if !passes_rolling_firewall(
@@ -2774,6 +2961,7 @@ fn collect_rolling_candidates(
         candidates.push(FactorSetBuildCandidate {
             factor_id: id,
             expr_toml: r.get(1)?,
+            field_groups,
         });
     }
     Ok(candidates)
@@ -2804,7 +2992,8 @@ fn load_slice_factor_summaries_in(
         return Ok(Vec::new());
     }
     let window_map = load_window_evals_by_hash_in(db, eval_config_hash, ids)?;
-    let mut name_stmt = db.prepare_cached("SELECT name, description FROM factors WHERE id = ?1")?;
+    let mut name_stmt = db
+        .prepare_cached("SELECT name, description, field_groups_json FROM factors WHERE id = ?1")?;
     let mut out = Vec::with_capacity(ids.len());
     for &fid in ids {
         let (active_slices, total_slices) = active_counts.get(&fid).copied().unwrap_or((0, 0));
@@ -2812,11 +3001,12 @@ fn load_slice_factor_summaries_in(
             item.active_slices = active_slices;
             item.total_slices = total_slices;
             out.push(item);
-        } else if let Some((name, description)) = name_stmt
+        } else if let Some((name, description, fg_raw)) = name_stmt
             .query_row([fid], |row| {
                 Ok((
                     row.get::<_, Option<String>>(0)?,
                     row.get::<_, Option<String>>(1)?,
+                    row.get::<_, Option<String>>(2)?,
                 ))
             })
             .optional()?
@@ -2825,6 +3015,7 @@ fn load_slice_factor_summaries_in(
                 factor_id: fid,
                 name,
                 description,
+                field_groups: parse_field_groups_json(fg_raw)?,
                 research: ResearchMetrics::default(),
                 margin_bps: None,
                 ir: None,
@@ -2848,16 +3039,19 @@ fn load_slice_factor_summaries_in(
 fn load_factor_set_slices_in(db: &Connection, set_id: i64) -> Result<Vec<FactorSetSliceRecord>> {
     let mut stmt = db.prepare_cached(
         "SELECT set_id, segment_seq, slice_seq, window_start, window_end, effective_date,
-                eval_config_hash, factor_ids_json, replaced_count, jaccard_prev, created_at
+                eval_config_hash, factor_ids_json, quota_shortfalls_json,
+                replaced_count, jaccard_prev, created_at
          FROM study_factor_set_slices
          WHERE set_id = ?1
          ORDER BY slice_seq ASC",
     )?;
     let mut rows = stmt.query([set_id])?;
     let mut out = Vec::new();
+    let mut all_ids = Vec::new();
     while let Some(r) = rows.next()? {
         let raw_ids: String = r.get(7)?;
         let factor_ids: Vec<i64> = serde_json::from_str(&raw_ids)?;
+        all_ids.extend_from_slice(&factor_ids);
         out.push(FactorSetSliceRecord {
             set_id: r.get(0)?,
             segment_seq: r.get(1)?,
@@ -2867,10 +3061,21 @@ fn load_factor_set_slices_in(db: &Connection, set_id: i64) -> Result<Vec<FactorS
             effective_date: r.get(5)?,
             eval_config_hash: r.get(6)?,
             factor_ids,
-            replaced_count: r.get::<_, i64>(8)?.max(0) as usize,
-            jaccard_prev: r.get(9)?,
-            created_at: r.get(10)?,
+            field_group_counts: BTreeMap::new(),
+            quota_shortfalls: parse_shortfalls_json(r.get(8)?)?,
+            replaced_count: r.get::<_, i64>(9)?.max(0) as usize,
+            jaccard_prev: r.get(10)?,
+            created_at: r.get(11)?,
         });
+    }
+    let fg_map = load_factor_field_groups_map_in(db, &all_ids)?;
+    for slice in &mut out {
+        slice.field_group_counts = count_field_groups(
+            slice
+                .factor_ids
+                .iter()
+                .filter_map(|fid| fg_map.get(fid).map(Vec::as_slice)),
+        );
     }
     Ok(out)
 }
@@ -2884,8 +3089,9 @@ fn insert_slices_in(
     let mut stmt = db.prepare_cached(
         "INSERT INTO study_factor_set_slices(
             set_id, segment_seq, slice_seq, window_start, window_end, effective_date,
-            eval_config_hash, factor_ids_json, replaced_count, jaccard_prev, created_at
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            eval_config_hash, factor_ids_json, quota_shortfalls_json,
+            replaced_count, jaccard_prev, created_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
     )?;
     for s in slices {
         let created_at = if s.created_at.is_empty() {
@@ -2902,6 +3108,7 @@ fn insert_slices_in(
             s.effective_date,
             s.eval_config_hash,
             serde_json::to_string(&s.factor_ids)?,
+            serialize_shortfalls_json(&s.quota_shortfalls)?,
             s.replaced_count as i64,
             s.jaccard_prev,
             created_at,

@@ -16,6 +16,20 @@ export type EventStatus = 'pending' | 'verified' | 'approved' | 'rejected' | 'su
 export type FactorKind = 'expr' | 'lgbm' | 'linear' | 'gru';
 export type FactorStatus = 'draft' | 'evaluated' | 'accepted' | 'rejected';
 export type FactorSource = 'manual' | 'llm' | 'gru' | 'gp' | 'combine';
+export type FieldGroup =
+  | 'ohlcv'
+  | 'benchmark'
+  | 'industry'
+  | 'cap_valuation'
+  | 'fundamental'
+  | 'flow_margin'
+  | 'intraday'
+  | 'ownership'
+  | 'event'
+  | 'etf'
+  | 'crypto_orderflow'
+  | 'crypto_perp'
+  | 'crypto_sentiment';
 export type FactorSort =
   | 'id'
   | 'ir'
@@ -41,6 +55,7 @@ export interface FactorQuery {
   kinds?: string;
   signal_role?: StudySignalRole;
   source?: FactorSource;
+  field_group?: FieldGroup;
   universe?: string;
   q?: string;
   sort?: FactorSort;
@@ -58,6 +73,7 @@ export interface FactorRecord {
   expr_hash: string;
   canonical_hash?: string | null;
   oriented_canonical_hash?: string | null;
+  field_groups?: FieldGroup[];
   status: FactorStatus;
   status_note: string | null;
   source: FactorSource;
@@ -393,6 +409,19 @@ export interface FactorSetRollingSpec {
   watermark_mode?: RollingWatermarkMode | null;
 }
 
+export interface FieldGroupQuota {
+  min?: number | null;
+  max?: number | null;
+  min_ratio?: number | null;
+  max_ratio?: number | null;
+}
+
+export interface FieldGroupQuotaShortfall {
+  field_group: FieldGroup;
+  required_min: number;
+  actual_count: number;
+}
+
 export interface FactorSetSliceRecord {
   set_id: number;
   segment_seq: number;
@@ -402,6 +431,8 @@ export interface FactorSetSliceRecord {
   effective_date: string;
   eval_config_hash: string;
   factor_ids: number[];
+  field_group_counts?: Partial<Record<FieldGroup, number>>;
+  quota_shortfalls?: FieldGroupQuotaShortfall[];
   replaced_count: number;
   jaccard_prev: number | null;
   created_at: string;
@@ -419,6 +450,9 @@ export interface FactorSetFilterSpec {
   max_discovery_end_date?: string | null;
   sources?: FactorSource[];
   exclude_sources?: FactorSource[];
+  include_field_groups?: FieldGroup[];
+  exclude_field_groups?: FieldGroup[];
+  field_group_quotas?: Partial<Record<FieldGroup, FieldGroupQuota>>;
   round_trip_cost_bps?: number | null;
   min_ir?: number | null;
   min_fitness?: number | null;
@@ -453,6 +487,7 @@ export interface FactorSetItemSummary {
   factor_id: number;
   name: string | null;
   description: string | null;
+  field_groups?: FieldGroup[];
   ir: number | null;
   fitness: number | null;
   rank_ic_mean: number | null;
@@ -479,6 +514,7 @@ export interface FactorSetPreview {
   mean_fitness: number | null;
   mean_turnover: number | null;
   mean_autocorr: number | null;
+  field_group_counts?: Partial<Record<FieldGroup, number>>;
   items: FactorSetItemSummary[];
 }
 
@@ -524,6 +560,8 @@ export interface StudyFactorSetPage {
 
 export interface StudyFactorSetDetail extends StudyFactorSetRecord {
   factor_ids: number[];
+  field_group_counts?: Partial<Record<FieldGroup, number>>;
+  quota_shortfalls?: FieldGroupQuotaShortfall[];
   items: FactorSetItemSummary[];
   slices?: FactorSetSliceRecord[];
 }

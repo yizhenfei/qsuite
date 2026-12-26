@@ -1,7 +1,8 @@
-pub const CURRENT_DB_VERSION: i32 = 35;
+pub const CURRENT_DB_VERSION: i32 = 36;
 
 mod error;
 mod facades;
+mod quota;
 #[macro_use]
 mod types;
 mod store;
@@ -11,6 +12,7 @@ pub use facades::{
     FactorCurationService, FactorEvalArchive, FactorRegistry, FactorSyncPort, MiningArenaService,
     StudyService,
 };
+pub use quota::{QuotaTracker, count_field_groups, select_indices_with_quotas};
 pub use store::convergence::converge_factor_tasks_in;
 pub use store::curation::{
     CurationBatch, ResearchSession, SeedCandidate, SeedCheckpoint, SeedExecution, check_stop,

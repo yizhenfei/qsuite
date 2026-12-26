@@ -1,6 +1,7 @@
 use crate::combine::{CombineModelKind, FeaturePreprocess, Sampling};
 use crate::gru::GruTrainConfig;
 use qsuite_core::{MarketDomain, TradeDate};
+pub use qsuite_factor::FieldGroup;
 use qsuite_factor::{AssetScope, ExprEquivalence};
 use serde::{Deserialize, Serialize};
 use std::borrow::Borrow;

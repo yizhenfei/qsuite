@@ -29,6 +29,7 @@ pub(crate) use lgbm::enqueue_segment_eval_in;
 pub use lgbm::{SegmentEvalTaskRecord, active_model_blob_hashes_in, resolve_ts_zscore_col_indices};
 pub(crate) mod migrate_v23;
 pub(crate) mod migrate_v31;
+pub(crate) mod migrate_v36;
 pub(crate) mod mining;
 pub(crate) mod mining_arenas;
 pub(crate) mod register;
@@ -294,6 +295,13 @@ pub const FACTOR_MIGRATIONS: &[Migration] = &[
         name: "factor_eval_tasks_allow_linear",
         sql: include_str!("schema_v35.sql"),
     },
+    Migration {
+        disable_foreign_keys: false,
+        namespace: NAMESPACE,
+        version: 36,
+        name: "factor_field_groups_and_quotas",
+        sql: include_str!("schema_v36.sql"),
+    },
 ];
 
 fn needs_backfill(conn: &Connection) -> Result<bool> {
@@ -401,6 +409,9 @@ pub fn migrate_factor_schema(conn: &mut Connection) -> Result<()> {
             if migration.version == 35 {
                 qsuite_storage::tasks::verify_foreign_keys_in(tx)?;
             }
+            if migration.version == 36 {
+                migrate_v36::apply(tx)?;
+            }
             Ok(())
         },
     )?;
@@ -483,6 +494,9 @@ pub fn migrate_factor_namespace_with_paths(
             }
             if migration.version == 35 {
                 qsuite_storage::tasks::verify_foreign_keys_in(tx)?;
+            }
+            if migration.version == 36 {
+                migrate_v36::apply(tx)?;
             }
             Ok(())
         },
@@ -672,6 +686,13 @@ fn record(conn: &Connection, study_id: i64, id: i64) -> Result<FactorRecord> {
     record_from_row(r, parent_ids)
 }
 
+pub(crate) fn parse_field_groups_json(raw: Option<String>) -> Result<Vec<FieldGroup>> {
+    match raw {
+        None => Ok(Vec::new()),
+        Some(text) => Ok(serde_json::from_str(&text)?),
+    }
+}
+
 fn record_from_row(r: &rusqlite::Row<'_>, parent_ids: Vec<i64>) -> Result<FactorRecord> {
     Ok(FactorRecord {
         id: r.get("id")?,
@@ -682,6 +703,7 @@ fn record_from_row(r: &rusqlite::Row<'_>, parent_ids: Vec<i64>) -> Result<Factor
         expr_hash: r.get("expr_hash")?,
         canonical_hash: r.get("canonical_hash")?,
         oriented_canonical_hash: r.get("oriented_canonical_hash")?,
+        field_groups: parse_field_groups_json(r.get("field_groups_json")?)?,
         status: parse_stored(r.get("status")?)?,
         status_note: r.get("status_note")?,
         source: parse_stored(r.get("source")?)?,

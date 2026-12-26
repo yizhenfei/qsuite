@@ -156,7 +156,7 @@ fn reachable_asset_groups_and_mixed_scope() {
     )
     .unwrap();
     assert_eq!(dead.asset_scope, base.asset_scope);
-    assert_eq!(dead.field_groups, ["ohlcv"]);
+    assert_eq!(dead.field_groups, [FieldGroup::Ohlcv]);
     assert_eq!(dead.expr_hash, base.expr_hash);
     assert_eq!(dead.canonical_hash, base.canonical_hash);
     assert_eq!(dead.oriented_canonical_hash, base.oriented_canonical_hash);
@@ -164,14 +164,14 @@ fn reachable_asset_groups_and_mixed_scope() {
     assert_eq!(dead.skeleton_hash, base.skeleton_hash);
     let etf = checked("etf_share+volume");
     assert_eq!(etf.asset_scope, AssetScope::EtfOnly);
-    assert_eq!(etf.field_groups, ["ohlcv", "etf"]);
+    assert_eq!(etf.field_groups, [FieldGroup::Ohlcv, FieldGroup::Etf]);
     assert_eq!(
         checked("turnover_rate_f").asset_scope,
         AssetScope::StockOnly
     );
     let intraday = checked("id_ret_first30m + id_path_efficiency");
     assert_eq!(intraday.asset_scope, AssetScope::StockOnly);
-    assert_eq!(intraday.field_groups, ["intraday"]);
+    assert_eq!(intraday.field_groups, [FieldGroup::Intraday]);
     let stock = checked(
         "evt_holder_num + fin_roe + cs_rank(margin_buy) + pe + cs_ind_neutralize_sector(close/bench_close)",
     );
@@ -179,15 +179,37 @@ fn reachable_asset_groups_and_mixed_scope() {
     assert_eq!(
         stock.field_groups,
         [
-            "ohlcv",
-            "benchmark",
-            "industry",
-            "cap_valuation",
-            "fundamental",
-            "flow_margin",
-            "event"
+            FieldGroup::Ohlcv,
+            FieldGroup::Benchmark,
+            FieldGroup::Industry,
+            FieldGroup::CapValuation,
+            FieldGroup::Fundamental,
+            FieldGroup::FlowMargin,
+            FieldGroup::Event,
         ]
     );
+    let crypto = check_factor_for_market(
+        &formula("taker_buy_ratio + funding_rate + top_ls_pos_ratio + ts_ret(close, 1)"),
+        MarketDomain::Crypto,
+    )
+    .unwrap();
+    assert_eq!(crypto.asset_scope, AssetScope::Universal);
+    assert_eq!(
+        crypto.field_groups,
+        [
+            FieldGroup::Ohlcv,
+            FieldGroup::CryptoOrderflow,
+            FieldGroup::CryptoPerp,
+            FieldGroup::CryptoSentiment,
+        ]
+    );
+    // Legacy local variable shadowing `id_vol` must NOT classify as intraday.
+    let shadowed_id = compile_expr(
+        MarketDomain::CnA,
+        "[steps]\nid_vol = 'close - open'\noutput = 'id_vol'",
+    )
+    .unwrap();
+    assert_eq!(shadowed_id.field_groups, [FieldGroup::Ohlcv]);
     for expr in [
         "to_raw_number(etf_share)+fin_roe",
         "cs_ind_neutralize_sector(to_raw_number(etf_share))",
@@ -665,10 +687,10 @@ fn phase2_field_metadata_has_the_expected_panel_types() {
     }
     let checked = check_factor(&formula("where(is_soe, cs_rank(close), 0.0)")).unwrap();
     assert_eq!(checked.asset_scope, AssetScope::StockOnly);
-    assert!(checked.field_groups.contains(&"ownership"));
+    assert!(checked.field_groups.contains(&FieldGroup::Ownership));
     let ev = check_factor(&formula("where(lt(own_change_days, 120), 1.0, 0.0)")).unwrap();
     assert_eq!(ev.asset_scope, AssetScope::StockOnly);
-    assert!(ev.field_groups.contains(&"ownership"));
+    assert!(ev.field_groups.contains(&FieldGroup::Ownership));
     let err = check_factor_for_market(
         &formula("where(is_soe, 1.0, 0.0)"),
         qsuite_core::MarketDomain::Crypto,

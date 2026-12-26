@@ -57,21 +57,23 @@ pub(super) struct Selection<'a> {
 }
 
 impl Selection<'_> {
-    /// Two-stage dual-layer hysteresis selection:
+    /// Three-stage dual-layer hysteresis + multi-label quota selection:
     /// - Stage A (`Retain`): protect up to `goal = cap.saturating_sub(R)` (or
     ///   `prev.len().saturating_sub(R)` when `max_factors` is unset) incumbents
-    ///   satisfying hygiene bounds and `net_head_excess > 0.0`, bypassing strict
-    ///   challenger return/IR thresholds.
-    /// - Stage B (`Fill`): fill any remaining seats up to `cap` (including
-    ///   vacancies left by naturally retired incumbents) strictly from
-    ///   candidates passing the full challenger gate, without capping total
-    ///   newcomers at `R`.
+    ///   satisfying hygiene bounds, `net_head_excess > 0.0`, and quota bounds.
+    /// - Stage B (`Fill`): fill remaining seats up to `cap` from candidates
+    ///   passing the full challenger gate, respecting `eff_max` and reserving
+    ///   seats for unmet `eff_min` deficits when `rem <= total_deficit()`.
+    /// - Stage C (`Backfill`): if `Fill` ends with `|S| < cap` and candidates
+    ///   were deferred solely for min-reservation, backfill by rank checking
+    ///   only `eff_max` and exact orthogonality, then report any remaining
+    ///   `FieldGroupQuotaShortfall`s without failing the slice.
     pub fn select(
         &self,
         resume: Option<(&RollingPosition, &[i64])>,
         mut compare: impl FnMut(&[i64], &[i64], f64) -> Result<WaveConflicts>,
         mut checkpoint: impl FnMut(&RollingPosition, &[i64]) -> Result<()>,
-    ) -> Result<Vec<i64>> {
+    ) -> Result<(Vec<i64>, Vec<FieldGroupQuotaShortfall>)> {
         let prev: HashSet<_> = self.previous.iter().copied().collect();
         let excluded: HashSet<_> = self.spec.exclude_ids.iter().copied().collect();
         let goal = retain_goal(
@@ -81,12 +83,15 @@ impl Selection<'_> {
         );
         let cap = self.spec.max_factors.unwrap_or(usize::MAX);
         let mut digest = Sha256::new();
-        digest.update(b"hysteresis_v2");
+        digest.update(b"hysteresis_v3");
         digest.update((goal as u64).to_le_bytes());
+        digest.update(serde_json::to_vec(&self.spec.field_group_quotas)?);
         for id in self.previous {
             digest.update(id.to_le_bytes());
         }
         let mut eligible = HashMap::with_capacity(self.ranked.len());
+        let mut groups_by_id: HashMap<i64, &[FieldGroup]> =
+            HashMap::with_capacity(self.ranked.len());
         for item in self.ranked {
             let id = item.factor_id;
             let not_excluded = !excluded.contains(&id);
@@ -95,8 +100,13 @@ impl Selection<'_> {
                 && passes_incumbent_retain_gate(item, self.spec, self.rolling, self.ann);
             let fill = not_excluded && passes_challenger_gate(item, self.spec, self.ann);
             eligible.insert(id, Eligibility { retain, fill });
+            groups_by_id.insert(id, item.field_groups.as_slice());
             digest.update(id.to_le_bytes());
             digest.update([(u8::from(retain) << 1) | u8::from(fill)]);
+            digest.update((item.field_groups.len() as u64).to_le_bytes());
+            for g in &item.field_groups {
+                digest.update([*g as u8]);
+            }
         }
         let mut cursor = RollingPosition {
             ranking_digest: format!("{:x}", digest.finalize()),
@@ -106,6 +116,7 @@ impl Selection<'_> {
                 RollingPhase::Fill
             },
             next: 0,
+            backfill_candidates: Vec::new(),
         };
         let mut chosen = HashSet::new();
         let mut selected: Vec<_> = self
@@ -118,7 +129,15 @@ impl Selection<'_> {
         if let Some((saved, ids)) = resume
             && saved.ranking_digest == cursor.ranking_digest
         {
-            if saved.next > self.ranked.len()
+            let max_next = match saved.phase {
+                RollingPhase::Backfill => saved.backfill_candidates.len(),
+                RollingPhase::Retain | RollingPhase::Fill => self.ranked.len(),
+            };
+            if saved.next > max_next
+                || saved
+                    .backfill_candidates
+                    .iter()
+                    .any(|&idx| idx >= self.ranked.len())
                 || !ids.starts_with(&selected)
                 || ids[selected.len()..]
                     .iter()
@@ -129,17 +148,42 @@ impl Selection<'_> {
             selected = ids.to_vec();
             cursor = saved.clone();
         }
+        let mut tracker = quota::rebuild_tracker_for_ids(self.spec, &selected, &groups_by_id)?;
         let mut retained = prev.intersection(&chosen).count();
         while selected.len() < cap {
+            match cursor.phase {
+                RollingPhase::Retain => {
+                    if retained >= goal || cursor.next == self.ranked.len() {
+                        cursor.phase = RollingPhase::Fill;
+                        cursor.next = 0;
+                        continue;
+                    }
+                }
+                RollingPhase::Fill => {
+                    if cursor.next == self.ranked.len() {
+                        if cursor.backfill_candidates.is_empty() {
+                            break;
+                        }
+                        cursor.backfill_candidates.sort_unstable();
+                        cursor.backfill_candidates.dedup();
+                        cursor.phase = RollingPhase::Backfill;
+                        cursor.next = 0;
+                        continue;
+                    }
+                }
+                RollingPhase::Backfill => {
+                    if cursor.next == cursor.backfill_candidates.len() {
+                        break;
+                    }
+                }
+            }
             let retaining = cursor.phase == RollingPhase::Retain;
-            if retaining && (retained >= goal || cursor.next == self.ranked.len()) {
-                cursor.phase = RollingPhase::Fill;
-                cursor.next = 0;
-                continue;
-            }
-            if cursor.next == self.ranked.len() {
-                break;
-            }
+            let backfill = cursor.phase == RollingPhase::Backfill;
+            let total_len = if backfill {
+                cursor.backfill_candidates.len()
+            } else {
+                self.ranked.len()
+            };
             let mut quota = cap - selected.len();
             if retaining {
                 quota = quota.min(goal - retained);
@@ -147,41 +191,70 @@ impl Selection<'_> {
             // Start with just enough candidates to fill the quota. After a
             // rejection, amortize the scan over a full wave, even for one slot.
             // Derive this hint from persisted state so a restart batches identically.
-            let rejected =
-                cursor.next > 0 && !chosen.contains(&self.ranked[cursor.next - 1].factor_id);
-            let width = match self.spec.max_abs_rank_corr {
-                Some(_) if rejected && !selected.is_empty() => EXACT_ORTH_WAVE,
-                Some(_) => EXACT_ORTH_WAVE.min(quota),
-                None => self.ranked.len().min(quota),
+            let prev_rejected = cursor.next > 0 && {
+                let prev_idx = if backfill {
+                    cursor.backfill_candidates[cursor.next - 1]
+                } else {
+                    cursor.next - 1
+                };
+                !chosen.contains(&self.ranked[prev_idx].factor_id)
             };
-            let mut wave = Vec::with_capacity(width);
+            let width = match self.spec.max_abs_rank_corr {
+                Some(_) if prev_rejected && !selected.is_empty() => EXACT_ORTH_WAVE,
+                Some(_) => EXACT_ORTH_WAVE.min(quota),
+                None => total_len.min(quota),
+            };
+            let mut wave_entries: Vec<(i64, usize)> = Vec::with_capacity(width);
             let mut positions = Vec::new();
-            while wave.len() < width && cursor.next < self.ranked.len() {
-                let id = self.ranked[cursor.next].factor_id;
+            let mut wave_deferred: Vec<(usize, usize)> = Vec::new();
+            while wave_entries.len() < width && cursor.next < total_len {
+                let ranked_idx = if backfill {
+                    cursor.backfill_candidates[cursor.next]
+                } else {
+                    cursor.next
+                };
                 cursor.next += 1;
+                let id = self.ranked[ranked_idx].factor_id;
                 let flags = eligible[&id];
                 let allowed = if retaining { flags.retain } else { flags.fill };
                 if chosen.contains(&id) || !allowed {
                     continue;
                 }
-                wave.push(id);
-                if width > quota {
-                    positions.push(cursor.next);
+                match quota::admit_decision(&tracker, groups_by_id[&id], backfill) {
+                    quota::AdmitDecision::RejectUpper => continue,
+                    quota::AdmitDecision::DeferForBackfill => {
+                        if cursor.phase == RollingPhase::Fill {
+                            wave_deferred.push((ranked_idx, cursor.next));
+                        }
+                        continue;
+                    }
+                    quota::AdmitDecision::Allow => {
+                        wave_entries.push((id, ranked_idx));
+                        if width > quota {
+                            positions.push(cursor.next);
+                        }
+                    }
                 }
             }
-            if wave.is_empty() {
+            if wave_entries.is_empty() {
+                if cursor.phase == RollingPhase::Fill && !wave_deferred.is_empty() {
+                    cursor
+                        .backfill_candidates
+                        .extend(wave_deferred.into_iter().map(|(idx, _)| idx));
+                }
                 continue;
             }
             let mut conflicts = WaveConflicts::default();
             if let Some(limit) = self.spec.max_abs_rank_corr {
                 if !selected.is_empty() {
-                    let precheck = compare(&wave, &selected, limit)?;
-                    let mut survivors = Vec::with_capacity(wave.len());
-                    for (i, id) in wave.into_iter().enumerate() {
-                        if precheck.conflicts(id, &[]) {
+                    let wave_ids: Vec<i64> = wave_entries.iter().map(|&(id, _)| id).collect();
+                    let precheck = compare(&wave_ids, &selected, limit)?;
+                    let mut survivors = Vec::with_capacity(wave_entries.len());
+                    for (i, entry) in wave_entries.into_iter().enumerate() {
+                        if precheck.conflicts(entry.0, &[]) {
                             continue;
                         }
-                        survivors.push(id);
+                        survivors.push(entry);
                         // Only commit the prefix we actually decide. If peers
                         // conflict, the next wave resumes at the untouched suffix.
                         if survivors.len() == quota && !positions.is_empty() {
@@ -189,26 +262,49 @@ impl Selection<'_> {
                             break;
                         }
                     }
-                    wave = survivors;
+                    wave_entries = survivors;
                 }
-                if wave.len() > 1 {
-                    conflicts = compare(&wave, &[], limit)?;
+                if wave_entries.len() > 1 {
+                    let wave_ids: Vec<i64> = wave_entries.iter().map(|&(id, _)| id).collect();
+                    conflicts = compare(&wave_ids, &[], limit)?;
+                }
+            }
+            if cursor.phase == RollingPhase::Fill {
+                for (ranked_idx, pos) in wave_deferred {
+                    if pos <= cursor.next {
+                        cursor.backfill_candidates.push(ranked_idx);
+                    }
                 }
             }
             let before = selected.len();
-            for id in wave {
+            for (id, ranked_idx) in wave_entries {
+                if selected.len() >= cap || (retaining && retained >= goal) {
+                    break;
+                }
                 if conflicts.conflicts(id, &selected[before..]) {
                     continue;
                 }
-                chosen.insert(id);
-                selected.push(id);
-                if prev.contains(&id) {
-                    retained += 1;
+                match quota::admit_decision(&tracker, groups_by_id[&id], backfill) {
+                    quota::AdmitDecision::RejectUpper => continue,
+                    quota::AdmitDecision::DeferForBackfill => {
+                        if cursor.phase == RollingPhase::Fill {
+                            cursor.backfill_candidates.push(ranked_idx);
+                        }
+                        continue;
+                    }
+                    quota::AdmitDecision::Allow => {
+                        chosen.insert(id);
+                        selected.push(id);
+                        tracker.record(groups_by_id[&id]);
+                        if prev.contains(&id) {
+                            retained += 1;
+                        }
+                    }
                 }
             }
             checkpoint(&cursor, &selected)?;
         }
-        Ok(selected)
+        Ok((selected, tracker.shortfalls()))
     }
 }
 

@@ -186,7 +186,18 @@ test('formatWatermarkAndSourceTags formats watermark mode, max cutoff, and sourc
   assert.deepEqual(
     formatWatermarkAndSourceTags({
       rolling: { step_bars: 20, window_bars: 60, eval_horizon: 5, watermark_mode: 'slice_end' },
+      include_field_groups: ['intraday', 'flow_margin'],
+      exclude_field_groups: ['event'],
+      field_group_quotas: {
+        intraday: { min: 10, max_ratio: 0.6 },
+        ohlcv: { max: 20 },
+      },
     }),
-    ['水印：按切片截止日'],
+    [
+      '水印：按切片截止日',
+      '仅族系：日内高频 / 资金流/两融',
+      '排除族系：事件公告',
+      '族系配额：日内高频(≥10,≤60%) · 日频量价(≤20)',
+    ],
   );
 });
