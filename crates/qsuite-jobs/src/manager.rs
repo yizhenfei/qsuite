@@ -54,7 +54,7 @@ pub use gru::{GruLiveProgress, StartGruRun};
 pub use llm_proposals::{
     ApproveLlmMiningProposalInput, CreateLlmMiningProposalInput, ListLlmMiningProposalsQuery,
     LlmMiningProposalRecord, LlmMiningProposalStatus, LlmProposalJobProgress,
-    RejectLlmMiningProposalInput,
+    RejectLlmMiningProposalInput, parse_exact_positive_decimal,
 };
 pub use study_data::*;
 mod background;

@@ -965,3 +965,121 @@ fn approval_reads_mining_defaults_inside_write_tx_preventing_toctou() {
         "approval must observe concurrently tightened site max_two_sided_turnover inside write_tx"
     );
 }
+
+#[test]
+fn budget_decimal_validation_and_safe_cny_fx_edge_cases() {
+    let tmp = tempdir().unwrap();
+    let layout = StorageLayout::new(tmp.path().join("home"), PathSource::Cli);
+    layout.ensure_dirs().unwrap();
+    let mut cfg = JobsConfig::new(layout);
+    cfg.usd_to_cny = Decimal::from_str("6.68").unwrap();
+    let manager = JobManager::new(cfg).unwrap();
+    manager
+        .factor_service()
+        .create_mining_arena(CreateMiningArenaInput {
+            market: "cn_a",
+            bar_interval: "1d",
+            fee_bps: 0.0,
+            name: "fx_arena",
+            description: "",
+            universe: "all-stock",
+            benchmark: "000300.SH",
+            min_list_days: 60,
+            neutralize: "industry",
+            exec_price: "open",
+            start_date: "2018-01-01",
+            end_date: "2023-12-31",
+        })
+        .unwrap();
+
+    // 1) Direct serde & parser reject empty string and >28 decimal precision loss.
+    for bad in [
+        "",
+        "   ",
+        "0",
+        "0.00",
+        "-1",
+        "1e2",
+        "1.00000000000000000000000000001",
+        "0.00000000000000000000000000001",
+    ] {
+        assert!(
+            qsuite_jobs::parse_exact_positive_decimal(bad, "max_total_cost").is_err(),
+            "must reject {bad:?}"
+        );
+        let raw_json = serde_json::json!({ "topic": "x", "max_total_cost": bad }).to_string();
+        assert!(
+            serde_json::from_str::<CreateLlmMiningProposalInput>(&raw_json).is_err(),
+            "serde must reject {bad:?}"
+        );
+    }
+    // JSON null maps cleanly to None.
+    let null_req: CreateLlmMiningProposalInput =
+        serde_json::from_str(r#"{"topic":"x","max_total_cost":null}"#).unwrap();
+    assert_eq!(null_req.max_total_cost, None);
+
+    // 2) 0.00000001 USD rounds to 0 in CNY -> InvalidInput (400), never 0 budget.
+    let research = research_actor("pid-fx");
+    let tiny = manager
+        .create_llm_mining_proposal(
+            &research,
+            "alice",
+            "fx_arena",
+            CreateLlmMiningProposalInput {
+                title: None,
+                topic: "tiny usd".into(),
+                preferred_field_groups: vec![],
+                guidance_notes: None,
+                max_two_sided_turnover: None,
+                max_ast_nodes: None,
+                max_ast_depth: None,
+                max_candidates: 10,
+                max_rounds: None,
+                max_total_cost: Some(Decimal::from_str_exact("0.00000001").unwrap()),
+                max_total_output_tokens: None,
+                requested_model_id: None,
+            },
+        )
+        .unwrap();
+    assert!(matches!(
+        manager.approve_llm_mining_proposal(
+            &TaskActor::Admin,
+            "admin",
+            tiny.id,
+            ApproveLlmMiningProposalInput::default(),
+        ),
+        Err(JobsError::Invalid(_))
+    ));
+
+    // 3) Decimal::MAX overflows CNY FX multiplication -> InvalidInput (400), never panic/500.
+    let huge = manager
+        .create_llm_mining_proposal(
+            &research,
+            "alice",
+            "fx_arena",
+            CreateLlmMiningProposalInput {
+                title: None,
+                topic: "huge usd".into(),
+                preferred_field_groups: vec![],
+                guidance_notes: None,
+                max_two_sided_turnover: None,
+                max_ast_nodes: None,
+                max_ast_depth: None,
+                max_candidates: 10,
+                max_rounds: None,
+                max_total_cost: Some(Decimal::MAX),
+                max_total_output_tokens: None,
+                requested_model_id: None,
+            },
+        )
+        .unwrap();
+    assert!(matches!(
+        manager.approve_llm_mining_proposal(
+            &TaskActor::Admin,
+            "admin",
+            huge.id,
+            ApproveLlmMiningProposalInput::default(),
+        ),
+        Err(JobsError::Invalid(_))
+    ));
+}

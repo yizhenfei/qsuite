@@ -74,7 +74,7 @@ pub struct CreateLlmMiningProposalInput {
     pub max_candidates: usize,
     #[serde(default)]
     pub max_rounds: Option<usize>,
-    #[serde(default, with = "rust_decimal::serde::str_option")]
+    #[serde(default, deserialize_with = "deserialize_opt_exact_decimal")]
     pub max_total_cost: Option<Decimal>,
     #[serde(default)]
     pub max_total_output_tokens: Option<u64>,
@@ -89,7 +89,7 @@ pub struct ApproveLlmMiningProposalInput {
     pub batch_size: Option<usize>,
     pub max_candidates: Option<usize>,
     pub max_rounds: Option<usize>,
-    #[serde(default, with = "rust_decimal::serde::str_option")]
+    #[serde(default, deserialize_with = "deserialize_opt_exact_decimal")]
     pub max_total_cost: Option<Decimal>,
     pub max_total_output_tokens: Option<u64>,
     pub review_note: Option<String>,
@@ -218,6 +218,69 @@ fn validate_max_candidates(n: usize) -> Result<usize> {
         )));
     }
     Ok(n)
+}
+
+fn canonical_decimal_str(raw: &str) -> String {
+    let (int_part, frac_part) = match raw.split_once('.') {
+        Some((i, f)) => (i, Some(f)),
+        None => (raw, None),
+    };
+    let int_trimmed = int_part.trim_start_matches('0');
+    let int_norm = if int_trimmed.is_empty() {
+        "0"
+    } else {
+        int_trimmed
+    };
+    match frac_part.map(|f| f.trim_end_matches('0')) {
+        Some(f) if !f.is_empty() => format!("{int_norm}.{f}"),
+        _ => int_norm.to_owned(),
+    }
+}
+
+pub fn parse_exact_positive_decimal(raw: &str, field: &str) -> Result<Decimal> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(JobsError::Invalid(format!("{field} must not be empty")));
+    }
+    let mut parts = trimmed.split('.');
+    let int_part = parts.next().unwrap_or_default();
+    let frac_part = parts.next();
+    if parts.next().is_some()
+        || int_part.is_empty()
+        || !int_part.bytes().all(|b| b.is_ascii_digit())
+        || frac_part.is_some_and(|f| f.is_empty() || !f.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return Err(JobsError::Invalid(format!(
+            "{field} must be a plain positive decimal string"
+        )));
+    }
+    let parsed = Decimal::from_str_exact(trimmed).map_err(|_| {
+        JobsError::Invalid(format!("{field} exceeds exact Decimal precision or range"))
+    })?;
+    if parsed.normalize().to_string() != canonical_decimal_str(trimmed) {
+        return Err(JobsError::Invalid(format!(
+            "{field} cannot be represented losslessly without rounding"
+        )));
+    }
+    if parsed <= Decimal::ZERO {
+        return Err(JobsError::Invalid(format!("{field} must be positive")));
+    }
+    Ok(parsed)
+}
+
+fn deserialize_opt_exact_decimal<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<Decimal>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let opt = Option::<String>::deserialize(deserializer)?;
+    match opt {
+        None => Ok(None),
+        Some(raw) => parse_exact_positive_decimal(&raw, "max_total_cost")
+            .map(Some)
+            .map_err(serde::de::Error::custom),
+    }
 }
 
 fn validate_positive_decimal(v: Option<Decimal>, field: &str) -> Result<Option<Decimal>> {
@@ -351,19 +414,31 @@ fn check_proposal_visibility(actor: &TaskActor, row: &StoredProposalRow) -> Resu
     Ok(())
 }
 
-fn cost_usd_to_currency(amount_usd: Decimal, currency: &str, usd_to_cny: Decimal) -> Decimal {
+fn cost_usd_to_currency(
+    amount_usd: Decimal,
+    currency: &str,
+    usd_to_cny: Decimal,
+) -> Result<Decimal> {
     if currency.eq_ignore_ascii_case("CNY") && usd_to_cny > Decimal::ZERO {
-        let raw = amount_usd * usd_to_cny;
+        let raw = amount_usd.checked_mul(usd_to_cny).ok_or_else(|| {
+            JobsError::Invalid("max_total_cost overflows during currency conversion".into())
+        })?;
         let rounded =
             raw.round_dp_with_strategy(2, rust_decimal::RoundingStrategy::MidpointNearestEven);
-        if rounded.is_zero() && raw > Decimal::ZERO {
+        let converted = if rounded.is_zero() {
             raw.round_dp_with_strategy(6, rust_decimal::RoundingStrategy::MidpointNearestEven)
                 .normalize()
         } else {
             rounded
+        };
+        if converted <= Decimal::ZERO {
+            return Err(JobsError::Invalid(
+                "max_total_cost is too small after currency conversion".into(),
+            ));
         }
+        Ok(converted)
     } else {
-        amount_usd
+        Ok(amount_usd)
     }
 }
 
@@ -893,7 +968,8 @@ impl JobManager {
                 synthesize_targeted_mine_config(&defaults, &arena, &model, &row.record, &input)?;
             let effective_cost_usd = input.max_total_cost.or(row.record.max_total_cost);
             let job_max_total_cost = effective_cost_usd
-                .map(|usd| cost_usd_to_currency(usd, &model.schedule.currency, usd_to_cny));
+                .map(|usd| cost_usd_to_currency(usd, &model.schedule.currency, usd_to_cny))
+                .transpose()?;
             let effective_tokens = input
                 .max_total_output_tokens
                 .or(row.record.max_total_output_tokens);

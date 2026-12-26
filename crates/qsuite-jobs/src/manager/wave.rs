@@ -231,13 +231,29 @@ impl JobManager {
                 );
             };
             let mut completed = |round: &RoundSummary| {
+                let recovered_usage = self
+                    .db_pool()
+                    .read()
+                    .query_row(
+                        "SELECT response_json FROM mining_requests
+                         WHERE task_id = ?1 AND run_id = ?2 AND round_no = ?3
+                           AND reconcile_status != 'discarded' AND response_json IS NOT NULL",
+                        params![job.id, run_id.get(), round.round_no as i64],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .optional()
+                    .ok()
+                    .flatten()
+                    .and_then(|raw| serde_json::from_str::<CompletionResponse>(&raw).ok())
+                    .map(|resp| resp.usage);
+                let usage = recovered_usage.unwrap_or(round.usage);
                 progress(json!({
                     "event":"round_completed","run_id":run_id.get(),"round_no":round.round_no,"timestamp":Utc::now(),
                     "generated":round.generated,"accepted":round.accepted,"quality_failed":round.quality_failed,
                     "too_correlated":round.too_correlated,"hash_dup":round.hash_dup,"rejected_syntax":round.rejected_syntax,
-                    "input_cache_hit_tokens":round.usage.cached_tokens,
-                    "input_cache_miss_tokens":round.usage.input_cache_miss_tokens(),
-                    "output_tokens":round.usage.completion_tokens,"reported_cost":round.usage.reported_cost,"timing":round.timing
+                    "input_cache_hit_tokens":usage.cached_tokens,
+                    "input_cache_miss_tokens":usage.input_cache_miss_tokens(),
+                    "output_tokens":usage.completion_tokens,"reported_cost":usage.reported_cost,"timing":round.timing
                 }));
             };
             Ok(miner

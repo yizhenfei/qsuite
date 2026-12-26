@@ -158,6 +158,20 @@ impl FactorService {
         Ok((total.max(0) as usize, accepted.max(0) as usize))
     }
 
+    pub fn sum_mining_message_tokens(&self, run_id: i64) -> Result<(u64, u64)> {
+        let Some(conn) = self.open_ro_if_exists()? else {
+            return Ok((0, 0));
+        };
+        let (prompt, completion): (i64, i64) = conn.query_row(
+            "SELECT COALESCE(SUM(prompt_tokens), 0), COALESCE(SUM(completion_tokens), 0)
+             FROM mining_messages
+             WHERE run_id = ?1 AND role = 'assistant'",
+            [run_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        Ok((prompt.max(0) as u64, completion.max(0) as u64))
+    }
+
     pub fn list_mining_attempts(&self, run_id: i64) -> Result<Vec<MiningAttemptRecord>> {
         let Some(conn) = self.open_ro_if_exists()? else {
             return Ok(Vec::new());

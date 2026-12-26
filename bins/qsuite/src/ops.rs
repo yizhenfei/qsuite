@@ -259,6 +259,17 @@ fn parse_positive_decimal_arg(raw: &str) -> std::result::Result<String, String> 
     Ok(trimmed.to_owned())
 }
 
+fn parse_finite_json_number(raw: &str) -> std::result::Result<serde_json::Number, String> {
+    let trimmed = raw.trim();
+    let n: serde_json::Number = trimmed
+        .parse()
+        .map_err(|_| format!("invalid finite number '{trimmed}'"))?;
+    if !n.as_f64().is_some_and(f64::is_finite) {
+        return Err(format!("number '{trimmed}' is outside finite f64 range"));
+    }
+    Ok(n)
+}
+
 #[derive(Subcommand)]
 pub enum LlmMine {
     Propose {
@@ -276,7 +287,7 @@ pub enum LlmMine {
         max_candidates: Option<usize>,
         #[arg(long)]
         max_rounds: Option<usize>,
-        #[arg(long)]
+        #[arg(long, value_parser = parse_finite_json_number)]
         max_turnover: Option<serde_json::Number>,
         #[arg(long)]
         max_ast_nodes: Option<usize>,
@@ -432,7 +443,6 @@ impl LlmMine {
                 let mut consecutive_errors = 0u32;
                 let mut last_task_id: Option<String> = None;
                 let mut last_status: Option<String> = None;
-                let pid = Some(proposal_id.to_string());
                 loop {
                     let left = || c.limit().map(|d| d.saturating_sub(start.elapsed()));
                     let value = match c.get_with_limit(&path, left()) {
@@ -442,7 +452,6 @@ impl LlmMine {
                         }
                         Err(err) if crate::client::is_retryable_poll_error(err.as_ref()) => {
                             consecutive_errors += 1;
-                            let err_task_id = last_task_id.clone().or_else(|| pid.clone());
                             if consecutive_errors > crate::client::MAX_POLL_RETRIES {
                                 let ctx = last_task_id
                                     .as_deref()
@@ -454,7 +463,7 @@ impl LlmMine {
                                         "polling {path}{ctx} failed {} times in a row ({err})",
                                         crate::client::MAX_POLL_RETRIES
                                     ),
-                                    err_task_id,
+                                    last_task_id.clone(),
                                     last_status.clone(),
                                 )
                                 .into());
@@ -474,7 +483,7 @@ impl LlmMine {
                                     .unwrap_or_default();
                                 return Err(CliError::timeout(
                                     format!("wait timeout for proposal #{proposal_id}{ctx}"),
-                                    err_task_id,
+                                    last_task_id.clone(),
                                     last_status.clone(),
                                 )
                                 .into());
@@ -508,7 +517,6 @@ impl LlmMine {
                         .and_then(|p| p.get("accepted_count"))
                         .and_then(Value::as_u64)
                         .unwrap_or(0);
-                    let err_task_id = linked_task_id.clone().or_else(|| pid.clone());
                     let task_ctx = linked_task_id
                         .as_deref()
                         .map(|tid| format!(" (task_id={tid})"))
@@ -519,7 +527,7 @@ impl LlmMine {
                             return Err(CliError::task_error(
                                 "proposal_rejected",
                                 format!("proposal #{proposal_id} rejected: {note}"),
-                                pid,
+                                linked_task_id,
                                 Some(status),
                             )
                             .into());
@@ -528,7 +536,7 @@ impl LlmMine {
                             return Err(CliError::task_error(
                                 "task_cancelled",
                                 format!("proposal #{proposal_id} cancelled{task_ctx}"),
-                                err_task_id,
+                                linked_task_id,
                                 Some(status),
                             )
                             .into());
@@ -539,7 +547,7 @@ impl LlmMine {
                                 return Err(CliError::task_error(
                                     "task_failed",
                                     format!("proposal #{proposal_id} mining job failed{task_ctx}"),
-                                    err_task_id,
+                                    linked_task_id,
                                     Some("failed".into()),
                                 )
                                 .into());
@@ -550,7 +558,7 @@ impl LlmMine {
                                     format!(
                                         "proposal #{proposal_id} mining job cancelled{task_ctx}"
                                     ),
-                                    err_task_id,
+                                    linked_task_id,
                                     Some("cancelled".into()),
                                 )
                                 .into());
@@ -581,7 +589,7 @@ impl LlmMine {
                     if left() == Some(std::time::Duration::ZERO) {
                         return Err(CliError::timeout(
                             format!("wait timeout for proposal #{proposal_id}{task_ctx}"),
-                            err_task_id,
+                            linked_task_id,
                             Some(status),
                         )
                         .into());

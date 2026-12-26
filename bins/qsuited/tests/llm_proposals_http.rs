@@ -334,4 +334,48 @@ async fn llm_proposals_http_rbac_matrix_and_sanitization() {
     assert_eq!(st, StatusCode::OK, "{cp_approved}");
     assert_eq!(cp_approved["status"], "approved");
     assert_eq!(cp_approved["max_total_cost"], "5.00");
+
+    // Budget decimal HTTP boundary checks: empty string, 29-decimal precision loss,
+    // sub-cent CNY underflow (0.00000001 USD), and Decimal::MAX overflow all return 400.
+    for bad in ["", "   ", "1.00000000000000000000000000001"] {
+        let (st, _) = send(
+            &router,
+            Method::POST,
+            "/api/mining-arenas/r2023/llm-proposals",
+            "research-a",
+            Some(json!({ "topic": "bad cost", "max_total_cost": bad })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "expected 400 for {bad:?}");
+    }
+    let (st, p_fx) = send(
+        &router,
+        Method::POST,
+        "/api/mining-arenas/r2023/llm-proposals",
+        "research-a",
+        Some(json!({ "topic": "fx bounds" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let p_fx_id = p_fx["id"].as_i64().unwrap();
+    for bad_approve in [
+        "",
+        "1.00000000000000000000000000001",
+        "0.00000001",
+        "79228162514264337593543950335",
+    ] {
+        let (st, _) = send(
+            &router,
+            Method::POST,
+            &format!("/api/llm-proposals/{p_fx_id}/approve"),
+            "admin-key",
+            Some(json!({ "max_total_cost": bad_approve })),
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::BAD_REQUEST,
+            "expected 400 on approve for {bad_approve:?}"
+        );
+    }
 }

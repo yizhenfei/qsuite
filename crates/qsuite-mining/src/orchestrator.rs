@@ -357,7 +357,7 @@ struct MiningSession<'a> {
     corrs: HashMap<(usize, usize), f64>,
     invalidated: Vec<i64>,
     cleanup: HashMap<(String, usize), Vec<String>>,
-    eval: EvalConfig,
+    eval: Option<EvalConfig>,
     fp: FingerprintConfig,
     context: Option<ContextMeta>,
     round_accepted: HashMap<usize, (String, i64)>,
@@ -440,6 +440,19 @@ struct RecordedRound {
     candidates: Vec<GeneratedCandidate>,
     feedback: Vec<RoundFeedbackItem>,
     assistant_response: Option<String>,
+    accepted: usize,
+    quality_failed: usize,
+    too_correlated: usize,
+    hash_dup: usize,
+    rejected_syntax: usize,
+}
+
+struct PendingAssistantRound {
+    content: String,
+    candidates: Vec<GeneratedCandidate>,
+    usage: TokenUsage,
+    llm_ms: u64,
+    user_followup: Option<String>,
 }
 
 impl RecordedRound {
@@ -953,6 +966,10 @@ impl<'a> MineOrchestrator<'a> {
                     }
                 }
             };
+            let session_eval = match arena_market {
+                qsuite_core::MarketDomain::CnA => Some(self.config.eval.to_eval_config()?),
+                qsuite_core::MarketDomain::Crypto => None,
+            };
             let mut session = MiningSession {
                 mining_arena_id: range.id,
                 market: range.market.clone(),
@@ -966,7 +983,7 @@ impl<'a> MineOrchestrator<'a> {
                 corrs: Default::default(),
                 cleanup: Default::default(),
                 invalidated: vec![],
-                eval: self.config.eval.to_eval_config()?,
+                eval: session_eval,
                 fp: FingerprintConfig {
                     sample_days: dedup_gate.sample_days,
                     coarse_margin: dedup_gate.coarse_margin,
@@ -995,6 +1012,13 @@ impl<'a> MineOrchestrator<'a> {
                         diagnostic["conversation"]["assistant_response"].as_str()
                     {
                         round.assistant_response = Some(response.to_owned());
+                    }
+                    match attempt.outcome {
+                        MiningOutcome::Accepted => round.accepted += 1,
+                        MiningOutcome::QualityFailed => round.quality_failed += 1,
+                        MiningOutcome::TooCorrelated => round.too_correlated += 1,
+                        MiningOutcome::HashDup => round.hash_dup += 1,
+                        _ => round.rejected_syntax += 1,
                     }
                     let feedback = match serde_json::from_value::<RoundFeedbackItem>(
                         diagnostic["feedback"].clone(),
@@ -1025,11 +1049,14 @@ impl<'a> MineOrchestrator<'a> {
                 None => self.opening_prompt(range.id)?,
             };
             let batch_size = llm.batch_size;
-            let system = build_system_prompt(
+            let bar_interval = range.bar_interval.parse::<qsuite_core::BarInterval>().ok();
+            let system = crate::prompt::build_system_prompt_for_market(
                 llm,
                 &self.config.complexity_gate,
                 &self.config.window_probe,
-                &self.config.eval.universe,
+                arena_market,
+                &range.universe,
+                bar_interval,
             );
             let record_prompt = |round_no, seq, role, content: &str| {
                 store.record_mining_message(CreateMiningMessageInput {
@@ -1055,24 +1082,37 @@ impl<'a> MineOrchestrator<'a> {
             } else {
                 (Vec::new(), 0)
             };
-            let mut pending_assistant_by_round: HashMap<usize, (String, Vec<GeneratedCandidate>)> =
+            let mut pending_assistant_by_round: HashMap<usize, PendingAssistantRound> =
                 HashMap::new();
             if resume_run_id.is_some() {
-                let mut has_user_followup: HashSet<usize> = HashSet::new();
+                let mut user_followup_by_round: HashMap<usize, String> = HashMap::new();
                 for msg in &persisted_messages {
                     if msg.round_no > 0 && msg.role == MiningMessageRole::User {
-                        has_user_followup.insert(msg.round_no);
+                        user_followup_by_round.insert(msg.round_no, msg.content.clone());
                     }
                 }
                 for msg in &persisted_messages {
                     if msg.round_no > run.rounds_completed
                         && msg.role == MiningMessageRole::Assistant
                         && msg.parse_error.is_none()
-                        && !has_user_followup.contains(&msg.round_no)
                         && let Ok(parsed_candidates) = parse_candidates_response(&msg.content)
                     {
-                        pending_assistant_by_round
-                            .insert(msg.round_no, (msg.content.clone(), parsed_candidates));
+                        pending_assistant_by_round.insert(
+                            msg.round_no,
+                            PendingAssistantRound {
+                                content: msg.content.clone(),
+                                candidates: parsed_candidates,
+                                usage: TokenUsage {
+                                    prompt_tokens: msg.prompt_tokens.unwrap_or(0),
+                                    cached_tokens: msg.cached_tokens.unwrap_or(0),
+                                    prompt_cache_miss_tokens: None,
+                                    completion_tokens: msg.completion_tokens.unwrap_or(0),
+                                    reported_cost: None,
+                                },
+                                llm_ms: msg.llm_ms.unwrap_or(0),
+                                user_followup: user_followup_by_round.remove(&msg.round_no),
+                            },
+                        );
                     }
                 }
             }
@@ -1100,8 +1140,12 @@ impl<'a> MineOrchestrator<'a> {
             if resume_run_id.is_some() {
                 let (persisted_attempts, persisted_accepted) =
                     store.count_mining_attempts(run.id)?;
-                run.total_generated = run.total_generated.max(persisted_attempts);
-                run.total_accepted = run.total_accepted.max(persisted_accepted);
+                run.total_generated = persisted_attempts;
+                run.total_accepted = persisted_accepted;
+                let (persisted_prompt_tokens, persisted_completion_tokens) =
+                    store.sum_mining_message_tokens(run.id)?;
+                usage.prompt_tokens = usage.prompt_tokens.max(persisted_prompt_tokens);
+                usage.completion_tokens = usage.completion_tokens.max(persisted_completion_tokens);
             }
             let mut consecutive_parse_errors = 0usize;
             loop {
@@ -1145,22 +1189,29 @@ impl<'a> MineOrchestrator<'a> {
                     ..Default::default()
                 };
                 let mut recorded = rounds.remove(&round.round_no).unwrap_or_default();
-                let (candidates_with_indices, assistant, offset) =
-                    if let Some((saved_content, saved_candidates)) =
-                        pending_assistant_by_round.remove(&round.round_no)
-                    {
+                let (candidates_with_indices, assistant, offset, existing_user_followup) =
+                    if let Some(saved) = pending_assistant_by_round.remove(&round.round_no) {
                         let done_indices: HashSet<usize> = recorded
                             .feedback
                             .iter()
                             .map(|item| item.candidate_index)
                             .collect();
-                        let remaining: Vec<(usize, GeneratedCandidate)> = saved_candidates
+                        let total_saved = saved.candidates.len();
+                        let remaining: Vec<(usize, GeneratedCandidate)> = saved
+                            .candidates
                             .into_iter()
                             .enumerate()
                             .filter(|(idx, _)| !done_indices.contains(idx))
                             .collect();
-                        round.generated = remaining.len();
-                        (remaining, saved_content, 0usize)
+                        round.generated = total_saved;
+                        round.accepted = recorded.accepted;
+                        round.quality_failed = recorded.quality_failed;
+                        round.too_correlated = recorded.too_correlated;
+                        round.hash_dup = recorded.hash_dup;
+                        round.rejected_syntax = recorded.rejected_syntax;
+                        round.usage = saved.usage;
+                        round.timing.llm_ms = saved.llm_ms;
+                        (remaining, saved.content, 0usize, saved.user_followup)
                     } else {
                         let response = match timed(&mut round.timing.llm_ms, || {
                             provider.complete_messages(&messages)
@@ -1242,6 +1293,7 @@ impl<'a> MineOrchestrator<'a> {
                             candidates.into_iter().enumerate().collect::<Vec<_>>(),
                             assistant,
                             offset,
+                            None,
                         )
                     };
                 let mut snapshot = ConversationSnapshot {
@@ -1403,15 +1455,24 @@ impl<'a> MineOrchestrator<'a> {
                 {
                     let (persisted_attempts, persisted_accepted) =
                         store.count_mining_attempts(run.id)?;
-                    run.total_generated = run.total_generated.max(persisted_attempts);
-                    run.total_accepted = run.total_accepted.max(persisted_accepted);
+                    run.total_generated = persisted_attempts;
+                    run.total_accepted = persisted_accepted;
                     return Ok("stop_requested");
                 }
                 recorded.feedback.sort_by_key(|item| item.candidate_index);
-                let followup =
-                    build_followup_user_prompt(round.round_no, batch_size, &recorded.feedback);
-                record_prompt(round.round_no, next_seq, MiningMessageRole::User, &followup)?;
-                next_seq += 1;
+                let followup = match existing_user_followup {
+                    Some(existing) => existing,
+                    None => {
+                        let built = build_followup_user_prompt(
+                            round.round_no,
+                            batch_size,
+                            &recorded.feedback,
+                        );
+                        record_prompt(round.round_no, next_seq, MiningMessageRole::User, &built)?;
+                        next_seq += 1;
+                        built
+                    }
+                };
                 completed_window.push_back((round.round_no, assistant, followup));
                 while completed_window.len() > window_rounds {
                     completed_window.pop_front();
@@ -1424,8 +1485,8 @@ impl<'a> MineOrchestrator<'a> {
                 );
                 let (persisted_attempts, persisted_accepted) =
                     store.count_mining_attempts(run.id)?;
-                run.total_generated = run.total_generated.max(persisted_attempts);
-                run.total_accepted = run.total_accepted.max(persisted_accepted);
+                run.total_generated = persisted_attempts;
+                run.total_accepted = persisted_accepted;
                 run.rounds_completed = round.round_no;
                 save_run(store, &run, usage)?;
                 round.timing.total_ms = elapsed_ms(round_start);
@@ -2340,6 +2401,14 @@ impl MineOrchestrator<'_> {
 }
 type StagedCandidate<'a> = (usize, &'a GeneratedCandidate, Result<Precheck, LlmError>);
 impl MiningSession<'_> {
+    fn eval_config(&self) -> Result<&EvalConfig, LlmError> {
+        self.eval.as_ref().ok_or_else(|| {
+            LlmError::Config(format!(
+                "cross-sectional evaluation is not supported for market {:?}",
+                self.market
+            ))
+        })
+    }
     fn context(&self) -> &ContextMeta {
         self.context.as_ref().expect("loaded context")
     }
@@ -2347,13 +2416,13 @@ impl MiningSession<'_> {
         &self,
         warmup_days: usize,
         items: Vec<(i64, String)>,
-    ) -> ComputeFingerprintsBatch {
-        ComputeFingerprintsBatch {
-            eval: self.eval.clone(),
+    ) -> Result<ComputeFingerprintsBatch, LlmError> {
+        Ok(ComputeFingerprintsBatch {
+            eval: self.eval_config()?.clone(),
             fp: self.fp.clone(),
             warmup_days,
             items,
-        }
+        })
     }
     fn sync_history_meta_and_backfill(&mut self, store: &FactorService) -> Result<(), LlmError> {
         let start = Instant::now();
@@ -2417,7 +2486,7 @@ impl MiningSession<'_> {
             let mut seen = HashSet::new();
             let invalid = || LlmError::Parse("invalid fingerprint response".into());
             let total = missing_items.len();
-            let req = self.fingerprint_request(meta.warmup_days, missing_items);
+            let req = self.fingerprint_request(meta.warmup_days, missing_items)?;
             let mut supply =
                 SupplyGuard::new(self.backend, ComputeKind::ComputeFingerprints, total, total);
             let mut stream_err: Option<LlmError> = None;
@@ -2522,10 +2591,11 @@ impl MiningSession<'_> {
             vec![]
         };
         let count = jobs.len();
+        let eval = self.eval_config()?.clone();
         let mut supply = SupplyGuard::new(self.backend, ComputeKind::EvalCandidates, count, count);
         let out = supply.backend().eval_candidates(
             EvalCandidatesBatch {
-                eval: self.eval.clone(),
+                eval,
                 fp: self.fp.clone(),
                 quality_gate: quality.clone(),
                 warmup_days,
@@ -2621,7 +2691,7 @@ impl MiningSession<'_> {
                 _ => None,
             })
             .collect::<Vec<_>>();
-        self.round_fields = batch_fields(&self.eval, jobs.iter().map(|(_, p)| &p.spec))?;
+        self.round_fields = batch_fields(self.eval_config()?, jobs.iter().map(|(_, p)| &p.spec))?;
         self.evaluate(&mut jobs, quality, warmup_days, false)?;
         Ok(())
     }
@@ -2682,7 +2752,7 @@ impl MiningSession<'_> {
         if !mismatched.is_empty() {
             let expected = mismatched.len();
             let mut seen = 0usize;
-            let req = self.fingerprint_request(meta.warmup_days, mismatched);
+            let req = self.fingerprint_request(meta.warmup_days, mismatched)?;
             let mut supply = SupplyGuard::new(
                 self.backend,
                 ComputeKind::RefreshFingerprints,
@@ -2745,10 +2815,11 @@ impl MiningSession<'_> {
         let units = total_hist.saturating_add(intra_round_pairs.len()).max(1);
         let par = candidates.len().max(1);
         let meta = self.context().clone();
+        let eval = self.eval_config()?.clone();
         let mut supply = SupplyGuard::new(self.backend, ComputeKind::ExactDedup, units, par);
         let mut out = supply.backend().exact_dedup(
             ExactDedupBatch {
-                eval: self.eval.clone(),
+                eval,
                 fp: self.fp.clone(),
                 dedup_gate: gate.clone(),
                 panel_scope: meta.panel_scope,

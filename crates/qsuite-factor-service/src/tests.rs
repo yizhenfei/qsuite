@@ -13033,6 +13033,13 @@ fn time_series_arena_eval_and_standalone_gru_paths() {
         svc.save_time_series_eval_in_arena(crypto_arena.id, "ts_arena_f", &bad_inst),
         Err(FactorServiceError::InvalidInput(_))
     ));
+    let mut bad_ms_order = ts_report.clone();
+    bad_ms_order.start_time_ms = 1_706_745_600_001;
+    bad_ms_order.end_time_ms = 1_706_745_600_000;
+    assert!(matches!(
+        svc.save_time_series_eval_in_arena(crypto_arena.id, "ts_arena_f", &bad_ms_order),
+        Err(FactorServiceError::InvalidInput(_))
+    ));
     let mut bad_epoch = ts_report.clone();
     bad_epoch.start_time_ms = i64::MAX;
     assert!(matches!(

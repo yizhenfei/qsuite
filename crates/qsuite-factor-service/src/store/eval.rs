@@ -387,6 +387,12 @@ impl FactorService {
                 study.name, study.status
             )));
         }
+        if report.start_time_ms > report.end_time_ms {
+            return Err(FactorServiceError::InvalidInput(format!(
+                "evaluation end_time_ms {} precedes start_time_ms {}",
+                report.end_time_ms, report.start_time_ms
+            )));
+        }
         let fmt_ms = |ms: i64| -> Result<String> {
             chrono::DateTime::from_timestamp_millis(ms)
                 .map(|dt| dt.format("%Y-%m-%d").to_string())
@@ -891,6 +897,12 @@ impl FactorService {
             return Err(FactorServiceError::InvalidInput(format!(
                 "evaluation instruments {:?} do not match mining arena {:?} universe {:?}",
                 report.instruments, range.name, range.universe
+            )));
+        }
+        if report.start_time_ms > report.end_time_ms {
+            return Err(FactorServiceError::InvalidInput(format!(
+                "evaluation end_time_ms {} precedes start_time_ms {}",
+                report.end_time_ms, report.start_time_ms
             )));
         }
         let fmt_ms = |ms: i64| -> Result<String> {

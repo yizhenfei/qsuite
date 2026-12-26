@@ -37,7 +37,7 @@ pub use manager::{
     SubmitMarketStatsExport, SystemAlertDto, SystemAlertPageDto, TaskAction, TaskActor,
     TaskEventDto, TaskEventPageDto, TaskPageDto, TaskProgressDto, TaskStatusCountsDto, TaskViewDto,
     UpdateSiteSettingsInput, WorkerMetricDto, WorkerMetricSeriesDto, gp_status_filter_valid,
-    sanitize_public_text,
+    parse_exact_positive_decimal, sanitize_public_text,
 };
 pub use store::{
     CostPolicy, EventPayload, JOBS_MIGRATIONS, Job, JobRunRef, JobSortField, JobSortOrder,

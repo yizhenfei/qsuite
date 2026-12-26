@@ -2497,6 +2497,14 @@ impl Store {
     ) -> Result<Option<String>> {
         self.pool.write_tx(move |tx| {
             let mut job=find_job(tx,round.job_id)?;
+            let already_recorded: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM mining_round_metrics WHERE job_id = ?1 AND run_id = ?2 AND round_no = ?3)",
+                params![round.job_id, round.run_id, round.round_no],
+                |r| r.get(0),
+            )?;
+            if already_recorded {
+                return Ok(job.stop_reason);
+            }
             let model = find_model(tx, job.model_id)?;
             price(&model.schedule, &mut round)?;
             let inserted = tx.execute(

@@ -2,6 +2,7 @@ use super::*;
 use qsuite_jobs::{
     ApproveLlmMiningProposalInput, CreateLlmMiningProposalInput, ListLlmMiningProposalsQuery,
     LlmMiningProposalRecord, LlmMiningProposalStatus, RejectLlmMiningProposalInput,
+    parse_exact_positive_decimal,
 };
 
 pub(super) fn routes() -> Router<JobManager> {
@@ -26,12 +27,77 @@ struct ListProposalsParams {
     offset: Option<usize>,
 }
 
+const DEFAULT_MAX_CANDIDATES: usize = 48;
+
+fn default_max_candidates() -> usize {
+    DEFAULT_MAX_CANDIDATES
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CreateProposalHttpBody {
+    #[serde(default)]
+    title: Option<String>,
+    topic: String,
+    #[serde(default)]
+    preferred_field_groups: Vec<String>,
+    #[serde(default)]
+    guidance_notes: Option<String>,
+    #[serde(default)]
+    max_two_sided_turnover: Option<f64>,
+    #[serde(default)]
+    max_ast_nodes: Option<usize>,
+    #[serde(default)]
+    max_ast_depth: Option<usize>,
+    #[serde(default = "default_max_candidates")]
+    max_candidates: usize,
+    #[serde(default)]
+    max_rounds: Option<usize>,
+    #[serde(default)]
+    max_total_cost: Option<String>,
+    #[serde(default)]
+    max_total_output_tokens: Option<u64>,
+    #[serde(default)]
+    requested_model_id: Option<i64>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
+struct ApproveProposalHttpBody {
+    model_id: Option<i64>,
+    batch_size: Option<usize>,
+    max_candidates: Option<usize>,
+    max_rounds: Option<usize>,
+    max_total_cost: Option<String>,
+    max_total_output_tokens: Option<u64>,
+    review_note: Option<String>,
+}
+
 async fn create_proposal(
     State(manager): State<JobManager>,
     Extension(principal): Extension<AuthPrincipal>,
     ApiPath(target): ApiPath<String>,
-    ApiJson(body): ApiJson<CreateLlmMiningProposalInput>,
+    ApiJson(raw): ApiJson<CreateProposalHttpBody>,
 ) -> Result<(StatusCode, Json<LlmMiningProposalRecord>), ApiError> {
+    let max_total_cost = raw
+        .max_total_cost
+        .as_deref()
+        .map(|s| parse_exact_positive_decimal(s, "max_total_cost"))
+        .transpose()?;
+    let body = CreateLlmMiningProposalInput {
+        title: raw.title,
+        topic: raw.topic,
+        preferred_field_groups: raw.preferred_field_groups,
+        guidance_notes: raw.guidance_notes,
+        max_two_sided_turnover: raw.max_two_sided_turnover,
+        max_ast_nodes: raw.max_ast_nodes,
+        max_ast_depth: raw.max_ast_depth,
+        max_candidates: raw.max_candidates,
+        max_rounds: raw.max_rounds,
+        max_total_cost,
+        max_total_output_tokens: raw.max_total_output_tokens,
+        requested_model_id: raw.requested_model_id,
+    };
     let actor = principal.task_actor();
     let subject = principal.subject;
     let record =
@@ -88,8 +154,22 @@ async fn approve_proposal(
     State(manager): State<JobManager>,
     Extension(principal): Extension<AuthPrincipal>,
     ApiPath(id): ApiPath<i64>,
-    ApiJson(body): ApiJson<ApproveLlmMiningProposalInput>,
+    ApiJson(raw): ApiJson<ApproveProposalHttpBody>,
 ) -> Result<Json<LlmMiningProposalRecord>, ApiError> {
+    let max_total_cost = raw
+        .max_total_cost
+        .as_deref()
+        .map(|s| parse_exact_positive_decimal(s, "max_total_cost"))
+        .transpose()?;
+    let body = ApproveLlmMiningProposalInput {
+        model_id: raw.model_id,
+        batch_size: raw.batch_size,
+        max_candidates: raw.max_candidates,
+        max_rounds: raw.max_rounds,
+        max_total_cost,
+        max_total_output_tokens: raw.max_total_output_tokens,
+        review_note: raw.review_note,
+    };
     let actor = principal.task_actor();
     let subject = principal.subject;
     Ok(Json(

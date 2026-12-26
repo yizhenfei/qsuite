@@ -3274,3 +3274,477 @@ fn max_candidates_takes_priority_over_max_rounds_when_both_hit_same_round() {
     assert_eq!(summary.total_generated, 2);
     assert_eq!(summary.stop_reason, "max_candidates_reached");
 }
+
+#[test]
+fn qa_restart_feedback_advances_to_round_two_without_replaying_round_one() {
+    let tmp = Temp::new();
+    let data = fixture(&tmp.0.join("data"));
+    let store = FactorService::open_pool_default(tmp.0.join("factors.db")).unwrap();
+    seed_study(&store, "default");
+    let arena = store.get_mining_arena("1").unwrap().arena;
+
+    let mut config = MineConfig::parse_toml(CONFIG).unwrap();
+    config.budget.max_rounds = 10;
+    config.budget.max_candidates = Some(16);
+    config.llm.batch_size = 8;
+    let raw = toml::to_string(&config).unwrap();
+
+    // Seed round 1 fully evaluated (8 attempts + assistant + user followup persisted),
+    // but crash occurred before mining_runs.rounds_completed was bumped from 0 to 1.
+    let mut cfg_for_hash = config.clone();
+    cfg_for_hash.eval.start_date = arena.start_date.clone();
+    cfg_for_hash.eval.end_date = Some(arena.end_date.clone());
+    cfg_for_hash.eval.universe = arena.universe.clone();
+    cfg_for_hash.eval.benchmark = Some(arena.benchmark.clone());
+    cfg_for_hash.eval.min_list_days = arena.min_list_days;
+    cfg_for_hash.eval.neutralize = Some(arena.neutralize.clone());
+    cfg_for_hash.eval.exec_price = arena.exec_price.clone();
+    let run = store
+        .create_mining_run_in_arena(
+            arena.id,
+            CreateMiningRunInput {
+                model: &cfg_for_hash.llm.model,
+                endpoint: &cfg_for_hash.llm.endpoint,
+                config_hash: &cfg_for_hash.config_hash(),
+                config_toml: &raw,
+            },
+        )
+        .unwrap();
+
+    let r1_exprs: Vec<String> = (1..=8)
+        .map(|k| expr(&format!("ts_ret(close, {k})")))
+        .collect();
+    let r1_candidates: Vec<Value> = r1_exprs.iter().map(|e| candidate(e, &[])).collect();
+    let r1_assistant = json!({"candidates": r1_candidates}).to_string();
+    store
+        .record_mining_message(CreateMiningMessageInput {
+            run_id: run.id,
+            round_no: 0,
+            seq: 1,
+            role: MiningMessageRole::System,
+            content: "sys",
+            reasoning_content: None,
+            parse_error: None,
+            prompt_tokens: None,
+            cached_tokens: None,
+            completion_tokens: None,
+            llm_ms: None,
+        })
+        .unwrap();
+    store
+        .record_mining_message(CreateMiningMessageInput {
+            run_id: run.id,
+            round_no: 0,
+            seq: 2,
+            role: MiningMessageRole::User,
+            content: "opening",
+            reasoning_content: None,
+            parse_error: None,
+            prompt_tokens: None,
+            cached_tokens: None,
+            completion_tokens: None,
+            llm_ms: None,
+        })
+        .unwrap();
+    store
+        .record_mining_message(CreateMiningMessageInput {
+            run_id: run.id,
+            round_no: 1,
+            seq: 3,
+            role: MiningMessageRole::Assistant,
+            content: &r1_assistant,
+            reasoning_content: None,
+            parse_error: None,
+            prompt_tokens: Some(40),
+            cached_tokens: Some(10),
+            completion_tokens: Some(12),
+            llm_ms: Some(15),
+        })
+        .unwrap();
+    for (idx, e) in r1_exprs.iter().enumerate() {
+        store
+            .record_mining_attempt(CreateMiningAttemptInput {
+                run_id: run.id,
+                round_no: 1,
+                candidate_index: idx,
+                factor_id: None,
+                expr_hash: Some(&format!("r1_h_{idx}")),
+                canonical_hash: None,
+                hypothesis: Some("h1"),
+                raw_expr_toml: e,
+                repair_count: 0,
+                outcome: MiningOutcome::QualityFailed,
+                diagnostic_json: &json!({
+                    "feedback": {
+                        "candidate_index": idx,
+                        "name": format!("r1_{idx}"),
+                        "outcome": {"kind": "quality_failed", "reason": "mock"}
+                    }
+                })
+                .to_string(),
+            })
+            .unwrap();
+    }
+    store
+        .record_mining_message(CreateMiningMessageInput {
+            run_id: run.id,
+            round_no: 1,
+            seq: 4,
+            role: MiningMessageRole::User,
+            content: "Round 1 evaluation results (persisted followup)",
+            reasoning_content: None,
+            parse_error: None,
+            prompt_tokens: None,
+            cached_tokens: None,
+            completion_tokens: None,
+            llm_ms: None,
+        })
+        .unwrap();
+    store
+        .update_mining_run(UpdateMiningRunInput {
+            run_id: run.id,
+            status: MiningRunStatus::Stopped,
+            rounds_completed: 0,
+            total_generated: 0,
+            total_accepted: 0,
+            prompt_tokens: 0,
+            completion_tokens: 0,
+        })
+        .unwrap();
+
+    // Round 2 provider supplies 8 brand-new expressions.
+    let r2_exprs: Vec<String> = (9..=16)
+        .map(|k| expr(&format!("ts_ret(close, {k})")))
+        .collect();
+    let r2_candidates: Vec<Value> = r2_exprs.iter().map(|e| candidate(e, &[])).collect();
+    let provider = MockProvider::new(vec![json!({"candidates": r2_candidates})]);
+
+    let mut round_events: Vec<(usize, usize, u64)> = Vec::new();
+    let mut on_round = |r: &RoundSummary| {
+        round_events.push((r.round_no, r.generated, r.usage.completion_tokens));
+    };
+    let mut miner = MineOrchestrator::with_local_engine(
+        qsuite_data_engine::DataEngine::new(data),
+        &store,
+        config,
+        raw,
+        Arc::new(AtomicBool::new(false)),
+    )
+    .with_mining_arena_id(arena.id);
+    let summary = miner
+        .run(&provider, Some(run.id), Some(&mut on_round))
+        .unwrap();
+
+    assert_eq!(summary.stop_reason, "max_candidates_reached");
+    assert_eq!(summary.rounds_completed, 2);
+    assert_eq!(summary.total_generated, 16);
+    assert_eq!(
+        provider.prompts.borrow().len(),
+        1,
+        "must advance to round 2 and make exactly 1 new LLM request"
+    );
+    let attempts = store.list_mining_attempts(run.id).unwrap();
+    assert_eq!(attempts.len(), 16);
+    let distinct: std::collections::HashSet<&str> =
+        attempts.iter().map(|a| a.raw_expr_toml.as_str()).collect();
+    assert_eq!(
+        distinct.len(),
+        16,
+        "must not re-evaluate round 1 expressions"
+    );
+    // Round 1 user followup must not be duplicated in mining_messages.
+    let r1_user_msgs = store
+        .list_mining_messages(run.id)
+        .unwrap()
+        .into_iter()
+        .filter(|m| m.round_no == 1 && m.role == MiningMessageRole::User)
+        .count();
+    assert_eq!(r1_user_msgs, 1);
+    assert_eq!(round_events[0], (1, 8, 12));
+    assert_eq!(round_events[1].0, 2);
+}
+
+#[test]
+fn qa_restart_partial_finishes_remaining_4_and_recovers_usage_and_inflated_counter() {
+    let tmp = Temp::new();
+    let data = fixture(&tmp.0.join("data"));
+    let store = FactorService::open_pool_default(tmp.0.join("factors.db")).unwrap();
+    seed_study(&store, "default");
+    let arena = store.get_mining_arena("1").unwrap().arena;
+
+    let mut config = MineConfig::parse_toml(CONFIG).unwrap();
+    config.budget.max_rounds = 10;
+    config.budget.max_candidates = Some(16);
+    config.llm.batch_size = 8;
+    let raw = toml::to_string(&config).unwrap();
+
+    let mut cfg_for_hash = config.clone();
+    cfg_for_hash.eval.start_date = arena.start_date.clone();
+    cfg_for_hash.eval.end_date = Some(arena.end_date.clone());
+    cfg_for_hash.eval.universe = arena.universe.clone();
+    cfg_for_hash.eval.benchmark = Some(arena.benchmark.clone());
+    cfg_for_hash.eval.min_list_days = arena.min_list_days;
+    cfg_for_hash.eval.neutralize = Some(arena.neutralize.clone());
+    cfg_for_hash.eval.exec_price = arena.exec_price.clone();
+    let run = store
+        .create_mining_run_in_arena(
+            arena.id,
+            CreateMiningRunInput {
+                model: &cfg_for_hash.llm.model,
+                endpoint: &cfg_for_hash.llm.endpoint,
+                config_hash: &cfg_for_hash.config_hash(),
+                config_toml: &raw,
+            },
+        )
+        .unwrap();
+
+    // Seed partial round 1: 8 candidates in assistant message (10 output tokens), 4 attempts done.
+    let r1_exprs: Vec<String> = (1..=8)
+        .map(|k| expr(&format!("ts_ret(close, {k})")))
+        .collect();
+    let r1_candidates: Vec<Value> = r1_exprs.iter().map(|e| candidate(e, &[])).collect();
+    let r1_assistant = json!({"candidates": r1_candidates}).to_string();
+    store
+        .record_mining_message(CreateMiningMessageInput {
+            run_id: run.id,
+            round_no: 0,
+            seq: 1,
+            role: MiningMessageRole::System,
+            content: "sys",
+            reasoning_content: None,
+            parse_error: None,
+            prompt_tokens: None,
+            cached_tokens: None,
+            completion_tokens: None,
+            llm_ms: None,
+        })
+        .unwrap();
+    store
+        .record_mining_message(CreateMiningMessageInput {
+            run_id: run.id,
+            round_no: 0,
+            seq: 2,
+            role: MiningMessageRole::User,
+            content: "opening",
+            reasoning_content: None,
+            parse_error: None,
+            prompt_tokens: None,
+            cached_tokens: None,
+            completion_tokens: None,
+            llm_ms: None,
+        })
+        .unwrap();
+    store
+        .record_mining_message(CreateMiningMessageInput {
+            run_id: run.id,
+            round_no: 1,
+            seq: 3,
+            role: MiningMessageRole::Assistant,
+            content: &r1_assistant,
+            reasoning_content: None,
+            parse_error: None,
+            prompt_tokens: Some(50),
+            cached_tokens: Some(5),
+            completion_tokens: Some(10),
+            llm_ms: Some(25),
+        })
+        .unwrap();
+    for (idx, e) in r1_exprs.iter().take(4).enumerate() {
+        store
+            .record_mining_attempt(CreateMiningAttemptInput {
+                run_id: run.id,
+                round_no: 1,
+                candidate_index: idx,
+                factor_id: None,
+                expr_hash: Some(&format!("p_h_{idx}")),
+                canonical_hash: None,
+                hypothesis: Some("h1"),
+                raw_expr_toml: e,
+                repair_count: 0,
+                outcome: MiningOutcome::QualityFailed,
+                diagnostic_json: &json!({
+                    "feedback": {
+                        "candidate_index": idx,
+                        "name": format!("p_{idx}"),
+                        "outcome": {"kind": "quality_failed", "reason": "mock"}
+                    }
+                })
+                .to_string(),
+            })
+            .unwrap();
+    }
+    store
+        .update_mining_run(UpdateMiningRunInput {
+            run_id: run.id,
+            status: MiningRunStatus::Stopped,
+            rounds_completed: 0,
+            total_generated: 0,
+            total_accepted: 0,
+            prompt_tokens: 0,
+            completion_tokens: 0,
+        })
+        .unwrap();
+
+    // Simulate CostPolicy stopping immediately when recovered round output_tokens >= 10.
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_in_cb = stop.clone();
+    let mut observed_round: Option<(usize, u64)> = None;
+    let mut on_round = |r: &RoundSummary| {
+        observed_round = Some((r.generated, r.usage.completion_tokens));
+        if r.usage.completion_tokens >= 10 {
+            stop_in_cb.store(true, Ordering::Relaxed);
+        }
+    };
+    let provider = MockProvider::new(vec![json!({
+        "candidates": [candidate(&expr("ts_ret(close, 20)"), &[])]
+    })]);
+    let mut miner = MineOrchestrator::with_local_engine(
+        qsuite_data_engine::DataEngine::new(data.clone()),
+        &store,
+        config.clone(),
+        raw.clone(),
+        stop,
+    )
+    .with_mining_arena_id(arena.id);
+    let summary = miner
+        .run(&provider, Some(run.id), Some(&mut on_round))
+        .unwrap();
+
+    assert_eq!(summary.stop_reason, "stop_requested");
+    assert_eq!(summary.rounds_completed, 1);
+    assert_eq!(summary.total_generated, 8);
+    assert_eq!(observed_round, Some((8, 10)));
+    assert_eq!(
+        provider.prompts.borrow().len(),
+        0,
+        "output_tokens limit reached on resumed round must block round 2 LLM request"
+    );
+    assert_eq!(store.list_mining_attempts(run.id).unwrap().len(), 8);
+
+    // Scenario 3: Stale inflated summary total_generated = 4 while actual attempts = 2
+    // must NOT stop early when max_candidates = 4.
+    let mut cfg4 = MineConfig::parse_toml(CONFIG).unwrap();
+    cfg4.budget.max_rounds = 10;
+    cfg4.budget.max_candidates = Some(4);
+    let raw4 = toml::to_string(&cfg4).unwrap();
+    let p_init = MockProvider::new(vec![json!({
+        "candidates": [
+            candidate(&expr("ts_ret(close, 1)"), &[]),
+            candidate(&expr("ts_ret(close, 2)"), &[])
+        ]
+    })]);
+    let stop_after_r1 = Arc::new(AtomicBool::new(false));
+    let stop_r1_cb = stop_after_r1.clone();
+    let mut stop_cb = |_: &RoundSummary| stop_r1_cb.store(true, Ordering::Relaxed);
+    let mut m_init = MineOrchestrator::with_local_engine(
+        qsuite_data_engine::DataEngine::new(data.clone()),
+        &store,
+        cfg4.clone(),
+        raw4.clone(),
+        stop_after_r1,
+    )
+    .with_mining_arena_id(arena.id);
+    let init = m_init.run(&p_init, None, Some(&mut stop_cb)).unwrap();
+    assert_eq!(init.total_generated, 2);
+
+    // Inflate mining_runs.total_generated to 4 while only 2 attempts exist in mining_attempts.
+    store
+        .update_mining_run(UpdateMiningRunInput {
+            run_id: init.run_id,
+            status: MiningRunStatus::Stopped,
+            rounds_completed: 1,
+            total_generated: 4,
+            total_accepted: 0,
+            prompt_tokens: 10,
+            completion_tokens: 5,
+        })
+        .unwrap();
+
+    let p_r2 = MockProvider::new(vec![json!({
+        "candidates": [
+            candidate(&expr("ts_ret(close, 3)"), &[]),
+            candidate(&expr("ts_ret(close, 4)"), &[])
+        ]
+    })]);
+    let mut m_r2 = MineOrchestrator::with_local_engine(
+        qsuite_data_engine::DataEngine::new(data),
+        &store,
+        cfg4,
+        raw4,
+        Arc::new(AtomicBool::new(false)),
+    )
+    .with_mining_arena_id(arena.id);
+    let resumed4 = m_r2.run(&p_r2, Some(init.run_id), None).unwrap();
+    assert_eq!(resumed4.stop_reason, "max_candidates_reached");
+    assert_eq!(resumed4.rounds_completed, 2);
+    assert_eq!(resumed4.total_generated, 4);
+    assert_eq!(
+        p_r2.prompts.borrow().len(),
+        1,
+        "stale inflated total_generated=4 with only 2 persisted attempts must continue to round 2"
+    );
+    assert_eq!(store.list_mining_attempts(init.run_id).unwrap().len(), 4);
+}
+
+#[test]
+fn qa_crypto_execution_enters_generation_loop_with_btcusdt_benchmark() {
+    let tmp = Temp::new();
+    let data = fixture(&tmp.0.join("data"));
+    let store = FactorService::open_pool_default(tmp.0.join("factors.db")).unwrap();
+    let crypto_arena = store
+        .create_mining_arena(CreateMiningArenaInput {
+            market: "crypto",
+            bar_interval: "1h",
+            fee_bps: 5.0,
+            name: "qa_crypto_exec",
+            description: "btc perp",
+            universe: "BTCUSDT-PERP.BINANCE",
+            benchmark: "BTCUSDT.BINANCE",
+            min_list_days: 0,
+            neutralize: "none",
+            exec_price: "open",
+            start_date: "2023-01-01",
+            end_date: "2023-12-31",
+        })
+        .unwrap();
+
+    let raw = r#"
+[llm]
+endpoint = "http://localhost"
+model = "mock"
+[eval]
+start_date = "2023-01-01"
+end_date = "2023-12-31"
+universe = "BTCUSDT-PERP.BINANCE"
+benchmark = "BTCUSDT.BINANCE"
+min_list_days = 0
+neutralize = "none"
+exec_price = "open"
+[budget]
+max_rounds = 1
+max_candidates = 2
+"#;
+    let config = MineConfig::deserialize_toml(raw).unwrap();
+    // Return syntax-rejected candidate so precheck runs in Crypto market and orchestrator
+    // reaches generation + persistence without failing on A-share SecurityId benchmark parsing.
+    let provider = MockProvider::new(vec![json!({
+        "candidates": [candidate("[steps]\noutput = 'not_a_field + 1'", &[])]
+    })]);
+    let mut miner = MineOrchestrator::with_local_engine(
+        qsuite_data_engine::DataEngine::new(data),
+        &store,
+        config,
+        raw.into(),
+        Arc::new(AtomicBool::new(false)),
+    )
+    .with_mining_arena_id(crypto_arena.id);
+    let summary = miner.run(&provider, None, None).unwrap();
+    assert_eq!(summary.status, MiningRunStatus::Completed);
+    assert_eq!(summary.rounds_completed, 1);
+    assert_eq!(
+        provider.prompts.borrow().len(),
+        1,
+        "crypto arena execution must reach LLM provider instead of failing on BTCUSDT.BINANCE"
+    );
+    assert_eq!(store.list_mining_attempts(summary.run_id).unwrap().len(), 1);
+}

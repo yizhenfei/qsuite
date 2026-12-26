@@ -2797,14 +2797,20 @@ fn llm_mine_cli_commands() {
         );
     }
 
-    // NaN rejected at CLI parsing level by Option<serde_json::Number>
-    let (err_nan, _) = m.execute(
-        m.cli("llm-mine propose --arena r1 --topic x --max-turnover NaN"),
-        vec![],
-        "secret",
-        false,
-    );
-    assert!(!err_nan.to_string().is_empty());
+    // NaN and overflowing float (1e999) rejected at CLI parse time (exit code 2, zero HTTP calls)
+    for bad_float in ["NaN", "1e999", "-1e999"] {
+        let out = m
+            .cli(&format!(
+                "llm-mine propose --arena r1 --topic x --max-turnover {bad_float}"
+            ))
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "expected clap exit code 2 for --max-turnover {bad_float}"
+        );
+    }
 
     // list, show, cancel, approve, reject
     let (listed, _) = m.run(
@@ -3113,4 +3119,68 @@ fn llm_mine_wait_retries_502_503_504_and_keeps_stdout_clean_json() {
             .contains("task_id=902"),
         "{fail_json}"
     );
+
+    // Pre-approval rejected/cancelled proposals must NOT fabricate task_id from proposal_id.
+    for (status, reply_body, expected_code) in [
+        (
+            "rejected",
+            r#"{"id":90,"status":"rejected","review_note":"out of budget"}"#,
+            "proposal_rejected",
+        ),
+        (
+            "cancelled",
+            r#"{"id":91,"status":"cancelled"}"#,
+            "task_cancelled",
+        ),
+    ] {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let u = format!("http://{}", l.local_addr().unwrap());
+        fs::write(
+            dir.path().join("client.toml"),
+            format!("default_profile='p'\n[profiles.p]\nurl='{u}'\ntoken='secret'\n"),
+        )
+        .unwrap();
+        let body = reply_body.to_owned();
+        let srv = thread::spawn(move || {
+            let (mut sock, _) = l.accept().unwrap();
+            let mut reader = BufReader::new(sock.try_clone().unwrap());
+            let mut line = String::new();
+            let _ = reader.read_line(&mut line);
+            loop {
+                let mut h = String::new();
+                if reader.read_line(&mut h).unwrap_or(0) == 0 || h == "\r\n" {
+                    break;
+                }
+            }
+            let _ = write!(
+                sock,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+        });
+        let pid_str = if status == "rejected" { "90" } else { "91" };
+        let res = Command::new(env!("CARGO_BIN_EXE_qsuite"))
+            .current_dir(dir.path())
+            .env("QSUITE_CLIENT_CONFIG", dir.path().join("client.toml"))
+            .env("NO_PROXY", "*")
+            .env("no_proxy", "*")
+            .args(["--json", "llm-mine", "wait", pid_str, "--interval", "1"])
+            .output()
+            .unwrap();
+        srv.join().unwrap();
+        assert!(!res.status.success());
+        let env: Value = serde_json::from_slice(&res.stdout).unwrap();
+        assert_eq!(env["error"]["code"], expected_code);
+        assert!(
+            env["error"].get("task_id").is_none() || env["error"]["task_id"].is_null(),
+            "pre-approval {status} must omit task_id: {env}"
+        );
+        assert!(
+            env["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains(&format!("proposal #{pid_str}")),
+            "{env}"
+        );
+    }
 }
