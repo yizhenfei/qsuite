@@ -287,6 +287,13 @@ pub const FACTOR_MIGRATIONS: &[Migration] = &[
         name: "factor_gru_segment_models",
         sql: include_str!("schema_v34.sql"),
     },
+    Migration {
+        disable_foreign_keys: true,
+        namespace: NAMESPACE,
+        version: 35,
+        name: "factor_eval_tasks_allow_linear",
+        sql: include_str!("schema_v35.sql"),
+    },
 ];
 
 fn needs_backfill(conn: &Connection) -> Result<bool> {
@@ -391,6 +398,9 @@ pub fn migrate_factor_schema(conn: &mut Connection) -> Result<()> {
                 restore_jobs_v19_views_if_present_in(tx)?;
                 qsuite_storage::tasks::verify_foreign_keys_in(tx)?;
             }
+            if migration.version == 35 {
+                qsuite_storage::tasks::verify_foreign_keys_in(tx)?;
+            }
             Ok(())
         },
     )?;
@@ -469,6 +479,9 @@ pub fn migrate_factor_namespace_with_paths(
             if migration.version == 31 {
                 migrate_v31::apply(tx)?;
                 restore_jobs_v19_views_if_present_in(tx)?;
+                qsuite_storage::tasks::verify_foreign_keys_in(tx)?;
+            }
+            if migration.version == 35 {
                 qsuite_storage::tasks::verify_foreign_keys_in(tx)?;
             }
             Ok(())
