@@ -302,11 +302,14 @@ impl BacktestStore {
                 None => None,
             }
         } else {
-            if request.phase.is_some()
-                && let Some(label) = name
+            if let Some(label) = name
                 && name_occupied(label)?
             {
-                return Err(Error::Conflict(format!("相位名称 {label} 已占用")));
+                return Err(if request.phase.is_some() {
+                    Error::Conflict(format!("相位名称 {label} 已占用"))
+                } else {
+                    Error::DuplicateName(label.to_owned())
+                });
             }
             name.map(str::to_owned)
         };

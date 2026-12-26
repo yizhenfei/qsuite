@@ -1013,3 +1013,71 @@ fn v9_to_v10_holdout_replay_lineage_enforces_uniqueness_name_disambiguation_and_
     assert!(!detail.holdout.equity_curve.is_empty());
     assert!(!detail.upstream.equity_curve.is_empty());
 }
+
+#[test]
+fn rejects_duplicate_named_backtest_tasks_upfront() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("dup_names.db");
+    let db = BacktestStore::open_cli(&path).unwrap();
+    let s = db.create_strategy(&draft()).unwrap();
+    let b = build(&db, s.strategy.id);
+    let req = BacktestTaskRequest::default();
+    let phase_req = BacktestTaskRequest {
+        phase: Some(BacktestPhase {
+            group_id: "g-dup".into(),
+            group_name: Some("dup-grp".into()),
+            manifest_id: "m1".into(),
+            offset: 0,
+            count: 2,
+        }),
+        ..BacktestTaskRequest::default()
+    };
+
+    let set_status = |task_id: i64, status: &str| {
+        let conn = Connection::open(&path).unwrap();
+        conn.execute(
+            "UPDATE tasks SET status=?1 WHERE task_id=?2",
+            rusqlite::params![status, task_id],
+        )
+        .unwrap();
+    };
+
+    // Unnamed non-phase tasks are allowed concurrently.
+    db.create_backtest_task(1, 1, None, b.strategy_id, b.id, &req)
+        .unwrap();
+    db.create_backtest_task(1, 1, None, b.strategy_id, b.id, &req)
+        .unwrap();
+
+    // Active non-phase named task rejects duplicate non-phase and phase submissions upfront.
+    let first = db
+        .create_backtest_task(1, 1, Some("m4_t2_if50_100m"), b.strategy_id, b.id, &req)
+        .unwrap();
+    assert!(matches!(
+        db.create_backtest_task(1, 1, Some("m4_t2_if50_100m"), b.strategy_id, b.id, &req),
+        Err(BacktestStoreError::DuplicateName(name)) if name == "m4_t2_if50_100m"
+    ));
+    assert!(matches!(
+        db.create_backtest_task(1, 1, Some("m4_t2_if50_100m"), b.strategy_id, b.id, &phase_req),
+        Err(BacktestStoreError::Conflict(msg)) if msg.contains("相位名称 m4_t2_if50_100m")
+    ));
+
+    // Failed or cancelled task releases the name for reuse.
+    set_status(first.id, "failed");
+    let retried = db
+        .create_backtest_task(1, 1, Some("m4_t2_if50_100m"), b.strategy_id, b.id, &req)
+        .unwrap();
+    set_status(retried.id, "cancelled");
+    let final_task = db
+        .create_backtest_task(1, 1, Some("m4_t2_if50_100m"), b.strategy_id, b.id, &req)
+        .unwrap();
+
+    // Completed run in backtest_runs permanently occupies the name.
+    set_status(final_task.id, "running");
+    db.save_and_complete_backtest_task(final_task.id, "sha_dup", result())
+        .unwrap();
+    set_status(final_task.id, "completed");
+    assert!(matches!(
+        db.create_backtest_task(1, 1, Some("m4_t2_if50_100m"), b.strategy_id, b.id, &req),
+        Err(BacktestStoreError::DuplicateName(name)) if name == "m4_t2_if50_100m"
+    ));
+}
