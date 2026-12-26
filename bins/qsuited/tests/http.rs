@@ -7476,3 +7476,244 @@ async fn factor_set_neutralize_enum_validation_and_override_semantics() {
     )
     .await;
 }
+
+#[tokio::test]
+async fn factor_field_groups_and_factor_set_quotas_http_end_to_end() {
+    let (_dir, m, r) = fixture(None);
+
+    // 1. /api/capabilities exposes field_group on every builtin field.
+    let caps = api(&r, Method::GET, "/api/capabilities", None, StatusCode::OK).await;
+    let fields = caps["factor_dsl"]["builtin_fields"].as_array().unwrap();
+    let id_vol_field = fields.iter().find(|f| f["name"] == "id_vol").unwrap();
+    assert_eq!(id_vol_field["field_group"], "intraday");
+    let close_field = fields.iter().find(|f| f["name"] == "close").unwrap();
+    assert_eq!(close_field["field_group"], "ohlcv");
+
+    // 2. /api/factors/check returns field_groups.
+    let checked = api(
+        &r,
+        Method::POST,
+        "/api/factors/check",
+        Some(json!({
+            "toml": "[steps]\noutput = 'id_ret_first30m + ts_ret(close, 5)'"
+        })),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(checked["field_groups"], json!(["ohlcv", "intraday"]));
+
+    // 3. Create study & un-curated factors (manual + llm across ohlcv, intraday, fundamental).
+    let study_body = api(
+        &r,
+        Method::POST,
+        "/api/studies",
+        Some(json!({
+            "name": "fg_http_e2e",
+            "universe": "all-stock",
+            "benchmark": "000300.SH",
+            "min_list_days": 0,
+            "neutralize": "none",
+            "exec_price": "open",
+            "segments": [{"name": "seg1", "start_date": "2020-01-02", "end_date": "2024-12-31"}],
+            "phases": [{"phase_kind": "factor_screening", "segment_seq": 1}]
+        })),
+        StatusCode::CREATED,
+    )
+    .await;
+    let study_id = study_body["id"].as_i64().unwrap();
+
+    let svc = FactorService::from_pool(m.db_pool().clone());
+    let arena = svc
+        .create_mining_arena(qsuite_factor_service::CreateMiningArenaInput {
+            market: "cn_a",
+            name: "arena_fg_http",
+            description: "",
+            universe: "all-stock",
+            benchmark: "000300.SH",
+            min_list_days: 0,
+            neutralize: "none",
+            exec_price: "open",
+            start_date: "2020-01-02",
+            end_date: "2024-12-31",
+            bar_interval: "1d",
+            fee_bps: 0.0,
+        })
+        .unwrap();
+
+    let mk = |expr: &str, mined: bool, fitness: f64| -> i64 {
+        let compiled = qsuite_factor::compile_expr(
+            qsuite_core::MarketDomain::CnA,
+            &format!("[steps]\noutput = '{expr}'"),
+        )
+        .unwrap();
+        let origin = if mined {
+            qsuite_factor_service::FactorCreateOrigin::Mined {
+                source: qsuite_factor_service::MinedFactorSource::Llm,
+                source_model: Some("test-model"),
+                arena_id: arena.id,
+            }
+        } else {
+            qsuite_factor_service::FactorCreateOrigin::Manual {
+                watermark: Some("2024-06-30".parse().unwrap()),
+            }
+        };
+        let qsuite_factor_service::CreateFactorOutcome::Created { factor } = svc
+            .create_factor(qsuite_factor_service::CreateFactorCmd {
+                market: qsuite_core::MarketDomain::CnA,
+                name: None,
+                description: None,
+                definition: qsuite_factor_service::FactorDefinition::Expr {
+                    checked: &compiled,
+                    parents: &[],
+                },
+                origin,
+                on_duplicate: qsuite_factor_service::DuplicatePolicy::RejectExisting,
+            })
+            .unwrap()
+        else {
+            panic!("expected new factor");
+        };
+        svc.attach_factor_to_study(
+            study_id,
+            factor.id,
+            qsuite_factor_service::StudyFactorOrigin::Manual,
+        )
+        .unwrap();
+        let detail_json = json!({
+            "yearly_breakdown": [],
+            "quantiles": null
+        })
+        .to_string();
+        m.db_pool()
+            .write_tx(|tx| {
+                tx.execute(
+                    "INSERT INTO factor_evals(factor_id,eval_config_hash,market,bar_interval,fee_bps,data_latest_date,start_date,end_date,trading_days,universe,benchmark,min_list_days,neutralize,exec_price,truncation,decay,booksize,ic_horizon,param_overrides_json,ic_periods,excess_pnl,total_excess_return,ann_excess_return,ann_raw_return,ir,fitness,max_drawdown,max_dd_days,win_days_ratio,avg_long_count,avg_pool_count,limit_up_blocked_count,limit_up_blocked_ratio,limit_down_blocked_count,suspended_blocked_count,detail_json,evaluated_at)
+                     VALUES(?1,'h_http_fg','cn_a','1d',0.0,'2024-12-31','2020-01-02','2024-12-31',200,'all-stock','000300.SH',0,'none','open',0.08,0,1.0,1,'{}',20,1,0.1,0.1,0.1,2.0,?2,0,0,0.5,10,100,0,0,0,0,?3,'2025-01-01T00:00:00Z')",
+                    rusqlite::params![factor.id, fitness, detail_json],
+                )?;
+                let eval_id = tx.last_insert_rowid();
+                tx.execute(
+                    "INSERT INTO study_segment_evals(study_id,factor_id,segment_seq,eval_id) VALUES(?1,?2,1,?3)",
+                    rusqlite::params![study_id, factor.id, eval_id],
+                )?;
+                tx.execute(
+                    "UPDATE study_factors SET status='accepted' WHERE study_id=?1 AND factor_id=?2",
+                    rusqlite::params![study_id, factor.id],
+                )?;
+                Ok::<_, rusqlite::Error>(())
+            })
+            .unwrap();
+        factor.id
+    };
+
+    let f_man = mk("close - open", false, 9.0);
+    let f_o1 = mk("high - low", true, 5.0);
+    let f_o2 = mk("close + open", true, 4.9);
+    let f_id1 = mk("id_vol + ts_ret(close, 5)", true, 4.0);
+    let f_id2 = mk("id_amihud", true, 3.8);
+    let f_fund = mk("fin_roe", true, 3.5);
+
+    // 4. GET /api/factors/{id} shows field_groups even when curation is null.
+    let shown = api(
+        &r,
+        Method::GET,
+        &format!("/api/factors/{f_id1}"),
+        None,
+        StatusCode::OK,
+    )
+    .await;
+    assert!(shown["curation"].is_null());
+    assert_eq!(
+        shown["factor"]["field_groups"],
+        json!(["ohlcv", "intraday"])
+    );
+
+    // 5. GET /api/factors?field_group=intraday filters accurately.
+    let listed = api(
+        &r,
+        Method::GET,
+        "/api/factors?market=cn_a&field_group=intraday",
+        None,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(listed["total"], 2);
+
+    // 6. Preview with exclude_sources + include_field_groups returns field_group_counts.
+    let preview = api(
+        &r,
+        Method::POST,
+        &format!("/api/studies/{study_id}/factor-sets/preview"),
+        Some(json!({
+            "exclude_sources": ["manual"],
+            "max_discovery_end_date": "2024-12-31",
+            "include_field_groups": ["intraday", "fundamental"]
+        })),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(preview["selected_count"], 3);
+    assert_eq!(preview["field_group_counts"]["intraday"], 2);
+    assert_eq!(preview["field_group_counts"]["fundamental"], 1);
+    assert_eq!(preview["field_group_counts"]["ohlcv"], 1);
+
+    // 7. Create factor-set with PM acceptance shape (exclude_sources, watermark, exact_orthogonal, max_factors, field_group_quotas).
+    let created = api(
+        &r,
+        Method::POST,
+        &format!("/api/studies/{study_id}/factor-sets"),
+        Some(json!({
+            "name": "pm_acceptance_quotas",
+            "source_kind": "derived",
+            "spec": {
+                "exclude_sources": ["manual"],
+                "max_discovery_end_date": "2024-12-31",
+                "exact_orthogonal": true,
+                "max_factors": 4,
+                "sort_by": "fitness",
+                "field_group_quotas": {
+                    "intraday": {"min": 2},
+                    "ohlcv": {"max_ratio": 0.5},
+                    "fundamental": {"min": 2}
+                }
+            }
+        })),
+        StatusCode::CREATED,
+    )
+    .await;
+    let fids: Vec<i64> = created["factor_ids"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_i64().unwrap())
+        .collect();
+    assert_eq!(fids.len(), 4);
+    assert!(!fids.contains(&f_man));
+    assert!(fids.contains(&f_id1));
+    assert!(fids.contains(&f_id2));
+    assert!(fids.contains(&f_fund));
+    assert!(fids.contains(&f_o1) && !fids.contains(&f_o2));
+    assert_eq!(created["field_group_counts"]["intraday"], 2);
+    assert_eq!(created["field_group_counts"]["ohlcv"], 2);
+    assert_eq!(created["field_group_counts"]["fundamental"], 1);
+    assert_eq!(
+        created["quota_shortfalls"],
+        json!([{"field_group": "fundamental", "required_min": 2, "actual_count": 1}])
+    );
+
+    // 8. Ratio without max_factors is rejected with 400.
+    api(
+        &r,
+        Method::POST,
+        &format!("/api/studies/{study_id}/factor-sets"),
+        Some(json!({
+            "name": "bad_ratio_no_cap",
+            "source_kind": "derived",
+            "spec": {
+                "field_group_quotas": {"intraday": {"min_ratio": 0.3}}
+            }
+        })),
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+}

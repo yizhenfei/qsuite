@@ -4825,7 +4825,7 @@ fn queued_factor_set_blocks_consumers_and_late_commits() {
         Err(FactorServiceError::Conflict(_))
     ));
     assert!(
-        !s.complete_factor_set_build(task, 0, queued.study_id, 1, id, &[(a, 0)], None)
+        !s.complete_factor_set_build(task, 0, queued.study_id, 1, id, &[(a, 0)], None, &[])
             .unwrap()
     );
 }
@@ -8126,7 +8126,7 @@ fn shard_checkpoint_persists_fences_epoch_preserves_progress_and_tracks_gc_blobs
 
 #[test]
 fn v27_experiment_assets_tags_archive_and_validate_link() {
-    assert_eq!(CURRENT_DB_VERSION, 35);
+    assert_eq!(CURRENT_DB_VERSION, 36);
     let f = Fixture::empty();
     let s = &f.store;
     let study = s
@@ -8426,6 +8426,7 @@ fn net_top5_excess_cost_ranking_and_legacy_eval_v3_deser() {
         factor_id: id,
         name: None,
         description: None,
+        field_groups: Vec::new(),
         ir: Some(1.0),
         fitness: Some(1.0),
         rank_ic_mean: None,
@@ -9453,6 +9454,8 @@ fn v1_v3_v5_rolling_factor_sets_segment_models_locks_and_v29_to_v30_migration() 
         effective_date: "2020-06-03".into(),
         eval_config_hash: "h0".into(),
         factor_ids: vec![f_before.id, f_wm.id],
+        field_group_counts: std::collections::BTreeMap::new(),
+        quota_shortfalls: Vec::new(),
         replaced_count: 0,
         jaccard_prev: None,
         created_at: String::new(),
@@ -9494,6 +9497,8 @@ fn v1_v3_v5_rolling_factor_sets_segment_models_locks_and_v29_to_v30_migration() 
         effective_date: "2024-01-02".into(),
         eval_config_hash: "h1".into(),
         factor_ids: vec![f_wm.id, f_after.id],
+        field_group_counts: std::collections::BTreeMap::new(),
+        quota_shortfalls: Vec::new(),
         replaced_count: 1,
         jaccard_prev: Some(1.0 / 3.0),
         created_at: String::new(),
@@ -9608,6 +9613,7 @@ fn v1_v3_v5_rolling_factor_sets_segment_models_locks_and_v29_to_v30_migration() 
             factor_id: 1,
             name: None,
             description: None,
+            field_groups: Vec::new(),
             ir: None,
             fitness: None,
             rank_ic_mean: None,
@@ -9633,6 +9639,7 @@ fn v1_v3_v5_rolling_factor_sets_segment_models_locks_and_v29_to_v30_migration() 
             factor_id: 2,
             name: None,
             description: None,
+            field_groups: Vec::new(),
             ir: None,
             fitness: None,
             rank_ic_mean: None,
@@ -10023,6 +10030,7 @@ fn incumbent_hygiene_checks_all_six_bounds_fail_closed_and_ignores_return_gates(
         factor_id: 1,
         name: None,
         description: None,
+        field_groups: Vec::new(),
         ir: Some(0.1),
         fitness: Some(0.1),
         rank_ic_mean: Some(0.001),
@@ -11488,6 +11496,7 @@ fn save_mined_factor_atomic_and_rejects_manual_origin() {
             expr_hash: checked.expr_hash.clone(),
             canonical_hash: Some(checked.canonical_hash.clone()),
             oriented_canonical_hash: Some(checked.oriented_canonical_hash.clone()),
+            field_groups: checked.field_groups.clone(),
             discovery_end_date: None,
             status: FactorStatus::Draft,
             status_note: None,
@@ -13297,6 +13306,9 @@ mod top5_screen {
              DROP TABLE factor_top5_screens;
              DROP INDEX IF EXISTS idx_factor_gru_seg_models_blob;
              DROP TABLE IF EXISTS factor_gru_segment_models;
+             ALTER TABLE factors DROP COLUMN field_groups_json;
+             ALTER TABLE study_factor_sets DROP COLUMN quota_shortfalls_json;
+             ALTER TABLE study_factor_set_slices DROP COLUMN quota_shortfalls_json;
              DELETE FROM schema_migrations WHERE namespace='factor' AND version>=32;",
         )
         .unwrap();
@@ -14475,7 +14487,10 @@ fn migration_v35_allows_linear_target_kind_preserving_rows_indexes_and_fks() {
              WHERE mining_arena_id IS NOT NULL;
          CREATE INDEX idx_factor_eval_tasks_study
              ON factor_eval_tasks(study_id, segment_seq, task_id DESC);
-         DELETE FROM schema_migrations WHERE namespace='factor' AND version=35;
+         ALTER TABLE factors DROP COLUMN field_groups_json;
+         ALTER TABLE study_factor_sets DROP COLUMN quota_shortfalls_json;
+         ALTER TABLE study_factor_set_slices DROP COLUMN quota_shortfalls_json;
+         DELETE FROM schema_migrations WHERE namespace='factor' AND version>=35;
          PRAGMA foreign_keys = ON;
          INSERT INTO mining_arenas(id,market,bar_interval,fee_bps,name,description,universe,benchmark,min_list_days,neutralize,exec_price,start_date,end_date,status,created_at,updated_at)
          VALUES(91,'cn_a','1d',0.0,'arena_v34','','all-stock','000300.SH',60,'sector','open','2020-01-01','2024-12-31','active','2026-01-01','2026-01-01');
@@ -14600,6 +14615,422 @@ fn migration_v35_allows_linear_target_kind_preserving_rows_indexes_and_fks() {
         )
         .unwrap();
     assert_eq!(remaining, 0);
+}
+
+#[test]
+fn v35_to_v36_migration_backfills_field_groups_and_skips_legacy() {
+    let f = Fixture::empty();
+    std::fs::create_dir_all(&f.dir).unwrap();
+    let db_path = f.dir.join("v35_upgrade.db");
+    let mut conn = Connection::open(&db_path).unwrap();
+    qsuite_storage::sqlite::migrate(&mut conn, "factor", &FACTOR_MIGRATIONS[..17]).unwrap();
+    qsuite_storage::tasks::migrate_task_schema(&mut conn).unwrap();
+    qsuite_storage::sqlite::migrate_with(
+        &mut conn,
+        "factor",
+        &FACTOR_MIGRATIONS[..35],
+        |tx, m| -> Result<(), FactorServiceError> {
+            match m.version {
+                18 => crate::store::convergence::converge_factor_tasks_in(tx, false)?,
+                20 => crate::store::upgrade_v20::upgrade_factor_v20_in(tx)?,
+                21 => crate::store::upgrade_v21::upgrade_factor_v21_in(tx)?,
+                23 => crate::store::migrate_v23::apply(tx)?,
+                31 => crate::store::migrate_v31::apply(tx)?,
+                _ => {}
+            }
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(factor_version(&conn), 35);
+
+    let toml_id = "[steps]\noutput = 'id_ret_first30m + ts_ret(close, 5)'";
+    let toml_ind = "[steps]\noutput = 'cs_ind_neutralize_industry(fin_roe)'";
+    let toml_shadow = "[steps]\nid_vol = 'close - open'\noutput = 'id_vol'";
+    let toml_crypto = "[steps]\noutput = 'funding_rate + taker_buy_ratio'";
+    let toml_legacy = "[steps]\noutput = 'nonexistent_legacy_field_xyz'";
+    for (id, market, kind, source, expr_toml, hash) in [
+        (1, "cn_a", "expr", "llm", Some(toml_id), "h_id"),
+        (2, "cn_a", "expr", "gp", Some(toml_ind), "h_ind"),
+        (3, "cn_a", "expr", "manual", Some(toml_shadow), "h_shadow"),
+        (4, "crypto", "expr", "llm", Some(toml_crypto), "h_crypto"),
+        (5, "cn_a", "expr", "manual", Some(toml_legacy), "h_legacy"),
+        (6, "cn_a", "lgbm", "combine", None, "h_lgbm"),
+    ] {
+        let canon = expr_toml.map(|_| hash);
+        conn.execute(
+            "INSERT INTO factors(id, market, kind, source, expr_toml, expr_hash, canonical_hash, oriented_canonical_hash, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7, '2025-01-01T00:00:00Z', '2025-01-01T00:00:00Z')",
+            rusqlite::params![id, market, kind, source, expr_toml, hash, canon],
+        )
+        .unwrap();
+    }
+
+    migrate_factor_schema(&mut conn).unwrap();
+    assert_eq!(factor_version(&conn), CURRENT_DB_VERSION);
+    assert_eq!(CURRENT_DB_VERSION, 36);
+
+    let raw_col = |id: i64| -> Option<String> {
+        conn.query_row(
+            "SELECT field_groups_json FROM factors WHERE id = ?1",
+            [id],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+    assert_eq!(raw_col(1).as_deref(), Some(r#"["ohlcv","intraday"]"#));
+    assert_eq!(raw_col(2).as_deref(), Some(r#"["industry","fundamental"]"#));
+    assert_eq!(raw_col(3).as_deref(), Some(r#"["ohlcv"]"#));
+    assert_eq!(
+        raw_col(4).as_deref(),
+        Some(r#"["crypto_orderflow","crypto_perp"]"#)
+    );
+    assert_eq!(raw_col(5), None);
+    assert_eq!(raw_col(6), None);
+    drop(conn);
+
+    let svc = FactorService::open_pool_default(&db_path).unwrap();
+    assert_eq!(
+        svc.get_global_factor("1").unwrap().field_groups,
+        vec![FieldGroup::Ohlcv, FieldGroup::Intraday]
+    );
+    assert_eq!(
+        svc.get_global_factor("2").unwrap().field_groups,
+        vec![FieldGroup::Industry, FieldGroup::Fundamental]
+    );
+    assert!(svc.get_global_factor("5").unwrap().field_groups.is_empty());
+    assert!(svc.get_global_factor("6").unwrap().field_groups.is_empty());
+}
+
+fn create_accepted_exact(store: &FactorService, name: &str, expr: &str) -> i64 {
+    let toml = format!("[steps]\noutput = '{expr}'\n");
+    let factor = store
+        .test_create_factor(CreateFactorInput {
+            name: Some(name),
+            expr_toml: &toml,
+            description: None,
+            parents: &[],
+            source: FactorSource::Manual,
+            source_model: None,
+        })
+        .unwrap();
+    store
+        .save_factor_eval(name, &report(&factor, "stocks"))
+        .unwrap();
+    status(store, name, FactorStatus::Accepted).unwrap().id
+}
+
+#[test]
+fn factor_field_groups_register_and_list_filter_without_curation() {
+    let f = Fixture::new();
+    let s = &f.store;
+    let study = s.resolve_study(None).unwrap();
+    let f_ohlcv = create_accepted_exact(s, "fg_ohlcv", "close - open");
+    let f_id_mix = create_accepted_exact(s, "fg_id_mix", "id_ret_first30m + ts_ret(close, 5)");
+    let f_id_pure = create_accepted_exact(s, "fg_id_pure", "id_amihud");
+    let f_fund = create_accepted_exact(s, "fg_fund", "cs_ind_neutralize_subindustry(fin_roe)");
+    let f_own = create_accepted_exact(s, "fg_own", "where(is_soe, cs_rank(close), 0.0)");
+
+    // Never ran curation -> curation is None, yet factor.field_groups is populated.
+    let detail = s
+        .get_global_factor_full_detail(&f_id_mix.to_string())
+        .unwrap();
+    assert!(detail.curation.is_none());
+    assert_eq!(
+        detail.factor.field_groups,
+        vec![FieldGroup::Ohlcv, FieldGroup::Intraday]
+    );
+
+    // Global list filter by field_group.
+    let global_id = s
+        .list_global_factors_page(&ListFactorsQuery {
+            market: Some("cn_a".into()),
+            field_group: Some(FieldGroup::Intraday),
+            ..Default::default()
+        })
+        .unwrap();
+    let global_ids: Vec<i64> = global_id.items.iter().map(|i| i.factor.id).collect();
+    assert_eq!(global_id.total, 2);
+    assert!(global_ids.contains(&f_id_mix));
+    assert!(global_ids.contains(&f_id_pure));
+    assert!(!global_ids.contains(&f_ohlcv));
+
+    // Study-scoped list filter by field_group.
+    let study_ind = s
+        .list_factors_page(&ListFactorsQuery {
+            study_id: Some(study.id),
+            field_group: Some(FieldGroup::Industry),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(study_ind.total, 1);
+    assert_eq!(study_ind.items[0].factor.id, f_fund);
+
+    let study_own = s
+        .list_factors_page(&ListFactorsQuery {
+            study_id: Some(study.id),
+            field_group: Some(FieldGroup::Ownership),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(study_own.total, 1);
+    assert_eq!(study_own.items[0].factor.id, f_own);
+}
+
+#[test]
+fn factor_set_field_group_filter_and_quota_validation_and_compat() {
+    // Backward compatibility: historical spec_json without new fields round-trips identically.
+    let legacy_json = r#"{"accepted_only":true,"max_factors":10,"exact_orthogonal":true}"#;
+    let parsed: FactorSetFilterSpec = serde_json::from_str(legacy_json).unwrap();
+    assert!(parsed.include_field_groups.is_empty());
+    assert!(parsed.exclude_field_groups.is_empty());
+    assert!(parsed.field_group_quotas.is_empty());
+    let serialized = serde_json::to_value(&parsed).unwrap();
+    assert!(serialized.get("include_field_groups").is_none());
+    assert!(serialized.get("exclude_field_groups").is_none());
+    assert!(serialized.get("field_group_quotas").is_none());
+
+    // Unknown field inside FieldGroupQuota is rejected.
+    assert!(
+        serde_json::from_str::<FactorSetFilterSpec>(
+            r#"{"max_factors":10,"field_group_quotas":{"intraday":{"min":2,"bogus":1}}}"#
+        )
+        .is_err()
+    );
+
+    let f = Fixture::new();
+    let s = &f.store;
+    let f_id1 = create_accepted_exact(s, "qval_id1", "id_vol + ts_ret(close, 5)");
+    let f_id2 = create_accepted_exact(s, "qval_id2", "id_amihud + ts_ret(open, 5)");
+    let f_fund = create_accepted_exact(s, "qval_fund", "fin_roe");
+
+    let bad_specs = [
+        // 1. Overlapping include & exclude field groups.
+        serde_json::json!({
+            "include_field_groups": ["intraday"],
+            "exclude_field_groups": ["intraday"]
+        }),
+        // 2. Empty quota entry.
+        serde_json::json!({
+            "max_factors": 10,
+            "field_group_quotas": {"intraday": {}}
+        }),
+        // 3. Ratio out of [0, 1].
+        serde_json::json!({
+            "max_factors": 10,
+            "field_group_quotas": {"intraday": {"min_ratio": 1.2}}
+        }),
+        serde_json::json!({
+            "max_factors": 10,
+            "field_group_quotas": {"intraday": {"max_ratio": -0.1}}
+        }),
+        // 4. Ratio without max_factors.
+        serde_json::json!({
+            "field_group_quotas": {"intraday": {"min_ratio": 0.2}}
+        }),
+        serde_json::json!({
+            "field_group_quotas": {"intraday": {"max_ratio": 0.5}}
+        }),
+        // 5. eff_min > eff_max (integer + ratio combination: ceil(0.6*10)=6 > floor(0.4*10)=4).
+        serde_json::json!({
+            "max_factors": 10,
+            "field_group_quotas": {"intraday": {"min": 5, "max": 4}}
+        }),
+        serde_json::json!({
+            "max_factors": 10,
+            "field_group_quotas": {"intraday": {"min_ratio": 0.6, "max_ratio": 0.4}}
+        }),
+        // 6. Single group eff_min > max_factors.
+        serde_json::json!({
+            "max_factors": 4,
+            "field_group_quotas": {"intraday": {"min": 5}}
+        }),
+        // 7. Excluded group with eff_min > 0.
+        serde_json::json!({
+            "max_factors": 10,
+            "exclude_field_groups": ["fundamental"],
+            "field_group_quotas": {"fundamental": {"min": 1}}
+        }),
+        // 8. include_ids violates exclude_field_groups.
+        serde_json::json!({
+            "exclude_field_groups": ["fundamental"],
+            "include_ids": [f_fund]
+        }),
+        // 9. include_ids violates include_field_groups.
+        serde_json::json!({
+            "include_field_groups": ["intraday"],
+            "include_ids": [f_fund]
+        }),
+        // 10. include_ids exceeds eff_max.
+        serde_json::json!({
+            "max_factors": 5,
+            "include_ids": [f_id1, f_id2],
+            "field_group_quotas": {"intraday": {"max": 1}}
+        }),
+    ];
+    for (idx, bad) in bad_specs.into_iter().enumerate() {
+        let spec: FactorSetFilterSpec = serde_json::from_value(bad).unwrap();
+        let err = s.preview_study_factor_set(None, &spec);
+        assert!(
+            matches!(err, Err(FactorServiceError::InvalidInput(_))),
+            "case #{idx} expected InvalidInput, got {err:?}"
+        );
+    }
+
+    // Multi-label: sum(eff_min) > max_factors IS VALID (ohlcv.min=3 + intraday.min=3 = 6 > cap=4).
+    let overlap_spec: FactorSetFilterSpec = serde_json::from_value(serde_json::json!({
+        "max_factors": 4,
+        "field_group_quotas": {
+            "ohlcv": {"min": 3},
+            "intraday": {"min": 3}
+        }
+    }))
+    .unwrap();
+    let preview = s.preview_study_factor_set(None, &overlap_spec).unwrap();
+    assert_eq!(preview.selected_count, 3);
+    assert_eq!(
+        preview.field_group_counts.get(&FieldGroup::Intraday),
+        Some(&2)
+    );
+    assert_eq!(preview.field_group_counts.get(&FieldGroup::Ohlcv), Some(&2));
+    assert_eq!(
+        preview.field_group_counts.get(&FieldGroup::Fundamental),
+        Some(&1)
+    );
+}
+
+#[test]
+fn factor_set_preview_and_static_direct_quotas_multilabel_and_shortfalls() {
+    let f = Fixture::new();
+    let s = &f.store;
+    let study = s.resolve_study(None).unwrap();
+    let db = Connection::open(f.dir.join("factors.db")).unwrap();
+    let create_with_fitness = |name: &str, expr: &str, fitness: f64| -> i64 {
+        let id = create_accepted_exact(s, name, expr);
+        db.execute(
+            "UPDATE factor_evals SET fitness = ?1 WHERE factor_id = ?2",
+            rusqlite::params![fitness, id],
+        )
+        .unwrap();
+        id
+    };
+
+    // High-fitness pure ohlcv factors (would dominate without quotas).
+    let o1 = create_with_fitness("s_o1", "close - open", 5.0);
+    let o2 = create_with_fitness("s_o2", "high - low", 4.9);
+    let o3 = create_with_fitness("s_o3", "close + high", 4.8);
+    // Multi-label ohlcv + intraday factors.
+    let oi1 = create_with_fitness("s_oi1", "id_vol + ts_ret(close, 5)", 4.0);
+    let oi2 = create_with_fitness("s_oi2", "id_amihud + ts_ret(open, 5)", 3.9);
+    // Pure intraday factor.
+    let i1 = create_with_fitness("s_i1", "id_path_efficiency", 3.5);
+    // Fundamental factor (only 1 exists).
+    let fund1 = create_with_fitness("s_fund1", "fin_roe", 3.0);
+
+    // 1. Preview ANY include + exclude priority.
+    let prev = s
+        .preview_study_factor_set(
+            None,
+            &serde_json::from_value(serde_json::json!({
+                "include_field_groups": ["intraday", "fundamental"],
+                "exclude_field_groups": ["ohlcv"]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    let prev_ids: Vec<i64> = prev.items.iter().map(|i| i.factor_id).collect();
+    assert_eq!(prev_ids, vec![i1, fund1]);
+    assert_eq!(prev.field_group_counts.get(&FieldGroup::Intraday), Some(&1));
+    assert_eq!(
+        prev.field_group_counts.get(&FieldGroup::Fundamental),
+        Some(&1)
+    );
+    assert!(!prev.field_group_counts.contains_key(&FieldGroup::Ohlcv));
+
+    // 2. Static direct create with multi-label overlap + ratio bounds:
+    //    intraday: min=2, min_ratio=0.6 -> max(2, ceil(2.4))=3, max_ratio=0.75 -> floor(3.0)=3
+    //    ohlcv: min_ratio=0.25 -> ceil(1.0)=1, max=3
+    //    Trace: rem=4 <= def=4: o1 admitted (ohlcv=1, rem=3, def=3) -> o2/o3 skipped (ohlcv met)
+    //    -> oi1 admitted (ohlcv=2, intraday=1, rem=2, def=2)
+    //    -> oi2 admitted (ohlcv=3, intraday=2, rem=1, def=1)
+    //    -> i1 admitted (intraday=3, rem=0, def=0). Total counts: ohlcv=3, intraday=3 (sum=6 > cap=4)!
+    let balanced = s
+        .create_study_factor_set(
+            None,
+            &serde_json::from_value(serde_json::json!({
+                "name": "balanced-multilabel",
+                "source_kind": "derived",
+                "spec": {
+                    "exact_orthogonal": false,
+                    "max_factors": 4,
+                    "sort_by": "fitness",
+                    "field_group_quotas": {
+                        "intraday": {"min": 2, "min_ratio": 0.6, "max_ratio": 0.75},
+                        "ohlcv": {"min_ratio": 0.25, "max": 3}
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    assert_eq!(balanced.set.status, FactorSetStatus::Ready);
+    assert_eq!(balanced.factor_ids, vec![o1, oi1, oi2, i1]);
+    assert!(balanced.quota_shortfalls.is_empty());
+    assert_eq!(
+        balanced.field_group_counts.get(&FieldGroup::Intraday),
+        Some(&3)
+    );
+    assert_eq!(
+        balanced.field_group_counts.get(&FieldGroup::Ohlcv),
+        Some(&3)
+    );
+
+    // 3. Infeasible min (fundamental.min = 3 when only 1 exists) -> Best-Effort backfill fills to 4 + persists shortfall.
+    let best_effort = s
+        .create_study_factor_set(
+            None,
+            &serde_json::from_value(serde_json::json!({
+                "name": "best-effort-shortfall",
+                "source_kind": "derived",
+                "spec": {
+                    "exact_orthogonal": false,
+                    "max_factors": 4,
+                    "sort_by": "fitness",
+                    "field_group_quotas": {
+                        "fundamental": {"min": 3},
+                        "ohlcv": {"max": 3}
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    assert_eq!(best_effort.factor_ids.len(), 4);
+    assert!(best_effort.factor_ids.contains(&fund1));
+    assert_eq!(
+        best_effort.quota_shortfalls,
+        vec![FieldGroupQuotaShortfall {
+            field_group: FieldGroup::Fundamental,
+            required_min: 3,
+            actual_count: 1,
+        }]
+    );
+    // Re-read from DB to verify quota_shortfalls_json persisted properly.
+    let reloaded = s
+        .get_study_factor_set(Some(&study.id.to_string()), best_effort.set.id)
+        .unwrap();
+    assert_eq!(reloaded.quota_shortfalls, best_effort.quota_shortfalls);
+    assert_eq!(
+        reloaded.field_group_counts.get(&FieldGroup::Fundamental),
+        Some(&1)
+    );
+    assert_eq!(
+        reloaded.field_group_counts.get(&FieldGroup::Ohlcv),
+        Some(&3)
+    );
+    // Unused identifiers guard.
+    assert_ne!(o2, o3);
+    assert_ne!(oi2, i1);
 }
 
 #[test]
@@ -14787,6 +15218,7 @@ fn factor_set_neutralize_same_mode_static_override_guard_and_fingerprint_scope()
             pit_set.set.id,
             &[(fac.id, 0)],
             Some("pit_market_eval_hash"),
+            &[],
         )
         .unwrap()
     );

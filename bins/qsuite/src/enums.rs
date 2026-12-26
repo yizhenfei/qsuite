@@ -54,6 +54,22 @@ cli_enum!(FactorSourceArg {
     Gp => "gp",
 });
 
+cli_enum!(FieldGroupArg {
+    Ohlcv => "ohlcv",
+    Benchmark => "benchmark",
+    Industry => "industry",
+    CapValuation => "cap_valuation",
+    Fundamental => "fundamental",
+    FlowMargin => "flow_margin",
+    Intraday => "intraday",
+    Ownership => "ownership",
+    Event => "event",
+    Etf => "etf",
+    CryptoOrderflow => "crypto_orderflow",
+    CryptoPerp => "crypto_perp",
+    CryptoSentiment => "crypto_sentiment",
+});
+
 cli_enum!(FactorSortArg {
     Id => "id",
     Ir => "ir",
@@ -259,6 +275,8 @@ mod tests {
         assert_enum_all_matches_variants::<FactorStatusArg>(FactorStatusArg::ALL);
         assert_enum_all_matches_variants::<FactorSourceArg>(FactorSourceArg::ALL);
         assert!(FactorSourceArg::ALL.contains(&"gp"));
+        assert_enum_all_matches_variants::<FieldGroupArg>(FieldGroupArg::ALL);
+        assert_eq!(FieldGroupArg::ALL.len(), 13);
         assert_enum_all_matches_variants::<FactorSortArg>(FactorSortArg::ALL);
         assert_enum_all_matches_variants::<SortOrderArg>(SortOrderArg::ALL);
         assert_enum_all_matches_variants::<NeutralizeArg>(NeutralizeArg::ALL);

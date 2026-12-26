@@ -832,6 +832,11 @@ fn jobs_share_the_database_with_factor_and_backtest_stores() {
                     35,
                     qsuite_factor_service::FACTOR_MIGRATIONS[34].name
                 ),
+                (
+                    "factor",
+                    36,
+                    qsuite_factor_service::FACTOR_MIGRATIONS[35].name
+                ),
                 ("jobs", 1, "init_jobs"),
                 ("jobs", 2, "storage_alerts"),
                 ("jobs", 3, "llm_providers_and_models"),
@@ -3731,9 +3736,11 @@ fn v22_jobs_v18_full_upgrade_preserves_tasks_checkpoints_and_dual_track_gru() {
          ALTER TABLE studies DROP COLUMN ignore_discovery_watermark;
          ALTER TABLE studies DROP COLUMN holdout_policy;
          ALTER TABLE study_factor_sets DROP COLUMN eval_config_hash;
+         ALTER TABLE study_factor_sets DROP COLUMN quota_shortfalls_json;
          ALTER TABLE factor_combine_specs DROP COLUMN extra_factors_json;
          ALTER TABLE factor_combine_specs RENAME TO factor_lgbm_specs;
          ALTER TABLE factors DROP COLUMN discovery_end_date;
+         ALTER TABLE factors DROP COLUMN field_groups_json;
          ALTER TABLE factors ADD COLUMN is_composite INTEGER NOT NULL DEFAULT 0;
          ALTER TABLE study_seed_runs DROP COLUMN firewall_blocked_count;
          DROP INDEX IF EXISTS idx_study_combine_runs_study_archived;
@@ -4139,6 +4146,8 @@ fn v30_jobs_v19_to_v32_jobs_v20_arena_migration_lossless() {
          );
          DROP INDEX IF EXISTS idx_factor_gru_seg_models_blob;
          DROP TABLE IF EXISTS factor_gru_segment_models;
+         ALTER TABLE study_factor_sets DROP COLUMN quota_shortfalls_json;
+         ALTER TABLE study_factor_set_slices DROP COLUMN quota_shortfalls_json;
          DELETE FROM schema_migrations WHERE (namespace='factor' AND version>=31) OR (namespace='jobs' AND version>=20);
          PRAGMA foreign_keys = ON;",
     )

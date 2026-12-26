@@ -128,7 +128,7 @@ pub struct CheckedFactor {
     pub market: MarketDomain,
     pub expr_toml: String,
     pub asset_scope: AssetScope,
-    pub field_groups: Vec<&'static str>,
+    pub field_groups: Vec<FieldGroup>,
     pub oriented_canonical_hash: String,
     pub canonical_hash: String,
     pub rank_equiv_hash: String,
@@ -680,8 +680,8 @@ impl AssetScope {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Group {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum FieldGroup {
     Ohlcv,
     Benchmark,
     Industry,
@@ -697,8 +697,24 @@ enum Group {
     CryptoSentiment,
 }
 
-impl Group {
-    fn name(self) -> &'static str {
+impl FieldGroup {
+    pub const ALL: &[Self] = &[
+        Self::Ohlcv,
+        Self::Benchmark,
+        Self::Industry,
+        Self::CapValuation,
+        Self::Fundamental,
+        Self::FlowMargin,
+        Self::Intraday,
+        Self::Ownership,
+        Self::Event,
+        Self::Etf,
+        Self::CryptoOrderflow,
+        Self::CryptoPerp,
+        Self::CryptoSentiment,
+    ];
+
+    pub const fn as_str(self) -> &'static str {
         match self {
             Self::Ohlcv => "ohlcv",
             Self::Benchmark => "benchmark",
@@ -716,7 +732,7 @@ impl Group {
         }
     }
 
-    fn field(field: BuiltinField) -> Self {
+    pub const fn from_builtin_field(field: BuiltinField) -> Self {
         use BuiltinField::*;
         match field {
             BenchOpen | BenchClose | BenchAmount => Self::Benchmark,
@@ -751,6 +767,49 @@ impl Group {
     }
 }
 
+impl std::fmt::Display for FieldGroup {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for FieldGroup {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "ohlcv" => Ok(Self::Ohlcv),
+            "benchmark" => Ok(Self::Benchmark),
+            "industry" => Ok(Self::Industry),
+            "cap_valuation" => Ok(Self::CapValuation),
+            "fundamental" => Ok(Self::Fundamental),
+            "flow_margin" => Ok(Self::FlowMargin),
+            "intraday" => Ok(Self::Intraday),
+            "ownership" => Ok(Self::Ownership),
+            "event" => Ok(Self::Event),
+            "etf" => Ok(Self::Etf),
+            "crypto_orderflow" => Ok(Self::CryptoOrderflow),
+            "crypto_perp" => Ok(Self::CryptoPerp),
+            "crypto_sentiment" => Ok(Self::CryptoSentiment),
+            other => Err(format!("invalid FieldGroup: {other}")),
+        }
+    }
+}
+
+impl serde::Serialize for FieldGroup {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for FieldGroup {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        <String as serde::Deserialize>::deserialize(deserializer)?
+            .parse()
+            .map_err(serde::de::Error::custom)
+    }
+}
+
 fn industry(op: Op) -> bool {
     matches!(
         op,
@@ -762,30 +821,30 @@ fn scope(
     program: &Program,
     uses: &[usize],
     spec: &FactorSpec,
-) -> Result<(AssetScope, Vec<&'static str>), FactorError> {
+) -> Result<(AssetScope, Vec<FieldGroup>), FactorError> {
     let mut groups = std::collections::BTreeSet::new();
     for (node, &count) in program.nodes.iter().zip(uses) {
         if count == 0 {
             continue;
         }
         match node.instruction {
-            Instruction::Field(f) => groups.insert(Group::field(f)),
-            Instruction::Call(op, _) if industry(op) => groups.insert(Group::Industry),
+            Instruction::Field(f) => groups.insert(FieldGroup::from_builtin_field(f)),
+            Instruction::Call(op, _) if industry(op) => groups.insert(FieldGroup::Industry),
             _ => continue,
         };
     }
     let stock = groups.iter().any(|g| {
         !matches!(
             g,
-            Group::Ohlcv
-                | Group::Benchmark
-                | Group::Etf
-                | Group::CryptoOrderflow
-                | Group::CryptoPerp
-                | Group::CryptoSentiment
+            FieldGroup::Ohlcv
+                | FieldGroup::Benchmark
+                | FieldGroup::Etf
+                | FieldGroup::CryptoOrderflow
+                | FieldGroup::CryptoPerp
+                | FieldGroup::CryptoSentiment
         )
     });
-    let scope = match (stock, groups.contains(&Group::Etf)) {
+    let scope = match (stock, groups.contains(&FieldGroup::Etf)) {
         (true, true) => {
             return Err(FactorError::ty(
                 "output",
@@ -797,7 +856,7 @@ fn scope(
         (false, true) => AssetScope::EtfOnly,
         _ => AssetScope::Universal,
     };
-    Ok((scope, groups.into_iter().map(Group::name).collect()))
+    Ok((scope, groups.into_iter().collect()))
 }
 
 type Hash = [u8; 32];
@@ -1220,7 +1279,7 @@ fn check_factor_for_market_with_raw(
 
 #[cfg(test)]
 mod expr_equivalence_serde_tests {
-    use super::ExprEquivalence;
+    use super::{ExprEquivalence, FieldGroup};
 
     #[test]
     fn expr_equivalence_serde_roundtrip_and_reject_invalid() {
@@ -1235,5 +1294,19 @@ mod expr_equivalence_serde_tests {
             assert_eq!(serde_json::from_str::<ExprEquivalence>(&json).unwrap(), eq);
         }
         assert!(serde_json::from_str::<ExprEquivalence>("\"bogus\"").is_err());
+    }
+
+    #[test]
+    fn field_group_serde_display_and_parse_roundtrip() {
+        assert_eq!(FieldGroup::ALL.len(), 13);
+        for &g in FieldGroup::ALL {
+            assert_eq!(g.to_string(), g.as_str());
+            assert_eq!(g.as_str().parse::<FieldGroup>().unwrap(), g);
+            let json = serde_json::to_string(&g).unwrap();
+            assert_eq!(json, format!("\"{}\"", g.as_str()));
+            assert_eq!(serde_json::from_str::<FieldGroup>(&json).unwrap(), g);
+        }
+        assert!("bogus".parse::<FieldGroup>().is_err());
+        assert!(serde_json::from_str::<FieldGroup>("\"bogus\"").is_err());
     }
 }

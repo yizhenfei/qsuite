@@ -1,5 +1,7 @@
 use qsuite_core::MarketDomain;
-use qsuite_factor::{BuiltinField, Op, SYNTAX_OPERATORS, Shape, ValueType, dsl_typing_rules};
+use qsuite_factor::{
+    BuiltinField, FieldGroup, Op, SYNTAX_OPERATORS, Shape, ValueType, dsl_typing_rules,
+};
 use qsuite_store::{CryptoDataStore, DataStore};
 use serde::Serialize;
 
@@ -233,6 +235,7 @@ pub struct Field {
     pub name: &'static str,
     pub shape: &'static str,
     pub value_type: &'static str,
+    pub field_group: &'static str,
     pub markets: Vec<&'static str>,
 }
 
@@ -296,6 +299,7 @@ pub fn build_factor_dsl_capabilities_for_market(
                     name: field.as_str(),
                     shape: ty.shape.as_str(),
                     value_type: ty.value_type.as_str(),
+                    field_group: FieldGroup::from_builtin_field(field).as_str(),
                     markets: field.supported_markets().market_names(),
                 }
             })

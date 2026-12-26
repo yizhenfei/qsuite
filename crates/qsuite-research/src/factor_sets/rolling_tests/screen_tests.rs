@@ -99,6 +99,7 @@ fn fixture(store: &FactorService, n: usize) -> (Vec<Candidate>, PrepareSeedEvalO
                 expr,
                 hash: c.expr_hash,
                 warmup: c.warmup_days,
+                field_groups: c.field_groups,
             }
         })
         .collect();

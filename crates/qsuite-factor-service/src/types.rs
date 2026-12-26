@@ -610,6 +610,8 @@ pub struct FactorRecord {
     pub canonical_hash: Option<String>,
     #[serde(default)]
     pub oriented_canonical_hash: Option<String>,
+    #[serde(default)]
+    pub field_groups: Vec<FieldGroup>,
     pub status: FactorStatus,
     pub status_note: Option<String>,
     pub source: FactorSource,
@@ -636,6 +638,7 @@ pub struct ListFactorsQuery {
     pub status: Option<FactorStatus>,
     pub universe: Option<String>,
     pub source: Option<FactorSource>,
+    pub field_group: Option<FieldGroup>,
     pub since: Option<String>,
     pub query: Option<String>,
     pub sort: FactorSortField,
@@ -657,6 +660,7 @@ impl Default for ListFactorsQuery {
             status: None,
             universe: None,
             source: None,
+            field_group: None,
             since: None,
             query: None,
             research: ResearchFilter::default(),
@@ -1449,6 +1453,114 @@ pub struct FactorSetRollingSpec {
     pub watermark_mode: Option<RollingWatermarkMode>,
 }
 
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FieldGroupQuota {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_ratio: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_ratio: Option<f64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResolvedFieldGroupQuota {
+    pub min: usize,
+    pub max: Option<usize>,
+}
+
+impl FieldGroupQuota {
+    #[expect(
+        clippy::float_arithmetic,
+        reason = "research quota ratio conversion from [0, 1] fraction to integer factor count"
+    )]
+    pub fn resolve(
+        &self,
+        group: FieldGroup,
+        max_factors: Option<usize>,
+    ) -> std::result::Result<ResolvedFieldGroupQuota, String> {
+        if self.min.is_none()
+            && self.max.is_none()
+            && self.min_ratio.is_none()
+            && self.max_ratio.is_none()
+        {
+            return Err(format!(
+                "field_group_quotas.{group} must specify at least one of min, max, min_ratio, or max_ratio"
+            ));
+        }
+        if let Some(r) = self.min_ratio {
+            if !r.is_finite() || !(0.0..=1.0).contains(&r) {
+                return Err(format!(
+                    "field_group_quotas.{group}.min_ratio must be finite and within [0.0, 1.0]"
+                ));
+            }
+            if max_factors.is_none() {
+                return Err(format!(
+                    "field_group_quotas.{group}.min_ratio requires max_factors"
+                ));
+            }
+        }
+        if let Some(r) = self.max_ratio {
+            if !r.is_finite() || !(0.0..=1.0).contains(&r) {
+                return Err(format!(
+                    "field_group_quotas.{group}.max_ratio must be finite and within [0.0, 1.0]"
+                ));
+            }
+            if max_factors.is_none() {
+                return Err(format!(
+                    "field_group_quotas.{group}.max_ratio requires max_factors"
+                ));
+            }
+        }
+        let ratio_min = self
+            .min_ratio
+            .zip(max_factors)
+            .map(|(r, cap)| (r * cap as f64).ceil() as usize);
+        let ratio_max = self
+            .max_ratio
+            .zip(max_factors)
+            .map(|(r, cap)| (r * cap as f64).floor() as usize);
+        let eff_min = match (self.min, ratio_min) {
+            (Some(a), Some(b)) => a.max(b),
+            (Some(a), None) | (None, Some(a)) => a,
+            (None, None) => 0,
+        };
+        let eff_max = match (self.max, ratio_max) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) | (None, Some(a)) => Some(a),
+            (None, None) => None,
+        };
+        if let Some(hi) = eff_max
+            && eff_min > hi
+        {
+            return Err(format!(
+                "field_group_quotas.{group} effective min ({eff_min}) exceeds effective max ({hi})"
+            ));
+        }
+        if let Some(cap) = max_factors
+            && eff_min > cap
+        {
+            return Err(format!(
+                "field_group_quotas.{group} effective min ({eff_min}) exceeds max_factors ({cap})"
+            ));
+        }
+        Ok(ResolvedFieldGroupQuota {
+            min: eff_min,
+            max: eff_max,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FieldGroupQuotaShortfall {
+    pub field_group: FieldGroup,
+    pub required_min: usize,
+    pub actual_count: usize,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FactorSetSliceRecord {
     pub set_id: i64,
@@ -1459,6 +1571,10 @@ pub struct FactorSetSliceRecord {
     pub effective_date: String,
     pub eval_config_hash: String,
     pub factor_ids: Vec<i64>,
+    #[serde(default)]
+    pub field_group_counts: BTreeMap<FieldGroup, usize>,
+    #[serde(default)]
+    pub quota_shortfalls: Vec<FieldGroupQuotaShortfall>,
     pub replaced_count: usize,
     pub jaccard_prev: Option<f64>,
     pub created_at: String,
@@ -1527,6 +1643,12 @@ pub struct FactorSetFilterSpec {
     pub sources: Vec<FactorSource>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub exclude_sources: Vec<FactorSource>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub include_field_groups: Vec<FieldGroup>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exclude_field_groups: Vec<FieldGroup>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub field_group_quotas: BTreeMap<FieldGroup, FieldGroupQuota>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub round_trip_cost_bps: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1568,6 +1690,9 @@ const FACTOR_SET_SPEC_OWN_FIELDS: &[&str] = &[
     "max_discovery_end_date",
     "sources",
     "exclude_sources",
+    "include_field_groups",
+    "exclude_field_groups",
+    "field_group_quotas",
     "round_trip_cost_bps",
     "min_net_top5_excess_5d",
     "min_net_top5_excess_10d",
@@ -1645,6 +1770,15 @@ impl<'de> Deserialize<'de> for FactorSetFilterSpec {
             sources: take::<Vec<FactorSource>, _>(&mut map, "sources")?.unwrap_or_default(),
             exclude_sources: take::<Vec<FactorSource>, _>(&mut map, "exclude_sources")?
                 .unwrap_or_default(),
+            include_field_groups: take::<Vec<FieldGroup>, _>(&mut map, "include_field_groups")?
+                .unwrap_or_default(),
+            exclude_field_groups: take::<Vec<FieldGroup>, _>(&mut map, "exclude_field_groups")?
+                .unwrap_or_default(),
+            field_group_quotas: take::<BTreeMap<FieldGroup, FieldGroupQuota>, _>(
+                &mut map,
+                "field_group_quotas",
+            )?
+            .unwrap_or_default(),
             round_trip_cost_bps: take(&mut map, "round_trip_cost_bps")?,
             min_net_top5_excess_5d: take(&mut map, "min_net_top5_excess_5d")?,
             min_net_top5_excess_10d: take(&mut map, "min_net_top5_excess_10d")?,
@@ -1698,6 +1832,23 @@ impl FactorSetFilterSpec {
         (self.sources.is_empty() || self.sources.contains(&source))
             && !self.exclude_sources.contains(&source)
     }
+
+    pub fn allows_field_groups(&self, groups: &[FieldGroup]) -> bool {
+        let include_ok = self.include_field_groups.is_empty()
+            || groups.iter().any(|g| self.include_field_groups.contains(g));
+        let exclude_ok = !groups.iter().any(|g| self.exclude_field_groups.contains(g));
+        include_ok && exclude_ok
+    }
+
+    pub fn resolved_field_group_quotas(
+        &self,
+    ) -> std::result::Result<BTreeMap<FieldGroup, ResolvedFieldGroupQuota>, String> {
+        let mut resolved = BTreeMap::new();
+        for (&group, quota) in &self.field_group_quotas {
+            resolved.insert(group, quota.resolve(group, self.max_factors)?);
+        }
+        Ok(resolved)
+    }
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FactorSetItemSummary {
@@ -1711,6 +1862,8 @@ pub struct FactorSetItemSummary {
     pub factor_id: i64,
     pub name: Option<String>,
     pub description: Option<String>,
+    #[serde(default)]
+    pub field_groups: Vec<FieldGroup>,
     pub ir: Option<f64>,
     pub fitness: Option<f64>,
     pub rank_ic_mean: Option<f64>,
@@ -1741,6 +1894,8 @@ pub struct FactorSetPreview {
     pub mean_fitness: Option<f64>,
     pub mean_turnover: Option<f64>,
     pub mean_autocorr: Option<f64>,
+    #[serde(default)]
+    pub field_group_counts: BTreeMap<FieldGroup, usize>,
     pub items: Vec<FactorSetItemSummary>,
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1796,6 +1951,10 @@ pub struct StudyFactorSetDetail {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task_id: Option<i64>,
     pub factor_ids: Vec<i64>,
+    #[serde(default)]
+    pub field_group_counts: BTreeMap<FieldGroup, usize>,
+    #[serde(default)]
+    pub quota_shortfalls: Vec<FieldGroupQuotaShortfall>,
     pub items: Vec<FactorSetItemSummary>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub slices: Vec<FactorSetSliceRecord>,
@@ -1847,7 +2006,7 @@ pub struct UpdateAssetMetaInput {
     pub archived: Option<bool>,
 }
 
-pub use qsuite_factor::ExprEquivalence;
+pub use qsuite_factor::{ExprEquivalence, FieldGroup};
 pub use qsuite_factor_types::{
     ArenaRejectReason, BlobSha256, CurationAnchorConfig, CurationAnchorWindow, DuplicatePolicy,
     ExprMatch, FingerprintConfigHash, MinedFactorSource,

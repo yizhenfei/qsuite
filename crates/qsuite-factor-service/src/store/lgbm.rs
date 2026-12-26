@@ -243,6 +243,7 @@ fn register(
                 expr_hash: &report.combo_hash,
                 canonical_hash: None,
                 oriented_canonical_hash: None,
+                field_groups_json: None,
                 discovery_end_date: None,
             },
         )?;

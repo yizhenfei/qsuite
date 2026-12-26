@@ -454,7 +454,12 @@ fn static_record(
     c.canonical_hash = checked.canonical_hash.clone();
     c.oriented_canonical_hash = checked.oriented_canonical_hash.clone();
     c.asset_scope = checked.asset_scope.as_str().parse()?;
-    c.field_groups = checked.field_groups.join(",");
+    c.field_groups = checked
+        .field_groups
+        .iter()
+        .map(|g| g.as_str())
+        .collect::<Vec<_>>()
+        .join(",");
     c.has_outer_ind_neut = checked.has_outer_ind_neut;
     c.has_standard_windows = checked.has_standard_windows;
 

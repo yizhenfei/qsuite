@@ -2441,3 +2441,106 @@ fn combine_run_name_flag_forwarding_and_validation() {
         "{err_conflict}"
     );
 }
+
+#[test]
+fn cli_factor_field_group_list_show_and_factor_set_quotas() {
+    let m = Mock::new();
+    // 1. qsuite factor list --field-group intraday sends field_group=intraday.
+    let mut list_cmd = m.base_cli();
+    list_cmd.args([
+        "--json",
+        "factor",
+        "list",
+        "--market",
+        "cn_a",
+        "--field-group",
+        "intraday",
+    ]);
+    let (out, _) = m.execute(
+        list_cmd,
+        vec![(
+            "GET /factors?field_group=intraday&market=cn_a",
+            json!({"items": [], "total": 0, "universes": [], "status_counts": {"total": 0, "draft": 0, "evaluated": 0, "accepted": 0, "rejected": 0}}),
+        )],
+        "secret",
+        true,
+    );
+    assert_eq!(out["total"], 0);
+
+    // 2. qsuite factor show returns factor.field_groups even when curation is null.
+    let mut show_cmd = m.base_cli();
+    show_cmd.args(["--json", "factor", "show", "42"]);
+    let (shown, _) = m.execute(
+        show_cmd,
+        vec![(
+            "GET /factors/42",
+            json!({
+                "curation": null,
+                "factor": {"id": 42, "kind": "expr", "field_groups": ["ohlcv", "intraday"]}
+            }),
+        )],
+        "secret",
+        true,
+    );
+    assert!(shown["curation"].is_null());
+    assert_eq!(
+        shown["factor"]["field_groups"],
+        json!(["ohlcv", "intraday"])
+    );
+
+    // 3. qsuite factor-set preview & create --spec pass include/exclude/field_group_quotas.
+    let spec_json = r#"{"exclude_sources":["manual"],"max_discovery_end_date":"2024-12-31","max_factors":35,"include_field_groups":["intraday","ohlcv"],"field_group_quotas":{"intraday":{"min":10,"max_ratio":0.6}}}"#;
+    let mut prev_cmd = m.base_cli();
+    prev_cmd.args([
+        "--json",
+        "factor-set",
+        "preview",
+        "--study",
+        "s",
+        "--filter",
+        spec_json,
+    ]);
+    let (prev_out, prev_bodies) = m.execute(
+        prev_cmd,
+        vec![(
+            "POST /studies/s/factor-sets/preview",
+            json!({"selected_count": 12, "field_group_counts": {"intraday": 10, "ohlcv": 12}, "items": []}),
+        )],
+        "secret",
+        true,
+    );
+    assert_eq!(prev_out["field_group_counts"]["intraday"], 10);
+    assert_eq!(
+        prev_bodies[0]["field_group_quotas"]["intraday"]["min"],
+        json!(10)
+    );
+
+    let mut create_cmd = m.base_cli();
+    create_cmd.args([
+        "--json",
+        "factor-set",
+        "create",
+        "--study",
+        "s",
+        "--name",
+        "quota_set",
+        "--spec",
+        spec_json,
+    ]);
+    let (created_out, create_bodies) = m.execute(
+        create_cmd,
+        vec![(
+            "POST /studies/s/factor-sets",
+            json!({"id": 7, "status": "ready", "factor_ids": [42], "field_group_counts": {"intraday": 1}, "quota_shortfalls": []}),
+        )],
+        "secret",
+        true,
+    );
+    assert_eq!(created_out["id"], 7);
+    assert_eq!(create_bodies[0]["spec"]["exact_orthogonal"], json!(true));
+    assert_eq!(create_bodies[0]["spec"]["max_factors"], json!(35));
+    assert_eq!(
+        create_bodies[0]["spec"]["field_group_quotas"]["intraday"]["max_ratio"],
+        json!(0.6)
+    );
+}

@@ -529,6 +529,12 @@ impl FactorService {
         if let Some(role) = query.signal_role {
             conditions.push_str(signal_role_sql_clause(role));
         }
+        if let Some(fg) = query.field_group {
+            conditions.push_str(
+                " AND EXISTS (SELECT 1 FROM json_each(f.field_groups_json) WHERE value = ?)",
+            );
+            values.push(rusqlite::types::Value::Text(fg.as_str().to_owned()));
+        }
         if let Some(after) = query.missing_research_after {
             if after < 0
                 || query.segment_seq != Some(study.current_segment_seq)
@@ -955,6 +961,12 @@ impl FactorService {
                     values.push(rusqlite::types::Value::Text(other.to_owned()));
                 }
             }
+        }
+        if let Some(fg) = query.field_group {
+            conditions.push_str(
+                " AND EXISTS (SELECT 1 FROM json_each(f.field_groups_json) WHERE value = ?)",
+            );
+            values.push(rusqlite::types::Value::Text(fg.as_str().to_owned()));
         }
         for bound in query.research.bounds(&Default::default(), None) {
             let mut field = if bound.field == "margin_bps" {

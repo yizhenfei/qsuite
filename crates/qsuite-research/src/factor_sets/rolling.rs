@@ -55,13 +55,18 @@ impl Progress<'_> {
         (self.notify)(ROLLING_STAGE, done, self.total)
     }
 
-    fn complete_window(&mut self, selected: Vec<i64>) -> Result<()> {
+    fn complete_window(
+        &mut self,
+        selected: Vec<i64>,
+        quota_shortfalls: Vec<FieldGroupQuotaShortfall>,
+    ) -> Result<()> {
         let mut done = self
             .state
             .current
             .take()
             .ok_or_else(|| invalid("missing completed rolling window"))?;
         done.selected = selected;
+        done.quota_shortfalls = quota_shortfalls;
         self.state.completed.push(done);
         self.state.position = None;
         self.save("", true)
@@ -93,6 +98,7 @@ impl Progress<'_> {
         let phase = match cursor.phase {
             RollingPhase::Retain => "在位留存",
             RollingPhase::Fill => "按排名补位",
+            RollingPhase::Backfill => "配额兜底回填",
         };
         self.save(
             &format!(
@@ -169,10 +175,12 @@ fn compilation_reuse_requires_matching_ordered_inputs_and_honors_stop() {
         FactorSetBuildCandidate {
             factor_id: 1,
             expr_toml: "[steps]\noutput = 'close'".into(),
+            field_groups: vec![FieldGroup::Ohlcv],
         },
         FactorSetBuildCandidate {
             factor_id: 2,
             expr_toml: "[steps]\noutput = 'open'".into(),
+            field_groups: vec![FieldGroup::Ohlcv],
         },
     ];
     let mut cache = Vec::new();
@@ -336,7 +344,7 @@ impl Plan<'_> {
         let mut correlation = Duration::ZERO;
         let mut waves = 0;
         let mut select = |backend: &mut dyn KernelBackend| {
-            let selected = selection.select(
+            let (selected, shortfalls) = selection.select(
                 position.as_ref().map(|p| (p, saved_ids.as_slice())),
                 |wave, kept, limit| {
                     let started = Instant::now();
@@ -361,7 +369,7 @@ impl Plan<'_> {
             let count = selected.len();
             // Persist the ordered boundary as soon as selection finishes,
             // even if the independent fill for the next window is still running.
-            progress.complete_window(selected)?;
+            progress.complete_window(selected, shortfalls)?;
             Ok::<_, FactorServiceError>(count)
         };
         let selected = if let Some((start, scope)) = next
@@ -568,6 +576,7 @@ pub(super) fn build_rolling_slices_with_backend(
                     input_digest,
                     eval_config_hash: hash,
                     selected: Vec::new(),
+                    quota_shortfalls: Vec::new(),
                 });
                 tracker.save("准备候选", true)?;
             }
@@ -598,7 +607,8 @@ pub(super) fn build_rolling_slices_with_backend(
                         .map(|&(_, start, end, _)| (start, scope(end))),
                 )?;
             } else {
-                tracker.complete_window(Vec::new())?;
+                let shortfalls = quota::build_tracker(spec)?.shortfalls();
+                tracker.complete_window(Vec::new(), shortfalls)?;
             }
         }
         let done = &tracker.state.completed[idx];
@@ -612,6 +622,7 @@ pub(super) fn build_rolling_slices_with_backend(
                     hash,
                     &previous,
                     &done.selected,
+                    &done.quota_shortfalls,
                 ));
                 previous.clone_from(&done.selected);
             }
@@ -637,6 +648,7 @@ fn slice_record(
     hash: &str,
     previous: &[i64],
     selected: &[i64],
+    quota_shortfalls: &[FieldGroupQuotaShortfall],
 ) -> FactorSetSliceRecord {
     let (slice_seq, start, end, effective) = window;
     let (replaced_count, jaccard_prev) = changes(previous, selected);
@@ -649,6 +661,8 @@ fn slice_record(
         effective_date: effective.to_string(),
         eval_config_hash: hash.to_owned(),
         factor_ids: selected.to_vec(),
+        field_group_counts: BTreeMap::new(),
+        quota_shortfalls: quota_shortfalls.to_vec(),
         replaced_count,
         jaccard_prev,
         created_at: String::new(),

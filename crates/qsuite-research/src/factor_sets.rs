@@ -1,9 +1,11 @@
+mod quota;
 mod rolling;
 mod rolling_corr;
 mod rolling_eval;
 mod rolling_select;
 use super::*;
 use curation_screen::RepLibrary;
+use qsuite_factor::FieldGroup;
 use rolling::build_rolling_slices_with_backend;
 use sha2::{Digest, Sha256};
 
@@ -18,6 +20,7 @@ struct Candidate {
     expr: String,
     hash: String,
     warmup: usize,
+    field_groups: Vec<FieldGroup>,
 }
 
 fn compile_candidates_skipping_legacy(
@@ -34,6 +37,7 @@ fn compile_candidates_skipping_legacy(
                 expr: c.expr_toml.clone(),
                 hash: checked.expr_hash,
                 warmup: checked.warmup_days,
+                field_groups: checked.field_groups,
             }),
             Err(err) if explicit_includes.contains(&c.factor_id) => {
                 return Err(FactorServiceError::Factor(err));
@@ -224,6 +228,9 @@ impl<'a> Representatives<'a> {
             processed,
             representatives,
             exact_pairs: self.exact_pairs,
+            in_backfill: false,
+            deferred_indices: Vec::new(),
+            backfill_processed: 0,
         }
     }
 
@@ -442,98 +449,248 @@ fn execute_exact_orthogonal(
     }
     let digest = format!("{:x}", digest.finalize());
     let expr_by_id: HashMap<i64, &str> = compiled.iter().map(|c| (c.id, c.expr.as_str())).collect();
+    let groups_by_id: HashMap<i64, &[FieldGroup]> = compiled
+        .iter()
+        .map(|c| (c.id, c.field_groups.as_slice()))
+        .collect();
+    let mut tracker = quota::build_tracker(&plan.spec)?;
+    let has_quotas = tracker.has_quotas();
     let mut kept: Vec<(i64, usize)> = Vec::new();
+    let mut kept_ids: HashSet<i64> = HashSet::new();
     let mut exact_pairs = 0usize;
     let mut offset = 0usize;
+    let mut in_backfill = false;
+    let mut deferred_indices: Vec<usize> = Vec::new();
+    let mut backfill_processed = 0usize;
     let mut commit_seq = plan.commit_seq;
     let restore = |saved: &FactorSetProgress,
                    kept: &mut Vec<(i64, usize)>,
-                   exact_pairs: &mut usize|
+                   kept_ids: &mut HashSet<i64>,
+                   exact_pairs: &mut usize,
+                   in_backfill: &mut bool,
+                   deferred_indices: &mut Vec<usize>,
+                   backfill_processed: &mut usize,
+                   tracker: &mut quota::QuotaTracker|
      -> Result<usize> {
         let bad = || invalid("factor set checkpoint does not match candidates");
-        if saved.input_digest != digest || saved.processed > compiled.len() {
+        if saved.input_digest != digest
+            || saved.processed > compiled.len()
+            || saved.backfill_processed > saved.deferred_indices.len()
+            || saved
+                .deferred_indices
+                .iter()
+                .any(|&idx| idx >= compiled.len())
+        {
             return Err(bad());
         }
         if max_factors.is_some_and(|m| saved.representatives.len() > m) {
             return Err(bad());
         }
-        let mut ordered = compiled[..saved.processed].iter();
         let mut count = 0usize;
         kept.clear();
+        kept_ids.clear();
+        *tracker = quota::build_tracker(&plan.spec)?;
         for &(id, folded) in &saved.representatives {
-            ordered.find(|c| c.id == id).ok_or_else(bad)?;
+            if !groups_by_id.contains_key(&id) || !kept_ids.insert(id) {
+                return Err(bad());
+            }
             count = count
                 .checked_add(1)
                 .and_then(|n| n.checked_add(folded))
                 .ok_or_else(bad)?;
             kept.push((id, folded));
+            tracker.record(groups_by_id[&id]);
         }
-        if count > saved.processed
-            || (saved.processed > 0 && kept.first().map(|(id, _)| *id) != Some(compiled[0].id))
+        let total_scanned = saved
+            .processed
+            .saturating_add(saved.backfill_processed)
+            .saturating_add(explicit_includes.len());
+        if count > total_scanned
+            || (!has_quotas
+                && saved.processed > 0
+                && kept.first().map(|(id, _)| *id) != Some(compiled[0].id))
         {
             return Err(bad());
         }
         *exact_pairs = saved.exact_pairs;
+        *in_backfill = saved.in_backfill;
+        *deferred_indices = saved.deferred_indices.clone();
+        *backfill_processed = saved.backfill_processed;
         Ok(saved.processed)
     };
-    let mut checkpoint =
-        |kept: &[(i64, usize)], exact_pairs: usize, processed: usize| -> Result<()> {
-            check_stop(stop)?;
-            commit_seq += 1;
-            let cp = FactorSetProgress {
-                input_digest: digest.clone(),
-                processed,
-                representatives: kept.to_vec(),
-                exact_pairs,
-            };
-            if !store.checkpoint_factor_set_build(
-                task_id,
-                plan.run_epoch,
-                commit_seq,
-                compiled.len(),
-                &cp,
-            )? {
-                return Err(FactorServiceError::Interrupted(
-                    "factor set build stopped".into(),
-                ));
-            }
-            Ok(())
+    let mut checkpoint = |kept: &[(i64, usize)],
+                          exact_pairs: usize,
+                          processed: usize,
+                          in_backfill: bool,
+                          deferred_indices: &[usize],
+                          backfill_processed: usize|
+     -> Result<()> {
+        check_stop(stop)?;
+        commit_seq += 1;
+        let cp = FactorSetProgress {
+            input_digest: digest.clone(),
+            processed,
+            representatives: kept.to_vec(),
+            exact_pairs,
+            in_backfill,
+            deferred_indices: deferred_indices.to_vec(),
+            backfill_processed,
         };
+        if !store.checkpoint_factor_set_build(
+            task_id,
+            plan.run_epoch,
+            commit_seq,
+            compiled.len(),
+            &cp,
+        )? {
+            return Err(FactorServiceError::Interrupted(
+                "factor set build stopped".into(),
+            ));
+        }
+        Ok(())
+    };
     if let Some(saved) = &plan.progress {
-        offset = restore(saved, &mut kept, &mut exact_pairs)?;
+        offset = restore(
+            saved,
+            &mut kept,
+            &mut kept_ids,
+            &mut exact_pairs,
+            &mut in_backfill,
+            &mut deferred_indices,
+            &mut backfill_processed,
+            &mut tracker,
+        )?;
     } else {
         if let Some(saved) = &plan.retry_progress
             && saved.input_digest == digest
         {
-            offset = restore(saved, &mut kept, &mut exact_pairs)?;
+            offset = restore(
+                saved,
+                &mut kept,
+                &mut kept_ids,
+                &mut exact_pairs,
+                &mut in_backfill,
+                &mut deferred_indices,
+                &mut backfill_processed,
+                &mut tracker,
+            )?;
         }
-        checkpoint(&kept, exact_pairs, offset)?;
+        if kept.is_empty() && has_quotas && !explicit_includes.is_empty() {
+            for c in &compiled {
+                if explicit_includes.contains(&c.id)
+                    && max_factors.is_none_or(|m| kept.len() < m)
+                    && kept_ids.insert(c.id)
+                {
+                    kept.push((c.id, 0));
+                    tracker.record(&c.field_groups);
+                }
+            }
+        }
+        checkpoint(
+            &kept,
+            exact_pairs,
+            offset,
+            in_backfill,
+            &deferred_indices,
+            backfill_processed,
+        )?;
     }
     let supply = SupplyClear(backend, ComputeKind::RankCorrelation);
     progress("正交去重", offset, compiled.len())?;
-    while offset < compiled.len() {
+    loop {
         check_stop(stop)?;
         if max_factors.is_some_and(|m| kept.len() >= m) {
             break;
         }
-        let end = (offset + EXACT_ORTH_WAVE).min(compiled.len());
-        let wave = &compiled[offset..end];
-        let n = wave.len();
+        if !in_backfill && offset >= compiled.len() {
+            if deferred_indices.is_empty() {
+                break;
+            }
+            deferred_indices.sort_unstable();
+            deferred_indices.dedup();
+            in_backfill = true;
+            backfill_processed = 0;
+            checkpoint(
+                &kept,
+                exact_pairs,
+                offset,
+                in_backfill,
+                &deferred_indices,
+                backfill_processed,
+            )?;
+            continue;
+        }
+        if in_backfill && backfill_processed >= deferred_indices.len() {
+            break;
+        }
+        let mut wave_entries: Vec<(usize, usize, &Candidate)> = Vec::with_capacity(EXACT_ORTH_WAVE);
+        let mut next_offset = offset;
+        let mut next_backfill = backfill_processed;
+        if !in_backfill {
+            while wave_entries.len() < EXACT_ORTH_WAVE && next_offset < compiled.len() {
+                let c_idx = next_offset;
+                next_offset += 1;
+                let cand = &compiled[c_idx];
+                if kept_ids.contains(&cand.id) {
+                    continue;
+                }
+                match quota::admit_decision(&tracker, &cand.field_groups, false) {
+                    quota::AdmitDecision::RejectUpper => continue,
+                    quota::AdmitDecision::DeferForBackfill => {
+                        deferred_indices.push(c_idx);
+                        continue;
+                    }
+                    quota::AdmitDecision::Allow => {
+                        wave_entries.push((c_idx, next_offset, cand));
+                    }
+                }
+            }
+        } else {
+            while wave_entries.len() < EXACT_ORTH_WAVE && next_backfill < deferred_indices.len() {
+                let c_idx = deferred_indices[next_backfill];
+                next_backfill += 1;
+                let cand = &compiled[c_idx];
+                if kept_ids.contains(&cand.id) {
+                    continue;
+                }
+                if quota::admit_decision(&tracker, &cand.field_groups, true)
+                    == quota::AdmitDecision::Allow
+                {
+                    wave_entries.push((c_idx, next_backfill, cand));
+                }
+            }
+        }
+        if wave_entries.is_empty() {
+            offset = next_offset;
+            backfill_processed = next_backfill;
+            checkpoint(
+                &kept,
+                exact_pairs,
+                offset,
+                in_backfill,
+                &deferred_indices,
+                backfill_processed,
+            )?;
+            progress("正交去重", offset, compiled.len())?;
+            continue;
+        }
+        let n = wave_entries.len();
         let units = n * kept.len() + if n > 1 { n * (n + 1) / 2 } else { 0 };
         supply.0.report_supply(supply.1, units, units);
-        let wave_sources = |slice: &[Candidate]| -> Vec<(i64, WireFactorSource)> {
-            slice
-                .iter()
-                .map(|c| {
-                    (
-                        c.id,
-                        WireFactorSource::Expr {
-                            expr_toml: c.expr.clone(),
-                        },
-                    )
-                })
-                .collect()
-        };
+        let wave_sources =
+            |entries: &[(usize, usize, &Candidate)]| -> Vec<(i64, WireFactorSource)> {
+                entries
+                    .iter()
+                    .map(|&(_, _, c)| {
+                        (
+                            c.id,
+                            WireFactorSource::Expr {
+                                expr_toml: c.expr.clone(),
+                            },
+                        )
+                    })
+                    .collect()
+            };
         let mut corrs: HashMap<(i64, i64), (Option<f64>, usize)> = HashMap::new();
         let kept_snapshot: Vec<i64> = kept.iter().map(|(id, _)| *id).collect();
         if !kept_snapshot.is_empty() {
@@ -550,8 +707,13 @@ fn execute_exact_orthogonal(
                         )
                     })
                     .collect();
-                let pairs =
-                    dispatch_corr_matrix(supply.0, &prepared, wave_sources(wave), targets, stop)?;
+                let pairs = dispatch_corr_matrix(
+                    supply.0,
+                    &prepared,
+                    wave_sources(&wave_entries),
+                    targets,
+                    stop,
+                )?;
                 exact_pairs = exact_pairs.saturating_add(pairs.len());
                 for p in pairs {
                     corrs.insert(
@@ -561,10 +723,15 @@ fn execute_exact_orthogonal(
                 }
             }
         }
-        if wave.len() > 1 {
+        if wave_entries.len() > 1 {
             check_stop(stop)?;
-            let pairs =
-                dispatch_corr_matrix(supply.0, &prepared, wave_sources(wave), Vec::new(), stop)?;
+            let pairs = dispatch_corr_matrix(
+                supply.0,
+                &prepared,
+                wave_sources(&wave_entries),
+                Vec::new(),
+                stop,
+            )?;
             exact_pairs = exact_pairs.saturating_add(pairs.len());
             for p in pairs {
                 corrs.insert(
@@ -573,46 +740,91 @@ fn execute_exact_orthogonal(
                 );
             }
         }
-        for (local_idx, cand) in wave.iter().enumerate() {
+        let mut hit_cap = false;
+        for (local_idx, &(c_idx, pos_after, cand)) in wave_entries.iter().enumerate() {
             if max_factors.is_some_and(|m| kept.len() >= m) {
-                offset += local_idx;
-                checkpoint(&kept, exact_pairs, offset)?;
+                let stop_pos = if local_idx == 0 {
+                    if in_backfill {
+                        backfill_processed
+                    } else {
+                        offset
+                    }
+                } else {
+                    wave_entries[local_idx - 1].1
+                };
+                if in_backfill {
+                    backfill_processed = stop_pos;
+                } else {
+                    offset = stop_pos;
+                }
+                checkpoint(
+                    &kept,
+                    exact_pairs,
+                    offset,
+                    in_backfill,
+                    &deferred_indices,
+                    backfill_processed,
+                )?;
                 progress("正交去重", offset, compiled.len())?;
+                hit_cap = true;
                 break;
             }
-            let mut folded_into: Option<usize> = None;
-            let mut missing_overlap = false;
-            for (rep_idx, &(rep_id, _)) in kept.iter().enumerate() {
-                let Some(&(corr_opt, overlap_days)) = corrs.get(&corr_pair_key(cand.id, rep_id))
-                else {
-                    return Err(invalid("missing correlation pair in worker response"));
-                };
-                if overlap_days == 0 || corr_opt.is_none_or(|v| !v.is_finite()) {
-                    missing_overlap = true;
-                    break;
+            match quota::admit_decision(&tracker, &cand.field_groups, in_backfill) {
+                quota::AdmitDecision::RejectUpper => {}
+                quota::AdmitDecision::DeferForBackfill => {
+                    deferred_indices.push(c_idx);
                 }
-                if corr_opt.unwrap().abs() > limit {
-                    folded_into = Some(rep_idx);
-                    break;
+                quota::AdmitDecision::Allow => {
+                    let mut folded_into: Option<usize> = None;
+                    let mut missing_overlap = false;
+                    for (rep_idx, &(rep_id, _)) in kept.iter().enumerate() {
+                        let Some(&(corr_opt, overlap_days)) =
+                            corrs.get(&corr_pair_key(cand.id, rep_id))
+                        else {
+                            return Err(invalid("missing correlation pair in worker response"));
+                        };
+                        if overlap_days == 0 || corr_opt.is_none_or(|v| !v.is_finite()) {
+                            missing_overlap = true;
+                            break;
+                        }
+                        if corr_opt.unwrap().abs() > limit {
+                            folded_into = Some(rep_idx);
+                            break;
+                        }
+                    }
+                    if let Some(rep_idx) = folded_into {
+                        kept[rep_idx].1 += 1;
+                    } else if !missing_overlap {
+                        kept_ids.insert(cand.id);
+                        kept.push((cand.id, 0));
+                        tracker.record(&cand.field_groups);
+                    }
                 }
             }
-            if let Some(rep_idx) = folded_into {
-                kept[rep_idx].1 += 1;
-            } else if !missing_overlap {
-                kept.push((cand.id, 0));
-            }
-            if local_idx + 1 == wave.len() {
-                offset = end;
-                checkpoint(&kept, exact_pairs, offset)?;
+            if local_idx + 1 == wave_entries.len() {
+                if in_backfill {
+                    backfill_processed = next_backfill.max(pos_after);
+                } else {
+                    offset = next_offset.max(pos_after);
+                }
+                checkpoint(
+                    &kept,
+                    exact_pairs,
+                    offset,
+                    in_backfill,
+                    &deferred_indices,
+                    backfill_processed,
+                )?;
                 progress("正交去重", offset, compiled.len())?;
             }
         }
-        if max_factors.is_some_and(|m| kept.len() >= m) {
+        if hit_cap || max_factors.is_some_and(|m| kept.len() >= m) {
             break;
         }
     }
     drop(supply);
     check_stop(stop)?;
+    let shortfalls = tracker.shortfalls();
     if !store.complete_factor_set_build(
         task_id,
         plan.run_epoch,
@@ -621,6 +833,7 @@ fn execute_exact_orthogonal(
         plan.set_id,
         &kept,
         eval_config_hash_anchor,
+        &shortfalls,
     )? {
         return Ok(None);
     }
@@ -630,6 +843,8 @@ fn execute_exact_orthogonal(
     )?))
 }
 
+type PitWindowSelection = (Vec<(i64, usize)>, Vec<FieldGroupQuotaShortfall>);
+
 fn evaluate_pit_window_candidates(
     store: &FactorService,
     backend: &mut dyn KernelBackend,
@@ -638,7 +853,7 @@ fn evaluate_pit_window_candidates(
     need_fingerprints: bool,
     stop: Option<&AtomicBool>,
     progress: &mut dyn FnMut(&str, usize, usize) -> Result<()>,
-) -> Result<Vec<(i64, usize)>> {
+) -> Result<PitWindowSelection> {
     let explicit_includes: HashSet<i64> = plan.valid_include_ids.iter().copied().collect();
     let compiled = compile_candidates_skipping_legacy(&plan.candidates, &explicit_includes, stop)?;
     let mut compiled_by_id = HashMap::with_capacity(compiled.len());
@@ -772,7 +987,24 @@ fn evaluate_pit_window_candidates(
         plan.spec.resolved_round_trip_cost_bps(),
     );
     if plan.spec.max_abs_rank_corr.is_none() {
-        if let Some(max_f) = plan.spec.max_factors {
+        let mut shortfalls = Vec::new();
+        if !plan.spec.field_group_quotas.is_empty() {
+            let resolved_quotas = plan.spec.resolved_field_group_quotas().map_err(invalid)?;
+            let preselected: Vec<usize> = items
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, item)| included.contains(&item.factor_id).then_some(idx))
+                .collect();
+            let (picked, sf) = quota::select_indices_with_quotas(
+                &items,
+                |i| i.field_groups.as_slice(),
+                &preselected,
+                resolved_quotas,
+                plan.spec.max_factors,
+            );
+            shortfalls = sf;
+            items = picked.into_iter().map(|idx| items[idx].clone()).collect();
+        } else if let Some(max_f) = plan.spec.max_factors {
             items.truncate(max_f);
         }
         if items.is_empty() {
@@ -780,32 +1012,36 @@ fn evaluate_pit_window_candidates(
                 "factor set must contain at least one factor".into(),
             ));
         }
-        return Ok(items.into_iter().map(|i| (i.factor_id, 0)).collect());
+        return Ok((
+            items.into_iter().map(|i| (i.factor_id, 0)).collect(),
+            shortfalls,
+        ));
     }
     if items.is_empty() {
         return Err(FactorServiceError::InvalidInput(
             "factor set must contain at least one factor".into(),
         ));
     }
-    let expr_map: HashMap<i64, String> = plan
+    let expr_map: HashMap<i64, (String, Vec<FieldGroup>)> = plan
         .candidates
         .drain(..)
-        .map(|c| (c.factor_id, c.expr_toml))
+        .map(|c| (c.factor_id, (c.expr_toml, c.field_groups)))
         .collect();
     plan.final_rank.clear();
     let mut next_candidates = Vec::with_capacity(items.len());
     for (rank, item) in items.into_iter().enumerate() {
         let fid = item.factor_id;
         plan.final_rank.insert(fid, rank);
-        if let Some(expr_toml) = expr_map.get(&fid) {
+        if let Some((expr_toml, field_groups)) = expr_map.get(&fid) {
             next_candidates.push(FactorSetBuildCandidate {
                 factor_id: fid,
                 expr_toml: expr_toml.clone(),
+                field_groups: field_groups.clone(),
             });
         }
     }
     plan.candidates = next_candidates;
-    Ok(Vec::new())
+    Ok((Vec::new(), Vec::new()))
 }
 
 pub(super) fn execute(
@@ -848,7 +1084,7 @@ pub(super) fn execute(
             )));
         }
         let need_fps = plan.spec.max_abs_rank_corr.is_some() && !plan.spec.exact_orthogonal;
-        let direct_items = evaluate_pit_window_candidates(
+        let (direct_items, direct_shortfalls) = evaluate_pit_window_candidates(
             store, backend, &prepared, &mut plan, need_fps, stop, progress,
         )?;
         if plan.spec.max_abs_rank_corr.is_none() {
@@ -861,6 +1097,7 @@ pub(super) fn execute(
                 plan.set_id,
                 &direct_items,
                 Some(&prepared.eval_config_hash),
+                &direct_shortfalls,
             )? {
                 return Ok(None);
             }
@@ -1104,6 +1341,7 @@ pub(super) fn execute(
         plan.set_id,
         &items,
         eval_hash_anchor.as_deref(),
+        &[],
     )? {
         return Ok(None);
     }
@@ -1121,6 +1359,7 @@ fn provisional_matches_only_fold_against_committed_winners() {
             expr: id.to_string(),
             hash: id.to_string(),
             warmup: 1,
+            field_groups: vec![FieldGroup::Ohlcv],
         })
         .collect();
     let mut reps = Representatives::default();
@@ -1445,6 +1684,7 @@ mod rolling_tests {
             factor_id,
             name: Some(format!("f{factor_id}")),
             description: None,
+            field_groups: Vec::new(),
             ir: None,
             fitness: None,
             rank_ic_mean: None,
@@ -1491,6 +1731,8 @@ mod rolling_tests {
             effective_date: cal[23].to_string(),
             eval_config_hash: "h".into(),
             factor_ids: vec![1, 2],
+            field_group_counts: BTreeMap::new(),
+            quota_shortfalls: Vec::new(),
             replaced_count: 0,
             jaccard_prev: None,
             created_at: String::new(),
@@ -1610,30 +1852,37 @@ mod rolling_tests {
             FactorSetBuildCandidate {
                 factor_id: 1,
                 expr_toml: "[steps]\nid_vol = 'close'\noutput = 'id_vol'".into(),
+                field_groups: Vec::new(),
             },
             FactorSetBuildCandidate {
                 factor_id: 2,
                 expr_toml: "[steps]\nfunding_rate = 'close'\noutput = 'funding_rate'".into(),
+                field_groups: Vec::new(),
             },
             FactorSetBuildCandidate {
                 factor_id: 3,
                 expr_toml: "[steps]\nps = 'close'\noutput = 'ps'".into(),
+                field_groups: Vec::new(),
             },
             FactorSetBuildCandidate {
                 factor_id: 4,
                 expr_toml: "[steps]\noutput = 'close'".into(),
+                field_groups: Vec::new(),
             },
             FactorSetBuildCandidate {
                 factor_id: 5,
                 expr_toml: "[steps]\noutput = 'nonexistent_legacy_field'".into(),
+                field_groups: Vec::new(),
             },
             FactorSetBuildCandidate {
                 factor_id: 6,
                 expr_toml: "invalid toml = =".into(),
+                field_groups: Vec::new(),
             },
             FactorSetBuildCandidate {
                 factor_id: 7,
                 expr_toml: "[steps]\noutput = 'close + volume'".into(),
+                field_groups: Vec::new(),
             },
         ];
 
@@ -1681,8 +1930,10 @@ mod rolling_tests {
                     let end = p
                         .segment_end
                         .unwrap_or_else(|| *self.calendar.last().unwrap());
+                    let mut eval = EvalConfig::new(p.segment_start);
+                    eval.end = Some(end);
                     Ok(ComputeResponse::SeedEvalPrepared(PrepareSeedEvalOutput {
-                        eval: EvalConfig::new(end),
+                        eval,
                         resolved_end: end,
                         eval_config_hash: self.eval_config_hash.clone(),
                         fp_config_hash: "fp-mock".into(),

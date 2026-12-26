@@ -3,6 +3,8 @@ import type {
   FactorSetItemSummary,
   FactorSetSliceRecord,
   FactorSource,
+  FieldGroup,
+  FieldGroupQuota,
   RollingWatermarkMode,
   StudyFactorSetRecord,
   StudySegment,
@@ -16,13 +18,47 @@ export const factorSources: Record<FactorSource, string> = {
   combine: '课题合成',
 };
 
+export const fieldGroupLabels: Record<FieldGroup, string> = {
+  ohlcv: '日频量价',
+  benchmark: '基准行情',
+  industry: '行业中性',
+  cap_valuation: '市值估值',
+  fundamental: '财务基本面',
+  flow_margin: '资金流/两融',
+  intraday: '日内高频',
+  ownership: '股权属性',
+  event: '事件公告',
+  etf: 'ETF 份额',
+  crypto_orderflow: '加密订单流',
+  crypto_perp: '永续基差/费率',
+  crypto_sentiment: '加密情绪持仓',
+};
+
 export const rollingWatermarkModes: Record<RollingWatermarkMode, string> = {
   slice_end: '按切片截止日',
   segment_end: '按样本段截止日',
 };
 
+function formatQuotaRange(q: FieldGroupQuota): string {
+  const parts: string[] = [];
+  if (q.min != null) parts.push(`≥${q.min}`);
+  if (q.max != null) parts.push(`≤${q.max}`);
+  if (q.min_ratio != null) parts.push(`≥${Math.round(q.min_ratio * 100)}%`);
+  if (q.max_ratio != null) parts.push(`≤${Math.round(q.max_ratio * 100)}%`);
+  return parts.join(',');
+}
+
 export function formatWatermarkAndSourceTags(
-  s: Pick<FactorSetFilterSpec, 'rolling' | 'max_discovery_end_date' | 'sources' | 'exclude_sources'>,
+  s: Pick<
+    FactorSetFilterSpec,
+    | 'rolling'
+    | 'max_discovery_end_date'
+    | 'sources'
+    | 'exclude_sources'
+    | 'include_field_groups'
+    | 'exclude_field_groups'
+    | 'field_group_quotas'
+  >,
 ): string[] {
   const tags: string[] = [];
   if (s.rolling?.watermark_mode) {
@@ -36,6 +72,21 @@ export function formatWatermarkAndSourceTags(
   }
   if (s.exclude_sources?.length) {
     tags.push(`排除来源：${s.exclude_sources.map(src => factorSources[src]).join(' / ')}`);
+  }
+  if (s.include_field_groups?.length) {
+    tags.push(`仅族系：${s.include_field_groups.map(g => fieldGroupLabels[g]).join(' / ')}`);
+  }
+  if (s.exclude_field_groups?.length) {
+    tags.push(`排除族系：${s.exclude_field_groups.map(g => fieldGroupLabels[g]).join(' / ')}`);
+  }
+  if (s.field_group_quotas) {
+    const entries = Object.entries(s.field_group_quotas) as [FieldGroup, FieldGroupQuota | undefined][];
+    const formatted = entries
+      .filter((entry): entry is [FieldGroup, FieldGroupQuota] => entry[1] != null)
+      .map(([g, q]) => `${fieldGroupLabels[g]}(${formatQuotaRange(q)})`);
+    if (formatted.length) {
+      tags.push(`族系配额：${formatted.join(' · ')}`);
+    }
   }
   return tags;
 }

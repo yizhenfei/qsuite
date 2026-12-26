@@ -310,6 +310,8 @@ fn prod_factor_v30_jobs_v19_upgrades_in_place_to_v32_v20_with_original_checksum(
          );
          DROP INDEX IF EXISTS idx_factor_gru_seg_models_blob;
          DROP TABLE IF EXISTS factor_gru_segment_models;
+         ALTER TABLE study_factor_sets DROP COLUMN quota_shortfalls_json;
+         ALTER TABLE study_factor_set_slices DROP COLUMN quota_shortfalls_json;
          DELETE FROM schema_migrations WHERE (namespace = 'factor' AND version >= 31) OR (namespace = 'jobs' AND version >= 20);
          PRAGMA foreign_keys = ON;",
     )
