@@ -317,10 +317,18 @@ def run_ro_query(conn, sql, params=()):
     finally:
         conn.set_progress_handler(None, 0)
 
+def _is_sqlite_corrupt_err(exc):
+    msg = str(exc).lower()
+    return any(tok in msg for tok in ("malformed", "not a database", "corrupt"))
+
 sqlite_info = {
     "db_path": str(db_path),
     "db_exists": db_path.is_file(),
+    "db_size_bytes": db_path.stat().st_size if db_path.is_file() else 0,
+    "db_empty": db_path.is_file() and db_path.stat().st_size == 0,
+    "probe_blocked": False,
     "quick_check": None,
+    "quick_check_corrupt": False,
     "quick_check_probe_error": False,
     "schema_migrations": {},
     "worker_metrics": {},
@@ -329,7 +337,7 @@ sqlite_info = {
     "system_alerts": {},
     "errors": [],
 }
-if db_path.is_file():
+if db_path.is_file() and not sqlite_info["db_empty"]:
     conn = None
     try:
         uri = f"file:{urllib.parse.quote(str(db_path), safe='/')}?mode=ro"
@@ -345,11 +353,20 @@ if db_path.is_file():
             try:
                 qc_rows = run_ro_query(conn, "PRAGMA quick_check;")
                 qc_vals = [str(r[0]) for r in qc_rows]
-                sqlite_info["quick_check"] = "ok" if qc_vals == ["ok"] else "; ".join(qc_vals[:5])
+                if qc_vals == ["ok"]:
+                    sqlite_info["quick_check"] = "ok"
+                else:
+                    sqlite_info["quick_check"] = "; ".join(qc_vals[:5])
+                    sqlite_info["quick_check_corrupt"] = True
             except Exception as exc:
-                sqlite_info["quick_check_probe_error"] = True
-                sqlite_info["quick_check"] = f"error: {exc}"
-                sqlite_info["errors"].append(f"quick_check: {exc}")
+                if _is_sqlite_corrupt_err(exc):
+                    sqlite_info["quick_check_corrupt"] = True
+                    sqlite_info["quick_check"] = f"corrupt: {exc}"
+                else:
+                    sqlite_info["probe_blocked"] = True
+                    sqlite_info["quick_check_probe_error"] = True
+                    sqlite_info["quick_check"] = f"error: {exc}"
+                    sqlite_info["errors"].append(f"quick_check: {exc}")
         if "schema_migrations" in tables:
             try:
                 rows = run_ro_query(
@@ -506,7 +523,14 @@ if db_path.is_file():
             except Exception as exc:
                 sqlite_info["errors"].append(f"system_alerts: {exc}")
     except Exception as exc:
-        sqlite_info["errors"].append(f"open: {exc}")
+        if _is_sqlite_corrupt_err(exc):
+            sqlite_info["quick_check_corrupt"] = True
+            sqlite_info["quick_check"] = f"corrupt: {exc}"
+        else:
+            sqlite_info["probe_blocked"] = True
+            if has_migration and sqlite_info["quick_check"] is None:
+                sqlite_info["quick_check_probe_error"] = True
+            sqlite_info["errors"].append(f"open: {exc}")
     finally:
         if conn is not None:
             conn.close()
@@ -556,6 +580,11 @@ print(json.dumps(result, ensure_ascii=False, separators=(",", ":")))
 '''
 
 
+def _is_sqlite_corrupt_error(exc: Exception) -> bool:
+    msg = str(exc).lower()
+    return any(tok in msg for tok in ("malformed", "not a database", "corrupt"))
+
+
 def probe_sqlite_readonly(
     db_path: Path,
     *,
@@ -569,10 +598,18 @@ def probe_sqlite_readonly(
     deploy_sec_floor = deploy_ts[:19] if len(deploy_ts) >= 19 else deploy_ts
     deploy_minute_prefix = deploy_ts[:16] if len(deploy_ts) >= 16 else ""
 
+    db_exists = db_path.is_file()
+    db_size = db_path.stat().st_size if db_exists else 0
+    db_empty = db_exists and db_size == 0
+
     info: dict[str, Any] = {
         "db_path": str(db_path),
-        "db_exists": db_path.is_file(),
+        "db_exists": db_exists,
+        "db_size_bytes": db_size,
+        "db_empty": db_empty,
+        "probe_blocked": False,
         "quick_check": None,
+        "quick_check_corrupt": False,
         "quick_check_probe_error": False,
         "schema_migrations": {},
         "worker_metrics": {},
@@ -581,7 +618,7 @@ def probe_sqlite_readonly(
         "system_alerts": {},
         "errors": [],
     }
-    if not db_path.is_file():
+    if not db_exists or db_empty:
         return info
 
     def _run_query(
@@ -614,13 +651,20 @@ def probe_sqlite_readonly(
             try:
                 qc_rows = _run_query(conn, "PRAGMA quick_check;")
                 qc_vals = [str(r[0]) for r in qc_rows]
-                info["quick_check"] = (
-                    "ok" if qc_vals == ["ok"] else "; ".join(qc_vals[:5])
-                )
+                if qc_vals == ["ok"]:
+                    info["quick_check"] = "ok"
+                else:
+                    info["quick_check"] = "; ".join(qc_vals[:5])
+                    info["quick_check_corrupt"] = True
             except Exception as exc:
-                info["quick_check_probe_error"] = True
-                info["quick_check"] = f"error: {exc}"
-                info["errors"].append(f"quick_check: {exc}")
+                if _is_sqlite_corrupt_error(exc):
+                    info["quick_check_corrupt"] = True
+                    info["quick_check"] = f"corrupt: {exc}"
+                else:
+                    info["probe_blocked"] = True
+                    info["quick_check_probe_error"] = True
+                    info["quick_check"] = f"error: {exc}"
+                    info["errors"].append(f"quick_check: {exc}")
         if "schema_migrations" in tables:
             rows = _run_query(
                 conn,
@@ -762,7 +806,14 @@ def probe_sqlite_readonly(
                 "active": active,
             }
     except Exception as exc:
-        info["errors"].append(f"open: {exc}")
+        if _is_sqlite_corrupt_error(exc):
+            info["quick_check_corrupt"] = True
+            info["quick_check"] = f"corrupt: {exc}"
+        else:
+            info["probe_blocked"] = True
+            if has_migration and info["quick_check"] is None:
+                info["quick_check_probe_error"] = True
+            info["errors"].append(f"open: {exc}")
     finally:
         if conn is not None:
             conn.close()
@@ -943,18 +994,36 @@ def evaluate_sample(
 
     # SQLite evidence checks
     db_exists = sqlite_info.get("db_exists")
+    db_empty = bool(sqlite_info.get("db_empty")) or (
+        db_exists is True and sqlite_info.get("db_size_bytes") == 0
+    )
+    sqlite_errors = sqlite_info.get("errors") or []
+    sqlite_probe_blocked = bool(sqlite_info.get("probe_blocked")) or bool(
+        sqlite_info.get("quick_check_probe_error")
+    )
+
     if db_exists is False:
         review_reasons.append(
             f"sqlite_db_missing (db_path={sqlite_info.get('db_path', 'unknown')})"
         )
-    elif has_migration:
-        qc = sqlite_info.get("quick_check")
-        if sqlite_info.get("quick_check_probe_error"):
-            review_reasons.append(f"sqlite_quick_check_probe_error ({qc!r})")
-        elif qc != "ok":
-            hard_reasons.append(f"sqlite_quick_check_failed (result={qc!r})")
+    elif db_empty:
+        hard_reasons.append(
+            f"sqlite_db_empty (0 bytes at {sqlite_info.get('db_path', 'unknown')})"
+        )
+    else:
+        if sqlite_info.get("quick_check_corrupt"):
+            hard_reasons.append(
+                f"sqlite_quick_check_failed (result={sqlite_info.get('quick_check')!r})"
+            )
+        elif has_migration:
+            qc = sqlite_info.get("quick_check")
+            if sqlite_probe_blocked or (qc is None and sqlite_errors):
+                review_reasons.append(
+                    f"sqlite_quick_check_probe_error ({qc or '; '.join(map(str, sqlite_errors))!r})"
+                )
+            elif qc != "ok":
+                hard_reasons.append(f"sqlite_quick_check_failed (result={qc!r})")
 
-    sqlite_errors = sqlite_info.get("errors") or []
     if sqlite_errors:
         review_reasons.append(
             f"sqlite_probe_errors: {'; '.join(map(str, sqlite_errors))}"

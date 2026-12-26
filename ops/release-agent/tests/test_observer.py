@@ -304,3 +304,52 @@ def test_probe_sqlite_readonly_timestamp_boundaries_and_hash_path(tmp_path: Path
     info2 = observer.probe_sqlite_readonly(db_path, deploy_ts="2026-12-26T12:00:35Z")
     assert info2["worker_metrics"]["active_workers"] == 1
     assert info2["worker_metrics"]["latest_bucket_utc"] == "2026-12-26T12:01"
+
+
+def test_observer_zero_byte_db_never_healthy_and_exclusive_lock_is_needs_review(
+    tmp_path: Path,
+) -> None:
+    # 1. 0-byte db/qsuite.db MUST NEVER return healthy (both migration & non-migration)!
+    zero_db = tmp_path / "zero" / "db" / "qsuite.db"
+    zero_db.parent.mkdir(parents=True)
+    zero_db.write_bytes(b"")
+
+    zero_info = observer.probe_sqlite_readonly(zero_db, has_migration=False)
+    assert zero_info["db_exists"] is True
+    assert zero_info["db_size_bytes"] == 0
+    assert zero_info["db_empty"] is True
+
+    for has_mig in (False, True):
+        sample = _healthy_sample()
+        sample["sqlite"] = zero_info
+        verdict = observer.evaluate_sample(sample, has_migration=has_mig)
+        assert verdict["verdict"] == "hard_rollback"
+        assert any("sqlite_db_empty" in r for r in verdict["reasons"])
+
+    # 2. Exclusive SQLite lock during migration probe -> MUST be needs_review (NEVER hard_rollback!)
+    locked_db = tmp_path / "locked" / "db" / "qsuite.db"
+    locked_db.parent.mkdir(parents=True)
+    writer = sqlite3.connect(locked_db, isolation_level=None)
+    writer.execute("CREATE TABLE schema_migrations(namespace TEXT, version INTEGER)")
+    writer.execute("INSERT INTO schema_migrations VALUES ('factor', 35)")
+    # Acquire an EXCLUSIVE lock so any reader blocks until timeout!
+    writer.execute("BEGIN EXCLUSIVE")
+    try:
+        locked_info = observer.probe_sqlite_readonly(
+            locked_db,
+            has_migration=True,
+            query_timeout_secs=0.05,
+        )
+    finally:
+        writer.execute("ROLLBACK")
+        writer.close()
+
+    assert locked_info["probe_blocked"] is True
+    assert locked_info["quick_check_corrupt"] is False
+    assert locked_info["errors"]
+
+    sample_locked = _healthy_sample()
+    sample_locked["sqlite"] = locked_info
+    verdict_locked = observer.evaluate_sample(sample_locked, has_migration=True)
+    assert verdict_locked["verdict"] == "needs_review"
+    assert any("sqlite_quick_check_probe_error" in r or "sqlite_probe_errors" in r for r in verdict_locked["reasons"])
