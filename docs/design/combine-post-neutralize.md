@@ -16,7 +16,7 @@
 
 | 维度 | 路径一（选定）：组合层 `CombineConfig.post_neutralize` | 路径二（放弃）：课题层 `NeutralizeMode::SectorSizeVol` |
 | --- | --- | --- |
-| **业务语义闭环** | 直接作用于组合输出的 `obs.signal`，同步降低 `report.research.corr_vol`、对齐 `qsuite-eval` 模拟与 `qsuite-backtest` 策略信号。 | `report.research.corr_vol` 定义在原始未中性化 `obs.signal` 上（[size-neutralization.md](size-neutralization.md#37-原始风格诊断保留)），且 `qsuite-backtest` 不执行 `NeutralizeMode`；无法直接压降报告 `corr_vol` 或保护回测持仓。 |
+| **业务语义闭环** | 直接作用于组合输出的 `obs.signal`，按 `strength` 扣除经 MAD 缩尾标准化后的受控线性波动率拟合分量（使受控偏回归斜率线性收缩至 `1 - strength`），并统一作用于 `qsuite-eval` 报告诊断、模拟与 `qsuite-backtest` 策略信号；逐日 Spearman `corr_vol` 及其有符号均值受行业/市值共线性与秩变换影响，需按目标研究窗口实测确认。 | `report.research.corr_vol` 定义在原始未中性化 `obs.signal` 上（[size-neutralization.md](size-neutralization.md#37-原始风格诊断保留)），且 `qsuite-backtest` 不执行 `NeutralizeMode`；无法直接作用于原始输出信号或保护回测持仓。 |
 | **可控强度与窗口** | 支持连续收缩强度 $\lambda \in (0, 1]$ 与窗口 `lookback_days ∈ 5..=250`，温和控拥挤而不强行归零。 | 枚举写死 $\lambda = 1.0$ 硬剥离与固定窗口，容易过度扼杀低波 Alpha。 |
 | **数据库与缓存影响** | **零 SQLite 迁移**（复用 `combine_config_json`）、**零 `eval_v4` / `fp_v2` / `panel_v3` 缓存失效**，既有 `sector_size` 课题、因子库与指纹 100% 复用。 | 须触发 `factor` Schema 迁移重建 `mining_arenas` 表与 7 个触发器；全库评测与排斥圈指纹失效；已有课题不可原地切换。 |
 | **模型覆盖与兼容性** | 100% 覆盖全部 6 种组合模型（`equal_rank` / `winsor_zscore` / `ic_ir_linear` / `ridge` / `huber` / `lgbm`）；`post_neutralize: None` 时历史配置、序列化与 `combo_hash` 逐字节不变。 | 仅影响评测模拟器，且须改动 `EvalConfig`、`MineEvalConfig`、`GruTrainConfig`、靶场与前端大量表单。 |
@@ -28,7 +28,7 @@
 - 默认 `controls = "sector_size"` 先按与 `qsuite-eval::neutralize` 同口径的 Frisch-Waugh 两步 OLS 将对数波动率投影至行业+市值正交补空间 $v_\perp = M_S x$，再执行 $s' = s - \lambda \hat{\beta}_{v \mid S} v_\perp$：
   - 代数满足 $P_S s' = P_S s$，**零反向注入行业与市值暴露**；
   - 在 `qsuite-eval(sector_size)` 中满足 $M_S s' = M_S s - \lambda \hat{\beta}_{v \mid S} v_\perp$，与课题中性化口径严格自洽；
-- 同时保留 `controls = "none"` 选项（纯市场去均值 $v_\perp = x - \bar{x}$），供需要无条件压缩总波动率秩相关（含行业间波动率差异）或无行业/市值场景显式选用。
+- 同时保留 `controls = "none"` 选项（纯市场去均值 $v_\perp = x - \bar{x}$），供需要无条件扣除全市场对数波动率线性分量（含行业间波动率差异）或无行业/市值场景显式选用。
 
 ---
 
@@ -66,7 +66,7 @@ flowchart TB
 
 固定为 **`fuse_day_members` → `post_neutralize_day` → `SignalEma::step_day`**：
 1. 先逐日剔除横截面波动率拥挤，再经 `SignalEma` 跨日平滑，可抑制每日截面斜率 $\hat{\beta}_t$ 估计噪声引发的无谓换手；
-2. 当同时开启 `signal_ema_halflife` 时，EMA 预热起点回溯至 `earliest_model`，由于 `combine_inference_warmup` 已纳入 `lookback_days`，回溯首日同样具备完整 `L` 日历史行情，训练 OOS 与离线重放保持 100% `bit-exact`。
+2. 当同时开启 `signal_ema_halflife` 时，EMA 预热起点回溯至 `earliest_model`，推理与评估侧通过 `combine_inference_warmup_for_projection` 尽力预取 `L` 日前导行情（若可用历史不足 `L` 日则首日跳过后正交、待累计满 `L` 日后自然生效），训练 OOS 与离线重放执行同一套判定，保持 100% `bit-exact`。
 
 ---
 
@@ -145,7 +145,7 @@ pub struct PostNeutralizeConfig {
      $$\hat{\beta} = \frac{\sum_{i \in I_{\text{valid}}} s^{\text{win}}_i \cdot v_{\perp, i}}{\sum_{i \in I_{\text{valid}}} v_{\perp, i}^2}$$
    - 仅对 $i \in I_{\text{valid}}$ 更新信号，其余有限股票保持原值不动：
      $$s'_i = s_i - \lambda \cdot \hat{\beta} \cdot v_{\perp, i}, \qquad \lambda = \text{strength} \in (0, 1]$$
-   - **口径说明**：`strength` 收缩的是「受控风格偏回归斜率」，与逐日 Spearman 秩相关 `corr_vol` 呈平滑单调压降关系（而非按比例直接缩放逐日 `corr_vol`）；不同 `controls` 与因子池下达成目标 `|corr_vol|` 对应的推荐 `strength` 应由样本内实证选定，不承诺任意档位在任意交易日绝对值均 `<= 0.25`。
+   - **口径说明**：本变换按 `strength` 扣除经 MAD 缩尾标准化后的受控线性波动率拟合分量（使受控偏回归斜率线性收缩至 `1 - strength`）；逐日 Spearman `corr_vol` 及其有符号均值受行业/市值共线性与秩变换影响，不保证同步或单调下降，不同 `controls` 与因子池下达成目标 `|corr_vol|` 对应的推荐 `strength` 需按目标研究窗口实测确认。
 
 ---
 
