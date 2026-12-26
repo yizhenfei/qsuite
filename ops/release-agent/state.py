@@ -1,0 +1,591 @@
+#!/usr/bin/env python3
+"""Bounded state, log truncation, and rolling GC utilities (§4.5 retention policy)."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shutil
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+MAX_BLOCKED_COMMITS = 50
+MAX_LOG_BYTES = 10 * 1024 * 1024  # 10 MiB
+KEEP_VERIFIED_RUNS = 30
+KEEP_INCIDENT_RUNS = 20
+HISTORY_ROTATE_BYTES = 5 * 1024 * 1024  # 5 MiB
+HISTORY_KEEP_LINES = 2000
+KEEP_ROLLED_BACK_DIRS = 2
+
+VERIFIED_OUTCOMES: frozenset[str] = frozenset(
+    {"verified", "healthy", "up_to_date", "skipped"}
+)
+INCIDENT_OUTCOMES: frozenset[str] = frozenset(
+    {"rolled_back", "rollback", "failed", "halted", "needs_review", "incident"}
+)
+
+
+def utc_now_iso() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _atomic_write_bytes(path: Path, data: bytes, mode: int | None = None) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.parent / f".{path.name}.tmp.{os.getpid()}"
+    try:
+        with open(tmp_path, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        if mode is not None:
+            os.chmod(tmp_path, mode)
+        os.replace(tmp_path, path)
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def default_release_state() -> dict[str, Any]:
+    return {
+        "schema_version": 1,
+        "last_deployed_sha": None,
+        "last_checked_sha": None,
+        "last_cli_sync": {},
+        "blocked_commits": [],
+        "updated_at": None,
+    }
+
+
+def load_release_state(path: Path) -> dict[str, Any]:
+    """Load Mac mini ``release-state.json``, returning defaults if absent."""
+    if not path.is_file():
+        return default_release_state()
+    raw = path.read_text(encoding="utf-8")
+    doc = json.loads(raw)
+    if not isinstance(doc, dict):
+        raise ValueError(f"release state must be a JSON object: {path}")
+    merged = default_release_state()
+    merged.update(doc)
+    blocked = merged.get("blocked_commits")
+    if not isinstance(blocked, list):
+        raise ValueError(f"blocked_commits must be a JSON array: {path}")
+    return merged
+
+
+def save_release_state(
+    path: Path,
+    state: dict[str, Any],
+    *,
+    max_blocked: int = MAX_BLOCKED_COMMITS,
+) -> dict[str, Any]:
+    """Atomically write ``release-state.json`` with FIFO cap on ``blocked_commits``."""
+    if max_blocked < 1:
+        raise ValueError(f"max_blocked must be >= 1, got {max_blocked}")
+    out = default_release_state()
+    out.update(state)
+    blocked = list(out.get("blocked_commits") or [])
+    if len(blocked) > max_blocked:
+        blocked = blocked[-max_blocked:]
+    out["blocked_commits"] = blocked
+    out["updated_at"] = utc_now_iso()
+    payload = (json.dumps(out, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    _atomic_write_bytes(path, payload)
+    return out
+
+
+def record_blocked_commit(
+    path: Path,
+    commit: str,
+    reason: str,
+    *,
+    release_id: str | None = None,
+    max_blocked: int = MAX_BLOCKED_COMMITS,
+) -> dict[str, Any]:
+    """Append or refresh a blocked commit entry and enforce the FIFO rolling cap."""
+    commit = commit.strip()
+    if not commit:
+        raise ValueError("commit must not be empty")
+    state = load_release_state(path)
+    blocked = [
+        entry
+        for entry in state.get("blocked_commits", [])
+        if not (isinstance(entry, dict) and entry.get("commit") == commit)
+    ]
+    blocked.append(
+        {
+            "commit": commit,
+            "short_sha": commit[:12],
+            "reason": reason,
+            "release_id": release_id,
+            "blocked_at": utc_now_iso(),
+        }
+    )
+    state["blocked_commits"] = blocked
+    return save_release_state(path, state, max_blocked=max_blocked)
+
+
+def is_commit_blocked(state: dict[str, Any], commit: str) -> bool:
+    """Return True if ``commit`` (full or 12-char short SHA) is in ``blocked_commits``."""
+    commit = commit.strip()
+    if not commit:
+        return False
+    for entry in state.get("blocked_commits") or []:
+        if isinstance(entry, str):
+            if entry == commit or (len(commit) == 12 and entry[:12] == commit):
+                return True
+        elif isinstance(entry, dict):
+            stored = str(entry.get("commit") or "")
+            stored_short = str(entry.get("short_sha") or stored[:12])
+            if stored == commit or (len(commit) == 12 and stored_short == commit):
+                return True
+    return False
+
+
+def _decode_utf8_prefix(data: bytes, limit: int) -> bytes:
+    if limit <= 0:
+        return b""
+    chunk = data[:limit]
+    return chunk.decode("utf-8", errors="ignore").encode("utf-8")
+
+
+def _decode_utf8_suffix(data: bytes, limit: int) -> bytes:
+    if limit <= 0:
+        return b""
+    chunk = data[-limit:]
+    return chunk.decode("utf-8", errors="ignore").encode("utf-8")
+
+
+def truncate_log_bytes(
+    raw: bytes, *, max_bytes: int = MAX_LOG_BYTES
+) -> tuple[bytes, bool, int]:
+    """Hard-cap log bytes to ``max_bytes`` while retaining head + tail excerpts."""
+    if max_bytes < 64:
+        raise ValueError(f"max_bytes must be >= 64, got {max_bytes}")
+    original_len = len(raw)
+    if original_len <= max_bytes:
+        return raw, False, 0
+
+    dropped_est = original_len - max_bytes
+    marker = (
+        f"\n... [TRUNCATED: dropped ~{dropped_est} bytes; "
+        f"original={original_len} bytes, limit={max_bytes} bytes] ...\n"
+    ).encode("utf-8")
+
+    if len(marker) >= max_bytes:
+        trimmed = _decode_utf8_prefix(marker, max_bytes)
+        return trimmed, True, original_len - len(trimmed)
+
+    budget = max_bytes - len(marker)
+    head_budget = budget // 2
+    tail_budget = budget - head_budget
+    head = _decode_utf8_prefix(raw, head_budget)
+    tail = _decode_utf8_suffix(raw, tail_budget)
+    dropped = max(0, original_len - len(head) - len(tail))
+    final_marker = (
+        f"\n... [TRUNCATED: dropped {dropped} bytes; "
+        f"original={original_len} bytes, limit={max_bytes} bytes] ...\n"
+    ).encode("utf-8")
+    if len(head) + len(final_marker) + len(tail) > max_bytes:
+        overflow = len(head) + len(final_marker) + len(tail) - max_bytes
+        if overflow <= len(tail):
+            tail = _decode_utf8_suffix(tail, len(tail) - overflow)
+        else:
+            tail = b""
+            head = _decode_utf8_prefix(head, max(0, max_bytes - len(final_marker)))
+    result = head + final_marker + tail
+    return result, True, dropped
+
+
+def write_bounded_log(
+    log_path: Path,
+    content: str | bytes,
+    *,
+    max_bytes: int = MAX_LOG_BYTES,
+) -> dict[str, Any]:
+    """Write a run log file capped at ``max_bytes`` (default 10 MiB)."""
+    raw = content.encode("utf-8") if isinstance(content, str) else content
+    bounded, truncated, dropped = truncate_log_bytes(raw, max_bytes=max_bytes)
+    _atomic_write_bytes(log_path, bounded)
+    return {
+        "path": str(log_path),
+        "original_bytes": len(raw),
+        "written_bytes": len(bounded),
+        "truncated": truncated,
+        "dropped_bytes": dropped,
+    }
+
+
+def append_bounded_jsonl(
+    log_path: Path,
+    record: dict[str, Any],
+    *,
+    max_bytes: int = MAX_LOG_BYTES,
+) -> dict[str, Any]:
+    """Append a JSONL record while enforcing a strict ``max_bytes`` cap."""
+    if max_bytes < 128:
+        raise ValueError(f"max_bytes must be >= 128, got {max_bytes}")
+    line_bytes = (
+        json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n"
+    ).encode("utf-8")
+    existing = log_path.read_bytes() if log_path.is_file() else b""
+    combined = existing + line_bytes
+    if len(combined) <= max_bytes:
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        with open(log_path, "ab") as fh:
+            fh.write(line_bytes)
+        return {
+            "path": str(log_path),
+            "written_bytes": len(combined),
+            "truncated": False,
+        }
+
+    # Compact keeping head lines + valid JSON truncation marker + tail lines.
+    lines = [ln for ln in combined.splitlines(keepends=True) if ln.strip()]
+    marker_stub = (
+        json.dumps(
+            {"_truncated": True, "limit_bytes": max_bytes, "dropped_lines": 0},
+            separators=(",", ":"),
+        )
+        + "\n"
+    ).encode("utf-8")
+
+    # Reserve generous room for the actual dropped_lines count digits.
+    marker_reserve = len(marker_stub) + 32
+    budget = max(0, max_bytes - marker_reserve)
+    head_budget = budget // 3
+    tail_budget = budget - head_budget
+
+    head_lines: list[bytes] = []
+    head_size = 0
+    head_idx = 0
+    while head_idx < len(lines) and head_size + len(lines[head_idx]) <= head_budget:
+        head_lines.append(lines[head_idx])
+        head_size += len(lines[head_idx])
+        head_idx += 1
+
+    tail_lines: list[bytes] = []
+    tail_size = 0
+    tail_idx = len(lines) - 1
+    while tail_idx >= head_idx and tail_size + len(lines[tail_idx]) <= tail_budget:
+        tail_lines.append(lines[tail_idx])
+        tail_size += len(lines[tail_idx])
+        tail_idx -= 1
+    tail_lines.reverse()
+
+    dropped_lines = max(0, tail_idx - head_idx + 1)
+    marker = (
+        json.dumps(
+            {
+                "_truncated": True,
+                "limit_bytes": max_bytes,
+                "dropped_lines": dropped_lines,
+            },
+            separators=(",", ":"),
+        )
+        + "\n"
+    ).encode("utf-8")
+
+    compacted = b"".join(head_lines) + marker + b"".join(tail_lines)
+    if len(compacted) > max_bytes:
+        # Single huge line fallback: keep only marker (or truncated tail).
+        compacted = marker if len(marker) <= max_bytes else marker[:max_bytes]
+    _atomic_write_bytes(log_path, compacted)
+    return {
+        "path": str(log_path),
+        "written_bytes": len(compacted),
+        "truncated": True,
+        "dropped_lines": dropped_lines,
+    }
+
+
+def prepare_run_dir(runs_root: Path, release_id: str) -> Path:
+    run_dir = runs_root / release_id
+    run_dir.mkdir(parents=True, exist_ok=True)
+    return run_dir
+
+
+def write_run_manifest(run_dir: Path, manifest: dict[str, Any]) -> Path:
+    run_dir.mkdir(parents=True, exist_ok=True)
+    manifest_path = run_dir / "manifest.json"
+    out = dict(manifest)
+    out.setdefault("updated_at", utc_now_iso())
+    payload = (json.dumps(out, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    _atomic_write_bytes(manifest_path, payload)
+    return manifest_path
+
+
+def _classify_run_dir(run_dir: Path) -> str:
+    manifest_path = run_dir / "manifest.json"
+    if manifest_path.is_file():
+        try:
+            doc = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            doc = None
+        if isinstance(doc, dict):
+            outcome = str(doc.get("outcome") or "").strip().lower()
+            if outcome in INCIDENT_OUTCOMES:
+                return "incident"
+            if outcome in VERIFIED_OUTCOMES:
+                return "verified"
+    lowered = run_dir.name.lower()
+    if any(tok in lowered for tok in ("rollback", "failed", "halted", "incident")):
+        return "incident"
+    return "verified"
+
+
+def _dir_size_bytes(path: Path) -> int:
+    total = 0
+    for root, _dirs, files in os.walk(path):
+        for fname in files:
+            try:
+                total += (Path(root) / fname).stat().st_size
+            except OSError:
+                continue
+    return total
+
+
+def gc_run_dirs(
+    runs_root: Path,
+    *,
+    keep_verified: int = KEEP_VERIFIED_RUNS,
+    keep_incidents: int = KEEP_INCIDENT_RUNS,
+    protect: set[str] | None = None,
+) -> dict[str, Any]:
+    """GC ``runs/<release_id>/`` directories independently for verified vs incident buckets."""
+    if keep_verified < 0 or keep_incidents < 0:
+        raise ValueError("keep_verified and keep_incidents must be >= 0")
+    if not runs_root.is_dir():
+        return {
+            "runs_root": str(runs_root),
+            "kept_verified": [],
+            "kept_incidents": [],
+            "deleted": [],
+            "freed_bytes": 0,
+        }
+
+    protected = set(protect or ())
+    verified_dirs: list[tuple[int, str, Path]] = []
+    incident_dirs: list[tuple[int, str, Path]] = []
+
+    for entry in runs_root.iterdir():
+        if entry.is_symlink() or not entry.is_dir():
+            continue
+        try:
+            mtime_ns = entry.stat().st_mtime_ns
+        except OSError:
+            continue
+        bucket = _classify_run_dir(entry)
+        item = (mtime_ns, entry.name, entry)
+        if bucket == "incident":
+            incident_dirs.append(item)
+        else:
+            verified_dirs.append(item)
+
+    verified_dirs.sort(key=lambda x: (x[0], x[1]), reverse=True)
+    incident_dirs.sort(key=lambda x: (x[0], x[1]), reverse=True)
+
+    def _split(
+        items: list[tuple[int, str, Path]], limit: int
+    ) -> tuple[list[str], list[Path]]:
+        kept_names: set[str] = {name for _, name, _ in items if name in protected}
+        for _, name, _ in items:
+            if len(kept_names) >= limit:
+                break
+            kept_names.add(name)
+        kept_ordered = [name for _, name, _ in items if name in kept_names]
+        to_delete = [path for _, name, path in items if name not in kept_names]
+        return kept_ordered, to_delete
+
+    kept_verified, del_verified = _split(verified_dirs, keep_verified)
+    kept_incidents, del_incidents = _split(incident_dirs, keep_incidents)
+
+    deleted: list[str] = []
+    freed_bytes = 0
+    for path in del_verified + del_incidents:
+        freed_bytes += _dir_size_bytes(path)
+        shutil.rmtree(path, ignore_errors=False)
+        deleted.append(path.name)
+
+    return {
+        "runs_root": str(runs_root),
+        "kept_verified": kept_verified,
+        "kept_incidents": kept_incidents,
+        "deleted": deleted,
+        "freed_bytes": freed_bytes,
+    }
+
+
+def rotate_release_history_jsonl(
+    path: Path,
+    *,
+    max_bytes: int = HISTORY_ROTATE_BYTES,
+    keep_lines: int = HISTORY_KEEP_LINES,
+) -> dict[str, Any]:
+    """Rotate ``release-history.jsonl`` to ``.1`` when larger than ``max_bytes``."""
+    if max_bytes < 1 or keep_lines < 1:
+        raise ValueError("max_bytes and keep_lines must be >= 1")
+    if not path.is_file():
+        return {
+            "path": str(path),
+            "rotated": False,
+            "size_bytes": 0,
+            "kept_lines": 0,
+            "archive_path": None,
+        }
+
+    st = path.stat()
+    size_bytes = st.st_size
+    if size_bytes <= max_bytes:
+        raw_lines = [
+            ln for ln in path.read_text(encoding="utf-8").splitlines() if ln.strip()
+        ]
+        return {
+            "path": str(path),
+            "rotated": False,
+            "size_bytes": size_bytes,
+            "kept_lines": len(raw_lines),
+            "archive_path": None,
+        }
+
+    raw_bytes = path.read_bytes()
+    archive_path = path.with_name(f"{path.name}.1")
+    file_mode = st.st_mode & 0o777
+    _atomic_write_bytes(archive_path, raw_bytes, mode=file_mode)
+
+    all_lines = [ln for ln in raw_bytes.decode("utf-8").splitlines() if ln.strip()]
+    retained = all_lines[-keep_lines:]
+    active_bytes = ("\n".join(retained) + ("\n" if retained else "")).encode("utf-8")
+    _atomic_write_bytes(path, active_bytes, mode=file_mode)
+
+    return {
+        "path": str(path),
+        "rotated": True,
+        "original_bytes": size_bytes,
+        "new_bytes": len(active_bytes),
+        "original_lines": len(all_lines),
+        "kept_lines": len(retained),
+        "archive_path": str(archive_path),
+    }
+
+
+def gc_rolled_back_dirs(
+    backups_dir: Path,
+    *,
+    keep: int = KEEP_ROLLED_BACK_DIRS,
+    protect: set[str] | None = None,
+) -> dict[str, Any]:
+    """Keep at most ``keep`` newest ``rolled-back-*`` evidence directories."""
+    if keep < 1:
+        raise ValueError(f"keep must be >= 1, got {keep}")
+    if not backups_dir.is_dir():
+        return {
+            "backups_dir": str(backups_dir),
+            "kept": [],
+            "deleted": [],
+            "freed_bytes": 0,
+        }
+
+    protected = set(protect or ())
+    candidates: list[tuple[int, str, Path]] = []
+    for entry in backups_dir.iterdir():
+        if entry.is_symlink() or not entry.is_dir():
+            continue
+        if not entry.name.startswith("rolled-back-"):
+            continue
+        try:
+            mtime_ns = entry.stat().st_mtime_ns
+        except OSError:
+            continue
+        candidates.append((mtime_ns, entry.name, entry))
+
+    candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    kept_set: set[str] = {name for _, name, _ in candidates if name in protected}
+    for _, name, _ in candidates:
+        if len(kept_set) >= keep:
+            break
+        kept_set.add(name)
+
+    kept = [name for _, name, _ in candidates if name in kept_set]
+    deleted: list[str] = []
+    freed_bytes = 0
+    for _, name, path in candidates:
+        if name in kept_set:
+            continue
+        freed_bytes += _dir_size_bytes(path)
+        shutil.rmtree(path, ignore_errors=False)
+        deleted.append(name)
+
+    return {
+        "backups_dir": str(backups_dir),
+        "kept": kept,
+        "deleted": deleted,
+        "freed_bytes": freed_bytes,
+    }
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_gc = sub.add_parser("gc-runs", help="GC runs/<release_id>/ directories")
+    p_gc.add_argument("--runs-root", type=Path, required=True)
+    p_gc.add_argument("--keep-verified", type=int, default=KEEP_VERIFIED_RUNS)
+    p_gc.add_argument("--keep-incidents", type=int, default=KEEP_INCIDENT_RUNS)
+    p_gc.add_argument("--protect", action="append", default=[])
+
+    p_rot = sub.add_parser(
+        "rotate-history", help="Rotate release-history.jsonl if over 5 MiB"
+    )
+    p_rot.add_argument("--path", type=Path, required=True)
+    p_rot.add_argument("--max-bytes", type=int, default=HISTORY_ROTATE_BYTES)
+    p_rot.add_argument("--keep-lines", type=int, default=HISTORY_KEEP_LINES)
+
+    p_blk = sub.add_parser("record-blocked", help="Record a blocked commit in state JSON")
+    p_blk.add_argument("--state-file", type=Path, required=True)
+    p_blk.add_argument("--commit", required=True)
+    p_blk.add_argument("--reason", required=True)
+    p_blk.add_argument("--release-id", default=None)
+    p_blk.add_argument("--max-blocked", type=int, default=MAX_BLOCKED_COMMITS)
+
+    p_show = sub.add_parser("show-state", help="Print release-state.json")
+    p_show.add_argument("--state-file", type=Path, required=True)
+
+    args = parser.parse_args(argv)
+
+    if args.cmd == "gc-runs":
+        res = gc_run_dirs(
+            args.runs_root,
+            keep_verified=args.keep_verified,
+            keep_incidents=args.keep_incidents,
+            protect=set(args.protect),
+        )
+    elif args.cmd == "rotate-history":
+        res = rotate_release_history_jsonl(
+            args.path,
+            max_bytes=args.max_bytes,
+            keep_lines=args.keep_lines,
+        )
+    elif args.cmd == "record-blocked":
+        res = record_blocked_commit(
+            args.state_file,
+            args.commit,
+            args.reason,
+            release_id=args.release_id,
+            max_blocked=args.max_blocked,
+        )
+    elif args.cmd == "show-state":
+        res = load_release_state(args.state_file)
+    else:
+        return 2
+
+    print(json.dumps(res, ensure_ascii=False, separators=(",", ":")))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,172 @@
+from __future__ import annotations
+
+import json
+import os
+import sys
+from pathlib import Path
+
+AGENT_DIR = Path(__file__).resolve().parent.parent
+if str(AGENT_DIR) not in sys.path:
+    sys.path.insert(0, str(AGENT_DIR))
+
+import state  # noqa: E402
+
+
+def test_blocked_commits_fifo_cap_at_50(tmp_path: Path) -> None:
+    state_file = tmp_path / "release-state.json"
+    shas = [f"{i:012x}{'a' * 52}" for i in range(65)]
+    for i, sha in enumerate(shas):
+        state.record_blocked_commit(
+            state_file, sha, reason=f"rollback-{i}", release_id=f"rel-{i}"
+        )
+
+    loaded = state.load_release_state(state_file)
+    blocked = loaded["blocked_commits"]
+    assert len(blocked) == 50
+    # Oldest 15 (0..14) evicted; newest 50 (15..64) retained in FIFO order.
+    assert blocked[0]["commit"] == shas[15]
+    assert blocked[-1]["commit"] == shas[64]
+    assert state.is_commit_blocked(loaded, shas[14]) is False
+    assert state.is_commit_blocked(loaded, shas[15][:12]) is True
+    assert state.is_commit_blocked(loaded, shas[64]) is True
+
+    # Re-recording an existing blocked commit updates it without growing count.
+    updated = state.record_blocked_commit(
+        state_file, shas[20], reason="updated-reason"
+    )
+    assert len(updated["blocked_commits"]) == 50
+    assert updated["blocked_commits"][-1]["commit"] == shas[20]
+    assert updated["blocked_commits"][-1]["reason"] == "updated-reason"
+
+
+def test_write_bounded_log_enforces_10mib_and_preserves_head_tail(tmp_path: Path) -> None:
+    # Verify exact 10 MiB default cap on an 11 MiB log.
+    big_log = tmp_path / "deploy.log"
+    head_tag = "HEAD_MARKER_BEGIN\n"
+    tail_tag = "\nTAIL_MARKER_END"
+    body = head_tag + ("x" * (11 * 1024 * 1024)) + tail_tag
+    res = state.write_bounded_log(big_log, body)
+    assert res["truncated"] is True
+    assert res["written_bytes"] <= state.MAX_LOG_BYTES
+    assert big_log.stat().st_size <= state.MAX_LOG_BYTES
+    content = big_log.read_text(encoding="utf-8")
+    assert content.startswith(head_tag)
+    assert content.endswith(tail_tag)
+    assert "TRUNCATED:" in content
+
+    # Verify UTF-8 safety with multi-byte characters under a small limit.
+    utf8_log = tmp_path / "utf8.log"
+    utf8_res = state.write_bounded_log(utf8_log, "中文日志内容" * 200, max_bytes=256)
+    assert utf8_res["truncated"] is True
+    assert utf8_log.stat().st_size <= 256
+    # Must decode cleanly as UTF-8.
+    decoded = utf8_log.read_text(encoding="utf-8")
+    assert "TRUNCATED:" in decoded
+
+
+def test_append_bounded_jsonl_stays_valid_jsonl_under_limit(tmp_path: Path) -> None:
+    obs_file = tmp_path / "observations.jsonl"
+    for i in range(40):
+        state.append_bounded_jsonl(
+            obs_file,
+            {"round": i, "payload": "a" * 80},
+            max_bytes=1024,
+        )
+    assert obs_file.stat().st_size <= 1024
+    lines = obs_file.read_text(encoding="utf-8").splitlines()
+    parsed = [json.loads(ln) for ln in lines]
+    assert any(obj.get("_truncated") is True for obj in parsed)
+    assert parsed[0]["round"] == 0
+    assert parsed[-1]["round"] == 39
+
+
+def test_gc_run_dirs_keeps_30_verified_and_20_incidents_independently(tmp_path: Path) -> None:
+    runs_root = tmp_path / "runs"
+    runs_root.mkdir()
+    base_ts = 1_700_000_000
+
+    # Create 40 verified run directories.
+    for i in range(40):
+        d = state.prepare_run_dir(runs_root, f"rel-ok-{i:03d}")
+        state.write_run_manifest(d, {"release_id": d.name, "outcome": "verified"})
+        (d / "deploy.log").write_text("ok\n", encoding="utf-8")
+        os.utime(d, (base_ts + i, base_ts + i))
+
+    # Create 28 incident run directories (mixed rollback / failed / halted).
+    incident_outcomes = ("rolled_back", "failed", "halted")
+    for i in range(28):
+        d = state.prepare_run_dir(runs_root, f"rel-inc-{i:03d}")
+        state.write_run_manifest(
+            d,
+            {"release_id": d.name, "outcome": incident_outcomes[i % len(incident_outcomes)]},
+        )
+        (d / "rollback.log").write_text("incident\n", encoding="utf-8")
+        os.utime(d, (base_ts + 1000 + i, base_ts + 1000 + i))
+
+    res = state.gc_run_dirs(runs_root)
+    assert len(res["kept_verified"]) == 30
+    assert len(res["kept_incidents"]) == 20
+    assert len(res["deleted"]) == 18  # 10 verified + 8 incidents
+    assert res["freed_bytes"] > 0
+
+    # Newest 30 verified (010..039) kept; oldest 10 (000..009) removed.
+    assert "rel-ok-039" in res["kept_verified"]
+    assert "rel-ok-010" in res["kept_verified"]
+    assert not (runs_root / "rel-ok-009").exists()
+
+    # Newest 20 incidents (008..027) kept; oldest 8 (000..007) removed.
+    assert "rel-inc-027" in res["kept_incidents"]
+    assert "rel-inc-008" in res["kept_incidents"]
+    assert not (runs_root / "rel-inc-007").exists()
+
+
+def test_rotate_release_history_jsonl_at_5mib_keeps_latest_2000(tmp_path: Path) -> None:
+    history = tmp_path / "release-history.jsonl"
+
+    # Under 5 MiB -> no rotation.
+    small_lines = [json.dumps({"seq": i, "pad": "z" * 100}) for i in range(10)]
+    history.write_text("\n".join(small_lines) + "\n", encoding="utf-8")
+    no_rot = state.rotate_release_history_jsonl(history)
+    assert no_rot["rotated"] is False
+    assert no_rot["archive_path"] is None
+
+    # Over 5 MiB with 2600 lines (~2.2 KiB each -> ~5.7 MiB) -> rotates to .1 and keeps 2000.
+    pad = "p" * 2200
+    many_lines = [json.dumps({"seq": i, "pad": pad}) for i in range(2600)]
+    history.write_text("\n".join(many_lines) + "\n", encoding="utf-8")
+    assert history.stat().st_size > state.HISTORY_ROTATE_BYTES
+
+    rot = state.rotate_release_history_jsonl(history)
+    assert rot["rotated"] is True
+    assert rot["original_lines"] == 2600
+    assert rot["kept_lines"] == 2000
+    archive = Path(rot["archive_path"])
+    assert archive.name == "release-history.jsonl.1"
+    assert archive.is_file()
+    assert len(archive.read_text(encoding="utf-8").splitlines()) == 2600
+
+    active_lines = history.read_text(encoding="utf-8").splitlines()
+    assert len(active_lines) == 2000
+    assert json.loads(active_lines[0])["seq"] == 600
+    assert json.loads(active_lines[-1])["seq"] == 2599
+
+
+def test_gc_rolled_back_dirs_keeps_2_newest_and_preserves_other_files(tmp_path: Path) -> None:
+    backups = tmp_path / "backups"
+    backups.mkdir()
+    (backups / "pre-release-aaa-to-bbb.db").write_bytes(b"backup")
+    base_ts = 1_700_000_000
+    for i in range(5):
+        d = backups / f"rolled-back-rel-{i}"
+        d.mkdir()
+        (d / "qsuite.db").write_bytes(b"old-db")
+        os.utime(d, (base_ts + i, base_ts + i))
+
+    res = state.gc_rolled_back_dirs(backups)
+    assert res["kept"] == ["rolled-back-rel-4", "rolled-back-rel-3"]
+    assert set(res["deleted"]) == {
+        "rolled-back-rel-0",
+        "rolled-back-rel-1",
+        "rolled-back-rel-2",
+    }
+    assert (backups / "pre-release-aaa-to-bbb.db").is_file()

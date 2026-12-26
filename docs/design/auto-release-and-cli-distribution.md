@@ -1,0 +1,241 @@
+# QSuite 自动发布智能体与多端 CLI 更新技术设计文档（v3 极简定稿版）
+
+## 1. 背景、目标与边界
+
+### 1.1 背景与现状
+
+QSuite 已在 [release-model.md](release-model.md) 中确立 **Always-Shippable `main`** 发布模型：所有 PR 通过 Required Checks 后统一 `Create a merge commit` 合入 `origin/main`，生产发布由 `qsuite-devbox` 上的 `scripts/deploy-prod.sh` 完成主线 `--first-parent` 校验、CI 绿灯校验、基线差异自适应保护、私有 `registry:2` 推送、健康冒烟与台账记录。
+
+当前最后一公里仍存在三处人工摩擦与缺口：
+
+1. **发版与发后观察依赖人工触发与盯盘**：合入 `main` 后仍需人工在 `qsuite-devbox` 执行 `deploy-prod.sh` 并肉眼检查容器日志、SQLite 状态、任务流转与 `qworker` 426 重连收敛；
+2. **多端 `qsuite` CLI 版本缺乏自省与自动同步**：`bins/qsuite` 仅输出静态包版本号（`0.1.0`），无法在离线、无凭据环境下精确自证对应提交 SHA / `build_id`；Mac mini 与 `qsuite-devbox` 双端 CLI 容易与线上控制面产生版本漂移；
+3. **含 Schema 迁移故障回滚缺少自动化容器规程与有界留痕**：`deploy-prod.sh --rollback` 正确阻断了含迁移版本的裸镜像回退，但停服前备份验真、磁盘余量预检、原库留证归档、属主权限对齐恢复与全链路日志/状态滚动清理仍缺确定性脚本封装。
+
+### 1.2 设计目标
+
+- **零新基础设施与零发版仪式**：不引入 Git Tag、不新增 GitHub Release workflow、不向宿主操作系统安装 `launchd` 或 `systemd timer`；由 Mac mini 侧受控 Orca 定时编排作为唯一调度入口，驱动 `qsuite-devbox` 与 Mac mini 本地确定性 Python 工具集完成闭环。
+- **三分支保守分流**：纯文档/非运行时改动直接跳过发版；仅 CLI 改动跳过生产发版、仅同步双端 `qsuite` CLI；运行时改动执行完整生产发版 + 分层只读观察 + 自动/受控回滚 + CLI 同步。
+- **确定性工具沉淀**：所有路径分类、原子 CLI 安装、只读 SSH 探针、7 步容器恢复与有界滚动 GC 均以零外部依赖的纯 Python 3 标准库实现并收归 `ops/release-agent/`，接受独立 `pytest` 单测回归。
+- **全链路有界存储**：对状态文件、单次运行日志、运行目录、台账文件与生产回滚留证目录全部施加显式上界与自动滚动 GC，杜绝长期无人值守运行导致磁盘缓慢耗尽。
+
+---
+
+## 2. 分层架构
+
+```mermaid
+flowchart TB
+    subgraph ORCH["控制编排层 (Mac mini Orca 定时调度)"]
+        CRON["Orca 受控定时触发"]
+        STATE["release-state.json (blocked_commits<=50)"]
+        MAC_CLI["Mac mini install_cli.py"]
+        CRON --> STATE
+    end
+
+    subgraph TOOLS["确定性执行层 (qsuite-devbox: ops/release-agent/)"]
+        CLS["path_classifier.py (保守白名单三分支路由)"]
+        DEPLOY["scripts/deploy-prod.sh (增量推送 + 迁移热备 + 冒烟)"]
+        OBS["observer.py (只读 SSH 探针 + 三态裁决)"]
+        RB["rollback.py (无迁移快回 / 含迁移 7 步容器恢复)"]
+        DEV_CLI["DevBox install_cli.py (独立 detached worktree)"]
+        GC["state.py (§4.5 有界日志与滚动 GC)"]
+    end
+
+    subgraph PROD["生产控制面与算力面 (qsuite-prod)"]
+        REG["127.0.0.1:5000 私有 registry:2"]
+        QSUITED["qsuited 容器 + /api/health"]
+        DB["/data/qsuite/qsuite.db (WAL)"]
+        BK["/data/qsuite/backups/ (pre-release / rolled-back)"]
+        LEDGER["/data/qsuite/release-history.jsonl"]
+    end
+
+    CRON --> CLS
+    CLS --> DEPLOY
+    CLS --> DEV_CLI
+    CLS --> MAC_CLI
+    DEPLOY --> REG
+    DEPLOY --> QSUITED
+    DEPLOY --> BK
+    DEPLOY --> LEDGER
+    OBS -. "ssh -T BatchMode=yes (mode=ro, 0.65s)" .-> QSUITED
+    OBS -. "只读巡检" .-> DB
+    RB --> DEPLOY
+    RB --> BK
+    RB --> DB
+    OBS --> GC
+    RB --> GC
+```
+
+---
+
+## 3. 三分支路径路由与发布状态机
+
+### 3.1 端到端状态机
+
+```mermaid
+flowchart TD
+    START["检测 origin/main 新 --first-parent 提交 target_sha"] --> BLK{"target_sha 在 blocked_commits 中?"}
+    BLK -- 是 --> SKIP_BLK["跳过 (等待新修复提交)"]
+    BLK -- 否 --> CI{"push CI 已绿灯?"}
+    CI -- 否 --> WAIT_CI["等待下轮轮询"]
+    CI -- 是 --> ROUTE["ops/release-agent/path_classifier.py"]
+
+    ROUTE --> B1{"server_runtime == false\n且 cli_binary == false?"}
+    B1 -- 是 --> SKIP["Branch 1: route=skip\n仅推进 last_checked_sha"]
+
+    B1 -- 否 --> B2{"server_runtime == false\n且 cli_binary == true?"}
+    B2 -- 是 --> CLI_ONLY["Branch 2: route=cli_only\nDevBox + Mac mini 执行 install_cli.py"]
+    CLI_ONLY --> DONE_OK["记录 verified 并执行 §4.5 GC"]
+
+    B2 -- 否 --> FULL["Branch 3: route=full_release\n执行 scripts/deploy-prod.sh --host qsuite-prod"]
+    FULL --> DEPLOY_OK{"deploy-prod.sh 成功?"}
+    DEPLOY_OK -- 否 --> HARD_RB["触发 rollback.py (按 has_migration 分流)"]
+    DEPLOY_OK -- 是 --> OBS["执行 observer.py observe 分层只读观察"]
+
+    OBS --> VERDICT{"observer 裁决"}
+    VERDICT -- healthy --> SYNC_CLI["按需同步 DevBox + Mac mini CLI"]
+    SYNC_CLI --> DONE_OK
+    VERDICT -- needs_review --> ESCALATE["保留现场、写 incident manifest、通知人工复核"]
+    VERDICT -- hard_rollback --> HARD_RB
+
+    HARD_RB --> RB_RES{"rollback.py 结果"}
+    RB_RES -- rolled_back --> RECORD_BLK["写入 blocked_commits (FIFO<=50) 并通知"]
+    RB_RES -- halted --> HALT_NOTIFY["停服前安全中止 (qsuited 未中断)，紧急通知人工介入"]
+```
+
+### 3.2 `ops/release-agent/path_classifier.py` 路由白名单
+
+采用**保守 Fail-Safe 白名单**：任何未显式命中 `non_runtime_whitelist` 的新增或未知文件路径一律归类为 `server_runtime=true`，防止漏发生产运行时变更。
+
+| 分类标志 | 匹配规则 | 典型路径示例 |
+| --- | --- | --- |
+| `non_runtime_whitelist` | `docs/**`、`*.md`、`LICENSE`、`.github/**`、`.agents/**`、`.githooks/**`、`tools/**`、`reconcile/**`、`examples/**`、`ops/**`、`ruff.toml`、`.cargo/mutants.toml`、`scripts/check-*.py`、`scripts/test_*.py`、`scripts/qa-check.sh`、`scripts/classify-ci-changes.py`、`scripts/init-dev-home.sh`、`scripts/install-hooks.sh`、`scripts/deploy-local.sh`、`bins/qsuite/**` | 文档、CI/守卫脚本、运维脚本、纯 CLI 源码 |
+| `server_runtime` | 存在**任一**未命中 `non_runtime_whitelist` 的变更文件即为 `true` | `crates/**`、`bins/qsuited/**`、`web/**`、`Dockerfile`、`deploy/**`、`Cargo.toml`、`Cargo.lock`、`scripts/deploy-prod.sh` |
+| `cli_binary` | 触及 `bins/qsuite/**`、`Cargo.toml`、`Cargo.lock` 即为 `true` | CLI 代码变更、工作区依赖或锁文件升级 |
+
+CLI 调用接口：
+
+```bash
+python3 ops/release-agent/path_classifier.py --repo /data/projects/qsuite --base <live_sha> --target <target_sha> --json
+python3 ops/release-agent/path_classifier.py --files bins/qsuite/src/main.rs --json
+```
+
+---
+
+## 4. 核心组件契约
+
+### 4.1 `bins/qsuite` 编译期版本自省
+
+1. **构建脚本 `bins/qsuite/build.rs`**（参照 `crates/qsuite-worker-proto/build.rs`）：
+   - 监听 `cargo:rerun-if-changed=build.rs`、`cargo:rerun-if-env-changed=QSUITE_BUILD_ID`、`cargo:rerun-if-env-changed=QSUITE_GIT_SHA`，并通过 `git rev-parse --git-path` 监听 `HEAD`、所指 symbolic ref 与 `packed-refs`；
+   - 注入 4 个编译期环境变量：
+     - `QSUITE_CLI_GIT_SHA`：优先环境变量 `QSUITE_GIT_SHA`，其次 `git rev-parse HEAD`（本仓为 64 位 SHA-256），回退 `"unknown"`；
+     - `QSUITE_CLI_SHORT_SHA`：取 `QSUITE_CLI_GIT_SHA` 前 12 位（当为 `"unknown"` 时同为 `"unknown"`）；
+     - `QSUITE_CLI_TARGET`：`<CARGO_CFG_TARGET_OS>-<CARGO_CFG_TARGET_ARCH>`；
+     - `QSUITE_CLI_BUILD_ID`：优先环境变量 `QSUITE_BUILD_ID`；否则 `debug` 档输出 `dev-<target>`，`release` 档输出 `<short12>-<target>`。
+2. **命令行入口 `bins/qsuite/src/main.rs`**：
+   - `#[command(version = CLI_VERSION)]` 使 `qsuite --version` 输出 `qsuite 0.1.0 (<build_id>)`；
+   - 新增 `Command::Version`，在 `run(cli)` 入口处**早于 `cli.options.load(...)` 与 `Client::new(...)` 早退**，确保完全离线、无 `~/.config/qsuite/client.toml` 且无有效 `.qsuite.toml` 时立即可用；
+   - `qsuite version --json` 输出紧凑单行 JSON：
+     ```json
+     {"version":"0.1.0","git_sha":"<64-char-or-unknown>","short_sha":"<12-char-or-unknown>","build_id":"<build_id>","target":"<os>-<arch>"}
+     ```
+
+### 4.2 `ops/release-agent/install_cli.py`（跨 macOS / Linux 原子安装器）
+
+调用格式：
+
+```bash
+python3 ops/release-agent/install_cli.py \
+  --repo <main_repo> \
+  --worktree <detached_worktree_dir> \
+  --commit <full_sha> \
+  --target-bin <dest_binary_path> \
+  --json
+```
+
+关键不变式：
+
+1. **排他文件锁**：对 `<worktree>.lock` 持有 `fcntl.flock(LOCK_EX)`，避免并发编译与替换踩踏；
+2. **幂等预检**：先执行 `<target-bin> version --json`，若 `short_sha == commit[:12]` 直接返回 `{"status":"up_to_date",...}`，零编译开销；
+3. **独立 detached worktree**：仅操作专用 `<worktree>` 执行 `git fetch origin main` 与 `git checkout --detach <commit>`，绝不修改任何活跃研发工作区；
+4. **先验后换原子替换**：注入 `QSUITE_GIT_SHA=<commit>`（清空 `QSUITE_BUILD_ID`）执行 `cargo build --release --locked --bin qsuite` → 拷贝至同目录临时文件 `.qsuite.new.<pid>` 并 `chmod 0755` → **先试跑 `.qsuite.new.<pid> version --json` 强断言 `short_sha == commit[:12]`** → `os.replace()` 原子覆盖目标路径；任一步失败立即清理临时文件，旧版二进制零损；
+5. **PATH 遮蔽检测**：比对 `shutil.which("qsuite")` 解析结果与 `<target-bin>`，被前序 PATH 副本遮蔽或未在 PATH 中时在返回 JSON 中填充 `path_shadow_warning`。
+
+### 4.3 `ops/release-agent/observer.py`（分层只读探针与确定性裁决）
+
+通过 `ssh -T -o BatchMode=yes qsuite-prod` 将纯只读 Python 探针注入远端执行，**零凭据离开宿主机**（不读取 `qsuited.toml`）。所有 SQLite 查询严格使用 `file:<db>?mode=ro` + `PRAGMA query_only=ON`，并通过 `set_progress_handler` 强制执行 `0.65s` 单查询硬超时，避免阻塞生产 WAL 写路径。
+
+采集维度：
+
+- 容器运行态：`docker inspect qsuited`（`Running`、`RestartCount`、`OOMKilled`、`StartedAt`、`Status`、`ExitCode`）；
+- 控制面健康：`GET http://127.0.0.1:7878/api/health`（状态码、`status`、`build_id`、`protocol_version`、延迟）；
+- 增量日志扫描：`docker logs --since <deploy_ts> qsuited`（统计 `panicked at`、`SQLITE_CORRUPT`/`database disk image is malformed`、`FATAL`、HTTP `5xx`、Worker `426`）；
+- SQLite 只读视图：含迁移时执行 `PRAGMA quick_check` 与 `schema_migrations` 汇总；常态采集 `worker_metrics`（`1m` 活跃节点与 426 收敛）、`tasks`、`task_events`、`system_alerts`；
+- 宿主机资源：`/proc/meminfo` 内存使用率与 `/data` 磁盘使用率。
+
+三态确定性裁决矩阵：
+
+| 裁决 (`verdict`) | 触发条件 | 后续动作 |
+| --- | --- | --- |
+| `hard_rollback` | 容器未运行 / `OOMKilled` / `RestartCount > 0`；`/api/health` 不可达、非 200、`status != "ok"` 或 `build_id` 不匹配；日志出现 `panicked at` / `SQLITE_CORRUPT` / `FATAL`；含迁移时 `PRAGMA quick_check != "ok"`；HTTP `5xx` 突发（`>= 5`） | `observe` 立即 Fail-Fast 中止后续轮次，驱动 `rollback.py` |
+| `needs_review` | 低频 HTTP `5xx`（`1..4`）；发版后新增活跃 `system_alerts` 或失败 `tasks`；Worker `426` 尚未收敛至活跃 `worker_metrics`；`/data` 磁盘或宿主机内存 `>= 90%`；SSH 瞬断或只读探针局部报错 | 不盲目回滚，保留现场并升级通知人工复核 |
+| `healthy` | 上述红线与灰区均未触发 | 放行双端 CLI 同步并记为 `verified` |
+
+子命令 `sample`（单轮）与 `observe`（多轮、`hard_rollback` 立即早停）均将每轮结果追加至 `<run_dir>/observations.jsonl`（受 §4.5 10 MiB 截断保护），并在 stdout 输出最终裁决 JSON。
+
+### 4.4 `ops/release-agent/rollback.py`（双路径回滚与含迁移 7 步容器恢复规程）
+
+- **路径 A（无迁移，`has_migration == false`）**：
+  1. 调用 `scripts/deploy-prod.sh --host qsuite-prod --rollback --health-timeout 180`；
+  2. 通过独立只读 SSH 请求 `/api/health` 二次核验 `build_id == prev_build_id`。
+- **路径 B（含迁移，`has_migration == true` — 不可乱序 7 步原子规程）**：
+  1. **定位备份**：读取显式 `--backup-path` 或远端 `release-history.jsonl` 最新成功记录的 `pre_migration_backup`（缺省回退 `/data/qsuite/backups/pre-release-<prev_short>-to-<target_short>.db`），确认文件存在；缺失则直接返回 `status="halted"`（`qsuited` 未停服）；
+  2. **停服前容器验真**：以本地旧版镜像 `127.0.0.1:5000/qsuite:<prev_short>` 启动只读临时容器挂载备份目录（`:ro`）执行 `PRAGMA quick_check == ok`；校验失败立刻中止并返回 `status="halted"`，**绝不停服**；
+  3. **磁盘余量预检**：校验 `/data` 剩余可用空间 `>= 1.5 * db_size`（`db_size = max(backup_size, live_db_total_size)`）；空间不足立刻中止并返回 `status="halted"`，**绝不停服**；
+  4. **停止写入**：执行 `docker compose -f docker-compose.yml stop qsuited` 优雅停服；
+  5. **一次性容器原子恢复与留证**：以 `127.0.0.1:5000/qsuite:<prev_short>` 挂载 `/data/qsuite` 执行原子恢复：
+     - 从原 `qsuite.db` 通过 `os.stat` 动态读取属主 `(uid, gid)`（**严禁硬编码 UID**）；
+     - 将原 `qsuite.db`、`qsuite.db-wal`、`qsuite.db-shm` 改名留证至 `/data/qsuite/backups/rolled-back-<release_id>/`（绝不 `rm`）；
+     - 自动 GC `/data/qsuite/backups/rolled-back-*` 目录，仅保留最新 **2** 份（保护当前留证目录）；
+     - 拷贝备份至同目录临时文件 → `chmod 0600` → `chown(orig_uid, orig_gid)` → `fsync` → `os.replace` 覆盖 `/data/qsuite/qsuite.db` → 复检 `PRAGMA quick_check == ok`；
+  6. **切回旧镜像并启动**：调用 `scripts/deploy-prod.sh --host qsuite-prod --rollback --after-db-restore --health-timeout 180`；
+  7. **二次验活**：独立验证 `/api/health` 返回 `status == "ok"` 且 `build_id == prev_build_id`。
+
+### 4.5 全链路有界滚动保留策略（Bounded Rolling Retention Policy）
+
+为确保自动发布智能体长期运行不会引发状态膨胀或磁盘告警，`ops/release-agent/state.py` 与生产回滚规程在全链路强制落地以下有界保留契约：
+
+| 宿主机 / 位置 | 资产路径 | 保留上限与截断规则 | 回收 / 轮转时机 | 实现入口 |
+| --- | --- | --- | --- | --- |
+| Mac mini | `release-state.json` (`blocked_commits`) | 最多保留最近 **50 条**（FIFO 自动淘汰最早条目） | 每次写入 `save_release_state` / `record_blocked_commit` 时原子生效 | `state.py` |
+| `qsuite-devbox` | `runs/<release_id>/*.log` / `observations.jsonl` | 单日志文件硬上限 **`10 MiB`**；超限保留首尾摘要与截断标记（JSONL 保持合法可解析） | 每次落盘 `write_bounded_log` / `append_bounded_jsonl` 时实时截断 | `state.py` |
+| `qsuite-devbox` | `runs/<release_id>/`（常规 `verified`） | 最多保留最新 **30 次**常规成功运行目录 | 单次发版收尾调用 `gc_run_dirs` | `state.py` |
+| `qsuite-devbox` | `runs/<release_id>/`（事故 `rolled_back` / `failed` / `halted` / `needs_review`） | 独立分桶最多保留最新 **20 次**事故目录，不被高频常规成功冲刷 | 单次发版收尾调用 `gc_run_dirs` | `state.py` |
+| `qsuite-prod` / 本机台账 | `release-history.jsonl` | 单文件超 **`5 MiB`** 时原子归档为 `release-history.jsonl.1`，活跃文件保留最新 **2000 条** | `rotate_release_history_jsonl()` | `state.py` |
+| `qsuite-prod` | `/data/qsuite/backups/pre-release-*.db` | 最多保留最新 **2 份**（沿用 `deploy-prod.sh` 既有 `DEPLOY_PRE_RELEASE_BACKUP_KEEP=2`） | 每次发版成功后自动清理 | `scripts/deploy-prod.sh` |
+| `qsuite-prod` | `/data/qsuite/backups/rolled-back-<release_id>/` | 最多保留最新 **2 份**回滚留证目录（保护本次留证） | 每次含迁移回滚 Step 5 容器内自动 GC | `rollback.py` & `state.py` |
+
+---
+
+## 5. 关键架构取舍与设计依据（Design Rationale）
+
+1. **为何采用 Mac mini Orca 受控编排，而非 GitHub Release workflow / `launchd` / `systemd timer`**
+   - QSuite 生产机私有 `registry:2` 与 SSH 入口仅面向受信任内网/本机凭据，绝不向 GitHub Actions 暴露生产 SSH 私钥；
+   - 相比裸 `systemd timer` / `launchd` 盲目轮询，Orca 受控定时编排天然具备灰区异常汇报、人机确认衔接与审计记录，同时不污染研发机系统服务配置。
+2. **为何 `path_classifier.py` 使用“非运行时白名单”而非“运行时路径黑名单”**
+   - 代码仓库新增顶层目录、新 crate 或新构建脚本是高频事件；黑名单模式容易因遗漏新路径导致生产漏发，白名单 Fail-Safe 保证未知文件默认走安全保守分支。
+3. **为何 `qsuite version --json` 必须在 `Options::load` 之前早退**
+   - `install_cli.py` 的幂等预检与替换前试跑均在离线环境、且可能在尚未配置 `~/.config/qsuite/client.toml` 的机器或损坏的 `.qsuite.toml` 目录下执行；早退保证版本探针 100% 纯离线零外部依赖。
+4. **为何含迁移回滚坚持“停服前只读容器验真 + 1.5x 空间预检 + 动态 `stat` 属主”**
+   - 若备份损坏或磁盘不足，在停服前即中止（`halted`）可避免将“可降级运行”放大为“彻底停服”；在容器内使用与旧版镜像同源的 `python3`/`sqlite3` 校验可避免宿主机环境差异；从原 `qsuite.db` 读取 `(uid, gid)` 彻底消除写死 UID 导致容器重启后无权写库的风险。
+5. **为何常规运行目录与事故目录在 §4.5 中拆桶保留（30 vs 20）**
+   - 若共用单一 FIFO 队列，高频日常成功发布会在数周内挤掉珍贵的回滚/故障取证目录；双桶独立保留既控盘又保事故可追溯性。
+
+---
+
+## 6. 验证清单
+
+- Rust：`cargo fmt --check`、`cargo clippy -p qsuite --all-targets -- -D warnings`、`cargo nextest run -p qsuite`、`./scripts/qa-check.sh diff-cov origin/main`（覆盖率 `>= 90%`）；
+- Python：`ruff check ops/release-agent/`、`pytest ops/release-agent/tests`（覆盖三分支路由、原子安装与试跑失败保护、§4.5 全量有界 GC、只读探针三态裁决、无迁移与含迁移 7 步回滚及中止保护）；
+- 仓级门禁：`./scripts/qa-check.sh static` 与 GitHub CI 全部 Required Checks 绿灯。
