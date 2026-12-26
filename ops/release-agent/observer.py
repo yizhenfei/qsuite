@@ -3,8 +3,8 @@
 
 Collects runtime telemetry over ``ssh -T -o BatchMode=yes <host>`` without
 extracting credentials from the production host. All SQLite queries run in
-strict read-only mode (``mode=ro`` URI + ``PRAGMA query_only=ON``) with a
-hard ``0.65s`` per-query timeout.
+strict read-only mode (percent-encoded ``mode=ro`` URI + ``PRAGMA query_only=ON``)
+with a hard ``0.65s`` per-query timeout against ``<compose_dir>/db/qsuite.db``.
 """
 
 from __future__ import annotations
@@ -16,6 +16,7 @@ import sqlite3
 import subprocess
 import sys
 import time
+import urllib.parse
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
@@ -28,6 +29,7 @@ from state import MAX_LOG_BYTES, append_bounded_jsonl  # noqa: E402
 
 DEFAULT_SSH_HOST = "qsuite-prod"
 DEFAULT_COMPOSE_DIR = "/data/qsuite"
+DEFAULT_DB_RELPATH = Path("db") / "qsuite.db"
 SQLITE_QUERY_TIMEOUT_SECS = 0.65
 DEFAULT_HARD_5XX_THRESHOLD = 5
 DISK_REVIEW_PCT = 90.0
@@ -45,8 +47,59 @@ SSH_BASE_OPTS: tuple[str, ...] = (
     "ServerAliveCountMax=3",
 )
 
+
+def default_db_path(compose_dir: str | Path) -> Path:
+    return Path(compose_dir) / DEFAULT_DB_RELPATH
+
+
+def sqlite_ro_uri(db_path: str | Path, *, immutable: bool = False) -> str:
+    """Build a percent-encoded SQLite read-only URI safe for ``#``/``?`` filenames."""
+    quoted = urllib.parse.quote(str(db_path), safe="/")
+    params = "mode=ro&immutable=1" if immutable else "mode=ro"
+    return f"file:{quoted}?{params}"
+
+
+def parse_rfc3339_ns(raw: str) -> int | None:
+    """Parse an RFC3339 timestamp with optional fractional seconds up to nanoseconds."""
+    text = (raw or "").strip()
+    if not text:
+        return None
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    # Split optional fractional seconds to preserve full nanosecond precision.
+    tz_pos = max(text.rfind("+"), text.rfind("-"))
+    if tz_pos <= 10:
+        return None
+    main_part = text[:tz_pos]
+    tz_part = text[tz_pos:]
+    extra_ns = 0
+    if "." in main_part:
+        sec_part, frac = main_part.split(".", 1)
+        digits = "".join(ch for ch in frac if ch.isdigit())
+        padded = (digits + "000000000")[:9]
+        micro = int(padded[:6])
+        extra_ns = int(padded[6:9])
+        iso_str = f"{sec_part}.{micro:06d}{tz_part}"
+    else:
+        iso_str = f"{main_part}{tz_part}"
+    try:
+        dt = datetime.fromisoformat(iso_str)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    dt_utc = dt.astimezone(timezone.utc)
+    epoch = datetime(1970, 1, 1, tzinfo=timezone.utc)
+    delta = dt_utc - epoch
+    return (
+        (delta.days * 86400 + delta.seconds) * 1_000_000_000
+        + delta.microseconds * 1_000
+        + extra_ns
+    )
+
+
 # Remote read-only probe script executed via `ssh -T -o BatchMode=yes <host> python3 - <cfg_b64>`.
-# Never reads qsuited.toml or secrets; opens SQLite strictly with mode=ro + PRAGMA query_only=ON.
+# Never reads qsuited.toml or secrets; opens SQLite strictly with percent-encoded mode=ro + PRAGMA query_only=ON.
 REMOTE_PROBE_SCRIPT = r'''
 import base64
 import json
@@ -58,6 +111,7 @@ import subprocess
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
@@ -65,11 +119,46 @@ from pathlib import Path
 cfg = json.loads(base64.b64decode(sys.argv[1]).decode("utf-8"))
 compose_dir = Path(cfg.get("compose_dir") or "/data/qsuite")
 deploy_ts = str(cfg.get("deploy_ts") or "")
+baseline_event_id = cfg.get("baseline_event_id")
 has_migration = bool(cfg.get("has_migration", False))
 query_timeout = float(cfg.get("query_timeout_secs", 0.65))
 health_url = str(cfg.get("health_url") or "http://127.0.0.1:7878/api/health")
 container_name = str(cfg.get("container_name") or "qsuited")
-db_path = Path(cfg.get("db_path") or str(compose_dir / "qsuite.db"))
+db_path = Path(cfg.get("db_path") or str(compose_dir / "db" / "qsuite.db"))
+
+def parse_rfc3339_ns(raw):
+    text = (raw or "").strip()
+    if not text:
+        return None
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    tz_pos = max(text.rfind("+"), text.rfind("-"))
+    if tz_pos <= 10:
+        return None
+    main_part, tz_part = text[:tz_pos], text[tz_pos:]
+    extra_ns = 0
+    if "." in main_part:
+        sec_part, frac = main_part.split(".", 1)
+        digits = "".join(ch for ch in frac if ch.isdigit())
+        padded = (digits + "000000000")[:9]
+        micro = int(padded[:6])
+        extra_ns = int(padded[6:9])
+        iso_str = f"{sec_part}.{micro:06d}{tz_part}"
+    else:
+        iso_str = f"{main_part}{tz_part}"
+    try:
+        dt = datetime.fromisoformat(iso_str)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    dt_utc = dt.astimezone(timezone.utc)
+    delta = dt_utc - datetime(1970, 1, 1, tzinfo=timezone.utc)
+    return (delta.days * 86400 + delta.seconds) * 1_000_000_000 + delta.microseconds * 1_000 + extra_ns
+
+deploy_ns = parse_rfc3339_ns(deploy_ts) if deploy_ts else None
+deploy_sec_floor = deploy_ts[:19] if len(deploy_ts) >= 19 else deploy_ts
+deploy_minute_prefix = deploy_ts[:16] if len(deploy_ts) >= 16 else ""
 
 result = {
     "sampled_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -80,16 +169,10 @@ result = {
     "host": {},
 }
 
-# 1. docker inspect qsuited
+# 1. docker inspect qsuited (distinguish probe failure/timeout from genuine container exit)
 try:
     proc = subprocess.run(
-        [
-            "docker",
-            "inspect",
-            "--format",
-            "{{json .}}",
-            container_name,
-        ],
+        ["docker", "inspect", "--format", "{{json .}}", container_name],
         capture_output=True,
         text=True,
         timeout=5,
@@ -100,6 +183,7 @@ try:
         state = raw_ins.get("State") or {}
         result["container"] = {
             "exists": True,
+            "probe_error": False,
             "running": bool(state.get("Running", False)),
             "status": str(state.get("Status") or "unknown"),
             "restart_count": int(raw_ins.get("RestartCount", 0) or 0),
@@ -109,17 +193,21 @@ try:
             "image": str(raw_ins.get("Image") or ""),
         }
     else:
+        err_msg = (proc.stderr or proc.stdout).strip()[:300]
+        is_not_found = "no such object" in err_msg.lower() or "no such container" in err_msg.lower()
         result["container"] = {
             "exists": False,
+            "probe_error": not is_not_found,
             "running": False,
-            "status": "missing",
+            "status": "missing" if is_not_found else "inspect_error",
             "restart_count": 0,
             "oom_killed": False,
-            "error": (proc.stderr or proc.stdout).strip()[:300],
+            "error": err_msg,
         }
 except Exception as exc:
     result["container"] = {
         "exists": False,
+        "probe_error": True,
         "running": False,
         "status": "inspect_error",
         "restart_count": 0,
@@ -180,37 +268,44 @@ try:
         timeout=8,
         check=False,
     )
-    combined_logs = (lproc.stdout or "") + "\n" + (lproc.stderr or "")
-    panic_lines = []
-    corrupt_lines = []
-    fatal_lines = []
-    http_5xx_count = 0
-    worker_426_count = 0
-    for line in combined_logs.splitlines():
-        if "panicked at" in line:
-            panic_lines.append(line[:240])
-        if "SQLITE_CORRUPT" in line or "database disk image is malformed" in line:
-            corrupt_lines.append(line[:240])
-        if re.search(r"\bFATAL\b", line):
-            fatal_lines.append(line[:240])
-        if HTTP_5XX_RE.search(line):
-            http_5xx_count += 1
-        if WORKER_426_RE.search(line):
-            worker_426_count += 1
-    result["logs"] = {
-        "panic_count": len(panic_lines),
-        "sqlite_corrupt_count": len(corrupt_lines),
-        "fatal_count": len(fatal_lines),
-        "http_5xx_count": http_5xx_count,
-        "worker_426_count": worker_426_count,
-        "panic_samples": panic_lines[:5],
-        "corrupt_samples": corrupt_lines[:5],
-        "fatal_samples": fatal_lines[:5],
-    }
+    if lproc.returncode != 0:
+        result["logs"] = {
+            "probe_error": True,
+            "error": (lproc.stderr or lproc.stdout or f"docker logs exit {lproc.returncode}").strip()[:300],
+        }
+    else:
+        combined_logs = (lproc.stdout or "") + "\n" + (lproc.stderr or "")
+        panic_lines = []
+        corrupt_lines = []
+        fatal_lines = []
+        http_5xx_count = 0
+        worker_426_count = 0
+        for line in combined_logs.splitlines():
+            if "panicked at" in line:
+                panic_lines.append(line[:240])
+            if "SQLITE_CORRUPT" in line or "database disk image is malformed" in line:
+                corrupt_lines.append(line[:240])
+            if re.search(r"\bFATAL\b", line):
+                fatal_lines.append(line[:240])
+            if HTTP_5XX_RE.search(line):
+                http_5xx_count += 1
+            if WORKER_426_RE.search(line):
+                worker_426_count += 1
+        result["logs"] = {
+            "probe_error": False,
+            "panic_count": len(panic_lines),
+            "sqlite_corrupt_count": len(corrupt_lines),
+            "fatal_count": len(fatal_lines),
+            "http_5xx_count": http_5xx_count,
+            "worker_426_count": worker_426_count,
+            "panic_samples": panic_lines[:5],
+            "corrupt_samples": corrupt_lines[:5],
+            "fatal_samples": fatal_lines[:5],
+        }
 except Exception as exc:
-    result["logs"] = {"error": str(exc)[:300]}
+    result["logs"] = {"probe_error": True, "error": str(exc)[:300]}
 
-# 4. SQLite read-only inspection (mode=ro + PRAGMA query_only=ON + per-query 0.65s timeout)
+# 4. SQLite read-only inspection (percent-encoded mode=ro + PRAGMA query_only=ON + 0.65s timeout)
 def run_ro_query(conn, sql, params=()):
     deadline = time.monotonic() + query_timeout
     def _guard():
@@ -223,8 +318,10 @@ def run_ro_query(conn, sql, params=()):
         conn.set_progress_handler(None, 0)
 
 sqlite_info = {
+    "db_path": str(db_path),
     "db_exists": db_path.is_file(),
     "quick_check": None,
+    "quick_check_probe_error": False,
     "schema_migrations": {},
     "worker_metrics": {},
     "tasks": {},
@@ -235,7 +332,8 @@ sqlite_info = {
 if db_path.is_file():
     conn = None
     try:
-        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=query_timeout)
+        uri = f"file:{urllib.parse.quote(str(db_path), safe='/')}?mode=ro"
+        conn = sqlite3.connect(uri, uri=True, timeout=query_timeout)
         conn.execute("PRAGMA query_only = ON;")
         tables = {
             row[0]
@@ -249,6 +347,7 @@ if db_path.is_file():
                 qc_vals = [str(r[0]) for r in qc_rows]
                 sqlite_info["quick_check"] = "ok" if qc_vals == ["ok"] else "; ".join(qc_vals[:5])
             except Exception as exc:
+                sqlite_info["quick_check_probe_error"] = True
                 sqlite_info["quick_check"] = f"error: {exc}"
                 sqlite_info["errors"].append(f"quick_check: {exc}")
         if "schema_migrations" in tables:
@@ -262,20 +361,20 @@ if db_path.is_file():
                 sqlite_info["errors"].append(f"schema_migrations: {exc}")
         if "worker_metrics" in tables:
             try:
-                cutoff = deploy_ts or ""
-                if cutoff:
+                if deploy_minute_prefix:
+                    # Strictly exclude the pre-deploy bucket from the same minute as deploy_ts.
                     rows = run_ro_query(
                         conn,
                         "SELECT COUNT(DISTINCT worker_id), COALESCE(SUM(sample_secs), 0), MAX(bucket_utc) "
-                        "FROM worker_metrics WHERE granularity='1m' AND bucket_utc >= ?",
-                        (cutoff[:16],),
+                        "FROM worker_metrics WHERE granularity='1m' AND substr(bucket_utc, 1, 16) > ?",
+                        (deploy_minute_prefix,),
                     )
                 else:
                     rows = run_ro_query(
                         conn,
                         "SELECT COUNT(DISTINCT worker_id), COALESCE(SUM(sample_secs), 0), MAX(bucket_utc) "
                         "FROM worker_metrics WHERE granularity='1m' "
-                        "AND bucket_utc >= strftime('%Y-%m-%dT%H:%M', 'now', '-10 minutes')",
+                        "AND substr(bucket_utc, 1, 16) >= strftime('%Y-%m-%dT%H:%M', 'now', '-10 minutes')",
                     )
                 r0 = rows[0] if rows else (0, 0, None)
                 sqlite_info["worker_metrics"] = {
@@ -296,10 +395,16 @@ if db_path.is_file():
                 if deploy_ts:
                     frows = run_ro_query(
                         conn,
-                        "SELECT COUNT(*) FROM tasks WHERE status='failed' AND updated_at >= ?",
-                        (deploy_ts,),
+                        "SELECT updated_at FROM tasks WHERE status='failed' AND updated_at >= ?",
+                        (deploy_sec_floor,),
                     )
-                    failed_since = int(frows[0][0] or 0) if frows else 0
+                    if deploy_ns is not None:
+                        failed_since = sum(
+                            1 for r in frows
+                            if (ts_ns := parse_rfc3339_ns(str(r[0] or ""))) is not None and ts_ns >= deploy_ns
+                        )
+                    else:
+                        failed_since = sum(1 for r in frows if str(r[0] or "") >= deploy_ts)
                 sqlite_info["tasks"] = {
                     "by_status": by_status,
                     "running": by_status.get("running", 0),
@@ -310,17 +415,40 @@ if db_path.is_file():
                 sqlite_info["errors"].append(f"tasks: {exc}")
         if "task_events" in tables:
             try:
-                if deploy_ts:
+                max_ev_rows = run_ro_query(conn, "SELECT COALESCE(MAX(event_id), 0) FROM task_events")
+                max_event_id = int(max_ev_rows[0][0] or 0) if max_ev_rows else 0
+                if baseline_event_id is not None:
                     erows = run_ro_query(
                         conn,
-                        "SELECT event_kind, COUNT(*) FROM task_events WHERE created_at >= ? GROUP BY event_kind",
-                        (deploy_ts,),
+                        "SELECT event_kind, COUNT(*) FROM task_events WHERE event_id > ? GROUP BY event_kind",
+                        (int(baseline_event_id),),
                     )
                     fail_ev_rows = run_ro_query(
                         conn,
-                        "SELECT COUNT(*) FROM task_events WHERE to_status='failed' AND created_at >= ?",
-                        (deploy_ts,),
+                        "SELECT COUNT(*) FROM task_events WHERE to_status='failed' AND event_id > ?",
+                        (int(baseline_event_id),),
                     )
+                    by_kind = {str(r[0]): int(r[1]) for r in erows}
+                    failed_transitions = int(fail_ev_rows[0][0] or 0) if fail_ev_rows else 0
+                elif deploy_ts:
+                    ev_rows = run_ro_query(
+                        conn,
+                        "SELECT event_kind, to_status, created_at FROM task_events WHERE created_at >= ?",
+                        (deploy_sec_floor,),
+                    )
+                    by_kind = {}
+                    failed_transitions = 0
+                    for kind, to_status, created_at in ev_rows:
+                        if deploy_ns is not None:
+                            ts_ns = parse_rfc3339_ns(str(created_at or ""))
+                            if ts_ns is None or ts_ns < deploy_ns:
+                                continue
+                        elif str(created_at or "") < deploy_ts:
+                            continue
+                        k = str(kind)
+                        by_kind[k] = by_kind.get(k, 0) + 1
+                        if to_status == "failed":
+                            failed_transitions += 1
                 else:
                     erows = run_ro_query(
                         conn,
@@ -333,9 +461,12 @@ if db_path.is_file():
                         "SELECT COUNT(*) FROM task_events WHERE to_status='failed' "
                         "AND created_at >= strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-15 minutes')",
                     )
+                    by_kind = {str(r[0]): int(r[1]) for r in erows}
+                    failed_transitions = int(fail_ev_rows[0][0] or 0) if fail_ev_rows else 0
                 sqlite_info["task_events"] = {
-                    "by_kind": {str(r[0]): int(r[1]) for r in erows},
-                    "failed_transitions": int(fail_ev_rows[0][0] or 0) if fail_ev_rows else 0,
+                    "by_kind": by_kind,
+                    "failed_transitions": failed_transitions,
+                    "max_event_id": max_event_id,
                 }
             except Exception as exc:
                 sqlite_info["errors"].append(f"task_events: {exc}")
@@ -357,9 +488,16 @@ if db_path.is_file():
                     }
                     for r in arows
                 ]
-                since_deploy = [
-                    a for a in active_alerts if not deploy_ts or a["last_seen_at"] >= deploy_ts
-                ]
+                since_deploy = []
+                for a in active_alerts:
+                    if not deploy_ts:
+                        since_deploy.append(a)
+                    elif deploy_ns is not None:
+                        ts_ns = parse_rfc3339_ns(a["last_seen_at"])
+                        if ts_ns is not None and ts_ns >= deploy_ns:
+                            since_deploy.append(a)
+                    elif a["last_seen_at"] >= deploy_ts:
+                        since_deploy.append(a)
                 sqlite_info["system_alerts"] = {
                     "active_total": len(active_alerts),
                     "active_since_deploy": len(since_deploy),
@@ -422,13 +560,20 @@ def probe_sqlite_readonly(
     db_path: Path,
     *,
     deploy_ts: str = "",
+    baseline_event_id: int | None = None,
     has_migration: bool = False,
     query_timeout_secs: float = SQLITE_QUERY_TIMEOUT_SECS,
 ) -> dict[str, Any]:
     """Run local read-only SQLite probe (used directly by unit tests and offline checks)."""
+    deploy_ns = parse_rfc3339_ns(deploy_ts) if deploy_ts else None
+    deploy_sec_floor = deploy_ts[:19] if len(deploy_ts) >= 19 else deploy_ts
+    deploy_minute_prefix = deploy_ts[:16] if len(deploy_ts) >= 16 else ""
+
     info: dict[str, Any] = {
+        "db_path": str(db_path),
         "db_exists": db_path.is_file(),
         "quick_check": None,
+        "quick_check_probe_error": False,
         "schema_migrations": {},
         "worker_metrics": {},
         "tasks": {},
@@ -456,7 +601,7 @@ def probe_sqlite_readonly(
     conn: sqlite3.Connection | None = None
     try:
         conn = sqlite3.connect(
-            f"file:{db_path}?mode=ro", uri=True, timeout=query_timeout_secs
+            sqlite_ro_uri(db_path), uri=True, timeout=query_timeout_secs
         )
         conn.execute("PRAGMA query_only = ON;")
         tables = {
@@ -473,6 +618,7 @@ def probe_sqlite_readonly(
                     "ok" if qc_vals == ["ok"] else "; ".join(qc_vals[:5])
                 )
             except Exception as exc:
+                info["quick_check_probe_error"] = True
                 info["quick_check"] = f"error: {exc}"
                 info["errors"].append(f"quick_check: {exc}")
         if "schema_migrations" in tables:
@@ -482,12 +628,12 @@ def probe_sqlite_readonly(
             )
             info["schema_migrations"] = {str(r[0]): int(r[1]) for r in rows}
         if "worker_metrics" in tables:
-            if deploy_ts:
+            if deploy_minute_prefix:
                 rows = _run_query(
                     conn,
                     "SELECT COUNT(DISTINCT worker_id), COALESCE(SUM(sample_secs), 0), MAX(bucket_utc) "
-                    "FROM worker_metrics WHERE granularity='1m' AND bucket_utc >= ?",
-                    (deploy_ts[:16],),
+                    "FROM worker_metrics WHERE granularity='1m' AND substr(bucket_utc, 1, 16) > ?",
+                    (deploy_minute_prefix,),
                 )
             else:
                 rows = _run_query(
@@ -510,10 +656,20 @@ def probe_sqlite_readonly(
             if deploy_ts:
                 frows = _run_query(
                     conn,
-                    "SELECT COUNT(*) FROM tasks WHERE status='failed' AND updated_at >= ?",
-                    (deploy_ts,),
+                    "SELECT updated_at FROM tasks WHERE status='failed' AND updated_at >= ?",
+                    (deploy_sec_floor,),
                 )
-                failed_since = int(frows[0][0] or 0) if frows else 0
+                if deploy_ns is not None:
+                    failed_since = sum(
+                        1
+                        for r in frows
+                        if (ts_ns := parse_rfc3339_ns(str(r[0] or ""))) is not None
+                        and ts_ns >= deploy_ns
+                    )
+                else:
+                    failed_since = sum(
+                        1 for r in frows if str(r[0] or "") >= deploy_ts
+                    )
             info["tasks"] = {
                 "by_status": by_status,
                 "running": by_status.get("running", 0),
@@ -521,17 +677,42 @@ def probe_sqlite_readonly(
                 "failed_since_deploy": failed_since,
             }
         if "task_events" in tables:
-            if deploy_ts:
+            max_ev_rows = _run_query(
+                conn, "SELECT COALESCE(MAX(event_id), 0) FROM task_events"
+            )
+            max_event_id = int(max_ev_rows[0][0] or 0) if max_ev_rows else 0
+            if baseline_event_id is not None:
                 erows = _run_query(
                     conn,
-                    "SELECT event_kind, COUNT(*) FROM task_events WHERE created_at >= ? GROUP BY event_kind",
-                    (deploy_ts,),
+                    "SELECT event_kind, COUNT(*) FROM task_events WHERE event_id > ? GROUP BY event_kind",
+                    (int(baseline_event_id),),
                 )
                 fail_rows = _run_query(
                     conn,
-                    "SELECT COUNT(*) FROM task_events WHERE to_status='failed' AND created_at >= ?",
-                    (deploy_ts,),
+                    "SELECT COUNT(*) FROM task_events WHERE to_status='failed' AND event_id > ?",
+                    (int(baseline_event_id),),
                 )
+                by_kind = {str(r[0]): int(r[1]) for r in erows}
+                failed_transitions = int(fail_rows[0][0] or 0) if fail_rows else 0
+            elif deploy_ts:
+                ev_rows = _run_query(
+                    conn,
+                    "SELECT event_kind, to_status, created_at FROM task_events WHERE created_at >= ?",
+                    (deploy_sec_floor,),
+                )
+                by_kind = {}
+                failed_transitions = 0
+                for kind, to_status, created_at in ev_rows:
+                    if deploy_ns is not None:
+                        ts_ns = parse_rfc3339_ns(str(created_at or ""))
+                        if ts_ns is None or ts_ns < deploy_ns:
+                            continue
+                    elif str(created_at or "") < deploy_ts:
+                        continue
+                    k = str(kind)
+                    by_kind[k] = by_kind.get(k, 0) + 1
+                    if to_status == "failed":
+                        failed_transitions += 1
             else:
                 erows = _run_query(
                     conn,
@@ -541,9 +722,12 @@ def probe_sqlite_readonly(
                     conn,
                     "SELECT COUNT(*) FROM task_events WHERE to_status='failed'",
                 )
+                by_kind = {str(r[0]): int(r[1]) for r in erows}
+                failed_transitions = int(fail_rows[0][0] or 0) if fail_rows else 0
             info["task_events"] = {
-                "by_kind": {str(r[0]): int(r[1]) for r in erows},
-                "failed_transitions": int(fail_rows[0][0] or 0) if fail_rows else 0,
+                "by_kind": by_kind,
+                "failed_transitions": failed_transitions,
+                "max_event_id": max_event_id,
             }
         if "system_alerts" in tables:
             arows = _run_query(
@@ -562,9 +746,16 @@ def probe_sqlite_readonly(
                 }
                 for r in arows
             ]
-            since = [
-                a for a in active if not deploy_ts or a["last_seen_at"] >= deploy_ts
-            ]
+            since = []
+            for a in active:
+                if not deploy_ts:
+                    since.append(a)
+                elif deploy_ns is not None:
+                    ts_ns = parse_rfc3339_ns(a["last_seen_at"])
+                    if ts_ns is not None and ts_ns >= deploy_ns:
+                        since.append(a)
+                elif a["last_seen_at"] >= deploy_ts:
+                    since.append(a)
             info["system_alerts"] = {
                 "active_total": len(active),
                 "active_since_deploy": len(since),
@@ -582,15 +773,20 @@ def collect_remote_sample(
     *,
     host: str = DEFAULT_SSH_HOST,
     compose_dir: str = DEFAULT_COMPOSE_DIR,
+    db_path: str | None = None,
     deploy_ts: str = "",
+    baseline_event_id: int | None = None,
     has_migration: bool = False,
     query_timeout_secs: float = SQLITE_QUERY_TIMEOUT_SECS,
     ssh_runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
 ) -> dict[str, Any]:
     """Collect one read-only telemetry snapshot from ``host`` via SSH."""
+    resolved_db = db_path or str(default_db_path(compose_dir))
     cfg = {
         "compose_dir": compose_dir,
+        "db_path": resolved_db,
         "deploy_ts": deploy_ts,
+        "baseline_event_id": baseline_event_id,
         "has_migration": has_migration,
         "query_timeout_secs": query_timeout_secs,
     }
@@ -598,14 +794,25 @@ def collect_remote_sample(
         json.dumps(cfg, ensure_ascii=False).encode("utf-8")
     ).decode("ascii")
     cmd = ["ssh", *SSH_BASE_OPTS, host, "python3", "-", cfg_b64]
-    proc = ssh_runner(
-        cmd,
-        input=REMOTE_PROBE_SCRIPT,
-        capture_output=True,
-        text=True,
-        timeout=30,
-        check=False,
-    )
+    try:
+        proc = ssh_runner(
+            cmd,
+            input=REMOTE_PROBE_SCRIPT,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        return {
+            "sampled_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "ssh_error": f"ssh timeout or transport error: {exc}",
+            "container": {},
+            "health": {},
+            "logs": {},
+            "sqlite": {},
+            "host": {},
+        }
     if proc.returncode != 0:
         detail = (proc.stderr or proc.stdout).strip()[:400]
         return {
@@ -652,7 +859,12 @@ def evaluate_sample(
     disk_review_pct: float = DISK_REVIEW_PCT,
     mem_review_pct: float = MEM_REVIEW_PCT,
 ) -> dict[str, Any]:
-    """Deterministically evaluate a single observation snapshot."""
+    """Deterministically evaluate a single observation snapshot.
+
+    Insufficient evidence (SSH timeout, docker inspect/logs failure, missing DB path,
+    or SQLite query timeout) ALWAYS produces ``needs_review`` rather than falsely
+    triggering ``hard_rollback`` or silently reporting ``healthy``.
+    """
     hard_reasons: list[str] = []
     review_reasons: list[str] = []
 
@@ -670,21 +882,33 @@ def evaluate_sample(
     sqlite_info = sample.get("sqlite") or {}
     host_info = sample.get("host") or {}
 
-    # --- Hard rollback red-lines ---
-    if not container.get("running", False):
-        hard_reasons.append(
-            f"container_not_running (status={container.get('status', 'unknown')})"
+    container_probe_err = bool(container.get("probe_error")) or (
+        container.get("status") == "inspect_error"
+    )
+    if container_probe_err:
+        review_reasons.append(
+            f"container_inspect_probe_error: {container.get('error', 'docker inspect failed')}"
         )
-    if container.get("oom_killed", False):
-        hard_reasons.append("container_oom_killed")
-    restart_count = int(container.get("restart_count") or 0)
-    if restart_count > 0:
-        hard_reasons.append(f"container_restarted (restart_count={restart_count})")
+    else:
+        if not container.get("running", False):
+            hard_reasons.append(
+                f"container_not_running (status={container.get('status', 'unknown')})"
+            )
+        if container.get("oom_killed", False):
+            hard_reasons.append("container_oom_killed")
+        restart_count = int(container.get("restart_count") or 0)
+        if restart_count > 0:
+            hard_reasons.append(f"container_restarted (restart_count={restart_count})")
 
     if not health.get("reachable", False):
-        hard_reasons.append(
-            f"health_unreachable ({health.get('error', 'no response')})"
-        )
+        if container_probe_err:
+            review_reasons.append(
+                f"health_unreachable_during_probe_error ({health.get('error', 'no response')})"
+            )
+        else:
+            hard_reasons.append(
+                f"health_unreachable ({health.get('error', 'no response')})"
+            )
     elif health.get("http_status") != 200 or health.get("status") != "ok":
         hard_reasons.append(
             f"health_unhealthy (http_status={health.get('http_status')}, status={health.get('status')})"
@@ -694,36 +918,47 @@ def evaluate_sample(
             f"health_build_id_mismatch (expected={expected_build_id}, actual={health.get('build_id')})"
         )
 
-    panic_count = int(logs.get("panic_count") or 0)
-    if panic_count > 0:
-        hard_reasons.append(f"log_panic_detected (count={panic_count})")
-    corrupt_count = int(logs.get("sqlite_corrupt_count") or 0)
-    if corrupt_count > 0:
-        hard_reasons.append(f"log_sqlite_corrupt_detected (count={corrupt_count})")
-    fatal_count = int(logs.get("fatal_count") or 0)
-    if fatal_count > 0:
-        hard_reasons.append(f"log_fatal_detected (count={fatal_count})")
-
-    if has_migration:
-        qc = sqlite_info.get("quick_check")
-        if qc != "ok":
-            hard_reasons.append(f"sqlite_quick_check_failed (result={qc!r})")
-
-    http_5xx = int(logs.get("http_5xx_count") or 0)
-    if http_5xx >= hard_5xx_threshold:
-        hard_reasons.append(
-            f"http_5xx_burst (count={http_5xx}, threshold={hard_5xx_threshold})"
+    if logs.get("probe_error") or logs.get("error"):
+        review_reasons.append(
+            f"log_probe_error: {logs.get('error', 'docker logs failed')}"
         )
-    elif http_5xx > 0:
-        review_reasons.append(f"http_5xx_detected (count={http_5xx})")
+    else:
+        panic_count = int(logs.get("panic_count") or 0)
+        if panic_count > 0:
+            hard_reasons.append(f"log_panic_detected (count={panic_count})")
+        corrupt_count = int(logs.get("sqlite_corrupt_count") or 0)
+        if corrupt_count > 0:
+            hard_reasons.append(f"log_sqlite_corrupt_detected (count={corrupt_count})")
+        fatal_count = int(logs.get("fatal_count") or 0)
+        if fatal_count > 0:
+            hard_reasons.append(f"log_fatal_detected (count={fatal_count})")
 
-    # --- Grey-zone / needs_review checks ---
-    if logs.get("error"):
-        review_reasons.append(f"log_probe_error: {logs['error']}")
+        http_5xx = int(logs.get("http_5xx_count") or 0)
+        if http_5xx >= hard_5xx_threshold:
+            hard_reasons.append(
+                f"http_5xx_burst (count={http_5xx}, threshold={hard_5xx_threshold})"
+            )
+        elif http_5xx > 0:
+            review_reasons.append(f"http_5xx_detected (count={http_5xx})")
+
+    # SQLite evidence checks
+    db_exists = sqlite_info.get("db_exists")
+    if db_exists is False:
+        review_reasons.append(
+            f"sqlite_db_missing (db_path={sqlite_info.get('db_path', 'unknown')})"
+        )
+    elif has_migration:
+        qc = sqlite_info.get("quick_check")
+        if sqlite_info.get("quick_check_probe_error"):
+            review_reasons.append(f"sqlite_quick_check_probe_error ({qc!r})")
+        elif qc != "ok":
+            hard_reasons.append(f"sqlite_quick_check_failed (result={qc!r})")
 
     sqlite_errors = sqlite_info.get("errors") or []
     if sqlite_errors:
-        review_reasons.append(f"sqlite_probe_errors: {'; '.join(map(str, sqlite_errors))}")
+        review_reasons.append(
+            f"sqlite_probe_errors: {'; '.join(map(str, sqlite_errors))}"
+        )
 
     tasks_info = sqlite_info.get("tasks") or {}
     failed_since = int(tasks_info.get("failed_since_deploy") or 0)
@@ -740,9 +975,11 @@ def evaluate_sample(
     alerts_info = sqlite_info.get("system_alerts") or {}
     active_since = int(alerts_info.get("active_since_deploy") or 0)
     if active_since > 0:
-        review_reasons.append(f"active_system_alerts_since_deploy (count={active_since})")
+        review_reasons.append(
+            f"active_system_alerts_since_deploy (count={active_since})"
+        )
 
-    worker_426 = int(logs.get("worker_426_count") or 0)
+    worker_426 = int(logs.get("worker_426_count") or 0) if not logs.get("probe_error") else 0
     wm = sqlite_info.get("worker_metrics") or {}
     active_workers = int(wm.get("active_workers") or 0)
     if (expect_worker_reconnect or worker_426 > 0) and active_workers == 0:
@@ -785,7 +1022,9 @@ def observe_release(
     *,
     host: str = DEFAULT_SSH_HOST,
     compose_dir: str = DEFAULT_COMPOSE_DIR,
+    db_path: str | None = None,
     deploy_ts: str = "",
+    baseline_event_id: int | None = None,
     expected_build_id: str | None = None,
     has_migration: bool = False,
     expect_worker_reconnect: bool = False,
@@ -808,7 +1047,9 @@ def observe_release(
         sample = collect_remote_sample(
             host=host,
             compose_dir=compose_dir,
+            db_path=db_path,
             deploy_ts=deploy_ts,
+            baseline_event_id=baseline_event_id,
             has_migration=has_migration,
             ssh_runner=ssh_runner,
         )
@@ -833,8 +1074,6 @@ def observe_release(
         if idx < rounds and interval_secs > 0:
             sleep_fn(interval_secs)
 
-    # Aggregate verdict: any hard_rollback -> hard_rollback;
-    # otherwise last round's verdict (plus any non-converged needs_review).
     final_entry = round_results[-1]
     if any(r["verdict"] == "hard_rollback" for r in round_results):
         final_verdict = "hard_rollback"
@@ -869,9 +1108,20 @@ def _add_common_args(parser: argparse.ArgumentParser) -> None:
         "--compose-dir", default=DEFAULT_COMPOSE_DIR, help="Remote compose/data dir"
     )
     parser.add_argument(
+        "--db-path",
+        default=None,
+        help="Override remote SQLite DB path (default: <compose-dir>/db/qsuite.db)",
+    )
+    parser.add_argument(
         "--deploy-ts",
         default="",
         help="RFC3339 UTC timestamp of deploy start for --since log & DB filtering",
+    )
+    parser.add_argument(
+        "--baseline-event-id",
+        type=int,
+        default=None,
+        help="Optional pre-deploy max(task_events.event_id) cursor for exact delta queries",
     )
     parser.add_argument(
         "--expected-build-id",
@@ -928,7 +1178,9 @@ def main(argv: list[str] | None = None) -> int:
         res = observe_release(
             host=args.host,
             compose_dir=args.compose_dir,
+            db_path=args.db_path,
             deploy_ts=args.deploy_ts,
+            baseline_event_id=args.baseline_event_id,
             expected_build_id=args.expected_build_id,
             has_migration=args.has_migration,
             expect_worker_reconnect=args.expect_worker_reconnect,
@@ -941,7 +1193,9 @@ def main(argv: list[str] | None = None) -> int:
         res = observe_release(
             host=args.host,
             compose_dir=args.compose_dir,
+            db_path=args.db_path,
             deploy_ts=args.deploy_ts,
+            baseline_event_id=args.baseline_event_id,
             expected_build_id=args.expected_build_id,
             has_migration=args.has_migration,
             expect_worker_reconnect=args.expect_worker_reconnect,

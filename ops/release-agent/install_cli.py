@@ -25,6 +25,8 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator
 
+MANAGED_WORKTREE_MARKER = ".qsuite-cli-managed-worktree"
+
 
 @contextmanager
 def exclusive_lock(lock_path: Path) -> Iterator[None]:
@@ -108,6 +110,57 @@ def _run_cmd(
     return proc
 
 
+def _assert_safe_managed_worktree(
+    repo: Path,
+    worktree: Path,
+    *,
+    runner=subprocess.run,
+) -> None:
+    """Refuse to overwrite the main repo or any active/unmanaged developer worktree."""
+    if worktree.resolve() == repo.resolve():
+        raise RuntimeError(
+            f"refusing to use main repository {repo} as detached CLI build worktree"
+        )
+    if not worktree.exists():
+        return
+    git_marker = worktree / ".git"
+    if git_marker.is_dir():
+        raise RuntimeError(
+            f"refusing to mutate primary git clone at {worktree} (.git is a directory, not a linked worktree)"
+        )
+    if not (worktree / MANAGED_WORKTREE_MARKER).is_file():
+        raise RuntimeError(
+            f"refusing to touch unmanaged worktree {worktree} (missing {MANAGED_WORKTREE_MARKER})"
+        )
+    if git_marker.is_file():
+        sym = runner(
+            ["git", "-C", str(worktree), "symbolic-ref", "-q", "HEAD"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if sym.returncode == 0 and sym.stdout.strip():
+            raise RuntimeError(
+                f"refusing to detach worktree {worktree} currently on active branch {sym.stdout.strip()!r}"
+            )
+        status = runner(
+            ["git", "-C", str(worktree), "status", "--porcelain"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if status.returncode == 0:
+            dirty = [
+                ln
+                for ln in status.stdout.splitlines()
+                if ln.strip() and ln.strip() != f"?? {MANAGED_WORKTREE_MARKER}"
+            ]
+            if dirty:
+                raise RuntimeError(
+                    f"refusing to checkout in dirty worktree {worktree}: {dirty[:3]}"
+                )
+
+
 def _sync_detached_worktree(
     repo: Path,
     worktree: Path,
@@ -115,6 +168,7 @@ def _sync_detached_worktree(
     *,
     runner=subprocess.run,
 ) -> None:
+    _assert_safe_managed_worktree(repo, worktree, runner=runner)
     git_marker = worktree / ".git"
     if git_marker.exists():
         _run_cmd(["git", "-C", str(worktree), "fetch", "origin", "main"], runner=runner)
@@ -146,6 +200,11 @@ def _sync_detached_worktree(
         _run_cmd(
             ["git", "-C", str(repo), "worktree", "add", "--detach", str(worktree), commit],
             runner=runner,
+        )
+        (worktree / MANAGED_WORKTREE_MARKER).write_text(
+            json.dumps({"managed_by": "install_cli.py", "repo": str(repo.resolve())})
+            + "\n",
+            encoding="utf-8",
         )
 
 

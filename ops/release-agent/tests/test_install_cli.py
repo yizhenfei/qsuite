@@ -202,3 +202,54 @@ def test_install_cli_detects_path_shadowing(tmp_path: Path) -> None:
     assert res["path_shadow_warning"] is not None
     assert "PATH shadow detected" in res["path_shadow_warning"]
     assert str(shadow_bin) in res["path_shadow_warning"]
+
+
+def test_install_cli_refuses_main_repo_and_unmanaged_or_active_branch_worktrees(
+    tmp_path: Path,
+) -> None:
+    dev_repo, c1, c2 = _setup_git_origin_and_clone(tmp_path)
+    target_bin = tmp_path / "bin" / "qsuite"
+    _write_fake_qsuite(target_bin, c1[:12], git_sha=c1)
+
+    # 1. Passing main repo as --worktree MUST be rejected immediately.
+    with pytest.raises(RuntimeError, match="main repository"):
+        install_cli.install_cli(
+            repo=dev_repo,
+            worktree=dev_repo,
+            commit=c2,
+            target_bin=target_bin,
+        )
+
+    # 2. Passing an existing linked worktree WITHOUT marker MUST be rejected.
+    unmanaged_wt = tmp_path / "active-dev-wt"
+    subprocess.run(
+        ["git", "-C", str(dev_repo), "worktree", "add", "-b", "feat/dev-active", str(unmanaged_wt), c1],
+        check=True,
+        capture_output=True,
+    )
+    with pytest.raises(RuntimeError, match="unmanaged worktree"):
+        install_cli.install_cli(
+            repo=dev_repo,
+            worktree=unmanaged_wt,
+            commit=c2,
+            target_bin=target_bin,
+        )
+
+    # 3. Even if marker file exists, a worktree on an active named branch MUST be rejected!
+    (unmanaged_wt / install_cli.MANAGED_WORKTREE_MARKER).write_text("{}\n", encoding="utf-8")
+    with pytest.raises(RuntimeError, match="active branch"):
+        install_cli.install_cli(
+            repo=dev_repo,
+            worktree=unmanaged_wt,
+            commit=c2,
+            target_bin=target_bin,
+        )
+
+    # Verify active developer worktree stayed on feat/dev-active and was NOT detached!
+    branch = subprocess.run(
+        ["git", "-C", str(unmanaged_wt), "rev-parse", "--abbrev-ref", "HEAD"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    assert branch == "feat/dev-active"

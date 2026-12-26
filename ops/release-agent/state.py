@@ -453,11 +453,23 @@ def rotate_release_history_jsonl(
         }
 
     raw_bytes = path.read_bytes()
+    all_lines = [ln for ln in raw_bytes.decode("utf-8").splitlines() if ln.strip()]
+    if len(all_lines) <= keep_lines:
+        # Idempotent guard: when the active file already has <= keep_lines (e.g. 2000
+        # wide records > 5 MiB), there is nothing excess to truncate; never clobber `.1`.
+        return {
+            "path": str(path),
+            "rotated": False,
+            "reason": "no_excess_lines",
+            "size_bytes": size_bytes,
+            "kept_lines": len(all_lines),
+            "archive_path": None,
+        }
+
     archive_path = path.with_name(f"{path.name}.1")
     file_mode = st.st_mode & 0o777
     _atomic_write_bytes(archive_path, raw_bytes, mode=file_mode)
 
-    all_lines = [ln for ln in raw_bytes.decode("utf-8").splitlines() if ln.strip()]
     retained = all_lines[-keep_lines:]
     active_bytes = ("\n".join(retained) + ("\n" if retained else "")).encode("utf-8")
     _atomic_write_bytes(path, active_bytes, mode=file_mode)

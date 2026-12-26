@@ -19,6 +19,7 @@ def _healthy_sample(build_id: str = "aabbccddeeff-linux-x86_64") -> dict[str, An
         "sampled_at": "2026-12-26T12:00:00Z",
         "container": {
             "exists": True,
+            "probe_error": False,
             "running": True,
             "status": "running",
             "restart_count": 0,
@@ -35,6 +36,7 @@ def _healthy_sample(build_id: str = "aabbccddeeff-linux-x86_64") -> dict[str, An
             "latency_ms": 12,
         },
         "logs": {
+            "probe_error": False,
             "panic_count": 0,
             "sqlite_corrupt_count": 0,
             "fatal_count": 0,
@@ -42,16 +44,18 @@ def _healthy_sample(build_id: str = "aabbccddeeff-linux-x86_64") -> dict[str, An
             "worker_426_count": 0,
         },
         "sqlite": {
+            "db_path": "/data/qsuite/db/qsuite.db",
             "db_exists": True,
             "quick_check": "ok",
+            "quick_check_probe_error": False,
             "schema_migrations": {"factor": 35, "jobs": 21, "backtest": 12},
             "worker_metrics": {
                 "active_workers": 2,
                 "sample_secs_total": 120,
-                "latest_bucket_utc": "2026-12-26T11:59",
+                "latest_bucket_utc": "2026-12-26T12:01",
             },
             "tasks": {"by_status": {"running": 1}, "running": 1, "queued": 0, "failed_since_deploy": 0},
-            "task_events": {"by_kind": {"status": 2}, "failed_transitions": 0},
+            "task_events": {"by_kind": {"status": 2}, "failed_transitions": 0, "max_event_id": 10},
             "system_alerts": {"active_total": 0, "active_since_deploy": 0, "active": []},
             "errors": [],
         },
@@ -60,6 +64,17 @@ def _healthy_sample(build_id: str = "aabbccddeeff-linux-x86_64") -> dict[str, An
             "data_disk": {"mount": "/data", "total_bytes": 200 * 1024**3, "free_bytes": 100 * 1024**3, "used_pct": 50.0},
         },
     }
+
+
+def test_default_db_path_uses_db_subdir_and_missing_db_is_needs_review() -> None:
+    assert observer.default_db_path("/data/qsuite") == Path("/data/qsuite/db/qsuite.db")
+
+    # Missing DB must NEVER silently return healthy even when has_migration=False.
+    s = _healthy_sample()
+    s["sqlite"]["db_exists"] = False
+    res = observer.evaluate_sample(s, has_migration=False)
+    assert res["verdict"] == "needs_review"
+    assert any("sqlite_db_missing" in r for r in res["reasons"])
 
 
 def test_evaluate_sample_healthy() -> None:
@@ -74,7 +89,7 @@ def test_evaluate_sample_healthy() -> None:
 
 
 def test_evaluate_sample_hard_rollback_triggers() -> None:
-    # 1. Container stopped
+    # 1. Genuine container stopped (probe_error=False)
     s1 = _healthy_sample()
     s1["container"]["running"] = False
     assert observer.evaluate_sample(s1)["verdict"] == "hard_rollback"
@@ -105,7 +120,7 @@ def test_evaluate_sample_hard_rollback_triggers() -> None:
     s_5xx["logs"]["http_5xx_count"] = 5
     assert observer.evaluate_sample(s_5xx)["verdict"] == "hard_rollback"
 
-    # 6. Migration quick_check failure
+    # 6. Genuine migration quick_check corruption result
     s_qc = _healthy_sample()
     s_qc["sqlite"]["quick_check"] = "rowid 42 out of order"
     r_qc = observer.evaluate_sample(s_qc, has_migration=True)
@@ -113,12 +128,55 @@ def test_evaluate_sample_hard_rollback_triggers() -> None:
     assert any("sqlite_quick_check_failed" in r for r in r_qc["reasons"])
 
 
+def test_insufficient_evidence_always_needs_review_not_hard_rollback_or_healthy() -> None:
+    # 1. docker inspect timeout/error -> needs_review (NEVER false hard_rollback!)
+    s_ins = _healthy_sample()
+    s_ins["container"] = {
+        "exists": False,
+        "probe_error": True,
+        "running": False,
+        "status": "inspect_error",
+        "restart_count": 0,
+        "oom_killed": False,
+        "error": "Command timed out after 5 seconds",
+    }
+    r_ins = observer.evaluate_sample(s_ins)
+    assert r_ins["verdict"] == "needs_review"
+    assert any("container_inspect_probe_error" in r for r in r_ins["reasons"])
+
+    # 2. docker logs command failure -> needs_review (NEVER false healthy!)
+    s_logs = _healthy_sample()
+    s_logs["logs"] = {"probe_error": True, "error": "docker logs exit 1"}
+    r_logs = observer.evaluate_sample(s_logs)
+    assert r_logs["verdict"] == "needs_review"
+    assert any("log_probe_error" in r for r in r_logs["reasons"])
+
+    # 3. SQLite quick_check timeout (probe error) -> needs_review (NEVER false hard_rollback!)
+    s_qc_err = _healthy_sample()
+    s_qc_err["sqlite"]["quick_check_probe_error"] = True
+    s_qc_err["sqlite"]["quick_check"] = "error: interrupted"
+    r_qc_err = observer.evaluate_sample(s_qc_err, has_migration=True)
+    assert r_qc_err["verdict"] == "needs_review"
+    assert any("sqlite_quick_check_probe_error" in r for r in r_qc_err["reasons"])
+
+    # 4. SSH TimeoutExpired caught cleanly -> structured needs_review
+    def timeout_ssh(cmd, **kwargs):
+        raise subprocess.TimeoutExpired(cmd=cmd, timeout=30)
+
+    res_timeout = observer.observe_release(
+        host="qsuite-prod",
+        rounds=1,
+        ssh_runner=timeout_ssh,
+    )
+    assert res_timeout["verdict"] == "needs_review"
+    assert any("ssh_probe_error" in r for r in res_timeout["reasons"])
+
+
 def test_evaluate_sample_needs_review_grey_zones() -> None:
     # Low-count 5xx
     s1 = _healthy_sample()
     s1["logs"]["http_5xx_count"] = 2
-    r1 = observer.evaluate_sample(s1)
-    assert r1["verdict"] == "needs_review"
+    assert observer.evaluate_sample(s1)["verdict"] == "needs_review"
 
     # Active system alerts since deploy
     s2 = _healthy_sample()
@@ -142,10 +200,6 @@ def test_evaluate_sample_needs_review_grey_zones() -> None:
     s5 = _healthy_sample()
     s5["host"]["data_disk"]["used_pct"] = 92.5
     assert observer.evaluate_sample(s5)["verdict"] == "needs_review"
-
-    # SSH transport failure -> needs_review (do not blindly hard rollback on transient SSH)
-    r6 = observer.evaluate_sample({"ssh_error": "Connection timed out"})
-    assert r6["verdict"] == "needs_review"
 
 
 def test_observe_release_fail_fast_and_jsonl_logging(tmp_path: Path) -> None:
@@ -175,7 +229,6 @@ def test_observe_release_fail_fast_and_jsonl_logging(tmp_path: Path) -> None:
         sleep_fn=sleeps.append,
     )
     assert res["verdict"] == "hard_rollback"
-    # Fail-fast stopped after round 2; did not run round 3!
     assert res["rounds_completed"] == 2
     assert calls == 2
     assert sleeps == [5.0]
@@ -188,8 +241,12 @@ def test_observe_release_fail_fast_and_jsonl_logging(tmp_path: Path) -> None:
     assert lines[1]["verdict"] == "hard_rollback"
 
 
-def test_probe_sqlite_readonly_on_real_schema(tmp_path: Path) -> None:
-    db_path = tmp_path / "qsuite.db"
+def test_probe_sqlite_readonly_timestamp_boundaries_and_hash_path(tmp_path: Path) -> None:
+    # Include '#' in directory name to prove percent-encoded SQLite URI works cleanly.
+    db_dir = tmp_path / "dir#1" / "db"
+    db_dir.mkdir(parents=True)
+    db_path = db_dir / "qsuite.db"
+
     conn = sqlite3.connect(db_path)
     conn.executescript(
         """
@@ -198,15 +255,19 @@ def test_probe_sqlite_readonly_on_real_schema(tmp_path: Path) -> None:
         INSERT INTO schema_migrations VALUES ('jobs', 21, 'v21', 'def', '2026-12-26T10:00:00Z');
 
         CREATE TABLE worker_metrics(granularity TEXT, worker_id TEXT, bucket_utc TEXT, sample_secs INTEGER);
-        INSERT INTO worker_metrics VALUES ('1m', 'w1', '2026-12-26T12:01', 60);
-        INSERT INTO worker_metrics VALUES ('1m', 'w2', '2026-12-26T12:02', 60);
+        -- Same minute as deploy_ts (12:00:35Z): MUST BE EXCLUDED!
+        INSERT INTO worker_metrics VALUES ('1m', 'w_old', '2026-12-26T12:00', 60);
 
         CREATE TABLE tasks(task_id INTEGER PRIMARY KEY, status TEXT, updated_at TEXT);
         INSERT INTO tasks VALUES (1, 'running', '2026-12-26T12:01:00Z');
-        INSERT INTO tasks VALUES (2, 'failed', '2026-12-26T11:00:00Z');
+        -- Pre-deploy failure (before deploy_ts): excluded.
+        INSERT INTO tasks VALUES (2, 'failed', '2026-12-26T11:59:59.999Z');
+        -- Same-second fractional failure AFTER deploy_ts=12:00:00Z: MUST BE DETECTED despite ASCII '.' < 'Z'!
+        INSERT INTO tasks VALUES (3, 'failed', '2026-12-26T12:00:00.250000Z');
 
         CREATE TABLE task_events(event_id INTEGER PRIMARY KEY, event_kind TEXT, to_status TEXT, created_at TEXT);
-        INSERT INTO task_events VALUES (1, 'status', 'running', '2026-12-26T12:01:00Z');
+        INSERT INTO task_events VALUES (10, 'status', 'failed', '2026-12-26T11:59:59.999Z');
+        INSERT INTO task_events VALUES (11, 'status', 'failed', '2026-12-26T12:00:00.250000Z');
 
         CREATE TABLE system_alerts(alert_id INTEGER PRIMARY KEY, severity TEXT, alert_reason TEXT, target_kind TEXT, target_id TEXT, occurrence_count INTEGER, status TEXT, last_seen_at TEXT);
         INSERT INTO system_alerts VALUES (1, 'warning', 'old_alert', 'worker', 'w0', 1, 'active', '2026-12-26T10:00:00Z');
@@ -215,16 +276,31 @@ def test_probe_sqlite_readonly_on_real_schema(tmp_path: Path) -> None:
     conn.commit()
     conn.close()
 
+    # 1. Verify same-minute worker_metrics excluded AND same-second fractional failure captured.
     info = observer.probe_sqlite_readonly(
         db_path, deploy_ts="2026-12-26T12:00:00Z", has_migration=True
     )
     assert info["db_exists"] is True
     assert info["quick_check"] == "ok"
     assert info["schema_migrations"] == {"factor": 35, "jobs": 21}
-    assert info["worker_metrics"]["active_workers"] == 2
-    assert info["worker_metrics"]["sample_secs_total"] == 120
-    assert info["tasks"]["running"] == 1
-    assert info["tasks"]["failed_since_deploy"] == 0
-    assert info["system_alerts"]["active_total"] == 1
+    assert info["worker_metrics"]["active_workers"] == 0
+    assert info["tasks"]["failed_since_deploy"] == 1
+    assert info["task_events"]["failed_transitions"] == 1
+    assert info["task_events"]["max_event_id"] == 11
     assert info["system_alerts"]["active_since_deploy"] == 0
     assert info["errors"] == []
+
+    # 2. Verify baseline_event_id cursor filters exact post-deploy events.
+    info_cursor = observer.probe_sqlite_readonly(
+        db_path, deploy_ts="2026-12-26T12:00:00Z", baseline_event_id=10
+    )
+    assert info_cursor["task_events"]["failed_transitions"] == 1
+
+    # 3. Once next-minute bucket 12:01 arrives, worker_metrics reports active_workers=1.
+    conn2 = sqlite3.connect(db_path)
+    conn2.execute("INSERT INTO worker_metrics VALUES ('1m', 'w_new', '2026-12-26T12:01', 60)")
+    conn2.commit()
+    conn2.close()
+    info2 = observer.probe_sqlite_readonly(db_path, deploy_ts="2026-12-26T12:00:35Z")
+    assert info2["worker_metrics"]["active_workers"] == 1
+    assert info2["worker_metrics"]["latest_bucket_utc"] == "2026-12-26T12:01"

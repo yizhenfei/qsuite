@@ -44,7 +44,7 @@ flowchart TB
     subgraph PROD["生产控制面与算力面 (qsuite-prod)"]
         REG["127.0.0.1:5000 私有 registry:2"]
         QSUITED["qsuited 容器 + /api/health"]
-        DB["/data/qsuite/qsuite.db (WAL)"]
+        DB["/data/qsuite/db/qsuite.db (WAL)"]
         BK["/data/qsuite/backups/ (pre-release / rolled-back)"]
         LEDGER["/data/qsuite/release-history.jsonl"]
     end
@@ -87,7 +87,7 @@ flowchart TD
     B2 -- 是 --> CLI_ONLY["Branch 2: route=cli_only\nDevBox + Mac mini 执行 install_cli.py"]
     CLI_ONLY --> DONE_OK["记录 verified 并执行 §4.5 GC"]
 
-    B2 -- 否 --> FULL["Branch 3: route=full_release\n执行 scripts/deploy-prod.sh --host qsuite-prod"]
+    B2 -- 否 --> FULL["Branch 3: route=full_release\n执行 scripts/deploy-prod.sh --host qsuite-prod --skip-local-cli"]
     FULL --> DEPLOY_OK{"deploy-prod.sh 成功?"}
     DEPLOY_OK -- 否 --> HARD_RB["触发 rollback.py (按 has_migration 分流)"]
     DEPLOY_OK -- 是 --> OBS["执行 observer.py observe 分层只读观察"]
@@ -158,13 +158,13 @@ python3 ops/release-agent/install_cli.py \
 
 1. **排他文件锁**：对 `<worktree>.lock` 持有 `fcntl.flock(LOCK_EX)`，避免并发编译与替换踩踏；
 2. **幂等预检**：先执行 `<target-bin> version --json`，若 `short_sha == commit[:12]` 直接返回 `{"status":"up_to_date",...}`，零编译开销；
-3. **独立 detached worktree**：仅操作专用 `<worktree>` 执行 `git fetch origin main` 与 `git checkout --detach <commit>`，绝不修改任何活跃研发工作区；
+3. **独立 detached worktree（防误碰活跃开发目录）**：仅操作带 `.qsuite-cli-managed-worktree` 标记的专用 detached `<worktree>`；若误传主仓库或带活跃分支/未提交修改的工作区，立即拒绝退出，绝不强行切 detached；
 4. **先验后换原子替换**：注入 `QSUITE_GIT_SHA=<commit>`（清空 `QSUITE_BUILD_ID`）执行 `cargo build --release --locked --bin qsuite` → 拷贝至同目录临时文件 `.qsuite.new.<pid>` 并 `chmod 0755` → **先试跑 `.qsuite.new.<pid> version --json` 强断言 `short_sha == commit[:12]`** → `os.replace()` 原子覆盖目标路径；任一步失败立即清理临时文件，旧版二进制零损；
 5. **PATH 遮蔽检测**：比对 `shutil.which("qsuite")` 解析结果与 `<target-bin>`，被前序 PATH 副本遮蔽或未在 PATH 中时在返回 JSON 中填充 `path_shadow_warning`。
 
 ### 4.3 `ops/release-agent/observer.py`（分层只读探针与确定性裁决）
 
-通过 `ssh -T -o BatchMode=yes qsuite-prod` 将纯只读 Python 探针注入远端执行，**零凭据离开宿主机**（不读取 `qsuited.toml`）。所有 SQLite 查询严格使用 `file:<db>?mode=ro` + `PRAGMA query_only=ON`，并通过 `set_progress_handler` 强制执行 `0.65s` 单查询硬超时，避免阻塞生产 WAL 写路径。
+通过 `ssh -T -o BatchMode=yes qsuite-prod` 将纯只读 Python 探针注入远端执行，**零凭据离开宿主机**（不读取 `qsuited.toml`）。默认探测 `<compose_dir>/db/qsuite.db`（支持 `--db-path` 覆盖），所有 SQLite 查询严格使用百分号转义的 `file:<db>?mode=ro` + `PRAGMA query_only=ON`，并通过 `set_progress_handler` 强制执行 `0.65s` 单查询硬超时，避免阻塞生产 WAL 写路径。`worker_metrics` 1m 桶过滤严格排除部署开始同一分钟的旧桶（`substr(bucket_utc, 1, 16) > deploy_ts[:16]`），`tasks`/`task_events` 支持 `--baseline-event-id` 游标与纳秒精度 `>=` 比较；凡探针证据不足（SSH 超时、`docker inspect`/`docker logs` 失败、DB 路径缺失或查询超时）一律判 `needs_review`，绝不误触 `hard_rollback` 或误判 `healthy`。
 
 采集维度：
 
@@ -187,19 +187,20 @@ python3 ops/release-agent/install_cli.py \
 ### 4.4 `ops/release-agent/rollback.py`（双路径回滚与含迁移 7 步容器恢复规程）
 
 - **路径 A（无迁移，`has_migration == false`）**：
-  1. 调用 `scripts/deploy-prod.sh --host qsuite-prod --rollback --health-timeout 180`；
-  2. 通过独立只读 SSH 请求 `/api/health` 二次核验 `build_id == prev_build_id`。
+  1. 停服前核对台账模式与私有 registry `{qsuite,qsuite-worker}:<B_short>` 完整性；
+  2. 若 `C` 已写入 `succeeded` 且 `prev_sha == B`，调用 `scripts/deploy-prod.sh --host qsuite-prod --rollback --health-timeout 180`；若 `B→C` 切流失败尚未将 `C` 写入 `succeeded`（台账末条仍为 `B`），直接回切至目标 `B` 镜像（严禁误调用 `--rollback` 退回 `A`）；台账或镜像不符则直接返回 `status="halted"`；
+  3. 通过独立只读 SSH 请求 `/api/health` 二次核验 `build_id == prev_build_id`。
 - **路径 B（含迁移，`has_migration == true` — 不可乱序 7 步原子规程）**：
-  1. **定位备份**：读取显式 `--backup-path` 或远端 `release-history.jsonl` 最新成功记录的 `pre_migration_backup`（缺省回退 `/data/qsuite/backups/pre-release-<prev_short>-to-<target_short>.db`），确认文件存在；缺失则直接返回 `status="halted"`（`qsuited` 未停服）；
-  2. **停服前容器验真**：以本地旧版镜像 `127.0.0.1:5000/qsuite:<prev_short>` 启动只读临时容器挂载备份目录（`:ro`）执行 `PRAGMA quick_check == ok`；校验失败立刻中止并返回 `status="halted"`，**绝不停服**；
-  3. **磁盘余量预检**：校验 `/data` 剩余可用空间 `>= 1.5 * db_size`（`db_size = max(backup_size, live_db_total_size)`）；空间不足立刻中止并返回 `status="halted"`，**绝不停服**；
+  1. **参数前置校验与三元组定位**：校验 `--health-timeout > 0`、`release_id` 字符白名单（防 `..`/路径穿越），确认留证目录 `rolled-back-<release_id>` 尚不存在，核对台账模式、私有 registry `{qsuite,qsuite-worker}:<B_short>` 完整性，并通过 `realpath` 锁定位于 `<compose_dir>/backups/` 内的非空常规备份文件 `pre-release-<B_short>-to-<C_short>.db`（绝不误取 `B` 的 `pre-release-A-to-B.db`）；任一项不满足立即返回 `status="halted"`（`qsuited` 未停服）；
+  2. **停服前容器验真**：以本地旧版镜像 `127.0.0.1:5000/qsuite:<prev_short>` 启动只读临时容器挂载备份目录（`:ro`），以百分号转义的 `mode=ro&immutable=1` URI 打开并校验 `PRAGMA quick_check == ok` 及核心表（`schema_migrations` / `factors`）存在且非空；校验失败立刻中止并返回 `status="halted"`，**绝不停服**；
+  3. **停服前二次磁盘余量预检**：紧邻停服前实时复检 `/data` 剩余可用空间 `>= 1.5 * max(live_db_size, backup_size)`（测量 `<compose_dir>/db/qsuite.db{,-wal,-shm}`）；空间不足立刻中止并返回 `status="halted"`，**绝不停服**；
   4. **停止写入**：执行 `docker compose -f docker-compose.yml stop qsuited` 优雅停服；
-  5. **一次性容器原子恢复与留证**：以 `127.0.0.1:5000/qsuite:<prev_short>` 挂载 `/data/qsuite` 执行原子恢复：
-     - 从原 `qsuite.db` 通过 `os.stat` 动态读取属主 `(uid, gid)`（**严禁硬编码 UID**）；
-     - 将原 `qsuite.db`、`qsuite.db-wal`、`qsuite.db-shm` 改名留证至 `/data/qsuite/backups/rolled-back-<release_id>/`（绝不 `rm`）；
+  5. **一次性容器原子恢复与留证**：以 `127.0.0.1:5000/qsuite:<prev_short>` 挂载 `/data/qsuite`，使用与 Step 2 **完全同一的已解析真实备份文件**（校验 `size` / `ino` 一致）执行原子恢复：
+     - 从原 `/data/qsuite/db/qsuite.db` 通过 `os.stat` 动态读取属主 `(uid, gid)`（**严禁硬编码 UID**）；
+     - 原子创建 `/data/qsuite/backups/rolled-back-<release_id>/`（若已存在直接拒绝覆盖），将原 `db/qsuite.db`、`db/qsuite.db-wal`、`db/qsuite.db-shm` 改名留证（绝不 `rm`）；
      - 自动 GC `/data/qsuite/backups/rolled-back-*` 目录，仅保留最新 **2** 份（保护当前留证目录）；
-     - 拷贝备份至同目录临时文件 → `chmod 0600` → `chown(orig_uid, orig_gid)` → `fsync` → `os.replace` 覆盖 `/data/qsuite/qsuite.db` → 复检 `PRAGMA quick_check == ok`；
-  6. **切回旧镜像并启动**：调用 `scripts/deploy-prod.sh --host qsuite-prod --rollback --after-db-restore --health-timeout 180`；
+     - 拷贝备份至 `db/` 同目录临时文件 → `chmod 0600` → `chown(orig_uid, orig_gid)` → `fsync` → `os.replace` 覆盖 `/data/qsuite/db/qsuite.db` → 复检 `PRAGMA quick_check == ok` 与核心表存在；
+  6. **切回目标 `B` 镜像并启动**：按 Step 1 判定的模式执行 `scripts/deploy-prod.sh --host qsuite-prod --rollback --after-db-restore --health-timeout 180`（`C` 已入台账）或直接回切目标 `B` 镜像（`B→C` 失败未入台账）；
   7. **二次验活**：独立验证 `/api/health` 返回 `status == "ok"` 且 `build_id == prev_build_id`。
 
 ### 4.5 全链路有界滚动保留策略（Bounded Rolling Retention Policy）

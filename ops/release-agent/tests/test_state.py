@@ -150,6 +150,17 @@ def test_rotate_release_history_jsonl_at_5mib_keeps_latest_2000(tmp_path: Path) 
     assert json.loads(active_lines[0])["seq"] == 600
     assert json.loads(active_lines[-1])["seq"] == 2599
 
+    # Idempotency: if the remaining 2000 wide lines STILL exceed max_bytes, re-running
+    # without new excess lines MUST skip and NOT overwrite the existing `.1` archive!
+    archive_before = archive.read_bytes()
+    assert history.stat().st_size > 1_000_000
+    second_rot = state.rotate_release_history_jsonl(
+        history, max_bytes=1_000_000, keep_lines=2000
+    )
+    assert second_rot["rotated"] is False
+    assert second_rot["reason"] == "no_excess_lines"
+    assert archive.read_bytes() == archive_before
+
 
 def test_gc_rolled_back_dirs_keeps_2_newest_and_preserves_other_files(tmp_path: Path) -> None:
     backups = tmp_path / "backups"

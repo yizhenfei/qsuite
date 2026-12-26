@@ -1,4 +1,8 @@
-use std::{env, path::Path, process::Command};
+use std::{
+    env,
+    path::{Path, PathBuf},
+    process::Command,
+};
 
 fn git(args: &[&str]) -> Option<String> {
     let out = Command::new("git").args(args).output().ok()?;
@@ -15,23 +19,48 @@ fn non_empty_env(key: &str) -> Option<String> {
         .filter(|v| !v.is_empty())
 }
 
+fn emit_rerun_if_exists(path: &Path) {
+    if path.exists() {
+        let resolved = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        println!("cargo:rerun-if-changed={}", resolved.display());
+    }
+}
+
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed=QSUITE_BUILD_ID");
     println!("cargo:rerun-if-env-changed=QSUITE_GIT_SHA");
 
-    for reference in [
-        Some("HEAD".to_owned()),
-        git(&["symbolic-ref", "-q", "HEAD"]),
-        Some("packed-refs".to_owned()),
-    ]
-    .into_iter()
-    .flatten()
+    if let Some(head_path) = git(&["rev-parse", "--git-path", "HEAD"]) {
+        emit_rerun_if_exists(Path::new(&head_path));
+    }
+    if let Some(logs_head) = git(&["rev-parse", "--git-path", "logs/HEAD"]) {
+        emit_rerun_if_exists(Path::new(&logs_head));
+    }
+    if let Some(packed_refs) = git(&["rev-parse", "--git-path", "packed-refs"]) {
+        emit_rerun_if_exists(Path::new(&packed_refs));
+    } else if let Some(common_dir) = git(&["rev-parse", "--git-common-dir"]) {
+        emit_rerun_if_exists(&PathBuf::from(common_dir).join("packed-refs"));
+    }
+
+    if let Some(sym_ref) = git(&["symbolic-ref", "-q", "HEAD"])
+        && let Some(ref_path_str) = git(&["rev-parse", "--git-path", &sym_ref])
     {
-        if let Some(path) = git(&["rev-parse", "--git-path", &reference])
-            && Path::new(&path).is_file()
-        {
-            println!("cargo:rerun-if-changed={path}");
+        let ref_path = Path::new(&ref_path_str);
+        if ref_path.is_file() {
+            emit_rerun_if_exists(ref_path);
+        } else {
+            // When refs are packed into packed-refs, an empty commit creates a new
+            // loose ref file; watch the nearest existing ancestor directory (e.g. refs/heads)
+            // so Cargo detects the newly created ref file.
+            let mut cur = ref_path.parent();
+            while let Some(dir) = cur {
+                if dir.is_dir() {
+                    emit_rerun_if_exists(dir);
+                    break;
+                }
+                cur = dir.parent();
+            }
         }
     }
 

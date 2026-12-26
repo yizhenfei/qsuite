@@ -127,9 +127,24 @@ def classify_paths(files: list[str]) -> dict[str, Any]:
 
 
 def git_diff_files(repo: Path, base: str, target: str) -> list[str]:
-    """Return paths changed between ``base`` and ``target`` in ``repo``."""
+    """Return paths changed between ``base`` and ``target`` in ``repo``.
+
+    Uses ``-c core.quotepath=false`` (prevents octal escaping of non-ASCII paths)
+    and ``--no-renames`` (ensures moves from runtime paths into docs still surface
+    the original runtime path).
+    """
     proc = subprocess.run(
-        ["git", "-C", str(repo), "diff", "--name-only", f"{base}..{target}"],
+        [
+            "git",
+            "-c",
+            "core.quotepath=false",
+            "-C",
+            str(repo),
+            "diff",
+            "--no-renames",
+            "--name-only",
+            f"{base}..{target}",
+        ],
         capture_output=True,
         text=True,
         check=False,
