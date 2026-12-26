@@ -75,7 +75,8 @@ impl From<qsuite_backtest_store::BacktestStoreError> for JobsError {
         match error {
             InvalidInput(message) => Self::Invalid(message),
             NotFound(message) => Self::NotFoundOwned(message),
-            DuplicateName(message) | Conflict(message) => Self::Conflict(message),
+            DuplicateName(_) => Self::Conflict(error.to_string()),
+            Conflict(message) => Self::Conflict(message),
             Sqlite(e) => Self::Database(e),
             Storage(e) => Self::Storage(e),
             Io(e) => Self::Io(e),
@@ -103,3 +104,25 @@ impl From<qsuite_factor_service::FactorServiceError> for JobsError {
 }
 
 pub type Result<T> = std::result::Result<T, JobsError>;
+
+#[cfg(test)]
+mod tests {
+    use super::JobsError;
+    use qsuite_backtest_store::BacktestStoreError;
+
+    #[test]
+    fn maps_backtest_duplicate_name_preserving_error_message() {
+        let err = JobsError::from(BacktestStoreError::DuplicateName("m4_t2_if50_100m".into()));
+        assert!(matches!(
+            err,
+            JobsError::Conflict(ref message)
+                if message == "name \"m4_t2_if50_100m\" already exists"
+        ));
+
+        let conflict = JobsError::from(BacktestStoreError::Conflict("相位名称 p0 已占用".into()));
+        assert!(matches!(
+            conflict,
+            JobsError::Conflict(ref message) if message == "相位名称 p0 已占用"
+        ));
+    }
+}
