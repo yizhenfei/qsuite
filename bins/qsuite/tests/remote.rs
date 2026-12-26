@@ -1104,6 +1104,16 @@ fn issue95_new_commands_error_envelopes_and_factor_binding() {
         bodies[0],
         json!({"description":"updated","exec_price":"vwap","min_list_days":30})
     );
+    let (_, bodies) = m.run(
+        "study update s --fee-bps 15",
+        vec![("PUT /studies/s", json!({"study":{"id":1,"fee_bps":15.0}}))],
+    );
+    assert_eq!(bodies[0], json!({"fee_bps":15}));
+    let (_, bodies) = m.run(
+        "study update s --fee-bps 7.5",
+        vec![("PUT /studies/s", json!({"study":{"id":1,"fee_bps":7.5}}))],
+    );
+    assert_eq!(bodies[0], json!({"fee_bps":7.5}));
     m.run(
         "study single-factor-benchmark s --segment 1",
         vec![(
@@ -1112,7 +1122,7 @@ fn issue95_new_commands_error_envelopes_and_factor_binding() {
         )],
     );
     let (_, bodies) = m.run(
-        "study create --name z --template x --universe abc --segment 2020-01-01: --exec-price vwap --min-list-days 20",
+        "study create --name z --template x --universe abc --segment 2020-01-01: --exec-price vwap --min-list-days 20 --fee-bps 7.5",
         vec![
             ("GET /study-templates", json!([{"key":"x","segments":[{"seq":1,"name":"research"}],"phases":[]}])),
             ("POST /studies", json!({"id":2})),
@@ -1120,6 +1130,7 @@ fn issue95_new_commands_error_envelopes_and_factor_binding() {
     );
     assert_eq!(bodies[1]["exec_price"], "vwap");
     assert_eq!(bodies[1]["min_list_days"], 20);
+    assert_eq!(bodies[1]["fee_bps"], 7.5);
 
     m.run(
         "factor-set cancel 7 --study s",
@@ -1167,6 +1178,10 @@ fn issue95_new_commands_error_envelopes_and_factor_binding() {
         "strategy push . --wait",
         "curate override 2 --state clear --note hi",
         "study update s",
+        "study update s --fee-bps NaN",
+        "study update s --fee-bps inf",
+        "study create --name z --template x --universe abc --segment 2020-01-01: --fee-bps NaN",
+        "study create --name z --template x --universe abc --segment 2020-01-01: --fee-bps inf",
         "factor-set update 7 --study s",
         "backtest run --study s --strategy a --factor signal=1 --factor signal=2",
         "backtest run --study s --strategy a --factor signal=",

@@ -675,8 +675,9 @@ pub enum Study {
         market: enums::MarketArg,
         #[arg(long)]
         bar_interval: Option<String>,
+        /// One-sided transaction fee in bps (0..=500)
         #[arg(long)]
-        fee_bps: Option<f64>,
+        fee_bps: Option<serde_json::Number>,
         #[arg(long)]
         name: String,
         #[arg(long)]
@@ -714,6 +715,9 @@ pub enum Study {
         benchmark: Option<String>,
         #[arg(long)]
         neutralize: Option<enums::NeutralizeArg>,
+        /// One-sided transaction fee in bps (0..=500, draft studies only)
+        #[arg(long)]
+        fee_bps: Option<serde_json::Number>,
         #[arg(long)]
         exec_price: Option<enums::ExecPriceArg>,
         #[arg(long)]
@@ -781,6 +785,7 @@ impl Study {
                 universe,
                 benchmark,
                 neutralize,
+                fee_bps,
                 exec_price,
                 min_list_days,
                 ignore_discovery_watermark,
@@ -793,6 +798,7 @@ impl Study {
                     "universe": universe,
                     "benchmark": benchmark,
                     "neutralize": neutralize.map(|n| n.as_str()),
+                    "fee_bps": fee_bps,
                     "exec_price": exec_price.map(|e| e.as_str()),
                     "min_list_days": min_list_days,
                     "ignore_discovery_watermark": ignore_discovery_watermark,

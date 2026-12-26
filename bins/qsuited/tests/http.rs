@@ -3723,6 +3723,86 @@ async fn voiding_study_cancels_its_jobs() {
 }
 
 #[tokio::test]
+async fn put_study_fee_bps_enforces_bounds_and_draft_lock() {
+    let (_dir, _manager, router) = study_fixture();
+    let id = create_study(&router, "fee_http_study").await;
+    let url = format!("/api/studies/{id}");
+
+    // Draft study accepts valid integer and decimal fee_bps updates.
+    let updated = api(
+        &router,
+        Method::PUT,
+        &url,
+        Some(json!({"fee_bps": 15})),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(updated["study"]["fee_bps"], 15.0);
+    assert_eq!(updated["is_draft"], true);
+
+    let updated = api(
+        &router,
+        Method::PUT,
+        &url,
+        Some(json!({"fee_bps": 7.5})),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(updated["study"]["fee_bps"], 7.5);
+
+    // Out-of-bounds fee_bps returns 400 invalid_request.
+    for bad_fee in [-1.0, 500.5] {
+        let err = api(
+            &router,
+            Method::PUT,
+            &url,
+            Some(json!({"fee_bps": bad_fee})),
+            StatusCode::BAD_REQUEST,
+        )
+        .await;
+        assert_eq!(err["error"]["code"], "invalid_request");
+        assert_eq!(
+            err["error"]["message"],
+            "fee_bps must be finite and within 0..=500"
+        );
+    }
+
+    // Attaching a factor exits draft mode; subsequent fee_bps update returns 409 conflict.
+    let factor = api(
+        &router,
+        Method::POST,
+        "/api/factors",
+        Some(json!({"toml": "[steps]\noutput='close'"})),
+        StatusCode::CREATED,
+    )
+    .await;
+    api(
+        &router,
+        Method::POST,
+        &format!("{url}/factors"),
+        Some(json!({"factor": factor["id"].as_i64().unwrap().to_string()})),
+        StatusCode::CREATED,
+    )
+    .await;
+    assert_eq!(get(&router, &url).await["is_draft"], false);
+
+    let locked = api(
+        &router,
+        Method::PUT,
+        &url,
+        Some(json!({"fee_bps": 10.0})),
+        StatusCode::CONFLICT,
+    )
+    .await;
+    assert_eq!(locked["error"]["code"], "conflict");
+    assert_eq!(
+        locked["error"]["message"],
+        "study contract is locked after research activity begins"
+    );
+    assert_eq!(get(&router, &url).await["study"]["fee_bps"], 7.5);
+}
+
+#[tokio::test]
 async fn mining_universes_without_market_preserve_defaults_and_reject_unavailable_jobs() {
     let (dir, _manager, router) = fixture(None);
     let options = get(&router, "/api/mining/universes").await;

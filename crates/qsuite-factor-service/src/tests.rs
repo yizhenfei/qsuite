@@ -4562,6 +4562,69 @@ fn study_with_saved_backtest_run_exits_draft_and_locks_contract() {
 }
 
 #[test]
+fn update_study_fee_bps_validates_bounds_and_draft_lock() {
+    let f = Fixture::empty();
+    let s = &f.store;
+    let created = seed_test_study(s, "fee_draft", true);
+    assert!(s.get_study_detail("fee_draft").unwrap().is_draft);
+
+    for fee in [0.0, 7.5, 500.0] {
+        let updated = s
+            .update_study(
+                "fee_draft",
+                UpdateStudyInput {
+                    fee_bps: Some(fee),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(updated.fee_bps, fee);
+    }
+
+    for invalid_fee in [-0.1, 500.1, f64::NAN, f64::INFINITY] {
+        let err = s
+            .update_study(
+                "fee_draft",
+                UpdateStudyInput {
+                    fee_bps: Some(invalid_fee),
+                    ..Default::default()
+                },
+            )
+            .unwrap_err();
+        assert!(
+            matches!(err, FactorServiceError::InvalidInput(ref msg) if msg == "fee_bps must be finite and within 0..=500"),
+            "unexpected error for fee_bps={invalid_fee}: {err:?}"
+        );
+    }
+    assert_eq!(
+        s.get_study_detail("fee_draft").unwrap().study.fee_bps,
+        500.0
+    );
+
+    // Research activity exits draft and locks fee_bps.
+    s.test_create_factor_in_study(created.id, expr_input("[steps]\noutput='open'"))
+        .unwrap();
+    assert!(!s.get_study_detail("fee_draft").unwrap().is_draft);
+    let locked_err = s
+        .update_study(
+            "fee_draft",
+            UpdateStudyInput {
+                fee_bps: Some(15.0),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+    assert!(
+        matches!(locked_err, FactorServiceError::StudyBoundaryViolation(ref msg) if msg == "study contract is locked after research activity begins"),
+        "unexpected lock error: {locked_err:?}"
+    );
+    assert_eq!(
+        s.get_study_detail("fee_draft").unwrap().study.fee_bps,
+        500.0
+    );
+}
+
+#[test]
 fn v16_migrates_fingerprints_in_batches_and_reclaims_database_space() {
     use flate2::{Compression, write::ZlibEncoder};
     use std::io::Write;
