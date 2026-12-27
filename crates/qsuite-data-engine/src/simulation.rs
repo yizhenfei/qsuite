@@ -30,8 +30,11 @@ pub(super) fn build_sim(
         ));
     }
     let stage = Instant::now();
-    let obs_dates = dates[panel.eval_start_idx..dates.len() - 2].to_vec();
-    let obs_groups = (panel.eval_start_idx..dates.len() - 2)
+    let observations =
+        qsuite_factor_types::eval::observation_range(eval_start..dates.len(), sim.decay);
+    debug_assert_eq!(observations.start, panel.eval_start_idx);
+    let obs_dates = dates[observations.clone()].to_vec();
+    let obs_groups = observations
         .map(|row| match mode.group_level() {
             NeutralizeGroupLevel::Sector => panel.sector_group.row(row).to_vec(),
             NeutralizeGroupLevel::Industry => panel.industry_group.row(row).to_vec(),

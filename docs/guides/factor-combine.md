@@ -15,7 +15,9 @@ qsuite factor-set show "$SET_ID" --json
 
 滚动因子集的 `ready` 表示切片已发布。`accepted_only=false` 时，建集候选可以包含当前课题的 `draft` 或 `rejected` 因子，自动导入会保留这些已有状态。Linear 和 LightGBM 初训要求每片引用的公式均在当前课题可用且处于 `evaluated` 或 `accepted` 状态。显式指定 `input_factor_ids` 时，主输入与 `combine_config.extra_factor_ids` 合起来须覆盖全部切片。
 
-用 `qsuite combine run --factor-set "$SET_ID" --dry-run --json` 预检。缺项时，预检和提交都会指出首次引用的切片及原因，并在课题可见范围内列出因子编号。输入校验不通过时不会创建任务。请核对课题中的因子状态与输入范围，再重新提交。重试沿用原任务的冻结输入，无法补齐旧任务中缺失的列。
+每折选中的切片与 `combine_config.extra_factor_ids` 合计至少要有两个不同的公式。若该片只有公式 1，再指定 `[1]` 仍只有一列，指定另一项合格的公式 `[2]` 可以补足。额外列在所有折中生效。未选中的单列片仍须通过引用检查，但不受每折列数限制。
+
+用 `qsuite combine run --factor-set "$SET_ID" --dry-run --json` 预检。缺项时，预检和提交都会指出首次引用的切片及原因，并在课题可见范围内列出因子编号。能确定某折活跃列不足时，错误会指出失败折（`fold`）和切片（`slice`），均从 0 编号。输入校验不通过时不会创建任务。请核对课题中的因子状态与输入范围，再重新提交。重试沿用原任务的冻结输入，无法补齐旧任务中缺失的列。
 
 没有合适的集合时，可用 `qsuite factor list --json` 查出公式因子编号，再按需建集。`FACTOR_IDS` 为逗号分隔的编号列表，`SET_NAME` 为新名称。建集完成后重新核对成员和编号。
 

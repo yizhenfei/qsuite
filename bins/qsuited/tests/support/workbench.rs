@@ -7,13 +7,22 @@ use qsuite_store::DataStore;
 use serde_json::Value;
 use std::{collections::BTreeMap, path::PathBuf, process::Command};
 pub fn market_fixture(layout: &StorageLayout, stock_count: i32, with_etfs: bool) -> Vec<TradeDate> {
-    let store = DataStore::new(layout.market_dir());
     let first = if with_etfs {
         TradeDate::from_ymd(2024, 1, 3).unwrap()
     } else {
         CALENDAR_START_DATE
-    }
-    .days_since_epoch();
+    };
+    market_fixture_from(layout, stock_count, with_etfs, first)
+}
+
+pub fn market_fixture_from(
+    layout: &StorageLayout,
+    stock_count: i32,
+    with_etfs: bool,
+    first: TradeDate,
+) -> Vec<TradeDate> {
+    let store = DataStore::new(layout.market_dir());
+    let first = first.days_since_epoch();
     let dates: Vec<_> = (0..120)
         .map(|row| {
             if row == 0 {
