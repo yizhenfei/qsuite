@@ -501,14 +501,18 @@ async fn external_cli() {
     let mut rows = positions.lines();
     assert_eq!(
         rows.next(),
-        Some("trade_date,security_id,qty,sellable_qty,avg_cost,close_price,market_value,weight")
+        Some(
+            "trade_date,security_id,qty,sellable_qty,avg_cost,close_price,market_value,weight,sector_code,sector_name"
+        )
     );
     for row in export["equity_curve"].as_array().unwrap().iter().skip(1) {
         let fields = rows.next().unwrap().split(',').collect::<Vec<_>>();
+        assert_eq!(fields.len(), 10);
         assert_eq!(row["trade_date"], fields[0]);
         assert_eq!(&fields[1..3], &["600000.SH", "100"]);
         assert_eq!(row["position_count"], 1);
         assert_eq!(row["market_value"], fields[6]);
+        assert_eq!(&fields[8..10], &["", ""]);
     }
     assert_eq!(rows.next(), None);
     let logs = fs::read_to_string(repo.join("both/logs.txt")).unwrap();

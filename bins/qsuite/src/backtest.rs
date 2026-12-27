@@ -656,7 +656,7 @@ pub enum Backtest {
         run_id: i64,
         #[arg(long)]
         out: PathBuf,
-        /// Write end-of-session ledger rows to positions.csv
+        /// Write end-of-session ledger rows (cn_a, with PIT SW L1 sector_code and sector_name; crypto writes empty 0-byte file) to positions.csv
         #[arg(long)]
         include_positions: bool,
         /// Write archived strategy output to logs.txt

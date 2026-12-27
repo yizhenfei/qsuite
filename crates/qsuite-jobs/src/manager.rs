@@ -61,6 +61,7 @@ mod background;
 mod backtest_report;
 mod backtests;
 pub use backtest_report::*;
+pub use backtests::ArchivePart;
 mod control;
 pub use control::{
     AutoscalerEventDto, AutoscalerEventPageDto, SystemAlertDto, SystemAlertPageDto, TaskAction,
@@ -159,6 +160,8 @@ struct Inner {
     sync_lock: Mutex<()>,
     codex_probe_cache: Mutex<HashMap<String, (std::time::Instant, CodexLoginProbe)>>,
     market_data: DataStore,
+    pit_sector_cache:
+        Mutex<std::collections::VecDeque<(String, Arc<backtests::archive::PitSectorLookup>)>>,
     calendar: Mutex<CalendarCache>,
     rolling_estimates: rolling_eta::RollingEstimates,
     gru_live_progress: Mutex<HashMap<i64, GruLiveProgress>>,
@@ -542,6 +545,7 @@ impl JobManager {
                 retry_signal: broadcast::channel(256).0,
                 sync_lock: Mutex::new(()),
                 market_data,
+                pit_sector_cache: Mutex::default(),
                 calendar: Mutex::new(CalendarCache::default()),
                 rolling_estimates: Default::default(),
                 gru_live_progress: Mutex::default(),

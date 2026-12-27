@@ -724,15 +724,33 @@ async fn export(
     .await
 }
 
+#[derive(Deserialize)]
+struct ArchivePartParams {
+    market_manifest: Option<String>,
+}
+
 async fn archive_part(
     State(manager): State<JobManager>,
     ApiPath((target, id, kind, part)): ApiPath<(String, i64, String, usize)>,
+    ApiQuery(query): ApiQuery<ArchivePartParams>,
 ) -> Result<Json<Value>, ApiError> {
     blocking(move || {
-        let result = manager.read_archive_part(&target, id, &kind, part)?;
+        let result = manager.read_archive_part_with_manifest(
+            &target,
+            id,
+            &kind,
+            part,
+            query.market_manifest.as_deref(),
+        )?;
         let value = match result {
-            Some((text, count)) => json!({"part":part,"count":count,"text":text}),
-            None => json!({"unavailable":true}),
+            Some(chunk) => {
+                let mut obj = json!({"part": part, "count": chunk.count, "text": chunk.text});
+                if let Some(manifest) = chunk.market_manifest {
+                    obj["market_manifest"] = Value::String(manifest);
+                }
+                obj
+            }
+            None => json!({"unavailable": true}),
         };
         Ok::<_, JobsError>(Json(value))
     })
