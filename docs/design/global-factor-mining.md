@@ -513,15 +513,15 @@ WHERE kind = 'mining'
 
 | 方法与路径 | 说明 | 变更类型 |
 | --- | --- | --- |
-| `GET /api/mining-ranges?status=&universe=&q=&limit=&offset=` | 分页查询挖掘靶场列表（含 `status_counts`、任务/排斥圈因子统计） | 新增 |
-| `POST /api/mining-ranges` | 创建全局挖掘靶场（强校验 `start_date <= end_date` 非空闭合） | 新增 |
-| `GET /api/mining-ranges/{target}` | 获取靶场详情（含 `is_locked`、`active_task_count`、因子计数） | 新增 |
-| `PUT /api/mining-ranges/{target}` | 更新名称/描述/状态（`active` ↔ `archived`；草稿态允许修改口径与区间） | 新增 |
-| `GET /api/mining-ranges/{target}/factors` | 分页查询靶场排斥圈因子（支持 `kind=expr\|gru`、`status=accepted\|rejected`、`origin`） | 新增 |
-| `PUT /api/mining-ranges/{target}/factors/{factor}` | 更新靶场内因子排斥圈状态（`accepted` ↔ `rejected`）与 `status_note` | 新增 |
-| `GET /api/mining-ranges/{target}/model-stats` | 靶场同口径下按模型聚合效率统计（任务数、生成/有效、通过率、单因子成本、Fitness 成本） | 新增 |
-| `POST /api/mining-ranges/{target}/factor-evals` / `GET .../{eval_id}` | 全局「因子研究」：在目标靶场闭合窗内异步评测单因子（`qworker`） | 新增 |
-| `GET /api/mining-ranges/{target}/gru-runs` / `POST` / `GET .../{run_id}` / `POST .../cancel` | 靶场纯行情 GRU 挖掘/训练（强制无 `factor_set_id` 且 `feature_set != 'none'`） | 新增 |
+| `GET /api/mining-arenas?status=&universe=&q=&limit=&offset=` | 分页查询挖掘靶场列表（含 `status_counts`、任务/排斥圈因子统计） | 新增 |
+| `POST /api/mining-arenas` | 创建全局挖掘靶场（`research` / `admin`；强校验 `start_date <= end_date` 非空闭合） | 新增 |
+| `GET /api/mining-arenas/{target}` | 获取靶场详情（含 `is_locked`、`active_task_count`、因子计数） | 新增 |
+| `PUT /api/mining-arenas/{target}` | 更新名称/描述/状态（`admin`-only；`active` ↔ `archived`；草稿态允许修改口径与区间；当前不提供 `DELETE` 删除接口） | 新增 |
+| `GET /api/mining-arenas/{target}/factors` | 分页查询靶场排斥圈因子（支持 `kind=expr\|gru`、`status=accepted\|rejected`、`origin`） | 新增 |
+| `PUT /api/mining-arenas/{target}/factors/{factor}` | 更新靶场内因子排斥圈状态（`admin`-only；`accepted` ↔ `rejected`）与 `status_note` | 新增 |
+| `GET /api/mining-arenas/{target}/model-stats` | 靶场同口径下按模型聚合效率统计（任务数、生成/有效、通过率、单因子成本、Fitness 成本） | 新增 |
+| `POST /api/mining-arenas/{target}/factor-evals` / `GET .../{eval_id}` | 全局「因子研究」：在目标靶场闭合窗内异步评测单因子（`qworker`） | 新增 |
+| `GET /api/mining-arenas/{target}/gru-runs` / `POST` / `GET .../{run_id}` / `POST .../cancel` | 靶场纯行情 GRU 挖掘/训练（强制无 `factor_set_id` 且 `feature_set != 'none'`） | 新增 |
 | `GET /api/factors?range_id=&kind=&source=&verdict=&q=&...` | 全局单因子库查询（支持无 `study_id` 全局检索、按治理结论/来源/靶场筛选） | 扩展 |
 | `POST /api/factors` | 支持可选 `mining_range_id` 与 `stamp_watermark`（默认 `source='manual'` 水印为空） | 扩展 |
 | `GET /api/jobs?mining_range_id=&...` / `POST /api/jobs` | 全局 LLM 挖掘任务列表（支持按靶场筛选）与创建（必填 `mining_range_id`） | 调整 |
@@ -533,12 +533,14 @@ WHERE kind = 'mining'
 
 | 接口分组 | `readonly` | `research`（外部 Agent 默认） | `admin` |
 | --- | :---: | :---: | :---: |
-| `GET /api/mining-ranges*`、`GET /api/jobs*`、`GET /api/factors*` | 允许 | 允许 | 允许 |
-| 全局单因子研究（`POST /api/factors/check`、`POST /api/factors`、`POST /api/mining-ranges/{t}/factor-evals`） | 拒绝 (`403`) | 允许 | 允许 |
-| 靶场写操作与自动挖掘（`POST/PUT /api/mining-ranges`、`POST /api/jobs*`、`POST /api/mining-ranges/{t}/gru-runs*`） | 拒绝 (`403`) | **拒绝 (`403`)** | 允许 |
+| `GET /api/mining-arenas*`、`GET /api/factors*` | 允许 | 允许 | 允许 |
+| 全局单因子研究与新建靶场（`POST /api/factors/check`、`POST /api/factors`、`POST /api/mining-arenas`、`POST /api/mining-arenas/{t}/factor-evals`） | 拒绝 (`403`) | 允许 | 允许 |
+| 存量靶场修改/归档与自动挖掘（`PUT /api/mining-arenas/{t}`、`PUT /api/mining-arenas/{t}/factors/{f}`、`GET`/`POST /api/jobs*`、`POST /api/mining-arenas/{t}/gru-runs*`） | 拒绝 (`403`) | **拒绝 (`403`)** | 允许 |
 | 课题 `factor_screening`（`seed`、候选因子跨段补评/筛选、`factor-sets`） | 拒绝 (`403`) | 允许 | 允许 |
 | 课题 `factor_combine`（`combine-runs`、`gru-combines`） | 拒绝 (`403`) | 允许 | 允许 |
 | `POST /api/studies/{target}/advance` | 拒绝 (`403`) | 拒绝 (`403`) | 允许 |
+
+> 注：当前不支持删除挖掘靶场（无 `DELETE /api/mining-arenas/{target}` 接口及 CLI `delete` 子命令）；存量靶场的修改与归档均通过 `PUT /api/mining-arenas/{target}` 执行且仅限 `admin`。
 
 ### 5.3 `bins/qsuite` 远程 CLI 变更
 
@@ -628,7 +630,7 @@ qsuite study sync --wait --json
 | `crates/qsuite-mining` | `MineOrchestrator` 全面切至 `mining_range_id`（排斥圈、覆盖率统计、拥挤簇、避坑清单与准入落库），写入或收紧 `factors.discovery_end_date`。 |
 | `crates/qsuite-research` | `gru` 与单因子评测编排器按 `mining_range_id` 与 `study_id` 双轨分流；课题推进后新样本段自动评测涵盖已采纳 `gru` 合成模型。 |
 | `crates/qsuite-jobs` | 新增 `jobs` v19 迁移（`jobs.study_id → mining_range_id`、重建 `accepted_attempt_fitness` 视图、清理 `tasks.study_id`）；`JobManager` 接入 `MiningRange` 归档取消逻辑、课题 `gru-combines` 调度、任务归属投影（`scope_kind`/`scope_id`/`scope_name`/`detail_route`）。 |
-| `bins/qsuited` | 新增 `/api/mining-ranges*`（含 `model-stats`、`factor-evals`、`gru-runs`）与 `/api/studies/{t}/gru-combines*`；扩展 `/api/factors` 全局筛选与可选水印；调整 `/api/jobs` 与 RBAC 策略；移除 `/factor-sets/{set_id}/accept`。 |
+| `bins/qsuited` | 新增 `/api/mining-arenas*`（含 `model-stats`、`factor-evals`、`gru-runs`）与 `/api/studies/{t}/gru-combines*`；扩展 `/api/factors` 全局筛选与可选水印；调整 `/api/jobs` 与 RBAC 策略；移除 `/factor-sets/{set_id}/accept`。 |
 | `bins/qsuite` | 新增只读 `qsuite range list / show`；支持 `qsuite factor create/eval --range <R> [--stamp-watermark]`；适配 `factor_screening` 阶段枚举与 `firewall_blocked_count` 输出。 |
 | `web` | 顶栏 `研究 ▾` 新增 `因子库`（顶部横向 Tab 4 项：`因子研究 / 挖掘任务 / 挖掘靶场 / 因子治理` + 全宽画布），并从 `维护任务 ▾` 迁出 `因子治理`；单靶场详情为左侧 3 项边栏工作区（`靶场概览 / 排斥圈因子 / 模型效率对比`）；重构 `StudyWorkspaceView`（`因子筛选` 为 `因子同步 / 候选因子 / 因子集`，`因子合成` 接入 `GRU` 合成）；更新 `TaskCenter` 归属跳转。 |
 
@@ -641,5 +643,5 @@ qsuite study sync --wait --json
    - 课题同步时间防火墙精准拦截 `discovery_end_date > end_c` 并正确上报 `firewall_blocked_count`（`source = 'manual'` 且未显式打标因子豁免）；
    - `gru` 与 `factor_eval_tasks` 双轨互斥约束；
    - `factor_screening` 推进锁定后禁止同步与新建宽池因子集，允许 `model_prune` 剪枝保存；
-   - RBAC 允许 `research` Token 写全局单因子研究，拒绝写 `/api/mining-ranges` 与自动挖掘任务。
+   - RBAC 允许 `research` Token 写全局单因子研究与新建挖掘靶场（`POST /api/mining-arenas`），拒绝修改/归档存量靶场（`PUT /api/mining-arenas/{target}`，无删除接口）、修改靶场因子状态（`PUT /api/mining-arenas/{target}/factors/{factor}`）以及发起/取消 Admin-only 自动挖掘任务（`POST /api/jobs*`、`POST /api/mining-arenas/{target}/gru-runs*`）。
 3. **Stage 3（Web 控制台与全量回归）**：按确认后的交互原型完成 `web/` 实现与路由重定向，通过 `cargo fmt --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo nextest run`、`npm run build` 及浏览器端关键流验证。
