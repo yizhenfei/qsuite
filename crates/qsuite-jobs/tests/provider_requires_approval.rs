@@ -755,13 +755,20 @@ async fn concurrent_task_event_reads_do_not_deadlock_pool_and_live_daemon_finali
         )
         .unwrap();
     let job_id_2 = p2.job_id.unwrap();
-    // Mark both tasks terminal before starting the daemon so the scheduler does not claim them.
+    // Mark job_id_1 as `cancelling` (and job_id_2 as `cancelled`) before starting the daemon:
+    // `recover_running_jobs()` transitions `cancelling -> cancelled` without leaving it claimable,
+    // giving us a deterministic barrier proving startup recovery has completed before we inject
+    // orphan `running` tasks.
     manager
         .db_pool()
         .write_tx(move |tx| {
             tx.execute(
-                "UPDATE tasks SET status = 'cancelled', finished_at = updated_at WHERE task_id IN (?1, ?2)",
-                rusqlite::params![job_id_1, job_id_2],
+                "UPDATE tasks SET status = 'cancelling' WHERE task_id = ?1",
+                [job_id_1],
+            )?;
+            tx.execute(
+                "UPDATE tasks SET status = 'cancelled', finished_at = updated_at WHERE task_id = ?1",
+                [job_id_2],
             )?;
             Ok::<_, JobsError>(())
         })
@@ -770,13 +777,15 @@ async fn concurrent_task_event_reads_do_not_deadlock_pool_and_live_daemon_finali
     let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
     let sched_mgr = manager.clone();
     let sched_handle = tokio::spawn(async move { sched_mgr.run_scheduler(shutdown_rx).await });
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        while !manager.is_scheduler_running() {
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while !manager.is_scheduler_running()
+            || manager.task(job_id_1).unwrap().status != TaskStatus::Cancelled
+        {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
     })
     .await
-    .expect("daemon scheduler should start");
+    .expect("daemon scheduler should start and finish startup recovery");
 
     // Inject orphan `running` state for job_id_1 while daemon is live (not in active runner map).
     manager
