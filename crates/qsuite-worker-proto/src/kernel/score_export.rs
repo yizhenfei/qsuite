@@ -941,6 +941,7 @@ mod tests {
         let mut session = KernelSession {
             lgbm_library_path: None,
             crypto_store: None,
+            crypto_manifest: None,
             data: &mut engine,
             pool: &pool,
             broker: None,
@@ -1264,6 +1265,7 @@ mod tests {
         let mut session = KernelSession {
             lgbm_library_path: None,
             crypto_store: None,
+            crypto_manifest: None,
             data: &mut engine,
             pool: &pool,
             broker: None,
@@ -1350,6 +1352,7 @@ mod tests {
         let mut session = KernelSession {
             lgbm_library_path: None,
             crypto_store: None,
+            crypto_manifest: None,
             data: &mut engine,
             pool: &pool,
             broker: None,

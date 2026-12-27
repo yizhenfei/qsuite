@@ -10,7 +10,7 @@ use axum::{
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use hyper_util::rt::TokioIo;
-use qsuite_store::{CryptoManifest, DataStore, Manifest, manifest_id_of_bytes};
+use qsuite_store::{CryptoDataStore, CryptoManifest, DataStore, Manifest, manifest_id_of_bytes};
 use qsuite_worker_proto::ws::{WebSocket, WsMessage, WsRole, websocket_accept};
 use std::{
     io,
@@ -93,13 +93,15 @@ impl Catalog {
 }
 #[derive(Default)]
 struct CryptoCatalog {
-    version: Option<(SystemTime, u64)>,
+    current_version: Option<(SystemTime, u64)>,
+    indexed_manifests: std::collections::HashSet<String>,
     paths: HashMap<String, PathBuf>,
 }
 impl CryptoCatalog {
-    async fn read(&mut self, file: &Path) -> io::Result<()> {
-        let manifest: CryptoManifest = serde_json::from_slice(&fs::read(file).await?)?;
-        manifest.validate_header().map_err(io::Error::other)?;
+    fn index_manifest(&mut self, manifest_id: String, manifest: &CryptoManifest) {
+        if !self.indexed_manifests.insert(manifest_id) {
+            return;
+        }
         for (rel, _, sha) in manifest.referenced_files() {
             let path = Path::new(rel);
             if path.components().all(|c| matches!(c, Component::Normal(_)))
@@ -108,29 +110,54 @@ impl CryptoCatalog {
                 self.paths.insert(sha.to_ascii_lowercase(), path.into());
             }
         }
+    }
+    async fn read_and_index(&mut self, file: &Path) -> io::Result<()> {
+        let bytes = fs::read(file).await?;
+        let id = manifest_id_of_bytes(&bytes);
+        let manifest: CryptoManifest = serde_json::from_slice(&bytes)?;
+        manifest.validate_header().map_err(io::Error::other)?;
+        self.index_manifest(id, &manifest);
         Ok(())
     }
-    async fn resolve(&mut self, root: &Path, sha: &str) -> io::Result<PathBuf> {
+    async fn reload(&mut self, root: &Path, version: (SystemTime, u64)) -> io::Result<()> {
+        let current = root.join("manifest.json");
+        self.paths.clear();
+        self.indexed_manifests.clear();
+        self.read_and_index(&current).await?;
+        if let Ok(mut history) = fs::read_dir(root.join("manifest.history")).await {
+            while let Some(entry) = history.next_entry().await? {
+                if entry.path().extension().is_some_and(|e| e == "json")
+                    && entry.file_type().await?.is_file()
+                {
+                    let _ = self.read_and_index(&entry.path()).await;
+                }
+            }
+        }
+        self.current_version = Some(version);
+        Ok(())
+    }
+    async fn index_current_if_changed(&mut self, root: &Path) -> io::Result<(SystemTime, u64)> {
         let current = root.join("manifest.json");
         let meta = fs::metadata(&current).await?;
         let version = (meta.modified()?, meta.len());
-        if self.version != Some(version) {
-            let mut new = Self::default();
-            if let Ok(mut history) = fs::read_dir(root.join("manifest.history")).await {
-                while let Some(entry) = history.next_entry().await? {
-                    if entry.path().extension().is_some_and(|e| e == "json")
-                        && entry.file_type().await?.is_file()
-                    {
-                        let _ = new.read(&entry.path()).await;
-                    }
-                }
-            }
-            new.read(&current).await?;
-            new.version = Some(version);
-            *self = new;
+        if self.current_version != Some(version) {
+            let _ = self.read_and_index(&current).await;
+            self.current_version = Some(version);
         }
+        Ok(version)
+    }
+    async fn resolve(&mut self, root: &Path, sha: &str) -> io::Result<PathBuf> {
+        let version = self.index_current_if_changed(root).await?;
+        let key = sha.to_ascii_lowercase();
+        if let Some(p) = self.paths.get(&key) {
+            let full = root.join(p);
+            if fs::metadata(&full).await.is_ok() {
+                return Ok(full);
+            }
+        }
+        self.reload(root, version).await?;
         self.paths
-            .get(&sha.to_ascii_lowercase())
+            .get(&key)
             .map(|p| root.join(p))
             .ok_or(io::ErrorKind::NotFound.into())
     }
@@ -228,21 +255,18 @@ async fn manifest(State(app): State<App>) -> Result<Vec<u8>, StatusCode> {
         .await
         .map_err(|_| StatusCode::NOT_FOUND)
 }
-async fn read_manifest_by_id(
-    root: &Path,
-    manifest_id: &str,
-    index_cn_a: Option<&App>,
+async fn manifest_by_id(
+    State(app): State<App>,
+    Param(manifest_id): Param<String>,
 ) -> Result<Vec<u8>, StatusCode> {
-    let root_buf = root.to_path_buf();
-    let id = manifest_id.to_owned();
+    let root_buf = app.cluster.root.clone();
+    let id = manifest_id.clone();
     let bytes =
         tokio::task::spawn_blocking(move || DataStore::new(root_buf).resolve_manifest_bytes(&id))
             .await
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
             .map_err(|_| StatusCode::NOT_FOUND)?;
-    if let Some(app) = index_cn_a
-        && let Ok(parsed) = serde_json::from_slice::<Manifest>(&bytes)
-    {
+    if let Ok(parsed) = serde_json::from_slice::<Manifest>(&bytes) {
         let resolved_id = manifest_id_of_bytes(&bytes);
         app.catalog
             .lock()
@@ -251,17 +275,26 @@ async fn read_manifest_by_id(
     }
     Ok(bytes)
 }
-async fn manifest_by_id(
-    State(app): State<App>,
-    Param(manifest_id): Param<String>,
-) -> Result<Vec<u8>, StatusCode> {
-    read_manifest_by_id(&app.cluster.root, &manifest_id, Some(&app)).await
-}
 async fn crypto_manifest_by_id(
     State(app): State<App>,
     Param(manifest_id): Param<String>,
 ) -> Result<Vec<u8>, StatusCode> {
-    read_manifest_by_id(&app.cluster.root.join("crypto"), &manifest_id, None).await
+    let root_buf = app.cluster.root.join("crypto");
+    let id = manifest_id.clone();
+    let bytes = tokio::task::spawn_blocking(move || {
+        CryptoDataStore::new(root_buf).resolve_manifest_bytes(&id)
+    })
+    .await
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+    .map_err(|_| StatusCode::NOT_FOUND)?;
+    if let Ok(parsed) = serde_json::from_slice::<CryptoManifest>(&bytes) {
+        let resolved_id = manifest_id_of_bytes(&bytes);
+        app.crypto_catalog
+            .lock()
+            .await
+            .index_manifest(resolved_id, &parsed);
+    }
+    Ok(bytes)
 }
 async fn blob(State(app): State<App>, Param(sha): Param<String>) -> Result<Response, StatusCode> {
     let missing = StatusCode::NOT_FOUND;

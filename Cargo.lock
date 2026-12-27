@@ -2834,8 +2834,10 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "qsuite-backtest-types",
+ "qsuite-core",
  "qsuite-data-engine",
  "qsuite-eval",
+ "qsuite-factor",
  "qsuite-factor-types",
  "qsuite-plugin-loader",
  "qsuite-storage",

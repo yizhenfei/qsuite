@@ -1031,6 +1031,7 @@ impl<'a> MineOrchestrator<'a> {
                         local = KernelSession {
                             lgbm_library_path: None,
                             crypto_store: None,
+                            crypto_manifest: None,
                             data,
                             pool,
                             broker: None,

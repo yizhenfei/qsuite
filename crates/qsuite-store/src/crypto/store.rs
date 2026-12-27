@@ -12,21 +12,25 @@ use qsuite_core::{
 use qsuite_storage::fs::{sync_dir_for_path, sync_file_for_path};
 
 use crate::crypto::codec::{
-    read_crypto_funding_rates_parquet, read_crypto_instruments_parquet, read_crypto_klines_parquet,
-    read_crypto_mark_index_parquet, read_crypto_oi_metrics_parquet,
-    write_crypto_funding_rates_parquet, write_crypto_instruments_parquet,
-    write_crypto_klines_parquet, write_crypto_mark_index_parquet, write_crypto_oi_metrics_parquet,
+    read_crypto_funding_rates_file, read_crypto_instruments_file, read_crypto_klines_file,
+    read_crypto_mark_index_file, read_crypto_oi_metrics_file, write_crypto_funding_rates_parquet,
+    write_crypto_instruments_parquet, write_crypto_klines_parquet, write_crypto_mark_index_parquet,
+    write_crypto_oi_metrics_parquet,
 };
 use crate::crypto::manifest::{CRYPTO_SCHEMA_VERSION, CryptoManifest, CryptoManifestTables};
 use crate::error::StoreError;
 use crate::manifest::{
     HASH_PREFIX_LEN, PartitionedTableManifest, TableEntry, YearPartition, hash_and_size_file,
+    manifest_id_of_bytes, normalize_manifest_id,
 };
-use crate::market_gc::archive_previous_manifest_at;
+use crate::market_gc::{archive_previous_manifest_at, optional_metadata};
 use crate::store::{
-    DATA_DIR, LOCK_FILE, LOGS_DIR, MANIFEST_FILE, MarketFileResolver, RAW_DIR, STAGING_DIR,
+    DATA_DIR, LOCK_FILE, LOGS_DIR, MANIFEST_FILE, MarketFileResolver, OpenedMarketFile, RAW_DIR,
+    STAGING_DIR, open_verified_market_file, validate_relative_parquet_path, verify_path_integrity,
     write_manifest_atomic,
 };
+
+const HISTORY_DIR: &str = "manifest.history";
 
 static CRYPTO_RUN_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -42,11 +46,59 @@ pub struct CryptoSnapshotInput {
     pub oi_metrics: BTreeMap<BarInterval, BTreeMap<i32, Vec<CryptoOiMetrics>>>,
 }
 
+fn parse_crypto_manifest(bytes: &[u8]) -> Result<CryptoManifest, StoreError> {
+    let manifest: CryptoManifest = serde_json::from_slice(bytes)?;
+    manifest.validate_header()?;
+    Ok(manifest)
+}
+
+fn resolve_local_crypto_manifest_bytes(
+    root: &Path,
+    manifest_id: &str,
+) -> Result<(String, Vec<u8>), StoreError> {
+    let norm = normalize_manifest_id(manifest_id)?;
+    let current = root.join(MANIFEST_FILE);
+    if let Some(meta) = optional_metadata(&current)? {
+        if !meta.is_file() {
+            return Err(StoreError::InvariantViolation(format!(
+                "crypto manifest must be a regular file: {}",
+                current.display()
+            )));
+        }
+        let bytes = fs::read(&current)?;
+        if manifest_id_of_bytes(&bytes) == norm {
+            parse_crypto_manifest(&bytes)?;
+            return Ok((norm, bytes));
+        }
+    }
+    let history = root.join(HISTORY_DIR);
+    let direct = history.join(format!("{norm}.json"));
+    if let Some(meta) = optional_metadata(&direct)? {
+        if !meta.is_file() {
+            return Err(StoreError::IntegrityMismatch {
+                path: format!("{HISTORY_DIR}/{norm}.json"),
+                detail: "manifest history entry must be a regular file".into(),
+            });
+        }
+        let bytes = fs::read(&direct)?;
+        if manifest_id_of_bytes(&bytes) != norm {
+            return Err(StoreError::IntegrityMismatch {
+                path: format!("{HISTORY_DIR}/{norm}.json"),
+                detail: "manifest digest mismatch".into(),
+            });
+        }
+        parse_crypto_manifest(&bytes)?;
+        return Ok((norm, bytes));
+    }
+    Err(StoreError::ManifestNotFound(direct))
+}
+
 /// Handle to `<market_dir>/crypto`, supporting local reads/publishes and optional CAS resolution.
 #[derive(Debug, Clone)]
 pub struct CryptoDataStore {
     root: PathBuf,
     resolver: Option<Arc<dyn MarketFileResolver>>,
+    pinned_manifest: Option<Arc<(String, CryptoManifest)>>,
 }
 
 impl CryptoDataStore {
@@ -54,6 +106,7 @@ impl CryptoDataStore {
         Self {
             root: root.into(),
             resolver: None,
+            pinned_manifest: None,
         }
     }
 
@@ -61,7 +114,94 @@ impl CryptoDataStore {
         Self {
             root: root.into(),
             resolver: Some(resolver),
+            pinned_manifest: None,
         }
+    }
+
+    /// Returns the pinned manifest ID if this handle is an immutable snapshot view.
+    pub fn pinned_manifest_id(&self) -> Option<&str> {
+        self.pinned_manifest.as_ref().map(|p| p.0.as_str())
+    }
+
+    /// Resolves and verifies the raw JSON bytes of a specific immutable crypto manifest by ID.
+    pub fn resolve_manifest_bytes(&self, manifest_id: &str) -> Result<Vec<u8>, StoreError> {
+        let norm = normalize_manifest_id(manifest_id)?;
+        if let Some(resolver) = &self.resolver {
+            let bytes = resolver.read_manifest_bytes(&self.root, &norm)?;
+            if manifest_id_of_bytes(&bytes) != norm {
+                return Err(StoreError::IntegrityMismatch {
+                    path: format!("manifests/{norm}.json"),
+                    detail: "manifest digest mismatch".into(),
+                });
+            }
+            parse_crypto_manifest(&bytes)?;
+            return Ok(bytes);
+        }
+        resolve_local_crypto_manifest_bytes(&self.root, &norm).map(|(_, bytes)| bytes)
+    }
+
+    fn read_current_manifest_bytes(&self) -> Result<(String, Vec<u8>), StoreError> {
+        if let Some(resolver) = &self.resolver {
+            let (id, bytes) = resolver.read_current_manifest_bytes(&self.root)?;
+            let norm = normalize_manifest_id(&id)?;
+            if manifest_id_of_bytes(&bytes) != norm {
+                return Err(StoreError::IntegrityMismatch {
+                    path: MANIFEST_FILE.to_owned(),
+                    detail: "current manifest digest mismatch".into(),
+                });
+            }
+            return Ok((norm, bytes));
+        }
+        let path = self.manifest_path();
+        match optional_metadata(&path)? {
+            Some(meta) if meta.is_file() => {
+                let bytes = fs::read(&path)?;
+                Ok((manifest_id_of_bytes(&bytes), bytes))
+            }
+            Some(_) => Err(StoreError::InvariantViolation(format!(
+                "crypto manifest must be a regular file: {}",
+                path.display()
+            ))),
+            None => Err(StoreError::ManifestNotFound(path)),
+        }
+    }
+
+    /// Opens an immutable read-only `CryptoDataStore` view pinned to `manifest_id` (or the current snapshot if `None`).
+    pub fn open_snapshot(
+        &self,
+        manifest_id: Option<&str>,
+    ) -> Result<(String, CryptoDataStore), StoreError> {
+        if let Some(id) = manifest_id {
+            let norm = normalize_manifest_id(id)?;
+            if let Some(pinned) = &self.pinned_manifest
+                && pinned.0 == norm
+            {
+                return Ok((norm, self.clone()));
+            }
+            let bytes = self.resolve_manifest_bytes(&norm)?;
+            let manifest = parse_crypto_manifest(&bytes)?;
+            return Ok((
+                norm.clone(),
+                Self {
+                    root: self.root.clone(),
+                    resolver: self.resolver.clone(),
+                    pinned_manifest: Some(Arc::new((norm, manifest))),
+                },
+            ));
+        }
+        if let Some(pinned) = &self.pinned_manifest {
+            return Ok((pinned.0.clone(), self.clone()));
+        }
+        let (id, bytes) = self.read_current_manifest_bytes()?;
+        let manifest = parse_crypto_manifest(&bytes)?;
+        Ok((
+            id.clone(),
+            Self {
+                root: self.root.clone(),
+                resolver: self.resolver.clone(),
+                pinned_manifest: Some(Arc::new((id, manifest))),
+            },
+        ))
     }
 
     pub fn root(&self) -> &Path {
@@ -97,14 +237,15 @@ impl CryptoDataStore {
     }
 
     pub fn exists(&self) -> bool {
-        self.manifest_path().is_file()
+        self.pinned_manifest.is_some() || self.manifest_path().is_file()
     }
 
     pub fn read_manifest(&self) -> Result<CryptoManifest, StoreError> {
-        let bytes = fs::read(self.manifest_path())?;
-        let manifest: CryptoManifest = serde_json::from_slice(&bytes)?;
-        manifest.validate_header()?;
-        Ok(manifest)
+        if let Some(pinned) = &self.pinned_manifest {
+            return Ok(pinned.1.clone());
+        }
+        let (_, bytes) = self.read_current_manifest_bytes()?;
+        parse_crypto_manifest(&bytes)
     }
 
     pub fn resolve_file(
@@ -113,18 +254,32 @@ impl CryptoDataStore {
         size: u64,
         sha256: &str,
     ) -> Result<PathBuf, StoreError> {
-        if let Some(resolver) = &self.resolver {
-            resolver.ensure_file(&self.root, rel_path, size, sha256)?;
-            return Ok(self.root.join(rel_path));
-        }
-        let path = self.root.join(rel_path);
-        if !path.is_file() {
-            return Err(StoreError::IntegrityMismatch {
-                path: rel_path.to_owned(),
-                detail: "file missing".into(),
-            });
-        }
-        Ok(path)
+        validate_relative_parquet_path(rel_path)?;
+        let norm_sha = normalize_manifest_id(sha256)?;
+        let abs = if let Some(resolver) = &self.resolver {
+            resolver.ensure_file(&self.root, rel_path, size, &norm_sha)?
+        } else {
+            self.root.join(rel_path)
+        };
+        verify_path_integrity(&abs, rel_path, size, &norm_sha)?;
+        Ok(abs)
+    }
+
+    pub(crate) fn open_verified_file(
+        &self,
+        rel_path: &str,
+        size: u64,
+        sha256: &str,
+    ) -> Result<OpenedMarketFile, StoreError> {
+        validate_relative_parquet_path(rel_path)?;
+        let norm_sha = normalize_manifest_id(sha256)?;
+        open_verified_market_file(
+            &self.root,
+            self.resolver.as_ref(),
+            rel_path,
+            size,
+            &norm_sha,
+        )
     }
 
     pub fn read_instruments(
@@ -135,8 +290,8 @@ impl CryptoDataStore {
             manifest.tables.crypto_instrument.as_ref().ok_or_else(|| {
                 StoreError::InvariantViolation("crypto_instrument missing".into())
             })?;
-        let path = self.resolve_file(&entry.path, entry.byte_size, &entry.sha256)?;
-        read_crypto_instruments_parquet(&path)
+        let opened = self.open_verified_file(&entry.path, entry.byte_size, &entry.sha256)?;
+        read_crypto_instruments_file(opened.file)
     }
 
     pub fn read_funding_rates(
@@ -146,8 +301,8 @@ impl CryptoDataStore {
         let Some(entry) = manifest.tables.crypto_funding_rate.as_ref() else {
             return Ok(Vec::new());
         };
-        let path = self.resolve_file(&entry.path, entry.byte_size, &entry.sha256)?;
-        read_crypto_funding_rates_parquet(&path)
+        let opened = self.open_verified_file(&entry.path, entry.byte_size, &entry.sha256)?;
+        read_crypto_funding_rates_file(opened.file)
     }
 
     pub fn read_klines(
@@ -166,8 +321,8 @@ impl CryptoDataStore {
             {
                 continue;
             }
-            let path = self.resolve_file(&p.path, p.byte_size, &p.sha256)?;
-            out.extend(read_crypto_klines_parquet(&path)?);
+            let opened = self.open_verified_file(&p.path, p.byte_size, &p.sha256)?;
+            out.extend(read_crypto_klines_file(opened.file)?);
         }
         out.sort_by_key(|r| (r.instrument_id, r.open_time_ms));
         Ok(out)
@@ -189,8 +344,8 @@ impl CryptoDataStore {
             {
                 continue;
             }
-            let path = self.resolve_file(&p.path, p.byte_size, &p.sha256)?;
-            out.extend(read_crypto_mark_index_parquet(&path)?);
+            let opened = self.open_verified_file(&p.path, p.byte_size, &p.sha256)?;
+            out.extend(read_crypto_mark_index_file(opened.file)?);
         }
         out.sort_by_key(|r| (r.instrument_id, r.open_time_ms));
         Ok(out)
@@ -212,8 +367,8 @@ impl CryptoDataStore {
             {
                 continue;
             }
-            let path = self.resolve_file(&p.path, p.byte_size, &p.sha256)?;
-            out.extend(read_crypto_oi_metrics_parquet(&path)?);
+            let opened = self.open_verified_file(&p.path, p.byte_size, &p.sha256)?;
+            out.extend(read_crypto_oi_metrics_file(opened.file)?);
         }
         out.sort_by_key(|r| (r.instrument_id, r.sample_time_ms));
         Ok(out)
@@ -254,6 +409,11 @@ impl CryptoDataStore {
         &self,
         input: &CryptoSnapshotInput,
     ) -> Result<CryptoManifest, StoreError> {
+        if self.pinned_manifest.is_some() {
+            return Err(StoreError::InvariantViolation(
+                "cannot publish on a pinned read-only crypto snapshot view".into(),
+            ));
+        }
         self.ensure_layout()?;
         let _lock = self.acquire_write_lock()?;
         let session = CryptoPublishSession::begin(self)?;

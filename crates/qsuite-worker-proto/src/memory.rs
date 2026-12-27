@@ -379,7 +379,7 @@ pub(crate) struct ChunkAdmission {
     guard: Arc<IncrementalMemoryGuard>,
     stop: Arc<AtomicBool>,
     drain: Arc<AtomicBool>,
-    manifest: Option<String>,
+    pub(crate) manifest: Option<String>,
     // Many pool threads may open sessions for one request. Only one can
     // transition that request between executing and waiting at a time.
     acquisition: Mutex<()>,
