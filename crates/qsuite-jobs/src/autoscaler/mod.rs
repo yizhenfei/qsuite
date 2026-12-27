@@ -410,15 +410,23 @@ impl CloudAutoscaler {
             let pool: Vec<_> = live
                 .workers
                 .iter()
-                .flat_map(|worker| worker_capacity(worker, &demand))
+                .flat_map(|worker| {
+                    if worker.state == WorkerState::Active {
+                        worker_capacity(worker, &demand)
+                    } else {
+                        worker_draining_capacity(worker, &demand)
+                            .into_iter()
+                            .collect()
+                    }
+                })
                 .chain(boot)
                 .collect();
-            let candidate = Capacity {
-                threads: 0,
-                memory_mb: 0,
-                ready_secs: snapshot.settings.boot_estimate_secs as f64,
-                capabilities: WorkerCapabilities::new(false),
-            };
+            let candidate = Capacity::host(
+                0,
+                snapshot.settings.boot_estimate_secs as f64,
+                0,
+                WorkerCapabilities::new(false),
+            );
             snapshot.decision = ScalingPolicy::default().decide(
                 Instant::now(),
                 &snapshot.settings,
@@ -676,6 +684,25 @@ impl CloudAutoscaler {
     pub fn error(&self, error: JobsError) {
         self.state.lock().unwrap().snapshot.last_error = Some(error.to_string());
     }
+
+    #[cfg(test)]
+    pub(crate) fn set_gap_since_for_test(&self, since: Option<Instant>) {
+        self.state.lock().unwrap().policy.gap_since = since;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn gap_since_for_test(&self) -> Option<Instant> {
+        self.state.lock().unwrap().policy.gap_since
+    }
+
+    #[cfg(test)]
+    pub(crate) fn mark_draining_for_test(&self, instance_id: &str) {
+        self.state
+            .lock()
+            .unwrap()
+            .draining_ids
+            .insert(instance_id.to_owned());
+    }
 }
 
 struct Node<'a> {
@@ -766,6 +793,85 @@ fn estimated_memory(ty: &str) -> u64 {
     infer_instance_vcpus(ty) as u64 * ratio * 4 / 5
 }
 
+fn worker_host_capacity(
+    w: &WorkerNodeSnapshot,
+    d: &crate::SchedulerDemandSnapshot,
+    accepts_new_queued: bool,
+) -> Capacity {
+    let threads = match w.telemetry.effective_threads {
+        0 => w.hello.compute_threads,
+        n => n.min(w.hello.compute_threads),
+    };
+    let (
+        safe_memory_mb,
+        memory_mb,
+        resident_mem_mb,
+        reclaimable_cache_mb,
+        memory_pressure,
+        releases,
+    ) = if let Some(budget) = d.host_budgets.get(&w.worker_id) {
+        (
+            budget.effective_safe_mb,
+            budget.idle_mem_limit_mb,
+            budget.resident_mem_mb,
+            budget.reclaimable_cache_mb,
+            budget.memory_pressure,
+            budget.releases.clone(),
+        )
+    } else {
+        let safe_memory_mb = if w.telemetry.memory_safe_limit_mb > 0 {
+            w.telemetry
+                .memory_safe_limit_mb
+                .min(w.hello.memory_limit_mb)
+        } else {
+            w.hello.memory_limit_mb
+        };
+        let memory_mb = safe_memory_mb.saturating_sub(w.telemetry.non_reclaimable_baseline_mb);
+        let resident_mem_mb = w.telemetry.memory_used_mb;
+        let reclaimable_cache_mb = if w.active_batches == 0 {
+            w.telemetry
+                .reclaimable_cache_mb
+                .min(w.telemetry.memory_used_mb)
+        } else {
+            0
+        };
+        let memory_pressure =
+            w.telemetry.memory_pressure || w.telemetry.wait_reason.as_deref() == Some("memory");
+        let releases = d
+            .releases
+            .get(&w.worker_id)
+            .into_iter()
+            .flatten()
+            .map(|&(rel_threads, ready_secs)| HostRelease {
+                threads: rel_threads,
+                ready_secs,
+                reserved_mem_mb: 0,
+            })
+            .collect();
+        (
+            safe_memory_mb,
+            memory_mb,
+            resident_mem_mb,
+            reclaimable_cache_mb,
+            memory_pressure,
+            releases,
+        )
+    };
+    Capacity {
+        worker_id: Some(w.worker_id),
+        threads,
+        ready_secs: 0.,
+        memory_mb,
+        safe_memory_mb,
+        resident_mem_mb,
+        reclaimable_cache_mb,
+        memory_pressure,
+        accepts_new_queued,
+        releases,
+        capabilities: w.hello.capabilities.clone(),
+    }
+}
+
 pub(crate) fn worker_capacity(
     w: &WorkerNodeSnapshot,
     d: &crate::SchedulerDemandSnapshot,
@@ -773,64 +879,19 @@ pub(crate) fn worker_capacity(
     if w.state != WorkerState::Active {
         return vec![];
     }
-    let threads = match w.telemetry.effective_threads {
-        0 => w.hello.compute_threads,
-        n => n.min(w.hello.compute_threads),
-    };
-    let mut free = Capacity {
-        threads,
-        ready_secs: 0.,
-        memory_mb: w.hello.memory_limit_mb,
-        capabilities: w.hello.capabilities.clone(),
-    };
-    let mut pool = vec![];
-    for &(threads, ready_secs) in d.releases.get(&w.worker_id).into_iter().flatten() {
-        let threads = threads.min(free.threads);
-        free.threads -= threads;
-        pool.push(Capacity {
-            threads,
-            ready_secs,
-            ..free.clone()
-        });
-    }
-    pool.push(free);
-    pool
+    vec![worker_host_capacity(w, d, true)]
 }
 
-fn launch_types(
-    types: &[String],
-    min_memory_mb: u64,
-    gru: Option<qsuite_worker_proto::GruBackendCapability>,
-    abi: Option<&qsuite_worker_proto::WorkerTargetAbi>,
-) -> Vec<String> {
-    types
-        .iter()
-        .filter(|ty| {
-            let caps = cloud_capabilities_for_instance(ty);
-            estimated_memory(ty) >= min_memory_mb
-                && gru.is_none_or(|required| required == caps.gru_backend)
-                && abi.is_none_or(|required| required == &caps.target_abi)
-        })
-        .cloned()
-        .collect()
+pub(crate) fn worker_draining_capacity(
+    w: &WorkerNodeSnapshot,
+    d: &crate::SchedulerDemandSnapshot,
+) -> Option<Capacity> {
+    (w.active_batches > 0 || d.has_in_flight_for(w.worker_id))
+        .then(|| worker_host_capacity(w, d, false))
 }
 
 fn blocks_delete(state: WorkerState, active: usize, drain_complete: bool) -> bool {
     state == WorkerState::Active || active > 0 || !drain_complete
-}
-#[test]
-fn launch_options_match_backend_and_abi_before_billing_fallback() {
-    use qsuite_worker_proto::{GruBackendCapability::Cuda, WorkerTargetAbi};
-    let types = ["ecs.c7.2xlarge".to_owned(), "ecs.gn7i.2xlarge".to_owned()];
-    let linux = WorkerTargetAbi::for_target("linux", "x86_64");
-    let mac = WorkerTargetAbi::for_target("macos", "aarch64");
-    assert_eq!(
-        launch_types(&types, 1, Some(Cuda), Some(&linux)),
-        types[1..]
-    );
-    assert!(launch_types(&types, 1, Some(Cuda), Some(&mac)).is_empty());
-    assert!(launch_types(&types, u64::MAX, None, None).is_empty());
-    assert_eq!(launch_types(&types, 1, None, None), types);
 }
 #[test]
 fn draining_with_no_batches_still_requires_acknowledgment() {
@@ -841,10 +902,9 @@ fn draining_with_no_batches_still_requires_acknowledgment() {
 }
 
 struct Plan {
-    launches: usize,
+    launches: Vec<Vec<String>>,
     fallback: bool,
     delete: Vec<CloudInstance>,
-    instance_types: Vec<String>,
 }
 
 const CONCENTRATE_HORIZON_SECS: u64 = 15;
@@ -858,6 +918,8 @@ impl State {
         mut instances: Vec<CloudInstance>,
     ) -> Plan {
         let now = Instant::now();
+        #[cfg(test)]
+        let now = cluster.scaling_time.lock().unwrap().unwrap_or(now);
         let utc = Utc::now();
         let config = &cfg.autoscaler;
         let settings = &self.snapshot.settings;
@@ -1012,33 +1074,32 @@ impl State {
                 !self.managed_workers.contains(&w.worker_id)
                     && (w.hello.kind == WorkerKind::Remote || cluster_status.local_enabled)
             })
-            .flat_map(|w| worker_capacity(w, &demand))
+            .flat_map(|w| {
+                if w.state == WorkerState::Active {
+                    worker_capacity(w, &demand)
+                } else {
+                    worker_draining_capacity(w, &demand).into_iter().collect()
+                }
+            })
             .chain(local_boot)
             .collect();
-        let min_memory_mb = demand
-            .work
-            .iter()
-            .map(|w| w.min_memory_mb)
-            .max()
-            .unwrap_or(0);
-        let required_gru = demand.work.iter().find_map(|w| w.required_gru_backend);
-        let required_abi = demand
-            .work
-            .iter()
-            .find_map(|w| w.required_target_abi.as_ref());
-        let instance_types = config.aliyun.as_ref().map_or_else(Vec::new, |a| {
-            launch_types(&a.instance_types, min_memory_mb, required_gru, required_abi)
-        });
-        let ty = instance_types.first();
-        let candidate = Capacity {
-            threads: ty.map_or(0, |ty| infer_instance_vcpus(ty)),
-            memory_mb: ty.map_or(0, |ty| estimated_memory(ty)),
-            capabilities: ty.map_or_else(
-                || WorkerCapabilities::new(true),
-                |ty| cloud_capabilities_for_instance(ty),
-            ),
-            ready_secs: settings.boot_estimate_secs as f64,
-        };
+        // Include draining/retired cloud workers that still carry in-flight work as
+        // fixed non-accepting hosts so simulate_work computes exact finite ETAs without
+        // routing any new queued work to them or counting them as active cloud capacity.
+        for node in &nodes {
+            let is_draining = self.draining_ids.contains(&node.inst.instance_id)
+                || node.worker.is_some_and(|w| w.state != WorkerState::Active);
+            if is_draining
+                && let Some(w) = node.worker
+                && let Some(cap) = worker_draining_capacity(w, &demand)
+            {
+                pool.push(cap);
+            }
+        }
+        let (verified_specs, disabled_specs) = config
+            .aliyun
+            .as_ref()
+            .map_or_else(|| (Vec::new(), Vec::new()), specs::resolve_instance_specs);
         let mut surplus = HashSet::new();
         let mut candidates = vec![];
         let mut groups = Vec::new();
@@ -1054,16 +1115,16 @@ impl State {
                     },
                     |t| (utc - t).num_seconds().max(0) as u64,
                 );
-                pool.push(Capacity {
-                    threads: node.cores(),
-                    ready_secs: settings.boot_estimate_secs.saturating_sub(age).max(1) as f64,
-                    memory_mb: if node.inst.memory == 0 {
+                pool.push(Capacity::host(
+                    node.cores(),
+                    settings.boot_estimate_secs.saturating_sub(age).max(1) as f64,
+                    if node.inst.memory == 0 {
                         estimated_memory(&node.inst.instance_type)
                     } else {
                         node.inst.memory * 4 / 5
                     },
-                    capabilities: cloud_capabilities_for_instance(&node.inst.instance_type),
-                });
+                    cloud_capabilities_for_instance(&node.inst.instance_type),
+                ));
             }
             groups.push(start..pool.len());
         }
@@ -1104,38 +1165,38 @@ impl State {
             }
         }
         cluster.concentrate(surplus);
-        let demand_for_shadow = demand.clone();
-        let mut decision =
-            self.policy
-                .decide(now, settings, demand, &pool, &candidate, nodes.len());
+        let active_cloud_instances = available
+            .iter()
+            .zip(&groups)
+            .filter(|(node, g)| {
+                !self.draining_ids.contains(&node.inst.instance_id)
+                    && pool[(*g).clone()]
+                        .iter()
+                        .any(|c| c.accepts_new_queued && c.threads > 0)
+            })
+            .count();
+        let (mut decision, mut launch_plans) = self.policy.decide_multi_slice_for_cluster(
+            now,
+            settings,
+            demand,
+            &pool,
+            &verified_specs,
+            disabled_specs,
+            nodes.len(),
+            active_cloud_instances,
+        );
         decision.scale_down_candidates = candidates;
         decision.pending_operations = pending_ops.len();
-        if let Some(aliyun_cfg) = config.aliyun.as_ref() {
-            let (verified_specs, disabled_specs) = specs::resolve_instance_specs(aliyun_cfg);
-            let shadow = multi_slice::plan_shadow(
-                &demand_for_shadow,
-                &pool,
-                &verified_specs,
-                disabled_specs,
-                settings,
-                nodes.len(),
-                decision.requested_instances,
+        if let Some(plan) = decision.shadow_plan.as_ref()
+            && (!plan.unsolvable_groups.is_empty() || !plan.disabled_specs.is_empty())
+        {
+            tracing::warn!(
+                requested = decision.requested_instances,
+                unsolvable = plan.unsolvable_groups.len(),
+                disabled_specs = plan.disabled_specs.len(),
+                reason = %decision.reason,
+                "autoscaler multi-slice plan encountered unsolvable groups or disabled specs"
             );
-            if shadow.diff_from_active_launches != 0
-                || !shadow.unsolvable_groups.is_empty()
-                || !shadow.disabled_specs.is_empty()
-            {
-                tracing::info!(
-                    active_requested = decision.requested_instances,
-                    shadow_recommended = shadow.total_recommended_instances,
-                    diff = shadow.diff_from_active_launches,
-                    unsolvable = shadow.unsolvable_groups.len(),
-                    disabled_specs = shadow.disabled_specs.len(),
-                    shadow_reason = %shadow.shadow_reason,
-                    "autoscaler shadow multi-slice plan differs from active legacy plan"
-                );
-            }
-            decision.shadow_plan = Some(shadow);
         }
         if unresolved > 0
             || self.backoff.until.is_some_and(|t| t > now)
@@ -1149,6 +1210,16 @@ impl State {
                 "backoff"
             }
             .into();
+            launch_plans.clear();
+        }
+        let mut launches = Vec::with_capacity(decision.requested_instances);
+        for spec_plan in launch_plans {
+            let mut types = Vec::with_capacity(1 + spec_plan.fallback_types.len());
+            types.push(spec_plan.instance_type);
+            types.extend(spec_plan.fallback_types);
+            for _ in 0..spec_plan.count {
+                launches.push(types.clone());
+            }
         }
         self.snapshot.demand_cores = (decision.demand_core_secs.ceil() as usize)
             .div_ceil(settings.target_backlog_secs.max(1) as usize);
@@ -1201,10 +1272,9 @@ impl State {
         }
         self.snapshot.instances = views;
         Plan {
-            launches: self.snapshot.decision.requested_instances,
+            launches,
             fallback: settings.allow_pay_as_you_go_fallback,
             delete,
-            instance_types,
         }
     }
 }
@@ -1313,7 +1383,7 @@ impl CloudAutoscaler {
             );
             let mut plan = state.plan(cfg, cluster, &pending, instances);
             if error.is_some() {
-                plan.launches = 0;
+                plan.launches.clear();
                 state.snapshot.decision.requested_instances = 0;
                 state.snapshot.decision.reason = "ownership_mismatch".into();
             }
@@ -1406,7 +1476,7 @@ impl CloudAutoscaler {
                 }
             }
         }
-        for _ in 0..plan.launches {
+        for instance_types in &plan.launches {
             if stopping() {
                 return Ok(());
             }
@@ -1422,8 +1492,7 @@ impl CloudAutoscaler {
                 .as_ref()
                 .and_then(|c| c.auth_token.as_deref())
                 .ok_or_else(|| JobsError::Invalid("未配置节点令牌".into()))?;
-            let result =
-                client.launch_worker(plan.fallback, port, token, &journal, &plan.instance_types);
+            let result = client.launch_worker(plan.fallback, port, token, &journal, instance_types);
             let mut state = self.state.lock().unwrap();
             match result {
                 Ok(launched) => {

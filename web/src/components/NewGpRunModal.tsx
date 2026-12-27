@@ -10,6 +10,7 @@ import type {
   MiningArenaRecord,
 } from '../api/types';
 import { factorName } from './FactorDrawer';
+import { stripArenaGovernedGpDefaults } from './arenaJobConfig';
 import { execPriceLabel, neutralizeLabel, useStudyLabels } from './studyLabels';
 import { Dialog, Empty, ErrorText, Pagination, errorMessage, useQuery } from './ui';
 
@@ -363,7 +364,7 @@ export default function NewGpRunModal({
       setBusy(true);
       const created = await api.startArenaGpRun(targetRange.id, {
         name: name.trim() || undefined,
-        config: cfg,
+        config: stripArenaGovernedGpDefaults(cfg),
       });
       onCreated(created);
     } catch (cause) {
@@ -381,7 +382,7 @@ export default function NewGpRunModal({
             <div>
               <span className="muted">所属靶场：</span>
               <span className="strong">{targetRange.name}</span>
-              <span className="muted"> · {labels.universe(targetRange.universe)} · {neutralizeLabel(targetRange.neutralize)} · {execPriceLabel(targetRange.exec_price)}</span>
+              <span className="muted"> · {labels.universe(targetRange.universe)} · {neutralizeLabel(targetRange.neutralize)} · {execPriceLabel(targetRange.exec_price)} · {targetRange.ic_horizon ?? 1}d IC{targetRange.min_rank_ic != null ? ` · RankIC≥${targetRange.min_rank_ic}` : ''}{targetRange.min_rank_ic_ann_ir != null ? ` · 年化IR≥${targetRange.min_rank_ic_ann_ir}` : ''}</span>
             </div>
             <div className="mono muted">
               {targetRange.start_date} ~ {targetRange.end_date}

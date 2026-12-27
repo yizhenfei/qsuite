@@ -9,6 +9,7 @@ use qsuite_data_engine::SharedDataEngine;
 use qsuite_eval::{ComputePool, DedupPanelCache};
 use qsuite_store::{CryptoDataStore, DataStore};
 use qsuite_worker_proto::{
+    observe::{ReplyState, WorkerSample},
     ws::{WebSocket, WsMessage},
     *,
 };
@@ -281,6 +282,7 @@ fn encode_worker_response(
     result: Result<ComputeResponse, ComputeErrorWire>,
     stats: ChunkExecStats,
     telemetry: WorkerTelemetry,
+    fallback: &mut bool,
 ) -> Result<Vec<u8>, ProtoError> {
     WorkerToMaster::Response {
         req_id,
@@ -291,6 +293,7 @@ fn encode_worker_response(
     .encode()
     .or_else(|error| match error {
         ProtoError::TooLarge | ProtoError::Invalid(_) | ProtoError::Json(_) => {
+            *fallback = true;
             WorkerToMaster::Response {
                 req_id,
                 result: Err(error.into()),
@@ -375,6 +378,7 @@ fn encode_worker_response_converts_encode_error_to_per_request_failure() {
         batch: Default::default(),
         blobs: Vec::new(),
     });
+    let mut fallback = false;
     let frame = encode_worker_response(
         55,
         Ok(bad),
@@ -383,8 +387,10 @@ fn encode_worker_response_converts_encode_error_to_per_request_failure() {
             ..Default::default()
         },
         WorkerTelemetry::default(),
+        &mut fallback,
     )
     .unwrap();
+    assert!(fallback);
     let WorkerToMaster::Response {
         req_id,
         result: Err(err),
@@ -510,7 +516,8 @@ impl SessionReports {
             Result<ComputeResponse, ComputeErrorWire>,
             ChunkExecStats,
         )>,
-    ) -> Result<(), ProtoError> {
+    ) -> Result<ReplyState, ProtoError> {
+        let mut fallback = false;
         let done_id = done.as_ref().map(|(id, _, _)| *id);
         let total_threads = worker.kernel.num_threads();
         self.send_with(
@@ -529,12 +536,17 @@ impl SessionReports {
             },
             |telemetry| {
                 if let Some((req_id, result, stats)) = done {
-                    encode_worker_response(req_id, result, stats, telemetry)
+                    encode_worker_response(req_id, result, stats, telemetry, &mut fallback)
                 } else {
                     WorkerToMaster::Telemetry(telemetry).encode()
                 }
             },
-        )
+        )?;
+        Ok(if fallback {
+            ReplyState::Fallback
+        } else {
+            ReplyState::Submitted
+        })
     }
 }
 
@@ -651,6 +663,13 @@ impl Worker {
         queued: Instant,
     ) -> Result<(), ProtoError> {
         let started = Instant::now();
+        let mut sample = WorkerSample::begin(
+            &reports.session_id,
+            req_id,
+            &payload,
+            queued.into_std(),
+            started.into_std(),
+        );
         let mut stats = ChunkExecStats {
             queue_wait_ms: started.duration_since(queued).as_millis() as u64,
             ..Default::default()
@@ -704,7 +723,7 @@ impl Worker {
             if let Some(entry) = reports.estimates.lock().unwrap().get_mut(&req_id) {
                 entry.last_update = Some(Instant::now());
             }
-            self.kernel.execute_chunk(
+            self.kernel.execute_chunk_observed(
                 payload,
                 ChunkContext {
                     req_id,
@@ -742,16 +761,24 @@ impl Worker {
                     }
                 }),
                 &mut stats,
+                sample.as_mut().map(|s| &mut s.probe),
             )
         }))
         .unwrap_or(Err(ProtoError::Invalid("compute task panicked")));
-        stats.worker_elapsed_ms = started.elapsed().as_millis() as u64;
-
-        if let Some(cas) = &self.cas {
-            cas.check_status()?;
-        }
-        if let Some(cas) = &self.crypto_cas {
-            cas.check_status()?;
+        let end = Instant::now();
+        stats.worker_elapsed_ms = end.duration_since(started).as_millis() as u64;
+        let status = match &result {
+            Ok(_) => "ok",
+            Err(ProtoError::Cancelled) => "cancelled",
+            Err(_) => "error",
+        };
+        for cas in [&self.cas, &self.crypto_cas].into_iter().flatten() {
+            if let Err(error) = cas.check_status() {
+                if let Some(sample) = sample {
+                    sample.finish(end.into_std(), status, ReplyState::CasFailed, &stats);
+                }
+                return Err(error);
+            }
         }
         {
             let mut warm = self.warm.lock().unwrap();
@@ -761,7 +788,16 @@ impl Worker {
                 warm.truncate(32)
             }
         }
-        reports.send(self, Some((req_id, result.map_err(Into::into), stats)))
+        let sent = reports.send(self, Some((req_id, result.map_err(Into::into), stats)));
+        if let Some(sample) = sample {
+            sample.finish(
+                end.into_std(),
+                status,
+                sent.as_ref().copied().unwrap_or(ReplyState::SendFailed),
+                &stats,
+            );
+        }
+        sent.map(|_| ())
     }
 }
 
@@ -799,6 +835,8 @@ async fn session(
     ws: WebSocket<TcpStream>,
     shutdown: &mut watch::Receiver<bool>,
 ) -> Result<(), ProtoError> {
+    // Establish the clock origin before the first blocking request starts.
+    observe::enabled();
     let (mut read, mut write) = ws.split();
     let (output, mut frames) = mpsc::unbounded_channel();
     let reports = Arc::new(SessionReports {
@@ -882,10 +920,12 @@ async fn session(
                 match MasterToWorker::decode(&bytes)? {
                     MasterToWorker::Request { req_id, payload, manifest_id, estimated_core_secs } => {
                         if deadline.is_some() {
+                            let rejected = std::time::Instant::now();
+                            let sample = WorkerSample::begin(&reports.session_id,req_id,&payload,rejected,rejected);
                             let reports = reports.clone();
                             let worker = worker.clone();
                             tokio::task::spawn_blocking(move || {
-                                let _ = reports.send(
+                                let sent = reports.send(
                                     &worker,
                                     Some((
                                         req_id,
@@ -893,6 +933,9 @@ async fn session(
                                         ChunkExecStats::default(),
                                     )),
                                 );
+                                if let Some(sample) = sample {
+                                    sample.finish(rejected,"draining",sent.unwrap_or(ReplyState::SendFailed),&ChunkExecStats::default());
+                                }
                             });
                             continue;
                         }

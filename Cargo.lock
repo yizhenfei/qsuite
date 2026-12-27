@@ -2756,6 +2756,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "toml",
+ "tracing",
  "zstd",
 ]
 
@@ -2774,6 +2775,8 @@ dependencies = [
  "qsuite-backtest-store",
  "qsuite-backtest-types",
  "qsuite-core",
+ "qsuite-data-engine",
+ "qsuite-eval",
  "qsuite-factor",
  "qsuite-factor-service",
  "qsuite-factor-types",

@@ -45,7 +45,7 @@ pub(super) fn plan(snap: &ManifestSnapshot, c: &DataRequest) -> Result<Grid, Dat
     let dates = calendar.dates();
     let start = dates.partition_point(|d| *d < c.eval_start);
     let stop = dates.partition_point(|d| *d <= end);
-    let obs_start = start.saturating_sub(c.lookback());
+    let obs_start = qsuite_factor_types::eval::observation_range(start..stop, c.lookback()).start;
     let benchmark = c.resolved_benchmark();
     let securities = &snap.all_securities;
     let find_index = |id| {

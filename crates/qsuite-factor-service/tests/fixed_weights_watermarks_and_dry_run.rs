@@ -801,3 +801,206 @@ fn fixed_weights_validated_inputs_crypto_cycle_and_error_branches() {
             .is_err()
     );
 }
+
+#[test]
+fn fixed_weights_retry_missing_leg_and_fee_update_boundaries() {
+    let fx = Fixture::new("fw-retry-fee");
+    let store = &fx.store;
+    let study = setup_study(store);
+    let e1 = create_expr_with_wm(store, study.id, "rf_e1", "close / open - 1", None);
+    let e2 = create_expr_with_wm(store, study.id, "rf_e2", "(high - low) / close", None);
+    let e3 = create_expr_with_wm(store, study.id, "rf_e3", "volume / 1000", None);
+
+    // Create a linear child model m1 on segment 1 under initial study fee_bps (15.0).
+    let m1_cfg = CombineConfig {
+        preprocess: FeaturePreprocess::CsZscore,
+        linear: Some(LinearTrainParams {
+            method: LinearMethod::FixedWeights,
+            weights: Some(BTreeMap::from([(e1.id, 0.5), (e2.id, 0.5)])),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let m1_hash = "7".repeat(64);
+    let m1_report = CombineReport {
+        combo_hash: m1_hash.clone(),
+        factors: vec![
+            CombineFactorMeta {
+                id: Some(e1.id),
+                name: "rf_e1".into(),
+                expr_hash: e1.expr_hash.clone(),
+                warmup_days: 0,
+            },
+            CombineFactorMeta {
+                id: Some(e2.id),
+                name: "rf_e2".into(),
+                expr_hash: e2.expr_hash.clone(),
+                warmup_days: 0,
+            },
+        ],
+        extra_factors: vec![],
+        combine_config: m1_cfg,
+        eval: make_eval_report(&m1_hash, "ev_rf_m1", 15.0),
+        folds: vec![FoldSummary {
+            fold_index: 0,
+            train_start: "2020-01-02".parse().unwrap(),
+            train_end: "2020-01-02".parse().unwrap(),
+            valid_start: None,
+            valid_end: None,
+            pred_start: "2020-01-02".parse().unwrap(),
+            pred_end: "2020-06-30".parse().unwrap(),
+            train_samples: 0,
+            valid_samples: 0,
+            pred_samples: 10,
+            pool: None,
+            iterations_run: 1,
+            best_iteration: 1,
+            best_valid_loss: None,
+            neutralize_fallbacks: 0,
+            member_best_iterations: vec![],
+            selected_alpha: None,
+            active_features: Some(2),
+            slice_seq: None,
+        }],
+        fold_models: vec![],
+        feature_importance: vec![],
+        oos_predicted_cells: 10,
+    };
+    let (m1, _) = store
+        .create_lgbm_factor_in_study(
+            study.id,
+            CreateLgbmFactorInput {
+                name: Some("rf_m1"),
+                description: None,
+                base_factor_id: None,
+                factor_set_id: None,
+                parent_ids: &[e1.id, e2.id],
+                train_min_list_days: 0,
+                input_factors: &[
+                    LgbmInputFactorSnapshot {
+                        id: Some(e1.id),
+                        name: "rf_e1".into(),
+                        expr_hash: e1.expr_hash.clone(),
+                        warmup_days: 0,
+                        expr_toml: e1.expr_toml.clone().unwrap(),
+                    },
+                    LgbmInputFactorSnapshot {
+                        id: Some(e2.id),
+                        name: "rf_e2".into(),
+                        expr_hash: e2.expr_hash.clone(),
+                        warmup_days: 0,
+                        expr_toml: e2.expr_toml.clone().unwrap(),
+                    },
+                ],
+                extra_factors: &[],
+                model_blob_sha256: &"b".repeat(64),
+                report: &m1_report,
+            },
+        )
+        .unwrap();
+
+    // First verify matching-fee (15.0) duplicate is rejected as Conflict (409).
+    let dup_req = CreateStudyCombineRunInput {
+        target_name: Some("rf_m1_new_fee".into()),
+        description: None,
+        tags: vec![],
+        base_factor_id: None,
+        factor_set_id: None,
+        input_factor_ids: None,
+        combine_config: CombineConfig {
+            preprocess: FeaturePreprocess::CsZscore,
+            linear: Some(LinearTrainParams {
+                method: LinearMethod::FixedWeights,
+                weights: Some(BTreeMap::from([(e1.id, 0.5), (e2.id, 0.5)])),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+    };
+    assert!(
+        matches!(
+            store.dry_run_study_combine(Some(&study.id.to_string()), &dup_req),
+            Err(FactorServiceError::Conflict(_))
+        ),
+        "matching-fee fixed_weights duplicate must return Conflict"
+    );
+
+    // Simulate legacy/stale-fee eval (0.0 bps vs study 15.0 bps): same fixed_weights combo must now pass dry-run.
+    rusqlite::Connection::open(fx.dir.join("factors.db"))
+        .unwrap()
+        .execute(
+            "UPDATE factor_evals SET fee_bps = 0.0 WHERE factor_id = ?1",
+            [m1.id],
+        )
+        .unwrap();
+    let dry_after_fee = store.dry_run_study_combine(Some(&study.id.to_string()), &dup_req);
+    assert!(
+        dry_after_fee.is_ok(),
+        "stale-fee fixed_weights combo should pass dry-run when only 0.0 bps eval exists under 15.0 bps study: {dry_after_fee:?}"
+    );
+
+    // Enqueue a meta fixed_weights run referencing (m1, e3), mark it failed, then test prepare_combine_retry_in.
+    let run = store
+        .create_study_combine_run(
+            Some(&study.id.to_string()),
+            &CreateStudyCombineRunInput {
+                target_name: Some("rf_meta".into()),
+                description: None,
+                tags: vec![],
+                base_factor_id: None,
+                factor_set_id: None,
+                input_factor_ids: None,
+                combine_config: CombineConfig {
+                    preprocess: FeaturePreprocess::CsZscore,
+                    linear: Some(LinearTrainParams {
+                        method: LinearMethod::FixedWeights,
+                        weights: Some(BTreeMap::from([(m1.id, 0.7), (e3.id, 0.3)])),
+                        missing_policy: MissingLegPolicy::Renormalize,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            },
+        )
+        .unwrap();
+    store
+        .record_study_combine_run_failure(run.id, "simulated worker disconnect", true)
+        .unwrap();
+
+    // Retry check succeeds while m1 is healthy.
+    let retry_ok = store
+        .write_tx(|tx| FactorService::prepare_combine_retry_in(tx, run.id, None))
+        .unwrap();
+    assert_eq!(retry_ok.as_deref(), Some("rf_meta"));
+
+    // Corrupt m1's spec into a self-cycle -> prepare_combine_retry_in must fail closed with Conflict.
+    let cycle_json = serde_json::to_string(&vec![
+        LgbmInputFactorSnapshot {
+            id: Some(m1.id),
+            name: "rf_m1".into(),
+            expr_hash: m1.expr_hash.clone(),
+            warmup_days: 0,
+            expr_toml: String::new(),
+        },
+        LgbmInputFactorSnapshot {
+            id: Some(e2.id),
+            name: "rf_e2".into(),
+            expr_hash: e2.expr_hash.clone(),
+            warmup_days: 0,
+            expr_toml: e2.expr_toml.clone().unwrap(),
+        },
+    ])
+    .unwrap();
+    rusqlite::Connection::open(fx.dir.join("factors.db"))
+        .unwrap()
+        .execute(
+            "UPDATE factor_combine_specs SET input_factors_json = ?1 WHERE factor_id = ?2",
+            rusqlite::params![cycle_json, m1.id],
+        )
+        .unwrap();
+    let retry_err = store.write_tx(|tx| FactorService::prepare_combine_retry_in(tx, run.id, None));
+    assert!(
+        matches!(retry_err, Err(FactorServiceError::Conflict(_))),
+        "broken/cyclic fixed_weights leg must be rejected as Conflict at retry time, got {retry_err:?}"
+    );
+}

@@ -1224,7 +1224,7 @@ fn window_probe_skips_existing_and_repeated_variants_with_short_history() {
         .write_tx(|tx| {
             tx.execute(
                 "INSERT INTO factor_evals(factor_id,eval_config_hash,data_latest_date,start_date,end_date,trading_days,universe,benchmark,min_list_days,neutralize,exec_price,truncation,decay,booksize,ic_horizon,param_overrides_json,ic_periods,excess_pnl,total_excess_return,ann_excess_return,ann_raw_return,max_drawdown,max_dd_days,win_days_ratio,avg_long_count,avg_pool_count,limit_up_blocked_count,limit_up_blocked_ratio,limit_down_blocked_count,suspended_blocked_count,detail_json,evaluated_at)
-                 VALUES(?1,'seed-hash','2024-01-24','2024-01-05','2024-01-24',10,'all-stock','000300.SH',60,'none','open',0.1,1,1.0,5,'{}',10,0.0,0.0,0.0,0.0,0.0,0,0.5,5.0,10.0,0,0.0,0,0,'{}','2024-01-24T00:00:00Z')",
+                 VALUES(?1,'seed-hash','2024-01-24','2024-01-05','2024-01-24',10,'all-stock','000300.SH',60,'none','open',0.1,1,1.0,1,'{}',10,0.0,0.0,0.0,0.0,0.0,0,0.5,5.0,10.0,0,0.0,0,0,'{}','2024-01-24T00:00:00Z')",
                 [existing.id],
             )?;
             let eval_id = tx.last_insert_rowid();

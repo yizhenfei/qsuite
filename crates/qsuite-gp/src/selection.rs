@@ -15,6 +15,19 @@ mod inner {
         max_range_corr: f64,
         cfg: &GpFitnessConfig,
     ) -> Option<f64> {
+        compute_evo_fitness_with_sign(metrics, ast_nodes, max_range_corr, cfg, true)
+    }
+
+    /// Computes evolution-stage fitness with explicit sign handling:
+    /// when `auto_flip_sign` is `false`, strictly requires positive `rank_ic_ann_ir > 0`
+    /// (and positive `rank_ic_mean > 0` when present) instead of `|rank_ic_ann_ir|`.
+    pub fn compute_evo_fitness_with_sign(
+        metrics: &GpFastMetrics,
+        ast_nodes: usize,
+        max_range_corr: f64,
+        cfg: &GpFitnessConfig,
+        auto_flip_sign: bool,
+    ) -> Option<f64> {
         if !metrics.viable {
             return None;
         }
@@ -37,7 +50,18 @@ mod inner {
             return None;
         }
 
-        let abs_icir = rank_ic_ann_ir.abs();
+        let effective_icir = if auto_flip_sign {
+            rank_ic_ann_ir.abs()
+        } else {
+            if rank_ic_ann_ir <= 0.0
+                || metrics
+                    .rank_ic_mean
+                    .is_some_and(|m| !m.is_finite() || m <= 0.0)
+            {
+                return None;
+            }
+            rank_ic_ann_ir
+        };
         let pos_ratio = if metrics.pos_subperiod_ratio.is_finite() {
             metrics.pos_subperiod_ratio
         } else {
@@ -53,8 +77,8 @@ mod inner {
         let excess_corr = ((corr - cfg.corr_threshold) / (1.0 - cfg.corr_threshold)).max(0.0);
         let p_corr = 1.0 - cfg.corr_penalty * excess_corr;
         let size_excess = ast_nodes.saturating_sub(cfg.size_free_nodes) as f64;
-        let fitness =
-            abs_icir * p_stab * p_turn.max(0.0) * p_corr.max(0.0) - cfg.size_penalty * size_excess;
+        let fitness = effective_icir * p_stab * p_turn.max(0.0) * p_corr.max(0.0)
+            - cfg.size_penalty * size_excess;
         fitness.is_finite().then_some(fitness)
     }
 
@@ -64,6 +88,18 @@ mod inner {
         val: &GpFastMetrics,
         split: &GpSplitConfig,
     ) -> Result<(), String> {
+        check_evo_val_gate_with_sign(train, val, split, true)
+    }
+
+    /// One-shot internal holdout circuit-breaker with explicit `auto_flip_sign` enforcement.
+    /// When `auto_flip_sign` is `false`, requires strictly positive `train` and `val` IC/ICIR
+    /// and compares signed `val_ir` against `max(min_val_icir_ratio * train_ir, min_val_icir)`.
+    pub fn check_evo_val_gate_with_sign(
+        train: &GpFastMetrics,
+        val: &GpFastMetrics,
+        split: &GpSplitConfig,
+        auto_flip_sign: bool,
+    ) -> Result<(), String> {
         let (Some(train_mean), Some(val_mean), Some(train_ir), Some(val_ir)) = (
             train.rank_ic_mean.filter(|v| v.is_finite()),
             val.rank_ic_mean.filter(|v| v.is_finite()),
@@ -72,6 +108,25 @@ mod inner {
         ) else {
             return Err("non-finite train/val IC metrics".into());
         };
+        if !auto_flip_sign {
+            if train_mean <= 0.0 || train_ir <= 0.0 {
+                return Err(format!(
+                    "non-positive train IC/ICIR with auto_flip_sign=false: train_mean={train_mean:.4}, train_ir={train_ir:.3}"
+                ));
+            }
+            if val_mean <= 0.0 || val_ir <= 0.0 {
+                return Err(format!(
+                    "non-positive val IC/ICIR with auto_flip_sign=false: val_mean={val_mean:.4}, val_ir={val_ir:.3}"
+                ));
+            }
+            let required = (split.min_val_icir_ratio * train_ir).max(split.min_val_icir);
+            if val_ir < required {
+                return Err(format!(
+                    "val ICIR {val_ir:.3} below threshold {required:.3} (train={train_ir:.3})"
+                ));
+            }
+            return Ok(());
+        }
         let same_sign =
             (train_mean > 0.0 && val_mean > 0.0) || (train_mean < 0.0 && val_mean < 0.0);
         if !same_sign {

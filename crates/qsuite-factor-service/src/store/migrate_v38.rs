@@ -1,6 +1,26 @@
 use crate::store::{Result, mining_arenas::has_table};
 use rusqlite::Transaction;
 
+#[cfg(test)]
+mod tests;
+
+// Run-first indexes otherwise revisit every attempt in the arena for each target.
+// Keep just one covering index live, in the same IMMEDIATE transaction as the UPDATE
+// and version record. A failure rolls back the CREATE along with the backfill.
+fn backfill(tx: &Transaction<'_>, source: &'static str, update: &'static str) -> Result<()> {
+    // Never adopt or drop a pre-existing object, even with a case variant or TEMP shadow.
+    let mut name = String::from("qsuite_v38_lookup");
+    let mut taken =
+        tx.prepare("SELECT 1 FROM main.sqlite_schema WHERE name = ?1 COLLATE NOCASE")?;
+    while taken.exists([&name])? {
+        name.push('_');
+    }
+    tx.execute_batch(&format!("CREATE INDEX main.{name} ON {source};"))?;
+    tx.execute_batch(update)?;
+    tx.execute_batch(&format!("DROP INDEX main.{name};"))?;
+    Ok(())
+}
+
 /// Best-effort historical backfill of `job_id` on `mining_arena_factors` and
 /// `mining_arena_rejections` when upgrading pre-v38 databases.
 ///
@@ -11,7 +31,9 @@ use rusqlite::Transaction;
 /// Sibling-table checks ensure standalone factor-service databases migrate cleanly.
 pub(crate) fn apply(tx: &Transaction<'_>) -> Result<()> {
     if has_table(tx, "gp_mining_elites")? && has_table(tx, "gp_mining_runs")? {
-        tx.execute_batch(
+        backfill(
+            tx,
+            "gp_mining_elites(factor_id, run_id) WHERE outcome = 'accepted' AND factor_id IS NOT NULL",
             "UPDATE mining_arena_factors
                 SET job_id = (
                     SELECT CASE WHEN COUNT(DISTINCT ge.run_id) = 1 THEN MIN(ge.run_id) ELSE NULL END
@@ -21,9 +43,12 @@ pub(crate) fn apply(tx: &Transaction<'_>) -> Result<()> {
                        AND ge.factor_id = mining_arena_factors.factor_id
                        AND ge.outcome = 'accepted'
                 )
-              WHERE origin = 'gp' AND job_id IS NULL;
-
-             UPDATE mining_arena_rejections
+              WHERE origin = 'gp' AND job_id IS NULL;",
+        )?;
+        backfill(
+            tx,
+            "gp_mining_elites(expr_hash, outcome, run_id)",
+            "UPDATE mining_arena_rejections
                 SET job_id = (
                     SELECT CASE WHEN COUNT(DISTINCT ge.run_id) = 1 THEN MIN(ge.run_id) ELSE NULL END
                       FROM expr_candidates ec
@@ -42,7 +67,9 @@ pub(crate) fn apply(tx: &Transaction<'_>) -> Result<()> {
         )?;
     }
     if has_table(tx, "gru_mining_attempts")? && has_table(tx, "gru_mining_runs")? {
-        tx.execute_batch(
+        backfill(
+            tx,
+            "gru_mining_attempts(factor_id, run_id) WHERE outcome = 'accepted' AND factor_id IS NOT NULL",
             "UPDATE mining_arena_factors
                 SET job_id = (
                     SELECT CASE WHEN COUNT(DISTINCT ga.run_id) = 1 THEN MIN(ga.run_id) ELSE NULL END
@@ -56,7 +83,9 @@ pub(crate) fn apply(tx: &Transaction<'_>) -> Result<()> {
         )?;
     }
     if has_table(tx, "mining_round_metrics")? && has_table(tx, "jobs")? {
-        tx.execute_batch(
+        backfill(
+            tx,
+            "mining_attempts(factor_id, run_id, outcome) WHERE factor_id IS NOT NULL",
             "UPDATE mining_arena_factors
                 SET job_id = (
                     SELECT CASE
@@ -81,9 +110,12 @@ pub(crate) fn apply(tx: &Transaction<'_>) -> Result<()> {
                                AND a.outcome IN ('accepted', 'quality_failed', 'too_correlated'))
                        )
                 )
-              WHERE origin = 'llm' AND job_id IS NULL;
-
-             UPDATE mining_arena_rejections
+              WHERE origin = 'llm' AND job_id IS NULL;",
+        )?;
+        backfill(
+            tx,
+            "mining_attempts(expr_hash, outcome, run_id) WHERE expr_hash IS NOT NULL",
+            "UPDATE mining_arena_rejections
                 SET job_id = (
                     SELECT CASE
                              WHEN COUNT(DISTINCT rj.job_id) = 1 THEN MIN(rj.job_id)

@@ -277,7 +277,7 @@ async fn finalize_accounts_for_failures_and_preserves_pinning_semantics() {
     assert_eq!(counts["compute"]["FinalizeRound"]["resource_rejections"], 1);
 }
 
-fn attach(cluster: &WorkerCluster) -> mpsc::UnboundedReceiver<(u64, WsMessage)> {
+fn attach(cluster: &WorkerCluster) -> mpsc::UnboundedReceiver<Outbound> {
     let (tx, rx) = mpsc::unbounded_channel();
     cluster.nodes.lock().unwrap().insert(
         7,

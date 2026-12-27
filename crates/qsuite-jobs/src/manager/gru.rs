@@ -5,7 +5,7 @@ use qsuite_factor_service::{
 };
 use qsuite_factor_types::gru::{
     BuiltinFeatureSet, DedupGateConfig, DevicePreference, GruMineConfig, GruMineEvalConfig,
-    GruSearchConfig, GruTrainConfig, GruWalkForwardConfig, QualityGateConfig,
+    GruSearchConfig, GruTrainConfig, GruWalkForwardConfig,
 };
 use qsuite_research::gru::{self, RunConfig};
 use sha2::{Digest, Sha256};
@@ -69,7 +69,7 @@ struct EvalOptions {
     truncation: Option<f64>,
     decay: Option<usize>,
     booksize: Option<f64>,
-    ic_horizon: Option<usize>,
+    ic_horizon: Option<RawIcHorizon>,
     quantiles: Option<bool>,
 }
 
@@ -81,7 +81,7 @@ struct MineInput {
     search: GruSearchConfig,
     walk_forward: GruWalkForwardConfig,
     #[serde(default)]
-    quality_gate: QualityGateConfig,
+    quality_gate: QualityGateInput,
     #[serde(default)]
     dedup_gate: DedupGateConfig,
 }
@@ -93,29 +93,45 @@ impl MineInput {
         benchmark: &str,
         min_list_days: i32,
         eval: &qsuite_eval::EvalConfig,
-    ) -> GruMineConfig {
+    ) -> Result<(
+        GruMineConfig,
+        qsuite_factor_types::gate::QualityGateExplicit,
+    )> {
         let options = self.eval;
-        GruMineConfig {
-            eval: GruMineEvalConfig {
-                start_date: eval.start.to_string(),
-                end_date: eval.end.unwrap_or(eval.start).to_string(),
-                universe: universe.to_owned(),
-                benchmark: Some(benchmark.to_owned()),
-                min_list_days,
-                neutralize: eval.neutralize,
-                exec_price: eval.exec_price,
-                fee_bps: qsuite_eval::normalize_fee_bps(eval.fee_bps),
-                truncation: options.truncation.unwrap_or(eval.truncation),
-                decay: options.decay.unwrap_or(eval.decay),
-                booksize: options.booksize.unwrap_or(eval.booksize),
-                ic_horizon: options.ic_horizon.unwrap_or(eval.ic_horizon),
-                quantiles: options.quantiles,
+        let QualityGateInput {
+            config: quality_gate,
+            explicit: explicit_qg,
+        } = self.quality_gate;
+        let ic_horizon = options
+            .ic_horizon
+            .as_ref()
+            .map(RawIcHorizon::as_positive_usize)
+            .transpose()?
+            .unwrap_or(eval.ic_horizon);
+        Ok((
+            GruMineConfig {
+                eval: GruMineEvalConfig {
+                    start_date: eval.start.to_string(),
+                    end_date: eval.end.unwrap_or(eval.start).to_string(),
+                    universe: universe.to_owned(),
+                    benchmark: Some(benchmark.to_owned()),
+                    min_list_days,
+                    neutralize: eval.neutralize,
+                    exec_price: eval.exec_price,
+                    fee_bps: qsuite_eval::normalize_fee_bps(eval.fee_bps),
+                    truncation: options.truncation.unwrap_or(eval.truncation),
+                    decay: options.decay.unwrap_or(eval.decay),
+                    booksize: options.booksize.unwrap_or(eval.booksize),
+                    ic_horizon,
+                    quantiles: options.quantiles,
+                },
+                search: self.search,
+                walk_forward: self.walk_forward,
+                quality_gate,
+                dedup_gate: self.dedup_gate,
             },
-            search: self.search,
-            walk_forward: self.walk_forward,
-            quality_gate: self.quality_gate,
-            dedup_gate: self.dedup_gate,
-        }
+            explicit_qg,
+        ))
     }
 }
 
@@ -132,6 +148,7 @@ fn range_eval_config(range: &MiningArenaRecord) -> Result<qsuite_eval::EvalConfi
     eval.exec_price = range.exec_price.parse().map_err(invalid)?;
     eval.fee_bps = qsuite_eval::normalize_fee_bps(range.fee_bps);
     eval.min_list_days = range.min_list_days;
+    eval.ic_horizon = range.ic_horizon as usize;
     Ok(eval)
 }
 
@@ -195,14 +212,22 @@ impl StartGruRun {
                     (Some(config), None, device, 1)
                 }
                 (Mode::Mine, None, Some(input)) => {
-                    let mut cfg = input.bind_contract(
+                    let explicit_horizon = input
+                        .eval
+                        .ic_horizon
+                        .as_ref()
+                        .map(RawIcHorizon::as_i64)
+                        .transpose()?;
+                    validate_arena_ic_horizon_override(&range, explicit_horizon)?;
+                    let (mut cfg, explicit_qg) = input.bind_contract(
                         &range.universe,
                         &range.benchmark,
                         range.min_list_days,
                         &eval,
-                    );
+                    )?;
+                    cfg.eval.ic_horizon = range.ic_horizon as usize;
                     cfg.quality_gate.validate().map_err(invalid)?;
-                    range.tighten_quality_gate(&mut cfg.quality_gate);
+                    range.tighten_quality_gate_with_explicit(&mut cfg.quality_gate, explicit_qg);
                     if !cfg.search.extra_factors.is_empty() {
                         return Err(invalid(
                             "global range GRU mining cannot specify extra_factors",
@@ -321,12 +346,12 @@ impl StartGruRun {
                         (Some(config), None, device, 1)
                     }
                     (Mode::Mine, None, Some(input)) => {
-                        let mut cfg = input.bind_contract(
+                        let (mut cfg, _) = input.bind_contract(
                             &study.universe,
                             &study.benchmark,
                             study.min_list_days,
                             &eval,
-                        );
+                        )?;
                         if !cfg.search.extra_factors.is_empty() {
                             return Err(invalid("select GRU channels with factor_set_id"));
                         }
@@ -1073,7 +1098,7 @@ mod tests {
                 label_mode: qsuite_factor_types::combine::LabelMode::ExcessReturn,
                 preprocess: qsuite_factor_types::combine::FeaturePreprocess::CsRank,
             },
-            quality_gate: qsuite_factor_types::gru::QualityGateConfig::default(),
+            quality_gate: QualityGateInput::default(),
             dedup_gate: qsuite_factor_types::gru::DedupGateConfig::default(),
         };
         let arena_mine = StartGruRun {

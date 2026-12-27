@@ -779,6 +779,7 @@ fn gru_train_and_mine_enforce_arena_admission_gates_consistently() {
             max_two_sided_turnover: Some(0.10),
             min_margin_bps: Some(300.0),
             min_rank_autocorr_1d: Some(1.0),
+            ..Default::default()
         })
         .unwrap();
 
@@ -933,6 +934,7 @@ fn gru_train_and_mine_enforce_arena_admission_gates_consistently() {
                 max_two_sided_turnover: Some(0.50),
                 min_margin_bps: Some(100.0),
                 min_rank_autocorr_1d: Some(0.50),
+                ..Default::default()
             })
             .unwrap();
         let mut pass_train = train_cfg.clone();
@@ -940,6 +942,7 @@ fn gru_train_and_mine_enforce_arena_admission_gates_consistently() {
             max_two_sided_turnover: Some(0.80),
             min_margin_bps: Some(50.0),
             min_rank_autocorr_1d: Some(0.20),
+            ..Default::default()
         });
         let pass_run_id = queue_in(pass_arena.id, &pass_train, "pass-train");
         let pass_run = execute(&f.store, pass_run_id, &mut backend, &blobs, &stop).unwrap();

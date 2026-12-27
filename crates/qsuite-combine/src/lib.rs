@@ -3,9 +3,9 @@ mod linear;
 mod post_neutralize;
 mod preprocess;
 pub use engine::{
-    CombineSlice, Fold, combine_fields, combine_fields_for_config, combine_fields_for_projection,
+    combine_fields, combine_fields_for_config, combine_fields_for_projection,
     combine_fields_with_extra, combine_inference_warmup, combine_inference_warmup_for_projection,
-    fill_forward_label_row, resolve_ts_zscore_col_indices, schedule, schedule_strict,
+    fill_forward_label_row, resolve_ts_zscore_col_indices, schedule_strict,
 };
 pub use linear::{predict_linear_matrix, predict_linear_row, predict_linear_row_f64};
 pub use preprocess::{

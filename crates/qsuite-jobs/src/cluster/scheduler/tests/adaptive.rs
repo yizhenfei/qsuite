@@ -3,7 +3,7 @@ use super::*;
 const SECURITIES: usize = 7463;
 const THREADS: usize = 16;
 const MIB: u64 = 1024 * 1024;
-type Receiver = mpsc::UnboundedReceiver<(u64, WsMessage)>;
+type Receiver = mpsc::UnboundedReceiver<Outbound>;
 
 fn matrix(rows: Range<i64>, columns: Range<i64>) -> ComputeRequest {
     let mut eval = qsuite_eval::EvalConfig::new("2015-12-31".parse().unwrap());
@@ -179,7 +179,7 @@ async fn matrices_bisect_both_axes_and_retry_only_the_declined_tile() {
         (market_matrix(1..9, 101..117), 512, false),
         (market_matrix(1..14, 0..0), 512, false),
         (matrix(1..9, 101..117), 1536, false),
-        (matrix(1..14, 0..0), 1536, false),
+        (matrix(1..14, 0..0), 1280, false),
         (matrix(1..5, 2..7), 128, true),
         (matrix(1..5, 0..0), 128, true),
     ] {
@@ -692,6 +692,7 @@ fn ordered_correlations_use_surplus_while_backtests_hold_the_retained_window() {
         local.pending.insert(
             req,
             Pending {
+                sampled: false,
                 workload: WorkloadId::BacktestTask(req as i64),
                 reply,
                 progress_tx: None,

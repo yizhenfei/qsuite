@@ -7,7 +7,7 @@
     "dev": "vite",
     "build": "vite build",
     "preview": "vite preview",
-    "test": "node --experimental-strip-types --test src/routes.test.ts src/neutralize.test.ts src/components/rollingFactorSet.test.ts src/components/miningArenaForm.test.ts src/components/studyFee.test.ts src/components/pricingProviderForm.test.ts src/components/LlmProposalsCard.test.ts src/components/ConsoleUI.test.ts src/components/releaseInfo.test.ts src/components/combine.test.ts",
+    "test": "node --experimental-strip-types --test src/routes.test.ts src/neutralize.test.ts src/components/rollingFactorSet.test.ts src/components/miningArenaForm.test.ts src/components/arenaJobConfig.test.ts src/components/studyFee.test.ts src/components/pricingProviderForm.test.ts src/components/LlmProposalsCard.test.ts src/components/ConsoleUI.test.ts src/components/releaseInfo.test.ts src/components/combine.test.ts",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {

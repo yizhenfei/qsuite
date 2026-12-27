@@ -1,6 +1,9 @@
+use super::active_folds::validate_active_folds;
 use super::*;
 use FactorServiceError::{Conflict, InvalidInput, StudyBoundaryViolation};
+use qsuite_core::TradeDate;
 use qsuite_factor_types::combine::CombineReport;
+use qsuite_factor_types::combine::CombineSlice;
 use qsuite_storage::tasks::{TaskKind, TaskPriority, TaskStatus, TaskStore};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -174,15 +177,115 @@ fn meta_combine_depth_in(
     result
 }
 
+#[derive(Clone, Copy)]
+enum CombineInputSource {
+    Submission,
+    // Retry and restart must resolve the saved columns, even after a status change.
+    Frozen,
+}
+
+// The worker resolves every slice against the union of primary and extra columns,
+// even when the fold schedule skips a slice. Keep each slice's published order.
+fn validate_slice_inputs(
+    db: &Connection,
+    study: &StudyRecord,
+    set_id: Option<i64>,
+    ids: &[i64],
+    config: &CombineConfig,
+    source: CombineInputSource,
+) -> Result<Vec<CombineSlice>> {
+    let mut published = Vec::new();
+    let Some(set_id) = set_id else {
+        return Ok(published);
+    };
+    let mut slices = db.prepare_cached(
+        "SELECT slice_seq, factor_ids_json, effective_date FROM study_factor_set_slices
+         WHERE set_id=? ORDER BY slice_seq",
+    )?;
+    let mut rows = slices.query([set_id])?;
+    let available: BTreeSet<_> = ids
+        .iter()
+        .chain(config.extra_factor_ids.iter().flatten())
+        .collect();
+    let mut checked = BTreeSet::new();
+    let mut visible = db.prepare_cached(
+        "SELECT ids.value, sf.status FROM json_each(?1) ids
+         LEFT JOIN factors f ON f.id=ids.value AND f.market=?2 AND f.kind='expr'
+         LEFT JOIN study_factors sf ON sf.study_id=?3 AND sf.factor_id=f.id
+         ORDER BY ids.key",
+    )?;
+    let mut missing = Vec::new();
+    while let Some(row) = rows.next()? {
+        let seq: i64 = row.get(0)?;
+        let references: Vec<i64> = serde_json::from_str(&row.get::<_, String>(1)?)?;
+        // Resolve each distinct ID only on first use. Scope the diagnostic to
+        // visible expressions without loading formulas or evaluation reports.
+        let new_ids: Vec<_> = references
+            .iter()
+            .copied()
+            .filter(|id| checked.insert(*id))
+            .collect();
+        published.push(CombineSlice {
+            slice_seq: seq.max(0) as usize,
+            effective_date: parse_stored(row.get(2)?)?,
+            factor_ids: references,
+        });
+        if new_ids.is_empty() {
+            continue;
+        }
+        let mut members = visible.query(params![
+            serde_json::to_string(&new_ids)?,
+            study.market,
+            study.id
+        ])?;
+        while let Some(member) = members.next()? {
+            let id: i64 = member.get(0)?;
+            let status: Option<String> = member.get(1)?;
+            let reason = match (source, status.as_deref()) {
+                (_, None) => "references an expression unavailable in this study".to_owned(),
+                (CombineInputSource::Submission, Some(status))
+                    if !matches!(status, "evaluated" | "accepted") =>
+                {
+                    format!(
+                        "references factor #{id} with status '{status}', expected evaluated or accepted"
+                    )
+                }
+                _ if available.contains(&id) => continue,
+                (CombineInputSource::Submission, _) => format!(
+                    "references factor #{id} missing from input_factor_ids and extra_factor_ids"
+                ),
+                (CombineInputSource::Frozen, _) => {
+                    format!("references factor #{id} missing from the frozen combine inputs")
+                }
+            };
+            missing.push(format!("slice #{seq} {reason}"));
+        }
+    }
+    if !missing.is_empty() {
+        let message = format!("rolling factor set #{set_id} {}", missing.join(", "));
+        return Err(match source {
+            CombineInputSource::Submission => InvalidInput(message),
+            CombineInputSource::Frozen => Conflict(message),
+        });
+    }
+    Ok(published)
+}
+
 fn validated_inputs(
     db: &Connection,
     study: &StudyRecord,
-    requested: Option<&[i64]>,
-    set_id: Option<i64>,
-    monotone: Option<&[i8]>,
-    fixed_weights: Option<&BTreeMap<i64, f64>>,
+    input: &CreateStudyCombineRunInput,
+    config: &mut CombineConfig,
+    dates: Option<&[TradeDate]>,
 ) -> Result<(Vec<i64>, Option<Vec<i8>>)> {
-    let study_id = study.id;
+    let requested = input.input_factor_ids.as_deref();
+    let set_id = input.factor_set_id;
+    let monotone = input.combine_config.lgbm.monotone_constraints.as_deref();
+    let fixed_weights = config
+        .linear
+        .as_ref()
+        .filter(|l| l.method == qsuite_factor_types::combine::LinearMethod::FixedWeights)
+        .and_then(|l| l.weights.as_ref());
     if let Some(weights) = fixed_weights {
         if set_id.is_some() {
             return Err(InvalidInput(
@@ -222,7 +325,7 @@ fn validated_inputs(
                    AND f.market=?2 AND f.kind IN ('expr','lgbm','linear','gru')
                  ORDER BY f.id",
             )?
-            .query_map(params![study_id, study.market], |r| r.get(0))?
+            .query_map(params![study.id, study.market], |r| r.get(0))?
             .collect::<rusqlite::Result<Vec<i64>>>()?;
         let mut max_child_depth = 0usize;
         for &id in &ids {
@@ -255,8 +358,19 @@ fn validated_inputs(
             "SELECT f.id FROM study_factors sf JOIN factors f ON f.id=sf.factor_id
  WHERE sf.study_id=?1 AND (sf.status='accepted' OR (?3 AND sf.status='evaluated')) AND f.kind='expr' AND (?2 IS NULL OR f.id IN (SELECT factor_id FROM study_factor_set_items WHERE set_id=?2)) ORDER BY f.id",
         )?
-        .query_map(params![study_id,set_id.filter(|_|requested.is_none()),requested.is_some()||set_id.is_some()], |r| r.get(0))?
+        .query_map(
+            params![study.id, set_id.filter(|_| requested.is_none()), requested.is_some() || set_id.is_some()],
+            |r| r.get(0),
+        )?
         .collect::<rusqlite::Result<Vec<i64>>>()?;
+    let slices = validate_slice_inputs(
+        db,
+        study,
+        set_id,
+        requested.unwrap_or(&accepted),
+        &input.combine_config,
+        CombineInputSource::Submission,
+    )?;
     let (ids, sorted_monotone) = if let Some(raw_ids) = requested {
         if let Some(mc) = monotone {
             if raw_ids.len() != mc.len() {
@@ -318,6 +432,16 @@ fn validated_inputs(
             .into(),
         ));
     }
+    validated_extra_and_column_configs(db, study, &ids, set_id, config)?;
+    validate_active_folds(
+        study,
+        study.current_segment_seq,
+        &slices,
+        &ids,
+        config,
+        dates,
+        InvalidInput,
+    )?;
     Ok((ids, sorted_monotone))
 }
 
@@ -567,6 +691,7 @@ impl FactorService {
         study_target: Option<&str>,
         input: &CreateStudyCombineRunInput,
     ) -> Result<serde_json::Value> {
+        let dates = self.combine_dates(input.factor_set_id);
         let mut conn = self.initialized_reader()?;
         let tx = conn.transaction()?;
         let study = load_study(&tx, Some(study::resolve_id(&tx, study_target)?))?;
@@ -617,26 +742,8 @@ impl FactorService {
         }
         factor_sets::validate_link(&tx, study.id, input.factor_set_id)?;
         let mut normalized_config = input.combine_config.clone();
-        let fw_weights = normalized_config
-            .linear
-            .as_ref()
-            .filter(|l| l.method == qsuite_factor_types::combine::LinearMethod::FixedWeights)
-            .and_then(|l| l.weights.as_ref());
-        let (ids, _) = validated_inputs(
-            &tx,
-            &study,
-            input.input_factor_ids.as_deref(),
-            input.factor_set_id,
-            normalized_config.lgbm.monotone_constraints.as_deref(),
-            fw_weights,
-        )?;
-        validated_extra_and_column_configs(
-            &tx,
-            &study,
-            &ids,
-            input.factor_set_id,
-            &mut normalized_config,
-        )?;
+        let (ids, _) =
+            validated_inputs(&tx, &study, input, &mut normalized_config, dates.as_deref())?;
         check_target_name(&tx, &study, name, &ids, &normalized_config)?;
         check_duplicates(&tx, &study, name, &ids, &normalized_config)?;
         qsuite_core::meta::normalize_tags(&input.tags).map_err(InvalidInput)?;
@@ -653,19 +760,67 @@ impl FactorService {
         }))
     }
 
-    pub fn prepare_combine_retry_in(tx: &Transaction<'_>, task_id: i64) -> Result<Option<String>> {
-        let (study_id, name, inputs, config): (i64, Option<String>, String, String) = tx
-            .query_row(
-                "SELECT study_id,target_name,input_factor_ids_json,combine_config_json
+    pub fn prepare_combine_retry_in(
+        tx: &Transaction<'_>,
+        task_id: i64,
+        dates: Option<&[TradeDate]>,
+    ) -> Result<Option<String>> {
+        let (study_id, segment_seq, name, inputs, config, set_id) = tx.query_row(
+            "SELECT study_id,segment_seq,target_name,input_factor_ids_json,combine_config_json,factor_set_id
                  FROM study_combine_runs WHERE task_id=?",
-                [task_id],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-            )?;
+            [task_id],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get::<_, i32>(1)?,
+                    row.get(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get(5)?,
+                ))
+            },
+        )?;
         let mut ids: Vec<i64> = serde_json::from_str(&inputs)?;
-        ids.sort_unstable();
         let study = load_study(tx, Some(study_id))?;
+        let config: CombineConfig = serde_json::from_str(&config)?;
+        if config.is_fixed_weights() {
+            let mut max_child_depth = 0usize;
+            for &id in &ids {
+                let mut visiting = BTreeSet::new();
+                let depth = meta_combine_depth_in(tx, id, &mut visiting)
+                    .map_err(|e| Conflict(e.to_string()))?;
+                max_child_depth = max_child_depth.max(depth);
+                let _ = eval::load_factor_source_spec_in(tx, id, Some((study.id, segment_seq)))
+                    .map_err(|e| Conflict(e.to_string()))?;
+            }
+            if 1 + max_child_depth > qsuite_factor_types::combine::MAX_COMBINE_DEPTH {
+                return Err(Conflict(format!(
+                    "meta-combine nesting depth ({}) exceeds maximum supported depth ({})",
+                    1 + max_child_depth,
+                    qsuite_factor_types::combine::MAX_COMBINE_DEPTH
+                )));
+            }
+        }
+        let slices = validate_slice_inputs(
+            tx,
+            &study,
+            set_id,
+            &ids,
+            &config,
+            CombineInputSource::Frozen,
+        )?;
+        validate_active_folds(
+            &study,
+            study.current_segment_seq,
+            &slices,
+            &ids,
+            &config,
+            dates,
+            Conflict,
+        )?;
+        ids.sort_unstable();
         // Retry names can change, but input and configuration reservations still apply.
-        check_duplicates(tx, &study, None, &ids, &serde_json::from_str(&config)?)?;
+        check_duplicates(tx, &study, None, &ids, &config)?;
         Ok(name)
     }
 
@@ -683,6 +838,7 @@ impl FactorService {
         input: &CreateStudyCombineRunInput,
         submitted_by: Option<&str>,
     ) -> Result<StudyCombineRunRecord> {
+        let dates = self.combine_dates(input.factor_set_id);
         self.write_tx(|tx| {
             let study = load_study(tx, Some(study::resolve_id(tx, study_target)?))?;
             if study.market == "crypto"
@@ -733,27 +889,9 @@ impl FactorService {
         }
             factor_sets::validate_link(tx, study.id, input.factor_set_id)?;
             let mut normalized_config = input.combine_config.clone();
-            let fw_weights = normalized_config
-                .linear
-                .as_ref()
-                .filter(|l| l.method == qsuite_factor_types::combine::LinearMethod::FixedWeights)
-                .and_then(|l| l.weights.as_ref());
-            let (ids, sorted_monotone) = validated_inputs(
-                tx,
-                &study,
-                input.input_factor_ids.as_deref(),
-                input.factor_set_id,
-                normalized_config.lgbm.monotone_constraints.as_deref(),
-                fw_weights,
-            )?;
+            let (ids, sorted_monotone) =
+                validated_inputs(tx, &study, input, &mut normalized_config, dates.as_deref())?;
             normalized_config.lgbm.monotone_constraints = sorted_monotone;
-            validated_extra_and_column_configs(
-                tx,
-                &study,
-                &ids,
-                input.factor_set_id,
-                &mut normalized_config,
-            )?;
             check_target_name(tx, &study, name, &ids, &normalized_config)?;
             check_duplicates(tx, &study, name, &ids, &normalized_config)?;
             let stamp = now();
@@ -1159,9 +1297,27 @@ impl FactorService {
         &self,
         run: &StudyCombineRunRecord,
     ) -> Result<(StudyRecord, Vec<FactorRecord>)> {
+        let dates = self.combine_execution_dates(run)?;
         let mut db = self.initialized_reader()?;
         let tx = db.transaction()?;
         let study = load_study(&tx, Some(run.study_id))?;
+        let slices = validate_slice_inputs(
+            &tx,
+            &study,
+            run.factor_set_id,
+            &run.input_factor_ids,
+            &run.combine_config,
+            CombineInputSource::Frozen,
+        )?;
+        validate_active_folds(
+            &study,
+            run.segment_seq,
+            &slices,
+            &run.input_factor_ids,
+            &run.combine_config,
+            dates.as_deref(),
+            Conflict,
+        )?;
         let factors = run
             .input_factor_ids
             .iter()

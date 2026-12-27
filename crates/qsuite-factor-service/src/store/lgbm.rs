@@ -3,6 +3,7 @@ use qsuite_factor_types::combine::{CombineConfig, FoldModelSnapshot, encode_fold
 use qsuite_storage::blobs::{put_blob, validate_sha256};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
+mod active_folds;
 mod runs;
 pub use runs::SegmentEvalTaskRecord;
 pub(super) use runs::cancel_runs;

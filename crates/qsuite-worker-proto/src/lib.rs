@@ -5,6 +5,7 @@ pub mod gate;
 pub mod hw;
 pub mod kernel;
 mod memory;
+pub mod observe;
 pub mod pack;
 mod perf;
 pub mod protocol;

@@ -5,8 +5,8 @@ use qsuite_gru::{
     DevicePreference, GruError, GruRuntimeOptions, GruShardFinalInput, GruSlice, GruTrainConfig,
     GruTrainOutput, GruTrainPhase, decode_gru_models_blob, encode_gru_models_blob,
     finalize_gru_shards_with_slices, gru_inference_warmup, is_cpu_device,
-    predict_gru_signals_cancellable, prepare_gru_schedule_with_slices,
-    run_gru_shard_with_slices_options, run_gru_train_with_slices_options,
+    predict_gru_signals_cancellable, prepare_gru_schedule_with_slices, run_gru_shard_observed,
+    run_gru_train_observed,
 };
 use std::{
     sync::{MutexGuard, OnceLock},
@@ -157,6 +157,95 @@ fn gru_signals<'a>(
             .ok_or(ProtoError::Invalid("missing GRU inference view"))?,
     );
     Ok((ctx, signals, warmup))
+}
+
+pub(super) fn corr_panel_cache_key(
+    source: &WireFactorSource,
+    blobs: &[u8],
+) -> Result<String, ProtoError> {
+    corr_panel_cache_key_inner(source, blobs, 0)
+}
+
+fn corr_panel_cache_key_inner(
+    source: &WireFactorSource,
+    blobs: &[u8],
+    depth: usize,
+) -> Result<String, ProtoError> {
+    if depth > qsuite_combine::MAX_COMBINE_DEPTH {
+        return Err(ProtoError::Parse(format!(
+            "meta-combine nesting depth exceeds maximum supported depth ({})",
+            qsuite_combine::MAX_COMBINE_DEPTH
+        )));
+    }
+    match source {
+        WireFactorSource::Expr { expr_toml } => Ok(expr_toml.clone()),
+        WireFactorSource::Combine {
+            model_kind,
+            preprocess,
+            sampling,
+            signal_ema_halflife,
+            post_neutralize,
+            winsor_clip_sigma,
+            train_universe,
+            train_benchmark,
+            train_min_list_days,
+            input_exprs,
+            extra_exprs,
+            ts_norm_window,
+            ts_zscore_col_indices,
+            leg_sources,
+            model_sha256,
+            model_blob,
+        } => {
+            let model_bytes = model_blob.bytes(blobs)?;
+            verify_blob_sha256(model_bytes, model_sha256)?;
+            let mut leg_keys = Vec::with_capacity(leg_sources.len());
+            for leg in leg_sources {
+                leg_keys.push(corr_panel_cache_key_inner(leg, blobs, depth + 1)?);
+            }
+            let raw = serde_json::to_vec(&(
+                model_kind,
+                preprocess,
+                sampling,
+                signal_ema_halflife,
+                post_neutralize,
+                winsor_clip_sigma,
+                train_universe,
+                train_benchmark,
+                train_min_list_days,
+                input_exprs,
+                extra_exprs,
+                ts_norm_window,
+                ts_zscore_col_indices,
+                &leg_keys,
+                model_sha256,
+            ))?;
+            Ok(format!("combine_v1:{}", sha256_hex(&raw)))
+        }
+        WireFactorSource::Gru {
+            spec_hash,
+            train_universe,
+            train_benchmark,
+            train_min_list_days,
+            gru_config,
+            extra_factors,
+            model_sha256,
+            model_blob,
+        } => {
+            let model_bytes = model_blob.bytes(blobs)?;
+            verify_blob_sha256(model_bytes, model_sha256)?;
+            let raw = serde_json::to_vec(&(
+                spec_hash,
+                train_universe,
+                train_benchmark,
+                train_min_list_days,
+                gru_config,
+                extra_factors,
+                model_sha256,
+            ))?;
+            Ok(format!("gru_v1:{}", sha256_hex(&raw)))
+        }
+    }
 }
 
 #[expect(
@@ -554,11 +643,29 @@ impl KernelSession<'_> {
         })
     }
 
+    fn gru_lease(
+        &self,
+        desired: usize,
+        stop: &AtomicBool,
+        probe: Option<&mut crate::observe::Probe>,
+    ) -> Result<Option<ExternalThreadLease>, ProtoError> {
+        let mut probe = probe.filter(|p| p.gru.is_some());
+        if let Some(p) = probe.as_deref_mut() {
+            p.lease = Some(
+                serde_json::json!({"desired":desired,"status":if self.broker.is_some(){"not_granted"}else{"no_broker"}}),
+            );
+        }
+        self.broker
+            .map(|broker| broker.lease_observed(desired, stop, probe))
+            .transpose()
+    }
+
     pub(super) fn run_gru_train(
         &mut self,
         mut req: RunGruTrainRequest,
         stop: &AtomicBool,
         mut on_progress: Option<&mut dyn FnMut(KernelProgress)>,
+        probe: Option<&mut crate::observe::Probe>,
     ) -> Result<RunGruTrainResponse, ProtoError> {
         req.gru_config.gru.device = req.device_preference;
         let is_cpu = is_cpu_device(req.device_preference)?;
@@ -567,13 +674,14 @@ impl KernelSession<'_> {
         } else {
             1
         };
-        let lease = self.lease_external(desired, stop)?;
+        let mut probe = probe;
+        let lease = self.gru_lease(desired, stop, probe.as_deref_mut())?;
         let leased_threads = lease.as_ref().map_or(desired, ExternalThreadLease::threads);
         let options = self.gru_runtime_options(leased_threads);
         let slices = resolve_gru_slices(&req.extra_factors, &req.factor_set_slices)?;
         let out = {
             let mut forward = Self::forward_gru_progress(&mut on_progress, None);
-            run_gru_train_with_slices_options(
+            run_gru_train_observed(
                 self.data,
                 &parse_inputs(&req.extra_factors)?,
                 &slices,
@@ -584,6 +692,7 @@ impl KernelSession<'_> {
                 options,
                 stop,
                 Some(&mut forward),
+                probe.and_then(|p| p.gru.as_ref()),
             )?
         };
         check_stop(stop)?;
@@ -602,6 +711,7 @@ impl KernelSession<'_> {
         mut req: RunGruShardRequest,
         stop: &AtomicBool,
         mut on_progress: Option<&mut dyn FnMut(KernelProgress)>,
+        probe: Option<&mut crate::observe::Probe>,
     ) -> Result<RunGruShardOutput, ProtoError> {
         req.gru_config.gru.device = req.device_preference;
         let is_cpu = is_cpu_device(req.device_preference)?;
@@ -615,13 +725,14 @@ impl KernelSession<'_> {
         } else {
             1
         };
-        let lease = self.lease_external(desired, stop)?;
+        let mut probe = probe;
+        let lease = self.gru_lease(desired, stop, probe.as_deref_mut())?;
         let leased_threads = lease.as_ref().map_or(desired, ExternalThreadLease::threads);
         let options = self.gru_runtime_options(leased_threads);
         let slices = resolve_gru_slices(&req.extra_factors, &req.factor_set_slices)?;
         let shard = {
             let mut forward = Self::forward_gru_progress(&mut on_progress, Some(req.total_folds));
-            run_gru_shard_with_slices_options(
+            run_gru_shard_observed(
                 self.data,
                 &parse_inputs(&req.extra_factors)?,
                 &slices,
@@ -633,6 +744,7 @@ impl KernelSession<'_> {
                 options,
                 stop,
                 Some(&mut forward),
+                probe.and_then(|p| p.gru.as_ref()),
             )?
         };
         check_stop(stop)?;
@@ -779,14 +891,6 @@ impl KernelSession<'_> {
                     }
                 }
                 let candidate = candidate.unpack(&blobs)?;
-                let has_gru = history.iter().any(|(_, r)| {
-                    matches!(r, GruReference::Source(s) if matches!(s.as_ref(), WireFactorSource::Gru { .. }))
-                });
-                let _lease = if has_gru {
-                    Some(self.lease_external(1, stop)?)
-                } else {
-                    None
-                };
                 let base = if history
                     .iter()
                     .any(|(_, r)| matches!(r, GruReference::Source(_)))
@@ -799,84 +903,152 @@ impl KernelSession<'_> {
                 } else {
                     None
                 };
-                let (rows, _) = self.pool.evaluate_cancellable(
-                    history,
-                    stop,
-                    move |(id, item), stop| -> Result<_, ProtoError> {
+                let mut gru_history = Vec::new();
+                let mut pool_history = Vec::new();
+                for (pos, (id, item)) in history.into_iter().enumerate() {
+                    if matches!(
+                        &item,
+                        GruReference::Source(s) if matches!(s.as_ref(), WireFactorSource::Gru { .. })
+                    ) {
+                        gru_history.push((pos, id, item));
+                    } else {
+                        pool_history.push((pos, id, item));
+                    }
+                }
+                let mut ordered: Vec<Option<Option<i64>>> =
+                    vec![None; gru_history.len() + pool_history.len()];
+                if !gru_history.is_empty() {
+                    let lease = self.lease_external(1, stop)?;
+                    for (pos, id, item) in gru_history {
                         check_stop(stop)?;
-                        let other = match item {
-                            GruReference::Cached(wire) => wire.unpack(&blobs)?,
-                            GruReference::Source(source) => {
-                                let mut data = sessions.open();
-                                let base = base
-                                    .as_deref()
-                                    .ok_or(ProtoError::Invalid("missing GRU base view"))?;
-                                project_source(
-                                    &mut data,
-                                    base,
-                                    &eval,
-                                    &source,
-                                    &blobs,
-                                    library.as_deref(),
-                                    false,
-                                    stop,
-                                    |signals| {
-                                        EvalContext(base)
-                                            .dedup_panel_and_fingerprint(signals, 0, &eval, &fp)
-                                    },
-                                )?
-                                .1
-                            }
+                        let GruReference::Source(source) = item else {
+                            unreachable!("gru_history contains only Gru sources");
                         };
+                        let mut data = sessions.open();
+                        let base_view = base
+                            .as_deref()
+                            .ok_or(ProtoError::Invalid("missing GRU base view"))?;
+                        let other = project_source(
+                            &mut data,
+                            base_view,
+                            &eval,
+                            &source,
+                            &blobs,
+                            library.as_deref(),
+                            false,
+                            stop,
+                            |signals| {
+                                EvalContext(base_view)
+                                    .dedup_panel_and_fingerprint(signals, 0, &eval, &fp)
+                            },
+                        )?
+                        .1;
                         if candidate.fp_config_hash != other.fp_config_hash {
                             return Err(ProtoError::Invalid("GRU fingerprint context mismatch"));
                         }
-                        Ok(coarse_screen(&candidate, &[(id, &other)], threshold, &fp)?
+                        let hit = coarse_screen(&candidate, &[(id, &other)], threshold, &fp)?
                             .first()
-                            .map(|hit| hit.id))
-                    },
-                );
+                            .map(|hit| hit.id);
+                        ordered[pos] = Some(hit);
+                    }
+                    drop(lease);
+                }
+                if !pool_history.is_empty() {
+                    let (rows, _) = self.pool.evaluate_cancellable(
+                        pool_history,
+                        stop,
+                        move |(pos, id, item), stop| -> Result<_, ProtoError> {
+                            check_stop(stop)?;
+                            let other = match item {
+                                GruReference::Cached(wire) => wire.unpack(&blobs)?,
+                                GruReference::Source(source) => {
+                                    let mut data = sessions.open();
+                                    let base = base
+                                        .as_deref()
+                                        .ok_or(ProtoError::Invalid("missing GRU base view"))?;
+                                    project_source(
+                                        &mut data,
+                                        base,
+                                        &eval,
+                                        &source,
+                                        &blobs,
+                                        library.as_deref(),
+                                        false,
+                                        stop,
+                                        |signals| {
+                                            EvalContext(base)
+                                                .dedup_panel_and_fingerprint(signals, 0, &eval, &fp)
+                                        },
+                                    )?
+                                    .1
+                                }
+                            };
+                            if candidate.fp_config_hash != other.fp_config_hash {
+                                return Err(ProtoError::Invalid(
+                                    "GRU fingerprint context mismatch",
+                                ));
+                            }
+                            Ok((
+                                pos,
+                                coarse_screen(&candidate, &[(id, &other)], threshold, &fp)?
+                                    .first()
+                                    .map(|hit| hit.id),
+                            ))
+                        },
+                    );
+                    check_stop(stop)?;
+                    for row in rows {
+                        let (pos, hit) = row?;
+                        ordered[pos] = Some(hit);
+                    }
+                }
                 check_stop(stop)?;
-                EvalGruResponse::Screened(
-                    rows.into_iter()
-                        .filter_map(Result::transpose)
-                        .collect::<Result<_, _>>()?,
-                )
+                EvalGruResponse::Screened(ordered.into_iter().flatten().flatten().collect())
             }
             GruEvalTask::Exact { candidate, history } => {
                 candidate.validate_combine_projection()?;
                 for (_, source) in &history {
                     source.validate_combine_projection()?;
                 }
-                let has_gru = matches!(candidate.as_ref(), WireFactorSource::Gru { .. })
-                    || history
-                        .iter()
-                        .any(|(_, s)| matches!(s, WireFactorSource::Gru { .. }));
-                let _lease = if has_gru {
-                    Some(self.lease_external(1, stop)?)
-                } else {
-                    None
-                };
                 let base = sessions
                     .open()
                     .prepare_projection_shared(&eval.signal_data_request(0, FieldSet::new())?)?;
-                let candidate = project_source(
-                    self.data,
-                    &base,
-                    &eval,
-                    &candidate,
-                    &blobs,
-                    library.as_deref(),
-                    false,
-                    stop,
-                    |signals| EvalContext(&base).extract_dedup_panel_from_signals(signals, &eval),
-                )?;
-                let workers =
-                    PairWorkers::new(self.pool, history.len(), DedupRankPanel::correlator);
-                let (rows, _) = self.pool.evaluate_cancellable(
-                    history,
-                    stop,
-                    move |(id, source), stop| -> Result<_, ProtoError> {
+                let candidate = {
+                    let _cand_lease = if matches!(candidate.as_ref(), WireFactorSource::Gru { .. })
+                    {
+                        Some(self.lease_external(1, stop)?)
+                    } else {
+                        None
+                    };
+                    project_source(
+                        self.data,
+                        &base,
+                        &eval,
+                        &candidate,
+                        &blobs,
+                        library.as_deref(),
+                        false,
+                        stop,
+                        |signals| {
+                            EvalContext(&base).extract_dedup_panel_from_signals(signals, &eval)
+                        },
+                    )?
+                };
+                let mut gru_history = Vec::new();
+                let mut pool_history = Vec::new();
+                for (pos, (id, source)) in history.into_iter().enumerate() {
+                    if matches!(source, WireFactorSource::Gru { .. }) {
+                        gru_history.push((pos, id, source));
+                    } else {
+                        pool_history.push((pos, id, source));
+                    }
+                }
+                let mut ordered: Vec<Option<(i64, f64)>> =
+                    vec![None; gru_history.len() + pool_history.len()];
+                if !gru_history.is_empty() {
+                    let lease = self.lease_external(1, stop)?;
+                    let mut corr = DedupRankPanel::correlator();
+                    for (pos, id, source) in gru_history {
                         let mut data = sessions.open();
                         let other = project_source(
                             &mut data,
@@ -892,14 +1064,48 @@ impl KernelSession<'_> {
                             },
                         )?;
                         check_stop(stop)?;
-                        Ok((
-                            id,
-                            workers.current()(&candidate, id, &other)?.abs_mean_rank_corr,
-                        ))
-                    },
-                );
+                        ordered[pos] = Some((id, corr(&candidate, id, &other)?.abs_mean_rank_corr));
+                    }
+                    drop(lease);
+                }
+                if !pool_history.is_empty() {
+                    let workers =
+                        PairWorkers::new(self.pool, pool_history.len(), DedupRankPanel::correlator);
+                    let (rows, _) = self.pool.evaluate_cancellable(
+                        pool_history,
+                        stop,
+                        move |(pos, id, source), stop| -> Result<_, ProtoError> {
+                            let mut data = sessions.open();
+                            let other = project_source(
+                                &mut data,
+                                &base,
+                                &eval,
+                                &source,
+                                &blobs,
+                                library.as_deref(),
+                                false,
+                                stop,
+                                |signals| {
+                                    EvalContext(&base)
+                                        .extract_dedup_panel_from_signals(signals, &eval)
+                                },
+                            )?;
+                            check_stop(stop)?;
+                            Ok((
+                                pos,
+                                id,
+                                workers.current()(&candidate, id, &other)?.abs_mean_rank_corr,
+                            ))
+                        },
+                    );
+                    check_stop(stop)?;
+                    for row in rows {
+                        let (pos, id, val) = row?;
+                        ordered[pos] = Some((id, val));
+                    }
+                }
                 check_stop(stop)?;
-                EvalGruResponse::Exact(rows.into_iter().collect::<Result<_, _>>()?)
+                EvalGruResponse::Exact(ordered.into_iter().flatten().collect())
             }
             GruEvalTask::CorrPairSpill { left, right } => {
                 if !blobs.is_empty() {
@@ -921,15 +1127,6 @@ impl KernelSession<'_> {
                 for (_, source) in queries.iter().chain(targets.iter()) {
                     source.validate_combine_projection()?;
                 }
-                let has_gru = queries
-                    .iter()
-                    .chain(targets.iter())
-                    .any(|(_, s)| matches!(s, WireFactorSource::Gru { .. }));
-                let _lease = if has_gru {
-                    Some(self.lease_external(1, stop)?)
-                } else {
-                    None
-                };
                 let base = sessions
                     .open()
                     .prepare_projection_shared(&eval.signal_data_request(0, FieldSet::new())?)?;
@@ -941,26 +1138,35 @@ impl KernelSession<'_> {
                 let mut unique_sources = Vec::new();
                 for (id, source) in queries.iter().chain(targets.iter()) {
                     check_stop(stop)?;
+                    let cache_key = corr_panel_cache_key(source, &blobs)?;
                     if !seen.insert(*id) {
                         continue;
                     }
-                    // Model sources must still verify and evaluate their blobs.
-                    let origin = if let WireFactorSource::Expr { expr_toml } = source {
-                        let key = RecomputedPanelSource::new(&base.manifest_id, &base, expr_toml);
-                        if let Some(panel) = self.panel_cache.reusable(&scope, *id, &key) {
-                            panels.insert(*id, panel);
-                            continue;
-                        }
-                        Some(key)
-                    } else {
-                        None
-                    };
+                    let origin = RecomputedPanelSource::new(&base.manifest_id, &base, &cache_key);
+                    if let Some(panel) = self.panel_cache.reusable(&scope, *id, &origin) {
+                        panels.insert(*id, panel);
+                        continue;
+                    }
                     unique_sources.push((*id, source.clone(), origin));
                 }
-                let (panel_rows, _) = self.pool.evaluate_cancellable(
-                    unique_sources,
-                    stop,
-                    move |(id, source, origin), stop| -> Result<_, ProtoError> {
+                // Run GRU projections directly on the leased core and release the
+                // external lease BEFORE submitting non-GRU waves or pairwise work
+                // to ComputePool, preventing self-deadlock when external_leased
+                // fills effective_threads (worker_limit == 0).
+                let mut gru_sources = Vec::new();
+                let mut pool_sources = Vec::new();
+                for item in unique_sources {
+                    if matches!(item.1, WireFactorSource::Gru { .. }) {
+                        gru_sources.push(item);
+                    } else {
+                        pool_sources.push(item);
+                    }
+                }
+                let blobs = Arc::new(blobs);
+                if !gru_sources.is_empty() {
+                    let lease = self.lease_external(1, stop)?;
+                    for (id, source, origin) in gru_sources {
+                        check_stop(stop)?;
                         let mut data = sessions.open();
                         let panel = project_source(
                             &mut data,
@@ -975,17 +1181,57 @@ impl KernelSession<'_> {
                                 EvalContext(&base).extract_dedup_panel_from_signals(signals, &eval)
                             },
                         )?;
-                        Ok((id, panel, origin))
-                    },
-                );
-                check_stop(stop)?;
-                for row in panel_rows {
-                    let (id, panel, origin) = row?;
-                    if let Some(origin) = origin {
                         self.panel_cache
                             .insert_reusable(&scope, id, panel.clone(), origin);
+                        panels.insert(id, panel);
                     }
-                    panels.insert(id, panel);
+                    drop(lease);
+                }
+                let wave_size = self
+                    .pool
+                    .num_threads()
+                    .clamp(1, MAX_CORR_PROJECTION_CONCURRENCY);
+                let mut remaining = pool_sources.into_iter();
+                loop {
+                    let wave: Vec<_> = remaining.by_ref().take(wave_size).collect();
+                    if wave.is_empty() {
+                        break;
+                    }
+                    check_stop(stop)?;
+                    let sessions = sessions.clone();
+                    let base = base.clone();
+                    let eval = eval.clone();
+                    let blobs = blobs.clone();
+                    let library = library.clone();
+                    let (panel_rows, _) = self.pool.evaluate_cancellable(
+                        wave,
+                        stop,
+                        move |(id, source, origin), stop| -> Result<_, ProtoError> {
+                            let mut data = sessions.open();
+                            let panel = project_source(
+                                &mut data,
+                                &base,
+                                &eval,
+                                &source,
+                                &blobs,
+                                library.as_deref(),
+                                true,
+                                stop,
+                                |signals| {
+                                    EvalContext(&base)
+                                        .extract_dedup_panel_from_signals(signals, &eval)
+                                },
+                            )?;
+                            Ok((id, panel, origin))
+                        },
+                    );
+                    check_stop(stop)?;
+                    for row in panel_rows {
+                        let (id, panel, origin) = row?;
+                        self.panel_cache
+                            .insert_reusable(&scope, id, panel.clone(), origin);
+                        panels.insert(id, panel);
+                    }
                 }
                 let pairs: Vec<(i64, i64)> = if targets.is_empty() {
                     let mut out = Vec::new();

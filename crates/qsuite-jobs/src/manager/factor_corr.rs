@@ -4,8 +4,9 @@ use qsuite_eval::{EvalConfig, FingerprintConfig};
 use qsuite_factor_service::{FactorDetail, FactorKind, FactorSetStatus};
 use qsuite_storage::tasks::{TaskKind, TaskPriority, TaskStore};
 use qsuite_worker_proto::{
-    BlobRef, ComputeRequest, ComputeResponse, EvalGruRequest, EvalGruResponse, GruEvalTask,
-    SignedCorrPair, WireFactorSource,
+    BlobRef, ComputeDemandSpec, ComputeKind, ComputeRequest, ComputeResponse, EvalGruRequest,
+    EvalGruResponse, GruEvalTask, KernelBackend, OrderedItemSpec, OrderedRequestSource, ProtoError,
+    RequestStream, StreamDecision, WireFactorSource,
 };
 use rusqlite::{OptionalExtension, params};
 use std::collections::HashSet;
@@ -13,8 +14,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 const FACTOR_CORR_KIND: &str = "factor_corr";
 const MAX_CORR_FACTORS: usize = 200;
-const BLOCK_MAX_SOURCES: usize = 16;
+const BLOCK_MAX_SOURCES: usize = 4;
 const BLOCK_MAX_BLOB_BYTES: usize = 24 * 1024 * 1024;
+const BLOCK_MAX_SINGLE_BLOB_BYTES: usize = BLOCK_MAX_BLOB_BYTES / 2;
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -276,7 +278,8 @@ fn pack_blocks(
                 .map_err(|e| JobsError::Invalid(e.to_string()))?;
         let projected_bytes = cur_builder.len().saturating_add(tmp_builder.len());
         if !cur_sources.is_empty()
-            && (cur_sources.len() >= BLOCK_MAX_SOURCES || projected_bytes > BLOCK_MAX_BLOB_BYTES)
+            && (cur_sources.len() >= BLOCK_MAX_SOURCES
+                || projected_bytes > BLOCK_MAX_SINGLE_BLOB_BYTES)
         {
             blocks.push((
                 std::mem::take(&mut cur_sources),
@@ -316,6 +319,253 @@ fn rebase_source_blobs(
 
 fn pair_key(a: i64, b: i64) -> (i64, i64) {
     (a.min(b), a.max(b))
+}
+
+fn block_requires_lightgbm(sources: &[(i64, WireFactorSource)]) -> bool {
+    sources.iter().any(|(_, s)| {
+        matches!(
+            s,
+            WireFactorSource::Combine {
+                model_kind: qsuite_factor_types::combine::CombineModelKind::Lgbm,
+                ..
+            }
+        )
+    })
+}
+
+struct FactorCorrTask {
+    q_idx: usize,
+    t_idx: Option<usize>,
+    units: usize,
+    requires_lightgbm: bool,
+}
+
+fn plan_factor_corr_tasks(
+    q_blocks: &[CorrBlock],
+    t_blocks: &[CorrBlock],
+    against_set: bool,
+) -> Vec<FactorCorrTask> {
+    let mut tasks = Vec::new();
+    if !against_set {
+        // Schedule all diagonal blocks first so each worker warms its panel cache
+        // on <= BLOCK_MAX_SOURCES factors before running cross blocks.
+        for (i, (q_src, _)) in q_blocks.iter().enumerate() {
+            let n = q_src.len();
+            tasks.push(FactorCorrTask {
+                q_idx: i,
+                t_idx: None,
+                units: n.saturating_mul(n.saturating_add(1)) / 2,
+                requires_lightgbm: block_requires_lightgbm(q_src),
+            });
+        }
+        for (i, (q_src, _)) in q_blocks.iter().enumerate() {
+            let q_lgbm = block_requires_lightgbm(q_src);
+            for (j, (t_src, _)) in q_blocks.iter().enumerate().skip(i + 1) {
+                let units = q_src
+                    .iter()
+                    .flat_map(|(q_id, _)| t_src.iter().filter(move |(t_id, _)| q_id != t_id))
+                    .count();
+                if units > 0 {
+                    tasks.push(FactorCorrTask {
+                        q_idx: i,
+                        t_idx: Some(j),
+                        units,
+                        requires_lightgbm: q_lgbm || block_requires_lightgbm(t_src),
+                    });
+                }
+            }
+        }
+    } else {
+        for (qi, (q_src, _)) in q_blocks.iter().enumerate() {
+            let q_lgbm = block_requires_lightgbm(q_src);
+            for (ti, (t_src, _)) in t_blocks.iter().enumerate() {
+                let units = q_src
+                    .iter()
+                    .flat_map(|(q_id, _)| t_src.iter().filter(move |(t_id, _)| q_id != t_id))
+                    .count();
+                if units > 0 {
+                    tasks.push(FactorCorrTask {
+                        q_idx: qi,
+                        t_idx: Some(ti),
+                        units,
+                        requires_lightgbm: q_lgbm || block_requires_lightgbm(t_src),
+                    });
+                }
+            }
+        }
+    }
+    tasks
+}
+
+struct FactorCorrSource<'a> {
+    eval: &'a EvalConfig,
+    q_blocks: &'a [CorrBlock],
+    t_blocks: &'a [CorrBlock],
+    against_set: bool,
+    tasks: &'a [FactorCorrTask],
+}
+
+impl OrderedRequestSource for FactorCorrSource<'_> {
+    fn len(&self) -> usize {
+        self.tasks.len()
+    }
+
+    fn kind(&self) -> ComputeKind {
+        ComputeKind::RankCorrelation
+    }
+
+    fn deliver_out_of_order(&self) -> bool {
+        true
+    }
+
+    fn item_spec(&self, index: usize) -> OrderedItemSpec {
+        let task = &self.tasks[index];
+        OrderedItemSpec {
+            kind: self.kind(),
+            work_units: task.units.max(1),
+            max_parallelism: task.units.max(1),
+            requires_lightgbm: task.requires_lightgbm,
+            device_preference: None,
+            required_gru_backend: None,
+            required_target_abi: None,
+        }
+    }
+
+    fn build_request(&mut self, index: usize) -> std::result::Result<ComputeRequest, ProtoError> {
+        let task = &self.tasks[index];
+        let (q_src, q_blobs) = &self.q_blocks[task.q_idx];
+        let (targets, blobs) = match task.t_idx {
+            None => (Vec::new(), q_blobs.clone()),
+            Some(t_idx) => {
+                let target_blocks = if self.against_set {
+                    self.t_blocks
+                } else {
+                    self.q_blocks
+                };
+                let (t_src, t_blobs) = &target_blocks[t_idx];
+                combine_block_pair(q_src, q_blobs, t_src, t_blobs)
+                    .map_err(|e| ProtoError::Config(e.to_string()))?
+            }
+        };
+        Ok(ComputeRequest::EvalGru(EvalGruRequest {
+            eval: self.eval.clone(),
+            fp: FingerprintConfig::default(),
+            task: GruEvalTask::CorrMatrix {
+                queries: q_src.clone(),
+                targets,
+            },
+            blobs,
+        }))
+    }
+}
+
+struct CorrSupplyGuard<'a> {
+    backend: &'a mut dyn KernelBackend,
+    demand: ComputeDemandSpec,
+}
+
+impl Drop for CorrSupplyGuard<'_> {
+    fn drop(&mut self) {
+        self.backend
+            .report_supply_spec("factor_corr", self.demand.clone(), 0, 0);
+    }
+}
+
+type CorrPairsMap = HashMap<(i64, i64), (Option<f64>, usize)>;
+
+fn execute_factor_corr_blocks(
+    backend: &mut dyn KernelBackend,
+    eval: &EvalConfig,
+    q_blocks: &[CorrBlock],
+    t_blocks: &[CorrBlock],
+    against_set: bool,
+    stop: &AtomicBool,
+) -> Result<CorrPairsMap> {
+    let tasks = plan_factor_corr_tasks(q_blocks, t_blocks, against_set);
+    let mut map = HashMap::new();
+    if tasks.is_empty() {
+        return Ok(map);
+    }
+    let total_units: usize = tasks.iter().map(|t| t.units).sum::<usize>().max(1);
+    let any_lgbm = tasks.iter().any(|t| t.requires_lightgbm);
+    let max_blob_bytes = q_blocks
+        .iter()
+        .chain(t_blocks.iter())
+        .map(|(_, b)| b.len() as u64)
+        .max()
+        .unwrap_or(0);
+    let demand = ComputeDemandSpec {
+        kind: ComputeKind::RankCorrelation,
+        requires_lightgbm: any_lgbm,
+        required_gru_backend: None,
+        required_target_abi: None,
+        min_memory_mb: max_blob_bytes
+            .saturating_add(64 * 1024 * 1024)
+            .div_ceil(1024 * 1024),
+    };
+    let supply = CorrSupplyGuard {
+        backend,
+        demand: demand.clone(),
+    };
+    supply
+        .backend
+        .report_supply_spec("factor_corr", demand, total_units, total_units);
+    let mut source = FactorCorrSource {
+        eval,
+        q_blocks,
+        t_blocks,
+        against_set,
+        tasks: &tasks,
+    };
+    let mut seen = vec![false; tasks.len()];
+    supply
+        .backend
+        .execute_request_stream(
+            RequestStream::Ordered {
+                source: &mut source,
+                on_progress: None,
+            },
+            stop,
+            &mut |_, range, response| {
+                let response = response?;
+                let idx = range.start;
+                if range.len() != 1 || idx >= tasks.len() || seen[idx] {
+                    return Err(ProtoError::Invalid(
+                        "invalid or duplicate factor correlation block",
+                    ));
+                }
+                let ComputeResponse::EvalGru(out) = response else {
+                    return Err(ProtoError::Invalid(
+                        "unexpected response for factor correlation",
+                    ));
+                };
+                let EvalGruResponse::CorrPairs(pairs) = *out else {
+                    return Err(ProtoError::Invalid(
+                        "unexpected EvalGru response for CorrMatrix",
+                    ));
+                };
+                if pairs.len() != tasks[idx].units {
+                    return Err(ProtoError::Invalid(
+                        "factor correlation block pair count mismatch",
+                    ));
+                }
+                for p in pairs {
+                    map.insert(
+                        pair_key(p.left_id, p.right_id),
+                        (p.mean_rank_corr, p.overlap_days),
+                    );
+                }
+                seen[idx] = true;
+                Ok(StreamDecision::Continue)
+            },
+        )
+        .map_err(|e| JobsError::External(e.to_string()))?;
+    if !seen.into_iter().all(|done| done) {
+        return Err(JobsError::External(
+            "incomplete factor correlation stream".into(),
+        ));
+    }
+    Ok(map)
 }
 
 fn combine_block_pair(
@@ -636,78 +886,14 @@ impl JobManager {
                     drain,
                     None,
                     |backend| {
-                        let mut map = HashMap::new();
-                        let mut exec = |queries: Vec<(i64, WireFactorSource)>,
-                                        targets: Vec<(i64, WireFactorSource)>,
-                                        blobs: Vec<u8>|
-                         -> Result<Vec<SignedCorrPair>> {
-                            let req = ComputeRequest::EvalGru(EvalGruRequest {
-                                eval: spec.eval_config.clone(),
-                                fp: FingerprintConfig::default(),
-                                task: GruEvalTask::CorrMatrix { queries, targets },
-                                blobs,
-                            });
-                            let mem_mb = if let ComputeRequest::EvalGru(ref r) = req {
-                                ((r.blobs.len() as u64).saturating_add(64 * 1024 * 1024))
-                                    .div_ceil(1024 * 1024)
-                            } else {
-                                64
-                            };
-                            let demand =
-                                qsuite_worker_proto::ComputeDemandSpec::from_request(&req, mem_mb);
-                            let units = req.estimated_units().max(1);
-                            backend.report_supply_spec("factor_corr", demand.clone(), units, 1);
-                            let res = backend.execute_request(req, &stop);
-                            backend.report_supply_spec("factor_corr", demand, 0, 0);
-                            match res.map_err(|e| JobsError::External(e.to_string()))? {
-                                ComputeResponse::EvalGru(out) => match *out {
-                                    EvalGruResponse::CorrPairs(pairs) => Ok(pairs),
-                                    _ => Err(JobsError::External(
-                                        "unexpected EvalGru response for CorrMatrix".into(),
-                                    )),
-                                },
-                                _ => Err(JobsError::External(
-                                    "unexpected response for factor correlation".into(),
-                                )),
-                            }
-                        };
-                        if spec.against_set_id.is_none() {
-                            for (i, (q_src, q_blobs)) in q_blocks.iter().enumerate() {
-                                let pairs = exec(q_src.clone(), Vec::new(), q_blobs.clone())?;
-                                for p in pairs {
-                                    map.insert(
-                                        pair_key(p.left_id, p.right_id),
-                                        (p.mean_rank_corr, p.overlap_days),
-                                    );
-                                }
-                                for (t_src, t_blobs) in &q_blocks[i + 1..] {
-                                    let (rebased_t, combined) =
-                                        combine_block_pair(q_src, q_blobs, t_src, t_blobs)?;
-                                    let pairs = exec(q_src.clone(), rebased_t, combined)?;
-                                    for p in pairs {
-                                        map.insert(
-                                            pair_key(p.left_id, p.right_id),
-                                            (p.mean_rank_corr, p.overlap_days),
-                                        );
-                                    }
-                                }
-                            }
-                        } else {
-                            for (q_src, q_blobs) in &q_blocks {
-                                for (t_src, t_blobs) in &t_blocks {
-                                    let (rebased_t, combined) =
-                                        combine_block_pair(q_src, q_blobs, t_src, t_blobs)?;
-                                    let pairs = exec(q_src.clone(), rebased_t, combined)?;
-                                    for p in pairs {
-                                        map.insert(
-                                            pair_key(p.left_id, p.right_id),
-                                            (p.mean_rank_corr, p.overlap_days),
-                                        );
-                                    }
-                                }
-                            }
-                        }
-                        Ok(map)
+                        execute_factor_corr_blocks(
+                            backend,
+                            &spec.eval_config,
+                            &q_blocks,
+                            &t_blocks,
+                            spec.against_set_id.is_some(),
+                            &stop,
+                        )
                     },
                 )?;
                 let result = if spec.against_set_id.is_none() {
@@ -837,6 +1023,10 @@ impl JobManager {
         result
     }
 }
+
+#[cfg(test)]
+#[path = "factor_corr_tests.rs"]
+mod block_tests;
 
 #[cfg(test)]
 mod tests {

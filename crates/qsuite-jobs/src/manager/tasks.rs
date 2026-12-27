@@ -4,7 +4,41 @@ use qsuite_storage::{
     StorageError,
     tasks::{TaskCheckpoint, TaskKind, TaskPriority, TaskRecord, TaskStatus, TaskStore},
 };
+use qsuite_worker_proto::observe;
 use rusqlite::{OptionalExtension, Transaction, params};
+
+fn observed_task(task: &TaskRecord) -> Option<observe::Scope> {
+    (matches!(
+        task.kind,
+        TaskKind::FactorEval
+            | TaskKind::Backtest
+            | TaskKind::FactorSet
+            | TaskKind::Gru
+            | TaskKind::Combine
+            | TaskKind::SegmentEval
+    ) && observe::enabled())
+    .then(|| observe::Scope::task(task.task_id, task.run_epoch))
+}
+
+// Task IDs become available only after the submission transaction. Never
+// invent a run epoch for a queued task. Recovered tasks may have no submit.
+pub(super) fn submitted(
+    start: Option<u64>,
+    entered: Option<u64>,
+    tx: Option<u64>,
+    ids: impl IntoIterator<Item = i64>,
+) {
+    if let Some(commit) = observe::now() {
+        for task_id in ids {
+            observe::event("submit", || {
+                serde_json::json!({
+                    "task_id": task_id, "start_us": start, "blocking_enter_us": entered,
+                    "tx_start_us": tx, "commit_us": commit,
+                })
+            });
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -782,7 +816,9 @@ impl TaskExecutor for BacktestExecutor {
                 })
                 .await?;
             }
-            ctx.manager.run_backtest(id, &mut shutdown).await
+            ctx.manager
+                .run_backtest(id, ctx.task.run_epoch, &mut shutdown)
+                .await
         }
         .await;
         outcome_from(&ctx, res)
@@ -1243,7 +1279,8 @@ impl TaskManager {
         })
     }
     fn claim(&self) -> Result<Option<ClaimedTask>> {
-        let _claim_guard = self.inner.claim_guard.lock().unwrap();
+        let claim_start = observe::now();
+        let claim_guard = self.inner.claim_guard.lock().unwrap();
         let runtime = self.inner.runtime.read().unwrap();
         let claimed = self.db_pool().write_tx(|tx| {
             reconcile_seed_curation_prereqs_in(tx)?;
@@ -1256,12 +1293,26 @@ impl TaskManager {
         let Some(task) = claimed else {
             return Ok(None);
         };
+        let commit = claim_start.map(|_| std::time::Instant::now());
         let (send, rx) = watch::channel(ControlSignal::Run);
         self.inner
             .active
             .lock()
             .unwrap()
             .insert(task.task_id, send.clone());
+        // Claim and registration must remain indivisible to inactive cancellation.
+        drop(runtime);
+        drop(claim_guard);
+        if let Some(scope) = observed_task(&task) {
+            observe::event("claim", || {
+                serde_json::json!({
+                    "scope":scope, "kind":task.kind, "start_us":claim_start,
+                    "commit_us":commit.and_then(observe::offset),
+                    "enqueued_utc_us":chrono::DateTime::parse_from_rfc3339(&task.enqueued_at)
+                        .ok().map(|t|t.timestamp_micros())
+                })
+            });
+        }
         Ok(Some(ClaimedTask { task, send, rx }))
     }
     pub(super) fn wake_tasks(&self) -> Option<tokio::task::JoinHandle<()>> {
@@ -1332,6 +1383,7 @@ impl TaskManager {
                     inner: self.inner.clone(),
                     store: self.store.scoped(id, task.run_epoch),
                     control: Some(rx),
+                    observation_claim: Some((id, task.run_epoch)),
                 };
                 let ctx = TaskContext {
                     task: task.clone(),
@@ -1341,10 +1393,23 @@ impl TaskManager {
                 let manager = self.clone();
                 tasks.spawn(async move {
                     let start = Instant::now();
-                    let outcome = tokio::spawn(async move { ctx.execute().await })
-                        .await
-                        .unwrap_or_else(|e| TaskOutcome::Failed(e.to_string()));
+                    let scope = observed_task(&task);
+                    let outcome = tokio::spawn(async move {
+                        if let Some(s) = scope {
+                            s.mark("execute");
+                        }
+                        let outcome = ctx.execute().await;
+                        if let Some(s) = scope {
+                            s.mark("execute_return");
+                        }
+                        outcome
+                    })
+                    .await
+                    .unwrap_or_else(|e| TaskOutcome::Failed(e.to_string()));
                     let elapsed = start.elapsed().as_millis() as i64;
+                    if let Some(s) = scope {
+                        s.mark("finish_queued");
+                    }
                     if let Err(e) = manager
                         .blocking(move |m| m.finish(&task, outcome, elapsed))
                         .await
@@ -1405,12 +1470,19 @@ impl TaskManager {
     }
     fn finish(&self, task: &TaskRecord, outcome: TaskOutcome, elapsed: i64) -> Result<()> {
         let id = task.task_id;
+        let scope = observed_task(task);
+        if let Some(s) = scope {
+            s.mark("finish_enter");
+        }
         self.inner.cluster.end_epoch(id, task.run_epoch);
-        self.db_pool().write_tx(|tx| {
+        let start = scope.and_then(|_| observe::now());
+        let mut terminal = None;
+        let result = self.db_pool().write_tx(|tx| {
             let row = current(tx, id)?;
             if row.run_epoch != task.run_epoch {
                 return Err(conflict(id));
             }
+            terminal = Some(row.status);
             tx.execute(
                 "UPDATE task_stats SET total_wall_ms=total_wall_ms+? WHERE task_id=?",
                 [elapsed, id],
@@ -1428,6 +1500,7 @@ impl TaskManager {
                              updated_at=?1 WHERE task_id=?2 AND state_version=?3",
                             params![now(), id, row.state_version],
                         )?;
+                        terminal = Some(Queued);
                         return Ok(());
                     }
                     TaskOutcome::Interrupted => return Ok(()),
@@ -1444,6 +1517,7 @@ impl TaskManager {
             };
             let stamp = now();
             TaskStore::transition_task_state_in(tx, id, row.state_version, next, &stamp)?;
+            terminal = Some(next);
             if matches!(next, Completed | Failed | Cancelled) {
                 tx.execute("DELETE FROM task_resource_waits WHERE task_id=?", [id])?;
             }
@@ -1472,7 +1546,14 @@ impl TaskManager {
                 _ => {}
             }
             Ok(())
-        })
+        });
+        if let Some(scope) = scope {
+            observe::event("finish", || {
+                serde_json::json!({"scope":scope,"kind":task.kind,
+                "tx_start_us":start,"committed":result.is_ok(),"status":result.as_ref().ok().and(terminal),"elapsed_ms":elapsed})
+            });
+        }
+        result
     }
 }
 impl TaskContext {
@@ -1810,6 +1891,7 @@ impl TaskManager {
         if op_id.trim().is_empty() {
             return Err(JobsError::Invalid("op_id required".into()));
         }
+        let combine_dates = self.combine_retry_dates(actor, id)?;
         let (record, snap) = self.db_pool().write_tx(|tx|{
             let old=current(tx,id)?;
             if !actor.can_cancel_task(old.kind, old.submitted_by.as_deref()) {
@@ -1906,6 +1988,11 @@ impl TaskManager {
             {
                 return Err(conflict(id));
             }
+            let original_combine_name = if old.kind == TaskKind::Combine {
+                FactorService::prepare_combine_retry_in(tx, id, combine_dates.as_deref())?
+            } else {
+                None
+            };
             let stamp = now();
             let new = TaskStore::create_task_with_submitter_in(
                 tx,
@@ -1979,14 +2066,13 @@ impl TaskManager {
                     SELECT ?1,study_id,segment_seq,options_json FROM study_seed_runs WHERE task_id=?3")
                 }
                 TaskKind::Combine=>{
-                    let orig_name = FactorService::prepare_combine_retry_in(tx, id)?;
-                    let resolved_name=match orig_name.as_deref(){
+                    let resolved_name=match original_combine_name.as_deref(){
                         Some(name)=>Some(resolve_retry_name(tx,name,|db,candidate|{
                             Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM factors WHERE name=?1) OR EXISTS(SELECT 1 FROM study_combine_runs r JOIN tasks t ON t.task_id=r.task_id WHERE r.target_name=?1 AND t.status IN ('queued','running','pausing','paused'))",[candidate],|r|r.get(0))?)
                         })?),
                         None=>None,
                     };
-                    if let (Some(orig),Some(next))=(orig_name.as_deref(),resolved_name.as_deref()) && orig!=next {
+                    if let (Some(orig),Some(next))=(original_combine_name.as_deref(),resolved_name.as_deref()) && orig!=next {
                         tx.execute("UPDATE tasks SET title=?1 WHERE task_id=?2",params![old.title.replace(orig,next),new])?;
                     }
                     tx.execute("UPDATE tasks SET progress_unit='折' WHERE task_id=?",[new])?;

@@ -7,7 +7,7 @@ mod tests;
 
 use super::batch::Input;
 use super::*;
-use crate::{Capacity, DemandSlice};
+use crate::{Capacity, DemandSlice, HostRelease};
 use qsuite_storage::{
     sqlite::SqlitePool,
     tasks::{ComputeCostStat, TaskPriority, TaskStore},
@@ -17,17 +17,36 @@ use std::{ops::Range, time::Instant};
 const VERSION: i64 = 3;
 const PER_TASK: usize = 8;
 pub(super) const MAX_EXACT_WAVES: usize = 6;
+pub(super) const MAX_EXECUTION_TIMEOUTS: u32 = 3;
+pub(super) const MAX_TRANSIENT_FAILURES: u32 = 3;
+pub(super) const MAX_DISCONNECT_FAILURES: u32 = 4;
+const RANK_CORR_BASE_DEADLINE_SECS: f64 = 300.0;
+const RANK_CORR_MAX_DEADLINE_SECS: f64 = 1800.0;
 const GLOBAL: usize = 128;
 const TASK_BYTES: usize = 4 * MAX_MESSAGE_BYTES;
 pub(super) const STREAM_BUFFER_WATERMARK: usize = TASK_BYTES / 2;
 const GLOBAL_BYTES: usize = 16 * MAX_MESSAGE_BYTES;
 const WINDOW: f64 = 10.;
 
+#[derive(Clone, Debug, Default)]
+pub struct HostBudgetSnapshot {
+    pub effective_safe_mb: u64,
+    pub idle_mem_limit_mb: u64,
+    pub resident_mem_mb: u64,
+    pub reclaimable_cache_mb: u64,
+    pub memory_pressure: bool,
+    pub releases: Vec<HostRelease>,
+}
+
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct SchedulerDemandSnapshot {
     pub work: Vec<DemandSlice>,
     #[serde(skip)]
     pub releases: HashMap<u64, Vec<(usize, f64)>>,
+    #[serde(skip)]
+    pub host_budgets: HashMap<u64, HostBudgetSnapshot>,
+    #[serde(skip)]
+    pub starvation_threshold_secs: f64,
     pub unassigned: f64,
     pub worker_queued: f64,
     pub in_flight_remaining: f64,
@@ -44,7 +63,29 @@ pub struct SchedulerDemandSnapshot {
 }
 impl SchedulerDemandSnapshot {
     pub fn scalable_core_secs(&self) -> f64 {
-        self.unassigned + self.worker_queued + self.in_flight_remaining + self.forecast_core_secs
+        self.unassigned
+            + self.worker_queued
+            + self.in_flight_remaining
+            + self.memory_wait_core_secs
+            + self.forecast_core_secs
+    }
+
+    pub fn has_in_flight_for(&self, worker_id: u64) -> bool {
+        self.work
+            .iter()
+            .any(|w| w.in_flight && w.host_worker_id == Some(worker_id))
+            || self
+                .host_budgets
+                .get(&worker_id)
+                .is_some_and(|b| !b.releases.is_empty())
+    }
+
+    pub fn effective_starvation_threshold_secs(&self) -> f64 {
+        if self.starvation_threshold_secs > 0. {
+            self.starvation_threshold_secs
+        } else {
+            30.
+        }
     }
 }
 
@@ -131,6 +172,52 @@ const MIN_BACKTEST_EMA_DAYS: u64 = 60;
 const BACKTEST_OUTLIER_FACTOR: f64 = 4.0;
 const COMBINE_FEATURE_PREP_THREADS: usize = 16; // Matches qsuite_combine::MAX_FEATURE_THREADS.
 const MAX_COMBINE_EFT_THREADS_PER_UNIT: usize = 4;
+
+fn count_corr_model_sources(task: &GruEvalTask) -> (usize, bool) {
+    match task {
+        GruEvalTask::CorrMatrix { queries, targets } => {
+            let mut seen = HashSet::new();
+            let mut models = 0usize;
+            for (id, src) in queries.iter().chain(targets.iter()) {
+                if seen.insert(*id)
+                    && matches!(
+                        src,
+                        WireFactorSource::Combine { .. } | WireFactorSource::Gru { .. }
+                    )
+                {
+                    models += 1;
+                }
+            }
+            (models, false)
+        }
+        GruEvalTask::CorrPairSpill { .. } => (0, true),
+        _ => (0, false),
+    }
+}
+
+fn rank_correlation_min_deadline_secs(b: &ComputeBatch, chunk: &Chunk) -> f64 {
+    b.input
+        .with_request(chunk.range.start, |req| {
+            let ComputeRequest::EvalGru(eval) = req else {
+                return RANK_CORR_BASE_DEADLINE_SECS;
+            };
+            let days = b.market.days(eval);
+            let day_scale = (days / 500) as f64;
+            let (model_sources, is_spill) = if let Some(plan) = b.matrices.get(&chunk.range.start) {
+                match plan.projected(req) {
+                    Ok((proj, _)) => count_corr_model_sources(&proj.task),
+                    Err(_) => count_corr_model_sources(&eval.task),
+                }
+            } else {
+                count_corr_model_sources(&eval.task)
+            };
+            let extra =
+                (model_sources as f64) * 120.0 + day_scale * if is_spill { 60.0 } else { 30.0 };
+            (RANK_CORR_BASE_DEADLINE_SECS + extra)
+                .clamp(RANK_CORR_BASE_DEADLINE_SECS, RANK_CORR_MAX_DEADLINE_SECS)
+        })
+        .unwrap_or(RANK_CORR_BASE_DEADLINE_SECS)
+}
 
 fn combine_eft_parallelism(req: &ComputeRequest, threads: usize) -> Option<usize> {
     let (folds, seeds, features, explicit_lgbm_threads, is_linear) = match req {
@@ -361,7 +448,6 @@ pub(super) struct Chunk {
     pub chunk_id: u64,
     pub range: Range<usize>,
     pub estimate: f64,
-    pub failures: u32,
     pub retry_at: Instant,
     pub memory_retry: bool,
     pub min_memory_mb: u64,
@@ -424,7 +510,6 @@ impl Chunk {
         self.min_memory_mb = 0;
         self.min_scratch_bytes = 0;
         self.busy_retries = 0;
-        self.failures = 0;
         self.retry_at = Instant::now();
         self.avoid = None;
         self.memory_retry = false;
@@ -432,6 +517,7 @@ impl Chunk {
 }
 
 pub(super) struct ComputeBatch {
+    pub scan: Option<Arc<observation::Scan>>,
     pub prefetch: bool,
     pub streaming: bool,
     pub backpressure_paused: bool,
@@ -458,8 +544,26 @@ pub(super) struct ComputeBatch {
     pub explicit_demand: Option<ResourceDemand>,
     pub market: correlation::MarketShape,
     pub matrices: HashMap<usize, correlation::Plan>,
+    pub timeout_failures: HashMap<usize, u32>,
+    pub transient_failures: HashMap<usize, u32>,
+    pub disconnect_failures: HashMap<usize, u32>,
 }
 impl ComputeBatch {
+    pub fn record_timeout(&mut self, item_key: usize) -> u32 {
+        let count = self.timeout_failures.entry(item_key).or_insert(0);
+        *count = count.saturating_add(1);
+        *count
+    }
+    pub fn record_transient_failure(&mut self, item_key: usize) -> u32 {
+        let count = self.transient_failures.entry(item_key).or_insert(0);
+        *count = count.saturating_add(1);
+        *count
+    }
+    pub fn record_disconnect_failure(&mut self, item_key: usize) -> u32 {
+        let count = self.disconnect_failures.entry(item_key).or_insert(0);
+        *count = count.saturating_add(1);
+        *count
+    }
     fn spilling(&self, idx: usize) -> bool {
         self.matrices
             .get(&idx)
@@ -468,9 +572,9 @@ impl ComputeBatch {
     pub fn pending(&self) -> bool {
         self.cursor < self.input.ordered_enqueued() || !self.retries.is_empty()
     }
-    fn can_advance_cursor(&self) -> bool {
+    fn can_advance_cursor(&self, enqueued: usize) -> bool {
         let at_head = self.input.is_ordered() && self.cursor == self.delivered;
-        self.cursor < self.input.ordered_enqueued()
+        self.cursor < enqueued
             && (at_head || !self.streaming || self.buffered_result_bytes < STREAM_BUFFER_WATERMARK)
     }
     fn retry(&self, now: Instant) -> Option<usize> {
@@ -518,6 +622,7 @@ impl ComputeBatch {
 }
 #[derive(Clone)]
 pub(super) struct Attempt {
+    pub observed_grant: Option<Instant>,
     pub batch_id: u64,
     pub kind: ComputeKind,
     pub cost_bucket: CostBucket,
@@ -858,13 +963,24 @@ fn demand_for_batch(
     safe_limit_bytes: u64,
 ) -> Result<ResourceDemand, ProtoError> {
     let min_scratch = chunk.map_or(0, |c| c.min_scratch_bytes);
+    let idx = chunk.map_or(batch.cursor, |c| c.range.start);
+    demand_for_batch_at(batch, idx, min_scratch, sec_hint, threads, safe_limit_bytes)
+}
+
+fn demand_for_batch_at(
+    batch: &ComputeBatch,
+    idx: usize,
+    min_scratch: u64,
+    sec_hint: usize,
+    threads: usize,
+    safe_limit_bytes: u64,
+) -> Result<ResourceDemand, ProtoError> {
     if let Some(d) = batch.explicit_demand {
         return Ok(ResourceDemand {
             scratch_bytes: d.scratch_bytes.max(min_scratch),
             ..d
         });
     }
-    let idx = chunk.map_or(batch.cursor, |c| c.range.start);
     let sec = if batch.market.securities == 0 {
         sec_hint
     } else {
@@ -1531,6 +1647,9 @@ impl ComputeScheduler {
         true
     }
     pub fn fits(&self, task: WorkloadId, bytes: usize, new: bool) -> bool {
+        self.rejection(task, bytes, new).is_none()
+    }
+    pub fn rejection(&self, task: WorkloadId, bytes: usize, new: bool) -> Option<&'static str> {
         let mut total = bytes;
         let mut own = bytes;
         let mut count = 0;
@@ -1548,9 +1667,13 @@ impl ComputeScheduler {
                 }
             }
         }
-        total <= GLOBAL_BYTES
-            && own <= TASK_BYTES
-            && (!new || (count < PER_TASK && self.batches.len() < GLOBAL))
+        if total > GLOBAL_BYTES || own > TASK_BYTES {
+            Some("bytes")
+        } else if new && (count >= PER_TASK || self.batches.len() >= GLOBAL) {
+            Some("batches")
+        } else {
+            None
+        }
     }
     pub fn debit_forecast_item(
         &mut self,
@@ -1765,7 +1888,7 @@ impl ComputeScheduler {
         for (_, bid) in starving {
             let b = &self.batches[&bid];
             let retry = b.retry(now);
-            if retry.is_none() && !b.can_advance_cursor() {
+            if retry.is_none() && !b.can_advance_cursor(b.input.ordered_enqueued()) {
                 continue;
             }
             let c = retry.map(|i| &b.retries[i]);
@@ -1828,19 +1951,38 @@ impl ComputeScheduler {
             refs.into_iter().map(|b| b.batch_id).collect()
         };
         let cloud_enabled = self.cloud_enabled;
+        let mut traced_choice = false;
         for bid in batch_ids.drain(..) {
             let b = &self.batches[&bid];
+            if let Some(s) = &b.scan {
+                s.first.get_or_init(Instant::now);
+            }
             if b.backpressure_paused || b.hard_error.is_some() {
                 continue;
             }
             let flow_key = b.task_id.flow_key();
             if choices.contains_key(&flow_key) {
+                if let Some(s) = &b.scan {
+                    s.same.fetch_add(1, Ordering::Relaxed);
+                }
                 continue;
             }
             let retry = b.retry(now);
             let is_ordered = b.input.is_ordered();
-            if retry.is_none() && !b.can_advance_cursor() {
-                continue;
+            if retry.is_none() {
+                let enqueued = b.input.ordered_enqueued();
+                if !b.can_advance_cursor(enqueued) {
+                    // retry(None) already established that no retry is due.
+                    // Reuse the cursor check's queue snapshot under this lock.
+                    if let Some(s) = &b.scan
+                        && b.active.is_empty()
+                        && !b.retries.is_empty()
+                        && b.cursor >= enqueued
+                    {
+                        s.backoff.fetch_add(1, Ordering::Relaxed);
+                    }
+                    continue;
+                }
             }
             let c = retry.map(|i| &b.retries[i]);
             let ordered_spec = is_ordered
@@ -1954,6 +2096,14 @@ impl ComputeScheduler {
                 })
                 .collect();
             if candidates.is_empty() {
+                if let Some(s) = &b.scan {
+                    let counter = if eligible_ids.is_empty() {
+                        &s.empty
+                    } else {
+                        &s.busy
+                    };
+                    counter.fetch_add(1, Ordering::Relaxed);
+                }
                 if !eligible_budgets.is_empty() {
                     let demand = eligible_budgets
                         .iter()
@@ -2308,6 +2458,10 @@ impl ComputeScheduler {
                         continue;
                     }
                 }
+                if let Some(s) = &b.scan {
+                    traced_choice = true;
+                    s.candidate.get_or_init(Instant::now);
+                }
                 choices.insert(flow_key, choice);
             }
         }
@@ -2329,7 +2483,7 @@ impl ComputeScheduler {
         Ok(choices
             .into_iter()
             .min_by(|(a, x), (b, y)| {
-                self.flows[a]
+                let order = self.flows[a]
                     .service
                     .total_cmp(&self.flows[b].service)
                     .then_with(|| {
@@ -2337,7 +2491,12 @@ impl ComputeScheduler {
                             .submitted_at
                             .cmp(&self.batches[&y.batch].submitted_at)
                     })
-                    .then(x.batch.cmp(&y.batch))
+                    .then(x.batch.cmp(&y.batch));
+                let loser = if order.is_gt() { x } else { y };
+                if traced_choice && let Some(s) = &self.batches[&loser.batch].scan {
+                    s.cross.fetch_add(1, Ordering::Relaxed);
+                }
+                order
             })
             .map(|(_, c)| c))
     }
@@ -2363,7 +2522,6 @@ impl ComputeScheduler {
                 chunk_id: start as u64,
                 range: start..choice.end,
                 estimate: choice.estimate,
-                failures: 0,
                 retry_at: now,
                 memory_retry: false,
                 min_memory_mb: 0,
@@ -2506,23 +2664,31 @@ impl ComputeScheduler {
             occupancy,
             report_seq: n.telemetry.report_seq,
         };
-        let min_deadline = match item_kind {
-            ComputeKind::RunGruTrain => 7200.,
+        let (min_deadline, max_deadline) = match item_kind {
+            ComputeKind::RunGruTrain => (7200., 86400.),
             ComputeKind::RunCombine
             | ComputeKind::RunBacktest
             | ComputeKind::ExportFactorScores
-            | ComputeKind::MarketStats => 3600.,
-            _ => 300.,
+            | ComputeKind::MarketStats => (3600., 86400.),
+            ComputeKind::RankCorrelation => (
+                rank_correlation_min_deadline_secs(b, &chunk),
+                RANK_CORR_MAX_DEADLINE_SECS,
+            ),
+            _ => (300., 86400.),
         };
-        let deadline = now
-            + Duration::from_secs_f64(
-                (chunk.estimate * 10. / threads.max(1) as f64).clamp(min_deadline, 86400.),
-            );
+        let raw_deadline_secs = chunk.estimate * 10. / threads.max(1) as f64;
+        let bounded_deadline_secs = if raw_deadline_secs.is_finite() {
+            raw_deadline_secs.clamp(min_deadline, max_deadline)
+        } else {
+            min_deadline
+        };
+        let deadline = now + Duration::from_secs_f64(bounded_deadline_secs);
         let cost_bucket = b
             .input
             .with_request(chunk.range.start, |req| CostBucket::from(req))
             .unwrap_or_else(|| item_kind.into());
         let attempt = Attempt {
+            observed_grant: None,
             batch_id: b.batch_id,
             kind: item_kind,
             cost_bucket,
@@ -2607,8 +2773,48 @@ impl ComputeScheduler {
         now: Instant,
     ) -> SchedulerDemandSnapshot {
         let mut s = self.stats.clone();
+        s.starvation_threshold_secs = self.starvation_threshold.as_secs_f64();
+        // Collect nominal requested memory for every active attempt across all batches
+        // (both Shared and non-Shared Serial/Exclusive/CpuTraining) so per-host budgets
+        // align strictly with `node_budget` / `allocate()` without ever inflating above
+        // telemetry `reserved` or returning constant `used` when individual attempts finish.
+        let mut attempt_req_mb: HashMap<(u64, u64), u64> = HashMap::new();
+        let mut live_shared_reqs: HashMap<u64, Vec<(u64, u64)>> = HashMap::new();
+        for b in self.batches.values() {
+            const MIN_POSITIVE_LIMIT_BYTES: u64 = 1;
+            let base_mem_mb = demand_for_batch(
+                b,
+                None,
+                self.security_count_hint,
+                1,
+                MIN_POSITIVE_LIMIT_BYTES,
+            )
+            .unwrap_or_default()
+            .memory_mb;
+            for a in b.active.values() {
+                let Some(n) = nodes.get(&a.worker) else {
+                    continue;
+                };
+                let Some(p) = n.pending.get(&a.req_id) else {
+                    continue;
+                };
+                let req_mb = a.chunk.min_memory_mb.max(a.requested_mb).max(base_mem_mb);
+                attempt_req_mb.insert((a.worker, a.req_id), req_mb);
+                if a.load.occupancy == Occupancy::Shared && !p.reply.is_closed() {
+                    let (_, running, waiting) = a.load.remaining(n, a.req_id);
+                    if running && !waiting {
+                        live_shared_reqs
+                            .entry(a.worker)
+                            .or_default()
+                            .push((a.req_id, req_mb));
+                    }
+                }
+            }
+        }
+        let mut attempt_releasable_mb: HashMap<(u64, u64), u64> = HashMap::new();
         for (&id, n) in nodes {
-            if !n.active() || (!local && !n.remote()) {
+            let active = n.active();
+            if (!active && n.pending.is_empty()) || (!local && !n.remote()) {
                 continue;
             }
             // A CPU training request can receive a partial lease alongside
@@ -2631,22 +2837,162 @@ impl ComputeScheduler {
             }
             fixed.sort_unstable_by_key(|&(training, req, ..)| (training, req));
             let mut free = n.effective_threads();
+            let mut fixed_slots: Vec<(u64, usize, f64, u64)> = Vec::new();
             for (_, req, load, remaining) in fixed {
                 if free == 0 {
                     break;
                 }
                 let reserved = load.reservation(n, req).min(free);
                 free -= reserved;
-                s.releases
-                    .entry(id)
-                    .or_default()
-                    .push((reserved, remaining / load.threads.max(1) as f64));
-                if load.occupancy == Occupancy::Serial {
-                    s.serial_threads += 1;
+                let ready_secs = remaining / load.threads.max(1) as f64;
+                let req_mb = attempt_req_mb.get(&(id, req)).copied().unwrap_or(0);
+                fixed_slots.push((req, reserved, ready_secs, req_mb));
+                if active {
+                    s.releases
+                        .entry(id)
+                        .or_default()
+                        .push((reserved, ready_secs));
+                    if load.occupancy == Occupancy::Serial {
+                        s.serial_threads += 1;
+                    }
                 }
             }
-            s.available_threads += free;
+            if active {
+                s.available_threads += free;
+            }
+
+            let t = &n.telemetry;
+            let effective_safe_mb = if t.memory_safe_limit_mb > 0 {
+                t.memory_safe_limit_mb.min(n.hello.memory_limit_mb)
+            } else {
+                n.hello.memory_limit_mb
+            };
+            let idle_mem_limit_mb = effective_safe_mb.saturating_sub(t.non_reclaimable_baseline_mb);
+            let unacked_mem_mb: u64 = self
+                .leases
+                .values()
+                .filter(|l| {
+                    l.worker_id == id
+                        && l.session_id == n.hello.session_id
+                        && (l.report_seq_at_grant >= t.report_seq || l.cancelled)
+                })
+                .fold(0u64, |acc, l| acc.saturating_add(l.memory_mb));
+            let used_mb = t.memory_used_mb;
+            let raw_total_reserved_mb = t.memory_reserved_mb.saturating_add(unacked_mem_mb);
+            let memory_pressure = t.memory_pressure || t.wait_reason.as_deref() == Some("memory");
+
+            let mut running_reqs: Vec<(u64, u64)> =
+                live_shared_reqs.remove(&id).unwrap_or_default();
+            let mut tracked_req_ids: HashSet<u64> =
+                running_reqs.iter().map(|&(req, _)| req).collect();
+            for &(req, _, _, req_mb) in &fixed_slots {
+                tracked_req_ids.insert(req);
+                if req_mb > 0 {
+                    running_reqs.push((req, req_mb));
+                }
+            }
+            // Align with `node_budget()`: reclaimable_cache_mb can only be reclaimed once
+            // all tracked attempts complete AND there are no untracked pending replies or
+            // persistent unacked/cancelled leases keeping the host non-idle.
+            let has_untracked_pending = n.pending.keys().any(|req| !tracked_req_ids.contains(req));
+            let has_persistent_unacked_lease = self.leases.values().any(|l| {
+                l.worker_id == id
+                    && l.session_id == n.hello.session_id
+                    && l.memory_mb > 0
+                    && (l.cancelled
+                        || (l.report_seq_at_grant >= t.report_seq
+                            && !tracked_req_ids.contains(&l.req_id)))
+            });
+            let reclaimable_cache_mb = if !has_untracked_pending && !has_persistent_unacked_lease {
+                t.reclaimable_cache_mb.min(t.memory_used_mb)
+            } else {
+                0
+            };
+            running_reqs.sort_unstable_by_key(|&(req, _)| req);
+            let sum_req_mb: u64 = running_reqs
+                .iter()
+                .fold(0u64, |acc, &(_, m)| acc.saturating_add(m));
+
+            let resident_mem_mb = if sum_req_mb == 0 {
+                used_mb.saturating_add(raw_total_reserved_mb)
+            } else if t.report_seq == 0 && raw_total_reserved_mb == 0 {
+                for &(req, req_mb) in &running_reqs {
+                    attempt_releasable_mb.insert((id, req), req_mb);
+                }
+                used_mb
+            } else if raw_total_reserved_mb >= sum_req_mb {
+                for &(req, req_mb) in &running_reqs {
+                    attempt_releasable_mb.insert((id, req), req_mb);
+                }
+                let unattributed_reserved = raw_total_reserved_mb - sum_req_mb;
+                used_mb.saturating_add(unattributed_reserved)
+            } else {
+                // Node telemetry reports less reserved memory than the sum of nominal
+                // requests: scale each running attempt down proportionally so the sum
+                // matches `raw_total_reserved_mb` exactly (never inflating past real reserved).
+                let total_u128 = raw_total_reserved_mb as u128;
+                let sum_u128 = sum_req_mb as u128;
+                let mut scaled: Vec<(u64, u64, u128)> = running_reqs
+                    .iter()
+                    .map(|&(req, req_mb)| {
+                        let num = req_mb as u128 * total_u128;
+                        (req, (num / sum_u128) as u64, num % sum_u128)
+                    })
+                    .collect();
+                let assigned: u64 = scaled
+                    .iter()
+                    .fold(0u64, |acc, &(_, v, _)| acc.saturating_add(v));
+                let mut leftover = raw_total_reserved_mb.saturating_sub(assigned);
+                scaled.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
+                for item in &mut scaled {
+                    if leftover == 0 {
+                        break;
+                    }
+                    item.1 += 1;
+                    leftover -= 1;
+                }
+                for (req, val, _) in scaled {
+                    attempt_releasable_mb.insert((id, req), val);
+                }
+                used_mb
+            };
+
+            let host_releases = fixed_slots
+                .into_iter()
+                .map(|(req, threads, ready_secs, _)| HostRelease {
+                    threads,
+                    ready_secs,
+                    reserved_mem_mb: attempt_releasable_mb.get(&(id, req)).copied().unwrap_or(0),
+                })
+                .collect();
+            s.host_budgets.insert(
+                id,
+                HostBudgetSnapshot {
+                    effective_safe_mb,
+                    idle_mem_limit_mb,
+                    resident_mem_mb,
+                    reclaimable_cache_mb,
+                    memory_pressure,
+                    releases: host_releases,
+                },
+            );
         }
+        let active_nodes: Vec<(u64, usize, u64)> = nodes
+            .iter()
+            .filter(|(_, n)| n.active() && (local || n.remote()))
+            .map(|(&id, n)| {
+                (
+                    id,
+                    n.hello.compute_threads.max(1),
+                    n.hello.static_safe_limit_bytes(),
+                )
+            })
+            .collect();
+        let default_threads = active_nodes
+            .iter()
+            .map(|&(_, threads, _)| threads)
+            .min()
+            .unwrap_or(1);
         for b in self.batches.values() {
             let is_ordered = b.input.is_ordered();
             let batch_kind = b.input.kind();
@@ -2689,76 +3035,297 @@ impl ComputeScheduler {
                 || b.input.payload.requires_lightgbm(),
                 |s| s.requires_lightgbm,
             );
-            // Forecast the minimum across possible workers. The smallest positive
-            // budget selects the adaptive spill floor (zero selects the legacy cap).
+            // Align per-item admission memory with `ComputeScheduler::budgets()`
+            // (`node.hello.compute_threads.max(1)` + `static_safe_limit_bytes` for training).
             const MIN_POSITIVE_LIMIT_BYTES: u64 = 1;
-            let base_mem_mb = demand_for_batch(
-                b,
-                None,
-                self.security_count_hint,
-                1,
-                MIN_POSITIVE_LIMIT_BYTES,
-            )
-            .unwrap_or_default()
-            .memory_mb;
-            let slice = |core_secs, parallelism: usize, min_memory_mb: u64| DemandSlice {
+            let training = b.input.kind() == ComputeKind::RunCombine && b.explicit_demand.is_none();
+            let shortage_mem_mb = b.shortage.map_or(0, |d| d.memory_mb);
+            let item_mem_profile = |idx: usize, apply_shortage: bool| -> (u64, Vec<(u64, u64)>) {
+                let extra = if apply_shortage { shortage_mem_mb } else { 0 };
+                let default_mem = demand_for_batch_at(
+                    b,
+                    idx,
+                    0,
+                    self.security_count_hint,
+                    default_threads,
+                    MIN_POSITIVE_LIMIT_BYTES,
+                )
+                .unwrap_or_default()
+                .memory_mb
+                .max(extra);
+                let mut host_mem_mb = Vec::new();
+                for &(wid, threads, safe) in &active_nodes {
+                    let host_safe = if training { safe } else { 0 };
+                    let mem = demand_for_batch_at(
+                        b,
+                        idx,
+                        0,
+                        self.security_count_hint,
+                        threads,
+                        host_safe,
+                    )
+                    .unwrap_or_default()
+                    .memory_mb
+                    .max(extra);
+                    if mem != default_mem {
+                        host_mem_mb.push((wid, mem));
+                    }
+                }
+                (default_mem, host_mem_mb)
+            };
+            let wait_secs = |since: Instant| {
+                let secs = now.saturating_duration_since(since).as_secs_f64();
+                if secs >= 1. { secs } else { 0. }
+            };
+            let batch_wait_secs = b.wait_started_at.map(wait_secs).unwrap_or_else(|| {
+                if b.active.is_empty() {
+                    wait_secs(b.submitted_at)
+                } else {
+                    0.
+                }
+            });
+            let slice = |core_secs,
+                         parallelism: usize,
+                         min_memory_mb: u64,
+                         host_mem_mb: Vec<(u64, u64)>,
+                         queue_wait_secs: f64,
+                         in_flight: bool,
+                         host_worker_id: Option<u64>,
+                         single_host: bool| DemandSlice {
                 task_id: b.task_id.task_id(),
                 kind: batch_kind,
                 lightgbm: requires_lightgbm,
                 required_gru_backend,
                 required_target_abi: required_target_abi.clone(),
-                min_memory_mb: min_memory_mb.max(base_mem_mb),
+                min_memory_mb,
                 core_secs,
                 parallelism: parallelism.max(1),
                 source: crate::DemandSource::Actual,
                 stage: None,
+                queue_wait_secs,
+                in_flight,
+                host_worker_id,
+                batch_id: Some(b.batch_id),
+                single_host,
+                host_mem_mb,
+                chunked: None,
+                ordered_runs: Vec::new(),
             };
             let enqueued = b.input.ordered_enqueued();
-            if b.cursor < enqueued {
-                let open_gru_units = gru_batch_units(b);
-                let units = open_gru_units.unwrap_or_else(|| b.input.units(b.cursor..enqueued));
-                let w = units as f64 * self.unit(batch_kind);
-                s.unassigned += w;
-                let limit = if b.input.is_ordered() {
-                    (b.cursor..enqueued)
-                        .map(|idx| {
-                            b.input
-                                .ordered_spec(idx)
-                                .map_or(1, |spec| spec.max_parallelism.max(1))
-                        })
-                        .sum::<usize>()
-                } else if b.input.len() > 1 {
-                    enqueued - b.cursor
-                } else {
-                    units
-                };
-                let open_cpu_gru = open_gru_units.is_some()
-                    && !matches!(
-                        &b.input.payload,
-                        ComputeRequest::RunGruTrain(r)
-                            if matches!(
-                                r.device_preference,
-                                qsuite_factor_types::gru::DevicePreference::Cuda
-                                    | qsuite_factor_types::gru::DevicePreference::Metal
-                            )
+            let head_retry_idx = b.retry(now);
+            if b.input.is_ordered() {
+                // Unify ready retries (`c.retry_at <= now`, ordered by `c.range.start ASC`
+                // matching `ComputeBatch::retry()`) and remaining ordered items (`b.cursor..enqueued`)
+                // into one lossless run-length-encoded FIFO queue (`ordered_runs`) with zero
+                // 32-item cutoff, exact per-item parallelism (`ordered_spec.max_parallelism`),
+                // exact per-host thread-aligned memory, and shortage owned strictly by the
+                // single head blocked candidate.
+                let mut ready_retries: Vec<(usize, &Chunk)> = Vec::new();
+                let mut backoff_retries: Vec<(usize, &Chunk)> = Vec::new();
+                for (r_idx, c) in b.retries.iter().enumerate() {
+                    if c.retry_at <= now {
+                        ready_retries.push((r_idx, c));
+                    } else {
+                        backoff_retries.push((r_idx, c));
+                    }
+                }
+                ready_retries.sort_by_key(|&(_, c)| c.range.start);
+                backoff_retries.sort_by_key(|&(_, c)| c.range.start);
+
+                if !ready_retries.is_empty() || b.cursor < enqueued {
+                    let mut total_w = 0.;
+                    let mut total_par = 0usize;
+                    let mut max_item_mem = 0u64;
+                    let mut max_host_mem: BTreeMap<u64, u64> = BTreeMap::new();
+                    let mut ordered_runs: Vec<crate::OrderedItemRun> = Vec::new();
+                    let mut push_run =
+                        |item_w: f64,
+                         item_par: usize,
+                         item_mem_mb: u64,
+                         item_host_mem: Vec<(u64, u64)>| {
+                            total_w += item_w;
+                            total_par = total_par.saturating_add(item_par);
+                            max_item_mem = max_item_mem.max(item_mem_mb);
+                            for &(wid, mem) in &item_host_mem {
+                                max_host_mem
+                                    .entry(wid)
+                                    .and_modify(|cur| *cur = (*cur).max(mem))
+                                    .or_insert(mem);
+                            }
+                            let run = crate::OrderedItemRun {
+                                count: 1,
+                                core_secs: item_w,
+                                parallelism: item_par,
+                                min_memory_mb: item_mem_mb,
+                                host_mem_mb: item_host_mem,
+                            };
+                            if let Some(last) = ordered_runs.last_mut()
+                                && last.same_shape(&run)
+                            {
+                                last.count += 1;
+                            } else {
+                                ordered_runs.push(run);
+                            }
+                        };
+                    for (r_idx, c) in ready_retries {
+                        let spec = b.input.ordered_spec(c.range.start);
+                        let item_kind = spec.as_ref().map_or(batch_kind, |sp| sp.kind);
+                        let item_w = b.matrices.get(&c.range.start).map_or(c.estimate, |p| {
+                            p.remaining_units() as f64 * self.unit(item_kind)
+                        });
+                        let item_par = spec
+                            .as_ref()
+                            .map_or(b.input.max_parallelism, |sp| sp.max_parallelism)
+                            .max(1);
+                        let (base_mem, host_mem) =
+                            item_mem_profile(c.range.start, head_retry_idx == Some(r_idx));
+                        let item_mem_mb = c.min_memory_mb.max(base_mem);
+                        let item_host_mem: Vec<(u64, u64)> = host_mem
+                            .into_iter()
+                            .map(|(wid, m)| (wid, m.max(c.min_memory_mb)))
+                            .filter(|&(_, m)| m != item_mem_mb)
+                            .collect();
+                        push_run(item_w, item_par, item_mem_mb, item_host_mem);
+                    }
+                    for idx in b.cursor..enqueued {
+                        let spec = b.input.ordered_spec(idx);
+                        let item_kind = spec.as_ref().map_or(batch_kind, |sp| sp.kind);
+                        let item_units = b.input.units(idx..idx + 1);
+                        let item_w = item_units as f64 * self.unit(item_kind);
+                        let item_par = spec.as_ref().map_or(1, |sp| sp.max_parallelism.max(1));
+                        let apply_shortage = head_retry_idx.is_none() && idx == b.cursor;
+                        let (item_mem_mb, item_host_mem) = item_mem_profile(idx, apply_shortage);
+                        push_run(item_w, item_par, item_mem_mb, item_host_mem);
+                    }
+                    let agg_host_mem: Vec<(u64, u64)> = max_host_mem
+                        .into_iter()
+                        .filter(|&(_, mem)| mem != max_item_mem)
+                        .collect();
+                    s.unassigned += total_w;
+                    let mut aggregated = slice(
+                        total_w,
+                        total_par.max(1),
+                        max_item_mem,
+                        agg_host_mem,
+                        batch_wait_secs,
+                        false,
+                        None,
+                        false,
                     );
-                let par = if b.input.is_ordered() || open_cpu_gru {
-                    limit.max(1)
-                } else {
-                    b.input.max_parallelism.min(limit)
-                };
-                s.work.push(slice(w, par, 0));
-            }
-            for c in &b.retries {
-                let w = b.matrices.get(&c.range.start).map_or(c.estimate, |p| {
-                    p.remaining_units() as f64 * self.unit(batch_kind)
-                });
-                s.unassigned += w;
-                s.work.push(slice(
-                    w,
-                    c.range.len().min(b.input.max_parallelism),
-                    c.min_memory_mb,
-                ));
+                    aggregated.ordered_runs = ordered_runs;
+                    s.work.push(aggregated);
+                }
+                for (_, c) in backoff_retries {
+                    let spec = b.input.ordered_spec(c.range.start);
+                    let item_kind = spec.as_ref().map_or(batch_kind, |sp| sp.kind);
+                    let w = b.matrices.get(&c.range.start).map_or(c.estimate, |p| {
+                        p.remaining_units() as f64 * self.unit(item_kind)
+                    });
+                    let retry_par = spec
+                        .as_ref()
+                        .map_or(b.input.max_parallelism, |sp| sp.max_parallelism)
+                        .max(1);
+                    let (base_retry_mem, host_mem) = item_mem_profile(c.range.start, false);
+                    let retry_mem = c.min_memory_mb.max(base_retry_mem);
+                    let retry_host_mem: Vec<(u64, u64)> = host_mem
+                        .into_iter()
+                        .map(|(wid, m)| (wid, m.max(c.min_memory_mb)))
+                        .filter(|&(_, m)| m != retry_mem)
+                        .collect();
+                    s.unassigned += w;
+                    s.work.push(slice(
+                        w,
+                        retry_par,
+                        retry_mem,
+                        retry_host_mem,
+                        batch_wait_secs,
+                        false,
+                        None,
+                        true,
+                    ));
+                }
+            } else {
+                if b.cursor < enqueued {
+                    let remaining_items = enqueued - b.cursor;
+                    let open_gru_units = gru_batch_units(b);
+                    let units = open_gru_units.unwrap_or_else(|| b.input.units(b.cursor..enqueued));
+                    let unit = self.unit(batch_kind);
+                    let w = units as f64 * unit;
+                    s.unassigned += w;
+                    let limit = if b.input.len() > 1 {
+                        remaining_items
+                    } else {
+                        units
+                    };
+                    let open_cpu_gru = open_gru_units.is_some()
+                        && !matches!(
+                            &b.input.payload,
+                            ComputeRequest::RunGruTrain(r)
+                                if matches!(
+                                    r.device_preference,
+                                    qsuite_factor_types::gru::DevicePreference::Cuda
+                                        | qsuite_factor_types::gru::DevicePreference::Metal
+                                )
+                        );
+                    let par = if open_cpu_gru {
+                        limit.max(1)
+                    } else {
+                        b.input.max_parallelism.min(limit)
+                    };
+                    let (mem_mb, host_mem_mb) =
+                        item_mem_profile(b.cursor, head_retry_idx.is_none());
+                    let is_multi_chunk = !open_cpu_gru && b.input.len() > 1 && remaining_items > 1;
+                    let mut queued_slice = slice(
+                        w,
+                        par,
+                        mem_mb,
+                        host_mem_mb,
+                        batch_wait_secs,
+                        false,
+                        None,
+                        !is_multi_chunk && !open_cpu_gru,
+                    );
+                    if is_multi_chunk {
+                        queued_slice.chunked = Some(crate::ChunkedRequestSpec {
+                            unit_core_secs: unit,
+                            remaining_items,
+                            max_chunk_items: b.input.max_chunk_items(),
+                            max_threads_per_request: None,
+                        });
+                    }
+                    s.work.push(queued_slice);
+                }
+                let mut retry_order: Vec<(usize, &Chunk)> = b.retries.iter().enumerate().collect();
+                retry_order.sort_by_key(|&(_, c)| c.range.start);
+                for (r_idx, c) in retry_order {
+                    let w = b.matrices.get(&c.range.start).map_or(c.estimate, |p| {
+                        p.remaining_units() as f64 * self.unit(batch_kind)
+                    });
+                    s.unassigned += w;
+                    let retry_par = if b.input.len() > 1 {
+                        c.range.len().min(b.input.max_parallelism).max(1)
+                    } else {
+                        b.input.max_parallelism.max(1)
+                    };
+                    let (base_retry_mem, host_mem) =
+                        item_mem_profile(c.range.start, head_retry_idx == Some(r_idx));
+                    let retry_mem = c.min_memory_mb.max(base_retry_mem);
+                    let retry_host_mem: Vec<(u64, u64)> = host_mem
+                        .into_iter()
+                        .map(|(wid, m)| (wid, m.max(c.min_memory_mb)))
+                        .filter(|&(_, m)| m != retry_mem)
+                        .collect();
+                    s.work.push(slice(
+                        w,
+                        retry_par,
+                        retry_mem,
+                        retry_host_mem,
+                        batch_wait_secs,
+                        false,
+                        None,
+                        true,
+                    ));
+                }
             }
             for a in b.active.values() {
                 if let Some(p) = b.matrices.get(&a.chunk.range.start) {
@@ -2766,7 +3333,18 @@ impl ComputeScheduler {
                     if tail > 0 {
                         let w = tail as f64 * self.unit(batch_kind);
                         s.unassigned += w;
-                        s.work.push(slice(w, 1, 0));
+                        let (tail_mem, tail_host_mem) =
+                            item_mem_profile(a.chunk.range.start, false);
+                        s.work.push(slice(
+                            w,
+                            1,
+                            tail_mem,
+                            tail_host_mem,
+                            batch_wait_secs,
+                            false,
+                            None,
+                            true,
+                        ));
                     }
                 }
                 let Some(n) = nodes.get(&a.worker) else {
@@ -2774,7 +3352,12 @@ impl ComputeScheduler {
                     s.work.push(slice(
                         a.chunk.estimate,
                         a.load.threads,
-                        a.chunk.min_memory_mb,
+                        a.chunk.min_memory_mb.max(a.requested_mb),
+                        Vec::new(),
+                        wait_secs(a.started_at),
+                        false,
+                        None,
+                        true,
                     ));
                     continue;
                 };
@@ -2782,16 +3365,50 @@ impl ComputeScheduler {
                     continue;
                 }
                 let (remaining, running, waiting) = a.load.remaining(n, a.req_id);
-                if !waiting && (!running || a.load.occupancy == Occupancy::Shared) {
-                    s.work
-                        .push(slice(remaining, a.load.threads, a.chunk.min_memory_mb));
-                }
+                let (item_base_mem, item_host_mem) = item_mem_profile(a.chunk.range.start, false);
+                let req_mb = a.chunk.min_memory_mb.max(a.requested_mb).max(item_base_mem);
                 if waiting {
                     s.memory_wait_core_secs += remaining;
+                    s.work.push(slice(
+                        remaining,
+                        a.load.threads,
+                        req_mb.max(shortage_mem_mb),
+                        item_host_mem,
+                        wait_secs(a.started_at),
+                        false,
+                        None,
+                        true,
+                    ));
                 } else if !running {
                     s.worker_queued += remaining;
-                } else if a.load.occupancy == Occupancy::Shared {
+                    s.work.push(slice(
+                        remaining,
+                        a.load.threads,
+                        req_mb.max(shortage_mem_mb),
+                        item_host_mem,
+                        wait_secs(a.started_at),
+                        false,
+                        None,
+                        true,
+                    ));
+                } else if a.load.occupancy == Occupancy::Shared
+                    && !n.pending[&a.req_id].reply.is_closed()
+                {
+                    let attempt_mem_mb = attempt_releasable_mb
+                        .get(&(a.worker, a.req_id))
+                        .copied()
+                        .unwrap_or(req_mb);
                     s.in_flight_remaining += remaining;
+                    s.work.push(slice(
+                        remaining,
+                        a.load.threads,
+                        attempt_mem_mb,
+                        Vec::new(),
+                        0.,
+                        true,
+                        Some(a.worker),
+                        true,
+                    ));
                 }
             }
         }
@@ -2812,6 +3429,14 @@ impl ComputeScheduler {
                 parallelism: f.max_parallelism.min(f.units),
                 source: crate::DemandSource::Forecast,
                 stage: Some(f.stage.clone()),
+                queue_wait_secs: 0.,
+                in_flight: false,
+                host_worker_id: None,
+                batch_id: None,
+                single_host: false,
+                host_mem_mb: Vec::new(),
+                chunked: None,
+                ordered_runs: Vec::new(),
             });
             s.forecast_core_secs += w;
             s.forecast_parallelism += f.max_parallelism.min(f.units);
@@ -2830,7 +3455,10 @@ impl WorkerCluster {
         let scheduler = self.scheduler.lock().unwrap();
         let nodes = self.nodes.lock().unwrap();
         let local = self.local_enabled();
-        let demand = scheduler.snapshot(&nodes, local, Instant::now());
+        let now = Instant::now();
+        #[cfg(test)]
+        let now = self.scaling_time.lock().unwrap().unwrap_or(now);
+        let demand = scheduler.snapshot(&nodes, local, now);
         let worker = *self.worker.lock().unwrap();
         let boot = (local
             && !self.local_failed.load(Ordering::Acquire)
@@ -2838,13 +3466,15 @@ impl WorkerCluster {
                 .values()
                 .any(|n| !n.remote() && (n.active() || n.manual))
             && (demand.unassigned > 0. || demand.forecast_core_secs > 0.))
-            .then(|| Capacity {
-                ready_secs: 1.,
-                threads: worker
-                    .compute_threads
-                    .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, usize::from)),
-                memory_mb: worker.memory_limit_mb.unwrap_or(u64::MAX),
-                capabilities: self.local_capabilities.clone(),
+            .then(|| {
+                Capacity::host(
+                    worker.compute_threads.unwrap_or_else(|| {
+                        std::thread::available_parallelism().map_or(1, usize::from)
+                    }),
+                    1.,
+                    worker.memory_limit_mb.unwrap_or(u64::MAX),
+                    self.local_capabilities.clone(),
+                )
             });
         (demand, self.snapshot_locked(&nodes), boot)
     }
@@ -2954,12 +3584,19 @@ impl WorkerCluster {
         progress_tx: Option<mpsc::UnboundedSender<KernelProgress>>,
     ) -> Result<Option<(Attempt, oneshot::Receiver<Reply>)>, ProtoError> {
         let sec_hint = self.security_count_hint();
+        let locking = observe::enabled().then(Instant::now);
         let mut scheduler = self.scheduler.lock().unwrap();
         let mut nodes = self.nodes.lock().unwrap();
         let local = self.local_enabled();
         let now = Instant::now();
         scheduler.security_count_hint = sec_hint;
         scheduler.cloud_enabled = self.cloud_enabled.load(Ordering::Acquire);
+        if let Some(s) = scheduler.batches.get(&batch).and_then(|b| b.scan.as_ref()) {
+            if let Some(start) = locking {
+                let _ = s.locking.set(start);
+            }
+            let _ = s.call.set(now);
+        }
         let next = scheduler.next(&mut nodes, local, now)?;
         if let Some(err) = scheduler
             .batches
@@ -2975,12 +3612,18 @@ impl WorkerCluster {
             return Ok(None);
         }
         let n = nodes.get_mut(&c.worker).unwrap();
-        let a = scheduler.charge(c, n, self.next_id(), self.next_id(), now);
+        let mut a = scheduler.charge(c, n, self.next_id(), self.next_id(), now);
         let (reply, rx) = oneshot::channel();
         let workload = scheduler.batches[&batch].task_id;
+        if let Some(s) = &scheduler.batches[&batch].scan {
+            let granted = Instant::now();
+            let _ = s.grant.set(granted);
+            a.observed_grant = Some(granted);
+        }
         n.pending.insert(
             a.req_id,
             Pending {
+                sampled: false,
                 workload,
                 progress_tx,
                 reply,

@@ -874,6 +874,7 @@ fn quality_gate_enforces_min_rank_autocorr_1d_and_allows_window_probe() {
         max_two_sided_turnover: Some(0.10),
         min_margin_bps: Some(300.0),
         min_rank_autocorr_1d: Some(1.0),
+        ..Default::default()
     };
     let fail = qsuite_worker_proto::gate::evaluate_arena_admission_gate(&g_report, 100.0, &strict);
     assert!(!fail.passed);
@@ -889,6 +890,7 @@ fn quality_gate_enforces_min_rank_autocorr_1d_and_allows_window_probe() {
         max_two_sided_turnover: Some(0.50),
         min_margin_bps: Some(100.0),
         min_rank_autocorr_1d: Some(0.50),
+        ..Default::default()
     };
     let pass = qsuite_worker_proto::gate::evaluate_arena_admission_gate(&g_report, 100.0, &loose);
     assert!(pass.passed);

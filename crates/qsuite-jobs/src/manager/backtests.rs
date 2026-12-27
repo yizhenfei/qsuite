@@ -15,6 +15,7 @@ use qsuite_strategy_compiler::CompileOutcome;
 use qsuite_worker_proto::{
     BlobAttachmentBuilder, BlobRef, ComputeRequest, ComputeResponse, ProtoError, RunBacktestOutput,
     RunBacktestRequest, RunCryptoBacktestRequest, WireBacktestFactor, WireCryptoBacktestFactor,
+    observe,
 };
 use rust_decimal::Decimal;
 use std::{
@@ -26,6 +27,15 @@ use std::{
     },
 };
 use tokio::sync::watch;
+
+#[cfg(test)]
+mod observation_tests;
+
+struct BacktestResult {
+    hash: String,
+    output: Box<RunBacktestOutput>,
+    winner: Option<observe::Winner>,
+}
 
 fn date(value: &str) -> Result<TradeDate> {
     value
@@ -671,8 +681,10 @@ impl JobManager {
         phase_count: Option<u8>,
         expected_segment_seq: Option<i32>,
     ) -> Result<Vec<BacktestTaskRecord>> {
+        let started = observe::now();
         let submitter = actor.submitted_by().map(str::to_owned);
         self.blocking(move |manager| {
+            let entered = observe::now();
             let factors = manager.factor_service();
             let study = factors.resolve_study(Some(&study_target))?;
             validate_cross_market_request(&study.market, &request)?;
@@ -704,6 +716,7 @@ impl JobManager {
             request.note = qsuite_core::meta::normalize_note(request.note.as_deref())
                 .map_err(JobsError::Invalid)?;
             let requests = manager.phase_requests(&study, request, phase_count, name.as_deref())?;
+            let tx_start = observe::now();
             let task = manager.db_pool().write_tx(|tx| {
                 let current = FactorService::resolve_study_in(tx, Some(&study.id.to_string()))?;
                 if current.current_segment_seq != study.current_segment_seq
@@ -734,6 +747,7 @@ impl JobManager {
                     })
                     .collect::<Result<Vec<_>>>()
             })?;
+            super::tasks::submitted(started, entered, tx_start, task.iter().map(|t| t.id));
             manager.inner.bt_changes.send_replace(());
             manager.inner.autoscaler.wake.notify_one();
             manager.wake_tasks();
@@ -748,6 +762,7 @@ impl JobManager {
         study_target: String,
         source_run_ids: Vec<i64>,
     ) -> Result<Vec<BacktestTaskRecord>> {
+        let started = observe::now();
         if !(1..=20).contains(&source_run_ids.len()) {
             return Err(JobsError::Invalid(
                 "单次样本外重放需选择 1 至 20 条定版回测记录".into(),
@@ -763,6 +778,7 @@ impl JobManager {
         }
         let submitter = actor.submitted_by().map(str::to_owned);
         self.blocking(move |manager| {
+            let entered = observe::now();
             let factors = manager.factor_service();
             let study = factors.resolve_study(Some(&study_target))?;
             if study.status != StudyStatus::Active {
@@ -799,6 +815,7 @@ impl JobManager {
                 resolve_bindings(&factors, study.id, &build, &mut request)?;
                 prepared.push((src_id, source.run.name, strategy_id, build.id, request));
             }
+            let tx_start = observe::now();
             let tasks = manager.db_pool().write_tx(|tx| {
                 let current = FactorService::resolve_study_in(tx, Some(&study.id.to_string()))?;
                 if current.status != StudyStatus::Active
@@ -822,6 +839,7 @@ impl JobManager {
                 }
                 Ok::<_, JobsError>(created)
             })?;
+            super::tasks::submitted(started, entered, tx_start, tasks.iter().map(|t| t.id));
             manager.inner.bt_changes.send_replace(());
             manager.inner.autoscaler.wake.notify_one();
             manager.wake_tasks();
@@ -952,8 +970,11 @@ impl JobManager {
     pub(super) async fn run_backtest(
         &self,
         id: i64,
+        epoch: i64,
         shutdown: &mut watch::Receiver<bool>,
     ) -> Result<()> {
+        let scope = observe::Scope::task(id, epoch);
+        scope.mark("backtest_read");
         let task = self
             .blocking(move |m| Ok(m.backtest_store().get_backtest_task(id)?))
             .await?;
@@ -982,6 +1003,7 @@ impl JobManager {
                 Ok((build, requires_lgbm))
             })
             .await?;
+        scope.mark("backtest_planned");
         let compiler = self.strategy_compiler();
         let mut excluded_abis = HashSet::new();
         let work = async {
@@ -989,6 +1011,7 @@ impl JobManager {
                 if *rx.borrow() {
                     return Ok(None);
                 }
+                scope.mark("plugin_select");
                 let target_abi = self.inner.cluster.select_backtest_target_abi(
                     &build.source_sha256,
                     &compiler,
@@ -1032,12 +1055,14 @@ impl JobManager {
                     &cached.plugin_sha256,
                     requires_lgbm,
                 );
+                scope.mark("backtest_dispatch_queued");
                 let dispatch_res = {
                     let task_copy = task.clone();
                     let cached_copy = cached.clone();
                     let rx_copy = rx.clone();
                     let cancel_copy = cancel.clone();
                     self.blocking(move |m| {
+                        scope.mark("backtest_dispatch");
                         m.dispatch_backtest_with_plugin(
                             task_copy,
                             cached_copy,
@@ -1050,11 +1075,13 @@ impl JobManager {
                 };
                 match dispatch_res {
                     Err(JobsError::External(msg)) if msg.contains("PluginCacheMiss") && warm => {
+                        scope.mark("plugin_retry");
                         let task_copy = task.clone();
                         let rx_copy = rx.clone();
                         let cancel_copy = cancel.clone();
                         return self
                             .blocking(move |m| {
+                                scope.mark("backtest_dispatch");
                                 m.dispatch_backtest_with_plugin(
                                     task_copy,
                                     cached,
@@ -1068,6 +1095,7 @@ impl JobManager {
                     Err(JobsError::External(msg))
                         if msg.contains("AbiMismatch") && attempt == 0 =>
                     {
+                        scope.mark("abi_retry");
                         excluded_abis.insert(target_abi);
                         continue;
                     }
@@ -1095,8 +1123,17 @@ impl JobManager {
         if *cancel.borrow() {
             return Ok(());
         }
-        self.blocking(move |m| m.finish_backtest(id, result))
-            .await?;
+        scope.mark("backtest_save_queued");
+        let saved = self
+            .blocking(move |m| {
+                scope.mark("backtest_save");
+                let result = m.finish_backtest(id, epoch, result);
+                scope.mark("backtest_save_return");
+                result
+            })
+            .await;
+        scope.mark("backtest_save_resumed");
+        saved?;
         Ok(())
     }
 
@@ -1107,7 +1144,7 @@ impl JobManager {
         include_plugin_bytes: bool,
         cancel: watch::Receiver<bool>,
         cancel_tx: watch::Sender<bool>,
-    ) -> Result<Option<(String, Box<RunBacktestOutput>)>> {
+    ) -> Result<Option<BacktestResult>> {
         let log = self.backtest_log(task.id);
         let study = self
             .factor_service()
@@ -1151,7 +1188,7 @@ impl JobManager {
         });
         let stop = AtomicBool::new(*cancel.borrow());
         let bt_store = self.backtest_store();
-        self.with_backend(
+        let dispatched = self.with_backend(
             WorkloadId::BacktestTask(task.id),
             cancel,
             Arc::default(),
@@ -1218,27 +1255,71 @@ impl JobManager {
                     &stop,
                     Some(&mut on_progress),
                 );
+                backend.observation().mark("backtest_compute_return");
                 backend.report_supply_spec("backtest", bt_spec, 0, 0);
+                backend.observation().mark("backtest_supply_cleared");
                 match bt_result {
-                    Ok(ComputeResponse::BacktestCompleted(out)) => Ok(Some((hash, out))),
+                    Ok(ComputeResponse::BacktestCompleted(out)) => Ok(Some(BacktestResult{hash,output:out,winner:backend.take_backtest_winner()})),
                     Ok(_) => Err(JobsError::External("unexpected backtest response".into())),
                     Err(ProtoError::Cancelled) => Ok(None),
                     Err(e) => Err(JobsError::External(e.to_string())),
                 }
             },
-        )
+        );
+        if let Some((id, epoch)) = self.observation_claim {
+            observe::Scope::task(id, epoch).mark("backtest_dispatch_return");
+        }
+        dispatched
     }
     fn finish_backtest(
         &self,
         id: i64,
-        result: Result<Option<(String, Box<RunBacktestOutput>)>>,
+        epoch: i64,
+        result: Result<Option<BacktestResult>>,
     ) -> Result<()> {
         let store = self.backtest_store();
         let path = self.backtest_log(id);
         let outcome = result.and_then(|out| {
-            if let Some((hash, out)) = out {
+            if let Some(BacktestResult {
+                hash,
+                output: out,
+                winner,
+            }) = out
+            {
+                let scope = winner.as_ref().map(|w| w.scope);
+                let mut archive = scope.map(|s| s.span("archive"));
                 let refs = archive::store(&self.layout().blobs_dir(), &path, &out)?;
-                store.complete_with_archive(id, &hash, out.run, Some(&refs))?;
+                if let Some(s) = &mut archive {
+                    s.status = "stored";
+                }
+                drop(archive);
+                let timing = out.run.timing.as_ref().map(|t| {
+                    (
+                        t.mounted_factor_count,
+                        t.factor_cache_hits,
+                        t.factor_single_flight_waits,
+                    )
+                });
+                let cn_a = out.run.market == "cn_a";
+                let mut tx = scope.map(|s| s.span("backtest_tx"));
+                let task = store.complete_with_archive(id, &hash, out.run, Some(&refs))?;
+                if let Some(s) = &mut tx {
+                    s.status = "committed";
+                }
+                drop(tx);
+                if let (Some(winner), Some(run_id)) = (winner, task.run_id)
+                    && winner.scope.task_id == Some(id)
+                    && winner.scope.run_epoch == Some(epoch)
+                    && task.id == id
+                {
+                    observe::event("backtest_commit", || {
+                        serde_json::json!({
+                            "winner": winner, "run_id": run_id, "cn_a": cn_a,
+                            "n": timing.map(|t| t.0), "hits": timing.map(|t| t.1),
+                            "coalesced": timing.map(|t| t.2)
+                        })
+                    });
+                }
             } else {
                 append_log(&path, "[qsuited] 回测任务已取消");
             }

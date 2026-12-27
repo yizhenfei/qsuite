@@ -126,6 +126,7 @@ fn create_arena(store: &FactorService, name: &str, start: &str, end: &str) -> i6
             max_two_sided_turnover: None,
             min_margin_bps: None,
             min_rank_autocorr_1d: None,
+            ..Default::default()
         })
         .unwrap()
         .id

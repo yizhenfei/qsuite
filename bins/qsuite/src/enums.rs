@@ -33,6 +33,23 @@ cli_enum!(MarketArg {
     Crypto => "crypto",
 });
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum ArenaIcHorizonArg {
+    #[value(name = "1d", alias = "1")]
+    D1,
+    #[value(name = "5d", alias = "5")]
+    D5,
+}
+
+impl ArenaIcHorizonArg {
+    pub const fn as_days(self) -> u32 {
+        match self {
+            Self::D1 => 1,
+            Self::D5 => 5,
+        }
+    }
+}
+
 cli_enum!(FactorKindArg {
     Expr => "expr",
     Lgbm => "lgbm",

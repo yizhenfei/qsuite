@@ -24,12 +24,42 @@ impl Drop for GpLiveProgressClear<'_> {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, Default)]
 pub struct StartGpRun {
-    #[serde(default)]
     pub name: Option<String>,
     pub config: GpMineConfig,
+    pub explicit_quality_gate: qsuite_factor_types::gate::QualityGateExplicit,
+    pub explicit_fitness_min_ic_periods: bool,
+}
+
+impl<'de> Deserialize<'de> for StartGpRun {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Wire {
+            #[serde(default)]
+            name: Option<String>,
+            config: GpMineConfig,
+        }
+        let raw = serde_json::Value::deserialize(deserializer)?;
+        let cfg_obj = raw.get("config").and_then(|v| v.as_object());
+        let explicit_quality_gate =
+            quality_gate_explicit_from_json(cfg_obj.and_then(|c| c.get("quality_gate")));
+        let explicit_fitness_min_ic_periods = cfg_obj
+            .and_then(|c| c.get("fitness"))
+            .and_then(|v| v.as_object())
+            .is_some_and(|f| f.get("min_ic_periods").is_some_and(|v| !v.is_null()));
+        let wire: Wire = serde_json::from_value(raw).map_err(serde::de::Error::custom)?;
+        Ok(Self {
+            name: wire.name,
+            config: wire.config,
+            explicit_quality_gate,
+            explicit_fitness_min_ic_periods,
+        })
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -74,7 +104,11 @@ impl TaskManager {
                         ));
                     }
                     let mut gp_config = body.config;
-                    range.tighten_gp_config(&mut gp_config);
+                    range.tighten_gp_config_with_explicit(
+                        &mut gp_config,
+                        body.explicit_quality_gate,
+                        body.explicit_fitness_min_ic_periods,
+                    );
                     gp_config.validate().map_err(JobsError::Invalid)?;
                     let name = body
                         .name

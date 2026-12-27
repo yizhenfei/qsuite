@@ -43,6 +43,8 @@ tracing = "0.1"
 tracing-subscriber = "0.3"
 
 [dev-dependencies]
+qsuite-data-engine.workspace = true
+qsuite-eval.workspace = true
 flate2.workspace = true
 ureq.workspace = true
 qsuite-llm-client.workspace = true

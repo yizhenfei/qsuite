@@ -16,6 +16,7 @@ import { factorSources } from './rollingFactorSet';
 export { factorSources };
 import { useStudyLabels, universeLabel, neutralizeLabel, execPriceLabel } from './studyLabels';
 import { barIntervalLabel, parseTsEval } from './crypto';
+import { formatEvalHorizonTag, selectDefaultFactorEval } from './arenaJobConfig';
 import type { Notify } from './ui';
 
 export const factorStatuses = {
@@ -334,10 +335,20 @@ function TsEquityCurve({ rows }: { rows: { day_utc_ms: number; equity: number; b
   );
 }
 
-function Evaluations({ items }: { items: FactorEvalWithDetail[] }) {
+function Evaluations({
+  items,
+  preferredEvalId,
+  preferredIcHorizon,
+}: {
+  items: FactorEvalWithDetail[];
+  preferredEvalId?: number;
+  preferredIcHorizon?: number;
+}) {
   const labels = useStudyLabels();
   const [selectedId, setSelectedId] = useState<number>();
-  const selected = items.find((item) => item.id === selectedId) ?? items[0];
+  const selected =
+    items.find((item) => item.id === selectedId)
+    ?? selectDefaultFactorEval(items, { preferredEvalId, preferredIcHorizon });
   if (!selected) return <Empty>暂无评估记录</Empty>;
   const ts = parseTsEval(selected);
   if (ts) {
@@ -397,7 +408,7 @@ function Evaluations({ items }: { items: FactorEvalWithDetail[] }) {
       <div className="factor-eval-options" role="group" aria-label="历史评估">
         {items.map((item) => <button type="button" key={item.id} aria-pressed={item.id === selected.id}
           className={`filter ${item.id === selected.id ? 'selected' : ''}`} onClick={() => setSelectedId(item.id)}>
-          <span className="mono">{labels.universe(item.universe)}　IR {metric(item.ir)}　Fitness {metric(item.fitness)}</span>
+          <span className="mono">{labels.universe(item.universe)} · {formatEvalHorizonTag(item.ic_horizon)}　IR {metric(item.ir)}　Fitness {metric(item.fitness)}</span>
           <span className="muted">
             {dateRange(item.start_date, item.end_date)}　{neutralizeLabel(item.neutralize)} / {execPriceLabel(item.exec_price)}
             {item.fee_bps != null && item.fee_bps > 0 ? ` / ${item.fee_bps} bps` : ''}
@@ -656,7 +667,7 @@ export default function FactorDrawer({
   onOpenImportance?: (factorId: number) => void;
   studyId?: number;
   market?: MarketDomain;
-  rangeContext?: { arenaId: number; arenaName: string };
+  rangeContext?: { arenaId: number; arenaName: string; icHorizon?: number };
   canEditStatus?: boolean;
   id: number;
   notify: Notify;
@@ -849,7 +860,21 @@ export default function FactorDrawer({
           {tab === 'overview' && <Overview detail={data} navigate={navigate} busy={busy}
             setOverride={(v) => void saveOverride(v)}
             onToggleRange={(rid, next) => void toggleRangeMembership(rid, next)} />}
-          {tab === 'evals' && <Evaluations items={data.evals} />}
+          {tab === 'evals' && (
+            <Evaluations
+              items={data.evals}
+              preferredEvalId={
+                rangeContext
+                  ? data.arena_memberships?.find((m) => m.arena_id === rangeContext.arenaId)?.eval_id
+                  : undefined
+              }
+              preferredIcHorizon={
+                rangeContext
+                  ? (rangeContext.icHorizon ?? activeRanges.find((r) => r.id === rangeContext.arenaId)?.ic_horizon)
+                  : undefined
+              }
+            />
+          )}
           {tab === 'gru' && data.gru_spec && <GruModel spec={data.gru_spec} />}
           {tab === 'lgbm' && spec && <Combination spec={spec} navigate={navigate} busy={busy} />}
         </>}

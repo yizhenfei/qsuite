@@ -253,3 +253,136 @@ fn fixed_weights_three_leg_linear_gru_expr_backtest_and_export_parity() {
             .is_err()
     );
 }
+
+#[test]
+fn corr_panel_cache_key_validates_and_tracks_meta_combine_child_legs() {
+    let (_dir, _data) = crate::kernel::curation::seed_market();
+    let start: TradeDate = "2024-01-03".parse().unwrap();
+    let end: TradeDate = "2024-12-31".parse().unwrap();
+    let make_linear_bytes = |weights: Vec<f64>| {
+        let folds = vec![FoldModelSnapshot {
+            fold_index: 0,
+            pred_start: start,
+            pred_end: end,
+            best_iteration: 1,
+            model_str: String::new(),
+            members: vec![],
+            linear: Some(LinearFoldModel {
+                intercept: 0.0,
+                weights,
+                feature_means: vec![0.0; 2],
+                feature_scales: vec![1.0; 2],
+                selected_alpha: 0.0,
+                min_valid_feature_ratio: 0.0,
+                missing_policy: MissingLegPolicy::ZeroFill,
+            }),
+            active_input_indices: None,
+        }];
+        let bytes = encode_fold_models_blob(&folds).unwrap();
+        let sha = sha256_hex(&bytes);
+        (bytes, sha)
+    };
+    let (child_v1_bytes, child_v1_sha) = make_linear_bytes(vec![0.8, 0.2]);
+    let (child_v2_bytes, child_v2_sha) = make_linear_bytes(vec![0.2, 0.8]);
+    let (parent_bytes, parent_sha) = make_linear_bytes(vec![0.6, 0.4]);
+    let bench: qsuite_core::SecurityId = "000300.SH".parse().unwrap();
+
+    let build_meta = |child_bytes: &[u8], child_sha: &str| {
+        let mut b = BlobAttachmentBuilder::new();
+        let child_ref = b.attach_bytes(child_sha, child_bytes).unwrap();
+        let parent_ref = b.attach_bytes(&parent_sha, &parent_bytes).unwrap();
+        let child_src = WireFactorSource::Combine {
+            model_kind: CombineModelKind::Linear,
+            preprocess: FeaturePreprocess::CsRank,
+            sampling: None,
+            signal_ema_halflife: None,
+            post_neutralize: None,
+            winsor_clip_sigma: None,
+            train_universe: UniverseSpec::AllStock,
+            train_benchmark: bench,
+            train_min_list_days: 0,
+            input_exprs: vec![
+                "[steps]\noutput='close'".into(),
+                "[steps]\noutput='open'".into(),
+            ],
+            extra_exprs: vec![],
+            ts_norm_window: None,
+            ts_zscore_col_indices: vec![],
+            leg_sources: vec![],
+            model_sha256: child_sha.to_owned(),
+            model_blob: child_ref,
+        };
+        let parent_src = WireFactorSource::Combine {
+            model_kind: CombineModelKind::Linear,
+            preprocess: FeaturePreprocess::CsRank,
+            sampling: None,
+            signal_ema_halflife: None,
+            post_neutralize: None,
+            winsor_clip_sigma: None,
+            train_universe: UniverseSpec::AllStock,
+            train_benchmark: bench,
+            train_min_list_days: 0,
+            input_exprs: vec![],
+            extra_exprs: vec![],
+            ts_norm_window: None,
+            ts_zscore_col_indices: vec![],
+            leg_sources: vec![
+                child_src,
+                WireFactorSource::Expr {
+                    expr_toml: "[steps]\noutput='volume'".into(),
+                },
+            ],
+            model_sha256: parent_sha.clone(),
+            model_blob: parent_ref,
+        };
+        (parent_src, b.into_bytes(), child_ref)
+    };
+
+    let (src_v1, blobs_v1, child_ref_v1) = build_meta(&child_v1_bytes, &child_v1_sha);
+    let (src_v2, blobs_v2, _) = build_meta(&child_v2_bytes, &child_v2_sha);
+    let k1 = crate::kernel::gru::corr_panel_cache_key(&src_v1, &blobs_v1).unwrap();
+    let k2 = crate::kernel::gru::corr_panel_cache_key(&src_v2, &blobs_v2).unwrap();
+    assert_ne!(
+        k1, k2,
+        "child leg version swap under same parent SHA must produce distinct corr_panel_cache_key"
+    );
+
+    // Tampering with child attachment bytes must be rejected before hot panel_cache hit.
+    let mut corrupted = blobs_v1.clone();
+    corrupted[child_ref_v1.offset as usize] ^= 0xff;
+    assert!(
+        crate::kernel::gru::corr_panel_cache_key(&src_v1, &corrupted).is_err(),
+        "corrupted child leg attachment must fail corr_panel_cache_key"
+    );
+
+    // Nesting depth > MAX_COMBINE_DEPTH must be rejected.
+    let mut deep_src = src_v1;
+    for _ in 0..=qsuite_combine::MAX_COMBINE_DEPTH {
+        let parent_ref = BlobRef {
+            offset: child_ref_v1.offset,
+            len: child_ref_v1.len,
+        };
+        deep_src = WireFactorSource::Combine {
+            model_kind: CombineModelKind::Linear,
+            preprocess: FeaturePreprocess::CsRank,
+            sampling: None,
+            signal_ema_halflife: None,
+            post_neutralize: None,
+            winsor_clip_sigma: None,
+            train_universe: UniverseSpec::AllStock,
+            train_benchmark: bench,
+            train_min_list_days: 0,
+            input_exprs: vec![],
+            extra_exprs: vec![],
+            ts_norm_window: None,
+            ts_zscore_col_indices: vec![],
+            leg_sources: vec![deep_src],
+            model_sha256: child_v1_sha.clone(),
+            model_blob: parent_ref,
+        };
+    }
+    assert!(
+        crate::kernel::gru::corr_panel_cache_key(&deep_src, &blobs_v1).is_err(),
+        "over-deep meta-combine must fail corr_panel_cache_key"
+    );
+}

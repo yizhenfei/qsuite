@@ -21,6 +21,9 @@ use qsuite_factor::{
     BuiltinField, CheckedFactor, FactorSpec, FieldSet, MISSING_GROUP, MarketPanel, RankSorter,
     check_factor, evaluate_on_panel_from, stats,
 };
+use qsuite_factor_types::combine::{
+    CombineColumns, CombineSlice, Fold, schedule, schedule_with_slices,
+};
 use qsuite_lgbm::{Booster, Dataset, ImportanceType, LgbmLibrary};
 use sha2::{Digest, Sha256};
 
@@ -29,7 +32,7 @@ use crate::{
     CombineConfig, CombineError, CombineFactorMeta, CombineInputFactor, CombineReport,
     FeatureImportanceRow, FeaturePreprocess, FoldMemberModel, FoldModelSnapshot, FoldSummary,
     LabelMode, LabelNeutralize, LinearMethod, PostNeutralizeConfig, PostNeutralizeControls,
-    SampleWeightMode, TsCombineReport, TsFoldModelSnapshot, TsFoldSummary, WindowMode, preprocess,
+    SampleWeightMode, TsCombineReport, TsFoldModelSnapshot, TsFoldSummary, preprocess,
     validate_fold_models,
 };
 
@@ -45,19 +48,6 @@ pub struct CombineProgressEvent {
     pub done_folds: usize,
     pub total_folds: usize,
     pub line: String,
-}
-
-pub struct Fold {
-    pub train: Range<usize>,
-    pub valid: Option<Range<usize>>,
-    pub pred: Range<usize>,
-}
-
-#[derive(Debug, Clone)]
-pub struct CombineSlice {
-    pub slice_seq: usize,
-    pub effective_date: TradeDate,
-    pub factor_ids: Vec<i64>,
 }
 
 pub fn combine_fields(checked: &[CheckedFactor]) -> FieldSet {
@@ -234,60 +224,24 @@ fn build_monotone_vector(
     }
 }
 
-type UnifiedInputs = (
-    Vec<CombineInputFactor>,
-    Vec<bool>,
-    HashMap<i64, usize>,
-    Vec<usize>,
-    Vec<usize>,
-);
-
 fn resolve_unified_inputs(
     inputs: &[CombineInputFactor],
     extra_inputs: &[CombineInputFactor],
     combine_config: &CombineConfig,
     slices: &[CombineSlice],
-) -> Result<UnifiedInputs, CombineError> {
-    let mut all_inputs = Vec::with_capacity(inputs.len() + extra_inputs.len());
-    let mut is_extra = Vec::with_capacity(inputs.len() + extra_inputs.len());
-    let mut id_to_col: HashMap<i64, usize> = HashMap::new();
-    for inp in inputs {
-        let col = all_inputs.len();
-        if let Some(id) = inp.id {
-            id_to_col.entry(id).or_insert(col);
-        }
-        all_inputs.push(inp.clone());
-        is_extra.push(false);
-    }
-    for ext in extra_inputs {
-        if let Some(id) = ext.id
-            && let Some(&existing) = id_to_col.get(&id)
-        {
-            is_extra[existing] = true;
-            continue;
-        }
-        let col = all_inputs.len();
-        if let Some(id) = ext.id {
-            id_to_col.insert(id, col);
-        }
-        all_inputs.push(ext.clone());
-        is_extra.push(true);
-    }
-    if let Some(extra_ids) = combine_config.extra_factor_ids.as_deref() {
-        for &id in extra_ids {
-            let Some(&col) = id_to_col.get(&id) else {
-                return Err(CombineError::InvalidConfig(format!(
-                    "extra_factor_ids entry #{id} missing from combine extra_inputs"
-                )));
-            };
-            is_extra[col] = true;
-        }
-    }
-    let extra_cols: Vec<usize> = is_extra
-        .iter()
-        .enumerate()
-        .filter_map(|(idx, &flag)| flag.then_some(idx))
-        .collect();
+) -> Result<(Vec<CombineInputFactor>, CombineColumns, Vec<usize>), CombineError> {
+    let columns = CombineColumns::resolve(
+        inputs.iter().map(|input| input.id),
+        extra_inputs.iter().map(|input| input.id),
+        combine_config,
+    )?;
+    let mut all_inputs = inputs.to_vec();
+    all_inputs.extend(
+        columns
+            .appended_extra
+            .iter()
+            .map(|&idx| extra_inputs[idx].clone()),
+    );
     let fids: Vec<Option<i64>> = all_inputs.iter().map(|f| f.id).collect();
     let ts_cols =
         resolve_ts_zscore_col_indices(&fids, combine_config.ts_zscore_factor_ids.as_deref())?;
@@ -300,7 +254,7 @@ fn resolve_unified_inputs(
         && let Some(mono) = &combine_config.monotone_by_factor
     {
         for &id in mono.keys() {
-            if !id_to_col.contains_key(&id) {
+            if !columns.id_to_col.contains_key(&id) {
                 return Err(CombineError::InvalidConfig(format!(
                     "monotone_by_factor key #{id} is not present in combine inputs or extra_factor_ids"
                 )));
@@ -309,7 +263,7 @@ fn resolve_unified_inputs(
     }
     for s in slices {
         for &id in &s.factor_ids {
-            if !id_to_col.contains_key(&id) {
+            if !columns.id_to_col.contains_key(&id) {
                 return Err(CombineError::InvalidConfig(format!(
                     "factor set slice #{} references unknown factor #{id}",
                     s.slice_seq
@@ -317,71 +271,7 @@ fn resolve_unified_inputs(
             }
         }
     }
-    Ok((all_inputs, is_extra, id_to_col, extra_cols, ts_cols))
-}
-
-fn schedule_with_slices(
-    oos: Range<usize>,
-    dates: &[TradeDate],
-    combine_config: &CombineConfig,
-    slices: &[CombineSlice],
-) -> Vec<(Fold, Option<(usize, usize)>)> {
-    if !slices.is_empty() && combine_config.is_zero_param_linear() {
-        if oos.is_empty() {
-            return Vec::new();
-        }
-        let mut out = Vec::new();
-        let mut cur = oos.start;
-        while cur < oos.end {
-            let cur_date = dates[cur];
-            let pos = slices.partition_point(|s| s.effective_date <= cur_date);
-            if pos == 0 {
-                // Advance to the first date covered by slices[0].
-                let first_eff = slices[0].effective_date;
-                let next_idx = dates[cur..oos.end].partition_point(|&d| d < first_eff);
-                if next_idx == 0 {
-                    cur += 1;
-                } else {
-                    cur += next_idx;
-                }
-                continue;
-            }
-            let slice_idx = pos - 1;
-            let next_slice_start = slices
-                .get(slice_idx + 1)
-                .map(|s| cur + dates[cur..oos.end].partition_point(|&d| d < s.effective_date))
-                .unwrap_or(oos.end);
-            let seg_end = next_slice_start.min(oos.end);
-            if seg_end > cur {
-                out.push((
-                    Fold {
-                        train: 0..0,
-                        valid: None,
-                        pred: cur..seg_end,
-                    },
-                    Some((slice_idx, slices[slice_idx].slice_seq)),
-                ));
-            }
-            cur = seg_end.max(cur + 1);
-        }
-        return out;
-    }
-    let raw_folds: Vec<Fold> = schedule(oos, combine_config).collect();
-    if slices.is_empty() {
-        return raw_folds.into_iter().map(|f| (f, None)).collect();
-    }
-    let mut out = Vec::with_capacity(raw_folds.len());
-    for fold in raw_folds {
-        let lookup_idx = fold.valid.as_ref().map_or(fold.pred.start, |v| v.start);
-        let lookup_date = dates[lookup_idx];
-        let pos = slices.partition_point(|s| s.effective_date <= lookup_date);
-        if pos == 0 {
-            continue;
-        }
-        let slice_idx = pos - 1;
-        out.push((fold, Some((slice_idx, slices[slice_idx].slice_seq))));
-    }
-    out
+    Ok((all_inputs, columns, ts_cols))
 }
 
 fn validate_monotone_len(
@@ -397,41 +287,6 @@ fn validate_monotone_len(
         )));
     }
     Ok(())
-}
-
-pub fn schedule(oos: Range<usize>, config: &CombineConfig) -> impl Iterator<Item = Fold> {
-    let folds = if oos.is_empty() {
-        Vec::new()
-    } else if config.is_zero_param_linear() {
-        vec![Fold {
-            train: 0..0,
-            valid: None,
-            pred: oos,
-        }]
-    } else {
-        let gap = config.resolved_embargo();
-        oos.clone()
-            .step_by(config.retrain_every)
-            .map(|start| {
-                let in_sample_end = start - gap;
-                let valid = (config.valid_window > 0)
-                    .then(|| in_sample_end - config.valid_window..in_sample_end);
-                let train_end = valid
-                    .as_ref()
-                    .map_or(in_sample_end, |range| range.start - gap);
-                let train_start = match config.window_mode {
-                    WindowMode::Rolling => train_end - config.train_window,
-                    WindowMode::Expanding => 0,
-                };
-                Fold {
-                    train: train_start..train_end,
-                    valid,
-                    pred: start..start.saturating_add(config.retrain_every).min(oos.end),
-                }
-            })
-            .collect()
-    };
-    folds.into_iter()
 }
 
 pub fn schedule_strict(oos: Range<usize>, config: &CombineConfig) -> impl Iterator<Item = Fold> {
@@ -1575,7 +1430,7 @@ pub fn prepare_combine_schedule_with_extra(
             "at least two input factors are required".into(),
         ));
     }
-    let (all_inputs, _, _, _, ts_cols) =
+    let (all_inputs, _, ts_cols) =
         resolve_unified_inputs(inputs, extra_inputs, combine_config, slices)?;
     validate_monotone_len(combine_config, inputs.len())?;
     let checked = all_inputs
@@ -1684,7 +1539,7 @@ pub fn run_combine_shard_with_extra_options<L: CombineThreadLease>(
             "at least two input factors are required".into(),
         ));
     }
-    let (all_inputs, is_extra, id_to_col, extra_cols, ts_cols) =
+    let (all_inputs, columns, ts_cols) =
         resolve_unified_inputs(inputs, extra_inputs, combine_config, slices)?;
     validate_monotone_len(combine_config, inputs.len())?;
     let checked = all_inputs
@@ -1708,9 +1563,7 @@ pub fn run_combine_shard_with_extra_options<L: CombineThreadLease>(
         &ctx,
         inputs,
         &all_inputs,
-        &is_extra,
-        &id_to_col,
-        &extra_cols,
+        &columns,
         &ts_cols,
         checked,
         extra_inputs,
@@ -1793,7 +1646,7 @@ pub fn finalize_combine_shards_with_extra(
             "invalid combination factors metadata".into(),
         ));
     }
-    let (all_inputs, is_extra, _, _, ts_cols) =
+    let (all_inputs, columns, ts_cols) =
         resolve_unified_inputs(inputs, extra_inputs, combine_config, slices)?;
     validate_monotone_len(combine_config, inputs.len())?;
     if shards.is_empty() {
@@ -1838,7 +1691,7 @@ pub fn finalize_combine_shards_with_extra(
     let mut feature_importance: Vec<FeatureImportanceRow> = all_inputs
         .iter()
         .zip(&checked)
-        .zip(&is_extra)
+        .zip(&columns.is_extra)
         .map(|((inp, chk), &ext)| FeatureImportanceRow {
             factor_id: inp.id,
             name: inp.name.clone(),
@@ -2473,9 +2326,7 @@ fn run_folds_inner(
     ctx: &EvalContext<'_>,
     inputs: &[CombineInputFactor],
     all_inputs: &[CombineInputFactor],
-    is_extra: &[bool],
-    id_to_col: &HashMap<i64, usize>,
-    extra_cols: &[usize],
+    columns: &CombineColumns,
     ts_cols: &[usize],
     checked: Vec<CheckedFactor>,
     extra_inputs: &[CombineInputFactor],
@@ -2596,7 +2447,12 @@ fn run_folds_inner(
     let mut factors = Vec::with_capacity(inputs.len());
     let mut extra_factors = Vec::with_capacity(extra_inputs.len());
     let mut feature_importance = Vec::with_capacity(total_feature_count);
-    for (idx, ((input, chk), &ext)) in all_inputs.iter().zip(&checked).zip(is_extra).enumerate() {
+    for (idx, ((input, chk), &ext)) in all_inputs
+        .iter()
+        .zip(&checked)
+        .zip(&columns.is_extra)
+        .enumerate()
+    {
         if idx < inputs.len() {
             factors.push(CombineFactorMeta {
                 id: input.id,
@@ -2908,19 +2764,7 @@ fn run_folds_inner(
                           stop_fn: &(dyn Fn() -> bool + Sync)|
      -> Result<FoldJob, CombineError> {
         let (slice_seq, active_indices) = if let Some((sidx, sseq)) = slice_info {
-            let mut cols: Vec<u16> = slices[sidx]
-                .factor_ids
-                .iter()
-                .map(|id| id_to_col[id] as u16)
-                .chain(extra_cols.iter().map(|&c| c as u16))
-                .collect();
-            cols.sort_unstable();
-            cols.dedup();
-            if cols.len() < 2 {
-                return Err(CombineError::InvalidConfig(format!(
-                    "rolling slice #{sseq} + extra_factor_ids has fewer than 2 active features"
-                )));
-            }
+            let cols = columns.active_columns(&slices[sidx])?;
             (Some(sseq), Some(cols))
         } else {
             (None, None)
@@ -3164,7 +3008,7 @@ fn run_inner<L: CombineThreadLease>(
             "at least two input factors are required".into(),
         ));
     }
-    let (all_inputs, is_extra, id_to_col, extra_cols, ts_cols) =
+    let (all_inputs, columns, ts_cols) =
         resolve_unified_inputs(inputs, extra_inputs, combine_config, slices)?;
     validate_monotone_len(combine_config, inputs.len())?;
     let checked = all_inputs
@@ -3209,9 +3053,7 @@ fn run_inner<L: CombineThreadLease>(
         &ctx,
         inputs,
         &all_inputs,
-        &is_extra,
-        &id_to_col,
-        &extra_cols,
+        &columns,
         &ts_cols,
         checked,
         extra_inputs,
@@ -4751,6 +4593,7 @@ mod common;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::WindowMode;
 
     #[test]
     fn failed_market_prepare_does_not_lease_compute_threads() {

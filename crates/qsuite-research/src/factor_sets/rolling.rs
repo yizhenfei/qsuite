@@ -1,6 +1,8 @@
 use super::*;
+use qsuite_worker_proto::observe;
 use rolling_eval::WindowEvaluation;
 use rolling_select::{Selection, changes};
+use serde_json::json;
 use std::time::Duration;
 
 pub(super) struct BuildTask {
@@ -11,6 +13,7 @@ pub(super) struct BuildTask {
 }
 
 struct Progress<'a> {
+    scope: observe::Scope,
     store: &'a FactorService,
     task: Option<BuildTask>,
     state: RollingBuildProgress,
@@ -36,14 +39,29 @@ impl Progress<'_> {
             } else {
                 format!("第 {}/{} 片 · {message}", done + 1, self.total)
             };
-            if !self.store.record_rolling_progress(
+            let start = commit.then(observe::now).flatten();
+            let result = self.store.record_rolling_progress(
                 task.id,
                 task.epoch,
                 seq,
                 self.total,
                 &stage,
                 &self.state,
-            )? {
+            );
+            if let Some(start) = start {
+                let phase = if self.state.current.is_none() {
+                    "window"
+                } else if self.state.position.is_some() {
+                    "wave"
+                } else {
+                    "candidates"
+                };
+                observe::event("checkpoint", || {
+                    json!({"scope":self.scope,"start_us":start,"commit_seq":seq,"phase":phase,
+                    "completed":done,"status":match &result{Ok(true)=>"committed",Ok(false)=>"stale",Err(_)=>"error"}})
+                });
+            }
+            if !result? {
                 return Err(FactorServiceError::Interrupted(
                     "rolling factor set build stopped".into(),
                 ));
@@ -344,11 +362,21 @@ impl Plan<'_> {
         };
         let mut correlation = Duration::ZERO;
         let mut waves = 0;
+        let parent = progress.scope;
+        let wave_index = std::cell::Cell::new(0usize);
+        let kept_checked = std::cell::Cell::new(false);
+        let peer_checked = std::cell::Cell::new(false);
         let mut select = |backend: &mut dyn KernelBackend| {
+            let mut foreground = parent.span("foreground");
             let (selected, shortfalls) = selection.select(
                 position.as_ref().map(|p| (p, saved_ids.as_slice())),
                 |wave, kept, limit| {
                     let started = Instant::now();
+                    backend.set_observation(observe::Scope {
+                        wave: Some(wave_index.get()),
+                        comparison: Some(if kept.is_empty() { "peer" } else { "kept" }),
+                        ..parent
+                    });
                     let result = rolling_corr::compare_wave(
                         backend,
                         prepared,
@@ -358,25 +386,49 @@ impl Plan<'_> {
                         limit,
                         self.stop,
                     )?;
+                    if kept.is_empty() {
+                        peer_checked.set(true);
+                    } else {
+                        kept_checked.set(true);
+                    }
                     correlation += started.elapsed();
                     Ok(result)
                 },
                 |cursor, ids| {
                     check_stop(self.stop)?;
                     waves += usize::from(self.spec.max_abs_rank_corr.is_some());
+                    progress.scope.wave = Some(wave_index.get());
+                    let kept = kept_checked.replace(false);
+                    let peer = peer_checked.replace(false);
+                    observe::event("wave_decided", || {
+                        json!({
+                            "scope": progress.scope, "kept_checked": kept,
+                            "peer_checked": peer, "selected": ids.len()
+                        })
+                    });
+                    wave_index.set(wave_index.get().saturating_add(1));
                     progress.wave(cursor, ids, ranked.len())
                 },
             )?;
             let count = selected.len();
             // Persist the ordered boundary as soon as selection finishes,
             // even if the independent fill for the next window is still running.
+            progress.scope = parent;
+            backend.set_observation(parent);
             progress.complete_window(selected, shortfalls)?;
+            foreground.status = "completed";
             Ok::<_, FactorServiceError>(count)
         };
         let selected = if let Some((start, scope)) = next
             && self.spec.max_abs_rank_corr.is_some()
             && ranked.len() > 1
         {
+            let target = observe::Scope {
+                window: parent.window.and_then(|w| w.checked_add(1)),
+                prefetch: true,
+                ..parent
+            };
+            target.mark("prefetch_plan");
             let mut result = None;
             backend.with_prefetch(
                 self.stop.unwrap_or(&AtomicBool::new(false)),
@@ -387,7 +439,15 @@ impl Plan<'_> {
                     ok
                 },
                 &mut |backend, stop| {
-                    if let Err(error) = self.prefetch(backend, start, scope, ann, stop) {
+                    backend.set_observation(target);
+                    let mut span = target.span("prefetch");
+                    let result = self.prefetch(backend, start, scope, ann, stop);
+                    span.status = match &result {
+                        Ok(()) => "returned",
+                        Err(_) if stop.load(std::sync::atomic::Ordering::Acquire) => "cancelled",
+                        Err(_) => "error",
+                    };
+                    if let Err(error) = result {
                         tracing::debug!(%error, window_end = %scope.window_end,
                             "rolling prefetch stopped; foreground will recheck the cache");
                     }
@@ -395,6 +455,7 @@ impl Plan<'_> {
             );
             result.ok_or_else(|| invalid("missing foreground rolling selection"))??
         } else {
+            parent.mark("prefetch_disabled");
             select(backend)?
         };
         tracing::info!(
@@ -505,7 +566,18 @@ pub(super) fn build_rolling_slices_with_backend(
     {
         return Err(invalid("rolling checkpoint outside window plan"));
     }
+    let previous_scope = backend.observation();
+    let trace = observe::Scope {
+        set_id: Some(set_id),
+        segment: Some(segment_seq),
+        h: Some(rolling.eval_horizon),
+        ..task
+            .as_ref()
+            .map(|t| observe::Scope::task(t.id, t.epoch))
+            .unwrap_or(previous_scope)
+    };
     let mut tracker = Progress {
+        scope: trace,
         store,
         task,
         state,
@@ -534,6 +606,13 @@ pub(super) fn build_rolling_slices_with_backend(
     };
     for (idx, window) in schedule.iter().copied().enumerate() {
         check_stop(stop)?;
+        tracker.scope = observe::Scope {
+            window: Some(idx),
+            ..trace
+        };
+        backend.set_observation(tracker.scope);
+        let mut window_span = tracker.scope.span("window");
+        tracker.scope.mark("window_enter");
         let (_, start, end, _) = window;
         let mut candidates = store.rolling_slice_candidates(&scope(end), spec)?;
         // A restart must not add newly imported factors to a window already
@@ -611,6 +690,13 @@ pub(super) fn build_rolling_slices_with_backend(
                 let shortfalls = quota::build_tracker(spec)?.shortfalls();
                 tracker.complete_window(Vec::new(), shortfalls)?;
             }
+            window_span.status = if candidates.is_empty() {
+                "empty"
+            } else {
+                "completed"
+            };
+        } else {
+            window_span.status = "restored";
         }
         let done = &tracker.state.completed[idx];
         if let Some(hash) = &done.eval_config_hash {
@@ -639,6 +725,7 @@ pub(super) fn build_rolling_slices_with_backend(
     {
         tracker.save("", true)?;
     }
+    backend.set_observation(previous_scope);
     Ok((built, last_hash))
 }
 

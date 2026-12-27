@@ -85,17 +85,155 @@ impl FromStr for GpSeedSource {
     }
 }
 
-gp_enum!(
-    GpFieldGroup,
-    PriceVolume => "price_volume",
-    DailyBasic => "daily_basic",
-    MoneyFlow => "money_flow",
-    MarginTrading => "margin_trading",
-    FinancialReport => "financial_report",
-    Events => "events",
-    Intraday => "intraday",
-    Ownership => "ownership",
-);
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GpFieldGroup {
+    #[serde(alias = "ohlcv")]
+    PriceVolume,
+    #[serde(alias = "cap_valuation")]
+    DailyBasic,
+    MoneyFlow,
+    MarginTrading,
+    #[serde(alias = "fundamental")]
+    FinancialReport,
+    #[serde(alias = "event")]
+    Events,
+    Intraday,
+    Ownership,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct GpFieldGroupContract {
+    pub canonical: &'static str,
+    pub aliases: &'static [&'static str],
+    pub resolved_groups: &'static [&'static str],
+}
+
+pub const GP_SUPPORTED_CANONICAL_FIELD_GROUPS: &[&str] = &[
+    "ohlcv",
+    "cap_valuation",
+    "flow_margin",
+    "fundamental",
+    "event",
+    "intraday",
+    "ownership",
+];
+
+pub const GP_LEGACY_FIELD_GROUP_ALIASES: &[&str] = &[
+    "price_volume",
+    "daily_basic",
+    "money_flow",
+    "margin_trading",
+    "financial_report",
+    "events",
+    "intraday",
+    "ownership",
+];
+
+pub const GP_FIELD_GROUP_CONTRACTS: &[GpFieldGroupContract] = &[
+    GpFieldGroupContract {
+        canonical: "ohlcv",
+        aliases: &["price_volume"],
+        resolved_groups: &["price_volume"],
+    },
+    GpFieldGroupContract {
+        canonical: "cap_valuation",
+        aliases: &["daily_basic"],
+        resolved_groups: &["daily_basic"],
+    },
+    GpFieldGroupContract {
+        canonical: "flow_margin",
+        aliases: &["money_flow", "margin_trading"],
+        resolved_groups: &["money_flow", "margin_trading"],
+    },
+    GpFieldGroupContract {
+        canonical: "fundamental",
+        aliases: &["financial_report"],
+        resolved_groups: &["financial_report"],
+    },
+    GpFieldGroupContract {
+        canonical: "event",
+        aliases: &["events"],
+        resolved_groups: &["events"],
+    },
+    GpFieldGroupContract {
+        canonical: "intraday",
+        aliases: &[],
+        resolved_groups: &["intraday"],
+    },
+    GpFieldGroupContract {
+        canonical: "ownership",
+        aliases: &[],
+        resolved_groups: &["ownership"],
+    },
+];
+
+impl GpFieldGroup {
+    pub const ALL: &[Self] = &[
+        Self::PriceVolume,
+        Self::DailyBasic,
+        Self::MoneyFlow,
+        Self::MarginTrading,
+        Self::FinancialReport,
+        Self::Events,
+        Self::Intraday,
+        Self::Ownership,
+    ];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::PriceVolume => "price_volume",
+            Self::DailyBasic => "daily_basic",
+            Self::MoneyFlow => "money_flow",
+            Self::MarginTrading => "margin_trading",
+            Self::FinancialReport => "financial_report",
+            Self::Events => "events",
+            Self::Intraday => "intraday",
+            Self::Ownership => "ownership",
+        }
+    }
+
+    /// Resolves either a canonical `capabilities.factor_dsl` `FieldGroup` name or a legacy
+    /// `GpFieldGroup` alias into one or more concrete GP field groups.
+    pub fn resolve_input(raw: &str) -> Option<&'static [Self]> {
+        match raw.trim() {
+            "ohlcv" | "price_volume" => Some(&[Self::PriceVolume]),
+            "cap_valuation" | "daily_basic" => Some(&[Self::DailyBasic]),
+            "flow_margin" => Some(&[Self::MoneyFlow, Self::MarginTrading]),
+            "money_flow" => Some(&[Self::MoneyFlow]),
+            "margin_trading" => Some(&[Self::MarginTrading]),
+            "fundamental" | "financial_report" => Some(&[Self::FinancialReport]),
+            "event" | "events" => Some(&[Self::Events]),
+            "intraday" => Some(&[Self::Intraday]),
+            "ownership" => Some(&[Self::Ownership]),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for GpFieldGroup {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for GpFieldGroup {
+    type Err = String;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        match raw {
+            "price_volume" | "ohlcv" => Ok(Self::PriceVolume),
+            "daily_basic" | "cap_valuation" => Ok(Self::DailyBasic),
+            "money_flow" => Ok(Self::MoneyFlow),
+            "margin_trading" => Ok(Self::MarginTrading),
+            "financial_report" | "fundamental" => Ok(Self::FinancialReport),
+            "events" | "event" => Ok(Self::Events),
+            "intraday" => Ok(Self::Intraday),
+            "ownership" => Ok(Self::Ownership),
+            _ => Err(format!("invalid GpFieldGroup: {raw}")),
+        }
+    }
+}
 
 gp_enum!(
     GpEliteOutcome,
@@ -161,8 +299,7 @@ impl GpSeedConfig {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct GpSpaceConfig {
     pub field_groups: Vec<GpFieldGroup>,
     pub window_grid: Vec<i64>,
@@ -170,6 +307,76 @@ pub struct GpSpaceConfig {
     pub max_ast_depth: usize,
     pub max_ast_nodes: usize,
     pub min_ast_nodes: usize,
+    #[serde(skip)]
+    rejected_field_groups: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct RawGpSpaceConfig {
+    field_groups: Vec<String>,
+    window_grid: Vec<i64>,
+    constants: Vec<f64>,
+    max_ast_depth: usize,
+    max_ast_nodes: usize,
+    min_ast_nodes: usize,
+}
+
+impl Default for RawGpSpaceConfig {
+    fn default() -> Self {
+        let def = GpSpaceConfig::default();
+        Self {
+            field_groups: def
+                .field_groups
+                .into_iter()
+                .map(|g| g.as_str().to_owned())
+                .collect(),
+            window_grid: def.window_grid,
+            constants: def.constants,
+            max_ast_depth: def.max_ast_depth,
+            max_ast_nodes: def.max_ast_nodes,
+            min_ast_nodes: def.min_ast_nodes,
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for GpSpaceConfig {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = RawGpSpaceConfig::deserialize(deserializer)?;
+        let mut field_groups = Vec::new();
+        let mut rejected_field_groups = Vec::new();
+        for token in raw.field_groups {
+            let trimmed = token.trim();
+            if let Some(resolved) = GpFieldGroup::resolve_input(trimmed) {
+                for &g in resolved {
+                    if !field_groups.contains(&g) {
+                        field_groups.push(g);
+                    }
+                }
+            } else {
+                let bad = if trimmed.is_empty() {
+                    token
+                } else {
+                    trimmed.to_owned()
+                };
+                if !rejected_field_groups.contains(&bad) {
+                    rejected_field_groups.push(bad);
+                }
+            }
+        }
+        Ok(Self {
+            field_groups,
+            window_grid: raw.window_grid,
+            constants: raw.constants,
+            max_ast_depth: raw.max_ast_depth,
+            max_ast_nodes: raw.max_ast_nodes,
+            min_ast_nodes: raw.min_ast_nodes,
+            rejected_field_groups,
+        })
+    }
 }
 
 impl Default for GpSpaceConfig {
@@ -181,6 +388,7 @@ impl Default for GpSpaceConfig {
             max_ast_depth: 5,
             max_ast_nodes: 20,
             min_ast_nodes: 3,
+            rejected_field_groups: Vec::new(),
         }
     }
 }
@@ -194,6 +402,14 @@ impl GpSpaceConfig {
     }
 
     pub fn validate(&self) -> Result<(), String> {
+        if !self.rejected_field_groups.is_empty() {
+            return Err(format!(
+                "unsupported GP space.field_groups: {:?}; supported canonical field_groups: [{}]; legacy aliases: [{}]",
+                self.rejected_field_groups,
+                GP_SUPPORTED_CANONICAL_FIELD_GROUPS.join(", "),
+                GP_LEGACY_FIELD_GROUP_ALIASES.join(", "),
+            ));
+        }
         if self.field_groups.is_empty() {
             return Err("space.field_groups must not be empty".into());
         }
