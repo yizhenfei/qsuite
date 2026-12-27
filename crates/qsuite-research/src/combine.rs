@@ -1061,12 +1061,17 @@ pub(crate) fn ensure_segment_continuation_model(
     Ok(rec)
 }
 
-struct GruContinuationSupplyClear<'a>(&'a mut dyn KernelBackend, ComputeDemandSpec);
+struct GruContinuationSupplyClear<'a>(
+    &'a mut dyn KernelBackend,
+    ComputeDemandSpec,
+    qsuite_worker_proto::observe::Scope,
+);
 
 impl Drop for GruContinuationSupplyClear<'_> {
     fn drop(&mut self) {
         self.0
             .report_supply_spec("gru_continuation", self.1.clone(), 0, 0);
+        self.0.set_observation(self.2);
     }
 }
 
@@ -1185,7 +1190,15 @@ pub(crate) fn ensure_segment_gru_continuation_model(
         .estimated_units()
         .max(1);
     backend.report_supply_spec("gru_continuation", demand_spec.clone(), units, units);
-    let _supply_clear = GruContinuationSupplyClear(backend, demand_spec);
+    let previous = backend.observation();
+    let scope = qsuite_worker_proto::observe::Scope {
+        segment: Some(segment_seq),
+        continuation: Some(factor.id),
+        model: None,
+        ..previous
+    };
+    backend.set_observation(scope);
+    let _supply_clear = GruContinuationSupplyClear(backend, demand_spec, previous);
     let seeds = train_cfg.gru.seeds.len().max(1);
     let epochs = train_cfg.gru.epochs.max(1);
     let estimated_folds = units / seeds;
@@ -1389,6 +1402,7 @@ pub(crate) fn ensure_segment_gru_continuation_model(
     combined_folds.extend(out.folds);
     let combined_bytes =
         qsuite_factor_types::gru::encode_gru_models_blob(&combined_models).map_err(invalid)?;
+    let mut save = scope.span("gru_save");
     let combined_sha = put_blob(blobs_dir, &combined_bytes)?;
     let rec = SegmentGruModelRecord {
         factor_id: factor.id,
@@ -1401,6 +1415,7 @@ pub(crate) fn ensure_segment_gru_continuation_model(
         created_at: String::new(),
     };
     store.save_segment_gru_model(&rec)?;
+    save.status = "committed";
     Ok(rec)
 }
 

@@ -1,3 +1,4 @@
+use super::observation::{Scan, Trace};
 use super::*;
 use super::{
     batch::{Input, ReadyItem, result_size},
@@ -5,6 +6,7 @@ use super::{
 };
 use qsuite_mining::ComputeBackend;
 use qsuite_storage::tasks::{TaskPriority, TaskStatus, TaskStore};
+use serde_json::json;
 use std::time::Instant;
 use tokio::sync::oneshot::error::RecvError;
 
@@ -58,10 +60,24 @@ enum ProducerMsg {
     Done,
 }
 
-struct Ticket(Arc<WorkerCluster>, u64);
+// Before submission there is no ticket. Keep admission diagnostics on
+// cancellation as well, without releasing a non-existent batch.
+struct Admission(Option<Arc<Scan>>);
+impl Drop for Admission {
+    fn drop(&mut self) {
+        if let Some(scan) = &self.0 {
+            scan.report();
+        }
+    }
+}
+
+struct Ticket(Arc<WorkerCluster>, u64, Option<Arc<Scan>>);
 impl Drop for Ticket {
     fn drop(&mut self) {
         self.0.release_batch(self.1);
+        if let Some(s) = &self.2 {
+            s.report();
+        }
     }
 }
 
@@ -79,6 +95,7 @@ impl Drop for BackpressureGuard<'_> {
 }
 
 struct BatchAccounting {
+    scope: Option<observe::Scope>,
     cluster: Arc<WorkerCluster>,
     kind: CostBucket,
     task: Option<TaskMetrics>,
@@ -98,8 +115,17 @@ impl BatchAccounting {
         }
     }
     fn persist(&mut self) {
+        let mut span = self
+            .scope
+            .filter(|_| {
+                !self.samples.is_empty() || self.task.as_ref().is_some_and(|t| !t.is_empty())
+            })
+            .map(|s| s.span("accounting"));
         self.cluster
             .record(self.kind, &self.samples, self.task.as_ref(), self.core_secs);
+        if let Some(s) = &mut span {
+            s.status = "returned";
+        }
         self.samples.clear();
         self.core_secs = 0.;
         if let Some(task) = &mut self.task {
@@ -141,6 +167,7 @@ impl Drop for BatchAccounting {
 }
 
 struct WorkerWait {
+    scan: Option<Arc<Scan>>,
     id: u64,
     cluster: Arc<WorkerCluster>,
     task: Option<(i64, i64)>,
@@ -366,6 +393,8 @@ fn wire_error(e: ComputeErrorWire) -> ProtoError {
 struct Dispatch {
     cluster: Arc<WorkerCluster>,
     workload: WorkloadId,
+    observation: observe::Scope,
+    claim: Option<(i64, i64)>,
     prefetch: bool,
     manifest: Option<String>,
     manifest_pin: Option<Arc<ManifestPin>>,
@@ -381,10 +410,29 @@ type AttemptResult = (
     Attempt,
     Result<Result<Reply, RecvError>, tokio::time::error::Elapsed>,
     Instant,
+    Option<Box<Trace>>,
 );
 impl Dispatch {
+    fn scope(&self) -> observe::Scope {
+        observe::Scope {
+            task_id: self.workload.task_id(),
+            // The DB epoch is a business input and can change before the first pin.
+            // Never promote it to a diagnostic identity for a stale executor.
+            run_epoch: self.claim.and_then(|(id, epoch)| {
+                (self.workload.task_id() == Some(id)
+                    && self.epoch.is_none_or(|actual| actual == epoch))
+                .then_some(epoch)
+            }),
+            prefetch: self.prefetch,
+            ..self.observation
+        }
+    }
+    fn observed(&self) -> bool {
+        self.workload.observable() && observe::enabled()
+    }
     fn accounting(&self, kind: impl Into<CostBucket>) -> BatchAccounting {
         BatchAccounting {
+            scope: self.observed().then(|| self.scope()),
             cluster: self.cluster.clone(),
             kind: kind.into(),
             task: self
@@ -398,6 +446,7 @@ impl Dispatch {
     }
     fn worker_wait(&self, id: u64) -> WorkerWait {
         WorkerWait {
+            scan: None,
             id,
             cluster: self.cluster.clone(),
             // Only foreground waits belong in task progress and retry budgets.
@@ -472,8 +521,16 @@ impl Dispatch {
         screen_group: Option<u64>,
     ) -> Result<Ticket, ProtoError> {
         if input.bytes > 4 * MAX_MESSAGE_BYTES {
+            if self.observed() {
+                observe::event("admit_rejected", || {
+                    json!({
+                        "scope": self.scope(), "kind": input.kind(), "bytes": input.bytes, "reason": "too_large"
+                    })
+                });
+            }
             return Err(ProtoError::TooLarge);
         }
+        let check_start = self.observed().then(Instant::now);
         let (run_epoch, priority) = self.context()?;
         // Validate and sum all fingerprint lengths once, before locking the scheduler.
         let explicit_demand = if let ComputeRequest::CurateScreen(frame) = &input.payload {
@@ -492,6 +549,21 @@ impl Dispatch {
         self.epoch = Some(run_epoch);
         let cluster = &self.cluster;
         let batch_id = cluster.next_id();
+        let scan = self.observed().then(|| {
+            Arc::new(Scan {
+                scope: self.scope(),
+                batch_id,
+                ..Default::default()
+            })
+        });
+        let mut admission = Admission(scan);
+        let scan = &admission.0;
+        if let Some(s) = scan {
+            observe::event("admit", || {
+                json!({"scope":s.scope,"batch_id":batch_id,"kind":input.kind(),"items":input.len(),
+                    "bytes":input.bytes,"check_start_us":check_start.and_then(observe::offset)})
+            });
+        }
         let mut updates = cluster.updates();
         loop {
             self.check_drain()?;
@@ -514,9 +586,14 @@ impl Dispatch {
                 if self.prefetch {
                     fits_bytes = fits_bytes.saturating_add(scheduler::STREAM_BUFFER_WATERMARK);
                 }
-                if scheduler.fits(self.workload, fits_bytes, count_new) {
+                if let Some(reason) = scheduler.rejection(self.workload, fits_bytes, count_new) {
+                    if let Some(s) = scan {
+                        s.rejected.get_or_init(|| (Instant::now(), reason));
+                    }
+                } else {
                     scheduler.submit(
                         ComputeBatch {
+                            scan: scan.clone(),
                             task_id: self.workload,
                             prefetch: self.prefetch,
                             run_epoch,
@@ -548,25 +625,49 @@ impl Dispatch {
                     );
                     cluster.scale_wake.notify_one();
                     cluster.updates.send_replace(());
-                    return Ok(Ticket(cluster.clone(), batch_id));
-                }
-                // Speculative cache fills must not queue behind the foreground
-                // when the task or cluster input budget has been exhausted.
-                if self.prefetch {
-                    return Err(ProtoError::Cancelled);
+                    if let Some(s) = scan {
+                        let _ = s.admitted.set(Instant::now());
+                    }
+                    return Ok(Ticket(cluster.clone(), batch_id, admission.0.take()));
                 }
             }
+            // Speculative cache fills must not queue behind the foreground
+            // when the task or cluster input budget has been exhausted.
+            if self.prefetch {
+                return Err(ProtoError::Cancelled);
+            }
+            let wait = scan.as_ref().map(|_| Instant::now());
             let _ = updates.changed().await;
+            if let (Some(s), Some(wait)) = (scan, wait) {
+                s.admission_wait
+                    .fetch_add(observe::us(wait.elapsed()), Ordering::Relaxed);
+            }
         }
     }
-    fn send(&self, input: &Input, a: &mut Attempt) -> Result<(), ProtoError> {
+    fn send(
+        &self,
+        input: &Input,
+        a: &mut Attempt,
+        mut trace: Option<&mut Trace>,
+    ) -> Result<(), ProtoError> {
         a.started_at = Instant::now();
         let payload = if let Some(tile) = &a.tile {
             tile.request(input, a.chunk.range.start)?
         } else {
-            input.slice(a.chunk.range.clone())
+            input.slice_observed(a.chunk.range.clone(), trace.as_mut().map(|t| &mut t.model))
         };
         a.kind = payload.kind();
+        if let Some(t) = trace.as_deref_mut() {
+            t.rtt = Some(a.started_at);
+            t.action = Some(observe::Action::new(&payload));
+            t.sampled = observe::sample(&t.key, a.kind, false);
+            if t.sampled {
+                observe::event(
+                    "dispatch",
+                    || json!({"scope":t.scope(),"identifiable":t.identifiable,"key":t.key,"request":t.action,"worker_id":t.worker,"attempt_id":t.attempt,"batch_id":a.batch_id}),
+                );
+            }
+        }
         let frame = MasterToWorker::Request {
             req_id: a.req_id,
             manifest_id: input.manifest_id.clone(),
@@ -574,6 +675,9 @@ impl Dispatch {
             payload,
         }
         .encode()?;
+        if let Some(t) = trace.as_deref_mut() {
+            t.encoded = Some(Instant::now());
+        }
         let bytes = frame.len() as u64;
         let mut nodes = self.cluster.nodes.lock().unwrap();
         let Some(n) = nodes.get_mut(&a.worker) else {
@@ -590,6 +694,10 @@ impl Dispatch {
             return Ok(());
         }
         a.request_bytes = bytes;
+        if let Some(t) = trace {
+            t.enqueued = Some(Instant::now());
+            t.status = "abandoned";
+        }
         if let WorkloadId::MiningJob(job) = self.workload
             && let Some(last) = self.cluster.last_job_workers.lock().unwrap().get_mut(&job)
         {
@@ -610,9 +718,16 @@ impl Dispatch {
         stats: ChunkExecStats,
         release_lease: bool,
         timed_out: bool,
+        mut trace: Option<Box<Trace>>,
     ) -> Result<(), ProtoError> {
         let mut s = self.cluster.scheduler.lock().unwrap();
-        if !s.settle(&a, stats, false, release_lease) {
+        let settled = s.settle(&a, stats, false, release_lease);
+        if let Some(t) = &mut trace {
+            t.settle_return = Some(Instant::now());
+            t.settled = Some(settled);
+            t.disposition = if settled { "rejected" } else { "expired" };
+        }
+        if !settled {
             return Ok(());
         }
         let batch = s.batches.get_mut(&a.batch_id).unwrap();
@@ -623,6 +738,9 @@ impl Dispatch {
         if matches!(error, ProtoError::DrainingRejected) {
             c.avoid = Some(a.worker);
             c.retry_at = Instant::now();
+            if let Some(t) = &mut trace {
+                t.disposition = "retry";
+            }
             batch.retries.push(c);
             self.cluster.updates.send_replace(());
             return Ok(());
@@ -659,6 +777,9 @@ impl Dispatch {
                 tracing::info!(task_id = ?self.workload.task_id(), worker = a.worker,
                     req_id = a.req_id, range = ?c.range, tile = ?batch.matrices[&c.range.start].tile(),
                     %error, "repartitioning correlation request");
+                if let Some(t) = &mut trace {
+                    t.disposition = "retry";
+                }
                 batch.retries.push(c);
                 self.cluster.updates.send_replace(());
                 return Ok(());
@@ -677,6 +798,9 @@ impl Dispatch {
                     tracing::info!(task_id = ?self.workload.task_id(), worker = a.worker,
                         req_id = a.req_id, kind = ?batch.input.kind(), range = ?c.range,
                         mid, %error, "splitting rejected compute request");
+                    if let Some(t) = &mut trace {
+                        t.disposition = "split_retry";
+                    }
                     batch.retry_smaller(c, mid);
                     self.cluster.updates.send_replace(());
                     return Ok(());
@@ -717,6 +841,9 @@ impl Dispatch {
             tracing::warn!(task_id = ?self.workload.task_id(), worker = a.worker,
                 req_id = a.req_id, kind = ?batch.input.kind(), range = ?c.range,
                 tile = ?a.tile, declines = c.busy_retries, %error, "waiting for compute capacity");
+            if let Some(t) = &mut trace {
+                t.disposition = "retry";
+            }
             batch.retries.push(c);
             self.cluster.updates.send_replace(());
             return Ok(());
@@ -745,6 +872,9 @@ impl Dispatch {
             ProtoError::ManifestMismatch(_) | ProtoError::Storage(_) => {}
             _ => return Err(error),
         }
+        if let Some(t) = &mut trace {
+            t.disposition = "retry";
+        }
         batch.retries.push(c);
         self.cluster.updates.send_replace(());
         Ok(())
@@ -757,7 +887,25 @@ impl Dispatch {
         accounting: &mut BatchAccounting,
         wait_tracker: &mut ResourceWaitTracker,
     ) -> Result<(), ProtoError> {
-        let (a, result, finished_at) = done;
+        let (a, result, finished_at, mut trace) = done;
+        if let Some(t) = &mut trace {
+            t.joined = Some(Instant::now());
+            t.resumed = Some(finished_at);
+            t.status = match &result {
+                Err(_) => "timeout",
+                Ok(Err(_)) => "disconnected",
+                Ok(Ok((r, stats))) => {
+                    t.stats = Some(*stats);
+                    match r {
+                        Err(e) => {
+                            t.error = Some(e.kind);
+                            "worker_error"
+                        }
+                        Ok(_) => "reply",
+                    }
+                }
+            };
+        }
         let request = RequestMetrics::attempt(&a, finished_at);
         let (response, stats) = match result {
             Err(_) => {
@@ -774,6 +922,7 @@ impl Dispatch {
                     Default::default(),
                     false,
                     true,
+                    trace,
                 );
             }
             Ok(Err(_)) => {
@@ -784,6 +933,7 @@ impl Dispatch {
                     Default::default(),
                     true,
                     false,
+                    trace,
                 );
             }
             Ok(Ok(reply)) => reply,
@@ -792,10 +942,27 @@ impl Dispatch {
             Ok(o) => o,
             Err(e) => {
                 accounting.add(request, Outcome::Worker(e.kind), Some(stats));
-                return self.retry(a, wire_error(e), stats, true, false);
+                return self.retry(a, wire_error(e), stats, true, false, trace);
             }
         };
-        let result = self.accept(&a, input, output, accounting, response, stats);
+        if let Some(t) = &mut trace {
+            t.accept = Some(Instant::now());
+            t.disposition = "invalid";
+        }
+        let result = self.accept(
+            &a,
+            input,
+            output,
+            accounting,
+            response,
+            stats,
+            trace.as_deref_mut(),
+        );
+        if matches!(result, Err(ProtoError::Cancelled))
+            && let Some(t) = &mut trace
+        {
+            t.disposition = "cancelled";
+        }
         if result.is_ok() {
             wait_tracker.progressed(input.kind(), a.chunk.range.start);
         }
@@ -808,6 +975,10 @@ impl Dispatch {
         result
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "optional attempt metadata follows validation and settlement"
+    )]
     fn accept(
         &self,
         a: &Attempt,
@@ -816,12 +987,24 @@ impl Dispatch {
         accounting: &mut BatchAccounting,
         response: ComputeResponse,
         stats: ChunkExecStats,
+        mut trace: Option<&mut Trace>,
     ) -> Result<(), ProtoError> {
         self.context()?;
         input.validate(a.chunk.range.clone(), &response)?;
         let mut bytes = result_size(&response)?;
+        if let Some(t) = trace.as_deref_mut() {
+            t.validated = Some(Instant::now());
+        }
         let mut scheduler = self.cluster.scheduler.lock().unwrap();
-        if !scheduler.settle(a, stats, true, true) {
+        let settled = scheduler.settle(a, stats, true, true);
+        if let Some(t) = trace.as_deref_mut() {
+            t.settle_return = Some(Instant::now());
+            t.settled = Some(settled);
+            if !settled {
+                t.disposition = "expired";
+            }
+        }
+        if !settled {
             return Ok(());
         }
         if !scheduler.batches[&a.batch_id].streaming && !scheduler.fits(self.workload, bytes, false)
@@ -849,6 +1032,9 @@ impl Dispatch {
                 let mut next = a.chunk.clone();
                 next.resized();
                 batch.retries.push(next);
+                if let Some(t) = trace {
+                    t.disposition = "tile";
+                }
                 self.cluster.updates.send_replace(());
                 return Ok(());
             }
@@ -884,6 +1070,10 @@ impl Dispatch {
             return Err(ProtoError::Invalid("duplicate chunk"));
         }
         self.cluster.updates.send_replace(());
+        drop(scheduler);
+        if let Some(t) = trace {
+            t.accepted(stats);
+        }
         Ok(())
     }
 
@@ -941,7 +1131,10 @@ impl Dispatch {
             }
             if pinned_worker.is_none() && !local && cluster.local_enabled() && !state.startup_failed
             {
-                if let Err(e) = cluster.ensure_local(&self.drain).await {
+                if let Err(e) = cluster
+                    .prepare_local(&self.drain, state.scan.as_deref())
+                    .await
+                {
                     if !capable && !cluster.cloud_enabled.load(Ordering::Acquire) {
                         return Err(e);
                     }
@@ -1027,6 +1220,7 @@ impl Dispatch {
         let mut output = BTreeMap::new();
         let mut accounting = self.accounting(&input.payload);
         let mut state = self.worker_wait(ticket.1);
+        state.scan = ticket.2.clone();
         let mut wait_tracker =
             ResourceWaitTracker::new(cluster.clone(), state.task, format!("{:?}:0", input.kind()));
         loop {
@@ -1079,11 +1273,19 @@ impl Dispatch {
                 )
             };
             if !pending && tasks.is_empty() {
+                let mut draining = ticket
+                    .2
+                    .as_ref()
+                    .filter(|_| stream.is_none())
+                    .map(|s| s.scope.span("batch_drain"));
                 self.context()?;
                 if delivered != input.len() || !output.is_empty() {
                     return Err(ProtoError::Invalid("incomplete batch"));
                 }
                 wait_tracker.resolved();
+                if let Some(span) = &mut draining {
+                    span.status = "resolved";
+                }
                 return Ok((ticket, ordered));
             }
             if *cluster.closing.borrow() {
@@ -1106,9 +1308,16 @@ impl Dispatch {
                     now,
                 )?;
                 if let Some((mut a, rx)) = cluster.allocate(ticket.1, progress.clone())? {
+                    let mut trace = Trace::start(&ticket.2, &a);
                     state.set(None);
+                    if let Some(t) = &mut trace {
+                        t.cleared = Some(Instant::now());
+                    }
                     wait_tracker.flush();
-                    if let Err(e) = self.send(&input, &mut a) {
+                    if let Err(e) = self.send(&input, &mut a, trace.as_deref_mut()) {
+                        if let Some(t) = &mut trace {
+                            t.status = "send_error";
+                        }
                         accounting.add(
                             RequestMetrics::attempt(&a, Instant::now()),
                             Outcome::SendFailed,
@@ -1125,7 +1334,7 @@ impl Dispatch {
                     let deadline = self.timeout.take().map_or(deadline, |d| Instant::now() + d);
                     tasks.spawn(async move {
                         let reply = tokio::time::timeout_at(deadline.into(), rx).await;
-                        (a, reply, Instant::now())
+                        (a, reply, Instant::now(), trace)
                     });
                     tokio::task::yield_now().await;
                     continue;
@@ -1133,10 +1342,21 @@ impl Dispatch {
             } else {
                 self.check_pinned(pinned_worker)?;
             }
+            let wait_started = ticket
+                .2
+                .as_ref()
+                .filter(|_| pending)
+                .map(|_| Instant::now());
+            let woke = || {
+                if let (Some(s), Some(t)) = (&ticket.2, wait_started) {
+                    s.wait
+                        .fetch_add(observe::us(t.elapsed()), Ordering::Relaxed);
+                }
+            };
             tokio::select! {
-                Some(done)=tasks.join_next()=>self.complete(done.map_err(std::io::Error::other)?,&input,&mut output,&mut accounting,&mut wait_tracker)?,
-                _=updates.changed()=>{},
-                _=tokio::time::sleep(Duration::from_millis(100)),if pending=>{},
+                Some(done)=tasks.join_next()=>{woke();self.complete(done.map_err(std::io::Error::other)?,&input,&mut output,&mut accounting,&mut wait_tracker)?},
+                _=updates.changed()=>woke(),
+                _=tokio::time::sleep(Duration::from_millis(100)),if pending=>woke(),
             }
         }
     }
@@ -1160,6 +1380,7 @@ impl Dispatch {
         let mut output = BTreeMap::new();
         let mut accounting = self.accounting(kind);
         let mut state = self.worker_wait(ticket.1);
+        state.scan = ticket.2.clone();
         let mut wait_tracker =
             ResourceWaitTracker::new(cluster.clone(), state.task, format!("{kind:?}:0"));
         let mut producer_closed = false;
@@ -1375,12 +1596,19 @@ impl Dispatch {
                 )?;
                 let (ptx, mut prx) = mpsc::unbounded_channel();
                 if let Some((mut a, rx)) = cluster.allocate(ticket.1, Some(ptx))? {
+                    let mut trace = Trace::start(&ticket.2, &a);
                     state.set(None);
+                    if let Some(t) = &mut trace {
+                        t.cleared = Some(Instant::now());
+                    }
                     wait_tracker.flush();
                     let idx = a.chunk.range.start;
                     let attempt_id = a.attempt_id;
                     active_attempts.insert(idx, attempt_id);
-                    if let Err(e) = self.send(&input, &mut a) {
+                    if let Err(e) = self.send(&input, &mut a, trace.as_deref_mut()) {
+                        if let Some(t) = &mut trace {
+                            t.status = "send_error";
+                        }
                         accounting.add(
                             RequestMetrics::attempt(&a, Instant::now()),
                             Outcome::SendFailed,
@@ -1422,14 +1650,26 @@ impl Dispatch {
                     let deadline = self.timeout.take().map_or(deadline, |d| Instant::now() + d);
                     tasks.spawn(async move {
                         let reply = tokio::time::timeout_at(deadline.into(), rx).await;
-                        (a, reply, Instant::now())
+                        (a, reply, Instant::now(), trace)
                     });
                     tokio::task::yield_now().await;
                     continue;
                 }
             }
+            let wait_started = ticket
+                .2
+                .as_ref()
+                .filter(|_| pending)
+                .map(|_| Instant::now());
+            let woke = || {
+                if let (Some(s), Some(t)) = (&ticket.2, wait_started) {
+                    s.wait
+                        .fetch_add(observe::us(t.elapsed()), Ordering::Relaxed);
+                }
+            };
             tokio::select! {
                 Some(msg) = producer_rx.recv(), if !producer_closed => {
+                    woke();
                     match msg {
                         ProducerMsg::Item { idx, item } => {
                             let bytes = item.bytes;
@@ -1467,6 +1707,7 @@ impl Dispatch {
                     }
                 }
                 Some(done) = tasks.join_next() => {
+                    woke();
                     let done = done.map_err(std::io::Error::other)?;
                     let idx = done.0.chunk.range.start;
                     let attempt_id = done.0.attempt_id;
@@ -1489,13 +1730,14 @@ impl Dispatch {
                         item_errors.insert(idx, err);
                     }
                 }
-                _ = updates.changed() => {},
-                _ = tokio::time::sleep(Duration::from_millis(100)), if pending => {},
+                _ = updates.changed() => woke(),
+                _ = tokio::time::sleep(Duration::from_millis(100)), if pending => woke(),
             }
         }
     }
 }
 pub(crate) struct ClusterComputeBackend {
+    winner: Option<observe::Winner>,
     runtime: Option<tokio::runtime::Handle>,
     dispatch: Dispatch,
     cancel: watch::Receiver<bool>,
@@ -1516,6 +1758,8 @@ impl ClusterComputeBackend {
             .clone()
             .or_else(|| tokio::runtime::Handle::try_current().ok());
         fork.dispatch.on_waiting = self.dispatch.on_waiting.clone();
+        fork.dispatch.observation = self.dispatch.observation;
+        fork.dispatch.claim = self.dispatch.claim;
         fork.dispatch.prefetch = self.dispatch.prefetch;
         fork.dispatch.epoch = self.dispatch.epoch;
         fork.dispatch.manifest = self.dispatch.manifest.clone();
@@ -1535,7 +1779,10 @@ impl ClusterComputeBackend {
     ) -> Self {
         Self {
             runtime: None,
+            winner: None,
             dispatch: Dispatch {
+                observation: Default::default(),
+                claim: None,
                 cluster,
                 workload,
                 prefetch: false,
@@ -1554,6 +1801,10 @@ impl ClusterComputeBackend {
             finalized: false,
             telemetry: Default::default(),
         }
+    }
+    pub(crate) fn with_observation_claim(mut self, claim: Option<(i64, i64)>) -> Self {
+        self.dispatch.claim = claim;
+        self
     }
     pub(crate) fn with_on_waiting(mut self, callback: Box<dyn Fn(bool) + Send + Sync>) -> Self {
         self.dispatch.on_waiting = Some(callback.into());
@@ -1706,6 +1957,7 @@ impl ClusterComputeBackend {
         pinned_worker: Option<u64>,
         progress_tx: Option<mpsc::UnboundedSender<KernelProgress>>,
     ) -> Result<ComputeResponse, ProtoError> {
+        self.winner = None;
         if let ComputeRequest::FinalizeRound(batch) = req {
             return self.finalize(batch, pinned_worker).await;
         }
@@ -1737,18 +1989,39 @@ impl ClusterComputeBackend {
             }
             _ => {}
         }
+        let mut assembly = self
+            .dispatch
+            .observed()
+            .then(|| self.dispatch.scope().span("assemble"));
         let input = Arc::new(Input::new(req, self.dispatch.manifest.clone())?);
-        let (_ticket, results) = self
+        if let Some(span) = &mut assembly {
+            span.status = "ready";
+        }
+        drop(assembly);
+        let (ticket, results) = self
             .dispatch
             .run(input.clone(), pinned_worker, None, None, progress_tx)
             .await?;
+        let merge_start = ticket.2.as_ref().map(|_| Instant::now());
         let mut best = 0;
         let mut responses = Vec::new();
         for (id, out) in results {
             self.observe_response(id, &out, &mut best);
             responses.push(out)
         }
-        input.merge(responses)
+        let result = input.merge(responses);
+        if let Some(s) = &ticket.2 {
+            if matches!(&result, Ok(ComputeResponse::BacktestCompleted(_)))
+                && s.accepted.load(Ordering::Relaxed) == 1
+            {
+                self.winner = s.winner.get().cloned();
+            }
+            observe::event("merge", || {
+                json!({"scope":s.scope,"batch_id":s.batch_id,"ok":result.is_ok(),
+                    "start_us":merge_start.and_then(observe::offset)})
+            });
+        }
+        result
     }
     fn observe_response(&mut self, id: u64, out: &ComputeResponse, best: &mut usize) {
         self.touched.insert(id);
@@ -1808,6 +2081,9 @@ impl ClusterComputeBackend {
     }
     fn ensure_manifest_pinned(&mut self) -> Result<(), ProtoError> {
         if self.dispatch.manifest_pin.is_some() {
+            if self.dispatch.observed() {
+                self.dispatch.scope().mark("pin_reused");
+            }
             return Ok(());
         }
         let cluster = self.dispatch.cluster.clone();
@@ -1821,8 +2097,15 @@ impl ClusterComputeBackend {
             }
             return Ok(());
         };
+        if self.dispatch.observed() {
+            self.dispatch.scope().mark("pin_start");
+        }
         let (run_epoch, _) = self.dispatch.context()?;
         self.dispatch.epoch = Some(run_epoch);
+        let mut binding = self
+            .dispatch
+            .observed()
+            .then(|| self.dispatch.scope().span("snapshot"));
         let existing: Option<String> = cluster
             .pool
             .read()
@@ -1843,14 +2126,21 @@ impl ClusterComputeBackend {
             let pin = cluster.pin_manifest(id.clone());
             self.dispatch.manifest = Some(id);
             self.dispatch.manifest_pin = Some(Arc::new(pin));
+            if let Some(b) = &mut binding {
+                b.status = "reused";
+            }
             return Ok(());
         }
+        let bind_tx = std::cell::Cell::new(None);
+        let bind_stamp = std::cell::Cell::new(None);
+        let bind_commit = std::cell::Cell::new(None);
         let bound: Result<Option<(String, ManifestPin)>, ProtoError> = store
             .with_market_read_lock(|| -> std::result::Result<Result<Option<(String, ManifestPin)>, ProtoError>, qsuite_store::StoreError> {
                 let Some(current_id) = store.current_manifest_id()? else {
                     return Ok(Ok(None));
                 };
                 let mut pin = cluster.pin_manifest(current_id.clone());
+                bind_tx.set(binding.as_ref().map(|_| Instant::now()));
                 let result = cluster.pool.write_tx(|tx| -> Result<String, JobsError> {
                     let task = TaskStore::get_task_in(tx, task_id)?
                         .ok_or(qsuite_storage::StorageError::TaskConflict(task_id))?;
@@ -1867,6 +2157,7 @@ impl ClusterComputeBackend {
                         crate::manager::tasks::initial_checkpoint_cursor_in(tx, task_id, task.kind)?
                     };
                     let now = crate::store::timestamp(Utc::now());
+                    bind_stamp.set(binding.as_ref().map(|_| Instant::now()));
                     Ok(TaskStore::bind_task_snapshot_in(
                         tx,
                         task_id,
@@ -1876,6 +2167,7 @@ impl ClusterComputeBackend {
                         &now,
                     )?)
                 });
+                bind_commit.set(binding.as_ref().filter(|_|result.is_ok()).map(|_| Instant::now()));
                 let bound_raw = match result {
                     Ok(id) => id,
                     Err(e) => return Ok(Err(ProtoError::Storage(e.to_string()))),
@@ -1893,12 +2185,28 @@ impl ClusterComputeBackend {
                 Ok(Ok(Some((bound_id, pin))))
             })
             .map_err(|e| ProtoError::Storage(e.to_string()))?;
+        if binding.is_some() {
+            observe::event(
+                "bind_tx",
+                || json!({"scope":self.dispatch.scope(),"start_us":bind_tx.get().and_then(observe::offset),"stamp_us":bind_stamp.get().and_then(observe::offset),"commit_us":bind_commit.get().and_then(observe::offset)}),
+            );
+        }
         match bound? {
             Some((id, pin)) => {
+                if let Some(b) = &mut binding {
+                    b.status = if bind_stamp.get().is_some() {
+                        "bound"
+                    } else {
+                        "reused"
+                    };
+                }
                 self.dispatch.manifest = Some(id);
                 self.dispatch.manifest_pin = Some(Arc::new(pin));
             }
             None => {
+                if let Some(b) = &mut binding {
+                    b.status = "absent";
+                }
                 self.dispatch.manifest = None;
             }
         }
@@ -1992,6 +2300,9 @@ impl ClusterComputeBackend {
         notify.notify_waiters();
         drop(rx);
         let joined = handle.block_on(producer);
+        if matches!(result, Err(ProtoError::Cancelled)) && self.dispatch.observed() {
+            self.dispatch.scope().mark("stream_cancelled");
+        }
         result.and_then(|()| joined.map_err(|e| ProtoError::Io(std::io::Error::other(e))))
     }
 
@@ -2089,7 +2400,10 @@ impl ClusterComputeBackend {
                 };
                 let idx = next_build;
                 match source.build_request(idx).and_then(ReadyItem::new) {
-                    Ok(item) => {
+                    Ok(mut item) => {
+                        if self.dispatch.observed() {
+                            item.model = source.model_index(idx);
+                        }
                         produced_bytes_window = produced_bytes_window.saturating_add(item.bytes);
                         slot.send(ProducerMsg::Item { idx, item });
                         next_build += 1;
@@ -2164,6 +2478,9 @@ impl ClusterComputeBackend {
         drop(prod_tx);
         drop(ev_rx);
         let joined = handle.block_on(coordinator);
+        if matches!(result, Err(ProtoError::Cancelled)) && self.dispatch.observed() {
+            self.dispatch.scope().mark("stream_cancelled");
+        }
         result.and_then(|()| joined.map_err(|e| ProtoError::Io(std::io::Error::other(e))))
     }
 
@@ -2210,7 +2527,11 @@ impl ClusterComputeBackend {
                 }
             }
         };
-        run_until_cancelled(cancel, stop, &drain, execute)
+        let result = run_until_cancelled(cancel, stop, &drain, execute);
+        if matches!(result, Err(ProtoError::Cancelled)) && self.dispatch.observed() {
+            self.dispatch.scope().mark("request_cancelled");
+        }
+        result
     }
 }
 
@@ -2325,13 +2646,24 @@ impl Drop for StopPrefetch<'_> {
 }
 
 impl KernelBackend for ClusterComputeBackend {
+    fn observation(&self) -> observe::Scope {
+        self.dispatch.scope()
+    }
+    fn set_observation(&mut self, scope: observe::Scope) {
+        self.dispatch.observation = scope;
+    }
+    fn take_backtest_winner(&mut self) -> Option<observe::Winner> {
+        self.winner.take()
+    }
     fn with_prefetch(
         &mut self,
         stop: &AtomicBool,
         foreground: &mut dyn FnMut(&mut dyn KernelBackend) -> bool,
         prefetch: &mut PrefetchCallback<'_>,
     ) {
+        let scope_trace = self.dispatch.scope();
         if self.dispatch.prefetch || stop.load(Ordering::Acquire) || *self.cancel.borrow() {
+            scope_trace.mark("prefetch_skipped");
             foreground(self);
             return;
         }
@@ -2344,10 +2676,19 @@ impl KernelBackend for ClusterComputeBackend {
         }));
         let child_stop = AtomicBool::new(false);
         std::thread::scope(|scope| {
-            let child = std::thread::Builder::new()
-                .spawn_scoped(scope, || prefetch(&mut fork, &child_stop));
+            scope_trace.mark("spawn");
+            let child = std::thread::Builder::new().spawn_scoped(scope, || {
+                let start = observe::now();
+                prefetch(&mut fork, &child_stop);
+                start.zip(observe::now())
+            });
+            if child.is_err() {
+                scope_trace.mark("spawn_failed");
+            }
             let cancel = StopPrefetch(&child_stop);
+            let foreground_start = observe::now();
             let success = foreground(self);
+            let foreground_end = observe::now();
             if let Ok(child) = child {
                 // The fork shares the cancel watch. Callers can also stop a
                 // task using only the borrowed atomic while we wait for it.
@@ -2359,10 +2700,30 @@ impl KernelBackend for ClusterComputeBackend {
                 {
                     std::thread::sleep(Duration::from_millis(10));
                 }
+                let stopped = observe::now();
                 drop(cancel);
-                if child.join().is_err() {
+                let mut join = scope_trace.span("join");
+                let joined = child.join();
+                let returned = observe::now();
+                if joined.is_err() {
+                    join.status = "panic";
                     tracing::warn!("cache prefetch panicked; foreground will recheck missing data");
+                } else {
+                    join.status = "joined";
                 }
+                drop(join);
+                observe::event("prefetch_stop", || {
+                    let overlap = foreground_start
+                        .zip(foreground_end)
+                        .zip(joined.ok().flatten())
+                        .map(|((a, b), (c, d))| b.min(d).saturating_sub(a.max(c)));
+                    let tail = foreground_end
+                        .zip(returned)
+                        .map(|(a, b)| b.saturating_sub(a));
+                    json!({"scope":scope_trace,"stop_us":stopped,"foreground_ok":success,
+                    "overlap_us":overlap,"tail_us":tail,
+                    "outer_cancel":stop.load(Ordering::Acquire)||*self.cancel.borrow(),"waiting":waiting.load(Ordering::Acquire)})
+                });
             }
         });
     }

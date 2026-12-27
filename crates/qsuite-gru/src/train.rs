@@ -560,6 +560,38 @@ pub fn run_gru_train_with_slices_options(
     stop: &AtomicBool,
     on_progress: Option<&mut dyn FnMut(GruTrainProgress)>,
 ) -> Result<GruTrainOutput, GruError> {
+    run_gru_train_observed(
+        engine,
+        extra_factors,
+        slices,
+        fold_index_offset,
+        eval_config,
+        config,
+        fingerprint,
+        options,
+        stop,
+        on_progress,
+        None,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "mirror training entry and forward an optional request-local observer"
+)]
+pub fn run_gru_train_observed(
+    engine: &mut DataEngine,
+    extra_factors: &[FactorSpec],
+    slices: &[GruSlice],
+    fold_index_offset: usize,
+    eval_config: &EvalConfig,
+    config: &GruTrainConfig,
+    fingerprint: Option<&FingerprintConfig>,
+    options: GruRuntimeOptions,
+    stop: &AtomicBool,
+    on_progress: Option<&mut dyn FnMut(GruTrainProgress)>,
+    probe: Option<&crate::TrainObservation>,
+) -> Result<GruTrainOutput, GruError> {
     check_stop(stop)?;
     validate_cross_sectional_gru_config(config)?;
     let extras = check_extras(extra_factors)?;
@@ -602,6 +634,7 @@ pub fn run_gru_train_with_slices_options(
         options,
         stop,
         &mut emitter,
+        probe,
     )
 }
 
@@ -648,6 +681,40 @@ pub fn run_gru_shard_with_slices_options(
     options: GruRuntimeOptions,
     stop: &AtomicBool,
     on_progress: Option<&mut dyn FnMut(GruTrainProgress)>,
+) -> Result<GruShardOutput, GruError> {
+    run_gru_shard_observed(
+        engine,
+        extra_factors,
+        slices,
+        fold_index_offset,
+        eval_config,
+        config,
+        fold_range,
+        total_folds,
+        options,
+        stop,
+        on_progress,
+        None,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "mirror training entry and forward an optional request-local observer"
+)]
+pub fn run_gru_shard_observed(
+    engine: &mut DataEngine,
+    extra_factors: &[FactorSpec],
+    slices: &[GruSlice],
+    fold_index_offset: usize,
+    eval_config: &EvalConfig,
+    config: &GruTrainConfig,
+    fold_range: Range<usize>,
+    total_folds: usize,
+    options: GruRuntimeOptions,
+    stop: &AtomicBool,
+    on_progress: Option<&mut dyn FnMut(GruTrainProgress)>,
+    probe: Option<&crate::TrainObservation>,
 ) -> Result<GruShardOutput, GruError> {
     check_stop(stop)?;
     validate_cross_sectional_gru_config(config)?;
@@ -699,6 +766,7 @@ pub fn run_gru_shard_with_slices_options(
         options,
         stop,
         &mut emitter,
+        probe,
     )
 }
 
@@ -962,7 +1030,9 @@ fn execute_fold_work(
     abort: &AtomicBool,
     tx: Option<&mpsc::Sender<FoldMsg>>,
     inline_emitter: Option<&mut ProgressEmitter<'_>>,
+    probe: Option<&crate::TrainObservation>,
 ) -> Result<FoldOutput, GruError> {
+    let _fold = probe.map(|p| p.folds.enter());
     let feature_count = work.feature_count;
     let seeds_total = config.gru.seeds.len();
     let denom = total_fold_seeds.max(1) as f64;
@@ -981,6 +1051,7 @@ fn execute_fold_work(
                           emit: &mut dyn FnMut(GruTrainProgress, bool)|
      -> Result<(usize, GruModel, GruSeedSummary, Vec<u8>), GruError> {
         check_stop_pair(stop, abort)?;
+        let _seed = probe.map(|p| p.seeds.enter());
         let done = completed.load(Ordering::Relaxed);
         emit(
             GruTrainProgress {
@@ -1179,6 +1250,7 @@ fn train_checked(
     options: GruRuntimeOptions,
     stop: &AtomicBool,
     emitter: &mut ProgressEmitter<'_>,
+    probe: Option<&crate::TrainObservation>,
 ) -> Result<GruTrainOutput, GruError> {
     let n = ctx.panel().securities.len();
     let obs_days = ctx.obs_dates().len();
@@ -1201,6 +1273,7 @@ fn train_checked(
         options,
         stop,
         emitter,
+        probe,
     )?;
     let seeds_total = config.gru.seeds.len();
     let total_fold_seeds = folds_total.saturating_mul(seeds_total);
@@ -1259,6 +1332,7 @@ fn run_fold_range(
     options: GruRuntimeOptions,
     stop: &AtomicBool,
     emitter: &mut ProgressEmitter<'_>,
+    probe: Option<&crate::TrainObservation>,
 ) -> Result<GruShardOutput, GruError> {
     let panel = ctx.panel();
     let oos_start = panel.eval_start_idx;
@@ -1307,6 +1381,13 @@ fn run_fold_range(
     let min_pred_row = (feature_start + first_fold.pred.start).saturating_sub(seq_lookback);
 
     let device = resolve_device(config.gru.device)?;
+    if let Some(probe) = probe {
+        let _ = probe.device.set(match &device {
+            Device::Cpu => "cpu",
+            Device::Metal(_) => "metal",
+            Device::Cuda(_) => "cuda",
+        });
+    }
     let is_cpu = matches!(device, Device::Cpu);
     let pool = ctx.sample_pool(config.walk_forward().sampling(), true)?;
     let first_obs_idx = ctx
@@ -1403,6 +1484,15 @@ fn run_fold_range(
         est_fold_bytes,
         options.train_memory_budget_bytes,
     );
+    if let Some(probe) = probe {
+        let _ = probe.plan.set(
+            serde_json::json!({"physical_cores":physical_cores,"compute_threads":effective_threads,
+          "memory_budget":options.train_memory_budget_bytes,"fold_bytes":est_fold_bytes,
+          "fold_start":fold_range.start,"fold_end":fold_range.end,"total_folds":scheduled.len(),
+          "offset":fold_index_offset,"seeds":seeds_total,"fold_concurrency":fold_concurrency,
+          "seed_concurrency":seed_concurrency}),
+        );
+    }
     let feature_threads = if is_cpu {
         effective_threads
             .min(physical_cores)
@@ -1570,6 +1660,7 @@ fn run_fold_range(
                 &abort,
                 None,
                 Some(&mut *emitter),
+                probe,
             )?;
             commit_output(out);
         }
@@ -1621,6 +1712,7 @@ fn run_fold_range(
                             abort,
                             Some(&msg_tx),
                             None,
+                            probe,
                         );
                         if res.is_err() {
                             abort.store(true, Ordering::Release);

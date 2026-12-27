@@ -1,6 +1,8 @@
 pub mod error;
 pub mod features;
 pub mod model;
+mod observation;
+pub use observation::TrainObservation;
 pub mod train;
 
 pub use error::GruError;

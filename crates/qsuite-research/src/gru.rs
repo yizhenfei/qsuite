@@ -5,6 +5,7 @@ use qsuite_factor_types::gru::{
     DevicePreference, GruMineCandidate, GruMineConfig, GruSearchStrategy, GruTrainConfig,
     GruTypeError, inspect_gru_models_header,
 };
+use qsuite_worker_proto::observe;
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 
@@ -426,6 +427,11 @@ struct GruTrialSource<'a> {
 }
 
 impl OrderedRequestSource for GruTrialSource<'_> {
+    fn model_index(&self, index: usize) -> Option<usize> {
+        self.trials
+            .get(*self.non_dup_indices.get(index)?)
+            .map(|t| t.candidate.trial_index)
+    }
     fn len(&self) -> usize {
         self.non_dup_indices.len()
     }
@@ -693,7 +699,14 @@ fn run_trials(
         let estimated_folds = gru_training_units(&eval, &trial.candidate.train_config) / seeds;
         if estimated_folds >= MIN_GRU_SHARD_FOLDS {
             let prep_req = ComputeRequest::PrepareGru(ctx.request(trial));
+            let previous_scope = backend.observation();
+            let model_scope = observe::Scope {
+                model: Some(trial.candidate.trial_index),
+                ..previous_scope
+            };
+            backend.set_observation(model_scope);
             let prep_res = backend.execute_request(prep_req, stop);
+            backend.set_observation(previous_scope);
             let prep_opt = match prep_res {
                 Ok(ComputeResponse::GruPrepared(prep)) => Some(prep),
                 Ok(_) => {
@@ -765,6 +778,12 @@ fn run_trials(
                         .filter(|idx| !shard_ckpt.completed.contains_key(idx))
                         .collect();
                     let restored_shards = shard_ckpt.completed.len();
+                    observe::event("gru_plan", || {
+                        json!({
+                            "scope":model_scope,"total_folds":prep.total_folds,"seeds":seeds,
+                            "shards":shard_count,"restored":restored_shards,"pending":pending_indices.len()
+                        })
+                    });
                     let mut per_shard_done = vec![0usize; shard_count];
                     for &idx in shard_ckpt.completed.keys() {
                         per_shard_done[idx] = shard_ranges[idx].len().saturating_mul(seeds);
@@ -802,6 +821,7 @@ fn run_trials(
                     }
                     let mut shard_err: Option<ProtoError> = None;
                     if !pending_indices.is_empty() {
+                        backend.set_observation(model_scope);
                         let mut source = GruShardSource {
                             eval: eval.clone(),
                             gru_config: trial.candidate.train_config.clone(),
@@ -878,6 +898,7 @@ fn run_trials(
                                         Some(ProtoError::Invalid("GRU shard range mismatch"));
                                     return Ok(StreamDecision::Stop);
                                 }
+                                let mut save = model_scope.span("gru_shard_save");
                                 let model_bytes = out.model_blob.bytes(&out.blobs)?;
                                 let signal_bytes = out.signal_blob.bytes(&out.blobs)?;
                                 if model_bytes.len().saturating_add(signal_bytes.len())
@@ -923,9 +944,15 @@ fn run_trials(
                                         }
                                     }
                                 }
+                                save.status = if run_epoch.is_some() {
+                                    "committed"
+                                } else {
+                                    "blobs_only"
+                                };
                                 Ok(StreamDecision::Continue)
                             },
                         );
+                        backend.set_observation(previous_scope);
                         if let Err(err) = stream_res {
                             if matches!(err, ProtoError::Cancelled) {
                                 return Err(proto_error(err));
@@ -949,6 +976,7 @@ fn run_trials(
                                 fraction: Some(1.0),
                             });
                         }
+                        let mut pack = model_scope.span("gru_pack");
                         let mut ordered_shards = Vec::with_capacity(shard_count);
                         for idx in 0..shard_count {
                             let s = shard_ckpt
@@ -999,7 +1027,12 @@ fn run_trials(
                                 fold_index_offset: 0,
                                 blobs: finalize_blobs,
                             });
-                        backend.execute_request(fin_req, stop).map_err(|err| {
+                        pack.status = "ready";
+                        drop(pack);
+                        backend.set_observation(model_scope);
+                        let result = backend.execute_request(fin_req, stop);
+                        backend.set_observation(previous_scope);
+                        result.map_err(|err| {
                             if is_transient_proto_error(&err)
                                 || matches!(err, ProtoError::Cancelled)
                             {
@@ -1230,6 +1263,10 @@ impl Run<'_> {
         started: Instant,
         output: RunGruTrainResponse,
     ) -> Result<bool> {
+        let model_scope = observe::Scope {
+            model: Some(trial.candidate.trial_index),
+            ..backend.observation()
+        };
         let report = &output.report;
         let c = &report.config;
         let eval = &self.cfg.eval;
@@ -1302,6 +1339,7 @@ impl Run<'_> {
                 }
             }
             self.running()?;
+            let mut save = model_scope.span("gru_save");
             put_blob(self.blobs_dir, bytes)?;
             let prepared_fp_sha = self.store.prepare_verified_zlib_blob(
                 &fingerprint.blob_bytes,
@@ -1399,6 +1437,13 @@ impl Run<'_> {
                 )?;
                 Ok(Some(()))
             });
+            save.status = match &result {
+                Ok(None) => "retry",
+                Ok(Some(())) => "committed",
+                Err(FactorServiceError::DuplicateExprHash { .. }) => "duplicate",
+                Err(_) => "failed",
+            };
+            drop(save);
             match result {
                 Ok(None) => continue,
                 Ok(Some(())) => return Ok(true),
@@ -1970,6 +2015,8 @@ fn validate_models(trial: &Trial, out: &RunGruTrainResponse, bytes: &[u8]) -> Re
     Ok(())
 }
 
+#[cfg(test)]
+mod observation_tests;
 #[cfg(test)]
 mod tests {
     use super::*;

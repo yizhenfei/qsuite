@@ -15,6 +15,7 @@ use qsuite_factor::{FactorSpec, UniverseMask, check_factor};
 use qsuite_store::DataStore;
 
 use crate::{train::section_loss, *};
+mod observation;
 
 fn fixture() -> (tempfile::TempDir, DataStore, Vec<TradeDate>) {
     sized_market(12, false)

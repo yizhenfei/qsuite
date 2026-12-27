@@ -133,6 +133,8 @@ impl TaskActor {
 
 #[derive(Clone)]
 pub struct TaskManager {
+    // Copied alongside the scoped store, never refreshed from a later claim.
+    observation_claim: Option<(i64, i64)>,
     store: Store,
     control: Option<watch::Receiver<ControlSignal>>,
     inner: Arc<Inner>,
@@ -517,6 +519,7 @@ impl JobManager {
         let manager = Self {
             store: store.clone(),
             control: None,
+            observation_claim: None,
             inner: Arc::new(Inner {
                 base_pool: store.pool().clone(),
                 autoscaler: crate::autoscaler::CloudAutoscaler::new(&cfg, &store)?,

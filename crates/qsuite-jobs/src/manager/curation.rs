@@ -15,7 +15,8 @@ impl JobManager {
         run: impl FnOnce(&mut dyn KernelBackend) -> Result<T>,
     ) -> Result<T> {
         let mut backend =
-            ClusterComputeBackend::new(self.inner.cluster.clone(), workload, cancel, drain);
+            ClusterComputeBackend::new(self.inner.cluster.clone(), workload, cancel, drain)
+                .with_observation_claim(self.observation_claim);
         if let Some(callback) = on_waiting {
             backend = backend.with_on_waiting(callback);
         }

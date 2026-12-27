@@ -168,6 +168,9 @@ pub trait OrderedRequestSource {
     }
     fn kind(&self) -> ComputeKind;
     fn item_spec(&self, index: usize) -> OrderedItemSpec;
+    fn model_index(&self, _index: usize) -> Option<usize> {
+        None
+    }
     fn build_request(&mut self, index: usize) -> Result<ComputeRequest, ProtoError>;
     fn deliver_out_of_order(&self) -> bool {
         false
@@ -674,6 +677,13 @@ pub fn screen_cache_budget_bytes(
 pub type PrefetchCallback<'a> = dyn FnMut(&mut dyn KernelBackend, &AtomicBool) + Send + 'a;
 
 pub trait KernelBackend: AsKernelBackend {
+    fn observation(&self) -> crate::observe::Scope {
+        Default::default()
+    }
+    fn set_observation(&mut self, _scope: crate::observe::Scope) {}
+    fn take_backtest_winner(&mut self) -> Option<crate::observe::Winner> {
+        None
+    }
     /// Run the foreground exactly once. A cluster may concurrently fill an
     /// independent cache using a different compute kind on the same snapshot.
     /// Returning false cancels that work. Neither callback outlives this call.
@@ -683,6 +693,7 @@ pub trait KernelBackend: AsKernelBackend {
         foreground: &mut dyn FnMut(&mut dyn KernelBackend) -> bool,
         _prefetch: &mut PrefetchCallback<'_>,
     ) {
+        self.observation().mark("foreground_only");
         foreground(self.as_kernel_backend());
     }
 

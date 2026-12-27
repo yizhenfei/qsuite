@@ -5,7 +5,7 @@ use qsuite_factor_service::{BackfillTarget, FactorKind, MiningArenaStatus};
 use qsuite_storage::tasks::{TaskKind, TaskPriority, TaskStore};
 use qsuite_worker_proto::{
     ComputeRequest, ComputeResponse, EvalCryptoFactorRequest, EvalGruRequest, EvalGruResponse,
-    EvalSingleFactorRequest, GruEvalTask,
+    EvalSingleFactorRequest, GruEvalTask, observe,
 };
 use rusqlite::{OptionalExtension, params};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -465,6 +465,7 @@ impl JobManager {
         arena_target: &str,
         input: SubmitFactorEval,
     ) -> Result<FactorEvalJobRecord> {
+        let started = observe::now();
         if input.backfill.is_some() {
             return Err(JobsError::Invalid(
                 "backfill is only supported for study factor evaluations".into(),
@@ -629,6 +630,7 @@ impl JobManager {
         let request_json = serde_json::to_string(&spec)?;
         let stamp = timestamp(Utc::now());
         let arena_id = range.id;
+        let tx_start = observe::now();
         let task_id = self.db_pool().write_tx(|tx| {
             let task_id = TaskStore::create_task_in(
                 tx,
@@ -647,6 +649,7 @@ impl JobManager {
             )?;
             Ok::<_, JobsError>(task_id)
         })?;
+        super::tasks::submitted(started, None, tx_start, [task_id]);
         self.wake_tasks();
         Ok(FactorEvalJobRecord {
             eval_id: format!("fe_{task_id}"),
@@ -731,6 +734,7 @@ impl JobManager {
         prepared_factors: &[PreparedFactorEval],
     ) -> Result<HoldoutEvalSubmitResult> {
         let stamp = timestamp(Utc::now());
+        let tx_start = observe::now();
         let (segment_eval_task_id, model_enqueued, factor_eval_task_ids) =
             self.db_pool().write_tx(|tx| {
                 let current = FactorService::resolve_study_in(tx, Some(&study_id.to_string()))?;
@@ -779,6 +783,7 @@ impl JobManager {
                 }
                 Ok::<_, JobsError>((segment_eval_task_id, model_enqueued, factor_eval_task_ids))
             })?;
+        super::tasks::submitted(None, None, tx_start, factor_eval_task_ids.iter().copied());
         if segment_eval_task_id.is_some() || !factor_eval_task_ids.is_empty() {
             self.wake_tasks();
         }
@@ -797,18 +802,21 @@ impl JobManager {
         target: &str,
         input: SubmitFactorEval,
     ) -> Result<FactorEvalJobRecord> {
+        let started = observe::now();
         let store = self.factor_service();
         let study = store.resolve_study(Some(target))?;
         let prep = self.prepare_factor_eval_submission(&store, &study, input)?;
-        self.commit_factor_eval_submission(actor, prep)
+        self.commit_factor_eval_submission(actor, prep, started)
     }
 
     fn commit_factor_eval_submission(
         &self,
         actor: &TaskActor,
         prep: PreparedFactorEval,
+        started: Option<u64>,
     ) -> Result<FactorEvalJobRecord> {
         let stamp = timestamp(Utc::now());
+        let tx_start = observe::now();
         let task_id = self.db_pool().write_tx(|tx| {
             let current = FactorService::resolve_study_in(tx, Some(&prep.study_id.to_string()))?;
             if current.status != StudyStatus::Active {
@@ -825,6 +833,7 @@ impl JobManager {
             }
             insert_factor_eval_task_in(tx, actor, &prep, &stamp)
         })?;
+        super::tasks::submitted(started, None, tx_start, [task_id]);
         self.wake_tasks();
         Ok(FactorEvalJobRecord {
             eval_id: format!("fe_{task_id}"),
@@ -1078,8 +1087,11 @@ impl JobManager {
         ctx: &TaskContext,
         shutdown: &mut watch::Receiver<bool>,
     ) -> Result<()> {
+        let scope = qsuite_worker_proto::observe::Scope::task(task_id, ctx.task.run_epoch);
+        scope.mark("eval_read_queue");
         let (mining_arena_id, study_id, segment_seq, factor_id, request_json) = self
             .blocking(move |m| {
+                scope.mark("eval_read");
                 let conn = m.db_pool().read();
                 let (mining_arena_id, study_id, segment_seq, factor_id, request_json): (
                     Option<i64>,
@@ -1142,10 +1154,12 @@ impl JobManager {
         let drain = Arc::new(AtomicBool::new(false));
         let (cancel, rx) = watch::channel(false);
         let mut control = ctx.control_signal();
+        scope.mark("eval_queue");
         let work = self.blocking({
             let stop = stop.clone();
             let drain = drain.clone();
             move |m| {
+                scope.mark("construct");
                 let store = m.factor_service();
                 let factor = if mining_arena_id.is_some() {
                     store.get_global_factor(&factor_id.to_string())?
@@ -1163,6 +1177,7 @@ impl JobManager {
                         eval_config: ts_config,
                         include_series: spec.include_series,
                     }));
+                    scope.mark("constructed");
                     let report = m.with_backend(
                         WorkloadId::FactorEval(task_id as u64),
                         rx,
@@ -1178,8 +1193,10 @@ impl JobManager {
                             )),
                         },
                     )?;
+                    scope.mark("serialize");
                     let report_json = serde_json::to_string(&report)?;
                     let stamp = timestamp(Utc::now());
+                    let mut tx_span = scope.span("result_tx");
                     m.db_pool().write_tx(|tx| {
                         if let Some(arena_id) = mining_arena_id {
                             FactorService::save_time_series_eval_in_arena_in(
@@ -1207,6 +1224,7 @@ impl JobManager {
                         )?;
                         Ok::<_, JobsError>(())
                     })?;
+                    tx_span.status = "committed";
                     return Ok(());
                 }
                 let eval_config = spec
@@ -1225,6 +1243,7 @@ impl JobManager {
                     spec.effective_params,
                     spec.include_series,
                 )?;
+                scope.mark("constructed");
                 let mut report = m.with_backend(
                     WorkloadId::FactorEval(task_id as u64),
                     rx,
@@ -1246,7 +1265,9 @@ impl JobManager {
                         let fe_units = request.estimated_units().max(1);
                         backend.report_supply_spec("factor_eval", fe_spec.clone(), fe_units, 1);
                         let fe_res = backend.execute_request(request, &stop);
+                        scope.mark("eval_compute_return");
                         backend.report_supply_spec("factor_eval", fe_spec, 0, 0);
+                        scope.mark("verify_report");
                         let report = match fe_res.map_err(|e| JobsError::External(e.to_string()))? {
                             ComputeResponse::SingleFactorEvaluated(out) => out.report,
                             ComputeResponse::CombineEvaluated(out) => out.report,
@@ -1276,8 +1297,10 @@ impl JobManager {
                     report.daily.clear();
                     report.ic_series.clear();
                 }
+                scope.mark("serialize");
                 let report_json = serde_json::to_string(&report)?;
                 let stamp = timestamp(Utc::now());
+                let mut tx_span = scope.span("result_tx");
                 m.db_pool().write_tx(|tx| {
                     if let Some(arena_id) = mining_arena_id {
                         FactorService::save_factor_eval_in_arena_in(
@@ -1313,12 +1336,18 @@ impl JobManager {
                     )?;
                     Ok::<_, JobsError>(())
                 })?;
+                tx_span.status = "committed";
+                drop(tx_span);
+                scope.mark("eval_save_return");
                 Ok(())
             }
         });
         tokio::pin!(work);
         let result = tokio::select! {
-            result = &mut work => result,
+            result = &mut work => {
+                scope.mark("eval_save_resumed");
+                result
+            },
             _ = control_requested(&mut control) => {
                 stop.store(true, Ordering::Release);
                 cancel.send_replace(true);
@@ -2155,7 +2184,7 @@ mod tests {
         fstore.advance_study(&s_fe.id.to_string()).unwrap();
         let before_fe_commit = count_write_tasks(s_fe.id);
         let err_adv = manager
-            .commit_factor_eval_submission(&TaskActor::Admin, prep_seg1)
+            .commit_factor_eval_submission(&TaskActor::Admin, prep_seg1, None)
             .unwrap_err();
         assert!(matches!(err_adv, JobsError::Conflict(_)), "{err_adv}");
         assert_eq!(count_write_tasks(s_fe.id), before_fe_commit);
@@ -2183,7 +2212,7 @@ mod tests {
             )
             .unwrap();
         let err_seal = manager
-            .commit_factor_eval_submission(&TaskActor::Admin, prep_seg2)
+            .commit_factor_eval_submission(&TaskActor::Admin, prep_seg2, None)
             .unwrap_err();
         assert!(matches!(err_seal, JobsError::Conflict(_)), "{err_seal}");
         assert_eq!(count_write_tasks(s_fe.id), before_fe_commit);

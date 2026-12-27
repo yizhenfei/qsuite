@@ -5,8 +5,8 @@ use qsuite_gru::{
     DevicePreference, GruError, GruRuntimeOptions, GruShardFinalInput, GruSlice, GruTrainConfig,
     GruTrainOutput, GruTrainPhase, decode_gru_models_blob, encode_gru_models_blob,
     finalize_gru_shards_with_slices, gru_inference_warmup, is_cpu_device,
-    predict_gru_signals_cancellable, prepare_gru_schedule_with_slices,
-    run_gru_shard_with_slices_options, run_gru_train_with_slices_options,
+    predict_gru_signals_cancellable, prepare_gru_schedule_with_slices, run_gru_shard_observed,
+    run_gru_train_observed,
 };
 use std::{
     sync::{MutexGuard, OnceLock},
@@ -485,11 +485,29 @@ impl KernelSession<'_> {
         })
     }
 
+    fn gru_lease(
+        &self,
+        desired: usize,
+        stop: &AtomicBool,
+        probe: Option<&mut crate::observe::Probe>,
+    ) -> Result<Option<ExternalThreadLease>, ProtoError> {
+        let mut probe = probe.filter(|p| p.gru.is_some());
+        if let Some(p) = probe.as_deref_mut() {
+            p.lease = Some(
+                serde_json::json!({"desired":desired,"status":if self.broker.is_some(){"not_granted"}else{"no_broker"}}),
+            );
+        }
+        self.broker
+            .map(|broker| broker.lease_observed(desired, stop, probe))
+            .transpose()
+    }
+
     pub(super) fn run_gru_train(
         &mut self,
         mut req: RunGruTrainRequest,
         stop: &AtomicBool,
         mut on_progress: Option<&mut dyn FnMut(KernelProgress)>,
+        probe: Option<&mut crate::observe::Probe>,
     ) -> Result<RunGruTrainResponse, ProtoError> {
         req.gru_config.gru.device = req.device_preference;
         let is_cpu = is_cpu_device(req.device_preference)?;
@@ -498,13 +516,14 @@ impl KernelSession<'_> {
         } else {
             1
         };
-        let lease = self.lease_external(desired, stop)?;
+        let mut probe = probe;
+        let lease = self.gru_lease(desired, stop, probe.as_deref_mut())?;
         let leased_threads = lease.as_ref().map_or(desired, ExternalThreadLease::threads);
         let options = self.gru_runtime_options(leased_threads);
         let slices = resolve_gru_slices(&req.extra_factors, &req.factor_set_slices)?;
         let out = {
             let mut forward = Self::forward_gru_progress(&mut on_progress, None);
-            run_gru_train_with_slices_options(
+            run_gru_train_observed(
                 self.data,
                 &parse_inputs(&req.extra_factors)?,
                 &slices,
@@ -515,6 +534,7 @@ impl KernelSession<'_> {
                 options,
                 stop,
                 Some(&mut forward),
+                probe.and_then(|p| p.gru.as_ref()),
             )?
         };
         check_stop(stop)?;
@@ -533,6 +553,7 @@ impl KernelSession<'_> {
         mut req: RunGruShardRequest,
         stop: &AtomicBool,
         mut on_progress: Option<&mut dyn FnMut(KernelProgress)>,
+        probe: Option<&mut crate::observe::Probe>,
     ) -> Result<RunGruShardOutput, ProtoError> {
         req.gru_config.gru.device = req.device_preference;
         let is_cpu = is_cpu_device(req.device_preference)?;
@@ -546,13 +567,14 @@ impl KernelSession<'_> {
         } else {
             1
         };
-        let lease = self.lease_external(desired, stop)?;
+        let mut probe = probe;
+        let lease = self.gru_lease(desired, stop, probe.as_deref_mut())?;
         let leased_threads = lease.as_ref().map_or(desired, ExternalThreadLease::threads);
         let options = self.gru_runtime_options(leased_threads);
         let slices = resolve_gru_slices(&req.extra_factors, &req.factor_set_slices)?;
         let shard = {
             let mut forward = Self::forward_gru_progress(&mut on_progress, Some(req.total_folds));
-            run_gru_shard_with_slices_options(
+            run_gru_shard_observed(
                 self.data,
                 &parse_inputs(&req.extra_factors)?,
                 &slices,
@@ -564,6 +586,7 @@ impl KernelSession<'_> {
                 options,
                 stop,
                 Some(&mut forward),
+                probe.and_then(|p| p.gru.as_ref()),
             )?
         };
         check_stop(stop)?;

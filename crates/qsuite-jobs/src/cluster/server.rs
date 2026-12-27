@@ -468,7 +468,22 @@ async fn pump<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
         pending: Default::default(),
         tx,
     };
+    let session = observe::enabled().then(|| observe::Key::new(&node.hello.session_id, 0).session);
     let (id, persisted) = cluster.register_node(node);
+    if let Some(s) = &session {
+        observe::event(
+            "registered",
+            || serde_json::json!({"session":s,"worker_id":id}),
+        );
+    }
+    let wire = |req_id: u64, status: &'static str, started: Option<u64>, decoded: Option<u64>| {
+        if let Some(s) = &session {
+            observe::event(
+                "wire",
+                || serde_json::json!({"worker_id":id,"key":{"req_id":req_id,"session":s},"status":status,"start_us":started,"decoded_us":decoded}),
+            );
+        }
+    };
     let _registration = Registration(cluster.clone(), id);
     if let Some((version, raw)) = persisted {
         let target = cluster.clone();
@@ -482,6 +497,7 @@ async fn pump<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let writer = async {
         loop {
+            let mut request = None;
             let (tag, frame) = tokio::select! {
                 biased;
                 Some((tag, frame)) = controls.recv() => (tag, frame),
@@ -489,7 +505,11 @@ async fn pump<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
                     let closed_session = {
                         let mut nodes = cluster.nodes.lock().unwrap();
                         let Some(n) = nodes.get_mut(&id) else { return Ok(()) };
-                        if n.pending.get(&req).is_none_or(|p| p.reply.is_closed()) {
+                        let pending = n.pending.get(&req);
+                        if session.is_some() && pending.is_some_and(|p| p.workload.observable()) {
+                            request = Some(req);
+                        }
+                        if pending.is_none_or(|p| p.reply.is_closed()) {
                             let sid = n.hello.session_id.clone();
                             n.complete(req, cluster.grace);
                             Some(sid)
@@ -498,6 +518,7 @@ async fn pump<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
                         }
                     };
                     if let Some(sid) = closed_session {
+                        wire(req,"unsent_closed",None,None);
                         cluster.release_lease_by_req(id, &sid, req);
                         cluster.updates.send_replace(());
                         continue;
@@ -506,9 +527,21 @@ async fn pump<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
                 },
                 _ = ticks.tick() => (0, WsMessage::Ping(Vec::new()))
             };
-            timeout(limit, write.send(frame))
-                .await
-                .map_err(|_| ProtoError::Invalid("write timeout"))??;
+            let started = request.and_then(|_| observe::now());
+            let result = timeout(limit, write.send(frame)).await;
+            if let Some(req) = request {
+                wire(
+                    req,
+                    match &result {
+                        Ok(Ok(_)) => "written",
+                        Ok(Err(_)) => "write_failed",
+                        Err(_) => "write_timeout",
+                    },
+                    started,
+                    None,
+                );
+            }
+            result.map_err(|_| ProtoError::Invalid("write timeout"))??;
             if tag == CONTROL_DRAIN_TAG {
                 let mut schedule_grace = false;
                 if let Some(n) = cluster.nodes.lock().unwrap().get_mut(&id)
@@ -540,6 +573,7 @@ async fn pump<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
                 }
                 WsMessage::Close(_) => return Ok(()),
                 WsMessage::Binary(data) => {
+                    let received = observe::now();
                     let msg = match WorkerToMaster::decode(&data) {
                         Ok(msg) => msg,
                         Err(error) => {
@@ -547,6 +581,7 @@ async fn pump<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
                             continue;
                         }
                     };
+                    let decoded = observe::now();
                     let mut nodes = cluster.nodes.lock().unwrap();
                     let Some(node) = nodes.get_mut(&id) else {
                         return Ok(());
@@ -577,6 +612,8 @@ async fn pump<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
                             if !telemetry.session_id.is_empty()
                                 && telemetry.session_id != node.hello.session_id
                             {
+                                drop(nodes);
+                                wire(req_id, "wrong_session", received, decoded);
                                 continue;
                             }
                             accept_report(&node.hello, &mut node.telemetry, telemetry);
@@ -597,8 +634,18 @@ async fn pump<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
                             drop(nodes);
                             cluster.release_lease_by_req(id, &sid, req_id);
                             if let Some(pending) = completed {
-                                let _ = pending.reply.send((result, stats));
+                                let delivered = pending.reply.send((result, stats)).is_ok();
                                 cluster.updates.send_replace(());
+                                if pending.workload.observable() || !delivered {
+                                    wire(
+                                        req_id,
+                                        if delivered { "delivered" } else { "late" },
+                                        received,
+                                        decoded,
+                                    );
+                                }
+                            } else {
+                                wire(req_id, "unmatched", received, decoded);
                             }
                         }
                         WorkerToMaster::Progress {

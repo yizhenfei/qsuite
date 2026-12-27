@@ -651,6 +651,12 @@ impl Worker {
         queued: Instant,
     ) -> Result<(), ProtoError> {
         let started = Instant::now();
+        let mut sample = qsuite_worker_proto::observe::WorkerSample::begin(
+            &reports.session_id,
+            req_id,
+            &payload,
+            queued.into_std(),
+        );
         let mut stats = ChunkExecStats {
             queue_wait_ms: started.duration_since(queued).as_millis() as u64,
             ..Default::default()
@@ -704,7 +710,7 @@ impl Worker {
             if let Some(entry) = reports.estimates.lock().unwrap().get_mut(&req_id) {
                 entry.last_update = Some(Instant::now());
             }
-            self.kernel.execute_chunk(
+            self.kernel.execute_chunk_observed(
                 payload,
                 ChunkContext {
                     req_id,
@@ -742,11 +748,22 @@ impl Worker {
                     }
                 }),
                 &mut stats,
+                sample.as_mut().map(|s| &mut s.probe),
             )
         }))
         .unwrap_or(Err(ProtoError::Invalid("compute task panicked")));
         stats.worker_elapsed_ms = started.elapsed().as_millis() as u64;
 
+        if let Some(sample) = sample {
+            sample.finish(
+                match &result {
+                    Ok(_) => "ok",
+                    Err(ProtoError::Cancelled) => "cancelled",
+                    Err(_) => "error",
+                },
+                &stats,
+            );
+        }
         if let Some(cas) = &self.cas {
             cas.check_status()?;
         }
@@ -882,6 +899,9 @@ async fn session(
                 match MasterToWorker::decode(&bytes)? {
                     MasterToWorker::Request { req_id, payload, manifest_id, estimated_core_secs } => {
                         if deadline.is_some() {
+                            if let Some(sample)=qsuite_worker_proto::observe::WorkerSample::begin(&reports.session_id,req_id,&payload,std::time::Instant::now()){
+                                sample.finish("draining",&ChunkExecStats::default());
+                            }
                             let reports = reports.clone();
                             let worker = worker.clone();
                             tokio::task::spawn_blocking(move || {

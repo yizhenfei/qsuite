@@ -107,11 +107,40 @@ fn window_registration_is_scoped_and_unwind_safe() {
 
 #[derive(Default)]
 pub(super) struct EvaluationStats {
+    reads: usize,
+    screen_reads: usize,
+    screen_hits: usize,
+    full_hits: usize,
+    screen_writes: usize,
+    full_writes: usize,
+    screen_write: Duration,
+    screen_read: Duration,
     pub screened: usize,
     pub evaluated: usize,
     pub wait: Duration,
     pub read: Duration,
     pub write: Duration,
+}
+
+impl EvaluationStats {
+    fn record(
+        &self,
+        scope: qsuite_worker_proto::observe::Scope,
+        gate: Option<&Gate>,
+        candidates: usize,
+        required: usize,
+    ) {
+        use qsuite_worker_proto::observe::{event, us};
+        event("evaluation", || {
+            serde_json::json!({"scope":scope,"g":gate.map(|g|g.horizon),
+            "candidates":candidates,"required":required,"screened":self.screened,"evaluated":self.evaluated,
+            "full_hits":self.full_hits,"screen_hits":self.screen_hits,
+            "screen_reads":self.screen_reads,"full_reads":self.reads,"screen_writes":self.screen_writes,"full_writes":self.full_writes,
+            "screen_read_us":us(self.screen_read),"screen_write_us":us(self.screen_write),
+            "full_read_us":us(self.read.saturating_sub(self.screen_read)),"full_write_us":us(self.write.saturating_sub(self.screen_write)),
+            "wait_us":us(self.wait)})
+        });
+    }
 }
 
 fn timed<T>(elapsed: &mut Duration, operation: impl FnOnce() -> Result<T>) -> Result<T> {
@@ -261,9 +290,13 @@ impl WindowEvaluation<'_> {
             .map(|c| c.id)
             .filter(|id| !required.contains(id))
             .collect();
+        let before = stats.read;
         let mut screens = timed(&mut stats.read, || {
             self.store.load_top5_screens(hash, gate.horizon, &ids)
         })?;
+        stats.screen_reads += 1;
+        stats.screen_hits = screens.len();
+        stats.screen_read += stats.read.saturating_sub(before);
         let missing: Vec<_> = pending
             .iter()
             .copied()
@@ -310,10 +343,13 @@ impl WindowEvaluation<'_> {
                         return Err(invalid("rolling Top 5% batch mismatch"));
                     }
                     check_stop(self.stop)?;
+                    let before = stats.write;
                     timed(&mut stats.write, || {
                         self.store
                             .upsert_top5_screens(hash, gate.horizon, &out.items)
                     })?;
+                    stats.screen_writes += 1;
+                    stats.screen_write += stats.write.saturating_sub(before);
                     screens.extend(out.items.into_iter().map(|s| (s.factor_id, s)));
                     let left = total - range.end;
                     progress(&stage, count - left, count)
@@ -406,6 +442,7 @@ impl WindowEvaluation<'_> {
                     self.store
                         .upsert_window_evals_and_fingerprints(&reports, &[])
                 })?;
+                stats.full_writes += 1;
                 progress("完整评测", cached + range.end, cached + total)
             },
         )
@@ -425,18 +462,22 @@ impl WindowEvaluation<'_> {
     pub(super) fn prefetch(&self, backend: &mut dyn KernelBackend) -> Result<()> {
         let gate = Gate::for_spec(self.spec, self.ann, self.prepared.eval.fee_bps);
         let Some(_fill) = self.key(gate.as_ref()).try_start() else {
+            backend.observation().mark("fill_contended");
             return Ok(());
         };
         let ids: Vec<_> = self.compiled.iter().map(|c| c.id).collect();
-        let cached = self
-            .store
-            .cached_window_eval_ids(&self.prepared.eval_config_hash, &ids)?;
+        let mut stats = EvaluationStats::default();
+        let cached = timed(&mut stats.read, || {
+            self.store
+                .cached_window_eval_ids(&self.prepared.eval_config_hash, &ids)
+        })?;
+        stats.reads += 1;
+        stats.full_hits = cached.len();
         let mut pending: Vec<_> = self
             .compiled
             .iter()
             .filter(|c| !cached.contains(&c.id))
             .collect();
-        let mut stats = EvaluationStats::default();
         let mut silent = |_: &str, _, _| Ok(());
         if !pending.is_empty()
             && let Some(gate) = &gate
@@ -453,6 +494,15 @@ impl WindowEvaluation<'_> {
         }
         if !pending.is_empty() {
             self.evaluate_full(backend, &pending, cached.len(), &mut silent, &mut stats)?;
+        }
+        if qsuite_worker_proto::observe::enabled() {
+            let required: HashSet<_> = self.spec.include_ids.iter().copied().collect();
+            stats.record(
+                backend.observation(),
+                gate.as_ref(),
+                ids.len(),
+                ids.iter().filter(|id| required.contains(id)).count(),
+            );
         }
         tracing::info!(
             window_end = %self.prepared.resolved_end,
@@ -494,6 +544,8 @@ impl WindowEvaluation<'_> {
             let reports = timed(&mut stats.read, || {
                 self.store.load_window_evals_by_hash(hash, &ids)
             })?;
+            stats.reads += 1;
+            stats.full_hits = reports.len();
             let mut pending: Vec<_> = self
                 .compiled
                 .iter()
@@ -534,6 +586,7 @@ impl WindowEvaluation<'_> {
             let more = timed(&mut stats.read, || {
                 self.store.load_window_evals_by_hash(hash, &written)
             })?;
+            stats.reads += 1;
             if more.len() != written.len() {
                 return Err(invalid("incomplete rolling evaluation cache"));
             }
@@ -578,6 +631,14 @@ impl WindowEvaluation<'_> {
             self.ann,
             rolling.eval_horizon,
         );
+        if qsuite_worker_proto::observe::enabled() {
+            stats.record(
+                backend.observation(),
+                gate.as_ref(),
+                ids.len(),
+                ids.iter().filter(|id| mandatory.contains(id)).count(),
+            );
+        }
         Ok((items, stats))
     }
 }

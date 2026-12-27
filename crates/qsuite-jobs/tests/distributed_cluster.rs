@@ -2,6 +2,8 @@
 mod common;
 #[path = "common/expressions.rs"]
 mod expressions;
+#[path = "common/long_tail.rs"]
+mod long_tail;
 use common::*;
 use expressions::add_expressions;
 use qsuite_factor_service::FactorService;
