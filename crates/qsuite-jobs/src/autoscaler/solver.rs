@@ -42,10 +42,13 @@ pub struct DemandSlice {
     pub queue_wait_secs: f64,
     #[serde(default, skip_serializing_if = "is_false")]
     pub in_flight: bool,
+    #[serde(skip)]
+    pub host_worker_id: Option<u64>,
 }
 
 #[derive(Clone, Debug)]
 pub struct Capacity {
+    pub worker_id: Option<u64>,
     pub threads: usize,
     pub ready_secs: f64,
     pub memory_mb: u64,
@@ -151,7 +154,14 @@ pub(super) fn simulate_work(
             pool.iter()
                 .enumerate()
                 .filter_map(|(j, cap)| {
-                    let eligible_host = !w.in_flight || (j < base_pool_len && cap.ready_secs <= 0.);
+                    let eligible_host = if w.in_flight {
+                        j < base_pool_len
+                            && cap.ready_secs <= 0.
+                            && w.host_worker_id
+                                .is_none_or(|wid| cap.worker_id == Some(wid))
+                    } else {
+                        true
+                    };
                     (eligible_host && cap.supports(w)).then_some(j)
                 })
                 .collect()
@@ -664,6 +674,7 @@ impl ScalingPolicy {
 #[test]
 fn minimum_retention_precedes_cache_preference_for_mixed_sizes() {
     let node = |threads| Capacity {
+        worker_id: None,
         threads,
         ready_secs: 0.,
         memory_mb: 8192,
@@ -686,6 +697,7 @@ fn minimum_retention_precedes_cache_preference_for_mixed_sizes() {
             stage: None,
             queue_wait_secs: 0.,
             in_flight: false,
+            host_worker_id: None,
         }],
         ..Default::default()
     };

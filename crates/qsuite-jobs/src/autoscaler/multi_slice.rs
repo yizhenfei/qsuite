@@ -77,6 +77,7 @@ struct DemandGroup {
 
 fn spec_capacity(spec: &VerifiedInstanceSpec, boot_secs: f64) -> Capacity {
     Capacity {
+        worker_id: None,
         threads: spec.vcpus,
         ready_secs: boot_secs,
         memory_mb: spec.safe_memory_mb,

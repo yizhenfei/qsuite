@@ -41,6 +41,7 @@ fn prod_settings() -> AutoscalerRuntimeSettings {
 
 fn prod_local_worker() -> Capacity {
     Capacity {
+        worker_id: None,
         threads: 4,
         ready_secs: 0.,
         memory_mb: 22_214,
@@ -83,6 +84,7 @@ fn slice(
         stage: None,
         queue_wait_secs,
         in_flight,
+        host_worker_id: None,
     }
 }
 
@@ -797,6 +799,7 @@ fn autoscaler_booting_cloud_capacity_stops_cross_tick_tardiness_overscale() {
         let with_booting = [
             prod_local_worker(),
             Capacity {
+                worker_id: None,
                 threads: 64,
                 ready_secs: ready,
                 memory_mb: 209_715,

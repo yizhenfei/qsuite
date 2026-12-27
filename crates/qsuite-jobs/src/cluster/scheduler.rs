@@ -2770,6 +2770,70 @@ impl ComputeScheduler {
             }
             s.available_threads += free;
         }
+        // Compute exact per-node occupied memory aligned with `node_budget` / `allocate()`,
+        // and sum requested memory across running non-waiting Shared attempts on each node
+        // so only genuine unattributed excess (e.g., RSS `used` or `memory_pressure` lock)
+        // is distributed once per node without ever inflating non-uniform requests.
+        let mut node_running_shared: HashMap<u64, (u64, u64, u64, u64)> = HashMap::new();
+        for b in self.batches.values() {
+            const MIN_POSITIVE_LIMIT_BYTES: u64 = 1;
+            let base_mem_mb = demand_for_batch(
+                b,
+                None,
+                self.security_count_hint,
+                1,
+                MIN_POSITIVE_LIMIT_BYTES,
+            )
+            .unwrap_or_default()
+            .memory_mb;
+            for a in b.active.values() {
+                if a.load.occupancy != Occupancy::Shared {
+                    continue;
+                }
+                let Some(n) = nodes.get(&a.worker) else {
+                    continue;
+                };
+                if !n.pending.contains_key(&a.req_id) {
+                    continue;
+                }
+                let (_, running, waiting) = a.load.remaining(n, a.req_id);
+                if !running || waiting {
+                    continue;
+                }
+                let req_mb = a.chunk.min_memory_mb.max(a.requested_mb).max(base_mem_mb);
+                let entry = node_running_shared.entry(a.worker).or_insert_with(|| {
+                    let t = &n.telemetry;
+                    let safe_mb = if t.memory_safe_limit_mb > 0 {
+                        t.memory_safe_limit_mb.min(n.hello.memory_limit_mb)
+                    } else {
+                        n.hello.memory_limit_mb
+                    };
+                    let idle_mem_mb = safe_mb.saturating_sub(t.non_reclaimable_baseline_mb);
+                    let pressured = t.memory_pressure || t.wait_reason.as_deref() == Some("memory");
+                    let total_occupied_mb = if pressured {
+                        idle_mem_mb
+                    } else {
+                        let unacked_mem_mb: u64 = self
+                            .leases
+                            .values()
+                            .filter(|l| {
+                                l.worker_id == a.worker
+                                    && l.session_id == n.hello.session_id
+                                    && (l.report_seq_at_grant >= t.report_seq || l.cancelled)
+                            })
+                            .fold(0u64, |acc, l| acc.saturating_add(l.memory_mb));
+                        let current_mem_avail_mb = safe_mb
+                            .saturating_sub(t.memory_used_mb)
+                            .saturating_sub(t.memory_reserved_mb)
+                            .saturating_sub(unacked_mem_mb);
+                        idle_mem_mb.saturating_sub(current_mem_avail_mb)
+                    };
+                    (0, 0, total_occupied_mb, 0)
+                });
+                entry.0 += 1;
+                entry.1 = entry.1.saturating_add(req_mb);
+            }
+        }
         for b in self.batches.values() {
             let is_ordered = b.input.is_ordered();
             let batch_kind = b.input.kind();
@@ -2840,7 +2904,8 @@ impl ComputeScheduler {
                          parallelism: usize,
                          min_memory_mb: u64,
                          queue_wait_secs: f64,
-                         in_flight: bool| DemandSlice {
+                         in_flight: bool,
+                         host_worker_id: Option<u64>| DemandSlice {
                 task_id: b.task_id.task_id(),
                 kind: batch_kind,
                 lightgbm: requires_lightgbm,
@@ -2853,6 +2918,7 @@ impl ComputeScheduler {
                 stage: None,
                 queue_wait_secs,
                 in_flight,
+                host_worker_id,
             };
             let enqueued = b.input.ordered_enqueued();
             if b.cursor < enqueued {
@@ -2889,7 +2955,7 @@ impl ComputeScheduler {
                     b.input.max_parallelism.min(limit)
                 };
                 s.work
-                    .push(slice(w, par, shortage_mem_mb, batch_wait_secs, false));
+                    .push(slice(w, par, shortage_mem_mb, batch_wait_secs, false, None));
             }
             for c in &b.retries {
                 let w = b.matrices.get(&c.range.start).map_or(c.estimate, |p| {
@@ -2902,6 +2968,7 @@ impl ComputeScheduler {
                     c.min_memory_mb.max(shortage_mem_mb),
                     batch_wait_secs,
                     false,
+                    None,
                 ));
             }
             for a in b.active.values() {
@@ -2911,7 +2978,7 @@ impl ComputeScheduler {
                         let w = tail as f64 * self.unit(batch_kind);
                         s.unassigned += w;
                         s.work
-                            .push(slice(w, 1, shortage_mem_mb, batch_wait_secs, false));
+                            .push(slice(w, 1, shortage_mem_mb, batch_wait_secs, false, None));
                     }
                 }
                 let Some(n) = nodes.get(&a.worker) else {
@@ -2922,6 +2989,7 @@ impl ComputeScheduler {
                         a.chunk.min_memory_mb.max(a.requested_mb),
                         wait_secs(a.started_at),
                         false,
+                        None,
                     ));
                     continue;
                 };
@@ -2929,71 +2997,47 @@ impl ComputeScheduler {
                     continue;
                 }
                 let (remaining, running, waiting) = a.load.remaining(n, a.req_id);
-                let running_shared_on_node = n
-                    .pending
-                    .iter()
-                    .filter(|(req, p)| {
-                        p.load.is_some_and(|load| {
-                            load.occupancy == Occupancy::Shared && {
-                                let (_, is_running, is_waiting) = load.remaining(n, **req);
-                                is_running && !is_waiting
-                            }
-                        })
-                    })
-                    .count()
-                    .max(1) as u64;
-                let safe_mb = if n.telemetry.memory_safe_limit_mb > 0 {
-                    n.telemetry
-                        .memory_safe_limit_mb
-                        .min(n.hello.memory_limit_mb)
-                } else {
-                    n.hello.memory_limit_mb
-                };
-                let idle_mem_mb = safe_mb.saturating_sub(n.telemetry.non_reclaimable_baseline_mb);
-                let pressured = n.telemetry.memory_pressure
-                    || n.telemetry.wait_reason.as_deref() == Some("memory");
-                let live_mem_mb = if running && !waiting {
-                    let share = n
-                        .telemetry
-                        .memory_reserved_mb
-                        .div_ceil(running_shared_on_node);
-                    let pressure_share = if pressured {
-                        idle_mem_mb.div_ceil(running_shared_on_node)
-                    } else {
-                        0
-                    };
-                    let mem = share.max(pressure_share);
-                    if idle_mem_mb > 0 {
-                        mem.min(idle_mem_mb)
-                    } else {
-                        mem
-                    }
-                } else {
-                    0
-                };
-                let attempt_mem_mb = a.chunk.min_memory_mb.max(a.requested_mb).max(live_mem_mb);
+                let req_mb = a.chunk.min_memory_mb.max(a.requested_mb).max(base_mem_mb);
                 if waiting {
                     s.memory_wait_core_secs += remaining;
                     s.work.push(slice(
                         remaining,
                         a.load.threads,
-                        attempt_mem_mb.max(shortage_mem_mb),
+                        req_mb.max(shortage_mem_mb),
                         wait_secs(a.started_at),
                         false,
+                        None,
                     ));
                 } else if !running {
                     s.worker_queued += remaining;
                     s.work.push(slice(
                         remaining,
                         a.load.threads,
-                        attempt_mem_mb.max(shortage_mem_mb),
+                        req_mb.max(shortage_mem_mb),
                         wait_secs(a.started_at),
                         false,
+                        None,
                     ));
                 } else if a.load.occupancy == Occupancy::Shared {
+                    let attempt_mem_mb = if let Some((count, sum_req_mb, total_occupied_mb, idx)) =
+                        node_running_shared.get_mut(&a.worker)
+                    {
+                        let excess = total_occupied_mb.saturating_sub(*sum_req_mb);
+                        let extra = excess / *count + u64::from(*idx < excess % *count);
+                        *idx += 1;
+                        req_mb.saturating_add(extra)
+                    } else {
+                        req_mb
+                    };
                     s.in_flight_remaining += remaining;
-                    s.work
-                        .push(slice(remaining, a.load.threads, attempt_mem_mb, 0., true));
+                    s.work.push(slice(
+                        remaining,
+                        a.load.threads,
+                        attempt_mem_mb,
+                        0.,
+                        true,
+                        Some(a.worker),
+                    ));
                 }
             }
         }
@@ -3016,6 +3060,7 @@ impl ComputeScheduler {
                 stage: Some(f.stage.clone()),
                 queue_wait_secs: 0.,
                 in_flight: false,
+                host_worker_id: None,
             });
             s.forecast_core_secs += w;
             s.forecast_parallelism += f.max_parallelism.min(f.units);
@@ -3043,6 +3088,7 @@ impl WorkerCluster {
                 .any(|n| !n.remote() && (n.active() || n.manual))
             && (demand.unassigned > 0. || demand.forecast_core_secs > 0.))
             .then(|| Capacity {
+                worker_id: None,
                 ready_secs: 1.,
                 threads: worker
                     .compute_threads

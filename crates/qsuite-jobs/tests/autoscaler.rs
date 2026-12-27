@@ -775,6 +775,7 @@ async fn young_stopped_and_draining_instances_never_exceed_max_instances() {
 
 fn capacity(threads: usize, ready_secs: f64) -> Capacity {
     Capacity {
+        worker_id: None,
         threads,
         ready_secs,
         memory_mb: 8192,
@@ -797,6 +798,7 @@ fn demand(w: f64, parallelism: usize) -> SchedulerDemandSnapshot {
             stage: None,
             queue_wait_secs: 0.,
             in_flight: false,
+            host_worker_id: None,
         }],
         ..Default::default()
     }
@@ -1274,6 +1276,7 @@ fn solver_rejects_cpu_candidate_for_cuda_demand_and_respects_min_memory_mb() {
     let mut cuda_caps = WorkerCapabilities::new(true);
     cuda_caps.gru_backend = qsuite_worker_proto::GruBackendCapability::Cuda;
     let gpu_candidate = Capacity {
+        worker_id: None,
         threads: 8,
         ready_secs: 60.,
         memory_mb: 16384,
@@ -1294,6 +1297,7 @@ fn solver_rejects_cpu_candidate_for_cuda_demand_and_respects_min_memory_mb() {
             stage: None,
             queue_wait_secs: 0.,
             in_flight: false,
+            host_worker_id: None,
         }],
         ..Default::default()
     };
@@ -1333,6 +1337,7 @@ fn solver_rejects_cpu_candidate_for_cuda_demand_and_respects_min_memory_mb() {
         stage: None,
         queue_wait_secs: 0.,
         in_flight: false,
+        host_worker_id: None,
     };
     assert!(!cpu_candidate.supports(&big_mem_demand));
     assert!(gpu_candidate.supports(&big_mem_demand));
@@ -1346,6 +1351,7 @@ fn heterogeneous_backtest_demand_never_scales_incompatible_cloud_abi() {
         linux_caps.compute_kinds.push(ComputeKind::RunBacktest);
     }
     let linux_cloud = Capacity {
+        worker_id: None,
         threads: 8,
         ready_secs: 60.,
         memory_mb: 16384,
@@ -1367,6 +1373,7 @@ fn heterogeneous_backtest_demand_never_scales_incompatible_cloud_abi() {
             stage: None,
             queue_wait_secs: 0.,
             in_flight: false,
+            host_worker_id: None,
         }],
         ..Default::default()
     };
@@ -1478,6 +1485,7 @@ fn multi_slice_shadow_planner_handles_all_six_permutations_and_isolation() {
         stage: Some("seed".into()),
         queue_wait_secs: 0.,
         in_flight: false,
+        host_worker_id: None,
     };
     let s_gpu = DemandSlice {
         task_id: Some(2),
@@ -1492,6 +1500,7 @@ fn multi_slice_shadow_planner_handles_all_six_permutations_and_isolation() {
         stage: Some("gru_train".into()),
         queue_wait_secs: 0.,
         in_flight: false,
+        host_worker_id: None,
     };
     let s_arm = DemandSlice {
         task_id: Some(3),
@@ -1506,6 +1515,7 @@ fn multi_slice_shadow_planner_handles_all_six_permutations_and_isolation() {
         stage: Some("arm_seed".into()),
         queue_wait_secs: 0.,
         in_flight: false,
+        host_worker_id: None,
     };
     let settings = AutoscalerRuntimeSettings {
         enabled: true,
@@ -1576,6 +1586,7 @@ fn multi_slice_shadow_planner_handles_all_six_permutations_and_isolation() {
         stage: Some("bt_mac".into()),
         queue_wait_secs: 0.,
         in_flight: false,
+        host_worker_id: None,
     };
     let mixed = SchedulerDemandSnapshot {
         work: vec![unsolvable, s_cpu.clone()],
@@ -1618,6 +1629,7 @@ fn mixed_serial_tail_does_not_block_parallel_backlog_scale_up() {
         stage: None,
         queue_wait_secs: 0.,
         in_flight: false,
+        host_worker_id: None,
     };
     let parallel_backlog = DemandSlice {
         task_id: Some(2),
@@ -1632,6 +1644,7 @@ fn mixed_serial_tail_does_not_block_parallel_backlog_scale_up() {
         stage: None,
         queue_wait_secs: 0.,
         in_flight: false,
+        host_worker_id: None,
     };
     let pool = [capacity(16, 0.)];
     let candidate = capacity(16, 120.);
@@ -1683,6 +1696,7 @@ fn unsolvable_gpu_slice_does_not_block_cpu_backlog_scale_up() {
         stage: None,
         queue_wait_secs: 0.,
         in_flight: false,
+        host_worker_id: None,
     };
     let cpu_slice = DemandSlice {
         task_id: Some(11),
@@ -1697,6 +1711,7 @@ fn unsolvable_gpu_slice_does_not_block_cpu_backlog_scale_up() {
         stage: None,
         queue_wait_secs: 0.,
         in_flight: false,
+        host_worker_id: None,
     };
     let mixed = SchedulerDemandSnapshot {
         unassigned: 15000.,

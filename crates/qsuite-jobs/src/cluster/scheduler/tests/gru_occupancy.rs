@@ -165,6 +165,7 @@ fn open_cpu_gru_reserves_all_threads_only_when_running_and_scales_queued_evals()
     let worker = &c.snapshot().workers[0];
     let pool = worker_capacity(worker, &demand);
     let candidate = Capacity {
+        worker_id: None,
         threads: 64,
         ready_secs: settings.boot_estimate_secs as f64,
         memory_mb: worker.hello.memory_limit_mb,

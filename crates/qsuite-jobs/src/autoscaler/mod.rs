@@ -414,6 +414,7 @@ impl CloudAutoscaler {
                 .chain(boot)
                 .collect();
             let candidate = Capacity {
+                worker_id: None,
                 threads: 0,
                 memory_mb: 0,
                 ready_secs: snapshot.settings.boot_estimate_secs as f64,
@@ -681,6 +682,15 @@ impl CloudAutoscaler {
     pub(crate) fn set_gap_since_for_test(&self, since: Option<Instant>) {
         self.state.lock().unwrap().policy.gap_since = since;
     }
+
+    #[cfg(test)]
+    pub(crate) fn mark_draining_for_test(&self, instance_id: &str) {
+        self.state
+            .lock()
+            .unwrap()
+            .draining_ids
+            .insert(instance_id.to_owned());
+    }
 }
 
 struct Node<'a> {
@@ -791,6 +801,7 @@ pub(crate) fn worker_capacity(
     };
     let memory_mb = safe_memory_mb.saturating_sub(w.telemetry.non_reclaimable_baseline_mb);
     let mut free = Capacity {
+        worker_id: Some(w.worker_id),
         threads,
         ready_secs: 0.,
         memory_mb,
@@ -1015,6 +1026,7 @@ impl State {
                     |t| (utc - t).num_seconds().max(0) as u64,
                 );
                 pool.push(Capacity {
+                    worker_id: None,
                     threads: node.cores(),
                     ready_secs: settings.boot_estimate_secs.saturating_sub(age).max(1) as f64,
                     memory_mb: if node.inst.memory == 0 {
@@ -1064,6 +1076,14 @@ impl State {
             }
         }
         cluster.concentrate(surplus);
+        let active_cloud_instances = available
+            .iter()
+            .zip(&groups)
+            .filter(|(node, g)| {
+                !self.draining_ids.contains(&node.inst.instance_id)
+                    && pool[(*g).clone()].iter().any(|c| c.threads > 0)
+            })
+            .count();
         let (mut decision, mut launch_plans) = self.policy.decide_multi_slice_for_cluster(
             now,
             settings,
@@ -1072,7 +1092,7 @@ impl State {
             &verified_specs,
             disabled_specs,
             nodes.len(),
-            available.len(),
+            active_cloud_instances,
         );
         decision.scale_down_candidates = candidates;
         decision.pending_operations = pending_ops.len();
