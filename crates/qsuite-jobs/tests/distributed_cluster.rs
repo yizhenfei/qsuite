@@ -3278,6 +3278,10 @@ async fn qa_restart_partial_recovers_usage_and_enforces_output_token_cap() {
                 reasoning_effort: None,
                 temperature: None,
                 batch_size: None,
+                excluded_field_groups: vec![],
+                auto_flip_sign: None,
+                min_corr_vol: None,
+                min_corr_size: None,
             },
         )
         .unwrap();
@@ -3581,6 +3585,10 @@ async fn qa_abrupt_crash_after_summary_reconciles_tokens_cost_and_max_candidates
                     reasoning_effort: None,
                     temperature: None,
                     batch_size: None,
+                    excluded_field_groups: vec![],
+                    auto_flip_sign: None,
+                    min_corr_vol: None,
+                    min_corr_size: None,
                 },
             )
             .unwrap();
@@ -3850,6 +3858,10 @@ async fn qa_abrupt_parse_restart_keeps_single_assistant_and_single_billing() {
                 reasoning_effort: None,
                 temperature: None,
                 batch_size: None,
+                excluded_field_groups: vec![],
+                auto_flip_sign: None,
+                min_corr_vol: None,
+                min_corr_size: None,
             },
         )
         .unwrap();
@@ -4147,6 +4159,10 @@ async fn qa_crypto_proposal_executes_end_to_end_over_worker_cluster() {
                 reasoning_effort: None,
                 temperature: None,
                 batch_size: None,
+                excluded_field_groups: vec![],
+                auto_flip_sign: None,
+                min_corr_vol: None,
+                min_corr_size: None,
             },
         )
         .unwrap();
@@ -4250,6 +4266,10 @@ async fn qa_abrupt_stopped_reconciles_before_stop_reason_and_resets_inflated_tok
                     reasoning_effort: None,
                     temperature: None,
                     batch_size: None,
+                    excluded_field_groups: vec![],
+                    auto_flip_sign: None,
+                    min_corr_vol: None,
+                    min_corr_size: None,
                 },
             )
             .unwrap();
@@ -4510,6 +4530,10 @@ async fn qa_abrupt_parse3_auto_stops_terminally_without_backoff_and_retry_job_ad
                     reasoning_effort: None,
                     temperature: None,
                     batch_size: None,
+                    excluded_field_groups: vec![],
+                    auto_flip_sign: None,
+                    min_corr_vol: None,
+                    min_corr_size: None,
                 },
             )
             .unwrap();

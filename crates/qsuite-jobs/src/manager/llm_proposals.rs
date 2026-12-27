@@ -1,6 +1,9 @@
 use super::*;
 use qsuite_factor_service::{MiningArenaRecord, MiningArenaStatus};
-use qsuite_mining::{format_targeted_research_brief_for_market, normalize_preferred_field_groups};
+use qsuite_mining::{
+    TargetedResearchBrief, format_targeted_research_brief_full, normalize_excluded_field_groups,
+    normalize_preferred_field_groups,
+};
 use qsuite_storage::tasks::{TaskStatus, TaskStore};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use rust_decimal::Decimal;
@@ -93,6 +96,8 @@ pub struct CreateLlmMiningProposalInput {
     #[serde(default)]
     pub preferred_field_groups: Vec<String>,
     #[serde(default)]
+    pub excluded_field_groups: Vec<String>,
+    #[serde(default)]
     pub guidance_notes: Option<String>,
     #[serde(default)]
     pub max_two_sided_turnover: Option<f64>,
@@ -100,6 +105,12 @@ pub struct CreateLlmMiningProposalInput {
     pub max_ast_nodes: Option<usize>,
     #[serde(default)]
     pub max_ast_depth: Option<usize>,
+    #[serde(default)]
+    pub auto_flip_sign: Option<bool>,
+    #[serde(default)]
+    pub min_corr_vol: Option<f64>,
+    #[serde(default)]
+    pub min_corr_size: Option<f64>,
     #[serde(default = "default_max_candidates")]
     pub max_candidates: usize,
     #[serde(default)]
@@ -171,10 +182,14 @@ pub struct LlmMiningProposalRecord {
     pub title: Option<String>,
     pub topic: String,
     pub preferred_field_groups: Vec<String>,
+    pub excluded_field_groups: Vec<String>,
     pub guidance_notes: Option<String>,
     pub max_two_sided_turnover: Option<f64>,
     pub max_ast_nodes: Option<usize>,
     pub max_ast_depth: Option<usize>,
+    pub auto_flip_sign: Option<bool>,
+    pub min_corr_vol: Option<f64>,
+    pub min_corr_size: Option<f64>,
     pub max_candidates: usize,
     pub max_rounds: Option<usize>,
     #[serde(with = "rust_decimal::serde::str_option")]
@@ -196,6 +211,9 @@ pub struct LlmMiningProposalRecord {
     pub effective_max_two_sided_turnover: Option<f64>,
     pub effective_max_ast_nodes: Option<usize>,
     pub effective_max_ast_depth: Option<usize>,
+    pub effective_auto_flip_sign: bool,
+    pub effective_min_corr_vol: Option<f64>,
+    pub effective_min_corr_size: Option<f64>,
     pub model_available: bool,
     pub model_unavailable_reason: Option<String>,
     pub effective_config_hash: String,
@@ -220,10 +238,14 @@ struct RawProposalRow {
     title: Option<String>,
     topic: String,
     preferred_field_groups: Vec<String>,
+    excluded_field_groups: Vec<String>,
     guidance_notes: Option<String>,
     max_two_sided_turnover: Option<f64>,
     max_ast_nodes: Option<usize>,
     max_ast_depth: Option<usize>,
+    auto_flip_sign: Option<bool>,
+    min_corr_vol: Option<f64>,
+    min_corr_size: Option<f64>,
     max_candidates: usize,
     max_rounds: Option<usize>,
     max_total_cost: Option<Decimal>,
@@ -255,10 +277,14 @@ struct StoredProposalRow {
 struct ProposalSynthesisInput<'a> {
     topic: &'a str,
     preferred_field_groups: &'a [String],
+    excluded_field_groups: &'a [String],
     guidance_notes: Option<&'a str>,
     max_two_sided_turnover: Option<f64>,
     max_ast_nodes: Option<usize>,
     max_ast_depth: Option<usize>,
+    auto_flip_sign: Option<bool>,
+    min_corr_vol: Option<f64>,
+    min_corr_size: Option<f64>,
     max_candidates: usize,
     max_rounds: Option<usize>,
     reasoning_effort: Option<&'a str>,
@@ -271,10 +297,14 @@ impl RawProposalRow {
         ProposalSynthesisInput {
             topic: &self.topic,
             preferred_field_groups: &self.preferred_field_groups,
+            excluded_field_groups: &self.excluded_field_groups,
             guidance_notes: self.guidance_notes.as_deref(),
             max_two_sided_turnover: self.max_two_sided_turnover,
             max_ast_nodes: self.max_ast_nodes,
             max_ast_depth: self.max_ast_depth,
+            auto_flip_sign: self.auto_flip_sign,
+            min_corr_vol: self.min_corr_vol,
+            min_corr_size: self.min_corr_size,
             max_candidates: self.max_candidates,
             max_rounds: self.max_rounds,
             reasoning_effort: self.reasoning_effort.as_deref(),
@@ -325,8 +355,9 @@ impl SiteLlmDefaults {
 const PROPOSAL_SELECT: &str = "SELECT
     p.id, p.mining_arena_id, COALESCE(a.name, '') AS mining_arena_name,
     p.status, p.submitted_by, p.submitted_by_subject, p.title, p.topic,
-    p.preferred_field_groups_json, p.guidance_notes,
+    p.preferred_field_groups_json, p.excluded_field_groups_json, p.guidance_notes,
     p.max_two_sided_turnover, p.max_ast_nodes, p.max_ast_depth,
+    p.auto_flip_sign, p.min_corr_vol, p.min_corr_size,
     p.max_candidates, p.max_rounds, p.max_total_cost, p.max_total_output_tokens,
     p.requested_model_id, p.approved_model_id,
     p.reasoning_effort, p.temperature, p.batch_size, p.model_explicit,
@@ -366,6 +397,17 @@ fn validate_turnover(v: Option<f64>) -> Result<Option<f64>> {
         return Err(JobsError::Invalid(
             "max_two_sided_turnover must be finite in (0.0, 2.0]".into(),
         ));
+    }
+    Ok(v)
+}
+
+fn validate_corr_floor(v: Option<f64>, field: &str) -> Result<Option<f64>> {
+    if let Some(val) = v
+        && (!val.is_finite() || !(-1.0..=1.0).contains(&val))
+    {
+        return Err(JobsError::Invalid(format!(
+            "{field} must be finite in [-1.0, 1.0]"
+        )));
     }
     Ok(v)
 }
@@ -509,6 +551,14 @@ fn decode_raw_proposal_row(row: &Row<'_>) -> rusqlite::Result<RawProposalRow> {
         })?,
         _ => Vec::new(),
     };
+    let excluded_raw: Option<String> = row.get("excluded_field_groups_json")?;
+    let excluded_field_groups: Vec<String> = match excluded_raw {
+        Some(raw) if !raw.trim().is_empty() => serde_json::from_str(&raw).map_err(|e| {
+            rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(e))
+        })?,
+        _ => Vec::new(),
+    };
+    let auto_flip_sign = row.get::<_, Option<i64>>("auto_flip_sign")?.map(|v| v != 0);
     let max_total_cost = row
         .get::<_, Option<String>>("max_total_cost")?
         .as_deref()
@@ -569,6 +619,7 @@ fn decode_raw_proposal_row(row: &Row<'_>) -> rusqlite::Result<RawProposalRow> {
         title: row.get("title")?,
         topic: row.get("topic")?,
         preferred_field_groups,
+        excluded_field_groups,
         guidance_notes: row.get("guidance_notes")?,
         max_two_sided_turnover: row.get("max_two_sided_turnover")?,
         max_ast_nodes: row
@@ -577,6 +628,9 @@ fn decode_raw_proposal_row(row: &Row<'_>) -> rusqlite::Result<RawProposalRow> {
         max_ast_depth: row
             .get::<_, Option<i64>>("max_ast_depth")?
             .map(|v| v as usize),
+        auto_flip_sign,
+        min_corr_vol: row.get("min_corr_vol")?,
+        min_corr_size: row.get("min_corr_size")?,
         max_candidates: row.get::<_, i64>("max_candidates")? as usize,
         max_rounds: row.get::<_, Option<i64>>("max_rounds")?.map(|v| v as usize),
         max_total_cost,
@@ -787,10 +841,14 @@ impl<'a> ProposalHydrationCtx<'a> {
                     title: raw.title,
                     topic: raw.topic,
                     preferred_field_groups: raw.preferred_field_groups,
+                    excluded_field_groups: raw.excluded_field_groups,
                     guidance_notes: raw.guidance_notes,
                     max_two_sided_turnover: raw.max_two_sided_turnover,
                     max_ast_nodes: raw.max_ast_nodes,
                     max_ast_depth: raw.max_ast_depth,
+                    auto_flip_sign: raw.auto_flip_sign,
+                    min_corr_vol: raw.min_corr_vol,
+                    min_corr_size: raw.min_corr_size,
                     max_candidates: raw.max_candidates,
                     max_rounds: Some(eff_rounds),
                     max_total_cost: raw.max_total_cost,
@@ -811,6 +869,9 @@ impl<'a> ProposalHydrationCtx<'a> {
                     effective_max_two_sided_turnover: eff_turnover,
                     effective_max_ast_nodes: eff_nodes,
                     effective_max_ast_depth: eff_depth,
+                    effective_auto_flip_sign: job_cfg.quality_gate.auto_flip_sign,
+                    effective_min_corr_vol: job_cfg.style_gate.min_corr_vol,
+                    effective_min_corr_size: job_cfg.style_gate.min_corr_size,
                     model_available,
                     model_unavailable_reason: None,
                     effective_config_hash,
@@ -910,6 +971,9 @@ impl<'a> ProposalHydrationCtx<'a> {
             effective_max_two_sided_turnover,
             effective_max_ast_nodes,
             effective_max_ast_depth,
+            effective_auto_flip_sign,
+            effective_min_corr_vol,
+            effective_min_corr_size,
             effective_config_hash,
         ) = match synth_result {
             Some((arena, model, Ok(synth))) => {
@@ -939,6 +1003,9 @@ impl<'a> ProposalHydrationCtx<'a> {
                     synth.parsed.quality_gate.max_two_sided_turnover,
                     Some(synth.parsed.complexity_gate.max_ast_nodes),
                     Some(synth.parsed.complexity_gate.max_ast_depth),
+                    synth.parsed.quality_gate.auto_flip_sign,
+                    synth.parsed.style_gate.min_corr_vol,
+                    synth.parsed.style_gate.min_corr_size,
                     hash,
                 )
             }
@@ -981,6 +1048,9 @@ impl<'a> ProposalHydrationCtx<'a> {
                     raw.max_two_sided_turnover,
                     raw.max_ast_nodes,
                     raw.max_ast_depth,
+                    raw.auto_flip_sign.unwrap_or(true),
+                    raw.min_corr_vol,
+                    raw.min_corr_size,
                     hash,
                 )
             }
@@ -1009,6 +1079,9 @@ impl<'a> ProposalHydrationCtx<'a> {
                     raw.max_two_sided_turnover,
                     raw.max_ast_nodes,
                     raw.max_ast_depth,
+                    raw.auto_flip_sign.unwrap_or(true),
+                    raw.min_corr_vol,
+                    raw.min_corr_size,
                     hash,
                 )
             }
@@ -1025,10 +1098,14 @@ impl<'a> ProposalHydrationCtx<'a> {
                 title: raw.title,
                 topic: raw.topic,
                 preferred_field_groups: raw.preferred_field_groups,
+                excluded_field_groups: raw.excluded_field_groups,
                 guidance_notes: raw.guidance_notes,
                 max_two_sided_turnover: raw.max_two_sided_turnover,
                 max_ast_nodes: raw.max_ast_nodes,
                 max_ast_depth: raw.max_ast_depth,
+                auto_flip_sign: raw.auto_flip_sign,
+                min_corr_vol: raw.min_corr_vol,
+                min_corr_size: raw.min_corr_size,
                 max_candidates: raw.max_candidates,
                 max_rounds: raw.max_rounds,
                 max_total_cost: raw.max_total_cost,
@@ -1049,6 +1126,9 @@ impl<'a> ProposalHydrationCtx<'a> {
                 effective_max_two_sided_turnover,
                 effective_max_ast_nodes,
                 effective_max_ast_depth,
+                effective_auto_flip_sign,
+                effective_min_corr_vol,
+                effective_min_corr_size,
                 model_available,
                 model_unavailable_reason,
                 effective_config_hash,
@@ -1227,6 +1307,26 @@ fn synthesize_targeted_mine_config(
         (None, Some(req)) => Some(req),
         (def, None) => def,
     };
+    let effective_auto_flip =
+        base_config.quality_gate.auto_flip_sign && proposal.auto_flip_sign.unwrap_or(true);
+    let max_floor = |a: Option<f64>, b: Option<f64>| match (a, b) {
+        (Some(x), Some(y)) => Some(x.max(y)),
+        (Some(x), None) | (None, Some(x)) => Some(x),
+        (None, None) => None,
+    };
+    let effective_min_corr_vol =
+        max_floor(base_config.style_gate.min_corr_vol, proposal.min_corr_vol);
+    let effective_min_corr_size =
+        max_floor(base_config.style_gate.min_corr_size, proposal.min_corr_size);
+    let mut effective_excluded_groups = base_config.llm.exclude_field_groups.clone();
+    for g in proposal.excluded_field_groups {
+        if !effective_excluded_groups
+            .iter()
+            .any(|existing| existing == g)
+        {
+            effective_excluded_groups.push(g.clone());
+        }
+    }
 
     {
         let complexity = table
@@ -1249,6 +1349,9 @@ fn synthesize_targeted_mine_config(
             .or_insert_with(|| toml::Value::Table(toml::Table::new()))
             .as_table_mut()
             .ok_or_else(|| JobsError::Invalid("quality_gate must be a table".into()))?;
+        if !effective_auto_flip {
+            quality.insert("auto_flip_sign".into(), toml::Value::Boolean(false));
+        }
         if let Some(turnover) = effective_turnover {
             quality.insert(
                 "max_two_sided_turnover".into(),
@@ -1263,28 +1366,55 @@ fn synthesize_targeted_mine_config(
             quality.insert("min_rank_autocorr_1d".into(), toml::Value::Float(floor));
         }
     }
+    if effective_min_corr_vol.is_some() || effective_min_corr_size.is_some() {
+        let style = table
+            .entry("style_gate")
+            .or_insert_with(|| toml::Value::Table(toml::Table::new()))
+            .as_table_mut()
+            .ok_or_else(|| JobsError::Invalid("style_gate must be a table".into()))?;
+        if let Some(floor) = effective_min_corr_vol {
+            style.insert("min_corr_vol".into(), toml::Value::Float(floor));
+        }
+        if let Some(floor) = effective_min_corr_size {
+            style.insert("min_corr_size".into(), toml::Value::Float(floor));
+        }
+    }
 
     let market = arena
         .market
         .parse::<qsuite_core::MarketDomain>()
         .map_err(|e| JobsError::Invalid(e.to_string()))?;
 
-    // Soft-guidance prompt brief injected into [llm].extra_prompt
-    let brief = format_targeted_research_brief_for_market(
+    // Research brief injected into [llm].extra_prompt + hard exclude_field_groups
+    let brief = format_targeted_research_brief_full(&TargetedResearchBrief {
         market,
-        proposal.topic,
-        proposal.preferred_field_groups,
-        proposal.guidance_notes,
-        proposal
+        topic: proposal.topic,
+        preferred_field_groups: proposal.preferred_field_groups,
+        excluded_field_groups: &effective_excluded_groups,
+        guidance_notes: proposal.guidance_notes,
+        max_two_sided_turnover: proposal
             .max_two_sided_turnover
             .map(|_| effective_turnover.unwrap_or(1.20)),
-        proposal.max_ast_nodes.map(|_| effective_nodes),
-        proposal.max_ast_depth.map(|_| effective_depth),
-    );
-    table["llm"]
-        .as_table_mut()
-        .expect("llm table")
-        .insert("extra_prompt".into(), toml::Value::String(brief));
+        max_ast_nodes: proposal.max_ast_nodes.map(|_| effective_nodes),
+        max_ast_depth: proposal.max_ast_depth.map(|_| effective_depth),
+        auto_flip_sign: (!effective_auto_flip).then_some(false),
+        min_corr_vol: effective_min_corr_vol,
+        min_corr_size: effective_min_corr_size,
+    });
+    let llm_tbl = table["llm"].as_table_mut().expect("llm table");
+    llm_tbl.insert("extra_prompt".into(), toml::Value::String(brief));
+    if !effective_excluded_groups.is_empty() {
+        llm_tbl.insert(
+            "exclude_field_groups".into(),
+            toml::Value::Array(
+                effective_excluded_groups
+                    .iter()
+                    .cloned()
+                    .map(toml::Value::String)
+                    .collect(),
+            ),
+        );
+    }
 
     // Hard lock [eval] to arena contract
     {
@@ -1533,7 +1663,22 @@ impl JobManager {
         let guidance_notes = clean_opt_text(input.guidance_notes.as_deref());
         let preferred_groups = normalize_preferred_field_groups(&input.preferred_field_groups)
             .map_err(JobsError::Invalid)?;
+        let excluded_groups = normalize_excluded_field_groups(&input.excluded_field_groups)
+            .map_err(JobsError::Invalid)?;
+        let overlap: Vec<&str> = preferred_groups
+            .iter()
+            .filter(|g| excluded_groups.iter().any(|ex| ex == *g))
+            .map(String::as_str)
+            .collect();
+        if !overlap.is_empty() {
+            return Err(JobsError::Invalid(format!(
+                "preferred_field_groups and excluded_field_groups cannot overlap: {}",
+                overlap.join(", ")
+            )));
+        }
         let max_two_sided_turnover = validate_turnover(input.max_two_sided_turnover)?;
+        let min_corr_vol = validate_corr_floor(input.min_corr_vol, "min_corr_vol")?;
+        let min_corr_size = validate_corr_floor(input.min_corr_size, "min_corr_size")?;
         if input.max_ast_nodes.is_some_and(|n| n < 4) {
             return Err(JobsError::Invalid("max_ast_nodes must be >= 4".into()));
         }
@@ -1558,6 +1703,12 @@ impl JobManager {
         } else {
             Some(serde_json::to_string(&preferred_groups)?)
         };
+        let excluded_groups_json = if excluded_groups.is_empty() {
+            None
+        } else {
+            Some(serde_json::to_string(&excluded_groups)?)
+        };
+        let auto_flip_sign = input.auto_flip_sign;
         let this = self.clone();
         let fallback_usd_to_cny = self.inner.cfg.usd_to_cny;
         let submitted_by = actor.submitted_by().map(str::to_owned);
@@ -1565,6 +1716,29 @@ impl JobManager {
         let arena_target = arena_target.to_owned();
         let (record, auto_launched) = self.db_pool().write_tx(move |tx| {
             let arena = FactorService::resolve_mining_arena_in(tx, &arena_target)?;
+            let market = arena
+                .market
+                .parse::<qsuite_core::MarketDomain>()
+                .map_err(|e| JobsError::Invalid(e.to_string()))?;
+            if market == qsuite_core::MarketDomain::Crypto {
+                let mut unsupported = Vec::new();
+                if min_corr_vol.is_some() {
+                    unsupported.push("min_corr_vol");
+                }
+                if min_corr_size.is_some() {
+                    unsupported.push("min_corr_size");
+                }
+                if !unsupported.is_empty() {
+                    return Err(JobsError::Invalid(format!(
+                        "{} not supported for crypto market",
+                        unsupported.join(", ")
+                    )));
+                }
+            } else if qsuite_mining::is_etf_universe(&arena.universe) && min_corr_size.is_some() {
+                return Err(JobsError::Invalid(
+                    "min_corr_size is not supported for all-etf universe".into(),
+                ));
+            }
             if arena.status != MiningArenaStatus::Active {
                 return Err(JobsError::Conflict(format!(
                     "mining arena {:?} is archived and read-only",
@@ -1618,12 +1792,13 @@ impl JobManager {
             tx.execute(
                 "INSERT INTO llm_mining_proposals(
                     mining_arena_id, status, submitted_by, submitted_by_subject,
-                    title, topic, preferred_field_groups_json, guidance_notes,
+                    title, topic, preferred_field_groups_json, excluded_field_groups_json, guidance_notes,
                     max_two_sided_turnover, max_ast_nodes, max_ast_depth,
+                    auto_flip_sign, min_corr_vol, min_corr_size,
                     max_candidates, max_rounds, max_total_cost, max_total_output_tokens,
                     requested_model_id, reasoning_effort, temperature, batch_size, model_explicit,
                     created_at, updated_at
-                 ) VALUES (?1, 'pending', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, 1, ?19, ?19)",
+                 ) VALUES (?1, 'pending', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, 1, ?23, ?23)",
                 params![
                     arena.id,
                     submitted_by,
@@ -1631,10 +1806,14 @@ impl JobManager {
                     title,
                     topic,
                     groups_json,
+                    excluded_groups_json,
                     guidance_notes,
                     max_two_sided_turnover,
                     input.max_ast_nodes.map(|v| v as i64),
                     input.max_ast_depth.map(|v| v as i64),
+                    auto_flip_sign.map(i64::from),
+                    min_corr_vol,
+                    min_corr_size,
                     max_candidates as i64,
                     frozen_max_rounds as i64,
                     max_total_cost.map(|d| d.to_string()),

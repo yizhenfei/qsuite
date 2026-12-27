@@ -40,10 +40,16 @@ export function formatConstraints(proposal: LlmMiningProposalRecord): string | n
   const turnover = proposal.effective_max_two_sided_turnover ?? proposal.max_two_sided_turnover;
   const nodes = proposal.effective_max_ast_nodes ?? proposal.max_ast_nodes;
   const depth = proposal.effective_max_ast_depth ?? proposal.max_ast_depth;
+  const autoFlipDisabled = proposal.effective_auto_flip_sign === false || proposal.auto_flip_sign === false;
+  const minCorrVol = proposal.effective_min_corr_vol ?? proposal.min_corr_vol;
+  const minCorrSize = proposal.effective_min_corr_size ?? proposal.min_corr_size;
   const parts = [
     turnover != null ? `换手 <= ${turnover}` : null,
     nodes != null ? `节点 <= ${nodes}` : null,
     depth != null ? `深度 <= ${depth}` : null,
+    autoFlipDisabled ? '禁自动翻号' : null,
+    minCorrVol != null ? `corr_vol >= ${minCorrVol}` : null,
+    minCorrSize != null ? `corr_size >= ${minCorrSize}` : null,
   ].filter(Boolean);
   return parts.length ? parts.join(' · ') : null;
 }
@@ -317,6 +323,12 @@ export function ProposalReviewModal({
                 {reviewedProposal.preferred_field_groups.length ? reviewedProposal.preferred_field_groups.join(', ') : '不限'}
               </span>
             </div>
+            {reviewedProposal.excluded_field_groups.length > 0 && (
+              <div>
+                <span className="muted">禁用字段族系</span>
+                <span className="mono break-words">{reviewedProposal.excluded_field_groups.join(', ')}</span>
+              </div>
+            )}
             {constraints && (
               <div style={{ gridColumn: '1 / -1' }}>
                 <span className="muted">生效约束</span>

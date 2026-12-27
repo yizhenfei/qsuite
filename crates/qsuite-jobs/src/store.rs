@@ -220,6 +220,13 @@ UPDATE llm_providers SET max_concurrent_requests=1 WHERE protocol='codex_cli';"}
         name: "llm_proposal_model_params",
         sql: "",
     },
+    Migration {
+        disable_foreign_keys: false,
+        namespace: NAMESPACE,
+        version: 25,
+        name: "llm_proposal_guards",
+        sql: "",
+    },
 ];
 
 const JOB_SELECT: &str = "SELECT
@@ -1704,6 +1711,33 @@ fn apply_jobs_post_convergence_hook(
             (
                 "model_explicit",
                 "ALTER TABLE llm_mining_proposals ADD COLUMN model_explicit INTEGER NOT NULL DEFAULT 0 CHECK (model_explicit IN (0, 1));",
+            ),
+        ] {
+            if !tx
+                .prepare("SELECT 1 FROM pragma_table_info('llm_mining_proposals') WHERE name = ?1")?
+                .exists([col])?
+            {
+                tx.execute_batch(ddl)?;
+            }
+        }
+    }
+    if migration.name == "llm_proposal_guards" {
+        for (col, ddl) in [
+            (
+                "excluded_field_groups_json",
+                "ALTER TABLE llm_mining_proposals ADD COLUMN excluded_field_groups_json TEXT;",
+            ),
+            (
+                "auto_flip_sign",
+                "ALTER TABLE llm_mining_proposals ADD COLUMN auto_flip_sign INTEGER CHECK (auto_flip_sign IS NULL OR auto_flip_sign IN (0, 1));",
+            ),
+            (
+                "min_corr_vol",
+                "ALTER TABLE llm_mining_proposals ADD COLUMN min_corr_vol REAL CHECK (min_corr_vol IS NULL OR (min_corr_vol >= -1.0 AND min_corr_vol <= 1.0));",
+            ),
+            (
+                "min_corr_size",
+                "ALTER TABLE llm_mining_proposals ADD COLUMN min_corr_size REAL CHECK (min_corr_size IS NULL OR (min_corr_size >= -1.0 AND min_corr_size <= 1.0));",
             ),
         ] {
             if !tx

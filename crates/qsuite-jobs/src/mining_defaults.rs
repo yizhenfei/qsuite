@@ -34,6 +34,7 @@ impl MiningDefaults {
             },
             complexity_gate: Default::default(),
             quality_gate: Default::default(),
+            style_gate: Default::default(),
             window_probe: Default::default(),
             dedup_gate: Default::default(),
             budget: Default::default(),

@@ -1,23 +1,66 @@
 use std::collections::{BTreeMap, HashSet};
 
 use qsuite_core::MarketDomain;
-use qsuite_factor::{BuiltinField, FactorSpec, Op};
+use qsuite_factor::{BuiltinField, FactorSpec, FieldGroup, Op};
 use qsuite_factor_service::{FactorRecord, FactorStatus};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use crate::{QualityFailure, QualityVerdict};
+use crate::{QualityFailure, QualityVerdict, StyleGateConfig};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StyleFailure {
+    LowCorrVol,
+    LowCorrSize,
+}
+
+pub fn evaluate_style_gate(
+    report: &qsuite_eval::FactorEvalReport,
+    cfg: &StyleGateConfig,
+) -> Vec<StyleFailure> {
+    let mut failures = Vec::new();
+    let research = report.research.as_ref();
+    if let Some(min_vol) = cfg.min_corr_vol {
+        let ok = research
+            .and_then(|r| r.corr_vol)
+            .is_some_and(|v| v.is_finite() && v >= min_vol);
+        if !ok {
+            failures.push(StyleFailure::LowCorrVol);
+        }
+    }
+    if let Some(min_size) = cfg.min_corr_size {
+        let ok = research
+            .and_then(|r| r.corr_size)
+            .is_some_and(|v| v.is_finite() && v >= min_size);
+        if !ok {
+            failures.push(StyleFailure::LowCorrSize);
+        }
+    }
+    failures
+}
+
+pub(crate) fn parse_excluded_field_groups(groups: &[String]) -> HashSet<FieldGroup> {
+    groups
+        .iter()
+        .filter_map(|g| g.trim().parse::<FieldGroup>().ok())
+        .collect()
+}
 
 pub fn is_etf_universe(universe: &str) -> bool {
     universe.trim().eq_ignore_ascii_case("all-etf")
 }
 
-pub(crate) fn allowed_fields_for_market(
+pub(crate) fn allowed_fields_for_market_filtered(
     market: MarketDomain,
     exclude_market_specific_fields: bool,
     include_etf_fields: bool,
+    excluded_groups: HashSet<FieldGroup>,
 ) -> impl Iterator<Item = BuiltinField> {
     BuiltinField::ALL.iter().copied().filter(move |field| {
         if !field.supported_markets().supports(market) {
+            return false;
+        }
+        if excluded_groups.contains(&FieldGroup::from_builtin_field(*field)) {
             return false;
         }
         if market == MarketDomain::CnA && !include_etf_fields && *field == BuiltinField::EtfShare {
@@ -35,22 +78,23 @@ pub(crate) fn allowed_fields_for_market(
     })
 }
 
-pub(crate) fn allowed_ops_for_market(market: MarketDomain) -> impl Iterator<Item = Op> {
-    Op::ALL
-        .iter()
-        .copied()
-        .filter(move |&op| op != Op::Pos && op.supported_markets().supports(market))
-}
-
-pub(crate) fn allowed_fields(
-    exclude_market_specific_fields: bool,
-    include_etf_fields: bool,
-) -> impl Iterator<Item = BuiltinField> {
-    allowed_fields_for_market(
-        MarketDomain::CnA,
-        exclude_market_specific_fields,
-        include_etf_fields,
-    )
+pub(crate) fn allowed_ops_for_market_filtered(
+    market: MarketDomain,
+    excluded_groups: HashSet<FieldGroup>,
+) -> impl Iterator<Item = Op> {
+    let exclude_industry = excluded_groups.contains(&FieldGroup::Industry);
+    Op::ALL.iter().copied().filter(move |&op| {
+        if op == Op::Pos || !op.supported_markets().supports(market) {
+            return false;
+        }
+        !(exclude_industry
+            && matches!(
+                op,
+                Op::CsIndNeutralizeSector
+                    | Op::CsIndNeutralizeIndustry
+                    | Op::CsIndNeutralizeSubindustry
+            ))
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -74,16 +118,32 @@ impl LibraryCoverageStats {
         exclude_market_specific_fields: bool,
         universe: &str,
     ) -> Self {
+        Self::empty_for_market_with_exclusions(
+            market,
+            exclude_market_specific_fields,
+            universe,
+            &[],
+        )
+    }
+
+    pub fn empty_for_market_with_exclusions(
+        market: MarketDomain,
+        exclude_market_specific_fields: bool,
+        universe: &str,
+        excluded_field_groups: &[String],
+    ) -> Self {
+        let excluded = parse_excluded_field_groups(excluded_field_groups);
         Self {
             accepted_count: 0,
-            field_usage: allowed_fields_for_market(
+            field_usage: allowed_fields_for_market_filtered(
                 market,
                 exclude_market_specific_fields,
                 is_etf_universe(universe),
+                excluded.clone(),
             )
             .map(|field| (field.as_str().to_owned(), 0))
             .collect(),
-            operator_usage: allowed_ops_for_market(market)
+            operator_usage: allowed_ops_for_market_filtered(market, excluded)
                 .map(|op| (op.func_name().to_owned(), 0))
                 .collect(),
         }
@@ -199,6 +259,8 @@ pub enum SanitizedOutcome {
         #[serde(deserialize_with = "deserialize_bucket")]
         stability: BucketLabel,
         failed_checks: Vec<QualityFailure>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        style_failures: Vec<StyleFailure>,
     },
     TooCorrelated {
         #[serde(
@@ -221,11 +283,20 @@ pub enum SanitizedOutcome {
 }
 
 impl SanitizedOutcome {
+    #[cfg(test)]
     pub(crate) fn from_quality_verdict(verdict: &QualityVerdict) -> Self {
+        Self::from_quality_and_style_verdict(verdict, &[])
+    }
+
+    pub(crate) fn from_quality_and_style_verdict(
+        verdict: &QualityVerdict,
+        style_failures: &[StyleFailure],
+    ) -> Self {
         Self::QualityFailed {
             coverage: bucket(verdict.coverage_ratio, 0.6, 0.9),
             stability: bucket(verdict.positive_period_ratio, 0.5, 0.85),
             failed_checks: verdict.failures.clone(),
+            style_failures: style_failures.to_vec(),
         }
     }
 
@@ -268,6 +339,7 @@ impl SanitizedOutcome {
             coverage: bucket(report.metrics.valid_coverage_ratio, 0.25, 0.8),
             stability: bucket(report.metrics.positive_subperiod_ratio, 0.5, 0.85),
             failed_checks,
+            style_failures: Vec::new(),
         }
     }
 

@@ -288,6 +288,18 @@ pub struct LlmMineProposeArgs {
     /// Preferred factor field groups (comma-separated snake_case names).
     #[arg(long, value_delimiter = ',')]
     prefer_groups: Vec<String>,
+    /// Hard-excluded factor field groups (comma-separated snake_case names).
+    #[arg(long, value_delimiter = ',')]
+    exclude_groups: Vec<String>,
+    /// Disable automatic sign flipping of negative-IC candidates.
+    #[arg(long)]
+    no_auto_flip: bool,
+    /// Optional lower bound on volatility style correlation (corr_vol) in [-1.0, 1.0].
+    #[arg(long, allow_hyphen_values = true, value_parser = parse_finite_json_number)]
+    min_corr_vol: Option<serde_json::Number>,
+    /// Optional lower bound on size style correlation (corr_size) in [-1.0, 1.0].
+    #[arg(long, allow_hyphen_values = true, value_parser = parse_finite_json_number)]
+    min_corr_size: Option<serde_json::Number>,
     /// Optional additional research guidance notes.
     #[arg(long)]
     guidance: Option<String>,
@@ -398,6 +410,10 @@ impl LlmMine {
                     model_id,
                     title,
                     prefer_groups,
+                    exclude_groups,
+                    no_auto_flip,
+                    min_corr_vol,
+                    min_corr_size,
                     guidance,
                     reasoning_effort,
                     temperature,
@@ -415,10 +431,19 @@ impl LlmMine {
                     .map(|s| s.trim().to_owned())
                     .filter(|s| !s.is_empty())
                     .collect();
+                let excluded: Vec<String> = exclude_groups
+                    .into_iter()
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+                    .collect();
                 let body = compact(json!({
                     "title": title,
                     "topic": topic,
                     "preferred_field_groups": if groups.is_empty() { Value::Null } else { json!(groups) },
+                    "excluded_field_groups": if excluded.is_empty() { Value::Null } else { json!(excluded) },
+                    "auto_flip_sign": if no_auto_flip { json!(false) } else { Value::Null },
+                    "min_corr_vol": min_corr_vol,
+                    "min_corr_size": min_corr_size,
                     "guidance_notes": guidance,
                     "requested_model_id": model_id,
                     "reasoning_effort": reasoning_effort,

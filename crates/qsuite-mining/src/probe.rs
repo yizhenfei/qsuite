@@ -91,10 +91,14 @@ pub fn should_trigger_window_probe(
                     | QualityFailure::HighExecutionFriction
             )
         })
-        && report
-            .rank_ic
-            .mean
-            .is_some_and(|ic| ic.abs() >= quality_cfg.min_rank_ic_mean * 0.5)
+        && report.rank_ic.mean.is_some_and(|ic| {
+            let directional = if quality_cfg.auto_flip_sign {
+                ic.abs()
+            } else {
+                ic
+            };
+            directional >= quality_cfg.min_rank_ic_mean * 0.5
+        })
 }
 
 #[derive(Debug, Clone)]

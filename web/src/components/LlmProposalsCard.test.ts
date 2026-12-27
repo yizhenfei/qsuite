@@ -15,10 +15,14 @@ function sampleProposal(overrides: Partial<LlmMiningProposalRecord> = {}): LlmMi
     title: '低换手盈利成长',
     topic: '低换手盈利成长与业绩超预期',
     preferred_field_groups: ['fundamental', 'event'],
+    excluded_field_groups: [],
     guidance_notes: '优先关注单季营收加速与换手控制',
     max_two_sided_turnover: 0.6,
     max_ast_nodes: 32,
     max_ast_depth: 6,
+    auto_flip_sign: null,
+    min_corr_vol: null,
+    min_corr_size: null,
     max_candidates: 40,
     max_rounds: 6,
     max_total_cost: '5.00',
@@ -39,6 +43,9 @@ function sampleProposal(overrides: Partial<LlmMiningProposalRecord> = {}): LlmMi
     effective_max_two_sided_turnover: 0.6,
     effective_max_ast_nodes: 32,
     effective_max_ast_depth: 6,
+    effective_auto_flip_sign: true,
+    effective_min_corr_vol: null,
+    effective_min_corr_size: null,
     model_available: true,
     model_unavailable_reason: null,
     effective_config_hash: 'hash_old_0000000000000000000000000000000000000000000000000000000',
@@ -103,8 +110,30 @@ test('ProposalReviewModal freezes reviewedConfigHash across 5s polling, warns on
   assert.match(html, /5\.00 USD/);
   assert.match(html, /100,000/);
   assert.match(html, /换手 &lt;= 0\.6 · 节点 &lt;= 32 · 深度 &lt;= 6/);
+  assert.doesNotMatch(html, /禁用字段族系|禁自动翻号|corr_vol|corr_size/);
   assert.match(html, /批准并启动/);
   assert.match(html, /驳回/);
+
+  // Guarded proposal renders excluded field groups, no-auto-flip, and style correlation floors cleanly
+  const guardedHtml = renderToStaticMarkup(
+    createElement(ProposalReviewModal, {
+      proposal: sampleProposal({
+        excluded_field_groups: ['fundamental', 'ownership'],
+        auto_flip_sign: false,
+        effective_auto_flip_sign: false,
+        min_corr_vol: -0.15,
+        effective_min_corr_vol: -0.15,
+        min_corr_size: -0.25,
+        effective_min_corr_size: -0.25,
+      }),
+      onClose: () => {},
+      onResolved: () => {},
+    }),
+  );
+  assert.match(guardedHtml, /禁用字段族系.*fundamental, ownership/);
+  assert.match(guardedHtml, /禁自动翻号/);
+  assert.match(guardedHtml, /corr_vol &gt;= -0\.15/);
+  assert.match(guardedHtml, /corr_size &gt;= -0\.25/);
 
   // Effective AST clamp (requested 32, site clamped to 14): UI MUST display 14, NOT 32!
   const clampedHtml = renderToStaticMarkup(

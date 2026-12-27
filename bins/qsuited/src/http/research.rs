@@ -69,7 +69,8 @@ pub(super) async fn capabilities(
             "factor_dsl": build_factor_dsl_capabilities_for_market(market),
             "combine": build_combine_capabilities_for_market(market),
             "llm_mining": {
-                "models": llm_models
+                "models": llm_models,
+                "canonical_field_groups": qsuite_mining::canonical_field_groups()
             },
             "strategy_sdk": {
                 "abi_version": ABI_VERSION,
