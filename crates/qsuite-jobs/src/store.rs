@@ -1,4 +1,6 @@
 mod background;
+#[cfg(test)]
+mod mining_stats_tests;
 use crate::{JobsError, Result};
 use chrono::{DateTime, SecondsFormat, Utc};
 use qsuite_pricing::{
@@ -233,6 +235,18 @@ UPDATE llm_providers SET max_concurrent_requests=1 WHERE protocol='codex_cli';"}
         version: 26,
         name: "llm_mining_proposals_job_id_index",
         sql: "CREATE INDEX IF NOT EXISTS idx_llm_mining_proposals_job_id ON llm_mining_proposals(job_id) WHERE job_id IS NOT NULL;",
+    },
+    // v16 installed this trigger before rebuilding mining_round_metrics for jobs(id).
+    // Databases already using jobs(task_id) kept it. Only newly inserted rounds count.
+    Migration {
+        disable_foreign_keys: false,
+        namespace: NAMESPACE,
+        version: 27,
+        name: "restore_mining_stats",
+        sql: "CREATE TRIGGER IF NOT EXISTS mining_stats AFTER INSERT ON mining_round_metrics BEGIN
+             UPDATE task_stats SET llm_input_tokens=llm_input_tokens+NEW.input_cache_hit_tokens+NEW.input_cache_miss_tokens,
+                 llm_output_tokens=llm_output_tokens+NEW.output_tokens,updated_at=NEW.recorded_at WHERE task_id=NEW.job_id;
+         END;",
     },
 ];
 

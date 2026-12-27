@@ -340,6 +340,7 @@ CREATE INDEX idx_system_alerts_query ON system_alerts(status, last_seen_at DESC)
 
 **LLM 外部副作用防重协议**：
 - 发起 LLM 请求前，先在本地落库记录请求标识与输入摘要；收到响应落库后再提交下游计算。
+- 挖掘轮次正常结算和重启补结算共用 `Store::record_round`。只有向 `mining_round_metrics` 插入新行时，`mining_stats` 才在同一事务内将缓存命中与未命中之和、输出量分别累加到对应的 `task_stats`。重复提交不累计。jobs v27 只补建缺失的触发器，升级前已结算的轮次不重放，历史用量缺口保留。
 - 支持幂等键或服务端结果查询的 Provider，故障恢复时优先复用原请求结果。
 - 进程中断后无法确认远端调用是否成功计费时，保留该请求记录并将任务置为需人工核对状态，禁止自动重复发起付费调用。所有费用金额统一使用精确十进制表示。
 
