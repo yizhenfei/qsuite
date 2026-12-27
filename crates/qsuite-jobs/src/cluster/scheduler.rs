@@ -45,6 +45,8 @@ pub struct SchedulerDemandSnapshot {
     pub releases: HashMap<u64, Vec<(usize, f64)>>,
     #[serde(skip)]
     pub host_budgets: HashMap<u64, HostBudgetSnapshot>,
+    #[serde(skip)]
+    pub starvation_threshold_secs: f64,
     pub unassigned: f64,
     pub worker_queued: f64,
     pub in_flight_remaining: f64,
@@ -76,6 +78,14 @@ impl SchedulerDemandSnapshot {
                 .host_budgets
                 .get(&worker_id)
                 .is_some_and(|b| !b.releases.is_empty())
+    }
+
+    pub fn effective_starvation_threshold_secs(&self) -> f64 {
+        if self.starvation_threshold_secs > 0. {
+            self.starvation_threshold_secs
+        } else {
+            30.
+        }
     }
 }
 
@@ -2752,6 +2762,7 @@ impl ComputeScheduler {
         now: Instant,
     ) -> SchedulerDemandSnapshot {
         let mut s = self.stats.clone();
+        s.starvation_threshold_secs = self.starvation_threshold.as_secs_f64();
         // Collect nominal requested memory for every active attempt across all batches
         // (both Shared and non-Shared Serial/Exclusive/CpuTraining) so per-host budgets
         // align strictly with `node_budget` / `allocate()` without ever inflating above

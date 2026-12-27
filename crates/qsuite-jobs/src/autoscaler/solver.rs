@@ -200,6 +200,7 @@ pub(super) fn simulate_work(
     pool: &[Capacity],
     base_pool_len: usize,
     target_horizon: f64,
+    starvation_threshold_secs: f64,
 ) -> SimMetrics {
     let active_work: Vec<&DemandSlice> = work.iter().filter(|w| w.core_secs > 0.).collect();
     if active_work.is_empty() {
@@ -278,6 +279,7 @@ pub(super) fn simulate_work(
             })
     });
 
+    let mut running_on: Vec<Vec<(usize, usize)>> = vec![Vec::new(); n];
     let mut now = 0.;
     while remaining.iter().any(|&r| r > 0.) {
         for i in 0..n {
@@ -303,7 +305,6 @@ pub(super) fn simulate_work(
         let mut free_threads = vec![0usize; pool.len()];
         let mut free_mem = vec![0u64; pool.len()];
         let mut host_active_inflight = vec![0usize; pool.len()];
-        let mut host_admitted_queued = vec![0usize; pool.len()];
         for (j, cap) in pool.iter().enumerate() {
             if cap.ready_secs > now + 1e-12 {
                 has_future_node = true;
@@ -329,67 +330,151 @@ pub(super) fn simulate_work(
                 host_active_inflight[j] = active_releases;
             }
         }
-        // Account releasable memory and active-attempt occupancy for every still-running
-        // host-pinned in-flight slice on its true host before queued admission checks.
-        for &i in &order {
-            if remaining[i] <= 0. || !active_work[i].in_flight {
-                continue;
-            }
-            if active_work[i].host_worker_id.is_some()
-                && let Some(&j) = compatible[i].first()
-            {
-                free_mem[j] = free_mem[j].saturating_sub(active_work[i].min_memory_mb);
-                host_active_inflight[j] += 1;
-            }
-        }
         let mut rates = vec![0.; n];
-        let mut any_running = false;
+        // Phase 1: lock every still-running host-pinned in-flight slice AND every
+        // previously-admitted slice (non-preemptive across simulation events until finish).
         for &i in &order {
             if remaining[i] <= 0. {
+                running_on[i].clear();
                 continue;
             }
-            let mem_need = active_work[i].min_memory_mb;
-            let mut limit = active_work[i].parallelism.max(1);
-            let pinned_inflight =
-                active_work[i].in_flight && active_work[i].host_worker_id.is_some();
-            for &j in &compatible[i] {
-                if free_threads[j] == 0 {
-                    continue;
+            if active_work[i].in_flight && active_work[i].host_worker_id.is_some() {
+                if let Some(&j) = compatible[i].first() {
+                    free_mem[j] = free_mem[j].saturating_sub(active_work[i].min_memory_mb);
+                    host_active_inflight[j] += 1;
+                    let take = free_threads[j].min(active_work[i].parallelism.max(1));
+                    free_threads[j] -= take;
+                    rates[i] += take as f64;
                 }
-                if !active_work[i].in_flight {
-                    if pool[j].memory_pressure && host_active_inflight[j] > 0 {
-                        continue;
-                    }
-                    let can_reclaim = host_active_inflight[j] == 0 && host_admitted_queued[j] == 0;
-                    let avail_mem = if can_reclaim && pool[j].reclaimable_cache_mb > 0 {
-                        pool[j].effective_safe_memory_mb().saturating_sub(
-                            pool[j]
-                                .resident_mem_mb
-                                .saturating_sub(pool[j].reclaimable_cache_mb),
-                        )
-                    } else {
-                        free_mem[j]
-                    };
-                    if mem_need > 0 && avail_mem < mem_need {
-                        continue;
-                    }
-                }
-                let take = free_threads[j].min(limit);
-                free_threads[j] -= take;
-                if !pinned_inflight {
-                    free_mem[j] = free_mem[j].saturating_sub(mem_need);
-                    if active_work[i].in_flight {
-                        host_active_inflight[j] += 1;
-                    } else {
-                        host_admitted_queued[j] += 1;
-                    }
-                }
-                limit -= take;
-                rates[i] += take as f64;
-                if limit == 0 {
-                    break;
+            } else if !running_on[i].is_empty() {
+                for &(j, held) in &running_on[i] {
+                    let take = free_threads[j].min(held);
+                    free_threads[j] -= take;
+                    free_mem[j] = free_mem[j].saturating_sub(active_work[i].min_memory_mb);
+                    host_active_inflight[j] += 1;
+                    rates[i] += take as f64;
                 }
             }
+        }
+        // Phase 2: fixed-point admission loop matching repeated `ComputeScheduler::allocate()`
+        // calls at time `now`, including starvation host reservations (`starvation_threshold`).
+        loop {
+            let mut starving: Vec<(f64, usize)> = (0..n)
+                .filter(|&i| {
+                    remaining[i] > 0.
+                        && !active_work[i].in_flight
+                        && active_work[i].source == DemandSource::Actual
+                        && running_on[i].is_empty()
+                        && wait_secs[i] + now + 1e-9 >= starvation_threshold_secs
+                })
+                .map(|i| (wait_secs[i] + now, i))
+                .collect();
+            starving.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+            let mut reserved_for_starving: Vec<Option<usize>> = vec![None; pool.len()];
+            for (_, i) in starving {
+                let mem_need = active_work[i].min_memory_mb;
+                let candidate = compatible[i]
+                    .iter()
+                    .copied()
+                    .filter(|&j| {
+                        pool[j].ready_secs <= now + 1e-12 && reserved_for_starving[j].is_none()
+                    })
+                    .min_by_key(|&j| {
+                        let avail_mem =
+                            if host_active_inflight[j] == 0 && pool[j].reclaimable_cache_mb > 0 {
+                                pool[j].effective_safe_memory_mb().saturating_sub(
+                                    pool[j]
+                                        .resident_mem_mb
+                                        .saturating_sub(pool[j].reclaimable_cache_mb),
+                                )
+                            } else {
+                                free_mem[j]
+                            };
+                        let pressured = pool[j].memory_pressure && host_active_inflight[j] > 0;
+                        let now_fits = free_threads[j] > 0
+                            && !pressured
+                            && (mem_need == 0 || avail_mem >= mem_need);
+                        (!now_fits, free_threads[j] == 0, j)
+                    });
+                if let Some(j) = candidate {
+                    reserved_for_starving[j] = Some(i);
+                }
+            }
+
+            let mut progressed = false;
+            for &i in &order {
+                if remaining[i] <= 0. {
+                    continue;
+                }
+                if active_work[i].in_flight && active_work[i].host_worker_id.is_some() {
+                    continue;
+                }
+                let held_total: usize = running_on[i].iter().map(|&(_, t)| t).sum();
+                let mut limit = active_work[i].parallelism.max(1).saturating_sub(held_total);
+                if limit == 0 {
+                    continue;
+                }
+                let mem_need = active_work[i].min_memory_mb;
+                let was_unadmitted = running_on[i].is_empty();
+                let mut admitted_any = false;
+                for &j in &compatible[i] {
+                    if pool[j].ready_secs > now + 1e-12 || free_threads[j] == 0 {
+                        continue;
+                    }
+                    if !active_work[i].in_flight {
+                        if reserved_for_starving[j].is_some_and(|owner| owner != i) {
+                            continue;
+                        }
+                        if pool[j].memory_pressure && host_active_inflight[j] > 0 {
+                            continue;
+                        }
+                        let already_on_host = running_on[i].iter().any(|&(hj, _)| hj == j);
+                        if !already_on_host {
+                            let avail_mem = if host_active_inflight[j] == 0
+                                && pool[j].reclaimable_cache_mb > 0
+                            {
+                                pool[j].effective_safe_memory_mb().saturating_sub(
+                                    pool[j]
+                                        .resident_mem_mb
+                                        .saturating_sub(pool[j].reclaimable_cache_mb),
+                                )
+                            } else {
+                                free_mem[j]
+                            };
+                            if mem_need > 0 && avail_mem < mem_need {
+                                continue;
+                            }
+                        }
+                    }
+                    let take = free_threads[j].min(limit);
+                    free_threads[j] -= take;
+                    if let Some((_, held)) = running_on[i].iter_mut().find(|(hj, _)| *hj == j) {
+                        *held += take;
+                    } else {
+                        running_on[i].push((j, take));
+                        free_mem[j] = free_mem[j].saturating_sub(mem_need);
+                        host_active_inflight[j] += 1;
+                    }
+                    limit -= take;
+                    rates[i] += take as f64;
+                    admitted_any = true;
+                    if limit == 0 {
+                        break;
+                    }
+                }
+                if admitted_any {
+                    progressed = true;
+                    if was_unadmitted {
+                        break;
+                    }
+                }
+            }
+            if !progressed {
+                break;
+            }
+        }
+        let mut any_running = false;
+        for i in 0..n {
             if rates[i] > 0. {
                 any_running = true;
                 next = next.min(now + remaining[i] / rates[i]);
@@ -422,6 +507,7 @@ pub(super) fn simulate_work(
             if rate > 0. {
                 if now + remaining[i] / rate <= next + 1e-12 {
                     remaining[i] = 0.;
+                    running_on[i].clear();
                     finish_time[i] = Some(next);
                     if gap_recorded[i].is_none() && next <= deadlines[i] + 1e-9 {
                         gap_recorded[i] = Some(0.);
@@ -493,7 +579,14 @@ pub(super) fn simulate_work(
 }
 
 pub(super) fn fits(demand: &SchedulerDemandSnapshot, pool: &[Capacity], target: u64) -> bool {
-    !simulate_work(&demand.work, pool, pool.len(), target as f64).any_overdue
+    !simulate_work(
+        &demand.work,
+        pool,
+        pool.len(),
+        target as f64,
+        demand.effective_starvation_threshold_secs(),
+    )
+    .any_overdue
 }
 
 pub(super) fn retained(
@@ -691,7 +784,13 @@ impl ScalingPolicy {
             })
             .map(|n| n.core_secs_within(target))
             .sum();
-        let overall = simulate_work(work, pool, pool.len(), target);
+        let overall = simulate_work(
+            work,
+            pool,
+            pool.len(),
+            target,
+            demand.effective_starvation_threshold_secs(),
+        );
         let gap = overall.gap_core_secs;
         let eta = overall.eta_secs;
         let quota = settings.max_instances.saturating_sub(managed);

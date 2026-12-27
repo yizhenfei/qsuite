@@ -2772,3 +2772,393 @@ async fn autoscaler_reclaimable_cache_128mb_exact_1mb_boundary_matches_settle() 
         );
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn autoscaler_starving_host_reservation_blocks_fresh_queue_jumper_and_scales_matching_allocate()
+ {
+    // R5 dual-queued regression fix:
+    // Single 4C / 22,214 MB host, used=8,000, reclaimable_cache=6,000, no pressure.
+    // Running S: 1C Shared 4,000 MB / 200s (140s left at t=60s).
+    // Queued A: 1C / 16,000 MB / 50s, waited 40s (>= 30s starvation threshold).
+    // Queued B: 1C / 8,000 MB / 180s, freshly arrived (0s wait).
+    // Real scheduler reserves host 1 for starving A, refusing both A and B while S runs:
+    // - Pure local at t=60s: A runs 140..190s, B runs 190..370s => ETA = 370s (NOT 230s!).
+    // - Adding 1x 64C Spot (ready at 120s): A & B both start at 120s => projected ETA = 300s!
+    // - Reconcile at t=60s launches 1 Spot; subsequent ticks with booting Spot stay within_target (0 extra).
+    let (endpoint, ecs) = start_loopback_ecs().await;
+    let (_dir, cfg, cluster, autoscaler) = prod_reconcile_fixture(endpoint);
+    let (_tx, shutdown) = watch::channel(false);
+    let mut top5 = top5_request();
+    top5.items.truncate(1);
+    let mut a_in = Input::new(ComputeRequest::ScreenTop5(top5), None).unwrap();
+    let a_units = a_in.units(0..1).max(1) as f64;
+    set_unit(&cluster, ComputeKind::EvalSeeds, 200.);
+    set_unit(&cluster, ComputeKind::ScreenTop5, 50. / a_units);
+    set_unit(&cluster, ComputeKind::EvalCandidates, 180.);
+
+    // Running S: 1C / 4,000 MB / 200s.
+    let mut s_in = Input::new(seeds(1), None).unwrap();
+    s_in.max_parallelism = 1;
+    let mut bs = batch(10, 10, Arc::new(s_in));
+    bs.explicit_demand = Some(ResourceDemand {
+        memory_mb: 4_000,
+        ..Default::default()
+    });
+    cluster
+        .scheduler
+        .lock()
+        .unwrap()
+        .submit(bs, TaskPriority::Normal);
+    let (a_s, _r_s) = cluster.allocate(10, None).unwrap().unwrap();
+    assert!((a_s.chunk.estimate - 200.).abs() < 1e-3);
+
+    {
+        let mut nodes = cluster.nodes.lock().unwrap();
+        let t = &mut nodes.get_mut(&1).unwrap().telemetry;
+        t.report_seq += 1;
+        t.request_running_ms.insert(a_s.req_id, 60_000);
+        t.memory_used_mb = 8_000;
+        t.reclaimable_cache_mb = 6_000;
+        t.memory_reserved_mb = 4_000;
+        t.memory_pressure = false;
+    }
+
+    // Queued A: 1C / 16,000 MB / 50s, waited 40s (starving).
+    a_in.max_parallelism = 1;
+    let mut ba = batch(11, 11, Arc::new(a_in));
+    ba.explicit_demand = Some(ResourceDemand {
+        memory_mb: 16_000,
+        ..Default::default()
+    });
+    let waited_a = Instant::now() - Duration::from_secs(40);
+    ba.submitted_at = waited_a;
+    ba.wait_started_at = Some(waited_a);
+    cluster
+        .scheduler
+        .lock()
+        .unwrap()
+        .submit(ba, TaskPriority::Normal);
+
+    // Queued B: 1C / 8,000 MB / 180s, freshly arrived.
+    let mut b_in = Input::new(candidate_req(1), None).unwrap();
+    b_in.max_parallelism = 1;
+    let mut bb = batch(12, 12, Arc::new(b_in));
+    bb.explicit_demand = Some(ResourceDemand {
+        memory_mb: 8_000,
+        ..Default::default()
+    });
+    let now = Instant::now();
+    bb.submitted_at = now;
+    bb.wait_started_at = Some(now);
+    cluster
+        .scheduler
+        .lock()
+        .unwrap()
+        .submit(bb, TaskPriority::Normal);
+
+    // Real allocate() refuses BOTH A (16,000 > 10,214) AND B (host reserved for starving A).
+    assert!(cluster.allocate(11, None).unwrap().is_none());
+    assert!(cluster.allocate(12, None).unwrap().is_none());
+
+    // (a) Reconcile at t=60s: local ETA = 370s, projected ETA with 1 Spot = 300s => scale_up 1 Spot!
+    autoscaler.set_gap_since_for_test(Some(Instant::now() - Duration::from_secs(60)));
+    autoscaler.reconcile(&cfg, &cluster, &shutdown).unwrap();
+    let s60 = autoscaler.snapshot(&cluster);
+    assert_eq!(s60.decision.reason, "scale_up");
+    assert!(
+        (s60.decision.eta_secs.unwrap() - 370.).abs() < 1.,
+        "local eta={:?}",
+        s60.decision.eta_secs
+    );
+    assert!(
+        (s60.decision.projected_eta_secs.unwrap() - 300.).abs() < 1.,
+        "projected eta={:?}",
+        s60.decision.projected_eta_secs
+    );
+    assert_eq!(s60.decision.requested_instances, 1);
+    assert_eq!(ecs.lock().unwrap().run_instances_calls, 1);
+
+    // (b) Next tick with the 1x 64C Spot booting (ready <= 120s): ETA <= 300s, within_target, 0 extra!
+    autoscaler.reconcile(&cfg, &cluster, &shutdown).unwrap();
+    let s61 = autoscaler.snapshot(&cluster);
+    assert_eq!(s61.decision.reason, "within_target");
+    assert!(
+        s61.decision.eta_secs.unwrap() <= 300.5,
+        "booting spot eta={:?}",
+        s61.decision.eta_secs
+    );
+    assert_eq!(s61.decision.requested_instances, 0);
+    assert_eq!(ecs.lock().unwrap().run_instances_calls, 1);
+
+    // Confirm real settle() order on local host matches simulator:
+    // After S settles => A is admitted first (reclaiming 6,000 MB => 20,214 >= 16,000), B still waits.
+    assert!(
+        cluster
+            .scheduler
+            .lock()
+            .unwrap()
+            .settle(&a_s, ChunkExecStats::default(), true, true)
+    );
+    {
+        let mut nodes = cluster.nodes.lock().unwrap();
+        let n = nodes.get_mut(&1).unwrap();
+        n.pending.remove(&a_s.req_id);
+        n.telemetry.report_seq += 1;
+        n.telemetry.request_running_ms.remove(&a_s.req_id);
+        n.telemetry.memory_reserved_mb = 0;
+    }
+    let (a_a, _r_a) = cluster.allocate(11, None).unwrap().unwrap();
+    {
+        let mut nodes = cluster.nodes.lock().unwrap();
+        let t = &mut nodes.get_mut(&1).unwrap().telemetry;
+        t.report_seq += 1;
+        t.memory_reserved_mb = 16_000;
+    }
+    assert!(cluster.allocate(12, None).unwrap().is_none());
+
+    // After A settles => B is admitted.
+    assert!(
+        cluster
+            .scheduler
+            .lock()
+            .unwrap()
+            .settle(&a_a, ChunkExecStats::default(), true, true)
+    );
+    {
+        let mut nodes = cluster.nodes.lock().unwrap();
+        let n = nodes.get_mut(&1).unwrap();
+        n.pending.remove(&a_a.req_id);
+        n.telemetry.report_seq += 1;
+        n.telemetry.memory_reserved_mb = 0;
+    }
+    assert!(cluster.allocate(12, None).unwrap().is_some());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn autoscaler_admitted_queued_task_stays_non_preemptive_across_events_without_midrun_cache_reclaim()
+ {
+    // Directly verifies Root Cause 1 (non-preemptive persistent occupancy across simulation events):
+    // When A has only waited 20s (< 30s starvation threshold), B (8,000 MB, 180s) legitimately
+    // starts alongside S (4,000 MB, 140s left). When S ends at t=140s, B still has 40s left and
+    // MUST NOT be preempted to let A (16,000 MB, 120s) steal idle reclaimable_cache early:
+    // - Non-preemptive (real): B ends at 180s, then A runs 180..300s (total 20 + 300 = 320s > 300s)
+    //   => gap_core_secs = 20s, scale_up = 1 Spot!
+    // - Preemptive bug: preempted B at 140s, ran A 140..260s (0 tardiness), resumed B 260..300s
+    //   (0 tardiness) => false within_target / 0 Spot!
+    let (endpoint, ecs) = start_loopback_ecs().await;
+    let (_dir, cfg, cluster, autoscaler) = prod_reconcile_fixture(endpoint);
+    let (_tx, shutdown) = watch::channel(false);
+    let mut top5 = top5_request();
+    top5.items.truncate(1);
+    let mut a_in = Input::new(ComputeRequest::ScreenTop5(top5), None).unwrap();
+    let a_units = a_in.units(0..1).max(1) as f64;
+    set_unit(&cluster, ComputeKind::EvalSeeds, 200.);
+    set_unit(&cluster, ComputeKind::ScreenTop5, 120. / a_units);
+    set_unit(&cluster, ComputeKind::EvalCandidates, 180.);
+
+    let mut s_in = Input::new(seeds(1), None).unwrap();
+    s_in.max_parallelism = 1;
+    let mut bs = batch(10, 10, Arc::new(s_in));
+    bs.explicit_demand = Some(ResourceDemand {
+        memory_mb: 4_000,
+        ..Default::default()
+    });
+    cluster
+        .scheduler
+        .lock()
+        .unwrap()
+        .submit(bs, TaskPriority::Normal);
+    let (a_s, _r_s) = cluster.allocate(10, None).unwrap().unwrap();
+    {
+        let mut nodes = cluster.nodes.lock().unwrap();
+        let t = &mut nodes.get_mut(&1).unwrap().telemetry;
+        t.report_seq += 1;
+        t.request_running_ms.insert(a_s.req_id, 60_000);
+        t.memory_used_mb = 8_000;
+        t.reclaimable_cache_mb = 6_000;
+        t.memory_reserved_mb = 4_000;
+    }
+
+    // Queued A: waited 20s (< 30s starvation threshold), 16,000 MB, 120s.
+    a_in.max_parallelism = 1;
+    let mut ba = batch(11, 11, Arc::new(a_in));
+    ba.explicit_demand = Some(ResourceDemand {
+        memory_mb: 16_000,
+        ..Default::default()
+    });
+    let waited_a = Instant::now() - Duration::from_secs(20);
+    ba.submitted_at = waited_a;
+    ba.wait_started_at = Some(waited_a);
+    cluster
+        .scheduler
+        .lock()
+        .unwrap()
+        .submit(ba, TaskPriority::Normal);
+
+    // Queued B: freshly arrived, 8,000 MB, 180s.
+    let mut b_in = Input::new(candidate_req(1), None).unwrap();
+    b_in.max_parallelism = 1;
+    let mut bb = batch(12, 12, Arc::new(b_in));
+    bb.explicit_demand = Some(ResourceDemand {
+        memory_mb: 8_000,
+        ..Default::default()
+    });
+    let now = Instant::now();
+    bb.submitted_at = now;
+    bb.wait_started_at = Some(now);
+    cluster
+        .scheduler
+        .lock()
+        .unwrap()
+        .submit(bb, TaskPriority::Normal);
+
+    autoscaler.set_gap_since_for_test(Some(Instant::now() - Duration::from_secs(60)));
+    autoscaler.reconcile(&cfg, &cluster, &shutdown).unwrap();
+    let snap = autoscaler.snapshot(&cluster);
+    assert_eq!(snap.decision.reason, "scale_up");
+    assert!((snap.decision.eta_secs.unwrap() - 300.).abs() < 1.);
+    assert!(
+        (snap.decision.gap_core_secs - 20.).abs() < 1.5,
+        "A must wait until B finishes at 180s => ~20s overdue past 280s deadline, got gap={}",
+        snap.decision.gap_core_secs
+    );
+    assert_eq!(snap.decision.requested_instances, 1);
+    assert_eq!(ecs.lock().unwrap().run_instances_calls, 1);
+
+    // Real allocate() agrees: B is admitted while S runs; after S settles, A is STILL refused while B runs!
+    let (_a_b, _r_b) = cluster.allocate(12, None).unwrap().unwrap();
+    assert!(
+        cluster
+            .scheduler
+            .lock()
+            .unwrap()
+            .settle(&a_s, ChunkExecStats::default(), true, true)
+    );
+    {
+        let mut nodes = cluster.nodes.lock().unwrap();
+        let n = nodes.get_mut(&1).unwrap();
+        n.pending.remove(&a_s.req_id);
+        n.telemetry.report_seq += 1;
+        n.telemetry.memory_reserved_mb = 8_000;
+    }
+    assert!(cluster.allocate(11, None).unwrap().is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn autoscaler_starvation_30s_threshold_boundary_matches_allocate() {
+    // Exact 30s starvation reservation boundary (29s < 30s vs >= 30s):
+    // - At 29s (< 30s): A is not yet starving => real allocate() admits B immediately alongside S,
+    //   B runs 0..180s (non-preemptive across S finish at 140s), A runs 180..230s => ETA=230s,
+    //   within_target, 0 launches.
+    // - At 30s (>= 30s): A reserves host 1 => real allocate() refuses B, S ends at 140s, A runs
+    //   140..190s, B runs 190..370s => local ETA=370s, projected ETA=300s, scale_up=1 Spot.
+    for (label, wait_a_ms, expect_b_admitted, expected_reason, expected_eta, expected_launches) in [
+        (
+            "below_30s_29s_no_reservation",
+            29_000u64,
+            true,
+            "within_target",
+            230.,
+            0usize,
+        ),
+        (
+            "at_or_above_30s_reserves_host",
+            30_100,
+            false,
+            "scale_up",
+            370.,
+            1,
+        ),
+    ] {
+        let (endpoint, ecs) = start_loopback_ecs().await;
+        let (_dir, cfg, cluster, autoscaler) = prod_reconcile_fixture(endpoint);
+        let (_tx, shutdown) = watch::channel(false);
+        let mut top5 = top5_request();
+        top5.items.truncate(1);
+        let mut a_in = Input::new(ComputeRequest::ScreenTop5(top5), None).unwrap();
+        let a_units = a_in.units(0..1).max(1) as f64;
+        set_unit(&cluster, ComputeKind::EvalSeeds, 200.);
+        set_unit(&cluster, ComputeKind::ScreenTop5, 50. / a_units);
+        set_unit(&cluster, ComputeKind::EvalCandidates, 180.);
+
+        let mut s_in = Input::new(seeds(1), None).unwrap();
+        s_in.max_parallelism = 1;
+        let mut bs = batch(10, 10, Arc::new(s_in));
+        bs.explicit_demand = Some(ResourceDemand {
+            memory_mb: 4_000,
+            ..Default::default()
+        });
+        cluster
+            .scheduler
+            .lock()
+            .unwrap()
+            .submit(bs, TaskPriority::Normal);
+        let (a_s, _r_s) = cluster.allocate(10, None).unwrap().unwrap();
+        {
+            let mut nodes = cluster.nodes.lock().unwrap();
+            let t = &mut nodes.get_mut(&1).unwrap().telemetry;
+            t.report_seq += 1;
+            t.request_running_ms.insert(a_s.req_id, 60_000);
+            t.memory_used_mb = 8_000;
+            t.reclaimable_cache_mb = 6_000;
+            t.memory_reserved_mb = 4_000;
+        }
+
+        a_in.max_parallelism = 1;
+        let mut ba = batch(11, 11, Arc::new(a_in));
+        ba.explicit_demand = Some(ResourceDemand {
+            memory_mb: 16_000,
+            ..Default::default()
+        });
+        let waited_a = Instant::now() - Duration::from_millis(wait_a_ms);
+        ba.submitted_at = waited_a;
+        ba.wait_started_at = Some(waited_a);
+        cluster
+            .scheduler
+            .lock()
+            .unwrap()
+            .submit(ba, TaskPriority::Normal);
+
+        let mut b_in = Input::new(candidate_req(1), None).unwrap();
+        b_in.max_parallelism = 1;
+        let mut bb = batch(12, 12, Arc::new(b_in));
+        bb.explicit_demand = Some(ResourceDemand {
+            memory_mb: 8_000,
+            ..Default::default()
+        });
+        let now = Instant::now();
+        bb.submitted_at = now;
+        bb.wait_started_at = Some(now);
+        cluster
+            .scheduler
+            .lock()
+            .unwrap()
+            .submit(bb, TaskPriority::Normal);
+
+        autoscaler.set_gap_since_for_test(Some(Instant::now() - Duration::from_secs(60)));
+        autoscaler.reconcile(&cfg, &cluster, &shutdown).unwrap();
+        let snap = autoscaler.snapshot(&cluster);
+        assert_eq!(snap.decision.reason, expected_reason, "{label}");
+        assert!(
+            (snap.decision.eta_secs.unwrap() - expected_eta).abs() < 1.,
+            "{label} eta={:?}",
+            snap.decision.eta_secs
+        );
+        assert_eq!(
+            snap.decision.requested_instances, expected_launches,
+            "{label}"
+        );
+        assert_eq!(
+            ecs.lock().unwrap().run_instances_calls,
+            expected_launches,
+            "{label}"
+        );
+
+        // Real allocate() must agree on whether B can start at this exact threshold side.
+        assert_eq!(
+            cluster.allocate(12, None).unwrap().is_some(),
+            expect_b_admitted,
+            "{label}: real allocate(B) at 30s starvation boundary"
+        );
+    }
+}

@@ -258,7 +258,14 @@ pub(super) fn plan_active(
     let base_pool_len = base_pool.len();
     let mut sim_pool: Vec<Capacity> = base_pool.to_vec();
     let mut cold_sim_pool: Vec<Capacity> = base_pool.to_vec();
-    let mut current = simulate_work(&solvable_work, &sim_pool, base_pool_len, horizon);
+    let starvation_threshold = demand.effective_starvation_threshold_secs();
+    let mut current = simulate_work(
+        &solvable_work,
+        &sim_pool,
+        base_pool_len,
+        horizon,
+        starvation_threshold,
+    );
     let remaining_quota = settings.max_instances.saturating_sub(current_instances);
     let probe_quota = remaining_quota.max(1);
     let mut chosen_indices: Vec<usize> = Vec::new();
@@ -303,7 +310,13 @@ pub(super) fn plan_active(
                 }
                 let mut trial = sim_pool.clone();
                 trial.push(cap.clone());
-                let next = simulate_work(&solvable_work, &trial, base_pool_len, horizon);
+                let next = simulate_work(
+                    &solvable_work,
+                    &trial,
+                    base_pool_len,
+                    horizon,
+                    starvation_threshold,
+                );
                 let (gap_red, tard_red, eta_red) =
                     speedup_metrics(current, next, allow_tardiness_only);
                 if gap_red <= 1e-8 && tard_red <= 1e-8 && eta_red <= 1e-8 {
@@ -375,7 +388,13 @@ pub(super) fn plan_active(
             cold_sim_pool.push(cap);
             cold_chosen_indices.push(si);
         }
-        current = simulate_work(&solvable_work, &sim_pool, base_pool_len, horizon);
+        current = simulate_work(
+            &solvable_work,
+            &sim_pool,
+            base_pool_len,
+            horizon,
+            starvation_threshold,
+        );
         // When boot time meets or exceeds the target horizon, adding nodes cannot
         // reduce gap within the window; cap at one speculative launch per tick.
         if !is_cold_step && boot_secs >= horizon && picked_gap_reduction <= 1e-8 {
@@ -398,13 +417,25 @@ pub(super) fn plan_active(
         boot_secs,
     );
     let projected_eta_secs = if total_instances > 0 {
-        let sim = simulate_work(&demand.work, &sim_pool, base_pool_len, horizon);
+        let sim = simulate_work(
+            &demand.work,
+            &sim_pool,
+            base_pool_len,
+            horizon,
+            starvation_threshold,
+        );
         sim.eta_secs.is_finite().then_some(sim.eta_secs)
     } else {
         None
     };
     let cold_projected_eta_secs = if cold_instances > 0 {
-        let sim = simulate_work(&demand.work, &cold_sim_pool, base_pool_len, horizon);
+        let sim = simulate_work(
+            &demand.work,
+            &cold_sim_pool,
+            base_pool_len,
+            horizon,
+            starvation_threshold,
+        );
         sim.eta_secs.is_finite().then_some(sim.eta_secs)
     } else {
         None
