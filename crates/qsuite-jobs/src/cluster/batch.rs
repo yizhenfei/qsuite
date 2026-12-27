@@ -1096,6 +1096,7 @@ mod tests {
                 min_list_days: eval_cfg.min_list_days,
                 neutralize: NeutralizeMode::default_for(&eval_cfg.universe),
                 exec_price: eval_cfg.exec_price,
+                fee_bps: eval_cfg.fee_bps,
                 truncation: eval_cfg.truncation,
                 decay: eval_cfg.decay,
                 booksize: eval_cfg.booksize,

@@ -4699,7 +4699,22 @@ fn cn_a_study_fee_bps_flows_through_seed_factor_sets_combine_continuation_and_is
         .save_factor_eval_in_arena(arena.id, &f1.id.to_string(), &arena_rep)
         .unwrap();
 
-    // 2. Run study seed on the 15 bps study: must NOT hit the 0 bps cache for f1, and must persist fee_bps=15.0.
+    // 1b. Simulate pre-upgrade Study 24 state: attach f1 to the 15 bps study pointing at the old
+    // 0.0 bps eval in study_segment_evals. Upgraded study seed MUST detect the fee_bps mismatch,
+    // re-evaluate f1 at 15.0 bps, and overwrite study_segment_evals with the new 15.0 bps eval!
+    f.store
+        .save_factor_eval_in_study(study.id, Some(1), &f1.id.to_string(), &arena_rep)
+        .unwrap();
+    assert_eq!(
+        f.store
+            .get_study_detail(&study.id.to_string())
+            .unwrap()
+            .pending_sync_count,
+        3
+    );
+
+    // 2. Run study seed on the 15 bps study: must NOT hit the 0 bps cache for f1, must re-evaluate
+    // f1 (already in study with stale 0.0 eval) plus f2/f3, and must persist fee_bps=15.0.
     let seed_report = f
         .store
         .seed_study(
@@ -4710,7 +4725,27 @@ fn cn_a_study_fee_bps_flows_through_seed_factor_sets_combine_continuation_and_is
         )
         .unwrap();
     assert_eq!(seed_report.eval_cache_hits, 0);
-    assert_eq!(seed_report.synced_count, 3);
+    assert_eq!(seed_report.evaluated_count, 3);
+    assert_eq!(seed_report.already_in_study_count, 1);
+    assert_eq!(seed_report.synced_count, 2);
+    assert_eq!(
+        f.store
+            .get_study_detail(&study.id.to_string())
+            .unwrap()
+            .pending_sync_count,
+        0
+    );
+    // Re-running seed_study immediately after upgrade must find 0 candidates.
+    let second_seed = f
+        .store
+        .seed_study(
+            Some(&study.id.to_string()),
+            &mut data,
+            Some(&pool),
+            &StudySeedOptions::default(),
+        )
+        .unwrap();
+    assert_eq!(second_seed.evaluated_count, 0);
     let f1_detail = f
         .store
         .get_factor_detail_in_study(Some(study.id), &f1.id.to_string())

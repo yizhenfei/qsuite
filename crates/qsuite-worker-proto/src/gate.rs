@@ -1036,5 +1036,44 @@ mod ts_gate_tests {
         assert!(verify_eval_report_fee_bps(&report, f64::NAN).is_err());
         report.config.fee_bps = 500.1;
         assert!(verify_eval_report_fee_bps(&report, 15.0).is_err());
+
+        // Cross-sectional contract gate also enforces fee_bps match & hash consistency.
+        let mut expected = qsuite_eval::EvalConfig::new(day);
+        expected.end = Some(day);
+        expected.universe = qsuite_eval::UniverseSpec::AllStock;
+        expected.min_list_days = 0;
+        expected.neutralize = Some(qsuite_eval::NeutralizeMode::None);
+        expected.quantiles = false;
+        expected.fee_bps = 15.0;
+        report.config.fee_bps = 15.0;
+        let params = std::collections::BTreeMap::new();
+        report.eval_config_hash = qsuite_eval::cross_sectional_eval_config_hash(
+            &report.config,
+            &params,
+            "manifest-fee",
+            Some((expected.custom_head, expected.periods_per_year)),
+        )
+        .unwrap();
+        assert!(
+            validate_cross_sectional_eval_report(
+                &report.expr_hash,
+                &expected,
+                &params,
+                "manifest-fee",
+                &report,
+            )
+            .is_ok()
+        );
+        report.config.fee_bps = 0.0;
+        assert!(
+            validate_cross_sectional_eval_report(
+                &report.expr_hash,
+                &expected,
+                &params,
+                "manifest-fee",
+                &report,
+            )
+            .is_err()
+        );
     }
 }

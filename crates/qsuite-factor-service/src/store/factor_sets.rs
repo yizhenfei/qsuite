@@ -631,16 +631,30 @@ fn load_best_evals(
         "AND a.factor_id IN (SELECT i.factor_id FROM study_factor_set_items i
             JOIN study_factor_sets fs ON fs.id=i.set_id WHERE fs.study_id=?1 AND (?3 IS NULL OR i.set_id=?3))".into()
     };
+    let fee_bps = qsuite_factor_types::eval::normalize_fee_bps(s.fee_bps);
     let mut stmt = db.prepare(&format!(
         "SELECT a.factor_id, a.segment_seq, v.id, v.ir, v.fitness, v.rank_ic_mean, v.rank_ic_ir,
                 v.ann_excess_return, v.two_sided_turnover, v.margin_bps, json_extract(v.detail_json, '$.research')
          FROM study_segment_evals a JOIN factor_evals v ON v.id=a.eval_id
-         WHERE a.study_id=?1 AND a.segment_seq<=?4 AND (?2 IS NULL OR v.end_date<=?2) {filter}"
+         WHERE a.study_id=?1 AND a.segment_seq<=?4 AND (?2 IS NULL OR v.end_date<=?2)
+           AND COALESCE(v.fee_bps, 0.0)=?5 {filter}"
     ))?;
     let mut rows = if eligible_pool {
-        stmt.query(params![s.id, end_bound, scope(s), s.current_segment_seq])?
+        stmt.query(params![
+            s.id,
+            end_bound,
+            scope(s),
+            s.current_segment_seq,
+            fee_bps
+        ])?
     } else {
-        stmt.query(params![s.id, end_bound, set_id, s.current_segment_seq])?
+        stmt.query(params![
+            s.id,
+            end_bound,
+            set_id,
+            s.current_segment_seq,
+            fee_bps
+        ])?
     };
     let mut best: HashMap<i64, ((bool, i32), EvalScalar)> = HashMap::new();
     let mut n = 0usize;

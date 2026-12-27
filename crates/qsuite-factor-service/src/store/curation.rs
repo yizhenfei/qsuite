@@ -787,8 +787,10 @@ const SYNC_BASE_FILTER: &str = "FROM factors f LEFT JOIN factor_curations c ON c
                 COALESCE(c.manual_override, '')!='force_skip' AND (c.factor_id IS
                 NULL OR c.manual_override='force_keep' OR c.verdict='keep') AND
                 (sf.factor_id IS NULL OR NOT EXISTS(SELECT 1 FROM
-                study_segment_evals e WHERE e.study_id=?1 AND e.factor_id=f.id AND
-                e.segment_seq=?4) OR (?5 IS NOT NULL AND NOT EXISTS(SELECT 1 FROM
+                study_segment_evals e JOIN factor_evals fe ON fe.id=e.eval_id
+                WHERE e.study_id=?1 AND e.factor_id=f.id AND e.segment_seq=?4
+                AND COALESCE(fe.fee_bps, 0.0)=(SELECT COALESCE(s.fee_bps, 0.0) FROM studies s WHERE s.id=?1))
+                OR (?5 IS NOT NULL AND NOT EXISTS(SELECT 1 FROM
                 factor_fingerprints p WHERE p.factor_id=f.id AND
                 p.fp_config_hash=?5)))";
 const SYNC_FILTER: &str = "FROM factors f LEFT JOIN factor_curations c ON c.factor_id=f.id
@@ -800,8 +802,10 @@ const SYNC_FILTER: &str = "FROM factors f LEFT JOIN factor_curations c ON c.fact
                 NULL OR c.manual_override='force_keep' OR c.verdict='keep') AND
                 (f.discovery_end_date IS NULL OR ?3 IS NULL OR f.discovery_end_date<=?3) AND
                 (sf.factor_id IS NULL OR NOT EXISTS(SELECT 1 FROM
-                study_segment_evals e WHERE e.study_id=?1 AND e.factor_id=f.id AND
-                e.segment_seq=?4) OR (?5 IS NOT NULL AND NOT EXISTS(SELECT 1 FROM
+                study_segment_evals e JOIN factor_evals fe ON fe.id=e.eval_id
+                WHERE e.study_id=?1 AND e.factor_id=f.id AND e.segment_seq=?4
+                AND COALESCE(fe.fee_bps, 0.0)=(SELECT COALESCE(s.fee_bps, 0.0) FROM studies s WHERE s.id=?1))
+                OR (?5 IS NOT NULL AND NOT EXISTS(SELECT 1 FROM
                 factor_fingerprints p WHERE p.factor_id=f.id AND
                 p.fp_config_hash=?5)))";
 pub(super) fn pending_sync_count(db: &Connection, study: &StudyRecord) -> Result<usize> {

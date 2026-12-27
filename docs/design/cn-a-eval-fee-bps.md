@@ -155,3 +155,7 @@ pub fn effective_round_trip_cost_bps(
    - `NewStudyModal.tsx`：对 `cn_a` 课题同步开放「单边手续费率 (bps)」输入（默认 `0`，校验 `0–500` 有限非负数）；
    - `StudyWorkspaceView.tsx`：对 `cn_a` 课题概览卡片展示 `fee_bps`，草稿态（`detail.is_draft && study.status === 'active'`）支持内联修改保存，退出草稿态后自动锁定只读；
    - `FactorDrawer.tsx`：A 股评测摘要配置区当 `fee_bps > 0` 时展示费率，不增加冗余标签或装饰点缀。
+4. **存量非零费率课题升级闭环与三路列表排序同源**：
+   - `store/curation.rs`（`SYNC_BASE_FILTER` / `SYNC_FILTER`）判定因子是否已完成当前段同步时，校验 `COALESCE(fe.fee_bps, 0.0) = COALESCE(study.fee_bps, 0.0)`；升级后重跑 `study seed` 自动识别旧 `eval.fee_bps = 0.0` 评测并纳入补评队列，`fee_bps == 0.0` 历史课题零失效。
+   - `store/factor_sets.rs`（`load_best_evals`）与 `store/lgbm/runs.rs`（`best_single_factor_benchmark`）查询课题已有 `study_segment_evals` 时强制匹配 `COALESCE(v.fee_bps, 0.0) = normalize_fee_bps(study.fee_bps)`，杜绝补评前把旧零费毛收益误当净收益纳入静态预览/建集或基准比较。
+   - 课题、全局、靶场三路因子列表（`store/eval.rs`、`store/mining_arenas.rs`）共用 `net_top5_excess_sql_expr` 排序表达式：按每条评测自身 `COALESCE(e.fee_bps, 0.0)` 动态决定默认后验成本（`> 0.0` 取 `0.0`，`== 0.0` 保留 `35.0 bps`），确保 5 日 / 10 日净超额排序、分页及混合 `0 bps` / `15 bps` 评测列表与 `factor-set` 预览 100% 同口径。

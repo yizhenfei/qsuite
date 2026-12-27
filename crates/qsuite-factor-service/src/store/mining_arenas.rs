@@ -964,21 +964,17 @@ impl FactorService {
             |r| r.get(0),
         )?;
         let sort_expr = match query.sort {
-            FactorSortField::Ir => "e.ir",
-            FactorSortField::Fitness => "e.fitness",
-            FactorSortField::RankIcIr => "e.rank_ic_ir",
-            FactorSortField::AnnExcessReturn => "e.ann_excess_return",
-            FactorSortField::MaxDrawdown => "e.max_drawdown",
-            FactorSortField::TwoSidedTurnover => "e.two_sided_turnover",
-            FactorSortField::NetTop5Excess5d => {
-                "(json_extract(e.detail_json, '$.research.top5_ann_excess_5d') - json_extract(e.detail_json, '$.research.top5_one_sided_turnover_5d') * (242.0 / 5.0) * (35.0 / 10000.0))"
-            }
-            FactorSortField::NetTop5Excess10d => {
-                "(json_extract(e.detail_json, '$.research.top5_ann_excess_10d') - json_extract(e.detail_json, '$.research.top5_one_sided_turnover_10d') * (242.0 / 10.0) * (35.0 / 10000.0))"
-            }
-            FactorSortField::CreatedAt => "rf.added_at",
-            FactorSortField::UpdatedAt => "rf.updated_at",
-            _ => "f.id",
+            FactorSortField::Ir => "e.ir".to_owned(),
+            FactorSortField::Fitness => "e.fitness".to_owned(),
+            FactorSortField::RankIcIr => "e.rank_ic_ir".to_owned(),
+            FactorSortField::AnnExcessReturn => "e.ann_excess_return".to_owned(),
+            FactorSortField::MaxDrawdown => "e.max_drawdown".to_owned(),
+            FactorSortField::TwoSidedTurnover => "e.two_sided_turnover".to_owned(),
+            FactorSortField::NetTop5Excess5d => eval::net_top5_excess_sql_expr(5),
+            FactorSortField::NetTop5Excess10d => eval::net_top5_excess_sql_expr(10),
+            FactorSortField::CreatedAt => "rf.added_at".to_owned(),
+            FactorSortField::UpdatedAt => "rf.updated_at".to_owned(),
+            _ => "f.id".to_owned(),
         };
         let dir = match query.order {
             Some(FactorSortOrder::Asc) => "ASC",
