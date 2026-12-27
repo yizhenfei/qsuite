@@ -1427,6 +1427,8 @@ fn curation_market(manager: &JobManager, days: u8) {
 async fn background_tasks_lifecycle_http() {
     let (_dir, manager, router) = fixture(None);
     curation_market(&manager, 12);
+    // Read the queued version before the scheduler can claim this task.
+    manager.disable_auto_dispatch();
     // Retired /api/background-tasks routes must return 404.
     api(
         &router,
@@ -1485,6 +1487,10 @@ async fn background_tasks_lifecycle_http() {
     assert_eq!(created["status"], "queued");
     let path = format!("/api/tasks/{task_id}");
     let task = get(&router, &path).await;
+    assert_eq!(task["task_id"], task_id);
+    assert_eq!(task["status"], "queued");
+    assert_eq!(task["state_version"], 1);
+    assert_eq!(task["run_epoch"], 0);
     assert_eq!(task["kind"], "curation");
     assert_eq!(
         task["detail_route"],
@@ -1523,7 +1529,46 @@ async fn background_tasks_lifecycle_http() {
     assert_eq!(page["total"], 1);
     assert_eq!(page["items"], json!([]));
 
-    let ver = get(&router, &path).await["state_version"].as_i64().unwrap();
+    // Let the scheduler claim the task, but keep it from finishing between
+    // the version read and either pause request.
+    factor_set_builds::hold_for_worker(&manager);
+    let (stop, shutdown) = watch::channel(false);
+    let scheduler = tokio::spawn(async move { manager.run_scheduler(shutdown).await });
+    let running = timeout(Duration::from_secs(5), async {
+        loop {
+            let current = get(&router, &path).await;
+            if current["wait_reason"] == "worker" {
+                break current;
+            }
+            assert!(
+                matches!(current["status"].as_str(), Some("queued" | "running")),
+                "{current}"
+            );
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(running["task_id"], task_id);
+    assert_eq!(running["status"], "running");
+    assert_eq!(running["state_version"], 2);
+    assert_eq!(running["run_epoch"], 1);
+
+    let events_path = format!("{path}/events");
+    let events = get(&router, &events_path).await;
+    let stale = api(
+        &router,
+        Method::POST,
+        &format!("{path}/pause"),
+        Some(json!({"expected_state_version": task["state_version"]})),
+        StatusCode::CONFLICT,
+    )
+    .await;
+    assert_eq!(stale["error"]["code"], "conflict");
+    assert_eq!(stale["task"], running);
+    assert_eq!(get(&router, &path).await, running);
+    assert_eq!(get(&router, &events_path).await, events);
+
+    let ver = running["state_version"].as_i64().unwrap();
     let paused = api(
         &router,
         Method::POST,
@@ -1535,6 +1580,12 @@ async fn background_tasks_lifecycle_http() {
     assert!(
         matches!(paused["status"].as_str(), Some("pausing" | "paused")),
         "unexpected pause status: {paused}"
+    );
+    assert_eq!(paused["task_id"], task_id);
+    assert_eq!(paused["run_epoch"], 1);
+    assert_eq!(
+        paused["state_version"],
+        if paused["status"] == "pausing" { 3 } else { 4 }
     );
     let paused = timeout(Duration::from_secs(5), async {
         loop {
@@ -1548,6 +1599,9 @@ async fn background_tasks_lifecycle_http() {
     .await
     .unwrap();
     assert_eq!(paused["status"], "paused");
+    assert_eq!(paused["task_id"], task_id);
+    assert_eq!(paused["state_version"], 4);
+    assert_eq!(paused["run_epoch"], 1);
     assert_eq!(
         get(&router, &format!("/api/curation/tasks/{task_id}")).await["status"],
         "paused"
@@ -1558,6 +1612,14 @@ async fn background_tasks_lifecycle_http() {
         "/api/curation/run",
         Some(body),
         StatusCode::CONFLICT,
+    )
+    .await;
+    api(
+        &router,
+        Method::PUT,
+        "/api/settings/site",
+        Some(json!({"local_enabled":true})),
+        StatusCode::OK,
     )
     .await;
     let resumed = api(
@@ -1649,6 +1711,8 @@ async fn background_tasks_lifecycle_http() {
     assert_eq!(page["items"][0]["task_id"], task_id);
     assert_eq!(page["status_counts"]["cancelled"], 1);
     assert_eq!(page["status_counts"]["completed"], 1);
+    stop.send(true).unwrap();
+    scheduler.await.unwrap().unwrap();
 }
 
 #[tokio::test]
