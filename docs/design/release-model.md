@@ -26,7 +26,7 @@
 
 本设计确立 **“主干即发布通道、重合入、轻发布”** 的发布模型：
 
-- **零额外版本仪式**：不引入手工 Release Tag，不维护常驻 `release` 分支，不复辟后台无人值守定时发布或复杂多角色审批机。
+- **零额外版本仪式**：不引入手工 Release Tag，不维护常驻 `release` 分支，不引入 GitHub Release workflow、宿主机 `systemd timer` 或 `launchd`；日常生产发版与双端（`qsuite-devbox` + Mac mini）`qsuite` CLI 同步由 Mac mini 受控 Orca 定时编排自动化驱动（详见 [auto-release-and-cli-distribution.md](auto-release-and-cli-distribution.md)），底层继续复用本设计的 `origin/main --first-parent` 与 `scripts/deploy-prod.sh` 契约。
 - **`main` 主线节点即不可变发布单元**：`origin/main` 的 `--first-parent` 链上每一个 Merge Commit 均对应一个完整、已同步最新基线、已通过全部准入门禁的 PR，并天然绑定唯一的 SHA-256 commit ID、`QSUITE_BUILD_ID` 与私有 registry 不可变镜像标签。
 - **准入前移，发布收敛**：将静态守卫、测试覆盖、高风险专项检查与跨层契约验证全部前置到 `feature -> main` PR 合入阶段；`main -> prod` 收敛为一条确定性、机械护航、可观测且回滚边界诚实的执行命令。
 

@@ -18,8 +18,15 @@ use std::{
 };
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
+const CLI_VERSION: &str = concat!(
+    env!("CARGO_PKG_VERSION"),
+    " (",
+    env!("QSUITE_CLI_BUILD_ID"),
+    ")"
+);
+
 #[derive(Parser)]
-#[command(version)]
+#[command(version = CLI_VERSION)]
 struct Cli {
     #[command(flatten)]
     options: config::Options,
@@ -35,6 +42,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    Version,
     Init {
         #[arg(long)]
         no_sdk: bool,
@@ -138,7 +146,26 @@ fn emit_error(json_mode: bool, err: &CliError) -> ! {
     std::process::exit(err.exit_code);
 }
 
+fn version_payload() -> Value {
+    json!({
+        "version": env!("CARGO_PKG_VERSION"),
+        "git_sha": env!("QSUITE_CLI_GIT_SHA"),
+        "short_sha": env!("QSUITE_CLI_SHORT_SHA"),
+        "build_id": env!("QSUITE_CLI_BUILD_ID"),
+        "target": env!("QSUITE_CLI_TARGET"),
+    })
+}
+
 fn run(cli: Cli) -> Result<(String, bool)> {
+    if matches!(cli.command, Command::Version) {
+        let payload = version_payload();
+        let rendered = if cli.json {
+            format!("{payload}\n")
+        } else {
+            format!("{payload:#}\n")
+        };
+        return Ok((rendered, false));
+    }
     let c = Client::new(
         cli.options.load(matches!(
             cli.command,
@@ -210,6 +237,7 @@ fn run(cli: Cli) -> Result<(String, bool)> {
         Command::Backtest(bt) if matches!(bt.as_ref(), backtest::Backtest::Sweep { .. })
     );
     let v = match cli.command {
+        Command::Version => Ok(version_payload()),
         Command::Init { no_sdk, force } => project::init(&c, no_sdk, force),
         Command::Auth(Auth::Whoami) => c.get("auth/me"),
         Command::Capabilities { market } => c.get(&query(

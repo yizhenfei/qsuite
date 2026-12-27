@@ -140,35 +140,198 @@ def latest_succeeded(entries: list[dict[str, Any]]) -> dict[str, Any] | None:
     return None
 
 
-def select_rollback(raw_ledger: str, after_db_restore: int) -> tuple[int, dict[str, Any] | None, str]:
+def _validate_ledger_entry_strict(entry: dict[str, Any], label: str) -> str:
+    raw_tsha = entry.get("target_sha")
+    if type(raw_tsha) is not str or not re.fullmatch(
+        r"[0-9a-f]{40}|[0-9a-f]{64}", raw_tsha.strip()
+    ):
+        return f"{label}: target_sha 非法或缺失（须为完整 40/64 位小写 hex）: {raw_tsha!r}"
+    tsha = raw_tsha.strip()
+
+    raw_short = entry.get("short_sha")
+    if type(raw_short) is not str or not raw_short.strip():
+        return f"{label}: 缺少或非字符串 short_sha"
+    short = raw_short.strip()
+    if (
+        not re.fullmatch(r"[0-9a-f]{7,64}", short)
+        or len(short) > len(tsha)
+        or not tsha.startswith(short)
+    ):
+        return f"{label}: short_sha ({short!r}) 不是 target_sha ({tsha!r}) 的严格前缀"
+
+    raw_bid = entry.get("build_id")
+    expected_bid = f"{tsha[:12]}-linux-x86_64"
+    if type(raw_bid) is not str or not raw_bid.strip() or raw_bid.strip() != expected_bid:
+        return f"{label}: build_id ({raw_bid!r}) 缺失或与 target_sha ({expected_bid!r}) 不一致"
+
+    if "has_migration" not in entry or type(entry["has_migration"]) is not bool:
+        return (
+            f"{label}: 缺少或存在非布尔 has_migration 字段"
+            f"（收到 {entry.get('has_migration')!r}）"
+        )
+
+    raw_psha = entry.get("prev_sha")
+    if raw_psha is not None and raw_psha != "":
+        if type(raw_psha) is not str or not re.fullmatch(
+            r"[0-9a-f]{40}|[0-9a-f]{64}", raw_psha.strip()
+        ):
+            return f"{label}: prev_sha 非法（须为完整 40/64 位小写 hex）: {raw_psha!r}"
+
+    raw_bk = entry.get("pre_migration_backup")
+    if raw_bk is not None and type(raw_bk) is not str:
+        return f"{label}: pre_migration_backup 必须为字符串或 null，收到 {type(raw_bk).__name__}"
+    if entry["has_migration"] is False and isinstance(raw_bk, str) and raw_bk.strip():
+        return (
+            f"{label}: 台账记录矛盾：has_migration=false 但保留了 pre_migration_backup ({raw_bk!r})"
+        )
+    return ""
+
+
+def select_rollback(
+    raw_ledger: str,
+    after_db_restore: int,
+    *,
+    locked_target_sha: str = "",
+    locked_build_id: str = "",
+    locked_from_sha: str = "",
+) -> tuple[int, dict[str, Any] | None, str]:
     entries = parse_ledger(raw_ledger)
-    current = latest_succeeded(entries)
-    if current is None:
+    latest_succeeded_idx = -1
+    for idx in range(len(entries) - 1, -1, -1):
+        if entries[idx].get("result") == "succeeded":
+            latest_succeeded_idx = idx
+            break
+    if latest_succeeded_idx < 0:
         return 1, None, "release-history.jsonl 中没有可用的成功发布记录，无法回滚"
+    current = entries[latest_succeeded_idx]
+
+    locked_target = locked_target_sha.strip()
+    locked_bid = locked_build_id.strip()
+    locked_from = locked_from_sha.strip()
+    locked_mode = bool(locked_target or locked_bid or locked_from)
+
+    if locked_mode:
+        if not locked_target or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", locked_target):
+            return 4, None, f"锁定回滚模式要求完整 40/64 位小写 --rollback-target SHA，收到: {locked_target_sha!r}"
+        expected_bid = f"{locked_target[:12]}-linux-x86_64"
+        if locked_bid and locked_bid != expected_bid:
+            return 4, None, f"锁定 --rollback-build-id ({locked_bid!r}) 与 --rollback-target ({expected_bid!r}) 不一致"
+        if locked_from and not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", locked_from):
+            return 4, None, f"锁定 --rollback-from 必须为完整 40/64 位小写 SHA，收到: {locked_from_sha!r}"
+
+    err_curr = _validate_ledger_entry_strict(current, "latest_succeeded")
+    if err_curr:
+        return 4, None, f"拒绝执行回滚（{err_curr}）"
+
+    curr_sha_norm = current["target_sha"].strip()
+    curr_short_norm = current["short_sha"].strip()
+    curr_build_id = current["build_id"].strip()
+
     prev_sha = current.get("prev_sha")
-    if not prev_sha or not isinstance(prev_sha, str):
+    if not prev_sha or type(prev_sha) is not str:
         return 1, None, "无上一可回退版本（当前成功记录缺少 prev_sha）"
-    has_migration = bool(current.get("has_migration"))
+    prev_sha_norm = prev_sha.strip()
+    if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", prev_sha_norm):
+        return 4, None, f"台账记录 prev_sha 非法（须为完整 40/64 位小写 hex）: {prev_sha!r}"
+    if prev_sha_norm == curr_sha_norm:
+        return 4, None, f"台账记录非法：prev_sha 与 target_sha 相同 ({curr_sha_norm})"
+
+    if locked_mode:
+        if locked_from and curr_sha_norm != locked_from:
+            return (
+                4,
+                None,
+                f"拒绝重新选版：台账最新成功版本已变为 {curr_sha_norm[:12]}，"
+                f"与锁定的待回滚版本 {locked_from[:12]} 不一致",
+            )
+        if prev_sha_norm != locked_target:
+            return (
+                4,
+                None,
+                f"拒绝重新选版：台账当前上一版本为 {prev_sha_norm[:12]}，"
+                f"与锁定的回滚目标 {locked_target[:12]} 不一致",
+            )
+
+    # 校验紧邻 C 之前的前序成功基线记录 B（防前条 B 尾部错配或缺失必填字段）
+    prev_succeeded_idx = -1
+    for idx_prev in range(latest_succeeded_idx - 1, -1, -1):
+        if entries[idx_prev].get("result") == "succeeded":
+            prev_succeeded_idx = idx_prev
+            break
+    if prev_succeeded_idx >= 0:
+        pe_imm = entries[prev_succeeded_idx]
+        err_imm = _validate_ledger_entry_strict(pe_imm, f"prior_baseline[{prev_succeeded_idx}]")
+        if err_imm:
+            return 4, None, f"拒绝执行回滚（{err_imm}）"
+        pt_imm = pe_imm["target_sha"].strip()
+        if pt_imm != prev_sha_norm:
+            return (
+                4,
+                None,
+                f"拒绝执行回滚：紧邻前序成功基线记录 target_sha ({pt_imm}) 与当前记录 prev_sha ({prev_sha_norm}) 不一致",
+            )
+
+    # 扫描所有与 B 同 12 位前缀或完整 SHA 匹配的前序成功记录，杜绝前 12 位撞前缀尾部错配
+    prior_b_idx = prev_succeeded_idx
+    for idx_p in range(latest_succeeded_idx):
+        pe = entries[idx_p]
+        if pe.get("result") != "succeeded":
+            continue
+        raw_pt = pe.get("target_sha")
+        pt = raw_pt.strip() if type(raw_pt) is str else ""
+        if pt == prev_sha_norm or pt[:12] == prev_sha_norm[:12]:
+            err_pb = _validate_ledger_entry_strict(pe, f"prior_baseline[{idx_p}]")
+            if err_pb:
+                return 4, None, f"拒绝执行回滚（{err_pb}）"
+            if pt != prev_sha_norm:
+                return (
+                    4,
+                    None,
+                    f"拒绝执行回滚：前序基线记录[{idx_p}] target_sha ({pt}) 与 prev_sha ({prev_sha_norm}) 冲突",
+                )
+            prior_b_idx = idx_p
+
+    # 扫描自前序 B 之后的全部连续 B->C 部署记录，拦截 has_migration 或 pre_migration_backup 矛盾
+    bc_group = [
+        e
+        for e in entries[prior_b_idx + 1 : latest_succeeded_idx + 1]
+        if str(e.get("action") or "deploy").strip().lower() == "deploy"
+        and str(e.get("target_sha") or "").strip() == curr_sha_norm
+        and str(e.get("prev_sha") or "").strip() == prev_sha_norm
+    ]
+    for idx_g, ge in enumerate(bc_group):
+        err_g = _validate_ledger_entry_strict(ge, f"bc_group[{idx_g}]")
+        if err_g:
+            return 4, None, f"拒绝执行回滚（{err_g}）"
+    if len(bc_group) > 1:
+        if len({ge["has_migration"] for ge in bc_group}) > 1:
+            return 4, None, "拒绝执行回滚：同一 B->C 连续部署记录存在互相矛盾的 has_migration 值"
+        if len({str(ge.get("pre_migration_backup") or "").strip() for ge in bc_group}) > 1:
+            return 4, None, "拒绝执行回滚：同一 B->C 连续部署记录存在互相矛盾的 pre_migration_backup 值"
+
+    has_migration = current["has_migration"]
     backup = current.get("pre_migration_backup")
     if has_migration and after_db_restore != 1:
         backup_hint = backup if backup else "<pre-migration backup path missing>"
         msg = "\n".join(
             [
-                f"拒绝执行裸镜像回滚：当前版本 {current.get('short_sha')} 含 SQLite Schema 迁移（has_migration=true）。",
+                f"拒绝执行裸镜像回滚：当前版本 {curr_short_norm} 含 SQLite Schema 迁移（has_migration=true）。",
                 "旧版二进制打开新版 Schema 会被 schema_migrations 校验拒启。请选择以下合规恢复路径：",
                 "  1. 首选（Roll-Forward）：创建 hotfix 分支提 PR 合入 main，通过 CI 后执行 scripts/deploy-prod.sh 向前修复。",
                 f"  2. 极端停服回档：停止 qsuited 容器 -> 使用备份 {backup_hint} 恢复 qsuite.db 并清理旧 -wal/-shm -> 执行 scripts/deploy-prod.sh --rollback --after-db-restore。",
             ]
         )
         return 3, None, msg
-    prev_short = prev_sha[:12]
-    prev_build_id = f"{prev_short}-linux-x86_64"
+    resolved_prev_sha = locked_target if locked_mode else prev_sha_norm
+    prev_short = resolved_prev_sha[:12]
+    prev_build_id = locked_bid or f"{prev_short}-linux-x86_64"
     return (
         0,
         {
-            "current_sha": current.get("target_sha"),
-            "current_short": current.get("short_sha"),
-            "prev_sha": prev_sha,
+            "current_sha": curr_sha_norm,
+            "current_short": curr_short_norm,
+            "current_build_id": curr_build_id,
+            "prev_sha": resolved_prev_sha,
             "prev_short": prev_short,
             "prev_build_id": prev_build_id,
             "has_migration": has_migration,
@@ -397,6 +560,9 @@ def main() -> int:
 
     p_rb = sub.add_parser("select-rollback")
     p_rb.add_argument("--after-db-restore", type=int, choices=(0, 1), default=0)
+    p_rb.add_argument("--locked-target-sha", default="")
+    p_rb.add_argument("--locked-build-id", default="")
+    p_rb.add_argument("--locked-from-sha", default="")
 
     p_proto = sub.add_parser("extract-protocol-version")
     p_proto.add_argument("path", type=Path)
@@ -462,7 +628,13 @@ def main() -> int:
         return code
 
     if args.cmd == "select-rollback":
-        code, payload, msg = select_rollback(sys.stdin.read(), args.after_db_restore)
+        code, payload, msg = select_rollback(
+            sys.stdin.read(),
+            args.after_db_restore,
+            locked_target_sha=args.locked_target_sha,
+            locked_build_id=args.locked_build_id,
+            locked_from_sha=args.locked_from_sha,
+        )
         if code != 0:
             print(msg, file=sys.stderr)
             return code
