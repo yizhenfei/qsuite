@@ -469,9 +469,9 @@ impl ComputeBatch {
     pub fn pending(&self) -> bool {
         self.cursor < self.input.ordered_enqueued() || !self.retries.is_empty()
     }
-    fn can_advance_cursor(&self) -> bool {
+    fn can_advance_cursor(&self, enqueued: usize) -> bool {
         let at_head = self.input.is_ordered() && self.cursor == self.delivered;
-        self.cursor < self.input.ordered_enqueued()
+        self.cursor < enqueued
             && (at_head || !self.streaming || self.buffered_result_bytes < STREAM_BUFFER_WATERMARK)
     }
     fn retry(&self, now: Instant) -> Option<usize> {
@@ -1774,7 +1774,7 @@ impl ComputeScheduler {
         for (_, bid) in starving {
             let b = &self.batches[&bid];
             let retry = b.retry(now);
-            if retry.is_none() && !b.can_advance_cursor() {
+            if retry.is_none() && !b.can_advance_cursor(b.input.ordered_enqueued()) {
                 continue;
             }
             let c = retry.map(|i| &b.retries[i]);
@@ -1837,6 +1837,7 @@ impl ComputeScheduler {
             refs.into_iter().map(|b| b.batch_id).collect()
         };
         let cloud_enabled = self.cloud_enabled;
+        let mut traced_choice = false;
         for bid in batch_ids.drain(..) {
             let b = &self.batches[&bid];
             if let Some(s) = &b.scan {
@@ -1854,13 +1855,20 @@ impl ComputeScheduler {
             }
             let retry = b.retry(now);
             let is_ordered = b.input.is_ordered();
-            if retry.is_none() && !b.can_advance_cursor() {
-                if let Some(s) = &b.scan
-                    && b.waiting_for_backoff(now)
-                {
-                    s.backoff.fetch_add(1, Ordering::Relaxed);
+            if retry.is_none() {
+                let enqueued = b.input.ordered_enqueued();
+                if !b.can_advance_cursor(enqueued) {
+                    // retry(None) already established that no retry is due.
+                    // Reuse the cursor check's queue snapshot under this lock.
+                    if let Some(s) = &b.scan
+                        && b.active.is_empty()
+                        && !b.retries.is_empty()
+                        && b.cursor >= enqueued
+                    {
+                        s.backoff.fetch_add(1, Ordering::Relaxed);
+                    }
+                    continue;
                 }
-                continue;
             }
             let c = retry.map(|i| &b.retries[i]);
             let ordered_spec = is_ordered
@@ -2337,6 +2345,7 @@ impl ComputeScheduler {
                     }
                 }
                 if let Some(s) = &b.scan {
+                    traced_choice = true;
                     s.candidate.get_or_init(Instant::now);
                 }
                 choices.insert(flow_key, choice);
@@ -2370,7 +2379,7 @@ impl ComputeScheduler {
                     })
                     .then(x.batch.cmp(&y.batch));
                 let loser = if order.is_gt() { x } else { y };
-                if let Some(s) = &self.batches[&loser.batch].scan {
+                if traced_choice && let Some(s) = &self.batches[&loser.batch].scan {
                     s.cross.fetch_add(1, Ordering::Relaxed);
                 }
                 order
@@ -2991,6 +3000,7 @@ impl WorkerCluster {
         progress_tx: Option<mpsc::UnboundedSender<KernelProgress>>,
     ) -> Result<Option<(Attempt, oneshot::Receiver<Reply>)>, ProtoError> {
         let sec_hint = self.security_count_hint();
+        let locking = observe::enabled().then(Instant::now);
         let mut scheduler = self.scheduler.lock().unwrap();
         let mut nodes = self.nodes.lock().unwrap();
         let local = self.local_enabled();
@@ -2998,6 +3008,9 @@ impl WorkerCluster {
         scheduler.security_count_hint = sec_hint;
         scheduler.cloud_enabled = self.cloud_enabled.load(Ordering::Acquire);
         if let Some(s) = scheduler.batches.get(&batch).and_then(|b| b.scan.as_ref()) {
+            if let Some(start) = locking {
+                let _ = s.locking.set(start);
+            }
             let _ = s.call.set(now);
         }
         let next = scheduler.next(&mut nodes, local, now)?;

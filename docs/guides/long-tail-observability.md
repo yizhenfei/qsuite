@@ -13,7 +13,19 @@
 |QSUITE_TAIL_GRU|1|0 关闭线程、计划和峰值探针|
 |QSUITE_TAIL_RANK|1|0 关闭初筛执行图探针|
 
-仅用本机测试数据和本地回环执行。下例在工作树下生成临时产物。真实服务可在同样的环境变量下以独立沙盒配置启动。重新启动不带这些变量的进程即可关闭。
+单代约 2544 秒的排查可预留启动、排队和收尾时间，在两个独立终端分别启动已配对的回环沙盒。下例只使用隔离配置和私有采集目录。
+
+```bash
+umask 077
+QSUITE_TAIL_SECS=5400 QSUITE_TAIL_EVERY=1 qsuited --config "$SANDBOX/qsuited.toml" 2>"$CAPTURE/control.stderr"
+# 独立节点所在终端也设置 umask 和目录变量
+umask 077
+QSUITE_TAIL_SECS=5400 QSUITE_TAIL_EVERY=1 qworker --config "$SANDBOX/qworker.toml" 2>"$CAPTURE/node.stderr"
+```
+
+各进程独立起算，qworker 在首次会话处理请求前初始化。重连不重置期限。到期停止新增行，在途请求的收尾也可能缺失，已入队行仍可能写出。缺少结束行的请求按不完整统计，不能由最后一行推断成功、取消或超时。600 或 900 秒只适合短测。重新启动不带变量的进程即可关闭。容器启动脚本 `deploy/run-remote-worker.sh` 没有透传这些变量，需要另行注入并在容器回收前独立采集 stderr。
+
+本机离线测试在工作树下生成临时产物。
 
 ```bash
 export CARGO_NET_OFFLINE=true
@@ -36,13 +48,23 @@ jq -Rc 'fromjson? | select(.qsuite_tail == 1)' target/tail.stderr >target/tail.j
 - 顶层 `process` 是随机进程号，`build` 是构建标识摘要。事件在 `data.event`，字段在 `data.fields`。同一进程按 `data.at_us` 排序。它是相对于诊断启动的单调微秒，所有 `*_us` 时间点共享该原点。以认领的 `commit_us` 为零点计算任务偏移。绝对 `utc_us` 和 `enqueued_utc_us` 只用于对照外部时间及估算排队，负差或时钟跳变归未知。
 - 控制端以 `process + scope.task_id + scope.run_epoch` 分组。批次加 `batch_id`，逻辑块加 `range.start/end`（左闭右开），尝试加 `chunk_id + attempt_id`。同窗可有多批从零开始的范围。请求级键为 `key.session + key.req_id + request.kind + request.action`。会话与构建标识均以原 UTF-8 字节的 SHA-256 前 32 个小写十六进制字符代替。跨端对同一键要求恰一条可识别的 attempt、一条 worker，并核对完整 request。仅使用 identifiable=true。原执行器从 TaskContext 同代的 scoped manager 取得认领身份，首次 pin 前若已被恢复重领，实际读取的代次与原认领不一致则 run_epoch 为空。出现代次不明、多进程多候选、会话缺失或重连歧义时不配对。节点没有任务号。日志不含节点原名、地址、路径、配置正文、策略、表达式、模型或错误原文。
 - `registered` 给出 worker_id 与会话在控制端的映射。跨进程不做单调时间作差。节点执行取 worker.elapsed_us，控制端 RTT 取 attempt.rtt_us。不能从线程数或进程年龄推断云实例类型或年龄。按 g、批宽和动作分别报告可配对数、候选数和未配对率，不能只保留成功匹配样本。
-- 事件按可见相邻边界分段，缺失处保留未知。并发区间取并集，RTT 内部、嵌套阶段、预取和前台不能重复相加。不得将未解释差额补入某个阶段。
+- 只合并具备独立业务起止点的白名单区间。先核验身份、因果和阶段结果，再算区间并集。缺点、非法倒序、冲突的胜出键或重复提交单列。并发区间取并集，RTT 内部、嵌套阶段、预取和前台不能重复相加。不得将未解释差额补入某个阶段。
+
+### 节点执行与回包
+
+节点 `start_us` 取阻塞执行入口，与业务排队计时共用时点。内核返回时一次取点，同时计算 `worker_elapsed_ms` 和日志 `data.at_us`。`elapsed_us = data.at_us − start_us`，与毫秒值比较允许取整差。排空拒绝未运行内核，标为 draining。节点行在检查 CAS 并尝试提交有序回包后构造，`report_us` 和 `utc_us` 对应报告阶段。所有事件的 `built_us` 取字段构造后、尝试入队前，不含队列写出。
+
+`kernel_status` 记录计算结果。`reply` 为 cas_failed、fallback（编码降级为错误回包）、send_failed 或 submitted。前三种的 `status` 都为 error，submitted 沿用内核状态。提交有序缓冲后仍可能断连。成功样本要求同键 worker 的内核和状态均为 ok、reply=submitted，并核对控制端 written、delivered、验收、结算和最终任务结果。
 
 ### 计时口径
 
 单评和回测创建成功时，`submit` 以 task_id 关联同进程首次认领。start_us 为提交入口，blocking_enter_us 为回测阻塞线程实际进入，tx_start_us 和 commit_us 包围创建事务。批量创建的多个任务共享同一段耗时。样本外批量评测仅记录创建事务。进程内排队以创建提交至首次认领提交为界，含认领事务，claim.start_us 标记该次认领调用，claim.commit_us 取认领事务返回点，claim.at_us 在控制信号注册并释放认领锁后采集。重启、重复认领、时间倒序或缺提交时不推算单调排队时长。
 
 嵌入 JobManager 的离线驱动可用同一进程的 `qsuite_worker_proto::observe::now()` 在提交前和终态读回后各取一次偏移。驱动提交前到 submit.start_us、finish 返回点到驱动读回属驱动边界开销。控制端任务窗从 claim.commit_us 到 finish.at_us，回测保存成功的 backtest_commit 与 finish 之间仍有任务收尾。主口径为单次请求从 attempt.grant_us 至该 attempt 事件的 data.at_us。grant_us 取调度器在授权后、登记 pending 前的时点，allocated_us 为调用方恢复。接着分别看 cleared_us、rtt_start_us、encoded_us、enqueued_us、wire 写入与读回、resumed_us、joined_us、accept_us、validated_us、settle_return_us 和 inserted_us。RTT 是其中 rtt_start_us 到 resumed_us，不作为内部缺测段的替代值。settle_return_us 包括等待调度锁和结算，inserted_us 在插入成功并放锁后，之后至 attempt 记录是进度与记账收尾。batch.scan_us 可早于本批 call_us。写线程可能先于 enqueued_us 开始，接收方也可能先于 delivered 返回恢复。重叠区间取并集，缺失或倒序的等待段不补零。迟到回包不参与成功样本。以各自单调边界求交并，微秒取整可能相差 1 微秒。独立驱动进程只能用自己的本地耗时核对，不能直接拼接各自偏移。
+
+单评和回测的 runtime 记录运行时切入 start_us、进入后 entered_us 和异步体首轮执行 at_us。affinity 从 compute_us 到亲和选择完成，回测内含 lock_us 到 locked_us 的节点锁等待。batch.ready 是首轮就绪检查及等待状态更新，locking_us 到 call_us 包含取得调度器和节点双锁。attempt.decision_us 是实际获批轮取得双锁后的时点，可能晚于首次 call_us。post_accept 是验收返回后的进度与本次记账调用。batch.collect 是非流式末轮取出连续结果及核对剩余任务的起止。
+
+请求归因可取清等待、刷账、编码、入队、写帧、解码、交付、验收、结算、插入和进度记账的实际区间。写完到收帧仅作 RPC 在途区间单列，内含链路、排队和执行，不能作为节点耗时。分别报告不含和包含在途区间的剩余时间。授权到分配返回、入队返回到写帧开始、交付返回到接收方恢复、异步任务恢复到 join 等交接差值单列，禁止用相邻时间点、RTT 或总时长补齐未解释区间。
 
 ## 请求与提交
 
@@ -69,7 +91,7 @@ jq -Rc 'fromjson? | select(.qsuite_tail == 1)' target/tail.stderr >target/tail.j
 
 ## GRU 预算
 
-`request.action` 区分 prepare、train、shard 和 finalize。控制端研究试验号在 scope.model，样本段续训使用 scope.continuation 中的因子编号和 segment。分片保留未压缩的原始折范围 [fold_start,fold_end)、offset、total_folds 和种子数，续训全局折号加 offset。恢复时看 gru_plan 的 restored 和 pending，不能用 stream 的局部下标代替折号。gru_shard_save、gru_pack、gru_save 分别记录分片保存、汇集准备和最终保存，异常提前退出的 span 标 interrupted。整训实际范围来自 worker.train.plan。队列 queue_us 是阻塞执行入口前的等待。worker.status 记录计算结果，控制端另核验收与提交。
+`request.action` 区分 prepare、train、shard 和 finalize。控制端研究试验号在 scope.model，样本段续训使用 scope.continuation 中的因子编号和 segment。分片保留未压缩的原始折范围 [fold_start,fold_end)、offset、total_folds 和种子数，续训全局折号加 offset。恢复时看 gru_plan 的 restored 和 pending，不能用 stream 的局部下标代替折号。gru_shard_save、gru_pack、gru_save 分别记录分片保存、汇集准备和最终保存，异常提前退出的 span 标 interrupted。整训实际范围来自 worker.train.plan。队列 queue_us 是阻塞执行入口前的等待。按节点执行与回包口径另核控制端验收与提交。
 
 - worker-proto/kernel/gru.rs 从实际请求计算 desired。kernel.rs 的 ExecutionBroker 在同一次授予取 effective、available、granted、pressure 和 wait_us。available 已扣外部租约，尚未扣忙线程。qsuite-eval/src/batch.rs 在队列锁内从可用额度扣除 busy_threads 后按 desired 上限授予。仅 granted>0 表示实授。pressure 缺失表示尚无对应遥测。未走授予路径时没有实授值。
 - gru/train.rs 在 resolve_device 后取 device，在 plan_gru_parallelism 后取物理核、线程、内存预算、估计折内存、折数及种子计划并发。fold_peak、seed_peak 为同一请求活跃折和活跃种子峰值，starts 是实际进入次数。GPU 租约宽度、种子并发和设备并行度须分开解读。

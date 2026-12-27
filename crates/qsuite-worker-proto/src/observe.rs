@@ -113,12 +113,17 @@ fn enqueue(tx: &SyncSender<Value>, row: Value) {
 }
 pub fn event(name: &'static str, fields: impl FnOnce() -> Value) {
     if let Some(s) = sink() {
-        let at = us(s.start.elapsed());
-        let wall = utc();
-        enqueue(
-            &s.tx,
-            json!({"event":name,"at_us":at,"utc_us":wall,"fields":fields()}),
-        );
+        emit(s, name, us(s.start.elapsed()), fields);
+    }
+}
+
+fn emit(s: &Sink, name: &'static str, at: u64, fields: impl FnOnce() -> Value) {
+    let mut data = json!({"event":name,"at_us":at,"utc_us":utc()});
+    data["fields"] = fields();
+    let built = s.start.elapsed();
+    if built < s.ttl {
+        data["built_us"] = us(built).into();
+        enqueue(&s.tx, data);
     }
 }
 fn tag(value: &str) -> String {
@@ -320,6 +325,17 @@ pub struct Probe {
     pub rank: Option<std::sync::Arc<qsuite_factor::RankObservation>>,
     pub lease: Option<Value>,
 }
+/// Submission is to the ordered report buffer. Only the controller knows
+/// whether a frame was actually received, validated and accepted.
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Debug)]
+#[serde(rename_all = "snake_case")]
+pub enum ReplyState {
+    Submitted,
+    CasFailed,
+    Fallback,
+    SendFailed,
+}
+
 pub struct WorkerSample {
     key: Key,
     action: Action,
@@ -333,6 +349,7 @@ impl WorkerSample {
         req_id: u64,
         req: &ComputeRequest,
         queued: Instant,
+        start: Instant,
     ) -> Option<Self> {
         let s = sink()?;
         let kind = req.kind();
@@ -361,7 +378,6 @@ impl WorkerSample {
         if !sample(&key, kind, true) {
             return None;
         }
-        let start = Instant::now();
         Some(Self {
             key,
             action: Action::new(req),
@@ -379,10 +395,26 @@ impl WorkerSample {
             },
         })
     }
-    pub fn finish(self, status: &'static str, stats: &crate::ChunkExecStats) {
-        event("worker", || {
+    pub fn finish(
+        self,
+        end: Instant,
+        kernel_status: &'static str,
+        reply: ReplyState,
+        stats: &crate::ChunkExecStats,
+    ) {
+        let Some(s) = sink() else { return };
+        let start = us(self.start.saturating_duration_since(s.start));
+        let end = us(end.saturating_duration_since(s.start));
+        let report = us(s.start.elapsed());
+        let status = if reply == ReplyState::Submitted {
+            kernel_status
+        } else {
+            "error"
+        };
+        emit(s, "worker", end, || {
             json!({"key":self.key,"request":self.action,"status":status,
-            "start_us":offset(self.start),"elapsed_us":us(self.start.elapsed()),"queue_us":self.queue_us,
+            "kernel_status":kernel_status,"reply":reply,"report_us":report,
+            "start_us":start,"elapsed_us":end.saturating_sub(start),"queue_us":self.queue_us,
             "lease_status":if self.probe.gru.is_some()&&self.probe.lease.is_none(){Some("before_lease")}else{None},
             "lease":self.probe.lease,"train":self.probe.gru.map(|p|p.snapshot()),
             "rank":self.probe.rank.map(|p|p.snapshot()),"stats":stats})

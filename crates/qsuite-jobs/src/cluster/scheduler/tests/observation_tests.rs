@@ -1,4 +1,6 @@
 use super::*;
+
+mod boundaries;
 use crate::cluster::observation::{Scan, Trace};
 
 #[test]

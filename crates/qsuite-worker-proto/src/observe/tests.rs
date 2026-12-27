@@ -1,5 +1,7 @@
 use super::*;
 
+mod boundaries;
+
 #[test]
 fn stalled_disconnected_and_failed_writers_drop_diagnostics() {
     let (tx, rx) = sync_channel(1);
@@ -70,8 +72,8 @@ fn opt_in_and_independent_probes_do_not_modify_requests() {
         });
         let queued = Instant::now();
         let before = serde_json::to_vec(&train).unwrap();
-        let s = WorkerSample::begin("secret", 7, &screen, queued);
-        let t = WorkerSample::begin("secret", 8, &train, queued);
+        let s = WorkerSample::begin("secret", 7, &screen, queued, queued);
+        let t = WorkerSample::begin("secret", 8, &train, queued, queued);
         if mode == "off" {
             assert!(s.is_none() && t.is_none());
             event("disabled", || panic!("disabled callbacks must stay lazy"));
@@ -83,15 +85,25 @@ fn opt_in_and_independent_probes_do_not_modify_requests() {
             assert_eq!(t.action.offset, Some(usize::MAX));
             assert_eq!(t.probe.gru.is_some(), mode == "gru");
             assert_eq!(s.probe.rank.is_some(), mode == "rank");
-            s.finish("error", &Default::default());
-            t.finish("cancelled", &Default::default());
+            s.finish(
+                Instant::now(),
+                "error",
+                ReplyState::Submitted,
+                &Default::default(),
+            );
+            t.finish(
+                Instant::now(),
+                "cancelled",
+                ReplyState::Submitted,
+                &Default::default(),
+            );
             // Warmup and GRU have both consumed one slot. Check the actual
             // process counters without depending on a consumer flush at exit.
             for id in 9..55 {
-                assert!(WorkerSample::begin("secret", id, &screen, queued).is_some());
+                assert!(WorkerSample::begin("secret", id, &screen, queued, queued).is_some());
             }
-            assert!(WorkerSample::begin("secret", 55, &screen, queued).is_none());
-            assert!(WorkerSample::begin("secret", 56, &train, queued).is_some());
+            assert!(WorkerSample::begin("secret", 55, &screen, queued, queued).is_none());
+            assert!(WorkerSample::begin("secret", 56, &train, queued, queued).is_some());
             assert_eq!(ELIGIBLE.load(Relaxed), 50);
             assert_eq!(SAMPLED.load(Relaxed), 50);
             assert_eq!(RATE_DROPPED.load(Relaxed), 1);

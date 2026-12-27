@@ -664,7 +664,7 @@ impl Dispatch {
             if t.sampled {
                 observe::event(
                     "dispatch",
-                    || json!({"scope":t.scope(),"identifiable":t.identifiable,"key":t.key,"request":t.action,"worker_id":t.worker,"attempt_id":t.attempt,"batch_id":a.batch_id}),
+                    || json!({"scope":t.scope(),"identifiable":t.identifiable,"key":t.key,"request":t.action,"worker_id":t.worker,"attempt_id":t.attempt,"batch_id":a.batch_id,"chunk_id":t.chunk,"range":t.range}),
                 );
             }
         }
@@ -963,6 +963,7 @@ impl Dispatch {
         {
             t.disposition = "cancelled";
         }
+        let post = trace.as_ref().map(|_| Instant::now());
         if result.is_ok() {
             wait_tracker.progressed(input.kind(), a.chunk.range.start);
         }
@@ -972,6 +973,9 @@ impl Dispatch {
             Err(_) => Outcome::AcceptanceFailed,
         };
         accounting.add(request, outcome, Some(stats));
+        if let (Some(t), Some(start)) = (&mut trace, post) {
+            t.post_accept = Some((start, Instant::now()));
+        }
         result
     }
 
@@ -1234,6 +1238,8 @@ impl Dispatch {
                 )?;
             }
             accounting.flush();
+            let collect =
+                (ticket.2.is_some() && stream.is_none() && !output.is_empty()).then(Instant::now);
             while let Some((end, worker, bytes, response)) = output.remove(&delivered) {
                 if end <= delivered || end > input.len() {
                     return Err(ProtoError::Invalid("invalid chunk range"));
@@ -1273,6 +1279,9 @@ impl Dispatch {
                 )
             };
             if !pending && tasks.is_empty() {
+                if let (Some(s), Some(start)) = (&ticket.2, collect) {
+                    let _ = s.collect.set((start, Instant::now()));
+                }
                 let mut draining = ticket
                     .2
                     .as_ref()
@@ -1292,6 +1301,11 @@ impl Dispatch {
                 return Err(ProtoError::Cancelled);
             }
             if pending {
+                let ready = ticket
+                    .2
+                    .as_ref()
+                    .filter(|s| s.ready.get().is_none())
+                    .map(|_| Instant::now());
                 wait_tracker.reset_chunk(format!("{:?}:{chunk_idx}", input.kind()));
                 self.workers_ready(
                     &mut state,
@@ -1307,6 +1321,9 @@ impl Dispatch {
                     state.reason.map(qsuite_storage::tasks::WaitReason::as_str),
                     now,
                 )?;
+                if let (Some(s), Some(start)) = (&ticket.2, ready) {
+                    let _ = s.ready.set((start, Instant::now()));
+                }
                 if let Some((mut a, rx)) = cluster.allocate(ticket.1, progress.clone())? {
                     let mut trace = Trace::start(&ticket.2, &a);
                     state.set(None);
@@ -1957,6 +1974,13 @@ impl ClusterComputeBackend {
         pinned_worker: Option<u64>,
         progress_tx: Option<mpsc::UnboundedSender<KernelProgress>>,
     ) -> Result<ComputeResponse, ProtoError> {
+        let compute = (matches!(
+            &req,
+            ComputeRequest::RunBacktest(_) | ComputeRequest::EvalSingleFactor(_)
+        ) && self.dispatch.observed())
+        .then(Instant::now);
+        let mut lock = None;
+        let mut locked = None;
         self.winner = None;
         if let ComputeRequest::FinalizeRound(batch) = req {
             return self.finalize(batch, pinned_worker).await;
@@ -1972,7 +1996,9 @@ impl ClusterComputeBackend {
             ComputeRequest::RunBacktest(bt) => {
                 let exact = bt.affinity_scope_for_manifest(self.dispatch.manifest.as_deref());
                 let local = self.dispatch.cluster.local_enabled();
+                lock = compute.map(|_| Instant::now());
                 let nodes = self.dispatch.cluster.nodes.lock().unwrap();
+                locked = compute.map(|_| Instant::now());
                 self.dispatch.scope = bt.preferred_affinity_scope(
                     exact,
                     nodes
@@ -1988,6 +2014,14 @@ impl ClusterComputeBackend {
                 self.dispatch.scope = ex.affinity_scope();
             }
             _ => {}
+        }
+        if let Some(start) = compute {
+            observe::event("affinity", || {
+                json!({
+                    "scope":self.dispatch.scope(),"compute_us":observe::offset(start),
+                    "lock_us":lock.and_then(observe::offset),"locked_us":locked.and_then(observe::offset)
+                })
+            });
         }
         let mut assembly = self
             .dispatch
@@ -2497,11 +2531,25 @@ impl ClusterComputeBackend {
         if !matches!(req, ComputeRequest::FinalizeRound(_)) {
             self.ensure_manifest_pinned()?;
         }
+        let entry = (matches!(
+            &req,
+            ComputeRequest::RunBacktest(_) | ComputeRequest::EvalSingleFactor(_)
+        ) && self.dispatch.observed())
+        .then(Instant::now);
         let runtime = self.runtime.clone();
         let _enter = runtime.as_ref().map(|h| h.enter());
         let cancel = self.cancel.clone();
         let drain = self.dispatch.drain.clone();
+        let timing = entry.map(|start| (start, Instant::now()));
         let execute = async {
+            if let Some((start, entered)) = timing {
+                observe::event("runtime", || {
+                    json!({
+                        "scope":self.dispatch.scope(),"start_us":observe::offset(start),
+                        "entered_us":observe::offset(entered)
+                    })
+                });
+            }
             let Some(callback) = on_progress else {
                 return self.compute_on(req, pinned_worker, None).await;
             };
