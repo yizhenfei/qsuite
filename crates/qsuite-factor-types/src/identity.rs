@@ -167,6 +167,7 @@ impl FromStr for MinedFactorSource {
 pub enum DuplicatePolicy {
     RejectExisting,
     ReuseOriented,
+    ReuseOrientedKeepWatermark,
 }
 
 /// Engine-agnostic rejection reason recorded in `mining_arena_rejections`.
@@ -461,6 +462,7 @@ mod tests {
         for p in [
             DuplicatePolicy::RejectExisting,
             DuplicatePolicy::ReuseOriented,
+            DuplicatePolicy::ReuseOrientedKeepWatermark,
         ] {
             assert_eq!(
                 serde_json::from_str::<DuplicatePolicy>(&serde_json::to_string(&p).unwrap())
