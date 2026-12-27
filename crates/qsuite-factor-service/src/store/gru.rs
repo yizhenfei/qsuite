@@ -1254,7 +1254,7 @@ impl FactorService {
         study: &StudyRecord,
         set: i64,
     ) -> Result<Vec<GruExtraFactorSnapshot>> {
-        let detail = factor_sets::detail(tx, study, set)?;
+        let detail = factor_sets::gru_input_detail(tx, study, set)?;
         if detail.set.status != FactorSetStatus::Ready {
             return Err(FactorServiceError::Conflict(format!(
                 "factor set #{set} is not ready (status={})",
