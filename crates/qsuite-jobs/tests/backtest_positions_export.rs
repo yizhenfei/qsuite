@@ -535,3 +535,436 @@ fn read_archive_part_handles_missing_market_manifest_and_missing_industry_table(
         "trade_date,security_id,qty,sellable_qty,avg_cost,close_price,market_value,weight,sector_code,sector_name\n2024-01-02,600000.SH,100,0,10,10,1000,0.2,,\n"
     );
 }
+
+#[test]
+fn legacy_positions_export_pins_single_industry_snapshot_across_chunks_and_cold_cache() {
+    let tmp = tempfile::tempdir().unwrap();
+    let layout = StorageLayout::new(tmp.path().join("home"), PathSource::Cli);
+    layout.ensure_dirs().unwrap();
+    let manager = JobManager::new(JobsConfig::new(layout.clone())).unwrap();
+
+    let d0 = day("2024-01-02");
+    let d1 = day("2024-01-03");
+    let s1: SecurityId = "600000.SH".parse().unwrap();
+    let store = DataStore::new(layout.market_dir());
+    store
+        .publish_trading_calendar(&TradingCalendar::new(vec![CALENDAR_START_DATE, d0, d1]).unwrap())
+        .unwrap();
+    store
+        .publish_security_info(&[SecurityInfo::stock(s1, Board::Main, "S1", d0, None).unwrap()])
+        .unwrap();
+    store
+        .publish_market_tables(
+            &[],
+            &BTreeMap::from([(
+                2024,
+                vec![
+                    DailyBar {
+                        security_id: s1,
+                        trade_date: d0,
+                        open: Decimal::from(10),
+                        high: Decimal::from(10),
+                        low: Decimal::from(10),
+                        close: Decimal::from(10),
+                        pre_close: Decimal::from(10),
+                        volume: 1000,
+                        amount: Decimal::from(10_000),
+                        has_price_limit: false,
+                        limit_up: Decimal::ZERO,
+                        limit_down: Decimal::ZERO,
+                        trade_status: TradeStatus::Trading,
+                        risk_status: RiskStatus::Normal,
+                    },
+                    DailyBar {
+                        security_id: s1,
+                        trade_date: d1,
+                        open: Decimal::from(10),
+                        high: Decimal::from(10),
+                        low: Decimal::from(10),
+                        close: Decimal::from(10),
+                        pre_close: Decimal::from(10),
+                        volume: 1000,
+                        amount: Decimal::from(10_000),
+                        has_price_limit: false,
+                        limit_up: Decimal::ZERO,
+                        limit_down: Decimal::ZERO,
+                        trade_status: TradeStatus::Trading,
+                        risk_status: RiskStatus::Normal,
+                    },
+                ],
+            )]),
+            true,
+        )
+        .unwrap();
+    // Revision 1: 600000.SH is 银行 (801780).
+    store
+        .publish_security_industry(&[SecurityIndustry {
+            security_id: s1,
+            in_date: d0,
+            out_date: None,
+            sector: "银行".into(),
+            industry: "股份制银行".into(),
+            subindustry: "股份制银行".into(),
+        }])
+        .unwrap();
+
+    let study = manager
+        .factor_service()
+        .create_study(CreateStudyInput {
+            market: "cn_a",
+            bar_interval: "1d",
+            fee_bps: 0.0,
+            name: "pin_test",
+            description: "Pin Test",
+            universe: "000300.SH",
+            benchmark: "000300.SH",
+            min_list_days: 0,
+            neutralize: "sector",
+            exec_price: "open",
+            segments: &[StudySegmentInput {
+                name: "Train".into(),
+                start_date: "2024-01-02".into(),
+                end_date: Some("2024-01-03".into()),
+            }],
+            phases: &[StudyPhaseBinding {
+                phase_kind: PhaseKind::StrategyBacktest,
+                segment_seq: 1,
+            }],
+            set_default: false,
+            ignore_discovery_watermark: false,
+            holdout_policy: HoldoutCombinePolicy::default(),
+        })
+        .unwrap();
+    let (strat, build) = seed_strategy_and_build(&manager, "pin_strat", "cn_a");
+    let blobs_dir = layout.blobs_dir();
+    let run = seed_run_with_archive(
+        &manager,
+        study.id,
+        1,
+        strat,
+        build,
+        Some(&BacktestArchive {
+            positions: vec![
+                gz_blob(
+                    &blobs_dir,
+                    "trade_date,security_id,qty,sellable_qty,avg_cost,close_price,market_value,weight\n2024-01-02,600000.SH,100,0,10,10,1000,0.5\n",
+                ),
+                gz_blob(&blobs_dir, "2024-01-03,600000.SH,100,100,10,10,1000,0.5\n"),
+            ],
+            logs: vec![gz_blob(&blobs_dir, "")],
+        }),
+    );
+
+    // 1. Fetch part 0 under Revision 1 -> pins manifest M1.
+    let part0 = manager
+        .read_archive_part_with_manifest("pin_test", run, "positions", 0, None)
+        .unwrap()
+        .unwrap();
+    let m1 = part0
+        .market_manifest
+        .clone()
+        .expect("part 0 must return pinned market_manifest");
+    assert_eq!(part0.count, 2);
+    assert!(
+        part0
+            .text
+            .contains("2024-01-02,600000.SH,100,0,10,10,1000,0.5,801780,银行\n")
+    );
+
+    // 2. Publish Revision 2 between part 0 and part 1: 600000.SH switches to 电子 (801080).
+    store
+        .publish_security_industry(&[SecurityIndustry {
+            security_id: s1,
+            in_date: d0,
+            out_date: None,
+            sector: "电子".into(),
+            industry: "半导体".into(),
+            subindustry: "半导体".into(),
+        }])
+        .unwrap();
+
+    // 3. Fetch part 1 using pinned M1 -> MUST stay on Revision 1 (801780,银行), ZERO mixed revisions.
+    let part1 = manager
+        .read_archive_part_with_manifest("pin_test", run, "positions", 1, Some(&m1))
+        .unwrap()
+        .unwrap();
+    assert_eq!(part1.market_manifest.as_deref(), Some(m1.as_str()));
+    assert_eq!(
+        part1.text,
+        "2024-01-03,600000.SH,100,100,10,10,1000,0.5,801780,银行\n"
+    );
+
+    // 4. Cold-cache reload (fresh JobManager) using M1 still resolves immutable history/M1.json.
+    let cold_manager = JobManager::new(JobsConfig::new(layout.clone())).unwrap();
+    let part1_cold = cold_manager
+        .read_archive_part_with_manifest("pin_test", run, "positions", 1, Some(&m1))
+        .unwrap()
+        .unwrap();
+    assert_eq!(part1_cold.market_manifest.as_deref(), Some(m1.as_str()));
+    assert_eq!(
+        part1_cold.text,
+        "2024-01-03,600000.SH,100,100,10,10,1000,0.5,801780,银行\n"
+    );
+
+    // 5. A fresh export starting at part 0 after Revision 2 pins M2 consistently across all parts.
+    let fresh0 = manager
+        .read_archive_part_with_manifest("pin_test", run, "positions", 0, None)
+        .unwrap()
+        .unwrap();
+    let m2 = fresh0.market_manifest.clone().unwrap();
+    assert_ne!(m1, m2);
+    assert!(fresh0.text.contains("801080,电子"));
+    let fresh1 = manager
+        .read_archive_part_with_manifest("pin_test", run, "positions", 1, Some(&m2))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        fresh1.text,
+        "2024-01-03,600000.SH,100,100,10,10,1000,0.5,801080,电子\n"
+    );
+
+    // 6. Invalid or nonexistent pinned manifest fails closed explicitly (never falls back to live).
+    assert!(
+        manager
+            .read_archive_part_with_manifest("pin_test", run, "positions", 1, Some("not-a-sha"))
+            .is_err()
+    );
+    assert!(
+        manager
+            .read_archive_part_with_manifest(
+                "pin_test",
+                run,
+                "positions",
+                1,
+                Some(&"f".repeat(64)),
+            )
+            .is_err()
+    );
+}
+
+#[test]
+fn legacy_positions_export_pins_none_manifest_sentinel_across_chunks() {
+    let tmp = tempfile::tempdir().unwrap();
+    let layout = StorageLayout::new(tmp.path().join("home"), PathSource::Cli);
+    layout.ensure_dirs().unwrap();
+    let manager = JobManager::new(JobsConfig::new(layout.clone())).unwrap();
+
+    let d0 = day("2024-01-02");
+    let d1 = day("2024-01-03");
+    let s1: SecurityId = "600000.SH".parse().unwrap();
+    let study = manager
+        .factor_service()
+        .create_study(CreateStudyInput {
+            market: "cn_a",
+            bar_interval: "1d",
+            fee_bps: 0.0,
+            name: "none_pin",
+            description: "None Pin",
+            universe: "000300.SH",
+            benchmark: "000300.SH",
+            min_list_days: 0,
+            neutralize: "sector",
+            exec_price: "open",
+            segments: &[StudySegmentInput {
+                name: "Train".into(),
+                start_date: "2024-01-02".into(),
+                end_date: Some("2024-01-03".into()),
+            }],
+            phases: &[StudyPhaseBinding {
+                phase_kind: PhaseKind::StrategyBacktest,
+                segment_seq: 1,
+            }],
+            set_default: false,
+            ignore_discovery_watermark: false,
+            holdout_policy: HoldoutCombinePolicy::default(),
+        })
+        .unwrap();
+    let (strat, build) = seed_strategy_and_build(&manager, "none_strat", "cn_a");
+    let blobs_dir = layout.blobs_dir();
+    let run = seed_run_with_archive(
+        &manager,
+        study.id,
+        1,
+        strat,
+        build,
+        Some(&BacktestArchive {
+            positions: vec![
+                gz_blob(
+                    &blobs_dir,
+                    "trade_date,security_id,qty,sellable_qty,avg_cost,close_price,market_value,weight\n2024-01-02,600000.SH,100,0,10,10,1000,0.5\n",
+                ),
+                gz_blob(&blobs_dir, "2024-01-03,600000.SH,100,100,10,10,1000,0.5\n"),
+            ],
+            logs: vec![gz_blob(&blobs_dir, "")],
+        }),
+    );
+
+    // Part 0 sees ManifestNotFound -> pins "none".
+    let part0 = manager
+        .read_archive_part_with_manifest("none_pin", run, "positions", 0, None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(part0.market_manifest.as_deref(), Some("none"));
+    assert!(
+        part0
+            .text
+            .contains("2024-01-02,600000.SH,100,0,10,10,1000,0.5,,\n")
+    );
+
+    // Publish market manifest + industry mid-export.
+    let store = DataStore::new(layout.market_dir());
+    store
+        .publish_trading_calendar(&TradingCalendar::new(vec![CALENDAR_START_DATE, d0, d1]).unwrap())
+        .unwrap();
+    store
+        .publish_security_info(&[SecurityInfo::stock(s1, Board::Main, "S1", d0, None).unwrap()])
+        .unwrap();
+    store
+        .publish_security_industry(&[SecurityIndustry {
+            security_id: s1,
+            in_date: d0,
+            out_date: None,
+            sector: "银行".into(),
+            industry: "股份制银行".into(),
+            subindustry: "股份制银行".into(),
+        }])
+        .unwrap();
+
+    // Part 1 with pinned "none" remains consistent (empty sector columns).
+    let part1 = manager
+        .read_archive_part_with_manifest("none_pin", run, "positions", 1, Some("none"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(part1.market_manifest.as_deref(), Some("none"));
+    assert_eq!(
+        part1.text,
+        "2024-01-03,600000.SH,100,100,10,10,1000,0.5,,\n"
+    );
+}
+
+#[test]
+fn corrupt_registered_industry_table_errors_explicitly_never_silently_empty() {
+    let tmp = tempfile::tempdir().unwrap();
+    let layout = StorageLayout::new(tmp.path().join("home"), PathSource::Cli);
+    layout.ensure_dirs().unwrap();
+    let manager = JobManager::new(JobsConfig::new(layout.clone())).unwrap();
+
+    let d0 = day("2024-01-02");
+    let d1 = day("2024-01-03");
+    let s1: SecurityId = "600000.SH".parse().unwrap();
+    let store = DataStore::new(layout.market_dir());
+    store
+        .publish_trading_calendar(&TradingCalendar::new(vec![CALENDAR_START_DATE, d0, d1]).unwrap())
+        .unwrap();
+    store
+        .publish_security_info(&[SecurityInfo::stock(s1, Board::Main, "S1", d0, None).unwrap()])
+        .unwrap();
+    store
+        .publish_security_industry(&[SecurityIndustry {
+            security_id: s1,
+            in_date: d0,
+            out_date: None,
+            sector: "银行".into(),
+            industry: "股份制银行".into(),
+            subindustry: "股份制银行".into(),
+        }])
+        .unwrap();
+
+    let study = manager
+        .factor_service()
+        .create_study(CreateStudyInput {
+            market: "cn_a",
+            bar_interval: "1d",
+            fee_bps: 0.0,
+            name: "corrupt_ind",
+            description: "Corrupt Ind",
+            universe: "000300.SH",
+            benchmark: "000300.SH",
+            min_list_days: 0,
+            neutralize: "sector",
+            exec_price: "open",
+            segments: &[StudySegmentInput {
+                name: "Train".into(),
+                start_date: "2024-01-02".into(),
+                end_date: Some("2024-01-03".into()),
+            }],
+            phases: &[StudyPhaseBinding {
+                phase_kind: PhaseKind::StrategyBacktest,
+                segment_seq: 1,
+            }],
+            set_default: false,
+            ignore_discovery_watermark: false,
+            holdout_policy: HoldoutCombinePolicy::default(),
+        })
+        .unwrap();
+    let (strat, build) = seed_strategy_and_build(&manager, "corrupt_strat", "cn_a");
+    let blobs_dir = layout.blobs_dir();
+    let run = seed_run_with_archive(
+        &manager,
+        study.id,
+        1,
+        strat,
+        build,
+        Some(&BacktestArchive {
+            positions: vec![gz_blob(
+                &blobs_dir,
+                "trade_date,security_id,qty,sellable_qty,avg_cost,close_price,market_value,weight\n2024-01-02,600000.SH,100,0,10,10,1000,0.5\n",
+            )],
+            logs: vec![gz_blob(&blobs_dir, "")],
+        }),
+    );
+    let header_only_run = seed_run_with_archive(
+        &manager,
+        study.id,
+        1,
+        strat,
+        build,
+        Some(&BacktestArchive {
+            positions: vec![gz_blob(
+                &blobs_dir,
+                "trade_date,security_id,qty,sellable_qty,avg_cost,close_price,market_value,weight\n",
+            )],
+            logs: vec![gz_blob(&blobs_dir, "")],
+        }),
+    );
+
+    let manifest = store.read_manifest().unwrap();
+    let ind_path = layout
+        .market_dir()
+        .join(manifest.tables.security_industry.unwrap().path);
+
+    // 1. Corrupt registered security_industry.parquet bytes -> fresh manager MUST fail closed.
+    std::fs::write(&ind_path, b"corrupt-parquet").unwrap();
+    let cold_corrupt = JobManager::new(JobsConfig::new(layout.clone())).unwrap();
+    let err = cold_corrupt
+        .read_archive_part_with_manifest("corrupt_ind", run, "positions", 0, None)
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("security_industry"),
+        "expected security_industry error, got: {err}"
+    );
+    // Even header-only legacy archive must NOT silently bypass corrupt registered industry table.
+    assert!(
+        cold_corrupt
+            .read_archive_part_with_manifest("corrupt_ind", header_only_run, "positions", 0, None)
+            .is_err()
+    );
+
+    // 2. Missing registered security_industry.parquet file -> MUST fail closed.
+    std::fs::remove_file(&ind_path).unwrap();
+    let cold_missing = JobManager::new(JobsConfig::new(layout.clone())).unwrap();
+    assert!(
+        cold_missing
+            .read_archive_part_with_manifest("corrupt_ind", run, "positions", 0, None)
+            .is_err()
+    );
+
+    // 3. Corrupt manifest.json -> MUST fail closed (distinct from ManifestNotFound).
+    std::fs::write(store.manifest_path(), b"{corrupt-json").unwrap();
+    let cold_bad_manifest = JobManager::new(JobsConfig::new(layout)).unwrap();
+    assert!(
+        cold_bad_manifest
+            .read_archive_part_with_manifest("corrupt_ind", run, "positions", 0, None)
+            .is_err()
+    );
+}

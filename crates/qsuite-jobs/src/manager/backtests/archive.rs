@@ -2,13 +2,22 @@ use super::{JobManager, JobsError, Result, RollingLog, RunBacktestOutput};
 use qsuite_backtest_store::BacktestArchive;
 use qsuite_core::{MarketDomain, SecurityId, SecurityIndustry, TradeDate};
 use qsuite_storage::blobs::{put_blob, read_blob};
-use qsuite_store::DataStore;
+use qsuite_store::StoreError;
 use qsuite_worker_proto::BACKTEST_CHUNK_SIZE;
-use std::{borrow::Cow, collections::HashMap, io::Read, path::Path};
+use std::{borrow::Cow, collections::HashMap, io::Read, path::Path, sync::Arc};
 
 const LEGACY_POSITIONS_HEADER: &str =
     "trade_date,security_id,qty,sellable_qty,avg_cost,close_price,market_value,weight";
 const POSITIONS_HEADER: &str = "trade_date,security_id,qty,sellable_qty,avg_cost,close_price,market_value,weight,sector_code,sector_name";
+const NO_MARKET_MANIFEST: &str = "none";
+const PIT_SECTOR_CACHE_CAP: usize = 8;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArchivePart {
+    pub text: String,
+    pub count: usize,
+    pub market_manifest: Option<String>,
+}
 
 fn decode(bytes: &[u8]) -> Result<String> {
     let mut text = String::new();
@@ -39,24 +48,22 @@ fn csv_field(value: &str) -> Cow<'_, str> {
     }
 }
 
+fn map_store_error(context: &str, err: StoreError) -> JobsError {
+    JobsError::Io(std::io::Error::other(format!("{context}: {err}")))
+}
+
+fn valid_manifest_id(id: &str) -> bool {
+    id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 #[derive(Default)]
-struct PitSectorLookup {
+pub(in crate::manager) struct PitSectorLookup {
     listed: HashMap<SecurityId, (TradeDate, Option<TradeDate>)>,
     industries: HashMap<SecurityId, Vec<SecurityIndustry>>,
 }
 
 impl PitSectorLookup {
-    fn load(store: &DataStore) -> Self {
-        let Ok(manifest) = store.read_manifest() else {
-            return Self::default();
-        };
-        if manifest.tables.security_industry.is_none() {
-            return Self::default();
-        }
-        let (Ok(rows), Ok(infos)) = (store.read_security_industry(), store.read_security_info())
-        else {
-            return Self::default();
-        };
+    fn from_tables(rows: Vec<SecurityIndustry>, infos: Vec<qsuite_core::SecurityInfo>) -> Self {
         let listed = infos
             .into_iter()
             .map(|info| (info.security_id, (info.list_date, info.delist_date)))
@@ -79,22 +86,14 @@ impl PitSectorLookup {
     }
 }
 
-fn enrich_legacy_positions_lines(owned: &str, market: MarketDomain, store: &DataStore) -> String {
+fn enrich_legacy_positions_lines(
+    owned: &str,
+    market: MarketDomain,
+    lookup: &PitSectorLookup,
+) -> String {
     if owned.is_empty() {
         return String::new();
     }
-    let has_data_rows = owned.split_inclusive('\n').any(|seg| {
-        let body = seg
-            .strip_suffix("\r\n")
-            .or_else(|| seg.strip_suffix('\n'))
-            .unwrap_or(seg);
-        !body.is_empty() && body != LEGACY_POSITIONS_HEADER
-    });
-    let lookup = if market == MarketDomain::CnA && has_data_rows {
-        PitSectorLookup::load(store)
-    } else {
-        PitSectorLookup::default()
-    };
     let mut out = String::with_capacity(owned.len() + 256);
     for segment in owned.split_inclusive('\n') {
         let (body, eol) = if let Some(s) = segment.strip_suffix("\r\n") {
@@ -171,6 +170,88 @@ pub(super) fn store(
 }
 
 impl JobManager {
+    fn cached_pit_sector_lookup(&self, manifest_id: &str) -> Option<Arc<PitSectorLookup>> {
+        let norm = manifest_id.to_ascii_lowercase();
+        let cache = self
+            .inner
+            .pit_sector_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        cache
+            .iter()
+            .find(|(id, _)| id == &norm)
+            .map(|(_, lookup)| Arc::clone(lookup))
+    }
+
+    fn cache_pit_sector_lookup(&self, manifest_id: &str, lookup: Arc<PitSectorLookup>) {
+        let norm = manifest_id.to_ascii_lowercase();
+        let mut cache = self
+            .inner
+            .pit_sector_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if cache.len() >= PIT_SECTOR_CACHE_CAP {
+            cache.pop_front();
+        }
+        cache.push_back((norm, lookup));
+    }
+
+    fn load_pinned_sector_lookup(
+        &self,
+        requested_manifest: Option<&str>,
+    ) -> Result<(String, Arc<PitSectorLookup>)> {
+        if requested_manifest == Some(NO_MARKET_MANIFEST) {
+            return Ok((
+                NO_MARKET_MANIFEST.to_owned(),
+                Arc::new(PitSectorLookup::default()),
+            ));
+        }
+        if let Some(id) = requested_manifest {
+            if !valid_manifest_id(id) {
+                return Err(JobsError::Invalid(format!(
+                    "invalid market_manifest {id:?}"
+                )));
+            }
+            if let Some(cached) = self.cached_pit_sector_lookup(id) {
+                return Ok((id.to_ascii_lowercase(), cached));
+            }
+        }
+        let (manifest_id, pinned) = match self.inner.market_data.open_snapshot(requested_manifest) {
+            Ok(pair) => pair,
+            Err(StoreError::ManifestNotFound(_)) if requested_manifest.is_none() => {
+                return Ok((
+                    NO_MARKET_MANIFEST.to_owned(),
+                    Arc::new(PitSectorLookup::default()),
+                ));
+            }
+            Err(err) => {
+                return Err(map_store_error(
+                    "failed to pin market snapshot for positions export",
+                    err,
+                ));
+            }
+        };
+        if let Some(cached) = self.cached_pit_sector_lookup(&manifest_id) {
+            return Ok((manifest_id, cached));
+        }
+        let manifest = pinned
+            .read_manifest()
+            .map_err(|err| map_store_error("failed to read pinned market manifest", err))?;
+        let lookup = if manifest.tables.security_industry.is_some() {
+            let rows = pinned.read_security_industry().map_err(|err| {
+                map_store_error("failed to read registered security_industry", err)
+            })?;
+            let infos = pinned
+                .read_security_info()
+                .map_err(|err| map_store_error("failed to read registered security_info", err))?;
+            Arc::new(PitSectorLookup::from_tables(rows, infos))
+        } else {
+            Arc::new(PitSectorLookup::default())
+        };
+        self.cache_pit_sector_lookup(&manifest_id, Arc::clone(&lookup));
+        Ok((manifest_id, lookup))
+    }
+
     fn read_raw_archive_chunk(
         &self,
         study_id: i64,
@@ -209,6 +290,19 @@ impl JobManager {
         kind: &str,
         part: usize,
     ) -> Result<Option<(String, usize)>> {
+        Ok(self
+            .read_archive_part_with_manifest(target, run, kind, part, None)?
+            .map(|chunk| (chunk.text, chunk.count)))
+    }
+
+    pub fn read_archive_part_with_manifest(
+        &self,
+        target: &str,
+        run: i64,
+        kind: &str,
+        part: usize,
+        market_manifest: Option<&str>,
+    ) -> Result<Option<ArchivePart>> {
         if !matches!(kind, "positions" | "logs") {
             return Err(JobsError::Invalid("unknown backtest material".into()));
         }
@@ -219,7 +313,11 @@ impl JobManager {
             return Ok(None);
         };
         if kind != "positions" {
-            return Ok(Some((text, count)));
+            return Ok(Some(ArchivePart {
+                text,
+                count,
+                market_manifest: None,
+            }));
         }
         let is_legacy = if part == 0 {
             first_line(&text) == Some(LEGACY_POSITIONS_HEADER)
@@ -234,7 +332,11 @@ impl JobManager {
             first_line(&head) == Some(LEGACY_POSITIONS_HEADER)
         };
         if !is_legacy {
-            return Ok(Some((text, count)));
+            return Ok(Some(ArchivePart {
+                text,
+                count,
+                market_manifest: None,
+            }));
         }
         let mut prefix = String::new();
         if part > 0 {
@@ -271,8 +373,18 @@ impl JobManager {
             combined.as_str()
         };
         let market = study.market_domain().map_err(JobsError::Invalid)?;
-        let enriched = enrich_legacy_positions_lines(owned, market, &self.inner.market_data);
-        Ok(Some((enriched, count)))
+        let (pinned_manifest, lookup) = if market == MarketDomain::CnA {
+            let (id, lookup) = self.load_pinned_sector_lookup(market_manifest)?;
+            (Some(id), lookup)
+        } else {
+            (None, Arc::new(PitSectorLookup::default()))
+        };
+        let enriched = enrich_legacy_positions_lines(owned, market, &lookup);
+        Ok(Some(ArchivePart {
+            text: enriched,
+            count,
+            market_manifest: pinned_manifest,
+        }))
     }
 }
 

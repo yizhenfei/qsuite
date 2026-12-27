@@ -1,14 +1,19 @@
 use crate::{Client, Result, Value, json};
 use std::{fs, io::Write, path::Path};
 
+fn valid_manifest_token(token: &str) -> bool {
+    token == "none" || (token.len() == 64 && token.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
 fn download(
-    mut get: impl FnMut(usize) -> Result<Value>,
+    mut get: impl FnMut(usize, Option<&str>) -> Result<Value>,
     kind: &str,
     mut file: impl Write,
 ) -> Result<()> {
     let mut count = None;
+    let mut pinned_manifest: Option<String> = None;
     for part in 0usize.. {
-        let data = get(part)?;
+        let data = get(part, pinned_manifest.as_deref())?;
         if part == 0 && data["unavailable"] == true {
             if kind == "logs" {
                 eprintln!("This run has no archived strategy log. Wrote an empty logs.txt.");
@@ -22,6 +27,16 @@ fn download(
         let n = data["count"].as_u64().ok_or("missing archive length")?;
         if data["part"] != part || n <= part as u64 || *count.get_or_insert(n) != n {
             return Err("inconsistent archive parts".into());
+        }
+        let resp_manifest = match data.get("market_manifest") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) if valid_manifest_token(s) => Some(s.clone()),
+            Some(_) => return Err("invalid archive market snapshot token".into()),
+        };
+        if part == 0 {
+            pinned_manifest = resp_manifest;
+        } else if pinned_manifest.is_some() && resp_manifest != pinned_manifest {
+            return Err("inconsistent archive market snapshot".into());
         }
         let text = data["text"].as_str().ok_or("missing archive text")?;
         file.write_all(text.as_bytes())?;
@@ -103,7 +118,13 @@ pub(super) fn save(
             }
         };
         download(
-            |part| c.get(&format!("{url}/{kind}/{part}")),
+            |part, market_manifest| {
+                let path = match market_manifest {
+                    Some(id) => format!("{url}/{kind}/{part}?market_manifest={id}"),
+                    None => format!("{url}/{kind}/{part}"),
+                };
+                c.get(&path)
+            },
             kind,
             &mut file,
         )?;
@@ -119,13 +140,13 @@ mod tests {
     #[test]
     fn legacy_and_truncated_archive_do_not_create_fake_positions() {
         let mut bytes = Vec::new();
-        let missing = |_| Ok(json!({"unavailable":true}));
+        let missing = |_, _: Option<&str>| Ok(json!({"unavailable":true}));
         download(missing, "logs", &mut bytes).unwrap();
         assert!(bytes.is_empty());
         assert!(download(missing, "positions", &mut bytes).is_err());
         assert!(
             download(
-                |i| Ok(json!({"part":i,"count":2+i,"text":"one"})),
+                |i, _| Ok(json!({"part":i,"count":2+i,"text":"one"})),
                 "logs",
                 &mut bytes
             )
@@ -133,12 +154,71 @@ mod tests {
         );
         bytes.clear();
         download(
-            |i| Ok(json!({"part":i,"count":2,"text":(["日志","\n"][i])})),
+            |i, _| Ok(json!({"part":i,"count":2,"text":(["日志","\n"][i])})),
             "logs",
             &mut bytes,
         )
         .unwrap();
         assert_eq!(bytes, "日志\n".as_bytes());
+    }
+    #[test]
+    fn download_pins_market_manifest_across_parts_and_rejects_snapshot_drift() {
+        let m1 = "a".repeat(64);
+        let m2 = "b".repeat(64);
+        let mut seen = Vec::new();
+        let mut bytes = Vec::new();
+        download(
+            |part, manifest| {
+                seen.push((part, manifest.map(str::to_owned)));
+                Ok(json!({
+                    "part": part,
+                    "count": 2,
+                    "text": if part == 0 { "h\n" } else { "r\n" },
+                    "market_manifest": m1,
+                }))
+            },
+            "positions",
+            &mut bytes,
+        )
+        .unwrap();
+        assert_eq!(bytes, b"h\nr\n");
+        assert_eq!(seen, vec![(0, None), (1, Some(m1.clone()))]);
+
+        // Reject snapshot drift on subsequent part.
+        bytes.clear();
+        assert!(
+            download(
+                |part, _| {
+                    Ok(json!({
+                        "part": part,
+                        "count": 2,
+                        "text": "x\n",
+                        "market_manifest": if part == 0 { &m1 } else { &m2 },
+                    }))
+                },
+                "positions",
+                &mut bytes,
+            )
+            .is_err()
+        );
+
+        // Reject malformed market_manifest token.
+        bytes.clear();
+        assert!(
+            download(
+                |part, _| {
+                    Ok(json!({
+                        "part": part,
+                        "count": 1,
+                        "text": "x\n",
+                        "market_manifest": "bad/token",
+                    }))
+                },
+                "positions",
+                &mut bytes,
+            )
+            .is_err()
+        );
     }
     #[test]
     fn refuse_other_exports_and_clean_up_interrupted_writes() {

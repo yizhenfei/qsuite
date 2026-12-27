@@ -1,10 +1,11 @@
-mod archive;
+pub(super) mod archive;
 use super::{
     JobManager, JobsError, LogChunk, PhaseKind, Result, StudyRecord, TaskActor, TradeDate,
     job_logs, shutdown_requested,
 };
 use crate::cluster::WorkloadId;
 use crate::job_logs::RollingLog;
+pub use archive::ArchivePart;
 use qsuite_backtest_store::{
     BacktestPhase, BacktestStore, BacktestTaskRecord, BacktestTaskRequest, BacktestTaskStatus,
     StrategyBuildRecord, valid_strategy_slot,

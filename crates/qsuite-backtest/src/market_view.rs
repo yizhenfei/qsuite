@@ -340,8 +340,8 @@ impl MarketSnapshotBase {
         lookback_days: usize,
     ) -> Result<MarketWindowMeta, BacktestError> {
         validate_dates(start_date, end_date)?;
-        let manifest_id = manifest_digest(store)?;
-        let calendar = store.read_trading_calendar()?;
+        let (manifest_id, pinned) = store.open_snapshot(None)?;
+        let calendar = pinned.read_trading_calendar()?;
         let dates = calendar.dates();
         let start = dates.partition_point(|&date| date < start_date);
         let end = dates.partition_point(|&date| date <= end_date);
@@ -365,7 +365,8 @@ impl MarketSnapshotBase {
         last_date: TradeDate,
     ) -> Result<Arc<Self>, BacktestError> {
         validate_dates(first_date, last_date)?;
-        let manifest_id = manifest_digest(store)?;
+        let (manifest_id, pinned) = store.open_snapshot(None)?;
+        let store = &pinned;
         let manifest = store.read_manifest()?;
         let calendar = store.read_trading_calendar()?;
         let mut securities: BTreeMap<_, _> = store

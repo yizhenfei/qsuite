@@ -519,3 +519,63 @@ fn positions_csv_escapes_special_sector_names_and_handles_empty_positions() {
         "trade_date,security_id,qty,sellable_qty,avg_cost,close_price,market_value,weight,sector_code,sector_name\n"
     );
 }
+
+#[test]
+fn corrupt_registered_security_industry_fails_market_view_load_explicitly() {
+    let days = [day("2024-01-02"), day("2024-01-03")];
+    let stock: SecurityId = "600000.SH".parse().unwrap();
+
+    let tmp = tempfile::tempdir().unwrap();
+    let store = DataStore::new(tmp.path());
+    let mut cal_days = vec![CALENDAR_START_DATE];
+    cal_days.extend_from_slice(&days);
+    store
+        .publish_trading_calendar(&TradingCalendar::new(cal_days).unwrap())
+        .unwrap();
+    store
+        .publish_security_info(&[
+            SecurityInfo::stock(stock, Board::Main, "Bank", days[0], None).unwrap(),
+        ])
+        .unwrap();
+    store
+        .publish_market_tables(
+            &[],
+            &BTreeMap::from([(
+                2024,
+                vec![bar(stock, days[0], "10"), bar(stock, days[1], "10")],
+            )]),
+            true,
+        )
+        .unwrap();
+    store
+        .publish_security_industry(&[SecurityIndustry {
+            security_id: stock,
+            in_date: days[0],
+            out_date: None,
+            sector: "银行".into(),
+            industry: "股份制银行".into(),
+            subindustry: "股份制银行".into(),
+        }])
+        .unwrap();
+
+    let manifest = store.read_manifest().unwrap();
+    let ind_rel = manifest.tables.security_industry.unwrap().path;
+    let ind_path = tmp.path().join(ind_rel);
+
+    // 1. Corrupt registered parquet file -> MarketView::load must error explicitly.
+    std::fs::write(&ind_path, b"corrupt-parquet-bytes").unwrap();
+    let err = MarketView::load(&store, days[0], days[1], 0)
+        .err()
+        .expect("expected MarketView::load error on corrupt security_industry");
+    assert!(
+        err.to_string().contains("security_industry")
+            || err.to_string().contains("integrity")
+            || err.to_string().contains("mismatch")
+            || err.to_string().contains("size"),
+        "unexpected error for corrupt security_industry: {err}"
+    );
+
+    // 2. Delete registered parquet file -> MarketView::load must error explicitly.
+    std::fs::remove_file(&ind_path).unwrap();
+    assert!(MarketView::load(&store, days[0], days[1], 0).is_err());
+}

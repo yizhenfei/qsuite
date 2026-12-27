@@ -80,7 +80,13 @@ fn anchor_view(
             {
                 return Ok(view);
             }
-            Err(e) if !e.to_string().contains("security_industry") => return Err(e.into()),
+            Err(e)
+                if !e
+                    .to_string()
+                    .contains("security_industry missing from manifest") =>
+            {
+                return Err(e.into());
+            }
             _ => cfg.neutralize = Some(NeutralizeMode::None),
         }
     }
