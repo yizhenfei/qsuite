@@ -76,13 +76,12 @@ struct DemandGroup {
 }
 
 fn spec_capacity(spec: &VerifiedInstanceSpec, boot_secs: f64) -> Capacity {
-    Capacity {
-        worker_id: None,
-        threads: spec.vcpus,
-        ready_secs: boot_secs,
-        memory_mb: spec.safe_memory_mb,
-        capabilities: spec.capabilities.clone(),
-    }
+    Capacity::host(
+        spec.vcpus,
+        boot_secs,
+        spec.safe_memory_mb,
+        spec.capabilities.clone(),
+    )
 }
 
 fn group_key(s: &DemandSlice) -> GroupKey {
@@ -210,7 +209,12 @@ pub(super) fn plan_active(
             .enumerate()
             .filter_map(|(idx, sp)| spec_capacity(sp, boot_secs).supports(&rep).then_some(idx))
             .collect();
-        let has_base = base_pool.iter().any(|c| c.supports(&rep));
+        let has_base = base_pool
+            .iter()
+            .any(|c| c.accepts_new_queued && c.supports(&rep))
+            || slices
+                .iter()
+                .all(|s| s.in_flight && base_pool.iter().any(|c| c.hosts_in_flight(s)));
         if compatible_spec_indices.is_empty() && !has_base {
             unsolvable_groups.push(UnsolvableDemandGroup {
                 kind: rep.kind,
@@ -271,7 +275,9 @@ pub(super) fn plan_active(
         let uncovered_idx = solvable.iter().position(|g| {
             !g.compatible_spec_indices.is_empty()
                 && g.slices.iter().any(|s| !s.in_flight)
-                && !sim_pool.iter().any(|c| c.supports(&g.representative))
+                && !sim_pool
+                    .iter()
+                    .any(|c| c.accepts_new_queued && c.supports(&g.representative))
         });
         let has_cloud_capacity = active_cloud_instances > 0 || !chosen_indices.is_empty();
         if uncovered_idx.is_none() && has_cloud_capacity && current.forward_gap_core_secs <= 1e-8 {

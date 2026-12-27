@@ -410,16 +410,23 @@ impl CloudAutoscaler {
             let pool: Vec<_> = live
                 .workers
                 .iter()
-                .flat_map(|worker| worker_capacity(worker, &demand))
+                .flat_map(|worker| {
+                    if worker.state == WorkerState::Active {
+                        worker_capacity(worker, &demand)
+                    } else {
+                        worker_draining_capacity(worker, &demand)
+                            .into_iter()
+                            .collect()
+                    }
+                })
                 .chain(boot)
                 .collect();
-            let candidate = Capacity {
-                worker_id: None,
-                threads: 0,
-                memory_mb: 0,
-                ready_secs: snapshot.settings.boot_estimate_secs as f64,
-                capabilities: WorkerCapabilities::new(false),
-            };
+            let candidate = Capacity::host(
+                0,
+                snapshot.settings.boot_estimate_secs as f64,
+                0,
+                WorkerCapabilities::new(false),
+            );
             snapshot.decision = ScalingPolicy::default().decide(
                 Instant::now(),
                 &snapshot.settings,
@@ -684,6 +691,11 @@ impl CloudAutoscaler {
     }
 
     #[cfg(test)]
+    pub(crate) fn gap_since_for_test(&self) -> Option<Instant> {
+        self.state.lock().unwrap().policy.gap_since
+    }
+
+    #[cfg(test)]
     pub(crate) fn mark_draining_for_test(&self, instance_id: &str) {
         self.state
             .lock()
@@ -781,6 +793,69 @@ fn estimated_memory(ty: &str) -> u64 {
     infer_instance_vcpus(ty) as u64 * ratio * 4 / 5
 }
 
+fn worker_host_capacity(
+    w: &WorkerNodeSnapshot,
+    d: &crate::SchedulerDemandSnapshot,
+    accepts_new_queued: bool,
+) -> Capacity {
+    let threads = match w.telemetry.effective_threads {
+        0 => w.hello.compute_threads,
+        n => n.min(w.hello.compute_threads),
+    };
+    let (safe_memory_mb, memory_mb, resident_mem_mb, memory_pressure, releases) =
+        if let Some(budget) = d.host_budgets.get(&w.worker_id) {
+            (
+                budget.effective_safe_mb,
+                budget.idle_mem_limit_mb,
+                budget.resident_mem_mb,
+                budget.memory_pressure,
+                budget.releases.clone(),
+            )
+        } else {
+            let safe_memory_mb = if w.telemetry.memory_safe_limit_mb > 0 {
+                w.telemetry
+                    .memory_safe_limit_mb
+                    .min(w.hello.memory_limit_mb)
+            } else {
+                w.hello.memory_limit_mb
+            };
+            let memory_mb = safe_memory_mb.saturating_sub(w.telemetry.non_reclaimable_baseline_mb);
+            let resident_mem_mb = w.telemetry.memory_used_mb;
+            let memory_pressure =
+                w.telemetry.memory_pressure || w.telemetry.wait_reason.as_deref() == Some("memory");
+            let releases = d
+                .releases
+                .get(&w.worker_id)
+                .into_iter()
+                .flatten()
+                .map(|&(rel_threads, ready_secs)| HostRelease {
+                    threads: rel_threads,
+                    ready_secs,
+                    reserved_mem_mb: 0,
+                })
+                .collect();
+            (
+                safe_memory_mb,
+                memory_mb,
+                resident_mem_mb,
+                memory_pressure,
+                releases,
+            )
+        };
+    Capacity {
+        worker_id: Some(w.worker_id),
+        threads,
+        ready_secs: 0.,
+        memory_mb,
+        safe_memory_mb,
+        resident_mem_mb,
+        memory_pressure,
+        accepts_new_queued,
+        releases,
+        capabilities: w.hello.capabilities.clone(),
+    }
+}
+
 pub(crate) fn worker_capacity(
     w: &WorkerNodeSnapshot,
     d: &crate::SchedulerDemandSnapshot,
@@ -788,37 +863,15 @@ pub(crate) fn worker_capacity(
     if w.state != WorkerState::Active {
         return vec![];
     }
-    let threads = match w.telemetry.effective_threads {
-        0 => w.hello.compute_threads,
-        n => n.min(w.hello.compute_threads),
-    };
-    let safe_memory_mb = if w.telemetry.memory_safe_limit_mb > 0 {
-        w.telemetry
-            .memory_safe_limit_mb
-            .min(w.hello.memory_limit_mb)
-    } else {
-        w.hello.memory_limit_mb
-    };
-    let memory_mb = safe_memory_mb.saturating_sub(w.telemetry.non_reclaimable_baseline_mb);
-    let mut free = Capacity {
-        worker_id: Some(w.worker_id),
-        threads,
-        ready_secs: 0.,
-        memory_mb,
-        capabilities: w.hello.capabilities.clone(),
-    };
-    let mut pool = vec![];
-    for &(threads, ready_secs) in d.releases.get(&w.worker_id).into_iter().flatten() {
-        let threads = threads.min(free.threads);
-        free.threads -= threads;
-        pool.push(Capacity {
-            threads,
-            ready_secs,
-            ..free.clone()
-        });
-    }
-    pool.push(free);
-    pool
+    vec![worker_host_capacity(w, d, true)]
+}
+
+pub(crate) fn worker_draining_capacity(
+    w: &WorkerNodeSnapshot,
+    d: &crate::SchedulerDemandSnapshot,
+) -> Option<Capacity> {
+    (w.active_batches > 0 || d.has_in_flight_for(w.worker_id))
+        .then(|| worker_host_capacity(w, d, false))
 }
 
 fn blocks_delete(state: WorkerState, active: usize, drain_complete: bool) -> bool {
@@ -1003,9 +1056,28 @@ impl State {
                 !self.managed_workers.contains(&w.worker_id)
                     && (w.hello.kind == WorkerKind::Remote || cluster_status.local_enabled)
             })
-            .flat_map(|w| worker_capacity(w, &demand))
+            .flat_map(|w| {
+                if w.state == WorkerState::Active {
+                    worker_capacity(w, &demand)
+                } else {
+                    worker_draining_capacity(w, &demand).into_iter().collect()
+                }
+            })
             .chain(local_boot)
             .collect();
+        // Include draining/retired cloud workers that still carry in-flight work as
+        // fixed non-accepting hosts so simulate_work computes exact finite ETAs without
+        // routing any new queued work to them or counting them as active cloud capacity.
+        for node in &nodes {
+            let is_draining = self.draining_ids.contains(&node.inst.instance_id)
+                || node.worker.is_some_and(|w| w.state != WorkerState::Active);
+            if is_draining
+                && let Some(w) = node.worker
+                && let Some(cap) = worker_draining_capacity(w, &demand)
+            {
+                pool.push(cap);
+            }
+        }
         let (verified_specs, disabled_specs) = config
             .aliyun
             .as_ref()
@@ -1025,17 +1097,16 @@ impl State {
                     },
                     |t| (utc - t).num_seconds().max(0) as u64,
                 );
-                pool.push(Capacity {
-                    worker_id: None,
-                    threads: node.cores(),
-                    ready_secs: settings.boot_estimate_secs.saturating_sub(age).max(1) as f64,
-                    memory_mb: if node.inst.memory == 0 {
+                pool.push(Capacity::host(
+                    node.cores(),
+                    settings.boot_estimate_secs.saturating_sub(age).max(1) as f64,
+                    if node.inst.memory == 0 {
                         estimated_memory(&node.inst.instance_type)
                     } else {
                         node.inst.memory * 4 / 5
                     },
-                    capabilities: cloud_capabilities_for_instance(&node.inst.instance_type),
-                });
+                    cloud_capabilities_for_instance(&node.inst.instance_type),
+                ));
             }
             groups.push(start..pool.len());
         }
@@ -1081,7 +1152,9 @@ impl State {
             .zip(&groups)
             .filter(|(node, g)| {
                 !self.draining_ids.contains(&node.inst.instance_id)
-                    && pool[(*g).clone()].iter().any(|c| c.threads > 0)
+                    && pool[(*g).clone()]
+                        .iter()
+                        .any(|c| c.accepts_new_queued && c.threads > 0)
             })
             .count();
         let (mut decision, mut launch_plans) = self.policy.decide_multi_slice_for_cluster(

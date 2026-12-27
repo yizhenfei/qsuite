@@ -7,7 +7,7 @@ mod tests;
 
 use super::batch::Input;
 use super::*;
-use crate::{Capacity, DemandSlice};
+use crate::{Capacity, DemandSlice, HostRelease};
 use qsuite_storage::{
     sqlite::SqlitePool,
     tasks::{ComputeCostStat, TaskPriority, TaskStore},
@@ -28,11 +28,22 @@ pub(super) const STREAM_BUFFER_WATERMARK: usize = TASK_BYTES / 2;
 const GLOBAL_BYTES: usize = 16 * MAX_MESSAGE_BYTES;
 const WINDOW: f64 = 10.;
 
+#[derive(Clone, Debug, Default)]
+pub struct HostBudgetSnapshot {
+    pub effective_safe_mb: u64,
+    pub idle_mem_limit_mb: u64,
+    pub resident_mem_mb: u64,
+    pub memory_pressure: bool,
+    pub releases: Vec<HostRelease>,
+}
+
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct SchedulerDemandSnapshot {
     pub work: Vec<DemandSlice>,
     #[serde(skip)]
     pub releases: HashMap<u64, Vec<(usize, f64)>>,
+    #[serde(skip)]
+    pub host_budgets: HashMap<u64, HostBudgetSnapshot>,
     pub unassigned: f64,
     pub worker_queued: f64,
     pub in_flight_remaining: f64,
@@ -54,6 +65,16 @@ impl SchedulerDemandSnapshot {
             + self.in_flight_remaining
             + self.memory_wait_core_secs
             + self.forecast_core_secs
+    }
+
+    pub fn has_in_flight_for(&self, worker_id: u64) -> bool {
+        self.work
+            .iter()
+            .any(|w| w.in_flight && w.host_worker_id == Some(worker_id))
+            || self
+                .host_budgets
+                .get(&worker_id)
+                .is_some_and(|b| !b.releases.is_empty())
     }
 }
 
@@ -2730,8 +2751,47 @@ impl ComputeScheduler {
         now: Instant,
     ) -> SchedulerDemandSnapshot {
         let mut s = self.stats.clone();
+        // Collect nominal requested memory for every active attempt across all batches
+        // (both Shared and non-Shared Serial/Exclusive/CpuTraining) so per-host budgets
+        // align strictly with `node_budget` / `allocate()` without ever inflating above
+        // telemetry `reserved` or returning constant `used` when individual attempts finish.
+        let mut attempt_req_mb: HashMap<(u64, u64), u64> = HashMap::new();
+        let mut live_shared_reqs: HashMap<u64, Vec<(u64, u64)>> = HashMap::new();
+        for b in self.batches.values() {
+            const MIN_POSITIVE_LIMIT_BYTES: u64 = 1;
+            let base_mem_mb = demand_for_batch(
+                b,
+                None,
+                self.security_count_hint,
+                1,
+                MIN_POSITIVE_LIMIT_BYTES,
+            )
+            .unwrap_or_default()
+            .memory_mb;
+            for a in b.active.values() {
+                let Some(n) = nodes.get(&a.worker) else {
+                    continue;
+                };
+                let Some(p) = n.pending.get(&a.req_id) else {
+                    continue;
+                };
+                let req_mb = a.chunk.min_memory_mb.max(a.requested_mb).max(base_mem_mb);
+                attempt_req_mb.insert((a.worker, a.req_id), req_mb);
+                if a.load.occupancy == Occupancy::Shared && !p.reply.is_closed() {
+                    let (_, running, waiting) = a.load.remaining(n, a.req_id);
+                    if running && !waiting {
+                        live_shared_reqs
+                            .entry(a.worker)
+                            .or_default()
+                            .push((a.req_id, req_mb));
+                    }
+                }
+            }
+        }
+        let mut attempt_releasable_mb: HashMap<(u64, u64), u64> = HashMap::new();
         for (&id, n) in nodes {
-            if !n.active() || (!local && !n.remote()) {
+            let active = n.active();
+            if (!active && n.pending.is_empty()) || (!local && !n.remote()) {
                 continue;
             }
             // A CPU training request can receive a partial lease alongside
@@ -2754,85 +2814,129 @@ impl ComputeScheduler {
             }
             fixed.sort_unstable_by_key(|&(training, req, ..)| (training, req));
             let mut free = n.effective_threads();
+            let mut fixed_slots: Vec<(u64, usize, f64, u64)> = Vec::new();
             for (_, req, load, remaining) in fixed {
                 if free == 0 {
                     break;
                 }
                 let reserved = load.reservation(n, req).min(free);
                 free -= reserved;
-                s.releases
-                    .entry(id)
-                    .or_default()
-                    .push((reserved, remaining / load.threads.max(1) as f64));
-                if load.occupancy == Occupancy::Serial {
-                    s.serial_threads += 1;
+                let ready_secs = remaining / load.threads.max(1) as f64;
+                let req_mb = attempt_req_mb.get(&(id, req)).copied().unwrap_or(0);
+                fixed_slots.push((req, reserved, ready_secs, req_mb));
+                if active {
+                    s.releases
+                        .entry(id)
+                        .or_default()
+                        .push((reserved, ready_secs));
+                    if load.occupancy == Occupancy::Serial {
+                        s.serial_threads += 1;
+                    }
                 }
             }
-            s.available_threads += free;
-        }
-        // Compute exact per-node occupied memory aligned with `node_budget` / `allocate()`,
-        // and sum requested memory across running non-waiting Shared attempts on each node
-        // so only genuine unattributed excess (e.g., RSS `used` or `memory_pressure` lock)
-        // is distributed once per node without ever inflating non-uniform requests.
-        let mut node_running_shared: HashMap<u64, (u64, u64, u64, u64)> = HashMap::new();
-        for b in self.batches.values() {
-            const MIN_POSITIVE_LIMIT_BYTES: u64 = 1;
-            let base_mem_mb = demand_for_batch(
-                b,
-                None,
-                self.security_count_hint,
-                1,
-                MIN_POSITIVE_LIMIT_BYTES,
-            )
-            .unwrap_or_default()
-            .memory_mb;
-            for a in b.active.values() {
-                if a.load.occupancy != Occupancy::Shared {
-                    continue;
-                }
-                let Some(n) = nodes.get(&a.worker) else {
-                    continue;
-                };
-                if !n.pending.contains_key(&a.req_id) {
-                    continue;
-                }
-                let (_, running, waiting) = a.load.remaining(n, a.req_id);
-                if !running || waiting {
-                    continue;
-                }
-                let req_mb = a.chunk.min_memory_mb.max(a.requested_mb).max(base_mem_mb);
-                let entry = node_running_shared.entry(a.worker).or_insert_with(|| {
-                    let t = &n.telemetry;
-                    let safe_mb = if t.memory_safe_limit_mb > 0 {
-                        t.memory_safe_limit_mb.min(n.hello.memory_limit_mb)
-                    } else {
-                        n.hello.memory_limit_mb
-                    };
-                    let idle_mem_mb = safe_mb.saturating_sub(t.non_reclaimable_baseline_mb);
-                    let pressured = t.memory_pressure || t.wait_reason.as_deref() == Some("memory");
-                    let total_occupied_mb = if pressured {
-                        idle_mem_mb
-                    } else {
-                        let unacked_mem_mb: u64 = self
-                            .leases
-                            .values()
-                            .filter(|l| {
-                                l.worker_id == a.worker
-                                    && l.session_id == n.hello.session_id
-                                    && (l.report_seq_at_grant >= t.report_seq || l.cancelled)
-                            })
-                            .fold(0u64, |acc, l| acc.saturating_add(l.memory_mb));
-                        let current_mem_avail_mb = safe_mb
-                            .saturating_sub(t.memory_used_mb)
-                            .saturating_sub(t.memory_reserved_mb)
-                            .saturating_sub(unacked_mem_mb);
-                        idle_mem_mb.saturating_sub(current_mem_avail_mb)
-                    };
-                    (0, 0, total_occupied_mb, 0)
-                });
-                entry.0 += 1;
-                entry.1 = entry.1.saturating_add(req_mb);
+            if active {
+                s.available_threads += free;
             }
+
+            let t = &n.telemetry;
+            let effective_safe_mb = if t.memory_safe_limit_mb > 0 {
+                t.memory_safe_limit_mb.min(n.hello.memory_limit_mb)
+            } else {
+                n.hello.memory_limit_mb
+            };
+            let idle_mem_limit_mb = effective_safe_mb.saturating_sub(t.non_reclaimable_baseline_mb);
+            let unacked_mem_mb: u64 = self
+                .leases
+                .values()
+                .filter(|l| {
+                    l.worker_id == id
+                        && l.session_id == n.hello.session_id
+                        && (l.report_seq_at_grant >= t.report_seq || l.cancelled)
+                })
+                .fold(0u64, |acc, l| acc.saturating_add(l.memory_mb));
+            let reclaimable = if n.pending.is_empty() && unacked_mem_mb == 0 {
+                t.reclaimable_cache_mb
+            } else {
+                0
+            };
+            let used_mb = t.memory_used_mb.saturating_sub(reclaimable);
+            let raw_total_reserved_mb = t.memory_reserved_mb.saturating_add(unacked_mem_mb);
+            let memory_pressure = t.memory_pressure || t.wait_reason.as_deref() == Some("memory");
+
+            let mut running_reqs: Vec<(u64, u64)> =
+                live_shared_reqs.remove(&id).unwrap_or_default();
+            for &(req, _, _, req_mb) in &fixed_slots {
+                if req_mb > 0 {
+                    running_reqs.push((req, req_mb));
+                }
+            }
+            running_reqs.sort_unstable_by_key(|&(req, _)| req);
+            let sum_req_mb: u64 = running_reqs
+                .iter()
+                .fold(0u64, |acc, &(_, m)| acc.saturating_add(m));
+
+            let resident_mem_mb = if sum_req_mb == 0 {
+                used_mb.saturating_add(raw_total_reserved_mb)
+            } else if t.report_seq == 0 && raw_total_reserved_mb == 0 {
+                for &(req, req_mb) in &running_reqs {
+                    attempt_releasable_mb.insert((id, req), req_mb);
+                }
+                used_mb
+            } else if raw_total_reserved_mb >= sum_req_mb {
+                for &(req, req_mb) in &running_reqs {
+                    attempt_releasable_mb.insert((id, req), req_mb);
+                }
+                let unattributed_reserved = raw_total_reserved_mb - sum_req_mb;
+                used_mb.saturating_add(unattributed_reserved)
+            } else {
+                // Node telemetry reports less reserved memory than the sum of nominal
+                // requests: scale each running attempt down proportionally so the sum
+                // matches `raw_total_reserved_mb` exactly (never inflating past real reserved).
+                let total_u128 = raw_total_reserved_mb as u128;
+                let sum_u128 = sum_req_mb as u128;
+                let mut scaled: Vec<(u64, u64, u128)> = running_reqs
+                    .iter()
+                    .map(|&(req, req_mb)| {
+                        let num = req_mb as u128 * total_u128;
+                        (req, (num / sum_u128) as u64, num % sum_u128)
+                    })
+                    .collect();
+                let assigned: u64 = scaled
+                    .iter()
+                    .fold(0u64, |acc, &(_, v, _)| acc.saturating_add(v));
+                let mut leftover = raw_total_reserved_mb.saturating_sub(assigned);
+                scaled.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
+                for item in &mut scaled {
+                    if leftover == 0 {
+                        break;
+                    }
+                    item.1 += 1;
+                    leftover -= 1;
+                }
+                for (req, val, _) in scaled {
+                    attempt_releasable_mb.insert((id, req), val);
+                }
+                used_mb
+            };
+
+            let host_releases = fixed_slots
+                .into_iter()
+                .map(|(req, threads, ready_secs, _)| HostRelease {
+                    threads,
+                    ready_secs,
+                    reserved_mem_mb: attempt_releasable_mb.get(&(id, req)).copied().unwrap_or(0),
+                })
+                .collect();
+            s.host_budgets.insert(
+                id,
+                HostBudgetSnapshot {
+                    effective_safe_mb,
+                    idle_mem_limit_mb,
+                    resident_mem_mb,
+                    memory_pressure,
+                    releases: host_releases,
+                },
+            );
         }
         for b in self.batches.values() {
             let is_ordered = b.input.is_ordered();
@@ -2911,7 +3015,11 @@ impl ComputeScheduler {
                 lightgbm: requires_lightgbm,
                 required_gru_backend,
                 required_target_abi: required_target_abi.clone(),
-                min_memory_mb: min_memory_mb.max(base_mem_mb),
+                min_memory_mb: if in_flight {
+                    min_memory_mb
+                } else {
+                    min_memory_mb.max(base_mem_mb)
+                },
                 core_secs,
                 parallelism: parallelism.max(1),
                 source: crate::DemandSource::Actual,
@@ -3018,17 +3126,13 @@ impl ComputeScheduler {
                         false,
                         None,
                     ));
-                } else if a.load.occupancy == Occupancy::Shared {
-                    let attempt_mem_mb = if let Some((count, sum_req_mb, total_occupied_mb, idx)) =
-                        node_running_shared.get_mut(&a.worker)
-                    {
-                        let excess = total_occupied_mb.saturating_sub(*sum_req_mb);
-                        let extra = excess / *count + u64::from(*idx < excess % *count);
-                        *idx += 1;
-                        req_mb.saturating_add(extra)
-                    } else {
-                        req_mb
-                    };
+                } else if a.load.occupancy == Occupancy::Shared
+                    && !n.pending[&a.req_id].reply.is_closed()
+                {
+                    let attempt_mem_mb = attempt_releasable_mb
+                        .get(&(a.worker, a.req_id))
+                        .copied()
+                        .unwrap_or(req_mb);
                     s.in_flight_remaining += remaining;
                     s.work.push(slice(
                         remaining,
@@ -3087,14 +3191,15 @@ impl WorkerCluster {
                 .values()
                 .any(|n| !n.remote() && (n.active() || n.manual))
             && (demand.unassigned > 0. || demand.forecast_core_secs > 0.))
-            .then(|| Capacity {
-                worker_id: None,
-                ready_secs: 1.,
-                threads: worker
-                    .compute_threads
-                    .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, usize::from)),
-                memory_mb: worker.memory_limit_mb.unwrap_or(u64::MAX),
-                capabilities: self.local_capabilities.clone(),
+            .then(|| {
+                Capacity::host(
+                    worker.compute_threads.unwrap_or_else(|| {
+                        std::thread::available_parallelism().map_or(1, usize::from)
+                    }),
+                    1.,
+                    worker.memory_limit_mb.unwrap_or(u64::MAX),
+                    self.local_capabilities.clone(),
+                )
             });
         (demand, self.snapshot_locked(&nodes), boot)
     }

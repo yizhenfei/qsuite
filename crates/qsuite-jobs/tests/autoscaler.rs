@@ -774,13 +774,7 @@ async fn young_stopped_and_draining_instances_never_exceed_max_instances() {
 }
 
 fn capacity(threads: usize, ready_secs: f64) -> Capacity {
-    Capacity {
-        worker_id: None,
-        threads,
-        ready_secs,
-        memory_mb: 8192,
-        capabilities: WorkerCapabilities::new(true),
-    }
+    Capacity::host(threads, ready_secs, 8192, WorkerCapabilities::new(true))
 }
 fn demand(w: f64, parallelism: usize) -> SchedulerDemandSnapshot {
     SchedulerDemandSnapshot {
@@ -1275,13 +1269,7 @@ fn solver_rejects_cpu_candidate_for_cuda_demand_and_respects_min_memory_mb() {
     let cpu_candidate = capacity(16, 60.);
     let mut cuda_caps = WorkerCapabilities::new(true);
     cuda_caps.gru_backend = qsuite_worker_proto::GruBackendCapability::Cuda;
-    let gpu_candidate = Capacity {
-        worker_id: None,
-        threads: 8,
-        ready_secs: 60.,
-        memory_mb: 16384,
-        capabilities: cuda_caps,
-    };
+    let gpu_candidate = Capacity::host(8, 60., 16384, cuda_caps);
     let cuda_demand = SchedulerDemandSnapshot {
         unassigned: 600.,
         work: vec![DemandSlice {
@@ -1350,13 +1338,7 @@ fn heterogeneous_backtest_demand_never_scales_incompatible_cloud_abi() {
     if !linux_caps.compute_kinds.contains(&ComputeKind::RunBacktest) {
         linux_caps.compute_kinds.push(ComputeKind::RunBacktest);
     }
-    let linux_cloud = Capacity {
-        worker_id: None,
-        threads: 8,
-        ready_secs: 60.,
-        memory_mb: 16384,
-        capabilities: linux_caps,
-    };
+    let linux_cloud = Capacity::host(8, 60., 16384, linux_caps);
     let mac_abi = qsuite_worker_proto::WorkerTargetAbi::for_target("macos", "aarch64");
     let bt_demand = SchedulerDemandSnapshot {
         unassigned: 600.,

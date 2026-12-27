@@ -46,19 +46,83 @@ pub struct DemandSlice {
     pub host_worker_id: Option<u64>,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct HostRelease {
+    pub threads: usize,
+    pub ready_secs: f64,
+    pub reserved_mem_mb: u64,
+}
+
 #[derive(Clone, Debug)]
 pub struct Capacity {
     pub worker_id: Option<u64>,
     pub threads: usize,
     pub ready_secs: f64,
     pub memory_mb: u64,
+    pub safe_memory_mb: u64,
+    pub resident_mem_mb: u64,
+    pub memory_pressure: bool,
+    pub accepts_new_queued: bool,
+    pub releases: Vec<HostRelease>,
     pub capabilities: WorkerCapabilities,
 }
 
 impl Capacity {
-    pub fn supports(&self, w: &DemandSlice) -> bool {
+    pub fn host(
+        threads: usize,
+        ready_secs: f64,
+        memory_mb: u64,
+        capabilities: WorkerCapabilities,
+    ) -> Self {
+        Self {
+            worker_id: None,
+            threads,
+            ready_secs,
+            memory_mb,
+            safe_memory_mb: memory_mb,
+            resident_mem_mb: 0,
+            memory_pressure: false,
+            accepts_new_queued: true,
+            releases: Vec::new(),
+            capabilities,
+        }
+    }
+
+    pub fn effective_safe_memory_mb(&self) -> u64 {
+        if self.safe_memory_mb > 0 {
+            self.safe_memory_mb
+        } else {
+            self.memory_mb
+        }
+    }
+
+    pub fn immediate_threads(&self) -> usize {
+        if self.ready_secs > 0. {
+            0
+        } else {
+            let busy: usize = self.releases.iter().map(|r| r.threads).sum();
+            self.threads.saturating_sub(busy)
+        }
+    }
+
+    pub fn core_secs_within(&self, target: f64) -> f64 {
+        if !self.accepts_new_queued {
+            return 0.;
+        }
+        if self.ready_secs > 0. {
+            return self.threads as f64 * (target - self.ready_secs).max(0.);
+        }
+        let immediate = self.immediate_threads() as f64 * target.max(0.);
+        let released: f64 = self
+            .releases
+            .iter()
+            .map(|r| r.threads as f64 * (target - r.ready_secs).max(0.))
+            .sum();
+        immediate + released
+    }
+
+    pub fn supports_capabilities(&self, w: &DemandSlice) -> bool {
         self.threads > 0
-            && self.memory_mb >= w.min_memory_mb
             && self.capabilities.compute_kinds.contains(&w.kind)
             && (!w.lightgbm || self.capabilities.lightgbm_available)
             && w.required_gru_backend
@@ -66,6 +130,20 @@ impl Capacity {
             && w.required_target_abi
                 .as_ref()
                 .is_none_or(|req| &self.capabilities.target_abi == req)
+    }
+
+    pub fn supports(&self, w: &DemandSlice) -> bool {
+        self.memory_mb >= w.min_memory_mb && self.supports_capabilities(w)
+    }
+
+    pub fn hosts_in_flight(&self, w: &DemandSlice) -> bool {
+        w.in_flight
+            && self.threads > 0
+            && self.ready_secs <= 0.
+            && match w.host_worker_id {
+                Some(wid) => self.worker_id == Some(wid),
+                None => self.accepts_new_queued && self.supports_capabilities(w),
+            }
     }
 }
 
@@ -96,7 +174,11 @@ pub(super) struct SimMetrics {
     pub gap_core_secs: f64,
     /// Core-seconds remaining past `target_horizon` from now (ignoring past `queue_wait_secs`).
     pub forward_gap_core_secs: f64,
+    /// Core-seconds of queued (`!in_flight`) slices remaining past `target_horizon`.
+    pub queued_forward_gap_core_secs: f64,
     pub eta_secs: f64,
+    /// Completion horizon across queued (`!in_flight`) slices only.
+    pub queued_eta_secs: f64,
     pub total_tardiness_secs: f64,
     pub any_overdue: bool,
 }
@@ -119,7 +201,9 @@ pub(super) fn simulate_work(
         return SimMetrics {
             gap_core_secs: 0.,
             forward_gap_core_secs: 0.,
+            queued_forward_gap_core_secs: 0.,
             eta_secs: 0.,
+            queued_eta_secs: 0.,
             total_tardiness_secs: 0.,
             any_overdue: false,
         };
@@ -145,8 +229,17 @@ pub(super) fn simulate_work(
         .enumerate()
         .map(|(i, &d)| (d <= 0.).then_some(remaining[i]))
         .collect();
-    let mut forward_gap_recorded: Option<f64> =
-        (target_horizon.is_finite() && target_horizon <= 0.).then(|| remaining.iter().sum());
+    let mut forward_gap_recorded: Option<(f64, f64)> =
+        (target_horizon.is_finite() && target_horizon <= 0.).then(|| {
+            let total = remaining.iter().sum();
+            let queued = remaining
+                .iter()
+                .enumerate()
+                .filter(|&(i, _)| !active_work[i].in_flight)
+                .map(|(_, &r)| r)
+                .sum();
+            (total, queued)
+        });
     let mut finish_time: Vec<Option<f64>> = vec![None; n];
     let compatible: Vec<Vec<usize>> = active_work
         .iter()
@@ -154,15 +247,12 @@ pub(super) fn simulate_work(
             pool.iter()
                 .enumerate()
                 .filter_map(|(j, cap)| {
-                    let eligible_host = if w.in_flight {
-                        j < base_pool_len
-                            && cap.ready_secs <= 0.
-                            && w.host_worker_id
-                                .is_none_or(|wid| cap.worker_id == Some(wid))
+                    let ok = if w.in_flight {
+                        j < base_pool_len && cap.hosts_in_flight(w)
                     } else {
-                        true
+                        cap.accepts_new_queued && cap.supports(w)
                     };
-                    (eligible_host && cap.supports(w)).then_some(j)
+                    ok.then_some(j)
                 })
                 .collect()
         })
@@ -194,19 +284,56 @@ pub(super) fn simulate_work(
             && target_horizon.is_finite()
             && now + 1e-9 >= target_horizon
         {
-            forward_gap_recorded = Some(remaining.iter().sum());
+            let total = remaining.iter().sum();
+            let queued = remaining
+                .iter()
+                .enumerate()
+                .filter(|&(i, _)| !active_work[i].in_flight)
+                .map(|(_, &r)| r)
+                .sum();
+            forward_gap_recorded = Some((total, queued));
         }
         let mut next = f64::INFINITY;
         let mut has_future_node = false;
         let mut free_threads = vec![0usize; pool.len()];
         let mut free_mem = vec![0u64; pool.len()];
+        let mut host_active_inflight = vec![0usize; pool.len()];
         for (j, cap) in pool.iter().enumerate() {
-            if cap.ready_secs > now {
+            if cap.ready_secs > now + 1e-12 {
                 has_future_node = true;
                 next = next.min(cap.ready_secs);
             } else {
-                free_threads[j] = cap.threads;
-                free_mem[j] = cap.memory_mb;
+                let mut busy_release_threads = 0usize;
+                let mut busy_release_mem = 0u64;
+                let mut active_releases = 0usize;
+                for rel in &cap.releases {
+                    if rel.ready_secs > now + 1e-12 {
+                        has_future_node = true;
+                        next = next.min(rel.ready_secs);
+                        busy_release_threads = busy_release_threads.saturating_add(rel.threads);
+                        busy_release_mem = busy_release_mem.saturating_add(rel.reserved_mem_mb);
+                        active_releases += 1;
+                    }
+                }
+                free_threads[j] = cap.threads.saturating_sub(busy_release_threads);
+                free_mem[j] = cap
+                    .effective_safe_memory_mb()
+                    .saturating_sub(cap.resident_mem_mb)
+                    .saturating_sub(busy_release_mem);
+                host_active_inflight[j] = active_releases;
+            }
+        }
+        // Account releasable memory and active-attempt occupancy for every still-running
+        // host-pinned in-flight slice on its true host before queued admission checks.
+        for &i in &order {
+            if remaining[i] <= 0. || !active_work[i].in_flight {
+                continue;
+            }
+            if active_work[i].host_worker_id.is_some()
+                && let Some(&j) = compatible[i].first()
+            {
+                free_mem[j] = free_mem[j].saturating_sub(active_work[i].min_memory_mb);
+                host_active_inflight[j] += 1;
             }
         }
         let mut rates = vec![0.; n];
@@ -217,21 +344,28 @@ pub(super) fn simulate_work(
             }
             let mem_need = active_work[i].min_memory_mb;
             let mut limit = active_work[i].parallelism.max(1);
+            let pinned_inflight =
+                active_work[i].in_flight && active_work[i].host_worker_id.is_some();
             for &j in &compatible[i] {
                 if free_threads[j] == 0 {
                     continue;
                 }
                 if !active_work[i].in_flight {
-                    if mem_need > 0 && free_mem[j] < mem_need {
+                    if pool[j].memory_pressure && host_active_inflight[j] > 0 {
                         continue;
                     }
-                    if pool[j].memory_mb > 0 && free_mem[j] == 0 {
+                    if mem_need > 0 && free_mem[j] < mem_need {
                         continue;
                     }
                 }
                 let take = free_threads[j].min(limit);
                 free_threads[j] -= take;
-                free_mem[j] = free_mem[j].saturating_sub(mem_need);
+                if !pinned_inflight {
+                    free_mem[j] = free_mem[j].saturating_sub(mem_need);
+                    if active_work[i].in_flight {
+                        host_active_inflight[j] += 1;
+                    }
+                }
                 limit -= take;
                 rates[i] += take as f64;
                 if limit == 0 {
@@ -285,23 +419,45 @@ pub(super) fn simulate_work(
     let mut gap_core_secs = 0.;
     let mut total_tardiness_secs = 0.;
     let mut eta_secs = 0.0_f64;
+    let mut queued_eta_secs = 0.0_f64;
     let mut all_finished = true;
+    let mut all_queued_finished = true;
     for i in 0..n {
         let gap_i = gap_recorded[i].unwrap_or(remaining[i]);
         gap_core_secs += gap_i;
+        let is_queued = !active_work[i].in_flight;
         if let Some(ft) = finish_time[i] {
             eta_secs = eta_secs.max(ft);
+            if is_queued {
+                queued_eta_secs = queued_eta_secs.max(ft);
+            }
             if target_horizon.is_finite() {
                 total_tardiness_secs += (wait_secs[i] + ft - target_horizon).max(0.);
             }
         } else {
             all_finished = false;
+            if is_queued {
+                all_queued_finished = false;
+            }
         }
     }
     if !all_finished {
         eta_secs = f64::INFINITY;
     }
-    let forward_gap_core_secs = forward_gap_recorded.unwrap_or_else(|| remaining.iter().sum());
+    if !all_queued_finished {
+        queued_eta_secs = f64::INFINITY;
+    }
+    let (forward_gap_core_secs, queued_forward_gap_core_secs) = forward_gap_recorded
+        .unwrap_or_else(|| {
+            let total = remaining.iter().sum();
+            let queued = remaining
+                .iter()
+                .enumerate()
+                .filter(|&(i, _)| !active_work[i].in_flight)
+                .map(|(_, &r)| r)
+                .sum();
+            (total, queued)
+        });
     let any_overdue = gap_core_secs > 1e-8
         || forward_gap_core_secs > 1e-8
         || total_tardiness_secs > 1e-8
@@ -310,7 +466,9 @@ pub(super) fn simulate_work(
     SimMetrics {
         gap_core_secs,
         forward_gap_core_secs,
+        queued_forward_gap_core_secs,
         eta_secs,
+        queued_eta_secs,
         total_tardiness_secs,
         any_overdue,
     }
@@ -339,7 +497,7 @@ pub(super) fn retained(
     let capacity = |nodes: &[Capacity]| -> f64 {
         nodes
             .iter()
-            .map(|n| n.threads as f64 * (target as f64 - n.ready_secs).max(0.))
+            .map(|n| n.core_secs_within(target as f64))
             .sum()
     };
     let needed = d.scalable_core_secs() - capacity(fixed);
@@ -510,8 +668,10 @@ impl ScalingPolicy {
         let w = demand.scalable_core_secs().max(work_core_secs);
         let capacity: f64 = pool
             .iter()
-            .filter(|n| work.is_empty() || work.iter().any(|x| n.supports(x)))
-            .map(|n| n.threads as f64 * (target - n.ready_secs).max(0.))
+            .filter(|n| {
+                n.accepts_new_queued && (work.is_empty() || work.iter().any(|x| n.supports(x)))
+            })
+            .map(|n| n.core_secs_within(target))
             .sum();
         let overall = simulate_work(work, pool, pool.len(), target);
         let gap = overall.gap_core_secs;
@@ -532,6 +692,10 @@ impl ScalingPolicy {
         // Once active or booting cloud capacity already finishes all remaining work
         // within target_backlog_secs (forward_gap == 0 and ETA <= target), sunk past
         // queue_wait_secs must not trigger additional cross-tick scale-up.
+        let queued_covered_by_cloud = active_cloud_instances > 0
+            && overall.queued_forward_gap_core_secs <= 1e-8
+            && overall.queued_eta_secs <= target + 1e-8
+            && outcome.cold_instances == 0;
         let forward_covered_by_cloud = active_cloud_instances > 0
             && overall.forward_gap_core_secs <= 1e-8
             && overall.eta_secs <= target + 1e-8
@@ -556,9 +720,15 @@ impl ScalingPolicy {
         } else if !outcome.would_speedup_with_quota {
             // Overdue backlog exists, but adding capacity cannot speed up this tick
             // (e.g., lone serial/in-flight task, or brief dip while starving tasks wait).
-            // Never start a fresh debounce from no_speedup; preserve an already-active
-            // debounce briefly across transient dips so pulse workloads do not reset to 0s.
-            let elapsed = if let Some(since) = self.gap_since {
+            // Never start a fresh debounce from no_speedup; once active/booting cloud
+            // capacity already covers all queued work within target, clear gap_since
+            // immediately. Otherwise preserve an already-active debounce briefly across
+            // transient dips so pulse workloads do not reset to 0s.
+            let elapsed = if queued_covered_by_cloud {
+                self.gap_since = None;
+                self.non_scalable_since = None;
+                0
+            } else if let Some(since) = self.gap_since {
                 let ns_since = *self.non_scalable_since.get_or_insert(now);
                 let grace = settings.scale_up_debounce_secs;
                 if grace > 0 && now.saturating_duration_since(ns_since).as_secs() < grace {
@@ -645,15 +815,14 @@ impl ScalingPolicy {
             demand_core_secs: w,
             online_threads: pool
                 .iter()
-                .filter(|n| n.ready_secs <= 0.)
-                .map(|n| n.threads)
+                .filter(|n| n.accepts_new_queued && n.ready_secs <= 0.)
+                .map(Capacity::immediate_threads)
                 .sum(),
             booting_threads: pool
                 .iter()
-                .filter(|n| n.ready_secs > 0.)
+                .filter(|n| n.accepts_new_queued && n.ready_secs > 0.)
                 .map(|n| n.threads)
-                .sum::<usize>()
-                .saturating_sub(reserved_threads),
+                .sum(),
             existing_capacity_core_secs: capacity,
             gap_core_secs: gap,
             gap_duration_secs: elapsed,
@@ -673,13 +842,7 @@ impl ScalingPolicy {
 
 #[test]
 fn minimum_retention_precedes_cache_preference_for_mixed_sizes() {
-    let node = |threads| Capacity {
-        worker_id: None,
-        threads,
-        ready_secs: 0.,
-        memory_mb: 8192,
-        capabilities: WorkerCapabilities::new(true),
-    };
+    let node = |threads| Capacity::host(threads, 0., 8192, WorkerCapabilities::new(true));
     let pool = [node(2), node(4), node(4), node(8)];
     let groups = [1..2, 2..3, 3..4];
     let mut demand = SchedulerDemandSnapshot {

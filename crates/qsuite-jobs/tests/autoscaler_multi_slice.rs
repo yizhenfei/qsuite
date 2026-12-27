@@ -40,13 +40,7 @@ fn prod_settings() -> AutoscalerRuntimeSettings {
 }
 
 fn prod_local_worker() -> Capacity {
-    Capacity {
-        worker_id: None,
-        threads: 4,
-        ready_secs: 0.,
-        memory_mb: 22_214,
-        capabilities: WorkerCapabilities::new(true),
-    }
+    Capacity::host(4, 0., 22_214, WorkerCapabilities::new(true))
 }
 
 fn prod_spot_specs() -> Vec<VerifiedInstanceSpec> {
@@ -798,13 +792,7 @@ fn autoscaler_booting_cloud_capacity_stops_cross_tick_tardiness_overscale() {
     for (elapsed, ready) in [(61u64, 119.), (65u64, 115.)] {
         let with_booting = [
             prod_local_worker(),
-            Capacity {
-                worker_id: None,
-                threads: 64,
-                ready_secs: ready,
-                memory_mb: 209_715,
-                capabilities: WorkerCapabilities::new(true),
-            },
+            Capacity::host(64, ready, 209_715, WorkerCapabilities::new(true)),
         ];
         let (d, l) = policy.decide_multi_slice(
             start + Duration::from_secs(elapsed),
