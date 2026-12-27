@@ -918,6 +918,8 @@ impl State {
         mut instances: Vec<CloudInstance>,
     ) -> Plan {
         let now = Instant::now();
+        #[cfg(test)]
+        let now = cluster.scaling_time.lock().unwrap().unwrap_or(now);
         let utc = Utc::now();
         let config = &cfg.autoscaler;
         let settings = &self.snapshot.settings;

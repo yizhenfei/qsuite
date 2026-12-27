@@ -2774,6 +2774,8 @@ dependencies = [
  "qsuite-backtest-store",
  "qsuite-backtest-types",
  "qsuite-core",
+ "qsuite-data-engine",
+ "qsuite-eval",
  "qsuite-factor",
  "qsuite-factor-service",
  "qsuite-factor-types",

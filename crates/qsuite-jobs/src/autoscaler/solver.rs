@@ -320,6 +320,109 @@ pub(crate) fn simulate_work_with_fast_forward_stats(
     )
 }
 
+/// A prefix of repeated `x = x + delta` on the uniform f64 grid between
+/// adjacent powers of two. Adding the same delta moves a fixed number of
+/// grid points, except for half-way ties. The first tie lands on an even
+/// significand, so the second step is stable. Take just one step on a
+/// stride change or exponent crossing. Stay strictly inside the lower edge
+/// on subtraction, where spacing on the other side is finer.
+#[derive(Clone, Copy)]
+struct RoundProgress {
+    start: f64,
+    next: f64,
+    limit: usize,
+}
+
+impl RoundProgress {
+    fn new(start: f64, delta: f64) -> Self {
+        const FRACTION: u64 = (1 << (f64::MANTISSA_DIGITS - 1)) - 1;
+        let next = start + delta;
+        let second = next + delta;
+        let bits = start.to_bits();
+        let stride = next.to_bits().abs_diff(bits);
+        let limit = if stride == 0 {
+            usize::MAX
+        } else if bits & !FRACTION != second.to_bits() & !FRACTION
+            || stride != second.to_bits().abs_diff(next.to_bits())
+        {
+            1
+        } else {
+            let fraction = bits & FRACTION;
+            let room = if delta > 0. {
+                FRACTION - fraction
+            } else {
+                fraction.saturating_sub(1)
+            };
+            usize::try_from(room / stride).unwrap_or(usize::MAX).max(1)
+        };
+        Self { start, next, limit }
+    }
+
+    fn after(self, rounds: usize) -> f64 {
+        debug_assert!(rounds > 0 && rounds <= self.limit);
+        if rounds == 1 || self.start.to_bits() == self.next.to_bits() {
+            return self.next;
+        }
+        // No floating-point multiply-add. The stride times the number of
+        // steps fits in the mantissa by construction, even across a tie.
+        let bits = self.start.to_bits();
+        let distance = bits.abs_diff(self.next.to_bits()) * rounds as u64;
+        f64::from_bits(if self.next > self.start {
+            bits + distance
+        } else {
+            bits - distance
+        })
+    }
+}
+
+/// Skip only full retirements. Every segment uses the event loop's rounded
+/// clock increment and thus the same per-round debit for concurrent work.
+fn advance_rounds(
+    now: &mut f64,
+    duration: f64,
+    max_rounds: usize,
+    bound: f64,
+    concurrent: &mut [(f64, &mut f64)],
+    retires: impl Fn(f64) -> bool,
+) -> usize {
+    let mut skipped = 0;
+    while skipped < max_rounds {
+        let clock = RoundProgress::new(*now, duration);
+        let dt = clock.next - *now;
+        if clock.next + 1e-9 >= bound || !retires(dt) {
+            break;
+        }
+        let mut count = (max_rounds - skipped).min(clock.limit);
+        for (rate, work) in concurrent.iter() {
+            count = count.min(RoundProgress::new(**work, -(*rate * dt)).limit);
+        }
+        // Remaining work decreases while the clock increases. Bounding a
+        // finish by segment start + final work/rate covers every prefix.
+        while count > 0 {
+            let end = clock.after(count);
+            if end + 1e-9 < bound
+                && (end + duration).is_finite()
+                && concurrent.iter().all(|(rate, work)| {
+                    let left = RoundProgress::new(**work, -(*rate * dt)).after(count);
+                    *now + left / rate > end + 1e-12
+                })
+            {
+                break;
+            }
+            count /= 2;
+        }
+        if count == 0 {
+            break;
+        }
+        for (rate, work) in concurrent.iter_mut() {
+            **work = RoundProgress::new(**work, -(*rate * dt)).after(count);
+        }
+        *now = clock.after(count);
+        skipped += count;
+    }
+    skipped
+}
+
 fn simulate_work_inner(
     work: &[DemandSlice],
     pool: &[Capacity],
@@ -976,7 +1079,6 @@ fn simulate_work_inner(
                 }
             } else if rates[i] > 0. {
                 any_running = true;
-                next_non_chunk = next_non_chunk.min(now + remaining[i] / rates[i]);
             }
         }
         if !any_running && !has_future_node {
@@ -997,7 +1099,7 @@ fn simulate_work_inner(
         {
             next_non_chunk = next_non_chunk.min(target_horizon);
         }
-        // Proven-equivalent O(1) full-round fast-forward: fires ONLY when one ordered/chunked
+        // Full-round fast-forward applies only when one ordered/chunked
         // slice repeats bit-identical full rounds (including original request parallelism cap
         // and full per-host shape), leaves >= 1 item in the current ordered run whenever a
         // subsequent heterogeneous run follows, has no other slice able to contend for freed
@@ -1008,7 +1110,13 @@ fn simulate_work_inner(
             && next_chunk + 1e-9 < next_non_chunk
         {
             let ci = active_chunked_slices[0];
-            let dt_round = next_chunk - now;
+            // Repeat the earliest finish, including the original division.
+            // Even unequal ratios may retire together, which is checked
+            // against the actual rounded dt at each segment below.
+            let duration = active_chunks[ci]
+                .iter()
+                .map(|c| c.rem_core_secs / c.threads.max(1) as f64)
+                .fold(f64::INFINITY, f64::min);
             let contending_queued = (0..n).any(|m| {
                 if m == ci
                     || remaining[m] <= 0.
@@ -1033,13 +1141,11 @@ fn simulate_work_inner(
                         || unassigned_items[m] > 0
                 }
             });
-            let all_full_same_dt = dt_round > 1e-9
-                && active_chunks[ci].iter().all(|c| {
-                    c.unit_core_secs > 0.
-                        && (c.rem_core_secs - c.items as f64 * c.unit_core_secs).abs() < 1e-9
-                        && ((c.rem_core_secs / c.threads.max(1) as f64) - dt_round).abs() < 1e-9
-                });
-            if !contending_queued && all_full_same_dt {
+            let all_full = active_chunks[ci].iter().all(|c| {
+                c.unit_core_secs > 0.
+                    && c.rem_core_secs.to_bits() == (c.items as f64 * c.unit_core_secs).to_bits()
+            });
+            if !contending_queued && all_full {
                 let round_items: usize = active_chunks[ci].iter().map(|c| c.items).sum();
                 let available_identical_items = if is_ordered_slice[ci] {
                     ordered_queue[ci]
@@ -1049,7 +1155,6 @@ fn simulate_work_inner(
                             active_chunks[ci].iter().all(|c| {
                                 c.items == 1
                                     && c.item_par == head_par
-                                    && (c.unit_core_secs - head.core_secs).abs() < 1e-9
                                     && c.mem_mb == head.mem_need_for_host(pool[c.host].worker_id)
                                     && c.orig_run_idx.is_some_and(|orig_idx| {
                                         active_work[ci].ordered_runs[orig_idx].same_shape(head)
@@ -1078,14 +1183,25 @@ fn simulate_work_inner(
                     } else {
                         available_identical_items / round_items
                     };
-                    let max_by_event = if bound.is_finite() {
-                        ((bound - next_chunk).max(0.) / dt_round).floor() as usize
-                    } else {
-                        max_by_items
-                    };
-                    let extra_rounds = max_by_items.min(max_by_event);
+                    let mut concurrent: Vec<_> = remaining
+                        .iter_mut()
+                        .enumerate()
+                        .filter(|(i, _)| *i != ci && rates[*i] > 0.)
+                        .map(|(i, r)| (rates[i], r))
+                        .collect();
+                    let extra_rounds = advance_rounds(
+                        &mut now,
+                        duration,
+                        max_by_items,
+                        bound,
+                        &mut concurrent,
+                        |dt| {
+                            active_chunks[ci]
+                                .iter()
+                                .all(|c| c.rem_core_secs - c.threads as f64 * dt <= 1e-9)
+                        },
+                    );
                     if extra_rounds > 0 {
-                        let extra_dt = extra_rounds as f64 * dt_round;
                         let consumed = extra_rounds * round_items;
                         if is_ordered_slice[ci] {
                             let (_, head_mut) = ordered_queue[ci].front_mut().unwrap();
@@ -1096,22 +1212,31 @@ fn simulate_work_inner(
                         } else {
                             unassigned_items[ci] -= consumed;
                         }
-                        for i in 0..n {
-                            if active_chunks[i].is_empty() && rates[i] > 0. {
-                                remaining[i] = (remaining[i] - rates[i] * extra_dt).max(0.);
-                            }
-                        }
                         fast_forward_rounds += extra_rounds;
-                        now += extra_dt;
-                        next_chunk += extra_dt;
+                        next_chunk = now + duration;
                     }
                 }
+            }
+        }
+        // Re-evaluate finishes from the exact state, as at every ordinary event.
+        for i in 0..n {
+            if active_chunks[i].is_empty() && rates[i] > 0. {
+                next_non_chunk = next_non_chunk.min(now + remaining[i] / rates[i]);
             }
         }
         let next = next_non_chunk.min(next_chunk);
         if !next.is_finite() {
             break;
         }
+        // At very large clocks a sub-ULP residual may round its finish
+        // back to now. If nothing can retire, another event would repeat
+        // this state forever. Leave the work unfinished, as for a blocked pool.
+        let stalled = next <= now
+            && next_non_chunk > now + 1e-12
+            && !active_chunks
+                .iter()
+                .flatten()
+                .any(|c| c.rem_core_secs <= 1e-9);
         let dt = (next - now).max(0.);
         for i in 0..n {
             if is_ordered_slice[i] {
@@ -1172,6 +1297,11 @@ fn simulate_work_inner(
                     }
                 }
             }
+        }
+        if stalled {
+            // Recompute the outstanding queue and active work above even
+            // if the immediately preceding event skipped whole rounds.
+            break;
         }
         now = next;
     }

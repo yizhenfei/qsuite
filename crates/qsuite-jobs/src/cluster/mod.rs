@@ -336,6 +336,8 @@ impl Drop for ManifestPin {
 }
 
 pub(crate) struct WorkerCluster {
+    #[cfg(test)]
+    pub(crate) scaling_time: Mutex<Option<std::time::Instant>>,
     scheduler: Mutex<ComputeScheduler>,
     market_pin_coord: Mutex<()>,
     pinned_manifests: Mutex<HashMap<String, usize>>,
@@ -399,6 +401,8 @@ impl WorkerCluster {
         let scheduler = ComputeScheduler::load(&pool)?;
         let registry = WorkerRegistry::load(&pool)?;
         Ok(Arc::new(Self {
+            #[cfg(test)]
+            scaling_time: Mutex::default(),
             scheduler: Mutex::new(scheduler),
             market_pin_coord: Mutex::default(),
             pinned_manifests: Mutex::default(),
