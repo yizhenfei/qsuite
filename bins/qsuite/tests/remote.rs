@@ -1536,6 +1536,12 @@ fn combine_overrides_file_at_prefix_dry_run_and_aliases() {
 #[test]
 fn help_enums_limits_backtest_report_group_and_factor_set_flags() {
     let m = Mock::new();
+    let create_help = m.cli("factor-set create --help").output().unwrap();
+    assert!(
+        String::from_utf8(create_help.stdout)
+            .unwrap()
+            .contains("exactly one of --factors and --spec")
+    );
     let help = String::from_utf8(m.cli("factor list --help").output().unwrap().stdout).unwrap();
     assert!(help.contains("rank_ic_10d"), "{help}");
     assert!(help.contains("top5_ir_10d"), "{help}");
@@ -1608,6 +1614,8 @@ fn help_enums_limits_backtest_report_group_and_factor_set_flags() {
         )],
     );
     assert!(fs_body[0].get("include_composites").is_none());
+    assert!(fs_body[0].get("factor_ids").is_none());
+    assert_eq!(fs_body[0]["spec"]["exact_orthogonal"], true);
     assert!(fs_body[0]["spec"].get("include_composites").is_none());
     assert_eq!(fs_body[0]["spec"]["exclude_set_ids"], json!([3, 4]));
     assert_eq!(fs_body[0]["spec"]["sort_by"], "top5_ir_10d");
@@ -1696,6 +1704,10 @@ fn help_enums_limits_backtest_report_group_and_factor_set_flags() {
         )],
     );
     assert!(fs_inc[0].get("include_composites").is_none());
+    assert_eq!(
+        fs_inc[0],
+        json!({"name":"m","factor_ids":[1,2],"description":"","tags":[]})
+    );
 
     let bad_exc = m
         .cli("factor-set create --study s --name m --spec {} --exclude-set 0")

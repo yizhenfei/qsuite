@@ -1386,12 +1386,13 @@ pub enum FactorSet {
     Create {
         #[arg(long)]
         name: String,
+        /// Save a fixed list of factor IDs (comma-separated). Choose exactly one of --factors and --spec.
         #[arg(long, value_delimiter = ',', conflicts_with = "spec")]
         factors: Vec<i64>,
         /// Filter spec JSON or @path.json (@- for stdin). When study.fee_bps > 0, omit round_trip_cost_bps (defaults to 0.0 to avoid double-counting fees); passing 35.0 explicitly adds extra post-hoc cost on top of net returns.
         #[arg(long, conflicts_with = "factors")]
         spec: Option<String>,
-        /// Exclude all members of the specified existing factor set IDs (comma-separated)
+        /// Exclude all members of existing factor sets (comma-separated IDs). Requires --spec.
         #[arg(long, value_delimiter = ',')]
         exclude_set: Vec<i64>,
         /// Return immediately with task_id and set id instead of waiting for orthogonal build
