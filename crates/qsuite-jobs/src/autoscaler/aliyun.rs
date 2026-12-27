@@ -357,6 +357,7 @@ impl AliyunEcsClient {
 
     pub fn describe_managed_instances(&self, op_id: Option<&str>) -> Result<Vec<CloudInstance>> {
         let mut instances = Vec::new();
+        let mut expected_total: Option<u64> = None;
         for page in 1.. {
             let page = page.to_string();
             let mut params = self.tags().to_vec();
@@ -372,18 +373,28 @@ impl AliyunEcsClient {
             let rows = body["Instances"]["Instance"]
                 .as_array()
                 .ok_or(AliyunError::Invalid("ECS 缺少实例列表"))?;
-            for row in rows {
-                instances.push(CloudInstance::parse(row)?);
-            }
             let total = body["TotalCount"]
                 .as_u64()
                 .ok_or(AliyunError::Invalid("ECS 缺少实例总数"))?;
+            if let Some(first_total) = expected_total {
+                if total != first_total {
+                    return Err(AliyunError::Invalid("ECS 分页总数变化，快照不完整"));
+                }
+            } else {
+                expected_total = Some(total);
+            }
+            for row in rows {
+                instances.push(CloudInstance::parse(row)?);
+            }
             if instances.len() as u64 >= total {
                 break;
             }
             if rows.is_empty() {
                 return Err(AliyunError::Invalid("ECS 实例列表分页不完整"));
             }
+        }
+        if expected_total.is_some_and(|total| instances.len() as u64 != total) {
+            return Err(AliyunError::Invalid("ECS 实例列表总数与实际返回不符"));
         }
         let mut ids = std::collections::HashSet::new();
         if instances.iter().any(|i| !ids.insert(&i.instance_id)) {
