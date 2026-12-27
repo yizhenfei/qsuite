@@ -167,7 +167,7 @@ flowchart TB
    - `add(x, 0) -> x`、`sub(x, 0) -> x`、`mul(x, 1) -> x`、`safe_div(x, 1) -> x`；
    - 直接丢弃恒等/退化表达式：`sub(x, x)`、`safe_div(x, x)`、`gt(x, x)`、`lt(x, x)`、`where(c, x, x)`。
 2. **三重哈希拦截**：调用 `qsuite-factor::check_factor_for_market` 获取 `canonical_hash`、`rank_equiv_hash` 与 `skeleton_hash`：
-   - **跨代已见缓存**：维护有界 `seen_canonical_hashes` / `seen_rank_equiv_hashes`（配合靶场既有 `accepted` / `rejected` 的 `canonical_hash` 预热），命中则直接计入 `dedup_skipped_count` 并跳过求值，零算力浪费；
+   - **跨代已见缓存**分别保留最先写入的 50,000 个不同规范哈希和排名等价哈希，达到上限后不再加入新值。只有规范哈希预载靶场历史。变异、交叉和随机生成的候选命中任一集合即跳过。完整种子允许化简后重复，接纳时仍按上限写入两个集合。跨代保留的精英可再次进入种群。
    - **同代骨架配额**：单代内同一 `skeleton_hash` 最多保留 `max_per_skeleton`（默认 **`2`**）个个体，防止种群被“同一公式骨架 + 不同窗口”迅速占满而丧失多样性。
 
 ### 2.5 确定性可复现
@@ -562,7 +562,9 @@ pub struct EvalGpBatchOutput {
 
 ### 5.3 断点续跑、算力预测、计费与可观测性
 
-- **断点续跑（`task_checkpoints`）**：每代结束时在短 `write_tx` 内同步更新 `gp_generation_stats`、`gp_mining_runs` 汇总计数与 `task_checkpoints.cursor_json`（包含当前已完成代次、`rng_seed` + 已消费步数 / serialized `ChaCha8Rng`、当前种群表达式与 `ancestors`、Hall-of-Fame 列表及有界 `seen_canonical_hashes`）。支持优雅 `pause` / `resume` 及 `qsuited` 重启零丢失续跑。
+- 为支持**断点续跑**，每代结束时保存 `gp_generation_stats`、`gp_mining_runs` 汇总和 `task_checkpoints.cursor_json`。游标保留已完成代次、随机数种子和位置、待求值种群及祖先、精英与去重集合。首次求值前暂停或排空也可保存已生成的初始种群，此时 `generation=0`。检查点提交序号 `commit_seq` 从 1 开始，游标更新时递增，沿用已绑定的行情快照。
+- **恢复检查**先校验快照与产物引用，再核对 GP 状态、种子和已提交进度。旧库的零序号仅接受尚无求值及代际结果的合法 GP 初始种群，按原游标继续。仅完成首次行情绑定的输入游标须有正序号且与该任务配置相符。损坏、过期或任务类型不符的记录按恢复失败处理。
+- **零代种群与去重集合**在首次派发求值前核对。两个集合各自严格递增且不超过 50,000 项。`seen_rank_equiv_hashes` 必须与按种群接纳顺序取最先 50,000 个不同排名等价哈希后再排序的结果一致。`seen_canonical_hashes` 未满时须包含每个个体的规范哈希，已满时允许缺少后到的值。该检查不重建历史预载内容，也不推断随机数位置。后续代的集合还包含此前各代的值。
 - **`SupplyForecast` 算力需求预测**：演化阶段经 `SupplyGuard` 按 `(task_id, run_epoch, ComputeKind::EvalGpBatch)` 实时上报剩余 `(generations_total - generations_completed) * expected_evals_per_gen` 工作量及并行上限；进入准入阶段后切换为 `EvalCandidates` / `CurateScreen` / `ExactDedup`；任务结束、取消或 `Drop` 自动归零。
 - **真实核秒记账**：所有计算请求（含快筛、粗筛、`evo_val` 检验、窗口探测与 Gate 1/2）均仅在调度器返回有效回执后调用 `add_task_core_secs_in` 累加，预测值绝不入账。
 - **任务阶段与等待原因**：
