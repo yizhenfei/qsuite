@@ -10,6 +10,10 @@ use qsuite_worker_proto::{ComputeKind, GruBackendCapability, WorkerTargetAbi};
 use serde::Serialize;
 use std::collections::BTreeMap;
 
+#[cfg(test)]
+#[path = "precision_tests.rs"]
+mod precision_tests;
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct SpecLaunchPlan {
     pub instance_type: String,

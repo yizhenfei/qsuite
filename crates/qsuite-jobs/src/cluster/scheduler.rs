@@ -3455,7 +3455,10 @@ impl WorkerCluster {
         let scheduler = self.scheduler.lock().unwrap();
         let nodes = self.nodes.lock().unwrap();
         let local = self.local_enabled();
-        let demand = scheduler.snapshot(&nodes, local, Instant::now());
+        let now = Instant::now();
+        #[cfg(test)]
+        let now = self.scaling_time.lock().unwrap().unwrap_or(now);
+        let demand = scheduler.snapshot(&nodes, local, now);
         let worker = *self.worker.lock().unwrap();
         let boot = (local
             && !self.local_failed.load(Ordering::Acquire)
