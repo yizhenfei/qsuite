@@ -14,7 +14,9 @@ use crate::manifest::{manifest_id_of_bytes, normalize_manifest_id};
 use crate::store::{
     MarketLock, daily_manifest, sync_dir, verify_path_integrity_with_check, write_manifest_atomic,
 };
-use crate::{DataStore, LOCK_FILE, LOGS_DIR, Manifest, RAW_DIR, STAGING_DIR, StoreError};
+use crate::{
+    DataStore, LOCK_FILE, LOGS_DIR, MANIFEST_FILE, Manifest, RAW_DIR, STAGING_DIR, StoreError,
+};
 
 const HISTORY_DIR: &str = "manifest.history";
 const ARCHIVE_TIMESTAMP_FORMAT: &str = "%Y%m%dT%H%M%S%.9fZ";
@@ -937,6 +939,9 @@ struct GcPlan {
 
 impl GcPlan {
     fn apply(self, min_age: Duration, now: SystemTime) -> Result<MarketGcSummary, StoreError> {
+        if let Some(history) = &self.history {
+            require_own_history(history)?;
+        }
         let mut applied = MarketGcSummary {
             retained_reasons: self.summary.retained_reasons,
             warnings: self.summary.warnings,
@@ -1037,6 +1042,12 @@ impl GcPlan {
                     applied.retain("within_min_age", meta.len());
                     continue;
                 }
+                // An independent publisher may adopt an existing file without
+                // changing its identity. Its lock is distinct from ours.
+                if has_marked_parent(&self.root, rel)? {
+                    applied.retain("nested_store", meta.len());
+                    continue;
+                }
                 match fs::remove_file(path) {
                     Ok(()) => applied.parquet_orphans.add(ident.len),
                     Err(err) if err.kind() == ErrorKind::NotFound => {}
@@ -1069,6 +1080,12 @@ impl GcPlan {
                     .is_ok_and(|age| age >= min_age)
                 {
                     applied.retain("within_min_age", meta.len());
+                    continue;
+                }
+                if has_marked_parent(&self.root, rel)?
+                    || staging_contains_store(path, UNINTERRUPTIBLE)?
+                {
+                    applied.retain("nested_store", meta.len());
                     continue;
                 }
                 match fs::remove_dir_all(path) {
@@ -1118,6 +1135,7 @@ fn collect_gc(
     let mut migrations = Vec::new();
 
     if history_exists(&history)? {
+        require_own_history(&history)?;
         let (ordered, duplicates) = history_snapshots(&history, &mut summary, check)?;
         for (dup_path, dup_meta) in duplicates {
             check()?;
@@ -1190,6 +1208,9 @@ fn collect_gc(
     let mut directories = vec![store.root().to_path_buf()];
     while let Some(dir) = directories.pop() {
         check()?;
+        if dir != store.root() && has_store_marker(&dir)? {
+            continue;
+        }
         for entry in fs::read_dir(&dir)? {
             check()?;
             let entry = entry?;
@@ -1208,7 +1229,7 @@ fn collect_gc(
                 if dir == store.root()
                     && matches!(
                         entry.file_name().to_str(),
-                        Some(HISTORY_DIR | STAGING_DIR | RAW_DIR | LOGS_DIR)
+                        Some(HISTORY_DIR | STAGING_DIR | RAW_DIR | LOGS_DIR | "crypto")
                     )
                 {
                     continue;
@@ -1268,6 +1289,62 @@ fn collect_gc(
     })
 }
 
+// Another store owns its entire subtree, including files absent from its current
+// manifest. Never open the manifest or take its lock to decide ownership.
+fn has_store_marker(dir: &Path) -> Result<bool, StoreError> {
+    if optional_metadata(dir)?.is_none_or(|meta| !meta.is_dir()) {
+        return Ok(true);
+    }
+    for marker in [MANIFEST_FILE, LOCK_FILE, HISTORY_DIR] {
+        if optional_metadata(&dir.join(marker))?.is_some() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+// Skipping an ambiguous history directory would lose its retained references.
+fn require_own_history(history: &Path) -> Result<(), StoreError> {
+    if has_store_marker(history)? {
+        return Err(StoreError::InvariantViolation(format!(
+            "ambiguous market history ownership: {}",
+            history.display()
+        )));
+    }
+    Ok(())
+}
+
+fn has_marked_parent(root: &Path, relative: &Path) -> Result<bool, StoreError> {
+    let mut dir = root.to_path_buf();
+    for part in relative.parent().into_iter().flatten() {
+        dir.push(part);
+        if has_store_marker(&dir)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+// Staging is removed as a whole. A nested store anywhere below a stale run
+// protects that run, even when its own directory timestamp is old.
+fn staging_contains_store(path: &Path, check: Check<'_>) -> Result<bool, StoreError> {
+    let mut dirs = vec![path.to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        check()?;
+        if has_store_marker(&dir)? {
+            return Ok(true);
+        }
+        for entry in fs::read_dir(dir)? {
+            check()?;
+            let entry = entry?;
+            if entry.file_type()?.is_dir() {
+                dirs.push(entry.path());
+            }
+        }
+    }
+    Ok(false)
+}
+
 fn stale_staging_dirs(
     store: &DataStore,
     references: &References,
@@ -1278,7 +1355,9 @@ fn stale_staging_dirs(
 ) -> Result<Vec<(PathBuf, FileIdentity)>, StoreError> {
     let mut stale = Vec::new();
     let staging = store.staging_dir();
-    if optional_metadata(&staging)?.is_some_and(|meta| meta.is_dir()) {
+    if optional_metadata(&staging)?.is_some_and(|meta| meta.is_dir())
+        && !has_store_marker(&staging)?
+    {
         for entry in fs::read_dir(staging)? {
             check()?;
             let entry = entry?;
@@ -1312,6 +1391,9 @@ fn stale_staging_dirs(
             }
             if now.duration_since(mtime).is_ok_and(|age| age < min_age) {
                 summary.retain("within_min_age", meta.len());
+                continue;
+            }
+            if staging_contains_store(&path, check)? {
                 continue;
             }
             let ident = FileIdentity::from_meta(&meta)?;
