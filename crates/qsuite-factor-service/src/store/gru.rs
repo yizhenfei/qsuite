@@ -24,6 +24,22 @@ const ACCEPTED_IDS_STUDY: &str =
     "SELECT factor_id FROM study_factors WHERE study_id=? AND status='accepted' ORDER BY factor_id";
 const ACCEPTED_IDS_RANGE_FOR_HORIZON: &str = "SELECT rf.factor_id FROM mining_arena_factors rf JOIN mining_arenas ma ON ma.id=rf.arena_id JOIN factor_evals e ON e.id=rf.eval_id WHERE rf.arena_id=?1 AND e.ic_horizon=COALESCE(?2, ma.ic_horizon) AND rf.status='accepted' ORDER BY rf.factor_id";
 
+/// Single-use, unforgeable capability token proving that a cross-horizon GRU eval was
+/// archived in the current transaction without modifying the protected primary-horizon
+/// `mining_arena_factors` row.
+///
+/// Private fields, intentionally neither `Clone` nor `Copy`, and constructible only by
+/// `FactorService::create_gru_factor_with_prepared_fp_and_horizon_check_in`.
+#[derive(Debug)]
+pub struct ArchivedGruEvalProof {
+    run_id: i64,
+    trial_index: usize,
+    arena_id: i64,
+    factor_id: i64,
+    eval_id: i64,
+    ic_horizon: i32,
+}
+
 fn combine_study(tx: &Connection, id: i64, seq: Option<i32>) -> Result<StudyRecord> {
     let study = load_study(tx, Some(id))?;
     require_phase(&study, PhaseKind::FactorCombine)?;
@@ -127,12 +143,14 @@ impl FactorService {
         input: CreateGruFactorInput<'_>,
         prepared_fp_sha256: Option<&str>,
     ) -> Result<(FactorRecord, i64)> {
-        let (factor, eval_id, _) = Self::create_gru_factor_with_prepared_fp_and_horizon_check_in(
-            tx,
-            input,
-            prepared_fp_sha256,
-            true,
-        )?;
+        let (factor, eval_id, _, _) =
+            Self::create_gru_factor_with_prepared_fp_and_horizon_check_in(
+                tx,
+                input,
+                prepared_fp_sha256,
+                true,
+                None,
+            )?;
         Ok((factor, eval_id))
     }
 
@@ -141,7 +159,8 @@ impl FactorService {
         input: CreateGruFactorInput<'_>,
         prepared_fp_sha256: Option<&str>,
         enforce_arena_ic_horizon: bool,
-    ) -> Result<(FactorRecord, i64, bool)> {
+        mining_trial: Option<(i64, usize)>,
+    ) -> Result<(FactorRecord, i64, bool, Option<ArchivedGruEvalProof>)> {
         validate_sha256(input.model_blob_sha256).map_err(|e| InvalidInput(e.to_string()))?;
         input
             .gru_config
@@ -274,7 +293,27 @@ impl FactorService {
                         .map_err(|e| InvalidInput(format!("invalid arena end_date: {e}")))?;
                     register::tighten_non_null_watermark_in(tx, id, arena_end)?;
                 }
-                Ok((arena_record(tx, arena_id, id)?, eval_id, member_updated))
+                let archive_proof =
+                    if !member_updated && let Some((run_id, trial_index)) = mining_trial {
+                        let ic_horizon = i32::try_from(c.ic_horizon)
+                            .map_err(|_| InvalidInput("invalid ic_horizon".into()))?;
+                        Some(ArchivedGruEvalProof {
+                            run_id,
+                            trial_index,
+                            arena_id,
+                            factor_id: id,
+                            eval_id,
+                            ic_horizon,
+                        })
+                    } else {
+                        None
+                    };
+                Ok((
+                    arena_record(tx, arena_id, id)?,
+                    eval_id,
+                    member_updated,
+                    archive_proof,
+                ))
             }
             (None, Some(study_id)) => {
                 let study = combine_study(tx, study_id, input.segment_seq)?;
@@ -377,7 +416,7 @@ impl FactorService {
                 if let (Some(fp), Some(sha)) = (input.fingerprint, prepared_fp_sha256) {
                     Self::write_prepared_fingerprints_in(tx, &[(id, fp, sha)])?;
                 }
-                Ok((record(tx, sid, id)?, eval_id, true))
+                Ok((record(tx, sid, id)?, eval_id, true, None))
             }
             _ => Err(InvalidInput(
                 "GRU factor must specify either mining_arena_id or study_id (mutually exclusive)"
@@ -695,13 +734,21 @@ impl FactorService {
         tx: &Transaction<'_>,
         input: CreateGruMiningAttemptInput<'_>,
     ) -> Result<GruMiningAttemptRecord> {
-        Self::record_gru_mining_attempt_with_archived_eval_in(tx, input, None)
+        Self::record_gru_mining_attempt_core_in(tx, input, None)
     }
 
     pub fn record_gru_mining_attempt_with_archived_eval_in(
         tx: &Transaction<'_>,
         input: CreateGruMiningAttemptInput<'_>,
-        archived_eval_id: Option<i64>,
+        proof: ArchivedGruEvalProof,
+    ) -> Result<GruMiningAttemptRecord> {
+        Self::record_gru_mining_attempt_core_in(tx, input, Some(proof))
+    }
+
+    fn record_gru_mining_attempt_core_in(
+        tx: &Transaction<'_>,
+        input: CreateGruMiningAttemptInput<'_>,
+        proof: Option<ArchivedGruEvalProof>,
     ) -> Result<GruMiningAttemptRecord> {
         let accepted = input.outcome == GruMiningOutcome::Accepted;
         const CHECK_ACCEPTED: &str =
@@ -725,14 +772,14 @@ impl FactorService {
              JOIN mining_arena_factors af
                ON af.arena_id = r.mining_arena_id AND af.factor_id = f.id
              JOIN factor_evals e_cur ON e_cur.id = af.eval_id
-             JOIN factor_evals e_arch ON e_arch.id = ?4
-             WHERE f.id = ?2
-               AND f.expr_hash = ?3
+             JOIN factor_evals e_arch ON e_arch.id = ?5
+             WHERE r.mining_arena_id = ?2
+               AND f.id = ?3
+               AND f.expr_hash = ?4
                AND f.kind = 'gru'
-               AND r.mining_arena_id IS NOT NULL
                AND e_cur.ic_horizon = ma.ic_horizon
                AND e_arch.factor_id = f.id
-               AND e_arch.ic_horizon = ?5
+               AND e_arch.ic_horizon = ?6
                AND e_arch.ic_horizon != ma.ic_horizon
                AND e_arch.market = ma.market
                AND e_arch.bar_interval = ma.bar_interval
@@ -750,32 +797,40 @@ impl FactorService {
                AND strftime('%s', e_arch.evaluated_at)
                    >= strftime('%s', COALESCE(t.started_at, t.created_at))";
         if accepted {
-            let valid = if let Some(eval_id) = archived_eval_id {
-                let run_ic_horizon = tx
-                    .query_row(
-                        "SELECT config_toml FROM gru_mining_runs WHERE task_id = ?1",
-                        [input.run_id],
-                        |r| r.get::<_, String>(0),
-                    )
-                    .optional()?
-                    .and_then(|raw| toml::from_str::<toml::Value>(&raw).ok())
-                    .map(|v| {
-                        v.get("eval")
-                            .and_then(|e| e.get("ic_horizon"))
-                            .and_then(toml::Value::as_integer)
-                            .unwrap_or(1)
-                    })
-                    .filter(|h| (1..=60).contains(h));
-                if let Some(run_horizon) = run_ic_horizon {
-                    tx.prepare(CHECK_ACCEPTED_ARCHIVE_ONLY)?.exists(params![
-                        input.run_id,
-                        input.factor_id,
-                        input.spec_hash,
-                        eval_id,
-                        run_horizon,
-                    ])?
-                } else {
+            let valid = if let Some(proof) = proof {
+                if proof.run_id != input.run_id
+                    || proof.trial_index != input.trial_index
+                    || input.factor_id != Some(proof.factor_id)
+                {
                     false
+                } else {
+                    let run_ic_horizon = tx
+                        .query_row(
+                            "SELECT config_toml FROM gru_mining_runs WHERE task_id = ?1",
+                            [input.run_id],
+                            |r| r.get::<_, String>(0),
+                        )
+                        .optional()?
+                        .and_then(|raw| toml::from_str::<toml::Value>(&raw).ok())
+                        .map(|v| {
+                            v.get("eval")
+                                .and_then(|e| e.get("ic_horizon"))
+                                .and_then(toml::Value::as_integer)
+                                .unwrap_or(1)
+                        })
+                        .filter(|h| (1..=60).contains(h));
+                    if run_ic_horizon == Some(i64::from(proof.ic_horizon)) {
+                        tx.prepare(CHECK_ACCEPTED_ARCHIVE_ONLY)?.exists(params![
+                            input.run_id,
+                            proof.arena_id,
+                            proof.factor_id,
+                            input.spec_hash,
+                            proof.eval_id,
+                            i64::from(proof.ic_horizon),
+                        ])?
+                    } else {
+                        false
+                    }
                 }
             } else {
                 tx.prepare(CHECK_ACCEPTED)?.exists(params![

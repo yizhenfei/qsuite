@@ -477,7 +477,7 @@ fn suppressed_late_5d_llm_and_gru_writes_preserve_primary_1d_member_and_global_w
     let mut gru_5d_rep = sample_report("gru_late_hash", 5);
     gru_5d_rep.config.end_date = "2023-11-20".parse().unwrap();
     gru_5d_rep.config.data_latest_date = gru_5d_rep.config.end_date;
-    let (_, _, gru_member_updated) = store
+    let (_, _, gru_member_updated, gru_proof) = store
         .write_tx(|tx| {
             FactorService::create_gru_factor_with_prepared_fp_and_horizon_check_in(
                 tx,
@@ -501,10 +501,12 @@ fn suppressed_late_5d_llm_and_gru_writes_preserve_primary_1d_member_and_global_w
                 },
                 None,
                 false,
+                None,
             )
         })
         .unwrap();
     assert!(!gru_member_updated);
+    assert!(gru_proof.is_none());
     assert_eq!(
         store
             .get_factor_in_arena(arena_early.id, &gru_f.id.to_string())
@@ -739,7 +741,7 @@ fn legacy_5d_first_member_admission_without_existing_1d_member_tightens_watermar
     let mut gru_5d_rep = sample_report("gru_q4_hash", 5);
     gru_5d_rep.config.end_date = "2023-11-20".parse().unwrap();
     gru_5d_rep.config.data_latest_date = gru_5d_rep.config.end_date;
-    let (_, _, gru_updated) = store
+    let (_, _, gru_updated, gru_q4_proof) = store
         .write_tx(|tx| {
             FactorService::create_gru_factor_with_prepared_fp_and_horizon_check_in(
                 tx,
@@ -763,10 +765,12 @@ fn legacy_5d_first_member_admission_without_existing_1d_member_tightens_watermar
                 },
                 None,
                 false,
+                None,
             )
         })
         .unwrap();
     assert!(gru_updated);
+    assert!(gru_q4_proof.is_none());
     assert_eq!(
         store
             .get_factor_in_arena(arena_early.id, &gru_f.id.to_string())
@@ -786,11 +790,13 @@ fn legacy_5d_first_member_admission_without_existing_1d_member_tightens_watermar
 }
 
 #[test]
-fn gru_check_accepted_rejects_cross_arena_old_same_arena_and_missing_eval_while_allowing_fresh_archive_only()
+fn gru_check_accepted_proof_blocks_cross_arena_other_run_and_direct_calls_at_same_and_later_seconds()
  {
     let tmp = TempDir::new("gru-check-accepted");
     let store = FactorService::open_pool_default(tmp.0.join("factors.db")).unwrap();
 
+    // Arena A and Arena B share the EXACT same contract (window/universe/benchmark/fee/etc.)
+    // so only capability-proof binding (arena_id + run_id) distinguishes their archive-only proofs!
     let arena_a = store
         .create_mining_arena(CreateMiningArenaInput {
             market: "cn_a",
@@ -814,7 +820,7 @@ fn gru_check_accepted_rejects_cross_arena_old_same_arena_and_missing_eval_while_
             market: "cn_a",
             bar_interval: "1d",
             fee_bps: 0.0,
-            name: "arena_b_5d",
+            name: "arena_b_identical_contract_1d",
             description: "",
             universe: "all-stock",
             benchmark: "000300.SH",
@@ -822,20 +828,20 @@ fn gru_check_accepted_rejects_cross_arena_old_same_arena_and_missing_eval_while_
             neutralize: "sector",
             exec_price: "open",
             start_date: "2020-01-02",
-            end_date: "2025-12-31",
-            ic_horizon: Some(5),
+            end_date: "2023-11-20",
+            ic_horizon: Some(1),
             ..Default::default()
         })
         .unwrap();
 
     // 1. Same GRU model passes on Arena A (1d), then set to rejected in Arena A;
-    //    also passes on Arena B (5d).
+    //    also bound on Arena B (1d) so Arena B can mint archive-only 5d proofs.
     let gru_cfg = GruTrainConfig::default();
     let blob_sha = "e".repeat(64);
     let spec_hash = "gru_check_accepted_spec_001";
-    let mut rep_a_1d = sample_report(spec_hash, 1);
-    rep_a_1d.config.end_date = "2023-11-20".parse().unwrap();
-    rep_a_1d.config.data_latest_date = rep_a_1d.config.end_date;
+    let mut rep_1d = sample_report(spec_hash, 1);
+    rep_1d.config.end_date = "2023-11-20".parse().unwrap();
+    rep_1d.config.data_latest_date = rep_1d.config.end_date;
     let (gru_f, _) = store
         .create_gru_factor(CreateGruFactorInput {
             name: Some("gru_chk"),
@@ -852,25 +858,11 @@ fn gru_check_accepted_rejects_cross_arena_old_same_arena_and_missing_eval_while_
             extra_factors: &[],
             folds: &[],
             oos_predicted_cells: 10,
-            report: &rep_a_1d,
+            report: &rep_1d,
             fingerprint: None,
         })
         .unwrap();
-    store
-        .write_tx(|tx| {
-            tx.execute(
-                "UPDATE mining_arena_factors SET status = 'rejected' WHERE arena_id = ?1 AND factor_id = ?2",
-                [arena_a.id, gru_f.id],
-            )?;
-            Ok(())
-        })
-        .unwrap();
-
-    let mut rep_b_5d = sample_report(spec_hash, 5);
-    rep_b_5d.eval_config_hash = "eval-arena-b-5d".to_owned();
-    rep_b_5d.config.end_date = "2025-12-31".parse().unwrap();
-    rep_b_5d.config.data_latest_date = rep_b_5d.config.end_date;
-    let (_, arena_b_5d_eval_id) = store
+    let _ = store
         .create_gru_factor(CreateGruFactorInput {
             name: None,
             description: None,
@@ -886,8 +878,17 @@ fn gru_check_accepted_rejects_cross_arena_old_same_arena_and_missing_eval_while_
             extra_factors: &[],
             folds: &[],
             oos_predicted_cells: 10,
-            report: &rep_b_5d,
+            report: &rep_1d,
             fingerprint: None,
+        })
+        .unwrap();
+    store
+        .write_tx(|tx| {
+            tx.execute(
+                "UPDATE mining_arena_factors SET status = 'rejected' WHERE arena_id = ?1 AND factor_id = ?2",
+                [arena_a.id, gru_f.id],
+            )?;
+            Ok(())
         })
         .unwrap();
 
@@ -898,171 +899,202 @@ fn gru_check_accepted_rejects_cross_arena_old_same_arena_and_missing_eval_while_
         assert!(store.list_gru_mining_attempts(run_id).unwrap().is_empty());
     };
 
-    // 2. Regression 1 (Cross-arena historical 5d eval — exact real-v39 DB repro):
-    //    New normal 1d GRU run on Arena A (running, no new eval written) calls
-    //    record_gru_mining_attempt_in AND with_archived_eval_in(Some(arena_b_5d_eval_id)).
-    let run_a_1d = store
-        .create_gru_mining_run(CreateGruMiningRunInput {
-            mining_arena_id: Some(arena_a.id),
-            study_id: None,
-            segment_seq: None,
-            trials_total: 1,
-            config_hash: "run_a_1d",
-            config_toml: "[eval]\nic_horizon = 1\n",
-        })
-        .unwrap()
-        .id;
-    store
-        .update_gru_mining_run(UpdateGruMiningRunInput {
-            run_id: run_a_1d,
-            status: GruMiningRunStatus::Running,
-            error_message: None,
-        })
-        .unwrap();
+    let make_running_run = |arena_id: i64, tag: &str, config_toml: &str| -> i64 {
+        let id = store
+            .create_gru_mining_run(CreateGruMiningRunInput {
+                mining_arena_id: Some(arena_id),
+                study_id: None,
+                segment_seq: None,
+                trials_total: 1,
+                config_hash: tag,
+                config_toml,
+            })
+            .unwrap()
+            .id;
+        store
+            .update_gru_mining_run(UpdateGruMiningRunInput {
+                run_id: id,
+                status: GruMiningRunStatus::Running,
+                error_message: None,
+            })
+            .unwrap();
+        id
+    };
 
-    let err_direct = store
-        .write_tx(|tx| {
-            FactorService::record_gru_mining_attempt_in(
-                tx,
-                CreateGruMiningAttemptInput {
-                    run_id: run_a_1d,
-                    trial_index: 0,
-                    factor_id: Some(gru_f.id),
-                    spec_hash,
-                    candidate_json: "{}",
-                    outcome: GruMiningOutcome::Accepted,
-                    diagnostic_json: "{}",
-                    elapsed_ms: 1,
-                },
-            )
-        })
-        .unwrap_err();
-    assert!(
-        matches!(err_direct, FactorServiceError::InvalidInput(ref m) if m.contains("invalid accepted GRU trial")),
-        "direct record_gru_mining_attempt_in must reject when only Arena B 5d eval exists: {err_direct:?}"
-    );
-    assert_run_untouched(run_a_1d);
-
-    let err_cross_arena_1d = store
-        .write_tx(|tx| {
-            FactorService::record_gru_mining_attempt_with_archived_eval_in(
-                tx,
-                CreateGruMiningAttemptInput {
-                    run_id: run_a_1d,
-                    trial_index: 0,
-                    factor_id: Some(gru_f.id),
-                    spec_hash,
-                    candidate_json: "{}",
-                    outcome: GruMiningOutcome::Accepted,
-                    diagnostic_json: "{}",
-                    elapsed_ms: 1,
-                },
-                Some(arena_b_5d_eval_id),
-            )
-        })
-        .unwrap_err();
-    assert!(matches!(
-        err_cross_arena_1d,
-        FactorServiceError::InvalidInput(ref m) if m.contains("invalid accepted GRU trial")
-    ));
-    assert_run_untouched(run_a_1d);
-
-    // Even a 5d run on Arena A must reject Arena B's cross-arena 5d eval!
-    let run_a_5d = store
-        .create_gru_mining_run(CreateGruMiningRunInput {
-            mining_arena_id: Some(arena_a.id),
-            study_id: None,
-            segment_seq: None,
-            trials_total: 1,
-            config_hash: "run_a_5d",
-            config_toml: "[eval]\nic_horizon = 5\n",
-        })
-        .unwrap()
-        .id;
-    store
-        .update_gru_mining_run(UpdateGruMiningRunInput {
-            run_id: run_a_5d,
-            status: GruMiningRunStatus::Running,
-            error_message: None,
-        })
-        .unwrap();
-    let err_cross_arena_5d = store
-        .write_tx(|tx| {
-            FactorService::record_gru_mining_attempt_with_archived_eval_in(
-                tx,
-                CreateGruMiningAttemptInput {
-                    run_id: run_a_5d,
-                    trial_index: 0,
-                    factor_id: Some(gru_f.id),
-                    spec_hash,
-                    candidate_json: "{}",
-                    outcome: GruMiningOutcome::Accepted,
-                    diagnostic_json: "{}",
-                    elapsed_ms: 1,
-                },
-                Some(arena_b_5d_eval_id),
-            )
-        })
-        .unwrap_err();
-    assert!(matches!(
-        err_cross_arena_5d,
-        FactorServiceError::InvalidInput(ref m) if m.contains("invalid accepted GRU trial")
-    ));
-    assert_run_untouched(run_a_5d);
-
-    // 3. Regression 2 (Same-arena OLD 5d eval rejected on both 1d and newer 5d runs):
-    let mut rep_a_old_5d = sample_report(spec_hash, 5);
-    rep_a_old_5d.eval_config_hash = "eval-arena-a-old-5d".to_owned();
-    rep_a_old_5d.config.end_date = "2023-11-20".parse().unwrap();
-    rep_a_old_5d.config.data_latest_date = rep_a_old_5d.config.end_date;
-    let (_, old_arena_a_5d_eval_id, old_updated) = store
-        .write_tx(|tx| {
-            FactorService::create_gru_factor_with_prepared_fp_and_horizon_check_in(
-                tx,
-                CreateGruFactorInput {
-                    name: None,
-                    description: None,
-                    status: FactorStatus::Accepted,
-                    source: FactorSource::Gru,
-                    mining_arena_id: Some(arena_a.id),
-                    job_id: None,
-                    study_id: None,
-                    segment_seq: None,
-                    model_blob_sha256: &blob_sha,
-                    factor_set_id: None,
-                    gru_config: &gru_cfg,
-                    extra_factors: &[],
-                    folds: &[],
-                    oos_predicted_cells: 10,
-                    report: &rep_a_old_5d,
-                    fingerprint: None,
-                },
-                None,
-                false,
-            )
-        })
-        .unwrap();
-    assert!(!old_updated);
-    // Backdate the old same-arena 5d eval so it predates run_a_5d's start/creation timestamp.
+    let run_a_1d = make_running_run(arena_a.id, "run_a_1d", "[eval]\nic_horizon = 1\n");
+    let run_a_target_5d =
+        make_running_run(arena_a.id, "run_a_target_5d", "[eval]\nic_horizon = 5\n");
+    let run_a_other_5d = make_running_run(arena_a.id, "run_a_other_5d", "[eval]\nic_horizon = 5\n");
+    let run_b_5d = make_running_run(arena_b.id, "run_b_5d", "[eval]\nic_horizon = 5\n");
+    let task_start_ts = "2026-06-01T12:00:00Z";
     store
         .write_tx(|tx| {
             tx.execute(
-                "UPDATE factor_evals SET evaluated_at = '2020-01-01T00:00:00Z' WHERE id = ?1",
-                [old_arena_a_5d_eval_id],
+                "UPDATE tasks SET created_at = ?2, started_at = ?2 WHERE task_id = ?1",
+                rusqlite::params![run_a_target_5d, task_start_ts],
             )?;
             Ok(())
         })
         .unwrap();
 
-    for (rid, eval_arg) in [
-        (run_a_1d, None),
-        (run_a_1d, Some(old_arena_a_5d_eval_id)),
-        (run_a_5d, None),
-        (run_a_5d, Some(old_arena_a_5d_eval_id)),
+    let mint_proof = |arena_id: i64,
+                      owner_run_id: i64,
+                      trial_index: usize,
+                      eval_hash: &str,
+                      eval_ts: Option<&str>| {
+        let mut rep_5d = sample_report(spec_hash, 5);
+        rep_5d.eval_config_hash = eval_hash.to_owned();
+        rep_5d.config.end_date = "2023-11-20".parse().unwrap();
+        rep_5d.config.data_latest_date = rep_5d.config.end_date;
+        store
+            .write_tx(|tx| {
+                let (_, eval_id, updated, proof) =
+                    FactorService::create_gru_factor_with_prepared_fp_and_horizon_check_in(
+                        tx,
+                        CreateGruFactorInput {
+                            name: None,
+                            description: None,
+                            status: FactorStatus::Accepted,
+                            source: FactorSource::Gru,
+                            mining_arena_id: Some(arena_id),
+                            job_id: Some(owner_run_id),
+                            study_id: None,
+                            segment_seq: None,
+                            model_blob_sha256: &blob_sha,
+                            factor_set_id: None,
+                            gru_config: &gru_cfg,
+                            extra_factors: &[],
+                            folds: &[],
+                            oos_predicted_cells: 10,
+                            report: &rep_5d,
+                            fingerprint: None,
+                        },
+                        None,
+                        false,
+                        Some((owner_run_id, trial_index)),
+                    )?;
+                assert!(!updated);
+                if let Some(ts) = eval_ts {
+                    tx.execute(
+                        "UPDATE factor_evals SET evaluated_at = ?2 WHERE id = ?1",
+                        rusqlite::params![eval_id, ts],
+                    )?;
+                }
+                Ok(proof.expect("archive-only path with mining_trial must mint proof"))
+            })
+            .unwrap()
+    };
+
+    // 2. Regression 1: Cross-arena Arena B 5d proof (identical contract!) at unedited live
+    //    same-second, explicit same-second, AND +1-second passed to Arena A target task 3 -> REJECTED (0/0/0)!
+    for (suffix, ts) in [
+        ("live_same_sec", None),
+        ("same_sec", Some("2026-06-01T12:00:00Z")),
+        ("plus_1s", Some("2026-06-01T12:00:01Z")),
     ] {
+        let proof_b = mint_proof(arena_b.id, run_b_5d, 0, &format!("eval-b-5d-{suffix}"), ts);
         let err = store
             .write_tx(|tx| {
                 FactorService::record_gru_mining_attempt_with_archived_eval_in(
+                    tx,
+                    CreateGruMiningAttemptInput {
+                        run_id: run_a_target_5d,
+                        trial_index: 0,
+                        factor_id: Some(gru_f.id),
+                        spec_hash,
+                        candidate_json: "{}",
+                        outcome: GruMiningOutcome::Accepted,
+                        diagnostic_json: "{}",
+                        elapsed_ms: 1,
+                    },
+                    proof_b,
+                )
+            })
+            .unwrap_err();
+        assert!(
+            matches!(err, FactorServiceError::InvalidInput(ref m) if m.contains("invalid accepted GRU trial")),
+            "Arena B proof ({suffix}) must be rejected by Arena A target run: {err:?}"
+        );
+        assert_run_untouched(run_a_target_5d);
+    }
+
+    // 3. Regression 2: Same-arena OTHER task 2's late-archived 5d proof (same-second AND +1-second
+    //    after task 3 started) passed to Arena A target task 3 -> REJECTED (0/0/0)!
+    for (suffix, ts) in [
+        ("same_sec", Some("2026-06-01T12:00:00Z")),
+        ("plus_1s", Some("2026-06-01T12:00:01Z")),
+    ] {
+        let proof_other = mint_proof(
+            arena_a.id,
+            run_a_other_5d,
+            0,
+            &format!("eval-a-other-5d-{suffix}"),
+            ts,
+        );
+        let err = store
+            .write_tx(|tx| {
+                FactorService::record_gru_mining_attempt_with_archived_eval_in(
+                    tx,
+                    CreateGruMiningAttemptInput {
+                        run_id: run_a_target_5d,
+                        trial_index: 0,
+                        factor_id: Some(gru_f.id),
+                        spec_hash,
+                        candidate_json: "{}",
+                        outcome: GruMiningOutcome::Accepted,
+                        diagnostic_json: "{}",
+                        elapsed_ms: 1,
+                    },
+                    proof_other,
+                )
+            })
+            .unwrap_err();
+        assert!(
+            matches!(err, FactorServiceError::InvalidInput(ref m) if m.contains("invalid accepted GRU trial")),
+            "other Arena A run proof ({suffix}) must be rejected by Arena A target run: {err:?}"
+        );
+        assert_run_untouched(run_a_target_5d);
+    }
+
+    // 3b. Regression 2b: Same-task cross-trial proof (trial_index = 0 proof passed for trial_index = 1)
+    //     -> REJECTED (0/0/0)!
+    let proof_wrong_trial = mint_proof(
+        arena_a.id,
+        run_a_target_5d,
+        0,
+        "eval-a-wrong-trial",
+        Some("2026-06-01T12:00:01Z"),
+    );
+    let err_wrong_trial = store
+        .write_tx(|tx| {
+            FactorService::record_gru_mining_attempt_with_archived_eval_in(
+                tx,
+                CreateGruMiningAttemptInput {
+                    run_id: run_a_target_5d,
+                    trial_index: 1,
+                    factor_id: Some(gru_f.id),
+                    spec_hash,
+                    candidate_json: "{}",
+                    outcome: GruMiningOutcome::Accepted,
+                    diagnostic_json: "{}",
+                    elapsed_ms: 1,
+                },
+                proof_wrong_trial,
+            )
+        })
+        .unwrap_err();
+    assert!(
+        matches!(err_wrong_trial, FactorServiceError::InvalidInput(ref m) if m.contains("invalid accepted GRU trial")),
+        "same-run proof for trial 0 must be rejected when recording trial 1: {err_wrong_trial:?}"
+    );
+    assert_run_untouched(run_a_target_5d);
+
+    // 4. Regression 3: Direct record_gru_mining_attempt_in (cross-arena, old same-arena, missing eval)
+    //    and malformed run config -> REJECTED (0/0/0)!
+    for rid in [run_a_1d, run_a_target_5d] {
+        let err = store
+            .write_tx(|tx| {
+                FactorService::record_gru_mining_attempt_in(
                     tx,
                     CreateGruMiningAttemptInput {
                         run_id: rid,
@@ -1074,61 +1106,25 @@ fn gru_check_accepted_rejects_cross_arena_old_same_arena_and_missing_eval_while_
                         diagnostic_json: "{}",
                         elapsed_ms: 1,
                     },
-                    eval_arg,
                 )
             })
             .unwrap_err();
         assert!(
             matches!(err, FactorServiceError::InvalidInput(ref m) if m.contains("invalid accepted GRU trial")),
-            "old same-arena 5d eval must reject for run={rid}, eval_arg={eval_arg:?}: {err:?}"
+            "direct record_gru_mining_attempt_in must reject without proof for run={rid}: {err:?}"
         );
         assert_run_untouched(rid);
     }
 
-    // 4. Regression 3 (Missing current eval & malformed run config rejected):
-    let err_missing = store
-        .write_tx(|tx| {
-            FactorService::record_gru_mining_attempt_with_archived_eval_in(
-                tx,
-                CreateGruMiningAttemptInput {
-                    run_id: run_a_5d,
-                    trial_index: 0,
-                    factor_id: Some(gru_f.id),
-                    spec_hash,
-                    candidate_json: "{}",
-                    outcome: GruMiningOutcome::Accepted,
-                    diagnostic_json: "{}",
-                    elapsed_ms: 1,
-                },
-                Some(999_999),
-            )
-        })
-        .unwrap_err();
-    assert!(matches!(
-        err_missing,
-        FactorServiceError::InvalidInput(ref m) if m.contains("invalid accepted GRU trial")
-    ));
-    assert_run_untouched(run_a_5d);
-
-    let run_bad_cfg = store
-        .create_gru_mining_run(CreateGruMiningRunInput {
-            mining_arena_id: Some(arena_a.id),
-            study_id: None,
-            segment_seq: None,
-            trials_total: 1,
-            config_hash: "run_bad_cfg",
-            config_toml: "not = [valid toml",
-        })
-        .unwrap()
-        .id;
-    store
-        .update_gru_mining_run(UpdateGruMiningRunInput {
-            run_id: run_bad_cfg,
-            status: GruMiningRunStatus::Running,
-            error_message: None,
-        })
-        .unwrap();
-    let err_bad_cfg = store
+    let run_bad_cfg = make_running_run(arena_a.id, "run_bad_cfg", "not = [valid toml");
+    let proof_bad = mint_proof(
+        arena_a.id,
+        run_bad_cfg,
+        0,
+        "eval-bad-cfg-5d",
+        Some("2099-01-01T00:00:00Z"),
+    );
+    let err_bad = store
         .write_tx(|tx| {
             FactorService::record_gru_mining_attempt_with_archived_eval_in(
                 tx,
@@ -1142,66 +1138,44 @@ fn gru_check_accepted_rejects_cross_arena_old_same_arena_and_missing_eval_while_
                     diagnostic_json: "{}",
                     elapsed_ms: 1,
                 },
-                Some(old_arena_a_5d_eval_id),
+                proof_bad,
             )
         })
         .unwrap_err();
     assert!(matches!(
-        err_bad_cfg,
+        err_bad,
         FactorServiceError::InvalidInput(ref m) if m.contains("invalid accepted GRU trial")
     ));
     assert_run_untouched(run_bad_cfg);
 
-    // 5. Positive control: fresh same-arena 5d eval archived in the current 5d run succeeds!
-    let mut rep_a_fresh_5d = sample_report(spec_hash, 5);
-    rep_a_fresh_5d.eval_config_hash = "eval-arena-a-fresh-5d".to_owned();
-    rep_a_fresh_5d.config.end_date = "2023-11-20".parse().unwrap();
-    rep_a_fresh_5d.config.data_latest_date = rep_a_fresh_5d.config.end_date;
+    // 5. Positive control: Same-task legitimate 5d archive-only proof commits cleanly!
+    let proof_ok = mint_proof(
+        arena_a.id,
+        run_a_target_5d,
+        0,
+        "eval-a-target-5d-ok",
+        Some("2026-06-01T12:00:01Z"),
+    );
     store
         .write_tx(|tx| {
-            let (f_out, fresh_eval_id, updated) =
-                FactorService::create_gru_factor_with_prepared_fp_and_horizon_check_in(
-                    tx,
-                    CreateGruFactorInput {
-                        name: None,
-                        description: None,
-                        status: FactorStatus::Accepted,
-                        source: FactorSource::Gru,
-                        mining_arena_id: Some(arena_a.id),
-                        job_id: Some(run_a_5d),
-                        study_id: None,
-                        segment_seq: None,
-                        model_blob_sha256: &blob_sha,
-                        factor_set_id: None,
-                        gru_config: &gru_cfg,
-                        extra_factors: &[],
-                        folds: &[],
-                        oos_predicted_cells: 10,
-                        report: &rep_a_fresh_5d,
-                        fingerprint: None,
-                    },
-                    None,
-                    false,
-                )?;
-            assert!(!updated);
             FactorService::record_gru_mining_attempt_with_archived_eval_in(
                 tx,
                 CreateGruMiningAttemptInput {
-                    run_id: run_a_5d,
+                    run_id: run_a_target_5d,
                     trial_index: 0,
-                    factor_id: Some(f_out.id),
+                    factor_id: Some(gru_f.id),
                     spec_hash,
                     candidate_json: "{}",
                     outcome: GruMiningOutcome::Accepted,
                     diagnostic_json: "{}",
                     elapsed_ms: 1,
                 },
-                Some(fresh_eval_id),
+                proof_ok,
             )?;
             Ok(())
         })
         .unwrap();
-    let run_done = store.get_gru_mining_run(run_a_5d).unwrap();
+    let run_done = store.get_gru_mining_run(run_a_target_5d).unwrap();
     assert_eq!(run_done.total_accepted, 1);
     assert_eq!(run_done.trials_completed, 1);
     assert_eq!(

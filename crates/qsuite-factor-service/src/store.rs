@@ -23,6 +23,7 @@ pub use fingerprint::{
 pub const EXPR_ANALYSIS_VERSION: i64 = 1;
 pub(crate) mod gp;
 mod gru;
+pub use gru::ArchivedGruEvalProof;
 mod lgbm;
 #[cfg(test)]
 pub(crate) use lgbm::enqueue_segment_eval_in;
