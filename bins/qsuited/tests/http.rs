@@ -8355,3 +8355,284 @@ async fn factor_field_groups_and_factor_set_quotas_http_end_to_end() {
     )
     .await;
 }
+
+#[tokio::test]
+async fn factors_http_server_filters_global_study_and_adversarial() {
+    let (_dir, m, r) = fixture(None);
+    let study_body = api(
+        &r,
+        Method::POST,
+        "/api/studies",
+        Some(json!({
+            "name": "list_filters_http",
+            "universe": "all-stock",
+            "benchmark": "000300.SH",
+            "min_list_days": 0,
+            "neutralize": "none",
+            "exec_price": "open",
+            "segments": [{"name": "seg1", "start_date": "2020-01-02", "end_date": "2025-12-31"}],
+            "phases": [{"phase_kind": "factor_screening", "segment_seq": 1}]
+        })),
+        StatusCode::CREATED,
+    )
+    .await;
+    let study_id = study_body["id"].as_i64().unwrap();
+    let svc = FactorService::from_pool(m.db_pool().clone());
+
+    let mk_expr = |expr: &str, source: &str, wm: Option<&str>, rank_ic_5d: f64| -> i64 {
+        let compiled = qsuite_factor::compile_expr(
+            qsuite_core::MarketDomain::CnA,
+            &format!("[steps]\noutput = '{expr}'"),
+        )
+        .unwrap();
+        let qsuite_factor_service::CreateFactorOutcome::Created { factor } = svc
+            .create_factor(qsuite_factor_service::CreateFactorCmd {
+                market: qsuite_core::MarketDomain::CnA,
+                name: None,
+                description: None,
+                definition: qsuite_factor_service::FactorDefinition::Expr {
+                    checked: &compiled,
+                    parents: &[],
+                },
+                origin: qsuite_factor_service::FactorCreateOrigin::Manual { watermark: None },
+                on_duplicate: qsuite_factor_service::DuplicatePolicy::RejectExisting,
+            })
+            .unwrap()
+        else {
+            panic!("expected created factor");
+        };
+        svc.attach_factor_to_study(
+            study_id,
+            factor.id,
+            qsuite_factor_service::StudyFactorOrigin::Manual,
+        )
+        .unwrap();
+        let detail = json!({
+            "research": {"rank_ic_5d": rank_ic_5d},
+            "yearly_breakdown": [],
+            "quantiles": null
+        })
+        .to_string();
+        m.db_pool()
+            .write_tx(|tx| {
+                tx.execute(
+                    "UPDATE factors SET source=?1, discovery_end_date=?2 WHERE id=?3",
+                    rusqlite::params![source, wm, factor.id],
+                )?;
+                tx.execute(
+                    "INSERT INTO factor_evals(factor_id,eval_config_hash,market,bar_interval,fee_bps,data_latest_date,start_date,end_date,trading_days,universe,benchmark,min_list_days,neutralize,exec_price,truncation,decay,booksize,ic_horizon,param_overrides_json,ic_periods,excess_pnl,total_excess_return,ann_excess_return,ann_raw_return,ir,fitness,max_drawdown,max_dd_days,win_days_ratio,avg_long_count,avg_pool_count,limit_up_blocked_count,limit_up_blocked_ratio,limit_down_blocked_count,suspended_blocked_count,detail_json,evaluated_at)
+                     VALUES(?1,'h_list_flt','cn_a','1d',0.0,'2024-12-31','2020-01-02','2024-12-31',200,'all-stock','000300.SH',0,'none','open',0.08,0,1.0,1,'{}',20,1,0.1,0.1,0.1,2.0,3.0,0,0,0.5,10,100,0,0,0,0,?2,'2024-12-31T00:00:00Z')",
+                    rusqlite::params![factor.id, detail],
+                )?;
+                let eval_id = tx.last_insert_rowid();
+                tx.execute(
+                    "INSERT INTO study_segment_evals(study_id,factor_id,segment_seq,eval_id) VALUES(?1,?2,1,?3)",
+                    rusqlite::params![study_id, factor.id, eval_id],
+                )?;
+                tx.execute(
+                    "UPDATE study_factors SET status='accepted' WHERE study_id=?1 AND factor_id=?2",
+                    rusqlite::params![study_id, factor.id],
+                )?;
+                Ok::<_, rusqlite::Error>(())
+            })
+            .unwrap();
+        factor.id
+    };
+
+    let f_llm_2024_fund = mk_expr("fin_roe", "llm", Some("2024-12-31"), 0.08);
+    let f_gp_2024_evt = mk_expr(
+        "evt_pledge_ratio + ts_ret(close, 5)",
+        "gp",
+        Some("2024-12-31"),
+        0.09,
+    );
+    let f_llm_2025_fund = mk_expr("fin_roe * 2.0", "llm", Some("2025-01-01"), 0.10);
+    let f_man_null_fund = mk_expr("fin_roe + 1.0", "manual", None, 0.11);
+    let f_man_2024_id = mk_expr("id_amihud", "manual", Some("2024-06-30"), 0.03);
+    let f_llm_2024_empty = mk_expr("open", "llm", Some("2024-12-31"), 0.07);
+    let f_combine_2024: i64 = m
+        .db_pool()
+        .write_tx(|tx| {
+            tx.execute(
+                "UPDATE factors SET field_groups_json='[]' WHERE id=?1",
+                [f_llm_2024_empty],
+            )?;
+            tx.execute(
+                "INSERT INTO factors(market,kind,name,expr_hash,source,discovery_end_date,field_groups_json,created_at,updated_at)
+                 VALUES('cn_a','lgbm','comb_m','hash_comb_m','combine','2024-12-31',NULL,'2024-01-01T00:00:00Z','2024-01-01T00:00:00Z')",
+                [],
+            )?;
+            let id = tx.last_insert_rowid();
+            tx.execute(
+                "INSERT INTO study_factors(study_id,factor_id,origin,status,added_at,updated_at)
+                 VALUES(?1,?2,'manual','accepted','2024-01-01T00:00:00Z','2024-01-01T00:00:00Z')",
+                rusqlite::params![study_id, id],
+            )?;
+            let detail = json!({"research": {"rank_ic_5d": 0.095}, "yearly_breakdown": [], "quantiles": null}).to_string();
+            tx.execute(
+                "INSERT INTO factor_evals(factor_id,eval_config_hash,market,bar_interval,fee_bps,data_latest_date,start_date,end_date,trading_days,universe,benchmark,min_list_days,neutralize,exec_price,truncation,decay,booksize,ic_horizon,param_overrides_json,ic_periods,excess_pnl,total_excess_return,ann_excess_return,ann_raw_return,ir,fitness,max_drawdown,max_dd_days,win_days_ratio,avg_long_count,avg_pool_count,limit_up_blocked_count,limit_up_blocked_ratio,limit_down_blocked_count,suspended_blocked_count,detail_json,evaluated_at)
+                 VALUES(?1,'h_comb_m','cn_a','1d',0.0,'2024-12-31','2020-01-02','2024-12-31',200,'all-stock','000300.SH',0,'none','open',0.08,0,1.0,1,'{}',20,1,0.1,0.1,0.1,2.0,3.0,0,0,0.5,10,100,0,0,0,0,?2,'2024-12-31T00:00:00Z')",
+                rusqlite::params![id, detail],
+            )?;
+            let eval_id = tx.last_insert_rowid();
+            tx.execute(
+                "INSERT INTO study_segment_evals(study_id,factor_id,segment_seq,eval_id) VALUES(?1,?2,1,?3)",
+                rusqlite::params![study_id, id, eval_id],
+            )?;
+            Ok::<_, rusqlite::Error>(id)
+        })
+        .unwrap();
+
+    let extract_ids = |v: &Value| -> Vec<i64> {
+        v["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["factor"]["id"].as_i64().unwrap())
+            .collect()
+    };
+
+    // Verify Global and Study endpoints return identical results for every filter scenario.
+    for prefix in ["market=cn_a".to_owned(), format!("study_id={study_id}")] {
+        // 1. max_discovery_end_date=2024-12-31: includes <=, excludes >, excludes NULL.
+        let wm = api(
+            &r,
+            Method::GET,
+            &format!("/api/factors?{prefix}&max_discovery_end_date=2024-12-31&sort=id&order=asc"),
+            None,
+            StatusCode::OK,
+        )
+        .await;
+        assert_eq!(wm["total"], 5);
+        assert_eq!(
+            extract_ids(&wm),
+            vec![
+                f_llm_2024_fund,
+                f_gp_2024_evt,
+                f_man_2024_id,
+                f_llm_2024_empty,
+                f_combine_2024,
+            ]
+        );
+
+        // 2. exclude_source + alias exclude_sources (keep llm & combine).
+        for key in ["exclude_source", "exclude_sources"] {
+            let exc = api(
+                &r,
+                Method::GET,
+                &format!("/api/factors?{prefix}&{key}=manual,gp&sort=id&order=asc"),
+                None,
+                StatusCode::OK,
+            )
+            .await;
+            assert_eq!(exc["total"], 4);
+            assert_eq!(
+                extract_ids(&exc),
+                vec![
+                    f_llm_2024_fund,
+                    f_llm_2025_fund,
+                    f_llm_2024_empty,
+                    f_combine_2024,
+                ]
+            );
+        }
+
+        // 3. Multi field_group OR semantics, alias field_groups, dedup, and strict NULL/[] exclusion.
+        for qs in [
+            "field_group=fundamental,event",
+            "field_groups=fundamental,event",
+            "field_group=fundamental,fundamental,event",
+        ] {
+            let fg = api(
+                &r,
+                Method::GET,
+                &format!("/api/factors?{prefix}&{qs}&sort=id&order=asc"),
+                None,
+                StatusCode::OK,
+            )
+            .await;
+            assert_eq!(fg["total"], 4);
+            assert_eq!(
+                extract_ids(&fg),
+                vec![
+                    f_llm_2024_fund,
+                    f_gp_2024_evt,
+                    f_llm_2025_fund,
+                    f_man_null_fund,
+                ]
+            );
+        }
+
+        // 4. Backward-compatible single field_group.
+        let single_fg = api(
+            &r,
+            Method::GET,
+            &format!("/api/factors?{prefix}&field_group=intraday&sort=id&order=asc"),
+            None,
+            StatusCode::OK,
+        )
+        .await;
+        assert_eq!(single_fg["total"], 1);
+        assert_eq!(extract_ids(&single_fg), vec![f_man_2024_id]);
+
+        // 5. All 3 filters + JSON --filter (ResearchFilter) + pagination.
+        let p0 = api(
+            &r,
+            Method::GET,
+            &format!(
+                "/api/factors?{prefix}&max_discovery_end_date=2024-12-31&exclude_source=manual&field_group=fundamental,event&filter=%7B%22min_abs_rank_ic_5d%22%3A0.075%7D&sort=id&order=asc&limit=1&offset=0"
+            ),
+            None,
+            StatusCode::OK,
+        )
+        .await;
+        assert_eq!(p0["total"], 2);
+        assert_eq!(extract_ids(&p0), vec![f_llm_2024_fund]);
+        let p1 = api(
+            &r,
+            Method::GET,
+            &format!(
+                "/api/factors?{prefix}&max_discovery_end_date=2024-12-31&exclude_source=manual&field_group=fundamental,event&filter=%7B%22min_abs_rank_ic_5d%22%3A0.075%7D&sort=id&order=asc&limit=1&offset=1"
+            ),
+            None,
+            StatusCode::OK,
+        )
+        .await;
+        assert_eq!(p1["total"], 2);
+        assert_eq!(extract_ids(&p1), vec![f_gp_2024_evt]);
+    }
+
+    // 6. Adversarial invalid inputs must all fail with HTTP 400.
+    for bad_query in [
+        "max_discovery_end_date=",
+        "max_discovery_end_date=%20%20",
+        "max_discovery_end_date=2024-02-30",
+        "max_discovery_end_date=2024-1-1",
+        "max_discovery_end_date=not-a-date",
+        "exclude_source=",
+        "exclude_source=%20",
+        "exclude_source=manual,",
+        "exclude_source=,llm",
+        "exclude_source=manual,,gp",
+        "exclude_source=MANUAL",
+        "exclude_source=seed",
+        "field_group=",
+        "field_group=%20",
+        "field_group=ohlcv,",
+        "field_group=,event",
+        "field_group=OHLCV",
+        "field_group=unknown_group",
+        "source=manual&exclude_source=manual",
+        "exclude_source=manual&exclude_sources=gp",
+        "field_group=ohlcv&field_groups=event",
+    ] {
+        api(
+            &r,
+            Method::GET,
+            &format!("/api/factors?market=cn_a&{bad_query}"),
+            None,
+            StatusCode::BAD_REQUEST,
+        )
+        .await;
+    }
+}

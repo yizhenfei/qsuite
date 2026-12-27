@@ -2621,3 +2621,123 @@ fn cli_factor_field_group_list_show_and_factor_set_quotas() {
         json!(0.6)
     );
 }
+
+#[test]
+fn cli_factor_list_server_filters_encoding_and_validation() {
+    let m = Mock::new();
+    let empty_page = json!({
+        "items": [],
+        "total": 0,
+        "universes": [],
+        "status_counts": {"total": 0, "draft": 0, "evaluated": 0, "accepted": 0, "rejected": 0}
+    });
+
+    // 1. Repeatable --exclude-source & --field-group (deduped) + --max-discovery-end-date + --filter.
+    let mut cmd = m.base_cli();
+    cmd.args([
+        "--json",
+        "factor",
+        "list",
+        "--market",
+        "cn_a",
+        "--exclude-source",
+        "manual",
+        "--exclude-source",
+        "gp",
+        "--exclude-source",
+        "manual",
+        "--field-group",
+        "fundamental",
+        "--field-group",
+        "event",
+        "--field-group",
+        "fundamental",
+        "--max-discovery-end-date",
+        "2024-12-31",
+        "--filter",
+        r#"{"min_abs_rank_ic_5d":0.04}"#,
+    ]);
+    let (out, _) = m.execute(
+        cmd,
+        vec![(
+            "GET /factors?exclude_source=manual%2Cgp&field_group=fundamental%2Cevent&filter=%7B%22min_abs_rank_ic_5d%22%3A0.04%7D&market=cn_a&max_discovery_end_date=2024-12-31",
+            empty_page.clone(),
+        )],
+        "secret",
+        true,
+    );
+    assert_eq!(out["total"], 0);
+
+    // 2. Comma-separated values & combine source variant + study-scoped mode.
+    let mut study_cmd = m.base_cli();
+    study_cmd.args([
+        "--json",
+        "factor",
+        "list",
+        "--study",
+        "s",
+        "--exclude-source",
+        "manual,combine",
+        "--field-group",
+        "ohlcv,intraday",
+        "--max-discovery-end-date",
+        "2024-06-30",
+    ]);
+    let (out2, _) = m.execute(
+        study_cmd,
+        vec![
+            ("GET /studies/s", json!({"study": {"id": 9}})),
+            (
+                "GET /factors?exclude_source=manual%2Ccombine&field_group=ohlcv%2Cintraday&max_discovery_end_date=2024-06-30&study_id=9",
+                empty_page,
+            ),
+        ],
+        "secret",
+        true,
+    );
+    assert_eq!(out2["total"], 0);
+
+    // 3. CLI rejects empty --max-discovery-end-date and invalid enum values client-side.
+    for bad_args in [
+        vec![
+            "factor",
+            "list",
+            "--market",
+            "cn_a",
+            "--max-discovery-end-date",
+            "",
+        ],
+        vec![
+            "factor",
+            "list",
+            "--market",
+            "cn_a",
+            "--max-discovery-end-date",
+            "   ",
+        ],
+        vec![
+            "factor",
+            "list",
+            "--market",
+            "cn_a",
+            "--exclude-source",
+            "seed",
+        ],
+        vec![
+            "factor",
+            "list",
+            "--market",
+            "cn_a",
+            "--field-group",
+            "OHLCV",
+        ],
+    ] {
+        let mut bad_cmd = m.base_cli();
+        bad_cmd.args(&bad_args);
+        let output = bad_cmd.output().unwrap();
+        assert!(
+            !output.status.success(),
+            "expected failure for args {bad_args:?}"
+        );
+    }
+}

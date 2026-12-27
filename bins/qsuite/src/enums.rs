@@ -52,6 +52,7 @@ cli_enum!(FactorSourceArg {
     Llm => "llm",
     Gru => "gru",
     Gp => "gp",
+    Combine => "combine",
 });
 
 cli_enum!(FieldGroupArg {
@@ -286,6 +287,7 @@ mod tests {
         assert_enum_all_matches_variants::<FactorStatusArg>(FactorStatusArg::ALL);
         assert_enum_all_matches_variants::<FactorSourceArg>(FactorSourceArg::ALL);
         assert!(FactorSourceArg::ALL.contains(&"gp"));
+        assert!(FactorSourceArg::ALL.contains(&"combine"));
         assert_enum_all_matches_variants::<FieldGroupArg>(FieldGroupArg::ALL);
         assert_eq!(FieldGroupArg::ALL.len(), 13);
         assert_enum_all_matches_variants::<FactorSortArg>(FactorSortArg::ALL);

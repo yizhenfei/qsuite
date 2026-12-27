@@ -55,7 +55,9 @@ export interface FactorQuery {
   kinds?: string;
   signal_role?: StudySignalRole;
   source?: FactorSource;
-  field_group?: FieldGroup;
+  exclude_source?: string;
+  field_group?: string;
+  max_discovery_end_date?: string;
   universe?: string;
   q?: string;
   sort?: FactorSort;

@@ -108,8 +108,15 @@ pub enum Factor {
         status: Option<enums::FactorStatusArg>,
         #[arg(long)]
         source: Option<enums::FactorSourceArg>,
-        #[arg(long)]
-        field_group: Option<enums::FieldGroupArg>,
+        /// Exclude factors from one or more sources (repeatable or comma-separated)
+        #[arg(long = "exclude-source", value_enum, value_delimiter = ',')]
+        exclude_source: Vec<enums::FactorSourceArg>,
+        /// Filter factors belonging to any of the given field groups (repeatable or comma-separated)
+        #[arg(long = "field-group", value_enum, value_delimiter = ',')]
+        field_group: Vec<enums::FieldGroupArg>,
+        /// Only include factors with discovery_end_date <= YYYY-MM-DD (excludes NULL watermarks)
+        #[arg(long = "max-discovery-end-date")]
+        max_discovery_end_date: Option<String>,
         #[arg(long)]
         q: Option<String>,
         #[arg(long)]
@@ -376,12 +383,35 @@ impl Factor {
                 signal_role,
                 status,
                 source,
+                exclude_source,
                 field_group,
+                max_discovery_end_date,
                 q,
                 sort,
                 limit,
                 offset,
             } => {
+                if let Some(raw) = max_discovery_end_date.as_deref()
+                    && raw.trim().is_empty()
+                {
+                    return Err(CliError::invalid_argument(
+                        "--max-discovery-end-date cannot be empty",
+                    )
+                    .into());
+                }
+                let join_dedup = |items: Vec<&'static str>| -> Option<String> {
+                    let mut out = Vec::with_capacity(items.len());
+                    for item in items {
+                        if !out.contains(&item) {
+                            out.push(item);
+                        }
+                    }
+                    (!out.is_empty()).then(|| out.join(","))
+                };
+                let exclude_source_param =
+                    join_dedup(exclude_source.into_iter().map(|s| s.as_str()).collect());
+                let field_group_param =
+                    join_dedup(field_group.into_iter().map(|g| g.as_str()).collect());
                 let global = market.is_some() || arena.is_some() || verdict.is_some();
                 c.get(&query(
                     "factors",
@@ -397,7 +427,9 @@ impl Factor {
                         "signal_role": signal_role,
                         "status": status.map(|s| s.as_str()),
                         "source": source.map(|s| s.as_str()),
-                        "field_group": field_group.map(|g| g.as_str()),
+                        "exclude_source": exclude_source_param,
+                        "field_group": field_group_param,
+                        "max_discovery_end_date": max_discovery_end_date,
                         "q": q,
                         "sort": sort.map(|s| s.as_str()),
                         "limit": limit,

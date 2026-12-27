@@ -57,13 +57,45 @@ struct ListFactorsParams {
     signal_role: Option<StudySignalRole>,
     status: Option<FactorStatus>,
     source: Option<FactorSource>,
-    field_group: Option<qsuite_factor_service::FieldGroup>,
+    #[serde(alias = "exclude_sources")]
+    exclude_source: Option<String>,
+    #[serde(alias = "field_groups")]
+    field_group: Option<String>,
+    max_discovery_end_date: Option<String>,
     universe: Option<String>,
     q: Option<String>,
     sort: Option<FactorSortField>,
     order: Option<FactorSortOrder>,
     limit: Option<usize>,
     offset: Option<usize>,
+}
+
+fn parse_csv_enum<T>(raw: Option<&str>, name: &str) -> qsuite_jobs::Result<Vec<T>>
+where
+    T: std::str::FromStr + PartialEq,
+{
+    let Some(raw) = raw else {
+        return Ok(Vec::new());
+    };
+    if raw.trim().is_empty() {
+        return Err(JobsError::Invalid(format!("{name} filter cannot be empty")));
+    }
+    let mut out = Vec::new();
+    for part in raw.split(',') {
+        let token = part.trim();
+        if token.is_empty() {
+            return Err(JobsError::Invalid(format!(
+                "{name} filter contains empty item"
+            )));
+        }
+        let value: T = token
+            .parse()
+            .map_err(|_| JobsError::Invalid(format!("unknown {name}: {token}")))?;
+        if !out.contains(&value) {
+            out.push(value);
+        }
+    }
+    Ok(out)
 }
 
 async fn list_factors(
@@ -92,6 +124,26 @@ async fn list_factors(
             }
         }
     }
+    let max_discovery_end_date = params
+        .max_discovery_end_date
+        .as_deref()
+        .map(|raw| {
+            raw.parse::<qsuite_core::TradeDate>().map_err(|_| {
+                JobsError::Invalid(format!(
+                    "invalid max_discovery_end_date '{raw}': expected YYYY-MM-DD"
+                ))
+            })
+        })
+        .transpose()?;
+    let exclude_sources: Vec<FactorSource> =
+        parse_csv_enum(params.exclude_source.as_deref(), "factor source")?;
+    if let Some(src) = params.source
+        && exclude_sources.contains(&src)
+    {
+        return Err(JobsError::Invalid("source and exclude_sources cannot overlap".into()).into());
+    }
+    let field_groups: Vec<qsuite_factor_service::FieldGroup> =
+        parse_csv_enum(params.field_group.as_deref(), "field group")?;
     let query = ListFactorsQuery {
         missing_research_after: params.missing_research_after,
         research: params
@@ -119,7 +171,9 @@ async fn list_factors(
         signal_role: params.signal_role,
         status: params.status,
         source: params.source,
-        field_group: params.field_group,
+        exclude_sources,
+        field_groups,
+        max_discovery_end_date,
         universe: params
             .universe
             .as_deref()
