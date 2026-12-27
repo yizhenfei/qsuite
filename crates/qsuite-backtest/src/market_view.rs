@@ -1136,14 +1136,23 @@ impl MarketView {
         .as_slice()
     }
 
-    pub fn industry(&self, sym: Symbol) -> Option<IndustryView> {
+    fn pit_industry_row(&self, sym: Symbol) -> Option<&SecurityIndustry> {
         let sec = self.base.security(sym)?;
         let date = self.date();
-        let row = latest_on(&sec.industry, date, |row| row.in_date)
-            .filter(|row| row.out_date.is_none_or(|out| date < out))?;
         if !listed_on(&sec.info, date) {
             return None;
         }
+        core::pit_industry_on(&sec.industry, date)
+    }
+
+    pub fn sector_name(&self, sym: Symbol) -> Option<&str> {
+        self.pit_industry_row(sym)
+            .map(|row| row.sector.as_str())
+            .filter(|sector| !sector.is_empty())
+    }
+
+    pub fn industry(&self, sym: Symbol) -> Option<IndustryView> {
+        let row = self.pit_industry_row(sym)?;
         let (sector_code, sector_len) = industry_label(&row.sector);
         let (industry_code, industry_len) = industry_label(&row.industry);
         Some(IndustryView {

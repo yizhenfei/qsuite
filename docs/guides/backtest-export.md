@@ -18,5 +18,6 @@ qsuite backtest export 8 --out reports/run-8 --include-positions --include-logs 
 | avg_cost、close_price | 账本平均成本与日终盯市价，停牌沿用账本估值 |
 | market_value | 精确十进制持仓市值，按日合计与权益曲线一致 |
 | weight | 市值除以当日总权益，四舍五入至最多 12 位小数，总权益非正时留空 |
+| sector_code、sector_name | 交易日当日可见的 PIT 申万一级行业（2021 版）代码与名称，与 `export.json["summary"]["holdings_attribution"]` 同源；无行业映射、ETF、股指期货或加密标的留空 |
 
 早期回测未保存日终快照时，请去掉持仓开关。成交记录无法完整还原送转、退市和可卖数量。缺少独立日志归档的早期回测导出空日志并提示。已归档材料损坏时导出失败，请保留服务端原件排查。

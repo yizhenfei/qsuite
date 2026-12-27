@@ -1,4 +1,5 @@
 use std::{
+    borrow::Cow,
     collections::BTreeMap,
     io::{self, Write},
     sync::{
@@ -6,6 +7,8 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
 };
+
+pub const POSITIONS_CSV_HEADER: &str = "trade_date,security_id,qty,sellable_qty,avg_cost,close_price,market_value,weight,sector_code,sector_name";
 
 use qsuite_core::TradeDate;
 use qsuite_store::DataStore;
@@ -133,10 +136,7 @@ impl BacktestEngine {
         mut on_progress: Option<&mut dyn FnMut(usize, usize)>,
     ) -> Result<BacktestResult, BacktestError> {
         if let Some(out) = positions.as_deref_mut() {
-            writeln!(
-                out,
-                "trade_date,security_id,qty,sellable_qty,avg_cost,close_price,market_value,weight"
-            )?;
+            writeln!(out, "{POSITIONS_CSV_HEADER}")?;
         }
         let check_stop = || {
             if stop.is_some_and(|s| s.load(Ordering::Acquire)) {
@@ -335,7 +335,7 @@ impl BacktestEngine {
                 cumulative_funding: Decimal::ZERO,
             };
             if let Some(out) = positions.as_deref_mut() {
-                write_positions(out, &ctx.subportfolios, &row)?;
+                write_positions(out, &ctx.market, &ctx.subportfolios, &row)?;
             }
             equity_curve.push(row);
 
@@ -399,8 +399,17 @@ impl BacktestEngine {
     }
 }
 
+fn csv_field(value: &str) -> Cow<'_, str> {
+    if value.contains([',', '"', '\n', '\r']) {
+        Cow::Owned(format!("\"{}\"", value.replace('"', "\"\"")))
+    } else {
+        Cow::Borrowed(value)
+    }
+}
+
 fn write_positions(
     out: &mut dyn Write,
+    market: &MarketView,
     subportfolios: &[SubPortfolio],
     row: &DailyEquityRow,
 ) -> Result<(), BacktestError> {
@@ -421,14 +430,18 @@ fn write_positions(
     for sub in subportfolios {
         match sub {
             SubPortfolio::Stock(account) => {
-                for p in account.positions.values().filter(|p| p.total_qty > 0) {
+                for (&sym, p) in account.positions.iter().filter(|(_, p)| p.total_qty > 0) {
                     let amount = p.market_value();
                     stock_value += amount;
                     count += 1;
                     let weight = fmt_weight(amount)?;
+                    let (sector_code, sector_name) = match market.sector_name(sym) {
+                        Some(name) => (qsuite_core::sw_l1_sector_code(name).unwrap_or(""), name),
+                        None => ("", ""),
+                    };
                     writeln!(
                         out,
-                        "{},{},{},{},{},{},{},{}",
+                        "{},{},{},{},{},{},{},{},{},{}",
                         row.trade_date,
                         p.security_id,
                         p.total_qty,
@@ -436,7 +449,9 @@ fn write_positions(
                         p.avg_cost,
                         p.last_price,
                         amount,
-                        weight
+                        weight,
+                        csv_field(sector_code),
+                        csv_field(sector_name),
                     )?;
                 }
             }
@@ -454,7 +469,7 @@ fn write_positions(
                     let weight = fmt_weight(p.margin_used)?;
                     writeln!(
                         out,
-                        "{},{},{},{},{},{},{},{}",
+                        "{},{},{},{},{},{},{},{},,",
                         row.trade_date,
                         p.symbol,
                         signed_qty,

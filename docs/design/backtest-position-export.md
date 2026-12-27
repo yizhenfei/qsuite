@@ -25,7 +25,7 @@
 
 ### 导出与兼容
 
-`backtest export RUN_ID --out DIR` 仅生成原有 export.json。`--include-positions` 添加 positions.csv，列为 trade_date、security_id、qty、sellable_qty、avg_cost、close_price、market_value、weight。`--include-logs` 添加 logs.txt。只允许新目录或无内容的普通目录，拒绝已有文件和符号链接。先暂存，发布时使用无覆盖文件操作，失败清理本次文件。
+`backtest export RUN_ID --out DIR` 仅生成原有 export.json。`--include-positions` 添加 positions.csv，列为 trade_date、security_id、qty、sellable_qty、avg_cost、close_price、market_value、weight、sector_code、sector_name（末尾两列为按交易日解析的 PIT 申万一级行业代码与名称，复用与 `holdings_attribution` 同源的 PIT 行业表，无映射或非 A 股标的留空；历史 8 列归档在导出读取时自动按同源 PIT 表透明补齐）。`--include-logs` 添加 logs.txt。只允许新目录或无内容的普通目录，拒绝已有文件和符号链接。先暂存，发布时使用无覆盖文件操作，失败清理本次文件。
 
 历史运行若缺少持仓快照，明确拒绝持仓导出，仍允许单独导出报告和日志。现有归档无法保证还原相同输入，重跑当前行情可能制造虚假对账结果。无独立策略日志的旧记录输出空文件并说明缺失，避免把混有控制端信息的滚动日志冒充完整策略日志。
 
