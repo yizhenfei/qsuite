@@ -61,6 +61,10 @@ pub struct Capacity {
     pub memory_mb: u64,
     pub safe_memory_mb: u64,
     pub resident_mem_mb: u64,
+    /// Cache memory reclaimable only when the host is completely idle (no active
+    /// in-flight attempts, no pending replies, no unacked/cancelled leases, and only
+    /// for the first admitted queued request, matching `node_budget()`).
+    pub reclaimable_cache_mb: u64,
     pub memory_pressure: bool,
     pub accepts_new_queued: bool,
     pub releases: Vec<HostRelease>,
@@ -81,6 +85,7 @@ impl Capacity {
             memory_mb,
             safe_memory_mb: memory_mb,
             resident_mem_mb: 0,
+            reclaimable_cache_mb: 0,
             memory_pressure: false,
             accepts_new_queued: true,
             releases: Vec::new(),
@@ -298,6 +303,7 @@ pub(super) fn simulate_work(
         let mut free_threads = vec![0usize; pool.len()];
         let mut free_mem = vec![0u64; pool.len()];
         let mut host_active_inflight = vec![0usize; pool.len()];
+        let mut host_admitted_queued = vec![0usize; pool.len()];
         for (j, cap) in pool.iter().enumerate() {
             if cap.ready_secs > now + 1e-12 {
                 has_future_node = true;
@@ -354,7 +360,17 @@ pub(super) fn simulate_work(
                     if pool[j].memory_pressure && host_active_inflight[j] > 0 {
                         continue;
                     }
-                    if mem_need > 0 && free_mem[j] < mem_need {
+                    let can_reclaim = host_active_inflight[j] == 0 && host_admitted_queued[j] == 0;
+                    let avail_mem = if can_reclaim && pool[j].reclaimable_cache_mb > 0 {
+                        pool[j].effective_safe_memory_mb().saturating_sub(
+                            pool[j]
+                                .resident_mem_mb
+                                .saturating_sub(pool[j].reclaimable_cache_mb),
+                        )
+                    } else {
+                        free_mem[j]
+                    };
+                    if mem_need > 0 && avail_mem < mem_need {
                         continue;
                     }
                 }
@@ -364,6 +380,8 @@ pub(super) fn simulate_work(
                     free_mem[j] = free_mem[j].saturating_sub(mem_need);
                     if active_work[i].in_flight {
                         host_active_inflight[j] += 1;
+                    } else {
+                        host_admitted_queued[j] += 1;
                     }
                 }
                 limit -= take;

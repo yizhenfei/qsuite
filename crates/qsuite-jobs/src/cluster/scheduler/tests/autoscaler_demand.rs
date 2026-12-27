@@ -1,6 +1,21 @@
 use super::*;
 use crate::autoscaler::{AutoscalerRuntimeSettings, ScalingPolicy, worker_capacity};
 
+fn set_unit(cluster: &WorkerCluster, kind: ComputeKind, unit: f64) {
+    let mut s = cluster.scheduler.lock().unwrap();
+    s.costs.insert(
+        format!("{kind:?}"),
+        ComputeCostStat {
+            compute_kind: format!("{kind:?}"),
+            cost_version: VERSION,
+            work_unit: "item".into(),
+            ema_core_secs_per_unit: unit,
+            sample_count: 10,
+            updated_at: Utc::now().to_rfc3339(),
+        },
+    );
+}
+
 #[test]
 fn autoscaler_snapshot_propagates_inflight_memory_pressure_and_queue_wait_age() {
     let (_dir, c) = cluster();
@@ -2094,4 +2109,666 @@ fn autoscaler_fallback_worker_capacity_unconfigured_snapshot_and_odd_reserved_sc
         .collect();
     mems.sort_unstable();
     assert_eq!(mems, vec![7_000, 7_001]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn autoscaler_reclaimable_cache_restores_when_last_inflight_finishes_all_three_orders() {
+    // P1 regression fix: 4C / 22,214 MB host (no pressure, used=8,000 MB, reclaimable_cache=6,000 MB),
+    // queued 2C / 200 core-secs / 16,000 MB waited 60s.
+    // Busy host only has <=14,214 MB (<16,000 MB); once the LAST in-flight task finishes at t=160s
+    // (100s remaining at t=60s), the host turns idle with no pending/unacked leases and reclaims
+    // 6,000 MB => 20,214 MB >= 16,000 MB => queued runs 100s..200s => ETA=200s, within_target, 0 Spot.
+    #[derive(Clone, Copy)]
+    enum LastFinisher {
+        SingleShared,
+        DualShared,
+        Serial,
+    }
+    for (label, kind) in [
+        ("single_shared_last", LastFinisher::SingleShared),
+        ("dual_shared_last", LastFinisher::DualShared),
+        ("serial_last", LastFinisher::Serial),
+    ] {
+        let (endpoint, ecs) = start_loopback_ecs().await;
+        let (_dir, cfg, cluster, autoscaler) = prod_reconcile_fixture(endpoint);
+        let (_tx, shutdown) = watch::channel(false);
+        {
+            let mut nodes = cluster.nodes.lock().unwrap();
+            let caps = &mut nodes.get_mut(&1).unwrap().hello.capabilities.compute_kinds;
+            if !caps.contains(&ComputeKind::RunBacktest) {
+                caps.push(ComputeKind::RunBacktest);
+            }
+        }
+
+        let mut top5 = top5_request();
+        top5.items.truncate(1);
+        let mut short_in = Input::new(ComputeRequest::ScreenTop5(top5), None).unwrap();
+        let short_units = short_in.units(0..1).max(1) as f64;
+        let mut bt_in = Input::new(backtest_req(Vec::new()), None).unwrap();
+        let bt_units = bt_in.units(0..1).max(1) as f64;
+        {
+            let mut s = cluster.scheduler.lock().unwrap();
+            for (ck, unit) in [
+                (ComputeKind::EvalSeeds, 160.),
+                (ComputeKind::ScreenTop5, 120. / short_units),
+                (ComputeKind::RunBacktest, 160. / bt_units),
+                (ComputeKind::EvalCandidates, 100.),
+            ] {
+                s.costs.insert(
+                    format!("{ck:?}"),
+                    ComputeCostStat {
+                        compute_kind: format!("{ck:?}"),
+                        cost_version: VERSION,
+                        work_unit: "item".into(),
+                        ema_core_secs_per_unit: unit,
+                        sample_count: 10,
+                        updated_at: Utc::now().to_rfc3339(),
+                    },
+                );
+            }
+        }
+
+        let mut _replies = Vec::new();
+        let (first_attempt, last_attempt, reserved_total) = match kind {
+            LastFinisher::SingleShared => {
+                let mut inp = Input::new(seeds(1), None).unwrap();
+                inp.max_parallelism = 1;
+                let mut b = batch(10, 10, Arc::new(inp));
+                b.explicit_demand = Some(ResourceDemand {
+                    memory_mb: 4_000,
+                    ..Default::default()
+                });
+                cluster
+                    .scheduler
+                    .lock()
+                    .unwrap()
+                    .submit(b, TaskPriority::Normal);
+                let (a, r) = cluster.allocate(10, None).unwrap().unwrap();
+                assert!((a.chunk.estimate - 160.).abs() < 1e-3);
+                _replies.push(r);
+                (None, a, 4_000u64)
+            }
+            LastFinisher::DualShared => {
+                // First Shared: 4,000 MB / 120s (ends at t=60s, while second is still running).
+                short_in.max_parallelism = 1;
+                let mut b1 = batch(10, 10, Arc::new(short_in));
+                b1.explicit_demand = Some(ResourceDemand {
+                    memory_mb: 4_000,
+                    ..Default::default()
+                });
+                cluster
+                    .scheduler
+                    .lock()
+                    .unwrap()
+                    .submit(b1, TaskPriority::Normal);
+                let (a1, r1) = cluster.allocate(10, None).unwrap().unwrap();
+                assert!((a1.chunk.estimate - 120.).abs() < 1e-3);
+                _replies.push(r1);
+
+                // Second Shared (last): 4,000 MB / 160s (ends at t=100s).
+                let mut inp2 = Input::new(seeds(1), None).unwrap();
+                inp2.max_parallelism = 1;
+                let mut b2 = batch(11, 11, Arc::new(inp2));
+                b2.explicit_demand = Some(ResourceDemand {
+                    memory_mb: 4_000,
+                    ..Default::default()
+                });
+                cluster
+                    .scheduler
+                    .lock()
+                    .unwrap()
+                    .submit(b2, TaskPriority::Normal);
+                let (a2, r2) = cluster.allocate(11, None).unwrap().unwrap();
+                assert!((a2.chunk.estimate - 160.).abs() < 1e-3);
+                _replies.push(r2);
+                (Some(a1), a2, 8_000u64)
+            }
+            LastFinisher::Serial => {
+                // First Shared: 4,000 MB / 120s (ends at t=60s, while Serial is still running).
+                short_in.max_parallelism = 1;
+                let mut b1 = batch(10, 10, Arc::new(short_in));
+                b1.explicit_demand = Some(ResourceDemand {
+                    memory_mb: 4_000,
+                    ..Default::default()
+                });
+                cluster
+                    .scheduler
+                    .lock()
+                    .unwrap()
+                    .submit(b1, TaskPriority::Normal);
+                let (a1, r1) = cluster.allocate(10, None).unwrap().unwrap();
+                assert!((a1.chunk.estimate - 120.).abs() < 1e-3);
+                _replies.push(r1);
+
+                // Serial RunBacktest (last): 1,000 MB / 160s (ends at t=100s).
+                bt_in.max_parallelism = 1;
+                let mut b2 = batch(11, 11, Arc::new(bt_in));
+                b2.explicit_demand = Some(ResourceDemand {
+                    memory_mb: 1_000,
+                    ..Default::default()
+                });
+                cluster
+                    .scheduler
+                    .lock()
+                    .unwrap()
+                    .submit(b2, TaskPriority::Normal);
+                let (a2, r2) = cluster.allocate(11, None).unwrap().unwrap();
+                assert_eq!(a2.load.occupancy, Occupancy::Serial);
+                assert!((a2.chunk.estimate - 160.).abs() < 1e-3);
+                _replies.push(r2);
+                (Some(a1), a2, 5_000u64)
+            }
+        };
+
+        {
+            let mut nodes = cluster.nodes.lock().unwrap();
+            let t = &mut nodes.get_mut(&1).unwrap().telemetry;
+            t.report_seq += 1;
+            if let Some(a1) = &first_attempt {
+                t.request_running_ms.insert(a1.req_id, 60_000);
+            }
+            t.request_running_ms.insert(last_attempt.req_id, 60_000);
+            t.memory_used_mb = 8_000;
+            t.reclaimable_cache_mb = 6_000;
+            t.memory_reserved_mb = reserved_total;
+            t.memory_pressure = false;
+        }
+
+        let mut q_in = Input::new(candidate_req(2), None).unwrap();
+        q_in.max_parallelism = 2;
+        let mut bq = batch(12, 12, Arc::new(q_in));
+        bq.explicit_demand = Some(ResourceDemand {
+            memory_mb: 16_000,
+            ..Default::default()
+        });
+        let waited = Instant::now() - Duration::from_secs(60);
+        bq.submitted_at = waited;
+        bq.wait_started_at = Some(waited);
+        cluster
+            .scheduler
+            .lock()
+            .unwrap()
+            .submit(bq, TaskPriority::Normal);
+
+        // Before settle (t=60s..159s): real allocate() refuses (busy avail <= 10,214 < 16,000).
+        assert!(cluster.allocate(12, None).unwrap().is_none(), "{label}");
+
+        let demand = cluster.demand_snapshot();
+        assert_eq!(demand.host_budgets[&1].resident_mem_mb, 8_000, "{label}");
+        assert_eq!(
+            demand.host_budgets[&1].reclaimable_cache_mb, 6_000,
+            "{label}"
+        );
+
+        // Simulator at t=60s: ETA = 100s (wait for LAST in-flight) + 100s = 200s, within_target, 0 Spot!
+        autoscaler.set_gap_since_for_test(Some(Instant::now() - Duration::from_secs(60)));
+        autoscaler.reconcile(&cfg, &cluster, &shutdown).unwrap();
+        let snap = autoscaler.snapshot(&cluster);
+        assert_eq!(
+            snap.decision.reason, "within_target",
+            "{label} eta={:?} proj={:?}",
+            snap.decision.eta_secs, snap.decision.projected_eta_secs
+        );
+        assert!(
+            (snap.decision.eta_secs.unwrap() - 200.).abs() < 1.,
+            "{label} eta={:?}",
+            snap.decision.eta_secs
+        );
+        assert_eq!(snap.decision.requested_instances, 0, "{label}");
+        assert_eq!(ecs.lock().unwrap().run_instances_calls, 0, "{label}");
+
+        // If there was an earlier task, settling ONLY it must STILL refuse 16,000 MB (no early reclaim).
+        if let Some(a1) = first_attempt {
+            assert!(cluster.scheduler.lock().unwrap().settle(
+                &a1,
+                ChunkExecStats::default(),
+                true,
+                true
+            ));
+            {
+                let mut nodes = cluster.nodes.lock().unwrap();
+                let n = nodes.get_mut(&1).unwrap();
+                n.pending.remove(&a1.req_id);
+                n.telemetry.report_seq += 1;
+                n.telemetry.request_running_ms.remove(&a1.req_id);
+                n.telemetry.memory_reserved_mb = reserved_total - 4_000;
+            }
+            assert!(
+                cluster.allocate(12, None).unwrap().is_none(),
+                "{label}: real allocate() must still refuse while last task is running"
+            );
+        }
+
+        // Settling the LAST task makes host truly idle => 22,214 - (8,000 - 6,000) = 20,214 >= 16,000 => admitted!
+        assert!(cluster.scheduler.lock().unwrap().settle(
+            &last_attempt,
+            ChunkExecStats::default(),
+            true,
+            true
+        ));
+        {
+            let mut nodes = cluster.nodes.lock().unwrap();
+            let n = nodes.get_mut(&1).unwrap();
+            n.pending.remove(&last_attempt.req_id);
+            n.telemetry.report_seq += 1;
+            n.telemetry.request_running_ms.remove(&last_attempt.req_id);
+            n.telemetry.memory_reserved_mb = 0;
+        }
+        assert!(
+            cluster.allocate(12, None).unwrap().is_some(),
+            "{label}: real allocate() must admit 16,000 MB once last task settles"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn autoscaler_reclaimable_cache_never_reclaims_early_with_active_unacked_or_pending() {
+    // Negative protections aligned with node_budget():
+    // A. Still has another active in-flight task (260s) after short task (100s) ends: must NOT reclaim early.
+    // B. Cancelled / unacked lease remains after settle(release_lease=false): must NOT reclaim.
+    // C. Untracked pending reply (load=None) sits in node.pending: must NOT reclaim.
+    // D. Idle host reclaims cache for the FIRST queued task only, never double-lending to a 2nd concurrent queued task.
+
+    // --- Guard A: long in-flight task (260s) keeps host busy until t=200s => ETA=300s, total 360s => scale_up=1 ---
+    {
+        let (endpoint, ecs) = start_loopback_ecs().await;
+        let (_dir, cfg, cluster, autoscaler) = prod_reconcile_fixture(endpoint);
+        let (_tx, shutdown) = watch::channel(false);
+        let mut top5 = top5_request();
+        top5.items.truncate(1);
+        let mut short_in = Input::new(ComputeRequest::ScreenTop5(top5), None).unwrap();
+        let short_units = short_in.units(0..1).max(1) as f64;
+        {
+            let mut s = cluster.scheduler.lock().unwrap();
+            for (ck, unit) in [
+                (ComputeKind::EvalSeeds, 260.),
+                (ComputeKind::ScreenTop5, 100. / short_units),
+                (ComputeKind::EvalCandidates, 100.),
+            ] {
+                s.costs.insert(
+                    format!("{ck:?}"),
+                    ComputeCostStat {
+                        compute_kind: format!("{ck:?}"),
+                        cost_version: VERSION,
+                        work_unit: "item".into(),
+                        ema_core_secs_per_unit: unit,
+                        sample_count: 10,
+                        updated_at: Utc::now().to_rfc3339(),
+                    },
+                );
+            }
+        }
+        short_in.max_parallelism = 1;
+        let mut b1 = batch(10, 10, Arc::new(short_in));
+        b1.explicit_demand = Some(ResourceDemand {
+            memory_mb: 4_000,
+            ..Default::default()
+        });
+        cluster
+            .scheduler
+            .lock()
+            .unwrap()
+            .submit(b1, TaskPriority::Normal);
+        let (a1, _r1) = cluster.allocate(10, None).unwrap().unwrap();
+
+        let mut long_in = Input::new(seeds(1), None).unwrap();
+        long_in.max_parallelism = 1;
+        let mut b2 = batch(11, 11, Arc::new(long_in));
+        b2.explicit_demand = Some(ResourceDemand {
+            memory_mb: 4_000,
+            ..Default::default()
+        });
+        cluster
+            .scheduler
+            .lock()
+            .unwrap()
+            .submit(b2, TaskPriority::Normal);
+        let (a2, _r2) = cluster.allocate(11, None).unwrap().unwrap();
+        {
+            let mut nodes = cluster.nodes.lock().unwrap();
+            let t = &mut nodes.get_mut(&1).unwrap().telemetry;
+            t.report_seq += 1;
+            t.request_running_ms.insert(a1.req_id, 60_000);
+            t.request_running_ms.insert(a2.req_id, 60_000);
+            t.memory_used_mb = 8_000;
+            t.reclaimable_cache_mb = 6_000;
+            t.memory_reserved_mb = 8_000;
+        }
+        let mut q_in = Input::new(candidate_req(2), None).unwrap();
+        q_in.max_parallelism = 2;
+        let mut bq = batch(12, 12, Arc::new(q_in));
+        bq.explicit_demand = Some(ResourceDemand {
+            memory_mb: 16_000,
+            ..Default::default()
+        });
+        let waited = Instant::now() - Duration::from_secs(60);
+        bq.submitted_at = waited;
+        bq.wait_started_at = Some(waited);
+        cluster
+            .scheduler
+            .lock()
+            .unwrap()
+            .submit(bq, TaskPriority::Normal);
+
+        autoscaler.set_gap_since_for_test(Some(Instant::now() - Duration::from_secs(60)));
+        autoscaler.reconcile(&cfg, &cluster, &shutdown).unwrap();
+        let snap = autoscaler.snapshot(&cluster);
+        assert_eq!(snap.decision.reason, "scale_up");
+        assert!((snap.decision.eta_secs.unwrap() - 300.).abs() < 1.);
+        assert_eq!(ecs.lock().unwrap().run_instances_calls, 1);
+
+        // Real settle() of the short task still refuses 16,000 MB while long task runs.
+        assert!(cluster.scheduler.lock().unwrap().settle(
+            &a1,
+            ChunkExecStats::default(),
+            true,
+            true
+        ));
+        {
+            let mut nodes = cluster.nodes.lock().unwrap();
+            let n = nodes.get_mut(&1).unwrap();
+            n.pending.remove(&a1.req_id);
+            n.telemetry.report_seq += 1;
+            n.telemetry.request_running_ms.remove(&a1.req_id);
+            n.telemetry.memory_reserved_mb = 4_000;
+        }
+        assert!(cluster.allocate(12, None).unwrap().is_none());
+    }
+
+    // --- Guard B: cancelled/unacked lease blocks reclaimable_cache ---
+    {
+        let (endpoint, ecs) = start_loopback_ecs().await;
+        let (_dir, cfg, cluster, autoscaler) = prod_reconcile_fixture(endpoint);
+        let (_tx, shutdown) = watch::channel(false);
+        set_unit(&cluster, ComputeKind::EvalSeeds, 160.);
+        set_unit(&cluster, ComputeKind::EvalCandidates, 100.);
+
+        let mut inp = Input::new(seeds(1), None).unwrap();
+        inp.max_parallelism = 1;
+        let mut b = batch(10, 10, Arc::new(inp));
+        b.explicit_demand = Some(ResourceDemand {
+            memory_mb: 4_000,
+            ..Default::default()
+        });
+        cluster
+            .scheduler
+            .lock()
+            .unwrap()
+            .submit(b, TaskPriority::Normal);
+        let (a, _r) = cluster.allocate(10, None).unwrap().unwrap();
+        // Settle with release_lease=false => lease stays cancelled=true (unacked_mem_mb=4,000).
+        assert!(cluster.scheduler.lock().unwrap().settle(
+            &a,
+            ChunkExecStats::default(),
+            false,
+            false
+        ));
+        {
+            let mut nodes = cluster.nodes.lock().unwrap();
+            let n = nodes.get_mut(&1).unwrap();
+            n.pending.remove(&a.req_id);
+            n.telemetry.report_seq += 1;
+            n.telemetry.memory_used_mb = 8_000;
+            n.telemetry.reclaimable_cache_mb = 6_000;
+            n.telemetry.memory_reserved_mb = 0;
+        }
+        let mut q_in = Input::new(candidate_req(2), None).unwrap();
+        q_in.max_parallelism = 2;
+        let mut bq = batch(12, 12, Arc::new(q_in));
+        bq.explicit_demand = Some(ResourceDemand {
+            memory_mb: 16_000,
+            ..Default::default()
+        });
+        let waited = Instant::now() - Duration::from_secs(60);
+        bq.submitted_at = waited;
+        bq.wait_started_at = Some(waited);
+        cluster
+            .scheduler
+            .lock()
+            .unwrap()
+            .submit(bq, TaskPriority::Normal);
+
+        assert!(cluster.allocate(12, None).unwrap().is_none());
+        let demand = cluster.demand_snapshot();
+        assert_eq!(demand.host_budgets[&1].reclaimable_cache_mb, 0);
+        autoscaler.set_gap_since_for_test(Some(Instant::now() - Duration::from_secs(60)));
+        autoscaler.reconcile(&cfg, &cluster, &shutdown).unwrap();
+        let snap = autoscaler.snapshot(&cluster);
+        assert_eq!(snap.decision.reason, "scale_up");
+        assert_eq!(ecs.lock().unwrap().run_instances_calls, 1);
+    }
+
+    // --- Guard C: untracked pending reply in node.pending blocks reclaimable_cache ---
+    {
+        let (endpoint, ecs) = start_loopback_ecs().await;
+        let (_dir, cfg, cluster, autoscaler) = prod_reconcile_fixture(endpoint);
+        let (_tx, shutdown) = watch::channel(false);
+        set_unit(&cluster, ComputeKind::EvalCandidates, 100.);
+        let (reply_tx, _reply_rx) = oneshot::channel();
+        {
+            let mut nodes = cluster.nodes.lock().unwrap();
+            let n = nodes.get_mut(&1).unwrap();
+            n.pending.insert(
+                999,
+                Pending {
+                    sampled: false,
+                    load: None,
+                    progress_tx: None,
+                    workload: WorkloadId::SeedRun(999),
+                    reply: reply_tx,
+                },
+            );
+            n.telemetry.report_seq += 1;
+            n.telemetry.memory_used_mb = 8_000;
+            n.telemetry.reclaimable_cache_mb = 6_000;
+            n.telemetry.memory_reserved_mb = 0;
+        }
+        let mut q_in = Input::new(candidate_req(2), None).unwrap();
+        q_in.max_parallelism = 2;
+        let mut bq = batch(12, 12, Arc::new(q_in));
+        bq.explicit_demand = Some(ResourceDemand {
+            memory_mb: 16_000,
+            ..Default::default()
+        });
+        let waited = Instant::now() - Duration::from_secs(60);
+        bq.submitted_at = waited;
+        bq.wait_started_at = Some(waited);
+        cluster
+            .scheduler
+            .lock()
+            .unwrap()
+            .submit(bq, TaskPriority::Normal);
+
+        assert!(cluster.allocate(12, None).unwrap().is_none());
+        let demand = cluster.demand_snapshot();
+        assert_eq!(demand.host_budgets[&1].reclaimable_cache_mb, 0);
+        autoscaler.set_gap_since_for_test(Some(Instant::now() - Duration::from_secs(60)));
+        autoscaler.reconcile(&cfg, &cluster, &shutdown).unwrap();
+        let snap = autoscaler.snapshot(&cluster);
+        assert_eq!(snap.decision.reason, "scale_up");
+        assert_eq!(ecs.lock().unwrap().run_instances_calls, 1);
+    }
+
+    // --- Guard D: idle host never double-lends reclaimable_cache to a 2nd concurrent queued task ---
+    {
+        let (endpoint, ecs) = start_loopback_ecs().await;
+        let (_dir, cfg, cluster, autoscaler) = prod_reconcile_fixture(endpoint);
+        let (_tx, shutdown) = watch::channel(false);
+        set_unit(&cluster, ComputeKind::EvalCandidates, 200.);
+        {
+            let mut nodes = cluster.nodes.lock().unwrap();
+            let t = &mut nodes.get_mut(&1).unwrap().telemetry;
+            t.report_seq += 1;
+            t.memory_used_mb = 8_000;
+            t.reclaimable_cache_mb = 6_000;
+            t.memory_reserved_mb = 0;
+        }
+        let waited = Instant::now() - Duration::from_secs(60);
+        for bid in [12u64, 13u64] {
+            let mut q_in = Input::new(candidate_req(1), None).unwrap();
+            q_in.max_parallelism = 1;
+            let mut bq = batch(bid as i64, bid, Arc::new(q_in));
+            bq.explicit_demand = Some(ResourceDemand {
+                memory_mb: 12_000,
+                ..Default::default()
+            });
+            bq.submitted_at = waited;
+            bq.wait_started_at = Some(waited);
+            cluster
+                .scheduler
+                .lock()
+                .unwrap()
+                .submit(bq, TaskPriority::Normal);
+        }
+
+        // 1st queued (12,000 MB) fits on idle host (20,214 MB); 2nd queued (12,000 MB) sees busy
+        // host (22,214 - 8,000 - 12,000 = 2,214 MB < 12,000 MB) => runs sequentially => ETA=400s, scale_up=1!
+        autoscaler.set_gap_since_for_test(Some(Instant::now() - Duration::from_secs(60)));
+        autoscaler.reconcile(&cfg, &cluster, &shutdown).unwrap();
+        let snap = autoscaler.snapshot(&cluster);
+        assert_eq!(snap.decision.reason, "scale_up");
+        assert!((snap.decision.eta_secs.unwrap() - 400.).abs() < 1.);
+        assert_eq!(ecs.lock().unwrap().run_instances_calls, 1);
+
+        // Real allocate() confirms: 1st admits, 2nd immediately refuses (never double-lends 6,000 MB).
+        let (_a1, _r1) = cluster.allocate(12, None).unwrap().unwrap();
+        assert!(cluster.allocate(13, None).unwrap().is_none());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn autoscaler_reclaimable_cache_128mb_exact_1mb_boundary_matches_settle() {
+    // 128 MB small cache + exact 1 MB boundary:
+    // 4C / 22,214 MB host, used = 6,300 MB, reclaimable_cache = 128 MB, 1C Shared 4,000 MB / 160s
+    // (100s left at t=60s).
+    // Busy idle-without-reclaim = 22,214 - 6,300 = 15,914 MB;
+    // True idle with 128 MB reclaim = 22,214 - (6,300 - 128) = 16,042 MB!
+    // - Queued 16,042 MB (exact available): admitted at t=100s => ETA=200s, within_target, 0 Spot.
+    // - Queued 16,043 MB (+1 MB over available): never fits on local => ETA=None, scale_up=1 Spot.
+    for (
+        label,
+        queued_mem_mb,
+        expected_reason,
+        expected_eta,
+        expected_launches,
+        admit_after_settle,
+    ) in [
+        (
+            "exact_16042_admitted_with_128mb_reclaim",
+            16_042u64,
+            "within_target",
+            Some(200.),
+            0usize,
+            true,
+        ),
+        (
+            "plus_1mb_16043_refused_after_settle",
+            16_043,
+            "scale_up",
+            None,
+            1,
+            false,
+        ),
+    ] {
+        let (endpoint, ecs) = start_loopback_ecs().await;
+        let (_dir, cfg, cluster, autoscaler) = prod_reconcile_fixture(endpoint);
+        let (_tx, shutdown) = watch::channel(false);
+        set_unit(&cluster, ComputeKind::EvalSeeds, 160.);
+        set_unit(&cluster, ComputeKind::EvalCandidates, 100.);
+
+        let mut inp = Input::new(seeds(1), None).unwrap();
+        inp.max_parallelism = 1;
+        let mut b = batch(10, 10, Arc::new(inp));
+        b.explicit_demand = Some(ResourceDemand {
+            memory_mb: 4_000,
+            ..Default::default()
+        });
+        cluster
+            .scheduler
+            .lock()
+            .unwrap()
+            .submit(b, TaskPriority::Normal);
+        let (a, _r) = cluster.allocate(10, None).unwrap().unwrap();
+
+        {
+            let mut nodes = cluster.nodes.lock().unwrap();
+            let t = &mut nodes.get_mut(&1).unwrap().telemetry;
+            t.report_seq += 1;
+            t.request_running_ms.insert(a.req_id, 60_000);
+            t.memory_used_mb = 6_300;
+            t.reclaimable_cache_mb = 128;
+            t.memory_reserved_mb = 4_000;
+            t.memory_pressure = false;
+        }
+
+        let mut q_in = Input::new(candidate_req(2), None).unwrap();
+        q_in.max_parallelism = 2;
+        let mut bq = batch(12, 12, Arc::new(q_in));
+        bq.explicit_demand = Some(ResourceDemand {
+            memory_mb: queued_mem_mb,
+            ..Default::default()
+        });
+        let waited = Instant::now() - Duration::from_secs(60);
+        bq.submitted_at = waited;
+        bq.wait_started_at = Some(waited);
+        cluster
+            .scheduler
+            .lock()
+            .unwrap()
+            .submit(bq, TaskPriority::Normal);
+
+        // Busy host (22,214 - 6,300 - 4,000 = 11,914 MB) refuses both before settle.
+        assert!(cluster.allocate(12, None).unwrap().is_none(), "{label}");
+
+        let demand = cluster.demand_snapshot();
+        assert_eq!(demand.host_budgets[&1].resident_mem_mb, 6_300, "{label}");
+        assert_eq!(demand.host_budgets[&1].reclaimable_cache_mb, 128, "{label}");
+
+        autoscaler.set_gap_since_for_test(Some(Instant::now() - Duration::from_secs(60)));
+        autoscaler.reconcile(&cfg, &cluster, &shutdown).unwrap();
+        let snap = autoscaler.snapshot(&cluster);
+        assert_eq!(
+            snap.decision.reason, expected_reason,
+            "{label} eta={:?} proj={:?}",
+            snap.decision.eta_secs, snap.decision.projected_eta_secs
+        );
+        match expected_eta {
+            Some(exp) => assert!(
+                (snap.decision.eta_secs.unwrap() - exp).abs() < 1.,
+                "{label} eta={:?}",
+                snap.decision.eta_secs
+            ),
+            None => assert!(snap.decision.eta_secs.is_none(), "{label}"),
+        }
+        assert_eq!(
+            snap.decision.requested_instances, expected_launches,
+            "{label}"
+        );
+        assert_eq!(
+            ecs.lock().unwrap().run_instances_calls,
+            expected_launches,
+            "{label}"
+        );
+
+        // Real settle() makes host idle: available memory = 22,214 - (6,300 - 128) = 16,042 MB.
+        assert!(cluster.scheduler.lock().unwrap().settle(
+            &a,
+            ChunkExecStats::default(),
+            true,
+            true
+        ));
+        {
+            let mut nodes = cluster.nodes.lock().unwrap();
+            let n = nodes.get_mut(&1).unwrap();
+            n.pending.remove(&a.req_id);
+            n.telemetry.report_seq += 1;
+            n.telemetry.request_running_ms.remove(&a.req_id);
+            n.telemetry.memory_reserved_mb = 0;
+        }
+        assert_eq!(
+            cluster.allocate(12, None).unwrap().is_some(),
+            admit_after_settle,
+            "{label}: real allocate() exact 1 MB boundary"
+        );
+    }
 }

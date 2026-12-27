@@ -33,6 +33,7 @@ pub struct HostBudgetSnapshot {
     pub effective_safe_mb: u64,
     pub idle_mem_limit_mb: u64,
     pub resident_mem_mb: u64,
+    pub reclaimable_cache_mb: u64,
     pub memory_pressure: bool,
     pub releases: Vec<HostRelease>,
 }
@@ -2854,22 +2855,37 @@ impl ComputeScheduler {
                         && (l.report_seq_at_grant >= t.report_seq || l.cancelled)
                 })
                 .fold(0u64, |acc, l| acc.saturating_add(l.memory_mb));
-            let reclaimable = if n.pending.is_empty() && unacked_mem_mb == 0 {
-                t.reclaimable_cache_mb
-            } else {
-                0
-            };
-            let used_mb = t.memory_used_mb.saturating_sub(reclaimable);
+            let used_mb = t.memory_used_mb;
             let raw_total_reserved_mb = t.memory_reserved_mb.saturating_add(unacked_mem_mb);
             let memory_pressure = t.memory_pressure || t.wait_reason.as_deref() == Some("memory");
 
             let mut running_reqs: Vec<(u64, u64)> =
                 live_shared_reqs.remove(&id).unwrap_or_default();
+            let mut tracked_req_ids: HashSet<u64> =
+                running_reqs.iter().map(|&(req, _)| req).collect();
             for &(req, _, _, req_mb) in &fixed_slots {
+                tracked_req_ids.insert(req);
                 if req_mb > 0 {
                     running_reqs.push((req, req_mb));
                 }
             }
+            // Align with `node_budget()`: reclaimable_cache_mb can only be reclaimed once
+            // all tracked attempts complete AND there are no untracked pending replies or
+            // persistent unacked/cancelled leases keeping the host non-idle.
+            let has_untracked_pending = n.pending.keys().any(|req| !tracked_req_ids.contains(req));
+            let has_persistent_unacked_lease = self.leases.values().any(|l| {
+                l.worker_id == id
+                    && l.session_id == n.hello.session_id
+                    && l.memory_mb > 0
+                    && (l.cancelled
+                        || (l.report_seq_at_grant >= t.report_seq
+                            && !tracked_req_ids.contains(&l.req_id)))
+            });
+            let reclaimable_cache_mb = if !has_untracked_pending && !has_persistent_unacked_lease {
+                t.reclaimable_cache_mb.min(t.memory_used_mb)
+            } else {
+                0
+            };
             running_reqs.sort_unstable_by_key(|&(req, _)| req);
             let sum_req_mb: u64 = running_reqs
                 .iter()
@@ -2933,6 +2949,7 @@ impl ComputeScheduler {
                     effective_safe_mb,
                     idle_mem_limit_mb,
                     resident_mem_mb,
+                    reclaimable_cache_mb,
                     memory_pressure,
                     releases: host_releases,
                 },

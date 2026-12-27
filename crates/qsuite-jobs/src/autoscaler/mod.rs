@@ -802,46 +802,61 @@ fn worker_host_capacity(
         0 => w.hello.compute_threads,
         n => n.min(w.hello.compute_threads),
     };
-    let (safe_memory_mb, memory_mb, resident_mem_mb, memory_pressure, releases) =
-        if let Some(budget) = d.host_budgets.get(&w.worker_id) {
-            (
-                budget.effective_safe_mb,
-                budget.idle_mem_limit_mb,
-                budget.resident_mem_mb,
-                budget.memory_pressure,
-                budget.releases.clone(),
-            )
+    let (
+        safe_memory_mb,
+        memory_mb,
+        resident_mem_mb,
+        reclaimable_cache_mb,
+        memory_pressure,
+        releases,
+    ) = if let Some(budget) = d.host_budgets.get(&w.worker_id) {
+        (
+            budget.effective_safe_mb,
+            budget.idle_mem_limit_mb,
+            budget.resident_mem_mb,
+            budget.reclaimable_cache_mb,
+            budget.memory_pressure,
+            budget.releases.clone(),
+        )
+    } else {
+        let safe_memory_mb = if w.telemetry.memory_safe_limit_mb > 0 {
+            w.telemetry
+                .memory_safe_limit_mb
+                .min(w.hello.memory_limit_mb)
         } else {
-            let safe_memory_mb = if w.telemetry.memory_safe_limit_mb > 0 {
-                w.telemetry
-                    .memory_safe_limit_mb
-                    .min(w.hello.memory_limit_mb)
-            } else {
-                w.hello.memory_limit_mb
-            };
-            let memory_mb = safe_memory_mb.saturating_sub(w.telemetry.non_reclaimable_baseline_mb);
-            let resident_mem_mb = w.telemetry.memory_used_mb;
-            let memory_pressure =
-                w.telemetry.memory_pressure || w.telemetry.wait_reason.as_deref() == Some("memory");
-            let releases = d
-                .releases
-                .get(&w.worker_id)
-                .into_iter()
-                .flatten()
-                .map(|&(rel_threads, ready_secs)| HostRelease {
-                    threads: rel_threads,
-                    ready_secs,
-                    reserved_mem_mb: 0,
-                })
-                .collect();
-            (
-                safe_memory_mb,
-                memory_mb,
-                resident_mem_mb,
-                memory_pressure,
-                releases,
-            )
+            w.hello.memory_limit_mb
         };
+        let memory_mb = safe_memory_mb.saturating_sub(w.telemetry.non_reclaimable_baseline_mb);
+        let resident_mem_mb = w.telemetry.memory_used_mb;
+        let reclaimable_cache_mb = if w.active_batches == 0 {
+            w.telemetry
+                .reclaimable_cache_mb
+                .min(w.telemetry.memory_used_mb)
+        } else {
+            0
+        };
+        let memory_pressure =
+            w.telemetry.memory_pressure || w.telemetry.wait_reason.as_deref() == Some("memory");
+        let releases = d
+            .releases
+            .get(&w.worker_id)
+            .into_iter()
+            .flatten()
+            .map(|&(rel_threads, ready_secs)| HostRelease {
+                threads: rel_threads,
+                ready_secs,
+                reserved_mem_mb: 0,
+            })
+            .collect();
+        (
+            safe_memory_mb,
+            memory_mb,
+            resident_mem_mb,
+            reclaimable_cache_mb,
+            memory_pressure,
+            releases,
+        )
+    };
     Capacity {
         worker_id: Some(w.worker_id),
         threads,
@@ -849,6 +864,7 @@ fn worker_host_capacity(
         memory_mb,
         safe_memory_mb,
         resident_mem_mb,
+        reclaimable_cache_mb,
         memory_pressure,
         accepts_new_queued,
         releases,
