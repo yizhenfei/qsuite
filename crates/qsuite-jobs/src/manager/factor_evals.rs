@@ -965,10 +965,9 @@ impl JobManager {
                 defaults.end = Some(source.end_date.parse().map_err(|_| invalid())?);
                 if defaults.universe.to_string() != source.universe
                     || source.benchmark != study.benchmark
-                    || f64_bits(defaults.fee_bps) != f64_bits(source.fee_bps)
                 {
                     return Err(JobsError::Conflict(
-                        "archived universe, benchmark, or fee_bps differs from study".into(),
+                        "archived universe or benchmark differs from study".into(),
                     ));
                 }
                 input.params = locked_param_map(&source.param_overrides_json)?;
@@ -1962,7 +1961,7 @@ mod tests {
                 Ok(eid)
             })
             .unwrap();
-        let err = manager
+        let backfill_job = manager
             .submit_factor_eval(
                 &study.id.to_string(),
                 SubmitFactorEval {
@@ -1976,10 +1975,54 @@ mod tests {
                     ..Default::default()
                 },
             )
+            .expect("fee_bps backfill should succeed using study.fee_bps");
+        let backfill_req_json: String = manager
+            .db_pool()
+            .read()
+            .query_row(
+                "SELECT request_json FROM factor_eval_tasks WHERE task_id = ?1",
+                [backfill_job.task_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let backfill_spec: FactorEvalTaskSpec = serde_json::from_str(&backfill_req_json).unwrap();
+        assert_eq!(backfill_spec.eval_config.unwrap().fee_bps, 15.0);
+
+        // Universe mismatch on backfill must still return Conflict.
+        let bad_universe_eval_id: i64 = manager
+            .db_pool()
+            .write_tx(|tx| -> Result<i64> {
+                tx.execute(
+                    "INSERT INTO factor_evals(factor_id,eval_config_hash,market,bar_interval,fee_bps,data_latest_date,start_date,end_date,trading_days,universe,benchmark,min_list_days,neutralize,exec_price,truncation,decay,booksize,ic_horizon,param_overrides_json,ic_periods,excess_pnl,total_excess_return,ann_excess_return,ann_raw_return,max_drawdown,max_dd_days,win_days_ratio,avg_long_count,avg_pool_count,limit_up_blocked_count,limit_up_blocked_ratio,limit_down_blocked_count,suspended_blocked_count,detail_json,evaluated_at)
+                     VALUES(?1,'legacy_bad_univ_h','cn_a','1d',15.0,'2024-06-28','2024-01-02','2024-06-28',10,'csi300','000300.SH',0,'market','open',0.08,0,10000000.0,1,'{}',10,0.0,0.0,0.0,0.0,0.0,0,0.5,10.0,20.0,0,0.0,0,0,'{\"yearly_breakdown\":[]}','2024-06-29T00:00:00Z')",
+                    [factor.id],
+                )?;
+                let eid = tx.last_insert_rowid();
+                tx.execute(
+                    "UPDATE study_segment_evals SET eval_id=?1 WHERE study_id=?2 AND factor_id=?3 AND segment_seq=1",
+                    rusqlite::params![eid, study.id, factor.id],
+                )?;
+                Ok(eid)
+            })
+            .unwrap();
+        let err = manager
+            .submit_factor_eval(
+                &study.id.to_string(),
+                SubmitFactorEval {
+                    factor: factor.id.to_string(),
+                    segment_seq: Some(1),
+                    backfill: Some(BackfillTarget {
+                        eval_id: bad_universe_eval_id,
+                        evaluated_at: "2024-06-29T00:00:00Z".into(),
+                        eval_config_hash: "legacy_bad_univ_h".into(),
+                    }),
+                    ..Default::default()
+                },
+            )
             .unwrap_err();
         assert!(
-            matches!(err, JobsError::Conflict(ref msg) if msg.contains("fee_bps")),
-            "expected fee_bps backfill conflict, got {err:?}"
+            matches!(err, JobsError::Conflict(ref msg) if msg.contains("universe")),
+            "expected universe backfill conflict, got {err:?}"
         );
     }
 
