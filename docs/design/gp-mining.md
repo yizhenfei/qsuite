@@ -556,7 +556,8 @@ pub struct EvalGpBatchOutput {
 
 ### 5.3 断点续跑、算力预测、计费与可观测性
 
-- **断点续跑（`task_checkpoints`）**：每代结束时在短 `write_tx` 内同步更新 `gp_generation_stats`、`gp_mining_runs` 汇总计数与 `task_checkpoints.cursor_json`（包含当前已完成代次、`rng_seed` + 已消费步数 / serialized `ChaCha8Rng`、当前种群表达式与 `ancestors`、Hall-of-Fame 列表及有界 `seen_canonical_hashes`）。支持优雅 `pause` / `resume` 及 `qsuited` 重启零丢失续跑。
+- 为支持**断点续跑**，每代结束时保存 `gp_generation_stats`、`gp_mining_runs` 汇总和 `task_checkpoints.cursor_json`。游标保留已完成代次、随机数种子和位置、待求值种群及祖先、精英与去重集合。首次求值前暂停或排空也可保存已生成的初始种群，此时 `generation=0`。检查点提交序号 `commit_seq` 从 1 开始，游标更新时递增，沿用已绑定的行情快照。
+- **恢复检查**先校验快照与产物引用，再核对 GP 状态、种子和已提交进度。旧库的零序号仅接受尚无求值及代际结果的合法 GP 初始种群，按原游标继续。仅完成首次行情绑定的输入游标须有正序号且与该任务配置相符。损坏、过期或任务类型不符的记录按恢复失败处理。
 - **`SupplyForecast` 算力需求预测**：演化阶段经 `SupplyGuard` 按 `(task_id, run_epoch, ComputeKind::EvalGpBatch)` 实时上报剩余 `(generations_total - generations_completed) * expected_evals_per_gen` 工作量及并行上限；进入准入阶段后切换为 `EvalCandidates` / `CurateScreen` / `ExactDedup`；任务结束、取消或 `Drop` 自动归零。
 - **真实核秒记账**：所有计算请求（含快筛、粗筛、`evo_val` 检验、窗口探测与 Gate 1/2）均仅在调度器返回有效回执后调用 `add_task_core_secs_in` 累加，预测值绝不入账。
 - **任务阶段与等待原因**：

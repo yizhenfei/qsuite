@@ -1,8 +1,10 @@
 mod common;
+#[path = "../../../crates/qsuite-jobs/tests/common/market.rs"]
+mod market;
 
 use axum::http::{Method, StatusCode};
 use common::api;
-use qsuite_factor_service::CurationRunMode;
+use qsuite_factor_service::{CurationRunMode, CurationRunStatus, CurationVerdict};
 use qsuite_jobs::{BackgroundTaskStatus, JobManager, JobsConfig, JobsError};
 use qsuite_storage::{
     PathSource, StorageLayout,
@@ -66,20 +68,38 @@ fn manager_with_worker_server(bind: SocketAddr, local: bool) -> (tempfile::TempD
     (dir, JobManager::new(config).unwrap())
 }
 
+async fn create_pending_factor(manager: &JobManager, dir: &tempfile::TempDir) -> i64 {
+    let factor = api(
+        &build_router(manager.clone(), dir.path().join("web")),
+        Method::POST,
+        "/api/factors",
+        Some(json!({"toml": "[steps]\noutput = 'close'"})),
+        StatusCode::CREATED,
+    )
+    .await;
+    factor["id"].as_i64().unwrap()
+}
+
 #[tokio::test]
 async fn failed_start_releases_ownership_for_standalone_dispatch() {
     let occupied = TcpListener::bind("127.0.0.1:0").unwrap();
-    let (_dir, manager) = manager_with_worker_server(occupied.local_addr().unwrap(), true);
+    let (dir, manager) = manager_with_worker_server(occupied.local_addr().unwrap(), true);
+    market::fixture(&manager.layout().market_dir(), 10);
     let (_stop, shutdown) = watch::channel(false);
-    let (notify, ready) = oneshot::channel();
-    let error = manager
-        .run_scheduler_with_ready(shutdown, Some(notify))
-        .await
-        .unwrap_err();
-    assert!(matches!(error, JobsError::Io(e) if e.kind() == std::io::ErrorKind::AddrInUse));
-    assert!(ready.await.is_err());
-    assert!(!manager.is_scheduler_running());
+    // The second attempt must get past the dispatch lock and reach bind again.
+    for _ in 0..2 {
+        let (notify, ready) = oneshot::channel();
+        let error = manager
+            .run_scheduler_with_ready(shutdown.clone(), Some(notify))
+            .await
+            .unwrap_err();
+        assert!(matches!(error, JobsError::Io(e) if e.kind() == std::io::ErrorKind::AddrInUse));
+        assert!(ready.await.is_err());
+        assert!(!manager.is_scheduler_running());
+    }
     drop(occupied);
+
+    let factor_id = create_pending_factor(&manager, &dir).await;
     let task = timeout(
         Duration::from_secs(30),
         manager.trigger_curation(CurationRunMode::Incremental, true),
@@ -87,8 +107,72 @@ async fn failed_start_releases_ownership_for_standalone_dispatch() {
     .await
     .unwrap()
     .unwrap();
-    assert_eq!(task.status, BackgroundTaskStatus::Completed);
-    assert_eq!(manager.task(task.task_id).unwrap().run_epoch, 1);
+    let service = manager.factor_service();
+    let curation = service.curation();
+    let run = curation.get_run(task.curation_run_id.unwrap()).unwrap();
+    assert_eq!(run.status, CurationRunStatus::Completed, "{run:?}");
+    assert!(run.error_message.is_none());
+    assert_eq!(task.status, BackgroundTaskStatus::Completed, "{task:?}");
+    assert!(task.error_message.is_none());
+    assert_eq!((task.scanned_count, run.scanned_count), (1, 1));
+    let record = curation
+        .get_factor_curation(&factor_id.to_string())
+        .unwrap()
+        .unwrap();
+    assert_eq!(record.verdict, CurationVerdict::Keep);
+
+    let state = manager.task_view(task.task_id).unwrap();
+    assert_eq!((state.run_epoch, state.status), (1, TaskStatus::Completed));
+    assert_eq!(state.stage.as_deref(), Some("已完成"));
+    assert!(state.error_message.is_none());
+    for kind in ["PrepareCuration", "CurateInspect"] {
+        let counts = &state.biz_counters["compute"][kind];
+        assert_eq!(counts["attempts"], 1, "{kind}: {counts}");
+        assert_eq!(counts["failures"], 0, "{kind}: {counts}");
+    }
+}
+
+#[tokio::test]
+async fn standalone_curation_without_market_fails_both_run_and_task() {
+    let (dir, manager) = manager_with_worker_server("127.0.0.1:0".parse().unwrap(), true);
+    let factor_id = create_pending_factor(&manager, &dir).await;
+    let result = timeout(
+        Duration::from_secs(30),
+        manager.trigger_curation(CurationRunMode::Incremental, true),
+    )
+    .await
+    .unwrap();
+    let Err(JobsError::External(error)) = result else {
+        panic!("expected preparation failure, got {result:?}");
+    };
+    assert!(error.contains("manifest not found"), "{error}");
+    let id = manager
+        .db_pool()
+        .read()
+        .query_row("SELECT task_id FROM curation_tasks", [], |row| row.get(0))
+        .unwrap();
+    let task = manager.get_curation_task(id).unwrap();
+    let service = manager.factor_service();
+    let curation = service.curation();
+    let run = curation.get_run(task.curation_run_id.unwrap()).unwrap();
+    assert_eq!(run.status, CurationRunStatus::Failed);
+    assert_eq!(task.status, BackgroundTaskStatus::Failed);
+    assert_eq!((task.scanned_count, run.scanned_count), (0, 0));
+    assert!(
+        curation
+            .get_factor_curation(&factor_id.to_string())
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(run.error_message, task.error_message);
+    let state = manager.task_view(id).unwrap();
+    assert_eq!((state.run_epoch, state.status), (1, TaskStatus::Failed));
+    assert_eq!(state.stage.as_deref(), Some("执行失败"));
+    assert_eq!(state.error_message, task.error_message);
+    assert_eq!(state.error_message, Some(error));
+    let prepare = &state.biz_counters["compute"]["PrepareCuration"];
+    assert_eq!(prepare["attempts"], 3);
+    assert_eq!(prepare["failures"], prepare["attempts"]);
 }
 
 #[tokio::test]

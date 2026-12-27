@@ -5,7 +5,7 @@ use qsuite_factor_service::{
 };
 use qsuite_factor_types::gp::{GpLiveProgress, GpMineConfig};
 use qsuite_research::gp::{self, GpRunOutcome};
-use qsuite_storage::tasks::TaskStore;
+use qsuite_storage::tasks::{TaskCheckpoint, TaskStore};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 struct GpLiveProgressClear<'a> {
@@ -68,6 +68,75 @@ pub struct GpMiningRunDetailResponse {
     pub detail: GpMiningRunDetail,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub live_progress: Option<GpLiveProgress>,
+}
+
+pub(super) fn validate_gp_checkpoint(
+    db: &rusqlite::Connection,
+    task_id: i64,
+    cp: &TaskCheckpoint,
+) -> Result<()> {
+    let run = FactorService::get_gp_mining_run_in(db, task_id)?;
+    let invalid = || JobsError::Invalid("incompatible or corrupt GP checkpoint".into());
+    if cp.task_id != task_id || usize::try_from(run.progress_done) != Ok(run.generations_completed)
+    {
+        return Err(invalid());
+    }
+    if run.generations_completed == 0
+        && (run.total_evaluated != 0
+            || run.hall_of_fame_size != 0
+            || run.total_accepted != 0
+            || db
+                .prepare(
+                    "SELECT 1 FROM gp_generation_stats WHERE run_id=?1
+                 UNION ALL SELECT 1 FROM gp_mining_elites WHERE run_id=?1",
+                )?
+                .exists([task_id])?)
+    {
+        return Err(invalid());
+    }
+    // Binding the first market snapshot can precede the first generation.
+    // This input cursor is the only valid alternative to a full engine state.
+    let Ok(state) = serde_json::from_str::<gp::GpCheckpointState>(&cp.cursor_json) else {
+        if cp.commit_seq == 1
+            && cp.snapshot_ref.is_some()
+            && run.generations_completed == 0
+            && serde_json::from_str::<serde_json::Value>(&cp.cursor_json)?
+                == serde_json::json!({
+                    "config_hash": run.config_hash,
+                    "generations_total": run.generations_total,
+                    "population_size": run.population_size,
+                })
+        {
+            return Ok(());
+        }
+        return Err(invalid());
+    };
+    if state.generation != run.generations_completed
+        || state.generation > run.generations_total
+        || state.rng_seed != run.rng_seed
+        || state.total_evaluated != run.total_evaluated
+        || state.finished != (state.generation == run.generations_total)
+    {
+        return Err(invalid());
+    }
+    // Older writers used the generation as the commit sequence. Only a
+    // pre-evaluation population with no committed results can have sequence 0.
+    if state.generation == 0 {
+        if state.total_dedup_skipped != state.pending_dedup_skipped
+            || !state.hall_of_fame.entries.is_empty()
+            || state.pending_population.is_empty()
+            || state.pending_population.len() > run.population_size
+            || state
+                .pending_population
+                .iter()
+                .any(|ind| ind.generation_found != 0)
+        {
+            return Err(invalid());
+        }
+    } else if cp.commit_seq == 0 {
+        return Err(invalid());
+    }
+    Ok(())
 }
 
 impl TaskManager {
@@ -297,7 +366,7 @@ impl TaskManager {
         &self,
         id: i64,
         ctx: &tasks::TaskContext,
-        checkpoint: Option<qsuite_storage::tasks::TaskCheckpoint>,
+        checkpoint: Option<TaskCheckpoint>,
         shutdown: &mut watch::Receiver<bool>,
     ) -> Result<GpRunOutcome> {
         let cancel_source = qsuite_worker_proto::CancelSource::new();
@@ -345,16 +414,20 @@ impl TaskManager {
                     let cursor = serde_json::to_string(state)
                         .map_err(|e| FactorServiceError::InvalidInput(e.to_string()))?;
                     let now_str = timestamp(Utc::now());
+                    // A seeded population is a real checkpoint before generation one.
+                    // A snapshot pin may already occupy the first sequence number.
                     db_pool
                         .write_tx(|tx| {
                             tx.execute(
                                 "INSERT INTO task_checkpoints(task_id, schema_version, commit_seq, cursor_json, updated_at)
-                                 VALUES(?1, 1, ?2, ?3, ?4)
+                                 VALUES(?1, 1, 1, ?2, ?3)
                                  ON CONFLICT(task_id) DO UPDATE SET
-                                     commit_seq = excluded.commit_seq,
+                                     commit_seq = task_checkpoints.commit_seq + 1,
                                      cursor_json = excluded.cursor_json,
-                                     updated_at = excluded.updated_at",
-                                rusqlite::params![id, state.generation as i64, cursor, now_str],
+                                     updated_at = excluded.updated_at
+                                 WHERE task_checkpoints.commit_seq = 0
+                                    OR task_checkpoints.cursor_json <> excluded.cursor_json",
+                                rusqlite::params![id, cursor, now_str],
                             )?;
                             Ok::<_, rusqlite::Error>(())
                         })
