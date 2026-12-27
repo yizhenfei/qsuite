@@ -265,6 +265,7 @@ impl TaskManager {
                 let pace = m.inner.rolling_estimates.attempt(id, ctx.task.run_epoch);
                 m.with_backend(WorkloadId::FactorSetBuild(id), rx, drain, None, |backend| {
                     Ok(m.factor_service()
+                        .with_factor_set_clock(id, ctx.task.run_epoch, ctx.started)
                         .execute_study_factor_set_build_with_backend(
                             id,
                             backend,

@@ -1,5 +1,6 @@
 use crate::{FactorResearchExt, test_support::FactorResearchTestExt};
 mod distributed_curation;
+mod study_discovery;
 use qsuite_eval::*;
 use qsuite_factor_service::*;
 use rusqlite::Connection;
