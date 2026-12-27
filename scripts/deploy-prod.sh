@@ -38,6 +38,10 @@ PROGRESS_TERMINAL=0
 RELEASE_STARTED_AT=""
 RELEASE_ID=""
 PREV_HEALTHY_SHORT=""
+PREV_HEALTHY_SHA=""
+PREV_HEALTHY_RELIABLE=0
+PREV_HEALTHY_REASON=""
+LEDGER_PREV_SHA=""
 
 usage() {
   cat <<'EOF'
@@ -671,30 +675,42 @@ REMOTE_PROGRESS
 
 prune_remote_host_docker_artifacts() {
   local snap_file="${TMP_DIR}/host-docker-snapshot.txt"
-  if ! ssh "${SSH_OPTS[@]}" "${DEPLOY_SSH_TARGET}" bash -s <<'REMOTE_DOCKER_LIST' > "${snap_file}"
+  local plan_file="${TMP_DIR}/host-prune-plan.json"
+  local refs_file="${TMP_DIR}/host-prune-refs.txt"
+  local prune_out_file="${TMP_DIR}/host-prune-out.json"
+  local images_allowed=1
+
+  if [[ "${PREV_HEALTHY_RELIABLE}" -ne 1 || -z "${PREV_HEALTHY_SHORT}" ]]; then
+    images_allowed=0
+    log "WARN: 无法从完整 SHA 可靠确认上一健康版本（reason=${PREV_HEALTHY_REASON:-unknown}），Fail-Closed 跳过宿主机旧 SHA 镜像删除（仍执行 Build Cache 清理）"
+  fi
+
+  if [[ "${images_allowed}" -eq 1 ]]; then
+    if ! ssh "${SSH_OPTS[@]}" "${DEPLOY_SSH_TARGET}" bash -s <<'REMOTE_DOCKER_LIST' > "${snap_file}"
 set -euo pipefail
+running_cids="$(docker ps -q)"
 echo "__PROTECTED_IDS_START__"
-docker inspect --format '{{.Image}}' qsuited 2>/dev/null || true
-docker inspect --format '{{.Image}}' qsuite-registry 2>/dev/null || true
+if [[ -n "${running_cids}" ]]; then
+  printf '%s\n' "${running_cids}" | xargs docker inspect --format '{{.Image}}'
+fi
 echo "__PROTECTED_IDS_END__"
 echo "__IMAGES_START__"
-docker images --no-trunc --format '{{.Repository}}	{{.Tag}}	{{.ID}}' 2>/dev/null || true
+docker images --no-trunc --format '{{.Repository}}	{{.Tag}}	{{.ID}}'
 echo "__IMAGES_END__"
 echo "__ROOT_DF_START__"
 df -P / | awk 'NR==2 {print $5}' || true
 echo "__ROOT_DF_END__"
 REMOTE_DOCKER_LIST
-  then
-    log "WARN: 读取远端宿主机 Docker 镜像列表失败（生产部署已成功），跳过宿主机镜像清理"
-    return 0
-  fi
+    then
+      log "WARN: 枚举远端运行中容器或读取 Docker 镜像列表失败，Fail-Closed 跳过宿主机旧镜像与缓存清理（生产部署已成功）"
+      return 0
+    fi
 
-  local prune_json
-  if ! prune_json="$(python3 - "${snap_file}" "${HELPER}" "${BUILD_SHA}" "${PREV_HEALTHY_SHORT}" "127.0.0.1:5000/${MASTER_REPO}" "127.0.0.1:5000/${WORKER_REPO}" <<'PY'
+    if ! python3 - "${snap_file}" "${plan_file}" "${refs_file}" "${HELPER}" "${BUILD_SHA}" "${PREV_HEALTHY_SHORT}" "127.0.0.1:5000/${MASTER_REPO}" "127.0.0.1:5000/${WORKER_REPO}" <<'PY'
 import json, subprocess, sys
 from pathlib import Path
 
-snap_path, helper_path, current_sha, prev_sha, master_repo, worker_repo = sys.argv[1:7]
+snap_path, plan_path, refs_path, helper_path, current_sha, prev_sha, master_repo, worker_repo = sys.argv[1:9]
 raw = Path(snap_path).read_text(encoding="utf-8")
 
 def extract(start, end):
@@ -725,72 +741,106 @@ for pid in protected_ids:
 proc = subprocess.run(cmd, input=images_raw, text=True, capture_output=True, check=True)
 doc = json.loads(proc.stdout)
 doc["root_used_before"] = root_before
-print(json.dumps(doc, ensure_ascii=False, separators=(",", ":")))
+Path(plan_path).write_text(json.dumps(doc, ensure_ascii=False), encoding="utf-8")
+refs = doc.get("prune_refs") or []
+Path(refs_path).write_text(("\n".join(refs) + ("\n" if refs else "")), encoding="utf-8")
 PY
-)"; then
-    log "WARN: 计算宿主机待清理旧 SHA 镜像集合失败（生产部署已成功），跳过宿主机清理"
-    return 0
-  fi
-
-  local refs_b64
-  refs_b64="$(python3 - "${prune_json}" <<'PY'
-import base64, json, sys
-doc = json.loads(sys.argv[1])
-refs = "\n".join(doc.get("prune_refs") or [])
-print(base64.b64encode(refs.encode("utf-8")).decode("ascii"))
-PY
-)"
-
-  local prune_out
-  if prune_out="$(ssh "${SSH_OPTS[@]}" "${DEPLOY_SSH_TARGET}" bash -s -- "${refs_b64}" <<'REMOTE_HOST_DOCKER_PRUNE'
-set -euo pipefail
-REFS_B64="$1"
-deleted_count=0
-failed_count=0
-while IFS= read -r ref; do
-  [[ -n "${ref}" ]] || continue
-  # 严禁使用 -f 或裸 Image ID；仅按白名单 repo:tag 解绑旧 SHA 镜像
-  if docker rmi "${ref}" >/dev/null 2>&1; then
-    deleted_count=$((deleted_count + 1))
-  else
-    failed_count=$((failed_count + 1))
-  fi
-done < <(python3 -c 'import base64, sys; print(base64.b64decode(sys.argv[1]).decode("utf-8"))' "${REFS_B64}")
-
-docker image prune -f >/dev/null 2>&1 || true
-
-cache_pruned="no"
-if docker buildx prune -f --filter "until=24h" --keep-storage 2GB >/dev/null 2>&1; then
-  cache_pruned="buildx"
-elif docker builder prune -f --filter "until=24h" >/dev/null 2>&1; then
-  cache_pruned="builder"
-fi
-
-root_after="$(df -P / | awk 'NR==2 {print $5}' || true)"
-printf '%s\t%s\t%s\t%s\n' "${deleted_count}" "${failed_count}" "${cache_pruned}" "${root_after}"
-REMOTE_HOST_DOCKER_PRUNE
-)"; then
-    local summary
-    summary="$(python3 - "${prune_json}" "${prune_out}" <<'PY'
-import json, sys
-doc = json.loads(sys.argv[1])
-parts = sys.argv[2].strip().split("\t")
-deleted = int(parts[0]) if len(parts) > 0 and parts[0].isdigit() else 0
-failed = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 0
-cache_mode = parts[2] if len(parts) > 2 else "no"
-root_after = parts[3] if len(parts) > 3 else ""
-root_before = doc.get("root_used_before") or ""
-kept = len(doc.get("kept_refs") or [])
-disk_part = f"，系统盘 / 使用率 {root_before} -> {root_after}" if root_before and root_after else ""
-fail_part = f"（{failed} 个保留/跳过）" if failed else ""
-print(f"宿主机 Docker 安全清理完成: 移除旧 SHA 镜像 {deleted} 个{fail_part}，保留受保护镜像 {kept} 个，Build Cache 清理={cache_mode}{disk_part}")
-PY
-)"
-    if [[ -n "${summary}" ]]; then
-      log "${summary}"
+    then
+      log "WARN: 计算宿主机待清理旧 SHA 镜像集合失败（生产部署已成功），跳过宿主机清理"
+      return 0
     fi
   else
-    log "WARN: 远端宿主机 Docker 旧镜像与 Build Cache 清理失败（生产部署已成功），请手动巡检系统盘"
+    printf '{"prune_refs":[],"kept_refs":[],"skipped_reason":"unverified_prev_healthy","root_used_before":""}\n' > "${plan_file}"
+    : > "${refs_file}"
+  fi
+
+  local remote_prune_py
+  remote_prune_py='import json, subprocess, sys
+refs = [ln.strip() for ln in sys.stdin if ln.strip()]
+deleted, rmi_errors = 0, []
+for ref in refs:
+    p = subprocess.run(["docker", "rmi", ref], capture_output=True, text=True, check=False)
+    if p.returncode == 0:
+        deleted += 1
+    else:
+        rmi_errors.append(f"{ref}: {(p.stderr or p.stdout).strip()[:160]}")
+img_prune_ok = True
+img_prune_err = ""
+p_img = subprocess.run(["docker", "image", "prune", "-f"], capture_output=True, text=True, check=False)
+if p_img.returncode != 0:
+    img_prune_ok = False
+    img_prune_err = (p_img.stderr or p_img.stdout).strip()[:200]
+cache_mode = "failed"
+cache_err = ""
+p_bx = subprocess.run(
+    ["docker", "buildx", "prune", "-f", "--filter", "until=24h", "--keep-storage", "2GB"],
+    capture_output=True, text=True, check=False,
+)
+if p_bx.returncode == 0:
+    cache_mode = "buildx"
+else:
+    p_bld = subprocess.run(
+        ["docker", "builder", "prune", "-f", "--filter", "until=24h", "--keep-storage", "2GB"],
+        capture_output=True, text=True, check=False,
+    )
+    if p_bld.returncode == 0:
+        cache_mode = "builder"
+    else:
+        cache_err = (p_bld.stderr or p_bld.stdout or p_bx.stderr or p_bx.stdout).strip()[:240]
+p_df = subprocess.run(["df", "-P", "/"], capture_output=True, text=True, check=False)
+df_lines = [ln for ln in (p_df.stdout or "").splitlines() if ln.strip()]
+root_after = df_lines[1].split()[4] if len(df_lines) > 1 and len(df_lines[1].split()) >= 5 else ""
+print(json.dumps({
+    "deleted": deleted,
+    "rmi_errors": rmi_errors[:5],
+    "rmi_failed_count": len(rmi_errors),
+    "image_prune_ok": img_prune_ok,
+    "image_prune_err": img_prune_err,
+    "cache_mode": cache_mode,
+    "cache_err": cache_err,
+    "root_after": root_after,
+}, ensure_ascii=False, separators=(",", ":")))'
+
+  local prune_py_b64
+  prune_py_b64="$(printf '%s' "${remote_prune_py}" | base64 | tr -d '\n')"
+
+  # 通过 SSH stdin 流式传递任意数量待删 ref（彻底消除 ARG_MAX 退出 126，空列表时仍继续清 Build Cache）
+  if ssh "${SSH_OPTS[@]}" "${DEPLOY_SSH_TARGET}" \
+    "python3 -c 'import base64, sys; exec(base64.b64decode(sys.argv[1]).decode(\"utf-8\"))' ${prune_py_b64}" \
+    < "${refs_file}" > "${prune_out_file}"; then
+    python3 - "${plan_file}" "${prune_out_file}" <<'PY' | while IFS= read -r msg_line; do
+import json, sys
+from pathlib import Path
+
+plan = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+out = json.loads(Path(sys.argv[2]).read_text(encoding="utf-8"))
+deleted = int(out.get("deleted") or 0)
+failed = int(out.get("rmi_failed_count") or 0)
+kept = len(plan.get("kept_refs") or [])
+cache_mode = out.get("cache_mode") or "failed"
+img_ok = bool(out.get("image_prune_ok", False))
+root_before = plan.get("root_used_before") or ""
+root_after = out.get("root_after") or ""
+disk_part = f"，系统盘 / 使用率 {root_before} -> {root_after}" if root_before and root_after else (
+    f"，系统盘 / 使用率 {root_after}" if root_after else ""
+)
+had_error = (failed > 0) or (not img_ok) or (cache_mode == "failed")
+if had_error:
+    details = []
+    if failed > 0:
+        details.append(f"rmi 失败 {failed} 个 ({'; '.join(out.get('rmi_errors') or [])})")
+    if not img_ok:
+        details.append(f"docker image prune 失败 ({out.get('image_prune_err') or 'unknown'})")
+    if cache_mode == "failed":
+        details.append(f"Build Cache 清理失败 ({out.get('cache_err') or 'unknown'})")
+    print(f"WARN: 宿主机 Docker 清理部分失败（生产部署已成功）: 已删旧镜像 {deleted} 个，保留 {kept} 个，详情: {'; '.join(details)}{disk_part}")
+else:
+    print(f"宿主机 Docker 安全清理完成: 移除旧 SHA 镜像 {deleted} 个，保留受保护镜像 {kept} 个，Build Cache 清理={cache_mode}{disk_part}")
+PY
+      log "${msg_line}"
+    done
+  else
+    log "WARN: 远端宿主机 Docker 旧镜像与 Build Cache 清理执行失败（生产部署已成功），请手动巡检系统盘"
   fi
   return 0
 }
@@ -1274,10 +1324,30 @@ if [[ "${BUILD_ONLY}" -ne 1 ]]; then
     exit 0
   fi
 
-  PREV_HEALTHY_SHORT="$(python3 "${HELPER}" resolve-prev-healthy-short \
+  prev_healthy_json="$(python3 "${HELPER}" resolve-prev-healthy \
     --ledger-file "${TMP_DIR}/release-history.jsonl" \
     --last-sha "$(cat "${TMP_DIR}/last-deployed-sha.txt")" \
-    --current-short "${BUILD_SHA}")"
+    --current-short "${BUILD_SHA}" \
+    --current-sha "${TARGET_SHA}")"
+  IFS=$'\t' read -r PREV_HEALTHY_RELIABLE PREV_HEALTHY_SHORT PREV_HEALTHY_SHA PREV_HEALTHY_REASON < <(
+    python3 - "${prev_healthy_json}" <<'PY'
+import json, sys
+d = json.loads(sys.argv[1])
+print(
+    "1" if d.get("reliable") else "0",
+    d.get("prev_short") or "",
+    d.get("prev_sha") or "",
+    d.get("reason") or "",
+    sep="\t",
+)
+PY
+  )
+  # 同 SHA --force-redeploy 时，台账 prev_sha 须保持上一不同健康版本，严禁写入 prev_sha == target_sha
+  if [[ -n "${LIVE_SHA}" && "${LIVE_SHA}" != "${TARGET_SHA}" ]]; then
+    LEDGER_PREV_SHA="${LIVE_SHA}"
+  else
+    LEDGER_PREV_SHA="${PREV_HEALTHY_SHA}"
+  fi
 
   RELEASE_STARTED_AT="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
   if [[ -n "${RELEASE_ID_ARG}" ]]; then
@@ -1562,7 +1632,7 @@ REMOTE_BACKUP
   then
     BACKUP_PATH="${BACKUP_DEST}"
   else
-    append_remote_ledger "deploy" "${TARGET_SHA}" "${BUILD_SHA}" "${BUILD_ID}" "${LIVE_SHA}" "${FULL_IMAGE}" "${HAS_MIGRATION}" "" "${CI_VERIFIED}" "failed" || true
+    append_remote_ledger "deploy" "${TARGET_SHA}" "${BUILD_SHA}" "${BUILD_ID}" "${LEDGER_PREV_SHA}" "${FULL_IMAGE}" "${HAS_MIGRATION}" "" "${CI_VERIFIED}" "failed" || true
     update_remote_release_progress "halted" "pre-migration backup failed before cutover"
     PROGRESS_TERMINAL=1
     fail "迁移前在线热备失败，已中止发布（容器未切换，线上零影响）"
@@ -1584,14 +1654,12 @@ MASTER_REPO="$4"
 WORKER_REPO="$5"
 TIMEOUT_SECS="$6"
 PREV_HEALTHY_HINT="${7:-}"
+PREV_HEALTHY_RELIABLE="${8:-0}"
 cd "${COMPOSE_DIR}"
 
-prev_keep="${PREV_HEALTHY_HINT}"
-if [ -z "${prev_keep}" ] && [ -f .last_deployed_sha ]; then
-  last_sha_val="$(cat .last_deployed_sha)"
-  if [ "${last_sha_val}" != "${CURRENT_SHA}" ]; then
-    prev_keep="${last_sha_val}"
-  fi
+prev_keep=""
+if [ "${PREV_HEALTHY_RELIABLE}" = "1" ] && [ -n "${PREV_HEALTHY_HINT}" ]; then
+  prev_keep="${PREV_HEALTHY_HINT}"
 fi
 
 docker tag "127.0.0.1:5000/${MASTER_REPO}:${CURRENT_SHA}" "127.0.0.1:5000/${MASTER_REPO}:latest"
@@ -1610,7 +1678,8 @@ wait_for_health_and_verify "${BUILD_ID}" "${expected_image}" "${TIMEOUT_SECS}"
 printf '%s\n' "${CURRENT_SHA}" > .last_deployed_sha.tmp
 mv .last_deployed_sha.tmp .last_deployed_sha
 
-# 按仓库引用计数清理旧 tag 的顶层 Index 与孤儿子 manifest，同时覆盖主镜像和 worker 镜像仓库
+# 仅在可靠核实上一健康版本后，按仓库引用计数清理旧 tag 的顶层 Index 与孤儿子 manifest；不可靠时 Fail-Closed 跳过清理
+if [ "${PREV_HEALTHY_RELIABLE}" = "1" ] && [ -n "${prev_keep}" ]; then
 python3 - "${CURRENT_SHA}" "${prev_keep}" "${MASTER_REPO}" "${WORKER_REPO}" <<'PY'
 import json, sys, urllib.error, urllib.request
 
@@ -1719,26 +1788,27 @@ if [ "${removed_after_gc}" -gt 0 ]; then
     sleep 1
   done
 fi
-docker image prune -f >/dev/null 2>&1 || true
+fi
 
+# 严禁在双仓校验全部通过前执行宿主机全局 docker image prune
 verify_repo_tags "${MASTER_REPO}" "${CURRENT_SHA}" "latest"
 verify_repo_tags "${WORKER_REPO}" "${CURRENT_SHA}" "latest"
 REMOTE_RESTART
 } | ssh "${SSH_OPTS[@]}" "${DEPLOY_SSH_TARGET}" bash -s -- \
   "${DEPLOY_COMPOSE_DIR}" "${BUILD_SHA}" "${BUILD_ID}" \
-  "${MASTER_REPO}" "${WORKER_REPO}" "${HEALTH_TIMEOUT}" "${PREV_HEALTHY_SHORT}"
+  "${MASTER_REPO}" "${WORKER_REPO}" "${HEALTH_TIMEOUT}" "${PREV_HEALTHY_SHORT}" "${PREV_HEALTHY_RELIABLE}"
 then
-  append_remote_ledger "deploy" "${TARGET_SHA}" "${BUILD_SHA}" "${BUILD_ID}" "${LIVE_SHA}" "${FULL_IMAGE}" "${HAS_MIGRATION}" "${BACKUP_PATH}" "${CI_VERIFIED}" "succeeded"
+  append_remote_ledger "deploy" "${TARGET_SHA}" "${BUILD_SHA}" "${BUILD_ID}" "${LEDGER_PREV_SHA}" "${FULL_IMAGE}" "${HAS_MIGRATION}" "${BACKUP_PATH}" "${CI_VERIFIED}" "succeeded"
   prune_remote_pre_release_backups
   prune_remote_host_docker_artifacts
   log "部署完成！当前运行版本: ${BUILD_SHA} (build_id=${BUILD_ID}, repos: ${MASTER_REPO}, ${WORKER_REPO})"
-  if [[ "${DEFER_TERMINAL_STAGE}" -eq 1 ]]; then
-    PROGRESS_TERMINAL=1
-  elif [[ "${SKIP_LOCAL_CLI}" -ne 1 ]] && command -v cargo >/dev/null 2>&1; then
+  if [[ "${DEFER_TERMINAL_STAGE}" -ne 1 && "${SKIP_LOCAL_CLI}" -ne 1 ]] && command -v cargo >/dev/null 2>&1; then
     update_remote_release_progress "cli_updating"
   fi
   install_local_cli
-  if [[ "${DEFER_TERMINAL_STAGE}" -ne 1 ]]; then
+  if [[ "${DEFER_TERMINAL_STAGE}" -eq 1 ]]; then
+    PROGRESS_TERMINAL=1
+  else
     update_remote_release_progress "succeeded"
     PROGRESS_TERMINAL=1
   fi
@@ -1746,7 +1816,7 @@ then
     log "提示: 本次发布涉及协议/HTTP 接口/CLI 变更，请核对 qworker 426 热重连状态（其他研究机请按需升级 qsuite CLI）。"
   fi
 else
-  append_remote_ledger "deploy" "${TARGET_SHA}" "${BUILD_SHA}" "${BUILD_ID}" "${LIVE_SHA}" "${FULL_IMAGE}" "${HAS_MIGRATION}" "${BACKUP_PATH}" "${CI_VERIFIED}" "failed" || true
+  append_remote_ledger "deploy" "${TARGET_SHA}" "${BUILD_SHA}" "${BUILD_ID}" "${LEDGER_PREV_SHA}" "${FULL_IMAGE}" "${HAS_MIGRATION}" "${BACKUP_PATH}" "${CI_VERIFIED}" "failed" || true
   update_remote_release_progress "halted" "deploy cutover or post-deploy health verification failed"
   PROGRESS_TERMINAL=1
   fail "部署或发布后健康冒烟失败，请检查上述日志与 release-history.jsonl"

@@ -357,3 +357,260 @@ async fn releases_enforces_rbac_across_roles() {
     let (s_adm_post, _) = send(Method::POST, Some("adm-secret")).await;
     assert_eq!(s_adm_post, StatusCode::METHOD_NOT_ALLOWED);
 }
+
+#[tokio::test]
+async fn releases_tail_64k_boundary_preserves_complete_first_line() {
+    let (_dir, manager, router) = fixture(None);
+    let history_path = manager.layout().home_dir.join("release-history.jsonl");
+
+    // Build 20 tail lines whose combined byte length is <= 65536, preceded by a header block
+    // ending with '\n' at exact offset (file_len - 65536).
+    let mut tail_lines = Vec::new();
+    for idx in 1..=20usize {
+        let short = format!("abcd{idx:08x}");
+        let mut line = json!({
+            "deployed_at": format!("2026-12-27T01:{:02}:00Z", idx),
+            "action": "deploy",
+            "target_sha": format!("{short}{}", "0".repeat(28)),
+            "short_sha": short,
+            "build_id": format!("{short}-linux-x86_64"),
+            "prev_sha": format!("0000{idx:08x}{}", "1".repeat(28)),
+            "has_migration": false,
+            "ci_verified": true,
+            "protocol_version": 24,
+            "result": "succeeded"
+        })
+        .to_string();
+        // Pad each line with spaces inside a dummy ignored field so 20 lines take ~65536 bytes.
+        let pad_len = 3276usize.saturating_sub(line.len() + 14);
+        line.pop();
+        line.push_str(&format!(",\"pad\":\"{}\"}}", "p".repeat(pad_len)));
+        tail_lines.push(line);
+    }
+    let tail_blob = tail_lines.join("\n") + "\n";
+    assert!(tail_blob.len() <= 65536);
+    // Construct a prefix that ends with '\n' so the last 65536 bytes begin cleanly on a line boundary.
+    let mut prefix = String::new();
+    let filler_line = format!(
+        "{}\n",
+        json!({
+            "deployed_at": "2026-12-26T00:00:00Z",
+            "action": "deploy",
+            "target_sha": "ffffffffffff0000000000000000000000000000",
+            "result": "succeeded"
+        })
+    );
+    prefix.push_str(&filler_line);
+    // Add a single comment/bad padding line ending with '\n' to make tail_blob sit at exact 64KiB tail
+    let extra_needed = 65536 - tail_blob.len();
+    let exact_tail = format!("{}{}", "\n".repeat(extra_needed), tail_blob);
+    assert_eq!(exact_tail.len(), 65536);
+    let full_content = format!("{prefix}{exact_tail}");
+    assert!(full_content.len() > 65536);
+    assert_eq!(
+        full_content.as_bytes()[full_content.len() - 65536 - 1],
+        b'\n'
+    );
+    fs::write(&history_path, full_content).unwrap();
+
+    // Must return ALL 20 records (not 19!) because start_offset - 1 is '\n'.
+    let resp = get(&router, "/api/releases?limit=20").await;
+    let items = resp["history"].as_array().unwrap();
+    assert_eq!(items.len(), 20);
+    assert_eq!(items[0]["short_sha"], format!("abcd{:08x}", 20));
+    assert_eq!(items[19]["short_sha"], format!("abcd{:08x}", 1));
+}
+
+#[tokio::test]
+async fn releases_sanitizes_identifiers_results_and_secrets_across_roles() {
+    let (dir, manager, _) = fixture(None);
+    let home = manager.layout().home_dir.clone();
+    let now_ts = Utc::now().to_rfc3339();
+
+    fs::write(
+        home.join("current_release.json"),
+        json!({
+            "release_id": "rel; password=leaked_rid",
+            "action": "evil_action_secret",
+            "stage": "halted",
+            "target_sha": "3af67b33a4890000000000000000000000000000",
+            "target_short": "oops",
+            "target_build_id": "bad/path/../token=xyz",
+            "from_short": "not_a_sha",
+            "started_at": now_ts,
+            "updated_at": now_ts,
+            "finished_at": "not-a-timestamp",
+            "observation": {
+                "round": 2,
+                "total_rounds": 12,
+                "last_verdict": "leaked_verdict_token=1"
+            },
+            "summary": "password: \"my \\\"secret\\\"!\" token=tok_123 secret: 'top_sec' api_key=\"k-999\" Bearer abc.def Basic dXNlcjpwYXNz db_password=xyz (/data/qsuite/db/qsuite.db) \"/root/.ssh/id_ed25519\" '/var/log/app.log' 6/12"
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let history_lines = [
+        // Invalid deployed_at -> skipped
+        json!({
+            "deployed_at": "bad-ts",
+            "action": "deploy",
+            "target_sha": "1111111111110000000000000000000000000000",
+            "result": "succeeded"
+        })
+        .to_string(),
+        // Tampered short_sha="oops" but valid target_sha; malicious build_id, action, result -> cleaned
+        json!({
+            "deployed_at": "2026-12-27T02:00:00Z",
+            "action": "custom_exec",
+            "target_sha": "abcdef1234560000000000000000000000000000",
+            "short_sha": "oops",
+            "build_id": "token_leak_build",
+            "prev_sha": "not-hex",
+            "result": "failed: password=super_secret"
+        })
+        .to_string(),
+        // Valid failed entry + valid build_id
+        json!({
+            "deployed_at": "2026-12-27T03:00:00Z",
+            "action": "rollback",
+            "target_sha": "123456abcdef0000000000000000000000000000",
+            "build_id": "123456abcdef-linux-x86_64",
+            "prev_sha": "abcdef1234560000000000000000000000000000",
+            "result": "failed"
+        })
+        .to_string(),
+    ];
+    fs::write(
+        home.join("release-history.jsonl"),
+        history_lines.join("\n") + "\n",
+    )
+    .unwrap();
+
+    // Also cover sanitize_identifier leading-punct and valid verdict variants via a second check
+    let auth_cfg = AuthConfig {
+        api_tokens: vec![
+            ApiTokenConfig {
+                name: "ro".into(),
+                role: ApiTokenRole::ReadOnly,
+                token_hash: sha256_token("ro-tok"),
+                enabled: true,
+            },
+            ApiTokenConfig {
+                name: "res".into(),
+                role: ApiTokenRole::Research,
+                token_hash: sha256_token("res-tok"),
+                enabled: true,
+            },
+            ApiTokenConfig {
+                name: "adm".into(),
+                role: ApiTokenRole::Admin,
+                token_hash: sha256_token("adm-tok"),
+                enabled: true,
+            },
+        ],
+        ..Default::default()
+    };
+    let auth = AuthService::from_config(auth_cfg, &home).unwrap();
+    let router = build_router_with_auth(manager, dir.path().join("web"), auth);
+
+    for tok in ["ro-tok", "res-tok", "adm-tok"] {
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri("/api/releases")
+            .header(header::AUTHORIZATION, format!("Bearer {tok}"))
+            .body(Body::empty())
+            .unwrap();
+        let resp = router.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+        let raw_text = String::from_utf8(bytes.to_vec()).unwrap();
+        let body: Value = serde_json::from_str(&raw_text).unwrap();
+
+        for leaked in [
+            "leaked_rid",
+            "evil_action",
+            "tok_123",
+            "top_sec",
+            "k-999",
+            "abc.def",
+            "dXNlcjpwYXNz",
+            "db_password=xyz",
+            "super_secret",
+            "token_leak_build",
+            "leaked_verdict",
+            "/data/qsuite",
+            "/root/.ssh",
+            "/var/log",
+            "oops",
+        ] {
+            assert!(
+                !raw_text.contains(leaked),
+                "role token={tok} leaked {leaked} in {raw_text}"
+            );
+        }
+
+        let cur = &body["current_release"];
+        assert_eq!(cur["release_id"], "unknown");
+        assert_eq!(cur["action"], "unknown");
+        assert_eq!(cur["target_short"], "3af67b33a489");
+        assert!(cur["target_build_id"].is_null());
+        assert!(cur["from_short"].is_null());
+        assert!(cur["finished_at"].is_null());
+        assert!(cur["observation"]["last_verdict"].is_null());
+        let summary = cur["summary"].as_str().unwrap();
+        assert!(summary.contains("[REDACTED]"));
+        assert!(summary.contains("<path>"));
+        assert!(summary.contains("6/12"));
+
+        let hist = body["history"].as_array().unwrap();
+        assert_eq!(hist.len(), 2);
+        assert_eq!(hist[0]["action"], "rollback");
+        assert_eq!(hist[0]["result"], "failed");
+        assert_eq!(hist[0]["build_id"], "123456abcdef-linux-x86_64");
+        assert_eq!(hist[1]["short_sha"], "abcdef123456");
+        assert_eq!(hist[1]["action"], "unknown");
+        assert!(hist[1]["build_id"].is_null());
+        assert!(hist[1]["prev_short"].is_null());
+        assert_eq!(hist[1]["result"], "unknown");
+    }
+
+    // Cover needs_review & hard_rollback verdicts and leading-non-alnum identifier rejection
+    for verdict in ["needs_review", "hard_rollback"] {
+        fs::write(
+            home.join("current_release.json"),
+            json!({
+                "release_id": "-leading-dash",
+                "action": "deploy",
+                "stage": "observing",
+                "target_build_id": "ok-build-1",
+                "started_at": now_ts,
+                "updated_at": now_ts,
+                "observation": {
+                    "round": 1,
+                    "total_rounds": 3,
+                    "last_verdict": verdict
+                },
+                "summary": "token=abc /"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri("/api/releases")
+            .header(header::AUTHORIZATION, "Bearer adm-tok")
+            .body(Body::empty())
+            .unwrap();
+        let resp = router.clone().oneshot(req).await.unwrap();
+        let bytes = to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["current_release"]["release_id"], "unknown");
+        assert_eq!(body["current_release"]["target_build_id"], "ok-build-1");
+        assert_eq!(
+            body["current_release"]["observation"]["last_verdict"],
+            verdict
+        );
+    }
+}

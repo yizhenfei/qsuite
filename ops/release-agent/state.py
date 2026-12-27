@@ -54,6 +54,16 @@ _SSH_PROGRESS_OPTS: tuple[str, ...] = (
     "ServerAliveCountMax=2",
 )
 _SAFE_SHA_RE = re.compile(r"^[0-9a-f]{7,64}$")
+_SAFE_RELEASE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_SAFE_BUILD_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_SENSITIVE_KV_RE = re.compile(
+    r"(?i)\b("
+    r"password|passwd|pwd|token|secret|api[_-]?key|access[_-]?key|private[_-]?key|"
+    r"auth[_-]?token|session[_-]?secret|tushare[_-]?token|authorization|cookie|credential|dsn"
+    r")(\s*[:=]\s*)(?:\"[^\"]*\"|'[^']*'|[^\s,;)\]}]+)"
+)
+_AUTH_SCHEME_RE = re.compile(r"(?i)\b(Bearer|Basic)(\s+)[^\s,;)\]}\"']+")
+_ABS_PATH_RE = re.compile(r"(?<![A-Za-z0-9_/:])/(?:[^\s\"'()\[\]{},;<>]+)")
 
 VERIFIED_OUTCOMES: frozenset[str] = frozenset(
     {"verified", "healthy", "up_to_date", "skipped"}
@@ -613,11 +623,21 @@ def _sanitize_release_summary(raw: str | None) -> str | None:
     text = " ".join(str(raw).split()).strip()
     if not text:
         return None
-    # Strip host absolute paths so current_release.json never exposes internal layout.
-    text = re.sub(r"(?:(?<=^)|(?<=[\s(\"'=:,]))/(?:[^\s)\"',;:]+)", "<path>", text)
+    text = _SENSITIVE_KV_RE.sub(r"\1\2[REDACTED]", text)
+    text = _AUTH_SCHEME_RE.sub(r"\1\2[REDACTED]", text)
+    text = _ABS_PATH_RE.sub("<path>", text)
     if len(text) > 240:
         text = text[:237] + "..."
     return text
+
+
+def _validate_safe_identifier(raw: str, name: str, pattern: re.Pattern[str]) -> str:
+    val = (raw or "").strip()
+    if not val or ".." in val or not pattern.fullmatch(val):
+        raise ValueError(
+            f"invalid {name} (must match {pattern.pattern} without '..'): {raw!r}"
+        )
+    return val
 
 
 def _normalize_optional_sha(raw: str | None) -> tuple[str | None, str | None]:
@@ -673,7 +693,9 @@ def build_current_release_payload(
         f_short = f_short_derived
 
     if target_build_id is not None and target_build_id.strip():
-        t_build_id: str | None = target_build_id.strip()
+        t_build_id: str | None = _validate_safe_identifier(
+            target_build_id, "target_build_id", _SAFE_BUILD_ID_RE
+        )
     elif t_short is not None:
         t_build_id = f"{t_short}-linux-x86_64"
     else:
@@ -708,7 +730,7 @@ def build_current_release_payload(
         }
 
     norm_release_id = (
-        release_id.strip()
+        _validate_safe_identifier(release_id, "release_id", _SAFE_RELEASE_ID_RE)
         if isinstance(release_id, str) and release_id.strip()
         else f"{start_ts.replace(':', '').replace('-', '')}-{t_short or 'unknown'}"
     )

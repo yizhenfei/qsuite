@@ -380,6 +380,8 @@ except Exception as exc:
 # 4. SQLite read-only inspection (percent-encoded mode=ro + PRAGMA query_only=ON)
 def run_ro_query(conn, sql, params=(), timeout_override=None):
     budget = query_timeout if timeout_override is None else timeout_override
+    busy_ms = max(0, int(round(budget * 1000)))
+    conn.execute(f"PRAGMA busy_timeout = {busy_ms};")
     deadline = time.monotonic() + budget
     def _guard():
         return 1 if time.monotonic() > deadline else 0
@@ -389,6 +391,11 @@ def run_ro_query(conn, sql, params=(), timeout_override=None):
         return cur.fetchall()
     finally:
         conn.set_progress_handler(None, 0)
+        if timeout_override is not None:
+            try:
+                conn.execute(f"PRAGMA busy_timeout = {max(0, int(round(query_timeout * 1000)))};")
+            except Exception:
+                pass
 
 def _is_sqlite_corrupt_err(exc):
     msg = str(exc).lower()
@@ -424,6 +431,7 @@ sqlite_info = {
     "tasks": {},
     "task_events": {},
     "system_alerts": {},
+    "maintenance_events": {},
     "errors": [],
 }
 
@@ -500,13 +508,16 @@ if db_exists and not sqlite_info["db_empty"]:
             except Exception as exc:
                 _record_sqlite_exc("sqlite_master", exc)
 
-            # O(log N) boundary B-tree probes on existing core tables
+            # O(log N) boundary B-tree probes on existing core tables (split MIN/MAX so SQLite uses SEARCH, never SCAN)
             for tbl in CORE_BOUNDARY_TABLES:
                 if tbl not in tables:
                     continue
                 try:
                     try:
-                        brows = run_ro_query(conn, f'SELECT MIN(rowid), MAX(rowid) FROM "{tbl}"')
+                        brows = run_ro_query(
+                            conn,
+                            f'SELECT (SELECT MIN(rowid) FROM "{tbl}"), (SELECT MAX(rowid) FROM "{tbl}")',
+                        )
                         min_id, max_id = brows[0] if brows else (None, None)
                         sqlite_info["core_table_probes"][tbl] = {
                             "ok": True,
@@ -711,9 +722,23 @@ if db_exists and not sqlite_info["db_empty"]:
                                 since_deploy.append(a)
                         elif a["last_seen_at"] >= deploy_ts:
                             since_deploy.append(a)
-                    db_integrity_since = sum(
-                        1 for a in since_deploy if a["alert_reason"] == "db_integrity_error"
+                    # Unbounded verdict query for db_integrity_error (never truncated by LIMIT 20).
+                    integ_rows = run_ro_query(
+                        conn,
+                        "SELECT last_seen_at FROM system_alerts "
+                        "WHERE status='active' AND alert_reason='db_integrity_error'",
                     )
+                    db_integrity_since = 0
+                    for (last_seen_raw,) in integ_rows:
+                        ts_str = str(last_seen_raw or "")
+                        if not deploy_ts:
+                            db_integrity_since += 1
+                        elif deploy_ns is not None:
+                            ts_ns = parse_rfc3339_ns(ts_str)
+                            if ts_ns is not None and ts_ns >= deploy_ns:
+                                db_integrity_since += 1
+                        elif ts_str >= deploy_ts:
+                            db_integrity_since += 1
                     sqlite_info["system_alerts"] = {
                         "active_total": len(active_alerts),
                         "active_since_deploy": len(since_deploy),
@@ -722,6 +747,36 @@ if db_exists and not sqlite_info["db_empty"]:
                     }
                 except Exception as exc:
                     _record_sqlite_exc("system_alerts", exc)
+            if "maintenance_events" in tables:
+                try:
+                    # StorageMaintenanceWorker writes db_integrity_error into maintenance_events
+                    # (is_storage_alert=1, status='pending', event_type='db_integrity_error').
+                    mrows = run_ro_query(
+                        conn,
+                        "SELECT created_at, updated_at, title FROM maintenance_events "
+                        "WHERE is_storage_alert = 1 AND status = 'pending' "
+                        "AND event_type = 'db_integrity_error'",
+                    )
+                    maint_integrity_since = 0
+                    for created_raw, updated_raw, _title in mrows:
+                        c_str = str(created_raw or "")
+                        u_str = str(updated_raw or "")
+                        if not deploy_ts:
+                            maint_integrity_since += 1
+                        elif deploy_ns is not None:
+                            c_ns = parse_rfc3339_ns(c_str)
+                            u_ns = parse_rfc3339_ns(u_str)
+                            eff_ns = max([v for v in (c_ns, u_ns) if v is not None], default=None)
+                            if eff_ns is not None and eff_ns >= deploy_ns:
+                                maint_integrity_since += 1
+                        elif max(c_str, u_str) >= deploy_ts:
+                            maint_integrity_since += 1
+                    sqlite_info["maintenance_events"] = {
+                        "active_db_integrity_errors": len(mrows),
+                        "db_integrity_error_since_deploy": maint_integrity_since,
+                    }
+                except Exception as exc:
+                    _record_sqlite_exc("maintenance_events", exc)
         except Exception as exc:
             if _is_sqlite_corrupt_err(exc):
                 sqlite_info["sqlite_corrupt"] = True
@@ -858,6 +913,7 @@ def probe_sqlite_readonly(
         "tasks": {},
         "task_events": {},
         "system_alerts": {},
+        "maintenance_events": {},
         "errors": [],
     }
     if not db_exists or db_empty:
@@ -900,6 +956,8 @@ def probe_sqlite_readonly(
         timeout_override: float | None = None,
     ) -> list[tuple[Any, ...]]:
         budget = query_timeout_secs if timeout_override is None else timeout_override
+        busy_ms = max(0, int(round(budget * 1000)))
+        conn.execute(f"PRAGMA busy_timeout = {busy_ms};")
         deadline = time.monotonic() + budget
 
         def _guard() -> int:
@@ -910,6 +968,12 @@ def probe_sqlite_readonly(
             return conn.execute(sql, params).fetchall()
         finally:
             conn.set_progress_handler(None, 0)
+            if timeout_override is not None:
+                try:
+                    base_ms = max(0, int(round(query_timeout_secs * 1000)))
+                    conn.execute(f"PRAGMA busy_timeout = {base_ms};")
+                except Exception:
+                    pass
 
     conn: sqlite3.Connection | None = None
     try:
@@ -957,7 +1021,10 @@ def probe_sqlite_readonly(
                 continue
             try:
                 try:
-                    brows = _run_query(conn, f'SELECT MIN(rowid), MAX(rowid) FROM "{tbl}"')
+                    brows = _run_query(
+                        conn,
+                        f'SELECT (SELECT MIN(rowid) FROM "{tbl}"), (SELECT MAX(rowid) FROM "{tbl}")',
+                    )
                     min_id, max_id = brows[0] if brows else (None, None)
                     info["core_table_probes"][tbl] = {
                         "ok": True,
@@ -1158,9 +1225,23 @@ def probe_sqlite_readonly(
                             since.append(a)
                     elif a["last_seen_at"] >= deploy_ts:
                         since.append(a)
-                db_integrity_since = sum(
-                    1 for a in since if a["alert_reason"] == "db_integrity_error"
+                # Unbounded verdict query for db_integrity_error (never truncated by LIMIT 20).
+                integ_rows = _run_query(
+                    conn,
+                    "SELECT last_seen_at FROM system_alerts "
+                    "WHERE status='active' AND alert_reason='db_integrity_error'",
                 )
+                db_integrity_since = 0
+                for (last_seen_raw,) in integ_rows:
+                    ts_str = str(last_seen_raw or "")
+                    if not deploy_ts:
+                        db_integrity_since += 1
+                    elif deploy_ns is not None:
+                        ts_ns = parse_rfc3339_ns(ts_str)
+                        if ts_ns is not None and ts_ns >= deploy_ns:
+                            db_integrity_since += 1
+                    elif ts_str >= deploy_ts:
+                        db_integrity_since += 1
                 info["system_alerts"] = {
                     "active_total": len(active),
                     "active_since_deploy": len(since),
@@ -1169,6 +1250,38 @@ def probe_sqlite_readonly(
                 }
             except Exception as exc:
                 _record_exc("system_alerts", exc)
+        if "maintenance_events" in tables:
+            try:
+                # StorageMaintenanceWorker writes db_integrity_error into maintenance_events
+                # (is_storage_alert=1, status='pending', event_type='db_integrity_error').
+                mrows = _run_query(
+                    conn,
+                    "SELECT created_at, updated_at, title FROM maintenance_events "
+                    "WHERE is_storage_alert = 1 AND status = 'pending' "
+                    "AND event_type = 'db_integrity_error'",
+                )
+                maint_integrity_since = 0
+                for created_raw, updated_raw, _title in mrows:
+                    c_str = str(created_raw or "")
+                    u_str = str(updated_raw or "")
+                    if not deploy_ts:
+                        maint_integrity_since += 1
+                    elif deploy_ns is not None:
+                        c_ns = parse_rfc3339_ns(c_str)
+                        u_ns = parse_rfc3339_ns(u_str)
+                        eff_ns = max(
+                            [v for v in (c_ns, u_ns) if v is not None], default=None
+                        )
+                        if eff_ns is not None and eff_ns >= deploy_ns:
+                            maint_integrity_since += 1
+                    elif max(c_str, u_str) >= deploy_ts:
+                        maint_integrity_since += 1
+                info["maintenance_events"] = {
+                    "active_db_integrity_errors": len(mrows),
+                    "db_integrity_error_since_deploy": maint_integrity_since,
+                }
+            except Exception as exc:
+                _record_exc("maintenance_events", exc)
     except Exception as exc:
         if _is_sqlite_corrupt_error(exc):
             info["sqlite_corrupt"] = True
@@ -1379,7 +1492,10 @@ def evaluate_sample(
 
     # SQLite evidence checks (strict distinction: genuine corruption -> hard_rollback;
     # probe timeout / busy lock / missing evidence -> needs_review)
-    db_exists = sqlite_info.get("db_exists")
+    sqlite_section_missing = not isinstance(sqlite_info, dict) or (
+        "db_exists" not in sqlite_info
+    )
+    db_exists = sqlite_info.get("db_exists") if isinstance(sqlite_info, dict) else None
     db_empty = bool(sqlite_info.get("db_empty")) or (
         db_exists is True and sqlite_info.get("db_size_bytes") == 0
     )
@@ -1392,7 +1508,11 @@ def evaluate_sample(
         sqlite_info.get("integrity_probe") == "corrupt"
     )
 
-    if db_exists is False:
+    if sqlite_section_missing:
+        review_reasons.append(
+            "sqlite_probe_missing (sqlite telemetry section absent from sample)"
+        )
+    elif db_exists is False:
         review_reasons.append(
             f"sqlite_db_missing (db_path={sqlite_info.get('db_path', 'unknown')})"
         )
@@ -1444,9 +1564,9 @@ def evaluate_sample(
             if expect_schema:
                 for ns, exp_ver in sorted(expect_schema.items()):
                     actual_ver = schema_versions.get(ns)
-                    if actual_ver is None or int(actual_ver) < int(exp_ver):
+                    if actual_ver is None or int(actual_ver) != int(exp_ver):
                         hard_reasons.append(
-                            f"sqlite_schema_version_mismatch (namespace={ns}, expected>={exp_ver}, actual={actual_ver!r})"
+                            f"sqlite_schema_version_mismatch (namespace={ns}, expected={exp_ver}, actual={actual_ver!r})"
                         )
 
     if sqlite_errors and not sqlite_corrupt:
@@ -1467,13 +1587,21 @@ def evaluate_sample(
         )
 
     alerts_info = sqlite_info.get("system_alerts") or {}
-    db_integrity_alerts = int(alerts_info.get("db_integrity_error_since_deploy") or 0)
-    if db_integrity_alerts > 0:
+    maint_info = sqlite_info.get("maintenance_events") or {}
+    sys_db_integrity_alerts = int(alerts_info.get("db_integrity_error_since_deploy") or 0)
+    maint_db_integrity_alerts = int(
+        maint_info.get("db_integrity_error_since_deploy") or 0
+    )
+    total_db_integrity_alerts = sys_db_integrity_alerts + maint_db_integrity_alerts
+    if total_db_integrity_alerts > 0:
         hard_reasons.append(
-            f"sqlite_db_integrity_alert_since_deploy (count={db_integrity_alerts})"
+            "sqlite_db_integrity_alert_since_deploy "
+            f"(count={total_db_integrity_alerts}, "
+            f"system_alerts={sys_db_integrity_alerts}, "
+            f"maintenance_events={maint_db_integrity_alerts})"
         )
     active_since = int(alerts_info.get("active_since_deploy") or 0)
-    if active_since > db_integrity_alerts:
+    if active_since > sys_db_integrity_alerts:
         review_reasons.append(
             f"active_system_alerts_since_deploy (count={active_since})"
         )
@@ -1612,6 +1740,7 @@ def observe_release(
     obs_path = (run_dir / "observations.jsonl") if run_dir is not None else None
     progress_started_at = started_at or deploy_ts or utc_now_iso()
     progress_warnings: list[str] = []
+    sticky_qc_review_reasons: list[str] = []
 
     for idx in range(1, rounds + 1):
         round_check_mode = (
@@ -1643,6 +1772,25 @@ def observe_release(
             hard_5xx_threshold=hard_5xx_threshold,
             expect_worker_reconnect=expect_worker_reconnect,
         )
+        qc_val = (
+            (sample.get("sqlite") or {}).get("quick_check")
+            if isinstance(sample.get("sqlite"), dict)
+            else None
+        )
+        if run_qc and evaluated["verdict"] == "needs_review" and qc_val != "ok":
+            qc_reasons = [
+                r
+                for r in evaluated["reasons"]
+                if r.startswith(
+                    (
+                        "sqlite_quick_check",
+                        "sqlite_probe_",
+                        "sqlite_db_missing",
+                        "ssh_probe_error",
+                    )
+                )
+            ]
+            sticky_qc_review_reasons = qc_reasons or list(evaluated["reasons"])
         entry = {
             "round": idx,
             "check_mode": round_check_mode,
@@ -1654,6 +1802,11 @@ def observe_release(
         if obs_path is not None:
             append_bounded_jsonl(obs_path, entry, max_bytes=max_log_bytes)
 
+        effective_round_verdict = (
+            "needs_review"
+            if (evaluated["verdict"] == "healthy" and sticky_qc_review_reasons)
+            else evaluated["verdict"]
+        )
         warn = _emit_release_progress(
             stage="observing",
             host=host,
@@ -1669,7 +1822,7 @@ def observe_release(
             observation={
                 "round": idx,
                 "total_rounds": rounds,
-                "last_verdict": evaluated["verdict"],
+                "last_verdict": effective_round_verdict,
             },
             ssh_runner=ssh_runner,
         )
@@ -1692,9 +1845,20 @@ def observe_release(
                 for reason in r["reasons"]
             )
         )
-    elif final_entry["verdict"] == "needs_review":
+    elif final_entry["verdict"] == "needs_review" or sticky_qc_review_reasons:
         final_verdict = "needs_review"
-        reasons = list(final_entry["reasons"])
+        reasons = list(
+            dict.fromkeys(
+                [
+                    *sticky_qc_review_reasons,
+                    *(
+                        final_entry["reasons"]
+                        if final_entry["verdict"] == "needs_review"
+                        else []
+                    ),
+                ]
+            )
+        )
         warn = _emit_release_progress(
             stage="halted",
             host=host,

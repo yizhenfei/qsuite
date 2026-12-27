@@ -37,8 +37,11 @@ type Reader<T> = (signal: AbortSignal) => Promise<T>;
 
 export function useQuery<T>(
   read: Reader<T>,
-  { refresh = 0, interval, enabled = true }: {
-    refresh?: number; interval?: number | ((data: T) => number | undefined); enabled?: boolean;
+  { refresh = 0, interval, errorRetryMs, enabled = true }: {
+    refresh?: number;
+    interval?: number | ((data: T) => number | undefined);
+    errorRetryMs?: number;
+    enabled?: boolean;
   } = {},
 ) {
   const [snapshot, setSnapshot] = useState<{ read: Reader<T>; data?: T; error?: string }>();
@@ -52,10 +55,13 @@ export function useQuery<T>(
     async function load() {
       try {
         const data = await read(controller.signal);
-        if (!controller.signal.aborted && typeof interval === 'function') delay = interval(data);
-        if (!controller.signal.aborted) setSnapshot({ read, data });
+        if (!controller.signal.aborted) {
+          delay = typeof interval === 'function' ? interval(data) : interval;
+          setSnapshot({ read, data });
+        }
       } catch (error) {
         if (!controller.signal.aborted) {
+          if (errorRetryMs !== undefined) delay = errorRetryMs;
           setSnapshot((previous) => ({
             read,
             data: previous?.read === read ? previous.data : undefined,
@@ -74,7 +80,7 @@ export function useQuery<T>(
       controller.abort();
       window.clearTimeout(timer);
     };
-  }, [read, refresh, interval, enabled, retryCount]);
+  }, [read, refresh, interval, errorRetryMs, enabled, retryCount]);
 
   const data = snapshot?.read === read ? snapshot.data : undefined;
   const error = snapshot?.read === read ? snapshot.error : undefined;

@@ -6,7 +6,9 @@ import {
   formatActiveReleaseText,
   formatReleaseFlags,
   isActiveFreshRelease,
+  RELEASE_ERROR_RETRY_MS,
   releaseActionLabels,
+  releaseFallbackState,
   releasePollIntervalMs,
   releaseResultLabel,
   releaseStageLabels,
@@ -116,4 +118,12 @@ test('shortBuildLabel and formatReleaseFlags format concise metadata', () => {
   assert.equal(formatReleaseFlags({ has_migration: false, ci_verified: true }), '');
   assert.equal(formatReleaseFlags({ has_migration: true, ci_verified: true }), '含迁移');
   assert.equal(formatReleaseFlags({ has_migration: true, ci_verified: false }), '含迁移 · 未验 CI');
+});
+
+test('releaseFallbackState distinguishes error, loading and empty states with short error retry', () => {
+  assert.ok(RELEASE_ERROR_RETRY_MS >= 2000 && RELEASE_ERROR_RETRY_MS <= 5000);
+  assert.equal(releaseFallbackState({ loading: false, error: 'HTTP 503' }), 'error');
+  assert.equal(releaseFallbackState({ loading: true, error: 'HTTP 503' }), 'error');
+  assert.equal(releaseFallbackState({ loading: true, error: undefined }), 'loading');
+  assert.equal(releaseFallbackState({ loading: false, error: undefined }), 'empty');
 });

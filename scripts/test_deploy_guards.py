@@ -645,7 +645,7 @@ git() {
         self.assertNotIn("install_local_cli", rollback_block)
         succeeded_marker = (
             'append_remote_ledger "deploy" "${TARGET_SHA}" "${BUILD_SHA}" "${BUILD_ID}" '
-            '"${LIVE_SHA}" "${FULL_IMAGE}" "${HAS_MIGRATION}" "${BACKUP_PATH}" '
+            '"${LEDGER_PREV_SHA}" "${FULL_IMAGE}" "${HAS_MIGRATION}" "${BACKUP_PATH}" '
             '"${CI_VERIFIED}" "succeeded"'
         )
         self.assertIn(succeeded_marker, source)
@@ -993,7 +993,7 @@ git() {
         self.assertNotIn("prune_remote_pre_release_backups", rollback_block)
         succeeded_marker = (
             'append_remote_ledger "deploy" "${TARGET_SHA}" "${BUILD_SHA}" "${BUILD_ID}" '
-            '"${LIVE_SHA}" "${FULL_IMAGE}" "${HAS_MIGRATION}" "${BACKUP_PATH}" '
+            '"${LEDGER_PREV_SHA}" "${FULL_IMAGE}" "${HAS_MIGRATION}" "${BACKUP_PATH}" '
             '"${CI_VERIFIED}" "succeeded"'
         )
         self.assertIn(succeeded_marker, source)
@@ -1080,34 +1080,77 @@ git() {
             self.assertEqual(warn.returncode, 0, warn.stderr)
             self.assertIn("WARN: 自动清理旧迁移前备份失败（生产部署已成功）", warn.stdout)
 
-    def test_helper_resolve_prev_healthy_short_survives_force_redeploy(self) -> None:
+    def test_helper_resolve_prev_healthy_short_survives_force_redeploy_and_tampered_short(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             ledger = Path(tmp) / "release-history.jsonl"
+            # Even when short_sha is tampered ("oops"), full target_sha MUST be used!
             entries = [
-                {"action": "deploy", "short_sha": "aaaaaaaaaaaa", "target_sha": "a" * 64, "result": "succeeded"},
+                {"action": "deploy", "short_sha": "oops", "target_sha": "a" * 64, "result": "succeeded"},
                 {"action": "deploy", "short_sha": "bbbbbbbbbbbb", "target_sha": "b" * 64, "result": "failed"},
-                {"action": "deploy", "short_sha": "cccccccccccc", "target_sha": "c" * 64, "result": "succeeded"},
+                {
+                    "action": "deploy",
+                    "short_sha": "tampered",
+                    "target_sha": "c" * 64,
+                    "prev_sha": "a" * 64,
+                    "result": "succeeded",
+                },
             ]
             ledger.write_text("\n".join(json.dumps(e) for e in entries) + "\n", encoding="utf-8")
             # Force redeploy on cccccccccccc while .last_deployed_sha is ALSO cccccccccccc:
-            # MUST still protect aaaaaaaaaaaa (skipping failed bbbbbbbbbbbb).
+            # MUST still protect aaaaaaaaaaaa (from full target_sha, ignoring "oops" & failed b).
             res = self.run_helper(
-                "resolve-prev-healthy-short",
+                "resolve-prev-healthy",
                 "--ledger-file",
                 str(ledger),
                 "--last-sha",
                 "cccccccccccc",
                 "--current-short",
                 "cccccccccccc",
+                "--current-sha",
+                "c" * 64,
             )
             self.assertEqual(res.returncode, 0, res.stderr)
-            self.assertEqual(res.stdout.strip(), "aaaaaaaaaaaa")
+            doc = json.loads(res.stdout)
+            self.assertTrue(doc["reliable"])
+            self.assertEqual(doc["prev_short"], "aaaaaaaaaaaa")
+            self.assertEqual(doc["prev_sha"], "a" * 64)
+
+            # Corrupt JSON or invalid target_sha MUST fail-closed (reliable=False)
+            corrupt_ledger = Path(tmp) / "corrupt.jsonl"
+            corrupt_ledger.write_text("{bad json\n", encoding="utf-8")
+            res_corrupt = self.run_helper(
+                "resolve-prev-healthy",
+                "--ledger-file",
+                str(corrupt_ledger),
+                "--last-sha",
+                "111111111111",
+                "--current-short",
+                "222222222222",
+            )
+            self.assertEqual(res_corrupt.returncode, 0)
+            self.assertFalse(json.loads(res_corrupt.stdout)["reliable"])
+
+            bad_tsha_ledger = Path(tmp) / "bad_tsha.jsonl"
+            bad_tsha_ledger.write_text(
+                json.dumps({"action": "deploy", "short_sha": "111111111111", "target_sha": "bad", "result": "succeeded"}) + "\n",
+                encoding="utf-8",
+            )
+            res_bad = self.run_helper(
+                "resolve-prev-healthy",
+                "--ledger-file",
+                str(bad_tsha_ledger),
+                "--last-sha",
+                "111111111111",
+                "--current-short",
+                "222222222222",
+            )
+            self.assertFalse(json.loads(res_bad.stdout)["reliable"])
 
             # Fallback to .last_deployed_sha when ledger is empty and last != current.
             empty_ledger = Path(tmp) / "empty.jsonl"
             empty_ledger.write_text("", encoding="utf-8")
             res2 = self.run_helper(
-                "resolve-prev-healthy-short",
+                "resolve-prev-healthy",
                 "--ledger-file",
                 str(empty_ledger),
                 "--last-sha",
@@ -1116,7 +1159,21 @@ git() {
                 "222222222222",
             )
             self.assertEqual(res2.returncode, 0, res2.stderr)
-            self.assertEqual(res2.stdout.strip(), "111111111111")
+            doc2 = json.loads(res2.stdout)
+            self.assertTrue(doc2["reliable"])
+            self.assertEqual(doc2["prev_short"], "111111111111")
+
+            # Empty ledger AND empty .last_deployed_sha -> fail-closed reliable=False
+            res3 = self.run_helper(
+                "resolve-prev-healthy",
+                "--ledger-file",
+                str(empty_ledger),
+                "--last-sha",
+                "",
+                "--current-short",
+                "222222222222",
+            )
+            self.assertFalse(json.loads(res3.stdout)["reliable"])
 
     def test_helper_select_host_images_to_prune_strict_protection(self) -> None:
         docker_lines = "\n".join(
@@ -1124,13 +1181,16 @@ git() {
                 "127.0.0.1:5000/qsuite\tlatest\tsha256:img_curr",
                 "127.0.0.1:5000/qsuite\t3af67b33a489\tsha256:img_curr",
                 "127.0.0.1:5000/qsuite\ta61eca55fc87\tsha256:img_prev",
-                "127.0.0.1:5000/qsuite\told000000001\tsha256:img_old1",
-                "127.0.0.1:5000/qsuite\told000000002\tsha256:img_running_extra",
+                "127.0.0.1:5000/qsuite\t010000000001\tsha256:img_old1",
+                "127.0.0.1:5000/qsuite\t010000000002\tsha256:img_running_extra",
+                "127.0.0.1:5000/qsuite\tstable\tsha256:img_custom_stable",
+                "127.0.0.1:5000/qsuite\tcanary\tsha256:img_custom_canary",
+                "127.0.0.1:5000/qsuite\tv1.2.3\tsha256:img_custom_semver",
                 "127.0.0.1:5000/qsuite\t<none>\tsha256:img_dangling",
                 "127.0.0.1:5000/qsuite-worker\tlatest\tsha256:w_curr",
                 "127.0.0.1:5000/qsuite-worker\t3af67b33a489\tsha256:w_curr",
                 "127.0.0.1:5000/qsuite-worker\ta61eca55fc87\tsha256:w_prev",
-                "127.0.0.1:5000/qsuite-worker\told000000001\tsha256:w_old1",
+                "127.0.0.1:5000/qsuite-worker\t010000000001\tsha256:w_old1",
                 "qsuite-runtime-base\tlatest\tsha256:base_master",
                 "qsuite-worker-base\tlatest\tsha256:base_worker",
                 "registry\t2\tsha256:reg2",
@@ -1154,15 +1214,178 @@ git() {
         self.assertEqual(
             doc["prune_refs"],
             [
-                "127.0.0.1:5000/qsuite:old000000001",
-                "127.0.0.1:5000/qsuite-worker:old000000001",
+                "127.0.0.1:5000/qsuite:010000000001",
+                "127.0.0.1:5000/qsuite-worker:010000000001",
             ],
         )
-        self.assertIn("127.0.0.1:5000/qsuite:latest", doc["kept_refs"])
-        self.assertIn("127.0.0.1:5000/qsuite:3af67b33a489", doc["kept_refs"])
-        self.assertIn("127.0.0.1:5000/qsuite:a61eca55fc87", doc["kept_refs"])
-        self.assertIn("127.0.0.1:5000/qsuite:old000000002", doc["kept_refs"])
+        for must_keep in (
+            "127.0.0.1:5000/qsuite:latest",
+            "127.0.0.1:5000/qsuite:3af67b33a489",
+            "127.0.0.1:5000/qsuite:a61eca55fc87",
+            "127.0.0.1:5000/qsuite:010000000002",
+            "127.0.0.1:5000/qsuite:stable",
+            "127.0.0.1:5000/qsuite:canary",
+            "127.0.0.1:5000/qsuite:v1.2.3",
+        ):
+            self.assertIn(must_keep, doc["kept_refs"])
         self.assertEqual(doc["skipped_unmanaged"], 4)
+
+        # Missing prev_sha -> fail-closed returns empty prune_refs!
+        res_fail_closed = self.run_helper(
+            "select-host-images-to-prune",
+            "--current-sha",
+            "3af67b33a489",
+            "--prev-sha",
+            "",
+            stdin_text=docker_lines,
+        )
+        self.assertEqual(res_fail_closed.returncode, 0)
+        doc_fc = json.loads(res_fail_closed.stdout)
+        self.assertEqual(doc_fc["prune_refs"], [])
+        self.assertEqual(doc_fc["skipped_reason"], "unverified_prev_healthy")
+
+    def test_prune_remote_host_docker_artifacts_handles_2000_tags_empty_refs_and_failures(self) -> None:
+        source = (SCRIPTS / "deploy-prod.sh").read_text(encoding="utf-8")
+        func_source = (
+            "prune_remote_host_docker_artifacts() {"
+            + source.split("prune_remote_host_docker_artifacts() {", 1)[1].split(
+                "\ninstall_local_cli() {", 1
+            )[0]
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            fake_bin = tmp_dir / "bin"
+            fake_bin.mkdir()
+            docker_log = tmp_dir / "docker.log"
+            # Fake docker supporting 2000+ tags, all-container ps/inspect, and controllable failures
+            fake_docker = fake_bin / "docker"
+            fake_docker.write_text(
+                "#!/usr/bin/env bash\n"
+                "set -euo pipefail\n"
+                'printf "%s\\n" "$*" >> "$FAKE_DOCKER_LOG"\n'
+                'case "$1" in\n'
+                "  ps)\n"
+                '    [[ "${FAKE_PS_FAIL:-0}" -eq 1 ]] && exit 1\n'
+                '    printf "cid1\\ncid2\\ncid3\\n"\n'
+                "    ;;\n"
+                "  inspect)\n"
+                '    [[ "${FAKE_INSPECT_FAIL:-0}" -eq 1 ]] && exit 1\n'
+                '    printf "sha256:run1\\nsha256:run2\\nsha256:run_extra\\n"\n'
+                "    ;;\n"
+                "  images)\n"
+                '    cat "$FAKE_IMAGES_FILE"\n'
+                "    ;;\n"
+                "  rmi)\n"
+                '    [[ "${FAKE_RMI_FAIL:-0}" -eq 1 ]] && { echo "in use" >&2; exit 1; }\n'
+                "    exit 0\n"
+                "    ;;\n"
+                "  image)\n"
+                '    [[ "${FAKE_IMG_PRUNE_FAIL:-0}" -eq 1 ]] && { echo "prune err" >&2; exit 1; }\n'
+                "    exit 0\n"
+                "    ;;\n"
+                "  buildx)\n"
+                '    [[ "${FAKE_BUILDX_FAIL:-0}" -eq 1 ]] && { echo "no buildx" >&2; exit 1; }\n'
+                "    exit 0\n"
+                "    ;;\n"
+                "  builder)\n"
+                '    [[ "${FAKE_BUILDER_FAIL:-0}" -eq 1 ]] && { echo "builder err" >&2; exit 1; }\n'
+                "    exit 0\n"
+                "    ;;\n"
+                "esac\n",
+                encoding="utf-8",
+            )
+            fake_docker.chmod(0o755)
+
+            images_file = tmp_dir / "images.txt"
+            many_lines = [
+                "127.0.0.1:5000/qsuite\t3af67b33a489\tsha256:curr",
+                "127.0.0.1:5000/qsuite\ta61eca55fc87\tsha256:prev",
+                "127.0.0.1:5000/qsuite\tstable\tsha256:stable",
+                "127.0.0.1:5000/qsuite\t000000000000\tsha256:run_extra",
+            ] + [f"127.0.0.1:5000/qsuite\t{i:012x}\tsha256:old{i}" for i in range(1, 2001)]
+            images_file.write_text("\n".join(many_lines) + "\n", encoding="utf-8")
+
+            def run_prune(extra_env: dict[str, str], prev_reliable: int = 1) -> subprocess.CompletedProcess[str]:
+                docker_log.write_text("", encoding="utf-8")
+                work_tmp = tmp_dir / "work"
+                work_tmp.mkdir(exist_ok=True)
+                harness = (
+                    "set -euo pipefail\n"
+                    f"export PATH={shlex.quote(str(fake_bin))}:$PATH\n"
+                    f"TMP_DIR={shlex.quote(str(work_tmp))}\n"
+                    f"HELPER={shlex.quote(str(HELPER))}\n"
+                    "DEPLOY_SSH_TARGET=fake-host\n"
+                    "SSH_OPTS=(-o BatchMode=yes)\n"
+                    "MASTER_REPO=qsuite\n"
+                    "WORKER_REPO=qsuite-worker\n"
+                    "BUILD_SHA=3af67b33a489\n"
+                    "PREV_HEALTHY_SHORT=a61eca55fc87\n"
+                    f"PREV_HEALTHY_RELIABLE={prev_reliable}\n"
+                    "PREV_HEALTHY_REASON=ledger\n"
+                    'log() { printf "%s\\n" "$*"; }\n'
+                    "ssh() {\n"
+                    "  while [[ $# -gt 0 ]]; do\n"
+                    '    case "$1" in\n'
+                    "      -o) shift 2 ;;\n"
+                    "      fake-host) shift; break ;;\n"
+                    "      *) shift ;;\n"
+                    "    esac\n"
+                    "  done\n"
+                    '  if [[ "$1" == "bash" ]]; then\n'
+                    '    "$@"\n'
+                    "  else\n"
+                    '    /bin/sh -c "$*"\n'
+                    "  fi\n"
+                    "}\n"
+                    + func_source
+                    + "\nprune_remote_host_docker_artifacts\n"
+                )
+                return self.run_bash(
+                    harness,
+                    {
+                        "FAKE_DOCKER_LOG": str(docker_log),
+                        "FAKE_IMAGES_FILE": str(images_file),
+                        **extra_env,
+                    },
+                )
+
+            # 1. 2000+ tags stream via stdin cleanly (no ARG_MAX exit 126!), custom & running protected.
+            r_2000 = run_prune({})
+            self.assertEqual(r_2000.returncode, 0, r_2000.stderr)
+            self.assertIn("移除旧 SHA 镜像 2000 个", r_2000.stdout)
+            self.assertIn("Build Cache 清理=buildx", r_2000.stdout)
+            dlog = docker_log.read_text(encoding="utf-8")
+            self.assertNotIn("stable", dlog)
+            self.assertNotIn("000000000000", dlog)
+            self.assertIn("buildx prune -f --filter until=24h --keep-storage 2GB", dlog)
+
+            # 2. Zero old tags still prunes Build Cache + buildx fallback preserves --keep-storage 2GB!
+            images_file.write_text(
+                "127.0.0.1:5000/qsuite\t3af67b33a489\tsha256:curr\n"
+                "127.0.0.1:5000/qsuite\ta61eca55fc87\tsha256:prev\n",
+                encoding="utf-8",
+            )
+            r_empty = run_prune({"FAKE_BUILDX_FAIL": "1"})
+            self.assertEqual(r_empty.returncode, 0, r_empty.stderr)
+            self.assertIn("移除旧 SHA 镜像 0 个", r_empty.stdout)
+            self.assertIn("Build Cache 清理=builder", r_empty.stdout)
+            self.assertIn(
+                "builder prune -f --filter until=24h --keep-storage 2GB",
+                docker_log.read_text(encoding="utf-8"),
+            )
+
+            # 3. Both buildx & builder fail -> logs real WARN (NOT "清理完成"), returns 0.
+            r_cache_fail = run_prune({"FAKE_BUILDX_FAIL": "1", "FAKE_BUILDER_FAIL": "1"})
+            self.assertEqual(r_cache_fail.returncode, 0, r_cache_fail.stderr)
+            self.assertIn("WARN: 宿主机 Docker 清理部分失败", r_cache_fail.stdout)
+            self.assertNotIn("宿主机 Docker 安全清理完成", r_cache_fail.stdout)
+
+            # 4. docker inspect fails -> fail-closed aborts with WARN and executes ZERO rmi!
+            r_ins_fail = run_prune({"FAKE_INSPECT_FAIL": "1"})
+            self.assertEqual(r_ins_fail.returncode, 0, r_ins_fail.stderr)
+            self.assertIn("Fail-Closed 跳过宿主机旧镜像与缓存清理", r_ins_fail.stdout)
+            self.assertNotIn("rmi ", docker_log.read_text(encoding="utf-8"))
 
     def test_helper_format_current_release_and_deploy_guards(self) -> None:
         res = self.run_helper(
@@ -1180,14 +1403,26 @@ git() {
             "--has-migration",
             "1",
             "--summary",
-            "backup failed at /data/qsuite/backups/pre.db",
+            'backup failed (/data/qsuite/backups/pre.db) "/root/.ssh/id" \'/var/log/a\' password: "s3 cr3t" token=abc123 secret:xyz api_key="k9"',
         )
         self.assertEqual(res.returncode, 0, res.stderr)
         doc = json.loads(res.stdout)
         self.assertEqual(doc["stage"], "halted")
         self.assertIsNotNone(doc["finished_at"])
         self.assertTrue(doc["has_migration"])
-        self.assertNotIn("/data/qsuite", doc["summary"])
+        for forbidden in ("/data/qsuite", "/root/.ssh", "/var/log", "s3 cr3t", "abc123", "xyz", "k9"):
+            self.assertNotIn(forbidden, doc["summary"])
+        self.assertIn("[REDACTED]", doc["summary"])
+
+        # Reject invalid target_build_id
+        res_bad_bid = self.run_helper(
+            "format-current-release",
+            "--stage",
+            "preflight",
+            "--target-build-id",
+            "bad build_id token=123",
+        )
+        self.assertNotEqual(res_bad_bid.returncode, 0)
 
         # CLI guards for new flags in deploy-prod.sh
         script = SCRIPTS / "deploy-prod.sh"
@@ -1214,6 +1449,19 @@ git() {
         self.assertNotIn("docker rmi -f", src)
         rollback_block = src.split("# 模式 2: --rollback", 1)[1].split("# 模式 3:", 1)[0]
         self.assertNotIn("prune_remote_host_docker_artifacts", rollback_block)
+        # No global docker image prune inside REMOTE_RESTART (must only run after verify_repo_tags!)
+        restart_block = src.split("cat <<'REMOTE_RESTART'\n", 1)[1].split("\nREMOTE_RESTART\n", 1)[0]
+        restart_code = "\n".join(
+            ln for ln in restart_block.splitlines() if not ln.lstrip().startswith("#")
+        )
+        self.assertNotIn("docker image prune", restart_code)
+        # --defer-terminal-stage MUST NOT set PROGRESS_TERMINAL=1 before install_local_cli
+        post_deploy_block = src.split("\n  prune_remote_host_docker_artifacts\n", 1)[1].split(
+            'if [[ "${NOTIFY_PROTOCOL_CLI}"', 1
+        )[0]
+        before_cli, after_cli = post_deploy_block.split("\n  install_local_cli\n", 1)
+        self.assertNotIn("PROGRESS_TERMINAL=1", before_cli)
+        self.assertIn("PROGRESS_TERMINAL=1", after_cli)
 
 
 if __name__ == "__main__":

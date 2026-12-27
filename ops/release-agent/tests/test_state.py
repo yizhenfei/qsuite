@@ -5,6 +5,8 @@ import os
 import sys
 from pathlib import Path
 
+import pytest
+
 AGENT_DIR = Path(__file__).resolve().parent.parent
 if str(AGENT_DIR) not in sys.path:
     sys.path.insert(0, str(AGENT_DIR))
@@ -281,3 +283,45 @@ def test_current_release_payload_state_machine_atomic_write_and_sanitization(
     assert doc["stage"] == "succeeded"
     assert doc["finished_at"] is not None
     assert stat_mod.S_ISREG(out_file.stat().st_mode)
+
+
+def test_current_release_redacts_secrets_and_validates_identifiers() -> None:
+    payload = state.build_current_release_payload(
+        stage="halted",
+        release_id="rel-sec-1",
+        target_sha="a" * 64,
+        target_build_id="aaaaaaaaaaaa-linux-x86_64",
+        from_sha="b" * 64,
+        summary=(
+            'password: "my secret!" token=tok_123 secret: top_sec '
+            'api_key="k-999" Bearer abc.def (/data/qsuite/db/qsuite.db) '
+            '"/root/.ssh/id_ed25519" \'/var/log/app.log\' 6/12'
+        ),
+    )
+    summary = payload["summary"]
+    assert summary is not None
+    for leaked in (
+        "my secret!",
+        "tok_123",
+        "top_sec",
+        "k-999",
+        "abc.def",
+        "/data/qsuite",
+        "/root/.ssh",
+        "/var/log",
+    ):
+        assert leaked not in summary
+    assert "6/12" in summary
+    assert "[REDACTED]" in summary
+    assert "<path>" in summary
+
+    with pytest.raises(ValueError, match="release_id"):
+        state.build_current_release_payload(
+            stage="preflight", release_id="rel; password=abc"
+        )
+    with pytest.raises(ValueError, match="target_build_id"):
+        state.build_current_release_payload(
+            stage="preflight",
+            release_id="rel-ok",
+            target_build_id="bad/path/secret=1",
+        )

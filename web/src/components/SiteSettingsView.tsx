@@ -10,7 +10,9 @@ import {
   formatActiveReleaseText,
   formatReleaseFlags,
   isActiveFreshRelease,
+  RELEASE_ERROR_RETRY_MS,
   releaseActionLabels,
+  releaseFallbackState,
   releasePollIntervalMs,
   releaseResultLabel,
   shortBuildLabel,
@@ -44,7 +46,10 @@ export default function SiteSettingsView({ status, notify, refreshStatus }: {
 }) {
   const query = useQuery(api.siteSettings);
   const readReleases = useCallback((signal: AbortSignal) => api.releases(10, signal), []);
-  const releases = useQuery(readReleases, { interval: releasePollIntervalMs });
+  const releases = useQuery(readReleases, {
+    interval: releasePollIntervalMs,
+    errorRetryMs: RELEASE_ERROR_RETRY_MS,
+  });
   const [local, setLocal] = useState(false);
   const [values, setValues] = useState<Record<string, string>>({});
   function fill(data: SiteResources) {
@@ -132,6 +137,10 @@ export default function SiteSettingsView({ status, notify, refreshStatus }: {
   const releaseHistory = releases.data?.history ?? [];
   const latestRelease = releaseHistory[0];
   const latestFlags = latestRelease ? formatReleaseFlags(latestRelease) : '';
+  const latestFallback = releaseFallbackState({
+    loading: releases.loading,
+    error: releases.error,
+  });
 
   return (
     <section className="view settings-layout" aria-label="全站配置">
@@ -228,6 +237,14 @@ export default function SiteSettingsView({ status, notify, refreshStatus }: {
                   </span>
                   {latestFlags && <span className="muted"> · {latestFlags}</span>}
                 </>
+              ) : latestFallback === 'error' ? (
+                <>
+                  <span className="red" title={releases.error}>加载失败</span>
+                  {' '}
+                  <button type="button" className="text-button" onClick={releases.retry}>重试</button>
+                </>
+              ) : latestFallback === 'loading' ? (
+                '加载中…'
               ) : (
                 '暂无记录'
               )}

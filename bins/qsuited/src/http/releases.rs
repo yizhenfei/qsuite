@@ -129,35 +129,246 @@ struct RawHistoryEntry {
     result: String,
 }
 
+const SENSITIVE_KEYS: [&str; 15] = [
+    "session_secret",
+    "authorization",
+    "private_key",
+    "auth_token",
+    "access_key",
+    "credential",
+    "password",
+    "api_key",
+    "passwd",
+    "secret",
+    "apikey",
+    "cookie",
+    "token",
+    "pwd",
+    "dsn",
+];
+
+const SENSITIVE_ID_SUBSTRINGS: [&str; 9] = [
+    "password",
+    "passwd",
+    "secret",
+    "token",
+    "api_key",
+    "apikey",
+    "bearer",
+    "private_key",
+    "credential",
+];
+
 fn default_deploy_action() -> String {
     "deploy".to_owned()
 }
 
-fn short_prefix(sha: Option<&str>) -> Option<String> {
-    sha.map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| s.chars().take(12).collect())
+fn sanitize_hex_short(sha: Option<&str>) -> Option<String> {
+    let trimmed = sha?.trim();
+    if !(7..=64).contains(&trimmed.len()) || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    Some(trimmed[..trimmed.len().min(12)].to_ascii_lowercase())
+}
+
+fn sanitize_identifier(raw: &str, max_len: usize) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > max_len || trimmed.contains("..") {
+        return None;
+    }
+    let bytes = trimmed.as_bytes();
+    if !bytes[0].is_ascii_alphanumeric() {
+        return None;
+    }
+    if !bytes
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if SENSITIVE_ID_SUBSTRINGS
+        .iter()
+        .any(|needle| lower.contains(needle))
+    {
+        return None;
+    }
+    Some(trimmed.to_owned())
+}
+
+fn sanitize_action(raw: &str) -> String {
+    match raw.trim() {
+        "deploy" => "deploy".to_owned(),
+        "rollback" => "rollback".to_owned(),
+        _ => "unknown".to_owned(),
+    }
+}
+
+fn sanitize_history_result(raw: &str) -> String {
+    match raw.trim() {
+        "succeeded" => "succeeded".to_owned(),
+        "failed" => "failed".to_owned(),
+        _ => "unknown".to_owned(),
+    }
+}
+
+fn sanitize_verdict(raw: Option<&str>) -> Option<String> {
+    match raw.map(str::trim) {
+        Some("healthy") => Some("healthy".to_owned()),
+        Some("needs_review") => Some("needs_review".to_owned()),
+        Some("hard_rollback") => Some("hard_rollback".to_owned()),
+        _ => None,
+    }
+}
+
+fn sanitize_rfc3339(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    DateTime::parse_from_rfc3339(trimmed)
+        .ok()
+        .map(|_| trimmed.to_owned())
 }
 
 fn live_short_sha(build_id: &str) -> String {
     build_id.split('-').next().unwrap_or(build_id).to_owned()
 }
 
-fn sanitize_release_summary(raw: &str) -> Option<String> {
-    let public = qsuite_jobs::sanitize_public_text(raw);
-    let cleaned = public
-        .split_whitespace()
-        .map(|tok| {
-            let trimmed =
-                tok.trim_matches(|c: char| matches!(c, '(' | ')' | '"' | '\'' | ',' | ';'));
-            if trimmed.starts_with('/') && trimmed.len() > 1 {
-                "<path>"
-            } else {
-                tok
+fn skip_secret_value(bytes: &[u8], start: usize) -> usize {
+    let mut i = start;
+    if i >= bytes.len() {
+        return i;
+    }
+    if bytes[i] == b'"' || bytes[i] == b'\'' {
+        let quote = bytes[i];
+        i += 1;
+        while i < bytes.len() {
+            if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
             }
-        })
-        .collect::<Vec<_>>()
-        .join(" ");
+            if bytes[i] == quote {
+                i += 1;
+                break;
+            }
+            i += 1;
+        }
+        return i;
+    }
+    while i < bytes.len()
+        && !bytes[i].is_ascii_whitespace()
+        && !matches!(bytes[i], b',' | b';' | b')' | b']' | b'}')
+    {
+        i += 1;
+    }
+    i
+}
+
+fn redact_sensitive_kv(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let lower = input.to_ascii_lowercase();
+    let lower_bytes = lower.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+
+    while i < bytes.len() {
+        let at_boundary = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+        if at_boundary {
+            let mut matched_auth = false;
+            for scheme in ["bearer", "basic"] {
+                let end = i + scheme.len();
+                if lower_bytes.get(i..end) == Some(scheme.as_bytes())
+                    && end < bytes.len()
+                    && bytes[end].is_ascii_whitespace()
+                {
+                    let mut vstart = end;
+                    while vstart < bytes.len() && bytes[vstart].is_ascii_whitespace() {
+                        vstart += 1;
+                    }
+                    if vstart < bytes.len() {
+                        out.push_str(&input[i..vstart]);
+                        out.push_str("[REDACTED]");
+                        i = skip_secret_value(bytes, vstart);
+                        matched_auth = true;
+                        break;
+                    }
+                }
+            }
+            if matched_auth {
+                continue;
+            }
+
+            let mut matched_key = false;
+            for key in SENSITIVE_KEYS {
+                let end = i + key.len();
+                if lower_bytes.get(i..end) != Some(key.as_bytes()) {
+                    continue;
+                }
+                let mut sep = end;
+                if sep < bytes.len() && matches!(bytes[sep], b'"' | b'\'') {
+                    sep += 1;
+                }
+                while sep < bytes.len() && matches!(bytes[sep], b' ' | b'\t') {
+                    sep += 1;
+                }
+                if sep < bytes.len() && matches!(bytes[sep], b':' | b'=') {
+                    let mut vstart = sep + 1;
+                    while vstart < bytes.len() && matches!(bytes[vstart], b' ' | b'\t') {
+                        vstart += 1;
+                    }
+                    out.push_str(&input[i..vstart]);
+                    out.push_str("[REDACTED]");
+                    i = skip_secret_value(bytes, vstart);
+                    matched_key = true;
+                    break;
+                }
+            }
+            if matched_key {
+                continue;
+            }
+        }
+        let ch = input[i..].chars().next().expect("valid utf-8 boundary");
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn is_unix_path_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'/' | b'~' | b'+' | b'@' | b'%')
+}
+
+fn redact_unix_paths(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+
+    while i < bytes.len() {
+        let can_start_path = i == 0
+            || bytes[i - 1].is_ascii_whitespace()
+            || matches!(
+                bytes[i - 1],
+                b'(' | b'[' | b'{' | b'"' | b'\'' | b'=' | b':' | b',' | b';'
+            );
+        if bytes[i] == b'/'
+            && can_start_path
+            && bytes.get(i + 1).is_some_and(|&b| is_unix_path_byte(b))
+        {
+            out.push_str("<path>");
+            i += 1;
+            while i < bytes.len() && is_unix_path_byte(bytes[i]) {
+                i += 1;
+            }
+            continue;
+        }
+        let ch = input[i..].chars().next().expect("valid utf-8 boundary");
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn sanitize_release_summary(raw: &str) -> Option<String> {
+    let redacted = redact_unix_paths(&redact_sensitive_kv(raw));
+    let cleaned = redacted.split_whitespace().collect::<Vec<_>>().join(" ");
     if cleaned.is_empty() {
         return None;
     }
@@ -245,25 +456,31 @@ fn read_current_release(path: &FsPath, now: DateTime<Utc>) -> Option<CurrentRele
             .map(|ts| (now - ts.with_timezone(&Utc)).num_seconds() > STALE_AFTER_SECS)
             .unwrap_or(true);
     let summary = parsed.summary.as_deref().and_then(sanitize_release_summary);
+    let observation = parsed.observation.map(|obs| ReleaseObservationDto {
+        round: obs.round,
+        total_rounds: obs.total_rounds,
+        last_verdict: sanitize_verdict(obs.last_verdict.as_deref()),
+    });
 
     Some(CurrentReleaseDto {
-        release_id: parsed.release_id,
-        action: parsed.action,
+        release_id: sanitize_identifier(&parsed.release_id, 96)
+            .unwrap_or_else(|| "unknown".to_owned()),
+        action: sanitize_action(&parsed.action),
         stage: parsed.stage,
-        target_short: short_prefix(
-            parsed
-                .target_short
-                .as_deref()
-                .or(parsed.target_sha.as_deref()),
-        ),
-        target_build_id: parsed.target_build_id.filter(|s| !s.trim().is_empty()),
-        from_short: short_prefix(parsed.from_short.as_deref().or(parsed.from_sha.as_deref())),
+        target_short: sanitize_hex_short(parsed.target_sha.as_deref())
+            .or_else(|| sanitize_hex_short(parsed.target_short.as_deref())),
+        target_build_id: parsed
+            .target_build_id
+            .as_deref()
+            .and_then(|s| sanitize_identifier(s, 128)),
+        from_short: sanitize_hex_short(parsed.from_sha.as_deref())
+            .or_else(|| sanitize_hex_short(parsed.from_short.as_deref())),
         has_migration: parsed.has_migration,
-        started_at: parsed.started_at,
-        updated_at: parsed.updated_at,
-        finished_at: parsed.finished_at,
+        started_at: sanitize_rfc3339(&parsed.started_at).unwrap_or_default(),
+        updated_at: sanitize_rfc3339(&parsed.updated_at).unwrap_or_default(),
+        finished_at: parsed.finished_at.as_deref().and_then(sanitize_rfc3339),
         stale,
-        observation: parsed.observation,
+        observation,
         summary,
     })
 }
@@ -280,17 +497,32 @@ fn read_release_history_tail(path: &FsPath, limit: usize) -> Vec<ReleaseHistoryI
     let Ok(meta) = file.metadata() else {
         return Vec::new();
     };
-    let truncated_head = meta.len() > TAIL_HISTORY_BYTES;
-    if truncated_head && let Err(err) = file.seek(SeekFrom::End(-(TAIL_HISTORY_BYTES as i64))) {
-        tracing::warn!(path = %path.display(), %err, "failed to seek release-history.jsonl");
-        return Vec::new();
-    }
-    let mut bytes = Vec::new();
-    if let Err(err) = file.take(TAIL_HISTORY_BYTES).read_to_end(&mut bytes) {
-        tracing::warn!(path = %path.display(), %err, "failed to read release-history.jsonl");
-        return Vec::new();
-    }
-    let slice = if truncated_head {
+    let file_len = meta.len();
+    let start_offset = file_len.saturating_sub(TAIL_HISTORY_BYTES);
+    let (drop_first_line, bytes) = if start_offset > 0 {
+        if let Err(err) = file.seek(SeekFrom::Start(start_offset - 1)) {
+            tracing::warn!(path = %path.display(), %err, "failed to seek release-history.jsonl");
+            return Vec::new();
+        }
+        let mut buf = Vec::new();
+        if let Err(err) = file.take(TAIL_HISTORY_BYTES + 1).read_to_end(&mut buf) {
+            tracing::warn!(path = %path.display(), %err, "failed to read release-history.jsonl");
+            return Vec::new();
+        }
+        if buf.is_empty() {
+            return Vec::new();
+        }
+        let prev_is_newline = buf[0] == b'\n';
+        (!prev_is_newline, buf[1..].to_vec())
+    } else {
+        let mut buf = Vec::new();
+        if let Err(err) = file.take(TAIL_HISTORY_BYTES).read_to_end(&mut buf) {
+            tracing::warn!(path = %path.display(), %err, "failed to read release-history.jsonl");
+            return Vec::new();
+        }
+        (false, buf)
+    };
+    let slice = if drop_first_line {
         match bytes.iter().position(|&b| b == b'\n') {
             Some(pos) => &bytes[pos + 1..],
             None => return Vec::new(),
@@ -308,20 +540,27 @@ fn read_release_history_tail(path: &FsPath, limit: usize) -> Vec<ReleaseHistoryI
         let Ok(raw) = serde_json::from_str::<RawHistoryEntry>(trimmed) else {
             continue;
         };
-        let Some(short_sha) = short_prefix(raw.short_sha.as_deref().or(raw.target_sha.as_deref()))
+        let Some(short_sha) = sanitize_hex_short(raw.target_sha.as_deref())
+            .or_else(|| sanitize_hex_short(raw.short_sha.as_deref()))
         else {
             continue;
         };
+        let Some(deployed_at) = sanitize_rfc3339(&raw.deployed_at) else {
+            continue;
+        };
         out.push(ReleaseHistoryItemDto {
-            deployed_at: raw.deployed_at,
-            action: raw.action,
+            deployed_at,
+            action: sanitize_action(&raw.action),
             short_sha,
-            build_id: raw.build_id.filter(|s| !s.trim().is_empty()),
-            prev_short: short_prefix(raw.prev_sha.as_deref()),
+            build_id: raw
+                .build_id
+                .as_deref()
+                .and_then(|s| sanitize_identifier(s, 128)),
+            prev_short: sanitize_hex_short(raw.prev_sha.as_deref()),
             has_migration: raw.has_migration,
             ci_verified: raw.ci_verified,
             protocol_version: raw.protocol_version,
-            result: raw.result,
+            result: sanitize_history_result(&raw.result),
         });
         if out.len() >= limit {
             break;

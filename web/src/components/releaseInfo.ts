@@ -44,8 +44,22 @@ export function isActiveFreshRelease(
   return Boolean(current && !current.stale && ACTIVE_RELEASE_STAGES.includes(current.stage));
 }
 
+export const RELEASE_ERROR_RETRY_MS = 3000;
+
 export function releasePollIntervalMs(data: ReleasesResponse | undefined): number {
   return isActiveFreshRelease(data?.current_release) ? 5000 : 30000;
+}
+
+export function releaseFallbackState({
+  loading,
+  error,
+}: {
+  loading: boolean;
+  error?: string;
+}): 'loading' | 'error' | 'empty' {
+  if (error) return 'error';
+  if (loading) return 'loading';
+  return 'empty';
 }
 
 export function shortBuildLabel(
