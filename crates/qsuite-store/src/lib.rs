@@ -20,8 +20,9 @@ pub use manifest::{
 pub use market_gc::{
     GcReport, MIN_MARKET_GC_AGE, MarketGcCategorySummary, MarketGcConfig, MarketGcSummary,
     OnlineArchiveReclaimReport, execute_market_gc_at, execute_market_gc_coordinated,
-    gc_unreferenced_parquet, gc_unreferenced_parquet_locked, gc_unreferenced_parquet_with_pins,
-    plan_market_gc_at, preview_unreferenced_parquet, preview_unreferenced_parquet_locked,
+    execute_market_gc_coordinated_cancellable, gc_unreferenced_parquet,
+    gc_unreferenced_parquet_locked, gc_unreferenced_parquet_with_pins, plan_market_gc_at,
+    preview_unreferenced_parquet, preview_unreferenced_parquet_locked,
     preview_unreferenced_parquet_with_pins, reclaim_archived_raw_and_logs_batch,
     validate_market_manifest,
 };

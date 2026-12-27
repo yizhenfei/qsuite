@@ -12,7 +12,7 @@ use serde::Deserialize;
 
 use crate::manifest::{manifest_id_of_bytes, normalize_manifest_id};
 use crate::store::{
-    MarketLock, daily_manifest, sync_dir, verify_file_integrity, write_manifest_atomic,
+    MarketLock, daily_manifest, sync_dir, verify_path_integrity_with_check, write_manifest_atomic,
 };
 use crate::{DataStore, LOCK_FILE, LOGS_DIR, Manifest, RAW_DIR, STAGING_DIR, StoreError};
 
@@ -21,6 +21,9 @@ const ARCHIVE_TIMESTAMP_FORMAT: &str = "%Y%m%dT%H%M%S%.9fZ";
 const APPLY_BATCH_SIZE: usize = 64;
 const RAW_GENERATION_RETENTION_SECS: u64 = 30 * 24 * 60 * 60;
 const AUDIT_LOG_RETENTION_SECS: u64 = 90 * 24 * 60 * 60;
+
+type Check<'a> = &'a dyn Fn() -> Result<(), StoreError>;
+const UNINTERRUPTIBLE: Check<'static> = &|| Ok(());
 
 /// Minimum retention age enforced for market orphan Parquet files and expired history manifests.
 pub const MIN_MARKET_GC_AGE: Duration = Duration::from_secs(24 * 60 * 60);
@@ -138,7 +141,7 @@ impl FileIdentity {
 pub fn validate_market_manifest(root: &Path) -> Result<Manifest, StoreError> {
     let store = DataStore::new(root);
     validate_market_root(&store)?;
-    store.with_read_lock(|| verified_current(&store).map(|(manifest, _)| manifest))
+    store.with_read_lock(|| verified_current(&store, UNINTERRUPTIBLE).map(|(manifest, _)| manifest))
 }
 
 /// Plans market GC on a fixed clock using an existing read lock (zero mutations).
@@ -151,7 +154,7 @@ pub fn plan_market_gc_at(
     let store = DataStore::new(root);
     validate_market_root(&store)?;
     let lock = store.acquire_existing_read_lock()?;
-    let summary = collect_gc(&store, config, now, pinned_manifest_ids)?.summary;
+    let summary = collect_gc(&store, config, now, pinned_manifest_ids, UNINTERRUPTIBLE)?.summary;
     drop(lock);
     Ok(summary)
 }
@@ -164,8 +167,9 @@ pub fn execute_market_gc_at(
     pinned_manifest_ids: &HashSet<String>,
 ) -> Result<MarketGcSummary, StoreError> {
     let store = DataStore::new(root);
-    let _lock = acquire_gc_lock(&store)?;
-    collect_gc(&store, config, now, pinned_manifest_ids)?.apply(config.min_age, now)
+    let _lock = acquire_gc_lock(&store, UNINTERRUPTIBLE)?;
+    collect_gc(&store, config, now, pinned_manifest_ids, UNINTERRUPTIBLE)?
+        .apply(config.min_age, now)
 }
 
 /// Executes market GC following strict lock order:
@@ -183,11 +187,38 @@ where
     F: FnOnce() -> Result<(HashSet<String>, G), E>,
     E: From<StoreError>,
 {
+    execute_market_gc_coordinated_cancellable(root, config, now, collect_pins_and_guard, || false)
+}
+
+/// Uses the same lock order as [`execute_market_gc_coordinated`]. The cancellation
+/// probe runs under those locks and must not block. [`StoreError::MarketGcCancelled`]
+/// means no plan was applied. Once application starts it always runs to completion or error.
+pub fn execute_market_gc_coordinated_cancellable<G, E, F>(
+    root: &Path,
+    config: MarketGcConfig,
+    now: SystemTime,
+    collect_pins_and_guard: F,
+    cancelled: impl Fn() -> bool,
+) -> Result<MarketGcSummary, E>
+where
+    F: FnOnce() -> Result<(HashSet<String>, G), E>,
+    E: From<StoreError>,
+{
+    let check = || {
+        if cancelled() {
+            Err(StoreError::MarketGcCancelled)
+        } else {
+            Ok(())
+        }
+    };
+    check()?;
     let store = DataStore::new(root);
     let (pinned_manifest_ids, guard) = collect_pins_and_guard()?;
-    let _lock = acquire_gc_lock(&store)?;
+    let _lock = acquire_gc_lock(&store, &check)?;
     drop(guard);
-    Ok(collect_gc(&store, config, now, &pinned_manifest_ids)?.apply(config.min_age, now)?)
+    let plan = collect_gc(&store, config, now, &pinned_manifest_ids, &check)?;
+    check()?;
+    Ok(plan.apply(config.min_age, now)?)
 }
 
 pub fn gc_unreferenced_parquet(
@@ -286,6 +317,7 @@ where
         },
         SystemTime::now(),
         &pinned_manifest_ids,
+        UNINTERRUPTIBLE,
     )?
     .summary
     .to_gc_report();
@@ -580,10 +612,12 @@ fn validate_market_root(store: &DataStore) -> Result<(), StoreError> {
     }
 }
 
-fn acquire_gc_lock(store: &DataStore) -> Result<MarketLock, StoreError> {
+fn acquire_gc_lock(store: &DataStore, check: Check<'_>) -> Result<MarketLock, StoreError> {
+    check()?;
     validate_market_root(store)?;
     if optional_metadata(&store.root().join(LOCK_FILE))?.is_none() {
-        verified_current(store)?;
+        verified_current(store, check)?;
+        check()?;
     }
     store.acquire_write_lock()
 }
@@ -614,11 +648,14 @@ fn parse_manifest(bytes: &[u8]) -> Result<Manifest, StoreError> {
     Ok(manifest)
 }
 
-fn verified_current(store: &DataStore) -> Result<(Manifest, References), StoreError> {
+fn verified_current(
+    store: &DataStore,
+    check: Check<'_>,
+) -> Result<(Manifest, References), StoreError> {
     let bytes =
         current_bytes(store)?.ok_or_else(|| StoreError::ManifestNotFound(store.manifest_path()))?;
     let manifest = parse_manifest(&bytes)?;
-    let references = active_references(store.root(), &manifest, true)?;
+    let references = active_references(store.root(), &manifest, true, check)?;
     Ok((manifest, references))
 }
 
@@ -703,6 +740,14 @@ pub(crate) fn resolve_local_manifest_bytes(
     root: &Path,
     manifest_id: &str,
 ) -> Result<(String, Vec<u8>), StoreError> {
+    resolve_local_manifest_bytes_with_check(root, manifest_id, UNINTERRUPTIBLE)
+}
+
+fn resolve_local_manifest_bytes_with_check(
+    root: &Path,
+    manifest_id: &str,
+    check: Check<'_>,
+) -> Result<(String, Vec<u8>), StoreError> {
     let norm = normalize_manifest_id(manifest_id)?;
     let store = DataStore::new(root);
     if let Some(bytes) = current_bytes(&store)?
@@ -735,6 +780,7 @@ pub(crate) fn resolve_local_manifest_bytes(
             None => {}
         }
         for entry in fs::read_dir(&history)? {
+            check()?;
             let entry = entry?;
             let path = entry.path();
             if path.extension().is_none_or(|ext| ext != "json") {
@@ -851,16 +897,18 @@ fn active_references(
     root: &Path,
     manifest: &Manifest,
     verify_hashes: bool,
+    check: Check<'_>,
 ) -> Result<References, StoreError> {
     if manifest.tables.daily_bar.is_some() {
         daily_manifest(manifest)?;
     }
     let mut references = References::default();
     for (rel, bytes, digest) in manifest.referenced_files() {
+        check()?;
         let (path, meta) = reference_file(root, rel)?;
         let meta = meta.ok_or_else(|| invalid_reference(rel, "file missing"))?;
         if verify_hashes {
-            verify_file_integrity(root, rel, bytes, digest)?;
+            verify_path_integrity_with_check(&root.join(rel), rel, bytes, digest, check)?;
         } else if meta.len() != bytes {
             return Err(invalid_reference(rel, "unexpected byte size"));
         }
@@ -873,7 +921,7 @@ pub(crate) fn validate_publish_references(
     root: &Path,
     manifest: &Manifest,
 ) -> Result<(), StoreError> {
-    active_references(root, manifest, false).map(|_| ())
+    active_references(root, manifest, false, UNINTERRUPTIBLE).map(|_| ())
 }
 
 struct GcPlan {
@@ -1040,23 +1088,27 @@ fn collect_gc(
     config: MarketGcConfig,
     now: SystemTime,
     pinned_manifest_ids: &HashSet<String>,
+    check: Check<'_>,
 ) -> Result<GcPlan, StoreError> {
+    check()?;
     let current_raw =
         current_bytes(store)?.ok_or_else(|| StoreError::ManifestNotFound(store.manifest_path()))?;
     let current_id = manifest_id_of_bytes(&current_raw);
-    let (_, mut references) = verified_current(store)?;
+    let (_, mut references) = verified_current(store, check)?;
     let mut normalized_pins = HashSet::with_capacity(pinned_manifest_ids.len());
     for pin in pinned_manifest_ids {
+        check()?;
         normalized_pins.insert(normalize_manifest_id(pin)?);
     }
     // Fail-closed: every pinned manifest must exist and validate before deleting anything.
     for pin_id in &normalized_pins {
+        check()?;
         if *pin_id == current_id {
             continue;
         }
-        let (_, bytes) = resolve_local_manifest_bytes(store.root(), pin_id)?;
+        let (_, bytes) = resolve_local_manifest_bytes_with_check(store.root(), pin_id, check)?;
         let manifest = parse_manifest(&bytes)?;
-        let pinned_refs = active_references(store.root(), &manifest, true)?;
+        let pinned_refs = active_references(store.root(), &manifest, true, check)?;
         references.extend(pinned_refs);
     }
 
@@ -1066,89 +1118,80 @@ fn collect_gc(
     let mut migrations = Vec::new();
 
     if history_exists(&history)? {
-        let (ordered, duplicates) = history_snapshots(&history, &mut summary)?;
+        let (ordered, duplicates) = history_snapshots(&history, &mut summary, check)?;
         for (dup_path, dup_meta) in duplicates {
+            check()?;
             expired.push((dup_path, FileIdentity::from_meta(&dup_meta)?, false));
             summary.expired_manifests.add(dup_meta.len());
         }
         let mut retained = 0;
         for (ts, id, path) in ordered.into_iter().rev() {
+            check()?;
             let meta = fs::symlink_metadata(&path)?;
             if id == current_id {
                 summary.retain("current_manifest", meta.len());
                 continue;
             }
             let is_pinned = normalized_pins.contains(&id);
-            let within_keep = retained < config.keep_history;
-
-            if !is_pinned && !within_keep {
-                match history_references(store.root(), &path) {
-                    Ok(archived) => {
-                        let mtime = meta.modified()?;
-                        if mtime > now {
-                            references.extend(archived);
-                            summary.retain("future_mtime", meta.len());
-                            summary.warnings.push(format!(
-                                "preserved history manifest with future mtime: {}",
-                                path.display()
-                            ));
-                            continue;
-                        }
-                        if now
-                            .duration_since(mtime)
-                            .is_ok_and(|age| age < config.min_age)
-                        {
-                            references.extend(archived);
-                            summary.retain("expired_manifest_within_min_age", meta.len());
-                            continue;
-                        }
-                        expired.push((path, FileIdentity::from_meta(&meta)?, true));
-                        summary.expired_manifests.add(meta.len());
-                        continue;
-                    }
-                    Err(StoreError::Io(err)) => return Err(err.into()),
-                    Err(_) => {
-                        expired.push((path, FileIdentity::from_meta(&meta)?, false));
-                        summary.expired_manifests.add(meta.len());
-                        continue;
-                    }
-                }
-            }
-
-            match history_references(store.root(), &path) {
-                Ok(archived) => {
-                    references.extend(archived);
-                    let is_hex = path
-                        .file_stem()
-                        .and_then(|s| s.to_str())
-                        .is_some_and(is_hex_manifest_id);
-                    if !is_hex {
-                        let dst = history.join(format!("{id}.json"));
-                        migrations.push((path, id, dst, SystemTime::from(ts)));
-                    }
-                    if is_pinned {
-                        summary.retain("pinned_manifest", meta.len());
-                    } else {
-                        retained += 1;
-                        summary.retain("retained_history", meta.len());
-                    }
-                }
-                Err(StoreError::Io(err)) => return Err(err.into()),
+            // An interrupted read is never evidence that a history can be pruned.
+            let archived = match history_references(store.root(), &path, check) {
+                Ok(archived) => archived,
+                Err(err @ (StoreError::Io(_) | StoreError::MarketGcCancelled)) => return Err(err),
                 Err(err) if is_pinned => return Err(err),
                 Err(_) => {
                     expired.push((path, FileIdentity::from_meta(&meta)?, false));
                     summary.expired_manifests.add(meta.len());
+                    continue;
                 }
+            };
+            if !is_pinned && retained >= config.keep_history {
+                let mtime = meta.modified()?;
+                if mtime > now {
+                    references.extend(archived);
+                    summary.retain("future_mtime", meta.len());
+                    summary.warnings.push(format!(
+                        "preserved history manifest with future mtime: {}",
+                        path.display()
+                    ));
+                } else if now
+                    .duration_since(mtime)
+                    .is_ok_and(|age| age < config.min_age)
+                {
+                    references.extend(archived);
+                    summary.retain("expired_manifest_within_min_age", meta.len());
+                } else {
+                    expired.push((path, FileIdentity::from_meta(&meta)?, true));
+                    summary.expired_manifests.add(meta.len());
+                }
+                continue;
+            }
+            references.extend(archived);
+            let is_hex = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .is_some_and(is_hex_manifest_id);
+            if !is_hex {
+                let dst = history.join(format!("{id}.json"));
+                migrations.push((path, id, dst, SystemTime::from(ts)));
+            }
+            if is_pinned {
+                summary.retain("pinned_manifest", meta.len());
+            } else {
+                retained += 1;
+                summary.retain("retained_history", meta.len());
             }
         }
     }
 
-    let stale_staging = stale_staging_dirs(store, &references, config.min_age, now, &mut summary)?;
+    let stale_staging =
+        stale_staging_dirs(store, &references, config.min_age, now, &mut summary, check)?;
 
     let mut orphans = Vec::new();
     let mut directories = vec![store.root().to_path_buf()];
     while let Some(dir) = directories.pop() {
+        check()?;
         for entry in fs::read_dir(&dir)? {
+            check()?;
             let entry = entry?;
             let path = entry.path();
             let file_type = entry.file_type()?;
@@ -1231,11 +1274,13 @@ fn stale_staging_dirs(
     min_age: Duration,
     now: SystemTime,
     summary: &mut MarketGcSummary,
+    check: Check<'_>,
 ) -> Result<Vec<(PathBuf, FileIdentity)>, StoreError> {
     let mut stale = Vec::new();
     let staging = store.staging_dir();
     if optional_metadata(&staging)?.is_some_and(|meta| meta.is_dir()) {
         for entry in fs::read_dir(staging)? {
+            check()?;
             let entry = entry?;
             let path = entry.path();
             let meta = fs::symlink_metadata(&path)?;
@@ -1281,6 +1326,7 @@ fn stale_staging_dirs(
 fn history_snapshots(
     history: &Path,
     summary: &mut MarketGcSummary,
+    check: Check<'_>,
 ) -> Result<
     (
         Vec<(DateTime<Utc>, String, PathBuf)>,
@@ -1291,6 +1337,7 @@ fn history_snapshots(
     let mut by_id: HashMap<String, (DateTime<Utc>, PathBuf, Metadata, bool)> = HashMap::new();
     let mut duplicates = Vec::new();
     for entry in fs::read_dir(history)? {
+        check()?;
         let entry = entry?;
         let path = entry.path();
         let meta = fs::symlink_metadata(&path)?;
@@ -1353,10 +1400,14 @@ fn history_snapshots(
     Ok((snapshots, duplicates))
 }
 
-fn history_references(root: &Path, path: &Path) -> Result<References, StoreError> {
+fn history_references(
+    root: &Path,
+    path: &Path,
+    check: Check<'_>,
+) -> Result<References, StoreError> {
     let bytes = fs::read(path)?;
     let manifest = parse_manifest(&bytes)?;
-    active_references(root, &manifest, true)
+    active_references(root, &manifest, true, check)
 }
 
 #[cfg(test)]

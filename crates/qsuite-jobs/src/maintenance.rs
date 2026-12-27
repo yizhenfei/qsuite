@@ -67,12 +67,14 @@ impl StorageMaintenanceWorker {
     pub async fn run(self, mut shutdown: watch::Receiver<bool>) -> Result<()> {
         let worker = Arc::new(self);
         loop {
-            if *shutdown.borrow() || shutdown.has_changed().is_err() {
+            let stop = shutdown.clone();
+            let cancelled = move || *stop.borrow() || stop.has_changed().is_err();
+            if cancelled() {
                 return Ok(());
             }
             let now = Utc::now();
             let worker = Arc::clone(&worker);
-            tokio::task::spawn_blocking(move || worker.run_at(now))
+            tokio::task::spawn_blocking(move || worker.run_at_with_cancel(now, cancelled))
                 .await
                 .map_err(io::Error::other)?;
             let now = Utc::now();
@@ -90,7 +92,12 @@ impl StorageMaintenanceWorker {
         }
     }
 
+    #[cfg(test)]
     fn run_at(&self, now: DateTime<Utc>) {
+        self.run_at_with_cancel(now, || false);
+    }
+
+    fn run_at_with_cancel(&self, now: DateTime<Utc>, cancelled: impl Fn() -> bool) {
         // Disabled checks never reach their scheduled recovery paths.
         let settings = &self.settings;
         if settings.disk_warn_free_bytes == 0 && settings.disk_warn_free_percent == 0 {
@@ -142,9 +149,21 @@ impl StorageMaintenanceWorker {
             tracing::error!(%error, "job log maintenance failed");
         }
 
+        let market_issue = match self.collect_market_snapshots(cancelled) {
+            Ok(()) => None,
+            Err(qsuite_store::StoreError::MarketGcCancelled) => {
+                // Leave the daily pass pending and any existing storage alert intact.
+                tracing::info!("market GC cancelled before apply during shutdown");
+                return;
+            }
+            Err(error) => Some(format!(
+                "Market snapshot maintenance failed at {}: {error}",
+                layout.market_dir.display()
+            )),
+        };
         let storage_issues: Vec<_> = wal_issue
             .into_iter()
-            .chain(self.collect_market_snapshots())
+            .chain(market_issue)
             .chain(self.collect_crypto_market_snapshots())
             .chain(
                 self.collect_model_blobs()
@@ -290,15 +309,18 @@ impl StorageMaintenanceWorker {
         Ok(())
     }
 
-    fn collect_market_snapshots(&self) -> Option<String> {
+    fn collect_market_snapshots(
+        &self,
+        cancelled: impl Fn() -> bool,
+    ) -> std::result::Result<(), qsuite_store::StoreError> {
         let layout = self.manager.layout();
         let path = &layout.market_dir;
         if layout.market_read_only {
             tracing::info!(path = %path.display(), "market Parquet GC skipped (read-only market)");
-            return None;
+            return Ok(());
         }
         let now = std::time::SystemTime::now();
-        let gc_res = qsuite_store::execute_market_gc_coordinated(
+        qsuite_store::execute_market_gc_coordinated_cancellable(
             path,
             qsuite_store::MarketGcConfig {
                 keep_history: self.settings.market_snapshots_keep,
@@ -331,13 +353,8 @@ impl StorageMaintenanceWorker {
                 pins.extend(self.manager.active_pinned_manifests());
                 Ok((pins, guard))
             },
-        );
-        if let Err(error) = gc_res {
-            return Some(format!(
-                "Market snapshot maintenance failed at {}: {error}",
-                path.display()
-            ));
-        }
+            cancelled,
+        )?;
         let archive = qsuite_storage::archive::ArchiveStore::new(&layout.backup_dir);
         match qsuite_store::reclaim_archived_raw_and_logs_batch(
             path,
@@ -355,7 +372,7 @@ impl StorageMaintenanceWorker {
                 tracing::warn!(%error, "online archive reclamation failed");
             }
         }
-        None
+        Ok(())
     }
 
     fn collect_crypto_market_snapshots(&self) -> Option<String> {
