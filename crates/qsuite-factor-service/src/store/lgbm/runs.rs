@@ -291,21 +291,29 @@ fn validated_extra_and_column_configs(
 
 fn check_duplicates(
     db: &Connection,
-    study_id: i64,
+    study: &StudyRecord,
     name: Option<&str>,
     ids: &[i64],
     config: &CombineConfig,
 ) -> Result<()> {
     let canonical = serde_json::to_string(config)?;
+    let study_fee_bps = qsuite_factor_types::eval::normalize_fee_bps(study.fee_bps);
     let mut stmt = db.prepare(
         "SELECT r.task_id,r.target_name,r.input_factor_ids_json,r.combine_config_json,0
  FROM study_combine_runs r INNER JOIN tasks t ON t.task_id=r.task_id
  WHERE r.study_id=?1 AND t.status IN ('queued','running','pausing','paused')
  UNION ALL SELECT f.id,f.name,s.input_factors_json,s.combine_config_json,1 FROM study_factors sf
  JOIN factors f ON f.id=sf.factor_id JOIN factor_combine_specs s ON s.factor_id=f.id
- WHERE sf.study_id=?1 AND f.kind IN ('lgbm','linear')",
+ WHERE sf.study_id=?1 AND f.kind IN ('lgbm','linear')
+   AND EXISTS (
+       SELECT 1 FROM study_segment_evals sse
+       JOIN factor_evals e ON e.id=sse.eval_id
+       WHERE sse.study_id=?1 AND sse.factor_id=f.id
+         AND sse.segment_seq<=?2
+         AND COALESCE(e.fee_bps, 0.0)=?3
+   )",
     )?;
-    let mut rows = stmt.query([study_id])?;
+    let mut rows = stmt.query(params![study.id, study.current_segment_seq, study_fee_bps])?;
     while let Some(r) = rows.next()? {
         let id: i64 = r.get(0)?;
         let model: bool = r.get(4)?;
@@ -436,8 +444,9 @@ impl FactorService {
             )?;
         let mut ids: Vec<i64> = serde_json::from_str(&inputs)?;
         ids.sort_unstable();
+        let study = load_study(tx, Some(study_id))?;
         // Retry names can change, but input and configuration reservations still apply.
-        check_duplicates(tx, study_id, None, &ids, &serde_json::from_str(&config)?)?;
+        check_duplicates(tx, &study, None, &ids, &serde_json::from_str(&config)?)?;
         Ok(name)
     }
 
@@ -528,7 +537,7 @@ impl FactorService {
                 input.factor_set_id,
                 &mut normalized_config,
             )?;
-            check_duplicates(tx, study.id, name, &ids, &normalized_config)?;
+            check_duplicates(tx, &study, name, &ids, &normalized_config)?;
             let stamp = now();
             let task_id = TaskStore::create_task_with_submitter_in(
                 tx,

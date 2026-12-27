@@ -23,7 +23,7 @@ qsuite factor-set --study 3 preview --filter '{"priority":"rank_ic_5d","min_abs_
 
 ## 分批补算
 
-仅适用于活动课题的当前可写段。默认预览，`--limit` 默认 10，范围 1 至 100。可选 `--kind expr`、`lgbm` 或 `gru`。先确认候选条数和因子 ID，再用 `--apply` 串行提交评测任务。
+仅适用于活动课题的当前可写段。默认预览，`--limit` 默认 10，范围 1 至 100。可选 `--kind expr`、`linear`、`lgbm` 或 `gru`。除缺失研究摘要（`research` / `top5_ir_10d` / `rank_ic_20d`）外，当课题当前生效 `study.fee_bps` 与当前段已归档评测的 `COALESCE(fee_bps, 0.0)` 不一致时也会被检出。先确认候选条数和因子 ID，再用 `--apply` 串行提交评测任务。
 
 ```bash
 qsuite factor --study 3 eval-backfill --segment 1 --limit 10 --json
@@ -32,4 +32,4 @@ qsuite factor --study 3 eval-backfill --segment 1 --limit 10 --apply --json
 
 `missing_before` 是本次游标之后符合条件的缺失数。下一批用 `--after` 传入返回的 `next_after`。不传游标可从头重扫，已补项自动排除。预览与执行会分别查询当前缺失项。
 
-中断客户端可停止后续提交，已提交的任务在任务中心查看。遇到模型缺失、行情水位变化或并发重评时批次停止，已写入的摘要保留。先核对失败项，必要时按其因子 ID 跳到下一项。原评测分数和时间保持不变。
+中断客户端可停止后续提交，已提交的任务在任务中心查看。遇到模型缺失、行情水位变化或并发重评时批次停止，已写入的摘要保留。先核对失败项，必要时按其因子 ID 跳到下一项。同费率补算仅就地补写 `research`（原评测分数和时间保持不变）；费率升级补算会按当前 `study.fee_bps` 归档新评测并更新当前段指向，历史旧费率记录原样保留。

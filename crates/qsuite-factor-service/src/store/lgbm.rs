@@ -219,7 +219,13 @@ fn register(
         qsuite_factor_types::combine::CombineModelKind::Lgbm => FactorKind::Lgbm,
         qsuite_factor_types::combine::CombineModelKind::Linear => FactorKind::Linear,
     };
-    let id = if let Some(id) = reusable(tx, study_id, &report.combo_hash, target_kind)? {
+    let (id, already_attached) = if let Some((id, attached)) = reusable_combine(
+        tx,
+        &study,
+        &report.combo_hash,
+        target_kind,
+        report.eval.config.fee_bps,
+    )? {
         let train_end: String = tx.query_row(
             "SELECT train_end_date FROM factor_combine_specs WHERE factor_id=?",
             [id],
@@ -227,7 +233,7 @@ fn register(
         )?;
         eval::check_end(&study, study.current_segment_seq, &train_end)?;
 
-        id
+        (id, attached)
     } else {
         check_name(tx, &study.market, input.name, 0)?;
         let id = register::insert_factor_row_in(
@@ -279,12 +285,77 @@ fn register(
                 input.factor_set_id,
             ],
         )?;
-        id
+        (id, false)
     };
-    attach(tx, study_id, id, StudyFactorOrigin::Combined)?;
+    if !already_attached {
+        attach(tx, study_id, id, StudyFactorOrigin::Combined)?;
+    }
     let factor = record(tx, study_id, id)?;
     let eval_id = eval::archive_eval(tx, &study, study.current_segment_seq, &factor, &report.eval)?;
     Ok((factor, eval_id))
+}
+
+fn reusable_combine(
+    tx: &Connection,
+    study: &StudyRecord,
+    hash: &str,
+    kind: FactorKind,
+    report_fee_bps: f64,
+) -> Result<Option<(i64, bool)>> {
+    let found = tx
+        .query_row(
+            "SELECT f.id, f.kind, sf.factor_id IS NOT NULL
+             FROM factors f
+             LEFT JOIN study_factors sf ON sf.factor_id = f.id AND sf.study_id = ?1
+             WHERE f.market = ?2 AND f.expr_hash = ?3",
+            params![study.id, study.market, hash],
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, bool>(2)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((existing_id, k, attached)) = found else {
+        return Ok(None);
+    };
+    if k != kind.to_string() {
+        return Err(FactorServiceError::DuplicateExprHash {
+            existing_id,
+            expr_hash: hash.into(),
+        });
+    }
+    if !attached {
+        return Ok(Some((existing_id, false)));
+    }
+    let study_fee_bps = qsuite_factor_types::eval::normalize_fee_bps(study.fee_bps);
+    let eval_fee_bps = qsuite_factor_types::eval::normalize_fee_bps(report_fee_bps);
+    let already_evaluated_at_fee: bool = tx.query_row(
+        "SELECT EXISTS(
+             SELECT 1 FROM study_segment_evals sse
+             JOIN factor_evals e ON e.id = sse.eval_id
+             WHERE sse.study_id = ?1
+               AND sse.factor_id = ?2
+               AND sse.segment_seq = ?3
+               AND COALESCE(e.fee_bps, 0.0) = ?4
+         )",
+        params![
+            study.id,
+            existing_id,
+            study.current_segment_seq,
+            study_fee_bps
+        ],
+        |r| r.get(0),
+    )?;
+    if already_evaluated_at_fee || eval_fee_bps.to_bits() != study_fee_bps.to_bits() {
+        return Err(FactorServiceError::DuplicateExprHash {
+            existing_id,
+            expr_hash: hash.into(),
+        });
+    }
+    Ok(Some((existing_id, true)))
 }
 pub(super) fn load_spec(conn: &Connection, study_id: i64, id: i64) -> Result<LgbmFactorSpec> {
     let mut stmt = conn.prepare(

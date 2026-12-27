@@ -117,6 +117,7 @@ pub fn effective_round_trip_cost_bps(
 
 - 当 `study.fee_bps == 0.0` 时，`top5_ann_excess` / `custom_head_ann_excess` 为零费率毛超额收益，维持历史默认 `DEFAULT_ROUND_TRIP_COST_BPS = 35.0` 的后验扣费行为，对存量课题 100% 零行为漂移；
 - 当 `study.fee_bps > 0.0` 时，`Head::rebalance` 已在引擎层按往返 `2 * study.fee_bps` 原生扣费，若建集筛选再默认叠加 `35.0 bps` 会导致双重扣费；因此未显式传入 `spec.round_trip_cost_bps` 时默认归零（`0.0`），若研究侧显式传入正值则作为额外增量冲击/滑点压力成本叠加扣减；
+- **CLI 使用提示**：在 `study.fee_bps > 0` 的课题上执行 `factor-set create` / `factor-set preview` 时，建议省略 `round_trip_cost_bps`（默认 `0.0` 防双扣），显式传入 `35.0` 会在已扣费净值上继续叠加后验成本。
 - 静态预览、静态建集、PIT 建集、滚动 `ScreenTop5` 初筛门禁、滚动挑战者门禁、滚动在位留存门禁及所有排序路径统一调用此函数，杜绝跨路径口径漂移。
 
 ---
@@ -157,5 +158,7 @@ pub fn effective_round_trip_cost_bps(
    - `FactorDrawer.tsx`：A 股评测摘要配置区当 `fee_bps > 0` 时展示费率，不增加冗余标签或装饰点缀。
 4. **存量非零费率课题升级闭环与三路列表排序同源**：
    - `store/curation.rs`（`SYNC_BASE_FILTER` / `SYNC_FILTER`）判定因子是否已完成当前段同步时，校验 `COALESCE(fe.fee_bps, 0.0) = COALESCE(study.fee_bps, 0.0)`；升级后重跑 `study seed` 自动识别旧 `eval.fee_bps = 0.0` 评测并纳入补评队列，`fee_bps == 0.0` 历史课题零失效。
+   - `factor eval-backfill`（`store/eval.rs`、`manager/factor_evals.rs`）对全部 `expr` / `linear` / `lgbm` / `gru` 统一按 `COALESCE(e.fee_bps, 0.0) != normalize_fee_bps(study.fee_bps)` 检出旧费率评测并支持按当前 `study.fee_bps` 分页补评归档（保留旧费率历史行、更新当前段指向），补评完成后 `missing_before` 归零且幂等。
+   - `combine run`（`store/lgbm/runs.rs`、`store/lgbm.rs`）的幂等重复检查仅对“当前课题已在 `segment_seq <= current_segment_seq` 拥有匹配 `study.fee_bps` 评测”的存量模型触发 `409 Conflict`；存量仅含旧费率评测的模型允许按新费率重跑，且在同 `combo_hash` 完成入库时无碰撞复用原模型并归档新费率评测，同费率重复提交仍严格返回 `409 Conflict`。
    - `store/factor_sets.rs`（`load_best_evals`）与 `store/lgbm/runs.rs`（`best_single_factor_benchmark`）查询课题已有 `study_segment_evals` 时强制匹配 `COALESCE(v.fee_bps, 0.0) = normalize_fee_bps(study.fee_bps)`，杜绝补评前把旧零费毛收益误当净收益纳入静态预览/建集或基准比较。
-   - 课题、全局、靶场三路因子列表（`store/eval.rs`、`store/mining_arenas.rs`）共用 `net_top5_excess_sql_expr` 排序表达式：按每条评测自身 `COALESCE(e.fee_bps, 0.0)` 动态决定默认后验成本（`> 0.0` 取 `0.0`，`== 0.0` 保留 `35.0 bps`），确保 5 日 / 10 日净超额排序、分页及混合 `0 bps` / `15 bps` 评测列表与 `factor-set` 预览 100% 同口径。
+   - 课题、全局、靶场三路因子列表（`store/eval.rs`、`store/mining_arenas.rs`）共用 `net_top5_excess_sql_expr` 排序表达式：按每条评测自身 `COALESCE(e.fee_bps, 0.0)` 动态决定默认后验成本（`> 0.0` 取 `0.0`，`== 0.0` 保留 `35.0 bps`），确保 5 日 / 10 日净超额排序、分页及混合 `0 bps` / `15 bps` 评测列表与 `factor-set` 预览 100% 同口径；`FactorSortField` 与 `FactorSetPriority` 统一以 `net_top5_excess_5d` / `net_top5_excess_10d` 为规范枚举名，并在反序列化层通过 `serde(alias)` 兼容 `net_top5_excess5d` / `net_top5_excess10d`。

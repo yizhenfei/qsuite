@@ -73,7 +73,7 @@ pub enum Factor {
         #[arg(long, conflicts_with = "no_wait")]
         out: Option<PathBuf>,
     },
-    /// Preview missing research summaries in the current segment, or rebuild a bounded page.
+    /// Preview missing research summaries or stale fee_bps evaluations in the current segment, or rebuild a bounded page.
     EvalBackfill {
         #[arg(long)]
         segment: i32,
@@ -1305,7 +1305,7 @@ pub enum FactorSet {
         name: String,
         #[arg(long, value_delimiter = ',', conflicts_with = "spec")]
         factors: Vec<i64>,
-        /// Filter spec JSON or @path.json (@- for stdin)
+        /// Filter spec JSON or @path.json (@- for stdin). When study.fee_bps > 0, omit round_trip_cost_bps (defaults to 0.0 to avoid double-counting fees); passing 35.0 explicitly adds extra post-hoc cost on top of net returns.
         #[arg(long, conflicts_with = "factors")]
         spec: Option<String>,
         /// Exclude all members of the specified existing factor set IDs (comma-separated)
@@ -1325,7 +1325,7 @@ pub enum FactorSet {
         tag: Vec<String>,
     },
     Preview {
-        /// Filter JSON or @path.json (@- for stdin)
+        /// Filter JSON or @path.json (@- for stdin). When study.fee_bps > 0, omit round_trip_cost_bps (defaults to 0.0 to avoid double-counting fees); passing 35.0 explicitly adds extra post-hoc cost on top of net returns.
         #[arg(long, default_value = "{}")]
         filter: String,
     },
@@ -2505,6 +2505,42 @@ mod tests {
                 assert_eq!(parsed["priority"], "net_top5_excess_10d");
             }
             _ => panic!("expected factor-set create command"),
+        }
+
+        // Canonical net_top5_excess sort args parse on both factor list and arena factors.
+        for sort_str in ["net_top5_excess_5d", "net_top5_excess_10d"] {
+            let cli_list =
+                Cli::try_parse_from(["qsuite", "factor", "list", "--sort", sort_str]).unwrap();
+            match cli_list.command {
+                Command::Factor(Factor::List { sort, .. }) => {
+                    assert_eq!(sort.unwrap().as_str(), sort_str);
+                }
+                _ => panic!("expected factor list command"),
+            }
+            let cli_arena =
+                Cli::try_parse_from(["qsuite", "mining-arena", "factors", "4", "--sort", sort_str])
+                    .unwrap();
+            match cli_arena.command {
+                Command::MiningArena(MiningArena::Factors { sort, .. }) => {
+                    assert_eq!(sort.unwrap().as_str(), sort_str);
+                }
+                _ => panic!("expected mining-arena factors command"),
+            }
+        }
+
+        // Factor-set create & preview help text includes the study.fee_bps > 0 round_trip_cost_bps hint.
+        let mut cmd = <Cli as clap::CommandFactory>::command();
+        let fs_cmd = cmd.find_subcommand_mut("factor-set").unwrap();
+        for sub in ["create", "preview"] {
+            let help = fs_cmd
+                .find_subcommand_mut(sub)
+                .unwrap()
+                .render_long_help()
+                .to_string();
+            assert!(
+                help.contains("round_trip_cost_bps") && help.contains("study.fee_bps > 0"),
+                "missing round_trip_cost_bps hint in factor-set {sub} --help: {help}"
+            );
         }
     }
 }

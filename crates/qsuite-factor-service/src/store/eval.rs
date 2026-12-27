@@ -177,6 +177,12 @@ fn check_mining_arena_window(range: &MiningArenaRecord, start: &str, end: &str) 
     Ok(())
 }
 
+const MISSING_RESEARCH_SQL_PREDICATE: &str = "(
+    json_extract(e.detail_json, '$.research') IS NULL
+    OR json_type(e.detail_json, '$.research.top5_ir_10d') IS NULL
+    OR json_type(e.detail_json, '$.research.rank_ic_20d') IS NULL
+)";
+
 impl FactorService {
     pub fn holdout_locked_eval_settings(
         &self,
@@ -212,13 +218,31 @@ impl FactorService {
                 "backfill requires the current writable segment".into(),
             ));
         }
-        let eval = tx.query_row(
+        let study_fee_bps = qsuite_factor_types::eval::normalize_fee_bps(study.fee_bps);
+        let sql = format!(
             "SELECT e.* FROM study_segment_evals a JOIN factor_evals e ON e.id=a.eval_id AND e.factor_id=a.factor_id
-             WHERE a.study_id=? AND a.segment_seq=? AND a.factor_id=? AND e.id=?
-             AND e.eval_config_hash=? AND e.evaluated_at=? AND json_extract(e.detail_json, '$.research') IS NULL",
-            params![study_id,seq,factor_id,target.eval_id,target.eval_config_hash,target.evaluated_at],
-            FactorEvalSummary::from_row,
-        ).optional()?.ok_or_else(|| FactorServiceError::InvalidInput("evaluation changed or already backfilled".into()))?;
+             WHERE a.study_id=?1 AND a.segment_seq=?2 AND a.factor_id=?3 AND e.id=?4
+             AND e.eval_config_hash=?5 AND e.evaluated_at=?6
+             AND (COALESCE(e.fee_bps, 0.0) != ?7 OR {MISSING_RESEARCH_SQL_PREDICATE})"
+        );
+        let eval = tx
+            .query_row(
+                &sql,
+                params![
+                    study_id,
+                    seq,
+                    factor_id,
+                    target.eval_id,
+                    target.eval_config_hash,
+                    target.evaluated_at,
+                    study_fee_bps,
+                ],
+                FactorEvalSummary::from_row,
+            )
+            .optional()?
+            .ok_or_else(|| {
+                FactorServiceError::InvalidInput("evaluation changed or already backfilled".into())
+            })?;
         check_range(&study, seq, &eval.start_date, &eval.end_date)?;
         Ok(eval)
     }
@@ -244,9 +268,8 @@ impl FactorService {
             &report.config.end_date.to_string(),
         )?;
         check_holdout_eval_contract(tx, &study, seq, factor_id, report)?;
-        if record(tx, study_id, factor_id)?.expr_hash != report.expr_hash
-            || target.eval_config_hash != report.eval_config_hash
-        {
+        let factor = record(tx, study_id, factor_id)?;
+        if factor.expr_hash != report.expr_hash {
             return Err(FactorServiceError::InvalidInput(
                 "backfill source, configuration or market watermark changed".into(),
             ));
@@ -254,11 +277,53 @@ impl FactorService {
         let metrics = report.research.as_ref().ok_or_else(|| {
             FactorServiceError::InvalidInput("worker did not return research metrics".into())
         })?;
+        let source = tx
+            .query_row(
+                "SELECT e.* FROM study_segment_evals a JOIN factor_evals e ON e.id=a.eval_id AND e.factor_id=a.factor_id
+                 WHERE a.study_id=?1 AND a.segment_seq=?2 AND a.factor_id=?3 AND e.id=?4
+                   AND e.eval_config_hash=?5 AND e.evaluated_at=?6",
+                params![
+                    study_id,
+                    seq,
+                    factor_id,
+                    target.eval_id,
+                    target.eval_config_hash,
+                    target.evaluated_at,
+                ],
+                FactorEvalSummary::from_row,
+            )
+            .optional()?
+            .ok_or_else(|| {
+                FactorServiceError::InvalidInput("evaluation changed or already backfilled".into())
+            })?;
+        let study_fee_bps = qsuite_factor_types::eval::normalize_fee_bps(study.fee_bps);
+        let source_fee_bps = qsuite_factor_types::eval::normalize_fee_bps(source.fee_bps);
+        if f64_bits(source_fee_bps) != f64_bits(study_fee_bps) {
+            let report_fee_bps =
+                qsuite_factor_types::eval::normalize_fee_bps(report.config.fee_bps);
+            if f64_bits(report_fee_bps) != f64_bits(study_fee_bps) {
+                return Err(FactorServiceError::InvalidInput(
+                    "backfill report fee_bps does not match study".into(),
+                ));
+            }
+            archive_eval(tx, &study, seq, &factor, report)?;
+            return Ok(());
+        }
+        if target.eval_config_hash != report.eval_config_hash {
+            return Err(FactorServiceError::InvalidInput(
+                "backfill source, configuration or market watermark changed".into(),
+            ));
+        }
         let changed = tx.execute(
-            "UPDATE factor_evals SET detail_json=json_set(detail_json, '$.research', json(?))
-             WHERE id=? AND factor_id=? AND eval_config_hash=? AND evaluated_at=?
-             AND data_latest_date=? AND json_extract(detail_json, '$.research') IS NULL
-             AND EXISTS(SELECT 1 FROM study_segment_evals a WHERE a.study_id=? AND a.segment_seq=?
+            "UPDATE factor_evals SET detail_json=json_set(detail_json, '$.research', json(?1))
+             WHERE id=?2 AND factor_id=?3 AND eval_config_hash=?4 AND evaluated_at=?5
+             AND data_latest_date=?6
+             AND (
+                 json_extract(detail_json, '$.research') IS NULL
+                 OR json_type(detail_json, '$.research.top5_ir_10d') IS NULL
+                 OR json_type(detail_json, '$.research.rank_ic_20d') IS NULL
+             )
+             AND EXISTS(SELECT 1 FROM study_segment_evals a WHERE a.study_id=?7 AND a.segment_seq=?8
                         AND a.factor_id=factor_evals.factor_id AND a.eval_id=factor_evals.id)",
             params![
                 serde_json::to_string(metrics)?,
@@ -624,14 +689,12 @@ impl FactorService {
                     "backfill requires a nonnegative cursor and current writable segment".into(),
                 ));
             }
-            conditions.push_str(
-                " AND f.id > ? AND e.id IS NOT NULL AND (\
-                    json_extract(e.detail_json, '$.research') IS NULL \
-                    OR json_type(e.detail_json, '$.research.top5_ir_10d') IS NULL \
-                    OR json_type(e.detail_json, '$.research.rank_ic_20d') IS NULL\
-                )",
-            );
+            let study_fee_bps = qsuite_factor_types::eval::normalize_fee_bps(study.fee_bps);
+            conditions.push_str(&format!(
+                " AND f.id > ? AND e.id IS NOT NULL AND (COALESCE(e.fee_bps, 0.0) != ? OR {MISSING_RESEARCH_SQL_PREDICATE})"
+            ));
             values.push(rusqlite::types::Value::Integer(after));
+            values.push(rusqlite::types::Value::Real(study_fee_bps));
         }
         for bound in query.research.bounds(&Default::default(), None) {
             let mut field = if bound.field == "margin_bps" {
