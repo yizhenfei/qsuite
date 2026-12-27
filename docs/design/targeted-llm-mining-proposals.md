@@ -15,7 +15,9 @@
 ### 1.2 关键架构取舍
 1. **逐单审批解耦（独立 `llm_mining_proposals` 表，严禁与 `mining_requests` 撞名）**：
    - `mining_requests` 已用于 LLM 轮次请求幂等日志与中断核对（Migration v16），因此定向挖掘申请单单独建模为 `llm_mining_proposals`。
-   - `research` 仅可向活跃靶场提交结构化申请单、查询/等待/撤回本人申请；真实 `jobs` 与 `tasks(kind='mining')` 仅在 `Admin` 显式批准时由服务端单事务合成并创建，保持 `POST /api/jobs`、`GET /api/llm/models|providers`、`GET /api/settings/mining` 继续严格 `AdminOnly`。
+   - 审批阶段采用**纯只读一键审批（零参数覆写）**：`research` 通过脱敏 `GET /api/capabilities`（`llm_mining.models`，含 `requires_approval` 策略位）发现当前已配置凭据的可用模型，在 `propose` 阶段显式填齐 `--model-id` 及可选的 `reasoning_effort`、`temperature`、`batch_size`、预算与收紧约束；管理员在审批时仅核对只读参数汇总并点击批准或驳回（附原因让 `research` 重提），保证审批前后参数唯一真源。
+   - 当目标模型所属供应商配置为「免审批（`llm_providers.requires_approval = 0`）」时，`POST /api/mining-arenas/{target}/llm-proposals` 在同一 `write_tx` 事务内复核模型与供应商凭据就绪并按提案显式参数合成配置后自动审批（`status='approved'`、`reviewer_subject='auto'`、`review_note='auto-approved'`，脱敏文案严禁暴露供应商 ID、协议或配置键名）并直接创建启动单波次挖掘任务，同时在 `GET /api/tasks*` 与 `POST /api/tasks/{id}/cancel` 中仅向提交者本人开放该免审批挖掘任务的查看与取消；
+   - `POST /api/jobs`、`GET/POST /api/jobs/{id}*`、`GET/POST/PUT/DELETE /api/llm/providers*`、`GET /api/llm/models`、`GET /api/settings/mining` 继续严格 `AdminOnly`，绝不向 `research` 暴露密钥、脱敏 Key、endpoint URL、宿主机路径或抓价源。
 2. **保留 `batch_size = 8` 与双层硬止损（`max_candidates` + `max_waves = 1`）**：
    - `LlmConfig.batch_size` 维持默认 `8`，不因小预算牺牲单轮批量去重效率与前缀缓存摊薄；
    - `BudgetConfig` 新增可选 `max_candidates: Option<usize>`。`MineOrchestrator::run_with_hooks` 在恢复路径上先完成已持久化待评候选的评测，并以 `mining_attempts` 实际持久化计数为权威真源核算预算；当 `max_candidates` 与 `max_rounds` 同轮触发时优先记录 `"max_candidates_reached"`，且绝不丢弃当轮已评估的合规因子；
@@ -35,7 +37,8 @@
 
 ```mermaid
 stateDiagram-v2
-    [*] --> pending: POST /api/mining-arenas/{target}/llm-proposals (Research / Admin)
+    [*] --> pending: POST /api/mining-arenas/{target}/llm-proposals (provider.requires_approval = 1)
+    [*] --> approved: POST /api/mining-arenas/{target}/llm-proposals (provider.requires_approval = 0, single write_tx auto-launch)
     pending --> cancelled: POST /api/llm-proposals/{id}/cancel (Submitter Research / Admin)
     pending --> rejected: POST /api/llm-proposals/{id}/reject (AdminOnly)
     pending --> approved: POST /api/llm-proposals/{id}/approve (AdminOnly, single write_tx)
@@ -46,19 +49,30 @@ stateDiagram-v2
 
 | 路由 | `ReadOnly` | `Research` | `Admin` | 说明 |
 | --- | :---: | :---: | :---: | --- |
-| `POST /api/mining-arenas/{target}/llm-proposals` | `403` | 允许 | 允许 | 仅允许活跃靶场；登记 `submitted_by` |
-| `GET /api/llm-proposals` | 允许（全部） | 仅本人 | 允许（全部） | `Research` 强制按 `submitted_by` 过滤 |
-| `GET /api/llm-proposals/{id}` | 允许 | 仅本人（他人 `404`） | 允许 | 附脱敏 `job_progress`，无凭据/端点 |
-| `POST /api/llm-proposals/{id}/cancel` | `403` | 仅本人（他人 `404`） | 允许 | `pending` 直撤；`approved` 活跃任务级联取消 |
-| `POST /api/llm-proposals/{id}/approve` | `403` | `403` | 允许 | 严格 `AdminOnly`；单事务建 `jobs`/`tasks` |
+| `GET /api/capabilities` | 允许 | 允许 | 允许 | 附脱敏 `llm_mining.models`（仅返回已配凭据的可用模型，含 `requires_approval` 布尔策略位，零密钥/URL/路径） |
+| `POST /api/mining-arenas/{target}/llm-proposals` | `403` | 允许 | 允许 | 仅允许活跃靶场；必填可用 `requested_model_id`，支持 `reasoning_effort`/`temperature`/`batch_size`；若目标模型所属供应商 `requires_approval = 0` 则单事务自动审批并启动单波次任务 |
+| `GET /api/llm-proposals` | 允许（全部） | 仅本人 | 允许（全部） | `Research` 强制按 `submitted_by` 过滤；附模型只读回显与生效参数 |
+| `GET /api/llm-proposals/{id}` | 允许 | 仅本人（他人 `404`） | 允许 | 附脱敏 `job_progress` 与生效参数，无凭据/端点 |
+| `POST /api/llm-proposals/{id}/cancel` | `403` | 仅本人（他人 `404`） | 允许 | `pending` 直撤；`approved` 活跃任务级联取消（保留本人已批提案异常止损，并含非活跃运行态任务防悬挂收尾） |
+| `GET /api/tasks*`、`POST /api/tasks/{id}/cancel`（`kind=mining`） | 列表 `200`（过滤不可见的 `mining` 任务）；详情/事件 `404`；取消 `403` | 仅本人提交 + 免审批供应商 + 关联提案 | 允许 | 继续隐藏 token/cost 敏感字段；他人/管理员/`requires_approval=1` 任务仍返回 `404`（列表过滤）；`qsuite tasks wait` 仅对 `kind=mining` 且 `/api/jobs/{id}` 返回 `403` 时回退输出任务摘要 |
+| `POST /api/llm-proposals/{id}/approve` | `403` | `403` | 允许 | 严格 `AdminOnly`；严格单值 JSON 对象（拒绝数组与尾随字符），仅允许 `review_note` 与只读防漂移 `expected_config_hash`（400 优先于 409），单事务内重验模型与凭据后建 `jobs`/`tasks` |
 | `POST /api/llm-proposals/{id}/reject` | `403` | `403` | 允许 | 严格 `AdminOnly` |
-| `POST /api/jobs`、`GET /api/llm/models\|providers`、`GET /api/settings/mining` | `403` | `403` | 允许 | 维持既有 `AdminOnly` 不变 |
+| `GET/POST /api/jobs*`、`GET/POST/PUT/DELETE /api/llm/providers*`、`GET /api/llm/models`、`GET /api/settings/mining` | `403` | `403` | 允许 | 维持既有 `AdminOnly` 不变 |
 
 ---
 
-## 3. SQLite 逻辑 DDL（`jobs` 命名空间 Migration v22）
+## 3. SQLite 逻辑 DDL（`jobs` 命名空间 Migration v22 + v23 + v24）
+
+Migration v22 建立 `llm_mining_proposals` 主表与 `jobs.max_waves` 列；Migration v23（`llm_provider_requires_approval`）为 `llm_providers` 幂等追加 `requires_approval` 列并将存量 `codex_cli` 初始化为 `0`；Migration v24（`llm_proposal_model_params`）向后兼容幂等追加 4 列（历史行平滑默认 `NULL` / `model_explicit = 0`）：
 
 ```sql
+ALTER TABLE llm_mining_proposals ADD COLUMN reasoning_effort TEXT;
+ALTER TABLE llm_mining_proposals ADD COLUMN temperature REAL CHECK (temperature IS NULL OR (temperature >= 0.0 AND temperature <= 2.0));
+ALTER TABLE llm_mining_proposals ADD COLUMN batch_size INTEGER CHECK (batch_size IS NULL OR (batch_size >= 1 AND batch_size <= 128));
+ALTER TABLE llm_mining_proposals ADD COLUMN model_explicit INTEGER NOT NULL DEFAULT 0 CHECK (model_explicit IN (0, 1));
+```
+
+完整表结构：
 ALTER TABLE jobs ADD COLUMN max_waves INTEGER CHECK (max_waves IS NULL OR max_waves >= 1);
 
 CREATE TABLE llm_mining_proposals (
@@ -100,19 +114,31 @@ CREATE INDEX idx_llm_mining_proposals_arena
 
 > 注：`jobs` 表主键在 Migration v16 后已收敛为 `task_id INTEGER PRIMARY KEY REFERENCES tasks(task_id)`，故 `llm_mining_proposals.job_id` 外键引用 `jobs(task_id)`，`task_id` 列保存对应的字符串任务标识便于跨系统追踪。
 
+### 3.1 供应商免审批配置（`llm_providers.requires_approval`）
+
+```sql
+ALTER TABLE llm_providers
+    ADD COLUMN requires_approval INTEGER NOT NULL DEFAULT 1 CHECK(requires_approval IN (0, 1));
+UPDATE llm_providers SET requires_approval = 0 WHERE protocol = 'codex_cli';
+```
+
+- 仅在一次性迁移中将存量 `codex_cli` 供应商初始化为免审批（`0`），其余存量与后续新建供应商未显式传入时默认均为 `1`（需审批）；
+- 运行期所有自动审批与统一任务面放行判断 100% 严格读取 `llm_providers.requires_approval`，禁止硬编码协议类型判断；管理员可在 Web「模型与定价」编辑供应商弹窗或 `PUT /api/llm/providers/{id}` 实时切换（前端未改勾选框时省略 `requires_approval` 字段以防并发保存覆盖）。
+- 免审批自动审批与人工审批共用写事务内模型与供应商凭据就绪复核，凭据缺失或模型已删除时一律返回 `400 Bad Request` 并整事务回滚；自动审批写入的 `review_note` 固定为脱敏文案 `"auto-approved"`，不向任何角色暴露供应商 ID、协议名或内部配置键名。
+
 ---
 
-## 4. 审批事务与白名单合成契约
+## 4. 审批事务、防漂移与白名单合成契约
 
-`POST /api/llm-proposals/{id}/approve` 在单次 `SqlitePool::write_tx`（`IMMEDIATE`）事务中原子执行：
-1. 读取申请单，校验 `status == 'pending'`（否则返回 `409 Conflict`）；
-2. 校验关联靶场 `mining_arenas.status == 'active'`（已归档返回 `409 Conflict`）；
-3. 解析审批模型：优先 `approve.model_id` → 其次 `proposal.requested_model_id` → 回退站点配置默认可用模型（按 `llm_models` 排序首个模型）；
-4. 从 `MiningDefaults` 构造纯白名单 `MineConfig`：
-   - `[eval]` 强制覆写为靶场 7 字段；
-   - `[llm]` 注入模型默认参数、审批覆写的 `batch_size`（缺省维持默认 `8`）与 `format_targeted_research_brief(...)` 生成的 `extra_prompt`，剔除 `endpoint`/`model`/`api_key`/`api_key_env`；
-   - `[complexity_gate]` 与 `[quality_gate].max_two_sided_turnover` 按 `min(default, requested)` 单调收紧；
-   - `[budget].max_candidates = Some(effective_max_candidates)`（范围 `1..=1000`），`[budget].max_rounds` 采用显式值或按 `ceil(max_candidates / batch_size) + 2` 兜底；
+- **创建即固化有效执行参数**：`POST /api/mining-arenas/{target}/llm-proposals` 在写事务内核验锁定模型及所属供应商凭据就绪后，将解析出的有效 `reasoning_effort`、`temperature`、`batch_size`、`max_rounds` 直接快照落库，避免后续修改模型/站点默认值导致待批提案漂移。
+- **已批历史不可变回显与只读状态字段**：`LlmMiningProposalRecord` 返回 `model_available`、`model_unavailable_reason`（脱敏且零宿主机路径）与 `effective_config_hash`（SHA-256 摘要）；已批提案（`status = 'approved'`）的 `effective_*` 参数直接回显自关联作业实际落盘的 `jobs.config_toml`，确保历史审计永久不失真。
+- **严格单值 JSON 对象解析**：`approve` / `reject` / `cancel`（及 `propose`）均强制单值 JSON 对象解析（空体在 `approve`/`reject`/`cancel` 视作 `{}`），拒绝数组（`[]`、`["note"]`）、原始类型、尾随字符/第二个 JSON 值及任何未知或改参字段，统一返回 `422 Unprocessable Entity` 且零副作用。
+
+`POST /api/llm-proposals/{id}/approve` 仅接收 `{ "review_note"?: string, "expected_config_hash"?: string }`，在单次 `SqlitePool::write_tx`（`IMMEDIATE`）事务中原子执行（**错误优先级：400 优先于 409**）：
+1. 获取写锁后，在同一事务内重新读取供应商凭据就绪态、站点 `MiningDefaults`、`usd_to_cny` 与申请单记录，校验 `status == 'pending'` 与关联靶场 `mining_arenas.status == 'active'`（否则返回 `409 Conflict`）；
+2. **先校验锁定模型、凭据与最终执行配置（400 优先于 409）**：读取 `proposal.requested_model_id` 并确认模型存在、所属 `llm_providers` 凭据有效且 `synthesize_targeted_mine_config` 合成合法（若写锁等待期间模型被删、Key 被清空或模型参数不再兼容，即使同时携带了旧 `expected_config_hash`，仍严格优先返回 `400 Bad Request`，绝不静默切换模型或建单）；仅对升级前已存在且 `requested_model_id IS NULL AND model_explicit = 0` 的历史遗留 `pending` 提案平滑回落至默认可用模型；
+3. **再比对基于最终执行配置生成的 `effective_config_hash`（409 防漂移）**：基于第 2 步产出的完整最终执行配置（含靶场截止日与约束、模型 `max_tokens`、空/非空 `reasoning_effort`、实际收紧后的 `max_ast_nodes`/`max_ast_depth`/`max_two_sided_turnover`、`temperature`、`batch_size`、预算与币种折算等）计算规范化 SHA-256 摘要；若请求携带 `expected_config_hash` 且不一致，立即返回 `409 Conflict`（零建单、保持 `pending`）；Web 审批弹窗保留原已审快照与「载入最新配置并重新确认」按钮不静默覆盖（防止双击误批），仅在用户显式点击重新确认后更新快照；若同时检测到 `!model_available` 则优先保留并展示凭据/模型失效原因，绝不被 409 提示覆盖；
+4. 列表/详情返回的展示字段（`effective_reasoning_effort`、`effective_temperature`、`effective_batch_size`、`effective_max_rounds`、`effective_max_ast_nodes`、`effective_max_ast_depth`、`effective_max_two_sided_turnover`）与 `effective_config_hash` 100% 同源于 `synthesize_targeted_mine_config`（已批提案直读已落盘 `jobs.config_toml`），确保所见即执行、历史回显零漂移；
 5. 写入 `tasks(kind='mining', submitted_by=proposal.submitted_by)` 与 `jobs(..., max_waves=1)`，更新申请单为 `approved` 并落库 `approved_model_id`、`job_id`、`task_id`、`reviewer_subject`、`review_note`、`reviewed_at`；
 6. 事务提交后唤醒调度器与弹性扩缩容循环。
 
@@ -121,14 +147,15 @@ CREATE INDEX idx_llm_mining_proposals_arena
 ## 5. CLI 与 Web 控制台接口
 
 ### 5.1 远程 CLI（`qsuite llm-mine`）
-- `qsuite llm-mine propose --arena <target> --topic <text> [--title <text>] [--prefer-groups <g1,g2>] [--guidance <text>] [--max-candidates <n>] [--max-rounds <n>] [--max-turnover <f>] [--max-ast-nodes <n>] [--max-ast-depth <n>] [--max-total-cost <usd>]`
+- `qsuite llm-mine models [--json]`（读取 `GET /api/capabilities` 脱敏模型表，展示 `requires_approval` 审批策略列 `auto`/`required`）
+- `qsuite llm-mine propose --arena <target> --topic <text> --model-id <id> [--title <text>] [--prefer-groups <g1,g2>] [--guidance <text>] [--reasoning-effort <level>] [--temperature <f>] [--batch-size <1..=128>] [--max-candidates <n>] [--max-rounds <n>] [--max-turnover <f>] [--max-ast-nodes <n>] [--max-ast-depth <n>] [--max-total-cost <usd>] [--max-output-tokens <n>]`
 - `qsuite llm-mine list [--status <status>] [--arena <target>] [--limit <n>]`
 - `qsuite llm-mine show <proposal_id>`
 - `qsuite llm-mine wait <proposal_id> [--interval <secs>]`
 - `qsuite llm-mine cancel <proposal_id>`
-- `qsuite llm-mine approve <proposal_id> [--model-id <id>] [--max-candidates <n>] [--max-total-cost <usd>] [--max-output-tokens <n>] [--note <text>]`
+- `qsuite llm-mine approve <proposal_id> [--note <text>]`
 - `qsuite llm-mine reject <proposal_id> --note <text>`
 
-### 5.2 Web 控制台（`web/src/components/JobsView.tsx`）
+### 5.2 Web 控制台（`web/src/components/JobsView.tsx` & `LlmProposalsCard.tsx`）
 - 遵循极简降噪准则：当待审 `pending` 申请数为 `0` 时不渲染占位卡片、不占据主屏空间；
-- 当存在待审申请时，在挖掘任务视图顶部展示轻量「定向挖掘审批」卡片（主题、靶场、偏好族系、预算上限、提交人），点击进入审批弹窗选择模型、微调预算后一键批准或填写理由驳回。
+- 当存在待审申请时，在挖掘任务视图顶部展示轻量「定向挖掘审批」卡片（主题、靶场、执行模型与推理/批大小摘要、预算与参数、提交人），点击进入三段式弹性布局纯只读审批弹窗（`max-h-[85vh] flex flex-col overflow-hidden` 外壳、固定顶部标题栏 `shrink-0`、独立滚动中间参数与备注区 `flex-1 min-h-0 overflow-y-auto break-words`、永久吸底操作栏 `shrink-0 border-t`），核对完整锁定参数后自动携带 `effective_config_hash` 一键批准（若参数漂移返回 `409` 则自动刷新并提示重新核对）；当 `model_available = false` 时禁用批准按钮并展示脱敏失效原因，同时保留驳回功能。

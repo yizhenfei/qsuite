@@ -3275,6 +3275,9 @@ async fn qa_restart_partial_recovers_usage_and_enforces_output_token_cap() {
                 max_total_cost: None,
                 max_total_output_tokens: Some(10),
                 requested_model_id: Some(1),
+                reasoning_effort: None,
+                temperature: None,
+                batch_size: None,
             },
         )
         .unwrap();
@@ -3575,6 +3578,9 @@ async fn qa_abrupt_crash_after_summary_reconciles_tokens_cost_and_max_candidates
                         .map(|s| Decimal::from_str_exact(s).unwrap()),
                     max_total_output_tokens: case.max_total_output_tokens,
                     requested_model_id: Some(1),
+                    reasoning_effort: None,
+                    temperature: None,
+                    batch_size: None,
                 },
             )
             .unwrap();
@@ -3841,6 +3847,9 @@ async fn qa_abrupt_parse_restart_keeps_single_assistant_and_single_billing() {
                 max_total_cost: None,
                 max_total_output_tokens: None,
                 requested_model_id: Some(1),
+                reasoning_effort: None,
+                temperature: None,
+                batch_size: None,
             },
         )
         .unwrap();
@@ -4135,6 +4144,9 @@ async fn qa_crypto_proposal_executes_end_to_end_over_worker_cluster() {
                 max_total_cost: None,
                 max_total_output_tokens: None,
                 requested_model_id: Some(1),
+                reasoning_effort: None,
+                temperature: None,
+                batch_size: None,
             },
         )
         .unwrap();
@@ -4235,6 +4247,9 @@ async fn qa_abrupt_stopped_reconciles_before_stop_reason_and_resets_inflated_tok
                     max_total_cost: None,
                     max_total_output_tokens: Some(10),
                     requested_model_id: Some(1),
+                    reasoning_effort: None,
+                    temperature: None,
+                    batch_size: None,
                 },
             )
             .unwrap();
@@ -4492,6 +4507,9 @@ async fn qa_abrupt_parse3_auto_stops_terminally_without_backoff_and_retry_job_ad
                     max_total_cost: None,
                     max_total_output_tokens: None,
                     requested_model_id: Some(1),
+                    reasoning_effort: None,
+                    temperature: None,
+                    batch_size: None,
                 },
             )
             .unwrap();

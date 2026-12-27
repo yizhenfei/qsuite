@@ -2833,7 +2833,7 @@ async fn mining_arena_create_rbac_matrix_and_validation_guards() {
     let home = dir.path();
     let password_hash = String::from_utf8(hash(home, "secret").stdout).unwrap();
     let mut settings = format!(
-        "[paths]\nhome_dir='data'\n[auth]\nusername='admin'\npassword_hash='{}'\n",
+        "[paths]\nhome_dir='data'\n[llm.api_keys]\ndeepseek='test-key'\n[auth]\nusername='admin'\npassword_hash='{}'\n",
         password_hash.trim()
     );
     let mut issue = |args: &[&str]| {
@@ -3194,7 +3194,7 @@ async fn mining_arena_create_rbac_matrix_and_validation_guards() {
         &format!("/api/mining-arenas/{cn_a_id}/llm-proposals"),
         &research,
         "",
-        json!({"topic": "低换手基本面因子"}),
+        json!({"topic": "低换手基本面因子", "requested_model_id": 1}),
     )
     .await;
     assert_eq!(st, 201, "{proposal}");

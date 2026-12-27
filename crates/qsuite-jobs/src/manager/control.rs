@@ -4,6 +4,105 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
+const POSIX_HOST_ROOTS: &[&str] = &[
+    "Users/", "home/", "data/", "var/", "tmp/", "Volumes/", "opt/", "etc/", "private/", "root/",
+    "mnt/", "srv/", "run/", "usr/", "proc/", "sys/",
+];
+
+fn starts_host_path(rest: &str) -> Option<u8> {
+    if rest.starts_with("~/") {
+        return Some(b'/');
+    }
+    if let Some(after_slash) = rest.strip_prefix('/')
+        && POSIX_HOST_ROOTS
+            .iter()
+            .any(|root| after_slash.starts_with(root))
+    {
+        return Some(b'/');
+    }
+    let bytes = rest.as_bytes();
+    if bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && rest[1..].starts_with(":\\") {
+        return Some(b'\\');
+    }
+    None
+}
+
+fn is_path_hard_delim(b: u8) -> bool {
+    matches!(
+        b,
+        b'\r' | b'\n' | b',' | b';' | b'"' | b'\'' | b'`' | b'(' | b')' | b'[' | b']' | b'{' | b'}'
+    )
+}
+
+fn is_colon_delim(bytes: &[u8], idx: usize) -> bool {
+    bytes[idx] == b':'
+        && (idx + 1 == bytes.len()
+            || bytes[idx + 1].is_ascii_whitespace()
+            || is_path_hard_delim(bytes[idx + 1]))
+}
+
+/// Checks if `raw[pos..]` starts with whitespace followed by either another host path
+/// or `"and"`/`"or"` + whitespace + another host path (so `"path1 and path2"` redacts both).
+fn next_host_path_boundary(raw: &str, pos: usize) -> bool {
+    let bytes = raw.as_bytes();
+    let mut ws = pos;
+    while ws < bytes.len() && matches!(bytes[ws], b' ' | b'\t') {
+        ws += 1;
+    }
+    if ws == pos || ws >= bytes.len() {
+        return false;
+    }
+    if starts_host_path(&raw[ws..]).is_some() {
+        return true;
+    }
+    for conj in ["and", "or"] {
+        if raw[ws..]
+            .get(..conj.len())
+            .is_some_and(|s| s.eq_ignore_ascii_case(conj))
+        {
+            let mut after = ws + conj.len();
+            let before_ws = after;
+            while after < bytes.len() && matches!(bytes[after], b' ' | b'\t') {
+                after += 1;
+            }
+            if after > before_ws && after < bytes.len() && starts_host_path(&raw[after..]).is_some()
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Greedily consumes a full host path (including multi-space directory and file names such as
+/// `/tmp/market with spaces/sub dir/manifest.json` or `/data/market with spaces/cn_a`) up to
+/// an explicit structural delimiter so zero trailing segments leak.
+fn consume_host_path(raw: &str, start: usize, quote: Option<u8>) -> usize {
+    let bytes = raw.as_bytes();
+    if let Some(q) = quote {
+        let mut i = start;
+        while i < bytes.len() && bytes[i] != q && bytes[i] != b'\r' && bytes[i] != b'\n' {
+            i += 1;
+        }
+        return i;
+    }
+
+    let mut i = start;
+    while i < bytes.len() {
+        if is_path_hard_delim(bytes[i]) || is_colon_delim(bytes, i) {
+            break;
+        }
+        if matches!(bytes[i], b' ' | b'\t') && next_host_path_boundary(raw, i) {
+            break;
+        }
+        i += 1;
+    }
+    while i > start && matches!(bytes[i - 1], b' ' | b'\t') {
+        i -= 1;
+    }
+    i
+}
+
 /// Redacts host absolute paths, Bearer tokens, and secret key/value pairs from
 /// text returned to non-admin research or read-only API clients.
 pub fn sanitize_public_text(raw: &str) -> String {
@@ -50,57 +149,18 @@ pub fn sanitize_public_text(raw: &str) -> String {
             }
             continue;
         }
-        // Redact absolute POSIX paths with known host roots or 2+ segments
-        let boundary = i == 0
-            || matches!(
-                bytes[i - 1],
-                b' ' | b'\t' | b'\r' | b'\n' | b':' | b'=' | b'"' | b'\'' | b'(' | b'['
-            );
-        if boundary
-            && bytes[i] == b'/'
-            && let Some(rest) = raw[i..].get(1..)
-        {
-            let host_root = [
-                "Users/", "home/", "var/", "tmp/", "Volumes/", "opt/", "etc/", "private/", "root/",
-                "mnt/", "srv/",
-            ]
-            .into_iter()
-            .any(|p| rest.starts_with(p));
-            if host_root {
-                out.push_str("[REDACTED_PATH]");
-                i += 1;
-                while i < bytes.len()
-                    && !matches!(
-                        bytes[i],
-                        b' ' | b'\t'
-                            | b'\r'
-                            | b'\n'
-                            | b','
-                            | b';'
-                            | b'"'
-                            | b'\''
-                            | b')'
-                            | b']'
-                            | b'}'
-                    )
-                {
-                    i += 1;
-                }
-                continue;
-            }
-        }
-        // Redact Windows drive paths (e.g. C:\...)
-        if boundary && bytes[i].is_ascii_alphabetic() && raw[i + 1..].starts_with(":\\") {
+        // Redact absolute POSIX paths, ~/ home paths, and Windows drive paths (including multi-space segments).
+        let boundary = raw[..i].chars().next_back().is_none_or(|c| {
+            !c.is_ascii_alphanumeric() && !matches!(c, '_' | '-' | '.' | '/' | '\\')
+        });
+        if boundary && starts_host_path(&raw[i..]).is_some() {
+            let quote = if i > 0 && matches!(bytes[i - 1], b'"' | b'\'' | b'`') {
+                Some(bytes[i - 1])
+            } else {
+                None
+            };
             out.push_str("[REDACTED_PATH]");
-            i += 3;
-            while i < bytes.len()
-                && !matches!(
-                    bytes[i],
-                    b' ' | b'\t' | b'\r' | b'\n' | b',' | b';' | b'"' | b'\'' | b')' | b']' | b'}'
-                )
-            {
-                i += 1;
-            }
+            i = consume_host_path(raw, i, quote);
             continue;
         }
         let ch = raw[i..].chars().next().unwrap();
@@ -393,13 +453,14 @@ fn parse_obj(raw: Option<String>) -> Value {
         .unwrap_or_else(|| json!({}))
 }
 
-const TASK_FROM: &str = "FROM tasks t LEFT JOIN task_stats s USING(task_id) LEFT JOIN jobs j USING(task_id) LEFT JOIN gru_mining_runs g USING(task_id) LEFT JOIN gp_mining_runs gpr USING(task_id) LEFT JOIN factor_eval_tasks fe USING(task_id) LEFT JOIN curation_tasks ct ON ct.task_id=t.task_id LEFT JOIN studies st ON st.id=t.study_id LEFT JOIN mining_arenas mr ON mr.id=coalesce(j.mining_arena_id,g.mining_arena_id,gpr.mining_arena_id,fe.mining_arena_id)";
-const TASK: &str = "SELECT t.task_id,t.kind,t.title,t.study_id,coalesce(j.mining_arena_id,g.mining_arena_id,gpr.mining_arena_id,fe.mining_arena_id) mining_arena_id,st.name study_name,mr.name arena_name,t.source_task_id,t.submitted_by,t.priority,t.status,t.stage,t.wait_reason,t.wait_started_at,t.progress_done,t.progress_total,t.progress_unit,t.run_epoch,t.state_version,t.stop_reason,t.error_message,t.created_at,t.started_at,t.finished_at,t.updated_at,coalesce(s.total_core_secs,0) total_core_secs,coalesce(s.stage_durations_json,'{}') stage_durations_json,coalesce(s.biz_counters_json,'{}') biz_counters_json,coalesce(s.llm_input_tokens,0) llm_input_tokens,coalesce(s.llm_output_tokens,0) llm_output_tokens,coalesce(s.llm_cost_usd,'0') llm_cost_usd,j.total_cost job_total_cost,j.currency job_currency,ct.params_json curation_params_json,ct.summary_json curation_summary_json,ct.active_ms curation_active_ms,json_extract(fe.request_json, '$.kind') fe_request_kind,(SELECT r.id FROM backtest_tasks bt JOIN backtest_runs r ON r.id=bt.run_id WHERE t.kind='backtest' AND bt.task_id=t.task_id) bt_run_id,(SELECT fst.set_id FROM study_factor_set_tasks fst WHERE t.kind='factor_set' AND fst.task_id=t.task_id) fs_set_id FROM tasks t LEFT JOIN task_stats s USING(task_id) LEFT JOIN jobs j USING(task_id) LEFT JOIN gru_mining_runs g USING(task_id) LEFT JOIN gp_mining_runs gpr USING(task_id) LEFT JOIN factor_eval_tasks fe USING(task_id) LEFT JOIN curation_tasks ct ON ct.task_id=t.task_id LEFT JOIN studies st ON st.id=t.study_id LEFT JOIN mining_arenas mr ON mr.id=coalesce(j.mining_arena_id,g.mining_arena_id,gpr.mining_arena_id,fe.mining_arena_id)";
+const TASK_FROM: &str = "FROM tasks t LEFT JOIN task_stats s USING(task_id) LEFT JOIN jobs j USING(task_id) LEFT JOIN llm_models lm ON lm.id=j.model_id LEFT JOIN llm_providers lp ON lp.id=lm.provider_id LEFT JOIN gru_mining_runs g USING(task_id) LEFT JOIN gp_mining_runs gpr USING(task_id) LEFT JOIN factor_eval_tasks fe USING(task_id) LEFT JOIN curation_tasks ct ON ct.task_id=t.task_id LEFT JOIN studies st ON st.id=t.study_id LEFT JOIN mining_arenas mr ON mr.id=coalesce(j.mining_arena_id,g.mining_arena_id,gpr.mining_arena_id,fe.mining_arena_id)";
+const TASK: &str = "SELECT t.task_id,t.kind,t.title,t.study_id,coalesce(j.mining_arena_id,g.mining_arena_id,gpr.mining_arena_id,fe.mining_arena_id) mining_arena_id,st.name study_name,mr.name arena_name,t.source_task_id,t.submitted_by,t.priority,t.status,t.stage,t.wait_reason,t.wait_started_at,t.progress_done,t.progress_total,t.progress_unit,t.run_epoch,t.state_version,t.stop_reason,t.error_message,t.created_at,t.started_at,t.finished_at,t.updated_at,coalesce(s.total_core_secs,0) total_core_secs,coalesce(s.stage_durations_json,'{}') stage_durations_json,coalesce(s.biz_counters_json,'{}') biz_counters_json,coalesce(s.llm_input_tokens,0) llm_input_tokens,coalesce(s.llm_output_tokens,0) llm_output_tokens,coalesce(s.llm_cost_usd,'0') llm_cost_usd,j.total_cost job_total_cost,j.currency job_currency,ct.params_json curation_params_json,ct.summary_json curation_summary_json,ct.active_ms curation_active_ms,json_extract(fe.request_json, '$.kind') fe_request_kind,(SELECT r.id FROM backtest_tasks bt JOIN backtest_runs r ON r.id=bt.run_id WHERE t.kind='backtest' AND bt.task_id=t.task_id) bt_run_id,(SELECT fst.set_id FROM study_factor_set_tasks fst WHERE t.kind='factor_set' AND fst.task_id=t.task_id) fs_set_id FROM tasks t LEFT JOIN task_stats s USING(task_id) LEFT JOIN jobs j USING(task_id) LEFT JOIN llm_models lm ON lm.id=j.model_id LEFT JOIN llm_providers lp ON lp.id=lm.provider_id LEFT JOIN gru_mining_runs g USING(task_id) LEFT JOIN gp_mining_runs gpr USING(task_id) LEFT JOIN factor_eval_tasks fe USING(task_id) LEFT JOIN curation_tasks ct ON ct.task_id=t.task_id LEFT JOIN studies st ON st.id=t.study_id LEFT JOIN mining_arenas mr ON mr.id=coalesce(j.mining_arena_id,g.mining_arena_id,gpr.mining_arena_id,fe.mining_arena_id)";
 
 fn decode_task_view(
     row: &rusqlite::Row<'_>,
     usd_to_cny: rust_decimal::Decimal,
     actor: &TaskActor,
+    research_auto_mining_allowed: bool,
     estimates: &super::rolling_eta::RollingEstimates,
 ) -> rusqlite::Result<TaskViewDto> {
     let task_id: i64 = row.get("task_id")?;
@@ -484,7 +545,8 @@ fn decode_task_view(
     } else if matches!(
         status,
         TaskStatus::Queued | TaskStatus::Running | TaskStatus::Pausing | TaskStatus::Paused
-    ) && actor.can_cancel_task(kind, submitted_by.as_deref())
+    ) && (actor.can_cancel_task(kind, submitted_by.as_deref())
+        || (kind == TaskKind::Mining && research_auto_mining_allowed))
     {
         vec![TaskAction::Cancel]
     } else {
@@ -637,16 +699,29 @@ impl TaskManager {
         id: i64,
     ) -> Result<TaskViewDto> {
         let rate = self.usd_to_cny();
-        let dto = db
-            .query_row(&format!("{TASK} WHERE t.task_id=?"), [id], |row| {
-                decode_task_view(row, rate, actor, &self.inner.rolling_estimates)
-            })
+        let (kind, submitted_by): (TaskKind, Option<String>) = db
+            .query_row(
+                "SELECT kind, submitted_by FROM tasks WHERE task_id = ?1",
+                [id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
             .optional()?
             .ok_or(JobsError::NotFound("task"))?;
-        if !actor.is_admin() && dto.kind == TaskKind::Mining {
+        let auto_mining = super::tasks::is_research_owned_auto_approved_mining_task_in(
+            db,
+            actor,
+            id,
+            kind,
+            submitted_by.as_deref(),
+        )?;
+        if !actor.can_read_task_kind(kind) && !auto_mining {
             return Err(JobsError::NotFound("task"));
         }
-        Ok(dto)
+        db.query_row(&format!("{TASK} WHERE t.task_id=?"), [id], |row| {
+            decode_task_view(row, rate, actor, auto_mining, &self.inner.rolling_estimates)
+        })
+        .optional()?
+        .ok_or(JobsError::NotFound("task"))
     }
     pub fn task_view(&self, id: i64) -> Result<TaskViewDto> {
         self.task_view_for(&TaskActor::Admin, id)
@@ -837,7 +912,11 @@ impl TaskManager {
         let page = number(q, "page", 1, 1, 100000000)?;
         let limit = number(q, "limit", number(q, "page_size", 50, 1, 200)?, 1, 200)?;
         let offset = number(q, "offset", (page - 1) * limit, 0, i64::MAX)?;
-        let filter = "WHERE (?1 IS NULL OR t.kind=?1) AND (?2=0 OR t.study_id=?2) AND (?3=0 OR coalesce(j.mining_arena_id,g.mining_arena_id,gpr.mining_arena_id,fe.mining_arena_id)=?3) AND (?4 IS NULL OR t.priority=?4) AND (?5 IS NULL OR instr(lower(t.title),lower(?5)) OR cast(t.task_id AS TEXT)=?5) AND (?6=1 OR NOT (t.kind='factor_eval' AND t.status='completed')) AND (?10=0 OR t.kind!='mining')";
+        let research_principal = match actor {
+            TaskActor::Research { principal_id } => Some(principal_id.as_str()),
+            TaskActor::Admin | TaskActor::ReadOnly => None,
+        };
+        let filter = "WHERE (?1 IS NULL OR t.kind=?1) AND (?2=0 OR t.study_id=?2) AND (?3=0 OR coalesce(j.mining_arena_id,g.mining_arena_id,gpr.mining_arena_id,fe.mining_arena_id)=?3) AND (?4 IS NULL OR t.priority=?4) AND (?5 IS NULL OR instr(lower(t.title),lower(?5)) OR cast(t.task_id AS TEXT)=?5) AND (?6=1 OR NOT (t.kind='factor_eval' AND t.status='completed')) AND (?10=0 OR t.kind!='mining' OR (?11 IS NOT NULL AND t.submitted_by=?11 AND lp.requires_approval=0 AND EXISTS (SELECT 1 FROM llm_mining_proposals mp WHERE mp.job_id=t.task_id AND mp.submitted_by=?11)))";
         let conn = self.db_pool().read();
         let db = conn.unchecked_transaction()?;
         let mut counts = TaskStatusCountsDto::default();
@@ -857,7 +936,8 @@ impl TaskManager {
                 Option::<&str>::None,
                 0i64,
                 0i64,
-                non_admin_flag
+                non_admin_flag,
+                research_principal
             ])?;
             while let Some(row) = rows.next()? {
                 let s: TaskStatus = row.get(0)?;
@@ -905,9 +985,18 @@ impl TaskManager {
                     status,
                     limit,
                     offset,
-                    non_admin_flag
+                    non_admin_flag,
+                    research_principal
                 ],
-                |row| decode_task_view(row, rate, actor, &self.inner.rolling_estimates),
+                |row| {
+                    decode_task_view(
+                        row,
+                        rate,
+                        actor,
+                        research_principal.is_some(),
+                        &self.inner.rolling_estimates,
+                    )
+                },
             )?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(TaskPageDto {
@@ -927,11 +1016,25 @@ impl TaskManager {
         let before = number(q, "before_event_id", i64::MAX, 1, i64::MAX)?;
         let limit = number(q, "limit", 100, 1, 500)?;
         let filter = q.get("filter");
-        let task = self.task(id)?;
-        if !actor.can_read_task_kind(task.kind) {
+        let db = self.db_pool().read();
+        let (task_kind, submitted_by): (TaskKind, Option<String>) = db
+            .query_row(
+                "SELECT kind, submitted_by FROM tasks WHERE task_id = ?1",
+                [id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?
+            .ok_or(JobsError::NotFound("task"))?;
+        let auto_mining = super::tasks::is_research_owned_auto_approved_mining_task_in(
+            &db,
+            actor,
+            id,
+            task_kind,
+            submitted_by.as_deref(),
+        )?;
+        if !actor.can_read_task_kind(task_kind) && !auto_mining {
             return Err(JobsError::NotFound("task"));
         }
-        let db = self.db_pool().read();
         let mut stmt = db.prepare(
             "SELECT event_id,task_id,run_epoch,event_kind,actor,from_status,to_status,stage,wait_reason,detail_json,created_at FROM task_events WHERE task_id=?1 AND event_id<?2 AND (?3 IS NULL OR to_status=?3 OR event_kind=?3) ORDER BY event_id DESC LIMIT ?4",
         )?;

@@ -1,9 +1,11 @@
 use super::*;
-use qsuite_factor_service::MiningArenaStatus;
+use qsuite_factor_service::{MiningArenaRecord, MiningArenaStatus};
 use qsuite_mining::{format_targeted_research_brief_for_market, normalize_preferred_field_groups};
 use qsuite_storage::tasks::{TaskStatus, TaskStore};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use rust_decimal::Decimal;
+use sha2::{Digest, Sha256};
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::str::FromStr;
 
@@ -12,6 +14,34 @@ const MAX_CANDIDATES_LIMIT: usize = 1000;
 
 fn default_max_candidates() -> usize {
     DEFAULT_MAX_CANDIDATES
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PublicLlmReferenceRates {
+    #[serde(with = "rust_decimal::serde::str")]
+    pub input_cache_hit_per_1m: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub input_cache_miss_per_1m: Decimal,
+    #[serde(with = "rust_decimal::serde::str")]
+    pub output_per_1m: Decimal,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PublicLlmModelOption {
+    pub id: i64,
+    pub provider_id: String,
+    pub provider_name: String,
+    pub api_model: String,
+    pub display_name: String,
+    pub is_default: bool,
+    pub requires_approval: bool,
+    pub supports_temperature: bool,
+    pub default_temperature: Option<f64>,
+    pub reasoning_efforts: Vec<String>,
+    pub default_reasoning_effort: Option<String>,
+    pub default_batch_size: Option<u32>,
+    pub currency: String,
+    pub reference_rates: PublicLlmReferenceRates,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -80,19 +110,19 @@ pub struct CreateLlmMiningProposalInput {
     pub max_total_output_tokens: Option<u64>,
     #[serde(default)]
     pub requested_model_id: Option<i64>,
+    #[serde(default)]
+    pub reasoning_effort: Option<String>,
+    #[serde(default)]
+    pub temperature: Option<f64>,
+    #[serde(default)]
+    pub batch_size: Option<usize>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ApproveLlmMiningProposalInput {
-    pub model_id: Option<i64>,
-    pub batch_size: Option<usize>,
-    pub max_candidates: Option<usize>,
-    pub max_rounds: Option<usize>,
-    #[serde(default, deserialize_with = "deserialize_opt_exact_decimal")]
-    pub max_total_cost: Option<Decimal>,
-    pub max_total_output_tokens: Option<u64>,
     pub review_note: Option<String>,
+    pub expected_config_hash: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -151,7 +181,24 @@ pub struct LlmMiningProposalRecord {
     pub max_total_cost: Option<Decimal>,
     pub max_total_output_tokens: Option<u64>,
     pub requested_model_id: Option<i64>,
+    pub requested_model_display_name: Option<String>,
+    pub requested_provider_name: Option<String>,
+    pub requested_model_api_name: Option<String>,
     pub approved_model_id: Option<i64>,
+    pub approved_model_display_name: Option<String>,
+    pub reasoning_effort: Option<String>,
+    pub temperature: Option<f64>,
+    pub batch_size: Option<usize>,
+    pub effective_reasoning_effort: Option<String>,
+    pub effective_temperature: Option<f64>,
+    pub effective_batch_size: usize,
+    pub effective_max_rounds: usize,
+    pub effective_max_two_sided_turnover: Option<f64>,
+    pub effective_max_ast_nodes: Option<usize>,
+    pub effective_max_ast_depth: Option<usize>,
+    pub model_available: bool,
+    pub model_unavailable_reason: Option<String>,
+    pub effective_config_hash: String,
     pub job_id: Option<i64>,
     pub task_id: Option<String>,
     pub reviewer_subject: Option<String>,
@@ -163,9 +210,116 @@ pub struct LlmMiningProposalRecord {
     pub job_progress: Option<LlmProposalJobProgress>,
 }
 
+struct RawProposalRow {
+    id: i64,
+    mining_arena_id: i64,
+    mining_arena_name: String,
+    status: LlmMiningProposalStatus,
+    submitted_by: Option<String>,
+    submitted_by_subject: String,
+    title: Option<String>,
+    topic: String,
+    preferred_field_groups: Vec<String>,
+    guidance_notes: Option<String>,
+    max_two_sided_turnover: Option<f64>,
+    max_ast_nodes: Option<usize>,
+    max_ast_depth: Option<usize>,
+    max_candidates: usize,
+    max_rounds: Option<usize>,
+    max_total_cost: Option<Decimal>,
+    max_total_output_tokens: Option<u64>,
+    requested_model_id: Option<i64>,
+    approved_model_id: Option<i64>,
+    reasoning_effort: Option<String>,
+    temperature: Option<f64>,
+    batch_size: Option<usize>,
+    model_explicit: bool,
+    job_id: Option<i64>,
+    task_id: Option<String>,
+    job_config_toml: Option<String>,
+    job_reasoning_effort: Option<String>,
+    job_pricing_model: Option<String>,
+    reviewer_subject: Option<String>,
+    review_note: Option<String>,
+    reviewed_at: Option<String>,
+    created_at: String,
+    updated_at: String,
+    job_progress: Option<LlmProposalJobProgress>,
+}
+
 struct StoredProposalRow {
     submitted_by: Option<String>,
     record: LlmMiningProposalRecord,
+}
+
+struct ProposalSynthesisInput<'a> {
+    topic: &'a str,
+    preferred_field_groups: &'a [String],
+    guidance_notes: Option<&'a str>,
+    max_two_sided_turnover: Option<f64>,
+    max_ast_nodes: Option<usize>,
+    max_ast_depth: Option<usize>,
+    max_candidates: usize,
+    max_rounds: Option<usize>,
+    reasoning_effort: Option<&'a str>,
+    temperature: Option<f64>,
+    batch_size: Option<usize>,
+}
+
+impl RawProposalRow {
+    fn as_synthesis_input(&self) -> ProposalSynthesisInput<'_> {
+        ProposalSynthesisInput {
+            topic: &self.topic,
+            preferred_field_groups: &self.preferred_field_groups,
+            guidance_notes: self.guidance_notes.as_deref(),
+            max_two_sided_turnover: self.max_two_sided_turnover,
+            max_ast_nodes: self.max_ast_nodes,
+            max_ast_depth: self.max_ast_depth,
+            max_candidates: self.max_candidates,
+            max_rounds: self.max_rounds,
+            reasoning_effort: self.reasoning_effort.as_deref(),
+            temperature: self.temperature,
+            batch_size: self.batch_size,
+        }
+    }
+}
+
+struct SynthesizedProposalConfig {
+    snapshot_toml: String,
+    parsed: qsuite_mining::MineConfig,
+    reasoning_effort: Option<String>,
+    effective_batch_size: usize,
+    effective_max_rounds: usize,
+}
+
+struct SiteLlmDefaults {
+    temperature: Option<f64>,
+    batch_size: usize,
+}
+
+impl SiteLlmDefaults {
+    fn from_defaults(defaults: &crate::MiningDefaults) -> Self {
+        let fallback = qsuite_mining::LlmConfig::default();
+        let table = toml::from_str::<toml::Table>(&defaults.config_toml).ok();
+        let llm = table
+            .as_ref()
+            .and_then(|t| t.get("llm"))
+            .and_then(toml::Value::as_table);
+        let temperature = llm
+            .and_then(|l| l.get("temperature"))
+            .and_then(toml::Value::as_float)
+            .or(fallback.temperature);
+        let batch_size = llm
+            .and_then(|l| l.get("batch_size"))
+            .and_then(toml::Value::as_integer)
+            .and_then(|v| usize::try_from(v).ok())
+            .filter(|&v| v > 0)
+            .unwrap_or(fallback.batch_size);
+        Self {
+            temperature,
+            batch_size,
+        }
+    }
 }
 
 const PROPOSAL_SELECT: &str = "SELECT
@@ -174,7 +328,12 @@ const PROPOSAL_SELECT: &str = "SELECT
     p.preferred_field_groups_json, p.guidance_notes,
     p.max_two_sided_turnover, p.max_ast_nodes, p.max_ast_depth,
     p.max_candidates, p.max_rounds, p.max_total_cost, p.max_total_output_tokens,
-    p.requested_model_id, p.approved_model_id, p.job_id, p.task_id,
+    p.requested_model_id, p.approved_model_id,
+    p.reasoning_effort, p.temperature, p.batch_size, p.model_explicit,
+    p.job_id, p.task_id,
+    j.config_toml AS job_config_toml,
+    j.reasoning_effort AS job_reasoning_effort,
+    j.pricing_model AS job_pricing_model,
     p.reviewer_subject, p.review_note, p.reviewed_at, p.created_at, p.updated_at,
     CASE t.status
         WHEN 'pausing' THEN 'running'
@@ -209,6 +368,48 @@ fn validate_turnover(v: Option<f64>) -> Result<Option<f64>> {
         ));
     }
     Ok(v)
+}
+
+fn validate_temperature(v: Option<f64>) -> Result<Option<f64>> {
+    if let Some(val) = v
+        && (!val.is_finite() || !(0.0..=2.0).contains(&val))
+    {
+        return Err(JobsError::Invalid(
+            "temperature must be finite in [0.0, 2.0]".into(),
+        ));
+    }
+    Ok(v)
+}
+
+fn validate_batch_size(v: Option<usize>) -> Result<Option<usize>> {
+    if let Some(val) = v
+        && !(1..=128).contains(&val)
+    {
+        return Err(JobsError::Invalid("batch_size must be in 1..=128".into()));
+    }
+    Ok(v)
+}
+
+fn validate_model_params(
+    model: &crate::LlmModelRecord,
+    reasoning_effort: Option<&str>,
+    temperature: Option<f64>,
+) -> Result<()> {
+    if let Some(effort) = reasoning_effort
+        && !model.reasoning_efforts.iter().any(|known| known == effort)
+    {
+        return Err(JobsError::Invalid(format!(
+            "unsupported reasoning_effort {effort:?} for model {}",
+            model.display_name
+        )));
+    }
+    if temperature.is_some() && !model.supports_temperature {
+        return Err(JobsError::Invalid(format!(
+            "model {} does not support custom temperature",
+            model.display_name
+        )));
+    }
+    Ok(())
 }
 
 fn validate_max_candidates(n: usize) -> Result<usize> {
@@ -292,7 +493,7 @@ fn validate_positive_decimal(v: Option<Decimal>, field: &str) -> Result<Option<D
     Ok(v)
 }
 
-fn decode_proposal_row(row: &Row<'_>) -> rusqlite::Result<StoredProposalRow> {
+fn decode_raw_proposal_row(row: &Row<'_>) -> rusqlite::Result<RawProposalRow> {
     let status_raw: String = row.get("status")?;
     let status = status_raw.parse::<LlmMiningProposalStatus>().map_err(|e| {
         rusqlite::Error::FromSqlConversionFailure(
@@ -357,11 +558,13 @@ fn decode_proposal_row(row: &Row<'_>) -> rusqlite::Result<StoredProposalRow> {
     } else {
         None
     };
-    let record = LlmMiningProposalRecord {
+
+    Ok(RawProposalRow {
         id: row.get("id")?,
         mining_arena_id: row.get("mining_arena_id")?,
         mining_arena_name: row.get("mining_arena_name")?,
         status,
+        submitted_by: row.get("submitted_by")?,
         submitted_by_subject: row.get("submitted_by_subject")?,
         title: row.get("title")?,
         topic: row.get("topic")?,
@@ -380,29 +583,507 @@ fn decode_proposal_row(row: &Row<'_>) -> rusqlite::Result<StoredProposalRow> {
         max_total_output_tokens: row.get("max_total_output_tokens")?,
         requested_model_id: row.get("requested_model_id")?,
         approved_model_id: row.get("approved_model_id")?,
+        reasoning_effort: row.get("reasoning_effort")?,
+        temperature: row.get("temperature")?,
+        batch_size: row
+            .get::<_, Option<i64>>("batch_size")?
+            .and_then(|v| usize::try_from(v).ok()),
+        model_explicit: row.get::<_, i64>("model_explicit")? != 0,
         job_id,
         task_id: row.get("task_id")?,
+        job_config_toml: row.get("job_config_toml")?,
+        job_reasoning_effort: row.get("job_reasoning_effort")?,
+        job_pricing_model: row.get("job_pricing_model")?,
         reviewer_subject: row.get("reviewer_subject")?,
         review_note: row.get("review_note")?,
         reviewed_at: row.get("reviewed_at")?,
         created_at: row.get("created_at")?,
         updated_at: row.get("updated_at")?,
         job_progress,
-    };
-    Ok(StoredProposalRow {
-        submitted_by: row.get("submitted_by")?,
-        record,
     })
 }
 
-fn load_proposal_in(conn: &Connection, id: i64) -> Result<StoredProposalRow> {
+fn sha256_json(value: &serde_json::Value) -> String {
+    let digest = Sha256::digest(value.to_string().as_bytes());
+    format!("{digest:x}")
+}
+
+struct HashSynthesizedInput<'a> {
+    arena: &'a MiningArenaRecord,
+    model: &'a crate::LlmModelRecord,
+    synth: &'a SynthesizedProposalConfig,
+    defaults_window_secs: u64,
+    max_total_cost: Option<Decimal>,
+    job_max_total_cost: Option<Decimal>,
+    max_total_output_tokens: Option<u64>,
+    model_available: bool,
+}
+
+fn hash_synthesized_config(input: HashSynthesizedInput<'_>) -> String {
+    sha256_json(&serde_json::json!({
+        "arena_id": input.arena.id,
+        "arena_status": input.arena.status,
+        "model_id": input.model.id,
+        "provider_id": &input.model.provider_id,
+        "api_model": &input.model.api_model,
+        "currency": &input.model.schedule.currency,
+        "supports_temperature": input.model.supports_temperature,
+        "supports_json_object": input.model.supports_json_object,
+        "model_available": input.model_available,
+        "window_secs": input.defaults_window_secs,
+        "max_total_cost": input.max_total_cost.map(|d| d.normalize().to_string()),
+        "job_max_total_cost": input.job_max_total_cost.map(|d| d.normalize().to_string()),
+        "max_total_output_tokens": input.max_total_output_tokens,
+        "reasoning_effort": input.synth.reasoning_effort.as_deref(),
+        "config_toml": &input.synth.snapshot_toml,
+    }))
+}
+
+struct ProposalHydrationCtx<'a> {
+    conn: &'a Connection,
+    defaults: crate::MiningDefaults,
+    site_defaults: SiteLlmDefaults,
+    usd_to_cny: Decimal,
+    configured_providers: Option<&'a HashSet<String>>,
+    fallback_model: Option<crate::LlmModelRecord>,
+    arenas: HashMap<i64, Option<MiningArenaRecord>>,
+    models: HashMap<i64, Option<crate::LlmModelRecord>>,
+    provider_names: HashMap<String, String>,
+}
+
+impl<'a> ProposalHydrationCtx<'a> {
+    fn new(
+        conn: &'a Connection,
+        fallback_usd_to_cny: Decimal,
+        configured_providers: Option<&'a HashSet<String>>,
+    ) -> Result<Self> {
+        let defaults = Store::mining_defaults_in(conn)?;
+        let site_defaults = SiteLlmDefaults::from_defaults(&defaults);
+        let usd_to_cny = Store::effective_usd_to_cny_in(conn, fallback_usd_to_cny);
+        let fallback_model = configured_providers
+            .and_then(|set| Store::find_default_available_model_in(conn, set).ok())
+            .or_else(|| Store::find_default_model_in(conn).ok());
+        Ok(Self {
+            conn,
+            defaults,
+            site_defaults,
+            usd_to_cny,
+            configured_providers,
+            fallback_model,
+            arenas: HashMap::new(),
+            models: HashMap::new(),
+            provider_names: HashMap::new(),
+        })
+    }
+
+    fn arena(&mut self, arena_id: i64) -> Option<MiningArenaRecord> {
+        self.arenas
+            .entry(arena_id)
+            .or_insert_with(|| {
+                FactorService::resolve_mining_arena_in(self.conn, &arena_id.to_string()).ok()
+            })
+            .clone()
+    }
+
+    fn model(&mut self, model_id: i64) -> Option<crate::LlmModelRecord> {
+        self.models
+            .entry(model_id)
+            .or_insert_with(|| Store::find_model_in(self.conn, model_id).ok())
+            .clone()
+    }
+
+    fn provider_name(&mut self, provider_id: &str) -> String {
+        if let Some(name) = self.provider_names.get(provider_id) {
+            return name.clone();
+        }
+        let name = Store::find_provider_name_in(self.conn, provider_id)
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| provider_id.to_owned());
+        self.provider_names
+            .insert(provider_id.to_owned(), name.clone());
+        name
+    }
+
+    fn hydrate(&mut self, raw: RawProposalRow) -> StoredProposalRow {
+        let req_model = raw.requested_model_id.and_then(|id| self.model(id));
+        let app_model = raw.approved_model_id.and_then(|id| self.model(id));
+        let legacy_fallback = if raw.requested_model_id.is_none()
+            && !raw.model_explicit
+            && raw.status == LlmMiningProposalStatus::Pending
+        {
+            self.fallback_model.clone()
+        } else {
+            None
+        };
+        let display_req_model = req_model.as_ref().or(legacy_fallback.as_ref());
+        let requested_provider_name = display_req_model.map(|m| self.provider_name(&m.provider_id));
+        let requested_model_display_name = display_req_model.map(|m| m.display_name.clone());
+        let requested_model_api_name = display_req_model.map(|m| m.api_model.clone());
+        let approved_model_display_name = app_model
+            .as_ref()
+            .map(|m| m.display_name.clone())
+            .or_else(|| {
+                if raw.job_id.is_some() {
+                    clean_opt_text(raw.job_pricing_model.as_deref())
+                } else {
+                    None
+                }
+            });
+
+        // Approved (or approved-then-cancelled) proposals echo strictly from persisted jobs.config_toml.
+        let approved_job_cfg = raw
+            .job_id
+            .and(raw.job_config_toml.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|toml_str| {
+                qsuite_mining::MineConfig::deserialize_toml(toml_str)
+                    .ok()
+                    .map(|cfg| (toml_str.to_owned(), cfg))
+            });
+
+        if let Some((job_toml, job_cfg)) = approved_job_cfg {
+            let supports_temp = app_model
+                .as_ref()
+                .or(req_model.as_ref())
+                .is_none_or(|m| m.supports_temperature);
+            let eff_effort = clean_opt_text(raw.job_reasoning_effort.as_deref())
+                .or_else(|| clean_opt_text(job_cfg.llm.reasoning_effort.as_deref()));
+            let eff_temp = if supports_temp {
+                job_cfg.llm.temperature
+            } else {
+                None
+            };
+            let eff_batch = job_cfg.llm.batch_size;
+            let eff_rounds = job_cfg.budget.max_rounds;
+            let eff_nodes = Some(job_cfg.complexity_gate.max_ast_nodes);
+            let eff_depth = Some(job_cfg.complexity_gate.max_ast_depth);
+            let eff_turnover = job_cfg.quality_gate.max_two_sided_turnover;
+            let model_available = if raw.status == LlmMiningProposalStatus::Approved {
+                true
+            } else {
+                req_model.as_ref().is_some_and(|m| {
+                    self.configured_providers
+                        .is_none_or(|set| set.contains(&m.provider_id))
+                })
+            };
+            let effective_config_hash = sha256_json(&serde_json::json!({
+                "status": raw.status.as_str(),
+                "approved_model_id": raw.approved_model_id,
+                "max_total_cost": raw.max_total_cost.map(|d| d.normalize().to_string()),
+                "max_total_output_tokens": raw.max_total_output_tokens,
+                "reasoning_effort": eff_effort.as_deref(),
+                "config_toml": job_toml,
+            }));
+            return StoredProposalRow {
+                submitted_by: raw.submitted_by,
+                record: LlmMiningProposalRecord {
+                    id: raw.id,
+                    mining_arena_id: raw.mining_arena_id,
+                    mining_arena_name: raw.mining_arena_name,
+                    status: raw.status,
+                    submitted_by_subject: raw.submitted_by_subject,
+                    title: raw.title,
+                    topic: raw.topic,
+                    preferred_field_groups: raw.preferred_field_groups,
+                    guidance_notes: raw.guidance_notes,
+                    max_two_sided_turnover: raw.max_two_sided_turnover,
+                    max_ast_nodes: raw.max_ast_nodes,
+                    max_ast_depth: raw.max_ast_depth,
+                    max_candidates: raw.max_candidates,
+                    max_rounds: Some(eff_rounds),
+                    max_total_cost: raw.max_total_cost,
+                    max_total_output_tokens: raw.max_total_output_tokens,
+                    requested_model_id: raw.requested_model_id,
+                    requested_model_display_name,
+                    requested_provider_name,
+                    requested_model_api_name,
+                    approved_model_id: raw.approved_model_id,
+                    approved_model_display_name,
+                    reasoning_effort: raw.reasoning_effort,
+                    temperature: raw.temperature,
+                    batch_size: raw.batch_size,
+                    effective_reasoning_effort: eff_effort,
+                    effective_temperature: eff_temp,
+                    effective_batch_size: eff_batch,
+                    effective_max_rounds: eff_rounds,
+                    effective_max_two_sided_turnover: eff_turnover,
+                    effective_max_ast_nodes: eff_nodes,
+                    effective_max_ast_depth: eff_depth,
+                    model_available,
+                    model_unavailable_reason: None,
+                    effective_config_hash,
+                    job_id: raw.job_id,
+                    task_id: raw.task_id,
+                    reviewer_subject: raw.reviewer_subject,
+                    review_note: raw.review_note,
+                    reviewed_at: raw.reviewed_at,
+                    created_at: raw.created_at,
+                    updated_at: raw.updated_at,
+                    job_progress: raw.job_progress,
+                },
+            };
+        }
+
+        // Pending / rejected / cancelled without linked job: evaluate availability and synthesize
+        // the exact execution MineConfig so display fields & effective_config_hash are 100% unified.
+        let (mut model_available, mut model_unavailable_reason) = match raw.status {
+            LlmMiningProposalStatus::Pending => {
+                if raw.requested_model_id.is_some() {
+                    match req_model.as_ref() {
+                        None => (
+                            false,
+                            Some(
+                                "所选执行模型已不存在，请驳回后由研究侧重新选择可用模型提交".into(),
+                            ),
+                        ),
+                        Some(m)
+                            if self
+                                .configured_providers
+                                .is_some_and(|set| !set.contains(&m.provider_id)) =>
+                        {
+                            (
+                                false,
+                                Some(
+                                    "所选模型所属供应商凭据未配置或已清空，请先恢复凭据或驳回该申请"
+                                        .into(),
+                                ),
+                            )
+                        }
+                        Some(_) => (true, None),
+                    }
+                } else if raw.model_explicit {
+                    (
+                        false,
+                        Some("所选执行模型已被删除，请驳回后由研究侧重新选择可用模型提交".into()),
+                    )
+                } else {
+                    match legacy_fallback.as_ref() {
+                        Some(m)
+                            if self
+                                .configured_providers
+                                .is_none_or(|set| set.contains(&m.provider_id)) =>
+                        {
+                            (true, None)
+                        }
+                        _ => (
+                            false,
+                            Some(
+                                "当前无已配置有效凭据的可用默认模型，请先配置供应商凭据或驳回该申请"
+                                    .into(),
+                            ),
+                        ),
+                    }
+                }
+            }
+            LlmMiningProposalStatus::Approved => (true, None),
+            LlmMiningProposalStatus::Rejected | LlmMiningProposalStatus::Cancelled => {
+                let avail = req_model.as_ref().is_some_and(|m| {
+                    self.configured_providers
+                        .is_none_or(|set| set.contains(&m.provider_id))
+                });
+                (avail, None)
+            }
+        };
+
+        let arena_opt = self.arena(raw.mining_arena_id);
+        let synth_result = match (arena_opt.as_ref(), display_req_model) {
+            (Some(arena), Some(model)) => Some((
+                arena,
+                model,
+                synthesize_targeted_mine_config(
+                    &self.defaults,
+                    arena,
+                    model,
+                    &raw.as_synthesis_input(),
+                ),
+            )),
+            _ => None,
+        };
+
+        let (
+            effective_reasoning_effort,
+            effective_temperature,
+            effective_batch_size,
+            effective_max_rounds,
+            effective_max_two_sided_turnover,
+            effective_max_ast_nodes,
+            effective_max_ast_depth,
+            effective_config_hash,
+        ) = match synth_result {
+            Some((arena, model, Ok(synth))) => {
+                let job_max_total_cost = raw.max_total_cost.and_then(|usd| {
+                    cost_usd_to_currency(usd, &model.schedule.currency, self.usd_to_cny).ok()
+                });
+                let eff_temp = if model.supports_temperature {
+                    synth.parsed.llm.temperature
+                } else {
+                    None
+                };
+                let hash = hash_synthesized_config(HashSynthesizedInput {
+                    arena,
+                    model,
+                    synth: &synth,
+                    defaults_window_secs: self.defaults.window_secs,
+                    max_total_cost: raw.max_total_cost,
+                    job_max_total_cost,
+                    max_total_output_tokens: raw.max_total_output_tokens,
+                    model_available,
+                });
+                (
+                    synth.reasoning_effort,
+                    eff_temp,
+                    synth.effective_batch_size,
+                    synth.effective_max_rounds,
+                    synth.parsed.quality_gate.max_two_sided_turnover,
+                    Some(synth.parsed.complexity_gate.max_ast_nodes),
+                    Some(synth.parsed.complexity_gate.max_ast_depth),
+                    hash,
+                )
+            }
+            Some((_arena, model, Err(err))) => {
+                if raw.status == LlmMiningProposalStatus::Pending && model_available {
+                    model_available = false;
+                    model_unavailable_reason = Some(sanitize_public_text(&err.to_string()));
+                }
+                let eff_effort = raw
+                    .reasoning_effort
+                    .clone()
+                    .or_else(|| clean_opt_text(model.default_reasoning_effort.as_deref()));
+                let eff_temp = if model.supports_temperature {
+                    raw.temperature
+                        .or(model.default_temperature)
+                        .or(self.site_defaults.temperature)
+                } else {
+                    None
+                };
+                let eff_batch = raw
+                    .batch_size
+                    .or(model.default_batch_size.map(|v| v as usize))
+                    .unwrap_or(self.site_defaults.batch_size);
+                let eff_rounds = raw.max_rounds.unwrap_or_else(|| {
+                    raw.max_candidates
+                        .div_ceil(eff_batch.max(1))
+                        .saturating_add(2)
+                });
+                let hash = sha256_json(&serde_json::json!({
+                    "mining_arena_id": raw.mining_arena_id,
+                    "model_id": model.id,
+                    "model_available": model_available,
+                    "synth_error": sanitize_public_text(&err.to_string()),
+                }));
+                (
+                    eff_effort,
+                    eff_temp,
+                    eff_batch,
+                    eff_rounds,
+                    raw.max_two_sided_turnover,
+                    raw.max_ast_nodes,
+                    raw.max_ast_depth,
+                    hash,
+                )
+            }
+            None => {
+                let eff_effort = raw.reasoning_effort.clone();
+                let eff_temp = raw.temperature.or(self.site_defaults.temperature);
+                let eff_batch = raw.batch_size.unwrap_or(self.site_defaults.batch_size);
+                let eff_rounds = raw.max_rounds.unwrap_or_else(|| {
+                    raw.max_candidates
+                        .div_ceil(eff_batch.max(1))
+                        .saturating_add(2)
+                });
+                let hash = sha256_json(&serde_json::json!({
+                    "mining_arena_id": raw.mining_arena_id,
+                    "requested_model_id": raw.requested_model_id,
+                    "model_available": model_available,
+                    "effective_batch_size": eff_batch,
+                    "effective_max_rounds": eff_rounds,
+                    "max_candidates": raw.max_candidates,
+                }));
+                (
+                    eff_effort,
+                    eff_temp,
+                    eff_batch,
+                    eff_rounds,
+                    raw.max_two_sided_turnover,
+                    raw.max_ast_nodes,
+                    raw.max_ast_depth,
+                    hash,
+                )
+            }
+        };
+
+        StoredProposalRow {
+            submitted_by: raw.submitted_by,
+            record: LlmMiningProposalRecord {
+                id: raw.id,
+                mining_arena_id: raw.mining_arena_id,
+                mining_arena_name: raw.mining_arena_name,
+                status: raw.status,
+                submitted_by_subject: raw.submitted_by_subject,
+                title: raw.title,
+                topic: raw.topic,
+                preferred_field_groups: raw.preferred_field_groups,
+                guidance_notes: raw.guidance_notes,
+                max_two_sided_turnover: raw.max_two_sided_turnover,
+                max_ast_nodes: raw.max_ast_nodes,
+                max_ast_depth: raw.max_ast_depth,
+                max_candidates: raw.max_candidates,
+                max_rounds: raw.max_rounds,
+                max_total_cost: raw.max_total_cost,
+                max_total_output_tokens: raw.max_total_output_tokens,
+                requested_model_id: raw.requested_model_id,
+                requested_model_display_name,
+                requested_provider_name,
+                requested_model_api_name,
+                approved_model_id: raw.approved_model_id,
+                approved_model_display_name,
+                reasoning_effort: raw.reasoning_effort,
+                temperature: raw.temperature,
+                batch_size: raw.batch_size,
+                effective_reasoning_effort,
+                effective_temperature,
+                effective_batch_size,
+                effective_max_rounds,
+                effective_max_two_sided_turnover,
+                effective_max_ast_nodes,
+                effective_max_ast_depth,
+                model_available,
+                model_unavailable_reason,
+                effective_config_hash,
+                job_id: raw.job_id,
+                task_id: raw.task_id,
+                reviewer_subject: raw.reviewer_subject,
+                review_note: raw.review_note,
+                reviewed_at: raw.reviewed_at,
+                created_at: raw.created_at,
+                updated_at: raw.updated_at,
+                job_progress: raw.job_progress,
+            },
+        }
+    }
+}
+
+fn load_raw_proposal_in(conn: &Connection, id: i64) -> Result<RawProposalRow> {
     conn.query_row(
         &format!("{PROPOSAL_SELECT} WHERE p.id = ?1"),
         [id],
-        decode_proposal_row,
+        decode_raw_proposal_row,
     )
     .optional()?
     .ok_or(JobsError::NotFound("llm_mining_proposal"))
+}
+
+fn load_proposal_in(
+    conn: &Connection,
+    id: i64,
+    fallback_usd_to_cny: Decimal,
+    configured_providers: Option<&HashSet<String>>,
+) -> Result<StoredProposalRow> {
+    let raw = load_raw_proposal_in(conn, id)?;
+    let mut ctx = ProposalHydrationCtx::new(conn, fallback_usd_to_cny, configured_providers)?;
+    Ok(ctx.hydrate(raw))
 }
 
 fn check_proposal_visibility(actor: &TaskActor, row: &StoredProposalRow) -> Result<()> {
@@ -444,11 +1125,12 @@ fn cost_usd_to_currency(
 
 fn synthesize_targeted_mine_config(
     defaults: &crate::MiningDefaults,
-    arena: &qsuite_factor_service::MiningArenaRecord,
+    arena: &MiningArenaRecord,
     model: &crate::LlmModelRecord,
-    proposal: &LlmMiningProposalRecord,
-    approve: &ApproveLlmMiningProposalInput,
-) -> Result<(String, Option<String>, usize)> {
+    proposal: &ProposalSynthesisInput<'_>,
+) -> Result<SynthesizedProposalConfig> {
+    validate_model_params(model, proposal.reasoning_effort, proposal.temperature)?;
+
     let mut table = toml::Table::new();
     {
         let llm = table
@@ -456,26 +1138,33 @@ fn synthesize_targeted_mine_config(
             .or_insert_with(|| toml::Value::Table(toml::Table::new()))
             .as_table_mut()
             .expect("inserted llm table");
-        if let Some(effort) = &model.default_reasoning_effort {
-            llm.entry("reasoning_effort")
-                .or_insert_with(|| toml::Value::String(effort.clone()));
+        // Precedence: proposal explicit/snapshotted -> model default_* -> MiningDefaults::fill_missing
+        if let Some(effort) = proposal
+            .reasoning_effort
+            .or(model.default_reasoning_effort.as_deref())
+        {
+            llm.insert(
+                "reasoning_effort".into(),
+                toml::Value::String(effort.to_owned()),
+            );
         }
-        if let Some(value) = model.default_temperature {
-            llm.entry("temperature")
-                .or_insert(toml::Value::Float(value));
+        if let Some(temp) = proposal.temperature.or(model.default_temperature) {
+            llm.insert("temperature".into(), toml::Value::Float(temp));
+        }
+        if let Some(batch_size) = proposal
+            .batch_size
+            .or(model.default_batch_size.map(|v| v as usize))
+        {
+            llm.insert("batch_size".into(), toml::Value::Integer(batch_size as i64));
         }
         for (key, value) in [
             ("max_tokens", model.default_max_tokens),
-            ("batch_size", model.default_batch_size),
             ("timeout_secs", model.timeout_secs),
             ("max_retries", model.max_retries),
         ] {
             if let Some(value) = value {
                 llm.entry(key).or_insert(toml::Value::Integer(value.into()));
             }
-        }
-        if let Some(batch_size) = approve.batch_size {
-            llm.insert("batch_size".into(), toml::Value::Integer(batch_size as i64));
         }
         if let Some(toml::Value::String(value)) = llm.get_mut("reasoning_effort") {
             if value.trim().is_empty() {
@@ -583,9 +1272,9 @@ fn synthesize_targeted_mine_config(
     // Soft-guidance prompt brief injected into [llm].extra_prompt
     let brief = format_targeted_research_brief_for_market(
         market,
-        &proposal.topic,
-        &proposal.preferred_field_groups,
-        proposal.guidance_notes.as_deref(),
+        proposal.topic,
+        proposal.preferred_field_groups,
+        proposal.guidance_notes,
         proposal
             .max_two_sided_turnover
             .map(|_| effective_turnover.unwrap_or(1.20)),
@@ -613,16 +1302,13 @@ fn synthesize_targeted_mine_config(
         eval.insert("exec_price".into(), arena.exec_price.clone().into());
     }
 
-    // Hard cap [budget]: max_candidates + max_rounds
-    let effective_max_candidates = approve.max_candidates.unwrap_or(proposal.max_candidates);
-    let effective_max_rounds = approve
-        .max_rounds
-        .or(proposal.max_rounds)
-        .unwrap_or_else(|| {
-            effective_max_candidates
-                .div_ceil(effective_batch_size)
-                .saturating_add(2)
-        });
+    // Hard cap [budget]: max_candidates + max_rounds (locked to proposal)
+    let effective_max_candidates = proposal.max_candidates;
+    let effective_max_rounds = proposal.max_rounds.unwrap_or_else(|| {
+        effective_max_candidates
+            .div_ceil(effective_batch_size)
+            .saturating_add(2)
+    });
     {
         let budget = table
             .entry("budget")
@@ -643,17 +1329,179 @@ fn synthesize_targeted_mine_config(
         .as_table()
         .and_then(reasoning_effort)
         .map(str::to_owned);
-    let snapshot = toml::to_string(&table)
+    let snapshot_toml = toml::to_string(&table)
         .map_err(|_| JobsError::Invalid("could not encode targeted mining TOML".into()))?;
-    let parsed = qsuite_mining::MineConfig::deserialize_toml(&snapshot)
+    let parsed = qsuite_mining::MineConfig::deserialize_toml(&snapshot_toml)
         .map_err(|e| JobsError::Invalid(e.to_string()))?;
     parsed
         .validate_parameters_for_market(market)
         .map_err(|e| JobsError::Invalid(e.to_string()))?;
-    Ok((snapshot, effort, effective_max_candidates))
+    Ok(SynthesizedProposalConfig {
+        snapshot_toml,
+        parsed,
+        reasoning_effort: effort,
+        effective_batch_size,
+        effective_max_rounds,
+    })
+}
+
+struct LaunchProposalCtx<'a> {
+    defaults: &'a crate::MiningDefaults,
+    usd_to_cny: Decimal,
+    fallback_usd_to_cny: Decimal,
+    configured_providers: &'a HashSet<String>,
+    arena: &'a qsuite_factor_service::MiningArenaRecord,
+    model: &'a crate::LlmModelRecord,
+    raw: &'a RawProposalRow,
+    expected_config_hash: Option<&'a str>,
+    reviewer_subject: &'a str,
+    review_note: Option<&'a str>,
+}
+
+fn launch_proposal_in(
+    tx: &rusqlite::Transaction<'_>,
+    ctx: LaunchProposalCtx<'_>,
+) -> Result<LlmMiningProposalRecord> {
+    let synth = synthesize_targeted_mine_config(
+        ctx.defaults,
+        ctx.arena,
+        ctx.model,
+        &ctx.raw.as_synthesis_input(),
+    )?;
+    let job_max_total_cost = ctx
+        .raw
+        .max_total_cost
+        .map(|usd| cost_usd_to_currency(usd, &ctx.model.schedule.currency, ctx.usd_to_cny))
+        .transpose()?;
+
+    // Only after model + credentials + execution config are verified valid, check the
+    // optimistic lock hash computed from the exact final execution config.
+    if let Some(expected) = ctx.expected_config_hash {
+        let current_hash = hash_synthesized_config(HashSynthesizedInput {
+            arena: ctx.arena,
+            model: ctx.model,
+            synth: &synth,
+            defaults_window_secs: ctx.defaults.window_secs,
+            max_total_cost: ctx.raw.max_total_cost,
+            job_max_total_cost,
+            max_total_output_tokens: ctx.raw.max_total_output_tokens,
+            model_available: true,
+        });
+        if expected != current_hash {
+            return Err(JobsError::Conflict(
+                "proposal effective configuration has changed since review; refresh and re-confirm"
+                    .into(),
+            ));
+        }
+    }
+
+    let title = ctx
+        .raw
+        .title
+        .clone()
+        .unwrap_or_else(|| format!("定向挖掘: {}", ctx.raw.topic));
+    let submit_req = SubmitMiningJobRequest {
+        mining_arena_id: ctx.arena.id,
+        model_id: ctx.model.id,
+        title: Some(title),
+        config_toml: None,
+        config_path: None,
+        extra_prompt: None,
+        cost_policy: CostPolicy {
+            max_cost_per_factor: None,
+            window_secs: ctx.defaults.window_secs,
+            max_total_cost: job_max_total_cost,
+            max_total_output_tokens: ctx.raw.max_total_output_tokens,
+        },
+    };
+    let job = Store::submit_in(
+        tx,
+        &submit_req,
+        &synth.snapshot_toml,
+        synth.reasoning_effort.as_deref(),
+        ctx.raw.submitted_by.as_deref(),
+        Some(1),
+    )?;
+    let stamp = timestamp(Utc::now());
+    tx.execute(
+        "UPDATE llm_mining_proposals
+         SET status = 'approved',
+             approved_model_id = ?2,
+             job_id = ?3,
+             task_id = ?4,
+             reviewer_subject = ?5,
+             review_note = ?6,
+             reviewed_at = ?7,
+             updated_at = ?7
+         WHERE id = ?1",
+        params![
+            ctx.raw.id,
+            ctx.model.id,
+            job.id,
+            job.id.to_string(),
+            ctx.reviewer_subject,
+            ctx.review_note,
+            &stamp,
+        ],
+    )?;
+    Ok(load_proposal_in(
+        tx,
+        ctx.raw.id,
+        ctx.fallback_usd_to_cny,
+        Some(ctx.configured_providers),
+    )?
+    .record)
 }
 
 impl JobManager {
+    pub fn list_available_llm_models(&self) -> Result<Vec<PublicLlmModelOption>> {
+        let providers: HashMap<String, (String, bool)> = self
+            .list_providers_with_key_status()?
+            .into_iter()
+            .filter(|p| p.api_key_configured)
+            .map(|p| {
+                let requires_approval = p.provider.input.requires_approval.unwrap_or(true);
+                (
+                    p.provider.input.id,
+                    (p.provider.input.name, requires_approval),
+                )
+            })
+            .collect();
+        let configured_ids: HashSet<String> = providers.keys().cloned().collect();
+        let default_id =
+            Store::find_default_available_model_in(&self.db_pool().read(), &configured_ids)
+                .ok()
+                .map(|m| m.id);
+        let models = self.store().list_models()?;
+        Ok(models
+            .into_iter()
+            .filter_map(|model| {
+                let (provider_name, requires_approval) = providers.get(&model.provider_id)?.clone();
+                let rates = &model.schedule.default_tier;
+                Some(PublicLlmModelOption {
+                    id: model.id,
+                    provider_id: model.provider_id.clone(),
+                    provider_name,
+                    api_model: model.api_model.clone(),
+                    display_name: model.display_name.clone(),
+                    is_default: default_id == Some(model.id),
+                    requires_approval,
+                    supports_temperature: model.supports_temperature,
+                    default_temperature: model.default_temperature,
+                    reasoning_efforts: model.reasoning_efforts.clone(),
+                    default_reasoning_effort: model.default_reasoning_effort.clone(),
+                    default_batch_size: model.default_batch_size,
+                    currency: model.schedule.currency.clone(),
+                    reference_rates: PublicLlmReferenceRates {
+                        input_cache_hit_per_1m: rates.input_cache_hit_per_1m,
+                        input_cache_miss_per_1m: rates.input_cache_miss_per_1m,
+                        output_per_1m: rates.output_per_1m,
+                    },
+                })
+            })
+            .collect())
+    }
+
     pub fn create_llm_mining_proposal(
         &self,
         actor: &TaskActor,
@@ -669,6 +1517,17 @@ impl JobManager {
         let topic = input.topic.trim().to_owned();
         if topic.is_empty() {
             return Err(JobsError::Invalid("topic must not be blank".into()));
+        }
+        let Some(model_id) = input.requested_model_id else {
+            return Err(JobsError::Invalid(
+                "requested_model_id is required; query GET /api/capabilities for available models"
+                    .into(),
+            ));
+        };
+        if model_id <= 0 {
+            return Err(JobsError::Invalid(
+                "requested_model_id must be positive".into(),
+            ));
         }
         let title = clean_opt_text(input.title.as_deref());
         let guidance_notes = clean_opt_text(input.guidance_notes.as_deref());
@@ -691,20 +1550,20 @@ impl JobManager {
                 "max_total_output_tokens must be >= 1".into(),
             ));
         }
-        if input.requested_model_id.is_some_and(|id| id <= 0) {
-            return Err(JobsError::Invalid(
-                "requested_model_id must be positive".into(),
-            ));
-        }
+        let reasoning_effort = clean_opt_text(input.reasoning_effort.as_deref());
+        let temperature = validate_temperature(input.temperature)?;
+        let batch_size = validate_batch_size(input.batch_size)?;
         let groups_json = if preferred_groups.is_empty() {
             None
         } else {
             Some(serde_json::to_string(&preferred_groups)?)
         };
+        let this = self.clone();
+        let fallback_usd_to_cny = self.inner.cfg.usd_to_cny;
         let submitted_by = actor.submitted_by().map(str::to_owned);
         let subject = subject.trim().to_owned();
         let arena_target = arena_target.to_owned();
-        self.db_pool().write_tx(move |tx| {
+        let (record, auto_launched) = self.db_pool().write_tx(move |tx| {
             let arena = FactorService::resolve_mining_arena_in(tx, &arena_target)?;
             if arena.status != MiningArenaStatus::Active {
                 return Err(JobsError::Conflict(format!(
@@ -712,9 +1571,49 @@ impl JobManager {
                     arena.name
                 )));
             }
-            if let Some(model_id) = input.requested_model_id {
-                Store::find_model_in(tx, model_id)?;
-            }
+            // Re-verify model + provider credentials AFTER acquiring SQLite write lock (zero TOCTOU).
+            let (model, provider) = match Store::find_model_in(tx, model_id) {
+                Ok(m) => {
+                    let provider = Store::find_provider_in(tx, &m.provider_id)?;
+                    if !this.provider_credentials_ready(&provider)? {
+                        return Err(JobsError::Invalid(format!(
+                            "requested model_id {model_id} is unavailable; query GET /api/capabilities for available models"
+                        )));
+                    }
+                    (m, provider)
+                }
+                Err(JobsError::NotFound(_)) => {
+                    return Err(JobsError::Invalid(format!(
+                        "requested model_id {model_id} is unavailable; query GET /api/capabilities for available models"
+                    )));
+                }
+                Err(e) => return Err(e),
+            };
+            validate_model_params(&model, reasoning_effort.as_deref(), temperature)?;
+
+            // Freeze effective execution parameters at proposal creation time so later model/site
+            // default edits cannot silently alter pending proposals.
+            let defaults = Store::mining_defaults_in(tx)?;
+            let usd_to_cny = Store::effective_usd_to_cny_in(tx, fallback_usd_to_cny);
+            let site_defaults = SiteLlmDefaults::from_defaults(&defaults);
+            let frozen_effort = reasoning_effort
+                .or_else(|| clean_opt_text(model.default_reasoning_effort.as_deref()));
+            let frozen_temp = if model.supports_temperature {
+                temperature
+                    .or(model.default_temperature)
+                    .or(site_defaults.temperature)
+            } else {
+                None
+            };
+            let frozen_batch_size = batch_size
+                .or(model.default_batch_size.map(|v| v as usize))
+                .unwrap_or(site_defaults.batch_size);
+            let frozen_max_rounds = input.max_rounds.unwrap_or_else(|| {
+                max_candidates
+                    .div_ceil(frozen_batch_size.max(1))
+                    .saturating_add(2)
+            });
+
             let stamp = timestamp(Utc::now());
             tx.execute(
                 "INSERT INTO llm_mining_proposals(
@@ -722,8 +1621,9 @@ impl JobManager {
                     title, topic, preferred_field_groups_json, guidance_notes,
                     max_two_sided_turnover, max_ast_nodes, max_ast_depth,
                     max_candidates, max_rounds, max_total_cost, max_total_output_tokens,
-                    requested_model_id, created_at, updated_at
-                 ) VALUES (?1, 'pending', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?16)",
+                    requested_model_id, reasoning_effort, temperature, batch_size, model_explicit,
+                    created_at, updated_at
+                 ) VALUES (?1, 'pending', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, 1, ?19, ?19)",
                 params![
                     arena.id,
                     submitted_by,
@@ -736,16 +1636,49 @@ impl JobManager {
                     input.max_ast_nodes.map(|v| v as i64),
                     input.max_ast_depth.map(|v| v as i64),
                     max_candidates as i64,
-                    input.max_rounds.map(|v| v as i64),
+                    frozen_max_rounds as i64,
                     max_total_cost.map(|d| d.to_string()),
                     input.max_total_output_tokens,
-                    input.requested_model_id,
+                    model_id,
+                    frozen_effort,
+                    frozen_temp,
+                    frozen_batch_size as i64,
                     &stamp,
                 ],
             )?;
             let id = tx.last_insert_rowid();
-            Ok(load_proposal_in(tx, id)?.record)
-        })
+            let configured_providers = this.configured_provider_ids_in(tx)?;
+            if provider.requires_approval == Some(false) {
+                let raw = load_raw_proposal_in(tx, id)?;
+                let approved = launch_proposal_in(
+                    tx,
+                    LaunchProposalCtx {
+                        defaults: &defaults,
+                        usd_to_cny,
+                        fallback_usd_to_cny,
+                        configured_providers: &configured_providers,
+                        arena: &arena,
+                        model: &model,
+                        raw: &raw,
+                        expected_config_hash: None,
+                        reviewer_subject: "auto",
+                        review_note: Some("auto-approved"),
+                    },
+                )?;
+                Ok((approved, true))
+            } else {
+                Ok((
+                    load_proposal_in(tx, id, fallback_usd_to_cny, Some(&configured_providers))?
+                        .record,
+                    false,
+                ))
+            }
+        })?;
+        if auto_launched {
+            self.inner.wake.notify_one();
+            self.inner.autoscaler.wake.notify_one();
+        }
+        Ok(record)
     }
 
     pub fn list_llm_mining_proposals(
@@ -758,6 +1691,7 @@ impl JobManager {
         }
         let conn = self.db_pool().read();
         let tx = conn.unchecked_transaction()?;
+        let configured_providers = self.configured_provider_ids_in(&tx)?;
         let arena_id = match query
             .arena
             .as_deref()
@@ -772,29 +1706,37 @@ impl JobManager {
             TaskActor::Admin | TaskActor::ReadOnly => None,
         };
         let status_filter = query.status.map(|s| s.as_str());
-        let mut stmt = tx.prepare(&format!(
-            "{PROPOSAL_SELECT}
-             WHERE (?1 IS NULL OR p.status = ?1)
-               AND (?2 IS NULL OR p.mining_arena_id = ?2)
-               AND (?3 IS NULL OR p.submitted_by = ?3)
-             ORDER BY p.created_at DESC, p.id DESC
-             LIMIT ?4 OFFSET ?5"
-        ))?;
-        let rows = stmt.query_map(
-            params![
-                status_filter,
-                arena_id,
-                owner_filter,
-                query.limit as i64,
-                query.offset as i64,
-            ],
-            decode_proposal_row,
-        )?;
-        let mut out = Vec::new();
-        for row in rows {
-            out.push(row?.record);
-        }
-        Ok(out)
+        let raw_rows: Vec<RawProposalRow> = {
+            let mut stmt = tx.prepare(&format!(
+                "{PROPOSAL_SELECT}
+                 WHERE (?1 IS NULL OR p.status = ?1)
+                   AND (?2 IS NULL OR p.mining_arena_id = ?2)
+                   AND (?3 IS NULL OR p.submitted_by = ?3)
+                 ORDER BY p.created_at DESC, p.id DESC
+                 LIMIT ?4 OFFSET ?5"
+            ))?;
+            let mapped = stmt.query_map(
+                params![
+                    status_filter,
+                    arena_id,
+                    owner_filter,
+                    query.limit as i64,
+                    query.offset as i64,
+                ],
+                decode_raw_proposal_row,
+            )?;
+            let mut rows = Vec::new();
+            for r in mapped {
+                rows.push(r?);
+            }
+            rows
+        };
+        let mut ctx =
+            ProposalHydrationCtx::new(&tx, self.inner.cfg.usd_to_cny, Some(&configured_providers))?;
+        Ok(raw_rows
+            .into_iter()
+            .map(|r| ctx.hydrate(r).record)
+            .collect())
     }
 
     pub fn get_llm_mining_proposal(
@@ -803,7 +1745,13 @@ impl JobManager {
         proposal_id: i64,
     ) -> Result<LlmMiningProposalRecord> {
         let conn = self.db_pool().read();
-        let row = load_proposal_in(&conn, proposal_id)?;
+        let configured_providers = self.configured_provider_ids_in(&conn)?;
+        let row = load_proposal_in(
+            &conn,
+            proposal_id,
+            self.inner.cfg.usd_to_cny,
+            Some(&configured_providers),
+        )?;
         check_proposal_visibility(actor, &row)?;
         Ok(row.record)
     }
@@ -818,10 +1766,11 @@ impl JobManager {
                 "readonly token cannot cancel llm mining proposals".into(),
             ));
         }
-        let actor = actor.clone();
-        let (record, signal_job_id) = self.db_pool().write_tx(move |tx| {
-            let row = load_proposal_in(tx, proposal_id)?;
-            check_proposal_visibility(&actor, &row)?;
+        let actor_tx = actor.clone();
+        let fallback_usd_to_cny = self.inner.cfg.usd_to_cny;
+        let (record, signal_task) = self.db_pool().write_tx(move |tx| {
+            let row = load_proposal_in(tx, proposal_id, fallback_usd_to_cny, None)?;
+            check_proposal_visibility(&actor_tx, &row)?;
             let stamp = timestamp(Utc::now());
             let mut to_signal = None;
             match row.record.status {
@@ -849,7 +1798,7 @@ impl JobManager {
                             ));
                         }
                     };
-                    if let Some(next_status) = next {
+                    let updated_task = if let Some(next_status) = next {
                         tx.execute(
                             "UPDATE tasks SET stop_reason = 'user_stopped', updated_at = ?1 WHERE task_id = ?2",
                             params![&stamp, job_id],
@@ -860,13 +1809,15 @@ impl JobManager {
                             task.state_version,
                             next_status,
                             &stamp,
-                        )?;
-                    }
+                        )?
+                    } else {
+                        task
+                    };
                     tx.execute(
                         "UPDATE llm_mining_proposals SET status = 'cancelled', updated_at = ?2 WHERE id = ?1",
                         params![proposal_id, &stamp],
                     )?;
-                    to_signal = Some(job_id);
+                    to_signal = Some(updated_task);
                 }
                 LlmMiningProposalStatus::Rejected | LlmMiningProposalStatus::Cancelled => {
                     return Err(JobsError::Conflict(format!(
@@ -875,10 +1826,17 @@ impl JobManager {
                     )));
                 }
             }
-            Ok((load_proposal_in(tx, proposal_id)?.record, to_signal))
+            Ok((
+                load_proposal_in(tx, proposal_id, fallback_usd_to_cny, None)?.record,
+                to_signal,
+            ))
         })?;
-        if let Some(job_id) = signal_job_id {
-            self.signal(job_id, ControlSignal::Cancel);
+        if let Some(task) = signal_task {
+            let finalized = self.signal_cancel_and_finalize_inactive(&task)?;
+            self.inner.wake.notify_one();
+            if finalized {
+                return self.get_llm_mining_proposal(actor, proposal_id);
+            }
         }
         Ok(record)
     }
@@ -897,8 +1855,9 @@ impl JobManager {
         }
         let reviewer = reviewer_subject.trim().to_owned();
         let review_note = clean_opt_text(input.review_note.as_deref());
+        let fallback_usd_to_cny = self.inner.cfg.usd_to_cny;
         self.db_pool().write_tx(move |tx| {
-            let row = load_proposal_in(tx, proposal_id)?;
+            let row = load_proposal_in(tx, proposal_id, fallback_usd_to_cny, None)?;
             if row.record.status != LlmMiningProposalStatus::Pending {
                 return Err(JobsError::Conflict(format!(
                     "proposal #{proposal_id} is already {}",
@@ -913,7 +1872,7 @@ impl JobManager {
                  WHERE id = ?1",
                 params![proposal_id, reviewer, review_note, &stamp],
             )?;
-            Ok(load_proposal_in(tx, proposal_id)?.record)
+            Ok(load_proposal_in(tx, proposal_id, fallback_usd_to_cny, None)?.record)
         })
     }
 
@@ -929,40 +1888,27 @@ impl JobManager {
                 "approving llm mining proposals requires admin role".into(),
             ));
         }
-        if input.model_id.is_some_and(|id| id <= 0) {
-            return Err(JobsError::Invalid("model_id must be positive".into()));
-        }
-        if input.batch_size.is_some_and(|b| !(1..=128).contains(&b)) {
-            return Err(JobsError::Invalid("batch_size must be in 1..=128".into()));
-        }
-        if let Some(n) = input.max_candidates {
-            validate_max_candidates(n)?;
-        }
-        if input.max_rounds == Some(0) {
-            return Err(JobsError::Invalid("max_rounds must be >= 1".into()));
-        }
-        validate_positive_decimal(input.max_total_cost, "max_total_cost")?;
-        if input.max_total_output_tokens == Some(0) {
-            return Err(JobsError::Invalid(
-                "max_total_output_tokens must be >= 1".into(),
-            ));
-        }
         let fallback_usd_to_cny = self.inner.cfg.usd_to_cny;
         let reviewer = reviewer_subject.trim().to_owned();
         let review_note = clean_opt_text(input.review_note.as_deref());
+        let expected_config_hash = clean_opt_text(input.expected_config_hash.as_deref());
+        let this = self.clone();
         let record = self.db_pool().write_tx(move |tx| {
+            // Re-read provider credentials, defaults, FX rate, and raw proposal inside the SQLite
+            // write transaction so concurrent key clearance or config drift cannot race approval.
+            let configured_providers = this.configured_provider_ids_in(tx)?;
             let defaults = Store::mining_defaults_in(tx)?;
             let usd_to_cny = Store::effective_usd_to_cny_in(tx, fallback_usd_to_cny);
-            let row = load_proposal_in(tx, proposal_id)?;
-            if row.record.status != LlmMiningProposalStatus::Pending {
+            let raw = load_raw_proposal_in(tx, proposal_id)?;
+            if raw.status != LlmMiningProposalStatus::Pending {
                 return Err(JobsError::Conflict(format!(
                     "proposal #{proposal_id} is already {}",
-                    row.record.status.as_str()
+                    raw.status.as_str()
                 )));
             }
             let arena = FactorService::resolve_mining_arena_in(
                 tx,
-                &row.record.mining_arena_id.to_string(),
+                &raw.mining_arena_id.to_string(),
             )?;
             if arena.status != MiningArenaStatus::Active {
                 return Err(JobsError::Conflict(format!(
@@ -970,78 +1916,54 @@ impl JobManager {
                     arena.name
                 )));
             }
-            let model = match input.model_id.or(row.record.requested_model_id) {
-                Some(model_id) => Store::find_model_in(tx, model_id)?,
-                None => Store::find_default_model_in(tx)?,
+
+            // Priority rule: 400 (missing/deleted model, unconfigured/cleared credentials, or
+            // incompatible model parameters) strictly takes precedence over 409 (config drift).
+            let model = match raw.requested_model_id {
+                Some(model_id) => {
+                    let m = match Store::find_model_in(tx, model_id) {
+                        Ok(m) => m,
+                        Err(JobsError::NotFound(_)) => {
+                            return Err(JobsError::Invalid(format!(
+                                "requested model_id {model_id} no longer exists; reject this proposal and resubmit"
+                            )));
+                        }
+                        Err(e) => return Err(e),
+                    };
+                    let provider = Store::find_provider_in(tx, &m.provider_id)?;
+                    if !this.provider_credentials_ready(&provider)? {
+                        return Err(JobsError::Invalid(format!(
+                            "requested model {} is unavailable (provider credentials not configured); reject this proposal or configure provider first",
+                            m.display_name
+                        )));
+                    }
+                    m
+                }
+                None if raw.model_explicit => {
+                    return Err(JobsError::Invalid(
+                        "requested model no longer exists; reject this proposal and resubmit"
+                            .into(),
+                    ));
+                }
+                // Legacy pre-v24 pending proposal without explicit model_id: smooth default fallback.
+                None => Store::find_default_available_model_in(tx, &configured_providers)?,
             };
-            let (snapshot, effort, effective_max_candidates) =
-                synthesize_targeted_mine_config(&defaults, &arena, &model, &row.record, &input)?;
-            let effective_cost_usd = input.max_total_cost.or(row.record.max_total_cost);
-            let job_max_total_cost = effective_cost_usd
-                .map(|usd| cost_usd_to_currency(usd, &model.schedule.currency, usd_to_cny))
-                .transpose()?;
-            let effective_tokens = input
-                .max_total_output_tokens
-                .or(row.record.max_total_output_tokens);
-            let effective_rounds = input.max_rounds.or(row.record.max_rounds);
-            let title = row
-                .record
-                .title
-                .clone()
-                .unwrap_or_else(|| format!("定向挖掘: {}", row.record.topic));
-            let submit_req = SubmitMiningJobRequest {
-                mining_arena_id: arena.id,
-                model_id: model.id,
-                title: Some(title),
-                config_toml: None,
-                config_path: None,
-                extra_prompt: None,
-                cost_policy: CostPolicy {
-                    max_cost_per_factor: None,
-                    window_secs: defaults.window_secs,
-                    max_total_cost: job_max_total_cost,
-                    max_total_output_tokens: effective_tokens,
-                },
-            };
-            let job = Store::submit_in(
+
+            launch_proposal_in(
                 tx,
-                &submit_req,
-                &snapshot,
-                effort.as_deref(),
-                row.submitted_by.as_deref(),
-                Some(1),
-            )?;
-            let stamp = timestamp(Utc::now());
-            tx.execute(
-                "UPDATE llm_mining_proposals
-                 SET status = 'approved',
-                     approved_model_id = ?2,
-                     max_candidates = ?3,
-                     max_rounds = ?4,
-                     max_total_cost = ?5,
-                     max_total_output_tokens = ?6,
-                     job_id = ?7,
-                     task_id = ?8,
-                     reviewer_subject = ?9,
-                     review_note = ?10,
-                     reviewed_at = ?11,
-                     updated_at = ?11
-                 WHERE id = ?1",
-                params![
-                    proposal_id,
-                    model.id,
-                    effective_max_candidates as i64,
-                    effective_rounds.map(|v| v as i64),
-                    effective_cost_usd.map(|d| d.to_string()),
-                    effective_tokens,
-                    job.id,
-                    job.id.to_string(),
-                    reviewer,
-                    review_note,
-                    &stamp,
-                ],
-            )?;
-            Ok(load_proposal_in(tx, proposal_id)?.record)
+                LaunchProposalCtx {
+                    defaults: &defaults,
+                    usd_to_cny,
+                    fallback_usd_to_cny,
+                    configured_providers: &configured_providers,
+                    arena: &arena,
+                    model: &model,
+                    raw: &raw,
+                    expected_config_hash: expected_config_hash.as_deref(),
+                    reviewer_subject: &reviewer,
+                    review_note: review_note.as_deref(),
+                },
+            )
         })?;
         self.inner.wake.notify_one();
         self.inner.autoscaler.wake.notify_one();

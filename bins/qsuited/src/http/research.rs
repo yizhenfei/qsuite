@@ -52,14 +52,13 @@ pub(super) async fn capabilities(
         let market_dir = manager.layout().market_dir();
         let mut data_store = build_data_store_capabilities(&market_dir);
         let mut crypto_data_store = build_crypto_data_store_capabilities(&market_dir);
-        if !principal.task_actor().is_admin() {
-            data_store.error = data_store
-                .error
-                .map(|e| qsuite_jobs::sanitize_public_text(&e));
-            crypto_data_store.error = crypto_data_store
-                .error
-                .map(|e| qsuite_jobs::sanitize_public_text(&e));
-        }
+        data_store.error = data_store
+            .error
+            .map(|e| qsuite_jobs::sanitize_public_text(&e));
+        crypto_data_store.error = crypto_data_store
+            .error
+            .map(|e| qsuite_jobs::sanitize_public_text(&e));
+        let llm_models = manager.list_available_llm_models()?;
         Ok::<_, ApiError>(Json(json!({
             "server_version": env!("CARGO_PKG_VERSION"),
             "build_id": qsuite_worker_proto::QSUITE_BUILD_ID,
@@ -69,6 +68,9 @@ pub(super) async fn capabilities(
             "crypto_data_store": crypto_data_store,
             "factor_dsl": build_factor_dsl_capabilities_for_market(market),
             "combine": build_combine_capabilities_for_market(market),
+            "llm_mining": {
+                "models": llm_models
+            },
             "strategy_sdk": {
                 "abi_version": ABI_VERSION,
                 "sdk_fingerprint": sdk_fingerprint(),
