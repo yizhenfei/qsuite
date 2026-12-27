@@ -110,14 +110,13 @@ interface PortfolioMetrics {
 export type MarketDomain = 'cn_a' | 'crypto';
 
 export interface TimeSeriesSubperiodMetric {
-  label: string;
+  index: number;
   start_time_ms: number;
   end_time_ms: number;
   bars: number;
-  total_net_return: number;
+  net_return: number;
   net_sharpe: number | null;
   max_drawdown: number;
-  daily_turnover: number;
 }
 
 export interface TimeSeriesEvalMetrics {
@@ -170,7 +169,8 @@ export interface TimeSeriesEvalReport {
   eval_config_hash: string;
   interval: string;
   instruments: string[];
-  position_mode: string;
+  position_mode: 'long_short' | 'long_only';
+  exec_price?: 'open' | 'vwap';
   fee_bps: number;
   start_time_ms: number;
   end_time_ms: number;
