@@ -797,7 +797,7 @@ fn demand(w: f64, parallelism: usize) -> SchedulerDemandSnapshot {
             single_host: false,
             host_mem_mb: Vec::new(),
             chunked: None,
-            discrete_requests: Vec::new(),
+            ordered_runs: Vec::new(),
         }],
         ..Default::default()
     }
@@ -1295,7 +1295,7 @@ fn solver_rejects_cpu_candidate_for_cuda_demand_and_respects_min_memory_mb() {
             single_host: false,
             host_mem_mb: Vec::new(),
             chunked: None,
-            discrete_requests: Vec::new(),
+            ordered_runs: Vec::new(),
         }],
         ..Default::default()
     };
@@ -1340,7 +1340,7 @@ fn solver_rejects_cpu_candidate_for_cuda_demand_and_respects_min_memory_mb() {
         single_host: false,
         host_mem_mb: Vec::new(),
         chunked: None,
-        discrete_requests: Vec::new(),
+        ordered_runs: Vec::new(),
     };
     assert!(!cpu_candidate.supports(&big_mem_demand));
     assert!(gpu_candidate.supports(&big_mem_demand));
@@ -1375,7 +1375,7 @@ fn heterogeneous_backtest_demand_never_scales_incompatible_cloud_abi() {
             single_host: false,
             host_mem_mb: Vec::new(),
             chunked: None,
-            discrete_requests: Vec::new(),
+            ordered_runs: Vec::new(),
         }],
         ..Default::default()
     };
@@ -1492,7 +1492,7 @@ fn multi_slice_shadow_planner_handles_all_six_permutations_and_isolation() {
         single_host: false,
         host_mem_mb: Vec::new(),
         chunked: None,
-        discrete_requests: Vec::new(),
+        ordered_runs: Vec::new(),
     };
     let s_gpu = DemandSlice {
         task_id: Some(2),
@@ -1512,7 +1512,7 @@ fn multi_slice_shadow_planner_handles_all_six_permutations_and_isolation() {
         single_host: false,
         host_mem_mb: Vec::new(),
         chunked: None,
-        discrete_requests: Vec::new(),
+        ordered_runs: Vec::new(),
     };
     let s_arm = DemandSlice {
         task_id: Some(3),
@@ -1532,7 +1532,7 @@ fn multi_slice_shadow_planner_handles_all_six_permutations_and_isolation() {
         single_host: false,
         host_mem_mb: Vec::new(),
         chunked: None,
-        discrete_requests: Vec::new(),
+        ordered_runs: Vec::new(),
     };
     let settings = AutoscalerRuntimeSettings {
         enabled: true,
@@ -1608,7 +1608,7 @@ fn multi_slice_shadow_planner_handles_all_six_permutations_and_isolation() {
         single_host: false,
         host_mem_mb: Vec::new(),
         chunked: None,
-        discrete_requests: Vec::new(),
+        ordered_runs: Vec::new(),
     };
     let mixed = SchedulerDemandSnapshot {
         work: vec![unsolvable, s_cpu.clone()],
@@ -1656,7 +1656,7 @@ fn mixed_serial_tail_does_not_block_parallel_backlog_scale_up() {
         single_host: false,
         host_mem_mb: Vec::new(),
         chunked: None,
-        discrete_requests: Vec::new(),
+        ordered_runs: Vec::new(),
     };
     let parallel_backlog = DemandSlice {
         task_id: Some(2),
@@ -1676,7 +1676,7 @@ fn mixed_serial_tail_does_not_block_parallel_backlog_scale_up() {
         single_host: false,
         host_mem_mb: Vec::new(),
         chunked: None,
-        discrete_requests: Vec::new(),
+        ordered_runs: Vec::new(),
     };
     let pool = [capacity(16, 0.)];
     let candidate = capacity(16, 120.);
@@ -1733,7 +1733,7 @@ fn unsolvable_gpu_slice_does_not_block_cpu_backlog_scale_up() {
         single_host: false,
         host_mem_mb: Vec::new(),
         chunked: None,
-        discrete_requests: Vec::new(),
+        ordered_runs: Vec::new(),
     };
     let cpu_slice = DemandSlice {
         task_id: Some(11),
@@ -1753,7 +1753,7 @@ fn unsolvable_gpu_slice_does_not_block_cpu_backlog_scale_up() {
         single_host: false,
         host_mem_mb: Vec::new(),
         chunked: None,
-        discrete_requests: Vec::new(),
+        ordered_runs: Vec::new(),
     };
     let mixed = SchedulerDemandSnapshot {
         unassigned: 15000.,

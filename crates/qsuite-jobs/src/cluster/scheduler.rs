@@ -3109,89 +3109,144 @@ impl ComputeScheduler {
                 single_host,
                 host_mem_mb,
                 chunked: None,
-                discrete_requests: Vec::new(),
+                ordered_runs: Vec::new(),
             };
             let enqueued = b.input.ordered_enqueued();
-            if b.cursor < enqueued {
-                const DISCRETE_ITEM_SLICE_CAP: usize = 32;
-                let remaining_items = enqueued - b.cursor;
-                if b.input.is_ordered() {
+            let head_retry_idx = b.retry(now);
+            if b.input.is_ordered() {
+                // Unify ready retries (`c.retry_at <= now`, ordered by `c.range.start ASC`
+                // matching `ComputeBatch::retry()`) and remaining ordered items (`b.cursor..enqueued`)
+                // into one lossless run-length-encoded FIFO queue (`ordered_runs`) with zero
+                // 32-item cutoff, exact per-item parallelism (`ordered_spec.max_parallelism`),
+                // exact per-host thread-aligned memory, and shortage owned strictly by the
+                // single head blocked candidate.
+                let mut ready_retries: Vec<(usize, &Chunk)> = Vec::new();
+                let mut backoff_retries: Vec<(usize, &Chunk)> = Vec::new();
+                for (r_idx, c) in b.retries.iter().enumerate() {
+                    if c.retry_at <= now {
+                        ready_retries.push((r_idx, c));
+                    } else {
+                        backoff_retries.push((r_idx, c));
+                    }
+                }
+                ready_retries.sort_by_key(|&(_, c)| c.range.start);
+                backoff_retries.sort_by_key(|&(_, c)| c.range.start);
+
+                if !ready_retries.is_empty() || b.cursor < enqueued {
                     let mut total_w = 0.;
                     let mut total_par = 0usize;
                     let mut max_item_mem = 0u64;
-                    let mut discrete_requests = Vec::new();
-                    if remaining_items <= DISCRETE_ITEM_SLICE_CAP {
-                        discrete_requests.reserve(remaining_items);
-                        for idx in b.cursor..enqueued {
-                            let spec = b.input.ordered_spec(idx);
-                            let item_kind = spec.as_ref().map_or(batch_kind, |sp| sp.kind);
-                            let item_units = b.input.units(idx..idx + 1);
-                            let item_w = item_units as f64 * self.unit(item_kind);
-                            let item_par = spec.as_ref().map_or(1, |sp| sp.max_parallelism.max(1));
-                            // Apply `shortage_mem_mb` ONLY to the actual blocked cursor item,
-                            // never copying it onto sibling heterogeneous items.
-                            let apply_shortage = idx == b.cursor && b.retries.is_empty();
-                            let (item_mem_mb, item_host_mem) =
-                                item_mem_profile(idx, apply_shortage);
+                    let mut max_host_mem: BTreeMap<u64, u64> = BTreeMap::new();
+                    let mut ordered_runs: Vec<crate::OrderedItemRun> = Vec::new();
+                    let mut push_run =
+                        |item_w: f64,
+                         item_par: usize,
+                         item_mem_mb: u64,
+                         item_host_mem: Vec<(u64, u64)>| {
                             total_w += item_w;
                             total_par = total_par.saturating_add(item_par);
                             max_item_mem = max_item_mem.max(item_mem_mb);
-                            discrete_requests.push(crate::DiscreteRequest {
+                            for &(wid, mem) in &item_host_mem {
+                                max_host_mem
+                                    .entry(wid)
+                                    .and_modify(|cur| *cur = (*cur).max(mem))
+                                    .or_insert(mem);
+                            }
+                            let run = crate::OrderedItemRun {
+                                count: 1,
                                 core_secs: item_w,
                                 parallelism: item_par,
                                 min_memory_mb: item_mem_mb,
                                 host_mem_mb: item_host_mem,
-                            });
-                        }
-                        s.unassigned += total_w;
-                        let mut aggregated = slice(
-                            total_w,
-                            total_par.max(1),
-                            max_item_mem,
-                            Vec::new(),
-                            batch_wait_secs,
-                            false,
-                            None,
-                            false,
-                        );
-                        aggregated.discrete_requests = discrete_requests;
-                        s.work.push(aggregated);
-                    } else {
-                        let units = b.input.units(b.cursor..enqueued);
-                        total_w = units as f64 * self.unit(batch_kind);
-                        total_par = (b.cursor..enqueued)
-                            .map(|idx| {
-                                b.input
-                                    .ordered_spec(idx)
-                                    .map_or(1, |spec| spec.max_parallelism.max(1))
-                            })
-                            .sum::<usize>();
-                        let per_item_par = b
-                            .input
-                            .ordered_spec(b.cursor)
-                            .map_or(1, |spec| spec.max_parallelism.max(1));
-                        let (head_mem, head_host_mem) =
-                            item_mem_profile(b.cursor, b.retries.is_empty());
-                        s.unassigned += total_w;
-                        let mut aggregated = slice(
-                            total_w,
-                            total_par.max(1),
-                            head_mem,
-                            head_host_mem,
-                            batch_wait_secs,
-                            false,
-                            None,
-                            false,
-                        );
-                        aggregated.chunked = Some(crate::ChunkedRequestSpec {
-                            unit_core_secs: total_w / remaining_items as f64,
-                            remaining_items,
-                            max_chunk_items: Some(1),
-                            max_threads_per_request: Some(per_item_par),
+                            };
+                            if let Some(last) = ordered_runs.last_mut()
+                                && last.same_shape(&run)
+                            {
+                                last.count += 1;
+                            } else {
+                                ordered_runs.push(run);
+                            }
+                        };
+                    for (r_idx, c) in ready_retries {
+                        let spec = b.input.ordered_spec(c.range.start);
+                        let item_kind = spec.as_ref().map_or(batch_kind, |sp| sp.kind);
+                        let item_w = b.matrices.get(&c.range.start).map_or(c.estimate, |p| {
+                            p.remaining_units() as f64 * self.unit(item_kind)
                         });
-                        s.work.push(aggregated);
+                        let item_par = spec
+                            .as_ref()
+                            .map_or(b.input.max_parallelism, |sp| sp.max_parallelism)
+                            .max(1);
+                        let (base_mem, host_mem) =
+                            item_mem_profile(c.range.start, head_retry_idx == Some(r_idx));
+                        let item_mem_mb = c.min_memory_mb.max(base_mem);
+                        let item_host_mem: Vec<(u64, u64)> = host_mem
+                            .into_iter()
+                            .map(|(wid, m)| (wid, m.max(c.min_memory_mb)))
+                            .filter(|&(_, m)| m != item_mem_mb)
+                            .collect();
+                        push_run(item_w, item_par, item_mem_mb, item_host_mem);
                     }
-                } else {
+                    for idx in b.cursor..enqueued {
+                        let spec = b.input.ordered_spec(idx);
+                        let item_kind = spec.as_ref().map_or(batch_kind, |sp| sp.kind);
+                        let item_units = b.input.units(idx..idx + 1);
+                        let item_w = item_units as f64 * self.unit(item_kind);
+                        let item_par = spec.as_ref().map_or(1, |sp| sp.max_parallelism.max(1));
+                        let apply_shortage = head_retry_idx.is_none() && idx == b.cursor;
+                        let (item_mem_mb, item_host_mem) = item_mem_profile(idx, apply_shortage);
+                        push_run(item_w, item_par, item_mem_mb, item_host_mem);
+                    }
+                    let agg_host_mem: Vec<(u64, u64)> = max_host_mem
+                        .into_iter()
+                        .filter(|&(_, mem)| mem != max_item_mem)
+                        .collect();
+                    s.unassigned += total_w;
+                    let mut aggregated = slice(
+                        total_w,
+                        total_par.max(1),
+                        max_item_mem,
+                        agg_host_mem,
+                        batch_wait_secs,
+                        false,
+                        None,
+                        false,
+                    );
+                    aggregated.ordered_runs = ordered_runs;
+                    s.work.push(aggregated);
+                }
+                for (_, c) in backoff_retries {
+                    let spec = b.input.ordered_spec(c.range.start);
+                    let item_kind = spec.as_ref().map_or(batch_kind, |sp| sp.kind);
+                    let w = b.matrices.get(&c.range.start).map_or(c.estimate, |p| {
+                        p.remaining_units() as f64 * self.unit(item_kind)
+                    });
+                    let retry_par = spec
+                        .as_ref()
+                        .map_or(b.input.max_parallelism, |sp| sp.max_parallelism)
+                        .max(1);
+                    let (base_retry_mem, host_mem) = item_mem_profile(c.range.start, false);
+                    let retry_mem = c.min_memory_mb.max(base_retry_mem);
+                    let retry_host_mem: Vec<(u64, u64)> = host_mem
+                        .into_iter()
+                        .map(|(wid, m)| (wid, m.max(c.min_memory_mb)))
+                        .filter(|&(_, m)| m != retry_mem)
+                        .collect();
+                    s.unassigned += w;
+                    s.work.push(slice(
+                        w,
+                        retry_par,
+                        retry_mem,
+                        retry_host_mem,
+                        batch_wait_secs,
+                        false,
+                        None,
+                        true,
+                    ));
+                }
+            } else {
+                if b.cursor < enqueued {
+                    let remaining_items = enqueued - b.cursor;
                     let open_gru_units = gru_batch_units(b);
                     let units = open_gru_units.unwrap_or_else(|| b.input.units(b.cursor..enqueued));
                     let unit = self.unit(batch_kind);
@@ -3217,7 +3272,8 @@ impl ComputeScheduler {
                     } else {
                         b.input.max_parallelism.min(limit)
                     };
-                    let (mem_mb, host_mem_mb) = item_mem_profile(b.cursor, b.retries.is_empty());
+                    let (mem_mb, host_mem_mb) =
+                        item_mem_profile(b.cursor, head_retry_idx.is_none());
                     let is_multi_chunk = !open_cpu_gru && b.input.len() > 1 && remaining_items > 1;
                     let mut queued_slice = slice(
                         w,
@@ -3239,23 +3295,37 @@ impl ComputeScheduler {
                     }
                     s.work.push(queued_slice);
                 }
-            }
-            for (r_idx, c) in b.retries.iter().enumerate() {
-                let w = b.matrices.get(&c.range.start).map_or(c.estimate, |p| {
-                    p.remaining_units() as f64 * self.unit(batch_kind)
-                });
-                s.unassigned += w;
-                let (base_retry_mem, retry_host_mem) = item_mem_profile(c.range.start, r_idx == 0);
-                s.work.push(slice(
-                    w,
-                    c.range.len().min(b.input.max_parallelism),
-                    c.min_memory_mb.max(base_retry_mem),
-                    retry_host_mem,
-                    batch_wait_secs,
-                    false,
-                    None,
-                    true,
-                ));
+                let mut retry_order: Vec<(usize, &Chunk)> = b.retries.iter().enumerate().collect();
+                retry_order.sort_by_key(|&(_, c)| c.range.start);
+                for (r_idx, c) in retry_order {
+                    let w = b.matrices.get(&c.range.start).map_or(c.estimate, |p| {
+                        p.remaining_units() as f64 * self.unit(batch_kind)
+                    });
+                    s.unassigned += w;
+                    let retry_par = if b.input.len() > 1 {
+                        c.range.len().min(b.input.max_parallelism).max(1)
+                    } else {
+                        b.input.max_parallelism.max(1)
+                    };
+                    let (base_retry_mem, host_mem) =
+                        item_mem_profile(c.range.start, head_retry_idx == Some(r_idx));
+                    let retry_mem = c.min_memory_mb.max(base_retry_mem);
+                    let retry_host_mem: Vec<(u64, u64)> = host_mem
+                        .into_iter()
+                        .map(|(wid, m)| (wid, m.max(c.min_memory_mb)))
+                        .filter(|&(_, m)| m != retry_mem)
+                        .collect();
+                    s.work.push(slice(
+                        w,
+                        retry_par,
+                        retry_mem,
+                        retry_host_mem,
+                        batch_wait_secs,
+                        false,
+                        None,
+                        true,
+                    ));
+                }
             }
             for a in b.active.values() {
                 if let Some(p) = b.matrices.get(&a.chunk.range.start) {
@@ -3366,7 +3436,7 @@ impl ComputeScheduler {
                 single_host: false,
                 host_mem_mb: Vec::new(),
                 chunked: None,
-                discrete_requests: Vec::new(),
+                ordered_runs: Vec::new(),
             });
             s.forecast_core_secs += w;
             s.forecast_parallelism += f.max_parallelism.min(f.units);

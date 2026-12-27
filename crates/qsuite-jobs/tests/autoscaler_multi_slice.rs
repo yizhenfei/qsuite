@@ -83,7 +83,7 @@ fn slice(
         single_host: false,
         host_mem_mb: Vec::new(),
         chunked: None,
-        discrete_requests: Vec::new(),
+        ordered_runs: Vec::new(),
     }
 }
 

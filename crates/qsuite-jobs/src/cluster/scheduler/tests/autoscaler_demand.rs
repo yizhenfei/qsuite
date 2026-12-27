@@ -3953,7 +3953,7 @@ async fn autoscaler_zero_explicit_demand_ordered_rank_corr_charges_per_item_memo
         t.reclaimable_cache_mb = 20;
     }
 
-    // Snapshot keeps 1 aggregated DemandSlice for batch 12 with 2 discrete 67 MB / 140s requests.
+    // Snapshot keeps 1 aggregated DemandSlice for batch 12 with 1 coalesced run of 2 x 67 MB / 140s requests.
     let demand = cluster.demand_snapshot();
     let corr_slice = demand
         .work
@@ -3961,12 +3961,11 @@ async fn autoscaler_zero_explicit_demand_ordered_rank_corr_charges_per_item_memo
         .find(|w| w.batch_id == Some(12))
         .expect("ordered rank correlation slice");
     assert_eq!(corr_slice.parallelism, 2);
-    assert_eq!(corr_slice.discrete_requests.len(), 2);
-    for item in &corr_slice.discrete_requests {
-        assert_eq!(item.min_memory_mb, 67);
-        assert!((item.core_secs - 140.).abs() < 1e-6);
-        assert_eq!(item.parallelism, 1);
-    }
+    assert_eq!(corr_slice.ordered_runs.len(), 1);
+    assert_eq!(corr_slice.ordered_runs[0].count, 2);
+    assert_eq!(corr_slice.ordered_runs[0].min_memory_mb, 67);
+    assert!((corr_slice.ordered_runs[0].core_secs - 140.).abs() < 1e-6);
+    assert_eq!(corr_slice.ordered_runs[0].parallelism, 1);
 
     // Reconcile at t=60s: local ETA = 380s, projected ETA = 260s => scale_up 1 Spot!
     autoscaler.set_gap_since_for_test(Some(Instant::now() - Duration::from_secs(60)));
@@ -4060,7 +4059,7 @@ fn autoscaler_large_ordered_and_splittable_batches_enforce_per_request_memory() 
 
     let demand = c.demand_snapshot();
     let sl = demand.work.iter().find(|w| w.batch_id == Some(10)).unwrap();
-    assert!(sl.discrete_requests.is_empty());
+    assert!(sl.ordered_runs.is_empty());
     assert_eq!(sl.chunked.as_ref().unwrap().unit_core_secs, 100.);
     assert_eq!(sl.chunked.as_ref().unwrap().remaining_items, 40);
     let worker = &c.snapshot().workers[0];
@@ -4128,10 +4127,10 @@ fn autoscaler_large_ordered_and_splittable_batches_enforce_per_request_memory() 
         .iter()
         .find(|w| w.batch_id == Some(20))
         .unwrap();
-    assert!(sl2.discrete_requests.is_empty());
-    assert_eq!(sl2.chunked.as_ref().unwrap().max_chunk_items, Some(1));
-    assert_eq!(sl2.chunked.as_ref().unwrap().remaining_items, 34);
-    assert!((sl2.chunked.as_ref().unwrap().unit_core_secs - 10.).abs() < 1e-6);
+    assert!(sl2.chunked.is_none());
+    assert_eq!(sl2.ordered_runs.len(), 1);
+    assert_eq!(sl2.ordered_runs[0].count, 34);
+    assert!((sl2.ordered_runs[0].core_secs - 10.).abs() < 1e-6);
     let worker2 = &c2.snapshot().workers[0];
     let pool2 = worker_capacity(worker2, &demand2);
     let (dec2, _) = policy.decide_multi_slice(
@@ -4369,9 +4368,9 @@ async fn autoscaler_heterogeneous_ordered_rank_corr_four_cell_matrix_matches_all
             vec![67u64, 123u64]
         };
         let actual_mems: Vec<u64> = sl
-            .discrete_requests
+            .ordered_runs
             .iter()
-            .map(|r| r.min_memory_mb)
+            .flat_map(|r| std::iter::repeat_n(r.min_memory_mb, r.count))
             .collect();
         assert_eq!(actual_mems, expected_mems, "{label}");
 
@@ -4498,7 +4497,7 @@ async fn autoscaler_heterogeneous_ordered_rank_corr_four_cell_matrix_matches_all
         .iter()
         .find(|w| w.batch_id == Some(30))
         .unwrap()
-        .discrete_requests[0];
+        .ordered_runs[0];
     assert_eq!(dr.min_memory_mb, 82);
     assert_eq!(dr.host_mem_mb, vec![(2, 123)]);
 }
@@ -5092,5 +5091,1593 @@ async fn autoscaler_persistent_memory_pressure_counts_newly_admitted_requests_th
                 "{label}: 2nd item enters once 1st finishes"
             );
         }
+    }
+}
+
+fn build_ordered_rank_corr_batch(
+    batch_id: u64,
+    items: Vec<(ComputeRequest, usize, usize)>,
+) -> ComputeBatch {
+    let specs: Vec<_> = items
+        .iter()
+        .map(
+            |(_, work_units, max_par)| qsuite_worker_proto::OrderedItemSpec {
+                kind: ComputeKind::RankCorrelation,
+                work_units: *work_units,
+                max_parallelism: *max_par,
+                requires_lightgbm: false,
+                device_preference: None,
+                required_gru_backend: None,
+                required_target_abi: None,
+            },
+        )
+        .collect();
+    let ordered_in = Arc::new(Input::ordered(ComputeKind::RankCorrelation, specs, None));
+    if let Some(ordered) = &ordered_in.ordered {
+        let mut g = ordered.lock().unwrap();
+        for (idx, (req, _, _)) in items.into_iter().enumerate() {
+            g.ready
+                .insert(idx, crate::cluster::batch::ReadyItem::new(req).unwrap());
+        }
+        g.enqueued = g.ready.len();
+        g.closed = true;
+    }
+    let mut b = batch(batch_id as i64, batch_id, ordered_in);
+    b.streaming = true;
+    b
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn autoscaler_ordered_heterogeneous_31_32_33_34_both_directions_and_positions_matches_allocate()
+ {
+    // R9 Blocker 1: lossless `ordered_runs` eliminates the 32-item cutoff.
+    // 4C / 22,214 MB, used=22,024 (avail=190 MB), no cache, no pressure, 164 MB RunBacktest
+    // until t=130s (70s left at t=60s), 10 core-secs/item, built-in estimates, zero explicit_demand,
+    // initial wait_started_at = None populated by real allocate().
+    // Tests:
+    // - Bidirectional 31 / 32 / 33 / 34 cross-threshold (`1x67 + (N-1)x123` vs `1x123 + (N-1)x67`)
+    // - Heterogeneous in middle (`16x67 + 1x123 + 16x67`), at tail (`32x67 + 1x123`),
+    //   alternating (`[123, 67, ...]`), mixed parallelism (`[1C/10s, 2C/20s, ...]`), and homogeneous controls.
+    #[derive(Clone, Copy)]
+    enum Pattern {
+        OneSmallRestHeavy(usize),
+        OneHeavyRestSmall(usize),
+        HeavyInMiddle,
+        HeavyAtTail,
+        Alternating33,
+        MixedParallelism33,
+        HomogeneousSmall33,
+        HomogeneousHeavy33,
+    }
+    let cases = [
+        (
+            "small_then_30_heavy",
+            Pattern::OneSmallRestHeavy(31),
+            "scale_up",
+            370.,
+            130.,
+            1usize,
+        ),
+        (
+            "small_then_31_heavy",
+            Pattern::OneSmallRestHeavy(32),
+            "scale_up",
+            380.,
+            130.,
+            1,
+        ),
+        (
+            "small_then_32_heavy",
+            Pattern::OneSmallRestHeavy(33),
+            "scale_up",
+            390.,
+            130.,
+            1,
+        ),
+        (
+            "small_then_33_heavy",
+            Pattern::OneSmallRestHeavy(34),
+            "scale_up",
+            400.,
+            130.,
+            1,
+        ),
+        (
+            "heavy_then_30_small",
+            Pattern::OneHeavyRestSmall(31),
+            "within_target",
+            230.,
+            230.,
+            0,
+        ),
+        (
+            "heavy_then_31_small",
+            Pattern::OneHeavyRestSmall(32),
+            "within_target",
+            230.,
+            230.,
+            0,
+        ),
+        (
+            "heavy_then_32_small",
+            Pattern::OneHeavyRestSmall(33),
+            "within_target",
+            240.,
+            240.,
+            0,
+        ),
+        (
+            "heavy_then_33_small",
+            Pattern::OneHeavyRestSmall(34),
+            "within_target",
+            240.,
+            240.,
+            0,
+        ),
+        (
+            "heavy_in_middle_33",
+            Pattern::HeavyInMiddle,
+            "within_target",
+            240.,
+            240.,
+            0,
+        ),
+        (
+            "heavy_at_tail_33",
+            Pattern::HeavyAtTail,
+            "within_target",
+            240.,
+            240.,
+            0,
+        ),
+        (
+            "alternating_123_67_33",
+            Pattern::Alternating33,
+            "within_target",
+            240.,
+            240.,
+            0,
+        ),
+        (
+            "mixed_par_33",
+            Pattern::MixedParallelism33,
+            "scale_up",
+            250.,
+            140.,
+            1,
+        ),
+        (
+            "homogeneous_small_33",
+            Pattern::HomogeneousSmall33,
+            "within_target",
+            240.,
+            240.,
+            0,
+        ),
+        (
+            "homogeneous_heavy_33",
+            Pattern::HomogeneousHeavy33,
+            "scale_up",
+            400.,
+            130.,
+            1,
+        ),
+    ];
+
+    for (label, pattern, expected_reason, expected_eta, expected_proj, expected_launches) in cases {
+        let (endpoint, ecs) = start_loopback_ecs().await;
+        let (_dir, cfg, cluster, autoscaler) = prod_reconcile_fixture(endpoint);
+        let (_tx, shutdown) = watch::channel(false);
+        *cluster.security_count_hint.lock().unwrap() = Some((Instant::now(), 7_463));
+        {
+            let mut nodes = cluster.nodes.lock().unwrap();
+            let local = nodes.get_mut(&1).unwrap();
+            if !local
+                .hello
+                .capabilities
+                .compute_kinds
+                .contains(&ComputeKind::RunBacktest)
+            {
+                local
+                    .hello
+                    .capabilities
+                    .compute_kinds
+                    .push(ComputeKind::RunBacktest);
+            }
+            local.telemetry.memory_used_mb = 0;
+            local.telemetry.reclaimable_cache_mb = 0;
+            local.telemetry.memory_pressure = false;
+        }
+
+        let bt_req = make_backtest_with_lookback("2024-01-02", "2024-01-22", 58);
+        let bt_in = Input::new(bt_req, None).unwrap();
+        let bt_units = bt_in.units(0..1).max(1) as f64;
+        set_unit(&cluster, ComputeKind::RunBacktest, 130. / bt_units);
+        set_unit(&cluster, ComputeKind::RankCorrelation, 10.);
+        {
+            let mut s = cluster.scheduler.lock().unwrap();
+            s.security_count_hint = 7_463;
+            s.submit(batch(10, 10, Arc::new(bt_in)), TaskPriority::Normal);
+        }
+        let (a_bt, _r_bt) = cluster.allocate(10, None).unwrap().unwrap();
+        assert_eq!(a_bt.requested_mb, 164, "{label}");
+
+        {
+            let mut nodes = cluster.nodes.lock().unwrap();
+            let t = &mut nodes.get_mut(&1).unwrap().telemetry;
+            t.report_seq += 1;
+            t.memory_used_mb = 22_024;
+            t.memory_reserved_mb = 164;
+        }
+
+        let small = |k: i64| (make_corr_matrix_req(vec![k], vec![]), 1usize, 1usize);
+        let heavy = |k: i64| {
+            (
+                make_corr_matrix_req(vec![k], vec![k + 1000]),
+                1usize,
+                1usize,
+            )
+        };
+        let items: Vec<_> = match pattern {
+            Pattern::OneSmallRestHeavy(n) => (0..n)
+                .map(|i| {
+                    if i == 0 {
+                        small(1)
+                    } else {
+                        heavy((i + 1) as i64)
+                    }
+                })
+                .collect(),
+            Pattern::OneHeavyRestSmall(n) => (0..n)
+                .map(|i| {
+                    if i == 0 {
+                        heavy(1)
+                    } else {
+                        small((i + 1) as i64)
+                    }
+                })
+                .collect(),
+            Pattern::HeavyInMiddle => (0..33)
+                .map(|i| {
+                    if i == 16 {
+                        heavy(17)
+                    } else {
+                        small((i + 1) as i64)
+                    }
+                })
+                .collect(),
+            Pattern::HeavyAtTail => (0..33)
+                .map(|i| {
+                    if i == 32 {
+                        heavy(33)
+                    } else {
+                        small((i + 1) as i64)
+                    }
+                })
+                .collect(),
+            Pattern::Alternating33 => (0..33)
+                .map(|i| {
+                    if i % 2 == 0 {
+                        heavy((i + 1) as i64)
+                    } else {
+                        small((i + 1) as i64)
+                    }
+                })
+                .collect(),
+            // 32 x (1C / 10s / 67 MB => 16 rounds = 160s) + 1 tail (2C / 40 core-secs / 123 MB => 20s) => 70+180 = 250s!
+            Pattern::MixedParallelism33 => (0..33)
+                .map(|i| {
+                    if i == 32 {
+                        (make_corr_matrix_req(vec![33], vec![1033]), 4usize, 2usize)
+                    } else {
+                        small((i + 1) as i64)
+                    }
+                })
+                .collect(),
+            Pattern::HomogeneousSmall33 => (0..33).map(|i| small((i + 1) as i64)).collect(),
+            Pattern::HomogeneousHeavy33 => (0..33).map(|i| heavy((i + 1) as i64)).collect(),
+        };
+        let b_corr = build_ordered_rank_corr_batch(12, items);
+        cluster
+            .scheduler
+            .lock()
+            .unwrap()
+            .submit(b_corr, TaskPriority::Normal);
+
+        // Real allocate() at t=0 blocks batch 12 (busy avail = 26 MB < 67 MB) and sets wait_started_at.
+        assert!(cluster.allocate(12, None).unwrap().is_none(), "{label}");
+        {
+            let mut s = cluster.scheduler.lock().unwrap();
+            let b = s.batches.get_mut(&12).unwrap();
+            let w = b.wait_started_at.unwrap_or_else(|| {
+                panic!(
+                    "{label}: wait_started_at=None blocked={:?} hard_error={:?} retries={} active={}",
+                    b.blocked_reason,
+                    b.hard_error,
+                    b.retries.len(),
+                    b.active.len()
+                )
+            });
+            let shifted = w - Duration::from_millis(59_500);
+            b.submitted_at = shifted;
+            b.wait_started_at = Some(shifted);
+        }
+        {
+            let mut nodes = cluster.nodes.lock().unwrap();
+            let t = &mut nodes.get_mut(&1).unwrap().telemetry;
+            t.report_seq += 1;
+            t.request_running_ms.insert(a_bt.req_id, 60_000);
+        }
+
+        autoscaler.set_gap_since_for_test(Some(Instant::now() - Duration::from_secs(60)));
+        autoscaler.reconcile(&cfg, &cluster, &shutdown).unwrap();
+        let snap = autoscaler.snapshot(&cluster);
+        assert_eq!(
+            snap.decision.reason, expected_reason,
+            "{label} eta={:?} proj={:?} gap={}",
+            snap.decision.eta_secs, snap.decision.projected_eta_secs, snap.decision.gap_core_secs
+        );
+        assert!(
+            (snap.decision.eta_secs.unwrap() - expected_eta).abs() < 1.,
+            "{label} eta={:?} expected={expected_eta}",
+            snap.decision.eta_secs
+        );
+        assert!(
+            (snap.decision.projected_eta_secs.unwrap() - expected_proj).abs() < 1.,
+            "{label} proj={:?} expected={expected_proj}",
+            snap.decision.projected_eta_secs
+        );
+        assert_eq!(
+            snap.decision.requested_instances, expected_launches,
+            "{label}"
+        );
+        assert_eq!(
+            ecs.lock().unwrap().run_instances_calls,
+            expected_launches,
+            "{label}"
+        );
+
+        // For the two signature 33-item directions, drive real allocate/settle on local host
+        // all the way to completion and verify exact simulated makespan matches real schedule!
+        if matches!(
+            pattern,
+            Pattern::OneSmallRestHeavy(33) | Pattern::OneHeavyRestSmall(33)
+        ) {
+            assert!(cluster.scheduler.lock().unwrap().settle(
+                &a_bt,
+                ChunkExecStats::default(),
+                true,
+                true
+            ));
+            {
+                let mut nodes = cluster.nodes.lock().unwrap();
+                let n = nodes.get_mut(&1).unwrap();
+                n.pending.remove(&a_bt.req_id);
+                n.telemetry.report_seq += 1;
+                n.telemetry.request_running_ms.remove(&a_bt.req_id);
+                n.telemetry.memory_reserved_mb = 0;
+            }
+            let mut real_clock = 130.0_f64;
+            let mut completed = 0usize;
+            while completed < 33 {
+                let mut round = Vec::new();
+                while let Some((a, _r)) = cluster.allocate(12, None).unwrap() {
+                    let mut nodes = cluster.nodes.lock().unwrap();
+                    let t = &mut nodes.get_mut(&1).unwrap().telemetry;
+                    t.report_seq += 1;
+                    t.memory_reserved_mb += a.requested_mb;
+                    round.push(a);
+                }
+                assert!(!round.is_empty(), "{label} stuck at completed={completed}");
+                real_clock += 10.0;
+                for a in round {
+                    assert!(cluster.scheduler.lock().unwrap().settle(
+                        &a,
+                        ChunkExecStats::default(),
+                        true,
+                        true
+                    ));
+                    let mut nodes = cluster.nodes.lock().unwrap();
+                    let n = nodes.get_mut(&1).unwrap();
+                    n.pending.remove(&a.req_id);
+                    n.telemetry.report_seq += 1;
+                    n.telemetry.memory_reserved_mb = n
+                        .telemetry
+                        .memory_reserved_mb
+                        .saturating_sub(a.requested_mb);
+                    completed += 1;
+                }
+            }
+            assert!(
+                ((real_clock - 60.) - expected_eta).abs() < 1e-6,
+                "{label}: real completion t={real_clock}s vs simulator ETA={expected_eta}s"
+            );
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn autoscaler_natural_prefetch_17c_33_34_and_head_tail_swap_matches_real_schedule() {
+    // 1) Natural prefetch path (backend.rs:1612-1625): 17-core worker => lookahead_want =
+    //    (17 * 2).clamp(2, 64) = 34 items, 1,312 MB built-in RunBacktest in-flight until t=130s,
+    //    avail = 190 MB after settle, testing 33 and 34 items in both directions.
+    // 2) Same-multiset head/tail swap (`order-new.log`): 17-core worker, 164 MB in-flight until
+    //    t=130s, 33 items swapping head 123 MB with tail 67 MB => BOTH yield identical ETA=240s, 0 Spot!
+    let cases = [
+        (
+            "prefetch17_33_small_first",
+            1_312u64,
+            33usize,
+            "small_first",
+            "scale_up",
+            390.,
+            130.,
+            1usize,
+        ),
+        (
+            "prefetch17_33_heavy_first",
+            1_312,
+            33,
+            "heavy_first",
+            "within_target",
+            240.,
+            240.,
+            0,
+        ),
+        (
+            "prefetch17_34_small_first",
+            1_312,
+            34,
+            "small_first",
+            "scale_up",
+            400.,
+            130.,
+            1,
+        ),
+        (
+            "prefetch17_34_heavy_first",
+            1_312,
+            34,
+            "heavy_first",
+            "within_target",
+            240.,
+            240.,
+            0,
+        ),
+        (
+            "swap17_33_heavy_head",
+            164,
+            33,
+            "heavy_first",
+            "within_target",
+            240.,
+            240.,
+            0,
+        ),
+        (
+            "swap17_33_heavy_tail",
+            164,
+            33,
+            "heavy_tail",
+            "within_target",
+            240.,
+            240.,
+            0,
+        ),
+    ];
+    for (
+        label,
+        target_bt_mb,
+        total_items,
+        order_kind,
+        expected_reason,
+        expected_eta,
+        expected_proj,
+        expected_launches,
+    ) in cases
+    {
+        let (endpoint, ecs) = start_loopback_ecs().await;
+        let (_dir, cfg, cluster, autoscaler) = prod_reconcile_fixture(endpoint);
+        let (_tx, shutdown) = watch::channel(false);
+        *cluster.security_count_hint.lock().unwrap() = Some((Instant::now(), 7_463));
+        {
+            let mut nodes = cluster.nodes.lock().unwrap();
+            let local = nodes.get_mut(&1).unwrap();
+            local.hello.compute_threads = 17;
+            local.telemetry.effective_threads = 17;
+            if !local
+                .hello
+                .capabilities
+                .compute_kinds
+                .contains(&ComputeKind::RunBacktest)
+            {
+                local
+                    .hello
+                    .capabilities
+                    .compute_kinds
+                    .push(ComputeKind::RunBacktest);
+            }
+            local.telemetry.memory_used_mb = 0;
+            local.telemetry.reclaimable_cache_mb = 0;
+            local.telemetry.memory_pressure = false;
+        }
+        // Verify natural prefetch formula from backend.rs:1612-1625 gives lookahead_want == 34.
+        let lookahead_want = {
+            let nodes = cluster.nodes.lock().unwrap();
+            nodes
+                .values()
+                .filter(|n| n.usable(cluster.local_enabled()))
+                .map(Node::effective_threads)
+                .sum::<usize>()
+                .saturating_mul(2)
+                .clamp(2, 64)
+        };
+        assert_eq!(lookahead_want, 34, "{label}");
+        let prefetched = lookahead_want.min(total_items);
+        assert_eq!(prefetched, total_items, "{label}");
+
+        // Built-in RunBacktest: lookback=58 => 164 MB; lookback=898 => 1,312 MB (15+898=913 days).
+        let lookback = if target_bt_mb == 164 { 58 } else { 898 };
+        let bt_req = make_backtest_with_lookback("2024-01-02", "2024-01-22", lookback);
+        let bt_in = Input::new(bt_req, None).unwrap();
+        let bt_units = bt_in.units(0..1).max(1) as f64;
+        set_unit(&cluster, ComputeKind::RunBacktest, 130. / bt_units);
+        set_unit(&cluster, ComputeKind::RankCorrelation, 10.);
+        {
+            let mut s = cluster.scheduler.lock().unwrap();
+            s.security_count_hint = 7_463;
+            s.submit(batch(10, 10, Arc::new(bt_in)), TaskPriority::Normal);
+        }
+        let (a_bt, _r_bt) = cluster.allocate(10, None).unwrap().unwrap();
+        assert!(
+            (a_bt.requested_mb as i64 - target_bt_mb as i64).abs() <= 2,
+            "{label} got bt mem={} expected~={target_bt_mb}",
+            a_bt.requested_mb
+        );
+
+        {
+            let mut nodes = cluster.nodes.lock().unwrap();
+            let t = &mut nodes.get_mut(&1).unwrap().telemetry;
+            t.report_seq += 1;
+            t.memory_used_mb = 22_024;
+            t.memory_reserved_mb = a_bt.requested_mb;
+        }
+
+        let items: Vec<_> = (0..prefetched)
+            .map(|i| {
+                let is_heavy = match order_kind {
+                    "small_first" => i > 0,
+                    "heavy_first" => i == 0,
+                    "heavy_tail" => i + 1 == prefetched,
+                    _ => unreachable!(),
+                };
+                if is_heavy {
+                    (
+                        make_corr_matrix_req(vec![(i + 1) as i64], vec![(i + 1001) as i64]),
+                        1,
+                        1,
+                    )
+                } else {
+                    (make_corr_matrix_req(vec![(i + 1) as i64], vec![]), 1, 1)
+                }
+            })
+            .collect();
+        let b_corr = build_ordered_rank_corr_batch(12, items);
+        cluster
+            .scheduler
+            .lock()
+            .unwrap()
+            .submit(b_corr, TaskPriority::Normal);
+
+        assert!(cluster.allocate(12, None).unwrap().is_none(), "{label}");
+        {
+            let mut s = cluster.scheduler.lock().unwrap();
+            let b = s.batches.get_mut(&12).unwrap();
+            let w = b.wait_started_at.unwrap_or_else(|| {
+                panic!(
+                    "{label}: wait_started_at=None blocked={:?} hard_error={:?} retries={} active={}",
+                    b.blocked_reason,
+                    b.hard_error,
+                    b.retries.len(),
+                    b.active.len()
+                )
+            });
+            let shifted = w - Duration::from_millis(59_500);
+            b.submitted_at = shifted;
+            b.wait_started_at = Some(shifted);
+        }
+        {
+            let mut nodes = cluster.nodes.lock().unwrap();
+            let t = &mut nodes.get_mut(&1).unwrap().telemetry;
+            t.report_seq += 1;
+            t.request_running_ms.insert(a_bt.req_id, 60_000);
+        }
+
+        autoscaler.set_gap_since_for_test(Some(Instant::now() - Duration::from_secs(60)));
+        autoscaler.reconcile(&cfg, &cluster, &shutdown).unwrap();
+        let snap = autoscaler.snapshot(&cluster);
+        assert_eq!(
+            snap.decision.reason, expected_reason,
+            "{label} eta={:?} proj={:?}",
+            snap.decision.eta_secs, snap.decision.projected_eta_secs
+        );
+        assert!(
+            (snap.decision.eta_secs.unwrap() - expected_eta).abs() < 1.,
+            "{label} eta={:?}",
+            snap.decision.eta_secs
+        );
+        assert!(
+            (snap.decision.projected_eta_secs.unwrap() - expected_proj).abs() < 1.,
+            "{label} proj={:?}",
+            snap.decision.projected_eta_secs
+        );
+        assert_eq!(
+            snap.decision.requested_instances, expected_launches,
+            "{label}"
+        );
+        assert_eq!(
+            ecs.lock().unwrap().run_instances_calls,
+            expected_launches,
+            "{label}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn autoscaler_ordered_retry_parallelism_and_reverse_shortage_via_settle_and_resource_busy() {
+    #[derive(Clone, Copy)]
+    enum RetryPath {
+        FailedSettle,
+        DispatchResourceBusy,
+    }
+
+    // --- Part A: Ordered retry parallelism (`1x2`, 200 core-secs, max_par=2, 179 MB) ---
+    // 4C / 22,214 MB, used=22,035 (avail=179 MB), 164 MB RunBacktest until t=200s (140s left at t=60s).
+    // After real failure settle OR real Dispatch::retry(ResourceBusy), snapshot MUST keep par=2
+    // (NOT truncated to range.len()==1): local ETA = 140 + 200/2 = 240s, within_target, 0 Spot!
+    // Control on 1C worker: single_host still caps at 1 thread => ETA = 340 -> 220s, scale_up = 1 Spot.
+    for (label, retry_path, worker_threads, expected_reason, expected_eta, expected_launches) in [
+        (
+            "4c_failed_settle_keeps_par2",
+            RetryPath::FailedSettle,
+            4usize,
+            "within_target",
+            240.,
+            0usize,
+        ),
+        (
+            "4c_resource_busy_keeps_par2",
+            RetryPath::DispatchResourceBusy,
+            4,
+            "within_target",
+            240.,
+            0,
+        ),
+        (
+            "1c_single_host_retry_control",
+            RetryPath::DispatchResourceBusy,
+            1,
+            "scale_up",
+            340.,
+            1,
+        ),
+    ] {
+        let (endpoint, ecs) = start_loopback_ecs().await;
+        let (_dir, cfg, cluster, autoscaler) = prod_reconcile_fixture(endpoint);
+        let (_tx, shutdown) = watch::channel(false);
+        cluster.set_retry_backoff_base(Duration::from_millis(0));
+        *cluster.security_count_hint.lock().unwrap() = Some((Instant::now(), 7_463));
+        {
+            let mut nodes = cluster.nodes.lock().unwrap();
+            let local = nodes.get_mut(&1).unwrap();
+            local.hello.compute_threads = worker_threads;
+            local.telemetry.effective_threads = worker_threads;
+            if !local
+                .hello
+                .capabilities
+                .compute_kinds
+                .contains(&ComputeKind::RunBacktest)
+            {
+                local
+                    .hello
+                    .capabilities
+                    .compute_kinds
+                    .push(ComputeKind::RunBacktest);
+            }
+            local.telemetry.memory_used_mb = 0;
+            local.telemetry.reclaimable_cache_mb = 0;
+            local.telemetry.memory_pressure = false;
+        }
+
+        let bt_req = make_backtest_with_lookback("2024-01-02", "2024-01-22", 58);
+        let bt_in = Input::new(bt_req, None).unwrap();
+        let bt_units = bt_in.units(0..1).max(1) as f64;
+        set_unit(&cluster, ComputeKind::RunBacktest, 200. / bt_units);
+        set_unit(&cluster, ComputeKind::RankCorrelation, 100.);
+
+        // Submit and allocate the 1x2 ordered RankCorrelation item first, then fail it into `retries`.
+        let b_corr = build_ordered_rank_corr_batch(
+            12,
+            vec![(make_corr_matrix_req(vec![1], vec![2, 3]), 2, 2)],
+        );
+        {
+            let mut s = cluster.scheduler.lock().unwrap();
+            s.security_count_hint = 7_463;
+            s.submit(b_corr, TaskPriority::Normal);
+        }
+        let (a_fail, _r_fail) = cluster.allocate(12, None).unwrap().unwrap();
+        assert_eq!(a_fail.load.threads, worker_threads.min(2), "{label}");
+        let item_mem = a_fail.requested_mb;
+        if worker_threads == 4 {
+            assert_eq!(item_mem, 179, "{label}");
+        }
+        match retry_path {
+            RetryPath::FailedSettle => {
+                let mut s = cluster.scheduler.lock().unwrap();
+                assert!(s.settle(&a_fail, ChunkExecStats::default(), false, true));
+                let mut c = a_fail.chunk;
+                c.retry_at = Instant::now() + Duration::from_secs(60);
+                s.batches.get_mut(&12).unwrap().retries.push(c);
+            }
+            RetryPath::DispatchResourceBusy => {
+                crate::cluster::backend::retry_resource_busy_for_test(
+                    &cluster,
+                    WorkloadId::SeedRun(12),
+                    a_fail.clone(),
+                )
+                .unwrap();
+                let mut s = cluster.scheduler.lock().unwrap();
+                for c in &mut s.batches.get_mut(&12).unwrap().retries {
+                    c.retry_at = Instant::now() + Duration::from_secs(60);
+                }
+            }
+        }
+        {
+            let mut nodes = cluster.nodes.lock().unwrap();
+            let n = nodes.get_mut(&1).unwrap();
+            n.pending.remove(&a_fail.req_id);
+            n.telemetry.report_seq += 1;
+            n.telemetry.memory_reserved_mb = 0;
+        }
+
+        // Now start 164 MB RunBacktest (200s) and set used so avail == item_mem after settle.
+        cluster
+            .scheduler
+            .lock()
+            .unwrap()
+            .submit(batch(10, 10, Arc::new(bt_in)), TaskPriority::Normal);
+        let (a_bt, _r_bt) = cluster.allocate(10, None).unwrap().unwrap();
+        assert_eq!(a_bt.requested_mb, 164, "{label}");
+        {
+            let mut nodes = cluster.nodes.lock().unwrap();
+            let t = &mut nodes.get_mut(&1).unwrap().telemetry;
+            t.report_seq += 1;
+            t.memory_used_mb = 22_214 - item_mem;
+            t.memory_reserved_mb = 164;
+        }
+        {
+            let mut s = cluster.scheduler.lock().unwrap();
+            for c in &mut s.batches.get_mut(&12).unwrap().retries {
+                c.retry_at = Instant::now();
+            }
+        }
+
+        // Real allocate() blocks the retry and populates wait_started_at + shortage.
+        assert!(cluster.allocate(12, None).unwrap().is_none(), "{label}");
+        {
+            let mut s = cluster.scheduler.lock().unwrap();
+            let b = s.batches.get_mut(&12).unwrap();
+            let w = b.wait_started_at.unwrap_or_else(|| {
+                panic!(
+                    "{label}: wait_started_at=None blocked={:?} hard_error={:?} retries={} active={}",
+                    b.blocked_reason,
+                    b.hard_error,
+                    b.retries.len(),
+                    b.active.len()
+                )
+            });
+            let shifted = w - Duration::from_millis(59_500);
+            b.submitted_at = shifted;
+            b.wait_started_at = Some(shifted);
+        }
+        {
+            let mut nodes = cluster.nodes.lock().unwrap();
+            let t = &mut nodes.get_mut(&1).unwrap().telemetry;
+            t.report_seq += 1;
+            t.request_running_ms.insert(a_bt.req_id, 60_000);
+        }
+
+        let demand = cluster.demand_snapshot();
+        let sl = demand.work.iter().find(|w| w.batch_id == Some(12)).unwrap();
+        assert_eq!(sl.parallelism, 2, "{label}: ordered retry must keep par=2");
+        assert_eq!(sl.ordered_runs[0].parallelism, 2, "{label}");
+
+        autoscaler.set_gap_since_for_test(Some(Instant::now() - Duration::from_secs(60)));
+        autoscaler.reconcile(&cfg, &cluster, &shutdown).unwrap();
+        let snap = autoscaler.snapshot(&cluster);
+        assert_eq!(
+            snap.decision.reason, expected_reason,
+            "{label} eta={:?} proj={:?}",
+            snap.decision.eta_secs, snap.decision.projected_eta_secs
+        );
+        assert!(
+            (snap.decision.eta_secs.unwrap() - expected_eta).abs() < 1.,
+            "{label} eta={:?}",
+            snap.decision.eta_secs
+        );
+        assert_eq!(
+            snap.decision.requested_instances, expected_launches,
+            "{label}"
+        );
+        assert_eq!(
+            ecs.lock().unwrap().run_instances_calls,
+            expected_launches,
+            "{label}"
+        );
+    }
+
+    // --- Part B: Reverse-order retry shortage ownership (4-cell matrix + ResourceBusy + retry/cursor coexistence) ---
+    // 4C / 22,214 MB, 164 MB RunBacktest until t=160s, ordered (123 MB [idx 0], 67 MB [idx 1]) x 140s:
+    // - Reverse fail (67 fails first -> retries[0], 123 fails second -> retries[1]):
+    //   `b.retry(now)` selects idx 0 (123 MB), so shortage belongs strictly to idx 0 (NEVER copied to idx 1!).
+    // - Forward fail (123 fails first, 67 fails second) & retry+cursor coexistence (123 in retries, 67 at cursor).
+    // - used=22,024 (190 MB avail) => ETA=240s, within_target, 0 Spot;
+    // - used=22,025 (189 MB avail) => ETA=380 -> 260s, scale_up = 1 Spot.
+    #[derive(Clone, Copy)]
+    enum RetryScenario {
+        ReverseFailSettle,
+        ReverseFailBusy,
+        ForwardFailSettle,
+        RetryAndCursorCoexist,
+    }
+    for (
+        label,
+        scenario,
+        used_mb,
+        expected_reason,
+        expected_eta,
+        expected_proj,
+        expected_launches,
+    ) in [
+        (
+            "rev_settle_190",
+            RetryScenario::ReverseFailSettle,
+            22_024u64,
+            "within_target",
+            240.,
+            240.,
+            0usize,
+        ),
+        (
+            "rev_settle_189",
+            RetryScenario::ReverseFailSettle,
+            22_025,
+            "scale_up",
+            380.,
+            260.,
+            1,
+        ),
+        (
+            "rev_busy_190",
+            RetryScenario::ReverseFailBusy,
+            22_024,
+            "within_target",
+            240.,
+            240.,
+            0,
+        ),
+        (
+            "rev_busy_189",
+            RetryScenario::ReverseFailBusy,
+            22_025,
+            "scale_up",
+            380.,
+            260.,
+            1,
+        ),
+        (
+            "fwd_settle_190",
+            RetryScenario::ForwardFailSettle,
+            22_024,
+            "within_target",
+            240.,
+            240.,
+            0,
+        ),
+        (
+            "fwd_settle_189",
+            RetryScenario::ForwardFailSettle,
+            22_025,
+            "scale_up",
+            380.,
+            260.,
+            1,
+        ),
+        (
+            "retry_cursor_190",
+            RetryScenario::RetryAndCursorCoexist,
+            22_024,
+            "within_target",
+            240.,
+            240.,
+            0,
+        ),
+        (
+            "retry_cursor_189",
+            RetryScenario::RetryAndCursorCoexist,
+            22_025,
+            "scale_up",
+            380.,
+            260.,
+            1,
+        ),
+    ] {
+        let (endpoint, ecs) = start_loopback_ecs().await;
+        let (_dir, cfg, cluster, autoscaler) = prod_reconcile_fixture(endpoint);
+        let (_tx, shutdown) = watch::channel(false);
+        cluster.set_retry_backoff_base(Duration::from_millis(0));
+        *cluster.security_count_hint.lock().unwrap() = Some((Instant::now(), 7_463));
+        {
+            let mut nodes = cluster.nodes.lock().unwrap();
+            let local = nodes.get_mut(&1).unwrap();
+            if !local
+                .hello
+                .capabilities
+                .compute_kinds
+                .contains(&ComputeKind::RunBacktest)
+            {
+                local
+                    .hello
+                    .capabilities
+                    .compute_kinds
+                    .push(ComputeKind::RunBacktest);
+            }
+            local.telemetry.memory_used_mb = 0;
+            local.telemetry.reclaimable_cache_mb = 0;
+            local.telemetry.memory_pressure = false;
+        }
+
+        let bt_req = make_backtest_with_lookback("2024-01-02", "2024-01-22", 58);
+        let bt_in = Input::new(bt_req, None).unwrap();
+        let bt_units = bt_in.units(0..1).max(1) as f64;
+        set_unit(&cluster, ComputeKind::RunBacktest, 160. / bt_units);
+        set_unit(&cluster, ComputeKind::RankCorrelation, 140.);
+
+        let b_corr = build_ordered_rank_corr_batch(
+            12,
+            vec![
+                (make_corr_matrix_req(vec![1], vec![2]), 1, 1),
+                (make_corr_matrix_req(vec![3], vec![]), 1, 1),
+            ],
+        );
+        {
+            let mut s = cluster.scheduler.lock().unwrap();
+            s.security_count_hint = 7_463;
+            s.submit(b_corr, TaskPriority::Normal);
+        }
+
+        // Allocate items onto local worker, then fail them in the requested order.
+        let (a0, _r0) = cluster.allocate(12, None).unwrap().unwrap();
+        assert_eq!(a0.requested_mb, 123, "{label}");
+        let fail_one = |a: Attempt, use_busy: bool| {
+            if use_busy {
+                crate::cluster::backend::retry_resource_busy_for_test(
+                    &cluster,
+                    WorkloadId::SeedRun(12),
+                    a.clone(),
+                )
+                .unwrap();
+            } else {
+                let mut s = cluster.scheduler.lock().unwrap();
+                assert!(s.settle(&a, ChunkExecStats::default(), false, true));
+                let mut c = a.chunk;
+                c.retry_at = Instant::now();
+                s.batches.get_mut(&12).unwrap().retries.push(c);
+            }
+            let mut nodes = cluster.nodes.lock().unwrap();
+            let n = nodes.get_mut(&1).unwrap();
+            n.pending.remove(&a.req_id);
+            n.telemetry.report_seq += 1;
+            n.telemetry.memory_reserved_mb = 0;
+        };
+        match scenario {
+            RetryScenario::RetryAndCursorCoexist => {
+                // Only idx 0 (123 MB) failed into retries; idx 1 (67 MB) stays at b.cursor == 1.
+                fail_one(a0, false);
+            }
+            RetryScenario::ForwardFailSettle => {
+                let (a1, _r1) = cluster.allocate(12, None).unwrap().unwrap();
+                assert_eq!(a1.requested_mb, 67, "{label}");
+                fail_one(a0, false);
+                fail_one(a1, false);
+            }
+            RetryScenario::ReverseFailSettle | RetryScenario::ReverseFailBusy => {
+                let (a1, _r1) = cluster.allocate(12, None).unwrap().unwrap();
+                assert_eq!(a1.requested_mb, 67, "{label}");
+                let use_busy = matches!(scenario, RetryScenario::ReverseFailBusy);
+                // Reverse failure order: 67 MB (idx 1) fails FIRST, 123 MB (idx 0) fails SECOND!
+                fail_one(a1, use_busy);
+                fail_one(a0, use_busy);
+            }
+        }
+        {
+            let mut s = cluster.scheduler.lock().unwrap();
+            let b = s.batches.get_mut(&12).unwrap();
+            b.backpressure_paused = true;
+            for c in &mut b.retries {
+                c.retry_at = Instant::now() + Duration::from_secs(60);
+            }
+        }
+
+        // Start 164 MB RunBacktest (160s) and set used_mb.
+        cluster
+            .scheduler
+            .lock()
+            .unwrap()
+            .submit(batch(10, 10, Arc::new(bt_in)), TaskPriority::Normal);
+        let (a_bt, _r_bt) = cluster.allocate(10, None).unwrap().unwrap();
+        assert_eq!(a_bt.requested_mb, 164, "{label}");
+        {
+            let mut nodes = cluster.nodes.lock().unwrap();
+            let t = &mut nodes.get_mut(&1).unwrap().telemetry;
+            t.report_seq += 1;
+            t.memory_used_mb = used_mb;
+            t.memory_reserved_mb = 164;
+        }
+        {
+            let mut s = cluster.scheduler.lock().unwrap();
+            let b = s.batches.get_mut(&12).unwrap();
+            b.backpressure_paused = false;
+            for c in &mut b.retries {
+                c.retry_at = Instant::now();
+            }
+        }
+
+        // Real allocate() blocks batch 12 on idx 0 (123 MB) and populates shortage + wait_started_at.
+        assert!(cluster.allocate(12, None).unwrap().is_none(), "{label}");
+        {
+            let mut s = cluster.scheduler.lock().unwrap();
+            let b = s.batches.get_mut(&12).unwrap();
+            let w = b.wait_started_at.unwrap_or_else(|| {
+                panic!(
+                    "{label}: wait_started_at=None blocked={:?} hard_error={:?} retries={} active={}",
+                    b.blocked_reason,
+                    b.hard_error,
+                    b.retries.len(),
+                    b.active.len()
+                )
+            });
+            let shifted = w - Duration::from_millis(59_500);
+            b.submitted_at = shifted;
+            b.wait_started_at = Some(shifted);
+        }
+        {
+            let mut nodes = cluster.nodes.lock().unwrap();
+            let t = &mut nodes.get_mut(&1).unwrap().telemetry;
+            t.report_seq += 1;
+            t.request_running_ms.insert(a_bt.req_id, 60_000);
+        }
+
+        // Snapshot MUST record exact [123, 67] (NEVER [123, 123])!
+        let demand = cluster.demand_snapshot();
+        let sl = demand.work.iter().find(|w| w.batch_id == Some(12)).unwrap();
+        let mems: Vec<u64> = sl
+            .ordered_runs
+            .iter()
+            .flat_map(|r| std::iter::repeat_n(r.min_memory_mb, r.count))
+            .collect();
+        assert_eq!(mems, vec![123, 67], "{label}");
+
+        autoscaler.set_gap_since_for_test(Some(Instant::now() - Duration::from_secs(60)));
+        autoscaler.reconcile(&cfg, &cluster, &shutdown).unwrap();
+        let snap = autoscaler.snapshot(&cluster);
+        assert_eq!(
+            snap.decision.reason, expected_reason,
+            "{label} eta={:?} proj={:?}",
+            snap.decision.eta_secs, snap.decision.projected_eta_secs
+        );
+        assert!(
+            (snap.decision.eta_secs.unwrap() - expected_eta).abs() < 1.,
+            "{label} eta={:?}",
+            snap.decision.eta_secs
+        );
+        assert!(
+            (snap.decision.projected_eta_secs.unwrap() - expected_proj).abs() < 1.,
+            "{label} proj={:?}",
+            snap.decision.projected_eta_secs
+        );
+        assert_eq!(
+            snap.decision.requested_instances, expected_launches,
+            "{label}"
+        );
+        assert_eq!(
+            ecs.lock().unwrap().run_instances_calls,
+            expected_launches,
+            "{label}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn autoscaler_blocked_cursor_fifo_timeline_and_end_to_end_completion_100s_and_140s() {
+    // R9 Cursor FIFO & Delayed/Missed Completion Timeline (`cursor-new.log` + `delayed-new.log`):
+    // 4C / 22,214 MB, used=22,025 (189 MB avail after settle), no cache, no pressure,
+    // 108 MB built-in RunBacktest until t=160s => initial busy avail = 81 MB (67 MB WOULD fit
+    // if jumped ahead, 123 MB is BLOCKED!).
+    // Strict FIFO cursor MUST NOT skip blocked 123 MB to start 67 MB:
+    // - 100s/item: debounce starts at t=0 (NOT missed), first order at t=60s (300 -> 220s, 1 Spot),
+    //   Spot joins at t=60+120=180s, real allocate/settle completes at t=280s (NOT t=360s)!
+    // - 140s/item: debounce starts at t=0 (NOT t=25s), first order at t=60s (380 -> 260s, 1 Spot),
+    //   Spot joins at t=60+120=180s, real allocate/settle completes at t=320s (NOT t=345s)!
+    // - Control (used=22,024 => 190 MB avail after settle, 140s/item): once 123 MB admits at t=160s,
+    //   cursor advances immediately and 67 MB runs concurrently => ETA=240s, within_target, 0 Spot!
+    for (
+        label,
+        used_mb,
+        item_secs,
+        expected_eta60,
+        expected_proj60,
+        expected_launches,
+        expected_done_t,
+    ) in [
+        (
+            "blocked_cursor_100s_end_to_end",
+            22_025u64,
+            100.,
+            300.,
+            220.,
+            1usize,
+            280.,
+        ),
+        (
+            "blocked_cursor_140s_end_to_end",
+            22_025,
+            140.,
+            380.,
+            260.,
+            1,
+            320.,
+        ),
+        (
+            "both_fit_190_140s_concurrent_control",
+            22_024,
+            140.,
+            240.,
+            240.,
+            0,
+            300.,
+        ),
+    ] {
+        let (endpoint, ecs) = start_loopback_ecs().await;
+        let (_dir, cfg, cluster, autoscaler) = prod_reconcile_fixture(endpoint);
+        let (_tx, shutdown) = watch::channel(false);
+        *cluster.security_count_hint.lock().unwrap() = Some((Instant::now(), 7_463));
+        {
+            let mut nodes = cluster.nodes.lock().unwrap();
+            let local = nodes.get_mut(&1).unwrap();
+            if !local
+                .hello
+                .capabilities
+                .compute_kinds
+                .contains(&ComputeKind::RunBacktest)
+            {
+                local
+                    .hello
+                    .capabilities
+                    .compute_kinds
+                    .push(ComputeKind::RunBacktest);
+            }
+            local.telemetry.memory_used_mb = 0;
+            local.telemetry.reclaimable_cache_mb = 0;
+            local.telemetry.memory_pressure = false;
+        }
+
+        let bt_req = make_backtest_with_lookback("2024-01-02", "2024-01-22", 17);
+        let bt_in = Input::new(bt_req, None).unwrap();
+        let bt_units = bt_in.units(0..1).max(1) as f64;
+        set_unit(&cluster, ComputeKind::RunBacktest, 160. / bt_units);
+        set_unit(&cluster, ComputeKind::RankCorrelation, item_secs);
+        {
+            let mut s = cluster.scheduler.lock().unwrap();
+            s.security_count_hint = 7_463;
+            s.submit(batch(10, 10, Arc::new(bt_in)), TaskPriority::Normal);
+        }
+        let (a_bt, _r_bt) = cluster.allocate(10, None).unwrap().unwrap();
+        assert_eq!(a_bt.requested_mb, 108, "{label}");
+
+        {
+            let mut nodes = cluster.nodes.lock().unwrap();
+            let t = &mut nodes.get_mut(&1).unwrap().telemetry;
+            t.report_seq += 1;
+            t.memory_used_mb = used_mb;
+            t.memory_reserved_mb = a_bt.requested_mb;
+        }
+
+        let b_corr = build_ordered_rank_corr_batch(
+            12,
+            vec![
+                (make_corr_matrix_req(vec![1], vec![2]), 1, 1),
+                (make_corr_matrix_req(vec![3], vec![]), 1, 1),
+            ],
+        );
+        cluster
+            .scheduler
+            .lock()
+            .unwrap()
+            .submit(b_corr, TaskPriority::Normal);
+
+        // Real allocate() at t=0 blocks batch 12 (busy avail = 81 MB < 123 MB, even though 67 <= 81!).
+        assert!(cluster.allocate(12, None).unwrap().is_none(), "{label}");
+        let t0_wait = cluster.scheduler.lock().unwrap().batches[&12]
+            .wait_started_at
+            .unwrap();
+
+        // Step continuous reconcile timeline from t=0..=65s!
+        let mut debounce_started_at: Option<u64> = None;
+        let mut first_order_t: Option<u64> = None;
+        for step_secs in (0u64..=65).step_by(5) {
+            {
+                let mut nodes = cluster.nodes.lock().unwrap();
+                let t = &mut nodes.get_mut(&1).unwrap().telemetry;
+                t.report_seq += 1;
+                t.request_running_ms.insert(a_bt.req_id, step_secs * 1000);
+            }
+            {
+                let mut s = cluster.scheduler.lock().unwrap();
+                let shifted = if step_secs == 60 && expected_launches == 0 {
+                    t0_wait - Duration::from_millis(59_500)
+                } else {
+                    t0_wait - Duration::from_secs(step_secs)
+                };
+                let b = s.batches.get_mut(&12).unwrap();
+                b.submitted_at = shifted;
+                b.wait_started_at = Some(shifted);
+            }
+            if step_secs > 0
+                && let Some(start_t) = debounce_started_at
+            {
+                let elapsed = step_secs - start_t;
+                autoscaler
+                    .set_gap_since_for_test(Some(Instant::now() - Duration::from_secs(elapsed)));
+            }
+            let prev_calls = ecs.lock().unwrap().run_instances_calls;
+            autoscaler.reconcile(&cfg, &cluster, &shutdown).unwrap();
+            let snap = autoscaler.snapshot(&cluster);
+            let now_calls = ecs.lock().unwrap().run_instances_calls;
+            if debounce_started_at.is_none() && snap.decision.reason == "debouncing" {
+                debounce_started_at = Some(step_secs);
+            }
+            if first_order_t.is_none() && now_calls > prev_calls {
+                first_order_t = Some(step_secs);
+            }
+            if step_secs == 60 {
+                assert!(
+                    (snap.decision.eta_secs.unwrap() - expected_eta60).abs() < 1.,
+                    "{label} t=60s eta={:?} expected={expected_eta60}",
+                    snap.decision.eta_secs
+                );
+                assert!(
+                    (snap.decision.projected_eta_secs.unwrap() - expected_proj60).abs() < 1.,
+                    "{label} t=60s proj={:?} expected={expected_proj60}",
+                    snap.decision.projected_eta_secs
+                );
+                assert_eq!(
+                    snap.decision.requested_instances, expected_launches,
+                    "{label} t=60s"
+                );
+            }
+        }
+        assert_eq!(
+            ecs.lock().unwrap().run_instances_calls,
+            expected_launches,
+            "{label}: no duplicate launches after t=60s"
+        );
+        if expected_launches == 1 {
+            assert_eq!(
+                debounce_started_at,
+                Some(0),
+                "{label}: debounce MUST start at t=0 (NOT delayed to t=25s)"
+            );
+            assert_eq!(
+                first_order_t,
+                Some(60),
+                "{label}: first order MUST occur right at t=60s (NOT t=85s or missed)"
+            );
+        } else {
+            assert_eq!(first_order_t, None, "{label}");
+        }
+
+        // Now drive real allocate/settle end-to-end with Spot joining at first_order_t + 120s!
+        // At t=160s: RunBacktest settles on local worker.
+        assert!(cluster.scheduler.lock().unwrap().settle(
+            &a_bt,
+            ChunkExecStats::default(),
+            true,
+            true
+        ));
+        {
+            let mut nodes = cluster.nodes.lock().unwrap();
+            let n = nodes.get_mut(&1).unwrap();
+            n.pending.remove(&a_bt.req_id);
+            n.telemetry.report_seq += 1;
+            n.telemetry.request_running_ms.remove(&a_bt.req_id);
+            n.telemetry.memory_reserved_mb = 0;
+        }
+        let (a0, _r0) = cluster.allocate(12, None).unwrap().unwrap();
+        assert_eq!(a0.requested_mb, 123, "{label}");
+        let item0_done_t = 160. + item_secs;
+        {
+            let mut nodes = cluster.nodes.lock().unwrap();
+            let t = &mut nodes.get_mut(&1).unwrap().telemetry;
+            t.report_seq += 1;
+            t.memory_reserved_mb = 123;
+        }
+        let item1_done_t = if let Some((a1, _r1)) = cluster.allocate(12, None).unwrap() {
+            // Concurrent admission at t=160s (avail=190 MB control): no waiting for item 0!
+            assert_eq!(a1.requested_mb, 67, "{label}");
+            160. + item_secs
+        } else {
+            // Join the ordered 64C Spot worker at first_order_t + 120s (t=180s)!
+            let join_t = first_order_t.expect("must have ordered Spot") as f64 + 120.;
+            let (mut spot, _rx_spot) = node(2, 64);
+            spot.hello.kind = WorkerKind::Remote;
+            spot.hello.total_memory_mb = 262_144;
+            spot.hello.memory_limit_mb = 209_715;
+            spot.telemetry.memory_safe_limit_mb = 209_715;
+            cluster.nodes.lock().unwrap().insert(2, spot);
+            let (a1, _r1) = cluster.allocate(12, None).unwrap().unwrap();
+            assert_eq!(a1.worker, 2, "{label}: item 1 must run on joined 64C Spot");
+            assert_eq!(a1.requested_mb, 67, "{label}");
+            join_t + item_secs
+        };
+        let real_done_t = item0_done_t.max(item1_done_t);
+        assert!(
+            (real_done_t - expected_done_t).abs() < 1e-6,
+            "{label}: real completion t={real_done_t}s expected={expected_done_t}s"
+        );
+    }
+}
+
+#[test]
+fn autoscaler_retry_backoff_transition_and_prefetch_forecast_conservation_boundaries() {
+    // Watch-item A: Ready vs backoff retry candidate order & shortage ownership before/after
+    // `retry_at` elapses — verifies zero double counting and zero shortage leakage.
+    {
+        let (_dir, c) = cluster();
+        *c.security_count_hint.lock().unwrap() = Some((Instant::now(), 7_463));
+        let (mut local, _rx) = node(1, 4);
+        local.hello.total_memory_mb = 32_768;
+        local.hello.memory_limit_mb = 22_214;
+        local.telemetry.report_seq = 1;
+        local.telemetry.memory_safe_limit_mb = 22_214;
+        local.telemetry.memory_used_mb = 0;
+        c.nodes.lock().unwrap().insert(1, local);
+        set_unit(&c, ComputeKind::RankCorrelation, 140.);
+
+        let b_corr = build_ordered_rank_corr_batch(
+            12,
+            vec![
+                (make_corr_matrix_req(vec![1], vec![2]), 1, 1),
+                (make_corr_matrix_req(vec![3], vec![]), 1, 1),
+            ],
+        );
+        {
+            let mut s = c.scheduler.lock().unwrap();
+            s.security_count_hint = 7_463;
+            s.submit(b_corr, TaskPriority::Normal);
+        }
+        let (a0, _r0) = c.allocate(12, None).unwrap().unwrap();
+        let (a1, _r1) = c.allocate(12, None).unwrap().unwrap();
+        assert_eq!(a0.requested_mb, 123);
+        assert_eq!(a1.requested_mb, 67);
+        {
+            let mut s = c.scheduler.lock().unwrap();
+            assert!(s.settle(&a0, ChunkExecStats::default(), false, true));
+            assert!(s.settle(&a1, ChunkExecStats::default(), false, true));
+            let b = s.batches.get_mut(&12).unwrap();
+            // Push idx 1 ready (retry_at <= now) and idx 0 in backoff (retry_at > now).
+            let mut c1 = a1.chunk;
+            c1.retry_at = Instant::now();
+            let mut c0 = a0.chunk;
+            c0.retry_at = Instant::now() + Duration::from_secs(60);
+            b.retries.push(c1);
+            b.retries.push(c0);
+        }
+        let _busy_rx = {
+            let mut nodes = c.nodes.lock().unwrap();
+            let n = nodes.get_mut(&1).unwrap();
+            n.pending.remove(&a0.req_id);
+            n.pending.remove(&a1.req_id);
+            let (tx, rx) = oneshot::channel();
+            n.pending.insert(
+                999_999,
+                Pending {
+                    sampled: false,
+                    load: None,
+                    progress_tx: None,
+                    workload: WorkloadId::SeedRun(99),
+                    reply: tx,
+                },
+            );
+            n.telemetry.report_seq += 1;
+            n.telemetry.memory_used_mb = 22_180; // avail = 34 MB < 67 MB => blocks ready idx 1
+            n.telemetry.memory_reserved_mb = 0;
+            rx
+        };
+        // Before idx 0 backoff expires: real allocate() tries ready idx 1 (67 MB) and sets shortage=67.
+        assert_eq!(
+            c.allocate(12, None)
+                .unwrap()
+                .map(|(a, _)| (a.chunk.range, a.requested_mb)),
+            None
+        );
+        let snap_backoff = c.demand_snapshot();
+        assert!((snap_backoff.unassigned - 280.).abs() < 1e-6);
+        let b12_slices: Vec<_> = snap_backoff
+            .work
+            .iter()
+            .filter(|w| w.batch_id == Some(12))
+            .collect();
+        // 1 ordered_runs slice for ready idx 1 (67 MB) + 1 single_host backoff slice for idx 0 (123 MB).
+        assert_eq!(b12_slices.len(), 2);
+        let ready_sl = b12_slices
+            .iter()
+            .find(|w| !w.ordered_runs.is_empty())
+            .unwrap();
+        let backoff_sl = b12_slices
+            .iter()
+            .find(|w| w.ordered_runs.is_empty())
+            .unwrap();
+        assert_eq!(ready_sl.ordered_runs[0].min_memory_mb, 67);
+        assert_eq!(backoff_sl.min_memory_mb, 123);
+        assert!(backoff_sl.single_host);
+
+        // Once idx 0 backoff expires: real allocate() flips candidate to idx 0 (smallest range.start),
+        // snapshot merges both into a single FIFO ordered_runs [(1, 123 MB), (1, 67 MB)] with exact 280s!
+        {
+            let mut s = c.scheduler.lock().unwrap();
+            for ch in &mut s.batches.get_mut(&12).unwrap().retries {
+                ch.retry_at = Instant::now();
+            }
+        }
+        assert!(c.allocate(12, None).unwrap().is_none());
+        let snap_ready = c.demand_snapshot();
+        assert!((snap_ready.unassigned - 280.).abs() < 1e-6);
+        let ready_slices: Vec<_> = snap_ready
+            .work
+            .iter()
+            .filter(|w| w.batch_id == Some(12))
+            .collect();
+        assert_eq!(ready_slices.len(), 1);
+        let mems: Vec<u64> = ready_slices[0]
+            .ordered_runs
+            .iter()
+            .flat_map(|r| std::iter::repeat_n(r.min_memory_mb, r.count))
+            .collect();
+        assert_eq!(mems, vec![123, 67]);
+    }
+
+    // Watch-item B: Prefetch window advancement (`ordered_enqueued()`) vs `SupplyForecast` debit
+    // — verifies exact conservation (zero premature counting and zero double counting) at 0, 34,
+    // and 40 prefetched items out of a 40-item ordered batch.
+    {
+        let (_dir, c) = cluster();
+        *c.security_count_hint.lock().unwrap() = Some((Instant::now(), 7_463));
+        let (mut local, _rx) = node(1, 17);
+        local.hello.total_memory_mb = 32_768;
+        local.hello.memory_limit_mb = 22_214;
+        local.telemetry.report_seq = 1;
+        local.telemetry.memory_safe_limit_mb = 22_214;
+        c.nodes.lock().unwrap().insert(1, local);
+        set_unit(&c, ComputeKind::RankCorrelation, 10.);
+
+        let total = 40usize;
+        let specs: Vec<_> = (0..total)
+            .map(|_| qsuite_worker_proto::OrderedItemSpec {
+                kind: ComputeKind::RankCorrelation,
+                work_units: 1,
+                max_parallelism: 1,
+                requires_lightgbm: false,
+                device_preference: None,
+                required_gru_backend: None,
+                required_target_abi: None,
+            })
+            .collect();
+        let ordered_in = Arc::new(Input::ordered(ComputeKind::RankCorrelation, specs, None));
+        let mut b = batch(20, 20, Arc::clone(&ordered_in));
+        b.streaming = true;
+        c.forecast(SupplyForecast {
+            task_id: 20,
+            run_epoch: 1,
+            stage: "rank_corr".into(),
+            spec: crate::cluster::ComputeDemandSpec {
+                kind: ComputeKind::RankCorrelation,
+                min_memory_mb: 67,
+                requires_lightgbm: false,
+                required_gru_backend: None,
+                required_target_abi: None,
+            },
+            seq: 1,
+            units: total,
+            max_parallelism: total,
+            expires_at: Instant::now() + Duration::from_secs(600),
+        });
+        {
+            let mut s = c.scheduler.lock().unwrap();
+            s.security_count_hint = 7_463;
+            // Submit ordered batch with enqueued=0: must NOT debit forecast prematurely!
+            s.submit(b, TaskPriority::Normal);
+        }
+
+        // At enqueued=0: unassigned=0, forecast=400s (40 * 10s), exact total=400s!
+        let d0 = c.demand_snapshot();
+        assert!((d0.unassigned - 0.).abs() < 1e-6);
+        assert!((d0.forecast_core_secs - 400.).abs() < 1e-6);
+        assert_eq!(d0.forecast_parallelism, 40);
+
+        // Enqueue 34 items (17C natural lookahead) and debit forecast 1:1 atomically (matching backend.rs:1665-1687).
+        for idx in 0..34 {
+            let mut s = c.scheduler.lock().unwrap();
+            if let Some(ord) = &ordered_in.ordered {
+                let mut g = ord.lock().unwrap();
+                let req = if idx == 0 {
+                    make_corr_matrix_req(vec![1], vec![])
+                } else {
+                    make_corr_matrix_req(vec![(idx + 1) as i64], vec![(idx + 1001) as i64])
+                };
+                g.ready
+                    .insert(idx, crate::cluster::batch::ReadyItem::new(req).unwrap());
+                g.enqueued = idx + 1;
+            }
+            s.debit_forecast_item(
+                WorkloadId::SeedRun(20),
+                1,
+                ComputeKind::RankCorrelation,
+                1,
+                1,
+            );
+        }
+        let d34 = c.demand_snapshot();
+        assert!((d34.unassigned - 340.).abs() < 1e-6);
+        assert!((d34.forecast_core_secs - 60.).abs() < 1e-6);
+        assert!(((d34.unassigned + d34.forecast_core_secs) - 400.).abs() < 1e-6);
+        assert_eq!(d34.forecast_parallelism, 6);
+        let actual_sl = d34.work.iter().find(|w| w.batch_id == Some(20)).unwrap();
+        assert_eq!(actual_sl.ordered_runs.len(), 2);
+        assert_eq!(actual_sl.ordered_runs[0].count, 1);
+        assert_eq!(actual_sl.ordered_runs[0].min_memory_mb, 67);
+        assert_eq!(actual_sl.ordered_runs[1].count, 33);
+        assert_eq!(actual_sl.ordered_runs[1].min_memory_mb, 123);
+
+        // Enqueue remaining 6 items (34..40): forecast drains to 0, unassigned=400s, zero double count!
+        for idx in 34..total {
+            let mut s = c.scheduler.lock().unwrap();
+            if let Some(ord) = &ordered_in.ordered {
+                let mut g = ord.lock().unwrap();
+                let req = make_corr_matrix_req(vec![(idx + 1) as i64], vec![(idx + 1001) as i64]);
+                g.ready
+                    .insert(idx, crate::cluster::batch::ReadyItem::new(req).unwrap());
+                g.enqueued = idx + 1;
+                if idx + 1 == total {
+                    g.closed = true;
+                }
+            }
+            s.debit_forecast_item(
+                WorkloadId::SeedRun(20),
+                1,
+                ComputeKind::RankCorrelation,
+                1,
+                1,
+            );
+        }
+        let d40 = c.demand_snapshot();
+        assert!((d40.unassigned - 400.).abs() < 1e-6);
+        assert!((d40.forecast_core_secs - 0.).abs() < 1e-6);
+        assert_eq!(d40.forecast_parallelism, 0);
+        assert!(
+            d40.work
+                .iter()
+                .all(|w| w.source == crate::DemandSource::Actual)
+        );
     }
 }
