@@ -3971,6 +3971,9 @@ fn v30_jobs_v19_to_v32_jobs_v20_arena_migration_lossless() {
          ALTER TABLE mining_ranges DROP COLUMN max_two_sided_turnover;
          ALTER TABLE mining_ranges DROP COLUMN min_margin_bps;
          ALTER TABLE mining_ranges DROP COLUMN min_rank_autocorr_1d;
+         ALTER TABLE mining_ranges DROP COLUMN ic_horizon;
+         ALTER TABLE mining_ranges DROP COLUMN min_rank_ic;
+         ALTER TABLE mining_ranges DROP COLUMN min_rank_ic_ann_ir;
          ALTER TABLE study_factor_sets DROP COLUMN quota_shortfalls_json;
          ALTER TABLE study_factor_set_slices DROP COLUMN quota_shortfalls_json;
          DELETE FROM schema_migrations WHERE (namespace='factor' AND version>=31) OR (namespace='jobs' AND version>=20);
@@ -4286,6 +4289,7 @@ async fn gp_run_manager_lifecycle_and_model_stats_metrics() {
             qsuite_jobs::StartGpRun {
                 name: Some("bad".into()),
                 config: cfg.clone(),
+                ..Default::default()
             },
         )
         .await;
@@ -4299,6 +4303,7 @@ async fn gp_run_manager_lifecycle_and_model_stats_metrics() {
             qsuite_jobs::StartGpRun {
                 name: Some("mgr_gp".into()),
                 config: cfg,
+                ..Default::default()
             },
         )
         .await
@@ -4401,6 +4406,7 @@ async fn gp_run_manager_lifecycle_and_model_stats_metrics() {
             qsuite_jobs::StartGpRun {
                 name: Some("mgr_gp_pr".into()),
                 config: cfg2,
+                ..Default::default()
             },
         )
         .await

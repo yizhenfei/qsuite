@@ -7,6 +7,8 @@ import { applyEdits, serializeConfig } from './miningSettings';
 import type { Edits, MiningConfig } from './miningSettings';
 import { modelParameters, numericParameters, validateParameters } from './llmParameters';
 import type { NumericParameters } from './llmParameters';
+import { applyArenaDefaultsToForm, stripUntouchedArenaGatesFromToml } from './arenaJobConfig';
+import type { ExplicitArenaGates } from './arenaJobConfig';
 import type { LlmModel, MiningArenaRecord, MiningUniverse } from '../api/types';
 
 export type ConfigMode = 'ui' | 'toml';
@@ -131,7 +133,13 @@ export function countModifiedAdvanced(form: MiningFormState, defaults = LEGACY_S
   }).length;
 }
 
-export function buildTomlFromForm(form: MiningFormState, config: MiningConfig, model?: LlmModel) {
+export function buildTomlFromForm(
+  form: MiningFormState,
+  config: MiningConfig,
+  model?: LlmModel,
+  range?: MiningArenaRecord,
+  explicitGates?: ExplicitArenaGates,
+) {
   const edits: Edits = {};
   for (const { field, toml } of numericParameters) {
     edits[`llm.${toml}`] = field === 'temperature' && !model?.supports_temperature ? '' : form[field];
@@ -140,6 +148,7 @@ export function buildTomlFromForm(form: MiningFormState, config: MiningConfig, m
     edits[jobFields[field].join('.')] = form[field];
   }
   const result = applyEdits(config, edits);
+  stripUntouchedArenaGatesFromToml(result, range, explicitGates);
   if (model?.reasoning_efforts.length) result.llm.reasoning_effort = form.reasoningEffort;
   if (form.extraPrompt.trim()) result.llm.extra_prompt = form.extraPrompt;
   if (!form.endDate && config.eval.end_date !== undefined) result.eval.end_date = '';
@@ -359,7 +368,10 @@ export function MiningConfigBody({
   busy?: boolean;
 }) {
   const [advancedOpen, setAdvancedOpen] = useState(false);
-  const modifiedAdvancedCount = countModifiedAdvanced(form, range ? { ...(defaults ?? LEGACY_SNAPSHOT_DEFAULTS), minListDays: form.minListDays } : defaults);
+  const modifiedAdvancedCount = countModifiedAdvanced(
+    form,
+    range ? applyArenaDefaultsToForm(defaults ?? LEGACY_SNAPSHOT_DEFAULTS, range) : defaults,
+  );
   const parsedRounds = num(form.maxRounds);
   const parsedTokens = num(form.maxTokens);
   const recommendedTokens = Number.isInteger(parsedRounds) && parsedRounds > 0
@@ -427,6 +439,9 @@ export function MiningConfigBody({
 
           {range ? <section className="surface job-section">
             继承靶场口径：{range.name} ({range.start_date} ~ {range.end_date}) · {range.universe} · {range.bar_interval} · {neutralizeLabel(range.neutralize)} · {range.exec_price}
+            {range.market !== 'crypto' && ` · ${range.ic_horizon ?? 1}d IC`}
+            {range.min_rank_ic != null && ` · RankIC≥${range.min_rank_ic}`}
+            {range.min_rank_ic_ann_ir != null && ` · 年化IR≥${range.min_rank_ic_ann_ir}`}
           </section> : <section className="surface job-section">
             <div className="section-heading">
               <h3>评测范围</h3>
@@ -558,7 +573,7 @@ export function MiningConfigBody({
                         onChange={(event) => patchForm?.('decay', event.target.value)} />
                     </label>
                     <label>IC 预测期（天）
-                      <input className="mono" type="number" min={1} max={60} step={1} disabled={locked} value={form.icHorizon}
+                      <input className="mono" type="number" min={1} max={60} step={1} disabled={locked || !!range} value={form.icHorizon}
                         onChange={(event) => patchForm?.('icHorizon', event.target.value)} />
                     </label>
                   </div>

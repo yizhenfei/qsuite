@@ -22,7 +22,7 @@ const GRU_RUN_SELECT: &str = "SELECT
 
 const ACCEPTED_IDS_STUDY: &str =
     "SELECT factor_id FROM study_factors WHERE study_id=? AND status='accepted' ORDER BY factor_id";
-const ACCEPTED_IDS_RANGE: &str = "SELECT factor_id FROM mining_arena_factors WHERE arena_id=? AND status='accepted' ORDER BY factor_id";
+const ACCEPTED_IDS_RANGE: &str = "SELECT rf.factor_id FROM mining_arena_factors rf JOIN mining_arenas ma ON ma.id=rf.arena_id JOIN factor_evals e ON e.id=rf.eval_id WHERE rf.arena_id=? AND e.ic_horizon=ma.ic_horizon AND rf.status='accepted' ORDER BY rf.factor_id";
 
 fn combine_study(tx: &Connection, id: i64, seq: Option<i32>) -> Result<StudyRecord> {
     let study = load_study(tx, Some(id))?;

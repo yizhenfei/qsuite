@@ -177,7 +177,8 @@ pub fn evaluate_quality_gate(
 }
 
 /// Evaluates only the mining arena's configured cross-sectional admission gates
-/// (`min_margin_bps`, `max_two_sided_turnover`, `min_rank_autocorr_1d`).
+/// (`min_margin_bps`, `max_two_sided_turnover`, `min_rank_autocorr_1d`,
+/// `min_rank_ic`, `min_rank_ic_ann_ir`).
 /// Used by single-run GRU `train` inside a gated arena so it can never bypass arena gates
 /// without spuriously applying multi-trial `mine` defaults on ungated arenas.
 pub fn evaluate_arena_admission_gate(
@@ -198,6 +199,16 @@ pub fn evaluate_arena_admission_gate(
     let (_, _, positive_period_ratio, max_single_period_share) = yearly_period_stats(report);
     let rank_autocorr_1d = report.research.as_ref().and_then(|r| r.rank_autocorr_1d);
     let mut failures = Vec::new();
+    if let Some(min_ic) = gate.min_rank_ic
+        && !at_least(report.rank_ic.mean, min_ic)
+    {
+        failures.push(QualityFailure::WeakRankIc);
+    }
+    if let Some(min_ir) = gate.min_rank_ic_ann_ir
+        && !at_least(report.rank_ic.annualized_ir, min_ir)
+    {
+        failures.push(QualityFailure::LowRankIcIr);
+    }
     if let Some(min_margin) = gate.min_margin_bps
         && !at_least(p.margin_bps, min_margin)
     {

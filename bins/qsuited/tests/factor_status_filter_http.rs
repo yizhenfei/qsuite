@@ -212,6 +212,7 @@ async fn http_factors_status_filter_matches_status_counts_in_global_arena_and_st
             max_two_sided_turnover: None,
             min_margin_bps: None,
             min_rank_autocorr_1d: None,
+            ..Default::default()
         })
         .unwrap();
     let (_, eval_acc) = svc

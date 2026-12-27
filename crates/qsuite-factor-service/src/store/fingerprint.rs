@@ -613,9 +613,28 @@ impl FactorService {
         &self,
         arena_id: i64,
         fp_config_hash: &str,
+        dims: (usize, usize),
+        after_id: i64,
+        limit: usize,
+    ) -> Result<Vec<AcceptedExprFpMeta>> {
+        self.list_accepted_expr_fingerprint_meta_page_in_arena_for_horizon(
+            arena_id,
+            fp_config_hash,
+            dims,
+            after_id,
+            limit,
+            None,
+        )
+    }
+
+    pub fn list_accepted_expr_fingerprint_meta_page_in_arena_for_horizon(
+        &self,
+        arena_id: i64,
+        fp_config_hash: &str,
         (security_count, sample_days): (usize, usize),
         after_id: i64,
         limit: usize,
+        ic_horizon: Option<u32>,
     ) -> Result<Vec<AcceptedExprFpMeta>> {
         if limit == 0 {
             return Ok(Vec::new());
@@ -626,6 +645,8 @@ impl FactorService {
         let mut stmt = conn.prepare_cached(
             "SELECT f.id, f.expr_hash, fp.blob_sha256, fp.sample_days, fp.security_count
              FROM mining_arena_factors rf
+             JOIN mining_arenas ma ON ma.id = rf.arena_id
+             JOIN factor_evals e ON e.id = rf.eval_id
              JOIN factors f ON f.id = rf.factor_id
              LEFT JOIN factor_fingerprints fp
                ON fp.factor_id = f.id
@@ -633,7 +654,9 @@ impl FactorService {
               AND fp.security_count = ?3
               AND fp.sample_days = ?4
               AND fp.blob_sha256 != ''
-             WHERE rf.arena_id = ?1 AND rf.status = 'accepted' AND f.kind = 'expr'
+             WHERE rf.arena_id = ?1
+               AND e.ic_horizon = COALESCE(?7, ma.ic_horizon)
+               AND rf.status = 'accepted' AND f.kind = 'expr'
                AND f.id > ?5
              ORDER BY f.id ASC
              LIMIT ?6",
@@ -646,7 +669,8 @@ impl FactorService {
                     security_count,
                     sample_days,
                     after_id,
-                    limit as i64
+                    limit as i64,
+                    ic_horizon
                 ],
                 |row| {
                     let factor_id: i64 = row.get(0)?;
@@ -737,9 +761,28 @@ impl FactorService {
         &self,
         arena_id: i64,
         fp_config_hash: &str,
+        dims: (usize, usize),
+        after_id: i64,
+        limit: usize,
+    ) -> Result<Vec<AcceptedExprFpMeta>> {
+        self.list_accepted_fingerprint_meta_page_in_arena_for_horizon(
+            arena_id,
+            fp_config_hash,
+            dims,
+            after_id,
+            limit,
+            None,
+        )
+    }
+
+    pub fn list_accepted_fingerprint_meta_page_in_arena_for_horizon(
+        &self,
+        arena_id: i64,
+        fp_config_hash: &str,
         (security_count, sample_days): (usize, usize),
         after_id: i64,
         limit: usize,
+        ic_horizon: Option<u32>,
     ) -> Result<Vec<AcceptedExprFpMeta>> {
         if limit == 0 {
             return Ok(Vec::new());
@@ -750,6 +793,8 @@ impl FactorService {
         let mut stmt = conn.prepare_cached(
             "SELECT f.id, f.expr_hash, fp.blob_sha256, fp.sample_days, fp.security_count
              FROM mining_arena_factors rf
+             JOIN mining_arenas ma ON ma.id = rf.arena_id
+             JOIN factor_evals e ON e.id = rf.eval_id
              JOIN factors f ON f.id = rf.factor_id
              LEFT JOIN factor_fingerprints fp
                ON fp.factor_id = f.id
@@ -757,7 +802,9 @@ impl FactorService {
               AND fp.security_count = ?3
               AND fp.sample_days = ?4
               AND fp.blob_sha256 != ''
-             WHERE rf.arena_id = ?1 AND rf.status = 'accepted'
+             WHERE rf.arena_id = ?1
+               AND e.ic_horizon = COALESCE(?7, ma.ic_horizon)
+               AND rf.status = 'accepted'
                AND f.id > ?5
              ORDER BY f.id ASC
              LIMIT ?6",
@@ -770,7 +817,8 @@ impl FactorService {
                     security_count,
                     sample_days,
                     after_id,
-                    limit as i64
+                    limit as i64,
+                    ic_horizon
                 ],
                 |row| {
                     let factor_id: i64 = row.get(0)?;

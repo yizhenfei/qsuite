@@ -1352,6 +1352,18 @@ fn synthesize_targeted_mine_config(
         if !effective_auto_flip {
             quality.insert("auto_flip_sign".into(), toml::Value::Boolean(false));
         }
+        quality.insert(
+            "min_ic_periods".into(),
+            toml::Value::Integer(base_config.quality_gate.min_ic_periods as i64),
+        );
+        quality.insert(
+            "min_rank_ic_mean".into(),
+            toml::Value::Float(base_config.quality_gate.min_rank_ic_mean),
+        );
+        quality.insert(
+            "min_rank_ic_ann_ir".into(),
+            toml::Value::Float(base_config.quality_gate.min_rank_ic_ann_ir),
+        );
         if let Some(turnover) = effective_turnover {
             quality.insert(
                 "max_two_sided_turnover".into(),
@@ -1430,6 +1442,7 @@ fn synthesize_targeted_mine_config(
         eval.insert("min_list_days".into(), arena.min_list_days.into());
         eval.insert("neutralize".into(), arena.neutralize.clone().into());
         eval.insert("exec_price".into(), arena.exec_price.clone().into());
+        eval.insert("ic_horizon".into(), i64::from(arena.ic_horizon).into());
     }
 
     // Hard cap [budget]: max_candidates + max_rounds (locked to proposal)

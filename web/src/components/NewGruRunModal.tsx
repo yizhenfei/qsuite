@@ -221,6 +221,7 @@ export default function NewGruRunModal({
                 <span>闭合窗　{targetRange!.start_date} ~ {targetRange!.end_date}</span>
                 <span>中性化　{neutralizeLabel(targetRange!.neutralize)}</span>
                 <span>成交价　{execPriceLabel(targetRange!.exec_price)}</span>
+                {targetRange!.market !== 'crypto' && <span>主周期　{targetRange!.ic_horizon ?? 1}d IC</span>}
               </>
             ) : (
               <>

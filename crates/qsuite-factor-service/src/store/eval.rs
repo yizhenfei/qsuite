@@ -939,11 +939,34 @@ impl FactorService {
         target: &str,
         report: &FactorEvalReport,
     ) -> Result<(FactorRecord, i64)> {
+        Self::save_factor_eval_in_arena_with_horizon_check_in(tx, arena_id, target, report, true)
+    }
+
+    /// Saves a pre-v38 in-flight arena factor evaluation whose persisted request used a
+    /// non-default `ic_horizon` before `mining_arenas.ic_horizon` existed.
+    /// Callers MUST first verify `report.config.ic_horizon == persisted_spec.ic_horizon`.
+    pub fn save_legacy_factor_eval_in_arena_in(
+        tx: &Transaction<'_>,
+        arena_id: i64,
+        target: &str,
+        report: &FactorEvalReport,
+    ) -> Result<(FactorRecord, i64)> {
+        Self::save_factor_eval_in_arena_with_horizon_check_in(tx, arena_id, target, report, false)
+    }
+
+    fn save_factor_eval_in_arena_with_horizon_check_in(
+        tx: &Transaction<'_>,
+        arena_id: i64,
+        target: &str,
+        report: &FactorEvalReport,
+        enforce_ic_horizon: bool,
+    ) -> Result<(FactorRecord, i64)> {
         let range = mining_arenas::load_mining_arena(tx, arena_id)?;
         mining_arenas::require_active_arena(&range)?;
         let id = resolve_in_market(tx, &range.market, target)?;
         let factor = global_record(tx, id)?;
-        let eval_id = archive_arena_eval(tx, &range, &factor, report)?;
+        let eval_id =
+            archive_arena_eval_with_horizon_check(tx, &range, &factor, report, enforce_ic_horizon)?;
         Ok((arena_record(tx, arena_id, id)?, eval_id))
     }
 
@@ -2001,6 +2024,7 @@ fn global_status_counts(
 fn check_mining_arena_contract(
     range: &MiningArenaRecord,
     c: &qsuite_factor_types::eval::EvalSummaryConfig,
+    enforce_ic_horizon: bool,
 ) -> Result<()> {
     if range.market != "cn_a" {
         return Err(FactorServiceError::InvalidInput(format!(
@@ -2011,6 +2035,8 @@ fn check_mining_arena_contract(
     check_mining_arena_window(range, &c.start_date.to_string(), &c.end_date.to_string())?;
     let expected_min_list = range.min_list_days.to_string();
     let actual_min_list = c.min_list_days.to_string();
+    let expected_ic_horizon = range.ic_horizon.to_string();
+    let actual_ic_horizon = c.ic_horizon.to_string();
     let actual_neutralize = c.neutralize.to_string();
     let actual_exec_price = c.exec_price.to_string();
     for (mismatch, field, expected, actual) in [
@@ -2044,6 +2070,12 @@ fn check_mining_arena_contract(
             range.exec_price.as_str(),
             actual_exec_price.as_str(),
         ),
+        (
+            enforce_ic_horizon && c.ic_horizon != range.ic_horizon as usize,
+            "ic_horizon",
+            expected_ic_horizon.as_str(),
+            actual_ic_horizon.as_str(),
+        ),
     ] {
         if mismatch {
             return Err(FactorServiceError::InvalidInput(format!(
@@ -2061,6 +2093,16 @@ pub(super) fn archive_arena_eval(
     factor: &FactorRecord,
     report: &FactorEvalReport,
 ) -> Result<i64> {
+    archive_arena_eval_with_horizon_check(tx, range, factor, report, true)
+}
+
+pub(super) fn archive_arena_eval_with_horizon_check(
+    tx: &Connection,
+    range: &MiningArenaRecord,
+    factor: &FactorRecord,
+    report: &FactorEvalReport,
+    enforce_ic_horizon: bool,
+) -> Result<i64> {
     if factor.expr_hash != report.expr_hash {
         return Err(FactorServiceError::Storage(format!(
             "evaluation expression hash differs from factor #{}",
@@ -2068,7 +2110,7 @@ pub(super) fn archive_arena_eval(
         )));
     }
     let c = &report.config;
-    check_mining_arena_contract(range, c)?;
+    check_mining_arena_contract(range, c, enforce_ic_horizon)?;
     let detail = serde_json::to_string(&StoredEvalDetail {
         research: report.research,
         yearly_breakdown: report.yearly_breakdown.clone(),

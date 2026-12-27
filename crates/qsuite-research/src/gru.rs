@@ -485,9 +485,11 @@ fn run_trials(
             if cfg.factor_set_id.is_some() {
                 return Err(invalid("global range GRU run cannot specify factor_set_id"));
             }
+            cfg.eval.ic_horizon = range.ic_horizon as usize;
             if let Some(mine) = &mut cfg.mine {
+                mine.eval.ic_horizon = range.ic_horizon as usize;
                 mine.quality_gate.validate().map_err(invalid)?;
-                range.tighten_quality_gate(&mut mine.quality_gate);
+                range.enforce_quality_gate_floors(&mut mine.quality_gate);
             } else {
                 if let Some(existing) = &cfg.arena_admission_gate {
                     existing.validate().map_err(invalid)?;
@@ -1507,15 +1509,16 @@ impl Run<'_> {
         let mut after_id = i64::MIN;
         loop {
             let page = match self.scope {
-                GruScope::Arena(arena_id) => {
-                    self.store.list_accepted_fingerprint_meta_page_in_arena(
+                GruScope::Arena(arena_id) => self
+                    .store
+                    .list_accepted_fingerprint_meta_page_in_arena_for_horizon(
                         arena_id,
                         fp.fp_config_hash.as_str(),
                         self.meta.expected_dims,
                         after_id,
                         256,
-                    )?
-                }
+                        Some(self.cfg.eval.ic_horizon as u32),
+                    )?,
                 GruScope::Study { study_id, .. } => {
                     self.store.list_accepted_fingerprint_meta_page(
                         study_id,
