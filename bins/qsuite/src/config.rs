@@ -37,6 +37,7 @@ struct Project {
 pub struct Config {
     pub profile: Option<String>,
     pub study: Option<String>,
+    pub study_explicit: bool,
     pub url: String,
     pub token: String,
     pub timeout: u64,
@@ -106,9 +107,11 @@ impl Options {
             },
             None => Profile::default(),
         };
+        let study_explicit = self.study.is_some();
         Ok(Config {
             profile,
             study: self.study.or(project.study),
+            study_explicit,
             url: self.url.unwrap_or(selected.url),
             token: self.token.unwrap_or(selected.token),
             timeout: self.timeout.or(selected.timeout_secs).unwrap_or(60),

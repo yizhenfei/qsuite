@@ -642,6 +642,11 @@ impl FactorService {
                 "signal_role filter requires study_id".into(),
             ));
         }
+        if query.job_id.is_some() || query.proposal_id.is_some() {
+            return Err(FactorServiceError::InvalidInput(
+                "proposal_id and job_id filters cannot be used with study_id".into(),
+            ));
+        }
         let since = query.since.as_deref().map(normalize_since).transpose()?;
         let Some(mut conn) = self.open_ro_if_exists()? else {
             return Ok(FactorPage::default());
@@ -782,6 +787,8 @@ impl FactorService {
                 curation: curation::lookup(&tx, listed_id)?,
                 market: study.market.clone(),
                 arena_ids: arena_ids_for_factor(&tx, listed_id)?,
+                job_id: None,
+                proposal_id: None,
                 eval,
             });
         }
@@ -1105,6 +1112,18 @@ impl FactorService {
         let from = "
             FROM factors f
             LEFT JOIN mining_arena_factors rf_sel ON rf_sel.arena_id = ?7 AND rf_sel.factor_id = f.id";
+        let lineage_tables = mining_arenas::LineageTables::detect(&tx)?;
+        let lineage_active =
+            query.arena_id.is_some() || query.job_id.is_some() || query.proposal_id.is_some();
+        let arena_lineage = if query.arena_id.is_some() {
+            Some(mining_arenas::build_lineage_sql(
+                lineage_tables,
+                "rf_sel",
+                "?11",
+            ))
+        } else {
+            None
+        };
         let eval_join = "
             LEFT JOIN factor_evals e ON e.id = COALESCE(
                 rf_sel.eval_id,
@@ -1133,6 +1152,28 @@ impl FactorService {
             (_, None) | (None, Some(FactorStatus::Draft)) => {}
             (Some(_), Some(_)) => conditions.push_str(" AND rf_sel.status = ?2"),
             (None, Some(_)) => conditions.push_str(" AND 1 = 0"),
+        }
+        let mut lineage_join = String::new();
+        if let Some(ref lineage) = arena_lineage {
+            lineage_join = lineage.join_sql.clone();
+            conditions.push_str(&format!(
+                " AND (?9 IS NULL OR ({}) = ?9) AND (?10 IS NULL OR ({}) = ?10)",
+                lineage.visible_job_expr, lineage.visible_proposal_expr
+            ));
+        } else if lineage_active {
+            let maf_lineage = mining_arenas::build_lineage_sql(lineage_tables, "maf", "?11");
+            conditions.push_str(&format!(
+                " AND EXISTS (
+                      SELECT 1 FROM mining_arena_factors maf
+                      {}
+                      WHERE maf.factor_id = f.id
+                        AND (?9 IS NULL OR ({}) = ?9)
+                        AND (?10 IS NULL OR ({}) = ?10)
+                  )",
+                maf_lineage.join_sql,
+                maf_lineage.visible_job_expr,
+                maf_lineage.visible_proposal_expr
+            ));
         }
         let mut values = Vec::new();
         if effective_kinds.len() > 1 {
@@ -1212,28 +1253,46 @@ impl FactorService {
                 "json_extract(e.detail_json, '$.research.{field}') {direction} NULLS LAST, f.id"
             ),
         };
-        let filters: [&dyn rusqlite::ToSql; 8] = [
+        let status_param = query.status.map(|s| s.to_string());
+        let source_param = query.source.map(|s| s.to_string());
+        let kind_param = single_kind.map(|k| k.to_string());
+        let like_param = query.query.as_deref().and_then(like_pattern);
+        let principal_param = query.lineage_visibility.research_principal();
+        let mut filter_vec: Vec<&dyn rusqlite::ToSql> = vec![
             &query.universe,
-            &query.status.map(|s| s.to_string()),
-            &query.source.map(|s| s.to_string()),
+            &status_param,
+            &source_param,
             &since,
-            &single_kind.map(|k| k.to_string()),
-            &query.query.as_deref().and_then(like_pattern),
+            &kind_param,
+            &like_param,
             &query.arena_id,
             &query.market,
         ];
+        if lineage_active {
+            filter_vec.push(&query.job_id);
+            filter_vec.push(&query.proposal_id);
+            filter_vec.push(&principal_param);
+        }
         let bindings = || {
-            filters
-                .into_iter()
+            filter_vec
+                .iter()
+                .copied()
                 .chain(values.iter().map(|v| v as &dyn rusqlite::ToSql))
         };
         let offset = i64::try_from(query.offset).unwrap_or(i64::MAX);
         let limit = i64::try_from(query.limit.clamp(1, 200)).unwrap_or(50);
-        let sources = format!("{from} {curation_join}");
+        let sources = format!("{from} {curation_join} {lineage_join}");
         let universe = if query.universe.is_some() {
             "AND e.id IS NOT NULL"
         } else {
             ""
+        };
+        let lineage_select = match &arena_lineage {
+            Some(lineage) => format!(
+                ", ({}) AS lineage_job_id, ({}) AS lineage_proposal_id",
+                lineage.visible_job_expr, lineage.visible_proposal_expr
+            ),
+            None => ", NULL AS lineage_job_id, NULL AS lineage_proposal_id".to_owned(),
         };
         let mut page = FactorPage::default();
         // ID order can stop at the page boundary. An arena already pins a
@@ -1248,7 +1307,8 @@ impl FactorService {
                             row_number() OVER (ORDER BY {order}) AS pos
                      {sources} {eval_join} {conditions} {universe}
                  )
-                 SELECT totals.page_total, r.listed_id, r.listed_market, e.*
+                 SELECT totals.page_total, r.listed_id, r.listed_market,
+                        NULL AS lineage_job_id, NULL AS lineage_proposal_id, e.*
                  FROM (SELECT count(*) AS page_total FROM ranked) totals
                  LEFT JOIN ranked r ON r.pos > ? AND r.pos <= ?
                  LEFT JOIN factor_evals e ON e.id = r.eval_id
@@ -1272,7 +1332,7 @@ impl FactorService {
                 |row| row.get(0),
             )?;
             let sql = format!(
-                "SELECT NULL AS page_total, f.id AS listed_id, f.market AS listed_market, e.*
+                "SELECT NULL AS page_total, f.id AS listed_id, f.market AS listed_market{lineage_select}, e.*
                  {sources} {eval_join} {conditions} {universe} ORDER BY {order} LIMIT ? OFFSET ?"
             );
             (sql, [limit, offset])
@@ -1281,6 +1341,29 @@ impl FactorService {
         let mut rows = stmt.query(rusqlite::params_from_iter(
             bindings().chain(pagination.iter().map(|v| v as &dyn rusqlite::ToSql)),
         ))?;
+        let mut cross_arena_lineage_stmt = if query.arena_id.is_none() {
+            let maf_lineage = mining_arenas::build_lineage_sql(lineage_tables, "maf", "?4");
+            Some(tx.prepare(&format!(
+                "SELECT ({}) AS jid, ({}) AS pid
+                   FROM mining_arena_factors maf
+                   {}
+                  WHERE maf.factor_id = ?1
+                    AND (?2 IS NULL OR ({}) = ?2)
+                    AND (?3 IS NULL OR ({}) = ?3)
+                    AND (({}) IS NOT NULL OR ({}) IS NOT NULL)
+                  ORDER BY maf.added_at ASC, maf.arena_id ASC
+                  LIMIT 1",
+                maf_lineage.visible_job_expr,
+                maf_lineage.visible_proposal_expr,
+                maf_lineage.join_sql,
+                maf_lineage.visible_job_expr,
+                maf_lineage.visible_proposal_expr,
+                maf_lineage.visible_job_expr,
+                maf_lineage.visible_proposal_expr
+            ))?)
+        } else {
+            None
+        };
         while let Some(row) = rows.next()? {
             if let Some(total) = row.get("page_total")? {
                 page.total = total;
@@ -1293,6 +1376,20 @@ impl FactorService {
                 .get::<_, Option<i64>>("id")?
                 .map(|_| FactorEvalSummary::from_row(row))
                 .transpose()?;
+            let (job_id, proposal_id) = if let Some(ref mut lstmt) = cross_arena_lineage_stmt {
+                lstmt
+                    .query_row(
+                        params![listed_id, query.job_id, query.proposal_id, principal_param],
+                        |r| Ok((r.get::<_, Option<i64>>(0)?, r.get::<_, Option<i64>>(1)?)),
+                    )
+                    .optional()?
+                    .unwrap_or((None, None))
+            } else {
+                (
+                    row.get::<_, Option<i64>>("lineage_job_id")?,
+                    row.get::<_, Option<i64>>("lineage_proposal_id")?,
+                )
+            };
             let factor = match query.arena_id {
                 Some(rid) => arena_record(&tx, rid, listed_id)?,
                 None => global_record(&tx, listed_id)?,
@@ -1304,6 +1401,8 @@ impl FactorService {
                 curation: curation::lookup(&tx, listed_id)?,
                 market: listed_market,
                 arena_ids: arena_ids_for_factor(&tx, listed_id)?,
+                job_id,
+                proposal_id,
             });
         }
         page.universes = tx

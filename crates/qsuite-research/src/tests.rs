@@ -3085,6 +3085,7 @@ fn gru_rolling_continuation_combo_with_slice_extension_and_standalone_e2e() {
             status: FactorStatus::Accepted,
             source: FactorSource::Combine,
             mining_arena_id: None,
+            job_id: None,
             study_id: Some(study.id),
             segment_seq: Some(1),
             model_blob_sha256: &combo_sha,

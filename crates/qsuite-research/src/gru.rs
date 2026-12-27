@@ -1354,6 +1354,7 @@ impl Run<'_> {
                         },
                         source,
                         mining_arena_id,
+                        job_id: mining_arena_id.map(|_| self.run_id),
                         study_id,
                         segment_seq,
                         model_blob_sha256: &sha,

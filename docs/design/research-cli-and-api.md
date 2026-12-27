@@ -36,7 +36,7 @@ HTTP 各域注册路由时同步指定操作标识。认证中间件解析身份
 | study create、update、single-factor-benchmark | 创建增加 --exec-price 和 --min-list-days。更新仅发送显式字段，拒绝空更新。基准查询可选 segment_seq，无记录返回 null |
 | factor-set create、show、cancel、retry、update | 异步创建和重试支持 --wait，保留手工建集与预览操作。只发送服务端允许更新的元数据。已同步完成的集合直接返回 |
 | universes、benchmarks | 分别调用 mining/universes 和 mining/benchmarks，保留服务端范围与覆盖信息 |
-| study list、combine list、factor list | 支持 --q、--status、--limit、--offset。Study 支持 universe，Factor 保留来源、类型、样本段、排序等已有筛选。Combine 在存储查询补关键词和偏移，沿用原列表响应，先过滤后分页，以唯一 ID 作并列排序键 |
+| study list、combine list、factor list | 支持 --q、--status、--limit、--offset。Study 支持 universe，Factor 保留来源、类型、样本段、排序等已有筛选，并支持 `--proposal <id>` / `--job <id>` 血缘归因筛选与全局无筛选血缘回显（CLI 显式 `--study` 与 `--arena`/`--proposal`/`--job` 互斥并本地报 exit 2，避免静默忽略显式参数；`.qsuite.toml` 隐式默认课题不阻断全局/靶场查询；服务端 `study_id` 与 `proposal_id`/`job_id` 组合返回 `400`；`Research` 角色直接核验 `jobs`/`llm_mining_proposals`/`tasks` 真实归属，对 GP/GRU 任务可见 `job_id`，对 LLM 任务仅在关联本人提交的 `llm_mining_proposals` 时可见并可过滤双 ID，跨来源挂接他人/管理员 LLM 任务者亦统一脱敏为 `null` 且过滤命中返回空集零 Oracle）。Combine 在存储查询补关键词和偏移，沿用原列表响应，先过滤后分页，以唯一 ID 作并列排序键 |
 | backtest run --factor SLOT=TARGET | 兼容正整数 ID，名称按当前课题与已解锁段精确解析。支持 name: 前缀区分纯数字名称。重复槽位、空名、歧义、无权限或越界时在提交前失败，提交事务复核最终绑定 ID |
 
 strategy push --wait 仅可与 --compile 或 --force-compile 一起使用。当前编译为同步操作，显式等待时验证终态、源码摘要、槽位及参数签名，已有构建复用也执行相同验证。若返回异步记录则按构建 ID 轮询。curate override 移除服务端不支持的 --note，解析失败时提示用法，不发请求。更新 CLI 帮助、外部仓库示例及参数回归测试。

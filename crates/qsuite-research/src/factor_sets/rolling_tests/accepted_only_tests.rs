@@ -282,6 +282,7 @@ fn add_arena_factor(
     store
         .save_mined_factor(SaveMinedFactorCmd {
             arena_id,
+            job_id: None,
             factor: CreateFactorCmd {
                 market: qsuite_core::MarketDomain::CnA,
                 name: None,

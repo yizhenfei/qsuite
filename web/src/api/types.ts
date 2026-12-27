@@ -262,6 +262,8 @@ export interface FactorListItem {
   segment_history?: FactorSegmentEval[];
   factor: FactorRecord;
   eval: FactorEvalSummary | null;
+  job_id?: number | null;
+  proposal_id?: number | null;
 }
 
 export interface FactorPage {
@@ -2576,6 +2578,8 @@ export interface ArenaRejectionItem {
   oriented_canonical_hash: string;
   origin: ArenaRejectionOrigin;
   reason: ArenaRejectReason;
+  job_id?: number | null;
+  proposal_id?: number | null;
   source_model: string | null;
   hypothesis: string | null;
   promoted_factor_id: number | null;
@@ -2619,6 +2623,8 @@ export interface MiningArenaFactorItem {
   status: MiningArenaFactorStatus;
   status_note: string | null;
   origin: MiningArenaFactorOrigin;
+  job_id?: number | null;
+  proposal_id?: number | null;
   eval: FactorEvalSummary;
   added_at: string;
   updated_at: string;

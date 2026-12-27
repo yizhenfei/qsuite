@@ -227,6 +227,13 @@ UPDATE llm_providers SET max_concurrent_requests=1 WHERE protocol='codex_cli';"}
         name: "llm_proposal_guards",
         sql: "",
     },
+    Migration {
+        disable_foreign_keys: false,
+        namespace: NAMESPACE,
+        version: 26,
+        name: "llm_mining_proposals_job_id_index",
+        sql: "CREATE INDEX IF NOT EXISTS idx_llm_mining_proposals_job_id ON llm_mining_proposals(job_id) WHERE job_id IS NOT NULL;",
+    },
 ];
 
 const JOB_SELECT: &str = "SELECT
