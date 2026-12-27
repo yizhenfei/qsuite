@@ -705,6 +705,7 @@ PY
   log "开始回滚生产版本: ${CURRENT_SHA:0:12} -> ${PREV_SHORT} (build_id=${PREV_BUILD_ID}, timeout=${ROLLBACK_TIMEOUT}s)"
 
   set +e
+  rb_remote_err="${TMP_DIR}/rollback-remote.stderr"
   {
     registry_repair_and_push_script
     health_check_script
@@ -797,9 +798,12 @@ REMOTE_ROLLBACK
   } | ssh "${SSH_OPTS[@]}" "${DEPLOY_SSH_TARGET}" bash -s -- \
     "${DEPLOY_COMPOSE_DIR}" "${PREV_SHORT}" "${PREV_BUILD_ID}" \
     "${MASTER_REPO}" "${WORKER_REPO}" "${ROLLBACK_TIMEOUT}" \
-    "${AFTER_DB_RESTORE}" "${CURRENT_BUILD_ID}"
+    "${AFTER_DB_RESTORE}" "${CURRENT_BUILD_ID}" 2>"${rb_remote_err}"
   rb_ssh_rc=$?
   set -e
+  if [[ -s "${rb_remote_err}" ]]; then
+    cat "${rb_remote_err}" >&2
+  fi
 
   if [[ "${rb_ssh_rc}" -eq 0 ]]; then
     if ! append_remote_ledger "rollback" "${PREV_SHA}" "${PREV_SHORT}" "${PREV_BUILD_ID}" "${CURRENT_SHA}" 0 "${PREV_HAS_MIG}" "${PREV_BACKUP}" 0 "succeeded"; then
@@ -807,8 +811,14 @@ REMOTE_ROLLBACK
     fi
     log "回滚成功！当前运行版本: ${PREV_SHORT}"
     exit 0
-  elif [[ "${AFTER_DB_RESTORE}" -eq 0 && ( "${rb_ssh_rc}" -eq 2 || "${rb_ssh_rc}" -eq 255 ) ]]; then
-    exit "${rb_ssh_rc}"
+  elif [[ "${AFTER_DB_RESTORE}" -eq 0 ]] && ! grep -Fq "QSUITE_STOP_SERVICE_BEGIN" "${rb_remote_err}" 2>/dev/null; then
+    if ! grep -Fq "PRE_STOP_HALTED" "${rb_remote_err}" 2>/dev/null; then
+      printf 'PRE_STOP_HALTED: rollback aborted before stopping qsuited (rc=%s)\n' "${rb_ssh_rc}" >&2
+    fi
+    if [[ "${rb_ssh_rc}" -eq 255 ]]; then
+      exit 255
+    fi
+    exit 2
   else
     append_remote_ledger "rollback" "${PREV_SHA}" "${PREV_SHORT}" "${PREV_BUILD_ID}" "${CURRENT_SHA}" 0 "${PREV_HAS_MIG}" "${PREV_BACKUP}" 0 "failed" || true
     fail "回滚失败，请检查上述容器日志"

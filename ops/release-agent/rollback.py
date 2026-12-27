@@ -149,13 +149,35 @@ def _req_str(doc: dict[str, Any], key: str, *, allow_empty: bool = False) -> str
     if key not in doc:
         raise ValueError(f"remote payload missing required string field {key!r}")
     val = doc[key]
-    if not isinstance(val, str):
+    if type(val) is not str:
         raise ValueError(
             f"remote payload field {key!r} must be a string, got {type(val).__name__}: {val!r}"
         )
     if not allow_empty and not val.strip():
         raise ValueError(f"remote payload field {key!r} must be non-empty")
     return val
+
+
+def _req_str_list(doc: dict[str, Any], key: str) -> list[str]:
+    if key not in doc:
+        raise ValueError(f"remote payload missing required string list {key!r}")
+    val = doc[key]
+    if type(val) is not list or not all(type(item) is str for item in val):
+        raise ValueError(
+            f"remote payload field {key!r} must be a list of strings, got {val!r}"
+        )
+    return val
+
+
+def _validate_short_against_full(name: str, short_val: str, full_sha: str) -> None:
+    if not HEX_PREFIX_RE.fullmatch(short_val):
+        raise ValueError(
+            f"{name} ({short_val!r}) must be 7..64 lowercase hex characters"
+        )
+    if len(short_val) > len(full_sha) or not full_sha.startswith(short_val):
+        raise ValueError(
+            f"{name} ({short_val!r}) is not a strict prefix of full SHA ({full_sha!r})"
+        )
 
 
 def _req_dir_chain(doc: dict[str, Any], key: str) -> list[list[Any]]:
@@ -1165,19 +1187,11 @@ def _run_deploy_rollback(
         combined = f"{proc.stdout or ''}\n{proc.stderr or ''}"
         detail = (proc.stderr or proc.stdout).strip() or f"exit {proc.returncode}"
         has_stop_sentinel = "QSUITE_STOP_SERVICE_BEGIN" in combined
-        is_pre_stop_reject = (
-            not service_already_stopped
-            and not has_stop_sentinel
-            and (
-                proc.returncode in (2, 3, 4, 255)
-                or "PRE_STOP_HALTED" in combined
-                or "拒绝重新选版" in combined
-                or "拒绝执行裸镜像回滚" in combined
-            )
-        )
-        if is_pre_stop_reject:
+        # Single ironclad sentinel invariant: any non-zero exit before QSUITE_STOP_SERVICE_BEGIN
+        # guarantees qsuited was NEVER stopped -> halted (exit 2, stopped_service=False).
+        if not service_already_stopped and not has_stop_sentinel:
             raise _PreStopHaltError(
-                2, f"deploy-prod.sh --rollback rejected before stopping service: {detail}"
+                2, f"deploy-prod.sh --rollback aborted before stopping service: {detail}"
             )
         raise RuntimeError(f"deploy-prod.sh --rollback failed: {detail}")
     return {"cmd": cmd, "stdout_tail": (proc.stdout or "").strip()[-400:]}
@@ -1374,13 +1388,11 @@ echo "direct_restore_ok:${RESTORE_BUILD_ID}"
         combined = f"{proc.stdout or ''}\n{proc.stderr or ''}"
         detail = (proc.stderr or proc.stdout).strip() or f"exit {proc.returncode}"
         has_stop_sentinel = "QSUITE_STOP_SERVICE_BEGIN" in combined
-        if (
-            not service_already_stopped
-            and not has_stop_sentinel
-            and (proc.returncode in (2, 3, 4, 255) or "PRE_STOP_HALTED" in combined)
-        ):
+        # Single ironclad sentinel invariant: any non-zero exit before QSUITE_STOP_SERVICE_BEGIN
+        # guarantees qsuited was NEVER stopped -> halted (exit 2, stopped_service=False).
+        if not service_already_stopped and not has_stop_sentinel:
             raise _PreStopHaltError(
-                2, f"direct baseline restore rejected before stopping service: {detail}"
+                2, f"direct baseline restore aborted before stopping service: {detail}"
             )
         raise RuntimeError(
             f"direct restore to baseline {restore_short} failed: {detail}"
@@ -1536,6 +1548,8 @@ def validate_entry_shas(entry, label):
     raw_bk = entry.get("pre_migration_backup")
     if raw_bk is not None and not isinstance(raw_bk, str):
         return f"{label}: pre_migration_backup must be a string or null, got {type(raw_bk).__name__}"
+    if entry["has_migration"] is False and isinstance(raw_bk, str) and raw_bk.strip():
+        return f"{label}: contradictory ledger entry has has_migration=false with non-empty pre_migration_backup ({raw_bk!r})"
 
     return ""
 
@@ -1705,18 +1719,48 @@ if not sha_conflict_error and latest_succeeded is not None:
                         and (not target_prefix_arg or ls_tsha.startswith(target_prefix_arg))
                     )
                     if prev_matches and target_matches:
-                        prior_b_idx = -1
+                        # 1. Check the immediately preceding succeeded entry before C!
+                        prev_succeeded_idx = -1
+                        for idx_prev in range(latest_succeeded_idx - 1, -1, -1):
+                            if entries[idx_prev].get("result") == "succeeded":
+                                prev_succeeded_idx = idx_prev
+                                break
+                        if prev_succeeded_idx >= 0:
+                            pe_imm = entries[prev_succeeded_idx]
+                            err_imm = validate_entry_shas(pe_imm, f"prior_baseline[{prev_succeeded_idx}]")
+                            if err_imm:
+                                sha_conflict_error = err_imm
+                            else:
+                                pt_imm = str(pe_imm.get("target_sha") or "").strip()
+                                if pt_imm != ls_psha:
+                                    sha_conflict_error = (
+                                        f"immediately preceding succeeded entry target_sha ({pt_imm}) "
+                                        f"does not match C prev_sha ({ls_psha})"
+                                    )
+
+                        # 2. Also scan ALL prior succeeded entries matching ls_psha, prev_prefix,
+                        #    or sharing the 12-char prefix ls_psha[:12] to prevent tail collisions!
+                        prior_b_idx = prev_succeeded_idx
                         prior_b_shas = set()
-                        for idx_p in range(latest_succeeded_idx):
-                            pe = entries[idx_p]
-                            pt = str(pe.get("target_sha") or "").strip()
-                            if pe.get("result") == "succeeded" and (pt == ls_psha or pt.startswith(prev_prefix)):
-                                err_pb = validate_entry_shas(pe, f"prior_baseline[{idx_p}]")
-                                if err_pb:
-                                    sha_conflict_error = err_pb
-                                    break
-                                prior_b_idx = idx_p
-                                prior_b_shas.add(pt)
+                        if not sha_conflict_error:
+                            for idx_p in range(latest_succeeded_idx):
+                                pe = entries[idx_p]
+                                if pe.get("result") != "succeeded":
+                                    continue
+                                pt = str(pe.get("target_sha") or "").strip()
+                                if pt == ls_psha or pt.startswith(prev_prefix) or pt[:12] == ls_psha[:12]:
+                                    err_pb = validate_entry_shas(pe, f"prior_baseline[{idx_p}]")
+                                    if err_pb:
+                                        sha_conflict_error = err_pb
+                                        break
+                                    if pt != ls_psha:
+                                        sha_conflict_error = (
+                                            f"prior baseline entry[{idx_p}] target_sha ({pt}) "
+                                            f"conflicts with C prev_sha ({ls_psha})"
+                                        )
+                                        break
+                                    prior_b_idx = idx_p
+                                    prior_b_shas.add(pt)
                         if not sha_conflict_error and prior_b_shas and ls_psha not in prior_b_shas:
                             sha_conflict_error = (
                                 f"ledger prev_sha ({ls_psha}) does not match prior full SHA for {prev_prefix} ({sorted(prior_b_shas)})"
@@ -2327,41 +2371,78 @@ def rollback_release(
             runner=runner,
         )
 
-        # Strict schema validation on required Step 1 fields!
+        # Unconditional strict schema validation on ALL required Step 1 fields
+        # (NEVER short-circuit via CLI flags like --has-migration!).
         step1_ledger_sha256 = _req_str(pre, "ledger_sha256")
         if not SHA256_HEX_RE.fullmatch(step1_ledger_sha256):
             raise ValueError(f"step 1 ledger_sha256 is not a valid 64-char sha256: {step1_ledger_sha256!r}")
+        _req_int(pre, "ledger_entry_count", min_value=0)
         ledger_writable = _req_bool(pre, "ledger_writable")
+        ledger_write_error = _req_str(pre, "ledger_write_error", allow_empty=True)
         live_health_reachable = _req_bool(pre, "live_health_reachable")
         live_health_build_id = _req_str(pre, "live_health_build_id", allow_empty=True)
         rollback_mode = _req_str(pre, "rollback_mode")
+        restore_sha_raw = _req_str(pre, "restore_sha", allow_empty=True).strip()
+        resolved_prev_short_raw = _req_str(pre, "resolved_prev_short", allow_empty=True).strip()
+        resolved_target_short_raw = _req_str(pre, "resolved_target_short", allow_empty=True).strip()
+        resolved_target_sha_raw = _req_str(pre, "resolved_target_sha", allow_empty=True).strip()
+        latest_succeeded_short_raw = _req_str(pre, "latest_succeeded_short", allow_empty=True).strip()
+        latest_succeeded_prev_short_raw = _req_str(pre, "latest_succeeded_prev_short", allow_empty=True).strip()
+        sha_conflict_error = _req_str(pre, "sha_conflict_error", allow_empty=True)
+        duplicate_rollback_error = _req_str(pre, "duplicate_rollback_error", allow_empty=True)
+        pre_ledger_has_migration = _req_bool(pre, "ledger_has_migration")
+        pre_effective_has_migration = _req_bool(pre, "effective_has_migration")
         registry_ok = _req_bool(pre, "registry_ok")
+        registry_errors = _req_str_list(pre, "registry_errors")
         docker_images_ok = _req_bool(pre, "docker_images_ok")
+        docker_image_errors = _req_str_list(pre, "docker_image_errors")
+        step1_db_path = _req_str(pre, "db_path")
+        db_path_error = _req_str(pre, "db_path_error", allow_empty=True)
+        if type(pre.get("db_parent_chain")) is not list:
+            raise ValueError("step 1 db_parent_chain must be a list")
+        if type(pre.get("backups_parent_chain")) is not list:
+            raise ValueError("step 1 backups_parent_chain must be a list")
+        allowed_backups_root = _req_str(pre, "allowed_backups_root")
         evidence_dir_str = _req_str(pre, "evidence_dir")
         evidence_lexists = _req_bool(pre, "evidence_lexists")
+        expected_backup_name_raw = _req_str(pre, "expected_backup_name", allow_empty=True)
+        _req_str(pre, "backup_path", allow_empty=True)
+        backup_real_path_raw = _req_str(pre, "backup_real_path", allow_empty=True)
+        backup_exists = _req_bool(pre, "backup_exists")
+        backup_is_reg = _req_bool(pre, "backup_is_reg")
+        backup_contained = _req_bool(pre, "backup_contained")
+        step1_size = _req_int(pre, "backup_size_bytes", min_value=0)
+        step1_dev = _req_int(pre, "backup_dev", min_value=0)
+        step1_ino = _req_int(pre, "backup_ino", min_value=0)
+        step1_sha256 = _req_str(pre, "backup_sha256", allow_empty=True)
+        backup_error = _req_str(pre, "backup_error", allow_empty=True)
+        _req_int(pre, "live_db_size_bytes", min_value=0)
+        _req_str(pre, "disk_root")
+        _req_int(pre, "free_bytes", min_value=0)
 
-        effective_has_migration = (
-            bool(has_migration)
-            or bool(backup_path)
-            or _req_bool(pre, "effective_has_migration")
-            or _req_bool(pre, "ledger_has_migration")
-        )
+        expected_effective_mig = bool(has_migration) or bool(backup_path) or pre_ledger_has_migration
+        if expected_effective_mig and not pre_effective_has_migration:
+            raise ValueError(
+                "step 1 effective_has_migration is false despite required migration "
+                f"(caller={has_migration}, ledger={pre_ledger_has_migration}, backup={bool(backup_path)})"
+            )
+        effective_has_migration = expected_effective_mig or pre_effective_has_migration
         path_label = (
             "migration_7step_restore"
             if effective_has_migration
             else "no_migration_fast_rollback"
         )
 
-        if pre.get("duplicate_rollback_error"):
+        if duplicate_rollback_error:
             steps.append({"step": 1, "name": "preflight_triple_check", "ok": False, "detail": pre})
             return _halted(
-                path=path_label, step=1, reason=str(pre["duplicate_rollback_error"]), steps=steps
+                path=path_label, step=1, reason=duplicate_rollback_error, steps=steps
             )
 
-        if pre.get("sha_conflict_error"):
+        if sha_conflict_error:
             steps.append({"step": 1, "name": "preflight_triple_check", "ok": False, "detail": pre})
             return _halted(
-                path=path_label, step=1, reason=str(pre["sha_conflict_error"]), steps=steps
+                path=path_label, step=1, reason=sha_conflict_error, steps=steps
             )
 
         if not ledger_writable:
@@ -2369,7 +2450,7 @@ def rollback_release(
             return _halted(
                 path=path_label,
                 step=1,
-                reason=str(pre.get("ledger_write_error") or "release-history.jsonl is not writable"),
+                reason=ledger_write_error or "release-history.jsonl is not writable",
                 steps=steps,
             )
 
@@ -2380,13 +2461,13 @@ def rollback_release(
                 step=1,
                 reason=(
                     f"ledger target mismatch: expected restore={prev_prefix} (from target={target_prefix or '*'}), "
-                    f"but latest succeeded is {pre.get('latest_succeeded_short')!r} "
-                    f"(prev={pre.get('latest_succeeded_prev_short')!r}); refusing to roll back wrong version"
+                    f"but latest succeeded is {latest_succeeded_short_raw!r} "
+                    f"(prev={latest_succeeded_prev_short_raw!r}); refusing to roll back wrong version"
                 ),
                 steps=steps,
             )
 
-        restore_full_sha = _req_str(pre, "restore_sha", allow_empty=True).strip()
+        restore_full_sha = restore_sha_raw
         if (
             not FULL_HEX_SHA_RE.fullmatch(restore_full_sha)
             or not restore_full_sha.startswith(prev_prefix)
@@ -2402,6 +2483,14 @@ def rollback_release(
                 ),
                 steps=steps,
             )
+
+        # Strictly validate resolved_prev_short against restore_full_sha (catches wrong tail!)
+        if not resolved_prev_short_raw:
+            raise ValueError("step 1 resolved_prev_short must be non-empty")
+        _validate_short_against_full("resolved_prev_short", resolved_prev_short_raw, restore_full_sha)
+        if norm_prev_sha:
+            _validate_short_against_full("resolved_prev_short", resolved_prev_short_raw, norm_prev_sha)
+
         norm_prev = restore_full_sha[:12]
         expected_build_id = f"{norm_prev}-linux-x86_64"
         if expected_build_id_hint and expected_build_id_hint != expected_build_id:
@@ -2413,8 +2502,8 @@ def rollback_release(
                 steps=steps,
             )
 
-        resolved_target_full_sha = _req_str(pre, "resolved_target_sha", allow_empty=True).strip()
-        resolved_target_short = _req_str(pre, "resolved_target_short", allow_empty=True).strip()
+        resolved_target_full_sha = resolved_target_sha_raw
+        resolved_target_short = resolved_target_short_raw
         if resolved_target_full_sha:
             if not FULL_HEX_SHA_RE.fullmatch(resolved_target_full_sha):
                 raise ValueError(f"invalid resolved_target_sha: {resolved_target_full_sha!r}")
@@ -2426,23 +2515,14 @@ def rollback_release(
                 raise ValueError(
                     f"resolved_target_sha ({resolved_target_full_sha!r}) does not equal caller target_sha ({norm_target_sha!r})"
                 )
-            if resolved_target_short and (
-                len(resolved_target_short) != 12
-                or not resolved_target_full_sha.startswith(resolved_target_short)
-            ):
-                raise ValueError(
-                    f"resolved_target_short ({resolved_target_short!r}) conflicts with resolved_target_sha ({resolved_target_full_sha!r})"
-                )
+            if not resolved_target_short:
+                raise ValueError("step 1 resolved_target_short must be non-empty when resolved_target_sha is present")
+            _validate_short_against_full("resolved_target_short", resolved_target_short, resolved_target_full_sha)
             resolved_target_short = resolved_target_full_sha[:12]
         elif norm_target_sha:
             resolved_target_full_sha = norm_target_sha
-            if resolved_target_short and (
-                len(resolved_target_short) != 12
-                or not norm_target_sha.startswith(resolved_target_short)
-            ):
-                raise ValueError(
-                    f"resolved_target_short ({resolved_target_short!r}) conflicts with target_sha ({norm_target_sha!r})"
-                )
+            if resolved_target_short:
+                _validate_short_against_full("resolved_target_short", resolved_target_short, norm_target_sha)
             resolved_target_short = norm_target_sha[:12]
         elif target_prefix:
             if len(target_prefix) != 12:
@@ -2454,6 +2534,20 @@ def rollback_release(
                     f"resolved_target_short ({resolved_target_short!r}) conflicts with target_short ({target_prefix!r})"
                 )
             resolved_target_short = target_prefix
+        elif resolved_target_short:
+            if not HEX_PREFIX_RE.fullmatch(resolved_target_short):
+                raise ValueError(f"invalid resolved_target_short: {resolved_target_short!r}")
+
+        # Validate latest_succeeded_short & latest_succeeded_prev_short against locked full SHAs
+        if rollback_mode == "ledger_rollback_from_target":
+            if not resolved_target_full_sha:
+                raise ValueError("ledger_rollback_from_target requires non-empty resolved_target_sha")
+            _validate_short_against_full("latest_succeeded_short", latest_succeeded_short_raw, resolved_target_full_sha)
+            _validate_short_against_full("latest_succeeded_prev_short", latest_succeeded_prev_short_raw, restore_full_sha)
+        else:
+            _validate_short_against_full("latest_succeeded_short", latest_succeeded_short_raw, restore_full_sha)
+            if latest_succeeded_prev_short_raw and not HEX_PREFIX_RE.fullmatch(latest_succeeded_prev_short_raw):
+                raise ValueError(f"invalid latest_succeeded_prev_short: {latest_succeeded_prev_short_raw!r}")
 
         expected_c_build_id = (
             f"{resolved_target_short}-linux-x86_64" if len(resolved_target_short) == 12 else ""
@@ -2475,7 +2569,7 @@ def rollback_release(
             return _halted(
                 path=path_label,
                 step=1,
-                reason=f"registry verification failed for {norm_prev}: {pre.get('registry_errors')}",
+                reason=f"registry verification failed for {norm_prev}: {registry_errors}",
                 steps=steps,
             )
 
@@ -2484,14 +2578,14 @@ def rollback_release(
             return _halted(
                 path=path_label,
                 step=1,
-                reason=f"local docker engine missing required rollback images: {pre.get('docker_image_errors')}",
+                reason=f"local docker engine missing required rollback images: {docker_image_errors}",
                 steps=steps,
             )
 
-        if pre.get("db_path_error"):
+        if db_path_error:
             steps.append({"step": 1, "name": "preflight_triple_check", "ok": False, "detail": pre})
             return _halted(
-                path=path_label, step=1, reason=str(pre["db_path_error"]), steps=steps
+                path=path_label, step=1, reason=db_path_error, steps=steps
             )
 
         # ---------------------------------------------------------------------
@@ -2572,12 +2666,23 @@ def rollback_release(
         step1_backups_parent_chain = _req_dir_chain(pre, "backups_parent_chain")
 
         # Single source of truth for canonical evidence directory (Step 1 == Step 3 == Step 5!)
-        allowed_backups_root = _req_str(pre, "allowed_backups_root")
         base_compose = os.path.realpath(compose_dir) if os.path.exists(compose_dir) else compose_dir
         expected_canonical_backups = os.path.normpath(os.path.join(base_compose, "backups"))
         expected_canonical_evidence = os.path.normpath(
             os.path.join(expected_canonical_backups, f"rolled-back-{rid}")
         )
+        expected_canonical_db_path = os.path.normpath(os.path.join(base_compose, db_relpath))
+        if os.path.normpath(step1_db_path) != expected_canonical_db_path:
+            steps.append({"step": 1, "name": "locate_backup", "ok": False, "detail": pre})
+            return _halted(
+                path=path_label,
+                step=1,
+                reason=(
+                    f"step 1 db_path ({step1_db_path!r}) does not match "
+                    f"canonical db_path ({expected_canonical_db_path!r})"
+                ),
+                steps=steps,
+            )
         if os.path.normpath(allowed_backups_root) != expected_canonical_backups:
             steps.append({"step": 1, "name": "locate_backup", "ok": False, "detail": pre})
             return _halted(
@@ -2610,32 +2715,48 @@ def rollback_release(
                 steps=steps,
             )
 
-        backup_exists = _req_bool(pre, "backup_exists")
-        backup_contained = _req_bool(pre, "backup_contained")
-        backup_is_reg = _req_bool(pre, "backup_is_reg")
-        step1_size = _req_int(pre, "backup_size_bytes", min_value=0)
-        step1_dev = _req_int(pre, "backup_dev", min_value=0)
-        step1_ino = _req_int(pre, "backup_ino", min_value=0)
-        step1_sha256 = _req_str(pre, "backup_sha256", allow_empty=True)
-
         if (
-            pre.get("backup_error")
+            backup_error
             or not backup_exists
             or not backup_contained
             or not backup_is_reg
             or step1_size <= 0
             or not SHA256_HEX_RE.fullmatch(step1_sha256)
+            or not backup_real_path_raw
+            or not expected_backup_name_raw
         ):
             steps.append({"step": 1, "name": "locate_backup", "ok": False, "detail": pre})
             return _halted(
                 path=path_label,
                 step=1,
-                reason=str(pre.get("backup_error") or f"invalid backup: {pre.get('backup_path')}"),
+                reason=backup_error or f"invalid backup: {pre.get('backup_path')}",
                 steps=steps,
             )
 
-        backup_real_path = _req_str(pre, "backup_real_path")
-        expected_backup_name = _req_str(pre, "expected_backup_name")
+        backup_real_path = backup_real_path_raw
+        expected_backup_name = expected_backup_name_raw
+        canonical_bk_name = canonical_backup_filename(norm_prev, resolved_target_short)
+        if expected_backup_name != canonical_bk_name:
+            steps.append({"step": 1, "name": "locate_backup", "ok": False, "detail": pre})
+            return _halted(
+                path=path_label,
+                step=1,
+                reason=(
+                    f"step 1 expected_backup_name ({expected_backup_name!r}) does not match "
+                    f"canonical {canonical_bk_name!r}"
+                ),
+                steps=steps,
+            )
+        if os.path.normpath(backup_real_path) != os.path.normpath(
+            os.path.join(expected_canonical_backups, canonical_bk_name)
+        ):
+            steps.append({"step": 1, "name": "locate_backup", "ok": False, "detail": pre})
+            return _halted(
+                path=path_label,
+                step=1,
+                reason=f"step 1 backup_real_path ({backup_real_path!r}) does not match canonical backup path",
+                steps=steps,
+            )
         prev_image = f"127.0.0.1:5000/qsuite:{norm_prev}"
 
         steps.append(
@@ -2672,11 +2793,28 @@ def rollback_release(
                 parsed = json.loads(qc_proc.stdout)
                 if isinstance(parsed, dict):
                     qc_doc = parsed
+                    qc_detail = parsed
+                    tc = parsed.get("table_counts")
+                    tables_valid = (
+                        type(tc) is dict
+                        and all(
+                            tbl in tc and type(tc[tbl]) is int and tc[tbl] > 0
+                            for tbl in REQUIRED_NONEMPTY_TABLES
+                        )
+                    )
                     qc_ok = (
                         parsed.get("ok") is True
-                        and str(parsed.get("sha256") or "") == step1_sha256
+                        and parsed.get("rows") == ["ok"]
+                        and type(parsed.get("sha256")) is str
+                        and parsed["sha256"] == step1_sha256
+                        and type(parsed.get("st_dev")) is int
+                        and parsed["st_dev"] == step1_dev
+                        and type(parsed.get("st_ino")) is int
+                        and parsed["st_ino"] == step1_ino
+                        and type(parsed.get("size_bytes")) is int
+                        and parsed["size_bytes"] == step1_size
+                        and tables_valid
                     )
-                    qc_detail = parsed
             except json.JSONDecodeError:
                 qc_ok = False
         if not qc_ok:
@@ -2697,9 +2835,9 @@ def rollback_release(
             )
 
         verified_sha256 = _req_str(qc_doc, "sha256")
-        verified_dev = _req_int(qc_doc, "st_dev", min_value=0) if "st_dev" in qc_doc else step1_dev
-        verified_ino = _req_int(qc_doc, "st_ino", min_value=0) if "st_ino" in qc_doc else step1_ino
-        verified_size = _req_int(qc_doc, "size_bytes", min_value=1) if "size_bytes" in qc_doc else step1_size
+        verified_dev = _req_int(qc_doc, "st_dev", min_value=0)
+        verified_ino = _req_int(qc_doc, "st_ino", min_value=0)
+        verified_size = _req_int(qc_doc, "size_bytes", min_value=1)
         steps.append(
             {
                 "step": 2,
@@ -2711,7 +2849,7 @@ def rollback_release(
             }
         )
 
-        # Step 3: FINAL PRE-STOP GATE (all fields strictly required & validated!)
+        # Step 3: FINAL PRE-STOP GATE (all fields unconditionally required & validated!)
         current_step = 3
         recheck = _step3_recheck_before_stop(
             host=host,
@@ -2723,8 +2861,35 @@ def rollback_release(
             runner=runner,
         )
 
-        # 3.1 Mandatory ledger_sha256 + ledger_writable + live health version check
+        # Unconditionally validate ALL Step 3 schema fields & types first!
         recheck_ledger_sha256 = _req_str(recheck, "ledger_sha256")
+        recheck_ledger_writable = _req_bool(recheck, "ledger_writable")
+        s3_health_reachable = _req_bool(recheck, "live_health_reachable")
+        s3_health_build_id = _req_str(recheck, "live_health_build_id", allow_empty=True)
+        s3_evidence_dir = _req_str(recheck, "evidence_dir")
+        s3_evidence_lexists = _req_bool(recheck, "evidence_lexists")
+        s3_db_parent_error = _req_str(recheck, "db_parent_error", allow_empty=True)
+        s3_bk_parent_error = _req_str(recheck, "backups_parent_error", allow_empty=True)
+        if type(recheck.get("db_parent_chain")) is not list:
+            raise ValueError("step 3 db_parent_chain must be a list")
+        if type(recheck.get("backups_parent_chain")) is not list:
+            raise ValueError("step 3 backups_parent_chain must be a list")
+        recheck_size = _req_int(recheck, "backup_size_bytes", min_value=0)
+        recheck_dev = _req_int(recheck, "backup_dev", min_value=0)
+        recheck_ino = _req_int(recheck, "backup_ino", min_value=0)
+        recheck_nlink = _req_int(recheck, "backup_nlink", min_value=0)
+        recheck_bk_sha = _req_str(recheck, "backup_sha256", allow_empty=True)
+        recheck_bk_symlink = _req_bool(recheck, "backup_is_symlink")
+        s3_db_is_regular = _req_bool(recheck, "db_is_regular")
+        s3_sidecars_ok = _req_bool(recheck, "sidecars_ok")
+        s3_sidecar_error = _req_str(recheck, "sidecar_error", allow_empty=True)
+        s3_docker_ok = _req_bool(recheck, "docker_images_ok")
+        s3_docker_errors = _req_str_list(recheck, "docker_image_errors")
+        live_db_size = _req_int(recheck, "live_db_size_bytes", min_value=0)
+        _req_str(recheck, "disk_root")
+        free_bytes = _req_int(recheck, "free_bytes", min_value=0)
+
+        # 3.1 Mandatory ledger_sha256 + ledger_writable + live health version check
         if not SHA256_HEX_RE.fullmatch(recheck_ledger_sha256) or recheck_ledger_sha256 != step1_ledger_sha256:
             steps.append({"step": 3, "name": "check_disk_space", "ok": False, "detail": recheck})
             return _halted(
@@ -2734,7 +2899,7 @@ def rollback_release(
                 steps=steps,
             )
 
-        if not _req_bool(recheck, "ledger_writable"):
+        if not recheck_ledger_writable:
             steps.append({"step": 3, "name": "check_disk_space", "ok": False, "detail": recheck})
             return _halted(
                 path=path_label,
@@ -2744,8 +2909,8 @@ def rollback_release(
             )
 
         s3_live_err = _check_live_version_gate(
-            live_health_reachable=_req_bool(recheck, "live_health_reachable"),
-            live_health_build_id=_req_str(recheck, "live_health_build_id", allow_empty=True),
+            live_health_reachable=s3_health_reachable,
+            live_health_build_id=s3_health_build_id,
             expected_b_build_id=expected_build_id,
             expected_c_build_id=expected_c_build_id,
         )
@@ -2754,7 +2919,6 @@ def rollback_release(
             return _halted(path=path_label, step=3, reason=s3_live_err, steps=steps)
 
         # 3.2 Canonical evidence_dir identity + evidence lexists + parent dir chains
-        s3_evidence_dir = _req_str(recheck, "evidence_dir")
         if os.path.normpath(s3_evidence_dir) != expected_canonical_evidence:
             steps.append({"step": 3, "name": "check_disk_space", "ok": False, "detail": recheck})
             return _halted(
@@ -2766,7 +2930,7 @@ def rollback_release(
                 ),
                 steps=steps,
             )
-        if _req_bool(recheck, "evidence_lexists"):
+        if s3_evidence_lexists:
             steps.append({"step": 3, "name": "check_disk_space", "ok": False, "detail": recheck})
             return _halted(
                 path=path_label,
@@ -2775,12 +2939,12 @@ def rollback_release(
                 steps=steps,
             )
 
-        if recheck.get("db_parent_error") or recheck.get("backups_parent_error"):
+        if s3_db_parent_error or s3_bk_parent_error:
             steps.append({"step": 3, "name": "check_disk_space", "ok": False, "detail": recheck})
             return _halted(
                 path=path_label,
                 step=3,
-                reason=str(recheck.get("db_parent_error") or recheck.get("backups_parent_error")),
+                reason=s3_db_parent_error or s3_bk_parent_error,
                 steps=steps,
             )
 
@@ -2796,16 +2960,16 @@ def rollback_release(
             )
 
         # 3.3 Local Docker images + regular db_path + regular sidecars (-wal/-shm)
-        if not _req_bool(recheck, "docker_images_ok"):
+        if not s3_docker_ok:
             steps.append({"step": 3, "name": "check_disk_space", "ok": False, "detail": recheck})
             return _halted(
                 path=path_label,
                 step=3,
-                reason=f"local docker engine missing required rollback images before stop: {recheck.get('docker_image_errors')}",
+                reason=f"local docker engine missing required rollback images before stop: {s3_docker_errors}",
                 steps=steps,
             )
 
-        if not _req_bool(recheck, "db_is_regular"):
+        if not s3_db_is_regular:
             steps.append({"step": 3, "name": "check_disk_space", "ok": False, "detail": recheck})
             return _halted(
                 path=path_label,
@@ -2814,25 +2978,21 @@ def rollback_release(
                 steps=steps,
             )
 
-        if not _req_bool(recheck, "sidecars_ok"):
+        if not s3_sidecars_ok:
             steps.append({"step": 3, "name": "check_disk_space", "ok": False, "detail": recheck})
             return _halted(
                 path=path_label,
                 step=3,
-                reason=str(recheck.get("sidecar_error") or "db -wal/-shm sidecar is symlink or non-regular file"),
+                reason=s3_sidecar_error or "db -wal/-shm sidecar is symlink or non-regular file",
                 steps=steps,
             )
 
         # 3.4 Backup fresh sha256 + (dev, ino, size, nlink==1, non-symlink)
-        recheck_size = _req_int(recheck, "backup_size_bytes", min_value=0)
-        recheck_dev = _req_int(recheck, "backup_dev", min_value=0)
-        recheck_ino = _req_int(recheck, "backup_ino", min_value=0)
-        recheck_nlink = _req_int(recheck, "backup_nlink", min_value=0)
-        recheck_bk_sha = _req_str(recheck, "backup_sha256")
         if (
-            _req_bool(recheck, "backup_is_symlink")
+            recheck_bk_symlink
             or recheck_nlink != 1
             or recheck_size != verified_size
+            or not SHA256_HEX_RE.fullmatch(recheck_bk_sha)
             or recheck_bk_sha != verified_sha256
             or (verified_ino > 0 and recheck_ino != verified_ino)
             or (verified_dev > 0 and recheck_dev != verified_dev)
@@ -2849,8 +3009,6 @@ def rollback_release(
             )
 
         # 3.5 Fresh /data disk space >= 1.5 * max(live_db_size, backup_size)
-        live_db_size = _req_int(recheck, "live_db_size_bytes", min_value=0)
-        free_bytes = _req_int(recheck, "free_bytes", min_value=0)
         db_size = max(recheck_size, live_db_size)
         required_bytes = math.ceil(db_size * DISK_SAFETY_MULTIPLIER)
         if recheck_size <= 0 or free_bytes < required_bytes:
@@ -2883,8 +3041,8 @@ def rollback_release(
         )
 
         # =====================================================================
-        # CROSS STOP BOUNDARY: service_stopped transitions False -> True ONLY
-        # once remote stop actually starts (never on OSError / SSH 255 pre-stop)!
+        # CROSS STOP BOUNDARY: QSUITE_STOP_SERVICE_BEGIN sentinel is the SOLE
+        # sufficient-and-necessary evidence that stop was invoked on non-zero exit!
         # =====================================================================
         current_step = 4
         stop_cmd = (
@@ -2902,11 +3060,9 @@ def rollback_release(
             combined = f"{stop_proc.stdout or ''}\n{stop_proc.stderr or ''}"
             detail = (stop_proc.stderr or stop_proc.stdout).strip() or f"exit {stop_proc.returncode}"
             has_stop_sentinel = "QSUITE_STOP_SERVICE_BEGIN" in combined
-            if not has_stop_sentinel and (
-                stop_proc.returncode in (2, 255) or "PRE_STOP_HALTED" in combined
-            ):
+            if not has_stop_sentinel:
                 raise _PreStopHaltError(
-                    4, f"step 4 aborted before stopping qsuited: {detail}"
+                    4, f"step 4 aborted before stopping qsuited (no sentinel): {detail}"
                 )
             service_stopped = True
             steps.append({"step": 4, "name": "stop_qsuited", "ok": False, "detail": detail})
@@ -2914,7 +3070,7 @@ def rollback_release(
         service_stopped = True
         steps.append({"step": 4, "name": "stop_qsuited", "ok": True})
 
-        # Step 5: One-shot container atomic restore cryptographically bound to locked sha256
+        # Step 5: One-shot container atomic restore + COMPLETE required receipt contract!
         current_step = 5
         restore_b64 = base64.b64encode(CONTAINER_RESTORE_PY.encode("utf-8")).decode("ascii")
         step5_cmd = (
@@ -2939,31 +3095,70 @@ def rollback_release(
                 {"step": 5, "name": "container_restore_db", "ok": False, "detail": str(exc)}
             )
             raise RuntimeError(f"step 5 container DB restore returned invalid JSON: {exc}") from exc
-        if not isinstance(restore_doc, dict) or restore_doc.get("ok") is not True:
+
+        # Enforce complete mandatory Step 5 receipt contract (NEVER optional!)
+        if type(restore_doc) is not dict or restore_doc.get("ok") is not True:
             steps.append(
                 {"step": 5, "name": "container_restore_db", "ok": False, "detail": restore_doc}
             )
             raise RuntimeError(
                 f"step 5 container DB restore reported non-ok result (refusing Step 6): {restore_doc!r}"
             )
-        if not isinstance(restore_doc.get("evidence_dir"), str) or not restore_doc["evidence_dir"].strip():
-            steps.append(
-                {"step": 5, "name": "container_restore_db", "ok": False, "detail": restore_doc}
-            )
-            raise RuntimeError(f"step 5 container DB restore missing evidence_dir: {restore_doc!r}")
-        if "restored_sha256" in restore_doc and restore_doc["restored_sha256"] != verified_sha256:
+        s5_sha = restore_doc.get("restored_sha256")
+        if type(s5_sha) is not str or not SHA256_HEX_RE.fullmatch(s5_sha) or s5_sha != verified_sha256:
             steps.append(
                 {"step": 5, "name": "container_restore_db", "ok": False, "detail": restore_doc}
             )
             raise RuntimeError(
-                f"step 5 restored_sha256 mismatch: {restore_doc['restored_sha256']!r} != {verified_sha256!r}"
+                f"step 5 missing or mismatched restored_sha256: got {s5_sha!r}, expected {verified_sha256!r}"
             )
-        if "quick_check" in restore_doc and restore_doc["quick_check"] != "ok":
+        s5_qc = restore_doc.get("quick_check")
+        if type(s5_qc) is not str or s5_qc != "ok":
+            steps.append(
+                {"step": 5, "name": "container_restore_db", "ok": False, "detail": restore_doc}
+            )
+            raise RuntimeError(f"step 5 missing or non-ok quick_check: {s5_qc!r}")
+
+        expected_container_evidence = os.path.normpath(f"/data/qsuite/backups/rolled-back-{rid}")
+        s5_ev = restore_doc.get("evidence_dir")
+        if (
+            type(s5_ev) is not str
+            or not s5_ev.strip()
+            or os.path.normpath(s5_ev) not in {expected_canonical_evidence, expected_container_evidence}
+        ):
             steps.append(
                 {"step": 5, "name": "container_restore_db", "ok": False, "detail": restore_doc}
             )
             raise RuntimeError(
-                f"step 5 quick_check not ok: {restore_doc['quick_check']!r}"
+                f"step 5 missing or non-canonical evidence_dir: got {s5_ev!r}, expected {expected_canonical_evidence!r}"
+            )
+
+        expected_container_db = os.path.normpath(f"/data/qsuite/{db_relpath}")
+        s5_db = restore_doc.get("db_path")
+        if (
+            type(s5_db) is not str
+            or not s5_db.strip()
+            or os.path.normpath(s5_db) not in {expected_canonical_db_path, expected_container_db}
+        ):
+            steps.append(
+                {"step": 5, "name": "container_restore_db", "ok": False, "detail": restore_doc}
+            )
+            raise RuntimeError(
+                f"step 5 missing or non-canonical db_path: got {s5_db!r}, expected {expected_canonical_db_path!r}"
+            )
+
+        expected_container_bk = os.path.normpath(f"/data/qsuite/backups/{expected_backup_name}")
+        s5_from = restore_doc.get("restored_from")
+        if (
+            type(s5_from) is not str
+            or not s5_from.strip()
+            or os.path.normpath(s5_from) not in {os.path.normpath(backup_real_path), expected_container_bk}
+        ):
+            steps.append(
+                {"step": 5, "name": "container_restore_db", "ok": False, "detail": restore_doc}
+            )
+            raise RuntimeError(
+                f"step 5 missing or non-canonical restored_from: got {s5_from!r}, expected {backup_real_path!r}"
             )
         steps.append(
             {"step": 5, "name": "container_restore_db", "ok": True, "detail": restore_doc}

@@ -186,8 +186,62 @@ def select_rollback(
     prev_sha = current.get("prev_sha")
     if not prev_sha or not isinstance(prev_sha, str):
         return 1, None, "无上一可回退版本（当前成功记录缺少 prev_sha）"
-    has_migration = bool(current.get("has_migration"))
+    prev_sha_norm = prev_sha.strip()
+    if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", prev_sha_norm):
+        return 4, None, f"台账记录 prev_sha 非法（须为完整 40/64 位小写 hex）: {prev_sha!r}"
+
+    curr_sha_raw = current.get("target_sha")
+    if not isinstance(curr_sha_raw, str) or not re.fullmatch(
+        r"[0-9a-f]{40}|[0-9a-f]{64}", curr_sha_raw.strip()
+    ):
+        return 4, None, f"台账记录 target_sha 非法（须为完整 40/64 位小写 hex）: {curr_sha_raw!r}"
+    curr_sha_norm = curr_sha_raw.strip()
+
+    if "short_sha" in current:
+        raw_short = current.get("short_sha")
+        if (
+            not isinstance(raw_short, str)
+            or not re.fullmatch(r"[0-9a-f]{7,64}", raw_short.strip())
+            or len(raw_short.strip()) > len(curr_sha_norm)
+            or not curr_sha_norm.startswith(raw_short.strip())
+        ):
+            return (
+                4,
+                None,
+                f"台账记录 short_sha ({raw_short!r}) 与 target_sha ({curr_sha_norm!r}) 不匹配",
+            )
+
+    if "build_id" in current:
+        raw_bid = current.get("build_id")
+        expected_curr_bid = f"{curr_sha_norm[:12]}-linux-x86_64"
+        if not isinstance(raw_bid, str) or raw_bid.strip() != expected_curr_bid:
+            return (
+                4,
+                None,
+                f"台账记录 build_id ({raw_bid!r}) 缺失或与 target_sha ({expected_curr_bid!r}) 不一致",
+            )
+
+    if "has_migration" not in current or type(current["has_migration"]) is not bool:
+        return (
+            4,
+            None,
+            f"台账记录缺少或存在非布尔 has_migration 字段（收到 {current.get('has_migration')!r}），拒绝执行回滚",
+        )
+    has_migration = current["has_migration"]
+
     backup = current.get("pre_migration_backup")
+    if backup is not None and not isinstance(backup, str):
+        return (
+            4,
+            None,
+            f"台账记录 pre_migration_backup 必须为字符串或 null，收到 {type(backup).__name__}",
+        )
+    if not has_migration and isinstance(backup, str) and backup.strip():
+        return (
+            4,
+            None,
+            f"台账记录矛盾：has_migration=false 但保留了 pre_migration_backup ({backup!r})，拒绝跳过恢库直接切镜像",
+        )
     if has_migration and after_db_restore != 1:
         backup_hint = backup if backup else "<pre-migration backup path missing>"
         msg = "\n".join(
@@ -199,14 +253,14 @@ def select_rollback(
             ]
         )
         return 3, None, msg
-    resolved_prev_sha = locked_target if locked_mode else prev_sha
+    resolved_prev_sha = locked_target if locked_mode else prev_sha_norm
     prev_short = resolved_prev_sha[:12]
     prev_build_id = locked_bid or f"{prev_short}-linux-x86_64"
     return (
         0,
         {
-            "current_sha": current.get("target_sha"),
-            "current_short": current.get("short_sha"),
+            "current_sha": curr_sha_norm,
+            "current_short": current.get("short_sha") or curr_sha_norm[:12],
             "prev_sha": resolved_prev_sha,
             "prev_short": prev_short,
             "prev_build_id": prev_build_id,
