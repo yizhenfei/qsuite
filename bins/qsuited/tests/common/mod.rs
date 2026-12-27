@@ -13,6 +13,8 @@ use std::fs;
 use tempfile::TempDir;
 use tower::ServiceExt as _;
 
+pub mod factor_set_builds;
+
 #[path = "../../../../crates/qsuite-jobs/tests/common/worker.rs"]
 pub mod worker;
 

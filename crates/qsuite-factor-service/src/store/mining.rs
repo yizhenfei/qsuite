@@ -86,38 +86,23 @@ impl FactorService {
         mining_arena_id: i64,
         input: CreateMiningRunInput<'_>,
     ) -> Result<MiningRunRecord> {
-        self.create_mining_run_for_job(mining_arena_id, None, input)
+        self.write_tx(|tx| Self::create_mining_run_in_arena_in(tx, mining_arena_id, input))
     }
 
-    /// Publish the current run before cancellation can observe the job. The
-    /// task-scoped pool also fences this transaction against an old executor.
-    pub fn create_mining_run_for_job(
-        &self,
+    /// The job owner registers this row in the same transaction.
+    pub fn create_mining_run_in_arena_in(
+        tx: &Transaction<'_>,
         mining_arena_id: i64,
-        job_id: Option<i64>,
         input: CreateMiningRunInput<'_>,
     ) -> Result<MiningRunRecord> {
-        self.write_tx(|tx| {
-            let range = mining_arenas::load_mining_arena(tx, mining_arena_id)?;
-            mining_arenas::require_active_arena(&range)?;
-            let run = tx.query_row(
-                "INSERT INTO mining_runs (model,endpoint,config_hash,config_toml,status,started_at,updated_at,mining_arena_id)
-                 VALUES (?1,?2,?3,?4,'running',?5,?5,?6) RETURNING *",
-                params![input.model, input.endpoint, input.config_hash, input.config_toml, now(), mining_arena_id],
-                MiningRunRecord::read,
-            )?;
-            if let Some(id) = job_id
-                && tx.execute(
-                    "UPDATE jobs SET current_run_id=?1 WHERE task_id=?2 AND mining_arena_id=?3
-                     AND current_run_id IS NULL AND EXISTS (
-                         SELECT 1 FROM tasks WHERE task_id=?2 AND kind='mining' AND status='running')",
-                    params![run.id, id, mining_arena_id],
-                )? != 1
-            {
-                return Err(FactorServiceError::Conflict("mining job is no longer ready".into()));
-            }
-            Ok(run)
-        })
+        let range = mining_arenas::load_mining_arena(tx, mining_arena_id)?;
+        mining_arenas::require_active_arena(&range)?;
+        Ok(tx.query_row(
+            "INSERT INTO mining_runs (model,endpoint,config_hash,config_toml,status,started_at,updated_at,mining_arena_id)
+             VALUES (?1,?2,?3,?4,'running',?5,?5,?6) RETURNING *",
+            params![input.model, input.endpoint, input.config_hash, input.config_toml, now(), mining_arena_id],
+            MiningRunRecord::read,
+        )?)
     }
 
     /// Called in the same writer transaction as cancellation, including

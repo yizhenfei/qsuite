@@ -1,8 +1,18 @@
 //! Exercise the production wave via HTTP. The local model stops at the
 //! response boundary so that publication can win the first binding race.
 mod common;
+#[path = "mining_market_lock/drained_cancel.rs"]
+mod drained_cancel;
+#[path = "mining_market_lock/gp_lock.rs"]
+mod gp_lock;
+#[path = "mining_market_lock/gru_lock.rs"]
+mod gru_lock;
 #[path = "../../../crates/qsuite-jobs/tests/common/market.rs"]
 mod market;
+#[path = "mining_market_lock/outer_retry.rs"]
+mod outer_retry;
+#[path = "mining_market_lock/wave_cursor.rs"]
+mod wave_cursor;
 
 use axum::{
     Json, Router,
@@ -53,6 +63,9 @@ impl Drop for Fixture {
 }
 impl Fixture {
     async fn new() -> Self {
+        Self::with_stocks(10).await
+    }
+    async fn with_stocks(stocks: usize) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("isolated.toml");
         qsuite_storage::fs::atomic_write_str(
@@ -60,25 +73,35 @@ impl Fixture {
             "[paths]\nhome_dir='home'\nmarket_dir='market'\n[worker]\ncompute_threads=2\n[llm.api_keys]\ndeepseek='mock-cli-key'\n",
         )
         .unwrap();
-        let store = market::fixture(&dir.path().join("market"), 10);
+        let store = market::fixture(&dir.path().join("market"), stocks);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
         let (tx, responses) = mpsc::unbounded_channel();
         let calls = Arc::new(AtomicUsize::new(0));
         let received = calls.clone();
         let router = Router::new().fallback(move || {
-            received.fetch_add(1, Ordering::SeqCst);
+            let call = received.fetch_add(1, Ordering::SeqCst);
             let tx = tx.clone();
             async move {
                 let (release, ready) = oneshot::channel();
                 tx.send(release).unwrap();
                 ready.await.unwrap();
-                let expressions = [
-                    "to_raw_number(volume)",
-                    "ts_ret(close, 1)",
-                    "ts_ret(open, 2)",
-                    "ts_mean(to_raw_number(volume), 2)",
-                ];
+                let expressions = if call == 0 {
+                    [
+                        "to_raw_number(volume)",
+                        "ts_ret(close, 1)",
+                        "ts_ret(open, 2)",
+                        "ts_mean(to_raw_number(volume), 2)",
+                    ]
+                } else {
+                    // Distinct inputs force evaluation again in wave two.
+                    [
+                        "ts_ret(open, 1)",
+                        "ts_ret(close, 2)",
+                        "ts_ret(open, 3)",
+                        "ts_ret(close, 3)",
+                    ]
+                };
                 let candidates = expressions.map(|expr| {
                     json!({
                         "hypothesis": "offline",
@@ -167,7 +190,7 @@ async fn disconnect_and_reconnect(router: Router, id: i64) {
     server.abort();
     let _ = server.await;
 }
-async fn submit(router: &Router) -> (i64, i64, i64) {
+async fn create_arena(router: &Router) -> i64 {
     let arena = api(
         router,
         Method::POST,
@@ -179,7 +202,10 @@ async fn submit(router: &Router) -> (i64, i64, i64) {
         StatusCode::CREATED,
     )
     .await;
-    let aid = arena["id"].as_i64().unwrap();
+    arena["id"].as_i64().unwrap()
+}
+async fn submit(router: &Router) -> (i64, i64, i64) {
+    let aid = create_arena(router).await;
     let proposal = api(
         router,
         Method::POST,
@@ -459,9 +485,10 @@ async fn cancellation_recovery_is_epoch_fenced_and_preserves_finished_runs() {
             config_toml: "",
         };
         let prior = store.create_mining_run_in_arena(arena, create()).unwrap();
+        let job = m.store().get_job(id).unwrap();
         assert!(
-            store
-                .create_mining_run_for_job(arena, Some(id), create())
+            m.store()
+                .create_mining_run_for_job(&m.task(id).unwrap(), &job, create())
                 .is_err()
         );
         let claimed = m
@@ -470,12 +497,13 @@ async fn cancellation_recovery_is_epoch_fenced_and_preserves_finished_runs() {
             .unwrap()
             .unwrap();
         assert_eq!(claimed.task_id, id);
-        let run = store
-            .create_mining_run_for_job(arena, Some(id), create())
+        let run = m
+            .store()
+            .create_mining_run_for_job(&claimed, &job, create())
             .unwrap();
         assert!(
-            store
-                .create_mining_run_for_job(arena, Some(id), create())
+            m.store()
+                .create_mining_run_for_job(&claimed, &job, create())
                 .is_err()
         );
         let epoch = claimed.run_epoch;

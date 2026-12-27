@@ -6,6 +6,10 @@ use qsuite_core::MarketDomain;
 use qsuite_factor::{
     BuiltinField, FieldGroup, Op, SYNTAX_OPERATORS, Shape, ValueType, dsl_typing_rules,
 };
+use qsuite_factor_types::gp::{
+    GP_FIELD_GROUP_CONTRACTS, GP_LEGACY_FIELD_GROUP_ALIASES, GP_SUPPORTED_CANONICAL_FIELD_GROUPS,
+    GpFieldGroupContract,
+};
 use qsuite_store::{CryptoDataStore, DataStore};
 use serde::Serialize;
 
@@ -312,6 +316,23 @@ pub fn build_combine_capabilities_for_market(market: Option<MarketDomain>) -> Co
             ],
             strength_range: "(0.0, 1.0]",
         },
+    }
+}
+
+#[derive(Serialize)]
+pub struct GpMiningCapabilities {
+    pub markets: Vec<&'static str>,
+    pub supported_field_groups: &'static [&'static str],
+    pub legacy_field_group_aliases: &'static [&'static str],
+    pub field_group_mapping: &'static [GpFieldGroupContract],
+}
+
+pub fn build_gp_mining_capabilities() -> GpMiningCapabilities {
+    GpMiningCapabilities {
+        markets: vec!["cn_a"],
+        supported_field_groups: GP_SUPPORTED_CANONICAL_FIELD_GROUPS,
+        legacy_field_group_aliases: GP_LEGACY_FIELD_GROUP_ALIASES,
+        field_group_mapping: GP_FIELD_GROUP_CONTRACTS,
     }
 }
 

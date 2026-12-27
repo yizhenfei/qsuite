@@ -73,14 +73,6 @@ fn is_secret_delim(b: u8) -> bool {
     b.is_ascii_whitespace() || matches!(b, b'\'' | b'"' | b'&' | b';' | b',' | b')' | b']' | b'>')
 }
 
-fn is_path_start_delim(b: u8) -> bool {
-    b.is_ascii_whitespace() || matches!(b, b'\'' | b'"' | b'(' | b'[' | b'=' | b':' | b',' | b';')
-}
-
-fn is_path_end_delim(b: u8) -> bool {
-    b.is_ascii_whitespace() || matches!(b, b'\'' | b'"' | b')' | b']' | b',' | b';' | b'>' | b':')
-}
-
 fn starts_with_ci(bytes: &[u8], pos: usize, needle: &[u8]) -> bool {
     bytes
         .get(pos..pos + needle.len())
@@ -138,42 +130,10 @@ fn sanitize_summary_error(raw: Option<String>) -> Option<String> {
                 continue;
             }
         }
-        // Windows drive path, e.g. C:\foo\bar
-        let at_path_start = i == 0 || is_path_start_delim(bytes[i - 1]);
-        if at_path_start
-            && bytes[i].is_ascii_alphabetic()
-            && bytes.get(i + 1) == Some(&b':')
-            && bytes.get(i + 2) == Some(&b'\\')
-        {
-            let mut j = i + 3;
-            while j < bytes.len() && !is_path_end_delim(bytes[j]) {
-                j += 1;
-            }
+        if let Some(end) = qsuite_storage::redaction::host_path_end(&raw, i) {
             out.push_str("[REDACTED_PATH]");
-            i = j;
+            i = end;
             continue;
-        }
-        // Absolute Unix host path, e.g. /Users/name/file or /tmp/run.log
-        if at_path_start
-            && bytes[i] == b'/'
-            && bytes
-                .get(i + 1)
-                .is_some_and(|c| c.is_ascii_alphabetic() || *c == b'.')
-            && !(i >= 2 && bytes[i - 1] == b':' && bytes[i - 2].is_ascii_alphabetic())
-        {
-            let mut j = i + 1;
-            let mut has_slash = false;
-            while j < bytes.len() && !is_path_end_delim(bytes[j]) {
-                if bytes[j] == b'/' {
-                    has_slash = true;
-                }
-                j += 1;
-            }
-            if has_slash && j > i + 3 {
-                out.push_str("[REDACTED_PATH]");
-                i = j;
-                continue;
-            }
         }
         let ch = raw[i..].chars().next().unwrap();
         out.push(ch);

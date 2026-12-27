@@ -91,6 +91,7 @@ impl Gru {
 
 #[derive(Subcommand)]
 pub enum Gp {
+    /// Submit a GP run and return its record with task_id immediately by default
     Start {
         #[arg(long)]
         arena: String,
@@ -100,12 +101,14 @@ pub enum Gp {
         name: Option<String>,
         #[arg(long)]
         seed_mode: Option<enums::GpSeedModeArg>,
+        /// Comma-separated GP field groups (canonical: ohlcv,cap_valuation,flow_margin,fundamental,event,intraday,ownership; legacy aliases: price_volume,daily_basic,money_flow,margin_trading,financial_report,events).
         #[arg(long)]
         field_groups: Option<String>,
         #[arg(long)]
         generations: Option<usize>,
         #[arg(long)]
         population: Option<usize>,
+        /// Wait for completion and return the final run record. Use gp show for generations and elites
         #[arg(long)]
         wait: bool,
     },
@@ -115,6 +118,7 @@ pub enum Gp {
         #[arg(long)]
         status: Option<String>,
     },
+    /// Show the full GP detail, including run, generations and elites
     Show {
         run_id: i64,
         #[arg(long)]
@@ -194,12 +198,9 @@ impl Gp {
                     }
                 }
                 if let Some(groups) = field_groups {
-                    let list: Vec<String> = groups
-                        .split(',')
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_owned)
-                        .collect();
+                    let raw: Vec<String> = groups.split(',').map(str::to_owned).collect();
+                    let list = parse_explicit_field_groups("--field-groups", Some(raw))?
+                        .unwrap_or_default();
                     let space = obj.entry("space").or_insert_with(|| json!({}));
                     if let Some(s) = space.as_object_mut() {
                         s.insert("field_groups".into(), json!(list));
@@ -224,14 +225,35 @@ impl Gp {
                 let path = format!("mining-arenas/{}/gp-runs", encode(&arena));
                 let run = c.post(&path, body)?;
                 if wait {
-                    let run_id = id(&run, "task_id")?;
-                    c.poll(&format!("{path}/{run_id}"), run)
+                    wait_gp_run(c, &path, run)
                 } else {
                     Ok(run)
                 }
             }
         }
     }
+}
+
+fn wait_gp_run(c: &Client, path: &str, run: Value) -> Result<Value> {
+    let task_id = run["task_id"]
+        .as_i64()
+        .filter(|&id| id > 0)
+        .ok_or_else(|| CliError::invalid_response("missing or invalid task_id in GP submission"))?;
+    let path = format!("{path}/{task_id}");
+    c.poll_with(&path, run, |mut detail| {
+        let record = detail
+            .get_mut("run")
+            .filter(|r| r["task_id"] == task_id)
+            .ok_or_else(|| {
+                CliError::invalid_response(format!("expected run.task_id {task_id} from {path}"))
+            })?;
+        Ok(record.take())
+    })
+    .map_err(|err| {
+        let mut err = CliError::from_boxed(err.as_ref());
+        err.task_id = Some(task_id.to_string());
+        err.into()
+    })
 }
 
 fn parse_positive_decimal_arg(raw: &str) -> std::result::Result<String, String> {

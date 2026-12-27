@@ -254,6 +254,7 @@ struct Inner {
     sync_lock: Mutex<()>,
     codex_probe_cache: Mutex<HashMap<String, (std::time::Instant, CodexLoginProbe)>>,
     market_data: DataStore,
+    combine_calendar: Arc<combine_runs::CombineCalendar>,
     pit_sector_cache:
         Mutex<std::collections::VecDeque<(String, Arc<backtests::archive::PitSectorLookup>)>>,
     calendar: Mutex<CalendarCache>,
@@ -639,6 +640,7 @@ impl JobManager {
                 seed_shutdown: watch::channel(false).0,
                 retry_signal: broadcast::channel(256).0,
                 sync_lock: Mutex::new(()),
+                combine_calendar: Arc::new(combine_runs::CombineCalendar(market_data.clone())),
                 market_data,
                 pit_sector_cache: Mutex::default(),
                 calendar: Mutex::new(CalendarCache::default()),
@@ -665,7 +667,9 @@ impl JobManager {
     }
 
     pub fn factor_service(&self) -> FactorService {
-        FactorService::from_pool(self.db_pool().clone()).with_blobs_dir(self.layout().blobs_dir())
+        FactorService::from_pool(self.db_pool().clone())
+            .with_blobs_dir(self.layout().blobs_dir())
+            .with_combine_calendar(self.inner.combine_calendar.clone())
     }
 
     /// Prevents `wake_tasks()` from spawning detached background dispatch loops.
@@ -1372,11 +1376,20 @@ impl JobManager {
         target: &str,
         input: UpdateMiningArenaInput<'_>,
     ) -> std::result::Result<MiningArenaDetail, FactorServiceError> {
-        let (id, cancelled) = self
-            .db_pool()
-            .write_tx(|tx| FactorService::update_mining_arena_in(tx, target, input))?;
-        for tid in cancelled {
-            self.signal(tid, ControlSignal::Cancel);
+        let (id, cancelled) = self.db_pool().write_tx(|tx| {
+            let (id, ids) = FactorService::update_mining_arena_in(tx, target, input)?;
+            // Carry the cancelled epochs across commit, even if the scheduler
+            // has already drained while maintenance keeps HTTP available.
+            let tasks = ids
+                .into_iter()
+                .map(|tid| tasks::current(tx, tid))
+                .collect::<Result<Vec<_>>>()
+                .map_err(jobs_err_to_factor_store_err)?;
+            Ok::<_, FactorServiceError>((id, tasks))
+        })?;
+        for task in cancelled {
+            self.signal_cancel_and_finalize_inactive(&task)
+                .map_err(jobs_err_to_factor_store_err)?;
         }
         self.factor_service().get_mining_arena(&id.to_string())
     }
@@ -1583,11 +1596,14 @@ impl JobManager {
     }
 
     pub fn cancel_arena_jobs(&self, mining_arena_id: i64) -> Result<Vec<Job>> {
-        let jobs = self.store().cancel_arena_jobs(mining_arena_id)?;
-        for job in &jobs {
-            self.signal(job.id, ControlSignal::Cancel);
-        }
-        Ok(jobs)
+        let cancelled = self.store().cancel_arena_jobs(mining_arena_id)?;
+        cancelled
+            .into_iter()
+            .map(|task| {
+                self.signal_cancel_and_finalize_inactive(&task)?;
+                self.store().get_job(task.task_id)
+            })
+            .collect()
     }
 
     pub fn cancel_job(&self, id: i64) -> Result<Job> {
@@ -1834,7 +1850,7 @@ impl JobManager {
             if exit.code == 0 && !exit.interrupted {
                 let reason = exit.stop_reason.clone();
                 let reached_max_waves = self
-                    .blocking(move |manager| manager.store().complete_wave(id, reason.as_deref()))
+                    .blocking(move |manager| manager.store().complete_wave(&job, reason.as_deref()))
                     .await?;
                 if reached_max_waves {
                     return self.stop_job(id, None).await;

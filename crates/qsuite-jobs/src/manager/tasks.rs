@@ -94,7 +94,7 @@ fn now() -> String {
 fn conflict(id: i64) -> JobsError {
     StorageError::TaskConflict(id).into()
 }
-fn current(tx: &Transaction<'_>, id: i64) -> Result<TaskRecord> {
+pub(super) fn current(tx: &Transaction<'_>, id: i64) -> Result<TaskRecord> {
     TaskStore::get_task_in(tx, id)?.ok_or(JobsError::NotFound("task"))
 }
 impl TaskContext {
@@ -1078,16 +1078,25 @@ impl TaskManager {
         self.inner.cluster.changed();
     }
     pub(super) fn signal_cancel_and_finalize_inactive(&self, task: &TaskRecord) -> Result<bool> {
+        if task.status != Cancelling {
+            return Ok(false);
+        }
+        let latest = self.task(task.task_id)?;
+        if latest.run_epoch != task.run_epoch {
+            return Err(conflict(task.task_id));
+        }
+        if latest.status != Cancelling {
+            return Ok(latest.status == Cancelled);
+        }
         self.signal(task.task_id, ControlSignal::Cancel);
         let inactive = {
             let _claim_guard = self.inner.claim_guard.lock().unwrap();
-            task.status == Cancelling
-                && !self
-                    .inner
-                    .active
-                    .lock()
-                    .unwrap()
-                    .contains_key(&task.task_id)
+            !self
+                .inner
+                .active
+                .lock()
+                .unwrap()
+                .contains_key(&task.task_id)
         };
         if inactive {
             self.finish(task, TaskOutcome::Interrupted, 0)?;
@@ -1442,13 +1451,17 @@ impl TaskManager {
                     if let Some(s) = scope {
                         s.mark("finish_queued");
                     }
+                    let interrupted = matches!(outcome, TaskOutcome::Interrupted);
+                    let epoch = task.run_epoch;
                     if let Err(e) = manager
                         .blocking(move |m| m.finish(&task, outcome, elapsed))
                         .await
                     {
                         tracing::error!(%e,id,"task finalization failed");
                     }
-                    manager.inner.active.lock().unwrap().remove(&id);
+                    if let Err(e) = manager.unregister(id, epoch, &send, interrupted).await {
+                        tracing::error!(%e,id,"drained task cancellation failed");
+                    }
                     manager.inner.combine_changed.notify_waiters();
                     manager.inner.bt_changes.send_replace(());
                     manager.inner.wake.notify_one();
@@ -1501,6 +1514,35 @@ impl TaskManager {
         }
         Ok(())
     }
+    async fn unregister(
+        &self,
+        id: i64,
+        epoch: i64,
+        sender: &watch::Sender<ControlSignal>,
+        interrupted: bool,
+    ) -> Result<()> {
+        {
+            let mut active = self.inner.active.lock().unwrap();
+            if !active.get(&id).is_some_and(|s| s.same_channel(sender)) {
+                return Ok(());
+            }
+            active.remove(&id);
+        }
+        // A cancel committed after an interrupted finish but before removal
+        // still found this sender. Later cancels see an inactive task.
+        if interrupted && *sender.borrow() == ControlSignal::Cancel {
+            self.blocking(move |m| {
+                let task = m.task(id)?;
+                if task.run_epoch == epoch && task.status == Cancelling {
+                    m.finish(&task, TaskOutcome::Interrupted, 0)?;
+                }
+                Ok(())
+            })
+            .await?;
+        }
+        Ok(())
+    }
+
     fn finish(&self, task: &TaskRecord, outcome: TaskOutcome, elapsed: i64) -> Result<()> {
         let id = task.task_id;
         let scope = observed_task(task);
@@ -1936,6 +1978,7 @@ impl TaskManager {
         if op_id.trim().is_empty() {
             return Err(JobsError::Invalid("op_id required".into()));
         }
+        let combine_dates = self.combine_retry_dates(actor, id)?;
         let (record, snap) = self.db_pool().write_tx(|tx|{
             let old=current(tx,id)?;
             if !actor.can_cancel_task(old.kind, old.submitted_by.as_deref()) {
@@ -2033,7 +2076,7 @@ impl TaskManager {
                 return Err(conflict(id));
             }
             let original_combine_name = if old.kind == TaskKind::Combine {
-                FactorService::prepare_combine_retry_in(tx, id)?
+                FactorService::prepare_combine_retry_in(tx, id, combine_dates.as_deref())?
             } else {
                 None
             };
@@ -2431,6 +2474,9 @@ fn reconcile_seed_curation_prereqs_in(tx: &Transaction<'_>) -> Result<()> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod drained_cancel_tests;
 
 #[cfg(test)]
 mod tests {

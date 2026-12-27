@@ -357,6 +357,11 @@ pub mod test_support {
 mod tests;
 fn proto_error(error: ProtoError) -> FactorServiceError {
     match error {
+        // Preserve expiry on this result so an outer storage retry cannot
+        // start a fresh attempt after the binding deadline was checked.
+        ProtoError::MarketLockTimeout(_) => {
+            FactorServiceError::MarketLockTimeout(error.to_string())
+        }
         ProtoError::Cancelled => FactorServiceError::Interrupted("paused".into()),
         ProtoError::Factor(e) => FactorServiceError::Factor(e),
         ProtoError::Eval(e) => FactorServiceError::Storage(e.to_string()),

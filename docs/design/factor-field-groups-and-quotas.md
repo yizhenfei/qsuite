@@ -10,7 +10,7 @@
 ## 1. 背景与设计目标
 
 1. **固有静态元数据解耦离线治理**：表达式因子引用了哪些字段族系是纯 AST 可达性分析即可确定的固有属性。此前该信息仅保存在离线 `factor_curations.field_groups` 中，未执行 `curate` 的新挖掘因子（包含大量 2026-12-22 之后接入的 `id_*` 日内高频聚合因子）返回 `"curation": null`，导致研究侧审计与下游筛选无法直接读取。
-2. **字段族系筛选与结构化配额**：`factor-set preview` 与 `factor-set create --spec`（含 `rolling` 多切片模式）需原生支持按字段族系白/黑名单过滤与每切片配额约束（在 `max_factors` 内指定各族系整数或比例的 `min`/`max` 上下界），防止单一强势族系（如纯日频量价或纯日内）垄断全部席位。
+2. **字段族系筛选与结构化配额**　`factor-set preview` 按族系白名单和黑名单过滤，校验配额并展示候选分布。建集时才在 `max_factors` 内按各族系的整数或比例上下界选取。滚动建集逐切片执行配额。
 
 ---
 
@@ -107,7 +107,7 @@ pub struct FieldGroupQuotaShortfall {
 
 校验规则（`store/factor_sets.rs::validate`）：
 1. `include_field_groups ∩ exclude_field_groups == ∅`；
-2. 每条 `FieldGroupQuota` 至少指定 4 个字段之一；
+2. 省略 `field_group_quotas` 或传 `{}` 表示无族系配额，`max_factors` 仍有效。每个已列出的族系至少指定一个配额字段。
 3. `min_ratio` / `max_ratio` 有限且在 `[0.0, 1.0]`，且任一比例非空时强制要求 `max_factors = Some(cap)`；
 4. 有效整数界：
    - $\text{eff\_min}_g = \max(\text{min}_g \lor 0,\ \lceil \text{min\_ratio}_g \cdot \text{cap} \rceil)$
@@ -148,6 +148,6 @@ pub struct FieldGroupQuotaShortfall {
 | :---: | --- | --- |
 | **V1** | 13 族静态解析 | 全部 13 族、3 个 `CsIndNeutralize*`、死代码排除、历史局部变量遮蔽 `id_vol` 均精确判定 |
 | **V2** | `v35 -> v36 -> v37` 迁移回填 | 存量 `expr` 精确回填 `field_groups_json`，非 `expr` 与遗留不可编译公式无损保持 `NULL` |
-| **V3** | Spec 校验与兼容 | 重叠过滤、空配额、缺 `max_factors` 比例、`eff_min > eff_max`、`exclude` 与 `min` 冲突、`include_ids` 越界均 `400`；多归属允许 `Σ eff_min > cap`；历史 `spec_json` 无损反序列化且序列化无回归 |
+| **V3** | Spec 校验与兼容 | 重叠过滤、单个族系的空规则、缺 `max_factors` 的比例配额、`eff_min > eff_max`、`exclude` 与 `min` 冲突、必选项越界均返回 `400`。多归属允许 `Σ eff_min > cap`。历史 `spec_json` 无损反序列化且序列化无回归 |
 | **V4** | 多归属配额与正交协同 | 静态直建、静态/PIT 精确正交、`rolling` 均精确执行席位预留、Best-Effort 回填、`quota_shortfalls` 落盘，且 `rolling` 断点恢复逐位一致 |
 | **V5** | HTTP / CLI 端到端 | 未 `curate` 因子 `factor show` 见 `field_groups`；`factor list --field-group` 过滤精确；`factor-set preview/create --spec` 完整通过 PM 验收样例 |

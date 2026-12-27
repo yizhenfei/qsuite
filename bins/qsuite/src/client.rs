@@ -421,7 +421,17 @@ impl Client {
         }
     }
 
-    pub fn poll(&self, path: &str, mut value: Value) -> Result<Value> {
+    pub fn poll(&self, path: &str, value: Value) -> Result<Value> {
+        self.poll_with(path, value, Ok)
+    }
+
+    /// Decode each successful GET into the same record shape as the submission.
+    pub fn poll_with(
+        &self,
+        path: &str,
+        mut value: Value,
+        decode_get: impl Fn(Value) -> Result<Value>,
+    ) -> Result<Value> {
         let start = Instant::now();
         let mut last_emit: Option<Instant> = None;
         let mut last_sig: Option<(String, String, String)> = None;
@@ -528,7 +538,7 @@ impl Client {
             match self.request("GET", path, None, left()) {
                 Ok(next) => {
                     consecutive_errors = 0;
-                    value = next;
+                    value = decode_get(next)?;
                 }
                 Err(err) if is_retryable_poll_error(err.as_ref()) => {
                     consecutive_errors += 1;

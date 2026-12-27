@@ -921,15 +921,28 @@ impl JobManager {
 
     pub async fn read_backtest_task_logs(
         &self,
+        actor: &TaskActor,
         study_target: String,
         task_id: i64,
         offset: u64,
         limit: u64,
     ) -> Result<LogChunk> {
+        let admin = actor.is_admin();
         self.blocking(move |manager| {
-            manager.visible_task(&manager.backtest_store(), &study_target, task_id)?;
+            let task = manager.visible_task(&manager.backtest_store(), &study_target, task_id)?;
             let path = manager.backtest_task_log_path(task_id);
-            job_logs::read_logs(&path, offset, limit)
+            if admin || task.status == BacktestTaskStatus::Completed {
+                return job_logs::read_logs(&path, offset, limit);
+            }
+            // Failure diagnostics may be appended just before the final state
+            // is committed. Include the surrounding path even during that gap.
+            job_logs::read_logs_with_context(
+                &path,
+                offset,
+                limit,
+                8192,
+                super::control::public_log_page,
+            )
         })
         .await
     }
