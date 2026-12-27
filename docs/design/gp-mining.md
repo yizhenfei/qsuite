@@ -205,7 +205,7 @@ GP 在单次运行内可能评估 $10^3 \sim 10^4$ 棵候选树，多重检验�
    $$F_{\text{evo}}(x) = \text{ICIR}_{\text{eff}}(x) \cdot P_{\text{stab}}(x) \cdot P_{\text{turn}}(x) \cdot P_{\text{corr}}(x) - \lambda_{\text{size}} \cdot \max\!\bigl(0,\, N_{\text{nodes}}(x) - N_0\bigr)$$
 
    其中 $\text{ICIR}_{\text{eff}}(x)$ 在 `auto_flip_sign = true` 时取 $\bigl|\text{ICIR}_{\text{train}}(x)\bigr|$，在 `auto_flip_sign = false` 时取 $\text{ICIR}_{\text{train}}(x)$（$\le 0$ 直接淘汰），其余各因子定义如下（默认超参括号标注）：
-   - **年化 RankICIR**：$\text{ICIR}_{\text{train}}(x) = \frac{\mu_{\text{IC}}}{\sigma_{\text{IC}}} \cdot \sqrt{252 / H}$，其中 $H$ 为 `ic_horizon`（默认 `1`；若 `sigma_IC <= 1e-12` 则视为退化）。
+   - **年化 RankICIR**：$\text{ICIR}_{\text{train}}(x) = \frac{\mu_{\text{IC}}}{\sigma_{\text{IC}}} \cdot \sqrt{242 / H}$，其中 `242` 为 A 股默认年化交易日常数（与 `qsuite-eval` `ANN = 242.0`、`factor-eval.md` 及 `GET /api/capabilities` 严格一致），$H$ 为 `ic_horizon`（默认 `1`；若 `sigma_IC <= 1e-12` 则视为退化）。
    - **跨子期稳健因子**：将 `evo_train` 均分为 $S = \max(3, \lfloor T_{\text{train}} / 120 \rfloor)$ 个连续子期（约半年一段），统计与主 IC 方向一致的子期占比 $p_{\text{pos}} \in [0, 1]$：
      $$P_{\text{stab}}(x) = \operatorname{clamp}\!\left(\frac{p_{\text{pos}}}{0.65},\ 0.5,\ 1.0\right)$$
    - **低换手代理因子**：以 `evo_train` 上相邻交易日截面秩相关均值 $\rho_{1d}(x) \in [-1, 1]$ 代理持仓稳定性（$\tau_0 = 0.75$，$\lambda_{\text{turn}} = 0.50$）：
