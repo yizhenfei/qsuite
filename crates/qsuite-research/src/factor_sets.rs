@@ -1184,28 +1184,50 @@ pub(super) fn execute(
         .map(|rec| (rec.factor_id, (rec.security_count, rec.sample_days)))
         .collect();
     let unique_dims: HashSet<(usize, usize)> = existing_dims.values().copied().collect();
-    if existing_dims.len() != ids.len() || unique_dims.len() > 1 {
+    let needs_index_dim_check =
+        matches!(prepared.eval.universe, qsuite_eval::UniverseSpec::Index(_));
+    if existing_dims.len() != ids.len() || unique_dims.len() > 1 || needs_index_dim_check {
         let missing_jobs: Vec<_> = compiled
             .iter()
             .filter(|c| !existing_dims.contains_key(&c.id))
             .collect();
-        let target_dims = if !missing_jobs.is_empty() {
-            backfill_with_warmup(
-                store,
-                backend,
-                &prepared,
-                &missing_jobs,
-                max_warmup,
-                stop,
-                progress,
-            )?
+        let (target_dims, probed_id) = if !missing_jobs.is_empty() {
+            (
+                backfill_with_warmup(
+                    store,
+                    backend,
+                    &prepared,
+                    &missing_jobs,
+                    max_warmup,
+                    stop,
+                    progress,
+                )?,
+                None,
+            )
         } else {
-            unique_dims.iter().copied().max()
+            // Never assume `unique_dims.max()` when all fingerprints already exist: probe one
+            // candidate at `max_warmup` to obtain the exact live `(security_count, sample_days)`
+            // for the current subset's warmup and index constituent set.
+            let probe = &compiled[0];
+            (
+                backfill_with_warmup(
+                    store,
+                    backend,
+                    &prepared,
+                    &[probe],
+                    max_warmup,
+                    stop,
+                    progress,
+                )?,
+                Some(probe.id),
+            )
         };
         if let Some(dims) = target_dims {
             let mismatched_jobs: Vec<_> = compiled
                 .iter()
-                .filter(|c| existing_dims.get(&c.id).is_some_and(|&d| d != dims))
+                .filter(|c| {
+                    probed_id != Some(c.id) && existing_dims.get(&c.id).is_some_and(|&d| d != dims)
+                })
                 .collect();
             if !mismatched_jobs.is_empty() {
                 backfill_with_warmup(

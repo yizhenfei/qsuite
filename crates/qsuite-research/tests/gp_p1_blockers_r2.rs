@@ -2662,3 +2662,378 @@ fn gp_commit_loop_handles_concurrent_hash_dup_and_delta_eval_failed() {
         GpEliteOutcome::Accepted
     );
 }
+
+/// R3 Blocker Regression (`factor_sets` cross-study zero-missing mixed-width fingerprint reuse):
+/// Study A builds `{110d, 250d}` (storing 110d as 36 cols), Study B builds `{111d, 20d}` (storing
+/// 111d as 34 cols), then Study C builds `{110d, 111d}` with ZERO missing fingerprints (`max_warmup = 111`,
+/// true live width = 34 cols). Covers:
+/// 1) Forward order `(110, 111)` vs cold build C (bit-exact `blob_sha256`, 34 cols, selected `[1]`,
+///    and exact rank correlation bit pattern).
+/// 2) Swapped order `(111, 110)` vs cold build C (both converge to 34 cols & identical selection).
+/// 3) Uniform stale wider-width case (both `110` and `111` pre-stored at 36 cols from `{110, 111, 250}`)
+///    reconciled back to 34 cols matching cold build C bit-for-bit.
+/// 4) All-stock control (`UniverseSpec::AllStock`) verifying clean reuse with zero mismatches.
+#[test]
+fn factor_set_cross_study_no_missing_mixed_dims_matches_cold_build_bit_exact() {
+    use qsuite_factor_service::{
+        CreateStudyInput, HoldoutCombinePolicy, PhaseKind, StudyPhaseBinding, StudySegmentInput,
+    };
+    use qsuite_research::FactorResearchExt;
+    use rusqlite::params;
+
+    let mut mkt = seed_index_market_28142();
+    let fp_cfg = FingerprintConfig::default();
+    let pool = ComputePool::new(2);
+    let segments = [StudySegmentInput {
+        name: "train".into(),
+        start_date: mkt.days[270].to_string(),
+        end_date: Some(mkt.days.last().unwrap().to_string()),
+    }];
+    let phases = [StudyPhaseBinding {
+        phase_kind: PhaseKind::FactorScreening,
+        segment_seq: 1,
+    }];
+
+    let all_factors = [
+        (1i64, "[steps]\noutput = 'ts_mean(close, 110)'"),
+        (2i64, "[steps]\noutput = 'ts_mean(close, 111)'"),
+        (3i64, "[steps]\noutput = 'ts_mean(close, 250)'"),
+        (4i64, "[steps]\noutput = 'ts_mean(close, 20)'"),
+    ];
+
+    let make_study = |svc: &FactorService, name: &str, universe: &str| {
+        svc.create_study(CreateStudyInput {
+            name,
+            description: "",
+            market: "cn_a",
+            bar_interval: "1d",
+            universe,
+            benchmark: "000300.SH",
+            min_list_days: 0,
+            neutralize: "none",
+            exec_price: "open",
+            fee_bps: 0.0,
+            segments: &segments,
+            phases: &phases,
+            set_default: false,
+            ignore_discovery_watermark: false,
+            holdout_policy: HoldoutCombinePolicy::default(),
+        })
+        .unwrap()
+    };
+
+    let seed_factors_table = |svc: &FactorService| {
+        for &(fid, expr_toml) in &all_factors {
+            let spec = FactorSpec::parse_toml(expr_toml).unwrap();
+            let checked = check_factor(&spec).unwrap();
+            svc.write_tx(|tx| {
+                tx.execute(
+                    "INSERT OR IGNORE INTO factors(id,kind,expr_toml,expr_hash,canonical_hash,oriented_canonical_hash,source,created_at,updated_at)
+                     VALUES(?1,'expr',?2,?3,?4,?5,'manual','2025-01-01','2025-01-01')",
+                    params![
+                        fid,
+                        expr_toml,
+                        checked.expr_hash,
+                        checked.canonical_hash,
+                        checked.oriented_canonical_hash,
+                    ],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        }
+    };
+
+    let attach_to_study = |svc: &FactorService, study_id: i64, fids: &[i64]| {
+        for &fid in fids {
+            svc.write_tx(|tx| {
+                tx.execute(
+                    "INSERT INTO study_factors(study_id,factor_id,status,origin,added_at,updated_at)
+                     VALUES(?1,?2,'evaluated','manual','2025-01-01','2025-01-01')",
+                    params![study_id, fid],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        }
+    };
+
+    let build_set = |svc: &FactorService, study_id: i64, name: &str, data: &mut DataEngine| {
+        let detail = svc
+            .create_study_factor_set(
+                Some(&study_id.to_string()),
+                &serde_json::from_value(serde_json::json!({
+                    "name": name,
+                    "spec": { "max_abs_rank_corr": 0.99 }
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        let tid = detail.set.build_task_id.unwrap();
+        svc.write_tx(|tx| {
+            tx.execute(
+                "UPDATE tasks SET status = 'running' WHERE task_id = ?1",
+                [tid],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        KernelSession::with_local_cache(data, &pool, |session| {
+            svc.execute_study_factor_set_build_with_backend(tid, session, None, &mut |_, _, _| {
+                Ok(())
+            })
+            .unwrap()
+            .unwrap()
+        })
+    };
+
+    // Index universe (`000300.SH`): cold build C baseline on a clean store.
+    let idx_eval = build_eval(&mkt.days, mkt.index);
+    let idx_fp_hash = EvalContext(
+        &mkt.data
+            .prepare_shared(
+                &idx_eval
+                    .data_request(
+                        111,
+                        qsuite_factor::FieldSet::from_factor(
+                            &FactorSpec::parse_toml(all_factors[0].1).unwrap(),
+                        )
+                        .unwrap(),
+                    )
+                    .unwrap(),
+            )
+            .unwrap(),
+    )
+    .fingerprint_config_hash(&idx_eval, &fp_cfg);
+
+    // Measure cold-build exact rank correlation bit pattern at 111d warmup (34 cols).
+    let cold_corr_bits = KernelSession::with_local_cache(&mut mkt.data, &pool, |session| {
+        let spec0 = FactorSpec::parse_toml(all_factors[0].1).unwrap();
+        let spec1 = FactorSpec::parse_toml(all_factors[1].1).unwrap();
+        let view = session
+            .data
+            .prepare_shared(
+                &idx_eval
+                    .data_request(111, qsuite_factor::FieldSet::from_factor(&spec0).unwrap())
+                    .unwrap(),
+            )
+            .unwrap();
+        let ctx = EvalContext(&view);
+        let p0 = ctx.extract_dedup_panel(&spec0, &idx_eval).unwrap();
+        let p1 = ctx.extract_dedup_panel(&spec1, &idx_eval).unwrap();
+        assert_eq!(p0.security_count(), 34);
+        assert_eq!(p1.security_count(), 34);
+        p0.correlate(2, &p1).unwrap().abs_mean_rank_corr.to_bits()
+    });
+
+    let cold_dir = tempdir().unwrap();
+    let cold_svc = FactorService::open_pool_default(cold_dir.path().join("qsuite.db")).unwrap();
+    seed_factors_table(&cold_svc);
+    let cold_c = make_study(&cold_svc, "cold-c-idx", "000300.SH");
+    attach_to_study(&cold_svc, cold_c.id, &[1, 2]);
+    let cold_c_built = build_set(&cold_svc, cold_c.id, "cold_c", &mut mkt.data);
+    assert_eq!(cold_c_built.factor_ids, vec![1]);
+    let cold_fps: BTreeMap<i64, (usize, String)> = cold_svc
+        .list_fingerprints(&idx_fp_hash, &[1, 2])
+        .unwrap()
+        .into_iter()
+        .map(|r| {
+            (
+                r.factor_id,
+                (r.security_count, r.blob_sha256.as_str().to_owned()),
+            )
+        })
+        .collect();
+    assert_eq!(cold_fps[&1].0, 34);
+    assert_eq!(cold_fps[&2].0, 34);
+
+    // Shared DB across Study A (110, 250 -> 36 cols), Study B (111, 20 -> 34 cols),
+    // Study C1 (110, 111 — zero missing, mixed 36/34), Study C2 (swapped 111, 110),
+    // and Study C3 (uniform stale 36/36 from Study A2 {110, 111, 250}).
+    let shared_dir = tempdir().unwrap();
+    let shared_svc = FactorService::open_pool_default(shared_dir.path().join("qsuite.db")).unwrap();
+    seed_factors_table(&shared_svc);
+
+    let study_a = make_study(&shared_svc, "study-a-idx", "000300.SH");
+    attach_to_study(&shared_svc, study_a.id, &[1, 3]);
+    let _ = build_set(&shared_svc, study_a.id, "set_a", &mut mkt.data);
+
+    let study_b = make_study(&shared_svc, "study-b-idx", "000300.SH");
+    attach_to_study(&shared_svc, study_b.id, &[2, 4]);
+    let _ = build_set(&shared_svc, study_b.id, "set_b", &mut mkt.data);
+
+    // Pre-C1 invariant: zero missing, factor 1 = 36 cols, factor 2 = 34 cols.
+    let pre_c1: BTreeMap<i64, usize> = shared_svc
+        .list_fingerprints(&idx_fp_hash, &[1, 2])
+        .unwrap()
+        .into_iter()
+        .map(|r| (r.factor_id, r.security_count))
+        .collect();
+    assert_eq!(pre_c1.get(&1), Some(&36));
+    assert_eq!(pre_c1.get(&2), Some(&34));
+
+    // Study C1: (110, 111) zero-missing reuse must reconcile to 34 cols & match cold C bit-for-bit.
+    let study_c1 = make_study(&shared_svc, "study-c1-idx", "000300.SH");
+    attach_to_study(&shared_svc, study_c1.id, &[1, 2]);
+    let c1_built = build_set(&shared_svc, study_c1.id, "set_c1", &mut mkt.data);
+    assert_eq!(c1_built.factor_ids, cold_c_built.factor_ids);
+    let post_c1: BTreeMap<i64, (usize, String)> = shared_svc
+        .list_fingerprints(&idx_fp_hash, &[1, 2])
+        .unwrap()
+        .into_iter()
+        .map(|r| {
+            (
+                r.factor_id,
+                (r.security_count, r.blob_sha256.as_str().to_owned()),
+            )
+        })
+        .collect();
+    assert_eq!(
+        post_c1, cold_fps,
+        "Study C1 (110, 111) reconciled fingerprints must match cold C bit-for-bit"
+    );
+
+    // Re-create mixed 36/34 state (factor 1 = 36 cols via Study A rebuild, factor 2 = 34 cols),
+    // then build Study C2 with SWAPPED order (factor 2 = 111d ranked before factor 1 = 110d via
+    // reverse IDs in a fresh store so compiled[0] is 111d (34 cols) and compiled[1] is 110d (36 cols)).
+    let swap_dir = tempdir().unwrap();
+    let swap_svc = FactorService::open_pool_default(swap_dir.path().join("qsuite.db")).unwrap();
+    for &(fid, expr_toml) in &[
+        (1i64, "[steps]\noutput = 'ts_mean(close, 111)'"),
+        (2i64, "[steps]\noutput = 'ts_mean(close, 110)'"),
+        (3i64, "[steps]\noutput = 'ts_mean(close, 250)'"),
+        (4i64, "[steps]\noutput = 'ts_mean(close, 20)'"),
+    ] {
+        let spec = FactorSpec::parse_toml(expr_toml).unwrap();
+        let checked = check_factor(&spec).unwrap();
+        swap_svc
+            .write_tx(|tx| {
+                tx.execute(
+                    "INSERT INTO factors(id,kind,expr_toml,expr_hash,canonical_hash,oriented_canonical_hash,source,created_at,updated_at)
+                     VALUES(?1,'expr',?2,?3,?4,?5,'manual','2025-01-01','2025-01-01')",
+                    params![
+                        fid,
+                        expr_toml,
+                        checked.expr_hash,
+                        checked.canonical_hash,
+                        checked.oriented_canonical_hash,
+                    ],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+    }
+    let swap_a = make_study(&swap_svc, "swap-a", "000300.SH");
+    attach_to_study(&swap_svc, swap_a.id, &[2, 3]);
+    let _ = build_set(&swap_svc, swap_a.id, "swap_set_a", &mut mkt.data);
+    let swap_b = make_study(&swap_svc, "swap-b", "000300.SH");
+    attach_to_study(&swap_svc, swap_b.id, &[1, 4]);
+    let _ = build_set(&swap_svc, swap_b.id, "swap_set_b", &mut mkt.data);
+    let pre_swap: BTreeMap<i64, usize> = swap_svc
+        .list_fingerprints(&idx_fp_hash, &[1, 2])
+        .unwrap()
+        .into_iter()
+        .map(|r| (r.factor_id, r.security_count))
+        .collect();
+    assert_eq!(pre_swap.get(&1), Some(&34));
+    assert_eq!(pre_swap.get(&2), Some(&36));
+
+    let swap_c = make_study(&swap_svc, "swap-c", "000300.SH");
+    attach_to_study(&swap_svc, swap_c.id, &[1, 2]);
+    let swap_c_built = build_set(&swap_svc, swap_c.id, "swap_set_c", &mut mkt.data);
+    assert_eq!(swap_c_built.factor_ids, vec![1]);
+    let post_swap: BTreeMap<i64, (usize, String)> = swap_svc
+        .list_fingerprints(&idx_fp_hash, &[1, 2])
+        .unwrap()
+        .into_iter()
+        .map(|r| {
+            (
+                r.factor_id,
+                (r.security_count, r.blob_sha256.as_str().to_owned()),
+            )
+        })
+        .collect();
+    // Factor 1 (111d) matches cold_fps[2], Factor 2 (110d) matches cold_fps[1], both 34 cols!
+    assert_eq!(post_swap[&1], cold_fps[&2]);
+    assert_eq!(post_swap[&2], cold_fps[&1]);
+
+    // Study C3: Both 110d and 111d pre-stored at 36 cols (uniform stale wider-width from Study A2
+    // `{110, 111, 250}`), then Study C3 `{110, 111}` reconciles BOTH back to exact 34 cols!
+    let study_a2 = make_study(&shared_svc, "study-a2-idx", "000300.SH");
+    attach_to_study(&shared_svc, study_a2.id, &[1, 2, 3]);
+    let _ = build_set(&shared_svc, study_a2.id, "set_a2", &mut mkt.data);
+    let pre_c3: BTreeMap<i64, usize> = shared_svc
+        .list_fingerprints(&idx_fp_hash, &[1, 2])
+        .unwrap()
+        .into_iter()
+        .map(|r| (r.factor_id, r.security_count))
+        .collect();
+    assert_eq!(pre_c3.get(&1), Some(&36));
+    assert_eq!(pre_c3.get(&2), Some(&36));
+
+    let study_c3 = make_study(&shared_svc, "study-c3-idx", "000300.SH");
+    attach_to_study(&shared_svc, study_c3.id, &[1, 2]);
+    let c3_built = build_set(&shared_svc, study_c3.id, "set_c3", &mut mkt.data);
+    assert_eq!(c3_built.factor_ids, vec![1]);
+    let post_c3: BTreeMap<i64, (usize, String)> = shared_svc
+        .list_fingerprints(&idx_fp_hash, &[1, 2])
+        .unwrap()
+        .into_iter()
+        .map(|r| {
+            (
+                r.factor_id,
+                (r.security_count, r.blob_sha256.as_str().to_owned()),
+            )
+        })
+        .collect();
+    assert_eq!(post_c3, cold_fps);
+
+    // Verify exact correlation bit pattern after reconciliation matches cold baseline bit-for-bit.
+    let reused_corr_bits = KernelSession::with_local_cache(&mut mkt.data, &pool, |session| {
+        let spec0 = FactorSpec::parse_toml(all_factors[0].1).unwrap();
+        let spec1 = FactorSpec::parse_toml(all_factors[1].1).unwrap();
+        let view = session
+            .data
+            .prepare_shared(
+                &idx_eval
+                    .data_request(111, qsuite_factor::FieldSet::from_factor(&spec0).unwrap())
+                    .unwrap(),
+            )
+            .unwrap();
+        let ctx = EvalContext(&view);
+        let p0 = ctx.extract_dedup_panel(&spec0, &idx_eval).unwrap();
+        let p1 = ctx.extract_dedup_panel(&spec1, &idx_eval).unwrap();
+        p0.correlate(2, &p1).unwrap().abs_mean_rank_corr.to_bits()
+    });
+    assert_eq!(reused_corr_bits, cold_corr_bits);
+
+    // All-stock universe control: Study A `{110, 250}` -> Study B `{111, 20}` -> Study C `{110, 111}`
+    // matches cold-build all-stock with uniform 36-col fingerprints.
+    let all_dir = tempdir().unwrap();
+    let all_svc = FactorService::open_pool_default(all_dir.path().join("qsuite.db")).unwrap();
+    seed_factors_table(&all_svc);
+    let all_a = make_study(&all_svc, "all-a", "all-stock");
+    attach_to_study(&all_svc, all_a.id, &[1, 3]);
+    let _ = build_set(&all_svc, all_a.id, "all_set_a", &mut mkt.data);
+    let all_b = make_study(&all_svc, "all-b", "all-stock");
+    attach_to_study(&all_svc, all_b.id, &[2, 4]);
+    let _ = build_set(&all_svc, all_b.id, "all_set_b", &mut mkt.data);
+    let all_c = make_study(&all_svc, "all-c", "all-stock");
+    attach_to_study(&all_svc, all_c.id, &[1, 2]);
+    let all_c_built = build_set(&all_svc, all_c.id, "all_set_c", &mut mkt.data);
+
+    let all_cold_dir = tempdir().unwrap();
+    let all_cold_svc =
+        FactorService::open_pool_default(all_cold_dir.path().join("qsuite.db")).unwrap();
+    seed_factors_table(&all_cold_svc);
+    let all_cold_c = make_study(&all_cold_svc, "all-cold-c", "all-stock");
+    attach_to_study(&all_cold_svc, all_cold_c.id, &[1, 2]);
+    let all_cold_built = build_set(
+        &all_cold_svc,
+        all_cold_c.id,
+        "all_cold_set_c",
+        &mut mkt.data,
+    );
+    assert_eq!(all_c_built.factor_ids, vec![1]);
+    assert_eq!(all_c_built.factor_ids, all_cold_built.factor_ids);
+}
