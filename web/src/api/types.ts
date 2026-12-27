@@ -2944,7 +2944,7 @@ export interface FactorEvalJobRecord {
   factor_id: number | null;
   target_kind: string;
   status: JobStatus;
-  error_message: string | null;
+  error: string | null;
   created_at: string;
   updated_at: string;
   finished_at: string | null;
