@@ -2139,6 +2139,7 @@ mod phase_tests {
         assert!(matches!(err, JobsError::Conflict(_)));
 
         // (c) Saved segment 2 continuation model is mounted bit-exact.
+        fstore.advance_study(&study.id.to_string()).unwrap();
         fstore
             .save_segment_combine_model(&SegmentCombineModelRecord {
                 factor_id: model_fid,
@@ -2609,6 +2610,7 @@ mod phase_tests {
             Err(JobsError::Conflict(_))
         ));
         // (c) Segment 2 with continuation mounts new blob and extra_factors.
+        fstore.advance_study(&study.id.to_string()).unwrap();
         fstore
             .save_segment_gru_model(&SegmentGruModelRecord {
                 factor_id: gru_id,

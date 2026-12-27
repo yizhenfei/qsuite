@@ -635,6 +635,7 @@ impl FactorService {
         };
         self.write_tx(|tx| {
             let study = load_study(tx, Some(study::resolve_id(tx, target)?))?;
+            study::require_active_study(&study)?;
             let existing = run_record(tx, run_id)?;
             if existing.study_id != study.id {
                 return Err(FactorServiceError::NotFound(format!("combine run #{run_id}")));

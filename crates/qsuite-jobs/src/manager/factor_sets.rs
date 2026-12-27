@@ -168,6 +168,12 @@ impl TaskManager {
             let store = m.factor_service();
             let (study_id, id, wake_backoff) = m.db_pool().write_tx(|tx| {
                 let study = FactorService::resolve_study_in(tx, Some(&target))?;
+                if study.status != StudyStatus::Active {
+                    return Err(JobsError::Conflict(format!(
+                        "study {} is {} and read-only",
+                        study.name, study.status
+                    )));
+                }
                 let exists: Option<i64> = tx
                     .query_row(
                         "SELECT id FROM study_factor_sets WHERE id=?1 AND study_id=?2",

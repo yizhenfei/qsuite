@@ -1591,6 +1591,7 @@ mod tests {
             Err(JobsError::Conflict(_))
         ));
 
+        fstore.advance_study(&study.id.to_string()).unwrap();
         fstore
             .save_segment_gru_model(&SegmentGruModelRecord {
                 factor_id: gru_id,

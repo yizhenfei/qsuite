@@ -109,6 +109,27 @@ pub(super) fn load_study(db: &Connection, id: Option<i64>) -> Result<StudyRecord
     Ok(study)
 }
 
+pub(super) fn require_active_study(study: &StudyRecord) -> Result<()> {
+    if study.status != StudyStatus::Active {
+        return Err(StudyBoundaryViolation(format!(
+            "study {} is {} and read-only",
+            study.name, study.status
+        )));
+    }
+    Ok(())
+}
+
+pub(super) fn require_writable_segment(study: &StudyRecord, segment_seq: i32) -> Result<()> {
+    require_active_study(study)?;
+    if study.current_segment_seq != segment_seq {
+        return Err(StudyBoundaryViolation(format!(
+            "segment {segment_seq} is frozen or locked; current segment is {}",
+            study.current_segment_seq
+        )));
+    }
+    Ok(())
+}
+
 pub(super) fn require_phase(study: &StudyRecord, kind: PhaseKind) -> Result<()> {
     if !study.is_phase_active(kind) {
         return Err(StudyBoundaryViolation(format!(
@@ -673,7 +694,8 @@ impl FactorService {
             if has_table(tx, "factor_eval_tasks")? && has_table(tx, "tasks")? {
                 let n: usize = tx.query_row(
                     "SELECT count(*) FROM factor_eval_tasks fe JOIN tasks t USING(task_id)
-                     WHERE fe.study_id=? AND t.status IN ('queued','running','pausing','paused')",
+                     WHERE fe.study_id=? AND t.status IN ('queued','running','pausing','paused')
+                       AND COALESCE(json_extract(fe.request_json, '$.kind'), '') NOT IN ('score_export','factor_corr','market_stats')",
                     [study.id],
                     |r| r.get(0),
                 )?;
@@ -754,7 +776,8 @@ impl FactorService {
                 let n: usize = tx.query_row(
                     "SELECT count(*) FROM factor_eval_tasks fe JOIN tasks t USING(task_id)
                      WHERE fe.study_id=?1 AND fe.segment_seq=?2
-                       AND t.status IN ('queued','running','pausing','paused','cancelling')",
+                       AND t.status IN ('queued','running','pausing','paused','cancelling')
+                       AND COALESCE(json_extract(fe.request_json, '$.kind'), '') NOT IN ('score_export','factor_corr','market_stats')",
                     params![study.id, seq],
                     |r| r.get(0),
                 )?;
@@ -879,6 +902,7 @@ impl FactorService {
                 "SELECT t.task_id
                  FROM factor_eval_tasks fe JOIN tasks t USING(task_id)
                  WHERE fe.study_id=? AND t.status IN ('queued','running','pausing','paused')
+                   AND COALESCE(json_extract(fe.request_json, '$.kind'), '') NOT IN ('score_export','factor_corr','market_stats')
                    AND (? OR fe.segment_seq<>?)",
             )?;
             let task_ids: Vec<i64> = stmt
@@ -1008,6 +1032,7 @@ impl FactorService {
     ) -> Result<StudyRecord> {
         let id = resolve_id(tx, Some(target))?;
         let s = load_study(tx, Some(id))?;
+        require_active_study(&s)?;
         let change = input.segments.is_some()
             || input.phases.is_some()
             || input.bar_interval.is_some()
@@ -1026,9 +1051,7 @@ impl FactorService {
             .ignore_discovery_watermark
             .is_some_and(|v| v != s.ignore_discovery_watermark)
             || input.holdout_policy.is_some_and(|v| v != s.holdout_policy);
-        if policy_change
-            && (s.status != StudyStatus::Active || s.is_phase_active(PhaseKind::HoldoutAudit))
-        {
+        if policy_change && s.is_phase_active(PhaseKind::HoldoutAudit) {
             return Err(StudyBoundaryViolation(
                 "watermark and holdout policy are locked in holdout_audit or closed studies".into(),
             ));
@@ -1081,17 +1104,11 @@ impl FactorService {
             validate_contract(&merged)?;
         }
         let status = input.status.unwrap_or(s.status);
-        if s.status != status {
-            if s.status != StudyStatus::Active {
-                return Err(InvalidStatusTransition("study is already closed".into()));
-            }
-            if status == StudyStatus::Completed
-                && s.current_segment_seq != merged.segments.len() as i32
-            {
-                return Err(InvalidStatusTransition(
-                    "cannot mark study completed before reaching final segment".into(),
-                ));
-            }
+        if status == StudyStatus::Completed && s.current_segment_seq != merged.segments.len() as i32
+        {
+            return Err(InvalidStatusTransition(
+                "cannot mark study completed before reaching final segment".into(),
+            ));
         }
         if status == StudyStatus::Voided && s.is_default {
             tx.execute("UPDATE studies SET is_default=0 WHERE id=?1", [id])?;
@@ -1137,11 +1154,7 @@ impl FactorService {
     pub fn advance_study_in(tx: &Transaction<'_>, target: &str) -> Result<StudyRecord> {
         let id = resolve_id(tx, Some(target))?;
         let s = load_study(tx, Some(id))?;
-        if s.status != StudyStatus::Active {
-            return Err(InvalidStatusTransition(
-                "only active studies can advance".into(),
-            ));
-        }
+        require_active_study(&s)?;
         let next = s.current_segment_seq + 1;
         if s.segment(next).is_none() {
             return Err(InvalidStatusTransition(
@@ -1166,11 +1179,7 @@ impl FactorService {
         self.write_tx(|db| {
             let id = resolve_id(db, Some(target))?;
             let study = load_study(db, Some(id))?;
-            if study.status == StudyStatus::Voided {
-                return Err(InvalidStatusTransition(
-                    "cannot set a voided study as default".into(),
-                ));
-            }
+            require_active_study(&study)?;
             db.execute(
                 "UPDATE studies SET is_default=0 WHERE market=?1 AND is_default=1",
                 [study.market],

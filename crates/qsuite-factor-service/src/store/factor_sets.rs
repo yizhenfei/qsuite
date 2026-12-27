@@ -2194,6 +2194,7 @@ impl FactorService {
         };
         self.write_tx(|db| {
             let study = resolve(db, target)?;
+            study::require_active_study(&study)?;
             if !exists(db, study.id, id)? {
                 return Err(NotFound(format!("set #{id}")));
             }
@@ -2969,6 +2970,8 @@ impl FactorService {
         new_slices: &[FactorSetSliceRecord],
     ) -> Result<Vec<FactorSetSliceRecord>> {
         self.write_tx(|db| {
+            let study = load_study(db, Some(study_id))?;
+            study::require_writable_segment(&study, segment_seq)?;
             let max_existing: Option<i64> = db.query_row(
                 "SELECT MAX(slice_seq) FROM study_factor_set_slices WHERE set_id = ?1",
                 [set_id],

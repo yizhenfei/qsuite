@@ -1,3 +1,10 @@
+#[expect(
+    dead_code,
+    reason = "shared test fixture module; auth.rs only uses market_fixture"
+)]
+#[path = "support/workbench.rs"]
+mod workbench;
+
 use axum::{
     Router,
     body::{Body, to_bytes},
@@ -1580,6 +1587,624 @@ async fn new_research_routes_enforce_three_role_matrix() {
             let (st, err) = bearer(&router, method, &path, tok, "").await;
             assert_eq!(st, 403, "{role_name} {method} {path}: {err}");
             assert_eq!(err["error"]["code"], "forbidden_role");
+        }
+    }
+}
+
+#[tokio::test]
+async fn closed_study_readonly_hard_lock_full_http_rbac_matrix() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let password_hash = String::from_utf8(hash(home, "secret").stdout).unwrap();
+    let mut settings = format!(
+        "[paths]\nhome_dir='data'\n[auth]\nusername='admin'\npassword_hash='{}'\n",
+        password_hash.trim()
+    );
+    let mut issue = |args: &[&str]| {
+        let output = generate(home, args);
+        assert!(output.status.success(), "{:?}", output.stderr);
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let (line, snippet) = stdout.split_once("\n\n").unwrap();
+        let token = line.split_whitespace().last().unwrap();
+        settings.push_str(snippet);
+        token.to_owned()
+    };
+    let admin = issue(&["adm-lock", "--role", "admin"]);
+    let research = issue(&["res-lock", "--role", "research"]);
+    let file = home.join("qsuited.toml");
+    fs::write(&file, settings).unwrap();
+    let cfg = config::load(Some(file.clone())).unwrap().0.auth.unwrap();
+    let layout = config::resolve(Some(file)).unwrap();
+    let dates = workbench::market_fixture(&layout, 6, false);
+    let mut jobs_cfg = JobsConfig::new(layout);
+    jobs_cfg.worker.local_enabled = false;
+    let manager = JobManager::new(jobs_cfg).unwrap();
+    manager.disable_auto_dispatch();
+    let service = AuthService::from_config(cfg, &manager.layout().home_dir).unwrap();
+    let router = build_router_with_auth(manager.clone(), home.join("web"), service);
+
+    // Seed strategy & build once for backtests.
+    let bt_store = manager.backtest_store();
+    let strat = bt_store
+        .create_strategy(&qsuite_backtest_store::CreateStrategyInput {
+            name: "lock_bt_strat".into(),
+            market: "cn_a".into(),
+            description: String::new(),
+            factor_slots: vec![],
+            param_specs: vec![],
+            source_code: "fn main() {}".into(),
+        })
+        .unwrap();
+    let build = bt_store
+        .record_strategy_build_success(
+            strat.strategy.id,
+            &qsuite_backtest_store::RecordBuildSuccessInput {
+                source_code: "fn main() {}".into(),
+                source_sha256: "e".repeat(64),
+                meta_name: "lock_bt_strat".into(),
+                meta_version: "0.1.0".into(),
+                meta_description: String::new(),
+                factor_slots: vec![],
+                param_specs: vec![],
+                compiler_output: String::new(),
+                compile_duration_ms: 1,
+                diagnostics: vec![],
+            },
+        )
+        .unwrap();
+
+    // Seed two global factors (and an unattached one for attach test).
+    let mut fids = Vec::new();
+    for (name, expr) in [
+        ("lock_f1", "[steps]\noutput='open'"),
+        ("lock_f2", "[steps]\noutput='close'"),
+    ] {
+        let (st, created) = bearer_body(
+            &router,
+            "POST",
+            "/api/factors",
+            &research,
+            "",
+            json!({"toml": expr, "name": name}),
+        )
+        .await;
+        assert_eq!(st, 201, "{created}");
+        fids.push(created["id"].as_i64().unwrap());
+    }
+    let (st, unattached) = bearer_body(
+        &router,
+        "POST",
+        "/api/factors",
+        &research,
+        "",
+        json!({"toml": "[steps]\noutput='high'", "name": "lock_f_extra"}),
+    )
+    .await;
+    assert_eq!(st, 201, "{unattached}");
+    let extra_fid = unattached["id"].as_i64().unwrap();
+
+    let s1_start = dates[0].to_string();
+    let s1_end = dates[60].to_string();
+    let s2_start = dates[61].to_string();
+    let s2_end = dates[110].to_string();
+
+    for target_terminal in ["completed", "voided"] {
+        let study_name = format!("lock_study_{target_terminal}");
+        let (st, study) = bearer_body(
+            &router,
+            "POST",
+            "/api/studies",
+            &admin,
+            "",
+            json!({
+                "name": study_name,
+                "description": "original description",
+                "universe": "all-stock",
+                "benchmark": "000300.SH",
+                "min_list_days": 0,
+                "neutralize": "none",
+                "exec_price": "open",
+                "segments": [
+                    {"name": "研发段", "start_date": s1_start, "end_date": s1_end},
+                    {"name": "留出段", "start_date": s2_start, "end_date": s2_end}
+                ],
+                "phases": [
+                    {"phase_kind": "factor_screening", "segment_seq": 1},
+                    {"phase_kind": "factor_combine", "segment_seq": 1},
+                    {"phase_kind": "strategy_backtest", "segment_seq": 1},
+                    {"phase_kind": "holdout_audit", "segment_seq": 2}
+                ]
+            }),
+        )
+        .await;
+        assert_eq!(st, 201, "{study}");
+        let sid = study["id"].as_i64().unwrap();
+
+        for &fid in &fids {
+            manager
+                .db_pool()
+                .write_tx(|tx| {
+                    tx.execute(
+                        "INSERT INTO study_factors(study_id,factor_id,status,origin,added_at,updated_at)
+                         VALUES(?1,?2,'accepted','manual','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')",
+                        rusqlite::params![sid, fid],
+                    )?;
+                    Ok::<_, rusqlite::Error>(())
+                })
+                .unwrap();
+        }
+        let (st, fset) = bearer_body(
+            &router,
+            "POST",
+            &format!("/api/studies/{sid}/factor-sets"),
+            &research,
+            "",
+            json!({"name": format!("fs_{target_terminal}"), "factor_ids": fids}),
+        )
+        .await;
+        assert_eq!(st, 201, "{fset}");
+        let fsid = fset["id"].as_i64().unwrap();
+
+        let (st, combo) = bearer_body(
+            &router,
+            "POST",
+            &format!("/api/studies/{sid}/combine-runs"),
+            &research,
+            "",
+            json!({"factor_set_id": fsid, "combine_config": {"lgbm": {"max_depth": 3}}}),
+        )
+        .await;
+        assert_eq!(st, 202, "{combo}");
+        let cid = combo["id"].as_i64().unwrap();
+
+        let bt_task = bt_store
+            .create_backtest_task(
+                sid,
+                1,
+                Some(&format!("bt_{target_terminal}")),
+                strat.strategy.id,
+                build.id,
+                &qsuite_backtest_store::BacktestTaskRequest::default(),
+            )
+            .unwrap();
+        manager
+            .db_pool()
+            .write_tx(|tx| {
+                tx.execute(
+                    "UPDATE tasks SET status='running' WHERE task_id=?1",
+                    [bt_task.id],
+                )?;
+                Ok::<_, rusqlite::Error>(())
+            })
+            .unwrap();
+        let start_d = dates[0];
+        let end_d = dates[10];
+        let bt_run = bt_store
+            .save_and_complete_backtest_task(
+                bt_task.id,
+                &format!("bt_hash_{target_terminal}"),
+                qsuite_backtest_types::BacktestRunInput {
+                    market: "cn_a".into(),
+                    bar_interval: "1d".into(),
+                    quote_currency: "CNY".into(),
+                    max_leverage: 1.into(),
+                    total_funding_pnl: 0.into(),
+                    liquidation_count: 0,
+                    strategy_name: "lock_bt_strat".into(),
+                    strategy_version: "0.1.0".into(),
+                    strategy_description: String::new(),
+                    start_date: start_d,
+                    end_date: end_d,
+                    data_latest_date: end_d,
+                    benchmark: None,
+                    initial_cash: 1_000_000.into(),
+                    config_json: json!({}),
+                    params: Default::default(),
+                    metrics: qsuite_backtest_types::BacktestMetrics {
+                        trading_days: 10,
+                        start_date: start_d,
+                        end_date: end_d,
+                        initial_cash: 1_000_000.into(),
+                        final_equity: 1_010_000.into(),
+                        total_return: Some(0.01),
+                        cagr: Some(0.1),
+                        benchmark_total_return: None,
+                        benchmark_annualized_return: None,
+                        excess_return: None,
+                        annualized_excess_return: None,
+                        volatility: Some(0.1),
+                        sharpe: Some(1.0),
+                        sortino: None,
+                        max_drawdown: 0.02,
+                        max_drawdown_peak_date: Some(start_d),
+                        max_drawdown_trough_date: Some(end_d),
+                        max_drawdown_recovery_date: None,
+                        max_drawdown_days: 1,
+                        calmar: Some(5.0),
+                        information_ratio: None,
+                        daily_win_rate: None,
+                        total_fills: 0,
+                        closed_trades: 0,
+                        trade_win_rate: None,
+                        profit_loss_ratio: None,
+                        avg_daily_turnover: None,
+                        turnover: Some(1.0),
+                        utilization: None,
+                        min_utilization: None,
+                        utilization_error: None,
+                        capacity_wan: None,
+                        cost_ratio: None,
+                        trades_per_year: None,
+                        total_commission: 0.into(),
+                        total_stamp_duty: 0.into(),
+                        total_dividend_tax: 0.into(),
+                        total_transfer_fee: 0.into(),
+                        total_slippage_cost: 0.into(),
+                        reject_stats: Default::default(),
+                        notices: Vec::new(),
+                        yearly: Vec::new(),
+                    },
+                    equity_curve: Vec::new(),
+                    trades: Vec::new(),
+                    timing: None,
+                    holdings_attribution: None,
+                },
+            )
+            .unwrap();
+        let bt_run_id = bt_run.run_id.unwrap();
+
+        if target_terminal == "completed" {
+            // Advance to final segment (seg 2) before marking completed.
+            let (st, adv) = bearer_body(
+                &router,
+                "POST",
+                &format!("/api/studies/{sid}/advance"),
+                &admin,
+                "",
+                json!({}),
+            )
+            .await;
+            assert_eq!(st, 200, "{adv}");
+        }
+
+        // Seed 1 write eval task + 3 read-only export tasks before sealing.
+        let seg_now = if target_terminal == "completed" { 2 } else { 1 };
+        let base_tid = if target_terminal == "completed" {
+            8100_i64
+        } else {
+            8200_i64
+        };
+        manager
+            .db_pool()
+            .write_tx(|tx| {
+                for (off, req_json) in [
+                    (0_i64, r#"{"factor_name":"lock_f1","effective_params":{},"include_series":false}"#),
+                    (1_i64, r#"{"kind":"score_export","factor_name":"lock_f1"}"#),
+                    (2_i64, r#"{"kind":"factor_corr","factor_ids":[1]}"#),
+                    (3_i64, r#"{"kind":"market_stats","start_date":"2024-01-02"}"#),
+                ] {
+                    tx.execute(
+                        "INSERT INTO tasks(task_id, kind, title, study_id, priority, status, created_at, enqueued_at, updated_at)
+                         VALUES(?1, 'factor_eval', 't', ?2, 2, 'queued', '2026-01-01', '2026-01-01', '2026-01-01')",
+                        rusqlite::params![base_tid + off, sid],
+                    )?;
+                    tx.execute(
+                        "INSERT INTO factor_eval_tasks(task_id, study_id, segment_seq, factor_id, target_kind, request_json, created_at, updated_at)
+                         VALUES(?1, ?2, ?3, ?4, 'expr', ?5, '2026-01-01', '2026-01-01')",
+                        rusqlite::params![base_tid + off, sid, seg_now, fids[0], req_json],
+                    )?;
+                }
+                Ok::<_, rusqlite::Error>(())
+            })
+            .unwrap();
+
+        // Seal study.
+        let (st, closed) = bearer_body(
+            &router,
+            "PUT",
+            &format!("/api/studies/{sid}"),
+            &admin,
+            "",
+            json!({"status": target_terminal}),
+        )
+        .await;
+        assert_eq!(st, 200, "{closed}");
+        assert_eq!(closed["study"]["status"], target_terminal);
+        let frozen_updated_at = closed["study"]["updated_at"].as_str().unwrap().to_owned();
+
+        // Verify write eval cancelled, 3 read-only export tasks preserved!
+        let check_task_status = |tid: i64| -> String {
+            manager
+                .db_pool()
+                .read()
+                .query_row("SELECT status FROM tasks WHERE task_id=?1", [tid], |r| {
+                    r.get(0)
+                })
+                .unwrap()
+        };
+        assert_eq!(check_task_status(base_tid), "cancelled");
+        assert_eq!(check_task_status(base_tid + 1), "queued");
+        assert_eq!(check_task_status(base_tid + 2), "queued");
+        assert_eq!(check_task_status(base_tid + 3), "queued");
+
+        // Prepare synthetic paused study task & backoff factor-set build task to test resume & retry hard-locks.
+        let paused_tid = base_tid + 10;
+        let backoff_tid = base_tid + 11;
+        manager
+            .db_pool()
+            .write_tx(|tx| {
+                tx.execute(
+                    "INSERT INTO tasks(task_id, kind, title, study_id, priority, status, state_version, created_at, enqueued_at, updated_at)
+                     VALUES(?1, 'seed', 'paused_seed', ?2, 2, 'paused', 3, '2026-01-01', '2026-01-01', '2026-01-01')",
+                    rusqlite::params![paused_tid, sid],
+                )?;
+                tx.execute(
+                    "INSERT INTO tasks(task_id, kind, title, study_id, priority, status, wait_reason, state_version, created_at, enqueued_at, updated_at)
+                     VALUES(?1, 'factor_set', 'backoff_fs', ?2, 2, 'running', 'backoff', 2, '2026-01-01', '2026-01-01', '2026-01-01')",
+                    rusqlite::params![backoff_tid, sid],
+                )?;
+                tx.execute(
+                    "INSERT INTO study_factor_set_tasks(task_id, study_id, set_id, segment_seq)
+                     VALUES(?1, ?2, ?3, ?4)",
+                    rusqlite::params![backoff_tid, sid, fsid, seg_now],
+                )?;
+                Ok::<_, rusqlite::Error>(())
+            })
+            .unwrap();
+
+        // 1. All research-accessible + admin write endpoints must return 409 Conflict for BOTH roles.
+        let both_role_writes = vec![
+            (
+                "PUT",
+                format!("/api/studies/{sid}"),
+                json!({"name": "hijack_name"}),
+            ),
+            (
+                "PUT",
+                format!("/api/studies/{sid}"),
+                json!({"description": "hijack_desc"}),
+            ),
+            ("POST", format!("/api/studies/{sid}/seed"), json!({})),
+            (
+                "POST",
+                "/api/factors".to_owned(),
+                json!({"toml": "[steps]\noutput='low'", "study": sid.to_string()}),
+            ),
+            (
+                "POST",
+                format!("/api/studies/{sid}/factors"),
+                json!({"factor": extra_fid.to_string()}),
+            ),
+            (
+                "PUT",
+                format!("/api/factors/{}?study_id={sid}", fids[0]),
+                json!({"name": "hijacked_global_name"}),
+            ),
+            (
+                "PUT",
+                format!("/api/factors/{}?study_id={sid}", fids[0]),
+                json!({"status": "rejected"}),
+            ),
+            (
+                "POST",
+                format!("/api/studies/{sid}/factor-evals"),
+                json!({"factor": fids[0].to_string()}),
+            ),
+            (
+                "POST",
+                format!("/api/studies/{sid}/holdout-evals"),
+                json!({}),
+            ),
+            (
+                "POST",
+                format!("/api/studies/{sid}/factor-sets"),
+                json!({"name": "blocked_fs", "factor_ids": fids}),
+            ),
+            (
+                "PUT",
+                format!("/api/studies/{sid}/factor-sets/{fsid}"),
+                json!({"name": "renamed_fs"}),
+            ),
+            (
+                "PATCH",
+                format!("/api/studies/{sid}/factor-sets/{fsid}/meta"),
+                json!({"add_tags": ["blocked"], "note": "blocked", "archived": true}),
+            ),
+            (
+                "POST",
+                format!("/api/studies/{sid}/factor-sets/{fsid}/retry"),
+                json!({}),
+            ),
+            (
+                "POST",
+                format!("/api/studies/{sid}/combine-runs"),
+                json!({"factor_set_id": fsid, "combine_config": {"lgbm": {"max_depth": 2}}}),
+            ),
+            (
+                "POST",
+                format!("/api/studies/{sid}/combine-runs/dry-run"),
+                json!({"factor_set_id": fsid, "combine_config": {"lgbm": {"max_depth": 2}}}),
+            ),
+            (
+                "PATCH",
+                format!("/api/studies/{sid}/combine-runs/{cid}/meta"),
+                json!({"add_tags": ["blocked"], "note": "blocked", "archived": true}),
+            ),
+            (
+                "POST",
+                format!("/api/studies/{sid}/gru-combines"),
+                json!({"mode": "train", "factor_set_id": fsid}),
+            ),
+            (
+                "POST",
+                format!("/api/studies/{sid}/backtest-tasks"),
+                json!({"strategy": strat.strategy.id, "strategy_build_id": build.id}),
+            ),
+            (
+                "POST",
+                format!("/api/studies/{sid}/holdout-backtests"),
+                json!({"source_run_ids": [bt_run_id]}),
+            ),
+            (
+                "PATCH",
+                format!("/api/studies/{sid}/backtests/targets/{bt_run_id}/meta"),
+                json!({"add_tags": ["blocked"], "note": "blocked", "archived": true}),
+            ),
+        ];
+        for (method, path, payload) in &both_role_writes {
+            for (role_name, tok) in [("Admin", &admin), ("Research", &research)] {
+                let (st, err) = bearer_body(&router, method, path, tok, "", payload.clone()).await;
+                assert_eq!(
+                    st, 409,
+                    "{target_terminal} {role_name} {method} {path}: {err}"
+                );
+                assert_eq!(err["error"]["code"], "conflict");
+            }
+        }
+
+        // 2. Admin-only write routes must return 409 Conflict for Admin (and 403 for Research).
+        let admin_only_writes = vec![
+            (
+                "PUT",
+                format!("/api/studies/{sid}"),
+                json!({"status": target_terminal}),
+            ),
+            (
+                "PUT",
+                format!("/api/studies/{sid}"),
+                json!({"status": "active"}),
+            ),
+            ("POST", format!("/api/studies/{sid}/advance"), json!({})),
+            ("POST", format!("/api/studies/{sid}/set-default"), json!({})),
+            (
+                "DELETE",
+                format!("/api/studies/{sid}/factor-sets/{fsid}"),
+                json!({}),
+            ),
+            (
+                "DELETE",
+                format!("/api/studies/{sid}/backtests/{bt_run_id}"),
+                json!({}),
+            ),
+            (
+                "POST",
+                format!("/api/tasks/{paused_tid}/resume"),
+                json!({"expected_state_version": 3}),
+            ),
+            (
+                "POST",
+                format!("/api/tasks/{cid}/retry"),
+                json!({"expected_state_version": 2, "op_id": format!("retry_{target_terminal}")}),
+            ),
+        ];
+        for (method, path, payload) in &admin_only_writes {
+            let (st_ad, err_ad) =
+                bearer_body(&router, method, path, &admin, "", payload.clone()).await;
+            assert_eq!(
+                st_ad, 409,
+                "{target_terminal} Admin {method} {path}: {err_ad}"
+            );
+            assert_eq!(err_ad["error"]["code"], "conflict");
+
+            let (st_rs, err_rs) =
+                bearer_body(&router, method, path, &research, "", payload.clone()).await;
+            assert_eq!(
+                st_rs, 403,
+                "{target_terminal} Research {method} {path}: {err_rs}"
+            );
+        }
+
+        // Verify zero DB mutations on the sealed study and its assets.
+        let (st, after) = bearer(&router, "GET", &format!("/api/studies/{sid}"), &admin, "").await;
+        assert_eq!(st, 200);
+        assert_eq!(after["study"]["updated_at"], frozen_updated_at);
+        assert_eq!(after["study"]["name"], study_name);
+        assert_eq!(after["study"]["description"], "original description");
+        let (st, global_f) = bearer(
+            &router,
+            "GET",
+            &format!("/api/factors/{}", fids[0]),
+            &admin,
+            "",
+        )
+        .await;
+        assert_eq!(st, 200);
+        assert_eq!(global_f["factor"]["name"], "lock_f1");
+
+        // 3. Zero-harm read-only & export verification on completed study!
+        if target_terminal == "completed" {
+            for path in [
+                format!("/api/studies/{sid}"),
+                format!("/api/factors?study_id={sid}"),
+                format!("/api/studies/{sid}/factor-sets"),
+                format!("/api/studies/{sid}/combine-runs"),
+                format!("/api/studies/{sid}/backtests"),
+                format!("/api/studies/{sid}/holdout-backtests"),
+            ] {
+                for tok in [&admin, &research] {
+                    let (st, body) = bearer(&router, "GET", &path, tok, "").await;
+                    assert_eq!(st, 200, "GET {path}: {body}");
+                }
+            }
+            // GET /data/index returns raw parquet/csv bytes (200 OK).
+            let idx_req = Request::builder()
+                .method("GET")
+                .uri(format!(
+                    "/api/studies/{sid}/data/index?symbols=000300.SH&start={s1_start}&end={s1_end}&format=csv"
+                ))
+                .header("authorization", format!("Bearer {research}"))
+                .body(Body::empty())
+                .unwrap();
+            let idx_resp = router.clone().oneshot(idx_req).await.unwrap();
+            assert_eq!(idx_resp.status(), 200);
+
+            // POST read-only / export endpoints must stay 100% available on completed study.
+            let (st, prev) = bearer_body(
+                &router,
+                "POST",
+                &format!("/api/studies/{sid}/factor-sets/preview"),
+                &research,
+                "",
+                json!({}),
+            )
+            .await;
+            assert_eq!(st, 200, "preview on completed study: {prev}");
+
+            let (st, exp) = bearer_body(
+                &router,
+                "POST",
+                &format!("/api/studies/{sid}/factor-score-exports"),
+                &research,
+                "",
+                json!({"factor": fids[0].to_string(), "segment_seq": 1}),
+            )
+            .await;
+            assert_eq!(st, 202, "score export on completed study: {exp}");
+
+            let (st, corr) = bearer_body(
+                &router,
+                "POST",
+                &format!("/api/studies/{sid}/factor-corrs"),
+                &research,
+                "",
+                json!({"factor_ids": fids, "segment_seq": 1}),
+            )
+            .await;
+            assert_eq!(st, 202, "factor corr on completed study: {corr}");
+
+            let (st, ms) = bearer_body(
+                &router,
+                "POST",
+                &format!("/api/studies/{sid}/data/market-stats"),
+                &research,
+                "",
+                json!({"start_date": s1_start, "end_date": s1_end}),
+            )
+            .await;
+            assert!(
+                st == 200 || st == 202,
+                "market-stats on completed study: status={st} body={ms}"
+            );
         }
     }
 }

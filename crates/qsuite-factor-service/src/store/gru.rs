@@ -859,6 +859,8 @@ impl FactorService {
             rec.created_at.clone()
         };
         self.write_tx(|tx| {
+            let study = load_study(tx, Some(rec.study_id))?;
+            study::require_writable_segment(&study, rec.segment_seq)?;
             tx.execute(
                 "INSERT INTO factor_gru_segment_models (
                     factor_id, study_id, segment_seq, extra_factors_json,

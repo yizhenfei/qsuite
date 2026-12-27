@@ -2833,7 +2833,11 @@ fn study_invariants_and_lifecycle() {
     .unwrap();
     assert!(matches!(
         s.set_default_study("999"),
-        Err(FactorServiceError::InvalidStatusTransition(_))
+        Err(FactorServiceError::StudyBoundaryViolation(_))
+    ));
+    assert!(matches!(
+        s.set_default_study("research"),
+        Err(FactorServiceError::StudyBoundaryViolation(_))
     ));
     for target in ["research", "999"] {
         assert!(matches!(
@@ -2844,7 +2848,11 @@ fn study_invariants_and_lifecycle() {
                     ..Default::default()
                 }
             ),
-            Err(FactorServiceError::InvalidStatusTransition(_))
+            Err(FactorServiceError::StudyBoundaryViolation(_))
+        ));
+        assert!(matches!(
+            s.advance_study(target),
+            Err(FactorServiceError::StudyBoundaryViolation(_))
         ));
     }
     let page = s
@@ -9483,6 +9491,290 @@ fn v1_v3_v5_rolling_factor_sets_segment_models_locks_and_v29_to_v30_migration() 
         )
         .unwrap()
     );
+
+    // 4. Additional rolling_slice_candidates branches (parent_set_id & auto_import=false)
+    //    and validated_extra_and_column_configs error paths (while seg 1 is active).
+    let manual_parent = s
+        .create_study_factor_set(
+            Some(&study.id.to_string()),
+            &CreateStudyFactorSetInput {
+                name: "parent-manual".into(),
+                description: None,
+                source_kind: FactorSetSourceKind::Manual,
+                source_model_id: None,
+                spec: FactorSetFilterSpec::default(),
+                factor_ids: Some(vec![f_wm.id, f_before.id]),
+                tags: vec![],
+            },
+        )
+        .unwrap()
+        .set;
+    let spec_parent = FactorSetFilterSpec {
+        parent_set_id: Some(manual_parent.id),
+        exclude_ids: vec![f_before.id],
+        rolling: Some(FactorSetRollingSpec {
+            step_bars: 5,
+            window_bars: 20,
+            eval_horizon: 1,
+            head_quantile: 0.1,
+            max_replacements: Some(1),
+            auto_import_global: true,
+            watermark_mode: None,
+        }),
+        ..Default::default()
+    };
+    let parent_cands = s
+        .rolling_slice_candidates(
+            &RollingSliceScope {
+                study_id: study.id,
+                segment_seq: 1,
+                build_segment_seq: 1,
+                window_end: "2022-06-01".parse().unwrap(),
+                resolved_segment_end: "2023-12-29".parse().unwrap(),
+                holdout_unlocked_at: None,
+            },
+            &spec_parent,
+        )
+        .unwrap();
+    assert_eq!(
+        parent_cands.iter().map(|c| c.factor_id).collect::<Vec<_>>(),
+        vec![f_wm.id]
+    );
+    let spec_local = FactorSetFilterSpec {
+        rolling: Some(FactorSetRollingSpec {
+            step_bars: 5,
+            window_bars: 20,
+            eval_horizon: 1,
+            head_quantile: 0.1,
+            max_replacements: None,
+            auto_import_global: false,
+            watermark_mode: None,
+        }),
+        ..Default::default()
+    };
+    let local_cands = s
+        .rolling_slice_candidates(
+            &RollingSliceScope {
+                study_id: study.id,
+                segment_seq: 1,
+                build_segment_seq: 1,
+                window_end: "2022-06-01".parse().unwrap(),
+                resolved_segment_end: "2023-12-29".parse().unwrap(),
+                holdout_unlocked_at: Some("2024-01-02T00:00:00Z"),
+            },
+            &spec_local,
+        )
+        .unwrap();
+    assert!(local_cands.iter().any(|c| c.factor_id == f_wm.id));
+
+    // validated_extra_and_column_configs error paths on rolling & static combine runs.
+    db.execute(
+        "UPDATE tasks SET status='completed', state_version=state_version+1 WHERE task_id=?1",
+        [task_id],
+    )
+    .unwrap();
+    let mut cfg_pos_mono = qsuite_factor_types::combine::CombineConfig::default();
+    cfg_pos_mono.lgbm.monotone_constraints = Some(vec![1, 0]);
+    assert!(matches!(
+        s.create_study_combine_run(
+            Some(&study.id.to_string()),
+            &CreateStudyCombineRunInput {
+                target_name: Some("bad_pos_mono".into()),
+                description: None,
+                base_factor_id: None,
+                factor_set_id: Some(set_id),
+                input_factor_ids: Some(vec![f_before.id, f_wm.id]),
+                combine_config: cfg_pos_mono,
+                tags: vec![],
+            },
+        ),
+        Err(FactorServiceError::InvalidInput(_))
+    ));
+    let cfg_bad_extra = qsuite_factor_types::combine::CombineConfig {
+        extra_factor_ids: Some(vec![999_999]),
+        ..Default::default()
+    };
+    assert!(matches!(
+        s.create_study_combine_run(
+            Some(&study.id.to_string()),
+            &CreateStudyCombineRunInput {
+                target_name: Some("bad_extra".into()),
+                description: None,
+                base_factor_id: None,
+                factor_set_id: None,
+                input_factor_ids: Some(vec![f_before.id, f_wm.id]),
+                combine_config: cfg_bad_extra,
+                tags: vec![],
+            },
+        ),
+        Err(FactorServiceError::InvalidInput(_))
+    ));
+    let cfg_bad_ts = qsuite_factor_types::combine::CombineConfig {
+        ts_zscore_factor_ids: Some(vec![999_999]),
+        ..Default::default()
+    };
+    assert!(matches!(
+        s.create_study_combine_run(
+            Some(&study.id.to_string()),
+            &CreateStudyCombineRunInput {
+                target_name: Some("bad_ts".into()),
+                description: None,
+                base_factor_id: None,
+                factor_set_id: None,
+                input_factor_ids: Some(vec![f_before.id, f_wm.id]),
+                combine_config: cfg_bad_ts,
+                tags: vec![],
+            },
+        ),
+        Err(FactorServiceError::InvalidInput(_))
+    ));
+    let cfg_bad_mono_dir = qsuite_factor_types::combine::CombineConfig {
+        monotone_by_factor: Some(std::collections::BTreeMap::from([(f_wm.id, 2)])),
+        ..Default::default()
+    };
+    assert!(matches!(
+        s.create_study_combine_run(
+            Some(&study.id.to_string()),
+            &CreateStudyCombineRunInput {
+                target_name: Some("bad_mono_dir".into()),
+                description: None,
+                base_factor_id: None,
+                factor_set_id: None,
+                input_factor_ids: Some(vec![f_before.id, f_wm.id]),
+                combine_config: cfg_bad_mono_dir,
+                tags: vec![],
+            },
+        ),
+        Err(FactorServiceError::InvalidInput(_))
+    ));
+    let cfg_bad_mono_static = qsuite_factor_types::combine::CombineConfig {
+        monotone_by_factor: Some(std::collections::BTreeMap::from([(999_999, 1)])),
+        ..Default::default()
+    };
+    assert!(matches!(
+        s.create_study_combine_run(
+            Some(&study.id.to_string()),
+            &CreateStudyCombineRunInput {
+                target_name: Some("bad_mono_static".into()),
+                description: None,
+                base_factor_id: None,
+                factor_set_id: None,
+                input_factor_ids: Some(vec![f_before.id, f_wm.id]),
+                combine_config: cfg_bad_mono_static,
+                tags: vec![],
+            },
+        ),
+        Err(FactorServiceError::InvalidInput(_))
+    ));
+    let cfg_bad_mono_roll = qsuite_factor_types::combine::CombineConfig {
+        monotone_by_factor: Some(std::collections::BTreeMap::from([(999_999, 1)])),
+        ..Default::default()
+    };
+    assert!(matches!(
+        s.create_study_combine_run(
+            Some(&study.id.to_string()),
+            &CreateStudyCombineRunInput {
+                target_name: Some("bad_mono_roll".into()),
+                description: None,
+                base_factor_id: None,
+                factor_set_id: Some(set_id),
+                input_factor_ids: Some(vec![f_before.id, f_wm.id]),
+                combine_config: cfg_bad_mono_roll,
+                tags: vec![],
+            },
+        ),
+        Err(FactorServiceError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        s.create_study_factor_set(
+            Some(&study.id.to_string()),
+            &CreateStudyFactorSetInput {
+                name: "bad-roll-maxrep".into(),
+                description: None,
+                source_kind: FactorSetSourceKind::Derived,
+                source_model_id: None,
+                spec: FactorSetFilterSpec {
+                    rolling: Some(FactorSetRollingSpec {
+                        step_bars: 5,
+                        window_bars: 0,
+                        eval_horizon: 1,
+                        head_quantile: 0.1,
+                        max_replacements: Some(0),
+                        auto_import_global: true,
+                        watermark_mode: None,
+                    }),
+                    ..Default::default()
+                },
+                factor_ids: None,
+                tags: vec![],
+            },
+        ),
+        Err(FactorServiceError::InvalidInput(_))
+    ));
+    // Rolling set rejects secondary_set_id / combine_op and parent_set_id + auto_import_global=true.
+    for bad_spec in [
+        FactorSetFilterSpec {
+            secondary_set_id: Some(manual_parent.id),
+            rolling: Some(FactorSetRollingSpec {
+                step_bars: 5,
+                window_bars: 20,
+                eval_horizon: 1,
+                head_quantile: 0.1,
+                max_replacements: None,
+                auto_import_global: true,
+                watermark_mode: None,
+            }),
+            ..Default::default()
+        },
+        FactorSetFilterSpec {
+            parent_set_id: Some(manual_parent.id),
+            rolling: Some(FactorSetRollingSpec {
+                step_bars: 5,
+                window_bars: 20,
+                eval_horizon: 1,
+                head_quantile: 0.1,
+                max_replacements: None,
+                auto_import_global: true,
+                watermark_mode: None,
+            }),
+            ..Default::default()
+        },
+    ] {
+        assert!(matches!(
+            s.create_study_factor_set(
+                Some(&study.id.to_string()),
+                &CreateStudyFactorSetInput {
+                    name: "bad-roll-combo".into(),
+                    description: None,
+                    source_kind: FactorSetSourceKind::Derived,
+                    source_model_id: None,
+                    spec: bad_spec,
+                    factor_ids: None,
+                    tags: vec![],
+                },
+            ),
+            Err(FactorServiceError::InvalidInput(_))
+        ));
+    }
+
+    // Reject writing seg 2 slices before advancing to seg 2.
+    assert!(matches!(
+        s.append_rolling_factor_set_slices(
+            study.id,
+            set_id,
+            2,
+            &[FactorSetSliceRecord {
+                segment_seq: 2,
+                slice_seq: 1,
+                ..s0.clone()
+            }],
+        ),
+        Err(FactorServiceError::StudyBoundaryViolation(_))
+    ));
+
+    // Advance study to segment 2 before appending segment 2 slices and saving segment 2 models.
+    s.advance_study(&study.id.to_string()).unwrap();
+
     // Reject overwriting prior slice_seq.
     let bad_append = s.append_rolling_factor_set_slices(
         study.id,
@@ -9731,226 +10023,6 @@ fn v1_v3_v5_rolling_factor_sets_segment_models_locks_and_v29_to_v30_migration() 
         lock_err,
         Err(FactorServiceError::StudyBoundaryViolation(_))
     ));
-
-    // 4. Additional rolling_slice_candidates branches (parent_set_id & auto_import=false)
-    //    and validated_extra_and_column_configs error paths.
-    let manual_parent = s
-        .create_study_factor_set(
-            Some(&study.id.to_string()),
-            &CreateStudyFactorSetInput {
-                name: "parent-manual".into(),
-                description: None,
-                source_kind: FactorSetSourceKind::Manual,
-                source_model_id: None,
-                spec: FactorSetFilterSpec::default(),
-                factor_ids: Some(vec![f_wm.id, f_before.id]),
-                tags: vec![],
-            },
-        )
-        .unwrap()
-        .set;
-    let spec_parent = FactorSetFilterSpec {
-        parent_set_id: Some(manual_parent.id),
-        exclude_ids: vec![f_before.id],
-        rolling: Some(FactorSetRollingSpec {
-            step_bars: 5,
-            window_bars: 20,
-            eval_horizon: 1,
-            head_quantile: 0.1,
-            max_replacements: Some(1),
-            auto_import_global: true,
-            watermark_mode: None,
-        }),
-        ..Default::default()
-    };
-    let parent_cands = s
-        .rolling_slice_candidates(
-            &RollingSliceScope {
-                study_id: study.id,
-                segment_seq: 1,
-                build_segment_seq: 1,
-                window_end: "2022-06-01".parse().unwrap(),
-                resolved_segment_end: "2023-12-29".parse().unwrap(),
-                holdout_unlocked_at: None,
-            },
-            &spec_parent,
-        )
-        .unwrap();
-    assert_eq!(
-        parent_cands.iter().map(|c| c.factor_id).collect::<Vec<_>>(),
-        vec![f_wm.id]
-    );
-    let spec_local = FactorSetFilterSpec {
-        rolling: Some(FactorSetRollingSpec {
-            step_bars: 5,
-            window_bars: 20,
-            eval_horizon: 1,
-            head_quantile: 0.1,
-            max_replacements: None,
-            auto_import_global: false,
-            watermark_mode: None,
-        }),
-        ..Default::default()
-    };
-    let local_cands = s
-        .rolling_slice_candidates(
-            &RollingSliceScope {
-                study_id: study.id,
-                segment_seq: 1,
-                build_segment_seq: 1,
-                window_end: "2022-06-01".parse().unwrap(),
-                resolved_segment_end: "2023-12-29".parse().unwrap(),
-                holdout_unlocked_at: Some("2024-01-02T00:00:00Z"),
-            },
-            &spec_local,
-        )
-        .unwrap();
-    assert!(local_cands.iter().any(|c| c.factor_id == f_wm.id));
-
-    // validated_extra_and_column_configs error paths on rolling & static combine runs.
-    db.execute(
-        "UPDATE tasks SET status='completed', state_version=state_version+1 WHERE task_id=?1",
-        [task_id],
-    )
-    .unwrap();
-    let mut cfg_pos_mono = qsuite_factor_types::combine::CombineConfig::default();
-    cfg_pos_mono.lgbm.monotone_constraints = Some(vec![1, 0]);
-    assert!(matches!(
-        s.create_study_combine_run(
-            Some(&study.id.to_string()),
-            &CreateStudyCombineRunInput {
-                target_name: Some("bad_pos_mono".into()),
-                description: None,
-                base_factor_id: None,
-                factor_set_id: Some(set_id),
-                input_factor_ids: Some(vec![f_before.id, f_wm.id]),
-                combine_config: cfg_pos_mono,
-                tags: vec![],
-            },
-        ),
-        Err(FactorServiceError::InvalidInput(_))
-    ));
-    let cfg_bad_extra = qsuite_factor_types::combine::CombineConfig {
-        extra_factor_ids: Some(vec![999_999]),
-        ..Default::default()
-    };
-    assert!(matches!(
-        s.create_study_combine_run(
-            Some(&study.id.to_string()),
-            &CreateStudyCombineRunInput {
-                target_name: Some("bad_extra".into()),
-                description: None,
-                base_factor_id: None,
-                factor_set_id: None,
-                input_factor_ids: Some(vec![f_before.id, f_wm.id]),
-                combine_config: cfg_bad_extra,
-                tags: vec![],
-            },
-        ),
-        Err(FactorServiceError::InvalidInput(_))
-    ));
-    let cfg_bad_ts = qsuite_factor_types::combine::CombineConfig {
-        ts_zscore_factor_ids: Some(vec![999_999]),
-        ..Default::default()
-    };
-    assert!(matches!(
-        s.create_study_combine_run(
-            Some(&study.id.to_string()),
-            &CreateStudyCombineRunInput {
-                target_name: Some("bad_ts".into()),
-                description: None,
-                base_factor_id: None,
-                factor_set_id: None,
-                input_factor_ids: Some(vec![f_before.id, f_wm.id]),
-                combine_config: cfg_bad_ts,
-                tags: vec![],
-            },
-        ),
-        Err(FactorServiceError::InvalidInput(_))
-    ));
-    let cfg_bad_mono_dir = qsuite_factor_types::combine::CombineConfig {
-        monotone_by_factor: Some(std::collections::BTreeMap::from([(f_wm.id, 2)])),
-        ..Default::default()
-    };
-    assert!(matches!(
-        s.create_study_combine_run(
-            Some(&study.id.to_string()),
-            &CreateStudyCombineRunInput {
-                target_name: Some("bad_mono_dir".into()),
-                description: None,
-                base_factor_id: None,
-                factor_set_id: None,
-                input_factor_ids: Some(vec![f_before.id, f_wm.id]),
-                combine_config: cfg_bad_mono_dir,
-                tags: vec![],
-            },
-        ),
-        Err(FactorServiceError::InvalidInput(_))
-    ));
-    let cfg_bad_mono_static = qsuite_factor_types::combine::CombineConfig {
-        monotone_by_factor: Some(std::collections::BTreeMap::from([(999_999, 1)])),
-        ..Default::default()
-    };
-    assert!(matches!(
-        s.create_study_combine_run(
-            Some(&study.id.to_string()),
-            &CreateStudyCombineRunInput {
-                target_name: Some("bad_mono_static".into()),
-                description: None,
-                base_factor_id: None,
-                factor_set_id: None,
-                input_factor_ids: Some(vec![f_before.id, f_wm.id]),
-                combine_config: cfg_bad_mono_static,
-                tags: vec![],
-            },
-        ),
-        Err(FactorServiceError::InvalidInput(_))
-    ));
-    let cfg_bad_mono_roll = qsuite_factor_types::combine::CombineConfig {
-        monotone_by_factor: Some(std::collections::BTreeMap::from([(999_999, 1)])),
-        ..Default::default()
-    };
-    assert!(matches!(
-        s.create_study_combine_run(
-            Some(&study.id.to_string()),
-            &CreateStudyCombineRunInput {
-                target_name: Some("bad_mono_roll".into()),
-                description: None,
-                base_factor_id: None,
-                factor_set_id: Some(set_id),
-                input_factor_ids: Some(vec![f_before.id, f_wm.id]),
-                combine_config: cfg_bad_mono_roll,
-                tags: vec![],
-            },
-        ),
-        Err(FactorServiceError::InvalidInput(_))
-    ));
-    assert!(matches!(
-        s.create_study_factor_set(
-            Some(&study.id.to_string()),
-            &CreateStudyFactorSetInput {
-                name: "bad-roll-maxrep".into(),
-                description: None,
-                source_kind: FactorSetSourceKind::Derived,
-                source_model_id: None,
-                spec: FactorSetFilterSpec {
-                    rolling: Some(FactorSetRollingSpec {
-                        step_bars: 5,
-                        window_bars: 0,
-                        eval_horizon: 1,
-                        head_quantile: 0.1,
-                        max_replacements: Some(0),
-                        auto_import_global: true,
-                        watermark_mode: None,
-                    }),
-                    ..Default::default()
-                },
-                factor_ids: None,
-                tags: vec![],
-            },
-        ),
-        Err(FactorServiceError::InvalidInput(_))
-    ));
     sort_factor_set_items_with_ann(
         &mut sort_items,
         FactorSetPriority::CustomNetHeadExcess,
@@ -9965,54 +10037,7 @@ fn v1_v3_v5_rolling_factor_sets_segment_models_locks_and_v29_to_v30_migration() 
     };
     assert!(resolve_ts_zscore_col_indices(&[], &[], &cfg_empty_ts).is_empty());
 
-    // Rolling set rejects secondary_set_id / combine_op and parent_set_id + auto_import_global=true.
-    for bad_spec in [
-        FactorSetFilterSpec {
-            secondary_set_id: Some(manual_parent.id),
-            rolling: Some(FactorSetRollingSpec {
-                step_bars: 5,
-                window_bars: 20,
-                eval_horizon: 1,
-                head_quantile: 0.1,
-                max_replacements: None,
-                auto_import_global: true,
-                watermark_mode: None,
-            }),
-            ..Default::default()
-        },
-        FactorSetFilterSpec {
-            parent_set_id: Some(manual_parent.id),
-            rolling: Some(FactorSetRollingSpec {
-                step_bars: 5,
-                window_bars: 20,
-                eval_horizon: 1,
-                head_quantile: 0.1,
-                max_replacements: None,
-                auto_import_global: true,
-                watermark_mode: None,
-            }),
-            ..Default::default()
-        },
-    ] {
-        assert!(matches!(
-            s.create_study_factor_set(
-                Some(&study.id.to_string()),
-                &CreateStudyFactorSetInput {
-                    name: "bad-roll-combo".into(),
-                    description: None,
-                    source_kind: FactorSetSourceKind::Derived,
-                    source_model_id: None,
-                    spec: bad_spec,
-                    factor_ids: None,
-                    tags: vec![],
-                },
-            ),
-            Err(FactorServiceError::InvalidInput(_))
-        ));
-    }
-
-    // ignore_discovery_watermark & holdout_policy locked once in HoldoutAudit phase.
-    s.advance_study(&study.id.to_string()).unwrap();
+    // ignore_discovery_watermark & holdout_policy locked once in HoldoutAudit phase (already on seg 2).
     assert!(matches!(
         s.update_study(
             &study.id.to_string(),
@@ -10360,6 +10385,8 @@ fn v33_to_v34_gru_segment_models_crud_gc_lock_and_source_spec() {
         s.get_factor_source_spec_for_study_segment(gru_fid, study.id, 2),
         Err(FactorServiceError::Conflict(_))
     ));
+    // Advance to segment 2 before saving segment 2 continuation model.
+    s.advance_study(&study.id.to_string()).unwrap();
     // Save continuation record -> GC protects cont_sha, source spec loads cont_sha + extra_factors, and holdout_policy is locked.
     let rec = SegmentGruModelRecord {
         factor_id: gru_fid,
@@ -17044,4 +17071,362 @@ fn three_way_factor_list_net_top5_excess_sort_and_pagination_match_preview_by_ev
     assert_eq!(mixed_p0, vec![f4.id, f5.id]);
     assert_eq!(mixed_p1, vec![f3.id, f1.id]);
     assert_eq!(mixed_p2, vec![f2.id]);
+}
+
+#[test]
+fn closed_study_readonly_hard_lock_and_export_preservation() {
+    let f = Fixture::empty();
+    let s = &f.store;
+    let db = rusqlite::Connection::open(f.dir.join("factors.db")).unwrap();
+    let segments = [
+        StudySegmentInput {
+            name: "研发段".into(),
+            start_date: "2020-01-02".into(),
+            end_date: Some("2023-12-29".into()),
+        },
+        StudySegmentInput {
+            name: "留出段".into(),
+            start_date: "2024-01-02".into(),
+            end_date: Some("2024-12-31".into()),
+        },
+    ];
+    let phases = [
+        binding(PhaseKind::FactorScreening, 1),
+        binding(PhaseKind::FactorCombine, 1),
+        binding(PhaseKind::StrategyBacktest, 1),
+        binding(PhaseKind::HoldoutAudit, 2),
+    ];
+    let mk_study = |name: &str| {
+        s.create_study(CreateStudyInput {
+            market: "cn_a",
+            bar_interval: "1d",
+            fee_bps: 0.0,
+            name,
+            description: "orig_desc",
+            universe: "all-stock",
+            benchmark: "000300.SH",
+            min_list_days: 60,
+            neutralize: "none",
+            exec_price: "open",
+            segments: &segments,
+            phases: &phases,
+            set_default: false,
+            ignore_discovery_watermark: true,
+            holdout_policy: HoldoutCombinePolicy::RollingContinuation,
+        })
+        .unwrap()
+    };
+    let s_comp = mk_study("seal_completed");
+    let s_void = mk_study("seal_voided");
+
+    // Active study marking completed before final segment still returns InvalidStatusTransition (400).
+    assert!(matches!(
+        s.update_study(
+            &s_comp.id.to_string(),
+            UpdateStudyInput {
+                status: Some(StudyStatus::Completed),
+                ..Default::default()
+            }
+        ),
+        Err(FactorServiceError::InvalidStatusTransition(_))
+    ));
+
+    // Seed factors, factor set, and combine run in both studies while active in seg 1.
+    let f1 = s
+        .test_create_factor_in_study(
+            s_comp.id,
+            CreateFactorInput {
+                name: Some("seal_f1"),
+                ..expr_input("[steps]\noutput='open'")
+            },
+        )
+        .unwrap();
+    let f2 = s
+        .test_create_factor_in_study(
+            s_comp.id,
+            CreateFactorInput {
+                name: Some("seal_f2"),
+                ..expr_input("[steps]\noutput='close'")
+            },
+        )
+        .unwrap();
+    for sid in [s_comp.id, s_void.id] {
+        if sid == s_void.id {
+            s.attach_factor_to_study(sid, f1.id, StudyFactorOrigin::Manual)
+                .unwrap();
+            s.attach_factor_to_study(sid, f2.id, StudyFactorOrigin::Manual)
+                .unwrap();
+        }
+        for fid in [f1.id, f2.id] {
+            db.execute(
+                "UPDATE study_factors SET status='accepted' WHERE study_id=?1 AND factor_id=?2",
+                rusqlite::params![sid, fid],
+            )
+            .unwrap();
+        }
+    }
+    let fs_comp = s
+        .create_study_factor_set(
+            Some(&s_comp.id.to_string()),
+            &CreateStudyFactorSetInput {
+                name: "fs_comp".into(),
+                description: None,
+                source_kind: FactorSetSourceKind::Manual,
+                source_model_id: None,
+                spec: FactorSetFilterSpec::default(),
+                factor_ids: Some(vec![f1.id, f2.id]),
+                tags: vec![],
+            },
+        )
+        .unwrap()
+        .set;
+    let fs_void = s
+        .create_study_factor_set(
+            Some(&s_void.id.to_string()),
+            &CreateStudyFactorSetInput {
+                name: "fs_void".into(),
+                description: None,
+                source_kind: FactorSetSourceKind::Manual,
+                source_model_id: None,
+                spec: FactorSetFilterSpec::default(),
+                factor_ids: Some(vec![f1.id, f2.id]),
+                tags: vec![],
+            },
+        )
+        .unwrap()
+        .set;
+    let cb_comp = s
+        .create_study_combine_run(
+            Some(&s_comp.id.to_string()),
+            &CreateStudyCombineRunInput {
+                factor_set_id: Some(fs_comp.id),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let cb_void = s
+        .create_study_combine_run(
+            Some(&s_void.id.to_string()),
+            &CreateStudyCombineRunInput {
+                factor_set_id: Some(fs_void.id),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    // Advance s_comp to seg 2 so it can transition to completed.
+    s.advance_study(&s_comp.id.to_string()).unwrap();
+
+    // Insert 1 write factor_eval_tasks row + 3 read-only export/corr/market_stats rows in s_comp.
+    for (tid, req_json) in [
+        (
+            9501_i64,
+            r#"{"factor_name":"seal_f1","effective_params":{},"include_series":false}"#,
+        ),
+        (
+            9502_i64,
+            r#"{"kind":"score_export","factor_name":"seal_f1"}"#,
+        ),
+        (9503_i64, r#"{"kind":"factor_corr","factor_ids":[1]}"#),
+        (
+            9504_i64,
+            r#"{"kind":"market_stats","start_date":"2024-01-02"}"#,
+        ),
+    ] {
+        db.execute(
+            "INSERT INTO tasks(task_id, kind, title, study_id, priority, status, created_at, enqueued_at, updated_at)
+             VALUES(?1, 'factor_eval', 't', ?2, 2, 'queued', '2025-01-01', '2025-01-01', '2025-01-01')",
+            rusqlite::params![tid, s_comp.id],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO factor_eval_tasks(task_id, study_id, segment_seq, factor_id, target_kind, request_json, created_at, updated_at)
+             VALUES(?1, ?2, 2, ?3, 'expr', ?4, '2025-01-01', '2025-01-01')",
+            rusqlite::params![tid, s_comp.id, f1.id, req_json],
+        )
+        .unwrap();
+    }
+    // holdout_eval_status active_eval_task_count should count ONLY the 1 write eval task.
+    let pre_detail = s.get_study_detail(&s_comp.id.to_string()).unwrap();
+    assert_eq!(
+        pre_detail
+            .holdout_eval_status
+            .as_ref()
+            .unwrap()
+            .active_eval_task_count,
+        1
+    );
+
+    // Seal both studies: s_comp -> completed, s_void -> voided.
+    let closed_comp = s
+        .update_study(
+            &s_comp.id.to_string(),
+            UpdateStudyInput {
+                status: Some(StudyStatus::Completed),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let closed_void = s
+        .update_study(
+            &s_void.id.to_string(),
+            UpdateStudyInput {
+                status: Some(StudyStatus::Voided),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    // Verify write eval task 9501 was cancelled, while 3 read-only export tasks remain queued.
+    let task_status = |tid: i64| -> String {
+        db.query_row("SELECT status FROM tasks WHERE task_id=?1", [tid], |r| {
+            r.get(0)
+        })
+        .unwrap()
+    };
+    assert_eq!(task_status(9501), "cancelled");
+    assert_eq!(task_status(9502), "queued");
+    assert_eq!(task_status(9503), "queued");
+    assert_eq!(task_status(9504), "queued");
+
+    // Verify all hard-locked mutations return StudyBoundaryViolation (409) for both terminal states.
+    let seg_sha = "d".repeat(64);
+    for (closed, fsid, cbid, seg_seq) in [
+        (&closed_comp, fs_comp.id, cb_comp.id, 2),
+        (&closed_void, fs_void.id, cb_void.id, 1),
+    ] {
+        let target = closed.id.to_string();
+        for patch in [
+            UpdateStudyInput {
+                name: Some("hijack_name"),
+                ..Default::default()
+            },
+            UpdateStudyInput {
+                description: Some("hijack_desc"),
+                ..Default::default()
+            },
+            UpdateStudyInput {
+                status: Some(closed.status),
+                ..Default::default()
+            },
+            UpdateStudyInput {
+                status: Some(StudyStatus::Active),
+                ..Default::default()
+            },
+        ] {
+            assert!(matches!(
+                s.update_study(&target, patch),
+                Err(FactorServiceError::StudyBoundaryViolation(_))
+            ));
+        }
+        // updated_at, name, and description must be completely untouched.
+        let reloaded = s.resolve_study(Some(&target)).unwrap();
+        assert_eq!(reloaded.updated_at, closed.updated_at);
+        assert_eq!(reloaded.name, closed.name);
+        assert_eq!(reloaded.description, "orig_desc");
+
+        assert!(matches!(
+            s.advance_study(&target),
+            Err(FactorServiceError::StudyBoundaryViolation(_))
+        ));
+        assert!(matches!(
+            s.set_default_study(&target),
+            Err(FactorServiceError::StudyBoundaryViolation(_))
+        ));
+        assert!(matches!(
+            s.update_study_factor_set_meta(
+                Some(&target),
+                fsid,
+                &UpdateAssetMetaInput {
+                    add_tags: vec!["x".into()],
+                    ..Default::default()
+                },
+            ),
+            Err(FactorServiceError::StudyBoundaryViolation(_))
+        ));
+        assert!(matches!(
+            s.update_study_combine_run_meta(
+                Some(&target),
+                cbid,
+                &UpdateAssetMetaInput {
+                    add_tags: vec!["x".into()],
+                    ..Default::default()
+                },
+            ),
+            Err(FactorServiceError::StudyBoundaryViolation(_))
+        ));
+        // Updating factor name/description via study scope is blocked and leaves global name intact.
+        assert!(matches!(
+            s.update_factor_in_study(
+                closed.id,
+                UpdateFactorInput {
+                    target: &f1.id.to_string(),
+                    status: None,
+                    name: Some(Some("hijacked_global_factor")),
+                    description: Some(Some("hijacked")),
+                    status_note: None,
+                },
+            ),
+            Err(FactorServiceError::StudyBoundaryViolation(_))
+        ));
+        assert_eq!(
+            s.get_global_factor(&f1.id.to_string())
+                .unwrap()
+                .name
+                .as_deref(),
+            Some("seal_f1")
+        );
+
+        // SegmentEval continuation write-backs must reject closed studies.
+        assert!(matches!(
+            s.append_rolling_factor_set_slices(
+                closed.id,
+                fsid,
+                seg_seq,
+                &[FactorSetSliceRecord {
+                    set_id: fsid,
+                    segment_seq: seg_seq,
+                    slice_seq: 0,
+                    window_start: "2024-01-02".into(),
+                    window_end: "2024-06-01".into(),
+                    effective_date: "2024-06-03".into(),
+                    eval_config_hash: "h_closed".into(),
+                    factor_ids: vec![f1.id],
+                    field_group_counts: std::collections::BTreeMap::new(),
+                    quota_shortfalls: Vec::new(),
+                    replaced_count: 0,
+                    jaccard_prev: None,
+                    created_at: String::new(),
+                }],
+            ),
+            Err(FactorServiceError::StudyBoundaryViolation(_))
+        ));
+        assert!(matches!(
+            s.save_segment_combine_model(&SegmentCombineModelRecord {
+                factor_id: f1.id,
+                study_id: closed.id,
+                segment_seq: seg_seq,
+                input_factors: vec![],
+                extra_factors: vec![],
+                model_blob_sha256: seg_sha.clone(),
+                folds: vec![],
+                oos_predicted_cells: 1,
+                created_at: String::new(),
+            }),
+            Err(FactorServiceError::StudyBoundaryViolation(_))
+        ));
+        assert!(matches!(
+            s.save_segment_gru_model(&SegmentGruModelRecord {
+                factor_id: f1.id,
+                study_id: closed.id,
+                segment_seq: seg_seq,
+                extra_factors: vec![],
+                model_blob_sha256: seg_sha.clone(),
+                folds: vec![],
+                oos_predicted_cells: 1,
+                created_at: String::new(),
+            }),
+            Err(FactorServiceError::StudyBoundaryViolation(_))
+        ));
+    }
 }

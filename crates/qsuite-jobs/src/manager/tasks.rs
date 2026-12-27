@@ -1056,7 +1056,19 @@ impl TaskManager {
                     return Ok((updated, snap));
                 }
                 (Running, Pausing) if caps.supports_pause => Pausing,
-                (Paused, Queued) if caps.supports_resume => Queued,
+                (Paused, Queued) if caps.supports_resume => {
+                    if let Some(study_id) = task.study_id {
+                        let study =
+                            FactorService::resolve_study_in(tx, Some(&study_id.to_string()))?;
+                        if study.status != StudyStatus::Active {
+                            return Err(JobsError::Conflict(format!(
+                                "study {} is {} and read-only",
+                                study.name, study.status
+                            )));
+                        }
+                    }
+                    Queued
+                }
                 (Running | Pausing, Cancelling) => Cancelling,
                 (Queued | Paused, Cancelling) => Cancelled,
                 (Cancelled | Cancelling, Cancelling)
