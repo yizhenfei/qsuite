@@ -199,6 +199,16 @@ impl KernelSession<'_> {
         {
             return Err(ProtoError::Invalid("backtest market snapshot changed"));
         }
+        // Acquire bounded plugin handle & fresh strategy instance before factor signal
+        // generation, market loading, and thread leasing so PluginCacheMiss and plugin
+        // load errors fail fast without wasting compute or memory reservation, and
+        // all-busy waits never hold thread permits or oversubscribe resources.
+        let mut strategy = plugin_cache.acquire_strategy(
+            &req.plugin_target_abi,
+            &req.plugin_sha256,
+            plugin_bytes,
+            stop,
+        )?;
         let total_days = window.eval_trading_days;
         let eval_first = cal_dates[cal_dates.partition_point(|&d| d < start)];
         let eval_last = cal_dates[cal_dates.partition_point(|&d| d <= end) - 1];
@@ -514,14 +524,6 @@ impl KernelSession<'_> {
         let market_load_ms = market_started.elapsed().as_millis() as u64;
         let market_cache_status = cache_status(market_origin);
         check_stop(stop)?;
-        // Acquire bounded plugin handle & fresh strategy instance BEFORE leasing compute threads
-        // so all-busy waits never hold thread permits or oversubscribe resources.
-        let mut strategy = plugin_cache.acquire_strategy(
-            &req.plugin_target_abi,
-            &req.plugin_sha256,
-            plugin_bytes,
-            stop,
-        )?;
         let _lease = self.lease_external(1, stop)?;
         emit_progress(
             &mut on_progress,
@@ -653,8 +655,35 @@ mod tests {
             Arc::new(DedupPanelCache::new(0)),
         );
 
-        let plugin_bytes = b"\x7fELF-fake-plugin-payload";
-        let plugin_sha256 = sha256_hex(plugin_bytes);
+        let (plugin_bytes, plugin_sha256) = {
+            let plugin_target = tempfile::tempdir().unwrap();
+            let manifest = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../examples/etf-momentum/Cargo.toml");
+            let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
+            let out = std::process::Command::new(cargo)
+                .env_remove("CARGO_BUILD_BUILD_DIR")
+                .args(["build", "--offline", "--locked", "--manifest-path"])
+                .arg(&manifest)
+                .arg("--target-dir")
+                .arg(plugin_target.path())
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let plugin_path = plugin_target.path().join("debug").join(format!(
+                "{}etf_momentum{}",
+                std::env::consts::DLL_PREFIX,
+                std::env::consts::DLL_SUFFIX
+            ));
+            let bytes = std::fs::read(plugin_path).unwrap();
+            let sha = sha256_hex(&bytes);
+            (bytes, sha)
+        };
+        let fake_plugin_bytes = b"\x7fELF-fake-plugin-payload";
+        let fake_plugin_sha256 = sha256_hex(fake_plugin_bytes);
         let combine_bytes = b"not-valid-fold-model-payload";
         let combine_sha256 = sha256_hex(combine_bytes);
         let gru_bytes = b"not-valid-gru-model-payload";
@@ -679,54 +708,111 @@ mod tests {
             *decoded
         };
 
-        let make_req =
-            |plugin_blob: BlobRef, blobs: Vec<u8>, source: WireFactorSource| RunBacktestRequest {
-                plugin_sha256: plugin_sha256.clone(),
-                plugin_target_abi: WorkerTargetAbi::current(),
-                plugin_blob: Some(plugin_blob),
-                blobs,
-                start_date: day,
-                end_date: Some(day),
-                lookback_days: 0,
-                study_universe: UniverseSpec::AllStock,
-                study_benchmark: None,
-                study_min_list_days: 0,
-                benchmark: None,
-                stamp_duty: "historical".into(),
-                dividend_tax: "statutory".into(),
-                initial_cash: rust_decimal::Decimal::from(1_000_000),
-                subportfolios: Vec::new(),
-                future_margin_rate: rust_decimal::Decimal::new(12, 2),
-                future_maintenance_margin_rate: rust_decimal::Decimal::new(8, 2),
-                future_open_commission_rate: rust_decimal::Decimal::new(23, 6),
-                future_close_yesterday_commission_rate: rust_decimal::Decimal::new(23, 6),
-                future_close_today_commission_rate: rust_decimal::Decimal::new(23, 5),
-                future_slippage_ticks: 1,
-                future_product_overrides: BTreeMap::new(),
-                commission_rate: rust_decimal::Decimal::ZERO,
-                min_commission: rust_decimal::Decimal::ZERO,
-                etf_min_commission: rust_decimal::Decimal::ZERO,
-                transfer_fee_rate: rust_decimal::Decimal::ZERO,
-                slippage_bps: rust_decimal::Decimal::ZERO,
-                slippage_ticks: 0,
-                etf_slippage_bps: None,
-                etf_slippage_ticks: None,
-                money_market_etf_slippage_bps: None,
-                money_market_etf_slippage_ticks: None,
-                risk_free_rate: rust_decimal::Decimal::ZERO,
-                holdings_attribution: false,
-                market_manifest: None,
-                max_volume_ratio: rust_decimal::Decimal::ONE,
-                mounted_factors: vec![WireBacktestFactor {
-                    slots: vec!["alpha".into()],
-                    source,
-                }],
-                params: BTreeMap::new(),
-            };
+        let make_req = |sha: &str,
+                        plugin_blob: BlobRef,
+                        blobs: Vec<u8>,
+                        source: WireFactorSource| RunBacktestRequest {
+            plugin_sha256: sha.to_owned(),
+            plugin_target_abi: WorkerTargetAbi::current(),
+            plugin_blob: Some(plugin_blob),
+            blobs,
+            start_date: day,
+            end_date: Some(day),
+            lookback_days: 0,
+            study_universe: UniverseSpec::AllStock,
+            study_benchmark: None,
+            study_min_list_days: 0,
+            benchmark: None,
+            stamp_duty: "historical".into(),
+            dividend_tax: "statutory".into(),
+            initial_cash: rust_decimal::Decimal::from(1_000_000),
+            subportfolios: Vec::new(),
+            future_margin_rate: rust_decimal::Decimal::new(12, 2),
+            future_maintenance_margin_rate: rust_decimal::Decimal::new(8, 2),
+            future_open_commission_rate: rust_decimal::Decimal::new(23, 6),
+            future_close_yesterday_commission_rate: rust_decimal::Decimal::new(23, 6),
+            future_close_today_commission_rate: rust_decimal::Decimal::new(23, 5),
+            future_slippage_ticks: 1,
+            future_product_overrides: BTreeMap::new(),
+            commission_rate: rust_decimal::Decimal::ZERO,
+            min_commission: rust_decimal::Decimal::ZERO,
+            etf_min_commission: rust_decimal::Decimal::ZERO,
+            transfer_fee_rate: rust_decimal::Decimal::ZERO,
+            slippage_bps: rust_decimal::Decimal::ZERO,
+            slippage_ticks: 0,
+            etf_slippage_bps: None,
+            etf_slippage_ticks: None,
+            money_market_etf_slippage_bps: None,
+            money_market_etf_slippage_ticks: None,
+            risk_free_rate: rust_decimal::Decimal::ZERO,
+            holdings_attribution: false,
+            market_manifest: None,
+            max_volume_ratio: rust_decimal::Decimal::ONE,
+            mounted_factors: vec![WireBacktestFactor {
+                slots: vec!["alpha".into()],
+                source,
+            }],
+            params: BTreeMap::new(),
+        };
+
+        let stop = AtomicBool::new(false);
+        let invalid_combine_source = |model_blob: BlobRef| WireFactorSource::Combine {
+            model_kind: CombineModelKind::Linear,
+            preprocess: FeaturePreprocess::None,
+            sampling: None,
+            signal_ema_halflife: None,
+            post_neutralize: None,
+            winsor_clip_sigma: None,
+            train_universe: UniverseSpec::AllStock,
+            train_benchmark: sec,
+            train_min_list_days: 0,
+            input_exprs: Vec::new(),
+            extra_exprs: Vec::new(),
+            ts_norm_window: None,
+            ts_zscore_col_indices: Vec::new(),
+            model_sha256: combine_sha256.clone(),
+            model_blob,
+        };
+
+        // Unloadable plugin bytes must fail fast before factor evaluation or market load.
+        let mut fake_builder = BlobAttachmentBuilder::new();
+        let fake_plugin_blob = fake_builder
+            .attach_bytes(&fake_plugin_sha256, fake_plugin_bytes)
+            .unwrap();
+        let fake_combine_blob = fake_builder
+            .attach_bytes(&combine_sha256, combine_bytes)
+            .unwrap();
+        let fake_req = roundtrip(make_req(
+            &fake_plugin_sha256,
+            fake_plugin_blob,
+            fake_builder.into_bytes(),
+            invalid_combine_source(fake_combine_blob),
+        ));
+        let mut progress_stages = Vec::new();
+        let mut on_progress = |p: KernelProgress| {
+            if let Some(stage) = p.stage {
+                progress_stages.push(stage);
+            }
+        };
+        let res = kernel.execute_with_progress(
+            ComputeRequest::RunBacktest(Box::new(fake_req)),
+            &stop,
+            Some(&mut on_progress),
+        );
+        assert!(
+            matches!(res, Err(ProtoError::AbiMismatch(_))),
+            "expected unloadable plugin to fail fast with AbiMismatch, got {res:?}"
+        );
+        assert!(kernel.signal_cache.is_empty());
+        assert_eq!(kernel.market_cache.len(), 0);
+        assert!(
+            progress_stages.is_empty(),
+            "unexpected progress before plugin load: {progress_stages:?}"
+        );
 
         let mut combine_builder = BlobAttachmentBuilder::new();
         let plugin_blob = combine_builder
-            .attach_bytes(&plugin_sha256, plugin_bytes)
+            .attach_bytes(&plugin_sha256, &plugin_bytes)
             .unwrap();
         let combine_blob = combine_builder
             .attach_bytes(&combine_sha256, combine_bytes)
@@ -734,27 +820,11 @@ mod tests {
         assert_eq!(plugin_blob.offset, 0);
         assert_eq!(combine_blob.offset as usize, plugin_bytes.len());
         let combine_req = roundtrip(make_req(
+            &plugin_sha256,
             plugin_blob,
             combine_builder.into_bytes(),
-            WireFactorSource::Combine {
-                model_kind: CombineModelKind::Linear,
-                preprocess: FeaturePreprocess::None,
-                sampling: None,
-                signal_ema_halflife: None,
-                post_neutralize: None,
-                winsor_clip_sigma: None,
-                train_universe: UniverseSpec::AllStock,
-                train_benchmark: sec,
-                train_min_list_days: 0,
-                input_exprs: Vec::new(),
-                extra_exprs: Vec::new(),
-                ts_norm_window: None,
-                ts_zscore_col_indices: Vec::new(),
-                model_sha256: combine_sha256.clone(),
-                model_blob: combine_blob,
-            },
+            invalid_combine_source(combine_blob),
         ));
-        let stop = AtomicBool::new(false);
         let res = kernel.execute(
             ComputeRequest::RunBacktest(Box::new(combine_req.clone())),
             &stop,
@@ -779,12 +849,13 @@ mod tests {
 
         let mut gru_builder = BlobAttachmentBuilder::new();
         let gru_plugin_blob = gru_builder
-            .attach_bytes(&plugin_sha256, plugin_bytes)
+            .attach_bytes(&plugin_sha256, &plugin_bytes)
             .unwrap();
         let gru_blob = gru_builder.attach_bytes(&gru_sha256, gru_bytes).unwrap();
         assert_eq!(gru_plugin_blob.offset, 0);
         assert_eq!(gru_blob.offset as usize, plugin_bytes.len());
         let gru_req = roundtrip(make_req(
+            &plugin_sha256,
             gru_plugin_blob,
             gru_builder.into_bytes(),
             WireFactorSource::Gru {
@@ -804,7 +875,7 @@ mod tests {
             "expected GRU blob SHA check to pass and fail in decode_gru_models_blob, got {res:?}"
         );
 
-        model_tests::check_mounted_request(combine_req.clone());
+        model_tests::check_mounted_request(combine_req.clone(), &plugin_bytes, &plugin_sha256);
 
         // Reproducing the pre-fix bug (offset = 0) fails with blob sha256 mismatch.
         let mut buggy_req = combine_req;

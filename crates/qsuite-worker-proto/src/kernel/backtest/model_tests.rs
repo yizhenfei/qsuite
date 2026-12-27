@@ -629,9 +629,13 @@ fn aligned_model_reuses_month_and_checks_extra_inputs_and_exact_filter_values() 
     assert_eq!(cache.len(), 3);
 }
 
-// Exercise the wire request through signal binding and market loading. A missing
-// strategy must still force the plugin-cache handshake even on a hot signal.
-pub(super) fn check_mounted_request(mut req: RunBacktestRequest) {
+// Exercise fail-fast PluginCacheMiss before factor signal binding and market loading,
+// then verify mounted signal binding and market loading with a warm ref-only plugin cache.
+pub(super) fn check_mounted_request(
+    mut req: RunBacktestRequest,
+    plugin_bytes: &[u8],
+    plugin_sha256: &str,
+) {
     let fixture = Fixture::new();
     let (source, bytes) = fixture.linear(Some(3.0));
     req.plugin_blob = None;
@@ -653,20 +657,54 @@ pub(super) fn check_mounted_request(mut req: RunBacktestRequest) {
         Arc::new(DedupPanelCache::new(0)),
     )
     .with_shared_cache_budget(16 * 1024 * 1024);
+    let stop = AtomicBool::new(false);
     let run = |req: &RunBacktestRequest| {
-        kernel.execute(
-            ComputeRequest::RunBacktest(Box::new(req.clone())),
-            &AtomicBool::new(false),
-        )
+        kernel.execute(ComputeRequest::RunBacktest(Box::new(req.clone())), &stop)
     };
+    // Cold plugin cache must fail fast with zero factor computation, market loads, or progress.
+    let mut progress_stages = Vec::new();
+    let mut on_progress = |p: KernelProgress| {
+        if let Some(stage) = p.stage {
+            progress_stages.push(stage);
+        }
+    };
+    let miss = kernel.execute_with_progress(
+        ComputeRequest::RunBacktest(Box::new(req.clone())),
+        &stop,
+        Some(&mut on_progress),
+    );
+    assert!(
+        matches!(miss, Err(ProtoError::PluginCacheMiss(_))),
+        "{miss:?}"
+    );
+    assert!(kernel.signal_cache.is_empty());
+    assert_eq!(kernel.market_cache.len(), 0);
+    assert!(
+        progress_stages.is_empty(),
+        "unexpected progress on PluginCacheMiss: {progress_stages:?}"
+    );
+
+    // Warm the plugin cache and verify ref-only hot hits proceed through factor/market caching.
+    drop(
+        kernel
+            .plugin_cache
+            .acquire_strategy(
+                &req.plugin_target_abi,
+                plugin_sha256,
+                Some(plugin_bytes),
+                &stop,
+            )
+            .unwrap(),
+    );
     for i in [36, 36, 24] {
         req.start_date = fixture.dates[i];
         let result = run(&req);
         assert!(
-            matches!(result, Err(ProtoError::PluginCacheMiss(_))),
+            matches!(result, Ok(ComputeResponse::BacktestCompleted(_))),
             "{result:?}"
         );
         assert_eq!(kernel.signal_cache.len(), if i == 36 { 2 } else { 3 });
+        assert_eq!(kernel.market_cache.len(), if i == 36 { 1 } else { 2 });
     }
     req.blobs[0] ^= 1;
     assert!(matches!(
