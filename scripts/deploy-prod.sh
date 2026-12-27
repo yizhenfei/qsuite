@@ -9,7 +9,7 @@ HELPER="${SCRIPT_DIR}/deploy_prod_helper.py"
 
 DEPLOY_SSH_TARGET="${DEPLOY_SSH_TARGET:-aliyun}"
 DEPLOY_COMPOSE_DIR="${DEPLOY_COMPOSE_DIR:-/data/qsuite}"
-DEPLOY_PRE_RELEASE_BACKUP_KEEP="${DEPLOY_PRE_RELEASE_BACKUP_KEEP:-2}"
+DEPLOY_PRE_RELEASE_BACKUP_KEEP="${DEPLOY_PRE_RELEASE_BACKUP_KEEP:-${PRE_RELEASE_BACKUP_KEEP:-1}}"
 MASTER_REPO="qsuite"
 WORKER_REPO="qsuite-worker"
 MASTER_BASE_IMAGE_TAG="qsuite-runtime-base:latest"
@@ -71,7 +71,7 @@ usage() {
   -h, --help                显示此帮助信息
 
 环境变量:
-  DEPLOY_PRE_RELEASE_BACKUP_KEEP  发版成功后保留的最新 pre-release-*.db 热备份数（默认: 2）
+  DEPLOY_PRE_RELEASE_BACKUP_KEEP  发版成功后保留的最新 pre-release-*.db 热备份数（默认: 1，亦兼容 PRE_RELEASE_BACKUP_KEEP）
 
 示例:
   ./scripts/deploy-prod.sh
@@ -594,12 +594,25 @@ PY
   local prune_out
   if prune_out="$(ssh "${SSH_OPTS[@]}" "${DEPLOY_SSH_TARGET}" \
     python3 - prune-pre-release-backups --config-b64 "${cfg_b64}" < "${HELPER}")"; then
-    local summary
-    summary="$(python3 - "${prune_out}" <<'PY'
+    local summary=""
+    if summary="$(python3 - "${prune_out}" <<'PY'
 import json, sys
+
+raw = sys.argv[1].strip()
+doc = None
 try:
-    doc = json.loads(sys.argv[1])
+    doc = json.loads(raw)
 except json.JSONDecodeError:
+    for line in reversed(raw.splitlines()):
+        line = line.strip()
+        if line.startswith("{") and line.endswith("}"):
+            try:
+                doc = json.loads(line)
+                break
+            except json.JSONDecodeError:
+                continue
+if not isinstance(doc, dict):
+    print("WARN: 自动清理旧迁移前备份返回非 JSON 输出（生产部署已成功），跳过结果解析")
     sys.exit(0)
 deleted = doc.get("deleted") or []
 if deleted:
@@ -609,9 +622,12 @@ if deleted:
         f"保留最新 {len(kept)} 个: {', '.join(deleted)}"
     )
 PY
-)"
-    if [[ -n "${summary}" ]]; then
-      log "${summary}"
+)"; then
+      if [[ -n "${summary}" ]]; then
+        log "${summary}"
+      fi
+    else
+      log "WARN: 解析旧迁移前备份清理结果失败（生产部署已成功）"
     fi
   else
     log "WARN: 自动清理旧迁移前备份失败（生产部署已成功），请手动检查 ${DEPLOY_COMPOSE_DIR}/backups"
@@ -689,6 +705,9 @@ prune_remote_host_docker_artifacts() {
     if ! ssh "${SSH_OPTS[@]}" "${DEPLOY_SSH_TARGET}" bash -s <<'REMOTE_DOCKER_LIST' > "${snap_file}"
 set -euo pipefail
 running_cids="$(docker ps -q)"
+echo "__RUNNING_CIDS_START__"
+printf '%s\n' "${running_cids}"
+echo "__RUNNING_CIDS_END__"
 echo "__PROTECTED_IDS_START__"
 if [[ -n "${running_cids}" ]]; then
   printf '%s\n' "${running_cids}" | xargs docker inspect --format '{{.Image}}'
@@ -706,21 +725,49 @@ REMOTE_DOCKER_LIST
       return 0
     fi
 
-    if ! python3 - "${snap_file}" "${plan_file}" "${refs_file}" "${HELPER}" "${BUILD_SHA}" "${PREV_HEALTHY_SHORT}" "127.0.0.1:5000/${MASTER_REPO}" "127.0.0.1:5000/${WORKER_REPO}" <<'PY'
+    if ! python3 - "${snap_file}" "${plan_file}" "${refs_file}" "${HELPER}" "${BUILD_SHA}" "${TARGET_SHA:-}" "${PREV_HEALTHY_SHORT}" "${PREV_HEALTHY_SHA:-}" "127.0.0.1:5000/${MASTER_REPO}" "127.0.0.1:5000/${WORKER_REPO}" <<'PY'
 import json, subprocess, sys
 from pathlib import Path
 
-snap_path, plan_path, refs_path, helper_path, current_sha, prev_sha, master_repo, worker_repo = sys.argv[1:9]
+(
+    snap_path,
+    plan_path,
+    refs_path,
+    helper_path,
+    current_sha,
+    current_full_sha,
+    prev_sha,
+    prev_full_sha,
+    master_repo,
+    worker_repo,
+) = sys.argv[1:11]
 raw = Path(snap_path).read_text(encoding="utf-8")
 
 def extract(start, end):
     if start not in raw or end not in raw:
-        return ""
+        return None
     return raw.split(start, 1)[1].split(end, 1)[0].strip()
 
-protected_ids = [ln.strip() for ln in extract("__PROTECTED_IDS_START__", "__PROTECTED_IDS_END__").splitlines() if ln.strip()]
+cids_block = extract("__RUNNING_CIDS_START__", "__RUNNING_CIDS_END__")
+pids_block = extract("__PROTECTED_IDS_START__", "__PROTECTED_IDS_END__")
 images_raw = extract("__IMAGES_START__", "__IMAGES_END__")
-root_before = extract("__ROOT_DF_START__", "__ROOT_DF_END__")
+root_before = extract("__ROOT_DF_START__", "__ROOT_DF_END__") or ""
+
+if cids_block is None or pids_block is None or images_raw is None:
+    print("snapshot markers incomplete", file=sys.stderr)
+    sys.exit(2)
+
+running_cids = [ln.strip() for ln in cids_block.splitlines() if ln.strip()]
+protected_ids = [ln.strip() for ln in pids_block.splitlines() if ln.strip()]
+if not running_cids:
+    print("docker ps returned 0 running containers", file=sys.stderr)
+    sys.exit(3)
+if len(protected_ids) < len(running_cids):
+    print(
+        f"docker inspect returned {len(protected_ids)} image IDs for {len(running_cids)} running containers",
+        file=sys.stderr,
+    )
+    sys.exit(4)
 
 cmd = [
     sys.executable,
@@ -728,8 +775,12 @@ cmd = [
     "select-host-images-to-prune",
     "--current-sha",
     current_sha,
+    "--current-full-sha",
+    current_full_sha,
     "--prev-sha",
     prev_sha,
+    "--prev-full-sha",
+    prev_full_sha,
     "--repo",
     master_repo,
     "--repo",
@@ -746,8 +797,9 @@ refs = doc.get("prune_refs") or []
 Path(refs_path).write_text(("\n".join(refs) + ("\n" if refs else "")), encoding="utf-8")
 PY
     then
-      log "WARN: 计算宿主机待清理旧 SHA 镜像集合失败（生产部署已成功），跳过宿主机清理"
-      return 0
+      log "WARN: 运行容器镜像列表不完整或计算待清理集合失败（生产部署已成功），Fail-Closed 跳过宿主机旧镜像删除（仍执行 Build Cache 清理）"
+      printf '{"prune_refs":[],"kept_refs":[],"skipped_reason":"incomplete_running_containers","root_used_before":""}\n' > "${plan_file}"
+      : > "${refs_file}"
     fi
   else
     printf '{"prune_refs":[],"kept_refs":[],"skipped_reason":"unverified_prev_healthy","root_used_before":""}\n' > "${plan_file}"
@@ -790,6 +842,7 @@ else:
 p_df = subprocess.run(["df", "-P", "/"], capture_output=True, text=True, check=False)
 df_lines = [ln for ln in (p_df.stdout or "").splitlines() if ln.strip()]
 root_after = df_lines[1].split()[4] if len(df_lines) > 1 and len(df_lines[1].split()) >= 5 else ""
+print("__HOST_PRUNE_JSON_START__")
 print(json.dumps({
     "deleted": deleted,
     "rmi_errors": rmi_errors[:5],
@@ -799,21 +852,56 @@ print(json.dumps({
     "cache_mode": cache_mode,
     "cache_err": cache_err,
     "root_after": root_after,
-}, ensure_ascii=False, separators=(",", ":")))'
+}, ensure_ascii=False, separators=(",", ":")))
+print("__HOST_PRUNE_JSON_END__")'
 
   local prune_py_b64
   prune_py_b64="$(printf '%s' "${remote_prune_py}" | base64 | tr -d '\n')"
 
-  # 通过 SSH stdin 流式传递任意数量待删 ref（彻底消除 ARG_MAX 退出 126，空列表时仍继续清 Build Cache）
+  # 通过 SSH stdin 流式传递任意数量待删 ref（彻底消除 ARG_MAX 退出 126，空列表时仍继续清 Build Cache；
+  # SSH 返回 0 但含横幅或非 JSON 输出时严格容错仅 WARN，绝不触发退出 1 或覆盖进度为 halted）
   if ssh "${SSH_OPTS[@]}" "${DEPLOY_SSH_TARGET}" \
     "python3 -c 'import base64, sys; exec(base64.b64decode(sys.argv[1]).decode(\"utf-8\"))' ${prune_py_b64}" \
     < "${refs_file}" > "${prune_out_file}"; then
-    python3 - "${plan_file}" "${prune_out_file}" <<'PY' | while IFS= read -r msg_line; do
+    local prune_summary=""
+    if prune_summary="$(python3 - "${plan_file}" "${prune_out_file}" <<'PY'
 import json, sys
 from pathlib import Path
 
-plan = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
-out = json.loads(Path(sys.argv[2]).read_text(encoding="utf-8"))
+try:
+    plan = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+except Exception as exc:
+    print(f"WARN: 读取宿主机 Docker 清理计划失败（生产部署已成功）: {exc}")
+    sys.exit(0)
+
+raw_out = Path(sys.argv[2]).read_text(encoding="utf-8", errors="replace").strip()
+out = None
+if "__HOST_PRUNE_JSON_START__" in raw_out and "__HOST_PRUNE_JSON_END__" in raw_out:
+    candidate = raw_out.split("__HOST_PRUNE_JSON_START__", 1)[1].split("__HOST_PRUNE_JSON_END__", 1)[0].strip()
+    try:
+        out = json.loads(candidate)
+    except json.JSONDecodeError:
+        out = None
+if out is None:
+    try:
+        out = json.loads(raw_out)
+    except json.JSONDecodeError:
+        for line in reversed(raw_out.splitlines()):
+            line = line.strip()
+            if line.startswith("{") and line.endswith("}"):
+                try:
+                    parsed = json.loads(line)
+                    if isinstance(parsed, dict):
+                        out = parsed
+                        break
+                except json.JSONDecodeError:
+                    continue
+
+if not isinstance(out, dict):
+    preview = " ".join(raw_out.split())[:120]
+    print(f"WARN: 远端宿主机 Docker 清理返回非 JSON 输出（生产部署已成功），跳过结果解析，请手动巡检系统盘 (preview={preview!r})")
+    sys.exit(0)
+
 deleted = int(out.get("deleted") or 0)
 failed = int(out.get("rmi_failed_count") or 0)
 kept = len(plan.get("kept_refs") or [])
@@ -837,8 +925,13 @@ if had_error:
 else:
     print(f"宿主机 Docker 安全清理完成: 移除旧 SHA 镜像 {deleted} 个，保留受保护镜像 {kept} 个，Build Cache 清理={cache_mode}{disk_part}")
 PY
-      log "${msg_line}"
-    done
+)"; then
+      while IFS= read -r msg_line; do
+        [[ -n "${msg_line}" ]] && log "${msg_line}"
+      done <<< "${prune_summary}"
+    else
+      log "WARN: 解析远端宿主机 Docker 清理输出失败（生产部署已成功），请手动巡检系统盘"
+    fi
   else
     log "WARN: 远端宿主机 Docker 旧镜像与 Build Cache 清理执行失败（生产部署已成功），请手动巡检系统盘"
   fi
@@ -1327,6 +1420,7 @@ if [[ "${BUILD_ONLY}" -ne 1 ]]; then
   prev_healthy_json="$(python3 "${HELPER}" resolve-prev-healthy \
     --ledger-file "${TMP_DIR}/release-history.jsonl" \
     --last-sha "$(cat "${TMP_DIR}/last-deployed-sha.txt")" \
+    --health-file "${TMP_DIR}/health.json" \
     --current-short "${BUILD_SHA}" \
     --current-sha "${TARGET_SHA}")"
   IFS=$'\t' read -r PREV_HEALTHY_RELIABLE PREV_HEALTHY_SHORT PREV_HEALTHY_SHA PREV_HEALTHY_REASON < <(
@@ -1655,6 +1749,8 @@ WORKER_REPO="$5"
 TIMEOUT_SECS="$6"
 PREV_HEALTHY_HINT="${7:-}"
 PREV_HEALTHY_RELIABLE="${8:-0}"
+CURRENT_FULL_SHA="${9:-}"
+PREV_HEALTHY_FULL="${10:-}"
 cd "${COMPOSE_DIR}"
 
 prev_keep=""
@@ -1678,13 +1774,16 @@ wait_for_health_and_verify "${BUILD_ID}" "${expected_image}" "${TIMEOUT_SECS}"
 printf '%s\n' "${CURRENT_SHA}" > .last_deployed_sha.tmp
 mv .last_deployed_sha.tmp .last_deployed_sha
 
-# 仅在可靠核实上一健康版本后，按仓库引用计数清理旧 tag 的顶层 Index 与孤儿子 manifest；不可靠时 Fail-Closed 跳过清理
+# 仅在可靠核实上一健康版本后，按仓库引用计数清理旧 SHA tag 的顶层 Index 与孤儿子 manifest；
+# 同步保护当前与上一健康版本的 12/40/64 位等价 SHA 别名及全部非 SHA 自定义标签；不可靠时 Fail-Closed 跳过清理
 if [ "${PREV_HEALTHY_RELIABLE}" = "1" ] && [ -n "${prev_keep}" ]; then
-python3 - "${CURRENT_SHA}" "${prev_keep}" "${MASTER_REPO}" "${WORKER_REPO}" <<'PY'
-import json, sys, urllib.error, urllib.request
+python3 - "${CURRENT_SHA}" "${CURRENT_FULL_SHA}" "${prev_keep}" "${PREV_HEALTHY_FULL}" "${MASTER_REPO}" "${WORKER_REPO}" <<'PY'
+import json, re, sys, urllib.error, urllib.request
 
-current_sha, prev_keep = sys.argv[1], sys.argv[2]
-repos = sys.argv[3:]
+current_sha, current_full, prev_keep, prev_full = sys.argv[1:5]
+repos = sys.argv[5:]
+SHA_TAG_RE = re.compile(r"^[0-9a-f]{12}$|^[0-9a-f]{40}$|^[0-9a-f]{64}$")
+FULL_SHA_RE = re.compile(r"^[0-9a-f]{40}$|^[0-9a-f]{64}$")
 ACCEPT = ", ".join([
     "application/vnd.oci.image.index.v1+json",
     "application/vnd.docker.distribution.manifest.list.v2+json",
@@ -1692,6 +1791,22 @@ ACCEPT = ", ".join([
     "application/vnd.docker.distribution.manifest.v2+json",
 ])
 opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+def matches_version(tag, short12, full_sha):
+    t = tag.strip().lower()
+    s12 = short12.strip().lower()[:12]
+    full = full_sha.strip().lower()
+    if not s12 or not SHA_TAG_RE.fullmatch(t):
+        return False
+    if full and FULL_SHA_RE.fullmatch(full):
+        if len(t) == 12:
+            return t == full[:12]
+        if len(t) == len(full):
+            return t == full
+        if len(t) < len(full):
+            return full.startswith(t)
+        return t.startswith(full)
+    return t.startswith(s12)
 
 for repo_name in repos:
     REPO = f"http://127.0.0.1:5000/v2/{repo_name}"
@@ -1717,8 +1832,15 @@ for repo_name in repos:
         tags = [] if e.code == 404 else (_ for _ in ()).throw(e)
 
     keep_tags = {"latest", current_sha}
-    if prev_keep and prev_keep in tags:
-        keep_tags.add(prev_keep)
+    prev_tags = set()
+    for tag in tags:
+        if not SHA_TAG_RE.fullmatch(tag):
+            keep_tags.add(tag)
+        elif matches_version(tag, current_sha, current_full):
+            keep_tags.add(tag)
+        elif prev_keep and matches_version(tag, prev_keep, prev_full):
+            keep_tags.add(tag)
+            prev_tags.add(tag)
 
     tag_info = {}
     for tag in tags:
@@ -1732,8 +1854,9 @@ for repo_name in repos:
         healthy = all(head_ok(f"manifests/{d}") for d in children)
         tag_info[tag] = (top_digest, children, healthy)
 
-    if prev_keep in keep_tags and not tag_info.get(prev_keep, (None, [], False))[2]:
-        keep_tags.discard(prev_keep)
+    for ptag in list(prev_tags):
+        if ptag in keep_tags and not tag_info.get(ptag, (None, [], False))[2]:
+            keep_tags.discard(ptag)
 
     protected = set()
     for tag in keep_tags:
@@ -1796,7 +1919,9 @@ verify_repo_tags "${WORKER_REPO}" "${CURRENT_SHA}" "latest"
 REMOTE_RESTART
 } | ssh "${SSH_OPTS[@]}" "${DEPLOY_SSH_TARGET}" bash -s -- \
   "${DEPLOY_COMPOSE_DIR}" "${BUILD_SHA}" "${BUILD_ID}" \
-  "${MASTER_REPO}" "${WORKER_REPO}" "${HEALTH_TIMEOUT}" "${PREV_HEALTHY_SHORT}" "${PREV_HEALTHY_RELIABLE}"
+  "${MASTER_REPO}" "${WORKER_REPO}" "${HEALTH_TIMEOUT}" \
+  "${PREV_HEALTHY_SHORT}" "${PREV_HEALTHY_RELIABLE}" \
+  "${TARGET_SHA}" "${PREV_HEALTHY_SHA}"
 then
   append_remote_ledger "deploy" "${TARGET_SHA}" "${BUILD_SHA}" "${BUILD_ID}" "${LEDGER_PREV_SHA}" "${FULL_IMAGE}" "${HAS_MIGRATION}" "${BACKUP_PATH}" "${CI_VERIFIED}" "succeeded"
   prune_remote_pre_release_backups

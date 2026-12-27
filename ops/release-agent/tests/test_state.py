@@ -293,22 +293,29 @@ def test_current_release_redacts_secrets_and_validates_identifiers() -> None:
         target_build_id="aaaaaaaaaaaa-linux-x86_64",
         from_sha="b" * 64,
         summary=(
-            'password: "my secret!" token=tok_123 secret: top_sec '
-            'api_key="k-999" Bearer abc.def (/data/qsuite/db/qsuite.db) '
-            '"/root/.ssh/id_ed25519" \'/var/log/app.log\' 6/12'
+            'Authorization: Bearer auth_tok_1 authorization=Basic dXNlcjpwYXNz '
+            'db_password: "my secret!" secret_key=s_key_1 token=tok_123 secret: top_sec '
+            'api_key="k-999" Bearer abc.def (/data/qsuite/db/qsuite.db?mode=ro:42) '
+            'file:///data/qsuite/x.db "/root/.ssh/my dir/id_ed25519" '
+            "'/var/log/app.log' C:\\Users\\admin\\k.pem 6/12"
         ),
     )
     summary = payload["summary"]
     assert summary is not None
     for leaked in (
+        "auth_tok_1",
+        "dXNlcjpwYXNz",
         "my secret!",
+        "s_key_1",
         "tok_123",
         "top_sec",
         "k-999",
         "abc.def",
         "/data/qsuite",
+        "mode=ro",
         "/root/.ssh",
         "/var/log",
+        "C:\\Users",
     ):
         assert leaked not in summary
     assert "6/12" in summary
@@ -319,9 +326,31 @@ def test_current_release_redacts_secrets_and_validates_identifiers() -> None:
         state.build_current_release_payload(
             stage="preflight", release_id="rel; password=abc"
         )
+    with pytest.raises(ValueError, match="release_id"):
+        state.build_current_release_payload(
+            stage="preflight", release_id="rel-authorization-1"
+        )
     with pytest.raises(ValueError, match="target_build_id"):
         state.build_current_release_payload(
             stage="preflight",
             release_id="rel-ok",
             target_build_id="bad/path/secret=1",
+        )
+    with pytest.raises(ValueError, match="started_at"):
+        state.build_current_release_payload(
+            stage="preflight",
+            release_id="rel-ok",
+            started_at="password=leaked",
+        )
+    with pytest.raises(ValueError, match="updated_at"):
+        state.build_current_release_payload(
+            stage="preflight",
+            release_id="rel-ok",
+            updated_at="/data/qsuite/bad",
+        )
+    with pytest.raises(ValueError, match="finished_at"):
+        state.build_current_release_payload(
+            stage="halted",
+            release_id="rel-ok",
+            finished_at="not-a-timestamp",
         )

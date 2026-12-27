@@ -56,14 +56,35 @@ _SSH_PROGRESS_OPTS: tuple[str, ...] = (
 _SAFE_SHA_RE = re.compile(r"^[0-9a-f]{7,64}$")
 _SAFE_RELEASE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _SAFE_BUILD_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_RFC3339_TS_RE = re.compile(
+    r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$"
+)
+_SENSITIVE_ID_SUBSTRINGS: tuple[str, ...] = (
+    "password",
+    "passwd",
+    "secret",
+    "token",
+    "api_key",
+    "apikey",
+    "bearer",
+    "private_key",
+    "credential",
+    "authorization",
+)
 _SENSITIVE_KV_RE = re.compile(
-    r"(?i)\b("
+    r"(?i)(?:[A-Za-z0-9_.-]*[_-])?("
     r"password|passwd|pwd|token|secret|api[_-]?key|access[_-]?key|private[_-]?key|"
     r"auth[_-]?token|session[_-]?secret|tushare[_-]?token|authorization|cookie|credential|dsn"
-    r")(\s*[:=]\s*)(?:\"[^\"]*\"|'[^']*'|[^\s,;)\]}]+)"
+    r")(?:[_-][A-Za-z0-9_.-]*)?([\"']?\s*[:=]\s*)(?:(?:Bearer|Basic|Token|Digest)\s+)?"
+    r"(?:\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'|[^\s,;)\]}]+)"
 )
-_AUTH_SCHEME_RE = re.compile(r"(?i)\b(Bearer|Basic)(\s+)[^\s,;)\]}\"']+")
-_ABS_PATH_RE = re.compile(r"(?<![A-Za-z0-9_/:])/(?:[^\s\"'()\[\]{},;<>]+)")
+_AUTH_SCHEME_RE = re.compile(
+    r"(?i)\b(Bearer|Basic)(\s+)(?:\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'|[^\s,;)\]}\"']+)"
+)
+_QUOTED_ABS_PATH_RE = re.compile(r"([\"'])(?:file://|/[A-Za-z0-9._~+@%-]|[A-Za-z]:\\)[^\"']*\1")
+_FILE_URI_RE = re.compile(r"(?i)\bfile://[^\s\"'()\[\]{},;<>]+")
+_ABS_PATH_RE = re.compile(r"(?<![A-Za-z0-9_/])/(?:[^\s\"'()\[\]{},;<>]+)")
+_WIN_PATH_RE = re.compile(r"(?<![A-Za-z0-9_])[A-Za-z]:\\[^\s\"'()\[\]{},;<>]+")
 
 VERIFIED_OUTCOMES: frozenset[str] = frozenset(
     {"verified", "healthy", "up_to_date", "skipped"}
@@ -623,8 +644,14 @@ def _sanitize_release_summary(raw: str | None) -> str | None:
     text = " ".join(str(raw).split()).strip()
     if not text:
         return None
-    text = _SENSITIVE_KV_RE.sub(r"\1\2[REDACTED]", text)
+    text = _SENSITIVE_KV_RE.sub(
+        lambda m: f"{m.group(0)[:m.start(2) - m.start(0)]}{m.group(2)}[REDACTED]",
+        text,
+    )
     text = _AUTH_SCHEME_RE.sub(r"\1\2[REDACTED]", text)
+    text = _QUOTED_ABS_PATH_RE.sub(r"\1<path>\1", text)
+    text = _FILE_URI_RE.sub("<path>", text)
+    text = _WIN_PATH_RE.sub("<path>", text)
     text = _ABS_PATH_RE.sub("<path>", text)
     if len(text) > 240:
         text = text[:237] + "..."
@@ -633,10 +660,27 @@ def _sanitize_release_summary(raw: str | None) -> str | None:
 
 def _validate_safe_identifier(raw: str, name: str, pattern: re.Pattern[str]) -> str:
     val = (raw or "").strip()
-    if not val or ".." in val or not pattern.fullmatch(val):
+    lower = val.lower()
+    if (
+        not val
+        or ".." in val
+        or not pattern.fullmatch(val)
+        or any(tok in lower for tok in _SENSITIVE_ID_SUBSTRINGS)
+    ):
         raise ValueError(
-            f"invalid {name} (must match {pattern.pattern} without '..'): {raw!r}"
+            f"invalid {name} (must match {pattern.pattern} without '..' or sensitive tokens): {raw!r}"
         )
+    return val
+
+
+def _validate_rfc3339_ts(raw: str, name: str) -> str:
+    val = (raw or "").strip()
+    if not val or not _RFC3339_TS_RE.fullmatch(val):
+        raise ValueError(f"invalid {name} (must be RFC3339 timestamp): {raw!r}")
+    try:
+        datetime.fromisoformat(val.replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise ValueError(f"invalid {name} (unparseable RFC3339 timestamp): {raw!r}") from exc
     return val
 
 
@@ -701,11 +745,21 @@ def build_current_release_payload(
     else:
         t_build_id = None
 
-    now = updated_at.strip() if isinstance(updated_at, str) and updated_at.strip() else utc_now_iso()
-    start_ts = started_at.strip() if isinstance(started_at, str) and started_at.strip() else now
+    now = (
+        _validate_rfc3339_ts(updated_at, "updated_at")
+        if isinstance(updated_at, str) and updated_at.strip()
+        else utc_now_iso()
+    )
+    start_ts = (
+        _validate_rfc3339_ts(started_at, "started_at")
+        if isinstance(started_at, str) and started_at.strip()
+        else now
+    )
     if norm_stage in TERMINAL_RELEASE_STAGES:
         finish_ts: str | None = (
-            finished_at.strip() if isinstance(finished_at, str) and finished_at.strip() else now
+            _validate_rfc3339_ts(finished_at, "finished_at")
+            if isinstance(finished_at, str) and finished_at.strip()
+            else now
         )
     else:
         finish_ts = None

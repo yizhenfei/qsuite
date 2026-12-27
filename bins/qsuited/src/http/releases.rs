@@ -129,15 +129,20 @@ struct RawHistoryEntry {
     result: String,
 }
 
-const SENSITIVE_KEYS: [&str; 15] = [
+const SENSITIVE_KEYS: [&str; 20] = [
     "session_secret",
+    "session-secret",
     "authorization",
     "private_key",
+    "private-key",
     "auth_token",
+    "auth-token",
     "access_key",
+    "access-key",
     "credential",
     "password",
     "api_key",
+    "api-key",
     "passwd",
     "secret",
     "apikey",
@@ -147,7 +152,7 @@ const SENSITIVE_KEYS: [&str; 15] = [
     "dsn",
 ];
 
-const SENSITIVE_ID_SUBSTRINGS: [&str; 9] = [
+const SENSITIVE_ID_SUBSTRINGS: [&str; 10] = [
     "password",
     "passwd",
     "secret",
@@ -157,6 +162,7 @@ const SENSITIVE_ID_SUBSTRINGS: [&str; 9] = [
     "bearer",
     "private_key",
     "credential",
+    "authorization",
 ];
 
 fn default_deploy_action() -> String {
@@ -303,6 +309,14 @@ fn redact_sensitive_kv(input: &str) -> String {
                     continue;
                 }
                 let mut sep = end;
+                if sep < bytes.len() && matches!(bytes[sep], b'_' | b'-') {
+                    while sep < bytes.len()
+                        && (bytes[sep].is_ascii_alphanumeric()
+                            || matches!(bytes[sep], b'_' | b'-' | b'.'))
+                    {
+                        sep += 1;
+                    }
+                }
                 if sep < bytes.len() && matches!(bytes[sep], b'"' | b'\'') {
                     sep += 1;
                 }
@@ -314,9 +328,28 @@ fn redact_sensitive_kv(input: &str) -> String {
                     while vstart < bytes.len() && matches!(bytes[vstart], b' ' | b'\t') {
                         vstart += 1;
                     }
+                    // Consume optional auth scheme (e.g. `Authorization: Bearer <tok>` / `Basic <cred>`)
+                    // so the credential after the scheme is never left exposed.
+                    let mut vend_start = vstart;
+                    for scheme in ["bearer", "basic", "digest", "token"] {
+                        let s_end = vstart + scheme.len();
+                        if lower_bytes.get(vstart..s_end) == Some(scheme.as_bytes())
+                            && s_end < bytes.len()
+                            && bytes[s_end].is_ascii_whitespace()
+                        {
+                            let mut after_ws = s_end;
+                            while after_ws < bytes.len() && bytes[after_ws].is_ascii_whitespace() {
+                                after_ws += 1;
+                            }
+                            if after_ws < bytes.len() {
+                                vend_start = after_ws;
+                            }
+                            break;
+                        }
+                    }
                     out.push_str(&input[i..vstart]);
                     out.push_str("[REDACTED]");
-                    i = skip_secret_value(bytes, vstart);
+                    i = skip_secret_value(bytes, vend_start);
                     matched_key = true;
                     break;
                 }
@@ -332,29 +365,71 @@ fn redact_sensitive_kv(input: &str) -> String {
     out
 }
 
-fn is_unix_path_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'/' | b'~' | b'+' | b'@' | b'%')
+fn is_path_body_byte(b: u8) -> bool {
+    !b.is_ascii_whitespace()
+        && !matches!(
+            b,
+            b'(' | b')' | b'[' | b']' | b'{' | b'}' | b'"' | b'\'' | b',' | b';' | b'<' | b'>'
+        )
 }
 
 fn redact_unix_paths(input: &str) -> String {
     let bytes = input.as_bytes();
+    let lower = input.to_ascii_lowercase();
+    let lower_bytes = lower.as_bytes();
     let mut out = String::with_capacity(input.len());
     let mut i = 0;
 
     while i < bytes.len() {
+        if matches!(bytes[i], b'"' | b'\'') {
+            let q = bytes[i];
+            let starts_abs = lower_bytes.get(i + 1..i + 8) == Some(b"file://")
+                || (bytes.get(i + 1) == Some(&b'/')
+                    && bytes.get(i + 2).is_some_and(|&b| is_path_body_byte(b)))
+                || (bytes.get(i + 1).is_some_and(|b| b.is_ascii_alphabetic())
+                    && bytes.get(i + 2..i + 4) == Some(b":\\")
+                    && bytes.get(i + 4).is_some_and(|&b| is_path_body_byte(b)));
+            if starts_abs && let Some(rel_end) = bytes[i + 1..].iter().position(|&b| b == q) {
+                out.push(q as char);
+                out.push_str("<path>");
+                out.push(q as char);
+                i = i + 1 + rel_end + 1;
+                continue;
+            }
+        }
         let can_start_path = i == 0
             || bytes[i - 1].is_ascii_whitespace()
             || matches!(
                 bytes[i - 1],
                 b'(' | b'[' | b'{' | b'"' | b'\'' | b'=' | b':' | b',' | b';'
             );
+        if can_start_path && lower_bytes.get(i..i + 7) == Some(b"file://") {
+            out.push_str("<path>");
+            i += 7;
+            while i < bytes.len() && is_path_body_byte(bytes[i]) {
+                i += 1;
+            }
+            continue;
+        }
+        if can_start_path
+            && bytes[i].is_ascii_alphabetic()
+            && bytes.get(i + 1..i + 3) == Some(b":\\")
+            && bytes.get(i + 3).is_some_and(|&b| is_path_body_byte(b))
+        {
+            out.push_str("<path>");
+            i += 3;
+            while i < bytes.len() && is_path_body_byte(bytes[i]) {
+                i += 1;
+            }
+            continue;
+        }
         if bytes[i] == b'/'
             && can_start_path
-            && bytes.get(i + 1).is_some_and(|&b| is_unix_path_byte(b))
+            && bytes.get(i + 1).is_some_and(|&b| is_path_body_byte(b))
         {
             out.push_str("<path>");
             i += 1;
-            while i < bytes.len() && is_unix_path_byte(bytes[i]) {
+            while i < bytes.len() && is_path_body_byte(bytes[i]) {
                 i += 1;
             }
             continue;

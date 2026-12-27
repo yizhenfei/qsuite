@@ -4,9 +4,11 @@
 Collects runtime telemetry over ``ssh -T -o BatchMode=yes <host>`` without
 extracting credentials from the production host. All SQLite queries run in
 strict read-only mode (percent-encoded ``mode=ro`` URI + ``PRAGMA query_only=ON``)
-against ``<compose_dir>/db/qsuite.db`` using O(1)/O(log N) ``light`` probes by
-default (optional ``quick-check-once`` runs ``PRAGMA quick_check`` on round 1 only
-with a dedicated timeout).
+against ``<compose_dir>/db/qsuite.db`` using ``light`` probes by default
+(O(1) header/page/WAL metadata, O(log N) split rowid boundary seeks,
+O(tasks_rows) covering-index status summary, and bounded 5000-row
+``task_events`` tail scan; optional ``quick-check-once`` runs
+``PRAGMA quick_check`` on round 1 only with a dedicated timeout).
 """
 
 from __future__ import annotations
@@ -1934,7 +1936,7 @@ def _add_common_args(parser: argparse.ArgumentParser) -> None:
         "--sqlite-check-mode",
         default=DEFAULT_SQLITE_CHECK_MODE,
         choices=SQLITE_CHECK_MODES,
-        help="SQLite integrity probe mode: light (default, O(1)/O(log N)) or quick-check-once (round 1 only)",
+        help="SQLite integrity probe mode: light (default: O(1) meta, O(log N) rowid seeks, covering-index tasks summary) or quick-check-once (round 1 only)",
     )
     parser.add_argument(
         "--query-timeout-secs",

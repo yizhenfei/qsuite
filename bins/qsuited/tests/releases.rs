@@ -445,7 +445,7 @@ async fn releases_sanitizes_identifiers_results_and_secrets_across_roles() {
                 "total_rounds": 12,
                 "last_verdict": "leaked_verdict_token=1"
             },
-            "summary": "password: \"my \\\"secret\\\"!\" token=tok_123 secret: 'top_sec' api_key=\"k-999\" Bearer abc.def Basic dXNlcjpwYXNz db_password=xyz (/data/qsuite/db/qsuite.db) \"/root/.ssh/id_ed25519\" '/var/log/app.log' 6/12"
+            "summary": "6/12 Authorization: Bearer auth_tok_99 authorization=Basic b64_cred_99 X-Api-Key: xk_888 secret_key=sk_777 password: \"my \\\"secret\\\"!\" token=tok_123 db_password=xyz (/data/qsuite/db/qsuite.db?mode=ro:42) file:///data/qsuite/f.db \"/root/.ssh/my dir/id\" '/var/log/app.log' C:\\Users\\admin\\k.pem"
         })
         .to_string(),
     )
@@ -531,6 +531,10 @@ async fn releases_sanitizes_identifiers_results_and_secrets_across_roles() {
         for leaked in [
             "leaked_rid",
             "evil_action",
+            "auth_tok_99",
+            "b64_cred_99",
+            "xk_888",
+            "sk_777",
             "tok_123",
             "top_sec",
             "k-999",
@@ -541,8 +545,10 @@ async fn releases_sanitizes_identifiers_results_and_secrets_across_roles() {
             "token_leak_build",
             "leaked_verdict",
             "/data/qsuite",
+            "mode=ro",
             "/root/.ssh",
             "/var/log",
+            "C:\\Users",
             "oops",
         ] {
             assert!(
@@ -592,7 +598,7 @@ async fn releases_sanitizes_identifiers_results_and_secrets_across_roles() {
                     "total_rounds": 3,
                     "last_verdict": verdict
                 },
-                "summary": "token=abc /"
+                "summary": "secret: 'top_sec' api_key=\"k-999\" Bearer abc.def Basic dXNlcjpwYXNz /"
             })
             .to_string(),
         )
@@ -612,5 +618,44 @@ async fn releases_sanitizes_identifiers_results_and_secrets_across_roles() {
             body["current_release"]["observation"]["last_verdict"],
             verdict
         );
+        let s2 = body["current_release"]["summary"].as_str().unwrap();
+        for leaked in ["top_sec", "k-999", "abc.def", "dXNlcjpwYXNz"] {
+            assert!(!s2.contains(leaked), "leaked {leaked} in {s2}");
+        }
+    }
+
+    // Invalid timestamps + sensitive authorization identifier in current_release.json -> scrubbed + stale=true
+    fs::write(
+        home.join("current_release.json"),
+        json!({
+            "release_id": "rel-authorization-1",
+            "action": "deploy",
+            "stage": "building",
+            "started_at": "password=leaked_start",
+            "updated_at": "/data/qsuite/bad_ts",
+            "finished_at": "Authorization: Bearer leak_fin"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    for tok in ["ro-tok", "res-tok", "adm-tok"] {
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri("/api/releases")
+            .header(header::AUTHORIZATION, format!("Bearer {tok}"))
+            .body(Body::empty())
+            .unwrap();
+        let resp = router.clone().oneshot(req).await.unwrap();
+        let bytes = to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+        let raw_text = String::from_utf8(bytes.to_vec()).unwrap();
+        let body: Value = serde_json::from_str(&raw_text).unwrap();
+        for leaked in ["authorization", "leaked_start", "/data/qsuite", "leak_fin"] {
+            assert!(!raw_text.contains(leaked), "leaked {leaked} for {tok}");
+        }
+        assert_eq!(body["current_release"]["release_id"], "unknown");
+        assert_eq!(body["current_release"]["started_at"], "");
+        assert_eq!(body["current_release"]["updated_at"], "");
+        assert!(body["current_release"]["finished_at"].is_null());
+        assert_eq!(body["current_release"]["stale"], true);
     }
 }

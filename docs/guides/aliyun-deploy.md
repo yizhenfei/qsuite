@@ -41,7 +41,7 @@
    - 无迁移默认等待 `120s`，含迁移自动放宽至 `1800s`，并可用 `--health-timeout <secs>` 显式覆盖；
    - 轮询前同步检查容器状态，一旦退出或发生重启立即快失败并打印最近 `80` 行日志；等待超过 `30s` 后每 `30s` 打印日志进度尾部；
    - 通过后更新 `.last_deployed_sha`、向 `/data/qsuite/release-history.jsonl` 追加台账记录并执行 OCI Index 安全双仓库 GC（严禁对私有 `qsuite-registry` 执行 `--delete-untagged`）；
-   - 台账记录成功后，自动清理旧的 `pre-release-*.db` 迁移前热备份（默认保留最新 `2` 个，可通过 `DEPLOY_PRE_RELEASE_BACKUP_KEEP` 覆盖），并对生产宿主机 Docker 仅按白名单（`127.0.0.1:5000/qsuite` 与 `127.0.0.1:5000/qsuite-worker`）安全解绑历史旧 SHA 镜像（严格保留 `latest`、当前在线版本、台账解析的上一健康版本、运行中容器 Image ID、基座镜像与 `registry:2`；`--rollback` 绝不清理）并清理过期 Build Cache（`until=24h`、`--keep-storage 2GB`），随后在本机（DevBox）执行 `cargo install --locked --force --path bins/qsuite` 更新最新 `qsuite` CLI（可用 `--skip-local-cli` 跳过；若本机无 `cargo` 则仅告警跳过）；
+   - 台账记录成功后，自动清理旧的 `pre-release-*.db` 迁移前热备份（默认保留最新 `1` 个，可通过 `DEPLOY_PRE_RELEASE_BACKUP_KEEP` 或 `PRE_RELEASE_BACKUP_KEEP` 覆盖，绝不触碰 `daily/` 与 `weekly/`），并对生产宿主机 Docker 仅按白名单（`127.0.0.1:5000/qsuite` 与 `127.0.0.1:5000/qsuite-worker`）安全解绑历史旧 SHA 镜像（严格保留 `latest`、当前在线版本、台账解析的上一健康版本及对应 12/40/64 位等价 SHA 别名与 Image ID、运行中容器 Image ID、基座镜像与 `registry:2`；`--rollback` 绝不清理）并清理过期 Build Cache（`until=24h`、`--keep-storage 2GB`），随后在本机（DevBox）执行 `cargo install --locked --force --path bins/qsuite` 更新最新 `qsuite` CLI（可用 `--skip-local-cli` 跳过；若本机无 `cargo` 则仅告警跳过）；
    - 发布全过程原子刷新 `/data/qsuite/current_release.json`（支持 `--release-id` 与 `--defer-terminal-stage` 供自动观察接管），Web 控制台可在「维护任务 → 全站配置」右侧「运行状态概览」只读查看当前线上短 SHA/协议版本、进行中阶段与最近发布记录。
 3. **常用运维选项**：
    - `--status`：只读查看生产 `/api/health` 版本、台账基线、落后 `origin/main` 的 PR 数、最近 5 条发布记录及是否支持免备份快速回滚；

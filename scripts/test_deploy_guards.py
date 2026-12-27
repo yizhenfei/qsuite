@@ -750,7 +750,7 @@ git() {
     def test_helper_resolve_backup_keep(self) -> None:
         self.assertEqual(
             self.run_helper("resolve-backup-keep", "--value", "").stdout.strip(),
-            "2",
+            "1",
         )
         self.assertEqual(
             self.run_helper("resolve-backup-keep", "--value", "1").stdout.strip(),
@@ -777,6 +777,22 @@ git() {
         )
         self.assertEqual(help_proc.returncode, 0, help_proc.stderr)
         self.assertIn("DEPLOY_PRE_RELEASE_BACKUP_KEEP", help_proc.stdout)
+        self.assertIn("默认: 1", help_proc.stdout)
+
+        # PRE_RELEASE_BACKUP_KEEP fallback env var is also validated and honored
+        env_bad_alias = os.environ.copy()
+        env_bad_alias.pop("DEPLOY_PRE_RELEASE_BACKUP_KEEP", None)
+        env_bad_alias["PRE_RELEASE_BACKUP_KEEP"] = "0"
+        alias_proc = subprocess.run(
+            ["/bin/bash", str(script), "--status"],
+            text=True,
+            capture_output=True,
+            env=env_bad_alias,
+            check=False,
+            timeout=10,
+        )
+        self.assertNotEqual(alias_proc.returncode, 0)
+        self.assertIn("DEPLOY_PRE_RELEASE_BACKUP_KEEP 必须为正整数", alias_proc.stderr)
 
         for bad in ("0", "-2", "abc"):
             with self.subTest(bad=bad):
@@ -974,6 +990,34 @@ git() {
             )
             self.assertEqual(b64_doc["deleted"], ["pre-release-w2.db"])
             self.assertEqual(b64_doc["freed_human"], "1.0 KiB")
+
+            # 6. Default keep=1 prunes down to latest 1 pre-release backup while keeping daily/weekly.
+            keep1_dir = root / "keep1"
+            keep1_dir.mkdir()
+            (keep1_dir / "daily").mkdir()
+            (keep1_dir / "daily" / "d.db").write_bytes(b"d")
+            (keep1_dir / "weekly").mkdir()
+            (keep1_dir / "weekly" / "w.db").write_bytes(b"w")
+            for name, mtime in [
+                ("pre-release-old.db", 10),
+                ("pre-release-mid.db", 20),
+                ("pre-release-latest.db", 30),
+            ]:
+                p = keep1_dir / name
+                p.write_bytes(b"k" * 512)
+                os.utime(p, (mtime, mtime))
+            k1_res = self.run_helper(
+                "prune-pre-release-backups",
+                "--backups-dir",
+                str(keep1_dir),
+            )
+            self.assertEqual(k1_res.returncode, 0, k1_res.stderr)
+            k1_doc = json.loads(k1_res.stdout)
+            self.assertEqual(k1_doc["keep"], 1)
+            self.assertEqual(k1_doc["kept"], ["pre-release-latest.db"])
+            self.assertEqual(k1_doc["deleted"], ["pre-release-mid.db", "pre-release-old.db"])
+            self.assertTrue((keep1_dir / "daily" / "d.db").exists())
+            self.assertTrue((keep1_dir / "weekly" / "w.db").exists())
 
     def test_prune_remote_pre_release_backups_behavior(self) -> None:
         script = SCRIPTS / "deploy-prod.sh"
@@ -1244,6 +1288,156 @@ git() {
         self.assertEqual(doc_fc["prune_refs"], [])
         self.assertEqual(doc_fc["skipped_reason"], "unverified_prev_healthy")
 
+    def test_prev_source_conflict_alias_sha_protection_and_force_redeploy_select_rollback(self) -> None:
+        sha_a = "a" * 64
+        sha_b = "b" * 64
+        sha_c = "c" * 64
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger = Path(tmp) / "release-history.jsonl"
+            health_file = Path(tmp) / "health.json"
+            # Ledger latest succeeded is A, but .last_deployed_sha is B while deploying C -> CONFLICT!
+            ledger.write_text(
+                json.dumps(
+                    {
+                        "deployed_at": "2026-12-27T01:00:00Z",
+                        "action": "deploy",
+                        "target_sha": sha_a,
+                        "short_sha": sha_a[:12],
+                        "build_id": f"{sha_a[:12]}-linux-x86_64",
+                        "prev_sha": None,
+                        "has_migration": False,
+                        "result": "succeeded",
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            res_conflict_last = self.run_helper(
+                "resolve-prev-healthy",
+                "--ledger-file",
+                str(ledger),
+                "--last-sha",
+                sha_b[:12],
+                "--current-short",
+                sha_c[:12],
+                "--current-sha",
+                sha_c,
+            )
+            doc_cl = json.loads(res_conflict_last.stdout)
+            self.assertFalse(doc_cl["reliable"])
+            self.assertEqual(doc_cl["reason"], "prev_source_mismatch_last_deployed_sha")
+
+            # Ledger & .last_deployed_sha say A, but live /api/health says B -> CONFLICT!
+            health_file.write_text(
+                json.dumps({"status": "ok", "build_id": f"{sha_b[:12]}-linux-x86_64"}),
+                encoding="utf-8",
+            )
+            res_conflict_health = self.run_helper(
+                "resolve-prev-healthy",
+                "--ledger-file",
+                str(ledger),
+                "--last-sha",
+                sha_a[:12],
+                "--health-file",
+                str(health_file),
+                "--current-short",
+                sha_c[:12],
+                "--current-sha",
+                sha_c,
+            )
+            doc_ch = json.loads(res_conflict_health.stdout)
+            self.assertFalse(doc_ch["reliable"])
+            self.assertEqual(doc_ch["reason"], "prev_source_mismatch_live_health")
+
+            # Control: all three sources agree on A -> reliable=True, prev_sha=A!
+            health_file.write_text(
+                json.dumps({"status": "ok", "build_id": f"{sha_a[:12]}-linux-x86_64"}),
+                encoding="utf-8",
+            )
+            res_consistent = self.run_helper(
+                "resolve-prev-healthy",
+                "--ledger-file",
+                str(ledger),
+                "--last-sha",
+                sha_a[:12],
+                "--health-file",
+                str(health_file),
+                "--current-short",
+                sha_c[:12],
+                "--current-sha",
+                sha_c,
+            )
+            doc_ok = json.loads(res_consistent.stdout)
+            self.assertTrue(doc_ok["reliable"])
+            self.assertEqual(doc_ok["prev_sha"], sha_a)
+
+        # Protect 12/40/64-char equivalent SHA aliases AND shared Image IDs!
+        alias_lines = "\n".join(
+            [
+                f"127.0.0.1:5000/qsuite\t{sha_c[:12]}\tsha256:img_c",
+                f"127.0.0.1:5000/qsuite\t{sha_c[:40]}\tsha256:img_c_40",
+                f"127.0.0.1:5000/qsuite\t{sha_c}\tsha256:img_c_64",
+                f"127.0.0.1:5000/qsuite\t{sha_b[:12]}\tsha256:img_b",
+                f"127.0.0.1:5000/qsuite\t{sha_b[:40]}\tsha256:img_b_40",
+                f"127.0.0.1:5000/qsuite\t{sha_b}\tsha256:img_b_64",
+                "127.0.0.1:5000/qsuite\t111111111111\tsha256:img_b",  # shares img_b ID!
+                "127.0.0.1:5000/qsuite\t222222222222\tsha256:img_old_real",
+            ]
+        )
+        res_alias = self.run_helper(
+            "select-host-images-to-prune",
+            "--current-sha",
+            sha_c[:12],
+            "--current-full-sha",
+            sha_c,
+            "--prev-sha",
+            sha_b[:12],
+            "--prev-full-sha",
+            sha_b,
+            stdin_text=alias_lines,
+        )
+        self.assertEqual(res_alias.returncode, 0, res_alias.stderr)
+        doc_alias = json.loads(res_alias.stdout)
+        self.assertEqual(doc_alias["prune_refs"], ["127.0.0.1:5000/qsuite:222222222222"])
+        for must_keep in (
+            f"127.0.0.1:5000/qsuite:{sha_c[:12]}",
+            f"127.0.0.1:5000/qsuite:{sha_c[:40]}",
+            f"127.0.0.1:5000/qsuite:{sha_c}",
+            f"127.0.0.1:5000/qsuite:{sha_b[:12]}",
+            f"127.0.0.1:5000/qsuite:{sha_b[:40]}",
+            f"127.0.0.1:5000/qsuite:{sha_b}",
+            "127.0.0.1:5000/qsuite:111111111111",
+        ):
+            self.assertIn(must_keep, doc_alias["kept_refs"])
+
+        # select-rollback succeeds after same-SHA --force-redeploy [B, C(prev=B), C(prev=B)]!
+        def _mk(tsha: str, psha: str | None) -> str:
+            return json.dumps(
+                {
+                    "deployed_at": "2026-12-27T01:00:00Z",
+                    "action": "deploy",
+                    "target_sha": tsha,
+                    "short_sha": tsha[:12],
+                    "build_id": f"{tsha[:12]}-linux-x86_64",
+                    "prev_sha": psha,
+                    "has_migration": False,
+                    "pre_migration_backup": None,
+                    "result": "succeeded",
+                }
+            )
+
+        redeploy_ledger = "\n".join([_mk(sha_b, sha_a), _mk(sha_c, sha_b), _mk(sha_c, sha_b)]) + "\n"
+        rb_res = self.run_helper("select-rollback", stdin_text=redeploy_ledger)
+        self.assertEqual(rb_res.returncode, 0, rb_res.stderr)
+        rb_doc = json.loads(rb_res.stdout)
+        self.assertEqual(rb_doc["current_sha"], sha_c)
+        self.assertEqual(rb_doc["prev_sha"], sha_b)
+
+        # Control: tampered intermediate same-SHA redeploy with mismatched prev_sha STILL exits 4!
+        tampered_ledger = "\n".join([_mk(sha_b, sha_a), _mk(sha_c, sha_a), _mk(sha_c, sha_b)]) + "\n"
+        rb_bad = self.run_helper("select-rollback", stdin_text=tampered_ledger)
+        self.assertEqual(rb_bad.returncode, 4)
+
     def test_prune_remote_host_docker_artifacts_handles_2000_tags_empty_refs_and_failures(self) -> None:
         source = (SCRIPTS / "deploy-prod.sh").read_text(encoding="utf-8")
         func_source = (
@@ -1267,11 +1461,16 @@ git() {
                 'case "$1" in\n'
                 "  ps)\n"
                 '    [[ "${FAKE_PS_FAIL:-0}" -eq 1 ]] && exit 1\n'
+                '    [[ "${FAKE_PS_EMPTY:-0}" -eq 1 ]] && exit 0\n'
                 '    printf "cid1\\ncid2\\ncid3\\n"\n'
                 "    ;;\n"
                 "  inspect)\n"
                 '    [[ "${FAKE_INSPECT_FAIL:-0}" -eq 1 ]] && exit 1\n'
-                '    printf "sha256:run1\\nsha256:run2\\nsha256:run_extra\\n"\n'
+                '    if [[ "${FAKE_INSPECT_SHORT:-0}" -eq 1 ]]; then\n'
+                '      printf "sha256:run1\\nsha256:run2\\n"\n'
+                "    else\n"
+                '      printf "sha256:run1\\nsha256:run2\\nsha256:run_extra\\n"\n'
+                "    fi\n"
                 "    ;;\n"
                 "  images)\n"
                 '    cat "$FAKE_IMAGES_FILE"\n'
@@ -1335,6 +1534,13 @@ git() {
                     '  if [[ "$1" == "bash" ]]; then\n'
                     '    "$@"\n'
                     "  else\n"
+                    '    if [[ "${FAKE_SSH_NON_JSON:-0}" -eq 1 ]]; then\n'
+                    '      printf "Welcome to Aliyun Linux!\\nnot json at all\\n"\n'
+                    "      return 0\n"
+                    "    fi\n"
+                    '    if [[ "${FAKE_SSH_BANNER:-0}" -eq 1 ]]; then\n'
+                    '      printf "Authorized users only!\\n"\n'
+                    "    fi\n"
                     '    /bin/sh -c "$*"\n'
                     "  fi\n"
                     "}\n"
@@ -1387,6 +1593,29 @@ git() {
             self.assertIn("Fail-Closed 跳过宿主机旧镜像与缓存清理", r_ins_fail.stdout)
             self.assertNotIn("rmi ", docker_log.read_text(encoding="utf-8"))
 
+            # 5. docker ps returns empty -> fail-closed skips host image deletion with WARN!
+            images_file.write_text("\n".join(many_lines[:6]) + "\n", encoding="utf-8")
+            r_ps_empty = run_prune({"FAKE_PS_EMPTY": "1"})
+            self.assertEqual(r_ps_empty.returncode, 0, r_ps_empty.stderr)
+            self.assertIn("运行容器镜像列表不完整", r_ps_empty.stdout)
+            self.assertNotIn("rmi ", docker_log.read_text(encoding="utf-8"))
+
+            # 6. docker inspect returns fewer lines than docker ps -> fail-closed skips image rmi!
+            r_ins_short = run_prune({"FAKE_INSPECT_SHORT": "1"})
+            self.assertEqual(r_ins_short.returncode, 0, r_ins_short.stderr)
+            self.assertIn("运行容器镜像列表不完整", r_ins_short.stdout)
+            self.assertNotIn("rmi ", docker_log.read_text(encoding="utf-8"))
+
+            # 7. SSH exits 0 with login banner around JSON -> parses markers cleanly & returns 0!
+            r_banner = run_prune({"FAKE_SSH_BANNER": "1"})
+            self.assertEqual(r_banner.returncode, 0, r_banner.stderr)
+            self.assertIn("宿主机 Docker 安全清理完成", r_banner.stdout)
+
+            # 8. SSH exits 0 with completely non-JSON stdout -> WARN only, exit 0 (NEVER exit 1 / halted)!
+            r_non_json = run_prune({"FAKE_SSH_NON_JSON": "1"})
+            self.assertEqual(r_non_json.returncode, 0, r_non_json.stderr)
+            self.assertIn("WARN: 远端宿主机 Docker 清理返回非 JSON 输出", r_non_json.stdout)
+
     def test_helper_format_current_release_and_deploy_guards(self) -> None:
         res = self.run_helper(
             "format-current-release",
@@ -1403,26 +1632,39 @@ git() {
             "--has-migration",
             "1",
             "--summary",
-            'backup failed (/data/qsuite/backups/pre.db) "/root/.ssh/id" \'/var/log/a\' password: "s3 cr3t" token=abc123 secret:xyz api_key="k9"',
+            'backup failed (/data/qsuite/backups/pre.db?mode=ro:42) file:///data/qsuite/a.db "/root/.ssh/my dir/id" \'/var/log/a\' C:\\Users\\admin\\k.pem Authorization: Bearer tok_auth_1 authorization=Basic dXNlcjpwYXNz db_password="s3 cr3t" secret_key=s_key_1 token=abc123 secret:xyz api_key="k9"',
         )
         self.assertEqual(res.returncode, 0, res.stderr)
         doc = json.loads(res.stdout)
         self.assertEqual(doc["stage"], "halted")
         self.assertIsNotNone(doc["finished_at"])
         self.assertTrue(doc["has_migration"])
-        for forbidden in ("/data/qsuite", "/root/.ssh", "/var/log", "s3 cr3t", "abc123", "xyz", "k9"):
+        for forbidden in (
+            "/data/qsuite",
+            "/root/.ssh",
+            "/var/log",
+            "mode=ro",
+            "C:\\Users",
+            "tok_auth_1",
+            "dXNlcjpwYXNz",
+            "s3 cr3t",
+            "s_key_1",
+            "abc123",
+            "xyz",
+            "k9",
+        ):
             self.assertNotIn(forbidden, doc["summary"])
         self.assertIn("[REDACTED]", doc["summary"])
 
-        # Reject invalid target_build_id
-        res_bad_bid = self.run_helper(
-            "format-current-release",
-            "--stage",
-            "preflight",
-            "--target-build-id",
-            "bad build_id token=123",
-        )
-        self.assertNotEqual(res_bad_bid.returncode, 0)
+        # Reject invalid target_build_id, sensitive identifier, and invalid started_at timestamp
+        for bad_args in (
+            ["--stage", "preflight", "--target-build-id", "bad build_id token=123"],
+            ["--stage", "preflight", "--release-id", "rel-authorization-1"],
+            ["--stage", "preflight", "--started-at", "password=leaked"],
+        ):
+            with self.subTest(bad_args=bad_args):
+                proc = self.run_helper("format-current-release", *bad_args)
+                self.assertNotEqual(proc.returncode, 0)
 
         # CLI guards for new flags in deploy-prod.sh
         script = SCRIPTS / "deploy-prod.sh"

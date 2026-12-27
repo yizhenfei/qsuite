@@ -1804,23 +1804,37 @@ if not sha_conflict_error and latest_succeeded is not None:
                     )
                     if prev_matches and target_matches:
                         # 1. Check the immediately preceding succeeded entry before C!
+                        #    Same-SHA --force-redeploy creates consecutive target_sha==C, prev_sha==B entries;
+                        #    strictly validate each skipped same-SHA redeploy and verify prev_sha matches B.
                         prev_succeeded_idx = -1
                         for idx_prev in range(latest_succeeded_idx - 1, -1, -1):
-                            if entries[idx_prev].get("result") == "succeeded":
-                                prev_succeeded_idx = idx_prev
+                            if entries[idx_prev].get("result") != "succeeded":
+                                continue
+                            pe_cand = entries[idx_prev]
+                            err_cand = validate_entry_shas(pe_cand, f"prior_baseline[{idx_prev}]")
+                            if err_cand:
+                                sha_conflict_error = err_cand
                                 break
-                        if prev_succeeded_idx >= 0:
-                            pe_imm = entries[prev_succeeded_idx]
-                            err_imm = validate_entry_shas(pe_imm, f"prior_baseline[{prev_succeeded_idx}]")
-                            if err_imm:
-                                sha_conflict_error = err_imm
-                            else:
-                                pt_imm = str(pe_imm.get("target_sha") or "").strip()
-                                if pt_imm != ls_psha:
+                            pt_cand = str(pe_cand.get("target_sha") or "").strip()
+                            if pt_cand == ls_tsha:
+                                cand_psha = str(pe_cand.get("prev_sha") or "").strip()
+                                if cand_psha != ls_psha:
                                     sha_conflict_error = (
-                                        f"immediately preceding succeeded entry target_sha ({pt_imm}) "
+                                        f"same-SHA redeploy entry[{idx_prev}] prev_sha ({cand_psha}) "
                                         f"does not match C prev_sha ({ls_psha})"
                                     )
+                                    break
+                                continue
+                            prev_succeeded_idx = idx_prev
+                            break
+                        if not sha_conflict_error and prev_succeeded_idx >= 0:
+                            pe_imm = entries[prev_succeeded_idx]
+                            pt_imm = str(pe_imm.get("target_sha") or "").strip()
+                            if pt_imm != ls_psha:
+                                sha_conflict_error = (
+                                    f"immediately preceding succeeded entry target_sha ({pt_imm}) "
+                                    f"does not match C prev_sha ({ls_psha})"
+                                )
 
                         # 2. Also scan ALL prior succeeded entries matching ls_psha, prev_prefix,
                         #    or sharing the 12-char prefix ls_psha[:12] to prevent tail collisions!

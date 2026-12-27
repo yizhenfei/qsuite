@@ -252,17 +252,33 @@ def select_rollback(
                 f"与锁定的回滚目标 {locked_target[:12]} 不一致",
             )
 
-    # 校验紧邻 C 之前的前序成功基线记录 B（防前条 B 尾部错配或缺失必填字段）
+    # 校验紧邻 C 之前的前序成功基线记录 B（防前条 B 尾部错配或缺失必填字段）。
+    # 同 SHA --force-redeploy 会在台账中产生多条连续的 target_sha==C、prev_sha==B 成功记录：
+    # 逐条严格校验这些同 SHA 重发记录并确认其 prev_sha 一致后，定位其前的上一不同健康版本 B。
     prev_succeeded_idx = -1
     for idx_prev in range(latest_succeeded_idx - 1, -1, -1):
-        if entries[idx_prev].get("result") == "succeeded":
-            prev_succeeded_idx = idx_prev
-            break
+        if entries[idx_prev].get("result") != "succeeded":
+            continue
+        pe_cand = entries[idx_prev]
+        err_cand = _validate_ledger_entry_strict(pe_cand, f"prior_baseline[{idx_prev}]")
+        if err_cand:
+            return 4, None, f"拒绝执行回滚（{err_cand}）"
+        pt_cand = pe_cand["target_sha"].strip()
+        if pt_cand == curr_sha_norm:
+            cand_prev = pe_cand.get("prev_sha")
+            cand_prev_norm = cand_prev.strip() if type(cand_prev) is str else ""
+            if cand_prev_norm != prev_sha_norm:
+                return (
+                    4,
+                    None,
+                    f"拒绝执行回滚：同版本重发记录[{idx_prev}] prev_sha ({cand_prev_norm}) "
+                    f"与当前记录 prev_sha ({prev_sha_norm}) 不一致",
+                )
+            continue
+        prev_succeeded_idx = idx_prev
+        break
     if prev_succeeded_idx >= 0:
         pe_imm = entries[prev_succeeded_idx]
-        err_imm = _validate_ledger_entry_strict(pe_imm, f"prior_baseline[{prev_succeeded_idx}]")
-        if err_imm:
-            return 4, None, f"拒绝执行回滚（{err_imm}）"
         pt_imm = pe_imm["target_sha"].strip()
         if pt_imm != prev_sha_norm:
             return (
@@ -430,7 +446,7 @@ def format_status(
     return "\n".join(lines)
 
 
-DEFAULT_PRE_RELEASE_BACKUP_KEEP = 2
+DEFAULT_PRE_RELEASE_BACKUP_KEEP = 1
 
 
 def resolve_backup_keep(raw: str | None) -> int:
@@ -567,15 +583,73 @@ TERMINAL_RELEASE_STAGES: tuple[str, ...] = (
 RELEASE_STAGES: frozenset[str] = frozenset(ACTIVE_RELEASE_STAGES + TERMINAL_RELEASE_STAGES)
 SAFE_RELEASE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 SAFE_BUILD_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+RFC3339_TS_RE = re.compile(
+    r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$"
+)
+SENSITIVE_ID_SUBSTRINGS: tuple[str, ...] = (
+    "password",
+    "passwd",
+    "secret",
+    "token",
+    "api_key",
+    "apikey",
+    "bearer",
+    "private_key",
+    "credential",
+    "authorization",
+)
 
 _SENSITIVE_KV_RE = re.compile(
-    r"(?i)\b("
+    r"(?i)(?:[A-Za-z0-9_.-]*[_-])?("
     r"password|passwd|pwd|token|secret|api[_-]?key|access[_-]?key|private[_-]?key|"
     r"auth[_-]?token|session[_-]?secret|tushare[_-]?token|authorization|cookie|credential|dsn"
-    r")(\s*[:=]\s*)(?:\"[^\"]*\"|'[^']*'|[^\s,;)\]}]+)"
+    r")(?:[_-][A-Za-z0-9_.-]*)?([\"']?\s*[:=]\s*)(?:(?:Bearer|Basic|Token|Digest)\s+)?"
+    r"(?:\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'|[^\s,;)\]}]+)"
 )
-_AUTH_SCHEME_RE = re.compile(r"(?i)\b(Bearer|Basic)(\s+)[^\s,;)\]}\"']+")
-_ABS_PATH_RE = re.compile(r"(?<![A-Za-z0-9_/:])/(?:[^\s\"'()\[\]{},;<>]+)")
+_AUTH_SCHEME_RE = re.compile(
+    r"(?i)\b(Bearer|Basic)(\s+)(?:\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'|[^\s,;)\]}\"']+)"
+)
+_QUOTED_ABS_PATH_RE = re.compile(r"([\"'])(?:file://|/[A-Za-z0-9._~+@%-]|[A-Za-z]:\\)[^\"']*\1")
+_FILE_URI_RE = re.compile(r"(?i)\bfile://[^\s\"'()\[\]{},;<>]+")
+_ABS_PATH_RE = re.compile(r"(?<![A-Za-z0-9_/])/(?:[^\s\"'()\[\]{},;<>]+)")
+_WIN_PATH_RE = re.compile(r"(?<![A-Za-z0-9_])[A-Za-z]:\\[^\s\"'()\[\]{},;<>]+")
+
+
+def _extract_health_short_sha(raw_health: str) -> str:
+    text = (raw_health or "").strip()
+    if not text:
+        return ""
+    try:
+        doc = json.loads(text)
+    except json.JSONDecodeError:
+        return ""
+    if not isinstance(doc, dict):
+        return ""
+    bid = doc.get("build_id")
+    if not isinstance(bid, str) or not bid.strip():
+        return ""
+    prefix = bid.strip().split("-", 1)[0].lower()
+    if SHA_TAG_RE.fullmatch(prefix):
+        return prefix[:12]
+    return ""
+
+
+def _sha_tag_matches_version(tag: str, short_12: str, full_sha: str = "") -> bool:
+    """Return True if a 12/40/64-char hex SHA tag identifies the same commit."""
+    t = tag.strip().lower()
+    s12 = short_12.strip().lower()[:12]
+    full = full_sha.strip().lower()
+    if not s12 or not SHA_TAG_RE.fullmatch(t):
+        return False
+    if full and FULL_HEX_SHA_RE.fullmatch(full):
+        if len(t) == 12:
+            return t == full[:12]
+        if len(t) == len(full):
+            return t == full
+        if len(t) < len(full):
+            return full.startswith(t)
+        return t.startswith(full)
+    return t.startswith(s12)
 
 
 def resolve_prev_healthy_version(
@@ -584,13 +658,15 @@ def resolve_prev_healthy_version(
     current_short: str,
     *,
     current_sha: str = "",
+    live_health_short: str = "",
 ) -> dict[str, Any]:
     """Resolve the newest distinct succeeded version strictly from full ``target_sha`` or
-    ``.last_deployed_sha`` (NEVER trusting ``short_sha``).
+    ``.last_deployed_sha`` (NEVER trusting ``short_sha``), and verify consistency across
+    ledger, ``.last_deployed_sha``, and live ``/api/health`` build_id.
 
     Returns ``{"prev_sha", "prev_short", "reliable", "reason"}``. When the history is
-    missing, malformed, or cannot reliably prove a distinct previous version, returns
-    ``reliable=False`` so callers fail-closed and skip old-image pruning.
+    missing, malformed, conflicting across sources, or cannot reliably prove a distinct
+    previous version, returns ``reliable=False`` so callers fail-closed and skip old-image pruning.
     """
     curr_short = current_short.strip().lower()
     curr_full = current_sha.strip().lower()
@@ -601,6 +677,28 @@ def resolve_prev_healthy_version(
             "reliable": False,
             "reason": "invalid_current_short",
         }
+    if curr_full and not FULL_HEX_SHA_RE.fullmatch(curr_full):
+        return {
+            "prev_sha": "",
+            "prev_short": "",
+            "reliable": False,
+            "reason": "invalid_current_sha",
+        }
+
+    last_norm = last_deployed_sha.strip().lower()
+    if last_norm and not SHA_TAG_RE.fullmatch(last_norm):
+        return {
+            "prev_sha": "",
+            "prev_short": "",
+            "reliable": False,
+            "reason": "invalid_last_deployed_sha",
+        }
+
+    health_norm = live_health_short.strip().lower()
+    if health_norm:
+        health_norm = health_norm.split("-", 1)[0]
+        if not SHA_TAG_RE.fullmatch(health_norm):
+            health_norm = ""
 
     entries: list[dict[str, Any]] = []
     for raw_line in raw_ledger.splitlines():
@@ -625,12 +723,40 @@ def resolve_prev_healthy_version(
             }
         entries.append(doc)
 
+    def _sources_consistent(
+        expected_live_short: str,
+        expected_live_full: str,
+        *,
+        allow_alt_short: str = "",
+    ) -> str | None:
+        if last_norm:
+            matches_expected = _sha_tag_matches_version(
+                last_norm, expected_live_short, expected_live_full
+            )
+            matches_alt = bool(
+                allow_alt_short
+                and _sha_tag_matches_version(last_norm, allow_alt_short)
+            )
+            if not matches_expected and not matches_alt:
+                return "prev_source_mismatch_last_deployed_sha"
+        if health_norm:
+            matches_expected = _sha_tag_matches_version(
+                health_norm, expected_live_short, expected_live_full
+            )
+            matches_alt = bool(
+                allow_alt_short
+                and _sha_tag_matches_version(health_norm, allow_alt_short)
+            )
+            if not matches_expected and not matches_alt:
+                return "prev_source_mismatch_live_health"
+        return None
+
     succeeded_seen = False
+    latest_succeeded_sha = ""
     same_sha_prev_fallback = ""
     for entry in reversed(entries):
         if entry.get("result") != "succeeded":
             continue
-        succeeded_seen = True
         raw_tsha = entry.get("target_sha")
         if type(raw_tsha) is not str or not FULL_HEX_SHA_RE.fullmatch(raw_tsha.strip()):
             return {
@@ -641,7 +767,27 @@ def resolve_prev_healthy_version(
             }
         tsha = raw_tsha.strip()
         cand_short = tsha[:12]
+        if not succeeded_seen:
+            succeeded_seen = True
+            latest_succeeded_sha = tsha
         if cand_short != curr_short and (not curr_full or tsha != curr_full):
+            # When latest succeeded is distinct from current (normal B->C deploy),
+            # .last_deployed_sha and live /api/health MUST agree with B (fail-closed on conflict).
+            # When latest succeeded equals current (same-SHA --force-redeploy of C),
+            # .last_deployed_sha and live /api/health MUST match C (or B).
+            if latest_succeeded_sha == tsha:
+                conflict = _sources_consistent(cand_short, tsha)
+            else:
+                conflict = _sources_consistent(
+                    curr_short, curr_full, allow_alt_short=cand_short
+                )
+            if conflict:
+                return {
+                    "prev_sha": "",
+                    "prev_short": "",
+                    "reliable": False,
+                    "reason": conflict,
+                }
             return {
                 "prev_sha": tsha,
                 "prev_short": cand_short,
@@ -660,6 +806,16 @@ def resolve_prev_healthy_version(
                 same_sha_prev_fallback = raw_psha.strip()
 
     if same_sha_prev_fallback:
+        conflict = _sources_consistent(
+            curr_short, curr_full, allow_alt_short=same_sha_prev_fallback[:12]
+        )
+        if conflict:
+            return {
+                "prev_sha": "",
+                "prev_short": "",
+                "reliable": False,
+                "reason": conflict,
+            }
         return {
             "prev_sha": same_sha_prev_fallback,
             "prev_short": same_sha_prev_fallback[:12],
@@ -668,11 +824,20 @@ def resolve_prev_healthy_version(
         }
 
     if not succeeded_seen:
-        fallback = last_deployed_sha.strip().lower()
-        if fallback and SHA_TAG_RE.fullmatch(fallback) and fallback[:12] != curr_short:
+        if last_norm and last_norm[:12] != curr_short:
+            last_full = last_norm if FULL_HEX_SHA_RE.fullmatch(last_norm) else ""
+            if health_norm and not _sha_tag_matches_version(
+                health_norm, last_norm[:12], last_full
+            ):
+                return {
+                    "prev_sha": "",
+                    "prev_short": "",
+                    "reliable": False,
+                    "reason": "prev_source_mismatch_live_health",
+                }
             return {
-                "prev_sha": fallback if FULL_HEX_SHA_RE.fullmatch(fallback) else "",
-                "prev_short": fallback[:12],
+                "prev_sha": last_full,
+                "prev_short": last_norm[:12],
                 "reliable": True,
                 "reason": "last_deployed_sha",
             }
@@ -699,7 +864,9 @@ def select_host_images_to_prune(
     image_lines: list[str],
     *,
     current_sha: str,
+    current_full_sha: str = "",
     prev_healthy_short: str = "",
+    prev_full_sha: str = "",
     require_prev_healthy: bool = True,
     target_repos: tuple[str, ...] = DEFAULT_HOST_PRUNE_REPOS,
     protected_image_ids: set[str] | None = None,
@@ -709,43 +876,64 @@ def select_host_images_to_prune(
     Strictly protects:
     - Any repository outside ``target_repos`` (base images, ``registry:2``, unrelated images).
     - Non-SHA custom tags (e.g. ``latest``, ``stable``, ``canary``, ``v1.2.3``).
-    - ``current_sha`` and verified ``prev_healthy_short`` (fail-closed if unverified).
-    - Any image whose ID is in ``protected_image_ids`` (ALL running containers on host).
-    - Dangling ``<none>`` tags (handled separately by ``docker image prune -f``).
+    - All equivalent 12/40/64-char SHA alias tags for ``current`` and verified ``prev``.
+    - Any image whose Image ID matches a running container OR any protected ref (two-pass).
+    - Fail-closed when ``prev`` cannot be reliably verified.
     """
     curr = current_sha.strip().lower()
     if not curr or not SHA_TAG_RE.fullmatch(curr):
         raise ValueError(f"current_sha must be a valid lowercase hex SHA tag, got: {current_sha!r}")
+    curr_full = current_full_sha.strip().lower()
+    if curr_full and not FULL_HEX_SHA_RE.fullmatch(curr_full):
+        raise ValueError(f"current_full_sha must be a valid 40/64 hex SHA, got: {current_full_sha!r}")
+    if not curr_full and FULL_HEX_SHA_RE.fullmatch(curr):
+        curr_full = curr
+    curr_short = curr[:12]
+
     prev = prev_healthy_short.strip().lower()
+    prev_full = prev_full_sha.strip().lower()
     if prev and not SHA_TAG_RE.fullmatch(prev):
         return {
             "prune_refs": [],
             "kept_refs": [],
             "skipped_unmanaged": 0,
-            "protected_tags": ["latest", curr],
+            "protected_tags": ["latest", curr_short],
             "skipped_reason": "invalid_prev_healthy_short",
         }
-    if require_prev_healthy and not prev:
+    if prev_full and not FULL_HEX_SHA_RE.fullmatch(prev_full):
         return {
             "prune_refs": [],
             "kept_refs": [],
             "skipped_unmanaged": 0,
-            "protected_tags": ["latest", curr],
+            "protected_tags": ["latest", curr_short],
+            "skipped_reason": "invalid_prev_full_sha",
+        }
+    if not prev_full and prev and FULL_HEX_SHA_RE.fullmatch(prev):
+        prev_full = prev
+    prev_short = prev[:12] if prev else (prev_full[:12] if prev_full else "")
+    if require_prev_healthy and not prev_short:
+        return {
+            "prune_refs": [],
+            "kept_refs": [],
+            "skipped_unmanaged": 0,
+            "protected_tags": ["latest", curr_short],
             "skipped_reason": "unverified_prev_healthy",
         }
 
     allowed_repos = frozenset(r.strip() for r in target_repos if r.strip())
-    protected_tags = {"latest", curr}
-    if prev:
-        protected_tags.add(prev)
     protected_ids = {pid.strip() for pid in (protected_image_ids or set()) if pid.strip()}
+    protected_tags_summary = {"latest", curr_short}
+    if curr_full:
+        protected_tags_summary.add(curr_full)
+    if prev_short:
+        protected_tags_summary.add(prev_short)
+    if prev_full:
+        protected_tags_summary.add(prev_full)
 
-    prune_refs: list[str] = []
-    kept_refs: list[str] = []
-    seen_prune: set[str] = set()
-    seen_kept: set[str] = set()
+    parsed_rows: list[tuple[str, str, str, bool]] = []
     skipped_unmanaged = 0
 
+    # Pass 1: identify all directly protected refs and expand protected_ids with their Image IDs.
     for raw_line in image_lines:
         line = raw_line.strip()
         if not line:
@@ -759,9 +947,25 @@ def select_host_images_to_prune(
             continue
         if not tag or tag == "<none>":
             continue
-        ref = f"{repo}:{tag}"
         is_sha_tag = bool(SHA_TAG_RE.fullmatch(tag))
-        if (not is_sha_tag) or (tag in protected_tags) or (img_id and img_id in protected_ids):
+        directly_protected = (
+            (not is_sha_tag)
+            or _sha_tag_matches_version(tag, curr_short, curr_full)
+            or (bool(prev_short) and _sha_tag_matches_version(tag, prev_short, prev_full))
+        )
+        if directly_protected and img_id:
+            protected_ids.add(img_id)
+        parsed_rows.append((repo, tag, img_id, directly_protected))
+
+    # Pass 2: protect any ref directly protected OR sharing a protected Image ID.
+    prune_refs: list[str] = []
+    kept_refs: list[str] = []
+    seen_prune: set[str] = set()
+    seen_kept: set[str] = set()
+
+    for repo, tag, img_id, directly_protected in parsed_rows:
+        ref = f"{repo}:{tag}"
+        if directly_protected or (img_id and img_id in protected_ids):
             if ref not in seen_kept:
                 seen_kept.add(ref)
                 kept_refs.append(ref)
@@ -774,7 +978,7 @@ def select_host_images_to_prune(
         "prune_refs": prune_refs,
         "kept_refs": kept_refs,
         "skipped_unmanaged": skipped_unmanaged,
-        "protected_tags": sorted(protected_tags),
+        "protected_tags": sorted(protected_tags_summary),
         "skipped_reason": None,
     }
 
@@ -785,29 +989,58 @@ def _sanitize_summary(raw: str | None) -> str | None:
     text = " ".join(str(raw).split()).strip()
     if not text:
         return None
-    text = _SENSITIVE_KV_RE.sub(r"\1\2[REDACTED]", text)
+    text = _SENSITIVE_KV_RE.sub(lambda m: f"{m.group(0)[:m.start(2) - m.start(0)]}{m.group(2)}[REDACTED]", text)
     text = _AUTH_SCHEME_RE.sub(r"\1\2[REDACTED]", text)
+    text = _QUOTED_ABS_PATH_RE.sub(r"\1<path>\1", text)
+    text = _FILE_URI_RE.sub("<path>", text)
+    text = _WIN_PATH_RE.sub("<path>", text)
     text = _ABS_PATH_RE.sub("<path>", text)
     if len(text) > 240:
         text = text[:237] + "..."
     return text
 
 
+def _contains_sensitive_identifier(val: str) -> bool:
+    lower = val.lower()
+    return any(tok in lower for tok in SENSITIVE_ID_SUBSTRINGS)
+
+
 def validate_release_id(raw: str) -> str:
     val = (raw or "").strip()
-    if not val or ".." in val or not SAFE_RELEASE_ID_RE.fullmatch(val):
+    if (
+        not val
+        or ".." in val
+        or not SAFE_RELEASE_ID_RE.fullmatch(val)
+        or _contains_sensitive_identifier(val)
+    ):
         raise ValueError(
-            f"invalid --release-id (must match {SAFE_RELEASE_ID_RE.pattern} without '..'): {raw!r}"
+            f"invalid --release-id (must match {SAFE_RELEASE_ID_RE.pattern} without '..' or sensitive tokens): {raw!r}"
         )
     return val
 
 
 def validate_build_id(raw: str) -> str:
     val = (raw or "").strip()
-    if not val or ".." in val or not SAFE_BUILD_ID_RE.fullmatch(val):
+    if (
+        not val
+        or ".." in val
+        or not SAFE_BUILD_ID_RE.fullmatch(val)
+        or _contains_sensitive_identifier(val)
+    ):
         raise ValueError(
-            f"invalid build_id (must match {SAFE_BUILD_ID_RE.pattern} without '..'): {raw!r}"
+            f"invalid build_id (must match {SAFE_BUILD_ID_RE.pattern} without '..' or sensitive tokens): {raw!r}"
         )
+    return val
+
+
+def _validate_rfc3339_timestamp(raw: str, name: str) -> str:
+    val = (raw or "").strip()
+    if not val or not RFC3339_TS_RE.fullmatch(val):
+        raise ValueError(f"invalid {name} (must be RFC3339 timestamp): {raw!r}")
+    try:
+        datetime.fromisoformat(val.replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise ValueError(f"invalid {name} (unparseable RFC3339 timestamp): {raw!r}") from exc
     return val
 
 
@@ -841,7 +1074,11 @@ def format_current_release(
     if norm_action not in {"deploy", "rollback"}:
         raise ValueError(f"invalid release action: {action!r}")
     now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    start_ts = started_at.strip() or now
+    start_ts = (
+        _validate_rfc3339_timestamp(started_at, "started_at")
+        if started_at.strip()
+        else now
+    )
     t_sha = _validate_optional_sha(target_sha, "target_sha")
     t_short_explicit = _validate_optional_sha(target_short, "target_short")
     t_short = t_short_explicit[:12] if t_short_explicit else (t_sha[:12] if t_sha else None)
@@ -941,12 +1178,16 @@ def main() -> int:
     p_prev_full = sub.add_parser("resolve-prev-healthy")
     p_prev_full.add_argument("--ledger-file", type=Path, required=True)
     p_prev_full.add_argument("--last-sha", default="")
+    p_prev_full.add_argument("--health-file", type=Path, default=None)
+    p_prev_full.add_argument("--live-health-short", default="")
     p_prev_full.add_argument("--current-short", required=True)
     p_prev_full.add_argument("--current-sha", default="")
 
     p_host_prune = sub.add_parser("select-host-images-to-prune")
     p_host_prune.add_argument("--current-sha", required=True)
+    p_host_prune.add_argument("--current-full-sha", default="")
     p_host_prune.add_argument("--prev-sha", default="")
+    p_host_prune.add_argument("--prev-full-sha", default="")
     p_host_prune.add_argument("--allow-missing-prev", action="store_true")
     p_host_prune.add_argument("--repo", action="append", default=[])
     p_host_prune.add_argument("--protected-image-id", action="append", default=[])
@@ -1039,11 +1280,15 @@ def main() -> int:
 
     if args.cmd == "resolve-prev-healthy":
         raw_ledger = args.ledger_file.read_text(encoding="utf-8") if args.ledger_file.is_file() else ""
+        health_short = args.live_health_short
+        if not health_short and args.health_file is not None and args.health_file.is_file():
+            health_short = _extract_health_short_sha(args.health_file.read_text(encoding="utf-8"))
         res = resolve_prev_healthy_version(
             raw_ledger,
             args.last_sha,
             args.current_short,
             current_sha=args.current_sha,
+            live_health_short=health_short,
         )
         print(json.dumps(res, ensure_ascii=False, separators=(",", ":")))
         return 0
@@ -1054,7 +1299,9 @@ def main() -> int:
             result = select_host_images_to_prune(
                 sys.stdin.read().splitlines(),
                 current_sha=args.current_sha,
+                current_full_sha=args.current_full_sha,
                 prev_healthy_short=args.prev_sha,
+                prev_full_sha=args.prev_full_sha,
                 require_prev_healthy=not args.allow_missing_prev,
                 target_repos=repos,
                 protected_image_ids=set(args.protected_image_id),
