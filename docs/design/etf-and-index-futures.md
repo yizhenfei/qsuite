@@ -82,6 +82,7 @@
 - 新增枚举：`FutureProduct`、`SubPortfolioKind`、`PositionSide`、`PositionEffect`、`Exchange::Cffex`、`SecurityType::IndexFuture`、`Board::IndexFuture`、`FeeType::IndexFuture`、`RejectReason::SubPortfolioMismatch`。
 - `OrderRequest` / `OrderView` 增加 `subportfolio_index`、`position_side`、`position_effect`；提供 `with_subportfolio`、`future_open`、`future_close`、`future_close_today`、`future_close_yesterday`。
 - 新增视图：`SubPortfolioView`、`FutureInfoView`、`FutureBarView`（及 `PreOpenFutureBarView`、`FutureBarOpenView`）、`FuturePositionView`。
+  - **`FuturePositionView::pre_settle` 盘前/盘后语义约定**：`on_before_trading` 与 `on_bar_open` 回调在盘后结算前执行，`FuturePositionView::pre_settle` 与 `last_price` 返回**昨日结算价 $S_{T-1}$**；`on_bar_close` 与 `on_after_trading` 回调在 `settle_eod` 完成当日无负债盯市结转之后执行，`pre_settle` 与 `last_price` 均已原地更新为**当日结算价 $S_T$**（取自 `FutureDailyBar::settle`，若入库缺失结算价则已回退当日 `close`），同时 `today_qty == 0`、`unrealized_pnl == 0`。盘后回调若需读取当日真正的昨日结算价 $S_{T-1}$ 或收盘价 $C_T$，请调用 `ctx.future_bar(symbol)` 读取 `FutureBarView::pre_settle` / `close` / `settle`。
 - 新增 Context 原语：`subportfolios`、`positions_in`、`future_positions`、`future_position`、`future_info`、`dominant_future`、`future_bar`（阶段隔离）、`future_history`、`transfer_cash`、`submit_order_in`、`order_future_target_lots`。
 - `MockContext` 同步实现多子账户与期货阶段掩码，保障 `qsuite strategy check` 离线冒烟。
 

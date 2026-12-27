@@ -1266,3 +1266,247 @@ fn three_pass_executor_rotates_staggered_stocks_and_safe_haven_etf_zero_insuffic
         "expected stock sleeve fill"
     );
 }
+
+#[test]
+fn stock_realized_pnl_closes_nav_across_scale_in_partial_sell_corp_action_and_full_exit() {
+    use qsuite_backtest::DividendTaxMode;
+    use qsuite_backtest_types::BacktestRunInput;
+    use qsuite_core::{ActionKind, CorporateAction};
+    use qsuite_strategy_sdk::{
+        BarCloseContext, BarOpenContext, BaseContext, Money, NoParams, TradingContext,
+    };
+
+    let days = [
+        date("2024-01-02"),
+        date("2024-01-03"),
+        date("2024-01-04"),
+        date("2024-01-05"),
+        date("2024-01-08"),
+    ];
+    let sec = stock(STOCK);
+    let rows = vec![
+        bar(&sec, days[0], "10.00", "10.00"),
+        bar(&sec, days[1], "12.00", "12.00"),
+        // Ex-dividend 0.50/share + 10-for-10 bonus (share_multiplier = 2.0) on day 2
+        bar(&sec, days[2], "5.75", "6.10"),
+        bar(&sec, days[3], "6.50", "6.60"),
+        bar(&sec, days[4], "7.00", "7.00"),
+    ];
+    let tmp = TempDir::new().unwrap();
+    let store = DataStore::new(tmp.path());
+    let calendar = TradingCalendar::new(
+        std::iter::once(CALENDAR_START_DATE)
+            .chain(days.iter().copied())
+            .collect(),
+    )
+    .unwrap();
+    store.publish_trading_calendar(&calendar).unwrap();
+    store
+        .publish_security_info(std::slice::from_ref(&sec))
+        .unwrap();
+    let actions = vec![CorporateAction {
+        security_id: sec.security_id,
+        ex_date: days[2],
+        cash_dividend_per_unit: d("0.50"),
+        share_multiplier: d("2.0"),
+        rights_ratio: Decimal::ZERO,
+        rights_price: Decimal::ZERO,
+        cum_adj_factor: d("2.1"),
+        action_kind: ActionKind::Ordinary,
+    }];
+    store
+        .publish_market_tables(&actions, &BTreeMap::from([(2024, rows)]), true)
+        .unwrap();
+
+    #[derive(Default)]
+    struct ScaleStrategy {
+        seen_fill_views: Vec<(Side, Money)>,
+        day3_equity: Option<Decimal>,
+        day3_upnl: Option<Decimal>,
+    }
+    impl Strategy for ScaleStrategy {
+        type Params = NoParams;
+        fn metadata(&self) -> StrategyMeta {
+            StrategyMeta {
+                name: "stock_pnl_closure".into(),
+                version: "1".into(),
+                description: "test stock realized_pnl closure".into(),
+            }
+        }
+        fn on_bar_open(&mut self, ctx: &mut BarOpenContext<'_>) -> StrategyResult<()> {
+            match ctx.trade_day_index() {
+                0 => {
+                    ctx.submit_order(&market(STOCK, Side::Buy, 200))?;
+                }
+                1 => {
+                    ctx.submit_order(&market(STOCK, Side::Buy, 300))?;
+                }
+                3 => {
+                    // After 2x bonus, holding 1000 shares; partially sell 300.
+                    ctx.submit_order(&market(STOCK, Side::Sell, 300))?;
+                }
+                4 => {
+                    // Close remaining 700 shares.
+                    ctx.submit_order(&market(STOCK, Side::Sell, 700))?;
+                }
+                _ => {}
+            }
+            Ok(())
+        }
+        fn on_bar_close(&mut self, ctx: &mut BarCloseContext<'_>) -> StrategyResult<()> {
+            for f in ctx.today_fills() {
+                self.seen_fill_views.push((f.side, f.realized_pnl));
+            }
+            if ctx.trade_day_index() == 3 {
+                let acc = ctx.account();
+                self.day3_equity = Some(Decimal::new(acc.total_equity.raw(), 4));
+                self.day3_upnl = Some(Decimal::new(acc.unrealized_pnl.raw(), 4));
+            }
+            Ok(())
+        }
+    }
+
+    let mut cfg = config(&days);
+    cfg.initial_cash = d("100000");
+    cfg.commission_rate = d("0.00025");
+    cfg.min_commission = d("5");
+    cfg.transfer_fee_rate = d("0.00001");
+    cfg.slippage_bps = d("10");
+    cfg.stamp_duty = StampDutyMode::Historical;
+    cfg.dividend_tax = DividendTaxMode::Statutory;
+
+    let mut strat = ScaleStrategy::default();
+    let result = BacktestEngine::run(&store, cfg, &mut strat, &BTreeMap::new()).unwrap();
+    assert_eq!(result.fills.len(), 4);
+    assert_eq!(strat.seen_fill_views.len(), 4);
+
+    // Buys emit None (and FillView Money::NONE); Sells emit Some(pnl) matching FillView.
+    for (fill, &(side, view_pnl)) in result.fills.iter().zip(&strat.seen_fill_views) {
+        assert_eq!(fill.side, side);
+        match fill.side {
+            Side::Buy => {
+                assert_eq!(fill.realized_pnl, None);
+                assert!(view_pnl.is_none());
+            }
+            Side::Sell => {
+                let pnl = fill
+                    .realized_pnl
+                    .expect("sell fill must carry realized_pnl");
+                assert!(!view_pnl.is_none());
+                assert_eq!(Decimal::new(view_pnl.raw(), 4), pnl);
+            }
+        }
+    }
+
+    // Intermediate open-position closure on day 3: realized_pnl(day3 sell) + upnl(day3) == Δ NAV(day3).
+    let day3_realized = result.fills[2].realized_pnl.unwrap();
+    assert_eq!(
+        day3_realized + strat.day3_upnl.unwrap(),
+        strat.day3_equity.unwrap() - result.config.initial_cash
+    );
+
+    // Full exit exact closure on day 4: Σ trade.realized_pnl == final_equity - initial_cash.
+    assert!(result.final_positions.is_empty());
+    let sum_realized: Decimal = result.fills.iter().filter_map(|f| f.realized_pnl).sum();
+    assert_eq!(
+        sum_realized,
+        result.metrics.final_equity - result.config.initial_cash
+    );
+
+    // BacktestRunInput preserves None on buys and exact Decimal on sells.
+    let wire = BacktestRunInput::from(&result);
+    assert_eq!(wire.trades.len(), 4);
+    assert_eq!(wire.trades[0].realized_pnl, None);
+    assert_eq!(wire.trades[1].realized_pnl, None);
+    assert_eq!(wire.trades[2].realized_pnl, result.fills[2].realized_pnl);
+    assert_eq!(wire.trades[3].realized_pnl, result.fills[3].realized_pnl);
+
+    // Offline trades.csv includes realized_pnl column (empty on buys, 4dp on sells).
+    let out = tmp.path().join("report_pnl");
+    export_report_dir(&result, &out).unwrap();
+    let csv = fs::read_to_string(out.join("trades.csv")).unwrap();
+    let lines: Vec<&str> = csv.lines().collect();
+    assert_eq!(
+        lines[0],
+        "order_id,trade_date,symbol,side,qty,price,amount,commission,stamp_duty,transfer_fee,slippage_cost,realized_pnl"
+    );
+    assert!(lines[1].ends_with(','));
+    assert!(lines[2].ends_with(','));
+    assert!(lines[3].ends_with(&format!(",{:.4}", result.fills[2].realized_pnl.unwrap())));
+    assert!(lines[4].ends_with(&format!(",{:.4}", result.fills[3].realized_pnl.unwrap())));
+}
+
+#[test]
+fn breakeven_close_emits_some_zero_distinct_from_open_none() {
+    use qsuite_backtest_types::BacktestRunInput;
+    use qsuite_strategy_sdk::{
+        BarCloseContext, BarOpenContext, BaseContext, Money, NoParams, TradingContext,
+    };
+
+    let days = [date("2024-01-02"), date("2024-01-03")];
+    let sec = etf();
+    let rows = vec![
+        bar(&sec, days[0], "4.000", "4.000"),
+        bar(&sec, days[1], "4.000", "4.000"),
+    ];
+    let (tmp, store) = fixture(&days, vec![sec], rows);
+
+    #[derive(Default)]
+    struct BreakevenStrat {
+        views: Vec<(Side, Money)>,
+    }
+    impl Strategy for BreakevenStrat {
+        type Params = NoParams;
+        fn metadata(&self) -> StrategyMeta {
+            StrategyMeta {
+                name: "breakeven".into(),
+                version: "1".into(),
+                description: "breakeven close test".into(),
+            }
+        }
+        fn on_bar_open(&mut self, ctx: &mut BarOpenContext<'_>) -> StrategyResult<()> {
+            match ctx.trade_day_index() {
+                0 => {
+                    ctx.submit_order(&market(ETF, Side::Buy, 100))?;
+                }
+                1 => {
+                    ctx.submit_order(&market(ETF, Side::Sell, 100))?;
+                }
+                _ => {}
+            }
+            Ok(())
+        }
+        fn on_bar_close(&mut self, ctx: &mut BarCloseContext<'_>) -> StrategyResult<()> {
+            for f in ctx.today_fills() {
+                self.views.push((f.side, f.realized_pnl));
+            }
+            Ok(())
+        }
+    }
+
+    let mut cfg = config(&days);
+    cfg.commission_rate = Decimal::ZERO;
+    cfg.min_commission = Decimal::ZERO;
+    cfg.etf_min_commission = Decimal::ZERO;
+    cfg.transfer_fee_rate = Decimal::ZERO;
+    cfg.slippage_bps = Decimal::ZERO;
+    let mut strat = BreakevenStrat::default();
+    let result = BacktestEngine::run(&store, cfg, &mut strat, &BTreeMap::new()).unwrap();
+    assert_eq!(result.fills.len(), 2);
+    assert_eq!(result.fills[0].realized_pnl, None);
+    assert_eq!(result.fills[1].realized_pnl, Some(Decimal::ZERO));
+    assert!(strat.views[0].1.is_none());
+    assert!(!strat.views[1].1.is_none());
+    assert_eq!(strat.views[1].1.raw(), 0);
+
+    let wire = BacktestRunInput::from(&result);
+    assert_eq!(wire.trades[0].realized_pnl, None);
+    assert_eq!(wire.trades[1].realized_pnl, Some(Decimal::ZERO));
+
+    let out = tmp.path().join("breakeven_report");
+    export_report_dir(&result, &out).unwrap();
+    let csv = fs::read_to_string(out.join("trades.csv")).unwrap();
+    let lines: Vec<&str> = csv.lines().collect();
+    assert!(lines[1].ends_with(','));
+    assert!(lines[2].ends_with(",0.0000"));
+}

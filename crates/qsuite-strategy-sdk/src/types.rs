@@ -1253,8 +1253,9 @@ pub fn round_buy_qty(raw_qty: Qty, min_order_qty: Qty, order_qty_step: Qty) -> Q
 }
 
 macro_rules! abi_structs {
-    ($(struct $name:ident { $($(#[$attr:meta])* $field:ident: $ty:ty),+ $(,)? })+) => {
+    ($($(#[$struct_attr:meta])* struct $name:ident { $($(#[$attr:meta])* $field:ident: $ty:ty),+ $(,)? })+) => {
         $(
+            $(#[$struct_attr])*
             #[repr(C)]
             #[derive(Debug, Clone, Copy, PartialEq, Eq)]
             pub struct $name { $($(#[$attr])* pub $field: $ty,)+ }
@@ -1352,11 +1353,43 @@ abi_structs! {
         volume: Qty, amount: Money, open_interest: Qty,
         limit_up: Price, limit_down: Price,
     }
+    /// 中金所金融期货单方向持仓视图（按当日无负债盯市制度维护）。
+    ///
+    /// # 盘前与盘后阶段语义差异
+    ///
+    /// - **`on_before_trading` / `on_bar_open`（盘前与开盘）**：当日尚未执行盘后盯市结算，
+    ///   `pre_settle` 与 `last_price` 均为**昨日结算价 $S_{T-1}$**，`yesterday_qty` 为昨日结转持仓，
+    ///   `today_qty == 0`，`unrealized_pnl == 0`。
+    /// - **`on_bar_close` / `on_after_trading`（收盘与盘后）**：引擎已在回调前完成当日撮合与
+    ///   当日无负债盯市结算（`settle_eod`），因此 `pre_settle` 与 `last_price` 均已原地结转为
+    ///   **当日结算价 $S_T$**（取自 `FutureDailyBar::settle`，若行情源缺失结算价则入库时已回退为当日 `close`），
+    ///   当日新开仓已滚转并入 `yesterday_qty`（`today_qty == 0`），且 `unrealized_pnl == 0`
+    ///   （当日盯市盈亏已结转入 `available_cash` 与 `realized_pnl`）。
+    ///
+    /// > **提示**：若在 `on_bar_close` 或 `on_after_trading` 中需要读取交易日 $T$ 的
+    /// > 真实**昨日结算价 $S_{T-1}$** 或 **当日收盘价 $C_T$**，请直接调用
+    /// > `ctx.future_bar(symbol)` 读取 `FutureBarView::pre_settle` / `close` / `settle`。
     struct FuturePositionView {
         subportfolio_index: u8, symbol: Symbol, side: PositionSide,
-        total_qty: Qty, yesterday_qty: Qty, today_qty: Qty, multiplier: i32,
-        avg_open_price: Price, pre_settle: Price, last_price: Price,
-        notional_value: Money, margin_used: Money, unrealized_pnl: Money,
+        total_qty: Qty,
+        /// 昨仓手数。`on_bar_close` / `on_after_trading` 阶段已包含当日新开仓结转后的全部持仓。
+        yesterday_qty: Qty,
+        /// 今仓手数。盘前/开盘与盘后（`settle_eod` 结转后）均为 `0`。
+        today_qty: Qty,
+        multiplier: i32,
+        /// 全量持仓加权开仓均价（不含开仓手续费，跨日盯市不重置）。
+        avg_open_price: Price,
+        /// 昨仓盯市结算基准价：
+        /// - `on_before_trading` / `on_bar_open` 返回**昨日结算价 $S_{T-1}$**；
+        /// - `on_bar_close` / `on_after_trading` 因已完成当日无负债盯市结算（`settle_eod`），
+        ///   已原地结转为**当日结算价 $S_T$**（即次日盯市基准价；数据源缺 `settle` 时入库已回退为当日 `close`）。
+        /// - 盘后如需读取昨日结算价 $S_{T-1}$，请使用 `let y = ctx.future_bar(symbol).ok_or("missing bar")?.pre_settle;`。
+        pre_settle: Price,
+        /// 最新持仓估值参考价：盘前/开盘为昨日结算价 $S_{T-1}$，盘后（`settle_eod` 后）为当日结算价 $S_T$。
+        last_price: Price,
+        notional_value: Money, margin_used: Money,
+        /// 相对当日盯市基准的未实现盈亏；盘前/开盘与盘后（`settle_eod` 结转后）均为 `0`。
+        unrealized_pnl: Money,
     }
 }
 

@@ -151,7 +151,12 @@ $$P_{\text{adj}}(t; T) = P_{\text{raw}}(t) \times \frac{F(t)}{F(T)}$$
 - Schema v2 新增三张表：
   - `backtest_runs`：保存 `id`、`name`、`strategy_name`、`strategy_version`、`plugin_sha256`、`start_date`、`end_date`、`data_latest_date`、`benchmark`、`initial_cash`、`config_json`、`params_json`、`metrics_json`、`created_at`；
   - `backtest_equity`：保存 `(run_id, trade_date)` 对应的总权益、现金、持仓市值、日收益率、基准净值与回撤；
-  - `backtest_trades`：保存每笔成交明细（`run_id`、`trade_date`、`security_id`、`side`、`qty`、`price`、`amount`、`commission`、`stamp_duty`、`transfer_fee`、`slippage_cost`）。
+  - `backtest_trades`：保存每笔成交明细（`run_id`、`trade_date`、`security_id`、`side`、`qty`、`price`、`amount`、`commission`、`stamp_duty`、`transfer_fee`、`slippage_cost`、`liquidity_role`、`realized_pnl`）。
+    - **`realized_pnl` 净双边费闭合口径**：
+      - 开仓/加仓（股票/ETF 买入、股指期货 `PositionEffect::Open`）固定记为 `NULL`（JSON `null` / CSV 空串），以区别于平仓打平 `0.0000`；
+      - 股票/ETF 卖出记为单笔净双边费实现盈亏 `proceeds - cost_released`（已摊销买入佣金与过户费，并扣减卖出佣金、印花税与过户费）；
+      - 股指期货平仓/减仓记为按全量开仓名义成本与开仓手续费按平仓手数比例摊销后的净双边费累计实现盈亏 `s * (P_exit * qty * multiplier - released_open_notional) - alloc_open_commission - close_commission`（清仓释放精确余量避免舍入尾差，且绝不改变每日盯市资金曲线）；
+      - 对账时**切勿再重复扣减**成交表中的 `commission`、`stamp_duty`、`transfer_fee` 列；无交割/强平/退市/分红碎股时，全平仓直接满足 `Σ trade.realized_pnl == Δ NAV`，未平仓时满足 `Σ trade.realized_pnl + Δ_open_pnl == Δ NAV`。期货到期交割（`FutureDelivery`）、维持保证金强平（`FutureForceClose`）以及股票退市（`Delist`）/分红税/碎股折现另记入结算事件（`SettlementEvent`），不伪造 `order_id = 0` 成交行。
 
 ## 7. `qbacktest` 命令行规范
 
