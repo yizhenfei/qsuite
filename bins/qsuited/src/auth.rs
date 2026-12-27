@@ -414,7 +414,7 @@ pub(crate) fn authorize(
         (
             &Method::POST,
             ["factors", "check"]
-            | ["factors" | "studies" | "strategies"]
+            | ["factors" | "studies" | "strategies" | "mining-arenas"]
             | ["curation", "run"]
             | ["tasks", _, "cancel"]
             | ["mining-arenas", _, "factor-evals"]
@@ -914,6 +914,7 @@ mod tests {
             (Method::PUT, "/factors/f/curation-override"),
             (Method::POST, "/curation/run"),
             (Method::POST, "/studies"),
+            (Method::POST, "/mining-arenas"),
             (Method::PUT, "/studies/t"),
             (Method::POST, "/studies/t/seed"),
             (Method::POST, "/studies/t/seed-runs/r/cancel"),
@@ -1006,6 +1007,8 @@ mod tests {
             "/api/settings/site",
             "/api/settings/mining",
             "/api/autoscaler/settings",
+            "/api/mining-arenas/1",
+            "/api/mining-arenas/1/factors/1",
         ] {
             assert!(authorize(Research, &Method::PUT, path).is_err());
         }
@@ -1772,7 +1775,7 @@ mod tests {
             ("GET", "/jobs/{id}/logs", Uniform(RoleAccess::AdminOnly)),
             // --- mining_arenas.rs ---
             ("GET", "/mining-arenas", Uniform(RoleAccess::ReadAll)),
-            ("POST", "/mining-arenas", Uniform(RoleAccess::AdminOnly)),
+            ("POST", "/mining-arenas", Uniform(RoleAccess::ResearchOnly)),
             (
                 "GET",
                 "/mining-arenas/{target}",

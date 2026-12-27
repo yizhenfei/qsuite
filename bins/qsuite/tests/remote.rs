@@ -2423,6 +2423,48 @@ fn gp_and_mining_arena_rejection_cli_commands() {
         err.as_str().unwrap().contains("mutually exclusive"),
         "{err}"
     );
+
+    // mining-arena --help and create --help document research/admin for create, admin-only for update/archive, and no deletion
+    let help = Command::new(env!("CARGO_BIN_EXE_qsuite"))
+        .args(["mining-arena", "--help"])
+        .output()
+        .unwrap();
+    assert!(help.status.success());
+    let help_text = String::from_utf8(help.stdout).unwrap();
+    assert!(
+        help_text.contains("Create a new mining arena (research / admin)"),
+        "{help_text}"
+    );
+    assert!(
+        help_text.contains(
+            "Update an existing mining arena, including admission gates or status (admin-only)"
+        ),
+        "{help_text}"
+    );
+    assert!(
+        help_text.contains("Archive an existing mining arena (admin-only)"),
+        "{help_text}"
+    );
+    assert!(
+        help_text.contains("PUT /api/mining-arenas/{target}")
+            && help_text.contains("deletion")
+            && help_text.contains("not supported"),
+        "{help_text}"
+    );
+
+    let create_help = Command::new(env!("CARGO_BIN_EXE_qsuite"))
+        .args(["mining-arena", "create", "--help"])
+        .output()
+        .unwrap();
+    assert!(create_help.status.success());
+    let create_help_text = String::from_utf8(create_help.stdout).unwrap();
+    assert!(
+        create_help_text.contains("research")
+            && create_help_text.contains("admin")
+            && create_help_text.contains("PUT /api/mining-arenas/{target}")
+            && create_help_text.contains("arena deletion is not supported"),
+        "{create_help_text}"
+    );
 }
 
 #[test]

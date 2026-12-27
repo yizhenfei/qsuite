@@ -973,6 +973,11 @@ impl Study {
         }
     }
 }
+/// Manage global mining arenas.
+///
+/// Permissions: `create` is available to `research` and `admin`; `update` and `archive`
+/// (both via `PUT /api/mining-arenas/{target}`) are `admin`-only. Mining arena deletion
+/// is not supported (no `DELETE` endpoint or `delete` subcommand).
 #[derive(Subcommand)]
 pub enum MiningArena {
     List {
@@ -984,6 +989,11 @@ pub enum MiningArena {
     Show {
         target: String,
     },
+    /// Create a new mining arena (research / admin).
+    ///
+    /// Available to both `research` and `admin` roles (aligned with `study create`).
+    /// Modifying or archiving an existing arena (`update` / `archive`, via `PUT /api/mining-arenas/{target}`)
+    /// remains `admin`-only; arena deletion is not supported.
     Create {
         #[arg(long)]
         name: String,
@@ -1016,6 +1026,10 @@ pub enum MiningArena {
         #[arg(long, allow_hyphen_values = true)]
         min_rank_autocorr: Option<serde_json::Number>,
     },
+    /// Update an existing mining arena, including admission gates or status (admin-only).
+    ///
+    /// Calls `PUT /api/mining-arenas/{target}` and requires the `admin` role.
+    /// Arena deletion is not supported; use `archive` or `--status archived` instead.
     Update {
         target: String,
         #[arg(long)]
@@ -1059,6 +1073,10 @@ pub enum MiningArena {
         #[arg(long)]
         clear_min_rank_autocorr: bool,
     },
+    /// Archive an existing mining arena (admin-only).
+    ///
+    /// Calls `PUT /api/mining-arenas/{target}` with `{"status": "archived"}` and requires the `admin` role.
+    /// Arena deletion is not supported.
     Archive {
         target: String,
     },

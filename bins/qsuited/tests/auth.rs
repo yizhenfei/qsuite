@@ -566,13 +566,8 @@ async fn generated_tokens_enforce_roles_and_override_cookies() {
     assert_eq!(status, 201, "{range}");
     let rid = range["id"].as_i64().unwrap();
 
-    // Research role is forbidden from mutating mining ranges, mining jobs, range GRU, or range factor status.
+    // Research role is forbidden from mutating existing mining arenas, mining jobs, range GRU, or range factor status.
     for (method, path, body) in [
-        (
-            "POST",
-            "/api/mining-arenas".to_string(),
-            json!({"name": "x"}),
-        ),
         (
             "PUT",
             format!("/api/mining-arenas/{rid}"),
@@ -596,6 +591,7 @@ async fn generated_tokens_enforce_roles_and_override_cookies() {
     ] {
         let (st, err) = bearer_body(&router, method, &path, &research, "", body).await;
         assert_eq!(st, 403, "{method} {path}: {err}");
+        assert_eq!(err["error"]["code"], "forbidden_role");
     }
 
     // Research role IS allowed to create global factors and submit/cancel range factor-evals.
@@ -2817,4 +2813,491 @@ async fn delete_factor_set_and_seed_retry_atomic_under_concurrent_seal() {
         )
         .unwrap();
     assert_eq!(active_seed_count, 2);
+}
+
+#[tokio::test]
+async fn mining_arena_create_rbac_matrix_and_validation_guards() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let password_hash = String::from_utf8(hash(home, "secret").stdout).unwrap();
+    let mut settings = format!(
+        "[paths]\nhome_dir='data'\n[auth]\nusername='admin'\npassword_hash='{}'\n",
+        password_hash.trim()
+    );
+    let mut issue = |args: &[&str]| {
+        let output = generate(home, args);
+        assert!(output.status.success(), "{:?}", output.stderr);
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let (line, snippet) = stdout.split_once("\n\n").unwrap();
+        let token = line.split_whitespace().last().unwrap();
+        settings.push_str(snippet);
+        token.to_owned()
+    };
+    let admin = issue(&["ops", "--role", "admin"]);
+    let research = issue(&["team-rs"]);
+    let reader = issue(&["reader-ro", "--role", "readonly"]);
+    let file = home.join("qsuited.toml");
+    fs::write(&file, settings).unwrap();
+    let cfg = config::load(Some(file.clone())).unwrap().0.auth.unwrap();
+    let mut jobs_cfg = JobsConfig::new(config::resolve(Some(file)).unwrap());
+    jobs_cfg.worker.local_enabled = false;
+    let manager = JobManager::new(jobs_cfg).unwrap();
+    manager.disable_auto_dispatch();
+    let service = AuthService::from_config(cfg, &manager.layout().home_dir).unwrap();
+    let router = build_router_with_auth(manager.clone(), home.join("web"), service);
+
+    let count_arenas = || -> i64 {
+        manager
+            .db_pool()
+            .read()
+            .query_row("SELECT COUNT(*) FROM mining_arenas", [], |row| row.get(0))
+            .unwrap()
+    };
+
+    // 1. Unauthenticated and readonly requests are rejected with 401 / 403 and zero DB writes.
+    let cn_a_payload = json!({
+        "market": "cn_a",
+        "bar_interval": "1d",
+        "fee_bps": 5.0,
+        "name": "rs_cn_a_sector_size_2020_2024",
+        "description": "research created cn_a arena",
+        "universe": "all-stock",
+        "benchmark": "000300.SH",
+        "min_list_days": 60,
+        "neutralize": "sector_size",
+        "exec_price": "open",
+        "start_date": "2020-01-02",
+        "end_date": "2024-12-31",
+        "max_two_sided_turnover": 0.6,
+        "min_margin_bps": 15.0,
+        "min_rank_autocorr_1d": -0.1
+    });
+    let (_, unauth) = call(
+        &router,
+        "POST",
+        "/api/mining-arenas",
+        "",
+        "",
+        cn_a_payload.clone(),
+        401,
+    )
+    .await;
+    assert_eq!(unauth["error"]["code"], "unauthorized");
+
+    let (ro_st, ro_err) = bearer_body(
+        &router,
+        "POST",
+        "/api/mining-arenas",
+        &reader,
+        "",
+        cn_a_payload.clone(),
+    )
+    .await;
+    assert_eq!(ro_st, 403, "{ro_err}");
+    assert_eq!(ro_err["error"]["code"], "forbidden_role");
+    assert_eq!(count_arenas(), 0);
+
+    // 2. Research token creates cn_a arena (sector_size + all admission gates) -> 201 and persisted.
+    let (st, created_cn_a) = bearer_body(
+        &router,
+        "POST",
+        "/api/mining-arenas",
+        &research,
+        "",
+        cn_a_payload,
+    )
+    .await;
+    assert_eq!(st, 201, "{created_cn_a}");
+    let cn_a_id = created_cn_a["id"].as_i64().unwrap();
+    let (st, detail_cn_a) = bearer(
+        &router,
+        "GET",
+        &format!("/api/mining-arenas/{cn_a_id}"),
+        &research,
+        "",
+    )
+    .await;
+    assert_eq!(st, 200, "{detail_cn_a}");
+    assert_eq!(detail_cn_a["arena"]["market"], "cn_a");
+    assert_eq!(
+        detail_cn_a["arena"]["name"],
+        "rs_cn_a_sector_size_2020_2024"
+    );
+    assert_eq!(detail_cn_a["arena"]["neutralize"], "sector_size");
+    assert_eq!(detail_cn_a["arena"]["fee_bps"], 5.0);
+    assert_eq!(detail_cn_a["arena"]["max_two_sided_turnover"], 0.6);
+    assert_eq!(detail_cn_a["arena"]["min_margin_bps"], 15.0);
+    assert_eq!(detail_cn_a["arena"]["min_rank_autocorr_1d"], -0.1);
+    assert_eq!(detail_cn_a["arena"]["start_date"], "2020-01-02");
+    assert_eq!(detail_cn_a["arena"]["end_date"], "2024-12-31");
+    assert_eq!(detail_cn_a["arena"]["status"], "active");
+
+    // 3. Research token creates crypto arena -> 201 and persisted.
+    let (st, created_crypto) = bearer_body(
+        &router,
+        "POST",
+        "/api/mining-arenas",
+        &research,
+        "",
+        json!({
+            "market": "crypto",
+            "bar_interval": "1h",
+            "fee_bps": 5.0,
+            "name": "rs_crypto_btc_2023",
+            "description": "research created crypto arena",
+            "universe": "BTCUSDT-PERP.BINANCE",
+            "benchmark": "BTCUSDT.BINANCE",
+            "min_list_days": 0,
+            "neutralize": "none",
+            "exec_price": "open",
+            "start_date": "2023-01-01",
+            "end_date": "2023-12-31"
+        }),
+    )
+    .await;
+    assert_eq!(st, 201, "{created_crypto}");
+    let crypto_id = created_crypto["id"].as_i64().unwrap();
+    let (st, detail_crypto) = bearer(
+        &router,
+        "GET",
+        &format!("/api/mining-arenas/{crypto_id}"),
+        &research,
+        "",
+    )
+    .await;
+    assert_eq!(st, 200, "{detail_crypto}");
+    assert_eq!(detail_crypto["arena"]["market"], "crypto");
+    assert_eq!(detail_crypto["arena"]["bar_interval"], "1h");
+    assert_eq!(detail_crypto["arena"]["fee_bps"], 5.0);
+    assert_eq!(detail_crypto["arena"]["universe"], "BTCUSDT-PERP.BINANCE");
+    assert_eq!(detail_crypto["arena"]["benchmark"], "BTCUSDT.BINANCE");
+    assert!(detail_crypto["arena"]["max_two_sided_turnover"].is_null());
+    assert!(detail_crypto["arena"]["min_margin_bps"].is_null());
+    assert!(detail_crypto["arena"]["min_rank_autocorr_1d"].is_null());
+    assert_eq!(count_arenas(), 2);
+
+    // 4. Research token invalid payloads are rejected with 400 (or 422 for unknown fields) and zero DB writes.
+    for (label, expected_status, payload) in [
+        (
+            "crypto with cross-sectional max_two_sided_turnover",
+            400,
+            json!({
+                "market": "crypto",
+                "bar_interval": "1h",
+                "fee_bps": 5.0,
+                "name": "bad_crypto_turnover",
+                "universe": "BTCUSDT-PERP.BINANCE",
+                "benchmark": "BTCUSDT.BINANCE",
+                "min_list_days": 0,
+                "neutralize": "none",
+                "exec_price": "open",
+                "start_date": "2023-01-01",
+                "end_date": "2023-12-31",
+                "max_two_sided_turnover": 0.6
+            }),
+        ),
+        (
+            "crypto with min_margin_bps",
+            400,
+            json!({
+                "market": "crypto",
+                "bar_interval": "1h",
+                "fee_bps": 5.0,
+                "name": "bad_crypto_margin",
+                "universe": "BTCUSDT-PERP.BINANCE",
+                "benchmark": "BTCUSDT.BINANCE",
+                "min_list_days": 0,
+                "neutralize": "none",
+                "exec_price": "open",
+                "start_date": "2023-01-01",
+                "end_date": "2023-12-31",
+                "min_margin_bps": 10.0
+            }),
+        ),
+        (
+            "start_date > end_date",
+            400,
+            json!({
+                "market": "cn_a",
+                "name": "bad_date_order",
+                "universe": "all-stock",
+                "benchmark": "000300.SH",
+                "neutralize": "sector_size",
+                "start_date": "2024-12-31",
+                "end_date": "2020-01-02"
+            }),
+        ),
+        (
+            "negative fee_bps",
+            400,
+            json!({
+                "market": "cn_a",
+                "fee_bps": -1.0,
+                "name": "bad_fee_neg",
+                "universe": "all-stock",
+                "benchmark": "000300.SH",
+                "start_date": "2020-01-02",
+                "end_date": "2024-12-31"
+            }),
+        ),
+        (
+            "fee_bps > 500",
+            400,
+            json!({
+                "market": "cn_a",
+                "fee_bps": 500.1,
+                "name": "bad_fee_high",
+                "universe": "all-stock",
+                "benchmark": "000300.SH",
+                "start_date": "2020-01-02",
+                "end_date": "2024-12-31"
+            }),
+        ),
+        (
+            "out-of-range max_two_sided_turnover",
+            400,
+            json!({
+                "market": "cn_a",
+                "name": "bad_turnover",
+                "universe": "all-stock",
+                "benchmark": "000300.SH",
+                "start_date": "2020-01-02",
+                "end_date": "2024-12-31",
+                "max_two_sided_turnover": 2.5
+            }),
+        ),
+        (
+            "out-of-range min_rank_autocorr_1d",
+            400,
+            json!({
+                "market": "cn_a",
+                "name": "bad_autocorr",
+                "universe": "all-stock",
+                "benchmark": "000300.SH",
+                "start_date": "2020-01-02",
+                "end_date": "2024-12-31",
+                "min_rank_autocorr_1d": 1.2
+            }),
+        ),
+        (
+            "unknown field rejected",
+            422,
+            json!({
+                "market": "cn_a",
+                "name": "bad_unknown_field",
+                "universe": "all-stock",
+                "benchmark": "000300.SH",
+                "start_date": "2020-01-02",
+                "end_date": "2024-12-31",
+                "unexpected_extra": true
+            }),
+        ),
+    ] {
+        let (st, err) = bearer_body(
+            &router,
+            "POST",
+            "/api/mining-arenas",
+            &research,
+            "",
+            payload,
+        )
+        .await;
+        assert_eq!(st, expected_status, "{label}: {err}");
+    }
+    assert_eq!(count_arenas(), 2, "invalid requests must insert zero rows");
+
+    // 5. Research token cannot mutate/archive/delete existing arenas (all 403 forbidden_role, zero DB changes).
+    let before_detail = bearer(
+        &router,
+        "GET",
+        &format!("/api/mining-arenas/{cn_a_id}"),
+        &admin,
+        "",
+    )
+    .await
+    .1;
+    for (method, path, payload) in [
+        (
+            "PUT",
+            format!("/api/mining-arenas/{cn_a_id}"),
+            json!({"name": "renamed_by_research"}),
+        ),
+        (
+            "PUT",
+            format!("/api/mining-arenas/{cn_a_id}"),
+            json!({"max_two_sided_turnover": 1.5, "min_margin_bps": 1.0, "min_rank_autocorr_1d": -0.9}),
+        ),
+        (
+            "PUT",
+            format!("/api/mining-arenas/{cn_a_id}"),
+            json!({"status": "archived"}),
+        ),
+        (
+            "PUT",
+            format!("/api/mining-arenas/{cn_a_id}"),
+            json!({"status": "active"}),
+        ),
+        (
+            "POST",
+            format!("/api/mining-arenas/{cn_a_id}/archive"),
+            json!({}),
+        ),
+        (
+            "POST",
+            format!("/api/mining-arenas/{cn_a_id}/unarchive"),
+            json!({}),
+        ),
+        ("DELETE", format!("/api/mining-arenas/{cn_a_id}"), json!({})),
+        (
+            "PUT",
+            format!("/api/mining-arenas/{cn_a_id}/factors/1"),
+            json!({"status": "rejected"}),
+        ),
+    ] {
+        for (role_name, tok) in [("Research", &research), ("ReadOnly", &reader)] {
+            let (st, err) = bearer_body(&router, method, &path, tok, "", payload.clone()).await;
+            assert_eq!(st, 403, "{role_name} {method} {path}: {err}");
+            assert_eq!(err["error"]["code"], "forbidden_role");
+        }
+    }
+    let after_detail = bearer(
+        &router,
+        "GET",
+        &format!("/api/mining-arenas/{cn_a_id}"),
+        &admin,
+        "",
+    )
+    .await
+    .1;
+    assert_eq!(
+        before_detail["arena"], after_detail["arena"],
+        "denied PUT/archive/DELETE must leave arena completely unchanged"
+    );
+
+    // 6. High-privilege endpoints (llm-proposals approve/reject, study advance, POST /api/jobs, arena gru-runs)
+    // remain strictly 403 forbidden_role for research.
+    let (st, proposal) = bearer_body(
+        &router,
+        "POST",
+        &format!("/api/mining-arenas/{cn_a_id}/llm-proposals"),
+        &research,
+        "",
+        json!({"topic": "低换手基本面因子"}),
+    )
+    .await;
+    assert_eq!(st, 201, "{proposal}");
+    let proposal_id = proposal["id"].as_i64().unwrap();
+
+    let (st, study) = bearer_body(
+        &router,
+        "POST",
+        "/api/studies",
+        &research,
+        "",
+        json!({
+            "name": "rs_rbac_study",
+            "universe": "000300.SH",
+            "neutralize": "sector",
+            "segments": [
+                {"name": "train", "start_date": "2024-01-02", "end_date": "2024-06-28"},
+                {"name": "holdout", "start_date": "2024-07-01", "end_date": "2024-12-31"}
+            ],
+            "phases": [
+                {"phase_kind": "factor_screening", "segment_seq": 1},
+                {"phase_kind": "holdout_audit", "segment_seq": 2}
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(st, 201, "{study}");
+    let study_id = study["id"].as_i64().unwrap();
+
+    for (method, path, payload) in [
+        (
+            "POST",
+            format!("/api/llm-proposals/{proposal_id}/approve"),
+            json!({}),
+        ),
+        (
+            "POST",
+            format!("/api/llm-proposals/{proposal_id}/reject"),
+            json!({"review_note": "nope"}),
+        ),
+        (
+            "POST",
+            format!("/api/studies/{study_id}/advance"),
+            json!({}),
+        ),
+        (
+            "POST",
+            "/api/jobs".to_string(),
+            json!({"mining_arena_id": cn_a_id, "model_id": 1, "config_toml": "[llm]"}),
+        ),
+        (
+            "POST",
+            format!("/api/mining-arenas/{cn_a_id}/gru-runs"),
+            json!({"mode": "train"}),
+        ),
+        (
+            "POST",
+            format!("/api/mining-arenas/{cn_a_id}/gru-runs/1/cancel"),
+            json!({}),
+        ),
+    ] {
+        let (st, err) = bearer_body(&router, method, &path, &research, "", payload).await;
+        assert_eq!(st, 403, "Research {method} {path}: {err}");
+        assert_eq!(err["error"]["code"], "forbidden_role");
+    }
+    let (st, prop_after) = bearer(
+        &router,
+        "GET",
+        &format!("/api/llm-proposals/{proposal_id}"),
+        &research,
+        "",
+    )
+    .await;
+    assert_eq!(st, 200);
+    assert_eq!(prop_after["status"], "pending");
+
+    // 7. Admin token can both create (POST) and update/archive (PUT) arenas normally.
+    let (st, admin_arena) = bearer_body(
+        &router,
+        "POST",
+        "/api/mining-arenas",
+        &admin,
+        "",
+        json!({
+            "market": "cn_a",
+            "name": "admin_created_arena",
+            "universe": "all-stock",
+            "benchmark": "000300.SH",
+            "neutralize": "sector_size",
+            "start_date": "2020-01-02",
+            "end_date": "2024-12-31",
+            "max_two_sided_turnover": 0.8
+        }),
+    )
+    .await;
+    assert_eq!(st, 201, "{admin_arena}");
+    let admin_aid = admin_arena["id"].as_i64().unwrap();
+
+    let (st, updated_arena) = bearer_body(
+        &router,
+        "PUT",
+        &format!("/api/mining-arenas/{admin_aid}"),
+        &admin,
+        "",
+        json!({
+            "name": "admin_renamed_arena",
+            "max_two_sided_turnover": 0.5,
+            "min_margin_bps": 12.0,
+            "status": "archived"
+        }),
+    )
+    .await;
+    assert_eq!(st, 200, "{updated_arena}");
+    assert_eq!(updated_arena["arena"]["name"], "admin_renamed_arena");
+    assert_eq!(updated_arena["arena"]["max_two_sided_turnover"], 0.5);
+    assert_eq!(updated_arena["arena"]["min_margin_bps"], 12.0);
+    assert_eq!(updated_arena["arena"]["status"], "archived");
 }
