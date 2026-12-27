@@ -225,7 +225,28 @@ async fn provider_requires_approval_http_e2e_and_rbac_boundaries() {
     assert_eq!(st, StatusCode::CREATED);
     assert_eq!(p_auto["status"], "approved");
     assert_eq!(p_auto["reviewer_subject"], "auto");
+    assert_eq!(p_auto["review_note"], "auto-approved");
     assert_eq!(p_auto["approved_model_id"], codex_model_id);
+    let auto_proposal_id = p_auto["id"].as_i64().unwrap();
+    for token in ["research-a", "readonly-key", "admin-key"] {
+        let (st, shown) = send(
+            &router,
+            Method::GET,
+            &format!("/api/llm-proposals/{auto_proposal_id}"),
+            token,
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let note = shown["review_note"].as_str().unwrap_or_default();
+        assert_eq!(note, "auto-approved");
+        for forbidden in ["codex", "deepseek", "provider", "requires_approval"] {
+            assert!(
+                !note.contains(forbidden),
+                "review_note for {token} must not expose {forbidden}: {note}"
+            );
+        }
+    }
     let auto_job_id = p_auto["job_id"].as_i64().unwrap();
     assert_eq!(p_auto["task_id"], auto_job_id.to_string());
 

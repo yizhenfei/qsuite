@@ -259,12 +259,17 @@ fn auto_approval_is_purely_config_driven_and_rolls_back_atomically() {
     assert_eq!(auto_p.approved_model_id, Some(codex_model.id));
     assert_eq!(auto_p.reviewer_subject.as_deref(), Some("auto"));
     assert!(auto_p.reviewed_at.is_some());
-    assert!(
-        auto_p
-            .review_note
-            .as_deref()
-            .is_some_and(|n| n.contains("codex") && n.contains("requires_approval=false"))
-    );
+    assert_eq!(auto_p.review_note.as_deref(), Some("auto-approved"));
+    for leak in ["codex", "provider", "requires_approval", "openai_compat"] {
+        assert!(
+            !auto_p
+                .review_note
+                .as_deref()
+                .unwrap_or_default()
+                .contains(leak),
+            "auto-approved review_note must not leak internal provider metadata ({leak})"
+        );
+    }
     let auto_job_id = auto_p.job_id.expect("auto-approved proposal creates job");
     assert_eq!(
         auto_p.task_id.as_deref(),

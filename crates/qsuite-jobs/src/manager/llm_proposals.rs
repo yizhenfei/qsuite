@@ -868,10 +868,6 @@ impl JobManager {
                 && let (Some(model), Some(provider)) =
                     (resolved_model.as_ref(), resolved_provider.as_ref())
             {
-                let note = format!(
-                    "auto-approved (provider {} requires_approval=false)",
-                    provider.id
-                );
                 let approved = launch_proposal_in(
                     tx,
                     LaunchProposalCtx {
@@ -883,7 +879,7 @@ impl JobManager {
                         row: &row,
                         approve: &ApproveLlmMiningProposalInput::default(),
                         reviewer_subject: "auto",
-                        review_note: Some(&note),
+                        review_note: Some("auto-approved"),
                     },
                 )?;
                 Ok((approved, true))

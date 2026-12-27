@@ -698,12 +698,15 @@ impl Tasks {
                 {
                     Ok(done.clone())
                 } else {
+                    let is_mining_job_detail = done["kind"].as_str() == Some("mining")
+                        && api_path == format!("jobs/{task_id}");
                     match c.get(api_path) {
                         Ok(detail) => Ok(detail),
                         Err(err)
-                            if err
-                                .downcast_ref::<crate::client::HttpError>()
-                                .is_some_and(|e| e.status == 403) =>
+                            if is_mining_job_detail
+                                && err
+                                    .downcast_ref::<crate::client::HttpError>()
+                                    .is_some_and(|e| e.status == 403) =>
                         {
                             Ok(done.clone())
                         }
