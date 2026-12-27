@@ -205,7 +205,7 @@ fn register(
                 |r| r.get(0),
             )
             .optional()?
-        && !matches!(reusable_result, Ok(Some((id, true))) if id == existing_id)
+        && !matches!(reusable_result, Ok(Some((id, _))) if id == existing_id)
     {
         return Err(FactorServiceError::DuplicateName {
             existing_id,
