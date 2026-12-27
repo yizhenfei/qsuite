@@ -2563,19 +2563,44 @@ impl<'a> MineOrchestrator<'a> {
                     } else {
                         (None, None)
                     };
+                    let run_ic_horizon = session.eval.as_ref().map(|e| e.ic_horizon as u32);
                     let mut replaced_expr = false;
                     let (outcome, detail, feedback_outcome, accepted) =
                         if raw_fp_ref.is_some() && fp_sha_ref.is_some() {
                             let id = factor_id.expect("accepted factor persisted");
-                            let accepted = MiningArenaService::finalize_factor_status_in(
-                                tx,
-                                session.mining_arena_id,
-                                id,
-                                MiningArenaFactorStatus::Accepted,
-                                None,
-                                proposed_name,
-                            )?;
-                            if let Some((old, _)) = conflict {
+                            let can_update_member = session.enforce_arena_ic_horizon
+                                || FactorService::get_factor_in_arena_for_horizon_in(
+                                    tx,
+                                    session.mining_arena_id,
+                                    id,
+                                    run_ic_horizon,
+                                )?
+                                .is_some();
+                            let accepted = if can_update_member {
+                                MiningArenaService::finalize_factor_status_in(
+                                    tx,
+                                    session.mining_arena_id,
+                                    id,
+                                    MiningArenaFactorStatus::Accepted,
+                                    None,
+                                    proposed_name,
+                                )?
+                            } else {
+                                FactorService::get_factor_in_arena_in(
+                                    tx,
+                                    session.mining_arena_id,
+                                    &id.to_string(),
+                                )?
+                            };
+                            if let Some((old, _)) = conflict
+                                && (session.enforce_arena_ic_horizon
+                                    || FactorService::is_factor_accepted_in_arena_for_horizon(
+                                        tx,
+                                        session.mining_arena_id,
+                                        old,
+                                        run_ic_horizon,
+                                    )?)
+                            {
                                 MiningArenaService::update_factor_status_in(
                                     tx,
                                     session.mining_arena_id,
@@ -2594,7 +2619,16 @@ impl<'a> MineOrchestrator<'a> {
                                 Some(Box::new(accepted)),
                             )
                         } else if let Some((old, corr)) = conflict {
-                            if let Some(id) = factor_id {
+                            if let Some(id) = factor_id
+                                && (session.enforce_arena_ic_horizon
+                                    || FactorService::get_factor_in_arena_for_horizon_in(
+                                        tx,
+                                        session.mining_arena_id,
+                                        id,
+                                        run_ic_horizon,
+                                    )?
+                                    .is_some())
+                            {
                                 MiningArenaService::finalize_factor_status_in(
                                     tx,
                                     session.mining_arena_id,
@@ -2613,7 +2647,16 @@ impl<'a> MineOrchestrator<'a> {
                                 None,
                             )
                         } else {
-                            if let Some(id) = factor_id {
+                            if let Some(id) = factor_id
+                                && (session.enforce_arena_ic_horizon
+                                    || FactorService::get_factor_in_arena_for_horizon_in(
+                                        tx,
+                                        session.mining_arena_id,
+                                        id,
+                                        run_ic_horizon,
+                                    )?
+                                    .is_some())
+                            {
                                 MiningArenaService::finalize_factor_status_in(
                                     tx,
                                     session.mining_arena_id,

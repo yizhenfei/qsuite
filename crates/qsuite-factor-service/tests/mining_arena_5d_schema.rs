@@ -1,10 +1,12 @@
 use qsuite_core::{MarketDomain, TradeDate};
 use qsuite_factor::compile_expr;
 use qsuite_factor_service::{
-    ArenaRejectReason, ArenaRejectionOrigin, CreateFactorCmd, CreateMiningArenaInput,
-    DuplicatePolicy, EvalReportPayload, FactorCreateOrigin, FactorDefinition, FactorService,
-    FactorServiceError, MinedFactorSource, MiningArenaFactorStatus, PreparedRawFingerprint,
-    SaveArenaRejectionCmd, SaveMinedFactorCmd, UpdateMiningArenaInput, migrate_factor_schema,
+    ArenaRejectReason, ArenaRejectionOrigin, ArenaRejectionQuery, CreateFactorCmd,
+    CreateGruFactorInput, CreateMiningArenaInput, DuplicatePolicy, EvalReportPayload,
+    FactorCreateOrigin, FactorDefinition, FactorService, FactorServiceError, FactorSource,
+    FactorStatus, LineageVisibility, MinedFactorSource, MiningArenaFactorStatus,
+    PreparedRawFingerprint, SaveArenaRejectionCmd, SaveMinedFactorCmd, UpdateMiningArenaInput,
+    migrate_factor_schema,
 };
 use qsuite_factor_types::{
     eval::{
@@ -1299,8 +1301,8 @@ fn v37_to_v38_to_v39_sequential_upgrade_preserves_job_id_and_ic_horizon_columns_
     );
     drop(conn38);
 
-    // 4. Re-writing the same rejection on v39 preserves job_id AND sets ic_horizon cleanly;
-    //    a subsequent same-horizon write preserves original job_id without clobbering.
+    // 4. Cross-horizon rejection rewrite on v39 MUST preserve existing non-null job_id (42)
+    //    while updating ic_horizon to 1, so filtering list_arena_rejections by original job_id=42 still hits!
     let svc = FactorService::open_pool_default(&db_path).unwrap();
     let cid = svc
         .write_tx(|tx| {
@@ -1322,7 +1324,7 @@ fn v37_to_v38_to_v39_sequential_upgrade_preserves_job_id_and_ic_horizon_columns_
         .unwrap();
     assert_eq!(cid, 901);
 
-    // Second same-horizon rejection with a different job_id (88) must NOT clobber job_id=77.
+    // Second same-horizon rejection with a different job_id (88) must also preserve job_id=42 & original reason.
     svc.write_tx(|tx| {
         FactorService::save_rejected_candidate_for_horizon_in(
             tx,
@@ -1345,12 +1347,300 @@ fn v37_to_v38_to_v39_sequential_upgrade_preserves_job_id_and_ic_horizon_columns_
     let (stored_job_id, stored_horizon, stored_reason): (Option<i64>, Option<i64>, String) =
         check_conn
             .query_row(
-            "SELECT job_id, ic_horizon, reason FROM mining_arena_rejections WHERE arena_id = 9 AND candidate_id = 901",
-            [],
+                "SELECT job_id, ic_horizon, reason FROM mining_arena_rejections WHERE arena_id = 9 AND candidate_id = 901",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+    assert_eq!(
+        stored_job_id,
+        Some(42),
+        "existing non-null job_id on NULL-horizon rejection must not be overwritten by 1d rewrite"
+    );
+    assert_eq!(stored_horizon, Some(1));
+    assert_eq!(stored_reason, "quality_failed");
+
+    let by_orig_job = svc
+        .list_arena_rejections(
+            "9",
+            &ArenaRejectionQuery {
+                job_id: Some(42),
+                lineage_visibility: LineageVisibility::All,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(by_orig_job.total, 1);
+    assert_eq!(by_orig_job.items[0].candidate_id, 901);
+    assert_eq!(by_orig_job.items[0].job_id, Some(42));
+
+    // Also test 5d rejection with non-null job_id=55 rewritten by 1d rejection with job_id=66.
+    let rej_5d_checked =
+        compile_expr(MarketDomain::CnA, "[steps]\noutput = 'ts_mean(high, 5)'").unwrap();
+    let cid_5d = svc
+        .write_tx(|tx| {
+            FactorService::save_rejected_candidate_for_horizon_in(
+                tx,
+                SaveArenaRejectionCmd {
+                    arena_id: 9,
+                    job_id: Some(55),
+                    checked: &rej_5d_checked,
+                    origin: ArenaRejectionOrigin::Llm,
+                    source_model: Some("m"),
+                    hypothesis: None,
+                    reason: ArenaRejectReason::QualityFailed,
+                    summary_json: "{}",
+                },
+                Some(5),
+            )
+        })
+        .unwrap();
+    svc.write_tx(|tx| {
+        FactorService::save_rejected_candidate_for_horizon_in(
+            tx,
+            SaveArenaRejectionCmd {
+                arena_id: 9,
+                job_id: Some(66),
+                checked: &rej_5d_checked,
+                origin: ArenaRejectionOrigin::Llm,
+                source_model: Some("m"),
+                hypothesis: None,
+                reason: ArenaRejectReason::TooCorrelated,
+                summary_json: "{}",
+            },
+            Some(1),
+        )
+    })
+    .unwrap();
+    let by_5d_job = svc
+        .list_arena_rejections(
+            "9",
+            &ArenaRejectionQuery {
+                job_id: Some(55),
+                lineage_visibility: LineageVisibility::All,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(by_5d_job.total, 1);
+    assert_eq!(by_5d_job.items[0].candidate_id, cid_5d);
+    assert_eq!(by_5d_job.items[0].job_id, Some(55));
+}
+
+#[test]
+fn late_5d_member_write_never_overwrites_primary_1d_member_and_gru_cross_horizon_reeval_succeeds() {
+    let dir = TempDir::new("late-5d-and-gru-reeval");
+    let db_path = dir.0.join("factor.db");
+    let svc = FactorService::open_pool_default(&db_path).unwrap();
+    let arena = svc
+        .create_mining_arena(CreateMiningArenaInput {
+            market: "cn_a",
+            bar_interval: "1d",
+            fee_bps: 15.0,
+            name: "primary_1d_arena",
+            universe: "all-stock",
+            benchmark: "000300.SH",
+            min_list_days: 60,
+            neutralize: "sector",
+            exec_price: "open",
+            start_date: "2019-01-02",
+            end_date: "2022-12-30",
+            ic_horizon: Some(1),
+            ..Default::default()
+        })
+        .unwrap();
+
+    // Part A (Blocker 2): 1d Accepted member MUST NOT be re-bound to 5d or flipped to Rejected by late 5d write.
+    let f_acc = compile_expr(MarketDomain::CnA, "[steps]\noutput = 'ts_mean(close, 12)'").unwrap();
+    let rep_1d = sample_report(&f_acc.expr_hash, "2019-01-02", "2022-12-30", 1, 0.025, 1.8);
+    let saved_1d = svc
+        .save_mined_factor(SaveMinedFactorCmd {
+            arena_id: arena.id,
+            job_id: Some(101),
+            factor: CreateFactorCmd {
+                market: MarketDomain::CnA,
+                name: Some("f_primary_1d"),
+                description: None,
+                definition: FactorDefinition::Expr {
+                    checked: &f_acc,
+                    parents: &[],
+                },
+                origin: FactorCreateOrigin::Mined {
+                    arena_id: arena.id,
+                    source: MinedFactorSource::Llm,
+                    source_model: Some("m"),
+                },
+                on_duplicate: DuplicatePolicy::ReuseOriented,
+            },
+            eval: EvalReportPayload::CrossSectional(&rep_1d),
+            fingerprint: None,
+            status: MiningArenaFactorStatus::Accepted,
+            status_note: Some("accepted on 1d"),
+        })
+        .unwrap();
+
+    let rep_5d = sample_report(&f_acc.expr_hash, "2019-01-02", "2022-12-30", 5, 0.005, 0.3);
+    let late_5d = svc
+        .write_tx(|tx| {
+            FactorService::save_mined_factor_with_horizon_check_in(
+                tx,
+                SaveMinedFactorCmd {
+                    arena_id: arena.id,
+                    job_id: Some(202),
+                    factor: CreateFactorCmd {
+                        market: MarketDomain::CnA,
+                        name: None,
+                        description: None,
+                        definition: FactorDefinition::Expr {
+                            checked: &f_acc,
+                            parents: &[],
+                        },
+                        origin: FactorCreateOrigin::Mined {
+                            arena_id: arena.id,
+                            source: MinedFactorSource::Llm,
+                            source_model: Some("m"),
+                        },
+                        on_duplicate: DuplicatePolicy::ReuseOrientedKeepWatermark,
+                    },
+                    eval: EvalReportPayload::CrossSectional(&rep_5d),
+                    fingerprint: None,
+                    status: MiningArenaFactorStatus::Rejected,
+                    status_note: Some("late 5d rejected"),
+                },
+                false,
+            )
+        })
+        .unwrap();
+    assert_ne!(
+        late_5d.eval_id, saved_1d.eval_id,
+        "5d eval is still archived"
+    );
+
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    let (bound_eval_id, bound_status, bound_job_id): (i64, String, Option<i64>) = conn
+        .query_row(
+            "SELECT eval_id, status, job_id FROM mining_arena_factors WHERE arena_id = ?1 AND factor_id = ?2",
+            rusqlite::params![arena.id, saved_1d.factor.id],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .unwrap();
-    assert_eq!(stored_job_id, Some(77));
-    assert_eq!(stored_horizon, Some(1));
-    assert_eq!(stored_reason, "quality_failed");
+    assert_eq!(bound_eval_id, saved_1d.eval_id, "must keep 1d eval_id");
+    assert_eq!(bound_status, "accepted", "must keep 1d accepted status");
+    assert_eq!(bound_job_id, Some(101), "must keep 1d job_id");
+
+    // Part B (Blocker 3): GRU cross-horizon re-eval at 1d over legacy 5d factor with same spec_hash succeeds!
+    let spec_hash = "gru_cross_horizon_spec_hash_001";
+    let model_sha = "a".repeat(64);
+    let gru_cfg = qsuite_factor_types::gru::GruTrainConfig::default();
+    let gru_rep_5d = sample_report(spec_hash, "2019-01-02", "2022-12-30", 5, 0.02, 1.5);
+    let (gru_f5, gru_e5) = svc
+        .write_tx(|tx| {
+            FactorService::create_gru_factor_with_prepared_fp_and_horizon_check_in(
+                tx,
+                CreateGruFactorInput {
+                    name: Some("gru_legacy_5d"),
+                    description: None,
+                    status: FactorStatus::Accepted,
+                    source: FactorSource::Gru,
+                    mining_arena_id: Some(arena.id),
+                    job_id: Some(301),
+                    study_id: None,
+                    segment_seq: None,
+                    model_blob_sha256: &model_sha,
+                    factor_set_id: None,
+                    gru_config: &gru_cfg,
+                    extra_factors: &[],
+                    folds: &[],
+                    oos_predicted_cells: 100,
+                    report: &gru_rep_5d,
+                    fingerprint: None,
+                },
+                None,
+                false,
+            )
+        })
+        .unwrap();
+    assert!(
+        svc.lookup_factor_hashes_in_arena_for_horizon(arena.id, &[spec_hash], Some(1))
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        svc.lookup_factor_hashes_in_arena_for_horizon(arena.id, &[spec_hash], Some(5))
+            .unwrap()
+            .contains_key(spec_hash)
+    );
+    let gru_rep_1d = sample_report(spec_hash, "2019-01-02", "2022-12-30", 1, 0.03, 2.0);
+    let (gru_f1, gru_e1) = svc
+        .write_tx(|tx| {
+            FactorService::create_gru_factor_with_prepared_fp_and_horizon_check_in(
+                tx,
+                CreateGruFactorInput {
+                    name: Some("gru_new_1d"),
+                    description: None,
+                    status: FactorStatus::Accepted,
+                    source: FactorSource::Gru,
+                    mining_arena_id: Some(arena.id),
+                    job_id: Some(302),
+                    study_id: None,
+                    segment_seq: None,
+                    model_blob_sha256: &model_sha,
+                    factor_set_id: None,
+                    gru_config: &gru_cfg,
+                    extra_factors: &[],
+                    folds: &[],
+                    oos_predicted_cells: 100,
+                    report: &gru_rep_1d,
+                    fingerprint: None,
+                },
+                None,
+                true,
+            )
+        })
+        .unwrap();
+    assert_eq!(gru_f1.id, gru_f5.id);
+    assert_ne!(gru_e1, gru_e5);
+    let bound_gru_eval: i64 = conn
+        .query_row(
+            "SELECT eval_id FROM mining_arena_factors WHERE arena_id = ?1 AND factor_id = ?2",
+            rusqlite::params![arena.id, gru_f1.id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        bound_gru_eval, gru_e1,
+        "1d re-eval promotes membership to 1d"
+    );
+
+    let dup_err = svc
+        .write_tx(|tx| {
+            FactorService::create_gru_factor_with_prepared_fp_and_horizon_check_in(
+                tx,
+                CreateGruFactorInput {
+                    name: Some("gru_dup_1d"),
+                    description: None,
+                    status: FactorStatus::Accepted,
+                    source: FactorSource::Gru,
+                    mining_arena_id: Some(arena.id),
+                    job_id: Some(303),
+                    study_id: None,
+                    segment_seq: None,
+                    model_blob_sha256: &model_sha,
+                    factor_set_id: None,
+                    gru_config: &gru_cfg,
+                    extra_factors: &[],
+                    folds: &[],
+                    oos_predicted_cells: 100,
+                    report: &gru_rep_1d,
+                    fingerprint: None,
+                },
+                None,
+                true,
+            )
+        })
+        .unwrap_err();
+    assert!(matches!(
+        dup_err,
+        FactorServiceError::DuplicateExprHash { .. }
+    ));
 }

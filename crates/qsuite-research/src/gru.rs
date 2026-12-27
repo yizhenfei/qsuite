@@ -264,6 +264,7 @@ struct Run<'a> {
     store: &'a FactorService,
     run_id: i64,
     scope: GruScope,
+    enforce_arena_ic_horizon: bool,
     blobs_dir: &'a Path,
     stop: &'a AtomicBool,
     cfg: RunConfig,
@@ -473,7 +474,7 @@ fn run_trials(
     stop: &AtomicBool,
     on_progress: Option<&mut dyn FnMut(GruProgressEvent)>,
 ) -> Result<Status> {
-    let scope = match (run.mining_arena_id, run.study_id) {
+    let (scope, enforce_arena_ic_horizon) = match (run.mining_arena_id, run.study_id) {
         (Some(arena_id), None) => {
             let range = store.get_mining_arena(&arena_id.to_string())?.arena;
             if range.status != MiningArenaStatus::Active {
@@ -485,9 +486,15 @@ fn run_trials(
             if cfg.factor_set_id.is_some() {
                 return Err(invalid("global range GRU run cannot specify factor_set_id"));
             }
-            cfg.eval.ic_horizon = range.ic_horizon as usize;
+            if !(1..=60).contains(&cfg.eval.ic_horizon) {
+                return Err(invalid(format!(
+                    "invalid eval.ic_horizon {}",
+                    cfg.eval.ic_horizon
+                )));
+            }
+            let enforce_arena_ic_horizon = cfg.eval.ic_horizon == range.ic_horizon as usize;
             if let Some(mine) = &mut cfg.mine {
-                mine.eval.ic_horizon = range.ic_horizon as usize;
+                mine.eval.ic_horizon = cfg.eval.ic_horizon;
                 mine.quality_gate.validate().map_err(invalid)?;
                 range.enforce_quality_gate_floors(&mut mine.quality_gate);
             } else {
@@ -501,7 +508,7 @@ fn run_trials(
                     }
                 }
             }
-            GruScope::Arena(range.id)
+            (GruScope::Arena(range.id), enforce_arena_ic_horizon)
         }
         (None, Some(study_id)) => {
             let study = store.resolve_study(Some(&study_id.to_string()))?;
@@ -517,10 +524,13 @@ fn run_trials(
             if cfg.factor_set_id.is_none() {
                 return Err(invalid("study GRU combine requires factor_set_id"));
             }
-            GruScope::Study {
-                study_id: study.id,
-                segment_seq: study.current_segment_seq,
-            }
+            (
+                GruScope::Study {
+                    study_id: study.id,
+                    segment_seq: study.current_segment_seq,
+                },
+                true,
+            )
         }
         _ => {
             return Err(invalid(
@@ -615,7 +625,11 @@ fn run_trials(
     }
     let hashes = trials.iter().map(|t| t.hash.as_str()).collect::<Vec<_>>();
     let existing = match scope {
-        GruScope::Arena(arena_id) => store.lookup_factor_hashes_in_arena(arena_id, &hashes)?,
+        GruScope::Arena(arena_id) => store.lookup_factor_hashes_in_arena_for_horizon(
+            arena_id,
+            &hashes,
+            Some(cfg.eval.ic_horizon as u32),
+        )?,
         GruScope::Study { study_id, .. } => {
             store.lookup_factor_hashes_in_study(study_id, &hashes)?
         }
@@ -627,6 +641,7 @@ fn run_trials(
         store,
         run_id: run.id,
         scope,
+        enforce_arena_ic_horizon,
         blobs_dir,
         stop,
         cfg,
@@ -1351,7 +1366,12 @@ impl Run<'_> {
                 if self.cfg.mine.is_some() {
                     let unchanged = match self.scope {
                         GruScope::Arena(rid) => {
-                            FactorService::accepted_factor_ids_match_in_arena(tx, rid, &history)?
+                            FactorService::accepted_factor_ids_match_in_arena_for_horizon(
+                                tx,
+                                rid,
+                                &history,
+                                Some(self.cfg.eval.ic_horizon as u32),
+                            )?
                         }
                         GruScope::Study { study_id, .. } => {
                             FactorService::accepted_factor_ids_match_in(tx, study_id, &history)?
@@ -1382,32 +1402,34 @@ impl Run<'_> {
                             self.cfg.factor_set_id,
                         ),
                     };
-                let (factor, _) = FactorService::create_gru_factor_with_prepared_fp_in(
-                    tx,
-                    CreateGruFactorInput {
-                        name: generated.as_deref().or(self.cfg.name.as_deref()),
-                        description: self.cfg.description.as_deref(),
-                        status: if self.cfg.mine.is_some() {
-                            FactorStatus::Accepted
-                        } else {
-                            FactorStatus::Evaluated
+                let (factor, _) =
+                    FactorService::create_gru_factor_with_prepared_fp_and_horizon_check_in(
+                        tx,
+                        CreateGruFactorInput {
+                            name: generated.as_deref().or(self.cfg.name.as_deref()),
+                            description: self.cfg.description.as_deref(),
+                            status: if self.cfg.mine.is_some() {
+                                FactorStatus::Accepted
+                            } else {
+                                FactorStatus::Evaluated
+                            },
+                            source,
+                            mining_arena_id,
+                            job_id: mining_arena_id.map(|_| self.run_id),
+                            study_id,
+                            segment_seq,
+                            model_blob_sha256: &sha,
+                            factor_set_id,
+                            gru_config: &trial.candidate.train_config,
+                            extra_factors: &self.cfg.extra_factors,
+                            folds: &output.folds,
+                            oos_predicted_cells: output.oos_predicted_cells,
+                            report,
+                            fingerprint: None,
                         },
-                        source,
-                        mining_arena_id,
-                        job_id: mining_arena_id.map(|_| self.run_id),
-                        study_id,
-                        segment_seq,
-                        model_blob_sha256: &sha,
-                        factor_set_id,
-                        gru_config: &trial.candidate.train_config,
-                        extra_factors: &self.cfg.extra_factors,
-                        folds: &output.folds,
-                        oos_predicted_cells: output.oos_predicted_cells,
-                        report,
-                        fingerprint: None,
-                    },
-                    None,
-                )?;
+                        None,
+                        self.enforce_arena_ic_horizon,
+                    )?;
                 FactorService::write_compressed_fingerprints_in(
                     tx,
                     &[(factor.id, &fingerprint, &prepared_fp_sha)],
@@ -1466,7 +1488,10 @@ impl Run<'_> {
 
     fn accepted_ids(&self) -> Result<Vec<i64>> {
         match self.scope {
-            GruScope::Arena(rid) => self.store.accepted_factor_ids_in_arena(rid),
+            GruScope::Arena(rid) => self.store.accepted_factor_ids_in_arena_for_horizon(
+                rid,
+                Some(self.cfg.eval.ic_horizon as u32),
+            ),
             GruScope::Study { study_id, .. } => self.store.accepted_factor_ids_in_study(study_id),
         }
     }

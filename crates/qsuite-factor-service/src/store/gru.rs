@@ -22,7 +22,7 @@ const GRU_RUN_SELECT: &str = "SELECT
 
 const ACCEPTED_IDS_STUDY: &str =
     "SELECT factor_id FROM study_factors WHERE study_id=? AND status='accepted' ORDER BY factor_id";
-const ACCEPTED_IDS_RANGE: &str = "SELECT rf.factor_id FROM mining_arena_factors rf JOIN mining_arenas ma ON ma.id=rf.arena_id JOIN factor_evals e ON e.id=rf.eval_id WHERE rf.arena_id=? AND e.ic_horizon=ma.ic_horizon AND rf.status='accepted' ORDER BY rf.factor_id";
+const ACCEPTED_IDS_RANGE_FOR_HORIZON: &str = "SELECT rf.factor_id FROM mining_arena_factors rf JOIN mining_arenas ma ON ma.id=rf.arena_id JOIN factor_evals e ON e.id=rf.eval_id WHERE rf.arena_id=?1 AND e.ic_horizon=COALESCE(?2, ma.ic_horizon) AND rf.status='accepted' ORDER BY rf.factor_id";
 
 fn combine_study(tx: &Connection, id: i64, seq: Option<i32>) -> Result<StudyRecord> {
     let study = load_study(tx, Some(id))?;
@@ -56,12 +56,20 @@ impl FactorService {
     }
 
     pub fn accepted_factor_ids_in_arena(&self, arena_id: i64) -> Result<Vec<i64>> {
+        self.accepted_factor_ids_in_arena_for_horizon(arena_id, None)
+    }
+
+    pub fn accepted_factor_ids_in_arena_for_horizon(
+        &self,
+        arena_id: i64,
+        ic_horizon: Option<u32>,
+    ) -> Result<Vec<i64>> {
         let Some(conn) = self.open_ro_if_exists()? else {
             return Ok(Vec::new());
         };
-        let mut stmt = conn.prepare(ACCEPTED_IDS_RANGE)?;
+        let mut stmt = conn.prepare(ACCEPTED_IDS_RANGE_FOR_HORIZON)?;
         Ok(stmt
-            .query_map([arena_id], |row| row.get(0))?
+            .query_map(params![arena_id, ic_horizon], |row| row.get(0))?
             .collect::<rusqlite::Result<_>>()?)
     }
 
@@ -70,8 +78,17 @@ impl FactorService {
         arena_id: i64,
         expected: &[i64],
     ) -> Result<bool> {
-        let mut stmt = tx.prepare(ACCEPTED_IDS_RANGE)?;
-        let mut rows = stmt.query([arena_id])?;
+        Self::accepted_factor_ids_match_in_arena_for_horizon(tx, arena_id, expected, None)
+    }
+
+    pub fn accepted_factor_ids_match_in_arena_for_horizon(
+        tx: &Transaction<'_>,
+        arena_id: i64,
+        expected: &[i64],
+        ic_horizon: Option<u32>,
+    ) -> Result<bool> {
+        let mut stmt = tx.prepare(ACCEPTED_IDS_RANGE_FOR_HORIZON)?;
+        let mut rows = stmt.query(params![arena_id, ic_horizon])?;
         for &id in expected {
             if rows.next()?.map(|row| row.get::<_, i64>(0)).transpose()? != Some(id) {
                 return Ok(false);
@@ -109,6 +126,20 @@ impl FactorService {
         tx: &Transaction<'_>,
         input: CreateGruFactorInput<'_>,
         prepared_fp_sha256: Option<&str>,
+    ) -> Result<(FactorRecord, i64)> {
+        Self::create_gru_factor_with_prepared_fp_and_horizon_check_in(
+            tx,
+            input,
+            prepared_fp_sha256,
+            true,
+        )
+    }
+
+    pub fn create_gru_factor_with_prepared_fp_and_horizon_check_in(
+        tx: &Transaction<'_>,
+        input: CreateGruFactorInput<'_>,
+        prepared_fp_sha256: Option<&str>,
+        enforce_arena_ic_horizon: bool,
     ) -> Result<(FactorRecord, i64)> {
         validate_sha256(input.model_blob_sha256).map_err(|e| InvalidInput(e.to_string()))?;
         input
@@ -158,8 +189,16 @@ impl FactorService {
                         "SELECT rf.factor_id
                            FROM factors f
                            JOIN mining_arena_factors rf ON rf.factor_id = f.id AND rf.arena_id = ?1
-                          WHERE f.market = ?2 AND f.expr_hash = ?3",
-                        params![arena_id, range.market, report.expr_hash],
+                           JOIN factor_evals e ON e.id = rf.eval_id
+                          WHERE f.market = ?2
+                            AND f.expr_hash = ?3
+                            AND e.ic_horizon = ?4",
+                        params![
+                            arena_id,
+                            range.market,
+                            report.expr_hash,
+                            c.ic_horizon as i64
+                        ],
                         |r| r.get(0),
                     )
                     .optional()?;
@@ -204,8 +243,13 @@ impl FactorService {
                     CreateFactorOutcome::Created { factor }
                     | CreateFactorOutcome::ReusedExisting { factor, .. } => factor.id,
                 };
-                let eval_id =
-                    eval::archive_arena_eval(tx, &range, &global_record(tx, id)?, report)?;
+                let eval_id = eval::archive_arena_eval_with_horizon_check(
+                    tx,
+                    &range,
+                    &global_record(tx, id)?,
+                    report,
+                    enforce_arena_ic_horizon,
+                )?;
                 let rf_status = MiningArenaFactorStatus::Accepted;
                 mining_arenas::upsert_mining_arena_factor_in(
                     tx,

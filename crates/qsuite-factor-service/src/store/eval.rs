@@ -2087,15 +2087,6 @@ fn check_mining_arena_contract(
     Ok(())
 }
 
-pub(super) fn archive_arena_eval(
-    tx: &Connection,
-    range: &MiningArenaRecord,
-    factor: &FactorRecord,
-    report: &FactorEvalReport,
-) -> Result<i64> {
-    archive_arena_eval_with_horizon_check(tx, range, factor, report, true)
-}
-
 pub(super) fn archive_arena_eval_with_horizon_check(
     tx: &Connection,
     range: &MiningArenaRecord,

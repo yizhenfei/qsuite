@@ -502,7 +502,11 @@ pub(crate) fn upsert_mining_arena_factor_in(
             status = excluded.status,
             status_note = COALESCE(excluded.status_note, mining_arena_factors.status_note),
             job_id = COALESCE(mining_arena_factors.job_id, excluded.job_id),
-            updated_at = excluded.updated_at",
+            updated_at = excluded.updated_at
+        WHERE (SELECT e.ic_horizon FROM factor_evals e WHERE e.id = excluded.eval_id)
+                = (SELECT ma.ic_horizon FROM mining_arenas ma WHERE ma.id = excluded.arena_id)
+           OR (SELECT e.ic_horizon FROM factor_evals e WHERE e.id = mining_arena_factors.eval_id)
+                != (SELECT ma.ic_horizon FROM mining_arenas ma WHERE ma.id = excluded.arena_id)",
         params![
             arena_id,
             factor_id,
@@ -1493,10 +1497,7 @@ impl FactorService {
                 summary_json = CASE
                     WHEN mining_arena_rejections.ic_horizon IS NOT excluded.ic_horizon
                     THEN excluded.summary_json ELSE mining_arena_rejections.summary_json END,
-                job_id = CASE
-                    WHEN mining_arena_rejections.ic_horizon IS NOT excluded.ic_horizon
-                    THEN COALESCE(excluded.job_id, mining_arena_rejections.job_id)
-                    ELSE COALESCE(mining_arena_rejections.job_id, excluded.job_id) END,
+                job_id = COALESCE(mining_arena_rejections.job_id, excluded.job_id),
                 created_at = CASE
                     WHEN mining_arena_rejections.ic_horizon IS NOT excluded.ic_horizon
                     THEN excluded.created_at ELSE mining_arena_rejections.created_at END,

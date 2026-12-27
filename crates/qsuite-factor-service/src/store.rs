@@ -914,6 +914,15 @@ impl FactorService {
         arena_id: i64,
         hashes: &[&str],
     ) -> Result<std::collections::HashMap<String, (i64, FactorStatus)>> {
+        self.lookup_factor_hashes_in_arena_for_horizon(arena_id, hashes, None)
+    }
+
+    pub fn lookup_factor_hashes_in_arena_for_horizon(
+        &self,
+        arena_id: i64,
+        hashes: &[&str],
+        ic_horizon: Option<u32>,
+    ) -> Result<std::collections::HashMap<String, (i64, FactorStatus)>> {
         let mut found = std::collections::HashMap::new();
         if hashes.is_empty() {
             return Ok(found);
@@ -929,11 +938,15 @@ impl FactorService {
                  JOIN mining_arena_factors rf ON rf.factor_id = f.id
                  JOIN mining_arenas ma ON ma.id = rf.arena_id
                  JOIN factor_evals e ON e.id = rf.eval_id
-                 WHERE rf.arena_id = {arena_id}
-                   AND e.ic_horizon = ma.ic_horizon
+                 WHERE rf.arena_id = ?
+                   AND e.ic_horizon = COALESCE(?, ma.ic_horizon)
                    AND f.expr_hash IN ({placeholders})"
             ))?;
-            let mut rows = stmt.query(rusqlite::params_from_iter(chunk))?;
+            let mut rows = stmt.query(rusqlite::params_from_iter(
+                std::iter::once(&arena_id as &dyn rusqlite::ToSql)
+                    .chain(std::iter::once(&ic_horizon as &dyn rusqlite::ToSql))
+                    .chain(chunk.iter().map(|h| h as &dyn rusqlite::ToSql)),
+            ))?;
             while let Some(row) = rows.next()? {
                 found.insert(row.get(0)?, (row.get(1)?, parse_stored(row.get(2)?)?));
             }
