@@ -102,6 +102,7 @@ export const reasons = {
   reconciling: '等待实例状态同步',
   backoff: '等待重试',
   ownership_mismatch: '实例归属不匹配',
+  external_reclaim: '云端抢占或外部释放',
 };
 export type GruStage = 'gru_preparing' | 'gru_training' | 'gru_predicting' | 'gru_evaluating';
 export const gruStages: Record<GruStage, string> = {
@@ -137,6 +138,7 @@ const words: Record<string, string> = {
   ...progressUnits,
   ...qualityFailureLabels,
   delete: '释放',
+  reclaimed: '外部回收',
   status: '状态变化',
   stage: '阶段变化',
   checkpoint: '保存进度',
