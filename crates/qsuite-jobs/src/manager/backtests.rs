@@ -1290,7 +1290,7 @@ impl JobManager {
         epoch: i64,
         result: Result<Option<BacktestResult>>,
     ) -> Result<()> {
-        let store = self.backtest_store();
+        let store = BacktestStore::from_pool(self.db_pool().for_task(id, epoch));
         let path = self.backtest_log(id);
         let outcome = result.and_then(|out| {
             if let Some(BacktestResult {
