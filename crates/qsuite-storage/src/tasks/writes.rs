@@ -228,6 +228,30 @@ impl TaskStore {
         )?;
         Ok(changed)
     }
+
+    pub fn insert_cloud_instance_op_if_absent_in(
+        tx: &Transaction<'_>,
+        value: &CloudInstanceOp,
+    ) -> Result<bool> {
+        let changed = tx.execute(
+            "INSERT OR IGNORE INTO cloud_instance_ops(op_id,config_version,op_kind,provider,billing_kind,instance_type,cloud_instance_id,status,error_message,created_at,updated_at)
+             VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+            params![
+                value.op_id,
+                value.config_version,
+                value.op_kind,
+                value.provider,
+                value.billing_kind,
+                value.instance_type,
+                value.cloud_instance_id,
+                value.status,
+                value.error_message,
+                value.created_at,
+                value.updated_at,
+            ],
+        )?;
+        Ok(changed > 0)
+    }
 }
 
 pub(super) const ROLLUP: &str = "INSERT INTO worker_metrics(granularity,worker_id,bucket_utc,worker_kind,sample_secs,capacity_thread_secs,busy_thread_secs,remaining_core_secs_weighted,inflight_chunks_peak,memory_used_mb_peak,memory_limit_mb,cache_hits,cache_requests,memory_wait_ms,completed_core_secs)

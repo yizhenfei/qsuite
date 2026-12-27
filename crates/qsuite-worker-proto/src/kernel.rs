@@ -1042,9 +1042,14 @@ impl ComputeKernel {
         let gru_memory_limit_bytes = admission
             .as_ref()
             .map(|a| adaptive_gru_memory_limit_bytes(a.guard().safe_limit_bytes()));
+        let crypto_manifest = request
+            .is_crypto()
+            .then(|| admission.as_ref().and_then(|a| a.manifest.as_deref()))
+            .flatten();
         let mut session = KernelSession {
             lgbm_library_path: self.lgbm_library_path.as_deref(),
             crypto_store: self.crypto_store.as_ref(),
+            crypto_manifest,
             data: &mut data,
             pool: &self.pool,
             broker: Some(&self.broker),
@@ -1219,6 +1224,7 @@ pub fn telemetry(data: &DataEngine, cache: &DedupPanelCache) -> WorkerTelemetry 
 pub struct KernelSession<'a> {
     pub lgbm_library_path: Option<&'a Path>,
     pub crypto_store: Option<&'a qsuite_store::CryptoDataStore>,
+    pub crypto_manifest: Option<&'a str>,
     pub data: &'a mut DataEngine,
     pub pool: &'a ComputePool,
     pub broker: Option<&'a Arc<ExecutionBroker>>,
@@ -1365,6 +1371,7 @@ impl KernelSession<'_> {
         run(&mut KernelSession {
             lgbm_library_path,
             crypto_store: None,
+            crypto_manifest: None,
             data,
             pool,
             broker: None,

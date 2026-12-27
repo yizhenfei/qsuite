@@ -1,5 +1,7 @@
 mod journal;
 pub mod multi_slice;
+#[cfg(test)]
+mod reclaimed_tests;
 mod solver;
 pub mod specs;
 use journal::Journal;
@@ -287,10 +289,13 @@ pub(crate) struct CloudAutoscaler {
     pub wake: Notify,
     serial: Mutex<()>,
     pool: qsuite_storage::sqlite::SqlitePool,
-    reconnect_grace: Duration,
     client: Option<AliyunEcsClient>,
     overrides: Mutex<AutoscalerSettingsOverride>,
     state: Mutex<State>,
+}
+
+fn reconnect_grace_secs(check_interval_secs: u64) -> u64 {
+    check_interval_secs.saturating_mul(4).clamp(6, 90)
 }
 
 impl CloudAutoscaler {
@@ -332,12 +337,6 @@ impl CloudAutoscaler {
             wake: Notify::new(),
             serial: Mutex::new(()),
             pool: store.pool().clone(),
-            reconnect_grace: Duration::from_secs(
-                config
-                    .reconcile_interval_secs
-                    .saturating_mul(4)
-                    .clamp(6, 90),
-            ),
             client,
             overrides: Mutex::new(overrides),
             state: Mutex::new(State {
@@ -360,7 +359,11 @@ impl CloudAutoscaler {
     }
 
     pub fn begin(&self) {
-        self.state.lock().unwrap().reconnect_until = Some(Instant::now() + self.reconnect_grace);
+        let mut state = self.state.lock().unwrap();
+        let grace = Duration::from_secs(reconnect_grace_secs(
+            state.snapshot.settings.check_interval_secs,
+        ));
+        state.reconnect_until = Some(Instant::now() + grace);
     }
 
     pub fn interrupt(&self) {
@@ -384,11 +387,13 @@ impl CloudAutoscaler {
             .idle_since
             .values()
             .map(|since| *since + Duration::from_secs(settings.idle_shutdown_secs));
+        let reconnect_grace =
+            Duration::from_secs(reconnect_grace_secs(settings.check_interval_secs));
         let disc_deadlines = state
             .unconnected_since
             .iter()
             .filter(|(id, _)| state.seen_connected.contains(*id))
-            .map(|(_, since)| *since + self.reconnect_grace);
+            .map(|(_, since)| *since + reconnect_grace);
         [state.backoff.until, state.reconnect_until, debounce]
             .into_iter()
             .flatten()
@@ -943,7 +948,7 @@ impl State {
                 self.draining_ids.insert(id.clone());
             }
         }
-        let reconnect_grace = settings.check_interval_secs.saturating_mul(4).clamp(6, 90);
+        let reconnect_grace = reconnect_grace_secs(settings.check_interval_secs);
         for node in &nodes {
             let inst = node.inst;
             let id = &inst.instance_id;
@@ -952,23 +957,21 @@ impl State {
                 || now.duration_since(first).as_secs(),
                 |t| (utc - t).num_seconds().max(0) as u64,
             );
-            if node.worker.is_some() {
+            let reconnecting = if node.worker.is_some() {
                 self.seen_connected.insert(id.clone());
                 self.unconnected_since.remove(id);
-            }
-            let reconnecting = inst.status == "Running"
-                && (self.reconnect_until.is_some_and(|t| now < t)
-                    || (self.seen_connected.contains(id)
-                        && now
-                            .duration_since(
-                                *self.unconnected_since.entry(id.clone()).or_insert(now),
-                            )
-                            .as_secs()
-                            < reconnect_grace));
+                false
+            } else if self.seen_connected.contains(id) {
+                let since = *self.unconnected_since.entry(id.clone()).or_insert(now);
+                inst.status != "Stopped" && now.duration_since(since).as_secs() < reconnect_grace
+            } else {
+                !matches!(inst.status.as_str(), "Stopped" | "Pending")
+                    && self.reconnect_until.is_some_and(|t| now < t)
+            };
             if self.release_all
                 || (node.worker.is_none()
                     && ((inst.status == "Stopped" && age >= 60.min(boot))
-                        || (age >= boot && !reconnecting)))
+                        || (!reconnecting && (age >= boot || self.seen_connected.contains(id)))))
             {
                 self.draining_ids.insert(id.clone());
             }
@@ -1207,6 +1210,29 @@ impl State {
 }
 
 impl CloudAutoscaler {
+    fn observe_workers(&self, cluster: &WorkerCluster) {
+        let live = cluster.snapshot();
+        let now = Instant::now();
+        let mut state = self.state.lock().unwrap();
+        let state = &mut *state;
+        for inst in &state.snapshot.instances {
+            let id = &inst.instance_id;
+            let connected = find_worker(
+                &live.workers,
+                &inst.name,
+                &inst.instance_name,
+                inst.private_ip.as_deref(),
+            )
+            .is_some();
+            if connected {
+                state.seen_connected.insert(id.clone());
+                state.unconnected_since.remove(id);
+            } else if state.seen_connected.contains(id) {
+                state.unconnected_since.entry(id.clone()).or_insert(now);
+            }
+        }
+    }
+
     pub fn reconcile(
         &self,
         cfg: &JobsConfig,
@@ -1222,6 +1248,7 @@ impl CloudAutoscaler {
         if stopping() {
             return Ok(());
         }
+        self.observe_workers(cluster);
         let mut instances = client
             .describe_managed_instances(None)
             .map_err(|e| JobsError::External(e.to_string()))?;
@@ -1269,6 +1296,11 @@ impl CloudAutoscaler {
                 pending.push(op);
             }
         }
+        let reclaimed = if error.is_none() {
+            journal.detect_reclaimed(&instances)?
+        } else {
+            Vec::new()
+        };
         let plan = {
             let mut state = self.state.lock().unwrap();
             if stopping() {
@@ -1307,6 +1339,7 @@ impl CloudAutoscaler {
             let record_event =
                 action != "hold" || state.last_audited_decision.as_ref() != Some(&current_key);
             let d = &state.snapshot.decision;
+            journal.record_reclaimed(&reclaimed, d)?;
             journal.audit(
                 d,
                 &plan.delete,

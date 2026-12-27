@@ -38,6 +38,8 @@ export type FactorSort =
   | 'ann_excess_return'
   | 'max_drawdown'
   | 'two_sided_turnover'
+  | 'net_top5_excess_5d'
+  | 'net_top5_excess_10d'
   | 'created_at'
   | 'updated_at';
 export type FactorSortOrder = 'asc' | 'desc';

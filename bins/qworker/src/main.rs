@@ -694,7 +694,9 @@ impl Worker {
                     }
                     _ => ProtoError::Storage(e.to_string()),
                 })?;
-                if is_crypto { manifest } else { Some(id) }
+                Some(id)
+            } else if is_crypto {
+                None
             } else {
                 manifest
             };
@@ -746,6 +748,9 @@ impl Worker {
         stats.worker_elapsed_ms = started.elapsed().as_millis() as u64;
 
         if let Some(cas) = &self.cas {
+            cas.check_status()?;
+        }
+        if let Some(cas) = &self.crypto_cas {
             cas.check_status()?;
         }
         {

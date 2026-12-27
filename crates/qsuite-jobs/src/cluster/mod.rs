@@ -444,6 +444,52 @@ impl WorkerCluster {
     pub(crate) fn is_serving(&self) -> bool {
         self.serving.load(Ordering::Acquire)
     }
+    #[cfg(test)]
+    pub(crate) fn register_test_remote_worker(&self, name: &str, peer: SocketAddr) -> u64 {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let (control, _ctrl_rx) = mpsc::unbounded_channel();
+        self.register_node(Node {
+            state_version: 1,
+            control,
+            manual: false,
+            drain_requested: false,
+            drain_flushed_at: None,
+            drain_acknowledged: false,
+            refilling: true,
+            hello: WorkerHello {
+                worker_id: name.into(),
+                session_id: format!("sess-{name}"),
+                memory_limit_mb: 768,
+                capabilities: WorkerCapabilities::new(true),
+                name: name.into(),
+                kind: WorkerKind::Remote,
+                build_id: QSUITE_BUILD_ID.into(),
+                protocol_version: PROTOCOL_VERSION,
+                pid: 1,
+                cpu_cores: 64,
+                compute_threads: 64,
+                total_memory_mb: 262_144,
+                field_cache_limit_mb: 128,
+                dedup_cache_limit_mb: 128,
+                cas_disk_limit_mb: 1024,
+                combine_slots: 1,
+                scratch_volume_id: None,
+                scratch_total_bytes: 0,
+                scratch_reserve_bytes: 0,
+            },
+            peer,
+            connected_at: Utc::now(),
+            state: WorkerState::Active,
+            telemetry: Default::default(),
+            pending: Default::default(),
+            tx,
+        })
+        .0
+    }
+    #[cfg(test)]
+    pub(crate) fn unregister_test_worker(&self, worker_id: u64) {
+        self.nodes.lock().unwrap().remove(&worker_id);
+    }
     pub(super) fn retry_backoff_base(&self) -> Duration {
         *self.retry_backoff_base.lock().unwrap()
     }

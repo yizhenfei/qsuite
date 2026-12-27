@@ -143,6 +143,64 @@ pub(crate) fn sync_dir(dir: &Path) -> Result<(), StoreError> {
     Ok(())
 }
 
+pub(crate) fn validate_relative_parquet_path(rel_path: &str) -> Result<(), StoreError> {
+    if rel_path.is_empty() || rel_path.contains('\0') || rel_path.contains('\\') {
+        return Err(StoreError::InvariantViolation(format!(
+            "invalid relative Parquet path: {rel_path:?}"
+        )));
+    }
+    let relative = Path::new(rel_path);
+    if relative.extension().is_none_or(|ext| ext != "parquet")
+        || !relative
+            .components()
+            .all(|c| matches!(c, std::path::Component::Normal(_)))
+    {
+        return Err(StoreError::InvariantViolation(format!(
+            "invalid relative Parquet path: {rel_path:?}"
+        )));
+    }
+    Ok(())
+}
+
+pub(crate) fn open_verified_market_file(
+    root: &Path,
+    resolver: Option<&Arc<dyn MarketFileResolver>>,
+    rel: &str,
+    size: u64,
+    sha: &str,
+) -> Result<OpenedMarketFile, StoreError> {
+    let resolved = if let Some(resolver) = resolver {
+        resolver.resolve_file(root, rel, size, sha)?
+    } else {
+        ResolvedMarketFile::Unverified(root.join(rel))
+    };
+    match resolved {
+        ResolvedMarketFile::Verified { file, path, lease } => {
+            let actual_size = file.metadata()?.len();
+            if actual_size != size {
+                return Err(StoreError::IntegrityMismatch {
+                    path: rel.into(),
+                    detail: format!("expected size {size}, got {actual_size}"),
+                });
+            }
+            Ok(OpenedMarketFile {
+                file,
+                path,
+                _lease: Some(lease),
+            })
+        }
+        ResolvedMarketFile::Unverified(path) => {
+            verify_path_integrity(&path, rel, size, sha)?;
+            let file = File::open(&path)?;
+            Ok(OpenedMarketFile {
+                file,
+                path,
+                _lease: None,
+            })
+        }
+    }
+}
+
 pub(crate) fn verify_path_integrity(
     abs: &Path,
     rel_path: &str,
@@ -463,36 +521,7 @@ impl DataStore {
         size: u64,
         sha: &str,
     ) -> Result<OpenedMarketFile, StoreError> {
-        let resolved = if let Some(resolver) = &self.resolver {
-            resolver.resolve_file(&self.root, rel, size, sha)?
-        } else {
-            ResolvedMarketFile::Unverified(self.root.join(rel))
-        };
-        match resolved {
-            ResolvedMarketFile::Verified { file, path, lease } => {
-                let actual_size = file.metadata()?.len();
-                if actual_size != size {
-                    return Err(StoreError::IntegrityMismatch {
-                        path: rel.into(),
-                        detail: format!("expected size {size}, got {actual_size}"),
-                    });
-                }
-                Ok(OpenedMarketFile {
-                    file,
-                    path,
-                    _lease: Some(lease),
-                })
-            }
-            ResolvedMarketFile::Unverified(path) => {
-                verify_path_integrity(&path, rel, size, sha)?;
-                let file = File::open(&path)?;
-                Ok(OpenedMarketFile {
-                    file,
-                    path,
-                    _lease: None,
-                })
-            }
-        }
+        open_verified_market_file(&self.root, self.resolver.as_ref(), rel, size, sha)
     }
 
     pub fn root(&self) -> &Path {

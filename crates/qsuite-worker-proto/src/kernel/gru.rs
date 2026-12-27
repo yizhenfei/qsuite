@@ -8,6 +8,42 @@ use qsuite_gru::{
     predict_gru_signals_cancellable, prepare_gru_schedule_with_slices,
     run_gru_shard_with_slices_options, run_gru_train_with_slices_options,
 };
+use std::{
+    sync::{MutexGuard, OnceLock},
+    thread::{self, ThreadId},
+};
+
+// A ComputePool job handles one pair. Keep the scratch with the executing
+// thread across jobs, only for the lifetime of this request's batch closure.
+// The pool's active limit may change, but its set of threads is fixed.
+struct PairWorkers<F> {
+    slots: Vec<OnceLock<(ThreadId, Mutex<F>)>>,
+    init: fn() -> F,
+}
+
+impl<F> PairWorkers<F> {
+    fn new(pool: &ComputePool, jobs: usize, init: fn() -> F) -> Self {
+        Self {
+            slots: (0..pool.num_threads().min(jobs))
+                .map(|_| OnceLock::new())
+                .collect(),
+            init,
+        }
+    }
+
+    fn current(&self) -> MutexGuard<'_, F> {
+        let id = thread::current().id();
+        for slot in &self.slots {
+            let (owner, evaluator) = slot.get_or_init(|| (id, Mutex::new((self.init)())));
+            if *owner == id {
+                // Only the owner accesses its evaluator. The mutex provides
+                // safe interior mutability without waiting on another pair.
+                return evaluator.try_lock().expect("exclusive pool worker");
+            }
+        }
+        unreachable!("at most one worker per pool thread and per job")
+    }
+}
 
 fn emit_progress(
     on_progress: &mut Option<&mut dyn FnMut(KernelProgress)>,
@@ -766,6 +802,8 @@ impl KernelSession<'_> {
                     stop,
                     |signals| EvalContext(&base).extract_dedup_panel_from_signals(signals, &eval),
                 )?;
+                let workers =
+                    PairWorkers::new(self.pool, history.len(), DedupRankPanel::correlator);
                 let (rows, _) = self.pool.evaluate_cancellable(
                     history,
                     stop,
@@ -785,7 +823,10 @@ impl KernelSession<'_> {
                             },
                         )?;
                         check_stop(stop)?;
-                        Ok((id, candidate.correlate(id, &other)?.abs_mean_rank_corr))
+                        Ok((
+                            id,
+                            workers.current()(&candidate, id, &other)?.abs_mean_rank_corr,
+                        ))
                     },
                 );
                 check_stop(stop)?;
@@ -897,6 +938,11 @@ impl KernelSession<'_> {
                     out
                 };
                 let panels = Arc::new(panels);
+                let workers = PairWorkers::new(
+                    self.pool,
+                    pairs.len(),
+                    DedupRankPanel::signed_strict_correlator,
+                );
                 let (corr_rows, _) = self.pool.evaluate_cancellable(
                     pairs,
                     stop,
@@ -908,7 +954,7 @@ impl KernelSession<'_> {
                         let right = panels
                             .get(&right_id)
                             .ok_or(ProtoError::Invalid("missing right correlation panel"))?;
-                        let res = left.correlate_signed_strict(right_id, right)?;
+                        let res = workers.current()(left, right_id, right)?;
                         Ok(corr_pair::signed_pair(left_id, right_id, res))
                     },
                 );
@@ -919,6 +965,109 @@ impl KernelSession<'_> {
         check_stop(stop)?;
         Ok(output)
     }
+}
+
+#[test]
+fn pair_workers_are_thread_local_and_isolated_between_requests() {
+    let pool = ComputePool::new(2);
+    let run = |tag: i32| {
+        let workers = PairWorkers::new(&pool, 64, Vec::new);
+        let both = std::sync::Barrier::new(2);
+        let (rows, _) = pool.evaluate((0..64).collect(), move |i| {
+            let mut local = workers.current();
+            if tag == 0 && i < 2 {
+                both.wait();
+            }
+            local.push((thread::current().id(), tag, i));
+            local.clone()
+        });
+        let mut seen = std::collections::HashMap::new();
+        for (i, history) in rows.into_iter().enumerate() {
+            let id = history.last().unwrap().0;
+            let expected = seen.entry(id).or_insert_with(Vec::new);
+            expected.push((id, tag, i));
+            assert_eq!(&history, expected);
+        }
+        seen.len()
+    };
+    assert_eq!(run(0), 2);
+    thread::scope(|scope| {
+        let other = scope.spawn(|| run(1));
+        assert!(run(2) > 0);
+        assert!(other.join().unwrap() > 0);
+    });
+    pool.set_worker_limit(1);
+    let workers = PairWorkers::new(&pool, 3, Vec::new);
+    let marker = Arc::new(());
+    let retained = Arc::downgrade(&marker);
+    let (rows, _) =
+        pool.evaluate_cancellable(vec![0, 1, 2], &AtomicBool::new(false), move |i, stop| {
+            check_stop(stop)?;
+            let mut local = workers.current();
+            local.push(marker.clone());
+            if i == 1 {
+                stop.store(true, std::sync::atomic::Ordering::Release);
+            }
+            Ok(local.len())
+        });
+    assert!(matches!(
+        rows.as_slice(),
+        [Ok(1), Ok(2), Err(ProtoError::Cancelled)]
+    ));
+    assert!(retained.upgrade().is_none());
+    assert_eq!(run(3), 1);
+}
+
+#[test]
+fn cancelled_pair_batches_can_be_retried_without_changing_order_or_sign() {
+    let (_dir, mut data) = super::curation::seed_market();
+    let mut eval = EvalConfig::new("2024-01-03".parse().unwrap());
+    eval.universe = qsuite_eval::UniverseSpec::AllStock;
+    eval.neutralize = Some(qsuite_eval::NeutralizeMode::None);
+    eval.min_list_days = 0;
+    let source = |expr| WireFactorSource::Expr {
+        expr_toml: format!("[steps]\noutput='{expr}'"),
+    };
+    let history = vec![
+        (9, source("-close")),
+        (2, source("open")),
+        (7, source("close")),
+    ];
+    KernelSession::with_local_cache(&mut data, &ComputePool::new(2), |session| {
+        let mut run = |task| {
+            let req = EvalGruRequest {
+                eval: eval.clone(),
+                fp: Default::default(),
+                task,
+                blobs: vec![],
+            };
+            assert!(matches!(
+                session.eval_gru(req.clone(), &AtomicBool::new(true)),
+                Err(ProtoError::Cancelled)
+            ));
+            session.eval_gru(req, &AtomicBool::new(false)).unwrap()
+        };
+        let EvalGruResponse::CorrPairs(pairs) = run(GruEvalTask::CorrMatrix {
+            queries: vec![(1, source("close"))],
+            targets: history.clone(),
+        }) else {
+            panic!()
+        };
+        let EvalGruResponse::Exact(rows) = run(GruEvalTask::Exact {
+            candidate: Box::new(source("close")),
+            history,
+        }) else {
+            panic!()
+        };
+        assert_eq!(pairs.len(), 3);
+        assert_eq!(rows.iter().map(|r| r.0).collect::<Vec<_>>(), [9, 2, 7]);
+        assert!(pairs[0].mean_rank_corr.unwrap() < -0.99);
+        for ((id, abs), pair) in rows.into_iter().zip(pairs) {
+            assert_eq!((pair.left_id, pair.right_id), (1, id));
+            assert!(pair.overlap_days > 0);
+            assert_eq!(abs.to_bits(), pair.mean_rank_corr.unwrap().abs().to_bits());
+        }
+    });
 }
 
 #[test]

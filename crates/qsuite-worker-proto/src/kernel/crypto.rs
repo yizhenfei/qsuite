@@ -17,10 +17,14 @@ fn parse_instruments(raw: &[String]) -> Result<Vec<CryptoInstrumentId>, ProtoErr
 }
 
 impl KernelSession<'_> {
-    pub(super) fn crypto_store(&self) -> CryptoDataStore {
-        self.crypto_store
+    pub(super) fn crypto_store(&self) -> Result<CryptoDataStore, ProtoError> {
+        let base = self
+            .crypto_store
             .cloned()
-            .unwrap_or_else(|| CryptoDataStore::new(self.data.store().root().join("crypto")))
+            .unwrap_or_else(|| CryptoDataStore::new(self.data.store().root().join("crypto")));
+        base.open_snapshot(self.crypto_manifest)
+            .map(|(_, store)| store)
+            .map_err(|e| ProtoError::Storage(e.to_string()))
     }
 
     pub(super) fn eval_crypto_factor(
@@ -33,7 +37,7 @@ impl KernelSession<'_> {
         let ids = parse_instruments(&req.instruments)?;
         let mut config = req.eval_config;
         config.param_overrides = req.params.into_iter().collect();
-        let store = self.crypto_store();
+        let store = self.crypto_store()?;
         let mut report = qsuite_eval::evaluate_time_series_factor(&store, &spec, &ids, &config)?;
         check_stop(stop)?;
         if !req.include_series {
@@ -64,7 +68,7 @@ impl KernelSession<'_> {
                 spec,
             });
         }
-        let store = self.crypto_store();
+        let store = self.crypto_store()?;
         let view = load_crypto_view(
             &store,
             &CryptoDataRequest {
@@ -105,7 +109,7 @@ impl KernelSession<'_> {
             fields = fields.union(&FieldSet::from_checked(&checked));
             extras.push(checked);
         }
-        let store = self.crypto_store();
+        let store = self.crypto_store()?;
         let view = load_crypto_view(
             &store,
             &CryptoDataRequest {
@@ -238,7 +242,7 @@ impl KernelSession<'_> {
             .validate()
             .map_err(|e| ProtoError::Config(e.to_string()))?;
 
-        let store = self.crypto_store();
+        let store = self.crypto_store()?;
         if !req.mounted_factors.is_empty() {
             let manifest = store
                 .read_manifest()

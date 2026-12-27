@@ -40,8 +40,7 @@ fn write_batch(path: &Path, schema: Schema, columns: Vec<ArrayRef>) -> Result<()
     Ok(())
 }
 
-fn read_batches(path: &Path) -> Result<Vec<RecordBatch>, StoreError> {
-    let file = File::open(path)?;
+fn read_batches_from_file(file: File) -> Result<Vec<RecordBatch>, StoreError> {
     let reader = ParquetRecordBatchReaderBuilder::try_new(file)?.build()?;
     let mut batches = Vec::new();
     for batch in reader {
@@ -200,8 +199,12 @@ pub fn write_crypto_instruments_parquet(
 }
 
 pub fn read_crypto_instruments_parquet(path: &Path) -> Result<Vec<CryptoInstrument>, StoreError> {
+    read_crypto_instruments_file(File::open(path)?)
+}
+
+pub fn read_crypto_instruments_file(file: File) -> Result<Vec<CryptoInstrument>, StoreError> {
     let mut rows = Vec::new();
-    for batch in read_batches(path)? {
+    for batch in read_batches_from_file(file)? {
         let id_col = col::<StringArray>(&batch, "instrument_id")?;
         let kind_col = col::<StringArray>(&batch, "product_kind")?;
         let exch_col = col::<StringArray>(&batch, "exchange")?;
@@ -311,8 +314,12 @@ pub fn write_crypto_klines_parquet(path: &Path, rows: &[CryptoKline]) -> Result<
 }
 
 pub fn read_crypto_klines_parquet(path: &Path) -> Result<Vec<CryptoKline>, StoreError> {
+    read_crypto_klines_file(File::open(path)?)
+}
+
+pub fn read_crypto_klines_file(file: File) -> Result<Vec<CryptoKline>, StoreError> {
     let mut rows = Vec::new();
-    for batch in read_batches(path)? {
+    for batch in read_batches_from_file(file)? {
         let id_col = col::<StringArray>(&batch, "instrument_id")?;
         let t_col = col::<Int64Array>(&batch, "open_time_ms")?;
         let o_col = col::<Decimal64Array>(&batch, "open")?;
@@ -402,8 +409,12 @@ pub fn write_crypto_mark_index_parquet(
 pub fn read_crypto_mark_index_parquet(
     path: &Path,
 ) -> Result<Vec<CryptoMarkIndexKline>, StoreError> {
+    read_crypto_mark_index_file(File::open(path)?)
+}
+
+pub fn read_crypto_mark_index_file(file: File) -> Result<Vec<CryptoMarkIndexKline>, StoreError> {
     let mut rows = Vec::new();
-    for batch in read_batches(path)? {
+    for batch in read_batches_from_file(file)? {
         let id_col = col::<StringArray>(&batch, "instrument_id")?;
         let t_col = col::<Int64Array>(&batch, "open_time_ms")?;
         let mo = col::<Decimal64Array>(&batch, "mark_open")?;
@@ -473,8 +484,12 @@ pub fn write_crypto_funding_rates_parquet(
 pub fn read_crypto_funding_rates_parquet(
     path: &Path,
 ) -> Result<Vec<CryptoFundingRate>, StoreError> {
+    read_crypto_funding_rates_file(File::open(path)?)
+}
+
+pub fn read_crypto_funding_rates_file(file: File) -> Result<Vec<CryptoFundingRate>, StoreError> {
     let mut rows = Vec::new();
-    for batch in read_batches(path)? {
+    for batch in read_batches_from_file(file)? {
         let id_col = col::<StringArray>(&batch, "instrument_id")?;
         let t_col = col::<Int64Array>(&batch, "funding_time_ms")?;
         let rate_col = col::<Decimal64Array>(&batch, "funding_rate")?;
@@ -549,8 +564,12 @@ pub fn write_crypto_oi_metrics_parquet(
 }
 
 pub fn read_crypto_oi_metrics_parquet(path: &Path) -> Result<Vec<CryptoOiMetrics>, StoreError> {
+    read_crypto_oi_metrics_file(File::open(path)?)
+}
+
+pub fn read_crypto_oi_metrics_file(file: File) -> Result<Vec<CryptoOiMetrics>, StoreError> {
     let mut rows = Vec::new();
-    for batch in read_batches(path)? {
+    for batch in read_batches_from_file(file)? {
         let id_col = col::<StringArray>(&batch, "instrument_id")?;
         let t_col = col::<Int64Array>(&batch, "sample_time_ms")?;
         let oi_col = col::<Decimal64Array>(&batch, "open_interest")?;

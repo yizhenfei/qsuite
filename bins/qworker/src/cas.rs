@@ -108,6 +108,10 @@ impl Index {
     }
 }
 
+const MAX_MANIFEST_BYTES: u64 = 64 * 1024 * 1024;
+
+#[cfg(test)]
+mod crypto_cold_cache_tests;
 #[cfg(test)]
 mod tests;
 
@@ -117,6 +121,23 @@ fn is_parquet(path: &Path) -> bool {
 
 fn is_hex_sha256(value: &str) -> bool {
     value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn is_safe_relative_parquet(rel: &str) -> bool {
+    !rel.is_empty()
+        && !rel.contains('\0')
+        && !rel.contains('\\')
+        && is_parquet(Path::new(rel))
+        && Path::new(rel)
+            .components()
+            .all(|c| matches!(c, Component::Normal(_)))
+}
+
+fn read_regular_file(path: &Path) -> Option<Vec<u8>> {
+    fs::symlink_metadata(path)
+        .ok()
+        .filter(|m| m.is_file())
+        .and_then(|_| fs::read(path).ok())
 }
 
 fn mismatch(path: &str) -> StoreError {
@@ -287,7 +308,7 @@ impl CasMarketStore {
         }
     }
 
-    fn get(&self, resource: &str) -> Result<impl Read + use<>, StoreError> {
+    fn get(&self, resource: &str) -> Result<(impl Read + use<>, Option<u64>), StoreError> {
         let mut tcp = TcpStream::connect(&self.master)?;
         tcp.set_read_timeout(Some(Duration::from_secs(60)))?;
         tcp.set_write_timeout(Some(Duration::from_secs(15)))?;
@@ -316,13 +337,52 @@ impl CasMarketStore {
             }
             return Err(io::Error::other(format!("CAS HTTP {status}")).into());
         }
-        let size = header
+        let content_length = header
             .lines()
             .filter_map(|l| l.split_once(':'))
             .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
-            .and_then(|(_, v)| v.trim().parse().ok())
-            .unwrap_or(u64::MAX);
-        Ok(reader.take(size))
+            .and_then(|(_, v)| v.trim().parse::<u64>().ok());
+        Ok((
+            reader.take(content_length.unwrap_or(u64::MAX)),
+            content_length,
+        ))
+    }
+
+    fn fetch_manifest_bytes(&self, resource: &str) -> Result<Vec<u8>, StoreError> {
+        let (stream, content_length) = self.get(resource)?;
+        if content_length.is_some_and(|len| len > MAX_MANIFEST_BYTES) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "CAS manifest exceeds size limit",
+            )
+            .into());
+        }
+        let mut fetched = Vec::new();
+        stream
+            .take(MAX_MANIFEST_BYTES + 1)
+            .read_to_end(&mut fetched)?;
+        if fetched.len() as u64 > MAX_MANIFEST_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "CAS manifest exceeds size limit",
+            )
+            .into());
+        }
+        if content_length.is_some_and(|len| fetched.len() as u64 != len) {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "truncated CAS manifest response",
+            )
+            .into());
+        }
+        Ok(fetched)
+    }
+
+    fn write_manifest_cache(&self, id: &str, bytes: &[u8]) -> Result<(), StoreError> {
+        let cached_path = self.manifest_cache_path(id);
+        fs::create_dir_all(self.root.join(MANIFESTS_DIR))?;
+        qsuite_storage::fs::atomic_write_bytes(&cached_path, bytes).map_err(io::Error::other)?;
+        Ok(())
     }
 
     fn flight(&self, key: &str) -> Arc<Mutex<()>> {
@@ -356,38 +416,30 @@ impl CasMarketStore {
             let matches = |bytes: &[u8]| format!("{:x}", Sha256::digest(bytes)) == id_lower;
             let valid_manifest = |bytes: &[u8]| matches(bytes) && validate(bytes).is_ok();
             let cached_path = self.manifest_cache_path(&id_lower);
-            if let Ok(cached) = fs::read(&cached_path)
+            if let Some(cached) = read_regular_file(&cached_path)
                 && valid_manifest(&cached)
             {
                 return Ok((id_lower, cached));
             }
             let flight = self.flight(&format!("manifest:{id_lower}"));
             let _guard = flight.lock().unwrap_or_else(|e| e.into_inner());
-            if let Ok(cached) = fs::read(&cached_path)
+            if let Some(cached) = read_regular_file(&cached_path)
                 && valid_manifest(&cached)
             {
                 return Ok((id_lower, cached));
             }
-            let mut fetched = Vec::new();
-            self.get(&format!("manifests/{id_lower}"))?
-                .take(64 * 1024 * 1024)
-                .read_to_end(&mut fetched)?;
+            let fetched = self.fetch_manifest_bytes(&format!("manifests/{id_lower}"))?;
             if !matches(&fetched) {
                 return Err(mismatch(&format!("manifests/{id_lower}.json")));
             }
             validate(&fetched)?;
-            qsuite_storage::fs::atomic_write_bytes(&cached_path, &fetched)
-                .map_err(io::Error::other)?;
+            self.write_manifest_cache(&id_lower, &fetched)?;
             Ok((id_lower, fetched))
         } else {
-            let mut fetched = Vec::new();
-            self.get("manifest")?
-                .take(64 * 1024 * 1024)
-                .read_to_end(&mut fetched)?;
+            let fetched = self.fetch_manifest_bytes("manifest")?;
             validate(&fetched)?;
             let id = format!("{:x}", Sha256::digest(&fetched));
-            let cached_path = self.manifest_cache_path(&id);
-            let _ = qsuite_storage::fs::atomic_write_bytes(&cached_path, &fetched);
+            self.write_manifest_cache(&id, &fetched)?;
             Ok((id, fetched))
         }
     }
@@ -474,14 +526,7 @@ impl CasMarketStore {
         size: u64,
         sha: &str,
     ) -> Result<(PathBuf, fs::File, CasReadLease), StoreError> {
-        let relative = Path::new(rel);
-        if root != self.root
-            || !is_parquet(relative)
-            || !relative
-                .components()
-                .all(|c| matches!(c, Component::Normal(_)))
-            || !is_hex_sha256(sha)
-        {
+        if root != self.root || !is_safe_relative_parquet(rel) || !is_hex_sha256(sha) {
             return Err(StoreError::InvariantViolation(
                 "invalid CAS reference".into(),
             ));
@@ -495,7 +540,7 @@ impl CasMarketStore {
         if let Some((file, lease)) = self.try_open_hit(&path, size, &sha_lower)? {
             return Ok((path, file, lease));
         }
-        let mut source = self.get(&format!("blobs/{sha_lower}"))?;
+        let (mut source, _) = self.get(&format!("blobs/{sha_lower}"))?;
         let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
         let mut hash = Sha256::new();
         let mut count = 0u64;

@@ -277,7 +277,11 @@ macro_rules! research_sorts {
         #[serde(rename_all = "snake_case")]
         pub enum FactorSortField {
             Id, Ir, Fitness, RankIcIr, AnnExcessReturn, MaxDrawdown, TwoSidedTurnover,
-            NetTop5Excess5d, NetTop5Excess10d, CreatedAt, UpdatedAt,
+            #[serde(rename = "net_top5_excess_5d", alias = "net_top5_excess5d")]
+            NetTop5Excess5d,
+            #[serde(rename = "net_top5_excess_10d", alias = "net_top5_excess10d")]
+            NetTop5Excess10d,
+            CreatedAt, UpdatedAt,
             $(#[serde(rename = $label)] $variant,)+
         }
 
@@ -286,7 +290,10 @@ macro_rules! research_sorts {
         pub enum FactorSetPriority {
             #[default]
             Fitness, Ir, AbsRankIcIr, LowTurnover, Margin,
-            NetTop5Excess5d, NetTop5Excess10d,
+            #[serde(rename = "net_top5_excess_5d", alias = "net_top5_excess5d")]
+            NetTop5Excess5d,
+            #[serde(rename = "net_top5_excess_10d", alias = "net_top5_excess10d")]
+            NetTop5Excess10d,
             CustomNetHeadExcess,
             $(#[serde(rename = $label)] $variant,)+
         }

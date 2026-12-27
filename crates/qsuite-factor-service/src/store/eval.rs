@@ -177,6 +177,30 @@ fn check_mining_arena_window(range: &MiningArenaRecord, start: &str, end: &str) 
     Ok(())
 }
 
+fn backfill_matches_source(source: &FactorEvalSummary, report: &FactorEvalReport) -> bool {
+    let c = &report.config;
+    c.data_latest_date.to_string() == source.data_latest_date
+        && c.start_date.to_string() == source.start_date
+        && c.end_date.to_string() == source.end_date
+        && c.universe == source.universe
+        && c.benchmark == source.benchmark
+        && i64::from(c.min_list_days) == source.min_list_days
+        && c.neutralize.to_string() == source.neutralize
+        && c.exec_price.to_string() == source.exec_price
+        && f64_bits(c.truncation.abs()) == f64_bits(source.truncation.abs())
+        && i64::try_from(c.decay).ok() == Some(source.decay)
+        && f64_bits(c.booksize) == f64_bits(source.booksize)
+        && i64::try_from(c.ic_horizon).ok() == Some(source.ic_horizon)
+        && c.quantiles == source.top_bottom_spread_ann.is_some()
+        && report.param_overrides_json == source.param_overrides_json
+}
+
+const MISSING_RESEARCH_SQL_PREDICATE: &str = "(
+    json_extract(e.detail_json, '$.research') IS NULL
+    OR json_type(e.detail_json, '$.research.top5_ir_10d') IS NULL
+    OR json_type(e.detail_json, '$.research.rank_ic_20d') IS NULL
+)";
+
 impl FactorService {
     pub fn holdout_locked_eval_settings(
         &self,
@@ -212,13 +236,31 @@ impl FactorService {
                 "backfill requires the current writable segment".into(),
             ));
         }
-        let eval = tx.query_row(
+        let study_fee_bps = qsuite_factor_types::eval::normalize_fee_bps(study.fee_bps);
+        let sql = format!(
             "SELECT e.* FROM study_segment_evals a JOIN factor_evals e ON e.id=a.eval_id AND e.factor_id=a.factor_id
-             WHERE a.study_id=? AND a.segment_seq=? AND a.factor_id=? AND e.id=?
-             AND e.eval_config_hash=? AND e.evaluated_at=? AND json_extract(e.detail_json, '$.research') IS NULL",
-            params![study_id,seq,factor_id,target.eval_id,target.eval_config_hash,target.evaluated_at],
-            FactorEvalSummary::from_row,
-        ).optional()?.ok_or_else(|| FactorServiceError::InvalidInput("evaluation changed or already backfilled".into()))?;
+             WHERE a.study_id=?1 AND a.segment_seq=?2 AND a.factor_id=?3 AND e.id=?4
+             AND e.eval_config_hash=?5 AND e.evaluated_at=?6
+             AND (COALESCE(e.fee_bps, 0.0) != ?7 OR {MISSING_RESEARCH_SQL_PREDICATE})"
+        );
+        let eval = tx
+            .query_row(
+                &sql,
+                params![
+                    study_id,
+                    seq,
+                    factor_id,
+                    target.eval_id,
+                    target.eval_config_hash,
+                    target.evaluated_at,
+                    study_fee_bps,
+                ],
+                FactorEvalSummary::from_row,
+            )
+            .optional()?
+            .ok_or_else(|| {
+                FactorServiceError::InvalidInput("evaluation changed or already backfilled".into())
+            })?;
         check_range(&study, seq, &eval.start_date, &eval.end_date)?;
         Ok(eval)
     }
@@ -244,9 +286,8 @@ impl FactorService {
             &report.config.end_date.to_string(),
         )?;
         check_holdout_eval_contract(tx, &study, seq, factor_id, report)?;
-        if record(tx, study_id, factor_id)?.expr_hash != report.expr_hash
-            || target.eval_config_hash != report.eval_config_hash
-        {
+        let factor = record(tx, study_id, factor_id)?;
+        if factor.expr_hash != report.expr_hash {
             return Err(FactorServiceError::InvalidInput(
                 "backfill source, configuration or market watermark changed".into(),
             ));
@@ -254,11 +295,58 @@ impl FactorService {
         let metrics = report.research.as_ref().ok_or_else(|| {
             FactorServiceError::InvalidInput("worker did not return research metrics".into())
         })?;
+        let source = tx
+            .query_row(
+                "SELECT e.* FROM study_segment_evals a JOIN factor_evals e ON e.id=a.eval_id AND e.factor_id=a.factor_id
+                 WHERE a.study_id=?1 AND a.segment_seq=?2 AND a.factor_id=?3 AND e.id=?4
+                   AND e.eval_config_hash=?5 AND e.evaluated_at=?6",
+                params![
+                    study_id,
+                    seq,
+                    factor_id,
+                    target.eval_id,
+                    target.eval_config_hash,
+                    target.evaluated_at,
+                ],
+                FactorEvalSummary::from_row,
+            )
+            .optional()?
+            .ok_or_else(|| {
+                FactorServiceError::InvalidInput("evaluation changed or already backfilled".into())
+            })?;
+        let study_fee_bps = qsuite_factor_types::eval::normalize_fee_bps(study.fee_bps);
+        let source_fee_bps = qsuite_factor_types::eval::normalize_fee_bps(source.fee_bps);
+        if f64_bits(source_fee_bps) != f64_bits(study_fee_bps) {
+            let report_fee_bps =
+                qsuite_factor_types::eval::normalize_fee_bps(report.config.fee_bps);
+            if f64_bits(report_fee_bps) != f64_bits(study_fee_bps) {
+                return Err(FactorServiceError::InvalidInput(
+                    "backfill report fee_bps does not match study".into(),
+                ));
+            }
+            if !backfill_matches_source(&source, report) {
+                return Err(FactorServiceError::InvalidInput(
+                    "backfill source, configuration or market watermark changed".into(),
+                ));
+            }
+            archive_eval(tx, &study, seq, &factor, report)?;
+            return Ok(());
+        }
+        if target.eval_config_hash != report.eval_config_hash {
+            return Err(FactorServiceError::InvalidInput(
+                "backfill source, configuration or market watermark changed".into(),
+            ));
+        }
         let changed = tx.execute(
-            "UPDATE factor_evals SET detail_json=json_set(detail_json, '$.research', json(?))
-             WHERE id=? AND factor_id=? AND eval_config_hash=? AND evaluated_at=?
-             AND data_latest_date=? AND json_extract(detail_json, '$.research') IS NULL
-             AND EXISTS(SELECT 1 FROM study_segment_evals a WHERE a.study_id=? AND a.segment_seq=?
+            "UPDATE factor_evals SET detail_json=json_set(detail_json, '$.research', json(?1))
+             WHERE id=?2 AND factor_id=?3 AND eval_config_hash=?4 AND evaluated_at=?5
+             AND data_latest_date=?6
+             AND (
+                 json_extract(detail_json, '$.research') IS NULL
+                 OR json_type(detail_json, '$.research.top5_ir_10d') IS NULL
+                 OR json_type(detail_json, '$.research.rank_ic_20d') IS NULL
+             )
+             AND EXISTS(SELECT 1 FROM study_segment_evals a WHERE a.study_id=?7 AND a.segment_seq=?8
                         AND a.factor_id=factor_evals.factor_id AND a.eval_id=factor_evals.id)",
             params![
                 serde_json::to_string(metrics)?,
@@ -548,31 +636,12 @@ impl FactorService {
     ) -> Result<FactorPage> {
         query.research.validate()?;
         let meta_filters = normalize_factor_filters(query)?;
-        if query.kind.is_some() && !query.kinds.is_empty() {
-            return Err(FactorServiceError::InvalidInput(
-                "cannot specify both kind and kinds".into(),
-            ));
-        }
+        let (effective_kinds, single_kind) = resolve_effective_kinds(query)?;
         if query.signal_role.is_some() && query.study_id.is_none() {
             return Err(FactorServiceError::InvalidInput(
                 "signal_role filter requires study_id".into(),
             ));
         }
-        let mut effective_kinds: Vec<FactorKind> = Vec::new();
-        if let Some(k) = query.kind {
-            effective_kinds.push(k);
-        } else {
-            for &k in &query.kinds {
-                if !effective_kinds.contains(&k) {
-                    effective_kinds.push(k);
-                }
-            }
-        }
-        let single_kind = if effective_kinds.len() == 1 {
-            Some(effective_kinds[0])
-        } else {
-            None
-        };
         let since = query.since.as_deref().map(normalize_since).transpose()?;
         let Some(mut conn) = self.open_ro_if_exists()? else {
             return Ok(FactorPage::default());
@@ -624,14 +693,12 @@ impl FactorService {
                     "backfill requires a nonnegative cursor and current writable segment".into(),
                 ));
             }
-            conditions.push_str(
-                " AND f.id > ? AND e.id IS NOT NULL AND (\
-                    json_extract(e.detail_json, '$.research') IS NULL \
-                    OR json_type(e.detail_json, '$.research.top5_ir_10d') IS NULL \
-                    OR json_type(e.detail_json, '$.research.rank_ic_20d') IS NULL\
-                )",
-            );
+            let study_fee_bps = qsuite_factor_types::eval::normalize_fee_bps(study.fee_bps);
+            conditions.push_str(&format!(
+                " AND f.id > ? AND e.id IS NOT NULL AND (COALESCE(e.fee_bps, 0.0) != ? OR {MISSING_RESEARCH_SQL_PREDICATE})"
+            ));
             values.push(rusqlite::types::Value::Integer(after));
+            values.push(rusqlite::types::Value::Real(study_fee_bps));
         }
         for bound in query.research.bounds(&Default::default(), None) {
             let mut field = if bound.field == "margin_bps" {
@@ -1017,6 +1084,7 @@ impl FactorService {
     pub fn list_global_factors_page(&self, query: &ListFactorsQuery) -> Result<FactorPage> {
         query.research.validate()?;
         let meta_filters = normalize_factor_filters(query)?;
+        let (effective_kinds, single_kind) = resolve_effective_kinds(query)?;
         if query.signal_role.is_some() {
             return Err(FactorServiceError::InvalidInput(
                 "signal_role filter requires study_id".into(),
@@ -1034,20 +1102,20 @@ impl FactorService {
             FactorSortOrder::Asc => "ASC",
             FactorSortOrder::Desc => "DESC",
         };
-        let mut conditions = String::from(
-            r"
+        let from = "
             FROM factors f
-            LEFT JOIN factor_curations c ON c.factor_id = f.id
-            LEFT JOIN mining_arena_factors rf_sel ON rf_sel.arena_id = ?7 AND rf_sel.factor_id = f.id
+            LEFT JOIN mining_arena_factors rf_sel ON rf_sel.arena_id = ?7 AND rf_sel.factor_id = f.id";
+        let eval_join = "
             LEFT JOIN factor_evals e ON e.id = COALESCE(
                 rf_sel.eval_id,
                 (SELECT v.id FROM factor_evals v
                  WHERE v.factor_id = f.id AND (?1 IS NULL OR v.universe = ?1)
                  ORDER BY v.evaluated_at DESC, v.id DESC LIMIT 1)
-            )
+            )";
+        let mut conditions = String::from(
+            r"
             WHERE (?8 IS NULL OR f.market = ?8)
               AND (?7 IS NULL OR rf_sel.factor_id IS NOT NULL)
-              AND (?1 IS NULL OR e.id IS NOT NULL)
               AND (?3 IS NULL OR f.source = ?3)
               AND (?4 IS NULL OR f.created_at >= ?4)
               AND (?5 IS NULL OR f.kind = ?5)
@@ -1056,16 +1124,30 @@ impl FactorService {
                    OR coalesce(f.description, '') LIKE ?6 ESCAPE '\'
                    OR lower(coalesce(f.source_model, '')) LIKE ?6 ESCAPE '\'
                    OR f.expr_toml LIKE ?6 ESCAPE '\')
-              AND (?2 IS NULL OR rf_sel.status = ?2)
             ",
         );
+        // Align status filter with projected status:
+        // - Global registry (arena_id = None): every factor has implicit status 'draft'.
+        // - Arena scope (arena_id = Some): rf_sel.status is NOT NULL ('accepted' | 'rejected').
+        match (query.arena_id, query.status) {
+            (_, None) | (None, Some(FactorStatus::Draft)) => {}
+            (Some(_), Some(_)) => conditions.push_str(" AND rf_sel.status = ?2"),
+            (None, Some(_)) => conditions.push_str(" AND 1 = 0"),
+        }
         let mut values = Vec::new();
-        if let Some(verdict) = query
+        if effective_kinds.len() > 1 {
+            let placeholders = vec!["?"; effective_kinds.len()].join(",");
+            conditions.push_str(&format!(" AND f.kind IN ({placeholders})"));
+            for k in &effective_kinds {
+                values.push(rusqlite::types::Value::Text(k.to_string()));
+            }
+        }
+        let verdict = query
             .verdict
             .as_deref()
             .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
+            .filter(|s| !s.is_empty());
+        let curation_join = if let Some(verdict) = verdict {
             match verdict {
                 "pending" => conditions.push_str(" AND c.factor_id IS NULL"),
                 "dup" => conditions.push_str(" AND c.verdict LIKE 'dup_%'"),
@@ -1077,14 +1159,19 @@ impl FactorService {
                     values.push(rusqlite::types::Value::Text(other.to_owned()));
                 }
             }
-        }
+            "LEFT JOIN factor_curations c ON c.factor_id = f.id"
+        } else {
+            ""
+        };
         push_factor_metadata_filters(
             &mut conditions,
             &mut values,
             query.max_discovery_end_date,
             &meta_filters,
         );
+        let mut has_bounds = false;
         for bound in query.research.bounds(&Default::default(), None) {
+            has_bounds = true;
             let mut field = if bound.field == "margin_bps" {
                 "e.margin_bps".to_owned()
             } else {
@@ -1130,7 +1217,7 @@ impl FactorService {
             &query.status.map(|s| s.to_string()),
             &query.source.map(|s| s.to_string()),
             &since,
-            &query.kind.map(|k| k.to_string()),
+            &single_kind.map(|k| k.to_string()),
             &query.query.as_deref().and_then(like_pattern),
             &query.arena_id,
             &query.market,
@@ -1142,17 +1229,65 @@ impl FactorService {
         };
         let offset = i64::try_from(query.offset).unwrap_or(i64::MAX);
         let limit = i64::try_from(query.limit.clamp(1, 200)).unwrap_or(50);
-        let mut stmt = tx.prepare(&format!(
-            "SELECT f.id AS listed_id, f.market AS listed_market, e.* {conditions}
-             ORDER BY {order}
-             LIMIT ? OFFSET ?"
-        ))?;
-        let mut rows = stmt.query(rusqlite::params_from_iter(
-            bindings().chain([&limit as &dyn rusqlite::ToSql, &offset]),
-        ))?;
+        let sources = format!("{from} {curation_join}");
+        let universe = if query.universe.is_some() {
+            "AND e.id IS NOT NULL"
+        } else {
+            ""
+        };
         let mut page = FactorPage::default();
+        // ID order can stop at the page boundary. An arena already pins a
+        // single evaluation, so neither path needs to rank the full result.
+        let rank_once = has_bounds && query.arena_id.is_none() && query.sort != FactorSortField::Id;
+        let (sql, pagination) = if rank_once {
+            // Rank narrow keys once. The aggregate drives the LEFT JOIN so even
+            // an empty or out-of-range page returns its unpaginated total.
+            let sql = format!(
+                "WITH ranked AS MATERIALIZED (
+                     SELECT f.id AS listed_id, f.market AS listed_market, e.id AS eval_id,
+                            row_number() OVER (ORDER BY {order}) AS pos
+                     {sources} {eval_join} {conditions} {universe}
+                 )
+                 SELECT totals.page_total, r.listed_id, r.listed_market, e.*
+                 FROM (SELECT count(*) AS page_total FROM ranked) totals
+                 LEFT JOIN ranked r ON r.pos > ? AND r.pos <= ?
+                 LEFT JOIN factor_evals e ON e.id = r.eval_id
+                 ORDER BY r.pos"
+            );
+            (sql, [offset, offset.saturating_add(limit)])
+        } else {
+            // Sorting alone never affects membership. A universe alone only
+            // needs existence, except when an arena overrides the latest eval.
+            let (count_join, count_universe) = match (has_bounds, &query.universe, query.arena_id) {
+                (false, None, _) => ("", ""),
+                (false, Some(_), None) => (
+                    "",
+                    "AND EXISTS (SELECT 1 FROM factor_evals v WHERE v.factor_id=f.id AND v.universe=?1)",
+                ),
+                _ => (eval_join, universe),
+            };
+            page.total = tx.query_row(
+                &format!("SELECT count(*) {sources} {count_join} {conditions} {count_universe}"),
+                rusqlite::params_from_iter(bindings()),
+                |row| row.get(0),
+            )?;
+            let sql = format!(
+                "SELECT NULL AS page_total, f.id AS listed_id, f.market AS listed_market, e.*
+                 {sources} {eval_join} {conditions} {universe} ORDER BY {order} LIMIT ? OFFSET ?"
+            );
+            (sql, [limit, offset])
+        };
+        let mut stmt = tx.prepare(&sql)?;
+        let mut rows = stmt.query(rusqlite::params_from_iter(
+            bindings().chain(pagination.iter().map(|v| v as &dyn rusqlite::ToSql)),
+        ))?;
         while let Some(row) = rows.next()? {
-            let listed_id: i64 = row.get("listed_id")?;
+            if let Some(total) = row.get("page_total")? {
+                page.total = total;
+            }
+            let Some(listed_id) = row.get::<_, Option<i64>>("listed_id")? else {
+                break;
+            };
             let listed_market: String = row.get("listed_market")?;
             let eval = row
                 .get::<_, Option<i64>>("id")?
@@ -1171,11 +1306,6 @@ impl FactorService {
                 arena_ids: arena_ids_for_factor(&tx, listed_id)?,
             });
         }
-        page.total = tx.query_row(
-            &format!("SELECT count(*) {conditions}"),
-            rusqlite::params_from_iter(bindings()),
-            |row| row.get(0),
-        )?;
         page.universes = tx
             .prepare(
                 "SELECT DISTINCT e.universe
@@ -1185,30 +1315,12 @@ impl FactorService {
             )?
             .query_map(params![query.market.as_deref()], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?;
-        let (total_all, accepted_all, rejected_all): (usize, usize, usize) = match query.arena_id {
-            Some(rid) => tx.query_row(
-                "SELECT COUNT(*), COALESCE(SUM(status='accepted'), 0), COALESCE(SUM(status='rejected'), 0)
-                 FROM mining_arena_factors WHERE arena_id=?1",
-                [rid],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )?,
-            None => (
-                tx.query_row(
-                    "SELECT COUNT(*) FROM factors WHERE (?1 IS NULL OR market=?1) AND (?2 IS NULL OR kind=?2)",
-                    params![query.market.as_deref(), query.kind.map(|k| k.to_string())],
-                    |r| r.get(0),
-                )?,
-                0,
-                0,
-            ),
-        };
-        page.status_counts = FactorStatusCounts {
-            total: total_all,
-            draft: total_all.saturating_sub(accepted_all + rejected_all),
-            evaluated: 0,
-            accepted: accepted_all,
-            rejected: rejected_all,
-        };
+        page.status_counts = global_status_counts(
+            &tx,
+            query.arena_id,
+            query.market.as_deref(),
+            &effective_kinds,
+        )?;
         Ok(page)
     }
 
@@ -1654,13 +1766,55 @@ fn signal_role_sql_clause(role: StudySignalRole) -> &'static str {
     }
 }
 
+fn resolve_effective_kinds(
+    query: &ListFactorsQuery,
+) -> Result<(Vec<FactorKind>, Option<FactorKind>)> {
+    if query.kind.is_some() && !query.kinds.is_empty() {
+        return Err(FactorServiceError::InvalidInput(
+            "cannot specify both kind and kinds".into(),
+        ));
+    }
+    let mut effective_kinds: Vec<FactorKind> = Vec::new();
+    if let Some(k) = query.kind {
+        effective_kinds.push(k);
+    } else {
+        for &k in &query.kinds {
+            if !effective_kinds.contains(&k) {
+                effective_kinds.push(k);
+            }
+        }
+    }
+    let single_kind = (effective_kinds.len() == 1).then(|| effective_kinds[0]);
+    Ok((effective_kinds, single_kind))
+}
+
+fn collect_status_counts(
+    conn: &Connection,
+    sql: &str,
+    args: Vec<rusqlite::types::Value>,
+) -> Result<FactorStatusCounts> {
+    let mut counts = FactorStatusCounts::default();
+    let mut stmt = conn.prepare(sql)?;
+    let mut rows = stmt.query(rusqlite::params_from_iter(args))?;
+    while let Some(row) = rows.next()? {
+        let count = row.get::<_, usize>(1)?;
+        match parse_stored(row.get(0)?)? {
+            FactorStatus::Draft => counts.draft = count,
+            FactorStatus::Evaluated => counts.evaluated = count,
+            FactorStatus::Accepted => counts.accepted = count,
+            FactorStatus::Rejected => counts.rejected = count,
+        }
+        counts.total += count;
+    }
+    Ok(counts)
+}
+
 fn status_counts(
     conn: &Connection,
     study_id: i64,
     kinds: &[FactorKind],
     signal_role: Option<StudySignalRole>,
 ) -> Result<FactorStatusCounts> {
-    let mut counts = FactorStatusCounts::default();
     let role_clause = signal_role.map_or("", signal_role_sql_clause);
     let (sql, args): (String, Vec<rusqlite::types::Value>) = if kinds.is_empty() {
         (
@@ -1688,19 +1842,61 @@ fn status_counts(
             args,
         )
     };
-    let mut stmt = conn.prepare(&sql)?;
-    let mut rows = stmt.query(rusqlite::params_from_iter(args))?;
-    while let Some(row) = rows.next()? {
-        let count = row.get::<_, usize>(1)?;
-        match parse_stored(row.get(0)?)? {
-            FactorStatus::Draft => counts.draft = count,
-            FactorStatus::Evaluated => counts.evaluated = count,
-            FactorStatus::Accepted => counts.accepted = count,
-            FactorStatus::Rejected => counts.rejected = count,
+    collect_status_counts(conn, &sql, args)
+}
+
+fn global_status_counts(
+    conn: &Connection,
+    arena_id: Option<i64>,
+    market: Option<&str>,
+    kinds: &[FactorKind],
+) -> Result<FactorStatusCounts> {
+    let kind_clause = if kinds.is_empty() {
+        String::new()
+    } else {
+        let placeholders = vec!["?"; kinds.len()].join(",");
+        format!(" AND f.kind IN ({placeholders})")
+    };
+    let market_val = market.map_or(rusqlite::types::Value::Null, |m| {
+        rusqlite::types::Value::Text(m.to_owned())
+    });
+    match arena_id {
+        Some(rid) => {
+            let mut args = vec![rusqlite::types::Value::Integer(rid), market_val];
+            for k in kinds {
+                args.push(rusqlite::types::Value::Text(k.to_string()));
+            }
+            let sql = format!(
+                "SELECT rf.status, COUNT(*)
+                 FROM mining_arena_factors rf
+                 JOIN factors f ON f.id = rf.factor_id
+                 WHERE rf.arena_id = ?1
+                   AND (?2 IS NULL OR f.market = ?2){kind_clause}
+                 GROUP BY rf.status"
+            );
+            collect_status_counts(conn, &sql, args)
         }
-        counts.total += count;
+        None => {
+            let mut args = vec![market_val];
+            for k in kinds {
+                args.push(rusqlite::types::Value::Text(k.to_string()));
+            }
+            let sql = format!(
+                "SELECT COUNT(*)
+                 FROM factors f
+                 WHERE (?1 IS NULL OR f.market = ?1){kind_clause}"
+            );
+            let total: usize =
+                conn.query_row(&sql, rusqlite::params_from_iter(args), |r| r.get(0))?;
+            Ok(FactorStatusCounts {
+                total,
+                draft: total,
+                evaluated: 0,
+                accepted: 0,
+                rejected: 0,
+            })
+        }
     }
-    Ok(counts)
 }
 
 fn check_mining_arena_contract(
@@ -2136,4 +2332,81 @@ JOIN study_factors sf ON sf.factor_id=f.id AND sf.study_id=?2
         });
     }
     Ok(items)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn global_count_follows_the_selected_eval_and_survives_empty_pages() {
+        let dir = std::env::temp_dir().join(format!("qsuite-global-page-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let service = FactorService::open_pool_default(dir.join("factors.db")).unwrap();
+        service.write_tx(|tx| {
+            tx.execute_batch(
+                "INSERT INTO factors(id,kind,source,expr_hash,created_at,updated_at) VALUES
+                 (1,'gru','gru','a','t','t'),(2,'gru','gru','b','t','t'),(3,'gru','gru','c','t','t');
+                 WITH scores(id,factor_id,margin) AS (VALUES (1,1,8),(2,1,0),(3,2,8))
+                 INSERT INTO factor_evals(
+                     id,factor_id,eval_config_hash,universe,margin_bps,data_latest_date,start_date,end_date,
+                     trading_days,min_list_days,neutralize,exec_price,truncation,decay,booksize,ic_horizon,
+                     param_overrides_json,ic_periods,excess_pnl,total_excess_return,ann_excess_return,
+                     ann_raw_return,max_drawdown,max_dd_days,win_days_ratio,avg_long_count,avg_pool_count,
+                     limit_up_blocked_count,limit_up_blocked_ratio,limit_down_blocked_count,suspended_blocked_count,
+                     detail_json,evaluated_at)
+                 SELECT id,factor_id,id,'all-stock',margin,'d','d','d',1,0,'none','open',0,0,1,1,
+                        '{}',1,0,0,0,0,0,0,0,0,0,0,0,0,0,'{}','t' FROM scores;
+                 INSERT INTO mining_arenas(id,name,universe,benchmark,neutralize,exec_price,start_date,end_date,created_at,updated_at)
+                 VALUES(1,'pinned','all-stock','000300.SH','none','open','d','d','t','t');
+                 INSERT INTO mining_arena_factors(arena_id,factor_id,eval_id,status,origin,added_at,updated_at)
+                 VALUES(1,1,1,'accepted','gru','t','t');",
+            )?;
+            Ok(())
+        }).unwrap();
+        let mut q = ListFactorsQuery {
+            sort: FactorSortField::Fitness,
+            ..Default::default()
+        };
+        let all = service.list_global_factors_page(&q).unwrap();
+        assert_eq!(all.total, 3);
+        assert_eq!(all.items[0].eval.as_ref().unwrap().id, 2);
+        assert!(all.items[2].eval.is_none());
+
+        q.verdict = Some("pending".into());
+        let pending = service.list_global_factors_page(&q).unwrap();
+        assert_eq!(pending.total, 3);
+        assert_eq!(pending.items.len(), pending.total);
+        q.verdict = Some("keep".into());
+        assert_eq!(service.list_global_factors_page(&q).unwrap().total, 0);
+        q.verdict = None;
+        q.universe = Some("all-stock".into());
+        let universe = service.list_global_factors_page(&q).unwrap();
+        assert_eq!(universe.total, 2);
+        assert_eq!(universe.items.len(), 2);
+        q.universe = None;
+        q.research.min_margin_bps = Some(1.0);
+        let filtered = service.list_global_factors_page(&q).unwrap();
+        assert_eq!(filtered.total, 1);
+        assert_eq!(filtered.items[0].factor.id, 2);
+        q.offset = usize::MAX;
+        let empty = service.list_global_factors_page(&q).unwrap();
+        assert!(empty.items.is_empty());
+        assert_eq!(empty.total, 1);
+        assert_eq!(empty.status_counts, all.status_counts);
+        assert_eq!(empty.universes, all.universes);
+
+        q.offset = 0;
+        q.universe = Some("other".into());
+        let missing = service.list_global_factors_page(&q).unwrap();
+        assert_eq!(missing.total, 0);
+        assert!(missing.items.is_empty());
+        q.arena_id = Some(1);
+        let pinned = service.list_global_factors_page(&q).unwrap();
+        assert_eq!(pinned.total, 1);
+        assert_eq!(pinned.items[0].eval.as_ref().unwrap().id, 1);
+        assert_eq!(pinned.status_counts.accepted, 1);
+        drop(service);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }

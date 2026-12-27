@@ -1130,50 +1130,6 @@ fn fuse_day_members(
     }
 }
 
-fn linear_config_hash_view(c: &CombineConfig) -> serde_json::Value {
-    let mut view = if c.is_zero_param_linear() {
-        serde_json::json!({
-            "effective_preprocess": c.effective_preprocess(),
-            "winsor_clip_sigma": c.effective_winsor_clip_sigma(),
-            "signal_ema_halflife": c.signal_ema_halflife,
-            "sample_filter": c.sample_filter,
-            "rank_within_filtered": c.rank_within_filtered,
-            "predict_scope": c.predict_scope,
-            "linear": c.linear,
-        })
-    } else {
-        serde_json::json!({
-            "window_mode": c.window_mode,
-            "train_window": c.train_window,
-            "valid_window": c.valid_window,
-            "retrain_every": c.retrain_every,
-            "embargo_days": c.embargo_days,
-            "label_horizon": c.label_horizon,
-            "label_mode": c.label_mode,
-            "preprocess": c.effective_preprocess(),
-            "winsor_clip_sigma": c.effective_winsor_clip_sigma(),
-            "label_neutralize": c.label_neutralize,
-            "sample_weight_mode": c.sample_weight_mode,
-            "signal_ema_halflife": c.signal_ema_halflife,
-            "sample_filter": c.sample_filter,
-            "rank_within_filtered": c.rank_within_filtered,
-            "predict_scope": c.predict_scope,
-            "ts_norm_window": c.ts_norm_window,
-            "vol_halflife_bars": c.vol_halflife_bars,
-            "linear": c.linear,
-        })
-    };
-    if let Some(pn) = &c.post_neutralize {
-        view.as_object_mut()
-            .expect("linear hash view is object")
-            .insert(
-                "post_neutralize".into(),
-                serde_json::to_value(pn).expect("serializable post_neutralize"),
-            );
-    }
-    view
-}
-
 fn combo_hash(
     factors: &[CombineFactorMeta],
     extra_factors: &[CombineFactorMeta],
@@ -1224,7 +1180,7 @@ fn combo_hash(
             "combine_linear_v1",
             ctx.0.manifest_id.as_str(),
             hashes,
-            linear_config_hash_view(combine_config),
+            combine_config.linear_config_hash_view(),
             eval_details,
         ))
     } else {
@@ -4367,7 +4323,7 @@ fn run_time_series_combine_with_threads(
         serde_json::to_vec(&(
             "ts_combine_linear_v1",
             &factor_metas,
-            linear_config_hash_view(combine_config),
+            combine_config.linear_config_hash_view(),
             eval_config.interval.as_str(),
             eval_config.start_time_ms,
             eval_config.end_time_ms,

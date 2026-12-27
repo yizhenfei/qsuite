@@ -100,15 +100,17 @@ export function formatFactorSetLineage(set: StudyFactorSetRecord): string {
     case 'derived': {
       if (set.spec.rolling) {
         if (set.parent_set_id) {
-          return `因子集 ${set.parent_set_name ?? '#' + set.parent_set_id} · 滚动筛选`;
+          return `因子集 ${set.parent_set_name ?? '#' + set.parent_set_id}${set.spec.accepted_only ? '（仅已采纳）' : ''} · 滚动筛选`;
         }
         if (set.spec.rolling.auto_import_global !== false) {
-          return '全局因子库 · 滚动筛选';
+          return set.spec.accepted_only
+            ? '全局因子库（仅已采纳） · 滚动筛选'
+            : '全局因子库 · 滚动筛选';
         }
         return `${set.spec.accepted_only ? '仅已采纳' : '全部已评测'} · 滚动筛选`;
       }
       const base = set.parent_set_id
-        ? `因子集 ${set.parent_set_name ?? '#' + set.parent_set_id}`
+        ? `因子集 ${set.parent_set_name ?? '#' + set.parent_set_id}${set.spec.accepted_only ? '（仅已采纳）' : ''}`
         : set.spec.accepted_only ? '仅已采纳' : '全部已评测';
       const op = set.spec.combine_op;
       const verb = { union: '并入', intersect: '交集', subtract: '排除' };

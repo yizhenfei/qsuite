@@ -162,7 +162,7 @@ flowchart TD
 - **GC 与开发沙盒联动**：
   - `StorageMaintenanceWorker` 在每晚维护窗口同时对 `<market_dir>` 与 `<market_dir>/crypto`（若存在且非只读）执行 `gc_unreferenced_parquet`；
   - `scripts/init-dev-home.sh` 在只读模式下天然共享 `<market_dir>/crypto`，在 `--writable-market` 模式下同步使用 `cp -c` / `--reflink=auto` 克隆 `crypto/{manifest.json,data,patches}`；
-  - `qsuited` 内网 CAS 服务新增 `/internal/v1/cas/crypto/manifest` 并放行 `crypto/data/*` 内容哈希校验读取，供无公网 `qworker` 按需拉取并缓存在本地磁盘 CAS 中。
+  - `qsuited` 内网 CAS 服务提供 `/internal/v1/cas/crypto/{manifest,manifests/{manifest_id},blobs/{sha256}}` 并放行 `crypto/data/*` 内容哈希校验读取；无公网 `qworker` 将清单与 Parquet 分片分别缓存于 `<cache_root>/crypto/manifests/<manifest_id>.json` 与 `<cache_root>/crypto/blobs/<sha256[..2]>/<sha256>.parquet`，由 `CryptoDataStore` 经 `MarketFileResolver` 统一解析并持读租约校验读取。
 
 ### 3.3 5 张核心 Parquet 表结构与全定点精度规范
 

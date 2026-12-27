@@ -291,21 +291,29 @@ fn validated_extra_and_column_configs(
 
 fn check_duplicates(
     db: &Connection,
-    study_id: i64,
+    study: &StudyRecord,
     name: Option<&str>,
     ids: &[i64],
     config: &CombineConfig,
 ) -> Result<()> {
-    let canonical = serde_json::to_string(config)?;
+    let canonical = config.canonical_dedup_key()?;
+    let study_fee_bps = qsuite_factor_types::eval::normalize_fee_bps(study.fee_bps);
     let mut stmt = db.prepare(
         "SELECT r.task_id,r.target_name,r.input_factor_ids_json,r.combine_config_json,0
  FROM study_combine_runs r INNER JOIN tasks t ON t.task_id=r.task_id
  WHERE r.study_id=?1 AND t.status IN ('queued','running','pausing','paused')
  UNION ALL SELECT f.id,f.name,s.input_factors_json,s.combine_config_json,1 FROM study_factors sf
  JOIN factors f ON f.id=sf.factor_id JOIN factor_combine_specs s ON s.factor_id=f.id
- WHERE sf.study_id=?1 AND f.kind IN ('lgbm','linear')",
+ WHERE sf.study_id=?1 AND f.kind IN ('lgbm','linear')
+   AND EXISTS (
+       SELECT 1 FROM study_segment_evals sse
+       JOIN factor_evals e ON e.id=sse.eval_id
+       WHERE sse.study_id=?1 AND sse.factor_id=f.id
+         AND sse.segment_seq<=?2
+         AND COALESCE(e.fee_bps, 0.0)=?3
+   )",
     )?;
-    let mut rows = stmt.query([study_id])?;
+    let mut rows = stmt.query(params![study.id, study.current_segment_seq, study_fee_bps])?;
     while let Some(r) = rows.next()? {
         let id: i64 = r.get(0)?;
         let model: bool = r.get(4)?;
@@ -313,7 +321,7 @@ fn check_duplicates(
             return Err(Conflict(format!("name reserved by combine run #{id}")));
         }
         let saved: CombineConfig = serde_json::from_str(&r.get::<_, String>(3)?)?;
-        if serde_json::to_string(&saved)? != canonical {
+        if saved.canonical_dedup_key()? != canonical {
             continue;
         }
         let raw: String = r.get(2)?;
@@ -332,6 +340,101 @@ fn check_duplicates(
                 "same combination already exists as {kind} #{id}"
             )));
         }
+    }
+    Ok(())
+}
+
+fn is_reusable_stale_fee_combine_model(
+    db: &Connection,
+    study: &StudyRecord,
+    existing_id: i64,
+    ids: &[i64],
+    config: &CombineConfig,
+) -> Result<bool> {
+    let target_kind = match config.model_kind() {
+        qsuite_factor_types::combine::CombineModelKind::Lgbm => "lgbm",
+        qsuite_factor_types::combine::CombineModelKind::Linear => "linear",
+    };
+    let row = db
+        .query_row(
+            "SELECT f.kind, s.input_factors_json, s.combine_config_json
+             FROM study_factors sf
+             JOIN factors f ON f.id = sf.factor_id
+             JOIN factor_combine_specs s ON s.factor_id = f.id
+             WHERE sf.study_id = ?1 AND f.id = ?2",
+            params![study.id, existing_id],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((kind, raw_inputs, raw_config)) = row else {
+        return Ok(false);
+    };
+    if kind != target_kind {
+        return Ok(false);
+    }
+    let saved: CombineConfig = serde_json::from_str(&raw_config)?;
+    if saved.canonical_dedup_key()? != config.canonical_dedup_key()? {
+        return Ok(false);
+    }
+    let mut existing: Vec<i64> = serde_json::from_str::<Vec<LgbmInputFactorSnapshot>>(&raw_inputs)?
+        .into_iter()
+        .filter_map(|s| s.id)
+        .collect();
+    existing.sort_unstable();
+    if existing != ids {
+        return Ok(false);
+    }
+    let study_fee_bps = qsuite_factor_types::eval::normalize_fee_bps(study.fee_bps);
+    let has_matching_fee_eval: bool = db.query_row(
+        "SELECT EXISTS(
+             SELECT 1 FROM study_segment_evals sse
+             JOIN factor_evals e ON e.id = sse.eval_id
+             WHERE sse.study_id = ?1
+               AND sse.factor_id = ?2
+               AND sse.segment_seq <= ?3
+               AND COALESCE(e.fee_bps, 0.0) = ?4
+         )",
+        params![
+            study.id,
+            existing_id,
+            study.current_segment_seq,
+            study_fee_bps
+        ],
+        |r| r.get(0),
+    )?;
+    Ok(!has_matching_fee_eval)
+}
+
+fn check_target_name(
+    tx: &Connection,
+    study: &StudyRecord,
+    name: Option<&str>,
+    ids: &[i64],
+    config: &CombineConfig,
+) -> Result<()> {
+    let Some(name) = name else {
+        return Ok(());
+    };
+    let existing: Option<i64> = tx
+        .query_row(
+            "SELECT id FROM factors WHERE market = ?1 AND name = ?2",
+            params![study.market, name],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(existing_id) = existing
+        && !is_reusable_stale_fee_combine_model(tx, study, existing_id, ids, config)?
+    {
+        return Err(FactorServiceError::DuplicateName {
+            existing_id,
+            name: name.into(),
+        });
     }
     Ok(())
 }
@@ -374,20 +477,6 @@ impl FactorService {
             .filter(|s| !s.is_empty());
         if let Some(name) = name {
             validate_factor_name(name)?;
-            let existing: Option<i64> = tx
-                .query_row(
-                    "SELECT f.id FROM factors f JOIN study_factors sf ON sf.factor_id=f.id
-                     WHERE sf.study_id=? AND f.name=?",
-                    params![study.id, name],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            if let Some(existing_id) = existing {
-                return Err(FactorServiceError::DuplicateName {
-                    existing_id,
-                    name: name.into(),
-                });
-            }
         }
         if let Some(base) = input.base_factor_id
             && !tx.query_row(
@@ -415,6 +504,7 @@ impl FactorService {
             input.factor_set_id,
             &mut normalized_config,
         )?;
+        check_target_name(&tx, &study, name, &ids, &normalized_config)?;
         Ok(serde_json::json!({
             "valid": true,
             "study_id": study.id,
@@ -436,8 +526,9 @@ impl FactorService {
             )?;
         let mut ids: Vec<i64> = serde_json::from_str(&inputs)?;
         ids.sort_unstable();
+        let study = load_study(tx, Some(study_id))?;
         // Retry names can change, but input and configuration reservations still apply.
-        check_duplicates(tx, study_id, None, &ids, &serde_json::from_str(&config)?)?;
+        check_duplicates(tx, &study, None, &ids, &serde_json::from_str(&config)?)?;
         Ok(name)
     }
 
@@ -486,20 +577,6 @@ impl FactorService {
                 .filter(|s| !s.is_empty());
             if let Some(name) = name {
                 validate_factor_name(name)?;
-                let existing = tx
-                    .query_row(
-                        "SELECT f.id FROM factors f JOIN study_factors sf ON sf.factor_id=f.id
-  WHERE sf.study_id=? AND f.name=?",
-                        params![study.id, name],
-                        |r| r.get(0),
-                    )
-                    .optional()?;
-                if let Some(existing_id) = existing {
-                    return Err(FactorServiceError::DuplicateName {
-                        existing_id,
-                        name: name.into(),
-                    });
-                }
             }
             if let Some(base) = input.base_factor_id
             && !tx.query_row(
@@ -528,7 +605,8 @@ impl FactorService {
                 input.factor_set_id,
                 &mut normalized_config,
             )?;
-            check_duplicates(tx, study.id, name, &ids, &normalized_config)?;
+            check_target_name(tx, &study, name, &ids, &normalized_config)?;
+            check_duplicates(tx, &study, name, &ids, &normalized_config)?;
             let stamp = now();
             let task_id = TaskStore::create_task_with_submitter_in(
                 tx,
@@ -1153,16 +1231,19 @@ impl FactorService {
         let db = conn.transaction()?;
         let study = load_study(&db, Some(study_id))?;
         eval::check_seq(&study, segment_seq)?;
+        let fee_bps = qsuite_factor_types::eval::normalize_fee_bps(study.fee_bps);
         let ids = db
             .prepare(
                 "SELECT f.id FROM study_factors sf JOIN factors f ON f.id=sf.factor_id
              WHERE sf.study_id=?1 AND sf.status='accepted' AND f.kind IN ('lgbm','linear')
              AND NOT EXISTS(
-                SELECT 1 FROM study_segment_evals
-                WHERE study_id=?1 AND factor_id=f.id AND segment_seq=?2
+                SELECT 1 FROM study_segment_evals sse
+                JOIN factor_evals fe ON fe.id=sse.eval_id
+                WHERE sse.study_id=?1 AND sse.factor_id=f.id AND sse.segment_seq=?2
+                  AND COALESCE(fe.fee_bps, 0.0)=?3
              ) ORDER BY f.id",
             )?
-            .query_map(params![study_id, segment_seq], |r| r.get(0))?
+            .query_map(params![study_id, segment_seq, fee_bps], |r| r.get(0))?
             .collect::<rusqlite::Result<Vec<i64>>>()?;
         let models = ids
             .into_iter()
@@ -1182,6 +1263,7 @@ impl FactorService {
         let db = conn.unchecked_transaction()?;
         let study = load_study(&db, Some(study_id))?;
         eval::check_seq(&study, segment_seq)?;
+        let fee_bps = qsuite_factor_types::eval::normalize_fee_bps(study.fee_bps);
         let ids = db
             .prepare(
                 "SELECT f.id FROM study_factors sf
@@ -1190,11 +1272,13 @@ impl FactorService {
                  WHERE sf.study_id=?1 AND sf.status='accepted'
                    AND f.kind='gru'
                    AND NOT EXISTS(
-                       SELECT 1 FROM study_segment_evals
-                       WHERE study_id=?1 AND factor_id=f.id AND segment_seq=?2
+                       SELECT 1 FROM study_segment_evals sse
+                       JOIN factor_evals fe ON fe.id = sse.eval_id
+                       WHERE sse.study_id=?1 AND sse.factor_id=f.id AND sse.segment_seq=?2
+                         AND COALESCE(fe.fee_bps, 0.0)=?3
                    ) ORDER BY f.id",
             )?
-            .query_map(params![study_id, segment_seq], |r| r.get(0))?
+            .query_map(params![study_id, segment_seq, fee_bps], |r| r.get(0))?
             .collect::<rusqlite::Result<Vec<i64>>>()?;
         let models = ids
             .into_iter()
@@ -1302,6 +1386,7 @@ impl FactorService {
         } else {
             ""
         };
+        let fee_bps = qsuite_factor_types::eval::normalize_fee_bps(study.fee_bps);
         let sql = format!(
             "SELECT f.id
              FROM study_factors sf
@@ -1311,14 +1396,16 @@ impl FactorService {
                AND f.kind = 'expr'
                AND NOT EXISTS (
                    SELECT 1 FROM study_segment_evals sse
+                   JOIN factor_evals fe ON fe.id = sse.eval_id
                    WHERE sse.study_id = ?1 AND sse.factor_id = f.id AND sse.segment_seq = ?2
+                     AND COALESCE(fe.fee_bps, 0.0) = ?3
                )
                {active_guard}
              ORDER BY f.id"
         );
         let ids: Vec<i64> = db
             .prepare(&sql)?
-            .query_map(params![study_id, segment_seq], |r| r.get(0))?
+            .query_map(params![study_id, segment_seq, fee_bps], |r| r.get(0))?
             .collect::<rusqlite::Result<Vec<i64>>>()?;
         ids.into_iter()
             .map(|id| record(&db, study_id, id))
@@ -1347,6 +1434,7 @@ pub(crate) fn enqueue_segment_eval_in(
     if existing.is_some() {
         return Ok(existing);
     }
+    let fee_bps = qsuite_factor_types::eval::normalize_fee_bps(study.fee_bps);
     let factor_ids: Vec<i64> = tx
         .prepare(
             "SELECT f.id FROM study_factors sf
@@ -1356,11 +1444,13 @@ pub(crate) fn enqueue_segment_eval_in(
                AND f.kind IN ('lgbm', 'linear', 'gru')
                AND NOT EXISTS(
                    SELECT 1 FROM study_segment_evals sse
+                   JOIN factor_evals fe ON fe.id = sse.eval_id
                    WHERE sse.study_id = ?1 AND sse.factor_id = f.id AND sse.segment_seq = ?2
+                     AND COALESCE(fe.fee_bps, 0.0) = ?3
                )
              ORDER BY f.id",
         )?
-        .query_map(params![study_id, segment_seq], |r| r.get(0))?
+        .query_map(params![study_id, segment_seq, fee_bps], |r| r.get(0))?
         .collect::<rusqlite::Result<Vec<i64>>>()?;
     if factor_ids.is_empty() {
         return Ok(None);
