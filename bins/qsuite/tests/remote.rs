@@ -1114,6 +1114,26 @@ fn issue95_new_commands_error_envelopes_and_factor_binding() {
         vec![("PUT /studies/s", json!({"study":{"id":1,"fee_bps":7.5}}))],
     );
     assert_eq!(bodies[0], json!({"fee_bps":7.5}));
+    for target_status in ["completed", "voided"] {
+        let (_, bodies) = m.run(
+            &format!("study update s --status {target_status}"),
+            vec![(
+                "PUT /studies/s",
+                json!({"study":{"id":1,"status":target_status}}),
+            )],
+        );
+        assert_eq!(bodies[0], json!({"status":target_status}));
+    }
+    let update_help = m.cli("study update --help").output().unwrap();
+    assert_eq!(update_help.status.code(), Some(0));
+    let update_help_text = String::from_utf8(update_help.stdout).unwrap();
+    assert!(
+        update_help_text.contains("completed")
+            && update_help_text.contains("voided")
+            && update_help_text.contains("POST /api/studies/{target}/advance")
+            && !update_help_text.contains("study advance"),
+        "{update_help_text}"
+    );
     m.run(
         "study single-factor-benchmark s --segment 1",
         vec![(
