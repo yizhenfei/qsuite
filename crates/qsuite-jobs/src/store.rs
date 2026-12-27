@@ -213,6 +213,13 @@ UPDATE llm_providers SET max_concurrent_requests=1 WHERE protocol='codex_cli';"}
         name: "llm_provider_requires_approval",
         sql: "",
     },
+    Migration {
+        disable_foreign_keys: false,
+        namespace: NAMESPACE,
+        version: 24,
+        name: "llm_proposal_model_params",
+        sql: "",
+    },
 ];
 
 const JOB_SELECT: &str = "SELECT
@@ -1680,6 +1687,33 @@ fn apply_jobs_post_convergence_hook(
             "ALTER TABLE llm_providers ADD COLUMN requires_approval INTEGER NOT NULL DEFAULT 1 CHECK(requires_approval IN (0, 1));\nUPDATE llm_providers SET requires_approval = 0 WHERE protocol = 'codex_cli';",
         )?;
     }
+    if migration.name == "llm_proposal_model_params" {
+        for (col, ddl) in [
+            (
+                "reasoning_effort",
+                "ALTER TABLE llm_mining_proposals ADD COLUMN reasoning_effort TEXT;",
+            ),
+            (
+                "temperature",
+                "ALTER TABLE llm_mining_proposals ADD COLUMN temperature REAL CHECK (temperature IS NULL OR (temperature >= 0.0 AND temperature <= 2.0));",
+            ),
+            (
+                "batch_size",
+                "ALTER TABLE llm_mining_proposals ADD COLUMN batch_size INTEGER CHECK (batch_size IS NULL OR (batch_size >= 1 AND batch_size <= 128));",
+            ),
+            (
+                "model_explicit",
+                "ALTER TABLE llm_mining_proposals ADD COLUMN model_explicit INTEGER NOT NULL DEFAULT 0 CHECK (model_explicit IN (0, 1));",
+            ),
+        ] {
+            if !tx
+                .prepare("SELECT 1 FROM pragma_table_info('llm_mining_proposals') WHERE name = ?1")?
+                .exists([col])?
+            {
+                tx.execute_batch(ddl)?;
+            }
+        }
+    }
     Ok(())
 }
 
@@ -2243,12 +2277,21 @@ impl Store {
         })
     }
 
+    pub(crate) fn find_model_in(tx: &Connection, id: i64) -> Result<LlmModelRecord> {
+        find_model(tx, id)
+    }
+
     pub(crate) fn find_provider_in(tx: &Connection, id: &str) -> Result<LlmProviderRecord> {
         find_provider(tx, id)
     }
 
-    pub(crate) fn find_model_in(tx: &Connection, id: i64) -> Result<LlmModelRecord> {
-        find_model(tx, id)
+    pub(crate) fn list_providers_in(tx: &Connection) -> Result<Vec<LlmProviderRecord>> {
+        many(
+            tx,
+            "SELECT * FROM llm_providers ORDER BY sort_order,name COLLATE NOCASE,id",
+            [],
+            provider_row,
+        )
     }
 
     pub(crate) fn find_default_model_in(tx: &Connection) -> Result<LlmModelRecord> {
@@ -2267,6 +2310,38 @@ impl Store {
             JobsError::Invalid("no LLM model configured; specify model_id".into())
         })?;
         find_model(tx, id)
+    }
+
+    pub(crate) fn find_default_available_model_in(
+        tx: &Connection,
+        configured_providers: &std::collections::HashSet<String>,
+    ) -> Result<LlmModelRecord> {
+        let mut stmt = tx.prepare(
+            "SELECT m.id, m.provider_id
+             FROM llm_models m
+             JOIN llm_providers p ON p.id = m.provider_id
+             ORDER BY m.sort_order ASC, m.id ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+        })?;
+        for row in rows {
+            let (id, provider_id) = row?;
+            if configured_providers.contains(&provider_id) {
+                return find_model(tx, id);
+            }
+        }
+        Err(JobsError::Invalid(
+            "no available LLM model with configured provider credentials".into(),
+        ))
+    }
+
+    pub(crate) fn find_provider_name_in(tx: &Connection, id: &str) -> Result<Option<String>> {
+        Ok(tx
+            .query_row("SELECT name FROM llm_providers WHERE id=?1", [id], |row| {
+                row.get(0)
+            })
+            .optional()?)
     }
 
     pub(crate) fn submit_in(

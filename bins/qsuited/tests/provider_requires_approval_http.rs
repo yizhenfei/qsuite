@@ -160,6 +160,17 @@ async fn provider_requires_approval_http_e2e_and_rbac_boundaries() {
     assert_eq!(st, StatusCode::OK);
     assert_eq!(updated_p["requires_approval"], false);
 
+    let fake_codex = tmp.path().join("fake-codex.sh");
+    std::fs::write(&fake_codex, "#!/bin/sh\necho \"Logged in\"\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&fake_codex, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let mut codex_prov = manager.store().get_provider("codex").unwrap().input;
+    codex_prov.endpoint = fake_codex.display().to_string();
+    manager.update_provider("codex", &codex_prov).unwrap();
+
     // 3. Create a model under seeded codex (exempt) and look up seeded deepseek (requires_approval=true)
     let (st, created_codex_model) = send(
         &router,
@@ -209,7 +220,37 @@ async fn provider_requires_approval_http_e2e_and_rbac_boundaries() {
         .as_i64()
         .unwrap();
 
-    // 4. research-a submits proposal on exempt provider -> 201 with immediate status=approved + job_id
+    // 3b. GET /api/capabilities exposes requires_approval bool for available models without leaking host paths.
+    let (st, caps) = send(
+        &router,
+        Method::GET,
+        "/api/capabilities",
+        "research-a",
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let cap_models = caps["llm_mining"]["models"].as_array().unwrap();
+    let cap_codex = cap_models
+        .iter()
+        .find(|m| m["id"] == codex_model_id)
+        .expect("logged-in codex model visible in capabilities");
+    let cap_deepseek = cap_models
+        .iter()
+        .find(|m| m["id"] == deepseek_model_id)
+        .expect("configured deepseek model visible in capabilities");
+    assert_eq!(cap_codex["requires_approval"], false);
+    assert_eq!(cap_deepseek["requires_approval"], true);
+    let llm_caps_str = caps["llm_mining"].to_string();
+    assert!(
+        !llm_caps_str.contains(&fake_codex.display().to_string()),
+        "capabilities must not leak codex endpoint path: {llm_caps_str}"
+    );
+    assert!(!llm_caps_str.contains("http-test-deepseek-key"));
+    assert!(!llm_caps_str.contains("codex_cli"));
+
+    // 4. research-a submits proposal on exempt provider with explicit reasoning_effort + batch_size
+    //    -> 201 with immediate status=approved + job_id and persisted params in jobs.config_toml.
     let (st, p_auto) = send(
         &router,
         Method::POST,
@@ -218,6 +259,8 @@ async fn provider_requires_approval_http_e2e_and_rbac_boundaries() {
         Some(json!({
             "topic": "intraday reversal exempt",
             "requested_model_id": codex_model_id,
+            "reasoning_effort": "high",
+            "batch_size": 4,
             "max_candidates": 16
         })),
     )
@@ -227,6 +270,8 @@ async fn provider_requires_approval_http_e2e_and_rbac_boundaries() {
     assert_eq!(p_auto["reviewer_subject"], "auto");
     assert_eq!(p_auto["review_note"], "auto-approved");
     assert_eq!(p_auto["approved_model_id"], codex_model_id);
+    assert_eq!(p_auto["effective_reasoning_effort"], "high");
+    assert_eq!(p_auto["effective_batch_size"], 4);
     let auto_proposal_id = p_auto["id"].as_i64().unwrap();
     for token in ["research-a", "readonly-key", "admin-key"] {
         let (st, shown) = send(

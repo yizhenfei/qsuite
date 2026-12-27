@@ -4,6 +4,105 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
+const POSIX_HOST_ROOTS: &[&str] = &[
+    "Users/", "home/", "data/", "var/", "tmp/", "Volumes/", "opt/", "etc/", "private/", "root/",
+    "mnt/", "srv/", "run/", "usr/", "proc/", "sys/",
+];
+
+fn starts_host_path(rest: &str) -> Option<u8> {
+    if rest.starts_with("~/") {
+        return Some(b'/');
+    }
+    if let Some(after_slash) = rest.strip_prefix('/')
+        && POSIX_HOST_ROOTS
+            .iter()
+            .any(|root| after_slash.starts_with(root))
+    {
+        return Some(b'/');
+    }
+    let bytes = rest.as_bytes();
+    if bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && rest[1..].starts_with(":\\") {
+        return Some(b'\\');
+    }
+    None
+}
+
+fn is_path_hard_delim(b: u8) -> bool {
+    matches!(
+        b,
+        b'\r' | b'\n' | b',' | b';' | b'"' | b'\'' | b'`' | b'(' | b')' | b'[' | b']' | b'{' | b'}'
+    )
+}
+
+fn is_colon_delim(bytes: &[u8], idx: usize) -> bool {
+    bytes[idx] == b':'
+        && (idx + 1 == bytes.len()
+            || bytes[idx + 1].is_ascii_whitespace()
+            || is_path_hard_delim(bytes[idx + 1]))
+}
+
+/// Checks if `raw[pos..]` starts with whitespace followed by either another host path
+/// or `"and"`/`"or"` + whitespace + another host path (so `"path1 and path2"` redacts both).
+fn next_host_path_boundary(raw: &str, pos: usize) -> bool {
+    let bytes = raw.as_bytes();
+    let mut ws = pos;
+    while ws < bytes.len() && matches!(bytes[ws], b' ' | b'\t') {
+        ws += 1;
+    }
+    if ws == pos || ws >= bytes.len() {
+        return false;
+    }
+    if starts_host_path(&raw[ws..]).is_some() {
+        return true;
+    }
+    for conj in ["and", "or"] {
+        if raw[ws..]
+            .get(..conj.len())
+            .is_some_and(|s| s.eq_ignore_ascii_case(conj))
+        {
+            let mut after = ws + conj.len();
+            let before_ws = after;
+            while after < bytes.len() && matches!(bytes[after], b' ' | b'\t') {
+                after += 1;
+            }
+            if after > before_ws && after < bytes.len() && starts_host_path(&raw[after..]).is_some()
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Greedily consumes a full host path (including multi-space directory and file names such as
+/// `/tmp/market with spaces/sub dir/manifest.json` or `/data/market with spaces/cn_a`) up to
+/// an explicit structural delimiter so zero trailing segments leak.
+fn consume_host_path(raw: &str, start: usize, quote: Option<u8>) -> usize {
+    let bytes = raw.as_bytes();
+    if let Some(q) = quote {
+        let mut i = start;
+        while i < bytes.len() && bytes[i] != q && bytes[i] != b'\r' && bytes[i] != b'\n' {
+            i += 1;
+        }
+        return i;
+    }
+
+    let mut i = start;
+    while i < bytes.len() {
+        if is_path_hard_delim(bytes[i]) || is_colon_delim(bytes, i) {
+            break;
+        }
+        if matches!(bytes[i], b' ' | b'\t') && next_host_path_boundary(raw, i) {
+            break;
+        }
+        i += 1;
+    }
+    while i > start && matches!(bytes[i - 1], b' ' | b'\t') {
+        i -= 1;
+    }
+    i
+}
+
 /// Redacts host absolute paths, Bearer tokens, and secret key/value pairs from
 /// text returned to non-admin research or read-only API clients.
 pub fn sanitize_public_text(raw: &str) -> String {
@@ -50,57 +149,18 @@ pub fn sanitize_public_text(raw: &str) -> String {
             }
             continue;
         }
-        // Redact absolute POSIX paths with known host roots or 2+ segments
-        let boundary = i == 0
-            || matches!(
-                bytes[i - 1],
-                b' ' | b'\t' | b'\r' | b'\n' | b':' | b'=' | b'"' | b'\'' | b'(' | b'['
-            );
-        if boundary
-            && bytes[i] == b'/'
-            && let Some(rest) = raw[i..].get(1..)
-        {
-            let host_root = [
-                "Users/", "home/", "var/", "tmp/", "Volumes/", "opt/", "etc/", "private/", "root/",
-                "mnt/", "srv/",
-            ]
-            .into_iter()
-            .any(|p| rest.starts_with(p));
-            if host_root {
-                out.push_str("[REDACTED_PATH]");
-                i += 1;
-                while i < bytes.len()
-                    && !matches!(
-                        bytes[i],
-                        b' ' | b'\t'
-                            | b'\r'
-                            | b'\n'
-                            | b','
-                            | b';'
-                            | b'"'
-                            | b'\''
-                            | b')'
-                            | b']'
-                            | b'}'
-                    )
-                {
-                    i += 1;
-                }
-                continue;
-            }
-        }
-        // Redact Windows drive paths (e.g. C:\...)
-        if boundary && bytes[i].is_ascii_alphabetic() && raw[i + 1..].starts_with(":\\") {
+        // Redact absolute POSIX paths, ~/ home paths, and Windows drive paths (including multi-space segments).
+        let boundary = raw[..i].chars().next_back().is_none_or(|c| {
+            !c.is_ascii_alphanumeric() && !matches!(c, '_' | '-' | '.' | '/' | '\\')
+        });
+        if boundary && starts_host_path(&raw[i..]).is_some() {
+            let quote = if i > 0 && matches!(bytes[i - 1], b'"' | b'\'' | b'`') {
+                Some(bytes[i - 1])
+            } else {
+                None
+            };
             out.push_str("[REDACTED_PATH]");
-            i += 3;
-            while i < bytes.len()
-                && !matches!(
-                    bytes[i],
-                    b' ' | b'\t' | b'\r' | b'\n' | b',' | b';' | b'"' | b'\'' | b')' | b']' | b'}'
-                )
-            {
-                i += 1;
-            }
+            i = consume_host_path(raw, i, quote);
             continue;
         }
         let ch = raw[i..].chars().next().unwrap();

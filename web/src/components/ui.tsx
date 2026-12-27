@@ -151,8 +151,8 @@ export function Dialog({ title, children, onClose, busy, drawer, wide, closeOnBa
         if (event.clientX < bounds.left || event.clientX > bounds.right ||
             event.clientY < bounds.top || event.clientY > bounds.bottom) onClose();
       }}>
-      <div className="dialog-panel">
-        <header className="dialog-header">
+      <div className="dialog-panel max-h-[85vh] flex flex-col overflow-hidden">
+        <header className="dialog-header shrink-0">
           <h2 id={titleId}>{title}</h2>
           <button type="button" className="text-button muted" onClick={onClose} disabled={busy}>关闭</button>
         </header>

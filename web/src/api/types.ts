@@ -2380,7 +2380,24 @@ export interface LlmMiningProposalRecord {
   max_total_cost: string | null;
   max_total_output_tokens: number | null;
   requested_model_id: number | null;
+  requested_model_display_name: string | null;
+  requested_provider_name: string | null;
+  requested_model_api_name: string | null;
   approved_model_id: number | null;
+  approved_model_display_name: string | null;
+  reasoning_effort: string | null;
+  temperature: number | null;
+  batch_size: number | null;
+  effective_reasoning_effort: string | null;
+  effective_temperature: number | null;
+  effective_batch_size: number;
+  effective_max_rounds: number;
+  effective_max_two_sided_turnover: number | null;
+  effective_max_ast_nodes: number | null;
+  effective_max_ast_depth: number | null;
+  model_available: boolean;
+  model_unavailable_reason: string | null;
+  effective_config_hash: string;
   job_id: number | null;
   task_id: string | null;
   reviewer_subject: string | null;
@@ -2392,13 +2409,8 @@ export interface LlmMiningProposalRecord {
 }
 
 export interface ApproveLlmMiningProposalInput {
-  model_id?: number;
-  batch_size?: number;
-  max_candidates?: number;
-  max_rounds?: number;
-  max_total_cost?: string;
-  max_total_output_tokens?: number;
   review_note?: string;
+  expected_config_hash?: string;
 }
 
 export interface RejectLlmMiningProposalInput {

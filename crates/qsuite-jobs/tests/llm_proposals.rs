@@ -56,6 +56,26 @@ fn research_actor(id: &str) -> TaskActor {
     }
 }
 
+fn base_proposal(topic: &str, model_id: i64) -> CreateLlmMiningProposalInput {
+    CreateLlmMiningProposalInput {
+        title: None,
+        topic: topic.into(),
+        preferred_field_groups: vec![],
+        guidance_notes: None,
+        max_two_sided_turnover: None,
+        max_ast_nodes: None,
+        max_ast_depth: None,
+        max_candidates: 48,
+        max_rounds: None,
+        max_total_cost: None,
+        max_total_output_tokens: None,
+        requested_model_id: Some(model_id),
+        reasoning_effort: None,
+        temperature: None,
+        batch_size: None,
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn proposal_approval_monotonic_tightening_and_single_wave_stop() {
     let tmp = tempdir().unwrap();
@@ -65,71 +85,21 @@ async fn proposal_approval_monotonic_tightening_and_single_wave_stop() {
 
     // Input validation checks
     let err_blank = manager
-        .create_llm_mining_proposal(
-            &research_a,
-            "alice",
-            "a_2023",
-            CreateLlmMiningProposalInput {
-                title: None,
-                topic: "   ".into(),
-                preferred_field_groups: vec![],
-                guidance_notes: None,
-                max_two_sided_turnover: None,
-                max_ast_nodes: None,
-                max_ast_depth: None,
-                max_candidates: 48,
-                max_rounds: None,
-                max_total_cost: None,
-                max_total_output_tokens: None,
-                requested_model_id: None,
-            },
-        )
+        .create_llm_mining_proposal(&research_a, "alice", "a_2023", base_proposal("   ", 1))
         .unwrap_err();
     assert!(matches!(err_blank, JobsError::Invalid(_)));
 
+    let mut bad_group = base_proposal("valid topic", 1);
+    bad_group.preferred_field_groups = vec!["bad_group".into()];
     let err_group = manager
-        .create_llm_mining_proposal(
-            &research_a,
-            "alice",
-            "a_2023",
-            CreateLlmMiningProposalInput {
-                title: None,
-                topic: "valid topic".into(),
-                preferred_field_groups: vec!["bad_group".into()],
-                guidance_notes: None,
-                max_two_sided_turnover: None,
-                max_ast_nodes: None,
-                max_ast_depth: None,
-                max_candidates: 48,
-                max_rounds: None,
-                max_total_cost: None,
-                max_total_output_tokens: None,
-                requested_model_id: None,
-            },
-        )
+        .create_llm_mining_proposal(&research_a, "alice", "a_2023", bad_group)
         .unwrap_err();
     assert!(matches!(err_group, JobsError::Invalid(_)));
 
+    let mut bad_bounds = base_proposal("valid topic", 1);
+    bad_bounds.max_two_sided_turnover = Some(2.5);
     let err_bounds = manager
-        .create_llm_mining_proposal(
-            &research_a,
-            "alice",
-            "a_2023",
-            CreateLlmMiningProposalInput {
-                title: None,
-                topic: "valid topic".into(),
-                preferred_field_groups: vec![],
-                guidance_notes: None,
-                max_two_sided_turnover: Some(2.5),
-                max_ast_nodes: None,
-                max_ast_depth: None,
-                max_candidates: 48,
-                max_rounds: None,
-                max_total_cost: None,
-                max_total_output_tokens: None,
-                requested_model_id: None,
-            },
-        )
+        .create_llm_mining_proposal(&research_a, "alice", "a_2023", bad_bounds)
         .unwrap_err();
     assert!(matches!(err_bounds, JobsError::Invalid(_)));
 
@@ -138,20 +108,7 @@ async fn proposal_approval_monotonic_tightening_and_single_wave_stop() {
             &TaskActor::ReadOnly,
             "viewer",
             "a_2023",
-            CreateLlmMiningProposalInput {
-                title: None,
-                topic: "valid".into(),
-                preferred_field_groups: vec![],
-                guidance_notes: None,
-                max_two_sided_turnover: None,
-                max_ast_nodes: None,
-                max_ast_depth: None,
-                max_candidates: 16,
-                max_rounds: None,
-                max_total_cost: None,
-                max_total_output_tokens: None,
-                requested_model_id: None,
-            },
+            base_proposal("valid", 1),
         )
         .unwrap_err();
     assert!(matches!(err_ro, JobsError::Forbidden(_)));
@@ -170,11 +127,14 @@ async fn proposal_approval_monotonic_tightening_and_single_wave_stop() {
                 max_two_sided_turnover: Some(0.55),
                 max_ast_nodes: Some(28),
                 max_ast_depth: Some(5),
-                max_candidates: 48,
+                max_candidates: 32,
                 max_rounds: None,
-                max_total_cost: Some(Decimal::from_str("3.50").unwrap()),
-                max_total_output_tokens: Some(120_000),
-                requested_model_id: None,
+                max_total_cost: Some(Decimal::from_str("5.00").unwrap()),
+                max_total_output_tokens: Some(200_000),
+                requested_model_id: Some(1),
+                reasoning_effort: None,
+                temperature: None,
+                batch_size: None,
             },
         )
         .unwrap();
@@ -198,13 +158,8 @@ async fn proposal_approval_monotonic_tightening_and_single_wave_stop() {
             "admin",
             tight.id,
             ApproveLlmMiningProposalInput {
-                model_id: None,
-                batch_size: None,
-                max_candidates: Some(32),
-                max_rounds: None,
-                max_total_cost: Some(Decimal::from_str("5.00").unwrap()),
-                max_total_output_tokens: Some(200_000),
                 review_note: Some("approved for Q4 study".into()),
+                ..Default::default()
             },
         )
         .unwrap();
@@ -312,7 +267,10 @@ async fn proposal_approval_monotonic_tightening_and_single_wave_stop() {
                 max_rounds: Some(3),
                 max_total_cost: None,
                 max_total_output_tokens: None,
-                requested_model_id: None,
+                requested_model_id: Some(1),
+                reasoning_effort: None,
+                temperature: None,
+                batch_size: None,
             },
         )
         .unwrap();
@@ -339,26 +297,11 @@ fn proposal_state_machine_conflicts_ownership_and_cancel_cascade() {
     let research_b = research_actor("pid-b");
 
     let mk = |actor: &TaskActor, subject: &str, topic: &str| {
+        let mut input = base_proposal(topic, 1);
+        input.preferred_field_groups = vec!["intraday".into()];
+        input.max_candidates = 20;
         manager
-            .create_llm_mining_proposal(
-                actor,
-                subject,
-                "a_2023",
-                CreateLlmMiningProposalInput {
-                    title: None,
-                    topic: topic.into(),
-                    preferred_field_groups: vec!["intraday".into()],
-                    guidance_notes: None,
-                    max_two_sided_turnover: None,
-                    max_ast_nodes: None,
-                    max_ast_depth: None,
-                    max_candidates: 20,
-                    max_rounds: None,
-                    max_total_cost: None,
-                    max_total_output_tokens: None,
-                    requested_model_id: None,
-                },
-            )
+            .create_llm_mining_proposal(actor, subject, "a_2023", input)
             .unwrap()
     };
 
@@ -459,20 +402,7 @@ fn proposal_state_machine_conflicts_ownership_and_cancel_cascade() {
             &research_a,
             "alice",
             "a_2023",
-            CreateLlmMiningProposalInput {
-                title: None,
-                topic: "archived arena test".into(),
-                preferred_field_groups: vec![],
-                guidance_notes: None,
-                max_two_sided_turnover: None,
-                max_ast_nodes: None,
-                max_ast_depth: None,
-                max_candidates: 16,
-                max_rounds: None,
-                max_total_cost: None,
-                max_total_output_tokens: None,
-                requested_model_id: None,
-            },
+            base_proposal("archived arena test", 1),
         ),
         Err(JobsError::Conflict(_))
     ));
@@ -484,7 +414,7 @@ async fn proposal_validation_filters_explicit_model_and_crash_recovery_max_waves
     let wave_calls = Arc::new(AtomicUsize::new(0));
     let (manager, _arena_id) = make_manager_with_hook(tmp.path(), Some(wave_calls.clone()));
     let research = research_actor("pid-val");
-    let models = manager.store().list_models().unwrap();
+    let models = manager.list_available_llm_models().unwrap();
     let first_model_id = models[0].id;
 
     // Status enum Display + FromStr roundtrip and invalid variant
@@ -501,23 +431,15 @@ async fn proposal_validation_filters_explicit_model_and_crash_recovery_max_waves
     }
     assert!("invalid_status".parse::<LlmMiningProposalStatus>().is_err());
 
-    let base_input = || CreateLlmMiningProposalInput {
-        title: None,
-        topic: "valid topic".into(),
-        preferred_field_groups: vec![],
-        guidance_notes: None,
-        max_two_sided_turnover: None,
-        max_ast_nodes: None,
-        max_ast_depth: None,
-        max_candidates: 48,
-        max_rounds: None,
-        max_total_cost: None,
-        max_total_output_tokens: None,
-        requested_model_id: None,
-    };
+    let base_input = || base_proposal("valid topic", first_model_id);
 
     // Exercise all create validation branches
     let bad_inputs: Vec<CreateLlmMiningProposalInput> = vec![
+        {
+            let mut i = base_input();
+            i.requested_model_id = None;
+            i
+        },
         {
             let mut i = base_input();
             i.max_ast_nodes = Some(3);
@@ -558,6 +480,31 @@ async fn proposal_validation_filters_explicit_model_and_crash_recovery_max_waves
             i.requested_model_id = Some(0);
             i
         },
+        {
+            let mut i = base_input();
+            i.batch_size = Some(0);
+            i
+        },
+        {
+            let mut i = base_input();
+            i.batch_size = Some(129);
+            i
+        },
+        {
+            let mut i = base_input();
+            i.temperature = Some(-0.1);
+            i
+        },
+        {
+            let mut i = base_input();
+            i.temperature = Some(2.1);
+            i
+        },
+        {
+            let mut i = base_input();
+            i.temperature = Some(f64::NAN);
+            i
+        },
     ];
     for bad in bad_inputs {
         assert!(matches!(
@@ -582,9 +529,9 @@ async fn proposal_validation_filters_explicit_model_and_crash_recovery_max_waves
         Err(JobsError::Forbidden(_))
     ));
 
-    // Create with explicit requested_model_id
+    // Create with explicit requested_model_id and batch_size
     let mut with_model = base_input();
-    with_model.requested_model_id = Some(first_model_id);
+    with_model.batch_size = Some(6);
     let p = manager
         .create_llm_mining_proposal(&research, "u", "a_2023", with_model)
         .unwrap();
@@ -602,51 +549,13 @@ async fn proposal_validation_filters_explicit_model_and_crash_recovery_max_waves
     assert_eq!(filtered.len(), 1);
     assert_eq!(filtered[0].id, p.id);
 
-    // Exercise all approve validation branches
-    let bad_approvals: Vec<ApproveLlmMiningProposalInput> = vec![
-        ApproveLlmMiningProposalInput {
-            model_id: Some(0),
-            ..Default::default()
-        },
-        ApproveLlmMiningProposalInput {
-            batch_size: Some(0),
-            ..Default::default()
-        },
-        ApproveLlmMiningProposalInput {
-            max_candidates: Some(0),
-            ..Default::default()
-        },
-        ApproveLlmMiningProposalInput {
-            max_rounds: Some(0),
-            ..Default::default()
-        },
-        ApproveLlmMiningProposalInput {
-            max_total_cost: Some(Decimal::ZERO),
-            ..Default::default()
-        },
-        ApproveLlmMiningProposalInput {
-            max_total_output_tokens: Some(0),
-            ..Default::default()
-        },
-    ];
-    for bad in bad_approvals {
-        assert!(matches!(
-            manager.approve_llm_mining_proposal(&TaskActor::Admin, "admin", p.id, bad),
-            Err(JobsError::Invalid(_))
-        ));
-    }
-
-    // Approve with explicit batch_size override
+    // One-click approve preserves proposal batch_size = 6 without overrides
     let approved = manager
         .approve_llm_mining_proposal(
             &TaskActor::Admin,
             "admin",
             p.id,
-            ApproveLlmMiningProposalInput {
-                model_id: Some(first_model_id),
-                batch_size: Some(6),
-                ..Default::default()
-            },
+            ApproveLlmMiningProposalInput::default(),
         )
         .unwrap();
     let job_id = approved.job_id.unwrap();
@@ -786,6 +695,9 @@ fn approval_inherits_model_defaults_converts_cny_cost_and_supports_crypto_arena(
                 max_total_cost: Some(Decimal::from_str("5.00").unwrap()),
                 max_total_output_tokens: None,
                 requested_model_id: Some(cny_model.id),
+                reasoning_effort: None,
+                temperature: None,
+                batch_size: None,
             },
         )
         .unwrap();
@@ -837,7 +749,10 @@ fn approval_inherits_model_defaults_converts_cny_cost_and_supports_crypto_arena(
                 max_rounds: Some(3),
                 max_total_cost: Some(Decimal::from_str("2.50").unwrap()),
                 max_total_output_tokens: None,
-                requested_model_id: None,
+                requested_model_id: Some(1),
+                reasoning_effort: None,
+                temperature: None,
+                batch_size: None,
             },
         )
         .unwrap();
@@ -891,7 +806,10 @@ fn approval_reads_mining_defaults_inside_write_tx_preventing_toctou() {
                 max_rounds: None,
                 max_total_cost: None,
                 max_total_output_tokens: None,
-                requested_model_id: None,
+                requested_model_id: Some(1),
+                reasoning_effort: None,
+                temperature: None,
+                batch_size: None,
             },
         )
         .unwrap();
@@ -976,6 +894,8 @@ fn budget_decimal_validation_and_safe_cny_fx_edge_cases() {
     layout.ensure_dirs().unwrap();
     let mut cfg = JobsConfig::new(layout);
     cfg.usd_to_cny = Decimal::from_str("6.68").unwrap();
+    cfg.llm_api_keys
+        .insert("deepseek".into(), "test-key".into());
     let manager = JobManager::new(cfg).unwrap();
     manager
         .factor_service()
@@ -1041,7 +961,10 @@ fn budget_decimal_validation_and_safe_cny_fx_edge_cases() {
                 max_rounds: None,
                 max_total_cost: Some(Decimal::from_str_exact("0.00000001").unwrap()),
                 max_total_output_tokens: None,
-                requested_model_id: None,
+                requested_model_id: Some(1),
+                reasoning_effort: None,
+                temperature: None,
+                batch_size: None,
             },
         )
         .unwrap();
@@ -1073,7 +996,10 @@ fn budget_decimal_validation_and_safe_cny_fx_edge_cases() {
                 max_rounds: None,
                 max_total_cost: Some(Decimal::MAX),
                 max_total_output_tokens: None,
-                requested_model_id: None,
+                requested_model_id: Some(1),
+                reasoning_effort: None,
+                temperature: None,
+                batch_size: None,
             },
         )
         .unwrap();

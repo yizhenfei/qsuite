@@ -2808,9 +2808,168 @@ fn cli_factor_list_server_filters_encoding_and_validation() {
 fn llm_mine_cli_commands() {
     let m = Mock::new();
 
+    // models subcommand reads GET /api/capabilities and returns llm_mining.models (JSON & table)
+    let cap_reply = json!({
+        "llm_mining": {
+            "models": [
+                {
+                    "id": 2,
+                    "provider_id": "deepseek",
+                    "provider_name": "DeepSeek 官方",
+                    "api_model": "deepseek-reasoner",
+                    "display_name": "DeepSeek Reasoner",
+                    "is_default": true,
+                    "requires_approval": true,
+                    "supports_temperature": false,
+                    "default_temperature": null,
+                    "reasoning_efforts": ["low", "medium", "high"],
+                    "default_reasoning_effort": "medium",
+                    "default_batch_size": 8,
+                    "currency": "CNY",
+                    "reference_rates": {
+                        "input_cache_hit_per_1m": "0.5",
+                        "input_cache_miss_per_1m": "4",
+                        "output_per_1m": "16"
+                    }
+                },
+                {
+                    "id": 3,
+                    "provider_id": "codex",
+                    "provider_name": "Codex",
+                    "api_model": "gpt-5-codex",
+                    "display_name": "GPT-5 Codex",
+                    "is_default": false,
+                    "requires_approval": false,
+                    "supports_temperature": false,
+                    "default_temperature": null,
+                    "reasoning_efforts": ["medium", "high"],
+                    "default_reasoning_effort": "medium",
+                    "default_batch_size": 8,
+                    "currency": "USD",
+                    "reference_rates": {
+                        "input_cache_hit_per_1m": "0",
+                        "input_cache_miss_per_1m": "0",
+                        "output_per_1m": "0"
+                    }
+                }
+            ]
+        }
+    });
+    let (models_json, _) = m.run(
+        "llm-mine models",
+        vec![("GET /capabilities", cap_reply.clone())],
+    );
+    assert_eq!(models_json[0]["id"], 2);
+    assert_eq!(models_json[0]["api_model"], "deepseek-reasoner");
+    assert_eq!(models_json[0]["requires_approval"], true);
+    assert_eq!(models_json[1]["id"], 3);
+    assert_eq!(models_json[1]["requires_approval"], false);
+
+    // Table formatting without --json
+    let run_models_table = |reply: Value| -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let body = reply.to_string();
+        let server = thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(sock.try_clone().unwrap());
+            let mut line = String::new();
+            let _ = reader.read_line(&mut line);
+            assert!(line.starts_with("GET /api/capabilities"), "{line}");
+            loop {
+                let mut h = String::new();
+                if reader.read_line(&mut h).unwrap_or(0) == 0 || h == "\r\n" {
+                    break;
+                }
+            }
+            write!(
+                sock,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        });
+        let mut cmd = m.base_cli();
+        cmd.args(["--url", &url, "--token", "secret", "llm-mine", "models"]);
+        let out = cmd.output().unwrap();
+        server.join().unwrap();
+        assert!(
+            out.status.success(),
+            "stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let tbl_text = run_models_table(cap_reply);
+    assert!(tbl_text.contains("APPROVAL"), "{tbl_text}");
+    assert!(tbl_text.contains("required"), "{tbl_text}");
+    assert!(tbl_text.contains("auto"), "{tbl_text}");
+    assert!(tbl_text.contains("DeepSeek Reasoner"), "{tbl_text}");
+    assert!(tbl_text.contains("deepseek-reasoner"), "{tbl_text}");
+    assert!(tbl_text.contains("low,medium,high"), "{tbl_text}");
+
+    // Empty models table message
+    let empty_text = run_models_table(json!({ "llm_mining": { "models": [] } }));
+    assert!(
+        empty_text.contains("No available LLM models configured"),
+        "{empty_text}"
+    );
+
+    // --help assertions verify USD unit note and one-click approve help
+    for (args, expected_substrings) in [
+        (
+            vec!["llm-mine", "propose", "--help"],
+            vec![
+                "--model-id",
+                "--reasoning-effort",
+                "--temperature",
+                "--batch-size",
+                "USD",
+            ],
+        ),
+        (
+            vec!["llm-mine", "approve", "--help"],
+            vec!["Approve a pending proposal as-is", "--note"],
+        ),
+        (
+            vec!["llm-mine", "models", "--help"],
+            vec!["available for targeted mining proposals"],
+        ),
+    ] {
+        let out = m.base_cli().args(&args).output().unwrap();
+        assert!(out.status.success(), "{args:?}");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        for needle in expected_substrings {
+            assert!(
+                stdout.contains(needle),
+                "{args:?} missing {needle:?}: {stdout}"
+            );
+        }
+        if args[1] == "approve" {
+            for removed in [
+                "--model-id",
+                "--batch-size",
+                "--max-candidates",
+                "--max-total-cost",
+            ] {
+                assert!(
+                    !stdout.contains(removed),
+                    "approve --help must not expose {removed}: {stdout}"
+                );
+            }
+        }
+    }
+
+    // propose missing required --model-id rejected at CLI parse time (exit code 2)
+    let missing_model = m
+        .cli("llm-mine propose --arena r1 --topic missing_model")
+        .output()
+        .unwrap();
+    assert_eq!(missing_model.status.code(), Some(2));
+
     // propose with full typed flags (exact decimal string preserved without f64 truncation)
     let (created, bodies) = m.run(
-        "llm-mine propose --arena r1 --topic low_turnover_growth --title t1 --prefer-groups fundamental,event --guidance focus_earnings --max-candidates 50 --max-rounds 6 --max-turnover 0.65 --max-ast-nodes 32 --max-ast-depth 6 --max-total-cost 5.00 --max-output-tokens 100000 --model-id 2",
+        "llm-mine propose --arena r1 --topic low_turnover_growth --model-id 2 --title t1 --prefer-groups fundamental,event --guidance focus_earnings --reasoning-effort high --temperature 0.4 --batch-size 6 --max-candidates 50 --max-rounds 6 --max-turnover 0.65 --max-ast-nodes 32 --max-ast-depth 6 --max-total-cost 5.00 --max-output-tokens 100000",
         vec![(
             "POST /mining-arenas/r1/llm-proposals",
             json!({"id": 11, "status": "pending", "max_candidates": 50}),
@@ -2824,6 +2983,10 @@ fn llm_mine_cli_commands() {
         json!(["fundamental", "event"])
     );
     assert_eq!(bodies[0]["guidance_notes"], "focus_earnings");
+    assert_eq!(bodies[0]["requested_model_id"], 2);
+    assert_eq!(bodies[0]["reasoning_effort"], "high");
+    assert_eq!(bodies[0]["temperature"], 0.4);
+    assert_eq!(bodies[0]["batch_size"], 6);
     assert_eq!(bodies[0]["max_candidates"], 50);
     assert_eq!(bodies[0]["max_rounds"], 6);
     assert_eq!(bodies[0]["max_two_sided_turnover"], 0.65);
@@ -2831,11 +2994,10 @@ fn llm_mine_cli_commands() {
     assert_eq!(bodies[0]["max_ast_depth"], 6);
     assert_eq!(bodies[0]["max_total_cost"], "5.00");
     assert_eq!(bodies[0]["max_total_output_tokens"], 100000);
-    assert_eq!(bodies[0]["requested_model_id"], 2);
 
     // High-precision decimal string must pass verbatim without binary64 rounding
     let (_, hp_bodies) = m.run(
-        "llm-mine propose --arena r1 --topic precision --max-total-cost 12.3456789012345678",
+        "llm-mine propose --arena r1 --topic precision --model-id 2 --max-total-cost 12.3456789012345678",
         vec![(
             "POST /mining-arenas/r1/llm-proposals",
             json!({"id": 19, "status": "pending"}),
@@ -2847,7 +3009,7 @@ fn llm_mine_cli_commands() {
     for bad in ["0", "0.00", "-1.5", "NaN", "1e2", ".5", "5."] {
         let (err_cost, _) = m.execute(
             m.cli(&format!(
-                "llm-mine propose --arena r1 --topic x --max-total-cost {bad}"
+                "llm-mine propose --arena r1 --topic x --model-id 2 --max-total-cost {bad}"
             )),
             vec![],
             "secret",
@@ -2861,20 +3023,33 @@ fn llm_mine_cli_commands() {
 
     // NaN and overflowing float (1e999) rejected at CLI parse time (exit code 2, zero HTTP calls)
     for bad_float in ["NaN", "1e999", "-1e999"] {
+        for flag in ["--max-turnover", "--temperature"] {
+            let out = m
+                .cli(&format!(
+                    "llm-mine propose --arena r1 --topic x --model-id 2 {flag} {bad_float}"
+                ))
+                .output()
+                .unwrap();
+            assert_eq!(
+                out.status.code(),
+                Some(2),
+                "expected clap exit code 2 for {flag} {bad_float}"
+            );
+        }
+    }
+
+    // Out-of-range --batch-size rejected at CLI parse time (exit code 2)
+    for bad_bs in ["0", "129"] {
         let out = m
             .cli(&format!(
-                "llm-mine propose --arena r1 --topic x --max-turnover {bad_float}"
+                "llm-mine propose --arena r1 --topic x --model-id 2 --batch-size {bad_bs}"
             ))
             .output()
             .unwrap();
-        assert_eq!(
-            out.status.code(),
-            Some(2),
-            "expected clap exit code 2 for --max-turnover {bad_float}"
-        );
+        assert_eq!(out.status.code(), Some(2));
     }
 
-    // list, show, cancel, approve, reject
+    // list, show, cancel, approve (zero-override), reject
     let (listed, _) = m.run(
         "llm-mine list --status pending --arena r1 --limit 20",
         vec![(
@@ -2893,19 +3068,29 @@ fn llm_mine_cli_commands() {
     );
     assert_eq!(shown["id"], 11);
 
+    // Approve with optional --note only; legacy override flags rejected by clap
     let (approved, approve_bodies) = m.run(
-        "llm-mine approve 11 --model-id 3 --max-candidates 40 --max-total-cost 4.2500 --max-output-tokens 80000 --note approved_ok",
+        "llm-mine approve 11 --note approved_ok",
         vec![(
             "POST /llm-proposals/11/approve",
             json!({"id": 11, "status": "approved", "job_id": 99}),
         )],
     );
     assert_eq!(approved["job_id"], 99);
-    assert_eq!(approve_bodies[0]["model_id"], 3);
-    assert_eq!(approve_bodies[0]["max_candidates"], 40);
-    assert_eq!(approve_bodies[0]["max_total_cost"], "4.2500");
-    assert_eq!(approve_bodies[0]["max_total_output_tokens"], 80000);
-    assert_eq!(approve_bodies[0]["review_note"], "approved_ok");
+    assert_eq!(approve_bodies[0], json!({"review_note": "approved_ok"}));
+
+    let (approved_bare, bare_bodies) = m.run(
+        "llm-mine approve 11",
+        vec![(
+            "POST /llm-proposals/11/approve",
+            json!({"id": 11, "status": "approved", "job_id": 100}),
+        )],
+    );
+    assert_eq!(approved_bare["job_id"], 100);
+    assert_eq!(bare_bodies[0], json!({}));
+
+    let bad_approve_flag = m.cli("llm-mine approve 11 --model-id 3").output().unwrap();
+    assert_eq!(bad_approve_flag.status.code(), Some(2));
 
     let (rejected, reject_bodies) = m.run(
         "llm-mine reject 12 --note out_of_scope",
