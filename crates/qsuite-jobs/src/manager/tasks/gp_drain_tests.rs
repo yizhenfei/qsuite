@@ -4,6 +4,8 @@ use qsuite_factor_types::gp::GpMineConfig;
 use qsuite_storage::PathSource;
 use std::task::{Context, Waker};
 
+mod seen_hashes_tests;
+
 #[expect(
     dead_code,
     reason = "reuse the long offline market without building the CLI"

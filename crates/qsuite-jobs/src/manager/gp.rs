@@ -130,6 +130,7 @@ pub(super) fn validate_gp_checkpoint(
                 .pending_population
                 .iter()
                 .any(|ind| ind.generation_found != 0)
+            || !state.initial_hashes_match_population()
         {
             return Err(invalid());
         }
