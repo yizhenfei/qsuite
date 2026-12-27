@@ -1193,6 +1193,9 @@ impl TaskManager {
                 )?;
             }
             let updated = TaskStore::transition_task_state_in(tx, id, version, next, &stamp)?;
+            if task.kind == TaskKind::Mining && matches!(next, Cancelled | Cancelling) {
+                FactorService::stop_cancelled_mining_run_in(tx, id, task.run_epoch)?;
+            }
             if next == Cancelled {
                 match task.kind {
                     TaskKind::Curation => {
@@ -1271,6 +1274,13 @@ impl TaskManager {
                 tx,
                 "interrupted by restart",
             )?;
+            let mut cancelling = tx.prepare(
+                "SELECT task_id, run_epoch FROM tasks WHERE kind='mining' AND status='cancelling'",
+            )?;
+            for row in cancelling.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))? {
+                let (id, epoch) = row?;
+                FactorService::stop_cancelled_mining_run_in(tx, id, epoch)?;
+            }
             tx.execute("UPDATE tasks SET run_epoch=run_epoch+1,state_version=state_version+1,updated_at=?1,wait_reason=NULL,wait_started_at=NULL,
                stage=CASE status WHEN 'pausing' THEN '已暂停' ELSE stage END,
                finished_at=CASE WHEN status='cancelling' THEN ?1 END,
@@ -1545,6 +1555,9 @@ impl TaskManager {
                 tx.execute("DELETE FROM task_resource_waits WHERE task_id=?", [id])?;
             }
             match (task.kind, next) {
+                (TaskKind::Mining, Cancelled) => {
+                    FactorService::stop_cancelled_mining_run_in(tx, id, task.run_epoch)?;
+                }
                 (TaskKind::Curation, Paused) => {
                     tx.execute(
                         "UPDATE tasks SET stage='已暂停', updated_at=?1 WHERE task_id=?2",
@@ -1600,7 +1613,7 @@ impl TaskContext {
             if check_expiry && cp.as_ref().is_none_or(|c| c.snapshot_ref.is_none())
                 && market_lock::busy(&m.inner.cluster)
             {
-                return Err(JobsError::External(market_lock::timeout_message()));
+                return Err(JobsError::External(market_lock::timeout().to_string()));
             }
             Ok(cp)
         }).await;
@@ -1867,6 +1880,7 @@ impl TaskManager {
                          WHERE task_id = ?2 AND state_version = ?3",
                         params![stamp, task_id, task.state_version],
                     )?;
+                    FactorService::stop_cancelled_mining_run_in(tx, task_id, task.run_epoch)?;
                     tx.execute(
                         "INSERT INTO task_events(task_id, run_epoch, event_kind, from_status, to_status, created_at)
                          VALUES (?1, ?2, 'llm_reconcile_abort', ?3, 'cancelled', ?4)",

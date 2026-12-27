@@ -1758,6 +1758,11 @@ impl JobManager {
         let mut manual_retry = false;
         loop {
             let job = self.execution_state(id).await?;
+            // An accepted cancellation already closed the current run.
+            // TaskManager::finish owns the final transition in this epoch.
+            if *signal.borrow() == ControlSignal::Cancel {
+                return Ok(());
+            }
             if job.stop_reason.is_some() || *signal.borrow() != ControlSignal::Run {
                 let reconcile_job = job.clone();
                 self.blocking(move |manager| {
@@ -1811,6 +1816,9 @@ impl JobManager {
                 .run_wave(&job, &wave, &log, shutdown.clone(), ctx, reset_parse_errors)
                 .await?;
             let job = self.execution_state(id).await?;
+            if *signal.borrow() == ControlSignal::Cancel {
+                return Ok(());
+            }
             if job.stop_reason.is_some() || *signal.borrow() != ControlSignal::Run {
                 let reconcile_job = job.clone();
                 self.blocking(move |manager| {

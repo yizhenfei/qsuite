@@ -14,11 +14,8 @@ use tokio::{sync::watch, time::Instant};
 
 const LIMIT: Duration = Duration::from_secs(30 * 60);
 
-pub(crate) fn timeout_message() -> String {
-    format!(
-        "market snapshot binding timed out after {}s (data store lock busy)",
-        LIMIT.as_secs()
-    )
+pub(crate) fn timeout() -> ProtoError {
+    ProtoError::MarketLockTimeout(LIMIT.as_secs())
 }
 
 pub(crate) fn busy(cluster: &WorkerCluster) -> bool {
@@ -123,7 +120,16 @@ impl<'a> BindingWait<'a> {
     ) -> Result<(), ProtoError> {
         let now = Instant::now();
         if now >= self.deadline {
-            return Err(ProtoError::Storage(timeout_message()));
+            // A resumed wait can already be expired on its first poll.
+            // Honor an accepted shutdown/cancel just as the select below does.
+            if *cancel.borrow()
+                || *self.cluster.closing.borrow()
+                || stop.load(Ordering::Acquire)
+                || drain.load(Ordering::Acquire)
+            {
+                return Err(ProtoError::Cancelled);
+            }
+            return Err(timeout());
         }
         self.attempt = self.attempt.saturating_add(1);
         let wake = self.deadline.min(now + delay(self.attempt, self.id));

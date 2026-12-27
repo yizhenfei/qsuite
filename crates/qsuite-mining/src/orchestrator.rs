@@ -1033,8 +1033,9 @@ impl<'a> MineOrchestrator<'a> {
         let config_hash = self.config.config_hash();
         let mut run = match existing {
             Some(run) => run,
-            None => store.create_mining_run_in_arena(
+            None => store.create_mining_run_for_job(
                 range.id,
+                self.job_id,
                 CreateMiningRunInput {
                     model: &self.config.llm.model,
                     endpoint: &self.config.llm.endpoint,
@@ -1487,7 +1488,6 @@ impl<'a> MineOrchestrator<'a> {
                             }
                         };
                         (round.generated, round.usage) = (candidates.len(), response.usage);
-                        run.total_generated += round.generated;
                         let offset = recorded
                             .feedback
                             .last()
@@ -1634,7 +1634,7 @@ impl<'a> MineOrchestrator<'a> {
                         session.finalize()?;
                         return Ok("stop_requested");
                     }
-                    if let Some(err @ LlmError::Parse(_)) = context_error {
+                    if let Some(err @ (LlmError::Parse(_) | LlmError::Compute(_))) = context_error {
                         session.round_fields = FieldSet::new();
                         let _ = session.finalize();
                         return Err(err);
@@ -1778,6 +1778,12 @@ impl<'a> MineOrchestrator<'a> {
         })();
         let result = match result {
             Err(_) if self.stop_flag.load(Ordering::Relaxed) => Ok("stop_requested"),
+            Err(LlmError::Compute(error))
+                if matches!(*error, qsuite_worker_proto::ProtoError::Cancelled)
+                    && self.drain_flag.load(Ordering::Acquire) =>
+            {
+                Ok("drain_requested")
+            }
             other => other,
         };
         run.status = match &result {
@@ -1785,6 +1791,13 @@ impl<'a> MineOrchestrator<'a> {
             Ok(_) => MiningRunStatus::Completed,
             Err(_) => MiningRunStatus::Failed,
         };
+        // A confirmed response may be followed by an interrupted first bind.
+        // Only committed attempts and assistant messages count against the run.
+        if run.status != MiningRunStatus::Completed {
+            (run.total_generated, run.total_accepted) = store.count_mining_attempts(run.id)?;
+            (usage.prompt_tokens, usage.completion_tokens) =
+                store.sum_mining_message_tokens(run.id)?;
+        }
         let saved = save_run(store, &run, usage);
         let stop_reason = result?.into();
         saved?;

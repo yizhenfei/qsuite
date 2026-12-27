@@ -316,6 +316,35 @@ impl JobManager {
                         stop_reason: (!interrupted && !reason.is_empty()).then_some(reason),
                     }
                 }
+                // Cancellation has already closed this run in the parent's
+                // transaction. A late save through the ordinary task fence
+                // cannot write again, and is not a failed wave.
+                Err(LlmError::Store(_))
+                    if ctx.manager.task(job.id).is_ok_and(|t| {
+                        t.run_epoch == control.epoch
+                            && t.status == qsuite_storage::tasks::TaskStatus::Cancelling
+                    }) =>
+                {
+                    WaveExit {
+                        code: 0,
+                        interrupted: true,
+                        stop_reason: None,
+                    }
+                }
+                Err(LlmError::Compute(error)) => {
+                    use qsuite_worker_proto::ProtoError;
+                    // Pre-dispatch failures must not retry a whole wave. Do
+                    // not expose a store path or a raw worker payload.
+                    let message = match *error {
+                        ProtoError::MarketLockTimeout(_) => error.to_string(),
+                        ProtoError::Storage(_) => "mining storage error".into(),
+                        ProtoError::ManifestMismatch(_) => "mining market manifest mismatch".into(),
+                        ProtoError::Cancelled => "mining compute cancelled".into(),
+                        _ => "mining compute error".into(),
+                    };
+                    write(message.clone())?;
+                    return Err(JobsError::External(message));
+                }
                 Err(err) => {
                     write(err.to_string())?;
                     let code = match err {

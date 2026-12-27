@@ -86,6 +86,17 @@ impl FactorService {
         mining_arena_id: i64,
         input: CreateMiningRunInput<'_>,
     ) -> Result<MiningRunRecord> {
+        self.create_mining_run_for_job(mining_arena_id, None, input)
+    }
+
+    /// Publish the current run before cancellation can observe the job. The
+    /// task-scoped pool also fences this transaction against an old executor.
+    pub fn create_mining_run_for_job(
+        &self,
+        mining_arena_id: i64,
+        job_id: Option<i64>,
+        input: CreateMiningRunInput<'_>,
+    ) -> Result<MiningRunRecord> {
         self.write_tx(|tx| {
             let range = mining_arenas::load_mining_arena(tx, mining_arena_id)?;
             mining_arenas::require_active_arena(&range)?;
@@ -95,8 +106,47 @@ impl FactorService {
                 params![input.model, input.endpoint, input.config_hash, input.config_toml, now(), mining_arena_id],
                 MiningRunRecord::read,
             )?;
+            if let Some(id) = job_id
+                && tx.execute(
+                    "UPDATE jobs SET current_run_id=?1 WHERE task_id=?2 AND mining_arena_id=?3
+                     AND current_run_id IS NULL AND EXISTS (
+                         SELECT 1 FROM tasks WHERE task_id=?2 AND kind='mining' AND status='running')",
+                    params![run.id, id, mining_arena_id],
+                )? != 1
+            {
+                return Err(FactorServiceError::Conflict("mining job is no longer ready".into()));
+            }
             Ok(run)
         })
+    }
+
+    /// Called in the same writer transaction as cancellation, including
+    /// recovery before it increments the epoch. Never synthesize a round.
+    pub fn stop_cancelled_mining_run_in(
+        tx: &Transaction<'_>,
+        task_id: i64,
+        epoch: i64,
+    ) -> Result<()> {
+        let run_id = tx
+            .query_row(
+                "SELECT r.id FROM tasks t JOIN jobs j USING(task_id)
+             JOIN mining_runs r ON r.id=j.current_run_id AND r.mining_arena_id=j.mining_arena_id
+             WHERE t.task_id=?1 AND t.run_epoch=?2 AND t.kind='mining'
+               AND t.status IN ('cancelling','cancelled') AND r.status='running'",
+                [task_id, epoch],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()?;
+        if let Some(run_id) = run_id {
+            let (generated, accepted) = Self::count_mining_attempts_in(tx, run_id)?;
+            let (prompt, completion) = Self::sum_mining_message_tokens_in(tx, run_id)?;
+            tx.execute(
+                "UPDATE mining_runs SET status='stopped', total_generated=?1, total_accepted=?2,
+                 prompt_tokens=?3, completion_tokens=?4, updated_at=?5 WHERE id=?6",
+                params![generated, accepted, prompt, completion, now(), run_id],
+            )?;
+        }
+        Ok(())
     }
     pub fn get_mining_run(&self, run_id: i64) -> Result<MiningRunRecord> {
         let missing = || FactorServiceError::NotFound(format!("mining run #{run_id}"));
@@ -148,6 +198,10 @@ impl FactorService {
         let Some(conn) = self.open_ro_if_exists()? else {
             return Ok((0, 0));
         };
+        Self::count_mining_attempts_in(&conn, run_id)
+    }
+
+    fn count_mining_attempts_in(conn: &Connection, run_id: i64) -> Result<(usize, usize)> {
         let (total, accepted): (i64, i64) = conn.query_row(
             "SELECT COUNT(*), COALESCE(SUM(CASE WHEN outcome = 'accepted' THEN 1 ELSE 0 END), 0)
              FROM mining_attempts
@@ -162,6 +216,10 @@ impl FactorService {
         let Some(conn) = self.open_ro_if_exists()? else {
             return Ok((0, 0));
         };
+        Self::sum_mining_message_tokens_in(&conn, run_id)
+    }
+
+    fn sum_mining_message_tokens_in(conn: &Connection, run_id: i64) -> Result<(u64, u64)> {
         let (prompt, completion): (i64, i64) = conn.query_row(
             "SELECT COALESCE(SUM(prompt_tokens), 0), COALESCE(SUM(completion_tokens), 0)
              FROM mining_messages

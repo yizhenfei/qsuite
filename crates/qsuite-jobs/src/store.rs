@@ -2648,7 +2648,13 @@ impl Store {
         let stamp = now();
         let mut jobs = Vec::with_capacity(ids.len());
         for tid in ids {
-            TaskStore::cancel_task_in(tx, tid, None, None, Some("arena_archived"), &stamp)?;
+            let task =
+                TaskStore::cancel_task_in(tx, tid, None, None, Some("arena_archived"), &stamp)?;
+            qsuite_factor_service::FactorService::stop_cancelled_mining_run_in(
+                tx,
+                tid,
+                task.run_epoch,
+            )?;
             jobs.push(find_job(tx, tid)?);
         }
         Ok(jobs)
@@ -2957,6 +2963,7 @@ impl Store {
             let stamp = now();
             match task.status {
                 TaskStatus::Cancelling => {
+                    qsuite_factor_service::FactorService::stop_cancelled_mining_run_in(tx, id, task.run_epoch)?;
                     TaskStore::transition_task_state_in(
                         tx,
                         id,
@@ -2987,6 +2994,7 @@ impl Store {
                         )?;
                     }
                     if updated.status == TaskStatus::Cancelling {
+                        qsuite_factor_service::FactorService::stop_cancelled_mining_run_in(tx, id, task.run_epoch)?;
                         TaskStore::transition_task_state_in(
                             tx,
                             id,

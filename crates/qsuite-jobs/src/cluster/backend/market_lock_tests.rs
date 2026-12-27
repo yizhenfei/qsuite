@@ -255,12 +255,18 @@ async fn resumed_binding_observes_the_original_wait_deadline() {
     )
         })
         .unwrap();
+    f.drain.store(true, Ordering::Release);
     let result = timeout(Duration::from_secs(2), f.bind())
         .await
         .unwrap()
         .unwrap();
-    assert!(
-        matches!(result, Err(ProtoError::Storage(msg)) if msg == market_lock::timeout_message())
-    );
+    assert!(matches!(result, Err(ProtoError::Cancelled)));
+    f.verify(None);
+    f.drain.store(false, Ordering::Release);
+    let result = timeout(Duration::from_secs(2), f.bind())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(result, Err(ProtoError::MarketLockTimeout(1800))));
     f.verify(None);
 }

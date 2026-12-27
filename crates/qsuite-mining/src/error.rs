@@ -30,6 +30,7 @@ macro_rules! llm_errors {
 }
 
 llm_errors! {
+    Compute(Box<qsuite_worker_proto::ProtoError>),
     Factor(FactorError), Eval(EvalError), Store(FactorServiceError), Io(io::Error),;
     Config: "invalid mining config",
     Quota: "LLM quota exceeded",
@@ -62,6 +63,9 @@ impl From<qsuite_worker_proto::ProtoError> for MiningError {
             Config(e) => Self::Config(e),
             Parse(e) => Self::Parse(e),
             Io(e) => Self::Io(e),
+            e @ (MarketLockTimeout(_) | Storage(_) | ManifestMismatch(_) | Cancelled) => {
+                Self::Compute(Box::new(e))
+            }
             other => Self::Parse(other.to_string()),
         }
     }
