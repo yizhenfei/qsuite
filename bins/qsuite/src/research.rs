@@ -739,6 +739,7 @@ pub enum Study {
         #[arg(long)]
         set_default: bool,
     },
+    /// Update study metadata, draft contract fields, or close an active study (`research` role may close active studies via `--status completed|voided`; setting `--status active` returns 403, and advancing studies via `POST /api/studies/{target}/advance` is admin-only)
     Update {
         target: Option<String>,
         #[arg(long)]
@@ -762,6 +763,7 @@ pub enum Study {
         ignore_discovery_watermark: Option<bool>,
         #[arg(long)]
         holdout_policy: Option<enums::HoldoutPolicyArg>,
+        /// Target study status (`research` role may only close active studies to `completed` or `voided`; `active` returns 403, and closed studies are irreversibly read-only)
         #[arg(long)]
         status: Option<enums::StudyStatusArg>,
     },
@@ -973,6 +975,11 @@ impl Study {
         }
     }
 }
+/// Manage global mining arenas.
+///
+/// Permissions: `create` is available to `research` and `admin`; `update` and `archive`
+/// (both via `PUT /api/mining-arenas/{target}`) are `admin`-only. Mining arena deletion
+/// is not supported (no `DELETE` endpoint or `delete` subcommand).
 #[derive(Subcommand)]
 pub enum MiningArena {
     List {
@@ -984,6 +991,11 @@ pub enum MiningArena {
     Show {
         target: String,
     },
+    /// Create a new mining arena (research / admin).
+    ///
+    /// Available to both `research` and `admin` roles (aligned with `study create`).
+    /// Modifying or archiving an existing arena (`update` / `archive`, via `PUT /api/mining-arenas/{target}`)
+    /// remains `admin`-only; arena deletion is not supported.
     Create {
         #[arg(long)]
         name: String,
@@ -1016,6 +1028,10 @@ pub enum MiningArena {
         #[arg(long, allow_hyphen_values = true)]
         min_rank_autocorr: Option<serde_json::Number>,
     },
+    /// Update an existing mining arena, including admission gates or status (admin-only).
+    ///
+    /// Calls `PUT /api/mining-arenas/{target}` and requires the `admin` role.
+    /// Arena deletion is not supported; use `archive` or `--status archived` instead.
     Update {
         target: String,
         #[arg(long)]
@@ -1059,6 +1075,10 @@ pub enum MiningArena {
         #[arg(long)]
         clear_min_rank_autocorr: bool,
     },
+    /// Archive an existing mining arena (admin-only).
+    ///
+    /// Calls `PUT /api/mining-arenas/{target}` with `{"status": "archived"}` and requires the `admin` role.
+    /// Arena deletion is not supported.
     Archive {
         target: String,
     },

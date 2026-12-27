@@ -152,12 +152,28 @@ impl JobManager {
                         "not authorized to retry this seed run".into(),
                     ));
                 }
+                let study = FactorService::resolve_study_in(tx, Some(&target))?;
+                if task.study_id != Some(study.id) {
+                    return Err(JobsError::NotFound("study seed run"));
+                }
+                if study.status != StudyStatus::Active {
+                    return Err(JobsError::Conflict(format!(
+                        "study {} is {} and read-only",
+                        study.name, study.status
+                    )));
+                }
+                if !study.can_sync_factors() {
+                    return Err(JobsError::Conflict("study factor sync phase is locked".into()));
+                }
                 if task.status == qsuite_storage::tasks::TaskStatus::Running {
-                    let failures: usize = tx.query_row(
-                        "SELECT consecutive_failures FROM study_seed_runs WHERE task_id=?1",
+                    let (failures, segment_seq): (usize, i32) = tx.query_row(
+                        "SELECT consecutive_failures, segment_seq FROM study_seed_runs WHERE task_id=?1",
                         [run_id],
-                        |r| r.get(0),
+                        |r| Ok((r.get(0)?, r.get(1)?)),
                     )?;
+                    if segment_seq != study.current_segment_seq {
+                        return Err(JobsError::Conflict("mining segment changed".into()));
+                    }
                     if failures == 0 {
                         return Err(JobsError::Conflict("seed is not waiting to retry".into()));
                     }

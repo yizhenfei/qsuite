@@ -1039,9 +1039,12 @@ impl TaskManager {
             let (id, study) = resolve(tx)?;
             let task = current(tx, id)?;
             authorize_task(&task, study)?;
-            let version=task.state_version;
-            if expected.is_some_and(|v|v!=version) {
+            let version = task.state_version;
+            if expected.is_some_and(|v| v != version) {
                 return Err(conflict(id));
+            }
+            if matches!(action, Pausing | Queued) {
+                require_active_study_for_task_control_in(tx, &task)?;
             }
             let caps = capabilities_for(task.kind);
             let next = match (task.status, action) {
@@ -1136,6 +1139,8 @@ impl TaskManager {
         version: i64,
     ) -> Result<TaskRecord> {
         let task=self.db_pool().write_tx(|tx|{
+            let task = current(tx, id)?;
+            require_active_study_for_task_control_in(tx, &task)?;
             if tx.execute("UPDATE tasks SET priority=?1,state_version=state_version+(priority<>?1),updated_at=?2 WHERE task_id=?3 AND state_version=?4 AND status NOT IN ('cancelled','failed','completed','cancelling')",params![priority,now(),id,version])?!=1{return Err(conflict(id))}
             current(tx,id)
         })?;
@@ -1727,16 +1732,50 @@ impl TaskManager {
                 let snap = read(tx, &record)?;
                 return Ok((record, snap));
             }
-            if version.is_some_and(|v|v!=old.state_version){return Err(conflict(id))}
-            if !matches!(old.status,Cancelled|Completed|Failed){return Err(conflict(id))}
-            if old.kind==TaskKind::FactorSet && (!matches!(old.status,Cancelled|Failed)||old.study_id.is_none()){return Err(conflict(id))}
-            let stamp=now();
-            let new=TaskStore::create_task_with_submitter_in(tx,old.kind,&old.title,old.study_id,old.priority,Some(id),actor.submitted_by(),&stamp)?;
-            if let Some(study)=old.study_id{
-                let study=FactorService::resolve_study_in(tx,Some(&study.to_string()))?;
-                if study.status!=StudyStatus::Active{return Err(conflict(id))}
-                if old.kind==TaskKind::FactorSet && !qsuite_factor_service::is_editable_study(&study){return Err(conflict(id))}
-                if matches!(old.kind, TaskKind::Gru | TaskKind::Combine) && !study.is_phase_active(PhaseKind::FactorCombine){return Err(conflict(id))}
+            let study = if let Some(study_id) = old.study_id {
+                let study = FactorService::resolve_study_in(tx, Some(&study_id.to_string()))?;
+                if study.status != StudyStatus::Active {
+                    return Err(JobsError::Conflict(format!(
+                        "study {} is {} and read-only",
+                        study.name, study.status
+                    )));
+                }
+                Some(study)
+            } else {
+                None
+            };
+            if version.is_some_and(|v| v != old.state_version) {
+                return Err(conflict(id));
+            }
+            if !matches!(old.status, Cancelled | Completed | Failed) {
+                return Err(conflict(id));
+            }
+            if old.kind == TaskKind::FactorSet
+                && (!matches!(old.status, Cancelled | Failed) || study.is_none())
+            {
+                return Err(conflict(id));
+            }
+            if let Some(study) = study {
+                if old.kind == TaskKind::FactorSet && !qsuite_factor_service::is_editable_study(&study) {
+                    return Err(conflict(id));
+                }
+                if matches!(old.kind, TaskKind::Gru | TaskKind::Combine)
+                    && !study.is_phase_active(PhaseKind::FactorCombine)
+                {
+                    return Err(conflict(id));
+                }
+                if old.kind == TaskKind::Seed
+                    && (!study.can_sync_factors()
+                        || tx
+                            .prepare(
+                                "SELECT 1 FROM tasks
+                                 WHERE study_id=?1 AND kind='seed'
+                                   AND status IN ('queued','running','pausing','cancelling')",
+                            )?
+                            .exists([study.id])?)
+                {
+                    return Err(conflict(id));
+                }
                 let table = match old.kind {
                     TaskKind::Gru => Some("gru_mining_runs"),
                     TaskKind::FactorSet => Some("study_factor_set_tasks"),
@@ -1746,7 +1785,15 @@ impl TaskManager {
                     TaskKind::FactorEval => Some("factor_eval_tasks"),
                     _ => None,
                 };
-                if let Some(table)=table && !tx.prepare(&format!("SELECT 1 FROM {table} WHERE task_id=? AND segment_seq=?"))?.exists(params![id,study.current_segment_seq])?{return Err(conflict(id))}
+                if let Some(table) = table
+                    && !tx
+                        .prepare(&format!(
+                            "SELECT 1 FROM {table} WHERE task_id=? AND segment_seq=?"
+                        ))?
+                        .exists(params![id, study.current_segment_seq])?
+                {
+                    return Err(conflict(id));
+                }
             } else {
                 let arena_id: Option<i64> = match old.kind {
                     TaskKind::Mining => tx.query_row("SELECT mining_arena_id FROM jobs WHERE task_id=?", [id], |r| r.get(0)).optional()?,
@@ -1764,6 +1811,24 @@ impl TaskManager {
                     return Err(conflict(id));
                 }
             }
+            if old.kind == TaskKind::Curation
+                && tx
+                    .prepare("SELECT 1 FROM tasks WHERE kind='curation' AND status IN ('queued','running','pausing','paused','cancelling') UNION ALL SELECT 1 FROM factor_curation_runs WHERE status='running'")?
+                    .exists([])?
+            {
+                return Err(conflict(id));
+            }
+            let stamp = now();
+            let new = TaskStore::create_task_with_submitter_in(
+                tx,
+                old.kind,
+                &old.title,
+                old.study_id,
+                old.priority,
+                Some(id),
+                actor.submitted_by(),
+                &stamp,
+            )?;
             let sql=match old.kind{
                 TaskKind::Gru=>{
                     tx.execute("UPDATE tasks SET progress_unit='试验', progress_total=?2 WHERE task_id=?1",params![new, old.progress_total])?;
@@ -1816,7 +1881,6 @@ impl TaskManager {
                     None
                 }
                 TaskKind::Curation=>{
-                    if tx.prepare("SELECT 1 FROM tasks WHERE kind='curation' AND status IN ('queued','running','pausing','paused','cancelling') UNION ALL SELECT 1 FROM factor_curation_runs WHERE status='running'")?.exists([])?{return Err(conflict(id))}
                     tx.execute("UPDATE tasks SET stage='排队等待执行',progress_unit='因子' WHERE task_id=?",[new])?;
                     Some("INSERT INTO curation_tasks(task_id,params_json,summary_json,active_ms)
                           SELECT ?1,params_json,json_object('mode',json_extract(summary_json,'$.mode'),'kept_count',0,'dup_count',0,'low_quality_count',0,'detail',json('{}')),0 FROM curation_tasks WHERE task_id=?3")
@@ -1924,6 +1988,42 @@ impl TaskManager {
         self.inner.autoscaler.wake.notify_one();
         Ok((record, snap))
     }
+}
+
+fn is_readonly_study_task_in(tx: &rusqlite::Connection, task: &TaskRecord) -> Result<bool> {
+    if task.kind != TaskKind::FactorEval {
+        return Ok(false);
+    }
+    let is_ro: bool = tx
+        .query_row(
+            "SELECT COALESCE(json_extract(request_json, '$.kind'), '') IN ('score_export','factor_corr','market_stats')
+             FROM factor_eval_tasks WHERE task_id = ?1",
+            [task.task_id],
+            |r| r.get(0),
+        )
+        .optional()?
+        .unwrap_or(false);
+    Ok(is_ro)
+}
+
+fn require_active_study_for_task_control_in(
+    tx: &rusqlite::Connection,
+    task: &TaskRecord,
+) -> Result<()> {
+    let Some(study_id) = task.study_id else {
+        return Ok(());
+    };
+    if is_readonly_study_task_in(tx, task)? {
+        return Ok(());
+    }
+    let study = FactorService::resolve_study_in(tx, Some(&study_id.to_string()))?;
+    if study.status != StudyStatus::Active {
+        return Err(JobsError::Conflict(format!(
+            "study {} is {} and read-only",
+            study.name, study.status
+        )));
+    }
+    Ok(())
 }
 
 fn strip_retry_suffix(name: &str) -> &str {

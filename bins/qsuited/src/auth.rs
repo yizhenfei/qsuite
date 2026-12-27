@@ -11,6 +11,7 @@ use axum::{
 };
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD as B64};
 use hmac::{Hmac, Mac};
+use qsuite_factor_service::StudyStatus;
 use qsuite_storage::config::{ApiTokenRole, AuthConfig, CookieSecureMode};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256, digest::CtOutput};
@@ -256,12 +257,20 @@ pub(crate) fn authorize_create_study(
 
 pub(crate) fn authorize_update_study(
     role: ApiTokenRole,
-    has_status: bool,
+    status: Option<StudyStatus>,
 ) -> Result<(), &'static str> {
-    if has_status && role != ApiTokenRole::Admin {
-        return Err("changing study status requires admin role (perform in Web console)");
+    if role == ApiTokenRole::Admin {
+        return Ok(());
     }
-    Ok(())
+    if role == ApiTokenRole::ReadOnly {
+        return Err("readonly token cannot perform write operations");
+    }
+    match status {
+        None | Some(StudyStatus::Completed | StudyStatus::Voided) => Ok(()),
+        Some(StudyStatus::Active) => {
+            Err("setting study status to 'active' requires admin role (perform in Web console)")
+        }
+    }
 }
 
 pub(crate) fn authorize(
@@ -414,7 +423,7 @@ pub(crate) fn authorize(
         (
             &Method::POST,
             ["factors", "check"]
-            | ["factors" | "studies" | "strategies"]
+            | ["factors" | "studies" | "strategies" | "mining-arenas"]
             | ["curation", "run"]
             | ["tasks", _, "cancel"]
             | ["mining-arenas", _, "factor-evals"]
@@ -903,10 +912,18 @@ mod tests {
         }
         assert!(authorize_create_study(Research, true).is_err());
         assert!(authorize_create_study(Research, false).is_ok());
-        assert!(authorize_update_study(Research, true).is_err());
-        assert!(authorize_update_study(Research, false).is_ok());
+        assert!(authorize_update_study(Research, None).is_ok());
+        assert!(authorize_update_study(Research, Some(StudyStatus::Completed)).is_ok());
+        assert!(authorize_update_study(Research, Some(StudyStatus::Voided)).is_ok());
+        assert!(authorize_update_study(Research, Some(StudyStatus::Active)).is_err());
+        assert!(authorize_update_study(ReadOnly, None).is_err());
+        assert!(authorize_update_study(ReadOnly, Some(StudyStatus::Voided)).is_err());
+        assert!(authorize_update_study(ReadOnly, Some(StudyStatus::Active)).is_err());
         assert!(authorize_create_study(Admin, true).is_ok());
-        assert!(authorize_update_study(Admin, true).is_ok());
+        assert!(authorize_update_study(Admin, None).is_ok());
+        assert!(authorize_update_study(Admin, Some(StudyStatus::Active)).is_ok());
+        assert!(authorize_update_study(Admin, Some(StudyStatus::Completed)).is_ok());
+        assert!(authorize_update_study(Admin, Some(StudyStatus::Voided)).is_ok());
         for (method, path) in [
             (Method::POST, "/factors/check"),
             (Method::POST, "/factors"),
@@ -914,6 +931,7 @@ mod tests {
             (Method::PUT, "/factors/f/curation-override"),
             (Method::POST, "/curation/run"),
             (Method::POST, "/studies"),
+            (Method::POST, "/mining-arenas"),
             (Method::PUT, "/studies/t"),
             (Method::POST, "/studies/t/seed"),
             (Method::POST, "/studies/t/seed-runs/r/cancel"),
@@ -1006,6 +1024,8 @@ mod tests {
             "/api/settings/site",
             "/api/settings/mining",
             "/api/autoscaler/settings",
+            "/api/mining-arenas/1",
+            "/api/mining-arenas/1/factors/1",
         ] {
             assert!(authorize(Research, &Method::PUT, path).is_err());
         }
@@ -1772,7 +1792,7 @@ mod tests {
             ("GET", "/jobs/{id}/logs", Uniform(RoleAccess::AdminOnly)),
             // --- mining_arenas.rs ---
             ("GET", "/mining-arenas", Uniform(RoleAccess::ReadAll)),
-            ("POST", "/mining-arenas", Uniform(RoleAccess::AdminOnly)),
+            ("POST", "/mining-arenas", Uniform(RoleAccess::ResearchOnly)),
             (
                 "GET",
                 "/mining-arenas/{target}",

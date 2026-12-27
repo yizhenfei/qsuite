@@ -370,6 +370,267 @@ class DiffCoverageTest(unittest.TestCase):
             self.assertEqual(payload["status"], "pass")
             self.assertEqual(payload["percent"], 90.0)
 
+    def test_repro_base_ref_supports_dev_and_defaults_to_main(self) -> None:
+        hits_10_8 = {i: (1 if i <= 8 else 0) for i in range(1, 11)}
+        res_fail = COV.evaluate_diff_coverage(
+            {"crates/a/src/lib.rs": set(range(1, 11))},
+            {"crates/a/src/lib.rs": hits_10_8},
+        )
+        self.assertEqual(COV.resolve_repro_base_ref("dev"), "origin/dev")
+        self.assertEqual(COV.resolve_repro_base_ref("origin/dev"), "origin/dev")
+        md_dev = COV.render_markdown(res_fail, base_ref="origin/dev")
+        self.assertIn("./scripts/qa-check.sh diff-cov origin/dev", md_dev)
+
+        old = COV.os.environ.get("GITHUB_BASE_REF")
+        try:
+            COV.os.environ["GITHUB_BASE_REF"] = "dev"
+            self.assertEqual(COV.resolve_repro_base_ref(None), "origin/dev")
+            COV.os.environ.pop("GITHUB_BASE_REF", None)
+            self.assertEqual(COV.resolve_repro_base_ref(None), "origin/main")
+        finally:
+            if old is None:
+                COV.os.environ.pop("GITHUB_BASE_REF", None)
+            else:
+                COV.os.environ["GITHUB_BASE_REF"] = old
+
+    def _init_diverged_dev_main_repo(self, tmp: Path) -> tuple[Path, Path]:
+        env = {k: v for k, v in COV.os.environ.items() if not k.startswith("GIT_")}
+        origin = tmp / "origin.git"
+        repo = tmp / "repo"
+        subprocess.run(["git", "init", "--bare", "-q", str(origin)], check=True, env=env)
+        subprocess.run(["git", "init", "-q", "-b", "main", str(repo)], check=True, env=env)
+        subprocess.run(["git", "-C", str(repo), "config", "user.name", "Test"], check=True, env=env)
+        subprocess.run(
+            ["git", "-C", str(repo), "config", "user.email", "test@example.com"],
+            check=True,
+            env=env,
+        )
+        subprocess.run(["git", "-C", str(repo), "remote", "add", "origin", str(origin)], check=True, env=env)
+
+        (repo / "Cargo.toml").write_text("[workspace]\n", encoding="utf-8")
+        src = repo / "crates/demo/src/lib.rs"
+        src.parent.mkdir(parents=True)
+        src.write_text("pub fn base() -> i32 { 0 }\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(repo), "add", "."], check=True, env=env)
+        subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "base"], check=True, env=env)
+        subprocess.run(["git", "-C", str(repo), "push", "-q", "-u", "origin", "main"], check=True, env=env)
+
+        # Create diverged origin/dev with 10 uncovered lines that belong to dev, not the feature PR.
+        subprocess.run(["git", "-C", str(repo), "checkout", "-q", "-b", "dev"], check=True, env=env)
+        dev_only = repo / "crates/demo/src/dev_only.rs"
+        dev_only.write_text(
+            "\n".join(f"pub fn d{i}() -> i32 {{ {i} }}" for i in range(1, 11)) + "\n",
+            encoding="utf-8",
+        )
+        subprocess.run(["git", "-C", str(repo), "add", "."], check=True, env=env)
+        subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "dev commit"], check=True, env=env)
+        subprocess.run(["git", "-C", str(repo), "push", "-q", "-u", "origin", "dev"], check=True, env=env)
+
+        # Branch feature from origin/dev and push it so @{upstream} is origin/feat/demo (not origin/dev).
+        subprocess.run(["git", "-C", str(repo), "checkout", "-q", "-b", "feat/demo", "origin/dev"], check=True, env=env)
+        feat = repo / "crates/demo/src/feat.rs"
+        feat.write_text(
+            "\n".join(f"pub fn f{i}() -> i32 {{ {i} }}" for i in range(1, 11)) + "\n",
+            encoding="utf-8",
+        )
+        subprocess.run(["git", "-C", str(repo), "add", "."], check=True, env=env)
+        subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "feat commit"], check=True, env=env)
+        subprocess.run(["git", "-C", str(repo), "push", "-q", "-u", "origin", "feat/demo"], check=True, env=env)
+        return repo, feat
+
+    def test_diverged_dev_branch_resolves_and_scores_against_origin_dev_vs_origin_main(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            repo, feat = self._init_diverged_dev_main_repo(base)
+
+            # Even after pushing feat/demo (upstream=origin/feat/demo), auto-resolution must pick origin/dev.
+            self.assertEqual(COV.resolve_base_ref(repo, env={}), "origin/dev")
+            self.assertEqual(
+                COV.resolve_base_ref(repo, env={"GITHUB_BASE_REF": "dev"}),
+                "origin/dev",
+            )
+            self.assertEqual(
+                COV.resolve_base_ref(repo, env={"QSUITE_BASE_REF": "origin/main"}),
+                "origin/main",
+            )
+
+            # LCOV covers all 10 lines of feat.rs (100%) and 0/10 lines of dev_only.rs.
+            lcov_file = base / "cov.lcov"
+            lcov_file.write_text(
+                "\n".join(
+                    [
+                        f"SF:{feat}",
+                        *[f"DA:{i},1" for i in range(1, 11)],
+                        "end_of_record",
+                        f"SF:{repo / 'crates/demo/src/dev_only.rs'}",
+                        *[f"DA:{i},0" for i in range(1, 11)],
+                        "end_of_record",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+
+            # Against origin/dev: only feat.rs counts -> 10/10 = 100% PASS.
+            out_dev = base / "dev.json"
+            proc_dev = subprocess.run(
+                [
+                    sys.executable,
+                    str(SCRIPT),
+                    "--mode",
+                    "check",
+                    "--repo-root",
+                    str(repo),
+                    "--git-base",
+                    "origin/dev",
+                    "--lcov-file",
+                    str(lcov_file),
+                    "--json-out",
+                    str(out_dev),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=15,
+            )
+            self.assertEqual(proc_dev.returncode, 0, proc_dev.stdout + proc_dev.stderr)
+            dev_payload = json.loads(out_dev.read_text(encoding="utf-8"))
+            self.assertEqual(dev_payload["status"], "pass")
+            self.assertEqual(dev_payload["covered_lines"], 10)
+            self.assertEqual(dev_payload["executable_lines"], 10)
+
+            # Against origin/main: both dev_only.rs and feat.rs count -> 10/20 = 50% FAIL.
+            out_main = base / "main.json"
+            proc_main = subprocess.run(
+                [
+                    sys.executable,
+                    str(SCRIPT),
+                    "--mode",
+                    "check",
+                    "--repo-root",
+                    str(repo),
+                    "--git-base",
+                    "origin/main",
+                    "--lcov-file",
+                    str(lcov_file),
+                    "--json-out",
+                    str(out_main),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=15,
+            )
+            self.assertEqual(proc_main.returncode, 1, proc_main.stdout + proc_main.stderr)
+            main_payload = json.loads(out_main.read_text(encoding="utf-8"))
+            self.assertEqual(main_payload["status"], "fail")
+            self.assertEqual(main_payload["covered_lines"], 10)
+            self.assertEqual(main_payload["executable_lines"], 20)
+            self.assertIn("./scripts/qa-check.sh diff-cov origin/main", proc_main.stdout)
+
+    def test_git_diff_failure_and_missing_files_fail_closed_unlike_real_empty_diff(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            repo, _ = self._init_diverged_dev_main_repo(base)
+            lcov_file = base / "cov.lcov"
+            lcov_file.write_text("", encoding="utf-8")
+
+            # 1. Nonexistent git base ref must fail closed (NEVER exempt_zero exit 0).
+            bad_ref = subprocess.run(
+                [
+                    sys.executable,
+                    str(SCRIPT),
+                    "--mode",
+                    "check",
+                    "--repo-root",
+                    str(repo),
+                    "--git-base",
+                    "origin/does-not-exist",
+                    "--lcov-file",
+                    str(lcov_file),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=15,
+            )
+            self.assertNotEqual(bad_ref.returncode, 0)
+            self.assertIn("does not exist", bad_ref.stderr)
+
+            # 2. Missing --diff-file must fail closed (NEVER silently read as empty diff).
+            missing_diff = subprocess.run(
+                [
+                    sys.executable,
+                    str(SCRIPT),
+                    "--mode",
+                    "check",
+                    "--repo-root",
+                    str(repo),
+                    "--diff-file",
+                    str(base / "no-such.diff"),
+                    "--lcov-file",
+                    str(lcov_file),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=15,
+            )
+            self.assertNotEqual(missing_diff.returncode, 0)
+            self.assertIn("does not exist", missing_diff.stderr)
+
+            # 3. Real empty diff (HEAD vs HEAD, git exits 0 with empty stdout) cleanly returns exempt_zero.
+            empty_json = base / "empty.json"
+            real_empty = subprocess.run(
+                [
+                    sys.executable,
+                    str(SCRIPT),
+                    "--mode",
+                    "check",
+                    "--repo-root",
+                    str(repo),
+                    "--git-base",
+                    "HEAD",
+                    "--lcov-file",
+                    str(lcov_file),
+                    "--json-out",
+                    str(empty_json),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=15,
+            )
+            self.assertEqual(real_empty.returncode, 0, real_empty.stderr)
+            self.assertEqual(json.loads(empty_json.read_text(encoding="utf-8"))["status"], "exempt_zero")
+
+            # 4. Non-empty non-unified-diff payload (e.g. 44-byte banner/error text) must fail closed.
+            junk_diff = base / "junk.diff"
+            junk_diff.write_text("not a valid unified diff payload 44 bytes!!\n", encoding="utf-8")
+            self.assertEqual(len(junk_diff.read_bytes()), 44)
+            bad_body = subprocess.run(
+                [
+                    sys.executable,
+                    str(SCRIPT),
+                    "--mode",
+                    "check",
+                    "--repo-root",
+                    str(repo),
+                    "--diff-file",
+                    str(junk_diff),
+                    "--lcov-file",
+                    str(lcov_file),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=15,
+            )
+            self.assertNotEqual(bad_body.returncode, 0)
+            self.assertIn("not a valid unified diff", bad_body.stderr)
+            with self.assertRaises(ValueError):
+                COV.validate_unified_diff("not a valid unified diff payload 44 bytes!!\n")
+
 
 if __name__ == "__main__":
     unittest.main()

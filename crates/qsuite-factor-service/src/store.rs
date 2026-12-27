@@ -376,53 +376,64 @@ fn restore_jobs_v19_views_if_present_in(tx: &rusqlite::Transaction<'_>) -> Resul
     Ok(())
 }
 
-pub fn migrate_factor_schema(conn: &mut Connection) -> Result<()> {
-    reject_partial_shared_upgrade(conn)?;
-    migrate_factor_pre_convergence_with_paths(conn, None, None)?;
-    qsuite_storage::tasks::migrate_task_schema(conn)?;
-    sqlite::migrate_with(
-        conn,
-        NAMESPACE,
-        FACTOR_MIGRATIONS,
-        |tx, migration| -> Result<()> {
-            if migration.version == 18 {
-                convergence::converge_factor_tasks_in(tx, false)?;
-                qsuite_storage::tasks::verify_foreign_keys_in(tx)?;
-            }
-            if migration.version == 20 {
-                upgrade_v20::upgrade_factor_v20_in(tx)?;
-                qsuite_storage::tasks::verify_foreign_keys_in(tx)?;
-            }
-            if migration.version == 21 {
-                upgrade_v21::upgrade_factor_v21_in(tx)?;
-                qsuite_storage::tasks::verify_foreign_keys_in(tx)?;
-            }
-            if migration.version == 23 {
-                migrate_v23::apply(tx)?;
-                qsuite_storage::tasks::verify_foreign_keys_in(tx)?;
-            }
-            if migration.version == 24 {
-                qsuite_storage::tasks::verify_foreign_keys_in(tx)?;
-            }
-            if migration.version == 26 {
-                restore_jobs_v19_views_if_present_in(tx)?;
-                qsuite_storage::tasks::verify_foreign_keys_in(tx)?;
-            }
-            if migration.version == 31 {
-                migrate_v31::apply(tx)?;
-                restore_jobs_v19_views_if_present_in(tx)?;
-                qsuite_storage::tasks::verify_foreign_keys_in(tx)?;
-            }
-            if migration.version == 35 {
-                qsuite_storage::tasks::verify_foreign_keys_in(tx)?;
-            }
-            if migration.version == 37 {
-                migrate_v37::apply(tx)?;
-            }
-            Ok(())
-        },
-    )?;
+fn apply_factor_post_convergence_hook(tx: &Transaction<'_>, migration: &Migration) -> Result<()> {
+    if migration.version == 18 {
+        convergence::converge_factor_tasks_in(tx, false)?;
+        qsuite_storage::tasks::verify_foreign_keys_in(tx)?;
+    }
+    if migration.version == 20 {
+        upgrade_v20::upgrade_factor_v20_in(tx)?;
+        qsuite_storage::tasks::verify_foreign_keys_in(tx)?;
+    }
+    if migration.version == 21 {
+        upgrade_v21::upgrade_factor_v21_in(tx)?;
+        qsuite_storage::tasks::verify_foreign_keys_in(tx)?;
+    }
+    if migration.version == 23 {
+        migrate_v23::apply(tx)?;
+        qsuite_storage::tasks::verify_foreign_keys_in(tx)?;
+    }
+    if migration.version == 24 {
+        qsuite_storage::tasks::verify_foreign_keys_in(tx)?;
+    }
+    if migration.version == 26 {
+        restore_jobs_v19_views_if_present_in(tx)?;
+        qsuite_storage::tasks::verify_foreign_keys_in(tx)?;
+    }
+    if migration.version == 31 {
+        migrate_v31::apply(tx)?;
+        restore_jobs_v19_views_if_present_in(tx)?;
+        qsuite_storage::tasks::verify_foreign_keys_in(tx)?;
+    }
+    if migration.version == 35 {
+        qsuite_storage::tasks::verify_foreign_keys_in(tx)?;
+    }
+    if migration.version == 37 {
+        migrate_v37::apply(tx)?;
+    }
     Ok(())
+}
+
+fn validate_factor_target_version(version: i64) -> Result<()> {
+    let supported = FACTOR_MIGRATIONS.len() as i64;
+    if version <= 0 {
+        return Err(qsuite_storage::StorageError::InvalidBaselineVersion {
+            namespace: NAMESPACE.into(),
+            version,
+        }
+        .into());
+    }
+    if version > supported {
+        return Err(FactorServiceError::UnsupportedVersion {
+            found: version,
+            supported,
+        });
+    }
+    Ok(())
+}
+
+pub fn migrate_factor_schema(conn: &mut Connection) -> Result<()> {
+    migrate_factor_to_version_with_paths(conn, None, None, FACTOR_MIGRATIONS.len() as i64)
 }
 fn home_for_db(path: &Path) -> Option<&Path> {
     if path.extension()? != "db" {
@@ -463,51 +474,54 @@ pub fn migrate_factor_namespace_with_paths(
     legacy_models_dir: Option<&Path>,
     blobs_dir: Option<&Path>,
 ) -> Result<()> {
-    reject_partial_shared_upgrade(conn)?;
-    migrate_factor_pre_convergence_with_paths(conn, legacy_models_dir, blobs_dir)?;
-    qsuite_storage::tasks::migrate_task_schema(conn)?;
-    sqlite::migrate_with(
+    migrate_factor_to_version_with_paths(
         conn,
-        NAMESPACE,
-        FACTOR_MIGRATIONS,
-        |tx, migration| -> Result<()> {
-            if migration.version == 18 {
-                convergence::converge_factor_tasks_in(tx, false)?;
-                qsuite_storage::tasks::verify_foreign_keys_in(tx)?;
-            }
-            if migration.version == 20 {
-                upgrade_v20::upgrade_factor_v20_in(tx)?;
-                qsuite_storage::tasks::verify_foreign_keys_in(tx)?;
-            }
-            if migration.version == 21 {
-                upgrade_v21::upgrade_factor_v21_in(tx)?;
-                qsuite_storage::tasks::verify_foreign_keys_in(tx)?;
-            }
-            if migration.version == 23 {
-                migrate_v23::apply(tx)?;
-                qsuite_storage::tasks::verify_foreign_keys_in(tx)?;
-            }
-            if migration.version == 24 {
-                qsuite_storage::tasks::verify_foreign_keys_in(tx)?;
-            }
-            if migration.version == 26 {
-                restore_jobs_v19_views_if_present_in(tx)?;
-                qsuite_storage::tasks::verify_foreign_keys_in(tx)?;
-            }
-            if migration.version == 31 {
-                migrate_v31::apply(tx)?;
-                restore_jobs_v19_views_if_present_in(tx)?;
-                qsuite_storage::tasks::verify_foreign_keys_in(tx)?;
-            }
-            if migration.version == 35 {
-                qsuite_storage::tasks::verify_foreign_keys_in(tx)?;
-            }
-            if migration.version == 37 {
-                migrate_v37::apply(tx)?;
-            }
-            Ok(())
-        },
-    )?;
+        legacy_models_dir,
+        blobs_dir,
+        FACTOR_MIGRATIONS.len() as i64,
+    )
+}
+
+/// Runs the formal sequential `factor` migration path (including all Rust callbacks)
+/// up to `target_version` (`1..=FACTOR_MIGRATIONS.len()`).
+pub fn migrate_factor_to_version_with_paths(
+    conn: &mut Connection,
+    legacy_models_dir: Option<&Path>,
+    blobs_dir: Option<&Path>,
+    target_version: i64,
+) -> Result<()> {
+    validate_factor_target_version(target_version)?;
+    reject_partial_shared_upgrade(conn)?;
+    let current = sqlite::validate_migrations(conn, NAMESPACE, FACTOR_MIGRATIONS)?;
+    if current > target_version {
+        return Err(FactorServiceError::UnsupportedVersion {
+            found: current,
+            supported: target_version,
+        });
+    }
+    let pre = target_version.min(17);
+    if current < pre {
+        migrate_factor_pre_convergence_up_to_with_paths(conn, legacy_models_dir, blobs_dir, pre)?;
+    } else if current < 18 && pre >= 8 {
+        // Complete idempotent canonical_hash backfill even if version 8..=17 was already
+        // committed before an interruption prior to backfill completion.
+        backfill_canonical_hashes_if_needed(conn)?;
+    }
+    if current == target_version {
+        if target_version >= 18 {
+            qsuite_storage::tasks::migrate_task_schema(conn)?;
+        }
+        return Ok(());
+    }
+    if target_version >= 18 {
+        qsuite_storage::tasks::migrate_task_schema(conn)?;
+        sqlite::migrate_with(
+            conn,
+            NAMESPACE,
+            &FACTOR_MIGRATIONS[..target_version as usize],
+            apply_factor_post_convergence_hook,
+        )?;
+    }
     Ok(())
 }
 
@@ -520,11 +534,20 @@ pub fn migrate_factor_pre_convergence_with_paths(
     if current >= 18 {
         return Ok(());
     }
+    migrate_factor_pre_convergence_up_to_with_paths(conn, legacy_models_dir, blobs_dir, 17)
+}
+
+fn migrate_factor_pre_convergence_up_to_with_paths(
+    conn: &mut Connection,
+    legacy_models_dir: Option<&Path>,
+    blobs_dir: Option<&Path>,
+    pre_target: i64,
+) -> Result<()> {
     let mut vacuum_after_v16 = false;
     sqlite::migrate_with(
         conn,
         NAMESPACE,
-        &FACTOR_MIGRATIONS[..17],
+        &FACTOR_MIGRATIONS[..pre_target as usize],
         |tx, migration| -> Result<()> {
             if migration.version == 14 {
                 lgbm::migrate_model_blobs(tx, legacy_models_dir, blobs_dir)?;
@@ -538,6 +561,13 @@ pub fn migrate_factor_pre_convergence_with_paths(
     if vacuum_after_v16 {
         conn.execute_batch("VACUUM;")?;
     }
+    if pre_target < 8 {
+        return Ok(());
+    }
+    backfill_canonical_hashes_if_needed(conn)
+}
+
+fn backfill_canonical_hashes_if_needed(conn: &mut Connection) -> Result<()> {
     if !needs_backfill(conn)? {
         return Ok(());
     }
@@ -948,6 +978,16 @@ impl FactorService {
         }
         Ok(records)
     }
+    /// Opens a SQLite database at `path` migrated through the formal sequential path up to
+    /// `version` (`1..=FACTOR_MIGRATIONS.len()`), including all Rust migration callbacks.
+    /// Idempotent when reopened at the same version.
+    pub fn open_at_version(path: impl AsRef<Path>, version: i64) -> Result<Connection> {
+        validate_factor_target_version(version)?;
+        let mut conn = sqlite::open_foreign_keys_connection(path)?;
+        migrate_factor_to_version_with_paths(&mut conn, None, None, version)?;
+        Ok(conn)
+    }
+
     pub fn open_pool_default(path: impl Into<PathBuf>) -> Result<Self> {
         Self::open_pool(path, &SqliteConfig::default())
     }
@@ -1488,6 +1528,7 @@ impl FactorService {
     ) -> Result<FactorRecord> {
         let id = resolve(tx, input.target)?;
         let study = load_study(tx, Some(study_id))?;
+        study::require_active_study(&study)?;
         let existing = record(tx, study_id, id)?;
         if input.status.is_some() || input.status_note.is_some() {
             require_phase(&study, production_phase_for_factor(tx, existing.kind, id)?)?;

@@ -1144,7 +1144,13 @@ impl FactorService {
             },
             FactorCreateOrigin::Manual { .. } => unreachable!(),
         };
-        let (factor_id, reused_existing) = match register::create_factor_in(tx, cmd.factor)? {
+        let mut factor_cmd = cmd.factor;
+        if cmd.status != MiningArenaFactorStatus::Accepted
+            && factor_cmd.on_duplicate == DuplicatePolicy::ReuseOriented
+        {
+            factor_cmd.on_duplicate = DuplicatePolicy::ReuseOrientedKeepWatermark;
+        }
+        let (factor_id, reused_existing) = match register::create_factor_in(tx, factor_cmd)? {
             CreateFactorOutcome::Created { factor } => (factor.id, false),
             CreateFactorOutcome::ReusedExisting { factor, .. } => (factor.id, true),
         };

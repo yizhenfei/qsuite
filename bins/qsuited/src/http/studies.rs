@@ -202,7 +202,7 @@ async fn update_study(
     ApiPath(target): ApiPath<String>,
     ApiJson(body): ApiJson<UpdateStudyBody>,
 ) -> Result<Json<StudyDetailResponse>, ApiError> {
-    auth::authorize_update_study(principal.role, body.status.is_some())
+    auth::authorize_update_study(principal.role, body.status)
         .map_err(|msg| ApiError(StatusCode::FORBIDDEN, "forbidden_role", msg.into()))?;
     blocking(move || {
         let updated = manager.update_study(

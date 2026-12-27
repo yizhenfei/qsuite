@@ -3,6 +3,7 @@ use crate::{
     sqlite::{self, Migration},
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use std::path::Path;
 
 const NAMESPACE: &str = "tasks";
 pub const TASK_MIGRATIONS: &[Migration] = &[
@@ -44,6 +45,11 @@ const LEGACY_TABLES: [&str; 6] = [
 
 pub fn migrate_task_schema(db: &mut Connection) -> Result<()> {
     sqlite::migrate(db, NAMESPACE, TASK_MIGRATIONS)
+}
+
+/// Opens a SQLite database at `path` and migrates the `tasks` namespace up to `version`.
+pub fn open_tasks_at_version(path: impl AsRef<Path>, version: i64) -> Result<Connection> {
+    sqlite::open_at_version(path, NAMESPACE, TASK_MIGRATIONS, version)
 }
 
 pub fn table_exists_in(tx: &Transaction<'_>, name: &str) -> Result<bool> {

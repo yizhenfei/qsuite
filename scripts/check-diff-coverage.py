@@ -5,9 +5,11 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import subprocess
 import sys
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -400,7 +402,140 @@ def evaluate_diff_coverage(
     }
 
 
-def render_markdown(result: dict[str, Any]) -> str:
+def _git_ok(repo_root: Path, *args: str) -> str | None:
+    proc = subprocess.run(
+        ["git", "-C", str(repo_root), *args],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        return None
+    return proc.stdout.strip()
+
+
+def _ref_exists(repo_root: Path, ref: str) -> bool:
+    return _git_ok(repo_root, "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}") is not None
+
+
+def _normalize_ci_base_ref(raw: str, repo_root: Path | None = None) -> str:
+    cleaned = raw.strip()
+    if not cleaned:
+        return "origin/main"
+    if cleaned.startswith(("origin/", "refs/")):
+        return cleaned
+    candidate = f"origin/{cleaned}"
+    if repo_root is not None:
+        if _ref_exists(repo_root, candidate):
+            return candidate
+        if _ref_exists(repo_root, cleaned):
+            return cleaned
+    return candidate
+
+
+def resolve_repro_base_ref(explicit: str | None = None) -> str:
+    """Resolve base ref for local reproduction hints (supports main and dev)."""
+    raw = (explicit or os.environ.get("GITHUB_BASE_REF") or "").strip()
+    if not raw:
+        return "origin/main"
+    return _normalize_ci_base_ref(raw)
+
+
+def resolve_base_ref(
+    repo_root: Path,
+    explicit: str | None = None,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> str:
+    """Resolve the comparison base ref consistently across local dev and CI.
+
+    Priority:
+    1. Explicit ref argument;
+    2. ``QSUITE_BASE_REF`` environment override;
+    3. ``GITHUB_BASE_REF`` (normalized to ``origin/<ref>`` when present);
+    4. Explicit upstream tracking ``origin/dev``/``dev`` or ``origin/main``/``main``;
+    5. Closest merge-base between ``dev`` and ``main`` candidates for diverged branches;
+    6. Fallback to ``origin/main`` (or ``main``).
+    """
+    env_map = os.environ if env is None else env
+    if explicit and explicit.strip():
+        return explicit.strip()
+
+    qsuite_override = (env_map.get("QSUITE_BASE_REF") or "").strip()
+    if qsuite_override:
+        return qsuite_override
+
+    gh_base = (env_map.get("GITHUB_BASE_REF") or "").strip()
+    if gh_base:
+        return _normalize_ci_base_ref(gh_base, repo_root=repo_root)
+
+    branch = _git_ok(repo_root, "rev-parse", "--abbrev-ref", "HEAD") or ""
+    upstream = (
+        _git_ok(repo_root, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}")
+        or ""
+    )
+    if branch != "dev" and upstream in ("origin/dev", "dev") and _ref_exists(repo_root, upstream):
+        return upstream
+    if branch != "main" and upstream in ("origin/main", "main") and _ref_exists(repo_root, upstream):
+        return upstream
+
+    dev_ref = next((r for r in ("origin/dev", "dev") if _ref_exists(repo_root, r)), None)
+    main_ref = next((r for r in ("origin/main", "main") if _ref_exists(repo_root, r)), None)
+
+    if branch not in ("dev", "main") and dev_ref and main_ref:
+        mb_dev = _git_ok(repo_root, "merge-base", dev_ref, "HEAD")
+        mb_main = _git_ok(repo_root, "merge-base", main_ref, "HEAD")
+        if mb_dev and mb_main and mb_dev != mb_main:
+            dist_dev_raw = _git_ok(repo_root, "rev-list", "--count", f"{mb_dev}..HEAD")
+            dist_main_raw = _git_ok(repo_root, "rev-list", "--count", f"{mb_main}..HEAD")
+            if dist_dev_raw is not None and dist_main_raw is not None:
+                dist_dev = int(dist_dev_raw)
+                dist_main = int(dist_main_raw)
+                if dist_dev < dist_main:
+                    return dev_ref
+                if dist_main < dist_dev:
+                    return main_ref
+
+    return main_ref or dev_ref or "origin/main"
+
+
+def validate_unified_diff(diff_text: str) -> None:
+    """Reject non-empty diff payloads that lack valid unified diff headers (fail-closed)."""
+    if not diff_text.strip():
+        return
+    lines = diff_text.splitlines()
+    has_git_header = any(line.startswith("diff --git ") for line in lines)
+    has_unified_hunk = any(line.startswith("+++ ") for line in lines) and any(
+        HUNK_HEADER_RE.match(line) for line in lines
+    )
+    if not (has_git_header or has_unified_hunk):
+        preview = diff_text.strip().splitlines()[0][:120]
+        raise ValueError(
+            f"non-empty diff input is not a valid unified diff (first line: {preview!r})"
+        )
+
+
+def read_git_diff(
+    repo_root: Path,
+    base_ref: str,
+    *,
+    pathspecs: tuple[str, ...] = ("*.rs",),
+) -> str:
+    """Read unified=0 git diff against ``base_ref...HEAD`` (strictly fail-closed)."""
+    if not _ref_exists(repo_root, base_ref):
+        raise RuntimeError(f"git diff base ref {base_ref!r} does not exist or is not a commit")
+    cmd = ["git", "-C", str(repo_root), "diff", "--unified=0", f"{base_ref}...HEAD"]
+    if pathspecs:
+        cmd.extend(["--", *pathspecs])
+    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    if proc.returncode != 0:
+        detail = proc.stderr.strip() or proc.stdout.strip() or f"exit {proc.returncode}"
+        raise RuntimeError(f"git diff against {base_ref!r} failed: {detail}")
+    validate_unified_diff(proc.stdout)
+    return proc.stdout
+
+
+def render_markdown(result: dict[str, Any], *, base_ref: str = "origin/main") -> str:
     """Render compact Markdown summary/sticky PR comment for diff coverage."""
     status = str(result["status"])
     covered = int(result["covered_lines"])
@@ -462,7 +597,7 @@ def render_markdown(result: dict[str, Any]) -> str:
     if status == "fail":
         lines.append("Reproduce locally with:")
         lines.append("```bash")
-        lines.append("./scripts/qa-check.sh diff-cov origin/main")
+        lines.append(f"./scripts/qa-check.sh diff-cov {base_ref}")
         lines.append("```")
         lines.append("")
 
@@ -471,12 +606,18 @@ def render_markdown(result: dict[str, Any]) -> str:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--mode", choices=("resolve-packages", "check"), required=True)
+    parser.add_argument(
+        "--mode",
+        choices=("resolve-packages", "resolve-base-ref", "check"),
+        required=True,
+    )
     parser.add_argument("--files-file", type=Path, default=None)
     parser.add_argument("--diff-file", type=Path, default=None)
+    parser.add_argument("--git-base", default=None)
     parser.add_argument("--lcov-file", type=Path, default=None)
     parser.add_argument("--min-percent", type=float, default=90.0)
     parser.add_argument("--min-lines", type=int, default=10)
+    parser.add_argument("--base-ref", default=None)
     parser.add_argument("--max-targeted-packages", type=int, default=12)
     parser.add_argument("--repo-root", type=Path, default=None)
     parser.add_argument("--summary-file", type=Path, default=None)
@@ -486,8 +627,15 @@ def main(argv: list[str] | None = None) -> int:
 
     repo_root = resolve_repo_root(args.repo_root)
 
+    if args.mode == "resolve-base-ref":
+        print(resolve_base_ref(repo_root, explicit=args.base_ref))
+        return 0
+
     if args.mode == "resolve-packages":
         if args.files_file is not None:
+            if not args.files_file.is_file():
+                print(f"ERROR: --files-file does not exist: {args.files_file}", file=sys.stderr)
+                return 2
             files = args.files_file.read_text(encoding="utf-8").splitlines()
         else:
             files = sys.stdin.read().splitlines()
@@ -508,11 +656,36 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(plan, separators=(",", ":")))
         return 0
 
-    if args.diff_file is None or args.lcov_file is None:
-        parser.error("--mode check requires both --diff-file and --lcov-file")
+    if args.lcov_file is None or (args.diff_file is None and args.git_base is None):
+        parser.error("--mode check requires --lcov-file and either --diff-file or --git-base")
+    if args.diff_file is not None and args.git_base is not None:
+        parser.error("--diff-file and --git-base are mutually exclusive")
 
-    diff_text = args.diff_file.read_text(encoding="utf-8") if args.diff_file.is_file() else ""
-    lcov_text = args.lcov_file.read_text(encoding="utf-8") if args.lcov_file.is_file() else ""
+    if not args.lcov_file.is_file():
+        print(f"ERROR: --lcov-file does not exist: {args.lcov_file}", file=sys.stderr)
+        return 2
+    lcov_text = args.lcov_file.read_text(encoding="utf-8")
+
+    if args.git_base is not None:
+        try:
+            diff_text = read_git_diff(repo_root, args.git_base)
+        except (RuntimeError, ValueError) as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 2
+        repro_base = args.base_ref or args.git_base
+    else:
+        assert args.diff_file is not None
+        if not args.diff_file.is_file():
+            print(f"ERROR: --diff-file does not exist: {args.diff_file}", file=sys.stderr)
+            return 2
+        diff_text = args.diff_file.read_text(encoding="utf-8")
+        try:
+            validate_unified_diff(diff_text)
+        except ValueError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            return 2
+        repro_base = resolve_repro_base_ref(args.base_ref)
+
     added = parse_added_lines(diff_text, repo_root=repo_root)
     lcov = parse_lcov(lcov_text, repo_root=repo_root)
     result = evaluate_diff_coverage(
@@ -521,7 +694,7 @@ def main(argv: list[str] | None = None) -> int:
         min_percent=args.min_percent,
         min_lines=args.min_lines,
     )
-    md = render_markdown(result)
+    md = render_markdown(result, base_ref=repro_base)
 
     if args.json_out is not None:
         args.json_out.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")

@@ -1636,19 +1636,85 @@ fn initialize(
     )
 }
 
+fn apply_jobs_post_convergence_hook(
+    tx: &Transaction<'_>,
+    migration: &Migration,
+    seed_defaults: bool,
+) -> Result<()> {
+    if migration.version == 19 {
+        apply_jobs_v19(tx)?;
+    }
+    if migration.version == 20 {
+        apply_jobs_v20(tx)?;
+    }
+    if migration.version == 21 && seed_defaults {
+        seed_volcengine_defaults(tx)?;
+    }
+    if migration.version == 22
+        && !tx
+            .prepare("SELECT 1 FROM pragma_table_info('jobs') WHERE name = 'max_waves'")?
+            .exists([])?
+    {
+        tx.execute_batch(
+            "ALTER TABLE jobs ADD COLUMN max_waves INTEGER CHECK (max_waves IS NULL OR max_waves >= 1);",
+        )?;
+    }
+    Ok(())
+}
+
+fn validate_jobs_target_version(version: i64) -> Result<()> {
+    let supported = JOBS_MIGRATIONS.len() as i64;
+    if version <= 0 {
+        return Err(StorageError::InvalidBaselineVersion {
+            namespace: NAMESPACE.into(),
+            version,
+        }
+        .into());
+    }
+    if version > supported {
+        return Err(StorageError::UnsupportedSchemaVersion {
+            namespace: NAMESPACE.into(),
+            found: version,
+            supported,
+        }
+        .into());
+    }
+    Ok(())
+}
+
 fn initialize_with_options(db: &mut Connection, opts: SharedInitOptions<'_>) -> Result<()> {
+    initialize_with_options_up_to(db, opts, JOBS_MIGRATIONS.len() as i64)
+}
+
+fn initialize_with_options_up_to(
+    db: &mut Connection,
+    opts: SharedInitOptions<'_>,
+    target_jobs_version: i64,
+) -> Result<()> {
+    validate_jobs_target_version(target_jobs_version)?;
     let default_models_dir = opts.layout.map(|l| l.home_dir.join("artifacts/models"));
     let default_blobs_dir = opts.layout.map(StorageLayout::blobs_dir);
     let legacy_models = opts.legacy_models_dir.or(default_models_dir.as_deref());
     let blobs = opts.blobs_dir.or(default_blobs_dir.as_deref());
+    let jobs_ver = sqlite::validate_migrations(db, NAMESPACE, JOBS_MIGRATIONS)?;
+    if jobs_ver > target_jobs_version {
+        return Err(StorageError::UnsupportedSchemaVersion {
+            namespace: NAMESPACE.into(),
+            found: jobs_ver,
+            supported: target_jobs_version,
+        }
+        .into());
+    }
+    if jobs_ver == target_jobs_version && target_jobs_version < JOBS_MIGRATIONS.len() as i64 {
+        return Ok(());
+    }
     qsuite_factor_service::migrate_factor_pre_convergence_with_paths(db, legacy_models, blobs)
         .map_err(|error| JobsError::Invalid(error.to_string()))?;
     qsuite_backtest_store::migrate_backtest_pre_convergence(db)?;
     let factor_ver =
         sqlite::validate_migrations(db, "factor", qsuite_factor_service::FACTOR_MIGRATIONS)
             .map_err(|error| JobsError::Invalid(error.to_string()))?;
-    let jobs_ver = sqlite::validate_migrations(db, NAMESPACE, JOBS_MIGRATIONS)?;
-    if jobs_ver < 13 && factor_ver >= 23 {
+    if jobs_ver < 13 && factor_ver >= 23 && target_jobs_version >= 13 {
         sqlite::migrate_with(db, NAMESPACE, &JOBS_MIGRATIONS[..12], |tx, migration| {
             if migration.version == 1 && opts.seed_defaults {
                 seed_pricing(tx)?;
@@ -1666,83 +1732,98 @@ fn initialize_with_options(db: &mut Connection, opts: SharedInitOptions<'_>) -> 
         tx.commit()?;
         sqlite::record_baseline(db, NAMESPACE, JOBS_MIGRATIONS, 13)?;
     }
-    if jobs_ver < 16 {
-        sqlite::migrate_with(db, NAMESPACE, &JOBS_MIGRATIONS[..15], |tx, migration| {
-            if migration.version == 1 && opts.seed_defaults {
-                seed_pricing(tx)?;
-            }
-            if migration.version == 4 && opts.seed_defaults {
-                seed_kimi_defaults(tx)?;
-            }
-            if migration.version == 9 && opts.seed_defaults {
-                seed_codex_defaults(tx)?;
-            }
-            if migration.version == 15 {
-                if let Some(configs) = opts.job_v15_configs {
-                    for (id, config) in configs {
-                        if tx.execute(
-                            "UPDATE jobs SET config_toml=?1 WHERE id=?2",
-                            params![config, id],
-                        )? != 1
-                        {
-                            return Err(JobsError::Invalid(format!(
-                                "could not migrate configuration for job {id}"
-                            )));
-                        }
-                    }
-                    tx.execute_batch(
-                        "ALTER TABLE jobs DROP COLUMN config_toml_path; ALTER TABLE jobs DROP COLUMN log_path;",
-                    )?;
-                } else if opts.layout.is_some() {
-                    migrate_job_files(tx, opts.layout)?;
-                } else {
-                    tx.execute_batch(
-                        "ALTER TABLE jobs DROP COLUMN config_toml_path; ALTER TABLE jobs DROP COLUMN log_path;",
-                    )?;
+    let pre_target = target_jobs_version.min(15) as usize;
+    if jobs_ver < pre_target as i64 {
+        sqlite::migrate_with(
+            db,
+            NAMESPACE,
+            &JOBS_MIGRATIONS[..pre_target],
+            |tx, migration| {
+                if migration.version == 1 && opts.seed_defaults {
+                    seed_pricing(tx)?;
                 }
-            }
-            Ok::<_, JobsError>(())
-        })?;
+                if migration.version == 4 && opts.seed_defaults {
+                    seed_kimi_defaults(tx)?;
+                }
+                if migration.version == 9 && opts.seed_defaults {
+                    seed_codex_defaults(tx)?;
+                }
+                if migration.version == 15 {
+                    if let Some(configs) = opts.job_v15_configs {
+                        for (id, config) in configs {
+                            if tx.execute(
+                                "UPDATE jobs SET config_toml=?1 WHERE id=?2",
+                                params![config, id],
+                            )? != 1
+                            {
+                                return Err(JobsError::Invalid(format!(
+                                    "could not migrate configuration for job {id}"
+                                )));
+                            }
+                        }
+                        tx.execute_batch(
+                            "ALTER TABLE jobs DROP COLUMN config_toml_path; ALTER TABLE jobs DROP COLUMN log_path;",
+                        )?;
+                    } else if opts.layout.is_some() {
+                        migrate_job_files(tx, opts.layout)?;
+                    } else {
+                        tx.execute_batch(
+                            "ALTER TABLE jobs DROP COLUMN config_toml_path; ALTER TABLE jobs DROP COLUMN log_path;",
+                        )?;
+                    }
+                }
+                Ok::<_, JobsError>(())
+            },
+        )?;
+    }
+    if target_jobs_version <= 15 {
+        return Ok(());
     }
     qsuite_storage::tasks::migrate_task_schema(db)?;
-    if jobs_ver < 19 {
-        sqlite::migrate_with(db, NAMESPACE, &JOBS_MIGRATIONS[..18], |tx, migration| {
-            if migration.version == 16 {
-                converge_shared_db_in(tx)?;
-            }
-            if migration.version == 18 {
-                upgrade_jobs_v18_in(tx)?;
-            }
-            Ok::<_, JobsError>(())
-        })?;
+    let conv_target = target_jobs_version.min(18) as usize;
+    if jobs_ver < conv_target as i64 {
+        sqlite::migrate_with(
+            db,
+            NAMESPACE,
+            &JOBS_MIGRATIONS[..conv_target],
+            |tx, migration| {
+                if migration.version == 16 {
+                    converge_shared_db_in(tx)?;
+                }
+                if migration.version == 18 {
+                    upgrade_jobs_v18_in(tx)?;
+                }
+                Ok::<_, JobsError>(())
+            },
+        )?;
     }
-    // Apply any post-convergence domain migrations (factor v19..v23) before jobs v19.
+    if target_jobs_version <= 18 {
+        return Ok(());
+    }
+    if target_jobs_version == 19 {
+        // Historical jobs v19 pairs with factor v23..=v30 (mining_ranges / mining_range_id)
+        // before factor v31 & jobs v20 renamed them to mining_arenas / mining_arena_id.
+        qsuite_factor_service::migrate_factor_to_version_with_paths(db, legacy_models, blobs, 30)
+            .map_err(|error| JobsError::Invalid(error.to_string()))?;
+        sqlite::migrate_with(db, NAMESPACE, &JOBS_MIGRATIONS[..19], |tx, migration| {
+            apply_jobs_post_convergence_hook(tx, migration, opts.seed_defaults)
+        })?;
+        return Ok(());
+    }
+    // Apply any post-convergence domain migrations (factor v19..latest) before jobs v20+.
     qsuite_factor_service::migrate_factor_namespace_with_paths(db, legacy_models, blobs)
         .map_err(|error| JobsError::Invalid(error.to_string()))?;
-    sqlite::migrate_with(db, NAMESPACE, JOBS_MIGRATIONS, |tx, migration| {
-        if migration.version == 19 {
-            apply_jobs_v19(tx)?;
-        }
-        if migration.version == 20 {
-            apply_jobs_v20(tx)?;
-        }
-        if migration.version == 21 && opts.seed_defaults {
-            seed_volcengine_defaults(tx)?;
-        }
-        if migration.version == 22
-            && !tx
-                .prepare("SELECT 1 FROM pragma_table_info('jobs') WHERE name = 'max_waves'")?
-                .exists([])?
-        {
-            tx.execute_batch(
-                "ALTER TABLE jobs ADD COLUMN max_waves INTEGER CHECK (max_waves IS NULL OR max_waves >= 1);",
-            )?;
-        }
-        Ok::<_, JobsError>(())
-    })?;
+    sqlite::migrate_with(
+        db,
+        NAMESPACE,
+        &JOBS_MIGRATIONS[..target_jobs_version as usize],
+        |tx, migration| apply_jobs_post_convergence_hook(tx, migration, opts.seed_defaults),
+    )?;
     qsuite_backtest_store::migrate_backtest_schema(db)
         .map_err(|error| JobsError::Invalid(error.to_string()))?;
-    if opts.layout.is_some() || opts.seed_defaults {
+    if target_jobs_version == JOBS_MIGRATIONS.len() as i64
+        && (opts.layout.is_some() || opts.seed_defaults)
+    {
         db.execute(
             "INSERT INTO settings(key,value_json,updated_at) VALUES ('mining_defaults',?1,?2)
              ON CONFLICT(key) DO NOTHING",
@@ -2036,6 +2117,26 @@ fn job_cost_cny(job: &Job, sort: JobSortField, usd_to_cny: Decimal) -> Option<De
 }
 
 impl Store {
+    /// Opens a shared SQLite database at `path` migrated through the formal sequential path
+    /// up to `jobs_version` (`1..=JOBS_MIGRATIONS.len()`). Idempotent when reopened at the same
+    /// version; rejects `<= 0`, `> JOBS_MIGRATIONS.len()`, and downgrades.
+    pub fn open_at_version(path: impl AsRef<Path>, jobs_version: i64) -> Result<Connection> {
+        validate_jobs_target_version(jobs_version)?;
+        let mut conn = sqlite::open_foreign_keys_connection(path)?;
+        initialize_with_options_up_to(
+            &mut conn,
+            SharedInitOptions {
+                layout: None,
+                legacy_models_dir: None,
+                blobs_dir: None,
+                job_v15_configs: None,
+                seed_defaults: true,
+            },
+            jobs_version,
+        )?;
+        Ok(conn)
+    }
+
     pub fn open(
         layout: &StorageLayout,
         storage: &StorageSettings,

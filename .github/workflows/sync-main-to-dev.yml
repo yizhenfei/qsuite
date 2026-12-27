@@ -1,0 +1,48 @@
+name: Sync main to dev
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: sync-main-to-dev
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  sync-main-to-dev:
+    name: sync-main-to-dev
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository (SHA-256 compatible)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          AUTH=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
+          git init --object-format=sha256
+          git remote add origin "https://github.com/${GITHUB_REPOSITORY}.git"
+          git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH}" \
+            fetch --no-tags --depth=1 origin "${GITHUB_REF}"
+          git checkout --detach FETCH_HEAD
+          checkout_sha=$(git rev-parse HEAD)
+          if [ "$checkout_sha" != "${GITHUB_SHA}" ]; then
+            git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH}" \
+              fetch --no-tags origin "${GITHUB_SHA}"
+            git checkout --detach "${GITHUB_SHA}"
+          fi
+
+      - name: Check main vs dev and open or update sync PR (fail-closed)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 scripts/sync-main-to-dev.py \
+            --repository "${GITHUB_REPOSITORY}" \
+            --source-branch main \
+            --target-branch dev \
+            --sync-branch chore/sync-main-to-dev

@@ -1,10 +1,10 @@
-# QSuite 自动发布智能体与多端 CLI 更新技术设计文档（v3 极简定稿版）
+# QSuite 自动发布智能体与多端 CLI 更新技术设计文档（v4 零定时事件驱动定稿版）
 
 ## 1. 背景、目标与边界
 
 ### 1.1 背景与现状
 
-QSuite 已在 [release-model.md](release-model.md) 中确立 **Always-Shippable `main`** 发布模型：所有 PR 通过 Required Checks 后统一 `Create a merge commit` 合入 `origin/main`，生产发布由 `qsuite-devbox` 上的 `scripts/deploy-prod.sh` 完成主线 `--first-parent` 校验、CI 绿灯校验、基线差异自适应保护、私有 `registry:2` 推送、健康冒烟与台账记录。
+QSuite 已在 [release-model.md](release-model.md) 中确立 **Always-Shippable `main` + 常驻 `dev` 集成分支** 发布模型：常规研发与优化 PR 默认合入 `dev` 集成分支（`strict: false` + 6 项必检项），验证稳定后定期批量提交 `dev -> main` 发版 PR（紧急 hotfix 可直合 `main` 并由 `.github/workflows/sync-main-to-dev.yml` 自动回并 `dev`）。所有合入 `origin/main` 的变更均通过 Required Checks 并统一 `Create a merge commit`，生产发布由 `qsuite-devbox` 上的 `scripts/deploy-prod.sh` 完成主线 `--first-parent` 校验、CI 绿灯校验、基线差异自适应保护、私有 `registry:2` 推送、健康冒烟与台账记录。
 
 当前最后一公里仍存在三处人工摩擦与缺口：
 
@@ -14,8 +14,11 @@ QSuite 已在 [release-model.md](release-model.md) 中确立 **Always-Shippable 
 
 ### 1.2 设计目标
 
-- **零新基础设施与零发版仪式**：不引入 Git Tag、不新增 GitHub Release workflow、不向宿主操作系统安装 `launchd` 或 `systemd timer`；由 Mac mini 侧受控 Orca 定时编排作为唯一调度入口，驱动 `qsuite-devbox` 与 Mac mini 本地确定性 Python 工具集完成闭环。
-- **三分支保守分流**：纯文档/非运行时改动直接跳过发版；仅 CLI 改动跳过生产发版、仅同步双端 `qsuite` CLI；运行时改动执行完整生产发版 + 分层只读观察 + 自动/受控回滚 + CLI 同步。
+- **零新基础设施、零定时轮询与零发版仪式**：不引入 Git Tag、不新增 GitHub Release workflow、不向宿主操作系统安装 `launchd` 或 `systemd timer`，**彻底取消 5 分钟 / 60 分钟周期定时轮询，无待发项零空转**；常规研发 PR 先合入 `dev` 集成分支，在开发项密集期由 Mac mini 侧总管（苏禾）以**距上一班生产切流约 1 小时**为参考节律（仍完全零定时纯事件驱动，仅在存在已过 QA 待发项且避开线上冲突任务时发车，无待发项不空转）批量发起并合入 `dev -> main` 集成发版 PR（紧急故障允许直合 `main` hotfix 并由 `.github/workflows/sync-main-to-dev.yml` Fail-Closed 自动回并 `dev`），合入 `main` 且 `push` CI 绿灯后**即时事件驱动**触发 `qsuite-devbox` 与 Mac mini 本地确定性 Python 工具集完成发版闭环。
+- **三分支保守分流**：纯文档/非运行时改动直接跳过发版；仅 CLI 改动（`cli_only` 路由）跳过服务端割接与 12 分钟 `observer.py` 观察，以双端（`qsuite-devbox` + Mac mini）`install_cli.py` 原子安装 + `qsuite version --json` 核验一致 + 通知林溪（及两节点结论播报）为完成标志；运行时改动（`full_release` 路由）执行完整生产发版 + 12 分钟分层只读观察 + 自动/受控回滚 + 双端 CLI 原子更新。
+- **两节点简洁进度播报**：事件触发发版全程仅在两个关键节点向主人同步进展，零中间噪音：
+  1. **发版开始播报**：`main` 合入且 push CI 绿灯、通过路径分类确认进入 `full_release` 或 `cli_only` 后立即播报（含目标短 SHA、变更摘要、是否含迁移与预计动作）；
+  2. **发版收尾结论播报**：`full_release` 在 12 分钟 `observer.py` 观察收敛并完成双端 `install_cli.py` 原子更新 + `qsuite version --json` 核验一致后（或触发 `needs_review` / `hard_rollback` 时）播报最终裁决、线上 `build_id` 与双端 CLI 版本；`cli_only` 在双端 `install_cli.py` 原子安装 + `qsuite version --json` 核验一致并通知林溪后立即播报收尾结论。
 - **确定性工具沉淀**：所有路径分类、原子 CLI 安装、只读 SSH 探针、7 步容器恢复与有界滚动 GC 均以零外部依赖的纯 Python 3 标准库实现并收归 `ops/release-agent/`，接受独立 `pytest` 单测回归。
 - **全链路有界存储**：对状态文件、单次运行日志、运行目录、台账文件与生产回滚留证目录全部施加显式上界与自动滚动 GC，杜绝长期无人值守运行导致磁盘缓慢耗尽。
 
@@ -25,17 +28,29 @@ QSuite 已在 [release-model.md](release-model.md) 中确立 **Always-Shippable 
 
 ```mermaid
 flowchart TB
-    subgraph ORCH["控制编排层 (Mac mini Orca 定时调度)"]
-        CRON["Orca 受控定时触发"]
+    subgraph BRANCH["双主干集成与防漏同步 (GitHub)"]
+        DEV["dev 集成分支 (常规 PR --base dev)"]
+        MAIN["main 发布主线 (批量 dev->main 或紧急 hotfix)"]
+        SYNC["sync-main-to-dev.yml (防 hotfix 漏回并)"]
+        DEV -- "批量发版 PR" --> MAIN
+        MAIN -. "ahead 净变更自动提同步 PR" .-> SYNC
+        SYNC -. "chore/sync-main-to-dev -> dev" .-> DEV
+    end
+
+    subgraph ORCH["控制编排层 (Mac mini 苏禾零定时事件驱动)"]
+        EVT["合入 main 事件即时触发 (零定时轮询)"]
+        NOTIFY["两节点进度播报 (开始 / 收尾结论)"]
         STATE["release-state.json (blocked_commits<=50)"]
         MAC_CLI["Mac mini install_cli.py"]
-        CRON --> STATE
+        MAIN --> EVT
+        EVT --> STATE
+        EVT --> NOTIFY
     end
 
     subgraph TOOLS["确定性执行层 (qsuite-devbox: ops/release-agent/)"]
         CLS["path_classifier.py (保守白名单三分支路由)"]
         DEPLOY["scripts/deploy-prod.sh (增量推送 + 迁移热备 + 冒烟)"]
-        OBS["observer.py (只读 SSH 探针 + 三态裁决)"]
+        OBS["observer.py (12 分钟只读 SSH 探针 + 三态裁决)"]
         RB["rollback.py (无迁移快回 / 含迁移 7 步容器恢复)"]
         DEV_CLI["DevBox install_cli.py (独立 detached worktree)"]
         GC["state.py (§4.5 有界日志与滚动 GC)"]
@@ -49,7 +64,7 @@ flowchart TB
         LEDGER["/data/qsuite/release-history.jsonl"]
     end
 
-    CRON --> CLS
+    EVT --> CLS
     CLS --> DEPLOY
     CLS --> DEV_CLI
     CLS --> MAC_CLI
@@ -70,37 +85,37 @@ flowchart TB
 
 ## 3. 三分支路径路由与发布状态机
 
-### 3.1 端到端状态机
+### 3.1 端到端状态机（零定时事件驱动）
 
 ```mermaid
 flowchart TD
-    START["检测 origin/main 新 --first-parent 提交 target_sha"] --> BLK{"target_sha 在 blocked_commits 中?"}
+    START["苏禾将批量 dev->main 或紧急 hotfix 合入 origin/main"] --> BLK{"target_sha 在 blocked_commits 中?"}
     BLK -- 是 --> SKIP_BLK["跳过 (等待新修复提交)"]
-    BLK -- 否 --> CI{"push CI 已绿灯?"}
-    CI -- 否 --> WAIT_CI["等待下轮轮询"]
-    CI -- 是 --> ROUTE["ops/release-agent/path_classifier.py"]
+    BLK -- 否 --> CI{"等待本次 main push CI 绿灯"}
+    CI -- 失败 --> ABORT_CI["中止发版并通知修复"]
+    CI -- 绿灯 --> ROUTE["ops/release-agent/path_classifier.py"]
 
     ROUTE --> B1{"server_runtime == false\n且 cli_binary == false?"}
-    B1 -- 是 --> SKIP["Branch 1: route=skip\n仅推进 last_checked_sha"]
+    B1 -- 是 --> SKIP["Branch 1: route=skip\n静默推进 last_checked_sha"]
 
     B1 -- 否 --> B2{"server_runtime == false\n且 cli_binary == true?"}
-    B2 -- 是 --> CLI_ONLY["Branch 2: route=cli_only\nDevBox + Mac mini 执行 install_cli.py"]
-    CLI_ONLY --> DONE_OK["记录 verified 并执行 §4.5 GC"]
+    B2 -- 是 --> CLI_ONLY["Branch 2: route=cli_only\n播报开始 -> 跳过服务端割接与 12 分钟观察\nDevBox + Mac mini 执行 install_cli.py + version --json 核验 + 通知林溪"]
+    CLI_ONLY --> DONE_OK["记录 verified、执行 §4.5 GC 并播报收尾结论"]
 
-    B2 -- 否 --> FULL["Branch 3: route=full_release\n执行 scripts/deploy-prod.sh --host qsuite-prod --skip-local-cli"]
+    B2 -- 否 --> FULL["Branch 3: route=full_release\n播报开始 -> scripts/deploy-prod.sh --host qsuite-prod --skip-local-cli"]
     FULL --> DEPLOY_OK{"deploy-prod.sh 成功?"}
     DEPLOY_OK -- 否 --> HARD_RB["触发 rollback.py (按 has_migration 分流)"]
-    DEPLOY_OK -- 是 --> OBS["执行 observer.py observe 分层只读观察"]
+    DEPLOY_OK -- 是 --> OBS["执行 observer.py observe 12 分钟分层只读观察"]
 
     OBS --> VERDICT{"observer 裁决"}
-    VERDICT -- healthy --> SYNC_CLI["按需同步 DevBox + Mac mini CLI"]
+    VERDICT -- healthy --> SYNC_CLI["双端原子更新 DevBox + Mac mini install_cli.py"]
     SYNC_CLI --> DONE_OK
-    VERDICT -- needs_review --> ESCALATE["保留现场、写 incident manifest、通知人工复核"]
+    VERDICT -- needs_review --> ESCALATE["保留现场、写 incident manifest、播报结论并升级人工复核"]
     VERDICT -- hard_rollback --> HARD_RB
 
     HARD_RB --> RB_RES{"rollback.py 结果"}
-    RB_RES -- rolled_back --> RECORD_BLK["写入 blocked_commits (FIFO<=50) 并通知"]
-    RB_RES -- halted --> HALT_NOTIFY["停服前安全中止 (qsuited 未中断)，紧急通知人工介入"]
+    RB_RES -- rolled_back --> RECORD_BLK["写入 blocked_commits (FIFO<=50) 并播报回滚结论"]
+    RB_RES -- halted --> HALT_NOTIFY["停服前安全中止 (qsuited 未中断)，紧急播报人工介入"]
 ```
 
 ### 3.2 `ops/release-agent/path_classifier.py` 路由白名单
@@ -182,7 +197,18 @@ python3 ops/release-agent/install_cli.py \
 | `needs_review` | 低频 HTTP `5xx`（`1..4`）；发版后新增活跃 `system_alerts` 或失败 `tasks`；Worker `426` 尚未收敛至活跃 `worker_metrics`；`/data` 磁盘或宿主机内存 `>= 90%`；SSH 瞬断或只读探针局部报错 | 不盲目回滚，保留现场并升级通知人工复核 |
 | `healthy` | 上述红线与灰区均未触发 | 放行双端 CLI 同步并记为 `verified` |
 
-子命令 `sample`（单轮）与 `observe`（多轮、`hard_rollback` 立即早停）均将每轮结果追加至 `<run_dir>/observations.jsonl`（受 §4.5 10 MiB 截断保护），并在 stdout 输出最终裁决 JSON。
+子命令 `sample`（单轮）与 `observe`（多轮、事件驱动发版标准配置为 **12 分钟**连续分层观察，遇 `hard_rollback` 立即早停）均将每轮结果追加至 `<run_dir>/observations.jsonl`（受 §4.5 10 MiB 截断保护），并在 stdout 输出最终裁决 JSON。
+
+### 4.3.1 事件驱动发版节奏与两节点进度播报约定
+
+- **与 `dev -> main` 批量发版的衔接**：常规研发与性能优化 PR 默认先合入 `dev` 集成分支（`strict: false` + 6 项必检项），**不触发生产发布**；在开发项密集期以**距上一班生产切流约 1 小时**为参考节律（仍完全零定时纯事件驱动，仅在存在已过 QA 待发项且避开线上冲突任务时发车，**无待发项不空转**），由苏禾批量发起并合入 `dev -> main` 发版 PR（紧急故障允许直合 `main` hotfix PR，随后由 `.github/workflows/sync-main-to-dev.yml` 以 Fail-Closed 且不强推覆盖人工提交的方式自动回并 `dev`）。
+- **零定时即时触发与分流收尾**：彻底取消原 5 分钟发版轮询与 60 分钟兜底定时任务，无待发项零唤醒空转；每次 `main` 完成合入后，由苏禾即时等待该主线提交的 `push` CI 绿灯并执行 `path_classifier.py` 分流：
+  - `full_release`：`scripts/deploy-prod.sh --host qsuite-prod --skip-local-cli` → **12 分钟** `observer.py observe` → 双端（`qsuite-devbox` + Mac mini）`install_cli.py` 原子更新 + `qsuite version --json` 核验一致 → `state.py` 有界 GC；
+  - `cli_only`：**跳过服务端割接与 12 分钟观察**，直接执行双端 `install_cli.py` 原子安装 + `qsuite version --json` 核验一致 + 通知林溪 + `state.py` 有界 GC 即完成收尾；
+  - `skip`（纯文档/非运行时改动）：静默跳过，不打扰。
+- **两节点进度播报**：
+  1. **节点 1（开始发版）**：进入 `full_release` 或 `cli_only` 分支时立刻播报一次（目标短 SHA、合入 PR 摘要、路由类型、是否含 Schema 迁移）；
+  2. **节点 2（收尾结论）**：`full_release` 在 12 分钟观察收敛且双端 CLI 核验一致后（或发生 `needs_review` / `rolled_back` / `halted` 时）、`cli_only` 在双端 CLI 安装核验一致并通知林溪后，播报最终结果、生产 `/api/health` 的 `build_id`（如适用）与双端 `qsuite version --json` 对齐状态。
 
 ### 4.4 `ops/release-agent/rollback.py`（双路径回滚与含迁移 7 步容器恢复规程）
 
@@ -221,9 +247,9 @@ python3 ops/release-agent/install_cli.py \
 
 ## 5. 关键架构取舍与设计依据（Design Rationale）
 
-1. **为何采用 Mac mini Orca 受控编排，而非 GitHub Release workflow / `launchd` / `systemd timer`**
+1. **为何采用 Mac mini 苏禾零定时纯事件驱动编排，而非 5/60 分钟定时轮询、GitHub Release workflow、`launchd` 或 `systemd timer`**
    - QSuite 生产机私有 `registry:2` 与 SSH 入口仅面向受信任内网/本机凭据，绝不向 GitHub Actions 暴露生产 SSH 私钥；
-   - 相比裸 `systemd timer` / `launchd` 盲目轮询，Orca 受控定时编排天然具备灰区异常汇报、人机确认衔接与审计记录，同时不污染研发机系统服务配置。
+   - 原 5 分钟 / 60 分钟周期定时轮询会在无发版时段产生大量空转唤醒与无意义上下文消耗，且无法与 `dev -> main` 批量发版意图精准对齐；改由苏禾在合入 `main` 后即时事件驱动，零空转开销、毫秒级响应，并天然具备两节点进度播报、灰区异常升级与人工确认闭环，同时不污染研发机系统服务配置。
 2. **为何 `path_classifier.py` 使用“非运行时白名单”而非“运行时路径黑名单”**
    - 代码仓库新增顶层目录、新 crate 或新构建脚本是高频事件；黑名单模式容易因遗漏新路径导致生产漏发，白名单 Fail-Safe 保证未知文件默认走安全保守分支。
 3. **为何 `qsuite version --json` 必须在 `Options::load` 之前早退**

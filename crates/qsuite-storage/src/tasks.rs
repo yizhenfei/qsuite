@@ -4,7 +4,8 @@ mod writes;
 use crate::{Result, StorageError, sqlite::SqlitePool};
 pub use migration::{
     TASK_MIGRATIONS, drop_legacy_task_triggers_in, ensure_global_task_ids_in, has_column_in,
-    migrate_task_schema, table_exists_in, verify_bidirectional_except_in, verify_foreign_keys_in,
+    migrate_task_schema, open_tasks_at_version, table_exists_in, verify_bidirectional_except_in,
+    verify_foreign_keys_in,
 };
 use rusqlite::{OptionalExtension, Transaction, params};
 use std::collections::HashSet;

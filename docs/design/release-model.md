@@ -26,7 +26,7 @@
 
 本设计确立 **“主干即发布通道、重合入、轻发布”** 的发布模型：
 
-- **零额外版本仪式**：不引入手工 Release Tag，不维护常驻 `release` 分支，不引入 GitHub Release workflow、宿主机 `systemd timer` 或 `launchd`；日常生产发版与双端（`qsuite-devbox` + Mac mini）`qsuite` CLI 同步由 Mac mini 受控 Orca 定时编排自动化驱动（详见 [auto-release-and-cli-distribution.md](auto-release-and-cli-distribution.md)），底层继续复用本设计的 `origin/main --first-parent` 与 `scripts/deploy-prod.sh` 契约。
+- **零额外版本仪式与零定时事件驱动**：不引入手工 Release Tag，不维护常驻 `release` 分支，不引入 GitHub Release workflow、宿主机 `systemd timer`、`launchd` 或 5/60 分钟周期定时轮询（无待发项零空转）；常规研发 PR 先合入常驻 `dev` 集成分支（`strict: false` + 6 项必检项），在开发项密集期以**距上一班生产切流约 1 小时**为参考节律（完全零定时纯事件驱动，仅在存在已过 QA 待发项且避开线上冲突任务时发车，无待发项不空转）批量提交 `dev -> main` 集成发版 PR（紧急 hotfix 直合 `main` 后由 `.github/workflows/sync-main-to-dev.yml` 以 Fail-Closed 且禁止强推覆盖人工提交的方式自动回并 `dev`）。合入 `main` 且 `push` CI 绿灯后，由 Mac mini 总管（苏禾）即时事件驱动分流执行：`full_release` 走 `scripts/deploy-prod.sh` + 12 分钟 `observer.py` 观察 + 双端 `install_cli.py` 原子更新与 `qsuite version --json` 核验；`cli_only` 跳过服务端割接与 12 分钟观察，以双端 `install_cli.py` 原子安装 + `qsuite version --json` 核验一致 + 通知林溪为完成标志，全程配合两节点进度播报（开始 / 收尾结论，详见 [auto-release-and-cli-distribution.md](auto-release-and-cli-distribution.md)）。
 - **`main` 主线节点即不可变发布单元**：`origin/main` 的 `--first-parent` 链上每一个 Merge Commit 均对应一个完整、已同步最新基线、已通过全部准入门禁的 PR，并天然绑定唯一的 SHA-256 commit ID、`QSUITE_BUILD_ID` 与私有 registry 不可变镜像标签。
 - **准入前移，发布收敛**：将静态守卫、测试覆盖、高风险专项检查与跨层契约验证全部前置到 `feature -> main` PR 合入阶段；`main -> prod` 收敛为一条确定性、机械护航、可观测且回滚边界诚实的执行命令。
 
@@ -90,23 +90,24 @@ flowchart LR
 
 ## 4. 前段准入：`feature -> main` 重合入模型
 
-### 4.1 GitHub 仓库与 `main` 分支保护契约
+### 4.1 GitHub 仓库与双主干（`main` & `dev`）分支保护契约
 
 | 配置域 | 配置项 | 要求值 | 说明 |
 | --- | --- | --- | --- |
 | 合并策略 | `Allow merge commits` | **开启** | 唯一允许的 PR 合并方式（统一 `Create a merge commit`） |
 | 合并策略 | `Allow squash merging` | 关闭 | 避免多入口决策分歧与长分支历史分叉 |
-| 合并策略 | `Allow rebase merging` | 关闭 | 防止未经单独验证的中间提交进入 `main` |
+| 合并策略 | `Allow rebase merging` | 关闭 | 防止未经单独验证的中间提交进入主干 |
 | 合并策略 | `Automatically delete head branches` | **开启** | PR 合并后自动清理远端特性分支，防止历史堆积 |
-| 分支保护 (`main`) | `Require a pull request before merging` | **开启** | 禁止直接 `git push origin main`（含管理员默认遵守，仅极端事故显式绕过） |
-| 分支保护 (`main`) | `Block force pushes` / `Restrict deletions` | **开启** | 保证主线不可变与可追溯 |
-| 分支保护 (`main`) | `Require status checks to pass before merging` | **开启** | 以下 6 项 Required Checks 全部通过方可合并 |
-| 分支保护 (`main`) | `Require branches to be up to date before merging` | **开启** | 确保合并前已基于最新 `main` 复验，防止语义冲突 |
-| Required Checks | `static-guards`、`web`、`reconcile`、`rust-test`、`risk-gates`、`diff-coverage` | **必选** | 与 4.3 / 4.4 / 4.6 节 CI Job 名称精确对应（`risk-gates` / `diff-coverage` 在无对应变更时快速跳过通过） |
+| 分支保护 (`main`) | `Require a pull request before merging` + `strict: true` | **开启** | 生产发布主线：禁止直推，要求最新基线 + 6 项 Required Checks 全部绿灯 |
+| 分支保护 (`dev`) | `Require a pull request before merging` + `strict: false` | **开启** | 常驻集成分支：常规研发/性能优化 PR 默认 `--base dev`，允许并发合入不互相强制重跑，仍执行全部 6 项 Required Checks |
+| 防漏回并同步 | `.github/workflows/sync-main-to-dev.yml` + `scripts/sync-main-to-dev.py` | **自动触发（Fail-Closed）** | 每次 `push` 到 `main` 通过 `compare/dev...main` 检查净变更，仅允许快进更新 `chore/sync-main-to-dev -> dev`（严禁强推覆盖人工冲突解决提交）；任何 API `403`/`503`/非 2xx 均 Fail-Closed 报错退出 |
+| 分支保护 (`main` / `dev`) | `Block force pushes` / `Restrict deletions` | **开启** | 保证双主干不可变与可追溯 |
+| Required Checks | `static-guards`、`web`、`reconcile`、`rust-test`、`risk-gates`、`diff-coverage` | **必选** | `ci.yml` 覆盖 `[main, dev]` 的 `push` 与 `pull_request`，`changes` / `risk-gates` / `diff-coverage` 均按 `${GITHUB_BASE_REF}` 动态取基线 |
 
-**工作区与分支卫生约定**：
+**工作区、分支与独立测试文件卫生约定**：
 
-- 所有新开发均在独立 `git worktree` + 特性分支上进行，遵循既有 `AGENTS.md` 中会话托管 worktree 与临时 worktree 的合并收尾规则；
+- 常规研发/性能优化特性分支默认基于最新 `origin/dev` 切出并提 `--base dev` PR；仅紧急 hotfix 基于 `origin/main` 切出并提 `--base main` PR；
+- **新测试独立文件规范**：禁止向巨型测试文件（如 `bins/qsuited/tests/http.rs`、`crates/qsuite-factor-service/src/tests.rs`、`crates/qsuite-jobs/tests/workflow.rs`、`crates/qsuite-backtest-store/src/tests.rs`）尾部追加新用例；新增用例一律独立建文件（如 `bins/qsuited/tests/<topic>.rs` 复用 `tests/common/mod.rs`），增量迁移测试统一使用各 store 的 `open_at_version(path, v)` 夹具；
 - 一次性清理本地残留的历史 `codex/rd-*` 废弃分支；
 - 补全 `.gitignore`，增加：
   - `**/__pycache__/`
@@ -121,7 +122,7 @@ flowchart LR
 | 钩子 | 目标耗时 | 检查范围与动作 |
 | --- | --- | --- |
 | `.githooks/pre-commit` | < 3s | **仅扫描暂存区（staged）**：<br>1. 拦截误提交产物：`__pycache__`、`*.pyc`、`target/`、`*.db`、`*.db-wal`、`*.db-shm`、单文件 > 5 MiB、明显私钥头（`BEGIN .* PRIVATE KEY`）；<br>2. 按文件后缀增量校验：`.rs` 跑 `rustfmt --check`、`.sh` 跑 `scripts/check-shell.py`（或对应目标文件）、`.py` 跑 `ruff check`。 |
-| `.githooks/pre-push` | 秒级 | 1. 拦截直接推送 `refs/heads/main`（提示走特性分支 + PR；仅允许显式 `QSUITE_ALLOW_DIRECT_MAIN_PUSH=1` 应急绕过）；<br>2. 运行纯静态门禁 `scripts/qa-check.sh static`（fmt + shell + invariants + ruff）。 |
+| `.githooks/pre-push` | 秒级 | 1. 拦截直接推送 `refs/heads/main` 与 `refs/heads/dev`（提示走特性分支 + PR；仅允许显式 `QSUITE_ALLOW_DIRECT_MAIN_PUSH=1` 应急绕过）；<br>2. 运行纯静态门禁 `scripts/qa-check.sh static`（fmt + shell + invariants + ruff）。 |
 
 ### 4.3 CI 门禁重构与补洞（`.github/workflows/ci.yml` & `scripts/qa-check.sh`）
 
@@ -152,7 +153,7 @@ flowchart LR
 
 ### 4.4 高风险 PR 自动加码门禁（`risk-gates`）
 
-由 `scripts/check-pr-risk.py` 基于 `git diff origin/main...HEAD` 自动识别风险标签并触发加码验证，**不依赖人工勾选**；结果汇总输出至 PR Checks 摘要（无高风险变更时秒级通过）：
+由 `scripts/check-pr-risk.py` 基于 PR 目标分支（`origin/${GITHUB_BASE_REF}`，兼容 `main` 与 `dev`）差异自动识别风险标签并触发加码验证，**不依赖人工勾选**；结果汇总输出至 PR Checks 摘要（无高风险变更时秒级通过）：
 
 | 触发路径 / 变更特征 | 风险标签 | 自动执行的加码检查 |
 | --- | --- | --- |

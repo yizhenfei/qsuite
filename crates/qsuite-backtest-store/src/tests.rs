@@ -504,18 +504,18 @@ fn rejects_unsupported_versions() {
     let path = root.path().join("qsuite.db");
     let store = BacktestStore::open_cli(&path).unwrap();
     drop(store);
+    let latest = BACKTEST_MIGRATIONS.last().unwrap().version;
+    let future = latest + 1;
     let conn = Connection::open(&path).unwrap();
     conn.execute(
-        "UPDATE schema_migrations SET version = 13 WHERE namespace = 'backtest' AND version = 12",
-        [],
+        "UPDATE schema_migrations SET version = ?1 WHERE namespace = 'backtest' AND version = ?2",
+        [future, latest],
     )
     .unwrap();
     assert!(matches!(
         BacktestStore::open_cli(&path),
-        Err(BacktestStoreError::UnsupportedVersion {
-            found: 13,
-            supported: 12
-        })
+        Err(BacktestStoreError::UnsupportedVersion { found, supported })
+            if found == future && supported == latest
     ));
 }
 
@@ -1209,6 +1209,79 @@ fn v11_migration_backfills_phase_group_and_supports_resolve_leaderboard_meta() {
         panic!("expected Group");
     };
     assert!(phases.iter().all(|p| p.tags == vec!["r18"]));
+}
+
+#[test]
+fn update_target_meta_in_study_rejects_closed_studies() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("qsuite.db");
+    let store = BacktestStore::open_cli(&db_path).unwrap();
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE studies (id INTEGER PRIMARY KEY, name TEXT NOT NULL, status TEXT NOT NULL);
+         INSERT INTO studies(id, name, status) VALUES (10, 's_act', 'active'), (11, 's_done', 'active'), (12, 's_void', 'active');",
+    )
+    .unwrap();
+    for (sid, name) in [(10_i64, "bt_act"), (11_i64, "bt_done"), (12_i64, "bt_void")] {
+        store
+            .save_run_in_study(
+                Some(sid),
+                Some(1),
+                Some(name),
+                &format!("h_{sid}"),
+                result(),
+            )
+            .unwrap();
+    }
+    conn.execute_batch(
+        "UPDATE studies SET status='completed' WHERE id=11;
+         UPDATE studies SET status='voided' WHERE id=12;",
+    )
+    .unwrap();
+    // Active study allows meta update.
+    let updated = store
+        .update_target_meta_in_study(
+            10,
+            1,
+            "bt_act",
+            &UpdateBacktestMetaInput {
+                add_tags: vec!["ok".into()],
+                note: Some(Some("active note".into())),
+                archived: Some(true),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(matches!(
+        updated,
+        ResolvedBacktestTarget::Single { run, .. } if run.tags == vec!["ok"] && run.note.as_deref() == Some("active note") && run.archived_at.is_some()
+    ));
+
+    // Completed and voided studies reject meta update with Conflict and leave DB untouched.
+    for (sid, name) in [(11_i64, "bt_done"), (12_i64, "bt_void")] {
+        let err = store
+            .update_target_meta_in_study(
+                sid,
+                1,
+                name,
+                &UpdateBacktestMetaInput {
+                    add_tags: vec!["blocked".into()],
+                    note: Some(Some("blocked note".into())),
+                    archived: Some(true),
+                    ..Default::default()
+                },
+            )
+            .unwrap_err();
+        assert!(matches!(err, BacktestStoreError::Conflict(_)), "{err}");
+        let ResolvedBacktestTarget::Single { run, .. } =
+            store.resolve_target_in_study(sid, 1, name).unwrap()
+        else {
+            panic!("expected Single");
+        };
+        assert!(run.tags.is_empty());
+        assert!(run.note.is_none());
+        assert!(run.archived_at.is_none());
+    }
 }
 
 #[test]

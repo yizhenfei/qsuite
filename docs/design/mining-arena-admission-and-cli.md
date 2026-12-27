@@ -29,7 +29,7 @@
 - **轻量稳妥的靶场入池门槛**：在 `mining_arenas` 表新增 3 项可选标量约束（`max_two_sided_turnover`、`min_margin_bps`、`min_rank_autocorr_1d`），**零改动现有毛收益评测核 `sim.rs` 与 `eval_v4` 缓存哈希**。
 - **只许收紧继承（Tighten-Only Inheritance）**：靶场约束对下属 LLM / GP / GRU 全部 3 条挖掘管线自动生效，单次任务可设置更严阈值，但严禁放宽突破靶场底线。
 - **契约一致性锁定**：3 项门槛纳入靶场契约锁定集合，靶场产生首个任务或因子后与窗口/中性化一并只读，保障同靶场横向模型效率对比公平性。
-- **严格 Admin-Only 运维边界**：补齐 `qsuite mining-arena create / update / archive / factors` 子命令，服务端 `POST / PUT /api/mining-arenas` 严格保持 `Admin` 角色独占。
+- **权限边界对齐 `study create`**：补齐 `qsuite mining-arena create / update / archive / factors` 子命令；新建靶场 `POST /api/mining-arenas` 开放给 `research / admin`（对齐 `POST /api/studies`），存量靶场修改与归档 `PUT /api/mining-arenas/{target}`（含改门槛与改状态）继续严格保持 `Admin-only`；当前不支持删除靶场（无 `DELETE` 接口与 CLI `delete` 子命令）。
 
 ---
 
@@ -118,18 +118,19 @@ $$\text{gp.fitness.min\_rank\_autocorr}' = \max(\text{gp.fitness.min\_rank\_auto
 
 ### 5.1 HTTP API 与 RBAC
 
-- `POST /api/mining-arenas`（**Admin-only**）：
+- `POST /api/mining-arenas`（**Research / Admin**，对齐 `POST /api/studies`；`readonly` 返回 `403 forbidden_role`）：
   - `CreateRangeBody` 新增可选 `max_two_sided_turnover`、`min_margin_bps`、`min_rank_autocorr_1d`；
   - 缺省值对齐：`default_neutralize() = "sector"`（HTTP 层默认值，与 Web 控制台一致；SQLite `mining_arenas.neutralize` 表列本身无 `DEFAULT`，仅约束 `NOT NULL CHECK(...)`）、`default_min_list_days() = 60`（与 SQLite DDL `DEFAULT 60` 及 Web 控制台一致）。
-- `PUT /api/mining-arenas/{target}`（**Admin-only**）：
-  - `UpdateRangeBody` 使用三态反序列化 `Option<Option<f64>>` 支持修改或显式传 `null` 清空（仅未锁定时允许）。
+- `PUT /api/mining-arenas/{target}`（**Admin-only**，`research` / `readonly` 返回 `403 forbidden_role`）：
+  - `UpdateRangeBody` 使用三态反序列化 `Option<Option<f64>>` 支持修改或显式传 `null` 清空（仅未锁定时允许）；归档同样通过本 `PUT` 接口提交 `{"status":"archived"}` 执行且仅限 `admin`。
+- **不支持删除靶场**：服务端不提供 `DELETE /api/mining-arenas/{target}` 接口，远程 CLI 亦不提供 `delete` 子命令（`admin` 仅可归档而非删除）。
 - `GET /api/tasks?mining_arena_id=<id>`：
   - 修复 `crates/qsuite-jobs/src/manager/control.rs` 过滤条件补齐 `gpr.mining_arena_id`，使 GP 任务纳入靶场维度筛选。
-- `bins/qsuited/src/auth.rs`：**不改动写权限放行列表**，`POST /api/mining-arenas` 与 `PUT /api/mining-arenas/{target}` 严格维持仅 `Admin` 可调用。
+- `bins/qsuited/src/auth.rs`：`POST /api/mining-arenas` 放开至 `ResearchOnly`（允许 `research` 与 `admin`、拒绝 `readonly`），保留全量契约与门槛字段校验零松动；`PUT /api/mining-arenas/{target}`、`PUT /api/mining-arenas/{target}/factors/{factor}` 与 `POST /api/mining-arenas/{target}/gru-runs*` 严格维持 `AdminOnly`。
 
 ### 5.2 远程 CLI（`bins/qsuite mining-arena`）
 
-所有数值可选参数使用 `Option<serde_json::Number>` 防止 `NaN`/`inf` 静默丢失，离散枚举统一收归 `bins/qsuite/src/enums.rs`：
+所有数值可选参数使用 `Option<serde_json::Number>` 防止 `NaN`/`inf` 静默丢失，离散枚举统一收归 `bins/qsuite/src/enums.rs`；`create` 对 `research / admin` 开放，`update` 与 `archive`（均调用 `PUT /api/mining-arenas/{target}`）仅限 `admin`，且不提供 `delete` 子命令：
 
 - `qsuite mining-arena create --name <NAME> --universe <U> --benchmark <B> --start-date <YYYY-MM-DD> --end-date <YYYY-MM-DD> [--market cn_a|crypto] [--neutralize <MODE>] [--exec-price open|vwap] [--bar-interval <IV>] [--min-list-days <N>] [--fee-bps <F>] [--description <D>] [--max-turnover <F>] [--min-margin-bps <F>] [--min-rank-autocorr <F>]`
 - `qsuite mining-arena update <TARGET> [--name ...] [--description ...] [--universe ...] [--benchmark ...] [--neutralize ...] [--exec-price ...] [--bar-interval ...] [--min-list-days ...] [--fee-bps ...] [--start-date ...] [--end-date ...] [--status active|archived] [--max-turnover <F> | --clear-max-turnover] [--min-margin-bps <F> | --clear-min-margin-bps] [--min-rank-autocorr <F> | --clear-min-rank-autocorr]`

@@ -803,6 +803,23 @@ impl BacktestStore {
             None => None,
         };
         self.pool.write_tx(|tx| {
+            if tx
+                .prepare_cached("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='studies'")?
+                .exists([])?
+            {
+                let row: Option<(String, String)> = tx
+                    .query_row("SELECT name, status FROM studies WHERE id=?1", [study], |r| {
+                        Ok((r.get(0)?, r.get(1)?))
+                    })
+                    .optional()?;
+                if let Some((name, status)) = row
+                    && status != "active"
+                {
+                    return Err(Error::Conflict(format!(
+                        "study {name} is {status} and read-only"
+                    )));
+                }
+            }
             let resolved = resolve_target_in(tx, study, max, target)?;
             let now_ts = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true);
             match resolved {
