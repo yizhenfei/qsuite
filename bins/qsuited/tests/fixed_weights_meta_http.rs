@@ -405,32 +405,55 @@ async fn fixed_weights_meta_combine_end_to_end_http_watermark_dedup_export_and_c
         )
         .await;
     }
-    let dup_key_raw = format!(
-        r#"{{"target_name":"fw_dup_key","combine_config":{{"preprocess":"cs_zscore","linear":{{"method":"fixed_weights","weights":{{"{0}":-1.0,"{0}":2.0,"{1}":1.0}}}}}}}}"#,
-        f1.id, f3.id
-    );
-    for path in [
-        format!("/api/studies/{}/combine-runs/dry-run", study.id),
-        format!("/api/studies/{}/combine-runs", study.id),
+    for dup_key_raw in [
+        format!(
+            r#"{{"target_name":"fw_dup_key","combine_config":{{"preprocess":"cs_zscore","linear":{{"method":"fixed_weights","weights":{{"{0}":-1.0,"{0}":2.0,"{1}":1.0}}}}}}}}"#,
+            f1.id, f3.id
+        ),
+        format!(
+            r#"{{"target_name":"fw_dup_rev","combine_config":{{"preprocess":"cs_zscore","linear":{{"method":"fixed_weights","weights":{{"{0}":2.0,"{0}":-1.0,"{1}":1.0}}}}}}}}"#,
+            f1.id, f3.id
+        ),
+        format!(
+            r#"{{"target_name":"fw_dup_two_pos","combine_config":{{"preprocess":"cs_zscore","linear":{{"method":"fixed_weights","weights":{{"{0}":1.0,"{0}":2.0,"{1}":1.0}}}}}}}}"#,
+            f1.id, f3.id
+        ),
+        format!(
+            r#"{{"target_name":"fw_dup_same","combine_config":{{"preprocess":"cs_zscore","linear":{{"method":"fixed_weights","weights":{{"{0}":2.0,"{0}":2.0,"{1}":1.0}}}}}}}}"#,
+            f1.id, f3.id
+        ),
+        format!(
+            r#"{{"target_name":"fw_dup_zero_pad","combine_config":{{"preprocess":"cs_zscore","linear":{{"method":"fixed_weights","weights":{{"{0}":-1.0,"0{0}":2.0,"{1}":1.0}}}}}}}}"#,
+            f1.id, f3.id
+        ),
+        format!(
+            r#"{{"target_name":"fw_dup_plus","combine_config":{{"preprocess":"cs_zscore","linear":{{"method":"fixed_weights","weights":{{"{0}":-1.0,"+{0}":2.0,"{1}":1.0}}}}}}}}"#,
+            f1.id, f3.id
+        ),
     ] {
-        let resp = router
-            .clone()
-            .oneshot(
-                axum::http::Request::builder()
-                    .method(Method::POST)
-                    .uri(&path)
-                    .header("content-type", "application/json")
-                    .body(axum::body::Body::from(dup_key_raw.clone()))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert!(
-            resp.status() == StatusCode::BAD_REQUEST
-                || resp.status() == StatusCode::UNPROCESSABLE_ENTITY,
-            "duplicate JSON weight keys on {path} must fail with 400/422, got {}",
-            resp.status()
-        );
+        for path in [
+            format!("/api/studies/{}/combine-runs/dry-run", study.id),
+            format!("/api/studies/{}/combine-runs", study.id),
+        ] {
+            let resp = router
+                .clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method(Method::POST)
+                        .uri(&path)
+                        .header("content-type", "application/json")
+                        .body(axum::body::Body::from(dup_key_raw.clone()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "duplicate/equivalent JSON weight keys on {path} must fail with 422, got {}",
+                resp.status()
+            );
+        }
     }
     let runs_after = store
         .list_study_combine_runs(study.id, None, 200)
@@ -566,6 +589,124 @@ async fn fixed_weights_meta_combine_end_to_end_http_watermark_dedup_export_and_c
             .contains("depth"),
         "{too_deep}"
     );
+
+    // 9b. QA A2 scaled decimal equivalence: (4, 43) vs (8, 86) vs (0.4, 4.3) and reverse (0.59, 0.81) vs (59, 81)
+    //     must return 409 Conflict on both dry-run and submit with zero new runs.
+    let run_4_43 = api(
+        &router,
+        Method::POST,
+        &format!("/api/studies/{}/combine-runs?wait=true", study.id),
+        Some(json!({
+            "target_name": "fw_scale_4_43",
+            "combine_config": {
+                "preprocess": "cs_zscore",
+                "linear": {
+                    "method": "fixed_weights",
+                    "weights": {
+                        f1.id.to_string(): 4.0,
+                        f4.id.to_string(): 43.0
+                    }
+                }
+            }
+        })),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(run_4_43["status"], "completed");
+    let runs_before_scale = store
+        .list_study_combine_runs(study.id, None, 200)
+        .unwrap()
+        .len();
+    for (w1, w4) in [(8.0, 86.0), (0.4, 4.3), (4e-2, 4.3e-1)] {
+        let payload = json!({
+            "target_name": "fw_scale_4_43_dup",
+            "combine_config": {
+                "preprocess": "cs_zscore",
+                "linear": {
+                    "method": "fixed_weights",
+                    "weights": {
+                        f4.id.to_string(): w4,
+                        f1.id.to_string(): w1
+                    }
+                }
+            }
+        });
+        let _ = api(
+            &router,
+            Method::POST,
+            &format!("/api/studies/{}/combine-runs/dry-run", study.id),
+            Some(payload.clone()),
+            StatusCode::CONFLICT,
+        )
+        .await;
+        let _ = api(
+            &router,
+            Method::POST,
+            &format!("/api/studies/{}/combine-runs", study.id),
+            Some(payload),
+            StatusCode::CONFLICT,
+        )
+        .await;
+    }
+    let runs_after_scale = store
+        .list_study_combine_runs(study.id, None, 200)
+        .unwrap()
+        .len();
+    assert_eq!(runs_before_scale, runs_after_scale);
+
+    // Reverse scale order: create (0.59, 0.81) first, then (59, 81) and (118, 162) must 409.
+    let run_59_81 = api(
+        &router,
+        Method::POST,
+        &format!("/api/studies/{}/combine-runs?wait=true", study.id),
+        Some(json!({
+            "target_name": "fw_scale_59_81",
+            "combine_config": {
+                "preprocess": "cs_zscore",
+                "linear": {
+                    "method": "fixed_weights",
+                    "weights": {
+                        f2.id.to_string(): 0.59,
+                        f4.id.to_string(): 0.81
+                    }
+                }
+            }
+        })),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(run_59_81["status"], "completed");
+    for (w2, w4) in [(59.0, 81.0), (118.0, 162.0)] {
+        let payload = json!({
+            "target_name": "fw_scale_59_81_dup",
+            "combine_config": {
+                "preprocess": "cs_zscore",
+                "linear": {
+                    "method": "fixed_weights",
+                    "weights": {
+                        f2.id.to_string(): w2,
+                        f4.id.to_string(): w4
+                    }
+                }
+            }
+        });
+        let _ = api(
+            &router,
+            Method::POST,
+            &format!("/api/studies/{}/combine-runs/dry-run", study.id),
+            Some(payload.clone()),
+            StatusCode::CONFLICT,
+        )
+        .await;
+        let _ = api(
+            &router,
+            Method::POST,
+            &format!("/api/studies/{}/combine-runs", study.id),
+            Some(payload),
+            StatusCode::CONFLICT,
+        )
+        .await;
+    }
 
     // 10. PR #253: Closed/voided Study enforces 409 Conflict read-only hard lock.
     let _closed = api(

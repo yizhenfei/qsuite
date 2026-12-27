@@ -596,6 +596,220 @@ impl Default for LinearTrainParams {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CanonicalWeightEntry {
+    id: i64,
+    d_p: u32,
+    d_q: u32,
+    r_red: u64,
+}
+
+fn gcd_u64(mut a: u64, mut b: u64) -> u64 {
+    while b != 0 {
+        let t = a % b;
+        a = b;
+        b = t;
+    }
+    a
+}
+
+fn decompose_shortest_decimal(w: f64) -> Option<(i8, i32, i32, u64)> {
+    if !w.is_finite() || w == 0.0 {
+        return None;
+    }
+    let sign = if w < 0.0 { -1 } else { 1 };
+    let formatted = format!("{:e}", w.abs());
+    let (mant, exp_str) = formatted.split_once('e')?;
+    let exp: i32 = exp_str.parse().ok()?;
+    let mut digits = 0_u64;
+    let mut frac_digits = 0_i32;
+    let mut seen_dot = false;
+    for b in mant.bytes() {
+        match b {
+            b'.' => seen_dot = true,
+            b'0'..=b'9' => {
+                digits = digits.checked_mul(10)?.checked_add(u64::from(b - b'0'))?;
+                if seen_dot {
+                    frac_digits += 1;
+                }
+            }
+            _ => return None,
+        }
+    }
+    if digits == 0 {
+        return None;
+    }
+    let e10 = exp - frac_digits;
+    let p2 = digits.trailing_zeros() as i32;
+    digits >>= p2 as u32;
+    let mut p5 = 0_i32;
+    while digits.is_multiple_of(5) {
+        digits /= 5;
+        p5 += 1;
+    }
+    Some((sign, p2 + e10, p5 + e10, digits))
+}
+
+fn canonical_positive_weight_ratios(raw: &BTreeMap<i64, f64>) -> Option<Vec<CanonicalWeightEntry>> {
+    if raw.len() < 2 || raw.len() > 256 {
+        return None;
+    }
+    let mut decomposed = Vec::with_capacity(raw.len());
+    let mut p_min = i32::MAX;
+    let mut q_min = i32::MAX;
+    let mut g = 0_u64;
+    for (&id, &w) in raw {
+        if id <= 0 || !w.is_finite() || w <= 0.0 {
+            return None;
+        }
+        let (_, p, q, r) = decompose_shortest_decimal(w)?;
+        p_min = p_min.min(p);
+        q_min = q_min.min(q);
+        g = if g == 0 { r } else { gcd_u64(g, r) };
+        decomposed.push((id, p, q, r));
+    }
+    let mut out = Vec::with_capacity(decomposed.len());
+    for (id, p, q, r) in decomposed {
+        out.push(CanonicalWeightEntry {
+            id,
+            d_p: (p - p_min) as u32,
+            d_q: (q - q_min) as u32,
+            r_red: r / g,
+        });
+    }
+    Some(out)
+}
+
+fn checked_pow_u128(base: u128, mut exp: u32) -> Option<u128> {
+    let mut acc = 1_u128;
+    let mut factor = base;
+    while exp > 0 {
+        if exp & 1 == 1 {
+            acc = acc.checked_mul(factor)?;
+        }
+        exp >>= 1;
+        if exp > 0 {
+            factor = factor.checked_mul(factor)?;
+        }
+    }
+    Some(acc)
+}
+
+#[expect(
+    clippy::float_arithmetic,
+    reason = "exact integer ratio division to normalized f64 weights"
+)]
+fn normalized_from_exact_u128(entries: &[CanonicalWeightEntry]) -> Option<BTreeMap<i64, f64>> {
+    let mut ints = Vec::with_capacity(entries.len());
+    let mut sum = 0_u128;
+    for e in entries {
+        let p2 = checked_pow_u128(2, e.d_p)?;
+        let p5 = checked_pow_u128(5, e.d_q)?;
+        let c = u128::from(e.r_red).checked_mul(p2)?.checked_mul(p5)?;
+        sum = sum.checked_add(c)?;
+        ints.push((e.id, c));
+    }
+    let sum_f = sum as f64;
+    let mut out = BTreeMap::new();
+    for (id, c) in ints {
+        let norm = (c as f64) / sum_f;
+        if !norm.is_finite() || norm <= 0.0 {
+            return None;
+        }
+        out.insert(id, norm);
+    }
+    Some(out)
+}
+
+fn frexp_normal(x: f64) -> (f64, i32) {
+    let bits = x.to_bits();
+    let exp = ((bits >> 52) & 0x7ff) as i32 - 1023;
+    let mant = f64::from_bits((bits & 0x000f_ffff_ffff_ffff) | (1023_u64 << 52));
+    (mant, exp)
+}
+
+#[expect(
+    clippy::float_arithmetic,
+    reason = "overflow-free exponent-split power of 5 for extreme fixed_weights ratios"
+)]
+fn pow5_scaled(mut q: u32) -> (f64, i32) {
+    let (mut acc_m, mut acc_e) = (1.0_f64, 0_i32);
+    let (mut base_m, mut base_e) = frexp_normal(5.0);
+    while q > 0 {
+        if q & 1 == 1 {
+            let (m, e) = frexp_normal(acc_m * base_m);
+            acc_m = m;
+            acc_e += base_e + e;
+        }
+        q >>= 1;
+        if q > 0 {
+            let (m, e) = frexp_normal(base_m * base_m);
+            base_m = m;
+            base_e = base_e * 2 + e;
+        }
+    }
+    (acc_m, acc_e)
+}
+
+#[expect(
+    clippy::float_arithmetic,
+    reason = "exact IEEE-754 power-of-two scaling for exponent-split normalization"
+)]
+fn scale_neg_pow2(mut x: f64, mut exp2: i32) -> f64 {
+    let pow2_neg_512 = f64::from_bits(((1023 - 512) as u64) << 52);
+    while exp2 <= -512 {
+        x *= pow2_neg_512;
+        exp2 += 512;
+    }
+    if exp2 != 0 {
+        x *= f64::from_bits(((1023 + exp2) as u64) << 52);
+    }
+    x
+}
+
+#[expect(
+    clippy::float_arithmetic,
+    reason = "overflow-free exponent-split normalization for extreme fixed_weights ratios"
+)]
+fn normalized_from_exponent_split(entries: &[CanonicalWeightEntry]) -> Option<BTreeMap<i64, f64>> {
+    let mut parts = Vec::with_capacity(entries.len());
+    let mut max_e2 = i32::MIN;
+    for e in entries {
+        let (m5, e5) = pow5_scaled(e.d_q);
+        let (mr, er) = frexp_normal(e.r_red as f64);
+        let (m, ep) = frexp_normal(m5 * mr);
+        let e2 = e5
+            .checked_add(er)?
+            .checked_add(ep)?
+            .checked_add(i32::try_from(e.d_p).ok()?)?;
+        max_e2 = max_e2.max(e2);
+        parts.push((e.id, m, e2));
+    }
+    let mut scaled = Vec::with_capacity(parts.len());
+    let mut sum = 0.0_f64;
+    for (id, m, e2) in parts {
+        let delta = e2 - max_e2;
+        if delta < -1075 {
+            return None;
+        }
+        let s = scale_neg_pow2(m, delta);
+        if !s.is_finite() || s <= 0.0 {
+            return None;
+        }
+        sum += s;
+        scaled.push((id, s));
+    }
+    let mut out = BTreeMap::new();
+    for (id, s) in scaled {
+        let norm = s / sum;
+        if !norm.is_finite() || norm <= 0.0 {
+            return None;
+        }
+        out.insert(id, norm);
+    }
+    Some(out)
+}
+
 impl LinearTrainParams {
     pub fn resolved_huber_delta(&self) -> f64 {
         self.huber_delta.unwrap_or(DEFAULT_HUBER_DELTA)
@@ -614,77 +828,57 @@ impl LinearTrainParams {
         self.shrinkage.unwrap_or(DEFAULT_IC_IR_SHRINKAGE)
     }
 
-    #[expect(
-        clippy::float_arithmetic,
-        reason = "statistical leg weight normalization for fixed_weights combine"
-    )]
     pub fn normalized_weights(&self) -> Option<BTreeMap<i64, f64>> {
         let raw = self.weights.as_ref()?;
-        if raw.len() < 2 || raw.len() > 256 {
-            return None;
+        let entries = canonical_positive_weight_ratios(raw)?;
+        if let Some(exact) = normalized_from_exact_u128(&entries) {
+            return Some(exact);
         }
-        let mut max_abs = 0.0_f64;
-        for (&id, &w) in raw {
-            if id <= 0 || !w.is_finite() || w <= 0.0 {
-                return None;
-            }
-            max_abs = max_abs.max(w.abs());
-        }
-        if !max_abs.is_finite() || max_abs <= 0.0 {
-            return None;
-        }
-        let mut scaled = Vec::with_capacity(raw.len());
-        let mut sum = 0.0_f64;
-        for (&id, &w) in raw {
-            let s = w / max_abs;
-            if !s.is_finite() || s <= 0.0 {
-                return None;
-            }
-            sum += s;
-            scaled.push((id, s));
-        }
-        if !sum.is_finite() || sum <= 0.0 {
-            return None;
-        }
-        let mut out = BTreeMap::new();
-        for (id, s) in scaled {
-            let norm = s / sum;
-            if !norm.is_finite() || norm <= 0.0 {
-                return None;
-            }
-            out.insert(id, norm);
-        }
-        Some(out)
+        normalized_from_exponent_split(&entries)
     }
 
-    /// Significant-digit, sign-preserving canonical dedup representation of `weights`.
-    /// Divides by strictly positive `max(|w_i|) > 0` (preserving overall sign so `[-w]` never
-    /// collides with `[+w]`) and formats in scientific notation with 14 significant digits
-    /// (preserving arbitrary tiny ratios like `1e-13` vs `3e-13` without fixed-decimal truncation
-    /// while absorbing 1-ULP IEEE-754 scaling rounding such as `0.4/0.6` vs `2.0/3.0`).
-    #[expect(
-        clippy::float_arithmetic,
-        reason = "max-abs normalization for canonical fixed_weights dedup key"
-    )]
+    /// Exact shortest-decimal rational canonical representation of `weights`.
+    /// Decomposes each finite non-zero weight via its unique shortest round-trip decimal
+    /// (`format!("{:e}", w.abs())`) into `sign * 2^P * 5^Q * r` (`gcd(r, 10) = 1`, `r < 10^17`),
+    /// then reduces by the exact rational GCD `2^P_min * 5^Q_min * gcd(r_i)`.
+    /// This forms a true equivalence relation (no floating-point rounding bucket or epsilon
+    /// threshold) shared directly with `normalized_weights()` so scaled-equivalent positive
+    /// inputs (e.g. `4:43`, `8:86`, `0.4:4.3`, `59:81`, `0.59:0.81`) share identical dedup
+    /// identity AND bit-exact normalized `f64` weights, while opposite signs and true
+    /// near-neighbor ratio differences remain strictly distinct.
     pub fn canonical_weight_hash_entries(&self) -> BTreeMap<String, String> {
         let Some(raw) = self.weights.as_ref() else {
             return BTreeMap::new();
         };
-        let max_abs = raw
-            .values()
-            .filter(|w| w.is_finite())
-            .map(|w| w.abs())
-            .fold(0.0_f64, f64::max);
-        let scale = if max_abs.is_finite() && max_abs > 0.0 {
-            max_abs
-        } else {
-            1.0
-        };
-        raw.iter()
-            .map(|(&id, &w)| {
-                let norm = w / scale;
-                let norm = if norm == 0.0 { 0.0 } else { norm };
-                (id.to_string(), format!("{norm:.13e}"))
+        let mut p_min = i32::MAX;
+        let mut q_min = i32::MAX;
+        let mut g = 0_u64;
+        let mut parsed = Vec::with_capacity(raw.len());
+        for (&id, &w) in raw {
+            let dec = decompose_shortest_decimal(w);
+            if let Some((_, p, q, r)) = dec {
+                p_min = p_min.min(p);
+                q_min = q_min.min(q);
+                g = if g == 0 { r } else { gcd_u64(g, r) };
+            }
+            parsed.push((id, w, dec));
+        }
+        let g = g.max(1);
+        parsed
+            .into_iter()
+            .map(|(id, w, dec)| {
+                let token = match dec {
+                    Some((sign, p, q, r)) => format!(
+                        "{}:{}:{}:{}",
+                        if sign < 0 { "-" } else { "+" },
+                        (p - p_min) as u32,
+                        (q - q_min) as u32,
+                        r / g
+                    ),
+                    None if w == 0.0 => "0".into(),
+                    None => "non_finite".into(),
+                };
+                (id.to_string(), token)
             })
             .collect()
     }

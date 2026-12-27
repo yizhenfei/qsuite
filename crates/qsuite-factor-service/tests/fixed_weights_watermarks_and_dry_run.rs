@@ -1003,4 +1003,110 @@ fn fixed_weights_retry_missing_leg_and_fee_update_boundaries() {
         matches!(retry_err, Err(FactorServiceError::Conflict(_))),
         "broken/cyclic fixed_weights leg must be rejected as Conflict at retry time, got {retry_err:?}"
     );
+
+    // Scaled decimal dedup across stored (4, 43) vs incoming (0.4, 4.3), (8, 86), and reverse (0.59, 0.81) vs (59, 81).
+    let run_4_43 = store
+        .create_study_combine_run(
+            Some(&study.id.to_string()),
+            &CreateStudyCombineRunInput {
+                target_name: Some("rf_scale_4_43".into()),
+                description: None,
+                tags: vec![],
+                base_factor_id: None,
+                factor_set_id: None,
+                input_factor_ids: None,
+                combine_config: CombineConfig {
+                    preprocess: FeaturePreprocess::CsZscore,
+                    linear: Some(LinearTrainParams {
+                        method: LinearMethod::FixedWeights,
+                        weights: Some(BTreeMap::from([(e1.id, 4.0), (e3.id, 43.0)])),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            },
+        )
+        .unwrap();
+    for (w1, w3) in [(8.0, 86.0), (0.4, 4.3), (4e-2, 4.3e-1)] {
+        let dup_req = CreateStudyCombineRunInput {
+            target_name: Some("rf_scale_dup".into()),
+            description: None,
+            tags: vec![],
+            base_factor_id: None,
+            factor_set_id: None,
+            input_factor_ids: None,
+            combine_config: CombineConfig {
+                preprocess: FeaturePreprocess::CsZscore,
+                linear: Some(LinearTrainParams {
+                    method: LinearMethod::FixedWeights,
+                    weights: Some(BTreeMap::from([(e1.id, w1), (e3.id, w3)])),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        };
+        assert!(matches!(
+            store.dry_run_study_combine(Some(&study.id.to_string()), &dup_req),
+            Err(FactorServiceError::Conflict(_))
+        ));
+        assert!(matches!(
+            store.create_study_combine_run(Some(&study.id.to_string()), &dup_req),
+            Err(FactorServiceError::Conflict(_))
+        ));
+    }
+    // Fail a second scaled run (0.59, 0.81), create an active (59, 81), and verify retry sees Conflict!
+    let failed_59 = store
+        .create_study_combine_run(
+            Some(&study.id.to_string()),
+            &CreateStudyCombineRunInput {
+                target_name: Some("rf_scale_59_a".into()),
+                description: None,
+                tags: vec![],
+                base_factor_id: None,
+                factor_set_id: None,
+                input_factor_ids: None,
+                combine_config: CombineConfig {
+                    preprocess: FeaturePreprocess::CsZscore,
+                    linear: Some(LinearTrainParams {
+                        method: LinearMethod::FixedWeights,
+                        weights: Some(BTreeMap::from([(e2.id, 0.59), (e3.id, 0.81)])),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            },
+        )
+        .unwrap();
+    store
+        .record_study_combine_run_failure(failed_59.id, "failed before retry", true)
+        .unwrap();
+    let _active_59 = store
+        .create_study_combine_run(
+            Some(&study.id.to_string()),
+            &CreateStudyCombineRunInput {
+                target_name: Some("rf_scale_59_b".into()),
+                description: None,
+                tags: vec![],
+                base_factor_id: None,
+                factor_set_id: None,
+                input_factor_ids: None,
+                combine_config: CombineConfig {
+                    preprocess: FeaturePreprocess::CsZscore,
+                    linear: Some(LinearTrainParams {
+                        method: LinearMethod::FixedWeights,
+                        weights: Some(BTreeMap::from([(e2.id, 59.0), (e3.id, 81.0)])),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            },
+        )
+        .unwrap();
+    let retry_dup =
+        store.write_tx(|tx| FactorService::prepare_combine_retry_in(tx, failed_59.id, None));
+    assert!(
+        matches!(retry_dup, Err(FactorServiceError::Conflict(_))),
+        "retrying failed (0.59, 0.81) while active (59, 81) exists must Conflict, got {retry_dup:?}"
+    );
+    let _ = run_4_43;
 }

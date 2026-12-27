@@ -1818,6 +1818,7 @@ impl Combine {
                     model_type.as_deref()
                 };
                 let mut body = normalize_combine_payload(&mut parsed, factor_set)?;
+                validate_override_weights_unique_ids(&body)?;
                 let is_fw_override = body
                     .pointer("/combine_config/linear/method")
                     .and_then(Value::as_str)
@@ -2118,7 +2119,114 @@ fn normalize_combine_payload(overrides: &mut Value, factor_set: Option<i64>) -> 
     Ok(overrides.clone())
 }
 
+fn validate_override_weights_unique_ids(body: &Value) -> Result<()> {
+    let Some(weights) = body
+        .pointer("/combine_config/linear/weights")
+        .and_then(Value::as_object)
+    else {
+        return Ok(());
+    };
+    let mut seen = std::collections::HashSet::with_capacity(weights.len());
+    for key in weights.keys() {
+        if let Ok(id) = key.parse::<i64>()
+            && !seen.insert(id)
+        {
+            return Err(CliError::invalid_argument(format!(
+                "duplicate factor id {id} in combine_config.linear.weights"
+            ))
+            .into());
+        }
+    }
+    Ok(())
+}
+
 const MAX_JSON_FILE_BYTES: u64 = 1024 * 1024;
+
+struct UniqueJsonValue(Value);
+
+impl<'de> serde::Deserialize<'de> for UniqueJsonValue {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct UniqueJsonVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for UniqueJsonVisitor {
+            type Value = Value;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a JSON value without duplicate object keys")
+            }
+
+            fn visit_bool<E>(self, v: bool) -> std::result::Result<Value, E> {
+                Ok(Value::Bool(v))
+            }
+
+            fn visit_i64<E>(self, v: i64) -> std::result::Result<Value, E> {
+                Ok(Value::Number(v.into()))
+            }
+
+            fn visit_u64<E>(self, v: u64) -> std::result::Result<Value, E> {
+                Ok(Value::Number(v.into()))
+            }
+
+            fn visit_f64<E>(self, v: f64) -> std::result::Result<Value, E>
+            where
+                E: serde::de::Error,
+            {
+                serde_json::Number::from_f64(v)
+                    .map(Value::Number)
+                    .ok_or_else(|| E::custom("non-finite JSON number"))
+            }
+
+            fn visit_str<E>(self, v: &str) -> std::result::Result<Value, E> {
+                Ok(Value::String(v.to_owned()))
+            }
+
+            fn visit_string<E>(self, v: String) -> std::result::Result<Value, E> {
+                Ok(Value::String(v))
+            }
+
+            fn visit_unit<E>(self) -> std::result::Result<Value, E> {
+                Ok(Value::Null)
+            }
+
+            fn visit_seq<A>(self, mut access: A) -> std::result::Result<Value, A::Error>
+            where
+                A: serde::de::SeqAccess<'de>,
+            {
+                let mut vec = Vec::new();
+                while let Some(UniqueJsonValue(elem)) = access.next_element()? {
+                    vec.push(elem);
+                }
+                Ok(Value::Array(vec))
+            }
+
+            fn visit_map<A>(self, mut access: A) -> std::result::Result<Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let mut map = serde_json::Map::new();
+                while let Some((key, UniqueJsonValue(val))) =
+                    access.next_entry::<String, UniqueJsonValue>()?
+                {
+                    if map.insert(key.clone(), val).is_some() {
+                        return Err(serde::de::Error::custom(format!(
+                            "duplicate JSON key {key:?}"
+                        )));
+                    }
+                }
+                Ok(Value::Object(map))
+            }
+        }
+
+        deserializer.deserialize_any(UniqueJsonVisitor).map(Self)
+    }
+}
+
+fn parse_json_strict(raw: &str) -> std::result::Result<Value, serde_json::Error> {
+    serde_json::from_str::<UniqueJsonValue>(raw).map(|v| v.0)
+}
 
 pub(crate) fn load_json_file(path: &Path) -> Result<Value> {
     use std::io::Read;
@@ -2143,25 +2251,29 @@ pub(crate) fn load_json_file(path: &Path) -> Result<Value> {
         ))
         .into());
     }
-    serde_json::from_str(&buf).map_err(|e| {
+    parse_json_strict(&buf).map_err(|e| {
         CliError::invalid_argument(format!("invalid JSON in {}: {e}", path.display())).into()
     })
 }
 
 pub(crate) fn parse_json_arg(raw: &str) -> Result<Value> {
+    use std::io::Read;
     if let Some(target) = raw.strip_prefix('@') {
         if target == "-" {
-            let content = std::io::read_to_string(std::io::stdin())?;
+            let mut content = String::new();
+            std::io::stdin()
+                .take(MAX_JSON_FILE_BYTES + 1)
+                .read_to_string(&mut content)?;
             if content.len() as u64 > MAX_JSON_FILE_BYTES {
                 return Err(CliError::invalid_argument("JSON stdin exceeds 1 MiB limit").into());
             }
-            return serde_json::from_str(&content).map_err(|e| {
+            return parse_json_strict(&content).map_err(|e| {
                 CliError::invalid_argument(format!("invalid JSON from stdin: {e}")).into()
             });
         }
         return load_json_file(Path::new(target));
     }
-    serde_json::from_str(raw)
+    parse_json_strict(raw)
         .map_err(|e| CliError::invalid_argument(format!("invalid JSON argument: {e}")).into())
 }
 

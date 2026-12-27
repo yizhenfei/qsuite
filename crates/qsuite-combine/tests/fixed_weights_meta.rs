@@ -825,3 +825,303 @@ fn linear_row_and_precomputed_engine_error_branches() {
         .is_err()
     );
 }
+
+#[test]
+fn scaled_weights_exact_canonical_dedup_and_bit_exact_compute() {
+    let make_cfg = |pairs: &[(i64, f64)]| CombineConfig {
+        preprocess: FeaturePreprocess::CsZscore,
+        linear: Some(LinearTrainParams {
+            method: LinearMethod::FixedWeights,
+            weights: Some(pairs.iter().copied().collect()),
+            missing_policy: MissingLegPolicy::Renormalize,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+
+    // 1. Exact QA A2 cases: (4, 43) vs (8, 86) vs (0.4, 4.3) vs scientific/decimal/reverse/leg-order.
+    let base_4_43 = make_cfg(&[(1, 4.0), (4, 43.0)]);
+    let base_key = base_4_43.canonical_dedup_key().unwrap();
+    let base_norm = base_4_43
+        .linear
+        .as_ref()
+        .unwrap()
+        .normalized_weights()
+        .unwrap();
+    for equiv in [
+        vec![(1, 8.0), (4, 86.0)],
+        vec![(1, 0.4), (4, 4.3)],
+        vec![(4, 4.3), (1, 0.4)], // reordered legs
+        vec![(1, 0.04), (4, 0.43)],
+        vec![(1, 4e-1), (4, 4.3e0)],
+        vec![(1, 4e-200), (4, 43e-200)],
+        vec![(1, 4e200), (4, 43e200)],
+        vec![(1, 1.2), (4, 12.9)],
+        vec![(1, 2.0), (4, 21.5)],
+    ] {
+        let cfg = make_cfg(&equiv);
+        assert_eq!(
+            cfg.canonical_dedup_key().unwrap(),
+            base_key,
+            "scaled weights {equiv:?} must share canonical_dedup_key with (4, 43)"
+        );
+        let norm = cfg.linear.as_ref().unwrap().normalized_weights().unwrap();
+        assert_eq!(
+            norm.get(&1).unwrap().to_bits(),
+            base_norm.get(&1).unwrap().to_bits(),
+            "scaled weights {equiv:?} must produce bit-exact normalized weight for leg 1"
+        );
+        assert_eq!(
+            norm.get(&4).unwrap().to_bits(),
+            base_norm.get(&4).unwrap().to_bits(),
+            "scaled weights {equiv:?} must produce bit-exact normalized weight for leg 4"
+        );
+    }
+
+    // 2. Exact QA A2 case 2: (59, 81) vs (118, 162) vs (0.59, 0.81) vs scientific.
+    let base_59_81 = make_cfg(&[(2, 59.0), (4, 81.0)]);
+    let key_59_81 = base_59_81.canonical_dedup_key().unwrap();
+    let norm_59_81 = base_59_81
+        .linear
+        .as_ref()
+        .unwrap()
+        .normalized_weights()
+        .unwrap();
+    for equiv in [
+        vec![(2, 118.0), (4, 162.0)],
+        vec![(2, 0.59), (4, 0.81)],
+        vec![(4, 0.81), (2, 0.59)],
+        vec![(2, 5.9e-5), (4, 8.1e-5)],
+        vec![(2, 5.9e100), (4, 8.1e100)],
+    ] {
+        let cfg = make_cfg(&equiv);
+        assert_eq!(cfg.canonical_dedup_key().unwrap(), key_59_81);
+        let norm = cfg.linear.as_ref().unwrap().normalized_weights().unwrap();
+        assert_eq!(
+            norm.get(&2).unwrap().to_bits(),
+            norm_59_81.get(&2).unwrap().to_bits()
+        );
+        assert_eq!(
+            norm.get(&4).unwrap().to_bits(),
+            norm_59_81.get(&4).unwrap().to_bits()
+        );
+    }
+
+    // 3. True near-neighbor differences must remain strictly distinct (zero fuzzy bucketing).
+    assert_ne!(
+        base_key,
+        make_cfg(&[(1, 4.0), (4, 43.000_000_000_000_01)])
+            .canonical_dedup_key()
+            .unwrap()
+    );
+    assert_ne!(
+        key_59_81,
+        make_cfg(&[(2, 59.0), (4, 81.000_000_000_000_01)])
+            .canonical_dedup_key()
+            .unwrap()
+    );
+    assert_ne!(
+        make_cfg(&[(1, 1.0), (2, 1e-13), (3, 3e-13)])
+            .canonical_dedup_key()
+            .unwrap(),
+        make_cfg(&[(1, 1.0), (2, 3e-13), (3, 1e-13)])
+            .canonical_dedup_key()
+            .unwrap()
+    );
+
+    // 4. Extreme finite values & exponent-split path & underflow rejection.
+    let tiny_a = make_cfg(&[(1, 1e-300), (2, 2e-300)]);
+    let huge_a = make_cfg(&[(1, 1e300), (2, 2e300)]);
+    assert_eq!(
+        tiny_a.canonical_dedup_key().unwrap(),
+        huge_a.canonical_dedup_key().unwrap()
+    );
+    assert_eq!(
+        tiny_a
+            .linear
+            .as_ref()
+            .unwrap()
+            .normalized_weights()
+            .unwrap()[&1]
+            .to_bits(),
+        huge_a
+            .linear
+            .as_ref()
+            .unwrap()
+            .normalized_weights()
+            .unwrap()[&1]
+            .to_bits()
+    );
+
+    // Wide exponent span (> u128, exercises exponent-split path) stays bit-exact under scaling!
+    let wide_a = make_cfg(&[(1, 1e-150), (2, 1e150)]);
+    let wide_b = make_cfg(&[(1, 1e-100), (2, 1e200)]);
+    assert_eq!(
+        wide_a.canonical_dedup_key().unwrap(),
+        wide_b.canonical_dedup_key().unwrap()
+    );
+    let wn_a = wide_a
+        .linear
+        .as_ref()
+        .unwrap()
+        .normalized_weights()
+        .unwrap();
+    let wn_b = wide_b
+        .linear
+        .as_ref()
+        .unwrap()
+        .normalized_weights()
+        .unwrap();
+    assert_eq!(wn_a[&1].to_bits(), wn_b[&1].to_bits());
+    assert_eq!(wn_a[&2].to_bits(), wn_b[&2].to_bits());
+    assert!(wn_a[&1] > 0.0 && wn_a[&1].is_finite());
+
+    // Extreme underflow rejected cleanly.
+    assert!(
+        make_cfg(&[(1, 1e-200), (2, 1e200), (3, 1.0)])
+            .linear
+            .as_ref()
+            .unwrap()
+            .normalized_weights()
+            .is_none()
+    );
+    assert!(
+        make_cfg(&[(1, f64::from_bits(1)), (2, 3.0)])
+            .linear
+            .as_ref()
+            .unwrap()
+            .normalized_weights()
+            .is_none()
+    );
+    let max_half = make_cfg(&[(1, f64::MAX / 4.0), (2, f64::MAX / 2.0)]);
+    assert!(
+        max_half
+            .linear
+            .as_ref()
+            .unwrap()
+            .normalized_weights()
+            .is_some()
+    );
+    // Diagnostic coverage for zero & non-finite entries in canonical_weight_hash_entries.
+    let diag = LinearTrainParams {
+        method: LinearMethod::FixedWeights,
+        weights: Some(BTreeMap::from([(1, 0.0), (2, f64::NAN)])),
+        ..Default::default()
+    };
+    let entries = diag.canonical_weight_hash_entries();
+    assert_eq!(entries.get("1").map(String::as_str), Some("0"));
+    assert_eq!(entries.get("2").map(String::as_str), Some("non_finite"));
+
+    // 5. End-to-end bit-exact compute & evaluation: (4, 43) vs (0.4, 4.3) and (59, 81) vs (0.59, 0.81).
+    let (_dir, store, dates) = common::fixture(false);
+    let mut engine = DataEngine::new(store);
+    let eval = eval_cfg(dates[30], dates[50]);
+    let spec1 = FactorSpec::parse_toml("[steps]\noutput='close / open - 1'").unwrap();
+    let spec2 = FactorSpec::parse_toml("[steps]\noutput='(high - low) / close'").unwrap();
+    let sig1 = qsuite_combine::compute_factor_signals(
+        &mut engine,
+        eval.start,
+        eval.end.unwrap(),
+        &eval.universe,
+        eval.benchmark,
+        eval.min_list_days,
+        &spec1,
+    )
+    .unwrap();
+    let sig2 = qsuite_combine::compute_factor_signals(
+        &mut engine,
+        eval.start,
+        eval.end.unwrap(),
+        &eval.universe,
+        eval.benchmark,
+        eval.min_list_days,
+        &spec2,
+    )
+    .unwrap();
+    let ctx = qsuite_eval::EvalContext::prepare(
+        &mut engine,
+        &eval,
+        0,
+        qsuite_combine::combine_fields_for_projection(&[], None),
+    )
+    .unwrap();
+    for (id_a, id_b, w_a1, w_b1, w_a2, w_b2) in [
+        (1_i64, 4_i64, 4.0_f64, 43.0_f64, 0.4_f64, 4.3_f64),
+        (2_i64, 4_i64, 59.0_f64, 81.0_f64, 0.59_f64, 0.81_f64),
+    ] {
+        let metas = vec![
+            CombineFactorMeta {
+                id: Some(id_a),
+                name: format!("f{id_a}"),
+                expr_hash: format!("h{id_a}"),
+                warmup_days: 0,
+            },
+            CombineFactorMeta {
+                id: Some(id_b),
+                name: format!("f{id_b}"),
+                expr_hash: format!("h{id_b}"),
+                warmup_days: 0,
+            },
+        ];
+        let cfg1 = make_cfg(&[(id_a, w_a1), (id_b, w_b1)]);
+        let cfg2 = make_cfg(&[(id_a, w_a2), (id_b, w_b2)]);
+        let (sha1, rep1) = run_precomputed_fixed_weights(
+            &ctx,
+            &eval,
+            &cfg1,
+            metas.clone(),
+            &[&sig1, &sig2],
+            0,
+            || false,
+        )
+        .unwrap();
+        let (sha2, rep2) =
+            run_precomputed_fixed_weights(&ctx, &eval, &cfg2, metas, &[&sig1, &sig2], 0, || false)
+                .unwrap();
+        assert_eq!(sha1, sha2);
+        assert_eq!(rep1.combo_hash, rep2.combo_hash);
+        assert_eq!(
+            rep1.eval.portfolio.ir.map(f64::to_bits),
+            rep2.eval.portfolio.ir.map(f64::to_bits)
+        );
+        assert_eq!(
+            rep1.eval.rank_ic.mean.map(f64::to_bits),
+            rep2.eval.rank_ic.mean.map(f64::to_bits)
+        );
+        let lw1 = &rep1.fold_models[0].linear.as_ref().unwrap().weights;
+        let lw2 = &rep2.fold_models[0].linear.as_ref().unwrap().weights;
+        assert_eq!(
+            lw1.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            lw2.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
+        );
+        let p1 = predict_precomputed_legs_on_view(
+            ctx.0,
+            cfg1.projection(),
+            &[&sig1, &sig2],
+            &rep1.fold_models,
+            || false,
+        )
+        .unwrap();
+        let p2 = predict_precomputed_legs_on_view(
+            ctx.0,
+            cfg2.projection(),
+            &[&sig1, &sig2],
+            &rep2.fold_models,
+            || false,
+        )
+        .unwrap();
+        assert_eq!(p1.len(), p2.len());
+        for (date, v1) in &p1 {
+            let v2 = &p2[date];
+            assert_eq!(
+                v1.iter()
+                    .map(|(s, x)| (*s, x.to_bits()))
+                    .collect::<Vec<_>>(),
+                v2.iter()
+                    .map(|(s, x)| (*s, x.to_bits()))
+                    .collect::<Vec<_>>(),
+                "prediction bits differ on {date}"
+            );
+        }
+    }
+}
