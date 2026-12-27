@@ -61,6 +61,12 @@ pub struct FuturePosition {
     pub today_open_notional: Decimal,
     /// Weighted average opening price across all open lots for display/reporting.
     pub avg_open_price: Decimal,
+    /// Cumulative opening notional across all currently open lots (`sum(qty * open_price * multiplier)`).
+    /// Pure reporting/export basis for cumulative close PnL; never used in cash/margin/MTM settlement.
+    pub open_notional_total: Decimal,
+    /// Cumulative opening commission across all currently open lots.
+    /// Pro-rata amortized on close fills for net-of-fees cumulative realized PnL export.
+    pub open_commission_total: Decimal,
     /// Basis price for yesterday's lots (updated to `settle` after EOD mark-to-market).
     pub pre_settle: Decimal,
     /// Latest reference price (used for intraday display / EOD `settle`).
@@ -117,6 +123,15 @@ pub struct FutureOpenFill<'a> {
     pub commission: Decimal,
     pub slippage_cost: Decimal,
     pub pre_settle: Decimal,
+}
+
+pub struct FutureCloseOutcome {
+    /// Daily mark-to-market close PnL net of closing commission (matches cash settlement).
+    pub mtm_net_pnl: Decimal,
+    /// Cumulative open-to-close realized PnL net of pro-rata opening and closing commissions.
+    pub cumulative_net_pnl: Decimal,
+    /// Closing commission charged on this fill.
+    pub commission: Decimal,
 }
 
 pub type EodSettlementOutput = (Vec<SettlementEvent>, Vec<(TradeDate, Decimal)>);
@@ -256,6 +271,8 @@ impl FutureAccount {
                 today_qty: 0,
                 today_open_notional: Decimal::ZERO,
                 avg_open_price: price,
+                open_notional_total: Decimal::ZERO,
+                open_commission_total: Decimal::ZERO,
                 pre_settle,
                 last_price: price,
                 margin_used: Decimal::ZERO,
@@ -268,6 +285,8 @@ impl FutureAccount {
             (prev_cost + open_notional)
                 / (Decimal::from(next_total) * Decimal::from(contract.multiplier)),
         )?;
+        entry.open_notional_total += open_notional;
+        entry.open_commission_total += commission;
         entry.today_qty += qty;
         entry.today_open_notional += open_notional;
         entry.last_price = price;
@@ -275,7 +294,8 @@ impl FutureAccount {
         Ok(())
     }
 
-    /// Applies a closing fill and returns `(realized_pnl_net_of_commission, commission)`.
+    /// Applies a closing fill and returns daily MTM net PnL, cumulative open-to-close
+    /// net-of-fees PnL, and closing commission.
     #[expect(clippy::too_many_arguments)]
     pub fn apply_close_fill(
         &mut self,
@@ -286,7 +306,7 @@ impl FutureAccount {
         price: Decimal,
         config: &BacktestConfig,
         slippage_cost: Decimal,
-    ) -> Result<(Decimal, Decimal), BacktestError> {
+    ) -> Result<FutureCloseOutcome, BacktestError> {
         let (k_y, k_t) = self
             .split_close_qty(symbol, side, effect, qty)
             .ok_or_else(|| ledger_error("invalid close quantity"))?;
@@ -324,10 +344,25 @@ impl FutureAccount {
         } else {
             round_money(pos.margin_used * Decimal::from(qty) / Decimal::from(prev_total))?
         };
+        let released_open_notional = if qty == prev_total {
+            pos.open_notional_total
+        } else {
+            round_money(pos.open_notional_total * Decimal::from(qty) / Decimal::from(prev_total))?
+        };
+        let alloc_open_commission = if qty == prev_total {
+            pos.open_commission_total
+        } else {
+            round_money(pos.open_commission_total * Decimal::from(qty) / Decimal::from(prev_total))?
+        };
+        let exit_notional = future_notional(price, qty, pos.multiplier)?;
+        let cum_gross_pnl = round_money(s * (exit_notional - released_open_notional))?;
+        let cumulative_net_pnl = cum_gross_pnl - alloc_open_commission - commission;
 
         pos.yesterday_qty -= k_y;
         pos.today_qty -= k_t;
         pos.today_open_notional -= released_today_notional;
+        pos.open_notional_total -= released_open_notional;
+        pos.open_commission_total -= alloc_open_commission;
         pos.margin_used -= released_margin;
         pos.last_price = price;
 
@@ -341,7 +376,11 @@ impl FutureAccount {
         if pos.total_qty() == 0 {
             self.positions.remove(&key);
         }
-        Ok((net_pnl, commission))
+        Ok(FutureCloseOutcome {
+            mtm_net_pnl: net_pnl,
+            cumulative_net_pnl,
+            commission,
+        })
     }
 
     /// Runs EOD mark-to-market settlement at `bar.settle`, expiry cash delivery on `delist_date`,
@@ -419,7 +458,7 @@ impl FutureAccount {
             };
             let qty = pos.total_qty();
             let side = pos.side;
-            let (net_pnl, commission) = self.apply_close_fill(
+            let outcome = self.apply_close_fill(
                 key.0,
                 side,
                 PositionEffect::Close,
@@ -428,7 +467,7 @@ impl FutureAccount {
                 config,
                 Decimal::ZERO,
             )?;
-            closed_trades.push((date, net_pnl));
+            closed_trades.push((date, outcome.mtm_net_pnl));
             events.push(SettlementEvent::FutureDelivery(FutureDeliveryEvent {
                 date,
                 subportfolio_index,
@@ -436,8 +475,8 @@ impl FutureAccount {
                 side,
                 qty,
                 settle_price,
-                commission,
-                realized_pnl: net_pnl,
+                commission: outcome.commission,
+                realized_pnl: outcome.mtm_net_pnl,
                 missing_bar,
             }));
         }
@@ -507,7 +546,7 @@ impl FutureAccount {
                 )?;
                 (px, slip, qty)
             };
-            let (net_pnl, commission) = self.apply_close_fill(
+            let outcome = self.apply_close_fill(
                 sym,
                 side,
                 PositionEffect::Close,
@@ -525,7 +564,7 @@ impl FutureAccount {
             } else {
                 Decimal::ZERO
             };
-            closed_trades.push((date, net_pnl));
+            closed_trades.push((date, outcome.mtm_net_pnl));
             events.push(SettlementEvent::FutureForceClose(FutureForceCloseEvent {
                 date,
                 subportfolio_index,
@@ -533,8 +572,8 @@ impl FutureAccount {
                 side,
                 qty,
                 close_price,
-                commission,
-                realized_pnl: net_pnl,
+                commission: outcome.commission,
+                realized_pnl: outcome.mtm_net_pnl,
                 equity_shortfall,
             }));
             if self.total_equity() >= self.margin_used && self.total_equity() > Decimal::ZERO {

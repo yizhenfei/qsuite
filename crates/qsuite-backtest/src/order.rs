@@ -74,6 +74,7 @@ pub struct FillRecord {
     pub stamp_duty: Decimal,
     pub transfer_fee: Decimal,
     pub slippage_cost: Decimal,
+    pub realized_pnl: Option<Decimal>,
 }
 
 impl FillRecord {
@@ -91,7 +92,7 @@ impl FillRecord {
             stamp_duty: cny_money(self.stamp_duty),
             transfer_fee: cny_money(self.transfer_fee),
             liquidity_role: LiquidityRole::Unknown,
-            realized_pnl: Money::NONE,
+            realized_pnl: self.realized_pnl.map_or(Money::NONE, cny_money),
         }
     }
 }

@@ -167,6 +167,30 @@ impl Broker {
                     }
                     match prepare_fill(order, market, account, config, date, &filled_volume)? {
                         Match::Fill(security, qty, price, value, fees) => {
+                            let realized_pnl = match order.side {
+                                Side::Buy => {
+                                    account.apply_buy_fill(
+                                        security,
+                                        date,
+                                        qty,
+                                        price,
+                                        fees,
+                                        Decimal::ZERO,
+                                    )?;
+                                    None
+                                }
+                                Side::Sell => {
+                                    let pnl = account.apply_sell_fill(
+                                        order.symbol,
+                                        qty,
+                                        price,
+                                        fees,
+                                        false,
+                                    )?;
+                                    self.closed_trades.push((date, pnl));
+                                    Some(pnl)
+                                }
+                            };
                             let fill = FillRecord {
                                 order_id: order.order_id,
                                 trade_date: date,
@@ -179,29 +203,8 @@ impl Broker {
                                 stamp_duty: fees.stamp_duty,
                                 transfer_fee: fees.transfer_fee,
                                 slippage_cost: fees.slippage_cost,
+                                realized_pnl,
                             };
-                            match order.side {
-                                Side::Buy => account.apply_buy_fill(
-                                    security,
-                                    date,
-                                    fill.qty,
-                                    fill.price,
-                                    fees,
-                                    Decimal::ZERO,
-                                )?,
-                                Side::Sell => {
-                                    let prior_pnl = account.realized_pnl;
-                                    account.apply_sell_fill(
-                                        fill.symbol,
-                                        fill.qty,
-                                        fill.price,
-                                        fees,
-                                        false,
-                                    )?;
-                                    self.closed_trades
-                                        .push((date, account.realized_pnl - prior_pnl));
-                                }
-                            }
                             if config.max_volume_ratio > Decimal::ZERO {
                                 *filled_volume.entry(fill.symbol).or_default() += fill.qty;
                             }
@@ -277,10 +280,11 @@ impl Broker {
                                 stamp_duty: Decimal::ZERO,
                                 transfer_fee: Decimal::ZERO,
                                 slippage_cost: slip,
+                                realized_pnl: None,
                             });
                         }
                         FutureMatch::Close(qty, price, value, slip) => {
-                            let (net_pnl, commission) = fut_account.apply_close_fill(
+                            let outcome = fut_account.apply_close_fill(
                                 order.symbol,
                                 order.position_side,
                                 order.position_effect,
@@ -289,7 +293,7 @@ impl Broker {
                                 config,
                                 slip,
                             )?;
-                            self.closed_trades.push((date, net_pnl));
+                            self.closed_trades.push((date, outcome.mtm_net_pnl));
                             if config.max_volume_ratio > Decimal::ZERO {
                                 *filled_volume.entry(order.symbol).or_default() += qty;
                             }
@@ -309,10 +313,11 @@ impl Broker {
                                 qty,
                                 price,
                                 amount: value,
-                                commission,
+                                commission: outcome.commission,
                                 stamp_duty: Decimal::ZERO,
                                 transfer_fee: Decimal::ZERO,
                                 slippage_cost: slip,
+                                realized_pnl: Some(outcome.cumulative_net_pnl),
                             });
                         }
                         FutureMatch::Reject(reason) => {

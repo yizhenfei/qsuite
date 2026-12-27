@@ -265,7 +265,7 @@ impl Account {
         price: Decimal,
         fees: FillFees,
         from_frozen: bool,
-    ) -> Result<(), BacktestError> {
+    ) -> Result<Decimal, BacktestError> {
         let price = fill_price(qty, price)?;
         let fees = fees.rounded()?;
         let proceeds = amount(qty, price)? - fees.transaction_cost();
@@ -302,10 +302,11 @@ impl Account {
         } else {
             self.positions.insert(sym, position);
         }
+        let realized = proceeds - cost;
         self.available_cash += proceeds;
-        self.realized_pnl += proceeds - cost;
+        self.realized_pnl += realized;
         self.add_fees(fees);
-        Ok(())
+        Ok(realized)
     }
 
     pub fn mark_to_market(&mut self, market: &MarketView, date: TradeDate) {

@@ -67,6 +67,14 @@ function Years({ yearly }: Pick<BacktestMetrics, 'yearly'>) {
   </div>;
 }
 
+function pnlTone(isCrypto: boolean, raw: string | null | undefined): string {
+  if (raw == null) return 'muted';
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n === 0) return '';
+  if (isCrypto) return n > 0 ? 'green' : 'red';
+  return n > 0 ? 'red' : 'green';
+}
+
 function Trades({ studyId, run, isCrypto }: { studyId: number; run: number; isCrypto: boolean }) {
   const [side, setSide] = useState('');
   const { search, setSearch, q, offset, page, setPage } = usePageSearch();
@@ -96,10 +104,10 @@ function Trades({ studyId, run, isCrypto }: { studyId: number; run: number; isCr
             <td className="numeric">{t.commission}</td>
             <td className="numeric">{t.slippage_cost}</td>
             <td>{liquidityRoleLabel(t.liquidity_role)}</td>
-            <td className="numeric">{t.realized_pnl ?? '—'}</td>
+            <td className={`numeric ${pnlTone(true, t.realized_pnl)}`}>{t.realized_pnl ?? '—'}</td>
           </tr>)}</tbody>
         </> : <>
-          <thead><tr>{['成交日期', '证券代码', '方向', '成交数量', '成交均价', '成交金额', '佣金', '印花税', '过户费', '滑点成本'].map((h, i) =>
+          <thead><tr>{['成交日期', '证券代码', '方向', '成交数量', '成交均价', '成交金额', '佣金', '印花税', '过户费', '滑点成本', '已实现盈亏'].map((h, i) =>
             <th key={h} className={i > 2 ? 'numeric' : ''}>{h}</th>)}</tr></thead>
           <tbody>{data?.items.map((t, i) => <tr key={`${t.order_id}-${i}`} className="mono">
             <td>{t.trade_date}</td>
@@ -112,6 +120,7 @@ function Trades({ studyId, run, isCrypto }: { studyId: number; run: number; isCr
             <td className="numeric">{t.stamp_duty}</td>
             <td className="numeric">{t.transfer_fee}</td>
             <td className="numeric">{t.slippage_cost}</td>
+            <td className={`numeric ${pnlTone(false, t.realized_pnl)}`}>{t.realized_pnl ?? '—'}</td>
           </tr>)}</tbody>
         </>}
       </table>
