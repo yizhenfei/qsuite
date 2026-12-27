@@ -1611,6 +1611,7 @@ async fn closed_study_readonly_hard_lock_full_http_rbac_matrix() {
     };
     let admin = issue(&["adm-lock", "--role", "admin"]);
     let research = issue(&["res-lock", "--role", "research"]);
+    let research_other = issue(&["res-other", "--role", "research"]);
     let file = home.join("qsuited.toml");
     fs::write(&file, settings).unwrap();
     let cfg = config::load(Some(file.clone())).unwrap().0.auth.unwrap();
@@ -1898,6 +1899,83 @@ async fn closed_study_readonly_hard_lock_full_http_rbac_matrix() {
             })
             .unwrap();
 
+        // Verify active HoldoutAudit DELETE returns 409 (!is_editable_study) and active editable missing set returns 404.
+        if target_terminal == "completed" {
+            let (st_ho_del, ho_del) = bearer_body(
+                &router,
+                "DELETE",
+                &format!("/api/studies/{sid}/factor-sets/{fsid}"),
+                &admin,
+                "",
+                json!({}),
+            )
+            .await;
+            assert_eq!(st_ho_del, 409, "{ho_del}");
+        } else {
+            let (st_nf, nf_body) = bearer_body(
+                &router,
+                "DELETE",
+                &format!("/api/studies/{sid}/factor-sets/999999"),
+                &admin,
+                "",
+                json!({}),
+            )
+            .await;
+            assert_eq!(st_nf, 404, "{nf_body}");
+        }
+
+        // Also verify active-study DELETE with a queued build task cancels the build and deletes the set.
+        if target_terminal == "voided" {
+            let (st_tmp, tmp_fs) = bearer_body(
+                &router,
+                "POST",
+                &format!("/api/studies/{sid}/factor-sets"),
+                &research,
+                "",
+                json!({"name": "tmp_del_fs", "factor_ids": fids}),
+            )
+            .await;
+            assert_eq!(st_tmp, 201, "{tmp_fs}");
+            let tmp_fsid = tmp_fs["id"].as_i64().unwrap();
+            let tmp_tid = base_tid + 7;
+            manager
+                .db_pool()
+                .write_tx(|tx| {
+                    tx.execute(
+                        "INSERT INTO tasks(task_id, kind, title, study_id, priority, status, state_version, created_at, enqueued_at, updated_at)
+                         VALUES(?1, 'factor_set', 'tmp_fs_build', ?2, 2, 'queued', 1, '2026-01-01', '2026-01-01', '2026-01-01')",
+                        rusqlite::params![tmp_tid, sid],
+                    )?;
+                    tx.execute(
+                        "INSERT INTO study_factor_set_tasks(task_id, study_id, set_id, segment_seq)
+                         VALUES(?1, ?2, ?3, 1)",
+                        rusqlite::params![tmp_tid, sid, tmp_fsid],
+                    )?;
+                    Ok::<_, rusqlite::Error>(())
+                })
+                .unwrap();
+            let (st_del, del_body) = bearer_body(
+                &router,
+                "DELETE",
+                &format!("/api/studies/{sid}/factor-sets/{tmp_fsid}"),
+                &admin,
+                "",
+                json!({}),
+            )
+            .await;
+            assert_eq!(st_del, 200, "{del_body}");
+            let tmp_status: String = manager
+                .db_pool()
+                .read()
+                .query_row(
+                    "SELECT status FROM tasks WHERE task_id=?1",
+                    [tmp_tid],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(tmp_status, "cancelled");
+        }
+
         // Verify resuming a paused study task succeeds while study is active.
         let active_resume_tid = base_tid + 9;
         manager
@@ -1952,9 +2030,26 @@ async fn closed_study_readonly_hard_lock_full_http_rbac_matrix() {
         assert_eq!(check_task_status(base_tid + 2), "queued");
         assert_eq!(check_task_status(base_tid + 3), "queued");
 
-        // Prepare synthetic paused study task (kind='gp' supports resume) & backoff factor-set build task to test resume & retry hard-locks.
+        // Grab research token's principal_id from its own combine task so owner vs non-owner RBAC precedence is exact.
+        let research_pid: String = manager
+            .db_pool()
+            .read()
+            .query_row(
+                "SELECT submitted_by FROM tasks WHERE task_id=?1",
+                [cid],
+                |r| r.get(0),
+            )
+            .unwrap();
+
+        // Prepare synthetic residual tasks on the sealed study:
+        // - paused_tid (`gp`, paused) -> test /resume 409 + RBAC 403
+        // - queued_gp_tid (`gp`, queued) -> test /pause, /priority 409 + RBAC 403, then /cancel 200 (safe cleanup)
+        // - backoff_tid (`factor_set`, running+backoff, owned by `research`) -> test factor-sets/{id}/retry 409/403 + DELETE zero-side-effects 409
+        // - seed_backoff_tid (`seed`, running+backoff, owned by `research`) -> test seed-runs/{id}/retry 409/403 + zero DB mutation
         let paused_tid = base_tid + 10;
         let backoff_tid = base_tid + 11;
+        let seed_backoff_tid = base_tid + 12;
+        let queued_gp_tid = base_tid + 13;
         manager
             .db_pool()
             .write_tx(|tx| {
@@ -1964,14 +2059,29 @@ async fn closed_study_readonly_hard_lock_full_http_rbac_matrix() {
                     rusqlite::params![paused_tid, sid],
                 )?;
                 tx.execute(
-                    "INSERT INTO tasks(task_id, kind, title, study_id, priority, status, wait_reason, state_version, created_at, enqueued_at, updated_at)
-                     VALUES(?1, 'factor_set', 'backoff_fs', ?2, 2, 'running', 'backoff', 2, '2026-01-01', '2026-01-01', '2026-01-01')",
-                    rusqlite::params![backoff_tid, sid],
+                    "INSERT INTO tasks(task_id, kind, title, study_id, priority, status, state_version, created_at, enqueued_at, updated_at)
+                     VALUES(?1, 'gp', 'queued_study_task', ?2, 2, 'queued', 1, '2026-01-01', '2026-01-01', '2026-01-01')",
+                    rusqlite::params![queued_gp_tid, sid],
+                )?;
+                tx.execute(
+                    "INSERT INTO tasks(task_id, kind, title, study_id, priority, status, wait_reason, state_version, submitted_by, created_at, enqueued_at, updated_at)
+                     VALUES(?1, 'factor_set', 'backoff_fs', ?2, 2, 'running', 'backoff', 2, ?3, '2026-01-01', '2026-01-01', '2026-01-01')",
+                    rusqlite::params![backoff_tid, sid, research_pid],
                 )?;
                 tx.execute(
                     "INSERT INTO study_factor_set_tasks(task_id, study_id, set_id, segment_seq)
                      VALUES(?1, ?2, ?3, ?4)",
                     rusqlite::params![backoff_tid, sid, fsid, seg_now],
+                )?;
+                tx.execute(
+                    "INSERT INTO tasks(task_id, kind, title, study_id, priority, status, wait_reason, error_message, state_version, submitted_by, created_at, enqueued_at, updated_at)
+                     VALUES(?1, 'seed', 'backoff_seed', ?2, 2, 'running', 'backoff', 'transient worker err', 2, ?3, '2026-01-01', '2026-01-01', '2026-01-01')",
+                    rusqlite::params![seed_backoff_tid, sid, research_pid],
+                )?;
+                tx.execute(
+                    "INSERT INTO study_seed_runs(task_id, study_id, segment_seq, options_json, consecutive_failures)
+                     VALUES(?1, ?2, ?3, '{}', 2)",
+                    rusqlite::params![seed_backoff_tid, sid, seg_now],
                 )?;
                 Ok::<_, rusqlite::Error>(())
             })
@@ -2042,6 +2152,11 @@ async fn closed_study_readonly_hard_lock_full_http_rbac_matrix() {
             ),
             (
                 "POST",
+                format!("/api/studies/{sid}/seed-runs/{seed_backoff_tid}/retry"),
+                json!({}),
+            ),
+            (
+                "POST",
                 format!("/api/studies/{sid}/combine-runs"),
                 json!({"factor_set_id": fsid, "combine_config": {"lgbm": {"max_depth": 2}}}),
             ),
@@ -2087,6 +2202,60 @@ async fn closed_study_readonly_hard_lock_full_http_rbac_matrix() {
             }
         }
 
+        // Non-owner research calling factor-sets/{id}/retry or seed-runs/{id}/retry on a closed study must get 403 (RBAC before 409).
+        for retry_path in [
+            format!("/api/studies/{sid}/factor-sets/{fsid}/retry"),
+            format!("/api/studies/{sid}/seed-runs/{seed_backoff_tid}/retry"),
+        ] {
+            let (st_other, err_other) =
+                bearer_body(&router, "POST", &retry_path, &research_other, "", json!({})).await;
+            assert_eq!(
+                st_other, 403,
+                "{target_terminal} non-owner Research POST {retry_path}: {err_other}"
+            );
+        }
+        // Verify seed_backoff_tid was NOT mutated by the rejected retry calls.
+        let (seed_failures, seed_wait, seed_err, seed_upd): (
+            i64,
+            Option<String>,
+            Option<String>,
+            String,
+        ) = manager
+            .db_pool()
+            .read()
+            .query_row(
+                "SELECT sr.consecutive_failures, t.wait_reason, t.error_message, t.updated_at
+                 FROM study_seed_runs sr JOIN tasks t ON t.task_id = sr.task_id
+                 WHERE sr.task_id = ?1",
+                [seed_backoff_tid],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(seed_failures, 2);
+        assert_eq!(seed_wait.as_deref(), Some("backoff"));
+        assert_eq!(seed_err.as_deref(), Some("transient worker err"));
+        assert_eq!(seed_upd, "2026-01-01");
+
+        // Snapshot tasks, task_events, and task_stats BEFORE DELETE /factor-sets/{fsid} to prove zero side effects on 409.
+        let snapshot_delete_tables = || -> ((String, i64, Option<String>, String), i64, i64) {
+            let conn = manager.db_pool().read();
+            let backoff_row: (String, i64, Option<String>, String) = conn
+                .query_row(
+                    "SELECT status, state_version, wait_reason, updated_at FROM tasks WHERE task_id = ?1",
+                    [backoff_tid],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .unwrap();
+            let events_cnt: i64 = conn
+                .query_row("SELECT COUNT(*) FROM task_events", [], |r| r.get(0))
+                .unwrap();
+            let stats_cnt: i64 = conn
+                .query_row("SELECT COUNT(*) FROM task_stats", [], |r| r.get(0))
+                .unwrap();
+            (backoff_row, events_cnt, stats_cnt)
+        };
+        let pre_del_snap = snapshot_delete_tables();
+
         // 2. Admin-only write routes must return 409 Conflict for Admin (and 403 for Research).
         let admin_only_writes = vec![
             (
@@ -2113,6 +2282,11 @@ async fn closed_study_readonly_hard_lock_full_http_rbac_matrix() {
             ),
             (
                 "POST",
+                format!("/api/tasks/{queued_gp_tid}/pause"),
+                json!({"expected_state_version": 1}),
+            ),
+            (
+                "POST",
                 format!("/api/tasks/{paused_tid}/resume"),
                 json!({"expected_state_version": 3}),
             ),
@@ -2120,6 +2294,11 @@ async fn closed_study_readonly_hard_lock_full_http_rbac_matrix() {
                 "POST",
                 format!("/api/tasks/{cid}/retry"),
                 json!({"expected_state_version": 2, "op_id": format!("retry_{target_terminal}")}),
+            ),
+            (
+                "PUT",
+                format!("/api/tasks/{queued_gp_tid}/priority"),
+                json!({"priority": "high", "expected_state_version": 1}),
             ),
         ];
         for (method, path, payload) in &admin_only_writes {
@@ -2130,12 +2309,13 @@ async fn closed_study_readonly_hard_lock_full_http_rbac_matrix() {
                 "{target_terminal} Admin {method} {path}: {err_ad}"
             );
             assert_eq!(err_ad["error"]["code"], "conflict");
-            if path.ends_with("/resume") {
+            if path.ends_with("/pause") || path.ends_with("/resume") || path.ends_with("/priority")
+            {
                 assert!(
                     err_ad["error"]["message"]
                         .as_str()
                         .is_some_and(|m| m.contains("read-only")),
-                    "expected study read-only conflict on resume, got: {err_ad}"
+                    "expected study read-only conflict on {path}, got: {err_ad}"
                 );
             }
 
@@ -2146,6 +2326,32 @@ async fn closed_study_readonly_hard_lock_full_http_rbac_matrix() {
                 "{target_terminal} Research {method} {path}: {err_rs}"
             );
         }
+
+        // DELETE /factor-sets/{fsid} and all rejected task controls must leave tasks/task_events/task_stats untouched!
+        assert_eq!(snapshot_delete_tables(), pre_del_snap);
+        let (q_status, q_prio, q_ver): (String, i64, i64) = manager
+            .db_pool()
+            .read()
+            .query_row(
+                "SELECT status, priority, state_version FROM tasks WHERE task_id = ?1",
+                [queued_gp_tid],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!((q_status.as_str(), q_prio, q_ver), ("queued", 2, 1));
+
+        // Safe cleanup: cancelling a residual non-readonly task on a closed study IS allowed (200 OK).
+        let (st_cancel, cancelled) = bearer_body(
+            &router,
+            "POST",
+            &format!("/api/tasks/{queued_gp_tid}/cancel"),
+            &admin,
+            "",
+            json!({"expected_state_version": 1}),
+        )
+        .await;
+        assert_eq!(st_cancel, 200, "{cancelled}");
+        assert_eq!(cancelled["status"], "cancelled");
 
         // Verify zero DB mutations on the sealed study and its assets.
         let (st, after) = bearer(&router, "GET", &format!("/api/studies/{sid}"), &admin, "").await;
@@ -2237,6 +2443,21 @@ async fn closed_study_readonly_hard_lock_full_http_rbac_matrix() {
             assert!(
                 st == 200 || st == 202,
                 "market-stats on completed study: status={st} body={ms}"
+            );
+
+            // Adjusting priority on a read-only export task of a completed study is NOT blocked.
+            let (st_ro_prio, ro_prio_body) = bearer_body(
+                &router,
+                "PUT",
+                &format!("/api/tasks/{}/priority", base_tid + 1),
+                &admin,
+                "",
+                json!({"priority": "high", "expected_state_version": 1}),
+            )
+            .await;
+            assert_eq!(
+                st_ro_prio, 200,
+                "priority on readonly export task: {ro_prio_body}"
             );
         }
     }

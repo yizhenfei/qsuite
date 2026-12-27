@@ -1039,9 +1039,12 @@ impl TaskManager {
             let (id, study) = resolve(tx)?;
             let task = current(tx, id)?;
             authorize_task(&task, study)?;
-            let version=task.state_version;
-            if expected.is_some_and(|v|v!=version) {
+            let version = task.state_version;
+            if expected.is_some_and(|v| v != version) {
                 return Err(conflict(id));
+            }
+            if matches!(action, Pausing | Queued) {
+                require_active_study_for_task_control_in(tx, &task)?;
             }
             let caps = capabilities_for(task.kind);
             let next = match (task.status, action) {
@@ -1056,19 +1059,7 @@ impl TaskManager {
                     return Ok((updated, snap));
                 }
                 (Running, Pausing) if caps.supports_pause => Pausing,
-                (Paused, Queued) if caps.supports_resume => {
-                    if let Some(study_id) = task.study_id {
-                        let study =
-                            FactorService::resolve_study_in(tx, Some(&study_id.to_string()))?;
-                        if study.status != StudyStatus::Active {
-                            return Err(JobsError::Conflict(format!(
-                                "study {} is {} and read-only",
-                                study.name, study.status
-                            )));
-                        }
-                    }
-                    Queued
-                }
+                (Paused, Queued) if caps.supports_resume => Queued,
                 (Running | Pausing, Cancelling) => Cancelling,
                 (Queued | Paused, Cancelling) => Cancelled,
                 (Cancelled | Cancelling, Cancelling)
@@ -1148,6 +1139,8 @@ impl TaskManager {
         version: i64,
     ) -> Result<TaskRecord> {
         let task=self.db_pool().write_tx(|tx|{
+            let task = current(tx, id)?;
+            require_active_study_for_task_control_in(tx, &task)?;
             if tx.execute("UPDATE tasks SET priority=?1,state_version=state_version+(priority<>?1),updated_at=?2 WHERE task_id=?3 AND state_version=?4 AND status NOT IN ('cancelled','failed','completed','cancelling')",params![priority,now(),id,version])?!=1{return Err(conflict(id))}
             current(tx,id)
         })?;
@@ -1936,6 +1929,42 @@ impl TaskManager {
         self.inner.autoscaler.wake.notify_one();
         Ok((record, snap))
     }
+}
+
+fn is_readonly_study_task_in(tx: &rusqlite::Connection, task: &TaskRecord) -> Result<bool> {
+    if task.kind != TaskKind::FactorEval {
+        return Ok(false);
+    }
+    let is_ro: bool = tx
+        .query_row(
+            "SELECT COALESCE(json_extract(request_json, '$.kind'), '') IN ('score_export','factor_corr','market_stats')
+             FROM factor_eval_tasks WHERE task_id = ?1",
+            [task.task_id],
+            |r| r.get(0),
+        )
+        .optional()?
+        .unwrap_or(false);
+    Ok(is_ro)
+}
+
+fn require_active_study_for_task_control_in(
+    tx: &rusqlite::Connection,
+    task: &TaskRecord,
+) -> Result<()> {
+    let Some(study_id) = task.study_id else {
+        return Ok(());
+    };
+    if is_readonly_study_task_in(tx, task)? {
+        return Ok(());
+    }
+    let study = FactorService::resolve_study_in(tx, Some(&study_id.to_string()))?;
+    if study.status != StudyStatus::Active {
+        return Err(JobsError::Conflict(format!(
+            "study {} is {} and read-only",
+            study.name, study.status
+        )));
+    }
+    Ok(())
 }
 
 fn strip_retry_suffix(name: &str) -> &str {

@@ -771,6 +771,17 @@ impl FactorService {
         self.write_tx(|tx| {
             let study = load_study(tx, Some(rec.study_id))?;
             study::require_writable_segment(&study, rec.segment_seq)?;
+            let owned: bool = tx
+                .prepare_cached(
+                    "SELECT 1 FROM study_factors WHERE study_id = ?1 AND factor_id = ?2",
+                )?
+                .exists(params![rec.study_id, rec.factor_id])?;
+            if !owned {
+                return Err(FactorServiceError::StudyBoundaryViolation(format!(
+                    "factor #{} does not belong to study {}",
+                    rec.factor_id, study.name
+                )));
+            }
             tx.execute(
                 "INSERT INTO factor_combine_segment_models (
                     factor_id, study_id, segment_seq, input_factors_json, extra_factors_json,

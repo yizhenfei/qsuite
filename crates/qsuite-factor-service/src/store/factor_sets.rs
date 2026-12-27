@@ -2970,7 +2970,20 @@ impl FactorService {
         new_slices: &[FactorSetSliceRecord],
     ) -> Result<Vec<FactorSetSliceRecord>> {
         self.write_tx(|db| {
-            let study = load_study(db, Some(study_id))?;
+            let actual_study_id: i64 = db
+                .query_row(
+                    "SELECT study_id FROM study_factor_sets WHERE id = ?1",
+                    [set_id],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .ok_or_else(|| NotFound(format!("set #{set_id}")))?;
+            if actual_study_id != study_id {
+                return Err(StudyBoundaryViolation(format!(
+                    "factor set #{set_id} belongs to study #{actual_study_id}, not study #{study_id}"
+                )));
+            }
+            let study = load_study(db, Some(actual_study_id))?;
             study::require_writable_segment(&study, segment_seq)?;
             let max_existing: Option<i64> = db.query_row(
                 "SELECT MAX(slice_seq) FROM study_factor_set_slices WHERE set_id = ?1",

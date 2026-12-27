@@ -699,45 +699,91 @@ impl JobManager {
         let include_factors =
             role.is_none() || role == Some(qsuite_factor_service::StudySignalRole::Factors);
 
-        let mut segment_eval_task_id = None;
-        let mut model_enqueued = 0usize;
-        if include_models {
-            let pending_lgbm = store
-                .pending_lgbm_evaluations(study.id, holdout_seq)?
-                .1
-                .len();
-            let pending_gru = store
-                .pending_gru_evaluations(study.id, holdout_seq)?
-                .1
-                .len();
-            let pending_models = pending_lgbm + pending_gru;
-            if let Some(tid) = store.enqueue_study_segment_eval(study.id, holdout_seq)? {
-                segment_eval_task_id = Some(tid);
-                model_enqueued = pending_models;
-                self.wake_tasks();
-            }
-        }
-
-        let mut factor_eval_task_ids = Vec::new();
+        let mut prepared_factors = Vec::new();
         if include_factors {
-            let pending_factors = store.pending_accepted_single_factors(study.id, holdout_seq)?;
-            let study_key = study.id.to_string();
-            for factor in pending_factors {
-                let job = self.submit_factor_eval_for_actor(
-                    actor,
-                    &study_key,
+            for factor in store.pending_accepted_single_factors(study.id, holdout_seq)? {
+                prepared_factors.push(self.prepare_factor_eval_submission(
+                    &store,
+                    &study,
                     SubmitFactorEval {
                         factor: factor.id.to_string(),
                         segment_seq: Some(holdout_seq),
                         ..SubmitFactorEval::default()
                     },
-                )?;
-                factor_eval_task_ids.push(job.task_id);
+                )?);
             }
         }
+        self.commit_holdout_eval_submission(
+            actor,
+            study.id,
+            holdout_seq,
+            include_models,
+            &prepared_factors,
+        )
+    }
 
+    fn commit_holdout_eval_submission(
+        &self,
+        actor: &TaskActor,
+        study_id: i64,
+        holdout_seq: i32,
+        include_models: bool,
+        prepared_factors: &[PreparedFactorEval],
+    ) -> Result<HoldoutEvalSubmitResult> {
+        let stamp = timestamp(Utc::now());
+        let (segment_eval_task_id, model_enqueued, factor_eval_task_ids) =
+            self.db_pool().write_tx(|tx| {
+                let current = FactorService::resolve_study_in(tx, Some(&study_id.to_string()))?;
+                if current.status != StudyStatus::Active {
+                    return Err(JobsError::Conflict(format!(
+                        "study {} is {} and read-only",
+                        current.name, current.status
+                    )));
+                }
+                if current.phase_segment_seq(PhaseKind::HoldoutAudit) != Some(holdout_seq)
+                    || current.current_segment_seq != holdout_seq
+                {
+                    return Err(JobsError::Conflict("当前课题阶段已变更".into()));
+                }
+                let mut segment_eval_task_id = None;
+                let mut model_enqueued = 0usize;
+                if include_models
+                    && let Some(tid) =
+                        FactorService::enqueue_study_segment_eval_in(tx, current.id, holdout_seq)?
+                {
+                    let raw_ids: String = tx.query_row(
+                        "SELECT factor_ids_json FROM study_segment_eval_tasks WHERE task_id = ?1",
+                        [tid],
+                        |r| r.get(0),
+                    )?;
+                    let ids: Vec<i64> = serde_json::from_str(&raw_ids)?;
+                    segment_eval_task_id = Some(tid);
+                    model_enqueued = ids.len();
+                }
+                let mut factor_eval_task_ids = Vec::with_capacity(prepared_factors.len());
+                for prep in prepared_factors {
+                    let already_active: bool = tx
+                        .prepare_cached(
+                            "SELECT 1 FROM factor_eval_tasks fe
+                             INNER JOIN tasks tk ON tk.task_id = fe.task_id
+                             WHERE fe.study_id = ?1 AND fe.segment_seq = ?2 AND fe.factor_id = ?3
+                               AND COALESCE(json_extract(fe.request_json, '$.kind'), '') NOT IN ('score_export','factor_corr','market_stats')
+                               AND tk.status IN ('queued','running','pausing','paused','cancelling')",
+                        )?
+                        .exists(params![current.id, holdout_seq, prep.factor_id])?;
+                    if !already_active {
+                        factor_eval_task_ids.push(insert_factor_eval_task_in(
+                            tx, actor, prep, &stamp,
+                        )?);
+                    }
+                }
+                Ok::<_, JobsError>((segment_eval_task_id, model_enqueued, factor_eval_task_ids))
+            })?;
+        if segment_eval_task_id.is_some() || !factor_eval_task_ids.is_empty() {
+            self.wake_tasks();
+        }
         Ok(HoldoutEvalSubmitResult {
-            study_id: study.id,
+            study_id,
             segment_seq: holdout_seq,
             segment_eval_task_id,
             enqueued_count: model_enqueued + factor_eval_task_ids.len(),
@@ -749,10 +795,61 @@ impl JobManager {
         &self,
         actor: &TaskActor,
         target: &str,
-        mut input: SubmitFactorEval,
+        input: SubmitFactorEval,
     ) -> Result<FactorEvalJobRecord> {
         let store = self.factor_service();
         let study = store.resolve_study(Some(target))?;
+        let prep = self.prepare_factor_eval_submission(&store, &study, input)?;
+        self.commit_factor_eval_submission(actor, prep)
+    }
+
+    fn commit_factor_eval_submission(
+        &self,
+        actor: &TaskActor,
+        prep: PreparedFactorEval,
+    ) -> Result<FactorEvalJobRecord> {
+        let stamp = timestamp(Utc::now());
+        let task_id = self.db_pool().write_tx(|tx| {
+            let current = FactorService::resolve_study_in(tx, Some(&prep.study_id.to_string()))?;
+            if current.status != StudyStatus::Active {
+                return Err(JobsError::Conflict(format!(
+                    "study {} is {} and read-only",
+                    current.name, current.status
+                )));
+            }
+            if prep.segment_seq != current.current_segment_seq {
+                return Err(JobsError::Conflict(format!(
+                    "segment {} is frozen or locked; current segment is {}",
+                    prep.segment_seq, current.current_segment_seq
+                )));
+            }
+            insert_factor_eval_task_in(tx, actor, &prep, &stamp)
+        })?;
+        self.wake_tasks();
+        Ok(FactorEvalJobRecord {
+            eval_id: format!("fe_{task_id}"),
+            task_id,
+            mining_arena_id: None,
+            study_id: Some(prep.study_id),
+            factor_id: prep.factor_id,
+            factor_name: prep.factor_name,
+            segment_seq: Some(prep.segment_seq),
+            status: "queued".into(),
+            created_at: stamp,
+            finished_at: None,
+            error: None,
+            eval: None,
+            report: None,
+            ts_report: None,
+        })
+    }
+
+    fn prepare_factor_eval_submission(
+        &self,
+        store: &FactorService,
+        study: &StudyRecord,
+        mut input: SubmitFactorEval,
+    ) -> Result<PreparedFactorEval> {
         if study.status != StudyStatus::Active {
             return Err(JobsError::Conflict(format!(
                 "study {} is {} and read-only",
@@ -860,7 +957,7 @@ impl JobManager {
             }
         } else {
             validate_market_overrides(&study.market, &input.overrides)?;
-            let mut defaults = qsuite_research::segment_template(&study, segment_seq)?;
+            let mut defaults = qsuite_research::segment_template(study, segment_seq)?;
             if let Some(target) = &input.backfill {
                 let source = store.backfill_source(study_id, segment_seq, factor_id, target)?;
                 let invalid = || JobsError::Invalid("invalid archived evaluation settings".into());
@@ -966,50 +1063,13 @@ impl JobManager {
             }
         };
         let request_json = serde_json::to_string(&spec)?;
-        let stamp = timestamp(Utc::now());
-        let task_id = self.db_pool().write_tx(|tx| {
-            let task_id = TaskStore::create_task_with_submitter_in(
-                tx,
-                TaskKind::FactorEval,
-                &format!("单因子评测 · {factor_name}"),
-                Some(study_id),
-                TaskPriority::Normal,
-                None,
-                actor.submitted_by(),
-                &stamp,
-            )?;
-            tx.execute(
-                "INSERT INTO factor_eval_tasks(
-                    task_id, mining_arena_id, study_id, segment_seq, factor_id, target_kind, request_json, created_at, updated_at
-                 ) VALUES (?1, NULL, ?2, ?3, ?4, ?5, ?6, ?7, ?7)",
-                params![
-                    task_id,
-                    study_id,
-                    segment_seq,
-                    factor_id,
-                    target_kind,
-                    request_json,
-                    stamp
-                ],
-            )?;
-            Ok::<_, JobsError>(task_id)
-        })?;
-        self.wake_tasks();
-        Ok(FactorEvalJobRecord {
-            eval_id: format!("fe_{task_id}"),
-            task_id,
-            mining_arena_id: None,
-            study_id: Some(study_id),
+        Ok(PreparedFactorEval {
+            study_id,
+            segment_seq,
             factor_id,
             factor_name,
-            segment_seq: Some(segment_seq),
-            status: "queued".into(),
-            created_at: stamp,
-            finished_at: None,
-            error: None,
-            eval: None,
-            report: None,
-            ts_report: None,
+            target_kind,
+            request_json,
         })
     }
 
@@ -1408,6 +1468,48 @@ fn build_factor_eval_request(
             )))
         }
     }
+}
+
+struct PreparedFactorEval {
+    study_id: i64,
+    segment_seq: i32,
+    factor_id: i64,
+    factor_name: String,
+    target_kind: String,
+    request_json: String,
+}
+
+fn insert_factor_eval_task_in(
+    tx: &rusqlite::Transaction<'_>,
+    actor: &TaskActor,
+    prep: &PreparedFactorEval,
+    stamp: &str,
+) -> Result<i64> {
+    let task_id = TaskStore::create_task_with_submitter_in(
+        tx,
+        TaskKind::FactorEval,
+        &format!("单因子评测 · {}", prep.factor_name),
+        Some(prep.study_id),
+        TaskPriority::Normal,
+        None,
+        actor.submitted_by(),
+        stamp,
+    )?;
+    tx.execute(
+        "INSERT INTO factor_eval_tasks(
+            task_id, mining_arena_id, study_id, segment_seq, factor_id, target_kind, request_json, created_at, updated_at
+         ) VALUES (?1, NULL, ?2, ?3, ?4, ?5, ?6, ?7, ?7)",
+        params![
+            task_id,
+            prep.study_id,
+            prep.segment_seq,
+            prep.factor_id,
+            prep.target_kind,
+            prep.request_json,
+            stamp
+        ],
+    )?;
+    Ok(task_id)
 }
 
 #[cfg(test)]
@@ -1879,5 +1981,311 @@ mod tests {
             matches!(err, JobsError::Conflict(ref msg) if msg.contains("fee_bps")),
             "expected fee_bps backfill conflict, got {err:?}"
         );
+    }
+
+    #[test]
+    fn factor_eval_and_holdout_eval_enqueue_atomically_reject_toctou_seal_and_advance() {
+        use qsuite_factor_service::{
+            CreateStudyInput, HoldoutCombinePolicy, PhaseKind, StudyPhaseBinding,
+            StudySegmentInput, UpdateStudyInput,
+        };
+        use qsuite_storage::{PathSource, StorageLayout};
+        use std::sync::{Arc, Barrier};
+
+        let dir = tempfile::tempdir().unwrap();
+        let layout = StorageLayout::new(dir.path().join("home"), PathSource::Cli);
+        layout.ensure_dirs().unwrap();
+        let mut cfg = crate::JobsConfig::new(layout);
+        cfg.worker.local_enabled = false;
+        let manager = JobManager::new(cfg).unwrap();
+        manager.disable_auto_dispatch();
+        let fstore = manager.factor_service();
+        let segments = [
+            StudySegmentInput {
+                name: "s1".into(),
+                start_date: "2024-01-02".into(),
+                end_date: Some("2024-06-28".into()),
+            },
+            StudySegmentInput {
+                name: "s2".into(),
+                start_date: "2024-07-01".into(),
+                end_date: Some("2024-12-31".into()),
+            },
+        ];
+        let phases = [
+            StudyPhaseBinding {
+                phase_kind: PhaseKind::FactorScreening,
+                segment_seq: 1,
+            },
+            StudyPhaseBinding {
+                phase_kind: PhaseKind::HoldoutAudit,
+                segment_seq: 2,
+            },
+        ];
+        let mk_study = |name: &str| {
+            fstore
+                .create_study(CreateStudyInput {
+                    market: "cn_a",
+                    bar_interval: "1d",
+                    fee_bps: 0.0,
+                    name,
+                    description: "",
+                    universe: "all-stock",
+                    benchmark: "000300.SH",
+                    min_list_days: 0,
+                    neutralize: "none",
+                    exec_price: "open",
+                    segments: &segments,
+                    phases: &phases,
+                    ignore_discovery_watermark: true,
+                    holdout_policy: HoldoutCombinePolicy::RollingContinuation,
+                    set_default: false,
+                })
+                .unwrap()
+        };
+        let attach_expr_and_lgbm = |study_id: i64, expr_id: i64, lgbm_id: i64| {
+            manager
+                .db_pool()
+                .write_tx(|tx| -> Result<()> {
+                    tx.execute(
+                        "INSERT INTO factors(id, market, name, kind, expr_toml, expr_hash, canonical_hash, oriented_canonical_hash, source, created_at, updated_at)
+                         VALUES(?1, 'cn_a', ?2, 'expr', '[steps]\noutput = ''close''', ?3, ?3, ?3, 'manual', '2024-01-01', '2024-01-01')",
+                        rusqlite::params![expr_id, format!("toctou_e_{expr_id}"), format!("toctou_eh_{expr_id}")],
+                    )?;
+                    tx.execute(
+                        "INSERT INTO factors(id, market, name, kind, expr_toml, expr_hash, canonical_hash, oriented_canonical_hash, source, created_at, updated_at)
+                         VALUES(?1, 'cn_a', ?2, 'lgbm', NULL, ?3, NULL, NULL, 'combine', '2024-01-01', '2024-01-01')",
+                        rusqlite::params![lgbm_id, format!("toctou_l_{lgbm_id}"), format!("toctou_lh_{lgbm_id}")],
+                    )?;
+                    for fid in [expr_id, lgbm_id] {
+                        tx.execute(
+                            "INSERT INTO study_factors(study_id, factor_id, status, origin, added_at, updated_at)
+                             VALUES(?1, ?2, 'accepted', 'manual', '2024-01-01', '2024-01-01')",
+                            rusqlite::params![study_id, fid],
+                        )?;
+                    }
+                    Ok(())
+                })
+                .unwrap();
+        };
+        let count_write_tasks = |study_id: i64| -> (i64, i64, i64) {
+            let conn = manager.db_pool().read();
+            let tasks: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM tasks WHERE study_id = ?1",
+                    [study_id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let fe: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM factor_eval_tasks WHERE study_id = ?1",
+                    [study_id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let se: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM study_segment_eval_tasks WHERE study_id = ?1",
+                    [study_id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            (tasks, fe, se)
+        };
+
+        // 1. Deterministic TOCTOU for factor-evals: prepare while active -> advance segment OR void study -> commit fails 409 with zero rows!
+        let s_fe = mk_study("toctou_fe");
+        attach_expr_and_lgbm(s_fe.id, 9101, 9102);
+        let prep_seg1 = manager
+            .prepare_factor_eval_submission(
+                &fstore,
+                &s_fe,
+                SubmitFactorEval {
+                    factor: "9101".into(),
+                    segment_seq: Some(1),
+                    ..SubmitFactorEval::default()
+                },
+            )
+            .unwrap();
+        // Advance study to segment 2 before commit -> Conflict, zero new writes (advance_study auto-enqueues only the model SegmentEval).
+        fstore.advance_study(&s_fe.id.to_string()).unwrap();
+        let before_fe_commit = count_write_tasks(s_fe.id);
+        let err_adv = manager
+            .commit_factor_eval_submission(&TaskActor::Admin, prep_seg1)
+            .unwrap_err();
+        assert!(matches!(err_adv, JobsError::Conflict(_)), "{err_adv}");
+        assert_eq!(count_write_tasks(s_fe.id), before_fe_commit);
+
+        // Prepare on seg 2 while active, then seal study to Completed before commit -> Conflict, zero new writes.
+        let s_fe_seg2 = fstore.resolve_study(Some(&s_fe.id.to_string())).unwrap();
+        let prep_seg2 = manager
+            .prepare_factor_eval_submission(
+                &fstore,
+                &s_fe_seg2,
+                SubmitFactorEval {
+                    factor: "9101".into(),
+                    segment_seq: Some(2),
+                    ..SubmitFactorEval::default()
+                },
+            )
+            .unwrap();
+        fstore
+            .update_study(
+                &s_fe.id.to_string(),
+                UpdateStudyInput {
+                    status: Some(StudyStatus::Completed),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let err_seal = manager
+            .commit_factor_eval_submission(&TaskActor::Admin, prep_seg2)
+            .unwrap_err();
+        assert!(matches!(err_seal, JobsError::Conflict(_)), "{err_seal}");
+        assert_eq!(count_write_tasks(s_fe.id), before_fe_commit);
+
+        // 2. Deterministic TOCTOU + happy path + dedup for holdout-evals.
+        let s_ho = mk_study("toctou_holdout");
+        fstore.advance_study(&s_ho.id.to_string()).unwrap();
+        attach_expr_and_lgbm(s_ho.id, 9103, 9104);
+        let s_ho_seg2 = fstore.resolve_study(Some(&s_ho.id.to_string())).unwrap();
+        let prep_ho = manager
+            .prepare_factor_eval_submission(
+                &fstore,
+                &s_ho_seg2,
+                SubmitFactorEval {
+                    factor: "9103".into(),
+                    segment_seq: Some(2),
+                    ..SubmitFactorEval::default()
+                },
+            )
+            .unwrap();
+        // Wrong holdout_seq inside commit_holdout_eval_submission -> Conflict ("当前课题阶段已变更").
+        let err_phase = manager
+            .commit_holdout_eval_submission(&TaskActor::Admin, s_ho.id, 1, true, &[prep_ho])
+            .unwrap_err();
+        assert!(matches!(err_phase, JobsError::Conflict(_)), "{err_phase}");
+        assert_eq!(count_write_tasks(s_ho.id), (0, 0, 0));
+
+        // Happy path via submit_holdout_evals_for_actor enqueues both model segment_eval + single factor eval.
+        let ok_ho = manager
+            .submit_holdout_evals_for_actor(&TaskActor::Admin, &s_ho.id.to_string(), None)
+            .unwrap();
+        assert!(ok_ho.segment_eval_task_id.is_some());
+        assert_eq!(ok_ho.factor_eval_task_ids.len(), 1);
+        assert_eq!(ok_ho.enqueued_count, 2);
+        assert_eq!(count_write_tasks(s_ho.id), (2, 1, 1));
+        // Second call deduplicates active factor eval inside the write_tx (no duplicate factor_eval_tasks row).
+        let dedup_ho = manager
+            .submit_holdout_evals_for_actor(&TaskActor::Admin, &s_ho.id.to_string(), None)
+            .unwrap();
+        assert!(dedup_ho.factor_eval_task_ids.is_empty());
+        assert_eq!(count_write_tasks(s_ho.id), (2, 1, 1));
+
+        // Now prepare another holdout study, seal it to Completed BEFORE commit_holdout_eval_submission -> 409 & zero rows!
+        let s_ho_closed = mk_study("toctou_holdout_closed");
+        fstore.advance_study(&s_ho_closed.id.to_string()).unwrap();
+        attach_expr_and_lgbm(s_ho_closed.id, 9105, 9106);
+        let s_hc_seg2 = fstore
+            .resolve_study(Some(&s_ho_closed.id.to_string()))
+            .unwrap();
+        let prep_hc = manager
+            .prepare_factor_eval_submission(
+                &fstore,
+                &s_hc_seg2,
+                SubmitFactorEval {
+                    factor: "9105".into(),
+                    segment_seq: Some(2),
+                    ..SubmitFactorEval::default()
+                },
+            )
+            .unwrap();
+        fstore
+            .update_study(
+                &s_ho_closed.id.to_string(),
+                UpdateStudyInput {
+                    status: Some(StudyStatus::Completed),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let err_hc = manager
+            .commit_holdout_eval_submission(&TaskActor::Admin, s_ho_closed.id, 2, true, &[prep_hc])
+            .unwrap_err();
+        assert!(matches!(err_hc, JobsError::Conflict(_)), "{err_hc}");
+        assert_eq!(count_write_tasks(s_ho_closed.id), (0, 0, 0));
+
+        // 3. Multi-threaded race: concurrent seal vs submit_factor_eval_for_actor + submit_holdout_evals_for_actor.
+        // After sealing completes, ZERO active ('queued'/'running') tasks may survive for the closed study.
+        for round in 0..4 {
+            let s_race = mk_study(&format!("toctou_race_{round}"));
+            let expr_id = 9200 + round * 2;
+            let lgbm_id = expr_id + 1;
+            attach_expr_and_lgbm(s_race.id, expr_id, lgbm_id);
+            fstore.advance_study(&s_race.id.to_string()).unwrap();
+            let barrier = Arc::new(Barrier::new(3));
+            let sid_str = s_race.id.to_string();
+            let t_seal = {
+                let m = manager.clone();
+                let b = barrier.clone();
+                let target = sid_str.clone();
+                std::thread::spawn(move || {
+                    b.wait();
+                    m.factor_service()
+                        .update_study(
+                            &target,
+                            UpdateStudyInput {
+                                status: Some(StudyStatus::Completed),
+                                ..Default::default()
+                            },
+                        )
+                        .unwrap();
+                })
+            };
+            let t_fe = {
+                let m = manager.clone();
+                let b = barrier.clone();
+                let target = sid_str.clone();
+                std::thread::spawn(move || {
+                    b.wait();
+                    let _ = m.submit_factor_eval_for_actor(
+                        &TaskActor::Admin,
+                        &target,
+                        SubmitFactorEval {
+                            factor: expr_id.to_string(),
+                            segment_seq: Some(2),
+                            ..SubmitFactorEval::default()
+                        },
+                    );
+                })
+            };
+            let t_ho = {
+                let m = manager.clone();
+                let b = barrier.clone();
+                let target = sid_str.clone();
+                std::thread::spawn(move || {
+                    b.wait();
+                    let _ = m.submit_holdout_evals_for_actor(&TaskActor::Admin, &target, None);
+                })
+            };
+            t_seal.join().unwrap();
+            t_fe.join().unwrap();
+            t_ho.join().unwrap();
+            let surviving_active: i64 = manager
+                .db_pool()
+                .read()
+                .query_row(
+                    "SELECT COUNT(*) FROM tasks
+                     WHERE study_id = ?1 AND status IN ('queued','running','pausing','paused','cancelling')",
+                    [s_race.id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(
+                surviving_active, 0,
+                "round {round}: sealed study must have zero surviving active tasks"
+            );
+        }
     }
 }

@@ -1268,6 +1268,14 @@ impl FactorService {
         self.write_tx(|tx| enqueue_segment_eval_in(tx, study_id, segment_seq))
     }
 
+    pub fn enqueue_study_segment_eval_in(
+        tx: &Transaction<'_>,
+        study_id: i64,
+        segment_seq: i32,
+    ) -> Result<Option<i64>> {
+        enqueue_segment_eval_in(tx, study_id, segment_seq)
+    }
+
     pub fn pending_accepted_single_factors(
         &self,
         study_id: i64,
@@ -1323,6 +1331,8 @@ pub(crate) fn enqueue_segment_eval_in(
     study_id: i64,
     segment_seq: i32,
 ) -> Result<Option<i64>> {
+    let study = load_study(tx, Some(study_id))?;
+    study::require_writable_segment(&study, segment_seq)?;
     let existing: Option<i64> = tx
         .query_row(
             "SELECT se.task_id FROM study_segment_eval_tasks se

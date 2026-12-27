@@ -17430,3 +17430,217 @@ fn closed_study_readonly_hard_lock_and_export_preservation() {
         ));
     }
 }
+
+#[test]
+fn cross_study_segment_write_backs_and_enqueue_reject_foreign_or_closed_study() {
+    let f = Fixture::empty();
+    let s = &f.store;
+    let db = rusqlite::Connection::open(f.dir.join("factors.db")).unwrap();
+    let segments = [
+        StudySegmentInput {
+            name: "s1".into(),
+            start_date: "2024-01-02".into(),
+            end_date: Some("2024-06-28".into()),
+        },
+        StudySegmentInput {
+            name: "s2".into(),
+            start_date: "2024-07-01".into(),
+            end_date: Some("2024-12-31".into()),
+        },
+    ];
+    let phases = [
+        binding(PhaseKind::FactorScreening, 1),
+        binding(PhaseKind::FactorCombine, 1),
+        binding(PhaseKind::StrategyBacktest, 1),
+        binding(PhaseKind::HoldoutAudit, 2),
+    ];
+    let mk_study = |name: &str| {
+        s.create_study(CreateStudyInput {
+            market: "cn_a",
+            bar_interval: "1d",
+            fee_bps: 0.0,
+            name,
+            description: "",
+            universe: "all-stock",
+            benchmark: "000300.SH",
+            min_list_days: 60,
+            neutralize: "sector",
+            exec_price: "open",
+            set_default: false,
+            ignore_discovery_watermark: true,
+            holdout_policy: HoldoutCombinePolicy::RollingContinuation,
+            segments: &segments,
+            phases: &phases,
+        })
+        .unwrap()
+    };
+    let active = mk_study("cross_active");
+    let closed = mk_study("cross_closed");
+
+    // Factors owned ONLY by `closed`, NOT attached to `active`.
+    let f_closed_1 = s
+        .test_create_factor_in_study(
+            closed.id,
+            CreateFactorInput {
+                name: Some("closed_only_f1"),
+                ..expr_input("[steps]\noutput = 'close'")
+            },
+        )
+        .unwrap();
+    let f_closed_2 = s
+        .test_create_factor_in_study(
+            closed.id,
+            CreateFactorInput {
+                name: Some("closed_only_f2"),
+                ..expr_input("[steps]\noutput = 'open'")
+            },
+        )
+        .unwrap();
+    for fid in [f_closed_1.id, f_closed_2.id] {
+        db.execute(
+            "UPDATE study_factors SET status='accepted' WHERE study_id=?1 AND factor_id=?2",
+            rusqlite::params![closed.id, fid],
+        )
+        .unwrap();
+    }
+    let fs_closed = s
+        .create_study_factor_set(
+            Some(&closed.id.to_string()),
+            &CreateStudyFactorSetInput {
+                name: "closed_rolling_fs".into(),
+                description: None,
+                source_kind: FactorSetSourceKind::Manual,
+                source_model_id: None,
+                spec: FactorSetFilterSpec::default(),
+                factor_ids: Some(vec![f_closed_1.id, f_closed_2.id]),
+                tags: vec![],
+            },
+        )
+        .unwrap()
+        .set;
+    s.advance_study(&closed.id.to_string()).unwrap();
+    s.update_study(
+        &closed.id.to_string(),
+        UpdateStudyInput {
+            status: Some(StudyStatus::Completed),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let fs_updated_before: String = db
+        .query_row(
+            "SELECT updated_at FROM study_factor_sets WHERE id = ?1",
+            [fs_closed.id],
+            |r| r.get(0),
+        )
+        .unwrap();
+
+    // 1. Cross-study append_rolling_factor_set_slices: active study_id + closed study's set_id -> StudyBoundaryViolation, zero mutation.
+    let slice = FactorSetSliceRecord {
+        set_id: fs_closed.id,
+        segment_seq: active.current_segment_seq,
+        slice_seq: 0,
+        window_start: "2024-01-02".into(),
+        window_end: "2024-06-01".into(),
+        effective_date: "2024-06-03".into(),
+        eval_config_hash: "h_hijack".into(),
+        factor_ids: vec![f_closed_1.id],
+        field_group_counts: std::collections::BTreeMap::new(),
+        quota_shortfalls: Vec::new(),
+        replaced_count: 0,
+        jaccard_prev: None,
+        created_at: String::new(),
+    };
+    assert!(matches!(
+        s.append_rolling_factor_set_slices(
+            active.id,
+            fs_closed.id,
+            active.current_segment_seq,
+            std::slice::from_ref(&slice),
+        ),
+        Err(FactorServiceError::StudyBoundaryViolation(_))
+    ));
+    // Missing factor set returns NotFound.
+    assert!(matches!(
+        s.append_rolling_factor_set_slices(
+            active.id,
+            999_999,
+            active.current_segment_seq,
+            &[slice]
+        ),
+        Err(FactorServiceError::NotFound(_))
+    ));
+    let slice_count: i64 = db
+        .query_row(
+            "SELECT COUNT(*) FROM study_factor_set_slices WHERE set_id = ?1",
+            [fs_closed.id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let fs_updated_after: String = db
+        .query_row(
+            "SELECT updated_at FROM study_factor_sets WHERE id = ?1",
+            [fs_closed.id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(slice_count, 0);
+    assert_eq!(fs_updated_after, fs_updated_before);
+
+    // 2. Cross-study save_segment_combine_model & save_segment_gru_model: active study_id + factor owned only by closed study -> StudyBoundaryViolation, zero rows.
+    let seg_sha = "e".repeat(64);
+    assert!(matches!(
+        s.save_segment_combine_model(&SegmentCombineModelRecord {
+            factor_id: f_closed_1.id,
+            study_id: active.id,
+            segment_seq: active.current_segment_seq,
+            input_factors: vec![],
+            extra_factors: vec![],
+            model_blob_sha256: seg_sha.clone(),
+            folds: vec![],
+            oos_predicted_cells: 1,
+            created_at: String::new(),
+        }),
+        Err(FactorServiceError::StudyBoundaryViolation(_))
+    ));
+    assert!(matches!(
+        s.save_segment_gru_model(&SegmentGruModelRecord {
+            factor_id: f_closed_1.id,
+            study_id: active.id,
+            segment_seq: active.current_segment_seq,
+            extra_factors: vec![],
+            model_blob_sha256: seg_sha,
+            folds: vec![],
+            oos_predicted_cells: 1,
+            created_at: String::new(),
+        }),
+        Err(FactorServiceError::StudyBoundaryViolation(_))
+    ));
+    let seg_combine_rows: i64 = db
+        .query_row(
+            "SELECT COUNT(*) FROM factor_combine_segment_models WHERE factor_id = ?1",
+            [f_closed_1.id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let seg_gru_rows: i64 = db
+        .query_row(
+            "SELECT COUNT(*) FROM factor_gru_segment_models WHERE factor_id = ?1",
+            [f_closed_1.id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(seg_combine_rows, 0);
+    assert_eq!(seg_gru_rows, 0);
+
+    // 3. enqueue_study_segment_eval rejects closed study & non-current segment inside write_tx.
+    assert!(matches!(
+        s.enqueue_study_segment_eval(closed.id, 2),
+        Err(FactorServiceError::StudyBoundaryViolation(_))
+    ));
+    assert!(matches!(
+        s.enqueue_study_segment_eval(active.id, 2),
+        Err(FactorServiceError::StudyBoundaryViolation(_))
+    ));
+}

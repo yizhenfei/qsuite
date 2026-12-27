@@ -1,6 +1,6 @@
 use super::*;
 use crate::cluster::WorkloadId;
-use qsuite_factor_service::{CreateStudyFactorSetInput, FactorSetStatus, StudyFactorSetDetail};
+use qsuite_factor_service::{CreateStudyFactorSetInput, StudyFactorSetDetail};
 use qsuite_research::FactorResearchExt;
 use qsuite_storage::tasks::TaskStatus;
 use rusqlite::OptionalExtension;
@@ -83,22 +83,63 @@ impl TaskManager {
                         Some(cancelled.task_id),
                     ));
                 }
-                let set = m
-                    .factor_service()
-                    .get_study_factor_set(Some(&target), set_id)?
-                    .set;
-                let target = set.study_id.to_string();
-                if matches!(
-                    set.status,
-                    FactorSetStatus::Queued | FactorSetStatus::Running
-                ) && let Some(id) = set.build_task_id
-                {
-                    m.cancel_for_actor(
+                let (study_id, active_task_id) = {
+                    let conn = m.db_pool().read();
+                    let study = FactorService::resolve_study_in(&conn, Some(&target))?;
+                    if study.status != StudyStatus::Active {
+                        return Err(JobsError::Conflict(format!(
+                            "study {} is {} and read-only",
+                            study.name, study.status
+                        )));
+                    }
+                    if !qsuite_factor_service::is_editable_study(&study) {
+                        return Err(JobsError::Conflict(
+                            "factor sets are read-only in this study phase".into(),
+                        ));
+                    }
+                    let exists: Option<i64> = conn
+                        .query_row(
+                            "SELECT id FROM study_factor_sets WHERE id=?1 AND study_id=?2",
+                            rusqlite::params![set_id, study.id],
+                            |r| r.get(0),
+                        )
+                        .optional()?;
+                    if exists.is_none() {
+                        return Err(JobsError::NotFound("study factor set"));
+                    }
+                    let task_id: Option<i64> = conn
+                        .query_row(
+                            "SELECT fst.task_id
+                             FROM study_factor_set_tasks fst
+                             INNER JOIN tasks t ON t.task_id = fst.task_id
+                             WHERE fst.set_id=?1 AND fst.study_id=?2
+                               AND t.status IN ('queued','running','pausing','paused')
+                             ORDER BY fst.task_id DESC LIMIT 1",
+                            rusqlite::params![set_id, study.id],
+                            |r| r.get(0),
+                        )
+                        .optional()?;
+                    (study.id, task_id)
+                };
+                let target = study_id.to_string();
+                if let Some(id) = active_task_id {
+                    m.cancel_resolved_for_actor(
                         &actor,
-                        id,
                         None,
                         Some(qsuite_storage::tasks::TaskKind::FactorSet),
-                        Some(set.study_id),
+                        |tx| {
+                            let study =
+                                FactorService::resolve_study_in(tx, Some(&study_id.to_string()))?;
+                            if study.status != StudyStatus::Active
+                                || !qsuite_factor_service::is_editable_study(&study)
+                            {
+                                return Err(JobsError::Conflict(format!(
+                                    "study {} is {} and read-only",
+                                    study.name, study.status
+                                )));
+                            }
+                            Ok((id, Some(study.id)))
+                        },
                     )?;
                     Ok((target, Some(id)))
                 } else {
@@ -166,15 +207,10 @@ impl TaskManager {
         let actor = actor.clone();
         self.blocking(move |m| {
             let store = m.factor_service();
-            let (study_id, id, wake_backoff) = m.db_pool().write_tx(|tx| {
-                let study = FactorService::resolve_study_in(tx, Some(&target))?;
-                if study.status != StudyStatus::Active {
-                    return Err(JobsError::Conflict(format!(
-                        "study {} is {} and read-only",
-                        study.name, study.status
-                    )));
-                }
-                let exists: Option<i64> = tx
+            let (study_id, id, wake_backoff) = {
+                let conn = m.db_pool().read();
+                let study = FactorService::resolve_study_in(&conn, Some(&target))?;
+                let exists: Option<i64> = conn
                     .query_row(
                         "SELECT id FROM study_factor_sets WHERE id=?1 AND study_id=?2",
                         rusqlite::params![set_id, study.id],
@@ -184,30 +220,49 @@ impl TaskManager {
                 if exists.is_none() {
                     return Err(JobsError::NotFound("study factor set"));
                 }
-                let task_id: Option<i64> = tx.query_row(
+                let task_id: Option<i64> = conn.query_row(
                     "SELECT max(task_id) FROM study_factor_set_tasks WHERE set_id=?1 AND study_id=?2",
                     rusqlite::params![set_id, study.id],
                     |r| r.get(0),
                 )?;
                 let id = task_id
                     .ok_or_else(|| JobsError::Conflict("factor set has no build task".into()))?;
-                let task = qsuite_storage::tasks::TaskStore::get_task_in(tx, id)?
+                let task = conn
+                    .query_row(
+                        "SELECT * FROM tasks WHERE task_id=?1",
+                        [id],
+                        qsuite_storage::tasks::TaskRecord::from_row,
+                    )
+                    .optional()?
                     .ok_or(JobsError::NotFound("task"))?;
                 if !actor.can_cancel_task(task.kind, task.submitted_by.as_deref()) {
                     return Err(JobsError::Forbidden(
                         "not authorized to retry this factor set build".into(),
                     ));
                 }
+                if study.status != StudyStatus::Active {
+                    return Err(JobsError::Conflict(format!(
+                        "study {} is {} and read-only",
+                        study.name, study.status
+                    )));
+                }
+                if !qsuite_factor_service::is_editable_study(&study) {
+                    return Err(JobsError::Conflict(
+                        "factor sets are read-only in this study phase".into(),
+                    ));
+                }
                 match task.status {
                     TaskStatus::Running if task.wait_reason.as_deref() == Some("backoff") => {
-                        Ok::<_, JobsError>((study.id, id, true))
+                        (study.id, id, true)
                     }
-                    TaskStatus::Failed | TaskStatus::Cancelled => Ok((study.id, id, false)),
-                    _ => Err(JobsError::Conflict(
-                        "factor set build cannot be retried".into(),
-                    )),
+                    TaskStatus::Failed | TaskStatus::Cancelled => (study.id, id, false),
+                    _ => {
+                        return Err(JobsError::Conflict(
+                            "factor set build cannot be retried".into(),
+                        ));
+                    }
                 }
-            })?;
+            };
             if wake_backoff {
                 m.notify_retry(id);
             } else {
