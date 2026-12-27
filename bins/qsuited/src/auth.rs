@@ -1123,6 +1123,63 @@ mod tests {
         PerAction(&'static [(&'static str, RoleAccess)]),
     }
 
+    fn skip_rust_char_literal(src: &str, i: usize) -> Option<usize> {
+        let bytes = src.as_bytes();
+        if bytes.get(i) != Some(&b'\'') {
+            return None;
+        }
+        let rest = &src[i + 1..];
+        let mut chars = rest.chars();
+        let first = chars.next()?;
+        if first == '\'' || first == '\n' || first == '\r' {
+            return None;
+        }
+        if first == '\\' {
+            let esc = chars.next()?;
+            let mut end = i + 1 + 1 + esc.len_utf8();
+            if esc == 'x' {
+                end += 2;
+            } else if esc == 'u' && bytes.get(end) == Some(&b'{') {
+                while end < bytes.len() && bytes[end] != b'}' {
+                    end += 1;
+                }
+                if bytes.get(end) == Some(&b'}') {
+                    end += 1;
+                }
+            }
+            if bytes.get(end) == Some(&b'\'') {
+                return Some(end + 1);
+            }
+            return None;
+        }
+        let end = i + 1 + first.len_utf8();
+        if bytes.get(end) == Some(&b'\'') {
+            Some(end + 1)
+        } else {
+            None
+        }
+    }
+
+    fn skip_rust_string_literal(src: &str, i: usize) -> usize {
+        let bytes = src.as_bytes();
+        let mut pos = i + 1;
+        while pos < bytes.len() {
+            if bytes[pos] == b'\\' {
+                pos += 1;
+                if pos < bytes.len() {
+                    pos += src[pos..].chars().next().map_or(1, char::len_utf8);
+                }
+                continue;
+            }
+            if bytes[pos] == b'"' {
+                pos += 1;
+                break;
+            }
+            pos += src[pos..].chars().next().map_or(1, char::len_utf8);
+        }
+        pos
+    }
+
     fn strip_rust_comments_and_tests(src: &str) -> String {
         let src = src.split("#[cfg(test)]").next().unwrap_or(src);
         let bytes = src.as_bytes();
@@ -1154,19 +1211,13 @@ mod tests {
             }
             if bytes[i] == b'"' {
                 let start = i;
-                i += 1;
-                while i < bytes.len() {
-                    if bytes[i] == b'\\' {
-                        i += 2;
-                        continue;
-                    }
-                    if bytes[i] == b'"' {
-                        i += 1;
-                        break;
-                    }
-                    i += 1;
-                }
+                i = skip_rust_string_literal(src, i);
                 out.push_str(&src[start..i]);
+                continue;
+            }
+            if let Some(end) = skip_rust_char_literal(src, i) {
+                out.push_str(&src[i..end]);
+                i = end;
                 continue;
             }
             let ch = src[i..].chars().next().unwrap();
@@ -1182,18 +1233,11 @@ mod tests {
         let mut i = 0;
         while i < bytes.len() {
             if bytes[i] == b'"' {
-                i += 1;
-                while i < bytes.len() {
-                    if bytes[i] == b'\\' {
-                        i += 2;
-                        continue;
-                    }
-                    if bytes[i] == b'"' {
-                        i += 1;
-                        break;
-                    }
-                    i += 1;
-                }
+                i = skip_rust_string_literal(src, i);
+                continue;
+            }
+            if let Some(end) = skip_rust_char_literal(src, i) {
+                i = end;
                 continue;
             }
             if src[i..].starts_with(".route") {
@@ -1217,7 +1261,7 @@ mod tests {
                     let path_start = j + 1;
                     let mut path_end = path_start;
                     while path_end < bytes.len() && bytes[path_end] != b'"' {
-                        path_end += 1;
+                        path_end += src[path_end..].chars().next().map_or(1, char::len_utf8);
                     }
                     let route_path = src[path_start..path_end].to_owned();
                     let mut k = path_end + 1;
@@ -1234,18 +1278,11 @@ mod tests {
                     let mut depth = 1usize;
                     while k < bytes.len() && depth > 0 {
                         if bytes[k] == b'"' {
-                            k += 1;
-                            while k < bytes.len() {
-                                if bytes[k] == b'\\' {
-                                    k += 2;
-                                    continue;
-                                }
-                                if bytes[k] == b'"' {
-                                    k += 1;
-                                    break;
-                                }
-                                k += 1;
-                            }
+                            k = skip_rust_string_literal(src, k);
+                            continue;
+                        }
+                        if let Some(end) = skip_rust_char_literal(src, k) {
+                            k = end;
                             continue;
                         }
                         if bytes[k] == b'(' {
@@ -1254,7 +1291,7 @@ mod tests {
                             depth -= 1;
                         }
                         if depth > 0 {
-                            k += 1;
+                            k += src[k..].chars().next().map_or(1, char::len_utf8);
                         }
                     }
                     assert_eq!(depth, 0, "unclosed .route() for {route_path}");
@@ -1271,7 +1308,7 @@ mod tests {
                     continue;
                 }
             }
-            i += 1;
+            i += src[i..].chars().next().map_or(1, char::len_utf8);
         }
         routes
     }
@@ -1283,18 +1320,11 @@ mod tests {
         let mut i = 0;
         while i < bytes.len() {
             if bytes[i] == b'"' {
-                i += 1;
-                while i < bytes.len() {
-                    if bytes[i] == b'\\' {
-                        i += 2;
-                        continue;
-                    }
-                    if bytes[i] == b'"' {
-                        i += 1;
-                        break;
-                    }
-                    i += 1;
-                }
+                i = skip_rust_string_literal(expr, i);
+                continue;
+            }
+            if let Some(end) = skip_rust_char_literal(expr, i) {
+                i = end;
                 continue;
             }
             if bytes[i] == b'(' {
@@ -1332,7 +1362,7 @@ mod tests {
                 }
                 continue;
             }
-            i += 1;
+            i += expr[i..].chars().next().map_or(1, char::len_utf8);
         }
         methods
     }

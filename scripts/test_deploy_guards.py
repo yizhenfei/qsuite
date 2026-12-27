@@ -2154,14 +2154,17 @@ git() {
 
         # Spot-check CLI entrypoint `format-current-release` on critical multi-word / paren / CJK / >256-char cases
         spot_ids = {
-            "posix_multi_word_filename_line",
+            "posix_multiword_filename_line",
             "posix_space_inner_paren_ext_query_line",
-            "posix_cjk_attached_file_line",
+            "posix_zh_dir_space_ext_line",
             "posix_deep_path_over_256_chars",
+            "posix_deep_path_body_over_256_chars",
         }
+        matched_spot_ids: set[str] = set()
         for case in cases:
             if case["id"] not in spot_ids:
                 continue
+            matched_spot_ids.add(case["id"])
             with self.subTest(cli_case=case["id"]):
                 res = self.run_helper(
                     "format-current-release",
@@ -2177,6 +2180,7 @@ git() {
                 self.assertEqual(out, case["expected"])
                 for tok in case.get("forbidden", []):
                     self.assertNotIn(tok, out)
+        self.assertEqual(matched_spot_ids, spot_ids)
 
     def test_abnormal_prev_markers_preserve_ledger_rollback_chain_and_skip_backup_prune(self) -> None:
         """Full matrix: truncated/non-hex/missing .last_deployed_sha and corrupt/empty /api/health
@@ -2194,6 +2198,14 @@ git() {
         prune_fn_end = "\nupdate_remote_release_progress() {"
         self.assertIn(prune_fn_start, src)
         prune_fn_src = prune_fn_start + src.split(prune_fn_start, 1)[1].split(prune_fn_end, 1)[0]
+
+        host_prune_fn_start = "prune_remote_host_docker_artifacts() {\n"
+        host_prune_fn_end = "\ninstall_local_cli() {"
+        self.assertIn(host_prune_fn_start, src)
+        host_prune_fn_src = (
+            host_prune_fn_start
+            + src.split(host_prune_fn_start, 1)[1].split(host_prune_fn_end, 1)[0]
+        )
 
         sha_a = "a" * 64
         sha_b = "b" * 64
@@ -2256,12 +2268,15 @@ git() {
                         bk_old.write_bytes(b"older-backup")
 
                         ssh_calls_log = tmp_path / "ssh-calls.log"
+                        docker_calls_log = tmp_path / "docker-calls.log"
                         harness = f"""set -euo pipefail
 HELPER={json.dumps(str(SCRIPTS / "deploy_prod_helper.py"))}
 TMP_DIR={json.dumps(str(tmp_path))}
 DEPLOY_COMPOSE_DIR={json.dumps(str(tmp_path))}
 DEPLOY_PRE_RELEASE_BACKUP_KEEP=1
 DEPLOY_SSH_TARGET=fake-host
+MASTER_REPO=qsuite
+WORKER_REPO=qsuite-worker
 SSH_OPTS=()
 BUILD_SHA={json.dumps(sha_c[:12])}
 TARGET_SHA={json.dumps(sha_c)}
@@ -2270,9 +2285,12 @@ HAS_MIGRATION=0
 BACKUP_PATH=""
 log() {{ printf 'LOG: %s\\n' "$*"; }}
 ssh() {{ printf '%s\\n' "$*" >> {json.dumps(str(ssh_calls_log))}; return 0; }}
+docker() {{ printf '%s\\n' "$*" >> {json.dumps(str(docker_calls_log))}; return 0; }}
 {prune_fn_src}
+{host_prune_fn_src}
 {parse_block}
 prune_remote_pre_release_backups
+prune_remote_host_docker_artifacts
 printf 'OUT_RELIABLE=%s\\n' "${{PREV_HEALTHY_RELIABLE}}"
 printf 'OUT_PREV_SHORT=%s\\n' "${{PREV_HEALTHY_SHORT}}"
 printf 'OUT_PREV_SHA=%s\\n' "${{PREV_HEALTHY_SHA}}"
@@ -2290,8 +2308,10 @@ printf 'OUT_BACKUP=%s\\n' "${{BACKUP_PATH}}"
                         )
                         self.assertEqual(proc.returncode, 0, proc.stderr)
                         self.assertIn("Fail-Closed 跳过旧 pre-release-*.db 热备清理", proc.stdout)
-                        # Intercept stub MUST NEVER be called (fail-closed before SSH) and all files stay intact
+                        self.assertIn("Fail-Closed 跳过全部宿主机 Docker 镜像与缓存清理", proc.stdout)
+                        # Intercept stubs MUST NEVER be called (0 backup-prune calls AND 0 host image-prune calls)
                         self.assertFalse(ssh_calls_log.exists())
+                        self.assertFalse(docker_calls_log.exists())
                         self.assertTrue(bk_keep.exists())
                         self.assertTrue(bk_old.exists())
 

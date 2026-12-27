@@ -538,5 +538,11 @@
     "input": "check /data/qsuite/level01/level02/level03/level04/level05/level06/level07/level08/level09/level10/level11/level12/level13/level14/level15/level16/level17/level18/level19/level20/level21/level22/level23/level24/level25/my dir (FAKE 2)/batch FAKE.db?mode=ro:42 进度 8/12",
     "expected": "check <path> 进度 8/12",
     "forbidden": ["level01", "level25", "my dir", "FAKE", "mode=ro", ":42"]
+  },
+  {
+    "id": "posix_deep_path_body_over_256_chars",
+    "input": "check /data/qsuite/level01/level02/level03/level04/level05/level06/level07/level08/level09/level10/level11/level12/level13/level14/level15/level16/level17/level18/level19/level20/level21/level22/level23/level24/level25/level26/level27/level28/level29/level30/level31/level32/my dir (FAKE 2)/batch FAKE.db 阶段 9/12",
+    "expected": "check <path> 阶段 9/12",
+    "forbidden": ["level01", "level32", "my dir", "FAKE", ".db"]
   }
 ]

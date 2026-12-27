@@ -769,6 +769,7 @@ async fn releases_shared_path_redaction_vectors_across_roles() {
     let router = build_router_with_auth(manager, dir.path().join("web"), auth);
 
     let tokens = ["vec-ro", "vec-res", "vec-adm"];
+    let mut all_roles_checked: usize = 0;
     for (idx, case) in cases.iter().enumerate() {
         let id = case["id"].as_str().unwrap();
         let input = case["input"].as_str().unwrap();
@@ -789,16 +790,18 @@ async fn releases_shared_path_redaction_vectors_across_roles() {
         )
         .unwrap();
 
-        // Rotate roles across all 90 vectors, and check ALL 3 roles on the headline multi-word /
+        // Rotate roles across all vectors, and check ALL 3 roles on the headline multi-word /
         // paren / CJK / deep-path cases.
         let role_slice: &[&str] = if matches!(
             id,
-            "posix_multi_word_filename_line"
+            "posix_multiword_filename_line"
                 | "posix_space_inner_paren_ext_query_line"
-                | "posix_cjk_attached_file_line"
+                | "posix_zh_dir_space_ext_line"
                 | "posix_deep_path_over_256_chars"
+                | "posix_deep_path_body_over_256_chars"
                 | "mixed_path_and_auth_basic"
         ) {
+            all_roles_checked += 1;
             &tokens
         } else {
             &tokens[idx % 3..idx % 3 + 1]
@@ -829,4 +832,8 @@ async fn releases_shared_path_redaction_vectors_across_roles() {
             }
         }
     }
+    assert_eq!(
+        all_roles_checked, 6,
+        "all 6 headline multi-role spot-check vectors must match real fixture IDs"
+    );
 }
