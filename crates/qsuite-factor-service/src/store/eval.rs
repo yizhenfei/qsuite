@@ -45,6 +45,65 @@ struct FactorDetailParts<E> {
     arena_memberships: Vec<FactorArenaMembership>,
 }
 
+struct NormalizedFactorFilters {
+    exclude_sources: Vec<FactorSource>,
+    field_groups: Vec<FieldGroup>,
+}
+
+fn normalize_factor_filters(query: &ListFactorsQuery) -> Result<NormalizedFactorFilters> {
+    let mut exclude_sources = Vec::with_capacity(query.exclude_sources.len());
+    for &src in &query.exclude_sources {
+        if !exclude_sources.contains(&src) {
+            exclude_sources.push(src);
+        }
+    }
+    if let Some(src) = query.source
+        && exclude_sources.contains(&src)
+    {
+        return Err(FactorServiceError::InvalidInput(
+            "source and exclude_sources cannot overlap".into(),
+        ));
+    }
+    let mut field_groups = Vec::with_capacity(query.field_groups.len());
+    for &fg in &query.field_groups {
+        if !field_groups.contains(&fg) {
+            field_groups.push(fg);
+        }
+    }
+    Ok(NormalizedFactorFilters {
+        exclude_sources,
+        field_groups,
+    })
+}
+
+fn push_factor_metadata_filters(
+    conditions: &mut String,
+    values: &mut Vec<rusqlite::types::Value>,
+    max_discovery_end_date: Option<qsuite_core::TradeDate>,
+    filters: &NormalizedFactorFilters,
+) {
+    if let Some(cutoff) = max_discovery_end_date {
+        conditions.push_str(" AND f.discovery_end_date IS NOT NULL AND f.discovery_end_date <= ?");
+        values.push(rusqlite::types::Value::Text(cutoff.to_string()));
+    }
+    if !filters.exclude_sources.is_empty() {
+        let placeholders = vec!["?"; filters.exclude_sources.len()].join(",");
+        conditions.push_str(&format!(" AND f.source NOT IN ({placeholders})"));
+        for src in &filters.exclude_sources {
+            values.push(rusqlite::types::Value::Text(src.to_string()));
+        }
+    }
+    if !filters.field_groups.is_empty() {
+        let placeholders = vec!["?"; filters.field_groups.len()].join(",");
+        conditions.push_str(&format!(
+            " AND f.field_groups_json IS NOT NULL AND EXISTS (SELECT 1 FROM json_each(f.field_groups_json) WHERE value IN ({placeholders}))"
+        ));
+        for fg in &filters.field_groups {
+            values.push(rusqlite::types::Value::Text(fg.as_str().to_owned()));
+        }
+    }
+}
+
 fn arena_ids_for_factor(conn: &Connection, factor_id: i64) -> Result<Vec<i64>> {
     let mut stmt = conn.prepare_cached(
         "SELECT arena_id FROM mining_arena_factors WHERE factor_id=?1 ORDER BY arena_id",
@@ -468,6 +527,7 @@ impl FactorService {
         include_metadata: bool,
     ) -> Result<FactorPage> {
         query.research.validate()?;
+        let meta_filters = normalize_factor_filters(query)?;
         if query.kind.is_some() && !query.kinds.is_empty() {
             return Err(FactorServiceError::InvalidInput(
                 "cannot specify both kind and kinds".into(),
@@ -529,12 +589,12 @@ impl FactorService {
         if let Some(role) = query.signal_role {
             conditions.push_str(signal_role_sql_clause(role));
         }
-        if let Some(fg) = query.field_group {
-            conditions.push_str(
-                " AND EXISTS (SELECT 1 FROM json_each(f.field_groups_json) WHERE value = ?)",
-            );
-            values.push(rusqlite::types::Value::Text(fg.as_str().to_owned()));
-        }
+        push_factor_metadata_filters(
+            &mut conditions,
+            &mut values,
+            query.max_discovery_end_date,
+            &meta_filters,
+        );
         if let Some(after) = query.missing_research_after {
             if after < 0
                 || query.segment_seq != Some(study.current_segment_seq)
@@ -901,6 +961,7 @@ impl FactorService {
 
     pub fn list_global_factors_page(&self, query: &ListFactorsQuery) -> Result<FactorPage> {
         query.research.validate()?;
+        let meta_filters = normalize_factor_filters(query)?;
         if query.signal_role.is_some() {
             return Err(FactorServiceError::InvalidInput(
                 "signal_role filter requires study_id".into(),
@@ -962,12 +1023,12 @@ impl FactorService {
                 }
             }
         }
-        if let Some(fg) = query.field_group {
-            conditions.push_str(
-                " AND EXISTS (SELECT 1 FROM json_each(f.field_groups_json) WHERE value = ?)",
-            );
-            values.push(rusqlite::types::Value::Text(fg.as_str().to_owned()));
-        }
+        push_factor_metadata_filters(
+            &mut conditions,
+            &mut values,
+            query.max_discovery_end_date,
+            &meta_filters,
+        );
         for bound in query.research.bounds(&Default::default(), None) {
             let mut field = if bound.field == "margin_bps" {
                 "e.margin_bps".to_owned()

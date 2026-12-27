@@ -14787,7 +14787,7 @@ fn factor_field_groups_register_and_list_filter_without_curation() {
     let global_id = s
         .list_global_factors_page(&ListFactorsQuery {
             market: Some("cn_a".into()),
-            field_group: Some(FieldGroup::Intraday),
+            field_groups: vec![FieldGroup::Intraday],
             ..Default::default()
         })
         .unwrap();
@@ -14801,7 +14801,7 @@ fn factor_field_groups_register_and_list_filter_without_curation() {
     let study_ind = s
         .list_factors_page(&ListFactorsQuery {
             study_id: Some(study.id),
-            field_group: Some(FieldGroup::Industry),
+            field_groups: vec![FieldGroup::Industry],
             ..Default::default()
         })
         .unwrap();
@@ -14811,7 +14811,7 @@ fn factor_field_groups_register_and_list_filter_without_curation() {
     let study_own = s
         .list_factors_page(&ListFactorsQuery {
             study_id: Some(study.id),
-            field_group: Some(FieldGroup::Ownership),
+            field_groups: vec![FieldGroup::Ownership],
             ..Default::default()
         })
         .unwrap();
@@ -15719,4 +15719,264 @@ fn v36_mining_arena_admission_gates_validation_locking_and_tightening() {
     assert_eq!(gp_loose.quality_gate.min_margin_bps, 15.0);
     assert_eq!(gp_loose.quality_gate.min_rank_autocorr_1d, Some(0.50));
     assert_eq!(gp_loose.fitness.min_rank_autocorr, 0.50);
+}
+
+#[test]
+fn list_factors_server_filters_global_and_study_parity() {
+    let f = Fixture::new();
+    let s = &f.store;
+    let study = s.resolve_study(None).unwrap();
+    let db = Connection::open(s.path()).unwrap();
+
+    let mk_expr =
+        |name: &str, expr: &str, source: &str, wm: Option<&str>, rank_ic_5d: f64| -> i64 {
+            let id = create_accepted_exact(s, name, expr);
+            db.execute(
+                "UPDATE factors SET source=?1, discovery_end_date=?2 WHERE id=?3",
+                rusqlite::params![source, wm, id],
+            )
+            .unwrap();
+            let detail = serde_json::json!({
+                "research": {"rank_ic_5d": rank_ic_5d},
+                "yearly_breakdown": [],
+                "quantiles": null
+            })
+            .to_string();
+            db.execute(
+                "UPDATE factor_evals SET detail_json=?1 WHERE factor_id=?2",
+                rusqlite::params![detail, id],
+            )
+            .unwrap();
+            id
+        };
+
+    let f_llm_2024_fund = mk_expr(
+        "f_llm_2024_fund",
+        "fin_roe",
+        "llm",
+        Some("2024-12-31"),
+        0.08,
+    );
+    let f_gp_2024_event = mk_expr(
+        "f_gp_2024_event",
+        "evt_pledge_ratio + ts_ret(close, 5)",
+        "gp",
+        Some("2024-12-31"),
+        0.09,
+    );
+    let f_llm_2025_fund = mk_expr(
+        "f_llm_2025_fund",
+        "fin_roe * 2.0",
+        "llm",
+        Some("2025-01-01"),
+        0.10,
+    );
+    let f_man_null_fund = mk_expr("f_man_null_fund", "fin_roe + 1.0", "manual", None, 0.11);
+    let f_man_2024_id = mk_expr(
+        "f_man_2024_id",
+        "id_amihud",
+        "manual",
+        Some("2024-06-30"),
+        0.07,
+    );
+    let f_llm_2024_empty_fg = mk_expr(
+        "f_llm_2024_empty_fg",
+        "close",
+        "llm",
+        Some("2024-12-31"),
+        0.06,
+    );
+    db.execute(
+        "UPDATE factors SET field_groups_json='[]' WHERE id=?1",
+        [f_llm_2024_empty_fg],
+    )
+    .unwrap();
+
+    // Insert non-expr model factors (combine + gru) with NULL field_groups_json and attach to study.
+    let insert_model = |name: &str,
+                        kind: &str,
+                        source: &str,
+                        wm: Option<&str>,
+                        rank_ic_5d: f64|
+     -> i64 {
+        db.execute(
+            "INSERT INTO factors(market,kind,name,expr_hash,source,discovery_end_date,field_groups_json,created_at,updated_at)
+             VALUES('cn_a',?1,?2,?3,?4,?5,NULL,'2024-01-01T00:00:00Z','2024-01-01T00:00:00Z')",
+            rusqlite::params![kind, name, format!("hash_{name}"), source, wm],
+        )
+        .unwrap();
+        let id = db.last_insert_rowid();
+        db.execute(
+            "INSERT INTO study_factors(study_id,factor_id,origin,status,added_at,updated_at)
+             VALUES(?1,?2,'manual','accepted','2024-01-01T00:00:00Z','2024-01-01T00:00:00Z')",
+            rusqlite::params![study.id, id],
+        )
+        .unwrap();
+        let detail = serde_json::json!({
+            "research": {"rank_ic_5d": rank_ic_5d},
+            "yearly_breakdown": [],
+            "quantiles": null
+        })
+        .to_string();
+        db.execute(
+            "INSERT INTO factor_evals(factor_id,eval_config_hash,market,bar_interval,fee_bps,data_latest_date,start_date,end_date,trading_days,universe,benchmark,min_list_days,neutralize,exec_price,truncation,decay,booksize,ic_horizon,param_overrides_json,ic_periods,excess_pnl,total_excess_return,ann_excess_return,ann_raw_return,ir,fitness,max_drawdown,max_dd_days,win_days_ratio,avg_long_count,avg_pool_count,limit_up_blocked_count,limit_up_blocked_ratio,limit_down_blocked_count,suspended_blocked_count,detail_json,evaluated_at)
+             VALUES(?1,?2,'cn_a','1d',0.0,'2024-12-31','2020-01-02','2024-12-31',200,'all-stock','000300.SH',0,'none','open',0.08,0,1.0,1,'{}',20,1,0.1,0.1,0.1,2.0,3.0,0,0,0.5,10,100,0,0,0,0,?3,'2024-12-31T00:00:00Z')",
+            rusqlite::params![id, format!("eval_{name}"), detail],
+        )
+        .unwrap();
+        let eval_id = db.last_insert_rowid();
+        db.execute(
+            "INSERT INTO study_segment_evals(study_id,factor_id,segment_seq,eval_id) VALUES(?1,?2,1,?3)",
+            rusqlite::params![study.id, id, eval_id],
+        )
+        .unwrap();
+        id
+    };
+    let f_combine_2024 = insert_model(
+        "f_combine_2024",
+        "lgbm",
+        "combine",
+        Some("2024-12-31"),
+        0.085,
+    );
+    let f_gru_2024 = insert_model("f_gru_2024", "gru", "gru", Some("2024-12-31"), 0.082);
+
+    let run_both = |mut q: ListFactorsQuery| -> (FactorPage, FactorPage) {
+        q.sort = FactorSortField::Id;
+        q.order = Some(FactorSortOrder::Asc);
+        let mut gq = q.clone();
+        gq.study_id = None;
+        gq.market = Some("cn_a".into());
+        let global = s.list_global_factors_page(&gq).unwrap();
+        let mut sq = q;
+        sq.study_id = Some(study.id);
+        sq.market = None;
+        let scoped = s.list_factors_page(&sq).unwrap();
+        let g_ids: Vec<i64> = global.items.iter().map(|i| i.factor.id).collect();
+        let s_ids: Vec<i64> = scoped.items.iter().map(|i| i.factor.id).collect();
+        assert_eq!(g_ids, s_ids, "global vs study parity mismatch");
+        assert_eq!(global.total, scoped.total, "global vs study total mismatch");
+        (global, scoped)
+    };
+    let ids = |p: &FactorPage| -> Vec<i64> { p.items.iter().map(|i| i.factor.id).collect() };
+
+    // 1. max_discovery_end_date = 2024-12-31: includes <= cutoff, excludes > cutoff AND excludes NULL.
+    let (wm_page, _) = run_both(ListFactorsQuery {
+        max_discovery_end_date: Some("2024-12-31".parse().unwrap()),
+        ..Default::default()
+    });
+    assert_eq!(wm_page.total, 6);
+    assert_eq!(
+        ids(&wm_page),
+        vec![
+            f_llm_2024_fund,
+            f_gp_2024_event,
+            f_man_2024_id,
+            f_llm_2024_empty_fg,
+            f_combine_2024,
+            f_gru_2024,
+        ]
+    );
+    assert!(!ids(&wm_page).contains(&f_llm_2025_fund));
+    assert!(!ids(&wm_page).contains(&f_man_null_fund));
+
+    // 2. exclude_sources (with duplicates) excludes manual & gp, keeps llm, combine, gru.
+    let (exc_page, _) = run_both(ListFactorsQuery {
+        exclude_sources: vec![FactorSource::Manual, FactorSource::Manual, FactorSource::Gp],
+        ..Default::default()
+    });
+    assert_eq!(exc_page.total, 5);
+    assert_eq!(
+        ids(&exc_page),
+        vec![
+            f_llm_2024_fund,
+            f_llm_2025_fund,
+            f_llm_2024_empty_fg,
+            f_combine_2024,
+            f_gru_2024,
+        ]
+    );
+
+    // 3. Excluding all 3 expr sources is valid on factor list (retains combine & gru).
+    let (models_only, _) = run_both(ListFactorsQuery {
+        exclude_sources: vec![FactorSource::Manual, FactorSource::Llm, FactorSource::Gp],
+        ..Default::default()
+    });
+    assert_eq!(models_only.total, 2);
+    assert_eq!(ids(&models_only), vec![f_combine_2024, f_gru_2024]);
+
+    // 4. field_groups OR/ANY semantics (with duplicates); strictly excludes [] and NULL.
+    let (fg_page, _) = run_both(ListFactorsQuery {
+        field_groups: vec![
+            FieldGroup::Fundamental,
+            FieldGroup::Fundamental,
+            FieldGroup::Event,
+        ],
+        ..Default::default()
+    });
+    assert_eq!(fg_page.total, 4);
+    assert_eq!(
+        ids(&fg_page),
+        vec![
+            f_llm_2024_fund,
+            f_gp_2024_event,
+            f_llm_2025_fund,
+            f_man_null_fund,
+        ]
+    );
+
+    // 5. All 3 filters + research filter + pagination.
+    let mut combo = ListFactorsQuery {
+        max_discovery_end_date: Some("2024-12-31".parse().unwrap()),
+        exclude_sources: vec![FactorSource::Manual],
+        field_groups: vec![FieldGroup::Fundamental, FieldGroup::Event],
+        research: ResearchFilter {
+            min_rank_ic_10d: None,
+            min_abs_rank_ic_5d: Some(0.075),
+            ..Default::default()
+        },
+        limit: 1,
+        offset: 0,
+        ..Default::default()
+    };
+    let (p0, _) = run_both(combo.clone());
+    assert_eq!(p0.total, 2);
+    assert_eq!(ids(&p0), vec![f_llm_2024_fund]);
+    combo.offset = 1;
+    let (p1, _) = run_both(combo);
+    assert_eq!(p1.total, 2);
+    assert_eq!(ids(&p1), vec![f_gp_2024_event]);
+
+    // 6. Overlapping source and exclude_sources rejected on both global and study paths.
+    let overlap_global = s
+        .list_global_factors_page(&ListFactorsQuery {
+            market: Some("cn_a".into()),
+            source: Some(FactorSource::Manual),
+            exclude_sources: vec![FactorSource::Manual],
+            ..Default::default()
+        })
+        .unwrap_err();
+    assert!(matches!(
+        overlap_global,
+        FactorServiceError::InvalidInput(_)
+    ));
+    assert!(
+        overlap_global
+            .to_string()
+            .contains("source and exclude_sources cannot overlap")
+    );
+    let overlap_study = s
+        .list_factors_page(&ListFactorsQuery {
+            study_id: Some(study.id),
+            source: Some(FactorSource::Llm),
+            exclude_sources: vec![FactorSource::Manual, FactorSource::Llm],
+            ..Default::default()
+        })
+        .unwrap_err();
+    assert!(matches!(overlap_study, FactorServiceError::InvalidInput(_)));
+    assert!(
+        overlap_study
+            .to_string()
+            .contains("source and exclude_sources cannot overlap")
+    );
 }
