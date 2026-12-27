@@ -6,8 +6,6 @@ mod curation;
 mod expressions;
 #[path = "common/long_tail.rs"]
 mod long_tail;
-#[path = "distributed_cluster/mining_wave_cursor.rs"]
-mod mining_wave_cursor;
 use common::*;
 use expressions::add_expressions;
 use qsuite_factor_service::FactorService;
@@ -29,6 +27,8 @@ use tokio::{
     sync::watch,
     time::{sleep, timeout},
 };
+#[path = "distributed_cluster/mining_wave_cursor.rs"]
+mod mining_wave_cursor;
 #[path = "common/worker.rs"]
 mod worker;
 use worker::binary;
