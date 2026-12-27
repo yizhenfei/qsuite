@@ -11,7 +11,7 @@ use qsuite_factor_service::{
 };
 use qsuite_factor_types::combine::{
     CombineConfig, CombineFactorMeta, CombineReport, FeatureImportanceRow, FoldSummary,
-    LinearTrainParams,
+    LinearMethod, LinearTrainParams,
 };
 use qsuite_factor_types::eval::{
     ConstraintStats, EvalSummaryConfig, ExecPriceMode, FactorEvalReport, IcSummary, NeutralizeMode,
@@ -638,13 +638,18 @@ async fn http_eval_backfill_and_combine_run_fee_bps_followup() {
     .await;
     assert_eq!(st, StatusCode::CONFLICT);
 
-    // Combine run on study_fee succeeds (202 Accepted) despite existing legacy 0.0 linear model!
+    // Combine run on study_fee with explicit SAME name of legacy 0.0 linear model ("lin_fee") succeeds (202 Accepted)!
+    let same_name_payload = json!({
+        "target_name": "lin_fee",
+        "input_factor_ids": [fa.id, fb.id],
+        "combine_config": lin_cfg,
+    });
     let (st, run_body) = send(
         &router,
         Method::POST,
         &format!("/api/studies/{}/combine-runs", study_fee.id),
         "admin-key",
-        Some(combine_payload.clone()),
+        Some(same_name_payload),
     )
     .await;
     assert_eq!(st, StatusCode::ACCEPTED, "combine run failed: {run_body}");
@@ -659,4 +664,123 @@ async fn http_eval_backfill_and_combine_run_fee_bps_followup() {
     )
     .await;
     assert_eq!(st, StatusCode::CONFLICT);
+
+    // EqualRank with irrelevant train_window=123 returns 409 Conflict BEFORE enqueueing when an
+    // identical EqualRank model already exists at the study's fee_bps.
+    let eq_cfg = CombineConfig {
+        linear: Some(LinearTrainParams {
+            method: LinearMethod::EqualRank,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let eq_hash = "8".repeat(64);
+    let eq_snaps = vec![
+        LgbmInputFactorSnapshot {
+            id: Some(fa.id),
+            name: "http_fa".into(),
+            expr_hash: fa.expr_hash.clone(),
+            warmup_days: 5,
+            expr_toml: fa.expr_toml.clone().unwrap_or_default(),
+        },
+        LgbmInputFactorSnapshot {
+            id: Some(fb.id),
+            name: "http_fb".into(),
+            expr_hash: fb.expr_hash.clone(),
+            warmup_days: 5,
+            expr_toml: fb.expr_toml.clone().unwrap_or_default(),
+        },
+    ];
+    let eq_report = CombineReport {
+        combo_hash: eq_hash.clone(),
+        factors: vec![
+            CombineFactorMeta {
+                id: Some(fa.id),
+                name: "http_fa".into(),
+                expr_hash: fa.expr_hash.clone(),
+                warmup_days: 5,
+            },
+            CombineFactorMeta {
+                id: Some(fb.id),
+                name: "http_fb".into(),
+                expr_hash: fb.expr_hash.clone(),
+                warmup_days: 5,
+            },
+        ],
+        extra_factors: Vec::new(),
+        combine_config: eq_cfg.clone(),
+        eval: make_eval(&eq_hash, "eq_15bps_http", 15.0, 0.21, 0.23),
+        folds: vec![FoldSummary {
+            pool: None,
+            fold_index: 0,
+            slice_seq: None,
+            train_start: d1,
+            train_end: d1,
+            valid_start: Some(d1),
+            valid_end: Some(d1),
+            pred_start: d1,
+            pred_end: d1,
+            train_samples: 20,
+            valid_samples: 10,
+            pred_samples: 10,
+            iterations_run: 5,
+            best_iteration: 3,
+            best_valid_loss: Some(0.2),
+            neutralize_fallbacks: 0,
+            member_best_iterations: Vec::new(),
+            selected_alpha: None,
+            active_features: None,
+        }],
+        feature_importance: vec![FeatureImportanceRow {
+            active_folds: 1,
+            total_folds: 1,
+            factor_id: Some(fa.id),
+            name: "http_fa".into(),
+            expr_hash: fa.expr_hash.clone(),
+            gain: 1.0,
+            gain_share: 1.0,
+            split: 1.0,
+            split_share: 1.0,
+            mean_coef: Some(0.5),
+            coef_std: Some(0.1),
+            is_extra: false,
+        }],
+        fold_models: Vec::new(),
+        oos_predicted_cells: 10,
+    };
+    store
+        .create_lgbm_factor_in_study(
+            study_fee.id,
+            CreateLgbmFactorInput {
+                name: Some("http_eqrank_v1"),
+                description: None,
+                base_factor_id: None,
+                factor_set_id: None,
+                parent_ids: &[fa.id, fb.id],
+                train_min_list_days: 60,
+                input_factors: &eq_snaps,
+                extra_factors: &[],
+                model_blob_sha256: &model_sha,
+                report: &eq_report,
+            },
+        )
+        .unwrap();
+    let mut eq_cfg_tw123 = eq_cfg;
+    eq_cfg_tw123.train_window = 123;
+    let (st, eq_dup_body) = send(
+        &router,
+        Method::POST,
+        &format!("/api/studies/{}/combine-runs", study_fee.id),
+        "admin-key",
+        Some(json!({
+            "input_factor_ids": [fa.id, fb.id],
+            "combine_config": eq_cfg_tw123,
+        })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::CONFLICT,
+        "equal_rank + train_window=123 must return 409 before enqueueing: {eq_dup_body}"
+    );
 }

@@ -186,6 +186,17 @@ fn register(
     if let Some(name) = input.name {
         validate_factor_name(name)?;
     }
+    let target_kind = match report.combine_config.model_kind() {
+        qsuite_factor_types::combine::CombineModelKind::Lgbm => FactorKind::Lgbm,
+        qsuite_factor_types::combine::CombineModelKind::Linear => FactorKind::Linear,
+    };
+    let reusable_result = reusable_combine(
+        tx,
+        &study,
+        &report.combo_hash,
+        target_kind,
+        report.eval.config.fee_bps,
+    );
     if let Some(name) = input.name
         && let Some(existing_id) = tx
             .query_row(
@@ -195,6 +206,7 @@ fn register(
                 |r| r.get(0),
             )
             .optional()?
+        && !matches!(reusable_result, Ok(Some((id, true))) if id == existing_id)
     {
         return Err(FactorServiceError::DuplicateName {
             existing_id,
@@ -215,17 +227,7 @@ fn register(
         }
     }
 
-    let target_kind = match report.combine_config.model_kind() {
-        qsuite_factor_types::combine::CombineModelKind::Lgbm => FactorKind::Lgbm,
-        qsuite_factor_types::combine::CombineModelKind::Linear => FactorKind::Linear,
-    };
-    let (id, already_attached) = if let Some((id, attached)) = reusable_combine(
-        tx,
-        &study,
-        &report.combo_hash,
-        target_kind,
-        report.eval.config.fee_bps,
-    )? {
+    let (id, already_attached) = if let Some((id, attached)) = reusable_result? {
         let train_end: String = tx.query_row(
             "SELECT train_end_date FROM factor_combine_specs WHERE factor_id=?",
             [id],

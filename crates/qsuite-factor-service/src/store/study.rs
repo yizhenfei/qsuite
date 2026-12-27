@@ -730,15 +730,18 @@ impl FactorService {
             == Some(study.current_segment_seq)
         {
             let seq = study.current_segment_seq;
+            let fee_bps = qsuite_factor_types::eval::normalize_fee_bps(study.fee_bps);
             let evaluated_model_count: usize = tx.query_row(
                 "SELECT count(*)
                  FROM study_factors sf
                  JOIN factors f ON f.id = sf.factor_id
                  JOIN study_segment_evals sse
                    ON sse.study_id = sf.study_id AND sse.factor_id = f.id AND sse.segment_seq = ?2
+                 JOIN factor_evals fe ON fe.id = sse.eval_id
                  WHERE sf.study_id = ?1 AND sf.status = 'accepted'
+                   AND COALESCE(fe.fee_bps, 0.0) = ?3
                    AND f.kind IN ('lgbm', 'linear', 'gru')",
-                params![study.id, seq],
+                params![study.id, seq, fee_bps],
                 |r| r.get(0),
             )?;
             let accepted_factor_count: usize = tx.query_row(
@@ -756,9 +759,11 @@ impl FactorService {
                  JOIN factors f ON f.id = sf.factor_id
                  JOIN study_segment_evals sse
                    ON sse.study_id = sf.study_id AND sse.factor_id = f.id AND sse.segment_seq = ?2
+                 JOIN factor_evals fe ON fe.id = sse.eval_id
                  WHERE sf.study_id = ?1 AND sf.status = 'accepted'
+                   AND COALESCE(fe.fee_bps, 0.0) = ?3
                    AND f.kind = 'expr'",
-                params![study.id, seq],
+                params![study.id, seq, fee_bps],
                 |r| r.get(0),
             )?;
             let mut active_eval_task_count = 0usize;

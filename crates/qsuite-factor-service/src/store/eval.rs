@@ -177,6 +177,24 @@ fn check_mining_arena_window(range: &MiningArenaRecord, start: &str, end: &str) 
     Ok(())
 }
 
+fn backfill_matches_source(source: &FactorEvalSummary, report: &FactorEvalReport) -> bool {
+    let c = &report.config;
+    c.data_latest_date.to_string() == source.data_latest_date
+        && c.start_date.to_string() == source.start_date
+        && c.end_date.to_string() == source.end_date
+        && c.universe == source.universe
+        && c.benchmark == source.benchmark
+        && i64::from(c.min_list_days) == source.min_list_days
+        && c.neutralize.to_string() == source.neutralize
+        && c.exec_price.to_string() == source.exec_price
+        && f64_bits(c.truncation.abs()) == f64_bits(source.truncation.abs())
+        && i64::try_from(c.decay).ok() == Some(source.decay)
+        && f64_bits(c.booksize) == f64_bits(source.booksize)
+        && i64::try_from(c.ic_horizon).ok() == Some(source.ic_horizon)
+        && c.quantiles == source.top_bottom_spread_ann.is_some()
+        && report.param_overrides_json == source.param_overrides_json
+}
+
 const MISSING_RESEARCH_SQL_PREDICATE: &str = "(
     json_extract(e.detail_json, '$.research') IS NULL
     OR json_type(e.detail_json, '$.research.top5_ir_10d') IS NULL
@@ -304,6 +322,11 @@ impl FactorService {
             if f64_bits(report_fee_bps) != f64_bits(study_fee_bps) {
                 return Err(FactorServiceError::InvalidInput(
                     "backfill report fee_bps does not match study".into(),
+                ));
+            }
+            if !backfill_matches_source(&source, report) {
+                return Err(FactorServiceError::InvalidInput(
+                    "backfill source, configuration or market watermark changed".into(),
                 ));
             }
             archive_eval(tx, &study, seq, &factor, report)?;

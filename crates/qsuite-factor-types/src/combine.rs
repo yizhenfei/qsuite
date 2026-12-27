@@ -980,6 +980,67 @@ impl CombineConfig {
             .map(LinearTrainParams::resolved_clip_sigma)
     }
 
+    /// Canonical config view shared by `combo_hash` (for linear models without rolling/extra/column
+    /// overrides) and enqueue-time duplicate matching (`canonical_dedup_key`).
+    pub fn linear_config_hash_view(&self) -> serde_json::Value {
+        let mut view = if self.is_zero_param_linear() {
+            serde_json::json!({
+                "effective_preprocess": self.effective_preprocess(),
+                "winsor_clip_sigma": self.effective_winsor_clip_sigma(),
+                "signal_ema_halflife": self.signal_ema_halflife,
+                "sample_filter": self.sample_filter,
+                "rank_within_filtered": self.rank_within_filtered,
+                "predict_scope": self.predict_scope,
+                "linear": self.linear,
+            })
+        } else {
+            serde_json::json!({
+                "window_mode": self.window_mode,
+                "train_window": self.train_window,
+                "valid_window": self.valid_window,
+                "retrain_every": self.retrain_every,
+                "embargo_days": self.embargo_days,
+                "label_horizon": self.label_horizon,
+                "label_mode": self.label_mode,
+                "preprocess": self.effective_preprocess(),
+                "winsor_clip_sigma": self.effective_winsor_clip_sigma(),
+                "label_neutralize": self.label_neutralize,
+                "sample_weight_mode": self.sample_weight_mode,
+                "signal_ema_halflife": self.signal_ema_halflife,
+                "sample_filter": self.sample_filter,
+                "rank_within_filtered": self.rank_within_filtered,
+                "predict_scope": self.predict_scope,
+                "ts_norm_window": self.ts_norm_window,
+                "vol_halflife_bars": self.vol_halflife_bars,
+                "linear": self.linear,
+            })
+        };
+        if let Some(pn) = &self.post_neutralize {
+            view.as_object_mut()
+                .expect("linear hash view is object")
+                .insert(
+                    "post_neutralize".into(),
+                    serde_json::to_value(pn).expect("serializable post_neutralize"),
+                );
+        }
+        view
+    }
+
+    /// Canonical serialized identity key for enqueue-time duplicate checks and stale-fee model reuse.
+    pub fn canonical_dedup_key(&self) -> Result<String, serde_json::Error> {
+        let has_extra_or_col = self
+            .extra_factor_ids
+            .as_ref()
+            .is_some_and(|v| !v.is_empty())
+            || self.ts_zscore_factor_ids.is_some()
+            || self.monotone_by_factor.is_some();
+        if self.is_linear() && !has_extra_or_col {
+            serde_json::to_string(&("linear", self.linear_config_hash_view()))
+        } else {
+            serde_json::to_string(&("full", self))
+        }
+    }
+
     pub fn resolved_seeds(&self) -> Result<Vec<i32>, CombineTypeError> {
         if self.is_linear() {
             return Ok(vec![0]);

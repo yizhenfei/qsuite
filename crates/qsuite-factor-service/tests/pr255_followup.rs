@@ -9,7 +9,8 @@ use qsuite_factor_service::{
 };
 use qsuite_factor_types::combine::{
     CombineConfig, CombineFactorMeta, CombineReport, FeatureImportanceRow, FoldSummary,
-    LinearTrainParams,
+    LinearMethod, LinearTrainParams, PostNeutralizeConfig, PostNeutralizeControls,
+    PostNeutralizeStyle,
 };
 use qsuite_factor_types::eval::{
     ConstraintStats, EvalSummaryConfig, ExecPriceMode, FactorEvalReport, IcSummary, NeutralizeMode,
@@ -842,12 +843,13 @@ fn combine_run_idempotency_respects_study_fee_bps_without_unique_collisions() {
         )
         .unwrap();
 
-    // Passing existing factor name still returns DuplicateName cleanly (never 500).
-    let dup_name_err = store
+    // Passing existing factor name for the SAME stale-fee model is now allowed (explicit same-name reuse);
+    // passing ANOTHER factor's name (e.g. an expr factor or a different model) still returns DuplicateName cleanly.
+    let dup_other_err = store
         .create_study_combine_run(
             Some(&study_fee.id.to_string()),
             &CreateStudyCombineRunInput {
-                target_name: Some("legacy_lin_v1".into()),
+                target_name: Some("fa".into()),
                 description: None,
                 tags: Vec::new(),
                 base_factor_id: None,
@@ -858,8 +860,8 @@ fn combine_run_idempotency_respects_study_fee_bps_without_unique_collisions() {
         )
         .unwrap_err();
     assert!(matches!(
-        dup_name_err,
-        FactorServiceError::DuplicateName { existing_id, .. } if existing_id == legacy_model.id
+        dup_other_err,
+        FactorServiceError::DuplicateName { existing_id, .. } if existing_id == fa.id
     ));
 
     // Re-submitting identical config with auto-name SUCCEEDS!
@@ -1039,4 +1041,651 @@ fn combine_run_idempotency_respects_study_fee_bps_without_unique_collisions() {
         )
         .unwrap();
     assert_eq!(reused_other.id, legacy_model.id);
+}
+
+#[test]
+fn cross_fee_backfill_guards_market_watermark_and_config_invariance() {
+    let f = Fixture::new("backfill_watermark");
+    let store = &f.store;
+    let study = create_study(store, "wm_study_15", 15.0);
+    let expr = create_expr(store, study.id, "wm_expr", "close");
+
+    let mut legacy = make_eval_report(&expr.expr_hash, "wm_0bps_1211", 0.0, 1.1);
+    legacy.config.end_date = "2024-12-11".parse().unwrap();
+    legacy.config.data_latest_date = "2024-12-11".parse().unwrap();
+    let (_, old_eval_id) = store
+        .save_factor_eval_in_study(study.id, Some(1), &expr.id.to_string(), &legacy)
+        .unwrap();
+
+    let page = store
+        .list_factors_page(&ListFactorsQuery {
+            study_id: Some(study.id),
+            segment_seq: Some(1),
+            missing_research_after: Some(0),
+            sort: FactorSortField::Id,
+            limit: 10,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(page.total, 1);
+    let ev = page.items[0].eval.as_ref().unwrap();
+    assert_eq!(ev.id, old_eval_id);
+    let target = BackfillTarget {
+        eval_id: ev.id,
+        eval_config_hash: ev.eval_config_hash.clone(),
+        evaluated_at: ev.evaluated_at.clone(),
+    };
+
+    // 1. Cross-day / market watermark drift (2024-12-11 -> 2024-12-12) MUST fail and keep old pointer!
+    let mut drifted_wm = legacy.clone();
+    drifted_wm.eval_config_hash = "wm_15bps_1212".into();
+    drifted_wm.config.fee_bps = 15.0;
+    drifted_wm.config.data_latest_date = "2024-12-12".parse().unwrap();
+    let err = store
+        .write_tx(|tx| {
+            FactorService::backfill_research_in(tx, study.id, 1, expr.id, &target, &drifted_wm)
+        })
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("watermark"),
+        "expected watermark error, got {err}"
+    );
+
+    // 2. Non-fee_bps config drift (e.g. decay changed) MUST also fail and keep old pointer!
+    let mut drifted_cfg = legacy.clone();
+    drifted_cfg.eval_config_hash = "wm_15bps_decay2".into();
+    drifted_cfg.config.fee_bps = 15.0;
+    drifted_cfg.config.decay = 2;
+    let err = store
+        .write_tx(|tx| {
+            FactorService::backfill_research_in(tx, study.id, 1, expr.id, &target, &drifted_cfg)
+        })
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("watermark"),
+        "expected config/watermark error, got {err}"
+    );
+
+    // Segment pointer MUST remain unchanged on old_eval_id (2024-12-11, 0.0 bps) and no new eval stored.
+    let detail_before = store
+        .get_factor_detail_in_study(Some(study.id), &expr.id.to_string())
+        .unwrap();
+    assert_eq!(detail_before.evals.len(), 1);
+    assert_eq!(detail_before.evals[0].id, old_eval_id);
+    assert_eq!(detail_before.evals[0].data_latest_date, "2024-12-11");
+
+    // 3. Same watermark (2024-12-11) & same config with only fee_bps=15.0 SUCCEEDS!
+    let mut same_wm_15 = legacy;
+    same_wm_15.eval_config_hash = "wm_15bps_1211".into();
+    same_wm_15.config.fee_bps = 15.0;
+    store
+        .write_tx(|tx| {
+            FactorService::backfill_research_in(tx, study.id, 1, expr.id, &target, &same_wm_15)
+        })
+        .unwrap();
+
+    let after = store
+        .list_factors_page(&ListFactorsQuery {
+            study_id: Some(study.id),
+            segment_seq: Some(1),
+            missing_research_after: Some(0),
+            sort: FactorSortField::Id,
+            limit: 10,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(after.total, 0);
+    let detail_after = store
+        .get_factor_detail_in_study(Some(study.id), &expr.id.to_string())
+        .unwrap();
+    assert_eq!(detail_after.evals.len(), 2);
+    assert!(
+        detail_after
+            .evals
+            .iter()
+            .any(|e| (e.fee_bps - 15.0).abs() < 1e-12 && e.data_latest_date == "2024-12-11")
+    );
+}
+
+#[test]
+fn combine_dedup_normalizes_linear_configs_and_allows_explicit_same_name_reuse() {
+    let f = Fixture::new("combine_norm_reuse");
+    let store = &f.store;
+    let study = create_study(store, "norm_study_15", 15.0);
+    let fa = create_expr(store, study.id, "na", "close");
+    let fb = create_expr(store, study.id, "nb", "open");
+    let fc = create_expr(store, study.id, "nc", "high");
+    for fac in [&fa, &fb, &fc] {
+        store
+            .save_factor_eval_in_study(
+                study.id,
+                Some(1),
+                &fac.id.to_string(),
+                &make_eval_report(&fac.expr_hash, &format!("n_eval_{}", fac.id), 15.0, 1.3),
+            )
+            .unwrap();
+    }
+    let snaps_ab = make_snapshots(&[fa.clone(), fb.clone()]);
+    let model_sha = "7".repeat(64);
+
+    // 1. equal_rank with irrelevant train_window=123 matches existing equal_rank at 15.0 bps BEFORE enqueueing!
+    let eq_cfg_default = CombineConfig {
+        linear: Some(LinearTrainParams {
+            method: LinearMethod::EqualRank,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let mut eq_cfg_tw123 = eq_cfg_default.clone();
+    eq_cfg_tw123.train_window = 123;
+    eq_cfg_tw123.valid_window = 45;
+    eq_cfg_tw123.label_horizon = 20;
+    eq_cfg_tw123.lgbm.num_leaves = 99;
+    assert_eq!(
+        eq_cfg_default.canonical_dedup_key().unwrap(),
+        eq_cfg_tw123.canonical_dedup_key().unwrap()
+    );
+    let mut eq_with_pn = eq_cfg_default.clone();
+    eq_with_pn.post_neutralize = Some(PostNeutralizeConfig {
+        style: PostNeutralizeStyle::Vol,
+        lookback_days: 60,
+        strength: 0.5,
+        controls: PostNeutralizeControls::SectorSize,
+    });
+    assert_ne!(
+        eq_cfg_default.canonical_dedup_key().unwrap(),
+        eq_with_pn.canonical_dedup_key().unwrap()
+    );
+
+    let eq_report = make_combine_report(
+        &"4".repeat(64),
+        "eq_15bps",
+        15.0,
+        &[fa.clone(), fb.clone()],
+        eq_cfg_default.clone(),
+    );
+    let (eq_model, _) = store
+        .create_lgbm_factor_in_study(
+            study.id,
+            CreateLgbmFactorInput {
+                name: Some("eqrank_f2_v1"),
+                description: None,
+                base_factor_id: None,
+                factor_set_id: None,
+                parent_ids: &[fa.id, fb.id],
+                train_min_list_days: 60,
+                input_factors: &snaps_ab,
+                extra_factors: &[],
+                model_blob_sha256: &model_sha,
+                report: &eq_report,
+            },
+        )
+        .unwrap();
+
+    // Resubmitting equal_rank with train_window=123 returns 409 Conflict immediately (zero task enqueued!).
+    let err = store
+        .create_study_combine_run(
+            Some(&study.id.to_string()),
+            &CreateStudyCombineRunInput {
+                target_name: None,
+                description: None,
+                tags: Vec::new(),
+                base_factor_id: None,
+                factor_set_id: None,
+                input_factor_ids: Some(vec![fa.id, fb.id]),
+                combine_config: eq_cfg_tw123,
+            },
+        )
+        .unwrap_err();
+    assert!(
+        matches!(err, FactorServiceError::Conflict(ref msg) if msg.contains(&format!("model #{}", eq_model.id))),
+        "expected Conflict for equal_rank + train_window=123, got {err:?}"
+    );
+    assert!(
+        store
+            .list_study_combine_runs(study.id, None, 10)
+            .unwrap()
+            .is_empty(),
+        "no combine task should be enqueued on duplicate equal_rank"
+    );
+
+    // Regularized linear with unused lgbm.num_leaves=99 also returns Conflict before enqueueing.
+    let ridge_cfg = CombineConfig {
+        linear: Some(LinearTrainParams::default()),
+        ..Default::default()
+    };
+    let mut ridge_cfg_lgbm_diff = ridge_cfg.clone();
+    ridge_cfg_lgbm_diff.lgbm.num_leaves = 99;
+    assert_eq!(
+        ridge_cfg.canonical_dedup_key().unwrap(),
+        ridge_cfg_lgbm_diff.canonical_dedup_key().unwrap()
+    );
+
+    // 2. Explicit same-name reuse boundary:
+    //    Seed legacy 0.0 bps ridge model "ridge_1d_f2_v1" AND another model "other_lgbm_v1".
+    let ridge_hash = "5".repeat(64);
+    let ridge_0_report = make_combine_report(
+        &ridge_hash,
+        "ridge_0bps",
+        0.0,
+        &[fa.clone(), fb.clone()],
+        ridge_cfg.clone(),
+    );
+    let (ridge_model, _) = store
+        .create_lgbm_factor_in_study(
+            study.id,
+            CreateLgbmFactorInput {
+                name: Some("ridge_1d_f2_v1"),
+                description: None,
+                base_factor_id: None,
+                factor_set_id: None,
+                parent_ids: &[fa.id, fb.id],
+                train_min_list_days: 60,
+                input_factors: &snaps_ab,
+                extra_factors: &[],
+                model_blob_sha256: &model_sha,
+                report: &ridge_0_report,
+            },
+        )
+        .unwrap();
+
+    let lgbm_report = make_combine_report(
+        &"6".repeat(64),
+        "other_lgbm_0bps",
+        0.0,
+        &[fa.clone(), fb.clone()],
+        CombineConfig::default(),
+    );
+    let (other_model, _) = store
+        .create_lgbm_factor_in_study(
+            study.id,
+            CreateLgbmFactorInput {
+                name: Some("other_lgbm_v1"),
+                description: None,
+                base_factor_id: None,
+                factor_set_id: None,
+                parent_ids: &[fa.id, fb.id],
+                train_min_list_days: 60,
+                input_factors: &snaps_ab,
+                extra_factors: &[],
+                model_blob_sha256: &model_sha,
+                report: &lgbm_report,
+            },
+        )
+        .unwrap();
+
+    // (a) Colliding with ANOTHER model's name ("other_lgbm_v1") returns DuplicateName (409)!
+    let err_other_name = store
+        .create_study_combine_run(
+            Some(&study.id.to_string()),
+            &CreateStudyCombineRunInput {
+                target_name: Some("other_lgbm_v1".into()),
+                description: None,
+                tags: Vec::new(),
+                base_factor_id: None,
+                factor_set_id: None,
+                input_factor_ids: Some(vec![fa.id, fb.id]),
+                combine_config: ridge_cfg.clone(),
+            },
+        )
+        .unwrap_err();
+    assert!(matches!(
+        err_other_name,
+        FactorServiceError::DuplicateName { existing_id, .. } if existing_id == other_model.id
+    ));
+
+    // (b) Same name as ridge_model but DIFFERENT inputs ([fa, fc]) returns DuplicateName (409)!
+    let err_diff_inputs = store
+        .create_study_combine_run(
+            Some(&study.id.to_string()),
+            &CreateStudyCombineRunInput {
+                target_name: Some("ridge_1d_f2_v1".into()),
+                description: None,
+                tags: Vec::new(),
+                base_factor_id: None,
+                factor_set_id: None,
+                input_factor_ids: Some(vec![fa.id, fc.id]),
+                combine_config: ridge_cfg.clone(),
+            },
+        )
+        .unwrap_err();
+    assert!(matches!(
+        err_diff_inputs,
+        FactorServiceError::DuplicateName { existing_id, .. } if existing_id == ridge_model.id
+    ));
+
+    // (c) Same name as ridge_model with DIFFERENT config (equal_rank vs ridge) returns DuplicateName!
+    let err_diff_cfg = store
+        .create_study_combine_run(
+            Some(&study.id.to_string()),
+            &CreateStudyCombineRunInput {
+                target_name: Some("ridge_1d_f2_v1".into()),
+                description: None,
+                tags: Vec::new(),
+                base_factor_id: None,
+                factor_set_id: None,
+                input_factor_ids: Some(vec![fa.id, fb.id]),
+                combine_config: eq_with_pn,
+            },
+        )
+        .unwrap_err();
+    assert!(matches!(
+        err_diff_cfg,
+        FactorServiceError::DuplicateName { existing_id, .. } if existing_id == ridge_model.id
+    ));
+
+    // (d) Direct lgbm::register colliding with ANOTHER model's name returns DuplicateName!
+    let ridge_15_report = make_combine_report(
+        &ridge_hash,
+        "ridge_15bps",
+        15.0,
+        &[fa.clone(), fb.clone()],
+        ridge_cfg.clone(),
+    );
+    let err_reg_other = store
+        .create_lgbm_factor_in_study(
+            study.id,
+            CreateLgbmFactorInput {
+                name: Some("other_lgbm_v1"),
+                description: None,
+                base_factor_id: None,
+                factor_set_id: None,
+                parent_ids: &[fa.id, fb.id],
+                train_min_list_days: 60,
+                input_factors: &snaps_ab,
+                extra_factors: &[],
+                model_blob_sha256: &model_sha,
+                report: &ridge_15_report,
+            },
+        )
+        .unwrap_err();
+    assert!(matches!(
+        err_reg_other,
+        FactorServiceError::DuplicateName { existing_id, .. } if existing_id == other_model.id
+    ));
+
+    // (e) dry_run AND create_study_combine_run with explicit SAME name "ridge_1d_f2_v1" SUCCEED!
+    let same_name_input = CreateStudyCombineRunInput {
+        target_name: Some("ridge_1d_f2_v1".into()),
+        description: None,
+        tags: Vec::new(),
+        base_factor_id: None,
+        factor_set_id: None,
+        input_factor_ids: Some(vec![fa.id, fb.id]),
+        combine_config: ridge_cfg_lgbm_diff,
+    };
+    let dry = store
+        .dry_run_study_combine(Some(&study.id.to_string()), &same_name_input)
+        .unwrap();
+    assert_eq!(dry["valid"], true);
+    let run = store
+        .create_study_combine_run(Some(&study.id.to_string()), &same_name_input)
+        .unwrap();
+    assert_eq!(run.target_name.as_deref(), Some("ridge_1d_f2_v1"));
+
+    // Completing the run cleanly reuses ridge_model itself with explicit same name!
+    store.mark_study_combine_run_running(run.id).unwrap();
+    let done = store
+        .complete_study_combine_run(run.id, &ridge_15_report, &snaps_ab, &model_sha, None)
+        .unwrap()
+        .expect("same-name stale-fee combine run should complete");
+    assert_eq!(done.result_factor_id, Some(ridge_model.id));
+
+    // (f) After ridge_model has 15.0 bps eval, re-submitting with explicit same name returns DuplicateName (409)!
+    let err_after = store
+        .create_study_combine_run(Some(&study.id.to_string()), &same_name_input)
+        .unwrap_err();
+    assert!(matches!(
+        err_after,
+        FactorServiceError::DuplicateName { existing_id, .. } if existing_id == ridge_model.id
+    ));
+}
+
+#[test]
+fn holdout_eval_pending_queries_and_status_respect_study_fee_bps() {
+    let f = Fixture::new("holdout_fee");
+    let store = &f.store;
+
+    let mk_holdout_study = |name: &str, fee_bps: f64| {
+        store
+            .create_study(CreateStudyInput {
+                market: "cn_a",
+                bar_interval: "1d",
+                fee_bps,
+                name,
+                description: "holdout fee test",
+                universe: "all-stock",
+                benchmark: "000300.SH",
+                min_list_days: 60,
+                neutralize: "industry",
+                exec_price: "open",
+                segments: &[
+                    StudySegmentInput {
+                        name: "Train".into(),
+                        start_date: "2020-01-02".into(),
+                        end_date: Some("2023-12-29".into()),
+                    },
+                    StudySegmentInput {
+                        name: "Holdout".into(),
+                        start_date: "2024-01-02".into(),
+                        end_date: Some("2024-12-31".into()),
+                    },
+                ],
+                phases: &[
+                    StudyPhaseBinding {
+                        phase_kind: PhaseKind::FactorScreening,
+                        segment_seq: 1,
+                    },
+                    StudyPhaseBinding {
+                        phase_kind: PhaseKind::FactorCombine,
+                        segment_seq: 1,
+                    },
+                    StudyPhaseBinding {
+                        phase_kind: PhaseKind::HoldoutAudit,
+                        segment_seq: 2,
+                    },
+                ],
+                ignore_discovery_watermark: true,
+                holdout_policy: HoldoutCombinePolicy::default(),
+                set_default: false,
+            })
+            .unwrap()
+    };
+
+    let model_sha = "8".repeat(64);
+    let study_fee = mk_holdout_study("ho_fee15", 15.0);
+    let fa = create_expr(store, study_fee.id, "ho_expr_a", "close");
+    let fb = create_expr(store, study_fee.id, "ho_expr_b", "open");
+
+    // Advance study_fee to holdout segment 2 after attaching factors in segment 1.
+    let conn = Connection::open(store.path()).unwrap();
+    conn.execute(
+        "UPDATE studies SET current_segment_seq = 2 WHERE id = ?1",
+        [study_fee.id],
+    )
+    .unwrap();
+    // Seed accepted expr + accepted linear + accepted gru with ONLY stale 0.0 bps evals in segment 2.
+    conn.execute(
+        "UPDATE study_factors SET status = 'accepted' WHERE study_id = ?1 AND factor_id = ?2",
+        params![study_fee.id, fa.id],
+    )
+    .unwrap();
+    let lin_hash = "1".repeat(64);
+    conn.execute(
+        "INSERT INTO factors(market,name,description,expr_toml,expr_hash,kind,source,created_at,updated_at)
+         VALUES('cn_a','ho_lin','',NULL,?1,'linear','combine','2024-01-01','2024-01-01')",
+        [&lin_hash],
+    )
+    .unwrap();
+    let lin_id = conn.last_insert_rowid();
+    conn.execute(
+        "INSERT INTO factor_combine_specs(factor_id,train_universe,train_benchmark,train_min_list_days,train_start_date,train_end_date,combine_config_json,input_factors_json,extra_factors_json,model_blob_sha256,folds_json,feature_importance_json,oos_predicted_cells,base_factor_id,factor_set_id)
+         VALUES(?1,'all-stock','000300.SH',60,'2020-01-02','2023-12-29',?2,'[]','[]',?3,'[]','[]',10,NULL,NULL)",
+        params![
+            lin_id,
+            serde_json::to_string(&CombineConfig {
+                linear: Some(LinearTrainParams::default()),
+                ..Default::default()
+            })
+            .unwrap(),
+            &model_sha,
+        ],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO study_factors(study_id,factor_id,status,origin,added_at,updated_at)
+         VALUES(?1,?2,'accepted','combined','2024-01-01','2024-01-01')",
+        params![study_fee.id, lin_id],
+    )
+    .unwrap();
+
+    let gru_hash = "2".repeat(64);
+    conn.execute(
+        "INSERT INTO factors(market,name,description,expr_toml,expr_hash,kind,source,created_at,updated_at)
+         VALUES('cn_a','ho_gru','',NULL,?1,'gru','gru','2024-01-01','2024-01-01')",
+        [&gru_hash],
+    )
+    .unwrap();
+    let gru_id = conn.last_insert_rowid();
+    conn.execute(
+        "INSERT INTO factor_gru_specs(factor_id,train_universe,train_benchmark,train_min_list_days,train_start_date,train_end_date,gru_config_json,extra_factors_json,model_blob_sha256,folds_json,oos_predicted_cells,factor_set_id)
+         VALUES(?1,'all-stock','000300.SH',60,'2020-01-02','2023-12-29','{}','[]',?2,'[]',10,NULL)",
+        params![gru_id, &model_sha],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO study_factors(study_id,factor_id,status,origin,added_at,updated_at)
+         VALUES(?1,?2,'accepted','mined','2024-01-01','2024-01-01')",
+        params![study_fee.id, gru_id],
+    )
+    .unwrap();
+
+    // Insert stale 0.0 bps segment-2 evals for fa, lin_id, gru_id.
+    for (fid, tag) in [(fa.id, "fa0"), (lin_id, "lin0"), (gru_id, "gru0")] {
+        conn.execute(
+            "INSERT INTO factor_evals(factor_id,eval_config_hash,market,bar_interval,fee_bps,data_latest_date,start_date,end_date,trading_days,universe,benchmark,min_list_days,neutralize,exec_price,truncation,decay,booksize,ic_horizon,param_overrides_json,ic_periods,excess_pnl,total_excess_return,ann_excess_return,ann_raw_return,max_drawdown,max_dd_days,win_days_ratio,avg_long_count,avg_pool_count,limit_up_blocked_count,limit_up_blocked_ratio,limit_down_blocked_count,suspended_blocked_count,detail_json,evaluated_at)
+             VALUES(?1,?2,'cn_a','1d',0.0,'2024-12-31','2024-01-02','2024-12-31',200,'all-stock','000300.SH',60,'industry','open',0.08,0,10000000.0,1,'{}',200,0.0,0.0,0.0,0.0,0.0,0,0.5,100.0,500.0,0,0.0,0,0,'{}','2024-12-31T00:00:00Z')",
+            params![fid, format!("stale_{tag}")],
+        )
+        .unwrap();
+        let eid = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO study_segment_evals(study_id,factor_id,segment_seq,eval_id) VALUES(?1,?2,2,?3)",
+            params![study_fee.id, fid, eid],
+        )
+        .unwrap();
+    }
+
+    // All holdout pending queries + holdout_eval_status must treat stale 0.0 bps evals as MISSING!
+    assert_eq!(
+        store
+            .pending_accepted_single_factors(study_fee.id, 2)
+            .unwrap()
+            .into_iter()
+            .map(|f| f.id)
+            .collect::<Vec<_>>(),
+        vec![fa.id]
+    );
+    assert_eq!(
+        store
+            .pending_lgbm_evaluations(study_fee.id, 2)
+            .unwrap()
+            .1
+            .into_iter()
+            .map(|(f, _)| f.id)
+            .collect::<Vec<_>>(),
+        vec![lin_id]
+    );
+    assert_eq!(
+        store
+            .pending_gru_evaluations(study_fee.id, 2)
+            .unwrap()
+            .1
+            .into_iter()
+            .map(|(f, _)| f.id)
+            .collect::<Vec<_>>(),
+        vec![gru_id]
+    );
+    let detail_stale = store.get_study_detail(&study_fee.id.to_string()).unwrap();
+    let ho_stale = detail_stale.holdout_eval_status.unwrap();
+    assert_eq!(ho_stale.evaluated_factor_count, 0);
+    assert_eq!(ho_stale.evaluated_model_count, 0);
+    assert!(
+        store
+            .enqueue_study_segment_eval(study_fee.id, 2)
+            .unwrap()
+            .is_some()
+    );
+
+    // Upgrade segment-2 evals to 15.0 bps -> all pending queries become empty & counts reflect evaluated!
+    for (fid, hash, tag) in [
+        (fa.id, fa.expr_hash.as_str(), "fa15"),
+        (lin_id, lin_hash.as_str(), "lin15"),
+        (gru_id, gru_hash.as_str(), "gru15"),
+    ] {
+        let mut rep = make_eval_report(hash, &format!("ho_{tag}"), 15.0, 1.5);
+        rep.config.start_date = "2024-01-02".parse().unwrap();
+        rep.config.end_date = "2024-12-31".parse().unwrap();
+        store
+            .save_factor_eval_in_study(study_fee.id, Some(2), &fid.to_string(), &rep)
+            .unwrap();
+    }
+    assert!(
+        store
+            .pending_accepted_single_factors(study_fee.id, 2)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        store
+            .pending_lgbm_evaluations(study_fee.id, 2)
+            .unwrap()
+            .1
+            .is_empty()
+    );
+    assert!(
+        store
+            .pending_gru_evaluations(study_fee.id, 2)
+            .unwrap()
+            .1
+            .is_empty()
+    );
+    let detail_done = store.get_study_detail(&study_fee.id.to_string()).unwrap();
+    let ho_done = detail_done.holdout_eval_status.unwrap();
+    assert_eq!(ho_done.evaluated_factor_count, 1);
+    assert_eq!(ho_done.evaluated_model_count, 2);
+
+    // Zero-fee holdout study: 0.0 bps eval is immediately counted as evaluated (zero regression).
+    let study_zero = mk_holdout_study("ho_zero", 0.0);
+    store
+        .attach_factor_to_study(study_zero.id, fb.id, StudyFactorOrigin::Manual)
+        .unwrap();
+    conn.execute(
+        "UPDATE studies SET current_segment_seq = 2 WHERE id = ?1",
+        [study_zero.id],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE study_factors SET status = 'accepted' WHERE study_id = ?1 AND factor_id = ?2",
+        params![study_zero.id, fb.id],
+    )
+    .unwrap();
+    let mut rep0 = make_eval_report(&fb.expr_hash, "ho_fb0", 0.0, 1.2);
+    rep0.config.start_date = "2024-01-02".parse().unwrap();
+    rep0.config.end_date = "2024-12-31".parse().unwrap();
+    store
+        .save_factor_eval_in_study(study_zero.id, Some(2), &fb.id.to_string(), &rep0)
+        .unwrap();
+    assert!(
+        store
+            .pending_accepted_single_factors(study_zero.id, 2)
+            .unwrap()
+            .is_empty()
+    );
+    let ho_zero = store
+        .get_study_detail(&study_zero.id.to_string())
+        .unwrap()
+        .holdout_eval_status
+        .unwrap();
+    assert_eq!(ho_zero.evaluated_factor_count, 1);
 }
