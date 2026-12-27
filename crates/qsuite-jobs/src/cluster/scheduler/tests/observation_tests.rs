@@ -53,7 +53,20 @@ fn scanning_another_flow_does_not_grant_or_charge_it() {
 #[test]
 fn unmounted_backtest_requires_matching_epoch_session_and_enqueued_winner() {
     let (_dir, c) = cluster();
-    let _worker = attach(&c, 2);
+    let worker_id = 2;
+    let _worker = attach(&c, worker_id);
+    {
+        let mut nodes = c.nodes.lock().unwrap();
+        let kinds = &mut nodes
+            .get_mut(&worker_id)
+            .unwrap()
+            .hello
+            .capabilities
+            .compute_kinds;
+        if !kinds.contains(&ComputeKind::RunBacktest) {
+            kinds.push(ComputeKind::RunBacktest);
+        }
+    }
     let req = backtest_req(Vec::new());
     let input = Arc::new(Input::new(req.clone(), None).unwrap());
     c.scheduler
