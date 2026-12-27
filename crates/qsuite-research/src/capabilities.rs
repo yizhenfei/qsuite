@@ -1,3 +1,7 @@
+use qsuite_combine::{
+    COMBINE_CONFIG_FIELDS, DEFAULT_POST_NEUTRALIZE_LOOKBACK_DAYS,
+    MAX_POST_NEUTRALIZE_LOOKBACK_DAYS, MIN_POST_NEUTRALIZE_LOOKBACK_DAYS,
+};
 use qsuite_core::MarketDomain;
 use qsuite_factor::{
     BuiltinField, FieldGroup, Op, SYNTAX_OPERATORS, Shape, ValueType, dsl_typing_rules,
@@ -266,6 +270,51 @@ pub struct TypingRules {
     pub market_constraints: &'static [&'static str],
 }
 
+#[derive(Serialize)]
+pub struct CombineCapabilities {
+    pub model_kinds: Vec<&'static str>,
+    pub linear_methods: Vec<&'static str>,
+    pub config_fields: &'static [&'static str],
+    pub post_neutralize: PostNeutralizeCapabilities,
+}
+
+#[derive(Serialize)]
+pub struct PostNeutralizeCapabilities {
+    pub markets: Vec<&'static str>,
+    pub styles: Vec<&'static str>,
+    pub controls: Vec<&'static str>,
+    pub default_lookback_days: usize,
+    pub recommended_lookback_days: [usize; 2],
+    pub lookback_days_range: [usize; 2],
+    pub strength_range: &'static str,
+}
+
+pub fn build_combine_capabilities_for_market(market: Option<MarketDomain>) -> CombineCapabilities {
+    let linear_methods = match market {
+        Some(MarketDomain::Crypto) => vec!["regularized"],
+        Some(MarketDomain::CnA) | None => {
+            vec!["regularized", "equal_rank", "winsor_zscore", "ic_ir_linear"]
+        }
+    };
+    CombineCapabilities {
+        model_kinds: vec!["lgbm", "linear"],
+        linear_methods,
+        config_fields: COMBINE_CONFIG_FIELDS,
+        post_neutralize: PostNeutralizeCapabilities {
+            markets: vec!["cn_a"],
+            styles: vec!["vol"],
+            controls: vec!["sector_size", "none"],
+            default_lookback_days: DEFAULT_POST_NEUTRALIZE_LOOKBACK_DAYS,
+            recommended_lookback_days: [20, 60],
+            lookback_days_range: [
+                MIN_POST_NEUTRALIZE_LOOKBACK_DAYS,
+                MAX_POST_NEUTRALIZE_LOOKBACK_DAYS,
+            ],
+            strength_range: "(0.0, 1.0]",
+        },
+    }
+}
+
 pub fn build_data_store_capabilities(market_dir: &std::path::Path) -> DataStoreCapabilities {
     DataStoreCapabilities::read(&DataStore::new(market_dir))
 }
@@ -444,5 +493,26 @@ mod tests {
         assert!(tables.future_daily_bar);
         assert!(tables.future_dominant);
         assert_eq!(caps.available_future_products, vec!["IF", "IM", "T"]);
+
+        let combine_all = build_combine_capabilities_for_market(None);
+        assert_eq!(combine_all.model_kinds, vec!["lgbm", "linear"]);
+        assert!(combine_all.linear_methods.contains(&"equal_rank"));
+        assert!(combine_all.config_fields.contains(&"post_neutralize"));
+        assert_eq!(combine_all.post_neutralize.markets, vec!["cn_a"]);
+        assert_eq!(combine_all.post_neutralize.styles, vec!["vol"]);
+        assert_eq!(
+            combine_all.post_neutralize.controls,
+            vec!["sector_size", "none"]
+        );
+        assert_eq!(combine_all.post_neutralize.default_lookback_days, 20);
+        assert_eq!(
+            combine_all.post_neutralize.recommended_lookback_days,
+            [20, 60]
+        );
+        assert_eq!(combine_all.post_neutralize.lookback_days_range, [5, 250]);
+        assert_eq!(combine_all.post_neutralize.strength_range, "(0.0, 1.0]");
+
+        let combine_crypto = build_combine_capabilities_for_market(Some(MarketDomain::Crypto));
+        assert_eq!(combine_crypto.linear_methods, vec!["regularized"]);
     }
 }

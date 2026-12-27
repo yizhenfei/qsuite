@@ -735,6 +735,83 @@ fn is_zero_usize(v: &usize) -> bool {
 }
 
 pub const DEFAULT_TS_NORM_WINDOW: usize = 240;
+pub const DEFAULT_POST_NEUTRALIZE_LOOKBACK_DAYS: usize = 20;
+pub const MIN_POST_NEUTRALIZE_LOOKBACK_DAYS: usize = 5;
+pub const MAX_POST_NEUTRALIZE_LOOKBACK_DAYS: usize = 250;
+
+fn default_post_neutralize_lookback_days() -> usize {
+    DEFAULT_POST_NEUTRALIZE_LOOKBACK_DAYS
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PostNeutralizeStyle {
+    Vol,
+}
+
+impl fmt::Display for PostNeutralizeStyle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Vol => "vol",
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PostNeutralizeControls {
+    #[default]
+    SectorSize,
+    None,
+}
+
+impl fmt::Display for PostNeutralizeControls {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::SectorSize => "sector_size",
+            Self::None => "none",
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PostNeutralizeConfig {
+    pub style: PostNeutralizeStyle,
+    #[serde(default = "default_post_neutralize_lookback_days")]
+    pub lookback_days: usize,
+    pub strength: f64,
+    #[serde(default)]
+    pub controls: PostNeutralizeControls,
+}
+
+impl PostNeutralizeConfig {
+    pub fn validate(&self) -> Result<(), CombineTypeError> {
+        if !(MIN_POST_NEUTRALIZE_LOOKBACK_DAYS..=MAX_POST_NEUTRALIZE_LOOKBACK_DAYS)
+            .contains(&self.lookback_days)
+        {
+            return Err(CombineTypeError::InvalidConfig(format!(
+                "post_neutralize.lookback_days must be in {MIN_POST_NEUTRALIZE_LOOKBACK_DAYS}..={MAX_POST_NEUTRALIZE_LOOKBACK_DAYS}"
+            )));
+        }
+        if !(self.strength.is_finite() && self.strength > 0.0 && self.strength <= 1.0) {
+            return Err(CombineTypeError::InvalidConfig(
+                "post_neutralize.strength must be finite and in (0, 1]".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl fmt::Display for PostNeutralizeConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{}(lookback={}, strength={}, controls={})",
+            self.style, self.lookback_days, self.strength, self.controls
+        )
+    }
+}
 
 pub const COMBINE_CONFIG_FIELDS: &[&str] = &[
     "window_mode",
@@ -749,6 +826,7 @@ pub const COMBINE_CONFIG_FIELDS: &[&str] = &[
     "sample_weight_mode",
     "ensemble_seeds",
     "signal_ema_halflife",
+    "post_neutralize",
     "sample_filter",
     "rank_within_filtered",
     "predict_scope",
@@ -780,6 +858,8 @@ pub struct CombineConfig {
     pub ensemble_seeds: Option<Vec<u64>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signal_ema_halflife: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub post_neutralize: Option<PostNeutralizeConfig>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sample_filter: Option<Box<crate::combine::SampleFilter>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -816,6 +896,7 @@ impl Default for CombineConfig {
             sample_weight_mode: SampleWeightMode::Uniform,
             ensemble_seeds: None,
             signal_ema_halflife: None,
+            post_neutralize: None,
             sample_filter: None,
             rank_within_filtered: None,
             predict_scope: None,
@@ -955,6 +1036,7 @@ impl CombineConfig {
             preprocess: self.effective_preprocess(),
             sampling: self.sampling(),
             signal_ema_halflife: self.signal_ema_halflife,
+            post_neutralize: self.post_neutralize.clone(),
             winsor_clip_sigma: self.effective_winsor_clip_sigma(),
             ts_zscore_col_indices: Vec::new(),
             ts_norm_window: self
@@ -1023,6 +1105,16 @@ impl CombineConfig {
             return Err(CombineTypeError::InvalidConfig(
                 "signal_ema_halflife must be finite and positive".into(),
             ));
+        }
+        if let Some(post_neutralize) = &self.post_neutralize {
+            post_neutralize.validate()?;
+            if self.preprocess == FeaturePreprocess::TsZscore
+                || self.label_mode == LabelMode::VolScaledReturn
+            {
+                return Err(CombineTypeError::InvalidConfig(
+                    "post_neutralize is only supported for cross-sectional combine".into(),
+                ));
+            }
         }
         if let Some(extra_ids) = &self.extra_factor_ids {
             if extra_ids.is_empty() || extra_ids.len() > 32 {
@@ -1594,6 +1686,7 @@ mod bundle_tests {
             "sample_weight_mode",
             "ensemble_seeds",
             "signal_ema_halflife",
+            "post_neutralize",
             "lambdarank_truncation_level",
             "linear",
         ] {
@@ -1644,6 +1737,12 @@ mod bundle_tests {
             sample_weight_mode: SampleWeightMode::Uniform,
             ensemble_seeds: Some(vec![42, 1024, 2025]),
             signal_ema_halflife: Some(2.0),
+            post_neutralize: Some(PostNeutralizeConfig {
+                style: PostNeutralizeStyle::Vol,
+                lookback_days: 20,
+                strength: 0.5,
+                controls: PostNeutralizeControls::SectorSize,
+            }),
             lgbm: TrainParams {
                 objective: Objective::LambdaRank,
                 lambdarank_truncation_level: Some(50),
@@ -1652,6 +1751,79 @@ mod bundle_tests {
             ..Default::default()
         };
         assert!(good.validate().is_ok());
+        assert_eq!(good.projection().post_neutralize, good.post_neutralize);
+        assert_eq!(
+            good.post_neutralize.as_ref().unwrap().to_string(),
+            "vol(lookback=20, strength=0.5, controls=sector_size)"
+        );
+        assert_eq!(PostNeutralizeControls::None.to_string(), "none");
+
+        // Null / omitted post_neutralize round-trips to None without polluting JSON
+        let null_pn: CombineConfig = serde_json::from_str(r#"{"post_neutralize":null}"#).unwrap();
+        assert_eq!(null_pn.post_neutralize, None);
+        assert!(
+            !serde_json::to_string(&null_pn)
+                .unwrap()
+                .contains("post_neutralize")
+        );
+
+        // Defaults fill lookback_days=20 and controls=sector_size
+        let default_pn: CombineConfig =
+            serde_json::from_str(r#"{"post_neutralize":{"style":"vol","strength":0.6}}"#).unwrap();
+        assert_eq!(
+            default_pn.post_neutralize,
+            Some(PostNeutralizeConfig {
+                style: PostNeutralizeStyle::Vol,
+                lookback_days: 20,
+                strength: 0.6,
+                controls: PostNeutralizeControls::SectorSize,
+            })
+        );
+        assert!(default_pn.validate().is_ok());
+        assert!(
+            serde_json::from_str::<CombineConfig>(
+                r#"{"post_neutralize":{"style":"vol","strength":0.6,"bogus":1}}"#
+            )
+            .is_err()
+        );
+
+        // Invalid lookback_days and strength
+        for bad_lb in [0, 4, 251] {
+            let cfg = CombineConfig {
+                post_neutralize: Some(PostNeutralizeConfig {
+                    style: PostNeutralizeStyle::Vol,
+                    lookback_days: bad_lb,
+                    strength: 0.5,
+                    controls: PostNeutralizeControls::SectorSize,
+                }),
+                ..Default::default()
+            };
+            assert!(cfg.validate().is_err(), "lookback_days={bad_lb}");
+        }
+        for bad_s in [0.0, -0.1, 1.01, f64::NAN, f64::INFINITY] {
+            let cfg = CombineConfig {
+                post_neutralize: Some(PostNeutralizeConfig {
+                    style: PostNeutralizeStyle::Vol,
+                    lookback_days: 20,
+                    strength: bad_s,
+                    controls: PostNeutralizeControls::None,
+                }),
+                ..Default::default()
+            };
+            assert!(cfg.validate().is_err(), "strength={bad_s}");
+        }
+        // Time-series modes reject post_neutralize
+        let ts_cfg = CombineConfig {
+            preprocess: FeaturePreprocess::TsZscore,
+            post_neutralize: Some(PostNeutralizeConfig {
+                style: PostNeutralizeStyle::Vol,
+                lookback_days: 20,
+                strength: 0.5,
+                controls: PostNeutralizeControls::None,
+            }),
+            ..Default::default()
+        };
+        assert!(ts_cfg.validate().is_err());
         assert_eq!(good.resolved_seeds().unwrap(), [42, 1024, 2025]);
         assert!(good.lgbm.to_param_string().contains("objective=lambdarank"));
         assert!(good.lgbm.to_param_string().contains("metric=ndcg"));

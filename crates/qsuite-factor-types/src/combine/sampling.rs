@@ -1,4 +1,4 @@
-use super::{CombineTypeError, FeaturePreprocess};
+use super::{CombineTypeError, FeaturePreprocess, PostNeutralizeConfig};
 use qsuite_core::{Decimal, OwnershipType, parse_decimal_flexible};
 use serde::{Deserialize, Serialize};
 
@@ -117,6 +117,7 @@ pub struct Projection {
     pub preprocess: FeaturePreprocess,
     pub sampling: Option<Sampling>,
     pub signal_ema_halflife: Option<f64>,
+    pub post_neutralize: Option<PostNeutralizeConfig>,
     pub winsor_clip_sigma: Option<f64>,
     pub ts_zscore_col_indices: Vec<usize>,
     pub ts_norm_window: Option<usize>,
@@ -127,6 +128,7 @@ impl From<FeaturePreprocess> for Projection {
             preprocess,
             sampling: None,
             signal_ema_halflife: None,
+            post_neutralize: None,
             winsor_clip_sigma: None,
             ts_zscore_col_indices: Vec::new(),
             ts_norm_window: None,

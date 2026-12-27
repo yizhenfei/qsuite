@@ -156,6 +156,7 @@ fn project_source<T>(
             preprocess,
             sampling,
             signal_ema_halflife,
+            post_neutralize,
             winsor_clip_sigma,
             input_exprs,
             extra_exprs,
@@ -165,6 +166,7 @@ fn project_source<T>(
             model_blob,
             ..
         } => {
+            source.validate_combine_projection()?;
             let model_bytes = model_blob.bytes(blobs)?;
             verify_blob_sha256(model_bytes, model_sha256)?;
             let fold_models = qsuite_combine::decode_fold_models_blob(model_bytes)
@@ -174,12 +176,16 @@ fn project_source<T>(
                 .chain(extra_exprs.iter())
                 .map(|s| check_factor(&FactorSpec::parse_toml(s)?))
                 .collect::<Result<Vec<_>, _>>()?;
-            let warmup = qsuite_combine::combine_inference_warmup(
+            let warmup = qsuite_combine::combine_inference_warmup_for_projection(
                 &unified_checked,
                 ts_zscore_col_indices,
                 *ts_norm_window,
+                post_neutralize.as_ref(),
             );
-            let fields = qsuite_combine::combine_fields(&unified_checked);
+            let fields = qsuite_combine::combine_fields_for_projection(
+                &unified_checked,
+                post_neutralize.as_ref(),
+            );
             let mut pred_engine = data.fork_admitted_session();
             let ctx = EvalContext::prepare(data, eval, warmup, fields.clone())?;
             let earliest = fold_models
@@ -191,6 +197,7 @@ fn project_source<T>(
                 preprocess: *preprocess,
                 sampling: sampling.clone(),
                 signal_ema_halflife: *signal_ema_halflife,
+                post_neutralize: post_neutralize.clone(),
                 winsor_clip_sigma: *winsor_clip_sigma,
                 ts_norm_window: *ts_norm_window,
                 ts_zscore_col_indices: ts_zscore_col_indices.clone(),
@@ -661,6 +668,11 @@ impl KernelSession<'_> {
                 threshold,
                 history,
             } => {
+                for (_, item) in &history {
+                    if let GruReference::Source(source) = item {
+                        source.validate_combine_projection()?;
+                    }
+                }
                 let candidate = candidate.unpack(&blobs)?;
                 let has_gru = history.iter().any(|(_, r)| {
                     matches!(r, GruReference::Source(s) if matches!(s.as_ref(), WireFactorSource::Gru { .. }))
@@ -727,6 +739,10 @@ impl KernelSession<'_> {
                 )
             }
             GruEvalTask::Exact { candidate, history } => {
+                candidate.validate_combine_projection()?;
+                for (_, source) in &history {
+                    source.validate_combine_projection()?;
+                }
                 let has_gru = matches!(candidate.as_ref(), WireFactorSource::Gru { .. })
                     || history
                         .iter()
@@ -792,6 +808,9 @@ impl KernelSession<'_> {
                 EvalGruResponse::CorrPairs(rows.into_iter().collect::<Result<_, _>>()?)
             }
             GruEvalTask::CorrMatrix { queries, targets } => {
+                for (_, source) in queries.iter().chain(targets.iter()) {
+                    source.validate_combine_projection()?;
+                }
                 let has_gru = queries
                     .iter()
                     .chain(targets.iter())
@@ -995,4 +1014,209 @@ fn forward_gru_progress_uses_global_folds_total_in_sharded_mode() {
     }
     assert_eq!(lines[0], "折 9/15 · 种子 1/2 (42) · epoch 3/10");
     assert_eq!(lines[1], "样本外推理 折 9/15");
+}
+
+#[test]
+fn corr_matrix_exact_and_screen_reject_invalid_combine_post_neutralize() {
+    use qsuite_factor_types::combine::{
+        CombineModelKind, FeaturePreprocess, FoldModelSnapshot, LinearFoldModel,
+        PostNeutralizeConfig, PostNeutralizeControls, PostNeutralizeStyle, encode_fold_models_blob,
+    };
+
+    let (_dir, mut data) = super::curation::seed_market();
+    let mut eval = EvalConfig::new("2024-01-03".parse().unwrap());
+    eval.universe = qsuite_eval::UniverseSpec::AllStock;
+    eval.neutralize = Some(qsuite_eval::NeutralizeMode::None);
+    eval.min_list_days = 0;
+
+    let folds = vec![FoldModelSnapshot {
+        fold_index: 0,
+        pred_start: "2024-01-03".parse().unwrap(),
+        pred_end: "2024-02-01".parse().unwrap(),
+        best_iteration: 1,
+        model_str: String::new(),
+        members: vec![],
+        linear: Some(LinearFoldModel {
+            intercept: 0.0,
+            weights: vec![0.5, 0.5],
+            feature_means: vec![0.0, 0.0],
+            feature_scales: vec![1.0, 1.0],
+            selected_alpha: 0.0,
+            min_valid_feature_ratio: 0.5,
+        }),
+        active_input_indices: None,
+    }];
+    let model_bytes = encode_fold_models_blob(&folds).unwrap();
+    let model_sha = sha256_hex(&model_bytes);
+    let model_blob = BlobRef {
+        offset: 0,
+        len: model_bytes.len() as u32,
+    };
+    let expr_src = WireFactorSource::Expr {
+        expr_toml: "[steps]\noutput='close'".into(),
+    };
+    let base_pn = PostNeutralizeConfig {
+        style: PostNeutralizeStyle::Vol,
+        lookback_days: 20,
+        strength: 0.5,
+        controls: PostNeutralizeControls::SectorSize,
+    };
+    let bad_pns = [
+        PostNeutralizeConfig {
+            strength: 0.0,
+            ..base_pn.clone()
+        },
+        PostNeutralizeConfig {
+            strength: -0.1,
+            ..base_pn.clone()
+        },
+        PostNeutralizeConfig {
+            strength: 1.1,
+            ..base_pn.clone()
+        },
+        PostNeutralizeConfig {
+            strength: f64::NAN,
+            ..base_pn.clone()
+        },
+        PostNeutralizeConfig {
+            strength: f64::INFINITY,
+            ..base_pn.clone()
+        },
+        PostNeutralizeConfig {
+            lookback_days: 4,
+            ..base_pn.clone()
+        },
+        PostNeutralizeConfig {
+            lookback_days: 251,
+            ..base_pn
+        },
+    ];
+    let make_combine = |pn: PostNeutralizeConfig| WireFactorSource::Combine {
+        model_kind: CombineModelKind::Linear,
+        preprocess: FeaturePreprocess::CsRank,
+        sampling: None,
+        signal_ema_halflife: None,
+        post_neutralize: Some(pn),
+        winsor_clip_sigma: None,
+        train_universe: eval.universe.clone(),
+        train_benchmark: eval.resolved_benchmark(),
+        train_min_list_days: 0,
+        input_exprs: vec![
+            "[steps]\noutput='open'".into(),
+            "[steps]\noutput='close'".into(),
+        ],
+        extra_exprs: vec![],
+        ts_norm_window: None,
+        ts_zscore_col_indices: vec![],
+        model_sha256: model_sha.clone(),
+        model_blob,
+    };
+    let dummy_fp = WireFingerprint {
+        fp_config_hash: "fp".into(),
+        data_latest_date: "2024-01-10".into(),
+        start_date: "2024-01-03".into(),
+        end_date: "2024-01-10".into(),
+        universe: "all-stock".into(),
+        neutralize: qsuite_factor_types::eval::NeutralizeMode::None,
+        sample_days: 1,
+        security_count: 1,
+        coverage_ratio: 1.0,
+        encoding: FingerprintEncoding::Zlib,
+        expanded_len: 1,
+        blob_sha256: model_sha.clone(),
+        data: model_blob,
+    };
+
+    KernelSession::with_local_cache(&mut data, &ComputePool::new(2), |session| {
+        let stop = AtomicBool::new(false);
+        for bad in &bad_pns {
+            let bad_src = make_combine(bad.clone());
+            // CorrMatrix: invalid source in queries or targets must be rejected upfront.
+            let cm_q = session.eval_gru(
+                EvalGruRequest {
+                    eval: eval.clone(),
+                    fp: FingerprintConfig::default(),
+                    task: GruEvalTask::CorrMatrix {
+                        queries: vec![(1, bad_src.clone())],
+                        targets: vec![(2, expr_src.clone())],
+                    },
+                    blobs: model_bytes.clone(),
+                },
+                &stop,
+            );
+            assert!(
+                matches!(cm_q, Err(ProtoError::Invalid("invalid combine projection"))),
+                "CorrMatrix query must reject {bad:?}, got {cm_q:?}"
+            );
+            let cm_t = session.eval_gru(
+                EvalGruRequest {
+                    eval: eval.clone(),
+                    fp: FingerprintConfig::default(),
+                    task: GruEvalTask::CorrMatrix {
+                        queries: vec![(1, expr_src.clone())],
+                        targets: vec![(2, bad_src.clone())],
+                    },
+                    blobs: model_bytes.clone(),
+                },
+                &stop,
+            );
+            assert!(
+                matches!(cm_t, Err(ProtoError::Invalid("invalid combine projection"))),
+                "CorrMatrix target must reject {bad:?}, got {cm_t:?}"
+            );
+
+            // Exact: invalid source in candidate or history must be rejected upfront.
+            let ex_c = session.eval_gru(
+                EvalGruRequest {
+                    eval: eval.clone(),
+                    fp: FingerprintConfig::default(),
+                    task: GruEvalTask::Exact {
+                        candidate: Box::new(bad_src.clone()),
+                        history: vec![(2, expr_src.clone())],
+                    },
+                    blobs: model_bytes.clone(),
+                },
+                &stop,
+            );
+            assert!(
+                matches!(ex_c, Err(ProtoError::Invalid("invalid combine projection"))),
+                "Exact candidate must reject {bad:?}, got {ex_c:?}"
+            );
+            let ex_h = session.eval_gru(
+                EvalGruRequest {
+                    eval: eval.clone(),
+                    fp: FingerprintConfig::default(),
+                    task: GruEvalTask::Exact {
+                        candidate: Box::new(expr_src.clone()),
+                        history: vec![(2, bad_src.clone())],
+                    },
+                    blobs: model_bytes.clone(),
+                },
+                &stop,
+            );
+            assert!(
+                matches!(ex_h, Err(ProtoError::Invalid("invalid combine projection"))),
+                "Exact history must reject {bad:?}, got {ex_h:?}"
+            );
+
+            // Screen: invalid GruReference::Source must be rejected upfront.
+            let sc = session.eval_gru(
+                EvalGruRequest {
+                    eval: eval.clone(),
+                    fp: FingerprintConfig::default(),
+                    task: GruEvalTask::Screen {
+                        candidate: dummy_fp.clone(),
+                        threshold: 0.7,
+                        history: vec![(2, GruReference::Source(Box::new(bad_src)))],
+                    },
+                    blobs: model_bytes.clone(),
+                },
+                &stop,
+            );
+            assert!(
+                matches!(sc, Err(ProtoError::Invalid("invalid combine projection"))),
+                "Screen source must reject {bad:?}, got {sc:?}"
+            );
+        }
+    });
 }

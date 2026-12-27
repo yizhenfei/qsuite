@@ -1380,6 +1380,7 @@ fn load_factor_source_spec_in(
                 preprocess: spec.combine_config.effective_preprocess(),
                 sampling: spec.combine_config.sampling(),
                 signal_ema_halflife: spec.combine_config.signal_ema_halflife,
+                post_neutralize: spec.combine_config.post_neutralize.clone(),
                 winsor_clip_sigma: spec.combine_config.effective_winsor_clip_sigma(),
                 train_universe: spec.train_universe.parse().map_err(|e| {
                     FactorServiceError::Storage(format!(

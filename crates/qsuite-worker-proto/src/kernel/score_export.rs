@@ -196,6 +196,7 @@ impl KernelSession<'_> {
         enforce_budget: impl Fn(),
     ) -> Result<ComputeResponse, ProtoError> {
         check_stop(stop)?;
+        req.source.validate_combine_projection()?;
         if !(1..=500).contains(&req.top_k) {
             return Err(ProtoError::Invalid("top_k must be in 1..=500"));
         }
@@ -293,6 +294,7 @@ impl KernelSession<'_> {
                 preprocess,
                 sampling,
                 signal_ema_halflife,
+                post_neutralize,
                 winsor_clip_sigma,
                 train_universe,
                 train_benchmark,
@@ -333,6 +335,7 @@ impl KernelSession<'_> {
                     preprocess,
                     sampling.as_ref(),
                     signal_ema_halflife,
+                    post_neutralize.as_ref(),
                     winsor_clip_sigma,
                     &train_universe,
                     train_benchmark,
@@ -354,12 +357,16 @@ impl KernelSession<'_> {
                     let fold_models =
                         qsuite_factor_types::combine::decode_fold_models_blob(model_bytes)
                             .map_err(|e| ProtoError::Parse(e.to_string()))?;
-                    let warmup = qsuite_combine::combine_inference_warmup(
+                    let warmup = qsuite_combine::combine_inference_warmup_for_projection(
                         &unified_checked,
                         &ts_zscore_col_indices,
                         ts_norm_window,
+                        post_neutralize.as_ref(),
                     );
-                    let fields = qsuite_combine::combine_fields(&unified_checked);
+                    let fields = qsuite_combine::combine_fields_for_projection(
+                        &unified_checked,
+                        post_neutralize.as_ref(),
+                    );
                     let earliest = fold_models
                         .iter()
                         .map(|m| m.pred_start)
@@ -395,6 +402,7 @@ impl KernelSession<'_> {
                             preprocess,
                             sampling,
                             signal_ema_halflife,
+                            post_neutralize,
                             winsor_clip_sigma,
                             ts_norm_window,
                             ts_zscore_col_indices,
@@ -785,6 +793,7 @@ mod tests {
                 preprocess: cfg.preprocess,
                 sampling: cfg.sampling(),
                 signal_ema_halflife: cfg.signal_ema_halflife,
+                post_neutralize: cfg.post_neutralize.clone(),
                 winsor_clip_sigma: cfg.effective_winsor_clip_sigma(),
                 ts_norm_window: cfg.ts_norm_window,
                 ts_zscore_col_indices: vec![],
@@ -870,6 +879,7 @@ mod tests {
                 preprocess: cfg.preprocess,
                 sampling: cfg.sampling(),
                 signal_ema_halflife: Some(3.0),
+                post_neutralize: cfg.post_neutralize.clone(),
                 winsor_clip_sigma: cfg.effective_winsor_clip_sigma(),
                 ts_norm_window: cfg.ts_norm_window,
                 ts_zscore_col_indices: vec![],
@@ -908,6 +918,7 @@ mod tests {
                 preprocess: cfg.preprocess,
                 sampling: cfg.sampling(),
                 signal_ema_halflife: cfg.signal_ema_halflife,
+                post_neutralize: cfg.post_neutralize.clone(),
                 winsor_clip_sigma: cfg.effective_winsor_clip_sigma(),
                 train_universe: eval.universe.clone(),
                 train_benchmark: eval.resolved_benchmark(),
@@ -1011,5 +1022,449 @@ mod tests {
         }
         assert!(seen > 0);
         assert_eq!(seen, direct_map.len());
+    }
+
+    #[test]
+    fn eval_combine_rejects_invalid_post_neutralize_and_export_matches_replay() {
+        use qsuite_core::{
+            Board, DailyBar, Decimal, IndexConstituent, IndexDailyBar, RiskStatus, SecurityInfo,
+            TradeDate, TradeStatus, TradingCalendar,
+        };
+        use qsuite_eval::UniverseSpec;
+        use qsuite_factor_types::combine::{
+            CombineConfig, LinearMethod, LinearTrainParams, PostNeutralizeConfig,
+            PostNeutralizeControls, PostNeutralizeStyle,
+        };
+        use qsuite_store::DataStore;
+        use std::collections::BTreeMap;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = DataStore::new(dir.path());
+        let first = TradeDate::from_ymd(1990, 12, 19)
+            .unwrap()
+            .days_since_epoch();
+        let dates: Vec<_> = (0..65i32)
+            .map(|i| TradeDate::from_days_since_epoch(first + i + (i + 2) / 5 * 2).unwrap())
+            .collect();
+        let index = "000300.SH".parse().unwrap();
+        let mut securities = vec![SecurityInfo::index(index, "Index", dates[0], None).unwrap()];
+        let index_bars: Vec<_> = dates
+            .iter()
+            .enumerate()
+            .map(|(row, &date)| {
+                let p = Decimal::from(1000 + row as i32);
+                IndexDailyBar::new(index, date, p, p, p, p, p, 100, p).unwrap()
+            })
+            .collect();
+        let mut bars = BTreeMap::<_, Vec<_>>::new();
+        let mut members = Vec::new();
+        for col in 0..35u32 {
+            let id = format!("6000{col:02}.SH").parse().unwrap();
+            securities.push(SecurityInfo::stock(id, Board::Main, "Stock", dates[0], None).unwrap());
+            members.push(IndexConstituent::new(index, id, dates[0], None).unwrap());
+            let mut px = 20.0_f64 + f64::from(col % 5);
+            for (row, &date) in dates.iter().enumerate() {
+                let sign = if (row + col as usize).is_multiple_of(2) {
+                    1.0
+                } else {
+                    -1.0
+                };
+                px = (px * (1.0 + sign * (0.008 + 0.001 * f64::from(col)))).max(1.0);
+                let close = Decimal::new((px * 100.0).round() as i64, 2);
+                let open = Decimal::new(((px * 0.999) * 100.0).round() as i64, 2);
+                let vol = 10_000_i64 + i64::from(35 - col) * 400 + (row as i64 * 13 % 100);
+                bars.entry(date.year()).or_default().push(DailyBar {
+                    security_id: id,
+                    trade_date: date,
+                    open,
+                    high: close.max(open),
+                    low: close.min(open),
+                    close,
+                    pre_close: open,
+                    volume: vol,
+                    amount: Decimal::from(vol * (100 + i64::from(col))),
+                    has_price_limit: false,
+                    limit_up: Decimal::ZERO,
+                    limit_down: Decimal::ZERO,
+                    trade_status: TradeStatus::Trading,
+                    risk_status: RiskStatus::Normal,
+                });
+            }
+        }
+        store
+            .publish_trading_calendar(&TradingCalendar::new(dates.clone()).unwrap())
+            .unwrap();
+        securities.sort_by_key(|s| s.security_id);
+        store.publish_security_info(&securities).unwrap();
+        store.publish_index_tables(&index_bars, &members).unwrap();
+        store.publish_market_tables(&[], &bars, true).unwrap();
+
+        let eval = EvalConfig {
+            start: dates[35],
+            end: Some(dates[58]),
+            universe: UniverseSpec::AllStock,
+            benchmark: Some(index),
+            neutralize: Some(qsuite_eval::NeutralizeMode::None),
+            min_list_days: 0,
+            decay: 0,
+            ..EvalConfig::new(dates[35])
+        };
+        let pn = PostNeutralizeConfig {
+            style: PostNeutralizeStyle::Vol,
+            lookback_days: 20,
+            strength: 0.5,
+            controls: PostNeutralizeControls::None,
+        };
+        let cfg = CombineConfig {
+            linear: Some(LinearTrainParams {
+                method: LinearMethod::EqualRank,
+                ..Default::default()
+            }),
+            post_neutralize: Some(pn.clone()),
+            ..Default::default()
+        };
+        let input_exprs = vec![
+            "[steps]\noutput = 'volume'".to_owned(),
+            "[steps]\noutput = 'amount'".to_owned(),
+        ];
+        let pure_inputs: Vec<WireCombineInputFactor> = input_exprs
+            .iter()
+            .enumerate()
+            .map(|(i, e)| WireCombineInputFactor {
+                id: Some(i as i64 + 1),
+                name: format!("v{i}"),
+                expr_toml: e.clone(),
+            })
+            .collect();
+
+        let mut engine = DataEngine::new(store);
+        let manifest_id = engine.verify_pinned_manifest().unwrap();
+        let pool = ComputePool::new(2);
+        let stop = AtomicBool::new(false);
+        let mut run_out = None;
+        let mut eval_out = None;
+        KernelSession::with_local_cache(&mut engine, &pool, |backend| {
+            let run_req = ComputeRequest::RunCombine(RunCombineRequest {
+                segment_start: eval.start,
+                segment_end: eval.end,
+                eval_template: eval.clone(),
+                combine_config: cfg.clone(),
+                inputs: pure_inputs.clone(),
+                extra_inputs: vec![],
+                factor_set_slices: vec![],
+                fold_index_offset: 0,
+            });
+            let ComputeResponse::CombineCompleted(ran) =
+                backend.execute_request(run_req, &stop).unwrap()
+            else {
+                panic!("expected CombineCompleted");
+            };
+
+            let bad_eval = ComputeRequest::EvalCombine(EvalCombineRequest {
+                segment_start: eval.start,
+                segment_end: eval.end,
+                eval_template: eval.clone(),
+                factor_expr_hash: ran.report.combo_hash.clone(),
+                model_kind: cfg.model_kind(),
+                preprocess: cfg.effective_preprocess(),
+                sampling: cfg.sampling(),
+                signal_ema_halflife: cfg.signal_ema_halflife,
+                post_neutralize: Some(PostNeutralizeConfig {
+                    style: PostNeutralizeStyle::Vol,
+                    lookback_days: 20,
+                    strength: 0.0,
+                    controls: PostNeutralizeControls::None,
+                }),
+                winsor_clip_sigma: cfg.effective_winsor_clip_sigma(),
+                ts_norm_window: None,
+                ts_zscore_col_indices: vec![],
+                inputs: pure_inputs.clone(),
+                extra_inputs: vec![],
+                fold_count: Some(ran.report.folds.len()),
+                model_sha256: ran.model_sha256.clone(),
+                model_blob: ran.model_blob,
+                blobs: ran.blobs.clone(),
+            });
+            assert!(matches!(
+                backend.execute_request(bad_eval, &stop),
+                Err(ProtoError::Invalid(_))
+            ));
+
+            let good_eval = ComputeRequest::EvalCombine(EvalCombineRequest {
+                segment_start: eval.start,
+                segment_end: eval.end,
+                eval_template: eval.clone(),
+                factor_expr_hash: ran.report.combo_hash.clone(),
+                model_kind: cfg.model_kind(),
+                preprocess: cfg.effective_preprocess(),
+                sampling: cfg.sampling(),
+                signal_ema_halflife: cfg.signal_ema_halflife,
+                post_neutralize: Some(pn.clone()),
+                winsor_clip_sigma: cfg.effective_winsor_clip_sigma(),
+                ts_norm_window: None,
+                ts_zscore_col_indices: vec![],
+                inputs: pure_inputs.clone(),
+                extra_inputs: vec![],
+                fold_count: Some(ran.report.folds.len()),
+                model_sha256: ran.model_sha256.clone(),
+                model_blob: ran.model_blob,
+                blobs: ran.blobs.clone(),
+            });
+            let ComputeResponse::CombineEvaluated(ev) =
+                backend.execute_request(good_eval, &stop).unwrap()
+            else {
+                panic!("expected CombineEvaluated");
+            };
+            run_out = Some(*ran);
+            eval_out = Some(*ev);
+        });
+
+        let ran = run_out.unwrap();
+        let ev = eval_out.unwrap();
+        assert_eq!(
+            serde_json::to_vec(&ran.report.eval.daily).unwrap(),
+            serde_json::to_vec(&ev.report.daily).unwrap()
+        );
+
+        let export_req = ExportFactorScoresRequest {
+            blobs: ran.blobs.clone(),
+            market_manifest: manifest_id.as_str().to_owned(),
+            window_start: eval.start,
+            window_end: eval.end.unwrap(),
+            export_start: eval.start,
+            export_end: eval.end.unwrap(),
+            study_universe: eval.universe.clone(),
+            study_benchmark: eval.benchmark,
+            study_min_list_days: eval.min_list_days,
+            source: WireFactorSource::Combine {
+                model_kind: cfg.model_kind(),
+                preprocess: cfg.effective_preprocess(),
+                sampling: cfg.sampling(),
+                signal_ema_halflife: cfg.signal_ema_halflife,
+                post_neutralize: Some(pn.clone()),
+                winsor_clip_sigma: cfg.effective_winsor_clip_sigma(),
+                train_universe: eval.universe.clone(),
+                train_benchmark: eval.resolved_benchmark(),
+                train_min_list_days: eval.min_list_days,
+                input_exprs: input_exprs.clone(),
+                extra_exprs: vec![],
+                ts_norm_window: None,
+                ts_zscore_col_indices: vec![],
+                model_sha256: ran.model_sha256.clone(),
+                model_blob: ran.model_blob,
+            },
+            top_k: 50,
+            bottom_k: 50,
+            format: ExportScoreFormat::Csv,
+        };
+        let panel_cache = DedupPanelCache::new(0);
+        let stash = EphemeralPanelStash::default();
+        let curation = CurationRepCache::default();
+        let signal_cache = Arc::new(BacktestSignalCache::new());
+        let mut session = KernelSession {
+            lgbm_library_path: None,
+            crypto_store: None,
+            data: &mut engine,
+            pool: &pool,
+            broker: None,
+            panel_cache: &panel_cache,
+            stash: &stash,
+            curation: &curation,
+            scratch: None,
+            combine_memory_limit_bytes: None,
+            gru_memory_limit_bytes: None,
+        };
+        let ComputeResponse::FactorScoresExported(exp) = session
+            .export_factor_scores(export_req, &stop, None, &signal_cache, None, 10, || {})
+            .unwrap()
+        else {
+            panic!("expected FactorScoresExported");
+        };
+        let exp = *exp;
+        let unified_checked: Vec<_> = input_exprs
+            .iter()
+            .map(|e| check_factor(&FactorSpec::parse_toml(e).unwrap()).unwrap())
+            .collect();
+        let fold_models =
+            qsuite_factor_types::combine::decode_fold_models_blob(&ran.blobs).unwrap();
+        let warmup = qsuite_combine::combine_inference_warmup_for_projection(
+            &unified_checked,
+            &[],
+            None,
+            cfg.post_neutralize.as_ref(),
+        );
+        assert!(warmup >= 20);
+        let fields = qsuite_combine::combine_fields_for_projection(
+            &unified_checked,
+            cfg.post_neutralize.as_ref(),
+        );
+        let view = engine
+            .prepare(&DataRequest {
+                eval_start: eval.start,
+                eval_end: eval.end,
+                warmup_days: warmup,
+                universe: eval.universe.clone(),
+                benchmark: Some(eval.resolved_benchmark()),
+                min_list_days: eval.min_list_days,
+                fields,
+                sim_context: None,
+            })
+            .unwrap();
+        let direct = qsuite_combine::predict_on_view_with_progress(
+            view,
+            cfg.projection(),
+            &unified_checked,
+            &fold_models,
+            None,
+            Some(2),
+            || false,
+            None,
+        )
+        .unwrap();
+        let direct_map: BTreeMap<(String, String), u64> = direct
+            .into_iter()
+            .filter(|(td, _)| *td >= eval.start && *td <= eval.end.unwrap())
+            .flat_map(|(td, rows)| {
+                let d_str = td.to_string();
+                rows.into_iter()
+                    .filter(|&(_, val)| val.is_finite())
+                    .map(move |(sym, val)| ((d_str.clone(), sym.to_string()), val.to_bits()))
+            })
+            .collect();
+        let csv_text = String::from_utf8(exp.payload).unwrap();
+        let mut seen = 0usize;
+        for line in csv_text.lines().skip(1) {
+            let parts: Vec<&str> = line.split(',').collect();
+            let parsed: f64 = parts[2].parse().unwrap();
+            let expected = direct_map
+                .get(&(parts[0].to_owned(), parts[1].to_owned()))
+                .copied()
+                .expect("exported key must exist");
+            assert_eq!(parsed.to_bits(), expected);
+            seen += 1;
+        }
+        assert!(seen > 0);
+        assert_eq!(seen, direct_map.len());
+
+        // Invalid post_neutralize values must be rejected upfront in both EvalCombine and ExportScores.
+        let mut session = KernelSession {
+            lgbm_library_path: None,
+            crypto_store: None,
+            data: &mut engine,
+            pool: &pool,
+            broker: None,
+            panel_cache: &panel_cache,
+            stash: &stash,
+            curation: &curation,
+            scratch: None,
+            combine_memory_limit_bytes: None,
+            gru_memory_limit_bytes: None,
+        };
+        let invalid_pns = [
+            PostNeutralizeConfig {
+                strength: 0.0,
+                ..pn.clone()
+            },
+            PostNeutralizeConfig {
+                strength: -0.1,
+                ..pn.clone()
+            },
+            PostNeutralizeConfig {
+                strength: 1.1,
+                ..pn.clone()
+            },
+            PostNeutralizeConfig {
+                strength: f64::NAN,
+                ..pn.clone()
+            },
+            PostNeutralizeConfig {
+                strength: f64::INFINITY,
+                ..pn.clone()
+            },
+            PostNeutralizeConfig {
+                lookback_days: 4,
+                ..pn.clone()
+            },
+            PostNeutralizeConfig {
+                lookback_days: 251,
+                ..pn
+            },
+        ];
+        for bad_pn in invalid_pns {
+            let bad_eval = EvalCombineRequest {
+                segment_start: eval.start,
+                segment_end: eval.end,
+                eval_template: eval.clone(),
+                factor_expr_hash: ran.report.combo_hash.clone(),
+                model_kind: cfg.model_kind(),
+                preprocess: cfg.effective_preprocess(),
+                sampling: cfg.sampling(),
+                signal_ema_halflife: cfg.signal_ema_halflife,
+                post_neutralize: Some(bad_pn.clone()),
+                winsor_clip_sigma: cfg.effective_winsor_clip_sigma(),
+                ts_norm_window: None,
+                ts_zscore_col_indices: vec![],
+                inputs: pure_inputs.clone(),
+                extra_inputs: vec![],
+                fold_count: Some(ran.fold_summaries.len()),
+                model_sha256: ran.model_sha256.clone(),
+                model_blob: ran.model_blob,
+                blobs: ran.blobs.clone(),
+            };
+            assert!(
+                matches!(
+                    session.eval_combine(bad_eval, &stop),
+                    Err(ProtoError::Invalid("invalid combine projection"))
+                ),
+                "eval_combine must reject {bad_pn:?}"
+            );
+
+            let bad_export = ExportFactorScoresRequest {
+                blobs: ran.blobs.clone(),
+                market_manifest: manifest_id.as_str().to_owned(),
+                window_start: eval.start,
+                window_end: eval.end.unwrap(),
+                export_start: eval.start,
+                export_end: eval.end.unwrap(),
+                study_universe: eval.universe.clone(),
+                study_benchmark: eval.benchmark,
+                study_min_list_days: eval.min_list_days,
+                source: WireFactorSource::Combine {
+                    model_kind: cfg.model_kind(),
+                    preprocess: cfg.effective_preprocess(),
+                    sampling: cfg.sampling(),
+                    signal_ema_halflife: cfg.signal_ema_halflife,
+                    post_neutralize: Some(bad_pn.clone()),
+                    winsor_clip_sigma: cfg.effective_winsor_clip_sigma(),
+                    train_universe: eval.universe.clone(),
+                    train_benchmark: eval.resolved_benchmark(),
+                    train_min_list_days: eval.min_list_days,
+                    input_exprs: input_exprs.clone(),
+                    extra_exprs: vec![],
+                    ts_norm_window: None,
+                    ts_zscore_col_indices: vec![],
+                    model_sha256: ran.model_sha256.clone(),
+                    model_blob: ran.model_blob,
+                },
+                top_k: 50,
+                bottom_k: 50,
+                format: ExportScoreFormat::Csv,
+            };
+            assert!(
+                matches!(
+                    session.export_factor_scores(
+                        bad_export,
+                        &stop,
+                        None,
+                        &signal_cache,
+                        None,
+                        10,
+                        || {}
+                    ),
+                    Err(ProtoError::Invalid("invalid combine projection"))
+                ),
+                "export_factor_scores must reject {bad_pn:?}"
+            );
+        }
     }
 }

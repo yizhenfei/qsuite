@@ -341,6 +341,8 @@ pub enum FactorSourceSpec {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         signal_ema_halflife: Option<f64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        post_neutralize: Option<crate::combine::PostNeutralizeConfig>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         winsor_clip_sigma: Option<f64>,
         train_universe: crate::eval::UniverseSpec,
         train_benchmark: qsuite_core::SecurityId,

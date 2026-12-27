@@ -105,6 +105,7 @@ pub(super) struct CombineSource<'a> {
     pub preprocess: FeaturePreprocess,
     pub sampling: Option<&'a qsuite_combine::Sampling>,
     pub signal_ema_halflife: Option<f64>,
+    pub post_neutralize: Option<&'a qsuite_factor_types::combine::PostNeutralizeConfig>,
     pub winsor_clip_sigma: Option<f64>,
     pub train_universe: &'a UniverseSpec,
     pub train_benchmark: SecurityId,
@@ -119,7 +120,7 @@ pub(super) struct CombineSource<'a> {
 impl CombineSource<'_> {
     pub(super) fn digest(&self) -> [u8; 32] {
         let mut h = Sha256::new();
-        feed_bytes(&mut h, b"combine:v10");
+        feed_bytes(&mut h, b"combine:v11");
         feed_json(&mut h, &self.model_kind);
         feed_json(&mut h, &self.preprocess);
         feed_json(&mut h, &self.sampling);
@@ -132,6 +133,13 @@ impl CombineSource<'_> {
             if let Some(v) = value {
                 h.update(v.to_bits().to_le_bytes());
             }
+        }
+        h.update([u8::from(self.post_neutralize.is_some())]);
+        if let Some(pn) = self.post_neutralize {
+            feed_json(&mut h, &pn.style);
+            h.update((pn.lookback_days as u64).to_le_bytes());
+            h.update(pn.strength.to_bits().to_le_bytes());
+            feed_json(&mut h, &pn.controls);
         }
         feed_json(&mut h, self.train_universe);
         feed_bytes(&mut h, self.train_benchmark.to_string().as_bytes());
@@ -236,6 +244,7 @@ impl BacktestSignalKey {
         preprocess: FeaturePreprocess,
         sampling: Option<&qsuite_combine::Sampling>,
         signal_ema_halflife: Option<f64>,
+        post_neutralize: Option<&qsuite_factor_types::combine::PostNeutralizeConfig>,
         winsor_clip_sigma: Option<f64>,
         train_universe: &UniverseSpec,
         train_benchmark: SecurityId,
@@ -253,6 +262,7 @@ impl BacktestSignalKey {
             preprocess,
             sampling,
             signal_ema_halflife,
+            post_neutralize,
             winsor_clip_sigma,
             train_universe,
             train_benchmark,
@@ -2363,6 +2373,7 @@ mod tests {
                 FeaturePreprocess::CsZscore,
                 None,
                 Some(3.0),
+                None,
                 sigma,
                 &UniverseSpec::AllStock,
                 bench,
@@ -2392,6 +2403,7 @@ mod tests {
             None,
             Some(3.0),
             None,
+            None,
             &UniverseSpec::AllStock,
             bench,
             60,
@@ -2404,6 +2416,75 @@ mod tests {
             "sha-1",
         );
         assert_ne!(k_none, k_ts);
+
+        // Cache key tracks post_neutralize and preserves range reuse when EMA is absent
+        let mk_pn =
+            |strength: f64, controls: qsuite_factor_types::combine::PostNeutralizeControls| {
+                let pn = qsuite_factor_types::combine::PostNeutralizeConfig {
+                    style: qsuite_factor_types::combine::PostNeutralizeStyle::Vol,
+                    lookback_days: 20,
+                    strength,
+                    controls,
+                };
+                BacktestSignalKey::for_combine(
+                    "m1".into(),
+                    start,
+                    end,
+                    qsuite_factor_types::combine::CombineModelKind::Linear,
+                    FeaturePreprocess::CsZscore,
+                    None,
+                    None,
+                    Some(&pn),
+                    None,
+                    &UniverseSpec::AllStock,
+                    bench,
+                    60,
+                    &checked,
+                    &exprs,
+                    &[],
+                    &[],
+                    None,
+                    &[],
+                    "sha-1",
+                )
+            };
+        let k_pn_none = BacktestSignalKey::for_combine(
+            "m1".into(),
+            start,
+            end,
+            qsuite_factor_types::combine::CombineModelKind::Linear,
+            FeaturePreprocess::CsZscore,
+            None,
+            None,
+            None,
+            None,
+            &UniverseSpec::AllStock,
+            bench,
+            60,
+            &checked,
+            &exprs,
+            &[],
+            &[],
+            None,
+            &[],
+            "sha-1",
+        );
+        let k_pn_ss = mk_pn(
+            0.5,
+            qsuite_factor_types::combine::PostNeutralizeControls::SectorSize,
+        );
+        let k_pn_ss_75 = mk_pn(
+            0.75,
+            qsuite_factor_types::combine::PostNeutralizeControls::SectorSize,
+        );
+        let k_pn_raw = mk_pn(
+            0.5,
+            qsuite_factor_types::combine::PostNeutralizeControls::None,
+        );
+        assert_ne!(k_pn_none, k_pn_ss);
+        assert_ne!(k_pn_ss, k_pn_ss_75);
+        assert_ne!(k_pn_ss, k_pn_raw);
+        assert_eq!(k_pn_ss.reuse, k_pn_none.reuse);
     }
 
     #[test]
@@ -2437,6 +2518,7 @@ mod tests {
                 qsuite_factor_types::combine::CombineModelKind::Linear,
                 FeaturePreprocess::CsZscore,
                 Some(&sampling),
+                None,
                 None,
                 None,
                 &UniverseSpec::AllStock,

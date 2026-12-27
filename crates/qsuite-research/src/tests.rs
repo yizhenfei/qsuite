@@ -4201,6 +4201,292 @@ fn segment_eval_allows_cross_study_static_factor_set_and_rejects_cross_study_rol
     }
 }
 
+#[test]
+fn rolling_continuation_inherits_post_neutralize_and_preserves_segment1() {
+    use qsuite_core::*;
+    use qsuite_factor_types::FactorSourceSpec;
+    use qsuite_factor_types::combine::{
+        CombineConfig, LinearMethod, LinearTrainParams, PostNeutralizeConfig,
+        PostNeutralizeControls, PostNeutralizeStyle,
+    };
+
+    let f = Fixture::empty();
+    let market = qsuite_store::DataStore::new(f.dir.join("market"));
+    let blobs_dir = f.dir.join("blobs");
+    let mut dates = Vec::new();
+    for year in 2021..=2024 {
+        for month in 1..=12u8 {
+            for d in 1..=12u8 {
+                if let Ok(td) = TradeDate::from_ymd(year, month, d) {
+                    dates.push(td);
+                }
+            }
+        }
+    }
+    let listed = "2010-01-01".parse().unwrap();
+    let mut securities =
+        vec![SecurityInfo::index("000300.SH".parse().unwrap(), "Index", listed, None).unwrap()];
+    let mut bars_by_year: std::collections::BTreeMap<i32, Vec<DailyBar>> =
+        std::collections::BTreeMap::new();
+    let mut industries = Vec::new();
+    let mut capitals = Vec::new();
+    let sector_names = ["银行", "电子", "医药", "化工"];
+    for i in 0..36u32 {
+        let id = format!("6000{i:02}.SH").parse().unwrap();
+        securities.push(SecurityInfo::stock(id, Board::Main, "Stock", listed, None).unwrap());
+        let sec = sector_names[(i % 4) as usize];
+        industries.push(SecurityIndustry {
+            security_id: id,
+            in_date: listed,
+            out_date: None,
+            sector: sec.into(),
+            industry: format!("{sec}细分"),
+            subindustry: format!("{sec}三级"),
+        });
+        capitals.push(ShareCapital {
+            security_id: id,
+            change_date: listed,
+            total_shares: 1_000_000_000 + i64::from(36 - i) * 30_000_000,
+            circulating_shares: 800_000_000 + i64::from(36 - i) * 20_000_000,
+        });
+        let mut px = 20.0_f64 + f64::from(i % 5);
+        for (t, &td) in dates.iter().enumerate() {
+            let sign = if (t + i as usize).is_multiple_of(2) {
+                1.0
+            } else {
+                -1.0
+            };
+            let ret = sign * (0.008 + 0.0008 * f64::from(i));
+            px = (px * (1.0 + ret)).max(1.0);
+            let close_dec = Decimal::new((px * 100.0).round() as i64, 2);
+            let open_dec = Decimal::new(((px * 0.999) * 100.0).round() as i64, 2);
+            let vol = 5000_i64 + i64::from(36 - i) * 200 + (t as i64 * 13 % 100);
+            bars_by_year.entry(td.year()).or_default().push(DailyBar {
+                security_id: id,
+                trade_date: td,
+                open: open_dec,
+                high: close_dec.max(open_dec),
+                low: close_dec.min(open_dec),
+                close: close_dec,
+                pre_close: open_dec,
+                volume: vol,
+                amount: Decimal::from(vol * 100),
+                has_price_limit: false,
+                limit_up: Decimal::ZERO,
+                limit_down: Decimal::ZERO,
+                trade_status: TradeStatus::Trading,
+                risk_status: RiskStatus::Normal,
+            });
+        }
+    }
+    market
+        .publish_trading_calendar(
+            &TradingCalendar::new(
+                std::iter::once(CALENDAR_START_DATE)
+                    .chain(dates.iter().copied())
+                    .collect(),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    securities.sort_by_key(|s| s.security_id);
+    market.publish_security_info(&securities).unwrap();
+    market.publish_security_industry(&industries).unwrap();
+    market.publish_share_capital(&capitals).unwrap();
+    market
+        .publish_market_tables(&[], &bars_by_year, true)
+        .unwrap();
+    let mut data = qsuite_data_engine::DataEngine::new(market);
+
+    let segments = [
+        StudySegmentInput {
+            name: "train".into(),
+            start_date: "2022-01-01".into(),
+            end_date: Some("2023-06-30".into()),
+        },
+        StudySegmentInput {
+            name: "holdout".into(),
+            start_date: "2023-07-01".into(),
+            end_date: Some("2024-12-12".into()),
+        },
+    ];
+    let phases = [
+        binding(PhaseKind::FactorScreening, 1),
+        binding(PhaseKind::FactorCombine, 1),
+        binding(PhaseKind::HoldoutAudit, 2),
+    ];
+    let mut s_in = study_input("pn-rolling-e2e", &segments, &phases);
+    s_in.min_list_days = 0;
+    s_in.neutralize = "sector_size";
+    s_in.ignore_discovery_watermark = true;
+    s_in.holdout_policy = HoldoutCombinePolicy::RollingContinuation;
+    let study = f.store.create_study(s_in).unwrap();
+    let db = Connection::open(f.store.path()).unwrap();
+
+    let mut fids = Vec::new();
+    for (name, toml) in [
+        ("v1", "[steps]\noutput = 'volume'"),
+        ("v2", "[steps]\noutput = 'amount'"),
+    ] {
+        let rec = create_manual_in_study(&f.store, study.id, Some(name), toml);
+        db.execute(
+            "UPDATE study_factors SET status='accepted' WHERE study_id=?1 AND factor_id=?2",
+            [study.id, rec.id],
+        )
+        .unwrap();
+        fids.push(rec.id);
+    }
+
+    let pn = PostNeutralizeConfig {
+        style: PostNeutralizeStyle::Vol,
+        lookback_days: 20,
+        strength: 0.6,
+        controls: PostNeutralizeControls::SectorSize,
+    };
+    let cfg = CombineConfig {
+        train_window: 24,
+        valid_window: 6,
+        retrain_every: 12,
+        label_horizon: 1,
+        embargo_days: Some(2),
+        post_neutralize: Some(pn.clone()),
+        linear: Some(LinearTrainParams {
+            method: LinearMethod::Regularized,
+            alpha: 1.0,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    cfg.validate().unwrap();
+    let run = f
+        .store
+        .create_study_combine_run(
+            Some(&study.id.to_string()),
+            &CreateStudyCombineRunInput {
+                target_name: Some("pn_ridge".into()),
+                description: None,
+                base_factor_id: None,
+                factor_set_id: None,
+                input_factor_ids: Some(fids),
+                combine_config: cfg,
+                tags: vec![],
+            },
+        )
+        .unwrap();
+    let done = f
+        .store
+        .execute_study_combine_run(run.id, &mut data, &blobs_dir, None, None, None)
+        .unwrap();
+    let fid = done.result_factor_id.expect("result factor");
+    let seg1_spec_before = f
+        .store
+        .get_factor_detail_in_study(Some(study.id), &fid.to_string())
+        .unwrap()
+        .lgbm_spec
+        .unwrap();
+    assert_eq!(
+        seg1_spec_before.combine_config.post_neutralize,
+        Some(pn.clone())
+    );
+
+    db.execute(
+        "UPDATE study_factors SET status='accepted' WHERE study_id=?1 AND factor_id=?2",
+        [study.id, fid],
+    )
+    .unwrap();
+    f.store.advance_study(&study.id.to_string()).unwrap();
+    let eval_count = f
+        .store
+        .evaluate_accepted_lgbm_on_segment(study.id, 2, &mut data, &blobs_dir, None, None)
+        .unwrap();
+    assert_eq!(eval_count, 1);
+
+    // Segment 1 spec and CAS blob remain immutable.
+    let seg1_spec_after = f
+        .store
+        .get_factor_detail_in_study(Some(study.id), &fid.to_string())
+        .unwrap()
+        .lgbm_spec
+        .unwrap();
+    assert_eq!(
+        seg1_spec_before.model_blob_sha256,
+        seg1_spec_after.model_blob_sha256
+    );
+    let seg2_model = f
+        .store
+        .get_segment_combine_model(fid, study.id, 2)
+        .unwrap()
+        .expect("segment 2 continuation model");
+    assert_ne!(
+        seg2_model.model_blob_sha256,
+        seg1_spec_before.model_blob_sha256
+    );
+
+    // FactorSourceSpec for segment 2 inherits post_neutralize and points to segment 2 blob.
+    let src = f
+        .store
+        .get_factor_source_spec_for_study_segment(fid, study.id, 2)
+        .unwrap();
+    match src {
+        FactorSourceSpec::Combine {
+            post_neutralize,
+            model_blob_sha256,
+            ..
+        } => {
+            assert_eq!(post_neutralize, Some(pn));
+            assert_eq!(model_blob_sha256.as_str(), seg2_model.model_blob_sha256);
+        }
+        other => panic!("expected Combine source spec, got {other:?}"),
+    }
+
+    // lgbm_eval_request_for_model & evaluate_archived_lgbm_factor must reject invalid post_neutralize upfront.
+    let mut bad_cfg = seg1_spec_after.combine_config.clone();
+    bad_cfg.post_neutralize = Some(PostNeutralizeConfig {
+        style: PostNeutralizeStyle::Vol,
+        lookback_days: 20,
+        strength: 0.0,
+        controls: PostNeutralizeControls::SectorSize,
+    });
+    assert!(
+        crate::combine::lgbm_eval_request_for_model(
+            seg1_spec_after.input_factors.clone(),
+            seg1_spec_after.extra_factors.clone(),
+            seg1_spec_after.model_blob_sha256.clone(),
+            bad_cfg.clone(),
+            vec![],
+            "hash".into(),
+            EvalConfig::new(dates[0]),
+            &blobs_dir,
+        )
+        .is_err()
+    );
+    let mut bad_spec = seg1_spec_after.clone();
+    bad_spec.combine_config = bad_cfg;
+    let factor_rec = f
+        .store
+        .get_factor_detail_in_study(Some(study.id), &fid.to_string())
+        .unwrap()
+        .factor;
+    let mut eval_check = EvalConfig::new(dates[40]);
+    eval_check.end = Some(dates[50]);
+    eval_check.universe = UniverseSpec::AllStock;
+    eval_check.neutralize = Some(NeutralizeMode::SectorSize);
+    eval_check.min_list_days = 0;
+    let ctx_check =
+        EvalContext::prepare(&mut data, &eval_check, 0, qsuite_factor::FieldSet::new()).unwrap();
+    assert!(
+        crate::combine::evaluate_archived_lgbm_factor(
+            &bad_spec,
+            &blobs_dir,
+            None,
+            &ctx_check,
+            &eval_check,
+            &factor_rec,
+        )
+        .is_err()
+    );
+}
+
 mod gp;
 mod gru;
 mod shard_checkpoint;

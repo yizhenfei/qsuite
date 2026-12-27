@@ -1,7 +1,7 @@
 use super::super::backtest_cache::CombineSource;
 use super::*;
 use qsuite_eval::UniverseSpec;
-use qsuite_factor_types::combine::{CombineModelKind, FeaturePreprocess, decode_fold_models_blob};
+use qsuite_factor_types::combine::{CombineModelKind, decode_fold_models_blob};
 
 pub(super) struct ModelContext<'a> {
     pub cache: &'a Arc<BacktestSignalCache>,
@@ -70,6 +70,7 @@ impl ModelContext<'_> {
                 preprocess,
                 sampling,
                 signal_ema_halflife,
+                post_neutralize,
                 winsor_clip_sigma,
                 train_universe,
                 train_benchmark,
@@ -81,20 +82,15 @@ impl ModelContext<'_> {
                 model_sha256,
                 model_blob,
             } => {
+                source.validate_combine_projection()?;
                 let model_bytes = model_blob.bytes(self.attachments)?;
                 verify_blob_sha256(model_bytes, model_sha256)?;
-                if *preprocess == FeaturePreprocess::TsZscore
-                    || [signal_ema_halflife, winsor_clip_sigma]
-                        .into_iter()
-                        .any(|v| v.is_some_and(|x| !x.is_finite() || x <= 0.0))
-                {
-                    return Err(ProtoError::Invalid("invalid combine projection"));
-                }
                 let identity = CombineSource {
                     model_kind: *model_kind,
                     preprocess: *preprocess,
                     sampling: sampling.as_ref(),
                     signal_ema_halflife: *signal_ema_halflife,
+                    post_neutralize: post_neutralize.as_ref(),
                     winsor_clip_sigma: *winsor_clip_sigma,
                     train_universe,
                     train_benchmark: *train_benchmark,
@@ -171,10 +167,11 @@ impl ModelContext<'_> {
                                 "combine model kind or input dimension mismatch",
                             ));
                         }
-                        let warmup = qsuite_combine::combine_inference_warmup(
+                        let warmup = qsuite_combine::combine_inference_warmup_for_projection(
                             &checked,
                             ts_zscore_col_indices,
                             *ts_norm_window,
+                            post_neutralize.as_ref(),
                         );
                         let mut data = session.data.fork_admitted_session();
                         let view = data.prepare(&DataRequest {
@@ -184,7 +181,10 @@ impl ModelContext<'_> {
                             universe: train_universe.clone(),
                             benchmark: Some(*train_benchmark),
                             min_list_days: *train_min_list_days,
-                            fields: qsuite_combine::combine_fields(&checked),
+                            fields: qsuite_combine::combine_fields_for_projection(
+                                &checked,
+                                post_neutralize.as_ref(),
+                            ),
                             sim_context: None,
                         })?;
                         self.verify_view(view)?;
@@ -199,6 +199,7 @@ impl ModelContext<'_> {
                                 preprocess: *preprocess,
                                 sampling: sampling.clone(),
                                 signal_ema_halflife: *signal_ema_halflife,
+                                post_neutralize: post_neutralize.clone(),
                                 winsor_clip_sigma: *winsor_clip_sigma,
                                 ts_norm_window: *ts_norm_window,
                                 ts_zscore_col_indices: ts_zscore_col_indices.clone(),

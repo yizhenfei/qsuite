@@ -7,8 +7,8 @@ use qsuite_jobs::{
     SubmitFactorCorr, SubmitFactorEval, SubmitFactorScoreExport,
 };
 use qsuite_research::capabilities::{
-    build_crypto_data_store_capabilities, build_data_store_capabilities,
-    build_factor_dsl_capabilities_for_market,
+    build_combine_capabilities_for_market, build_crypto_data_store_capabilities,
+    build_data_store_capabilities, build_factor_dsl_capabilities_for_market,
 };
 use qsuite_strategy_compiler::{builtin_strategy_templates, embedded_sdk_files, sdk_fingerprint};
 use qsuite_strategy_sdk::ABI_VERSION;
@@ -68,6 +68,7 @@ pub(super) async fn capabilities(
             "data_store": data_store,
             "crypto_data_store": crypto_data_store,
             "factor_dsl": build_factor_dsl_capabilities_for_market(market),
+            "combine": build_combine_capabilities_for_market(market),
             "strategy_sdk": {
                 "abi_version": ABI_VERSION,
                 "sdk_fingerprint": sdk_fingerprint(),

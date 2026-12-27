@@ -911,6 +911,8 @@ pub struct EvalCombineRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signal_ema_halflife: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub post_neutralize: Option<qsuite_factor_types::combine::PostNeutralizeConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub winsor_clip_sigma: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ts_norm_window: Option<usize>,
@@ -924,6 +926,22 @@ pub struct EvalCombineRequest {
     pub model_blob: BlobRef,
     #[serde(skip)]
     pub blobs: Vec<u8>,
+}
+impl EvalCombineRequest {
+    pub fn validate_projection(&self) -> Result<(), ProtoError> {
+        if self.preprocess == qsuite_combine::FeaturePreprocess::TsZscore
+            || [self.signal_ema_halflife, self.winsor_clip_sigma]
+                .into_iter()
+                .any(|v| v.is_some_and(|x| !x.is_finite() || x <= 0.0))
+            || self
+                .post_neutralize
+                .as_ref()
+                .is_some_and(|p| p.validate().is_err())
+        {
+            return Err(ProtoError::Invalid("invalid combine projection"));
+        }
+        Ok(())
+    }
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EvalCombineOutput {
@@ -1806,6 +1824,8 @@ pub enum WireFactorSource {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         signal_ema_halflife: Option<f64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        post_neutralize: Option<qsuite_factor_types::combine::PostNeutralizeConfig>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         winsor_clip_sigma: Option<f64>,
         train_universe: UniverseSpec,
         train_benchmark: SecurityId,
@@ -1820,6 +1840,28 @@ pub enum WireFactorSource {
         model_sha256: String,
         model_blob: BlobRef,
     },
+}
+impl WireFactorSource {
+    pub fn validate_combine_projection(&self) -> Result<(), ProtoError> {
+        if let Self::Combine {
+            preprocess,
+            signal_ema_halflife,
+            post_neutralize,
+            winsor_clip_sigma,
+            ..
+        } = self
+            && (*preprocess == FeaturePreprocess::TsZscore
+                || [signal_ema_halflife, winsor_clip_sigma]
+                    .into_iter()
+                    .any(|v| v.is_some_and(|x| !x.is_finite() || x <= 0.0))
+                || post_neutralize
+                    .as_ref()
+                    .is_some_and(|p| p.validate().is_err()))
+        {
+            return Err(ProtoError::Invalid("invalid combine projection"));
+        }
+        Ok(())
+    }
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WireBacktestFactor {
@@ -2031,6 +2073,7 @@ fn signal_affinity_scope(
             preprocess,
             sampling,
             signal_ema_halflife,
+            post_neutralize,
             winsor_clip_sigma,
             train_universe,
             train_benchmark,
@@ -2070,6 +2113,13 @@ fn signal_affinity_scope(
                     .unwrap_or(u64::MAX)
                     .to_le_bytes(),
             );
+            if let Some(pn) = post_neutralize {
+                feed(&mut h, b"post_neutralize");
+                feed(&mut h, pn.style.to_string().as_bytes());
+                feed(&mut h, &(pn.lookback_days as u64).to_le_bytes());
+                feed(&mut h, &pn.strength.to_bits().to_le_bytes());
+                feed(&mut h, pn.controls.to_string().as_bytes());
+            }
             feed(
                 &mut h,
                 serde_json::to_string(train_universe)
@@ -2311,6 +2361,7 @@ impl RunBacktestRequest {
                 preprocess,
                 sampling,
                 signal_ema_halflife,
+                post_neutralize,
                 winsor_clip_sigma,
                 train_universe,
                 train_benchmark,
@@ -2335,6 +2386,13 @@ impl RunBacktestRequest {
                     if let Some(v) = value {
                         h.update(v.to_bits().to_le_bytes());
                     }
+                }
+                h.update([u8::from(post_neutralize.is_some())]);
+                if let Some(pn) = post_neutralize {
+                    feed(&mut h, pn.style.to_string().as_bytes());
+                    h.update((pn.lookback_days as u64).to_le_bytes());
+                    h.update(pn.strength.to_bits().to_le_bytes());
+                    feed(&mut h, pn.controls.to_string().as_bytes());
                 }
                 feed(
                     &mut h,
@@ -2845,6 +2903,7 @@ fn gru_device_and_lightgbm_requirements() {
                     preprocess: FeaturePreprocess::CsZscore,
                     sampling: None,
                     signal_ema_halflife: None,
+                    post_neutralize: None,
                     winsor_clip_sigma: None,
                     train_universe: eval.universe.clone(),
                     train_benchmark: eval.resolved_benchmark(),
@@ -3010,6 +3069,7 @@ fn affinity_model() -> WireBacktestFactor {
             preprocess: FeaturePreprocess::CsRank,
             sampling: None,
             signal_ema_halflife: None,
+            post_neutralize: None,
             winsor_clip_sigma: None,
             train_universe: UniverseSpec::AllStock,
             train_benchmark: "000300.SH".parse().unwrap(),
@@ -3081,6 +3141,23 @@ fn backtest_affinity_scope_matches_and_distinguishes_factors() {
         with_lgbm_ctx.affinity_scope(),
         with_lgbm_ctx_win.affinity_scope()
     );
+    let mut with_pn = with_lgbm.clone();
+    if let WireFactorSource::Combine {
+        post_neutralize, ..
+    } = &mut with_pn.mounted_factors[1].source
+    {
+        *post_neutralize = Some(qsuite_factor_types::combine::PostNeutralizeConfig {
+            style: qsuite_factor_types::combine::PostNeutralizeStyle::Vol,
+            lookback_days: 20,
+            strength: 0.5,
+            controls: qsuite_factor_types::combine::PostNeutralizeControls::SectorSize,
+        });
+    }
+    assert_ne!(with_lgbm.affinity_scope(), with_pn.affinity_scope());
+    assert_ne!(
+        serde_json::to_vec(&with_lgbm.mounted_factors[1].source).unwrap(),
+        serde_json::to_vec(&with_pn.mounted_factors[1].source).unwrap()
+    );
 }
 
 #[test]
@@ -3102,6 +3179,7 @@ fn model_attachments_omit_inline_payloads_and_hash_content_not_offset() {
         preprocess: FeaturePreprocess::CsRank,
         sampling: None,
         signal_ema_halflife: None,
+        post_neutralize: None,
         winsor_clip_sigma: None,
         ts_norm_window: None,
         ts_zscore_col_indices: vec![],
@@ -3202,6 +3280,7 @@ fn model_attachments_omit_inline_payloads_and_hash_content_not_offset() {
                         preprocess: FeaturePreprocess::CsRank,
                         sampling: None,
                         signal_ema_halflife: None,
+                        post_neutralize: None,
                         winsor_clip_sigma: None,
                         train_universe: UniverseSpec::AllStock,
                         train_benchmark: "000300.SH".parse().unwrap(),
@@ -3602,6 +3681,7 @@ fn combine_affinity_scope_tracks_winsor_clip_sigma() {
         preprocess: FeaturePreprocess::CsZscore,
         sampling: None,
         signal_ema_halflife: Some(3.0),
+        post_neutralize: None,
         winsor_clip_sigma: sigma,
         train_universe: UniverseSpec::AllStock,
         train_benchmark: bench,

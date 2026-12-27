@@ -357,6 +357,11 @@ impl FactorService {
                     .into(),
             ));
         }
+        if study.market == "crypto" && input.combine_config.post_neutralize.is_some() {
+            return Err(InvalidInput(
+                "post_neutralize is only supported on market cn_a (not crypto)".into(),
+            ));
+        }
         require_phase(&study, PhaseKind::FactorCombine)?;
         input
             .combine_config
@@ -462,6 +467,11 @@ impl FactorService {
                 return Err(InvalidInput(
                     "sample_filter.ownership_types is only supported on market cn_a (not crypto)"
                         .into(),
+                ));
+            }
+            if study.market == "crypto" && input.combine_config.post_neutralize.is_some() {
+                return Err(InvalidInput(
+                    "post_neutralize is only supported on market cn_a (not crypto)".into(),
                 ));
             }
             require_phase(&study, PhaseKind::FactorCombine)?;

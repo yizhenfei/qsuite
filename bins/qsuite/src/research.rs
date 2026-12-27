@@ -1770,6 +1770,7 @@ const COMBINE_CONFIG_KEYS: &[&str] = &[
     "sample_weight_mode",
     "ensemble_seeds",
     "signal_ema_halflife",
+    "post_neutralize",
     "sample_filter",
     "rank_within_filtered",
     "predict_scope",
@@ -2344,6 +2345,26 @@ mod tests {
             normalize_combine_payload(&mut json!({"max_depht": 3}), 7).expect("routed cleanly");
         assert_eq!(routed["factor_set_id"], 7);
         assert_eq!(routed["combine_config"]["max_depht"], 3);
+
+        let pn_flat = normalize_combine_payload(
+            &mut json!({"post_neutralize": {"style": "vol", "strength": 0.5}}),
+            7,
+        )
+        .expect("flat post_neutralize routed");
+        assert_eq!(
+            pn_flat["combine_config"]["post_neutralize"]["strength"],
+            0.5
+        );
+        assert!(
+            normalize_combine_payload(
+                &mut json!({
+                    "post_neutralize": {"style": "vol", "strength": 0.5},
+                    "combine_config": {"post_neutralize": {"style": "vol", "strength": 0.6}}
+                }),
+                7,
+            )
+            .is_err()
+        );
 
         let dir = tempfile::tempdir().unwrap();
         assert!(load_json_file(&dir.path().join("missing.json")).is_err());

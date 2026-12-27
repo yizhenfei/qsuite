@@ -24,11 +24,13 @@ use qsuite_factor::{
 use qsuite_lgbm::{Booster, Dataset, ImportanceType, LgbmLibrary};
 use sha2::{Digest, Sha256};
 
+use crate::post_neutralize::PostNeutralizer;
 use crate::{
     CombineConfig, CombineError, CombineFactorMeta, CombineInputFactor, CombineReport,
     FeatureImportanceRow, FeaturePreprocess, FoldMemberModel, FoldModelSnapshot, FoldSummary,
-    LabelMode, LabelNeutralize, LinearMethod, SampleWeightMode, TsCombineReport,
-    TsFoldModelSnapshot, TsFoldSummary, WindowMode, preprocess, validate_fold_models,
+    LabelMode, LabelNeutralize, LinearMethod, PostNeutralizeConfig, PostNeutralizeControls,
+    SampleWeightMode, TsCombineReport, TsFoldModelSnapshot, TsFoldSummary, WindowMode, preprocess,
+    validate_fold_models,
 };
 
 #[derive(Debug, Clone)]
@@ -64,6 +66,20 @@ pub fn combine_fields(checked: &[CheckedFactor]) -> FieldSet {
     fields
 }
 
+pub fn combine_fields_for_projection(
+    checked: &[CheckedFactor],
+    post_neutralize: Option<&PostNeutralizeConfig>,
+) -> FieldSet {
+    let mut fields = combine_fields(checked);
+    if let Some(cfg) = post_neutralize {
+        fields.insert(BuiltinField::AdjClose);
+        if cfg.controls == PostNeutralizeControls::SectorSize {
+            fields.insert(BuiltinField::CircCap);
+        }
+    }
+    fields
+}
+
 pub fn combine_fields_for_config(checked: &[CheckedFactor], config: &CombineConfig) -> FieldSet {
     combine_fields_with_extra(checked, &[], config)
 }
@@ -73,7 +89,7 @@ pub fn combine_fields_with_extra(
     extra_checked: &[CheckedFactor],
     config: &CombineConfig,
 ) -> FieldSet {
-    let mut fields = combine_fields(checked);
+    let mut fields = combine_fields_for_projection(checked, config.post_neutralize.as_ref());
     for c in extra_checked {
         for &f in FieldSet::from_checked(c).iter() {
             fields.insert(f);
@@ -90,9 +106,20 @@ pub fn combine_inference_warmup(
     ts_zscore_col_indices: &[usize],
     ts_norm_window: Option<usize>,
 ) -> usize {
+    combine_inference_warmup_for_projection(checked, ts_zscore_col_indices, ts_norm_window, None)
+}
+
+pub fn combine_inference_warmup_for_projection(
+    checked: &[CheckedFactor],
+    ts_zscore_col_indices: &[usize],
+    ts_norm_window: Option<usize>,
+    post_neutralize: Option<&PostNeutralizeConfig>,
+) -> usize {
     let input_warmup = checked.iter().map(|f| f.warmup_days).max().unwrap_or(0);
+    let post_warmup = post_neutralize.map_or(0, |p| p.lookback_days);
+    let base_warmup = input_warmup.max(post_warmup);
     if ts_zscore_col_indices.is_empty() {
-        return input_warmup;
+        return base_warmup;
     }
     let ts_lead = ts_norm_window
         .unwrap_or(qsuite_factor_types::combine::DEFAULT_TS_NORM_WINDOW)
@@ -104,7 +131,49 @@ pub fn combine_inference_warmup(
         .max()
         .unwrap_or(0)
         .saturating_add(ts_lead);
-    input_warmup.max(ts_warmup)
+    base_warmup.max(ts_warmup)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CombineWarmupPlan {
+    /// Walk-forward training/validation history days required before `eval_start`.
+    history_days: usize,
+    /// Hard minimum prior rows required before `eval_start`: `factor_warmup + history_days`.
+    /// Excludes `post_neutralize.lookback_days`, since early days with fewer than
+    /// `lookback_days` prior rows gracefully skip `post_neutralize`.
+    required_history: usize,
+    /// Inference/report warmup including `post_neutralize.lookback_days`:
+    /// `max(factor_warmup, post_neutralize.lookback_days)`.
+    inference_warmup: usize,
+    /// Best-effort `DataRequest.warmup_days` to prefetch before `eval_start`:
+    /// `max(required_history, inference_warmup)`.
+    load_warmup: usize,
+}
+
+fn plan_combine_warmup(
+    checked: &[CheckedFactor],
+    ts_cols: &[usize],
+    combine_config: &CombineConfig,
+) -> Result<CombineWarmupPlan, CombineError> {
+    let ts_norm_window = (!ts_cols.is_empty()).then(|| combine_config.resolved_ts_norm_window());
+    let factor_warmup = combine_inference_warmup(checked, ts_cols, ts_norm_window);
+    let inference_warmup = combine_inference_warmup_for_projection(
+        checked,
+        ts_cols,
+        ts_norm_window,
+        combine_config.post_neutralize.as_ref(),
+    );
+    let history_days = combine_config.required_history_days();
+    let required_history = factor_warmup.checked_add(history_days).ok_or_else(|| {
+        CombineError::InvalidConfig("total warmup exceeds the supported range".into())
+    })?;
+    let load_warmup = required_history.max(inference_warmup);
+    Ok(CombineWarmupPlan {
+        history_days,
+        required_history,
+        inference_warmup,
+        load_warmup,
+    })
 }
 
 pub fn resolve_ts_zscore_col_indices(
@@ -1062,8 +1131,8 @@ fn fuse_day_members(
 }
 
 fn linear_config_hash_view(c: &CombineConfig) -> serde_json::Value {
-    if c.is_zero_param_linear() {
-        return serde_json::json!({
+    let mut view = if c.is_zero_param_linear() {
+        serde_json::json!({
             "effective_preprocess": c.effective_preprocess(),
             "winsor_clip_sigma": c.effective_winsor_clip_sigma(),
             "signal_ema_halflife": c.signal_ema_halflife,
@@ -1071,28 +1140,38 @@ fn linear_config_hash_view(c: &CombineConfig) -> serde_json::Value {
             "rank_within_filtered": c.rank_within_filtered,
             "predict_scope": c.predict_scope,
             "linear": c.linear,
-        });
+        })
+    } else {
+        serde_json::json!({
+            "window_mode": c.window_mode,
+            "train_window": c.train_window,
+            "valid_window": c.valid_window,
+            "retrain_every": c.retrain_every,
+            "embargo_days": c.embargo_days,
+            "label_horizon": c.label_horizon,
+            "label_mode": c.label_mode,
+            "preprocess": c.effective_preprocess(),
+            "winsor_clip_sigma": c.effective_winsor_clip_sigma(),
+            "label_neutralize": c.label_neutralize,
+            "sample_weight_mode": c.sample_weight_mode,
+            "signal_ema_halflife": c.signal_ema_halflife,
+            "sample_filter": c.sample_filter,
+            "rank_within_filtered": c.rank_within_filtered,
+            "predict_scope": c.predict_scope,
+            "ts_norm_window": c.ts_norm_window,
+            "vol_halflife_bars": c.vol_halflife_bars,
+            "linear": c.linear,
+        })
+    };
+    if let Some(pn) = &c.post_neutralize {
+        view.as_object_mut()
+            .expect("linear hash view is object")
+            .insert(
+                "post_neutralize".into(),
+                serde_json::to_value(pn).expect("serializable post_neutralize"),
+            );
     }
-    serde_json::json!({
-        "window_mode": c.window_mode,
-        "train_window": c.train_window,
-        "valid_window": c.valid_window,
-        "retrain_every": c.retrain_every,
-        "embargo_days": c.embargo_days,
-        "label_horizon": c.label_horizon,
-        "label_mode": c.label_mode,
-        "preprocess": c.effective_preprocess(),
-        "winsor_clip_sigma": c.effective_winsor_clip_sigma(),
-        "label_neutralize": c.label_neutralize,
-        "sample_weight_mode": c.sample_weight_mode,
-        "signal_ema_halflife": c.signal_ema_halflife,
-        "sample_filter": c.sample_filter,
-        "rank_within_filtered": c.rank_within_filtered,
-        "predict_scope": c.predict_scope,
-        "ts_norm_window": c.ts_norm_window,
-        "vol_halflife_bars": c.vol_halflife_bars,
-        "linear": c.linear,
-    })
+    view
 }
 
 fn combo_hash(
@@ -1547,21 +1626,13 @@ pub fn prepare_combine_schedule_with_extra(
         .iter()
         .map(|input| check_factor(&input.spec))
         .collect::<Result<Vec<_>, _>>()?;
-    let max_factor_warmup = combine_inference_warmup(
-        &checked,
-        &ts_cols,
-        (!ts_cols.is_empty()).then(|| combine_config.resolved_ts_norm_window()),
-    );
-    let history_days = combine_config.required_history_days();
-    let total_warmup = max_factor_warmup.checked_add(history_days).ok_or_else(|| {
-        CombineError::InvalidConfig("total warmup exceeds the supported range".into())
-    })?;
-    let request = eval_config.data_request(total_warmup, FieldSet::new())?;
+    let plan = plan_combine_warmup(&checked, &ts_cols, combine_config)?;
+    let request = eval_config.data_request(plan.load_warmup, FieldSet::new())?;
     let ctx = EvalContext(store.prepare(&request)?);
     let panel = ctx.panel();
-    if panel.eval_start_idx < total_warmup {
+    if panel.eval_start_idx < plan.required_history {
         return Err(CombineError::InsufficientHistory {
-            required: total_warmup,
+            required: plan.required_history,
             available: panel.eval_start_idx,
         });
     }
@@ -1570,6 +1641,7 @@ pub fn prepare_combine_schedule_with_extra(
         return Err(CombineError::Data("market panel has no securities".into()));
     }
     let obs_days = ctx.obs_dates().len();
+    let history_days = plan.history_days;
     let feature_start_idx = panel.eval_start_idx - history_days;
     let dates = &ctx.dates()[feature_start_idx..];
     let total_folds = schedule_with_slices(
@@ -1663,24 +1735,16 @@ pub fn run_combine_shard_with_extra_options<L: CombineThreadLease>(
         .iter()
         .map(|input| check_factor(&input.spec))
         .collect::<Result<Vec<_>, _>>()?;
-    let max_factor_warmup = combine_inference_warmup(
-        &checked,
-        &ts_cols,
-        (!ts_cols.is_empty()).then(|| combine_config.resolved_ts_norm_window()),
-    );
-    let history_days = combine_config.required_history_days();
-    let total_warmup = max_factor_warmup.checked_add(history_days).ok_or_else(|| {
-        CombineError::InvalidConfig("total warmup exceeds the supported range".into())
-    })?;
+    let plan = plan_combine_warmup(&checked, &ts_cols, combine_config)?;
     let mut request = eval_config.data_request(
-        total_warmup,
+        plan.load_warmup,
         combine_fields_with_extra(&checked, &[], combine_config),
     )?;
     request
         .sim_context
         .as_mut()
         .expect("evaluation request")
-        .history_days = Some(history_days);
+        .history_days = Some(plan.history_days);
     let ctx = EvalContext(store.prepare(&request)?);
     check_stop()?;
     let (compute_threads, mut lease) = acquire()?;
@@ -1784,19 +1848,18 @@ pub fn finalize_combine_shards_with_extra(
         .iter()
         .map(|input| check_factor(&input.spec))
         .collect::<Result<Vec<_>, _>>()?;
-    let max_factor_warmup = combine_inference_warmup(
-        &checked,
-        &ts_cols,
-        (!ts_cols.is_empty()).then(|| combine_config.resolved_ts_norm_window()),
-    );
-    let history_days = combine_config.required_history_days();
-    let total_warmup = max_factor_warmup.checked_add(history_days).ok_or_else(|| {
-        CombineError::InvalidConfig("total warmup exceeds the supported range".into())
-    })?;
-    let request = eval_config.data_request(total_warmup, FieldSet::new())?;
+    let plan = plan_combine_warmup(&checked, &ts_cols, combine_config)?;
+    let request = eval_config.data_request(plan.load_warmup, FieldSet::new())?;
     let ctx = EvalContext(store.prepare(&request)?);
+    if ctx.panel().eval_start_idx < plan.required_history {
+        return Err(CombineError::InsufficientHistory {
+            required: plan.required_history,
+            available: ctx.panel().eval_start_idx,
+        });
+    }
     let n = ctx.panel().securities.len();
     let obs_days = ctx.obs_dates().len();
+    let history_days = plan.history_days;
     let feature_start_idx = ctx.panel().eval_start_idx - history_days;
     let dates = &ctx.dates()[feature_start_idx..];
     let scheduled = schedule_with_slices(
@@ -1835,6 +1898,10 @@ pub fn finalize_combine_shards_with_extra(
             is_extra: ext,
         })
         .collect();
+    let mut post_neut = combine_config
+        .post_neutralize
+        .is_some()
+        .then(PostNeutralizer::default);
     let mut ema = combine_config
         .signal_ema_halflife
         .map(|h| SignalEma::new(n, h));
@@ -1869,10 +1936,19 @@ pub fn finalize_combine_shards_with_extra(
         let dst_start = shard.oos_row_start * n;
         let dst_end = shard.oos_row_end * n;
         oos_signal[dst_start..dst_end].copy_from_slice(&shard.oos_raw_signals);
-        if let Some(ema_state) = ema.as_mut() {
+        if post_neut.is_some() || ema.is_some() {
+            let panel = ctx.panel();
+            let eval_start = panel.eval_start_idx;
             for day in shard.oos_row_start..shard.oos_row_end {
                 let row_slice = &mut oos_signal[day * n..(day + 1) * n];
-                ema_state.step_day(row_slice);
+                if let (Some(pn), Some(cfg)) =
+                    (post_neut.as_mut(), combine_config.post_neutralize.as_ref())
+                {
+                    pn.apply_day(panel, eval_start + day, cfg, row_slice);
+                }
+                if let Some(ema_state) = ema.as_mut() {
+                    ema_state.step_day(row_slice);
+                }
             }
         }
         folds.extend(shard.folds);
@@ -1905,7 +1981,7 @@ pub fn finalize_combine_shards_with_extra(
     )?;
     check_stop()?;
     let eval =
-        ctx.evaluate_signal_matrix(&oos_signal, &combo_hash, max_factor_warmup, eval_config)?;
+        ctx.evaluate_signal_matrix(&oos_signal, &combo_hash, plan.inference_warmup, eval_config)?;
     let oos_predicted_cells = oos_signal
         .iter()
         .filter(|signal| signal.is_finite())
@@ -2420,15 +2496,9 @@ fn run_folds_inner(
     let check_stop = || check_stop(&stopped);
     check_stop()?;
     let total_feature_count = all_inputs.len();
-    let max_factor_warmup = combine_inference_warmup(
-        &checked,
-        ts_cols,
-        (!ts_cols.is_empty()).then(|| combine_config.resolved_ts_norm_window()),
-    );
-    let history_days = combine_config.required_history_days();
-    let total_warmup = max_factor_warmup.checked_add(history_days).ok_or_else(|| {
-        CombineError::InvalidConfig("total warmup exceeds the supported range".into())
-    })?;
+    let plan = plan_combine_warmup(&checked, ts_cols, combine_config)?;
+    let history_days = plan.history_days;
+    let total_warmup = plan.required_history;
     let explicit_lgbm_threads = combine_config.lgbm.num_threads;
     let threads = compute_threads
         .unwrap_or_else(qsuite_eval::default_compute_threads)
@@ -2711,6 +2781,14 @@ fn run_folds_inner(
         Some(LgbmLibrary::load(library_path)?)
     };
     let inv_seeds = 1.0 / seeds.len() as f64;
+    let mut post_neut = if apply_ema {
+        combine_config
+            .post_neutralize
+            .is_some()
+            .then(PostNeutralizer::default)
+    } else {
+        None
+    };
     let mut ema = if apply_ema {
         combine_config
             .signal_ema_halflife
@@ -2735,6 +2813,11 @@ fn run_folds_inner(
     let commit_fold = |mut out: FoldOutput| -> Result<(), CombineError> {
         let mut pred_samples_len = 0usize;
         for (r, mut fused_row) in out.daily_fused {
+            if let (Some(pn), Some(cfg)) =
+                (post_neut.as_mut(), combine_config.post_neutralize.as_ref())
+            {
+                pn.apply_day(panel, feature_start_idx + r, cfg, &mut fused_row);
+            }
             if let Some(ema_state) = ema.as_mut() {
                 ema_state.step_day(&mut fused_row);
             }
@@ -3082,17 +3165,10 @@ fn run_inner<L: CombineThreadLease>(
         .iter()
         .map(|input| check_factor(&input.spec))
         .collect::<Result<Vec<_>, _>>()?;
-    let max_factor_warmup = combine_inference_warmup(
-        &checked,
-        &ts_cols,
-        (!ts_cols.is_empty()).then(|| combine_config.resolved_ts_norm_window()),
-    );
-    let history_days = combine_config.required_history_days();
-    let total_warmup = max_factor_warmup.checked_add(history_days).ok_or_else(|| {
-        CombineError::InvalidConfig("total warmup exceeds the supported range".into())
-    })?;
+    let plan = plan_combine_warmup(&checked, &ts_cols, combine_config)?;
+    let history_days = plan.history_days;
     let mut request = eval_config.data_request(
-        total_warmup,
+        plan.load_warmup,
         combine_fields_with_extra(&checked, &[], combine_config),
     )?;
     request
@@ -3102,8 +3178,14 @@ fn run_inner<L: CombineThreadLease>(
         .history_days = Some(history_days);
     let ctx = EvalContext(store.prepare(&request)?);
     check_stop()?;
+    if ctx.panel().eval_start_idx < plan.required_history {
+        return Err(CombineError::InsufficientHistory {
+            required: plan.required_history,
+            available: ctx.panel().eval_start_idx,
+        });
+    }
     let (compute_threads, mut lease) = acquire()?;
-    let feature_start_idx = ctx.panel().eval_start_idx.saturating_sub(history_days);
+    let feature_start_idx = ctx.panel().eval_start_idx - history_days;
     let dates = &ctx.dates()[feature_start_idx..];
     let total_folds = schedule_with_slices(
         history_days..history_days + ctx.obs_dates().len(),
@@ -3165,7 +3247,7 @@ fn run_inner<L: CombineThreadLease>(
         &ctx,
     )?;
     let eval =
-        ctx.evaluate_signal_matrix(&full_oos, &combo_hash, max_factor_warmup, eval_config)?;
+        ctx.evaluate_signal_matrix(&full_oos, &combo_hash, plan.inference_warmup, eval_config)?;
     let oos_predicted_cells = full_oos.iter().filter(|signal| signal.is_finite()).count();
     Ok((
         out.panel_scope,
@@ -3323,12 +3405,16 @@ fn predict_combo_signals_impl(
         .iter()
         .map(check_factor)
         .collect::<Result<Vec<_>, _>>()?;
-    let warmup = checked
-        .iter()
-        .map(|factor| factor.warmup_days)
-        .max()
-        .unwrap_or(0);
     let projection: crate::Projection = preprocess.into();
+    if let Some(pn) = &projection.post_neutralize {
+        pn.validate()?;
+    }
+    let warmup = combine_inference_warmup_for_projection(
+        &checked,
+        &projection.ts_zscore_col_indices,
+        projection.ts_norm_window,
+        projection.post_neutralize.as_ref(),
+    );
     let earliest_model = fold_models.iter().map(|m| m.pred_start).min().unwrap();
     let extend_for_ema = projection.signal_ema_halflife.is_some() && earliest_model < start;
     let view = store.prepare(&DataRequest {
@@ -3342,7 +3428,7 @@ fn predict_combo_signals_impl(
         universe: universe.clone(),
         benchmark,
         min_list_days,
-        fields: combine_fields(&checked),
+        fields: combine_fields_for_projection(&checked, projection.post_neutralize.as_ref()),
         sim_context: None,
     })?;
     let target_first = if extend_for_ema {
@@ -3416,6 +3502,10 @@ pub fn predict_on_view_with_progress(
     mut on_progress: Option<&mut dyn FnMut(usize, usize)>,
 ) -> Result<Signals, CombineError> {
     check_stop(&stopped)?;
+    let projection = preprocess.into();
+    if let Some(pn) = &projection.post_neutralize {
+        pn.validate()?;
+    }
     if checked.len() < 2 || fold_models.is_empty() {
         return Err(CombineError::InvalidConfig(
             "prediction requires two inputs and a fold model".into(),
@@ -3458,7 +3548,6 @@ pub fn predict_on_view_with_progress(
     let threads = compute_threads
         .unwrap_or_else(qsuite_eval::default_compute_threads)
         .max(1);
-    let projection = preprocess.into();
     let pool = view.sample_pool(projection.sampling, false)?;
     let mut features = Features::new_with_ts_cols(
         panel,
@@ -3479,6 +3568,10 @@ pub fn predict_on_view_with_progress(
     let is_ensemble = !is_linear && !models[0].members.is_empty();
     let use_unit_rank = is_ensemble || projection.signal_ema_halflife.is_some();
     let n = panel.securities.len();
+    let mut post_neut = projection
+        .post_neutralize
+        .is_some()
+        .then(PostNeutralizer::default);
     let mut ema = projection.signal_ema_halflife.map(|h| SignalEma::new(n, h));
     let ema_start = if ema.is_some() && dates.iter().any(|&d| d >= models[0].pred_start) {
         Some(models[0].pred_start)
@@ -3613,6 +3706,11 @@ pub fn predict_on_view_with_progress(
                         &mut rank_order,
                         &mut fused_row,
                     );
+                    if let (Some(pn), Some(cfg)) =
+                        (post_neut.as_mut(), projection.post_neutralize.as_ref())
+                    {
+                        pn.apply_day(panel, first + row, cfg, &mut fused_row);
+                    }
                     if let Some(ema_state) = ema.as_mut()
                         && ema_start.is_none_or(|s| date >= s)
                     {
@@ -3763,6 +3861,11 @@ fn run_time_series_combine_with_threads(
     threads: usize,
 ) -> Result<TsCombineReport, CombineError> {
     combine_config.validate()?;
+    if combine_config.post_neutralize.is_some() {
+        return Err(CombineError::InvalidConfig(
+            "post_neutralize is not supported for crypto time-series combine".into(),
+        ));
+    }
     if matches!(
         combine_config.linear_method(),
         Some(LinearMethod::EqualRank | LinearMethod::WinsorZscore | LinearMethod::IcIrLinear)
