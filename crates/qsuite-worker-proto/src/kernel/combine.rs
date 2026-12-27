@@ -74,14 +74,10 @@ fn segment_config(
     mut config: EvalConfig,
 ) -> Result<EvalConfig, ProtoError> {
     let dates = super::curation::calendar(data)?;
-    if dates.len() < 3 {
-        return Err(ProtoError::Parse(
-            "evaluation requires three trading days".into(),
-        ));
-    }
-    let latest = *dates.last().unwrap();
-    config.start = dates[1].max(start);
-    config.end = Some(end.unwrap_or(latest).min(latest));
+    let (start, end) = qsuite_combine::combine_segment_bounds(&dates, start, end)
+        .ok_or_else(|| ProtoError::Parse("evaluation requires three trading days".into()))?;
+    config.start = start;
+    config.end = Some(end);
     Ok(config)
 }
 

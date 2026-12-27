@@ -62,6 +62,7 @@ fn compile_non_empty_candidates(
     Ok(compiled)
 }
 
+#[cfg(test)]
 fn backfill(
     store: &FactorService,
     plan: &FactorSetBuildPlan,
@@ -71,6 +72,33 @@ fn backfill(
     stop: Option<&AtomicBool>,
     progress: &mut dyn FnMut(&str, usize, usize) -> Result<()>,
 ) -> Result<()> {
+    let warmup_days = jobs.iter().map(|c| c.warmup).max().unwrap_or_default();
+    backfill_with_warmup(
+        store,
+        plan,
+        backend,
+        prepared,
+        FingerprintBatch { jobs, warmup_days },
+        stop,
+        progress,
+    )
+    .map(|_| ())
+}
+
+struct FingerprintBatch<'a> {
+    jobs: &'a [&'a Candidate],
+    warmup_days: usize,
+}
+
+fn backfill_with_warmup(
+    store: &FactorService,
+    plan: &FactorSetBuildPlan,
+    backend: &mut dyn KernelBackend,
+    prepared: &PrepareSeedEvalOutput,
+    FingerprintBatch { jobs, warmup_days }: FingerprintBatch<'_>,
+    stop: Option<&AtomicBool>,
+    progress: &mut dyn FnMut(&str, usize, usize) -> Result<()>,
+) -> Result<Option<(usize, usize)>> {
     let total = jobs.len();
     let supply = SupplyClear(backend, ComputeKind::ComputeFingerprints);
     supply.0.report_supply(supply.1, total, total);
@@ -79,9 +107,10 @@ fn backfill(
     let req = ComputeFingerprintsBatch {
         eval: prepared.eval.clone(),
         fp: FingerprintConfig::default(),
-        warmup_days: jobs.iter().map(|c| c.warmup).max().unwrap_or_default(),
+        warmup_days,
         items: jobs.iter().map(|c| (c.id, c.expr.clone())).collect(),
     };
+    let mut expected_dims = None;
     stream_compute(
         supply.0,
         ComputeRequest::ComputeFingerprints(req),
@@ -98,6 +127,7 @@ fn backfill(
             {
                 return Err(invalid("fingerprint batch mismatch"));
             }
+            expected_dims = Some(out.meta.expected_dims);
             let mut fps = Vec::with_capacity(expected.len());
             for (id, wire) in out.fingerprints {
                 if !expected.remove(&id) || wire.fp_config_hash != prepared.fp_config_hash {
@@ -113,7 +143,8 @@ fn backfill(
             )?;
             progress("补齐截面指纹", range.end, total)
         },
-    )
+    )?;
+    Ok(expected_dims)
 }
 
 fn pack(
@@ -1167,17 +1198,56 @@ pub(super) fn execute(
     let compiled = compile_non_empty_candidates(&plan.candidates, &explicit_includes, stop)?;
     let hash = &prepared.fp_config_hash;
     let ids = compiled.iter().map(|c| c.id).collect::<Vec<_>>();
-    let mut fingerprints = store.factor_set_fingerprints(hash, &ids)?;
-    if fingerprints.len() != ids.len() {
-        let jobs: Vec<_> = compiled
+    let max_warmup = compiled.iter().map(|c| c.warmup).max().unwrap_or_default();
+    let existing_dims: HashMap<i64, (usize, usize)> = store
+        .list_fingerprints(hash, &ids)?
+        .into_iter()
+        .map(|rec| (rec.factor_id, (rec.security_count, rec.sample_days)))
+        .collect();
+    let unique_dims: HashSet<(usize, usize)> = existing_dims.values().copied().collect();
+    let needs_index_dim_check =
+        matches!(prepared.eval.universe, qsuite_eval::UniverseSpec::Index(_));
+    if existing_dims.len() != ids.len() || unique_dims.len() > 1 || needs_index_dim_check {
+        let missing_jobs: Vec<_> = compiled
             .iter()
-            .filter(|c| !fingerprints.contains_key(&c.id))
+            .filter(|c| !existing_dims.contains_key(&c.id))
             .collect();
-        backfill(store, &plan, backend, &prepared, &jobs, stop, progress)?;
-        fingerprints.extend(
-            store.factor_set_fingerprints(hash, &jobs.iter().map(|c| c.id).collect::<Vec<_>>())?,
-        );
+        // Missing rows, live probes and stale dimensions share the same
+        // frozen plan and use the warmup of the full candidate set.
+        let mut refill = |jobs: &[&Candidate]| {
+            backfill_with_warmup(
+                store,
+                &plan,
+                backend,
+                &prepared,
+                FingerprintBatch {
+                    jobs,
+                    warmup_days: max_warmup,
+                },
+                stop,
+                progress,
+            )
+        };
+        let (target_dims, probed_id) = if !missing_jobs.is_empty() {
+            (refill(&missing_jobs)?, None)
+        } else {
+            // Probe the live dimensions instead of guessing from historical rows.
+            let probe = &compiled[0];
+            (refill(&[probe])?, Some(probe.id))
+        };
+        if let Some(dims) = target_dims {
+            let mismatched_jobs: Vec<_> = compiled
+                .iter()
+                .filter(|c| {
+                    probed_id != Some(c.id) && existing_dims.get(&c.id).is_some_and(|&d| d != dims)
+                })
+                .collect();
+            if !mismatched_jobs.is_empty() {
+                refill(&mismatched_jobs)?;
+            }
+        }
     }
+    let fingerprints = store.factor_set_fingerprints(hash, &ids)?;
     let mut digest = Sha256::new();
     digest.update(serde_json::to_vec(&(
         plan.study.id,

@@ -7642,6 +7642,9 @@ async fn factor_set_neutralize_enum_validation_and_override_semantics() {
 #[tokio::test]
 async fn mining_arena_admission_gates_http_tighten_pipelines_and_gp_task_filter() {
     let (_dir, manager, router) = fixture(None);
+    // Check admission and task filtering without starting detached mining work.
+    manager.disable_auto_dispatch();
+
     // 1. Default neutralization & min_list_days align with HTTP / Web UI (sector, 60).
     let def_arena = api(
         &router,
@@ -7943,6 +7946,9 @@ async fn mining_arena_admission_gates_http_tighten_pipelines_and_gp_task_filter(
     assert_eq!(llm_cfg.quality_gate.max_two_sided_turnover, Some(0.60));
     assert_eq!(llm_cfg.quality_gate.min_margin_bps, 15.0);
     assert_eq!(llm_cfg.quality_gate.min_rank_autocorr_1d, Some(0.50));
+
+    let gp_task = manager.task(gp_task_id).unwrap();
+    assert_eq!(gp_task.run_epoch, 0, "{gp_task:?}");
 
     // 6. Locked cn_a arena rejects modifying or clearing admission gates with 409 Conflict, leaving DB unchanged.
     for body in [

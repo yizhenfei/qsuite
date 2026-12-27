@@ -8,7 +8,8 @@ mod inner {
     use crate::grammar::GpGrammar;
     use crate::operators::{Individual, crossover, hoist_mutate, point_mutate, subtree_mutate};
     use crate::selection::{
-        HallOfFame, ScoredIndividual, cmp_scored, compute_evo_fitness, double_tournament_select,
+        HallOfFame, ScoredIndividual, cmp_scored, compute_evo_fitness_with_sign,
+        double_tournament_select,
     };
     use qsuite_core::MarketDomain;
     use qsuite_factor_types::gp::{GpFastMetrics, GpGenerationSummary, GpMineConfig};
@@ -197,6 +198,7 @@ mod inner {
             let mut depth_sum = 0usize;
             let mut skeletons = BTreeSet::new();
 
+            let auto_flip = self.config.quality_gate.auto_flip_sign;
             for (idx, ind) in self.pending_population.iter().enumerate() {
                 nodes_sum += ind.ast_nodes;
                 depth_sum += ind.ast_depth;
@@ -205,17 +207,18 @@ mod inner {
                 let (fitness, train_icir, autocorr, max_corr) = match by_idx.get(&idx) {
                     Some(entry) => match &entry.metrics {
                         Some(m) => {
-                            let fit = compute_evo_fitness(
+                            let fit = compute_evo_fitness_with_sign(
                                 m,
                                 ind.ast_nodes,
                                 entry.max_range_corr,
                                 &self.config.fitness,
+                                auto_flip,
                             );
                             let ic_ir = m.rank_ic_ann_ir.filter(|v| v.is_finite());
                             if fit.is_some()
                                 && let Some(ir) = ic_ir
                             {
-                                viable_icirs.push(ir.abs());
+                                viable_icirs.push(if auto_flip { ir.abs() } else { ir });
                             }
                             (
                                 fit,
@@ -234,11 +237,17 @@ mod inner {
                 {
                     best_fitness = Some(f);
                 }
-                if let Some(ir) = train_icir {
-                    let abs_ir = ir.abs();
-                    if fitness.is_some() && best_train_icir.is_none_or(|cur| abs_ir > cur.abs()) {
-                        best_train_icir = Some(ir);
-                    }
+                if let Some(ir) = train_icir
+                    && fitness.is_some()
+                    && best_train_icir.is_none_or(|cur| {
+                        if auto_flip {
+                            ir.abs() > cur.abs()
+                        } else {
+                            ir > cur
+                        }
+                    })
+                {
+                    best_train_icir = Some(ir);
                 }
 
                 let entry = ScoredIndividual {
@@ -455,6 +464,18 @@ mod inner {
                 0.0
             };
 
+            let eligible_parents: Vec<ScoredIndividual>;
+            let parent_pool: &[ScoredIndividual] = if self.config.quality_gate.auto_flip_sign {
+                scored
+            } else {
+                eligible_parents = scored
+                    .iter()
+                    .filter(|s| s.fitness.is_some())
+                    .cloned()
+                    .collect();
+                &eligible_parents
+            };
+
             let generation = self.generation;
             let mut attempts = 0usize;
             let max_attempts = target.saturating_mul(25);
@@ -463,7 +484,7 @@ mod inner {
                 let r: f64 = self.rng.random();
                 let candidate = if r < c_cut {
                     let Some(pa) = double_tournament_select(
-                        scored,
+                        parent_pool,
                         evo.tournament_size,
                         evo.parsimony_prob,
                         &mut self.rng,
@@ -471,7 +492,7 @@ mod inner {
                         break;
                     };
                     let Some(pb) = double_tournament_select(
-                        scored,
+                        parent_pool,
                         evo.tournament_size,
                         evo.parsimony_prob,
                         &mut self.rng,
@@ -482,7 +503,7 @@ mod inner {
                         .or_else(|| point_mutate(&self.grammar, pa, generation, &mut self.rng))
                 } else if r < s_cut {
                     let Some(p) = double_tournament_select(
-                        scored,
+                        parent_pool,
                         evo.tournament_size,
                         evo.parsimony_prob,
                         &mut self.rng,
@@ -492,7 +513,7 @@ mod inner {
                     subtree_mutate(&self.grammar, p, bb_opt, bb_prob, generation, &mut self.rng)
                 } else if r < p_cut {
                     let Some(p) = double_tournament_select(
-                        scored,
+                        parent_pool,
                         evo.tournament_size,
                         evo.parsimony_prob,
                         &mut self.rng,
@@ -502,7 +523,7 @@ mod inner {
                     point_mutate(&self.grammar, p, generation, &mut self.rng)
                 } else {
                     let Some(p) = double_tournament_select(
-                        scored,
+                        parent_pool,
                         evo.tournament_size,
                         evo.parsimony_prob,
                         &mut self.rng,

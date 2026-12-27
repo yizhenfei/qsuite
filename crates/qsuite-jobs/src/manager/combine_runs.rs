@@ -1,8 +1,8 @@
 use super::*;
 use crate::cluster::WorkloadId;
 use qsuite_factor_service::{
-    CreateStudyCombineRunInput, StudyCombineRunDetail, StudyCombineRunRecord,
-    StudyCombineRunStatus as Status,
+    CombineCalendarSource, CreateStudyCombineRunInput, StudyCombineRunDetail,
+    StudyCombineRunRecord, StudyCombineRunStatus as Status,
 };
 use qsuite_research::FactorResearchExt;
 use qsuite_storage::tasks::TaskCheckpoint;
@@ -11,6 +11,21 @@ use serde_json::Value;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 const RETRY_SECONDS: [u64; 4] = [3, 10, 20, 30];
+
+#[derive(Debug)]
+pub(super) struct CombineCalendar(pub(super) DataStore);
+
+impl CombineCalendarSource for CombineCalendar {
+    fn trading_dates(&self, snapshot: Option<&str>) -> Option<Vec<TradeDate>> {
+        // Read both metadata tables from one manifest. Never substitute the
+        // current calendar for one pinned by a recovering task.
+        let (_, market) = self.0.open_snapshot(snapshot).ok()?;
+        let latest = market.read_manifest().ok()?.latest_trade_date().ok()?;
+        let calendar = market.read_trading_calendar().ok()?;
+        let dates = calendar.dates();
+        Some(dates[..dates.partition_point(|&date| date <= latest)].to_vec())
+    }
+}
 
 #[derive(Clone, Copy, Debug, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -34,6 +49,31 @@ fn retry_delay(error: &FactorServiceError, failures: usize) -> Option<Duration> 
 }
 
 impl JobManager {
+    /// A retry gets a new task and keeps the original columns but does not
+    /// inherit the original combine checkpoint. Do calendar I/O outside the
+    /// write transaction, which rechecks authorization, state and frozen inputs.
+    pub(super) fn combine_retry_dates(
+        &self,
+        actor: &TaskActor,
+        id: i64,
+    ) -> Result<Option<Vec<TradeDate>>> {
+        let owner: Option<Option<String>> = self
+            .db_pool()
+            .read()
+            .query_row(
+                "SELECT t.submitted_by FROM tasks t JOIN study_combine_runs r USING(task_id)
+             WHERE t.task_id=? AND r.factor_set_id IS NOT NULL",
+                [id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(owner) = owner else { return Ok(None) };
+        if !actor.can_cancel_task(TaskKind::Combine, owner.as_deref()) {
+            return Ok(None);
+        }
+        Ok(self.inner.combine_calendar.trading_dates(None))
+    }
+
     pub async fn dry_run_study_combine(
         &self,
         target: String,

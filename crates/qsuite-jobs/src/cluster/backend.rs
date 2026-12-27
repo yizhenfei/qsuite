@@ -810,7 +810,7 @@ impl Dispatch {
             t.encoded = Some(Instant::now());
         }
         let bytes = frame.len() as u64;
-        let mut nodes = self.cluster.nodes.lock().unwrap();
+        let mut nodes = self.dispatch_nodes()?;
         let Some(n) = nodes.get_mut(&a.worker) else {
             return Ok(());
         };
@@ -839,7 +839,7 @@ impl Dispatch {
                 message,
                 a.kind == ComputeKind::PrepareSeedEval,
             )? {
-                let mut nodes = self.cluster.nodes.lock().unwrap();
+                let mut nodes = self.dispatch_nodes()?;
                 if nodes
                     .get(&a.worker)
                     .is_some_and(|node| node.hello.session_id == a.session_id)
@@ -1630,7 +1630,7 @@ impl Dispatch {
                                 None,
                             );
                         }
-                        if let Some(n) = cluster.nodes.lock().unwrap().get_mut(&a.worker) {
+                        if let Some(n) = self.dispatch_nodes()?.get_mut(&a.worker) {
                             n.complete(a.req_id, cluster.grace);
                             cluster.updates.send_replace(());
                         }
@@ -1934,7 +1934,7 @@ impl Dispatch {
                             None,
                         );
                         active_attempts.remove(&idx);
-                        if let Some(n) = cluster.nodes.lock().unwrap().get_mut(&a.worker) {
+                        if let Some(n) = self.dispatch_nodes()?.get_mut(&a.worker) {
                             n.complete(a.req_id, cluster.grace);
                             cluster.updates.send_replace(());
                         }
@@ -2051,6 +2051,13 @@ impl Dispatch {
                 _ = tokio::time::sleep(Duration::from_millis(100)), if pending => woke(),
             }
         }
+    }
+
+    fn dispatch_nodes(&self) -> std::io::Result<std::sync::MutexGuard<'_, BTreeMap<u64, Node>>> {
+        self.cluster
+            .nodes
+            .lock()
+            .map_err(|_| std::io::Error::other("worker registry mutex poisoned"))
     }
 }
 pub(crate) struct ClusterComputeBackend {

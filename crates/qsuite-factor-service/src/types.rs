@@ -1363,6 +1363,12 @@ pub struct CombineDiff {
 }
 controlled_enum!(StudyCombineRunStatus,"snake_case",Queued=>"queued",Running=>"running",Completed=>"completed",Cancelled=>"cancelled",Failed=>"failed");
 
+/// Trading dates through the market watermark. A missing snapshot cannot
+/// establish which rolling slices a training run would use.
+pub trait CombineCalendarSource: fmt::Debug + Send + Sync {
+    fn trading_dates(&self, snapshot: Option<&str>) -> Option<Vec<TradeDate>>;
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct CreateStudyCombineRunInput {
