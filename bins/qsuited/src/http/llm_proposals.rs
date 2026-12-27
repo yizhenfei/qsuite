@@ -43,6 +43,8 @@ struct CreateProposalHttpBody {
     #[serde(default)]
     preferred_field_groups: Vec<String>,
     #[serde(default)]
+    excluded_field_groups: Vec<String>,
+    #[serde(default)]
     guidance_notes: Option<String>,
     #[serde(default)]
     max_two_sided_turnover: Option<f64>,
@@ -50,6 +52,12 @@ struct CreateProposalHttpBody {
     max_ast_nodes: Option<usize>,
     #[serde(default)]
     max_ast_depth: Option<usize>,
+    #[serde(default)]
+    auto_flip_sign: Option<bool>,
+    #[serde(default)]
+    min_corr_vol: Option<f64>,
+    #[serde(default)]
+    min_corr_size: Option<f64>,
     #[serde(default = "default_max_candidates")]
     max_candidates: usize,
     #[serde(default)]
@@ -159,10 +167,14 @@ async fn create_proposal(
         title: raw.title,
         topic: raw.topic,
         preferred_field_groups: raw.preferred_field_groups,
+        excluded_field_groups: raw.excluded_field_groups,
         guidance_notes: raw.guidance_notes,
         max_two_sided_turnover: raw.max_two_sided_turnover,
         max_ast_nodes: raw.max_ast_nodes,
         max_ast_depth: raw.max_ast_depth,
+        auto_flip_sign: raw.auto_flip_sign,
+        min_corr_vol: raw.min_corr_vol,
+        min_corr_size: raw.min_corr_size,
         max_candidates: raw.max_candidates,
         max_rounds: raw.max_rounds,
         max_total_cost,

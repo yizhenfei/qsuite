@@ -6,7 +6,10 @@ use qsuite_factor::{FieldGroup, dsl_typing_rules};
 use crate::{
     ComplexityGateConfig, LibraryCoverageStats, LlmConfig, RoundFeedbackItem, SanitizedAvoidEntry,
     SanitizedCrowdedEntry, WindowProbeConfig,
-    firewall::{allowed_fields, allowed_fields_for_market, allowed_ops_for_market},
+    firewall::{
+        allowed_fields_for_market_filtered, allowed_ops_for_market_filtered,
+        parse_excluded_field_groups,
+    },
     is_etf_universe,
 };
 
@@ -18,12 +21,12 @@ pub fn canonical_field_groups() -> Vec<&'static str> {
         .collect()
 }
 
-pub fn normalize_preferred_field_groups(groups: &[String]) -> Result<Vec<String>, String> {
+pub fn normalize_field_groups(field_name: &str, groups: &[String]) -> Result<Vec<String>, String> {
     let mut normalized = Vec::with_capacity(groups.len());
     for raw in groups {
         let name = raw.trim();
         if name.is_empty() {
-            return Err("preferred_field_groups cannot contain blank entries".into());
+            return Err(format!("{field_name} cannot contain blank entries"));
         }
         let parsed = name.parse::<FieldGroup>().map_err(|_| {
             format!(
@@ -40,6 +43,28 @@ pub fn normalize_preferred_field_groups(groups: &[String]) -> Result<Vec<String>
         }
     }
     Ok(normalized)
+}
+
+pub fn normalize_preferred_field_groups(groups: &[String]) -> Result<Vec<String>, String> {
+    normalize_field_groups("preferred_field_groups", groups)
+}
+
+pub fn normalize_excluded_field_groups(groups: &[String]) -> Result<Vec<String>, String> {
+    normalize_field_groups("excluded_field_groups", groups)
+}
+
+pub struct TargetedResearchBrief<'a> {
+    pub market: MarketDomain,
+    pub topic: &'a str,
+    pub preferred_field_groups: &'a [String],
+    pub excluded_field_groups: &'a [String],
+    pub guidance_notes: Option<&'a str>,
+    pub max_two_sided_turnover: Option<f64>,
+    pub max_ast_nodes: Option<usize>,
+    pub max_ast_depth: Option<usize>,
+    pub auto_flip_sign: Option<bool>,
+    pub min_corr_vol: Option<f64>,
+    pub min_corr_size: Option<f64>,
 }
 
 pub fn format_targeted_research_brief(
@@ -70,31 +95,121 @@ pub fn format_targeted_research_brief_for_market(
     max_ast_nodes: Option<usize>,
     max_ast_depth: Option<usize>,
 ) -> String {
-    let mut brief = format!("Targeted Research Brief\n- Topic: {}", topic.trim());
-    if !preferred_field_groups.is_empty() {
-        let baseline = match market {
-            MarketDomain::CnA => "baseline price/volume/cap/industry fields",
-            MarketDomain::Crypto => "baseline OHLCV, funding_rate, and perpetual/orderflow fields",
-        };
+    format_targeted_research_brief_full(&TargetedResearchBrief {
+        market,
+        topic,
+        preferred_field_groups,
+        excluded_field_groups: &[],
+        guidance_notes,
+        max_two_sided_turnover,
+        max_ast_nodes,
+        max_ast_depth,
+        auto_flip_sign: None,
+        min_corr_vol: None,
+        min_corr_size: None,
+    })
+}
+
+fn format_exact_f64(value: f64) -> String {
+    let normalized = if value == 0.0 { 0.0 } else { value };
+    format!("{normalized}")
+}
+
+fn format_baseline_clause(
+    market: MarketDomain,
+    excluded: &std::collections::HashSet<FieldGroup>,
+) -> String {
+    match market {
+        MarketDomain::CnA => {
+            let mut parts = Vec::new();
+            if !excluded.contains(&FieldGroup::Ohlcv) {
+                parts.push("price/volume");
+            }
+            if !excluded.contains(&FieldGroup::CapValuation) {
+                parts.push("cap");
+            }
+            if !excluded.contains(&FieldGroup::Industry) {
+                parts.push("industry");
+            }
+            if parts.is_empty() {
+                "other allowed non-excluded fields".to_owned()
+            } else {
+                format!("baseline {} fields", parts.join("/"))
+            }
+        }
+        MarketDomain::Crypto => {
+            let has_ohlcv = !excluded.contains(&FieldGroup::Ohlcv);
+            let has_perp = !excluded.contains(&FieldGroup::CryptoPerp);
+            let has_orderflow = !excluded.contains(&FieldGroup::CryptoOrderflow);
+            if has_ohlcv && has_perp && has_orderflow {
+                "baseline OHLCV, funding_rate, and perpetual/orderflow fields".to_owned()
+            } else {
+                let mut parts = Vec::new();
+                if has_ohlcv {
+                    parts.push("OHLCV");
+                }
+                if has_perp {
+                    parts.push("funding_rate/perpetual");
+                }
+                if has_orderflow {
+                    parts.push("orderflow");
+                }
+                if parts.is_empty() {
+                    "other allowed non-excluded fields".to_owned()
+                } else {
+                    format!("baseline {} fields", parts.join(", "))
+                }
+            }
+        }
+    }
+}
+
+pub fn format_targeted_research_brief_full(input: &TargetedResearchBrief<'_>) -> String {
+    let excluded = parse_excluded_field_groups(input.excluded_field_groups);
+    let mut brief = format!("Targeted Research Brief\n- Topic: {}", input.topic.trim());
+    if !input.preferred_field_groups.is_empty() {
+        let baseline = format_baseline_clause(input.market, &excluded);
         write!(
             brief,
             "\n- Preferred field groups (soft preference; combining with {baseline} is allowed): {}",
-            preferred_field_groups.join(", ")
+            input.preferred_field_groups.join(", ")
         )
         .expect("write to String");
     }
-    if let Some(notes) = guidance_notes.map(str::trim).filter(|s| !s.is_empty()) {
+    if !input.excluded_field_groups.is_empty() {
+        write!(
+            brief,
+            "\n- Excluded field groups (hard ban; any candidate referencing these groups will be rejected): {}",
+            input.excluded_field_groups.join(", ")
+        )
+        .expect("write to String");
+    }
+    if let Some(notes) = input
+        .guidance_notes
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
         write!(brief, "\n- Additional guidance: {notes}").expect("write to String");
     }
     let mut constraints = Vec::new();
-    if let Some(turnover) = max_two_sided_turnover {
+    if let Some(turnover) = input.max_two_sided_turnover {
         constraints.push(format!("two-sided turnover <= {turnover:.3}"));
     }
-    if let Some(nodes) = max_ast_nodes {
+    if let Some(nodes) = input.max_ast_nodes {
         constraints.push(format!("AST nodes <= {nodes}"));
     }
-    if let Some(depth) = max_ast_depth {
+    if let Some(depth) = input.max_ast_depth {
         constraints.push(format!("AST depth <= {depth}"));
+    }
+    if input.auto_flip_sign == Some(false) {
+        constraints
+            .push("auto_flip_sign = false (positive direction required; no auto-negation)".into());
+    }
+    if let Some(min_vol) = input.min_corr_vol {
+        constraints.push(format!("corr_vol >= {}", format_exact_f64(min_vol)));
+    }
+    if let Some(min_size) = input.min_corr_size {
+        constraints.push(format!("corr_size >= {}", format_exact_f64(min_size)));
     }
     if !constraints.is_empty() {
         write!(brief, "\n- Constraint targets: {}", constraints.join(", "))
@@ -111,40 +226,107 @@ pub fn build_system_prompt_for_market(
     universe: &str,
     bar_interval: Option<BarInterval>,
 ) -> String {
+    build_system_prompt_for_market_with_auto_flip(
+        cfg,
+        complexity_gate,
+        window_probe,
+        market,
+        universe,
+        bar_interval,
+        true,
+    )
+}
+
+pub fn build_system_prompt_for_market_with_auto_flip(
+    cfg: &LlmConfig,
+    complexity_gate: &ComplexityGateConfig,
+    window_probe: &WindowProbeConfig,
+    market: MarketDomain,
+    universe: &str,
+    bar_interval: Option<BarInterval>,
+    auto_flip_sign: bool,
+) -> String {
     match market {
-        MarketDomain::CnA => build_system_prompt(cfg, complexity_gate, window_probe, universe),
+        MarketDomain::CnA => build_system_prompt_with_auto_flip(
+            cfg,
+            complexity_gate,
+            window_probe,
+            universe,
+            auto_flip_sign,
+        ),
         MarketDomain::Crypto => build_crypto_system_prompt(
+            cfg,
             complexity_gate,
             universe,
             bar_interval.unwrap_or(BarInterval::H1),
+            auto_flip_sign,
         ),
     }
 }
 
 fn build_crypto_system_prompt(
+    cfg: &LlmConfig,
     complexity_gate: &ComplexityGateConfig,
     universe: &str,
     interval: BarInterval,
+    auto_flip_sign: bool,
 ) -> String {
-    let fields = allowed_fields_for_market(MarketDomain::Crypto, false, false)
-        .map(|field| {
-            let ty = field.expr_type();
-            format!(
-                "{}: {}<{}>",
-                field.as_str(),
-                ty.shape.as_str(),
-                ty.value_type.as_str()
-            )
-        })
-        .collect::<Vec<_>>()
-        .join(", ");
-    let ops = allowed_ops_for_market(MarketDomain::Crypto)
+    let excluded = parse_excluded_field_groups(&cfg.exclude_field_groups);
+    let fields =
+        allowed_fields_for_market_filtered(MarketDomain::Crypto, false, false, excluded.clone())
+            .map(|field| {
+                let ty = field.expr_type();
+                format!(
+                    "{}: {}<{}>",
+                    field.as_str(),
+                    ty.shape.as_str(),
+                    ty.value_type.as_str()
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+    let ops = allowed_ops_for_market_filtered(MarketDomain::Crypto, excluded.clone())
         .map(|op| format!("{}/{}: {}", op.func_name(), op.arity(), op.type_rule()))
         .collect::<Vec<_>>()
         .join("\n");
     let bars_per_day = (86_400_000_i64 / interval.millis()).max(1);
     let bars_per_week = bars_per_day * 7;
     let bars_per_month = bars_per_day * 30;
+    let sign_rule = if auto_flip_sign {
+        ""
+    } else {
+        "\n- Automatic sign flipping is DISABLED (auto_flip_sign = false): submit factors in the intended positive signal direction directly."
+    };
+    let sentiment_rule = if excluded.contains(&FieldGroup::CryptoSentiment) {
+        ""
+    } else {
+        "\n- Late-start sentiment/OI fields (open_interest, top_ls_*, global_ls_acc_ratio, taker_ls_vol_ratio) are NaN prior to 2021-12-01; missing bars remain flat (0.0) over the full study window. You may combine them with fill_nan or where regimes."
+    };
+    let example_block = if !excluded.contains(&FieldGroup::Ohlcv)
+        && !excluded.contains(&FieldGroup::CryptoPerp)
+    {
+        format!(
+            "\n\n```toml\n[params]\nfast = {bars_per_day}\nslow = {bars_per_week}\n\n[steps]\ntrend = 'safe_div(sub(ts_mean(close, fast), ts_mean(close, slow)), ts_std(close, slow))'\ncrowd = 'fill_nan(funding_rate, 0)'\noutput = 'sub(trend, mul(crowd, 100.0))'\n```"
+        )
+    } else if !excluded.contains(&FieldGroup::Ohlcv) {
+        format!(
+            "\n\n```toml\n[params]\nfast = {bars_per_day}\nslow = {bars_per_week}\n\n[steps]\ntrend = 'safe_div(sub(ts_mean(close, fast), ts_mean(close, slow)), ts_std(close, slow))'\noutput = 'trend'\n```"
+        )
+    } else if !excluded.contains(&FieldGroup::CryptoPerp) {
+        format!(
+            "\n\n```toml\n[params]\nfast = {bars_per_day}\nslow = {bars_per_week}\n\n[steps]\ncrowd = 'fill_nan(funding_rate, 0)'\noutput = 'sub(ts_mean(crowd, fast), ts_mean(crowd, slow))'\n```"
+        )
+    } else if !excluded.contains(&FieldGroup::CryptoOrderflow) {
+        format!(
+            "\n\n```toml\n[params]\nfast = {bars_per_day}\nslow = {bars_per_week}\n\n[steps]\nimbalance = 'sub(ts_mean(taker_buy_ratio, fast), ts_mean(taker_buy_ratio, slow))'\noutput = 'imbalance'\n```"
+        )
+    } else if !excluded.contains(&FieldGroup::CryptoSentiment) {
+        format!(
+            "\n\n```toml\n[params]\nfast = {bars_per_day}\nslow = {bars_per_week}\n\n[steps]\noi = 'fill_nan(open_interest, 0)'\noutput = 'safe_div(sub(ts_mean(oi, fast), ts_mean(oi, slow)), ts_std(oi, slow))'\n```"
+        )
+    } else {
+        String::new()
+    };
     format!(
         r#"Propose crypto CTA / time-series alpha factors for blind testing on {universe} ({interval}). Use only the allowed fields and time-series DSL operations. Return a numeric signal per bar where higher values map causally (via rolling MAD-winsorized z-score, delay=1 bar) to larger long exposure and lower values to smaller or short exposure.
 
@@ -161,24 +343,12 @@ Physical bar scale for {interval}:
 Typing & data rules:
 - Time-series mode only: cross-sectional operators and equity-only fields are statically rejected.
 - add/sub require identical numeric ValueType; safe_div handles zero denominators safely as NaN.
-- Deriving ratios/oscillators: convert Price/Volume/Amount inputs via safe_div(T, T) or to_raw_number(x) before sign/log1p/sqrt/power.
-- Late-start sentiment/OI fields (open_interest, top_ls_*, global_ls_acc_ratio, taker_ls_vol_ratio) are NaN prior to 2021-12-01; missing bars remain flat (0.0) over the full study window. You may combine them with fill_nan or where regimes.
-- Objective: maximize fee- and funding-adjusted net Sharpe, profit factor, net bps per turnover, and cross-regime positive subperiod stability while avoiding excessive churn and correlated duplicates.
+- Deriving ratios/oscillators: convert Price/Volume/Amount inputs via safe_div(T, T) or to_raw_number(x) before sign/log1p/sqrt/power.{sentiment_rule}
+- Objective: maximize fee- and funding-adjusted net Sharpe, profit factor, net bps per turnover, and cross-regime positive subperiod stability while avoiding excessive churn and correlated duplicates.{sign_rule}
 
 Complexity limits: max_ast_nodes = {}, max_ast_depth = {}, max_params = {}.
 
-Use an optional [params] table and ordered [steps] table ending with output (Panel<numeric>). Quote expressions with single quotes ('...').
-
-```toml
-[params]
-fast = {bars_per_day}
-slow = {bars_per_week}
-
-[steps]
-trend = 'safe_div(sub(ts_mean(close, fast), ts_mean(close, slow)), ts_std(close, slow))'
-crowd = 'fill_nan(funding_rate, 0)'
-output = 'sub(trend, mul(crowd, 100.0))'
-```
+Use an optional [params] table and ordered [steps] table ending with output (Panel<numeric>). Quote expressions with single quotes ('...').{example_block}
 
 Return only a JSON object in this exact shape, without extra keys or Markdown:
 {{"candidates": [{{"name": "short_snake_case_name", "hypothesis": "...", "expr_toml": "..."}}]}}
@@ -193,17 +363,70 @@ pub fn build_system_prompt(
     window_probe: &WindowProbeConfig,
     universe: &str,
 ) -> String {
+    build_system_prompt_with_auto_flip(cfg, complexity_gate, window_probe, universe, true)
+}
+
+pub fn build_system_prompt_with_auto_flip(
+    cfg: &LlmConfig,
+    complexity_gate: &ComplexityGateConfig,
+    window_probe: &WindowProbeConfig,
+    universe: &str,
+    auto_flip_sign: bool,
+) -> String {
     let etf = is_etf_universe(universe);
+    let excluded = parse_excluded_field_groups(&cfg.exclude_field_groups);
     let data_pitfalls = if etf {
         "Data distribution & numerical pitfalls:\n\
 - Monotonicity traps (poor_monotonicity): multiplying two signed quantities (mul(a, b)) maps two negative values to a positive product, mixing bottom-tail and top-tail securities in the same quantile; dividing a signed numerator by a near-zero positive denominator (such as low volatility) blows small negative values out to extreme negative outliers and scrambles quantile ordering; adding raw features with mismatched magnitudes lets the larger-scale leg dominate."
+            .to_owned()
     } else {
-        "Data distribution & numerical pitfalls:\n\
-- Sparse cross-sections: margin/short fields (margin_*, short_*) and event fields (evt_*) are NaN on ~45%-60% of the equity universe (non-eligible or no recent event), failing low_coverage unless missing stocks receive a finite value via fill_nan. However, if a constant (such as 0) is filled before rolling variance/correlation or division (ts_std, ts_corr, or a denominator), every constant-filled stock evaluates to zero variance or 0/0 -> NaN, causing low_coverage again.\n\
-- Periodic step-functions: financial statement fields (fin_*) and trailing dividend yield (dv_ttm) update only on periodic filings and remain constant for ~63 trading days at a time; over short daily windows (<= 60 days), ts_delta and ts_std evaluate to 0 across most stocks (turning z-score divisions into 0/0 -> NaN).\n\
-- Monotonicity traps (poor_monotonicity): multiplying two signed quantities (mul(a, b)) maps two negative values to a positive product, mixing bottom-tail and top-tail stocks in the same quantile; dividing a signed numerator by a near-zero positive denominator (such as low volatility) blows small negative values out to extreme negative outliers and scrambles quantile ordering; adding raw features with mismatched magnitudes lets the larger-scale leg dominate."
+        let mut bullets = Vec::new();
+        let has_flow = !excluded.contains(&FieldGroup::FlowMargin);
+        let has_event = !excluded.contains(&FieldGroup::Event);
+        if has_flow || has_event {
+            let subject = match (has_flow, has_event) {
+                (true, true) => "margin/short fields (margin_*, short_*) and event fields (evt_*)",
+                (true, false) => "margin/short fields (margin_*, short_*)",
+                (false, true) => "event fields (evt_*)",
+                (false, false) => unreachable!(),
+            };
+            bullets.push(format!(
+                "- Sparse cross-sections: {subject} are NaN on ~45%-60% of the equity universe (non-eligible or no recent event), failing low_coverage unless missing stocks receive a finite value via fill_nan. However, if a constant (such as 0) is filled before rolling variance/correlation or division (ts_std, ts_corr, or a denominator), every constant-filled stock evaluates to zero variance or 0/0 -> NaN, causing low_coverage again."
+            ));
+        }
+        let has_fin = !excluded.contains(&FieldGroup::Fundamental);
+        let has_cap = !excluded.contains(&FieldGroup::CapValuation);
+        if has_fin || has_cap {
+            let subject = match (has_fin, has_cap) {
+                (true, true) => {
+                    "financial statement fields (fin_*) and trailing dividend yield (dv_ttm)"
+                }
+                (true, false) => "financial statement fields (fin_*)",
+                (false, true) => "trailing dividend yield (dv_ttm)",
+                (false, false) => unreachable!(),
+            };
+            bullets.push(format!(
+                "- Periodic step-functions: {subject} update only on periodic filings and remain constant for ~63 trading days at a time; over short daily windows (<= 60 days), ts_delta and ts_std evaluate to 0 across most stocks (turning z-score divisions into 0/0 -> NaN)."
+            ));
+        }
+        bullets.push(
+            "- Monotonicity traps (poor_monotonicity): multiplying two signed quantities (mul(a, b)) maps two negative values to a positive product, mixing bottom-tail and top-tail stocks in the same quantile; dividing a signed numerator by a near-zero positive denominator (such as low volatility) blows small negative values out to extreme negative outliers and scrambles quantile ordering; adding raw features with mismatched magnitudes lets the larger-scale leg dominate."
+                .to_owned(),
+        );
+        format!(
+            "Data distribution & numerical pitfalls:\n{}",
+            bullets.join("\n")
+        )
     };
-    let fields = allowed_fields(cfg.exclude_market_specific_fields, etf)
+    let allowed_field_list: Vec<_> = allowed_fields_for_market_filtered(
+        MarketDomain::CnA,
+        cfg.exclude_market_specific_fields,
+        etf,
+        excluded.clone(),
+    )
+    .collect();
+    let fields = allowed_field_list
+        .iter()
         .map(|field| {
             let ty = field.expr_type();
             format!(
@@ -215,11 +438,44 @@ pub fn build_system_prompt(
         })
         .collect::<Vec<_>>()
         .join(", ");
-    let ops = allowed_ops_for_market(MarketDomain::CnA)
+    let ops = allowed_ops_for_market_filtered(MarketDomain::CnA, excluded.clone())
         .map(|op| format!("{}/{}: {}", op.func_name(), op.arity(), op.type_rule()))
         .collect::<Vec<_>>()
         .join("\n");
-    let rules = dsl_typing_rules().join("\n");
+    let exclude_industry = excluded.contains(&FieldGroup::Industry);
+    let exclude_ohlcv = excluded.contains(&FieldGroup::Ohlcv);
+    let rules = dsl_typing_rules()
+        .iter()
+        .filter_map(|&rule| {
+            if exclude_ohlcv && rule.contains("AdjPrice (open/high/low/close/vwap)") {
+                return None;
+            }
+            if exclude_industry && rule.contains("cs_ind_neutralize_*") {
+                return Some(rule.replace("cs_ind_neutralize_*, ", ""));
+            }
+            Some(rule.to_owned())
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let cna_example = if !exclude_ohlcv {
+        "\n\n```toml\n[params]\nlookback = 5\n\n[steps]\nmomentum = 'ts_ret(close, lookback)'\noutput = 'cs_rank(momentum)'\n```"
+            .to_owned()
+    } else if let Some(sample_field) = allowed_field_list.iter().find(|f| {
+        let ty = f.expr_type();
+        ty.shape == qsuite_factor::Shape::Panel && ty.value_type != qsuite_factor::ValueType::Bool
+    }) {
+        format!(
+            "\n\n```toml\n[params]\nlookback = 5\n\n[steps]\nsignal = 'ts_delta({}, lookback)'\noutput = 'cs_rank(signal)'\n```",
+            sample_field.as_str()
+        )
+    } else {
+        String::new()
+    };
+    let sign_line = if auto_flip_sign {
+        "- The evaluator automatically tests both positive and negated factor signs."
+    } else {
+        "- Automatic sign flipping is DISABLED (auto_flip_sign = false): negative-IC candidates are NOT auto-negated. Submit factors in the intended positive ranking direction directly."
+    };
     let auto_mechanics = if window_probe.enabled && !window_probe.grid.is_empty() {
         let windows = window_probe
             .grid
@@ -227,21 +483,36 @@ pub fn build_system_prompt(
             .map(i64::to_string)
             .collect::<Vec<_>>()
             .join(", ");
+        let dup_note = if auto_flip_sign {
+            "do NOT waste slots submitting sign-flipped copies or pure horizon-only tweaks of a single-window formula"
+        } else {
+            "do NOT waste slots submitting pure horizon-only tweaks of a single-window formula"
+        };
         format!(
             "Automatic evaluation mechanics:\n\
-- The evaluator automatically tests both positive and negated factor signs.\n\
+{sign_line}\n\
 - When a factor has a single integer lookback parameter defined in [params] (not hardcoded in [steps]), the evaluator automatically probes multiple horizons ([{windows}]) if needed.\n\
-- Always define a single-window lookback in [params] rather than hardcoding it in [steps], and do NOT waste slots submitting sign-flipped copies or pure horizon-only tweaks of a single-window formula within the same batch or in later rounds. Multi-window formulas (2+ distinct window parameters) are not auto-probed and may still be tuned explicitly."
+- Always define a single-window lookback in [params] rather than hardcoding it in [steps], and {dup_note} within the same batch or in later rounds. Multi-window formulas (2+ distinct window parameters) are not auto-probed and may still be tuned explicitly."
         )
-    } else {
+    } else if auto_flip_sign {
         "Automatic evaluation mechanics:\n\
 - The evaluator automatically tests both positive and negated factor signs; do NOT waste slots submitting sign-flipped copies of the same formula."
             .to_owned()
-    };
-    let refine_examples = if window_probe.enabled && !window_probe.grid.is_empty() {
-        "smoothing, neutralization, multi-window spread/ratio, or adjusting horizons only for multi-window formulas"
     } else {
-        "smoothing, longer horizon, neutralization"
+        format!("Automatic evaluation mechanics:\n{sign_line}")
+    };
+    let refine_examples = match (
+        window_probe.enabled && !window_probe.grid.is_empty(),
+        exclude_industry,
+    ) {
+        (true, false) => {
+            "smoothing, neutralization, multi-window spread/ratio, or adjusting horizons only for multi-window formulas"
+        }
+        (true, true) => {
+            "smoothing, cross-sectional scaling, multi-window spread/ratio, or adjusting horizons only for multi-window formulas"
+        }
+        (false, false) => "smoothing, longer horizon, neutralization",
+        (false, true) => "smoothing, longer horizon, cross-sectional scaling",
     };
     format!(
         r#"Propose cross-sectional daily equity ranking factors for blind testing. Use only the allowed fields and DSL operations. Return a numeric value per equity for each session, with higher values indicating higher rank.
@@ -257,16 +528,7 @@ There is no ts_sum operator (ts_mean(x, d) computes the rolling window average);
 
 Complexity limits: max_ast_nodes = {}, max_ast_depth = {}, max_params = {}.
 
-Use an optional [params] table for numeric constants and a [steps] table for ordered expression strings. Quote every [steps] expression with single quotes ('...') so no JSON escaping is needed, and do not name any step or parameter after an allowed field. Each step can reference fields, parameters, and earlier steps. The final step must be named output.
-
-```toml
-[params]
-lookback = 5
-
-[steps]
-momentum = 'ts_ret(close, lookback)'
-output = 'cs_rank(momentum)'
-```
+Use an optional [params] table for numeric constants and a [steps] table for ordered expression strings. Quote every [steps] expression with single quotes ('...') so no JSON escaping is needed, and do not name any step or parameter after an allowed field. Each step can reference fields, parameters, and earlier steps. The final step must be named output.{cna_example}
 
 {auto_mechanics}
 
@@ -278,7 +540,7 @@ Give each candidate a descriptive name matching ^[a-z][a-z0-9_]*$, a brief hypot
 
 Each round feedback item has a zero-based candidate_index (and candidate name, when provided) into the preceding candidates array and an outcome described by kind and, when present, details.
 - accepted means the factor entered the library.
-- quality_failed gives coverage (how much of the universe had a factor value), stability (how consistently the factor produced positive results across periods), and failed_checks (the quality checks it failed).
+- quality_failed gives coverage (how much of the universe had a factor value), stability (how consistently the factor produced positive results across periods), failed_checks (the quality checks it failed), and style_failures (optional style guardrail violations such as low_corr_vol or low_corr_size).
 - too_correlated gives conflict_expr_preview (a truncated expression for the conflicting library factor) and correlation (the absolute rank correlation with that factor).
 - exact_duplicate gives previous_status (the status of the stored factor with the same expression).
 - too_complex gives reasons (the complexity limits exceeded).
@@ -320,13 +582,70 @@ pub fn build_opening_user_prompt_for_market(
     crowded_list: &[SanitizedCrowdedEntry],
     avoid_list: &[SanitizedAvoidEntry],
 ) -> String {
+    build_opening_user_prompt_for_market_with_exclusions(
+        market,
+        batch_size,
+        extra_prompt,
+        coverage,
+        crowded_list,
+        avoid_list,
+        &[],
+    )
+}
+
+pub fn build_opening_user_prompt_for_market_with_exclusions(
+    market: MarketDomain,
+    batch_size: usize,
+    extra_prompt: Option<&str>,
+    coverage: &LibraryCoverageStats,
+    crowded_list: &[SanitizedCrowdedEntry],
+    avoid_list: &[SanitizedAvoidEntry],
+    excluded_field_groups: &[String],
+) -> String {
+    let excluded = parse_excluded_field_groups(excluded_field_groups);
     let mut prompt = match market {
-        MarketDomain::CnA => format!(
-            "Propose {batch_size} diverse, novel candidate factors. Aim for signals orthogonal to the existing library and to each other. Avoid trivial single-field cross-sectional ranks/neutralizations or textbook two-field bare ratios, which have already been exhaustively tested; build multi-step signals combining economic interactions, time-series dynamics, or conditional regimes."
-        ),
-        MarketDomain::Crypto => format!(
-            "Propose {batch_size} diverse, novel crypto CTA / time-series candidate factors. Aim for signals orthogonal to the existing library and to each other. Avoid trivial single-bar momentum or bare ratio templates; build multi-step time-series signals combining price/volume structure, funding_rate, perpetual basis, orderflow, or volatility regimes."
-        ),
+        MarketDomain::CnA => {
+            let trivial = if excluded.contains(&FieldGroup::Industry) {
+                "single-field cross-sectional ranks"
+            } else {
+                "single-field cross-sectional ranks/neutralizations"
+            };
+            format!(
+                "Propose {batch_size} diverse, novel candidate factors. Aim for signals orthogonal to the existing library and to each other. Avoid trivial {trivial} or textbook two-field bare ratios, which have already been exhaustively tested; build multi-step signals combining economic interactions, time-series dynamics, or conditional regimes."
+            )
+        }
+        MarketDomain::Crypto => {
+            let has_ohlcv = !excluded.contains(&FieldGroup::Ohlcv);
+            let has_perp = !excluded.contains(&FieldGroup::CryptoPerp);
+            let has_orderflow = !excluded.contains(&FieldGroup::CryptoOrderflow);
+            let has_sentiment = !excluded.contains(&FieldGroup::CryptoSentiment);
+            let mechanisms = if has_ohlcv && has_perp && has_orderflow {
+                "price/volume structure, funding_rate, perpetual basis, orderflow, or volatility regimes"
+                    .to_owned()
+            } else {
+                let mut parts = Vec::new();
+                if has_ohlcv {
+                    parts.push("price/volume structure");
+                }
+                if has_perp {
+                    parts.push("funding_rate or perpetual basis");
+                }
+                if has_orderflow {
+                    parts.push("orderflow");
+                }
+                if has_sentiment {
+                    parts.push("sentiment/positioning");
+                }
+                if parts.is_empty() {
+                    "allowed non-excluded fields and time-series dynamics".to_owned()
+                } else {
+                    parts.join(", ")
+                }
+            };
+            format!(
+                "Propose {batch_size} diverse, novel crypto CTA / time-series candidate factors. Aim for signals orthogonal to the existing library and to each other. Avoid trivial single-bar momentum or bare ratio templates; build multi-step time-series signals combining {mechanisms}."
+            )
+        }
     };
     if let Some(guidance) = extra_prompt.map(str::trim).filter(|text| !text.is_empty()) {
         write!(prompt, "\n\nTask guidance:\n{guidance}").expect("write to String");

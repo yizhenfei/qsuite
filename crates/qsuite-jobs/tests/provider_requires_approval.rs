@@ -84,6 +84,10 @@ fn proposal_input(topic: &str, requested_model_id: Option<i64>) -> CreateLlmMini
         reasoning_effort: None,
         temperature: None,
         batch_size: None,
+        excluded_field_groups: vec![],
+        auto_flip_sign: None,
+        min_corr_vol: None,
+        min_corr_size: None,
     }
 }
 

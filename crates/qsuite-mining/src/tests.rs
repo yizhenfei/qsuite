@@ -547,6 +547,7 @@ fn feedback_buckets_gate_outcomes_and_caps_unicode_previews() {
                 coverage: expected,
                 stability: expected,
                 failed_checks: vec![QualityFailure::WeakRankIc],
+                style_failures: vec![],
             }
         );
     }
@@ -1217,11 +1218,12 @@ fn mining_provider(cfg: &MineConfig, batches: &[&[&str]]) -> MockProvider {
             usage: usage(12, 3),
         })
     }));
-    provider.system_prompt = Some(build_system_prompt(
+    provider.system_prompt = Some(build_system_prompt_with_auto_flip(
         &cfg.llm,
         &cfg.complexity_gate,
         &cfg.window_probe,
         &cfg.eval.universe,
+        cfg.quality_gate.auto_flip_sign,
     ));
     provider
 }

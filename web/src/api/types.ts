@@ -2436,10 +2436,14 @@ export interface LlmMiningProposalRecord {
   title: string | null;
   topic: string;
   preferred_field_groups: string[];
+  excluded_field_groups: string[];
   guidance_notes: string | null;
   max_two_sided_turnover: number | null;
   max_ast_nodes: number | null;
   max_ast_depth: number | null;
+  auto_flip_sign: boolean | null;
+  min_corr_vol: number | null;
+  min_corr_size: number | null;
   max_candidates: number;
   max_rounds: number | null;
   max_total_cost: string | null;
@@ -2460,6 +2464,9 @@ export interface LlmMiningProposalRecord {
   effective_max_two_sided_turnover: number | null;
   effective_max_ast_nodes: number | null;
   effective_max_ast_depth: number | null;
+  effective_auto_flip_sign: boolean;
+  effective_min_corr_vol: number | null;
+  effective_min_corr_size: number | null;
   model_available: boolean;
   model_unavailable_reason: string | null;
   effective_config_hash: string;

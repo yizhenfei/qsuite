@@ -73,6 +73,10 @@ fn base_proposal(topic: &str, model_id: i64) -> CreateLlmMiningProposalInput {
         reasoning_effort: None,
         temperature: None,
         batch_size: None,
+        excluded_field_groups: vec![],
+        auto_flip_sign: None,
+        min_corr_vol: None,
+        min_corr_size: None,
     }
 }
 
@@ -135,6 +139,10 @@ async fn proposal_approval_monotonic_tightening_and_single_wave_stop() {
                 reasoning_effort: None,
                 temperature: None,
                 batch_size: None,
+                excluded_field_groups: vec![],
+                auto_flip_sign: None,
+                min_corr_vol: None,
+                min_corr_size: None,
             },
         )
         .unwrap();
@@ -271,6 +279,10 @@ async fn proposal_approval_monotonic_tightening_and_single_wave_stop() {
                 reasoning_effort: None,
                 temperature: None,
                 batch_size: None,
+                excluded_field_groups: vec![],
+                auto_flip_sign: None,
+                min_corr_vol: None,
+                min_corr_size: None,
             },
         )
         .unwrap();
@@ -698,6 +710,10 @@ fn approval_inherits_model_defaults_converts_cny_cost_and_supports_crypto_arena(
                 reasoning_effort: None,
                 temperature: None,
                 batch_size: None,
+                excluded_field_groups: vec![],
+                auto_flip_sign: None,
+                min_corr_vol: None,
+                min_corr_size: None,
             },
         )
         .unwrap();
@@ -753,6 +769,10 @@ fn approval_inherits_model_defaults_converts_cny_cost_and_supports_crypto_arena(
                 reasoning_effort: None,
                 temperature: None,
                 batch_size: None,
+                excluded_field_groups: vec![],
+                auto_flip_sign: None,
+                min_corr_vol: None,
+                min_corr_size: None,
             },
         )
         .unwrap();
@@ -810,6 +830,10 @@ fn approval_reads_mining_defaults_inside_write_tx_preventing_toctou() {
                 reasoning_effort: None,
                 temperature: None,
                 batch_size: None,
+                excluded_field_groups: vec![],
+                auto_flip_sign: None,
+                min_corr_vol: None,
+                min_corr_size: None,
             },
         )
         .unwrap();
@@ -965,6 +989,10 @@ fn budget_decimal_validation_and_safe_cny_fx_edge_cases() {
                 reasoning_effort: None,
                 temperature: None,
                 batch_size: None,
+                excluded_field_groups: vec![],
+                auto_flip_sign: None,
+                min_corr_vol: None,
+                min_corr_size: None,
             },
         )
         .unwrap();
@@ -1000,6 +1028,10 @@ fn budget_decimal_validation_and_safe_cny_fx_edge_cases() {
                 reasoning_effort: None,
                 temperature: None,
                 batch_size: None,
+                excluded_field_groups: vec![],
+                auto_flip_sign: None,
+                min_corr_vol: None,
+                min_corr_size: None,
             },
         )
         .unwrap();

@@ -360,6 +360,7 @@ struct MiningSession<'a> {
     cleanup: HashMap<(String, usize), Vec<String>>,
     eval: Option<EvalConfig>,
     ts_eval: Option<(Vec<String>, qsuite_eval::TimeSeriesEvalConfig)>,
+    style_gate: StyleGateConfig,
     fp: FingerprintConfig,
     context: Option<ContextMeta>,
     round_accepted: HashMap<usize, (String, i64)>,
@@ -480,6 +481,7 @@ impl RejectedCandidate {
 struct QualityEvaluation {
     report: FactorEvalReport,
     verdict: QualityVerdict,
+    style_failures: Vec<StyleFailure>,
     health: qsuite_eval::SignalHealthSummary,
     universe_avg: f64,
     fingerprint: Option<RawCandidateFingerprint>,
@@ -584,6 +586,7 @@ fn legacy_feedback(
                 "coverage": feedback["coverage_bucket"].as_str().unwrap_or("low"),
                 "stability": feedback["stability_bucket"].as_str().unwrap_or("low"),
                 "failed_checks": detail["failures"].as_array().cloned().unwrap_or_default(),
+                "style_failures": detail["style_failures"].as_array().cloned().unwrap_or_default(),
             }}))
             .map_err(|error| LlmError::Parse(error.to_string()))?
         }
@@ -591,10 +594,20 @@ fn legacy_feedback(
     Ok(outcome)
 }
 
+#[cfg(test)]
 pub(crate) fn precheck_candidate_for_market(
     market: qsuite_core::MarketDomain,
     raw: &str,
     complexity_gate: &ComplexityGateConfig,
+) -> Result<Precheck, LlmError> {
+    precheck_candidate_for_market_with_exclusions(market, raw, complexity_gate, &HashSet::new())
+}
+
+pub(crate) fn precheck_candidate_for_market_with_exclusions(
+    market: qsuite_core::MarketDomain,
+    raw: &str,
+    complexity_gate: &ComplexityGateConfig,
+    excluded_field_groups: &HashSet<qsuite_factor::FieldGroup>,
 ) -> Result<Precheck, LlmError> {
     use MiningOutcome::*;
     let mut expr_toml = raw.to_owned();
@@ -636,6 +649,28 @@ pub(crate) fn precheck_candidate_for_market(
             )));
         }
     };
+    if !excluded_field_groups.is_empty() {
+        let hit: Vec<&'static str> = checked
+            .field_groups
+            .iter()
+            .filter(|g| excluded_field_groups.contains(g))
+            .map(|g| g.as_str())
+            .collect();
+        if !hit.is_empty() {
+            let error = format!(
+                "disallowed field group(s): {}; excluded by mining config",
+                hit.join(", ")
+            );
+            return Ok(Precheck::Rejected(RejectedCandidate {
+                outcome: TypeError,
+                factor_id: None,
+                expr_hash: Some(checked.expr_hash),
+                canonical_hash: Some(checked.canonical_hash),
+                detail: json!(error),
+                feedback: SanitizedOutcome::SyntaxOrTypeError { error },
+            }));
+        }
+    }
     if let Err(failures) = check_complexity_gate(&spec, complexity_gate) {
         let reasons: Vec<_> = failures
             .iter()
@@ -838,10 +873,11 @@ impl<'a> MineOrchestrator<'a> {
         universe: &str,
     ) -> Result<String, LlmError> {
         let llm = &self.config.llm;
-        let mut coverage = LibraryCoverageStats::empty_for_market(
+        let mut coverage = LibraryCoverageStats::empty_for_market_with_exclusions(
             market,
             llm.exclude_market_specific_fields,
             universe,
+            &llm.exclude_field_groups,
         );
         let mut after_id = i64::MIN;
         loop {
@@ -858,13 +894,14 @@ impl<'a> MineOrchestrator<'a> {
                 coverage.record_expr_toml(&expr_toml);
             }
         }
-        Ok(build_opening_user_prompt_for_market(
+        Ok(build_opening_user_prompt_for_market_with_exclusions(
             market,
             llm.batch_size,
             llm.extra_prompt.as_deref(),
             &coverage,
             &self.crowded_list(mining_arena_id)?,
             &self.avoid_list(mining_arena_id)?,
+            &llm.exclude_field_groups,
         ))
     }
 
@@ -883,13 +920,14 @@ impl<'a> MineOrchestrator<'a> {
             .map_err(|e| LlmError::Config(e.to_string()))?;
         let bar_interval = range.bar_interval.parse::<qsuite_core::BarInterval>().ok();
         Ok((
-            crate::prompt::build_system_prompt_for_market(
+            crate::prompt::build_system_prompt_for_market_with_auto_flip(
                 &self.config.llm,
                 &self.config.complexity_gate,
                 &self.config.window_probe,
                 market,
                 &range.universe,
                 bar_interval,
+                self.config.quality_gate.auto_flip_sign,
             ),
             self.opening_prompt(range.id, market, &range.universe)?,
         ))
@@ -1071,6 +1109,7 @@ impl<'a> MineOrchestrator<'a> {
                 invalidated: vec![],
                 eval: session_eval,
                 ts_eval: session_ts_eval,
+                style_gate: self.config.style_gate.clone(),
                 fp: FingerprintConfig {
                     sample_days: dedup_gate.sample_days,
                     coarse_margin: dedup_gate.coarse_margin,
@@ -1137,13 +1176,14 @@ impl<'a> MineOrchestrator<'a> {
             };
             let batch_size = llm.batch_size;
             let bar_interval = range.bar_interval.parse::<qsuite_core::BarInterval>().ok();
-            let system = crate::prompt::build_system_prompt_for_market(
+            let system = crate::prompt::build_system_prompt_for_market_with_auto_flip(
                 llm,
                 &self.config.complexity_gate,
                 &self.config.window_probe,
                 arena_market,
                 &range.universe,
                 bar_interval,
+                self.config.quality_gate.auto_flip_sign,
             );
             let record_prompt = |round_no, seq, role, content: &str| {
                 store.record_mining_message(CreateMiningMessageInput {
@@ -1781,7 +1821,14 @@ impl<'a> MineOrchestrator<'a> {
     }
 
     fn precheck(&self, market: qsuite_core::MarketDomain, raw: &str) -> Result<Precheck, LlmError> {
-        precheck_candidate_for_market(market, raw, &self.config.complexity_gate)
+        let excluded =
+            crate::firewall::parse_excluded_field_groups(&self.config.llm.exclude_field_groups);
+        precheck_candidate_for_market_with_exclusions(
+            market,
+            raw,
+            &self.config.complexity_gate,
+            &excluded,
+        )
     }
 
     fn process_crypto(
@@ -2135,6 +2182,7 @@ impl<'a> MineOrchestrator<'a> {
         let QualityEvaluation {
             report,
             verdict,
+            style_failures,
             fingerprint,
             universe_avg,
             health,
@@ -2142,14 +2190,18 @@ impl<'a> MineOrchestrator<'a> {
         let dedup_gate = &self.config.dedup_gate;
         let description =
             (!candidate.hypothesis.trim().is_empty()).then_some(candidate.hypothesis.as_str());
-        let reserve = match &conflict_preview(&conflicts) {
-            Some((_, corr)) => should_persist_correlated_reserve(*corr, &health),
-            None => should_persist_rejected_quality(
-                &report,
-                universe_avg,
-                &health,
-                &self.config.quality_gate,
-            ),
+        let reserve = if !style_failures.is_empty() {
+            false
+        } else {
+            match &conflict_preview(&conflicts) {
+                Some((_, corr)) => should_persist_correlated_reserve(*corr, &health),
+                None => should_persist_rejected_quality(
+                    &report,
+                    universe_avg,
+                    &health,
+                    &self.config.quality_gate,
+                ),
+            }
         };
         let prepared_fp_sha = match &fingerprint {
             Some(raw) => {
@@ -2531,14 +2583,24 @@ impl<'a> MineOrchestrator<'a> {
                                     proposed_name,
                                 )?;
                             }
-                            let detail = json!({
+                            let mut detail = json!({
                                 "failures": verdict.failures,
                                 "coverage_ratio": verdict.coverage_ratio
                             });
+                            if !style_failures.is_empty() {
+                                detail["style_failures"] = json!(style_failures);
+                                if let Some(research) = report.research.as_ref() {
+                                    detail["corr_vol"] = json!(research.corr_vol);
+                                    detail["corr_size"] = json!(research.corr_size);
+                                }
+                            }
                             (
                                 QualityFailed,
                                 detail,
-                                SanitizedOutcome::from_quality_verdict(&verdict),
+                                SanitizedOutcome::from_quality_and_style_verdict(
+                                    &verdict,
+                                    &style_failures,
+                                ),
                                 None,
                             )
                         };
@@ -3233,10 +3295,19 @@ impl MiningSession<'_> {
                             .or_default()
                             .push(p.checked.expr_hash.clone());
                     }
+                    let style_failures =
+                        crate::firewall::evaluate_style_gate(&q.report, &self.style_gate);
+                    let mut verdict = q.verdict;
+                    let mut fingerprint = fingerprint;
+                    if !style_failures.is_empty() {
+                        verdict.passed = false;
+                        fingerprint = None;
+                    }
                     Some(Ok(QualityEvaluation {
                         report: q.report,
                         health: q.health,
-                        verdict: q.verdict,
+                        verdict,
+                        style_failures,
                         universe_avg: q.universe_avg,
                         fingerprint,
                     }))
