@@ -209,77 +209,36 @@ impl DedupRankPanel {
     }
 
     pub fn correlate(&self, id: i64, other: &Self) -> Result<ExactCorrResult, EvalError> {
-        use Representation::{Dense, Raw};
-        let valid = |p: &Self| !matches!(&p.0,Raw(raw) if raw.row_offsets.len()!=raw.day_count()+1);
-        if self.dates() != other.dates() || !valid(self) || !valid(other) {
-            return Err(EvalError::InvalidConfig(
-                "neutralized panel dates and rows must align".into(),
-            ));
-        }
-        match (&self.0, &other.0) {
-            (Raw(a), Raw(b)) => exact_rank_corr(id, a, b),
-            (Dense(a), Dense(b)) => {
-                let mut left = Ranks::new(a.width);
-                let mut right = Ranks::new(b.width);
-                Ok(aggregate(id, a.dates.len(), |day| {
-                    let x = a.row(day);
-                    let y = b.row(day);
-                    left.reset();
-                    right.reset();
-                    for (&i, &j) in x.iter().zip(y) {
-                        if i != MISSING && j != MISSING {
-                            left.push(i);
-                            right.push(j);
-                        }
-                    }
-                    let n = left.indices.len();
-                    (n >= 2).then(|| {
-                        (
-                            n,
-                            pearson(left.values(a.members[day]), right.values(b.members[day])),
-                        )
-                    })
-                }))
-            }
-            (Raw(raw), Dense(dense)) | (Dense(dense), Raw(raw)) => {
-                let mut x = Vec::new();
-                let mut y = Vec::new();
-                let mut corr = RankCorrelation::default();
-                let reverse = matches!(self.0, Dense(_));
-                Ok(aggregate(id, dense.dates.len(), |day| {
-                    let (cols, values) = raw.row(day);
-                    let codes = dense.row(day);
-                    x.clear();
-                    y.clear();
-                    let mut next = 0;
-                    for (&col, &v) in cols.iter().zip(values) {
-                        let i = col as usize;
-                        if i < next {
-                            continue;
-                        }
-                        let Some(&code) = codes.get(i) else {
-                            break;
-                        };
-                        next = i + 1;
-                        if code != MISSING {
-                            x.push(v);
-                            y.push(f64::from(code));
-                        }
-                    }
-                    let n = x.len();
-                    (n >= 2).then(|| {
-                        let (left, right) = if reverse { (&y, &x) } else { (&x, &y) };
-                        (n, corr.correlation_and_x_median(left, right).0)
-                    })
-                }))
-            }
-        }
+        Self::correlator()(self, id, other)
+    }
+
+    /// Create a serial pair evaluator for exact deduplication. The closure owns
+    /// scratch space only, and may be reused with different panels and widths.
+    pub fn correlator() -> impl FnMut(&Self, i64, &Self) -> Result<ExactCorrResult, EvalError> {
+        let mut scratch = DenseRanks::default();
+        move |left, id, right| left.correlate_with::<false>(id, right, &mut scratch)
     }
 
     pub fn correlate_signed_strict(
         &self,
         id: i64,
         other: &Self,
+    ) -> Result<ExactCorrResult, EvalError> {
+        Self::signed_strict_correlator()(self, id, other)
+    }
+
+    /// Like [`Self::correlator`], but exclude degenerate days for signed matrices.
+    pub fn signed_strict_correlator()
+    -> impl FnMut(&Self, i64, &Self) -> Result<ExactCorrResult, EvalError> {
+        let mut scratch = DenseRanks::default();
+        move |left, id, right| left.correlate_with::<true>(id, right, &mut scratch)
+    }
+
+    fn correlate_with<const STRICT: bool>(
+        &self,
+        id: i64,
+        other: &Self,
+        scratch: &mut DenseRanks,
     ) -> Result<ExactCorrResult, EvalError> {
         use Representation::{Dense, Raw};
         let valid = |p: &Self| !matches!(&p.0,Raw(raw) if raw.row_offsets.len()!=raw.day_count()+1);
@@ -289,7 +248,7 @@ impl DedupRankPanel {
             ));
         }
         let finalize = |mut res: ExactCorrResult| {
-            if res.overlap_days == 0 {
+            if STRICT && res.overlap_days == 0 {
                 res.mean_rank_corr = f64::NAN;
                 res.abs_mean_rank_corr = f64::NAN;
                 res.avg_overlap_securities = 0.0;
@@ -297,29 +256,34 @@ impl DedupRankPanel {
             res
         };
         match (&self.0, &other.0) {
-            (Raw(a), Raw(b)) => crate::dedup::exact_rank_corr_strict(id, a, b),
+            (Raw(a), Raw(b)) if STRICT => crate::dedup::exact_rank_corr_strict(id, a, b),
+            (Raw(a), Raw(b)) => exact_rank_corr(id, a, b),
             (Dense(a), Dense(b)) => {
-                let mut left = Ranks::new(a.width);
-                let mut right = Ranks::new(b.width);
+                let DenseRanks { left, right } = scratch;
+                left.set_width(a.width);
+                right.set_width(b.width);
                 Ok(finalize(aggregate(id, a.dates.len(), |day| {
                     let x = a.row(day);
                     let y = b.row(day);
-                    left.reset();
-                    right.reset();
+                    // Write in security order and read only the first n matches for this day.
+                    let mut n = 0;
                     for (&i, &j) in x.iter().zip(y) {
                         if i != MISSING && j != MISSING {
-                            left.push(i);
-                            right.push(j);
+                            left.indices[n] = i;
+                            right.indices[n] = j;
+                            n += 1;
                         }
                     }
-                    let n = left.indices.len();
                     if n < 2 {
                         return None;
                     }
-                    let r = crate::metrics::pearson_strict(
-                        left.values(a.members[day]),
-                        right.values(b.members[day]),
-                    )?;
+                    let x = left.values(a.members[day], n);
+                    let y = right.values(b.members[day], n);
+                    let r = if STRICT {
+                        crate::metrics::pearson_strict(x, y)?
+                    } else {
+                        pearson(x, y)
+                    };
                     Some((n, r))
                 })))
             }
@@ -353,7 +317,12 @@ impl DedupRankPanel {
                         return None;
                     }
                     let (left, right) = if reverse { (&y, &x) } else { (&x, &y) };
-                    Some((n, corr.correlation_strict(left, right)?))
+                    let r = if STRICT {
+                        corr.correlation_strict(left, right)?
+                    } else {
+                        corr.correlation_and_x_median(left, right).0
+                    };
+                    Some((n, r))
                 })))
             }
         }
@@ -384,6 +353,13 @@ fn aggregate(
     }
 }
 
+#[derive(Default)]
+struct DenseRanks {
+    left: Ranks,
+    right: Ranks,
+}
+
+#[derive(Default)]
 struct Ranks {
     counts: Vec<u16>,
     lookup: Vec<f64>,
@@ -392,34 +368,33 @@ struct Ranks {
 }
 
 impl Ranks {
-    fn new(width: usize) -> Self {
-        Self {
-            counts: vec![0; width],
-            lookup: vec![0.; width],
-            indices: Vec::with_capacity(width),
-            ranks: Vec::with_capacity(width),
+    fn set_width(&mut self, width: usize) {
+        // The active length, not the largest allocation, selects the code format.
+        // Keep capacity on shrink, even across DOUBLE_RANK_WIDTH.
+        if self.indices.len() < width {
+            self.counts = vec![0; width];
+            self.lookup = vec![0.; width];
+            self.indices = vec![0; width];
+            self.ranks = Vec::with_capacity(width);
+        } else if self.counts.len() != width {
+            self.counts.resize(width, 0);
+            self.lookup.resize(width, 0.);
         }
     }
-    fn reset(&mut self) {
-        self.indices.clear();
-    }
-    fn push(&mut self, id: u16) {
-        self.indices.push(id);
-    }
-    fn values(&mut self, members: u16) -> &[f64] {
-        let n = self.indices.len();
+    fn values(&mut self, members: u16, n: usize) -> &[f64] {
+        let indices = &self.indices[..n];
         let compact = self.counts.len() <= DOUBLE_RANK_WIDTH;
         self.ranks.clear();
         if compact && n == usize::from(members) {
             // Exact f64::from(code) / (2.0 * (n - 1)) in column order keeps IEEE-754 bit-identity.
             let denom = 2. * (n - 1) as f64;
             self.ranks
-                .extend(self.indices.iter().map(|&code| f64::from(code) / denom));
+                .extend(indices.iter().map(|&code| f64::from(code) / denom));
             return &self.ranks;
         }
         self.counts.fill(0);
         let shift = usize::from(compact);
-        for &code in &self.indices {
+        for &code in indices {
             self.counts[(code as usize) >> shift] += 1;
         }
         let mut start = 0;
@@ -431,11 +406,8 @@ impl Ranks {
             }
         }
         // Emit ranks in original security order to preserve IEEE-754 sum order.
-        self.ranks.extend(
-            self.indices
-                .iter()
-                .map(|&i| self.lookup[(i as usize) >> shift]),
-        );
+        self.ranks
+            .extend(indices.iter().map(|&i| self.lookup[(i as usize) >> shift]));
         &self.ranks
     }
 }
@@ -460,6 +432,10 @@ mod tests {
         }
         let actual = x.correlate(12, &y).unwrap();
         let expected = exact_rank_corr(12, a, b).unwrap();
+        assert_bits(&actual, &expected);
+    }
+
+    fn assert_bits(actual: &ExactCorrResult, expected: &ExactCorrResult) {
         assert_eq!(actual.id, expected.id);
         assert_eq!(
             actual.mean_rank_corr.to_bits(),
@@ -481,6 +457,60 @@ mod tests {
             .map(|d| format!("2024-01-{d:02}").parse().unwrap())
             .collect();
         Arc::new(NeutralizedPanel::from_rows(dates, w, rows, 0.9))
+    }
+
+    #[test]
+    fn reuse_matches_raw_across_width_changes_errors_and_degenerate_days() {
+        let make = |width: usize, step: usize, sign: f64| {
+            let row: Vec<_> = (0..width)
+                .step_by(step)
+                .map(|i| (i, sign * (i / 5) as f64))
+                .collect();
+            panel(width, vec![row, vec![(0, 7.)], vec![(1, 0.), (2, 0.)]])
+        };
+        let wide = make(32769, 1, -1.);
+        let compact = make(32768, 1, 1.);
+        let small = make(193, 2, 1.);
+        let sparse = make(193, 19, -1.);
+        let empty = panel(193, vec![vec![], vec![], vec![]]);
+        let invalid = DedupRankPanel::new(panel(10, vec![vec![]]));
+        let mut exact = DedupRankPanel::correlator();
+        let mut strict = DedupRankPanel::signed_strict_correlator();
+        for (a, b) in [
+            (&wide, &compact),
+            (&small, &small),
+            (&small, &sparse),
+            (&sparse, &small),
+            (&sparse, &empty),
+            (&compact, &wide),
+            (&small, &wide),
+            (&wide, &small),
+        ] {
+            let x = DedupRankPanel::new(a.clone());
+            let y = DedupRankPanel::new(b.clone());
+            let expected = exact_rank_corr(9, a, b).unwrap();
+            let actual = exact(&x, 9, &y).unwrap();
+            assert_bits(&actual, &expected);
+            let signed = strict(&x, 9, &y).unwrap();
+            assert_bits(
+                &signed,
+                &crate::dedup::exact_rank_corr_strict(9, a, b).unwrap(),
+            );
+            if signed.mean_rank_corr < 0.0 {
+                assert_eq!((actual.overlap_days, signed.overlap_days), (2, 1));
+                let threshold = expected.abs_mean_rank_corr;
+                assert_eq!(
+                    [threshold.next_down(), threshold, threshold.next_up()]
+                        .map(|t| actual.abs_mean_rank_corr >= t),
+                    [true, true, false]
+                );
+            }
+            for error in [exact(&x, 9, &invalid), strict(&invalid, 9, &y)] {
+                assert!(
+                    matches!(error, Err(EvalError::InvalidConfig(msg)) if msg == "neutralized panel dates and rows must align")
+                );
+            }
+        }
     }
 
     #[test]
