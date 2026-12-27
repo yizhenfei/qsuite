@@ -8145,7 +8145,10 @@ fn shard_checkpoint_persists_fences_epoch_preserves_progress_and_tracks_gc_blobs
 
 #[test]
 fn v27_experiment_assets_tags_archive_and_validate_link() {
-    assert_eq!(CURRENT_DB_VERSION, 37);
+    assert_eq!(
+        i64::from(CURRENT_DB_VERSION),
+        FACTOR_MIGRATIONS.last().unwrap().version
+    );
     let f = Fixture::empty();
     let s = &f.store;
     let study = s
@@ -14805,26 +14808,7 @@ fn v35_to_v36_to_v37_migration_backfills_field_groups_and_skips_legacy() {
     let f = Fixture::empty();
     std::fs::create_dir_all(&f.dir).unwrap();
     let db_path = f.dir.join("v35_upgrade.db");
-    let mut conn = Connection::open(&db_path).unwrap();
-    qsuite_storage::sqlite::migrate(&mut conn, "factor", &FACTOR_MIGRATIONS[..17]).unwrap();
-    qsuite_storage::tasks::migrate_task_schema(&mut conn).unwrap();
-    qsuite_storage::sqlite::migrate_with(
-        &mut conn,
-        "factor",
-        &FACTOR_MIGRATIONS[..35],
-        |tx, m| -> Result<(), FactorServiceError> {
-            match m.version {
-                18 => crate::store::convergence::converge_factor_tasks_in(tx, false)?,
-                20 => crate::store::upgrade_v20::upgrade_factor_v20_in(tx)?,
-                21 => crate::store::upgrade_v21::upgrade_factor_v21_in(tx)?,
-                23 => crate::store::migrate_v23::apply(tx)?,
-                31 => crate::store::migrate_v31::apply(tx)?,
-                _ => {}
-            }
-            Ok(())
-        },
-    )
-    .unwrap();
+    let mut conn = FactorService::open_at_version(&db_path, 35).unwrap();
     assert_eq!(factor_version(&conn), 35);
 
     let toml_id = "[steps]\noutput = 'id_ret_first30m + ts_ret(close, 5)'";
@@ -14858,7 +14842,10 @@ fn v35_to_v36_to_v37_migration_backfills_field_groups_and_skips_legacy() {
 
     migrate_factor_schema(&mut conn).unwrap();
     assert_eq!(factor_version(&conn), CURRENT_DB_VERSION);
-    assert_eq!(CURRENT_DB_VERSION, 37);
+    assert_eq!(
+        i64::from(CURRENT_DB_VERSION),
+        FACTOR_MIGRATIONS.last().unwrap().version
+    );
 
     // Verify v36 (mining_arenas admission gate columns) applied cleanly in the v35->v36->v37 chain.
     let v36_gates: (Option<f64>, Option<f64>, Option<f64>) = conn

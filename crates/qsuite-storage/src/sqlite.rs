@@ -474,6 +474,60 @@ pub fn migrate(conn: &mut Connection, namespace: &str, migrations: &[Migration])
     migrate_with(conn, namespace, migrations, |_, _| Ok(()))
 }
 
+/// Opens a SQLite connection at `path` with `PRAGMA foreign_keys = ON`.
+pub fn open_foreign_keys_connection(path: impl AsRef<Path>) -> Result<Connection> {
+    let conn = Connection::open(path)?;
+    conn.pragma_update(None, "foreign_keys", true)?;
+    Ok(conn)
+}
+
+/// Opens a SQLite database at `path` (with `foreign_keys = ON`) and applies
+/// `namespace` migrations up to `version` (`1..=migrations.len()`).
+///
+/// Designed for incremental migration tests: open a fixture at version `N`, seed
+/// legacy rows, then run the full migrator to test `N -> N + 1` (or `N -> latest`).
+/// Reopening a database already at `version` is idempotent; `version <= 0`,
+/// `version > migrations.len()`, or downgrading a newer database returns `Err`.
+pub fn open_at_version(
+    path: impl AsRef<Path>,
+    namespace: &str,
+    migrations: &[Migration],
+    version: i64,
+) -> Result<Connection> {
+    open_at_version_with(path, namespace, migrations, version, |_, _| {
+        Ok::<_, StorageError>(())
+    })
+}
+
+/// Opens a SQLite database at `path` (with `foreign_keys = ON`) and applies
+/// `namespace` migrations up to `version` (`1..=migrations.len()`), invoking
+/// `on_apply` for migrations that carry procedural Rust steps.
+pub fn open_at_version_with<E: From<StorageError>>(
+    path: impl AsRef<Path>,
+    namespace: &str,
+    migrations: &[Migration],
+    version: i64,
+    on_apply: impl FnMut(&Transaction<'_>, &Migration) -> std::result::Result<(), E>,
+) -> std::result::Result<Connection, E> {
+    let supported = validate_sequence(namespace, migrations).map_err(E::from)?;
+    if version <= 0 {
+        return Err(StorageError::InvalidBaselineVersion {
+            namespace: namespace.into(),
+            version,
+        }
+        .into());
+    }
+    check_supported(namespace, version, supported).map_err(E::from)?;
+    let mut conn = open_foreign_keys_connection(path).map_err(E::from)?;
+    migrate_with(
+        &mut conn,
+        namespace,
+        &migrations[..version as usize],
+        on_apply,
+    )?;
+    Ok(conn)
+}
+
 pub fn migrate_with<E: From<StorageError>>(
     conn: &mut Connection,
     namespace: &str,

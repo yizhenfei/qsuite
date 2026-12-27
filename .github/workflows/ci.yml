@@ -2,8 +2,9 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, dev]
   pull_request:
+    branches: [main, dev]
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
@@ -352,7 +353,15 @@ jobs:
         run: |
           set -euo pipefail
           gh api --paginate "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}/files" --jq '.[].filename' > /tmp/pr-files.txt
-          gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}" -H "Accept: application/vnd.github.v3.diff" > /tmp/pr.diff || true
+          if ! gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}" -H "Accept: application/vnd.github.v3.diff" > /tmp/pr.diff; then
+            rm -f /tmp/pr.diff
+            AUTH=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
+            git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH}" \
+              fetch --no-tags --unshallow origin 2>/dev/null || true
+            git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH}" \
+              fetch --no-tags origin "refs/heads/${GITHUB_BASE_REF}:refs/remotes/origin/${GITHUB_BASE_REF}"
+            git diff "origin/${GITHUB_BASE_REF}...HEAD" > /tmp/pr.diff
+          fi
           risk_json="$(python3 "${RISK_SCRIPT}" --mode classify --files-file /tmp/pr-files.txt --diff-file /tmp/pr.diff --summary-file "$GITHUB_STEP_SUMMARY" --audit-file /tmp/audit-comment.md)"
           echo "$risk_json"
           python3 - "$risk_json" >> "$GITHUB_OUTPUT" <<'PY'
@@ -494,9 +503,14 @@ jobs:
         run: |
           set -euo pipefail
           gh api --paginate "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}/files" --jq '.[].filename' > /tmp/pr-files.txt
-          gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}" -H "Accept: application/vnd.github.v3.diff" > /tmp/pr.diff || true
-          if [[ ! -s /tmp/pr.diff && -s /tmp/pr-files.txt ]]; then
-            git diff --unified=0 "origin/${GITHUB_BASE_REF}...HEAD" -- '*.rs' > /tmp/pr.diff || true
+          if ! gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}" -H "Accept: application/vnd.github.v3.diff" > /tmp/pr.diff; then
+            rm -f /tmp/pr.diff
+            AUTH=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
+            git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH}" \
+              fetch --no-tags --unshallow origin 2>/dev/null || true
+            git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic ${AUTH}" \
+              fetch --no-tags origin "refs/heads/${GITHUB_BASE_REF}:refs/remotes/origin/${GITHUB_BASE_REF}"
+            git diff --unified=0 "origin/${GITHUB_BASE_REF}...HEAD" -- '*.rs' > /tmp/pr.diff
           fi
           plan_json="$(python3 "${COV_SCRIPT}" --mode resolve-packages --files-file /tmp/pr-files.txt)"
           echo "$plan_json"
@@ -508,6 +522,10 @@ jobs:
           print(f"needs_qworker={'true' if data['needs_qworker'] else 'false'}")
           print(f"packages_json={json.dumps(data['test_packages'])}")
           PY
+          if grep -q '^has_prod_rust=true$' "$GITHUB_OUTPUT" && [[ ! -s /tmp/pr.diff ]]; then
+            echo "ERROR: Rust production files changed but PR diff is empty (fail-closed)." >&2
+            exit 1
+          fi
 
       - name: Skip when no Rust production code changed
         if: needs.changes.outputs.run_rust == 'true' && github.event_name == 'pull_request' && steps.plan.outputs.has_prod_rust == 'false'

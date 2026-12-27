@@ -21,8 +21,8 @@ Modes:
   rust-lint     Run clippy + default-feature checks + check_strategies + doctests
   rust-nextest  Run build qworker (when needed) + nextest for shard [all|control|bins|crates]
   rust          Run rust-lint + rust-nextest all
-  diff-cov [ref] Enforce >=90% incremental Rust line coverage against [ref] (default: origin/main)
-  mutants [ref] Run cargo-mutants on Rust diff against [ref] (default: origin/main)
+  diff-cov [ref] Enforce >=90% incremental Rust line coverage against [ref] (default: tracked dev or origin/main)
+  mutants [ref] Run cargo-mutants on Rust diff against [ref] (default: tracked dev or origin/main)
   all           Run fast + rust (full pre-merge / CI gate)
 EOF
 }
@@ -91,8 +91,8 @@ run_guards() {
     echo "==> [guards] Checking architectural invariants"
     "$py" scripts/check-invariants.py
     "$py" -m unittest discover -s scripts -p 'test_invariants.py' -v
-    echo "==> [guards] Testing ShellCheck policy, deployment guards, Git hooks, PR risk gates, CI routing, Rust test shards, and diff coverage"
-    "$py" -m unittest scripts/test_shell_guards.py scripts/test_deploy_guards.py scripts/test_hooks.py scripts/test_pr_risk.py scripts/test_ci_changes.py scripts/test_rust_shards.py scripts/test_diff_coverage.py -v
+    echo "==> [guards] Testing ShellCheck policy, deployment guards, Git hooks, PR risk gates, CI routing, Rust test shards, diff coverage, and main->dev sync"
+    "$py" -m unittest scripts/test_shell_guards.py scripts/test_deploy_guards.py scripts/test_hooks.py scripts/test_pr_risk.py scripts/test_ci_changes.py scripts/test_rust_shards.py scripts/test_diff_coverage.py scripts/test_sync_main_to_dev.py -v
     run_ruff
 }
 
@@ -230,14 +230,23 @@ run_rust() {
     run_rust_nextest all
 }
 
+resolve_default_base_ref() {
+    local explicit="${1:-}"
+    local py
+    py="$(find_guard_python)"
+    if [[ -n "$explicit" ]]; then
+        "$py" scripts/check-diff-coverage.py --mode resolve-base-ref --repo-root "$ROOT" --base-ref "$explicit"
+    else
+        "$py" scripts/check-diff-coverage.py --mode resolve-base-ref --repo-root "$ROOT"
+    fi
+}
+
 run_diff_cov() (
-    local base_ref="${1:-}"
-    if [[ -z "$base_ref" ]]; then
-        if git rev-parse --verify origin/main >/dev/null 2>&1; then
-            base_ref="origin/main"
-        else
-            base_ref="main"
-        fi
+    local base_ref
+    base_ref="$(resolve_default_base_ref "${1:-}")"
+    if ! git rev-parse --verify --quiet "${base_ref}^{commit}" >/dev/null; then
+        echo "ERROR: diff-cov base ref '${base_ref}' does not resolve to a valid commit." >&2
+        return 1
     fi
 
     if ! command -v cargo-llvm-cov >/dev/null 2>&1; then
@@ -313,18 +322,17 @@ for p in json.loads(sys.argv[1])["test_packages"]:
         --mode check \
         --diff-file "$diff_file" \
         --lcov-file "$lcov_file" \
+        --base-ref "$base_ref" \
         --min-percent 90.0 \
         --min-lines 10
 )
 
 run_mutants() (
-    local base_ref="${1:-}"
-    if [[ -z "$base_ref" ]]; then
-        if git rev-parse --verify origin/main >/dev/null 2>&1; then
-            base_ref="origin/main"
-        else
-            base_ref="main"
-        fi
+    local base_ref
+    base_ref="$(resolve_default_base_ref "${1:-}")"
+    if ! git rev-parse --verify --quiet "${base_ref}^{commit}" >/dev/null; then
+        echo "ERROR: mutants base ref '${base_ref}' does not resolve to a valid commit." >&2
+        return 1
     fi
 
     if ! command -v cargo-mutants >/dev/null 2>&1; then
