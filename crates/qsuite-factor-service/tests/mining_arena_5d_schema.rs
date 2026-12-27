@@ -2,11 +2,12 @@ use qsuite_core::{MarketDomain, TradeDate};
 use qsuite_factor::compile_expr;
 use qsuite_factor_service::{
     ArenaRejectReason, ArenaRejectionOrigin, ArenaRejectionQuery, CreateFactorCmd,
-    CreateGruFactorInput, CreateMiningArenaInput, DuplicatePolicy, EvalReportPayload,
-    FactorCreateOrigin, FactorDefinition, FactorService, FactorServiceError, FactorSource,
-    FactorStatus, LineageVisibility, MinedFactorSource, MiningArenaFactorStatus,
-    PreparedRawFingerprint, SaveArenaRejectionCmd, SaveMinedFactorCmd, UpdateMiningArenaInput,
-    migrate_factor_schema,
+    CreateGruFactorInput, CreateGruMiningAttemptInput, CreateGruMiningRunInput,
+    CreateMiningArenaInput, DuplicatePolicy, EvalReportPayload, FactorCreateOrigin,
+    FactorDefinition, FactorService, FactorServiceError, FactorSource, FactorStatus,
+    GruMiningOutcome, GruMiningRunStatus, LineageVisibility, MinedFactorSource,
+    MiningArenaFactorStatus, PreparedRawFingerprint, SaveArenaRejectionCmd, SaveMinedFactorCmd,
+    UpdateGruMiningRunInput, UpdateMiningArenaInput, migrate_factor_schema,
 };
 use qsuite_factor_types::{
     eval::{
@@ -1532,10 +1533,31 @@ fn late_5d_member_write_never_overwrites_primary_1d_member_and_gru_cross_horizon
     let spec_hash = "gru_cross_horizon_spec_hash_001";
     let model_sha = "a".repeat(64);
     let gru_cfg = qsuite_factor_types::gru::GruTrainConfig::default();
+    let make_gru_run = |tag: &str, horizon: usize| -> i64 {
+        let id = svc
+            .create_gru_mining_run(CreateGruMiningRunInput {
+                mining_arena_id: Some(arena.id),
+                study_id: None,
+                segment_seq: None,
+                trials_total: 1,
+                config_hash: tag,
+                config_toml: &format!("[eval]\nic_horizon = {horizon}\n"),
+            })
+            .unwrap()
+            .id;
+        svc.update_gru_mining_run(UpdateGruMiningRunInput {
+            run_id: id,
+            status: GruMiningRunStatus::Running,
+            error_message: None,
+        })
+        .unwrap();
+        id
+    };
+    let run_g5 = make_gru_run("gru_legacy_5d_run", 5);
     let gru_rep_5d = sample_report(spec_hash, "2019-01-02", "2022-12-30", 5, 0.02, 1.5);
-    let (gru_f5, gru_e5, gru_u5) = svc
+    let (gru_f5, _) = svc
         .write_tx(|tx| {
-            FactorService::create_gru_factor_with_prepared_fp_and_horizon_check_in(
+            FactorService::persist_accepted_gru_mining_trial_in(
                 tx,
                 CreateGruFactorInput {
                     name: Some("gru_legacy_5d"),
@@ -1543,7 +1565,7 @@ fn late_5d_member_write_never_overwrites_primary_1d_member_and_gru_cross_horizon
                     status: FactorStatus::Accepted,
                     source: FactorSource::Gru,
                     mining_arena_id: Some(arena.id),
-                    job_id: Some(301),
+                    job_id: Some(run_g5),
                     study_id: None,
                     segment_seq: None,
                     model_blob_sha256: &model_sha,
@@ -1555,10 +1577,27 @@ fn late_5d_member_write_never_overwrites_primary_1d_member_and_gru_cross_horizon
                     report: &gru_rep_5d,
                     fingerprint: None,
                 },
-                None,
                 false,
+                None,
+                CreateGruMiningAttemptInput {
+                    run_id: run_g5,
+                    trial_index: 0,
+                    factor_id: None,
+                    spec_hash,
+                    candidate_json: "{}",
+                    outcome: GruMiningOutcome::Accepted,
+                    diagnostic_json: "{}",
+                    elapsed_ms: 1,
+                },
             )
         })
+        .unwrap();
+    let gru_e5: i64 = conn
+        .query_row(
+            "SELECT eval_id FROM mining_arena_factors WHERE arena_id = ?1 AND factor_id = ?2",
+            rusqlite::params![arena.id, gru_f5.id],
+            |r| r.get(0),
+        )
         .unwrap();
     assert!(
         svc.lookup_factor_hashes_in_arena_for_horizon(arena.id, &[spec_hash], Some(1))
@@ -1570,10 +1609,11 @@ fn late_5d_member_write_never_overwrites_primary_1d_member_and_gru_cross_horizon
             .unwrap()
             .contains_key(spec_hash)
     );
+    let run_g1 = make_gru_run("gru_new_1d_run", 1);
     let gru_rep_1d = sample_report(spec_hash, "2019-01-02", "2022-12-30", 1, 0.03, 2.0);
-    let (gru_f1, gru_e1, gru_u1) = svc
+    let (gru_f1, _) = svc
         .write_tx(|tx| {
-            FactorService::create_gru_factor_with_prepared_fp_and_horizon_check_in(
+            FactorService::persist_accepted_gru_mining_trial_in(
                 tx,
                 CreateGruFactorInput {
                     name: Some("gru_new_1d"),
@@ -1581,7 +1621,7 @@ fn late_5d_member_write_never_overwrites_primary_1d_member_and_gru_cross_horizon
                     status: FactorStatus::Accepted,
                     source: FactorSource::Gru,
                     mining_arena_id: Some(arena.id),
-                    job_id: Some(302),
+                    job_id: Some(run_g1),
                     study_id: None,
                     segment_seq: None,
                     model_blob_sha256: &model_sha,
@@ -1593,15 +1633,22 @@ fn late_5d_member_write_never_overwrites_primary_1d_member_and_gru_cross_horizon
                     report: &gru_rep_1d,
                     fingerprint: None,
                 },
-                None,
                 true,
+                None,
+                CreateGruMiningAttemptInput {
+                    run_id: run_g1,
+                    trial_index: 0,
+                    factor_id: None,
+                    spec_hash,
+                    candidate_json: "{}",
+                    outcome: GruMiningOutcome::Accepted,
+                    diagnostic_json: "{}",
+                    elapsed_ms: 1,
+                },
             )
         })
         .unwrap();
-    assert!(gru_u5);
-    assert!(gru_u1);
     assert_eq!(gru_f1.id, gru_f5.id);
-    assert_ne!(gru_e1, gru_e5);
     let bound_gru_eval: i64 = conn
         .query_row(
             "SELECT eval_id FROM mining_arena_factors WHERE arena_id = ?1 AND factor_id = ?2",
@@ -1609,14 +1656,15 @@ fn late_5d_member_write_never_overwrites_primary_1d_member_and_gru_cross_horizon
             |r| r.get(0),
         )
         .unwrap();
-    assert_eq!(
-        bound_gru_eval, gru_e1,
+    assert_ne!(
+        bound_gru_eval, gru_e5,
         "1d re-eval promotes membership to 1d"
     );
 
+    let run_g1_dup = make_gru_run("gru_dup_1d_run", 1);
     let dup_err = svc
         .write_tx(|tx| {
-            FactorService::create_gru_factor_with_prepared_fp_and_horizon_check_in(
+            FactorService::persist_accepted_gru_mining_trial_in(
                 tx,
                 CreateGruFactorInput {
                     name: Some("gru_dup_1d"),
@@ -1624,7 +1672,7 @@ fn late_5d_member_write_never_overwrites_primary_1d_member_and_gru_cross_horizon
                     status: FactorStatus::Accepted,
                     source: FactorSource::Gru,
                     mining_arena_id: Some(arena.id),
-                    job_id: Some(303),
+                    job_id: Some(run_g1_dup),
                     study_id: None,
                     segment_seq: None,
                     model_blob_sha256: &model_sha,
@@ -1636,8 +1684,18 @@ fn late_5d_member_write_never_overwrites_primary_1d_member_and_gru_cross_horizon
                     report: &gru_rep_1d,
                     fingerprint: None,
                 },
-                None,
                 true,
+                None,
+                CreateGruMiningAttemptInput {
+                    run_id: run_g1_dup,
+                    trial_index: 0,
+                    factor_id: None,
+                    spec_hash,
+                    candidate_json: "{}",
+                    outcome: GruMiningOutcome::Accepted,
+                    diagnostic_json: "{}",
+                    elapsed_ms: 1,
+                },
             )
         })
         .unwrap_err();

@@ -2021,7 +2021,7 @@ fn global_status_counts(
     }
 }
 
-fn check_mining_arena_contract(
+pub(super) fn check_mining_arena_contract(
     range: &MiningArenaRecord,
     c: &qsuite_factor_types::eval::EvalSummaryConfig,
     enforce_ic_horizon: bool,
