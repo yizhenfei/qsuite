@@ -1,7 +1,7 @@
 use super::*;
 use crate::autoscaler::{AutoscalerRuntimeSettings, ScalingPolicy, worker_capacity};
 
-fn set_unit(cluster: &WorkerCluster, kind: ComputeKind, unit: f64) {
+pub(super) fn set_unit(cluster: &WorkerCluster, kind: ComputeKind, unit: f64) {
     let mut s = cluster.scheduler.lock().unwrap();
     let key = CostBucket::from(kind).key().to_string();
     s.costs.insert(
@@ -351,12 +351,12 @@ fn autoscaler_dual_inflight_memory_pressure_toggle_preserves_parallel_progress()
 }
 
 #[derive(Default)]
-struct LoopbackEcs {
-    instances: BTreeMap<String, serde_json::Value>,
-    run_instances_calls: usize,
+pub(super) struct LoopbackEcs {
+    pub(super) instances: BTreeMap<String, serde_json::Value>,
+    pub(super) run_instances_calls: usize,
 }
 
-async fn start_loopback_ecs() -> (String, Arc<Mutex<LoopbackEcs>>) {
+pub(super) async fn start_loopback_ecs() -> (String, Arc<Mutex<LoopbackEcs>>) {
     use axum::{
         Json, Router,
         extract::{Query, State},
@@ -434,7 +434,7 @@ async fn start_loopback_ecs() -> (String, Arc<Mutex<LoopbackEcs>>) {
     (endpoint, mock)
 }
 
-fn prod_reconcile_fixture(
+pub(super) fn prod_reconcile_fixture(
     endpoint: String,
 ) -> (
     tempfile::TempDir,
@@ -4150,7 +4150,7 @@ fn autoscaler_large_ordered_and_splittable_batches_enforce_per_request_memory() 
     );
 }
 
-fn make_corr_matrix_req(queries: Vec<i64>, targets: Vec<i64>) -> ComputeRequest {
+pub(super) fn make_corr_matrix_req(queries: Vec<i64>, targets: Vec<i64>) -> ComputeRequest {
     let mut eval = qsuite_eval::EvalConfig::new("2015-12-31".parse().unwrap());
     eval.end = Some("2017-12-22".parse().unwrap());
     eval.universe = qsuite_eval::UniverseSpec::AllStock;
@@ -4173,7 +4173,7 @@ fn make_corr_matrix_req(queries: Vec<i64>, targets: Vec<i64>) -> ComputeRequest 
     })
 }
 
-fn make_backtest_with_lookback(
+pub(super) fn make_backtest_with_lookback(
     start_date: &str,
     end_date: &str,
     lookback_days: usize,
@@ -5094,7 +5094,7 @@ async fn autoscaler_persistent_memory_pressure_counts_newly_admitted_requests_th
     }
 }
 
-fn build_ordered_rank_corr_batch(
+pub(super) fn build_ordered_rank_corr_batch(
     batch_id: u64,
     items: Vec<(ComputeRequest, usize, usize)>,
 ) -> ComputeBatch {

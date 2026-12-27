@@ -245,7 +245,7 @@ pub struct AutoscalerDecisionSnapshot {
 }
 
 #[derive(Clone, Copy, Debug)]
-pub(super) struct SimMetrics {
+pub(crate) struct SimMetrics {
     pub gap_core_secs: f64,
     /// Core-seconds remaining past `target_horizon` from now (ignoring past `queue_wait_secs`).
     pub forward_gap_core_secs: f64,
@@ -272,27 +272,87 @@ pub(super) fn simulate_work(
     target_horizon: f64,
     starvation_threshold_secs: f64,
 ) -> SimMetrics {
+    simulate_work_inner(
+        work,
+        pool,
+        base_pool_len,
+        target_horizon,
+        starvation_threshold_secs,
+        true,
+    )
+    .0
+}
+
+#[cfg(test)]
+pub(crate) fn simulate_work_step_by_step(
+    work: &[DemandSlice],
+    pool: &[Capacity],
+    base_pool_len: usize,
+    target_horizon: f64,
+    starvation_threshold_secs: f64,
+) -> SimMetrics {
+    simulate_work_inner(
+        work,
+        pool,
+        base_pool_len,
+        target_horizon,
+        starvation_threshold_secs,
+        false,
+    )
+    .0
+}
+
+#[cfg(test)]
+pub(crate) fn simulate_work_with_fast_forward_stats(
+    work: &[DemandSlice],
+    pool: &[Capacity],
+    base_pool_len: usize,
+    target_horizon: f64,
+    starvation_threshold_secs: f64,
+) -> (SimMetrics, usize) {
+    simulate_work_inner(
+        work,
+        pool,
+        base_pool_len,
+        target_horizon,
+        starvation_threshold_secs,
+        true,
+    )
+}
+
+fn simulate_work_inner(
+    work: &[DemandSlice],
+    pool: &[Capacity],
+    base_pool_len: usize,
+    target_horizon: f64,
+    starvation_threshold_secs: f64,
+    allow_fast_forward: bool,
+) -> (SimMetrics, usize) {
     let active_work: Vec<&DemandSlice> = work.iter().filter(|w| w.core_secs > 0.).collect();
     if active_work.is_empty() {
-        return SimMetrics {
-            gap_core_secs: 0.,
-            forward_gap_core_secs: 0.,
-            queued_forward_gap_core_secs: 0.,
-            eta_secs: 0.,
-            queued_eta_secs: 0.,
-            total_tardiness_secs: 0.,
-            any_overdue: false,
-        };
+        return (
+            SimMetrics {
+                gap_core_secs: 0.,
+                forward_gap_core_secs: 0.,
+                queued_forward_gap_core_secs: 0.,
+                eta_secs: 0.,
+                queued_eta_secs: 0.,
+                total_tardiness_secs: 0.,
+                any_overdue: false,
+            },
+            0,
+        );
     }
     let n = active_work.len();
-    let mut ordered_queue: Vec<std::collections::VecDeque<OrderedItemRun>> = active_work
+    let mut ordered_queue: Vec<std::collections::VecDeque<(usize, OrderedItemRun)>> = active_work
         .iter()
         .map(|w| {
             if !w.in_flight && !w.ordered_runs.is_empty() {
                 w.ordered_runs
                     .iter()
-                    .filter(|r| r.count > 0 && r.core_secs > 0.)
-                    .cloned()
+                    .enumerate()
+                    .filter(|(_, r)| r.count > 0 && r.core_secs > 0.)
+                    .map(|(idx, r)| (idx, r.clone()))
                     .collect()
             } else {
                 std::collections::VecDeque::new()
@@ -307,7 +367,7 @@ pub(super) fn simulate_work(
             if is_ordered_slice[i] {
                 ordered_queue[i]
                     .iter()
-                    .map(|r| r.count as f64 * r.core_secs)
+                    .map(|(_, r)| r.count as f64 * r.core_secs)
                     .sum()
             } else {
                 w.core_secs
@@ -359,7 +419,7 @@ pub(super) fn simulate_work(
                             && cap.supports_capabilities(w)
                             && ordered_queue[i]
                                 .iter()
-                                .any(|r| cap.memory_mb >= r.mem_need_for_host(cap.worker_id))
+                                .any(|(_, r)| cap.memory_mb >= r.mem_need_for_host(cap.worker_id))
                     } else {
                         cap.accepts_new_queued && cap.supports(w)
                     };
@@ -397,12 +457,15 @@ pub(super) fn simulate_work(
     struct ActiveChunk {
         host: usize,
         threads: usize,
+        item_par: usize,
+        orig_run_idx: Option<usize>,
         items: usize,
         mem_mb: u64,
         unit_core_secs: f64,
         rem_core_secs: f64,
     }
     let mut active_chunks: Vec<Vec<ActiveChunk>> = vec![Vec::new(); n];
+    let mut fast_forward_rounds = 0usize;
     let mut unassigned_items: Vec<usize> = active_work
         .iter()
         .enumerate()
@@ -566,7 +629,7 @@ pub(super) fn simulate_work(
                             return false;
                         }
                         if is_ordered_slice[i] {
-                            ordered_queue[i].front().is_some_and(|head| {
+                            ordered_queue[i].front().is_some_and(|(_, head)| {
                                 pool[j].memory_mb >= head.mem_need_for_host(pool[j].worker_id)
                             })
                         } else {
@@ -577,7 +640,7 @@ pub(super) fn simulate_work(
                         let mem_need = if is_ordered_slice[i] {
                             ordered_queue[i]
                                 .front()
-                                .map_or(0, |head| head.mem_need_for_host(pool[j].worker_id))
+                                .map_or(0, |(_, head)| head.mem_need_for_host(pool[j].worker_id))
                         } else {
                             active_work[i].mem_need_for_host(pool[j].worker_id)
                         };
@@ -633,7 +696,7 @@ pub(super) fn simulate_work(
                     // blocked head item, and bind each item to a single EFT-best host.
                     let was_unadmitted = active_chunks[i].is_empty();
                     let mut admitted_any = false;
-                    while let Some(head) = ordered_queue[i].front() {
+                    while let Some(&(orig_idx, ref head)) = ordered_queue[i].front() {
                         let item_par = head.parallelism.max(1);
                         let best_host = compatible[i]
                             .iter()
@@ -678,6 +741,8 @@ pub(super) fn simulate_work(
                         active_chunks[i].push(ActiveChunk {
                             host: j,
                             threads: take,
+                            item_par,
+                            orig_run_idx: Some(orig_idx),
                             items: 1,
                             mem_mb: mem_need,
                             unit_core_secs: item_core_secs,
@@ -685,7 +750,7 @@ pub(super) fn simulate_work(
                         });
                         rates[i] += take as f64;
                         admitted_any = true;
-                        let head_mut = ordered_queue[i].front_mut().unwrap();
+                        let (_, head_mut) = ordered_queue[i].front_mut().unwrap();
                         head_mut.count -= 1;
                         if head_mut.count == 0 {
                             ordered_queue[i].pop_front();
@@ -759,6 +824,8 @@ pub(super) fn simulate_work(
                             active_chunks[i].push(ActiveChunk {
                                 host: j,
                                 threads: take,
+                                item_par: max_req_threads,
+                                orig_run_idx: None,
                                 items: chunk_items,
                                 mem_mb: mem_need,
                                 unit_core_secs: spec.unit_core_secs,
@@ -931,20 +998,40 @@ pub(super) fn simulate_work(
             next_non_chunk = next_non_chunk.min(target_horizon);
         }
         // Proven-equivalent O(1) full-round fast-forward: fires ONLY when one ordered/chunked
-        // slice repeats bit-identical full rounds, no contending queued slice waits on any host
-        // used by those chunks, and no external/deadline/target-horizon/starvation event intervenes.
-        if active_chunked_slices.len() == 1 && next_chunk + 1e-9 < next_non_chunk {
+        // slice repeats bit-identical full rounds (including original request parallelism cap
+        // and full per-host shape), leaves >= 1 item in the current ordered run whenever a
+        // subsequent heterogeneous run follows, has no other slice able to contend for freed
+        // capacity on any active host (even if already partially running), and stops before
+        // any external/deadline/target-horizon/starvation event.
+        if allow_fast_forward
+            && active_chunked_slices.len() == 1
+            && next_chunk + 1e-9 < next_non_chunk
+        {
             let ci = active_chunked_slices[0];
             let dt_round = next_chunk - now;
             let contending_queued = (0..n).any(|m| {
-                m != ci
-                    && remaining[m] > 0.
-                    && !active_work[m].in_flight
-                    && running_on[m].is_empty()
-                    && active_chunks[m].is_empty()
-                    && active_chunks[ci]
-                        .iter()
-                        .any(|c| compatible[m].contains(&c.host))
+                if m == ci
+                    || remaining[m] <= 0.
+                    || (active_work[m].in_flight && active_work[m].host_worker_id.is_some())
+                {
+                    return false;
+                }
+                if !active_chunks[ci]
+                    .iter()
+                    .any(|c| compatible[m].contains(&c.host))
+                {
+                    return false;
+                }
+                if active_work[m].single_host {
+                    running_on[m].is_empty()
+                } else {
+                    let held_threads: usize =
+                        running_on[m].iter().map(|&(_, t, _)| t).sum::<usize>()
+                            + active_chunks[m].iter().map(|c| c.threads).sum::<usize>();
+                    held_threads < active_work[m].parallelism.max(1)
+                        || is_ordered_slice[m]
+                        || unassigned_items[m] > 0
+                }
             });
             let all_full_same_dt = dt_round > 1e-9
                 && active_chunks[ci].iter().all(|c| {
@@ -957,14 +1044,19 @@ pub(super) fn simulate_work(
                 let available_identical_items = if is_ordered_slice[ci] {
                     ordered_queue[ci]
                         .front()
-                        .filter(|head| {
+                        .filter(|(_, head)| {
+                            let head_par = head.parallelism.max(1);
                             active_chunks[ci].iter().all(|c| {
                                 c.items == 1
+                                    && c.item_par == head_par
                                     && (c.unit_core_secs - head.core_secs).abs() < 1e-9
                                     && c.mem_mb == head.mem_need_for_host(pool[c.host].worker_id)
+                                    && c.orig_run_idx.is_some_and(|orig_idx| {
+                                        active_work[ci].ordered_runs[orig_idx].same_shape(head)
+                                    })
                             })
                         })
-                        .map_or(0, |head| head.count)
+                        .map_or(0, |(_, head)| head.count)
                 } else {
                     unassigned_items[ci]
                 };
@@ -981,7 +1073,11 @@ pub(super) fn simulate_work(
                             bound = bound.min(starvation_threshold_secs - wait_secs[i]);
                         }
                     }
-                    let max_by_items = available_identical_items / round_items;
+                    let max_by_items = if is_ordered_slice[ci] && ordered_queue[ci].len() > 1 {
+                        available_identical_items.saturating_sub(1) / round_items
+                    } else {
+                        available_identical_items / round_items
+                    };
                     let max_by_event = if bound.is_finite() {
                         ((bound - next_chunk).max(0.) / dt_round).floor() as usize
                     } else {
@@ -992,7 +1088,7 @@ pub(super) fn simulate_work(
                         let extra_dt = extra_rounds as f64 * dt_round;
                         let consumed = extra_rounds * round_items;
                         if is_ordered_slice[ci] {
-                            let head_mut = ordered_queue[ci].front_mut().unwrap();
+                            let (_, head_mut) = ordered_queue[ci].front_mut().unwrap();
                             head_mut.count -= consumed;
                             if head_mut.count == 0 {
                                 ordered_queue[ci].pop_front();
@@ -1005,6 +1101,7 @@ pub(super) fn simulate_work(
                                 remaining[i] = (remaining[i] - rates[i] * extra_dt).max(0.);
                             }
                         }
+                        fast_forward_rounds += extra_rounds;
                         now += extra_dt;
                         next_chunk += extra_dt;
                     }
@@ -1033,7 +1130,7 @@ pub(super) fn simulate_work(
                     } else {
                         let queued_rem: f64 = ordered_queue[i]
                             .iter()
-                            .map(|r| r.count as f64 * r.core_secs)
+                            .map(|(_, r)| r.count as f64 * r.core_secs)
                             .sum();
                         remaining[i] = queued_rem + in_flight_rem;
                     }
@@ -1126,15 +1223,18 @@ pub(super) fn simulate_work(
         || total_tardiness_secs > 1e-8
         || !eta_secs.is_finite()
         || (target_horizon.is_finite() && eta_secs > target_horizon + 1e-8);
-    SimMetrics {
-        gap_core_secs,
-        forward_gap_core_secs,
-        queued_forward_gap_core_secs,
-        eta_secs,
-        queued_eta_secs,
-        total_tardiness_secs,
-        any_overdue,
-    }
+    (
+        SimMetrics {
+            gap_core_secs,
+            forward_gap_core_secs,
+            queued_forward_gap_core_secs,
+            eta_secs,
+            queued_eta_secs,
+            total_tardiness_secs,
+            any_overdue,
+        },
+        fast_forward_rounds,
+    )
 }
 
 pub(super) fn fits(demand: &SchedulerDemandSnapshot, pool: &[Capacity], target: u64) -> bool {
