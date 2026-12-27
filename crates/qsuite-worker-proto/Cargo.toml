@@ -38,6 +38,7 @@ subtle.workspace = true
 zstd.workspace = true
 flate2.workspace = true
 tokio.workspace = true
+tracing = "0.1"
 thiserror.workspace = true
 
 [dev-dependencies]

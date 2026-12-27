@@ -82,10 +82,17 @@ mod inner {
         quality_cfg: &QualityGateConfig,
         probe_cfg: &WindowProbeConfig,
     ) -> bool {
-        probe_cfg.enabled
-            && !passed
-            && !has_blocking_failure
-            && rank_ic_mean.is_some_and(|ic| ic.abs() >= quality_cfg.min_rank_ic_mean * 0.5)
+        let directional_ok = rank_ic_mean.is_some_and(|ic| {
+            if !ic.is_finite() {
+                return false;
+            }
+            if quality_cfg.auto_flip_sign {
+                ic.abs() >= quality_cfg.min_rank_ic_mean * 0.5
+            } else {
+                ic > 0.0 && ic >= quality_cfg.min_rank_ic_mean * 0.5
+            }
+        });
+        probe_cfg.enabled && !passed && !has_blocking_failure && directional_ok
     }
 
     #[derive(Debug, Clone)]
@@ -114,10 +121,13 @@ mod inner {
                 if !s.passed || s.window == default_window {
                     return false;
                 }
+                let ic = s.raw_rank_ic_mean;
+                if !quality_cfg.auto_flip_sign && (!ic.is_finite() || ic <= 0.0) {
+                    return false;
+                }
                 if !probe_cfg.require_neighbor_support {
                     return true;
                 }
-                let ic = s.raw_rank_ic_mean;
                 ic != 0.0
                     && ic.is_finite()
                     && [

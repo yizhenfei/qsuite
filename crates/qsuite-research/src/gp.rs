@@ -8,7 +8,7 @@ use qsuite_factor_types::gp::{
 };
 use qsuite_gp::{
     EvalScoreInput, GpEngine, GpProbeSample, GpWindowProbeAudit, Individual, SeedInput,
-    check_evo_val_gate, find_single_window_in_expr, rewrite_window_in_expr,
+    check_evo_val_gate_with_sign, find_single_window_in_expr, rewrite_window_in_expr,
     select_best_gp_probe_window, should_trigger_gp_window_probe,
 };
 use qsuite_storage::blobs::put_blob;
@@ -573,6 +573,7 @@ fn screen_candidates_chunked(
     ctx: &mut ScreenBatchCtx<'_>,
     candidates: &[ScreenCandidate<'_>],
     range_fp_rows: &[qsuite_factor_types::FingerprintRecord],
+    mut skipped_reps: Option<&mut BTreeSet<i64>>,
     on_matches: &mut ScreenMatchesFn<'_>,
 ) -> Result<()> {
     let base_frame_bytes =
@@ -593,6 +594,9 @@ fn screen_candidates_chunked(
             let Some((rep_id, rep_fp, rep_bytes)) =
                 load_historical_rep(rec, ctx.blobs_dir, ctx.limits.max_frame_bytes)?
             else {
+                if let Some(skipped) = skipped_reps.as_deref_mut() {
+                    skipped.insert(rec.factor_id);
+                }
                 continue;
             };
             cursor.push(ctx, rep_id, &rep_fp, &rep_bytes, on_matches)?;
@@ -629,10 +633,26 @@ pub(crate) fn screen_evolution_corrs(
         candidates.push(ScreenCandidate::new(factor_id, fp, cand_blobs)?);
         cand_keys.push(key_id);
     }
+    // Evolution coarse correlation is advisory; only screen against historical fingerprints whose
+    // `(security_count, sample_days)` match this batch to prevent index-universe cross-warmup
+    // dimension errors in `CurateScreen`.
+    let cand_dims = (
+        candidates[0].fp.security_count,
+        candidates[0].fp.sample_days,
+    );
+    let matching_rows: Vec<qsuite_factor_types::FingerprintRecord> = range_fp_rows
+        .iter()
+        .filter(|rec| (rec.security_count, rec.sample_days) == cand_dims)
+        .cloned()
+        .collect();
+    if matching_rows.is_empty() {
+        return Ok(max_corr_by_key);
+    }
     screen_candidates_chunked(
         ctx,
         &candidates,
-        range_fp_rows,
+        &matching_rows,
+        None,
         &mut |cand_range, matches| {
             for (local_idx, row_matches) in matches.into_iter().enumerate() {
                 if let Some(max_c) = row_matches
@@ -661,53 +681,157 @@ pub(crate) struct Gate2ScreenSuspects {
     pub(crate) positions: BTreeSet<usize>,
 }
 
+#[cfg(test)]
 pub(crate) fn screen_gate2_suspects(
     ctx: &mut ScreenBatchCtx<'_>,
     candidates: &[ScreenCandidate<'_>],
     cand_pos_map: &[usize],
     range_fp_rows: &[qsuite_factor_types::FingerprintRecord],
 ) -> Result<Gate2ScreenSuspects> {
+    screen_gate2_suspects_with_pool(ctx, candidates, cand_pos_map, range_fp_rows, &[])
+}
+
+pub(crate) fn screen_gate2_suspects_with_pool(
+    ctx: &mut ScreenBatchCtx<'_>,
+    candidates: &[ScreenCandidate<'_>],
+    cand_pos_map: &[usize],
+    range_fp_rows: &[qsuite_factor_types::FingerprintRecord],
+    all_historical_ids: &[i64],
+) -> Result<Gate2ScreenSuspects> {
     let mut out = Gate2ScreenSuspects::default();
-    if candidates.is_empty() || (range_fp_rows.is_empty() && candidates.len() <= 1) {
+    if candidates.is_empty()
+        || (range_fp_rows.is_empty() && all_historical_ids.is_empty() && candidates.len() <= 1)
+    {
         return Ok(out);
     }
-    screen_candidates_chunked(
-        ctx,
-        candidates,
-        range_fp_rows,
-        &mut |cand_range, matches| {
-            for (local_idx, row_matches) in matches.into_iter().enumerate() {
-                let c_pos = cand_pos_map[cand_range.start + local_idx];
-                for m in row_matches {
-                    if m.id < 0 {
-                        let Some(other_idx) =
-                            m.id.checked_neg()
-                                .and_then(|v| v.checked_sub(1))
-                                .and_then(|v| usize::try_from(v).ok())
-                        else {
-                            return Err(invalid(format!(
-                                "invalid negative CurateScreen match id {}",
-                                m.id
-                            )));
-                        };
-                        if let Some(&o_pos) = cand_pos_map.get(other_idx)
-                            && o_pos != c_pos
-                        {
-                            let pair = (o_pos.min(c_pos), o_pos.max(c_pos));
+
+    let fp_row_ids: BTreeSet<i64> = range_fp_rows.iter().map(|r| r.factor_id).collect();
+    let missing_fp_ids: Vec<i64> = all_historical_ids
+        .iter()
+        .copied()
+        .filter(|id| !fp_row_ids.contains(id))
+        .collect();
+
+    // Group candidates by exact `(security_count, sample_days)` so every `CurateScreen` batch
+    // satisfies `dedup.rs`'s strict dimension equality check. Historical factors with mismatched
+    // dimensions (e.g., index constituent turnover across 110d vs 250d warmups) or missing/
+    // unreadable fingerprints are routed directly into `ExactDedup` suspects instead of failing
+    // or being skipped.
+    let mut buckets: BTreeMap<(usize, usize), Vec<usize>> = BTreeMap::new();
+    for (idx, cand) in candidates.iter().enumerate() {
+        buckets
+            .entry((cand.fp.security_count, cand.fp.sample_days))
+            .or_default()
+            .push(idx);
+    }
+
+    if ctx.include_intra_candidates && buckets.len() > 1 {
+        let bucket_lists: Vec<&[usize]> = buckets.values().map(Vec::as_slice).collect();
+        for (bi, a_idxs) in bucket_lists.iter().enumerate() {
+            for b_idxs in &bucket_lists[bi + 1..] {
+                for &ai in *a_idxs {
+                    for &bi_idx in *b_idxs {
+                        let pa = cand_pos_map[ai];
+                        let pb = cand_pos_map[bi_idx];
+                        if pa != pb {
+                            let pair = (pa.min(pb), pa.max(pb));
                             out.intra_pairs.push(pair);
                             out.positions.insert(pair.0);
                             out.positions.insert(pair.1);
                         }
-                    } else {
-                        out.hist_ids.insert(m.id);
-                        out.hist_by_pos.entry(c_pos).or_default().push(m.id);
-                        out.positions.insert(c_pos);
                     }
                 }
             }
-            Ok(())
-        },
-    )?;
+        }
+    }
+
+    for (dims, idxs) in buckets {
+        let mut bucket_cands = Vec::with_capacity(idxs.len());
+        let mut bucket_pos_map = Vec::with_capacity(idxs.len());
+        let mut bucket_local_by_factor_id: BTreeMap<i64, usize> = BTreeMap::new();
+        for (local_i, &orig_idx) in idxs.iter().enumerate() {
+            let orig = &candidates[orig_idx];
+            let local_factor_id = -(1 + local_i as i64);
+            bucket_local_by_factor_id.insert(local_factor_id, cand_pos_map[orig_idx]);
+            bucket_cands.push(ScreenCandidate {
+                factor_id: local_factor_id,
+                fp: orig.fp.clone(),
+                bytes: orig.bytes,
+                expanded_len: orig.expanded_len,
+                est_json_bytes: orig.est_json_bytes,
+            });
+            bucket_pos_map.push(cand_pos_map[orig_idx]);
+        }
+
+        let mut matching_rows = Vec::new();
+        let mut direct_exact_ids: Vec<i64> = missing_fp_ids.clone();
+        for rec in range_fp_rows {
+            if (rec.security_count, rec.sample_days) == dims {
+                matching_rows.push(rec.clone());
+            } else {
+                direct_exact_ids.push(rec.factor_id);
+            }
+        }
+
+        let mut skipped_reps = BTreeSet::new();
+        let need_screen =
+            !matching_rows.is_empty() || (ctx.include_intra_candidates && bucket_cands.len() > 1);
+        if need_screen {
+            let prev_intra = ctx.include_intra_candidates;
+            ctx.include_intra_candidates = prev_intra && bucket_cands.len() > 1;
+            let res = screen_candidates_chunked(
+                ctx,
+                &bucket_cands,
+                &matching_rows,
+                Some(&mut skipped_reps),
+                &mut |cand_range, matches| {
+                    for (local_idx, row_matches) in matches.into_iter().enumerate() {
+                        let c_pos = bucket_pos_map[cand_range.start + local_idx];
+                        for m in row_matches {
+                            if m.id < 0 {
+                                let Some(&o_pos) = bucket_local_by_factor_id.get(&m.id) else {
+                                    return Err(invalid(format!(
+                                        "invalid negative CurateScreen match id {}",
+                                        m.id
+                                    )));
+                                };
+                                if o_pos != c_pos {
+                                    let pair = (o_pos.min(c_pos), o_pos.max(c_pos));
+                                    out.intra_pairs.push(pair);
+                                    out.positions.insert(pair.0);
+                                    out.positions.insert(pair.1);
+                                }
+                            } else {
+                                out.hist_ids.insert(m.id);
+                                out.hist_by_pos.entry(c_pos).or_default().push(m.id);
+                                out.positions.insert(c_pos);
+                            }
+                        }
+                    }
+                    Ok(())
+                },
+            );
+            ctx.include_intra_candidates = prev_intra;
+            res?;
+        }
+
+        direct_exact_ids.extend(skipped_reps);
+        if !direct_exact_ids.is_empty() {
+            direct_exact_ids.sort_unstable();
+            direct_exact_ids.dedup();
+            for &c_pos in &bucket_pos_map {
+                let entry = out.hist_by_pos.entry(c_pos).or_default();
+                entry.extend(direct_exact_ids.iter().copied());
+                out.positions.insert(c_pos);
+            }
+            out.hist_ids.extend(direct_exact_ids);
+        }
+    }
+
+    for ids in out.hist_by_pos.values_mut() {
+        ids.sort_unstable();
+        ids.dedup();
+    }
     out.intra_pairs.sort_unstable();
     out.intra_pairs.dedup();
     Ok(out)
@@ -825,6 +949,271 @@ pub(crate) fn eval_gp_finalists(
         }
     }
     Ok((out, finalists))
+}
+
+fn attach_rejection_report_metrics(
+    detail: &mut serde_json::Value,
+    report: &qsuite_eval::FactorEvalReport,
+) {
+    let Some(obj) = detail.as_object_mut() else {
+        return;
+    };
+    let research = report.research.as_ref();
+    obj.insert(
+        "corr_vol".into(),
+        serde_json::json!(research.and_then(|r| r.corr_vol)),
+    );
+    obj.insert(
+        "corr_size".into(),
+        serde_json::json!(research.and_then(|r| r.corr_size)),
+    );
+    obj.insert(
+        "corr_liq".into(),
+        serde_json::json!(research.and_then(|r| r.corr_liq)),
+    );
+    obj.insert("ir".into(), serde_json::json!(report.portfolio.ir));
+    obj.insert(
+        "margin_bps".into(),
+        serde_json::json!(report.portfolio.margin_bps),
+    );
+    obj.insert(
+        "two_sided_turnover".into(),
+        serde_json::json!(report.portfolio.two_sided_turnover),
+    );
+    obj.insert(
+        "top5_ann_excess_5d".into(),
+        serde_json::json!(research.and_then(|r| r.top5_ann_excess_5d)),
+    );
+}
+
+#[derive(Default)]
+struct GpExactDedupResult {
+    historical_conflicts: BTreeMap<usize, Vec<(i64, f64)>>,
+    intra_conflicts: BTreeMap<usize, Vec<(usize, f64)>>,
+    failed_candidates: BTreeMap<usize, String>,
+}
+
+fn record_intra_corrs(
+    intra_conflicts: &mut BTreeMap<usize, Vec<(usize, f64)>>,
+    corrs: Vec<(usize, usize, f64)>,
+) {
+    for (a, b, corr) in corrs {
+        let abs_c = corr.abs();
+        // Record symmetrically because `gate1_passed` order is not guaranteed
+        // to be ascending by `pos` (window_probe winners are appended after
+        // initial Gate 1 survivors).
+        intra_conflicts.entry(a).or_default().push((b, abs_c));
+        intra_conflicts.entry(b).or_default().push((a, abs_c));
+    }
+}
+
+fn is_isolatable_candidate_proto_error(err: &ProtoError) -> bool {
+    match err {
+        ProtoError::Factor(fe) => !matches!(fe, qsuite_factor::FactorError::DataError(_)),
+        ProtoError::Parse(_) | ProtoError::Config(_) => true,
+        ProtoError::Invalid(msg) => *msg == "candidate hash",
+        ProtoError::Eval(eval_err) => match eval_err {
+            qsuite_eval::EvalError::InvalidConfig(_) => true,
+            qsuite_eval::EvalError::Factor(fe) => {
+                !matches!(fe, qsuite_factor::FactorError::DataError(_))
+            }
+            qsuite_eval::EvalError::DataError(_) => false,
+        },
+        ProtoError::UpgradeRequired { .. }
+        | ProtoError::Unauthorized
+        | ProtoError::Io(_)
+        | ProtoError::Json(_)
+        | ProtoError::TooLarge
+        | ProtoError::Storage(_)
+        | ProtoError::InsufficientMemory(_)
+        | ProtoError::ResourceBusy(_)
+        | ProtoError::ResourceLimitExceeded(_)
+        | ProtoError::InsufficientTemporaryDisk(_)
+        | ProtoError::CapabilityUnavailable(_)
+        | ProtoError::AbiMismatch(_)
+        | ProtoError::PluginCacheMiss(_)
+        | ProtoError::ManifestMismatch(_)
+        | ProtoError::DrainingRejected
+        | ProtoError::Cancelled => false,
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "coordinates GP exact dedup dynamic warmup adaptation and per-item fault isolation"
+)]
+fn run_gp_exact_dedup(
+    backend: &mut dyn KernelBackend,
+    stop: &AtomicBool,
+    run_id: i64,
+    eval: &EvalConfig,
+    fp: &FingerprintConfig,
+    dedup_gate: &qsuite_factor_types::gate::DedupGateConfig,
+    base_warmup: usize,
+    panel_scope: &str,
+    raw_candidates: Vec<DedupCandidateSpec>,
+    raw_historical_factors: Vec<(i64, String)>,
+    raw_intra_pairs: Vec<(usize, usize)>,
+) -> Result<GpExactDedupResult> {
+    let mut out = GpExactDedupResult::default();
+    let mut exact_warmup = base_warmup;
+
+    let mut valid_historical = Vec::with_capacity(raw_historical_factors.len());
+    let mut valid_hist_ids = BTreeSet::new();
+    for (fid, expr_toml) in raw_historical_factors {
+        let checked = FactorSpec::parse_toml(&expr_toml)
+            .and_then(|s| s.with_param_overrides(&eval.param_overrides))
+            .and_then(|s| check_factor_for_market(&s, MarketDomain::CnA));
+        match checked {
+            Ok(c) => {
+                exact_warmup = exact_warmup.max(c.warmup_days);
+                valid_hist_ids.insert(fid);
+                valid_historical.push((fid, expr_toml));
+            }
+            Err(err) => {
+                tracing::warn!(
+                    run_id,
+                    factor_id = fid,
+                    error = %err,
+                    "skipping invalid historical factor during GP ExactDedup"
+                );
+            }
+        }
+    }
+
+    let mut valid_candidates = Vec::with_capacity(raw_candidates.len());
+    for mut c in raw_candidates {
+        c.historical_suspect_ids
+            .retain(|id| valid_hist_ids.contains(id));
+        valid_candidates.push(c);
+    }
+
+    let valid_intra_pairs = raw_intra_pairs;
+    let intra_endpoints: BTreeSet<usize> = valid_intra_pairs
+        .iter()
+        .flat_map(|&(a, b)| [a, b])
+        .collect();
+    valid_candidates.retain(|c| {
+        !c.historical_suspect_ids.is_empty() || intra_endpoints.contains(&c.candidate_pos)
+    });
+    if valid_candidates.is_empty() {
+        return Ok(out);
+    }
+
+    let exact_req = ExactDedupBatch {
+        eval: eval.clone(),
+        fp: fp.clone(),
+        dedup_gate: dedup_gate.clone(),
+        warmup_days: exact_warmup,
+        panel_scope: panel_scope.to_owned(),
+        candidates: valid_candidates.clone(),
+        historical_factors: valid_historical.clone(),
+        intra_round_pairs: valid_intra_pairs.clone(),
+    };
+    match backend.execute_request(ComputeRequest::ExactDedup(exact_req), stop) {
+        Ok(ComputeResponse::DedupCompleted(exact_out)) => {
+            out.historical_conflicts = exact_out.historical_conflicts_by_pos;
+            record_intra_corrs(&mut out.intra_conflicts, exact_out.intra_round_corrs);
+            return Ok(out);
+        }
+        Ok(_) => return Err(invalid("expected ExactDeduped")),
+        Err(proto_err) => {
+            if stop.load(Ordering::Acquire) || matches!(proto_err, ProtoError::Cancelled) {
+                return Err(proto_error(ProtoError::Cancelled));
+            }
+            if !is_isolatable_candidate_proto_error(&proto_err) {
+                return Err(proto_error(proto_err));
+            }
+            tracing::warn!(
+                run_id,
+                candidate_count = valid_candidates.len(),
+                error = %proto_err,
+                "GP ExactDedup batch failed with candidate error; isolating candidates individually"
+            );
+        }
+    }
+
+    let hist_map: BTreeMap<i64, String> = valid_historical.into_iter().collect();
+    let mut surviving = Vec::new();
+    let mut surviving_positions = BTreeSet::new();
+    for c in valid_candidates {
+        if stop.load(Ordering::Acquire) {
+            return Err(proto_error(ProtoError::Cancelled));
+        }
+        let pos = c.candidate_pos;
+        let single_hist: Vec<(i64, String)> = c
+            .historical_suspect_ids
+            .iter()
+            .filter_map(|id| hist_map.get(id).map(|t| (*id, t.clone())))
+            .collect();
+        let single_req = ExactDedupBatch {
+            eval: eval.clone(),
+            fp: fp.clone(),
+            dedup_gate: dedup_gate.clone(),
+            warmup_days: exact_warmup,
+            panel_scope: panel_scope.to_owned(),
+            candidates: vec![c.clone()],
+            historical_factors: single_hist,
+            intra_round_pairs: Vec::new(),
+        };
+        match backend.execute_request(ComputeRequest::ExactDedup(single_req), stop) {
+            Ok(ComputeResponse::DedupCompleted(single_out)) => {
+                if let Some(hits) = single_out.historical_conflicts_by_pos.get(&pos) {
+                    out.historical_conflicts.insert(pos, hits.clone());
+                }
+                surviving_positions.insert(pos);
+                surviving.push(DedupCandidateSpec {
+                    historical_suspect_ids: Vec::new(),
+                    ..c
+                });
+            }
+            Ok(_) => return Err(invalid("expected ExactDeduped")),
+            Err(proto_err) => {
+                if stop.load(Ordering::Acquire) || matches!(proto_err, ProtoError::Cancelled) {
+                    return Err(proto_error(ProtoError::Cancelled));
+                }
+                if !is_isolatable_candidate_proto_error(&proto_err) {
+                    return Err(proto_error(proto_err));
+                }
+                tracing::warn!(
+                    run_id,
+                    candidate_pos = pos,
+                    error = %proto_err,
+                    "isolating GP candidate elite that failed ExactDedup"
+                );
+                out.failed_candidates.insert(pos, proto_err.to_string());
+            }
+        }
+    }
+
+    let surviving_intra: Vec<(usize, usize)> = valid_intra_pairs
+        .into_iter()
+        .filter(|(a, b)| surviving_positions.contains(a) && surviving_positions.contains(b))
+        .collect();
+    if !surviving_intra.is_empty() {
+        let intra_endpoints: BTreeSet<usize> =
+            surviving_intra.iter().flat_map(|&(a, b)| [a, b]).collect();
+        surviving.retain(|c| intra_endpoints.contains(&c.candidate_pos));
+        let intra_req = ExactDedupBatch {
+            eval: eval.clone(),
+            fp: fp.clone(),
+            dedup_gate: dedup_gate.clone(),
+            warmup_days: exact_warmup,
+            panel_scope: panel_scope.to_owned(),
+            candidates: surviving,
+            historical_factors: Vec::new(),
+            intra_round_pairs: surviving_intra,
+        };
+        if let ComputeResponse::DedupCompleted(intra_out) =
+            compute(backend, ComputeRequest::ExactDedup(intra_req), Some(stop))?
+        {
+            record_intra_corrs(&mut out.intra_conflicts, intra_out.intra_round_corrs);
+        } else {
+            return Err(invalid("expected ExactDeduped"));
+        }
+    }
+
+    Ok(out)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -957,7 +1346,8 @@ pub fn execute_gp_run(
     // after the first generation batch).
     let mut range_fp_hash: Option<String> = None;
     let mut range_fp_rows: Vec<qsuite_factor_types::FingerprintRecord> = Vec::new();
-    let accepted_ids = store.accepted_factor_ids_in_arena(range.id)?;
+    let accepted_ids =
+        store.accepted_factor_ids_in_arena_for_horizon(range.id, Some(range.ic_horizon))?;
 
     // 1. Evolution loop strictly on evo_train.
     let mut best_train_icir: Option<f64> = run.best_train_icir;
@@ -1069,7 +1459,13 @@ pub fn execute_gp_run(
             .apply_generation_scores(&scores, elapsed_ms)
             .map_err(|e| invalid(e.to_string()))?;
         if let Some(ir) = step.summary.best_train_icir
-            && best_train_icir.is_none_or(|cur| ir.abs() > cur.abs())
+            && best_train_icir.is_none_or(|cur| {
+                if config.quality_gate.auto_flip_sign {
+                    ir.abs() > cur.abs()
+                } else {
+                    ir > cur
+                }
+            })
         {
             best_train_icir = Some(ir);
         }
@@ -1153,7 +1549,12 @@ pub fn execute_gp_run(
             viable: true,
         });
         let gate_res = match (train_m.as_ref(), val_m) {
-            (Some(t), Some(v)) => check_evo_val_gate(t, v, &config.split),
+            (Some(t), Some(v)) => check_evo_val_gate_with_sign(
+                t,
+                v,
+                &config.split,
+                config.quality_gate.auto_flip_sign,
+            ),
             _ => Err("missing train or val metrics".into()),
         };
         match gate_res {
@@ -1234,7 +1635,10 @@ pub fn execute_gp_run(
     };
     let (cand_out, mut finalists) = eval_gp_finalists(store, backend, stop, eval_req)?;
 
-    let existing_in_arena: BTreeSet<i64> = accepted_ids.iter().copied().collect();
+    let existing_in_arena: BTreeSet<i64> = store
+        .accepted_factor_ids_in_arena_for_horizon(range.id, Some(range.ic_horizon))?
+        .into_iter()
+        .collect();
     let mut res_by_key: BTreeMap<usize, EvalCandidateResult> = cand_out
         .items
         .into_iter()
@@ -1269,6 +1673,7 @@ pub fn execute_gp_run(
         original_expr_hash: String,
         original_expr_toml: String,
         original_diag: String,
+        original_report: Box<qsuite_eval::FactorEvalReport>,
         candidate_windows: Vec<i64>,
         variants: Vec<(i64, String, usize)>,
     }
@@ -1346,7 +1751,9 @@ pub fn execute_gp_run(
         };
 
         if !eval_res.verdict.passed || eval_res.fingerprint.is_none() {
-            let diag = finalists.diagnostic(pos, serde_json::json!(eval_res.verdict));
+            let mut diag_val = serde_json::json!(eval_res.verdict);
+            attach_rejection_report_metrics(&mut diag_val, &eval_res.report);
+            let diag = finalists.diagnostic(pos, diag_val);
             let orig_ic = res.raw_rank_ic_mean.or(eval_res.report.rank_ic.mean);
             let has_blocking = eval_res.verdict.failures.iter().any(|f| {
                 matches!(
@@ -1355,7 +1762,12 @@ pub fn execute_gp_run(
                         | qsuite_worker_proto::QualityFailure::InsufficientPeriods
                         | qsuite_worker_proto::QualityFailure::HighExecutionFriction
                 )
-            });
+            }) || (!config.quality_gate.auto_flip_sign
+                && eval_res
+                    .report
+                    .rank_ic
+                    .annualized_ir
+                    .is_some_and(|ir| !ir.is_finite() || ir <= 0.0));
             if should_trigger_gp_window_probe(
                 eval_res.verdict.passed,
                 has_blocking,
@@ -1374,19 +1786,34 @@ pub fn execute_gp_run(
                 cand_windows.sort_unstable();
                 cand_windows.dedup();
                 if !cand_windows.is_empty() {
+                    let mut valid_windows = Vec::with_capacity(cand_windows.len());
                     let mut variants = Vec::with_capacity(cand_windows.len());
                     for &w in &cand_windows {
                         let rewritten = rewrite_window_in_expr(&entry.individual.expr, w);
                         let toml_str = rewritten.to_expr_toml();
+                        let rewritten_checked = match FactorSpec::parse_toml(&toml_str)
+                            .and_then(|s| check_factor_for_market(&s, MarketDomain::CnA))
+                        {
+                            Ok(checked) => checked,
+                            Err(err) => {
+                                tracing::debug!(
+                                    elite_index,
+                                    window = w,
+                                    error = %err,
+                                    "skipping invalid GP window_probe variant"
+                                );
+                                continue;
+                            }
+                        };
                         let key_id = probe_items.len();
-                        let w_usize = usize::try_from(w).unwrap_or(0);
-                        probe_warmup = probe_warmup.max(w_usize.saturating_add(20));
+                        probe_warmup = probe_warmup.max(rewritten_checked.warmup_days);
                         probe_items.push(EvalCandidateItem {
                             key_id,
                             candidate_index: key_id,
                             expr_toml: toml_str.clone(),
                             unflipped_toml: None,
                         });
+                        valid_windows.push(w);
                         variants.push((w, toml_str, key_id));
                     }
                     if !variants.is_empty() {
@@ -1400,7 +1827,8 @@ pub fn execute_gp_run(
                             original_expr_hash: checked.expr_hash.clone(),
                             original_expr_toml: res.expr_toml.clone(),
                             original_diag: diag,
-                            candidate_windows: cand_windows,
+                            original_report: Box::new(eval_res.report),
+                            candidate_windows: valid_windows,
                             variants,
                         });
                         continue;
@@ -1636,12 +2064,13 @@ pub fn execute_gp_run(
                     candidate_windows: pc.candidate_windows,
                     tested_windows,
                 };
-                let diag = serde_json::json!({
+                let mut diag_val = serde_json::json!({
                     "window_probe": audit,
                     "gate1": serde_json::from_str::<serde_json::Value>(&pc.original_diag)
                         .unwrap_or(serde_json::Value::Null),
-                })
-                .to_string();
+                });
+                attach_rejection_report_metrics(&mut diag_val, &pc.original_report);
+                let diag = diag_val.to_string();
                 let compiled = qsuite_factor::compile_expr(market, &pc.original_expr_toml)
                     .map_err(FactorServiceError::Factor)?;
                 store.write_tx(|tx| {
@@ -1737,8 +2166,9 @@ pub fn execute_gp_run(
                             survivor.eval_res = eval;
                             survivor.blob_source = SurvivorBlobs::ProbeStored;
                         } else {
-                            let diag =
-                                finalists.diagnostic(survivor.pos, serde_json::json!(eval.verdict));
+                            let mut diag_val = serde_json::json!(eval.verdict);
+                            attach_rejection_report_metrics(&mut diag_val, &eval.report);
+                            let diag = finalists.diagnostic(survivor.pos, diag_val);
                             store.write_tx(|tx| {
                                 FactorService::save_rejected_candidate_in(
                                     tx,
@@ -1798,19 +2228,30 @@ pub fn execute_gp_run(
         }
     }
 
-    // Gate 2: coarse fingerprint screening + exact rank correlation dedup against range & intra-batch survivors.
+    // Gate 2: refresh live accepted arena snapshot before coarse screening & exact rank correlation dedup.
     let mut historical_conflicts: BTreeMap<usize, Vec<(i64, f64)>> = BTreeMap::new();
     let mut intra_conflicts: BTreeMap<usize, Vec<(usize, f64)>> = BTreeMap::new();
+    let mut exact_failed_candidates: BTreeMap<usize, String> = BTreeMap::new();
+    let full_fp_hash = cand_out.meta.fp_config_hash.clone();
+    let gate2_threshold =
+        (config.dedup_gate.max_abs_rank_corr - config.dedup_gate.coarse_margin).max(0.0);
+    // Snapshot of accepted arena factor IDs already verified against EVERY `gate1_passed` survivor:
+    // the initial Gate-2 pool snapshot plus factors accepted by this GP batch itself (already
+    // checked pairwise via Gate-2 `intra_conflicts`). External concurrent admissions discovered
+    // during one survivor's commit loop are tracked per-candidate so subsequent survivors still
+    // run delta recheck against them.
+    let mut base_checked_accepted_ids: BTreeSet<i64> = BTreeSet::new();
     if !gate1_passed.is_empty() {
-        let full_fp_hash = cand_out.meta.fp_config_hash.clone();
-        if range_fp_hash.as_deref() != Some(full_fp_hash.as_str())
-            && !accepted_ids.is_empty()
-            && let Ok(rows) = store.list_fingerprints(&full_fp_hash, &accepted_ids)
-        {
-            range_fp_rows = rows;
-        }
+        let live_accepted_ids =
+            store.accepted_factor_ids_in_arena_for_horizon(range.id, Some(range.ic_horizon))?;
+        base_checked_accepted_ids.extend(live_accepted_ids.iter().copied());
+        let gate2_fp_rows = if live_accepted_ids.is_empty() {
+            Vec::new()
+        } else {
+            store.list_fingerprints(&full_fp_hash, &live_accepted_ids)?
+        };
 
-        let blobs_dir = store.blobs_dir();
+        let store_blobs_dir = store.blobs_dir();
         let mut screen_candidates = Vec::new();
         let mut cand_pos_map: Vec<usize> = Vec::new();
         for item in &gate1_passed {
@@ -1827,20 +2268,23 @@ pub fn execute_gp_run(
             }
         }
 
-        let threshold =
-            (config.dedup_gate.max_abs_rank_corr - config.dedup_gate.coarse_margin).max(0.0);
         let mut ctx = ScreenBatchCtx {
             backend,
-            blobs_dir: &blobs_dir,
+            blobs_dir: &store_blobs_dir,
             fp_hash: &full_fp_hash,
-            threshold,
+            threshold: gate2_threshold,
             fp_cfg: &fp_cfg,
             include_intra_candidates: screen_candidates.len() > 1,
             limits: ScreenFrameLimits::default(),
             stop,
         };
-        let suspects =
-            screen_gate2_suspects(&mut ctx, &screen_candidates, &cand_pos_map, &range_fp_rows)?;
+        let suspects = screen_gate2_suspects_with_pool(
+            &mut ctx,
+            &screen_candidates,
+            &cand_pos_map,
+            &gate2_fp_rows,
+            &live_accepted_ids,
+        )?;
         let mut suspect_hist_by_pos = suspects.hist_by_pos;
         let suspect_hist_ids = suspects.hist_ids;
         let suspect_intra_pairs = suspects.intra_pairs;
@@ -1851,7 +2295,11 @@ pub fn execute_gp_run(
             let historical_factors = if suspect_id_vec.is_empty() {
                 Vec::new()
             } else {
-                store.list_accepted_expr_seeds_in_arena(range.id, Some(&suspect_id_vec))?
+                store.list_accepted_expr_seeds_in_arena_for_horizon(
+                    range.id,
+                    Some(&suspect_id_vec),
+                    Some(range.ic_horizon),
+                )?
             };
             let pos_lookup: BTreeMap<usize, &Gate1Survivor<'_>> =
                 gate1_passed.iter().map(|s| (s.pos, s)).collect();
@@ -1870,31 +2318,30 @@ pub fn execute_gp_run(
             if !candidates.is_empty() {
                 let mut dedup_gate = config.dedup_gate.clone();
                 dedup_gate.allow_replace = false;
-                let exact_req = ExactDedupBatch {
-                    eval: full_eval.clone(),
-                    fp: fp_cfg.clone(),
-                    dedup_gate,
-                    warmup_days: probe_warmup,
-                    panel_scope: cand_out.meta.panel_scope.clone(),
+                let base_warmup = gate1_passed
+                    .iter()
+                    .map(|s| s.checked.warmup_days)
+                    .fold(probe_warmup, usize::max);
+                let exact_res = match run_gp_exact_dedup(
+                    backend,
+                    stop,
+                    run_id,
+                    &full_eval,
+                    &fp_cfg,
+                    &dedup_gate,
+                    base_warmup,
+                    &cand_out.meta.panel_scope,
                     candidates,
                     historical_factors,
-                    intra_round_pairs: suspect_intra_pairs,
+                    suspect_intra_pairs,
+                ) {
+                    Ok(res) => res,
+                    Err(FactorServiceError::Interrupted(_)) => return Ok(GpRunOutcome::Cancelled),
+                    Err(e) => return Err(e),
                 };
-                if let ComputeResponse::DedupCompleted(exact_out) =
-                    compute(backend, ComputeRequest::ExactDedup(exact_req), Some(stop))?
-                {
-                    historical_conflicts = exact_out.historical_conflicts_by_pos;
-                    for (a, b, corr) in exact_out.intra_round_corrs {
-                        let abs_c = corr.abs();
-                        // Record symmetrically because `gate1_passed` order is not guaranteed
-                        // to be ascending by `pos` (window_probe winners are appended after
-                        // initial Gate 1 survivors).
-                        intra_conflicts.entry(a).or_default().push((b, abs_c));
-                        intra_conflicts.entry(b).or_default().push((a, abs_c));
-                    }
-                } else {
-                    return Err(invalid("expected ExactDeduped"));
-                }
+                historical_conflicts = exact_res.historical_conflicts;
+                intra_conflicts = exact_res.intra_conflicts;
+                exact_failed_candidates = exact_res.failed_candidates;
             }
         }
     }
@@ -1902,6 +2349,8 @@ pub fn execute_gp_run(
     let mut accepted_count = 0usize;
     let mut accepted_positions: BTreeSet<usize> = BTreeSet::new();
     let max_corr_limit = config.dedup_gate.max_abs_rank_corr;
+    let store_blobs_dir = store.blobs_dir();
+    const MAX_GP_COMMIT_RETRIES: usize = 8;
 
     for item in gate1_passed {
         if stop.load(Ordering::Acquire) {
@@ -1917,6 +2366,40 @@ pub fn execute_gp_run(
             eval_res,
             blob_source,
         } = item;
+
+        if let Some(err_msg) = exact_failed_candidates.remove(&pos) {
+            let diag = finalists.diagnostic(
+                pos,
+                serde_json::json!({
+                    "stage": "exact_dedup",
+                    "error": err_msg,
+                }),
+            );
+            store.write_tx(|tx| {
+                FactorService::record_gp_elite_in(
+                    tx,
+                    run_id,
+                    InsertGpEliteInput {
+                        elite_index,
+                        generation_found: entry.individual.generation_found,
+                        factor_id: None,
+                        expr_hash: &checked.expr_hash,
+                        expr_toml: &expr_toml,
+                        parent_factor_ids: &entry.individual.ancestors,
+                        ast_nodes: entry.individual.ast_nodes,
+                        ast_depth: entry.individual.ast_depth,
+                        train_icir: entry.train_icir,
+                        val_icir: Some(val_icir),
+                        rank_autocorr_1d: entry.rank_autocorr_1d,
+                        max_range_corr: Some(entry.max_range_corr),
+                        outcome: GpEliteOutcome::EvalFailed,
+                        diagnostic_json: &diag,
+                        elapsed_ms: 0,
+                    },
+                )
+            })?;
+            continue;
+        }
 
         if accepted_count >= config.evolution.max_accepted {
             store.write_tx(|tx| {
@@ -1973,11 +2456,13 @@ pub fn execute_gp_run(
                 .into_iter()
                 .chain(worst_intra.map(|(_, c)| c))
                 .fold(entry.max_range_corr, f64::max);
-            let diag = finalists.diagnostic(pos, serde_json::json!({
+            let mut diag_val = serde_json::json!({
                 "historical_conflict": worst_hist.map(|(fid, c)| serde_json::json!({"factor_id": fid, "abs_corr": c})),
                 "intra_conflict": worst_intra.map(|(other_pos, c)| serde_json::json!({"candidate_pos": other_pos, "abs_corr": c})),
                 "threshold": max_corr_limit,
-            }));
+            });
+            attach_rejection_report_metrics(&mut diag_val, &eval_res.report);
+            let diag = finalists.diagnostic(pos, diag_val);
             store.write_tx(|tx| {
                 FactorService::save_rejected_candidate_in(
                     tx,
@@ -2040,7 +2525,7 @@ pub fn execute_gp_run(
         let arena_id = range.id;
         let ancestors = entry.individual.ancestors.clone();
         let report = eval_res.report;
-        let max_range_corr = worst_hist
+        let mut max_range_corr = worst_hist
             .map(|(_, c)| c)
             .or_else(|| {
                 historical_conflicts
@@ -2048,79 +2533,306 @@ pub fn execute_gp_run(
                     .and_then(|v| v.iter().map(|(_, c)| c.abs()).reduce(f64::max))
             })
             .unwrap_or(entry.max_range_corr);
-        let outcome = store.write_tx(|tx| {
-            let neutralize_s = fp_sha.as_ref().map(|(_, fp)| fp.neutralize.to_string());
-            let prepared_fp = match (fp_sha.as_ref(), neutralize_s.as_deref()) {
-                (Some((sha, fp)), Some(neut)) => {
-                    Some(qsuite_factor_service::PreparedRawFingerprint {
-                        factor_id: 0,
-                        fp_config_hash: &fp.fp_config_hash,
-                        data_latest_date: &fp.data_latest_date,
-                        start_date: &fp.start_date,
-                        end_date: &fp.end_date,
-                        universe: &fp.universe,
-                        neutralize: neut,
-                        sample_days: fp.sample_days,
-                        security_count: fp.security_count,
-                        coverage_ratio: fp.coverage_ratio,
-                        blob_sha256: sha,
-                    })
-                }
-                _ => None,
-            };
-            let saved = FactorService::save_mined_factor_in(
-                tx,
-                qsuite_factor_service::SaveMinedFactorCmd {
+
+        enum GpCommitAttempt {
+            Accepted(i64),
+            HashDup,
+            NeedsDeltaRecheck(Vec<i64>),
+        }
+
+        let mut candidate_checked_ids: BTreeSet<i64> = base_checked_accepted_ids.clone();
+        let mut committed = false;
+        for _attempt in 0..MAX_GP_COMMIT_RETRIES {
+            if stop.load(Ordering::Acquire) {
+                return Ok(GpRunOutcome::Cancelled);
+            }
+            let step = store.write_tx(|tx| {
+                let live_ids = FactorService::accepted_factor_ids_in_arena_for_horizon_in(
+                    tx,
                     arena_id,
-                    job_id: Some(run_id),
-                    factor: CreateFactorCmd {
-                        market: checked.market,
-                        name: None,
-                        description: Some(&desc),
-                        definition: FactorDefinition::Expr {
-                            checked: &checked,
-                            parents: &ancestors,
+                    Some(range.ic_horizon),
+                )?;
+                if let Some(found) =
+                    FactorService::check_expr_presence_in(tx, checked.market, &checked)?
+                    && live_ids.contains(&found.factor_id)
+                {
+                    FactorService::record_gp_elite_in(
+                        tx,
+                        run_id,
+                        InsertGpEliteInput {
+                            elite_index,
+                            generation_found: entry.individual.generation_found,
+                            factor_id: Some(found.factor_id),
+                            expr_hash: &checked.expr_hash,
+                            expr_toml: &expr_toml,
+                            parent_factor_ids: &ancestors,
+                            ast_nodes: entry.individual.ast_nodes,
+                            ast_depth: entry.individual.ast_depth,
+                            train_icir: entry.train_icir,
+                            val_icir: Some(val_icir),
+                            rank_autocorr_1d: entry.rank_autocorr_1d,
+                            max_range_corr: Some(max_range_corr),
+                            outcome: GpEliteOutcome::HashDup,
+                            diagnostic_json: &finalists.diagnostic(pos, serde_json::json!({})),
+                            elapsed_ms: 0,
                         },
-                        origin: FactorCreateOrigin::Mined {
-                            source: MinedFactorSource::Gp,
-                            source_model: Some("stgp"),
-                            arena_id,
+                    )?;
+                    return Ok(GpCommitAttempt::HashDup);
+                }
+                let delta_ids: Vec<i64> = live_ids
+                    .into_iter()
+                    .filter(|id| !candidate_checked_ids.contains(id))
+                    .collect();
+                if !delta_ids.is_empty() {
+                    return Ok(GpCommitAttempt::NeedsDeltaRecheck(delta_ids));
+                }
+
+                let neutralize_s = fp_sha.as_ref().map(|(_, fp)| fp.neutralize.to_string());
+                let prepared_fp = match (fp_sha.as_ref(), neutralize_s.as_deref()) {
+                    (Some((sha, fp)), Some(neut)) => {
+                        Some(qsuite_factor_service::PreparedRawFingerprint {
+                            factor_id: 0,
+                            fp_config_hash: &fp.fp_config_hash,
+                            data_latest_date: &fp.data_latest_date,
+                            start_date: &fp.start_date,
+                            end_date: &fp.end_date,
+                            universe: &fp.universe,
+                            neutralize: neut,
+                            sample_days: fp.sample_days,
+                            security_count: fp.security_count,
+                            coverage_ratio: fp.coverage_ratio,
+                            blob_sha256: sha,
+                        })
+                    }
+                    _ => None,
+                };
+                let saved = FactorService::save_mined_factor_in(
+                    tx,
+                    qsuite_factor_service::SaveMinedFactorCmd {
+                        arena_id,
+                        job_id: Some(run_id),
+                        factor: CreateFactorCmd {
+                            market: checked.market,
+                            name: None,
+                            description: Some(&desc),
+                            definition: FactorDefinition::Expr {
+                                checked: &checked,
+                                parents: &ancestors,
+                            },
+                            origin: FactorCreateOrigin::Mined {
+                                source: MinedFactorSource::Gp,
+                                source_model: Some("stgp"),
+                                arena_id,
+                            },
+                            on_duplicate: DuplicatePolicy::ReuseOriented,
                         },
-                        on_duplicate: DuplicatePolicy::ReuseOriented,
+                        eval: qsuite_factor_service::EvalReportPayload::CrossSectional(&report),
+                        fingerprint: prepared_fp.as_ref(),
+                        status: MiningArenaFactorStatus::Accepted,
+                        status_note: None,
                     },
-                    eval: qsuite_factor_service::EvalReportPayload::CrossSectional(&report),
-                    fingerprint: prepared_fp.as_ref(),
-                    status: MiningArenaFactorStatus::Accepted,
-                    status_note: None,
-                },
-            )?;
-            let factor_id = saved.factor.id;
-            FactorService::record_gp_elite_in(
-                tx,
-                run_id,
-                InsertGpEliteInput {
-                    elite_index,
-                    generation_found: entry.individual.generation_found,
-                    factor_id: Some(factor_id),
-                    expr_hash: &checked.expr_hash,
-                    expr_toml: &expr_toml,
-                    parent_factor_ids: &ancestors,
-                    ast_nodes: entry.individual.ast_nodes,
-                    ast_depth: entry.individual.ast_depth,
-                    train_icir: entry.train_icir,
-                    val_icir: Some(val_icir),
-                    rank_autocorr_1d: entry.rank_autocorr_1d,
-                    max_range_corr: Some(max_range_corr),
-                    outcome: GpEliteOutcome::Accepted,
-                    diagnostic_json: &finalists.diagnostic(pos, serde_json::json!({})),
-                    elapsed_ms: 0,
-                },
-            )?;
-            Ok(GpEliteOutcome::Accepted)
-        })?;
-        if outcome == GpEliteOutcome::Accepted {
-            accepted_count += 1;
-            accepted_positions.insert(pos);
+                )?;
+                let factor_id = saved.factor.id;
+                FactorService::record_gp_elite_in(
+                    tx,
+                    run_id,
+                    InsertGpEliteInput {
+                        elite_index,
+                        generation_found: entry.individual.generation_found,
+                        factor_id: Some(factor_id),
+                        expr_hash: &checked.expr_hash,
+                        expr_toml: &expr_toml,
+                        parent_factor_ids: &ancestors,
+                        ast_nodes: entry.individual.ast_nodes,
+                        ast_depth: entry.individual.ast_depth,
+                        train_icir: entry.train_icir,
+                        val_icir: Some(val_icir),
+                        rank_autocorr_1d: entry.rank_autocorr_1d,
+                        max_range_corr: Some(max_range_corr),
+                        outcome: GpEliteOutcome::Accepted,
+                        diagnostic_json: &finalists.diagnostic(pos, serde_json::json!({})),
+                        elapsed_ms: 0,
+                    },
+                )?;
+                Ok(GpCommitAttempt::Accepted(factor_id))
+            })?;
+
+            match step {
+                GpCommitAttempt::Accepted(factor_id) => {
+                    base_checked_accepted_ids.insert(factor_id);
+                    accepted_count += 1;
+                    accepted_positions.insert(pos);
+                    committed = true;
+                    break;
+                }
+                GpCommitAttempt::HashDup => {
+                    committed = true;
+                    break;
+                }
+                GpCommitAttempt::NeedsDeltaRecheck(delta_ids) => {
+                    let delta_fp_rows = store.list_fingerprints(&full_fp_hash, &delta_ids)?;
+                    let suspect_ids: Vec<i64> = if let Some((_, fp)) = fp_sha.as_ref() {
+                        let cand = ScreenCandidate::new(-1, fp.clone(), blob_src)?;
+                        let mut ctx = ScreenBatchCtx {
+                            backend,
+                            blobs_dir: &store_blobs_dir,
+                            fp_hash: &full_fp_hash,
+                            threshold: gate2_threshold,
+                            fp_cfg: &fp_cfg,
+                            include_intra_candidates: false,
+                            limits: ScreenFrameLimits::default(),
+                            stop,
+                        };
+                        let delta_suspects = screen_gate2_suspects_with_pool(
+                            &mut ctx,
+                            &[cand],
+                            &[pos],
+                            &delta_fp_rows,
+                            &delta_ids,
+                        )?;
+                        delta_suspects.hist_ids.into_iter().collect()
+                    } else {
+                        delta_ids.clone()
+                    };
+
+                    let mut delta_worst: Option<(i64, f64)> = None;
+                    let mut delta_failed_err: Option<String> = None;
+                    if !suspect_ids.is_empty() {
+                        let delta_hist = store.list_accepted_expr_seeds_in_arena_for_horizon(
+                            arena_id,
+                            Some(&suspect_ids),
+                            Some(range.ic_horizon),
+                        )?;
+                        let mut dedup_gate = config.dedup_gate.clone();
+                        dedup_gate.allow_replace = false;
+                        let exact_res = match run_gp_exact_dedup(
+                            backend,
+                            stop,
+                            run_id,
+                            &full_eval,
+                            &fp_cfg,
+                            &dedup_gate,
+                            probe_warmup.max(checked.warmup_days),
+                            &cand_out.meta.panel_scope,
+                            vec![DedupCandidateSpec {
+                                candidate_pos: pos,
+                                expr_toml: expr_toml.clone(),
+                                expr_hash: checked.expr_hash.clone(),
+                                historical_suspect_ids: suspect_ids,
+                            }],
+                            delta_hist,
+                            Vec::new(),
+                        ) {
+                            Ok(res) => res,
+                            Err(FactorServiceError::Interrupted(_)) => {
+                                return Ok(GpRunOutcome::Cancelled);
+                            }
+                            Err(e) => return Err(e),
+                        };
+                        if let Some(err_msg) = exact_res.failed_candidates.get(&pos) {
+                            delta_failed_err = Some(err_msg.clone());
+                        } else if let Some(hits) = exact_res.historical_conflicts.get(&pos) {
+                            for &(fid, corr) in hits {
+                                let abs_c = corr.abs();
+                                max_range_corr = max_range_corr.max(abs_c);
+                                if abs_c >= max_corr_limit
+                                    && delta_worst.is_none_or(|(_, prev)| abs_c > prev)
+                                {
+                                    delta_worst = Some((fid, abs_c));
+                                }
+                            }
+                        }
+                    }
+
+                    candidate_checked_ids.extend(delta_ids);
+                    if let Some(err_msg) = delta_failed_err {
+                        let diag = finalists.diagnostic(
+                            pos,
+                            serde_json::json!({
+                                "stage": "exact_dedup",
+                                "error": err_msg,
+                            }),
+                        );
+                        store.write_tx(|tx| {
+                            FactorService::record_gp_elite_in(
+                                tx,
+                                run_id,
+                                InsertGpEliteInput {
+                                    elite_index,
+                                    generation_found: entry.individual.generation_found,
+                                    factor_id: None,
+                                    expr_hash: &checked.expr_hash,
+                                    expr_toml: &expr_toml,
+                                    parent_factor_ids: &ancestors,
+                                    ast_nodes: entry.individual.ast_nodes,
+                                    ast_depth: entry.individual.ast_depth,
+                                    train_icir: entry.train_icir,
+                                    val_icir: Some(val_icir),
+                                    rank_autocorr_1d: entry.rank_autocorr_1d,
+                                    max_range_corr: Some(max_range_corr),
+                                    outcome: GpEliteOutcome::EvalFailed,
+                                    diagnostic_json: &diag,
+                                    elapsed_ms: 0,
+                                },
+                            )
+                        })?;
+                        committed = true;
+                        break;
+                    }
+                    if let Some((fid, abs_c)) = delta_worst {
+                        let mut diag_val = serde_json::json!({
+                            "historical_conflict": {"factor_id": fid, "abs_corr": abs_c},
+                            "intra_conflict": serde_json::Value::Null,
+                            "threshold": max_corr_limit,
+                        });
+                        attach_rejection_report_metrics(&mut diag_val, &report);
+                        let diag = finalists.diagnostic(pos, diag_val);
+                        store.write_tx(|tx| {
+                            FactorService::save_rejected_candidate_in(
+                                tx,
+                                qsuite_factor_service::SaveArenaRejectionCmd {
+                                    arena_id,
+                                    job_id: Some(run_id),
+                                    checked: &checked,
+                                    origin: qsuite_factor_service::ArenaRejectionOrigin::Gp,
+                                    source_model: Some("stgp"),
+                                    hypothesis: None,
+                                    reason: qsuite_factor_service::ArenaRejectReason::TooCorrelated,
+                                    summary_json: &diag,
+                                },
+                            )?;
+                            FactorService::record_gp_elite_in(
+                                tx,
+                                run_id,
+                                InsertGpEliteInput {
+                                    elite_index,
+                                    generation_found: entry.individual.generation_found,
+                                    factor_id: None,
+                                    expr_hash: &checked.expr_hash,
+                                    expr_toml: &expr_toml,
+                                    parent_factor_ids: &ancestors,
+                                    ast_nodes: entry.individual.ast_nodes,
+                                    ast_depth: entry.individual.ast_depth,
+                                    train_icir: entry.train_icir,
+                                    val_icir: Some(val_icir),
+                                    rank_autocorr_1d: entry.rank_autocorr_1d,
+                                    max_range_corr: Some(max_range_corr.max(abs_c)),
+                                    outcome: GpEliteOutcome::Gate2Dup,
+                                    diagnostic_json: &diag,
+                                    elapsed_ms: 0,
+                                },
+                            )
+                        })?;
+                        committed = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if !committed {
+            return Err(FactorServiceError::Conflict(
+                "GP concurrent arena admission retry limit exceeded".into(),
+            ));
         }
     }
 
