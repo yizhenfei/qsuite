@@ -51,7 +51,7 @@ stateDiagram-v2
 | `GET /api/llm-proposals` | 允许（全部） | 仅本人 | 允许（全部） | `Research` 强制按 `submitted_by` 过滤 |
 | `GET /api/llm-proposals/{id}` | 允许 | 仅本人（他人 `404`） | 允许 | 附脱敏 `job_progress`，无凭据/端点 |
 | `POST /api/llm-proposals/{id}/cancel` | `403` | 仅本人（他人 `404`） | 允许 | `pending` 直撤；`approved` 活跃任务级联取消（保留本人已批提案异常止损，并含非活跃运行态任务防悬挂收尾） |
-| `GET /api/tasks*`、`POST /api/tasks/{id}/cancel`（`kind=mining`） | 不可见（`404`） | 仅本人提交 + 免审批供应商 + 关联提案 | 允许 | 继续隐藏 token/cost 敏感字段；他人/管理员/`requires_approval=1` 任务仍返回 `404`；`qsuite tasks wait` 仅对 `kind=mining` 且 `/api/jobs/{id}` 返回 `403` 时回退输出任务摘要 |
+| `GET /api/tasks*`、`POST /api/tasks/{id}/cancel`（`kind=mining`） | 列表 `200`（过滤不可见的 `mining` 任务）；详情/事件 `404`；取消 `403` | 仅本人提交 + 免审批供应商 + 关联提案 | 允许 | 继续隐藏 token/cost 敏感字段；他人/管理员/`requires_approval=1` 任务仍返回 `404`（列表过滤）；`qsuite tasks wait` 仅对 `kind=mining` 且 `/api/jobs/{id}` 返回 `403` 时回退输出任务摘要 |
 | `POST /api/llm-proposals/{id}/approve` | `403` | `403` | 允许 | 严格 `AdminOnly`；单事务复核凭据并建 `jobs`/`tasks` |
 | `POST /api/llm-proposals/{id}/reject` | `403` | `403` | 允许 | 严格 `AdminOnly` |
 | `GET/POST /api/jobs*`、`GET/POST/PUT/DELETE /api/llm/providers*`、`GET /api/llm/models`、`GET /api/settings/mining` | `403` | `403` | 允许 | 维持既有 `AdminOnly` 不变 |
