@@ -3,7 +3,7 @@ use super::*;
 const THREADS: usize = 16;
 const SECURITIES: usize = 7463;
 const MIB: u64 = 1024 * 1024;
-type FrameRx = mpsc::UnboundedReceiver<(u64, WsMessage)>;
+type FrameRx = mpsc::UnboundedReceiver<Outbound>;
 
 fn corr_matrix_req(rows: Range<i64>, start: &str, end: &str) -> ComputeRequest {
     let mut eval = qsuite_eval::EvalConfig::new(start.parse().unwrap());
@@ -538,6 +538,93 @@ fn rank_correlation_deadlines_scale_boundedly_with_window_and_models() {
     assert!(shrunk_models > long_expr && shrunk_models < four_models);
     assert!(four_models > long_spill && four_models < 1800);
     assert_eq!(twenty_models, 1800);
+}
+
+#[test]
+fn rank_correlation_final_deadline_clamps_high_cost_ema_to_1800s() {
+    let make_scheduler = |with_high_ema: bool| {
+        let mut s = ComputeScheduler::default();
+        if with_high_ema {
+            s.costs.insert(
+                "EvalGru.Exact".into(),
+                ComputeCostStat {
+                    compute_kind: "EvalGru.Exact".into(),
+                    cost_version: 3,
+                    work_unit: "comparison".into(),
+                    sample_count: 10,
+                    ema_core_secs_per_unit: 4000.0,
+                    updated_at: "2026-01-01T00:00:00Z".into(),
+                },
+            );
+        }
+        s
+    };
+
+    // 1. Direct CorrMatrix: cold start = 300s, high-cost EMA (4000 core-secs/unit) clamped to 1800s.
+    for (with_high_ema, expected_secs) in [(false, 300u64), (true, 1800u64)] {
+        let mut s = make_scheduler(with_high_ema);
+        let (mut n, _rx) = node(1, THREADS);
+        n.hello.memory_limit_mb = 256 * 1024;
+        n.telemetry.memory_safe_limit_mb = 256 * 1024;
+        n.telemetry.report_seq = 1;
+        let mut nodes = BTreeMap::from([(1, n)]);
+        let req = corr_matrix_req(1..5, "2024-01-02", "2024-12-31");
+        let mut b = batch(1, 1, Arc::new(Input::new(req, None).unwrap()));
+        b.market.securities = SECURITIES;
+        s.submit(b, TaskPriority::Normal);
+        let now = Instant::now();
+        let choice = s.next(&mut nodes, true, now).unwrap().unwrap();
+        let attempt = s.charge(choice, &nodes[&1], 1, 1, now);
+        assert_eq!(
+            attempt.deadline.saturating_duration_since(now).as_secs(),
+            expected_secs,
+            "direct RankCorrelation deadline mismatch (high_ema={with_high_ema})"
+        );
+    }
+
+    // 2. Ordered stream RankCorrelation with high-cost EMA (4000 core-secs/unit) also clamps to 1800s.
+    {
+        let mut s = make_scheduler(true);
+        let (mut n, _rx) = node(1, THREADS);
+        n.hello.memory_limit_mb = 256 * 1024;
+        n.telemetry.memory_safe_limit_mb = 256 * 1024;
+        n.telemetry.report_seq = 1;
+        let mut nodes = BTreeMap::from([(1, n)]);
+        let spec = OrderedItemSpec {
+            kind: ComputeKind::RankCorrelation,
+            work_units: 10,
+            max_parallelism: 10,
+            requires_lightgbm: false,
+            device_preference: None,
+            required_gru_backend: None,
+            required_target_abi: None,
+        };
+        let input = Input::ordered(ComputeKind::RankCorrelation, vec![spec], None);
+        {
+            let mut g = input.ordered.as_ref().unwrap().lock().unwrap();
+            g.ready.insert(
+                0,
+                crate::cluster::batch::ReadyItem::new(corr_matrix_req(
+                    1..5,
+                    "2024-01-02",
+                    "2024-12-31",
+                ))
+                .unwrap(),
+            );
+            g.enqueued = 1;
+            g.closed = true;
+        }
+        let mut b = batch(2, 2, Arc::new(input));
+        b.market.securities = SECURITIES;
+        s.submit(b, TaskPriority::Normal);
+        let now = Instant::now();
+        let choice = s.next(&mut nodes, true, now).unwrap().unwrap();
+        let attempt = s.charge(choice, &nodes[&1], 2, 2, now);
+        assert_eq!(
+            attempt.deadline.saturating_duration_since(now).as_secs(),
+            1800
+        );
+    }
 }
 
 #[tokio::test]

@@ -2617,19 +2617,25 @@ impl ComputeScheduler {
             occupancy,
             report_seq: n.telemetry.report_seq,
         };
-        let min_deadline = match item_kind {
-            ComputeKind::RunGruTrain => 7200.,
+        let (min_deadline, max_deadline) = match item_kind {
+            ComputeKind::RunGruTrain => (7200., 86400.),
             ComputeKind::RunCombine
             | ComputeKind::RunBacktest
             | ComputeKind::ExportFactorScores
-            | ComputeKind::MarketStats => 3600.,
-            ComputeKind::RankCorrelation => rank_correlation_min_deadline_secs(b, &chunk),
-            _ => 300.,
+            | ComputeKind::MarketStats => (3600., 86400.),
+            ComputeKind::RankCorrelation => (
+                rank_correlation_min_deadline_secs(b, &chunk),
+                RANK_CORR_MAX_DEADLINE_SECS,
+            ),
+            _ => (300., 86400.),
         };
-        let deadline = now
-            + Duration::from_secs_f64(
-                (chunk.estimate * 10. / threads.max(1) as f64).clamp(min_deadline, 86400.),
-            );
+        let raw_deadline_secs = chunk.estimate * 10. / threads.max(1) as f64;
+        let bounded_deadline_secs = if raw_deadline_secs.is_finite() {
+            raw_deadline_secs.clamp(min_deadline, max_deadline)
+        } else {
+            min_deadline
+        };
+        let deadline = now + Duration::from_secs_f64(bounded_deadline_secs);
         let cost_bucket = b
             .input
             .with_request(chunk.range.start, |req| CostBucket::from(req))

@@ -68,7 +68,8 @@ pub struct BatchPoolStats {
 type Work = Box<dyn FnOnce() + Send>;
 #[derive(Default)]
 struct Queue {
-    batches: VecDeque<VecDeque<Work>>,
+    batches: VecDeque<(u64, VecDeque<Work>)>,
+    next_batch_id: u64,
     closing: bool,
     worker_limit: Option<usize>,
 }
@@ -88,11 +89,11 @@ impl Shared {
                 || queue
                     .worker_limit
                     .is_none_or(|limit| index < limit && self.busy.load(Ordering::Relaxed) < limit))
-                && let Some(mut batch) = queue.batches.pop_front()
+                && let Some((batch_id, mut batch)) = queue.batches.pop_front()
             {
                 let item = batch.pop_front();
                 if !batch.is_empty() {
-                    queue.batches.push_back(batch);
+                    queue.batches.push_back((batch_id, batch));
                 }
                 self.busy.fetch_add(1, Ordering::Relaxed);
                 return item;
@@ -244,17 +245,42 @@ impl ComputePool {
         drop(tx);
         drop(evaluate);
         let start = Instant::now();
-        self.shared.queue.lock().unwrap().batches.push_back(batch);
+        let batch_id = {
+            let mut queue = self.shared.queue.lock().unwrap();
+            queue.next_batch_id = queue.next_batch_id.wrapping_add(1);
+            let id = queue.next_batch_id;
+            queue.batches.push_back((id, batch));
+            id
+        };
         self.shared.ready.notify_all();
         let mut busy = Duration::ZERO;
         let mut queue_wait = Duration::ZERO;
         let mut max_wait = Duration::ZERO;
         let mut results = Vec::with_capacity(count);
         let mut last_progress_at: Option<Instant> = None;
+        let mut drained_cancelled = false;
         while results.len() < count {
             let (index, result, started, elapsed) = if let Some((stop, flag)) = cancellation {
                 if stop.load(Ordering::Acquire) {
                     flag.store(true, Ordering::Release);
+                    if !drained_cancelled {
+                        drained_cancelled = true;
+                        let mut pending = VecDeque::new();
+                        {
+                            let mut queue = self.shared.queue.lock().unwrap();
+                            queue.batches.retain_mut(|(id, items)| {
+                                if *id == batch_id {
+                                    pending.append(items);
+                                    false
+                                } else {
+                                    true
+                                }
+                            });
+                        }
+                        for work in pending {
+                            work();
+                        }
+                    }
                 }
                 match rx.recv_timeout(Duration::from_millis(5)) {
                     Ok(result) => result,

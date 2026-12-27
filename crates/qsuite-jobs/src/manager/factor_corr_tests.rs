@@ -57,6 +57,7 @@ impl KernelBackend for LocalCorrBackend<'_> {
             let spec = source.item_spec(i);
             let req = source.build_request(i)?;
             assert_eq!(spec.kind, ComputeKind::RankCorrelation);
+            assert_eq!(spec.work_units, req.estimated_units());
             assert_eq!(spec.requires_lightgbm, req.requires_lightgbm());
             let ComputeRequest::EvalGru(ref eg) = req else {
                 panic!("expected EvalGru");
@@ -537,5 +538,121 @@ fn factor_corr_blocks_validate_malformed_responses_and_lgbm_capability() {
             .is_err()
         );
         assert!(backend.saw_lgbm);
+    }
+}
+
+#[test]
+fn overlapping_against_set_supply_forecast_debits_exact_dedup_units_without_early_exhaustion() {
+    let (_mkt_dir, kernel, eval) = seed_local_market();
+    let blobs_dir = tempfile::tempdir().unwrap();
+    let (ids, specs) = build_factor_specs(10, &eval, blobs_dir.path());
+
+    struct SupplyProbeBackend<'a> {
+        kernel: &'a ComputeKernel,
+        reported_units: Vec<usize>,
+        remaining_units: usize,
+        remaining_parallelism: usize,
+        prefix_remaining_units: Vec<usize>,
+        prefix_remaining_parallelism: Vec<usize>,
+    }
+
+    impl KernelBackend for SupplyProbeBackend<'_> {
+        fn execute_request(
+            &mut self,
+            _: ComputeRequest,
+            _: &AtomicBool,
+        ) -> std::result::Result<ComputeResponse, ProtoError> {
+            unreachable!()
+        }
+
+        fn report_supply_spec(
+            &mut self,
+            stage: &str,
+            spec: ComputeDemandSpec,
+            units: usize,
+            max_parallelism: usize,
+        ) {
+            assert_eq!(stage, "factor_corr");
+            assert_eq!(spec.kind, ComputeKind::RankCorrelation);
+            self.reported_units.push(units);
+            self.remaining_units = units;
+            self.remaining_parallelism = max_parallelism.min(units);
+        }
+
+        fn execute_request_stream(
+            &mut self,
+            stream: RequestStream<'_>,
+            stop: &AtomicBool,
+            on_chunk: &mut StreamChunkCallback<'_>,
+        ) -> std::result::Result<(), ProtoError> {
+            let RequestStream::Ordered { source, .. } = stream else {
+                panic!("expected ordered stream");
+            };
+            let len = source.len();
+            assert!(len >= 2, "expected multi-block overlapping against_set");
+            for i in 0..len {
+                let spec = source.item_spec(i);
+                let req = source.build_request(i)?;
+                // Matches ClusterBackend::run_ordered debit_forecast_item exact debit inputs.
+                let debited = req.estimated_units().max(1);
+                let par_delta = spec.max_parallelism.max(1);
+                assert_eq!(spec.work_units, debited);
+                let take = debited.min(self.remaining_units);
+                self.remaining_units = self.remaining_units.saturating_sub(take);
+                self.remaining_parallelism = self.remaining_parallelism.saturating_sub(par_delta);
+                self.prefix_remaining_units.push(self.remaining_units);
+                self.prefix_remaining_parallelism
+                    .push(self.remaining_parallelism);
+                let out = self.kernel.execute_with_progress(req, stop, None);
+                on_chunk(self, i..i + 1, out)?;
+            }
+            Ok(())
+        }
+    }
+
+    for (q_ids, t_ids, expected_total) in [
+        // q=[1..=5] (blocks [1..=4],[5]) vs t=[4..=10] (blocks [4..=7],[8..=10]):
+        // 5*7 - 2 self-pairs (4,4) & (5,5) = 33
+        (&ids[0..5], &ids[3..10], 33usize),
+        // q=[1..=4] (1 block) vs t=[1..=8] (blocks [1..=4],[5..=8]):
+        // block 0 has 4*4-4=12, block 1 has 4*4=16 -> total 28
+        (&ids[0..4], &ids[0..8], 28usize),
+    ] {
+        let q_blocks = pack_blocks(q_ids, &specs, blobs_dir.path()).unwrap();
+        let t_blocks = pack_blocks(t_ids, &specs, blobs_dir.path()).unwrap();
+        let mut backend = SupplyProbeBackend {
+            kernel: &kernel,
+            reported_units: Vec::new(),
+            remaining_units: 0,
+            remaining_parallelism: 0,
+            prefix_remaining_units: Vec::new(),
+            prefix_remaining_parallelism: Vec::new(),
+        };
+        let actual = execute_factor_corr_blocks(
+            &mut backend,
+            &eval,
+            &q_blocks,
+            &t_blocks,
+            true,
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert!(!actual.is_empty());
+        assert_eq!(backend.reported_units, vec![expected_total, 0]);
+        let blocks = backend.prefix_remaining_units.len();
+        assert!(blocks >= 2);
+        // Every prefix before the final block must still have positive remaining supply units.
+        for &rem in &backend.prefix_remaining_units[..blocks - 1] {
+            assert!(
+                rem > 0,
+                "supply forecast exhausted prematurely: {:?} (expected_total={expected_total})",
+                backend.prefix_remaining_units
+            );
+        }
+        assert_eq!(backend.prefix_remaining_units[blocks - 1], 0);
+        assert_eq!(backend.prefix_remaining_parallelism[blocks - 1], 0);
+        // CorrSupplyGuard drop must leave forecast completely cleared.
+        assert_eq!(backend.remaining_units, 0);
+        assert_eq!(backend.remaining_parallelism, 0);
     }
 }
