@@ -828,34 +828,45 @@ impl FactorService {
         archive_only_eval: Option<ArchivedEvalBinding>,
     ) -> Result<GruMiningAttemptRecord> {
         let accepted = input.outcome == GruMiningOutcome::Accepted;
-        const CHECK_ACCEPTED: &str =
-            "SELECT 1 FROM factors f JOIN gru_mining_runs r ON r.task_id=?1 WHERE f.id=?2 AND
-             f.expr_hash=?3 AND f.kind='gru' AND (
-                 (r.mining_arena_id IS NOT NULL AND ?4 IS NOT NULL AND EXISTS(
-                     SELECT 1 FROM mining_arena_factors af
-                     JOIN mining_arenas ma ON ma.id=af.arena_id
-                     JOIN factor_evals e_cur ON e_cur.id=af.eval_id
-                     WHERE af.arena_id=r.mining_arena_id AND af.factor_id=f.id
-                       AND af.status='accepted' AND e_cur.ic_horizon=?4
-                       AND e_cur.market=ma.market
-                       AND e_cur.bar_interval=ma.bar_interval
-                       AND e_cur.universe=ma.universe
-                       AND e_cur.benchmark=ma.benchmark
-                       AND e_cur.min_list_days=ma.min_list_days
-                       AND e_cur.neutralize=ma.neutralize
-                       AND e_cur.exec_price=ma.exec_price
-                       AND e_cur.start_date>=ma.start_date
-                       AND e_cur.end_date>=e_cur.start_date
-                       AND e_cur.end_date<=ma.end_date
-                       AND ABS(e_cur.fee_bps - ma.fee_bps) < 1e-9
-                 ))
-                 OR (r.study_id IS NOT NULL AND EXISTS(
-                     SELECT 1 FROM study_factors
-                     WHERE factor_id=f.id AND study_id=r.study_id
-                       AND (status='accepted' OR (status='evaluated' AND f.source='combine' AND r.trials_total=1))
-                 ))
-             )";
-        const CHECK_ACCEPTED_ARCHIVE_ONLY: &str = "SELECT 1
+        const CHECK_ACCEPTED_ARENA: &str = "SELECT e_cur.fee_bps, ma.fee_bps
+             FROM factors f
+             JOIN gru_mining_runs r ON r.task_id = ?1
+             JOIN mining_arenas ma ON ma.id = r.mining_arena_id
+             JOIN mining_arena_factors af
+               ON af.arena_id = r.mining_arena_id AND af.factor_id = f.id
+             JOIN factor_evals e_cur ON e_cur.id = af.eval_id
+             WHERE f.id = ?2
+               AND f.expr_hash = ?3
+               AND f.kind = 'gru'
+               AND af.status = 'accepted'
+               AND e_cur.ic_horizon = ?4
+               AND e_cur.market = ma.market
+               AND e_cur.bar_interval = ma.bar_interval
+               AND e_cur.universe = ma.universe
+               AND e_cur.benchmark = ma.benchmark
+               AND e_cur.min_list_days = ma.min_list_days
+               AND e_cur.neutralize = ma.neutralize
+               AND e_cur.exec_price = ma.exec_price
+               AND e_cur.start_date >= ma.start_date
+               AND e_cur.end_date >= e_cur.start_date
+               AND e_cur.end_date <= ma.end_date
+               AND typeof(e_cur.fee_bps) IN ('integer', 'real')
+               AND typeof(ma.fee_bps) IN ('integer', 'real')
+               AND e_cur.fee_bps >= 0.0
+               AND e_cur.fee_bps < 1e999
+               AND ma.fee_bps >= 0.0
+               AND ma.fee_bps < 1e999
+               AND e_cur.fee_bps = ma.fee_bps";
+        const CHECK_ACCEPTED_STUDY: &str = "SELECT 1
+             FROM factors f
+             JOIN gru_mining_runs r ON r.task_id = ?1
+             JOIN study_factors sf ON sf.factor_id = f.id AND sf.study_id = r.study_id
+             WHERE f.id = ?2
+               AND f.expr_hash = ?3
+               AND f.kind = 'gru'
+               AND (sf.status = 'accepted'
+                    OR (sf.status = 'evaluated' AND f.source = 'combine' AND r.trials_total = 1))";
+        const CHECK_ACCEPTED_ARCHIVE_ONLY: &str = "SELECT e_arch.fee_bps, ma.fee_bps
              FROM factors f
              JOIN gru_mining_runs r ON r.task_id = ?1
              JOIN tasks t ON t.task_id = r.task_id
@@ -882,37 +893,64 @@ impl FactorService {
                AND e_arch.start_date >= ma.start_date
                AND e_arch.end_date >= e_arch.start_date
                AND e_arch.end_date <= ma.end_date
-               AND ABS(e_arch.fee_bps - ma.fee_bps) < 1e-9
+               AND typeof(e_arch.fee_bps) IN ('integer', 'real')
+               AND typeof(ma.fee_bps) IN ('integer', 'real')
+               AND e_arch.fee_bps >= 0.0
+               AND e_arch.fee_bps < 1e999
+               AND ma.fee_bps >= 0.0
+               AND ma.fee_bps < 1e999
+               AND e_arch.fee_bps = ma.fee_bps
                AND strftime('%s', e_arch.evaluated_at) IS NOT NULL
                AND strftime('%s', COALESCE(t.started_at, t.created_at)) IS NOT NULL
                AND CAST(strftime('%s', e_arch.evaluated_at) AS INTEGER)
                    >= CAST(strftime('%s', COALESCE(t.started_at, t.created_at)) AS INTEGER)";
         if accepted {
-            let run_ic_horizon = tx
+            let Some(run_ic_horizon) = tx
                 .query_row(
                     "SELECT config_toml FROM gru_mining_runs WHERE task_id = ?1",
                     [input.run_id],
                     |r| r.get::<_, String>(0),
                 )
                 .optional()?
-                .and_then(|raw| parse_run_ic_horizon(&raw));
+                .and_then(|raw| parse_run_ic_horizon(&raw))
+            else {
+                return Err(InvalidInput("invalid accepted GRU trial".into()));
+            };
             let valid = if let Some(binding) = archive_only_eval {
-                run_ic_horizon == Some(i64::from(binding.ic_horizon))
-                    && tx.prepare(CHECK_ACCEPTED_ARCHIVE_ONLY)?.exists(params![
+                run_ic_horizon == i64::from(binding.ic_horizon)
+                    && tx
+                        .query_row(
+                            CHECK_ACCEPTED_ARCHIVE_ONLY,
+                            params![
+                                input.run_id,
+                                binding.arena_id,
+                                input.factor_id,
+                                input.spec_hash,
+                                binding.eval_id,
+                                i64::from(binding.ic_horizon),
+                            ],
+                            |r| Ok((r.get::<_, f64>(0)?, r.get::<_, f64>(1)?)),
+                        )
+                        .optional()?
+                        .is_some_and(|(actual, expected)| eval::fee_bps_matches(actual, expected))
+            } else {
+                tx.query_row(
+                    CHECK_ACCEPTED_ARENA,
+                    params![
                         input.run_id,
-                        binding.arena_id,
                         input.factor_id,
                         input.spec_hash,
-                        binding.eval_id,
-                        i64::from(binding.ic_horizon),
+                        run_ic_horizon
+                    ],
+                    |r| Ok((r.get::<_, f64>(0)?, r.get::<_, f64>(1)?)),
+                )
+                .optional()?
+                .is_some_and(|(actual, expected)| eval::fee_bps_matches(actual, expected))
+                    || tx.prepare(CHECK_ACCEPTED_STUDY)?.exists(params![
+                        input.run_id,
+                        input.factor_id,
+                        input.spec_hash
                     ])?
-            } else {
-                tx.prepare(CHECK_ACCEPTED)?.exists(params![
-                    input.run_id,
-                    input.factor_id,
-                    input.spec_hash,
-                    run_ic_horizon,
-                ])?
             };
             if !valid {
                 return Err(InvalidInput("invalid accepted GRU trial".into()));

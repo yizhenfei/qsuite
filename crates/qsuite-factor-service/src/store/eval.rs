@@ -1000,7 +1000,7 @@ impl FactorService {
                 report.interval, range.name, range.bar_interval
             )));
         }
-        if !report.fee_bps.is_finite() || f64_bits(report.fee_bps) != f64_bits(range.fee_bps) {
+        if !fee_bps_matches(report.fee_bps, range.fee_bps) {
             return Err(FactorServiceError::InvalidInput(format!(
                 "evaluation fee_bps {} does not match mining arena {:?} contract {}",
                 report.fee_bps, range.name, range.fee_bps
@@ -2021,6 +2021,16 @@ fn global_status_counts(
     }
 }
 
+pub(super) fn fee_bps_matches(actual: f64, expected: f64) -> bool {
+    let actual = qsuite_factor_types::eval::normalize_fee_bps(actual);
+    let expected = qsuite_factor_types::eval::normalize_fee_bps(expected);
+    actual.is_finite()
+        && actual >= 0.0
+        && expected.is_finite()
+        && expected >= 0.0
+        && f64_bits(actual) == f64_bits(expected)
+}
+
 pub(super) fn check_mining_arena_contract(
     range: &MiningArenaRecord,
     c: &qsuite_factor_types::eval::EvalSummaryConfig,
@@ -2038,13 +2048,7 @@ pub(super) fn check_mining_arena_contract(
             range.name, range.bar_interval
         )));
     }
-    let report_fee_bps = qsuite_factor_types::eval::normalize_fee_bps(c.fee_bps);
-    let arena_fee_bps = qsuite_factor_types::eval::normalize_fee_bps(range.fee_bps);
-    if !report_fee_bps.is_finite()
-        || report_fee_bps < 0.0
-        || !arena_fee_bps.is_finite()
-        || f64_bits(report_fee_bps) != f64_bits(arena_fee_bps)
-    {
+    if !fee_bps_matches(c.fee_bps, range.fee_bps) {
         return Err(FactorServiceError::InvalidInput(format!(
             "evaluation fee_bps {} does not match mining arena {:?} contract {}",
             c.fee_bps, range.name, range.fee_bps
