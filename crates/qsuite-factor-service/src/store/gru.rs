@@ -65,6 +65,16 @@ impl FactorService {
             .collect::<rusqlite::Result<_>>()?)
     }
 
+    pub fn accepted_factor_ids_in_arena_in(
+        tx: &Transaction<'_>,
+        arena_id: i64,
+    ) -> Result<Vec<i64>> {
+        let mut stmt = tx.prepare(ACCEPTED_IDS_RANGE)?;
+        Ok(stmt
+            .query_map([arena_id], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
     pub fn accepted_factor_ids_match_in_arena(
         tx: &Transaction<'_>,
         arena_id: i64,

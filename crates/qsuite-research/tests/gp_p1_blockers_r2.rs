@@ -1,0 +1,2664 @@
+#![expect(
+    clippy::float_arithmetic,
+    reason = "synthetic market fixture and correlation assertions use floating-point math"
+)]
+
+use qsuite_core::{
+    Board, DailyBar, Decimal, Exchange, IndexConstituent, MarketDomain, RiskStatus, SecurityId,
+    SecurityInfo, TradeDate, TradeStatus, TradingCalendar,
+};
+use qsuite_data_engine::DataEngine;
+use qsuite_eval::{
+    ComputePool, EvalConfig, EvalConfigExt, EvalContext, ExecPriceMode, FactorEvalReport,
+    FingerprintConfig, NeutralizeMode, SignalHealthSummary, UniverseSpec,
+};
+use qsuite_factor::{FactorSpec, check_factor};
+use qsuite_factor_service::{
+    CreateFactorCmd, CreateGpMiningRunInput, CreateMiningArenaInput, DuplicatePolicy,
+    EvalReportPayload, FactorCreateOrigin, FactorDefinition, FactorService, FactorServiceError,
+    MinedFactorSource, MiningArenaFactorStatus, PreparedRawFingerprint, SaveMinedFactorCmd,
+};
+use qsuite_factor_types::gate::{DedupGateConfig, WindowProbeConfig};
+use qsuite_factor_types::gp::{
+    GpEliteOutcome, GpEvolutionConfig, GpFastMetrics, GpMineConfig, GpSeedConfig, GpSeedMode,
+    GpSeedSource,
+};
+use qsuite_research::gp::{GpRunOutcome, execute_gp_run};
+use qsuite_store::DataStore;
+use qsuite_worker_proto::{
+    CandidateEvaluation, ComputeRequest, ComputeResponse, ContextMeta, CurateScreenBatch,
+    DataEnginePerf, DedupCandidateSpec, EvalBatchPerf, EvalCandidateResult, EvalCandidatesOutput,
+    EvalGpBatchItemResult, EvalGpBatchOutput, ExactDedupBatch, KernelBackend, KernelSession,
+    ProtoError, QualityVerdict, ScreenScope, WireCurationRep, WireFingerprint,
+};
+use std::collections::BTreeMap;
+use std::io;
+use std::path::Path;
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, AtomicUsize, Ordering},
+};
+use tempfile::tempdir;
+
+fn date(s: &str) -> TradeDate {
+    s.parse().unwrap()
+}
+
+struct MarketFixture {
+    _dir: tempfile::TempDir,
+    data: DataEngine,
+    days: Vec<TradeDate>,
+    index: SecurityId,
+}
+
+/// Deterministic 36-stock, 532-day `000300.SH` market fixture (seed 28142) where 2 constituents
+/// exit at indices 88 and 132 so evaluation starting at index 270 produces 34 columns for
+/// `warmup_days <= 137` and 36 columns for `warmup_days >= 182` under the SAME `fp_config_hash`.
+fn seed_index_market_28142() -> MarketFixture {
+    let dir = tempdir().unwrap();
+    let store = DataStore::new(dir.path());
+    let mut days = Vec::with_capacity(532);
+    let mut cur = chrono::NaiveDate::from_ymd_opt(2022, 1, 3).unwrap();
+    while days.len() < 532 {
+        let td: TradeDate = cur.format("%Y-%m-%d").to_string().parse().unwrap();
+        days.push(td);
+        cur += chrono::Duration::days(1);
+    }
+
+    let listed = date("2020-01-01");
+    let index = SecurityId::new("000300", Exchange::Sse).unwrap();
+    let mut securities = vec![SecurityInfo::index(index, "HS300", listed, None).unwrap()];
+    let mut constituents = Vec::new();
+    let mut bars_by_year: BTreeMap<i32, Vec<DailyBar>> = BTreeMap::new();
+
+    let mut rng_state: u64 = 28142;
+    let mut next_u64 = || {
+        rng_state = rng_state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        rng_state
+    };
+
+    for i in 0..36u32 {
+        let id: SecurityId = format!("6000{i:02}.SH").parse().unwrap();
+        securities.push(SecurityInfo::stock(id, Board::Main, "Stock", listed, None).unwrap());
+        let out_date = match i {
+            0 => Some(days[88]),
+            1 => Some(days[132]),
+            _ => None,
+        };
+        constituents.push(IndexConstituent::new(index, id, days[0], out_date).unwrap());
+
+        let base_price = 10_000_i64 + i64::from(i) * 350;
+        let slope = 2 + i64::from(i % 7);
+        let mut prev = base_price;
+        for (t, &trade_date) in days.iter().enumerate() {
+            let noise = ((next_u64() >> 33) % 21) as i64 - 10;
+            let close = (base_price + (t as i64) * slope + noise).max(100);
+            let vol = 10_000 + (((next_u64() >> 33) % 5_000) as i64) * (i64::from(i % 5) + 1);
+            let year = trade_date.to_string()[..4].parse::<i32>().unwrap();
+            bars_by_year.entry(year).or_default().push(DailyBar {
+                security_id: id,
+                trade_date,
+                open: Decimal::from(close),
+                high: Decimal::from(close + 15),
+                low: Decimal::from((close - 15).max(50)),
+                close: Decimal::from(close),
+                pre_close: Decimal::from(prev),
+                volume: vol,
+                amount: Decimal::from(vol * close),
+                has_price_limit: false,
+                limit_up: Decimal::ZERO,
+                limit_down: Decimal::ZERO,
+                trade_status: TradeStatus::Trading,
+                risk_status: RiskStatus::Normal,
+            });
+            prev = close;
+        }
+    }
+
+    let mut cal = vec![date("1990-12-19")];
+    cal.extend(days.iter().copied());
+    store
+        .publish_trading_calendar(&TradingCalendar::new(cal).unwrap())
+        .unwrap();
+    store.publish_security_info(&securities).unwrap();
+    store.publish_index_constituent(&constituents).unwrap();
+    store
+        .publish_market_tables(&[], &bars_by_year, true)
+        .unwrap();
+    MarketFixture {
+        _dir: dir,
+        data: DataEngine::new(store),
+        days,
+        index,
+    }
+}
+
+fn build_eval(days: &[TradeDate], index: SecurityId) -> EvalConfig {
+    let mut eval = EvalConfig::new(days[270]);
+    eval.end = Some(*days.last().unwrap());
+    eval.universe = UniverseSpec::Index(index);
+    eval.benchmark = Some(index);
+    eval.neutralize = Some(NeutralizeMode::None);
+    eval.exec_price = ExecPriceMode::Open;
+    eval.min_list_days = 0;
+    eval
+}
+
+/// Evaluates `expr_toml` on the real `DataEngine` at `warmup_days` and persists it as an Accepted
+/// LLM factor (with real compressed fingerprint blob) in `arena_id`.
+type EngineHook<'a> = Box<dyn FnMut(&mut DataEngine) + 'a>;
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "test fixture helper seeding a real evaluated LLM factor into SQLite"
+)]
+fn accept_real_llm_factor(
+    svc: &FactorService,
+    arena_id: i64,
+    blobs_dir: &Path,
+    data: &mut DataEngine,
+    eval: &EvalConfig,
+    fp_cfg: &FingerprintConfig,
+    name: &str,
+    expr_toml: &str,
+    warmup_days: usize,
+) -> (i64, usize) {
+    let checked = qsuite_factor::compile_expr(MarketDomain::CnA, expr_toml).unwrap();
+    let spec = FactorSpec::parse_toml(expr_toml).unwrap();
+    let fields = qsuite_factor::FieldSet::from_factor(&spec).unwrap();
+    let view = data
+        .prepare_shared(&eval.data_request(warmup_days, fields).unwrap())
+        .unwrap();
+    let ctx = EvalContext(&view);
+    let (report, signal) = ctx.evaluate_with_signal(&spec, eval).unwrap();
+    let (_panel, fp) = ctx
+        .dedup_panel_and_fingerprint(&signal, checked.warmup_days, eval, fp_cfg)
+        .unwrap();
+    let sec_count = fp.security_count;
+    let sha = FactorService::prepare_fingerprint_blob_in(blobs_dir, &fp).unwrap();
+    let neut = fp.neutralize.to_string();
+    let prepared_fp = PreparedRawFingerprint {
+        factor_id: 0,
+        fp_config_hash: fp.fp_config_hash.as_str(),
+        data_latest_date: &fp.data_latest_date.to_string(),
+        start_date: &fp.start_date.to_string(),
+        end_date: &fp.end_date.to_string(),
+        universe: &fp.universe,
+        neutralize: &neut,
+        sample_days: fp.sample_days,
+        security_count: fp.security_count,
+        coverage_ratio: fp.coverage_ratio,
+        blob_sha256: &sha,
+    };
+    let fid = svc
+        .write_tx(|tx| {
+            let saved = FactorService::save_mined_factor_in(
+                tx,
+                SaveMinedFactorCmd {
+                    arena_id,
+                    job_id: None,
+                    factor: CreateFactorCmd {
+                        market: MarketDomain::CnA,
+                        name: Some(name),
+                        description: None,
+                        definition: FactorDefinition::Expr {
+                            checked: &checked,
+                            parents: &[],
+                        },
+                        origin: FactorCreateOrigin::Mined {
+                            source: MinedFactorSource::Llm,
+                            source_model: Some("llm-test"),
+                            arena_id,
+                        },
+                        on_duplicate: DuplicatePolicy::ReuseOriented,
+                    },
+                    eval: EvalReportPayload::CrossSectional(&report),
+                    fingerprint: Some(&prepared_fp),
+                    status: MiningArenaFactorStatus::Accepted,
+                    status_note: None,
+                },
+            )?;
+            Ok(saved.factor.id)
+        })
+        .unwrap();
+    (fid, sec_count)
+}
+
+/// Real-kernel GP backend that delegates `CurateScreen` and `ExactDedup` to a real
+/// `KernelSession`, while overriding `EvalCandidates` to evaluate controlled expressions on the
+/// real `DataEngine` with passing Gate-1 verdicts so GP always reaches Gate-2 & commit deterministically.
+struct RealDedupGpBackend<'a, 'b> {
+    session: &'a mut KernelSession<'b>,
+    eval: EvalConfig,
+    fp_cfg: FingerprintConfig,
+    /// Controlled expressions assigned to Gate-1 candidates by `item.key_id`.
+    override_exprs: Vec<String>,
+    /// When true, evaluate each Gate-1 candidate at its own AST warmup (producing mixed 34/36-col
+    /// fingerprints within the same `gate1_passed` batch on index universes).
+    per_candidate_warmup: bool,
+    /// Optional hook invoked right after first `EvalGpBatch` (simulates concurrent admission during evolution).
+    on_after_first_evo: Option<EngineHook<'a>>,
+    /// Optional hook invoked right after first Gate-2 `CurateScreen` (simulates concurrent admission before commit).
+    on_after_first_screen: Option<EngineHook<'a>>,
+    /// Optional hook invoked right after initial `ExactDedup` succeeds (simulates concurrent admission before commit).
+    on_after_first_exact: Option<EngineHook<'a>>,
+    /// Optional error injection on `ExactDedup`.
+    exact_error_mode: ExactErrorMode,
+    evo_calls: usize,
+    screen_calls: usize,
+    exact_calls: usize,
+    exact_warmups: Vec<usize>,
+    seq: AtomicUsize,
+}
+
+#[derive(Clone)]
+enum ExactErrorMode {
+    None,
+    AlwaysBrokenPipe,
+    AlwaysResourceLimitExceeded,
+    AlwaysEvalDataError,
+    AlwaysInvalidOther,
+    AlwaysCancelled,
+    FailCandidatePos(usize),
+    FailCandidatePosFactorTypeError(usize),
+    FailCandidatePosEvalInvalidConfig(usize),
+    FailCandidatePosCandidateHash(usize),
+}
+
+impl RealDedupGpBackend<'_, '_> {
+    fn eval_real_candidate(
+        &mut self,
+        expr_toml: &str,
+        warmup_days: usize,
+        blobs: &mut Vec<u8>,
+    ) -> (FactorEvalReport, WireFingerprint, ContextMeta) {
+        let spec = FactorSpec::parse_toml(expr_toml).unwrap();
+        let checked = check_factor(&spec).unwrap();
+        let eff_w = warmup_days.max(checked.warmup_days);
+        let fields = qsuite_factor::FieldSet::from_factor(&spec).unwrap();
+        let view = self
+            .session
+            .data
+            .prepare_shared(&self.eval.data_request(eff_w, fields).unwrap())
+            .unwrap();
+        let ctx = EvalContext(&view);
+        let (report, signal) = ctx.evaluate_with_signal(&spec, &self.eval).unwrap();
+        let (_panel, fp) = ctx
+            .dedup_panel_and_fingerprint(&signal, checked.warmup_days, &self.eval, &self.fp_cfg)
+            .unwrap();
+        let wire = WireFingerprint::attach(fp, blobs).unwrap();
+        let meta = ContextMeta {
+            warmup_days: view.max_warmup_days,
+            panel_scope: ctx.panel_cache_scope(&self.eval),
+            fp_config_hash: ctx.fingerprint_config_hash(&self.eval, &self.fp_cfg),
+            expected_dims: ctx.fingerprint_dimensions(&self.fp_cfg),
+        };
+        (report, wire, meta)
+    }
+}
+
+impl KernelBackend for RealDedupGpBackend<'_, '_> {
+    fn execute_request(
+        &mut self,
+        req: ComputeRequest,
+        stop: &AtomicBool,
+    ) -> Result<ComputeResponse, ProtoError> {
+        match req {
+            ComputeRequest::EvalGpBatch(batch) => {
+                self.evo_calls += 1;
+                let mut blobs = Vec::new();
+                let mut meta = ContextMeta {
+                    warmup_days: batch.warmup_days,
+                    fp_config_hash: "unused".into(),
+                    panel_scope: "unused".into(),
+                    expected_dims: (0, 0),
+                };
+                let mut evo_wire = None;
+                if !batch.items.is_empty() {
+                    let (_, wire, m) = self.eval_real_candidate(
+                        "[steps]\noutput = 'cs_rank(ts_mean(close, 20))'",
+                        batch.warmup_days,
+                        &mut blobs,
+                    );
+                    meta = m;
+                    if batch.fp.is_some() {
+                        evo_wire = Some(wire);
+                    }
+                }
+                let items = batch
+                    .items
+                    .into_iter()
+                    .map(|item| {
+                        let k = self.seq.fetch_add(1, Ordering::Relaxed);
+                        let is_selected = item.key_id < self.override_exprs.len();
+                        EvalGpBatchItemResult {
+                            key_id: item.key_id,
+                            metrics: Ok(GpFastMetrics {
+                                coverage_ratio: 0.95,
+                                max_tie_ratio: 0.02,
+                                ic_periods: 180,
+                                rank_ic_mean: Some(0.05),
+                                rank_ic_std: Some(0.05),
+                                rank_ic_ann_ir: Some(if is_selected {
+                                    3.0 - item.key_id as f64 * 0.1
+                                } else {
+                                    1.0 + (k % 5) as f64 * 0.05
+                                }),
+                                pos_subperiod_ratio: 0.80,
+                                rank_autocorr_1d: Some(0.80),
+                                viable: true,
+                            }),
+                            fingerprint: evo_wire.clone(),
+                        }
+                    })
+                    .collect();
+                if self.evo_calls == 1
+                    && let Some(mut hook) = self.on_after_first_evo.take()
+                {
+                    hook(self.session.data);
+                }
+                Ok(ComputeResponse::GpBatchEvaluated(EvalGpBatchOutput {
+                    meta,
+                    items,
+                    perf: DataEnginePerf::default(),
+                    batch: EvalBatchPerf::default(),
+                    blobs,
+                }))
+            }
+            ComputeRequest::EvalCandidates(batch) => {
+                let mut blobs = Vec::new();
+                let mut last_meta = None;
+                let mut items = Vec::with_capacity(batch.items.len());
+                let max_cand_w = self
+                    .override_exprs
+                    .iter()
+                    .map(|e| {
+                        check_factor(&FactorSpec::parse_toml(e).unwrap())
+                            .unwrap()
+                            .warmup_days
+                    })
+                    .max()
+                    .unwrap_or(batch.warmup_days);
+                for item in batch.items {
+                    if item.key_id < self.override_exprs.len() {
+                        let expr_toml = self.override_exprs[item.key_id].clone();
+                        let cand_w = if self.per_candidate_warmup {
+                            check_factor(&FactorSpec::parse_toml(&expr_toml).unwrap())
+                                .unwrap()
+                                .warmup_days
+                        } else {
+                            max_cand_w
+                        };
+                        let (report, wire, meta) =
+                            self.eval_real_candidate(&expr_toml, cand_w, &mut blobs);
+                        last_meta = Some(meta);
+                        items.push(EvalCandidateResult {
+                            key_id: item.key_id,
+                            expr_toml,
+                            unflipped_toml: None,
+                            raw_rank_ic_mean: Some(0.05),
+                            evaluation: Ok(Some(CandidateEvaluation {
+                                report,
+                                verdict: QualityVerdict {
+                                    passed: true,
+                                    coverage_ratio: 0.95,
+                                    positive_period_ratio: 0.85,
+                                    max_single_period_share: 0.25,
+                                    failures: Vec::new(),
+                                },
+                                health: SignalHealthSummary {
+                                    valid_days: 200,
+                                    coverage_ratio: 0.95,
+                                    max_tie_ratio: 0.02,
+                                    rank_autocorr_1d: Some(0.80),
+                                    max_pos_rank_ic: 0.06,
+                                    max_pos_rank_ic_t_stat: 4.0,
+                                    max_abs_rank_ic: 0.06,
+                                    max_abs_rank_ic_t_stat: 4.0,
+                                },
+                                universe_avg: 34.0,
+                                fingerprint: Some(wire),
+                            })),
+                        });
+                    } else {
+                        items.push(EvalCandidateResult {
+                            key_id: item.key_id,
+                            expr_toml: item.expr_toml,
+                            unflipped_toml: None,
+                            raw_rank_ic_mean: Some(0.0),
+                            evaluation: Ok(None),
+                        });
+                    }
+                }
+                Ok(ComputeResponse::CandidatesEvaluated(EvalCandidatesOutput {
+                    meta: last_meta.expect("at least one overridden candidate"),
+                    items,
+                    perf: DataEnginePerf::default(),
+                    batch: EvalBatchPerf::default(),
+                    memory: None,
+                    blobs,
+                }))
+            }
+            ComputeRequest::CurateScreen(batch) => {
+                self.screen_calls += 1;
+                let res = self
+                    .session
+                    .execute(ComputeRequest::CurateScreen(batch), stop)?;
+                if self.screen_calls == 1
+                    && let Some(mut hook) = self.on_after_first_screen.take()
+                {
+                    hook(self.session.data);
+                }
+                Ok(res)
+            }
+            ComputeRequest::ExactDedup(batch) => {
+                self.exact_calls += 1;
+                self.exact_warmups.push(batch.warmup_days);
+                match &self.exact_error_mode {
+                    ExactErrorMode::None => {}
+                    ExactErrorMode::AlwaysBrokenPipe => {
+                        return Err(ProtoError::Io(io::Error::new(
+                            io::ErrorKind::BrokenPipe,
+                            "injected worker broken pipe",
+                        )));
+                    }
+                    ExactErrorMode::AlwaysResourceLimitExceeded => {
+                        return Err(ProtoError::ResourceLimitExceeded(
+                            "injected worker memory limit exceeded".into(),
+                        ));
+                    }
+                    ExactErrorMode::AlwaysEvalDataError => {
+                        return Err(ProtoError::Eval(qsuite_eval::EvalError::DataError(
+                            "injected missing parquet partition".into(),
+                        )));
+                    }
+                    ExactErrorMode::AlwaysInvalidOther => {
+                        return Err(ProtoError::Invalid("unexpected backend frame"));
+                    }
+                    ExactErrorMode::AlwaysCancelled => {
+                        return Err(ProtoError::Cancelled);
+                    }
+                    ExactErrorMode::FailCandidatePos(bad_pos) => {
+                        if batch.candidates.iter().any(|c| c.candidate_pos == *bad_pos) {
+                            return Err(ProtoError::Config(format!("bad candidate pos {bad_pos}")));
+                        }
+                    }
+                    ExactErrorMode::FailCandidatePosFactorTypeError(bad_pos) => {
+                        if batch.candidates.iter().any(|c| c.candidate_pos == *bad_pos) {
+                            return Err(ProtoError::Factor(
+                                qsuite_factor::FactorError::TypeError {
+                                    step: "output".into(),
+                                    offset: 0,
+                                    message: "window n < m".into(),
+                                },
+                            ));
+                        }
+                    }
+                    ExactErrorMode::FailCandidatePosEvalInvalidConfig(bad_pos) => {
+                        if batch.candidates.iter().any(|c| c.candidate_pos == *bad_pos) {
+                            return Err(ProtoError::Eval(qsuite_eval::EvalError::InvalidConfig(
+                                "injected candidate eval config error".into(),
+                            )));
+                        }
+                    }
+                    ExactErrorMode::FailCandidatePosCandidateHash(bad_pos) => {
+                        if batch.candidates.iter().any(|c| c.candidate_pos == *bad_pos) {
+                            return Err(ProtoError::Invalid("candidate hash"));
+                        }
+                    }
+                }
+                let res = self
+                    .session
+                    .execute(ComputeRequest::ExactDedup(batch), stop)?;
+                if self.exact_calls == 1
+                    && let Some(mut hook) = self.on_after_first_exact.take()
+                {
+                    hook(self.session.data);
+                }
+                Ok(res)
+            }
+            other => self.session.execute(other, stop),
+        }
+    }
+}
+
+fn base_gp_config(max_abs_rank_corr: f64, max_accepted: usize) -> GpMineConfig {
+    let mut cfg = GpMineConfig {
+        name: "gp_p1_r2".into(),
+        seed: GpSeedConfig {
+            mode: GpSeedMode::Random,
+            source: GpSeedSource::ArenaAccepted,
+            seed_factor_ids: Vec::new(),
+            seed_ratio: 0.0,
+            building_block_prob: 0.0,
+        },
+        evolution: GpEvolutionConfig {
+            population_size: 10,
+            generations: 1,
+            rng_seed: 28142,
+            elitism_count: 2,
+            tournament_size: 2,
+            max_accepted,
+            ..Default::default()
+        },
+        window_probe: WindowProbeConfig {
+            enabled: false,
+            ..WindowProbeConfig::default_gp()
+        },
+        dedup_gate: DedupGateConfig {
+            max_abs_rank_corr,
+            coarse_margin: 0.15,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    cfg.space.window_grid = vec![5, 10, 20];
+    cfg.split.min_val_icir = 0.0;
+    cfg.split.min_val_icir_ratio = 0.0;
+    cfg
+}
+
+/// P1 Blocker ①:
+/// 1) Concurrent LLM admission (`ts_mean(close, 250)`) AFTER GP starts evolution and BEFORE
+///    `EvalCandidates` MUST be caught by refreshed Gate-2 snapshot + real `ExactDedup` (warmup >= 250d).
+/// 2) Concurrent LLM admission AFTER initial `ExactDedup` and BEFORE final `write_tx` commit MUST
+///    be caught by commit-time delta re-check + real `ExactDedup`.
+/// 3) Only 1 factor per duplicate signal remains accepted in the arena; orthogonal GP factor commits.
+#[test]
+fn gp_concurrent_llm_admission_during_evolution_and_pre_commit_are_both_intercepted() {
+    let mut mkt = seed_index_market_28142();
+    let eval = build_eval(&mkt.days, mkt.index);
+    let fp_cfg = FingerprintConfig {
+        sample_days: 60,
+        ..FingerprintConfig::default()
+    };
+    let db_dir = tempdir().unwrap();
+    let svc = FactorService::open_pool_default(db_dir.path().join("qsuite.db")).unwrap();
+    let blobs_dir = svc.blobs_dir();
+    let arena = svc
+        .create_mining_arena(CreateMiningArenaInput {
+            market: "cn_a",
+            bar_interval: "1d",
+            fee_bps: 0.0,
+            name: "gp-concurrent-arena",
+            description: "",
+            universe: "000300.SH",
+            benchmark: "000300.SH",
+            min_list_days: 0,
+            neutralize: "none",
+            exec_price: "open",
+            start_date: &mkt.days[270].to_string(),
+            end_date: &mkt.days.last().unwrap().to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+
+    // Arena starts EMPTY before GP starts!
+    assert!(
+        svc.accepted_factor_ids_in_arena(arena.id)
+            .unwrap()
+            .is_empty()
+    );
+
+    let cfg = base_gp_config(0.91, 5);
+    let run = svc
+        .create_gp_mining_run(CreateGpMiningRunInput {
+            mining_arena_id: arena.id,
+            name: "gp_concurrent_dedup",
+            config: &cfg,
+            submitted_by: None,
+        })
+        .unwrap();
+
+    let llm_evo_id = Arc::new(Mutex::new(None::<i64>));
+    let llm_commit_id = Arc::new(Mutex::new(None::<i64>));
+    let llm_evo_id_c = llm_evo_id.clone();
+    let llm_commit_id_c = llm_commit_id.clone();
+
+    let svc_evo = svc.clone();
+    let blobs_evo = blobs_dir.clone();
+    let eval_evo = eval.clone();
+    let fp_evo = fp_cfg.clone();
+
+    let svc_commit = svc.clone();
+    let blobs_commit = blobs_dir.clone();
+    let eval_commit = eval.clone();
+    let fp_commit = fp_cfg.clone();
+
+    let pool = ComputePool::new(2);
+    let stop = AtomicBool::new(false);
+    let pause = AtomicBool::new(false);
+
+    let (outcome, exact_calls, exact_warmups) =
+        KernelSession::with_local_cache(&mut mkt.data, &pool, |session| {
+            let mut backend = RealDedupGpBackend {
+                session,
+                eval: eval.clone(),
+                fp_cfg: fp_cfg.clone(),
+                override_exprs: vec![
+                    // Candidate 0: ~0.999 correlated with concurrently-inserted `ts_mean(close, 250)`.
+                    "[steps]\noutput = 'cs_rank(ts_mean(close, 20))'".into(),
+                    // Candidate 1: ~0.999 correlated with pre-commit delta `ts_mean(volume, 200)`.
+                    "[steps]\noutput = 'cs_rank(ts_mean(volume, 20))'".into(),
+                    // Candidate 2: genuinely orthogonal signal (`ts_ret(close, 5)`).
+                    "[steps]\noutput = 'cs_rank(ts_ret(close, 5))'".into(),
+                ],
+                per_candidate_warmup: false,
+                on_after_first_evo: Some(Box::new(move |data| {
+                    let (fid, cols) = accept_real_llm_factor(
+                        &svc_evo,
+                        arena.id,
+                        &blobs_evo,
+                        data,
+                        &eval_evo,
+                        &fp_evo,
+                        "concurrent_llm_close_250",
+                        "[steps]\noutput = 'ts_mean(close, 250)'",
+                        250,
+                    );
+                    assert_eq!(cols, 36, "250d warmup on 000300.SH must have 36 columns");
+                    *llm_evo_id_c.lock().unwrap() = Some(fid);
+                })),
+                on_after_first_screen: None,
+                on_after_first_exact: Some(Box::new(move |data| {
+                    let (fid, cols) = accept_real_llm_factor(
+                        &svc_commit,
+                        arena.id,
+                        &blobs_commit,
+                        data,
+                        &eval_commit,
+                        &fp_commit,
+                        "concurrent_llm_vol_200",
+                        "[steps]\noutput = 'ts_mean(volume, 20)'",
+                        200,
+                    );
+                    assert_eq!(cols, 36, "200d warmup on 000300.SH must have 36 columns");
+                    *llm_commit_id_c.lock().unwrap() = Some(fid);
+                })),
+                exact_error_mode: ExactErrorMode::None,
+                evo_calls: 0,
+                screen_calls: 0,
+                exact_calls: 0,
+                exact_warmups: Vec::new(),
+                seq: AtomicUsize::new(0),
+            };
+            let res = execute_gp_run(
+                &svc,
+                run.task_id,
+                &mut backend,
+                &blobs_dir,
+                None,
+                &stop,
+                &pause,
+                |_| Ok(()),
+                None,
+            )
+            .unwrap();
+            (res, backend.exact_calls, backend.exact_warmups)
+        });
+
+    assert_eq!(outcome, GpRunOutcome::Completed);
+    assert!(
+        exact_calls >= 2,
+        "expected ExactDedup to run for both Gate-2 and pre-commit delta recheck, got {exact_calls}"
+    );
+    assert!(
+        exact_warmups.iter().any(|&w| w >= 250),
+        "ExactDedup warmup must dynamically adapt to >= 250d: {exact_warmups:?}"
+    );
+
+    let detail = svc
+        .get_gp_mining_run_detail(run.task_id, Some(arena.id))
+        .unwrap();
+    let elite0 = detail.elites.iter().find(|e| e.elite_index == 0).unwrap();
+    let elite1 = detail.elites.iter().find(|e| e.elite_index == 1).unwrap();
+    let elite2 = detail.elites.iter().find(|e| e.elite_index == 2).unwrap();
+    assert_eq!(
+        elite0.outcome,
+        GpEliteOutcome::Gate2Dup,
+        "candidate 0 must be intercepted as Gate2Dup against concurrent evolution-time 250d LLM factor: {elite0:?}"
+    );
+    assert_eq!(
+        elite1.outcome,
+        GpEliteOutcome::Gate2Dup,
+        "candidate 1 must be intercepted as Gate2Dup against concurrent pre-commit delta LLM factor: {elite1:?}"
+    );
+    assert_eq!(
+        elite2.outcome,
+        GpEliteOutcome::Accepted,
+        "orthogonal candidate 2 must be accepted: {elite2:?}"
+    );
+
+    // Arena must contain ONLY the 2 concurrent LLM factors + 1 orthogonal GP factor (3 total, no dup!).
+    let final_accepted = svc.accepted_factor_ids_in_arena(arena.id).unwrap();
+    assert_eq!(
+        final_accepted.len(),
+        3,
+        "final accepted IDs: {final_accepted:?}"
+    );
+    assert!(final_accepted.contains(&llm_evo_id.lock().unwrap().unwrap()));
+    assert!(final_accepted.contains(&llm_commit_id.lock().unwrap().unwrap()));
+}
+
+/// P1 Blocker ②:
+/// 1) Verifies `dedup.rs:714-720` strict dimension check is STILL enforced when `CurateScreen`
+///    receives mismatched 34-col vs 36-col fingerprints directly.
+/// 2) Minimal repro: 1 accepted 250d historical factor (36 cols) + 1 20d GP candidate (34 cols).
+/// 3) Full mixed-history repro: 110d (34 cols), 111d (34 cols), 200d (36 cols), 250d (36 cols)
+///    all sharing the SAME `fp_config_hash` on `000300.SH`, verifying zero crash and bit-exact
+///    correlation match against the full-warmup baseline.
+#[test]
+fn gp_index_constituent_exit_34_vs_36_cols_minimal_and_mixed_history_match_full_warmup_baseline() {
+    let mut mkt = seed_index_market_28142();
+    let eval = build_eval(&mkt.days, mkt.index);
+    let fp_cfg = FingerprintConfig {
+        sample_days: 60,
+        ..FingerprintConfig::default()
+    };
+    let pool = ComputePool::new(2);
+    let stop = AtomicBool::new(false);
+    let pause = AtomicBool::new(false);
+
+    let cand_20d = "[steps]\noutput = 'cs_rank(ts_mean(close, 20))'";
+    let hist_250d = "[steps]\noutput = 'ts_mean(close, 250)'";
+
+    // Step 0: Verify dedup.rs:714-720 strict check is preserved (34-col vs 36-col direct CurateScreen MUST fail).
+    let baseline_corr: f64 = KernelSession::with_local_cache(&mut mkt.data, &pool, |session| {
+        let mut blobs = Vec::new();
+        let make_wire = |data: &mut DataEngine, expr: &str, w: usize, b: &mut Vec<u8>| {
+            let spec = FactorSpec::parse_toml(expr).unwrap();
+            let checked = check_factor(&spec).unwrap();
+            let fields = qsuite_factor::FieldSet::from_factor(&spec).unwrap();
+            let view = data
+                .prepare_shared(&eval.data_request(w, fields).unwrap())
+                .unwrap();
+            let ctx = EvalContext(&view);
+            let (_, sig) = ctx.evaluate_with_signal(&spec, &eval).unwrap();
+            let (_, fp) = ctx
+                .dedup_panel_and_fingerprint(&sig, checked.warmup_days, &eval, &fp_cfg)
+                .unwrap();
+            let scope = ctx.panel_cache_scope(&eval);
+            let wire = WireFingerprint::attach(fp, b).unwrap();
+            (wire, scope, checked.expr_hash)
+        };
+        let (w34, scope, cand_hash) = make_wire(session.data, cand_20d, 20, &mut blobs);
+        let (w36, _, _) = make_wire(session.data, hist_250d, 250, &mut blobs);
+        assert_eq!(w34.security_count, 34);
+        assert_eq!(w36.security_count, 36);
+        assert_eq!(w34.fp_config_hash, w36.fp_config_hash);
+
+        let direct_err = session
+            .execute(
+                ComputeRequest::CurateScreen(CurateScreenBatch {
+                    bucket_key: None,
+                    include_intra_candidates: false,
+                    signed: false,
+                    scope: ScreenScope::Frame,
+                    fp_config_hash: w34.fp_config_hash.clone(),
+                    threshold: 0.70,
+                    fp: fp_cfg.clone(),
+                    base_revision: 0,
+                    new_revision: 0,
+                    representative_count: 1,
+                    added_reps: vec![WireCurationRep {
+                        factor_id: 1,
+                        fingerprint: w36,
+                    }],
+                    removed_rep_ids: Vec::new(),
+                    candidates: vec![WireCurationRep {
+                        factor_id: -1,
+                        fingerprint: w34,
+                    }],
+                    blobs,
+                }),
+                &stop,
+            )
+            .expect_err("dedup.rs:714-720 strict dimension check must remain enforced");
+        assert!(
+            direct_err
+                .to_string()
+                .contains("dimensions or data length do not match"),
+            "unexpected error: {direct_err}"
+        );
+
+        // Compute full-warmup 250d baseline exact correlation for bit-exact comparison.
+        let ComputeResponse::DedupCompleted(base_out) = session
+            .execute(
+                ComputeRequest::ExactDedup(ExactDedupBatch {
+                    eval: eval.clone(),
+                    fp: fp_cfg.clone(),
+                    dedup_gate: DedupGateConfig {
+                        max_abs_rank_corr: 0.0,
+                        allow_replace: false,
+                        ..Default::default()
+                    },
+                    warmup_days: 250,
+                    panel_scope: scope,
+                    candidates: vec![DedupCandidateSpec {
+                        candidate_pos: 0,
+                        expr_toml: cand_20d.into(),
+                        expr_hash: cand_hash,
+                        historical_suspect_ids: vec![1],
+                    }],
+                    historical_factors: vec![(1, hist_250d.into())],
+                    intra_round_pairs: Vec::new(),
+                }),
+                &stop,
+            )
+            .unwrap()
+        else {
+            panic!("expected DedupCompleted");
+        };
+        base_out.historical_conflicts_by_pos[&0][0].1
+    });
+    assert!(
+        baseline_corr > 0.91,
+        "expected high baseline corr: {baseline_corr}"
+    );
+
+    // Step 1: Minimal repro (1 accepted 250d 36-col factor + 1 20d 34-col GP candidate).
+    let db_min = tempdir().unwrap();
+    let svc_min = FactorService::open_pool_default(db_min.path().join("qsuite.db")).unwrap();
+    let blobs_min = svc_min.blobs_dir();
+    let arena_min = svc_min
+        .create_mining_arena(CreateMiningArenaInput {
+            market: "cn_a",
+            bar_interval: "1d",
+            fee_bps: 0.0,
+            name: "gp-index-minimal",
+            description: "",
+            universe: "000300.SH",
+            benchmark: "000300.SH",
+            min_list_days: 0,
+            neutralize: "none",
+            exec_price: "open",
+            start_date: &mkt.days[270].to_string(),
+            end_date: &mkt.days.last().unwrap().to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+    let (_fid_min, cols_min) = accept_real_llm_factor(
+        &svc_min,
+        arena_min.id,
+        &blobs_min,
+        &mut mkt.data,
+        &eval,
+        &fp_cfg,
+        "hist_250_min",
+        hist_250d,
+        250,
+    );
+    assert_eq!(cols_min, 36);
+
+    let cfg_min = base_gp_config(0.91, 5);
+    let run_min = svc_min
+        .create_gp_mining_run(CreateGpMiningRunInput {
+            mining_arena_id: arena_min.id,
+            name: "gp_minimal_34_vs_36",
+            config: &cfg_min,
+            submitted_by: None,
+        })
+        .unwrap();
+    let out_min = KernelSession::with_local_cache(&mut mkt.data, &pool, |session| {
+        let mut backend = RealDedupGpBackend {
+            session,
+            eval: eval.clone(),
+            fp_cfg: fp_cfg.clone(),
+            override_exprs: vec![cand_20d.into()],
+            per_candidate_warmup: false,
+            on_after_first_evo: None,
+            on_after_first_screen: None,
+            on_after_first_exact: None,
+            exact_error_mode: ExactErrorMode::None,
+            evo_calls: 0,
+            screen_calls: 0,
+            exact_calls: 0,
+            exact_warmups: Vec::new(),
+            seq: AtomicUsize::new(0),
+        };
+        let res = execute_gp_run(
+            &svc_min,
+            run_min.task_id,
+            &mut backend,
+            &blobs_min,
+            None,
+            &stop,
+            &pause,
+            |_| Ok(()),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            backend.screen_calls, 0,
+            "mismatched 36-col rep bypasses CurateScreen"
+        );
+        assert_eq!(
+            backend.exact_calls, 1,
+            "mismatched 36-col rep routes straight to ExactDedup"
+        );
+        assert!(backend.exact_warmups[0] >= 250);
+        res
+    });
+    assert_eq!(out_min, GpRunOutcome::Completed);
+    let detail_min = svc_min
+        .get_gp_mining_run_detail(run_min.task_id, Some(arena_min.id))
+        .unwrap();
+    let e0 = detail_min
+        .elites
+        .iter()
+        .find(|e| e.elite_index == 0)
+        .unwrap();
+    assert_eq!(e0.outcome, GpEliteOutcome::Gate2Dup);
+    let diag_min: serde_json::Value = serde_json::from_str(&e0.diagnostic_json).unwrap();
+    let got_corr = diag_min["historical_conflict"]["abs_corr"]
+        .as_f64()
+        .unwrap();
+    assert_eq!(
+        got_corr.to_bits(),
+        baseline_corr.to_bits(),
+        "ExactDedup 34->36 recompute must match full-250d baseline bit-for-bit ({got_corr} vs {baseline_corr})"
+    );
+
+    // Step 2: Mixed history (110d=34 cols, 111d=34 cols, 200d=36 cols, 250d=36 cols) + 2 candidates.
+    let db_mix = tempdir().unwrap();
+    let svc_mix = FactorService::open_pool_default(db_mix.path().join("qsuite.db")).unwrap();
+    let blobs_mix = svc_mix.blobs_dir();
+    let arena_mix = svc_mix
+        .create_mining_arena(CreateMiningArenaInput {
+            market: "cn_a",
+            bar_interval: "1d",
+            fee_bps: 0.0,
+            name: "gp-index-mixed",
+            description: "",
+            universe: "000300.SH",
+            benchmark: "000300.SH",
+            min_list_days: 0,
+            neutralize: "none",
+            exec_price: "open",
+            start_date: &mkt.days[270].to_string(),
+            end_date: &mkt.days.last().unwrap().to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+    for (name, expr, w, expect_cols) in [
+        ("h110", "[steps]\noutput = 'ts_mean(volume, 110)'", 110, 34),
+        ("h111", "[steps]\noutput = 'ts_std(volume, 111)'", 111, 34),
+        ("h200", "[steps]\noutput = 'ts_mean(amount, 200)'", 200, 36),
+        ("h250", hist_250d, 250, 36),
+    ] {
+        let (_, cols) = accept_real_llm_factor(
+            &svc_mix,
+            arena_mix.id,
+            &blobs_mix,
+            &mut mkt.data,
+            &eval,
+            &fp_cfg,
+            name,
+            expr,
+            w,
+        );
+        assert_eq!(cols, expect_cols, "{name} expected {expect_cols} cols");
+    }
+
+    let cfg_mix = base_gp_config(0.91, 5);
+    let run_mix = svc_mix
+        .create_gp_mining_run(CreateGpMiningRunInput {
+            mining_arena_id: arena_mix.id,
+            name: "gp_mixed_34_and_36",
+            config: &cfg_mix,
+            submitted_by: None,
+        })
+        .unwrap();
+    let out_mix = KernelSession::with_local_cache(&mut mkt.data, &pool, |session| {
+        let mut backend = RealDedupGpBackend {
+            session,
+            eval: eval.clone(),
+            fp_cfg: fp_cfg.clone(),
+            override_exprs: vec![
+                cand_20d.into(),
+                "[steps]\noutput = 'cs_rank(ts_ret(close, 5))'".into(),
+            ],
+            per_candidate_warmup: false,
+            on_after_first_evo: None,
+            on_after_first_screen: None,
+            on_after_first_exact: None,
+            exact_error_mode: ExactErrorMode::None,
+            evo_calls: 0,
+            screen_calls: 0,
+            exact_calls: 0,
+            exact_warmups: Vec::new(),
+            seq: AtomicUsize::new(0),
+        };
+        let res = execute_gp_run(
+            &svc_mix,
+            run_mix.task_id,
+            &mut backend,
+            &blobs_mix,
+            None,
+            &stop,
+            &pause,
+            |_| Ok(()),
+            None,
+        )
+        .unwrap();
+        assert!(
+            backend.screen_calls >= 1,
+            "matching 34-col historical factors must still go through CurateScreen"
+        );
+        assert!(
+            backend.exact_calls >= 1 && backend.exact_warmups.iter().any(|&w| w >= 250),
+            "mismatched 36-col historical factors must run through ExactDedup at >=250d"
+        );
+        res
+    });
+    assert_eq!(out_mix, GpRunOutcome::Completed);
+    let detail_mix = svc_mix
+        .get_gp_mining_run_detail(run_mix.task_id, Some(arena_mix.id))
+        .unwrap();
+    let mix_e0 = detail_mix
+        .elites
+        .iter()
+        .find(|e| e.elite_index == 0)
+        .unwrap();
+    let mix_e1 = detail_mix
+        .elites
+        .iter()
+        .find(|e| e.elite_index == 1)
+        .unwrap();
+    assert_eq!(mix_e0.outcome, GpEliteOutcome::Gate2Dup);
+    assert_eq!(mix_e1.outcome, GpEliteOutcome::Accepted);
+}
+
+/// P1 Blocker ③:
+/// 3-way contrast test with 4 Gate-1-passing candidates on the real kernel:
+/// 1) Persistent `ProtoError::Io(BrokenPipe)` -> MUST propagate `Err(Storage)`, 1 call only, 0 `EvalFailed`.
+/// 2) `ProtoError::Cancelled` -> MUST return `Ok(GpRunOutcome::Cancelled)`, 0 `EvalFailed`.
+/// 3) Single bad candidate (`ProtoError::Config`) -> isolates ONLY that 1 candidate as `EvalFailed`
+///    and accepts the remaining 3 valid candidates with `Ok(GpRunOutcome::Completed)`.
+#[test]
+fn gp_exact_dedup_error_classification_broken_pipe_vs_cancelled_vs_single_bad_candidate() {
+    let mut mkt = seed_index_market_28142();
+    let eval = build_eval(&mkt.days, mkt.index);
+    let fp_cfg = FingerprintConfig {
+        sample_days: 60,
+        ..FingerprintConfig::default()
+    };
+    let pool = ComputePool::new(2);
+
+    let four_candidates = vec![
+        "[steps]\noutput = 'cs_rank(ts_ret(close, 5))'".to_owned(),
+        "[steps]\noutput = 'cs_rank(ts_ret(volume, 5))'".to_owned(),
+        "[steps]\noutput = 'cs_rank(ts_std(close, 10))'".to_owned(),
+        "[steps]\noutput = 'cs_rank(ts_std(volume, 10))'".to_owned(),
+    ];
+
+    let run_case = |data: &mut DataEngine, mode: ExactErrorMode| {
+        let db_dir = tempdir().unwrap();
+        let svc = FactorService::open_pool_default(db_dir.path().join("qsuite.db")).unwrap();
+        let blobs_dir = svc.blobs_dir();
+        let arena = svc
+            .create_mining_arena(CreateMiningArenaInput {
+                market: "cn_a",
+                bar_interval: "1d",
+                fee_bps: 0.0,
+                name: "gp-err-class-arena",
+                description: "",
+                universe: "000300.SH",
+                benchmark: "000300.SH",
+                min_list_days: 0,
+                neutralize: "none",
+                exec_price: "open",
+                start_date: &mkt.days[270].to_string(),
+                end_date: &mkt.days.last().unwrap().to_string(),
+                ..Default::default()
+            })
+            .unwrap();
+        // Seed one 250d factor (36 cols) so all 4 34-col candidates reliably enter ExactDedup.
+        accept_real_llm_factor(
+            &svc,
+            arena.id,
+            &blobs_dir,
+            data,
+            &eval,
+            &fp_cfg,
+            "hist_250",
+            "[steps]\noutput = 'ts_mean(close, 250)'",
+            250,
+        );
+        let cfg = base_gp_config(0.95, 5);
+        let run = svc
+            .create_gp_mining_run(CreateGpMiningRunInput {
+                mining_arena_id: arena.id,
+                name: "gp_err_class",
+                config: &cfg,
+                submitted_by: None,
+            })
+            .unwrap();
+        let stop = AtomicBool::new(false);
+        let pause = AtomicBool::new(false);
+        let (res, exact_calls) = KernelSession::with_local_cache(data, &pool, |session| {
+            let mut backend = RealDedupGpBackend {
+                session,
+                eval: eval.clone(),
+                fp_cfg: fp_cfg.clone(),
+                override_exprs: four_candidates.clone(),
+                per_candidate_warmup: false,
+                on_after_first_evo: None,
+                on_after_first_screen: None,
+                on_after_first_exact: None,
+                exact_error_mode: mode,
+                evo_calls: 0,
+                screen_calls: 0,
+                exact_calls: 0,
+                exact_warmups: Vec::new(),
+                seq: AtomicUsize::new(0),
+            };
+            let r = execute_gp_run(
+                &svc,
+                run.task_id,
+                &mut backend,
+                &blobs_dir,
+                None,
+                &stop,
+                &pause,
+                |_| Ok(()),
+                None,
+            );
+            (r, backend.exact_calls)
+        });
+        let detail = svc
+            .get_gp_mining_run_detail(run.task_id, Some(arena.id))
+            .unwrap();
+        (res, exact_calls, detail)
+    };
+
+    // Case 1: Persistent BrokenPipe -> MUST fail fast with Err(Storage), 1 ExactDedup call, 0 EvalFailed.
+    let (res_bp, calls_bp, detail_bp) = run_case(&mut mkt.data, ExactErrorMode::AlwaysBrokenPipe);
+    assert!(
+        matches!(res_bp, Err(FactorServiceError::Storage(ref msg)) if msg.contains("broken pipe")),
+        "persistent BrokenPipe must propagate Err(Storage), got: {res_bp:?}"
+    );
+    assert_eq!(
+        calls_bp, 1,
+        "BrokenPipe must fail fast without per-candidate retry loop"
+    );
+    assert_eq!(
+        detail_bp
+            .elites
+            .iter()
+            .filter(|e| e.outcome == GpEliteOutcome::EvalFailed)
+            .count(),
+        0,
+        "BrokenPipe must never write spurious EvalFailed elites"
+    );
+
+    // Case 1b: Persistent ResourceLimitExceeded -> MUST fail fast with Err(Storage), 1 call, 0 EvalFailed.
+    let (res_rl, calls_rl, detail_rl) =
+        run_case(&mut mkt.data, ExactErrorMode::AlwaysResourceLimitExceeded);
+    assert!(
+        matches!(res_rl, Err(FactorServiceError::Storage(ref msg)) if msg.contains("memory limit")),
+        "persistent ResourceLimitExceeded must propagate Err(Storage), got: {res_rl:?}"
+    );
+    assert_eq!(
+        calls_rl, 1,
+        "ResourceLimitExceeded must fail fast without per-candidate retry loop"
+    );
+    assert_eq!(
+        detail_rl
+            .elites
+            .iter()
+            .filter(|e| e.outcome == GpEliteOutcome::EvalFailed)
+            .count(),
+        0,
+        "ResourceLimitExceeded must never write spurious EvalFailed elites"
+    );
+
+    // Case 2: Cancelled -> MUST preserve Ok(GpRunOutcome::Cancelled), 1 call, 0 EvalFailed.
+    let (res_cancel, calls_cancel, detail_cancel) =
+        run_case(&mut mkt.data, ExactErrorMode::AlwaysCancelled);
+    assert_eq!(res_cancel.unwrap(), GpRunOutcome::Cancelled);
+    assert_eq!(calls_cancel, 1);
+    assert_eq!(
+        detail_cancel
+            .elites
+            .iter()
+            .filter(|e| e.outcome == GpEliteOutcome::EvalFailed)
+            .count(),
+        0
+    );
+
+    // Case 3: Single bad candidate (pos=0) -> isolated as EvalFailed, remaining 3 elites accepted!
+    let (res_bad, calls_bad, detail_bad) =
+        run_case(&mut mkt.data, ExactErrorMode::FailCandidatePos(0));
+    assert_eq!(res_bad.unwrap(), GpRunOutcome::Completed);
+    assert!(
+        calls_bad >= 5,
+        "expected batch + per-candidate isolation calls: {calls_bad}"
+    );
+    let eval_failed: Vec<_> = detail_bad
+        .elites
+        .iter()
+        .filter(|e| e.outcome == GpEliteOutcome::EvalFailed)
+        .collect();
+    let accepted: Vec<_> = detail_bad
+        .elites
+        .iter()
+        .filter(|e| e.outcome == GpEliteOutcome::Accepted)
+        .collect();
+    assert_eq!(eval_failed.len(), 1, "only pos=0 should be EvalFailed");
+    assert_eq!(eval_failed[0].elite_index, 0);
+    assert_eq!(
+        accepted.len(),
+        3,
+        "remaining 3 valid elites must be preserved and accepted: {:?}",
+        detail_bad.elites
+    );
+}
+
+/// Parallel Blocker ② verification for `factor_sets.rs`:
+/// Pre-stored mixed 34-col (20d) and 36-col (250d) fingerprints under the SAME `fp_config_hash`
+/// on `000300.SH` must be reconciled to uniform dimensions at `max_warmup` before `CurateScreen`
+/// so factor set build succeeds cleanly without dimension mismatch crashes.
+#[test]
+fn factor_set_build_reconciles_mixed_34_and_36_col_index_fingerprints() {
+    use qsuite_factor_service::{
+        CreateStudyInput, HoldoutCombinePolicy, PhaseKind, StudyPhaseBinding, StudySegmentInput,
+    };
+    use qsuite_research::FactorResearchExt;
+    use rusqlite::params;
+
+    let mut mkt = seed_index_market_28142();
+    let eval = build_eval(&mkt.days, mkt.index);
+    let fp_cfg = FingerprintConfig::default();
+    let db_dir = tempdir().unwrap();
+    let svc = FactorService::open_pool_default(db_dir.path().join("qsuite.db")).unwrap();
+    let blobs_dir = svc.blobs_dir();
+
+    let segments = [StudySegmentInput {
+        name: "train".into(),
+        start_date: mkt.days[270].to_string(),
+        end_date: Some(mkt.days.last().unwrap().to_string()),
+    }];
+    let phases = [StudyPhaseBinding {
+        phase_kind: PhaseKind::FactorScreening,
+        segment_seq: 1,
+    }];
+    let study = svc
+        .create_study(CreateStudyInput {
+            name: "index-mixed-fs",
+            description: "",
+            market: "cn_a",
+            bar_interval: "1d",
+            universe: "000300.SH",
+            benchmark: "000300.SH",
+            min_list_days: 0,
+            neutralize: "none",
+            exec_price: "open",
+            fee_bps: 0.0,
+            segments: &segments,
+            phases: &phases,
+            set_default: true,
+            ignore_discovery_watermark: false,
+            holdout_policy: HoldoutCombinePolicy::default(),
+        })
+        .unwrap();
+
+    // Insert 3 study factors with deliberately mixed stored fingerprint widths (34 vs 36 cols)
+    // under the EXACT SAME `fp_config_hash` (FingerprintConfig::default()).
+    let exprs = [
+        (
+            1i64,
+            "[steps]\noutput = 'cs_rank(ts_mean(close, 20))'",
+            20usize,
+            34usize,
+        ),
+        (
+            2i64,
+            "[steps]\noutput = 'ts_mean(close, 250)'",
+            250usize,
+            36usize,
+        ),
+        (
+            3i64,
+            "[steps]\noutput = 'cs_rank(ts_ret(close, 5))'",
+            5usize,
+            34usize,
+        ),
+    ];
+    for (fid, expr_toml, w, expected_cols) in exprs {
+        let spec = FactorSpec::parse_toml(expr_toml).unwrap();
+        let checked = check_factor(&spec).unwrap();
+        let fields = qsuite_factor::FieldSet::from_factor(&spec).unwrap();
+        let view = mkt
+            .data
+            .prepare_shared(&eval.data_request(w, fields).unwrap())
+            .unwrap();
+        let ctx = EvalContext(&view);
+        let (_, sig) = ctx.evaluate_with_signal(&spec, &eval).unwrap();
+        let (_, fp) = ctx
+            .dedup_panel_and_fingerprint(&sig, checked.warmup_days, &eval, &fp_cfg)
+            .unwrap();
+        assert_eq!(fp.security_count, expected_cols);
+        let sha = FactorService::prepare_fingerprint_blob_in(&blobs_dir, &fp).unwrap();
+        svc.write_tx(|tx| {
+            tx.execute(
+                "INSERT INTO factors(id,kind,expr_toml,expr_hash,canonical_hash,oriented_canonical_hash,source,created_at,updated_at)
+                 VALUES(?1,'expr',?2,?3,?4,?5,'manual','2025-01-01','2025-01-01')",
+                params![
+                    fid,
+                    expr_toml,
+                    checked.expr_hash,
+                    checked.canonical_hash,
+                    checked.oriented_canonical_hash,
+                ],
+            )?;
+            tx.execute(
+                "INSERT INTO study_factors(study_id,factor_id,status,origin,added_at,updated_at)
+                 VALUES(?1,?2,'evaluated','manual','2025-01-01','2025-01-01')",
+                params![study.id, fid],
+            )?;
+            FactorService::write_prepared_fingerprints_in(tx, &[(fid, &fp, sha.as_str())])?;
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    let detail = svc
+        .create_study_factor_set(
+            Some(&study.id.to_string()),
+            &serde_json::from_value(serde_json::json!({
+                "name": "mixed_index_dims",
+                "spec": { "max_abs_rank_corr": 0.91 }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    let task_id = detail.set.build_task_id.unwrap();
+    svc.write_tx(|tx| {
+        tx.execute(
+            "UPDATE tasks SET status = 'running' WHERE task_id = ?1",
+            [task_id],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+
+    let pool = ComputePool::new(2);
+    let built = KernelSession::with_local_cache(&mut mkt.data, &pool, |session| {
+        svc.execute_study_factor_set_build_with_backend(task_id, session, None, &mut |_, _, _| {
+            Ok(())
+        })
+        .expect("factor set build must reconcile mixed 34/36-col index fingerprints cleanly")
+        .expect("completed factor set")
+    });
+    // Factor 1 (20d close) and Factor 2 (250d close) are >0.99 correlated so one folds into the other;
+    // Factor 3 (5d ret) is orthogonal and remains -> exactly 2 factors selected!
+    assert_eq!(
+        built.factor_ids.len(),
+        2,
+        "expected 2 orthogonal factors after reconciling mixed 34/36-col index fingerprints: {:?}",
+        built.factor_ids
+    );
+    assert!(built.factor_ids.contains(&3));
+
+    // Step 2 (Entry C exact repro): Build {110d, 111d} first (creates 34-col fingerprints), then
+    // add {200d, 250d} and build at max_abs_rank_corr = 0.99; compare against a cold build of
+    // {110d, 111d, 200d, 250d} on a clean DB — both must succeed and retain only ID 1.
+    let four_close = [
+        (1i64, "[steps]\noutput = 'ts_mean(close, 110)'"),
+        (2i64, "[steps]\noutput = 'ts_mean(close, 111)'"),
+        (3i64, "[steps]\noutput = 'ts_mean(close, 200)'"),
+        (4i64, "[steps]\noutput = 'ts_mean(close, 250)'"),
+    ];
+    let make_study = |svc: &FactorService, name: &str| {
+        svc.create_study(CreateStudyInput {
+            name,
+            description: "",
+            market: "cn_a",
+            bar_interval: "1d",
+            universe: "000300.SH",
+            benchmark: "000300.SH",
+            min_list_days: 0,
+            neutralize: "none",
+            exec_price: "open",
+            fee_bps: 0.0,
+            segments: &segments,
+            phases: &phases,
+            set_default: true,
+            ignore_discovery_watermark: false,
+            holdout_policy: HoldoutCombinePolicy::default(),
+        })
+        .unwrap()
+    };
+    let insert_factors = |svc: &FactorService, study_id: i64, items: &[(i64, &str)]| {
+        for &(fid, expr_toml) in items {
+            let spec = FactorSpec::parse_toml(expr_toml).unwrap();
+            let checked = check_factor(&spec).unwrap();
+            svc.write_tx(|tx| {
+                tx.execute(
+                    "INSERT INTO factors(id,kind,expr_toml,expr_hash,canonical_hash,oriented_canonical_hash,source,created_at,updated_at)
+                     VALUES(?1,'expr',?2,?3,?4,?5,'manual','2025-01-01','2025-01-01')",
+                    params![
+                        fid,
+                        expr_toml,
+                        checked.expr_hash,
+                        checked.canonical_hash,
+                        checked.oriented_canonical_hash,
+                    ],
+                )?;
+                tx.execute(
+                    "INSERT INTO study_factors(study_id,factor_id,status,origin,added_at,updated_at)
+                     VALUES(?1,?2,'evaluated','manual','2025-01-01','2025-01-01')",
+                    params![study_id, fid],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        }
+    };
+    let build_set = |svc: &FactorService, study_id: i64, name: &str, data: &mut DataEngine| {
+        let detail = svc
+            .create_study_factor_set(
+                Some(&study_id.to_string()),
+                &serde_json::from_value(serde_json::json!({
+                    "name": name,
+                    "spec": { "max_abs_rank_corr": 0.99 }
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        let tid = detail.set.build_task_id.unwrap();
+        svc.write_tx(|tx| {
+            tx.execute(
+                "UPDATE tasks SET status = 'running' WHERE task_id = ?1",
+                [tid],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        KernelSession::with_local_cache(data, &pool, |session| {
+            svc.execute_study_factor_set_build_with_backend(tid, session, None, &mut |_, _, _| {
+                Ok(())
+            })
+            .unwrap()
+            .unwrap()
+        })
+    };
+
+    // Incremental build: {110d, 111d} first -> stores 34-col fps, then add {200d, 250d} and rebuild.
+    let inc_dir = tempdir().unwrap();
+    let inc_svc = FactorService::open_pool_default(inc_dir.path().join("qsuite.db")).unwrap();
+    let inc_study = make_study(&inc_svc, "inc-index-fs");
+    insert_factors(&inc_svc, inc_study.id, &four_close[..2]);
+    let inc_first = build_set(&inc_svc, inc_study.id, "inc_110_111", &mut mkt.data);
+    assert_eq!(inc_first.factor_ids, vec![1]);
+    let fp_hash = EvalContext(
+        &mkt.data
+            .prepare_shared(
+                &eval
+                    .data_request(
+                        111,
+                        qsuite_factor::FieldSet::from_factor(
+                            &FactorSpec::parse_toml(four_close[0].1).unwrap(),
+                        )
+                        .unwrap(),
+                    )
+                    .unwrap(),
+            )
+            .unwrap(),
+    )
+    .fingerprint_config_hash(&eval, &fp_cfg);
+    let pre_fps = inc_svc.list_fingerprints(&fp_hash, &[1, 2]).unwrap();
+    assert_eq!(pre_fps.len(), 2);
+    assert!(pre_fps.iter().all(|r| r.security_count == 34));
+
+    insert_factors(&inc_svc, inc_study.id, &four_close[2..]);
+    let inc_second = build_set(&inc_svc, inc_study.id, "inc_110_111_200_250", &mut mkt.data);
+
+    // Cold build on clean store with all 4 factors at once.
+    let cold_dir = tempdir().unwrap();
+    let cold_svc = FactorService::open_pool_default(cold_dir.path().join("qsuite.db")).unwrap();
+    let cold_study = make_study(&cold_svc, "cold-index-fs");
+    insert_factors(&cold_svc, cold_study.id, &four_close);
+    let cold_built = build_set(&cold_svc, cold_study.id, "cold_all_four", &mut mkt.data);
+
+    assert_eq!(cold_built.factor_ids, vec![1]);
+    assert_eq!(
+        inc_second.factor_ids, cold_built.factor_ids,
+        "incremental factor_set build with mixed 34/36-col history must match cold build"
+    );
+}
+
+/// Blocker ④:
+/// Rewriting `ts_sma(close, 5, 2)` across `window_probe.grid = [1, 5, 10, 100]` produces illegal
+/// `ts_sma(close, 1, 2)` (`n=1 < m=2`). GP window_probe must skip ONLY the illegal variant,
+/// still probe `[10, 100]` for `ts_sma(close, 5, 2)`, keep `[1, 10, 100]` intact for a peer
+/// candidate `ts_mean(close, 5)`, and complete cleanly without `Err(Factor(TypeError))`.
+#[test]
+fn gp_window_probe_skips_illegal_ts_sma_variant_without_aborting_valid_windows_or_peers() {
+    let mut mkt = seed_index_market_28142();
+    let eval = build_eval(&mkt.days, mkt.index);
+    let fp_cfg = FingerprintConfig {
+        sample_days: 60,
+        ..FingerprintConfig::default()
+    };
+    let db_dir = tempdir().unwrap();
+    let svc = FactorService::open_pool_default(db_dir.path().join("qsuite.db")).unwrap();
+    let blobs_dir = svc.blobs_dir();
+    let arena = svc
+        .create_mining_arena(CreateMiningArenaInput {
+            market: "cn_a",
+            bar_interval: "1d",
+            fee_bps: 0.0,
+            name: "gp-probe-illegal-variant",
+            description: "",
+            universe: "000300.SH",
+            benchmark: "000300.SH",
+            min_list_days: 0,
+            neutralize: "none",
+            exec_price: "open",
+            start_date: &mkt.days[270].to_string(),
+            end_date: &mkt.days.last().unwrap().to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+
+    // Seed two explicit single-window factors in a separate seed arena so GP `seed_only`
+    // evolution loads BOTH `ts_sma(close, 5, 2)` and `ts_mean(close, 5)` into the Hall of Fame
+    // without triggering `HashDup` in the target arena.
+    let seed_arena = svc
+        .create_mining_arena(CreateMiningArenaInput {
+            market: "cn_a",
+            bar_interval: "1d",
+            fee_bps: 0.0,
+            name: "gp-probe-seed-source",
+            description: "",
+            universe: "000300.SH",
+            benchmark: "000300.SH",
+            min_list_days: 0,
+            neutralize: "none",
+            exec_price: "open",
+            start_date: &mkt.days[270].to_string(),
+            end_date: &mkt.days.last().unwrap().to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+    let ts_sma_toml = "[steps]\noutput = 'ts_sma(close, 5, 2)'";
+    let ts_mean_toml = "[steps]\noutput = 'ts_mean(close, 5)'";
+    let (sma_fid, _) = accept_real_llm_factor(
+        &svc,
+        seed_arena.id,
+        &blobs_dir,
+        &mut mkt.data,
+        &eval,
+        &fp_cfg,
+        "seed_ts_sma",
+        ts_sma_toml,
+        20,
+    );
+    let (mean_fid, _) = accept_real_llm_factor(
+        &svc,
+        seed_arena.id,
+        &blobs_dir,
+        &mut mkt.data,
+        &eval,
+        &fp_cfg,
+        "seed_ts_mean",
+        ts_mean_toml,
+        20,
+    );
+
+    let mut cfg = base_gp_config(0.95, 2);
+    cfg.seed.mode = GpSeedMode::SeedOnly;
+    cfg.seed.source = GpSeedSource::Explicit;
+    cfg.seed.seed_factor_ids = vec![sma_fid, mean_fid];
+    cfg.evolution.population_size = 10;
+    cfg.evolution.generations = 1;
+    cfg.evolution.elitism_count = 2;
+    cfg.quality_gate.min_rank_ic_mean = 0.35;
+    cfg.quality_gate.min_positive_year_ratio = 0.0;
+    cfg.quality_gate.max_single_year_pnl_share = 1.0;
+    cfg.quality_gate.min_coverage_ratio = 0.0;
+    cfg.quality_gate.min_rank_autocorr_1d = None;
+    cfg.window_probe = WindowProbeConfig {
+        enabled: true,
+        grid: vec![1, 5, 10, 100],
+        require_neighbor_support: false,
+    };
+
+    let run = svc
+        .create_gp_mining_run(CreateGpMiningRunInput {
+            mining_arena_id: arena.id,
+            name: "gp_probe_ts_sma_skip_illegal",
+            config: &cfg,
+            submitted_by: None,
+        })
+        .unwrap();
+
+    struct ProbeRealBackend<'a, 'b> {
+        session: &'a mut KernelSession<'b>,
+        eval: EvalConfig,
+        fp_cfg: FingerprintConfig,
+        probe_dispatched_exprs: Vec<String>,
+    }
+
+    impl KernelBackend for ProbeRealBackend<'_, '_> {
+        fn execute_request(
+            &mut self,
+            req: ComputeRequest,
+            stop: &AtomicBool,
+        ) -> Result<ComputeResponse, ProtoError> {
+            match req {
+                ComputeRequest::EvalGpBatch(batch) => {
+                    let meta = ContextMeta {
+                        warmup_days: batch.warmup_days,
+                        fp_config_hash: "unused".into(),
+                        panel_scope: "unused".into(),
+                        expected_dims: (34, 60),
+                    };
+                    let items = batch
+                        .items
+                        .into_iter()
+                        .map(|item| {
+                            let is_target = item.expr_toml.contains("ts_sma(close, 5, 2)")
+                                || item.expr_toml.contains("ts_mean(close, 5)");
+                            EvalGpBatchItemResult {
+                                key_id: item.key_id,
+                                metrics: Ok(GpFastMetrics {
+                                    coverage_ratio: 0.95,
+                                    max_tie_ratio: 0.02,
+                                    ic_periods: 180,
+                                    rank_ic_mean: Some(if is_target { 0.25 } else { 0.05 }),
+                                    rank_ic_std: Some(0.05),
+                                    rank_ic_ann_ir: Some(if is_target { 4.0 } else { 1.0 }),
+                                    pos_subperiod_ratio: 0.80,
+                                    rank_autocorr_1d: Some(0.80),
+                                    viable: true,
+                                }),
+                                fingerprint: None,
+                            }
+                        })
+                        .collect();
+                    Ok(ComputeResponse::GpBatchEvaluated(EvalGpBatchOutput {
+                        meta,
+                        items,
+                        perf: DataEnginePerf::default(),
+                        batch: EvalBatchPerf::default(),
+                        blobs: Vec::new(),
+                    }))
+                }
+                ComputeRequest::EvalCandidates(batch) if !batch.probe => {
+                    // Return near-miss Gate-1 failures (raw_rank_ic_mean = 0.25 >= 0.35 * 0.5,
+                    // failing LowRankIc) so BOTH `ts_sma(close, 5, 2)` and `ts_mean(close, 5)`
+                    // trigger window_probe.
+                    let mut items = Vec::with_capacity(batch.items.len());
+                    let mut last_meta = None;
+                    for item in batch.items {
+                        let spec = FactorSpec::parse_toml(&item.expr_toml)?;
+                        let checked = check_factor(&spec)?;
+                        let fields = qsuite_factor::FieldSet::from_factor(&spec)?;
+                        let view = self.session.data.prepare_shared(
+                            &self.eval.data_request(checked.warmup_days, fields).unwrap(),
+                        )?;
+                        let ctx = EvalContext(&view);
+                        let (mut report, _) = ctx.evaluate_with_signal(&spec, &self.eval)?;
+                        report.rank_ic.mean = Some(0.25);
+                        report.rank_ic.annualized_ir = Some(2.0);
+                        last_meta = Some(ContextMeta {
+                            warmup_days: view.max_warmup_days,
+                            panel_scope: ctx.panel_cache_scope(&self.eval),
+                            fp_config_hash: ctx.fingerprint_config_hash(&self.eval, &self.fp_cfg),
+                            expected_dims: ctx.fingerprint_dimensions(&self.fp_cfg),
+                        });
+                        items.push(EvalCandidateResult {
+                            key_id: item.key_id,
+                            expr_toml: item.expr_toml,
+                            unflipped_toml: None,
+                            raw_rank_ic_mean: Some(0.25),
+                            evaluation: Ok(Some(CandidateEvaluation {
+                                report,
+                                verdict: QualityVerdict {
+                                    passed: false,
+                                    coverage_ratio: 0.95,
+                                    positive_period_ratio: 0.80,
+                                    max_single_period_share: 0.25,
+                                    failures: vec![
+                                        qsuite_worker_proto::QualityFailure::LowRankIcIr,
+                                    ],
+                                },
+                                health: SignalHealthSummary {
+                                    valid_days: 200,
+                                    coverage_ratio: 0.95,
+                                    max_tie_ratio: 0.02,
+                                    rank_autocorr_1d: Some(0.80),
+                                    max_pos_rank_ic: 0.25,
+                                    max_pos_rank_ic_t_stat: 3.0,
+                                    max_abs_rank_ic: 0.25,
+                                    max_abs_rank_ic_t_stat: 3.0,
+                                },
+                                universe_avg: 34.0,
+                                fingerprint: None,
+                            })),
+                        });
+                    }
+                    Ok(ComputeResponse::CandidatesEvaluated(EvalCandidatesOutput {
+                        meta: last_meta.unwrap(),
+                        items,
+                        perf: DataEnginePerf::default(),
+                        batch: EvalBatchPerf::default(),
+                        memory: None,
+                        blobs: Vec::new(),
+                    }))
+                }
+                ComputeRequest::EvalCandidates(batch) => {
+                    // Record all probe items and execute them on the REAL `KernelSession`
+                    // (including `kernel.rs:1827-1844` `check_factor`!), which would immediately
+                    // return `Err(ProtoError::Factor(TypeError))` if `ts_sma(close, 1, 2)` leaked in.
+                    for item in &batch.items {
+                        self.probe_dispatched_exprs.push(item.expr_toml.clone());
+                    }
+                    self.session
+                        .execute(ComputeRequest::EvalCandidates(batch), stop)
+                }
+                other => self.session.execute(other, stop),
+            }
+        }
+    }
+
+    let pool = ComputePool::new(2);
+    let stop = AtomicBool::new(false);
+    let pause = AtomicBool::new(false);
+    let (outcome, dispatched) = KernelSession::with_local_cache(&mut mkt.data, &pool, |session| {
+        let mut backend = ProbeRealBackend {
+            session,
+            eval: eval.clone(),
+            fp_cfg: fp_cfg.clone(),
+            probe_dispatched_exprs: Vec::new(),
+        };
+        let out = execute_gp_run(
+            &svc,
+            run.task_id,
+            &mut backend,
+            &blobs_dir,
+            None,
+            &stop,
+            &pause,
+            |_| Ok(()),
+            None,
+        )
+        .expect("GP window_probe must skip illegal ts_sma(close, 1, 2) without crashing");
+        (out, backend.probe_dispatched_exprs)
+    });
+
+    assert_eq!(outcome, GpRunOutcome::Completed);
+    // Illegal variant ts_sma(close, 1, 2) MUST NOT be dispatched.
+    assert!(
+        !dispatched.iter().any(|e| e.contains("ts_sma(close, 1, 2)")),
+        "illegal ts_sma(close, 1, 2) must be skipped: {dispatched:?}"
+    );
+    // Valid ts_sma variants [10, 100] MUST be dispatched and evaluated on real kernel.
+    assert!(
+        dispatched
+            .iter()
+            .any(|e| e.contains("ts_sma(close, 10, 2)")),
+        "valid ts_sma(close, 10, 2) must still be probed: {dispatched:?}"
+    );
+    assert!(
+        dispatched
+            .iter()
+            .any(|e| e.contains("ts_sma(close, 100, 2)")),
+        "valid ts_sma(close, 100, 2) must still be probed: {dispatched:?}"
+    );
+    // Peer candidate ts_mean(close, 5) MUST retain its full search range [1, 10, 100].
+    assert!(
+        dispatched.iter().any(|e| e.contains("ts_mean(close, 1)")),
+        "peer ts_mean(close, 1) must not be affected: {dispatched:?}"
+    );
+    assert!(
+        dispatched.iter().any(|e| e.contains("ts_mean(close, 10)")),
+        "peer ts_mean(close, 10) must not be affected: {dispatched:?}"
+    );
+    assert!(
+        dispatched.iter().any(|e| e.contains("ts_mean(close, 100)")),
+        "peer ts_mean(close, 100) must not be affected: {dispatched:?}"
+    );
+    // Both target elites must be audited (not 0 elites / 0 rejections).
+    let detail = svc
+        .get_gp_mining_run_detail(run.task_id, Some(arena.id))
+        .unwrap();
+    assert!(
+        detail.elites.len() >= 2,
+        "target elites must be recorded, got {}",
+        detail.elites.len()
+    );
+    assert!(
+        detail
+            .elites
+            .iter()
+            .any(|e| e.expr_toml.contains("ts_sma(close, 5, 2)")),
+        "ts_sma elite must be audited: {:?}",
+        detail.elites
+    );
+    assert!(
+        detail
+            .elites
+            .iter()
+            .any(|e| e.expr_toml.contains("ts_mean(close, 5)")),
+        "ts_mean elite must be audited: {:?}",
+        detail.elites
+    );
+    let rejs = svc
+        .list_arena_rejections(
+            &arena.name,
+            &qsuite_factor_service::ArenaRejectionQuery {
+                limit: 50,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(
+        !rejs.items.is_empty(),
+        "failed window_probe elites must be recorded in arena rejections"
+    );
+}
+
+/// Shared harness for R2 concurrent admission regression (`second_commit` & `second_idx_commit`):
+/// GP evaluates two orthogonal candidates: `[cs_rank(ts_mean(close, 110)), cs_rank(ts_mean(amount, 10))]`
+/// with threshold `0.97`. After Gate-2 snapshot + initial screening and BEFORE candidate 0 commits,
+/// a concurrent writer accepts LLM `ts_mean(amount, 11)` via `save_mined_factor`.
+/// Candidate 0 (`close`) rechecks the delta and commits (`Accepted`), and candidate 1 (`amount`)
+/// MUST ALSO independently recheck the same concurrent delta (NOT skipped due to shared checked set)
+/// and be rejected as `Gate2Dup`, leaving exactly 2 accepted factors in the arena.
+fn assert_second_survivor_rechecks_concurrent_delta(index_universe: bool) {
+    let mut mkt = seed_index_market_28142();
+    let mut eval = build_eval(&mkt.days, mkt.index);
+    let universe_str = if index_universe {
+        "000300.SH"
+    } else {
+        eval.universe = UniverseSpec::AllStock;
+        "all-stock"
+    };
+    let fp_cfg = FingerprintConfig {
+        sample_days: 60,
+        ..FingerprintConfig::default()
+    };
+    let db_dir = tempdir().unwrap();
+    let svc = FactorService::open_pool_default(db_dir.path().join("qsuite.db")).unwrap();
+    let blobs_dir = svc.blobs_dir();
+    let arena = svc
+        .create_mining_arena(CreateMiningArenaInput {
+            market: "cn_a",
+            bar_interval: "1d",
+            fee_bps: 0.0,
+            name: if index_universe {
+                "gp-second-idx-commit"
+            } else {
+                "gp-second-commit"
+            },
+            description: "",
+            universe: universe_str,
+            benchmark: "000300.SH",
+            min_list_days: 0,
+            neutralize: "none",
+            exec_price: "open",
+            start_date: &mkt.days[270].to_string(),
+            end_date: &mkt.days.last().unwrap().to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+
+    let cand0_close = "[steps]\noutput = 'cs_rank(ts_mean(close, 110))'";
+    let cand1_amount = "[steps]\noutput = 'cs_rank(ts_mean(amount, 10))'";
+    let concurrent_llm_amount = "[steps]\noutput = 'ts_mean(amount, 11)'";
+    let inserted_llm_id = Arc::new(Mutex::new(None::<i64>));
+    let inserted_llm_hook = inserted_llm_id.clone();
+
+    let cfg = base_gp_config(0.97, 5);
+    let run = svc
+        .create_gp_mining_run(CreateGpMiningRunInput {
+            mining_arena_id: arena.id,
+            name: if index_universe {
+                "gp_second_idx_commit"
+            } else {
+                "gp_second_commit"
+            },
+            config: &cfg,
+            submitted_by: None,
+        })
+        .unwrap();
+
+    let pool = ComputePool::new(2);
+    let stop = AtomicBool::new(false);
+    let pause = AtomicBool::new(false);
+    let outcome = KernelSession::with_local_cache(&mut mkt.data, &pool, |session| {
+        let mut backend = RealDedupGpBackend {
+            session,
+            eval: eval.clone(),
+            fp_cfg: fp_cfg.clone(),
+            override_exprs: vec![cand0_close.into(), cand1_amount.into()],
+            per_candidate_warmup: false,
+            on_after_first_evo: None,
+            on_after_first_screen: Some(Box::new(|data: &mut DataEngine| {
+                // Concurrent LLM admission right after Gate-2 initial screening and before commit.
+                // On index universe, evaluate at 250d (36 cols) to also exercise 34-vs-36 width
+                // alignment during the second survivor's commit-time delta recheck.
+                let llm_warmup = if index_universe { 250 } else { 11 };
+                let (fid, cols) = accept_real_llm_factor(
+                    &svc,
+                    arena.id,
+                    &blobs_dir,
+                    data,
+                    &eval,
+                    &fp_cfg,
+                    "concurrent_llm_amount_11",
+                    concurrent_llm_amount,
+                    llm_warmup,
+                );
+                assert_eq!(cols, 36);
+                *inserted_llm_hook.lock().unwrap() = Some(fid);
+            })),
+            on_after_first_exact: None,
+            exact_error_mode: ExactErrorMode::None,
+            evo_calls: 0,
+            screen_calls: 0,
+            exact_calls: 0,
+            exact_warmups: Vec::new(),
+            seq: AtomicUsize::new(0),
+        };
+        let out = execute_gp_run(
+            &svc,
+            run.task_id,
+            &mut backend,
+            &blobs_dir,
+            None,
+            &stop,
+            &pause,
+            |_| Ok(()),
+            None,
+        )
+        .unwrap();
+        assert!(
+            backend.exact_calls >= 1,
+            "second survivor must run ExactDedup against concurrent LLM factor"
+        );
+        out
+    });
+    assert_eq!(outcome, GpRunOutcome::Completed);
+
+    let llm_fid = inserted_llm_id
+        .lock()
+        .unwrap()
+        .expect("concurrent LLM hook must have executed");
+    let detail = svc
+        .get_gp_mining_run_detail(run.task_id, Some(arena.id))
+        .unwrap();
+    let e0 = detail
+        .elites
+        .iter()
+        .find(|e| e.elite_index == 0)
+        .expect("elite 0");
+    let e1 = detail
+        .elites
+        .iter()
+        .find(|e| e.elite_index == 1)
+        .expect("elite 1");
+    assert_eq!(
+        e0.outcome,
+        GpEliteOutcome::Accepted,
+        "first candidate (close) must be Accepted: {e0:?}"
+    );
+    assert_eq!(
+        e1.outcome,
+        GpEliteOutcome::Gate2Dup,
+        "second candidate (amount) must independently recheck concurrent delta and be Gate2Dup: {e1:?}"
+    );
+    let diag1: serde_json::Value = serde_json::from_str(&e1.diagnostic_json).unwrap();
+    assert_eq!(
+        diag1["historical_conflict"]["factor_id"].as_i64(),
+        Some(llm_fid),
+        "second candidate conflict must attribute to concurrent LLM factor {llm_fid}: {diag1}"
+    );
+    let corr1 = diag1["historical_conflict"]["abs_corr"].as_f64().unwrap();
+    assert!(
+        corr1 >= 0.97,
+        "expected abs_corr >= 0.97 against ts_mean(amount, 11), got {corr1}"
+    );
+
+    let final_accepted = svc.accepted_factor_ids_in_arena(arena.id).unwrap();
+    assert_eq!(
+        final_accepted.len(),
+        2,
+        "arena must contain exactly 2 accepted factors (LLM amount + GP close), not 3: {final_accepted:?}"
+    );
+    assert!(final_accepted.contains(&llm_fid));
+    assert!(final_accepted.contains(&e0.factor_id.expect("elite 0 factor_id")));
+}
+
+#[test]
+fn gp_second_commit_rechecks_concurrent_delta_all_stock() {
+    assert_second_survivor_rechecks_concurrent_delta(false);
+}
+
+#[test]
+fn gp_second_idx_commit_rechecks_concurrent_delta_index() {
+    assert_second_survivor_rechecks_concurrent_delta(true);
+}
+
+/// R3 Item 1: No-checkpoint random-population GP run evolving 2 full generations (threshold 0.97)
+/// with concurrent LLM admission (`ts_mean(amount, 11)`) right before commit: first survivor
+/// (`close`) is Accepted, second survivor (`amount`, corr ~0.999) MUST be rejected as Gate2Dup,
+/// leaving exactly 2 accepted factors in the arena.
+#[test]
+fn gp_random_two_gen_no_checkpoint_rechecks_concurrent_delta() {
+    let mut mkt = seed_index_market_28142();
+    let mut eval = build_eval(&mkt.days, mkt.index);
+    eval.universe = UniverseSpec::AllStock;
+    let fp_cfg = FingerprintConfig {
+        sample_days: 60,
+        ..FingerprintConfig::default()
+    };
+    let db_dir = tempdir().unwrap();
+    let svc = FactorService::open_pool_default(db_dir.path().join("qsuite.db")).unwrap();
+    let blobs_dir = svc.blobs_dir();
+    let arena = svc
+        .create_mining_arena(CreateMiningArenaInput {
+            market: "cn_a",
+            bar_interval: "1d",
+            fee_bps: 0.0,
+            name: "gp-random-2gen-no-ckpt",
+            description: "",
+            universe: "all-stock",
+            benchmark: "000300.SH",
+            min_list_days: 0,
+            neutralize: "none",
+            exec_price: "open",
+            start_date: &mkt.days[270].to_string(),
+            end_date: &mkt.days.last().unwrap().to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+
+    let mut cfg = base_gp_config(0.97, 5);
+    cfg.seed.mode = GpSeedMode::Random;
+    cfg.evolution.generations = 2;
+    cfg.evolution.population_size = 10;
+    let run = svc
+        .create_gp_mining_run(CreateGpMiningRunInput {
+            mining_arena_id: arena.id,
+            name: "gp_random_2gen_no_ckpt",
+            config: &cfg,
+            submitted_by: None,
+        })
+        .unwrap();
+
+    let inserted_llm_id = Arc::new(Mutex::new(None::<i64>));
+    let inserted_llm_hook = inserted_llm_id.clone();
+    let pool = ComputePool::new(2);
+    let stop = AtomicBool::new(false);
+    let pause = AtomicBool::new(false);
+    let outcome = KernelSession::with_local_cache(&mut mkt.data, &pool, |session| {
+        let mut backend = RealDedupGpBackend {
+            session,
+            eval: eval.clone(),
+            fp_cfg: fp_cfg.clone(),
+            override_exprs: vec![
+                "[steps]\noutput = 'cs_rank(ts_mean(close, 110))'".into(),
+                "[steps]\noutput = 'cs_rank(ts_mean(amount, 10))'".into(),
+            ],
+            per_candidate_warmup: false,
+            on_after_first_evo: None,
+            on_after_first_screen: Some(Box::new(|data: &mut DataEngine| {
+                let (fid, _) = accept_real_llm_factor(
+                    &svc,
+                    arena.id,
+                    &blobs_dir,
+                    data,
+                    &eval,
+                    &fp_cfg,
+                    "concurrent_llm_amount_11_2gen",
+                    "[steps]\noutput = 'ts_mean(amount, 11)'",
+                    11,
+                );
+                *inserted_llm_hook.lock().unwrap() = Some(fid);
+            })),
+            on_after_first_exact: None,
+            exact_error_mode: ExactErrorMode::None,
+            evo_calls: 0,
+            screen_calls: 0,
+            exact_calls: 0,
+            exact_warmups: Vec::new(),
+            seq: AtomicUsize::new(0),
+        };
+        execute_gp_run(
+            &svc,
+            run.task_id,
+            &mut backend,
+            &blobs_dir,
+            None,
+            &stop,
+            &pause,
+            |_| Ok(()),
+            None,
+        )
+        .unwrap()
+    });
+    assert_eq!(outcome, GpRunOutcome::Completed);
+
+    let detail = svc
+        .get_gp_mining_run_detail(run.task_id, Some(arena.id))
+        .unwrap();
+    assert_eq!(
+        detail.generations.len(),
+        2,
+        "random population must evolve 2 full generations without checkpoint"
+    );
+    let llm_fid = inserted_llm_id.lock().unwrap().unwrap();
+    let e0 = detail.elites.iter().find(|e| e.elite_index == 0).unwrap();
+    let e1 = detail.elites.iter().find(|e| e.elite_index == 1).unwrap();
+    assert_eq!(e0.outcome, GpEliteOutcome::Accepted);
+    assert_eq!(e1.outcome, GpEliteOutcome::Gate2Dup);
+    let diag1: serde_json::Value = serde_json::from_str(&e1.diagnostic_json).unwrap();
+    assert_eq!(
+        diag1["historical_conflict"]["factor_id"].as_i64(),
+        Some(llm_fid)
+    );
+    assert!(diag1["historical_conflict"]["abs_corr"].as_f64().unwrap() >= 0.99);
+    assert_eq!(svc.accepted_factor_ids_in_arena(arena.id).unwrap().len(), 2);
+}
+
+/// R3 Coverage & Edge-Case Verification for `gp.rs`:
+/// 1) Cross-bucket (34-col vs 36-col) AND same-bucket intra-batch dedup (`gp.rs:729-737, 793-805`)
+///    plus corrupted historical factor TOML skip during `ExactDedup` (`gp.rs:1076-1078`).
+/// 2) All `is_isolatable_candidate_proto_error` variants (`FactorError::TypeError`,
+///    `EvalError::InvalidConfig`, `Invalid("candidate hash")` isolated; `EvalError::DataError`
+///    and `Invalid(other)` propagated) AND surviving intra-pair dedup after isolating pos 0
+///    (`gp.rs:1012-1020, 1185-1210`).
+#[test]
+fn gp_cross_bucket_intra_bad_hist_and_exact_error_variants() {
+    use rusqlite::params;
+
+    let mut mkt = seed_index_market_28142();
+    let eval = build_eval(&mkt.days, mkt.index);
+    let fp_cfg = FingerprintConfig {
+        sample_days: 60,
+        ..FingerprintConfig::default()
+    };
+    let pool = ComputePool::new(2);
+    let stop = AtomicBool::new(false);
+    let pause = AtomicBool::new(false);
+
+    // Part A: Mixed 34-col (20d, 21d) + 36-col (250d) candidates in SAME Gate-1 batch + 1 corrupt
+    // historical factor in SQLite (no fingerprint -> routed directly to ExactDedup and skipped).
+    let db_a = tempdir().unwrap();
+    let svc_a = FactorService::open_pool_default(db_a.path().join("qsuite.db")).unwrap();
+    let blobs_a = svc_a.blobs_dir();
+    let arena_a = svc_a
+        .create_mining_arena(CreateMiningArenaInput {
+            market: "cn_a",
+            bar_interval: "1d",
+            fee_bps: 0.0,
+            name: "gp-cross-bucket-intra",
+            description: "",
+            universe: "000300.SH",
+            benchmark: "000300.SH",
+            min_list_days: 0,
+            neutralize: "none",
+            exec_price: "open",
+            start_date: &mkt.days[270].to_string(),
+            end_date: &mkt.days.last().unwrap().to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+    // Accept a historical factor then corrupt its stored expr_toml and remove its fingerprint so
+    // GP ExactDedup routes it directly as missing-fp and exercises invalid historical factor skip.
+    let (bad_hist_fid, _) = accept_real_llm_factor(
+        &svc_a,
+        arena_a.id,
+        &blobs_a,
+        &mut mkt.data,
+        &eval,
+        &fp_cfg,
+        "corrupt_hist_seed",
+        "[steps]\noutput = 'ts_mean(volume, 20)'",
+        20,
+    );
+    svc_a
+        .write_tx(|tx| {
+            tx.execute(
+                "UPDATE factors SET expr_toml = '[steps]\noutput = ''unknown_bad_op(close)''' WHERE id = ?1",
+                params![bad_hist_fid],
+            )?;
+            tx.execute(
+                "DELETE FROM factor_fingerprints WHERE factor_id = ?1",
+                params![bad_hist_fid],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    let cfg_a = base_gp_config(0.91, 5);
+    let run_a = svc_a
+        .create_gp_mining_run(CreateGpMiningRunInput {
+            mining_arena_id: arena_a.id,
+            name: "gp_cross_bucket_intra",
+            config: &cfg_a,
+            submitted_by: None,
+        })
+        .unwrap();
+    let out_a = KernelSession::with_local_cache(&mut mkt.data, &pool, |session| {
+        let mut backend = RealDedupGpBackend {
+            session,
+            eval: eval.clone(),
+            fp_cfg: fp_cfg.clone(),
+            override_exprs: vec![
+                "[steps]\noutput = 'cs_rank(ts_mean(close, 20))'".into(),
+                "[steps]\noutput = 'cs_rank(ts_mean(close, 21))'".into(),
+                "[steps]\noutput = 'cs_rank(ts_mean(close, 250))'".into(),
+            ],
+            per_candidate_warmup: true,
+            on_after_first_evo: None,
+            on_after_first_screen: None,
+            on_after_first_exact: None,
+            exact_error_mode: ExactErrorMode::None,
+            evo_calls: 0,
+            screen_calls: 0,
+            exact_calls: 0,
+            exact_warmups: Vec::new(),
+            seq: AtomicUsize::new(0),
+        };
+        execute_gp_run(
+            &svc_a,
+            run_a.task_id,
+            &mut backend,
+            &blobs_a,
+            None,
+            &stop,
+            &pause,
+            |_| Ok(()),
+            None,
+        )
+        .unwrap()
+    });
+    assert_eq!(out_a, GpRunOutcome::Completed);
+    let detail_a = svc_a
+        .get_gp_mining_run_detail(run_a.task_id, Some(arena_a.id))
+        .unwrap();
+    assert_eq!(
+        detail_a
+            .elites
+            .iter()
+            .find(|e| e.elite_index == 0)
+            .unwrap()
+            .outcome,
+        GpEliteOutcome::Accepted
+    );
+    assert_eq!(
+        detail_a
+            .elites
+            .iter()
+            .find(|e| e.elite_index == 1)
+            .unwrap()
+            .outcome,
+        GpEliteOutcome::Gate2Dup,
+        "same-bucket correlated sibling must be caught via intra match"
+    );
+    assert_eq!(
+        detail_a
+            .elites
+            .iter()
+            .find(|e| e.elite_index == 2)
+            .unwrap()
+            .outcome,
+        GpEliteOutcome::Gate2Dup,
+        "cross-bucket 36-col sibling must be caught via cross-bucket intra pair"
+    );
+
+    // Part B: Error classification variants + surviving intra-pair check after isolating pos 0.
+    let run_err_case = |data: &mut DataEngine, mode: ExactErrorMode| {
+        let db_dir = tempdir().unwrap();
+        let svc = FactorService::open_pool_default(db_dir.path().join("qsuite.db")).unwrap();
+        let blobs_dir = svc.blobs_dir();
+        let arena = svc
+            .create_mining_arena(CreateMiningArenaInput {
+                market: "cn_a",
+                bar_interval: "1d",
+                fee_bps: 0.0,
+                name: "gp-err-variants",
+                description: "",
+                universe: "000300.SH",
+                benchmark: "000300.SH",
+                min_list_days: 0,
+                neutralize: "none",
+                exec_price: "open",
+                start_date: &mkt.days[270].to_string(),
+                end_date: &mkt.days.last().unwrap().to_string(),
+                ..Default::default()
+            })
+            .unwrap();
+        // Seed one 250d factor so all candidates enter ExactDedup, and include two correlated
+        // surviving candidates (pos 1 & 2) so surviving_intra runs after isolating pos 0.
+        accept_real_llm_factor(
+            &svc,
+            arena.id,
+            &blobs_dir,
+            data,
+            &eval,
+            &fp_cfg,
+            "hist_250_close",
+            "[steps]\noutput = 'ts_mean(close, 250)'",
+            250,
+        );
+        let cfg = base_gp_config(0.91, 5);
+        let run = svc
+            .create_gp_mining_run(CreateGpMiningRunInput {
+                mining_arena_id: arena.id,
+                name: "gp_err_variants",
+                config: &cfg,
+                submitted_by: None,
+            })
+            .unwrap();
+        let (res, exact_calls) = KernelSession::with_local_cache(data, &pool, |session| {
+            let mut backend = RealDedupGpBackend {
+                session,
+                eval: eval.clone(),
+                fp_cfg: fp_cfg.clone(),
+                override_exprs: vec![
+                    "[steps]\noutput = 'cs_rank(ts_ret(close, 5))'".into(),
+                    "[steps]\noutput = 'cs_rank(ts_mean(volume, 20))'".into(),
+                    "[steps]\noutput = 'cs_rank(ts_mean(volume, 21))'".into(),
+                ],
+                per_candidate_warmup: false,
+                on_after_first_evo: None,
+                on_after_first_screen: None,
+                on_after_first_exact: None,
+                exact_error_mode: mode,
+                evo_calls: 0,
+                screen_calls: 0,
+                exact_calls: 0,
+                exact_warmups: Vec::new(),
+                seq: AtomicUsize::new(0),
+            };
+            let r = execute_gp_run(
+                &svc,
+                run.task_id,
+                &mut backend,
+                &blobs_dir,
+                None,
+                &stop,
+                &pause,
+                |_| Ok(()),
+                None,
+            );
+            (r, backend.exact_calls)
+        });
+        let detail = svc
+            .get_gp_mining_run_detail(run.task_id, Some(arena.id))
+            .unwrap();
+        (res, exact_calls, detail)
+    };
+
+    // Isolatable variants: Factor(TypeError), Eval(InvalidConfig), Invalid("candidate hash").
+    for mode in [
+        ExactErrorMode::FailCandidatePosFactorTypeError(0),
+        ExactErrorMode::FailCandidatePosEvalInvalidConfig(0),
+        ExactErrorMode::FailCandidatePosCandidateHash(0),
+    ] {
+        let (res, calls, detail) = run_err_case(&mut mkt.data, mode);
+        assert_eq!(res.unwrap(), GpRunOutcome::Completed);
+        assert!(
+            calls >= 4,
+            "expected batch + per-candidate + surviving intra calls: {calls}"
+        );
+        assert_eq!(
+            detail
+                .elites
+                .iter()
+                .find(|e| e.elite_index == 0)
+                .unwrap()
+                .outcome,
+            GpEliteOutcome::EvalFailed
+        );
+        assert_eq!(
+            detail
+                .elites
+                .iter()
+                .find(|e| e.elite_index == 1)
+                .unwrap()
+                .outcome,
+            GpEliteOutcome::Accepted
+        );
+        assert_eq!(
+            detail
+                .elites
+                .iter()
+                .find(|e| e.elite_index == 2)
+                .unwrap()
+                .outcome,
+            GpEliteOutcome::Gate2Dup,
+            "surviving intra-batch pair (1, 2) must be checked after isolating pos 0"
+        );
+    }
+
+    // Non-isolatable variants: Eval(DataError) & Invalid(other) must propagate Err immediately.
+    let (res_de, calls_de, _) = run_err_case(&mut mkt.data, ExactErrorMode::AlwaysEvalDataError);
+    assert!(res_de.is_err());
+    assert_eq!(calls_de, 1);
+
+    let (res_inv, calls_inv, _) = run_err_case(&mut mkt.data, ExactErrorMode::AlwaysInvalidOther);
+    assert!(res_inv.is_err());
+    assert_eq!(calls_inv, 1);
+}
+
+/// R3 Coverage for commit-loop `GpCommitAttempt::HashDup` and `delta_failed_err -> EvalFailed`
+/// branches (`gp.rs:2530-2555, 2720-2755`).
+#[test]
+fn gp_commit_loop_handles_concurrent_hash_dup_and_delta_eval_failed() {
+    let mut mkt = seed_index_market_28142();
+    let eval = build_eval(&mkt.days, mkt.index);
+    let fp_cfg = FingerprintConfig {
+        sample_days: 60,
+        ..FingerprintConfig::default()
+    };
+    let pool = ComputePool::new(2);
+    let stop = AtomicBool::new(false);
+    let pause = AtomicBool::new(false);
+
+    // Case 1: Concurrent writer inserts the EXACT same expression as candidate 0 before commit ->
+    // commit transaction catches `GpCommitAttempt::HashDup` cleanly without re-inserting.
+    let db_hd = tempdir().unwrap();
+    let svc_hd = FactorService::open_pool_default(db_hd.path().join("qsuite.db")).unwrap();
+    let blobs_hd = svc_hd.blobs_dir();
+    let arena_hd = svc_hd
+        .create_mining_arena(CreateMiningArenaInput {
+            market: "cn_a",
+            bar_interval: "1d",
+            fee_bps: 0.0,
+            name: "gp-commit-hashdup",
+            description: "",
+            universe: "000300.SH",
+            benchmark: "000300.SH",
+            min_list_days: 0,
+            neutralize: "none",
+            exec_price: "open",
+            start_date: &mkt.days[270].to_string(),
+            end_date: &mkt.days.last().unwrap().to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+    let same_expr = "[steps]\noutput = 'cs_rank(ts_mean(close, 110))'";
+    let other_expr = "[steps]\noutput = 'cs_rank(ts_ret(close, 5))'";
+    let cfg_hd = base_gp_config(0.95, 5);
+    let run_hd = svc_hd
+        .create_gp_mining_run(CreateGpMiningRunInput {
+            mining_arena_id: arena_hd.id,
+            name: "gp_commit_hashdup",
+            config: &cfg_hd,
+            submitted_by: None,
+        })
+        .unwrap();
+    let out_hd = KernelSession::with_local_cache(&mut mkt.data, &pool, |session| {
+        let mut backend = RealDedupGpBackend {
+            session,
+            eval: eval.clone(),
+            fp_cfg: fp_cfg.clone(),
+            override_exprs: vec![same_expr.into(), other_expr.into()],
+            per_candidate_warmup: false,
+            on_after_first_evo: None,
+            on_after_first_screen: Some(Box::new(|data: &mut DataEngine| {
+                accept_real_llm_factor(
+                    &svc_hd,
+                    arena_hd.id,
+                    &blobs_hd,
+                    data,
+                    &eval,
+                    &fp_cfg,
+                    "concurrent_exact_dup",
+                    same_expr,
+                    110,
+                );
+            })),
+            on_after_first_exact: None,
+            exact_error_mode: ExactErrorMode::None,
+            evo_calls: 0,
+            screen_calls: 0,
+            exact_calls: 0,
+            exact_warmups: Vec::new(),
+            seq: AtomicUsize::new(0),
+        };
+        execute_gp_run(
+            &svc_hd,
+            run_hd.task_id,
+            &mut backend,
+            &blobs_hd,
+            None,
+            &stop,
+            &pause,
+            |_| Ok(()),
+            None,
+        )
+        .unwrap()
+    });
+    assert_eq!(out_hd, GpRunOutcome::Completed);
+    let detail_hd = svc_hd
+        .get_gp_mining_run_detail(run_hd.task_id, Some(arena_hd.id))
+        .unwrap();
+    assert_eq!(
+        detail_hd
+            .elites
+            .iter()
+            .find(|e| e.elite_index == 0)
+            .unwrap()
+            .outcome,
+        GpEliteOutcome::HashDup
+    );
+    assert_eq!(
+        detail_hd
+            .elites
+            .iter()
+            .find(|e| e.elite_index == 1)
+            .unwrap()
+            .outcome,
+        GpEliteOutcome::Accepted
+    );
+
+    // Case 2: Commit-time delta recheck hits an isolatable candidate error (`ProtoError::Config`)
+    // on pos 0 -> records `EvalFailed` on pos 0 while pos 1 still commits cleanly.
+    let db_df = tempdir().unwrap();
+    let svc_df = FactorService::open_pool_default(db_df.path().join("qsuite.db")).unwrap();
+    let blobs_df = svc_df.blobs_dir();
+    let arena_df = svc_df
+        .create_mining_arena(CreateMiningArenaInput {
+            market: "cn_a",
+            bar_interval: "1d",
+            fee_bps: 0.0,
+            name: "gp-commit-delta-fail",
+            description: "",
+            universe: "000300.SH",
+            benchmark: "000300.SH",
+            min_list_days: 0,
+            neutralize: "none",
+            exec_price: "open",
+            start_date: &mkt.days[270].to_string(),
+            end_date: &mkt.days.last().unwrap().to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+    let cfg_df = base_gp_config(0.95, 5);
+    let run_df = svc_df
+        .create_gp_mining_run(CreateGpMiningRunInput {
+            mining_arena_id: arena_df.id,
+            name: "gp_commit_delta_fail",
+            config: &cfg_df,
+            submitted_by: None,
+        })
+        .unwrap();
+    let out_df = KernelSession::with_local_cache(&mut mkt.data, &pool, |session| {
+        let mut backend = RealDedupGpBackend {
+            session,
+            eval: eval.clone(),
+            fp_cfg: fp_cfg.clone(),
+            override_exprs: vec![
+                "[steps]\noutput = 'cs_rank(ts_mean(close, 20))'".into(),
+                "[steps]\noutput = 'cs_rank(ts_ret(close, 5))'".into(),
+            ],
+            per_candidate_warmup: false,
+            on_after_first_evo: None,
+            on_after_first_screen: Some(Box::new(|data: &mut DataEngine| {
+                accept_real_llm_factor(
+                    &svc_df,
+                    arena_df.id,
+                    &blobs_df,
+                    data,
+                    &eval,
+                    &fp_cfg,
+                    "concurrent_250_delta",
+                    "[steps]\noutput = 'ts_mean(volume, 250)'",
+                    250,
+                );
+            })),
+            on_after_first_exact: None,
+            exact_error_mode: ExactErrorMode::FailCandidatePos(0),
+            evo_calls: 0,
+            screen_calls: 0,
+            exact_calls: 0,
+            exact_warmups: Vec::new(),
+            seq: AtomicUsize::new(0),
+        };
+        execute_gp_run(
+            &svc_df,
+            run_df.task_id,
+            &mut backend,
+            &blobs_df,
+            None,
+            &stop,
+            &pause,
+            |_| Ok(()),
+            None,
+        )
+        .unwrap()
+    });
+    assert_eq!(out_df, GpRunOutcome::Completed);
+    let detail_df = svc_df
+        .get_gp_mining_run_detail(run_df.task_id, Some(arena_df.id))
+        .unwrap();
+    assert_eq!(
+        detail_df
+            .elites
+            .iter()
+            .find(|e| e.elite_index == 0)
+            .unwrap()
+            .outcome,
+        GpEliteOutcome::EvalFailed
+    );
+    assert_eq!(
+        detail_df
+            .elites
+            .iter()
+            .find(|e| e.elite_index == 1)
+            .unwrap()
+            .outcome,
+        GpEliteOutcome::Accepted
+    );
+}

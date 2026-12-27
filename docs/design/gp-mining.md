@@ -1,6 +1,6 @@
 # 强类型遗传编程（STGP）全局因子挖掘全栈设计
 
-本文档定义 QSuite 在全局「因子库」工作区中引入**强类型遗传编程（Strongly Typed Genetic Programming, STGP）**作为第三条全局自动因子挖掘产线的全栈架构方案，涵盖分层拓扑与既有设计对照、STGP 搜索空间与遗传算子、防过拟合切分与两段式准入闭环、`db/qsuite.db` Schema `v26` 逻辑 DDL 与存量无损迁移、`qworker` 算力协议（`v28`）与控制面调度/计费、HTTP REST API / RBAC / 远程 `qsuite` CLI 规范、Web 控制台信息架构与共享词典契约、跨层收口清单及分期验收基线。
+本文档定义 QSuite 在全局「因子库」工作区中引入**强类型遗传编程（Strongly Typed Genetic Programming, STGP）**作为第三条全局自动因子挖掘产线的全栈架构方案，涵盖分层拓扑与既有设计对照、STGP 搜索空间与遗传算子、防过拟合切分与两段式准入闭环、`db/qsuite.db` Schema `v26` 逻辑 DDL 与存量无损迁移、`qworker` 算力协议（当前 `v50`）与控制面调度/计费、HTTP REST API / RBAC / 远程 `qsuite` CLI 规范、Web 控制台信息架构与共享词典契约、跨层收口清单及分期验收基线。
 
 相关既有设计参见：[全局因子库与挖掘靶场架构设计](global-factor-mining.md)、[因子表达与计算设计](factor-compute.md)、[因子评测设计](factor-eval.md)、[LLM 自动因子挖掘](llm-gen.md)、[GRU 时序神经网络因子挖掘](gru-mining.md)、[挖掘指纹筛选与任务记账](mining-worker-screen.md)、[任务与算力调度架构](task-compute-model.md)、[外部策略研究仓库与 `qsuite` CLI](external-repo-cli.md)。
 
@@ -61,7 +61,7 @@ flowchart TB
     Mgr --> Pool
     Mgr --> CAS
     Mgr --> Sched
-    Sched -->|"PROTOCOL_VERSION=28 + blobs 附件"| Fast
+    Sched -->|"PROTOCOL_VERSION=50 + blobs 附件"| Fast
     Sched -->|"分片修订 + 增量"| Screen
     Sched -->|"精英 Hall-of-Fame Top-K"| Full
     Fast -->|"RankIC / 子期稳健 / rho_1d / 指纹"| Mgr
@@ -88,11 +88,11 @@ flowchart TB
 | `crates/qsuite-gp` | **新建纯库 crate**（`unsafe_code = "forbid"`，仅依赖 `qsuite-core`、`qsuite-factor`、`qsuite-factor-types`、`rand`、`rand_chacha`）：类型安全产生式表、Ramped Half-and-Half / 种子 / Building-Block 生成器、代数化简、类型安全交叉/变异/提升算子、谱系追踪、锦标赛与双层锦标赛选择、可序列化演化状态（支持 `task_checkpoints` 断点续跑）。 |
 | `crates/qsuite-storage` | `TaskKind` 新增 `Gp`（SQLite 文本 `"gp"`）；`tasks.kind` 无表级 `CHECK`，无需重建 `tasks` 表。 |
 | `crates/qsuite-factor-store` | Migration `v26: gp_mining`（`disable_foreign_keys: true`）：放宽 `factors.source` 与 `mining_range_factors.origin` 纳入 `'gp'`；新增 `gp_mining_runs`（`PK = FK tasks.task_id`）、`gp_generation_stats`、`gp_mining_elites`；新增 `store/gp.rs` 暴露 `*_in(tx, ...)` 原子原语。 |
-| `crates/qsuite-worker-proto` | `PROTOCOL_VERSION` 升至 **`28`**；新增 `ComputeKind::EvalGpBatch`、`ComputeRequest::EvalGpBatch` / `ComputeResponse::EvalGpBatch` 及对应结构体（压缩指纹走 `#[serde(skip)]` 帧尾 `blobs` 附件）。 |
+| `crates/qsuite-worker-proto` | 现行 `PROTOCOL_VERSION` 为 **`50`**；包含 `ComputeKind::EvalGpBatch`、`ComputeRequest::EvalGpBatch` / `ComputeResponse::EvalGpBatch` 及对应结构体（压缩指纹走 `#[serde(skip)]` 帧尾 `blobs` 附件）。 |
 | `bins/qworker` | 实现 `EvalGpBatch` 执行器：复用 `JobDataSession`、`EvalBatch::with_shared_expressions` 与 `ForwardLease`，仅输出快筛指标与达标个体指纹，保持纯无状态定位（不依赖 `qsuite-gp`、不链接 SQLite、不打包出网客户端）。 |
 | `crates/qsuite-research/src/gp.rs` | 编排 GP 演化主循环、按代次 `CurateScreen` 排斥圈粗筛、Hall-of-Fame `evo_val` 一次性熔断、可选 `WindowProbe`、`EvalCandidates` + `ExactDedup` 精筛与短事务原子入库；零拓扑感知，全部计算经 `ComputeBackend` 流式派发。 |
 | `crates/qsuite-jobs` | `WorkloadId::GpRun(i64)`；新增 `manager/gp.rs` 负责提交校验、暂停/恢复/取消、断点持久化、`SupplyForecast`、`add_task_core_secs_in` 与 `wait_reason` 幂等登记/清零。 |
-| `bins/qsuited` | 新增 `/api/gp-runs` 及 `/api/mining-ranges/{target}/gp-runs/**` 路由；扩展 `auth.rs` Bearer RBAC；`MiningRangeDetail` / `MiningRangeModelStats` / 因子列表查询兼容 `gp`。 |
+| `bins/qsuited` | 新增 `/api/gp-runs` 及 `/api/mining-arenas/{target}/gp-runs/**` 路由；扩展 `auth.rs` Bearer RBAC；`MiningArenaDetail` / `MiningArenaModelStats` / 因子列表查询兼容 `gp`。 |
 | `bins/qsuite` | 薄远程 CLI 新增 `qsuite gp start|list|show|pause|resume|cancel`；严守 `QSUITE_CLI_FORBIDDEN_DEPS`（零计算与 DB 依赖）。 |
 | `web/` | 扩展 `types.ts`、`client.ts`、`routes.ts`、`taskLabels.ts`、`ConsoleUI.tsx`、`JobsView.tsx`、`MiningRangeDetailView.tsx`、`FactorsView.tsx`、`FactorDrawer.tsx`，新增 `NewGpRunModal.tsx` 与 `GpRunDrawer.tsx`。 |
 | `scripts/check-invariants.py` | 将 `qsuite-gp` 纳入 `QSUITE_CLI_FORBIDDEN_DEPS` 与 `QWORKER_FORBIDDEN_DEPS`（生成与演化留控制面，`qworker` 仅负责求值快筛）。 |
@@ -110,18 +110,19 @@ flowchart TB
    - 生成、交叉与变异的每一步均按目标 `(Shape, ValueType)` 过滤合法候选算子与终结符，保证候选 AST **100% 满足 `check_factor_for_market`**；显式禁用脱量纲原语 `to_raw_number`。
    - 算术运算严格维持量纲闭合：同量纲加减/极值、乘除至少一侧 `Number` 或同量纲比值产 `Number`、非线性函数（`sign`/`log1p`/`sqrt`/`power`）仅作用于 `Number`。
 2. **字段组（`GpFieldGroup`）**：
-   研究者按研究假设显式勾选参与搜索的字段组（默认仅 `["price_volume"]`，避免无关数据集拖慢 I/O 与引发伪相关）：
+   研究者按研究假设显式勾选参与搜索的字段组（默认仅 `["price_volume"]`，同时兼容 `capabilities.factor_dsl` 规范名与既有旧别名，并通过 `GET /api/capabilities` 的 `gp_mining` 字段显式暴露映射契约）：
 
-   | 字段组枚举 | 覆盖内置字段范围（仅 `cn_a`） | 安全约束说明 |
-   | --- | --- | --- |
-   | `price_volume` | `open`, `high`, `low`, `close`, `vwap`, `volume`, `amount`, `bench_close`, `bench_amount`, `cap`, `circ_cap` | 默认禁用 `raw_close`/`pre_close`/`limit_up`/`limit_down`/`is_st`/`has_price_limit`/`list_days` 作为根输出，避免退化为制度/市值陷阱；`cap`/`circ_cap`/`amount` 仅允许进入比值、时序变化或截面归一化子式（禁止裸 `-cs_rank(amount)` 等纯微盘作弊，可通过黑名单或语义守卫拦截） |
-   | `daily_basic` | `turnover_rate`, `turnover_rate_f`, `pe`, `pe_ttm`, `pb`, `ps`, `ps_ttm`, `dv_ratio`, `dv_ttm`, `free_cap` | 估值与换手率组 |
-   | `money_flow` | `mf_buy_elg_amount`, `mf_sell_elg_amount`, `mf_buy_lg_amount`, `mf_sell_lg_amount`, `mf_net_amount`, `mf_main_net_amount`, `mf_net_vol`, `mf_main_net_vol` | 资金流组 |
-   | `margin_trading` | `margin_balance`, `margin_buy`, `margin_repay`, `short_balance`, `short_volume`, `short_sell_volume`, `short_repay_volume` | 融资融券组 |
-   | `financial_report` | `fin_*` 资产负债/利润/现金流/成长/盈利能力指标 | 财报基本面组 |
-   | `events` | `evt_*` 业绩预告/快报/解禁/减持/回购/质押/股东户数 | 事件驱动组 |
+   | 规范名（`capabilities.factor_dsl`） | 兼容旧别名（`GpFieldGroup`） | 覆盖内置字段范围（仅 `cn_a`） | 安全约束说明 |
+   | --- | --- | --- | --- |
+   | `ohlcv` | `price_volume` | `open`, `high`, `low`, `close`, `vwap`, `volume`, `amount`, `bench_close`, `bench_amount`, `cap`, `circ_cap` | 默认禁用 `raw_close`/`pre_close`/`limit_up`/`limit_down`/`is_st`/`has_price_limit`/`list_days` 作为根输出，避免退化为制度/市值陷阱 |
+   | `cap_valuation` | `daily_basic` | `turnover_rate`, `turnover_rate_f`, `pe`, `pe_ttm`, `pb`, `ps`, `ps_ttm`, `dv_ratio`, `dv_ttm`, `free_cap` | 估值与换手率组 |
+   | `flow_margin` | `money_flow`, `margin_trading` | `mf_*`（资金流）与 `margin_*` / `short_*`（两融）；规范名 `flow_margin` 自动展开为两子组 | 资金流与融资融券组 |
+   | `fundamental` | `financial_report` | `fin_*` 资产负债/利润/现金流/成长/盈利能力指标 | 财报基本面组 |
+   | `event` | `events` | `evt_*` 业绩预告/快报/解禁/减持/回购/质押/股东户数 | 事件驱动组 |
+   | `intraday` | `intraday` | `id_*` 日内分钟聚合特征 | 日内高频聚合组 |
+   | `ownership` | `ownership` | 机构/北向/股东持股结构特征 | 持股结构组 |
 
-   *(注：若所选字段组包含依赖扩展数据集的字段，控制面在提交前校验靶场本地数据快照已就绪对应数据集；后续开放 `crypto` 时只需新增 `crypto_perp` 等字段组并传入 `MarketDomain::Crypto`。)*
+   *(注：若传入无任何 GP 叶终端支持的规范 `FieldGroup`（如 `benchmark`、`industry`、`etf`、`crypto_*`），提交接口返回 `400 Bad Request` 并列出支持的 GP 字段组与兼容别名；后续开放 `crypto` 时只需新增对应叶终端组并传入 `MarketDomain::Crypto`。)*
 3. **受限离散窗口与常量空间**：
    - 所有 `ts_*` 时序算子窗口参数仅从配置的离散刻度集合 `window_grid` 采样（默认 `[5, 10, 20, 60, 120]`，硬上限 `1..=252`）；`ts_sma(x, n, m)` 要求 `m` 取 `{1, 2}` 且 `m <= n`；`ts_regbeta_if` 窗口仅取 `>= 5`。
    - 数值字面量仅允许来自小离散集合 `constants`（默认 `[-1.0, 0.0, 0.5, 1.0, 2.0]`）；严禁自由连续浮点常数变异，从源头杜绝调参凑数。
@@ -197,10 +198,13 @@ GP 在单次运行内可能评估 $10^3 \sim 10^4$ 棵候选树，多重检验�
    - 有效 IC 交易日数 `train_ic_periods >= 120`；
    - 1 日截面秩自相关 `rank_autocorr_1d >= min_rank_autocorr`（默认 `0.35`，拦截极端高频噪音翻转）。
 
-2. **复合演化适应度**（符号无关；最终入库时由既有 `auto_flip_sign` 统一正向定向）：
-   $$F_{\text{evo}}(x) = \bigl|\text{ICIR}_{\text{train}}(x)\bigr| \cdot P_{\text{stab}}(x) \cdot P_{\text{turn}}(x) \cdot P_{\text{corr}}(x) - \lambda_{\text{size}} \cdot \max\!\bigl(0,\, N_{\text{nodes}}(x) - N_0\bigr)$$
+2. **复合演化适应度**（受 `quality_gate.auto_flip_sign` 方向契约约束）：
+   - 当 `quality_gate.auto_flip_sign = true`（默认）时，演化期、锦标赛父本选拔、精英保留、Hall-of-Fame 准入排序及 `evo_val` 切分门禁保持符号无关（取 $\bigl|\text{ICIR}_{\text{train}}(x)\bigr|$ / $\bigl|\text{ICIR}_{\text{val}}(x)\bigr|$），最终入库时由既有 `auto_flip_sign` 统一正向定向；
+   - 当 `quality_gate.auto_flip_sign = false` 时，演化适应度、锦标赛父本选拔、精英保留与 Hall-of-Fame 准入/排序严格按**有符号正向 `train_icir > 0`** 择优（`train_icir <= 0` 个体直接淘汰，适应度 $= -\infty$）；`evo_val` 切分门禁（`min_val_icir` / `min_val_icir_ratio`）同步按**有符号正向 `val_icir > 0`** 校验；全靶场 Gate-1 补救阶段对非正 `rank_ic_mean <= 0` 或非正年化 `rank_ic.annualized_ir <= 0` 个体一律**不参与 `window_probe` 补救**。
 
-   其中各因子定义如下（默认超参括号标注）：
+   $$F_{\text{evo}}(x) = \text{ICIR}_{\text{eff}}(x) \cdot P_{\text{stab}}(x) \cdot P_{\text{turn}}(x) \cdot P_{\text{corr}}(x) - \lambda_{\text{size}} \cdot \max\!\bigl(0,\, N_{\text{nodes}}(x) - N_0\bigr)$$
+
+   其中 $\text{ICIR}_{\text{eff}}(x)$ 在 `auto_flip_sign = true` 时取 $\bigl|\text{ICIR}_{\text{train}}(x)\bigr|$，在 `auto_flip_sign = false` 时取 $\text{ICIR}_{\text{train}}(x)$（$\le 0$ 直接淘汰），其余各因子定义如下（默认超参括号标注）：
    - **年化 RankICIR**：$\text{ICIR}_{\text{train}}(x) = \frac{\mu_{\text{IC}}}{\sigma_{\text{IC}}} \cdot \sqrt{252 / H}$，其中 $H$ 为 `ic_horizon`（默认 `1`；若 `sigma_IC <= 1e-12` 则视为退化）。
    - **跨子期稳健因子**：将 `evo_train` 均分为 $S = \max(3, \lfloor T_{\text{train}} / 120 \rfloor)$ 个连续子期（约半年一段），统计与主 IC 方向一致的子期占比 $p_{\text{pos}} \in [0, 1]$：
      $$P_{\text{stab}}(x) = \operatorname{clamp}\!\left(\frac{p_{\text{pos}}}{0.65},\ 0.5,\ 1.0\right)$$
@@ -223,21 +227,23 @@ flowchart TD
     Ckpt --> Evolve["7. 双层锦标赛 + 类型安全交叉/变异/提升生成下代"]
     Evolve --> Loop
 
-    Loop -->|"结束"| ValGate["8. 精英 Top-K 一次性 evo_val 盲测熔断 (方向一致 + 衰减底线)"]
+    Loop -->|"结束"| ValGate["8. 精英 Top-K 一次性 evo_val 盲测熔断 (方向一致 + 衰减底线;\nauto_flip_sign=false 时要求 val_icir > 0)"]
     ValGate -->|"未过"| MarkVal["记录 gp_mining_elites (val_failed)"]
-    ValGate -->|"通过"| Probe["9. 可选标准窗口邻域探测 (复用 WindowProbeConfig)"]
+    ValGate -->|"通过"| FullEval["9. 复用 EvalCandidates (全靶场模拟 + auto_flip_sign + Gate 1)"]
+    FullEval -->|"Gate-1 通过"| Dedup["11. 复用 CurateScreen + ExactDedup (Gate 2 精确去重)"]
+    FullEval -->|"硬失败 / 不可补救"| MarkG1["零探测 · 直接记录 gate1_failed / hash_dup"]
+    FullEval -->|"可补救近似达标"| Probe["10. 可选窗口邻域补救探测 (WindowProbeConfig;\n跳过静态非法变体; auto_flip_sign=false 仅限正向 IC/IR)"]
     Probe -->|"未过"| MarkProbe["记录 window_probe_failed"]
-    Probe -->|"通过"| FullEval["10. 复用 EvalCandidates (全靶场模拟 + auto_flip_sign + Gate 1)"]
-    FullEval -->|"未过"| MarkG1["记录 gate1_failed / hash_dup"]
-    FullEval -->|"通过"| Dedup["11. 复用 CurateScreen + ExactDedup (Gate 2 精确去重)"]
+    Probe -->|"补救通过"| Dedup
     Dedup -->|"撞车"| MarkG2["记录 gate2_dup"]
-    Dedup -->|"通过"| Commit["12. 单 write_tx 原子入库 factors / factor_parents /\nfactor_evals / factor_fingerprints / mining_range_factors / gp_mining_elites"]
+    Dedup -->|"通过"| Commit["12. 单 write_tx 有界重试原子入库 (每候选独立核验并发 delta)\nfactors / factor_parents / factor_evals / factor_fingerprints / mining_arena_factors / gp_mining_elites"]
 ```
 
 **关键原则**：
 - 过程种群（第 `1..7` 步）**绝不写入 `factors` 表**，避免单次运行产生数千条垃圾中间公式污染全局字典和离线 `Factor Curation`。
 - Hall-of-Fame 按**骨架去重**（同 `skeleton_hash` 仅保留 `F_evo` 最高者）维护上限 `K = min(max_accepted * 4, 60)`。
-- 最终入库阶段（第 `10..12` 步）100% 复用现有 LLM 挖掘的全靶场 `[start_date, end_date]` 评测口径、Gate 1 四维质量门控与 Gate 2 精确去重原语，确保 GP 产出因子与 LLM 产出因子在同一 `MiningRange` 下**严格同口径可比**。
+- **首关（Gate-1）与 `window_probe` 职责边界**：首关（Gate-1）通过的候选**直接进入 Gate-2 精确去重**（不额外执行 `window_probe`）；仅当候选未通过 Gate-1 且属于可补救的近似达标失败（无覆盖率不足 / 期数不足 / 高执行摩擦等硬失败；`auto_flip_sign = false` 时还须满足有符号正向 `rank_ic_mean > 0` 且年化 `rank_ic.annualized_ir > 0`）时，才按 `WindowProbeConfig` 触发 `window_probe` 探测（改写时自动跳过静态类型非法窗口变体），硬失败个体保持**零探测**直接短路落库。
+- 最终入库阶段（第 `9..12` 步）100% 复用现有 LLM 挖掘的全靶场 `[start_date, end_date]` 评测口径、Gate 1 四维质量门控与 Gate 2 精确去重原语，确保 GP 产出因子与 LLM 产出因子在同一 `MiningArena` 下**严格同口径可比**。
 
 ---
 
@@ -483,9 +489,9 @@ CREATE INDEX idx_gp_mining_elites_run ON gp_mining_elites(run_id, outcome, elite
 
 ---
 
-## 5. `qworker` 算力协议（`v27`）与控制面调度/计费
+## 5. `qworker` 算力协议（当前 `v50`）与控制面调度/计费
 
-### 5.1 协议扩展（`PROTOCOL_VERSION: 27 -> 28`）
+### 5.1 协议扩展（现行 `PROTOCOL_VERSION = 50`）
 
 - 新增枚举变体：`ComputeKind::EvalGpBatch`、`ComputeRequest::EvalGpBatch(EvalGpBatchRequest)`、`ComputeResponse::EvalGpBatch(EvalGpBatchOutput)`、`WorkloadId::GpRun(i64)`。
 - 核心线缆契约（`#[serde(skip)] blobs` 严格承载压缩指纹二进制附件，严禁 JSON 编码整数数组）：
@@ -572,31 +578,31 @@ pub struct EvalGpBatchOutput {
 
 | 方法 | 路径 | 权限 | 说明与主要错误码 |
 | --- | --- | --- | --- |
-| `GET` | `/api/gp-runs` | `readonly` / `research` / `admin` | 全局分页查询 GP 挖掘任务（支持 `range_id`、`status`、`market`、`limit`、`offset`） |
-| `GET` | `/api/mining-ranges/{target}/gp-runs` | `readonly` / `research` / `admin` | 查询指定靶场下的 GP 任务列表（`JOIN tasks` 投影状态、阶段、核秒、进度） |
-| `POST` | `/api/mining-ranges/{target}/gp-runs` | `research` / `admin` | 在靶场下提交 GP 挖掘任务（归档靶场返回 `409 Conflict`；`crypto` 靶场首期返回 `400 Bad Request`；`seed_only` 无有效种子返回 `400`） |
-| `GET` | `/api/mining-ranges/{target}/gp-runs/{run_id}` | `readonly` / `research` / `admin` | 查询任务详情、`generation_stats` 完整代次曲线与 `elites` 审计列表 |
-| `POST` | `/api/mining-ranges/{target}/gp-runs/{run_id}/pause` | `research` / `admin` | 请求在当前代次边界优雅暂停 |
-| `POST` | `/api/mining-ranges/{target}/gp-runs/{run_id}/resume` | `research` / `admin` | 从最近 `task_checkpoints` 恢复运行 |
-| `POST` | `/api/mining-ranges/{target}/gp-runs/{run_id}/cancel` | `research` / `admin` | 取消排队/运行/暂停中的任务 |
+| `GET` | `/api/gp-runs` | `readonly` / `research` / `admin` | 全局分页查询 GP 挖掘任务（支持 `arena_id`、`status`、`market`、`limit`、`offset`） |
+| `GET` | `/api/mining-arenas/{target}/gp-runs` | `readonly` / `research` / `admin` | 查询指定靶场下的 GP 任务列表（`JOIN tasks` 投影状态、阶段、核秒、进度） |
+| `POST` | `/api/mining-arenas/{target}/gp-runs` | `research` / `admin` | 在靶场下提交 GP 挖掘任务（归档靶场返回 `409 Conflict`；`crypto` 靶场首期返回 `400 Bad Request`；`seed_only` 无有效种子返回 `400`） |
+| `GET` | `/api/mining-arenas/{target}/gp-runs/{run_id}` | `readonly` / `research` / `admin` | 查询任务详情、`generation_stats` 完整代次曲线与 `elites` 审计列表 |
+| `POST` | `/api/mining-arenas/{target}/gp-runs/{run_id}/pause` | `research` / `admin` | 请求在当前代次边界优雅暂停 |
+| `POST` | `/api/mining-arenas/{target}/gp-runs/{run_id}/resume` | `research` / `admin` | 从最近 `task_checkpoints` 恢复运行 |
+| `POST` | `/api/mining-arenas/{target}/gp-runs/{run_id}/cancel` | `research` / `admin` | 取消排队/运行/暂停中的任务 |
 
 **既有接口增量扩展**：
-- `MiningRangeDetail` 增加 `gp_run_count: u64`（`active_task_count` 同步计入活跃 GP 任务）；
-- `MiningRangeModelStats` 增加 GP 引擎效率聚合行（`engine = "gp"`，与 LLM 各模型及 GRU 并列对比任务数、有效入库、通过率、总核秒与单因子平均核秒/Fitness）；
-- `GET /api/factors` 的 `source` 参数与 `GET /api/mining-ranges/{target}/factors` 的 `origin` 参数新增合法值 `gp`；
-- `GET /api/tasks` 的 `kind` 参数新增合法值 `gp`，并投影 `scope_kind = "mining_range"`、`scope_id`、`scope_name` 与精确 `detail_route`。
+- `MiningArenaDetail` 增加 `gp_run_count: u64`（`active_task_count` 同步计入活跃 GP 任务）；
+- `MiningArenaModelStats` 增加 GP 引擎效率聚合行（`engine = "gp"`，与 LLM 各模型及 GRU 并列对比任务数、有效入库、通过率、总核秒与单因子平均核秒/Fitness）；
+- `GET /api/factors` 的 `source` 参数与 `GET /api/mining-arenas/{target}/factors` 的 `origin` 参数新增合法值 `gp`；
+- `GET /api/tasks` 的 `kind` 参数新增合法值 `gp`，并投影 `scope_kind = "mining_arena"`、`scope_id`、`scope_name` 与精确 `detail_route`。
 
 ### 6.2 远程 `qsuite` CLI 规范
 
-与现有 `qsuite gru` / `qsuite range` / `qsuite tasks` 风格保持对称，薄客户端不引入任何计算或数据库依赖：
+与现有 `qsuite gru` / `qsuite arena` / `qsuite tasks` 风格保持对称，薄客户端不引入任何计算或数据库依赖：
 
 ```text
-qsuite gp start --range <TARGET> --config <FILE> [--seed-mode random|hybrid|seed_only] [--field-groups price_volume,daily_basic] [--generations <N>] [--population <N>] [--wait]
-qsuite gp list [--range <TARGET>] [--status <STATUS>]
-qsuite gp show <RUN_ID> [--range <TARGET>]
-qsuite gp pause <RUN_ID> [--range <TARGET>]
-qsuite gp resume <RUN_ID> [--range <TARGET>]
-qsuite gp cancel <RUN_ID> [--range <TARGET>]
+qsuite gp start --arena <TARGET> [--config <FILE>] [--name <NAME>] [--seed-mode random|hybrid|seed_only] [--field-groups ohlcv,fundamental] [--generations <N>] [--population <N>] [--wait]
+qsuite gp list [--arena <TARGET>] [--status <STATUS>]
+qsuite gp show <RUN_ID> --arena <TARGET>
+qsuite gp pause <RUN_ID> --arena <TARGET>
+qsuite gp resume <RUN_ID> --arena <TARGET>
+qsuite gp cancel <RUN_ID> --arena <TARGET>
 
 # 既有查询命令直接支持 gp 筛选
 qsuite factor list --source gp
@@ -610,13 +616,14 @@ name = "hs300-pv-basic-v1"
 
 [seed]
 mode = "hybrid"                      # random | hybrid | seed_only
-source = "range_accepted"            # range_accepted | explicit
+source = "arena_accepted"            # arena_accepted（兼容别名 range_accepted） | explicit
 seed_factor_ids = []                 # source = "explicit" 时填写
 seed_ratio = 0.30
 building_block_prob = 0.40
 
 [space]
-field_groups = ["price_volume", "daily_basic"]
+# 支持规范名（ohlcv/cap_valuation/flow_margin/fundamental/event/intraday/ownership）及既有旧别名（price_volume/daily_basic/money_flow/margin_trading/financial_report/events）
+field_groups = ["ohlcv", "cap_valuation"]
 window_grid = [5, 10, 20, 60, 120]
 constants = [-1.0, 0.0, 0.5, 1.0, 2.0]
 max_ast_depth = 5
@@ -705,7 +712,7 @@ require_neighbor_support = true
 - `crates/qsuite-storage`：`TaskKind::Gp` 序列化/反序列化与 `tasks` 过滤测试；
 - `crates/qsuite-factor-types`：`src/gp.rs` 契约校验、`MiningRangeFactorOrigin::Gp`、`FactorSource::Gp`；
 - `crates/qsuite-factor-store`：`schema_v26.sql` 无损迁移（保留 `v22/v23/v24/v25` 全部列、索引、`sqlite_sequence` 与触发器）、`store/gp.rs`、`mining_ranges.rs` 统计查询；
-- `crates/qsuite-worker-proto`：`PROTOCOL_VERSION = 28`、`ComputeKind::EvalGpBatch`、`blobs` 帧尾校验；
+- `crates/qsuite-worker-proto`：`PROTOCOL_VERSION = 50`、`ComputeKind::EvalGpBatch`、`blobs` 帧尾校验；
 - `bins/qworker`：`EvalGpBatch` 执行器、零 `qsuite-gp` / 零 SQLite 依赖；
 - `crates/qsuite-gp`：零浮点账本违规（`unsafe_code = "forbid"`），仅依赖 `qsuite-core` / `qsuite-factor` / `qsuite-factor-types` / `rand` / `rand_chacha`；
 - `crates/qsuite-research` / `crates/qsuite-jobs`：`WorkloadId::GpRun`、断点恢复、`SupplyForecast`、`add_task_core_secs_in`、`wait_reason` 清零、RBAC `can_read_task_kind` / `can_cancel_task` 放行 `TaskKind::Gp` 给 `research` 与 `admin`；
@@ -721,7 +728,7 @@ require_neighbor_support = true
 按 4 个可独立编译与离线回归的原子阶段推进：
 
 1. **Stage 1（纯数据契约与 STGP 核心引擎）**：落地 `qsuite-factor-types::gp` 与新建 `crates/qsuite-gp`（产生式表、三种种子模式、代数化简、类型安全算子、双层锦标赛、谱系追踪、状态序列化与确定性单测）。
-2. **Stage 2（存储迁移与算力协议）**：落地 `TaskKind::Gp`、`qsuite-factor-store` Migration `v26` 与 `store/gp.rs`、`qsuite-worker-proto` `v28` 与 `qworker` `EvalGpBatch`（含 CSE 共享与二进制指纹附件），更新 `scripts/check-invariants.py`。
+2. **Stage 2（存储迁移与算力协议）**：落地 `TaskKind::Gp`、`qsuite-factor-store` Migration `v26` 与 `store/gp.rs`、`qsuite-worker-proto`（现行 `v50`）与 `qworker` `EvalGpBatch`（含 CSE 共享与二进制指纹附件），更新 `scripts/check-invariants.py`。
 3. **Stage 3（编排调度、HTTP API 与远程 CLI）**：落地 `qsuite-research::gp`、`qsuite-jobs/src/manager/gp.rs`（含断点续跑、`SupplyForecast`、核秒记账）、`qsuited` 路由与 RBAC、`bins/qsuite` 的 `qsuite gp` 子命令族。
 4. **Stage 4（Web 控制台与全量验收）**：按确认后的 [gp-ui-prototype.html](file:///data/home/yizhenfei/.gemini/antigravity/brain/aad64ecb-b58d-4540-8673-25297e708014/gp-ui-prototype.html) 完成 `web/` 组件与接口联调，运行 `./scripts/qa-check.sh all`（含 `static`、web build、`clippy --all-targets -- -D warnings`、`qworker` 构建及 `cargo nextest run`）。
 

@@ -9,6 +9,7 @@ use qsuite_jobs::{
 use qsuite_research::capabilities::{
     build_combine_capabilities_for_market, build_crypto_data_store_capabilities,
     build_data_store_capabilities, build_factor_dsl_capabilities_for_market,
+    build_gp_mining_capabilities,
 };
 use qsuite_strategy_compiler::{builtin_strategy_templates, embedded_sdk_files, sdk_fingerprint};
 use qsuite_strategy_sdk::ABI_VERSION;
@@ -72,6 +73,7 @@ pub(super) async fn capabilities(
                 "models": llm_models,
                 "canonical_field_groups": qsuite_mining::canonical_field_groups()
             },
+            "gp_mining": build_gp_mining_capabilities(),
             "strategy_sdk": {
                 "abi_version": ABI_VERSION,
                 "sdk_fingerprint": sdk_fingerprint(),
