@@ -39,120 +39,6 @@ impl TaskManager {
         .await
     }
 
-    async fn stop_set_build(
-        &self,
-        actor: &TaskActor,
-        target: String,
-        set_id: i64,
-        require_active: bool,
-        wait_for_terminal: bool,
-    ) -> Result<String> {
-        let actor = actor.clone();
-        let (target, task) = self
-            .blocking(move |m| {
-                if require_active {
-                    let cancelled = m.cancel_resolved_for_actor(
-                        &actor,
-                        None,
-                        Some(qsuite_storage::tasks::TaskKind::FactorSet),
-                        |tx| {
-                            let study = FactorService::resolve_study_in(tx, Some(&target))?;
-                            let exists: Option<i64> = tx
-                                .query_row(
-                                    "SELECT id FROM study_factor_sets WHERE id=?1 AND study_id=?2",
-                                    rusqlite::params![set_id, study.id],
-                                    |r| r.get(0),
-                                )
-                                .optional()?;
-                            if exists.is_none() {
-                                return Err(JobsError::NotFound("study factor set"));
-                            }
-                            let task_id: Option<i64> = tx.query_row(
-                                "SELECT max(task_id) FROM study_factor_set_tasks WHERE set_id=?1 AND study_id=?2",
-                                rusqlite::params![set_id, study.id],
-                                |r| r.get(0),
-                            )?;
-                            let id = task_id.ok_or_else(|| {
-                                JobsError::Conflict("factor set has no active build".into())
-                            })?;
-                            Ok((id, Some(study.id)))
-                        },
-                    )?;
-                    return Ok((
-                        cancelled.study_id.unwrap().to_string(),
-                        Some(cancelled.task_id),
-                    ));
-                }
-                let (study_id, active_task_id) = {
-                    let conn = m.db_pool().read();
-                    let study = FactorService::resolve_study_in(&conn, Some(&target))?;
-                    if study.status != StudyStatus::Active {
-                        return Err(JobsError::Conflict(format!(
-                            "study {} is {} and read-only",
-                            study.name, study.status
-                        )));
-                    }
-                    if !qsuite_factor_service::is_editable_study(&study) {
-                        return Err(JobsError::Conflict(
-                            "factor sets are read-only in this study phase".into(),
-                        ));
-                    }
-                    let exists: Option<i64> = conn
-                        .query_row(
-                            "SELECT id FROM study_factor_sets WHERE id=?1 AND study_id=?2",
-                            rusqlite::params![set_id, study.id],
-                            |r| r.get(0),
-                        )
-                        .optional()?;
-                    if exists.is_none() {
-                        return Err(JobsError::NotFound("study factor set"));
-                    }
-                    let task_id: Option<i64> = conn
-                        .query_row(
-                            "SELECT fst.task_id
-                             FROM study_factor_set_tasks fst
-                             INNER JOIN tasks t ON t.task_id = fst.task_id
-                             WHERE fst.set_id=?1 AND fst.study_id=?2
-                               AND t.status IN ('queued','running','pausing','paused')
-                             ORDER BY fst.task_id DESC LIMIT 1",
-                            rusqlite::params![set_id, study.id],
-                            |r| r.get(0),
-                        )
-                        .optional()?;
-                    (study.id, task_id)
-                };
-                let target = study_id.to_string();
-                if let Some(id) = active_task_id {
-                    m.cancel_resolved_for_actor(
-                        &actor,
-                        None,
-                        Some(qsuite_storage::tasks::TaskKind::FactorSet),
-                        |tx| {
-                            let study =
-                                FactorService::resolve_study_in(tx, Some(&study_id.to_string()))?;
-                            if study.status != StudyStatus::Active
-                                || !qsuite_factor_service::is_editable_study(&study)
-                            {
-                                return Err(JobsError::Conflict(format!(
-                                    "study {} is {} and read-only",
-                                    study.name, study.status
-                                )));
-                            }
-                            Ok((id, Some(study.id)))
-                        },
-                    )?;
-                    Ok((target, Some(id)))
-                } else {
-                    Ok((target, None))
-                }
-            })
-            .await?;
-        if wait_for_terminal && let Some(id) = task {
-            self.wait_control(id).await?;
-        }
-        Ok(target)
-    }
-
     pub async fn cancel_study_factor_set(
         &self,
         target: String,
@@ -168,8 +54,38 @@ impl TaskManager {
         target: String,
         set_id: i64,
     ) -> Result<StudyFactorSetDetail> {
+        let actor = actor.clone();
         let target = self
-            .stop_set_build(actor, target, set_id, true, false)
+            .blocking(move |m| {
+                let cancelled = m.cancel_resolved_for_actor(
+                    &actor,
+                    None,
+                    Some(qsuite_storage::tasks::TaskKind::FactorSet),
+                    |tx| {
+                        let study = FactorService::resolve_study_in(tx, Some(&target))?;
+                        let exists: Option<i64> = tx
+                            .query_row(
+                                "SELECT id FROM study_factor_sets WHERE id=?1 AND study_id=?2",
+                                rusqlite::params![set_id, study.id],
+                                |r| r.get(0),
+                            )
+                            .optional()?;
+                        if exists.is_none() {
+                            return Err(JobsError::NotFound("study factor set"));
+                        }
+                        let task_id: Option<i64> = tx.query_row(
+                            "SELECT max(task_id) FROM study_factor_set_tasks WHERE set_id=?1 AND study_id=?2",
+                            rusqlite::params![set_id, study.id],
+                            |r| r.get(0),
+                        )?;
+                        let id = task_id.ok_or_else(|| {
+                            JobsError::Conflict("factor set has no active build".into())
+                        })?;
+                        Ok((id, Some(study.id)))
+                    },
+                )?;
+                Ok(cancelled.study_id.unwrap().to_string())
+            })
             .await?;
         self.blocking(move |m| {
             Ok(m.factor_service()
@@ -179,14 +95,63 @@ impl TaskManager {
     }
 
     pub async fn delete_study_factor_set(&self, target: String, set_id: i64) -> Result<bool> {
-        let target = self
-            .stop_set_build(&TaskActor::Admin, target, set_id, false, true)
+        let wait_ids = self
+            .blocking(move |m| {
+                let stamp = timestamp(Utc::now());
+                let (study_id, wait_ids, ended_epochs, any_cancelled) =
+                    m.db_pool().write_tx(|tx| {
+                        let (study_id, cancelled) =
+                            FactorService::cancel_and_delete_study_factor_set_in(
+                                tx,
+                                Some(&target),
+                                set_id,
+                                &stamp,
+                            )?;
+                        let mut wait_ids = Vec::new();
+                        let mut ended_epochs = Vec::new();
+                        let any_cancelled = !cancelled.is_empty();
+                        for task in cancelled {
+                            if task.status == TaskStatus::Cancelling {
+                                let is_active =
+                                    m.inner.active.lock().unwrap().contains_key(&task.task_id);
+                                if !is_active && m.inner.scheduler.try_lock().is_ok() {
+                                    qsuite_storage::tasks::TaskStore::transition_task_state_in(
+                                        tx,
+                                        task.task_id,
+                                        task.state_version,
+                                        TaskStatus::Cancelled,
+                                        &stamp,
+                                    )?;
+                                    tx.execute(
+                                        "DELETE FROM task_resource_waits WHERE task_id = ?1",
+                                        [task.task_id],
+                                    )?;
+                                    ended_epochs.push((task.task_id, task.run_epoch));
+                                } else {
+                                    wait_ids.push(task.task_id);
+                                }
+                            } else {
+                                tx.execute(
+                                    "DELETE FROM task_resource_waits WHERE task_id = ?1",
+                                    [task.task_id],
+                                )?;
+                            }
+                        }
+                        Ok::<_, JobsError>((study_id, wait_ids, ended_epochs, any_cancelled))
+                    })?;
+                for (tid, epoch) in ended_epochs {
+                    m.inner.cluster.end_epoch(tid, epoch);
+                }
+                if any_cancelled {
+                    m.signal_cancelled(study_id)?;
+                }
+                Ok(wait_ids)
+            })
             .await?;
-        self.blocking(move |m| {
-            Ok(m.factor_service()
-                .delete_study_factor_set(Some(&target), set_id)?)
-        })
-        .await
+        for tid in wait_ids {
+            self.wait_control(tid).await?;
+        }
+        Ok(true)
     }
 
     pub async fn retry_study_factor_set(

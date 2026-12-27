@@ -1974,6 +1974,56 @@ async fn closed_study_readonly_hard_lock_full_http_rbac_matrix() {
                 )
                 .unwrap();
             assert_eq!(tmp_status, "cancelled");
+
+            // Also verify active-study DELETE with an inactive `running` build task finalizes atomically in the same write_tx.
+            let (st_tmp2, tmp_fs2) = bearer_body(
+                &router,
+                "POST",
+                &format!("/api/studies/{sid}/factor-sets"),
+                &research,
+                "",
+                json!({"name": "tmp_del_fs_running", "factor_ids": fids}),
+            )
+            .await;
+            assert_eq!(st_tmp2, 201, "{tmp_fs2}");
+            let tmp_fsid2 = tmp_fs2["id"].as_i64().unwrap();
+            let tmp_tid2 = base_tid + 8;
+            manager
+                .db_pool()
+                .write_tx(|tx| {
+                    tx.execute(
+                        "INSERT INTO tasks(task_id, kind, title, study_id, priority, status, wait_reason, state_version, created_at, enqueued_at, updated_at)
+                         VALUES(?1, 'factor_set', 'tmp_fs_running', ?2, 2, 'running', 'backoff', 1, '2026-01-01', '2026-01-01', '2026-01-01')",
+                        rusqlite::params![tmp_tid2, sid],
+                    )?;
+                    tx.execute(
+                        "INSERT INTO study_factor_set_tasks(task_id, study_id, set_id, segment_seq)
+                         VALUES(?1, ?2, ?3, 1)",
+                        rusqlite::params![tmp_tid2, sid, tmp_fsid2],
+                    )?;
+                    Ok::<_, rusqlite::Error>(())
+                })
+                .unwrap();
+            let (st_del2, del_body2) = bearer_body(
+                &router,
+                "DELETE",
+                &format!("/api/studies/{sid}/factor-sets/{tmp_fsid2}"),
+                &admin,
+                "",
+                json!({}),
+            )
+            .await;
+            assert_eq!(st_del2, 200, "{del_body2}");
+            let tmp_status2: String = manager
+                .db_pool()
+                .read()
+                .query_row(
+                    "SELECT status FROM tasks WHERE task_id=?1",
+                    [tmp_tid2],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(tmp_status2, "cancelled");
         }
 
         // Verify resuming a paused study task succeeds while study is active.
@@ -2353,6 +2403,71 @@ async fn closed_study_readonly_hard_lock_full_http_rbac_matrix() {
         assert_eq!(st_cancel, 200, "{cancelled}");
         assert_eq!(cancelled["status"], "cancelled");
 
+        // Retrying an old cancelled Seed task with a brand-new op_id while another Seed is `cancelling`
+        // on the same closed study must return 409 Conflict (study read-only), NEVER 500 UNIQUE constraint error!
+        let seed_old_tid = base_tid + 14;
+        manager
+            .db_pool()
+            .write_tx(|tx| {
+                tx.execute(
+                    "UPDATE tasks SET status='cancelling' WHERE task_id=?1",
+                    [seed_backoff_tid],
+                )?;
+                tx.execute(
+                    "INSERT INTO tasks(task_id, kind, title, study_id, priority, status, state_version, created_at, enqueued_at, updated_at)
+                     VALUES(?1, 'seed', 'old_cancelled_seed', ?2, 2, 'cancelled', 2, '2026-01-01', '2026-01-01', '2026-01-01')",
+                    rusqlite::params![seed_old_tid, sid],
+                )?;
+                tx.execute(
+                    "INSERT INTO study_seed_runs(task_id, study_id, segment_seq, options_json, consecutive_failures)
+                     VALUES(?1, ?2, ?3, '{}', 0)",
+                    rusqlite::params![seed_old_tid, sid, seg_now],
+                )?;
+                Ok::<_, rusqlite::Error>(())
+            })
+            .unwrap();
+        let pre_retry_tasks: i64 = manager
+            .db_pool()
+            .read()
+            .query_row("SELECT COUNT(*) FROM tasks WHERE study_id=?1", [sid], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        let (st_seed_retry_rs, err_seed_retry_rs) = bearer_body(
+            &router,
+            "POST",
+            &format!("/api/tasks/{seed_old_tid}/retry"),
+            &research,
+            "",
+            json!({"expected_state_version": 2, "op_id": format!("seed_retry_rs_{target_terminal}")}),
+        )
+        .await;
+        assert_eq!(st_seed_retry_rs, 403, "{err_seed_retry_rs}");
+        let (st_seed_retry_ad, err_seed_retry_ad) = bearer_body(
+            &router,
+            "POST",
+            &format!("/api/tasks/{seed_old_tid}/retry"),
+            &admin,
+            "",
+            json!({"expected_state_version": 2, "op_id": format!("seed_retry_ad_{target_terminal}")}),
+        )
+        .await;
+        assert_eq!(st_seed_retry_ad, 409, "{err_seed_retry_ad}");
+        assert!(
+            err_seed_retry_ad["error"]["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("read-only")),
+            "expected read-only conflict on closed-study seed retry, got: {err_seed_retry_ad}"
+        );
+        let post_retry_tasks: i64 = manager
+            .db_pool()
+            .read()
+            .query_row("SELECT COUNT(*) FROM tasks WHERE study_id=?1", [sid], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(post_retry_tasks, pre_retry_tasks);
+
         // Verify zero DB mutations on the sealed study and its assets.
         let (st, after) = bearer(&router, "GET", &format!("/api/studies/{sid}"), &admin, "").await;
         assert_eq!(st, 200);
@@ -2461,4 +2576,245 @@ async fn closed_study_readonly_hard_lock_full_http_rbac_matrix() {
             );
         }
     }
+}
+
+#[tokio::test]
+async fn delete_factor_set_and_seed_retry_atomic_under_concurrent_seal() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let password_hash = String::from_utf8(hash(home, "secret").stdout).unwrap();
+    let mut settings = format!(
+        "[paths]\nhome_dir='data'\n[auth]\nusername='admin'\npassword_hash='{}'\n",
+        password_hash.trim()
+    );
+    let mut issue = |args: &[&str]| {
+        let output = generate(home, args);
+        assert!(output.status.success(), "{:?}", output.stderr);
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let (line, snippet) = stdout.split_once("\n\n").unwrap();
+        let token = line.split_whitespace().last().unwrap();
+        settings.push_str(snippet);
+        token.to_owned()
+    };
+    let admin = issue(&["adm-race", "--role", "admin"]);
+    let research = issue(&["res-race", "--role", "research"]);
+    let file = home.join("qsuited.toml");
+    fs::write(&file, settings).unwrap();
+    let cfg = config::load(Some(file.clone())).unwrap().0.auth.unwrap();
+    let layout = config::resolve(Some(file)).unwrap();
+    let mut jobs_cfg = JobsConfig::new(layout);
+    jobs_cfg.worker.local_enabled = false;
+    let manager = JobManager::new(jobs_cfg).unwrap();
+    manager.disable_auto_dispatch();
+    let service = AuthService::from_config(cfg, &manager.layout().home_dir).unwrap();
+    let router = build_router_with_auth(manager.clone(), home.join("web"), service);
+
+    let mut fids = Vec::new();
+    for (name, expr) in [
+        ("race_f1", "[steps]\noutput='close'"),
+        ("race_f2", "[steps]\noutput='open'"),
+    ] {
+        let (st, f) = bearer_body(
+            &router,
+            "POST",
+            "/api/factors",
+            &research,
+            "",
+            json!({"name": name, "toml": expr}),
+        )
+        .await;
+        assert_eq!(st, 201, "{f}");
+        fids.push(f["id"].as_i64().unwrap());
+    }
+
+    // 1. Concurrent interleaving: DELETE building factor set vs seal (voided) must be strictly atomic per round.
+    for round in 0..8_i64 {
+        let (st, study) = bearer_body(
+            &router,
+            "POST",
+            "/api/studies",
+            &admin,
+            "",
+            json!({
+                "name": format!("race_del_study_{round}"),
+                "universe": "all-stock",
+                "neutralize": "none",
+                "set_default": false,
+                "segments": [
+                    {"name": "s1", "start_date": "2024-01-02", "end_date": "2024-06-28"},
+                    {"name": "s2", "start_date": "2024-07-01", "end_date": "2024-12-31"}
+                ],
+                "phases": [
+                    {"phase_kind": "factor_screening", "segment_seq": 1},
+                    {"phase_kind": "factor_combine", "segment_seq": 1},
+                    {"phase_kind": "holdout_audit", "segment_seq": 2}
+                ]
+            }),
+        )
+        .await;
+        assert_eq!(st, 201, "{study}");
+        let sid = study["id"].as_i64().unwrap();
+        manager
+            .db_pool()
+            .write_tx(|tx| {
+                for &fid in &fids {
+                    tx.execute(
+                        "INSERT INTO study_factors(study_id, factor_id, status, origin, added_at, updated_at)
+                         VALUES(?1, ?2, 'accepted', 'manual', '2026-01-01', '2026-01-01')",
+                        rusqlite::params![sid, fid],
+                    )?;
+                }
+                Ok::<_, rusqlite::Error>(())
+            })
+            .unwrap();
+        let (st, fset) = bearer_body(
+            &router,
+            "POST",
+            &format!("/api/studies/{sid}/factor-sets"),
+            &research,
+            "",
+            json!({"name": format!("race_fs_{round}"), "factor_ids": fids}),
+        )
+        .await;
+        assert_eq!(st, 201, "{fset}");
+        let fsid = fset["id"].as_i64().unwrap();
+        let build_tid = 9400 + round;
+        let init_status = if round % 2 == 0 { "running" } else { "queued" };
+        manager
+            .db_pool()
+            .write_tx(|tx| {
+                tx.execute(
+                    "INSERT INTO tasks(task_id, kind, title, study_id, priority, status, state_version, created_at, enqueued_at, updated_at)
+                     VALUES(?1, 'factor_set', 'race_fs_build', ?2, 2, ?3, 1, '2026-01-01', '2026-01-01', '2026-01-01')",
+                    rusqlite::params![build_tid, sid, init_status],
+                )?;
+                tx.execute(
+                    "INSERT INTO study_factor_set_tasks(task_id, study_id, set_id, segment_seq)
+                     VALUES(?1, ?2, ?3, 1)",
+                    rusqlite::params![build_tid, sid, fsid],
+                )?;
+                Ok::<_, rusqlite::Error>(())
+            })
+            .unwrap();
+
+        let del_path = format!("/api/studies/{sid}/factor-sets/{fsid}");
+        let seal_path = format!("/api/studies/{sid}");
+        let (del_res, seal_res) = tokio::join!(
+            bearer_body(&router, "DELETE", &del_path, &admin, "", json!({})),
+            bearer_body(
+                &router,
+                "PUT",
+                &seal_path,
+                &admin,
+                "",
+                json!({"status": "voided"}),
+            ),
+        );
+        assert_eq!(seal_res.0, 200, "round {round} seal: {:?}", seal_res.1);
+        assert!(
+            del_res.0 == 200 || del_res.0 == 409,
+            "round {round} DELETE must be 200 or 409, got {}: {:?}",
+            del_res.0,
+            del_res.1
+        );
+
+        let conn = manager.db_pool().read();
+        let fs_exists: bool = conn
+            .prepare("SELECT 1 FROM study_factor_sets WHERE id=?1")
+            .unwrap()
+            .exists([fsid])
+            .unwrap();
+        let (task_status, task_err): (String, Option<String>) = conn
+            .query_row(
+                "SELECT status, error_message FROM tasks WHERE task_id=?1",
+                [build_tid],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        if del_res.0 == 200 {
+            assert!(
+                !fs_exists,
+                "round {round}: 200 DELETE must remove factor set"
+            );
+            assert_eq!(task_status, "cancelled");
+            assert_eq!(
+                task_err.as_deref(),
+                Some("因子集已删除，自动取消关联构建任务")
+            );
+        } else {
+            assert!(
+                fs_exists,
+                "round {round}: 409 DELETE must leave factor set intact"
+            );
+            assert_ne!(
+                task_err.as_deref(),
+                Some("因子集已删除，自动取消关联构建任务"),
+                "round {round}: 409 DELETE must NEVER partially cancel task before rollback"
+            );
+        }
+    }
+
+    // 2. Active study with an in-flight `cancelling` Seed task: retrying an old `cancelled` Seed
+    // with a brand-new op_id must return 409 Conflict (never 500 UNIQUE constraint violation).
+    let (st, active_study) = bearer_body(
+        &router,
+        "POST",
+        "/api/studies",
+        &admin,
+        "",
+        json!({
+            "name": "active_seed_conflict_study",
+            "universe": "all-stock",
+            "neutralize": "none",
+            "set_default": false,
+            "segments": [
+                {"name": "s1", "start_date": "2024-01-02", "end_date": "2024-12-31"}
+            ],
+            "phases": [
+                {"phase_kind": "factor_screening", "segment_seq": 1}
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(st, 201, "{active_study}");
+    let active_sid = active_study["id"].as_i64().unwrap();
+    let (old_seed, cancelling_seed) = (9501_i64, 9502_i64);
+    manager
+        .db_pool()
+        .write_tx(|tx| {
+            for (tid, status) in [(old_seed, "cancelled"), (cancelling_seed, "cancelling")] {
+                tx.execute(
+                    "INSERT INTO tasks(task_id, kind, title, study_id, priority, status, state_version, created_at, enqueued_at, updated_at)
+                     VALUES(?1, 'seed', 'seed_t', ?2, 2, ?3, 2, '2026-01-01', '2026-01-01', '2026-01-01')",
+                    rusqlite::params![tid, active_sid, status],
+                )?;
+                tx.execute(
+                    "INSERT INTO study_seed_runs(task_id, study_id, segment_seq, options_json, consecutive_failures)
+                     VALUES(?1, ?2, 1, '{}', 0)",
+                    rusqlite::params![tid, active_sid],
+                )?;
+            }
+            Ok::<_, rusqlite::Error>(())
+        })
+        .unwrap();
+    let (st_act_retry, body_act_retry) = bearer_body(
+        &router,
+        "POST",
+        &format!("/api/tasks/{old_seed}/retry"),
+        &admin,
+        "",
+        json!({"expected_state_version": 2, "op_id": "active_seed_new_op"}),
+    )
+    .await;
+    assert_eq!(st_act_retry, 409, "{body_act_retry}");
+    let active_seed_count: i64 = manager
+        .db_pool()
+        .read()
+        .query_row(
+            "SELECT COUNT(*) FROM tasks WHERE study_id=?1",
+            [active_sid],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(active_seed_count, 2);
 }
