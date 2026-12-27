@@ -5187,3 +5187,778 @@ max_candidates = 2
         "probe contract mismatch must write zero factors"
     );
 }
+
+#[test]
+fn p1_rejected_reserves_never_tighten_watermark_while_accepted_does() {
+    use qsuite_eval::SignalHealthSummary;
+    use qsuite_worker_proto::{ComputeRequest, ComputeResponse, ExactDedupOutput, QualityFailure};
+
+    let tmp = Temp::new();
+    let data = fixture(&tmp.0.join("data"));
+    let store = pooled_store(tmp.0.join("factors.db"));
+    let arena_late = store
+        .create_mining_arena(CreateMiningArenaInput {
+            market: "cn_a",
+            bar_interval: "1d",
+            fee_bps: 0.0,
+            name: "p1_late_2026",
+            universe: "all-stock",
+            benchmark: "000300.SH",
+            min_list_days: 0,
+            neutralize: "none",
+            exec_price: "open",
+            start_date: "2024-01-01",
+            end_date: "2026-12-04",
+            ..Default::default()
+        })
+        .unwrap();
+    let arena_early = store
+        .create_mining_arena(CreateMiningArenaInput {
+            market: "cn_a",
+            bar_interval: "1d",
+            fee_bps: 0.0,
+            name: "p1_early_2024",
+            universe: "all-stock",
+            benchmark: "000300.SH",
+            min_list_days: 0,
+            neutralize: "none",
+            exec_price: "open",
+            start_date: "2024-01-05",
+            end_date: "2024-01-24",
+            ..Default::default()
+        })
+        .unwrap();
+
+    let seed_late = |name: &str, expr_toml: &str| {
+        let checked = qsuite_factor::compile_expr(MarketDomain::CnA, expr_toml).unwrap();
+        let out = store
+            .create_factor(CreateFactorCmd {
+                market: MarketDomain::CnA,
+                name: Some(name),
+                description: None,
+                definition: FactorDefinition::Expr {
+                    checked: &checked,
+                    parents: &[],
+                },
+                origin: FactorCreateOrigin::Mined {
+                    source: MinedFactorSource::Llm,
+                    source_model: Some("m1"),
+                    arena_id: arena_late.id,
+                },
+                on_duplicate: DuplicatePolicy::ReuseOriented,
+            })
+            .unwrap();
+        match out {
+            CreateFactorOutcome::Created { factor } => factor,
+            other => panic!("expected Created, got {other:?}"),
+        }
+    };
+
+    let expr_qf = "[steps]\noutput = 'close'";
+    let expr_corr = "[steps]\noutput = 'open'";
+    let expr_acc = "[steps]\noutput = 'to_raw_number(volume)'";
+    let expr_null = "[steps]\noutput = 'ts_ret(close, 2)'";
+    let expr_base = "[steps]\noutput = 'low'";
+
+    let f_qf = seed_late("late_qf", expr_qf);
+    let f_corr = seed_late("late_corr", expr_corr);
+    let f_acc = seed_late("late_acc", expr_acc);
+    assert_eq!(f_qf.discovery_end_date.as_deref(), Some("2026-12-04"));
+    assert_eq!(f_corr.discovery_end_date.as_deref(), Some("2026-12-04"));
+    assert_eq!(f_acc.discovery_end_date.as_deref(), Some("2026-12-04"));
+
+    let c_null = qsuite_factor::compile_expr(MarketDomain::CnA, expr_null).unwrap();
+    let f_null = match store
+        .create_factor(CreateFactorCmd {
+            market: MarketDomain::CnA,
+            name: Some("manual_null_prior"),
+            description: None,
+            definition: FactorDefinition::Expr {
+                checked: &c_null,
+                parents: &[],
+            },
+            origin: FactorCreateOrigin::Manual { watermark: None },
+            on_duplicate: DuplicatePolicy::RejectExisting,
+        })
+        .unwrap()
+    {
+        CreateFactorOutcome::Created { factor } => factor,
+        other => panic!("expected Created, got {other:?}"),
+    };
+    assert_eq!(f_null.discovery_end_date, None);
+
+    // Seed an accepted base factor in arena_early so we can trigger a TooCorrelated reserve (corr=0.82 < 0.92).
+    let kernel_seed = isolated_kernel(&data, 1);
+    let cfg_seed_raw = r#"
+[llm]
+endpoint = "http://localhost"
+model = "mock"
+[eval]
+start_date = "2024-01-05"
+end_date = "2024-01-24"
+universe = "all-stock"
+benchmark = "000300.SH"
+min_list_days = 0
+neutralize = "none"
+exec_price = "open"
+truncation = 0.25
+[quality_gate]
+auto_flip_sign = false
+min_coverage_ratio = 0.0
+min_ic_periods = 3
+min_rank_ic_mean = 0.0
+min_rank_ic_ann_ir = -100.0
+min_rank_ic_t_stat = -100.0
+min_monotonicity_corr = -1.0
+min_ir = -100.0
+min_fitness = -100.0
+min_margin_bps = -1000000.0
+min_positive_year_ratio = 0.0
+max_single_year_pnl_share = 1.0
+[dedup_gate]
+max_abs_rank_corr = 0.70
+sample_days = 10
+allow_replace = false
+[budget]
+max_rounds = 1
+"#;
+    let cfg_seed = MineConfig::parse_toml(cfg_seed_raw).unwrap();
+    let prov_seed = MockProvider::new(vec![json!({
+        "candidates": [candidate(expr_base, &[])]
+    })]);
+    let mut seed_miner = MineOrchestrator::new(
+        &store,
+        cfg_seed.clone(),
+        cfg_seed_raw.into(),
+        Arc::new(AtomicBool::new(false)),
+        qsuite_mining::LocalComputeBackend::new(kernel_seed),
+    )
+    .with_mining_arena_id(arena_early.id);
+    let seed_sum = seed_miner.run(&prov_seed, None, None).unwrap();
+    assert_eq!(seed_sum.total_accepted, 1);
+    let base_id = store
+        .list_mining_arena_factors(&arena_early.id.to_string(), &Default::default())
+        .unwrap()
+        .items[0]
+        .factor_id;
+
+    // 1. QualityFailed reserve in arena_early: passes panel health + near-miss IC/t-stat, fails Gate 1 (min_fitness=100).
+    let qf_raw = cfg_seed_raw.replace("min_fitness = -100.0", "min_fitness = 100.0");
+    let qf_cfg = MineConfig::parse_toml(&qf_raw).unwrap();
+    struct ReserveMockBackend {
+        inner: qsuite_mining::LocalComputeBackend,
+        mode: &'static str,
+        conflict_base_id: i64,
+    }
+    impl qsuite_mining::ComputeBackend for ReserveMockBackend {
+        fn manifest_id(&self) -> Option<String> {
+            self.inner.manifest_id()
+        }
+        fn execute(
+            &mut self,
+            req: ComputeRequest,
+            stop: &AtomicBool,
+        ) -> Result<ComputeResponse, LlmError> {
+            match req {
+                ComputeRequest::EvalCandidates(batch) => {
+                    let ComputeResponse::CandidatesEvaluated(mut out) = self
+                        .inner
+                        .execute(ComputeRequest::EvalCandidates(batch), stop)?
+                    else {
+                        panic!("expected CandidatesEvaluated");
+                    };
+                    if self.mode == "qf_reserve" {
+                        for item in &mut out.items {
+                            if let Ok(Some(q)) = &mut item.evaluation {
+                                q.verdict.passed = false;
+                                q.verdict.failures = vec![QualityFailure::LowFitness];
+                                q.fingerprint = None;
+                                q.health = SignalHealthSummary {
+                                    valid_days: 20,
+                                    coverage_ratio: 0.95,
+                                    max_tie_ratio: 0.05,
+                                    rank_autocorr_1d: Some(0.5),
+                                    max_pos_rank_ic: 0.05,
+                                    max_pos_rank_ic_t_stat: 3.5,
+                                    max_abs_rank_ic: 0.05,
+                                    max_abs_rank_ic_t_stat: 3.5,
+                                };
+                            }
+                        }
+                    }
+                    Ok(ComputeResponse::CandidatesEvaluated(out))
+                }
+                ComputeRequest::ExactDedup(batch) if self.mode == "corr_reserve" => {
+                    let mut hist = BTreeMap::new();
+                    for c in &batch.candidates {
+                        // 0.82 >= 0.70 (TooCorrelated) and < 0.92 (should_persist_correlated_reserve == true).
+                        hist.insert(c.candidate_pos, vec![(self.conflict_base_id, 0.82)]);
+                    }
+                    Ok(ComputeResponse::DedupCompleted(ExactDedupOutput {
+                        historical_conflicts_by_pos: hist,
+                        ..Default::default()
+                    }))
+                }
+                other => self.inner.execute(other, stop),
+            }
+        }
+        fn execute_screen_stream(
+            &mut self,
+            req: qsuite_worker_proto::LogicalScreenRequest,
+            provider: &dyn qsuite_worker_proto::ScreenShardProvider,
+            stop: &AtomicBool,
+            on_chunk: &mut qsuite_worker_proto::ScreenChunkCallback<'_>,
+        ) -> Result<(), LlmError> {
+            if self.mode == "corr_reserve" {
+                let matches = vec![
+                    vec![qsuite_worker_proto::CoarseMatchWire {
+                        id: self.conflict_base_id,
+                        approx_abs_corr: 0.82,
+                        approx_corr: 0.82,
+                    }];
+                    req.candidates.len()
+                ];
+                let _ = on_chunk(qsuite_worker_proto::LogicalScreenChunk {
+                    shard_id: 0,
+                    target_revision: 0,
+                    candidate_range: 0..req.candidates.len(),
+                    comparisons: req.candidates.len() as u64,
+                    matches,
+                });
+                return Ok(());
+            }
+            self.inner
+                .execute_screen_stream(req, provider, stop, on_chunk)
+        }
+    }
+
+    let prov_qf = MockProvider::new(vec![json!({
+        "candidates": [candidate(expr_qf, &[])]
+    })]);
+    let mut miner_qf = MineOrchestrator::new(
+        &store,
+        qf_cfg,
+        qf_raw,
+        Arc::new(AtomicBool::new(false)),
+        ReserveMockBackend {
+            inner: qsuite_mining::LocalComputeBackend::new(isolated_kernel(&data, 1)),
+            mode: "qf_reserve",
+            conflict_base_id: base_id,
+        },
+    )
+    .with_mining_arena_id(arena_early.id);
+    let qf_sum = miner_qf.run(&prov_qf, None, None).unwrap();
+    assert_eq!(qf_sum.total_accepted, 0);
+    let qf_attempts = store.list_mining_attempts(qf_sum.run_id).unwrap();
+    assert_eq!(qf_attempts[0].outcome, MiningOutcome::QualityFailed);
+    assert_eq!(qf_attempts[0].factor_id, Some(f_qf.id));
+    let qf_in_early = store
+        .get_factor_in_arena(arena_early.id, &f_qf.id.to_string())
+        .unwrap();
+    assert_eq!(qf_in_early.status, FactorStatus::Rejected);
+    assert_eq!(
+        store
+            .get_global_factor(&f_qf.id.to_string())
+            .unwrap()
+            .discovery_end_date
+            .as_deref(),
+        Some("2026-12-04"),
+        "QualityFailed reserve in early arena must NOT tighten global discovery_end_date"
+    );
+
+    // 2. TooCorrelated reserve in arena_early (corr=0.82 < 0.92): persisted as rejected reserve,
+    //    must NOT tighten global discovery_end_date.
+    let prov_corr = MockProvider::new(vec![json!({
+        "candidates": [candidate(expr_corr, &[])]
+    })]);
+    let mut miner_corr = MineOrchestrator::new(
+        &store,
+        cfg_seed.clone(),
+        cfg_seed_raw.into(),
+        Arc::new(AtomicBool::new(false)),
+        ReserveMockBackend {
+            inner: qsuite_mining::LocalComputeBackend::new(isolated_kernel(&data, 1)),
+            mode: "corr_reserve",
+            conflict_base_id: base_id,
+        },
+    )
+    .with_mining_arena_id(arena_early.id);
+    let corr_sum = miner_corr.run(&prov_corr, None, None).unwrap();
+    assert_eq!(corr_sum.total_accepted, 0);
+    let corr_attempts = store.list_mining_attempts(corr_sum.run_id).unwrap();
+    assert_eq!(corr_attempts[0].outcome, MiningOutcome::TooCorrelated);
+    assert_eq!(corr_attempts[0].factor_id, Some(f_corr.id));
+    let corr_in_early = store
+        .get_factor_in_arena(arena_early.id, &f_corr.id.to_string())
+        .unwrap();
+    assert_eq!(corr_in_early.status, FactorStatus::Rejected);
+    assert_eq!(
+        store
+            .get_global_factor(&f_corr.id.to_string())
+            .unwrap()
+            .discovery_end_date
+            .as_deref(),
+        Some("2026-12-04"),
+        "TooCorrelated reserve in early arena must NOT tighten global discovery_end_date"
+    );
+
+    // 3. Genuine Accepted admission in early arena DOES tighten f_acc to 2024-01-24,
+    //    while manual NULL prior f_null stays NULL.
+    let arena_early_accept = store
+        .create_mining_arena(CreateMiningArenaInput {
+            market: "cn_a",
+            bar_interval: "1d",
+            fee_bps: 0.0,
+            name: "p1_early_accept_2024",
+            universe: "all-stock",
+            benchmark: "000300.SH",
+            min_list_days: 0,
+            neutralize: "none",
+            exec_price: "open",
+            start_date: "2024-01-05",
+            end_date: "2024-01-24",
+            ..Default::default()
+        })
+        .unwrap();
+    let mut acc_cfg = cfg_seed.clone();
+    acc_cfg.quality_gate.auto_flip_sign = true;
+    acc_cfg.dedup_gate.max_abs_rank_corr = 0.9999;
+    let acc_raw = toml::to_string(&acc_cfg).unwrap();
+    let prov_acc = MockProvider::new(vec![json!({
+        "candidates": [candidate(expr_acc, &[]), candidate(expr_null, &[])]
+    })]);
+    let mut miner_acc = MineOrchestrator::new(
+        &store,
+        acc_cfg,
+        acc_raw,
+        Arc::new(AtomicBool::new(false)),
+        ReserveMockBackend {
+            inner: qsuite_mining::LocalComputeBackend::new(isolated_kernel(&data, 1)),
+            mode: "normal",
+            conflict_base_id: base_id,
+        },
+    )
+    .with_mining_arena_id(arena_early_accept.id);
+    let acc_sum = miner_acc.run(&prov_acc, None, None).unwrap();
+    assert_eq!(acc_sum.total_accepted, 2);
+    assert_eq!(
+        store
+            .get_global_factor(&f_acc.id.to_string())
+            .unwrap()
+            .discovery_end_date
+            .as_deref(),
+        Some("2024-01-24"),
+        "Accepted admission in early arena must tighten global discovery_end_date"
+    );
+    assert_eq!(
+        store
+            .get_global_factor(&f_null.id.to_string())
+            .unwrap()
+            .discovery_end_date,
+        None,
+        "Manual NULL watermark must remain NULL even after Accepted admission"
+    );
+}
+
+#[test]
+fn p2_stored_equiv_verbose_spelling_not_rejected_as_too_complex_and_flip_still_blocked() {
+    use qsuite_worker_proto::{ComputeRequest, ComputeResponse};
+    let tmp = Temp::new();
+    let data = fixture(&tmp.0.join("data"));
+    let store = pooled_store(tmp.0.join("factors.db"));
+    let arena_late = store
+        .create_mining_arena(CreateMiningArenaInput {
+            market: "cn_a",
+            bar_interval: "1d",
+            fee_bps: 0.0,
+            name: "p2_late_2026",
+            universe: "all-stock",
+            benchmark: "000300.SH",
+            min_list_days: 0,
+            neutralize: "none",
+            exec_price: "open",
+            start_date: "2024-01-01",
+            end_date: "2026-12-04",
+            ..Default::default()
+        })
+        .unwrap();
+    let arena_early = store
+        .create_mining_arena(CreateMiningArenaInput {
+            market: "cn_a",
+            bar_interval: "1d",
+            fee_bps: 0.0,
+            name: "p2_early_2024",
+            universe: "all-stock",
+            benchmark: "000300.SH",
+            min_list_days: 0,
+            neutralize: "none",
+            exec_price: "open",
+            start_date: "2024-01-05",
+            end_date: "2024-01-24",
+            ..Default::default()
+        })
+        .unwrap();
+
+    // Arena 1 stores a verbose spelling (depth=6, nodes=6) that is oriented-algebraically
+    // equivalent to concise `to_raw_number(volume)` (depth=2, nodes=2).
+    let verbose_toml = "[steps]\noutput = '-(neg(-(neg(to_raw_number(volume)))))'";
+    let concise_toml = "[steps]\noutput = 'to_raw_number(volume)'";
+    let verbose_checked = qsuite_factor::compile_expr(MarketDomain::CnA, verbose_toml).unwrap();
+    let concise_checked = qsuite_factor::compile_expr(MarketDomain::CnA, concise_toml).unwrap();
+    assert_eq!(
+        verbose_checked.oriented_canonical_hash,
+        concise_checked.oriented_canonical_hash
+    );
+    assert_ne!(verbose_checked.expr_hash, concise_checked.expr_hash);
+
+    let f_late = match store
+        .create_factor(CreateFactorCmd {
+            market: MarketDomain::CnA,
+            name: Some("verbose_late"),
+            description: None,
+            definition: FactorDefinition::Expr {
+                checked: &verbose_checked,
+                parents: &[],
+            },
+            origin: FactorCreateOrigin::Mined {
+                source: MinedFactorSource::Llm,
+                source_model: Some("m1"),
+                arena_id: arena_late.id,
+            },
+            on_duplicate: DuplicatePolicy::ReuseOriented,
+        })
+        .unwrap()
+    {
+        CreateFactorOutcome::Created { factor } => factor,
+        other => panic!("expected Created, got {other:?}"),
+    };
+    assert_eq!(f_late.discovery_end_date.as_deref(), Some("2026-12-04"));
+
+    // Arena 2 sets strict complexity_gate (max_ast_nodes=4, max_ast_depth=2):
+    // - `concise_toml` (depth=2, nodes=2) passes, rebinds to `verbose_toml` (depth=6, nodes=6),
+    //   and MUST still be Accepted (NOT ComplexityExceeded) and tighten watermark to 2024-12-31.
+    // - `flip_toml` (`-to_raw_number(volume)` has depth=3, or `-ts_mean(close, 2)` -> own sign-flip
+    //   exceeds max_ast_depth=2) MUST still be rejected as ComplexityExceeded!
+    let flip_candidate_toml = "[steps]\noutput = 'cs_rank(close)'";
+    let raw = r#"
+[llm]
+endpoint = "http://localhost"
+model = "mock"
+[eval]
+start_date = "2024-01-05"
+end_date = "2024-01-24"
+universe = "all-stock"
+benchmark = "000300.SH"
+min_list_days = 0
+neutralize = "none"
+exec_price = "open"
+truncation = 0.25
+[complexity_gate]
+max_ast_nodes = 4
+max_ast_depth = 2
+[quality_gate]
+auto_flip_sign = true
+min_coverage_ratio = 0.0
+min_ic_periods = 3
+min_rank_ic_mean = 0.0
+min_rank_ic_ann_ir = -100.0
+min_rank_ic_t_stat = -100.0
+min_monotonicity_corr = -1.0
+min_ir = -100.0
+min_fitness = -100.0
+min_margin_bps = -1000000.0
+min_positive_year_ratio = 0.0
+max_single_year_pnl_share = 1.0
+[dedup_gate]
+max_abs_rank_corr = 0.9999
+sample_days = 10
+allow_replace = false
+[budget]
+max_rounds = 1
+"#;
+
+    // Force `flip_candidate_toml` to undergo auto_flip_sign (`neg(cs_rank(close))`, depth=3 > 2),
+    // while `concise_toml` stays unflipped (depth=2 <= 2) and rebinds to `verbose_toml`.
+    struct FlipOneBackend {
+        inner: qsuite_mining::LocalComputeBackend,
+        flip_expr: String,
+    }
+    impl qsuite_mining::ComputeBackend for FlipOneBackend {
+        fn manifest_id(&self) -> Option<String> {
+            self.inner.manifest_id()
+        }
+        fn execute(
+            &mut self,
+            mut req: ComputeRequest,
+            stop: &AtomicBool,
+        ) -> Result<ComputeResponse, LlmError> {
+            if let ComputeRequest::EvalCandidates(ref mut batch) = req {
+                let mut flipped_keys = Vec::new();
+                for item in &mut batch.items {
+                    if item.expr_toml == self.flip_expr && batch.quality_gate.auto_flip_sign {
+                        let flipped =
+                            qsuite_worker_proto::negate_factor_toml(&item.expr_toml).unwrap();
+                        flipped_keys.push((item.key_id, item.expr_toml.clone(), flipped.clone()));
+                        item.expr_toml = flipped;
+                    }
+                }
+                let mut fixed_gate_batch = batch.clone();
+                if !flipped_keys.is_empty() {
+                    fixed_gate_batch.quality_gate.auto_flip_sign = false;
+                }
+                let ComputeResponse::CandidatesEvaluated(mut out) = self
+                    .inner
+                    .execute(ComputeRequest::EvalCandidates(fixed_gate_batch), stop)?
+                else {
+                    panic!("expected CandidatesEvaluated");
+                };
+                for (key_id, orig, _flipped) in flipped_keys {
+                    if let Some(res) = out.items.iter_mut().find(|it| it.key_id == key_id) {
+                        res.unflipped_toml = Some(orig);
+                    }
+                }
+                return Ok(ComputeResponse::CandidatesEvaluated(out));
+            }
+            self.inner.execute(req, stop)
+        }
+    }
+
+    let cfg = MineConfig::parse_toml(raw).unwrap();
+    let provider = MockProvider::new(vec![json!({
+        "candidates": [
+            candidate(concise_toml, &[]),
+            candidate(flip_candidate_toml, &[])
+        ]
+    })]);
+    let mut miner = MineOrchestrator::new(
+        &store,
+        cfg,
+        raw.into(),
+        Arc::new(AtomicBool::new(false)),
+        FlipOneBackend {
+            inner: qsuite_mining::LocalComputeBackend::new(isolated_kernel(&data, 1)),
+            flip_expr: flip_candidate_toml.into(),
+        },
+    )
+    .with_mining_arena_id(arena_early.id);
+    let summary = miner.run(&provider, None, None).unwrap();
+    assert_eq!(summary.total_accepted, 1);
+
+    let attempts = store.list_mining_attempts(summary.run_id).unwrap();
+    assert_eq!(attempts.len(), 2);
+    assert_eq!(
+        attempts[0].outcome,
+        MiningOutcome::Accepted,
+        "concise candidate rebound to verbose stored equiv must be Accepted"
+    );
+    assert_eq!(attempts[0].factor_id, Some(f_late.id));
+    assert_eq!(
+        attempts[1].outcome,
+        MiningOutcome::ComplexityExceeded,
+        "candidate whose own sign-flip exceeds max_ast_depth must remain ComplexityExceeded"
+    );
+    assert_eq!(
+        store
+            .get_global_factor(&f_late.id.to_string())
+            .unwrap()
+            .discovery_end_date
+            .as_deref(),
+        Some("2024-01-24")
+    );
+}
+
+#[test]
+fn p2_crypto_stored_equiv_rebinds_and_tightens_watermark() {
+    use qsuite_eval::{TimeSeriesEvalMetrics, TimeSeriesEvalReport, TimeSeriesPositionMode};
+    use qsuite_worker_proto::{ComputeRequest, ComputeResponse};
+
+    struct CryptoEquivBackend;
+    impl qsuite_mining::ComputeBackend for CryptoEquivBackend {
+        fn manifest_id(&self) -> Option<String> {
+            None
+        }
+        fn execute(
+            &mut self,
+            req: ComputeRequest,
+            _stop: &AtomicBool,
+        ) -> Result<ComputeResponse, LlmError> {
+            let ComputeRequest::EvalCryptoFactor(eval_req) = req else {
+                return Err(LlmError::Config("unexpected non-crypto request".into()));
+            };
+            let checked = qsuite_factor::compile_expr(MarketDomain::Crypto, &eval_req.spec_toml)
+                .map_err(|e| LlmError::Config(e.to_string()))?;
+            let end_ms = eval_req.eval_config.end_time_ms.unwrap();
+            let eval_config_hash = qsuite_eval::time_series_eval_config_hash(
+                &checked.expr_hash,
+                &eval_req.instruments,
+                &eval_req.eval_config,
+                end_ms,
+            )
+            .map_err(|e| LlmError::Config(e.to_string()))?;
+            let report = TimeSeriesEvalReport {
+                expr_hash: checked.expr_hash,
+                eval_config_hash,
+                interval: eval_req.eval_config.interval.to_string(),
+                instruments: eval_req.instruments,
+                position_mode: TimeSeriesPositionMode::LongShort,
+                exec_price: Some(eval_req.eval_config.exec_price),
+                fee_bps: eval_req.eval_config.fee_bps,
+                start_time_ms: eval_req.eval_config.start_time_ms,
+                end_time_ms: end_ms,
+                data_cutoff_time_ms: end_ms,
+                metrics: TimeSeriesEvalMetrics {
+                    bars: 720,
+                    days: 30.0,
+                    total_net_return: 0.35,
+                    total_gross_return: 0.40,
+                    total_funding_drag: 0.01,
+                    total_fee_drag: 0.04,
+                    ann_net_return: 1.2,
+                    net_sharpe: Some(2.1),
+                    gross_sharpe: Some(2.2),
+                    net_sortino: Some(2.3),
+                    net_calmar: Some(2.5),
+                    max_drawdown: 0.08,
+                    max_dd_duration_days: 4.0,
+                    profit_factor: Some(1.6),
+                    net_bps_per_turnover: Some(8.0),
+                    daily_turnover: 0.4,
+                    long_net_sharpe: Some(2.1),
+                    long_net_return: 0.20,
+                    short_net_sharpe: Some(2.1),
+                    short_net_return: 0.15,
+                    benchmark_net_return: 0.10,
+                    excess_vs_hodl: 0.25,
+                    positive_subperiod_ratio: 0.8,
+                    worst_subperiod_sharpe: Some(0.5),
+                    active_exposure_ratio: 0.75,
+                    valid_coverage_ratio: 0.95,
+                    first_valid_time_ms: Some(eval_req.eval_config.start_time_ms),
+                    signal_half_life_bars: Some(12.0),
+                    bankrupted: false,
+                    bankruptcy_time_ms: None,
+                },
+                subperiods: Vec::new(),
+                daily_curve: Vec::new(),
+            };
+            Ok(ComputeResponse::CryptoFactorEvaluated(Box::new(report)))
+        }
+    }
+
+    let tmp = Temp::new();
+    let store = FactorService::open_pool_default(tmp.0.join("factors.db")).unwrap();
+    let arena_late = store
+        .create_mining_arena(CreateMiningArenaInput {
+            market: "crypto",
+            bar_interval: "1h",
+            fee_bps: 5.0,
+            name: "crypto_late_2026",
+            universe: "BTCUSDT-PERP.BINANCE",
+            benchmark: "BTCUSDT.BINANCE",
+            min_list_days: 0,
+            neutralize: "none",
+            exec_price: "open",
+            start_date: "2024-01-01",
+            end_date: "2026-12-04",
+            ..Default::default()
+        })
+        .unwrap();
+    let arena_early = store
+        .create_mining_arena(CreateMiningArenaInput {
+            market: "crypto",
+            bar_interval: "1h",
+            fee_bps: 5.0,
+            name: "crypto_early_2024",
+            universe: "BTCUSDT-PERP.BINANCE",
+            benchmark: "BTCUSDT.BINANCE",
+            min_list_days: 0,
+            neutralize: "none",
+            exec_price: "open",
+            start_date: "2024-01-01",
+            end_date: "2024-12-31",
+            ..Default::default()
+        })
+        .unwrap();
+
+    let verbose_toml = "[steps]\noutput = '-(neg(-(neg(to_raw_number(volume)))))'";
+    let concise_toml = "[steps]\noutput = 'to_raw_number(volume)'";
+    let verbose_checked = qsuite_factor::compile_expr(MarketDomain::Crypto, verbose_toml).unwrap();
+    let concise_checked = qsuite_factor::compile_expr(MarketDomain::Crypto, concise_toml).unwrap();
+    assert_eq!(
+        verbose_checked.oriented_canonical_hash,
+        concise_checked.oriented_canonical_hash
+    );
+    assert_ne!(verbose_checked.expr_hash, concise_checked.expr_hash);
+
+    let f_late = match store
+        .create_factor(CreateFactorCmd {
+            market: MarketDomain::Crypto,
+            name: Some("crypto_verbose_late"),
+            description: None,
+            definition: FactorDefinition::Expr {
+                checked: &verbose_checked,
+                parents: &[],
+            },
+            origin: FactorCreateOrigin::Mined {
+                source: MinedFactorSource::Llm,
+                source_model: Some("m1"),
+                arena_id: arena_late.id,
+            },
+            on_duplicate: DuplicatePolicy::ReuseOriented,
+        })
+        .unwrap()
+    {
+        CreateFactorOutcome::Created { factor } => factor,
+        other => panic!("expected Created, got {other:?}"),
+    };
+    assert_eq!(f_late.discovery_end_date.as_deref(), Some("2026-12-04"));
+
+    let raw = r#"
+[llm]
+endpoint = "http://localhost"
+model = "mock"
+[eval]
+start_date = "2024-01-01"
+end_date = "2024-12-31"
+universe = "BTCUSDT-PERP.BINANCE"
+benchmark = "BTCUSDT.BINANCE"
+min_list_days = 0
+neutralize = "none"
+exec_price = "open"
+[complexity_gate]
+max_ast_nodes = 4
+max_ast_depth = 2
+[quality_gate]
+auto_flip_sign = false
+[budget]
+max_rounds = 1
+max_candidates = 2
+"#;
+    let config = MineConfig::deserialize_toml(raw).unwrap();
+    let provider = MockProvider::new(vec![json!({
+        "candidates": [candidate(concise_toml, &[])]
+    })]);
+    let mut miner = MineOrchestrator::new(
+        &store,
+        config,
+        raw.into(),
+        Arc::new(AtomicBool::new(false)),
+        CryptoEquivBackend,
+    )
+    .with_mining_arena_id(arena_early.id);
+    let summary = miner.run(&provider, None, None).unwrap();
+    assert_eq!(summary.total_accepted, 1);
+
+    let attempts = store.list_mining_attempts(summary.run_id).unwrap();
+    assert_eq!(attempts.len(), 1);
+    assert_eq!(attempts[0].outcome, MiningOutcome::Accepted);
+    assert_eq!(attempts[0].factor_id, Some(f_late.id));
+    assert_eq!(
+        store
+            .get_global_factor(&f_late.id.to_string())
+            .unwrap()
+            .discovery_end_date
+            .as_deref(),
+        Some("2024-12-31")
+    );
+}

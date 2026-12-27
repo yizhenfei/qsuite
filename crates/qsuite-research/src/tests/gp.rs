@@ -1521,3 +1521,1115 @@ fn gp_window_probe_and_quota_exceeded_are_recorded() {
         }
     }
 }
+
+#[test]
+fn gp_window_probe_rebinds_stored_equivalent_and_tightens_watermark() {
+    let f = Fixture::empty();
+    let svc = &f.store;
+    let blobs_dir = f.dir.join("blobs");
+    let arena_late = svc
+        .create_mining_arena(CreateMiningArenaInput {
+            market: "cn_a",
+            bar_interval: "1d",
+            fee_bps: 0.0,
+            name: "gp-probe-late-2026",
+            description: "",
+            universe: "all-stock",
+            benchmark: "000300.SH",
+            min_list_days: 60,
+            neutralize: "sector",
+            exec_price: "open",
+            start_date: "2020-01-01",
+            end_date: "2026-12-04",
+            ..Default::default()
+        })
+        .unwrap();
+    let arena_early = svc
+        .create_mining_arena(CreateMiningArenaInput {
+            market: "cn_a",
+            bar_interval: "1d",
+            fee_bps: 0.0,
+            name: "gp-probe-early-2024",
+            description: "",
+            universe: "all-stock",
+            benchmark: "000300.SH",
+            min_list_days: 60,
+            neutralize: "sector",
+            exec_price: "open",
+            start_date: "2020-01-01",
+            end_date: "2024-12-31",
+            ..Default::default()
+        })
+        .unwrap();
+
+    // Arena 1 stores a verbose equivalent spelling with different expr_hash and same oriented_canonical_hash.
+    let verbose_toml = "[steps]\noutput = 'cs_rank(cs_rank(ts_mean(close, 20)))'";
+    let concise_toml = "[steps]\noutput = 'cs_rank(ts_mean(close, 20))'";
+    let verbose_checked = qsuite_factor::compile_expr(MarketDomain::CnA, verbose_toml).unwrap();
+    let concise_checked = qsuite_factor::compile_expr(MarketDomain::CnA, concise_toml).unwrap();
+    assert_eq!(
+        verbose_checked.oriented_canonical_hash,
+        concise_checked.oriented_canonical_hash
+    );
+    assert_ne!(verbose_checked.expr_hash, concise_checked.expr_hash);
+
+    let late_report = mock_report(&verbose_checked.expr_hash, "2026-12-04");
+    let late_saved = svc
+        .arenas()
+        .save_mined_factor(SaveMinedFactorCmd {
+            arena_id: arena_late.id,
+            factor: CreateFactorCmd {
+                market: MarketDomain::CnA,
+                name: Some("gp_late_equiv"),
+                description: None,
+                definition: FactorDefinition::Expr {
+                    checked: &verbose_checked,
+                    parents: &[],
+                },
+                origin: FactorCreateOrigin::Mined {
+                    source: MinedFactorSource::Gp,
+                    source_model: Some("stgp"),
+                    arena_id: arena_late.id,
+                },
+                on_duplicate: DuplicatePolicy::ReuseOriented,
+            },
+            eval: EvalReportPayload::CrossSectional(&late_report),
+            fingerprint: None,
+            status: MiningArenaFactorStatus::Accepted,
+            status_note: None,
+        })
+        .unwrap();
+    assert_eq!(
+        late_saved.factor.discovery_end_date.as_deref(),
+        Some("2026-12-04")
+    );
+
+    let cfg = GpMineConfig {
+        name: "gp_probe_rebind".into(),
+        seed: GpSeedConfig {
+            mode: GpSeedMode::Random,
+            source: GpSeedSource::ArenaAccepted,
+            seed_factor_ids: Vec::new(),
+            seed_ratio: 0.0,
+            building_block_prob: 0.0,
+        },
+        evolution: GpEvolutionConfig {
+            population_size: 16,
+            generations: 1,
+            rng_seed: 23,
+            elitism_count: 4,
+            tournament_size: 2,
+            max_accepted: 1,
+            ..Default::default()
+        },
+        window_probe: qsuite_factor_types::gate::WindowProbeConfig {
+            enabled: true,
+            grid: vec![5, 10, 20, 40],
+            require_neighbor_support: false,
+        },
+        dedup_gate: qsuite_factor_types::gate::DedupGateConfig {
+            max_abs_rank_corr: 0.99,
+            coarse_margin: 0.01,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+
+    struct ProbeRebindBackend {
+        blobs_dir: std::path::PathBuf,
+        concise_toml: String,
+        verbose_toml: String,
+        rebind_calls: usize,
+        mismatch_rebind: bool,
+        seq: AtomicUsize,
+    }
+    impl KernelBackend for ProbeRebindBackend {
+        fn execute_request(
+            &mut self,
+            req: ComputeRequest,
+            _stop: &AtomicBool,
+        ) -> Result<ComputeResponse, ProtoError> {
+            match req {
+                ComputeRequest::EvalGpBatch(batch) => {
+                    let items = batch
+                        .items
+                        .into_iter()
+                        .map(|item| {
+                            let k = self.seq.fetch_add(1, Ordering::Relaxed);
+                            EvalGpBatchItemResult {
+                                key_id: item.key_id,
+                                metrics: Ok(GpFastMetrics {
+                                    coverage_ratio: 0.9,
+                                    max_tie_ratio: 0.05,
+                                    ic_periods: 120,
+                                    rank_ic_mean: Some(0.05),
+                                    rank_ic_std: Some(0.06),
+                                    rank_ic_ann_ir: Some(1.2 + (k % 10) as f64 * 0.1),
+                                    pos_subperiod_ratio: 0.75,
+                                    rank_autocorr_1d: Some(0.5),
+                                    viable: true,
+                                }),
+                                fingerprint: None,
+                            }
+                        })
+                        .collect();
+                    Ok(ComputeResponse::GpBatchEvaluated(EvalGpBatchOutput {
+                        meta: ContextMeta {
+                            warmup_days: batch.warmup_days,
+                            fp_config_hash: "gp-rebind-fp".into(),
+                            panel_scope: "rebind_scope".into(),
+                            expected_dims: (4, 4),
+                        },
+                        items,
+                        perf: DataEnginePerf::default(),
+                        batch: EvalBatchPerf::default(),
+                        blobs: Vec::new(),
+                    }))
+                }
+                ComputeRequest::EvalCandidates(batch) => {
+                    let is_rebind = !batch.probe
+                        && !batch.quality_gate.auto_flip_sign
+                        && batch.items.iter().any(|i| i.expr_toml == self.verbose_toml);
+                    if is_rebind {
+                        self.rebind_calls += 1;
+                    }
+                    let mut builder = BlobAttachmentBuilder::new();
+                    let items = batch
+                        .items
+                        .into_iter()
+                        .enumerate()
+                        .map(|(idx, item)| {
+                            let expr_toml = if batch.probe {
+                                self.concise_toml.clone()
+                            } else {
+                                item.expr_toml
+                            };
+                            let checked =
+                                qsuite_factor::compile_expr(MarketDomain::CnA, &expr_toml).unwrap();
+                            let mut report = mock_report(&checked.expr_hash, "2024-12-31");
+                            if is_rebind && self.mismatch_rebind {
+                                report.expr_hash = "deadbeef".into();
+                            }
+                            report.rank_ic.mean = Some(0.04);
+                            report.portfolio.fitness = Some(2.0 + idx as f64 * 0.1);
+                            report.portfolio.two_sided_turnover = Some(0.25);
+                            // Initial batch fails Gate 1 (triggers window_probe); probe & rebind pass.
+                            let passed = batch.probe || is_rebind;
+                            let failures = if passed {
+                                Vec::new()
+                            } else {
+                                vec![qsuite_worker_proto::QualityFailure::LowRankIcIr]
+                            };
+                            EvalCandidateResult {
+                                key_id: item.key_id,
+                                expr_toml,
+                                unflipped_toml: None,
+                                raw_rank_ic_mean: Some(0.04),
+                                evaluation: Ok(Some(CandidateEvaluation {
+                                    report,
+                                    verdict: QualityVerdict {
+                                        passed,
+                                        coverage_ratio: 0.9,
+                                        positive_period_ratio: 0.7,
+                                        max_single_period_share: 0.2,
+                                        failures,
+                                    },
+                                    health: SignalHealthSummary {
+                                        valid_days: 120,
+                                        coverage_ratio: 0.9,
+                                        max_tie_ratio: 0.05,
+                                        rank_autocorr_1d: Some(0.5),
+                                        max_pos_rank_ic: 0.06,
+                                        max_pos_rank_ic_t_stat: 4.0,
+                                        max_abs_rank_ic: 0.06,
+                                        max_abs_rank_ic_t_stat: 4.0,
+                                    },
+                                    universe_avg: 100.0,
+                                    fingerprint: Some(mock_wire_fp(
+                                        "gp-rebind-fp",
+                                        &self.blobs_dir,
+                                        &mut builder,
+                                    )),
+                                })),
+                            }
+                        })
+                        .collect();
+                    Ok(ComputeResponse::CandidatesEvaluated(EvalCandidatesOutput {
+                        meta: ContextMeta {
+                            warmup_days: batch.warmup_days,
+                            fp_config_hash: "gp-rebind-fp".into(),
+                            panel_scope: "rebind_scope".into(),
+                            expected_dims: (4, 4),
+                        },
+                        items,
+                        perf: DataEnginePerf::default(),
+                        batch: EvalBatchPerf::default(),
+                        memory: None,
+                        blobs: builder.into_bytes(),
+                    }))
+                }
+                ComputeRequest::CurateScreen(batch) => {
+                    let matches = vec![Vec::new(); batch.candidates.len()];
+                    Ok(ComputeResponse::CurationScreened(
+                        CurateScreenOutput::Screened {
+                            comparisons: batch.candidates.len() as u64,
+                            matches,
+                        },
+                    ))
+                }
+                ComputeRequest::ExactDedup(_) => {
+                    Ok(ComputeResponse::DedupCompleted(ExactDedupOutput::default()))
+                }
+                _ => Err(ProtoError::Invalid(
+                    "unexpected request in probe rebind test",
+                )),
+            }
+        }
+    }
+
+    // 1. Mismatch on probe stored-equiv rebind fails explicitly with hash mismatch error.
+    let run_err = svc
+        .create_gp_mining_run(CreateGpMiningRunInput {
+            mining_arena_id: arena_early.id,
+            name: "gp_probe_rebind_mismatch",
+            config: &cfg,
+            submitted_by: None,
+        })
+        .unwrap();
+    let mut bad_backend = ProbeRebindBackend {
+        blobs_dir: blobs_dir.clone(),
+        concise_toml: concise_toml.into(),
+        verbose_toml: verbose_toml.into(),
+        rebind_calls: 0,
+        mismatch_rebind: true,
+        seq: AtomicUsize::new(0),
+    };
+    let stop = AtomicBool::new(false);
+    let pause = AtomicBool::new(false);
+    let err = execute_gp_run(
+        svc,
+        run_err.task_id,
+        &mut bad_backend,
+        &blobs_dir,
+        None,
+        &stop,
+        &pause,
+        |_| Ok(()),
+        None,
+    )
+    .unwrap_err();
+    assert!(bad_backend.rebind_calls >= 1);
+    assert!(err.to_string().contains("hash mismatch"), "got {err}");
+
+    // 2. Clean rebind accepts the elite reusing late_saved.factor.id and tightens watermark to 2024-12-31.
+    let run_ok = svc
+        .create_gp_mining_run(CreateGpMiningRunInput {
+            mining_arena_id: arena_early.id,
+            name: "gp_probe_rebind_ok",
+            config: &cfg,
+            submitted_by: None,
+        })
+        .unwrap();
+    let mut ok_backend = ProbeRebindBackend {
+        blobs_dir: blobs_dir.clone(),
+        concise_toml: concise_toml.into(),
+        verbose_toml: verbose_toml.into(),
+        rebind_calls: 0,
+        mismatch_rebind: false,
+        seq: AtomicUsize::new(0),
+    };
+    let outcome = execute_gp_run(
+        svc,
+        run_ok.task_id,
+        &mut ok_backend,
+        &blobs_dir,
+        None,
+        &stop,
+        &pause,
+        |_| Ok(()),
+        None,
+    )
+    .unwrap();
+    assert_eq!(outcome, GpRunOutcome::Completed);
+    assert!(ok_backend.rebind_calls >= 1);
+    let detail = svc
+        .get_gp_mining_run_detail(run_ok.task_id, Some(arena_early.id))
+        .unwrap();
+    let accepted = detail
+        .elites
+        .iter()
+        .find(|e| e.outcome == GpEliteOutcome::Accepted)
+        .expect("expected accepted probe elite");
+    assert_eq!(accepted.factor_id, Some(late_saved.factor.id));
+    assert_eq!(
+        svc.get_global_factor(&late_saved.factor.id.to_string())
+            .unwrap()
+            .discovery_end_date
+            .as_deref(),
+        Some("2024-12-31")
+    );
+}
+
+#[test]
+fn gp_window_probe_rebind_failed_quality_rejects_and_preserves_watermark() {
+    let f = Fixture::empty();
+    let svc = &f.store;
+    let blobs_dir = f.dir.join("blobs");
+    let arena_late = svc
+        .create_mining_arena(CreateMiningArenaInput {
+            market: "cn_a",
+            bar_interval: "1d",
+            fee_bps: 0.0,
+            name: "gp-rebind-fail-late-2026",
+            description: "",
+            universe: "all-stock",
+            benchmark: "000300.SH",
+            min_list_days: 60,
+            neutralize: "sector",
+            exec_price: "open",
+            start_date: "2020-01-01",
+            end_date: "2026-12-04",
+            ..Default::default()
+        })
+        .unwrap();
+    let arena_early = svc
+        .create_mining_arena(CreateMiningArenaInput {
+            market: "cn_a",
+            bar_interval: "1d",
+            fee_bps: 0.0,
+            name: "gp-rebind-fail-early-2024",
+            description: "",
+            universe: "all-stock",
+            benchmark: "000300.SH",
+            min_list_days: 60,
+            neutralize: "sector",
+            exec_price: "open",
+            start_date: "2020-01-01",
+            end_date: "2024-12-31",
+            ..Default::default()
+        })
+        .unwrap();
+
+    // Arena 1 stores `neg(ts_corr(volume, close, 2))` (2026-12-04).
+    // Arena 2 window_probe picks `neg(ts_corr(close, volume, 2))` (same oriented_canonical_hash,
+    // different expr_hash), then rebind re-evaluation returns WeakRankIc with no fingerprint.
+    let stored_toml = "[steps]\noutput = 'neg(ts_corr(volume, close, 2))'";
+    let probed_toml = "[steps]\noutput = 'neg(ts_corr(close, volume, 2))'";
+    let stored_checked = qsuite_factor::compile_expr(MarketDomain::CnA, stored_toml).unwrap();
+    let probed_checked = qsuite_factor::compile_expr(MarketDomain::CnA, probed_toml).unwrap();
+    assert_eq!(
+        stored_checked.oriented_canonical_hash,
+        probed_checked.oriented_canonical_hash
+    );
+    assert_ne!(stored_checked.expr_hash, probed_checked.expr_hash);
+
+    let late_report = mock_report(&stored_checked.expr_hash, "2026-12-04");
+    let late_saved = svc
+        .arenas()
+        .save_mined_factor(SaveMinedFactorCmd {
+            arena_id: arena_late.id,
+            factor: CreateFactorCmd {
+                market: MarketDomain::CnA,
+                name: Some("gp_late_corr_pair"),
+                description: None,
+                definition: FactorDefinition::Expr {
+                    checked: &stored_checked,
+                    parents: &[],
+                },
+                origin: FactorCreateOrigin::Mined {
+                    source: MinedFactorSource::Gp,
+                    source_model: Some("stgp"),
+                    arena_id: arena_late.id,
+                },
+                on_duplicate: DuplicatePolicy::ReuseOriented,
+            },
+            eval: EvalReportPayload::CrossSectional(&late_report),
+            fingerprint: None,
+            status: MiningArenaFactorStatus::Accepted,
+            status_note: None,
+        })
+        .unwrap();
+    assert_eq!(
+        late_saved.factor.discovery_end_date.as_deref(),
+        Some("2026-12-04")
+    );
+
+    let cfg = GpMineConfig {
+        name: "gp_rebind_fail_gate1".into(),
+        seed: GpSeedConfig {
+            mode: GpSeedMode::Random,
+            source: GpSeedSource::ArenaAccepted,
+            seed_factor_ids: Vec::new(),
+            seed_ratio: 0.0,
+            building_block_prob: 0.0,
+        },
+        evolution: GpEvolutionConfig {
+            population_size: 16,
+            generations: 1,
+            rng_seed: 23,
+            elitism_count: 4,
+            tournament_size: 2,
+            max_accepted: 4,
+            ..Default::default()
+        },
+        window_probe: qsuite_factor_types::gate::WindowProbeConfig {
+            enabled: true,
+            grid: vec![2, 5, 10, 20],
+            require_neighbor_support: false,
+        },
+        dedup_gate: qsuite_factor_types::gate::DedupGateConfig {
+            max_abs_rank_corr: 0.80,
+            coarse_margin: 0.01,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+
+    #[derive(Clone, Copy)]
+    enum RebindFailMode {
+        WeakRankIc,
+        MissingFingerprint,
+    }
+
+    struct RebindFailBackend {
+        blobs_dir: std::path::PathBuf,
+        probed_toml: String,
+        stored_toml: String,
+        mode: RebindFailMode,
+        rebind_calls: usize,
+        seq: AtomicUsize,
+    }
+    impl KernelBackend for RebindFailBackend {
+        fn execute_request(
+            &mut self,
+            req: ComputeRequest,
+            _stop: &AtomicBool,
+        ) -> Result<ComputeResponse, ProtoError> {
+            match req {
+                ComputeRequest::EvalGpBatch(batch) => {
+                    let items = batch
+                        .items
+                        .into_iter()
+                        .map(|item| {
+                            let k = self.seq.fetch_add(1, Ordering::Relaxed);
+                            EvalGpBatchItemResult {
+                                key_id: item.key_id,
+                                metrics: Ok(GpFastMetrics {
+                                    coverage_ratio: 0.9,
+                                    max_tie_ratio: 0.05,
+                                    ic_periods: 120,
+                                    rank_ic_mean: Some(0.05),
+                                    rank_ic_std: Some(0.06),
+                                    rank_ic_ann_ir: Some(1.2 + (k % 10) as f64 * 0.1),
+                                    pos_subperiod_ratio: 0.75,
+                                    rank_autocorr_1d: Some(0.5),
+                                    viable: true,
+                                }),
+                                fingerprint: None,
+                            }
+                        })
+                        .collect();
+                    Ok(ComputeResponse::GpBatchEvaluated(EvalGpBatchOutput {
+                        meta: ContextMeta {
+                            warmup_days: batch.warmup_days,
+                            fp_config_hash: "gp-rebind-fail-fp".into(),
+                            panel_scope: "rebind_fail_scope".into(),
+                            expected_dims: (4, 4),
+                        },
+                        items,
+                        perf: DataEnginePerf::default(),
+                        batch: EvalBatchPerf::default(),
+                        blobs: Vec::new(),
+                    }))
+                }
+                ComputeRequest::EvalCandidates(batch) => {
+                    let is_rebind = !batch.probe
+                        && !batch.quality_gate.auto_flip_sign
+                        && batch.items.iter().any(|i| i.expr_toml == self.stored_toml);
+                    if is_rebind {
+                        self.rebind_calls += 1;
+                    }
+                    let mut builder = BlobAttachmentBuilder::new();
+                    let items = batch
+                        .items
+                        .into_iter()
+                        .map(|item| {
+                            let expr_toml = if batch.probe {
+                                self.probed_toml.clone()
+                            } else {
+                                item.expr_toml
+                            };
+                            let checked =
+                                qsuite_factor::compile_expr(MarketDomain::CnA, &expr_toml).unwrap();
+                            let mut report = mock_report(&checked.expr_hash, "2024-12-31");
+                            report.portfolio.fitness = Some(2.0);
+                            report.portfolio.two_sided_turnover = Some(0.25);
+                            let (passed, failures, rank_ic, fp) = if batch.probe {
+                                (
+                                    true,
+                                    Vec::new(),
+                                    0.04281,
+                                    Some(mock_wire_fp(
+                                        "gp-rebind-fail-fp",
+                                        &self.blobs_dir,
+                                        &mut builder,
+                                    )),
+                                )
+                            } else if is_rebind {
+                                match self.mode {
+                                    RebindFailMode::WeakRankIc => (
+                                        false,
+                                        vec![qsuite_worker_proto::QualityFailure::WeakRankIc],
+                                        0.03384,
+                                        None,
+                                    ),
+                                    RebindFailMode::MissingFingerprint => {
+                                        (true, Vec::new(), 0.045, None)
+                                    }
+                                }
+                            } else {
+                                (
+                                    false,
+                                    vec![qsuite_worker_proto::QualityFailure::LowRankIcIr],
+                                    0.04281,
+                                    None,
+                                )
+                            };
+                            report.rank_ic.mean = Some(rank_ic);
+                            EvalCandidateResult {
+                                key_id: item.key_id,
+                                expr_toml,
+                                unflipped_toml: None,
+                                raw_rank_ic_mean: Some(rank_ic),
+                                evaluation: Ok(Some(CandidateEvaluation {
+                                    report,
+                                    verdict: QualityVerdict {
+                                        passed,
+                                        coverage_ratio: 0.9,
+                                        positive_period_ratio: 0.7,
+                                        max_single_period_share: 0.2,
+                                        failures,
+                                    },
+                                    health: SignalHealthSummary {
+                                        valid_days: 120,
+                                        coverage_ratio: 0.9,
+                                        max_tie_ratio: 0.05,
+                                        rank_autocorr_1d: Some(0.5),
+                                        max_pos_rank_ic: rank_ic,
+                                        max_pos_rank_ic_t_stat: 3.0,
+                                        max_abs_rank_ic: rank_ic,
+                                        max_abs_rank_ic_t_stat: 3.0,
+                                    },
+                                    universe_avg: 100.0,
+                                    fingerprint: fp,
+                                })),
+                            }
+                        })
+                        .collect();
+                    Ok(ComputeResponse::CandidatesEvaluated(EvalCandidatesOutput {
+                        meta: ContextMeta {
+                            warmup_days: batch.warmup_days,
+                            fp_config_hash: "gp-rebind-fail-fp".into(),
+                            panel_scope: "rebind_fail_scope".into(),
+                            expected_dims: (4, 4),
+                        },
+                        items,
+                        perf: DataEnginePerf::default(),
+                        batch: EvalBatchPerf::default(),
+                        memory: None,
+                        blobs: builder.into_bytes(),
+                    }))
+                }
+                _ => Err(ProtoError::Invalid(
+                    "unexpected request when rebound probe fails Gate 1",
+                )),
+            }
+        }
+    }
+
+    for (label, mode) in [
+        ("weak_rank_ic", RebindFailMode::WeakRankIc),
+        ("missing_fp", RebindFailMode::MissingFingerprint),
+    ] {
+        let run = svc
+            .create_gp_mining_run(CreateGpMiningRunInput {
+                mining_arena_id: arena_early.id,
+                name: &format!("gp_rebind_fail_{label}"),
+                config: &cfg,
+                submitted_by: None,
+            })
+            .unwrap();
+        let mut backend = RebindFailBackend {
+            blobs_dir: blobs_dir.clone(),
+            probed_toml: probed_toml.into(),
+            stored_toml: stored_toml.into(),
+            mode,
+            rebind_calls: 0,
+            seq: AtomicUsize::new(0),
+        };
+        let stop = AtomicBool::new(false);
+        let pause = AtomicBool::new(false);
+        let outcome = execute_gp_run(
+            svc,
+            run.task_id,
+            &mut backend,
+            &blobs_dir,
+            None,
+            &stop,
+            &pause,
+            |_| Ok(()),
+            None,
+        )
+        .unwrap();
+        assert_eq!(outcome, GpRunOutcome::Completed, "mode={label}");
+        assert!(backend.rebind_calls >= 1, "mode={label}");
+        let detail = svc
+            .get_gp_mining_run_detail(run.task_id, Some(arena_early.id))
+            .unwrap();
+        assert!(
+            detail
+                .elites
+                .iter()
+                .all(|e| e.outcome != GpEliteOutcome::Accepted),
+            "rebound failure ({label}) must never be Accepted: {:?}",
+            detail.elites
+        );
+        assert!(
+            detail
+                .elites
+                .iter()
+                .any(|e| e.outcome == GpEliteOutcome::Gate1Failed && e.factor_id.is_none()),
+            "rebound failure ({label}) must record Gate1Failed with factor_id=None: {:?}",
+            detail.elites
+        );
+        if matches!(mode, RebindFailMode::WeakRankIc) {
+            assert!(
+                detail
+                    .elites
+                    .iter()
+                    .any(|e| e.diagnostic_json.contains("weak_rank_ic")),
+                "diagnostic_json should preserve WeakRankIc verdict: {:?}",
+                detail.elites
+            );
+        }
+        assert!(
+            svc.list_mining_arena_factors(&arena_early.id.to_string(), &Default::default())
+                .unwrap()
+                .items
+                .is_empty(),
+            "mode={label} must not insert into mining_arena_factors"
+        );
+        assert_eq!(
+            svc.get_global_factor(&late_saved.factor.id.to_string())
+                .unwrap()
+                .discovery_end_date
+                .as_deref(),
+            Some("2026-12-04"),
+            "mode={label} must NOT tighten global discovery_end_date"
+        );
+    }
+}
+
+#[test]
+fn gp_gate2_intra_batch_dedup_is_order_independent_for_mixed_and_plain_batches() {
+    #[derive(Clone, Copy)]
+    enum OrderMode {
+        /// pos=0 passes via window_probe (appended AFTER pos=1 in gate1_passed) without rebind.
+        ReverseNoRebind,
+        /// pos=0 passes via window_probe and rebinds to an Arena 1 (2026-12-04) stored equivalent,
+        /// appended AFTER pos=1 in gate1_passed.
+        ReverseWithRebind,
+        /// pos=0 passes directly, pos=1 passes via window_probe (forward pos order [0, 1]).
+        Forward,
+    }
+
+    for (label, mode) in [
+        ("reverse_no_rebind", OrderMode::ReverseNoRebind),
+        ("reverse_with_rebind", OrderMode::ReverseWithRebind),
+        ("forward", OrderMode::Forward),
+    ] {
+        let f = Fixture::empty();
+        let svc = &f.store;
+        let blobs_dir = f.dir.join("blobs");
+        let arena_late = svc
+            .create_mining_arena(CreateMiningArenaInput {
+                market: "cn_a",
+                bar_interval: "1d",
+                fee_bps: 0.0,
+                name: &format!("gp-g2-late-{label}"),
+                description: "",
+                universe: "all-stock",
+                benchmark: "000300.SH",
+                min_list_days: 60,
+                neutralize: "sector",
+                exec_price: "open",
+                start_date: "2020-01-01",
+                end_date: "2026-12-04",
+                ..Default::default()
+            })
+            .unwrap();
+        let arena_early = svc
+            .create_mining_arena(CreateMiningArenaInput {
+                market: "cn_a",
+                bar_interval: "1d",
+                fee_bps: 0.0,
+                name: &format!("gp-g2-early-{label}"),
+                description: "",
+                universe: "all-stock",
+                benchmark: "000300.SH",
+                min_list_days: 60,
+                neutralize: "sector",
+                exec_price: "open",
+                start_date: "2020-01-01",
+                end_date: "2024-12-31",
+                ..Default::default()
+            })
+            .unwrap();
+
+        let stored_toml = "[steps]\noutput = 'cs_rank(cs_rank(ts_mean(close, 20)))'";
+        let probed_toml = "[steps]\noutput = 'cs_rank(ts_mean(close, 20))'";
+        let plain_toml = "[steps]\noutput = 'cs_rank(ts_mean(open, 20))'";
+
+        let late_factor_id = if matches!(mode, OrderMode::ReverseWithRebind) {
+            let stored_checked =
+                qsuite_factor::compile_expr(MarketDomain::CnA, stored_toml).unwrap();
+            let late_report = mock_report(&stored_checked.expr_hash, "2026-12-04");
+            let saved = svc
+                .arenas()
+                .save_mined_factor(SaveMinedFactorCmd {
+                    arena_id: arena_late.id,
+                    factor: CreateFactorCmd {
+                        market: MarketDomain::CnA,
+                        name: Some("gp_late_g2_equiv"),
+                        description: None,
+                        definition: FactorDefinition::Expr {
+                            checked: &stored_checked,
+                            parents: &[],
+                        },
+                        origin: FactorCreateOrigin::Mined {
+                            source: MinedFactorSource::Gp,
+                            source_model: Some("stgp"),
+                            arena_id: arena_late.id,
+                        },
+                        on_duplicate: DuplicatePolicy::ReuseOriented,
+                    },
+                    eval: EvalReportPayload::CrossSectional(&late_report),
+                    fingerprint: None,
+                    status: MiningArenaFactorStatus::Accepted,
+                    status_note: None,
+                })
+                .unwrap();
+            Some(saved.factor.id)
+        } else {
+            None
+        };
+
+        let cfg = GpMineConfig {
+            name: format!("gp_g2_{label}"),
+            seed: GpSeedConfig {
+                mode: GpSeedMode::Random,
+                source: GpSeedSource::ArenaAccepted,
+                seed_factor_ids: Vec::new(),
+                seed_ratio: 0.0,
+                building_block_prob: 0.0,
+            },
+            evolution: GpEvolutionConfig {
+                population_size: 16,
+                generations: 1,
+                rng_seed: 23,
+                elitism_count: 4,
+                tournament_size: 2,
+                // Larger than 2 so quota cannot mask intra-batch dedup failure.
+                max_accepted: 4,
+                ..Default::default()
+            },
+            window_probe: qsuite_factor_types::gate::WindowProbeConfig {
+                enabled: true,
+                grid: vec![5, 10, 20, 40],
+                require_neighbor_support: false,
+            },
+            dedup_gate: qsuite_factor_types::gate::DedupGateConfig {
+                max_abs_rank_corr: 0.80,
+                coarse_margin: 0.01,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        struct Gate2OrderBackend {
+            blobs_dir: std::path::PathBuf,
+            mode: OrderMode,
+            probed_toml: String,
+            stored_toml: String,
+            plain_toml: String,
+            rebind_calls: usize,
+            exact_pairs_seen: Vec<(usize, usize)>,
+            seq: AtomicUsize,
+        }
+        impl KernelBackend for Gate2OrderBackend {
+            fn execute_request(
+                &mut self,
+                req: ComputeRequest,
+                _stop: &AtomicBool,
+            ) -> Result<ComputeResponse, ProtoError> {
+                match req {
+                    ComputeRequest::EvalGpBatch(batch) => {
+                        let items = batch
+                            .items
+                            .into_iter()
+                            .map(|item| {
+                                let k = self.seq.fetch_add(1, Ordering::Relaxed);
+                                EvalGpBatchItemResult {
+                                    key_id: item.key_id,
+                                    metrics: Ok(GpFastMetrics {
+                                        coverage_ratio: 0.9,
+                                        max_tie_ratio: 0.05,
+                                        ic_periods: 120,
+                                        rank_ic_mean: Some(0.05),
+                                        rank_ic_std: Some(0.06),
+                                        rank_ic_ann_ir: Some(1.2 + (k % 10) as f64 * 0.1),
+                                        pos_subperiod_ratio: 0.75,
+                                        rank_autocorr_1d: Some(0.5),
+                                        viable: true,
+                                    }),
+                                    fingerprint: None,
+                                }
+                            })
+                            .collect();
+                        Ok(ComputeResponse::GpBatchEvaluated(EvalGpBatchOutput {
+                            meta: ContextMeta {
+                                warmup_days: batch.warmup_days,
+                                fp_config_hash: "gp-g2-fp".into(),
+                                panel_scope: "g2_scope".into(),
+                                expected_dims: (4, 4),
+                            },
+                            items,
+                            perf: DataEnginePerf::default(),
+                            batch: EvalBatchPerf::default(),
+                            blobs: Vec::new(),
+                        }))
+                    }
+                    ComputeRequest::EvalCandidates(batch) => {
+                        let is_rebind = !batch.probe
+                            && !batch.quality_gate.auto_flip_sign
+                            && batch.items.iter().any(|i| i.expr_toml == self.stored_toml);
+                        if is_rebind {
+                            self.rebind_calls += 1;
+                        }
+                        let mut builder = BlobAttachmentBuilder::new();
+                        let items = batch
+                            .items
+                            .into_iter()
+                            .map(|item| {
+                                // Only keep two elites active (key_id 0 and 1); fail others with LowCoverage
+                                // so they don't trigger window_probe.
+                                let (expr_toml, passed, failures) = if batch.probe {
+                                    (self.probed_toml.clone(), true, Vec::new())
+                                } else if is_rebind {
+                                    (item.expr_toml, true, Vec::new())
+                                } else {
+                                    match (self.mode, item.key_id) {
+                                        (
+                                            OrderMode::ReverseNoRebind
+                                            | OrderMode::ReverseWithRebind,
+                                            0,
+                                        ) => (
+                                            item.expr_toml,
+                                            false,
+                                            vec![qsuite_worker_proto::QualityFailure::LowRankIcIr],
+                                        ),
+                                        (
+                                            OrderMode::ReverseNoRebind
+                                            | OrderMode::ReverseWithRebind,
+                                            1,
+                                        ) => (self.plain_toml.clone(), true, Vec::new()),
+                                        (OrderMode::Forward, 0) => {
+                                            (self.plain_toml.clone(), true, Vec::new())
+                                        }
+                                        (OrderMode::Forward, 1) => (
+                                            item.expr_toml,
+                                            false,
+                                            vec![qsuite_worker_proto::QualityFailure::LowRankIcIr],
+                                        ),
+                                        _ => (
+                                            item.expr_toml,
+                                            false,
+                                            vec![qsuite_worker_proto::QualityFailure::LowCoverage],
+                                        ),
+                                    }
+                                };
+                                let checked =
+                                    qsuite_factor::compile_expr(MarketDomain::CnA, &expr_toml)
+                                        .unwrap();
+                                let mut report = mock_report(&checked.expr_hash, "2024-12-31");
+                                report.rank_ic.mean = Some(0.05);
+                                report.portfolio.fitness = Some(2.0);
+                                report.portfolio.two_sided_turnover = Some(0.25);
+                                let fp = passed.then(|| {
+                                    mock_wire_fp("gp-g2-fp", &self.blobs_dir, &mut builder)
+                                });
+                                EvalCandidateResult {
+                                    key_id: item.key_id,
+                                    expr_toml,
+                                    unflipped_toml: None,
+                                    raw_rank_ic_mean: Some(0.05),
+                                    evaluation: Ok(Some(CandidateEvaluation {
+                                        report,
+                                        verdict: QualityVerdict {
+                                            passed,
+                                            coverage_ratio: if passed { 0.9 } else { 0.5 },
+                                            positive_period_ratio: 0.7,
+                                            max_single_period_share: 0.2,
+                                            failures,
+                                        },
+                                        health: SignalHealthSummary {
+                                            valid_days: 120,
+                                            coverage_ratio: 0.9,
+                                            max_tie_ratio: 0.05,
+                                            rank_autocorr_1d: Some(0.5),
+                                            max_pos_rank_ic: 0.05,
+                                            max_pos_rank_ic_t_stat: 3.5,
+                                            max_abs_rank_ic: 0.05,
+                                            max_abs_rank_ic_t_stat: 3.5,
+                                        },
+                                        universe_avg: 100.0,
+                                        fingerprint: fp,
+                                    })),
+                                }
+                            })
+                            .collect();
+                        Ok(ComputeResponse::CandidatesEvaluated(EvalCandidatesOutput {
+                            meta: ContextMeta {
+                                warmup_days: batch.warmup_days,
+                                fp_config_hash: "gp-g2-fp".into(),
+                                panel_scope: "g2_scope".into(),
+                                expected_dims: (4, 4),
+                            },
+                            items,
+                            perf: DataEnginePerf::default(),
+                            batch: EvalBatchPerf::default(),
+                            memory: None,
+                            blobs: builder.into_bytes(),
+                        }))
+                    }
+                    ComputeRequest::CurateScreen(batch) => {
+                        // Simulate real CurateScreen: for each candidate i, report high correlation
+                        // against earlier candidates j < i (negative factor_ids).
+                        let mut matches = Vec::with_capacity(batch.candidates.len());
+                        for (i, _cand) in batch.candidates.iter().enumerate() {
+                            let mut row = Vec::new();
+                            if batch.include_intra_candidates {
+                                for prev in &batch.candidates[..i] {
+                                    row.push(CoarseMatchWire {
+                                        id: prev.factor_id,
+                                        approx_abs_corr: 0.985877,
+                                        approx_corr: 0.985877,
+                                    });
+                                }
+                            }
+                            matches.push(row);
+                        }
+                        Ok(ComputeResponse::CurationScreened(
+                            CurateScreenOutput::Screened {
+                                comparisons: batch.candidates.len() as u64,
+                                matches,
+                            },
+                        ))
+                    }
+                    ComputeRequest::ExactDedup(batch) => {
+                        self.exact_pairs_seen.extend(&batch.intra_round_pairs);
+                        let intra_round_corrs = batch
+                            .intra_round_pairs
+                            .into_iter()
+                            .map(|(a, b)| (a, b, 0.985877))
+                            .collect();
+                        Ok(ComputeResponse::DedupCompleted(ExactDedupOutput {
+                            intra_round_corrs,
+                            ..Default::default()
+                        }))
+                    }
+                    _ => Err(ProtoError::Invalid(
+                        "unexpected request in Gate 2 order test",
+                    )),
+                }
+            }
+        }
+
+        let run = svc
+            .create_gp_mining_run(CreateGpMiningRunInput {
+                mining_arena_id: arena_early.id,
+                name: &format!("gp_g2_run_{label}"),
+                config: &cfg,
+                submitted_by: None,
+            })
+            .unwrap();
+        let mut backend = Gate2OrderBackend {
+            blobs_dir: blobs_dir.clone(),
+            mode,
+            probed_toml: probed_toml.into(),
+            stored_toml: stored_toml.into(),
+            plain_toml: plain_toml.into(),
+            rebind_calls: 0,
+            exact_pairs_seen: Vec::new(),
+            seq: AtomicUsize::new(0),
+        };
+        let stop = AtomicBool::new(false);
+        let pause = AtomicBool::new(false);
+        let outcome = execute_gp_run(
+            svc,
+            run.task_id,
+            &mut backend,
+            &blobs_dir,
+            None,
+            &stop,
+            &pause,
+            |_| Ok(()),
+            None,
+        )
+        .unwrap();
+        assert_eq!(outcome, GpRunOutcome::Completed, "mode={label}");
+        assert!(
+            !backend.exact_pairs_seen.is_empty(),
+            "mode={label} must exercise ExactDedup intra_round_pairs"
+        );
+        if matches!(mode, OrderMode::ReverseWithRebind) {
+            assert!(
+                backend.rebind_calls >= 1,
+                "mode={label} must exercise stored_equivalent_expr rebind"
+            );
+        }
+        let detail = svc
+            .get_gp_mining_run_detail(run.task_id, Some(arena_early.id))
+            .unwrap();
+        let accepted_cnt = detail
+            .elites
+            .iter()
+            .filter(|e| e.outcome == GpEliteOutcome::Accepted)
+            .count();
+        let gate2_dup_cnt = detail
+            .elites
+            .iter()
+            .filter(|e| e.outcome == GpEliteOutcome::Gate2Dup)
+            .count();
+        assert_eq!(
+            accepted_cnt, 1,
+            "mode={label} must accept at most 1 of two 0.985877-correlated candidates: {:?}",
+            detail.elites
+        );
+        assert_eq!(
+            gate2_dup_cnt, 1,
+            "mode={label} must reject the second correlated candidate as Gate2Dup: {:?}",
+            detail.elites
+        );
+        if let Some(fid) = late_factor_id {
+            assert_eq!(
+                svc.get_global_factor(&fid.to_string())
+                    .unwrap()
+                    .discovery_end_date
+                    .as_deref(),
+                Some("2026-12-04"),
+                "mode={label} Gate2Dup candidate must NOT tighten Arena 1 watermark"
+            );
+        }
+    }
+}

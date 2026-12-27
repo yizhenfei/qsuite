@@ -760,18 +760,24 @@ impl GpFinalists {
     }
 }
 
+fn eval_candidates_batch(
+    backend: &mut dyn KernelBackend,
+    stop: &AtomicBool,
+    batch: EvalCandidatesBatch,
+) -> Result<EvalCandidatesOutput> {
+    match compute(backend, ComputeRequest::EvalCandidates(batch), Some(stop))? {
+        ComputeResponse::CandidatesEvaluated(out) => Ok(out),
+        _ => Err(invalid("expected CandidatesEvaluated")),
+    }
+}
+
 pub(crate) fn eval_gp_finalists(
     store: &FactorService,
     backend: &mut dyn KernelBackend,
     stop: &AtomicBool,
     mut batch: EvalCandidatesBatch,
 ) -> Result<(EvalCandidatesOutput, GpFinalists)> {
-    let mut evaluate =
-        |req| match compute(backend, ComputeRequest::EvalCandidates(req), Some(stop))? {
-            ComputeResponse::CandidatesEvaluated(out) => Ok(out),
-            _ => Err(invalid("expected CandidatesEvaluated")),
-        };
-    let mut out = evaluate(batch.clone())?;
+    let mut out = eval_candidates_batch(backend, stop, batch.clone())?;
     let mut finalists = GpFinalists::default();
     for item in &out.items {
         let mut factor = qsuite_factor::compile_expr(MarketDomain::CnA, &item.expr_toml)
@@ -805,7 +811,7 @@ pub(crate) fn eval_gp_finalists(
             item.expr_toml.clone_from(&factor.expr_toml);
         }
         drop(out);
-        out = evaluate(batch)?;
+        out = eval_candidates_batch(backend, stop, batch)?;
         for item in &out.items {
             let factor = finalists
                 .checked
@@ -1221,6 +1227,13 @@ pub fn execute_gp_run(
         .map(|it| (it.key_id, it))
         .collect();
 
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum SurvivorBlobs {
+        Main,
+        Probe,
+        ProbeStored,
+    }
+
     struct Gate1Survivor<'a> {
         pos: usize,
         elite_index: usize,
@@ -1229,7 +1242,7 @@ pub fn execute_gp_run(
         checked: qsuite_factor::CheckedFactor,
         expr_toml: String,
         eval_res: qsuite_worker_proto::CandidateEvaluation,
-        from_probe: bool,
+        blob_source: SurvivorBlobs,
     }
 
     struct ProbeCandidate<'a> {
@@ -1318,7 +1331,7 @@ pub fn execute_gp_run(
             }
         };
 
-        if !eval_res.verdict.passed {
+        if !eval_res.verdict.passed || eval_res.fingerprint.is_none() {
             let diag = finalists.diagnostic(pos, serde_json::json!(eval_res.verdict));
             let orig_ic = res.raw_rank_ic_mean.or(eval_res.report.rank_ic.mean);
             let has_blocking = eval_res.verdict.failures.iter().any(|f| {
@@ -1458,12 +1471,13 @@ pub fn execute_gp_run(
             checked,
             expr_toml: res.expr_toml,
             eval_res,
-            from_probe: false,
+            blob_source: SurvivorBlobs::Main,
         });
     }
 
     // Step 9: Optional batched window_probe for single-window elites near Gate 1 threshold.
     let mut probe_blobs: Vec<u8> = Vec::new();
+    let mut probe_stored_blobs: Vec<u8> = Vec::new();
     if !probe_candidates.is_empty() && !probe_items.is_empty() {
         let probe_req = EvalCandidatesBatch {
             eval: full_eval.clone(),
@@ -1540,7 +1554,7 @@ pub fn execute_gp_run(
                                 .two_sided_turnover
                                 .unwrap_or(f64::INFINITY),
                         });
-                        if ev.verdict.passed {
+                        if ev.verdict.passed && ev.fingerprint.is_some() {
                             passed_evals.insert(*w, (p_res.expr_toml, ev));
                         }
                     }
@@ -1598,7 +1612,7 @@ pub fn execute_gp_run(
                     checked,
                     expr_toml: win_toml,
                     eval_res: win_ev,
-                    from_probe: true,
+                    blob_source: SurvivorBlobs::Probe,
                 });
             } else {
                 let audit = GpWindowProbeAudit {
@@ -1652,6 +1666,119 @@ pub fn execute_gp_run(
                 })?;
             }
         }
+        // Align any window_probe winner that matches a global factor by oriented_canonical_hash
+        // (not exact expr_hash) so `archive_arena_eval` satisfies `factor.expr_hash == report.expr_hash`.
+        let mut rebind_indices = Vec::new();
+        let mut rebind_items = Vec::new();
+        let mut rebind_warmup = probe_warmup;
+        for (idx, survivor) in gate1_passed.iter_mut().enumerate() {
+            if survivor.blob_source == SurvivorBlobs::Probe
+                && let Some(stored) = store.stored_equivalent_expr(&survivor.checked)?
+            {
+                finalists
+                    .proposals
+                    .insert(survivor.pos, survivor.expr_toml.clone());
+                rebind_warmup = rebind_warmup.max(stored.warmup_days);
+                rebind_items.push(EvalCandidateItem {
+                    key_id: rebind_indices.len(),
+                    candidate_index: survivor.pos,
+                    expr_toml: stored.expr_toml.clone(),
+                    unflipped_toml: None,
+                });
+                survivor.expr_toml.clone_from(&stored.expr_toml);
+                survivor.checked = stored;
+                rebind_indices.push(idx);
+            }
+        }
+        if !rebind_items.is_empty() {
+            let mut fixed_gate = config.quality_gate.clone();
+            fixed_gate.auto_flip_sign = false;
+            let reeval_out = eval_candidates_batch(
+                backend,
+                stop,
+                EvalCandidatesBatch {
+                    eval: full_eval.clone(),
+                    fp: fp_cfg.clone(),
+                    quality_gate: fixed_gate,
+                    warmup_days: rebind_warmup,
+                    probe: false,
+                    extra_fields: Vec::new(),
+                    items: rebind_items,
+                },
+            )?;
+            probe_stored_blobs = reeval_out.blobs;
+            probe_warmup = rebind_warmup;
+            let mut failed_rebind: BTreeSet<usize> = BTreeSet::new();
+            for res in reeval_out.items {
+                let idx = rebind_indices[res.key_id];
+                let survivor = &mut gate1_passed[idx];
+                match res.evaluation {
+                    Ok(Some(eval))
+                        if res.expr_toml == survivor.expr_toml
+                            && eval.report.expr_hash == survivor.checked.expr_hash =>
+                    {
+                        if eval.verdict.passed && eval.fingerprint.is_some() {
+                            survivor.eval_res = eval;
+                            survivor.blob_source = SurvivorBlobs::ProbeStored;
+                        } else {
+                            let diag =
+                                finalists.diagnostic(survivor.pos, serde_json::json!(eval.verdict));
+                            store.write_tx(|tx| {
+                                FactorService::save_rejected_candidate_in(
+                                    tx,
+                                    qsuite_factor_service::SaveArenaRejectionCmd {
+                                        arena_id: range.id,
+                                        checked: &survivor.checked,
+                                        origin: qsuite_factor_service::ArenaRejectionOrigin::Gp,
+                                        source_model: Some("stgp"),
+                                        hypothesis: None,
+                                        reason:
+                                            qsuite_factor_service::ArenaRejectReason::QualityFailed,
+                                        summary_json: &diag,
+                                    },
+                                )?;
+                                FactorService::record_gp_elite_in(
+                                    tx,
+                                    run_id,
+                                    InsertGpEliteInput {
+                                        elite_index: survivor.elite_index,
+                                        generation_found: survivor
+                                            .entry
+                                            .individual
+                                            .generation_found,
+                                        factor_id: None,
+                                        expr_hash: &survivor.checked.expr_hash,
+                                        expr_toml: &survivor.expr_toml,
+                                        parent_factor_ids: &survivor.entry.individual.ancestors,
+                                        ast_nodes: survivor.entry.individual.ast_nodes,
+                                        ast_depth: survivor.entry.individual.ast_depth,
+                                        train_icir: survivor.entry.train_icir,
+                                        val_icir: Some(survivor.val_icir),
+                                        rank_autocorr_1d: survivor.entry.rank_autocorr_1d,
+                                        max_range_corr: Some(survivor.entry.max_range_corr),
+                                        outcome: GpEliteOutcome::Gate1Failed,
+                                        diagnostic_json: &diag,
+                                        elapsed_ms: 0,
+                                    },
+                                )
+                            })?;
+                            failed_rebind.insert(idx);
+                        }
+                    }
+                    _ => {
+                        return Err(invalid("GP candidate expression or report hash mismatch"));
+                    }
+                }
+            }
+            if !failed_rebind.is_empty() {
+                let mut i = 0usize;
+                gate1_passed.retain(|_| {
+                    let keep = !failed_rebind.contains(&i);
+                    i += 1;
+                    keep
+                });
+            }
+        }
     }
 
     // Gate 2: coarse fingerprint screening + exact rank correlation dedup against range & intra-batch survivors.
@@ -1669,15 +1796,16 @@ pub fn execute_gp_run(
         let blobs_dir = store.blobs_dir();
         let mut screen_candidates = Vec::new();
         let mut cand_pos_map: Vec<usize> = Vec::new();
-        for (idx, item) in gate1_passed.iter().enumerate() {
+        for item in &gate1_passed {
             if let Some(fp) = item.eval_res.fingerprint.clone() {
-                let blob_src = if item.from_probe {
-                    &probe_blobs
-                } else {
-                    &cand_out.blobs
+                let blob_src = match item.blob_source {
+                    SurvivorBlobs::Main => &cand_out.blobs,
+                    SurvivorBlobs::Probe => &probe_blobs,
+                    SurvivorBlobs::ProbeStored => &probe_stored_blobs,
                 };
-                // Negative candidate IDs distinguish intra-batch matches from positive DB factor IDs.
-                screen_candidates.push(ScreenCandidate::new(-(1 + idx as i64), fp, blob_src)?);
+                // Negative candidate IDs index 1:1 into `cand_pos_map`.
+                let neg_id = -(1 + cand_pos_map.len() as i64);
+                screen_candidates.push(ScreenCandidate::new(neg_id, fp, blob_src)?);
                 cand_pos_map.push(item.pos);
             }
         }
@@ -1740,11 +1868,12 @@ pub fn execute_gp_run(
                 {
                     historical_conflicts = exact_out.historical_conflicts_by_pos;
                     for (a, b, corr) in exact_out.intra_round_corrs {
-                        let (lo, hi) = (a.min(b), a.max(b));
-                        intra_conflicts
-                            .entry(hi)
-                            .or_default()
-                            .push((lo, corr.abs()));
+                        let abs_c = corr.abs();
+                        // Record symmetrically because `gate1_passed` order is not guaranteed
+                        // to be ascending by `pos` (window_probe winners are appended after
+                        // initial Gate 1 survivors).
+                        intra_conflicts.entry(a).or_default().push((b, abs_c));
+                        intra_conflicts.entry(b).or_default().push((a, abs_c));
                     }
                 } else {
                     return Err(invalid("expected ExactDeduped"));
@@ -1769,7 +1898,7 @@ pub fn execute_gp_run(
             checked,
             expr_toml,
             eval_res,
-            from_probe: _,
+            blob_source,
         } = item;
 
         if accepted_count >= config.evolution.max_accepted {
@@ -1872,8 +2001,13 @@ pub fn execute_gp_run(
 
         // Write compressed fingerprint CAS blob outside the SQLite write transaction.
         let mut fp_sha: Option<(String, WireFingerprint)> = None;
+        let blob_src = match blob_source {
+            SurvivorBlobs::Main => &cand_out.blobs,
+            SurvivorBlobs::Probe => &probe_blobs,
+            SurvivorBlobs::ProbeStored => &probe_stored_blobs,
+        };
         if let Some(fp) = eval_res.fingerprint
-            && let Ok(bytes) = fp.data.bytes(&cand_out.blobs)
+            && let Ok(bytes) = fp.data.bytes(blob_src)
             && let Ok(sha) = put_blob(blobs_dir, bytes)
         {
             fp_sha = Some((sha, fp));

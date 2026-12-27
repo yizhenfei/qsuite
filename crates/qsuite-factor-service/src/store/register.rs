@@ -293,7 +293,10 @@ pub(crate) fn create_factor_in(
         // A local name in a stored program may predate a newly introduced field.
         // Only allow replay of that exact immutable source during mined reuse.
         let replay = arena_end.is_some()
-            && cmd.on_duplicate == DuplicatePolicy::ReuseOriented
+            && matches!(
+                cmd.on_duplicate,
+                DuplicatePolicy::ReuseOriented | DuplicatePolicy::ReuseOrientedKeepWatermark
+            )
             && tx.prepare_cached(
                 "SELECT 1 FROM factors WHERE market=?1 AND kind='expr' AND expr_hash=?2 AND expr_toml=?3",
             )?.exists(params![market_str, checked.expr_hash, checked.expr_toml])?;
@@ -358,8 +361,11 @@ pub(crate) fn create_factor_in(
                 hit.factor_id,
             )?;
         }
-        // Watermark Scheme B: ONLY Mined reuse lowers an existing non-null watermark.
-        if let Some(end) = arena_end {
+        // Watermark Scheme B: ONLY Accepted Mined reuse (`ReuseOriented`) lowers an existing
+        // non-null watermark; `ReuseOrientedKeepWatermark` preserves the existing watermark.
+        if cmd.on_duplicate == DuplicatePolicy::ReuseOriented
+            && let Some(end) = arena_end
+        {
             tighten_non_null_watermark_in(tx, hit.factor_id, end)?;
         }
         return Ok(CreateFactorOutcome::ReusedExisting {

@@ -17644,3 +17644,310 @@ fn cross_study_segment_write_backs_and_enqueue_reject_foreign_or_closed_study() 
         Err(FactorServiceError::StudyBoundaryViolation(_))
     ));
 }
+
+#[test]
+fn save_mined_factor_only_tightens_watermark_when_accepted() {
+    let f = Fixture::new();
+    let s = &f.store;
+    let m = qsuite_core::MarketDomain::CnA;
+    let arena_late = s
+        .create_mining_arena(CreateMiningArenaInput {
+            market: "cn_a",
+            bar_interval: "1d",
+            fee_bps: 0.0,
+            name: "wm_late_2026",
+            description: "",
+            universe: "all-stock",
+            benchmark: "000300.SH",
+            min_list_days: 0,
+            neutralize: "none",
+            exec_price: "open",
+            start_date: "2020-01-01",
+            end_date: "2026-12-04",
+            ..Default::default()
+        })
+        .unwrap();
+    let arena_early = s
+        .create_mining_arena(CreateMiningArenaInput {
+            market: "cn_a",
+            bar_interval: "1d",
+            fee_bps: 0.0,
+            name: "wm_early_2024",
+            description: "",
+            universe: "all-stock",
+            benchmark: "000300.SH",
+            min_list_days: 0,
+            neutralize: "none",
+            exec_price: "open",
+            start_date: "2020-01-01",
+            end_date: "2024-12-31",
+            ..Default::default()
+        })
+        .unwrap();
+
+    let mk_eval = |checked: &qsuite_factor::CheckedFactor, end_date: &str| {
+        let mut ev = report(
+            &FactorRecord {
+                id: 0,
+                kind: FactorKind::Expr,
+                name: None,
+                description: None,
+                expr_toml: Some(checked.expr_toml.clone()),
+                expr_hash: checked.expr_hash.clone(),
+                canonical_hash: Some(checked.canonical_hash.clone()),
+                oriented_canonical_hash: Some(checked.oriented_canonical_hash.clone()),
+                field_groups: checked.field_groups.clone(),
+                discovery_end_date: None,
+                status: FactorStatus::Draft,
+                status_note: None,
+                source: FactorSource::Llm,
+                source_model: None,
+                parent_ids: vec![],
+                created_at: String::new(),
+                updated_at: String::new(),
+            },
+            "000300.SH",
+        );
+        ev.config.start_date = "2020-01-02".parse().unwrap();
+        ev.config.end_date = end_date.parse().unwrap();
+        ev.config.data_latest_date = end_date.parse().unwrap();
+        ev.config.universe = "all-stock".into();
+        ev.config.benchmark = "000300.SH".into();
+        ev.config.min_list_days = 0;
+        ev.config.neutralize = qsuite_factor_types::eval::NeutralizeMode::None;
+        ev.config.exec_price = qsuite_factor_types::eval::ExecPriceMode::Open;
+        ev
+    };
+
+    // 1. Seed F1 as Accepted in late arena (2026-12-04).
+    let c1 = qsuite_factor::compile_expr(m, "[steps]\noutput = 'close'").unwrap();
+    let ev1_late = mk_eval(&c1, "2026-12-04");
+    let f1 = s
+        .save_mined_factor(SaveMinedFactorCmd {
+            arena_id: arena_late.id,
+            factor: CreateFactorCmd {
+                market: m,
+                name: Some("f1_late"),
+                description: None,
+                definition: FactorDefinition::Expr {
+                    checked: &c1,
+                    parents: &[],
+                },
+                origin: FactorCreateOrigin::Mined {
+                    source: MinedFactorSource::Llm,
+                    source_model: Some("m1"),
+                    arena_id: arena_late.id,
+                },
+                on_duplicate: DuplicatePolicy::ReuseOriented,
+            },
+            eval: EvalReportPayload::CrossSectional(&ev1_late),
+            fingerprint: None,
+            status: MiningArenaFactorStatus::Accepted,
+            status_note: None,
+        })
+        .unwrap();
+    assert_eq!(f1.factor.discovery_end_date.as_deref(), Some("2026-12-04"));
+
+    // 2. Rejected reserve reuse in early arena (even if caller passed ReuseOriented)
+    //    must persist arena eval & rejected membership WITHOUT lowering discovery_end_date.
+    let ev1_early = mk_eval(&c1, "2024-12-31");
+    let f1_rej = s
+        .save_mined_factor(SaveMinedFactorCmd {
+            arena_id: arena_early.id,
+            factor: CreateFactorCmd {
+                market: m,
+                name: None,
+                description: None,
+                definition: FactorDefinition::Expr {
+                    checked: &c1,
+                    parents: &[],
+                },
+                origin: FactorCreateOrigin::Mined {
+                    source: MinedFactorSource::Llm,
+                    source_model: Some("m1"),
+                    arena_id: arena_early.id,
+                },
+                on_duplicate: DuplicatePolicy::ReuseOriented,
+            },
+            eval: EvalReportPayload::CrossSectional(&ev1_early),
+            fingerprint: None,
+            status: MiningArenaFactorStatus::Rejected,
+            status_note: Some("quality_failed reserve"),
+        })
+        .unwrap();
+    assert!(f1_rej.reused_existing);
+    assert_eq!(f1_rej.factor.id, f1.factor.id);
+    assert_eq!(f1_rej.factor.status, FactorStatus::Rejected);
+    assert_eq!(
+        s.get_global_factor(&f1.factor.id.to_string())
+            .unwrap()
+            .discovery_end_date
+            .as_deref(),
+        Some("2026-12-04")
+    );
+
+    // 3. Direct create_factor with ReuseOrientedKeepWatermark also preserves 2026-12-04.
+    let kept = s
+        .create_factor(CreateFactorCmd {
+            market: m,
+            name: None,
+            description: None,
+            definition: FactorDefinition::Expr {
+                checked: &c1,
+                parents: &[],
+            },
+            origin: FactorCreateOrigin::Mined {
+                source: MinedFactorSource::Llm,
+                source_model: Some("m1"),
+                arena_id: arena_early.id,
+            },
+            on_duplicate: DuplicatePolicy::ReuseOrientedKeepWatermark,
+        })
+        .unwrap();
+    match kept {
+        CreateFactorOutcome::ReusedExisting { factor, .. } => {
+            assert_eq!(factor.discovery_end_date.as_deref(), Some("2026-12-04"));
+        }
+        other => panic!("expected ReusedExisting, got {other:?}"),
+    }
+
+    // 4. Manual status override to Accepted in early arena must NOT tighten watermark.
+    s.update_mining_arena_factor_status(
+        &arena_early.id.to_string(),
+        &f1.factor.id.to_string(),
+        MiningArenaFactorStatus::Accepted,
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        s.get_global_factor(&f1.factor.id.to_string())
+            .unwrap()
+            .discovery_end_date
+            .as_deref(),
+        Some("2026-12-04")
+    );
+
+    // 5. Genuine Accepted admission via save_mined_factor in early arena tightens to 2024-12-31.
+    let f1_acc = s
+        .save_mined_factor(SaveMinedFactorCmd {
+            arena_id: arena_early.id,
+            factor: CreateFactorCmd {
+                market: m,
+                name: None,
+                description: None,
+                definition: FactorDefinition::Expr {
+                    checked: &c1,
+                    parents: &[],
+                },
+                origin: FactorCreateOrigin::Mined {
+                    source: MinedFactorSource::Llm,
+                    source_model: Some("m1"),
+                    arena_id: arena_early.id,
+                },
+                on_duplicate: DuplicatePolicy::ReuseOriented,
+            },
+            eval: EvalReportPayload::CrossSectional(&ev1_early),
+            fingerprint: None,
+            status: MiningArenaFactorStatus::Accepted,
+            status_note: None,
+        })
+        .unwrap();
+    assert!(f1_acc.reused_existing);
+    assert_eq!(
+        f1_acc.factor.discovery_end_date.as_deref(),
+        Some("2024-12-31")
+    );
+    assert_eq!(
+        s.get_global_factor(&f1.factor.id.to_string())
+            .unwrap()
+            .discovery_end_date
+            .as_deref(),
+        Some("2024-12-31")
+    );
+
+    // 6. Manual NULL watermark stays NULL on both Rejected and Accepted reuse.
+    let c_null = qsuite_factor::compile_expr(m, "[steps]\noutput = 'open'").unwrap();
+    let f_null = match s
+        .create_factor(CreateFactorCmd {
+            market: m,
+            name: Some("manual_prior"),
+            description: None,
+            definition: FactorDefinition::Expr {
+                checked: &c_null,
+                parents: &[],
+            },
+            origin: FactorCreateOrigin::Manual { watermark: None },
+            on_duplicate: DuplicatePolicy::RejectExisting,
+        })
+        .unwrap()
+    {
+        CreateFactorOutcome::Created { factor } => factor,
+        other => panic!("expected Created, got {other:?}"),
+    };
+    let ev_null_early = mk_eval(&c_null, "2024-12-31");
+    for status in [
+        MiningArenaFactorStatus::Rejected,
+        MiningArenaFactorStatus::Accepted,
+    ] {
+        let out = s
+            .save_mined_factor(SaveMinedFactorCmd {
+                arena_id: arena_early.id,
+                factor: CreateFactorCmd {
+                    market: m,
+                    name: None,
+                    description: None,
+                    definition: FactorDefinition::Expr {
+                        checked: &c_null,
+                        parents: &[],
+                    },
+                    origin: FactorCreateOrigin::Mined {
+                        source: MinedFactorSource::Llm,
+                        source_model: Some("m1"),
+                        arena_id: arena_early.id,
+                    },
+                    on_duplicate: DuplicatePolicy::ReuseOriented,
+                },
+                eval: EvalReportPayload::CrossSectional(&ev_null_early),
+                fingerprint: None,
+                status,
+                status_note: None,
+            })
+            .unwrap();
+        assert!(out.reused_existing);
+        assert_eq!(out.factor.id, f_null.id);
+        assert_eq!(out.factor.discovery_end_date, None);
+    }
+
+    // 7. Brand-new factor persisted as Rejected reserve in early arena gets 2024-12-31.
+    let c_new = qsuite_factor::compile_expr(m, "[steps]\noutput = 'high'").unwrap();
+    let ev_new_early = mk_eval(&c_new, "2024-12-31");
+    let f_new = s
+        .save_mined_factor(SaveMinedFactorCmd {
+            arena_id: arena_early.id,
+            factor: CreateFactorCmd {
+                market: m,
+                name: None,
+                description: None,
+                definition: FactorDefinition::Expr {
+                    checked: &c_new,
+                    parents: &[],
+                },
+                origin: FactorCreateOrigin::Mined {
+                    source: MinedFactorSource::Llm,
+                    source_model: Some("m1"),
+                    arena_id: arena_early.id,
+                },
+                on_duplicate: DuplicatePolicy::ReuseOrientedKeepWatermark,
+            },
+            eval: EvalReportPayload::CrossSectional(&ev_new_early),
+            fingerprint: None,
+            status: MiningArenaFactorStatus::Rejected,
+            status_note: None,
+        })
+        .unwrap();
+    assert!(!f_new.reused_existing);
+    assert_eq!(
+        f_new.factor.discovery_end_date.as_deref(),
+        Some("2024-12-31")
+    );
+}

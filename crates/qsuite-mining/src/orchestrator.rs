@@ -490,6 +490,7 @@ pub(crate) struct PendingCandidate {
     checked: CheckedFactor,
     expr_toml: String,
     unflipped_toml: Option<String>,
+    rebound_to_stored_expr: bool,
     raw_rank_ic_mean: Option<f64>,
     probe_screened_out: bool,
     probe_audit: Option<WindowProbeAudit>,
@@ -1585,15 +1586,9 @@ impl<'a> MineOrchestrator<'a> {
                                 session.perf.eval.probe_wall_ms.saturating_add(probe_ms);
                         }
 
-                        timed(&mut round.timing.eval_ms, || {
-                            session.reevaluate_stored_exprs(
-                                store,
-                                &mut pending,
-                                &self.config.quality_gate,
-                            )
-                        })?;
-                        // Re-validate final AST complexity after sign-flip / window-probe /
-                        // stored-equivalent rewrites before dedup or persistence.
+                        // Re-validate the candidate's own final AST complexity after sign-flip
+                        // and window-probe rewrites, BEFORE rebinding to any global stored
+                        // equivalent expression (whose historical spelling may be more verbose).
                         for (_, _, stage) in &mut staged {
                             if let Ok(Precheck::Ready(p)) = stage
                                 && let Err(failures) =
@@ -1604,7 +1599,7 @@ impl<'a> MineOrchestrator<'a> {
                                 )));
                             }
                         }
-                        let pending: Vec<_> = staged
+                        let mut pending: Vec<_> = staged
                             .iter_mut()
                             .filter_map(|(index, _, stage)| match stage {
                                 Ok(Precheck::Ready(pending)) => {
@@ -1613,6 +1608,13 @@ impl<'a> MineOrchestrator<'a> {
                                 _ => None,
                             })
                             .collect();
+                        timed(&mut round.timing.eval_ms, || {
+                            session.reevaluate_stored_exprs(
+                                store,
+                                &mut pending,
+                                &self.config.quality_gate,
+                            )
+                        })?;
                         timed(&mut round.timing.dedup_ms, || {
                             session.prepare_dedup_gate(store, &self.config.dedup_gate, pending)
                         })?;
@@ -1855,7 +1857,15 @@ impl<'a> MineOrchestrator<'a> {
         if let Err(failures) = check_complexity_gate(&spec, &self.config.complexity_gate) {
             return audit_rejection(RejectedCandidate::too_complex(&checked, failures));
         }
-        let verdict = qsuite_worker_proto::evaluate_time_series_quality_gate(&report, &ts_gate);
+        let mut verdict = qsuite_worker_proto::evaluate_time_series_quality_gate(&report, &ts_gate);
+        if verdict.passed
+            && let Some(stored) = store.stored_equivalent_expr(&checked)?
+        {
+            expr_toml.clone_from(&stored.expr_toml);
+            checked = stored;
+            report = session.eval_crypto_factor(&expr_toml, &instruments, &ts_cfg, timing)?;
+            verdict = qsuite_worker_proto::evaluate_time_series_quality_gate(&report, &ts_gate);
+        }
         let description =
             (!candidate.hypothesis.trim().is_empty()).then_some(candidate.hypothesis.as_str());
         let candidate_name = candidate
@@ -1953,7 +1963,7 @@ impl<'a> MineOrchestrator<'a> {
                             },
                             eval: qsuite_factor_service::EvalReportPayload::TimeSeries(&report),
                             fingerprint: None,
-                            status: MiningArenaFactorStatus::Rejected,
+                            status: MiningArenaFactorStatus::Accepted,
                             status_note: None,
                         },
                     )?;
@@ -2096,6 +2106,7 @@ impl<'a> MineOrchestrator<'a> {
             spec,
             checked,
             expr_toml,
+            rebound_to_stored_expr,
             evaluation,
             mut conflicts,
             earlier,
@@ -2115,7 +2126,9 @@ impl<'a> MineOrchestrator<'a> {
         if let Some(error) = context_error.take() {
             return Err(error);
         }
-        if let Err(failures) = check_complexity_gate(&spec, &self.config.complexity_gate) {
+        if !rebound_to_stored_expr
+            && let Err(failures) = check_complexity_gate(&spec, &self.config.complexity_gate)
+        {
             return audit_rejection(RejectedCandidate::too_complex(&checked, failures));
         }
         let QualityEvaluation {
@@ -2416,6 +2429,7 @@ impl<'a> MineOrchestrator<'a> {
                             }
                             _ => None,
                         };
+                        let will_accept = raw_fp_ref.is_some() && fp_sha_ref.is_some();
                         let saved = FactorService::save_mined_factor_in(
                             tx,
                             qsuite_factor_service::SaveMinedFactorCmd {
@@ -2433,13 +2447,21 @@ impl<'a> MineOrchestrator<'a> {
                                         source_model: Some(&self.config.llm.model),
                                         arena_id: session.mining_arena_id,
                                     },
-                                    on_duplicate: DuplicatePolicy::ReuseOriented,
+                                    on_duplicate: if will_accept {
+                                        DuplicatePolicy::ReuseOriented
+                                    } else {
+                                        DuplicatePolicy::ReuseOrientedKeepWatermark
+                                    },
                                 },
                                 eval: qsuite_factor_service::EvalReportPayload::CrossSectional(
                                     &report,
                                 ),
                                 fingerprint: prepared_fp.as_ref(),
-                                status: MiningArenaFactorStatus::Rejected,
+                                status: if will_accept {
+                                    MiningArenaFactorStatus::Accepted
+                                } else {
+                                    MiningArenaFactorStatus::Rejected
+                                },
                                 status_note: None,
                             },
                         )?;
@@ -2678,6 +2700,7 @@ impl PendingCandidate {
             checked,
             expr_toml,
             unflipped_toml: None,
+            rebound_to_stored_expr: false,
             raw_rank_ic_mean: None,
             probe_screened_out: false,
             probe_audit: None,
@@ -3256,6 +3279,7 @@ impl MiningSession<'_> {
                 p.expr_toml.clone_from(&stored.expr_toml);
                 p.checked = stored;
                 p.unflipped_toml = None;
+                p.rebound_to_stored_expr = true;
                 jobs.push((*index, &mut **p));
             }
         }
