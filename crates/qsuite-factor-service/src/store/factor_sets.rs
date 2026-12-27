@@ -14,6 +14,10 @@ use std::{
 const PREVIEW_ITEMS_LIMIT: usize = 500;
 const SQL_BATCH_SIZE: usize = 500;
 
+mod dispatch;
+mod publication;
+pub use dispatch::StudyDispatchGuard;
+
 #[derive(Clone)]
 struct PoolEntry {
     item: FactorSetItemSummary,
@@ -3086,18 +3090,18 @@ impl FactorService {
     ) -> Result<bool> {
         let shortfalls_json = serialize_shortfalls_json(quota_shortfalls)?;
         self.write_tx(|db| {
-            let spec_json: Option<String> = db
+            let current: Option<(String, i64)> = db
                 .query_row(
-                    "SELECT s.spec_json FROM study_factor_set_tasks fst JOIN tasks t USING(task_id)
+                    "SELECT s.spec_json,t.state_version FROM study_factor_set_tasks fst JOIN tasks t USING(task_id)
                  JOIN study_factor_sets s ON s.id=fst.set_id AND s.study_id=fst.study_id
                  WHERE fst.task_id=?1 AND t.status='running' AND fst.study_id=?2
                  AND fst.segment_seq=?3 AND fst.set_id=?4 AND t.run_epoch=?5
                  AND fst.task_id=(SELECT max(task_id) FROM study_factor_set_tasks WHERE set_id=?4)",
                     params![task_id, study_id, segment_seq, set_id, run_epoch],
-                    |row| row.get(0),
+                    |row| Ok((row.get(0)?,row.get(1)?)),
                 )
                 .optional()?;
-            let Some(spec_json) = spec_json else {
+            let Some((spec_json, version)) = current else {
                 return Ok(false);
             };
             let study = build_study(db, study_id, segment_seq)?;
@@ -3106,7 +3110,10 @@ impl FactorService {
                     "factor set must contain at least one factor".into(),
                 ));
             }
-            let spec = serde_json::from_str(&spec_json)?;
+            let spec: FactorSetFilterSpec = serde_json::from_str(&spec_json)?;
+            if spec.is_rolling() {
+                return Err(InvalidInput("expected a non-rolling factor set".into()));
+            }
             check_static_build_watermarks(db, task_id, &study, &spec, items)?;
             db.execute(
                 "DELETE FROM study_factor_set_items WHERE set_id=?",
@@ -3117,6 +3124,7 @@ impl FactorService {
                 "UPDATE study_factor_sets SET factor_count=?1, eval_config_hash=?2, quota_shortfalls_json=?3, updated_at=?4 WHERE id=?5",
                 params![items.len(), eval_config_hash, shortfalls_json, now(), set_id],
             )?;
+            publication::finish(db, task_id, version)?;
             Ok(true)
         })
     }

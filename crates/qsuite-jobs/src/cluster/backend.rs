@@ -13,6 +13,7 @@ use tokio::sync::oneshot::error::RecvError;
 use std::ops::Range;
 
 pub(super) mod accounting;
+mod study;
 use accounting::{Outcome, RequestMetrics, TaskMetrics};
 
 struct ChunkLease {
@@ -429,6 +430,7 @@ struct Dispatch {
     workload: WorkloadId,
     observation: observe::Scope,
     claim: Option<(i64, i64)>,
+    study: Option<Arc<qsuite_factor_service::StudyDispatchGuard>>,
     prefetch: bool,
     manifest: Option<String>,
     manifest_pin: Option<Arc<ManifestPin>>,
@@ -452,6 +454,7 @@ pub(super) fn retry_resource_busy_for_test(
         workload,
         observation: observe::Scope::task(workload.task_id().unwrap_or(1), 1),
         claim: None,
+        study: None,
         prefetch: false,
         manifest: None,
         manifest_pin: None,
@@ -795,12 +798,6 @@ impl Dispatch {
             t.rtt = Some(a.started_at);
             t.action = Some(observe::Action::new(&payload));
             t.sampled = observe::sample(&t.key, a.kind, false);
-            if t.sampled {
-                observe::event(
-                    "dispatch",
-                    || json!({"scope":t.scope(),"identifiable":t.identifiable,"key":t.key,"request":t.action,"worker_id":t.worker,"attempt_id":t.attempt,"batch_id":a.batch_id,"chunk_id":t.chunk,"range":t.range}),
-                );
-            }
         }
         let frame = MasterToWorker::Request {
             req_id: a.req_id,
@@ -826,24 +823,49 @@ impl Dispatch {
         if let Some(t) = trace.as_deref_mut().filter(|t| t.sampled) {
             t.handoff.submit = Some(Instant::now());
         }
-        if n.tx
-            .send((
-                FrameTag {
-                    id: a.req_id,
-                    sampled,
-                },
-                WsMessage::Binary(frame),
-            ))
-            .is_err()
-        {
+        let message = (
+            FrameTag {
+                id: a.req_id,
+                sampled,
+            },
+            WsMessage::Binary(frame),
+        );
+        if let Some(guard) = &self.study {
+            let sender = n.tx.clone();
+            drop(nodes);
+            if !self.enqueue_study(
+                guard,
+                sender,
+                message,
+                a.kind == ComputeKind::PrepareSeedEval,
+            )? {
+                let mut nodes = self.cluster.nodes.lock().unwrap();
+                if nodes
+                    .get(&a.worker)
+                    .is_some_and(|node| node.hello.session_id == a.session_id)
+                {
+                    nodes.remove(&a.worker);
+                    self.cluster.changed();
+                }
+                return Ok(());
+            }
+        } else if n.tx.send(message).is_err() {
             nodes.remove(&a.worker);
             self.cluster.changed();
             return Ok(());
+        } else {
+            drop(nodes);
         }
         a.request_bytes = bytes;
         if let Some(t) = trace {
             t.enqueued = Some(Instant::now());
             t.status = "abandoned";
+            if t.sampled {
+                observe::event(
+                    "dispatch",
+                    || json!({"scope":t.scope(),"identifiable":t.identifiable,"key":t.key,"request":t.action,"worker_id":t.worker,"attempt_id":t.attempt,"batch_id":a.batch_id,"chunk_id":t.chunk,"range":t.range}),
+                );
+            }
         }
         if let WorkloadId::MiningJob(job) = self.workload
             && let Some(last) = self.cluster.last_job_workers.lock().unwrap().get_mut(&job)
@@ -1460,7 +1482,30 @@ impl Dispatch {
         state.scan = ticket.2.clone();
         let mut wait_tracker =
             ResourceWaitTracker::new(cluster.clone(), state.task, format!("{:?}:0", input.kind()));
-        loop {
+        let mut denied = None;
+        'feed: loop {
+            // Either the outbound guard or the archive callback can see a
+            // policy update first. In both cases stop allocating, account for
+            // replies already in flight and discard their payloads.
+            if denied.is_some()
+                || (self.study.is_some() && stream.is_some_and(mpsc::Sender::is_closed))
+            {
+                cluster.set_backpressure(ticket.1, true);
+                while !tasks.is_empty() {
+                    self.check_drain()?;
+                    tokio::select! {
+                        Some(done) = tasks.join_next() => {
+                            let done = collected(done, "boundary");
+                            self.complete(done.map_err(std::io::Error::other)?, &input,
+                                &mut output, &mut accounting, &mut wait_tracker)?;
+                            output.clear();
+                            accounting.flush();
+                        }
+                        _ = updates.changed() => {}
+                    }
+                }
+                return Err(denied.unwrap_or(ProtoError::Cancelled).into());
+            }
             while let Some(done) = tasks.try_join_next() {
                 let done = collected(done, "try");
                 self.complete(
@@ -1488,9 +1533,16 @@ impl Dispatch {
                     };
                     accounting.flush();
                     let _bp = BackpressureGuard::enter(cluster, ticket.1);
-                    tx.send(Ok((start..end, worker, response, lease)))
+                    if tx
+                        .send(Ok((start..end, worker, response, lease)))
                         .await
-                        .map_err(|_| ProtoError::Cancelled)?;
+                        .is_err()
+                    {
+                        if self.study.is_some() {
+                            continue 'feed;
+                        }
+                        return Err(ProtoError::Cancelled.into());
+                    }
                 } else {
                     ordered.push((worker, response));
                 }
@@ -1569,14 +1621,25 @@ impl Dispatch {
                         if let Some(t) = &mut trace {
                             t.status = "send_error";
                         }
-                        accounting.add(
-                            RequestMetrics::attempt(&a, Instant::now()),
-                            Outcome::SendFailed,
-                            None,
-                        );
+                        let rejected = self.study.is_some()
+                            && matches!(e, ProtoError::Config(_) | ProtoError::Cancelled);
+                        if !rejected {
+                            accounting.add(
+                                RequestMetrics::attempt(&a, Instant::now()),
+                                Outcome::SendFailed,
+                                None,
+                            );
+                        }
                         if let Some(n) = cluster.nodes.lock().unwrap().get_mut(&a.worker) {
                             n.complete(a.req_id, cluster.grace);
                             cluster.updates.send_replace(());
+                        }
+                        if rejected {
+                            cluster.release_lease_by_req(a.worker, &a.session_id, a.req_id);
+                            if matches!(e, ProtoError::Config(_)) {
+                                denied = Some(e);
+                                continue;
+                            }
                         }
                         return Err(e.into());
                     }
@@ -2014,6 +2077,7 @@ impl ClusterComputeBackend {
         fork.dispatch.on_waiting = self.dispatch.on_waiting.clone();
         fork.dispatch.observation = self.dispatch.observation;
         fork.dispatch.claim = self.dispatch.claim;
+        fork.dispatch.study = self.dispatch.study.clone();
         fork.dispatch.prefetch = self.dispatch.prefetch;
         fork.dispatch.epoch = self.dispatch.epoch;
         fork.dispatch.manifest = self.dispatch.manifest.clone();
@@ -2044,6 +2108,7 @@ impl ClusterComputeBackend {
             dispatch: Dispatch {
                 observation: Default::default(),
                 claim: None,
+                study: None,
                 cluster,
                 workload,
                 prefetch: false,
@@ -2062,6 +2127,13 @@ impl ClusterComputeBackend {
             finalized: false,
             telemetry: Default::default(),
         }
+    }
+    pub(crate) fn with_study_dispatch(
+        mut self,
+        guard: Option<qsuite_factor_service::StudyDispatchGuard>,
+    ) -> Self {
+        self.dispatch.study = guard.map(Arc::new);
+        self
     }
     pub(crate) fn with_observation_claim(mut self, claim: Option<(i64, i64)>) -> Self {
         self.dispatch.claim = claim;
@@ -2548,6 +2620,7 @@ impl ClusterComputeBackend {
         let mut cancel = self.cancel.clone();
         let mut best = 0;
         let mut delivered = 0;
+        let mut settle = false;
         let result = loop {
             if stop.load(Ordering::Acquire) {
                 break Err(ProtoError::Cancelled);
@@ -2574,14 +2647,23 @@ impl ClusterComputeBackend {
                     match on_chunk(self, range, Ok(out)) {
                         Ok(StreamDecision::Continue) => {}
                         Ok(StreamDecision::Stop) => break Ok(()),
-                        Err(e) => break Err(e),
+                        Err(e) => {
+                            settle =
+                                self.dispatch.study.is_some() && matches!(e, ProtoError::Config(_));
+                            break Err(e);
+                        }
                     }
                 }
             }
         };
-        abort.store(true, Ordering::Release);
-        notify.notify_waiters();
-        drop(rx);
+        if settle {
+            drop(rx);
+            self.dispatch.cluster.updates.send_replace(());
+        } else {
+            abort.store(true, Ordering::Release);
+            notify.notify_waiters();
+            drop(rx);
+        }
         let joined = handle.block_on(producer);
         if matches!(result, Err(ProtoError::Cancelled)) && self.dispatch.observed() {
             self.dispatch.scope().mark("stream_cancelled");

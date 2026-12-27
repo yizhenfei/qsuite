@@ -8,6 +8,9 @@ use qsuite_worker_proto::{
 use serde_json::{Value, json};
 use std::sync::atomic::AtomicBool;
 
+mod publication;
+mod seed_checkpoint;
+
 const STUDY: &str = "discovery";
 const PIT: &str = "2024-01-15";
 const END: &str = "2024-01-20";

@@ -1,4 +1,5 @@
 use super::*;
+mod checkpoint;
 mod seed_runs;
 use CurationVerdict::*;
 use qsuite_core::TradeDate;
@@ -531,15 +532,7 @@ impl ResearchSession {
         work(&self.pool.read())
     }
 
-    fn write<T>(&self, work: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
-        self.ensure_writable()?;
-        self.pool.write_tx(|tx| work(tx))
-    }
-
-    fn write_tx<T>(
-        &mut self,
-        work: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<T>,
-    ) -> Result<T> {
+    fn write_tx<T>(&self, work: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<T>) -> Result<T> {
         self.ensure_writable()?;
         self.pool.write_tx(work)
     }
@@ -976,7 +969,7 @@ impl ResearchSession {
         })?;
         check_stop(execution.stop)?;
         let ids = serde_json::to_string(&seeds.iter().map(|s| s.id).collect::<Vec<_>>())?;
-        self.write(|db| {
+        self.write_tx(|db| {
             if !execution.is_current(db)? {
                 return Err(invalid("inactive seed run"));
             }
@@ -1030,6 +1023,29 @@ impl ResearchSession {
         })
     }
 }
+pub(super) fn check_seed_watermarks(
+    tx: &Connection,
+    task_id: i64,
+    batch: Option<String>,
+) -> Result<()> {
+    let violation = tx
+        .query_row(
+            "SELECT f.id, i.end_date FROM study_seed_inputs i
+                 CROSS JOIN json_each(COALESCE(?2, i.candidate_ids_json)) ids
+                 JOIN factors f ON f.id=ids.value
+                 WHERE i.task_id=?1 AND f.discovery_end_date > i.end_date LIMIT 1",
+            params![task_id, batch],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
+        )
+        .optional()?;
+    if let Some((id, end)) = violation {
+        return Err(FactorServiceError::StudyBoundaryViolation(format!(
+            "factor #{id} discovery_end_date exceeds frozen sync end {end}"
+        )));
+    }
+    Ok(())
+}
+
 impl SeedExecution<'_> {
     fn should_stop(&self, db: &Connection) -> Result<bool> {
         Ok(self.stop.is_some_and(|s| s.load(Ordering::Acquire)) || !self.is_current(db)?)
@@ -1046,14 +1062,16 @@ impl SeedExecution<'_> {
     }
 
     pub fn phase(&self, db: &ResearchSession, phase: StudySeedRunPhase) -> Result<bool> {
-        db.write(|conn| {
-            Ok(!self.stop.is_some_and(|s| s.load(Ordering::Acquire))
+        db.write_tx(|conn| {
+            let updated = !self.stop.is_some_and(|s| s.load(Ordering::Acquire))
                 && conn.execute(
                     "UPDATE tasks SET stage=?1, updated_at=?2
                      WHERE task_id=?3 AND status='running'
                        AND EXISTS(SELECT 1 FROM study_seed_runs r WHERE r.task_id=?3 AND r.resume_count=?4)",
                     params![phase.to_string(), now(), self.id, self.resume_count],
-                )? == 1)
+                )? == 1;
+            if updated {checkpoint::advance(conn,self.id)?;}
+            Ok(updated)
         })
     }
 
@@ -1103,21 +1121,7 @@ impl SeedExecution<'_> {
                     serde_json::to_string(&rows.iter().map(|r| r.factor_id).collect::<Vec<_>>())
                 })
                 .transpose()?;
-            let violation = tx
-                .query_row(
-                    "SELECT f.id, i.end_date FROM study_seed_inputs i
-                 CROSS JOIN json_each(COALESCE(?2, i.candidate_ids_json)) ids
-                 JOIN factors f ON f.id=ids.value
-                 WHERE i.task_id=?1 AND f.discovery_end_date > i.end_date LIMIT 1",
-                    params![self.id, batch],
-                    |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
-                )
-                .optional()?;
-            if let Some((id, end)) = violation {
-                return Err(FactorServiceError::StudyBoundaryViolation(format!(
-                    "factor #{id} discovery_end_date exceeds frozen sync end {end}"
-                )));
-            }
+            check_seed_watermarks(tx, self.id, batch)?;
         }
         Ok(())
     }
@@ -1128,13 +1132,15 @@ impl SeedExecution<'_> {
         db.read(|conn| self.should_stop(conn))
     }
     pub fn start_evaluating(&self, db: &ResearchSession, total: usize) -> Result<bool> {
-        db.write(|conn| {
-            Ok(conn.execute(
+        db.write_tx(|conn| {
+            let updated = conn.execute(
                 "UPDATE tasks SET stage='evaluating', progress_total=?1, progress_unit='因子', updated_at=?2
                  WHERE task_id=?3 AND status='running'
                    AND EXISTS(SELECT 1 FROM study_seed_runs r WHERE r.task_id=?3 AND r.resume_count=?4)",
                 params![total as i64, now(), self.id, self.resume_count],
-            )? == 1)
+            )? == 1;
+            if updated {checkpoint::advance(conn,self.id)?;}
+            Ok(updated)
         })
     }
     pub fn commit_chunk(
@@ -1270,6 +1276,7 @@ impl SeedExecution<'_> {
                      WHERE task_id=?3 AND status='running'",
                     params![next_report.evaluated_count as i64, &stamp, self.id],
                 )?;
+                checkpoint::advance(tx, self.id)?;
             }
             Ok(updated == 1)
         })?;
@@ -1301,16 +1308,17 @@ impl SeedExecution<'_> {
                  report_json=?1, consecutive_failures=0 WHERE task_id=?2",
                 params![serde_json::to_string(&report)?, self.id],
             )?;
+            tx.execute(
+                "UPDATE tasks SET stage='completed', error_message=NULL, updated_at=?1 WHERE task_id=?2",
+                params![stamp, self.id],
+            )?;
+            checkpoint::advance(tx,self.id)?;
             TaskStore::transition_task_state_in(
                 tx,
                 self.id,
                 task.state_version,
                 TaskStatus::Completed,
                 &stamp,
-            )?;
-            tx.execute(
-                "UPDATE tasks SET stage='completed', error_message=NULL, updated_at=?1 WHERE task_id=?2",
-                params![stamp, self.id],
             )?;
             Ok(Completed(seed_run_by_id(tx, self.id)?))
         })

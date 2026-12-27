@@ -8,7 +8,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
+mod recovery;
 mod study;
+use recovery::resumed_snapshot_in;
 mod top5_screen;
 use study::{load_study, require_phase};
 pub(crate) mod convergence;

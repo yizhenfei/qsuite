@@ -424,12 +424,7 @@ impl TaskExecutor for SeedExecutor {
         task_id: i64,
         cp: &TaskCheckpoint,
     ) -> Result<()> {
-        let expected: String = db.query_row(
-            "SELECT json_object('segment',r.segment_seq,'phase',t.stage,'evaluated',t.progress_done,'total',coalesce(t.progress_total,0)) FROM study_seed_runs r JOIN tasks t USING(task_id) WHERE r.task_id=?",
-            [task_id],
-            |r| r.get(0),
-        )?;
-        validate_json_cursor(self.kind(), cp, &expected)
+        Ok(FactorService::validate_seed_checkpoint_in(db, task_id, cp)?)
     }
     async fn run(&self, ctx: TaskContext, checkpoint: Option<TaskCheckpoint>) -> TaskOutcome {
         let manager = &ctx.manager;
@@ -660,6 +655,18 @@ impl TaskExecutor for FactorSetExecutor {
         let id = ctx.task.task_id;
         let mut shutdown = ctx.shutdown.clone();
         let res = async {
+            // Verify old publications before creating any missing checkpoint.
+            let epoch = ctx.task.run_epoch;
+            if (epoch > 1 || ctx.task.source_task_id.is_some())
+                && manager
+                    .blocking(move |m| {
+                        Ok(m.factor_service()
+                            .finish_saved_static_factor_set(id, epoch)?)
+                    })
+                    .await?
+            {
+                return Ok(());
+            }
             if checkpoint.is_none() {
                 let (stage, unit) = if ctx.task.progress_unit.as_deref() == Some("切片") {
                     (qsuite_factor_service::ROLLING_STAGE, "切片")
@@ -1488,6 +1495,11 @@ impl TaskManager {
                 [elapsed, id],
             )?;
             let next = match row.status {
+                Completed if task.kind == TaskKind::FactorSet => {
+                    // The result transaction already completed the task.
+                    tx.execute("DELETE FROM task_resource_waits WHERE task_id=?", [id])?;
+                    return Ok(());
+                }
                 Cancelling => Cancelled,
                 Pausing => Paused,
                 Running => match outcome {
@@ -1567,6 +1579,8 @@ impl TaskContext {
             if let Some(c)=&cp {
                 validate_checkpoint(m.layout(),c)?;
                 validate_task_checkpoint(state.kind,&db,&m,id,c)?;
+            } else if state.kind==TaskKind::Seed && db.prepare("SELECT 1 FROM study_seed_inputs WHERE task_id=?")?.exists([id])? {
+                return Err(JobsError::Invalid("missing frozen seed checkpoint".into()));
             }
             if state.kind==TaskKind::Mining && db.prepare("SELECT 1 FROM mining_requests WHERE task_id=? AND response_json IS NULL AND reconcile_status='pending'")?.exists([id])?{
                 return Err(JobsError::Conflict("unconfirmed LLM request requires manual reconciliation".into()))
@@ -1658,11 +1672,7 @@ pub(crate) fn initial_checkpoint_cursor_in(
             [task_id],
             |r| r.get(0),
         ),
-        TaskKind::Seed => tx.query_row(
-            "SELECT json_object('segment',r.segment_seq,'phase',t.stage,'evaluated',t.progress_done,'total',coalesce(t.progress_total,0)) FROM study_seed_runs r JOIN tasks t USING(task_id) WHERE r.task_id=?",
-            [task_id],
-            |r| r.get(0),
-        ),
+        TaskKind::Seed => FactorService::seed_checkpoint_cursor_in(tx, task_id),
         TaskKind::Curation => tx.query_row(
             "SELECT coalesce((SELECT cursor_json FROM task_checkpoints WHERE task_id=?1),'{}')",
             [task_id],

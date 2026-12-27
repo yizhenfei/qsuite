@@ -893,8 +893,16 @@ fn stream_compute(
             }
             cursor = range.end;
             consume(backend, range, out).map_err(|e| {
+                // The cluster settles already issued replies on a policy stop.
+                // Preserve the original domain error for the caller below.
+                let signal = match &e {
+                    FactorServiceError::StudyBoundaryViolation(message) => {
+                        ProtoError::Config(message.clone())
+                    }
+                    _ => ProtoError::Cancelled,
+                };
                 error = Some(e);
-                ProtoError::Cancelled
+                signal
             })?;
             Ok(StreamDecision::Continue)
         },
