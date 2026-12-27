@@ -1,13 +1,4 @@
 mod archive;
-#[cfg(test)]
-mod observation_tests;
-use qsuite_worker_proto::observe;
-
-struct BacktestResult {
-    hash: String,
-    output: Box<RunBacktestOutput>,
-    winner: Option<observe::Winner>,
-}
 use super::{
     JobManager, JobsError, LogChunk, PhaseKind, Result, StudyRecord, TaskActor, TradeDate,
     job_logs, shutdown_requested,
@@ -23,6 +14,7 @@ use qsuite_strategy_compiler::CompileOutcome;
 use qsuite_worker_proto::{
     BlobAttachmentBuilder, BlobRef, ComputeRequest, ComputeResponse, ProtoError, RunBacktestOutput,
     RunBacktestRequest, RunCryptoBacktestRequest, WireBacktestFactor, WireCryptoBacktestFactor,
+    observe,
 };
 use rust_decimal::Decimal;
 use std::{
@@ -34,6 +26,15 @@ use std::{
     },
 };
 use tokio::sync::watch;
+
+#[cfg(test)]
+mod observation_tests;
+
+struct BacktestResult {
+    hash: String,
+    output: Box<RunBacktestOutput>,
+    winner: Option<observe::Winner>,
+}
 
 fn date(value: &str) -> Result<TradeDate> {
     value
