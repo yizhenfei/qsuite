@@ -2,6 +2,7 @@
 
 mod ast;
 mod engine;
+pub use engine::{RankObservation, RankSample, evaluate_rows_observed};
 mod field_set;
 pub use field_set::FieldSet;
 mod error;

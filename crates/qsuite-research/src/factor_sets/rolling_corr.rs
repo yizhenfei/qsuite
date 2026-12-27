@@ -1,4 +1,38 @@
 use super::*;
+use qsuite_worker_proto::observe;
+#[cfg(test)]
+mod observation_tests;
+
+struct WaveTiming {
+    scope: observe::Scope,
+    expected: usize,
+    kept: bool,
+    valid: usize,
+    start: u64,
+    previous: Option<(usize, u64)>,
+    last: Option<(usize, u64)>,
+    closed: Option<u64>,
+    status: &'static str,
+}
+impl WaveTiming {
+    fn accepted(&mut self, index: usize, at: u64) {
+        self.valid = self.valid.saturating_add(1);
+        self.previous = self.last.replace((index, at));
+    }
+    fn fields(&self) -> serde_json::Value {
+        let complete =
+            self.status == "complete" && self.expected > 0 && self.valid == self.expected;
+        serde_json::json!({"scope":self.scope,"phase":if self.kept{"kept"}else{"peer"},
+            "expected":self.expected,"valid":self.valid,"start_us":self.start,
+            "previous":self.previous.filter(|_|complete),"last":self.last.filter(|_|complete),
+            "close_us":self.closed,"status":self.status})
+    }
+}
+impl Drop for WaveTiming {
+    fn drop(&mut self) {
+        observe::event("corr", || self.fields());
+    }
+}
 
 const QUERY_CHUNK: usize = 8;
 const TARGET_CHUNK: usize = 16;
@@ -215,9 +249,23 @@ fn compare_blocks(
     limit: f64,
     stop: Option<&AtomicBool>,
 ) -> Result<WaveConflicts> {
+    let mut timing = observe::now().map(|start| WaveTiming {
+        scope: backend.observation(),
+        start,
+        expected: blocks.len(),
+        kept: blocks.first().is_some_and(|b| b.against_kept),
+        valid: 0,
+        previous: None,
+        last: None,
+        closed: None,
+        status: "cancelled",
+    });
     check_stop(stop)?;
     let mut conflicts = WaveConflicts::default();
     if blocks.is_empty() {
+        if let Some(t) = &mut timing {
+            t.status = "skipped";
+        }
         return Ok(conflicts);
     }
     let mut source = CorrSource {
@@ -232,34 +280,49 @@ fn compare_blocks(
     supply.0.report_supply(supply.1, units, units);
     let local_stop = AtomicBool::new(false);
     let stop = stop.unwrap_or(&local_stop);
-    supply
-        .0
-        .execute_request_stream(
-            RequestStream::Ordered {
-                source: &mut source,
-                on_progress: None,
-            },
-            stop,
-            &mut |_, range, response| {
-                if stop.load(Ordering::Acquire) {
-                    return Err(ProtoError::Cancelled);
-                }
-                let response = response?;
-                let i = range.start;
-                if range.len() != 1 || i >= blocks.len() || seen[i] {
-                    return Err(ProtoError::Invalid(
-                        "invalid or duplicate rolling correlation block",
-                    ));
-                }
-                blocks[i].consume(response, limit, &mut conflicts)?;
-                seen[i] = true;
-                Ok(StreamDecision::Continue)
-            },
-        )
-        .map_err(proto_error)?;
+    if let Some(t) = &mut timing {
+        t.status = "failed";
+    }
+    let stream = supply.0.execute_request_stream(
+        RequestStream::Ordered {
+            source: &mut source,
+            on_progress: None,
+        },
+        stop,
+        &mut |_, range, response| {
+            if stop.load(Ordering::Acquire) {
+                return Err(ProtoError::Cancelled);
+            }
+            let response = response?;
+            let i = range.start;
+            if range.len() != 1 || i >= blocks.len() || seen[i] {
+                return Err(ProtoError::Invalid(
+                    "invalid or duplicate rolling correlation block",
+                ));
+            }
+            blocks[i].consume(response, limit, &mut conflicts)?;
+            seen[i] = true;
+            if let Some(t) = &mut timing
+                && let Some(at) = observe::now()
+            {
+                t.accepted(i, at);
+            }
+            Ok(StreamDecision::Continue)
+        },
+    );
+    if let Some(t) = &mut timing {
+        t.closed = observe::now();
+        if stop.load(Ordering::Acquire) || matches!(stream, Err(ProtoError::Cancelled)) {
+            t.status = "cancelled";
+        }
+    }
+    stream.map_err(proto_error)?;
     check_stop(Some(stop))?;
     if !seen.into_iter().all(|delivered| delivered) {
         return Err(invalid("incomplete rolling correlation stream"));
+    }
+    if let Some(t) = &mut timing {
+        t.status = "complete";
     }
     Ok(conflicts)
 }

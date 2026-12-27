@@ -1620,6 +1620,12 @@ fn execute_rolling_factor_set(
     )?;
     check_stop(stop)?;
     let publication = Instant::now();
+    let mut publish = qsuite_worker_proto::observe::Scope {
+        set_id: Some(plan.set_id),
+        segment: Some(plan.segment_seq),
+        ..qsuite_worker_proto::observe::Scope::task(task_id, plan.run_epoch)
+    }
+    .span("publish");
     if !store.complete_rolling_factor_set_build(
         task_id,
         plan.run_epoch,
@@ -1629,8 +1635,11 @@ fn execute_rolling_factor_set(
         &slices,
         last_hash.as_deref(),
     )? {
+        publish.status = "stale";
         return Ok(None);
     }
+    publish.status = "committed";
+    drop(publish);
     tracing::info!(
         task_id,
         set_id = plan.set_id,

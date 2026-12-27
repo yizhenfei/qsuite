@@ -904,6 +904,7 @@ fn multi_fast_workers_aggregate_throughput_holds_tail_and_respects_shard_indivis
     s.submit(b, TaskPriority::Normal);
     for (attempt_id, worker_id, req_id) in [(1, 2, 201), (2, 3, 202)] {
         let inflight = Attempt {
+            observed_grant: None,
             batch_id: 2712,
             kind: ComputeKind::RunCombine,
             cost_bucket: CostBucket::CombineFoldSeed,

@@ -7,6 +7,9 @@ use crate::{
 use qsuite_core::{BarTime, MarketDomain, SecurityId, TradeDate};
 use std::time::{Duration, Instant};
 
+mod observation;
+pub use observation::{RankObservation, RankSample};
+use std::sync::atomic::Ordering::Relaxed;
 mod stream;
 pub use stream::FactorStream;
 
@@ -418,6 +421,16 @@ pub fn evaluate_on_panel_for_rows(
     universe: &UniverseMask,
     rows: &[bool],
 ) -> Result<Vec<f64>, FactorError> {
+    evaluate_rows_observed(checked, panel, universe, rows, None)
+}
+
+pub fn evaluate_rows_observed(
+    checked: &CheckedFactor,
+    panel: &MarketPanel,
+    universe: &UniverseMask,
+    rows: &[bool],
+    probe: Option<&RankObservation>,
+) -> Result<Vec<f64>, FactorError> {
     let (output, _) = evaluate_planned(
         checked,
         panel,
@@ -426,6 +439,7 @@ pub fn evaluate_on_panel_for_rows(
         &panel.loaded,
         None,
         Some(rows),
+        probe,
     )?;
     Ok(output.values)
 }
@@ -599,9 +613,15 @@ fn evaluate_on_panel_from_with_timing(
     start_idx: usize,
     datasets: &LoadedColumns,
 ) -> Result<(FactorOutput, ExprEvalTiming), FactorError> {
-    evaluate_planned(checked, panel, universe, start_idx, datasets, None, None)
+    evaluate_planned(
+        checked, panel, universe, start_idx, datasets, None, None, None,
+    )
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "optional observation follows the selected row mask through a shared or standalone plan"
+)]
 pub(crate) fn evaluate_planned(
     checked: &CheckedFactor,
     panel: &MarketPanel,
@@ -610,6 +630,7 @@ pub(crate) fn evaluate_planned(
     datasets: &LoadedColumns,
     plan: Option<(&Program, &[Option<SharedColumn>])>,
     selected_rows: Option<&[bool]>,
+    probe: Option<&RankObservation>,
 ) -> Result<(FactorOutput, ExprEvalTiming), FactorError> {
     let started = Instant::now();
     let rows = panel.rows();
@@ -646,7 +667,14 @@ pub(crate) fn evaluate_planned(
         cols,
         shared,
     };
-    let data = execution.run(p.output, true, &mut timing, None)?;
+    if let Some(probe) = probe {
+        let reachable = reachable_uses_for_market(p, panel.market);
+        let has_rank = p.nodes.iter().zip(reachable).any(|(node, count)| {
+            count > 0 && matches!(node.instruction, Instruction::Call(Op::TsRank, _))
+        });
+        probe.expression(cols, has_rank);
+    }
+    let data = execution.run(p.output, true, &mut timing, None, probe)?;
     timing.execute = stage.elapsed();
     let stage = Instant::now();
     let values = execution.output_values(data);
@@ -768,6 +796,7 @@ impl<'a> Execution<'a> {
         reuse_root: bool,
         timing: &mut ExprEvalTiming,
         mut stream: Option<&mut stream::StreamState>,
+        probe: Option<&RankObservation>,
     ) -> Result<Data<'a>, FactorError> {
         let (p, rows, cols) = (self.program, self.rows, self.cols);
         // OnceLock init follows strict AST depth order (parent -> child), with reuse_root=false preventing self-reentry.
@@ -802,6 +831,15 @@ impl<'a> Execution<'a> {
         };
         let mut slots: Vec<Option<Data>> = (0..p.nodes.len()).map(|_| None).collect();
         let mut pool = Pool::default();
+        // Mirror the proposed gate without changing the mask passed to execute_call.
+        let sparse_panel = probe.is_some_and(|p| p.horizon > 1)
+            && daily.is_some()
+            && stream.is_none()
+            && !p
+                .nodes
+                .iter()
+                .any(|n| matches!(n.instruction, Instruction::Call(Op::TsSma, _)));
+        let mut benefits = false;
         for (id, node) in p.nodes.iter().enumerate() {
             if uses[id] == 0 {
                 continue;
@@ -811,7 +849,7 @@ impl<'a> Execution<'a> {
                 let result = slot.get_or_init(|| {
                     built = true;
                     let Data::Numeric(Values::Owned(mut data)) =
-                        self.run(id, false, timing, None)?
+                        self.run(id, false, timing, None, probe)?
                     else {
                         unreachable!()
                     };
@@ -867,13 +905,35 @@ impl<'a> Execution<'a> {
                         &mut pool,
                         stream.as_deref_mut().and_then(|s| s.sma.get_mut(&id)),
                     );
+                    let observed = probe.map(|_| call.elapsed());
+                    if let (Some(probe), Some(elapsed)) = (probe, observed) {
+                        probe.operators.fetch_add(1, Relaxed);
+                        if *op == Op::TsRank
+                            && let Data::Numeric(Values::Owned(values)) = &out
+                        {
+                            // Shared initializers run with all_rows, as do all temporal ancestors.
+                            let eligible = sparse_panel
+                                && uses[id] == 1
+                                && node.ty.shape == Shape::Panel
+                                && daily.as_ref().is_some_and(|d| !d[id]);
+                            let d = inputs.last().map(|i| i.numbers(0)[0] as usize).unwrap_or(0);
+                            benefits |= probe.rank(
+                                values,
+                                width,
+                                d,
+                                elapsed,
+                                eligible,
+                                self.cross.selected_rows,
+                            );
+                        }
+                    }
                     for &j in ids {
                         uses[j] -= 1;
                         if uses[j] == 0 {
                             pool.recycle(slots[j].take().unwrap());
                         }
                     }
-                    let total = call.elapsed();
+                    let total = observed.unwrap_or_else(|| call.elapsed());
                     if let Some(timing) =
                         timing.op_timings.iter_mut().find(|timing| timing.op == *op)
                     {
@@ -895,6 +955,9 @@ impl<'a> Execution<'a> {
                 ));
             }
             slots[id] = Some(data);
+        }
+        if benefits && let Some(probe) = probe {
+            probe.beneficiaries.fetch_add(1, Relaxed);
         }
         Ok(slots[root].take().unwrap())
     }

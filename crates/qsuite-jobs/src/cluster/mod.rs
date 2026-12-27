@@ -7,6 +7,7 @@ pub(crate) struct Observations {
 }
 mod batch;
 mod correlation;
+mod observation;
 mod scheduler;
 mod server;
 mod waits;
@@ -79,7 +80,21 @@ pub(crate) enum WorkloadId {
     StrategyCompile(u64),
 }
 
+// Local queue metadata only. Never encoded in the WebSocket frame.
+type Outbound = (FrameTag, WsMessage);
+struct FrameTag {
+    id: u64,
+    sampled: bool,
+}
+
+impl FrameTag {
+    fn control(id: u64) -> Self {
+        Self { id, sampled: false }
+    }
+}
+
 struct Pending {
+    sampled: bool,
     load: Option<Load>,
     progress_tx: Option<mpsc::UnboundedSender<KernelProgress>>,
     workload: WorkloadId,
@@ -94,14 +109,14 @@ struct Node {
     drain_requested: bool,
     drain_flushed_at: Option<std::time::Instant>,
     drain_acknowledged: bool,
-    control: mpsc::UnboundedSender<(u64, WsMessage)>,
+    control: mpsc::UnboundedSender<Outbound>,
     hello: WorkerHello,
     peer: SocketAddr,
     connected_at: DateTime<Utc>,
     state: WorkerState,
     telemetry: WorkerTelemetry,
     pending: HashMap<u64, Pending>,
-    tx: mpsc::UnboundedSender<(u64, WsMessage)>,
+    tx: mpsc::UnboundedSender<Outbound>,
 }
 impl Node {
     fn send(&self, msg: MasterToWorker) {
@@ -109,7 +124,9 @@ impl Node {
     }
     fn send_tagged(&self, tag: u64, msg: MasterToWorker) {
         if let Ok(frame) = encode_frame(&msg, &[]) {
-            let _ = self.control.send((tag, WsMessage::Binary(frame)));
+            let _ = self
+                .control
+                .send((FrameTag::control(tag), WsMessage::Binary(frame)));
         }
     }
     fn drain(&mut self, grace_secs: u64) {
@@ -1336,17 +1353,41 @@ impl WorkerCluster {
         });
     }
     async fn ensure_local(&self, drain: &AtomicBool) -> Result<(), ProtoError> {
-        let result = self.register_local(drain).await;
+        self.prepare_local(drain, None).await
+    }
+    async fn prepare_local(
+        &self,
+        drain: &AtomicBool,
+        scan: Option<&observation::Scan>,
+    ) -> Result<(), ProtoError> {
+        if let Some(s) = scan {
+            s.local_start.get_or_init(std::time::Instant::now);
+        }
+        let result = self.register_local_observed(drain, scan).await;
+        if let Some(s) = scan {
+            s.local_end.get_or_init(std::time::Instant::now);
+        }
         if !matches!(result, Err(ProtoError::Cancelled)) {
             self.local_failed.store(result.is_err(), Ordering::Release);
             self.scale_wake.notify_one();
         }
         result
     }
+    #[cfg(test)]
     async fn register_local(&self, drain: &AtomicBool) -> Result<(), ProtoError> {
+        self.register_local_observed(drain, None).await
+    }
+    async fn register_local_observed(
+        &self,
+        drain: &AtomicBool,
+        scan: Option<&observation::Scan>,
+    ) -> Result<(), ProtoError> {
         let finishing_round = drain.load(Ordering::Acquire);
         let mut updates = self.updates.subscribe();
         let mut child = self.child.lock().await;
+        if let Some(s) = scan {
+            s.child.get_or_init(std::time::Instant::now);
+        }
         if *self.closing.borrow() || !self.serving.load(Ordering::Acquire) {
             return Err(ProtoError::Cancelled);
         }
@@ -1378,11 +1419,17 @@ impl WorkerCluster {
         if *self.closing.borrow() || !self.serving.load(Ordering::Acquire) {
             return Err(ProtoError::Cancelled);
         }
+        if let Some(s) = scan {
+            s.drained.get_or_init(std::time::Instant::now);
+        }
         let _ = child.try_join_next();
         let started = child.is_empty();
         if started {
             let mut process = self.spawn()?;
             child.spawn(async move { process.wait().await });
+        }
+        if let Some(s) = scan {
+            s.registering.get_or_init(std::time::Instant::now);
         }
         let registration = async {
             loop {

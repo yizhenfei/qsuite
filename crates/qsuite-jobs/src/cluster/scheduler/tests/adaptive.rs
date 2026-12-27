@@ -3,7 +3,7 @@ use super::*;
 const SECURITIES: usize = 7463;
 const THREADS: usize = 16;
 const MIB: u64 = 1024 * 1024;
-type Receiver = mpsc::UnboundedReceiver<(u64, WsMessage)>;
+type Receiver = mpsc::UnboundedReceiver<Outbound>;
 
 fn matrix(rows: Range<i64>, columns: Range<i64>) -> ComputeRequest {
     let mut eval = qsuite_eval::EvalConfig::new("2015-12-31".parse().unwrap());
@@ -692,6 +692,7 @@ fn ordered_correlations_use_surplus_while_backtests_hold_the_retained_window() {
         local.pending.insert(
             req,
             Pending {
+                sampled: false,
                 workload: WorkloadId::BacktestTask(req as i64),
                 reply,
                 progress_tx: None,

@@ -94,6 +94,7 @@ impl<'a> FactorStream<'a> {
             true,
             &mut ExprEvalTiming::default(),
             Some(&mut self.state),
+            None,
         )?;
         let values = execution.output_values(data);
         self.next = end;
