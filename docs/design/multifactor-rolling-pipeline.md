@@ -158,6 +158,8 @@ CREATE INDEX idx_factor_combine_seg_models_blob
   3. 用该扩展模型包执行 `EvalCombine` / `EvalGru`；下游回测装配（`mounted_factors`）、`factor export-scores`、`factor eval` 与 `factor corr` 统一通过 `get_factor_source_spec_for_study_segment` 按 `(factor_id, study_id, segment_seq)` 加载（缺失时返回 `409 Conflict`，严禁静默回退至旧段权重）。
 
 ### 3.3 模块三：`Combine` 按片查表、`monotone_by_factor` 与逐列因果 `TsZscore`
+- **滚动集初训输入**：第 3.1 节的 `accepted_only` 只决定建集候选范围。Linear 和 LightGBM 初训时，主输入与额外输入的并集须覆盖每个已发布切片引用的全部 ID，且每项均须为当前课题中 `evaluated` 或 `accepted` 的公式。预检和提交按切片顺序核对，缺项在创建任务和冻结输入前返回 `400`，与 `wait` 无关。每个缺项报告首次出现的切片，课题不可见的因子不披露编号。
+- **冻结输入**：重试和重启恢复按原任务保存的输入与配置检查切片覆盖和可见性，保留原列序。提交后因子状态变化不追溯改变初训资格。冻结列缺失时重试返回 `409`，恢复执行在发往算力节点前失败。样本外续滚按第 3.2 节扩展模型。
 - `CombineConfig` 移除 `context_factor_ids`，新增 `extra_factor_ids`、`ts_zscore_factor_ids`、`monotone_by_factor`（仅 `Lgbm`，与 `lgbm.monotone_constraints` 互斥且滚动集强制用前者）。
 - `FoldModelSnapshot` 新增 `active_input_indices: Option<Vec<u16>>`，`FoldSummary` 新增 `slice_seq: Option<usize>`。
 - `ResearchFilter`（`research_filters!`）对称支持 `corr_size`、`corr_liq`、`corr_vol` 三组风格暴露过滤（`min_*` / `max_*` / `max_abs_*`），全链路覆盖 `factor list --filter`、静态/PIT `FactorSet` 以及滚动 `FactorSet` 的挑战者筛选与在位留存阶段。
