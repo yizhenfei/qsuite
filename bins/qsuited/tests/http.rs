@@ -1315,18 +1315,22 @@ async fn combine_http_wait_benchmark_and_automatic_holdout_evaluation() {
     .await;
     let retried_id = retried["task_id"].as_i64().unwrap();
     assert_ne!(retried_id, se2_id);
-    timeout(Duration::from_secs(20), async {
+    let retried_task = timeout(Duration::from_secs(20), async {
         loop {
             let v = get(&router, &format!("/api/tasks/{retried_id}")).await;
-            assert_ne!(v["status"], "failed", "{v}");
-            if v["status"] == "completed" {
-                break;
+            if matches!(
+                v["status"].as_str(),
+                Some("completed" | "failed" | "cancelled")
+            ) {
+                break v;
             }
             sleep(Duration::from_millis(10)).await;
         }
     })
-    .await
-    .unwrap();
+    .await;
+    let v = factor_set_builds::finish_local_task(&manager, retried_id, retried_task).await;
+    assert_ne!(v["status"], "failed", "{v}");
+    assert_eq!(v["status"], "completed", "{v}");
     let count2: i64 = db
         .query_row(
             "SELECT count(*) FROM study_segment_evals WHERE study_id=? AND factor_id=? AND segment_seq=2",
@@ -4074,14 +4078,14 @@ async fn factor_set_build_lifecycle_http() {
         loop {
             let set = get(&router, &detail).await;
             match set["status"].as_str().unwrap() {
-                "ready" => break set,
                 "queued" | "running" => sleep(Duration::from_millis(20)).await,
-                _ => panic!("{set}"),
+                _ => break set,
             }
         }
     })
-    .await
-    .unwrap();
+    .await;
+    let ready = factor_set_builds::finish_local_task(&manager, id, ready).await;
+    assert_eq!(ready["status"], "ready", "{ready}");
     assert_eq!(ready["factor_ids"], json!([factor]));
     assert_eq!(ready["progress_done"], 1);
     assert_eq!(ready["progress_total"], 1);
@@ -4099,7 +4103,6 @@ async fn factor_set_build_lifecycle_http() {
         StatusCode::CONFLICT,
     )
     .await;
-    factor_set_builds::wait_for_local_worker_exit(&manager).await;
 }
 
 #[tokio::test]
@@ -6161,6 +6164,8 @@ async fn cli_ux_dry_run_backtest_groups_and_task_logs_http() {
         StatusCode::OK,
     )
     .await;
+    // Advancing cancels the log fixture's combine run if it is still active.
+    factor_set_builds::wait_for_local_worker_exit(&manager, combine_task_id).await;
     let bt_store =
         qsuite_backtest_store::BacktestStore::open_cli(manager.layout().db_path()).unwrap();
     let strat = bt_store
