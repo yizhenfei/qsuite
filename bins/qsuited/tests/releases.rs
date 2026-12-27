@@ -730,3 +730,103 @@ async fn releases_redacts_unquoted_spaced_paths_preserving_progress_text() {
         }
     }
 }
+
+#[tokio::test]
+async fn releases_shared_path_redaction_vectors_across_roles() {
+    let raw_fixture = include_str!("../../../scripts/testdata/path_redaction_cases.json");
+    let cases: Vec<Value> = serde_json::from_str(raw_fixture).expect("valid shared JSON fixture");
+    assert!(cases.len() >= 80, "expected >= 80 shared vector cases");
+
+    let (dir, manager, _) = fixture(None);
+    let home = manager.layout().home_dir.clone();
+    let current_path = home.join("current_release.json");
+    let now_ts = Utc::now().to_rfc3339();
+
+    let auth_cfg = AuthConfig {
+        api_tokens: vec![
+            ApiTokenConfig {
+                name: "ro".into(),
+                role: ApiTokenRole::ReadOnly,
+                token_hash: sha256_token("vec-ro"),
+                enabled: true,
+            },
+            ApiTokenConfig {
+                name: "res".into(),
+                role: ApiTokenRole::Research,
+                token_hash: sha256_token("vec-res"),
+                enabled: true,
+            },
+            ApiTokenConfig {
+                name: "adm".into(),
+                role: ApiTokenRole::Admin,
+                token_hash: sha256_token("vec-adm"),
+                enabled: true,
+            },
+        ],
+        ..Default::default()
+    };
+    let auth = AuthService::from_config(auth_cfg, &home).unwrap();
+    let router = build_router_with_auth(manager, dir.path().join("web"), auth);
+
+    let tokens = ["vec-ro", "vec-res", "vec-adm"];
+    for (idx, case) in cases.iter().enumerate() {
+        let id = case["id"].as_str().unwrap();
+        let input = case["input"].as_str().unwrap();
+        let expected = case["expected"].as_str().unwrap();
+        let forbidden = case["forbidden"].as_array().unwrap();
+
+        fs::write(
+            &current_path,
+            json!({
+                "release_id": format!("rel-vec-{idx}"),
+                "action": "deploy",
+                "stage": "halted",
+                "started_at": now_ts,
+                "updated_at": now_ts,
+                "summary": input
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // Rotate roles across all 90 vectors, and check ALL 3 roles on the headline multi-word /
+        // paren / CJK / deep-path cases.
+        let role_slice: &[&str] = if matches!(
+            id,
+            "posix_multi_word_filename_line"
+                | "posix_space_inner_paren_ext_query_line"
+                | "posix_cjk_attached_file_line"
+                | "posix_deep_path_over_256_chars"
+                | "mixed_path_and_auth_basic"
+        ) {
+            &tokens
+        } else {
+            &tokens[idx % 3..idx % 3 + 1]
+        };
+
+        for tok in role_slice {
+            let req = Request::builder()
+                .method(Method::GET)
+                .uri("/api/releases")
+                .header(header::AUTHORIZATION, format!("Bearer {tok}"))
+                .body(Body::empty())
+                .unwrap();
+            let resp = router.clone().oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "case={id} tok={tok}");
+            let bytes = to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+            let body: Value = serde_json::from_slice(&bytes).unwrap();
+            let out = body["current_release"]["summary"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            assert_eq!(out, expected, "case={id} tok={tok} input={input}");
+            for f in forbidden {
+                let f_str = f.as_str().unwrap();
+                assert!(
+                    !out.contains(f_str),
+                    "case={id} tok={tok} leaked {f_str} in {out}"
+                );
+            }
+        }
+    }
+}

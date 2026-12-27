@@ -76,16 +76,17 @@ _SENSITIVE_KV_RE = re.compile(
     r"password|passwd|pwd|token|secret|api[_-]?key|access[_-]?key|private[_-]?key|"
     r"auth[_-]?token|session[_-]?secret|tushare[_-]?token|authorization|cookie|credential|dsn"
     r")(?:[_-][A-Za-z0-9_.-]*)?([\"']?\s*[:=]\s*)(?:(?:Bearer|Basic|Token|Digest)\s+)?"
-    r"(?:\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'|[^\s,;)\]}]+)"
+    r"(?:\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'|[^\s,;)\]}，；。：（）【】《》、！？“”‘’]+)"
 )
 _AUTH_SCHEME_RE = re.compile(
-    r"(?i)\b(Bearer|Basic)(\s+)(?:\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'|[^\s,;)\]}\"']+)"
+    r"(?i)\b(Bearer|Basic)(\s+)(?:\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'|[^\s,;)\]}\"'，；。：（）【】《》、！？“”‘’]+)"
 )
 _QUOTED_ABS_PATH_RE = re.compile(
     r"([\"'])(?:file://|~/|/[A-Za-z0-9._~+@%-]|[A-Za-z]:[\\/])[^\"']*\1"
 )
-_FILE_EXT_TOKEN_RE = re.compile(r"^[A-Za-z0-9_.()+-]+\.[A-Za-z0-9]{1,8}(?:[?#:].*)?$")
-_RATIO_TOKEN_RE = re.compile(r"^\d+/\d+$")
+_CJK_PUNCT = frozenset("，；。：（）【】《》、！？“”‘’")
+_HARD_SPAN_STOPS = frozenset("\r\n,;\"'`<>{}") | _CJK_PUNCT
+_MAX_PATH_SPAN_CHARS = 4096
 
 VERIFIED_OUTCOMES: frozenset[str] = frozenset(
     {"verified", "healthy", "up_to_date", "skipped"}
@@ -639,19 +640,23 @@ except Exception:
 '''
 
 
+def _is_cjk_or_non_ascii_word(ch: str) -> bool:
+    return ord(ch) >= 128 and ch not in _CJK_PUNCT
+
+
 def _path_prefix_len_at(text: str, i: int) -> int:
     n = len(text)
     if i >= n:
         return 0
-    stop_chars = " \t\r\n()[]{}'\",;<>"
+    invalid_next = " \t\r\n()[]{}'\"`,;<>"
     if text[i : i + 7].lower() == "file://":
         return 7
     if (
         text[i] == "~"
         and i + 2 < n
         and text[i + 1] == "/"
-        and text[i + 2] not in stop_chars
-        and ord(text[i + 2]) < 128
+        and text[i + 2] not in invalid_next
+        and text[i + 2] not in _CJK_PUNCT
     ):
         return 2
     if (
@@ -660,16 +665,16 @@ def _path_prefix_len_at(text: str, i: int) -> int:
         and i + 3 < n
         and text[i + 1] == ":"
         and text[i + 2] in ("\\", "/")
-        and text[i + 3] not in stop_chars
-        and ord(text[i + 3]) < 128
+        and text[i + 3] not in invalid_next
+        and text[i + 3] not in _CJK_PUNCT
     ):
         return 3
     if (
         text[i] == "/"
         and i + 1 < n
         and text[i + 1] != "/"
-        and text[i + 1] not in stop_chars
-        and ord(text[i + 1]) < 128
+        and text[i + 1] not in invalid_next
+        and text[i + 1] not in _CJK_PUNCT
     ):
         return 1
     return 0
@@ -681,22 +686,24 @@ def _is_path_start_boundary(text: str, i: int) -> bool:
     prev = text[i - 1]
     if ord(prev) >= 128:
         return True
-    return prev in " \t\r\n([{\"'=:,;"
+    return prev in " \t\r\n([{\"'`=:,;<"
 
 
-def _space_continues_bare_path(text: str, ws_pos: int, last_seg: str) -> bool:
+def _is_colon_prose_delim(text: str, i: int) -> bool:
+    return text[i] == ":" and (i + 1 == len(text) or text[i + 1] in (" ", "\t", "\r", "\n"))
+
+
+def _starts_next_path_or_kv_after_ws(text: str, ws_pos: int) -> bool:
     n = len(text)
     nxt = ws_pos
     while nxt < n and text[nxt] in (" ", "\t"):
         nxt += 1
     if nxt >= n:
-        return False
-    ch = text[nxt]
-    hard_stops = " \t\r\n()[]{}'\",;<>"
-    if ord(ch) >= 128 or ch in hard_stops:
-        return False
+        return True
     if _path_prefix_len_at(text, nxt) > 0:
-        return False
+        return True
+    if text[nxt : nxt + 10] == "[REDACTED]":
+        return True
     for conj in ("and", "or"):
         end_c = nxt + len(conj)
         if text[nxt:end_c].lower() == conj and end_c < n and text[end_c] in (" ", "\t"):
@@ -704,66 +711,235 @@ def _space_continues_bare_path(text: str, ws_pos: int, last_seg: str) -> bool:
             while after < n and text[after] in (" ", "\t"):
                 after += 1
             if after < n and _path_prefix_len_at(text, after) > 0:
-                return False
-
-    pos = nxt
-    first_tok = ""
-    for tok_idx in range(6):
-        if pos >= n or ord(text[pos]) >= 128 or text[pos] in hard_stops:
+                return True
+    t_end = nxt
+    hit_colon_prose = False
+    while t_end < n and text[t_end] not in " \t\r\n,;\"'`<>(){}[]":
+        if _is_colon_prose_delim(text, t_end):
+            hit_colon_prose = True
             break
-        if tok_idx > 0 and _path_prefix_len_at(text, pos) > 0:
-            break
-        t_end = pos
-        pdepth = 0
-        while t_end < n:
-            c = text[t_end]
-            if ord(c) >= 128 or c in " \t\r\n[]{}'\",;<>":
-                break
-            if c == "(":
-                pdepth += 1
-                t_end += 1
-            elif c == ")":
-                if pdepth > 0:
-                    pdepth -= 1
-                    t_end += 1
-                else:
-                    break
-            elif c == ":" and (t_end + 1 == n or text[t_end + 1] in (" ", "\t", "\r", "\n")):
-                break
-            else:
-                t_end += 1
-        tok = text[pos:t_end]
-        if not tok:
-            break
-        if tok_idx == 0:
-            first_tok = tok
-            if "=" in tok and "?" not in tok:
-                return False
-            if t_end < n and text[t_end] == ":" and (
-                t_end + 1 == n or text[t_end + 1] in (" ", "\t", "\r", "\n")
-            ):
-                if "/" not in tok and "\\" not in tok and not _FILE_EXT_TOKEN_RE.fullmatch(tok):
-                    return False
-        if ("/" in tok and not _RATIO_TOKEN_RE.fullmatch(tok)) or "\\" in tok:
+        t_end += 1
+    tok = text[nxt:t_end]
+    if hit_colon_prose:
+        has_path_sep = ("/" in tok) or ("\\" in tok)
+        has_ext = any(
+            tok[k] == "." and k + 1 < len(tok) and tok[k + 1].isascii() and tok[k + 1].isalpha()
+            for k in range(1, len(tok))
+        )
+        if not has_path_sep and not has_ext:
             return True
-        if t_end >= n or text[t_end] not in (" ", "\t"):
-            break
-        pos = t_end
-        while pos < n and text[pos] in (" ", "\t"):
-            pos += 1
-
-    if first_tok and _FILE_EXT_TOKEN_RE.fullmatch(first_tok):
-        last_leaf = last_seg.rsplit("/", 1)[-1].rsplit("\\", 1)[-1]
-        if not _FILE_EXT_TOKEN_RE.fullmatch(last_leaf):
+    if "=" in tok and "?" not in tok:
+        return True
+    if tok.lower() in ("bearer", "basic") and t_end < n and text[t_end] in (" ", "\t"):
+        after = t_end
+        while after < n and text[after] in (" ", "\t"):
+            after += 1
+        if text[after : after + 10] == "[REDACTED]":
             return True
     return False
 
 
+def _consume_leaf_segment(text: str, pos: int, limit: int) -> int:
+    """Consume a single contiguous leaf segment after a path separator (no spaces)."""
+    if pos >= limit:
+        return pos
+    starts_non_ascii = _is_cjk_or_non_ascii_word(text[pos])
+    i = pos
+    pdepth = 0
+    bdepth = 0
+    while i < limit:
+        c = text[i]
+        if c in (" ", "\t") or c in _HARD_SPAN_STOPS or _is_colon_prose_delim(text, i):
+            break
+        if c == "(":
+            pdepth += 1
+            i += 1
+        elif c == ")":
+            if pdepth > 0:
+                pdepth -= 1
+                i += 1
+            else:
+                break
+        elif c == "[":
+            bdepth += 1
+            i += 1
+        elif c == "]":
+            if bdepth > 0:
+                bdepth -= 1
+                i += 1
+            else:
+                break
+        elif not starts_non_ascii and _is_cjk_or_non_ascii_word(c) and pdepth == 0 and bdepth == 0:
+            break
+        else:
+            i += 1
+    return i
+
+
+def _match_ext_anchor_at_dot(text: str, dot_pos: int, limit: int) -> int:
+    if dot_pos <= 0 or dot_pos + 1 >= limit or text[dot_pos] != ".":
+        return 0
+    prev = text[dot_pos - 1]
+    if prev in " \t\r\n/\\:;,'\"`<>({[":
+        return 0
+    ext_start = dot_pos + 1
+    if not (text[ext_start].isascii() and text[ext_start].isalpha()):
+        return 0
+    ext_end = ext_start
+    while ext_end < limit and ext_end - ext_start < 10:
+        c = text[ext_end]
+        if c.isascii() and (c.isalnum() or (c == "-" and ext_end > ext_start)):
+            ext_end += 1
+        else:
+            break
+    while ext_end > ext_start and text[ext_end - 1] == "-":
+        ext_end -= 1
+    if ext_end == ext_start:
+        return 0
+    if ext_end < limit:
+        nxt = text[ext_end]
+        if nxt == ".":
+            compound_end = _match_ext_anchor_at_dot(text, ext_end, limit)
+            if compound_end > 0:
+                return compound_end
+            return 0
+        if nxt.isascii() and (nxt.isalnum() or nxt == "_"):
+            return 0
+    end = ext_end
+    if end < limit and text[end] in ("?", "#"):
+        end += 1
+        while end < limit:
+            c = text[end]
+            if (
+                c in (" ", "\t")
+                or c in _HARD_SPAN_STOPS
+                or _is_cjk_or_non_ascii_word(c)
+                or _is_colon_prose_delim(text, end)
+                or c in (")", "]")
+            ):
+                break
+            end += 1
+    if end + 1 < limit and text[end] == ":" and text[end + 1].isascii() and text[end + 1].isdigit():
+        c_end = end + 1
+        while c_end < limit and text[c_end].isascii() and text[c_end].isdigit():
+            c_end += 1
+        if (
+            c_end + 1 < limit
+            and text[c_end] == ":"
+            and text[c_end + 1].isascii()
+            and text[c_end + 1].isdigit()
+        ):
+            c_end += 1
+            while c_end < limit and text[c_end].isascii() and text[c_end].isdigit():
+                c_end += 1
+        end = c_end
+    return end
+
+
+def _is_step_ratio_slash(text: str, slash_pos: int, start: int, limit: int) -> bool:
+    left = slash_pos - 1
+    if left < start or not (text[left].isascii() and text[left].isdigit()):
+        return False
+    while left >= start and text[left].isascii() and text[left].isdigit():
+        left -= 1
+    if (
+        left >= start
+        and text[left] not in (" ", "\t", "(")
+        and not _is_cjk_or_non_ascii_word(text[left])
+    ):
+        return False
+    right = slash_pos + 1
+    if right >= limit or not (text[right].isascii() and text[right].isdigit()):
+        return False
+    while right < limit and text[right].isascii() and text[right].isdigit():
+        right += 1
+    return (
+        right == limit
+        or text[right] in (" ", "\t", ")", "]", ",", ";")
+        or ord(text[right]) >= 128
+    )
+
+
+def _consume_bare_path_forward_anchor(text: str, start: int, prefix_len: int) -> int:
+    n = len(text)
+    max_limit = min(n, start + _MAX_PATH_SPAN_CHARS)
+
+    span_end = start + prefix_len
+    pdepth = 0
+    bdepth = 0
+    while span_end < max_limit:
+        c = text[span_end]
+        if c in _HARD_SPAN_STOPS or _is_colon_prose_delim(text, span_end):
+            break
+        if c == "(":
+            pdepth += 1
+            span_end += 1
+        elif c == ")":
+            if pdepth > 0:
+                pdepth -= 1
+                span_end += 1
+            else:
+                break
+        elif c == "[":
+            bdepth += 1
+            span_end += 1
+        elif c == "]":
+            if bdepth > 0:
+                bdepth -= 1
+                span_end += 1
+            else:
+                break
+        elif c in (" ", "\t"):
+            if pdepth == 0 and bdepth == 0 and _starts_next_path_or_kv_after_ws(text, span_end):
+                break
+            span_end += 1
+        else:
+            span_end += 1
+
+    best_end = _consume_leaf_segment(text, start + prefix_len, span_end)
+    i = start + prefix_len
+    pdepth = 0
+    bdepth = 0
+    while i < span_end:
+        c = text[i]
+        if c == "(":
+            pdepth += 1
+            i += 1
+            continue
+        if c == ")":
+            if pdepth > 0:
+                pdepth -= 1
+            i += 1
+            continue
+        if c == "[":
+            bdepth += 1
+            i += 1
+            continue
+        if c == "]":
+            if bdepth > 0:
+                bdepth -= 1
+            i += 1
+            continue
+        if pdepth == 0 and bdepth == 0:
+            if c == "\\" or (c == "/" and not _is_step_ratio_slash(text, i, start, span_end)):
+                leaf_end = _consume_leaf_segment(text, i + 1, span_end)
+                if leaf_end > best_end:
+                    best_end = leaf_end
+            elif c == ".":
+                ext_end = _match_ext_anchor_at_dot(text, i, span_end)
+                if ext_end > best_end:
+                    best_end = ext_end
+                    i = ext_end
+                    continue
+        i += 1
+
+    return best_end
+
+
 def _redact_paths_balanced(text: str) -> str:
     """Redact quoted/unquoted POSIX, ~/, file://, and Windows paths including
-    multi-space segments and balanced inner parens, preserving trailing prose."""
+    multi-space segments, CJK filenames, and balanced inner parens, preserving prose."""
     text = _QUOTED_ABS_PATH_RE.sub(r"\1<path>\1", text)
-    stop_chars = set("\r\n[]{}'\",;<>")
     out: list[str] = []
     n = len(text)
     i = 0
@@ -773,33 +949,8 @@ def _redact_paths_balanced(text: str) -> str:
             out.append(text[i])
             i += 1
             continue
-
         out.append("<path>")
-        seg_start = i
-        i += prefix_len
-        paren_depth = 0
-        while i < n:
-            c = text[i]
-            if ord(c) >= 128 or c in stop_chars:
-                break
-            if c == "(":
-                paren_depth += 1
-                i += 1
-            elif c == ")":
-                if paren_depth > 0:
-                    paren_depth -= 1
-                    i += 1
-                else:
-                    break
-            elif c == ":" and (i + 1 == n or text[i + 1] in (" ", "\t", "\r", "\n")):
-                break
-            elif c in (" ", "\t"):
-                if paren_depth > 0 or _space_continues_bare_path(text, i, text[seg_start:i]):
-                    i += 1
-                else:
-                    break
-            else:
-                i += 1
+        i = _consume_bare_path_forward_anchor(text, i, prefix_len)
     return "".join(out)
 
 

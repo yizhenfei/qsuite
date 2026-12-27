@@ -405,3 +405,20 @@ def test_current_release_redacts_unquoted_spaced_paths_preserving_progress_text(
         assert payload["summary"] == expected
         for tok in forbidden:
             assert tok not in payload["summary"]
+
+
+def test_current_release_shared_path_redaction_vectors() -> None:
+    repo_root = Path(__file__).resolve().parents[3]
+    fixture_path = repo_root / "scripts" / "testdata" / "path_redaction_cases.json"
+    cases = json.loads(fixture_path.read_text(encoding="utf-8"))
+    assert len(cases) >= 80
+    for case in cases:
+        payload = state.build_current_release_payload(
+            stage="halted",
+            release_id="rel-vec-1",
+            summary=case["input"],
+        )
+        out = payload["summary"]
+        assert out == case["expected"], f"[{case['id']}] input={case['input']!r} got={out!r}"
+        for tok in case.get("forbidden", []):
+            assert tok not in out, f"[{case['id']}] leaked {tok!r} in {out!r}"

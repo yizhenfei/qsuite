@@ -238,7 +238,7 @@ fn live_short_sha(build_id: &str) -> String {
     build_id.split('-').next().unwrap_or(build_id).to_owned()
 }
 
-fn skip_secret_value(bytes: &[u8], start: usize) -> usize {
+fn skip_secret_value(input: &str, bytes: &[u8], start: usize) -> usize {
     let mut i = start;
     if i >= bytes.len() {
         return i;
@@ -259,11 +259,15 @@ fn skip_secret_value(bytes: &[u8], start: usize) -> usize {
         }
         return i;
     }
-    while i < bytes.len()
-        && !bytes[i].is_ascii_whitespace()
-        && !matches!(bytes[i], b',' | b';' | b')' | b']' | b'}')
-    {
-        i += 1;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_whitespace() || matches!(bytes[i], b',' | b';' | b')' | b']' | b'}') {
+            break;
+        }
+        let ch = input[i..].chars().next().expect("valid utf-8 boundary");
+        if is_cjk_punct(ch) {
+            break;
+        }
+        i += ch.len_utf8();
     }
     i
 }
@@ -292,7 +296,7 @@ fn redact_sensitive_kv(input: &str) -> String {
                     if vstart < bytes.len() {
                         out.push_str(&input[i..vstart]);
                         out.push_str("[REDACTED]");
-                        i = skip_secret_value(bytes, vstart);
+                        i = skip_secret_value(input, bytes, vstart);
                         matched_auth = true;
                         break;
                     }
@@ -349,7 +353,7 @@ fn redact_sensitive_kv(input: &str) -> String {
                     }
                     out.push_str(&input[i..vstart]);
                     out.push_str("[REDACTED]");
-                    i = skip_secret_value(bytes, vend_start);
+                    i = skip_secret_value(input, bytes, vend_start);
                     matched_key = true;
                     break;
                 }
@@ -365,245 +369,260 @@ fn redact_sensitive_kv(input: &str) -> String {
     out
 }
 
-fn is_path_body_byte(b: u8) -> bool {
-    b < 128
-        && !b.is_ascii_whitespace()
-        && !matches!(
-            b,
-            b'(' | b')' | b'[' | b']' | b'{' | b'}' | b'"' | b'\'' | b',' | b';' | b'<' | b'>'
-        )
+const MAX_PATH_SPAN_CHARS: usize = 4096;
+
+fn is_cjk_punct(ch: char) -> bool {
+    matches!(
+        ch,
+        '，' | '；'
+            | '。'
+            | '：'
+            | '（'
+            | '）'
+            | '【'
+            | '】'
+            | '《'
+            | '》'
+            | '、'
+            | '！'
+            | '？'
+            | '“'
+            | '”'
+            | '‘'
+            | '’'
+    )
 }
 
-fn is_colon_prose_delim(bytes: &[u8], i: usize) -> bool {
-    bytes[i] == b':'
-        && (i + 1 == bytes.len() || matches!(bytes[i + 1], b' ' | b'\t' | b'\r' | b'\n'))
+fn is_hard_span_stop(ch: char) -> bool {
+    matches!(
+        ch,
+        '\r' | '\n' | ',' | ';' | '"' | '\'' | '`' | '<' | '>' | '{' | '}'
+    ) || is_cjk_punct(ch)
 }
 
-fn is_ratio_token(tok: &str) -> bool {
-    let Some((l, r)) = tok.split_once('/') else {
-        return false;
-    };
-    !l.is_empty()
-        && !r.is_empty()
-        && l.bytes().all(|b| b.is_ascii_digit())
-        && r.bytes().all(|b| b.is_ascii_digit())
+fn is_cjk_or_non_ascii_word(ch: char) -> bool {
+    !ch.is_ascii() && !is_cjk_punct(ch)
 }
 
-fn looks_like_file_ext_token(tok: &str) -> bool {
-    let base = tok.split(['?', '#', ':']).next().unwrap_or(tok);
-    let Some((stem, ext)) = base.rsplit_once('.') else {
-        return false;
-    };
-    !stem.is_empty()
-        && (1..=8).contains(&ext.len())
-        && ext.bytes().all(|b| b.is_ascii_alphanumeric())
-        && stem.bytes().all(|b| {
-            b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'(' | b')' | b'+')
-        })
+fn is_invalid_path_next(ch: char) -> bool {
+    matches!(
+        ch,
+        ' ' | '\t'
+            | '\r'
+            | '\n'
+            | '('
+            | ')'
+            | '['
+            | ']'
+            | '{'
+            | '}'
+            | '\''
+            | '"'
+            | '`'
+            | ','
+            | ';'
+            | '<'
+            | '>'
+    ) || is_cjk_punct(ch)
 }
 
-fn path_prefix_len_at(bytes: &[u8], lower_bytes: &[u8], i: usize) -> usize {
-    if lower_bytes.get(i..i + 7) == Some(b"file://") {
+fn starts_with_ascii_ci(chars: &[char], pos: usize, needle: &str) -> bool {
+    let len = needle.len();
+    chars.len() >= pos + len
+        && chars[pos..pos + len]
+            .iter()
+            .zip(needle.chars())
+            .all(|(a, b)| a.to_ascii_lowercase() == b)
+}
+
+fn starts_with_exact(chars: &[char], pos: usize, needle: &str) -> bool {
+    let len = needle.len();
+    chars.len() >= pos + len
+        && chars[pos..pos + len]
+            .iter()
+            .zip(needle.chars())
+            .all(|(a, b)| *a == b)
+}
+
+fn is_colon_prose_delim(chars: &[char], i: usize) -> bool {
+    chars[i] == ':' && (i + 1 == chars.len() || matches!(chars[i + 1], ' ' | '\t' | '\r' | '\n'))
+}
+
+fn path_prefix_len_at(chars: &[char], i: usize) -> usize {
+    if i >= chars.len() {
+        return 0;
+    }
+    if starts_with_ascii_ci(chars, i, "file://") {
         return 7;
     }
-    if bytes.get(i) == Some(&b'~')
-        && bytes.get(i + 1) == Some(&b'/')
-        && bytes.get(i + 2).is_some_and(|&b| is_path_body_byte(b))
+    if chars.get(i) == Some(&'~')
+        && chars.get(i + 1) == Some(&'/')
+        && chars.get(i + 2).is_some_and(|&c| !is_invalid_path_next(c))
     {
         return 2;
     }
-    if bytes.get(i).is_some_and(|b| b.is_ascii_alphabetic())
-        && bytes.get(i + 1) == Some(&b':')
-        && bytes.get(i + 2).is_some_and(|&b| b == b'\\' || b == b'/')
-        && bytes.get(i + 3).is_some_and(|&b| is_path_body_byte(b))
+    if chars.get(i).is_some_and(|c| c.is_ascii_alphabetic())
+        && chars.get(i + 1) == Some(&':')
+        && chars.get(i + 2).is_some_and(|&c| c == '\\' || c == '/')
+        && chars.get(i + 3).is_some_and(|&c| !is_invalid_path_next(c))
     {
         return 3;
     }
-    if bytes.get(i) == Some(&b'/')
-        && bytes
+    if chars.get(i) == Some(&'/')
+        && chars
             .get(i + 1)
-            .is_some_and(|&b| b != b'/' && is_path_body_byte(b))
+            .is_some_and(|&c| c != '/' && !is_invalid_path_next(c))
     {
         return 1;
     }
     0
 }
 
-fn is_path_start_boundary(input: &str, i: usize) -> bool {
-    let Some(prev) = input[..i].chars().next_back() else {
+fn is_path_start_boundary(chars: &[char], i: usize) -> bool {
+    if i == 0 {
         return true;
-    };
+    }
+    let prev = chars[i - 1];
     !prev.is_ascii()
-        || prev.is_ascii_whitespace()
-        || matches!(prev, '(' | '[' | '{' | '"' | '\'' | '=' | ':' | ',' | ';')
+        || matches!(
+            prev,
+            ' ' | '\t'
+                | '\r'
+                | '\n'
+                | '('
+                | '['
+                | '{'
+                | '"'
+                | '\''
+                | '`'
+                | '='
+                | ':'
+                | ','
+                | ';'
+                | '<'
+        )
 }
 
-fn space_continues_bare_path(
-    input: &str,
-    bytes: &[u8],
-    lower_bytes: &[u8],
-    ws_pos: usize,
-    last_seg: &str,
-) -> bool {
+fn starts_next_path_or_kv_after_ws(chars: &[char], ws_pos: usize) -> bool {
+    let n = chars.len();
     let mut nxt = ws_pos;
-    while nxt < bytes.len() && matches!(bytes[nxt], b' ' | b'\t') {
+    while nxt < n && matches!(chars[nxt], ' ' | '\t') {
         nxt += 1;
     }
-    if nxt >= bytes.len() || !is_path_body_byte(bytes[nxt]) {
-        return false;
+    if nxt >= n {
+        return true;
     }
-    if path_prefix_len_at(bytes, lower_bytes, nxt) > 0 {
-        return false;
+    if path_prefix_len_at(chars, nxt) > 0 {
+        return true;
     }
-    for conj in [b"and".as_slice(), b"or".as_slice()] {
+    if starts_with_exact(chars, nxt, "[REDACTED]") {
+        return true;
+    }
+    for conj in ["and", "or"] {
         let end_c = nxt + conj.len();
-        if lower_bytes.get(nxt..end_c) == Some(conj)
-            && end_c < bytes.len()
-            && matches!(bytes[end_c], b' ' | b'\t')
+        if starts_with_ascii_ci(chars, nxt, conj) && end_c < n && matches!(chars[end_c], ' ' | '\t')
         {
             let mut after = end_c;
-            while after < bytes.len() && matches!(bytes[after], b' ' | b'\t') {
+            while after < n && matches!(chars[after], ' ' | '\t') {
                 after += 1;
             }
-            if after < bytes.len() && path_prefix_len_at(bytes, lower_bytes, after) > 0 {
-                return false;
+            if after < n && path_prefix_len_at(chars, after) > 0 {
+                return true;
             }
         }
     }
-
-    let mut pos = nxt;
-    let mut first_tok = "";
-    for tok_idx in 0..6 {
-        if pos >= bytes.len() || !is_path_body_byte(bytes[pos]) {
+    let mut t_end = nxt;
+    let mut hit_colon_prose = false;
+    while t_end < n
+        && !matches!(
+            chars[t_end],
+            ' ' | '\t'
+                | '\r'
+                | '\n'
+                | ','
+                | ';'
+                | '"'
+                | '\''
+                | '`'
+                | '<'
+                | '>'
+                | '('
+                | ')'
+                | '{'
+                | '}'
+                | '['
+                | ']'
+        )
+    {
+        if is_colon_prose_delim(chars, t_end) {
+            hit_colon_prose = true;
             break;
         }
-        if tok_idx > 0 && path_prefix_len_at(bytes, lower_bytes, pos) > 0 {
-            break;
-        }
-        let mut t_end = pos;
-        let mut pdepth: usize = 0;
-        while t_end < bytes.len() {
-            let b = bytes[t_end];
-            if b >= 128
-                || b.is_ascii_whitespace()
-                || matches!(
-                    b,
-                    b'[' | b']' | b'{' | b'}' | b'"' | b'\'' | b',' | b';' | b'<' | b'>'
-                )
-            {
-                break;
-            }
-            if b == b'(' {
-                pdepth += 1;
-                t_end += 1;
-            } else if b == b')' {
-                if pdepth > 0 {
-                    pdepth -= 1;
-                    t_end += 1;
-                } else {
-                    break;
-                }
-            } else if is_colon_prose_delim(bytes, t_end) {
-                break;
-            } else {
-                t_end += 1;
-            }
-        }
-        let tok = &input[pos..t_end];
-        if tok.is_empty() {
-            break;
-        }
-        if tok_idx == 0 {
-            first_tok = tok;
-            if tok.contains('=') && !tok.contains('?') {
-                return false;
-            }
-            if t_end < bytes.len()
-                && is_colon_prose_delim(bytes, t_end)
-                && !tok.contains('/')
-                && !tok.contains('\\')
-                && !looks_like_file_ext_token(tok)
-            {
-                return false;
-            }
-        }
-        if (tok.contains('/') && !is_ratio_token(tok)) || tok.contains('\\') {
+        t_end += 1;
+    }
+    let tok = &chars[nxt..t_end];
+    if hit_colon_prose {
+        let has_path_sep = tok.contains(&'/') || tok.contains(&'\\');
+        let has_ext = (1..tok.len())
+            .any(|k| tok[k] == '.' && k + 1 < tok.len() && tok[k + 1].is_ascii_alphabetic());
+        if !has_path_sep && !has_ext {
             return true;
         }
-        if t_end >= bytes.len() || !matches!(bytes[t_end], b' ' | b'\t') {
-            break;
-        }
-        pos = t_end;
-        while pos < bytes.len() && matches!(bytes[pos], b' ' | b'\t') {
-            pos += 1;
-        }
     }
-
-    if !first_tok.is_empty() && looks_like_file_ext_token(first_tok) {
-        let last_leaf = last_seg
-            .rsplit('/')
-            .next()
-            .unwrap_or(last_seg)
-            .rsplit('\\')
-            .next()
-            .unwrap_or(last_seg);
-        if !looks_like_file_ext_token(last_leaf) {
+    if tok.contains(&'=') && !tok.contains(&'?') {
+        return true;
+    }
+    if (starts_with_ascii_ci(chars, nxt, "bearer") && t_end - nxt == 6
+        || starts_with_ascii_ci(chars, nxt, "basic") && t_end - nxt == 5)
+        && t_end < n
+        && matches!(chars[t_end], ' ' | '\t')
+    {
+        let mut after = t_end;
+        while after < n && matches!(chars[after], ' ' | '\t') {
+            after += 1;
+        }
+        if starts_with_exact(chars, after, "[REDACTED]") {
             return true;
         }
     }
     false
 }
 
-fn consume_balanced_path(
-    input: &str,
-    bytes: &[u8],
-    lower_bytes: &[u8],
-    seg_start: usize,
-    start: usize,
-) -> usize {
-    let mut i = start;
-    let mut paren_depth: usize = 0;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if b >= 128
-            || matches!(
-                b,
-                b'\r'
-                    | b'\n'
-                    | b'['
-                    | b']'
-                    | b'{'
-                    | b'}'
-                    | b'"'
-                    | b'\''
-                    | b','
-                    | b';'
-                    | b'<'
-                    | b'>'
-            )
-        {
+fn consume_leaf_segment(chars: &[char], pos: usize, limit: usize) -> usize {
+    if pos >= limit {
+        return pos;
+    }
+    let starts_non_ascii = is_cjk_or_non_ascii_word(chars[pos]);
+    let mut i = pos;
+    let mut pdepth: usize = 0;
+    let mut bdepth: usize = 0;
+    while i < limit {
+        let c = chars[i];
+        if matches!(c, ' ' | '\t') || is_hard_span_stop(c) || is_colon_prose_delim(chars, i) {
             break;
         }
-        if b == b'(' {
-            paren_depth += 1;
+        if c == '(' {
+            pdepth += 1;
             i += 1;
-        } else if b == b')' {
-            if paren_depth > 0 {
-                paren_depth -= 1;
+        } else if c == ')' {
+            if pdepth > 0 {
+                pdepth -= 1;
                 i += 1;
             } else {
                 break;
             }
-        } else if is_colon_prose_delim(bytes, i) {
+        } else if c == '[' {
+            bdepth += 1;
+            i += 1;
+        } else if c == ']' {
+            if bdepth > 0 {
+                bdepth -= 1;
+                i += 1;
+            } else {
+                break;
+            }
+        } else if !starts_non_ascii && is_cjk_or_non_ascii_word(c) && pdepth == 0 && bdepth == 0 {
             break;
-        } else if matches!(b, b' ' | b'\t') {
-            if paren_depth > 0
-                || space_continues_bare_path(input, bytes, lower_bytes, i, &input[seg_start..i])
-            {
-                i += 1;
-            } else {
-                break;
-            }
         } else {
             i += 1;
         }
@@ -611,38 +630,239 @@ fn consume_balanced_path(
     i
 }
 
+fn match_ext_anchor_at_dot(chars: &[char], dot_pos: usize, limit: usize) -> usize {
+    if dot_pos == 0 || dot_pos + 1 >= limit || chars[dot_pos] != '.' {
+        return 0;
+    }
+    let prev = chars[dot_pos - 1];
+    if matches!(
+        prev,
+        ' ' | '\t'
+            | '\r'
+            | '\n'
+            | '/'
+            | '\\'
+            | ':'
+            | ';'
+            | ','
+            | '\''
+            | '"'
+            | '`'
+            | '<'
+            | '>'
+            | '('
+            | '{'
+            | '['
+    ) {
+        return 0;
+    }
+    let ext_start = dot_pos + 1;
+    if !chars[ext_start].is_ascii_alphabetic() {
+        return 0;
+    }
+    let mut ext_end = ext_start;
+    while ext_end < limit && ext_end - ext_start < 10 {
+        let c = chars[ext_end];
+        if c.is_ascii_alphanumeric() || (c == '-' && ext_end > ext_start) {
+            ext_end += 1;
+        } else {
+            break;
+        }
+    }
+    while ext_end > ext_start && chars[ext_end - 1] == '-' {
+        ext_end -= 1;
+    }
+    if ext_end == ext_start {
+        return 0;
+    }
+    if ext_end < limit {
+        let nxt = chars[ext_end];
+        if nxt == '.' {
+            let compound_end = match_ext_anchor_at_dot(chars, ext_end, limit);
+            return compound_end;
+        }
+        if nxt.is_ascii_alphanumeric() || nxt == '_' {
+            return 0;
+        }
+    }
+    let mut end = ext_end;
+    if end < limit && matches!(chars[end], '?' | '#') {
+        end += 1;
+        while end < limit {
+            let c = chars[end];
+            if matches!(c, ' ' | '\t' | ')' | ']')
+                || is_hard_span_stop(c)
+                || is_cjk_or_non_ascii_word(c)
+                || is_colon_prose_delim(chars, end)
+            {
+                break;
+            }
+            end += 1;
+        }
+    }
+    if end + 1 < limit && chars[end] == ':' && chars[end + 1].is_ascii_digit() {
+        let mut c_end = end + 1;
+        while c_end < limit && chars[c_end].is_ascii_digit() {
+            c_end += 1;
+        }
+        if c_end + 1 < limit && chars[c_end] == ':' && chars[c_end + 1].is_ascii_digit() {
+            c_end += 1;
+            while c_end < limit && chars[c_end].is_ascii_digit() {
+                c_end += 1;
+            }
+        }
+        end = c_end;
+    }
+    end
+}
+
+fn is_step_ratio_slash(chars: &[char], slash_pos: usize, start: usize, limit: usize) -> bool {
+    if slash_pos <= start || !chars[slash_pos - 1].is_ascii_digit() {
+        return false;
+    }
+    let mut l = slash_pos - 1;
+    while l > start && chars[l - 1].is_ascii_digit() {
+        l -= 1;
+    }
+    if l > start {
+        let before = chars[l - 1];
+        if !matches!(before, ' ' | '\t' | '(') && !is_cjk_or_non_ascii_word(before) {
+            return false;
+        }
+    }
+    let mut r = slash_pos + 1;
+    if r >= limit || !chars[r].is_ascii_digit() {
+        return false;
+    }
+    while r < limit && chars[r].is_ascii_digit() {
+        r += 1;
+    }
+    r == limit || matches!(chars[r], ' ' | '\t' | ')' | ']' | ',' | ';') || !chars[r].is_ascii()
+}
+
+fn consume_bare_path_forward_anchor(chars: &[char], start: usize, prefix_len: usize) -> usize {
+    let max_limit = chars.len().min(start + MAX_PATH_SPAN_CHARS);
+
+    let mut span_end = start + prefix_len;
+    let mut pdepth: usize = 0;
+    let mut bdepth: usize = 0;
+    while span_end < max_limit {
+        let c = chars[span_end];
+        if is_hard_span_stop(c) || is_colon_prose_delim(chars, span_end) {
+            break;
+        }
+        if c == '(' {
+            pdepth += 1;
+            span_end += 1;
+        } else if c == ')' {
+            if pdepth > 0 {
+                pdepth -= 1;
+                span_end += 1;
+            } else {
+                break;
+            }
+        } else if c == '[' {
+            bdepth += 1;
+            span_end += 1;
+        } else if c == ']' {
+            if bdepth > 0 {
+                bdepth -= 1;
+                span_end += 1;
+            } else {
+                break;
+            }
+        } else if matches!(c, ' ' | '\t') {
+            if pdepth == 0 && bdepth == 0 && starts_next_path_or_kv_after_ws(chars, span_end) {
+                break;
+            }
+            span_end += 1;
+        } else {
+            span_end += 1;
+        }
+    }
+
+    let mut best_end = consume_leaf_segment(chars, start + prefix_len, span_end);
+    let mut i = start + prefix_len;
+    pdepth = 0;
+    bdepth = 0;
+    while i < span_end {
+        let c = chars[i];
+        if c == '(' {
+            pdepth += 1;
+            i += 1;
+            continue;
+        }
+        if c == ')' {
+            pdepth = pdepth.saturating_sub(1);
+            i += 1;
+            continue;
+        }
+        if c == '[' {
+            bdepth += 1;
+            i += 1;
+            continue;
+        }
+        if c == ']' {
+            bdepth = bdepth.saturating_sub(1);
+            i += 1;
+            continue;
+        }
+        if pdepth == 0 && bdepth == 0 {
+            if c == '\\' || (c == '/' && !is_step_ratio_slash(chars, i, start, span_end)) {
+                let leaf_end = consume_leaf_segment(chars, i + 1, span_end);
+                if leaf_end > best_end {
+                    best_end = leaf_end;
+                }
+            } else if c == '.' {
+                let ext_end = match_ext_anchor_at_dot(chars, i, span_end);
+                if ext_end > best_end {
+                    best_end = ext_end;
+                    i = ext_end;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+
+    best_end
+}
+
 fn redact_unix_paths(input: &str) -> String {
-    let bytes = input.as_bytes();
-    let lower = input.to_ascii_lowercase();
-    let lower_bytes = lower.as_bytes();
+    let chars: Vec<char> = input.chars().collect();
+    let n = chars.len();
     let mut out = String::with_capacity(input.len());
     let mut i = 0;
 
-    while i < bytes.len() {
-        if matches!(bytes[i], b'"' | b'\'') {
-            let q = bytes[i];
-            let starts_abs = path_prefix_len_at(bytes, lower_bytes, i + 1) > 0;
-            if starts_abs && let Some(rel_end) = bytes[i + 1..].iter().position(|&b| b == q) {
-                out.push(q as char);
-                out.push_str("<path>");
-                out.push(q as char);
-                i = i + 1 + rel_end + 1;
-                continue;
+    while i < n {
+        if matches!(chars[i], '"' | '\'') {
+            let q = chars[i];
+            if path_prefix_len_at(&chars, i + 1) > 0 {
+                let mut end = i + 1;
+                while end < n && chars[end] != q && !matches!(chars[end], '\r' | '\n') {
+                    end += 1;
+                }
+                if end < n && chars[end] == q && end > i + 1 {
+                    out.push(q);
+                    out.push_str("<path>");
+                    out.push(q);
+                    i = end + 1;
+                    continue;
+                }
             }
         }
-        let prefix_len = if is_path_start_boundary(input, i) {
-            path_prefix_len_at(bytes, lower_bytes, i)
+        let prefix_len = if is_path_start_boundary(&chars, i) {
+            path_prefix_len_at(&chars, i)
         } else {
             0
         };
         if prefix_len > 0 {
             out.push_str("<path>");
-            i = consume_balanced_path(input, bytes, lower_bytes, i, i + prefix_len);
+            i = consume_bare_path_forward_anchor(&chars, i, prefix_len);
             continue;
         }
-        let ch = input[i..].chars().next().expect("valid utf-8 boundary");
-        out.push(ch);
-        i += ch.len_utf8();
+        out.push(chars[i]);
+        i += 1;
     }
     out
 }

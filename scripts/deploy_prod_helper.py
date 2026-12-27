@@ -629,30 +629,40 @@ _SENSITIVE_KV_RE = re.compile(
     r"password|passwd|pwd|token|secret|api[_-]?key|access[_-]?key|private[_-]?key|"
     r"auth[_-]?token|session[_-]?secret|tushare[_-]?token|authorization|cookie|credential|dsn"
     r")(?:[_-][A-Za-z0-9_.-]*)?([\"']?\s*[:=]\s*)(?:(?:Bearer|Basic|Token|Digest)\s+)?"
-    r"(?:\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'|[^\s,;)\]}]+)"
+    r"(?:\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'|[^\s,;)\]}，；。：（）【】《》、！？“”‘’]+)"
 )
 _AUTH_SCHEME_RE = re.compile(
-    r"(?i)\b(Bearer|Basic)(\s+)(?:\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'|[^\s,;)\]}\"']+)"
+    r"(?i)\b(Bearer|Basic)(\s+)(?:\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'|[^\s,;)\]}\"'，；。：（）【】《》、！？“”‘’]+)"
 )
 _QUOTED_ABS_PATH_RE = re.compile(
     r"([\"'])(?:file://|~/|/[A-Za-z0-9._~+@%-]|[A-Za-z]:[\\/])[^\"']*\1"
 )
 
 
-def _extract_health_build_id(raw_health: str) -> str:
+def _parse_health_build_id(raw_health: str) -> tuple[str, bool]:
+    """Return ``(build_id, invalid_payload)`` from raw ``/api/health`` body.
+
+    Empty body yields ``("", False)`` (unreachable/absent); non-empty invalid JSON or
+    missing/non-string/empty ``build_id`` yields ``("", True)``.
+    """
     text = (raw_health or "").strip()
     if not text:
-        return ""
+        return "", False
     try:
         doc = json.loads(text)
     except json.JSONDecodeError:
-        return ""
+        return "", True
     if not isinstance(doc, dict):
-        return ""
+        return "", True
     bid = doc.get("build_id")
-    if not isinstance(bid, str):
-        return ""
-    return bid.strip()
+    if not isinstance(bid, str) or not bid.strip():
+        return "", True
+    return bid.strip(), False
+
+
+def _extract_health_build_id(raw_health: str) -> str:
+    bid, _ = _parse_health_build_id(raw_health)
+    return bid
 
 
 def _health_build_id_matches_version(
@@ -697,16 +707,22 @@ def resolve_prev_healthy_version(
     *,
     current_sha: str = "",
     live_health_short: str = "",
+    health_payload_invalid: bool = False,
+    require_health: bool = False,
 ) -> dict[str, Any]:
     """Resolve the newest distinct succeeded version strictly from full ``target_sha`` or
     ``.last_deployed_sha`` (NEVER trusting ``short_sha``), verify strict 3-source identity
     across ledger, ``.last_deployed_sha``, and live ``/api/health`` ``build_id``, and
     report inherited migration metadata for same-SHA ``--force-redeploy``.
 
-    Returns ``{"prev_sha", "prev_short", "reliable", "reason", "inherit_has_migration",
-    "inherit_backup_path"}``. When history is missing, malformed, or conflicting across
-    any source (including same-SHA redeploy or long build_id tail mismatch), returns
-    ``reliable=False`` so callers fail-closed and skip cleanup.
+    CRITICAL INVARIANT (Ledger-First):
+    Parses the ledger FIRST before validating ``.last_deployed_sha`` or ``/api/health``.
+    In EVERY unreliable/conflict/early-return branch (invalid/truncated/missing
+    ``.last_deployed_sha``, unreachable/invalid/mismatched ``/api/health``, 3-source
+    conflict), ``reliable`` is ``False`` and ``prev_sha``/``prev_short`` are empty
+    (so Docker & backup cleanup fail-closed skip), while ``ledger_prev_sha``,
+    ``inherit_has_migration``, and ``inherit_backup_path`` are ALWAYS preserved from
+    the verifiable ledger so rollback chains are never lost.
     """
     def _fail(
         reason: str,
@@ -732,13 +748,9 @@ def resolve_prev_healthy_version(
     if curr_full and not FULL_HEX_SHA_RE.fullmatch(curr_full):
         return _fail("invalid_current_sha")
 
-    last_norm = last_deployed_sha.strip().lower()
-    if last_norm and not SHA_TAG_RE.fullmatch(last_norm):
-        return _fail("invalid_last_deployed_sha")
-
-    health_bid = live_health_short.strip()
-
+    # Step 1: Parse verifiable ledger state FIRST (independent of .last_deployed_sha / /api/health).
     entries: list[dict[str, Any]] = []
+    ledger_error = ""
     for raw_line in raw_ledger.splitlines():
         line = raw_line.strip()
         if not line:
@@ -746,18 +758,102 @@ def resolve_prev_healthy_version(
         try:
             doc = json.loads(line)
         except json.JSONDecodeError:
-            return _fail("corrupt_ledger_json")
+            ledger_error = "corrupt_ledger_json"
+            break
         if not isinstance(doc, dict):
-            return _fail("corrupt_ledger_entry")
+            ledger_error = "corrupt_ledger_entry"
+            break
         entries.append(doc)
+
+    succeeded_seen = False
+    latest_succeeded_sha = ""
+    distinct_prev_sha = ""
+    same_sha_prev_fallback = ""
+    inherit_has_migration = False
+    inherit_backup_path = ""
+
+    if not ledger_error:
+        for entry in reversed(entries):
+            if entry.get("result") != "succeeded":
+                continue
+            raw_action = entry.get("action")
+            if raw_action is not None and (
+                type(raw_action) is not str or raw_action.strip() not in ("deploy", "rollback")
+            ):
+                ledger_error = "unrecognized_action_in_ledger"
+                break
+            raw_tsha = entry.get("target_sha")
+            if type(raw_tsha) is not str or not FULL_HEX_SHA_RE.fullmatch(raw_tsha.strip()):
+                ledger_error = "invalid_target_sha_in_ledger"
+                break
+            tsha = raw_tsha.strip()
+            cand_short = tsha[:12]
+            if not succeeded_seen:
+                succeeded_seen = True
+                latest_succeeded_sha = tsha
+            if cand_short != curr_short and (not curr_full or tsha != curr_full):
+                distinct_prev_sha = tsha
+                break
+            # Same-SHA --force-redeploy: collect migration chain & prev_sha from contiguous C entries.
+            if entry.get("has_migration") is True:
+                inherit_has_migration = True
+                raw_bk = entry.get("pre_migration_backup")
+                if isinstance(raw_bk, str) and raw_bk.strip() and not inherit_backup_path:
+                    inherit_backup_path = raw_bk.strip()
+            if not same_sha_prev_fallback:
+                raw_psha = entry.get("prev_sha")
+                if (
+                    type(raw_psha) is str
+                    and FULL_HEX_SHA_RE.fullmatch(raw_psha.strip())
+                    and raw_psha.strip()[:12] != curr_short
+                    and (not curr_full or raw_psha.strip() != curr_full)
+                ):
+                    same_sha_prev_fallback = raw_psha.strip()
+
+    resolved_ledger_prev = distinct_prev_sha or same_sha_prev_fallback
+
+    # Step 2: Fail-closed on ledger errors while preserving any already-extracted chain.
+    if ledger_error:
+        return _fail(
+            ledger_error,
+            ledger_prev=resolved_ledger_prev,
+            inherit_mig=inherit_has_migration,
+            inherit_bk=inherit_backup_path,
+        )
+
+    # Step 3: Validate .last_deployed_sha and /api/health (ALWAYS preserving ledger chain on failure).
+    last_norm = last_deployed_sha.strip().lower()
+    if last_norm and not SHA_TAG_RE.fullmatch(last_norm):
+        return _fail(
+            "invalid_last_deployed_sha",
+            ledger_prev=resolved_ledger_prev,
+            inherit_mig=inherit_has_migration,
+            inherit_bk=inherit_backup_path,
+        )
+
+    health_bid = live_health_short.strip()
+    if health_payload_invalid:
+        return _fail(
+            "invalid_health_payload",
+            ledger_prev=resolved_ledger_prev,
+            inherit_mig=inherit_has_migration,
+            inherit_bk=inherit_backup_path,
+        )
+    if require_health and not health_bid:
+        return _fail(
+            "health_unreachable",
+            ledger_prev=resolved_ledger_prev,
+            inherit_mig=inherit_has_migration,
+            inherit_bk=inherit_backup_path,
+        )
 
     def _sources_consistent(
         expected_live_short: str,
         expected_live_full: str,
     ) -> str | None:
-        if last_norm and not _sha_tag_matches_version(
-            last_norm, expected_live_short, expected_live_full
-        ):
+        if not last_norm:
+            return "missing_last_deployed_sha"
+        if not _sha_tag_matches_version(last_norm, expected_live_short, expected_live_full):
             return "prev_source_mismatch_last_deployed_sha"
         if health_bid and not _health_build_id_matches_version(
             health_bid, expected_live_short, expected_live_full
@@ -765,119 +861,53 @@ def resolve_prev_healthy_version(
             return "prev_source_mismatch_live_health"
         return None
 
-    succeeded_seen = False
-    latest_succeeded_sha = ""
-    same_sha_prev_fallback = ""
-    inherit_has_migration = False
-    inherit_backup_path = ""
-    for entry in reversed(entries):
-        if entry.get("result") != "succeeded":
-            continue
-        raw_action = entry.get("action")
-        if raw_action is not None and (
-            type(raw_action) is not str or raw_action.strip() not in ("deploy", "rollback")
-        ):
-            return _fail(
-                "unrecognized_action_in_ledger",
-                ledger_prev=same_sha_prev_fallback,
-                inherit_mig=inherit_has_migration,
-                inherit_bk=inherit_backup_path,
-            )
-        raw_tsha = entry.get("target_sha")
-        if type(raw_tsha) is not str or not FULL_HEX_SHA_RE.fullmatch(raw_tsha.strip()):
-            return _fail(
-                "invalid_target_sha_in_ledger",
-                ledger_prev=same_sha_prev_fallback,
-                inherit_mig=inherit_has_migration,
-                inherit_bk=inherit_backup_path,
-            )
-        tsha = raw_tsha.strip()
-        cand_short = tsha[:12]
-        if not succeeded_seen:
-            succeeded_seen = True
-            latest_succeeded_sha = tsha
-        if cand_short != curr_short and (not curr_full or tsha != curr_full):
-            # Strict 3-source identity check: BOTH normal B->C deploy (expected_live=B)
-            # AND same-SHA --force-redeploy of C (expected_live=C) require ledger tail,
-            # .last_deployed_sha, and full /api/health build_id to agree identically!
-            if latest_succeeded_sha == tsha:
-                conflict = _sources_consistent(cand_short, tsha)
-            else:
-                conflict = _sources_consistent(curr_short, curr_full or latest_succeeded_sha)
-            if conflict:
-                return _fail(
-                    conflict,
-                    ledger_prev=tsha,
-                    inherit_mig=inherit_has_migration,
-                    inherit_bk=inherit_backup_path,
-                )
-            return {
-                "prev_sha": tsha,
-                "prev_short": cand_short,
-                "ledger_prev_sha": tsha,
-                "reliable": True,
-                "reason": "ledger",
-                "inherit_has_migration": inherit_has_migration,
-                "inherit_backup_path": inherit_backup_path,
-            }
-        # Same-SHA --force-redeploy: preserve migration metadata & prev_sha from contiguous C chain.
-        if entry.get("has_migration") is True:
-            inherit_has_migration = True
-            raw_bk = entry.get("pre_migration_backup")
-            if isinstance(raw_bk, str) and raw_bk.strip() and not inherit_backup_path:
-                inherit_backup_path = raw_bk.strip()
-        if not same_sha_prev_fallback:
-            raw_psha = entry.get("prev_sha")
-            if (
-                type(raw_psha) is str
-                and FULL_HEX_SHA_RE.fullmatch(raw_psha.strip())
-                and raw_psha.strip()[:12] != curr_short
-                and (not curr_full or raw_psha.strip() != curr_full)
-            ):
-                same_sha_prev_fallback = raw_psha.strip()
-
-    if same_sha_prev_fallback:
-        conflict = _sources_consistent(curr_short, curr_full or latest_succeeded_sha)
+    if succeeded_seen:
+        expected_live_full = latest_succeeded_sha
+        expected_live_short = latest_succeeded_sha[:12]
+        conflict = _sources_consistent(expected_live_short, expected_live_full)
         if conflict:
             return _fail(
                 conflict,
-                ledger_prev=same_sha_prev_fallback,
+                ledger_prev=resolved_ledger_prev,
                 inherit_mig=inherit_has_migration,
                 inherit_bk=inherit_backup_path,
             )
+        if not resolved_ledger_prev:
+            return _fail(
+                "no_prior_healthy_version",
+                ledger_prev="",
+                inherit_mig=inherit_has_migration,
+                inherit_bk=inherit_backup_path,
+            )
+        reason = "ledger" if distinct_prev_sha else "ledger_prev_sha"
         return {
-            "prev_sha": same_sha_prev_fallback,
-            "prev_short": same_sha_prev_fallback[:12],
-            "ledger_prev_sha": same_sha_prev_fallback,
+            "prev_sha": resolved_ledger_prev,
+            "prev_short": resolved_ledger_prev[:12],
+            "ledger_prev_sha": resolved_ledger_prev,
             "reliable": True,
-            "reason": "ledger_prev_sha",
+            "reason": reason,
             "inherit_has_migration": inherit_has_migration,
             "inherit_backup_path": inherit_backup_path,
         }
 
-    if not succeeded_seen:
-        if last_norm and last_norm[:12] != curr_short:
-            last_full = last_norm if FULL_HEX_SHA_RE.fullmatch(last_norm) else ""
-            if health_bid and not _health_build_id_matches_version(
-                health_bid, last_norm[:12], last_full
-            ):
-                return _fail("prev_source_mismatch_live_health", ledger_prev=last_full)
-            return {
-                "prev_sha": last_full,
-                "prev_short": last_norm[:12],
-                "ledger_prev_sha": last_full,
-                "reliable": True,
-                "reason": "last_deployed_sha",
-                "inherit_has_migration": False,
-                "inherit_backup_path": "",
-            }
+    # Empty ledger fallback: use .last_deployed_sha when distinct from current & consistent with health.
+    if last_norm and last_norm[:12] != curr_short:
+        last_full = last_norm if FULL_HEX_SHA_RE.fullmatch(last_norm) else ""
+        if health_bid and not _health_build_id_matches_version(
+            health_bid, last_norm[:12], last_full
+        ):
+            return _fail("prev_source_mismatch_live_health", ledger_prev=last_full)
+        return {
+            "prev_sha": last_full,
+            "prev_short": last_norm[:12],
+            "ledger_prev_sha": last_full,
+            "reliable": True,
+            "reason": "last_deployed_sha",
+            "inherit_has_migration": False,
+            "inherit_backup_path": "",
+        }
 
-    return _fail(
-        "no_prior_healthy_version",
-        ledger_prev=same_sha_prev_fallback,
-        inherit_mig=inherit_has_migration,
-        inherit_bk=inherit_backup_path,
-    )
+    return _fail("no_prior_healthy_version")
 
 
 def resolve_prev_healthy_short(
@@ -1013,23 +1043,28 @@ def select_host_images_to_prune(
     }
 
 
-_FILE_EXT_TOKEN_RE = re.compile(r"^[A-Za-z0-9_.()+-]+\.[A-Za-z0-9]{1,8}(?:[?#:].*)?$")
-_RATIO_TOKEN_RE = re.compile(r"^\d+/\d+$")
+_CJK_PUNCT = frozenset("，；。：（）【】《》、！？“”‘’")
+_HARD_SPAN_STOPS = frozenset("\r\n,;\"'`<>{}") | _CJK_PUNCT
+_MAX_PATH_SPAN_CHARS = 4096
+
+
+def _is_cjk_or_non_ascii_word(ch: str) -> bool:
+    return ord(ch) >= 128 and ch not in _CJK_PUNCT
 
 
 def _path_prefix_len_at(text: str, i: int) -> int:
     n = len(text)
     if i >= n:
         return 0
-    stop_chars = " \t\r\n()[]{}'\",;<>"
+    invalid_next = " \t\r\n()[]{}'\"`,;<>"
     if text[i : i + 7].lower() == "file://":
         return 7
     if (
         text[i] == "~"
         and i + 2 < n
         and text[i + 1] == "/"
-        and text[i + 2] not in stop_chars
-        and ord(text[i + 2]) < 128
+        and text[i + 2] not in invalid_next
+        and text[i + 2] not in _CJK_PUNCT
     ):
         return 2
     if (
@@ -1038,16 +1073,16 @@ def _path_prefix_len_at(text: str, i: int) -> int:
         and i + 3 < n
         and text[i + 1] == ":"
         and text[i + 2] in ("\\", "/")
-        and text[i + 3] not in stop_chars
-        and ord(text[i + 3]) < 128
+        and text[i + 3] not in invalid_next
+        and text[i + 3] not in _CJK_PUNCT
     ):
         return 3
     if (
         text[i] == "/"
         and i + 1 < n
         and text[i + 1] != "/"
-        and text[i + 1] not in stop_chars
-        and ord(text[i + 1]) < 128
+        and text[i + 1] not in invalid_next
+        and text[i + 1] not in _CJK_PUNCT
     ):
         return 1
     return 0
@@ -1059,22 +1094,24 @@ def _is_path_start_boundary(text: str, i: int) -> bool:
     prev = text[i - 1]
     if ord(prev) >= 128:
         return True
-    return prev in " \t\r\n([{\"'=:,;"
+    return prev in " \t\r\n([{\"'`=:,;<"
 
 
-def _space_continues_bare_path(text: str, ws_pos: int, last_seg: str) -> bool:
+def _is_colon_prose_delim(text: str, i: int) -> bool:
+    return text[i] == ":" and (i + 1 == len(text) or text[i + 1] in (" ", "\t", "\r", "\n"))
+
+
+def _starts_next_path_or_kv_after_ws(text: str, ws_pos: int) -> bool:
     n = len(text)
     nxt = ws_pos
     while nxt < n and text[nxt] in (" ", "\t"):
         nxt += 1
     if nxt >= n:
-        return False
-    ch = text[nxt]
-    hard_stops = " \t\r\n()[]{}'\",;<>"
-    if ord(ch) >= 128 or ch in hard_stops:
-        return False
+        return True
     if _path_prefix_len_at(text, nxt) > 0:
-        return False
+        return True
+    if text[nxt : nxt + 10] == "[REDACTED]":
+        return True
     for conj in ("and", "or"):
         end_c = nxt + len(conj)
         if text[nxt:end_c].lower() == conj and end_c < n and text[end_c] in (" ", "\t"):
@@ -1082,66 +1119,246 @@ def _space_continues_bare_path(text: str, ws_pos: int, last_seg: str) -> bool:
             while after < n and text[after] in (" ", "\t"):
                 after += 1
             if after < n and _path_prefix_len_at(text, after) > 0:
-                return False
-
-    pos = nxt
-    first_tok = ""
-    for tok_idx in range(6):
-        if pos >= n or ord(text[pos]) >= 128 or text[pos] in hard_stops:
+                return True
+    # Stop before redacted secret KV fragment like `Authorization: [REDACTED]` or `token=[REDACTED]`
+    t_end = nxt
+    hit_colon_prose = False
+    while t_end < n and text[t_end] not in " \t\r\n,;\"'`<>(){}[]":
+        if _is_colon_prose_delim(text, t_end):
+            hit_colon_prose = True
             break
-        if tok_idx > 0 and _path_prefix_len_at(text, pos) > 0:
-            break
-        t_end = pos
-        pdepth = 0
-        while t_end < n:
-            c = text[t_end]
-            if ord(c) >= 128 or c in " \t\r\n[]{}'\",;<>":
-                break
-            if c == "(":
-                pdepth += 1
-                t_end += 1
-            elif c == ")":
-                if pdepth > 0:
-                    pdepth -= 1
-                    t_end += 1
-                else:
-                    break
-            elif c == ":" and (t_end + 1 == n or text[t_end + 1] in (" ", "\t", "\r", "\n")):
-                break
-            else:
-                t_end += 1
-        tok = text[pos:t_end]
-        if not tok:
-            break
-        if tok_idx == 0:
-            first_tok = tok
-            if "=" in tok and "?" not in tok:
-                return False
-            if t_end < n and text[t_end] == ":" and (
-                t_end + 1 == n or text[t_end + 1] in (" ", "\t", "\r", "\n")
-            ):
-                if "/" not in tok and "\\" not in tok and not _FILE_EXT_TOKEN_RE.fullmatch(tok):
-                    return False
-        if ("/" in tok and not _RATIO_TOKEN_RE.fullmatch(tok)) or "\\" in tok:
+        t_end += 1
+    tok = text[nxt:t_end]
+    if hit_colon_prose:
+        has_path_sep = ("/" in tok) or ("\\" in tok)
+        has_ext = any(
+            tok[k] == "." and k + 1 < len(tok) and tok[k + 1].isascii() and tok[k + 1].isalpha()
+            for k in range(1, len(tok))
+        )
+        if not has_path_sep and not has_ext:
             return True
-        if t_end >= n or text[t_end] not in (" ", "\t"):
-            break
-        pos = t_end
-        while pos < n and text[pos] in (" ", "\t"):
-            pos += 1
-
-    if first_tok and _FILE_EXT_TOKEN_RE.fullmatch(first_tok):
-        last_leaf = last_seg.rsplit("/", 1)[-1].rsplit("\\", 1)[-1]
-        if not _FILE_EXT_TOKEN_RE.fullmatch(last_leaf):
+    if "=" in tok and "?" not in tok:
+        return True
+    if tok.lower() in ("bearer", "basic") and t_end < n and text[t_end] in (" ", "\t"):
+        after = t_end
+        while after < n and text[after] in (" ", "\t"):
+            after += 1
+        if text[after : after + 10] == "[REDACTED]":
             return True
     return False
 
 
+def _consume_leaf_segment(text: str, pos: int, limit: int) -> int:
+    """Consume a single contiguous leaf segment after a path separator (no spaces)."""
+    if pos >= limit:
+        return pos
+    starts_non_ascii = _is_cjk_or_non_ascii_word(text[pos])
+    i = pos
+    pdepth = 0
+    bdepth = 0
+    while i < limit:
+        c = text[i]
+        if c in (" ", "\t") or c in _HARD_SPAN_STOPS or _is_colon_prose_delim(text, i):
+            break
+        if c == "(":
+            pdepth += 1
+            i += 1
+        elif c == ")":
+            if pdepth > 0:
+                pdepth -= 1
+                i += 1
+            else:
+                break
+        elif c == "[":
+            bdepth += 1
+            i += 1
+        elif c == "]":
+            if bdepth > 0:
+                bdepth -= 1
+                i += 1
+            else:
+                break
+        elif not starts_non_ascii and _is_cjk_or_non_ascii_word(c) and pdepth == 0 and bdepth == 0:
+            # ASCII path leaf followed immediately by Chinese prose (e.g. `/data/backup完成`).
+            break
+        else:
+            i += 1
+    return i
+
+
+def _match_ext_anchor_at_dot(text: str, dot_pos: int, limit: int) -> int:
+    """If ``text[dot_pos]`` starts a valid file extension anchor (e.g. ``.db?mode=ro:42``),
+    return the exclusive end index; otherwise return 0."""
+    if dot_pos <= 0 or dot_pos + 1 >= limit or text[dot_pos] != ".":
+        return 0
+    prev = text[dot_pos - 1]
+    if prev in " \t\r\n/\\:;,'\"`<>({[":
+        return 0
+    ext_start = dot_pos + 1
+    if not (text[ext_start].isascii() and text[ext_start].isalpha()):
+        return 0
+    ext_end = ext_start
+    while ext_end < limit and ext_end - ext_start < 10:
+        c = text[ext_end]
+        if c.isascii() and (c.isalnum() or (c == "-" and ext_end > ext_start)):
+            ext_end += 1
+        else:
+            break
+    while ext_end > ext_start and text[ext_end - 1] == "-":
+        ext_end -= 1
+    if ext_end == ext_start:
+        return 0
+    # Extension must end at a clean boundary (or query/frag/line suffix, or compound `.tar.gz`).
+    if ext_end < limit:
+        nxt = text[ext_end]
+        if nxt == ".":
+            compound_end = _match_ext_anchor_at_dot(text, ext_end, limit)
+            if compound_end > 0:
+                return compound_end
+            return 0
+        if nxt.isascii() and (nxt.isalnum() or nxt == "_"):
+            return 0
+    end = ext_end
+    # Optional ?query / #fragment (no whitespace or hard stops)
+    if end < limit and text[end] in ("?", "#"):
+        end += 1
+        while end < limit:
+            c = text[end]
+            if (
+                c in (" ", "\t")
+                or c in _HARD_SPAN_STOPS
+                or _is_cjk_or_non_ascii_word(c)
+                or _is_colon_prose_delim(text, end)
+                or c in (")", "]")
+            ):
+                break
+            end += 1
+    # Optional :line or :line:col suffix
+    if end + 1 < limit and text[end] == ":" and text[end + 1].isascii() and text[end + 1].isdigit():
+        c_end = end + 1
+        while c_end < limit and text[c_end].isascii() and text[c_end].isdigit():
+            c_end += 1
+        if (
+            c_end + 1 < limit
+            and text[c_end] == ":"
+            and text[c_end + 1].isascii()
+            and text[c_end + 1].isdigit()
+        ):
+            c_end += 1
+            while c_end < limit and text[c_end].isascii() and text[c_end].isdigit():
+                c_end += 1
+        end = c_end
+    return end
+
+
+def _is_step_ratio_slash(text: str, slash_pos: int, start: int, limit: int) -> bool:
+    """Return True if ``text[slash_pos] == '/'`` is a standalone step ratio like `` 2/4 ``."""
+    left = slash_pos - 1
+    if left < start or not (text[left].isascii() and text[left].isdigit()):
+        return False
+    while left >= start and text[left].isascii() and text[left].isdigit():
+        left -= 1
+    if (
+        left >= start
+        and text[left] not in (" ", "\t", "(")
+        and not _is_cjk_or_non_ascii_word(text[left])
+    ):
+        return False
+    right = slash_pos + 1
+    if right >= limit or not (text[right].isascii() and text[right].isdigit()):
+        return False
+    while right < limit and text[right].isascii() and text[right].isdigit():
+        right += 1
+    return (
+        right == limit
+        or text[right] in (" ", "\t", ")", "]", ",", ";")
+        or ord(text[right]) >= 128
+    )
+
+
+def _consume_bare_path_forward_anchor(text: str, start: int, prefix_len: int) -> int:
+    """Forward-anchor bounded scanner for unquoted POSIX, ~/, file://, and Windows paths."""
+    n = len(text)
+    max_limit = min(n, start + _MAX_PATH_SPAN_CHARS)
+
+    # Phase 1: Find hard span boundary with balanced inner parens/brackets.
+    span_end = start + prefix_len
+    pdepth = 0
+    bdepth = 0
+    while span_end < max_limit:
+        c = text[span_end]
+        if c in _HARD_SPAN_STOPS or _is_colon_prose_delim(text, span_end):
+            break
+        if c == "(":
+            pdepth += 1
+            span_end += 1
+        elif c == ")":
+            if pdepth > 0:
+                pdepth -= 1
+                span_end += 1
+            else:
+                break
+        elif c == "[":
+            bdepth += 1
+            span_end += 1
+        elif c == "]":
+            if bdepth > 0:
+                bdepth -= 1
+                span_end += 1
+            else:
+                break
+        elif c in (" ", "\t"):
+            if pdepth == 0 and bdepth == 0 and _starts_next_path_or_kv_after_ws(text, span_end):
+                break
+            span_end += 1
+        else:
+            span_end += 1
+
+    # Phase 2: Find rightmost valid path anchor inside [start + prefix_len, span_end).
+    best_end = _consume_leaf_segment(text, start + prefix_len, span_end)
+    i = start + prefix_len
+    pdepth = 0
+    bdepth = 0
+    while i < span_end:
+        c = text[i]
+        if c == "(":
+            pdepth += 1
+            i += 1
+            continue
+        if c == ")":
+            if pdepth > 0:
+                pdepth -= 1
+            i += 1
+            continue
+        if c == "[":
+            bdepth += 1
+            i += 1
+            continue
+        if c == "]":
+            if bdepth > 0:
+                bdepth -= 1
+            i += 1
+            continue
+        if pdepth == 0 and bdepth == 0:
+            if c == "\\" or (c == "/" and not _is_step_ratio_slash(text, i, start, span_end)):
+                leaf_end = _consume_leaf_segment(text, i + 1, span_end)
+                if leaf_end > best_end:
+                    best_end = leaf_end
+            elif c == ".":
+                ext_end = _match_ext_anchor_at_dot(text, i, span_end)
+                if ext_end > best_end:
+                    best_end = ext_end
+                    i = ext_end
+                    continue
+        i += 1
+
+    return best_end
+
+
 def _redact_paths_balanced(text: str) -> str:
     """Redact quoted/unquoted POSIX, ~/, file://, and Windows paths including
-    multi-space segments and balanced inner parens, preserving trailing prose."""
+    multi-space segments, CJK filenames, and balanced inner parens, preserving prose."""
     text = _QUOTED_ABS_PATH_RE.sub(r"\1<path>\1", text)
-    stop_chars = set("\r\n[]{}'\",;<>")
     out: list[str] = []
     n = len(text)
     i = 0
@@ -1151,33 +1368,8 @@ def _redact_paths_balanced(text: str) -> str:
             out.append(text[i])
             i += 1
             continue
-
         out.append("<path>")
-        seg_start = i
-        i += prefix_len
-        paren_depth = 0
-        while i < n:
-            c = text[i]
-            if ord(c) >= 128 or c in stop_chars:
-                break
-            if c == "(":
-                paren_depth += 1
-                i += 1
-            elif c == ")":
-                if paren_depth > 0:
-                    paren_depth -= 1
-                    i += 1
-                else:
-                    break
-            elif c == ":" and (i + 1 == n or text[i + 1] in (" ", "\t", "\r", "\n")):
-                break
-            elif c in (" ", "\t"):
-                if paren_depth > 0 or _space_continues_bare_path(text, i, text[seg_start:i]):
-                    i += 1
-                else:
-                    break
-            else:
-                i += 1
+        i = _consume_bare_path_forward_anchor(text, i, prefix_len)
     return "".join(out)
 
 
@@ -1476,14 +1668,22 @@ def main() -> int:
     if args.cmd == "resolve-prev-healthy":
         raw_ledger = args.ledger_file.read_text(encoding="utf-8") if args.ledger_file.is_file() else ""
         health_bid = args.live_health_short
-        if not health_bid and args.health_file is not None and args.health_file.is_file():
-            health_bid = _extract_health_build_id(args.health_file.read_text(encoding="utf-8"))
+        health_invalid = False
+        require_health = False
+        if not health_bid and args.health_file is not None:
+            require_health = True
+            if args.health_file.is_file():
+                health_bid, health_invalid = _parse_health_build_id(
+                    args.health_file.read_text(encoding="utf-8")
+                )
         res = resolve_prev_healthy_version(
             raw_ledger,
             args.last_sha,
             args.current_short,
             current_sha=args.current_sha,
             live_health_short=health_bid,
+            health_payload_invalid=health_invalid,
+            require_health=require_health,
         )
         print(json.dumps(res, ensure_ascii=False, separators=(",", ":")))
         return 0

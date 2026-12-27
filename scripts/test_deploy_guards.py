@@ -2131,6 +2131,245 @@ git() {
                 for tok in forbidden_tokens:
                     self.assertNotIn(tok, out_summary)
 
+    def test_shared_path_redaction_vectors_across_helper(self) -> None:
+        fixture_path = SCRIPTS / "testdata" / "path_redaction_cases.json"
+        cases = json.loads(fixture_path.read_text(encoding="utf-8"))
+        self.assertGreaterEqual(len(cases), 80)
+
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location(
+            "deploy_prod_helper", SCRIPTS / "deploy_prod_helper.py"
+        )
+        assert spec is not None and spec.loader is not None
+        helper_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(helper_mod)
+
+        for case in cases:
+            with self.subTest(case_id=case["id"]):
+                out = helper_mod._sanitize_summary(case["input"])
+                self.assertEqual(out, case["expected"])
+                for tok in case.get("forbidden", []):
+                    self.assertNotIn(tok, out or "")
+
+        # Spot-check CLI entrypoint `format-current-release` on critical multi-word / paren / CJK / >256-char cases
+        spot_ids = {
+            "posix_multi_word_filename_line",
+            "posix_space_inner_paren_ext_query_line",
+            "posix_cjk_attached_file_line",
+            "posix_deep_path_over_256_chars",
+        }
+        for case in cases:
+            if case["id"] not in spot_ids:
+                continue
+            with self.subTest(cli_case=case["id"]):
+                res = self.run_helper(
+                    "format-current-release",
+                    "--stage",
+                    "halted",
+                    "--release-id",
+                    "rel-vec-cli",
+                    "--summary",
+                    case["input"],
+                )
+                self.assertEqual(res.returncode, 0, res.stderr)
+                out = json.loads(res.stdout)["summary"]
+                self.assertEqual(out, case["expected"])
+                for tok in case.get("forbidden", []):
+                    self.assertNotIn(tok, out)
+
+    def test_abnormal_prev_markers_preserve_ledger_rollback_chain_and_skip_backup_prune(self) -> None:
+        """Full matrix: truncated/non-hex/missing .last_deployed_sha and corrupt/empty /api/health
+        under same-SHA --force-redeploy (with & without migration) MUST keep reliable=0, preserve
+        verifiable ledger_prev_sha & migration chain so select-rollback exits 0, and fail-closed
+        skip pre-release-*.db backup pruning inside an isolated TemporaryDirectory."""
+        src = (SCRIPTS / "deploy-prod.sh").read_text(encoding="utf-8")
+        parse_start = '  prev_healthy_json="$(python3 "${HELPER}" resolve-prev-healthy \\\n'
+        parse_end = '\n  RELEASE_STARTED_AT='
+        self.assertIn(parse_start, src)
+        parse_block = src.split(parse_start, 1)[1].split(parse_end, 1)[0]
+        parse_block = parse_start + parse_block
+
+        prune_fn_start = "prune_remote_pre_release_backups() {\n"
+        prune_fn_end = "\nupdate_remote_release_progress() {"
+        self.assertIn(prune_fn_start, src)
+        prune_fn_src = prune_fn_start + src.split(prune_fn_start, 1)[1].split(prune_fn_end, 1)[0]
+
+        sha_a = "a" * 64
+        sha_b = "b" * 64
+        sha_c = "c" * 64
+        orig_backup = "/data/qsuite/backups/pre-release-b-to-c.db"
+
+        abnormal_markers = [
+            ("truncated_last_sha", sha_c[:4], json.dumps({"status": "ok", "build_id": f"{sha_c[:12]}-linux-x86_64"}), "invalid_last_deployed_sha"),
+            ("non_hex_last_sha", "oops-not-hex!", json.dumps({"status": "ok", "build_id": f"{sha_c[:12]}-linux-x86_64"}), "invalid_last_deployed_sha"),
+            ("missing_last_sha", "", json.dumps({"status": "ok", "build_id": f"{sha_c[:12]}-linux-x86_64"}), "missing_last_deployed_sha"),
+            ("corrupt_health_json", sha_c[:12], "{broken-json", "invalid_health_payload"),
+            ("unreachable_health_empty", sha_c[:12], "", "health_unreachable"),
+        ]
+
+        for has_migration in (False, True):
+            backup_field = orig_backup if has_migration else None
+            initial_ledger = "\n".join(
+                [
+                    json.dumps(
+                        {
+                            "deployed_at": "2026-12-27T01:00:00Z",
+                            "action": "deploy",
+                            "target_sha": sha_b,
+                            "short_sha": sha_b[:12],
+                            "build_id": f"{sha_b[:12]}-linux-x86_64",
+                            "prev_sha": sha_a,
+                            "has_migration": False,
+                            "pre_migration_backup": None,
+                            "result": "succeeded",
+                        }
+                    ),
+                    json.dumps(
+                        {
+                            "deployed_at": "2026-12-27T02:00:00Z",
+                            "action": "deploy",
+                            "target_sha": sha_c,
+                            "short_sha": sha_c[:12],
+                            "build_id": f"{sha_c[:12]}-linux-x86_64",
+                            "prev_sha": sha_b,
+                            "has_migration": has_migration,
+                            "pre_migration_backup": backup_field,
+                            "result": "succeeded",
+                        }
+                    ),
+                ]
+            ) + "\n"
+
+            for case_name, last_sha_val, health_raw, expected_reason in abnormal_markers:
+                with self.subTest(has_migration=has_migration, case=case_name):
+                    with tempfile.TemporaryDirectory() as tmp:
+                        tmp_path = Path(tmp)
+                        (tmp_path / "release-history.jsonl").write_text(initial_ledger, encoding="utf-8")
+                        (tmp_path / "last-deployed-sha.txt").write_text(last_sha_val, encoding="utf-8")
+                        (tmp_path / "health.json").write_text(health_raw, encoding="utf-8")
+                        backups_dir = tmp_path / "backups"
+                        backups_dir.mkdir()
+                        bk_keep = backups_dir / "pre-release-b-to-c.db"
+                        bk_old = backups_dir / "pre-release-a-to-b.db"
+                        bk_keep.write_bytes(b"orig-mig-backup")
+                        bk_old.write_bytes(b"older-backup")
+
+                        ssh_calls_log = tmp_path / "ssh-calls.log"
+                        harness = f"""set -euo pipefail
+HELPER={json.dumps(str(SCRIPTS / "deploy_prod_helper.py"))}
+TMP_DIR={json.dumps(str(tmp_path))}
+DEPLOY_COMPOSE_DIR={json.dumps(str(tmp_path))}
+DEPLOY_PRE_RELEASE_BACKUP_KEEP=1
+DEPLOY_SSH_TARGET=fake-host
+SSH_OPTS=()
+BUILD_SHA={json.dumps(sha_c[:12])}
+TARGET_SHA={json.dumps(sha_c)}
+LIVE_SHA={json.dumps(sha_c)}
+HAS_MIGRATION=0
+BACKUP_PATH=""
+log() {{ printf 'LOG: %s\\n' "$*"; }}
+ssh() {{ printf '%s\\n' "$*" >> {json.dumps(str(ssh_calls_log))}; return 0; }}
+{prune_fn_src}
+{parse_block}
+prune_remote_pre_release_backups
+printf 'OUT_RELIABLE=%s\\n' "${{PREV_HEALTHY_RELIABLE}}"
+printf 'OUT_PREV_SHORT=%s\\n' "${{PREV_HEALTHY_SHORT}}"
+printf 'OUT_PREV_SHA=%s\\n' "${{PREV_HEALTHY_SHA}}"
+printf 'OUT_REASON=%s\\n' "${{PREV_HEALTHY_REASON}}"
+printf 'OUT_LEDGER_PREV=%s\\n' "${{LEDGER_PREV_SHA}}"
+printf 'OUT_HAS_MIG=%s\\n' "${{HAS_MIGRATION}}"
+printf 'OUT_BACKUP=%s\\n' "${{BACKUP_PATH}}"
+"""
+                        proc = subprocess.run(
+                            ["/bin/bash", "-c", harness],
+                            text=True,
+                            capture_output=True,
+                            check=False,
+                            timeout=15,
+                        )
+                        self.assertEqual(proc.returncode, 0, proc.stderr)
+                        self.assertIn("Fail-Closed 跳过旧 pre-release-*.db 热备清理", proc.stdout)
+                        # Intercept stub MUST NEVER be called (fail-closed before SSH) and all files stay intact
+                        self.assertFalse(ssh_calls_log.exists())
+                        self.assertTrue(bk_keep.exists())
+                        self.assertTrue(bk_old.exists())
+
+                        kv = {}
+                        for ln in proc.stdout.splitlines():
+                            if ln.startswith("OUT_") and "=" in ln:
+                                k, v = ln.split("=", 1)
+                                kv[k] = v
+                        self.assertEqual(kv["OUT_RELIABLE"], "0")
+                        self.assertEqual(kv["OUT_PREV_SHORT"], "")
+                        self.assertEqual(kv["OUT_PREV_SHA"], "")
+                        self.assertEqual(kv["OUT_REASON"], expected_reason)
+                        self.assertEqual(kv["OUT_LEDGER_PREV"], sha_b)
+                        self.assertEqual(kv["OUT_HAS_MIG"], "1" if has_migration else "0")
+                        self.assertEqual(kv["OUT_BACKUP"], orig_backup if has_migration else "")
+
+                        # Append the new force-redeploy ledger entry and verify select-rollback succeeds cleanly
+                        entry_proc = self.run_helper(
+                            "format-ledger-entry",
+                            "--action",
+                            "deploy",
+                            "--target-sha",
+                            sha_c,
+                            "--short-sha",
+                            sha_c[:12],
+                            "--build-id",
+                            f"{sha_c[:12]}-linux-x86_64",
+                            "--prev-sha",
+                            kv["OUT_LEDGER_PREV"],
+                            "--full-image",
+                            "0",
+                            "--has-migration",
+                            kv["OUT_HAS_MIG"],
+                            "--pre-migration-backup",
+                            kv["OUT_BACKUP"],
+                            "--ci-verified",
+                            "1",
+                            "--protocol-version",
+                            "24",
+                            "--result",
+                            "succeeded",
+                        )
+                        self.assertEqual(entry_proc.returncode, 0, entry_proc.stderr)
+                        updated_ledger = initial_ledger + entry_proc.stdout.strip() + "\n"
+
+                        if not has_migration:
+                            rb = self.run_helper(
+                                "select-rollback",
+                                "--after-db-restore",
+                                "0",
+                                stdin_text=updated_ledger,
+                            )
+                            self.assertEqual(rb.returncode, 0, rb.stderr)
+                            rb_doc = json.loads(rb.stdout)
+                            self.assertEqual(rb_doc["prev_sha"], sha_b)
+                            self.assertFalse(rb_doc["has_migration"])
+                        else:
+                            # Without --after-db-restore -> exits 3 (DB restore required)
+                            rb_block = self.run_helper(
+                                "select-rollback",
+                                "--after-db-restore",
+                                "0",
+                                stdin_text=updated_ledger,
+                            )
+                            self.assertEqual(rb_block.returncode, 3, rb_block.stderr)
+                            # With --after-db-restore 1 -> exits 0 with original pre-migration backup intact!
+                            rb_ok = self.run_helper(
+                                "select-rollback",
+                                "--after-db-restore",
+                                "1",
+                                stdin_text=updated_ledger,
+                            )
+                            self.assertEqual(rb_ok.returncode, 0, rb_ok.stderr)
+                            rb_doc = json.loads(rb_ok.stdout)
+                            self.assertEqual(rb_doc["prev_sha"], sha_b)
+                            self.assertTrue(rb_doc["has_migration"])
+                            self.assertEqual(rb_doc["pre_migration_backup"], orig_backup)
+
 
 if __name__ == "__main__":
     unittest.main()
