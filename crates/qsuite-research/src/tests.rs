@@ -4973,4 +4973,5 @@ fn cn_a_study_fee_bps_flows_through_seed_factor_sets_combine_continuation_and_is
 
 mod gp;
 mod gru;
+mod gru_5d_recovery;
 mod shard_checkpoint;

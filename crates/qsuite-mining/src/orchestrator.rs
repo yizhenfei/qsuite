@@ -258,6 +258,7 @@ pub struct MineOrchestrator<'a> {
     stop_flag: Arc<AtomicBool>,
     drain_flag: Arc<AtomicBool>,
     reset_parse_errors_on_resume: bool,
+    preserve_legacy_ic_horizon: bool,
     log: Option<&'a dyn Fn(String)>,
     #[cfg(any(test, feature = "test-support"))]
     local_engine: RefCell<Option<DataEngine>>,
@@ -318,12 +319,14 @@ fn lookup_history<'a>(
     mining_arena_id: i64,
     candidates: impl Iterator<Item = &'a CheckedFactor>,
     auto_flip: bool,
+    ic_horizon: Option<u32>,
 ) -> Result<HistoryMatches, LlmError> {
     let candidates: Vec<_> = candidates.collect();
     if candidates.is_empty() {
         return Ok(HistoryMatches::new());
     }
-    let found = store.check_candidates(mining_arena_id, &candidates, auto_flip)?;
+    let found =
+        store.check_candidates_for_horizon(mining_arena_id, &candidates, auto_flip, ic_horizon)?;
     let mut matches = HistoryMatches::new();
     for (checked, hit) in candidates.into_iter().zip(found) {
         let Some(hit) = hit else {
@@ -348,6 +351,7 @@ fn lookup_history<'a>(
 
 struct MiningSession<'a> {
     mining_arena_id: i64,
+    enforce_arena_ic_horizon: bool,
     market: String,
     perf: RoundPerf,
     backend: &'a mut dyn ComputeBackend,
@@ -709,6 +713,7 @@ impl<'a> MineOrchestrator<'a> {
             stop_flag,
             drain_flag: Arc::new(AtomicBool::new(false)),
             reset_parse_errors_on_resume: false,
+            preserve_legacy_ic_horizon: false,
             log: None,
             #[cfg(any(test, feature = "test-support"))]
             local_engine: RefCell::new(None),
@@ -737,6 +742,7 @@ impl<'a> MineOrchestrator<'a> {
             stop_flag: Arc::new(AtomicBool::new(false)),
             drain_flag: Arc::new(AtomicBool::new(false)),
             reset_parse_errors_on_resume: false,
+            preserve_legacy_ic_horizon: false,
             log: None,
             #[cfg(any(test, feature = "test-support"))]
             local_engine: RefCell::new(None),
@@ -768,6 +774,7 @@ impl<'a> MineOrchestrator<'a> {
             stop_flag,
             drain_flag: Arc::new(AtomicBool::new(false)),
             reset_parse_errors_on_resume: false,
+            preserve_legacy_ic_horizon: false,
             log: None,
             local_engine: RefCell::new(Some(engine.into())),
             max_eval_concurrency: default_compute_threads(),
@@ -818,6 +825,11 @@ impl<'a> MineOrchestrator<'a> {
 
     pub fn with_reset_parse_errors(mut self, reset: bool) -> Self {
         self.reset_parse_errors_on_resume = reset;
+        self
+    }
+
+    pub fn with_preserve_legacy_ic_horizon(mut self, preserve: bool) -> Self {
+        self.preserve_legacy_ic_horizon = preserve;
         self
     }
 
@@ -1001,12 +1013,17 @@ impl<'a> MineOrchestrator<'a> {
         self.config.eval.neutralize = Some(range.neutralize.clone());
         self.config.eval.exec_price = range.exec_price.clone();
         self.config.eval.fee_bps = qsuite_factor_types::eval::normalize_fee_bps(range.fee_bps);
+        let legacy_horizon_run = (existing.is_some() || self.preserve_legacy_ic_horizon)
+            && self.config.eval.ic_horizon != range.ic_horizon as usize;
+        if !legacy_horizon_run {
+            self.config.eval.ic_horizon = range.ic_horizon as usize;
+        }
         let arena_market = range
             .market
             .parse::<qsuite_core::MarketDomain>()
             .map_err(|e| LlmError::Config(e.to_string()))?;
         self.config.validate_for_market(arena_market)?;
-        range.tighten_quality_gate(&mut self.config.quality_gate);
+        range.enforce_quality_gate_floors(&mut self.config.quality_gate);
         self.config.validate_for_market(arena_market)?;
         let mut backend = self.backend.borrow_mut();
         #[cfg(any(test, feature = "test-support"))]
@@ -1105,6 +1122,7 @@ impl<'a> MineOrchestrator<'a> {
             };
             let mut session = MiningSession {
                 mining_arena_id: range.id,
+                enforce_arena_ic_horizon: !legacy_horizon_run,
                 market: range.market.clone(),
                 perf: RoundPerf::default(),
                 backend: compute,
@@ -1520,8 +1538,13 @@ impl<'a> MineOrchestrator<'a> {
                     Ok(Precheck::Ready(pending)) => Some(&pending.checked),
                     _ => None,
                 });
-                session.hashes =
-                    lookup_history(store, session.mining_arena_id, checked, auto_flip)?;
+                session.hashes = lookup_history(
+                    store,
+                    session.mining_arena_id,
+                    checked,
+                    auto_flip,
+                    session.eval.as_ref().map(|e| e.ic_horizon as u32),
+                )?;
                 for (_, _, stage) in &mut staged {
                     if let Ok(Precheck::Ready(pending)) = stage
                         && let Some(&existing) =
@@ -2265,6 +2288,7 @@ impl<'a> MineOrchestrator<'a> {
                         session.mining_arena_id,
                         std::iter::once(&checked),
                         self.config.quality_gate.auto_flip_sign,
+                        session.eval.as_ref().map(|e| e.ic_horizon as u32),
                     )?;
                     if let Some(&existing) = rechecked_hashes.get(key) {
                         session.hashes.extend(rechecked_hashes);
@@ -2370,7 +2394,12 @@ impl<'a> MineOrchestrator<'a> {
                 || (reserve_now
                     && !matches!(
                         store
-                            .check_candidates(session.mining_arena_id, &[&checked], false)?
+                            .check_candidates_for_horizon(
+                                session.mining_arena_id,
+                                &[&checked],
+                                false,
+                                session.eval.as_ref().map(|e| e.ic_horizon as u32),
+                            )?
                             .into_iter()
                             .next()
                             .flatten(),
@@ -2407,10 +2436,11 @@ impl<'a> MineOrchestrator<'a> {
                             return Ok(AtomicProcessOutcome::GenerationMismatch);
                         }
                         if let Some((old, _)) = conflict
-                            && !FactorService::is_factor_accepted_in_arena(
+                            && !FactorService::is_factor_accepted_in_arena_for_horizon(
                                 tx,
                                 session.mining_arena_id,
                                 old,
+                                session.eval.as_ref().map(|e| e.ic_horizon as u32),
                             )?
                         {
                             return Ok(AtomicProcessOutcome::GenerationMismatch);
@@ -2425,18 +2455,15 @@ impl<'a> MineOrchestrator<'a> {
                             .map_err(FactorServiceError::Factor)?;
                         if let Some(found) =
                             FactorService::check_expr_presence_in(tx, market, &compiled)?
-                            && FactorService::get_factor_in_arena_in(
-                                tx,
-                                session.mining_arena_id,
-                                &found.factor_id.to_string(),
-                            )
-                            .is_ok_and(|r| r.status != FactorStatus::Draft)
+                            && let Some(existing) =
+                                FactorService::get_factor_in_arena_for_horizon_in(
+                                    tx,
+                                    session.mining_arena_id,
+                                    found.factor_id,
+                                    session.eval.as_ref().map(|e| e.ic_horizon as u32),
+                                )?
+                            && existing.status != FactorStatus::Draft
                         {
-                            let existing = FactorService::get_factor_in_arena_in(
-                                tx,
-                                session.mining_arena_id,
-                                &found.factor_id.to_string(),
-                            )?;
                             let rejected = RejectedCandidate::duplicate(
                                 (Some(existing.id), existing.status),
                                 &compiled.expr_hash,
@@ -2494,7 +2521,7 @@ impl<'a> MineOrchestrator<'a> {
                             _ => None,
                         };
                         let will_accept = raw_fp_ref.is_some() && fp_sha_ref.is_some();
-                        let saved = FactorService::save_mined_factor_in(
+                        let saved = FactorService::save_mined_factor_with_horizon_check_in(
                             tx,
                             qsuite_factor_service::SaveMinedFactorCmd {
                                 arena_id: session.mining_arena_id,
@@ -2529,25 +2556,48 @@ impl<'a> MineOrchestrator<'a> {
                                 },
                                 status_note: None,
                             },
+                            session.enforce_arena_ic_horizon,
                         )?;
                         let name = candidate.name.as_deref().filter(|_| !saved.reused_existing);
                         (Some(saved.factor.id), name)
                     } else {
                         (None, None)
                     };
+                    let run_ic_horizon = session.eval.as_ref().map(|e| e.ic_horizon as u32);
                     let mut replaced_expr = false;
                     let (outcome, detail, feedback_outcome, accepted) =
                         if raw_fp_ref.is_some() && fp_sha_ref.is_some() {
                             let id = factor_id.expect("accepted factor persisted");
-                            let accepted = MiningArenaService::finalize_factor_status_in(
-                                tx,
-                                session.mining_arena_id,
-                                id,
-                                MiningArenaFactorStatus::Accepted,
-                                None,
-                                proposed_name,
-                            )?;
-                            if let Some((old, _)) = conflict {
+                            let can_update_member = session.enforce_arena_ic_horizon
+                                || FactorService::get_factor_in_arena_for_horizon_in(
+                                    tx,
+                                    session.mining_arena_id,
+                                    id,
+                                    run_ic_horizon,
+                                )?
+                                .is_some();
+                            let accepted = if can_update_member {
+                                Some(Box::new(MiningArenaService::finalize_factor_status_in(
+                                    tx,
+                                    session.mining_arena_id,
+                                    id,
+                                    MiningArenaFactorStatus::Accepted,
+                                    None,
+                                    proposed_name,
+                                )?))
+                            } else {
+                                None
+                            };
+                            if can_update_member
+                                && let Some((old, _)) = conflict
+                                && (session.enforce_arena_ic_horizon
+                                    || FactorService::is_factor_accepted_in_arena_for_horizon(
+                                        tx,
+                                        session.mining_arena_id,
+                                        old,
+                                        run_ic_horizon,
+                                    )?)
+                            {
                                 MiningArenaService::update_factor_status_in(
                                     tx,
                                     session.mining_arena_id,
@@ -2558,15 +2608,22 @@ impl<'a> MineOrchestrator<'a> {
                                 )?;
                                 replaced_expr = true;
                             }
-                            let detail = json!({"replaced": conflict.map(|(old, _)| old)});
-                            (
-                                Accepted,
-                                detail,
-                                SanitizedOutcome::Accepted,
-                                Some(Box::new(accepted)),
-                            )
+                            let evicted = replaced_expr
+                                .then(|| conflict.map(|(old, _)| old))
+                                .flatten();
+                            let detail = json!({"replaced": evicted});
+                            (Accepted, detail, SanitizedOutcome::Accepted, accepted)
                         } else if let Some((old, corr)) = conflict {
-                            if let Some(id) = factor_id {
+                            if let Some(id) = factor_id
+                                && (session.enforce_arena_ic_horizon
+                                    || FactorService::get_factor_in_arena_for_horizon_in(
+                                        tx,
+                                        session.mining_arena_id,
+                                        id,
+                                        run_ic_horizon,
+                                    )?
+                                    .is_some())
+                            {
                                 MiningArenaService::finalize_factor_status_in(
                                     tx,
                                     session.mining_arena_id,
@@ -2585,7 +2642,16 @@ impl<'a> MineOrchestrator<'a> {
                                 None,
                             )
                         } else {
-                            if let Some(id) = factor_id {
+                            if let Some(id) = factor_id
+                                && (session.enforce_arena_ic_horizon
+                                    || FactorService::get_factor_in_arena_for_horizon_in(
+                                        tx,
+                                        session.mining_arena_id,
+                                        id,
+                                        run_ic_horizon,
+                                    )?
+                                    .is_some())
+                            {
                                 MiningArenaService::finalize_factor_status_in(
                                     tx,
                                     session.mining_arena_id,
@@ -2640,7 +2706,7 @@ impl<'a> MineOrchestrator<'a> {
                             qsuite_factor_service::ArenaRejectReason::QualityFailed
                         };
                         let summary_json = detail.to_string();
-                        FactorService::save_rejected_candidate_in(
+                        FactorService::save_rejected_candidate_for_horizon_in(
                             tx,
                             qsuite_factor_service::SaveArenaRejectionCmd {
                                 arena_id: session.mining_arena_id,
@@ -2652,6 +2718,7 @@ impl<'a> MineOrchestrator<'a> {
                                 reason,
                                 summary_json: &summary_json,
                             },
+                            session.eval.as_ref().map(|e| e.ic_horizon as u32),
                         )?;
                     }
                     FactorService::record_mining_attempt_in(
@@ -2941,6 +3008,7 @@ impl MineOrchestrator<'_> {
             session.mining_arena_id,
             variants,
             quality.auto_flip_sign,
+            session.eval.as_ref().map(|e| e.ic_horizon as u32),
         )?);
         let mut jobs: Vec<_> = groups
             .iter_mut()
@@ -3054,12 +3122,13 @@ impl MiningSession<'_> {
             let mut after_id = i64::MIN;
             let mut restarted = false;
             loop {
-                let page = store.list_accepted_expr_fingerprint_meta_page_in_arena(
+                let page = store.list_accepted_expr_fingerprint_meta_page_in_arena_for_horizon(
                     self.mining_arena_id,
                     &meta.fp_config_hash,
                     meta.expected_dims,
                     after_id,
                     ACCEPTED_SCAN_PAGE,
+                    self.eval.as_ref().map(|e| e.ic_horizon as u32),
                 )?;
                 if page.is_empty() {
                     break;

@@ -513,18 +513,24 @@ export default function FactorsView({
           人工单因子默认免打发现水印（经典先验）；如在新建时勾选「绑定靶场发现水印」，则同步参与下游课题时间防火墙校验。
         </div>
       )}
-      {selected !== undefined && (
-        <FactorDrawer
-          studyId={study?.id}
-          market={effectiveMarket}
-          canEditStatus={canEditStatus}
-          id={selected}
-          notify={notify}
-          onNavigate={setSelected}
-          onClose={() => setSelected(undefined)}
-          onUpdated={() => { setRevision((value) => value + 1); onMutated?.(); }}
-        />
-      )}
+      {selected !== undefined && (() => {
+        const activeRange = isGlobal && filters.mining_arena_id != null
+          ? ranges.find((r) => r.id === filters.mining_arena_id)
+          : undefined;
+        return (
+          <FactorDrawer
+            studyId={study?.id}
+            rangeContext={activeRange ? { arenaId: activeRange.id, arenaName: activeRange.name, icHorizon: activeRange.ic_horizon ?? 1 } : undefined}
+            market={effectiveMarket}
+            canEditStatus={canEditStatus}
+            id={selected}
+            notify={notify}
+            onNavigate={setSelected}
+            onClose={() => setSelected(undefined)}
+            onUpdated={() => { setRevision((value) => value + 1); onMutated?.(); }}
+          />
+        );
+      })()}
       {creating && isGlobal && (
         <NewGlobalFactorModal
           market={effectiveMarket}

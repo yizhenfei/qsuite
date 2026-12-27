@@ -47,6 +47,7 @@ export default function MiningArenaModal({
   const [execPrice, setExecPrice] = useState(existing?.arena.exec_price ?? 'open');
   const [startDate, setStartDate] = useState(existing?.arena.start_date ?? (isCrypto ? '2023-01-01' : '2016-01-04'));
   const [endDate, setEndDate] = useState(existing?.arena.end_date ?? (isCrypto ? '2024-12-31' : '2022-12-30'));
+  const [icHorizon, setIcHorizon] = useState(String(existing?.arena.ic_horizon ?? 1));
   const [maxTurnover, setMaxTurnover] = useState(
     existing?.arena.max_two_sided_turnover != null ? String(existing.arena.max_two_sided_turnover) : '',
   );
@@ -56,6 +57,12 @@ export default function MiningArenaModal({
   const [minRankAutocorr, setMinRankAutocorr] = useState(
     existing?.arena.min_rank_autocorr_1d != null ? String(existing.arena.min_rank_autocorr_1d) : '',
   );
+  const [minRankIc, setMinRankIc] = useState(
+    existing?.arena.min_rank_ic != null ? String(existing.arena.min_rank_ic) : '',
+  );
+  const [minRankIcAnnIr, setMinRankIcAnnIr] = useState(
+    existing?.arena.min_rank_ic_ann_ir != null ? String(existing.arena.min_rank_ic_ann_ir) : '',
+  );
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string>();
 
@@ -64,9 +71,12 @@ export default function MiningArenaModal({
     setError(undefined);
     const trimmedName = name.trim();
     if (!trimmedName) return setError('请输入靶场名称');
+    const parsedIcHorizon = isCrypto ? 1 : Number(icHorizon);
     let parsedMaxTurnover: number | null = null;
     let parsedMinMarginBps: number | null = null;
     let parsedMinRankAutocorr: number | null = null;
+    let parsedMinRankIc: number | null = null;
+    let parsedMinRankIcAnnIr: number | null = null;
     if (!isLocked) {
       if (!startDate || !endDate) return setError('挖掘靶场必须指定闭合时间窗（起止日期均必填）');
       if (startDate > endDate) return setError('起始日期不能晚于截止日期');
@@ -78,11 +88,22 @@ export default function MiningArenaModal({
         return setError('最小上市天数须为非负整数');
       }
       if (!isCrypto) {
-        const gates = parseArenaAdmissionGates({ maxTurnover, minMarginBps, minRankAutocorr });
+        if (parsedIcHorizon !== 1 && parsedIcHorizon !== 5) {
+          return setError('主准入周期仅支持 1d 或 5d');
+        }
+        const gates = parseArenaAdmissionGates({
+          maxTurnover,
+          minMarginBps,
+          minRankAutocorr,
+          minRankIc,
+          minRankIcAnnIr,
+        });
         if (!gates.ok) return setError(gates.error);
         parsedMaxTurnover = gates.value.max_two_sided_turnover;
         parsedMinMarginBps = gates.value.min_margin_bps;
         parsedMinRankAutocorr = gates.value.min_rank_autocorr_1d;
+        parsedMinRankIc = gates.value.min_rank_ic;
+        parsedMinRankIcAnnIr = gates.value.min_rank_ic_ann_ir;
       }
     }
 
@@ -104,9 +125,12 @@ export default function MiningArenaModal({
               start_date: startDate,
               end_date: endDate,
               ...(isCrypto ? {} : {
+                ic_horizon: parsedIcHorizon,
                 max_two_sided_turnover: parsedMaxTurnover,
                 min_margin_bps: parsedMinMarginBps,
                 min_rank_autocorr_1d: parsedMinRankAutocorr,
+                min_rank_ic: parsedMinRankIc,
+                min_rank_ic_ann_ir: parsedMinRankIcAnnIr,
               }),
             });
         onSaved(updated.arena);
@@ -125,9 +149,12 @@ export default function MiningArenaModal({
           start_date: startDate,
           end_date: endDate,
           ...(isCrypto ? {} : {
+            ic_horizon: parsedIcHorizon,
             max_two_sided_turnover: parsedMaxTurnover ?? undefined,
             min_margin_bps: parsedMinMarginBps ?? undefined,
             min_rank_autocorr_1d: parsedMinRankAutocorr ?? undefined,
+            min_rank_ic: parsedMinRankIc ?? undefined,
+            min_rank_ic_ann_ir: parsedMinRankIcAnnIr ?? undefined,
           }),
         });
         onSaved(created);
@@ -173,6 +200,9 @@ export default function MiningArenaModal({
                 {!isCrypto && <span>中性化 {neutralizeLabel(existing.arena.neutralize)}</span>}
                 <span>成交价 {execPriceLabel(existing.arena.exec_price)}</span>
                 <span>窗口 {existing.arena.start_date} ~ {existing.arena.end_date}</span>
+                {!isCrypto && (existing.arena.ic_horizon ?? 1) !== 1 && (
+                  <span>主准入周期 {existing.arena.ic_horizon}d</span>
+                )}
                 {existing.arena.max_two_sided_turnover != null && (
                   <span>最大双边换手 {existing.arena.max_two_sided_turnover}</span>
                 )}
@@ -181,6 +211,12 @@ export default function MiningArenaModal({
                 )}
                 {existing.arena.min_rank_autocorr_1d != null && (
                   <span>最低 1 日秩自相关 {existing.arena.min_rank_autocorr_1d}</span>
+                )}
+                {existing.arena.min_rank_ic != null && (
+                  <span>最低主周期 RankIC {existing.arena.min_rank_ic}</span>
+                )}
+                {existing.arena.min_rank_ic_ann_ir != null && (
+                  <span>最低主周期年化 RankIC IR {existing.arena.min_rank_ic_ann_ir}</span>
                 )}
               </div>
             </div>
@@ -266,6 +302,22 @@ export default function MiningArenaModal({
                     <label>最小上市天数
                       <input className="mono" type="number" min="0" step="1" value={minListDays}
                         onChange={(e) => setMinListDays(e.target.value)} />
+                    </label>
+                  </div>
+                  <div className="field-grid three">
+                    <label>主准入周期
+                      <select value={icHorizon} onChange={(e) => setIcHorizon(e.target.value)}>
+                        <option value="1">1d</option>
+                        <option value="5">5d</option>
+                      </select>
+                    </label>
+                    <label>最低主周期 RankIC（可选）
+                      <input className="mono" {...ARENA_GATE_INPUT_ATTRS.minRankIc}
+                        value={minRankIc} onChange={(e) => setMinRankIc(e.target.value)} />
+                    </label>
+                    <label>最低主周期年化 RankIC IR（可选）
+                      <input className="mono" {...ARENA_GATE_INPUT_ATTRS.minRankIcAnnIr}
+                        value={minRankIcAnnIr} onChange={(e) => setMinRankIcAnnIr(e.target.value)} />
                     </label>
                   </div>
                   <div className="field-grid three">

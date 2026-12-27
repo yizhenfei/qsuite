@@ -1042,12 +1042,21 @@ pub enum MiningArena {
         start_date: String,
         #[arg(long)]
         end_date: String,
+        /// Primary RankIC evaluation & admission horizon (`1d` or `5d`; also accepts `1` / `5`; default `1d`).
+        #[arg(long)]
+        ic_horizon: Option<enums::ArenaIcHorizonArg>,
         #[arg(long)]
         max_turnover: Option<serde_json::Number>,
         #[arg(long)]
         min_margin_bps: Option<serde_json::Number>,
         #[arg(long, allow_hyphen_values = true)]
         min_rank_autocorr: Option<serde_json::Number>,
+        /// Minimum primary-horizon RankIC mean floor within (0.0, 1.0] (baseline for this arena, e.g. 0.009).
+        #[arg(long)]
+        min_rank_ic: Option<serde_json::Number>,
+        /// Minimum primary-horizon annualized RankIC IR (> 0.0; = per_period_icir * sqrt(242 / ic_horizon) for cn_a, e.g. 5d per-period 0.22 ≈ 1.531).
+        #[arg(long)]
+        min_rank_ic_ann_ir: Option<serde_json::Number>,
     },
     /// Update an existing mining arena, including admission gates or status (admin-only).
     ///
@@ -1079,6 +1088,9 @@ pub enum MiningArena {
         end_date: Option<String>,
         #[arg(long)]
         status: Option<enums::ArenaStatusArg>,
+        /// Primary RankIC evaluation & admission horizon (`1d` or `5d`; also accepts `1` / `5`).
+        #[arg(long)]
+        ic_horizon: Option<enums::ArenaIcHorizonArg>,
         #[arg(long, conflicts_with = "clear_max_turnover")]
         max_turnover: Option<serde_json::Number>,
         #[arg(long)]
@@ -1095,6 +1107,16 @@ pub enum MiningArena {
         min_rank_autocorr: Option<serde_json::Number>,
         #[arg(long)]
         clear_min_rank_autocorr: bool,
+        /// Minimum primary-horizon RankIC mean floor within (0.0, 1.0].
+        #[arg(long, conflicts_with = "clear_min_rank_ic")]
+        min_rank_ic: Option<serde_json::Number>,
+        #[arg(long)]
+        clear_min_rank_ic: bool,
+        /// Minimum primary-horizon annualized RankIC IR (> 0.0; = per_period_icir * sqrt(242 / ic_horizon) for cn_a, e.g. 5d per-period 0.22 ≈ 1.531).
+        #[arg(long, conflicts_with = "clear_min_rank_ic_ann_ir")]
+        min_rank_ic_ann_ir: Option<serde_json::Number>,
+        #[arg(long)]
+        clear_min_rank_ic_ann_ir: bool,
     },
     /// Archive an existing mining arena (admin-only).
     ///
@@ -1170,9 +1192,12 @@ impl MiningArena {
                 exec_price,
                 start_date,
                 end_date,
+                ic_horizon,
                 max_turnover,
                 min_margin_bps,
                 min_rank_autocorr,
+                min_rank_ic,
+                min_rank_ic_ann_ir,
             } => c.post(
                 "mining-arenas",
                 compact(json!({
@@ -1188,9 +1213,12 @@ impl MiningArena {
                     "exec_price": exec_price.map(|e| e.as_str()),
                     "start_date": start_date,
                     "end_date": end_date,
+                    "ic_horizon": ic_horizon.map(enums::ArenaIcHorizonArg::as_days),
                     "max_two_sided_turnover": max_turnover,
                     "min_margin_bps": min_margin_bps,
                     "min_rank_autocorr_1d": min_rank_autocorr,
+                    "min_rank_ic": min_rank_ic,
+                    "min_rank_ic_ann_ir": min_rank_ic_ann_ir,
                 })),
             ),
             Self::Update {
@@ -1207,12 +1235,17 @@ impl MiningArena {
                 start_date,
                 end_date,
                 status,
+                ic_horizon,
                 max_turnover,
                 clear_max_turnover,
                 min_margin_bps,
                 clear_min_margin_bps,
                 min_rank_autocorr,
                 clear_min_rank_autocorr,
+                min_rank_ic,
+                clear_min_rank_ic,
+                min_rank_ic_ann_ir,
+                clear_min_rank_ic_ann_ir,
             } => {
                 let mut body = compact(json!({
                     "name": name,
@@ -1227,9 +1260,12 @@ impl MiningArena {
                     "start_date": start_date,
                     "end_date": end_date,
                     "status": status.map(|s| s.as_str()),
+                    "ic_horizon": ic_horizon.map(enums::ArenaIcHorizonArg::as_days),
                     "max_two_sided_turnover": max_turnover,
                     "min_margin_bps": min_margin_bps,
                     "min_rank_autocorr_1d": min_rank_autocorr,
+                    "min_rank_ic": min_rank_ic,
+                    "min_rank_ic_ann_ir": min_rank_ic_ann_ir,
                 }));
                 if let Some(obj) = body.as_object_mut() {
                     if clear_max_turnover {
@@ -1240,6 +1276,12 @@ impl MiningArena {
                     }
                     if clear_min_rank_autocorr {
                         obj.insert("min_rank_autocorr_1d".into(), Value::Null);
+                    }
+                    if clear_min_rank_ic {
+                        obj.insert("min_rank_ic".into(), Value::Null);
+                    }
+                    if clear_min_rank_ic_ann_ir {
+                        obj.insert("min_rank_ic_ann_ir".into(), Value::Null);
                     }
                 }
                 c.put(&format!("mining-arenas/{}", encode(&target)), body)

@@ -86,6 +86,98 @@ use qsuite_storage::tasks::TaskKind;
 
 pub type StudyDetailSnapshot = (qsuite_factor_service::StudyDetail, BTreeMap<TaskKind, u64>);
 
+/// Raw JSON `ic_horizon` wrapper so negative, string, or float values are parsed cleanly
+/// and mapped to uniform `400 Bad Request` (`JobsError::Invalid`) instead of `422`.
+#[derive(Debug, Clone)]
+pub struct RawIcHorizon(serde_json::Value);
+
+impl<'de> Deserialize<'de> for RawIcHorizon {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        serde_json::Value::deserialize(deserializer).map(Self)
+    }
+}
+
+impl RawIcHorizon {
+    pub fn from_usize(n: usize) -> Self {
+        Self(serde_json::Value::from(n))
+    }
+
+    pub fn as_i64(&self) -> Result<i64> {
+        self.0
+            .as_i64()
+            .ok_or_else(|| JobsError::Invalid("ic_horizon must be an integer (1 or 5)".into()))
+    }
+
+    pub fn as_positive_usize(&self) -> Result<usize> {
+        let h = self.as_i64()?;
+        usize::try_from(h)
+            .ok()
+            .filter(|&n| n > 0)
+            .ok_or_else(|| JobsError::Invalid(format!("invalid ic_horizon {h}: must be positive")))
+    }
+}
+
+pub(crate) fn validate_arena_ic_horizon_override(
+    range: &qsuite_factor_service::MiningArenaRecord,
+    explicit_ic_horizon: Option<i64>,
+) -> Result<()> {
+    let Some(h) = explicit_ic_horizon else {
+        return Ok(());
+    };
+    if range.market != "cn_a" {
+        return Err(JobsError::Invalid(format!(
+            "{} mining arenas do not support eval.ic_horizon override",
+            range.market
+        )));
+    }
+    if !matches!(h, 1 | 5) {
+        return Err(JobsError::Invalid(format!(
+            "invalid ic_horizon {h}: cn_a mining arenas only support 1 or 5"
+        )));
+    }
+    if h != i64::from(range.ic_horizon) {
+        return Err(JobsError::Conflict(format!(
+            "ic_horizon {h} conflicts with mining arena {:?} contract ({})",
+            range.name, range.ic_horizon
+        )));
+    }
+    Ok(())
+}
+
+pub(crate) fn quality_gate_explicit_from_json(
+    value: Option<&serde_json::Value>,
+) -> qsuite_factor_types::gate::QualityGateExplicit {
+    let obj = value.and_then(|v| v.as_object());
+    qsuite_factor_types::gate::QualityGateExplicit {
+        min_rank_ic_mean: obj
+            .is_some_and(|m| m.get("min_rank_ic_mean").is_some_and(|v| !v.is_null())),
+        min_rank_ic_ann_ir: obj
+            .is_some_and(|m| m.get("min_rank_ic_ann_ir").is_some_and(|v| !v.is_null())),
+        min_ic_periods: obj.is_some_and(|m| m.get("min_ic_periods").is_some_and(|v| !v.is_null())),
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct QualityGateInput {
+    pub config: qsuite_factor_types::gate::QualityGateConfig,
+    pub explicit: qsuite_factor_types::gate::QualityGateExplicit,
+}
+
+impl<'de> Deserialize<'de> for QualityGateInput {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = serde_json::Value::deserialize(deserializer)?;
+        let explicit = quality_gate_explicit_from_json(Some(&raw));
+        let config = serde_json::from_value(raw).map_err(serde::de::Error::custom)?;
+        Ok(Self { config, explicit })
+    }
+}
+
 /// Domain-level caller identity passed from HTTP/auth middleware into `JobManager`.
 /// Keeps RBAC ownership checks and `tasks.submitted_by` persistence decoupled from Axum.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1134,9 +1226,28 @@ impl JobManager {
                 toml::Value::String(extra_prompt.to_owned()),
             );
         }
+        let raw_qg_explicit = {
+            let qg = config.get("quality_gate").and_then(toml::Value::as_table);
+            qsuite_factor_types::gate::QualityGateExplicit {
+                min_rank_ic_mean: qg.is_some_and(|t| t.contains_key("min_rank_ic_mean")),
+                min_rank_ic_ann_ir: qg.is_some_and(|t| t.contains_key("min_rank_ic_ann_ir")),
+                min_ic_periods: qg.is_some_and(|t| t.contains_key("min_ic_periods")),
+            }
+        };
+        let raw_eval_ic_horizon = config
+            .get("eval")
+            .and_then(toml::Value::as_table)
+            .and_then(|t| t.get("ic_horizon"))
+            .cloned();
         defaults.fill_missing(&mut config)?;
         let range = self.active_mining_arena(req.mining_arena_id)?;
         req.mining_arena_id = range.id;
+        if let Some(val) = raw_eval_ic_horizon {
+            let h = val.as_integer().ok_or_else(|| {
+                JobsError::Invalid("eval.ic_horizon must be an integer (1 or 5)".into())
+            })?;
+            validate_arena_ic_horizon_override(&range, Some(h))?;
+        }
         {
             let eval = config
                 .entry("eval")
@@ -1150,6 +1261,7 @@ impl JobManager {
             eval.insert("min_list_days".into(), range.min_list_days.into());
             eval.insert("neutralize".into(), range.neutralize.clone().into());
             eval.insert("exec_price".into(), range.exec_price.clone().into());
+            eval.insert("ic_horizon".into(), i64::from(range.ic_horizon).into());
         }
         let snapshot = toml::to_string(&config)
             .map_err(|_| JobsError::Invalid("could not encode mining TOML".into()))?;
@@ -1162,7 +1274,7 @@ impl JobManager {
         parameters
             .validate_parameters_for_market(arena_market)
             .map_err(|e| JobsError::Invalid(e.to_string()))?;
-        range.tighten_quality_gate(&mut parameters.quality_gate);
+        range.tighten_quality_gate_with_explicit(&mut parameters.quality_gate, raw_qg_explicit);
         parameters
             .validate_parameters_for_market(arena_market)
             .map_err(|e| JobsError::Invalid(e.to_string()))?;
@@ -1171,6 +1283,18 @@ impl JobManager {
             .or_insert_with(|| toml::Value::Table(toml::Table::new()))
             .as_table_mut()
             .ok_or_else(|| JobsError::Invalid("quality_gate must be a table".into()))?;
+        qg_table.insert(
+            "min_ic_periods".into(),
+            toml::Value::Integer(parameters.quality_gate.min_ic_periods as i64),
+        );
+        qg_table.insert(
+            "min_rank_ic_mean".into(),
+            parameters.quality_gate.min_rank_ic_mean.into(),
+        );
+        qg_table.insert(
+            "min_rank_ic_ann_ir".into(),
+            parameters.quality_gate.min_rank_ic_ann_ir.into(),
+        );
         if let Some(cap) = parameters.quality_gate.max_two_sided_turnover {
             qg_table.insert("max_two_sided_turnover".into(), cap.into());
         }

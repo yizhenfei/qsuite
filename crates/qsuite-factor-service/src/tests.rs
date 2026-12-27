@@ -13505,6 +13505,10 @@ mod top5_screen {
              ALTER TABLE mining_arenas DROP COLUMN max_two_sided_turnover;
              ALTER TABLE mining_arenas DROP COLUMN min_margin_bps;
              ALTER TABLE mining_arenas DROP COLUMN min_rank_autocorr_1d;
+             ALTER TABLE mining_arenas DROP COLUMN ic_horizon;
+             ALTER TABLE mining_arenas DROP COLUMN min_rank_ic;
+             ALTER TABLE mining_arenas DROP COLUMN min_rank_ic_ann_ir;
+             ALTER TABLE mining_arena_rejections DROP COLUMN ic_horizon;
              ALTER TABLE factors DROP COLUMN field_groups_json;
              ALTER TABLE study_factor_sets DROP COLUMN quota_shortfalls_json;
              ALTER TABLE study_factor_set_slices DROP COLUMN quota_shortfalls_json;
@@ -14694,6 +14698,10 @@ fn migration_v35_allows_linear_target_kind_preserving_rows_indexes_and_fks() {
          ALTER TABLE mining_arenas DROP COLUMN max_two_sided_turnover;
          ALTER TABLE mining_arenas DROP COLUMN min_margin_bps;
          ALTER TABLE mining_arenas DROP COLUMN min_rank_autocorr_1d;
+         ALTER TABLE mining_arenas DROP COLUMN ic_horizon;
+         ALTER TABLE mining_arenas DROP COLUMN min_rank_ic;
+         ALTER TABLE mining_arenas DROP COLUMN min_rank_ic_ann_ir;
+         ALTER TABLE mining_arena_rejections DROP COLUMN ic_horizon;
          ALTER TABLE factors DROP COLUMN field_groups_json;
          ALTER TABLE study_factor_sets DROP COLUMN quota_shortfalls_json;
          ALTER TABLE study_factor_set_slices DROP COLUMN quota_shortfalls_json;
@@ -15657,6 +15665,7 @@ fn v36_mining_arena_admission_gates_validation_locking_and_tightening() {
             max_two_sided_turnover: Some(0.60),
             min_margin_bps: Some(15.0),
             min_rank_autocorr_1d: Some(0.50),
+            ..Default::default()
         })
         .unwrap();
     assert_eq!(arena.neutralize, "sector_size");
@@ -15692,6 +15701,7 @@ fn v36_mining_arena_admission_gates_validation_locking_and_tightening() {
                 max_two_sided_turnover: max_to,
                 min_margin_bps: min_mb,
                 min_rank_autocorr_1d: min_ac,
+                ..Default::default()
             })
             .unwrap_err();
         assert!(matches!(err, FactorServiceError::InvalidInput(_)), "{err}");
@@ -15716,6 +15726,7 @@ fn v36_mining_arena_admission_gates_validation_locking_and_tightening() {
             max_two_sided_turnover: Some(0.8),
             min_margin_bps: Some(5.0),
             min_rank_autocorr_1d: Some(0.3),
+            ..Default::default()
         })
         .unwrap_err();
     assert!(matches!(crypto_err, FactorServiceError::InvalidInput(_)));

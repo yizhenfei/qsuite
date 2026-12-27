@@ -93,7 +93,7 @@ fn build_eval_config(
         truncation: 0.08,
         decay: 0,
         booksize: 10_000_000.0,
-        ic_horizon: 1,
+        ic_horizon: range.ic_horizon as usize,
         quantiles: true,
         custom_head: None,
         periods_per_year: None,
@@ -857,7 +857,7 @@ pub fn execute_gp_run(
     let mut config: GpMineConfig = serde_json::from_str(&run.config_json)
         .map_err(|e| invalid(format!("invalid gp config_json: {e}")))?;
     config.validate().map_err(invalid)?;
-    range.tighten_gp_config(&mut config);
+    range.enforce_gp_floors(&mut config);
     config.validate().map_err(invalid)?;
 
     let split = compute_split_dates(
@@ -900,7 +900,11 @@ pub fn execute_gp_run(
             GpSeedSource::ArenaAccepted => None,
         };
         let seeds: Vec<SeedInput> = store
-            .list_accepted_expr_seeds_in_arena(range.id, explicit)?
+            .list_accepted_expr_seeds_in_arena_for_horizon(
+                range.id,
+                explicit,
+                Some(range.ic_horizon),
+            )?
             .into_iter()
             .map(|(factor_id, expr_toml)| SeedInput {
                 factor_id,
@@ -910,7 +914,12 @@ pub fn execute_gp_run(
         let mut preloaded = std::collections::HashSet::new();
         let mut f_cur = None;
         loop {
-            let page = store.list_arena_factor_hashes(range.id, f_cur, 1000)?;
+            let page = store.list_arena_factor_hashes_for_horizon(
+                range.id,
+                f_cur,
+                1000,
+                Some(range.ic_horizon),
+            )?;
             if page.is_empty() {
                 break;
             }
@@ -922,7 +931,12 @@ pub fn execute_gp_run(
         }
         let mut r_cur = None;
         loop {
-            let page = store.list_arena_rejection_hashes(range.id, r_cur, 1000)?;
+            let page = store.list_arena_rejection_hashes_for_horizon(
+                range.id,
+                r_cur,
+                1000,
+                Some(range.ic_horizon),
+            )?;
             if page.is_empty() {
                 break;
             }

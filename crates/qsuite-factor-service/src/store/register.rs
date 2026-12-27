@@ -169,7 +169,7 @@ fn validate_parents_in(
     Ok((unique, max_watermark))
 }
 
-fn tighten_non_null_watermark_in(
+pub(crate) fn tighten_non_null_watermark_in(
     tx: &Transaction<'_>,
     factor_id: i64,
     arena_end: TradeDate,

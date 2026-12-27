@@ -42,11 +42,17 @@ fn validate_arena_name(db: &Connection, name: &str, skip_id: i64) -> Result<Stri
 }
 
 fn validate_crypto_no_cross_sectional_gates(
+    ic_horizon: Option<u32>,
     max_two_sided_turnover: Option<f64>,
     min_margin_bps: Option<f64>,
     min_rank_autocorr_1d: Option<f64>,
+    min_rank_ic: Option<f64>,
+    min_rank_ic_ann_ir: Option<f64>,
 ) -> Result<()> {
     let mut unsupported = Vec::new();
+    if ic_horizon.is_some_and(|h| h != 1) {
+        unsupported.push("ic_horizon");
+    }
     if max_two_sided_turnover.is_some() {
         unsupported.push("max_two_sided_turnover");
     }
@@ -55,6 +61,12 @@ fn validate_crypto_no_cross_sectional_gates(
     }
     if min_rank_autocorr_1d.is_some() {
         unsupported.push("min_rank_autocorr_1d");
+    }
+    if min_rank_ic.is_some() {
+        unsupported.push("min_rank_ic");
+    }
+    if min_rank_ic_ann_ir.is_some() {
+        unsupported.push("min_rank_ic_ann_ir");
     }
     if !unsupported.is_empty() {
         return Err(InvalidInput(format!(
@@ -77,9 +89,12 @@ fn validate_arena_contract(
     exec_price: &str,
     start_date: &str,
     end_date: &str,
+    ic_horizon: u32,
     max_two_sided_turnover: Option<f64>,
     min_margin_bps: Option<f64>,
     min_rank_autocorr_1d: Option<f64>,
+    min_rank_ic: Option<f64>,
+    min_rank_ic_ann_ir: Option<f64>,
 ) -> Result<(String, String)> {
     if !fee_bps.is_finite() || !(0.0..=500.0).contains(&fee_bps) {
         return Err(InvalidInput(
@@ -92,6 +107,11 @@ fn validate_arena_contract(
                 return Err(InvalidInput(
                     "cn_a mining ranges must use bar_interval '1d'".into(),
                 ));
+            }
+            if !matches!(ic_horizon, 1 | 5) {
+                return Err(InvalidInput(format!(
+                    "cn_a mining arenas only support ic_horizon 1 or 5 (got {ic_horizon})"
+                )));
             }
             let Ok(spec) = universe.trim().parse::<UniverseSpec>() else {
                 return Err(InvalidInput("invalid universe".into()));
@@ -134,12 +154,29 @@ fn validate_arena_contract(
                     "min_rank_autocorr_1d must be finite and within [-1.0, 1.0]".into(),
                 ));
             }
+            if let Some(v) = min_rank_ic
+                && (!v.is_finite() || v <= 0.0 || v > 1.0)
+            {
+                return Err(InvalidInput(
+                    "min_rank_ic must be finite and within (0.0, 1.0]".into(),
+                ));
+            }
+            if let Some(v) = min_rank_ic_ann_ir
+                && (!v.is_finite() || v <= 0.0)
+            {
+                return Err(InvalidInput(
+                    "min_rank_ic_ann_ir must be finite and > 0.0".into(),
+                ));
+            }
         }
         "crypto" => {
             validate_crypto_no_cross_sectional_gates(
+                Some(ic_horizon),
                 max_two_sided_turnover,
                 min_margin_bps,
                 min_rank_autocorr_1d,
+                min_rank_ic,
+                min_rank_ic_ann_ir,
             )?;
             if !matches!(bar_interval, "15m" | "1h" | "4h" | "1d") {
                 return Err(InvalidInput(
@@ -199,9 +236,12 @@ fn read_range(r: &rusqlite::Row<'_>) -> Result<MiningArenaRecord> {
         exec_price: r.get("exec_price")?,
         start_date: r.get("start_date")?,
         end_date: r.get("end_date")?,
+        ic_horizon: r.get("ic_horizon")?,
         max_two_sided_turnover: r.get("max_two_sided_turnover")?,
         min_margin_bps: r.get("min_margin_bps")?,
         min_rank_autocorr_1d: r.get("min_rank_autocorr_1d")?,
+        min_rank_ic: r.get("min_rank_ic")?,
+        min_rank_ic_ann_ir: r.get("min_rank_ic_ann_ir")?,
         status: parse_stored(r.get("status")?)?,
         created_at: r.get("created_at")?,
         updated_at: r.get("updated_at")?,
@@ -450,10 +490,10 @@ pub(crate) fn upsert_mining_arena_factor_in(
     status_note: Option<&str>,
     origin: MiningArenaFactorOrigin,
     job_id: Option<i64>,
-) -> Result<()> {
+) -> Result<bool> {
     let _range = load_mining_arena(tx, arena_id)?;
     let stamp = now();
-    tx.execute(
+    let changed = tx.execute(
         "INSERT INTO mining_arena_factors(
             arena_id, factor_id, eval_id, status, status_note, origin, job_id, added_at, updated_at
         ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8)
@@ -462,7 +502,11 @@ pub(crate) fn upsert_mining_arena_factor_in(
             status = excluded.status,
             status_note = COALESCE(excluded.status_note, mining_arena_factors.status_note),
             job_id = COALESCE(mining_arena_factors.job_id, excluded.job_id),
-            updated_at = excluded.updated_at",
+            updated_at = excluded.updated_at
+        WHERE (SELECT e.ic_horizon FROM factor_evals e WHERE e.id = excluded.eval_id)
+                = (SELECT ma.ic_horizon FROM mining_arenas ma WHERE ma.id = excluded.arena_id)
+           OR (SELECT e.ic_horizon FROM factor_evals e WHERE e.id = mining_arena_factors.eval_id)
+                != (SELECT ma.ic_horizon FROM mining_arenas ma WHERE ma.id = excluded.arena_id)",
         params![
             arena_id,
             factor_id,
@@ -474,7 +518,7 @@ pub(crate) fn upsert_mining_arena_factor_in(
             stamp,
         ],
     )?;
-    Ok(())
+    Ok(changed > 0)
 }
 
 pub(crate) fn cancel_active_arena_tasks_in(
@@ -660,7 +704,8 @@ impl FactorService {
             status_note,
             origin,
             None,
-        )
+        )?;
+        Ok(())
     }
 
     pub fn resolve_mining_arena_in(tx: &Connection, target: &str) -> Result<MiningArenaRecord> {
@@ -680,6 +725,7 @@ impl FactorService {
         input: CreateMiningArenaInput<'_>,
     ) -> Result<MiningArenaRecord> {
         let name = validate_arena_name(tx, input.name, 0)?;
+        let ic_horizon = input.ic_horizon.unwrap_or(1);
         let (start, end) = validate_arena_contract(
             input.market,
             input.bar_interval,
@@ -691,19 +737,23 @@ impl FactorService {
             input.exec_price,
             input.start_date,
             input.end_date,
+            ic_horizon,
             input.max_two_sided_turnover,
             input.min_margin_bps,
             input.min_rank_autocorr_1d,
+            input.min_rank_ic,
+            input.min_rank_ic_ann_ir,
         )?;
         let stamp = now();
         let id = tx.query_row(
             "INSERT INTO mining_arenas(
                 market, bar_interval, fee_bps, name, description,
                 universe, benchmark, min_list_days, neutralize, exec_price,
-                start_date, end_date,
+                start_date, end_date, ic_horizon,
                 max_two_sided_turnover, min_margin_bps, min_rank_autocorr_1d,
+                min_rank_ic, min_rank_ic_ann_ir,
                 status, created_at, updated_at
-            ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,'active',?16,?16)
+            ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,'active',?19,?19)
             RETURNING id",
             params![
                 input.market,
@@ -718,9 +768,12 @@ impl FactorService {
                 input.exec_price,
                 start,
                 end,
+                ic_horizon,
                 input.max_two_sided_turnover,
                 input.min_margin_bps,
                 input.min_rank_autocorr_1d,
+                input.min_rank_ic,
+                input.min_rank_ic_ann_ir,
                 stamp,
             ],
             |r| r.get::<_, i64>(0),
@@ -887,9 +940,12 @@ impl FactorService {
         let existing = load_mining_arena(tx, id)?;
         if existing.market == "crypto" {
             validate_crypto_no_cross_sectional_gates(
+                input.ic_horizon,
                 input.max_two_sided_turnover.flatten(),
                 input.min_margin_bps.flatten(),
                 input.min_rank_autocorr_1d.flatten(),
+                input.min_rank_ic.flatten(),
+                input.min_rank_ic_ann_ir.flatten(),
             )?;
         }
         let locked = is_arena_locked_in(tx, id)?;
@@ -919,12 +975,15 @@ impl FactorService {
             || input
                 .end_date
                 .is_some_and(|v| v.trim() != existing.end_date)
+            || input.ic_horizon.is_some_and(|v| v != existing.ic_horizon)
             || opt_f64_changed(
                 input.max_two_sided_turnover,
                 existing.max_two_sided_turnover,
             )
             || opt_f64_changed(input.min_margin_bps, existing.min_margin_bps)
-            || opt_f64_changed(input.min_rank_autocorr_1d, existing.min_rank_autocorr_1d);
+            || opt_f64_changed(input.min_rank_autocorr_1d, existing.min_rank_autocorr_1d)
+            || opt_f64_changed(input.min_rank_ic, existing.min_rank_ic)
+            || opt_f64_changed(input.min_rank_ic_ann_ir, existing.min_rank_ic_ann_ir);
         if locked && contract_changed {
             return Err(Conflict(format!(
                 "mining range {:?} is locked after first task or factor and its contract/window cannot be modified",
@@ -946,6 +1005,7 @@ impl FactorService {
         let min_list_days = input.min_list_days.unwrap_or(existing.min_list_days);
         let neutralize = input.neutralize.unwrap_or(&existing.neutralize);
         let exec_price = input.exec_price.unwrap_or(&existing.exec_price);
+        let ic_horizon = input.ic_horizon.unwrap_or(existing.ic_horizon);
         let max_two_sided_turnover = input
             .max_two_sided_turnover
             .unwrap_or(existing.max_two_sided_turnover);
@@ -953,6 +1013,10 @@ impl FactorService {
         let min_rank_autocorr_1d = input
             .min_rank_autocorr_1d
             .unwrap_or(existing.min_rank_autocorr_1d);
+        let min_rank_ic = input.min_rank_ic.unwrap_or(existing.min_rank_ic);
+        let min_rank_ic_ann_ir = input
+            .min_rank_ic_ann_ir
+            .unwrap_or(existing.min_rank_ic_ann_ir);
         let (start_date, end_date) = validate_arena_contract(
             &existing.market,
             bar_interval,
@@ -964,18 +1028,22 @@ impl FactorService {
             exec_price,
             input.start_date.unwrap_or(&existing.start_date),
             input.end_date.unwrap_or(&existing.end_date),
+            ic_horizon,
             max_two_sided_turnover,
             min_margin_bps,
             min_rank_autocorr_1d,
+            min_rank_ic,
+            min_rank_ic_ann_ir,
         )?;
         let status = input.status.unwrap_or(existing.status);
         tx.execute(
             "UPDATE mining_arenas SET
                 bar_interval=?2, fee_bps=?3, name=?4, description=?5,
                 universe=?6, benchmark=?7, min_list_days=?8, neutralize=?9, exec_price=?10,
-                start_date=?11, end_date=?12,
-                max_two_sided_turnover=?13, min_margin_bps=?14, min_rank_autocorr_1d=?15,
-                status=?16, updated_at=?17
+                start_date=?11, end_date=?12, ic_horizon=?13,
+                max_two_sided_turnover=?14, min_margin_bps=?15, min_rank_autocorr_1d=?16,
+                min_rank_ic=?17, min_rank_ic_ann_ir=?18,
+                status=?19, updated_at=?20
              WHERE id=?1",
             params![
                 id,
@@ -990,9 +1058,12 @@ impl FactorService {
                 exec_price,
                 start_date,
                 end_date,
+                ic_horizon,
                 max_two_sided_turnover,
                 min_margin_bps,
                 min_rank_autocorr_1d,
+                min_rank_ic,
+                min_rank_ic_ann_ir,
                 status.to_string(),
                 now(),
             ],
@@ -1172,6 +1243,31 @@ impl FactorService {
         arena_record(tx, arena_id, id)
     }
 
+    pub fn get_factor_in_arena_for_horizon_in(
+        tx: &Transaction<'_>,
+        arena_id: i64,
+        factor_id: i64,
+        ic_horizon: Option<u32>,
+    ) -> Result<Option<FactorRecord>> {
+        let matched: bool = tx.query_row(
+            "SELECT EXISTS(
+                SELECT 1
+                  FROM mining_arena_factors af
+                  JOIN mining_arenas ma ON ma.id = af.arena_id
+                  JOIN factor_evals e ON e.id = af.eval_id
+                 WHERE af.arena_id = ?1
+                   AND af.factor_id = ?2
+                   AND e.ic_horizon = COALESCE(?3, ma.ic_horizon)
+             )",
+            params![arena_id, factor_id, ic_horizon],
+            |r| r.get::<_, i64>(0),
+        )? != 0;
+        if !matched {
+            return Ok(None);
+        }
+        Ok(Some(arena_record(tx, arena_id, factor_id)?))
+    }
+
     pub fn update_mining_arena_factor_status_in(
         tx: &Transaction<'_>,
         arena_id: i64,
@@ -1240,6 +1336,14 @@ impl FactorService {
         tx: &Transaction<'_>,
         cmd: SaveMinedFactorCmd<'_>,
     ) -> Result<SaveMinedFactorOutcome> {
+        Self::save_mined_factor_with_horizon_check_in(tx, cmd, true)
+    }
+
+    pub fn save_mined_factor_with_horizon_check_in(
+        tx: &Transaction<'_>,
+        cmd: SaveMinedFactorCmd<'_>,
+        enforce_arena_ic_horizon: bool,
+    ) -> Result<SaveMinedFactorOutcome> {
         let arena = load_mining_arena(tx, cmd.arena_id)?;
         require_active_arena(&arena)?;
         match cmd.factor.origin {
@@ -1265,9 +1369,9 @@ impl FactorService {
             FactorCreateOrigin::Manual { .. } => unreachable!(),
         };
         let mut factor_cmd = cmd.factor;
-        if cmd.status != MiningArenaFactorStatus::Accepted
-            && factor_cmd.on_duplicate == DuplicatePolicy::ReuseOriented
-        {
+        let want_tighten_watermark = cmd.status == MiningArenaFactorStatus::Accepted
+            && factor_cmd.on_duplicate == DuplicatePolicy::ReuseOriented;
+        if factor_cmd.on_duplicate == DuplicatePolicy::ReuseOriented {
             factor_cmd.on_duplicate = DuplicatePolicy::ReuseOrientedKeepWatermark;
         }
         let (factor_id, reused_existing) = match register::create_factor_in(tx, factor_cmd)? {
@@ -1277,7 +1381,13 @@ impl FactorService {
         let global = global_record(tx, factor_id)?;
         let eval_id = match cmd.eval {
             EvalReportPayload::CrossSectional(report) => {
-                eval::archive_arena_eval(tx, &arena, &global, report)?
+                eval::archive_arena_eval_with_horizon_check(
+                    tx,
+                    &arena,
+                    &global,
+                    report,
+                    enforce_arena_ic_horizon,
+                )?
             }
             EvalReportPayload::TimeSeries(report) => {
                 let (_, eid) = Self::save_time_series_eval_in_arena_in(
@@ -1289,7 +1399,17 @@ impl FactorService {
                 eid
             }
         };
-        if let Some(fp) = cmd.fingerprint {
+        let member_updated = upsert_mining_arena_factor_in(
+            tx,
+            cmd.arena_id,
+            factor_id,
+            eval_id,
+            cmd.status,
+            cmd.status_note,
+            origin,
+            cmd.job_id,
+        )?;
+        if member_updated && let Some(fp) = cmd.fingerprint {
             let owned = fingerprint::PreparedRawFingerprint {
                 factor_id,
                 fp_config_hash: fp.fp_config_hash,
@@ -1305,16 +1425,13 @@ impl FactorService {
             };
             Self::write_raw_fingerprints_in(tx, &[owned])?;
         }
-        upsert_mining_arena_factor_in(
-            tx,
-            cmd.arena_id,
-            factor_id,
-            eval_id,
-            cmd.status,
-            cmd.status_note,
-            origin,
-            cmd.job_id,
-        )?;
+        if reused_existing && want_tighten_watermark && member_updated {
+            let arena_end = arena
+                .end_date
+                .parse::<TradeDate>()
+                .map_err(|e| InvalidInput(format!("invalid arena end_date: {e}")))?;
+            register::tighten_non_null_watermark_in(tx, factor_id, arena_end)?;
+        }
         let factor = arena_record(tx, cmd.arena_id, factor_id)?;
         Ok(SaveMinedFactorOutcome {
             factor,
@@ -1332,6 +1449,14 @@ impl FactorService {
         tx: &Transaction<'_>,
         cmd: SaveArenaRejectionCmd<'_>,
     ) -> Result<i64> {
+        Self::save_rejected_candidate_for_horizon_in(tx, cmd, None)
+    }
+
+    pub fn save_rejected_candidate_for_horizon_in(
+        tx: &Transaction<'_>,
+        cmd: SaveArenaRejectionCmd<'_>,
+        ic_horizon: Option<u32>,
+    ) -> Result<i64> {
         let arena = load_mining_arena(tx, cmd.arena_id)?;
         require_active_arena(&arena)?;
         let market = arena
@@ -1343,6 +1468,12 @@ impl FactorService {
                 "candidate market ({}) does not match arena market ({})",
                 cmd.checked.market.as_str(),
                 market.as_str()
+            )));
+        }
+        let effective_horizon = ic_horizon.unwrap_or(arena.ic_horizon);
+        if !matches!(effective_horizon, 1 | 5) {
+            return Err(InvalidInput(format!(
+                "invalid rejection ic_horizon {effective_horizon}: must be 1 or 5"
             )));
         }
         let generated_end = arena
@@ -1362,10 +1493,26 @@ impl FactorService {
         )?;
         tx.execute(
             "INSERT INTO mining_arena_rejections (
-                arena_id, candidate_id, origin, reason, summary_json, job_id, created_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                arena_id, candidate_id, origin, reason, summary_json, job_id, created_at, ic_horizon
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
              ON CONFLICT(arena_id, candidate_id) DO UPDATE SET
-                job_id = COALESCE(mining_arena_rejections.job_id, excluded.job_id)",
+                origin = CASE
+                    WHEN mining_arena_rejections.ic_horizon IS NOT excluded.ic_horizon
+                    THEN excluded.origin ELSE mining_arena_rejections.origin END,
+                reason = CASE
+                    WHEN mining_arena_rejections.ic_horizon IS NOT excluded.ic_horizon
+                    THEN excluded.reason ELSE mining_arena_rejections.reason END,
+                summary_json = CASE
+                    WHEN mining_arena_rejections.ic_horizon IS NOT excluded.ic_horizon
+                    THEN excluded.summary_json ELSE mining_arena_rejections.summary_json END,
+                job_id = COALESCE(mining_arena_rejections.job_id, excluded.job_id),
+                created_at = CASE
+                    WHEN mining_arena_rejections.ic_horizon IS NOT excluded.ic_horizon
+                    THEN excluded.created_at ELSE mining_arena_rejections.created_at END,
+                ic_horizon = excluded.ic_horizon
+             WHERE mining_arena_rejections.ic_horizon IS NULL
+                OR mining_arena_rejections.ic_horizon = excluded.ic_horizon
+                OR excluded.ic_horizon = (SELECT ic_horizon FROM mining_arenas WHERE id = excluded.arena_id)",
             params![
                 cmd.arena_id,
                 candidate_id,
@@ -1373,7 +1520,8 @@ impl FactorService {
                 cmd.reason.as_str(),
                 cmd.summary_json,
                 cmd.job_id,
-                now()
+                now(),
+                i64::from(effective_horizon)
             ],
         )?;
         Ok(candidate_id)
@@ -1385,13 +1533,23 @@ impl FactorService {
         candidates: &[&qsuite_factor::CheckedFactor],
         ignore_sign: bool,
     ) -> Result<Vec<Option<ArenaCandidateMatch>>> {
+        self.check_candidates_for_horizon(arena_id, candidates, ignore_sign, None)
+    }
+
+    pub fn check_candidates_for_horizon(
+        &self,
+        arena_id: i64,
+        candidates: &[&qsuite_factor::CheckedFactor],
+        ignore_sign: bool,
+        ic_horizon: Option<u32>,
+    ) -> Result<Vec<Option<ArenaCandidateMatch>>> {
         if candidates.is_empty() {
             return Ok(Vec::new());
         }
         let Some(conn) = self.open_ro_if_exists()? else {
             return Ok(vec![None; candidates.len()]);
         };
-        Self::check_candidates_in(&conn, arena_id, candidates, ignore_sign)
+        Self::check_candidates_for_horizon_in(&conn, arena_id, candidates, ignore_sign, ic_horizon)
     }
 
     pub fn check_candidates_in(
@@ -1399,6 +1557,16 @@ impl FactorService {
         arena_id: i64,
         candidates: &[&qsuite_factor::CheckedFactor],
         ignore_sign: bool,
+    ) -> Result<Vec<Option<ArenaCandidateMatch>>> {
+        Self::check_candidates_for_horizon_in(db, arena_id, candidates, ignore_sign, None)
+    }
+
+    pub fn check_candidates_for_horizon_in(
+        db: &Connection,
+        arena_id: i64,
+        candidates: &[&qsuite_factor::CheckedFactor],
+        ignore_sign: bool,
+        ic_horizon: Option<u32>,
     ) -> Result<Vec<Option<ArenaCandidateMatch>>> {
         if candidates.is_empty() {
             return Ok(Vec::new());
@@ -1425,22 +1593,27 @@ impl FactorService {
         let mut rejected: BTreeMap<String, (i64, ArenaRejectReason)> = BTreeMap::new();
         for chunk in unique.chunks(500) {
             let placeholders = vec!["?"; chunk.len()].join(", ");
-            let p_iter = || {
+            let p_iter_with_horizon = || {
                 rusqlite::params_from_iter(
                     std::iter::once(&arena_id as &dyn rusqlite::ToSql)
+                        .chain(std::iter::once(&ic_horizon as &dyn rusqlite::ToSql))
                         .chain(chunk.iter().map(|h| h as &dyn rusqlite::ToSql)),
                 )
             };
             let sql_f = format!(
                 "SELECT f.{hash_col}, f.id, af.status
                    FROM mining_arena_factors af
+                   JOIN mining_arenas ma ON ma.id = af.arena_id
+                   JOIN factor_evals e ON e.id = af.eval_id
                    JOIN factors f ON f.id = af.factor_id
-                  WHERE af.arena_id = ? AND f.kind = 'expr'
+                  WHERE af.arena_id = ?
+                    AND e.ic_horizon = COALESCE(?, ma.ic_horizon)
+                    AND f.kind = 'expr'
                     AND f.{hash_col} IN ({placeholders})
                   ORDER BY (af.status = 'accepted') DESC, f.id ASC"
             );
             let mut stmt_f = db.prepare(&sql_f)?;
-            let mut rows_f = stmt_f.query(p_iter())?;
+            let mut rows_f = stmt_f.query(p_iter_with_horizon())?;
             while let Some(r) = rows_f.next()? {
                 let hash: String = r.get(0)?;
                 let factor_id: i64 = r.get(1)?;
@@ -1450,13 +1623,15 @@ impl FactorService {
             let sql_r = format!(
                 "SELECT ec.{hash_col}, mar.candidate_id, mar.reason
                    FROM mining_arena_rejections mar
+                   JOIN mining_arenas ma ON ma.id = mar.arena_id
                    JOIN expr_candidates ec ON ec.id = mar.candidate_id
                   WHERE mar.arena_id = ?
+                    AND mar.ic_horizon = COALESCE(?, ma.ic_horizon)
                     AND ec.{hash_col} IN ({placeholders})
                   ORDER BY mar.candidate_id ASC"
             );
             let mut stmt_r = db.prepare(&sql_r)?;
-            let mut rows_r = stmt_r.query(p_iter())?;
+            let mut rows_r = stmt_r.query(p_iter_with_horizon())?;
             while let Some(r) = rows_r.next()? {
                 let hash: String = r.get(0)?;
                 let candidate_id: i64 = r.get(1)?;
@@ -1588,6 +1763,16 @@ impl FactorService {
         cursor: Option<i64>,
         limit: usize,
     ) -> Result<Vec<ArenaFactorHash>> {
+        self.list_arena_factor_hashes_for_horizon(arena_id, cursor, limit, None)
+    }
+
+    pub fn list_arena_factor_hashes_for_horizon(
+        &self,
+        arena_id: i64,
+        cursor: Option<i64>,
+        limit: usize,
+        ic_horizon: Option<u32>,
+    ) -> Result<Vec<ArenaFactorHash>> {
         let Some(conn) = self.open_ro_if_exists()? else {
             return Ok(Vec::new());
         };
@@ -1597,12 +1782,17 @@ impl FactorService {
             "SELECT f.id, f.expr_hash, COALESCE(f.canonical_hash, f.expr_hash),
                     COALESCE(f.oriented_canonical_hash, f.expr_hash), af.status
                FROM mining_arena_factors af
+               JOIN mining_arenas ma ON ma.id = af.arena_id
+               JOIN factor_evals e ON e.id = af.eval_id
                JOIN factors f ON f.id = af.factor_id
-              WHERE af.arena_id = ?1 AND f.kind = 'expr' AND f.id > ?2
+              WHERE af.arena_id = ?1
+                AND e.ic_horizon = COALESCE(?2, ma.ic_horizon)
+                AND f.kind = 'expr'
+                AND f.id > ?3
               ORDER BY f.id ASC
-              LIMIT ?3",
+              LIMIT ?4",
         )?;
-        let mut rows = stmt.query(params![arena_id, cur, lim])?;
+        let mut rows = stmt.query(params![arena_id, ic_horizon, cur, lim])?;
         let mut out = Vec::new();
         while let Some(r) = rows.next()? {
             out.push(ArenaFactorHash {
@@ -1622,6 +1812,16 @@ impl FactorService {
         cursor: Option<i64>,
         limit: usize,
     ) -> Result<Vec<ArenaRejectionHash>> {
+        self.list_arena_rejection_hashes_for_horizon(arena_id, cursor, limit, None)
+    }
+
+    pub fn list_arena_rejection_hashes_for_horizon(
+        &self,
+        arena_id: i64,
+        cursor: Option<i64>,
+        limit: usize,
+        ic_horizon: Option<u32>,
+    ) -> Result<Vec<ArenaRejectionHash>> {
         let Some(conn) = self.open_ro_if_exists()? else {
             return Ok(Vec::new());
         };
@@ -1631,12 +1831,15 @@ impl FactorService {
             "SELECT ec.id, ec.expr_hash, ec.canonical_hash,
                     ec.oriented_canonical_hash, mar.reason
                FROM mining_arena_rejections mar
+               JOIN mining_arenas ma ON ma.id = mar.arena_id
                JOIN expr_candidates ec ON ec.id = mar.candidate_id
-              WHERE mar.arena_id = ?1 AND ec.id > ?2
+              WHERE mar.arena_id = ?1
+                AND mar.ic_horizon = COALESCE(?2, ma.ic_horizon)
+                AND ec.id > ?3
               ORDER BY ec.id ASC
-              LIMIT ?3",
+              LIMIT ?4",
         )?;
-        let mut rows = stmt.query(params![arena_id, cur, lim])?;
+        let mut rows = stmt.query(params![arena_id, ic_horizon, cur, lim])?;
         let mut out = Vec::new();
         while let Some(r) = rows.next()? {
             let reason_raw: String = r.get(4)?;

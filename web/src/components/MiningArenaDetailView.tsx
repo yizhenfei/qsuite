@@ -65,6 +65,16 @@ function RangeOverview({
       ];
 
   const gateEntries: [string, string][] = [];
+  const primaryHorizon = r.ic_horizon ?? 1;
+  if (!isCrypto && primaryHorizon !== 1) {
+    gateEntries.push(['主准入周期', `${primaryHorizon}d`]);
+  }
+  if (r.min_rank_ic != null) {
+    gateEntries.push([`最低 ${primaryHorizon}d RankIC`, `>= ${r.min_rank_ic}`]);
+  }
+  if (r.min_rank_ic_ann_ir != null) {
+    gateEntries.push([`最低 ${primaryHorizon}d 年化 RankIC IR`, `>= ${r.min_rank_ic_ann_ir}`]);
+  }
   if (r.max_two_sided_turnover != null) {
     gateEntries.push(['最大双边换手', `<= ${r.max_two_sided_turnover}`]);
   }
@@ -291,7 +301,7 @@ function RangeFactors({
         <FactorDrawer
           id={selected}
           market={r.market}
-          rangeContext={{ arenaId: r.id, arenaName: r.name }}
+          rangeContext={{ arenaId: r.id, arenaName: r.name, icHorizon: r.ic_horizon ?? 1 }}
           notify={notify}
           onNavigate={setSelected}
           onClose={() => setSelected(undefined)}

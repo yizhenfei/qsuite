@@ -317,6 +317,13 @@ pub const FACTOR_MIGRATIONS: &[Migration] = &[
         name: "mining_lineage_attribution",
         sql: include_str!("schema_v38.sql"),
     },
+    Migration {
+        disable_foreign_keys: false,
+        namespace: NAMESPACE,
+        version: 39,
+        name: "mining_arena_ic_horizon_and_rank_ic_gates",
+        sql: include_str!("schema_v39.sql"),
+    },
 ];
 
 fn needs_backfill(conn: &Connection) -> Result<bool> {
@@ -907,6 +914,15 @@ impl FactorService {
         arena_id: i64,
         hashes: &[&str],
     ) -> Result<std::collections::HashMap<String, (i64, FactorStatus)>> {
+        self.lookup_factor_hashes_in_arena_for_horizon(arena_id, hashes, None)
+    }
+
+    pub fn lookup_factor_hashes_in_arena_for_horizon(
+        &self,
+        arena_id: i64,
+        hashes: &[&str],
+        ic_horizon: Option<u32>,
+    ) -> Result<std::collections::HashMap<String, (i64, FactorStatus)>> {
         let mut found = std::collections::HashMap::new();
         if hashes.is_empty() {
             return Ok(found);
@@ -920,9 +936,17 @@ impl FactorService {
                 "SELECT f.expr_hash, f.id, rf.status
                  FROM factors f
                  JOIN mining_arena_factors rf ON rf.factor_id = f.id
-                 WHERE rf.arena_id = {arena_id} AND f.expr_hash IN ({placeholders})"
+                 JOIN mining_arenas ma ON ma.id = rf.arena_id
+                 JOIN factor_evals e ON e.id = rf.eval_id
+                 WHERE rf.arena_id = ?
+                   AND e.ic_horizon = COALESCE(?, ma.ic_horizon)
+                   AND f.expr_hash IN ({placeholders})"
             ))?;
-            let mut rows = stmt.query(rusqlite::params_from_iter(chunk))?;
+            let mut rows = stmt.query(rusqlite::params_from_iter(
+                std::iter::once(&arena_id as &dyn rusqlite::ToSql)
+                    .chain(std::iter::once(&ic_horizon as &dyn rusqlite::ToSql))
+                    .chain(chunk.iter().map(|h| h as &dyn rusqlite::ToSql)),
+            ))?;
             while let Some(row) = rows.next()? {
                 found.insert(row.get(0)?, (row.get(1)?, parse_stored(row.get(2)?)?));
             }
@@ -937,8 +961,13 @@ impl FactorService {
             "SELECT f.*, rf.status, rf.status_note, p.parent_id
              FROM factors f
              JOIN mining_arena_factors rf ON rf.factor_id = f.id
+             JOIN mining_arenas ma ON ma.id = rf.arena_id
+             JOIN factor_evals e ON e.id = rf.eval_id
              LEFT JOIN factor_parents p ON p.child_id = f.id
-             WHERE rf.arena_id = ?1 AND rf.status = 'accepted' AND f.kind = 'expr'
+             WHERE rf.arena_id = ?1
+               AND e.ic_horizon = ma.ic_horizon
+               AND rf.status = 'accepted'
+               AND f.kind = 'expr'
              ORDER BY f.id, p.parent_id",
         )?;
         let mut rows = stmt.query([arena_id])?;
@@ -1144,14 +1173,26 @@ impl FactorService {
         arena_id: i64,
         factor_id: i64,
     ) -> Result<bool> {
+        Self::is_factor_accepted_in_arena_for_horizon(tx, arena_id, factor_id, None)
+    }
+
+    pub fn is_factor_accepted_in_arena_for_horizon(
+        tx: &Connection,
+        arena_id: i64,
+        factor_id: i64,
+        ic_horizon: Option<u32>,
+    ) -> Result<bool> {
         Ok(tx.query_row(
             "SELECT EXISTS(
                      SELECT 1 FROM mining_arena_factors rf
+                     JOIN mining_arenas ma ON ma.id = rf.arena_id
+                     JOIN factor_evals e ON e.id = rf.eval_id
                      JOIN factors f ON f.id = rf.factor_id
                      WHERE rf.arena_id = ?1 AND rf.factor_id = ?2
+                       AND e.ic_horizon = COALESCE(?3, ma.ic_horizon)
                        AND rf.status = 'accepted' AND f.kind = 'expr'
                  )",
-            params![arena_id, factor_id],
+            params![arena_id, factor_id, ic_horizon],
             |row| row.get::<_, i64>(0),
         )? != 0)
     }

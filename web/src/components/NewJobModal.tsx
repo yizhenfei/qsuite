@@ -5,6 +5,8 @@ import {
   jobDefaults, MiningConfigBody, buildTomlFromForm, parseTomlToForm, validateForm,
 } from './JobConfigForm';
 import type { ConfigMode, MiningFormState } from './JobConfigForm';
+import { applyArenaDefaultsToForm, extractExplicitArenaGatesFromToml } from './arenaJobConfig';
+import type { ExplicitArenaGates } from './arenaJobConfig';
 import { ModelOptions } from './LlmOptions';
 import type { Job, MiningArenaRecord } from '../api/types';
 import { DEFAULT_USD_TO_CNY, Dialog, ErrorText, cnyToUsd, decimalInput, errorMessage, isUsd, useQuery } from './ui';
@@ -41,6 +43,7 @@ export default function NewJobModal({
   const [maxTotalOutputTokens, setMaxTotalOutputTokens] = useState('');
   const [mode, setMode] = useState<ConfigMode>('ui');
   const [overrides, setOverrides] = useState<Partial<MiningFormState>>({});
+  const [explicitGates, setExplicitGates] = useState<ExplicitArenaGates>({});
   const [parsedBaseConfig, setParsedBaseConfig] = useState<MiningConfig>();
   const [manualToml, setManualToml] = useState<string>();
   const [busy, setBusy] = useState(false);
@@ -69,7 +72,7 @@ export default function NewJobModal({
   const activeConfig = parsedBaseConfig ?? settings.data.config;
   const minutes = customMinutes ?? settings.data.minutes;
   const selectedModel = chosenModel === undefined ? models.data?.[0] : models.data?.find((item) => item.id === chosenModel);
-  const defaults = jobDefaults(activeConfig, selectedModel);
+  const defaults = applyArenaDefaultsToForm(jobDefaults(activeConfig, selectedModel), targetRange);
   const form = {
     ...defaults,
     ...overrides,
@@ -79,12 +82,15 @@ export default function NewJobModal({
     neutralize: targetRange.neutralize,
     execPrice: targetRange.exec_price,
     minListDays: String(targetRange.min_list_days),
+    icHorizon: String(targetRange.ic_horizon ?? 1),
   };
   const available = isCrypto || !universes.data || universes.data.some((item) => item.id === targetRange.universe);
   const provider = providers.data?.find((item) => item.id === selectedModel?.provider_id);
   const currency = selectedModel?.schedule.currency;
   const usdModel = currency ? isUsd(currency) : false;
-  const toml = mode === 'toml' ? manualToml ?? buildTomlFromForm(form, activeConfig, selectedModel) : '';
+  const toml = mode === 'toml'
+    ? manualToml ?? buildTomlFromForm(form, activeConfig, selectedModel, targetRange, explicitGates)
+    : '';
   const maxCostUsdHint = usdModel && decimalInput(maxCost, true) ? `≈ $${cnyToUsd(maxCost, usdToCny, 2)}` : undefined;
   const totalUsdHint = usdModel && total.trim() && decimalInput(total, true) ? `≈ $${cnyToUsd(total, usdToCny, 2)}` : undefined;
 
@@ -101,6 +107,11 @@ export default function NewJobModal({
 
   function patchForm<K extends keyof MiningFormState>(key: K, value: MiningFormState[K]) {
     setOverrides((current) => ({ ...current, [key]: value }));
+    if (key === 'minRankIc') {
+      setExplicitGates((current) => ({ ...current, minRankIcMean: true }));
+    } else if (key === 'maxTurnover') {
+      setExplicitGates((current) => ({ ...current, maxTwoSidedTurnover: true }));
+    }
   }
 
   function switchMode(next: ConfigMode) {
@@ -111,8 +122,14 @@ export default function NewJobModal({
         setError(parsed.error);
         return;
       }
+      const tomlExplicit = extractExplicitArenaGatesFromToml(manualToml);
+      const nextOverrides: Partial<MiningFormState> = { ...parsed.form };
+      if (!tomlExplicit.minRankIcMean) delete nextOverrides.minRankIc;
+      if (!tomlExplicit.maxTwoSidedTurnover) delete nextOverrides.maxTurnover;
+      if (!tomlExplicit.icHorizon) delete nextOverrides.icHorizon;
       setParsedBaseConfig(parsed.config);
-      setOverrides(parsed.form);
+      setOverrides(nextOverrides);
+      setExplicitGates(tomlExplicit);
       setManualToml(undefined);
     }
     setMode(next);
@@ -123,6 +140,7 @@ export default function NewJobModal({
     setMinutes(undefined);
     setParsedBaseConfig(undefined);
     setOverrides({ extraPrompt: form.extraPrompt });
+    setExplicitGates({});
     setManualToml(undefined);
     setError(undefined);
   }
@@ -147,7 +165,7 @@ export default function NewJobModal({
     if (mode === 'ui') {
       const validationError = validateForm(form, selectedModel);
       if (validationError) return setError(validationError);
-      configToml = buildTomlFromForm(form, activeConfig, selectedModel);
+      configToml = buildTomlFromForm(form, activeConfig, selectedModel, targetRange, explicitGates);
     } else {
       if (!toml.trim()) return setError('请输入 TOML 配置');
       const parsed = parseTomlToForm(toml, activeConfig);
@@ -190,7 +208,21 @@ export default function NewJobModal({
         <div className="dialog-body form-stack">
           {!range && (
             <label>目标挖掘靶场 *
-              <select value={targetRange.id} onChange={(e) => setSelectedRangeId(Number(e.target.value))}>
+              <select
+                value={targetRange.id}
+                onChange={(e) => {
+                  setSelectedRangeId(Number(e.target.value));
+                  setManualToml(undefined);
+                  setExplicitGates({});
+                  setOverrides((current) => {
+                    const next = { ...current };
+                    delete next.icHorizon;
+                    delete next.minRankIc;
+                    delete next.maxTurnover;
+                    return next;
+                  });
+                }}
+              >
                 {activeRanges.map((r) => (
                   <option key={r.id} value={r.id}>
                     {r.name}（{r.universe} · {r.start_date} ~ {r.end_date}）

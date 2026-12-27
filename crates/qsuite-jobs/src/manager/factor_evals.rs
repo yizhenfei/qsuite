@@ -51,7 +51,7 @@ pub struct FactorEvalOverrides {
     pub truncation: Option<f64>,
     pub quantiles: Option<bool>,
     pub booksize: Option<f64>,
-    pub ic_horizon: Option<usize>,
+    pub ic_horizon: Option<RawIcHorizon>,
     pub min_list_days: Option<i32>,
     pub position_mode: Option<qsuite_factor_types::eval::TimeSeriesPositionMode>,
     pub fee_bps: Option<f64>,
@@ -551,6 +551,12 @@ impl JobManager {
                 include_series: input.include_series,
             }
         } else {
+            let explicit_horizon = opts
+                .ic_horizon
+                .as_ref()
+                .map(RawIcHorizon::as_i64)
+                .transpose()?;
+            validate_arena_ic_horizon_override(&range, explicit_horizon)?;
             if opts
                 .neutralize
                 .is_some_and(|m| m.to_string() != range.neutralize)
@@ -560,7 +566,7 @@ impl JobManager {
                 || opts.min_list_days.is_some_and(|d| d != range.min_list_days)
             {
                 return Err(JobsError::Conflict(
-                    "mining range forbids overriding neutralize, exec_price, or min_list_days"
+                    "mining range forbids overriding neutralize, exec_price, min_list_days, or ic_horizon"
                         .into(),
                 ));
             }
@@ -600,6 +606,7 @@ impl JobManager {
                 .map_err(|e| JobsError::Invalid(format!("invalid range exec_price: {e}")))?;
             cfg.fee_bps = qsuite_eval::normalize_fee_bps(range.fee_bps);
             cfg.min_list_days = range.min_list_days;
+            cfg.ic_horizon = range.ic_horizon as usize;
             if let Some(d) = opts.decay {
                 cfg.decay = d;
             }
@@ -608,9 +615,6 @@ impl JobManager {
             }
             if let Some(b) = opts.booksize {
                 cfg.booksize = b;
-            }
-            if let Some(h) = opts.ic_horizon {
-                cfg.ic_horizon = h;
             }
             if let Some(q) = opts.quantiles {
                 cfg.quantiles = q;
@@ -987,7 +991,9 @@ impl JobManager {
                     decay: Some(source.decay.try_into().map_err(|_| invalid())?),
                     truncation: Some(source.truncation),
                     booksize: Some(source.booksize),
-                    ic_horizon: Some(source.ic_horizon.try_into().map_err(|_| invalid())?),
+                    ic_horizon: Some(RawIcHorizon::from_usize(
+                        source.ic_horizon.try_into().map_err(|_| invalid())?,
+                    )),
                     quantiles: Some(source.top_bottom_spread_ann.is_some()),
                     ..FactorEvalOverrides::default()
                 };
@@ -1000,6 +1006,11 @@ impl JobManager {
             }
 
             let opts = input.overrides;
+            let requested_ic_horizon = opts
+                .ic_horizon
+                .as_ref()
+                .map(RawIcHorizon::as_positive_usize)
+                .transpose()?;
             let (effective_params, eval_config) = if let Some(locked) =
                 store.holdout_locked_eval_settings(study_id, factor_id, segment_seq)?
             {
@@ -1027,7 +1038,7 @@ impl JobManager {
                     || opts
                         .booksize
                         .is_some_and(|b| f64_bits(b) != f64_bits(locked.booksize))
-                    || opts.ic_horizon.is_some_and(|h| h != locked.ic_horizon)
+                    || requested_ic_horizon.is_some_and(|h| h != locked.ic_horizon)
                 {
                     return Err(JobsError::Conflict(format!(
                         "holdout_audit segment {segment_seq} forbids evaluation config overrides"
@@ -1050,7 +1061,7 @@ impl JobManager {
                     truncation: opts.truncation.unwrap_or(defaults.truncation),
                     decay: opts.decay.unwrap_or(defaults.decay),
                     booksize: opts.booksize.unwrap_or(defaults.booksize),
-                    ic_horizon: opts.ic_horizon.unwrap_or(defaults.ic_horizon),
+                    ic_horizon: requested_ic_horizon.unwrap_or(defaults.ic_horizon),
                     quantiles: opts.quantiles.unwrap_or(defaults.quantiles),
                     ..defaults
                 };
@@ -1303,12 +1314,25 @@ impl JobManager {
                 let mut tx_span = scope.span("result_tx");
                 m.db_pool().write_tx(|tx| {
                     if let Some(arena_id) = mining_arena_id {
-                        FactorService::save_factor_eval_in_arena_in(
-                            tx,
-                            arena_id,
-                            &factor_id.to_string(),
-                            &report,
-                        )?;
+                        let range =
+                            FactorService::resolve_mining_arena_in(tx, &arena_id.to_string())?;
+                        let is_legacy_horizon =
+                            report.config.ic_horizon != range.ic_horizon as usize;
+                        if is_legacy_horizon {
+                            FactorService::save_legacy_factor_eval_in_arena_in(
+                                tx,
+                                arena_id,
+                                &factor_id.to_string(),
+                                &report,
+                            )?;
+                        } else {
+                            FactorService::save_factor_eval_in_arena_in(
+                                tx,
+                                arena_id,
+                                &factor_id.to_string(),
+                                &report,
+                            )?;
+                        }
                     } else {
                         let sid = study_id
                             .ok_or_else(|| JobsError::Invalid("missing eval scope".into()))?;

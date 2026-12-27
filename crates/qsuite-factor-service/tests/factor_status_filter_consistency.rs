@@ -351,6 +351,7 @@ fn global_and_arena_status_filters_match_status_counts_across_all_axes() {
             max_two_sided_turnover: None,
             min_margin_bps: None,
             min_rank_autocorr_1d: None,
+            ..Default::default()
         })
         .unwrap();
     let arena_b = s
@@ -370,6 +371,7 @@ fn global_and_arena_status_filters_match_status_counts_across_all_axes() {
             max_two_sided_turnover: None,
             min_margin_bps: None,
             min_rank_autocorr_1d: None,
+            ..Default::default()
         })
         .unwrap();
     let arena_crypto = s
@@ -389,6 +391,7 @@ fn global_and_arena_status_filters_match_status_counts_across_all_axes() {
             max_two_sided_turnover: None,
             min_margin_bps: None,
             min_rank_autocorr_1d: None,
+            ..Default::default()
         })
         .unwrap();
 
