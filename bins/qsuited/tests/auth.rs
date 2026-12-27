@@ -1898,6 +1898,31 @@ async fn closed_study_readonly_hard_lock_full_http_rbac_matrix() {
             })
             .unwrap();
 
+        // Verify resuming a paused study task succeeds while study is active.
+        let active_resume_tid = base_tid + 9;
+        manager
+            .db_pool()
+            .write_tx(|tx| {
+                tx.execute(
+                    "INSERT INTO tasks(task_id, kind, title, study_id, priority, status, state_version, created_at, enqueued_at, updated_at)
+                     VALUES(?1, 'gp', 'active_paused_task', ?2, 2, 'paused', 1, '2026-01-01', '2026-01-01', '2026-01-01')",
+                    rusqlite::params![active_resume_tid, sid],
+                )?;
+                Ok::<_, rusqlite::Error>(())
+            })
+            .unwrap();
+        let (st_res, resumed) = bearer_body(
+            &router,
+            "POST",
+            &format!("/api/tasks/{active_resume_tid}/resume"),
+            &admin,
+            "",
+            json!({"expected_state_version": 1}),
+        )
+        .await;
+        assert_eq!(st_res, 200, "{resumed}");
+        assert_eq!(resumed["status"], "queued");
+
         // Seal study.
         let (st, closed) = bearer_body(
             &router,
@@ -1927,7 +1952,7 @@ async fn closed_study_readonly_hard_lock_full_http_rbac_matrix() {
         assert_eq!(check_task_status(base_tid + 2), "queued");
         assert_eq!(check_task_status(base_tid + 3), "queued");
 
-        // Prepare synthetic paused study task & backoff factor-set build task to test resume & retry hard-locks.
+        // Prepare synthetic paused study task (kind='gp' supports resume) & backoff factor-set build task to test resume & retry hard-locks.
         let paused_tid = base_tid + 10;
         let backoff_tid = base_tid + 11;
         manager
@@ -1935,7 +1960,7 @@ async fn closed_study_readonly_hard_lock_full_http_rbac_matrix() {
             .write_tx(|tx| {
                 tx.execute(
                     "INSERT INTO tasks(task_id, kind, title, study_id, priority, status, state_version, created_at, enqueued_at, updated_at)
-                     VALUES(?1, 'seed', 'paused_seed', ?2, 2, 'paused', 3, '2026-01-01', '2026-01-01', '2026-01-01')",
+                     VALUES(?1, 'gp', 'paused_study_task', ?2, 2, 'paused', 3, '2026-01-01', '2026-01-01', '2026-01-01')",
                     rusqlite::params![paused_tid, sid],
                 )?;
                 tx.execute(
@@ -2105,6 +2130,14 @@ async fn closed_study_readonly_hard_lock_full_http_rbac_matrix() {
                 "{target_terminal} Admin {method} {path}: {err_ad}"
             );
             assert_eq!(err_ad["error"]["code"], "conflict");
+            if path.ends_with("/resume") {
+                assert!(
+                    err_ad["error"]["message"]
+                        .as_str()
+                        .is_some_and(|m| m.contains("read-only")),
+                    "expected study read-only conflict on resume, got: {err_ad}"
+                );
+            }
 
             let (st_rs, err_rs) =
                 bearer_body(&router, method, path, &research, "", payload.clone()).await;
