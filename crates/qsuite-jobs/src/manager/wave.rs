@@ -157,6 +157,7 @@ impl JobManager {
         let progress = |value: Value| {
             let result = write(value.to_string()).and_then(|()| {
                 self.on_progress(
+                    &ctx.task,
                     job,
                     &wave.api_model,
                     value,
@@ -561,6 +562,7 @@ impl JobManager {
 
     fn on_progress(
         &self,
+        task: &qsuite_storage::tasks::TaskRecord,
         job: &Job,
         api_model: &str,
         value: serde_json::Value,
@@ -575,8 +577,8 @@ impl JobManager {
                         "mining reported an unexpected model".into(),
                     ));
                 }
-                let id = job.id;
-                self.store().set_run(id, run_id)?;
+                self.store()
+                    .set_run(task, job, run_id, self.inner.cfg.wave_hook.is_some())?;
             }
             Progress::RoundCompleted(round) => {
                 let metrics = RoundMetrics {

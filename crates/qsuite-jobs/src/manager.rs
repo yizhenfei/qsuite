@@ -1830,7 +1830,7 @@ impl JobManager {
             if exit.code == 0 && !exit.interrupted {
                 let reason = exit.stop_reason.clone();
                 let reached_max_waves = self
-                    .blocking(move |manager| manager.store().complete_wave(id, reason.as_deref()))
+                    .blocking(move |manager| manager.store().complete_wave(&job, reason.as_deref()))
                     .await?;
                 if reached_max_waves {
                     return self.stop_job(id, None).await;

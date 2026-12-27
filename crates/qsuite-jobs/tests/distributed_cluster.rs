@@ -29,6 +29,8 @@ use tokio::{
     sync::watch,
     time::{sleep, timeout},
 };
+#[path = "distributed_cluster/mining_wave_cursor.rs"]
+mod mining_wave_cursor;
 #[path = "common/worker.rs"]
 mod worker;
 use worker::binary;
@@ -98,6 +100,13 @@ async fn wait(mut condition: impl FnMut() -> bool) {
 }
 impl Cluster {
     async fn start(server: &Server, local: usize) -> Self {
+        Self::start_with(server, local, |_| {}).await
+    }
+    async fn start_with(
+        server: &Server,
+        local: usize,
+        configure: impl FnOnce(&mut JobsConfig),
+    ) -> Self {
         let layout = qsuite_storage::config::resolve(Some(server.path.clone())).unwrap();
         let store = FactorService::open_pool_default(layout.db_path()).unwrap();
         if matches!(
@@ -121,6 +130,7 @@ impl Cluster {
         cfg.worker.local_enabled = local > 0;
         cfg.worker.compute_threads = Some(2);
         cfg.worker.idle_timeout_secs = 1;
+        configure(&mut cfg);
         let manager = JobManager::new(cfg).unwrap();
         let mut provider = manager.store().get_provider("deepseek").unwrap().input;
         provider.endpoint = server.endpoint.clone();
