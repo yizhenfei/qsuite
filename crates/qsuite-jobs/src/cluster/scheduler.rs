@@ -17,6 +17,11 @@ use std::{ops::Range, time::Instant};
 const VERSION: i64 = 3;
 const PER_TASK: usize = 8;
 pub(super) const MAX_EXACT_WAVES: usize = 6;
+pub(super) const MAX_EXECUTION_TIMEOUTS: u32 = 3;
+pub(super) const MAX_TRANSIENT_FAILURES: u32 = 3;
+pub(super) const MAX_DISCONNECT_FAILURES: u32 = 4;
+const RANK_CORR_BASE_DEADLINE_SECS: f64 = 300.0;
+const RANK_CORR_MAX_DEADLINE_SECS: f64 = 1800.0;
 const GLOBAL: usize = 128;
 const TASK_BYTES: usize = 4 * MAX_MESSAGE_BYTES;
 pub(super) const STREAM_BUFFER_WATERMARK: usize = TASK_BYTES / 2;
@@ -131,6 +136,52 @@ const MIN_BACKTEST_EMA_DAYS: u64 = 60;
 const BACKTEST_OUTLIER_FACTOR: f64 = 4.0;
 const COMBINE_FEATURE_PREP_THREADS: usize = 16; // Matches qsuite_combine::MAX_FEATURE_THREADS.
 const MAX_COMBINE_EFT_THREADS_PER_UNIT: usize = 4;
+
+fn count_corr_model_sources(task: &GruEvalTask) -> (usize, bool) {
+    match task {
+        GruEvalTask::CorrMatrix { queries, targets } => {
+            let mut seen = HashSet::new();
+            let mut models = 0usize;
+            for (id, src) in queries.iter().chain(targets.iter()) {
+                if seen.insert(*id)
+                    && matches!(
+                        src,
+                        WireFactorSource::Combine { .. } | WireFactorSource::Gru { .. }
+                    )
+                {
+                    models += 1;
+                }
+            }
+            (models, false)
+        }
+        GruEvalTask::CorrPairSpill { .. } => (0, true),
+        _ => (0, false),
+    }
+}
+
+fn rank_correlation_min_deadline_secs(b: &ComputeBatch, chunk: &Chunk) -> f64 {
+    b.input
+        .with_request(chunk.range.start, |req| {
+            let ComputeRequest::EvalGru(eval) = req else {
+                return RANK_CORR_BASE_DEADLINE_SECS;
+            };
+            let days = b.market.days(eval);
+            let day_scale = (days / 500) as f64;
+            let (model_sources, is_spill) = if let Some(plan) = b.matrices.get(&chunk.range.start) {
+                match plan.projected(req) {
+                    Ok((proj, _)) => count_corr_model_sources(&proj.task),
+                    Err(_) => count_corr_model_sources(&eval.task),
+                }
+            } else {
+                count_corr_model_sources(&eval.task)
+            };
+            let extra =
+                (model_sources as f64) * 120.0 + day_scale * if is_spill { 60.0 } else { 30.0 };
+            (RANK_CORR_BASE_DEADLINE_SECS + extra)
+                .clamp(RANK_CORR_BASE_DEADLINE_SECS, RANK_CORR_MAX_DEADLINE_SECS)
+        })
+        .unwrap_or(RANK_CORR_BASE_DEADLINE_SECS)
+}
 
 fn combine_eft_parallelism(req: &ComputeRequest, threads: usize) -> Option<usize> {
     let (folds, seeds, features, explicit_lgbm_threads, is_linear) = match req {
@@ -361,7 +412,6 @@ pub(super) struct Chunk {
     pub chunk_id: u64,
     pub range: Range<usize>,
     pub estimate: f64,
-    pub failures: u32,
     pub retry_at: Instant,
     pub memory_retry: bool,
     pub min_memory_mb: u64,
@@ -424,7 +474,6 @@ impl Chunk {
         self.min_memory_mb = 0;
         self.min_scratch_bytes = 0;
         self.busy_retries = 0;
-        self.failures = 0;
         self.retry_at = Instant::now();
         self.avoid = None;
         self.memory_retry = false;
@@ -459,8 +508,26 @@ pub(super) struct ComputeBatch {
     pub explicit_demand: Option<ResourceDemand>,
     pub market: correlation::MarketShape,
     pub matrices: HashMap<usize, correlation::Plan>,
+    pub timeout_failures: HashMap<usize, u32>,
+    pub transient_failures: HashMap<usize, u32>,
+    pub disconnect_failures: HashMap<usize, u32>,
 }
 impl ComputeBatch {
+    pub fn record_timeout(&mut self, item_key: usize) -> u32 {
+        let count = self.timeout_failures.entry(item_key).or_insert(0);
+        *count = count.saturating_add(1);
+        *count
+    }
+    pub fn record_transient_failure(&mut self, item_key: usize) -> u32 {
+        let count = self.transient_failures.entry(item_key).or_insert(0);
+        *count = count.saturating_add(1);
+        *count
+    }
+    pub fn record_disconnect_failure(&mut self, item_key: usize) -> u32 {
+        let count = self.disconnect_failures.entry(item_key).or_insert(0);
+        *count = count.saturating_add(1);
+        *count
+    }
     fn spilling(&self, idx: usize) -> bool {
         self.matrices
             .get(&idx)
@@ -2408,7 +2475,6 @@ impl ComputeScheduler {
                 chunk_id: start as u64,
                 range: start..choice.end,
                 estimate: choice.estimate,
-                failures: 0,
                 retry_at: now,
                 memory_retry: false,
                 min_memory_mb: 0,
@@ -2551,18 +2617,25 @@ impl ComputeScheduler {
             occupancy,
             report_seq: n.telemetry.report_seq,
         };
-        let min_deadline = match item_kind {
-            ComputeKind::RunGruTrain => 7200.,
+        let (min_deadline, max_deadline) = match item_kind {
+            ComputeKind::RunGruTrain => (7200., 86400.),
             ComputeKind::RunCombine
             | ComputeKind::RunBacktest
             | ComputeKind::ExportFactorScores
-            | ComputeKind::MarketStats => 3600.,
-            _ => 300.,
+            | ComputeKind::MarketStats => (3600., 86400.),
+            ComputeKind::RankCorrelation => (
+                rank_correlation_min_deadline_secs(b, &chunk),
+                RANK_CORR_MAX_DEADLINE_SECS,
+            ),
+            _ => (300., 86400.),
         };
-        let deadline = now
-            + Duration::from_secs_f64(
-                (chunk.estimate * 10. / threads.max(1) as f64).clamp(min_deadline, 86400.),
-            );
+        let raw_deadline_secs = chunk.estimate * 10. / threads.max(1) as f64;
+        let bounded_deadline_secs = if raw_deadline_secs.is_finite() {
+            raw_deadline_secs.clamp(min_deadline, max_deadline)
+        } else {
+            min_deadline
+        };
+        let deadline = now + Duration::from_secs_f64(bounded_deadline_secs);
         let cost_bucket = b
             .input
             .with_request(chunk.range.start, |req| CostBucket::from(req))

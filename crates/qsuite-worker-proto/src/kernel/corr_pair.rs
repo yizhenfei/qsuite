@@ -337,4 +337,6 @@ pub(super) fn spill(
 }
 
 #[cfg(test)]
+mod matrix_tests;
+#[cfg(test)]
 mod tests;

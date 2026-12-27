@@ -2691,6 +2691,11 @@ fn estimate_eval_gp_batch_private_bytes(
         .saturating_add(cse_bytes)
 }
 
+/// Cap concurrent per-source factor projections inside a single `CorrMatrix`
+/// request so wide worker pools do not multiply transient expression/model
+/// workspaces across every core while pairwise correlation still uses all cores.
+pub const MAX_CORR_PROJECTION_CONCURRENCY: usize = 8;
+
 pub fn estimate_eval_gru_private_bytes(
     req: &EvalGruRequest,
     days: u64,
@@ -2790,8 +2795,9 @@ impl EvalMemoryPlan {
                     }
                 }
                 source_peaks.sort_unstable_by(|a, b| b.cmp(a));
+                let proj_par = par.min(MAX_CORR_PROJECTION_CONCURRENCY as u64);
                 let mut concurrent = 0u64;
-                for p in source_peaks.into_iter().take(par as usize) {
+                for p in source_peaks.into_iter().take(proj_par as usize) {
                     concurrent = checked_add(concurrent, p, "corr_matrix_concurrent")?;
                 }
                 let all_panels = checked_mul(unique_count, rank_panel, "corr_matrix_panels")?;
@@ -2801,7 +2807,14 @@ impl EvalMemoryPlan {
                 } else {
                     n.saturating_mul(targets.len() as u64)
                 };
-                let corr_ws = checked_mul(par.min(pairs), rank_panel, "corr_matrix_ws")?;
+                // Pairwise rank correlation scans one cross-section day at a time
+                // (DenseRanks / Raw per-day vectors are O(securities), not O(days * securities)).
+                let pair_ws = checked_add(
+                    64 * 1024,
+                    checked_mul(securities, 128, "corr_pair_ws_sec")?,
+                    "corr_pair_ws",
+                )?;
+                let corr_ws = checked_mul(par.min(pairs), pair_ws, "corr_matrix_ws")?;
                 let evaluation = checked_add(
                     concurrent,
                     self.base_bytes(obs, securities)?,

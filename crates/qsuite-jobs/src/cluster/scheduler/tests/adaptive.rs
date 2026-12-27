@@ -179,7 +179,7 @@ async fn matrices_bisect_both_axes_and_retry_only_the_declined_tile() {
         (market_matrix(1..9, 101..117), 512, false),
         (market_matrix(1..14, 0..0), 512, false),
         (matrix(1..9, 101..117), 1536, false),
-        (matrix(1..14, 0..0), 1536, false),
+        (matrix(1..14, 0..0), 1280, false),
         (matrix(1..5, 2..7), 128, true),
         (matrix(1..5, 0..0), 128, true),
     ] {
