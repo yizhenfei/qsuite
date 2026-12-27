@@ -398,7 +398,10 @@ function Evaluations({ items }: { items: FactorEvalWithDetail[] }) {
         {items.map((item) => <button type="button" key={item.id} aria-pressed={item.id === selected.id}
           className={`filter ${item.id === selected.id ? 'selected' : ''}`} onClick={() => setSelectedId(item.id)}>
           <span className="mono">{labels.universe(item.universe)}　IR {metric(item.ir)}　Fitness {metric(item.fitness)}</span>
-          <span className="muted">{dateRange(item.start_date, item.end_date)}　{neutralizeLabel(item.neutralize)} / {execPriceLabel(item.exec_price)}</span>
+          <span className="muted">
+            {dateRange(item.start_date, item.end_date)}　{neutralizeLabel(item.neutralize)} / {execPriceLabel(item.exec_price)}
+            {item.fee_bps != null && item.fee_bps > 0 ? ` / ${item.fee_bps} bps` : ''}
+          </span>
         </button>)}
       </div>
       <FactGrid items={[
@@ -414,6 +417,7 @@ function Evaluations({ items }: { items: FactorEvalWithDetail[] }) {
       <dl className="surface factor-config">
         {[
           ['基准', labels.benchmark(selected.benchmark)], ['中性化', neutralizeLabel(selected.neutralize)], ['成交价', execPriceLabel(selected.exec_price)],
+          ...(selected.fee_bps != null && selected.fee_bps > 0 ? [['单边手续费率', `${selected.fee_bps} bps`]] : []),
           ['衰减', selected.decay], ['截断', percent(selected.truncation)], ['IC 周期', selected.ic_horizon],
           ['平均持仓 / 股票池', `${metric(selected.avg_long_count, 1)} / ${metric(selected.avg_pool_count, 1)}`],
         ].map(([label, value]) => <div key={label}><dt className="muted">{label}</dt><dd className="mono">{value}</dd></div>)}

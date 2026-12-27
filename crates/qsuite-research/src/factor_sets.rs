@@ -913,6 +913,11 @@ fn evaluate_pit_window_candidates(
                     return Err(invalid("PIT eval result mismatch"));
                 }
                 if let Some(report) = item.report {
+                    qsuite_worker_proto::gate::verify_eval_report_fee_bps(
+                        &report,
+                        prepared.eval.fee_bps,
+                    )
+                    .map_err(proto_error)?;
                     reports.push((item.factor_id, report));
                 }
                 if let Some(wire_fp) = item.fingerprint {
@@ -935,12 +940,20 @@ fn evaluate_pit_window_candidates(
 
     let excluded: HashSet<_> = plan.spec.exclude_ids.iter().copied().collect();
     let included: HashSet<_> = plan.valid_include_ids.iter().copied().collect();
+    let ann = qsuite_factor_types::eval::annualization_periods(
+        plan.study
+            .market_domain()
+            .unwrap_or(qsuite_core::MarketDomain::CnA),
+        plan.study
+            .bar_interval_typed()
+            .unwrap_or(qsuite_core::BarInterval::D1),
+    );
     let mut items: Vec<FactorSetItemSummary> = ordered_all
         .iter()
         .filter(|id| !excluded.contains(id))
         .filter_map(|id| eval_map.get(id).cloned())
         .filter(|item| {
-            passes_factor_set_scalar(item, &plan.spec)
+            passes_factor_set_scalar_for_study(item, &plan.spec, ann, plan.study.fee_bps)
                 && plan
                     .spec
                     .min_positive_year_ratio
@@ -967,10 +980,12 @@ fn evaluate_pit_window_candidates(
             }
         }
     }
-    sort_factor_set_items(
+    sort_factor_set_items_with_ann(
         &mut items,
         plan.spec.sort_by,
-        plan.spec.resolved_round_trip_cost_bps(),
+        plan.spec.effective_round_trip_cost_bps(plan.study.fee_bps),
+        ann,
+        10,
     );
     if plan.spec.max_abs_rank_corr.is_none() {
         let mut shortfalls = Vec::new();
@@ -1538,7 +1553,7 @@ pub fn select_slice_with_hysteresis(
             if excluded.contains(&fid)
                 || !prev_set.contains(&fid)
                 || selected_set.contains(&fid)
-                || !rolling_select::passes_incumbent_retain_gate(item, spec, rolling, ann)
+                || !rolling_select::passes_incumbent_retain_gate(item, spec, rolling, ann, 0.0)
             {
                 continue;
             }
@@ -1558,7 +1573,7 @@ pub fn select_slice_with_hysteresis(
         let fid = item.factor_id;
         if excluded.contains(&fid)
             || selected_set.contains(&fid)
-            || !rolling_select::passes_challenger_gate(item, spec, ann)
+            || !rolling_select::passes_challenger_gate(item, spec, ann, 0.0)
         {
             continue;
         }
@@ -1953,6 +1968,7 @@ mod rolling_tests {
                         .unwrap_or_else(|| *self.calendar.last().unwrap());
                     let mut eval = EvalConfig::new(p.segment_start);
                     eval.end = Some(end);
+                    eval.fee_bps = p.fee_bps;
                     Ok(ComputeResponse::SeedEvalPrepared(PrepareSeedEvalOutput {
                         eval,
                         resolved_end: end,
@@ -2039,6 +2055,7 @@ mod rolling_tests {
                                     min_list_days: 0,
                                     neutralize: NeutralizeMode::None,
                                     exec_price: ExecPriceMode::Open,
+                                    fee_bps: batch.eval.fee_bps,
                                     truncation: 0.08,
                                     decay: 0,
                                     booksize: 10_000_000.0,

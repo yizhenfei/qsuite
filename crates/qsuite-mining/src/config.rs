@@ -57,6 +57,8 @@ section! { MineEvalConfig, "eval",
     min_list_days: i32 = 60 => |v| *v >= 0,
     neutralize: Option<String> = Some("sector".into()),
     exec_price: String = "open".into(),
+    #[serde(default)]
+    fee_bps: f64 = 0.0 => |v| v.is_finite() && (0.0..=500.0).contains(v),
     truncation: f64 = 0.08 => |v| (0.0..=0.5).contains(v),
     decay: usize = 0 => |v| *v <= 60,
     booksize: f64 = 10_000_000.0 => |v| v.is_finite() && *v > 0.0,
@@ -103,6 +105,7 @@ impl MineEvalConfig {
                 .transpose()
                 .map_err(eval_err)?,
             exec_price: self.exec_price.parse().map_err(eval_err)?,
+            fee_bps: qsuite_factor_types::eval::validate_fee_bps(self.fee_bps).map_err(eval_err)?,
             min_list_days: self.min_list_days,
             truncation: self.truncation,
             decay: self.decay,

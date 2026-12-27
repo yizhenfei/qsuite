@@ -15,6 +15,20 @@ macro_rules! archive {
     }};
 }
 
+/// SQL expression for default net Top-5% annualized excess return matching
+/// `effective_round_trip_cost_bps(e.fee_bps, None)`:
+/// - `e.fee_bps > 0`: head excess is already net of fees, so extra cost is `0.0`.
+/// - `e.fee_bps == 0` (or `NULL`): head excess is gross, so apply `DEFAULT_ROUND_TRIP_COST_BPS` (35 bps).
+pub(super) fn net_top5_excess_sql_expr(horizon_days: usize) -> String {
+    debug_assert!(matches!(horizon_days, 5 | 10));
+    format!(
+        "(json_extract(e.detail_json, '$.research.top5_ann_excess_{horizon_days}d') \
+         - json_extract(e.detail_json, '$.research.top5_one_sided_turnover_{horizon_days}d') \
+         * (242.0 / {horizon_days}.0) \
+         * ((CASE WHEN COALESCE(e.fee_bps, 0.0) > 0.0 THEN 0.0 ELSE {DEFAULT_ROUND_TRIP_COST_BPS} END) / 10000.0))"
+    )
+}
+
 const FACTOR_LIST_FILTERS: &str = r"
     FROM study_factors sf JOIN factors f ON f.id=sf.factor_id
     LEFT JOIN factor_evals e ON e.id=(
@@ -647,10 +661,12 @@ impl FactorService {
                 format!("e.two_sided_turnover {direction} NULLS LAST, f.id")
             }
             FactorSortField::NetTop5Excess5d => format!(
-                "(json_extract(e.detail_json, '$.research.top5_ann_excess_5d') - json_extract(e.detail_json, '$.research.top5_one_sided_turnover_5d') * (242.0 / 5.0) * ({DEFAULT_ROUND_TRIP_COST_BPS} / 10000.0)) {direction} NULLS LAST, f.id"
+                "{} {direction} NULLS LAST, f.id",
+                net_top5_excess_sql_expr(5)
             ),
             FactorSortField::NetTop5Excess10d => format!(
-                "(json_extract(e.detail_json, '$.research.top5_ann_excess_10d') - json_extract(e.detail_json, '$.research.top5_one_sided_turnover_10d') * (242.0 / 10.0) * ({DEFAULT_ROUND_TRIP_COST_BPS} / 10000.0)) {direction} NULLS LAST, f.id"
+                "{} {direction} NULLS LAST, f.id",
+                net_top5_excess_sql_expr(10)
             ),
             FactorSortField::CreatedAt => format!("f.created_at {direction}, f.id {direction}"),
             FactorSortField::UpdatedAt => format!("f.updated_at {direction}, f.id {direction}"),
@@ -1096,10 +1112,12 @@ impl FactorService {
                 format!("e.two_sided_turnover {direction} NULLS LAST, f.id")
             }
             FactorSortField::NetTop5Excess5d => format!(
-                "(json_extract(e.detail_json, '$.research.top5_ann_excess_5d') - json_extract(e.detail_json, '$.research.top5_one_sided_turnover_5d') * (242.0 / 5.0) * ({DEFAULT_ROUND_TRIP_COST_BPS} / 10000.0)) {direction} NULLS LAST, f.id"
+                "{} {direction} NULLS LAST, f.id",
+                net_top5_excess_sql_expr(5)
             ),
             FactorSortField::NetTop5Excess10d => format!(
-                "(json_extract(e.detail_json, '$.research.top5_ann_excess_10d') - json_extract(e.detail_json, '$.research.top5_one_sided_turnover_10d') * (242.0 / 10.0) * ({DEFAULT_ROUND_TRIP_COST_BPS} / 10000.0)) {direction} NULLS LAST, f.id"
+                "{} {direction} NULLS LAST, f.id",
+                net_top5_excess_sql_expr(10)
             ),
             FactorSortField::CreatedAt => format!("f.created_at {direction}, f.id {direction}"),
             FactorSortField::UpdatedAt => format!("f.updated_at {direction}, f.id {direction}"),
@@ -1766,7 +1784,7 @@ pub(super) fn archive_arena_eval(
     let eval_id = archive!(tx, factor.id, report.eval_config_hash,
         market => "cn_a",
         bar_interval => "1d",
-        fee_bps => 0.0f64,
+        fee_bps => qsuite_factor_types::eval::normalize_fee_bps(c.fee_bps),
         ts_metrics_json => Option::<String>::None,
         data_latest_date => c.data_latest_date.to_string(),
         start_date => c.start_date.to_string(),
@@ -1924,6 +1942,12 @@ fn check_holdout_eval_contract(
             study.exec_price.clone(),
             c.exec_price.to_string(),
         ),
+        (
+            f64_bits(c.fee_bps) != f64_bits(study.fee_bps),
+            "fee_bps",
+            study.fee_bps.to_string(),
+            c.fee_bps.to_string(),
+        ),
     ] {
         if mismatch {
             return Err(FactorServiceError::StudyBoundaryViolation(format!(
@@ -1995,7 +2019,7 @@ pub(super) fn upsert_eval_report(
     let eval_id = archive!(tx, id, report.eval_config_hash,
         market => "cn_a",
         bar_interval => "1d",
-        fee_bps => 0.0f64,
+        fee_bps => qsuite_factor_types::eval::normalize_fee_bps(c.fee_bps),
         ts_metrics_json => Option::<String>::None,
         data_latest_date => c.data_latest_date.to_string(),
         start_date => c.start_date.to_string(),

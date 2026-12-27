@@ -104,6 +104,7 @@ impl MineInput {
                 min_list_days,
                 neutralize: eval.neutralize,
                 exec_price: eval.exec_price,
+                fee_bps: qsuite_eval::normalize_fee_bps(eval.fee_bps),
                 truncation: options.truncation.unwrap_or(eval.truncation),
                 decay: options.decay.unwrap_or(eval.decay),
                 booksize: options.booksize.unwrap_or(eval.booksize),
@@ -129,6 +130,7 @@ fn range_eval_config(range: &MiningArenaRecord) -> Result<qsuite_eval::EvalConfi
         range.neutralize.parse().map_err(invalid)?
     });
     eval.exec_price = range.exec_price.parse().map_err(invalid)?;
+    eval.fee_bps = qsuite_eval::normalize_fee_bps(range.fee_bps);
     eval.min_list_days = range.min_list_days;
     Ok(eval)
 }
@@ -306,6 +308,7 @@ impl StartGruRun {
                 study.neutralize.parse().map_err(invalid)?
             });
             eval.exec_price = study.exec_price.parse().map_err(invalid)?;
+            eval.fee_bps = qsuite_eval::normalize_fee_bps(study.fee_bps);
             eval.min_list_days = study.min_list_days;
             let extra_factors = FactorService::gru_inputs_in(tx, &study, factor_set_id)?;
             let (train, mine, device, trials_total) =
@@ -997,5 +1000,194 @@ mod tests {
             .unwrap_err();
         assert!(matches!(study_err, JobsError::Invalid(_)));
         assert!(study_err.to_string().contains("ownership_types"));
+    }
+
+    #[test]
+    fn cn_a_gru_runs_inherit_study_and_arena_fee_bps_in_train_and_mine_modes() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = StorageLayout::new(dir.path().to_path_buf(), qsuite_storage::PathSource::Cli);
+        let manager = TaskManager::new(crate::JobsConfig::new(layout)).unwrap();
+        let factors = manager.factor_service();
+        let arena = factors
+            .create_mining_arena(qsuite_factor_service::CreateMiningArenaInput {
+                market: "cn_a",
+                bar_interval: "1d",
+                fee_bps: 7.5,
+                name: "cn-a-gru-fee-arena",
+                description: "",
+                start_date: "2024-01-02",
+                end_date: "2024-06-28",
+                universe: "all-stock",
+                benchmark: "000300.SH",
+                neutralize: "market",
+                exec_price: "open",
+                min_list_days: 0,
+                ..Default::default()
+            })
+            .unwrap();
+        let arena_train = StartGruRun {
+            mode: Mode::Train,
+            gru_config: Some(GruTrainConfig::default()),
+            mine_config: None,
+            factor_set_id: None,
+            device: None,
+            name: None,
+            description: None,
+        }
+        .create_in_arena(&manager, &arena.id.to_string(), None)
+        .unwrap();
+        let arena_train_cfg: RunConfig = toml::from_str(&arena_train.config_toml).unwrap();
+        assert_eq!(arena_train_cfg.eval.fee_bps, 7.5);
+
+        let mine_input = MineInput {
+            eval: EvalOptions::default(),
+            search: qsuite_factor_types::gru::GruSearchConfig {
+                strategy: qsuite_factor_types::gru::GruSearchStrategy::Grid,
+                max_trials: 1,
+                max_accepted: 1,
+                search_seed: 42,
+                device: qsuite_factor_types::gru::DevicePreference::Cpu,
+                feature_sets: vec![qsuite_factor_types::gru::BuiltinFeatureSet::OhlcvBasic],
+                seq_lens: vec![20],
+                min_valid_steps_ratio: 0.8,
+                hidden_sizes: vec![32],
+                num_layers: vec![1],
+                dropouts: vec![0.1],
+                losses: vec![qsuite_factor_types::gru::GruLoss::IcLoss],
+                label_horizons: vec![5],
+                learning_rates: vec![0.001],
+                weight_decay: 0.0,
+                grad_clip: 1.0,
+                epochs: 1,
+                early_stopping_patience: 1,
+                days_per_batch: 16,
+                seeds_groups: vec![vec![42]],
+                extra_factors: vec![],
+            },
+            walk_forward: qsuite_factor_types::gru::GruWalkForwardConfig {
+                window_mode: qsuite_factor_types::combine::WindowMode::Rolling,
+                train_window: 40,
+                valid_window: 10,
+                retrain_every: 20,
+                embargo_days: None,
+                label_mode: qsuite_factor_types::combine::LabelMode::ExcessReturn,
+                preprocess: qsuite_factor_types::combine::FeaturePreprocess::CsRank,
+            },
+            quality_gate: qsuite_factor_types::gru::QualityGateConfig::default(),
+            dedup_gate: qsuite_factor_types::gru::DedupGateConfig::default(),
+        };
+        let arena_mine = StartGruRun {
+            mode: Mode::Mine,
+            gru_config: None,
+            mine_config: Some(mine_input),
+            factor_set_id: None,
+            device: None,
+            name: None,
+            description: None,
+        }
+        .create_in_arena(&manager, &arena.id.to_string(), None)
+        .unwrap();
+        let arena_mine_cfg: RunConfig = toml::from_str(&arena_mine.config_toml).unwrap();
+        assert_eq!(arena_mine_cfg.eval.fee_bps, 7.5);
+        assert_eq!(arena_mine_cfg.mine.as_ref().unwrap().eval.fee_bps, 7.5);
+
+        let study = factors
+            .create_study(qsuite_factor_service::CreateStudyInput {
+                market: "cn_a",
+                bar_interval: "1d",
+                fee_bps: 15.0,
+                name: "cn-a-gru-fee-study",
+                description: "",
+                universe: "all-stock",
+                benchmark: "000300.SH",
+                min_list_days: 0,
+                neutralize: "market",
+                exec_price: "open",
+                segments: &[qsuite_factor_service::StudySegmentInput {
+                    name: "Train".into(),
+                    start_date: "2024-01-02".into(),
+                    end_date: Some("2024-06-28".into()),
+                }],
+                phases: &[
+                    qsuite_factor_service::StudyPhaseBinding {
+                        phase_kind: PhaseKind::FactorScreening,
+                        segment_seq: 1,
+                    },
+                    qsuite_factor_service::StudyPhaseBinding {
+                        phase_kind: PhaseKind::FactorCombine,
+                        segment_seq: 1,
+                    },
+                ],
+                ignore_discovery_watermark: true,
+                holdout_policy: qsuite_factor_service::HoldoutCombinePolicy::default(),
+                set_default: false,
+            })
+            .unwrap();
+        let checked = qsuite_factor::check_factor(
+            &qsuite_factor::FactorSpec::parse_toml("[steps]\noutput='close'").unwrap(),
+        )
+        .unwrap();
+        let f = match factors
+            .create_factor(qsuite_factor_service::CreateFactorCmd {
+                market: qsuite_core::MarketDomain::CnA,
+                name: Some("gru_fee_expr"),
+                description: None,
+                definition: qsuite_factor_service::FactorDefinition::Expr {
+                    checked: &checked,
+                    parents: &[],
+                },
+                origin: qsuite_factor_service::FactorCreateOrigin::Manual { watermark: None },
+                on_duplicate: qsuite_factor_service::DuplicatePolicy::RejectExisting,
+            })
+            .unwrap()
+        {
+            qsuite_factor_service::CreateFactorOutcome::Created { factor }
+            | qsuite_factor_service::CreateFactorOutcome::ReusedExisting { factor, .. } => factor,
+        };
+        factors
+            .attach_factor_to_study(
+                study.id,
+                f.id,
+                qsuite_factor_service::StudyFactorOrigin::Manual,
+            )
+            .unwrap();
+        manager
+            .db_pool()
+            .write_tx(|tx| {
+                tx.execute(
+                    "UPDATE study_factors SET status = 'accepted' WHERE study_id = ?1 AND factor_id = ?2",
+                    [study.id, f.id],
+                )
+                .unwrap();
+                Ok::<_, rusqlite::Error>(())
+            })
+            .unwrap();
+        let fs = factors
+            .create_study_factor_set(
+                Some(&study.id.to_string()),
+                &qsuite_factor_service::CreateStudyFactorSetInput {
+                    name: "gru-fee-set".into(),
+                    description: None,
+                    tags: vec![],
+                    source_kind: qsuite_factor_service::FactorSetSourceKind::Derived,
+                    source_model_id: None,
+                    spec: qsuite_factor_service::FactorSetFilterSpec::default(),
+                    factor_ids: Some(vec![f.id]),
+                },
+            )
+            .unwrap();
+        let study_train = StartGruRun {
+            mode: Mode::Train,
+            gru_config: Some(GruTrainConfig::default()),
+            mine_config: None,
+            factor_set_id: Some(fs.set.id),
+            device: None,
+            name: None,
+            description: None,
+        }
+        .create_in_study_combine(&manager, &study.id.to_string(), None)
+        .unwrap();
+        let study_train_cfg: RunConfig = toml::from_str(&study_train.config_toml).unwrap();
+        assert_eq!(study_train_cfg.eval.fee_bps, 15.0);
     }
 }

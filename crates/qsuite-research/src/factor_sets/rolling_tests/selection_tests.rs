@@ -123,6 +123,7 @@ fn compare_to_reference(
         spec,
         rolling,
         ann: 242.,
+        study_fee_bps: 0.0,
         previous,
         ranked,
     };
@@ -473,6 +474,7 @@ fn retention_enforces_hygiene_excludes_recovery_and_fill_digest() {
             spec: &fill_spec,
             rolling,
             ann: 242.,
+            study_fee_bps: 0.0,
             previous: &[],
             ranked: items,
         };
@@ -506,6 +508,7 @@ fn incident_792_bounds_work_and_restarts_from_one_checkpoint() {
         spec: &cfg,
         rolling: cfg.rolling.as_ref().unwrap(),
         ann: 242.,
+        study_fee_bps: 0.0,
         previous: &[],
         ranked: &ranked,
     };
@@ -605,6 +608,7 @@ fn expanded_wave_stops_at_the_exact_rank_in_both_passes() {
         spec: &cfg,
         rolling: cfg.rolling.as_ref().unwrap(),
         ann: 242.,
+        study_fee_bps: 0.0,
         previous: &[1, 7, 4, 6, 5],
         ranked: &ranked,
     };
@@ -643,6 +647,7 @@ fn precheck_failure_never_commits_a_partial_wave() {
         spec: &cfg,
         rolling: cfg.rolling.as_ref().unwrap(),
         ann: 242.,
+        study_fee_bps: 0.0,
         previous: &[],
         ranked: &ranked,
     };
@@ -749,6 +754,7 @@ fn field_group_quotas_multilabel_min_reserve_backfill_and_resume_bit_exact() {
         spec: &cfg,
         rolling: cfg.rolling.as_ref().unwrap(),
         ann: 242.,
+        study_fee_bps: 0.0,
         previous: &[1, 2, 3],
         ranked: &ranked,
     };

@@ -1115,6 +1115,7 @@ impl FactorService {
         let study = load_study(&tx, Some(study_id))?;
         let seq = segment_seq.unwrap_or(study.current_segment_seq);
         eval::check_seq(&study, seq)?;
+        let fee_bps = qsuite_factor_types::eval::normalize_fee_bps(study.fee_bps);
         Ok(tx
             .query_row(
                 "SELECT f.id,f.name,e.ir,e.fitness,e.rank_ic_ir,e.ann_excess_return
@@ -1122,8 +1123,9 @@ impl FactorService {
  JOIN study_segment_evals a ON a.study_id=sf.study_id AND a.factor_id=f.id
  JOIN factor_evals e ON e.id=a.eval_id
  WHERE sf.study_id=?1 AND a.segment_seq=?2 AND sf.status IN ('evaluated','accepted') AND f.kind='expr'
+   AND COALESCE(e.fee_bps, 0.0)=?3
  ORDER BY e.ir DESC NULLS LAST,e.fitness DESC NULLS LAST,f.id ASC LIMIT 1",
-                params![study_id, seq],
+                params![study_id, seq, fee_bps],
                 |r| {
                     Ok(SingleFactorBenchmark {
                         factor_id: r.get(0)?,

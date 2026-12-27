@@ -631,16 +631,30 @@ fn load_best_evals(
         "AND a.factor_id IN (SELECT i.factor_id FROM study_factor_set_items i
             JOIN study_factor_sets fs ON fs.id=i.set_id WHERE fs.study_id=?1 AND (?3 IS NULL OR i.set_id=?3))".into()
     };
+    let fee_bps = qsuite_factor_types::eval::normalize_fee_bps(s.fee_bps);
     let mut stmt = db.prepare(&format!(
         "SELECT a.factor_id, a.segment_seq, v.id, v.ir, v.fitness, v.rank_ic_mean, v.rank_ic_ir,
                 v.ann_excess_return, v.two_sided_turnover, v.margin_bps, json_extract(v.detail_json, '$.research')
          FROM study_segment_evals a JOIN factor_evals v ON v.id=a.eval_id
-         WHERE a.study_id=?1 AND a.segment_seq<=?4 AND (?2 IS NULL OR v.end_date<=?2) {filter}"
+         WHERE a.study_id=?1 AND a.segment_seq<=?4 AND (?2 IS NULL OR v.end_date<=?2)
+           AND COALESCE(v.fee_bps, 0.0)=?5 {filter}"
     ))?;
     let mut rows = if eligible_pool {
-        stmt.query(params![s.id, end_bound, scope(s), s.current_segment_seq])?
+        stmt.query(params![
+            s.id,
+            end_bound,
+            scope(s),
+            s.current_segment_seq,
+            fee_bps
+        ])?
     } else {
-        stmt.query(params![s.id, end_bound, set_id, s.current_segment_seq])?
+        stmt.query(params![
+            s.id,
+            end_bound,
+            set_id,
+            s.current_segment_seq,
+            fee_bps
+        ])?
     };
     let mut best: HashMap<i64, ((bool, i32), EvalScalar)> = HashMap::new();
     let mut n = 0usize;
@@ -1028,12 +1042,13 @@ fn populate_has_fingerprint(
     populate_has_fingerprint_bounded(db, study, neutralize, min_start, max_end, items, stop)
 }
 
-pub fn passes_factor_set_scalar_with_ann(
+pub fn passes_factor_set_scalar_for_study(
     i: &FactorSetItemSummary,
     s: &FactorSetFilterSpec,
     periods_per_year: f64,
+    study_fee_bps: f64,
 ) -> bool {
-    let cost_bps = s.resolved_round_trip_cost_bps();
+    let cost_bps = s.effective_round_trip_cost_bps(study_fee_bps);
     let net_5d = net_head_excess(
         i.research.top5_ann_excess_5d,
         i.research.top5_one_sided_turnover_5d,
@@ -1069,6 +1084,14 @@ pub fn passes_factor_set_scalar_with_ann(
             .is_none_or(|max| i.two_sided_turnover.is_some_and(|x| x <= max))
         && s.max_autocorr
             .is_none_or(|max| i.rank_autocorr_1d.is_some_and(|x| x <= max))
+}
+
+pub fn passes_factor_set_scalar_with_ann(
+    i: &FactorSetItemSummary,
+    s: &FactorSetFilterSpec,
+    periods_per_year: f64,
+) -> bool {
+    passes_factor_set_scalar_for_study(i, s, periods_per_year, 0.0)
 }
 
 pub fn passes_factor_set_scalar(i: &FactorSetItemSummary, s: &FactorSetFilterSpec) -> bool {
@@ -1156,7 +1179,7 @@ fn sort_for_study(
     sort_factor_set_items_with_ann(
         items,
         s.sort_by,
-        s.resolved_round_trip_cost_bps(),
+        s.effective_round_trip_cost_bps(study.fee_bps),
         ann,
         custom_h,
     );
@@ -1268,7 +1291,7 @@ fn scalar_items(
             .collect()
     };
     let source_count = items.len();
-    items.retain(|i| passes_factor_set_scalar_with_ann(i, s, ann));
+    items.retain(|i| passes_factor_set_scalar_for_study(i, s, ann, study.fee_bps));
     if let Some(min_pyr) = s.min_positive_year_ratio {
         populate_positive_year_ratios(db, &mut items, all, stop)?;
         items.retain(|i| i.positive_year_ratio.is_some_and(|v| v >= min_pyr));

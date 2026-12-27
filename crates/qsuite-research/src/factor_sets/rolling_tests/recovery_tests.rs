@@ -903,6 +903,7 @@ impl KernelBackend for ScenarioBackend {
                                     min_list_days: 0,
                                     neutralize: NeutralizeMode::None,
                                     exec_price: ExecPriceMode::Open,
+                                    fee_bps: 0.0,
                                     truncation: 0.08,
                                     decay: 0,
                                     booksize: 10_000_000.0,

@@ -3804,6 +3804,82 @@ async fn put_study_fee_bps_enforces_bounds_and_draft_lock() {
 }
 
 #[tokio::test]
+async fn cn_a_factor_eval_inherits_study_fee_bps_and_rejects_fee_override() {
+    let (_dir, manager, router) = study_fixture();
+    let id = create_study(&router, "fee_eval_http_study").await;
+    let url = format!("/api/studies/{id}");
+    api(
+        &router,
+        Method::PUT,
+        &url,
+        Some(json!({"fee_bps": 15.0})),
+        StatusCode::OK,
+    )
+    .await;
+    let factor = api(
+        &router,
+        Method::POST,
+        "/api/factors",
+        Some(json!({"toml": "[steps]\noutput='close'"})),
+        StatusCode::CREATED,
+    )
+    .await;
+    let fid = factor["id"].as_i64().unwrap();
+    api(
+        &router,
+        Method::POST,
+        &format!("{url}/factors"),
+        Some(json!({"factor": fid.to_string()})),
+        StatusCode::CREATED,
+    )
+    .await;
+
+    // cn_a factor eval strictly forbids request-level fee_bps override (HTTP 400).
+    let err = api(
+        &router,
+        Method::POST,
+        &format!("{url}/factor-evals"),
+        Some(json!({
+            "factor": fid.to_string(),
+            "overrides": { "fee_bps": 10.0 }
+        })),
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+    assert_eq!(err["error"]["code"], "invalid_request");
+    assert!(
+        err["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("fee_bps"),
+        "unexpected error: {err}"
+    );
+
+    // Normal cn_a factor eval inherits study.fee_bps = 15.0 into persisted FactorEvalTaskSpec.
+    let created = api(
+        &router,
+        Method::POST,
+        &format!("{url}/factor-evals"),
+        Some(json!({ "factor": fid.to_string() })),
+        StatusCode::ACCEPTED,
+    )
+    .await;
+    let task_id = created["task_id"].as_i64().unwrap();
+    let req_json: String = manager
+        .db_pool()
+        .read()
+        .query_row(
+            "SELECT request_json FROM factor_eval_tasks WHERE task_id = ?1",
+            [task_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let parsed: serde_json::Value = serde_json::from_str(&req_json).unwrap();
+    assert_eq!(parsed["eval_config"]["fee_bps"], 15.0);
+    assert_eq!(qsuite_worker_proto::PROTOCOL_VERSION, 50);
+}
+
+#[tokio::test]
 async fn mining_universes_without_market_preserve_defaults_and_reject_unavailable_jobs() {
     let (dir, _manager, router) = fixture(None);
     let options = get(&router, "/api/mining/universes").await;

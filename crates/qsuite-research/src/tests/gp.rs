@@ -71,6 +71,7 @@ fn mock_report(expr_hash: &str, end_date: &str) -> FactorEvalReport {
             min_list_days: 60,
             neutralize: NeutralizeMode::Sector,
             exec_price: ExecPriceMode::Open,
+            fee_bps: 0.0,
             truncation: 0.08,
             decay: 0,
             booksize: 10_000_000.0,

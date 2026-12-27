@@ -1246,6 +1246,7 @@ impl Run<'_> {
             || c.min_list_days != eval.min_list_days
             || c.neutralize != eval.validate_mode().map_err(invalid)?
             || c.exec_price != eval.exec_price
+            || normalize_fee_bps(c.fee_bps).to_bits() != normalize_fee_bps(eval.fee_bps).to_bits()
             || c.decay != eval.decay
             || c.ic_horizon != eval.ic_horizon
             || c.truncation != eval.truncation

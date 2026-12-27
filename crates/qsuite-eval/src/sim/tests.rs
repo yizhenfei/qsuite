@@ -253,10 +253,10 @@ fn quintiles_match_sorted_buckets_and_restricted_positions_bitwise() {
             circ_cap: None,
         };
         state.assign_buckets(&obs, &signal);
-        state.update(&mut series, &obs, &limits, &excess, book);
+        state.update(&mut series, &obs, &limits, &excess, book, 0.0);
         shared.prepare_order(&obs.members, &signal, &mut sorter);
         shared.assign_buckets(&obs, &signal);
-        shared.update(&mut shared_series, &obs, &limits, &excess, book);
+        shared.update(&mut shared_series, &obs, &limits, &excess, book, 0.0);
         for q in 0..5 {
             assert_eq!(shared_series[q][t].to_bits(), series[q][t].to_bits());
         }
@@ -580,4 +580,91 @@ fn shared_returns_reject_oversize_or_empty_tables() {
         assert!(ForwardReturns::new(days, cols, horizon, &[]).is_none());
     }
     assert!(ForwardReturns::new(1212, 5568, 1, &[]).is_some());
+}
+
+#[test]
+fn fee_bps_zero_is_bit_exact_and_positive_fee_matches_analytical_portfolio_and_quintiles() {
+    // 10 stocks, 2 holding days:
+    // Day 0 signal x puts all positive weight on stock 9 (full build: traded = 100.0).
+    // Day 1 signal y reverses completely to stock 0 (full swap: sell 100 of #9 + buy 100 of #0 => traded = 200.0).
+    let x: Vec<_> = (0..10).map(|i| f64::from(i) - 8.).collect();
+    let y: Vec<_> = x.iter().rev().copied().collect();
+    let p1: Vec<_> = (0..10).map(|i| 100. + f64::from(i)).collect();
+    let p2: Vec<_> = p1
+        .iter()
+        .enumerate()
+        .map(|(i, p)| p * (1. + (9 - i) as f64 * 0.02))
+        .collect();
+    let signals = [x, y];
+    let s = sample(&signals, vec![vec![100.; 10], p1, p2], &[MISSING_GROUP; 10]);
+
+    let mut cfg_zero = config(&s);
+    cfg_zero.fee_bps = 0.0;
+    let sim_zero = simulate(&s, &cfg_zero, NeutralizeMode::None);
+
+    let mut cfg_neg_zero = config(&s);
+    cfg_neg_zero.fee_bps = -0.0;
+    let sim_neg_zero = simulate(&s, &cfg_neg_zero, NeutralizeMode::None);
+
+    // -0.0 must be 100% bit-exact with +0.0 across daily PnL and all 5 quintiles.
+    for (a, b) in sim_zero.daily.iter().zip(&sim_neg_zero.daily) {
+        assert_eq!(a.raw_pnl.to_bits(), b.raw_pnl.to_bits());
+        assert_eq!(a.excess_pnl.to_bits(), b.excess_pnl.to_bits());
+        assert_eq!(a.cum_excess_pnl.to_bits(), b.cum_excess_pnl.to_bits());
+    }
+    for (qa, qb) in sim_zero.quantiles.iter().zip(&sim_neg_zero.quantiles) {
+        assert!(
+            qa.iter()
+                .map(|v| v.to_bits())
+                .eq(qb.iter().map(|v| v.to_bits()))
+        );
+    }
+
+    // 15 bps one-sided fee (r = 0.0015):
+    // Day 0: traded = 100.0 -> fee = 0.15; Day 1: traded = 200.0 -> fee = 0.30.
+    let mut cfg_15 = config(&s);
+    cfg_15.fee_bps = 15.0;
+    let sim_15 = simulate(&s, &cfg_15, NeutralizeMode::None);
+
+    let r = 15.0 / 10_000.0;
+    near(
+        sim_15.daily[0].raw_pnl,
+        sim_zero.daily[0].raw_pnl - 100.0 * r,
+    );
+    near(
+        sim_15.daily[0].excess_pnl,
+        sim_zero.daily[0].excess_pnl - 100.0 * r,
+    );
+    near(
+        sim_15.daily[1].raw_pnl,
+        sim_zero.daily[1].raw_pnl - 200.0 * r,
+    );
+    near(
+        sim_15.daily[1].excess_pnl,
+        sim_zero.daily[1].excess_pnl - 200.0 * r,
+    );
+    near(
+        sim_15.daily[1].cum_excess_pnl,
+        sim_zero.daily[1].cum_excess_pnl - 300.0 * r,
+    );
+
+    // Quintiles (2 stocks per bucket, booksize=100):
+    // Day 0: initial build of 1.0 weight per bucket -> fee drag = 1.0 * r = 0.0015.
+    // Day 1: signal fully reverses: Q0/Q1/Q3/Q4 completely swap (U=2.0 -> 2*r = 0.0030),
+    // while middle bucket Q2 keeps the exact same 2 stocks {4,5} (U=0.0 -> 0.0 drag)!
+    for q in 0..5 {
+        near(sim_15.quantiles[q][0], sim_zero.quantiles[q][0] - r);
+        let expected_day1_drag = if q == 2 { 0.0 } else { 2.0 * r };
+        near(
+            sim_15.quantiles[q][1],
+            sim_zero.quantiles[q][1] - expected_day1_drag,
+        );
+    }
+
+    // Fitness and IR reflect the net-of-fee PnL strictly below gross.
+    let p0 = metrics::portfolio(&sim_zero.daily, cfg_zero.booksize, true);
+    let p15 = metrics::portfolio(&sim_15.daily, cfg_15.booksize, true);
+    assert!(p15.ann_excess_return < p0.ann_excess_return);
+    assert!(p15.ann_raw_return < p0.ann_raw_return);
+    assert!(p15.fitness.unwrap() < p0.fitness.unwrap());
 }

@@ -509,11 +509,15 @@ pub fn validate_cross_sectional_eval_report(
         .unwrap_or_else(|| qsuite_eval::NeutralizeMode::default_for(&expected.universe));
     let expected_universe = expected.universe.to_string();
     let expected_benchmark = expected.resolved_benchmark().to_string();
-    if report.config.universe != expected_universe
+    let expected_fee_bps = qsuite_eval::normalize_fee_bps(expected.fee_bps);
+    if !report.config.fee_bps.is_finite()
+        || report.config.universe != expected_universe
         || report.config.benchmark != expected_benchmark
         || report.config.min_list_days != expected.min_list_days
         || report.config.neutralize != expected_neutralize
         || report.config.exec_price != expected.exec_price
+        || qsuite_eval::normalize_fee_bps(report.config.fee_bps).to_bits()
+            != expected_fee_bps.to_bits()
         || report.config.truncation.to_bits() != expected.truncation.to_bits()
         || report.config.decay != expected.decay
         || report.config.booksize.to_bits() != expected.booksize.to_bits()
@@ -556,6 +560,7 @@ pub fn validate_cross_sectional_eval_report(
         min_list_days: expected.min_list_days,
         neutralize: expected_neutralize,
         exec_price: expected.exec_price,
+        fee_bps: expected_fee_bps,
         truncation: expected.truncation,
         decay: expected.decay,
         booksize: expected.booksize,
@@ -647,6 +652,24 @@ pub fn passes_time_series_dedup(
     cfg: &TimeSeriesDedupGateConfig,
 ) -> bool {
     abs_pos_corr.is_finite() && pnl_corr.is_finite() && abs_pos_corr.max(pnl_corr) <= cfg.max_corr
+}
+
+/// Verifies that a worker-returned cross-sectional evaluation report matches the
+/// requested `fee_bps` contract (normalizing `-0.0` to `0.0`).
+pub fn verify_eval_report_fee_bps(
+    report: &FactorEvalReport,
+    expected_fee_bps: f64,
+) -> Result<(), ProtoError> {
+    let expected = qsuite_eval::validate_fee_bps(expected_fee_bps)
+        .map_err(|e| ProtoError::Config(e.to_string()))?;
+    let actual = qsuite_eval::validate_fee_bps(report.config.fee_bps)
+        .map_err(|e| ProtoError::Config(e.to_string()))?;
+    if actual.to_bits() != expected.to_bits() {
+        return Err(ProtoError::Config(format!(
+            "evaluation report fee_bps mismatch: expected {expected}, got {actual}"
+        )));
+    }
+    Ok(())
 }
 
 pub use qsuite_factor_types::gate::*;
@@ -942,5 +965,115 @@ mod ts_gate_tests {
 
         cs_rep.expr_hash = "wrong".into();
         assert!(validate_candidate_eval_report(cs_expr, &cs_cfg, "m1", &cs_rep).is_err());
+    }
+
+    #[test]
+    fn verify_eval_report_fee_bps_enforces_exact_normalized_match() {
+        let day = "2024-01-02".parse().unwrap();
+        let ic = IcSummary {
+            periods: 0,
+            mean: None,
+            std: None,
+            ir: None,
+            annualized_ir: None,
+            t_stat: None,
+            win_rate: None,
+        };
+        let mut report = FactorEvalReport {
+            research: None,
+            expr_hash: "h".into(),
+            eval_config_hash: "c".into(),
+            param_overrides_json: "{}".into(),
+            config: qsuite_eval::EvalSummaryConfig {
+                start_date: day,
+                end_date: day,
+                data_latest_date: day,
+                trading_days: 1,
+                warmup_days: 0,
+                universe: "all-stock".into(),
+                benchmark: "000300.SH".into(),
+                min_list_days: 0,
+                neutralize: qsuite_eval::NeutralizeMode::None,
+                exec_price: qsuite_eval::ExecPriceMode::Open,
+                fee_bps: -0.0,
+                truncation: 0.08,
+                decay: 0,
+                booksize: 10_000_000.0,
+                ic_horizon: 1,
+                quantiles: false,
+            },
+            ic: ic.clone(),
+            rank_ic: ic,
+            portfolio: qsuite_eval::PortfolioMetrics {
+                excess_pnl: 0.0,
+                total_excess_return: 0.0,
+                ann_excess_return: 0.0,
+                ann_raw_return: 0.0,
+                ann_excess_vol: None,
+                ir: None,
+                max_drawdown: 0.0,
+                max_dd_days: 0,
+                calmar: None,
+                win_days_ratio: 0.0,
+                avg_long_count: 0.0,
+                avg_pool_count: 0.0,
+                one_sided_turnover: None,
+                two_sided_turnover: None,
+                margin_bps: None,
+                fitness: None,
+            },
+            constraints: Default::default(),
+            yearly_breakdown: vec![],
+            quantiles: None,
+            daily: vec![],
+            ic_series: vec![],
+        };
+        assert!(verify_eval_report_fee_bps(&report, 0.0).is_ok());
+        assert!(verify_eval_report_fee_bps(&report, 15.0).is_err());
+        report.config.fee_bps = 15.0;
+        assert!(verify_eval_report_fee_bps(&report, 15.0).is_ok());
+        assert!(verify_eval_report_fee_bps(&report, 0.0).is_err());
+        assert!(verify_eval_report_fee_bps(&report, f64::NAN).is_err());
+        report.config.fee_bps = 500.1;
+        assert!(verify_eval_report_fee_bps(&report, 15.0).is_err());
+
+        // Cross-sectional contract gate also enforces fee_bps match & hash consistency.
+        let mut expected = qsuite_eval::EvalConfig::new(day);
+        expected.end = Some(day);
+        expected.universe = qsuite_eval::UniverseSpec::AllStock;
+        expected.min_list_days = 0;
+        expected.neutralize = Some(qsuite_eval::NeutralizeMode::None);
+        expected.quantiles = false;
+        expected.fee_bps = 15.0;
+        report.config.fee_bps = 15.0;
+        let params = std::collections::BTreeMap::new();
+        report.eval_config_hash = qsuite_eval::cross_sectional_eval_config_hash(
+            &report.config,
+            &params,
+            "manifest-fee",
+            Some((expected.custom_head, expected.periods_per_year)),
+        )
+        .unwrap();
+        assert!(
+            validate_cross_sectional_eval_report(
+                &report.expr_hash,
+                &expected,
+                &params,
+                "manifest-fee",
+                &report,
+            )
+            .is_ok()
+        );
+        report.config.fee_bps = 0.0;
+        assert!(
+            validate_cross_sectional_eval_report(
+                &report.expr_hash,
+                &expected,
+                &params,
+                "manifest-fee",
+                &report,
+            )
+            .is_err()
+        );
     }
 }

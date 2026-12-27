@@ -204,6 +204,7 @@ fn report(factor: &FactorRecord, universe: &str) -> FactorEvalReport {
             min_list_days: 60,
             neutralize: NeutralizeMode::Market,
             exec_price: ExecPriceMode::Open,
+            fee_bps: 0.0,
             truncation: 0.08,
             decay: 0,
             booksize: 10000.0,
@@ -16109,4 +16110,938 @@ fn list_factors_server_filters_global_and_study_parity() {
             .to_string()
             .contains("source and exclude_sources cannot overlap")
     );
+}
+
+#[test]
+fn effective_round_trip_cost_bps_prevents_double_counting_and_enforces_holdout_fee_contract() {
+    assert_eq!(
+        effective_round_trip_cost_bps(0.0, None).to_bits(),
+        DEFAULT_ROUND_TRIP_COST_BPS.to_bits()
+    );
+    assert_eq!(
+        effective_round_trip_cost_bps(-0.0, None).to_bits(),
+        DEFAULT_ROUND_TRIP_COST_BPS.to_bits()
+    );
+    assert_eq!(
+        effective_round_trip_cost_bps(0.0, Some(20.0)).to_bits(),
+        20.0_f64.to_bits()
+    );
+    assert_eq!(
+        effective_round_trip_cost_bps(15.0, None).to_bits(),
+        0.0_f64.to_bits()
+    );
+    assert_eq!(
+        effective_round_trip_cost_bps(15.0, Some(10.0)).to_bits(),
+        10.0_f64.to_bits()
+    );
+
+    let f = Fixture::new();
+    let s = &f.store;
+    let arena = s
+        .create_mining_arena(CreateMiningArenaInput {
+            market: "cn_a",
+            bar_interval: "1d",
+            fee_bps: 12.5,
+            name: "fee-arena",
+            description: "",
+            start_date: "2025-01-02",
+            end_date: "2025-01-02",
+            universe: "all-stock",
+            benchmark: "000300.SH",
+            neutralize: "market",
+            exec_price: "open",
+            min_list_days: 60,
+            ..Default::default()
+        })
+        .unwrap();
+    let study_fee = s
+        .create_study(CreateStudyInput {
+            market: "cn_a",
+            bar_interval: "1d",
+            fee_bps: 15.0,
+            name: "fee-15-study",
+            description: "",
+            universe: "all-stock",
+            benchmark: "000300.SH",
+            min_list_days: 60,
+            neutralize: "market",
+            exec_price: "open",
+            segments: &[
+                StudySegmentInput {
+                    name: "Train".into(),
+                    start_date: "2025-01-02".into(),
+                    end_date: Some("2025-01-02".into()),
+                },
+                StudySegmentInput {
+                    name: "Holdout".into(),
+                    start_date: "2025-01-03".into(),
+                    end_date: Some("2025-01-03".into()),
+                },
+            ],
+            phases: &[
+                StudyPhaseBinding {
+                    phase_kind: PhaseKind::FactorScreening,
+                    segment_seq: 1,
+                },
+                StudyPhaseBinding {
+                    phase_kind: PhaseKind::HoldoutAudit,
+                    segment_seq: 2,
+                },
+            ],
+            ignore_discovery_watermark: true,
+            holdout_policy: HoldoutCombinePolicy::default(),
+            set_default: false,
+        })
+        .unwrap();
+    let study_zero = s
+        .create_study(CreateStudyInput {
+            market: "cn_a",
+            bar_interval: "1d",
+            fee_bps: 0.0,
+            name: "fee-0-study",
+            description: "",
+            universe: "all-stock",
+            benchmark: "000300.SH",
+            min_list_days: 60,
+            neutralize: "market",
+            exec_price: "open",
+            segments: &[StudySegmentInput {
+                name: "Train".into(),
+                start_date: "2025-01-02".into(),
+                end_date: Some("2025-01-02".into()),
+            }],
+            phases: &[StudyPhaseBinding {
+                phase_kind: PhaseKind::FactorScreening,
+                segment_seq: 1,
+            }],
+            ignore_discovery_watermark: true,
+            holdout_policy: HoldoutCombinePolicy::default(),
+            set_default: false,
+        })
+        .unwrap();
+
+    let factor = s
+        .test_create_factor(CreateFactorInput {
+            name: Some("fee_alpha"),
+            expr_toml: "[steps]\noutput='close'",
+            description: None,
+            parents: &[],
+            source: FactorSource::Manual,
+            source_model: None,
+        })
+        .unwrap();
+    let db = Connection::open(s.path()).unwrap();
+    let mut rep_arena = report(&factor, "all-stock");
+    rep_arena.eval_config_hash = "hash_arena_12_5".into();
+    rep_arena.config.fee_bps = 12.5;
+    let (_, arena_eval_id) = s
+        .save_factor_eval_in_arena(arena.id, &factor.id.to_string(), &rep_arena)
+        .unwrap();
+    let stored_arena_fee: f64 = db
+        .query_row(
+            "SELECT fee_bps FROM factor_evals WHERE id=?",
+            [arena_eval_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(stored_arena_fee, 12.5);
+    assert_eq!(
+        FactorEvalSummary::from_report(arena_eval_id, &rep_arena, "2025-01-02T00:00:00Z".into())
+            .fee_bps,
+        12.5
+    );
+
+    // Save net-of-fee report (top5_ann_excess_5d = 0.08, turnover = 0.5):
+    // Under 0 bps study (default 35 bps round-trip), 5d net = 0.08 - 0.5*(242/5)*0.0035 = -0.0047 < 0.05 (rejected).
+    // Under 15 bps study (effective default 0 bps), 5d net = 0.08 >= 0.05 (accepted, no double counting).
+    // With explicit round_trip_cost_bps = 15.0 on 15 bps study: 0.08 - 0.5*(242/5)*0.0015 = 0.0437 < 0.05 (rejected).
+    let mut rep15 = report(&factor, "all-stock");
+    rep15.eval_config_hash = "hash_study_15".into();
+    rep15.config.fee_bps = 15.0;
+    rep15.research = Some(ResearchMetrics {
+        top5_ann_excess_5d: Some(0.08),
+        top5_one_sided_turnover_5d: Some(0.5),
+        ..Default::default()
+    });
+    let (_, eval15_id) = s
+        .save_factor_eval_in_study(study_fee.id, Some(1), &factor.id.to_string(), &rep15)
+        .unwrap();
+    let stored_15: f64 = db
+        .query_row(
+            "SELECT fee_bps FROM factor_evals WHERE id=?",
+            [eval15_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(stored_15, 15.0);
+
+    let mut rep0 = rep15.clone();
+    rep0.eval_config_hash = "hash_study_0".into();
+    rep0.config.fee_bps = 0.0;
+    s.save_factor_eval_in_study(study_zero.id, Some(1), &factor.id.to_string(), &rep0)
+        .unwrap();
+
+    let spec_default = FactorSetFilterSpec {
+        min_net_top5_excess_5d: Some(0.05),
+        ..Default::default()
+    };
+    let preview_zero = s
+        .preview_study_factor_set(Some(&study_zero.id.to_string()), &spec_default)
+        .unwrap();
+    assert_eq!(preview_zero.selected_count, 0);
+    let preview_15 = s
+        .preview_study_factor_set(Some(&study_fee.id.to_string()), &spec_default)
+        .unwrap();
+    assert_eq!(preview_15.selected_count, 1);
+
+    let spec_extra_stress = FactorSetFilterSpec {
+        min_net_top5_excess_5d: Some(0.05),
+        round_trip_cost_bps: Some(15.0),
+        ..Default::default()
+    };
+    let preview_15_stress = s
+        .preview_study_factor_set(Some(&study_fee.id.to_string()), &spec_extra_stress)
+        .unwrap();
+    assert_eq!(preview_15_stress.selected_count, 0);
+
+    // Advance study_fee to holdout segment and verify check_holdout_eval_contract rejects fee_bps drift.
+    s.advance_study(&study_fee.id.to_string()).unwrap();
+    let mut holdout_bad = rep15.clone();
+    holdout_bad.eval_config_hash = "hash_holdout_bad".into();
+    holdout_bad.config.start_date = "2025-01-03".parse().unwrap();
+    holdout_bad.config.end_date = "2025-01-03".parse().unwrap();
+    holdout_bad.config.fee_bps = 0.0;
+    let err = s
+        .save_factor_eval_in_study(study_fee.id, Some(2), &factor.id.to_string(), &holdout_bad)
+        .unwrap_err();
+    assert!(
+        matches!(err, FactorServiceError::StudyBoundaryViolation(ref msg) if msg.contains("fee_bps")),
+        "expected holdout fee_bps boundary violation, got {err:?}"
+    );
+    let mut holdout_ok = holdout_bad;
+    holdout_ok.eval_config_hash = "hash_holdout_ok".into();
+    holdout_ok.config.fee_bps = 15.0;
+    let (_, hid) = s
+        .save_factor_eval_in_study(study_fee.id, Some(2), &factor.id.to_string(), &holdout_ok)
+        .unwrap();
+    let stored_holdout_fee: f64 = db
+        .query_row("SELECT fee_bps FROM factor_evals WHERE id=?", [hid], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(stored_holdout_fee, 15.0);
+}
+
+#[test]
+fn upgraded_nonzero_fee_study_detects_stale_zero_fee_for_seed_and_excludes_from_static_factor_set()
+{
+    let f = Fixture::new();
+    let s = &f.store;
+    let study_fee = s
+        .create_study(CreateStudyInput {
+            market: "cn_a",
+            bar_interval: "1d",
+            fee_bps: 15.0,
+            name: "upgraded_fee_15",
+            description: "",
+            universe: "all-stock",
+            benchmark: "000300.SH",
+            min_list_days: 0,
+            neutralize: "sector",
+            exec_price: "open",
+            segments: &[StudySegmentInput {
+                name: "Train".into(),
+                start_date: "2025-01-02".into(),
+                end_date: Some("2025-01-02".into()),
+            }],
+            phases: &[
+                StudyPhaseBinding {
+                    phase_kind: PhaseKind::FactorScreening,
+                    segment_seq: 1,
+                },
+                StudyPhaseBinding {
+                    phase_kind: PhaseKind::FactorCombine,
+                    segment_seq: 1,
+                },
+            ],
+            ignore_discovery_watermark: true,
+            holdout_policy: HoldoutCombinePolicy::default(),
+            set_default: false,
+        })
+        .unwrap();
+    let study_zero = s
+        .create_study(CreateStudyInput {
+            market: "cn_a",
+            bar_interval: "1d",
+            fee_bps: 0.0,
+            name: "legacy_fee_0",
+            description: "",
+            universe: "all-stock",
+            benchmark: "000300.SH",
+            min_list_days: 0,
+            neutralize: "sector",
+            exec_price: "open",
+            segments: &[StudySegmentInput {
+                name: "Train".into(),
+                start_date: "2025-01-02".into(),
+                end_date: Some("2025-01-02".into()),
+            }],
+            phases: &[
+                StudyPhaseBinding {
+                    phase_kind: PhaseKind::FactorScreening,
+                    segment_seq: 1,
+                },
+                StudyPhaseBinding {
+                    phase_kind: PhaseKind::FactorCombine,
+                    segment_seq: 1,
+                },
+            ],
+            ignore_discovery_watermark: true,
+            holdout_policy: HoldoutCombinePolicy::default(),
+            set_default: false,
+        })
+        .unwrap();
+
+    let mk_factor = |name: &'static str, expr_toml: &'static str| {
+        s.test_create_factor(CreateFactorInput {
+            name: Some(name),
+            description: None,
+            expr_toml,
+            source: FactorSource::Manual,
+            source_model: None,
+            parents: &[],
+        })
+        .unwrap()
+    };
+    let f1 = mk_factor("stale_gross_f1", "[steps]\noutput='close'");
+    let f2 = mk_factor("stale_gross_f2", "[steps]\noutput='open'");
+
+    // Simulate pre-upgrade state: study_fee has fee_bps=15.0, but segment 1 still points to legacy
+    // fee_bps=0.0 evals with positive gross 5d excess (+6.71%).
+    let mut legacy_f1 = report(&f1, "all-stock");
+    legacy_f1.eval_config_hash = "legacy_zero_f1".into();
+    legacy_f1.config.fee_bps = 0.0;
+    legacy_f1.portfolio.ir = Some(1.8);
+    legacy_f1.research = Some(ResearchMetrics {
+        top5_ann_excess_5d: Some(0.0671),
+        top5_one_sided_turnover_5d: Some(0.618),
+        ..Default::default()
+    });
+    let mut legacy_f2 = report(&f2, "all-stock");
+    legacy_f2.eval_config_hash = "legacy_zero_f2".into();
+    legacy_f2.config.fee_bps = 0.0;
+    legacy_f2.portfolio.ir = Some(1.2);
+    legacy_f2.research = Some(ResearchMetrics {
+        top5_ann_excess_5d: Some(0.0900),
+        top5_one_sided_turnover_5d: Some(0.300),
+        ..Default::default()
+    });
+    s.save_factor_eval_in_study(study_fee.id, Some(1), &f1.id.to_string(), &legacy_f1)
+        .unwrap();
+    s.save_factor_eval_in_study(study_fee.id, Some(1), &f2.id.to_string(), &legacy_f2)
+        .unwrap();
+    s.save_factor_eval_in_study(study_zero.id, Some(1), &f1.id.to_string(), &legacy_f1)
+        .unwrap();
+    s.save_factor_eval_in_study(study_zero.id, Some(1), &f2.id.to_string(), &legacy_f2)
+        .unwrap();
+
+    // 1. Legacy 0 bps study sees 0 pending sync candidates (100% backward compatible),
+    // while upgraded 15 bps study detects BOTH stale 0.0 bps factors as pending sync!
+    assert_eq!(
+        s.get_study_detail("legacy_fee_0")
+            .unwrap()
+            .pending_sync_count,
+        0
+    );
+    assert_eq!(
+        s.get_study_detail("upgraded_fee_15")
+            .unwrap()
+            .pending_sync_count,
+        2
+    );
+
+    // 2. Before re-evaluation at 15 bps, static preview/build and single-factor benchmark MUST NOT
+    // treat stale fee_bps=0.0 gross (+6.71%) as 15 bps net excess.
+    let spec_ge_zero = FactorSetFilterSpec {
+        min_net_top5_excess_5d: Some(0.0),
+        ..Default::default()
+    };
+    let stale_preview = s
+        .preview_study_factor_set(Some(&study_fee.id.to_string()), &spec_ge_zero)
+        .unwrap();
+    assert_eq!(stale_preview.selected_count, 0);
+    let stale_create = s.create_study_factor_set(
+        Some(&study_fee.id.to_string()),
+        &CreateStudyFactorSetInput {
+            name: "stale_reject".into(),
+            description: None,
+            tags: vec![],
+            source_kind: FactorSetSourceKind::Derived,
+            source_model_id: None,
+            spec: spec_ge_zero.clone(),
+            factor_ids: None,
+        },
+    );
+    assert!(
+        stale_create.is_err(),
+        "static factor set must not admit stale 0.0 bps factors under 15 bps study"
+    );
+    assert!(
+        s.study_single_factor_benchmark(study_fee.id, Some(1))
+            .unwrap()
+            .is_none()
+    );
+
+    // 3. Re-evaluate both factors at 15.0 bps: f1 drops to real net -2.2335% (rejected),
+    // f2 stays net +4.50% (admitted).
+    let mut net_f1 = legacy_f1.clone();
+    net_f1.eval_config_hash = "fee15_f1".into();
+    net_f1.config.fee_bps = 15.0;
+    net_f1.research = Some(ResearchMetrics {
+        top5_ann_excess_5d: Some(-0.022335),
+        top5_one_sided_turnover_5d: Some(0.618),
+        ..Default::default()
+    });
+    let mut net_f2 = legacy_f2.clone();
+    net_f2.eval_config_hash = "fee15_f2".into();
+    net_f2.config.fee_bps = 15.0;
+    net_f2.research = Some(ResearchMetrics {
+        top5_ann_excess_5d: Some(0.045),
+        top5_one_sided_turnover_5d: Some(0.300),
+        ..Default::default()
+    });
+    s.save_factor_eval_in_study(study_fee.id, Some(1), &f1.id.to_string(), &net_f1)
+        .unwrap();
+    s.save_factor_eval_in_study(study_fee.id, Some(1), &f2.id.to_string(), &net_f2)
+        .unwrap();
+
+    assert_eq!(
+        s.get_study_detail("upgraded_fee_15")
+            .unwrap()
+            .pending_sync_count,
+        0
+    );
+    let fresh_preview = s
+        .preview_study_factor_set(Some(&study_fee.id.to_string()), &spec_ge_zero)
+        .unwrap();
+    assert_eq!(fresh_preview.selected_count, 1);
+    assert_eq!(fresh_preview.items[0].factor_id, f2.id);
+    let created = s
+        .create_study_factor_set(
+            Some(&study_fee.id.to_string()),
+            &CreateStudyFactorSetInput {
+                name: "fresh_fee15_set".into(),
+                description: None,
+                tags: vec![],
+                source_kind: FactorSetSourceKind::Derived,
+                source_model_id: None,
+                spec: spec_ge_zero,
+                factor_ids: None,
+            },
+        )
+        .unwrap();
+    assert_eq!(created.factor_ids, vec![f2.id]);
+    assert!(
+        s.study_single_factor_benchmark(study_fee.id, Some(1))
+            .unwrap()
+            .is_some()
+    );
+}
+
+#[test]
+fn three_way_factor_list_net_top5_excess_sort_and_pagination_match_preview_by_eval_fee_bps() {
+    let f = Fixture::new();
+    let s = &f.store;
+    let mk_study = |name: &'static str, fee_bps: f64| {
+        s.create_study(CreateStudyInput {
+            market: "cn_a",
+            bar_interval: "1d",
+            fee_bps,
+            name,
+            description: "",
+            universe: "all-stock",
+            benchmark: "000300.SH",
+            min_list_days: 0,
+            neutralize: "sector",
+            exec_price: "open",
+            segments: &[StudySegmentInput {
+                name: "Train".into(),
+                start_date: "2025-01-02".into(),
+                end_date: Some("2025-01-02".into()),
+            }],
+            phases: &[
+                StudyPhaseBinding {
+                    phase_kind: PhaseKind::FactorScreening,
+                    segment_seq: 1,
+                },
+                StudyPhaseBinding {
+                    phase_kind: PhaseKind::FactorCombine,
+                    segment_seq: 1,
+                },
+            ],
+            ignore_discovery_watermark: true,
+            holdout_policy: HoldoutCombinePolicy::default(),
+            set_default: false,
+        })
+        .unwrap()
+    };
+    let study_15 = mk_study("sort_study_15", 15.0);
+    let study_0 = mk_study("sort_study_0", 0.0);
+    let arena_15 = s
+        .create_mining_arena(CreateMiningArenaInput {
+            market: "cn_a",
+            bar_interval: "1d",
+            fee_bps: 15.0,
+            name: "sort_arena_15",
+            description: "",
+            start_date: "2025-01-02",
+            end_date: "2025-01-02",
+            universe: "all-stock",
+            benchmark: "000300.SH",
+            neutralize: "market",
+            exec_price: "open",
+            min_list_days: 60,
+            ..Default::default()
+        })
+        .unwrap();
+    let arena_0 = s
+        .create_mining_arena(CreateMiningArenaInput {
+            market: "cn_a",
+            bar_interval: "1d",
+            fee_bps: 0.0,
+            name: "sort_arena_0",
+            description: "",
+            start_date: "2025-01-02",
+            end_date: "2025-01-02",
+            universe: "all-stock",
+            benchmark: "000300.SH",
+            neutralize: "market",
+            exec_price: "open",
+            min_list_days: 60,
+            ..Default::default()
+        })
+        .unwrap();
+
+    let mk_factor = |name: &'static str, expr_toml: &'static str| {
+        s.test_create_factor(CreateFactorInput {
+            name: Some(name),
+            description: None,
+            expr_toml,
+            source: FactorSource::Manual,
+            source_model: None,
+            parents: &[],
+        })
+        .unwrap()
+    };
+    // 15 bps pair (QA exact reproduction: double-deducting 35 bps would invert [f1, f2] to [f2, f1]).
+    let f1 = mk_factor("fee15_high_to", "[steps]\noutput='close'");
+    let f2 = mk_factor("fee15_low_to", "[steps]\noutput='open'");
+    let mut r1 = report(&f1, "all-stock");
+    r1.eval_config_hash = "sort_h_15_1".into();
+    r1.config.fee_bps = 15.0;
+    r1.research = Some(ResearchMetrics {
+        top5_ann_excess_5d: Some(-0.022335),
+        top5_one_sided_turnover_5d: Some(0.618),
+        top5_ann_excess_10d: Some(-0.015),
+        top5_one_sided_turnover_10d: Some(0.80),
+        ..Default::default()
+    });
+    let mut r2 = report(&f2, "all-stock");
+    r2.eval_config_hash = "sort_h_15_2".into();
+    r2.config.fee_bps = 15.0;
+    r2.research = Some(ResearchMetrics {
+        top5_ann_excess_5d: Some(-0.074353),
+        top5_one_sided_turnover_5d: Some(0.007),
+        top5_ann_excess_10d: Some(-0.065),
+        top5_one_sided_turnover_10d: Some(0.01),
+        ..Default::default()
+    });
+    let attach_arena =
+        |arena_id: i64, fac: &FactorRecord, rep: &qsuite_factor_types::eval::FactorEvalReport| {
+            s.write_tx(|tx| {
+                let (_, eval_id) = FactorService::save_factor_eval_in_arena_in(
+                    tx,
+                    arena_id,
+                    &fac.id.to_string(),
+                    rep,
+                )?;
+                FactorService::upsert_mining_arena_factor_in(
+                    tx,
+                    arena_id,
+                    fac.id,
+                    eval_id,
+                    MiningArenaFactorStatus::Accepted,
+                    None,
+                    MiningArenaFactorOrigin::Llm,
+                )
+            })
+            .unwrap();
+        };
+    s.save_factor_eval_in_study(study_15.id, Some(1), &f1.id.to_string(), &r1)
+        .unwrap();
+    s.save_factor_eval_in_study(study_15.id, Some(1), &f2.id.to_string(), &r2)
+        .unwrap();
+    attach_arena(arena_15.id, &f1, &r1);
+    attach_arena(arena_15.id, &f2, &r2);
+
+    for (sort_field, priority) in [
+        (
+            FactorSortField::NetTop5Excess5d,
+            FactorSetPriority::NetTop5Excess5d,
+        ),
+        (
+            FactorSortField::NetTop5Excess10d,
+            FactorSetPriority::NetTop5Excess10d,
+        ),
+    ] {
+        let preview_ids: Vec<i64> = s
+            .preview_study_factor_set(
+                Some(&study_15.id.to_string()),
+                &FactorSetFilterSpec {
+                    sort_by: priority,
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .items
+            .into_iter()
+            .map(|i| i.factor_id)
+            .collect();
+        assert_eq!(preview_ids, vec![f1.id, f2.id]);
+
+        // Study list (full + pagination)
+        let study_full: Vec<i64> = s
+            .list_factors_page(&ListFactorsQuery {
+                study_id: Some(study_15.id),
+                sort: sort_field,
+                order: Some(FactorSortOrder::Desc),
+                limit: 10,
+                offset: 0,
+                ..Default::default()
+            })
+            .unwrap()
+            .items
+            .into_iter()
+            .map(|i| i.factor.id)
+            .collect();
+        let study_p0: Vec<i64> = s
+            .list_factors_page(&ListFactorsQuery {
+                study_id: Some(study_15.id),
+                sort: sort_field,
+                order: Some(FactorSortOrder::Desc),
+                limit: 1,
+                offset: 0,
+                ..Default::default()
+            })
+            .unwrap()
+            .items
+            .into_iter()
+            .map(|i| i.factor.id)
+            .collect();
+        let study_p1: Vec<i64> = s
+            .list_factors_page(&ListFactorsQuery {
+                study_id: Some(study_15.id),
+                sort: sort_field,
+                order: Some(FactorSortOrder::Desc),
+                limit: 1,
+                offset: 1,
+                ..Default::default()
+            })
+            .unwrap()
+            .items
+            .into_iter()
+            .map(|i| i.factor.id)
+            .collect();
+        assert_eq!(study_full, preview_ids);
+        assert_eq!(study_p0, vec![f1.id]);
+        assert_eq!(study_p1, vec![f2.id]);
+
+        // Global list (full + pagination)
+        let global_full: Vec<i64> = s
+            .list_global_factors_page(&ListFactorsQuery {
+                arena_id: Some(arena_15.id),
+                sort: sort_field,
+                order: Some(FactorSortOrder::Desc),
+                limit: 10,
+                offset: 0,
+                ..Default::default()
+            })
+            .unwrap()
+            .items
+            .into_iter()
+            .map(|i| i.factor.id)
+            .collect();
+        let global_p0: Vec<i64> = s
+            .list_global_factors_page(&ListFactorsQuery {
+                arena_id: Some(arena_15.id),
+                sort: sort_field,
+                order: Some(FactorSortOrder::Desc),
+                limit: 1,
+                offset: 0,
+                ..Default::default()
+            })
+            .unwrap()
+            .items
+            .into_iter()
+            .map(|i| i.factor.id)
+            .collect();
+        let global_p1: Vec<i64> = s
+            .list_global_factors_page(&ListFactorsQuery {
+                arena_id: Some(arena_15.id),
+                sort: sort_field,
+                order: Some(FactorSortOrder::Desc),
+                limit: 1,
+                offset: 1,
+                ..Default::default()
+            })
+            .unwrap()
+            .items
+            .into_iter()
+            .map(|i| i.factor.id)
+            .collect();
+        assert_eq!(global_full, preview_ids);
+        assert_eq!(global_p0, vec![f1.id]);
+        assert_eq!(global_p1, vec![f2.id]);
+
+        // Arena list (full + pagination)
+        let arena_full: Vec<i64> = s
+            .list_mining_arena_factors(
+                &arena_15.id.to_string(),
+                &ListMiningArenaFactorsQuery {
+                    sort: sort_field,
+                    order: Some(FactorSortOrder::Desc),
+                    limit: 10,
+                    offset: 0,
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .items
+            .into_iter()
+            .map(|i| i.factor_id)
+            .collect();
+        let arena_p0: Vec<i64> = s
+            .list_mining_arena_factors(
+                &arena_15.id.to_string(),
+                &ListMiningArenaFactorsQuery {
+                    sort: sort_field,
+                    order: Some(FactorSortOrder::Desc),
+                    limit: 1,
+                    offset: 0,
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .items
+            .into_iter()
+            .map(|i| i.factor_id)
+            .collect();
+        let arena_p1: Vec<i64> = s
+            .list_mining_arena_factors(
+                &arena_15.id.to_string(),
+                &ListMiningArenaFactorsQuery {
+                    sort: sort_field,
+                    order: Some(FactorSortOrder::Desc),
+                    limit: 1,
+                    offset: 1,
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .items
+            .into_iter()
+            .map(|i| i.factor_id)
+            .collect();
+        assert_eq!(arena_full, preview_ids);
+        assert_eq!(arena_p0, vec![f1.id]);
+        assert_eq!(arena_p1, vec![f2.id]);
+    }
+
+    // Explicit extra incremental cost on 15 bps preview flips [f1, f2] -> [f2, f1].
+    let stress_ids: Vec<i64> = s
+        .preview_study_factor_set(
+            Some(&study_15.id.to_string()),
+            &FactorSetFilterSpec {
+                sort_by: FactorSetPriority::NetTop5Excess5d,
+                round_trip_cost_bps: Some(35.0),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .items
+        .into_iter()
+        .map(|i| i.factor_id)
+        .collect();
+    assert_eq!(stress_ids, vec![f2.id, f1.id]);
+
+    // 0 bps legacy default 35 bps control: f3 (gross 0.20, to 0.90 => net 0.04754) vs
+    // f4 (gross 0.12, to 0.10 => net 0.10306) must rank [f4, f3] everywhere.
+    let f3 = mk_factor("fee0_high_to", "[steps]\noutput='high'");
+    let f4 = mk_factor("fee0_low_to", "[steps]\noutput='low'");
+    let mut r3 = report(&f3, "all-stock");
+    r3.eval_config_hash = "sort_h_0_3".into();
+    r3.config.fee_bps = 0.0;
+    r3.research = Some(ResearchMetrics {
+        top5_ann_excess_5d: Some(0.20),
+        top5_one_sided_turnover_5d: Some(0.90),
+        top5_ann_excess_10d: Some(0.15),
+        top5_one_sided_turnover_10d: Some(0.95),
+        ..Default::default()
+    });
+    let mut r4 = report(&f4, "all-stock");
+    r4.eval_config_hash = "sort_h_0_4".into();
+    r4.config.fee_bps = 0.0;
+    r4.research = Some(ResearchMetrics {
+        top5_ann_excess_5d: Some(0.12),
+        top5_one_sided_turnover_5d: Some(0.10),
+        top5_ann_excess_10d: Some(0.12),
+        top5_one_sided_turnover_10d: Some(0.10),
+        ..Default::default()
+    });
+    s.save_factor_eval_in_study(study_0.id, Some(1), &f3.id.to_string(), &r3)
+        .unwrap();
+    s.save_factor_eval_in_study(study_0.id, Some(1), &f4.id.to_string(), &r4)
+        .unwrap();
+    attach_arena(arena_0.id, &f3, &r3);
+    attach_arena(arena_0.id, &f4, &r4);
+
+    for (sort_field, priority) in [
+        (
+            FactorSortField::NetTop5Excess5d,
+            FactorSetPriority::NetTop5Excess5d,
+        ),
+        (
+            FactorSortField::NetTop5Excess10d,
+            FactorSetPriority::NetTop5Excess10d,
+        ),
+    ] {
+        let preview0: Vec<i64> = s
+            .preview_study_factor_set(
+                Some(&study_0.id.to_string()),
+                &FactorSetFilterSpec {
+                    sort_by: priority,
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .items
+            .into_iter()
+            .map(|i| i.factor_id)
+            .collect();
+        let study0_ids: Vec<i64> = s
+            .list_factors_page(&ListFactorsQuery {
+                study_id: Some(study_0.id),
+                sort: sort_field,
+                order: Some(FactorSortOrder::Desc),
+                limit: 10,
+                ..Default::default()
+            })
+            .unwrap()
+            .items
+            .into_iter()
+            .map(|i| i.factor.id)
+            .collect();
+        let global0_ids: Vec<i64> = s
+            .list_global_factors_page(&ListFactorsQuery {
+                arena_id: Some(arena_0.id),
+                sort: sort_field,
+                order: Some(FactorSortOrder::Desc),
+                limit: 10,
+                ..Default::default()
+            })
+            .unwrap()
+            .items
+            .into_iter()
+            .map(|i| i.factor.id)
+            .collect();
+        let arena0_ids: Vec<i64> = s
+            .list_mining_arena_factors(
+                &arena_0.id.to_string(),
+                &ListMiningArenaFactorsQuery {
+                    sort: sort_field,
+                    order: Some(FactorSortOrder::Desc),
+                    limit: 10,
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .items
+            .into_iter()
+            .map(|i| i.factor_id)
+            .collect();
+        assert_eq!(preview0, vec![f4.id, f3.id]);
+        assert_eq!(study0_ids, vec![f4.id, f3.id]);
+        assert_eq!(global0_ids, vec![f4.id, f3.id]);
+        assert_eq!(arena0_ids, vec![f4.id, f3.id]);
+    }
+
+    // Mixed 0 bps + 15 bps global list: add f5 (15 bps, net +0.06, high turnover 0.90).
+    // Expected 5d order: f4 (0 bps net +0.10306) > f5 (15 bps net +0.06) > f3 (0 bps net +0.04754) > f1 (-0.022335) > f2 (-0.074353).
+    let f5 = mk_factor("fee15_mid_pos", "[steps]\noutput='volume'");
+    let mut r5 = report(&f5, "all-stock");
+    r5.eval_config_hash = "sort_h_15_5".into();
+    r5.config.fee_bps = 15.0;
+    r5.research = Some(ResearchMetrics {
+        top5_ann_excess_5d: Some(0.06),
+        top5_one_sided_turnover_5d: Some(0.90),
+        ..Default::default()
+    });
+    attach_arena(arena_15.id, &f5, &r5);
+
+    let mixed_all: Vec<i64> = s
+        .list_global_factors_page(&ListFactorsQuery {
+            sort: FactorSortField::NetTop5Excess5d,
+            order: Some(FactorSortOrder::Desc),
+            limit: 10,
+            offset: 0,
+            ..Default::default()
+        })
+        .unwrap()
+        .items
+        .into_iter()
+        .map(|i| i.factor.id)
+        .collect();
+    assert_eq!(mixed_all, vec![f4.id, f5.id, f3.id, f1.id, f2.id]);
+    let mixed_p0: Vec<i64> = s
+        .list_global_factors_page(&ListFactorsQuery {
+            sort: FactorSortField::NetTop5Excess5d,
+            order: Some(FactorSortOrder::Desc),
+            limit: 2,
+            offset: 0,
+            ..Default::default()
+        })
+        .unwrap()
+        .items
+        .into_iter()
+        .map(|i| i.factor.id)
+        .collect();
+    let mixed_p1: Vec<i64> = s
+        .list_global_factors_page(&ListFactorsQuery {
+            sort: FactorSortField::NetTop5Excess5d,
+            order: Some(FactorSortOrder::Desc),
+            limit: 2,
+            offset: 2,
+            ..Default::default()
+        })
+        .unwrap()
+        .items
+        .into_iter()
+        .map(|i| i.factor.id)
+        .collect();
+    let mixed_p2: Vec<i64> = s
+        .list_global_factors_page(&ListFactorsQuery {
+            sort: FactorSortField::NetTop5Excess5d,
+            order: Some(FactorSortOrder::Desc),
+            limit: 2,
+            offset: 4,
+            ..Default::default()
+        })
+        .unwrap()
+        .items
+        .into_iter()
+        .map(|i| i.factor.id)
+        .collect();
+    assert_eq!(mixed_p0, vec![f4.id, f5.id]);
+    assert_eq!(mixed_p1, vec![f3.id, f1.id]);
+    assert_eq!(mixed_p2, vec![f2.id]);
 }
