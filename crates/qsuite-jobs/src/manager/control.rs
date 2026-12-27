@@ -957,15 +957,22 @@ impl TaskManager {
         let limit = number(q, "limit", 100, 1, 500)?;
         let filter = q.get("filter");
         let db = self.db_pool().read();
-        let task = self.task(id)?;
+        let (task_kind, submitted_by): (TaskKind, Option<String>) = db
+            .query_row(
+                "SELECT kind, submitted_by FROM tasks WHERE task_id = ?1",
+                [id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?
+            .ok_or(JobsError::NotFound("task"))?;
         let auto_mining = super::tasks::is_research_owned_auto_approved_mining_task_in(
             &db,
             actor,
-            task.task_id,
-            task.kind,
-            task.submitted_by.as_deref(),
+            id,
+            task_kind,
+            submitted_by.as_deref(),
         )?;
-        if !actor.can_read_task_kind(task.kind) && !auto_mining {
+        if !actor.can_read_task_kind(task_kind) && !auto_mining {
             return Err(JobsError::NotFound("task"));
         }
         let mut stmt = db.prepare(

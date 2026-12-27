@@ -698,7 +698,17 @@ impl Tasks {
                 {
                     Ok(done.clone())
                 } else {
-                    c.get(api_path)
+                    match c.get(api_path) {
+                        Ok(detail) => Ok(detail),
+                        Err(err)
+                            if err
+                                .downcast_ref::<crate::client::HttpError>()
+                                .is_some_and(|e| e.status == 403) =>
+                        {
+                            Ok(done.clone())
+                        }
+                        Err(err) => Err(err),
+                    }
                 }
             }),
             Self::Logs {

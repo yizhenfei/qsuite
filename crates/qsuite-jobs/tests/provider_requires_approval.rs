@@ -23,6 +23,8 @@ fn make_manager(dir: &std::path::Path) -> (JobManager, i64) {
     let mut cfg = JobsConfig::new(layout);
     cfg.llm_api_keys
         .insert("deepseek".into(), "test-key".into());
+    cfg.llm_api_keys
+        .insert("cny-exempt".into(), "cny-test-key".into());
     let manager = JobManager::new(cfg).unwrap();
     let arena = manager
         .factor_service()
@@ -558,4 +560,276 @@ async fn research_task_visibility_cancel_boundaries_and_inactive_proposal_cancel
         manager.task(job_a_gated).unwrap().status,
         TaskStatus::Cancelled
     );
+}
+
+#[test]
+fn write_lock_toctou_cleared_api_key_rejects_with_400_and_zero_side_effects() {
+    let tmp = tempdir().unwrap();
+    let config_path = tmp.path().join("qsuited.toml");
+    std::fs::write(
+        &config_path,
+        "[llm.api_keys]\ndeepseek = \"initial-live-key\"\n",
+    )
+    .unwrap();
+    let mut layout = StorageLayout::new(tmp.path().join("home"), PathSource::Cli);
+    layout.config_path = Some(config_path.clone());
+    layout.ensure_dirs().unwrap();
+    let manager = JobManager::new(JobsConfig::new(layout.clone())).unwrap();
+    manager
+        .factor_service()
+        .create_mining_arena(CreateMiningArenaInput {
+            market: "cn_a",
+            bar_interval: "1d",
+            fee_bps: 0.0,
+            name: "race_arena",
+            description: "race test arena",
+            universe: "all-stock",
+            benchmark: "000300.SH",
+            min_list_days: 60,
+            neutralize: "industry",
+            exec_price: "open",
+            start_date: "2018-01-01",
+            end_date: "2023-12-31",
+            ..Default::default()
+        })
+        .unwrap();
+
+    // Mark deepseek as requires_approval=false so propose triggers immediate auto-launch.
+    let mut ds = manager.store().get_provider("deepseek").unwrap().input;
+    ds.requires_approval = Some(false);
+    manager.update_provider("deepseek", &ds).unwrap();
+    let deepseek_model_id = manager
+        .store()
+        .list_models()
+        .unwrap()
+        .into_iter()
+        .find(|m| m.provider_id == "deepseek")
+        .unwrap()
+        .id;
+
+    // Hold SQLite IMMEDIATE write lock on a separate connection while propose blocks waiting.
+    let mut lock_conn = Connection::open(layout.db_path()).unwrap();
+    let tx = lock_conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .unwrap();
+
+    let research_a = research_actor("pid-race");
+    let mgr_bg = manager.clone();
+    let handle = std::thread::spawn(move || {
+        mgr_bg.create_llm_mining_proposal(
+            &research_a,
+            "alice",
+            "race_arena",
+            proposal_input("toctou cleared key", Some(deepseek_model_id)),
+        )
+    });
+
+    // Wait briefly so propose is queued on the write lock, then clear the API key before releasing lock.
+    std::thread::sleep(std::time::Duration::from_millis(80));
+    std::fs::write(&config_path, "[llm.api_keys]\ndeepseek = \"\"\n").unwrap();
+    tx.commit().unwrap();
+
+    let err = handle.join().unwrap().unwrap_err();
+    assert!(
+        matches!(err, JobsError::Invalid(ref msg) if msg.contains("missing API key")),
+        "expected Invalid (400) when API key is cleared under write lock, got: {err:?}"
+    );
+    assert!(
+        manager
+            .list_llm_mining_proposals(&TaskActor::Admin, ListLlmMiningProposalsQuery::default())
+            .unwrap()
+            .is_empty(),
+        "failed auto-launch must leave zero proposal rows"
+    );
+    assert!(
+        manager
+            .store()
+            .list_jobs_filtered(
+                None,
+                qsuite_jobs::JobSortField::Id,
+                None,
+                Decimal::from(7),
+                50,
+                0
+            )
+            .unwrap()
+            .is_empty(),
+        "failed auto-launch must leave zero job rows"
+    );
+
+    // Manual approval path must also reject missing API key in write_tx and keep proposal pending.
+    ds.requires_approval = Some(true);
+    manager.update_provider("deepseek", &ds).unwrap();
+    let pending = manager
+        .create_llm_mining_proposal(
+            &research_actor("pid-race"),
+            "alice",
+            "race_arena",
+            proposal_input("manual approve missing key", Some(deepseek_model_id)),
+        )
+        .unwrap();
+    assert_eq!(pending.status, LlmMiningProposalStatus::Pending);
+    let approve_err = manager
+        .approve_llm_mining_proposal(
+            &TaskActor::Admin,
+            "admin",
+            pending.id,
+            ApproveLlmMiningProposalInput::default(),
+        )
+        .unwrap_err();
+    assert!(matches!(approve_err, JobsError::Invalid(_)));
+    assert_eq!(
+        manager
+            .get_llm_mining_proposal(&TaskActor::Admin, pending.id)
+            .unwrap()
+            .status,
+        LlmMiningProposalStatus::Pending
+    );
+
+    // Deleting a model before propose also returns Invalid (400) with zero side effects.
+    let deleted_err = manager
+        .create_llm_mining_proposal(
+            &research_actor("pid-race"),
+            "alice",
+            "race_arena",
+            proposal_input("missing model", Some(999_999)),
+        )
+        .unwrap_err();
+    assert!(matches!(deleted_err, JobsError::Invalid(_)));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_task_event_reads_do_not_deadlock_pool_and_live_daemon_finalizes_orphan_running_task()
+ {
+    let tmp = tempdir().unwrap();
+    let (manager, _arena_id) = make_manager(tmp.path());
+    let research_a = research_actor("pid-a");
+    let codex_model = create_codex_model(&manager);
+
+    let p1 = manager
+        .create_llm_mining_proposal(
+            &research_a,
+            "alice",
+            "a_2023",
+            proposal_input("concurrent events target", Some(codex_model.id)),
+        )
+        .unwrap();
+    let job_id_1 = p1.job_id.unwrap();
+
+    // 1. 32 concurrent calls to task_event_page_for (> 4 read pool connections) must never deadlock,
+    //    and a follow-up serial task_page_for must succeed immediately.
+    let mut handles = Vec::new();
+    for _ in 0..32 {
+        let mgr = manager.clone();
+        let actor = research_a.clone();
+        handles.push(tokio::task::spawn_blocking(move || {
+            mgr.task_event_page_for(&actor, job_id_1, &BTreeMap::new())
+        }));
+    }
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        for h in handles {
+            h.await.unwrap().unwrap();
+        }
+    })
+    .await
+    .expect("32 concurrent task_event_page_for calls must not deadlock read pool");
+
+    let list_after = manager
+        .task_page_for(
+            &research_a,
+            &BTreeMap::from([("kind".into(), "mining".into())]),
+        )
+        .unwrap();
+    assert_eq!(list_after.total, 1);
+
+    // 2. Start a LIVE daemon scheduler (which holds inner.scheduler lock for its entire lifetime!),
+    //    inject true orphan `running` tasks (no entry in `active`), and verify cancelling them
+    //    via BOTH unified /tasks/{id}/cancel and proposal cancel immediately converges to `cancelled`
+    //    (never stuck in `cancelling`).
+    let p2 = manager
+        .create_llm_mining_proposal(
+            &research_a,
+            "alice",
+            "a_2023",
+            proposal_input("second orphan", Some(codex_model.id)),
+        )
+        .unwrap();
+    let job_id_2 = p2.job_id.unwrap();
+    // Mark both tasks terminal before starting the daemon so the scheduler does not claim them.
+    manager
+        .db_pool()
+        .write_tx(move |tx| {
+            tx.execute(
+                "UPDATE tasks SET status = 'cancelled', finished_at = updated_at WHERE task_id IN (?1, ?2)",
+                rusqlite::params![job_id_1, job_id_2],
+            )?;
+            Ok::<_, JobsError>(())
+        })
+        .unwrap();
+
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let sched_mgr = manager.clone();
+    let sched_handle = tokio::spawn(async move { sched_mgr.run_scheduler(shutdown_rx).await });
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while !manager.is_scheduler_running() {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("daemon scheduler should start");
+
+    // Inject orphan `running` state for job_id_1 while daemon is live (not in active runner map).
+    manager
+        .db_pool()
+        .write_tx(move |tx| {
+            tx.execute(
+                "UPDATE tasks SET status = 'running', started_at = updated_at, finished_at = NULL, state_version = state_version + 1 WHERE task_id = ?1",
+                [job_id_1],
+            )?;
+            Ok::<_, JobsError>(())
+        })
+        .unwrap();
+    let view_orphan = manager.task_view_for(&research_a, job_id_1).unwrap();
+    assert_eq!(view_orphan.status, TaskStatus::Running);
+
+    let cancelled_orphan = manager
+        .task_command_for(
+            &research_a,
+            job_id_1,
+            "cancel",
+            &json!({"expected_state_version": view_orphan.state_version}),
+        )
+        .unwrap();
+    assert_eq!(
+        cancelled_orphan.status,
+        TaskStatus::Cancelled,
+        "orphan running task cancelled under live daemon must finalize to Cancelled, not stay Cancelling"
+    );
+
+    // Also verify cancel_llm_mining_proposal on orphan running job_id_2 under live daemon.
+    manager
+        .db_pool()
+        .write_tx(move |tx| {
+            tx.execute(
+                "UPDATE tasks SET status = 'running', started_at = updated_at, finished_at = NULL, state_version = state_version + 1 WHERE task_id = ?1",
+                [job_id_2],
+            )?;
+            Ok::<_, JobsError>(())
+        })
+        .unwrap();
+    let cancelled_p2 = manager
+        .cancel_llm_mining_proposal(&research_a, p2.id)
+        .unwrap();
+    assert_eq!(cancelled_p2.status, LlmMiningProposalStatus::Cancelled);
+    assert_eq!(
+        cancelled_p2.job_progress.as_ref().map(|p| p.job_status),
+        Some(JobStatus::Cancelled)
+    );
+    assert_eq!(
+        manager.task(job_id_2).unwrap().status,
+        TaskStatus::Cancelled
+    );
+
+    let _ = shutdown_tx.send(true);
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), sched_handle).await;
 }

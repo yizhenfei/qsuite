@@ -47,7 +47,10 @@ async fn llm_proposals_http_rbac_matrix_and_sanitization() {
     let tmp = tempdir().unwrap();
     let layout = StorageLayout::new(tmp.path().join("home"), PathSource::Cli);
     layout.ensure_dirs().unwrap();
-    let manager = JobManager::new(JobsConfig::new(layout)).unwrap();
+    let mut cfg = JobsConfig::new(layout);
+    cfg.llm_api_keys
+        .insert("deepseek".into(), "test-key".into());
+    let manager = JobManager::new(cfg).unwrap();
     manager
         .factor_service()
         .create_mining_arena(CreateMiningArenaInput {

@@ -654,9 +654,11 @@ fn synthesize_targeted_mine_config(
 }
 
 struct LaunchProposalCtx<'a> {
+    manager: &'a JobManager,
     fallback_usd_to_cny: Decimal,
     arena: &'a qsuite_factor_service::MiningArenaRecord,
     model: &'a crate::LlmModelRecord,
+    provider: &'a crate::LlmProviderRecord,
     row: &'a StoredProposalRow,
     approve: &'a ApproveLlmMiningProposalInput,
     reviewer_subject: &'a str,
@@ -667,6 +669,8 @@ fn launch_proposal_in(
     tx: &rusqlite::Transaction<'_>,
     ctx: LaunchProposalCtx<'_>,
 ) -> Result<LlmMiningProposalRecord> {
+    ctx.manager
+        .ensure_provider_credentials_ready(ctx.provider)?;
     let defaults = Store::mining_defaults_in(tx)?;
     let usd_to_cny = Store::effective_usd_to_cny_in(tx, ctx.fallback_usd_to_cny);
     let (snapshot, effort, effective_max_candidates) = synthesize_targeted_mine_config(
@@ -794,6 +798,7 @@ impl JobManager {
         } else {
             Some(serde_json::to_string(&preferred_groups)?)
         };
+        let manager_tx = self.clone();
         let fallback_usd_to_cny = self.inner.cfg.usd_to_cny;
         let submitted_by = actor.submitted_by().map(str::to_owned);
         let subject = subject.trim().to_owned();
@@ -807,20 +812,28 @@ impl JobManager {
                 )));
             }
             let resolved_model = match input.requested_model_id {
-                Some(model_id) => Some(Store::find_model_in(tx, model_id)?),
+                Some(model_id) => Some(Store::find_model_in(tx, model_id).map_err(|err| {
+                    match err {
+                        JobsError::NotFound(_) => {
+                            JobsError::Invalid(format!("LLM model #{model_id} does not exist"))
+                        }
+                        other => other,
+                    }
+                })?),
                 None => Store::find_default_model_in(tx).ok(),
             };
-            let auto_approve_provider = match &resolved_model {
-                Some(model) => {
-                    let provider = Store::find_provider_in(tx, &model.provider_id)?;
-                    if provider.requires_approval == Some(false) {
-                        Some(provider.id.clone())
-                    } else {
-                        None
-                    }
-                }
+            let resolved_provider = match &resolved_model {
+                Some(model) => Some(Store::find_provider_in(tx, &model.provider_id)?),
                 None => None,
             };
+            let auto_approve = resolved_provider
+                .as_ref()
+                .is_some_and(|p| p.requires_approval == Some(false));
+            if auto_approve
+                && let Some(provider) = resolved_provider.as_ref()
+            {
+                manager_tx.ensure_provider_credentials_ready(provider)?;
+            }
             let stamp = timestamp(Utc::now());
             tx.execute(
                 "INSERT INTO llm_mining_proposals(
@@ -851,17 +864,22 @@ impl JobManager {
             )?;
             let id = tx.last_insert_rowid();
             let row = load_proposal_in(tx, id)?;
-            if let (Some(model), Some(provider_id)) =
-                (resolved_model.as_ref(), auto_approve_provider.as_deref())
+            if auto_approve
+                && let (Some(model), Some(provider)) =
+                    (resolved_model.as_ref(), resolved_provider.as_ref())
             {
-                let note =
-                    format!("auto-approved (provider {provider_id} requires_approval=false)");
+                let note = format!(
+                    "auto-approved (provider {} requires_approval=false)",
+                    provider.id
+                );
                 let approved = launch_proposal_in(
                     tx,
                     LaunchProposalCtx {
+                        manager: &manager_tx,
                         fallback_usd_to_cny,
                         arena: &arena,
                         model,
+                        provider,
                         row: &row,
                         approve: &ApproveLlmMiningProposalInput::default(),
                         reviewer_subject: "auto",
@@ -1085,6 +1103,7 @@ impl JobManager {
                 "max_total_output_tokens must be >= 1".into(),
             ));
         }
+        let manager_tx = self.clone();
         let fallback_usd_to_cny = self.inner.cfg.usd_to_cny;
         let reviewer = reviewer_subject.trim().to_owned();
         let review_note = clean_opt_text(input.review_note.as_deref());
@@ -1107,15 +1126,23 @@ impl JobManager {
                 )));
             }
             let model = match input.model_id.or(row.record.requested_model_id) {
-                Some(model_id) => Store::find_model_in(tx, model_id)?,
+                Some(model_id) => Store::find_model_in(tx, model_id).map_err(|err| match err {
+                    JobsError::NotFound(_) => {
+                        JobsError::Invalid(format!("LLM model #{model_id} does not exist"))
+                    }
+                    other => other,
+                })?,
                 None => Store::find_default_model_in(tx)?,
             };
+            let provider = Store::find_provider_in(tx, &model.provider_id)?;
             launch_proposal_in(
                 tx,
                 LaunchProposalCtx {
+                    manager: &manager_tx,
                     fallback_usd_to_cny,
                     arena: &arena,
                     model: &model,
+                    provider: &provider,
                     row: &row,
                     approve: &input,
                     reviewer_subject: &reviewer,

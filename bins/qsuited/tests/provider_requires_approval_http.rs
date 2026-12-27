@@ -45,7 +45,14 @@ async fn send(
 #[tokio::test]
 async fn provider_requires_approval_http_e2e_and_rbac_boundaries() {
     let tmp = tempdir().unwrap();
-    let layout = StorageLayout::new(tmp.path().join("home"), PathSource::Cli);
+    let config_path = tmp.path().join("qsuited.toml");
+    std::fs::write(
+        &config_path,
+        "[llm.api_keys]\ndeepseek = \"http-test-deepseek-key\"\n",
+    )
+    .unwrap();
+    let mut layout = StorageLayout::new(tmp.path().join("home"), PathSource::Cli);
+    layout.config_path = Some(config_path.clone());
     layout.ensure_dirs().unwrap();
     let manager = JobManager::new(JobsConfig::new(layout)).unwrap();
     let arena = manager
@@ -303,6 +310,34 @@ async fn provider_requires_approval_http_e2e_and_rbac_boundaries() {
     .await;
     assert_eq!(st, StatusCode::OK);
 
+    // 24-way concurrent GET /api/tasks/{id}/events must never deadlock read pool,
+    // and subsequent serial GET /api/tasks must succeed immediately.
+    let mut futs = Vec::new();
+    for _ in 0..24 {
+        let r = router.clone();
+        let uri = format!("/api/tasks/{auto_job_id}/events");
+        futs.push(tokio::spawn(async move {
+            send(&r, Method::GET, &uri, "research-a", None).await
+        }));
+    }
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        for f in futs {
+            let (st, _) = f.await.unwrap();
+            assert_eq!(st, StatusCode::OK);
+        }
+    })
+    .await
+    .expect("24 concurrent HTTP event reads must not time out");
+    let (st, _) = send(
+        &router,
+        Method::GET,
+        "/api/tasks?kind=mining",
+        "research-a",
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
     // Other research, readonly, gated job, and admin job are all 404 on /api/tasks/{id}
     for (token, tid) in [
         ("research-b", auto_job_id),
@@ -367,4 +402,36 @@ async fn provider_requires_approval_http_e2e_and_rbac_boundaries() {
     assert_eq!(st, StatusCode::OK);
     assert_eq!(cancelled_gated["status"], "cancelled");
     assert_eq!(cancelled_gated["job_progress"]["job_status"], "cancelled");
+
+    // Clearing API key in qsuited.toml rejects exempt propose with 400 and leaves zero proposals.
+    let (st, _) = send(
+        &router,
+        Method::PUT,
+        "/api/llm/providers/deepseek",
+        "admin-key",
+        Some(json!({
+            "id": "deepseek",
+            "name": "DeepSeek 官方",
+            "protocol": "openai_compat",
+            "endpoint": "https://api.deepseek.com/v1",
+            "sort_order": 0,
+            "requires_approval": false
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    std::fs::write(&config_path, "[llm.api_keys]\ndeepseek = \"\"\n").unwrap();
+    let (st, err_body) = send(
+        &router,
+        Method::POST,
+        "/api/mining-arenas/r2023/llm-proposals",
+        "research-a",
+        Some(json!({
+            "topic": "should fail missing key",
+            "requested_model_id": deepseek_model_id,
+            "max_candidates": 16
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{err_body}");
 }

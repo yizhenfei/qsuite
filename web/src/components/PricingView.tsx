@@ -2,7 +2,8 @@ import { Fragment, useState } from 'react';
 import type { FormEvent } from 'react';
 import { api } from '../api/client';
 import { ModelOptions, ProviderOptions, SortOrderInput, validSortOrder } from './LlmOptions';
-import type { LlmProvider, LlmProviderInput, LlmModel, PriceRates, PricingSource, SourceInput } from '../api/types';
+import { buildProviderInput } from './pricingProviderForm';
+import type { LlmProvider, LlmModel, PriceRates, PricingSource, SourceInput } from '../api/types';
 import ModelEditorModal from './ModelEditorModal';
 import {
   Dialog, Empty, ErrorText, dateLabel, describeRule, durationLabel, errorMessage,
@@ -49,13 +50,19 @@ function ProviderEditor({ initial, onClose, onSaved }: {
 
   async function save(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    const trimmedEndpoint = endpoint.trim() || (isCodexCli ? 'codex' : '');
     if (!validSortOrder(sortOrder)) return setError('排序值须为 32 位有符号整数');
-    const input: LlmProviderInput = {
-      max_concurrent_requests: Number(new FormData(event.currentTarget).get('concurrency')),
-      requires_approval: requiresApproval,
-      sort_order: Number(sortOrder), id: id.trim(), name: name.trim(), endpoint: trimmedEndpoint, protocol,
-    };
+    const input = buildProviderInput(
+      {
+        id,
+        name,
+        protocol,
+        endpoint,
+        sortOrder: Number(sortOrder),
+        maxConcurrentRequests: Number(new FormData(event.currentTarget).get('concurrency')),
+        requiresApproval,
+      },
+      initial,
+    );
     if (!input.id || !input.name) return setError('请填写供应商 ID 和名称');
     setBusy(true);
     setError(undefined);

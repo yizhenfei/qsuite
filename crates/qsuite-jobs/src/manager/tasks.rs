@@ -855,6 +855,12 @@ impl TaskExecutor for SegmentEvalExecutor {
     }
 }
 
+struct ClaimedTask {
+    task: TaskRecord,
+    send: watch::Sender<ControlSignal>,
+    rx: watch::Receiver<ControlSignal>,
+}
+
 pub(super) fn is_research_owned_auto_approved_mining_task_in(
     conn: &rusqlite::Connection,
     actor: &crate::TaskActor,
@@ -1036,16 +1042,21 @@ impl TaskManager {
     }
     pub(super) fn signal_cancel_and_finalize_inactive(&self, task: &TaskRecord) -> Result<bool> {
         self.signal(task.task_id, ControlSignal::Cancel);
-        if task.status == Cancelling
-            && !self
-                .inner
-                .active
-                .lock()
-                .unwrap()
-                .contains_key(&task.task_id)
-            && let Ok(_guard) = self.inner.scheduler.try_lock()
-        {
+        let inactive = {
+            let _claim_guard = self.inner.claim_guard.lock().unwrap();
+            task.status == Cancelling
+                && !self
+                    .inner
+                    .active
+                    .lock()
+                    .unwrap()
+                    .contains_key(&task.task_id)
+        };
+        if inactive {
             self.finish(task, TaskOutcome::Interrupted, 0)?;
+            self.inner.bt_changes.send_replace(());
+            self.inner.wake.notify_one();
+            self.inner.autoscaler.wake.notify_one();
             return Ok(true);
         }
         Ok(false)
@@ -1166,10 +1177,13 @@ impl TaskManager {
         let (task, snap) = match task.status {
             Pausing => {
                 self.signal(id, ControlSignal::Pause);
-                if !self.inner.active.lock().unwrap().contains_key(&id)
-                    && let Ok(_guard) = self.inner.scheduler.try_lock()
-                {
+                let inactive = {
+                    let _claim_guard = self.inner.claim_guard.lock().unwrap();
+                    !self.inner.active.lock().unwrap().contains_key(&id)
+                };
+                if inactive {
                     self.finish(&task, TaskOutcome::Interrupted, 0)?;
+                    self.inner.bt_changes.send_replace(());
                     let updated = self.task(id)?;
                     let snap = read(&self.db_pool().read(), &updated)?;
                     (updated, snap)
@@ -1228,16 +1242,27 @@ impl TaskManager {
             Ok(paths)
         })
     }
-    fn claim(&self) -> Result<Option<TaskRecord>> {
+    fn claim(&self) -> Result<Option<ClaimedTask>> {
+        let _claim_guard = self.inner.claim_guard.lock().unwrap();
         let runtime = self.inner.runtime.read().unwrap();
-        self.db_pool().write_tx(|tx| {
+        let claimed = self.db_pool().write_tx(|tx| {
             reconcile_seed_curation_prereqs_in(tx)?;
             let task = TaskStore::claim_next_task_in(tx, runtime.max_active_tasks, &now())?;
             if let Some(task) = &task {
                 resume_resource_waits(tx, task.task_id, task.run_epoch)?;
             }
-            Ok(task)
-        })
+            Ok::<_, JobsError>(task)
+        })?;
+        let Some(task) = claimed else {
+            return Ok(None);
+        };
+        let (send, rx) = watch::channel(ControlSignal::Run);
+        self.inner
+            .active
+            .lock()
+            .unwrap()
+            .insert(task.task_id, send.clone());
+        Ok(Some(ClaimedTask { task, send, rx }))
     }
     pub(super) fn wake_tasks(&self) -> Option<tokio::task::JoinHandle<()>> {
         self.inner.wake.notify_one();
@@ -1277,8 +1302,8 @@ impl TaskManager {
         let mut tasks = JoinSet::new();
         let result: Result<()> = 'scheduler: loop {
             while !shutting_down(&shutdown) {
-                let task = match self.blocking(|m| m.claim()).await {
-                    Ok(Some(task)) => task,
+                let ClaimedTask { task, send, rx } = match self.blocking(|m| m.claim()).await {
+                    Ok(Some(claimed)) => claimed,
                     Ok(None) => break,
                     Err(e) => {
                         tracing::error!(%e,"failed to claim task");
@@ -1289,8 +1314,6 @@ impl TaskManager {
                     }
                 };
                 let id = task.task_id;
-                let (send, rx) = watch::channel(ControlSignal::Run);
-                self.inner.active.lock().unwrap().insert(id, send.clone());
                 // Re-read status after registering signal to close claim-to-register race.
                 let post_claim_status = self
                     .blocking(move |m| Ok(m.task(id)?.status))
@@ -1321,7 +1344,6 @@ impl TaskManager {
                     let outcome = tokio::spawn(async move { ctx.execute().await })
                         .await
                         .unwrap_or_else(|e| TaskOutcome::Failed(e.to_string()));
-                    manager.inner.active.lock().unwrap().remove(&id);
                     let elapsed = start.elapsed().as_millis() as i64;
                     if let Err(e) = manager
                         .blocking(move |m| m.finish(&task, outcome, elapsed))
@@ -1329,6 +1351,7 @@ impl TaskManager {
                     {
                         tracing::error!(%e,id,"task finalization failed");
                     }
+                    manager.inner.active.lock().unwrap().remove(&id);
                     manager.inner.combine_changed.notify_waiters();
                     manager.inner.bt_changes.send_replace(());
                     manager.inner.wake.notify_one();
@@ -1594,9 +1617,11 @@ impl TaskManager {
             }
             let finalized = self
                 .blocking(move |m| {
-                    if !m.inner.active.lock().unwrap().contains_key(&id)
-                        && let Ok(_guard) = m.inner.scheduler.try_lock()
-                    {
+                    let inactive = {
+                        let _claim_guard = m.inner.claim_guard.lock().unwrap();
+                        !m.inner.active.lock().unwrap().contains_key(&id)
+                    };
+                    if inactive {
                         let row = m.task(id)?;
                         m.finish(&row, TaskOutcome::Interrupted, 0)?;
                         return Ok(true);
