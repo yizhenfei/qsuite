@@ -2930,10 +2930,9 @@ export interface GpMiningRunDetailResponse {
   live_progress?: GpLiveProgress;
 }
 
+// 因子抽屉按靶场配置评测，起止日期由靶场提供。
 export interface SubmitFactorEvalInput {
   factor: string;
-  start_date?: string;
-  end_date?: string;
 }
 
 // 单评把任务的 completed 映射为 succeeded，执行器不支持暂停。
