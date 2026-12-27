@@ -1665,6 +1665,10 @@ impl ClusterComputeBackend {
         Ok(ComputeResponse::RoundFinalized)
     }
     #[cfg(test)]
+    pub(super) fn set_test_manifest(&mut self, manifest_id: impl Into<String>) {
+        self.dispatch.manifest = Some(manifest_id.into());
+    }
+    #[cfg(test)]
     pub(super) async fn compute(
         &mut self,
         req: ComputeRequest,
@@ -3302,6 +3306,9 @@ impl ComputeBackend for ClusterComputeBackend {
         stop: &AtomicBool,
     ) -> Result<ComputeResponse, qsuite_mining::LlmError> {
         Ok(self.execute_request(req, stop)?)
+    }
+    fn manifest_id(&self) -> Option<String> {
+        self.dispatch.manifest.clone()
     }
     fn telemetry(&self) -> WorkerTelemetry {
         self.telemetry.clone()

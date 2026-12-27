@@ -144,6 +144,72 @@ impl FactorService {
             MiningAttemptRecord::read,
         )?)
     }
+    pub fn count_mining_attempts(&self, run_id: i64) -> Result<(usize, usize)> {
+        let Some(conn) = self.open_ro_if_exists()? else {
+            return Ok((0, 0));
+        };
+        let (total, accepted): (i64, i64) = conn.query_row(
+            "SELECT COUNT(*), COALESCE(SUM(CASE WHEN outcome = 'accepted' THEN 1 ELSE 0 END), 0)
+             FROM mining_attempts
+             WHERE run_id = ?1",
+            [run_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        Ok((total.max(0) as usize, accepted.max(0) as usize))
+    }
+
+    pub fn sum_mining_message_tokens(&self, run_id: i64) -> Result<(u64, u64)> {
+        let Some(conn) = self.open_ro_if_exists()? else {
+            return Ok((0, 0));
+        };
+        let (prompt, completion): (i64, i64) = conn.query_row(
+            "SELECT COALESCE(SUM(prompt_tokens), 0), COALESCE(SUM(completion_tokens), 0)
+             FROM mining_messages
+             WHERE run_id = ?1 AND role = 'assistant'",
+            [run_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        Ok((prompt.max(0) as u64, completion.max(0) as u64))
+    }
+
+    /// Counts consecutive trailing completed assistant rounds (walking backwards from `up_to_round`)
+    /// whose latest assistant message recorded a `parse_error`. Independent of feedback window size.
+    pub fn count_trailing_parse_error_rounds(
+        &self,
+        run_id: i64,
+        up_to_round: usize,
+    ) -> Result<usize> {
+        if up_to_round == 0 {
+            return Ok(0);
+        }
+        let Some(conn) = self.open_ro_if_exists()? else {
+            return Ok(0);
+        };
+        let mut stmt = conn.prepare(
+            "SELECT round_no, parse_error
+             FROM mining_messages
+             WHERE run_id = ?1 AND role = 'assistant' AND round_no > 0 AND round_no <= ?2
+             ORDER BY round_no DESC, seq DESC, id DESC",
+        )?;
+        let mut rows = stmt.query(params![run_id, up_to_round as i64])?;
+        let mut count = 0usize;
+        let mut last_seen_round: Option<i64> = None;
+        while let Some(row) = rows.next()? {
+            let round_no: i64 = row.get(0)?;
+            if last_seen_round == Some(round_no) {
+                continue;
+            }
+            last_seen_round = Some(round_no);
+            let parse_error: Option<String> = row.get(1)?;
+            if parse_error.is_some() {
+                count += 1;
+            } else {
+                break;
+            }
+        }
+        Ok(count)
+    }
+
     pub fn list_mining_attempts(&self, run_id: i64) -> Result<Vec<MiningAttemptRecord>> {
         let Some(conn) = self.open_ro_if_exists()? else {
             return Ok(Vec::new());

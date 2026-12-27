@@ -4258,7 +4258,7 @@ fn gru_mining_archives_atomically_in_shared_pool() {
     let store = FactorService::from_pool(pool.clone());
     let range = test_range(&store, "gru_range");
     let parent = create_accepted(&store, "parent", "open");
-    let mut eval = report(&parent, "stocks");
+    let mut eval = report(&parent, "000300.SH");
     eval.expr_hash = "gru-hash".into();
     let run = store
         .create_gru_mining_run(CreateGruMiningRunInput {
@@ -5211,6 +5211,7 @@ fn v18_migration_isolates_markets_and_preserves_legacy_rows() {
         interval: "1h".into(),
         instruments: vec!["BTCUSDT-PERP.BINANCE".into()],
         position_mode: qsuite_factor_types::eval::TimeSeriesPositionMode::LongShort,
+        exec_price: Some(qsuite_factor_types::eval::ExecPriceMode::Open),
         fee_bps: 5.0,
         start_time_ms: 1_704_067_200_000, // 2024-01-01T00:00:00Z
         end_time_ms: 1_706_745_600_000,   // 2024-02-01T00:00:00Z
@@ -7140,6 +7141,7 @@ fn v26_migration_and_gp_mining_store_roundtrip() {
     ev.config.start_date = "2018-01-02".parse().unwrap();
     ev.config.end_date = "2022-12-30".parse().unwrap();
     ev.config.data_latest_date = "2022-12-30".parse().unwrap();
+    ev.config.neutralize = NeutralizeMode::Sector;
     s.write_tx(|tx| {
         let (_, eval_id) = FactorService::save_factor_eval_in_arena_in(
             tx,
@@ -11156,10 +11158,11 @@ output = 'low'",
     assert_eq!(f_child.discovery_end_date.as_deref(), Some("2024-12-31"));
 
     // 4) Status update never lowers watermark.
-    let mut ev_early = report(&f_late, "000300.SH");
+    let mut ev_early = report(&f_late, "all-stock");
     ev_early.config.start_date = "2020-01-02".parse().unwrap();
     ev_early.config.end_date = "2022-12-30".parse().unwrap();
     ev_early.config.data_latest_date = "2022-12-30".parse().unwrap();
+    ev_early.config.neutralize = NeutralizeMode::Sector;
     let (_, eval_id) = s
         .save_factor_eval_in_arena(r_early.id, &f_late.id.to_string(), &ev_early)
         .unwrap();
@@ -11770,6 +11773,7 @@ fn six_facade_handles_cover_all_domain_boundaries() {
     ev.config.start_date = "2024-01-01".parse().unwrap();
     ev.config.end_date = "2024-12-31".parse().unwrap();
     ev.config.data_latest_date = "2024-12-31".parse().unwrap();
+    ev.config.neutralize = NeutralizeMode::Sector;
     let mined = arenas
         .save_mined_factor(SaveMinedFactorCmd {
             arena_id: arena.id,
@@ -12090,6 +12094,7 @@ fn facade_arenas_and_evals_contract() {
     ev.config.start_date = "2024-01-01".parse().unwrap();
     ev.config.end_date = "2024-12-31".parse().unwrap();
     ev.config.data_latest_date = "2024-12-31".parse().unwrap();
+    ev.config.neutralize = NeutralizeMode::Sector;
 
     let (mined, rej_id, matches_in, got_in, gen_in, acc_in, updated_st) = svc
         .write_tx(|tx| {
@@ -12856,6 +12861,7 @@ fn lgbm_runs_gru_and_gp_seed_error_paths() {
     ev.config.start_date = "2024-01-01".parse().unwrap();
     ev.config.end_date = "2024-12-31".parse().unwrap();
     ev.config.data_latest_date = "2024-12-31".parse().unwrap();
+    ev.config.neutralize = NeutralizeMode::Sector;
     svc.arenas()
         .save_mined_factor(SaveMinedFactorCmd {
             arena_id: arena.id,
@@ -12938,6 +12944,7 @@ fn time_series_arena_eval_and_standalone_gru_paths() {
         interval: "1h".into(),
         instruments: vec!["BTCUSDT-PERP.BINANCE".into()],
         position_mode: qsuite_factor_types::eval::TimeSeriesPositionMode::LongShort,
+        exec_price: Some(qsuite_factor_types::eval::ExecPriceMode::Open),
         fee_bps: 5.0,
         start_time_ms: 1_704_067_200_000, // 2024-01-01T00:00:00Z
         end_time_ms: 1_706_745_600_000,   // 2024-02-01T00:00:00Z
@@ -13005,9 +13012,34 @@ fn time_series_arena_eval_and_standalone_gru_paths() {
     assert!(saved.eval_id > 0);
     assert_eq!(saved.factor.status, FactorStatus::Accepted);
 
-    // Non-crypto arena, invalid epoch ms, and mismatched expr_hash errors.
+    // Non-crypto arena, invalid epoch ms, mismatched bar_interval/fee_bps/instruments, and expr_hash errors.
     assert!(matches!(
         svc.save_time_series_eval_in_arena(cn_arena.id, "ts_arena_f", &ts_report),
+        Err(FactorServiceError::InvalidInput(_))
+    ));
+    let mut bad_interval = ts_report.clone();
+    bad_interval.interval = "4h".into();
+    assert!(matches!(
+        svc.save_time_series_eval_in_arena(crypto_arena.id, "ts_arena_f", &bad_interval),
+        Err(FactorServiceError::InvalidInput(_))
+    ));
+    let mut bad_fee = ts_report.clone();
+    bad_fee.fee_bps = 10.0;
+    assert!(matches!(
+        svc.save_time_series_eval_in_arena(crypto_arena.id, "ts_arena_f", &bad_fee),
+        Err(FactorServiceError::InvalidInput(_))
+    ));
+    let mut bad_inst = ts_report.clone();
+    bad_inst.instruments = vec!["ETHUSDT-PERP.BINANCE".into()];
+    assert!(matches!(
+        svc.save_time_series_eval_in_arena(crypto_arena.id, "ts_arena_f", &bad_inst),
+        Err(FactorServiceError::InvalidInput(_))
+    ));
+    let mut bad_ms_order = ts_report.clone();
+    bad_ms_order.start_time_ms = 1_706_745_600_001;
+    bad_ms_order.end_time_ms = 1_706_745_600_000;
+    assert!(matches!(
+        svc.save_time_series_eval_in_arena(crypto_arena.id, "ts_arena_f", &bad_ms_order),
         Err(FactorServiceError::InvalidInput(_))
     ));
     let mut bad_epoch = ts_report.clone();
@@ -13022,6 +13054,104 @@ fn time_series_arena_eval_and_standalone_gru_paths() {
         svc.save_time_series_eval_in_arena(crypto_arena.id, "ts_arena_f", &bad_hash),
         Err(FactorServiceError::Storage(_))
     ));
+
+    // Cross-sectional arena contract validation: rejects any mismatch on market, dates outside
+    // [start_date, end_date], universe, benchmark, min_list_days, neutralize, or exec_price,
+    // while permitting snapped trading-day boundaries inside [start_date, end_date].
+    let cs_checked = qsuite_factor::compile_expr(
+        qsuite_core::MarketDomain::CnA,
+        "[steps]\noutput='high / low'",
+    )
+    .unwrap();
+    let cs_base = {
+        let mut r = report(
+            &FactorRecord {
+                id: 0,
+                kind: FactorKind::Expr,
+                name: None,
+                description: None,
+                expr_toml: Some(cs_checked.expr_toml.clone()),
+                expr_hash: cs_checked.expr_hash.clone(),
+                canonical_hash: Some(cs_checked.canonical_hash.clone()),
+                oriented_canonical_hash: Some(cs_checked.oriented_canonical_hash.clone()),
+                discovery_end_date: None,
+                status: FactorStatus::Draft,
+                status_note: None,
+                source: FactorSource::Llm,
+                source_model: None,
+                field_groups: vec![],
+                parent_ids: vec![],
+                created_at: String::new(),
+                updated_at: String::new(),
+            },
+            "all-stock",
+        );
+        r.config.start_date = "2024-01-02".parse().unwrap();
+        r.config.end_date = "2024-12-30".parse().unwrap();
+        r.config.data_latest_date = "2024-12-30".parse().unwrap();
+        r.config.neutralize = NeutralizeMode::Sector;
+        r
+    };
+    let save_cs = |arena_id: i64, ev: &FactorEvalReport| {
+        svc.arenas().save_mined_factor(SaveMinedFactorCmd {
+            arena_id,
+            factor: CreateFactorCmd {
+                market: qsuite_core::MarketDomain::CnA,
+                name: None,
+                description: None,
+                definition: FactorDefinition::Expr {
+                    checked: &cs_checked,
+                    parents: &[],
+                },
+                origin: FactorCreateOrigin::Mined {
+                    source: MinedFactorSource::Llm,
+                    source_model: Some("m1"),
+                    arena_id,
+                },
+                on_duplicate: DuplicatePolicy::ReuseOriented,
+            },
+            eval: EvalReportPayload::CrossSectional(ev),
+            fingerprint: None,
+            status: MiningArenaFactorStatus::Accepted,
+            status_note: None,
+        })
+    };
+    // Cross-sectional payload into crypto arena rejected.
+    assert!(matches!(
+        save_cs(crypto_arena.id, &cs_base),
+        Err(FactorServiceError::InvalidInput(_))
+    ));
+    // Every single contract field mismatch is rejected.
+    let mut bad_start = cs_base.clone();
+    bad_start.config.start_date = "2023-12-31".parse().unwrap();
+    let mut bad_end = cs_base.clone();
+    bad_end.config.end_date = "2025-01-02".parse().unwrap();
+    let mut bad_universe = cs_base.clone();
+    bad_universe.config.universe = "000300.SH".into();
+    let mut bad_benchmark = cs_base.clone();
+    bad_benchmark.config.benchmark = "000905.SH".into();
+    let mut bad_min_list = cs_base.clone();
+    bad_min_list.config.min_list_days = 30;
+    let mut bad_neutralize = cs_base.clone();
+    bad_neutralize.config.neutralize = NeutralizeMode::Market;
+    let mut bad_exec = cs_base.clone();
+    bad_exec.config.exec_price = ExecPriceMode::Vwap;
+    for bad in [
+        &bad_start,
+        &bad_end,
+        &bad_universe,
+        &bad_benchmark,
+        &bad_min_list,
+        &bad_neutralize,
+        &bad_exec,
+    ] {
+        assert!(matches!(
+            save_cs(cn_arena.id, bad),
+            Err(FactorServiceError::InvalidInput(_))
+        ));
+    }
+    // Valid trading-day window inside [2024-01-01, 2024-12-31] with exact 5 contract fields succeeds.
+    assert!(save_cs(cn_arena.id, &cs_base).is_ok());
 
     // StandaloneGru validation & collision branches in register.rs.
     let gru_cfg = qsuite_factor_types::gru::GruTrainConfig::default();

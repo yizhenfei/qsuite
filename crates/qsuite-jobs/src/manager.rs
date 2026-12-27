@@ -43,6 +43,7 @@ mod factor_evals;
 mod factor_score_exports;
 mod gp;
 mod gru;
+mod llm_proposals;
 mod study_data;
 pub use combine_runs::CombineRunListFilter;
 pub use factor_corr::*;
@@ -50,6 +51,11 @@ pub use factor_evals::*;
 pub use factor_score_exports::*;
 pub use gp::{GpMiningRunDetailResponse, StartGpRun, gp_status_filter_valid};
 pub use gru::{GruLiveProgress, StartGruRun};
+pub use llm_proposals::{
+    ApproveLlmMiningProposalInput, CreateLlmMiningProposalInput, ListLlmMiningProposalsQuery,
+    LlmMiningProposalRecord, LlmMiningProposalStatus, LlmProposalJobProgress,
+    RejectLlmMiningProposalInput, parse_exact_positive_decimal,
+};
 pub use study_data::*;
 mod background;
 mod backtest_report;
@@ -389,6 +395,7 @@ struct RoundProgress {
 struct WaveExit {
     code: i32,
     interrupted: bool,
+    stop_reason: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -1085,12 +1092,16 @@ impl JobManager {
             .map_err(|_| JobsError::Invalid("could not encode mining TOML".into()))?;
         let mut parameters = qsuite_mining::MineConfig::deserialize_toml(&snapshot)
             .map_err(|e| JobsError::Invalid(e.to_string()))?;
+        let arena_market = range
+            .market
+            .parse::<qsuite_core::MarketDomain>()
+            .map_err(|e| JobsError::Invalid(e.to_string()))?;
         parameters
-            .validate_parameters()
+            .validate_parameters_for_market(arena_market)
             .map_err(|e| JobsError::Invalid(e.to_string()))?;
         range.tighten_quality_gate(&mut parameters.quality_gate);
         parameters
-            .validate_parameters()
+            .validate_parameters_for_market(arena_market)
             .map_err(|e| JobsError::Invalid(e.to_string()))?;
         let qg_table = config
             .entry("quality_gate")
@@ -1557,9 +1568,36 @@ impl JobManager {
             self.layout().task_log_path(id),
             self.inner.cfg.storage.job_log_max_bytes,
         );
+        let mut manual_retry = false;
         loop {
             let job = self.execution_state(id).await?;
             if job.stop_reason.is_some() || *signal.borrow() != ControlSignal::Run {
+                let reconcile_job = job.clone();
+                self.blocking(move |manager| {
+                    manager.reconcile_unbilled_completed_rounds(
+                        &reconcile_job,
+                        reconcile_job.active_ms,
+                        true,
+                    )
+                })
+                .await?;
+                return self.stop_job(id, None).await;
+            }
+            if job
+                .max_waves
+                .is_some_and(|limit| job.waves_completed >= limit)
+            {
+                let reconcile_job = job.clone();
+                self.blocking(move |manager| {
+                    manager.reconcile_unbilled_completed_rounds(
+                        &reconcile_job,
+                        reconcile_job.active_ms,
+                        true,
+                    )
+                })
+                .await?;
+                self.blocking(move |manager| manager.store().mark_max_waves_reached(id))
+                    .await?;
                 return self.stop_job(id, None).await;
             }
             if shutting_down(&shutdown) {
@@ -1581,16 +1619,31 @@ impl JobManager {
                 ),
             )
             .await?;
+            let reset_parse_errors = std::mem::take(&mut manual_retry);
             let exit = self
-                .run_wave(&job, &wave, &log, shutdown.clone(), ctx)
+                .run_wave(&job, &wave, &log, shutdown.clone(), ctx, reset_parse_errors)
                 .await?;
             let job = self.execution_state(id).await?;
             if job.stop_reason.is_some() || *signal.borrow() != ControlSignal::Run {
+                let reconcile_job = job.clone();
+                self.blocking(move |manager| {
+                    manager.reconcile_unbilled_completed_rounds(
+                        &reconcile_job,
+                        reconcile_job.active_ms,
+                        true,
+                    )
+                })
+                .await?;
                 return self.stop_job(id, None).await;
             }
             if exit.code == 0 && !exit.interrupted {
-                self.blocking(move |manager| manager.store().complete_wave(id))
+                let reason = exit.stop_reason.clone();
+                let reached_max_waves = self
+                    .blocking(move |manager| manager.store().complete_wave(id, reason.as_deref()))
                     .await?;
+                if reached_max_waves {
+                    return self.stop_job(id, None).await;
+                }
             }
             if shutting_down(&shutdown) {
                 return Ok(());
@@ -1618,6 +1671,7 @@ impl JobManager {
             tokio::select! {
                 _ = sleep(Duration::from_secs(delay)) => {}
                 _ = wait_retry(id, &mut retry_rx) => {
+                    manual_retry = true;
                     log.write("[qsuited] Manual retry requested; resuming immediately\n".into())
                         .await?;
                 }

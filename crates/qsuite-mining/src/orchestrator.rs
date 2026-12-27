@@ -256,6 +256,7 @@ pub struct MineOrchestrator<'a> {
     raw_config_toml: String,
     stop_flag: Arc<AtomicBool>,
     drain_flag: Arc<AtomicBool>,
+    reset_parse_errors_on_resume: bool,
     log: Option<&'a dyn Fn(String)>,
     #[cfg(any(test, feature = "test-support"))]
     local_engine: RefCell<Option<DataEngine>>,
@@ -357,12 +358,59 @@ struct MiningSession<'a> {
     corrs: HashMap<(usize, usize), f64>,
     invalidated: Vec<i64>,
     cleanup: HashMap<(String, usize), Vec<String>>,
-    eval: EvalConfig,
+    eval: Option<EvalConfig>,
+    ts_eval: Option<(Vec<String>, qsuite_eval::TimeSeriesEvalConfig)>,
     fp: FingerprintConfig,
     context: Option<ContextMeta>,
     round_accepted: HashMap<usize, (String, i64)>,
     round_fields: FieldSet,
     hashes: HistoryMatches,
+}
+
+fn build_crypto_ts_eval(
+    range: &MiningArenaRecord,
+) -> Result<(Vec<String>, qsuite_eval::TimeSeriesEvalConfig), LlmError> {
+    let interval = range
+        .bar_interval
+        .parse::<qsuite_core::BarInterval>()
+        .map_err(|e| LlmError::Config(format!("invalid bar_interval: {e}")))?;
+    let start_date = chrono::NaiveDate::parse_from_str(&range.start_date, "%Y-%m-%d")
+        .map_err(|e| LlmError::Config(format!("invalid start_date: {e}")))?;
+    let end_date = chrono::NaiveDate::parse_from_str(&range.end_date, "%Y-%m-%d")
+        .map_err(|e| LlmError::Config(format!("invalid end_date: {e}")))?;
+    let start_time_ms = start_date
+        .and_hms_opt(0, 0, 0)
+        .ok_or_else(|| LlmError::Config("invalid start_date boundary".into()))?
+        .and_utc()
+        .timestamp_millis();
+    let end_time_ms = end_date
+        .succ_opt()
+        .and_then(|d| d.and_hms_opt(0, 0, 0))
+        .ok_or_else(|| LlmError::Config("invalid end_date boundary".into()))?
+        .and_utc()
+        .timestamp_millis()
+        - 1;
+    if start_time_ms > end_time_ms {
+        return Err(LlmError::Config(format!(
+            "start_time_ms ({start_time_ms}) exceeds end_time_ms ({end_time_ms})"
+        )));
+    }
+    let exec_price = range
+        .exec_price
+        .parse::<qsuite_eval::ExecPriceMode>()
+        .map_err(|e| LlmError::Config(format!("invalid exec_price: {e}")))?;
+    let ts_cfg = qsuite_eval::TimeSeriesEvalConfig {
+        interval,
+        start_time_ms,
+        end_time_ms: Some(end_time_ms),
+        fee_bps: range.fee_bps,
+        exec_price,
+        ..qsuite_eval::TimeSeriesEvalConfig::new(interval, start_time_ms)
+    };
+    ts_cfg
+        .validate()
+        .map_err(|e| LlmError::Config(e.to_string()))?;
+    Ok((vec![range.universe.clone()], ts_cfg))
 }
 
 pub(crate) enum Precheck {
@@ -412,6 +460,21 @@ impl RejectedCandidate {
             feedback: SanitizedOutcome::SyntaxOrTypeError { error },
         }
     }
+
+    fn too_complex(checked: &CheckedFactor, failures: Vec<ComplexityFailure>) -> Self {
+        let reasons: Vec<_> = failures
+            .iter()
+            .map(|failure| format!("{failure:?}"))
+            .collect();
+        Self {
+            outcome: MiningOutcome::ComplexityExceeded,
+            factor_id: None,
+            expr_hash: Some(checked.expr_hash.clone()),
+            canonical_hash: Some(checked.canonical_hash.clone()),
+            detail: json!(reasons),
+            feedback: SanitizedOutcome::TooComplex { reasons },
+        }
+    }
 }
 
 struct QualityEvaluation {
@@ -440,6 +503,24 @@ struct RecordedRound {
     candidates: Vec<GeneratedCandidate>,
     feedback: Vec<RoundFeedbackItem>,
     assistant_response: Option<String>,
+    accepted: usize,
+    quality_failed: usize,
+    too_correlated: usize,
+    hash_dup: usize,
+    rejected_syntax: usize,
+}
+
+enum PendingAssistantOutcome {
+    Valid(Vec<GeneratedCandidate>),
+    ParseError(String),
+}
+
+struct PendingAssistantRound {
+    content: String,
+    outcome: PendingAssistantOutcome,
+    usage: TokenUsage,
+    llm_ms: u64,
+    user_followup: Option<String>,
 }
 
 impl RecordedRound {
@@ -589,6 +670,7 @@ impl<'a> MineOrchestrator<'a> {
             raw_config_toml,
             stop_flag,
             drain_flag: Arc::new(AtomicBool::new(false)),
+            reset_parse_errors_on_resume: false,
             log: None,
             #[cfg(any(test, feature = "test-support"))]
             local_engine: RefCell::new(None),
@@ -615,6 +697,7 @@ impl<'a> MineOrchestrator<'a> {
             raw_config_toml,
             stop_flag: Arc::new(AtomicBool::new(false)),
             drain_flag: Arc::new(AtomicBool::new(false)),
+            reset_parse_errors_on_resume: false,
             log: None,
             #[cfg(any(test, feature = "test-support"))]
             local_engine: RefCell::new(None),
@@ -644,6 +727,7 @@ impl<'a> MineOrchestrator<'a> {
             raw_config_toml,
             stop_flag,
             drain_flag: Arc::new(AtomicBool::new(false)),
+            reset_parse_errors_on_resume: false,
             log: None,
             local_engine: RefCell::new(Some(engine.into())),
             max_eval_concurrency: default_compute_threads(),
@@ -684,6 +768,11 @@ impl<'a> MineOrchestrator<'a> {
 
     pub fn with_drain_flag(mut self, drain_flag: Arc<AtomicBool>) -> Self {
         self.drain_flag = drain_flag;
+        self
+    }
+
+    pub fn with_reset_parse_errors(mut self, reset: bool) -> Self {
+        self.reset_parse_errors_on_resume = reset;
         self
     }
 
@@ -741,11 +830,17 @@ impl<'a> MineOrchestrator<'a> {
             .collect())
     }
 
-    fn opening_prompt(&self, mining_arena_id: i64) -> Result<String, LlmError> {
+    fn opening_prompt(
+        &self,
+        mining_arena_id: i64,
+        market: qsuite_core::MarketDomain,
+        universe: &str,
+    ) -> Result<String, LlmError> {
         let llm = &self.config.llm;
-        let mut coverage = LibraryCoverageStats::empty_for_universe(
+        let mut coverage = LibraryCoverageStats::empty_for_market(
+            market,
             llm.exclude_market_specific_fields,
-            &self.config.eval.universe,
+            universe,
         );
         let mut after_id = i64::MIN;
         loop {
@@ -762,7 +857,8 @@ impl<'a> MineOrchestrator<'a> {
                 coverage.record_expr_toml(&expr_toml);
             }
         }
-        Ok(build_opening_user_prompt(
+        Ok(build_opening_user_prompt_for_market(
+            market,
             llm.batch_size,
             llm.extra_prompt.as_deref(),
             &coverage,
@@ -794,7 +890,7 @@ impl<'a> MineOrchestrator<'a> {
                 &range.universe,
                 bar_interval,
             ),
-            self.opening_prompt(range.id)?,
+            self.opening_prompt(range.id, market, &range.universe)?,
         ))
     }
 
@@ -856,9 +952,13 @@ impl<'a> MineOrchestrator<'a> {
         self.config.eval.min_list_days = range.min_list_days;
         self.config.eval.neutralize = Some(range.neutralize.clone());
         self.config.eval.exec_price = range.exec_price.clone();
-        self.config.validate()?;
+        let arena_market = range
+            .market
+            .parse::<qsuite_core::MarketDomain>()
+            .map_err(|e| LlmError::Config(e.to_string()))?;
+        self.config.validate_for_market(arena_market)?;
         range.tighten_quality_gate(&mut self.config.quality_gate);
-        self.config.validate()?;
+        self.config.validate_for_market(arena_market)?;
         let mut backend = self.backend.borrow_mut();
         #[cfg(any(test, feature = "test-support"))]
         let mut local_data = self.local_engine.borrow_mut();
@@ -949,6 +1049,10 @@ impl<'a> MineOrchestrator<'a> {
                     }
                 }
             };
+            let (session_eval, session_ts_eval) = match arena_market {
+                qsuite_core::MarketDomain::CnA => (Some(self.config.eval.to_eval_config()?), None),
+                qsuite_core::MarketDomain::Crypto => (None, Some(build_crypto_ts_eval(&range)?)),
+            };
             let mut session = MiningSession {
                 mining_arena_id: range.id,
                 market: range.market.clone(),
@@ -962,7 +1066,8 @@ impl<'a> MineOrchestrator<'a> {
                 corrs: Default::default(),
                 cleanup: Default::default(),
                 invalidated: vec![],
-                eval: self.config.eval.to_eval_config()?,
+                eval: session_eval,
+                ts_eval: session_ts_eval,
                 fp: FingerprintConfig {
                     sample_days: dedup_gate.sample_days,
                     coarse_margin: dedup_gate.coarse_margin,
@@ -992,6 +1097,13 @@ impl<'a> MineOrchestrator<'a> {
                     {
                         round.assistant_response = Some(response.to_owned());
                     }
+                    match attempt.outcome {
+                        MiningOutcome::Accepted => round.accepted += 1,
+                        MiningOutcome::QualityFailed => round.quality_failed += 1,
+                        MiningOutcome::TooCorrelated => round.too_correlated += 1,
+                        MiningOutcome::HashDup => round.hash_dup += 1,
+                        _ => round.rejected_syntax += 1,
+                    }
                     let feedback = match serde_json::from_value::<RoundFeedbackItem>(
                         diagnostic["feedback"].clone(),
                     ) {
@@ -1018,14 +1130,17 @@ impl<'a> MineOrchestrator<'a> {
             let mut save_opening = persisted_opening.is_none();
             let opening = match persisted_opening {
                 Some(opening) => opening,
-                None => self.opening_prompt(range.id)?,
+                None => self.opening_prompt(range.id, arena_market, &range.universe)?,
             };
             let batch_size = llm.batch_size;
-            let system = build_system_prompt(
+            let bar_interval = range.bar_interval.parse::<qsuite_core::BarInterval>().ok();
+            let system = crate::prompt::build_system_prompt_for_market(
                 llm,
                 &self.config.complexity_gate,
                 &self.config.window_probe,
-                &self.config.eval.universe,
+                arena_market,
+                &range.universe,
+                bar_interval,
             );
             let record_prompt = |round_no, seq, role, content: &str| {
                 store.record_mining_message(CreateMiningMessageInput {
@@ -1051,24 +1166,45 @@ impl<'a> MineOrchestrator<'a> {
             } else {
                 (Vec::new(), 0)
             };
-            let mut pending_assistant_by_round: HashMap<usize, (String, Vec<GeneratedCandidate>)> =
+            let mut pending_assistant_by_round: HashMap<usize, PendingAssistantRound> =
                 HashMap::new();
             if resume_run_id.is_some() {
-                let mut has_user_followup: HashSet<usize> = HashSet::new();
+                let mut user_followup_by_round: HashMap<usize, String> = HashMap::new();
                 for msg in &persisted_messages {
                     if msg.round_no > 0 && msg.role == MiningMessageRole::User {
-                        has_user_followup.insert(msg.round_no);
+                        user_followup_by_round.insert(msg.round_no, msg.content.clone());
                     }
                 }
                 for msg in &persisted_messages {
                     if msg.round_no > run.rounds_completed
                         && msg.role == MiningMessageRole::Assistant
-                        && msg.parse_error.is_none()
-                        && !has_user_followup.contains(&msg.round_no)
-                        && let Ok(parsed_candidates) = parse_candidates_response(&msg.content)
                     {
-                        pending_assistant_by_round
-                            .insert(msg.round_no, (msg.content.clone(), parsed_candidates));
+                        let outcome = if let Some(err) = &msg.parse_error {
+                            PendingAssistantOutcome::ParseError(err.clone())
+                        } else {
+                            match parse_candidates_response(&msg.content) {
+                                Ok(parsed_candidates) => {
+                                    PendingAssistantOutcome::Valid(parsed_candidates)
+                                }
+                                Err(err) => PendingAssistantOutcome::ParseError(err.to_string()),
+                            }
+                        };
+                        pending_assistant_by_round.insert(
+                            msg.round_no,
+                            PendingAssistantRound {
+                                content: msg.content.clone(),
+                                outcome,
+                                usage: TokenUsage {
+                                    prompt_tokens: msg.prompt_tokens.unwrap_or(0),
+                                    cached_tokens: msg.cached_tokens.unwrap_or(0),
+                                    prompt_cache_miss_tokens: None,
+                                    completion_tokens: msg.completion_tokens.unwrap_or(0),
+                                    reported_cost: None,
+                                },
+                                llm_ms: msg.llm_ms.unwrap_or(0),
+                                user_followup: user_followup_by_round.remove(&msg.round_no),
+                            },
+                        );
                     }
                 }
             }
@@ -1093,17 +1229,62 @@ impl<'a> MineOrchestrator<'a> {
             }
             let mut messages =
                 build_feedback_window_messages(&system, &opening, &completed_window, window_rounds);
-            let mut consecutive_parse_errors = 0usize;
+            if resume_run_id.is_some() {
+                let (persisted_attempts, persisted_accepted) =
+                    store.count_mining_attempts(run.id)?;
+                run.total_generated = persisted_attempts;
+                run.total_accepted = persisted_accepted;
+                let (persisted_prompt_tokens, persisted_completion_tokens) =
+                    store.sum_mining_message_tokens(run.id)?;
+                if max_persisted_seq > 0 {
+                    usage.prompt_tokens = persisted_prompt_tokens;
+                    usage.completion_tokens = persisted_completion_tokens;
+                } else {
+                    usage.prompt_tokens = usage.prompt_tokens.max(persisted_prompt_tokens);
+                    usage.completion_tokens =
+                        usage.completion_tokens.max(persisted_completion_tokens);
+                }
+            }
+            let mut consecutive_parse_errors = if resume_run_id.is_some() {
+                if self.reset_parse_errors_on_resume && pending_assistant_by_round.is_empty() {
+                    0
+                } else {
+                    store.count_trailing_parse_error_rounds(run.id, run.rounds_completed)?
+                }
+            } else {
+                0
+            };
             loop {
+                let next_round = run.rounds_completed + 1;
+                let has_pending_round = pending_assistant_by_round.contains_key(&next_round);
+                if !has_pending_round && consecutive_parse_errors >= MAX_CONSECUTIVE_PARSE_ERRORS {
+                    return Err(LlmError::Parse(
+                        "max consecutive parse errors reached".into(),
+                    ));
+                }
                 let reason = match () {
                     _ if self.stop_flag.load(Ordering::Relaxed) => "stop_requested",
                     _ if self.drain_flag.load(Ordering::Relaxed) => "drain_requested",
-                    _ if run.rounds_completed >= self.config.budget.max_rounds => "max_rounds",
-                    _ if self
-                        .config
-                        .budget
-                        .max_total_tokens
-                        .is_some_and(|limit| usage.total() >= limit) =>
+                    _ if !has_pending_round
+                        && self
+                            .config
+                            .budget
+                            .max_candidates
+                            .is_some_and(|limit| run.total_generated >= limit) =>
+                    {
+                        "max_candidates_reached"
+                    }
+                    _ if !has_pending_round
+                        && run.rounds_completed >= self.config.budget.max_rounds =>
+                    {
+                        "max_rounds"
+                    }
+                    _ if !has_pending_round
+                        && self
+                            .config
+                            .budget
+                            .max_total_tokens
+                            .is_some_and(|limit| usage.total() >= limit) =>
                     {
                         "max_total_tokens"
                     }
@@ -1119,22 +1300,62 @@ impl<'a> MineOrchestrator<'a> {
                     ..Default::default()
                 };
                 let mut recorded = rounds.remove(&round.round_no).unwrap_or_default();
-                let (candidates_with_indices, assistant, offset) =
-                    if let Some((saved_content, saved_candidates)) =
-                        pending_assistant_by_round.remove(&round.round_no)
-                    {
-                        let done_indices: HashSet<usize> = recorded
-                            .feedback
-                            .iter()
-                            .map(|item| item.candidate_index)
-                            .collect();
-                        let remaining: Vec<(usize, GeneratedCandidate)> = saved_candidates
-                            .into_iter()
-                            .enumerate()
-                            .filter(|(idx, _)| !done_indices.contains(idx))
-                            .collect();
-                        round.generated = remaining.len();
-                        (remaining, saved_content, 0usize)
+                let (candidates_with_indices, assistant, offset, existing_user_followup) =
+                    if let Some(saved) = pending_assistant_by_round.remove(&round.round_no) {
+                        match saved.outcome {
+                            PendingAssistantOutcome::ParseError(err_msg) => {
+                                consecutive_parse_errors += 1;
+                                let line = format!(
+                                    "[mining] round {} parse error ({}/{}): {err_msg}",
+                                    round.round_no,
+                                    consecutive_parse_errors,
+                                    MAX_CONSECUTIVE_PARSE_ERRORS
+                                );
+                                if let Some(log) = self.log {
+                                    log(line);
+                                } else {
+                                    eprintln!("{line}");
+                                }
+                                round.usage = saved.usage;
+                                round.timing.llm_ms = saved.llm_ms;
+                                round.timing.total_ms = elapsed_ms(round_start);
+                                std::mem::take(&mut session.perf)
+                                    .finish(&mut round.timing, session.backend.telemetry());
+                                run_timing.add_assign(&round.timing);
+                                run.rounds_completed = round.round_no;
+                                save_run(store, &run, usage)?;
+                                if let Some(callback) = on_round.as_deref_mut() {
+                                    callback(&round);
+                                }
+                                if consecutive_parse_errors >= MAX_CONSECUTIVE_PARSE_ERRORS {
+                                    return Err(LlmError::Parse(err_msg));
+                                }
+                                continue;
+                            }
+                            PendingAssistantOutcome::Valid(candidates) => {
+                                consecutive_parse_errors = 0;
+                                let done_indices: HashSet<usize> = recorded
+                                    .feedback
+                                    .iter()
+                                    .map(|item| item.candidate_index)
+                                    .collect();
+                                let total_saved = candidates.len();
+                                let remaining: Vec<(usize, GeneratedCandidate)> = candidates
+                                    .into_iter()
+                                    .enumerate()
+                                    .filter(|(idx, _)| !done_indices.contains(idx))
+                                    .collect();
+                                round.generated = total_saved;
+                                round.accepted = recorded.accepted;
+                                round.quality_failed = recorded.quality_failed;
+                                round.too_correlated = recorded.too_correlated;
+                                round.hash_dup = recorded.hash_dup;
+                                round.rejected_syntax = recorded.rejected_syntax;
+                                round.usage = saved.usage;
+                                round.timing.llm_ms = saved.llm_ms;
+                                (remaining, saved.content, 0usize, saved.user_followup)
+                            }
+                        }
                     } else {
                         let response = match timed(&mut round.timing.llm_ms, || {
                             provider.complete_messages(&messages)
@@ -1184,16 +1405,13 @@ impl<'a> MineOrchestrator<'a> {
                                 std::mem::take(&mut session.perf)
                                     .finish(&mut round.timing, session.backend.telemetry());
                                 run_timing.add_assign(&round.timing);
-                                if consecutive_parse_errors >= MAX_CONSECUTIVE_PARSE_ERRORS {
-                                    if let Some(callback) = on_round.as_deref_mut() {
-                                        callback(&round);
-                                    }
-                                    return Err(error);
-                                }
                                 run.rounds_completed = round.round_no;
                                 save_run(store, &run, usage)?;
                                 if let Some(callback) = on_round.as_deref_mut() {
                                     callback(&round);
+                                }
+                                if consecutive_parse_errors >= MAX_CONSECUTIVE_PARSE_ERRORS {
+                                    return Err(error);
                                 }
                                 continue;
                             }
@@ -1216,6 +1434,7 @@ impl<'a> MineOrchestrator<'a> {
                             candidates.into_iter().enumerate().collect::<Vec<_>>(),
                             assistant,
                             offset,
+                            None,
                         )
                     };
                 let mut snapshot = ConversationSnapshot {
@@ -1263,125 +1482,196 @@ impl<'a> MineOrchestrator<'a> {
                         )));
                     }
                 }
-                let warmup = staged
-                    .iter()
-                    .filter_map(|(_, _, stage)| match stage {
-                        Ok(Precheck::Ready(pending)) => Some(pending.checked.warmup_days),
-                        _ => None,
-                    })
-                    .max();
                 let admission = Instant::now();
                 let wait_ms = elapsed_ms(admission);
-                let mut context_error = if let Some(days) = warmup {
-                    let max_accepted_warmup = timed(&mut round.timing.ctx_ms, || {
-                        store.max_accepted_expr_warmup_in_arena(session.mining_arena_id)
-                    });
-                    match max_accepted_warmup {
-                        Ok(hist_days) => {
-                            let target_warmup = days
-                                .max(hist_days)
-                                .max(session.context.as_ref().map_or(0, |m| m.warmup_days));
-                            if session
-                                .context
-                                .as_ref()
-                                .is_some_and(|m| target_warmup > m.warmup_days)
-                            {
-                                session.context = None;
-                                session.screen_lib.reset();
-                            }
-                            timed(&mut round.timing.eval_ms, || {
-                                session.evaluate_candidates(
-                                    &mut staged,
-                                    offset,
-                                    target_warmup,
-                                    &self.config.quality_gate,
-                                )
-                            })
-                            .err()
+                if market == qsuite_core::MarketDomain::Crypto {
+                    for (index, candidate, stage) in staged {
+                        if self.stop_flag.load(Ordering::Relaxed) {
+                            stopped_mid_round = true;
+                            break;
                         }
-                        Err(e) => Some(e.into()),
+                        let (outcome, item) = self.process_crypto(
+                            &mut session,
+                            candidate,
+                            (run.id, round.round_no, index + offset),
+                            stage?,
+                            &mut round.timing,
+                            &snapshot,
+                        )?;
+                        snapshot = ConversationSnapshot::default();
+                        save_opening = false;
+                        match outcome {
+                            MiningOutcome::Accepted => {
+                                round.accepted += 1;
+                                run.total_accepted += 1;
+                            }
+                            MiningOutcome::QualityFailed => round.quality_failed += 1,
+                            MiningOutcome::TooCorrelated => round.too_correlated += 1,
+                            MiningOutcome::HashDup => round.hash_dup += 1,
+                            _ => round.rejected_syntax += 1,
+                        }
+                        recorded.feedback.push(item);
                     }
-                } else {
-                    None
-                };
-                if self.stop_flag.load(Ordering::Relaxed) {
                     session.round_fields = FieldSet::new();
                     session.finalize()?;
-                    return Ok("stop_requested");
-                }
-                if context_error.is_none() {
-                    let mut pending: Vec<_> = staged
-                        .iter_mut()
-                        .filter_map(|(index, _, stage)| match stage {
-                            Ok(Precheck::Ready(pending)) => {
-                                Some((*index + offset, pending.as_mut()))
-                            }
+                } else {
+                    let warmup = staged
+                        .iter()
+                        .filter_map(|(_, _, stage)| match stage {
+                            Ok(Precheck::Ready(pending)) => Some(pending.checked.warmup_days),
                             _ => None,
                         })
-                        .collect();
-                    if self.config.window_probe.enabled {
-                        let mut probe_ms = 0;
-                        timed(&mut probe_ms, || {
-                            self.probe_windows(&mut session, &mut pending)
-                        })?;
-                        round.timing.eval_ms = round.timing.eval_ms.saturating_add(probe_ms);
-                        session.perf.eval.probe_wall_ms =
-                            session.perf.eval.probe_wall_ms.saturating_add(probe_ms);
-                    }
-
-                    timed(&mut round.timing.eval_ms, || {
-                        session.reevaluate_stored_exprs(
-                            store,
-                            &mut pending,
-                            &self.config.quality_gate,
-                        )
-                    })?;
-                    timed(&mut round.timing.dedup_ms, || {
-                        session.prepare_dedup_gate(store, &self.config.dedup_gate, pending)
-                    })?;
-                }
-                for (index, candidate, stage) in staged {
-                    if self.stop_flag.load(Ordering::Relaxed) {
-                        stopped_mid_round = true;
-                        break;
-                    }
-                    let (outcome, item) = self.process(
-                        &mut session,
-                        candidate,
-                        (run.id, round.round_no, index + offset),
-                        (stage?, &mut context_error),
-                        &mut round.timing,
-                        &snapshot,
-                    )?;
-                    snapshot = ConversationSnapshot::default();
-                    save_opening = false;
-                    match outcome {
-                        MiningOutcome::Accepted => {
-                            round.accepted += 1;
-                            run.total_accepted += 1;
+                        .max();
+                    let mut context_error = if let Some(days) = warmup {
+                        let max_accepted_warmup = timed(&mut round.timing.ctx_ms, || {
+                            store.max_accepted_expr_warmup_in_arena(session.mining_arena_id)
+                        });
+                        match max_accepted_warmup {
+                            Ok(hist_days) => {
+                                let target_warmup = days
+                                    .max(hist_days)
+                                    .max(session.context.as_ref().map_or(0, |m| m.warmup_days));
+                                if session
+                                    .context
+                                    .as_ref()
+                                    .is_some_and(|m| target_warmup > m.warmup_days)
+                                {
+                                    session.context = None;
+                                    session.screen_lib.reset();
+                                }
+                                timed(&mut round.timing.eval_ms, || {
+                                    session.evaluate_candidates(
+                                        &mut staged,
+                                        offset,
+                                        target_warmup,
+                                        &self.config.quality_gate,
+                                    )
+                                })
+                                .err()
+                            }
+                            Err(e) => Some(e.into()),
                         }
-                        MiningOutcome::QualityFailed => round.quality_failed += 1,
-                        MiningOutcome::TooCorrelated => round.too_correlated += 1,
-                        MiningOutcome::HashDup => round.hash_dup += 1,
-                        _ => round.rejected_syntax += 1,
+                    } else {
+                        None
+                    };
+                    if self.stop_flag.load(Ordering::Relaxed) {
+                        session.round_fields = FieldSet::new();
+                        session.finalize()?;
+                        return Ok("stop_requested");
                     }
-                    recorded.feedback.push(item);
+                    if let Some(err @ LlmError::Parse(_)) = context_error {
+                        session.round_fields = FieldSet::new();
+                        let _ = session.finalize();
+                        return Err(err);
+                    }
+                    if context_error.is_none() {
+                        let mut pending: Vec<_> = staged
+                            .iter_mut()
+                            .filter_map(|(index, _, stage)| match stage {
+                                Ok(Precheck::Ready(pending)) => {
+                                    Some((*index + offset, pending.as_mut()))
+                                }
+                                _ => None,
+                            })
+                            .collect();
+                        if self.config.window_probe.enabled {
+                            let mut probe_ms = 0;
+                            timed(&mut probe_ms, || {
+                                self.probe_windows(&mut session, &mut pending)
+                            })?;
+                            round.timing.eval_ms = round.timing.eval_ms.saturating_add(probe_ms);
+                            session.perf.eval.probe_wall_ms =
+                                session.perf.eval.probe_wall_ms.saturating_add(probe_ms);
+                        }
+
+                        timed(&mut round.timing.eval_ms, || {
+                            session.reevaluate_stored_exprs(
+                                store,
+                                &mut pending,
+                                &self.config.quality_gate,
+                            )
+                        })?;
+                        // Re-validate final AST complexity after sign-flip / window-probe /
+                        // stored-equivalent rewrites before dedup or persistence.
+                        for (_, _, stage) in &mut staged {
+                            if let Ok(Precheck::Ready(p)) = stage
+                                && let Err(failures) =
+                                    check_complexity_gate(&p.spec, &self.config.complexity_gate)
+                            {
+                                *stage = Ok(Precheck::Rejected(RejectedCandidate::too_complex(
+                                    &p.checked, failures,
+                                )));
+                            }
+                        }
+                        let pending: Vec<_> = staged
+                            .iter_mut()
+                            .filter_map(|(index, _, stage)| match stage {
+                                Ok(Precheck::Ready(pending)) => {
+                                    Some((*index + offset, pending.as_mut()))
+                                }
+                                _ => None,
+                            })
+                            .collect();
+                        timed(&mut round.timing.dedup_ms, || {
+                            session.prepare_dedup_gate(store, &self.config.dedup_gate, pending)
+                        })?;
+                    }
+                    for (index, candidate, stage) in staged {
+                        if self.stop_flag.load(Ordering::Relaxed) {
+                            stopped_mid_round = true;
+                            break;
+                        }
+                        let (outcome, item) = self.process(
+                            &mut session,
+                            candidate,
+                            (run.id, round.round_no, index + offset),
+                            (stage?, &mut context_error),
+                            &mut round.timing,
+                            &snapshot,
+                        )?;
+                        snapshot = ConversationSnapshot::default();
+                        save_opening = false;
+                        match outcome {
+                            MiningOutcome::Accepted => {
+                                round.accepted += 1;
+                                run.total_accepted += 1;
+                            }
+                            MiningOutcome::QualityFailed => round.quality_failed += 1,
+                            MiningOutcome::TooCorrelated => round.too_correlated += 1,
+                            MiningOutcome::HashDup => round.hash_dup += 1,
+                            _ => round.rejected_syntax += 1,
+                        }
+                        recorded.feedback.push(item);
+                    }
+                    session.round_fields = FieldSet::new();
+                    session.finalize()?;
                 }
-                session.round_fields = FieldSet::new();
-                session.finalize()?;
                 let _ = wait_ms;
                 if stopped_mid_round
                     || (round.generated > 0
                         && recorded.feedback.is_empty()
                         && self.stop_flag.load(Ordering::Relaxed))
                 {
+                    let (persisted_attempts, persisted_accepted) =
+                        store.count_mining_attempts(run.id)?;
+                    run.total_generated = persisted_attempts;
+                    run.total_accepted = persisted_accepted;
                     return Ok("stop_requested");
                 }
                 recorded.feedback.sort_by_key(|item| item.candidate_index);
-                let followup =
-                    build_followup_user_prompt(round.round_no, batch_size, &recorded.feedback);
-                record_prompt(round.round_no, next_seq, MiningMessageRole::User, &followup)?;
-                next_seq += 1;
+                let followup = match existing_user_followup {
+                    Some(existing) => existing,
+                    None => {
+                        let built = build_followup_user_prompt(
+                            round.round_no,
+                            batch_size,
+                            &recorded.feedback,
+                        );
+                        record_prompt(round.round_no, next_seq, MiningMessageRole::User, &built)?;
+                        next_seq += 1;
+                        built
+                    }
+                };
                 completed_window.push_back((round.round_no, assistant, followup));
                 while completed_window.len() > window_rounds {
                     completed_window.pop_front();
@@ -1392,6 +1682,10 @@ impl<'a> MineOrchestrator<'a> {
                     &completed_window,
                     window_rounds,
                 );
+                let (persisted_attempts, persisted_accepted) =
+                    store.count_mining_attempts(run.id)?;
+                run.total_generated = persisted_attempts;
+                run.total_accepted = persisted_accepted;
                 run.rounds_completed = round.round_no;
                 save_run(store, &run, usage)?;
                 round.timing.total_ms = elapsed_ms(round_start);
@@ -1486,6 +1780,288 @@ impl<'a> MineOrchestrator<'a> {
         precheck_candidate_for_market(market, raw, &self.config.complexity_gate)
     }
 
+    fn process_crypto(
+        &self,
+        session: &mut MiningSession,
+        candidate: &GeneratedCandidate,
+        position: (i64, usize, usize),
+        stage: Precheck,
+        timing: &mut RoundTiming,
+        snapshot: &ConversationSnapshot<'_>,
+    ) -> Result<AttemptOutcome, LlmError> {
+        use MiningOutcome::*;
+        let store = self.factor_store;
+        let audit = self.auditor(candidate, position, snapshot, None);
+        let audit_rejection = |rejected: RejectedCandidate| {
+            audit(
+                rejected.outcome,
+                rejected.factor_id,
+                rejected
+                    .expr_hash
+                    .as_deref()
+                    .zip(rejected.canonical_hash.as_deref()),
+                rejected.detail,
+                rejected.feedback,
+            )
+        };
+        let PendingCandidate {
+            mut spec,
+            mut checked,
+            mut expr_toml,
+            ..
+        } = match stage {
+            Precheck::Rejected(rejected) => return audit_rejection(rejected),
+            Precheck::Ready(pending) => *pending,
+        };
+        let auto_flip = self.config.quality_gate.auto_flip_sign;
+        if let Some(&existing) = session.hashes.get(dedup_key(&checked, auto_flip)) {
+            return audit_rejection(RejectedCandidate::duplicate(
+                existing,
+                &checked.expr_hash,
+                &checked.canonical_hash,
+            ));
+        }
+        let (instruments, ts_cfg) = session
+            .ts_eval
+            .clone()
+            .ok_or_else(|| LlmError::Config("missing crypto time-series eval config".into()))?;
+        let ts_gate = qsuite_worker_proto::TimeSeriesQualityGateConfig {
+            auto_flip_sign: auto_flip,
+            max_daily_turnover: self.config.quality_gate.max_two_sided_turnover,
+            ..Default::default()
+        };
+        let mut report = session.eval_crypto_factor(&expr_toml, &instruments, &ts_cfg, timing)?;
+        if qsuite_worker_proto::should_flip_time_series_sign(&report, &ts_gate)
+            && let Ok(flipped_toml) = qsuite_worker_proto::negate_factor_toml(&expr_toml)
+            && let Ok(flipped_spec) = FactorSpec::parse_toml(&flipped_toml)
+            && let Ok(flipped_checked) = qsuite_factor::check_factor_for_market(
+                &flipped_spec,
+                qsuite_core::MarketDomain::Crypto,
+            )
+        {
+            if let Err(failures) =
+                check_complexity_gate(&flipped_spec, &self.config.complexity_gate)
+            {
+                return audit_rejection(RejectedCandidate::too_complex(&flipped_checked, failures));
+            }
+            let flipped_report =
+                session.eval_crypto_factor(&flipped_toml, &instruments, &ts_cfg, timing)?;
+            expr_toml = flipped_toml;
+            spec = flipped_spec;
+            checked = flipped_checked;
+            report = flipped_report;
+        }
+        if let Err(failures) = check_complexity_gate(&spec, &self.config.complexity_gate) {
+            return audit_rejection(RejectedCandidate::too_complex(&checked, failures));
+        }
+        let verdict = qsuite_worker_proto::evaluate_time_series_quality_gate(&report, &ts_gate);
+        let description =
+            (!candidate.hypothesis.trim().is_empty()).then_some(candidate.hypothesis.as_str());
+        let candidate_name = candidate
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(str::to_owned);
+        type CryptoTxOutcome = (
+            MiningOutcome,
+            RoundFeedbackItem,
+            (Option<i64>, FactorStatus),
+        );
+        let (outcome, feedback, persisted_entry) = store.write_tx(
+            |tx| -> std::result::Result<CryptoTxOutcome, FactorServiceError> {
+                let range = FactorService::resolve_mining_arena_in(
+                    tx,
+                    &session.mining_arena_id.to_string(),
+                )?;
+                if range.status != MiningArenaStatus::Active {
+                    return Err(FactorServiceError::StudyBoundaryViolation(
+                        "mining range is no longer active".into(),
+                    ));
+                }
+                let compiled =
+                    qsuite_factor::compile_expr(qsuite_core::MarketDomain::Crypto, &expr_toml)
+                        .map_err(FactorServiceError::Factor)?;
+                if let Some(found) = FactorService::check_expr_presence_in(
+                    tx,
+                    qsuite_core::MarketDomain::Crypto,
+                    &compiled,
+                )? && let Ok(existing) = FactorService::get_factor_in_arena_in(
+                    tx,
+                    session.mining_arena_id,
+                    &found.factor_id.to_string(),
+                ) && existing.status != FactorStatus::Draft
+                {
+                    let rejected = RejectedCandidate::duplicate(
+                        (Some(existing.id), existing.status),
+                        &compiled.expr_hash,
+                        &compiled.canonical_hash,
+                    );
+                    let feedback = RoundFeedbackItem {
+                        candidate_index: position.2,
+                        name: candidate_name.clone(),
+                        outcome: rejected.feedback,
+                    };
+                    let diagnostic = json!({
+                        "detail": rejected.detail,
+                        "feedback": feedback,
+                        "conversation": snapshot,
+                        "candidate_name": candidate.name,
+                    });
+                    FactorService::record_mining_attempt_in(
+                        tx,
+                        CreateMiningAttemptInput {
+                            run_id: position.0,
+                            round_no: position.1,
+                            candidate_index: position.2,
+                            factor_id: Some(existing.id),
+                            expr_hash: Some(&compiled.expr_hash),
+                            canonical_hash: Some(&compiled.canonical_hash),
+                            hypothesis: Some(&candidate.hypothesis),
+                            raw_expr_toml: &candidate.expr_toml,
+                            repair_count: 0,
+                            outcome: rejected.outcome,
+                            diagnostic_json: &diagnostic.to_string(),
+                        },
+                    )?;
+                    return Ok((
+                        rejected.outcome,
+                        feedback,
+                        (Some(existing.id), existing.status),
+                    ));
+                }
+                if verdict.passed {
+                    let saved = FactorService::save_mined_factor_in(
+                        tx,
+                        qsuite_factor_service::SaveMinedFactorCmd {
+                            arena_id: session.mining_arena_id,
+                            factor: CreateFactorCmd {
+                                market: qsuite_core::MarketDomain::Crypto,
+                                name: None,
+                                description,
+                                definition: FactorDefinition::Expr {
+                                    checked: &compiled,
+                                    parents: &[],
+                                },
+                                origin: FactorCreateOrigin::Mined {
+                                    source: MinedFactorSource::Llm,
+                                    source_model: Some(&self.config.llm.model),
+                                    arena_id: session.mining_arena_id,
+                                },
+                                on_duplicate: DuplicatePolicy::ReuseOriented,
+                            },
+                            eval: qsuite_factor_service::EvalReportPayload::TimeSeries(&report),
+                            fingerprint: None,
+                            status: MiningArenaFactorStatus::Rejected,
+                            status_note: None,
+                        },
+                    )?;
+                    let proposed_name =
+                        candidate.name.as_deref().filter(|_| !saved.reused_existing);
+                    let accepted = MiningArenaService::finalize_factor_status_in(
+                        tx,
+                        session.mining_arena_id,
+                        saved.factor.id,
+                        MiningArenaFactorStatus::Accepted,
+                        None,
+                        proposed_name,
+                    )?;
+                    let feedback = RoundFeedbackItem {
+                        candidate_index: position.2,
+                        name: candidate_name.clone(),
+                        outcome: SanitizedOutcome::Accepted,
+                    };
+                    let detail = json!({
+                        "net_sharpe": report.metrics.net_sharpe,
+                        "profit_factor": report.metrics.profit_factor,
+                        "valid_coverage_ratio": report.metrics.valid_coverage_ratio,
+                    });
+                    let diagnostic = json!({
+                        "detail": detail,
+                        "feedback": feedback,
+                        "conversation": snapshot,
+                        "candidate_name": candidate.name,
+                    });
+                    FactorService::record_mining_attempt_in(
+                        tx,
+                        CreateMiningAttemptInput {
+                            run_id: position.0,
+                            round_no: position.1,
+                            candidate_index: position.2,
+                            factor_id: Some(accepted.id),
+                            expr_hash: Some(&compiled.expr_hash),
+                            canonical_hash: Some(&compiled.canonical_hash),
+                            hypothesis: Some(&candidate.hypothesis),
+                            raw_expr_toml: &candidate.expr_toml,
+                            repair_count: 0,
+                            outcome: Accepted,
+                            diagnostic_json: &diagnostic.to_string(),
+                        },
+                    )?;
+                    Ok((
+                        Accepted,
+                        feedback,
+                        (Some(accepted.id), FactorStatus::Accepted),
+                    ))
+                } else {
+                    let feedback_outcome =
+                        SanitizedOutcome::from_time_series_quality_verdict(&report, &verdict);
+                    let detail = json!({
+                        "ts_failures": verdict.failures,
+                        "valid_coverage_ratio": report.metrics.valid_coverage_ratio,
+                        "active_exposure_ratio": report.metrics.active_exposure_ratio,
+                        "net_sharpe": report.metrics.net_sharpe,
+                    });
+                    let feedback = RoundFeedbackItem {
+                        candidate_index: position.2,
+                        name: candidate_name.clone(),
+                        outcome: feedback_outcome,
+                    };
+                    let diagnostic = json!({
+                        "detail": detail,
+                        "feedback": feedback,
+                        "conversation": snapshot,
+                        "candidate_name": candidate.name,
+                    });
+                    let summary_json = detail.to_string();
+                    FactorService::save_rejected_candidate_in(
+                        tx,
+                        qsuite_factor_service::SaveArenaRejectionCmd {
+                            arena_id: session.mining_arena_id,
+                            checked: &compiled,
+                            origin: qsuite_factor_service::ArenaRejectionOrigin::Llm,
+                            source_model: Some(&self.config.llm.model),
+                            hypothesis: Some(&candidate.hypothesis),
+                            reason: qsuite_factor_service::ArenaRejectReason::QualityFailed,
+                            summary_json: &summary_json,
+                        },
+                    )?;
+                    FactorService::record_mining_attempt_in(
+                        tx,
+                        CreateMiningAttemptInput {
+                            run_id: position.0,
+                            round_no: position.1,
+                            candidate_index: position.2,
+                            factor_id: None,
+                            expr_hash: Some(&compiled.expr_hash),
+                            canonical_hash: Some(&compiled.canonical_hash),
+                            hypothesis: Some(&candidate.hypothesis),
+                            raw_expr_toml: &candidate.expr_toml,
+                            repair_count: 0,
+                            outcome: QualityFailed,
+                            diagnostic_json: &diagnostic.to_string(),
+                        },
+                    )?;
+                    Ok((QualityFailed, feedback, (None, FactorStatus::Rejected)))
+                }
+            },
+        )?;
+        session
+            .hashes
+            .insert(dedup_key(&checked, auto_flip).to_owned(), persisted_entry);
+        Ok((outcome, feedback))
+    }
+
     fn process(
         &self,
         session: &mut MiningSession,
@@ -1516,6 +2092,7 @@ impl<'a> MineOrchestrator<'a> {
             )
         };
         let PendingCandidate {
+            spec,
             checked,
             expr_toml,
             evaluation,
@@ -1536,6 +2113,9 @@ impl<'a> MineOrchestrator<'a> {
         }
         if let Some(error) = context_error.take() {
             return Err(error);
+        }
+        if let Err(failures) = check_complexity_gate(&spec, &self.config.complexity_gate) {
+            return audit_rejection(RejectedCandidate::too_complex(&checked, failures));
         }
         let QualityEvaluation {
             report,
@@ -2199,7 +2779,10 @@ impl MineOrchestrator<'_> {
             }
         }
         let promoted = self.evaluate_probe_batch(session, &mut groups)?;
-        for group in groups {
+        for mut group in groups {
+            group.variants.retain(|(_, p)| {
+                check_complexity_gate(&p.spec, &self.config.complexity_gate).is_ok()
+            });
             let original = &mut *pending[group.index].1;
             let from = group.param.default_value;
             let mut samples: Vec<_> = group
@@ -2285,7 +2868,9 @@ impl MineOrchestrator<'_> {
                 .collect::<Vec<_>>();
             let meta = match session.evaluate(&mut refs, quality, warmup, true) {
                 Ok(meta) => meta,
-                Err(error) if days > loaded && !self.stop_flag.load(Ordering::Relaxed) => {
+                Err(error @ LlmError::Eval(_))
+                    if days > loaded && !self.stop_flag.load(Ordering::Relaxed) =>
+                {
                     log::warn!("Skipping probe warmup {days}: {error}");
                     jobs.retain(|(_, _, p)| p.checked.warmup_days < days);
                     continue;
@@ -2306,6 +2891,44 @@ impl MineOrchestrator<'_> {
 }
 type StagedCandidate<'a> = (usize, &'a GeneratedCandidate, Result<Precheck, LlmError>);
 impl MiningSession<'_> {
+    fn eval_config(&self) -> Result<&EvalConfig, LlmError> {
+        self.eval.as_ref().ok_or_else(|| {
+            LlmError::Config(format!(
+                "cross-sectional evaluation is not supported for market {:?}",
+                self.market
+            ))
+        })
+    }
+    fn eval_crypto_factor(
+        &mut self,
+        expr_toml: &str,
+        instruments: &[String],
+        eval_config: &qsuite_eval::TimeSeriesEvalConfig,
+        timing: &mut RoundTiming,
+    ) -> Result<qsuite_eval::TimeSeriesEvalReport, LlmError> {
+        let eval_req = qsuite_worker_proto::EvalCryptoFactorRequest {
+            spec_toml: expr_toml.to_owned(),
+            params: BTreeMap::new(),
+            instruments: instruments.to_vec(),
+            eval_config: eval_config.clone(),
+            include_series: false,
+        };
+        let req = qsuite_worker_proto::ComputeRequest::EvalCryptoFactor(Box::new(eval_req.clone()));
+        let resp = timed(&mut timing.eval_ms, || {
+            let mut supply = SupplyGuard::new(self.backend, ComputeKind::EvalCryptoFactor, 1, 1);
+            supply.backend().execute(req, self.stop)
+        })?;
+        match resp {
+            qsuite_worker_proto::ComputeResponse::CryptoFactorEvaluated(report) => {
+                qsuite_worker_proto::validate_crypto_eval_report(&eval_req, &report)
+                    .map_err(|e| LlmError::Parse(e.to_string()))?;
+                Ok(*report)
+            }
+            _ => Err(LlmError::Parse(
+                "unexpected compute response for EvalCryptoFactor".into(),
+            )),
+        }
+    }
     fn context(&self) -> &ContextMeta {
         self.context.as_ref().expect("loaded context")
     }
@@ -2313,13 +2936,13 @@ impl MiningSession<'_> {
         &self,
         warmup_days: usize,
         items: Vec<(i64, String)>,
-    ) -> ComputeFingerprintsBatch {
-        ComputeFingerprintsBatch {
-            eval: self.eval.clone(),
+    ) -> Result<ComputeFingerprintsBatch, LlmError> {
+        Ok(ComputeFingerprintsBatch {
+            eval: self.eval_config()?.clone(),
             fp: self.fp.clone(),
             warmup_days,
             items,
-        }
+        })
     }
     fn sync_history_meta_and_backfill(&mut self, store: &FactorService) -> Result<(), LlmError> {
         let start = Instant::now();
@@ -2383,7 +3006,7 @@ impl MiningSession<'_> {
             let mut seen = HashSet::new();
             let invalid = || LlmError::Parse("invalid fingerprint response".into());
             let total = missing_items.len();
-            let req = self.fingerprint_request(meta.warmup_days, missing_items);
+            let req = self.fingerprint_request(meta.warmup_days, missing_items)?;
             let mut supply =
                 SupplyGuard::new(self.backend, ComputeKind::ComputeFingerprints, total, total);
             let mut stream_err: Option<LlmError> = None;
@@ -2488,10 +3111,11 @@ impl MiningSession<'_> {
             vec![]
         };
         let count = jobs.len();
+        let eval = self.eval_config()?.clone();
         let mut supply = SupplyGuard::new(self.backend, ComputeKind::EvalCandidates, count, count);
         let out = supply.backend().eval_candidates(
             EvalCandidatesBatch {
-                eval: self.eval.clone(),
+                eval,
                 fp: self.fp.clone(),
                 quality_gate: quality.clone(),
                 warmup_days,
@@ -2534,6 +3158,17 @@ impl MiningSession<'_> {
             let (_, p) = jobs
                 .get_mut(result.key_id)
                 .ok_or_else(|| LlmError::Parse("unknown evaluation key".into()))?;
+            let expr_matches = (result.expr_toml == p.expr_toml
+                && result.unflipped_toml == p.unflipped_toml)
+                || (quality.auto_flip_sign
+                    && result.unflipped_toml.as_deref() == Some(p.expr_toml.as_str())
+                    && qsuite_worker_proto::gate::negate_factor_toml(&p.expr_toml)
+                        .is_ok_and(|flipped| flipped == result.expr_toml));
+            if !expr_matches {
+                return Err(LlmError::Parse(
+                    "candidate evaluation response expression mismatch".into(),
+                ));
+            }
             if p.expr_toml != result.expr_toml {
                 p.expr_toml = result.expr_toml;
                 p.spec = FactorSpec::parse_toml(&p.expr_toml)?;
@@ -2550,11 +3185,23 @@ impl MiningSession<'_> {
                         .fingerprint
                         .map(|wire| RawCandidateFingerprint::from_wire(wire, &out.blobs))
                         .transpose()?;
-                    if q.verdict.passed != fingerprint.is_some()
-                        || q.report.expr_hash != p.checked.expr_hash
-                    {
+                    if q.verdict.passed != fingerprint.is_some() {
                         return Err(LlmError::Parse("inconsistent candidate response".into()));
                     }
+                    let expected_eval = self.eval_config()?;
+                    let manifest_id = self.backend.manifest_id().ok_or_else(|| {
+                        LlmError::Parse(
+                            "missing trusted manifest_id for cross-sectional eval verification"
+                                .into(),
+                        )
+                    })?;
+                    qsuite_worker_proto::validate_candidate_eval_report(
+                        &p.expr_toml,
+                        expected_eval,
+                        &manifest_id,
+                        &q.report,
+                    )
+                    .map_err(|e| LlmError::Parse(e.to_string()))?;
                     if fingerprint.is_some() {
                         self.cleanup
                             .entry((out.meta.panel_scope.clone(), warmup_days))
@@ -2587,7 +3234,7 @@ impl MiningSession<'_> {
                 _ => None,
             })
             .collect::<Vec<_>>();
-        self.round_fields = batch_fields(&self.eval, jobs.iter().map(|(_, p)| &p.spec))?;
+        self.round_fields = batch_fields(self.eval_config()?, jobs.iter().map(|(_, p)| &p.spec))?;
         self.evaluate(&mut jobs, quality, warmup_days, false)?;
         Ok(())
     }
@@ -2648,7 +3295,7 @@ impl MiningSession<'_> {
         if !mismatched.is_empty() {
             let expected = mismatched.len();
             let mut seen = 0usize;
-            let req = self.fingerprint_request(meta.warmup_days, mismatched);
+            let req = self.fingerprint_request(meta.warmup_days, mismatched)?;
             let mut supply = SupplyGuard::new(
                 self.backend,
                 ComputeKind::RefreshFingerprints,
@@ -2711,10 +3358,11 @@ impl MiningSession<'_> {
         let units = total_hist.saturating_add(intra_round_pairs.len()).max(1);
         let par = candidates.len().max(1);
         let meta = self.context().clone();
+        let eval = self.eval_config()?.clone();
         let mut supply = SupplyGuard::new(self.backend, ComputeKind::ExactDedup, units, par);
         let mut out = supply.backend().exact_dedup(
             ExactDedupBatch {
-                eval: self.eval.clone(),
+                eval,
                 fp: self.fp.clone(),
                 dedup_gate: gate.clone(),
                 panel_scope: meta.panel_scope,

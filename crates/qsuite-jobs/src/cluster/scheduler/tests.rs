@@ -4879,6 +4879,7 @@ fn open_ended_gru_uses_latest_market_date_blocks_gap_and_sets_worker_wait() {
 async fn saturated_worker_projects_worker_wait_and_preserves_backoff_precedence() {
     let (_d, c) = cluster();
     let (id, mut eval_backend) = task_backend(&c);
+    eval_backend.set_test_manifest("test-manifest");
     let (mut w, mut rx) = node(1, 4);
     let (gru_tx, _gru_rx) = oneshot::channel();
     w.pending.insert(
@@ -4933,10 +4934,20 @@ async fn saturated_worker_projects_worker_wait_and_preserves_backoff_precedence(
         else {
             panic!("expected EvalSingleFactor after GRU finishes");
         };
-        let MasterToWorker::Request { req_id, .. } = MasterToWorker::decode(&frame).unwrap() else {
+        let MasterToWorker::Request {
+            req_id,
+            manifest_id,
+            ..
+        } = MasterToWorker::decode(&frame).unwrap()
+        else {
             panic!("expected Request");
         };
+        let manifest_id = manifest_id.expect("EvalSingleFactor must carry pinned manifest_id");
         let day: qsuite_core::TradeDate = "2025-01-02".parse().unwrap();
+        let req_eval_cfg = qsuite_eval::EvalConfig::new(day);
+        let checked_close =
+            qsuite_factor::compile_expr(qsuite_core::MarketDomain::CnA, "[steps]\noutput='close'")
+                .unwrap();
         let ic = qsuite_eval::IcSummary {
             periods: 1,
             mean: None,
@@ -4946,28 +4957,36 @@ async fn saturated_worker_projects_worker_wait_and_preserves_backoff_precedence(
             t_stat: None,
             win_rate: None,
         };
+        let summary_cfg = qsuite_eval::EvalSummaryConfig {
+            start_date: day,
+            end_date: day,
+            data_latest_date: day,
+            trading_days: 1,
+            warmup_days: 0,
+            universe: req_eval_cfg.universe.to_string(),
+            benchmark: req_eval_cfg.resolved_benchmark().to_string(),
+            min_list_days: req_eval_cfg.min_list_days,
+            neutralize: qsuite_eval::NeutralizeMode::default_for(&req_eval_cfg.universe),
+            exec_price: req_eval_cfg.exec_price,
+            truncation: 0.08,
+            decay: 0,
+            booksize: 10_000_000.0,
+            ic_horizon: 1,
+            quantiles: true,
+        };
+        let eval_config_hash = qsuite_eval::cross_sectional_eval_config_hash(
+            &summary_cfg,
+            &std::collections::BTreeMap::new(),
+            &manifest_id,
+            None,
+        )
+        .unwrap();
         let report = qsuite_eval::FactorEvalReport {
             research: None,
-            expr_hash: "0".repeat(64),
-            eval_config_hash: "0".repeat(64),
+            expr_hash: checked_close.expr_hash,
+            eval_config_hash,
             param_overrides_json: "{}".into(),
-            config: qsuite_eval::EvalSummaryConfig {
-                start_date: day,
-                end_date: day,
-                data_latest_date: day,
-                trading_days: 1,
-                warmup_days: 0,
-                universe: "all-stock".into(),
-                benchmark: "000300.SH".into(),
-                min_list_days: 0,
-                neutralize: qsuite_eval::NeutralizeMode::None,
-                exec_price: qsuite_eval::ExecPriceMode::Open,
-                truncation: 0.08,
-                decay: 0,
-                booksize: 10_000_000.0,
-                ic_horizon: 1,
-                quantiles: false,
-            },
+            config: summary_cfg,
             ic: ic.clone(),
             rank_ic: ic,
             portfolio: qsuite_eval::PortfolioMetrics {

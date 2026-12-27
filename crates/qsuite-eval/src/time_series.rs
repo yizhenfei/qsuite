@@ -22,30 +22,52 @@ const DAYS_PER_YEAR: f64 = 365.0;
 const MAD_SCALE: f64 = 1.4826;
 const ZERO_STD_EPS: f64 = 1e-12;
 
-fn ts_config_hash(
-    view: &CryptoDataView,
-    cfg: &TimeSeriesEvalConfig,
+pub fn time_series_eval_config_hash(
     expr_hash: &str,
+    instruments: &[String],
+    cfg: &TimeSeriesEvalConfig,
+    data_cutoff_time_ms: i64,
 ) -> Result<String, EvalError> {
+    let canonical_ids: Vec<String> = instruments
+        .iter()
+        .map(|s| {
+            s.trim()
+                .parse::<CryptoInstrumentId>()
+                .map(|id| id.to_string())
+                .map_err(|e| {
+                    EvalError::InvalidConfig(format!("invalid crypto instrument {s:?}: {e}"))
+                })
+        })
+        .collect::<Result<_, _>>()?;
     let bytes = serde_json::to_vec(&(
         expr_hash,
         cfg.interval.as_str(),
         cfg.start_time_ms,
         cfg.end_time_ms,
-        view.data_cutoff_time_ms,
+        data_cutoff_time_ms,
         cfg.position_mode,
         cfg.exec_price,
         cfg.fee_bps.to_bits(),
         cfg.resolved_norm_window(),
         cfg.z_max.to_bits(),
         &cfg.param_overrides,
-        view.instrument_ids
-            .iter()
-            .map(ToString::to_string)
-            .collect::<Vec<_>>(),
+        canonical_ids,
     ))
     .map_err(|e| EvalError::DataError(e.to_string()))?;
     Ok(format!("{:x}", Sha256::digest(bytes)))
+}
+
+fn ts_config_hash(
+    view: &CryptoDataView,
+    cfg: &TimeSeriesEvalConfig,
+    expr_hash: &str,
+) -> Result<String, EvalError> {
+    let instruments: Vec<String> = view
+        .instrument_ids
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    time_series_eval_config_hash(expr_hash, &instruments, cfg, view.data_cutoff_time_ms)
 }
 
 fn median_sorted(values: &mut [f64]) -> f64 {
@@ -684,6 +706,7 @@ pub fn evaluate_time_series_positions(
             .map(ToString::to_string)
             .collect(),
         position_mode: config.position_mode,
+        exec_price: Some(config.exec_price),
         fee_bps: config.fee_bps,
         start_time_ms: view.panel.bar_times[eval_start].as_millis(),
         end_time_ms: view.panel.bar_times[rows - 1].as_millis() + step,

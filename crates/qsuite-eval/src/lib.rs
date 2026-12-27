@@ -30,7 +30,8 @@ pub use time_series::{
     TimeSeriesDailyRow, TimeSeriesEvalConfig, TimeSeriesEvalMetrics, TimeSeriesEvalReport,
     TimeSeriesFingerprint, TimeSeriesPositionMode, TimeSeriesSubperiodMetric,
     build_time_series_fingerprint, evaluate_time_series_factor, evaluate_time_series_on_view,
-    evaluate_time_series_positions, map_signals_to_positions, time_series_fingerprint_similarity,
+    evaluate_time_series_positions, map_signals_to_positions, time_series_eval_config_hash,
+    time_series_fingerprint_similarity,
 };
 
 use qsuite_data_engine::DataEngine;
@@ -56,6 +57,15 @@ fn fingerprint(
     extra: Option<(Option<qsuite_factor_types::eval::HeadEvalSpec>, Option<f64>)>,
 ) -> String {
     config_hash(c, params, manifest_id, extra).expect("serializable eval config")
+}
+
+pub fn cross_sectional_eval_config_hash(
+    c: &EvalSummaryConfig,
+    params: &BTreeMap<String, serde_json::Value>,
+    manifest_id: &str,
+    extra: Option<(Option<qsuite_factor_types::eval::HeadEvalSpec>, Option<f64>)>,
+) -> Result<String, serde_json::Error> {
+    config_hash(c, params, manifest_id, extra)
 }
 
 fn config_hash(
@@ -397,13 +407,13 @@ impl EvalContext<'_> {
     }
 }
 
-fn report_params(
+pub fn canonical_param_overrides(
     effective: &FactorSpec,
-    config: &EvalConfig,
+    param_overrides: &[(String, String)],
 ) -> BTreeMap<String, serde_json::Value> {
     let mut params = BTreeMap::new();
     for (key, value) in &effective.effective_params {
-        if config.param_overrides.iter().any(|(k, _)| k == key) {
+        if param_overrides.iter().any(|(k, _)| k == key) {
             let value = match value {
                 ParamValue::Int(v) => serde_json::Value::from(*v),
                 ParamValue::Float(bits) => {
@@ -419,6 +429,13 @@ fn report_params(
         }
     }
     params
+}
+
+fn report_params(
+    effective: &FactorSpec,
+    config: &EvalConfig,
+) -> BTreeMap<String, serde_json::Value> {
+    canonical_param_overrides(effective, &config.param_overrides)
 }
 
 fn summary_config(

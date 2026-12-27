@@ -3231,6 +3231,1431 @@ async fn sharded_gru_and_combine_validate_checkpoints_across_restart() {
     cluster.finish().await;
 }
 
+#[tokio::test]
+async fn qa_restart_partial_recovers_usage_and_enforces_output_token_cap() {
+    use qsuite_factor_service::{
+        CreateMiningAttemptInput, CreateMiningMessageInput, CreateMiningRunInput,
+        MiningMessageRole, MiningOutcome,
+    };
+    use qsuite_jobs::{ApproveLlmMiningProposalInput, CreateLlmMiningProposalInput, TaskActor};
+
+    let server = Server::new(0).await;
+    let layout_seed = qsuite_storage::config::resolve(Some(server.path.clone())).unwrap();
+    let store_seed = FactorService::open_pool_default(layout_seed.db_path()).unwrap();
+    seed_study(&store_seed, "default");
+    common::seed_range(&store_seed, "default", "2024-01-05", "2024-01-24");
+    drop(store_seed);
+
+    let mut cfg_seed = JobsConfig::new(layout_seed);
+    cfg_seed
+        .llm_api_keys
+        .insert("deepseek".into(), "test-key".into());
+    let m2 = JobManager::new(cfg_seed).unwrap();
+    let mut prov_input = m2.store().get_provider("deepseek").unwrap().input;
+    prov_input.endpoint = server.endpoint.clone();
+    m2.store().update_provider("deepseek", &prov_input).unwrap();
+
+    let proposal = m2
+        .create_llm_mining_proposal(
+            &TaskActor::Research {
+                principal_id: "pid-qa-partial".into(),
+            },
+            "qa",
+            "1",
+            CreateLlmMiningProposalInput {
+                title: Some("qa_restart_partial".into()),
+                topic: "partial restart recovery".into(),
+                preferred_field_groups: vec![],
+                guidance_notes: None,
+                max_two_sided_turnover: None,
+                max_ast_nodes: None,
+                max_ast_depth: None,
+                max_candidates: 16,
+                max_rounds: Some(4),
+                max_total_cost: None,
+                max_total_output_tokens: Some(10),
+                requested_model_id: Some(1),
+            },
+        )
+        .unwrap();
+    let approved = m2
+        .approve_llm_mining_proposal(
+            &TaskActor::Admin,
+            "admin",
+            proposal.id,
+            ApproveLlmMiningProposalInput::default(),
+        )
+        .unwrap();
+    let job_id = approved.job_id.unwrap();
+
+    // Seed the exact post-crash DB state while no scheduler is running:
+    // status = queued (ready for restart recovery), rounds_completed = 0, 8-candidate assistant
+    // message + confirmed mining_requests (output_tokens = 10, reported_cost = 1.25), and
+    // 4 of 8 mining_attempts already persisted.
+    let job = m2.store().get_job(job_id).unwrap();
+    let mut parsed_cfg = qsuite_mining::MineConfig::deserialize_toml(&job.config_toml).unwrap();
+    let model = m2.store().get_model(job.model_id).unwrap();
+    let provider = m2.store().get_provider(&model.provider_id).unwrap();
+    parsed_cfg.llm.protocol = provider.protocol.clone();
+    parsed_cfg.llm.model = model.api_model.clone();
+    parsed_cfg.llm.endpoint = provider.endpoint.clone();
+    if !model.supports_temperature {
+        parsed_cfg.llm.temperature = None;
+    }
+    if !model.supports_json_object {
+        parsed_cfg.llm.supports_json_object = false;
+    }
+    let config_hash = parsed_cfg.config_hash();
+    let fs = m2.factor_service();
+    let run = fs
+        .create_mining_run_in_arena(
+            job.mining_arena_id,
+            CreateMiningRunInput {
+                model: &parsed_cfg.llm.model,
+                endpoint: &parsed_cfg.llm.endpoint,
+                config_hash: &config_hash,
+                config_toml: &job.config_toml,
+            },
+        )
+        .unwrap();
+    let exprs: Vec<String> = (1..=8)
+        .map(|k| format!("[steps]\noutput = 'ts_ret(close, {k})'"))
+        .collect();
+    let cands_json: Vec<serde_json::Value> = exprs
+        .iter()
+        .enumerate()
+        .map(|(i, e)| {
+            serde_json::json!({
+                "name": format!("p_{i}"),
+                "hypothesis": "h",
+                "expr_toml": e,
+                "parent_refs": []
+            })
+        })
+        .collect();
+    let assistant_content = serde_json::json!({ "candidates": cands_json }).to_string();
+    fs.record_mining_message(CreateMiningMessageInput {
+        run_id: run.id,
+        round_no: 0,
+        seq: 1,
+        role: MiningMessageRole::System,
+        content: "sys",
+        reasoning_content: None,
+        parse_error: None,
+        prompt_tokens: None,
+        cached_tokens: None,
+        completion_tokens: None,
+        llm_ms: None,
+    })
+    .unwrap();
+    fs.record_mining_message(CreateMiningMessageInput {
+        run_id: run.id,
+        round_no: 0,
+        seq: 2,
+        role: MiningMessageRole::User,
+        content: "opening",
+        reasoning_content: None,
+        parse_error: None,
+        prompt_tokens: None,
+        cached_tokens: None,
+        completion_tokens: None,
+        llm_ms: None,
+    })
+    .unwrap();
+    fs.record_mining_message(CreateMiningMessageInput {
+        run_id: run.id,
+        round_no: 1,
+        seq: 3,
+        role: MiningMessageRole::Assistant,
+        content: &assistant_content,
+        reasoning_content: None,
+        parse_error: None,
+        prompt_tokens: Some(55),
+        cached_tokens: Some(30),
+        completion_tokens: Some(10),
+        llm_ms: Some(12),
+    })
+    .unwrap();
+    for (idx, e) in exprs.iter().take(4).enumerate() {
+        fs.record_mining_attempt(CreateMiningAttemptInput {
+            run_id: run.id,
+            round_no: 1,
+            candidate_index: idx,
+            factor_id: None,
+            expr_hash: Some(&format!("partial_h_{idx}")),
+            canonical_hash: None,
+            hypothesis: Some("h"),
+            raw_expr_toml: e,
+            repair_count: 0,
+            outcome: MiningOutcome::QualityFailed,
+            diagnostic_json: &serde_json::json!({
+                "feedback": {
+                    "candidate_index": idx,
+                    "name": format!("p_{idx}"),
+                    "outcome": {"kind": "quality_failed", "reason": "mock"}
+                }
+            })
+            .to_string(),
+        })
+        .unwrap();
+    }
+    let resp_json = serde_json::json!({
+        "content": assistant_content,
+        "reasoning_content": null,
+        "usage": {
+            "prompt_tokens": 55,
+            "cached_tokens": 30,
+            "prompt_cache_miss_tokens": 25,
+            "completion_tokens": 10,
+            "reported_cost": "1.25"
+        }
+    })
+    .to_string();
+    m2.db_pool()
+        .write_tx(|tx| {
+            tx.execute(
+                "DELETE FROM mining_requests WHERE task_id = ?1",
+                [job_id],
+            )?;
+            tx.execute(
+                "DELETE FROM mining_round_metrics WHERE job_id = ?1",
+                [job_id],
+            )?;
+            tx.execute(
+                "INSERT INTO mining_requests(task_id, run_id, round_no, digest, response_json, reconcile_status, updated_at)
+                 VALUES (?1, ?2, 1, 'd1', ?3, 'confirmed', '2026-01-01T00:00:00Z')",
+                rusqlite::params![job_id, run.id, resp_json],
+            )?;
+            tx.execute(
+                "UPDATE jobs SET current_run_id = ?2, waves_completed = 0, total_rounds = 0,
+                 total_generated = 0, total_accepted = 0, total_cost = '0', total_output_tokens = 0
+                 WHERE task_id = ?1",
+                rusqlite::params![job_id, run.id],
+            )?;
+            tx.execute(
+                "UPDATE tasks SET status = 'queued', stop_reason = NULL, error_message = NULL,
+                 finished_at = NULL WHERE task_id = ?1",
+                [job_id],
+            )?;
+            Ok::<_, qsuite_jobs::JobsError>(())
+        })
+        .unwrap();
+    drop(m2);
+
+    // Restart cluster (scheduler + local worker) on the exact same DB and verify:
+    // 1) remaining 4 candidates are evaluated (total 8 attempts),
+    // 2) output_tokens = 10 & total_cost = 1.25 recovered from mining_requests,
+    // 3) max_total_output_tokens = 10 triggers stop_reason = total_output_tokens_exceeded,
+    // 4) zero extra LLM HTTP requests are issued to `server`.
+    let cluster2 = Cluster::start(&server, 1).await;
+    let state = cluster2.terminal(job_id).await;
+    assert_eq!(
+        state.status,
+        JobStatus::Completed,
+        "logs={:?}",
+        cluster2
+            .manager
+            .read_logs(job_id, 0, 64000)
+            .await
+            .unwrap()
+            .content
+    );
+    assert_eq!(
+        state.stop_reason.as_deref(),
+        Some("total_output_tokens_exceeded")
+    );
+    assert_eq!(state.total_generated, 8);
+    assert_eq!(state.total_output_tokens, 10);
+    assert_eq!(state.total_cost, Decimal::from_str_exact("1.25").unwrap());
+    assert_eq!(
+        cluster2
+            .manager
+            .factor_service()
+            .list_mining_attempts(run.id)
+            .unwrap()
+            .len(),
+        8
+    );
+    // Ensure server received NO extra LLM request during partial recovery.
+    assert!(
+        timeout(Duration::from_millis(200), server.request())
+            .await
+            .is_err(),
+        "must not issue a round 2 LLM request after recovered output_tokens hit cap"
+    );
+    cluster2.finish().await;
+}
+
+#[tokio::test]
+async fn qa_abrupt_crash_after_summary_reconciles_tokens_cost_and_max_candidates() {
+    use qsuite_factor_service::{
+        CreateMiningAttemptInput, CreateMiningMessageInput, CreateMiningRunInput,
+        MiningMessageRole, MiningOutcome, MiningRunStatus, UpdateMiningRunInput,
+    };
+    use qsuite_jobs::{
+        ApproveLlmMiningProposalInput, CreateLlmMiningProposalInput, JobStatus, TaskActor,
+        UpdateSiteSettingsInput,
+    };
+    use rust_decimal::Decimal;
+
+    struct Case {
+        label: &'static str,
+        max_candidates: usize,
+        max_total_output_tokens: Option<u64>,
+        max_total_cost: Option<&'static str>,
+        expected_stop: &'static str,
+    }
+
+    let cases = [
+        Case {
+            label: "qa_abrupt_tokens",
+            max_candidates: 16,
+            max_total_output_tokens: Some(10),
+            max_total_cost: None,
+            expected_stop: "total_output_tokens_exceeded",
+        },
+        Case {
+            label: "qa_abrupt_cost",
+            max_candidates: 16,
+            max_total_output_tokens: None,
+            max_total_cost: Some("0.18"),
+            expected_stop: "total_cost_exceeded",
+        },
+        Case {
+            label: "qa_abrupt_max_candidates_8",
+            max_candidates: 8,
+            max_total_output_tokens: None,
+            max_total_cost: None,
+            expected_stop: "max_candidates_reached",
+        },
+    ];
+
+    for case in cases {
+        let server = Server::new(0).await;
+        let layout_seed = qsuite_storage::config::resolve(Some(server.path.clone())).unwrap();
+        let store_seed = FactorService::open_pool_default(layout_seed.db_path()).unwrap();
+        seed_study(&store_seed, "default");
+        common::seed_range(&store_seed, "default", "2024-01-05", "2024-01-24");
+        drop(store_seed);
+
+        let mut cfg_seed = JobsConfig::new(layout_seed);
+        cfg_seed
+            .llm_api_keys
+            .insert("deepseek".into(), "test-key".into());
+        let m2 = JobManager::new(cfg_seed).unwrap();
+        let mut prov_input = m2.store().get_provider("deepseek").unwrap().input;
+        prov_input.endpoint = server.endpoint.clone();
+        m2.store().update_provider("deepseek", &prov_input).unwrap();
+        // Set USD->CNY rate = 6.68 so 0.18 USD = 1.2024 CNY <= 1.25 CNY reported_cost.
+        m2.update_site_settings(UpdateSiteSettingsInput {
+            usd_to_cny: Some(Decimal::from_str_exact("6.68").unwrap()),
+            ..Default::default()
+        })
+        .unwrap();
+
+        let proposal = m2
+            .create_llm_mining_proposal(
+                &TaskActor::Research {
+                    principal_id: format!("pid-{}", case.label),
+                },
+                "qa",
+                "1",
+                CreateLlmMiningProposalInput {
+                    title: Some(case.label.into()),
+                    topic: format!("abrupt crash reconcile {}", case.label),
+                    preferred_field_groups: vec![],
+                    guidance_notes: None,
+                    max_two_sided_turnover: None,
+                    max_ast_nodes: None,
+                    max_ast_depth: None,
+                    max_candidates: case.max_candidates,
+                    max_rounds: Some(4),
+                    max_total_cost: case
+                        .max_total_cost
+                        .map(|s| Decimal::from_str_exact(s).unwrap()),
+                    max_total_output_tokens: case.max_total_output_tokens,
+                    requested_model_id: Some(1),
+                },
+            )
+            .unwrap();
+        let approved = m2
+            .approve_llm_mining_proposal(
+                &TaskActor::Admin,
+                "admin",
+                proposal.id,
+                ApproveLlmMiningProposalInput::default(),
+            )
+            .unwrap();
+        let job_id = approved.job_id.unwrap();
+
+        let job = m2.store().get_job(job_id).unwrap();
+        let mut parsed_cfg = qsuite_mining::MineConfig::deserialize_toml(&job.config_toml).unwrap();
+        let model = m2.store().get_model(job.model_id).unwrap();
+        let provider = m2.store().get_provider(&model.provider_id).unwrap();
+        parsed_cfg.llm.protocol = provider.protocol.clone();
+        parsed_cfg.llm.model = model.api_model.clone();
+        parsed_cfg.llm.endpoint = provider.endpoint.clone();
+        if !model.supports_temperature {
+            parsed_cfg.llm.temperature = None;
+        }
+        if !model.supports_json_object {
+            parsed_cfg.llm.supports_json_object = false;
+        }
+        let config_hash = parsed_cfg.config_hash();
+        let fs = m2.factor_service();
+        let run = fs
+            .create_mining_run_in_arena(
+                job.mining_arena_id,
+                CreateMiningRunInput {
+                    model: &parsed_cfg.llm.model,
+                    endpoint: &parsed_cfg.llm.endpoint,
+                    config_hash: &config_hash,
+                    config_toml: &job.config_toml,
+                },
+            )
+            .unwrap();
+        let exprs: Vec<String> = (1..=8)
+            .map(|k| format!("[steps]\noutput = 'ts_ret(close, {k})'"))
+            .collect();
+        let cands_json: Vec<serde_json::Value> = exprs
+            .iter()
+            .enumerate()
+            .map(|(i, e)| {
+                serde_json::json!({
+                    "name": format!("a_{i}"),
+                    "hypothesis": "h",
+                    "expr_toml": e,
+                    "parent_refs": []
+                })
+            })
+            .collect();
+        let assistant_content = serde_json::json!({ "candidates": cands_json }).to_string();
+        fs.record_mining_message(CreateMiningMessageInput {
+            run_id: run.id,
+            round_no: 0,
+            seq: 1,
+            role: MiningMessageRole::System,
+            content: "sys",
+            reasoning_content: None,
+            parse_error: None,
+            prompt_tokens: None,
+            cached_tokens: None,
+            completion_tokens: None,
+            llm_ms: None,
+        })
+        .unwrap();
+        fs.record_mining_message(CreateMiningMessageInput {
+            run_id: run.id,
+            round_no: 0,
+            seq: 2,
+            role: MiningMessageRole::User,
+            content: "opening",
+            reasoning_content: None,
+            parse_error: None,
+            prompt_tokens: None,
+            cached_tokens: None,
+            completion_tokens: None,
+            llm_ms: None,
+        })
+        .unwrap();
+        fs.record_mining_message(CreateMiningMessageInput {
+            run_id: run.id,
+            round_no: 1,
+            seq: 3,
+            role: MiningMessageRole::Assistant,
+            content: &assistant_content,
+            reasoning_content: None,
+            parse_error: None,
+            prompt_tokens: Some(80),
+            cached_tokens: Some(30),
+            completion_tokens: Some(10),
+            llm_ms: Some(15),
+        })
+        .unwrap();
+        for (idx, e) in exprs.iter().enumerate() {
+            fs.record_mining_attempt(CreateMiningAttemptInput {
+                run_id: run.id,
+                round_no: 1,
+                candidate_index: idx,
+                factor_id: None,
+                expr_hash: Some(&format!("abrupt_h_{idx}")),
+                canonical_hash: None,
+                hypothesis: Some("h"),
+                raw_expr_toml: e,
+                repair_count: 0,
+                outcome: MiningOutcome::QualityFailed,
+                diagnostic_json: &serde_json::json!({
+                    "feedback": {
+                        "candidate_index": idx,
+                        "name": format!("a_{idx}"),
+                        "outcome": {"kind": "quality_failed", "reason": "mock"}
+                    }
+                })
+                .to_string(),
+            })
+            .unwrap();
+        }
+        // Simulate abrupt exit AFTER mining_runs.rounds_completed = 1 was committed,
+        // BEFORE wave.rs callback / store.record_round wrote mining_round_metrics.
+        fs.update_mining_run(UpdateMiningRunInput {
+            run_id: run.id,
+            status: MiningRunStatus::Running,
+            rounds_completed: 1,
+            total_generated: 8,
+            total_accepted: 0,
+            prompt_tokens: 80,
+            completion_tokens: 10,
+        })
+        .unwrap();
+        let resp_json = serde_json::json!({
+            "content": assistant_content,
+            "reasoning_content": null,
+            "usage": {
+                "prompt_tokens": 80,
+                "cached_tokens": 30,
+                "prompt_cache_miss_tokens": 50,
+                "completion_tokens": 10,
+                "reported_cost": "1.25"
+            }
+        })
+        .to_string();
+        m2.db_pool()
+            .write_tx(|tx| {
+                tx.execute("DELETE FROM mining_requests WHERE task_id = ?1", [job_id])?;
+                tx.execute(
+                    "DELETE FROM mining_round_metrics WHERE job_id = ?1",
+                    [job_id],
+                )?;
+                tx.execute(
+                    "INSERT INTO mining_requests(task_id, run_id, round_no, digest, response_json, reconcile_status, updated_at)
+                     VALUES (?1, ?2, 1, 'd1', ?3, 'confirmed', '2026-01-01T00:00:00Z')",
+                    rusqlite::params![job_id, run.id, resp_json],
+                )?;
+                tx.execute(
+                    "UPDATE jobs SET current_run_id = ?2, waves_completed = 0, total_rounds = 0,
+                     total_generated = 0, total_accepted = 0, total_cost = '0', total_output_tokens = 0
+                     WHERE task_id = ?1",
+                    rusqlite::params![job_id, run.id],
+                )?;
+                tx.execute(
+                    "UPDATE tasks SET status = 'queued', stop_reason = NULL, error_message = NULL,
+                     finished_at = NULL WHERE task_id = ?1",
+                    [job_id],
+                )?;
+                Ok::<_, qsuite_jobs::JobsError>(())
+            })
+            .unwrap();
+        drop(m2);
+
+        let cluster2 = Cluster::start(&server, 1).await;
+        let state = cluster2.terminal(job_id).await;
+        assert_eq!(state.status, JobStatus::Completed, "case={}", case.label);
+        assert_eq!(
+            state.stop_reason.as_deref(),
+            Some(case.expected_stop),
+            "case={}",
+            case.label
+        );
+        assert_eq!(state.total_rounds, 1, "case={}", case.label);
+        assert_eq!(state.total_generated, 8, "case={}", case.label);
+        assert_eq!(state.total_output_tokens, 10, "case={}", case.label);
+        assert_eq!(
+            state.total_cost,
+            Decimal::from_str_exact("1.25").unwrap(),
+            "case={}",
+            case.label
+        );
+        assert!(
+            timeout(Duration::from_millis(200), server.request())
+                .await
+                .is_err(),
+            "case={} must not issue any new LLM request after reconciling round 1",
+            case.label
+        );
+        let run_after = cluster2
+            .manager
+            .factor_service()
+            .get_mining_run(run.id)
+            .unwrap();
+        let expected_run_status = if case.expected_stop == "max_candidates_reached" {
+            MiningRunStatus::Completed
+        } else {
+            MiningRunStatus::Stopped
+        };
+        assert_eq!(
+            run_after.status, expected_run_status,
+            "case={} must finalize mining_runs status instead of leaving it running",
+            case.label
+        );
+        assert_eq!(run_after.total_generated, 8, "case={}", case.label);
+        assert_eq!(run_after.prompt_tokens, 80, "case={}", case.label);
+        assert_eq!(run_after.completion_tokens, 10, "case={}", case.label);
+        cluster2.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn qa_abrupt_parse_restart_keeps_single_assistant_and_single_billing() {
+    use qsuite_factor_service::{
+        CreateMiningMessageInput, CreateMiningRunInput, MiningMessageRole, MiningRunStatus,
+        UpdateMiningRunInput,
+    };
+    use qsuite_jobs::{
+        ApproveLlmMiningProposalInput, CreateLlmMiningProposalInput, JobStatus, TaskActor,
+    };
+    use rust_decimal::Decimal;
+
+    let server = Server::new(0).await;
+    let layout_seed = qsuite_storage::config::resolve(Some(server.path.clone())).unwrap();
+    let store_seed = FactorService::open_pool_default(layout_seed.db_path()).unwrap();
+    seed_study(&store_seed, "default");
+    common::seed_range(&store_seed, "default", "2024-01-05", "2024-01-24");
+    drop(store_seed);
+
+    let mut cfg_seed = JobsConfig::new(layout_seed);
+    cfg_seed
+        .llm_api_keys
+        .insert("deepseek".into(), "test-key".into());
+    let m2 = JobManager::new(cfg_seed).unwrap();
+    let mut prov_input = m2.store().get_provider("deepseek").unwrap().input;
+    prov_input.endpoint = server.endpoint.clone();
+    m2.store().update_provider("deepseek", &prov_input).unwrap();
+
+    let proposal = m2
+        .create_llm_mining_proposal(
+            &TaskActor::Research {
+                principal_id: "pid-qa-abrupt-parse".into(),
+            },
+            "qa",
+            "1",
+            CreateLlmMiningProposalInput {
+                title: Some("qa_abrupt_parse".into()),
+                topic: "abrupt parse crash recovery".into(),
+                preferred_field_groups: vec![],
+                guidance_notes: None,
+                max_two_sided_turnover: None,
+                max_ast_nodes: None,
+                max_ast_depth: None,
+                max_candidates: 8,
+                max_rounds: Some(1),
+                max_total_cost: None,
+                max_total_output_tokens: None,
+                requested_model_id: Some(1),
+            },
+        )
+        .unwrap();
+    let approved = m2
+        .approve_llm_mining_proposal(
+            &TaskActor::Admin,
+            "admin",
+            proposal.id,
+            ApproveLlmMiningProposalInput::default(),
+        )
+        .unwrap();
+    let job_id = approved.job_id.unwrap();
+
+    let job = m2.store().get_job(job_id).unwrap();
+    let mut parsed_cfg = qsuite_mining::MineConfig::deserialize_toml(&job.config_toml).unwrap();
+    let model = m2.store().get_model(job.model_id).unwrap();
+    let provider = m2.store().get_provider(&model.provider_id).unwrap();
+    parsed_cfg.llm.protocol = provider.protocol.clone();
+    parsed_cfg.llm.model = model.api_model.clone();
+    parsed_cfg.llm.endpoint = provider.endpoint.clone();
+    if !model.supports_temperature {
+        parsed_cfg.llm.temperature = None;
+    }
+    if !model.supports_json_object {
+        parsed_cfg.llm.supports_json_object = false;
+    }
+    let config_hash = parsed_cfg.config_hash();
+    let fs = m2.factor_service();
+    let run = fs
+        .create_mining_run_in_arena(
+            job.mining_arena_id,
+            CreateMiningRunInput {
+                model: &parsed_cfg.llm.model,
+                endpoint: &parsed_cfg.llm.endpoint,
+                config_hash: &config_hash,
+                config_toml: &job.config_toml,
+            },
+        )
+        .unwrap();
+    fs.record_mining_message(CreateMiningMessageInput {
+        run_id: run.id,
+        round_no: 0,
+        seq: 1,
+        role: MiningMessageRole::System,
+        content: "sys",
+        reasoning_content: None,
+        parse_error: None,
+        prompt_tokens: None,
+        cached_tokens: None,
+        completion_tokens: None,
+        llm_ms: None,
+    })
+    .unwrap();
+    fs.record_mining_message(CreateMiningMessageInput {
+        run_id: run.id,
+        round_no: 0,
+        seq: 2,
+        role: MiningMessageRole::User,
+        content: "opening",
+        reasoning_content: None,
+        parse_error: None,
+        prompt_tokens: None,
+        cached_tokens: None,
+        completion_tokens: None,
+        llm_ms: None,
+    })
+    .unwrap();
+    fs.record_mining_message(CreateMiningMessageInput {
+        run_id: run.id,
+        round_no: 1,
+        seq: 3,
+        role: MiningMessageRole::Assistant,
+        content: "{not valid json",
+        reasoning_content: None,
+        parse_error: Some("invalid json"),
+        prompt_tokens: Some(80),
+        cached_tokens: Some(0),
+        completion_tokens: Some(10),
+        llm_ms: Some(8),
+    })
+    .unwrap();
+    fs.update_mining_run(UpdateMiningRunInput {
+        run_id: run.id,
+        status: MiningRunStatus::Running,
+        rounds_completed: 0,
+        total_generated: 0,
+        total_accepted: 0,
+        prompt_tokens: 80,
+        completion_tokens: 10,
+    })
+    .unwrap();
+    let resp_json = serde_json::json!({
+        "content": "{not valid json",
+        "reasoning_content": null,
+        "usage": {
+            "prompt_tokens": 80,
+            "cached_tokens": 0,
+            "prompt_cache_miss_tokens": 80,
+            "completion_tokens": 10,
+            "reported_cost": "0.50"
+        }
+    })
+    .to_string();
+    m2.db_pool()
+        .write_tx(|tx| {
+            tx.execute("DELETE FROM mining_requests WHERE task_id = ?1", [job_id])?;
+            tx.execute(
+                "DELETE FROM mining_round_metrics WHERE job_id = ?1",
+                [job_id],
+            )?;
+            tx.execute(
+                "INSERT INTO mining_requests(task_id, run_id, round_no, digest, response_json, reconcile_status, updated_at)
+                 VALUES (?1, ?2, 1, 'd1', ?3, 'confirmed', '2026-01-01T00:00:00Z')",
+                rusqlite::params![job_id, run.id, resp_json],
+            )?;
+            tx.execute(
+                "UPDATE jobs SET current_run_id = ?2, waves_completed = 0, total_rounds = 0,
+                 total_generated = 0, total_accepted = 0, total_cost = '0', total_output_tokens = 0
+                 WHERE task_id = ?1",
+                rusqlite::params![job_id, run.id],
+            )?;
+            tx.execute(
+                "UPDATE tasks SET status = 'queued', stop_reason = NULL, error_message = NULL,
+                 finished_at = NULL WHERE task_id = ?1",
+                [job_id],
+            )?;
+            Ok::<_, qsuite_jobs::JobsError>(())
+        })
+        .unwrap();
+    drop(m2);
+
+    let cluster2 = Cluster::start(&server, 1).await;
+    let state = cluster2.terminal(job_id).await;
+    assert_eq!(state.status, JobStatus::Completed);
+    assert_eq!(state.total_rounds, 1);
+    assert_eq!(state.total_output_tokens, 10);
+    assert_eq!(state.total_cost, Decimal::from_str_exact("0.50").unwrap());
+    let fs2 = cluster2.manager.factor_service();
+    let run_after = fs2.get_mining_run(run.id).unwrap();
+    assert_eq!(run_after.prompt_tokens, 80);
+    assert_eq!(run_after.completion_tokens, 10);
+    assert_eq!(fs2.sum_mining_message_tokens(run.id).unwrap(), (80, 10));
+    let (msgs, _) = fs2
+        .list_recent_mining_messages_for_resume(run.id, 1, 4)
+        .unwrap();
+    assert_eq!(
+        msgs.iter()
+            .filter(|m| m.round_no == 1 && m.role == MiningMessageRole::Assistant)
+            .count(),
+        1
+    );
+    assert!(
+        timeout(Duration::from_millis(200), server.request())
+            .await
+            .is_err(),
+        "must not replay or send extra LLM requests on parse-error crash recovery"
+    );
+    cluster2.finish().await;
+}
+
+#[tokio::test]
+async fn qa_crypto_proposal_executes_end_to_end_over_worker_cluster() {
+    use qsuite_core::{
+        BarInterval, CryptoExchange, CryptoInstrument, CryptoInstrumentId, CryptoKline,
+        CryptoMarkIndexKline, CryptoProductKind, CryptoTradeStatus,
+    };
+    use qsuite_factor_service::{CreateMiningArenaInput, MiningOutcome};
+    use qsuite_jobs::{
+        ApproveLlmMiningProposalInput, CreateLlmMiningProposalInput, JobStatus, TaskActor,
+    };
+    use qsuite_store::{CryptoDataStore, CryptoSnapshotInput};
+    use rust_decimal::Decimal;
+    use std::collections::BTreeMap;
+
+    let server = Server::new(0).await;
+    let layout = qsuite_storage::config::resolve(Some(server.path.clone())).unwrap();
+    let crypto_store = CryptoDataStore::new(layout.market_dir().join("crypto"));
+    let start_ms = chrono::NaiveDate::from_ymd_opt(2024, 1, 1)
+        .unwrap()
+        .and_hms_opt(0, 0, 0)
+        .unwrap()
+        .and_utc()
+        .timestamp_millis();
+    let h1_ms = 3_600_000_i64;
+    let hours = 30 * 24_i64;
+    let perp_id = CryptoInstrumentId::new(
+        "BTCUSDT",
+        CryptoProductKind::UsdtPerp,
+        CryptoExchange::Binance,
+    )
+    .unwrap();
+    let perp = CryptoInstrument {
+        instrument_id: perp_id,
+        product_kind: CryptoProductKind::UsdtPerp,
+        exchange: CryptoExchange::Binance,
+        symbol: "BTCUSDT".into(),
+        base_asset: "BTC".into(),
+        quote_asset: "USDT".into(),
+        list_time_ms: start_ms - h1_ms * 100,
+        delist_time_ms: None,
+        tick_size: Decimal::from_str_exact("0.01").unwrap(),
+        min_order_qty: Decimal::from_str_exact("0.001").unwrap(),
+        order_qty_step: Decimal::from_str_exact("0.001").unwrap(),
+        default_maker_fee_rate: Decimal::from_str_exact("0.0002").unwrap(),
+        default_taker_fee_rate: Decimal::from_str_exact("0.0005").unwrap(),
+        maintenance_margin_rate: Decimal::from_str_exact("0.005").unwrap(),
+    };
+    let mut klines_2024 = Vec::new();
+    let mut marks_2024 = Vec::new();
+    for i in 0..hours {
+        let t = start_ms + i * h1_ms;
+        let price = Decimal::from(50_000 + (i % 37) * 15 + (i / 12) * 3);
+        let close = price + Decimal::from(((i % 5) - 2) * 10);
+        let vol = Decimal::from(100 + (i % 19) * 10);
+        klines_2024.push(CryptoKline {
+            instrument_id: perp_id,
+            open_time_ms: t,
+            open: price,
+            high: price.max(close) + Decimal::from(20),
+            low: price.min(close) - Decimal::from(20),
+            close,
+            volume: vol,
+            quote_amount: vol * close,
+            trade_count: 100,
+            taker_buy_volume: vol / Decimal::from(2),
+            taker_buy_quote_amount: (vol / Decimal::from(2)) * close,
+            trade_status: CryptoTradeStatus::Trading,
+        });
+        marks_2024.push(CryptoMarkIndexKline {
+            instrument_id: perp_id,
+            open_time_ms: t,
+            mark_open: price,
+            mark_high: price.max(close) + Decimal::from(20),
+            mark_low: price.min(close) - Decimal::from(20),
+            mark_close: close,
+            index_open: Some(price),
+            index_high: Some(price.max(close) + Decimal::from(20)),
+            index_low: Some(price.min(close) - Decimal::from(20)),
+            index_close: Some(close),
+        });
+    }
+    crypto_store
+        .publish_snapshot(&CryptoSnapshotInput {
+            symbols: vec!["BTCUSDT".into()],
+            cutoff_time_ms: start_ms + hours * h1_ms,
+            instruments: vec![perp],
+            funding_rates: Vec::new(),
+            klines: BTreeMap::from([(BarInterval::H1, BTreeMap::from([(2024, klines_2024)]))]),
+            mark_index: BTreeMap::from([(BarInterval::H1, BTreeMap::from([(2024, marks_2024)]))]),
+            oi_metrics: BTreeMap::new(),
+        })
+        .unwrap();
+
+    let cluster = Cluster::start(&server, 1).await;
+    let m = &cluster.manager;
+    let arena = m
+        .factor_service()
+        .create_mining_arena(CreateMiningArenaInput {
+            market: "crypto",
+            bar_interval: "1h",
+            fee_bps: 5.0,
+            name: "qa_crypto_cluster",
+            description: "btc perp 1h",
+            universe: "BTCUSDT-PERP.BINANCE",
+            benchmark: "BTCUSDT.BINANCE",
+            min_list_days: 0,
+            neutralize: "none",
+            exec_price: "open",
+            start_date: "2024-01-01",
+            end_date: "2024-01-30",
+            ..Default::default()
+        })
+        .unwrap();
+
+    let proposal = m
+        .create_llm_mining_proposal(
+            &TaskActor::Research {
+                principal_id: "pid-crypto-cluster".into(),
+            },
+            "qa",
+            &arena.id.to_string(),
+            CreateLlmMiningProposalInput {
+                title: Some("crypto cluster test".into()),
+                topic: "funding rate and volume breakout".into(),
+                preferred_field_groups: vec!["crypto_perp".into(), "crypto_orderflow".into()],
+                guidance_notes: None,
+                max_two_sided_turnover: None,
+                max_ast_nodes: None,
+                max_ast_depth: None,
+                max_candidates: 1,
+                max_rounds: Some(1),
+                max_total_cost: None,
+                max_total_output_tokens: None,
+                requested_model_id: Some(1),
+            },
+        )
+        .unwrap();
+    let approved = m
+        .approve_llm_mining_proposal(
+            &TaskActor::Admin,
+            "admin",
+            proposal.id,
+            ApproveLlmMiningProposalInput::default(),
+        )
+        .unwrap();
+    let job_id = approved.job_id.unwrap();
+
+    let (socket, body_json) = server.request().await;
+    let msgs = body_json["messages"].as_array().unwrap();
+    let sys_text = msgs[0]["content"].as_str().unwrap();
+    let user_text = msgs[1]["content"].as_str().unwrap();
+    assert!(sys_text.contains("funding_rate"));
+    assert!(user_text.contains("funding_rate"));
+    assert!(!user_text.contains("\"cap\""));
+    assert!(!user_text.contains("cap/industry"));
+    assert!(!user_text.contains("pe_ttm"));
+    assert!(!user_text.contains("cs_rank"));
+    respond(socket, &["to_raw_number(volume)"]).await;
+
+    let state = cluster.terminal(job_id).await;
+    assert_eq!(
+        state.status,
+        JobStatus::Completed,
+        "logs={:?}",
+        m.read_logs(job_id, 0, 64000).await.unwrap().content
+    );
+    assert_eq!(state.total_rounds, 1);
+    assert_eq!(state.total_generated, 1);
+    let run_id: i64 = m
+        .db_pool()
+        .read()
+        .query_row(
+            "SELECT id FROM mining_runs WHERE mining_arena_id = ?1 ORDER BY id DESC LIMIT 1",
+            [arena.id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let attempts = m.factor_service().list_mining_attempts(run_id).unwrap();
+    assert_eq!(attempts.len(), 1);
+    assert!(matches!(
+        attempts[0].outcome,
+        MiningOutcome::Accepted | MiningOutcome::QualityFailed
+    ));
+    cluster.finish().await;
+}
+
+#[tokio::test]
+async fn qa_abrupt_stopped_reconciles_before_stop_reason_and_resets_inflated_tokens() {
+    use qsuite_factor_service::{
+        CreateMiningAttemptInput, CreateMiningMessageInput, CreateMiningRunInput,
+        MiningMessageRole, MiningOutcome, MiningRunStatus, UpdateMiningRunInput,
+    };
+    use qsuite_jobs::{
+        ApproveLlmMiningProposalInput, CreateLlmMiningProposalInput, JobStatus, TaskActor,
+    };
+    use rust_decimal::Decimal;
+
+    for stop_reason in ["total_output_tokens_exceeded", "total_cost_exceeded"] {
+        let server = Server::new(0).await;
+        let layout_seed = qsuite_storage::config::resolve(Some(server.path.clone())).unwrap();
+        let store_seed = FactorService::open_pool_default(layout_seed.db_path()).unwrap();
+        seed_study(&store_seed, "default");
+        common::seed_range(&store_seed, "default", "2024-01-05", "2024-01-24");
+        drop(store_seed);
+
+        let mut cfg_seed = JobsConfig::new(layout_seed);
+        cfg_seed
+            .llm_api_keys
+            .insert("deepseek".into(), "test-key".into());
+        let m2 = JobManager::new(cfg_seed).unwrap();
+        let mut prov_input = m2.store().get_provider("deepseek").unwrap().input;
+        prov_input.endpoint = server.endpoint.clone();
+        m2.store().update_provider("deepseek", &prov_input).unwrap();
+
+        let proposal = m2
+            .create_llm_mining_proposal(
+                &TaskActor::Research {
+                    principal_id: format!("pid-stopped-{stop_reason}"),
+                },
+                "qa",
+                "1",
+                CreateLlmMiningProposalInput {
+                    title: Some(format!("qa_abrupt_stopped_{stop_reason}")),
+                    topic: "abrupt stop_reason already set before reconcile".into(),
+                    preferred_field_groups: vec![],
+                    guidance_notes: None,
+                    max_two_sided_turnover: None,
+                    max_ast_nodes: None,
+                    max_ast_depth: None,
+                    max_candidates: 16,
+                    max_rounds: Some(4),
+                    max_total_cost: None,
+                    max_total_output_tokens: Some(10),
+                    requested_model_id: Some(1),
+                },
+            )
+            .unwrap();
+        let approved = m2
+            .approve_llm_mining_proposal(
+                &TaskActor::Admin,
+                "admin",
+                proposal.id,
+                ApproveLlmMiningProposalInput::default(),
+            )
+            .unwrap();
+        let job_id = approved.job_id.unwrap();
+
+        let job = m2.store().get_job(job_id).unwrap();
+        let mut parsed_cfg = qsuite_mining::MineConfig::deserialize_toml(&job.config_toml).unwrap();
+        let model = m2.store().get_model(job.model_id).unwrap();
+        let provider = m2.store().get_provider(&model.provider_id).unwrap();
+        parsed_cfg.llm.protocol = provider.protocol.clone();
+        parsed_cfg.llm.model = model.api_model.clone();
+        parsed_cfg.llm.endpoint = provider.endpoint.clone();
+        if !model.supports_temperature {
+            parsed_cfg.llm.temperature = None;
+        }
+        if !model.supports_json_object {
+            parsed_cfg.llm.supports_json_object = false;
+        }
+        let fs = m2.factor_service();
+        let run = fs
+            .create_mining_run_in_arena(
+                job.mining_arena_id,
+                CreateMiningRunInput {
+                    model: &parsed_cfg.llm.model,
+                    endpoint: &parsed_cfg.llm.endpoint,
+                    config_hash: &parsed_cfg.config_hash(),
+                    config_toml: &job.config_toml,
+                },
+            )
+            .unwrap();
+        let exprs: Vec<String> = (1..=8)
+            .map(|k| format!("[steps]\noutput = 'ts_ret(close, {k})'"))
+            .collect();
+        let cands_json: Vec<serde_json::Value> = exprs
+            .iter()
+            .enumerate()
+            .map(|(i, e)| {
+                serde_json::json!({
+                    "name": format!("s_{i}"),
+                    "hypothesis": "h",
+                    "expr_toml": e,
+                    "parent_refs": []
+                })
+            })
+            .collect();
+        let assistant_content = serde_json::json!({ "candidates": cands_json }).to_string();
+        fs.record_mining_message(CreateMiningMessageInput {
+            run_id: run.id,
+            round_no: 0,
+            seq: 1,
+            role: MiningMessageRole::System,
+            content: "sys",
+            reasoning_content: None,
+            parse_error: None,
+            prompt_tokens: None,
+            cached_tokens: None,
+            completion_tokens: None,
+            llm_ms: None,
+        })
+        .unwrap();
+        fs.record_mining_message(CreateMiningMessageInput {
+            run_id: run.id,
+            round_no: 0,
+            seq: 2,
+            role: MiningMessageRole::User,
+            content: "opening",
+            reasoning_content: None,
+            parse_error: None,
+            prompt_tokens: None,
+            cached_tokens: None,
+            completion_tokens: None,
+            llm_ms: None,
+        })
+        .unwrap();
+        fs.record_mining_message(CreateMiningMessageInput {
+            run_id: run.id,
+            round_no: 1,
+            seq: 3,
+            role: MiningMessageRole::Assistant,
+            content: &assistant_content,
+            reasoning_content: None,
+            parse_error: None,
+            prompt_tokens: Some(80),
+            cached_tokens: Some(30),
+            completion_tokens: Some(10),
+            llm_ms: Some(15),
+        })
+        .unwrap();
+        for (idx, e) in exprs.iter().enumerate() {
+            fs.record_mining_attempt(CreateMiningAttemptInput {
+                run_id: run.id,
+                round_no: 1,
+                candidate_index: idx,
+                factor_id: None,
+                expr_hash: Some(&format!("stopped_h_{idx}")),
+                canonical_hash: None,
+                hypothesis: Some("h"),
+                raw_expr_toml: e,
+                repair_count: 0,
+                outcome: MiningOutcome::QualityFailed,
+                diagnostic_json: &serde_json::json!({
+                    "feedback": {
+                        "candidate_index": idx,
+                        "name": format!("s_{idx}"),
+                        "outcome": {"kind": "quality_failed", "reason": "mock"}
+                    }
+                })
+                .to_string(),
+            })
+            .unwrap();
+        }
+        // Inflate mining_runs tokens to 800/100 and leave status='running', while stop_reason
+        // is already persisted on tasks BEFORE mining_round_metrics was written.
+        fs.update_mining_run(UpdateMiningRunInput {
+            run_id: run.id,
+            status: MiningRunStatus::Running,
+            rounds_completed: 1,
+            total_generated: 8,
+            total_accepted: 0,
+            prompt_tokens: 800,
+            completion_tokens: 100,
+        })
+        .unwrap();
+        let resp_json = serde_json::json!({
+            "content": assistant_content,
+            "reasoning_content": null,
+            "usage": {
+                "prompt_tokens": 80,
+                "cached_tokens": 30,
+                "prompt_cache_miss_tokens": 50,
+                "completion_tokens": 10,
+                "reported_cost": "1.25"
+            }
+        })
+        .to_string();
+        m2.db_pool()
+            .write_tx(|tx| {
+                tx.execute("DELETE FROM mining_requests WHERE task_id = ?1", [job_id])?;
+                tx.execute(
+                    "DELETE FROM mining_round_metrics WHERE job_id = ?1",
+                    [job_id],
+                )?;
+                tx.execute(
+                    "INSERT INTO mining_requests(task_id, run_id, round_no, digest, response_json, reconcile_status, updated_at)
+                     VALUES (?1, ?2, 1, 'd1', ?3, 'confirmed', '2026-01-01T00:00:00Z')",
+                    rusqlite::params![job_id, run.id, resp_json],
+                )?;
+                tx.execute(
+                    "UPDATE jobs SET current_run_id = ?2, waves_completed = 0, total_rounds = 0,
+                     total_generated = 0, total_accepted = 0, total_cost = '0', total_output_tokens = 0
+                     WHERE task_id = ?1",
+                    rusqlite::params![job_id, run.id],
+                )?;
+                tx.execute(
+                    "UPDATE tasks SET status = 'queued', stop_reason = ?2, error_message = NULL,
+                     finished_at = NULL WHERE task_id = ?1",
+                    rusqlite::params![job_id, stop_reason],
+                )?;
+                Ok::<_, qsuite_jobs::JobsError>(())
+            })
+            .unwrap();
+        drop(m2);
+
+        let cluster2 = Cluster::start(&server, 1).await;
+        let state = cluster2.terminal(job_id).await;
+        assert_eq!(
+            state.status,
+            JobStatus::Completed,
+            "stop_reason={stop_reason}"
+        );
+        assert_eq!(state.stop_reason.as_deref(), Some(stop_reason));
+        assert_eq!(
+            state.total_rounds, 1,
+            "must reconcile unbilled round even when stop_reason is pre-set"
+        );
+        assert_eq!(state.total_generated, 8);
+        assert_eq!(state.total_output_tokens, 10);
+        assert_eq!(state.total_cost, Decimal::from_str_exact("1.25").unwrap());
+        let run_after = cluster2
+            .manager
+            .factor_service()
+            .get_mining_run(run.id)
+            .unwrap();
+        assert_eq!(run_after.status, MiningRunStatus::Stopped);
+        assert_eq!(
+            run_after.prompt_tokens, 80,
+            "inflated 800 prompt_tokens must be overwritten by authoritative persisted sum 80"
+        );
+        assert_eq!(
+            run_after.completion_tokens, 10,
+            "inflated 100 completion_tokens must be overwritten by authoritative persisted sum 10"
+        );
+        assert!(
+            timeout(Duration::from_millis(200), server.request())
+                .await
+                .is_err()
+        );
+        cluster2.finish().await;
+    }
+}
+
+#[tokio::test]
+async fn qa_abrupt_parse3_auto_stops_terminally_without_backoff_and_retry_job_advances() {
+    use qsuite_factor_service::{
+        CreateMiningMessageInput, CreateMiningRunInput, MiningMessageRole, MiningRunStatus,
+        UpdateMiningRunInput,
+    };
+    use qsuite_jobs::{
+        ApproveLlmMiningProposalInput, CreateLlmMiningProposalInput, JobStatus, TaskActor,
+    };
+
+    for window in [1usize, 3usize] {
+        let server = Server::new(0).await;
+        let layout_seed = qsuite_storage::config::resolve(Some(server.path.clone())).unwrap();
+        let store_seed = FactorService::open_pool_default(layout_seed.db_path()).unwrap();
+        seed_study(&store_seed, "default");
+        common::seed_range(&store_seed, "default", "2024-01-05", "2024-01-24");
+        drop(store_seed);
+
+        let mut cfg_seed = JobsConfig::new(layout_seed);
+        cfg_seed
+            .llm_api_keys
+            .insert("deepseek".into(), "test-key".into());
+        let m2 = JobManager::new(cfg_seed).unwrap();
+        let mut prov_input = m2.store().get_provider("deepseek").unwrap().input;
+        prov_input.endpoint = server.endpoint.clone();
+        m2.store().update_provider("deepseek", &prov_input).unwrap();
+
+        let proposal = m2
+            .create_llm_mining_proposal(
+                &TaskActor::Research {
+                    principal_id: format!("pid-parse3-w{window}"),
+                },
+                "qa",
+                "1",
+                CreateLlmMiningProposalInput {
+                    title: Some(format!("qa_abrupt_parse3_auto{window}")),
+                    topic: "3rd consecutive parse error must fail terminally without backoff"
+                        .into(),
+                    preferred_field_groups: vec![],
+                    guidance_notes: None,
+                    max_two_sided_turnover: None,
+                    max_ast_nodes: None,
+                    max_ast_depth: None,
+                    max_candidates: 8,
+                    max_rounds: Some(6),
+                    max_total_cost: None,
+                    max_total_output_tokens: None,
+                    requested_model_id: Some(1),
+                },
+            )
+            .unwrap();
+        let approved = m2
+            .approve_llm_mining_proposal(
+                &TaskActor::Admin,
+                "admin",
+                proposal.id,
+                ApproveLlmMiningProposalInput::default(),
+            )
+            .unwrap();
+        let job_id = approved.job_id.unwrap();
+
+        // Set feedback_window_rounds = window on job config_toml.
+        let orig_job = m2.store().get_job(job_id).unwrap();
+        let mut toml_val: toml::Table = toml::from_str(&orig_job.config_toml).unwrap();
+        toml_val["llm"].as_table_mut().unwrap().insert(
+            "feedback_window_rounds".into(),
+            toml::Value::Integer(window as i64),
+        );
+        let updated_toml = toml::to_string(&toml_val).unwrap();
+        m2.db_pool()
+            .write_tx(|tx| {
+                tx.execute(
+                    "UPDATE jobs SET config_toml = ?2 WHERE task_id = ?1",
+                    rusqlite::params![job_id, updated_toml],
+                )?;
+                Ok::<_, qsuite_jobs::JobsError>(())
+            })
+            .unwrap();
+
+        let job = m2.store().get_job(job_id).unwrap();
+        let mut parsed_cfg = qsuite_mining::MineConfig::deserialize_toml(&job.config_toml).unwrap();
+        let model = m2.store().get_model(job.model_id).unwrap();
+        let provider = m2.store().get_provider(&model.provider_id).unwrap();
+        parsed_cfg.llm.protocol = provider.protocol.clone();
+        parsed_cfg.llm.model = model.api_model.clone();
+        parsed_cfg.llm.endpoint = provider.endpoint.clone();
+        if !model.supports_temperature {
+            parsed_cfg.llm.temperature = None;
+        }
+        if !model.supports_json_object {
+            parsed_cfg.llm.supports_json_object = false;
+        }
+        let fs = m2.factor_service();
+        let run = fs
+            .create_mining_run_in_arena(
+                job.mining_arena_id,
+                CreateMiningRunInput {
+                    model: &parsed_cfg.llm.model,
+                    endpoint: &parsed_cfg.llm.endpoint,
+                    config_hash: &parsed_cfg.config_hash(),
+                    config_toml: &job.config_toml,
+                },
+            )
+            .unwrap();
+        fs.record_mining_message(CreateMiningMessageInput {
+            run_id: run.id,
+            round_no: 0,
+            seq: 1,
+            role: MiningMessageRole::System,
+            content: "sys",
+            reasoning_content: None,
+            parse_error: None,
+            prompt_tokens: None,
+            cached_tokens: None,
+            completion_tokens: None,
+            llm_ms: None,
+        })
+        .unwrap();
+        fs.record_mining_message(CreateMiningMessageInput {
+            run_id: run.id,
+            round_no: 0,
+            seq: 2,
+            role: MiningMessageRole::User,
+            content: "opening",
+            reasoning_content: None,
+            parse_error: None,
+            prompt_tokens: None,
+            cached_tokens: None,
+            completion_tokens: None,
+            llm_ms: None,
+        })
+        .unwrap();
+        for r in 1..=3usize {
+            fs.record_mining_message(CreateMiningMessageInput {
+                run_id: run.id,
+                round_no: r,
+                seq: 2 + r,
+                role: MiningMessageRole::Assistant,
+                content: "{bad-json",
+                reasoning_content: None,
+                parse_error: Some("invalid json"),
+                prompt_tokens: Some(80),
+                cached_tokens: Some(0),
+                completion_tokens: Some(10),
+                llm_ms: Some(5),
+            })
+            .unwrap();
+        }
+        fs.update_mining_run(UpdateMiningRunInput {
+            run_id: run.id,
+            status: MiningRunStatus::Running,
+            rounds_completed: 2,
+            total_generated: 0,
+            total_accepted: 0,
+            prompt_tokens: 240,
+            completion_tokens: 30,
+        })
+        .unwrap();
+        m2.db_pool()
+            .write_tx(|tx| {
+                tx.execute(
+                    "UPDATE jobs SET current_run_id = ?2, waves_completed = 0, total_rounds = 0
+                     WHERE task_id = ?1",
+                    rusqlite::params![job_id, run.id],
+                )?;
+                tx.execute(
+                    "UPDATE tasks SET status = 'queued', stop_reason = NULL, error_message = NULL,
+                     finished_at = NULL WHERE task_id = ?1",
+                    [job_id],
+                )?;
+                Ok::<_, qsuite_jobs::JobsError>(())
+            })
+            .unwrap();
+        drop(m2);
+
+        // Restart cluster WITHOUT calling retry_job: MUST transition terminally to Failed (no backoff),
+        // and MUST NOT issue a 4th LLM request!
+        let cluster2 = Cluster::start(&server, 1).await;
+        let state = cluster2.terminal(job_id).await;
+        assert_eq!(
+            state.status,
+            JobStatus::Failed,
+            "window={window}: 3 consecutive parse errors must fail terminally without backoff"
+        );
+        let run_after = cluster2
+            .manager
+            .factor_service()
+            .get_mining_run(run.id)
+            .unwrap();
+        assert_eq!(run_after.status, MiningRunStatus::Failed);
+        assert_eq!(run_after.rounds_completed, 3);
+        assert!(
+            timeout(Duration::from_millis(1200), server.request())
+                .await
+                .is_err(),
+            "window={window}: must NOT auto-retry with a 4th LLM request"
+        );
+
+        // Explicit retry_job on the failed job creates a fresh retried job that advances cleanly.
+        let retried = cluster2.manager.retry_job(job_id).unwrap();
+        assert_ne!(retried.id, job_id);
+        let (socket, _) = timeout(Duration::from_secs(10), server.request())
+            .await
+            .expect("explicit retry_job must issue a fresh LLM request");
+        respond(socket, &["to_raw_number(volume)"]).await;
+        // Cancel or let it finish; single candidate with max_candidates=8 would ask round 2, so pause/cancel cleanly.
+        let _ = cluster2.manager.cancel_job(retried.id);
+        let _ = cluster2.terminal(retried.id).await;
+        cluster2.finish().await;
+    }
+}
+
 fn __test_create_in_study(
     store: &qsuite_factor_service::FactorService,
     study_id: i64,

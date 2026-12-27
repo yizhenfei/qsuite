@@ -684,6 +684,13 @@ impl ComputeKernel {
     pub fn num_threads(&self) -> usize {
         self.pool.num_threads()
     }
+    pub fn manifest_id(&self) -> Option<String> {
+        let engine = DataEngine::from(self.engine.new_session());
+        engine
+            .verify_pinned_manifest()
+            .ok()
+            .map(|id| id.as_str().to_owned())
+    }
 
     pub fn new(
         engine: Arc<SharedDataEngine>,

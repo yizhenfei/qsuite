@@ -470,9 +470,15 @@ impl Input {
             let req = guard
                 .request_for(idx)
                 .ok_or(ProtoError::Invalid("missing ordered request for validate"))?;
-            return validate_pair(None, req, 0..1, out);
+            return validate_pair(None, self.manifest_id.as_deref(), req, 0..1, out);
         }
-        validate_pair(self.exact.as_ref(), &self.payload, range, out)
+        validate_pair(
+            self.exact.as_ref(),
+            self.manifest_id.as_deref(),
+            &self.payload,
+            range,
+            out,
+        )
     }
     pub fn release_ordered_item(&self, idx: usize) -> usize {
         let Some(ordered) = &self.ordered else {
@@ -485,6 +491,7 @@ impl Input {
 
 fn validate_pair(
     exact: Option<&ExactPlan>,
+    manifest_id: Option<&str>,
     payload: &ComputeRequest,
     range: Range<usize>,
     out: &ComputeResponse,
@@ -515,7 +522,11 @@ fn validate_pair(
         (ScreenTop5(b), Top5Screened(o)) => {
             // The research caller has the prepared snapshot and compiled expression
             // hashes. Check the wire contract here without compiling factors again.
-            let hash = |s: &str| s.len() == 64 && s.bytes().all(|c| c.is_ascii_hexdigit());
+            let hash = |s: &str| {
+                s.len() == 64
+                    && s.bytes().all(|c| c.is_ascii_hexdigit())
+                    && s.bytes().any(|c| c != b'0')
+            };
             o.validate_metrics()?;
             b.horizon == o.horizon
                 && hash(&o.eval_config_hash)
@@ -573,6 +584,11 @@ fn validate_pair(
                     .all(|(i, r)| i.key_id == r.key_id)
         }
         (EvalCandidates(b), CandidatesEvaluated(o)) => {
+            let Some(manifest_id) = manifest_id else {
+                return Err(ProtoError::Invalid(
+                    "missing manifest_id for EvalCandidates",
+                ));
+            };
             check_blobs(
                 &o.meta,
                 &o.blobs,
@@ -583,12 +599,30 @@ fn validate_pair(
             let items = &b.items[range];
             items.len() == o.items.len()
                 && items.iter().zip(&o.items).all(|(i, r)| {
-                    i.key_id == r.key_id
-                        && ((r.expr_toml == i.expr_toml && r.unflipped_toml == i.unflipped_toml)
-                            || (b.quality_gate.auto_flip_sign
-                                && r.unflipped_toml.as_deref() == Some(i.expr_toml.as_str())
-                                && qsuite_worker_proto::gate::negate_factor_toml(&i.expr_toml)
-                                    .is_ok_and(|flipped| flipped == r.expr_toml)))
+                    if i.key_id != r.key_id {
+                        return false;
+                    }
+                    let expr_matches = (r.expr_toml == i.expr_toml
+                        && r.unflipped_toml == i.unflipped_toml)
+                        || (b.quality_gate.auto_flip_sign
+                            && r.unflipped_toml.as_deref() == Some(i.expr_toml.as_str())
+                            && qsuite_worker_proto::gate::negate_factor_toml(&i.expr_toml)
+                                .is_ok_and(|flipped| flipped == r.expr_toml));
+                    if !expr_matches {
+                        return false;
+                    }
+                    if let Ok(Some(q)) = &r.evaluation
+                        && qsuite_worker_proto::validate_candidate_eval_report(
+                            &r.expr_toml,
+                            &b.eval,
+                            manifest_id,
+                            &q.report,
+                        )
+                        .is_err()
+                    {
+                        return false;
+                    }
+                    true
                 })
         }
         (ComputeFingerprints(b), FingerprintsComputed(o))
@@ -699,8 +733,30 @@ fn validate_pair(
         (PrepareSeedEval(_), SeedEvalPrepared(_))
         | (PrepareCuration(_), CurationPrepared(_))
         | (RunBacktest(_), BacktestCompleted(_))
-        | (EvalSingleFactor(_), SingleFactorEvaluated(_))
+        | (RunCryptoBacktest(_), BacktestCompleted(_))
         | (EvalCombine(_), CombineEvaluated(_)) => true,
+        (EvalSingleFactor(req), SingleFactorEvaluated(out)) => manifest_id.is_some_and(|mid| {
+            qsuite_worker_proto::validate_single_factor_eval_report(req, mid, &out.report).is_ok()
+        }),
+        (EvalCryptoFactor(req), CryptoFactorEvaluated(report)) => {
+            qsuite_worker_proto::validate_crypto_eval_report(req, report).is_ok()
+        }
+        (RunCryptoCombine(req), CryptoCombineCompleted(report)) => {
+            qsuite_worker_proto::validate_time_series_eval_contract(
+                &req.instruments,
+                &req.eval_config,
+                &report.eval,
+            )
+            .is_ok()
+        }
+        (RunCryptoGru(req), CryptoGruCompleted(out)) => {
+            qsuite_worker_proto::validate_time_series_eval_contract(
+                &req.instruments,
+                &req.eval_config,
+                &out.eval,
+            )
+            .is_ok()
+        }
         (CompileStrategy(req), StrategyCompiled(out)) => {
             out.request_id == req.request_id
                 && out.target_abi == req.target_abi
@@ -805,5 +861,454 @@ mod tests {
         let mut bad_dims = wire.clone();
         bad_dims.security_count = usize::MAX;
         assert!(check_blobs(&meta, &blobs, std::iter::once(&bad_dims)).is_err());
+    }
+
+    #[test]
+    fn validate_chunk_rejects_crypto_and_cs_contract_mismatches() {
+        use qsuite_eval::{
+            ExecPriceMode, TimeSeriesEvalConfig, TimeSeriesEvalMetrics, TimeSeriesEvalReport,
+            TimeSeriesPositionMode,
+        };
+
+        let expr_toml = "[steps]\noutput = 'to_raw_number(volume)'";
+        let checked =
+            qsuite_factor::compile_expr(qsuite_core::MarketDomain::Crypto, expr_toml).unwrap();
+        let start_ms = 1_704_067_200_000_i64; // 2024-01-01T00:00:00Z
+        let end_ms = 1_706_659_199_999_i64; // 2024-01-30T23:59:59.999Z
+        let eval_cfg = TimeSeriesEvalConfig {
+            interval: qsuite_core::BarInterval::H1,
+            start_time_ms: start_ms,
+            end_time_ms: Some(end_ms),
+            fee_bps: 5.0,
+            ..TimeSeriesEvalConfig::new(qsuite_core::BarInterval::H1, start_ms)
+        };
+        let req = EvalCryptoFactorRequest {
+            spec_toml: expr_toml.into(),
+            params: Default::default(),
+            instruments: vec!["BTCUSDT-PERP.BINANCE".into()],
+            eval_config: eval_cfg.clone(),
+            include_series: false,
+        };
+        let expected_hash = qsuite_eval::time_series_eval_config_hash(
+            &checked.expr_hash,
+            &req.instruments,
+            &eval_cfg,
+            end_ms,
+        )
+        .unwrap();
+        let report = TimeSeriesEvalReport {
+            expr_hash: checked.expr_hash.clone(),
+            eval_config_hash: expected_hash,
+            interval: "1h".into(),
+            instruments: vec!["BTCUSDT-PERP.BINANCE".into()],
+            position_mode: TimeSeriesPositionMode::LongShort,
+            exec_price: Some(ExecPriceMode::Open),
+            fee_bps: 5.0,
+            start_time_ms: start_ms,
+            end_time_ms: end_ms,
+            data_cutoff_time_ms: end_ms,
+            metrics: TimeSeriesEvalMetrics {
+                bars: 100,
+                days: 4.0,
+                total_net_return: 0.1,
+                total_gross_return: 0.12,
+                total_funding_drag: 0.01,
+                total_fee_drag: 0.01,
+                ann_net_return: 0.5,
+                net_sharpe: Some(1.5),
+                gross_sharpe: Some(1.6),
+                net_sortino: Some(1.8),
+                net_calmar: Some(2.0),
+                max_drawdown: 0.05,
+                max_dd_duration_days: 2.0,
+                profit_factor: Some(1.5),
+                net_bps_per_turnover: Some(4.0),
+                daily_turnover: 0.3,
+                long_net_sharpe: Some(1.5),
+                long_net_return: 0.05,
+                short_net_sharpe: Some(1.5),
+                short_net_return: 0.05,
+                benchmark_net_return: 0.02,
+                excess_vs_hodl: 0.08,
+                positive_subperiod_ratio: 0.8,
+                worst_subperiod_sharpe: Some(0.4),
+                active_exposure_ratio: 0.8,
+                valid_coverage_ratio: 0.9,
+                first_valid_time_ms: Some(start_ms),
+                signal_half_life_bars: Some(6.0),
+                bankrupted: false,
+                bankruptcy_time_ms: None,
+            },
+            subperiods: vec![],
+            daily_curve: vec![],
+        };
+        let crypto_req = ComputeRequest::EvalCryptoFactor(Box::new(req.clone()));
+        assert!(
+            validate_pair(
+                None,
+                None,
+                &crypto_req,
+                0..1,
+                &ComputeResponse::CryptoFactorEvaluated(Box::new(report.clone())),
+            )
+            .is_ok()
+        );
+
+        let mut wrong_hash = report.clone();
+        wrong_hash.expr_hash = "wrong".into();
+        assert!(
+            validate_pair(
+                None,
+                None,
+                &crypto_req,
+                0..1,
+                &ComputeResponse::CryptoFactorEvaluated(Box::new(wrong_hash)),
+            )
+            .is_err(),
+            "mismatched expr_hash must be rejected"
+        );
+        let mut zero_cfg_hash = report.clone();
+        zero_cfg_hash.eval_config_hash = "0".repeat(64);
+        assert!(
+            validate_pair(
+                None,
+                None,
+                &crypto_req,
+                0..1,
+                &ComputeResponse::CryptoFactorEvaluated(Box::new(zero_cfg_hash)),
+            )
+            .is_err(),
+            "all-zero eval_config_hash must be rejected"
+        );
+        let mut vwap_req = req.clone();
+        vwap_req.eval_config.exec_price = ExecPriceMode::Vwap;
+        assert!(
+            validate_pair(
+                None,
+                None,
+                &ComputeRequest::EvalCryptoFactor(Box::new(vwap_req)),
+                0..1,
+                &ComputeResponse::CryptoFactorEvaluated(Box::new(report.clone())),
+            )
+            .is_err(),
+            "VWAP request paired with Open report must be rejected"
+        );
+
+        let mut wrong_sym = report.clone();
+        wrong_sym.instruments = vec!["ETHUSDT-PERP.BINANCE".into()];
+        assert!(
+            validate_pair(
+                None,
+                None,
+                &crypto_req,
+                0..1,
+                &ComputeResponse::CryptoFactorEvaluated(Box::new(wrong_sym)),
+            )
+            .is_err()
+        );
+        let mut wrong_interval = report.clone();
+        wrong_interval.interval = "4h".into();
+        assert!(
+            validate_pair(
+                None,
+                None,
+                &crypto_req,
+                0..1,
+                &ComputeResponse::CryptoFactorEvaluated(Box::new(wrong_interval)),
+            )
+            .is_err()
+        );
+        let mut wrong_fee = report.clone();
+        wrong_fee.fee_bps = 10.0;
+        assert!(
+            validate_pair(
+                None,
+                None,
+                &crypto_req,
+                0..1,
+                &ComputeResponse::CryptoFactorEvaluated(Box::new(wrong_fee)),
+            )
+            .is_err()
+        );
+        let mut wrong_end = report.clone();
+        wrong_end.end_time_ms = end_ms + 1;
+        assert!(
+            validate_pair(
+                None,
+                None,
+                &crypto_req,
+                0..1,
+                &ComputeResponse::CryptoFactorEvaluated(Box::new(wrong_end)),
+            )
+            .is_err()
+        );
+        let mut wrong_start = report.clone();
+        wrong_start.start_time_ms = start_ms - 1;
+        assert!(
+            validate_pair(
+                None,
+                None,
+                &crypto_req,
+                0..1,
+                &ComputeResponse::CryptoFactorEvaluated(Box::new(wrong_start)),
+            )
+            .is_err()
+        );
+        let mut wrong_mode = report.clone();
+        wrong_mode.position_mode = TimeSeriesPositionMode::LongOnly;
+        assert!(
+            validate_pair(
+                None,
+                None,
+                &crypto_req,
+                0..1,
+                &ComputeResponse::CryptoFactorEvaluated(Box::new(wrong_mode)),
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn validate_chunk_rejects_forged_param_overrides_and_hex_hash_high_and_low_score() {
+        use qsuite_eval::{EvalConfig, EvalSummaryConfig, FactorEvalReport, NeutralizeMode};
+        use qsuite_worker_proto::{CandidateEvaluation, QualityVerdict};
+
+        let day: qsuite_core::TradeDate = "2024-01-02".parse().unwrap();
+        let end: qsuite_core::TradeDate = "2024-12-30".parse().unwrap();
+        let expr_toml = "[steps]\noutput = 'close'";
+        let checked =
+            qsuite_factor::compile_expr(qsuite_core::MarketDomain::CnA, expr_toml).unwrap();
+        let mut eval_cfg = EvalConfig::new(day);
+        eval_cfg.end = Some(end);
+        let manifest_id = "manifest-shard-1";
+
+        let make_report = |high_score: bool,
+                           params_map: &std::collections::BTreeMap<String, serde_json::Value>,
+                           hash_override: Option<String>| {
+            let summary = EvalSummaryConfig {
+                start_date: day,
+                end_date: end,
+                data_latest_date: end,
+                trading_days: 240,
+                warmup_days: 0,
+                universe: eval_cfg.universe.to_string(),
+                benchmark: eval_cfg.resolved_benchmark().to_string(),
+                min_list_days: eval_cfg.min_list_days,
+                neutralize: NeutralizeMode::default_for(&eval_cfg.universe),
+                exec_price: eval_cfg.exec_price,
+                truncation: eval_cfg.truncation,
+                decay: eval_cfg.decay,
+                booksize: eval_cfg.booksize,
+                ic_horizon: eval_cfg.ic_horizon,
+                quantiles: eval_cfg.quantiles,
+            };
+            let eval_config_hash = hash_override.unwrap_or_else(|| {
+                qsuite_eval::cross_sectional_eval_config_hash(
+                    &summary,
+                    params_map,
+                    manifest_id,
+                    None,
+                )
+                .unwrap()
+            });
+            let (ir, fitness) = if high_score { (3.5, 5.0) } else { (-1.0, -2.0) };
+            let mut rep: FactorEvalReport = serde_json::from_value(serde_json::json!({
+                "expr_hash": checked.expr_hash,
+                "eval_config_hash": eval_config_hash,
+                "param_overrides_json": serde_json::to_string(params_map).unwrap(),
+                "config": summary,
+                "ic": {"periods": 200, "mean": 0.05, "std": 0.02, "ir": ir, "ann_ir": ir, "t_stat": 4.0, "win_rate": 0.6},
+                "rank_ic": {"periods": 200, "mean": 0.05, "std": 0.02, "ir": ir, "ann_ir": ir, "t_stat": 4.0, "win_rate": 0.6},
+                "portfolio": {
+                    "total_excess_return": 0.2, "ann_excess_return": 0.2, "ann_raw_return": 0.2,
+                    "ann_excess_vol": 0.05, "ir": ir, "max_drawdown": 0.03, "max_dd_days": 5,
+                    "calmar": 4.0, "win_days_ratio": 0.6, "fitness": fitness,
+                    "avg_long_count": 50.0, "avg_pool_count": 300.0,
+                    "one_sided_turnover": 0.1, "two_sided_turnover": 0.2, "margin_bps": 10.0,
+                    "excess_pnl": 1000.0, "rank_autocorr_1d": 0.9
+                },
+                "constraints": {
+                    "limit_up_blocked_count": 0,
+                    "limit_down_blocked_count": 0,
+                    "suspended_blocked_count": 0,
+                    "blocked_buy_amt": 0.0,
+                    "intended_buy_amt": 0.0,
+                    "limit_up_blocked_ratio": 0.0
+                },
+                "yearly_breakdown": [],
+                "quantiles": null,
+                "daily": [],
+                "ic_series": []
+            }))
+            .unwrap();
+            rep.expr_hash = checked.expr_hash.clone();
+            rep
+        };
+
+        let empty_params = std::collections::BTreeMap::new();
+        let forged_params =
+            std::collections::BTreeMap::from([("win".into(), serde_json::Value::from(2_i64))]);
+
+        let single_req = ComputeRequest::EvalSingleFactor(Box::new(EvalSingleFactorRequest {
+            spec_toml: expr_toml.into(),
+            params: Default::default(),
+            eval_config: eval_cfg.clone(),
+            include_series: false,
+        }));
+        let cand_req = ComputeRequest::EvalCandidates(EvalCandidatesBatch {
+            eval: eval_cfg.clone(),
+            fp: Default::default(),
+            quality_gate: Default::default(),
+            warmup_days: 0,
+            probe: false,
+            extra_fields: vec![],
+            items: vec![EvalCandidateItem {
+                key_id: 0,
+                candidate_index: 0,
+                expr_toml: expr_toml.into(),
+                unflipped_toml: None,
+            }],
+        });
+
+        let make_cand_resp = |high_score: bool, report: FactorEvalReport| {
+            let mut blobs = Vec::new();
+            let fingerprint =
+                high_score.then(|| WireFingerprint::attach(valid_fp(), &mut blobs).unwrap());
+            ComputeResponse::CandidatesEvaluated(EvalCandidatesOutput {
+                meta: valid_meta(),
+                perf: Default::default(),
+                memory: Default::default(),
+                batch: Default::default(),
+                items: vec![EvalCandidateResult {
+                    key_id: 0,
+                    expr_toml: expr_toml.into(),
+                    unflipped_toml: None,
+                    raw_rank_ic_mean: Some(0.05),
+                    evaluation: Ok(Some(CandidateEvaluation {
+                        report,
+                        health: qsuite_factor_types::eval::SignalHealthSummary {
+                            valid_days: 240,
+                            coverage_ratio: 1.0,
+                            max_tie_ratio: 0.0,
+                            rank_autocorr_1d: Some(0.9),
+                            max_pos_rank_ic: 0.05,
+                            max_pos_rank_ic_t_stat: 4.0,
+                            max_abs_rank_ic: 0.05,
+                            max_abs_rank_ic_t_stat: 4.0,
+                        },
+                        verdict: QualityVerdict {
+                            passed: high_score,
+                            failures: Vec::new(),
+                            coverage_ratio: 1.0,
+                            positive_period_ratio: 0.6,
+                            max_single_period_share: 0.1,
+                        },
+                        universe_avg: 300.0,
+                        fingerprint,
+                    })),
+                }],
+                blobs,
+            })
+        };
+
+        for high_score in [true, false] {
+            let valid_rep = make_report(high_score, &empty_params, None);
+            // Normal control succeeds with matching manifest_id and empty param_overrides.
+            validate_pair(
+                None,
+                Some(manifest_id),
+                &single_req,
+                0..1,
+                &ComputeResponse::SingleFactorEvaluated(Box::new(EvalSingleFactorOutput {
+                    report: valid_rep.clone(),
+                })),
+            )
+            .unwrap();
+            validate_pair(
+                None,
+                Some(manifest_id),
+                &cand_req,
+                0..1,
+                &make_cand_resp(high_score, valid_rep.clone()),
+            )
+            .unwrap();
+
+            // Missing manifest_id fails closed on both shard paths.
+            assert!(
+                validate_pair(
+                    None,
+                    None,
+                    &single_req,
+                    0..1,
+                    &ComputeResponse::SingleFactorEvaluated(Box::new(EvalSingleFactorOutput {
+                        report: valid_rep.clone(),
+                    })),
+                )
+                .is_err()
+            );
+            assert!(
+                validate_pair(
+                    None,
+                    None,
+                    &cand_req,
+                    0..1,
+                    &make_cand_resp(high_score, valid_rep),
+                )
+                .is_err()
+            );
+
+            // Tampered 64x 'f' hash fails on both shard paths (high & low score).
+            let fff_rep = make_report(high_score, &empty_params, Some("f".repeat(64)));
+            assert!(
+                validate_pair(
+                    None,
+                    Some(manifest_id),
+                    &single_req,
+                    0..1,
+                    &ComputeResponse::SingleFactorEvaluated(Box::new(EvalSingleFactorOutput {
+                        report: fff_rep.clone(),
+                    })),
+                )
+                .is_err()
+            );
+            assert!(
+                validate_pair(
+                    None,
+                    Some(manifest_id),
+                    &cand_req,
+                    0..1,
+                    &make_cand_resp(high_score, fff_rep),
+                )
+                .is_err()
+            );
+
+            // Self-reported param_overrides_json={"win":2} WITH matching re-computed hash MUST be rejected
+            // on both EvalSingleFactor and EvalCandidates (high & low score)!
+            let forged_rep = make_report(high_score, &forged_params, None);
+            assert!(
+                validate_pair(
+                    None,
+                    Some(manifest_id),
+                    &single_req,
+                    0..1,
+                    &ComputeResponse::SingleFactorEvaluated(Box::new(EvalSingleFactorOutput {
+                        report: forged_rep.clone(),
+                    })),
+                )
+                .is_err(),
+                "EvalSingleFactor must reject self-reported param_overrides_json (high={high_score})"
+            );
+            assert!(
+                validate_pair(
+                    None,
+                    Some(manifest_id),
+                    &cand_req,
+                    0..1,
+                    &make_cand_resp(high_score, forged_rep),
+                )
+                .is_err(),
+                "EvalCandidates must reject self-reported param_overrides_json (high={high_score})"
+            );
+        }
     }
 }

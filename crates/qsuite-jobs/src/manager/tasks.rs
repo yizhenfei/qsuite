@@ -1811,8 +1811,8 @@ impl TaskManager {
                 }
                 TaskKind::Mining=>{
                     tx.execute("UPDATE tasks SET progress_unit='轮' WHERE task_id=?",[new])?;
-                    tx.execute("INSERT INTO jobs(task_id,pricing_model,currency,max_cost_per_factor,window_secs,max_total_cost,max_total_output_tokens,model_id,reasoning_effort,mining_arena_id,config_toml)
-                    SELECT ?1,pricing_model,currency,max_cost_per_factor,window_secs,max_total_cost,max_total_output_tokens,model_id,reasoning_effort,mining_arena_id,config_toml FROM jobs WHERE task_id=?3",params![new,stamp,id])?;
+                    tx.execute("INSERT INTO jobs(task_id,pricing_model,currency,max_cost_per_factor,window_secs,max_total_cost,max_total_output_tokens,max_waves,model_id,reasoning_effort,mining_arena_id,config_toml)
+                    SELECT ?1,pricing_model,currency,max_cost_per_factor,window_secs,max_total_cost,max_total_output_tokens,max_waves,model_id,reasoning_effort,mining_arena_id,config_toml FROM jobs WHERE task_id=?3",params![new,stamp,id])?;
                     None
                 }
                 TaskKind::Curation=>{
