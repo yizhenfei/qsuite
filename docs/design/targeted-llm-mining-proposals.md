@@ -59,11 +59,12 @@ stateDiagram-v2
 | `GET /api/tasks*`、`POST /api/tasks/{id}/cancel`（`kind=mining`） | 列表 `200`（过滤不可见的 `mining` 任务）；详情/事件 `404`；取消 `403` | 仅本人提交 + 免审批供应商 + 关联提案 | 允许 | 继续隐藏 token/cost 敏感字段；他人/管理员/`requires_approval=1` 任务仍返回 `404`（列表过滤）；`qsuite tasks wait` 仅对 `kind=mining` 且 `/api/jobs/{id}` 返回 `403` 时回退输出任务摘要 |
 | `POST /api/llm-proposals/{id}/approve` | `403` | `403` | 允许 | 严格 `AdminOnly`；严格单值 JSON 对象（拒绝数组与尾随字符），仅允许 `review_note` 与只读防漂移 `expected_config_hash`（400 优先于 409），单事务内重验模型与凭据后建 `jobs`/`tasks` |
 | `POST /api/llm-proposals/{id}/reject` | `403` | `403` | 允许 | 严格 `AdminOnly` |
+| `GET /api/factors`、`GET /api/mining-arenas/{target}/factors`、`GET /api/mining-arenas/{target}/rejections` | 允许（全量血缘） | 本体 `ReadAll`；血缘按真实任务归属裁剪 | 允许（全量血缘） | 含全局无筛选与按 `proposal_id`/`job_id` 筛选均返回只读 `job_id`/`proposal_id`；`Research` 角色核验 `jobs`/`llm_mining_proposals`/`tasks` 真实任务归属（不盲信 `origin`），仅可见本人提案的 LLM 双 ID 与纯 GP/GRU 的 `job_id`，他人提案或管理员直提任务（含跨来源补写）一律脱敏为 `null`，筛选复用同谓词返回空集（零存在性 Oracle） |
 | `GET/POST /api/jobs*`、`GET/POST/PUT/DELETE /api/llm/providers*`、`GET /api/llm/models`、`GET /api/settings/mining` | `403` | `403` | 允许 | 维持既有 `AdminOnly` 不变 |
 
 ---
 
-## 3. SQLite 逻辑 DDL（`jobs` 命名空间 Migration v22 + v23 + v24 + v25）
+## 3. SQLite 逻辑 DDL（`jobs` 命名空间 Migration v22 + v23 + v24 + v25 + v26）
 
 Migration v22 建立 `llm_mining_proposals` 主表与 `jobs.max_waves` 列；Migration v23（`llm_provider_requires_approval`）为 `llm_providers` 幂等追加 `requires_approval` 列并将存量 `codex_cli` 初始化为 `0`；Migration v24（`llm_proposal_model_params`）向后兼容幂等追加 4 列（历史行平滑默认 `NULL` / `model_explicit = 0`）；Migration v25（`llm_proposal_guards`）向后兼容幂等追加 4 列硬护栏配置（历史行默认 `NULL`）：
 
@@ -119,6 +120,9 @@ CREATE INDEX idx_llm_mining_proposals_submitter
     ON llm_mining_proposals(submitted_by, created_at DESC);
 CREATE INDEX idx_llm_mining_proposals_arena
     ON llm_mining_proposals(mining_arena_id, created_at DESC);
+-- Migration v26 (llm_mining_proposals_job_id_index):
+CREATE INDEX idx_llm_mining_proposals_job_id
+    ON llm_mining_proposals(job_id) WHERE job_id IS NOT NULL;
 ```
 
 > 注：`jobs` 表主键在 Migration v16 后已收敛为 `task_id INTEGER PRIMARY KEY REFERENCES tasks(task_id)`，故 `llm_mining_proposals.job_id` 外键引用 `jobs(task_id)`，`task_id` 列保存对应的字符串任务标识便于跨系统追踪。

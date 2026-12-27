@@ -252,6 +252,10 @@ struct ListRangeFactorsParams {
     kind: Option<FactorKind>,
     status: Option<MiningArenaFactorStatus>,
     origin: Option<MiningArenaFactorOrigin>,
+    #[serde(alias = "job")]
+    job_id: Option<i64>,
+    #[serde(alias = "proposal")]
+    proposal_id: Option<i64>,
     q: Option<String>,
     sort: Option<FactorSortField>,
     order: Option<FactorSortOrder>,
@@ -261,6 +265,7 @@ struct ListRangeFactorsParams {
 
 async fn list_factors(
     State(manager): State<JobManager>,
+    Extension(principal): Extension<AuthPrincipal>,
     ApiPath(target): ApiPath<String>,
     ApiQuery(params): ApiQuery<ListRangeFactorsParams>,
 ) -> Result<Json<MiningArenaFactorPage>, ApiError> {
@@ -269,6 +274,9 @@ async fn list_factors(
         kind: params.kind,
         status: params.status,
         origin: params.origin,
+        job_id: params.job_id,
+        proposal_id: params.proposal_id,
+        lineage_visibility: lineage_visibility(&principal),
         query: params.q.as_deref().and_then(non_blank).map(str::to_owned),
         sort: params.sort.unwrap_or(FactorSortField::UpdatedAt),
         order: params.order,
@@ -313,12 +321,17 @@ async fn update_factor_status(
 struct ListRejectionsParams {
     origin: Option<qsuite_factor_service::ArenaRejectionOrigin>,
     reason: Option<qsuite_factor_service::ArenaRejectReason>,
+    #[serde(alias = "job")]
+    job_id: Option<i64>,
+    #[serde(alias = "proposal")]
+    proposal_id: Option<i64>,
     limit: Option<usize>,
     offset: Option<usize>,
 }
 
 async fn list_rejections(
     State(manager): State<JobManager>,
+    Extension(principal): Extension<AuthPrincipal>,
     ApiPath(target): ApiPath<String>,
     ApiQuery(params): ApiQuery<ListRejectionsParams>,
 ) -> Result<Json<qsuite_factor_service::ArenaRejectionPage>, ApiError> {
@@ -326,6 +339,9 @@ async fn list_rejections(
     let query = qsuite_factor_service::ArenaRejectionQuery {
         origin: params.origin,
         reason: params.reason,
+        job_id: params.job_id,
+        proposal_id: params.proposal_id,
+        lineage_visibility: lineage_visibility(&principal),
         limit,
         offset: params.offset.unwrap_or_default(),
     };

@@ -374,6 +374,17 @@ impl IntoResponse for ApiError {
     }
 }
 
+fn lineage_visibility(principal: &AuthPrincipal) -> qsuite_factor_service::LineageVisibility {
+    match principal.task_actor() {
+        qsuite_jobs::TaskActor::Research { principal_id } => {
+            qsuite_factor_service::LineageVisibility::Research { principal_id }
+        }
+        qsuite_jobs::TaskActor::Admin | qsuite_jobs::TaskActor::ReadOnly => {
+            qsuite_factor_service::LineageVisibility::All
+        }
+    }
+}
+
 fn sanitize_error_opt(principal: &AuthPrincipal, field: &mut Option<String>) {
     if !principal.task_actor().is_admin()
         && let Some(msg) = field.as_deref()

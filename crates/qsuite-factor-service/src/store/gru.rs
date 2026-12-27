@@ -215,6 +215,7 @@ impl FactorService {
                     rf_status,
                     None,
                     MiningArenaFactorOrigin::Gru,
+                    input.job_id,
                 )?;
                 if let (Some(fp), Some(sha)) = (input.fingerprint, prepared_fp_sha256) {
                     Self::write_prepared_fingerprints_in(tx, &[(id, fp, sha)])?;

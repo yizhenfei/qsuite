@@ -2355,6 +2355,16 @@ fn gp_and_mining_arena_rejection_cli_commands() {
     assert_eq!(rejs["total"], 1);
     assert_eq!(rejs["items"][0]["candidate_id"], 42);
 
+    let (rejs_lineage, _) = m.run(
+        "mining-arena rejections r1 --proposal 12 --job 34",
+        vec![(
+            "GET /mining-arenas/r1/rejections?job_id=34&proposal_id=12",
+            json!({"total": 1, "items": [{"candidate_id": 43, "job_id": 34, "proposal_id": 12}]}),
+        )],
+    );
+    assert_eq!(rejs_lineage["items"][0]["job_id"], 34);
+    assert_eq!(rejs_lineage["items"][0]["proposal_id"], 12);
+
     // mining-arena create, update (set & clear), archive, and factors
     let (created, c_bodies) = m.run(
         "mining-arena create --name cn_a_sector_size_2018_2024 --description strict --market cn_a --universe all-stock --benchmark 000300.SH --neutralize sector_size --exec-price open --min-list-days 60 --fee-bps 0 --start-date 2018-01-02 --end-date 2024-12-31 --max-turnover 0.6 --min-margin-bps 15 --min-rank-autocorr -0.1",
@@ -2422,6 +2432,52 @@ fn gp_and_mining_arena_rejection_cli_commands() {
     );
     assert_eq!(factors["total"], 1);
     assert_eq!(factors["items"][0]["factor_id"], 99);
+
+    let (arena_lineage, _) = m.run(
+        "mining-arena factors 4 --proposal 12 --job 34",
+        vec![(
+            "GET /mining-arenas/4/factors?job_id=34&proposal_id=12",
+            json!({"total": 1, "accepted_count": 1, "rejected_count": 0, "items": [{"factor_id": 100, "job_id": 34, "proposal_id": 12}]}),
+        )],
+    );
+    assert_eq!(arena_lineage["items"][0]["proposal_id"], 12);
+
+    let (factor_list_lineage, _) = m.run(
+        "factor list --arena 4 --proposal 12 --job 34",
+        vec![(
+            "GET /factors?job_id=34&mining_arena_id=4&proposal_id=12",
+            json!({"total": 1, "items": [{"factor": {"id": 100}, "job_id": 34, "proposal_id": 12}]}),
+        )],
+    );
+    assert_eq!(factor_list_lineage["items"][0]["job_id"], 34);
+
+    let (factor_list_global_proposal, _) = m.run(
+        "factor list --proposal 12",
+        vec![(
+            "GET /factors?proposal_id=12",
+            json!({"total": 1, "items": [{"factor": {"id": 100}, "job_id": 34, "proposal_id": 12}]}),
+        )],
+    );
+    assert_eq!(factor_list_global_proposal["items"][0]["proposal_id"], 12);
+
+    // Explicit --study cannot be silently dropped when combined with --arena / --proposal / --job.
+    for bad in [
+        "factor list --study s --arena 4",
+        "factor list --study s --proposal 12",
+        "factor list --study s --job 34",
+    ] {
+        let out = m.cli(bad).output().unwrap();
+        assert_eq!(out.status.code(), Some(2), "{bad} must fail with exit 2");
+        let parsed: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(parsed["error"]["code"], "invalid_argument");
+        assert!(
+            parsed["error"]["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("--study"),
+            "{bad}: {parsed}"
+        );
+    }
 
     // Invalid NaN float is rejected locally by serde_json::Number parser.
     let (bad_num, _) = m.execute(

@@ -1,4 +1,4 @@
-pub const CURRENT_DB_VERSION: i32 = 37;
+pub const CURRENT_DB_VERSION: i32 = 38;
 
 mod error;
 mod facades;

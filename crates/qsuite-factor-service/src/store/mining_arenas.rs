@@ -4,7 +4,7 @@ use qsuite_core::{CryptoInstrumentId, SecurityId, TradeDate};
 use qsuite_factor_types::eval::{ExecPriceMode, NeutralizeMode, UniverseSpec};
 use std::collections::BTreeMap;
 
-fn has_table(db: &Connection, name: &str) -> Result<bool> {
+pub(crate) fn has_table(db: &Connection, name: &str) -> Result<bool> {
     Ok(db
         .prepare_cached("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?1")?
         .exists([name])?)
@@ -346,7 +346,101 @@ fn arena_counts(db: &Connection, id: i64) -> Result<(usize, usize, usize, usize,
     ))
 }
 
-#[allow(clippy::too_many_arguments)]
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct LineageTables {
+    pub has_proposals: bool,
+    pub has_jobs: bool,
+}
+
+impl LineageTables {
+    pub(crate) fn detect(db: &Connection) -> Result<Self> {
+        Ok(Self {
+            has_proposals: has_table(db, "llm_mining_proposals")?,
+            has_jobs: has_table(db, "jobs")?,
+        })
+    }
+}
+
+pub(crate) struct LineageSql {
+    pub join_sql: String,
+    pub visible_job_expr: String,
+    pub visible_proposal_expr: String,
+}
+
+pub(crate) fn build_lineage_sql(
+    tables: LineageTables,
+    table_alias: &str,
+    principal_placeholder: &str,
+) -> LineageSql {
+    let mut auth_llm_checks = vec![format!(
+        "EXISTS (SELECT 1 FROM tasks t WHERE t.task_id = {table_alias}.job_id AND t.kind = 'mining')"
+    )];
+    if tables.has_proposals {
+        auth_llm_checks.push("lp.id IS NOT NULL".to_owned());
+    }
+    if tables.has_jobs {
+        auth_llm_checks.push(format!(
+            "EXISTS (SELECT 1 FROM jobs j WHERE j.task_id = {table_alias}.job_id)"
+        ));
+    }
+    let auth_llm = auth_llm_checks.join(" OR ");
+    let auth_non_llm = format!(
+        "EXISTS (SELECT 1 FROM gp_mining_runs gpr WHERE gpr.task_id = {table_alias}.job_id) \
+         OR EXISTS (SELECT 1 FROM gru_mining_runs grur WHERE grur.task_id = {table_alias}.job_id) \
+         OR EXISTS (SELECT 1 FROM tasks t WHERE t.task_id = {table_alias}.job_id AND t.kind IN ('gp', 'gru'))"
+    );
+
+    // Precedence for Research principal:
+    // 1. Authoritative LLM evidence (tasks.kind='mining' / proposals / jobs) wins fail-closed:
+    //    visible only when owned by `principal` in `llm_mining_proposals`.
+    // 2. Authoritative GP/GRU evidence (gp_mining_runs / gru_mining_runs / tasks.kind IN ('gp','gru'))
+    //    wins over stale row `origin='llm'` when no LLM evidence matches.
+    // 3. Conservative fallback when no authoritative task row exists: allow `origin IN ('gp','gru')`,
+    //    hide `origin='llm'`.
+    if tables.has_proposals {
+        LineageSql {
+            join_sql: format!(
+                "LEFT JOIN llm_mining_proposals lp ON lp.id = (
+                     SELECT p2.id FROM llm_mining_proposals p2
+                      WHERE p2.job_id = {table_alias}.job_id
+                      ORDER BY p2.id DESC LIMIT 1
+                 )"
+            ),
+            visible_job_expr: format!(
+                "CASE \
+                 WHEN {principal_placeholder} IS NULL THEN {table_alias}.job_id \
+                 WHEN ({auth_llm}) THEN \
+                   CASE WHEN lp.id IS NOT NULL AND lp.submitted_by = {principal_placeholder} THEN {table_alias}.job_id ELSE NULL END \
+                 WHEN ({auth_non_llm}) THEN {table_alias}.job_id \
+                 WHEN {table_alias}.origin IN ('gp', 'gru') THEN {table_alias}.job_id \
+                 ELSE NULL END"
+            ),
+            visible_proposal_expr: format!(
+                "CASE \
+                 WHEN lp.id IS NOT NULL AND ({principal_placeholder} IS NULL OR lp.submitted_by = {principal_placeholder}) THEN lp.id \
+                 ELSE NULL END"
+            ),
+        }
+    } else {
+        LineageSql {
+            join_sql: String::new(),
+            visible_job_expr: format!(
+                "CASE \
+                 WHEN {principal_placeholder} IS NULL THEN {table_alias}.job_id \
+                 WHEN ({auth_llm}) THEN NULL \
+                 WHEN ({auth_non_llm}) THEN {table_alias}.job_id \
+                 WHEN {table_alias}.origin IN ('gp', 'gru') THEN {table_alias}.job_id \
+                 ELSE NULL END"
+            ),
+            visible_proposal_expr: "NULL".to_owned(),
+        }
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper mirrors mining_arena_factors row columns"
+)]
 pub(crate) fn upsert_mining_arena_factor_in(
     tx: &Transaction<'_>,
     arena_id: i64,
@@ -355,17 +449,19 @@ pub(crate) fn upsert_mining_arena_factor_in(
     status: MiningArenaFactorStatus,
     status_note: Option<&str>,
     origin: MiningArenaFactorOrigin,
+    job_id: Option<i64>,
 ) -> Result<()> {
     let _range = load_mining_arena(tx, arena_id)?;
     let stamp = now();
     tx.execute(
         "INSERT INTO mining_arena_factors(
-            arena_id, factor_id, eval_id, status, status_note, origin, added_at, updated_at
-        ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)
+            arena_id, factor_id, eval_id, status, status_note, origin, job_id, added_at, updated_at
+        ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8)
         ON CONFLICT(arena_id, factor_id) DO UPDATE SET
             eval_id = excluded.eval_id,
             status = excluded.status,
             status_note = COALESCE(excluded.status_note, mining_arena_factors.status_note),
+            job_id = COALESCE(mining_arena_factors.job_id, excluded.job_id),
             updated_at = excluded.updated_at",
         params![
             arena_id,
@@ -374,6 +470,7 @@ pub(crate) fn upsert_mining_arena_factor_in(
             status.to_string(),
             status_note,
             origin.to_string(),
+            job_id,
             stamp,
         ],
     )?;
@@ -562,6 +659,7 @@ impl FactorService {
             status,
             status_note,
             origin,
+            None,
         )
     }
 
@@ -941,18 +1039,29 @@ impl FactorService {
         let kind_str = query.kind.map(|k| k.to_string());
         let status_str = query.status.map(|s| s.to_string());
         let origin_str = query.origin.map(|o| o.to_string());
-        let where_sql = "WHERE rf.arena_id=?1
+        let lineage_tables = LineageTables::detect(&tx)?;
+        let lineage = build_lineage_sql(lineage_tables, "rf", "?8");
+        let principal = query.lineage_visibility.research_principal();
+        let where_sql = format!(
+            "WHERE rf.arena_id=?1
             AND (?2 IS NULL OR f.kind=?2)
             AND (?3 IS NULL OR rf.status=?3)
             AND (?4 IS NULL OR rf.origin=?4)
             AND (?5 IS NULL OR CAST(f.id AS TEXT) LIKE ?5 ESCAPE '\\'
                  OR coalesce(f.name,'') LIKE ?5 ESCAPE '\\'
                  OR coalesce(f.description,'') LIKE ?5 ESCAPE '\\'
-                 OR f.expr_toml LIKE ?5 ESCAPE '\\')";
+                 OR f.expr_toml LIKE ?5 ESCAPE '\\')
+            AND (?6 IS NULL OR ({}) = ?6)
+            AND (?7 IS NULL OR ({}) = ?7)",
+            lineage.visible_job_expr, lineage.visible_proposal_expr
+        );
         let total: usize = tx.query_row(
             &format!(
                 "SELECT COUNT(*) FROM mining_arena_factors rf
-                 JOIN factors f ON f.id=rf.factor_id {where_sql}"
+                 JOIN factors f ON f.id=rf.factor_id
+                 {}
+                 {where_sql}",
+                lineage.join_sql
             ),
             params![
                 arena_id,
@@ -960,6 +1069,9 @@ impl FactorService {
                 status_str.as_deref(),
                 origin_str.as_deref(),
                 pattern.as_deref(),
+                query.job_id,
+                query.proposal_id,
+                principal,
             ],
             |r| r.get(0),
         )?;
@@ -987,15 +1099,18 @@ impl FactorService {
             "SELECT e.*,
                     rf.arena_id, rf.factor_id, rf.status AS rf_status, rf.status_note AS rf_status_note,
                     rf.origin AS rf_origin, rf.added_at AS rf_added_at, rf.updated_at AS rf_updated_at,
+                    ({}) AS lineage_job_id, ({}) AS lineage_proposal_id,
                     f.kind AS f_kind, f.name AS f_name, f.description AS f_description,
                     f.expr_toml AS f_expr_toml, f.source AS f_source, f.source_model AS f_source_model,
                     f.discovery_end_date AS f_discovery_end_date
              FROM mining_arena_factors rf
              JOIN factors f ON f.id = rf.factor_id
              JOIN factor_evals e ON e.id = rf.eval_id
+             {}
              {where_sql}
              ORDER BY {sort_expr} IS NULL, {sort_expr} {dir}, f.id DESC
-             LIMIT ?6 OFFSET ?7"
+             LIMIT ?9 OFFSET ?10",
+            lineage.visible_job_expr, lineage.visible_proposal_expr, lineage.join_sql
         ))?;
         let mut rows = stmt.query(params![
             arena_id,
@@ -1003,6 +1118,9 @@ impl FactorService {
             status_str.as_deref(),
             origin_str.as_deref(),
             pattern.as_deref(),
+            query.job_id,
+            query.proposal_id,
+            principal,
             limit,
             offset,
         ])?;
@@ -1021,6 +1139,8 @@ impl FactorService {
                 status: parse_stored(r.get("rf_status")?)?,
                 status_note: r.get("rf_status_note")?,
                 origin: parse_stored(r.get("rf_origin")?)?,
+                job_id: r.get("lineage_job_id")?,
+                proposal_id: r.get("lineage_proposal_id")?,
                 eval: FactorEvalSummary::from_row(r)?,
                 added_at: r.get("rf_added_at")?,
                 updated_at: r.get("rf_updated_at")?,
@@ -1193,6 +1313,7 @@ impl FactorService {
             cmd.status,
             cmd.status_note,
             origin,
+            cmd.job_id,
         )?;
         let factor = arena_record(tx, cmd.arena_id, factor_id)?;
         Ok(SaveMinedFactorOutcome {
@@ -1241,15 +1362,17 @@ impl FactorService {
         )?;
         tx.execute(
             "INSERT INTO mining_arena_rejections (
-                arena_id, candidate_id, origin, reason, summary_json, created_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-             ON CONFLICT(arena_id, candidate_id) DO NOTHING",
+                arena_id, candidate_id, origin, reason, summary_json, job_id, created_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(arena_id, candidate_id) DO UPDATE SET
+                job_id = COALESCE(mining_arena_rejections.job_id, excluded.job_id)",
             params![
                 cmd.arena_id,
                 candidate_id,
                 cmd.origin.as_str(),
                 cmd.reason.as_str(),
                 cmd.summary_json,
+                cmd.job_id,
                 now()
             ],
         )?;
@@ -1377,29 +1500,59 @@ impl FactorService {
         let offset = query.offset as i64;
         let origin_s = query.origin.map(ArenaRejectionOrigin::as_str);
         let reason_s = query.reason.map(ArenaRejectReason::as_str);
-        let total: usize = tx.query_row(
-            "SELECT COUNT(*)
-               FROM mining_arena_rejections mar
-              WHERE mar.arena_id = ?1
+        let lineage_tables = LineageTables::detect(&tx)?;
+        let lineage = build_lineage_sql(lineage_tables, "mar", "?6");
+        let principal = query.lineage_visibility.research_principal();
+        let where_sql = format!(
+            "WHERE mar.arena_id = ?1
                 AND (?2 IS NULL OR mar.origin = ?2)
-                AND (?3 IS NULL OR mar.reason = ?3)",
-            params![arena_id, origin_s, reason_s],
+                AND (?3 IS NULL OR mar.reason = ?3)
+                AND (?4 IS NULL OR ({}) = ?4)
+                AND (?5 IS NULL OR ({}) = ?5)",
+            lineage.visible_job_expr, lineage.visible_proposal_expr
+        );
+        let total: usize = tx.query_row(
+            &format!(
+                "SELECT COUNT(*)
+                   FROM mining_arena_rejections mar
+                   {}
+                  {where_sql}",
+                lineage.join_sql
+            ),
+            params![
+                arena_id,
+                origin_s,
+                reason_s,
+                query.job_id,
+                query.proposal_id,
+                principal,
+            ],
             |r| r.get::<_, i64>(0).map(|n| n.max(0) as usize),
         )?;
-        let mut stmt = tx.prepare(
+        let mut stmt = tx.prepare(&format!(
             "SELECT mar.arena_id, mar.candidate_id, ec.expr_toml, ec.expr_hash,
                     ec.canonical_hash, ec.oriented_canonical_hash, mar.origin,
                     mar.reason, ec.source_model, ec.hypothesis, ec.promoted_factor_id,
-                    mar.summary_json, mar.created_at
+                    mar.summary_json, mar.created_at,
+                    ({}) AS lineage_job_id, ({}) AS lineage_proposal_id
                FROM mining_arena_rejections mar
                JOIN expr_candidates ec ON ec.id = mar.candidate_id
-              WHERE mar.arena_id = ?1
-                AND (?2 IS NULL OR mar.origin = ?2)
-                AND (?3 IS NULL OR mar.reason = ?3)
+               {}
+              {where_sql}
               ORDER BY mar.created_at DESC, mar.candidate_id DESC
-              LIMIT ?4 OFFSET ?5",
-        )?;
-        let mut rows = stmt.query(params![arena_id, origin_s, reason_s, limit, offset])?;
+              LIMIT ?7 OFFSET ?8",
+            lineage.visible_job_expr, lineage.visible_proposal_expr, lineage.join_sql
+        ))?;
+        let mut rows = stmt.query(params![
+            arena_id,
+            origin_s,
+            reason_s,
+            query.job_id,
+            query.proposal_id,
+            principal,
+            limit,
+            offset,
+        ])?;
         let mut items = Vec::new();
         while let Some(r) = rows.next()? {
             let reason_raw: String = r.get(7)?;
@@ -1417,6 +1570,8 @@ impl FactorService {
                 oriented_canonical_hash: r.get(5)?,
                 origin: parse_stored(r.get(6)?)?,
                 reason,
+                job_id: r.get(13)?,
+                proposal_id: r.get(14)?,
                 source_model: r.get(8)?,
                 hypothesis: r.get(9)?,
                 promoted_factor_id: r.get(10)?,

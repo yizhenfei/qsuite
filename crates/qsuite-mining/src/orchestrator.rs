@@ -250,6 +250,7 @@ pub struct MineRunSummary {
 
 pub struct MineOrchestrator<'a> {
     mining_arena_id: Option<i64>,
+    job_id: Option<i64>,
     backend: RefCell<Option<Box<dyn ComputeBackend + 'a>>>,
     factor_store: &'a FactorService,
     config: MineConfig,
@@ -700,6 +701,7 @@ impl<'a> MineOrchestrator<'a> {
     ) -> Self {
         Self {
             mining_arena_id: None,
+            job_id: None,
             backend: RefCell::new(Some(Box::new(backend))),
             factor_store,
             config,
@@ -727,6 +729,7 @@ impl<'a> MineOrchestrator<'a> {
     ) -> Self {
         Self {
             mining_arena_id: None,
+            job_id: None,
             backend: RefCell::new(None),
             factor_store,
             config,
@@ -757,6 +760,7 @@ impl<'a> MineOrchestrator<'a> {
     ) -> Self {
         Self {
             mining_arena_id: None,
+            job_id: None,
             backend: RefCell::new(None),
             factor_store,
             config,
@@ -783,6 +787,11 @@ impl<'a> MineOrchestrator<'a> {
 
     pub fn with_optional_mining_arena_id(mut self, arena_id: Option<i64>) -> Self {
         self.mining_arena_id = arena_id;
+        self
+    }
+
+    pub fn with_job_id(mut self, job_id: i64) -> Self {
+        self.job_id = Some(job_id);
         self
     }
 
@@ -1994,6 +2003,7 @@ impl<'a> MineOrchestrator<'a> {
                         tx,
                         qsuite_factor_service::SaveMinedFactorCmd {
                             arena_id: session.mining_arena_id,
+                            job_id: self.job_id,
                             factor: CreateFactorCmd {
                                 market: qsuite_core::MarketDomain::Crypto,
                                 name: None,
@@ -2087,6 +2097,7 @@ impl<'a> MineOrchestrator<'a> {
                         tx,
                         qsuite_factor_service::SaveArenaRejectionCmd {
                             arena_id: session.mining_arena_id,
+                            job_id: self.job_id,
                             checked: &compiled,
                             origin: qsuite_factor_service::ArenaRejectionOrigin::Llm,
                             source_model: Some(&self.config.llm.model),
@@ -2487,6 +2498,7 @@ impl<'a> MineOrchestrator<'a> {
                             tx,
                             qsuite_factor_service::SaveMinedFactorCmd {
                                 arena_id: session.mining_arena_id,
+                                job_id: self.job_id,
                                 factor: CreateFactorCmd {
                                     market,
                                     name: None,
@@ -2632,6 +2644,7 @@ impl<'a> MineOrchestrator<'a> {
                             tx,
                             qsuite_factor_service::SaveArenaRejectionCmd {
                                 arena_id: session.mining_arena_id,
+                                job_id: self.job_id,
                                 checked: &compiled,
                                 origin: qsuite_factor_service::ArenaRejectionOrigin::Llm,
                                 source_model: Some(&self.config.llm.model),

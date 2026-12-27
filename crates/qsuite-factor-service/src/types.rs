@@ -630,6 +630,25 @@ pub struct FactorRecord {
     pub parent_ids: Vec<i64>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum LineageVisibility {
+    /// Admin / ReadOnly / internal callers: full read-only lineage visibility.
+    #[default]
+    All,
+    /// Research principal: GP/GRU job_id visible; LLM job_id & proposal_id visible
+    /// only when linked to a proposal submitted by `principal_id`.
+    Research { principal_id: String },
+}
+
+impl LineageVisibility {
+    pub fn research_principal(&self) -> Option<&str> {
+        match self {
+            Self::All => None,
+            Self::Research { principal_id } => Some(principal_id.as_str()),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ListFactorsQuery {
     pub research: ResearchFilter,
@@ -638,6 +657,9 @@ pub struct ListFactorsQuery {
     pub segment_seq: Option<i32>,
     pub market: Option<String>,
     pub arena_id: Option<i64>,
+    pub job_id: Option<i64>,
+    pub proposal_id: Option<i64>,
+    pub lineage_visibility: LineageVisibility,
     pub verdict: Option<String>,
     pub kind: Option<FactorKind>,
     pub kinds: Vec<FactorKind>,
@@ -662,6 +684,9 @@ impl Default for ListFactorsQuery {
             segment_seq: None,
             market: None,
             arena_id: None,
+            job_id: None,
+            proposal_id: None,
+            lineage_visibility: LineageVisibility::All,
             verdict: None,
             kind: None,
             kinds: Vec::new(),
@@ -703,6 +728,10 @@ pub struct FactorListItem {
     pub market: String,
     #[serde(default)]
     pub arena_ids: Vec<i64>,
+    #[serde(default)]
+    pub job_id: Option<i64>,
+    #[serde(default)]
+    pub proposal_id: Option<i64>,
 }
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FactorStatusCounts {
@@ -2209,6 +2238,7 @@ pub struct CreateGruFactorInput<'a> {
     pub status: FactorStatus,
     pub source: FactorSource,
     pub mining_arena_id: Option<i64>,
+    pub job_id: Option<i64>,
     pub study_id: Option<i64>,
     pub segment_seq: Option<i32>,
     pub model_blob_sha256: &'a str,
@@ -2436,6 +2466,10 @@ pub struct MiningArenaFactorItem {
     pub status: MiningArenaFactorStatus,
     pub status_note: Option<String>,
     pub origin: MiningArenaFactorOrigin,
+    #[serde(default)]
+    pub job_id: Option<i64>,
+    #[serde(default)]
+    pub proposal_id: Option<i64>,
     pub eval: FactorEvalSummary,
     pub added_at: String,
     pub updated_at: String,
@@ -2446,6 +2480,9 @@ pub struct ListMiningArenaFactorsQuery {
     pub kind: Option<FactorKind>,
     pub status: Option<MiningArenaFactorStatus>,
     pub origin: Option<MiningArenaFactorOrigin>,
+    pub job_id: Option<i64>,
+    pub proposal_id: Option<i64>,
+    pub lineage_visibility: LineageVisibility,
     pub query: Option<String>,
     pub sort: FactorSortField,
     pub order: Option<FactorSortOrder>,
@@ -2459,6 +2496,9 @@ impl Default for ListMiningArenaFactorsQuery {
             kind: None,
             status: None,
             origin: None,
+            job_id: None,
+            proposal_id: None,
+            lineage_visibility: LineageVisibility::All,
             query: None,
             sort: FactorSortField::Id,
             order: None,
@@ -2495,6 +2535,7 @@ pub enum EvalReportPayload<'a> {
 
 pub struct SaveMinedFactorCmd<'a> {
     pub arena_id: i64,
+    pub job_id: Option<i64>,
     pub factor: CreateFactorCmd<'a>,
     pub eval: EvalReportPayload<'a>,
     pub fingerprint: Option<&'a crate::PreparedRawFingerprint<'a>>,
@@ -2527,6 +2568,7 @@ impl ArenaRejectionOrigin {
 
 pub struct SaveArenaRejectionCmd<'a> {
     pub arena_id: i64,
+    pub job_id: Option<i64>,
     pub checked: &'a qsuite_factor::CheckedFactor,
     pub origin: ArenaRejectionOrigin,
     pub source_model: Option<&'a str>,
@@ -2551,6 +2593,9 @@ pub enum ArenaCandidateMatch {
 pub struct ArenaRejectionQuery {
     pub origin: Option<ArenaRejectionOrigin>,
     pub reason: Option<ArenaRejectReason>,
+    pub job_id: Option<i64>,
+    pub proposal_id: Option<i64>,
+    pub lineage_visibility: LineageVisibility,
     pub limit: usize,
     pub offset: usize,
 }
@@ -2565,6 +2610,10 @@ pub struct ArenaRejectionItem {
     pub oriented_canonical_hash: String,
     pub origin: ArenaRejectionOrigin,
     pub reason: ArenaRejectReason,
+    #[serde(default)]
+    pub job_id: Option<i64>,
+    #[serde(default)]
+    pub proposal_id: Option<i64>,
     pub source_model: Option<String>,
     pub hypothesis: Option<String>,
     pub promoted_factor_id: Option<i64>,

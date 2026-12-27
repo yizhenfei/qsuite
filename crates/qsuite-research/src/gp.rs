@@ -1398,6 +1398,7 @@ pub fn execute_gp_run(
                     tx,
                     qsuite_factor_service::SaveArenaRejectionCmd {
                         arena_id: range.id,
+                        job_id: Some(run_id),
                         checked: &checked,
                         origin: qsuite_factor_service::ArenaRejectionOrigin::Gp,
                         source_model: Some("stgp"),
@@ -1634,6 +1635,7 @@ pub fn execute_gp_run(
                         tx,
                         qsuite_factor_service::SaveArenaRejectionCmd {
                             arena_id: range.id,
+                            job_id: Some(run_id),
                             checked: &compiled,
                             origin: qsuite_factor_service::ArenaRejectionOrigin::Gp,
                             source_model: Some("stgp"),
@@ -1728,6 +1730,7 @@ pub fn execute_gp_run(
                                     tx,
                                     qsuite_factor_service::SaveArenaRejectionCmd {
                                         arena_id: range.id,
+                                        job_id: Some(run_id),
                                         checked: &survivor.checked,
                                         origin: qsuite_factor_service::ArenaRejectionOrigin::Gp,
                                         source_model: Some("stgp"),
@@ -1966,6 +1969,7 @@ pub fn execute_gp_run(
                     tx,
                     qsuite_factor_service::SaveArenaRejectionCmd {
                         arena_id: range.id,
+                        job_id: Some(run_id),
                         checked: &checked,
                         origin: qsuite_factor_service::ArenaRejectionOrigin::Gp,
                         source_model: Some("stgp"),
@@ -2054,6 +2058,7 @@ pub fn execute_gp_run(
                 tx,
                 qsuite_factor_service::SaveMinedFactorCmd {
                     arena_id,
+                    job_id: Some(run_id),
                     factor: CreateFactorCmd {
                         market: checked.market,
                         name: None,

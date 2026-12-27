@@ -92,6 +92,12 @@ pub enum Factor {
         market: Option<enums::MarketArg>,
         #[arg(long)]
         arena: Option<i64>,
+        /// Filter mined factors attributed to a specific LLM mining proposal ID (respects RBAC visibility)
+        #[arg(long)]
+        proposal: Option<i64>,
+        /// Filter mined factors attributed to a specific mining job / task ID (respects RBAC visibility)
+        #[arg(long)]
+        job: Option<i64>,
         #[arg(long)]
         verdict: Option<String>,
         #[arg(long)]
@@ -375,6 +381,8 @@ impl Factor {
             Self::List {
                 market,
                 arena,
+                proposal,
+                job,
                 verdict,
                 filter,
                 order,
@@ -391,6 +399,13 @@ impl Factor {
                 limit,
                 offset,
             } => {
+                if c.cfg.study_explicit && (arena.is_some() || proposal.is_some() || job.is_some())
+                {
+                    return Err(CliError::invalid_argument(
+                        "--study cannot be combined with --arena, --proposal, or --job",
+                    )
+                    .into());
+                }
                 if let Some(raw) = max_discovery_end_date.as_deref()
                     && raw.trim().is_empty()
                 {
@@ -412,13 +427,19 @@ impl Factor {
                     join_dedup(exclude_source.into_iter().map(|s| s.as_str()).collect());
                 let field_group_param =
                     join_dedup(field_group.into_iter().map(|g| g.as_str()).collect());
-                let global = market.is_some() || arena.is_some() || verdict.is_some();
+                let global = market.is_some()
+                    || arena.is_some()
+                    || verdict.is_some()
+                    || proposal.is_some()
+                    || job.is_some();
                 c.get(&query(
                     "factors",
                     json!({
                         "study_id": if global { None } else { study_id(c)? },
                         "market": market.map(|m| m.as_str()),
                         "mining_arena_id": arena,
+                        "proposal_id": proposal,
+                        "job_id": job,
                         "verdict": verdict,
                         "segment_seq": segment,
                         "filter": filter,
@@ -1090,6 +1111,12 @@ pub enum MiningArena {
         status: Option<enums::ArenaFactorStatusArg>,
         #[arg(long)]
         origin: Option<enums::ArenaFactorOriginArg>,
+        /// Filter arena factors attributed to a specific LLM mining proposal ID (respects RBAC visibility)
+        #[arg(long)]
+        proposal: Option<i64>,
+        /// Filter arena factors attributed to a specific mining job / task ID (respects RBAC visibility)
+        #[arg(long)]
+        job: Option<i64>,
         #[arg(long)]
         q: Option<String>,
         #[arg(long)]
@@ -1107,6 +1134,12 @@ pub enum MiningArena {
         origin: Option<String>,
         #[arg(long)]
         reason: Option<String>,
+        /// Filter arena rejections attributed to a specific LLM mining proposal ID (respects RBAC visibility)
+        #[arg(long)]
+        proposal: Option<i64>,
+        /// Filter arena rejections attributed to a specific mining job / task ID (respects RBAC visibility)
+        #[arg(long)]
+        job: Option<i64>,
         #[arg(long, value_parser = clap::value_parser!(u32).range(1..=200))]
         limit: Option<u32>,
         #[arg(long)]
@@ -1220,6 +1253,8 @@ impl MiningArena {
                 kind,
                 status,
                 origin,
+                proposal,
+                job,
                 q,
                 sort,
                 order,
@@ -1231,6 +1266,8 @@ impl MiningArena {
                     "kind": kind.map(|k| k.as_str()),
                     "status": status.map(|s| s.as_str()),
                     "origin": origin.map(|o| o.as_str()),
+                    "proposal_id": proposal,
+                    "job_id": job,
                     "q": q,
                     "sort": sort.map(|s| s.as_str()),
                     "order": order.map(|o| o.as_str()),
@@ -1242,6 +1279,8 @@ impl MiningArena {
                 target,
                 origin,
                 reason,
+                proposal,
+                job,
                 limit,
                 offset,
             } => c.get(&query(
@@ -1249,6 +1288,8 @@ impl MiningArena {
                 json!({
                     "origin": origin,
                     "reason": reason,
+                    "proposal_id": proposal,
+                    "job_id": job,
                     "limit": limit,
                     "offset": offset,
                 }),

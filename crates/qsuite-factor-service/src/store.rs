@@ -30,6 +30,7 @@ pub use lgbm::{SegmentEvalTaskRecord, active_model_blob_hashes_in, resolve_ts_zs
 pub(crate) mod migrate_v23;
 pub(crate) mod migrate_v31;
 pub(crate) mod migrate_v37;
+pub(crate) mod migrate_v38;
 pub(crate) mod mining;
 pub(crate) mod mining_arenas;
 pub(crate) mod register;
@@ -309,6 +310,13 @@ pub const FACTOR_MIGRATIONS: &[Migration] = &[
         name: "factor_field_groups_and_quotas",
         sql: include_str!("schema_v37.sql"),
     },
+    Migration {
+        disable_foreign_keys: false,
+        namespace: NAMESPACE,
+        version: 38,
+        name: "mining_lineage_attribution",
+        sql: include_str!("schema_v38.sql"),
+    },
 ];
 
 fn needs_backfill(conn: &Connection) -> Result<bool> {
@@ -410,6 +418,9 @@ fn apply_factor_post_convergence_hook(tx: &Transaction<'_>, migration: &Migratio
     }
     if migration.version == 37 {
         migrate_v37::apply(tx)?;
+    }
+    if migration.version == 38 {
+        migrate_v38::apply(tx)?;
     }
     Ok(())
 }

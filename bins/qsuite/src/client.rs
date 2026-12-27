@@ -799,6 +799,7 @@ mod tests {
         let make_cfg = |url: String| Config {
             profile: Some("test".into()),
             study: None,
+            study_explicit: false,
             url,
             token: "t".into(),
             timeout: 1,
