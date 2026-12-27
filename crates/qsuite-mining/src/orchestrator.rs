@@ -3189,10 +3189,16 @@ impl MiningSession<'_> {
                         return Err(LlmError::Parse("inconsistent candidate response".into()));
                     }
                     let expected_eval = self.eval_config()?;
-                    qsuite_worker_proto::validate_cross_sectional_eval_report(
-                        &p.checked.expr_hash,
+                    let manifest_id = self.backend.manifest_id().ok_or_else(|| {
+                        LlmError::Parse(
+                            "missing trusted manifest_id for cross-sectional eval verification"
+                                .into(),
+                        )
+                    })?;
+                    qsuite_worker_proto::validate_candidate_eval_report(
+                        &p.expr_toml,
                         expected_eval,
-                        None,
+                        &manifest_id,
                         &q.report,
                     )
                     .map_err(|e| LlmError::Parse(e.to_string()))?;

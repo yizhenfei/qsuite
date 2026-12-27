@@ -4879,6 +4879,7 @@ fn open_ended_gru_uses_latest_market_date_blocks_gap_and_sets_worker_wait() {
 async fn saturated_worker_projects_worker_wait_and_preserves_backoff_precedence() {
     let (_d, c) = cluster();
     let (id, mut eval_backend) = task_backend(&c);
+    eval_backend.set_test_manifest("test-manifest");
     let (mut w, mut rx) = node(1, 4);
     let (gru_tx, _gru_rx) = oneshot::channel();
     w.pending.insert(
@@ -4933,9 +4934,15 @@ async fn saturated_worker_projects_worker_wait_and_preserves_backoff_precedence(
         else {
             panic!("expected EvalSingleFactor after GRU finishes");
         };
-        let MasterToWorker::Request { req_id, .. } = MasterToWorker::decode(&frame).unwrap() else {
+        let MasterToWorker::Request {
+            req_id,
+            manifest_id,
+            ..
+        } = MasterToWorker::decode(&frame).unwrap()
+        else {
             panic!("expected Request");
         };
+        let manifest_id = manifest_id.expect("EvalSingleFactor must carry pinned manifest_id");
         let day: qsuite_core::TradeDate = "2025-01-02".parse().unwrap();
         let req_eval_cfg = qsuite_eval::EvalConfig::new(day);
         let checked_close =
@@ -4970,7 +4977,7 @@ async fn saturated_worker_projects_worker_wait_and_preserves_backoff_precedence(
         let eval_config_hash = qsuite_eval::cross_sectional_eval_config_hash(
             &summary_cfg,
             &std::collections::BTreeMap::new(),
-            "test-manifest",
+            &manifest_id,
             None,
         )
         .unwrap();

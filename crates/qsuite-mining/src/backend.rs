@@ -145,6 +145,9 @@ pub trait ComputeBackend {
         req: ComputeRequest,
         stop: &AtomicBool,
     ) -> Result<ComputeResponse, LlmError>;
+    /// Trusted market `manifest_id` bound to this backend for cross-sectional
+    /// evaluation contract verification.
+    fn manifest_id(&self) -> Option<String>;
     fn telemetry(&self) -> WorkerTelemetry {
         WorkerTelemetry::default()
     }
@@ -223,6 +226,9 @@ impl ComputeBackend for LocalComputeBackend {
     ) -> Result<ComputeResponse, LlmError> {
         Ok(self.execute_request(req, stop)?)
     }
+    fn manifest_id(&self) -> Option<String> {
+        self.kernel.manifest_id()
+    }
     fn telemetry(&self) -> WorkerTelemetry {
         self.kernel.telemetry()
     }
@@ -235,6 +241,17 @@ impl ComputeBackend for KernelSession<'_> {
         stop: &AtomicBool,
     ) -> Result<ComputeResponse, LlmError> {
         Ok(KernelSession::execute(self, req, stop)?)
+    }
+    fn manifest_id(&self) -> Option<String> {
+        self.data
+            .manifest_id()
+            .map(|id| id.as_str().to_owned())
+            .or_else(|| {
+                self.data
+                    .verify_pinned_manifest()
+                    .ok()
+                    .map(|id| id.as_str().to_owned())
+            })
     }
     fn telemetry(&self) -> WorkerTelemetry {
         telemetry(self.data, self.panel_cache)
@@ -275,6 +292,9 @@ impl ShardedComputeBackend {
 #[cfg(any(test, feature = "test-support"))]
 impl ComputeBackend for ShardedComputeBackend {
     kernel_stream!();
+    fn manifest_id(&self) -> Option<String> {
+        self.workers[0].1.manifest_id()
+    }
     fn telemetry(&self) -> WorkerTelemetry {
         self.workers[0].1.telemetry()
     }

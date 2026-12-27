@@ -1894,6 +1894,9 @@ struct TracedBackend<'a, B> {
     wire: bool,
 }
 impl<B: ComputeBackend> ComputeBackend for TracedBackend<'_, B> {
+    fn manifest_id(&self) -> Option<String> {
+        self.backend.manifest_id()
+    }
     fn execute(
         &mut self,
         req: qsuite_worker_proto::ComputeRequest,
@@ -2141,6 +2144,9 @@ fn concurrent_epoch_advance_catches_cross_worker_correlated_factor() {
         checks: Arc<AtomicUsize>,
     }
     impl<F: FnOnce()> ComputeBackend for Interleave<F> {
+        fn manifest_id(&self) -> Option<String> {
+            self.backend.manifest_id()
+        }
         fn execute(
             &mut self,
             req: ComputeRequest,
@@ -2383,6 +2389,9 @@ fn mid_round_stop_preserves_progress_and_resumes_remaining_candidates() {
 struct RefBackend<'a, B>(&'a mut B);
 
 impl<B: ComputeBackend> ComputeBackend for RefBackend<'_, B> {
+    fn manifest_id(&self) -> Option<String> {
+        self.0.manifest_id()
+    }
     fn execute(
         &mut self,
         req: qsuite_worker_proto::ComputeRequest,
@@ -2418,6 +2427,9 @@ struct SpyBackend {
 }
 
 impl ComputeBackend for SpyBackend {
+    fn manifest_id(&self) -> Option<String> {
+        self.inner.manifest_id()
+    }
     fn execute(
         &mut self,
         req: qsuite_worker_proto::ComputeRequest,
@@ -4067,6 +4079,9 @@ fn qa_crypto_accepted_sign_flip_and_duplicate_persist_llm_source_and_watermark()
 
     struct MockCryptoBackend;
     impl qsuite_mining::ComputeBackend for MockCryptoBackend {
+        fn manifest_id(&self) -> Option<String> {
+            None
+        }
         fn execute(
             &mut self,
             req: ComputeRequest,
@@ -4384,6 +4399,9 @@ fn qa_sign_flip_rechecks_complexity_gate_and_enforces_crypto_turnover_gate() {
         initial_sharpe: f64,
     }
     impl qsuite_mining::ComputeBackend for ConfigurableCryptoBackend {
+        fn manifest_id(&self) -> Option<String> {
+            None
+        }
         fn execute(
             &mut self,
             req: ComputeRequest,
@@ -4621,6 +4639,9 @@ fn qa_contract_mismatch_low_score_report_writes_zero_attempts_and_rejections() {
 
     struct SpoofedEthLowScoreBackend;
     impl qsuite_mining::ComputeBackend for SpoofedEthLowScoreBackend {
+        fn manifest_id(&self) -> Option<String> {
+            None
+        }
         fn execute(
             &mut self,
             req: ComputeRequest,
@@ -4774,6 +4795,9 @@ fn qa_direct_crypto_vwap_open_mismatch_zero_hash_and_cna_tamper_probe_write_noth
         mode: &'static str,
     }
     impl qsuite_mining::ComputeBackend for BadCryptoBackend {
+        fn manifest_id(&self) -> Option<String> {
+            None
+        }
         fn execute(
             &mut self,
             req: ComputeRequest,
@@ -4943,7 +4967,14 @@ max_candidates = 2
     // 2. Direct CnA: (a) auto_flip_sign=false with tampered expr volume -> volume+1;
     //                (b) probe window returns mismatched benchmark (must NOT be skipped as warmup).
     let data = fixture(&tmp.0.join("data"));
-    let cna_store = FactorService::open_pool_default(tmp.0.join("factors_cna_guard.db")).unwrap();
+    let cna_pool = SqlitePool::open_with_init(
+        tmp.0.join("factors_cna_guard.db"),
+        &SqliteConfig::default(),
+        4,
+        migrate_factor_schema,
+    )
+    .unwrap();
+    let cna_store = FactorService::from_pool(cna_pool.clone());
     seed_study(&cna_store, "default");
 
     struct TamperingCnaBackend {
@@ -4952,6 +4983,9 @@ max_candidates = 2
         probe_hit: Arc<AtomicBool>,
     }
     impl qsuite_mining::ComputeBackend for TamperingCnaBackend {
+        fn manifest_id(&self) -> Option<String> {
+            self.inner.manifest_id()
+        }
         fn execute(
             &mut self,
             req: ComputeRequest,
@@ -4986,6 +5020,28 @@ max_candidates = 2
                     {
                         q.report.eval_config_hash = "0".repeat(64);
                     }
+                    if self.tamper_mode == "forged_fff_hash"
+                        && let Some(item) = out.items.first_mut()
+                        && let Ok(Some(q)) = &mut item.evaluation
+                    {
+                        q.report.eval_config_hash = "f".repeat(64);
+                    }
+                    if self.tamper_mode == "forged_param_overrides"
+                        && let Some(item) = out.items.first_mut()
+                        && let Ok(Some(q)) = &mut item.evaluation
+                    {
+                        let forged =
+                            BTreeMap::from([("win".into(), serde_json::Value::from(2_i64))]);
+                        let mid = self.inner.manifest_id().expect("real manifest_id");
+                        q.report.param_overrides_json = serde_json::to_string(&forged).unwrap();
+                        q.report.eval_config_hash = qsuite_eval::cross_sectional_eval_config_hash(
+                            &q.report.config,
+                            &forged,
+                            &mid,
+                            None,
+                        )
+                        .unwrap();
+                    }
                     if self.tamper_mode == "probe_bad_benchmark" && is_probe {
                         for item in &mut out.items {
                             if let Ok(Some(q)) = &mut item.evaluation {
@@ -5001,8 +5057,53 @@ max_candidates = 2
         }
     }
 
-    for tamper_mode in ["replace_expr", "zero_hash"] {
-        let mut cfg = MineConfig::parse_toml(CONFIG).unwrap();
+    let assert_cna_four_tables_zero = |store: &FactorService, run_id: i64, label: &str| {
+        assert_eq!(
+            store.list_mining_attempts(run_id).unwrap().len(),
+            0,
+            "{label} must write zero mining_attempts"
+        );
+        assert_eq!(
+            store
+                .list_arena_rejections("1", &Default::default())
+                .unwrap()
+                .items
+                .len(),
+            0,
+            "{label} must write zero mining_arena_rejections"
+        );
+        assert!(
+            store
+                .list_mining_arena_factors("1", &Default::default())
+                .unwrap()
+                .items
+                .is_empty(),
+            "{label} must write zero factors"
+        );
+        let factor_evals_count: i64 = cna_pool
+            .read()
+            .query_row("SELECT COUNT(*) FROM factor_evals", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(
+            factor_evals_count, 0,
+            "{label} must write zero factor_evals"
+        );
+    };
+
+    for (tamper_mode, high_score) in [
+        ("replace_expr", true),
+        ("zero_hash", true),
+        ("forged_fff_hash", true),
+        ("forged_fff_hash", false),
+        ("forged_param_overrides", true),
+        ("forged_param_overrides", false),
+    ] {
+        let raw_cfg = if high_score {
+            CONFIG.to_owned()
+        } else {
+            CONFIG.replace("min_fitness = -100.0", "min_fitness = 100.0")
+        };
+        let mut cfg = MineConfig::parse_toml(&raw_cfg).unwrap();
         cfg.quality_gate.auto_flip_sign = false;
         cfg.budget.max_rounds = 1;
         let raw = toml::to_string(&cfg).unwrap();
@@ -5026,20 +5127,9 @@ max_candidates = 2
         let err = miner
             .run_with_hooks(&provider, None, Some(&mut |id| run_id = id), None)
             .unwrap_err();
-        assert!(matches!(err, LlmError::Parse(_)), "tamper={tamper_mode}");
-        assert_eq!(
-            cna_store.list_mining_attempts(run_id).unwrap().len(),
-            0,
-            "tamper={tamper_mode} must write zero attempts"
-        );
-        assert!(
-            cna_store
-                .list_mining_arena_factors("1", &Default::default())
-                .unwrap()
-                .items
-                .is_empty(),
-            "tamper={tamper_mode} must write zero factors"
-        );
+        let label = format!("tamper={tamper_mode},high_score={high_score}");
+        assert!(matches!(err, LlmError::Parse(_)), "{label}: got {err:?}");
+        assert_cna_four_tables_zero(&cna_store, run_id, &label);
     }
 
     // Probe window benchmark mismatch: window_probe triggers on single-window param (win=1 -> probes win=2,3),

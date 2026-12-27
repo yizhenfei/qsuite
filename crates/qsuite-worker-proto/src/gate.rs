@@ -485,12 +485,18 @@ pub fn validate_crypto_eval_report(
 pub fn validate_cross_sectional_eval_report(
     expected_expr_hash: &str,
     expected: &qsuite_eval::EvalConfig,
-    manifest_id: Option<&str>,
+    expected_params: &std::collections::BTreeMap<String, serde_json::Value>,
+    manifest_id: &str,
     report: &FactorEvalReport,
 ) -> Result<(), ProtoError> {
     if report.expr_hash != expected_expr_hash {
         return Err(ProtoError::Invalid(
             "cross-sectional eval response expr_hash mismatch",
+        ));
+    }
+    if manifest_id.trim().is_empty() {
+        return Err(ProtoError::Invalid(
+            "cross-sectional eval response missing trusted manifest_id",
         ));
     }
     if !is_valid_non_zero_sha256_hex(&report.eval_config_hash) {
@@ -501,8 +507,10 @@ pub fn validate_cross_sectional_eval_report(
     let expected_neutralize = expected
         .neutralize
         .unwrap_or_else(|| qsuite_eval::NeutralizeMode::default_for(&expected.universe));
-    if report.config.universe != expected.universe.to_string()
-        || report.config.benchmark != expected.resolved_benchmark().to_string()
+    let expected_universe = expected.universe.to_string();
+    let expected_benchmark = expected.resolved_benchmark().to_string();
+    if report.config.universe != expected_universe
+        || report.config.benchmark != expected_benchmark
         || report.config.min_list_days != expected.min_list_days
         || report.config.neutralize != expected_neutralize
         || report.config.exec_price != expected.exec_price
@@ -519,28 +527,52 @@ pub fn validate_cross_sectional_eval_report(
     if report.config.start_date > report.config.end_date
         || report.config.start_date < expected.start
         || expected.end.is_some_and(|end| report.config.end_date > end)
+        || report.config.end_date > report.config.data_latest_date
     {
         return Err(ProtoError::Invalid(
             "cross-sectional eval response date window mismatch",
         ));
     }
-    if let Some(manifest_id) = manifest_id {
-        let params: std::collections::BTreeMap<String, serde_json::Value> =
-            serde_json::from_str(&report.param_overrides_json).map_err(|_| {
-                ProtoError::Invalid("cross-sectional eval response param_overrides_json invalid")
-            })?;
-        let expected_hash = qsuite_eval::cross_sectional_eval_config_hash(
-            &report.config,
-            &params,
-            manifest_id,
-            Some((expected.custom_head, expected.periods_per_year)),
-        )
-        .map_err(|_| ProtoError::Invalid("cross-sectional eval hash computation failed"))?;
-        if report.eval_config_hash != expected_hash {
-            return Err(ProtoError::Invalid(
-                "cross-sectional eval response eval_config_hash mismatch",
-            ));
-        }
+    let reported_params: std::collections::BTreeMap<String, serde_json::Value> =
+        serde_json::from_str(&report.param_overrides_json).map_err(|_| {
+            ProtoError::Invalid("cross-sectional eval response param_overrides_json invalid")
+        })?;
+    let expected_params_json = serde_json::to_string(expected_params).map_err(|_| {
+        ProtoError::Invalid("cross-sectional eval expected param_overrides serialization failed")
+    })?;
+    if reported_params != *expected_params || report.param_overrides_json != expected_params_json {
+        return Err(ProtoError::Invalid(
+            "cross-sectional eval response param_overrides_json mismatch",
+        ));
+    }
+    let expected_summary = qsuite_eval::EvalSummaryConfig {
+        start_date: report.config.start_date,
+        end_date: report.config.end_date,
+        data_latest_date: report.config.data_latest_date,
+        trading_days: report.config.trading_days,
+        warmup_days: report.config.warmup_days,
+        universe: expected_universe,
+        benchmark: expected_benchmark,
+        min_list_days: expected.min_list_days,
+        neutralize: expected_neutralize,
+        exec_price: expected.exec_price,
+        truncation: expected.truncation,
+        decay: expected.decay,
+        booksize: expected.booksize,
+        ic_horizon: expected.ic_horizon,
+        quantiles: expected.quantiles,
+    };
+    let expected_hash = qsuite_eval::cross_sectional_eval_config_hash(
+        &expected_summary,
+        expected_params,
+        manifest_id,
+        Some((expected.custom_head, expected.periods_per_year)),
+    )
+    .map_err(|_| ProtoError::Invalid("cross-sectional eval hash computation failed"))?;
+    if report.eval_config_hash != expected_hash {
+        return Err(ProtoError::Invalid(
+            "cross-sectional eval response eval_config_hash mismatch",
+        ));
     }
     Ok(())
 }
@@ -548,7 +580,7 @@ pub fn validate_cross_sectional_eval_report(
 pub fn validate_candidate_eval_report(
     expr_toml: &str,
     expected: &qsuite_eval::EvalConfig,
-    manifest_id: Option<&str>,
+    manifest_id: &str,
     report: &FactorEvalReport,
 ) -> Result<(), ProtoError> {
     let spec = FactorSpec::parse_toml(expr_toml)
@@ -559,12 +591,20 @@ pub fn validate_candidate_eval_report(
     let checked =
         qsuite_factor::check_factor_for_market(&effective, qsuite_core::MarketDomain::CnA)
             .map_err(|_| ProtoError::Invalid("candidate eval factor check failed"))?;
-    validate_cross_sectional_eval_report(&checked.expr_hash, expected, manifest_id, report)
+    let expected_params =
+        qsuite_eval::canonical_param_overrides(&effective, &expected.param_overrides);
+    validate_cross_sectional_eval_report(
+        &checked.expr_hash,
+        expected,
+        &expected_params,
+        manifest_id,
+        report,
+    )
 }
 
 pub fn validate_single_factor_eval_report(
     req: &crate::EvalSingleFactorRequest,
-    manifest_id: Option<&str>,
+    manifest_id: &str,
     report: &FactorEvalReport,
 ) -> Result<(), ProtoError> {
     let spec = FactorSpec::parse_toml(&req.spec_toml)
@@ -580,7 +620,14 @@ pub fn validate_single_factor_eval_report(
     let checked =
         qsuite_factor::check_factor_for_market(&effective, qsuite_core::MarketDomain::CnA)
             .map_err(|_| ProtoError::Invalid("single factor eval request factor check failed"))?;
-    validate_cross_sectional_eval_report(&checked.expr_hash, &req.eval_config, manifest_id, report)
+    let expected_params = qsuite_eval::canonical_param_overrides(&effective, &overrides);
+    validate_cross_sectional_eval_report(
+        &checked.expr_hash,
+        &req.eval_config,
+        &expected_params,
+        manifest_id,
+        report,
+    )
 }
 
 pub fn should_flip_time_series_sign(
@@ -820,8 +867,13 @@ mod ts_gate_tests {
         }))
         .unwrap();
         // All-zero eval_config_hash must be rejected on both paths.
-        assert!(validate_single_factor_eval_report(&cs_req, None, &cs_rep).is_err());
-        assert!(validate_candidate_eval_report(cs_expr, &cs_cfg, None, &cs_rep).is_err());
+        assert!(validate_single_factor_eval_report(&cs_req, "m1", &cs_rep).is_err());
+        assert!(validate_candidate_eval_report(cs_expr, &cs_cfg, "m1", &cs_rep).is_err());
+
+        // Valid-looking 64x 'f' hash must be rejected on both paths.
+        cs_rep.eval_config_hash = "f".repeat(64);
+        assert!(validate_single_factor_eval_report(&cs_req, "m1", &cs_rep).is_err());
+        assert!(validate_candidate_eval_report(cs_expr, &cs_cfg, "m1", &cs_rep).is_err());
 
         cs_rep.eval_config_hash = qsuite_eval::cross_sectional_eval_config_hash(
             &cs_rep.config,
@@ -830,21 +882,65 @@ mod ts_gate_tests {
             None,
         )
         .unwrap();
-        validate_single_factor_eval_report(&cs_req, Some("m1"), &cs_rep).unwrap();
-        validate_candidate_eval_report(cs_expr, &cs_cfg, Some("m1"), &cs_rep).unwrap();
+        validate_single_factor_eval_report(&cs_req, "m1", &cs_rep).unwrap();
+        validate_candidate_eval_report(cs_expr, &cs_cfg, "m1", &cs_rep).unwrap();
+        assert!(validate_single_factor_eval_report(&cs_req, "", &cs_rep).is_err());
+        assert!(validate_candidate_eval_report(cs_expr, &cs_cfg, "  ", &cs_rep).is_err());
+        assert!(validate_single_factor_eval_report(&cs_req, "wrong-manifest", &cs_rep).is_err());
+
+        // Self-reported param_overrides_json (e.g. {"win":2}) must be rejected even if the worker
+        // re-hashed its own fabricated params!
+        let mut forged_params_rep = cs_rep.clone();
+        let forged_params =
+            std::collections::BTreeMap::from([("win".to_owned(), serde_json::Value::from(2_i64))]);
+        forged_params_rep.param_overrides_json = serde_json::to_string(&forged_params).unwrap();
+        forged_params_rep.eval_config_hash = qsuite_eval::cross_sectional_eval_config_hash(
+            &forged_params_rep.config,
+            &forged_params,
+            "m1",
+            None,
+        )
+        .unwrap();
+        assert!(validate_single_factor_eval_report(&cs_req, "m1", &forged_params_rep).is_err());
         assert!(
-            validate_single_factor_eval_report(&cs_req, Some("wrong-manifest"), &cs_rep).is_err()
+            validate_candidate_eval_report(cs_expr, &cs_cfg, "m1", &forged_params_rep).is_err()
         );
 
+        // Legitimate request-specified param override must succeed when matched and fail when dropped.
+        let param_expr = "[params]\nwin = 5\n[steps]\noutput = 'ts_mean(close, win)'";
+        let mut param_req = cs_req.clone();
+        param_req.spec_toml = param_expr.into();
+        param_req.params.insert("win".into(), "2".into());
+        let param_spec = FactorSpec::parse_toml(param_expr)
+            .unwrap()
+            .with_param_overrides(&[("win".into(), "2".into())])
+            .unwrap();
+        let param_checked =
+            qsuite_factor::check_factor_for_market(&param_spec, qsuite_core::MarketDomain::CnA)
+                .unwrap();
+        let mut param_rep = forged_params_rep.clone();
+        param_rep.expr_hash = param_checked.expr_hash;
+        validate_single_factor_eval_report(&param_req, "m1", &param_rep).unwrap();
+        let mut dropped_param_rep = param_rep.clone();
+        dropped_param_rep.param_overrides_json = "{}".into();
+        dropped_param_rep.eval_config_hash = qsuite_eval::cross_sectional_eval_config_hash(
+            &dropped_param_rep.config,
+            &std::collections::BTreeMap::new(),
+            "m1",
+            None,
+        )
+        .unwrap();
+        assert!(validate_single_factor_eval_report(&param_req, "m1", &dropped_param_rep).is_err());
+
         cs_rep.config.universe = "000905.SH".into();
-        assert!(validate_single_factor_eval_report(&cs_req, None, &cs_rep).is_err());
+        assert!(validate_single_factor_eval_report(&cs_req, "m1", &cs_rep).is_err());
         cs_rep.config.universe = cs_cfg.universe.to_string();
 
         cs_rep.config.end_date = "2025-01-02".parse().unwrap();
-        assert!(validate_candidate_eval_report(cs_expr, &cs_cfg, None, &cs_rep).is_err());
+        assert!(validate_candidate_eval_report(cs_expr, &cs_cfg, "m1", &cs_rep).is_err());
         cs_rep.config.end_date = "2024-12-30".parse().unwrap();
 
         cs_rep.expr_hash = "wrong".into();
-        assert!(validate_candidate_eval_report(cs_expr, &cs_cfg, None, &cs_rep).is_err());
+        assert!(validate_candidate_eval_report(cs_expr, &cs_cfg, "m1", &cs_rep).is_err());
     }
 }

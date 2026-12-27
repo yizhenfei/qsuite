@@ -407,13 +407,13 @@ impl EvalContext<'_> {
     }
 }
 
-fn report_params(
+pub fn canonical_param_overrides(
     effective: &FactorSpec,
-    config: &EvalConfig,
+    param_overrides: &[(String, String)],
 ) -> BTreeMap<String, serde_json::Value> {
     let mut params = BTreeMap::new();
     for (key, value) in &effective.effective_params {
-        if config.param_overrides.iter().any(|(k, _)| k == key) {
+        if param_overrides.iter().any(|(k, _)| k == key) {
             let value = match value {
                 ParamValue::Int(v) => serde_json::Value::from(*v),
                 ParamValue::Float(bits) => {
@@ -429,6 +429,13 @@ fn report_params(
         }
     }
     params
+}
+
+fn report_params(
+    effective: &FactorSpec,
+    config: &EvalConfig,
+) -> BTreeMap<String, serde_json::Value> {
+    canonical_param_overrides(effective, &config.param_overrides)
 }
 
 fn summary_config(
