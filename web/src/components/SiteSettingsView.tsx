@@ -1,11 +1,20 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import type { FormEvent } from 'react';
 import { api, ApiRequestError } from '../api/client';
 import type { SiteResources, ServiceStatus } from '../api/types';
-import { ErrorText, decimalInput, durationLabel, errorMessage, useQuery } from './ui';
+import { ErrorText, dateLabel, decimalInput, durationLabel, errorMessage, useQuery } from './ui';
 import type { Notify } from './ui';
 import MiningSettingsCard from './MiningSettingsCard';
 import { formatUtcMs } from './crypto';
+import {
+  formatActiveReleaseText,
+  formatReleaseFlags,
+  isActiveFreshRelease,
+  releaseActionLabels,
+  releasePollIntervalMs,
+  releaseResultLabel,
+  shortBuildLabel,
+} from './releaseInfo';
 
 function bytesLabel(bytes: number | null | undefined) {
   if (bytes == null) return '—';
@@ -34,6 +43,8 @@ export default function SiteSettingsView({ status, notify, refreshStatus }: {
   refreshStatus: () => void;
 }) {
   const query = useQuery(api.siteSettings);
+  const readReleases = useCallback((signal: AbortSignal) => api.releases(10, signal), []);
+  const releases = useQuery(readReleases, { interval: releasePollIntervalMs });
   const [local, setLocal] = useState(false);
   const [values, setValues] = useState<Record<string, string>>({});
   function fill(data: SiteResources) {
@@ -112,6 +123,15 @@ export default function SiteSettingsView({ status, notify, refreshStatus }: {
   }
 
   const storage = status?.storage;
+  const liveBuildId = releases.data?.live.build_id ?? status?.build_id;
+  const liveShort = releases.data?.live.short_sha ?? shortBuildLabel(status?.build_id, status?.version);
+  const liveProtocol = releases.data?.live.protocol_version ?? status?.protocol_version;
+  const activeRelease = isActiveFreshRelease(releases.data?.current_release)
+    ? releases.data?.current_release
+    : undefined;
+  const releaseHistory = releases.data?.history ?? [];
+  const latestRelease = releaseHistory[0];
+  const latestFlags = latestRelease ? formatReleaseFlags(latestRelease) : '';
 
   return (
     <section className="view settings-layout" aria-label="全站配置">
@@ -177,9 +197,41 @@ export default function SiteSettingsView({ status, notify, refreshStatus }: {
         <section className="surface settings-card">
           <div className="panel-heading">
             <h2>运行状态概览</h2>
-            {status && <span className="mono muted">v{status.version}</span>}
+            {liveShort && (
+              <span className="mono muted" title={liveBuildId ?? undefined}>
+                {liveShort}{liveProtocol != null ? ` · 协议 v${liveProtocol}` : ''}
+              </span>
+            )}
           </div>
           <dl className="parser-details">
+            {activeRelease && (
+              <>
+                <dt className="muted">进行中发布</dt>
+                <dd className="mono">
+                  {formatActiveReleaseText(activeRelease)}
+                  {activeRelease.has_migration && <span className="muted"> · 含迁移</span>}
+                </dd>
+              </>
+            )}
+            <dt className="muted">最近发布</dt>
+            <dd className="mono">
+              {latestRelease ? (
+                <>
+                  <time title={latestRelease.deployed_at} dateTime={latestRelease.deployed_at}>
+                    {dateLabel(latestRelease.deployed_at)}
+                  </time>
+                  {' · '}
+                  {releaseActionLabels[latestRelease.action] ?? latestRelease.action}
+                  {' · '}
+                  <span className={latestRelease.result === 'succeeded' ? '' : 'red'}>
+                    {releaseResultLabel(latestRelease.result)}
+                  </span>
+                  {latestFlags && <span className="muted"> · {latestFlags}</span>}
+                </>
+              ) : (
+                '暂无记录'
+              )}
+            </dd>
             <dt className="muted">全局活跃任务</dt>
             <dd className="mono">
               {status ? `${status.active_tasks} / ${status.max_active_tasks}` : '—'}
@@ -220,6 +272,47 @@ export default function SiteSettingsView({ status, notify, refreshStatus }: {
                 : '未初始化'}
             </dd>
           </dl>
+          {releaseHistory.length > 0 && (
+            <details className="diff-value">
+              <summary className="muted">最近发布记录（{releaseHistory.length} 条）</summary>
+              <div className="table-scroll">
+                <table className="data-table mono" aria-label="最近发布记录">
+                  <thead>
+                    <tr>
+                      <th scope="col">时间</th>
+                      <th scope="col">动作</th>
+                      <th scope="col">版本</th>
+                      <th scope="col">协议</th>
+                      <th scope="col">结果</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {releaseHistory.map((item, idx) => {
+                      const flags = formatReleaseFlags(item);
+                      return (
+                        <tr key={`${item.deployed_at}-${item.short_sha}-${idx}`}>
+                          <td>
+                            <time title={item.deployed_at} dateTime={item.deployed_at}>
+                              {dateLabel(item.deployed_at)}
+                            </time>
+                          </td>
+                          <td>{releaseActionLabels[item.action] ?? item.action}</td>
+                          <td title={item.build_id ?? item.short_sha}>{item.short_sha}</td>
+                          <td>{item.protocol_version != null ? `v${item.protocol_version}` : '—'}</td>
+                          <td>
+                            <span className={item.result === 'succeeded' ? '' : 'red'}>
+                              {releaseResultLabel(item.result)}
+                            </span>
+                            {flags && <span className="muted"> · {flags}</span>}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            </details>
+          )}
         </section>
       </div>
       <MiningSettingsCard notify={notify} />

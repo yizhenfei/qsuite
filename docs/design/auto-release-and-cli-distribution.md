@@ -179,25 +179,33 @@ python3 ops/release-agent/install_cli.py \
 
 ### 4.3 `ops/release-agent/observer.py`（分层只读探针与确定性裁决）
 
-通过 `ssh -T -o BatchMode=yes qsuite-prod` 将纯只读 Python 探针注入远端执行，**零凭据离开宿主机**（不读取 `qsuited.toml`）。默认探测 `<compose_dir>/db/qsuite.db`（支持 `--db-path` 覆盖），所有 SQLite 查询严格使用百分号转义的 `file:<db>?mode=ro` + `PRAGMA query_only=ON`，并通过 `set_progress_handler` 强制执行 `0.65s` 单查询硬超时，避免阻塞生产 WAL 写路径。`worker_metrics` 1m 桶过滤严格排除部署开始同一分钟的旧桶（`substr(bucket_utc, 1, 16) > deploy_ts[:16]`），`tasks`/`task_events` 支持 `--baseline-event-id` 游标与纳秒精度 `>=` 比较；凡探针证据不足（SSH 超时、`docker inspect`/`docker logs` 失败、DB 路径缺失或查询超时）一律判 `needs_review`，绝不误触 `hard_rollback` 或误判 `healthy`。
+通过 `ssh -T -o BatchMode=yes qsuite-prod` 将纯只读 Python 探针注入远端执行，**零凭据离开宿主机**（不读取 `qsuited.toml`）。默认探测 `<compose_dir>/db/qsuite.db`（支持 `--db-path` 覆盖），所有 SQLite 查询严格使用百分号转义的 `file:<db>?mode=ro` + `PRAGMA query_only=ON`，并通过 `set_progress_handler` 强制执行 `0.65s` 轻量查询硬超时（可由 `--query-timeout-secs` 覆盖），避免阻塞生产 WAL 写路径。
+
+面向 `12GB+` 大库场景，默认采用 `--sqlite-check-mode=light` 轻探针（严格 `O(1)` / `O(log N)`、单轮 `< 20ms`、零 `wal_checkpoint` 阻塞），彻底取消在 60s 观察循环内反复执行全库 `PRAGMA quick_check`（全库 `PRAGMA quick_check` 归位离线静态备份校验 `rollback.py` Step 2 与 `StorageMaintenanceWorker` 低峰周期维护；按需支持显式传入 `--sqlite-check-mode=quick-check-once` 与独立 `--quick-check-timeout-secs`，仅在 Round 1 执行一次）。`worker_metrics` 1m 桶过滤使用索引友好的 `bucket_utc >= next_minute_utc` 范围扫描（严格排除部署开始同一分钟旧桶）；`tasks`/`task_events` 支持 `--baseline-event-id` 游标与纳秒精度 `>=` 比较（未传游标时改走有界尾扫 `ORDER BY event_id DESC LIMIT 5000`，杜绝全表扫描）。凡探针证据不足（SSH 超时、`docker inspect`/`docker logs` 失败、DB 路径缺失或 SQLite 查询超时）一律判 `needs_review`，严禁误触 `hard_rollback` 或误判 `healthy`。
 
 采集维度：
 
 - 容器运行态：`docker inspect qsuited`（`Running`、`RestartCount`、`OOMKilled`、`StartedAt`、`Status`、`ExitCode`）；
 - 控制面健康：`GET http://127.0.0.1:7878/api/health`（状态码、`status`、`build_id`、`protocol_version`、延迟）；
 - 增量日志扫描：`docker logs --since <deploy_ts> qsuited`（统计 `panicked at`、`SQLITE_CORRUPT`/`database disk image is malformed`、`FATAL`、HTTP `5xx`、Worker `426`）；
-- SQLite 只读视图：含迁移时执行 `PRAGMA quick_check` 与 `schema_migrations` 汇总；常态采集 `worker_metrics`（`1m` 活跃节点与 426 收敛）、`tasks`、`task_events`、`system_alerts`；
+- SQLite 只读视图（`light` 默认）：16 字节 SQLite 魔数头与 `-wal` 体积；`O(1)` 页/WAL/Schema 元数据（`page_count`/`page_size`/`freelist_count`/`journal_mode`/`schema_version`）；`sqlite_master` 与 `schema_migrations` 汇总（含迁移时强制校验非空并支持 `--expect-schema namespace=ver` 精确断言）；骨干表 `SELECT MIN(rowid), MAX(rowid)` `O(log N)` 边界点查；常态采集 `worker_metrics`（`1m` 活跃节点与 426 收敛）、`tasks`、`task_events`、`system_alerts`（发版后新增 `db_integrity_error` 告警直接触发 `hard_rollback`）；
 - 宿主机资源：`/proc/meminfo` 内存使用率与 `/data` 磁盘使用率。
 
 三态确定性裁决矩阵：
 
 | 裁决 (`verdict`) | 触发条件 | 后续动作 |
 | --- | --- | --- |
-| `hard_rollback` | 容器未运行 / `OOMKilled` / `RestartCount > 0`；`/api/health` 不可达、非 200、`status != "ok"` 或 `build_id` 不匹配；日志出现 `panicked at` / `SQLITE_CORRUPT` / `FATAL`；含迁移时 `PRAGMA quick_check != "ok"`；HTTP `5xx` 突发（`>= 5`） | `observe` 立即 Fail-Fast 中止后续轮次，驱动 `rollback.py` |
-| `needs_review` | 低频 HTTP `5xx`（`1..4`）；发版后新增活跃 `system_alerts` 或失败 `tasks`；Worker `426` 尚未收敛至活跃 `worker_metrics`；`/data` 磁盘或宿主机内存 `>= 90%`；SSH 瞬断或只读探针局部报错 | 不盲目回滚，保留现场并升级通知人工复核 |
+| `hard_rollback` | 容器未运行 / `OOMKilled` / `RestartCount > 0`；`/api/health` 不可达、非 200、`status != "ok"` 或 `build_id` 不匹配；日志出现 `panicked at` / `SQLITE_CORRUPT` / `FATAL`；SQLite 0 字节、文件头/元数据损坏、查询返回 `malformed`/`corrupt`、发版后新增 `db_integrity_error` 告警、含迁移时 `schema_migrations` 缺失或 `--expect-schema` 不匹配、`quick-check-once` 返回非 `"ok"`；HTTP `5xx` 突发（`>= 5`） | `observe` 立即 Fail-Fast 中止后续轮次，驱动 `rollback.py` |
+| `needs_review` | 低频 HTTP `5xx`（`1..4`）；发版后新增活跃 `system_alerts` 或失败 `tasks`；Worker `426` 尚未收敛至活跃 `worker_metrics`；`/data` 磁盘或宿主机内存 `>= 90%`；SSH 瞬断、SQLite 查询超时（`probe_timeout`）或只读探针局部报错 | 不盲目回滚，保留现场并升级通知人工复核 |
 | `healthy` | 上述红线与灰区均未触发 | 放行双端 CLI 同步并记为 `verified` |
 
-子命令 `sample`（单轮）与 `observe`（多轮、事件驱动发版标准配置为 **12 分钟**连续分层观察，遇 `hard_rollback` 立即早停）均将每轮结果追加至 `<run_dir>/observations.jsonl`（受 §4.5 10 MiB 截断保护），并在 stdout 输出最终裁决 JSON。
+子命令 `sample`（单轮）与 `observe`（多轮、事件驱动发版标准配置为 **12 分钟**连续分层观察，遇 `hard_rollback` 立即早停）均将每轮结果（含 `check_mode`）追加至 `<run_dir>/observations.jsonl`（受 §4.5 10 MiB 截断保护），并在 stdout 输出最终裁决 JSON；支持可选 `--update-remote-progress` / `--progress-file` 每轮非致命刷新 `/data/qsuite/current_release.json` 实时进度。
+
+### 4.3.2 实时发布进度文件（`current_release.json`）与 Web 极简只读露出
+
+- **原子进度文件**：发布链路复用生产既有 `/data/qsuite` 挂载，在 `/data/qsuite/current_release.json` 通过 `tmp + flush + fsync + chmod 0644 + os.replace` 原子刷新 9 态封闭状态机（活跃态：`preflight` → `building` → `backing_up` → `cutting_over` → `observing` [含 `observation.{round, total_rounds, last_verdict}`] → `cli_updating`；终态：`succeeded` / `rolled_back` / `halted`）。写点覆盖 `scripts/deploy-prod.sh`（含 `--release-id` / `--defer-terminal-stage` 与异常 `EXIT` trap 回写 `halted`）、`observer.py`、`rollback.py` 与 `state.py update-release`；写入失败严格非致命，零密钥/零宿主机路径，零额外守护进程或定时轮询。
+- **后端只读接口**：`GET /api/status` 补充零 I/O 编译期 `build_id` 与 `protocol_version`；新增专用只读有界接口 `GET /api/releases?limit=10`（`limit` 范围 `1..=20`，只读打开 `current_release.json` `<= 64 KiB` 并按 `now - updated_at > 30m` 派生 `stale`，尾读 `release-history.jsonl` 最后 `64 KiB`，剥离 `pre_migration_backup` 等宿主机路径，缺失或坏行优雅降级不报 500）。
+- **Web 极简露出**：内嵌于「维护任务 → 全站配置（`/settings`）」右侧现有「运行状态概览」卡片，展示当前短 SHA + 协议版本、最近发布时间与结果、条件显示的「进行中发布」（空闲或 `stale` 时隐藏；活跃期 5s / 空闲期 30s 动态轮询）以及默认折叠的「最近发布记录」只读表格，零新增导航菜单与装饰性点缀。
 
 ### 4.3.1 事件驱动发版节奏与两节点进度播报约定
 

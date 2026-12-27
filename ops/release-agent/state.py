@@ -4,12 +4,15 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import json
 import os
+import re
 import shutil
+import subprocess
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 MAX_BLOCKED_COMMITS = 50
 MAX_LOG_BYTES = 10 * 1024 * 1024  # 10 MiB
@@ -18,6 +21,39 @@ KEEP_INCIDENT_RUNS = 20
 HISTORY_ROTATE_BYTES = 5 * 1024 * 1024  # 5 MiB
 HISTORY_KEEP_LINES = 2000
 KEEP_ROLLED_BACK_DIRS = 2
+
+CURRENT_RELEASE_FILENAME = "current_release.json"
+CURRENT_RELEASE_SCHEMA_VERSION = 1
+
+ACTIVE_RELEASE_STAGES: tuple[str, ...] = (
+    "preflight",
+    "building",
+    "backing_up",
+    "cutting_over",
+    "observing",
+    "cli_updating",
+)
+TERMINAL_RELEASE_STAGES: tuple[str, ...] = (
+    "succeeded",
+    "rolled_back",
+    "halted",
+)
+RELEASE_STAGES: frozenset[str] = frozenset(ACTIVE_RELEASE_STAGES + TERMINAL_RELEASE_STAGES)
+RELEASE_ACTIONS: frozenset[str] = frozenset({"deploy", "rollback"})
+OBSERVATION_VERDICTS: frozenset[str] = frozenset({"healthy", "needs_review", "hard_rollback"})
+
+_SSH_PROGRESS_OPTS: tuple[str, ...] = (
+    "-T",
+    "-o",
+    "BatchMode=yes",
+    "-o",
+    "ConnectTimeout=10",
+    "-o",
+    "ServerAliveInterval=10",
+    "-o",
+    "ServerAliveCountMax=2",
+)
+_SAFE_SHA_RE = re.compile(r"^[0-9a-f]{7,64}$")
 
 VERIFIED_OUTCOMES: frozenset[str] = frozenset(
     {"verified", "healthy", "up_to_date", "skipped"}
@@ -540,6 +576,240 @@ def gc_rolled_back_dirs(
     }
 
 
+_REMOTE_WRITE_CURRENT_RELEASE_PY = r'''
+import base64, json, os, stat, sys
+from pathlib import Path
+
+compose_dir = Path(sys.argv[1])
+payload_bytes = base64.b64decode(sys.argv[2])
+json.loads(payload_bytes.decode("utf-8"))
+if not compose_dir.is_dir():
+    raise SystemExit(f"compose_dir does not exist: {compose_dir}")
+target = compose_dir / "current_release.json"
+if os.path.lexists(str(target)):
+    st = os.lstat(str(target))
+    if not stat.S_ISREG(st.st_mode):
+        raise SystemExit(f"refusing to overwrite non-regular file: {target}")
+tmp = compose_dir / f".current_release.json.tmp.{os.getpid()}"
+try:
+    with open(tmp, "wb") as fh:
+        fh.write(payload_bytes)
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, target)
+except Exception:
+    try:
+        tmp.unlink(missing_ok=True)
+    except OSError:
+        pass
+    raise
+'''
+
+
+def _sanitize_release_summary(raw: str | None) -> str | None:
+    if raw is None:
+        return None
+    text = " ".join(str(raw).split()).strip()
+    if not text:
+        return None
+    # Strip host absolute paths so current_release.json never exposes internal layout.
+    text = re.sub(r"(?:(?<=^)|(?<=[\s(\"'=:,]))/(?:[^\s)\"',;:]+)", "<path>", text)
+    if len(text) > 240:
+        text = text[:237] + "..."
+    return text
+
+
+def _normalize_optional_sha(raw: str | None) -> tuple[str | None, str | None]:
+    if raw is None:
+        return None, None
+    val = raw.strip().lower()
+    if not val:
+        return None, None
+    if not _SAFE_SHA_RE.fullmatch(val):
+        raise ValueError(f"invalid commit SHA: {raw!r}")
+    return val, val[:12]
+
+
+def build_current_release_payload(
+    *,
+    stage: str,
+    action: str = "deploy",
+    release_id: str | None = None,
+    target_sha: str | None = None,
+    target_short: str | None = None,
+    target_build_id: str | None = None,
+    from_sha: str | None = None,
+    from_short: str | None = None,
+    has_migration: bool = False,
+    started_at: str | None = None,
+    updated_at: str | None = None,
+    finished_at: str | None = None,
+    observation: dict[str, Any] | None = None,
+    summary: str | None = None,
+) -> dict[str, Any]:
+    """Validate and build a canonical ``current_release.json`` payload."""
+    norm_stage = (stage or "").strip()
+    if norm_stage not in RELEASE_STAGES:
+        raise ValueError(
+            f"invalid release stage {stage!r}; expected one of {sorted(RELEASE_STAGES)}"
+        )
+    norm_action = (action or "").strip()
+    if norm_action not in RELEASE_ACTIONS:
+        raise ValueError(
+            f"invalid release action {action!r}; expected one of {sorted(RELEASE_ACTIONS)}"
+        )
+
+    t_sha, t_short_derived = _normalize_optional_sha(target_sha)
+    if target_short is not None and target_short.strip():
+        _, t_short = _normalize_optional_sha(target_short)
+    else:
+        t_short = t_short_derived
+
+    f_sha, f_short_derived = _normalize_optional_sha(from_sha)
+    if from_short is not None and from_short.strip():
+        _, f_short = _normalize_optional_sha(from_short)
+    else:
+        f_short = f_short_derived
+
+    if target_build_id is not None and target_build_id.strip():
+        t_build_id: str | None = target_build_id.strip()
+    elif t_short is not None:
+        t_build_id = f"{t_short}-linux-x86_64"
+    else:
+        t_build_id = None
+
+    now = updated_at.strip() if isinstance(updated_at, str) and updated_at.strip() else utc_now_iso()
+    start_ts = started_at.strip() if isinstance(started_at, str) and started_at.strip() else now
+    if norm_stage in TERMINAL_RELEASE_STAGES:
+        finish_ts: str | None = (
+            finished_at.strip() if isinstance(finished_at, str) and finished_at.strip() else now
+        )
+    else:
+        finish_ts = None
+
+    obs_obj: dict[str, Any] | None = None
+    if observation is not None:
+        rnd = observation.get("round")
+        total = observation.get("total_rounds")
+        verdict = observation.get("last_verdict")
+        if isinstance(rnd, bool) or not isinstance(rnd, int) or rnd < 0:
+            raise ValueError(f"observation.round must be non-negative int, got {rnd!r}")
+        if isinstance(total, bool) or not isinstance(total, int) or total < 1:
+            raise ValueError(f"observation.total_rounds must be positive int, got {total!r}")
+        if verdict is not None and verdict not in OBSERVATION_VERDICTS:
+            raise ValueError(
+                f"observation.last_verdict must be one of {sorted(OBSERVATION_VERDICTS)}, got {verdict!r}"
+            )
+        obs_obj = {
+            "round": rnd,
+            "total_rounds": total,
+            "last_verdict": verdict,
+        }
+
+    norm_release_id = (
+        release_id.strip()
+        if isinstance(release_id, str) and release_id.strip()
+        else f"{start_ts.replace(':', '').replace('-', '')}-{t_short or 'unknown'}"
+    )
+
+    return {
+        "schema_version": CURRENT_RELEASE_SCHEMA_VERSION,
+        "release_id": norm_release_id,
+        "action": norm_action,
+        "stage": norm_stage,
+        "target_sha": t_sha,
+        "target_short": t_short,
+        "target_build_id": t_build_id,
+        "from_sha": f_sha,
+        "from_short": f_short,
+        "has_migration": bool(has_migration),
+        "started_at": start_ts,
+        "updated_at": now,
+        "finished_at": finish_ts,
+        "observation": obs_obj,
+        "summary": _sanitize_release_summary(summary),
+    }
+
+
+def write_current_release(path: Path, payload: dict[str, Any]) -> dict[str, Any]:
+    """Atomically write ``current_release.json`` (mode 0644, fsync + os.replace)."""
+    if os.path.lexists(str(path)) and os.path.islink(str(path)):
+        raise ValueError(f"refusing to overwrite symlink: {path}")
+    validated = build_current_release_payload(
+        stage=str(payload.get("stage") or ""),
+        action=str(payload.get("action") or "deploy"),
+        release_id=payload.get("release_id"),
+        target_sha=payload.get("target_sha"),
+        target_short=payload.get("target_short"),
+        target_build_id=payload.get("target_build_id"),
+        from_sha=payload.get("from_sha"),
+        from_short=payload.get("from_short"),
+        has_migration=bool(payload.get("has_migration", False)),
+        started_at=payload.get("started_at"),
+        updated_at=payload.get("updated_at"),
+        finished_at=payload.get("finished_at"),
+        observation=payload.get("observation"),
+        summary=payload.get("summary"),
+    )
+    data = (json.dumps(validated, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    _atomic_write_bytes(path, data, mode=0o644)
+    return validated
+
+
+def update_remote_current_release(
+    *,
+    host: str,
+    compose_dir: str,
+    payload: dict[str, Any],
+    ssh_runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+    timeout_secs: float = 15.0,
+) -> tuple[bool, str | None]:
+    """Best-effort atomic update of ``<compose_dir>/current_release.json`` over SSH.
+
+    Never raises on transport/remote errors; callers log a warning and continue.
+    """
+    try:
+        validated = build_current_release_payload(
+            stage=str(payload.get("stage") or ""),
+            action=str(payload.get("action") or "deploy"),
+            release_id=payload.get("release_id"),
+            target_sha=payload.get("target_sha"),
+            target_short=payload.get("target_short"),
+            target_build_id=payload.get("target_build_id"),
+            from_sha=payload.get("from_sha"),
+            from_short=payload.get("from_short"),
+            has_migration=bool(payload.get("has_migration", False)),
+            started_at=payload.get("started_at"),
+            updated_at=payload.get("updated_at"),
+            finished_at=payload.get("finished_at"),
+            observation=payload.get("observation"),
+            summary=payload.get("summary"),
+        )
+    except ValueError as exc:
+        return False, f"invalid current_release payload: {exc}"
+
+    encoded = base64.b64encode(
+        (json.dumps(validated, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    ).decode("ascii")
+    cmd = ["ssh", *_SSH_PROGRESS_OPTS, host, "python3", "-", compose_dir, encoded]
+    try:
+        proc = ssh_runner(
+            cmd,
+            input=_REMOTE_WRITE_CURRENT_RELEASE_PY,
+            capture_output=True,
+            text=True,
+            timeout=timeout_secs,
+            check=False,
+        )
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        return False, f"ssh progress update failed: {exc}"
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()[:300]
+        return False, f"remote progress update failed: {detail}"
+    return True, None
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -567,6 +837,28 @@ def main(argv: list[str] | None = None) -> int:
     p_show = sub.add_parser("show-state", help="Print release-state.json")
     p_show.add_argument("--state-file", type=Path, required=True)
 
+    p_rel = sub.add_parser(
+        "update-release",
+        help="Atomically write or push current_release.json progress",
+    )
+    p_rel.add_argument("--file", type=Path, default=None, help="Local current_release.json path")
+    p_rel.add_argument("--host", default=None, help="Remote SSH host alias")
+    p_rel.add_argument("--compose-dir", default="/data/qsuite", help="Remote compose dir")
+    p_rel.add_argument("--stage", required=True, choices=sorted(RELEASE_STAGES))
+    p_rel.add_argument("--action", default="deploy", choices=sorted(RELEASE_ACTIONS))
+    p_rel.add_argument("--release-id", default=None)
+    p_rel.add_argument("--target-sha", default=None)
+    p_rel.add_argument("--target-short", default=None)
+    p_rel.add_argument("--target-build-id", default=None)
+    p_rel.add_argument("--from-sha", default=None)
+    p_rel.add_argument("--from-short", default=None)
+    p_rel.add_argument("--has-migration", action="store_true")
+    p_rel.add_argument("--started-at", default=None)
+    p_rel.add_argument("--round", dest="obs_round", type=int, default=None)
+    p_rel.add_argument("--total-rounds", type=int, default=None)
+    p_rel.add_argument("--last-verdict", default=None, choices=sorted(OBSERVATION_VERDICTS))
+    p_rel.add_argument("--summary", default=None)
+
     args = parser.parse_args(argv)
 
     if args.cmd == "gc-runs":
@@ -592,6 +884,44 @@ def main(argv: list[str] | None = None) -> int:
         )
     elif args.cmd == "show-state":
         res = load_release_state(args.state_file)
+    elif args.cmd == "update-release":
+        if bool(args.file) == bool(args.host):
+            parser.error("specify exactly one of --file or --host")
+        obs: dict[str, Any] | None = None
+        if args.obs_round is not None or args.total_rounds is not None or args.last_verdict is not None:
+            if args.obs_round is None or args.total_rounds is None:
+                parser.error("--round and --total-rounds must both be set when recording observation")
+            obs = {
+                "round": args.obs_round,
+                "total_rounds": args.total_rounds,
+                "last_verdict": args.last_verdict,
+            }
+        payload = build_current_release_payload(
+            stage=args.stage,
+            action=args.action,
+            release_id=args.release_id,
+            target_sha=args.target_sha,
+            target_short=args.target_short,
+            target_build_id=args.target_build_id,
+            from_sha=args.from_sha,
+            from_short=args.from_short,
+            has_migration=args.has_migration,
+            started_at=args.started_at,
+            observation=obs,
+            summary=args.summary,
+        )
+        if args.file is not None:
+            res = write_current_release(args.file, payload)
+        else:
+            ok, err = update_remote_current_release(
+                host=args.host,
+                compose_dir=args.compose_dir,
+                payload=payload,
+            )
+            res = {"ok": ok, "error": err, "payload": payload}
+            if not ok:
+                print(json.dumps(res, ensure_ascii=False, separators=(",", ":")))
+                return 1
     else:
         return 2
 

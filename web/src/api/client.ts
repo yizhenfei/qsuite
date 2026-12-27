@@ -20,7 +20,7 @@ import type {
   FactorCurationRecord, FactorFullDetail, FactorPage, FactorQuery, Job, JobConversations,
   JobDetail, JobSortField, JobSortOrder, JobStatusFilter, LogChunk, MaintenanceEvent, LlmModel,
   LlmModelInput, LlmProvider, LlmProviderInput, PricingParserSetting, PricingSource, RoundMetrics,
-  MiningBenchmark, MiningSettings, MiningSettingsInput, MiningUniverse, ServiceStatus, SiteSettings, SourceInput,
+  MiningBenchmark, MiningSettings, MiningSettingsInput, MiningUniverse, ReleasesResponse, ServiceStatus, SiteSettings, SourceInput,
   StudySeedInput, StudySeedRunRecord, SubmitJobInput, UpdateCostPolicyInput, UpdateFactor, UpdateSiteSettings,
   LlmMiningProposalStatus, LlmMiningProposalRecord, ApproveLlmMiningProposalInput, RejectLlmMiningProposalInput,
 } from './types';
@@ -135,6 +135,8 @@ export const api = {
     write<{ authenticated: true; username: string }>('/auth/login', 'POST', { username, password }),
   logout: () => write<{ authenticated: false }>('/auth/logout', 'POST'),
   status: (signal?: AbortSignal) => request<ServiceStatus>('/status', { signal }),
+  releases: (limit = 10, signal?: AbortSignal) =>
+    request<ReleasesResponse>(`/releases${queryString({ limit })}`, { signal }),
   autoscaler: (signal?: AbortSignal) => request<AutoscalerSnapshot>('/autoscaler', { signal }),
   updateAutoscalerSettings: (input: UpdateAutoscalerSettingsInput) =>
     write<AutoscalerSnapshot>('/autoscaler/settings', 'PUT', input),

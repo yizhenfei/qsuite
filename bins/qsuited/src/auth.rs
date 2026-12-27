@@ -318,7 +318,11 @@ pub(crate) fn authorize(
         let read_allowed = matches!(
             segments.as_slice(),
             ["auth", "me"]
-                | ["capabilities" | "strategy-sdk" | "study-templates" | "strategy-templates"]
+                | ["capabilities"
+                    | "releases"
+                    | "strategy-sdk"
+                    | "study-templates"
+                    | "strategy-templates"]
                 | ["studies"]
                 | ["studies", _]
                 | [
@@ -2032,6 +2036,8 @@ mod tests {
                 "/studies/{target}/single-factor-benchmark",
                 Uniform(RoleAccess::ReadAll),
             ),
+            // --- releases.rs ---
+            ("GET", "/releases", Uniform(RoleAccess::ReadAll)),
             // --- workers.rs ---
             ("GET", "/workers", Uniform(RoleAccess::AdminOnly)),
             (

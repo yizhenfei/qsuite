@@ -181,3 +181,103 @@ def test_gc_rolled_back_dirs_keeps_2_newest_and_preserves_other_files(tmp_path: 
         "rolled-back-rel-2",
     }
     assert (backups / "pre-release-aaa-to-bbb.db").is_file()
+
+
+def test_current_release_payload_state_machine_atomic_write_and_sanitization(
+    tmp_path: Path,
+) -> None:
+    import pytest
+    import stat as stat_mod
+    import subprocess
+
+    target_sha = "3af67b33a489" + ("0" * 52)
+    from_sha = "a61eca55fc87" + ("1" * 52)
+    out_file = tmp_path / "current_release.json"
+
+    # Active stage observing: finished_at must be None, observation validated.
+    active = state.build_current_release_payload(
+        stage="observing",
+        action="deploy",
+        release_id="rel-80",
+        target_sha=target_sha,
+        from_sha=from_sha,
+        started_at="2026-12-27T06:30:00Z",
+        observation={"round": 6, "total_rounds": 12, "last_verdict": "healthy"},
+    )
+    written = state.write_current_release(out_file, active)
+    assert written["stage"] == "observing"
+    assert written["finished_at"] is None
+    assert written["target_short"] == "3af67b33a489"
+    assert written["from_short"] == "a61eca55fc87"
+    assert written["target_build_id"] == "3af67b33a489-linux-x86_64"
+    assert (out_file.stat().st_mode & 0o777) == 0o644
+
+    # Terminal stage halted: finished_at set and absolute paths stripped from summary.
+    halted = state.build_current_release_payload(
+        stage="halted",
+        action="rollback",
+        release_id="rel-80",
+        target_sha=from_sha,
+        from_sha=target_sha,
+        started_at="2026-12-27T06:30:00Z",
+        summary="backup missing at /data/qsuite/backups/pre-release-a-to-b.db",
+    )
+    assert halted["finished_at"] is not None
+    assert "/data/qsuite" not in (halted["summary"] or "")
+    assert "<path>" in (halted["summary"] or "")
+
+    # Invalid stage / verdict / SHA rejected.
+    with pytest.raises(ValueError):
+        state.build_current_release_payload(stage="unknown_stage")
+    with pytest.raises(ValueError):
+        state.build_current_release_payload(
+            stage="observing",
+            observation={"round": 1, "total_rounds": 3, "last_verdict": "bogus"},
+        )
+    with pytest.raises(ValueError):
+        state.build_current_release_payload(stage="preflight", target_sha="not-a-sha!")
+
+    # Refuses to overwrite symlink target.
+    real_file = tmp_path / "real.json"
+    real_file.write_text("{}", encoding="utf-8")
+    link_file = tmp_path / "link.json"
+    link_file.symlink_to(real_file)
+    with pytest.raises(ValueError, match="symlink"):
+        state.write_current_release(link_file, active)
+
+    # Remote update helper is non-fatal on SSH failure.
+    def failing_ssh(cmd, **kwargs):
+        return subprocess.CompletedProcess(cmd, 255, stdout="", stderr="connection refused")
+
+    ok, err = state.update_remote_current_release(
+        host="qsuite-prod",
+        compose_dir="/data/qsuite",
+        payload=active,
+        ssh_runner=failing_ssh,
+    )
+    assert ok is False
+    assert err is not None and "connection refused" in err
+
+    # CLI update-release --file works end to end.
+    rc = state.main(
+        [
+            "update-release",
+            "--file",
+            str(out_file),
+            "--stage",
+            "succeeded",
+            "--release-id",
+            "rel-80",
+            "--target-sha",
+            target_sha,
+            "--from-sha",
+            from_sha,
+            "--started-at",
+            "2026-12-27T06:30:00Z",
+        ]
+    )
+    assert rc == 0
+    doc = json.loads(out_file.read_text(encoding="utf-8"))
+    assert doc["stage"] == "succeeded"
+    assert doc["finished_at"] is not None
+    assert stat_mod.S_ISREG(out_file.stat().st_mode)

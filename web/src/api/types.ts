@@ -783,8 +783,71 @@ export interface WorkerClusterSummary {
   eta_secs: number | null;
 }
 
+export type ReleaseStage =
+  | 'preflight'
+  | 'building'
+  | 'backing_up'
+  | 'cutting_over'
+  | 'observing'
+  | 'cli_updating'
+  | 'succeeded'
+  | 'rolled_back'
+  | 'halted';
+
+export type ReleaseAction = 'deploy' | 'rollback';
+export type ReleaseObservationVerdict = 'healthy' | 'needs_review' | 'hard_rollback';
+
+export interface LiveVersionInfo {
+  version: string;
+  build_id: string;
+  short_sha: string;
+  protocol_version: number;
+}
+
+export interface ReleaseObservation {
+  round: number;
+  total_rounds: number;
+  last_verdict: ReleaseObservationVerdict | null;
+}
+
+export interface CurrentReleaseInfo {
+  release_id: string;
+  action: ReleaseAction;
+  stage: ReleaseStage;
+  target_short: string | null;
+  target_build_id: string | null;
+  from_short: string | null;
+  has_migration: boolean;
+  started_at: string;
+  updated_at: string;
+  finished_at: string | null;
+  stale: boolean;
+  observation: ReleaseObservation | null;
+  summary: string | null;
+}
+
+export interface ReleaseHistoryItem {
+  deployed_at: string;
+  action: ReleaseAction;
+  short_sha: string;
+  build_id: string | null;
+  prev_short: string | null;
+  has_migration: boolean;
+  ci_verified: boolean;
+  protocol_version: number | null;
+  result: string;
+}
+
+export interface ReleasesResponse {
+  live: LiveVersionInfo;
+  current_release: CurrentReleaseInfo | null;
+  history: ReleaseHistoryItem[];
+}
+
 export interface ServiceStatus {
   version: string;
+  build_id?: string;
+  protocol_version?: number;
   uptime_secs: number;
   job_counts: Record<JobStatus, number>;
   local_enabled: boolean;

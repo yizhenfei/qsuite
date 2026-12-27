@@ -1080,6 +1080,141 @@ git() {
             self.assertEqual(warn.returncode, 0, warn.stderr)
             self.assertIn("WARN: 自动清理旧迁移前备份失败（生产部署已成功）", warn.stdout)
 
+    def test_helper_resolve_prev_healthy_short_survives_force_redeploy(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger = Path(tmp) / "release-history.jsonl"
+            entries = [
+                {"action": "deploy", "short_sha": "aaaaaaaaaaaa", "target_sha": "a" * 64, "result": "succeeded"},
+                {"action": "deploy", "short_sha": "bbbbbbbbbbbb", "target_sha": "b" * 64, "result": "failed"},
+                {"action": "deploy", "short_sha": "cccccccccccc", "target_sha": "c" * 64, "result": "succeeded"},
+            ]
+            ledger.write_text("\n".join(json.dumps(e) for e in entries) + "\n", encoding="utf-8")
+            # Force redeploy on cccccccccccc while .last_deployed_sha is ALSO cccccccccccc:
+            # MUST still protect aaaaaaaaaaaa (skipping failed bbbbbbbbbbbb).
+            res = self.run_helper(
+                "resolve-prev-healthy-short",
+                "--ledger-file",
+                str(ledger),
+                "--last-sha",
+                "cccccccccccc",
+                "--current-short",
+                "cccccccccccc",
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(res.stdout.strip(), "aaaaaaaaaaaa")
+
+            # Fallback to .last_deployed_sha when ledger is empty and last != current.
+            empty_ledger = Path(tmp) / "empty.jsonl"
+            empty_ledger.write_text("", encoding="utf-8")
+            res2 = self.run_helper(
+                "resolve-prev-healthy-short",
+                "--ledger-file",
+                str(empty_ledger),
+                "--last-sha",
+                "111111111111",
+                "--current-short",
+                "222222222222",
+            )
+            self.assertEqual(res2.returncode, 0, res2.stderr)
+            self.assertEqual(res2.stdout.strip(), "111111111111")
+
+    def test_helper_select_host_images_to_prune_strict_protection(self) -> None:
+        docker_lines = "\n".join(
+            [
+                "127.0.0.1:5000/qsuite\tlatest\tsha256:img_curr",
+                "127.0.0.1:5000/qsuite\t3af67b33a489\tsha256:img_curr",
+                "127.0.0.1:5000/qsuite\ta61eca55fc87\tsha256:img_prev",
+                "127.0.0.1:5000/qsuite\told000000001\tsha256:img_old1",
+                "127.0.0.1:5000/qsuite\told000000002\tsha256:img_running_extra",
+                "127.0.0.1:5000/qsuite\t<none>\tsha256:img_dangling",
+                "127.0.0.1:5000/qsuite-worker\tlatest\tsha256:w_curr",
+                "127.0.0.1:5000/qsuite-worker\t3af67b33a489\tsha256:w_curr",
+                "127.0.0.1:5000/qsuite-worker\ta61eca55fc87\tsha256:w_prev",
+                "127.0.0.1:5000/qsuite-worker\told000000001\tsha256:w_old1",
+                "qsuite-runtime-base\tlatest\tsha256:base_master",
+                "qsuite-worker-base\tlatest\tsha256:base_worker",
+                "registry\t2\tsha256:reg2",
+                "ubuntu\t24.04\tsha256:other",
+            ]
+        )
+        res = self.run_helper(
+            "select-host-images-to-prune",
+            "--current-sha",
+            "3af67b33a489",
+            "--prev-sha",
+            "a61eca55fc87",
+            "--protected-image-id",
+            "sha256:img_running_extra",
+            "--protected-image-id",
+            "sha256:reg2",
+            stdin_text=docker_lines,
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        doc = json.loads(res.stdout)
+        self.assertEqual(
+            doc["prune_refs"],
+            [
+                "127.0.0.1:5000/qsuite:old000000001",
+                "127.0.0.1:5000/qsuite-worker:old000000001",
+            ],
+        )
+        self.assertIn("127.0.0.1:5000/qsuite:latest", doc["kept_refs"])
+        self.assertIn("127.0.0.1:5000/qsuite:3af67b33a489", doc["kept_refs"])
+        self.assertIn("127.0.0.1:5000/qsuite:a61eca55fc87", doc["kept_refs"])
+        self.assertIn("127.0.0.1:5000/qsuite:old000000002", doc["kept_refs"])
+        self.assertEqual(doc["skipped_unmanaged"], 4)
+
+    def test_helper_format_current_release_and_deploy_guards(self) -> None:
+        res = self.run_helper(
+            "format-current-release",
+            "--stage",
+            "halted",
+            "--action",
+            "deploy",
+            "--release-id",
+            "rel-80",
+            "--target-sha",
+            "3" * 64,
+            "--from-sha",
+            "a" * 64,
+            "--has-migration",
+            "1",
+            "--summary",
+            "backup failed at /data/qsuite/backups/pre.db",
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        doc = json.loads(res.stdout)
+        self.assertEqual(doc["stage"], "halted")
+        self.assertIsNotNone(doc["finished_at"])
+        self.assertTrue(doc["has_migration"])
+        self.assertNotIn("/data/qsuite", doc["summary"])
+
+        # CLI guards for new flags in deploy-prod.sh
+        script = SCRIPTS / "deploy-prod.sh"
+        for args, marker in [
+            (["--status", "--defer-terminal-stage"], "--defer-terminal-stage 仅允许用于常规生产发布"),
+            (["--rollback", "--defer-terminal-stage"], "--defer-terminal-stage 仅允许用于常规生产发布"),
+            (["--build-only", "--defer-terminal-stage"], "--defer-terminal-stage 仅允许用于常规生产发布"),
+            (["--release-id", "../escape"], "--release-id 格式非法"),
+        ]:
+            with self.subTest(args=args):
+                proc = subprocess.run(
+                    ["/bin/bash", str(script), *args],
+                    text=True,
+                    capture_output=True,
+                    check=False,
+                    timeout=10,
+                )
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertIn(marker, proc.stderr)
+
+        # Static red-line assertions on deploy-prod.sh
+        src = script.read_text(encoding="utf-8")
+        self.assertNotIn("--delete-untagged", src)
+        self.assertNotIn("docker rmi -f", src)
+        rollback_block = src.split("# 模式 2: --rollback", 1)[1].split("# 模式 3:", 1)[0]
+        self.assertNotIn("prune_remote_host_docker_artifacts", rollback_block)
+
 
 if __name__ == "__main__":
     unittest.main()
