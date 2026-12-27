@@ -205,65 +205,227 @@ async fn rank_correlation_15x15_consecutive_timeouts_fail_after_limit_and_releas
     assert_zero_reservations(&c, THREADS);
 }
 
+#[derive(Default)]
+struct CancelledSeedRequests {
+    requests: HashSet<u64>,
+    cancels: HashSet<u64>,
+}
+
+impl CancelledSeedRequests {
+    fn decode((_, msg): Outbound) -> Result<MasterToWorker, String> {
+        let WsMessage::Binary(frame) = msg else {
+            return Err("expected a binary worker frame".into());
+        };
+        MasterToWorker::decode(&frame).map_err(|err| format!("invalid worker frame: {err}"))
+    }
+
+    fn request(&mut self, frame: Outbound) -> Result<(), String> {
+        let tag = frame.0.id;
+        let MasterToWorker::Request {
+            req_id,
+            payload: ComputeRequest::EvalSeeds(_),
+            ..
+        } = Self::decode(frame)?
+        else {
+            return Err("expected EvalSeeds Request on data channel".into());
+        };
+        if tag != req_id {
+            return Err(format!("Request {req_id} has queue tag {tag}"));
+        }
+        if !self.requests.insert(req_id) {
+            return Err(format!("duplicate Request {req_id}"));
+        }
+        Ok(())
+    }
+
+    fn cancel(&mut self, frame: Outbound) -> Result<u64, String> {
+        let MasterToWorker::Cancel { req_id } = Self::decode(frame)? else {
+            return Err("expected Cancel on control channel".into());
+        };
+        if !self.cancels.insert(req_id) {
+            return Err(format!("duplicate Cancel {req_id}"));
+        }
+        Ok(req_id)
+    }
+
+    // Dispatch::send, timeout handling and Ticket::drop enqueue synchronously.
+    // After compute returns this batch has no more writes, but Node still owns
+    // both senders. Close both receivers and read through EOF before matching.
+    async fn finish(
+        mut self,
+        mut rx: FrameRx,
+        mut ctrl_rx: FrameRx,
+        ack: impl Fn(u64),
+    ) -> Result<usize, String> {
+        rx.close();
+        ctrl_rx.close();
+        while let Some(frame) = rx.recv().await {
+            self.request(frame)?;
+        }
+        while let Some(frame) = ctrl_rx.recv().await {
+            ack(self.cancel(frame)?);
+        }
+        if self.requests != self.cancels {
+            return Err(format!(
+                "unmatched worker frames: requests={:?}, cancels={:?}",
+                self.requests, self.cancels
+            ));
+        }
+        Ok(self.requests.len())
+    }
+}
+
+#[tokio::test]
+async fn cancelled_seed_requests_match_late_frames_and_reject_invalid_pairs() {
+    let request = |req_id| {
+        let frame = MasterToWorker::Request {
+            req_id,
+            manifest_id: None,
+            estimated_core_secs: None,
+            payload: seeds(1),
+        };
+        (
+            FrameTag {
+                id: req_id,
+                sampled: false,
+            },
+            WsMessage::Binary(frame.encode().unwrap()),
+        )
+    };
+    let cancel = |req_id| {
+        let frame = MasterToWorker::Cancel { req_id };
+        (
+            FrameTag::control(0),
+            WsMessage::Binary(frame.encode().unwrap()),
+        )
+    };
+    let finish = |data: Vec<Outbound>, control: Vec<Outbound>| async move {
+        let mut frames = CancelledSeedRequests::default();
+        for id in [1, 2, 3] {
+            frames.request(request(id)).unwrap();
+        }
+        // Cancel 4 was read before Request 4. Cancel 2 is still queued.
+        for id in [3, 1, 4] {
+            assert_eq!(frames.cancel(cancel(id)), Ok(id));
+        }
+        let (tx, rx) = mpsc::unbounded_channel();
+        let (ctrl_tx, ctrl_rx) = mpsc::unbounded_channel();
+        for frame in data {
+            tx.send(frame).unwrap();
+        }
+        for frame in control {
+            ctrl_tx.send(frame).unwrap();
+        }
+        timeout(Duration::from_secs(2), frames.finish(rx, ctrl_rx, |_| ()))
+            .await
+            .expect("closed receivers must reach EOF even with live senders")
+    };
+    assert_eq!(finish(vec![request(4)], vec![cancel(2)]).await, Ok(4));
+    let mut wrong_tag = request(4);
+    wrong_tag.0.id = 5;
+    let close = (FrameTag::control(0), WsMessage::Close(None));
+    let corrupt = (FrameTag::control(0), WsMessage::Binary(vec![]));
+    for (data, control, error) in [
+        (vec![], vec![cancel(2)], "unmatched"),
+        (vec![request(4)], vec![], "unmatched"),
+        (vec![request(5)], vec![cancel(2)], "unmatched"),
+        (vec![wrong_tag], vec![cancel(2)], "queue tag"),
+        (vec![request(4)], vec![cancel(2), cancel(5)], "unmatched"),
+        (
+            vec![request(4), request(1)],
+            vec![cancel(2)],
+            "duplicate Request",
+        ),
+        (
+            vec![request(4)],
+            vec![cancel(2), cancel(3)],
+            "duplicate Cancel",
+        ),
+        (vec![request(4), cancel(2)], vec![cancel(2)], "data channel"),
+        (
+            vec![request(4)],
+            vec![cancel(2), request(4)],
+            "control channel",
+        ),
+        (vec![request(4), close], vec![cancel(2)], "binary"),
+        (
+            vec![request(4)],
+            vec![cancel(2), corrupt],
+            "invalid worker frame",
+        ),
+    ] {
+        let err = finish(data, control).await.unwrap_err();
+        assert!(err.contains(error), "expected {error}, got {err}");
+    }
+}
+
+// Pause only the dispatcher. Let the first child expire before dispatching
+// its sibling, then let a pending attempt expire with a sibling still active.
+// The reply receiver closes on timeout; no clock offset or sleep is needed.
+async fn stagger_split_timeouts<T>(c: &WorkerCluster, compute: impl Future<Output = T>) -> T {
+    tokio::pin!(compute);
+    let mut staggered = false;
+    let result = std::future::poll_fn(|cx| {
+        let wait_for = c.scheduler.lock().unwrap().batches.values().find_map(|b| {
+            match (b.timeout_failures.get(&0), b.active.len()) {
+                (Some(1), 1) | (Some(2), 2..) => b.active.values().map(|a| a.req_id).min(),
+                _ => None,
+            }
+        });
+        if let Some(id) = wait_for {
+            let mut nodes = c.nodes.lock().unwrap();
+            let pending = nodes.get_mut(&1).unwrap().pending.get_mut(&id).unwrap();
+            std::task::ready!(pending.reply.poll_closed(cx));
+            staggered = true;
+        }
+        compute.as_mut().poll(cx)
+    })
+    .await;
+    assert!(staggered, "expected to observe a split attempt expire");
+    result
+}
+
 #[tokio::test]
 async fn generic_indivisible_and_divisible_timeouts_fail_after_limit_and_release_resources() {
-    for count in [1usize, 16usize] {
+    for (count, stagger) in [(1, false), (16, false), (16, true)] {
         let (_dir, c) = cluster();
         let (task_id, mut backend) = task_backend(&c);
         let (mut rx, mut ctrl_rx) = setup_worker_with_ctrl(&c, 1);
         backend.expire_attempts(10, Duration::from_millis(25));
 
-        let (done_tx, mut done_rx) = oneshot::channel::<()>();
-        let compute = async {
-            let res = backend.compute(seeds(count), None).await;
-            let _ = done_tx.send(());
-            res
-        };
-        let serve = async {
-            let mut dispatched = 0usize;
-            let mut cancelled = 0usize;
-            loop {
+        let (result, dispatched) = timeout(Duration::from_secs(5), async {
+            let compute = async {
+                let run = backend.compute(seeds(count), None);
+                if stagger {
+                    stagger_split_timeouts(&c, run).await
+                } else {
+                    run.await
+                }
+            };
+            tokio::pin!(compute);
+            let mut frames = CancelledSeedRequests::default();
+            let ack = |id| disconnect_req(&c, 1, id);
+            let result = loop {
                 tokio::select! {
-                    Some((_, WsMessage::Binary(frame))) = rx.recv() => {
-                        if matches!(MasterToWorker::decode(&frame).unwrap(), MasterToWorker::Request { .. }) {
-                            dispatched += 1;
-                        }
+                    result = &mut compute => break result,
+                    // Hold all split requests until completion, however many are dispatched.
+                    frame = rx.recv(), if !stagger || frames.requests.is_empty() => {
+                        frames.request(frame.expect("data channel closed")).unwrap();
                     }
-                    Some((_, WsMessage::Binary(frame))) = ctrl_rx.recv() => {
-                        if let MasterToWorker::Cancel { req_id } = MasterToWorker::decode(&frame).unwrap() {
-                            cancelled += 1;
-                            let session = {
-                                let mut nodes = c.nodes.lock().unwrap();
-                                let node = nodes.get_mut(&1).unwrap();
-                                let _ = node.pending.remove(&req_id);
-                                node.hello.session_id.clone()
-                            };
-                            c.release_lease_by_req(1, &session, req_id);
-                            c.changed();
-                        }
+                    frame = ctrl_rx.recv() => {
+                        ack(frames.cancel(frame.expect("control channel closed")).unwrap());
                     }
-                    _ = &mut done_rx => break,
                 }
+            };
+            let live = frames.requests.len();
+            let dispatched = frames.finish(rx, ctrl_rx, ack).await.unwrap();
+            if stagger {
+                assert!(
+                    dispatched > live,
+                    "expected a queued Request at batch completion"
+                );
             }
-            // Drain any trailing Cancel sent by Ticket::drop / release_batch.
-            while let Ok((_, WsMessage::Binary(frame))) = ctrl_rx.try_recv() {
-                if let MasterToWorker::Cancel { req_id } = MasterToWorker::decode(&frame).unwrap() {
-                    cancelled += 1;
-                    let session = {
-                        let mut nodes = c.nodes.lock().unwrap();
-                        let node = nodes.get_mut(&1).unwrap();
-                        let _ = node.pending.remove(&req_id);
-                        node.hello.session_id.clone()
-                    };
-                    c.release_lease_by_req(1, &session, req_id);
-                    c.changed();
-                }
-            }
-            (dispatched, cancelled)
-        };
-
-        let (result, (dispatched, cancelled)) = timeout(Duration::from_secs(5), async {
-            tokio::join!(compute, serve)
+            (result, dispatched)
         })
         .await
         .unwrap();
@@ -271,17 +433,28 @@ async fn generic_indivisible_and_divisible_timeouts_fail_after_limit_and_release
         if count == 1 {
             assert_eq!(dispatched, MAX_EXECUTION_TIMEOUTS as usize);
         } else {
-            // Divisible batch splits after timeout #1 and dispatches sibling chunks concurrently,
-            // but still terminates cleanly once 3 timeouts occur instead of looping forever.
-            assert!(dispatched >= MAX_EXECUTION_TIMEOUTS as usize && dispatched <= 6);
+            assert!((MAX_EXECUTION_TIMEOUTS as usize..=6).contains(&dispatched));
         }
-        assert_eq!(cancelled, dispatched);
         let err = result.expect_err("generic task must fail after 3 timeouts");
         assert!(
             err.to_string()
                 .contains("exceeded max timeout retries (3/3)"),
             "unexpected error for seeds({count}): {err}"
         );
+        // No worker replies in this fixture. Only timeout settlements count as
+        // failed attempts; Ticket::drop can cancel additional in-flight siblings.
+        let settled: (u32, u32) = c
+            .pool
+            .read()
+            .query_row(
+                "SELECT json_extract(biz_counters_json, '$.compute.EvalSeeds.attempts'),
+                        json_extract(biz_counters_json, '$.compute.EvalSeeds.failures')
+                 FROM task_stats WHERE task_id=?",
+                [task_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(settled, (MAX_EXECUTION_TIMEOUTS, MAX_EXECUTION_TIMEOUTS));
         assert!(c.observations.lock().unwrap().failures.contains(&task_id));
         assert_zero_reservations(&c, THREADS);
     }
@@ -983,14 +1156,8 @@ async fn shrink_matrix_partial_accept_and_retry_smaller_preserve_all_three_failu
     {
         let (_dir, c) = cluster();
         let (task_id, mut backend) = task_backend(&c);
-        let (mut rx, mut ctrl_rx) = setup_worker_with_ctrl(&c, 1);
+        let (mut rx, ctrl_rx) = setup_worker_with_ctrl(&c, 1);
 
-        let (done_tx, mut done_rx) = oneshot::channel::<()>();
-        let compute = async {
-            let res = backend.compute(seeds(8), None).await;
-            let _ = done_tx.send(());
-            res
-        };
         let serve = async {
             // 1 & 2. Two disconnects on full 0..8
             for _ in 0..2 {
@@ -1007,41 +1174,21 @@ async fn shrink_matrix_partial_accept_and_retry_smaller_preserve_all_three_failu
                 Some(ProtoError::InsufficientMemory("split".into())),
             );
             // 4 & 5. Two more disconnects across split children -> hits 4/4 disconnect limit!
-            let mut extra_disconnects = 0usize;
-            loop {
-                tokio::select! {
-                    Some((_, WsMessage::Binary(frame))) = rx.recv() => {
-                        if let MasterToWorker::Request { req_id, .. } = MasterToWorker::decode(&frame).unwrap()
-                            && extra_disconnects < 2
-                        {
-                            extra_disconnects += 1;
-                            disconnect_req(&c, 1, req_id);
-                        }
-                    }
-                    Some((_, WsMessage::Binary(frame))) = ctrl_rx.recv() => {
-                        if let MasterToWorker::Cancel { req_id } = MasterToWorker::decode(&frame).unwrap() {
-                            disconnect_req(&c, 1, req_id);
-                        }
-                    }
-                    _ = &mut done_rx => break,
-                }
+            for _ in 0..2 {
+                let (id, _) = request(&mut rx).await;
+                disconnect_req(&c, 1, id);
             }
-            while let Ok((_, WsMessage::Binary(frame))) = ctrl_rx.try_recv() {
-                if let MasterToWorker::Cancel { req_id } = MasterToWorker::decode(&frame).unwrap() {
-                    let session = {
-                        let mut nodes = c.nodes.lock().unwrap();
-                        let n = nodes.get_mut(&1).unwrap();
-                        let _ = n.pending.remove(&req_id);
-                        n.hello.session_id.clone()
-                    };
-                    c.release_lease_by_req(1, &session, req_id);
-                    c.changed();
-                }
-            }
+            rx
         };
 
-        let (out, ()) = timeout(Duration::from_secs(5), async {
-            tokio::join!(compute, serve)
+        let out = timeout(Duration::from_secs(5), async {
+            let (out, rx) = tokio::join!(backend.compute(seeds(8), None), serve);
+            // Only siblings beyond the injected disconnects should be cancelled.
+            CancelledSeedRequests::default()
+                .finish(rx, ctrl_rx, |id| disconnect_req(&c, 1, id))
+                .await
+                .unwrap();
+            out
         })
         .await
         .unwrap();

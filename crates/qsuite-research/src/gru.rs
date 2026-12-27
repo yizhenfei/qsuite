@@ -264,6 +264,7 @@ struct Run<'a> {
     store: &'a FactorService,
     run_id: i64,
     scope: GruScope,
+    enforce_arena_ic_horizon: bool,
     blobs_dir: &'a Path,
     stop: &'a AtomicBool,
     cfg: RunConfig,
@@ -473,7 +474,7 @@ fn run_trials(
     stop: &AtomicBool,
     on_progress: Option<&mut dyn FnMut(GruProgressEvent)>,
 ) -> Result<Status> {
-    let scope = match (run.mining_arena_id, run.study_id) {
+    let (scope, enforce_arena_ic_horizon) = match (run.mining_arena_id, run.study_id) {
         (Some(arena_id), None) => {
             let range = store.get_mining_arena(&arena_id.to_string())?.arena;
             if range.status != MiningArenaStatus::Active {
@@ -485,9 +486,17 @@ fn run_trials(
             if cfg.factor_set_id.is_some() {
                 return Err(invalid("global range GRU run cannot specify factor_set_id"));
             }
+            if !(1..=60).contains(&cfg.eval.ic_horizon) {
+                return Err(invalid(format!(
+                    "invalid eval.ic_horizon {}",
+                    cfg.eval.ic_horizon
+                )));
+            }
+            let enforce_arena_ic_horizon = cfg.eval.ic_horizon == range.ic_horizon as usize;
             if let Some(mine) = &mut cfg.mine {
+                mine.eval.ic_horizon = cfg.eval.ic_horizon;
                 mine.quality_gate.validate().map_err(invalid)?;
-                range.tighten_quality_gate(&mut mine.quality_gate);
+                range.enforce_quality_gate_floors(&mut mine.quality_gate);
             } else {
                 if let Some(existing) = &cfg.arena_admission_gate {
                     existing.validate().map_err(invalid)?;
@@ -499,7 +508,7 @@ fn run_trials(
                     }
                 }
             }
-            GruScope::Arena(range.id)
+            (GruScope::Arena(range.id), enforce_arena_ic_horizon)
         }
         (None, Some(study_id)) => {
             let study = store.resolve_study(Some(&study_id.to_string()))?;
@@ -515,10 +524,13 @@ fn run_trials(
             if cfg.factor_set_id.is_none() {
                 return Err(invalid("study GRU combine requires factor_set_id"));
             }
-            GruScope::Study {
-                study_id: study.id,
-                segment_seq: study.current_segment_seq,
-            }
+            (
+                GruScope::Study {
+                    study_id: study.id,
+                    segment_seq: study.current_segment_seq,
+                },
+                true,
+            )
         }
         _ => {
             return Err(invalid(
@@ -613,7 +625,11 @@ fn run_trials(
     }
     let hashes = trials.iter().map(|t| t.hash.as_str()).collect::<Vec<_>>();
     let existing = match scope {
-        GruScope::Arena(arena_id) => store.lookup_factor_hashes_in_arena(arena_id, &hashes)?,
+        GruScope::Arena(arena_id) => store.lookup_factor_hashes_in_arena_for_horizon(
+            arena_id,
+            &hashes,
+            Some(cfg.eval.ic_horizon as u32),
+        )?,
         GruScope::Study { study_id, .. } => {
             store.lookup_factor_hashes_in_study(study_id, &hashes)?
         }
@@ -625,6 +641,7 @@ fn run_trials(
         store,
         run_id: run.id,
         scope,
+        enforce_arena_ic_horizon,
         blobs_dir,
         stop,
         cfg,
@@ -1283,6 +1300,10 @@ impl Run<'_> {
             || c.min_list_days != eval.min_list_days
             || c.neutralize != eval.validate_mode().map_err(invalid)?
             || c.exec_price != eval.exec_price
+            || !c.fee_bps.is_finite()
+            || c.fee_bps < 0.0
+            || !eval.fee_bps.is_finite()
+            || eval.fee_bps < 0.0
             || normalize_fee_bps(c.fee_bps).to_bits() != normalize_fee_bps(eval.fee_bps).to_bits()
             || c.decay != eval.decay
             || c.ic_horizon != eval.ic_horizon
@@ -1349,7 +1370,12 @@ impl Run<'_> {
                 if self.cfg.mine.is_some() {
                     let unchanged = match self.scope {
                         GruScope::Arena(rid) => {
-                            FactorService::accepted_factor_ids_match_in_arena(tx, rid, &history)?
+                            FactorService::accepted_factor_ids_match_in_arena_for_horizon(
+                                tx,
+                                rid,
+                                &history,
+                                Some(self.cfg.eval.ic_horizon as u32),
+                            )?
                         }
                         GruScope::Study { study_id, .. } => {
                             FactorService::accepted_factor_ids_match_in(tx, study_id, &history)?
@@ -1380,7 +1406,9 @@ impl Run<'_> {
                             self.cfg.factor_set_id,
                         ),
                     };
-                let (factor, _) = FactorService::create_gru_factor_with_prepared_fp_in(
+                let candidate_json = serde_json::to_string(&trial.candidate)?;
+                let diagnostic_json = diagnostic.to_string();
+                FactorService::persist_accepted_gru_mining_trial_in(
                     tx,
                     CreateGruFactorInput {
                         name: generated.as_deref().or(self.cfg.name.as_deref()),
@@ -1404,22 +1432,16 @@ impl Run<'_> {
                         report,
                         fingerprint: None,
                     },
-                    None,
-                )?;
-                FactorService::write_compressed_fingerprints_in(
-                    tx,
-                    &[(factor.id, &fingerprint, &prepared_fp_sha)],
-                )?;
-                FactorService::record_gru_mining_attempt_in(
-                    tx,
+                    self.enforce_arena_ic_horizon,
+                    Some((&fingerprint, &prepared_fp_sha)),
                     CreateGruMiningAttemptInput {
                         run_id: self.run_id,
                         trial_index: trial.candidate.trial_index,
-                        factor_id: Some(factor.id),
+                        factor_id: None,
                         spec_hash: &trial.hash,
-                        candidate_json: &serde_json::to_string(&trial.candidate)?,
+                        candidate_json: &candidate_json,
                         outcome: Outcome::Accepted,
-                        diagnostic_json: &diagnostic.to_string(),
+                        diagnostic_json: &diagnostic_json,
                         elapsed_ms: started.elapsed().as_millis() as u64,
                     },
                 )?;
@@ -1464,7 +1486,10 @@ impl Run<'_> {
 
     fn accepted_ids(&self) -> Result<Vec<i64>> {
         match self.scope {
-            GruScope::Arena(rid) => self.store.accepted_factor_ids_in_arena(rid),
+            GruScope::Arena(rid) => self.store.accepted_factor_ids_in_arena_for_horizon(
+                rid,
+                Some(self.cfg.eval.ic_horizon as u32),
+            ),
             GruScope::Study { study_id, .. } => self.store.accepted_factor_ids_in_study(study_id),
         }
     }
@@ -1507,15 +1532,16 @@ impl Run<'_> {
         let mut after_id = i64::MIN;
         loop {
             let page = match self.scope {
-                GruScope::Arena(arena_id) => {
-                    self.store.list_accepted_fingerprint_meta_page_in_arena(
+                GruScope::Arena(arena_id) => self
+                    .store
+                    .list_accepted_fingerprint_meta_page_in_arena_for_horizon(
                         arena_id,
                         fp.fp_config_hash.as_str(),
                         self.meta.expected_dims,
                         after_id,
                         256,
-                    )?
-                }
+                        Some(self.cfg.eval.ic_horizon as u32),
+                    )?,
                 GruScope::Study { study_id, .. } => {
                     self.store.list_accepted_fingerprint_meta_page(
                         study_id,

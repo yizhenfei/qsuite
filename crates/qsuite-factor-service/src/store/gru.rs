@@ -1,5 +1,6 @@
 use super::*;
 use FactorServiceError::InvalidInput;
+use qsuite_factor_types::eval::CompressedFingerprint;
 use qsuite_storage::blobs::validate_sha256;
 use qsuite_storage::tasks::{TaskKind, TaskPriority, TaskStatus, TaskStore};
 
@@ -22,7 +23,27 @@ const GRU_RUN_SELECT: &str = "SELECT
 
 const ACCEPTED_IDS_STUDY: &str =
     "SELECT factor_id FROM study_factors WHERE study_id=? AND status='accepted' ORDER BY factor_id";
-const ACCEPTED_IDS_RANGE: &str = "SELECT factor_id FROM mining_arena_factors WHERE arena_id=? AND status='accepted' ORDER BY factor_id";
+const ACCEPTED_IDS_RANGE_FOR_HORIZON: &str = "SELECT rf.factor_id FROM mining_arena_factors rf JOIN mining_arenas ma ON ma.id=rf.arena_id JOIN factor_evals e ON e.id=rf.eval_id WHERE rf.arena_id=?1 AND e.ic_horizon=COALESCE(?2, ma.ic_horizon) AND rf.status='accepted' ORDER BY rf.factor_id";
+
+#[derive(Debug, Clone, Copy)]
+struct ArchivedEvalBinding {
+    arena_id: i64,
+    eval_id: i64,
+    ic_horizon: i32,
+}
+
+fn parse_run_ic_horizon(raw: &str) -> Option<i64> {
+    let v = toml::from_str::<toml::Value>(raw).ok()?;
+    let h = match v.get("eval") {
+        None => 1,
+        Some(toml::Value::Table(eval_tbl)) => match eval_tbl.get("ic_horizon") {
+            None => 1,
+            Some(val) => val.as_integer()?,
+        },
+        Some(_) => return None,
+    };
+    (1..=60).contains(&h).then_some(h)
+}
 
 fn combine_study(tx: &Connection, id: i64, seq: Option<i32>) -> Result<StudyRecord> {
     let study = load_study(tx, Some(id))?;
@@ -56,12 +77,20 @@ impl FactorService {
     }
 
     pub fn accepted_factor_ids_in_arena(&self, arena_id: i64) -> Result<Vec<i64>> {
+        self.accepted_factor_ids_in_arena_for_horizon(arena_id, None)
+    }
+
+    pub fn accepted_factor_ids_in_arena_for_horizon(
+        &self,
+        arena_id: i64,
+        ic_horizon: Option<u32>,
+    ) -> Result<Vec<i64>> {
         let Some(conn) = self.open_ro_if_exists()? else {
             return Ok(Vec::new());
         };
-        let mut stmt = conn.prepare(ACCEPTED_IDS_RANGE)?;
+        let mut stmt = conn.prepare(ACCEPTED_IDS_RANGE_FOR_HORIZON)?;
         Ok(stmt
-            .query_map([arena_id], |row| row.get(0))?
+            .query_map(params![arena_id, ic_horizon], |row| row.get(0))?
             .collect::<rusqlite::Result<_>>()?)
     }
 
@@ -69,9 +98,17 @@ impl FactorService {
         tx: &Transaction<'_>,
         arena_id: i64,
     ) -> Result<Vec<i64>> {
-        let mut stmt = tx.prepare(ACCEPTED_IDS_RANGE)?;
+        Self::accepted_factor_ids_in_arena_for_horizon_in(tx, arena_id, None)
+    }
+
+    pub fn accepted_factor_ids_in_arena_for_horizon_in(
+        tx: &Transaction<'_>,
+        arena_id: i64,
+        ic_horizon: Option<u32>,
+    ) -> Result<Vec<i64>> {
+        let mut stmt = tx.prepare(ACCEPTED_IDS_RANGE_FOR_HORIZON)?;
         Ok(stmt
-            .query_map([arena_id], |row| row.get(0))?
+            .query_map(params![arena_id, ic_horizon], |row| row.get(0))?
             .collect::<rusqlite::Result<_>>()?)
     }
 
@@ -80,8 +117,17 @@ impl FactorService {
         arena_id: i64,
         expected: &[i64],
     ) -> Result<bool> {
-        let mut stmt = tx.prepare(ACCEPTED_IDS_RANGE)?;
-        let mut rows = stmt.query([arena_id])?;
+        Self::accepted_factor_ids_match_in_arena_for_horizon(tx, arena_id, expected, None)
+    }
+
+    pub fn accepted_factor_ids_match_in_arena_for_horizon(
+        tx: &Transaction<'_>,
+        arena_id: i64,
+        expected: &[i64],
+        ic_horizon: Option<u32>,
+    ) -> Result<bool> {
+        let mut stmt = tx.prepare(ACCEPTED_IDS_RANGE_FOR_HORIZON)?;
+        let mut rows = stmt.query(params![arena_id, ic_horizon])?;
         for &id in expected {
             if rows.next()?.map(|row| row.get::<_, i64>(0)).transpose()? != Some(id) {
                 return Ok(false);
@@ -115,11 +161,26 @@ impl FactorService {
         Ok(rows.next()?.is_none())
     }
 
-    pub fn create_gru_factor_with_prepared_fp_in(
+    pub(crate) fn create_gru_factor_with_prepared_fp_in(
         tx: &Transaction<'_>,
         input: CreateGruFactorInput<'_>,
         prepared_fp_sha256: Option<&str>,
     ) -> Result<(FactorRecord, i64)> {
+        let (factor, eval_id, _) = Self::create_gru_factor_with_prepared_fp_and_horizon_check_in(
+            tx,
+            input,
+            prepared_fp_sha256,
+            true,
+        )?;
+        Ok((factor, eval_id))
+    }
+
+    fn create_gru_factor_with_prepared_fp_and_horizon_check_in(
+        tx: &Transaction<'_>,
+        input: CreateGruFactorInput<'_>,
+        prepared_fp_sha256: Option<&str>,
+        enforce_arena_ic_horizon: bool,
+    ) -> Result<(FactorRecord, i64, bool)> {
         validate_sha256(input.model_blob_sha256).map_err(|e| InvalidInput(e.to_string()))?;
         input
             .gru_config
@@ -140,14 +201,7 @@ impl FactorService {
                     ));
                 }
                 let range = active_arena(tx, arena_id)?;
-                if c.start_date.to_string() < range.start_date
-                    || c.end_date.to_string() > range.end_date
-                {
-                    return Err(InvalidInput(format!(
-                        "GRU eval window {}..{} exceeds mining range {}..{}",
-                        c.start_date, c.end_date, range.start_date, range.end_date
-                    )));
-                }
+                eval::check_mining_arena_contract(&range, c, enforce_arena_ic_horizon)?;
                 if !matches!(
                     input.status,
                     FactorStatus::Evaluated | FactorStatus::Accepted
@@ -168,8 +222,16 @@ impl FactorService {
                         "SELECT rf.factor_id
                            FROM factors f
                            JOIN mining_arena_factors rf ON rf.factor_id = f.id AND rf.arena_id = ?1
-                          WHERE f.market = ?2 AND f.expr_hash = ?3",
-                        params![arena_id, range.market, report.expr_hash],
+                           JOIN factor_evals e ON e.id = rf.eval_id
+                          WHERE f.market = ?2
+                            AND f.expr_hash = ?3
+                            AND e.ic_horizon = ?4",
+                        params![
+                            arena_id,
+                            range.market,
+                            report.expr_hash,
+                            c.ic_horizon as i64
+                        ],
                         |r| r.get(0),
                     )
                     .optional()?;
@@ -207,17 +269,22 @@ impl FactorService {
                             source_model: None,
                             arena_id,
                         },
-                        on_duplicate: DuplicatePolicy::ReuseOriented,
+                        on_duplicate: DuplicatePolicy::ReuseOrientedKeepWatermark,
                     },
                 )?;
-                let id = match outcome {
-                    CreateFactorOutcome::Created { factor }
-                    | CreateFactorOutcome::ReusedExisting { factor, .. } => factor.id,
+                let (id, reused_existing) = match outcome {
+                    CreateFactorOutcome::Created { factor } => (factor.id, false),
+                    CreateFactorOutcome::ReusedExisting { factor, .. } => (factor.id, true),
                 };
-                let eval_id =
-                    eval::archive_arena_eval(tx, &range, &global_record(tx, id)?, report)?;
+                let eval_id = eval::archive_arena_eval_with_horizon_check(
+                    tx,
+                    &range,
+                    &global_record(tx, id)?,
+                    report,
+                    enforce_arena_ic_horizon,
+                )?;
                 let rf_status = MiningArenaFactorStatus::Accepted;
-                mining_arenas::upsert_mining_arena_factor_in(
+                let member_updated = mining_arenas::upsert_mining_arena_factor_in(
                     tx,
                     arena_id,
                     id,
@@ -227,10 +294,19 @@ impl FactorService {
                     MiningArenaFactorOrigin::Gru,
                     input.job_id,
                 )?;
-                if let (Some(fp), Some(sha)) = (input.fingerprint, prepared_fp_sha256) {
+                if member_updated
+                    && let (Some(fp), Some(sha)) = (input.fingerprint, prepared_fp_sha256)
+                {
                     Self::write_prepared_fingerprints_in(tx, &[(id, fp, sha)])?;
                 }
-                Ok((arena_record(tx, arena_id, id)?, eval_id))
+                if reused_existing && member_updated {
+                    let arena_end = range
+                        .end_date
+                        .parse::<qsuite_core::TradeDate>()
+                        .map_err(|e| InvalidInput(format!("invalid arena end_date: {e}")))?;
+                    register::tighten_non_null_watermark_in(tx, id, arena_end)?;
+                }
+                Ok((arena_record(tx, arena_id, id)?, eval_id, member_updated))
             }
             (None, Some(study_id)) => {
                 let study = combine_study(tx, study_id, input.segment_seq)?;
@@ -333,7 +409,7 @@ impl FactorService {
                 if let (Some(fp), Some(sha)) = (input.fingerprint, prepared_fp_sha256) {
                     Self::write_prepared_fingerprints_in(tx, &[(id, fp, sha)])?;
                 }
-                Ok((record(tx, sid, id)?, eval_id))
+                Ok((record(tx, sid, id)?, eval_id, true))
             }
             _ => Err(InvalidInput(
                 "GRU factor must specify either mining_arena_id or study_id (mutually exclusive)"
@@ -349,7 +425,7 @@ impl FactorService {
         self.write_tx(|tx| Self::create_gru_mining_run_in(tx, input))
     }
 
-    pub fn create_gru_mining_run_in(
+    fn create_gru_mining_run_in(
         tx: &Transaction<'_>,
         input: CreateGruMiningRunInput<'_>,
     ) -> Result<GruMiningRunRecord> {
@@ -391,6 +467,12 @@ impl FactorService {
                 ));
             }
         };
+        if parse_run_ic_horizon(input.config_toml).is_none() {
+            return Err(InvalidInput(
+                "invalid GRU run config_toml: eval must be a table with ic_horizon in 1..=60"
+                    .into(),
+            ));
+        }
         let config = toml::from_str::<toml::Table>(input.config_toml).ok();
         let title = config
             .as_ref()
@@ -532,7 +614,7 @@ impl FactorService {
         self.write_tx(|tx| Self::update_gru_mining_run_in(tx, input))
     }
 
-    pub fn update_gru_mining_run_in(
+    fn update_gru_mining_run_in(
         tx: &Transaction<'_>,
         input: UpdateGruMiningRunInput,
     ) -> Result<GruMiningRunRecord> {
@@ -647,32 +729,250 @@ impl FactorService {
         Ok(true)
     }
 
+    pub fn persist_accepted_gru_mining_trial_in(
+        tx: &Transaction<'_>,
+        factor_input: CreateGruFactorInput<'_>,
+        enforce_arena_ic_horizon: bool,
+        compressed_fingerprint: Option<(&CompressedFingerprint, &str)>,
+        mut attempt_input: CreateGruMiningAttemptInput<'_>,
+    ) -> Result<(FactorRecord, GruMiningAttemptRecord)> {
+        if attempt_input.outcome != GruMiningOutcome::Accepted {
+            return Err(InvalidInput(
+                "persist_accepted_gru_mining_trial_in requires Accepted outcome".into(),
+            ));
+        }
+        let Some((run_arena_id, run_study_id, run_segment_seq, run_config_toml)) = tx
+            .query_row(
+                "SELECT mining_arena_id, study_id, segment_seq, config_toml
+                   FROM gru_mining_runs
+                  WHERE task_id = ?1",
+                [attempt_input.run_id],
+                |r| {
+                    Ok((
+                        r.get::<_, Option<i64>>(0)?,
+                        r.get::<_, Option<i64>>(1)?,
+                        r.get::<_, Option<i32>>(2)?,
+                        r.get::<_, String>(3)?,
+                    ))
+                },
+            )
+            .optional()?
+        else {
+            return Err(InvalidInput(
+                "invalid accepted GRU trial: unknown run_id".into(),
+            ));
+        };
+        let expected_job_id = run_arena_id.map(|_| attempt_input.run_id);
+        let run_ic_horizon = parse_run_ic_horizon(&run_config_toml);
+        if factor_input.mining_arena_id != run_arena_id
+            || factor_input.study_id != run_study_id
+            || factor_input.segment_seq != run_segment_seq
+            || factor_input.job_id != expected_job_id
+            || attempt_input.spec_hash != factor_input.report.expr_hash
+            || i64::try_from(factor_input.report.config.ic_horizon).ok() != run_ic_horizon
+        {
+            return Err(InvalidInput(
+                "invalid accepted GRU trial: run binding mismatch".into(),
+            ));
+        }
+        if let Some(arena_id) = run_arena_id {
+            let range = active_arena(tx, arena_id)?;
+            eval::check_mining_arena_contract(
+                &range,
+                &factor_input.report.config,
+                enforce_arena_ic_horizon,
+            )?;
+        }
+        let arena_id = factor_input.mining_arena_id;
+        let eval_ic_horizon = factor_input.report.config.ic_horizon;
+        tx.execute_batch("SAVEPOINT persist_accepted_gru_mining_trial")?;
+        let res = (|| -> Result<(FactorRecord, GruMiningAttemptRecord)> {
+            let (factor, eval_id, member_updated) =
+                Self::create_gru_factor_with_prepared_fp_and_horizon_check_in(
+                    tx,
+                    factor_input,
+                    None,
+                    enforce_arena_ic_horizon,
+                )?;
+            if let Some(expected_id) = attempt_input.factor_id
+                && expected_id != factor.id
+            {
+                return Err(InvalidInput("attempt factor_id mismatch".into()));
+            }
+            attempt_input.factor_id = Some(factor.id);
+            if member_updated && let Some((fp, sha)) = compressed_fingerprint {
+                Self::write_compressed_fingerprints_in(tx, &[(factor.id, fp, sha)])?;
+            }
+            let archive_only_eval = if let (false, Some(arena_id)) = (member_updated, arena_id) {
+                let ic_horizon = i32::try_from(eval_ic_horizon)
+                    .map_err(|_| InvalidInput("invalid ic_horizon".into()))?;
+                Some(ArchivedEvalBinding {
+                    arena_id,
+                    eval_id,
+                    ic_horizon,
+                })
+            } else {
+                None
+            };
+            let attempt =
+                Self::record_gru_mining_attempt_internal_in(tx, attempt_input, archive_only_eval)?;
+            Ok((factor, attempt))
+        })();
+        match res {
+            Ok(out) => {
+                tx.execute_batch("RELEASE SAVEPOINT persist_accepted_gru_mining_trial")?;
+                Ok(out)
+            }
+            Err(err) => {
+                let _ = tx.execute_batch(
+                    "ROLLBACK TO SAVEPOINT persist_accepted_gru_mining_trial; \
+                     RELEASE SAVEPOINT persist_accepted_gru_mining_trial",
+                );
+                Err(err)
+            }
+        }
+    }
+
     pub fn record_gru_mining_attempt_in(
         tx: &Transaction<'_>,
         input: CreateGruMiningAttemptInput<'_>,
     ) -> Result<GruMiningAttemptRecord> {
+        Self::record_gru_mining_attempt_internal_in(tx, input, None)
+    }
+
+    fn record_gru_mining_attempt_internal_in(
+        tx: &Transaction<'_>,
+        input: CreateGruMiningAttemptInput<'_>,
+        archive_only_eval: Option<ArchivedEvalBinding>,
+    ) -> Result<GruMiningAttemptRecord> {
         let accepted = input.outcome == GruMiningOutcome::Accepted;
-        const CHECK_ACCEPTED: &str =
-            "SELECT 1 FROM factors f JOIN gru_mining_runs r ON r.task_id=? WHERE f.id=? AND
-             f.expr_hash=? AND f.kind='gru' AND (
-                 (r.mining_arena_id IS NOT NULL AND EXISTS(
-                     SELECT 1 FROM mining_arena_factors
-                     WHERE arena_id=r.mining_arena_id AND factor_id=f.id AND status='accepted'
-                 ))
-                 OR (r.study_id IS NOT NULL AND EXISTS(
-                     SELECT 1 FROM study_factors
-                     WHERE factor_id=f.id AND study_id=r.study_id
-                       AND (status='accepted' OR (status='evaluated' AND f.source='combine' AND r.trials_total=1))
-                 ))
-             )";
-        if accepted
-            && !tx.prepare(CHECK_ACCEPTED)?.exists(params![
-                input.run_id,
-                input.factor_id,
-                input.spec_hash
-            ])?
-        {
-            return Err(InvalidInput("invalid accepted GRU trial".into()));
+        const CHECK_ACCEPTED_ARENA: &str = "SELECT e_cur.fee_bps, ma.fee_bps
+             FROM factors f
+             JOIN gru_mining_runs r ON r.task_id = ?1
+             JOIN mining_arenas ma ON ma.id = r.mining_arena_id
+             JOIN mining_arena_factors af
+               ON af.arena_id = r.mining_arena_id AND af.factor_id = f.id
+             JOIN factor_evals e_cur ON e_cur.id = af.eval_id
+             WHERE f.id = ?2
+               AND f.expr_hash = ?3
+               AND f.kind = 'gru'
+               AND af.status = 'accepted'
+               AND e_cur.ic_horizon = ?4
+               AND e_cur.market = ma.market
+               AND e_cur.bar_interval = ma.bar_interval
+               AND e_cur.universe = ma.universe
+               AND e_cur.benchmark = ma.benchmark
+               AND e_cur.min_list_days = ma.min_list_days
+               AND e_cur.neutralize = ma.neutralize
+               AND e_cur.exec_price = ma.exec_price
+               AND e_cur.start_date >= ma.start_date
+               AND e_cur.end_date >= e_cur.start_date
+               AND e_cur.end_date <= ma.end_date
+               AND typeof(e_cur.fee_bps) IN ('integer', 'real')
+               AND typeof(ma.fee_bps) IN ('integer', 'real')
+               AND e_cur.fee_bps >= 0.0
+               AND e_cur.fee_bps < 1e999
+               AND ma.fee_bps >= 0.0
+               AND ma.fee_bps < 1e999
+               AND e_cur.fee_bps = ma.fee_bps";
+        const CHECK_ACCEPTED_STUDY: &str = "SELECT 1
+             FROM factors f
+             JOIN gru_mining_runs r ON r.task_id = ?1
+             JOIN study_factors sf ON sf.factor_id = f.id AND sf.study_id = r.study_id
+             WHERE f.id = ?2
+               AND f.expr_hash = ?3
+               AND f.kind = 'gru'
+               AND (sf.status = 'accepted'
+                    OR (sf.status = 'evaluated' AND f.source = 'combine' AND r.trials_total = 1))";
+        const CHECK_ACCEPTED_ARCHIVE_ONLY: &str = "SELECT e_arch.fee_bps, ma.fee_bps
+             FROM factors f
+             JOIN gru_mining_runs r ON r.task_id = ?1
+             JOIN tasks t ON t.task_id = r.task_id
+             JOIN mining_arenas ma ON ma.id = r.mining_arena_id
+             JOIN mining_arena_factors af
+               ON af.arena_id = r.mining_arena_id AND af.factor_id = f.id
+             JOIN factor_evals e_cur ON e_cur.id = af.eval_id
+             JOIN factor_evals e_arch ON e_arch.id = ?5
+             WHERE r.mining_arena_id = ?2
+               AND f.id = ?3
+               AND f.expr_hash = ?4
+               AND f.kind = 'gru'
+               AND e_cur.ic_horizon = ma.ic_horizon
+               AND e_arch.factor_id = f.id
+               AND e_arch.ic_horizon = ?6
+               AND e_arch.ic_horizon != ma.ic_horizon
+               AND e_arch.market = ma.market
+               AND e_arch.bar_interval = ma.bar_interval
+               AND e_arch.universe = ma.universe
+               AND e_arch.benchmark = ma.benchmark
+               AND e_arch.min_list_days = ma.min_list_days
+               AND e_arch.neutralize = ma.neutralize
+               AND e_arch.exec_price = ma.exec_price
+               AND e_arch.start_date >= ma.start_date
+               AND e_arch.end_date >= e_arch.start_date
+               AND e_arch.end_date <= ma.end_date
+               AND typeof(e_arch.fee_bps) IN ('integer', 'real')
+               AND typeof(ma.fee_bps) IN ('integer', 'real')
+               AND e_arch.fee_bps >= 0.0
+               AND e_arch.fee_bps < 1e999
+               AND ma.fee_bps >= 0.0
+               AND ma.fee_bps < 1e999
+               AND e_arch.fee_bps = ma.fee_bps
+               AND strftime('%s', e_arch.evaluated_at) IS NOT NULL
+               AND strftime('%s', COALESCE(t.started_at, t.created_at)) IS NOT NULL
+               AND CAST(strftime('%s', e_arch.evaluated_at) AS INTEGER)
+                   >= CAST(strftime('%s', COALESCE(t.started_at, t.created_at)) AS INTEGER)";
+        if accepted {
+            let Some(run_ic_horizon) = tx
+                .query_row(
+                    "SELECT config_toml FROM gru_mining_runs WHERE task_id = ?1",
+                    [input.run_id],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()?
+                .and_then(|raw| parse_run_ic_horizon(&raw))
+            else {
+                return Err(InvalidInput("invalid accepted GRU trial".into()));
+            };
+            let valid = if let Some(binding) = archive_only_eval {
+                run_ic_horizon == i64::from(binding.ic_horizon)
+                    && tx
+                        .query_row(
+                            CHECK_ACCEPTED_ARCHIVE_ONLY,
+                            params![
+                                input.run_id,
+                                binding.arena_id,
+                                input.factor_id,
+                                input.spec_hash,
+                                binding.eval_id,
+                                i64::from(binding.ic_horizon),
+                            ],
+                            |r| Ok((r.get::<_, f64>(0)?, r.get::<_, f64>(1)?)),
+                        )
+                        .optional()?
+                        .is_some_and(|(actual, expected)| eval::fee_bps_matches(actual, expected))
+            } else {
+                tx.query_row(
+                    CHECK_ACCEPTED_ARENA,
+                    params![
+                        input.run_id,
+                        input.factor_id,
+                        input.spec_hash,
+                        run_ic_horizon
+                    ],
+                    |r| Ok((r.get::<_, f64>(0)?, r.get::<_, f64>(1)?)),
+                )
+                .optional()?
+                .is_some_and(|(actual, expected)| eval::fee_bps_matches(actual, expected))
+                    || tx.prepare(CHECK_ACCEPTED_STUDY)?.exists(params![
+                        input.run_id,
+                        input.factor_id,
+                        input.spec_hash
+                    ])?
+            };
+            if !valid {
+                return Err(InvalidInput("invalid accepted GRU trial".into()));
+            }
         }
         const COUNT_ATTEMPT: &str =
             "UPDATE gru_mining_runs SET total_accepted=total_accepted+?1

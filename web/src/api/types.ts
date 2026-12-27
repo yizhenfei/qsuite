@@ -1101,6 +1101,8 @@ export interface DemandSlice {
   parallelism: number;
   source?: 'actual' | 'forecast';
   stage?: string;
+  queue_wait_secs?: number;
+  in_flight?: boolean;
 }
 
 export interface SpecLaunchPlan {
@@ -2506,9 +2508,12 @@ export interface MiningArenaRecord {
   exec_price: string;
   start_date: string;
   end_date: string;
+  ic_horizon?: number;
   max_two_sided_turnover?: number | null;
   min_margin_bps?: number | null;
   min_rank_autocorr_1d?: number | null;
+  min_rank_ic?: number | null;
+  min_rank_ic_ann_ir?: number | null;
   status: MiningArenaStatus;
   created_at: string;
   updated_at: string;
@@ -2527,9 +2532,12 @@ export interface CreateMiningArenaInput {
   exec_price: string;
   start_date: string;
   end_date: string;
+  ic_horizon?: number;
   max_two_sided_turnover?: number | null;
   min_margin_bps?: number | null;
   min_rank_autocorr_1d?: number | null;
+  min_rank_ic?: number | null;
+  min_rank_ic_ann_ir?: number | null;
 }
 
 export interface UpdateMiningArenaInput {
@@ -2544,9 +2552,12 @@ export interface UpdateMiningArenaInput {
   exec_price?: string;
   start_date?: string;
   end_date?: string;
+  ic_horizon?: number;
   max_two_sided_turnover?: number | null;
   min_margin_bps?: number | null;
   min_rank_autocorr_1d?: number | null;
+  min_rank_ic?: number | null;
+  min_rank_ic_ann_ir?: number | null;
   status?: MiningArenaStatus;
 }
 
@@ -2755,7 +2766,7 @@ export interface GpSplitConfig {
 export interface GpFitnessConfig {
   min_coverage_ratio: number;
   max_tie_ratio: number;
-  min_ic_periods: number;
+  min_ic_periods?: number;
   min_rank_autocorr: number;
   turnover_target: number;
   turnover_penalty: number;
@@ -2790,10 +2801,10 @@ export type QualityFailure =
 export interface QualityGateConfig {
   auto_flip_sign: boolean;
   min_coverage_ratio: number;
-  min_ic_periods: number;
+  min_ic_periods?: number;
   max_limit_up_blocked_ratio: number;
-  min_rank_ic_mean: number;
-  min_rank_ic_ann_ir: number;
+  min_rank_ic_mean?: number;
+  min_rank_ic_ann_ir?: number;
   min_rank_ic_t_stat: number;
   min_monotonicity_corr: number;
   min_ir: number;

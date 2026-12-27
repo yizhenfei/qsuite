@@ -440,6 +440,39 @@ struct Dispatch {
     #[cfg(test)]
     timeout: Option<(Duration, Arc<std::sync::atomic::AtomicUsize>)>,
 }
+
+#[cfg(test)]
+pub(super) fn retry_resource_busy_for_test(
+    cluster: &Arc<WorkerCluster>,
+    workload: WorkloadId,
+    attempt: Attempt,
+) -> std::result::Result<(), ProtoError> {
+    let dispatch = Dispatch {
+        cluster: Arc::clone(cluster),
+        workload,
+        observation: observe::Scope::task(workload.task_id().unwrap_or(1), 1),
+        claim: None,
+        prefetch: false,
+        manifest: None,
+        manifest_pin: None,
+        scope: String::new(),
+        affinity: None,
+        on_waiting: None,
+        drain: Arc::new(AtomicBool::new(false)),
+        epoch: Some(1),
+        timeout: None,
+    };
+    dispatch
+        .retry(
+            attempt,
+            ProtoError::ResourceBusy("occupied".into()),
+            ChunkExecStats::default(),
+            true,
+            RetryFailureKind::WorkerError,
+            None,
+        )
+        .map_err(|e| e.0)
+}
 type AttemptResult = (
     Attempt,
     Result<Result<Reply, RecvError>, tokio::time::error::Elapsed>,

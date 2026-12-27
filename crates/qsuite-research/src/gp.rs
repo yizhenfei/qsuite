@@ -93,7 +93,7 @@ fn build_eval_config(
         truncation: 0.08,
         decay: 0,
         booksize: 10_000_000.0,
-        ic_horizon: 1,
+        ic_horizon: range.ic_horizon as usize,
         quantiles: true,
         custom_head: None,
         periods_per_year: None,
@@ -1246,7 +1246,7 @@ pub fn execute_gp_run(
     let mut config: GpMineConfig = serde_json::from_str(&run.config_json)
         .map_err(|e| invalid(format!("invalid gp config_json: {e}")))?;
     config.validate().map_err(invalid)?;
-    range.tighten_gp_config(&mut config);
+    range.enforce_gp_floors(&mut config);
     config.validate().map_err(invalid)?;
 
     let split = compute_split_dates(
@@ -1289,7 +1289,11 @@ pub fn execute_gp_run(
             GpSeedSource::ArenaAccepted => None,
         };
         let seeds: Vec<SeedInput> = store
-            .list_accepted_expr_seeds_in_arena(range.id, explicit)?
+            .list_accepted_expr_seeds_in_arena_for_horizon(
+                range.id,
+                explicit,
+                Some(range.ic_horizon),
+            )?
             .into_iter()
             .map(|(factor_id, expr_toml)| SeedInput {
                 factor_id,
@@ -1299,7 +1303,12 @@ pub fn execute_gp_run(
         let mut preloaded = std::collections::HashSet::new();
         let mut f_cur = None;
         loop {
-            let page = store.list_arena_factor_hashes(range.id, f_cur, 1000)?;
+            let page = store.list_arena_factor_hashes_for_horizon(
+                range.id,
+                f_cur,
+                1000,
+                Some(range.ic_horizon),
+            )?;
             if page.is_empty() {
                 break;
             }
@@ -1311,7 +1320,12 @@ pub fn execute_gp_run(
         }
         let mut r_cur = None;
         loop {
-            let page = store.list_arena_rejection_hashes(range.id, r_cur, 1000)?;
+            let page = store.list_arena_rejection_hashes_for_horizon(
+                range.id,
+                r_cur,
+                1000,
+                Some(range.ic_horizon),
+            )?;
             if page.is_empty() {
                 break;
             }
@@ -1332,7 +1346,8 @@ pub fn execute_gp_run(
     // after the first generation batch).
     let mut range_fp_hash: Option<String> = None;
     let mut range_fp_rows: Vec<qsuite_factor_types::FingerprintRecord> = Vec::new();
-    let accepted_ids = store.accepted_factor_ids_in_arena(range.id)?;
+    let accepted_ids =
+        store.accepted_factor_ids_in_arena_for_horizon(range.id, Some(range.ic_horizon))?;
 
     // 1. Evolution loop strictly on evo_train.
     let mut best_train_icir: Option<f64> = run.best_train_icir;
@@ -1621,7 +1636,7 @@ pub fn execute_gp_run(
     let (cand_out, mut finalists) = eval_gp_finalists(store, backend, stop, eval_req)?;
 
     let existing_in_arena: BTreeSet<i64> = store
-        .accepted_factor_ids_in_arena(range.id)?
+        .accepted_factor_ids_in_arena_for_horizon(range.id, Some(range.ic_horizon))?
         .into_iter()
         .collect();
     let mut res_by_key: BTreeMap<usize, EvalCandidateResult> = cand_out
@@ -2227,7 +2242,8 @@ pub fn execute_gp_run(
     // run delta recheck against them.
     let mut base_checked_accepted_ids: BTreeSet<i64> = BTreeSet::new();
     if !gate1_passed.is_empty() {
-        let live_accepted_ids = store.accepted_factor_ids_in_arena(range.id)?;
+        let live_accepted_ids =
+            store.accepted_factor_ids_in_arena_for_horizon(range.id, Some(range.ic_horizon))?;
         base_checked_accepted_ids.extend(live_accepted_ids.iter().copied());
         let gate2_fp_rows = if live_accepted_ids.is_empty() {
             Vec::new()
@@ -2279,7 +2295,11 @@ pub fn execute_gp_run(
             let historical_factors = if suspect_id_vec.is_empty() {
                 Vec::new()
             } else {
-                store.list_accepted_expr_seeds_in_arena(range.id, Some(&suspect_id_vec))?
+                store.list_accepted_expr_seeds_in_arena_for_horizon(
+                    range.id,
+                    Some(&suspect_id_vec),
+                    Some(range.ic_horizon),
+                )?
             };
             let pos_lookup: BTreeMap<usize, &Gate1Survivor<'_>> =
                 gate1_passed.iter().map(|s| (s.pos, s)).collect();
@@ -2527,7 +2547,11 @@ pub fn execute_gp_run(
                 return Ok(GpRunOutcome::Cancelled);
             }
             let step = store.write_tx(|tx| {
-                let live_ids = FactorService::accepted_factor_ids_in_arena_in(tx, arena_id)?;
+                let live_ids = FactorService::accepted_factor_ids_in_arena_for_horizon_in(
+                    tx,
+                    arena_id,
+                    Some(range.ic_horizon),
+                )?;
                 if let Some(found) =
                     FactorService::check_expr_presence_in(tx, checked.market, &checked)?
                     && live_ids.contains(&found.factor_id)
@@ -2674,8 +2698,11 @@ pub fn execute_gp_run(
                     let mut delta_worst: Option<(i64, f64)> = None;
                     let mut delta_failed_err: Option<String> = None;
                     if !suspect_ids.is_empty() {
-                        let delta_hist = store
-                            .list_accepted_expr_seeds_in_arena(arena_id, Some(&suspect_ids))?;
+                        let delta_hist = store.list_accepted_expr_seeds_in_arena_for_horizon(
+                            arena_id,
+                            Some(&suspect_ids),
+                            Some(range.ic_horizon),
+                        )?;
                         let mut dedup_gate = config.dedup_gate.clone();
                         dedup_gate.allow_replace = false;
                         let exact_res = match run_gp_exact_dedup(

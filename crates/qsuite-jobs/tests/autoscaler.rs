@@ -774,12 +774,7 @@ async fn young_stopped_and_draining_instances_never_exceed_max_instances() {
 }
 
 fn capacity(threads: usize, ready_secs: f64) -> Capacity {
-    Capacity {
-        threads,
-        ready_secs,
-        memory_mb: 8192,
-        capabilities: WorkerCapabilities::new(true),
-    }
+    Capacity::host(threads, ready_secs, 8192, WorkerCapabilities::new(true))
 }
 fn demand(w: f64, parallelism: usize) -> SchedulerDemandSnapshot {
     SchedulerDemandSnapshot {
@@ -795,6 +790,14 @@ fn demand(w: f64, parallelism: usize) -> SchedulerDemandSnapshot {
             parallelism,
             source: qsuite_jobs::DemandSource::Actual,
             stage: None,
+            queue_wait_secs: 0.,
+            in_flight: false,
+            host_worker_id: None,
+            batch_id: None,
+            single_host: false,
+            host_mem_mb: Vec::new(),
+            chunked: None,
+            ordered_runs: Vec::new(),
         }],
         ..Default::default()
     }
@@ -1271,12 +1274,7 @@ fn solver_rejects_cpu_candidate_for_cuda_demand_and_respects_min_memory_mb() {
     let cpu_candidate = capacity(16, 60.);
     let mut cuda_caps = WorkerCapabilities::new(true);
     cuda_caps.gru_backend = qsuite_worker_proto::GruBackendCapability::Cuda;
-    let gpu_candidate = Capacity {
-        threads: 8,
-        ready_secs: 60.,
-        memory_mb: 16384,
-        capabilities: cuda_caps,
-    };
+    let gpu_candidate = Capacity::host(8, 60., 16384, cuda_caps);
     let cuda_demand = SchedulerDemandSnapshot {
         unassigned: 600.,
         work: vec![DemandSlice {
@@ -1290,6 +1288,14 @@ fn solver_rejects_cpu_candidate_for_cuda_demand_and_respects_min_memory_mb() {
             parallelism: 1,
             source: qsuite_jobs::DemandSource::Actual,
             stage: None,
+            queue_wait_secs: 0.,
+            in_flight: false,
+            host_worker_id: None,
+            batch_id: None,
+            single_host: false,
+            host_mem_mb: Vec::new(),
+            chunked: None,
+            ordered_runs: Vec::new(),
         }],
         ..Default::default()
     };
@@ -1327,6 +1333,14 @@ fn solver_rejects_cpu_candidate_for_cuda_demand_and_respects_min_memory_mb() {
         parallelism: 4,
         source: qsuite_jobs::DemandSource::Actual,
         stage: None,
+        queue_wait_secs: 0.,
+        in_flight: false,
+        host_worker_id: None,
+        batch_id: None,
+        single_host: false,
+        host_mem_mb: Vec::new(),
+        chunked: None,
+        ordered_runs: Vec::new(),
     };
     assert!(!cpu_candidate.supports(&big_mem_demand));
     assert!(gpu_candidate.supports(&big_mem_demand));
@@ -1339,12 +1353,7 @@ fn heterogeneous_backtest_demand_never_scales_incompatible_cloud_abi() {
     if !linux_caps.compute_kinds.contains(&ComputeKind::RunBacktest) {
         linux_caps.compute_kinds.push(ComputeKind::RunBacktest);
     }
-    let linux_cloud = Capacity {
-        threads: 8,
-        ready_secs: 60.,
-        memory_mb: 16384,
-        capabilities: linux_caps,
-    };
+    let linux_cloud = Capacity::host(8, 60., 16384, linux_caps);
     let mac_abi = qsuite_worker_proto::WorkerTargetAbi::for_target("macos", "aarch64");
     let bt_demand = SchedulerDemandSnapshot {
         unassigned: 600.,
@@ -1359,6 +1368,14 @@ fn heterogeneous_backtest_demand_never_scales_incompatible_cloud_abi() {
             parallelism: 1,
             source: qsuite_jobs::DemandSource::Actual,
             stage: None,
+            queue_wait_secs: 0.,
+            in_flight: false,
+            host_worker_id: None,
+            batch_id: None,
+            single_host: false,
+            host_mem_mb: Vec::new(),
+            chunked: None,
+            ordered_runs: Vec::new(),
         }],
         ..Default::default()
     };
@@ -1468,6 +1485,14 @@ fn multi_slice_shadow_planner_handles_all_six_permutations_and_isolation() {
         parallelism: 2,
         source: qsuite_jobs::DemandSource::Forecast,
         stage: Some("seed".into()),
+        queue_wait_secs: 0.,
+        in_flight: false,
+        host_worker_id: None,
+        batch_id: None,
+        single_host: false,
+        host_mem_mb: Vec::new(),
+        chunked: None,
+        ordered_runs: Vec::new(),
     };
     let s_gpu = DemandSlice {
         task_id: Some(2),
@@ -1480,6 +1505,14 @@ fn multi_slice_shadow_planner_handles_all_six_permutations_and_isolation() {
         parallelism: 8,
         source: qsuite_jobs::DemandSource::Forecast,
         stage: Some("gru_train".into()),
+        queue_wait_secs: 0.,
+        in_flight: false,
+        host_worker_id: None,
+        batch_id: None,
+        single_host: false,
+        host_mem_mb: Vec::new(),
+        chunked: None,
+        ordered_runs: Vec::new(),
     };
     let s_arm = DemandSlice {
         task_id: Some(3),
@@ -1492,6 +1525,14 @@ fn multi_slice_shadow_planner_handles_all_six_permutations_and_isolation() {
         parallelism: 2,
         source: qsuite_jobs::DemandSource::Forecast,
         stage: Some("arm_seed".into()),
+        queue_wait_secs: 0.,
+        in_flight: false,
+        host_worker_id: None,
+        batch_id: None,
+        single_host: false,
+        host_mem_mb: Vec::new(),
+        chunked: None,
+        ordered_runs: Vec::new(),
     };
     let settings = AutoscalerRuntimeSettings {
         enabled: true,
@@ -1560,6 +1601,14 @@ fn multi_slice_shadow_planner_handles_all_six_permutations_and_isolation() {
         parallelism: 1,
         source: qsuite_jobs::DemandSource::Forecast,
         stage: Some("bt_mac".into()),
+        queue_wait_secs: 0.,
+        in_flight: false,
+        host_worker_id: None,
+        batch_id: None,
+        single_host: false,
+        host_mem_mb: Vec::new(),
+        chunked: None,
+        ordered_runs: Vec::new(),
     };
     let mixed = SchedulerDemandSnapshot {
         work: vec![unsolvable, s_cpu.clone()],
@@ -1600,6 +1649,14 @@ fn mixed_serial_tail_does_not_block_parallel_backlog_scale_up() {
         parallelism: 1,
         source: qsuite_jobs::DemandSource::Actual,
         stage: None,
+        queue_wait_secs: 0.,
+        in_flight: false,
+        host_worker_id: None,
+        batch_id: None,
+        single_host: false,
+        host_mem_mb: Vec::new(),
+        chunked: None,
+        ordered_runs: Vec::new(),
     };
     let parallel_backlog = DemandSlice {
         task_id: Some(2),
@@ -1612,6 +1669,14 @@ fn mixed_serial_tail_does_not_block_parallel_backlog_scale_up() {
         parallelism: 256,
         source: qsuite_jobs::DemandSource::Actual,
         stage: None,
+        queue_wait_secs: 0.,
+        in_flight: false,
+        host_worker_id: None,
+        batch_id: None,
+        single_host: false,
+        host_mem_mb: Vec::new(),
+        chunked: None,
+        ordered_runs: Vec::new(),
     };
     let pool = [capacity(16, 0.)];
     let candidate = capacity(16, 120.);
@@ -1661,6 +1726,14 @@ fn unsolvable_gpu_slice_does_not_block_cpu_backlog_scale_up() {
         parallelism: 1,
         source: qsuite_jobs::DemandSource::Actual,
         stage: None,
+        queue_wait_secs: 0.,
+        in_flight: false,
+        host_worker_id: None,
+        batch_id: None,
+        single_host: false,
+        host_mem_mb: Vec::new(),
+        chunked: None,
+        ordered_runs: Vec::new(),
     };
     let cpu_slice = DemandSlice {
         task_id: Some(11),
@@ -1673,6 +1746,14 @@ fn unsolvable_gpu_slice_does_not_block_cpu_backlog_scale_up() {
         parallelism: 64,
         source: qsuite_jobs::DemandSource::Actual,
         stage: None,
+        queue_wait_secs: 0.,
+        in_flight: false,
+        host_worker_id: None,
+        batch_id: None,
+        single_host: false,
+        host_mem_mb: Vec::new(),
+        chunked: None,
+        ordered_runs: Vec::new(),
     };
     let mixed = SchedulerDemandSnapshot {
         unassigned: 15000.,

@@ -566,6 +566,15 @@ impl FactorService {
         arena_id: i64,
         explicit_ids: Option<&[i64]>,
     ) -> Result<Vec<(i64, String)>> {
+        self.list_accepted_expr_seeds_in_arena_for_horizon(arena_id, explicit_ids, None)
+    }
+
+    pub fn list_accepted_expr_seeds_in_arena_for_horizon(
+        &self,
+        arena_id: i64,
+        explicit_ids: Option<&[i64]>,
+        ic_horizon: Option<u32>,
+    ) -> Result<Vec<(i64, String)>> {
         let Some(conn) = self.open_ro_if_exists()? else {
             return Ok(Vec::new());
         };
@@ -596,12 +605,16 @@ impl FactorService {
         let mut stmt = conn.prepare(
             "SELECT f.id, f.expr_toml
              FROM mining_arena_factors rf
+             INNER JOIN mining_arenas ma ON ma.id = rf.arena_id
+             INNER JOIN factor_evals e ON e.id = rf.eval_id
              INNER JOIN factors f ON f.id = rf.factor_id
-             WHERE rf.arena_id = ?1 AND rf.status = 'accepted' AND f.kind = 'expr'
+             WHERE rf.arena_id = ?1
+               AND e.ic_horizon = COALESCE(?2, ma.ic_horizon)
+               AND rf.status = 'accepted' AND f.kind = 'expr'
              ORDER BY f.id ASC",
         )?;
         let rows = stmt
-            .query_map([arena_id], |r| {
+            .query_map(params![arena_id, ic_horizon], |r| {
                 Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;

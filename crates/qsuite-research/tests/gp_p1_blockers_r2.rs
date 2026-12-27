@@ -3037,3 +3037,512 @@ fn factor_set_cross_study_no_missing_mixed_dims_matches_cold_build_bit_exact() {
     assert_eq!(all_c_built.factor_ids, vec![1]);
     assert_eq!(all_c_built.factor_ids, all_cold_built.factor_ids);
 }
+
+/// Merge regression covering:
+/// 1) Cross-version `v38 -> latest (v39)` migration + legacy pre-v39 `GpConfig` / `GpCheckpointState`
+///    resume without data loss (legacy arena defaults to `ic_horizon = 1`, legacy `price_volume`
+///    field_group parses cleanly, and resuming from gen-1 checkpoint matches bit-exact completion).
+/// 2) 5d primary admission (`ic_horizon = 5`): verifies GP `EvalGpBatch` / `EvalCandidates` /
+///    `ExactDedup` propagate `ic_horizon = 5`, isolates legacy `1d` factors in the same arena from
+///    `5d` dedup, intercepts concurrent `5d` LLM admission (`ts_mean(amount, 11)`) with bit-exact
+///    correlation parity against a direct `5d` `ExactDedup` baseline, and records `job_id` + 7
+///    style/excess metrics on `5d` rejections.
+#[test]
+fn gp_5d_arena_horizon_isolation_legacy_checkpoint_and_v38_migration_compat() {
+    let mut mkt = seed_index_market_28142();
+    let fp_cfg = FingerprintConfig {
+        sample_days: 60,
+        ..FingerprintConfig::default()
+    };
+    let pool = ComputePool::new(2);
+    let stop = AtomicBool::new(false);
+    let pause = AtomicBool::new(false);
+
+    // Part 1: Cross-version `v38 -> latest (v39)` migration + legacy config & checkpoint resume.
+    let v38_dir = tempdir().unwrap();
+    let v38_db = v38_dir.path().join("qsuite_v38.db");
+    let start_s = mkt.days[270].to_string();
+    let end_s = mkt.days.last().unwrap().to_string();
+    {
+        let mut conn = FactorService::open_at_version(&v38_db, 38).unwrap();
+        conn.execute(
+            "INSERT INTO mining_arenas(
+                market, bar_interval, fee_bps, name, description,
+                universe, benchmark, min_list_days, neutralize, exec_price,
+                start_date, end_date, max_two_sided_turnover, min_margin_bps, min_rank_autocorr_1d,
+                status, created_at, updated_at
+            ) VALUES(
+                'cn_a', '1d', 0.0, 'legacy-v38-arena', 'pre-v39 arena',
+                '000300.SH', '000300.SH', 0, 'none', 'open',
+                ?1, ?2, NULL, NULL, NULL,
+                'active', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z'
+            )",
+            rusqlite::params![start_s, end_s],
+        )
+        .unwrap();
+        let legacy_arena_row_id = conn.last_insert_rowid();
+        // Seed a legacy v38 rejection row (no ic_horizon column yet) to verify post-migration read.
+        conn.execute(
+            "INSERT INTO expr_candidates(
+                market, expr_toml, expr_hash, canonical_hash, oriented_canonical_hash,
+                source, created_at
+            ) VALUES(
+                'cn_a', '[steps]\noutput = ''close''', 'legacy_hash_v38',
+                'legacy_canon_v38', 'legacy_orient_v38', 'gp', '2026-01-01T00:00:00Z'
+            )",
+            [],
+        )
+        .unwrap();
+        let legacy_cand_id = conn.last_insert_rowid();
+        conn.execute(
+            "INSERT INTO mining_arena_rejections(
+                arena_id, candidate_id, origin, reason, summary_json, created_at
+            ) VALUES(
+                ?1, ?2, 'gp', 'quality_failed', '{\"rank_ic_mean\":0.001}', '2026-01-01T00:00:00Z'
+            )",
+            rusqlite::params![legacy_arena_row_id, legacy_cand_id],
+        )
+        .unwrap();
+        qsuite_factor_service::migrate_factor_schema(&mut conn).unwrap();
+    }
+
+    let svc_up = FactorService::open_pool_default(&v38_db).unwrap();
+    let up_arena = svc_up.get_mining_arena("legacy-v38-arena").unwrap().arena;
+    assert_eq!(up_arena.ic_horizon, 1, "upgraded v38 arena defaults to 1d");
+    let legacy_rejs = svc_up
+        .list_arena_rejections(
+            &up_arena.name,
+            &qsuite_factor_service::ArenaRejectionQuery {
+                limit: 10,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(legacy_rejs.items.len(), 1);
+    assert_eq!(legacy_rejs.items[0].expr_hash, "legacy_hash_v38");
+
+    // Verify legacy GP config JSON (using `price_volume` alias, no 5d fields) parses cleanly,
+    // pauses after gen-0 to capture a real `GpCheckpointState`, and resumes cleanly to completion.
+    let mut cfg: GpMineConfig = serde_json::from_value(serde_json::json!({
+        "space": { "field_groups": ["price_volume"] },
+        "evolution": { "generations": 2, "population_size": 10, "rng_seed": 28142, "elitism_count": 2, "tournament_size": 2, "max_accepted": 5 }
+    }))
+    .unwrap();
+    let base_cfg = base_gp_config(0.95, 5);
+    cfg.seed = base_cfg.seed;
+    cfg.quality_gate = base_cfg.quality_gate;
+    cfg.dedup_gate = base_cfg.dedup_gate;
+    cfg.window_probe = base_cfg.window_probe;
+    cfg.split = base_cfg.split;
+    let legacy_run = svc_up
+        .create_gp_mining_run(CreateGpMiningRunInput {
+            mining_arena_id: up_arena.id,
+            name: "legacy_v38_gp_run",
+            config: &cfg,
+            submitted_by: None,
+        })
+        .unwrap();
+    let legacy_arena_id = up_arena.id;
+    let legacy_run_id = legacy_run.task_id;
+    let eval_1d = build_eval(&mkt.days, mkt.index);
+    let blobs_up = svc_up.blobs_dir();
+    let legacy_ckpt_json = {
+        let pause_after_gen0 = AtomicBool::new(false);
+        let saved_ckpt = Arc::new(Mutex::new(None::<String>));
+        let saved_ckpt_c = saved_ckpt.clone();
+        let pause_ref = &pause_after_gen0;
+        let out_p = KernelSession::with_local_cache(&mut mkt.data, &pool, |session| {
+            let mut backend = RealDedupGpBackend {
+                session,
+                eval: eval_1d.clone(),
+                fp_cfg: fp_cfg.clone(),
+                override_exprs: vec!["[steps]\noutput = 'cs_rank(ts_ret(close, 5))'".into()],
+                per_candidate_warmup: false,
+                on_after_first_evo: Some(Box::new(move |_| {
+                    pause_ref.store(true, Ordering::Release);
+                })),
+                on_after_first_screen: None,
+                on_after_first_exact: None,
+                exact_error_mode: ExactErrorMode::None,
+                evo_calls: 0,
+                screen_calls: 0,
+                exact_calls: 0,
+                exact_warmups: Vec::new(),
+                seq: AtomicUsize::new(0),
+            };
+            execute_gp_run(
+                &svc_up,
+                legacy_run_id,
+                &mut backend,
+                &blobs_up,
+                None,
+                &stop,
+                &pause_after_gen0,
+                |ckpt| {
+                    *saved_ckpt_c.lock().unwrap() = Some(serde_json::to_string(ckpt).unwrap());
+                    Ok(())
+                },
+                None,
+            )
+            .unwrap()
+        });
+        assert_eq!(out_p, GpRunOutcome::Paused);
+        saved_ckpt
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("gen-1 checkpoint must be persisted")
+    };
+
+    let resumed_out = KernelSession::with_local_cache(&mut mkt.data, &pool, |session| {
+        let mut backend = RealDedupGpBackend {
+            session,
+            eval: eval_1d.clone(),
+            fp_cfg: fp_cfg.clone(),
+            override_exprs: vec!["[steps]\noutput = 'cs_rank(ts_ret(close, 5))'".into()],
+            per_candidate_warmup: false,
+            on_after_first_evo: None,
+            on_after_first_screen: None,
+            on_after_first_exact: None,
+            exact_error_mode: ExactErrorMode::None,
+            evo_calls: 0,
+            screen_calls: 0,
+            exact_calls: 0,
+            exact_warmups: Vec::new(),
+            seq: AtomicUsize::new(0),
+        };
+        execute_gp_run(
+            &svc_up,
+            legacy_run_id,
+            &mut backend,
+            &blobs_up,
+            Some(&legacy_ckpt_json),
+            &stop,
+            &pause,
+            |_| Ok(()),
+            None,
+        )
+        .unwrap()
+    });
+    assert_eq!(resumed_out, GpRunOutcome::Completed);
+    let up_detail = svc_up
+        .get_gp_mining_run_detail(legacy_run_id, Some(legacy_arena_id))
+        .unwrap();
+    assert_eq!(up_detail.generations.len(), 2);
+    assert!(
+        up_detail
+            .elites
+            .iter()
+            .any(|e| e.outcome == GpEliteOutcome::Accepted),
+        "resumed v38 checkpoint run must accept valid elite on v39"
+    );
+
+    // Part 2: 5d primary admission (`ic_horizon = 5`) with cross-horizon isolation & bit-exact parity.
+    let mut eval_5d = build_eval(&mkt.days, mkt.index);
+    eval_5d.ic_horizon = 5;
+    let cand0_close = "[steps]\noutput = 'cs_rank(ts_mean(close, 110))'";
+    let cand1_amount = "[steps]\noutput = 'cs_rank(ts_mean(amount, 10))'";
+    let llm_amount_11 = "[steps]\noutput = 'ts_mean(amount, 11)'";
+
+    // Compute bit-exact 5d baseline correlation between cand1_amount and llm_amount_11 at 250d.
+    let baseline_5d_bits = KernelSession::with_local_cache(&mut mkt.data, &pool, |session| {
+        let spec_c = FactorSpec::parse_toml(cand1_amount).unwrap();
+        let checked_c = check_factor(&spec_c).unwrap();
+        let fields = qsuite_factor::FieldSet::from_factor(&spec_c).unwrap();
+        let view = session
+            .data
+            .prepare_shared(&eval_5d.data_request(250, fields).unwrap())
+            .unwrap();
+        let scope = EvalContext(&view).panel_cache_scope(&eval_5d);
+        let ComputeResponse::DedupCompleted(out) = session
+            .execute(
+                ComputeRequest::ExactDedup(ExactDedupBatch {
+                    eval: eval_5d.clone(),
+                    fp: fp_cfg.clone(),
+                    dedup_gate: DedupGateConfig {
+                        max_abs_rank_corr: 0.0,
+                        allow_replace: false,
+                        ..Default::default()
+                    },
+                    warmup_days: 250,
+                    panel_scope: scope,
+                    candidates: vec![DedupCandidateSpec {
+                        candidate_pos: 0,
+                        expr_toml: cand1_amount.into(),
+                        expr_hash: checked_c.expr_hash,
+                        historical_suspect_ids: vec![1],
+                    }],
+                    historical_factors: vec![(1, llm_amount_11.into())],
+                    intra_round_pairs: Vec::new(),
+                }),
+                &stop,
+            )
+            .unwrap()
+        else {
+            panic!("expected DedupCompleted");
+        };
+        out.historical_conflicts_by_pos[&0][0].1.to_bits()
+    });
+
+    let dir_5d = tempdir().unwrap();
+    let svc_5d = FactorService::open_pool_default(dir_5d.path().join("qsuite_5d.db")).unwrap();
+    let blobs_5d = svc_5d.blobs_dir();
+    let arena_5d = svc_5d
+        .create_mining_arena(CreateMiningArenaInput {
+            market: "cn_a",
+            bar_interval: "1d",
+            fee_bps: 0.0,
+            name: "gp-5d-arena",
+            description: "",
+            universe: "000300.SH",
+            benchmark: "000300.SH",
+            min_list_days: 0,
+            neutralize: "none",
+            exec_price: "open",
+            start_date: &mkt.days[270].to_string(),
+            end_date: &mkt.days.last().unwrap().to_string(),
+            ic_horizon: Some(5),
+            ..Default::default()
+        })
+        .unwrap();
+
+    // Seed a 1d legacy accepted factor identical to cand0_close (using ic_horizon=1 eval,
+    // bypassing arena horizon check via raw save_mined_factor_for_horizon) -> MUST NOT block
+    // cand0_close on the 5d arena!
+    {
+        let spec = FactorSpec::parse_toml(cand0_close).unwrap();
+        let checked = check_factor(&spec).unwrap();
+        let fields = qsuite_factor::FieldSet::from_factor(&spec).unwrap();
+        let view = mkt
+            .data
+            .prepare_shared(&eval_1d.data_request(110, fields).unwrap())
+            .unwrap();
+        let ctx = EvalContext(&view);
+        let (report, signal) = ctx.evaluate_with_signal(&spec, &eval_1d).unwrap();
+        let (_, fp) = ctx
+            .dedup_panel_and_fingerprint(&signal, checked.warmup_days, &eval_1d, &fp_cfg)
+            .unwrap();
+        let sha = FactorService::prepare_fingerprint_blob_in(&blobs_5d, &fp).unwrap();
+        let neut = fp.neutralize.to_string();
+        let prepared_fp = PreparedRawFingerprint {
+            factor_id: 0,
+            fp_config_hash: fp.fp_config_hash.as_str(),
+            data_latest_date: &fp.data_latest_date.to_string(),
+            start_date: &fp.start_date.to_string(),
+            end_date: &fp.end_date.to_string(),
+            universe: &fp.universe,
+            neutralize: neut.as_str(),
+            sample_days: fp.sample_days,
+            security_count: fp.security_count,
+            coverage_ratio: fp.coverage_ratio,
+            blob_sha256: &sha,
+        };
+        svc_5d
+            .write_tx(|tx| {
+                FactorService::save_mined_factor_with_horizon_check_in(
+                    tx,
+                    SaveMinedFactorCmd {
+                        arena_id: arena_5d.id,
+                        job_id: None,
+                        factor: CreateFactorCmd {
+                            market: MarketDomain::CnA,
+                            name: Some("legacy_1d_close_110"),
+                            description: None,
+                            definition: FactorDefinition::Expr {
+                                checked: &checked,
+                                parents: &[],
+                            },
+                            origin: FactorCreateOrigin::Mined {
+                                source: MinedFactorSource::Llm,
+                                source_model: Some("test-llm"),
+                                arena_id: arena_5d.id,
+                            },
+                            on_duplicate: DuplicatePolicy::ReuseOriented,
+                        },
+                        eval: EvalReportPayload::CrossSectional(&report),
+                        fingerprint: Some(&prepared_fp),
+                        status: MiningArenaFactorStatus::Accepted,
+                        status_note: None,
+                    },
+                    false,
+                )?;
+                Ok(())
+            })
+            .unwrap();
+    }
+    assert!(
+        svc_5d
+            .accepted_factor_ids_in_arena_for_horizon(arena_5d.id, Some(5))
+            .unwrap()
+            .is_empty(),
+        "1d legacy factor must be invisible to 5d arena horizon queries"
+    );
+
+    let mut cfg_5d = base_gp_config(0.97, 5);
+    cfg_5d.quality_gate.auto_flip_sign = false;
+    let run_5d = svc_5d
+        .create_gp_mining_run(CreateGpMiningRunInput {
+            mining_arena_id: arena_5d.id,
+            name: "gp_5d_concurrent_dedup",
+            config: &cfg_5d,
+            submitted_by: None,
+        })
+        .unwrap();
+
+    let llm_5d_id = Arc::new(Mutex::new(None::<i64>));
+    let llm_5d_hook = llm_5d_id.clone();
+    let seen_horizons = Arc::new(Mutex::new(Vec::<usize>::new()));
+    let seen_horizons_c = seen_horizons.clone();
+
+    struct HorizonSpyBackend<'a, 'b> {
+        inner: RealDedupGpBackend<'a, 'b>,
+        seen_horizons: Arc<Mutex<Vec<usize>>>,
+    }
+    impl KernelBackend for HorizonSpyBackend<'_, '_> {
+        fn execute_request(
+            &mut self,
+            req: ComputeRequest,
+            stop: &AtomicBool,
+        ) -> Result<ComputeResponse, ProtoError> {
+            match &req {
+                ComputeRequest::EvalGpBatch(b) => {
+                    self.seen_horizons.lock().unwrap().push(b.eval.ic_horizon);
+                }
+                ComputeRequest::EvalCandidates(b) => {
+                    self.seen_horizons.lock().unwrap().push(b.eval.ic_horizon);
+                }
+                ComputeRequest::ExactDedup(b) => {
+                    self.seen_horizons.lock().unwrap().push(b.eval.ic_horizon);
+                }
+                _ => {}
+            }
+            self.inner.execute_request(req, stop)
+        }
+    }
+
+    let out_5d = KernelSession::with_local_cache(&mut mkt.data, &pool, |session| {
+        let mut backend = HorizonSpyBackend {
+            inner: RealDedupGpBackend {
+                session,
+                eval: eval_5d.clone(),
+                fp_cfg: fp_cfg.clone(),
+                override_exprs: vec![cand0_close.into(), cand1_amount.into()],
+                per_candidate_warmup: false,
+                on_after_first_evo: None,
+                on_after_first_screen: Some(Box::new(|data: &mut DataEngine| {
+                    let (fid, cols) = accept_real_llm_factor(
+                        &svc_5d,
+                        arena_5d.id,
+                        &blobs_5d,
+                        data,
+                        &eval_5d,
+                        &fp_cfg,
+                        "concurrent_5d_llm_amount_11",
+                        llm_amount_11,
+                        250,
+                    );
+                    assert_eq!(cols, 36);
+                    *llm_5d_hook.lock().unwrap() = Some(fid);
+                })),
+                on_after_first_exact: None,
+                exact_error_mode: ExactErrorMode::None,
+                evo_calls: 0,
+                screen_calls: 0,
+                exact_calls: 0,
+                exact_warmups: Vec::new(),
+                seq: AtomicUsize::new(0),
+            },
+            seen_horizons: seen_horizons_c,
+        };
+        execute_gp_run(
+            &svc_5d,
+            run_5d.task_id,
+            &mut backend,
+            &blobs_5d,
+            None,
+            &stop,
+            &pause,
+            |_| Ok(()),
+            None,
+        )
+        .unwrap()
+    });
+    assert_eq!(out_5d, GpRunOutcome::Completed);
+
+    let horizons = seen_horizons.lock().unwrap();
+    assert!(!horizons.is_empty() && horizons.iter().all(|&h| h == 5));
+    let llm_fid = llm_5d_id.lock().unwrap().unwrap();
+    let detail_5d = svc_5d
+        .get_gp_mining_run_detail(run_5d.task_id, Some(arena_5d.id))
+        .unwrap();
+    let e0 = detail_5d
+        .elites
+        .iter()
+        .find(|e| e.elite_index == 0)
+        .unwrap();
+    let e1 = detail_5d
+        .elites
+        .iter()
+        .find(|e| e.elite_index == 1)
+        .unwrap();
+    assert_eq!(
+        e0.outcome,
+        GpEliteOutcome::Accepted,
+        "1d legacy factor must NOT block 5d GP elite 0"
+    );
+    assert_eq!(
+        e1.outcome,
+        GpEliteOutcome::Gate2Dup,
+        "5d concurrent LLM amount_11 must block 5d GP elite 1"
+    );
+    let diag1: serde_json::Value = serde_json::from_str(&e1.diagnostic_json).unwrap();
+    assert_eq!(
+        diag1["historical_conflict"]["factor_id"].as_i64(),
+        Some(llm_fid)
+    );
+    assert_eq!(
+        diag1["historical_conflict"]["abs_corr"]
+            .as_f64()
+            .unwrap()
+            .to_bits(),
+        baseline_5d_bits,
+        "5d concurrent Gate2Dup correlation must match direct 5d ExactDedup baseline bit-for-bit"
+    );
+    // Verify 5d GP rejection summary_json includes all 7 style/excess metrics + job_id attribution.
+    let rejs_5d = svc_5d
+        .list_arena_rejections(
+            &arena_5d.name,
+            &qsuite_factor_service::ArenaRejectionQuery {
+                limit: 50,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let rej_item = rejs_5d
+        .items
+        .iter()
+        .find(|r| r.job_id == Some(run_5d.task_id))
+        .expect("5d GP rejection with job_id");
+    let summary: serde_json::Value = serde_json::from_str(&rej_item.summary_json).unwrap();
+    for k in [
+        "corr_vol",
+        "corr_size",
+        "corr_liq",
+        "ir",
+        "margin_bps",
+        "two_sided_turnover",
+        "top5_ann_excess_5d",
+    ] {
+        assert!(
+            summary.get(k).is_some(),
+            "missing {k} in 5d GP rejection: {summary}"
+        );
+    }
+    assert_eq!(
+        svc_5d
+            .accepted_factor_ids_in_arena_for_horizon(arena_5d.id, Some(5))
+            .unwrap()
+            .len(),
+        2
+    );
+}

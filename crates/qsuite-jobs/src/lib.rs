@@ -32,7 +32,7 @@ pub use manager::{
     ListLlmMiningProposalsQuery, LlmMiningProposalRecord, LlmMiningProposalStatus,
     LlmProposalJobProgress, LogChunk, LogDiagnostics, MAX_TOP_DD, MarketStatsExportRecord,
     PeriodAttribution, ProviderKeyStatus, PublicLlmModelOption, PublicLlmReferenceRates,
-    RejectBucket, RejectLlmMiningProposalInput, RejectReport, RiskSummaryEntry,
+    RawIcHorizon, RejectBucket, RejectLlmMiningProposalInput, RejectReport, RiskSummaryEntry,
     ScoreExportChunkRead, ServiceStatus, SiteSettings, SiteSettingsValues, StartGpRun, StartGruRun,
     StudyDataBounds, SubmitFactorCorr, SubmitFactorEval, SubmitFactorScoreExport,
     SubmitMarketStatsExport, SystemAlertDto, SystemAlertPageDto, TaskAction, TaskActor,

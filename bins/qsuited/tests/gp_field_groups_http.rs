@@ -135,6 +135,18 @@ async fn gp_field_groups_accept_canonical_and_legacy_names_reject_unsupported_wi
             );
         }
         assert!(gp["field_group_mapping"].as_array().unwrap().len() >= 7);
+        // Merge conflict verification: `mining_arenas` 5d admission capabilities must coexist
+        // alongside `gp_mining` on GET /api/capabilities for all roles.
+        let ma = &caps["mining_arenas"];
+        assert_eq!(ma["supported_ic_horizons"], json!([1, 5]));
+        assert_eq!(ma["default_ic_horizon"], json!(1));
+        assert!(
+            ma["admission_gate_fields"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("ic_horizon")),
+            "missing ic_horizon in mining_arenas capabilities: {ma}"
+        );
     }
 
     // 2. Canonical names (including fundamental, ohlcv, flow_margin, cap_valuation, event)
@@ -266,4 +278,69 @@ async fn gp_field_groups_accept_canonical_and_legacy_names_reject_unsupported_wi
         "financial_report"
     );
     assert!("benchmark".parse::<GpFieldGroup>().is_err());
+
+    // 5. 5d primary admission inheritance + RBAC guard on canonical GP submission:
+    //    Creating a 5d arena with explicit min_rank_ic / min_rank_ic_ann_ir floors and submitting
+    //    a GP run with canonical `field_groups` must inherit 5d period scaling (40) & floors,
+    //    while ReadOnly remains blocked with 403 Forbidden.
+    manager
+        .factor_service()
+        .create_mining_arena(CreateMiningArenaInput {
+            market: "cn_a",
+            bar_interval: "1d",
+            fee_bps: 0.0,
+            name: "gp_fg_arena_5d",
+            description: "",
+            universe: "all-stock",
+            benchmark: "000300.SH",
+            min_list_days: 60,
+            neutralize: "sector",
+            exec_price: "open",
+            start_date: "2022-01-01",
+            end_date: "2023-12-31",
+            ic_horizon: Some(5),
+            min_rank_ic: Some(0.03),
+            min_rank_ic_ann_ir: Some(1.5),
+            ..Default::default()
+        })
+        .unwrap();
+
+    let (st_ro, _, _) = send(
+        &router,
+        Method::POST,
+        "/api/mining-arenas/gp_fg_arena_5d/gp-runs",
+        "readonly-token",
+        Some(json!({
+            "name": "gp-5d-readonly-denied",
+            "config": { "space": { "field_groups": ["ohlcv", "fundamental"] } }
+        })),
+    )
+    .await;
+    assert_eq!(st_ro, StatusCode::FORBIDDEN);
+
+    let (st_5d, raw_5d, created_5d) = send(
+        &router,
+        Method::POST,
+        "/api/mining-arenas/gp_fg_arena_5d/gp-runs",
+        "research-token",
+        Some(json!({
+            "name": "gp-5d-canonical",
+            "config": {
+                "space": {
+                    "field_groups": ["ohlcv", "fundamental"]
+                }
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st_5d, StatusCode::ACCEPTED, "{raw_5d}");
+    let cfg_5d: GpMineConfig =
+        serde_json::from_str(created_5d["config_json"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        cfg_5d.space.field_groups,
+        vec![GpFieldGroup::PriceVolume, GpFieldGroup::FinancialReport]
+    );
+    assert_eq!(cfg_5d.quality_gate.min_ic_periods, 40);
+    assert!((cfg_5d.quality_gate.min_rank_ic_mean - 0.03).abs() < 1e-12);
+    assert!((cfg_5d.quality_gate.min_rank_ic_ann_ir - 1.5).abs() < 1e-12);
 }
