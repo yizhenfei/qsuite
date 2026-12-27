@@ -481,3 +481,323 @@ fn dry_run_and_submit_align_on_scaled_duplicate_and_invalid_tags() {
         Err(FactorServiceError::Conflict(_))
     ));
 }
+
+#[test]
+fn fixed_weights_validated_inputs_crypto_cycle_and_error_branches() {
+    let fx = Fixture::new("fw-errors");
+    let store = &fx.store;
+    let study = setup_study(store);
+    let e1 = create_expr_with_wm(store, study.id, "e1", "close / open - 1", None);
+    let e2 = create_expr_with_wm(store, study.id, "e2", "(high - low) / close", None);
+    let e3 = create_expr_with_wm(store, study.id, "e3", "(close - low) / close", None);
+    let fs = store
+        .create_study_factor_set(
+            Some(&study.id.to_string()),
+            &CreateStudyFactorSetInput {
+                name: "s1".into(),
+                description: None,
+                tags: vec![],
+                source_kind: FactorSetSourceKind::Manual,
+                source_model_id: None,
+                spec: FactorSetFilterSpec::default(),
+                factor_ids: Some(vec![e1.id, e2.id]),
+            },
+        )
+        .unwrap();
+
+    let fw_cfg = CombineConfig {
+        preprocess: FeaturePreprocess::CsZscore,
+        linear: Some(LinearTrainParams {
+            method: LinearMethod::FixedWeights,
+            weights: Some(BTreeMap::from([(e1.id, 0.6), (e2.id, 0.4)])),
+            missing_policy: MissingLegPolicy::Renormalize,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+
+    // 1. factor_set_id disallowed with fixed_weights.
+    let err_fs = store.dry_run_study_combine(
+        Some(&study.id.to_string()),
+        &CreateStudyCombineRunInput {
+            target_name: Some("fw_fs".into()),
+            description: None,
+            tags: vec![],
+            base_factor_id: None,
+            factor_set_id: Some(fs.set.id),
+            input_factor_ids: None,
+            combine_config: fw_cfg.clone(),
+        },
+    );
+    assert!(matches!(err_fs, Err(FactorServiceError::InvalidInput(_))));
+
+    // 2. Duplicate input_factor_ids rejected.
+    let err_dup = store.dry_run_study_combine(
+        Some(&study.id.to_string()),
+        &CreateStudyCombineRunInput {
+            target_name: Some("fw_dup_in".into()),
+            description: None,
+            tags: vec![],
+            base_factor_id: None,
+            factor_set_id: None,
+            input_factor_ids: Some(vec![e1.id, e1.id]),
+            combine_config: fw_cfg.clone(),
+        },
+    );
+    assert!(matches!(err_dup, Err(FactorServiceError::InvalidInput(_))));
+
+    // 3. Mismatched input_factor_ids vs weights keys rejected.
+    let err_mismatch = store.dry_run_study_combine(
+        Some(&study.id.to_string()),
+        &CreateStudyCombineRunInput {
+            target_name: Some("fw_mismatch".into()),
+            description: None,
+            tags: vec![],
+            base_factor_id: None,
+            factor_set_id: None,
+            input_factor_ids: Some(vec![e1.id, e3.id]),
+            combine_config: fw_cfg.clone(),
+        },
+    );
+    assert!(matches!(
+        err_mismatch,
+        Err(FactorServiceError::InvalidInput(_))
+    ));
+
+    // 4. Factor not in study rejected.
+    let err_missing = store.dry_run_study_combine(
+        Some(&study.id.to_string()),
+        &CreateStudyCombineRunInput {
+            target_name: Some("fw_missing".into()),
+            description: None,
+            tags: vec![],
+            base_factor_id: None,
+            factor_set_id: None,
+            input_factor_ids: None,
+            combine_config: CombineConfig {
+                preprocess: FeaturePreprocess::CsZscore,
+                linear: Some(LinearTrainParams {
+                    method: LinearMethod::FixedWeights,
+                    weights: Some(BTreeMap::from([(e1.id, 0.5), (999_999, 0.5)])),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        },
+    );
+    assert!(matches!(
+        err_missing,
+        Err(FactorServiceError::InvalidInput(_))
+    ));
+
+    // 5. Crypto market rejects fixed_weights on both dry_run and create.
+    let crypto_segs = [StudySegmentInput {
+        name: "train".into(),
+        start_date: "2024-01-01".into(),
+        end_date: Some("2024-06-30".into()),
+    }];
+    let crypto_phases = [
+        StudyPhaseBinding {
+            phase_kind: PhaseKind::FactorScreening,
+            segment_seq: 1,
+        },
+        StudyPhaseBinding {
+            phase_kind: PhaseKind::FactorCombine,
+            segment_seq: 1,
+        },
+    ];
+    let crypto_study = store
+        .create_study(CreateStudyInput {
+            name: "crypto-fw-blocked",
+            market: "crypto",
+            bar_interval: "1h",
+            description: "",
+            universe: "BTCUSDT-PERP.BINANCE",
+            benchmark: "BTCUSDT.BINANCE",
+            min_list_days: 0,
+            neutralize: "none",
+            exec_price: "open",
+            fee_bps: 5.0,
+            segments: &crypto_segs,
+            phases: &crypto_phases,
+            set_default: false,
+            ignore_discovery_watermark: false,
+            holdout_policy: Default::default(),
+        })
+        .unwrap();
+    let crypto_req = CreateStudyCombineRunInput {
+        target_name: Some("fw_crypto".into()),
+        description: None,
+        tags: vec![],
+        base_factor_id: None,
+        factor_set_id: None,
+        input_factor_ids: None,
+        combine_config: fw_cfg.clone(),
+    };
+    assert!(matches!(
+        store.dry_run_study_combine(Some(&crypto_study.id.to_string()), &crypto_req),
+        Err(FactorServiceError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        store.create_study_combine_run(Some(&crypto_study.id.to_string()), &crypto_req),
+        Err(FactorServiceError::InvalidInput(_))
+    ));
+
+    // 6. Non-existent parent rejected by create_lgbm_factor_in_study;
+    //    cycle injected into factor_combine_specs rejected by meta_combine_depth_in & load_factor_source_spec!
+    let make_meta = |hash: &str, name: &str, p1: i64, p2: i64, cfg: CombineConfig| {
+        let report = CombineReport {
+            combo_hash: hash.into(),
+            factors: vec![
+                CombineFactorMeta {
+                    id: Some(p1),
+                    name: "p1".into(),
+                    expr_hash: "h1".into(),
+                    warmup_days: 0,
+                },
+                CombineFactorMeta {
+                    id: Some(p2),
+                    name: "p2".into(),
+                    expr_hash: "h2".into(),
+                    warmup_days: 0,
+                },
+            ],
+            extra_factors: vec![],
+            combine_config: cfg,
+            eval: make_eval_report(hash, &format!("ev_{name}"), 15.0),
+            folds: vec![FoldSummary {
+                fold_index: 0,
+                train_start: "2020-01-02".parse().unwrap(),
+                train_end: "2020-01-02".parse().unwrap(),
+                valid_start: None,
+                valid_end: None,
+                pred_start: "2020-01-02".parse().unwrap(),
+                pred_end: "2020-06-30".parse().unwrap(),
+                train_samples: 0,
+                valid_samples: 0,
+                pred_samples: 10,
+                pool: None,
+                iterations_run: 1,
+                best_iteration: 1,
+                best_valid_loss: None,
+                neutralize_fallbacks: 0,
+                member_best_iterations: vec![],
+                selected_alpha: None,
+                active_features: Some(2),
+                slice_seq: None,
+            }],
+            fold_models: vec![],
+            feature_importance: vec![],
+            oos_predicted_cells: 10,
+        };
+        let snaps = vec![
+            LgbmInputFactorSnapshot {
+                id: Some(p1),
+                name: "p1".into(),
+                expr_hash: "h1".into(),
+                warmup_days: 0,
+                expr_toml: String::new(),
+            },
+            LgbmInputFactorSnapshot {
+                id: Some(p2),
+                name: "p2".into(),
+                expr_hash: "h2".into(),
+                warmup_days: 0,
+                expr_toml: e2.expr_toml.clone().unwrap(),
+            },
+        ];
+        (report, snaps)
+    };
+    let (bad_rep, bad_snaps) = make_meta(&"d".repeat(64), "bad_p", 888_888, e2.id, fw_cfg.clone());
+    assert!(matches!(
+        store.create_lgbm_factor_in_study(
+            study.id,
+            CreateLgbmFactorInput {
+                name: Some("bad_parent_meta"),
+                description: None,
+                base_factor_id: None,
+                factor_set_id: None,
+                parent_ids: &[888_888, e2.id],
+                train_min_list_days: 0,
+                input_factors: &bad_snaps,
+                extra_factors: &[],
+                model_blob_sha256: &"3".repeat(64),
+                report: &bad_rep,
+            },
+        ),
+        Err(FactorServiceError::InvalidInput(_))
+    ));
+
+    // Register valid meta m1(e1, e2), then corrupt its input_factors_json to self-reference m1
+    // to exercise circular dependency guards in both meta_combine_depth_in and load_factor_source_spec!
+    let (m1_rep, m1_snaps) = make_meta(&"e".repeat(64), "m1", e1.id, e2.id, fw_cfg.clone());
+    let (m1, _) = store
+        .create_lgbm_factor_in_study(
+            study.id,
+            CreateLgbmFactorInput {
+                name: Some("m1_cycle"),
+                description: None,
+                base_factor_id: None,
+                factor_set_id: None,
+                parent_ids: &[e1.id, e2.id],
+                train_min_list_days: 0,
+                input_factors: &m1_snaps,
+                extra_factors: &[],
+                model_blob_sha256: &"4".repeat(64),
+                report: &m1_rep,
+            },
+        )
+        .unwrap();
+    let self_cycle_json = serde_json::to_string(&vec![
+        LgbmInputFactorSnapshot {
+            id: Some(m1.id),
+            name: "m1_cycle".into(),
+            expr_hash: m1.expr_hash.clone(),
+            warmup_days: 0,
+            expr_toml: String::new(),
+        },
+        LgbmInputFactorSnapshot {
+            id: Some(e2.id),
+            name: "e2".into(),
+            expr_hash: e2.expr_hash.clone(),
+            warmup_days: 0,
+            expr_toml: e2.expr_toml.clone().unwrap(),
+        },
+    ])
+    .unwrap();
+    rusqlite::Connection::open(fx.dir.join("factors.db"))
+        .unwrap()
+        .execute(
+            "UPDATE factor_combine_specs SET input_factors_json = ?1 WHERE factor_id = ?2",
+            rusqlite::params![self_cycle_json, m1.id],
+        )
+        .unwrap();
+    assert!(matches!(
+        store.dry_run_study_combine(
+            Some(&study.id.to_string()),
+            &CreateStudyCombineRunInput {
+                target_name: Some("over_cycle".into()),
+                description: None,
+                tags: vec![],
+                base_factor_id: None,
+                factor_set_id: None,
+                input_factor_ids: None,
+                combine_config: CombineConfig {
+                    preprocess: FeaturePreprocess::CsZscore,
+                    linear: Some(LinearTrainParams {
+                        method: LinearMethod::FixedWeights,
+                        weights: Some(BTreeMap::from([(m1.id, 0.5), (e3.id, 0.5)])),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            },
+        ),
+        Err(FactorServiceError::InvalidInput(_))
+    ));
+    assert!(
+        store
+            .get_factor_source_spec_for_study_segment(m1.id, study.id, 1)
+            .is_err()
+    );
+}

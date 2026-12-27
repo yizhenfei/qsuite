@@ -1310,6 +1310,16 @@ mod tests {
                     factor_id: 2,
                     expr_toml: "[steps]\noutput = '(high - low) / close'".into(),
                 },
+                FactorSourceSpec::Gru {
+                    factor_id: 3,
+                    spec_hash: "gru_spec".into(),
+                    train_universe: qsuite_eval::UniverseSpec::AllStock,
+                    train_benchmark: "000300.SH".parse().unwrap(),
+                    train_min_list_days: 0,
+                    gru_config: Default::default(),
+                    extra_factors: vec![],
+                    model_blob_sha256: BlobSha256::new("c".repeat(64)).unwrap(),
+                },
             ],
             model_blob_sha256: BlobSha256::new("f".repeat(64)).unwrap(),
         };

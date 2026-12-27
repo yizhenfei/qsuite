@@ -18,7 +18,7 @@ use qsuite_store::DataStore;
 use qsuite_worker_proto::KernelSession;
 use std::collections::BTreeMap;
 
-fn seed_market(dir: &std::path::Path) -> (DataStore, Vec<TradeDate>) {
+fn seed_market_with_stocks(dir: &std::path::Path, stock_count: u32) -> (DataStore, Vec<TradeDate>) {
     let store = DataStore::new(dir);
     let first = TradeDate::from_ymd(2020, 1, 2).unwrap().days_since_epoch();
     let dates: Vec<_> = (0..120)
@@ -36,7 +36,7 @@ fn seed_market(dir: &std::path::Path) -> (DataStore, Vec<TradeDate>) {
         .collect();
     let mut bars = BTreeMap::<_, Vec<_>>::new();
     let mut members = Vec::new();
-    for col in 0..8u32 {
+    for col in 0..stock_count {
         let id: SecurityId = format!("6000{col:02}.SH").parse().unwrap();
         securities.push(SecurityInfo::stock(id, Board::Main, "S", dates[0], None).unwrap());
         members.push(IndexConstituent::new(index, id, dates[0], None).unwrap());
@@ -79,7 +79,7 @@ fn run_unaccepted_ancestors_case(accept_base: bool, accept_mid: bool) -> usize {
     let market_dir = dir.path().join("market");
     let blobs_dir = dir.path().join("blobs");
     std::fs::create_dir_all(&blobs_dir).unwrap();
-    let (data_store, dates) = seed_market(&market_dir);
+    let (data_store, dates) = seed_market_with_stocks(&market_dir, 12);
     let mut engine = DataEngine::new(data_store);
     let store = FactorService::open_pool_default(dir.path().join("factors.db")).unwrap();
     let pool = ComputePool::new(2);
@@ -337,4 +337,276 @@ fn rolling_continuation_continues_unaccepted_ancestors_base_mid_top() {
     assert_eq!(run_unaccepted_ancestors_case(false, true), 2);
     // 3) Mid unaccepted, base + top accepted
     assert_eq!(run_unaccepted_ancestors_case(true, false), 2);
+}
+
+#[test]
+fn rolling_continuation_continues_unaccepted_gru_leg_in_meta_combine() {
+    use qsuite_factor_service::{
+        CreateGruFactorInput, CreateStudyFactorSetInput, FactorSetFilterSpec, FactorSetSourceKind,
+        FactorSource, GruExtraFactorSnapshot,
+    };
+    use qsuite_factor_types::gru::{BuiltinFeatureSet, DevicePreference, GruTrainConfig};
+    use qsuite_storage::blobs::put_blob;
+    use qsuite_worker_proto::{
+        ComputeRequest, ComputeResponse, KernelBackend, RunGruTrainRequest, WireCombineInputFactor,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let market_dir = dir.path().join("market");
+    let blobs_dir = dir.path().join("blobs");
+    std::fs::create_dir_all(&blobs_dir).unwrap();
+    let (data_store, dates) = seed_market_with_stocks(&market_dir, 12);
+    let mut engine = DataEngine::new(data_store);
+    let store = FactorService::open_pool_default(dir.path().join("factors.db")).unwrap();
+    let pool = ComputePool::new(2);
+
+    let segs = [
+        StudySegmentInput {
+            name: "seg1".into(),
+            start_date: dates[15].to_string(),
+            end_date: Some(dates[65].to_string()),
+        },
+        StudySegmentInput {
+            name: "seg2".into(),
+            start_date: dates[66].to_string(),
+            end_date: Some(dates[105].to_string()),
+        },
+    ];
+    let phases = [
+        StudyPhaseBinding {
+            phase_kind: PhaseKind::FactorScreening,
+            segment_seq: 1,
+        },
+        StudyPhaseBinding {
+            phase_kind: PhaseKind::FactorCombine,
+            segment_seq: 1,
+        },
+        StudyPhaseBinding {
+            phase_kind: PhaseKind::HoldoutAudit,
+            segment_seq: 2,
+        },
+    ];
+    let study = store
+        .create_study(CreateStudyInput {
+            name: "cont-gru-meta",
+            market: "cn_a",
+            bar_interval: "1d",
+            description: "",
+            universe: "all-stock",
+            benchmark: "000300.SH",
+            min_list_days: 0,
+            neutralize: "none",
+            exec_price: "open",
+            fee_bps: 0.0,
+            segments: &segs,
+            phases: &phases,
+            set_default: true,
+            ignore_discovery_watermark: false,
+            holdout_policy: HoldoutCombinePolicy::RollingContinuation,
+        })
+        .unwrap();
+
+    let mut seg1_eval = EvalConfig::new(dates[15]);
+    seg1_eval.end = Some(dates[65]);
+    seg1_eval.universe = UniverseSpec::AllStock;
+    seg1_eval.benchmark = Some("000300.SH".parse().unwrap());
+    seg1_eval.min_list_days = 0;
+    seg1_eval.neutralize = Some(NeutralizeMode::None);
+
+    let mut fids = Vec::new();
+    let mut frecs = Vec::new();
+    for (name, expr) in [
+        ("g_e1", "close / open - 1"),
+        ("g_e2", "(high - low) / close"),
+    ] {
+        let toml = format!("[steps]\noutput = '{expr}'");
+        let checked = qsuite_factor::compile_expr(MarketDomain::CnA, &toml).unwrap();
+        let f = match store
+            .create_factor(CreateFactorCmd {
+                market: MarketDomain::CnA,
+                name: Some(name),
+                description: None,
+                definition: FactorDefinition::Expr {
+                    checked: &checked,
+                    parents: &[],
+                },
+                origin: FactorCreateOrigin::Manual { watermark: None },
+                on_duplicate: DuplicatePolicy::RejectExisting,
+            })
+            .unwrap()
+        {
+            CreateFactorOutcome::Created { factor }
+            | CreateFactorOutcome::ReusedExisting { factor, .. } => factor,
+        };
+        store
+            .attach_factor_to_study(study.id, f.id, StudyFactorOrigin::Manual)
+            .unwrap();
+        let spec = qsuite_factor::FactorSpec::parse_toml(&toml).unwrap();
+        let ctx = EvalContext::prepare(
+            &mut engine,
+            &seg1_eval,
+            checked.warmup_days,
+            qsuite_factor::FieldSet::from_checked(&checked),
+        )
+        .unwrap();
+        let report = ctx.evaluate(&spec, &seg1_eval).unwrap();
+        store
+            .save_factor_eval_in_study(study.id, Some(1), &f.id.to_string(), &report)
+            .unwrap();
+        fids.push(f.id);
+        frecs.push(f);
+    }
+
+    let fs = store
+        .create_study_factor_set(
+            Some(&study.id.to_string()),
+            &CreateStudyFactorSetInput {
+                name: "gru-fs".into(),
+                description: None,
+                tags: vec![],
+                source_kind: FactorSetSourceKind::Manual,
+                source_model_id: None,
+                spec: FactorSetFilterSpec::default(),
+                factor_ids: Some(vec![fids[0]]),
+            },
+        )
+        .unwrap();
+
+    // Train tiny 1-epoch CPU GRU on segment 1.
+    let mut gru_cfg = GruTrainConfig {
+        feature_set: BuiltinFeatureSet::None,
+        seq_len: 2,
+        train_window: 10,
+        valid_window: 0,
+        retrain_every: 20,
+        embargo_days: Some(2),
+        label_horizon: 1,
+        min_valid_steps_ratio: 0.5,
+        ..Default::default()
+    };
+    gru_cfg.gru.hidden_size = 4;
+    gru_cfg.gru.num_layers = 1;
+    gru_cfg.gru.epochs = 1;
+    gru_cfg.gru.days_per_batch = 3;
+    gru_cfg.gru.seeds = vec![42];
+    gru_cfg.gru.device = DevicePreference::Cpu;
+
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    let gru_out = KernelSession::with_local_cache_and_lgbm(&mut engine, &pool, None, |backend| {
+        let req = ComputeRequest::RunGruTrain(RunGruTrainRequest {
+            eval: seg1_eval.clone(),
+            gru_config: gru_cfg.clone(),
+            extra_factors: vec![WireCombineInputFactor {
+                id: Some(frecs[0].id),
+                name: "g_e1".into(),
+                expr_toml: frecs[0].expr_toml.clone().unwrap(),
+            }],
+            device_preference: DevicePreference::Cpu,
+            fingerprint: None,
+            factor_set_slices: vec![],
+            fold_index_offset: 0,
+        });
+        let ComputeResponse::RunGruTrain(out) = backend.execute_request(req, &stop).unwrap() else {
+            panic!("expected RunGruTrain");
+        };
+        Ok::<_, qsuite_worker_proto::ProtoError>(*out)
+    })
+    .unwrap();
+    let gru_sha = put_blob(
+        &blobs_dir,
+        gru_out.model_blob.bytes(&gru_out.blobs).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(gru_sha, gru_out.model_sha256);
+
+    let (gru_rec, _) = store
+        .create_gru_factor(CreateGruFactorInput {
+            name: Some("gru_leg"),
+            description: None,
+            status: FactorStatus::Evaluated,
+            source: FactorSource::Combine,
+            mining_arena_id: None,
+            job_id: None,
+            study_id: Some(study.id),
+            segment_seq: Some(1),
+            model_blob_sha256: &gru_sha,
+            factor_set_id: Some(fs.set.id),
+            gru_config: &gru_cfg,
+            extra_factors: &[GruExtraFactorSnapshot {
+                id: Some(frecs[0].id),
+                name: "g_e1".into(),
+                expr_hash: frecs[0].expr_hash.clone(),
+                warmup_days: 0,
+                expr_toml: frecs[0].expr_toml.clone().unwrap(),
+            }],
+            folds: &gru_out.folds,
+            oos_predicted_cells: gru_out.oos_predicted_cells,
+            report: &gru_out.report,
+            fingerprint: None,
+        })
+        .unwrap();
+
+    // Build fixed_weights meta-combine over (unaccepted GRU leg + expr leg) on segment 1.
+    let meta_run = store
+        .create_study_combine_run(
+            Some(&study.id.to_string()),
+            &CreateStudyCombineRunInput {
+                target_name: Some("fw_over_gru".into()),
+                description: None,
+                tags: vec![],
+                base_factor_id: None,
+                factor_set_id: None,
+                input_factor_ids: None,
+                combine_config: CombineConfig {
+                    preprocess: FeaturePreprocess::CsZscore,
+                    linear: Some(LinearTrainParams {
+                        method: LinearMethod::FixedWeights,
+                        weights: Some(BTreeMap::from([(gru_rec.id, 0.6), (fids[1], 0.4)])),
+                        missing_policy: MissingLegPolicy::Renormalize,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            },
+        )
+        .unwrap();
+    store.mark_study_combine_run_running(meta_run.id).unwrap();
+    let meta_done = KernelSession::with_local_cache_and_lgbm(&mut engine, &pool, None, |backend| {
+        store.execute_study_combine_run_with_backend(meta_run.id, backend, &blobs_dir, None)
+    })
+    .unwrap();
+    let meta_id = meta_done.result_factor_id.unwrap();
+
+    // Accept ONLY meta_id (leave gru_rec unaccepted!), advance to segment 2, run SegmentEval!
+    let target = meta_id.to_string();
+    store
+        .update_factor_in_study(
+            study.id,
+            UpdateFactorInput {
+                target: &target,
+                status: Some(FactorStatus::Accepted),
+                name: None,
+                description: None,
+                status_note: None,
+            },
+        )
+        .unwrap();
+    store.advance_study(&study.id.to_string()).unwrap();
+    let evaluated = KernelSession::with_local_cache_and_lgbm(&mut engine, &pool, None, |backend| {
+        store.evaluate_accepted_lgbm_on_segment_with_backend(study.id, 2, backend, &blobs_dir, None)
+    })
+    .unwrap();
+    assert_eq!(evaluated, 1);
+    assert!(
+        store
+            .get_segment_gru_model(gru_rec.id, study.id, 2)
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        store
+            .get_segment_combine_model(meta_id, study.id, 2)
+            .unwrap()
+            .is_some()
+    );
 }

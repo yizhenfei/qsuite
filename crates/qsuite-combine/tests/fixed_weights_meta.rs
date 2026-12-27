@@ -477,3 +477,351 @@ fn fixed_weights_rejects_duplicate_json_weight_keys_and_duplicate_input_ids() {
         "unexpected error: {err}"
     );
 }
+
+#[test]
+fn fixed_weights_types_validation_and_serde_edge_cases() {
+    use std::str::FromStr;
+
+    // LinearMethod::from_str & MissingLegPolicy Display/FromStr.
+    assert_eq!(
+        LinearMethod::from_str("fixed_weights").unwrap(),
+        LinearMethod::FixedWeights
+    );
+    assert!(LinearMethod::from_str("unknown_method").is_err());
+    assert_eq!(MissingLegPolicy::ZeroFill.to_string(), "zero_fill");
+    assert_eq!(MissingLegPolicy::Renormalize.to_string(), "renormalize");
+    assert_eq!(
+        MissingLegPolicy::from_str("zero_fill").unwrap(),
+        MissingLegPolicy::ZeroFill
+    );
+    assert_eq!(
+        MissingLegPolicy::from_str("renormalize").unwrap(),
+        MissingLegPolicy::Renormalize
+    );
+    assert!(MissingLegPolicy::from_str("drop").is_err());
+
+    // deserialize_opt_factor_weights: null, omitted, invalid key, non-map.
+    let null_cfg: CombineConfig =
+        serde_json::from_str(r#"{"linear":{"method":"regularized","weights":null}}"#).unwrap();
+    assert!(null_cfg.linear.as_ref().unwrap().weights.is_none());
+    assert!(
+        null_cfg
+            .linear
+            .as_ref()
+            .unwrap()
+            .canonical_weight_hash_entries()
+            .is_empty()
+    );
+    let bad_key = serde_json::from_str::<CombineConfig>(
+        r#"{"linear":{"method":"fixed_weights","weights":{"abc":1.0,"2":1.0}}}"#,
+    );
+    assert!(bad_key.is_err());
+    let bad_type = serde_json::from_str::<CombineConfig>(
+        r#"{"linear":{"method":"fixed_weights","weights":[1.0,2.0]}}"#,
+    );
+    assert!(bad_type.is_err());
+
+    // LinearTrainParams::normalized_weights edge failures.
+    for raw in [
+        BTreeMap::from([(1, 1.0)]),
+        BTreeMap::from([(0, 0.5), (2, 0.5)]),
+        BTreeMap::from([(1, -0.5), (2, 0.5)]),
+        BTreeMap::from([(1, f64::NAN), (2, 0.5)]),
+        BTreeMap::from([(1, 1e-200), (2, 1e200), (3, 1.0)]),
+    ] {
+        let lp = LinearTrainParams {
+            method: LinearMethod::FixedWeights,
+            weights: Some(raw),
+            ..Default::default()
+        };
+        assert!(lp.normalized_weights().is_none());
+    }
+
+    // LinearTrainParams::validate & CombineConfig::validate error branches.
+    let base_fw = || CombineConfig {
+        preprocess: FeaturePreprocess::CsZscore,
+        linear: Some(LinearTrainParams {
+            method: LinearMethod::FixedWeights,
+            weights: Some(BTreeMap::from([(1, 0.6), (2, 0.4)])),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let mut cfg = CombineConfig {
+        linear: Some(LinearTrainParams {
+            method: LinearMethod::Regularized,
+            weights: Some(BTreeMap::from([(1, 0.5), (2, 0.5)])),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    assert!(cfg.validate().is_err());
+
+    cfg.linear.as_mut().unwrap().weights = None;
+    cfg.linear.as_mut().unwrap().missing_policy = MissingLegPolicy::Renormalize;
+    assert!(cfg.validate().is_err());
+
+    for mut bad in [
+        {
+            let mut c = base_fw();
+            c.linear.as_mut().unwrap().alpha_grid = Some(vec![1.0]);
+            c
+        },
+        {
+            let mut c = base_fw();
+            c.linear.as_mut().unwrap().weights = None;
+            c
+        },
+        {
+            let mut c = base_fw();
+            c.linear.as_mut().unwrap().weights = Some(BTreeMap::from([(1, 1.0)]));
+            c
+        },
+        {
+            let mut c = base_fw();
+            c.linear.as_mut().unwrap().weights = Some(BTreeMap::from([(0, 0.5), (2, 0.5)]));
+            c
+        },
+        {
+            let mut c = base_fw();
+            c.linear.as_mut().unwrap().weights = Some(BTreeMap::from([(1, -0.5), (2, 0.5)]));
+            c
+        },
+        {
+            let mut c = base_fw();
+            c.preprocess = FeaturePreprocess::None;
+            c
+        },
+        {
+            let mut c = base_fw();
+            c.preprocess = FeaturePreprocess::CsRank;
+            c.linear.as_mut().unwrap().clip_sigma = Some(2.5);
+            c
+        },
+        {
+            let mut c = base_fw();
+            c.extra_factor_ids = Some(vec![99]);
+            c
+        },
+        {
+            let mut c = base_fw();
+            c.rank_within_filtered = Some(false);
+            c
+        },
+    ] {
+        assert!(
+            bad.validate().is_err(),
+            "expected validation failure: {bad:?}"
+        );
+        let _ = &mut bad;
+    }
+}
+
+#[test]
+fn linear_row_and_precomputed_engine_error_branches() {
+    use qsuite_combine::{
+        CombineFactorMeta, FoldModelSnapshot, Projection, predict_precomputed_legs_on_view,
+        run_precomputed_fixed_weights,
+    };
+
+    // predict_linear_row & predict_linear_row_f64 edge cases.
+    let m_zf = LinearFoldModel {
+        intercept: 0.0,
+        weights: vec![0.5, 0.5],
+        feature_means: vec![0.0, 0.0],
+        feature_scales: vec![0.0, 1.0],
+        selected_alpha: 0.0,
+        min_valid_feature_ratio: 0.8,
+        missing_policy: MissingLegPolicy::ZeroFill,
+    };
+    assert!(predict_linear_row(&m_zf, &[1.0]).is_nan());
+    assert!(predict_linear_row_f64(&m_zf, &[1.0]).is_nan());
+    assert!(predict_linear_row(&m_zf, &[1.0, f32::NAN]).is_nan());
+    assert!(predict_linear_row_f64(&m_zf, &[1.0, f64::NAN]).is_nan());
+
+    let m_ratio = LinearFoldModel {
+        feature_scales: vec![1.0, 1.0],
+        ..m_zf.clone()
+    };
+    assert!(predict_linear_row(&m_ratio, &[1.0, f32::NAN]).is_nan());
+    assert!(predict_linear_row_f64(&m_ratio, &[1.0, f64::NAN]).is_nan());
+
+    let m_rn = LinearFoldModel {
+        missing_policy: MissingLegPolicy::Renormalize,
+        ..m_ratio.clone()
+    };
+    assert!(predict_linear_row(&m_rn, &[f32::NAN, f32::NAN]).is_nan());
+    assert!(predict_linear_row_f64(&m_rn, &[f64::NAN, f64::NAN]).is_nan());
+    assert!(predict_linear_row(&m_rn, &[1.0, f32::NAN]).is_nan());
+    assert!(predict_linear_row_f64(&m_rn, &[1.0, f64::NAN]).is_nan());
+
+    let m_zero_w = LinearFoldModel {
+        weights: vec![0.0, 0.0],
+        min_valid_feature_ratio: 0.0,
+        ..m_rn.clone()
+    };
+    assert!(predict_linear_row(&m_zero_w, &[1.0, 2.0]).is_nan());
+    assert!(predict_linear_row_f64(&m_zero_w, &[1.0, 2.0]).is_nan());
+
+    // resolve_fixed_weights_for_ids & run_precomputed_fixed_weights & predict_precomputed_legs_on_view errors.
+    let (_dir, store, dates) = common::fixture(false);
+    let mut engine = DataEngine::new(store);
+    let eval = eval_cfg(dates[30], dates[50]);
+
+    let f1 = CombineInputFactor {
+        id: None,
+        name: "f1".into(),
+        spec: FactorSpec::parse_toml("[steps]\noutput = 'close / open - 1'").unwrap(),
+    };
+    let f2 = CombineInputFactor {
+        id: Some(20),
+        name: "f2".into(),
+        spec: FactorSpec::parse_toml("[steps]\noutput = '(high - low) / close'").unwrap(),
+    };
+    let fw_cfg = CombineConfig {
+        preprocess: FeaturePreprocess::CsZscore,
+        linear: Some(LinearTrainParams {
+            method: LinearMethod::FixedWeights,
+            weights: Some(BTreeMap::from([(10, 0.6), (20, 0.4)])),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    // Missing id on input.
+    assert!(run_combine(&mut engine, &[f1.clone(), f2.clone()], &eval, &fw_cfg).is_err());
+    // Duplicate id on inputs.
+    assert!(run_combine(&mut engine, &[f2.clone(), f2.clone()], &eval, &fw_cfg).is_err());
+    // Input id not in weights map.
+    let f3 = CombineInputFactor {
+        id: Some(99),
+        ..f2.clone()
+    };
+    assert!(run_combine(&mut engine, &[f2.clone(), f3.clone()], &eval, &fw_cfg).is_err());
+    // Mismatched input count vs weights map count.
+    let f1_ok = CombineInputFactor { id: Some(10), ..f1 };
+    assert!(run_combine(&mut engine, &[f1_ok, f2, f3], &eval, &fw_cfg).is_err());
+
+    // Direct run_precomputed_fixed_weights & predict_precomputed_legs_on_view validation errors.
+    let ctx = qsuite_eval::EvalContext::prepare(
+        &mut engine,
+        &eval,
+        0,
+        qsuite_combine::combine_fields_for_projection(&[], None),
+    )
+    .unwrap();
+    let empty_sig = BTreeMap::new();
+    let meta1 = CombineFactorMeta {
+        id: Some(10),
+        name: "a".into(),
+        expr_hash: "h1".into(),
+        warmup_days: 0,
+    };
+    let meta2 = CombineFactorMeta {
+        id: Some(20),
+        name: "b".into(),
+        expr_hash: "h2".into(),
+        warmup_days: 0,
+    };
+    // Non-fixed_weights config rejected.
+    let non_fw = CombineConfig::default();
+    assert!(
+        run_precomputed_fixed_weights(
+            &ctx,
+            &eval,
+            &non_fw,
+            vec![meta1.clone(), meta2.clone()],
+            &[&empty_sig, &empty_sig],
+            0,
+            || false
+        )
+        .is_err()
+    );
+    // Mismatched leg_signals count rejected.
+    assert!(
+        run_precomputed_fixed_weights(
+            &ctx,
+            &eval,
+            &fw_cfg,
+            vec![meta1, meta2],
+            &[&empty_sig],
+            0,
+            || false
+        )
+        .is_err()
+    );
+    // predict_precomputed_legs_on_view errors: <2 legs, non-linear fold, wrong weight len.
+    let proj = Projection {
+        preprocess: FeaturePreprocess::CsZscore,
+        sampling: None,
+        signal_ema_halflife: None,
+        post_neutralize: None,
+        winsor_clip_sigma: Some(3.0),
+        ts_norm_window: None,
+        ts_zscore_col_indices: vec![],
+    };
+    let valid_fold = FoldModelSnapshot {
+        fold_index: 0,
+        pred_start: dates[30],
+        pred_end: dates[50],
+        best_iteration: 1,
+        model_str: String::new(),
+        members: vec![],
+        linear: Some(LinearFoldModel {
+            intercept: 0.0,
+            weights: vec![0.6, 0.4],
+            feature_means: vec![0.0, 0.0],
+            feature_scales: vec![1.0, 1.0],
+            selected_alpha: 0.0,
+            min_valid_feature_ratio: 0.0,
+            missing_policy: MissingLegPolicy::ZeroFill,
+        }),
+        active_input_indices: None,
+    };
+    assert!(
+        predict_precomputed_legs_on_view(
+            ctx.0,
+            proj.clone(),
+            &[&empty_sig],
+            std::slice::from_ref(&valid_fold),
+            || false
+        )
+        .is_err()
+    );
+    let tree_fold = FoldModelSnapshot {
+        linear: None,
+        model_str: "tree".into(),
+        ..valid_fold.clone()
+    };
+    assert!(
+        predict_precomputed_legs_on_view(
+            ctx.0,
+            proj.clone(),
+            &[&empty_sig, &empty_sig],
+            &[tree_fold],
+            || false
+        )
+        .is_err()
+    );
+    let wrong_dim_fold = FoldModelSnapshot {
+        linear: Some(LinearFoldModel {
+            intercept: 0.0,
+            weights: vec![0.5, 0.3, 0.2],
+            feature_means: vec![0.0; 3],
+            feature_scales: vec![1.0; 3],
+            selected_alpha: 0.0,
+            min_valid_feature_ratio: 0.0,
+            missing_policy: MissingLegPolicy::ZeroFill,
+        }),
+        ..valid_fold
+    };
+    assert!(
+        predict_precomputed_legs_on_view(
+            ctx.0,
+            proj,
+            &[&empty_sig, &empty_sig],
+            &[wrong_dim_fold],
+            || false
+        )
+        .is_err()
+    );
+}

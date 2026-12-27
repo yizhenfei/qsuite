@@ -81,7 +81,7 @@ fn fixed_weights_three_leg_linear_gru_expr_backtest_and_export_parity() {
             name: "a".into(),
             expr_toml: "[steps]\noutput = 'ts_sma(close, 3, 2)'".into(),
         }],
-        model_sha256: gru_sha,
+        model_sha256: gru_sha.clone(),
         model_blob: gru_ref,
     };
     let expr_leg = WireFactorSource::Expr {
@@ -102,7 +102,7 @@ fn fixed_weights_three_leg_linear_gru_expr_backtest_and_export_parity() {
         ts_norm_window: None,
         ts_zscore_col_indices: vec![],
         leg_sources: vec![linear_leg, gru_leg, expr_leg],
-        model_sha256: meta_sha,
+        model_sha256: meta_sha.clone(),
         model_blob: meta_ref,
     };
     assert!(meta_source.has_gru());
@@ -131,5 +131,125 @@ fn fixed_weights_three_leg_linear_gru_expr_backtest_and_export_parity() {
     assert!(
         matches!(err, ProtoError::Invalid(_) | ProtoError::Parse(_)),
         "expected SHA mismatch error on hot cache with corrupted child blob, got {err:?}"
+    );
+
+    // Bonus QA case: swapping a child leg to a DIFFERENT VALID model version (same parent SHA,
+    // new child SHA & blob) on the SAME hot BacktestSignalCache must cache-miss and recompute!
+    let linear_folds_v2 = vec![FoldModelSnapshot {
+        fold_index: 0,
+        pred_start: fixture.dates[16],
+        pred_end: fixture.dates[59],
+        best_iteration: 1,
+        model_str: String::new(),
+        members: vec![],
+        linear: Some(LinearFoldModel {
+            intercept: 0.0,
+            weights: vec![-1.0, 0.25],
+            feature_means: vec![0.0; 2],
+            feature_scales: vec![1.0; 2],
+            selected_alpha: 0.0,
+            min_valid_feature_ratio: 0.0,
+            missing_policy: MissingLegPolicy::ZeroFill,
+        }),
+        active_input_indices: None,
+    }];
+    let linear_bytes_v2 = encode_fold_models_blob(&linear_folds_v2).unwrap();
+    let lin_sha_v2 = sha256_hex(&linear_bytes_v2);
+    let mut b_v2 = BlobAttachmentBuilder::new();
+    let lin_ref_v2 = b_v2.attach_bytes(&lin_sha_v2, &linear_bytes_v2).unwrap();
+    let gru_ref_v2 = b_v2.attach_bytes(&gru_sha, &gru_bytes).unwrap();
+    let meta_ref_v2 = b_v2.attach_bytes(&meta_sha, &meta_bytes).unwrap();
+    let mut meta_source_v2 = meta_source.clone();
+    if let WireFactorSource::Combine {
+        leg_sources,
+        model_blob,
+        ..
+    } = &mut meta_source_v2
+    {
+        *model_blob = meta_ref_v2;
+        if let WireFactorSource::Combine {
+            model_sha256,
+            model_blob,
+            ..
+        } = &mut leg_sources[0]
+        {
+            *model_sha256 = lin_sha_v2;
+            *model_blob = lin_ref_v2;
+        }
+        if let WireFactorSource::Gru { model_blob, .. } = &mut leg_sources[1] {
+            *model_blob = gru_ref_v2;
+        }
+    }
+    let blobs_v2 = b_v2.into_bytes();
+    let (v2_table, v2_origin, v2_calls) = fixture
+        .resolve(&cache, &meta_source_v2, &blobs_v2, (25, 40))
+        .unwrap();
+    assert_eq!(v2_origin, CacheOrigin::Miss);
+    assert_eq!(v2_calls, 3);
+    assert!(!v2_table.is_empty());
+
+    // EMA anchoring on later window (30, 45) where earliest (dates[16]) < dates[30]:
+    // exercises anchor_ema, _history reservation, and ScoreExport extend_for_ema!
+    let mut meta_ema = meta_source.clone();
+    if let WireFactorSource::Combine {
+        signal_ema_halflife,
+        ..
+    } = &mut meta_ema
+    {
+        *signal_ema_halflife = Some(2.0);
+    }
+    let (ema_cold, ema_origin, _) = fixture
+        .resolve(&cache, &meta_ema, &blobs, (30, 45))
+        .unwrap();
+    assert_eq!(ema_origin, CacheOrigin::Miss);
+    assert!(!ema_cold.is_empty());
+    fixture.check_hot(&cache, &meta_ema, &blobs, (30, 45));
+
+    // Mismatched fold linear weight dimension must fail cleanly.
+    let bad_meta_folds = vec![FoldModelSnapshot {
+        fold_index: 0,
+        pred_start: fixture.dates[16],
+        pred_end: fixture.dates[59],
+        best_iteration: 1,
+        model_str: String::new(),
+        members: vec![],
+        linear: Some(LinearFoldModel {
+            intercept: 0.0,
+            weights: vec![0.5, 0.5], // 2 weights != 3 legs
+            feature_means: vec![0.0; 2],
+            feature_scales: vec![1.0; 2],
+            selected_alpha: 0.0,
+            min_valid_feature_ratio: 0.0,
+            missing_policy: MissingLegPolicy::ZeroFill,
+        }),
+        active_input_indices: None,
+    }];
+    let bad_meta_bytes = encode_fold_models_blob(&bad_meta_folds).unwrap();
+    let bad_meta_sha = sha256_hex(&bad_meta_bytes);
+    let mut b_bad = BlobAttachmentBuilder::new();
+    let lin_ref_b = b_bad.attach_bytes(&lin_sha, &linear_bytes).unwrap();
+    let gru_ref_b = b_bad.attach_bytes(&gru_sha, &gru_bytes).unwrap();
+    let meta_ref_b = b_bad.attach_bytes(&bad_meta_sha, &bad_meta_bytes).unwrap();
+    let mut bad_dim_src = meta_source;
+    if let WireFactorSource::Combine {
+        leg_sources,
+        model_sha256,
+        model_blob,
+        ..
+    } = &mut bad_dim_src
+    {
+        *model_sha256 = bad_meta_sha;
+        *model_blob = meta_ref_b;
+        if let WireFactorSource::Combine { model_blob, .. } = &mut leg_sources[0] {
+            *model_blob = lin_ref_b;
+        }
+        if let WireFactorSource::Gru { model_blob, .. } = &mut leg_sources[1] {
+            *model_blob = gru_ref_b;
+        }
+    }
+    assert!(
+        fixture
+            .resolve(&cache, &bad_dim_src, &b_bad.into_bytes(), (25, 40))
+            .is_err()
     );
 }
