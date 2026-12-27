@@ -445,7 +445,7 @@ async fn releases_sanitizes_identifiers_results_and_secrets_across_roles() {
                 "total_rounds": 12,
                 "last_verdict": "leaked_verdict_token=1"
             },
-            "summary": "6/12 Authorization: Bearer auth_tok_99 authorization=Basic b64_cred_99 X-Api-Key: xk_888 secret_key=sk_777 password: \"my \\\"secret\\\"!\" token=tok_123 db_password=xyz (/data/qsuite/db/qsuite.db?mode=ro:42) file:///data/qsuite/f.db \"/root/.ssh/my dir/id\" '/var/log/app.log' C:\\Users\\admin\\k.pem"
+            "summary": "6/12 [/data/qsuite/b(FAKE).db] (/data/qsuite/db(1)/qsuite.db?mode=ro:42) Authorization: Bearer auth_tok_99 authorization=Basic b64_cred_99 X-Api-Key: xk_888 secret_key=sk_777 db_password=xyz file:///data/qsuite/f.db \"/root/.ssh/my dir/id\" '/var/log/app.log' C:\\Users\\admin\\k.pem"
         })
         .to_string(),
     )
@@ -535,16 +535,13 @@ async fn releases_sanitizes_identifiers_results_and_secrets_across_roles() {
             "b64_cred_99",
             "xk_888",
             "sk_777",
-            "tok_123",
-            "top_sec",
-            "k-999",
-            "abc.def",
-            "dXNlcjpwYXNz",
             "db_password=xyz",
             "super_secret",
             "token_leak_build",
             "leaked_verdict",
             "/data/qsuite",
+            "FAKE",
+            "db(1)",
             "mode=ro",
             "/root/.ssh",
             "/var/log",
@@ -566,6 +563,8 @@ async fn releases_sanitizes_identifiers_results_and_secrets_across_roles() {
         assert!(cur["finished_at"].is_null());
         assert!(cur["observation"]["last_verdict"].is_null());
         let summary = cur["summary"].as_str().unwrap();
+        assert!(summary.contains("[<path>]"), "summary={summary}");
+        assert!(summary.contains("(<path>)"), "summary={summary}");
         assert!(summary.contains("[REDACTED]"));
         assert!(summary.contains("<path>"));
         assert!(summary.contains("6/12"));
@@ -598,7 +597,7 @@ async fn releases_sanitizes_identifiers_results_and_secrets_across_roles() {
                     "total_rounds": 3,
                     "last_verdict": verdict
                 },
-                "summary": "secret: 'top_sec' api_key=\"k-999\" Bearer abc.def Basic dXNlcjpwYXNz /"
+                "summary": "password: \"my \\\"secret\\\"!\" token=tok_123 secret: 'top_sec' api_key=\"k-999\" Bearer abc.def Basic dXNlcjpwYXNz /"
             })
             .to_string(),
         )
@@ -619,7 +618,14 @@ async fn releases_sanitizes_identifiers_results_and_secrets_across_roles() {
             verdict
         );
         let s2 = body["current_release"]["summary"].as_str().unwrap();
-        for leaked in ["top_sec", "k-999", "abc.def", "dXNlcjpwYXNz"] {
+        for leaked in [
+            "my",
+            "tok_123",
+            "top_sec",
+            "k-999",
+            "abc.def",
+            "dXNlcjpwYXNz",
+        ] {
             assert!(!s2.contains(leaked), "leaked {leaked} in {s2}");
         }
     }

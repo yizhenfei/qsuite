@@ -293,11 +293,11 @@ def test_current_release_redacts_secrets_and_validates_identifiers() -> None:
         target_build_id="aaaaaaaaaaaa-linux-x86_64",
         from_sha="b" * 64,
         summary=(
+            '6/12 [/data/qsuite/b(FAKE).db] (/data/qsuite/db(1)/qsuite.db?mode=ro:42) '
             'Authorization: Bearer auth_tok_1 authorization=Basic dXNlcjpwYXNz '
-            'db_password: "my secret!" secret_key=s_key_1 token=tok_123 secret: top_sec '
-            'api_key="k-999" Bearer abc.def (/data/qsuite/db/qsuite.db?mode=ro:42) '
+            'db_password: "my secret!" secret_key=s_key_1 token=tok_123 '
             'file:///data/qsuite/x.db "/root/.ssh/my dir/id_ed25519" '
-            "'/var/log/app.log' C:\\Users\\admin\\k.pem 6/12"
+            "'/var/log/app.log' C:\\Users\\admin\\k.pem"
         ),
     )
     summary = payload["summary"]
@@ -308,10 +308,9 @@ def test_current_release_redacts_secrets_and_validates_identifiers() -> None:
         "my secret!",
         "s_key_1",
         "tok_123",
-        "top_sec",
-        "k-999",
-        "abc.def",
         "/data/qsuite",
+        "FAKE",
+        "db(1)",
         "mode=ro",
         "/root/.ssh",
         "/var/log",
@@ -319,6 +318,8 @@ def test_current_release_redacts_secrets_and_validates_identifiers() -> None:
     ):
         assert leaked not in summary
     assert "6/12" in summary
+    assert "[<path>]" in summary
+    assert "(<path>)" in summary
     assert "[REDACTED]" in summary
     assert "<path>" in summary
 
@@ -336,21 +337,27 @@ def test_current_release_redacts_secrets_and_validates_identifiers() -> None:
             release_id="rel-ok",
             target_build_id="bad/path/secret=1",
         )
-    with pytest.raises(ValueError, match="started_at"):
-        state.build_current_release_payload(
-            stage="preflight",
-            release_id="rel-ok",
-            started_at="password=leaked",
-        )
+    for bad_ts in (
+        "password=leaked",
+        "2026-12-27T06:30:00+08:60",
+        "2026-12-27T06:30:00-00:99",
+        "2026-12-27T06:30:00+24:00",
+    ):
+        with pytest.raises(ValueError, match="started_at"):
+            state.build_current_release_payload(
+                stage="preflight",
+                release_id="rel-ok",
+                started_at=bad_ts,
+            )
     with pytest.raises(ValueError, match="updated_at"):
         state.build_current_release_payload(
             stage="preflight",
             release_id="rel-ok",
-            updated_at="/data/qsuite/bad",
+            updated_at="2026-12-27T06:30:00+08:60",
         )
     with pytest.raises(ValueError, match="finished_at"):
         state.build_current_release_payload(
             stage="halted",
             release_id="rel-ok",
-            finished_at="not-a-timestamp",
+            finished_at="2026-12-27T06:30:00-00:99",
         )

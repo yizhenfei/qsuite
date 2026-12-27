@@ -1438,6 +1438,133 @@ git() {
         rb_bad = self.run_helper("select-rollback", stdin_text=tampered_ledger)
         self.assertEqual(rb_bad.returncode, 4)
 
+        # Unrecognized action (e.g. "deploz") on succeeded intermediate entry MUST NOT be skipped!
+        deploz_entry = json.dumps(
+            {
+                "deployed_at": "2026-12-27T01:00:00Z",
+                "action": "deploz",
+                "target_sha": sha_c,
+                "short_sha": sha_c[:12],
+                "build_id": f"{sha_c[:12]}-linux-x86_64",
+                "prev_sha": sha_b,
+                "has_migration": True,
+                "pre_migration_backup": "/data/qsuite/backups/pre-release-b-to-c.db",
+                "result": "succeeded",
+            }
+        )
+        deploz_ledger = "\n".join([_mk(sha_b, sha_a), deploz_entry, _mk(sha_c, sha_b)]) + "\n"
+        rb_deploz = self.run_helper("select-rollback", stdin_text=deploz_ledger)
+        self.assertEqual(rb_deploz.returncode, 4)
+        self.assertIn("action", rb_deploz.stderr)
+
+        # Same-SHA --force-redeploy: inherits migration + backup AND enforces strict 3-source full build_id!
+        with tempfile.TemporaryDirectory() as tmp2:
+            mig_ledger = Path(tmp2) / "release-history.jsonl"
+            health_f = Path(tmp2) / "health.json"
+            mig_bk = f"/data/qsuite/backups/pre-release-{sha_b[:12]}-to-{sha_c[:12]}.db"
+            mig_c = json.dumps(
+                {
+                    "deployed_at": "2026-12-27T01:00:00Z",
+                    "action": "deploy",
+                    "target_sha": sha_c,
+                    "short_sha": sha_c[:12],
+                    "build_id": f"{sha_c[:12]}-linux-x86_64",
+                    "prev_sha": sha_b,
+                    "has_migration": True,
+                    "pre_migration_backup": mig_bk,
+                    "result": "succeeded",
+                }
+            )
+            mig_ledger.write_text("\n".join([_mk(sha_b, sha_a), mig_c]) + "\n", encoding="utf-8")
+
+            # Consistent 3-source on C -> reliable=True + inherits has_migration=True & backup path!
+            health_f.write_text(
+                json.dumps({"status": "ok", "build_id": f"{sha_c[:12]}-linux-x86_64"}),
+                encoding="utf-8",
+            )
+            r_inh = self.run_helper(
+                "resolve-prev-healthy",
+                "--ledger-file",
+                str(mig_ledger),
+                "--last-sha",
+                sha_c[:12],
+                "--health-file",
+                str(health_f),
+                "--current-short",
+                sha_c[:12],
+                "--current-sha",
+                sha_c,
+            )
+            d_inh = json.loads(r_inh.stdout)
+            self.assertTrue(d_inh["reliable"])
+            self.assertEqual(d_inh["prev_sha"], sha_b)
+            self.assertTrue(d_inh["inherit_has_migration"])
+            self.assertEqual(d_inh["inherit_backup_path"], mig_bk)
+
+            # Same-SHA --force-redeploy with .last_deployed_sha == B (conflicts with ledger C) -> fail-closed!
+            r_conf_redeploy = self.run_helper(
+                "resolve-prev-healthy",
+                "--ledger-file",
+                str(mig_ledger),
+                "--last-sha",
+                sha_b[:12],
+                "--health-file",
+                str(health_f),
+                "--current-short",
+                sha_c[:12],
+                "--current-sha",
+                sha_c,
+            )
+            d_cr = json.loads(r_conf_redeploy.stdout)
+            self.assertFalse(d_cr["reliable"])
+            self.assertEqual(d_cr["reason"], "prev_source_mismatch_last_deployed_sha")
+            # Migration metadata still preserved even when cleanup fails closed!
+            self.assertTrue(d_cr["inherit_has_migration"])
+            self.assertEqual(d_cr["inherit_backup_path"], mig_bk)
+
+            # Long build_id with same 12-char prefix as C but WRONG 40-char tail -> fail-closed!
+            wrong_tail_40 = sha_c[:12] + ("f" * 28)
+            health_f.write_text(
+                json.dumps({"status": "ok", "build_id": f"{wrong_tail_40}-linux-x86_64"}),
+                encoding="utf-8",
+            )
+            r_wrong_tail = self.run_helper(
+                "resolve-prev-healthy",
+                "--ledger-file",
+                str(mig_ledger),
+                "--last-sha",
+                sha_c[:12],
+                "--health-file",
+                str(health_f),
+                "--current-short",
+                sha_c[:12],
+                "--current-sha",
+                sha_c,
+            )
+            d_wt = json.loads(r_wrong_tail.stdout)
+            self.assertFalse(d_wt["reliable"])
+            self.assertEqual(d_wt["reason"], "prev_source_mismatch_live_health")
+
+            # Wrong build_id suffix (same 12-char prefix) -> fail-closed!
+            health_f.write_text(
+                json.dumps({"status": "ok", "build_id": f"{sha_c[:12]}-darwin-arm64"}),
+                encoding="utf-8",
+            )
+            r_wrong_suf = self.run_helper(
+                "resolve-prev-healthy",
+                "--ledger-file",
+                str(mig_ledger),
+                "--last-sha",
+                sha_c[:12],
+                "--health-file",
+                str(health_f),
+                "--current-short",
+                sha_c[:12],
+                "--current-sha",
+                sha_c,
+            )
+            self.assertFalse(json.loads(r_wrong_suf.stdout)["reliable"])
+
     def test_prune_remote_host_docker_artifacts_handles_2000_tags_empty_refs_and_failures(self) -> None:
         source = (SCRIPTS / "deploy-prod.sh").read_text(encoding="utf-8")
         func_source = (
@@ -1593,18 +1720,28 @@ git() {
             self.assertIn("Fail-Closed 跳过宿主机旧镜像与缓存清理", r_ins_fail.stdout)
             self.assertNotIn("rmi ", docker_log.read_text(encoding="utf-8"))
 
-            # 5. docker ps returns empty -> fail-closed skips host image deletion with WARN!
+            # 5. docker ps returns empty -> fail-closed skips host image rmi AND docker image prune!
             images_file.write_text("\n".join(many_lines[:6]) + "\n", encoding="utf-8")
             r_ps_empty = run_prune({"FAKE_PS_EMPTY": "1"})
             self.assertEqual(r_ps_empty.returncode, 0, r_ps_empty.stderr)
             self.assertIn("运行容器镜像列表不完整", r_ps_empty.stdout)
-            self.assertNotIn("rmi ", docker_log.read_text(encoding="utf-8"))
+            dlog_empty = docker_log.read_text(encoding="utf-8")
+            self.assertNotIn("rmi ", dlog_empty)
+            self.assertNotIn("image prune", dlog_empty)
 
-            # 6. docker inspect returns fewer lines than docker ps -> fail-closed skips image rmi!
+            # 6. docker inspect returns fewer lines than docker ps -> fail-closed skips rmi AND image prune!
             r_ins_short = run_prune({"FAKE_INSPECT_SHORT": "1"})
             self.assertEqual(r_ins_short.returncode, 0, r_ins_short.stderr)
             self.assertIn("运行容器镜像列表不完整", r_ins_short.stdout)
-            self.assertNotIn("rmi ", docker_log.read_text(encoding="utf-8"))
+            dlog_short = docker_log.read_text(encoding="utf-8")
+            self.assertNotIn("rmi ", dlog_short)
+            self.assertNotIn("image prune", dlog_short)
+
+            # 6b. PREV_HEALTHY_RELIABLE=0 -> fail-closed skips ALL host cleanup (rmi, image prune, buildx)!
+            r_unrel = run_prune({}, prev_reliable=0)
+            self.assertEqual(r_unrel.returncode, 0, r_unrel.stderr)
+            self.assertIn("Fail-Closed 跳过全部宿主机", r_unrel.stdout)
+            self.assertEqual(docker_log.read_text(encoding="utf-8"), "")
 
             # 7. SSH exits 0 with login banner around JSON -> parses markers cleanly & returns 0!
             r_banner = run_prune({"FAKE_SSH_BANNER": "1"})
@@ -1632,7 +1769,7 @@ git() {
             "--has-migration",
             "1",
             "--summary",
-            'backup failed (/data/qsuite/backups/pre.db?mode=ro:42) file:///data/qsuite/a.db "/root/.ssh/my dir/id" \'/var/log/a\' C:\\Users\\admin\\k.pem Authorization: Bearer tok_auth_1 authorization=Basic dXNlcjpwYXNz db_password="s3 cr3t" secret_key=s_key_1 token=abc123 secret:xyz api_key="k9"',
+            'backup failed [/data/qsuite/b(FAKE).db] (/data/qsuite/backups/pre(1).db?mode=ro:42) file:///data/qsuite/a.db "/root/.ssh/my dir/id" \'/var/log/a\' C:\\Users\\admin\\k.pem Authorization: Bearer tok_auth_1 authorization=Basic dXNlcjpwYXNz db_password="s3 cr3t" secret_key=s_key_1 token=abc123',
         )
         self.assertEqual(res.returncode, 0, res.stderr)
         doc = json.loads(res.stdout)
@@ -1641,6 +1778,8 @@ git() {
         self.assertTrue(doc["has_migration"])
         for forbidden in (
             "/data/qsuite",
+            "FAKE",
+            "pre(1).db",
             "/root/.ssh",
             "/var/log",
             "mode=ro",
@@ -1650,17 +1789,20 @@ git() {
             "s3 cr3t",
             "s_key_1",
             "abc123",
-            "xyz",
-            "k9",
         ):
             self.assertNotIn(forbidden, doc["summary"])
+        self.assertIn("[<path>]", doc["summary"])
+        self.assertIn("(<path>)", doc["summary"])
         self.assertIn("[REDACTED]", doc["summary"])
 
-        # Reject invalid target_build_id, sensitive identifier, and invalid started_at timestamp
+        # Reject invalid target_build_id, sensitive identifier, and invalid/out-of-range RFC3339 timestamps
         for bad_args in (
             ["--stage", "preflight", "--target-build-id", "bad build_id token=123"],
             ["--stage", "preflight", "--release-id", "rel-authorization-1"],
             ["--stage", "preflight", "--started-at", "password=leaked"],
+            ["--stage", "preflight", "--started-at", "2026-12-27T06:30:00+08:60"],
+            ["--stage", "preflight", "--started-at", "2026-12-27T06:30:00-00:99"],
+            ["--stage", "preflight", "--started-at", "2026-12-27T06:30:00+24:00"],
         ):
             with self.subTest(bad_args=bad_args):
                 proc = self.run_helper("format-current-release", *bad_args)
@@ -1704,6 +1846,83 @@ git() {
         before_cli, after_cli = post_deploy_block.split("\n  install_local_cli\n", 1)
         self.assertNotIn("PROGRESS_TERMINAL=1", before_cli)
         self.assertIn("PROGRESS_TERMINAL=1", after_cli)
+
+    def test_deploy_prod_secondary_rollback_rejects_unrecognized_action_and_inherits_migration(self) -> None:
+        src = (SCRIPTS / "deploy-prod.sh").read_text(encoding="utf-8")
+        # 1. Verify same-SHA migration inheritance & non-overwriting Step 6 backup guard
+        self.assertIn('if [[ "${INHERIT_HAS_MIGRATION}" -eq 1 ]]; then', src)
+        self.assertIn('BACKUP_PATH="${INHERIT_BACKUP_PATH}"', src)
+        self.assertIn('if [[ "${NEED_PRE_MIGRATION_BACKUP}" -eq 1 ]]; then', src)
+
+        # 2. Extract and run deploy-prod.sh secondary rollback validator directly on unrecognized action
+        marker_start = '  parsed_rb="$(python3 - "${rb_json}" "${TMP_DIR}/release-history.jsonl" \\\n    "${AFTER_DB_RESTORE}" "${ROLLBACK_TARGET_SHA}" "${ROLLBACK_BUILD_ID_ARG}" "${ROLLBACK_FROM_SHA}" \\\n    "${ROLLBACK_VERIFIED_BACKUP}" <<\'PY\'\n'
+        marker_end = '\nPY\n)"'
+        self.assertIn(marker_start, src)
+        py_src = src.split(marker_start, 1)[1].split(marker_end, 1)[0]
+
+        sha_a, sha_b, sha_c = "a" * 64, "b" * 64, "c" * 64
+        rb_json = json.dumps(
+            {
+                "current_sha": sha_c,
+                "prev_sha": sha_b,
+                "current_short": sha_c[:12],
+                "prev_short": sha_b[:12],
+                "current_build_id": f"{sha_c[:12]}-linux-x86_64",
+                "prev_build_id": f"{sha_b[:12]}-linux-x86_64",
+                "has_migration": False,
+                "pre_migration_backup": None,
+            }
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger = Path(tmp) / "release-history.jsonl"
+            ledger.write_text(
+                "\n".join(
+                    [
+                        json.dumps(
+                            {
+                                "action": "deploy",
+                                "target_sha": sha_b,
+                                "prev_sha": sha_a,
+                                "has_migration": False,
+                                "pre_migration_backup": None,
+                                "result": "succeeded",
+                            }
+                        ),
+                        json.dumps(
+                            {
+                                "action": "deploz",
+                                "target_sha": sha_c,
+                                "prev_sha": sha_b,
+                                "has_migration": True,
+                                "pre_migration_backup": "/data/qsuite/backups/pre-release-b-to-c.db",
+                                "result": "succeeded",
+                            }
+                        ),
+                        json.dumps(
+                            {
+                                "action": "deploy",
+                                "target_sha": sha_c,
+                                "prev_sha": sha_b,
+                                "has_migration": False,
+                                "pre_migration_backup": None,
+                                "result": "succeeded",
+                            }
+                        ),
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            proc = subprocess.run(
+                [sys.executable, "-", rb_json, str(ledger), "0", "", "", "", ""],
+                input=py_src,
+                text=True,
+                capture_output=True,
+                check=False,
+                timeout=10,
+            )
+            self.assertEqual(proc.returncode, 2)
+            self.assertIn("unrecognized action", proc.stderr)
 
 
 if __name__ == "__main__":

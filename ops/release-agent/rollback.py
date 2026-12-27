@@ -1614,6 +1614,12 @@ def validate_entry_shas(entry, label):
     if not HEX_PREFIX_RE.fullmatch(short) or len(short) > len(tsha) or not tsha.startswith(short):
         return f"{label}: short_sha ({short!r}) is not a strict prefix of target_sha ({tsha!r})"
 
+    raw_action = entry.get("action")
+    if raw_action is not None and (
+        not isinstance(raw_action, str) or raw_action.strip() not in ("deploy", "rollback")
+    ):
+        return f"{label}: unrecognized action ({raw_action!r}); expected 'deploy' or 'rollback'"
+
     raw_bid = entry.get("build_id")
     if not isinstance(raw_bid, str) or not raw_bid.strip():
         return f"{label}: missing or empty build_id"
@@ -1817,6 +1823,16 @@ if not sha_conflict_error and latest_succeeded is not None:
                                 break
                             pt_cand = str(pe_cand.get("target_sha") or "").strip()
                             if pt_cand == ls_tsha:
+                                cand_action = (
+                                    "deploy"
+                                    if pe_cand.get("action") is None
+                                    else str(pe_cand.get("action")).strip()
+                                )
+                                if cand_action != "deploy":
+                                    sha_conflict_error = (
+                                        f"same-SHA entry[{idx_prev}] has non-deploy action ({cand_action!r})"
+                                    )
+                                    break
                                 cand_psha = str(pe_cand.get("prev_sha") or "").strip()
                                 if cand_psha != ls_psha:
                                     sha_conflict_error = (
@@ -1864,18 +1880,31 @@ if not sha_conflict_error and latest_succeeded is not None:
                                 f"ledger prev_sha ({ls_psha}) does not match prior full SHA for {prev_prefix} ({sorted(prior_b_shas)})"
                             )
                         elif not sha_conflict_error:
-                            # Scan ALL contiguous B->C deploy entries since prior_b_idx for contradictions!
-                            group = [
-                                e for e in entries[prior_b_idx + 1 : latest_succeeded_idx + 1]
-                                if str(e.get("action") or "deploy").strip().lower() == "deploy"
-                                and str(e.get("target_sha") or "").strip() == ls_tsha
-                                and str(e.get("prev_sha") or "").strip() == ls_psha
-                            ]
-                            for idx_g, ge in enumerate(group):
-                                err_g = validate_entry_shas(ge, f"bc_group[{idx_g}]")
-                                if err_g:
-                                    sha_conflict_error = err_g
-                                    break
+                            # Scan ALL entries since prior_b_idx: NEVER silently skip succeeded entries with unknown actions!
+                            group = []
+                            for idx_g, ge in enumerate(entries[prior_b_idx + 1 : latest_succeeded_idx + 1]):
+                                is_succ = ge.get("result") == "succeeded"
+                                if is_succ:
+                                    err_g = validate_entry_shas(ge, f"bc_group[{idx_g}]")
+                                    if err_g:
+                                        sha_conflict_error = err_g
+                                        break
+                                g_act = (
+                                    "deploy"
+                                    if ge.get("action") is None
+                                    else (ge["action"].strip().lower() if isinstance(ge.get("action"), str) else "")
+                                )
+                                if (
+                                    g_act == "deploy"
+                                    and str(ge.get("target_sha") or "").strip() == ls_tsha
+                                    and str(ge.get("prev_sha") or "").strip() == ls_psha
+                                ):
+                                    if not is_succ:
+                                        err_g = validate_entry_shas(ge, f"bc_group[{idx_g}]")
+                                        if err_g:
+                                            sha_conflict_error = err_g
+                                            break
+                                    group.append(ge)
                             if not sha_conflict_error:
                                 contra = check_bc_group_contradictions(group)
                                 if contra:

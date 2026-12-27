@@ -159,6 +159,12 @@ def _validate_ledger_entry_strict(entry: dict[str, Any], label: str) -> str:
     ):
         return f"{label}: short_sha ({short!r}) 不是 target_sha ({tsha!r}) 的严格前缀"
 
+    raw_action = entry.get("action")
+    if raw_action is not None and (
+        type(raw_action) is not str or raw_action.strip() not in ("deploy", "rollback")
+    ):
+        return f"{label}: 非法或无法识别的 action ({raw_action!r})，仅允许 deploy/rollback"
+
     raw_bid = entry.get("build_id")
     expected_bid = f"{tsha[:12]}-linux-x86_64"
     if type(raw_bid) is not str or not raw_bid.strip() or raw_bid.strip() != expected_bid:
@@ -254,7 +260,7 @@ def select_rollback(
 
     # 校验紧邻 C 之前的前序成功基线记录 B（防前条 B 尾部错配或缺失必填字段）。
     # 同 SHA --force-redeploy 会在台账中产生多条连续的 target_sha==C、prev_sha==B 成功记录：
-    # 逐条严格校验这些同 SHA 重发记录并确认其 prev_sha 一致后，定位其前的上一不同健康版本 B。
+    # 逐条严格校验这些同 SHA 重发记录并确认其 action=='deploy' 与 prev_sha 一致后，定位其前的上一不同健康版本 B。
     prev_succeeded_idx = -1
     for idx_prev in range(latest_succeeded_idx - 1, -1, -1):
         if entries[idx_prev].get("result") != "succeeded":
@@ -265,6 +271,13 @@ def select_rollback(
             return 4, None, f"拒绝执行回滚（{err_cand}）"
         pt_cand = pe_cand["target_sha"].strip()
         if pt_cand == curr_sha_norm:
+            cand_action = "deploy" if pe_cand.get("action") is None else pe_cand["action"].strip()
+            if cand_action != "deploy":
+                return (
+                    4,
+                    None,
+                    f"拒绝执行回滚：同版本中间成功记录[{idx_prev}] action={cand_action!r} 非 deploy",
+                )
             cand_prev = pe_cand.get("prev_sha")
             cand_prev_norm = cand_prev.strip() if type(cand_prev) is str else ""
             if cand_prev_norm != prev_sha_norm:
@@ -307,18 +320,30 @@ def select_rollback(
                 )
             prior_b_idx = idx_p
 
-    # 扫描自前序 B 之后的全部连续 B->C 部署记录，拦截 has_migration 或 pre_migration_backup 矛盾
-    bc_group = [
-        e
-        for e in entries[prior_b_idx + 1 : latest_succeeded_idx + 1]
-        if str(e.get("action") or "deploy").strip().lower() == "deploy"
-        and str(e.get("target_sha") or "").strip() == curr_sha_norm
-        and str(e.get("prev_sha") or "").strip() == prev_sha_norm
-    ]
-    for idx_g, ge in enumerate(bc_group):
-        err_g = _validate_ledger_entry_strict(ge, f"bc_group[{idx_g}]")
-        if err_g:
-            return 4, None, f"拒绝执行回滚（{err_g}）"
+    # 扫描自前序 B 之后的全部连续 B->C 记录：严禁静默跳过任何未知 action 的 succeeded 记录！
+    bc_group = []
+    for idx_g, ge in enumerate(entries[prior_b_idx + 1 : latest_succeeded_idx + 1]):
+        is_succeeded = ge.get("result") == "succeeded"
+        if is_succeeded:
+            err_g = _validate_ledger_entry_strict(ge, f"bc_group[{idx_g}]")
+            if err_g:
+                return 4, None, f"拒绝执行回滚（{err_g}）"
+        action_raw = ge.get("action")
+        action_str = (
+            "deploy"
+            if action_raw is None
+            else (action_raw.strip().lower() if type(action_raw) is str else "")
+        )
+        if (
+            action_str == "deploy"
+            and str(ge.get("target_sha") or "").strip() == curr_sha_norm
+            and str(ge.get("prev_sha") or "").strip() == prev_sha_norm
+        ):
+            if not is_succeeded:
+                err_g = _validate_ledger_entry_strict(ge, f"bc_group[{idx_g}]")
+                if err_g:
+                    return 4, None, f"拒绝执行回滚（{err_g}）"
+            bc_group.append(ge)
     if len(bc_group) > 1:
         if len({ge["has_migration"] for ge in bc_group}) > 1:
             return 4, None, "拒绝执行回滚：同一 B->C 连续部署记录存在互相矛盾的 has_migration 值"
@@ -584,7 +609,7 @@ RELEASE_STAGES: frozenset[str] = frozenset(ACTIVE_RELEASE_STAGES + TERMINAL_RELE
 SAFE_RELEASE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 SAFE_BUILD_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 RFC3339_TS_RE = re.compile(
-    r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$"
+    r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$"
 )
 SENSITIVE_ID_SUBSTRINGS: tuple[str, ...] = (
     "password",
@@ -610,12 +635,9 @@ _AUTH_SCHEME_RE = re.compile(
     r"(?i)\b(Bearer|Basic)(\s+)(?:\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'|[^\s,;)\]}\"']+)"
 )
 _QUOTED_ABS_PATH_RE = re.compile(r"([\"'])(?:file://|/[A-Za-z0-9._~+@%-]|[A-Za-z]:\\)[^\"']*\1")
-_FILE_URI_RE = re.compile(r"(?i)\bfile://[^\s\"'()\[\]{},;<>]+")
-_ABS_PATH_RE = re.compile(r"(?<![A-Za-z0-9_/])/(?:[^\s\"'()\[\]{},;<>]+)")
-_WIN_PATH_RE = re.compile(r"(?<![A-Za-z0-9_])[A-Za-z]:\\[^\s\"'()\[\]{},;<>]+")
 
 
-def _extract_health_short_sha(raw_health: str) -> str:
+def _extract_health_build_id(raw_health: str) -> str:
     text = (raw_health or "").strip()
     if not text:
         return ""
@@ -626,12 +648,26 @@ def _extract_health_short_sha(raw_health: str) -> str:
     if not isinstance(doc, dict):
         return ""
     bid = doc.get("build_id")
-    if not isinstance(bid, str) or not bid.strip():
+    if not isinstance(bid, str):
         return ""
-    prefix = bid.strip().split("-", 1)[0].lower()
-    if SHA_TAG_RE.fullmatch(prefix):
-        return prefix[:12]
-    return ""
+    return bid.strip()
+
+
+def _health_build_id_matches_version(
+    raw_build_id: str, short_12: str, full_sha: str = ""
+) -> bool:
+    """Verify full build_id identity (NEVER matching only the first 12 chars of a longer SHA)."""
+    bid = raw_build_id.strip().lower()
+    s12 = short_12.strip().lower()[:12]
+    full = full_sha.strip().lower()
+    if not bid or not s12:
+        return False
+    if "-" in bid:
+        sha_part, suffix = bid.split("-", 1)
+        if suffix != "linux-x86_64":
+            return False
+        return _sha_tag_matches_version(sha_part, s12, full)
+    return _sha_tag_matches_version(bid, s12, full)
 
 
 def _sha_tag_matches_version(tag: str, short_12: str, full_sha: str = "") -> bool:
@@ -661,44 +697,42 @@ def resolve_prev_healthy_version(
     live_health_short: str = "",
 ) -> dict[str, Any]:
     """Resolve the newest distinct succeeded version strictly from full ``target_sha`` or
-    ``.last_deployed_sha`` (NEVER trusting ``short_sha``), and verify consistency across
-    ledger, ``.last_deployed_sha``, and live ``/api/health`` build_id.
+    ``.last_deployed_sha`` (NEVER trusting ``short_sha``), verify strict 3-source identity
+    across ledger, ``.last_deployed_sha``, and live ``/api/health`` ``build_id``, and
+    report inherited migration metadata for same-SHA ``--force-redeploy``.
 
-    Returns ``{"prev_sha", "prev_short", "reliable", "reason"}``. When the history is
-    missing, malformed, conflicting across sources, or cannot reliably prove a distinct
-    previous version, returns ``reliable=False`` so callers fail-closed and skip old-image pruning.
+    Returns ``{"prev_sha", "prev_short", "reliable", "reason", "inherit_has_migration",
+    "inherit_backup_path"}``. When history is missing, malformed, or conflicting across
+    any source (including same-SHA redeploy or long build_id tail mismatch), returns
+    ``reliable=False`` so callers fail-closed and skip cleanup.
     """
+    def _fail(
+        reason: str,
+        *,
+        inherit_mig: bool = False,
+        inherit_bk: str = "",
+    ) -> dict[str, Any]:
+        return {
+            "prev_sha": "",
+            "prev_short": "",
+            "reliable": False,
+            "reason": reason,
+            "inherit_has_migration": inherit_mig,
+            "inherit_backup_path": inherit_bk,
+        }
+
     curr_short = current_short.strip().lower()
     curr_full = current_sha.strip().lower()
     if not curr_short or not SHORT_HEX_SHA_RE.fullmatch(curr_short):
-        return {
-            "prev_sha": "",
-            "prev_short": "",
-            "reliable": False,
-            "reason": "invalid_current_short",
-        }
+        return _fail("invalid_current_short")
     if curr_full and not FULL_HEX_SHA_RE.fullmatch(curr_full):
-        return {
-            "prev_sha": "",
-            "prev_short": "",
-            "reliable": False,
-            "reason": "invalid_current_sha",
-        }
+        return _fail("invalid_current_sha")
 
     last_norm = last_deployed_sha.strip().lower()
     if last_norm and not SHA_TAG_RE.fullmatch(last_norm):
-        return {
-            "prev_sha": "",
-            "prev_short": "",
-            "reliable": False,
-            "reason": "invalid_last_deployed_sha",
-        }
+        return _fail("invalid_last_deployed_sha")
 
-    health_norm = live_health_short.strip().lower()
-    if health_norm:
-        health_norm = health_norm.split("-", 1)[0]
-        if not SHA_TAG_RE.fullmatch(health_norm):
-            health_norm = ""
+    health_bid = live_health_short.strip()
 
     entries: list[dict[str, Any]] = []
     for raw_line in raw_ledger.splitlines():
@@ -708,93 +742,82 @@ def resolve_prev_healthy_version(
         try:
             doc = json.loads(line)
         except json.JSONDecodeError:
-            return {
-                "prev_sha": "",
-                "prev_short": "",
-                "reliable": False,
-                "reason": "corrupt_ledger_json",
-            }
+            return _fail("corrupt_ledger_json")
         if not isinstance(doc, dict):
-            return {
-                "prev_sha": "",
-                "prev_short": "",
-                "reliable": False,
-                "reason": "corrupt_ledger_entry",
-            }
+            return _fail("corrupt_ledger_entry")
         entries.append(doc)
 
     def _sources_consistent(
         expected_live_short: str,
         expected_live_full: str,
-        *,
-        allow_alt_short: str = "",
     ) -> str | None:
-        if last_norm:
-            matches_expected = _sha_tag_matches_version(
-                last_norm, expected_live_short, expected_live_full
-            )
-            matches_alt = bool(
-                allow_alt_short
-                and _sha_tag_matches_version(last_norm, allow_alt_short)
-            )
-            if not matches_expected and not matches_alt:
-                return "prev_source_mismatch_last_deployed_sha"
-        if health_norm:
-            matches_expected = _sha_tag_matches_version(
-                health_norm, expected_live_short, expected_live_full
-            )
-            matches_alt = bool(
-                allow_alt_short
-                and _sha_tag_matches_version(health_norm, allow_alt_short)
-            )
-            if not matches_expected and not matches_alt:
-                return "prev_source_mismatch_live_health"
+        if last_norm and not _sha_tag_matches_version(
+            last_norm, expected_live_short, expected_live_full
+        ):
+            return "prev_source_mismatch_last_deployed_sha"
+        if health_bid and not _health_build_id_matches_version(
+            health_bid, expected_live_short, expected_live_full
+        ):
+            return "prev_source_mismatch_live_health"
         return None
 
     succeeded_seen = False
     latest_succeeded_sha = ""
     same_sha_prev_fallback = ""
+    inherit_has_migration = False
+    inherit_backup_path = ""
     for entry in reversed(entries):
         if entry.get("result") != "succeeded":
             continue
+        raw_action = entry.get("action")
+        if raw_action is not None and (
+            type(raw_action) is not str or raw_action.strip() not in ("deploy", "rollback")
+        ):
+            return _fail(
+                "unrecognized_action_in_ledger",
+                inherit_mig=inherit_has_migration,
+                inherit_bk=inherit_backup_path,
+            )
         raw_tsha = entry.get("target_sha")
         if type(raw_tsha) is not str or not FULL_HEX_SHA_RE.fullmatch(raw_tsha.strip()):
-            return {
-                "prev_sha": "",
-                "prev_short": "",
-                "reliable": False,
-                "reason": "invalid_target_sha_in_ledger",
-            }
+            return _fail(
+                "invalid_target_sha_in_ledger",
+                inherit_mig=inherit_has_migration,
+                inherit_bk=inherit_backup_path,
+            )
         tsha = raw_tsha.strip()
         cand_short = tsha[:12]
         if not succeeded_seen:
             succeeded_seen = True
             latest_succeeded_sha = tsha
         if cand_short != curr_short and (not curr_full or tsha != curr_full):
-            # When latest succeeded is distinct from current (normal B->C deploy),
-            # .last_deployed_sha and live /api/health MUST agree with B (fail-closed on conflict).
-            # When latest succeeded equals current (same-SHA --force-redeploy of C),
-            # .last_deployed_sha and live /api/health MUST match C (or B).
+            # Strict 3-source identity check: BOTH normal B->C deploy (expected_live=B)
+            # AND same-SHA --force-redeploy of C (expected_live=C) require ledger tail,
+            # .last_deployed_sha, and full /api/health build_id to agree identically!
             if latest_succeeded_sha == tsha:
                 conflict = _sources_consistent(cand_short, tsha)
             else:
-                conflict = _sources_consistent(
-                    curr_short, curr_full, allow_alt_short=cand_short
-                )
+                conflict = _sources_consistent(curr_short, curr_full or latest_succeeded_sha)
             if conflict:
-                return {
-                    "prev_sha": "",
-                    "prev_short": "",
-                    "reliable": False,
-                    "reason": conflict,
-                }
+                return _fail(
+                    conflict,
+                    inherit_mig=inherit_has_migration,
+                    inherit_bk=inherit_backup_path,
+                )
             return {
                 "prev_sha": tsha,
                 "prev_short": cand_short,
                 "reliable": True,
                 "reason": "ledger",
+                "inherit_has_migration": inherit_has_migration,
+                "inherit_backup_path": inherit_backup_path,
             }
-        # Same-SHA --force-redeploy: record valid prev_sha as fallback if no earlier distinct entry exists.
+        # Same-SHA --force-redeploy: preserve migration metadata & prev_sha from contiguous C chain.
+        if entry.get("has_migration") is True:
+            inherit_has_migration = True
+            raw_bk = entry.get("pre_migration_backup")
+            if isinstance(raw_bk, str) and raw_bk.strip() and not inherit_backup_path:
+                inherit_backup_path = raw_bk.strip()
         if not same_sha_prev_fallback:
             raw_psha = entry.get("prev_sha")
             if (
@@ -806,48 +829,39 @@ def resolve_prev_healthy_version(
                 same_sha_prev_fallback = raw_psha.strip()
 
     if same_sha_prev_fallback:
-        conflict = _sources_consistent(
-            curr_short, curr_full, allow_alt_short=same_sha_prev_fallback[:12]
-        )
+        conflict = _sources_consistent(curr_short, curr_full or latest_succeeded_sha)
         if conflict:
-            return {
-                "prev_sha": "",
-                "prev_short": "",
-                "reliable": False,
-                "reason": conflict,
-            }
+            return _fail(
+                conflict,
+                inherit_mig=inherit_has_migration,
+                inherit_bk=inherit_backup_path,
+            )
         return {
             "prev_sha": same_sha_prev_fallback,
             "prev_short": same_sha_prev_fallback[:12],
             "reliable": True,
             "reason": "ledger_prev_sha",
+            "inherit_has_migration": inherit_has_migration,
+            "inherit_backup_path": inherit_backup_path,
         }
 
     if not succeeded_seen:
         if last_norm and last_norm[:12] != curr_short:
             last_full = last_norm if FULL_HEX_SHA_RE.fullmatch(last_norm) else ""
-            if health_norm and not _sha_tag_matches_version(
-                health_norm, last_norm[:12], last_full
+            if health_bid and not _health_build_id_matches_version(
+                health_bid, last_norm[:12], last_full
             ):
-                return {
-                    "prev_sha": "",
-                    "prev_short": "",
-                    "reliable": False,
-                    "reason": "prev_source_mismatch_live_health",
-                }
+                return _fail("prev_source_mismatch_live_health")
             return {
                 "prev_sha": last_full,
                 "prev_short": last_norm[:12],
                 "reliable": True,
                 "reason": "last_deployed_sha",
+                "inherit_has_migration": False,
+                "inherit_backup_path": "",
             }
 
-    return {
-        "prev_sha": "",
-        "prev_short": "",
-        "reliable": False,
-        "reason": "no_prior_healthy_version",
-    }
+    return _fail("no_prior_healthy_version")
 
 
 def resolve_prev_healthy_short(
@@ -983,6 +997,62 @@ def select_host_images_to_prune(
     }
 
 
+def _redact_paths_balanced(text: str) -> str:
+    """Redact quoted/unquoted POSIX, file://, and Windows paths including balanced inner parens."""
+    text = _QUOTED_ABS_PATH_RE.sub(r"\1<path>\1", text)
+    stop_chars = set(" \t\r\n[]{}'\",;<>")
+    start_before = set(" \t\r\n([{\"'=:,;")
+    out: list[str] = []
+    n = len(text)
+    i = 0
+    while i < n:
+        ch = text[i]
+        can_start = i == 0 or text[i - 1] in start_before
+        if can_start and text[i : i + 7].lower() == "file://":
+            prefix_len = 7
+        elif (
+            can_start
+            and ch.isalpha()
+            and i + 3 < n
+            and text[i + 1 : i + 3] == ":\\"
+            and text[i + 3] not in stop_chars
+            and text[i + 3] not in "()"
+        ):
+            prefix_len = 3
+        elif (
+            can_start
+            and ch == "/"
+            and i + 1 < n
+            and text[i + 1] not in stop_chars
+            and text[i + 1] not in "()"
+        ):
+            prefix_len = 1
+        else:
+            out.append(ch)
+            i += 1
+            continue
+
+        out.append("<path>")
+        i += prefix_len
+        paren_depth = 0
+        while i < n:
+            c = text[i]
+            if c == "(":
+                paren_depth += 1
+                i += 1
+            elif c == ")":
+                if paren_depth > 0:
+                    paren_depth -= 1
+                    i += 1
+                else:
+                    break
+            elif c in stop_chars:
+                break
+            else:
+                i += 1
+    return "".join(out)
+
+
 def _sanitize_summary(raw: str | None) -> str | None:
     if raw is None:
         return None
@@ -991,10 +1061,7 @@ def _sanitize_summary(raw: str | None) -> str | None:
         return None
     text = _SENSITIVE_KV_RE.sub(lambda m: f"{m.group(0)[:m.start(2) - m.start(0)]}{m.group(2)}[REDACTED]", text)
     text = _AUTH_SCHEME_RE.sub(r"\1\2[REDACTED]", text)
-    text = _QUOTED_ABS_PATH_RE.sub(r"\1<path>\1", text)
-    text = _FILE_URI_RE.sub("<path>", text)
-    text = _WIN_PATH_RE.sub("<path>", text)
-    text = _ABS_PATH_RE.sub("<path>", text)
+    text = _redact_paths_balanced(text)
     if len(text) > 240:
         text = text[:237] + "..."
     return text
@@ -1280,15 +1347,15 @@ def main() -> int:
 
     if args.cmd == "resolve-prev-healthy":
         raw_ledger = args.ledger_file.read_text(encoding="utf-8") if args.ledger_file.is_file() else ""
-        health_short = args.live_health_short
-        if not health_short and args.health_file is not None and args.health_file.is_file():
-            health_short = _extract_health_short_sha(args.health_file.read_text(encoding="utf-8"))
+        health_bid = args.live_health_short
+        if not health_bid and args.health_file is not None and args.health_file.is_file():
+            health_bid = _extract_health_build_id(args.health_file.read_text(encoding="utf-8"))
         res = resolve_prev_healthy_version(
             raw_ledger,
             args.last_sha,
             args.current_short,
             current_sha=args.current_sha,
-            live_health_short=health_short,
+            live_health_short=health_bid,
         )
         print(json.dumps(res, ensure_ascii=False, separators=(",", ":")))
         return 0

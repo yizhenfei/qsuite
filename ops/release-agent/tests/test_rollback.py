@@ -2656,3 +2656,33 @@ def test_step1_preflight_allows_same_sha_force_redeploy_rollback(tmp_path: Path)
     )
     assert pre_bad["sha_conflict_error"] is not None
     assert "does not match C prev_sha" in pre_bad["sha_conflict_error"]
+
+    # Unrecognized action ("deploz") on succeeded intermediate entry MUST fail closed (never skipped)!
+    (compose / "release-history.jsonl").write_text(
+        "\n".join(
+            [
+                json.dumps(_ledger_entry(target_sha=SHA_B, prev_sha=SHA_A, has_migration=False)),
+                json.dumps(
+                    _ledger_entry(
+                        action="deploz",
+                        target_sha=SHA_C,
+                        prev_sha=SHA_B,
+                        has_migration=True,
+                        pre_migration_backup=str(bk_bc),
+                    )
+                ),
+                json.dumps(_ledger_entry(target_sha=SHA_C, prev_sha=SHA_B, has_migration=False)),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    pre_deploz = _run_local_step1(
+        compose,
+        prev_short=SHA_B[:12],
+        prev_sha=SHA_B,
+        target_short=SHA_C[:12],
+        target_sha=SHA_C,
+    )
+    assert pre_deploz["sha_conflict_error"]
+    assert "unrecognized action" in pre_deploz["sha_conflict_error"]

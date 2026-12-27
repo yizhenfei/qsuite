@@ -694,15 +694,13 @@ prune_remote_host_docker_artifacts() {
   local plan_file="${TMP_DIR}/host-prune-plan.json"
   local refs_file="${TMP_DIR}/host-prune-refs.txt"
   local prune_out_file="${TMP_DIR}/host-prune-out.json"
-  local images_allowed=1
 
   if [[ "${PREV_HEALTHY_RELIABLE}" -ne 1 || -z "${PREV_HEALTHY_SHORT}" ]]; then
-    images_allowed=0
-    log "WARN: 无法从完整 SHA 可靠确认上一健康版本（reason=${PREV_HEALTHY_REASON:-unknown}），Fail-Closed 跳过宿主机旧 SHA 镜像删除（仍执行 Build Cache 清理）"
+    log "WARN: 无法从完整三源身份可靠确认上一健康版本（reason=${PREV_HEALTHY_REASON:-unknown}），Fail-Closed 跳过全部宿主机 Docker 镜像与缓存清理（生产部署已成功）"
+    return 0
   fi
 
-  if [[ "${images_allowed}" -eq 1 ]]; then
-    if ! ssh "${SSH_OPTS[@]}" "${DEPLOY_SSH_TARGET}" bash -s <<'REMOTE_DOCKER_LIST' > "${snap_file}"
+  if ! ssh "${SSH_OPTS[@]}" "${DEPLOY_SSH_TARGET}" bash -s <<'REMOTE_DOCKER_LIST' > "${snap_file}"
 set -euo pipefail
 running_cids="$(docker ps -q)"
 echo "__RUNNING_CIDS_START__"
@@ -797,14 +795,9 @@ refs = doc.get("prune_refs") or []
 Path(refs_path).write_text(("\n".join(refs) + ("\n" if refs else "")), encoding="utf-8")
 PY
     then
-      log "WARN: 运行容器镜像列表不完整或计算待清理集合失败（生产部署已成功），Fail-Closed 跳过宿主机旧镜像删除（仍执行 Build Cache 清理）"
-      printf '{"prune_refs":[],"kept_refs":[],"skipped_reason":"incomplete_running_containers","root_used_before":""}\n' > "${plan_file}"
-      : > "${refs_file}"
+      log "WARN: 运行容器镜像列表不完整或计算待清理集合失败（生产部署已成功），Fail-Closed 跳过宿主机旧镜像删除与 docker image prune"
+      return 0
     fi
-  else
-    printf '{"prune_refs":[],"kept_refs":[],"skipped_reason":"unverified_prev_healthy","root_used_before":""}\n' > "${plan_file}"
-    : > "${refs_file}"
-  fi
 
   local remote_prune_py
   remote_prune_py='import json, subprocess, sys
@@ -1111,10 +1104,35 @@ for idx in range(len(entries) - 1, -1, -1):
 if latest_idx < 0:
     reject("release-history.jsonl has no succeeded entry")
 latest = entries[latest_idx]
+latest_action = latest.get("action")
+if latest_action is not None and (
+    type(latest_action) is not str or latest_action.strip() not in ("deploy", "rollback")
+):
+    reject(f"ledger latest succeeded entry has unrecognized action: {latest_action!r}")
 if latest.get("target_sha") != curr_sha or latest.get("prev_sha") != prev_sha:
     reject("helper current_sha/prev_sha disagrees with release-history.jsonl latest succeeded entry")
 if type(latest.get("has_migration")) is not bool or latest["has_migration"] is not has_mig:
     reject("helper has_migration disagrees with release-history.jsonl latest succeeded entry")
+# 严禁静默跳过任何未知 action 的中间成功记录，并校验同 SHA 连续重发迁移标记一致
+for idx_prev in range(latest_idx - 1, -1, -1):
+    pe = entries[idx_prev]
+    if pe.get("result") != "succeeded":
+        continue
+    pe_action = pe.get("action")
+    if pe_action is not None and (
+        type(pe_action) is not str or pe_action.strip() not in ("deploy", "rollback")
+    ):
+        reject(f"ledger entry[{idx_prev}] has unrecognized action: {pe_action!r}")
+    if pe.get("target_sha") == curr_sha:
+        norm_pe_action = "deploy" if pe_action is None else pe_action.strip()
+        if norm_pe_action != "deploy" or pe.get("prev_sha") != prev_sha:
+            reject(f"ledger same-SHA entry[{idx_prev}] conflicts with latest succeeded release")
+        if type(pe.get("has_migration")) is not bool or pe["has_migration"] is not has_mig:
+            reject(f"ledger same-SHA entry[{idx_prev}] has_migration conflicts with latest succeeded release")
+        if str(pe.get("pre_migration_backup") or "").strip() != str(latest.get("pre_migration_backup") or "").strip():
+            reject(f"ledger same-SHA entry[{idx_prev}] pre_migration_backup conflicts with latest succeeded release")
+        continue
+    break
 
 # 涉及迁移或已执行 DB 恢复时，强制校验 helper 回包的 pre_migration_backup 与 --verified-backup 及台账字面严格一致
 if has_mig or after_db or verified_backup:
@@ -1363,6 +1381,9 @@ TARGET_SHA="$(git rev-parse HEAD)"
 
 CI_VERIFIED=0
 HAS_MIGRATION=0
+NEED_PRE_MIGRATION_BACKUP=0
+INHERIT_HAS_MIGRATION=0
+INHERIT_BACKUP_PATH=""
 NOTIFY_PROTOCOL_CLI=0
 LIVE_SHA=""
 LIVE_SHORT=""
@@ -1423,7 +1444,7 @@ if [[ "${BUILD_ONLY}" -ne 1 ]]; then
     --health-file "${TMP_DIR}/health.json" \
     --current-short "${BUILD_SHA}" \
     --current-sha "${TARGET_SHA}")"
-  IFS=$'\t' read -r PREV_HEALTHY_RELIABLE PREV_HEALTHY_SHORT PREV_HEALTHY_SHA PREV_HEALTHY_REASON < <(
+  IFS=$'\t' read -r PREV_HEALTHY_RELIABLE PREV_HEALTHY_SHORT PREV_HEALTHY_SHA PREV_HEALTHY_REASON INHERIT_HAS_MIGRATION INHERIT_BACKUP_PATH < <(
     python3 - "${prev_healthy_json}" <<'PY'
 import json, sys
 d = json.loads(sys.argv[1])
@@ -1432,15 +1453,22 @@ print(
     d.get("prev_short") or "",
     d.get("prev_sha") or "",
     d.get("reason") or "",
+    "1" if d.get("inherit_has_migration") else "0",
+    d.get("inherit_backup_path") or "",
     sep="\t",
 )
 PY
   )
-  # 同 SHA --force-redeploy 时，台账 prev_sha 须保持上一不同健康版本，严禁写入 prev_sha == target_sha
+  # 同 SHA --force-redeploy 时，台账 prev_sha 须保持上一不同健康版本，并继承首次 B->C 的迁移链与 pre_migration_backup
   if [[ -n "${LIVE_SHA}" && "${LIVE_SHA}" != "${TARGET_SHA}" ]]; then
     LEDGER_PREV_SHA="${LIVE_SHA}"
   else
     LEDGER_PREV_SHA="${PREV_HEALTHY_SHA}"
+    if [[ "${INHERIT_HAS_MIGRATION}" -eq 1 ]]; then
+      HAS_MIGRATION=1
+      BACKUP_PATH="${INHERIT_BACKUP_PATH}"
+      log "同 SHA --force-redeploy 继承首次迁移标记 has_migration=true 及既有热备记录: ${BACKUP_PATH:-<none>}"
+    fi
   fi
 
   RELEASE_STARTED_AT="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
@@ -1469,6 +1497,7 @@ print(1 if d["full_image"] else 0, 1 if d["has_migration"] else 0, 1 if d["notif
     fi
     if [[ "${DIFF_MIGRATION}" -eq 1 ]]; then
       HAS_MIGRATION=1
+      NEED_PRE_MIGRATION_BACKUP=1
       log "检测到 SQLite Schema/迁移路径变更，将在切换容器前自动执行在线热备"
     fi
     if [[ "${DIFF_PROTO}" -eq 1 ]]; then
@@ -1706,8 +1735,8 @@ REMOTE_PACK
     "${NEED_WORKER_FULL}" "${LOCAL_WORKER_IMAGE}"
 fi
 
-# 6. 迁移前安全点（若含 Schema 变更且线上 qsuited 正在运行）
-if [[ "${HAS_MIGRATION}" -eq 1 ]]; then
+# 6. 迁移前安全点（仅首次 B->C 含新 Schema 变更且线上 qsuited 正在运行时执行；同 SHA 重发沿用既有迁移前备份，绝不以迁移后库覆盖旧热备）
+if [[ "${NEED_PRE_MIGRATION_BACKUP}" -eq 1 ]]; then
   update_remote_release_progress "backing_up"
   BACKUP_DEST="${DEPLOY_COMPOSE_DIR}/backups/pre-release-${LIVE_SHORT:-init}-to-${BUILD_SHA}.db"
   log "执行迁移前在线热备: ${BACKUP_DEST}"

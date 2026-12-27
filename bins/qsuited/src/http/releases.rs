@@ -373,6 +373,32 @@ fn is_path_body_byte(b: u8) -> bool {
         )
 }
 
+fn consume_balanced_path(bytes: &[u8], start: usize) -> usize {
+    let mut i = start;
+    let mut paren_depth: usize = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'(' => {
+                paren_depth += 1;
+                i += 1;
+            }
+            b')' => {
+                if paren_depth > 0 {
+                    paren_depth -= 1;
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+            b if is_path_body_byte(b) => {
+                i += 1;
+            }
+            _ => break,
+        }
+    }
+    i
+}
+
 fn redact_unix_paths(input: &str) -> String {
     let bytes = input.as_bytes();
     let lower = input.to_ascii_lowercase();
@@ -405,10 +431,7 @@ fn redact_unix_paths(input: &str) -> String {
             );
         if can_start_path && lower_bytes.get(i..i + 7) == Some(b"file://") {
             out.push_str("<path>");
-            i += 7;
-            while i < bytes.len() && is_path_body_byte(bytes[i]) {
-                i += 1;
-            }
+            i = consume_balanced_path(bytes, i + 7);
             continue;
         }
         if can_start_path
@@ -417,10 +440,7 @@ fn redact_unix_paths(input: &str) -> String {
             && bytes.get(i + 3).is_some_and(|&b| is_path_body_byte(b))
         {
             out.push_str("<path>");
-            i += 3;
-            while i < bytes.len() && is_path_body_byte(bytes[i]) {
-                i += 1;
-            }
+            i = consume_balanced_path(bytes, i + 3);
             continue;
         }
         if bytes[i] == b'/'
@@ -428,10 +448,7 @@ fn redact_unix_paths(input: &str) -> String {
             && bytes.get(i + 1).is_some_and(|&b| is_path_body_byte(b))
         {
             out.push_str("<path>");
-            i += 1;
-            while i < bytes.len() && is_path_body_byte(bytes[i]) {
-                i += 1;
-            }
+            i = consume_balanced_path(bytes, i + 1);
             continue;
         }
         let ch = input[i..].chars().next().expect("valid utf-8 boundary");

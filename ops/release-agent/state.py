@@ -57,7 +57,7 @@ _SAFE_SHA_RE = re.compile(r"^[0-9a-f]{7,64}$")
 _SAFE_RELEASE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _SAFE_BUILD_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _RFC3339_TS_RE = re.compile(
-    r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$"
+    r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$"
 )
 _SENSITIVE_ID_SUBSTRINGS: tuple[str, ...] = (
     "password",
@@ -82,9 +82,6 @@ _AUTH_SCHEME_RE = re.compile(
     r"(?i)\b(Bearer|Basic)(\s+)(?:\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'|[^\s,;)\]}\"']+)"
 )
 _QUOTED_ABS_PATH_RE = re.compile(r"([\"'])(?:file://|/[A-Za-z0-9._~+@%-]|[A-Za-z]:\\)[^\"']*\1")
-_FILE_URI_RE = re.compile(r"(?i)\bfile://[^\s\"'()\[\]{},;<>]+")
-_ABS_PATH_RE = re.compile(r"(?<![A-Za-z0-9_/])/(?:[^\s\"'()\[\]{},;<>]+)")
-_WIN_PATH_RE = re.compile(r"(?<![A-Za-z0-9_])[A-Za-z]:\\[^\s\"'()\[\]{},;<>]+")
 
 VERIFIED_OUTCOMES: frozenset[str] = frozenset(
     {"verified", "healthy", "up_to_date", "skipped"}
@@ -638,6 +635,62 @@ except Exception:
 '''
 
 
+def _redact_paths_balanced(text: str) -> str:
+    """Redact quoted/unquoted POSIX, file://, and Windows paths including balanced inner parens."""
+    text = _QUOTED_ABS_PATH_RE.sub(r"\1<path>\1", text)
+    stop_chars = set(" \t\r\n[]{}'\",;<>")
+    start_before = set(" \t\r\n([{\"'=:,;")
+    out: list[str] = []
+    n = len(text)
+    i = 0
+    while i < n:
+        ch = text[i]
+        can_start = i == 0 or text[i - 1] in start_before
+        if can_start and text[i : i + 7].lower() == "file://":
+            prefix_len = 7
+        elif (
+            can_start
+            and ch.isalpha()
+            and i + 3 < n
+            and text[i + 1 : i + 3] == ":\\"
+            and text[i + 3] not in stop_chars
+            and text[i + 3] not in "()"
+        ):
+            prefix_len = 3
+        elif (
+            can_start
+            and ch == "/"
+            and i + 1 < n
+            and text[i + 1] not in stop_chars
+            and text[i + 1] not in "()"
+        ):
+            prefix_len = 1
+        else:
+            out.append(ch)
+            i += 1
+            continue
+
+        out.append("<path>")
+        i += prefix_len
+        paren_depth = 0
+        while i < n:
+            c = text[i]
+            if c == "(":
+                paren_depth += 1
+                i += 1
+            elif c == ")":
+                if paren_depth > 0:
+                    paren_depth -= 1
+                    i += 1
+                else:
+                    break
+            elif c in stop_chars:
+                break
+            else:
+                i += 1
+    return "".join(out)
+
+
 def _sanitize_release_summary(raw: str | None) -> str | None:
     if raw is None:
         return None
@@ -649,10 +702,7 @@ def _sanitize_release_summary(raw: str | None) -> str | None:
         text,
     )
     text = _AUTH_SCHEME_RE.sub(r"\1\2[REDACTED]", text)
-    text = _QUOTED_ABS_PATH_RE.sub(r"\1<path>\1", text)
-    text = _FILE_URI_RE.sub("<path>", text)
-    text = _WIN_PATH_RE.sub("<path>", text)
-    text = _ABS_PATH_RE.sub("<path>", text)
+    text = _redact_paths_balanced(text)
     if len(text) > 240:
         text = text[:237] + "..."
     return text
