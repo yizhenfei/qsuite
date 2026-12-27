@@ -36,10 +36,10 @@ use std::{
 };
 
 #[derive(Clone, Copy, Default)]
-struct ExternalMeter {
-    wall: Duration,
-    busy: Duration,
-    queue: Duration,
+pub(super) struct ExternalMeter {
+    pub(super) wall: Duration,
+    pub(super) busy: Duration,
+    pub(super) queue: Duration,
 }
 
 thread_local! {
@@ -52,6 +52,10 @@ thread_local! {
 
 fn take_external_meter() -> ExternalMeter {
     EXTERNAL_METER.replace(ExternalMeter::default())
+}
+
+pub(super) fn peek_external_meter() -> ExternalMeter {
+    EXTERNAL_METER.with(Cell::get)
 }
 
 fn meter_external_segment(started: Instant, threads: usize) -> Instant {
@@ -981,7 +985,7 @@ impl ComputeKernel {
         context: ChunkContext,
         on_progress: Option<&mut dyn FnMut(KernelProgress)>,
         stats: &mut ChunkExecStats,
-        probe: Option<&mut crate::observe::Probe>,
+        mut probe: Option<&mut crate::observe::Probe>,
     ) -> Result<ComputeResponse, ProtoError> {
         let ChunkContext {
             req_id,
@@ -1008,16 +1012,57 @@ impl ComputeKernel {
             None
         };
         let data = self.admitted_session(admission.clone());
-        if !matches!(request, ComputeRequest::FinalizeRound(_)) {
-            check_stop(&stop)?;
+        if !matches!(request, ComputeRequest::FinalizeRound(_))
+            && let Err(e) = check_stop(&stop)
+        {
+            if let Some(rc) = probe.as_deref_mut().and_then(|p| p.rank_corr.as_mut()) {
+                rc.failed_phase = Some("pre_kernel");
+                rc.error_kind = Some(e.error_kind());
+            }
+            return Err(e);
         }
-        let bytes = self
+        let observe_entry = probe.as_ref().is_some_and(|p| p.rank_corr.is_some());
+        let entry_start = observe_entry.then(Instant::now);
+        let bytes = match self
             .estimate_private_bytes_for_limit(&request, guard.safe_limit_bytes(), &data)
-            .map_err(|e| admission.failure.lock().unwrap().take().unwrap_or(e))?;
+            .map_err(|e| admission.failure.lock().unwrap().take().unwrap_or(e))
+        {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                if let Some(rc) = probe.as_deref_mut().and_then(|p| p.rank_corr.as_mut()) {
+                    rc.entry_reserve_wall_us = entry_start.map(|s| crate::observe::us(s.elapsed()));
+                    rc.entry_memory_wait_us =
+                        Some(crate::observe::us(*admission.wait.lock().unwrap()));
+                    let (hits, reqs) = admission.field_cache_counts();
+                    rc.total_field_cache_hits = hits;
+                    rc.total_field_cache_requests = reqs;
+                    rc.failed_phase = Some("entry_reserve");
+                    rc.error_kind = Some(e.error_kind());
+                }
+                return Err(e);
+            }
+        };
         let held = admission.reserve_entry(bytes);
-        stats.memory_wait_ms = admission.wait.lock().unwrap().as_millis() as u64;
-        let _private = held?;
-        let initial_wait = *admission.wait.lock().unwrap();
+        let entry_wait = *admission.wait.lock().unwrap();
+        stats.memory_wait_ms = entry_wait.as_millis() as u64;
+        if let Some(rc) = probe.as_deref_mut().and_then(|p| p.rank_corr.as_mut()) {
+            rc.entry_reserve_wall_us = entry_start.map(|s| crate::observe::us(s.elapsed()));
+            rc.entry_memory_wait_us = Some(crate::observe::us(entry_wait));
+        }
+        let _private = match held {
+            Ok(private) => private,
+            Err(e) => {
+                if let Some(rc) = probe.as_deref_mut().and_then(|p| p.rank_corr.as_mut()) {
+                    let (hits, reqs) = admission.field_cache_counts();
+                    rc.total_field_cache_hits = hits;
+                    rc.total_field_cache_requests = reqs;
+                    rc.failed_phase = Some("entry_reserve");
+                    rc.error_kind = Some(e.error_kind());
+                }
+                return Err(e);
+            }
+        };
+        let initial_wait = entry_wait;
         let started = Instant::now();
         ComputePool::take_batch_meter();
         take_external_meter();
@@ -1028,7 +1073,7 @@ impl ComputeKernel {
             on_progress,
             data,
             Some(admission.clone()),
-            probe,
+            probe.as_deref_mut(),
         );
         let pool = ComputePool::take_batch_meter();
         let ext = take_external_meter();
@@ -1041,7 +1086,16 @@ impl ComputeKernel {
         stats.compute_core_secs =
             compute_chunk_core_secs(started.elapsed(), pool, ext, fetch, run_wait);
         stats.is_cpu_time_exact = false;
-        if let Some(error) = admission.failure.lock().unwrap().take() {
+        let failure = admission.failure.lock().unwrap().take();
+        if let Some(rc) = probe.and_then(|p| p.rank_corr.as_mut()) {
+            let (hits, reqs) = admission.field_cache_counts();
+            rc.total_field_cache_hits = hits;
+            rc.total_field_cache_requests = reqs;
+            if let Some(err) = failure.as_ref().or(result.as_ref().err()) {
+                rc.error_kind.get_or_insert_with(|| err.error_kind());
+            }
+        }
+        if let Some(error) = failure {
             return Err(error);
         }
         if let Ok(out) = &result {
@@ -1143,7 +1197,9 @@ impl ComputeKernel {
             ComputeRequest::ComputeMarketStats(req) => session.compute_market_stats(*req, stop),
             #[cfg(feature = "backtest")]
             ComputeRequest::RunCryptoBacktest(req) => session.run_crypto_backtest(*req, stop),
-            other => session.execute_observed(other, stop, on_progress, probe),
+            other => {
+                session.execute_observed(other, stop, on_progress, probe, admission.as_deref())
+            }
         };
         if release || is_curate_inspect {
             self.release_after_session(admission.as_deref(), release, |pressure| {
@@ -1443,7 +1499,7 @@ impl KernelSession<'_> {
         stop: &AtomicBool,
         on_progress: Option<&mut dyn FnMut(KernelProgress)>,
     ) -> Result<ComputeResponse, ProtoError> {
-        self.execute_observed(request, stop, on_progress, None)
+        self.execute_observed(request, stop, on_progress, None, None)
     }
     fn execute_observed(
         &mut self,
@@ -1451,6 +1507,7 @@ impl KernelSession<'_> {
         stop: &AtomicBool,
         on_progress: Option<&mut dyn FnMut(KernelProgress)>,
         probe: Option<&mut crate::observe::Probe>,
+        admission: Option<&ChunkAdmission>,
     ) -> Result<ComputeResponse, ProtoError> {
         use ComputeResponse::*;
         if !matches!(request, ComputeRequest::FinalizeRound(_)) {
@@ -1473,7 +1530,9 @@ impl KernelSession<'_> {
             ComputeRequest::FinalizeGru(req) => {
                 RunGruTrain(Box::new(self.finalize_gru(req, stop)?))
             }
-            ComputeRequest::EvalGru(req) => EvalGru(Box::new(self.eval_gru(req, stop)?)),
+            ComputeRequest::EvalGru(req) => EvalGru(Box::new(
+                self.eval_gru_observed(req, stop, probe, admission)?,
+            )),
             ComputeRequest::PrepareCombine(req) => {
                 CombinePrepared(self.prepare_combine(req, stop)?)
             }

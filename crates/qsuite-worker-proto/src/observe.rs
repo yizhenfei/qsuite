@@ -286,6 +286,12 @@ pub struct Action {
     pub total_folds: Option<usize>,
     pub offset: Option<usize>,
     pub seeds: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub queries: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub targets: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pairs: Option<usize>,
 }
 
 impl Action {
@@ -300,6 +306,9 @@ impl Action {
             total_folds: None,
             offset: None,
             seeds: None,
+            queries: None,
+            targets: None,
+            pairs: None,
         };
         match req {
             ComputeRequest::PrepareGru(r) => {
@@ -330,6 +339,32 @@ impl Action {
                 a.expressions = Some(r.items.len());
             }
             ComputeRequest::EvalSeeds(r) => a.expressions = Some(r.items.len()),
+            ComputeRequest::EvalGru(r) => match &r.task {
+                crate::GruEvalTask::CorrMatrix { queries, targets } => {
+                    a.action = "corr_matrix";
+                    a.queries = Some(queries.len());
+                    a.targets = Some(targets.len());
+                    let pairs = if targets.is_empty() {
+                        let n = queries.len();
+                        n.saturating_mul(n.saturating_add(1)) / 2
+                    } else {
+                        queries
+                            .iter()
+                            .flat_map(|(q_id, _)| {
+                                targets.iter().filter(move |(t_id, _)| q_id != t_id)
+                            })
+                            .count()
+                    };
+                    a.pairs = Some(pairs);
+                }
+                crate::GruEvalTask::CorrPairSpill { left, right } => {
+                    a.action = "corr_pair_spill";
+                    a.queries = Some(1);
+                    a.targets = Some(usize::from(left.0 != right.0));
+                    a.pairs = Some(1);
+                }
+                _ => {}
+            },
             _ => {}
         }
         a
@@ -356,6 +391,9 @@ fn selected(key: &Key, kind: ComputeKind, every: u64) -> bool {
     let mut bytes = [0; 8];
     bytes.copy_from_slice(&hash[..8]);
     u64::from_le_bytes(bytes).is_multiple_of(every)
+}
+pub fn is_selected(key: &Key, kind: ComputeKind) -> bool {
+    sink().is_some_and(|s| selected(key, kind, s.every))
 }
 pub fn sample(key: &Key, kind: ComputeKind, worker: bool) -> bool {
     let Some(s) = sink() else { return false };
@@ -397,10 +435,150 @@ fn quota(counter: &AtomicU64, minute: u64, max: u64) -> bool {
     }
 }
 
+#[derive(Default, Debug, Clone, Serialize)]
+pub struct RankCorrPoolPhase {
+    pub executed: bool,
+    pub wall_us: u64,
+    pub pool_wall_us: u64,
+    pub pool_busy_us: u64,
+    pub pool_queue_us: u64,
+    pub pool_queue_max_ms: u64,
+    pub pool_tail_idle_ms: u64,
+    pub pool_active_workers_max: usize,
+}
+
+#[derive(Default, Debug, Clone, Serialize)]
+pub struct RankCorrPrepareStats {
+    pub base_prepare_wall_us: u64,
+    pub cache_lookup_wall_us: u64,
+    pub unique_sources: usize,
+    pub panel_cache_hits: usize,
+    pub panel_cache_misses: usize,
+    pub gru_miss_sources: usize,
+    pub pool_miss_sources: usize,
+    pub skipped_projection: bool,
+    pub field_cache_hits: u64,
+    pub field_cache_requests: u64,
+}
+
+#[derive(Default, Debug, Clone, Serialize)]
+pub struct RankCorrGruProjectStats {
+    pub executed: bool,
+    pub completed_sources: usize,
+    pub wall_us: u64,
+    pub lease_wait_us: u64,
+    pub ext_wall_us: u64,
+    pub ext_busy_us: u64,
+    pub ext_queue_us: u64,
+    pub field_cache_hits: u64,
+    pub field_cache_requests: u64,
+}
+
+#[derive(Default, Debug, Clone, Serialize)]
+pub struct RankCorrPoolProjectStats {
+    pub waves: usize,
+    pub wave_size: usize,
+    pub completed_sources: usize,
+    #[serde(flatten)]
+    pub pool: RankCorrPoolPhase,
+    pub field_cache_hits: u64,
+    pub field_cache_requests: u64,
+}
+
+#[derive(Default, Debug, Clone, Serialize)]
+pub struct RankCorrPairwiseStats {
+    pub pairs_planned: usize,
+    pub pairs_completed: usize,
+    #[serde(flatten)]
+    pub pool: RankCorrPoolPhase,
+}
+
+#[derive(Default, Debug, Clone, Serialize)]
+pub struct RankCorrSpillStats {
+    pub same_factor: bool,
+    pub base_prepare_wall_us: u64,
+    pub left_visit_wall_us: u64,
+    pub sync_wall_us: u64,
+    pub right_visit_wall_us: u64,
+    pub scratch_bytes_written: u64,
+    pub pairs_planned: usize,
+    pub pairs_completed: usize,
+    #[serde(flatten)]
+    pub pool: RankCorrPoolPhase,
+    pub field_cache_hits: u64,
+    pub field_cache_requests: u64,
+}
+
+#[derive(Default)]
+pub struct RankCorrSpillProbe {
+    pub base_prepare_wall_us: AtomicU64,
+    pub left_visit_wall_us: AtomicU64,
+    pub sync_wall_us: AtomicU64,
+    pub right_visit_wall_us: AtomicU64,
+    pub scratch_bytes_written: AtomicU64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RankCorrObservation {
+    pub mode: &'static str,
+    pub manifest_wall_us: Option<u64>,
+    pub entry_reserve_wall_us: Option<u64>,
+    pub entry_memory_wait_us: Option<u64>,
+    pub pool_threads: usize,
+    pub effective_pool_threads: usize,
+    pub total_field_cache_hits: u64,
+    pub total_field_cache_requests: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prepare: Option<RankCorrPrepareStats>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gru_project: Option<RankCorrGruProjectStats>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pool_project: Option<RankCorrPoolProjectStats>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pairwise: Option<RankCorrPairwiseStats>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub spill: Option<RankCorrSpillStats>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub failed_phase: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_kind: Option<crate::ErrorKind>,
+}
+
+impl RankCorrObservation {
+    pub fn for_request(req: &ComputeRequest) -> Option<Self> {
+        let ComputeRequest::EvalGru(r) = req else {
+            return None;
+        };
+        let mode = match &r.task {
+            crate::GruEvalTask::CorrMatrix { .. } => "corr_matrix",
+            crate::GruEvalTask::CorrPairSpill { .. } => "corr_pair_spill",
+            _ => return None,
+        };
+        Some(Self {
+            mode,
+            manifest_wall_us: None,
+            entry_reserve_wall_us: None,
+            entry_memory_wait_us: None,
+            pool_threads: 0,
+            effective_pool_threads: 0,
+            total_field_cache_hits: 0,
+            total_field_cache_requests: 0,
+            prepare: None,
+            gru_project: None,
+            pool_project: None,
+            pairwise: None,
+            spill: None,
+            failed_phase: None,
+            error_kind: None,
+        })
+    }
+}
+
 #[derive(Default)]
 pub struct Probe {
     pub gru: Option<qsuite_gru::TrainObservation>,
     pub rank: Option<std::sync::Arc<qsuite_factor::RankObservation>>,
+    pub rank_corr: Option<RankCorrObservation>,
     pub lease: Option<Value>,
 }
 /// Submission is to the ordered report buffer. Only the controller knows
@@ -469,6 +647,10 @@ impl WorkerSample {
                     )),
                     _ => None,
                 },
+                rank_corr: s
+                    .rank
+                    .then(|| RankCorrObservation::for_request(req))
+                    .flatten(),
                 lease: None,
             },
         })
@@ -490,12 +672,18 @@ impl WorkerSample {
             "error"
         };
         emit(s, "worker", end, || {
-            json!({"key":self.key,"request":self.action,"status":status,
+            let mut obj = json!({"key":self.key,"request":self.action,"status":status,
             "kernel_status":kernel_status,"reply":reply,"report_us":report,
             "start_us":start,"elapsed_us":end.saturating_sub(start),"queue_us":self.queue_us,
             "lease_status":if self.probe.gru.is_some()&&self.probe.lease.is_none(){Some("before_lease")}else{None},
             "lease":self.probe.lease,"train":self.probe.gru.map(|p|p.snapshot()),
-            "rank":self.probe.rank.map(|p|p.snapshot()),"stats":stats})
+            "rank":self.probe.rank.map(|p|p.snapshot()),"stats":stats});
+            if let Some(rc) = self.probe.rank_corr
+                && let Some(map) = obj.as_object_mut()
+            {
+                map.insert("rank_corr".into(), json!(rc));
+            }
+            obj
         });
     }
 }

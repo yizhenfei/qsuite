@@ -1,6 +1,7 @@
 use super::*;
 
 mod boundaries;
+mod rank_corr;
 
 #[test]
 fn stalled_disconnected_and_failed_writers_drop_diagnostics() {

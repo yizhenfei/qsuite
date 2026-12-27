@@ -387,6 +387,8 @@ pub(crate) struct ChunkAdmission {
     owned: Arc<AtomicU64>,
     peak_owned: AtomicU64,
     entry_reserved: AtomicU64,
+    field_cache_hits: AtomicU64,
+    field_cache_requests: AtomicU64,
     pub(crate) failure: Mutex<Option<ProtoError>>,
     pub(crate) wait: Mutex<Duration>,
     pub(crate) prepare: Mutex<Duration>,
@@ -518,6 +520,8 @@ impl IncrementalMemoryGuard {
             owned: Arc::default(),
             peak_owned: AtomicU64::new(0),
             entry_reserved: AtomicU64::new(0),
+            field_cache_hits: AtomicU64::new(0),
+            field_cache_requests: AtomicU64::new(0),
             failure: Mutex::default(),
             wait: Mutex::default(),
             prepare: Mutex::default(),
@@ -553,6 +557,12 @@ impl IncrementalMemoryGuard {
 impl ChunkAdmission {
     pub(crate) fn peak_reserved_bytes(&self) -> u64 {
         self.peak_owned.load(Ordering::Relaxed)
+    }
+    pub(crate) fn field_cache_counts(&self) -> (u64, u64) {
+        (
+            self.field_cache_hits.load(Ordering::Relaxed),
+            self.field_cache_requests.load(Ordering::Relaxed),
+        )
     }
     pub(crate) fn guard(&self) -> &Arc<IncrementalMemoryGuard> {
         &self.guard
@@ -592,8 +602,12 @@ impl ChunkAdmission {
                     self.peak_owned
                         .fetch_max(previous + pending.peak_bytes, Ordering::Relaxed);
                     state.flights.extend(pending.missing.iter().cloned());
-                    state.requests += pending.requests as u64;
-                    state.hits += pending.requests.saturating_sub(pending.missing.len()) as u64;
+                    let reqs = pending.requests as u64;
+                    let hits = pending.requests.saturating_sub(pending.missing.len()) as u64;
+                    state.requests += reqs;
+                    state.hits += hits;
+                    self.field_cache_requests.fetch_add(reqs, Ordering::Relaxed);
+                    self.field_cache_hits.fetch_add(hits, Ordering::Relaxed);
                     return Ok(Reservation {
                         owner_bytes: self.owned.clone(),
                         guard: g.clone(),

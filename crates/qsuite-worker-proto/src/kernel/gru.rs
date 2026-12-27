@@ -754,11 +754,23 @@ impl KernelSession<'_> {
         )
     }
 
+    #[cfg(test)]
     pub(super) fn eval_gru(
         &mut self,
         req: EvalGruRequest,
         stop: &AtomicBool,
     ) -> Result<EvalGruResponse, ProtoError> {
+        self.eval_gru_observed(req, stop, None, None)
+    }
+
+    pub(super) fn eval_gru_observed(
+        &mut self,
+        req: EvalGruRequest,
+        stop: &AtomicBool,
+        probe: Option<&mut crate::observe::Probe>,
+        admission: Option<&ChunkAdmission>,
+    ) -> Result<EvalGruResponse, ProtoError> {
+        let mut rc = probe.and_then(|p| p.rank_corr.as_mut());
         let EvalGruRequest {
             eval,
             fp,
@@ -1020,104 +1032,249 @@ impl KernelSession<'_> {
             }
             GruEvalTask::CorrPairSpill { left, right } => {
                 if !blobs.is_empty() {
-                    return Err(ProtoError::Invalid("unexpected correlation attachments"));
+                    let err = ProtoError::Invalid("unexpected correlation attachments");
+                    if let Some(rc) = rc.as_deref_mut() {
+                        rc.failed_phase = Some("prepare");
+                        rc.error_kind = Some(err.error_kind());
+                    }
+                    return Err(err);
                 }
-                check_stop(stop)?;
+                if let Err(err) = check_stop(stop) {
+                    if let Some(rc) = rc.as_deref_mut() {
+                        rc.failed_phase = Some("prepare");
+                        rc.error_kind = Some(err.error_kind());
+                    }
+                    return Err(err);
+                }
                 let scratch = self.scratch.clone();
-                let (rows, _) = self.pool.evaluate_cancellable(
-                    vec![(left, right)],
-                    stop,
-                    move |(left, right), stop| {
-                        corr_pair::spill(&sessions, &eval, &left, &right, scratch.as_deref(), stop)
-                    },
-                );
-                check_stop(stop)?;
-                EvalGruResponse::CorrPairs(rows.into_iter().collect::<Result<_, _>>()?)
+                if let Some(rc) = rc.as_deref_mut() {
+                    let same_factor = left.0 == right.0;
+                    rc.pool_threads = self.pool.num_threads();
+                    rc.effective_pool_threads = self.pool.effective_threads();
+                    let fc_before = admission.map_or((0, 0), ChunkAdmission::field_cache_counts);
+                    let meter_before = ComputePool::peek_batch_meter();
+                    let wall_start = Instant::now();
+                    let spill_probe = Arc::new(crate::observe::RankCorrSpillProbe::default());
+                    let spill_probe_worker = Arc::clone(&spill_probe);
+                    let (rows, pool_stats) = self.pool.evaluate_cancellable(
+                        vec![(left, right)],
+                        stop,
+                        move |(left, right), stop| {
+                            corr_pair::spill_observed(
+                                &sessions,
+                                &eval,
+                                &left,
+                                &right,
+                                scratch.as_deref(),
+                                stop,
+                                Some(&spill_probe_worker),
+                            )
+                        },
+                    );
+                    let wall_us = crate::observe::us(wall_start.elapsed());
+                    let meter_after = ComputePool::peek_batch_meter();
+                    let fc_after = admission.map_or((0, 0), ChunkAdmission::field_cache_counts);
+                    let mut stats = crate::observe::RankCorrSpillStats {
+                        same_factor,
+                        base_prepare_wall_us: spill_probe
+                            .base_prepare_wall_us
+                            .load(Ordering::Relaxed),
+                        left_visit_wall_us: spill_probe.left_visit_wall_us.load(Ordering::Relaxed),
+                        sync_wall_us: spill_probe.sync_wall_us.load(Ordering::Relaxed),
+                        right_visit_wall_us: spill_probe
+                            .right_visit_wall_us
+                            .load(Ordering::Relaxed),
+                        scratch_bytes_written: spill_probe
+                            .scratch_bytes_written
+                            .load(Ordering::Relaxed),
+                        pairs_planned: 1,
+                        pairs_completed: 0,
+                        pool: crate::observe::RankCorrPoolPhase {
+                            executed: true,
+                            wall_us,
+                            pool_wall_us: crate::observe::us(
+                                meter_after.wall.saturating_sub(meter_before.wall),
+                            ),
+                            pool_busy_us: crate::observe::us(
+                                meter_after.busy.saturating_sub(meter_before.busy),
+                            ),
+                            pool_queue_us: crate::observe::us(
+                                meter_after.queue.saturating_sub(meter_before.queue),
+                            ),
+                            pool_queue_max_ms: pool_stats.queue_wait_max_ms,
+                            pool_tail_idle_ms: pool_stats.tail_idle_ms,
+                            pool_active_workers_max: pool_stats.active_workers,
+                        },
+                        field_cache_hits: fc_after.0.saturating_sub(fc_before.0),
+                        field_cache_requests: fc_after.1.saturating_sub(fc_before.1),
+                    };
+                    let res = (|| -> Result<Vec<_>, ProtoError> {
+                        check_stop(stop)?;
+                        rows.into_iter().collect::<Result<Vec<_>, _>>()
+                    })();
+                    match res {
+                        Ok(pairs) => {
+                            stats.pairs_completed = pairs.len();
+                            rc.spill = Some(stats);
+                            EvalGruResponse::CorrPairs(pairs)
+                        }
+                        Err(err) => {
+                            rc.failed_phase = Some("spill");
+                            rc.error_kind = Some(err.error_kind());
+                            rc.spill = Some(stats);
+                            return Err(err);
+                        }
+                    }
+                } else {
+                    let (rows, _) = self.pool.evaluate_cancellable(
+                        vec![(left, right)],
+                        stop,
+                        move |(left, right), stop| {
+                            corr_pair::spill(
+                                &sessions,
+                                &eval,
+                                &left,
+                                &right,
+                                scratch.as_deref(),
+                                stop,
+                            )
+                        },
+                    );
+                    check_stop(stop)?;
+                    EvalGruResponse::CorrPairs(rows.into_iter().collect::<Result<_, _>>()?)
+                }
             }
             GruEvalTask::CorrMatrix { queries, targets } => {
-                for (_, source) in queries.iter().chain(targets.iter()) {
-                    source.validate_combine_projection()?;
+                let fc_counts = |admission: Option<&ChunkAdmission>| {
+                    admission.map_or((0, 0), ChunkAdmission::field_cache_counts)
+                };
+                if let Some(rc) = rc.as_deref_mut() {
+                    rc.pool_threads = self.pool.num_threads();
+                    rc.effective_pool_threads = self.pool.effective_threads();
                 }
-                let base = sessions
-                    .open()
-                    .prepare_projection_shared(&eval.signal_data_request(0, FieldSet::new())?)?;
-                // A matrix uses signals aligned to the base grid. Keep these
-                // separate from the mining panels built on the source grid.
-                let scope = format!("corr_v1:{}", EvalContext(&base).panel_cache_scope(&eval));
-                let mut seen = HashSet::new();
-                let mut panels = HashMap::new();
-                let mut unique_sources = Vec::new();
-                for (id, source) in queries.iter().chain(targets.iter()) {
-                    check_stop(stop)?;
-                    let cache_key = corr_panel_cache_key(source, &blobs)?;
-                    if !seen.insert(*id) {
-                        continue;
+                let observe_rc = rc.is_some();
+                let mut prepare_stats =
+                    observe_rc.then(crate::observe::RankCorrPrepareStats::default);
+                let fc_prepare_before = if observe_rc {
+                    fc_counts(admission)
+                } else {
+                    (0, 0)
+                };
+                let prep_res = (|| -> Result<_, ProtoError> {
+                    for (_, source) in queries.iter().chain(targets.iter()) {
+                        source.validate_combine_projection()?;
                     }
-                    let origin = RecomputedPanelSource::new(&base.manifest_id, &base, &cache_key);
-                    if let Some(panel) = self.panel_cache.reusable(&scope, *id, &origin) {
-                        panels.insert(*id, panel);
-                        continue;
+                    let base_start = observe_rc.then(Instant::now);
+                    let base_res = eval
+                        .signal_data_request(0, FieldSet::new())
+                        .map_err(ProtoError::from)
+                        .and_then(|req| {
+                            sessions
+                                .open()
+                                .prepare_projection_shared(&req)
+                                .map_err(ProtoError::from)
+                        });
+                    if let (Some(ps), Some(s)) = (prepare_stats.as_mut(), base_start) {
+                        ps.base_prepare_wall_us = crate::observe::us(s.elapsed());
                     }
-                    unique_sources.push((*id, source.clone(), origin));
+                    let base = base_res?;
+                    // A matrix uses signals aligned to the base grid. Keep these
+                    // separate from the mining panels built on the source grid.
+                    let scope = format!("corr_v1:{}", EvalContext(&base).panel_cache_scope(&eval));
+                    let mut seen = HashSet::new();
+                    let mut panels = HashMap::new();
+                    let mut unique_sources = Vec::new();
+                    let lookup_start = observe_rc.then(Instant::now);
+                    let lookup_res = (|| -> Result<(), ProtoError> {
+                        for (id, source) in queries.iter().chain(targets.iter()) {
+                            check_stop(stop)?;
+                            let cache_key = corr_panel_cache_key(source, &blobs)?;
+                            if !seen.insert(*id) {
+                                continue;
+                            }
+                            let origin =
+                                RecomputedPanelSource::new(&base.manifest_id, &base, &cache_key);
+                            if let Some(panel) = self.panel_cache.reusable(&scope, *id, &origin) {
+                                if let Some(ps) = prepare_stats.as_mut() {
+                                    ps.unique_sources = ps.unique_sources.saturating_add(1);
+                                    ps.panel_cache_hits = ps.panel_cache_hits.saturating_add(1);
+                                }
+                                panels.insert(*id, panel);
+                                continue;
+                            }
+                            if let Some(ps) = prepare_stats.as_mut() {
+                                ps.unique_sources = ps.unique_sources.saturating_add(1);
+                                ps.panel_cache_misses = ps.panel_cache_misses.saturating_add(1);
+                            }
+                            unique_sources.push((*id, source.clone(), origin));
+                        }
+                        Ok(())
+                    })();
+                    if let (Some(ps), Some(s)) = (prepare_stats.as_mut(), lookup_start) {
+                        ps.cache_lookup_wall_us = crate::observe::us(s.elapsed());
+                    }
+                    lookup_res?;
+                    // Run GRU projections directly on the leased core and release the
+                    // external lease BEFORE submitting non-GRU waves or pairwise work
+                    // to ComputePool, preventing self-deadlock when external_leased
+                    // fills effective_threads (worker_limit == 0).
+                    let mut gru_sources = Vec::new();
+                    let mut pool_sources = Vec::new();
+                    for item in unique_sources {
+                        if matches!(item.1, WireFactorSource::Gru { .. }) {
+                            gru_sources.push(item);
+                        } else {
+                            pool_sources.push(item);
+                        }
+                    }
+                    if let Some(ps) = prepare_stats.as_mut() {
+                        ps.gru_miss_sources = gru_sources.len();
+                        ps.pool_miss_sources = pool_sources.len();
+                        ps.skipped_projection = ps.panel_cache_misses == 0;
+                    }
+                    Ok((base, scope, panels, gru_sources, pool_sources))
+                })();
+                if let Some(mut ps) = prepare_stats {
+                    let fc_after = fc_counts(admission);
+                    ps.field_cache_hits = fc_after.0.saturating_sub(fc_prepare_before.0);
+                    ps.field_cache_requests = fc_after.1.saturating_sub(fc_prepare_before.1);
+                    if let Some(rc) = rc.as_deref_mut() {
+                        rc.prepare = Some(ps);
+                    }
                 }
-                // Run GRU projections directly on the leased core and release the
-                // external lease BEFORE submitting non-GRU waves or pairwise work
-                // to ComputePool, preventing self-deadlock when external_leased
-                // fills effective_threads (worker_limit == 0).
-                let mut gru_sources = Vec::new();
-                let mut pool_sources = Vec::new();
-                for item in unique_sources {
-                    if matches!(item.1, WireFactorSource::Gru { .. }) {
-                        gru_sources.push(item);
-                    } else {
-                        pool_sources.push(item);
+                let (base, scope, mut panels, gru_sources, pool_sources) = match prep_res {
+                    Ok(ok) => ok,
+                    Err(err) => {
+                        if let Some(rc) = rc.as_deref_mut() {
+                            rc.failed_phase = Some("prepare");
+                            rc.error_kind = Some(err.error_kind());
+                        }
+                        return Err(err);
                     }
-                }
+                };
                 let blobs = Arc::new(blobs);
                 if !gru_sources.is_empty() {
-                    let lease = self.lease_external(1, stop)?;
-                    for (id, source, origin) in gru_sources {
-                        check_stop(stop)?;
-                        let mut data = sessions.open();
-                        let panel = project_source(
-                            &mut data,
-                            &base,
-                            &eval,
-                            &source,
-                            &blobs,
-                            library.as_deref(),
-                            true,
-                            stop,
-                            |signals| {
-                                EvalContext(&base).extract_dedup_panel_from_signals(signals, &eval)
-                            },
-                        )?;
-                        self.panel_cache
-                            .insert_reusable(&scope, id, panel.clone(), origin);
-                        panels.insert(id, panel);
-                    }
-                    drop(lease);
-                }
-                let wave_size = self
-                    .pool
-                    .num_threads()
-                    .clamp(1, MAX_CORR_PROJECTION_CONCURRENCY);
-                let mut remaining = pool_sources.into_iter();
-                loop {
-                    let wave: Vec<_> = remaining.by_ref().take(wave_size).collect();
-                    if wave.is_empty() {
-                        break;
-                    }
-                    check_stop(stop)?;
-                    let sessions = sessions.clone();
-                    let base = base.clone();
-                    let eval = eval.clone();
-                    let blobs = blobs.clone();
-                    let library = library.clone();
-                    let (panel_rows, _) = self.pool.evaluate_cancellable(
-                        wave,
-                        stop,
-                        move |(id, source, origin), stop| -> Result<_, ProtoError> {
+                    let gru_wall = observe_rc.then(Instant::now);
+                    let ext_before = observe_rc.then(super::peek_external_meter);
+                    let fc_before = if observe_rc {
+                        fc_counts(admission)
+                    } else {
+                        (0, 0)
+                    };
+                    let mut gru_stats =
+                        observe_rc.then(|| crate::observe::RankCorrGruProjectStats {
+                            executed: true,
+                            ..Default::default()
+                        });
+                    let gru_res = (|| -> Result<(), ProtoError> {
+                        let lease_start = observe_rc.then(Instant::now);
+                        let lease = self.lease_external(1, stop);
+                        if let (Some(gs), Some(s)) = (gru_stats.as_mut(), lease_start) {
+                            gs.lease_wait_us = crate::observe::us(s.elapsed());
+                        }
+                        let lease = lease?;
+                        for (id, source, origin) in gru_sources {
+                            check_stop(stop)?;
                             let mut data = sessions.open();
                             let panel = project_source(
                                 &mut data,
@@ -1133,16 +1290,148 @@ impl KernelSession<'_> {
                                         .extract_dedup_panel_from_signals(signals, &eval)
                                 },
                             )?;
-                            Ok((id, panel, origin))
-                        },
-                    );
-                    check_stop(stop)?;
-                    for row in panel_rows {
-                        let (id, panel, origin) = row?;
-                        self.panel_cache
-                            .insert_reusable(&scope, id, panel.clone(), origin);
-                        panels.insert(id, panel);
+                            self.panel_cache
+                                .insert_reusable(&scope, id, panel.clone(), origin);
+                            panels.insert(id, panel);
+                            if let Some(gs) = gru_stats.as_mut() {
+                                gs.completed_sources = gs.completed_sources.saturating_add(1);
+                            }
+                        }
+                        drop(lease);
+                        Ok(())
+                    })();
+                    if let (Some(mut gs), Some(ws)) = (gru_stats, gru_wall) {
+                        gs.wall_us = crate::observe::us(ws.elapsed());
+                        if let Some(eb) = ext_before {
+                            let ea = super::peek_external_meter();
+                            gs.ext_wall_us = crate::observe::us(ea.wall.saturating_sub(eb.wall));
+                            gs.ext_busy_us = crate::observe::us(ea.busy.saturating_sub(eb.busy));
+                            gs.ext_queue_us = crate::observe::us(ea.queue.saturating_sub(eb.queue));
+                        }
+                        let fc_after = fc_counts(admission);
+                        gs.field_cache_hits = fc_after.0.saturating_sub(fc_before.0);
+                        gs.field_cache_requests = fc_after.1.saturating_sub(fc_before.1);
+                        if let Some(rc) = rc.as_deref_mut() {
+                            rc.gru_project = Some(gs);
+                        }
                     }
+                    if let Err(err) = gru_res {
+                        if let Some(rc) = rc.as_deref_mut() {
+                            rc.failed_phase = Some("gru_project");
+                            rc.error_kind = Some(err.error_kind());
+                        }
+                        return Err(err);
+                    }
+                }
+                let wave_size = self
+                    .pool
+                    .num_threads()
+                    .clamp(1, MAX_CORR_PROJECTION_CONCURRENCY);
+                let mut pool_stats_obs =
+                    observe_rc.then(|| crate::observe::RankCorrPoolProjectStats {
+                        wave_size,
+                        ..Default::default()
+                    });
+                let pool_wall = (observe_rc && !pool_sources.is_empty()).then(Instant::now);
+                let pool_meter_before =
+                    (observe_rc && !pool_sources.is_empty()).then(ComputePool::peek_batch_meter);
+                let pool_fc_before = if observe_rc {
+                    fc_counts(admission)
+                } else {
+                    (0, 0)
+                };
+                if !pool_sources.is_empty()
+                    && let Some(ps) = pool_stats_obs.as_mut()
+                {
+                    ps.pool.executed = true;
+                }
+                let pool_res = (|| -> Result<(), ProtoError> {
+                    let mut remaining = pool_sources.into_iter();
+                    loop {
+                        let wave: Vec<_> = remaining.by_ref().take(wave_size).collect();
+                        if wave.is_empty() {
+                            break;
+                        }
+                        check_stop(stop)?;
+                        if let Some(ps) = pool_stats_obs.as_mut() {
+                            ps.waves = ps.waves.saturating_add(1);
+                        }
+                        let sessions = sessions.clone();
+                        let base = base.clone();
+                        let eval = eval.clone();
+                        let blobs = blobs.clone();
+                        let library = library.clone();
+                        let (panel_rows, batch_stats) = self.pool.evaluate_cancellable(
+                            wave,
+                            stop,
+                            move |(id, source, origin), stop| -> Result<_, ProtoError> {
+                                let mut data = sessions.open();
+                                let panel = project_source(
+                                    &mut data,
+                                    &base,
+                                    &eval,
+                                    &source,
+                                    &blobs,
+                                    library.as_deref(),
+                                    true,
+                                    stop,
+                                    |signals| {
+                                        EvalContext(&base)
+                                            .extract_dedup_panel_from_signals(signals, &eval)
+                                    },
+                                )?;
+                                Ok((id, panel, origin))
+                            },
+                        );
+                        if let Some(ps) = pool_stats_obs.as_mut() {
+                            ps.pool.pool_queue_max_ms =
+                                ps.pool.pool_queue_max_ms.max(batch_stats.queue_wait_max_ms);
+                            ps.pool.pool_tail_idle_ms = ps
+                                .pool
+                                .pool_tail_idle_ms
+                                .saturating_add(batch_stats.tail_idle_ms);
+                            ps.pool.pool_active_workers_max = ps
+                                .pool
+                                .pool_active_workers_max
+                                .max(batch_stats.active_workers);
+                        }
+                        check_stop(stop)?;
+                        for row in panel_rows {
+                            let (id, panel, origin) = row?;
+                            self.panel_cache
+                                .insert_reusable(&scope, id, panel.clone(), origin);
+                            panels.insert(id, panel);
+                            if let Some(ps) = pool_stats_obs.as_mut() {
+                                ps.completed_sources = ps.completed_sources.saturating_add(1);
+                            }
+                        }
+                    }
+                    Ok(())
+                })();
+                if let Some(mut ps) = pool_stats_obs {
+                    if let Some(ws) = pool_wall {
+                        ps.pool.wall_us = crate::observe::us(ws.elapsed());
+                    }
+                    if let Some(mb) = pool_meter_before {
+                        let ma = ComputePool::peek_batch_meter();
+                        ps.pool.pool_wall_us = crate::observe::us(ma.wall.saturating_sub(mb.wall));
+                        ps.pool.pool_busy_us = crate::observe::us(ma.busy.saturating_sub(mb.busy));
+                        ps.pool.pool_queue_us =
+                            crate::observe::us(ma.queue.saturating_sub(mb.queue));
+                    }
+                    let fc_after = fc_counts(admission);
+                    ps.field_cache_hits = fc_after.0.saturating_sub(pool_fc_before.0);
+                    ps.field_cache_requests = fc_after.1.saturating_sub(pool_fc_before.1);
+                    if let Some(rc) = rc.as_deref_mut() {
+                        rc.pool_project = Some(ps);
+                    }
+                }
+                if let Err(err) = pool_res {
+                    if let Some(rc) = rc.as_deref_mut() {
+                        rc.failed_phase = Some("pool_project");
+                        rc.error_kind = Some(err.error_kind());
+                    }
+                    return Err(err);
                 }
                 let pairs: Vec<(i64, i64)> = if targets.is_empty() {
                     let mut out = Vec::new();
@@ -1163,13 +1452,26 @@ impl KernelSession<'_> {
                     }
                     out
                 };
+                let mut pair_stats_obs =
+                    observe_rc.then(|| crate::observe::RankCorrPairwiseStats {
+                        pairs_planned: pairs.len(),
+                        ..Default::default()
+                    });
+                let pair_wall = (observe_rc && !pairs.is_empty()).then(Instant::now);
+                let pair_meter_before =
+                    (observe_rc && !pairs.is_empty()).then(ComputePool::peek_batch_meter);
+                if !pairs.is_empty()
+                    && let Some(ps) = pair_stats_obs.as_mut()
+                {
+                    ps.pool.executed = true;
+                }
                 let panels = Arc::new(panels);
                 let workers = PairWorkers::new(
                     self.pool,
                     pairs.len(),
                     DedupRankPanel::signed_strict_correlator,
                 );
-                let (corr_rows, _) = self.pool.evaluate_cancellable(
+                let (corr_rows, batch_stats) = self.pool.evaluate_cancellable(
                     pairs,
                     stop,
                     move |(left_id, right_id), stop| -> Result<_, ProtoError> {
@@ -1184,8 +1486,44 @@ impl KernelSession<'_> {
                         Ok(corr_pair::signed_pair(left_id, right_id, res))
                     },
                 );
-                check_stop(stop)?;
-                EvalGruResponse::CorrPairs(corr_rows.into_iter().collect::<Result<_, _>>()?)
+                if let Some(ps) = pair_stats_obs.as_mut() {
+                    if let Some(ws) = pair_wall {
+                        ps.pool.wall_us = crate::observe::us(ws.elapsed());
+                    }
+                    if let Some(mb) = pair_meter_before {
+                        let ma = ComputePool::peek_batch_meter();
+                        ps.pool.pool_wall_us = crate::observe::us(ma.wall.saturating_sub(mb.wall));
+                        ps.pool.pool_busy_us = crate::observe::us(ma.busy.saturating_sub(mb.busy));
+                        ps.pool.pool_queue_us =
+                            crate::observe::us(ma.queue.saturating_sub(mb.queue));
+                    }
+                    ps.pool.pool_queue_max_ms = batch_stats.queue_wait_max_ms;
+                    ps.pool.pool_tail_idle_ms = batch_stats.tail_idle_ms;
+                    ps.pool.pool_active_workers_max = batch_stats.active_workers;
+                }
+                let pair_res = (|| -> Result<Vec<_>, ProtoError> {
+                    check_stop(stop)?;
+                    corr_rows.into_iter().collect::<Result<Vec<_>, _>>()
+                })();
+                match pair_res {
+                    Ok(out) => {
+                        if let Some(mut ps) = pair_stats_obs {
+                            ps.pairs_completed = out.len();
+                            if let Some(rc) = rc.as_deref_mut() {
+                                rc.pairwise = Some(ps);
+                            }
+                        }
+                        EvalGruResponse::CorrPairs(out)
+                    }
+                    Err(err) => {
+                        if let Some(rc) = rc {
+                            rc.pairwise = pair_stats_obs;
+                            rc.failed_phase = Some("pairwise");
+                            rc.error_kind = Some(err.error_kind());
+                        }
+                        return Err(err);
+                    }
+                }
             }
         };
         check_stop(stop)?;

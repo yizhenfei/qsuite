@@ -221,22 +221,7 @@ pub struct ComputeErrorWire {
 }
 impl From<ProtoError> for ComputeErrorWire {
     fn from(e: ProtoError) -> Self {
-        let kind = match &e {
-            ProtoError::Cancelled => ErrorKind::Cancelled,
-            ProtoError::DrainingRejected => ErrorKind::DrainingRejected,
-            ProtoError::CapabilityUnavailable(_) => ErrorKind::CapabilityUnavailable,
-            ProtoError::AbiMismatch(_) => ErrorKind::AbiMismatch,
-            ProtoError::PluginCacheMiss(_) => ErrorKind::PluginCacheMiss,
-            ProtoError::InsufficientMemory(_) => ErrorKind::InsufficientMemory,
-            ProtoError::ResourceBusy(_) => ErrorKind::ResourceBusy,
-            ProtoError::ResourceLimitExceeded(_) => ErrorKind::ResourceLimitExceeded,
-            ProtoError::InsufficientTemporaryDisk(_) => ErrorKind::InsufficientTemporaryDisk,
-            ProtoError::ManifestMismatch(_) => ErrorKind::ManifestMismatch,
-            ProtoError::Storage(_)
-            | ProtoError::Io(_)
-            | ProtoError::Eval(qsuite_eval::EvalError::DataError(_)) => ErrorKind::Transient,
-            _ => ErrorKind::DeterministicInput,
-        };
+        let kind = e.error_kind();
         Self {
             kind,
             message: match e {
@@ -260,6 +245,26 @@ impl From<ProtoError> for ComputeErrorWire {
                     | ErrorKind::ResourceBusy
             ),
             cancelled: kind == ErrorKind::Cancelled,
+        }
+    }
+}
+impl ProtoError {
+    pub fn error_kind(&self) -> ErrorKind {
+        match self {
+            ProtoError::Cancelled => ErrorKind::Cancelled,
+            ProtoError::DrainingRejected => ErrorKind::DrainingRejected,
+            ProtoError::CapabilityUnavailable(_) => ErrorKind::CapabilityUnavailable,
+            ProtoError::AbiMismatch(_) => ErrorKind::AbiMismatch,
+            ProtoError::PluginCacheMiss(_) => ErrorKind::PluginCacheMiss,
+            ProtoError::InsufficientMemory(_) => ErrorKind::InsufficientMemory,
+            ProtoError::ResourceBusy(_) => ErrorKind::ResourceBusy,
+            ProtoError::ResourceLimitExceeded(_) => ErrorKind::ResourceLimitExceeded,
+            ProtoError::InsufficientTemporaryDisk(_) => ErrorKind::InsufficientTemporaryDisk,
+            ProtoError::ManifestMismatch(_) => ErrorKind::ManifestMismatch,
+            ProtoError::Storage(_)
+            | ProtoError::Io(_)
+            | ProtoError::Eval(qsuite_eval::EvalError::DataError(_)) => ErrorKind::Transient,
+            _ => ErrorKind::DeterministicInput,
         }
     }
 }

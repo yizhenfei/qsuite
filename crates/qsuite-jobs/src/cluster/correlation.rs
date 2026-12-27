@@ -382,3 +382,26 @@ impl ComputeBatch {
         }).unwrap_or(false)
     }
 }
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct TileIdentity {
+    pub rows_start: usize,
+    pub rows_end: usize,
+    pub cols_start: usize,
+    pub cols_end: usize,
+    pub spill: bool,
+    pub units: usize,
+}
+
+impl Tile {
+    pub(super) fn identity(&self) -> TileIdentity {
+        TileIdentity {
+            rows_start: self.rows.start,
+            rows_end: self.rows.end,
+            cols_start: self.columns.start,
+            cols_end: self.columns.end,
+            spill: self.spill,
+            units: self.units(),
+        }
+    }
+}

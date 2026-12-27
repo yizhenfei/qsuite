@@ -674,11 +674,31 @@ impl Worker {
             queue_wait_ms: started.duration_since(queued).as_millis() as u64,
             ..Default::default()
         };
+        let rank_probe_slot = sample
+            .as_ref()
+            .and_then(|s| s.probe.rank_corr.as_ref())
+            .map(|_| {
+                Arc::new(Mutex::new((
+                    None::<u64>,
+                    None::<&'static str>,
+                    None::<ErrorKind>,
+                )))
+            });
         let result = catch_unwind(AssertUnwindSafe(|| {
             if flag.load(Ordering::Acquire) || reports.drain.load(Ordering::Acquire) {
+                if let Some(slot) = &rank_probe_slot {
+                    *slot.lock().unwrap() = (None, Some("pre_kernel"), Some(ErrorKind::Cancelled));
+                }
                 return Err(ProtoError::Cancelled);
             }
             if !self.capabilities.supports(&payload) {
+                if let Some(slot) = &rank_probe_slot {
+                    *slot.lock().unwrap() = (
+                        None,
+                        Some("pre_kernel"),
+                        Some(ErrorKind::CapabilityUnavailable),
+                    );
+                }
                 return Err(ProtoError::CapabilityUnavailable(format!(
                     "unsupported {:?}",
                     payload.kind()
@@ -707,19 +727,35 @@ impl Worker {
             let _batch = active_cas.as_ref().map(|c| c.pin());
             let resolved_manifest = if let Some(cas) = active_cas {
                 let expected = if is_crypto { None } else { manifest.as_deref() };
-                let (id, _) = cas.ensure_manifest(expected).map_err(|e| match e {
-                    qsuite_store::StoreError::IntegrityMismatch { .. } => {
-                        ProtoError::ManifestMismatch(e.to_string())
+                match cas.ensure_manifest(expected) {
+                    Ok((id, _)) => Some(id),
+                    Err(e) => {
+                        let proto_err = match e {
+                            qsuite_store::StoreError::IntegrityMismatch { .. } => {
+                                ProtoError::ManifestMismatch(e.to_string())
+                            }
+                            _ => ProtoError::Storage(e.to_string()),
+                        };
+                        if let Some(slot) = &rank_probe_slot {
+                            *slot.lock().unwrap() = (
+                                Some(observe::us(fetch.elapsed())),
+                                Some("manifest"),
+                                Some(proto_err.error_kind()),
+                            );
+                        }
+                        return Err(proto_err);
                     }
-                    _ => ProtoError::Storage(e.to_string()),
-                })?;
-                Some(id)
+                }
             } else if is_crypto {
                 None
             } else {
                 manifest
             };
-            stats.data_fetch_ms = fetch.elapsed().as_millis() as u64;
+            let manifest_elapsed = fetch.elapsed();
+            stats.data_fetch_ms = manifest_elapsed.as_millis() as u64;
+            if let Some(slot) = &rank_probe_slot {
+                slot.lock().unwrap().0 = Some(observe::us(manifest_elapsed));
+            }
             if let Some(entry) = reports.estimates.lock().unwrap().get_mut(&req_id) {
                 entry.last_update = Some(Instant::now());
             }
@@ -765,6 +801,26 @@ impl Worker {
             )
         }))
         .unwrap_or(Err(ProtoError::Invalid("compute task panicked")));
+        if let Some(slot) = rank_probe_slot
+            && let Some(rc) = sample.as_mut().and_then(|s| s.probe.rank_corr.as_mut())
+        {
+            let (manifest_wall_us, failed_phase, error_kind) = *slot.lock().unwrap();
+            if manifest_wall_us.is_some() {
+                rc.manifest_wall_us = manifest_wall_us;
+            }
+            if failed_phase.is_some() {
+                rc.failed_phase = failed_phase;
+            }
+            if error_kind.is_some() {
+                rc.error_kind = error_kind;
+            }
+        }
+        if let Err(err) = &result
+            && let Some(rc) = sample.as_mut().and_then(|s| s.probe.rank_corr.as_mut())
+        {
+            rc.error_kind.get_or_insert_with(|| err.error_kind());
+            rc.failed_phase.get_or_insert("panic");
+        }
         let end = Instant::now();
         stats.worker_elapsed_ms = end.duration_since(started).as_millis() as u64;
         let status = match &result {
@@ -921,7 +977,11 @@ async fn session(
                     MasterToWorker::Request { req_id, payload, manifest_id, estimated_core_secs } => {
                         if deadline.is_some() {
                             let rejected = std::time::Instant::now();
-                            let sample = WorkerSample::begin(&reports.session_id,req_id,&payload,rejected,rejected);
+                            let mut sample = WorkerSample::begin(&reports.session_id,req_id,&payload,rejected,rejected);
+                            if let Some(rc) = sample.as_mut().and_then(|s| s.probe.rank_corr.as_mut()) {
+                                rc.failed_phase = Some("draining");
+                                rc.error_kind = Some(ErrorKind::DrainingRejected);
+                            }
                             let reports = reports.clone();
                             let worker = worker.clone();
                             tokio::task::spawn_blocking(move || {

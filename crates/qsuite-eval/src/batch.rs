@@ -164,6 +164,9 @@ impl ComputePool {
     pub fn take_batch_meter() -> BatchMeter {
         METER.with(std::cell::Cell::take)
     }
+    pub fn peek_batch_meter() -> BatchMeter {
+        METER.with(std::cell::Cell::get)
+    }
     pub fn set_worker_limit(&self, limit: usize) {
         self.set_execution_budget(limit.max(1), 0);
     }

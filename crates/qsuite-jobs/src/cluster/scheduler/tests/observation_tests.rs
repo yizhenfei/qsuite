@@ -1,6 +1,8 @@
 use super::*;
 
 mod boundaries;
+#[path = "rank_corr_observation.rs"]
+mod rank_corr_observation;
 use crate::cluster::observation::{Scan, Trace};
 
 #[test]

@@ -268,22 +268,44 @@ pub(super) fn spill(
     scratch: Option<&dyn ScratchAdmission>,
     stop: &AtomicBool,
 ) -> Result<SignedCorrPair, ProtoError> {
+    spill_observed(sessions, eval, left, right, scratch, stop, None)
+}
+
+pub(super) fn spill_observed(
+    sessions: &AdmittedSessionFactory,
+    eval: &EvalConfig,
+    left: &(i64, String),
+    right: &(i64, String),
+    scratch: Option<&dyn ScratchAdmission>,
+    stop: &AtomicBool,
+    probe: Option<&crate::observe::RankCorrSpillProbe>,
+) -> Result<SignedCorrPair, ProtoError> {
     check_stop(stop)?;
     let a = check_factor(&FactorSpec::parse_toml(&left.1)?)?;
-    let base = {
-        let view = sessions
-            .open()
-            .prepare_projection_shared(&eval.signal_data_request(0, FieldSet::new())?)?;
-        CorrelationGrid::new(&view)
-    };
+    let base_start = probe.map(|_| Instant::now());
+    let base_res = sessions
+        .open()
+        .prepare_projection_shared(&eval.signal_data_request(0, FieldSet::new())?);
+    if let (Some(p), Some(s)) = (probe, base_start) {
+        p.base_prepare_wall_us
+            .store(crate::observe::us(s.elapsed()), Ordering::Relaxed);
+    }
+    let base_view = base_res?;
+    let base = CorrelationGrid::new(&base_view);
     let mut corr = StrictRankCorrelation::default();
     if left.0 == right.0 {
         // CorrMatrix deduplicates by id, retaining the first source.
-        visit(sessions, eval, &base, &a, stop, |cols, values| {
+        let left_start = probe.map(|_| Instant::now());
+        let res = visit(sessions, eval, &base, &a, stop, |cols, values| {
             let row = cols.iter().copied().zip(values.iter().copied());
             corr.push(row.clone(), row);
             Ok(())
-        })?;
+        });
+        if let (Some(p), Some(s)) = (probe, left_start) {
+            p.left_visit_wall_us
+                .store(crate::observe::us(s.elapsed()), Ordering::Relaxed);
+        }
+        res?;
     } else {
         let b = check_factor(&FactorSpec::parse_toml(&right.1)?)?;
         let days = base.days() as u64;
@@ -296,7 +318,8 @@ pub(super) fn spill(
         let mut buf = vec![0u8; width as usize * CELL];
         let mut written = 0;
         let mut digest = Sha256::new();
-        visit(sessions, eval, &base, &a, stop, |cols, values| {
+        let left_start = probe.map(|_| Instant::now());
+        let left_res = visit(sessions, eval, &base, &a, stop, |cols, values| {
             buf.fill(0);
             for (&i, &value) in cols.iter().zip(values) {
                 let cell = &mut buf[i * CELL..(i + 1) * CELL];
@@ -310,13 +333,26 @@ pub(super) fn spill(
                 lease.record_high_water(written);
             }
             Ok(())
-        })?;
+        });
+        if let (Some(p), Some(s)) = (probe, left_start) {
+            p.left_visit_wall_us
+                .store(crate::observe::us(s.elapsed()), Ordering::Relaxed);
+            p.scratch_bytes_written.store(written, Ordering::Relaxed);
+        }
+        left_res?;
         // On filesystems without fallocate a delayed allocation failure
         // may surface only at writeback, after write_all has succeeded.
-        file.sync_data().map_err(disk_error)?;
+        let sync_start = probe.map(|_| Instant::now());
+        let sync_res = file.sync_data().map_err(disk_error);
+        if let (Some(p), Some(s)) = (probe, sync_start) {
+            p.sync_wall_us
+                .store(crate::observe::us(s.elapsed()), Ordering::Relaxed);
+        }
+        sync_res?;
         let expected = digest.finalize_reset();
         file.rewind().map_err(disk_error)?;
-        visit(sessions, eval, &base, &b, stop, |cols, values| {
+        let right_start = probe.map(|_| Instant::now());
+        let right_res = visit(sessions, eval, &base, &b, stop, |cols, values| {
             file.read_exact(&mut buf).map_err(disk_error)?;
             digest.update(&buf);
             let stored = buf
@@ -328,7 +364,12 @@ pub(super) fn spill(
                 .map(|(i, cell)| (i, f64::from_le_bytes(cell[1..].try_into().unwrap())));
             corr.push(stored, cols.iter().copied().zip(values.iter().copied()));
             Ok(())
-        })?;
+        });
+        if let (Some(p), Some(s)) = (probe, right_start) {
+            p.right_visit_wall_us
+                .store(crate::observe::us(s.elapsed()), Ordering::Relaxed);
+        }
+        right_res?;
         if digest.finalize() != expected {
             return Err(ProtoError::Invalid("correlation spill checksum mismatch"));
         }
@@ -338,5 +379,7 @@ pub(super) fn spill(
 
 #[cfg(test)]
 mod matrix_tests;
+#[cfg(test)]
+mod observation_tests;
 #[cfg(test)]
 mod tests;
