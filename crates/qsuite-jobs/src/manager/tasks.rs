@@ -1987,6 +1987,11 @@ impl TaskManager {
             {
                 return Err(conflict(id));
             }
+            let original_combine_name = if old.kind == TaskKind::Combine {
+                FactorService::prepare_combine_retry_in(tx, id)?
+            } else {
+                None
+            };
             let stamp = now();
             let new = TaskStore::create_task_with_submitter_in(
                 tx,
@@ -2060,14 +2065,13 @@ impl TaskManager {
                     SELECT ?1,study_id,segment_seq,options_json FROM study_seed_runs WHERE task_id=?3")
                 }
                 TaskKind::Combine=>{
-                    let orig_name = FactorService::prepare_combine_retry_in(tx, id)?;
-                    let resolved_name=match orig_name.as_deref(){
+                    let resolved_name=match original_combine_name.as_deref(){
                         Some(name)=>Some(resolve_retry_name(tx,name,|db,candidate|{
                             Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM factors WHERE name=?1) OR EXISTS(SELECT 1 FROM study_combine_runs r JOIN tasks t ON t.task_id=r.task_id WHERE r.target_name=?1 AND t.status IN ('queued','running','pausing','paused'))",[candidate],|r|r.get(0))?)
                         })?),
                         None=>None,
                     };
-                    if let (Some(orig),Some(next))=(orig_name.as_deref(),resolved_name.as_deref()) && orig!=next {
+                    if let (Some(orig),Some(next))=(original_combine_name.as_deref(),resolved_name.as_deref()) && orig!=next {
                         tx.execute("UPDATE tasks SET title=?1 WHERE task_id=?2",params![old.title.replace(orig,next),new])?;
                     }
                     tx.execute("UPDATE tasks SET progress_unit='折' WHERE task_id=?",[new])?;
