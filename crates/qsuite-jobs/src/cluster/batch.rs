@@ -416,6 +416,9 @@ impl Input {
         let last = self.ends.partition_point(|&n| n < range.end);
         (first < last).then(|| self.ends[first + (last - first - 1) / 2])
     }
+    pub(super) fn max_chunk_items(&self) -> Option<usize> {
+        self.max_chunk_items
+    }
     pub fn end(&self, start: usize, target: usize) -> Result<usize, ProtoError> {
         if self.is_ordered() {
             return Ok(start.saturating_add(1).min(self.ordered_len));

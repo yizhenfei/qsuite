@@ -963,13 +963,24 @@ fn demand_for_batch(
     safe_limit_bytes: u64,
 ) -> Result<ResourceDemand, ProtoError> {
     let min_scratch = chunk.map_or(0, |c| c.min_scratch_bytes);
+    let idx = chunk.map_or(batch.cursor, |c| c.range.start);
+    demand_for_batch_at(batch, idx, min_scratch, sec_hint, threads, safe_limit_bytes)
+}
+
+fn demand_for_batch_at(
+    batch: &ComputeBatch,
+    idx: usize,
+    min_scratch: u64,
+    sec_hint: usize,
+    threads: usize,
+    safe_limit_bytes: u64,
+) -> Result<ResourceDemand, ProtoError> {
     if let Some(d) = batch.explicit_demand {
         return Ok(ResourceDemand {
             scratch_bytes: d.scratch_bytes.max(min_scratch),
             ..d
         });
     }
-    let idx = chunk.map_or(batch.cursor, |c| c.range.start);
     let sec = if batch.market.securities == 0 {
         sec_hint
     } else {
@@ -3055,43 +3066,132 @@ impl ComputeScheduler {
                 queue_wait_secs,
                 in_flight,
                 host_worker_id,
+                batch_id: Some(b.batch_id),
+                split_unit_core_secs: None,
+                max_chunk_items: None,
+                discrete_requests: Vec::new(),
             };
+            let max_active_window = nodes
+                .values()
+                .filter(|n| n.active() && (local || n.remote()))
+                .map(|n| n.effective_threads() as f64 * WINDOW)
+                .fold(0.0_f64, f64::max);
             let enqueued = b.input.ordered_enqueued();
             if b.cursor < enqueued {
-                let open_gru_units = gru_batch_units(b);
-                let units = open_gru_units.unwrap_or_else(|| b.input.units(b.cursor..enqueued));
-                let w = units as f64 * self.unit(batch_kind);
-                s.unassigned += w;
-                let limit = if b.input.is_ordered() {
-                    (b.cursor..enqueued)
-                        .map(|idx| {
-                            b.input
-                                .ordered_spec(idx)
-                                .map_or(1, |spec| spec.max_parallelism.max(1))
-                        })
-                        .sum::<usize>()
-                } else if b.input.len() > 1 {
-                    enqueued - b.cursor
-                } else {
-                    units
-                };
-                let open_cpu_gru = open_gru_units.is_some()
-                    && !matches!(
-                        &b.input.payload,
-                        ComputeRequest::RunGruTrain(r)
-                            if matches!(
-                                r.device_preference,
-                                qsuite_factor_types::gru::DevicePreference::Cuda
-                                    | qsuite_factor_types::gru::DevicePreference::Metal
+                const DISCRETE_ITEM_SLICE_CAP: usize = 32;
+                let remaining_items = enqueued - b.cursor;
+                if b.input.is_ordered() {
+                    let mut total_w = 0.;
+                    let mut total_par = 0usize;
+                    let mut max_item_mem = shortage_mem_mb;
+                    let mut discrete_requests = Vec::new();
+                    if remaining_items <= DISCRETE_ITEM_SLICE_CAP {
+                        discrete_requests.reserve(remaining_items);
+                        for idx in b.cursor..enqueued {
+                            let spec = b.input.ordered_spec(idx);
+                            let item_kind = spec.as_ref().map_or(batch_kind, |sp| sp.kind);
+                            let item_units = b.input.units(idx..idx + 1);
+                            let item_w = item_units as f64 * self.unit(item_kind);
+                            let item_par = spec.as_ref().map_or(1, |sp| sp.max_parallelism.max(1));
+                            let item_mem_mb = demand_for_batch_at(
+                                b,
+                                idx,
+                                0,
+                                self.security_count_hint,
+                                1,
+                                MIN_POSITIVE_LIMIT_BYTES,
                             )
+                            .unwrap_or_default()
+                            .memory_mb
+                            .max(shortage_mem_mb);
+                            total_w += item_w;
+                            total_par = total_par.saturating_add(item_par);
+                            max_item_mem = max_item_mem.max(item_mem_mb);
+                            discrete_requests.push(crate::DiscreteRequest {
+                                core_secs: item_w,
+                                parallelism: item_par,
+                                min_memory_mb: item_mem_mb,
+                            });
+                        }
+                    } else {
+                        let units = b.input.units(b.cursor..enqueued);
+                        total_w = units as f64 * self.unit(batch_kind);
+                        total_par = (b.cursor..enqueued)
+                            .map(|idx| {
+                                b.input
+                                    .ordered_spec(idx)
+                                    .map_or(1, |spec| spec.max_parallelism.max(1))
+                            })
+                            .sum::<usize>();
+                    }
+                    s.unassigned += total_w;
+                    let mut aggregated = slice(
+                        total_w,
+                        total_par.max(1),
+                        max_item_mem,
+                        batch_wait_secs,
+                        false,
+                        None,
                     );
-                let par = if b.input.is_ordered() || open_cpu_gru {
-                    limit.max(1)
+                    if discrete_requests.is_empty() {
+                        aggregated.split_unit_core_secs = Some(f64::MAX);
+                        aggregated.max_chunk_items = Some(1);
+                    } else {
+                        aggregated.discrete_requests = discrete_requests;
+                    }
+                    s.work.push(aggregated);
                 } else {
-                    b.input.max_parallelism.min(limit)
-                };
-                s.work
-                    .push(slice(w, par, shortage_mem_mb, batch_wait_secs, false, None));
+                    let open_gru_units = gru_batch_units(b);
+                    let units = open_gru_units.unwrap_or_else(|| b.input.units(b.cursor..enqueued));
+                    let unit = self.unit(batch_kind);
+                    let w = units as f64 * unit;
+                    s.unassigned += w;
+                    let limit = if b.input.len() > 1 {
+                        remaining_items
+                    } else {
+                        units
+                    };
+                    let open_cpu_gru = open_gru_units.is_some()
+                        && !matches!(
+                            &b.input.payload,
+                            ComputeRequest::RunGruTrain(r)
+                                if matches!(
+                                    r.device_preference,
+                                    qsuite_factor_types::gru::DevicePreference::Cuda
+                                        | qsuite_factor_types::gru::DevicePreference::Metal
+                                )
+                        );
+                    let par = if open_cpu_gru {
+                        limit.max(1)
+                    } else {
+                        b.input.max_parallelism.min(limit)
+                    };
+                    let single_item_chunks_on_pool =
+                        max_active_window > 0. && unit > max_active_window;
+                    let mut queued_slice =
+                        slice(w, par, shortage_mem_mb, batch_wait_secs, false, None);
+                    if !open_cpu_gru
+                        && b.input.len() > 1
+                        && par > 1
+                        && remaining_items > 1
+                        && remaining_items <= par
+                        && remaining_items <= DISCRETE_ITEM_SLICE_CAP
+                        && (single_item_chunks_on_pool || b.input.max_chunk_items() == Some(1))
+                    {
+                        let item_mem = queued_slice.min_memory_mb;
+                        queued_slice.discrete_requests = (b.cursor..enqueued)
+                            .map(|idx| crate::DiscreteRequest {
+                                core_secs: b.input.units(idx..idx + 1) as f64 * unit,
+                                parallelism: 1,
+                                min_memory_mb: item_mem,
+                            })
+                            .collect();
+                    } else if !open_cpu_gru && b.input.len() > 1 && par > 1 {
+                        queued_slice.split_unit_core_secs = Some(unit);
+                        queued_slice.max_chunk_items = b.input.max_chunk_items();
+                    }
+                    s.work.push(queued_slice);
+                }
             }
             for c in &b.retries {
                 let w = b.matrices.get(&c.range.start).map_or(c.estimate, |p| {
@@ -3193,6 +3293,10 @@ impl ComputeScheduler {
                 queue_wait_secs: 0.,
                 in_flight: false,
                 host_worker_id: None,
+                batch_id: None,
+                split_unit_core_secs: None,
+                max_chunk_items: None,
+                discrete_requests: Vec::new(),
             });
             s.forecast_core_secs += w;
             s.forecast_parallelism += f.max_parallelism.min(f.units);

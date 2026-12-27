@@ -44,7 +44,32 @@ pub struct DemandSlice {
     pub in_flight: bool,
     #[serde(skip)]
     pub host_worker_id: Option<u64>,
+    #[serde(skip)]
+    pub batch_id: Option<u64>,
+    /// For aggregated multi-item splittable batches (`b.input.len() > 1`), per-item
+    /// estimated core-seconds used to derive per-request thread cap matching
+    /// `ComputeScheduler::next()` (`WINDOW = 10s`) and charge 1x `min_memory_mb` per
+    /// concurrent request on a host. `None` for single-request slices.
+    #[serde(skip)]
+    pub split_unit_core_secs: Option<f64>,
+    #[serde(skip)]
+    pub max_chunk_items: Option<usize>,
+    /// Per-request breakdown for small discrete multi-request batches (ordered items or
+    /// single-item chunked batches with `remaining_items <= parallelism`), expanded inside
+    /// `simulate_work` so each request charges its own `min_memory_mb` and makespan while
+    /// keeping one aggregated `DemandSlice` per batch in `SchedulerDemandSnapshot::work`.
+    #[serde(skip)]
+    pub discrete_requests: Vec<DiscreteRequest>,
 }
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DiscreteRequest {
+    pub core_secs: f64,
+    pub parallelism: usize,
+    pub min_memory_mb: u64,
+}
+
+const WORKER_WINDOW_SECS: f64 = 10.;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct HostRelease {
@@ -202,7 +227,30 @@ pub(super) fn simulate_work(
     target_horizon: f64,
     starvation_threshold_secs: f64,
 ) -> SimMetrics {
-    let active_work: Vec<&DemandSlice> = work.iter().filter(|w| w.core_secs > 0.).collect();
+    let mut expanded_work: Vec<std::borrow::Cow<'_, DemandSlice>> = Vec::with_capacity(work.len());
+    for w in work {
+        if w.core_secs <= 0. {
+            continue;
+        }
+        if !w.in_flight && !w.discrete_requests.is_empty() {
+            for item in &w.discrete_requests {
+                if item.core_secs <= 0. {
+                    continue;
+                }
+                let mut cloned = w.clone();
+                cloned.core_secs = item.core_secs;
+                cloned.parallelism = item.parallelism.max(1);
+                cloned.min_memory_mb = item.min_memory_mb;
+                cloned.split_unit_core_secs = None;
+                cloned.max_chunk_items = None;
+                cloned.discrete_requests.clear();
+                expanded_work.push(std::borrow::Cow::Owned(cloned));
+            }
+        } else {
+            expanded_work.push(std::borrow::Cow::Borrowed(w));
+        }
+    }
+    let active_work: Vec<&DemandSlice> = expanded_work.iter().map(|w| w.as_ref()).collect();
     if active_work.is_empty() {
         return SimMetrics {
             gap_core_secs: 0.,
@@ -274,12 +322,19 @@ pub(super) fn simulate_work(
             })
             .then_with(|| deadlines[a].total_cmp(&deadlines[b]))
             .then_with(|| {
+                active_work[a]
+                    .batch_id
+                    .unwrap_or(u64::MAX)
+                    .cmp(&active_work[b].batch_id.unwrap_or(u64::MAX))
+            })
+            .then_with(|| {
                 (remaining[b] / active_work[b].parallelism.max(1) as f64)
                     .total_cmp(&(remaining[a] / active_work[a].parallelism.max(1) as f64))
             })
     });
 
-    let mut running_on: Vec<Vec<(usize, usize)>> = vec![Vec::new(); n];
+    // Per slice: list of `(host_idx, held_threads, held_reqs)` currently running on each host.
+    let mut running_on: Vec<Vec<(usize, usize, usize)>> = vec![Vec::new(); n];
     let mut now = 0.;
     while remaining.iter().any(|&r| r > 0.) {
         for i in 0..n {
@@ -305,6 +360,7 @@ pub(super) fn simulate_work(
         let mut free_threads = vec![0usize; pool.len()];
         let mut free_mem = vec![0u64; pool.len()];
         let mut host_active_inflight = vec![0usize; pool.len()];
+        let mut host_preexisting_inflight = vec![0usize; pool.len()];
         for (j, cap) in pool.iter().enumerate() {
             if cap.ready_secs > now + 1e-12 {
                 has_future_node = true;
@@ -328,6 +384,7 @@ pub(super) fn simulate_work(
                     .saturating_sub(cap.resident_mem_mb)
                     .saturating_sub(busy_release_mem);
                 host_active_inflight[j] = active_releases;
+                host_preexisting_inflight[j] = active_releases;
             }
         }
         let mut rates = vec![0.; n];
@@ -342,36 +399,73 @@ pub(super) fn simulate_work(
                 if let Some(&j) = compatible[i].first() {
                     free_mem[j] = free_mem[j].saturating_sub(active_work[i].min_memory_mb);
                     host_active_inflight[j] += 1;
+                    host_preexisting_inflight[j] += 1;
                     let take = free_threads[j].min(active_work[i].parallelism.max(1));
                     free_threads[j] -= take;
                     rates[i] += take as f64;
                 }
             } else if !running_on[i].is_empty() {
-                for &(j, held) in &running_on[i] {
-                    let take = free_threads[j].min(held);
+                for &(j, held_threads, held_reqs) in &running_on[i] {
+                    let take = free_threads[j].min(held_threads);
                     free_threads[j] -= take;
-                    free_mem[j] = free_mem[j].saturating_sub(active_work[i].min_memory_mb);
-                    host_active_inflight[j] += 1;
+                    free_mem[j] = free_mem[j].saturating_sub(
+                        active_work[i]
+                            .min_memory_mb
+                            .saturating_mul(held_reqs as u64),
+                    );
+                    host_active_inflight[j] += held_reqs;
+                    if active_work[i].in_flight {
+                        host_preexisting_inflight[j] += held_reqs;
+                    }
                     rates[i] += take as f64;
                 }
             }
         }
         // Phase 2: fixed-point admission loop matching repeated `ComputeScheduler::allocate()`
-        // calls at time `now`, including starvation host reservations (`starvation_threshold`).
+        // calls at time `now`, including starvation host reservations (`starvation_threshold`)
+        // and per-request memory accounting for concurrent chunks of the same batch.
         loop {
+            let mut active_batch_ids: HashSet<u64> = HashSet::new();
+            for i in 0..n {
+                if remaining[i] > 0.
+                    && (active_work[i].in_flight || !running_on[i].is_empty())
+                    && let Some(bid) = active_work[i].batch_id
+                {
+                    active_batch_ids.insert(bid);
+                }
+            }
             let mut starving: Vec<(f64, usize)> = (0..n)
                 .filter(|&i| {
                     remaining[i] > 0.
                         && !active_work[i].in_flight
                         && active_work[i].source == DemandSource::Actual
                         && running_on[i].is_empty()
+                        && !active_work[i]
+                            .batch_id
+                            .is_some_and(|bid| active_batch_ids.contains(&bid))
                         && wait_secs[i] + now + 1e-9 >= starvation_threshold_secs
                 })
                 .map(|i| (wait_secs[i] + now, i))
                 .collect();
-            starving.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-            let mut reserved_for_starving: Vec<Option<usize>> = vec![None; pool.len()];
+            starving.sort_by(|a, b| {
+                b.0.total_cmp(&a.0)
+                    .then_with(|| {
+                        active_work[a.1]
+                            .batch_id
+                            .unwrap_or(u64::MAX)
+                            .cmp(&active_work[b.1].batch_id.unwrap_or(u64::MAX))
+                    })
+                    .then_with(|| a.1.cmp(&b.1))
+            });
+            let mut reserved_batches: HashSet<u64> = HashSet::new();
+            let mut reserved_for_starving: Vec<Option<(usize, Option<u64>)>> =
+                vec![None; pool.len()];
             for (_, i) in starving {
+                if let Some(bid) = active_work[i].batch_id
+                    && !reserved_batches.insert(bid)
+                {
+                    continue;
+                }
                 let mem_need = active_work[i].min_memory_mb;
                 let candidate = compatible[i]
                     .iter()
@@ -390,14 +484,14 @@ pub(super) fn simulate_work(
                             } else {
                                 free_mem[j]
                             };
-                        let pressured = pool[j].memory_pressure && host_active_inflight[j] > 0;
+                        let pressured = pool[j].memory_pressure && host_preexisting_inflight[j] > 0;
                         let now_fits = free_threads[j] > 0
                             && !pressured
                             && (mem_need == 0 || avail_mem >= mem_need);
                         (!now_fits, free_threads[j] == 0, j)
                     });
                 if let Some(j) = candidate {
-                    reserved_for_starving[j] = Some(i);
+                    reserved_for_starving[j] = Some((i, active_work[i].batch_id));
                 }
             }
 
@@ -409,7 +503,7 @@ pub(super) fn simulate_work(
                 if active_work[i].in_flight && active_work[i].host_worker_id.is_some() {
                     continue;
                 }
-                let held_total: usize = running_on[i].iter().map(|&(_, t)| t).sum();
+                let held_total: usize = running_on[i].iter().map(|&(_, t, _)| t).sum();
                 let mut limit = active_work[i].parallelism.max(1).saturating_sub(held_total);
                 if limit == 0 {
                     continue;
@@ -421,43 +515,107 @@ pub(super) fn simulate_work(
                     if pool[j].ready_secs > now + 1e-12 || free_threads[j] == 0 {
                         continue;
                     }
-                    if !active_work[i].in_flight {
-                        if reserved_for_starving[j].is_some_and(|owner| owner != i) {
+                    if !active_work[i].in_flight
+                        && let Some((owner_idx, owner_bid)) = reserved_for_starving[j]
+                    {
+                        let same_owner = owner_idx == i
+                            || (owner_bid.is_some() && owner_bid == active_work[i].batch_id);
+                        if !same_owner {
                             continue;
                         }
-                        if pool[j].memory_pressure && host_active_inflight[j] > 0 {
-                            continue;
-                        }
-                        let already_on_host = running_on[i].iter().any(|&(hj, _)| hj == j);
-                        if !already_on_host {
-                            let avail_mem = if host_active_inflight[j] == 0
-                                && pool[j].reclaimable_cache_mb > 0
+                    }
+                    if let Some(unit) = active_work[i].split_unit_core_secs.filter(|&u| u > 0.) {
+                        // Multi-item splittable batch: charge 1x `min_memory_mb` per concurrent
+                        // request on host `j`, matching `ComputeScheduler::next()` chunking.
+                        let gap = pool[j].threads as f64 * WORKER_WINDOW_SECS;
+                        let items = ((gap / unit).floor() as usize)
+                            .max(1)
+                            .min(active_work[i].max_chunk_items.unwrap_or(usize::MAX));
+                        let threads_per_req = active_work[i]
+                            .parallelism
+                            .min(pool[j].threads)
+                            .min(items)
+                            .max(1);
+                        while limit > 0 && free_threads[j] > 0 {
+                            if !active_work[i].in_flight {
+                                if pool[j].memory_pressure && host_preexisting_inflight[j] > 0 {
+                                    break;
+                                }
+                                let avail_mem = if host_active_inflight[j] == 0
+                                    && pool[j].reclaimable_cache_mb > 0
+                                {
+                                    pool[j].effective_safe_memory_mb().saturating_sub(
+                                        pool[j]
+                                            .resident_mem_mb
+                                            .saturating_sub(pool[j].reclaimable_cache_mb),
+                                    )
+                                } else {
+                                    free_mem[j]
+                                };
+                                if mem_need > 0 && avail_mem < mem_need {
+                                    break;
+                                }
+                            }
+                            let take = free_threads[j].min(limit).min(threads_per_req);
+                            free_threads[j] -= take;
+                            free_mem[j] = free_mem[j].saturating_sub(mem_need);
+                            host_active_inflight[j] += 1;
+                            if active_work[i].in_flight {
+                                host_preexisting_inflight[j] += 1;
+                            }
+                            if let Some((_, held_t, held_r)) =
+                                running_on[i].iter_mut().find(|(hj, _, _)| *hj == j)
                             {
-                                pool[j].effective_safe_memory_mb().saturating_sub(
-                                    pool[j]
-                                        .resident_mem_mb
-                                        .saturating_sub(pool[j].reclaimable_cache_mb),
-                                )
+                                *held_t += take;
+                                *held_r += 1;
                             } else {
-                                free_mem[j]
-                            };
-                            if mem_need > 0 && avail_mem < mem_need {
+                                running_on[i].push((j, take, 1));
+                            }
+                            limit -= take;
+                            rates[i] += take as f64;
+                            admitted_any = true;
+                        }
+                    } else {
+                        if !active_work[i].in_flight {
+                            if pool[j].memory_pressure && host_preexisting_inflight[j] > 0 {
                                 continue;
                             }
+                            let already_on_host = running_on[i].iter().any(|&(hj, _, _)| hj == j);
+                            if !already_on_host {
+                                let avail_mem = if host_active_inflight[j] == 0
+                                    && pool[j].reclaimable_cache_mb > 0
+                                {
+                                    pool[j].effective_safe_memory_mb().saturating_sub(
+                                        pool[j]
+                                            .resident_mem_mb
+                                            .saturating_sub(pool[j].reclaimable_cache_mb),
+                                    )
+                                } else {
+                                    free_mem[j]
+                                };
+                                if mem_need > 0 && avail_mem < mem_need {
+                                    continue;
+                                }
+                            }
                         }
+                        let take = free_threads[j].min(limit);
+                        free_threads[j] -= take;
+                        if let Some((_, held_t, _)) =
+                            running_on[i].iter_mut().find(|(hj, _, _)| *hj == j)
+                        {
+                            *held_t += take;
+                        } else {
+                            running_on[i].push((j, take, 1));
+                            free_mem[j] = free_mem[j].saturating_sub(mem_need);
+                            host_active_inflight[j] += 1;
+                            if active_work[i].in_flight {
+                                host_preexisting_inflight[j] += 1;
+                            }
+                        }
+                        limit -= take;
+                        rates[i] += take as f64;
+                        admitted_any = true;
                     }
-                    let take = free_threads[j].min(limit);
-                    free_threads[j] -= take;
-                    if let Some((_, held)) = running_on[i].iter_mut().find(|(hj, _)| *hj == j) {
-                        *held += take;
-                    } else {
-                        running_on[i].push((j, take));
-                        free_mem[j] = free_mem[j].saturating_sub(mem_need);
-                        host_active_inflight[j] += 1;
-                    }
-                    limit -= take;
-                    rates[i] += take as f64;
-                    admitted_any = true;
                     if limit == 0 {
                         break;
                     }
@@ -978,6 +1136,10 @@ fn minimum_retention_precedes_cache_preference_for_mixed_sizes() {
             queue_wait_secs: 0.,
             in_flight: false,
             host_worker_id: None,
+            batch_id: None,
+            split_unit_core_secs: None,
+            max_chunk_items: None,
+            discrete_requests: Vec::new(),
         }],
         ..Default::default()
     };
