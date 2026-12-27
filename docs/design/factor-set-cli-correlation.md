@@ -11,6 +11,17 @@
 - 新声明式规格显式标记精算模式，拒绝未知字段、冲突名单、非正 max_factors 与越权成员。应用集合运算和标量条件，合并合法显式纳入项并去除排除项，再冻结优先级顺序。指定 max_abs_rank_corr 时逐个对照已保留成员，绝对相关严格大于门槛才折叠。无有效共同日期不能证明正交，拒绝将这对因子同时纳入。max_factors 取满即停，未比较项不计折叠。无相关限制时按相同次序取前 K。原 preview 保持粗筛。
 - 派生建集仅使用当前可写段。沿用已有任务检查点、运行代次和提交事务，冻结输入顺序、段及面板修订。输入不一致拒绝复用进度，完成前复核课题与段状态。
 
+## HTTP 手选名单
+
+`POST /api/studies/{target}/factor-sets` 通过 `factor_ids` 选择建集方式。省略或传 `null` 时按 `spec` 派生，评测窗口、滚动或相关性筛选可触发异步建集。传数组时同步保存去重后的完整名单，成功返回 `201`。空数组返回 `400`。两种方式均允许省略 `spec` 或传 `{}`，`spec: null` 返回 `422`。
+
+手选名单可以附带可同步校验的 `spec`。任一成员不合规或启用不支持的条件时，整单返回 `400 invalid_request`，不创建因子集或任务。
+
+- 每个成员都须是当前课题可选的表达式。`accepted_only`、`sources`、`exclude_sources`、`max_discovery_end_date` 和字段族系白黑名单逐项校验。指定发现日期上限时，水印缺失或晚于上限均拒绝。
+- 标量与研究指标阈值沿用静态筛选口径，缺少所需指标时拒绝。`sort_by` 控制详情排序，`round_trip_cost_bps` 用于净收益筛选和排序。
+- `max_factors` 限制去重后的成员数，与是否指定 `field_group_quotas` 无关。族系配额上限为硬约束，下限不足记入 `quota_shortfalls`，不截断或补选成员。
+- `eval_start`、`eval_end`、改变课题中性化方式的 `neutralize`、`rolling`、`max_abs_rank_corr`、`exact_orthogonal: true` 仅用于派生建集。指定父次集或集合运算（`parent_set_id`、`secondary_set_id`、`combine_op`），或传入非空 `include_ids`、`exclude_ids`、`exclude_set_ids` 时也需省略手选名单。
+
 ## 相关查询
 
 factor corr --factors 接收 1 至 200 个不同的正整数 ID，可指定 --segment 和 --against-set。默认取课题最高解锁段，禁止引用未解锁段、其他课题成员与未就绪集合。提交及读取均核验课题范围。对照模式冻结集合成员 ID，分块计算，只返回每个输入的最近邻。查询以首个因子为任务锚点，作为现有因子评测任务的独立计算选项，复用任务队列、等待、取消、核秒和结果存储。只记录请求、状态及有界统计结果，不写因子、指纹、评分或集合。CLI 默认等待，失败或取消非零退出。

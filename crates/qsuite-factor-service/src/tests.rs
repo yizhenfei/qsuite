@@ -3573,7 +3573,27 @@ fn factor_set_metrics_clustering_and_operations() {
     assert!(p.items[1].has_fingerprint);
     assert_eq!(p.items[1].positive_year_ratio, Some(0.5));
     let make = |v| s.create_study_factor_set(None, &serde_json::from_value(v).unwrap());
-    let first = make(json!({"name":" 组合 #1 ","spec":spec,"factor_ids":[a,c]})).unwrap();
+    let manual = json!({"name":" 组合 #1 ","spec":spec,"factor_ids":[a,c]});
+    assert!(matches!(
+        make(manual),
+        Err(FactorServiceError::InvalidInput(msg)) if msg.contains("max_abs_rank_corr")
+    ));
+    let reopened = Connection::open(s.path()).unwrap();
+    for table in ["study_factor_sets", "study_factor_set_items", "tasks"] {
+        assert!(
+            !reopened
+                .prepare(&format!("SELECT 1 FROM {table}"))
+                .unwrap()
+                .exists([])
+                .unwrap()
+        );
+    }
+    let scalar_spec = FactorSetFilterSpec {
+        max_abs_rank_corr: None,
+        ..spec.clone()
+    };
+    let first = make(json!({"name":" 组合 #1 ","spec":scalar_spec,"factor_ids":[a,c]})).unwrap();
+    assert_eq!(first.factor_ids, [a, c]);
     assert_eq!(first.items[0].folded_count, 0);
     assert!(matches!(
         make(json!({"name":"组合 #1"})),
