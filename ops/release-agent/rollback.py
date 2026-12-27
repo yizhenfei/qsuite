@@ -169,6 +169,49 @@ def _req_str_list(doc: dict[str, Any], key: str) -> list[str]:
     return val
 
 
+STOP_SENTINEL_BYTES = b"QSUITE_STOP_SERVICE_BEGIN"
+
+
+def _is_strict_canonical_abs_path(path: Any) -> bool:
+    """Return True iff ``path`` is a canonical absolute path (no '.', '..', '//', or trailing '/')."""
+    if type(path) is not str or not path.startswith("/") or path != path.strip() or "\x00" in path:
+        return False
+    if "//" in path or (len(path) > 1 and path.endswith("/")):
+        return False
+    parts = path.split("/")[1:]
+    return not any(seg in ("", ".", "..") for seg in parts)
+
+
+def _to_raw_bytes(data: bytes | str | None) -> bytes:
+    if data is None:
+        return b""
+    if isinstance(data, bytes):
+        return data
+    return data.encode("utf-8", errors="surrogateescape")
+
+
+def _has_exact_stop_sentinel_line(
+    stdout: bytes | str | None, stderr: bytes | str | None
+) -> bool:
+    """Inspect raw bytes BEFORE any UTF-8 decoding for a whole line strictly equal to ``STOP_SENTINEL_BYTES``."""
+    for stream in (stdout, stderr):
+        raw = _to_raw_bytes(stream)
+        for line in raw.splitlines():
+            if line.endswith(b"\r"):
+                line = line[:-1]
+            if line == STOP_SENTINEL_BYTES:
+                return True
+    return False
+
+
+def _decode_safe(data: bytes | str | None) -> str:
+    if data is None:
+        return ""
+    if isinstance(data, bytes):
+        return data.decode("utf-8", errors="replace")
+    return data
+
+
 def _validate_short_against_full(name: str, short_val: str, full_sha: str) -> None:
     if not HEX_PREFIX_RE.fullmatch(short_val):
         raise ValueError(
@@ -774,6 +817,7 @@ print(json.dumps({
     "restored_from": str(real_backup),
     "restored_sha256": restoring_sha256,
     "evidence_dir": str(evidence_dir),
+    "evidence_path": str(evidence_dir / db_name),
     "moved_files": moved_files,
     "orig_uid": orig_uid,
     "orig_gid": orig_gid,
@@ -1091,6 +1135,7 @@ def restore_db_in_dir(
         "restored_from": str(real_backup),
         "restored_sha256": restoring_sha256,
         "evidence_dir": str(evidence_dir),
+        "evidence_path": str(evidence_dir / db_name),
         "moved_files": moved_files,
         "orig_uid": orig_uid,
         "orig_gid": orig_gid,
@@ -1106,9 +1151,18 @@ def _ssh_exec(
     remote_cmd: str,
     *,
     input_text: str | None = None,
-    runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
-) -> subprocess.CompletedProcess[str]:
+    raw_bytes: bool = False,
+    runner: Callable[..., subprocess.CompletedProcess[Any]] = subprocess.run,
+) -> subprocess.CompletedProcess[Any]:
     cmd = ["ssh", *SSH_BASE_OPTS, host, remote_cmd]
+    if raw_bytes:
+        return runner(
+            cmd,
+            input=input_text.encode("utf-8") if input_text is not None else None,
+            capture_output=True,
+            text=False,
+            check=False,
+        )
     return runner(
         cmd,
         input=input_text,
@@ -1176,7 +1230,7 @@ def _run_deploy_rollback(
     if after_db_restore:
         cmd.append("--after-db-restore")
     try:
-        proc = runner(cmd, capture_output=True, text=True, check=False)
+        proc = runner(cmd, capture_output=True, text=False, check=False)
     except (OSError, subprocess.SubprocessError) as exc:
         if not service_already_stopped:
             raise _PreStopHaltError(
@@ -1184,17 +1238,15 @@ def _run_deploy_rollback(
             ) from exc
         raise RuntimeError(f"failed to invoke deploy-prod.sh after stop: {exc}") from exc
     if proc.returncode != 0:
-        combined = f"{proc.stdout or ''}\n{proc.stderr or ''}"
-        detail = (proc.stderr or proc.stdout).strip() or f"exit {proc.returncode}"
-        has_stop_sentinel = "QSUITE_STOP_SERVICE_BEGIN" in combined
-        # Single ironclad sentinel invariant: any non-zero exit before QSUITE_STOP_SERVICE_BEGIN
-        # guarantees qsuited was NEVER stopped -> halted (exit 2, stopped_service=False).
+        # Inspect raw bytes for whole-line sentinel BEFORE any UTF-8 decoding!
+        has_stop_sentinel = _has_exact_stop_sentinel_line(proc.stdout, proc.stderr)
+        detail = (_decode_safe(proc.stderr) or _decode_safe(proc.stdout)).strip() or f"exit {proc.returncode}"
         if not service_already_stopped and not has_stop_sentinel:
             raise _PreStopHaltError(
                 2, f"deploy-prod.sh --rollback aborted before stopping service: {detail}"
             )
         raise RuntimeError(f"deploy-prod.sh --rollback failed: {detail}")
-    return {"cmd": cmd, "stdout_tail": (proc.stdout or "").strip()[-400:]}
+    return {"cmd": cmd, "stdout_tail": _decode_safe(proc.stdout).strip()[-400:]}
 
 
 def _run_direct_restore_to_baseline(
@@ -1376,6 +1428,7 @@ echo "direct_restore_ok:${RESTORE_BUILD_ID}"
             host,
             f"bash -s -- {shlex.quote(cfg_b64)}",
             input_text=remote_script,
+            raw_bytes=True,
             runner=runner,
         )
     except (OSError, subprocess.SubprocessError) as exc:
@@ -1385,11 +1438,9 @@ echo "direct_restore_ok:${RESTORE_BUILD_ID}"
             ) from exc
         raise RuntimeError(f"failed to invoke SSH for direct restore after stop: {exc}") from exc
     if proc.returncode != 0:
-        combined = f"{proc.stdout or ''}\n{proc.stderr or ''}"
-        detail = (proc.stderr or proc.stdout).strip() or f"exit {proc.returncode}"
-        has_stop_sentinel = "QSUITE_STOP_SERVICE_BEGIN" in combined
-        # Single ironclad sentinel invariant: any non-zero exit before QSUITE_STOP_SERVICE_BEGIN
-        # guarantees qsuited was NEVER stopped -> halted (exit 2, stopped_service=False).
+        # Inspect raw bytes for whole-line sentinel BEFORE any UTF-8 decoding!
+        has_stop_sentinel = _has_exact_stop_sentinel_line(proc.stdout, proc.stderr)
+        detail = (_decode_safe(proc.stderr) or _decode_safe(proc.stdout)).strip() or f"exit {proc.returncode}"
         if not service_already_stopped and not has_stop_sentinel:
             raise _PreStopHaltError(
                 2, f"direct baseline restore aborted before stopping service: {detail}"
@@ -1399,7 +1450,7 @@ echo "direct_restore_ok:${RESTORE_BUILD_ID}"
         )
     return {
         "mode": "direct_restore_to_baseline",
-        "stdout_tail": (proc.stdout or "").strip()[-300:],
+        "stdout_tail": _decode_safe(proc.stdout).strip()[-300:],
     }
 
 
@@ -2398,10 +2449,10 @@ def rollback_release(
         docker_image_errors = _req_str_list(pre, "docker_image_errors")
         step1_db_path = _req_str(pre, "db_path")
         db_path_error = _req_str(pre, "db_path_error", allow_empty=True)
-        if type(pre.get("db_parent_chain")) is not list:
+        step1_db_parent_chain = _req_dir_chain(pre, "db_parent_chain") if not db_path_error else pre.get("db_parent_chain")
+        if type(step1_db_parent_chain) is not list:
             raise ValueError("step 1 db_parent_chain must be a list")
-        if type(pre.get("backups_parent_chain")) is not list:
-            raise ValueError("step 1 backups_parent_chain must be a list")
+        step1_backups_parent_chain = _req_dir_chain(pre, "backups_parent_chain")
         allowed_backups_root = _req_str(pre, "allowed_backups_root")
         evidence_dir_str = _req_str(pre, "evidence_dir")
         evidence_lexists = _req_bool(pre, "evidence_lexists")
@@ -2504,44 +2555,25 @@ def rollback_release(
 
         resolved_target_full_sha = resolved_target_sha_raw
         resolved_target_short = resolved_target_short_raw
-        if resolved_target_full_sha:
-            if not FULL_HEX_SHA_RE.fullmatch(resolved_target_full_sha):
-                raise ValueError(f"invalid resolved_target_sha: {resolved_target_full_sha!r}")
-            if target_prefix and not resolved_target_full_sha.startswith(target_prefix):
-                raise ValueError(
-                    f"target_short ({target_prefix!r}) is not a strict prefix of resolved_target_sha ({resolved_target_full_sha!r})"
-                )
-            if norm_target_sha and resolved_target_full_sha != norm_target_sha:
-                raise ValueError(
-                    f"resolved_target_sha ({resolved_target_full_sha!r}) does not equal caller target_sha ({norm_target_sha!r})"
-                )
-            if not resolved_target_short:
-                raise ValueError("step 1 resolved_target_short must be non-empty when resolved_target_sha is present")
-            _validate_short_against_full("resolved_target_short", resolved_target_short, resolved_target_full_sha)
-            resolved_target_short = resolved_target_full_sha[:12]
-        elif norm_target_sha:
-            resolved_target_full_sha = norm_target_sha
-            if resolved_target_short:
-                _validate_short_against_full("resolved_target_short", resolved_target_short, norm_target_sha)
-            resolved_target_short = norm_target_sha[:12]
-        elif target_prefix:
-            if len(target_prefix) != 12:
-                raise ValueError(
-                    f"cannot verify {len(target_prefix)}-char target_short ({target_prefix!r}) without full target_sha in ledger"
-                )
-            if resolved_target_short and resolved_target_short != target_prefix:
-                raise ValueError(
-                    f"resolved_target_short ({resolved_target_short!r}) conflicts with target_short ({target_prefix!r})"
-                )
-            resolved_target_short = target_prefix
-        elif resolved_target_short:
-            if not HEX_PREFIX_RE.fullmatch(resolved_target_short):
-                raise ValueError(f"invalid resolved_target_short: {resolved_target_short!r}")
+        if not resolved_target_full_sha or not FULL_HEX_SHA_RE.fullmatch(resolved_target_full_sha):
+            raise ValueError(
+                f"step 1 resolved_target_sha must be a non-empty valid full SHA, got: {resolved_target_full_sha!r}"
+            )
+        if target_prefix and not resolved_target_full_sha.startswith(target_prefix):
+            raise ValueError(
+                f"target_short ({target_prefix!r}) is not a strict prefix of resolved_target_sha ({resolved_target_full_sha!r})"
+            )
+        if norm_target_sha and resolved_target_full_sha != norm_target_sha:
+            raise ValueError(
+                f"resolved_target_sha ({resolved_target_full_sha!r}) does not equal caller target_sha ({norm_target_sha!r})"
+            )
+        if not resolved_target_short:
+            raise ValueError("step 1 resolved_target_short must be non-empty")
+        _validate_short_against_full("resolved_target_short", resolved_target_short, resolved_target_full_sha)
+        resolved_target_short = resolved_target_full_sha[:12]
 
         # Validate latest_succeeded_short & latest_succeeded_prev_short against locked full SHAs
         if rollback_mode == "ledger_rollback_from_target":
-            if not resolved_target_full_sha:
-                raise ValueError("ledger_rollback_from_target requires non-empty resolved_target_sha")
             _validate_short_against_full("latest_succeeded_short", latest_succeeded_short_raw, resolved_target_full_sha)
             _validate_short_against_full("latest_succeeded_prev_short", latest_succeeded_prev_short_raw, restore_full_sha)
         else:
@@ -2549,9 +2581,7 @@ def rollback_release(
             if latest_succeeded_prev_short_raw and not HEX_PREFIX_RE.fullmatch(latest_succeeded_prev_short_raw):
                 raise ValueError(f"invalid latest_succeeded_prev_short: {latest_succeeded_prev_short_raw!r}")
 
-        expected_c_build_id = (
-            f"{resolved_target_short}-linux-x86_64" if len(resolved_target_short) == 12 else ""
-        )
+        expected_c_build_id = f"{resolved_target_short}-linux-x86_64"
 
         # Universal live running version check across ALL paths!
         live_err = _check_live_version_gate(
@@ -2586,6 +2616,47 @@ def rollback_release(
             steps.append({"step": 1, "name": "preflight_triple_check", "ok": False, "detail": pre})
             return _halted(
                 path=path_label, step=1, reason=db_path_error, steps=steps
+            )
+
+        # Strict canonical path single source of truth enforced across BOTH Path A and Path B!
+        base_compose = os.path.realpath(compose_dir) if os.path.exists(compose_dir) else compose_dir
+        expected_canonical_backups = os.path.normpath(os.path.join(base_compose, "backups"))
+        expected_canonical_evidence = os.path.normpath(
+            os.path.join(expected_canonical_backups, f"rolled-back-{rid}")
+        )
+        expected_canonical_db_path = os.path.normpath(os.path.join(base_compose, db_relpath))
+        if not _is_strict_canonical_abs_path(step1_db_path) or step1_db_path != expected_canonical_db_path:
+            steps.append({"step": 1, "name": "preflight_triple_check", "ok": False, "detail": pre})
+            return _halted(
+                path=path_label,
+                step=1,
+                reason=(
+                    f"step 1 db_path ({step1_db_path!r}) is non-canonical or does not equal "
+                    f"expected ({expected_canonical_db_path!r})"
+                ),
+                steps=steps,
+            )
+        if not _is_strict_canonical_abs_path(allowed_backups_root) or allowed_backups_root != expected_canonical_backups:
+            steps.append({"step": 1, "name": "preflight_triple_check", "ok": False, "detail": pre})
+            return _halted(
+                path=path_label,
+                step=1,
+                reason=(
+                    f"step 1 allowed_backups_root ({allowed_backups_root!r}) is non-canonical or does not equal "
+                    f"expected ({expected_canonical_backups!r})"
+                ),
+                steps=steps,
+            )
+        if not _is_strict_canonical_abs_path(evidence_dir_str) or evidence_dir_str != expected_canonical_evidence:
+            steps.append({"step": 1, "name": "preflight_triple_check", "ok": False, "detail": pre})
+            return _halted(
+                path=path_label,
+                step=1,
+                reason=(
+                    f"step 1 evidence_dir ({evidence_dir_str!r}) is non-canonical or does not equal "
+                    f"expected ({expected_canonical_evidence!r})"
+                ),
+                steps=steps,
             )
 
         # ---------------------------------------------------------------------
@@ -2662,50 +2733,6 @@ def rollback_release(
         # ---------------------------------------------------------------------
         # Path B: With migration -> STRICT 7-step container atomic recovery
         # ---------------------------------------------------------------------
-        step1_db_parent_chain = _req_dir_chain(pre, "db_parent_chain")
-        step1_backups_parent_chain = _req_dir_chain(pre, "backups_parent_chain")
-
-        # Single source of truth for canonical evidence directory (Step 1 == Step 3 == Step 5!)
-        base_compose = os.path.realpath(compose_dir) if os.path.exists(compose_dir) else compose_dir
-        expected_canonical_backups = os.path.normpath(os.path.join(base_compose, "backups"))
-        expected_canonical_evidence = os.path.normpath(
-            os.path.join(expected_canonical_backups, f"rolled-back-{rid}")
-        )
-        expected_canonical_db_path = os.path.normpath(os.path.join(base_compose, db_relpath))
-        if os.path.normpath(step1_db_path) != expected_canonical_db_path:
-            steps.append({"step": 1, "name": "locate_backup", "ok": False, "detail": pre})
-            return _halted(
-                path=path_label,
-                step=1,
-                reason=(
-                    f"step 1 db_path ({step1_db_path!r}) does not match "
-                    f"canonical db_path ({expected_canonical_db_path!r})"
-                ),
-                steps=steps,
-            )
-        if os.path.normpath(allowed_backups_root) != expected_canonical_backups:
-            steps.append({"step": 1, "name": "locate_backup", "ok": False, "detail": pre})
-            return _halted(
-                path=path_label,
-                step=1,
-                reason=(
-                    f"step 1 allowed_backups_root ({allowed_backups_root!r}) does not match "
-                    f"canonical backups directory ({expected_canonical_backups!r})"
-                ),
-                steps=steps,
-            )
-        if os.path.normpath(evidence_dir_str) != expected_canonical_evidence:
-            steps.append({"step": 1, "name": "locate_backup", "ok": False, "detail": pre})
-            return _halted(
-                path=path_label,
-                step=1,
-                reason=(
-                    f"step 1 evidence_dir ({evidence_dir_str!r}) does not match "
-                    f"canonical evidence path ({expected_canonical_evidence!r})"
-                ),
-                steps=steps,
-            )
-
         if evidence_lexists:
             steps.append({"step": 1, "name": "locate_backup", "ok": False, "detail": pre})
             return _halted(
@@ -2736,6 +2763,7 @@ def rollback_release(
         backup_real_path = backup_real_path_raw
         expected_backup_name = expected_backup_name_raw
         canonical_bk_name = canonical_backup_filename(norm_prev, resolved_target_short)
+        expected_canonical_bk_path = f"{expected_canonical_backups}/{canonical_bk_name}"
         if expected_backup_name != canonical_bk_name:
             steps.append({"step": 1, "name": "locate_backup", "ok": False, "detail": pre})
             return _halted(
@@ -2747,14 +2775,12 @@ def rollback_release(
                 ),
                 steps=steps,
             )
-        if os.path.normpath(backup_real_path) != os.path.normpath(
-            os.path.join(expected_canonical_backups, canonical_bk_name)
-        ):
+        if not _is_strict_canonical_abs_path(backup_real_path) or backup_real_path != expected_canonical_bk_path:
             steps.append({"step": 1, "name": "locate_backup", "ok": False, "detail": pre})
             return _halted(
                 path=path_label,
                 step=1,
-                reason=f"step 1 backup_real_path ({backup_real_path!r}) does not match canonical backup path",
+                reason=f"step 1 backup_real_path ({backup_real_path!r}) is non-canonical or does not equal {expected_canonical_bk_path!r}",
                 steps=steps,
             )
         prev_image = f"127.0.0.1:5000/qsuite:{norm_prev}"
@@ -2918,15 +2944,15 @@ def rollback_release(
             steps.append({"step": 3, "name": "check_disk_space", "ok": False, "detail": recheck})
             return _halted(path=path_label, step=3, reason=s3_live_err, steps=steps)
 
-        # 3.2 Canonical evidence_dir identity + evidence lexists + parent dir chains
-        if os.path.normpath(s3_evidence_dir) != expected_canonical_evidence:
+        # 3.2 Canonical evidence_dir identity (strict literal equality) + evidence lexists + parent dir chains
+        if not _is_strict_canonical_abs_path(s3_evidence_dir) or s3_evidence_dir != expected_canonical_evidence:
             steps.append({"step": 3, "name": "check_disk_space", "ok": False, "detail": recheck})
             return _halted(
                 path=path_label,
                 step=3,
                 reason=(
-                    f"step 3 evidence_dir ({s3_evidence_dir!r}) does not match "
-                    f"canonical evidence path ({expected_canonical_evidence!r})"
+                    f"step 3 evidence_dir ({s3_evidence_dir!r}) is non-canonical or does not equal "
+                    f"expected ({expected_canonical_evidence!r})"
                 ),
                 steps=steps,
             )
@@ -3041,8 +3067,8 @@ def rollback_release(
         )
 
         # =====================================================================
-        # CROSS STOP BOUNDARY: QSUITE_STOP_SERVICE_BEGIN sentinel is the SOLE
-        # sufficient-and-necessary evidence that stop was invoked on non-zero exit!
+        # CROSS STOP BOUNDARY: raw-bytes whole-line QSUITE_STOP_SERVICE_BEGIN
+        # sentinel checked BEFORE UTF-8 decoding is the SOLE stop criterion!
         # =====================================================================
         current_step = 4
         stop_cmd = (
@@ -3051,18 +3077,17 @@ def rollback_release(
             "docker compose -f docker-compose.yml stop qsuited"
         )
         try:
-            stop_proc = _ssh_exec(host, stop_cmd, runner=runner)
+            stop_proc = _ssh_exec(host, stop_cmd, raw_bytes=True, runner=runner)
         except (OSError, subprocess.SubprocessError) as exc:
             raise _PreStopHaltError(
                 4, f"step 4 failed to invoke SSH before stopping qsuited: {exc}"
             ) from exc
         if stop_proc.returncode != 0:
-            combined = f"{stop_proc.stdout or ''}\n{stop_proc.stderr or ''}"
-            detail = (stop_proc.stderr or stop_proc.stdout).strip() or f"exit {stop_proc.returncode}"
-            has_stop_sentinel = "QSUITE_STOP_SERVICE_BEGIN" in combined
+            has_stop_sentinel = _has_exact_stop_sentinel_line(stop_proc.stdout, stop_proc.stderr)
+            detail = (_decode_safe(stop_proc.stderr) or _decode_safe(stop_proc.stdout)).strip() or f"exit {stop_proc.returncode}"
             if not has_stop_sentinel:
                 raise _PreStopHaltError(
-                    4, f"step 4 aborted before stopping qsuited (no sentinel): {detail}"
+                    4, f"step 4 aborted before stopping qsuited (no exact sentinel line): {detail}"
                 )
             service_stopped = True
             steps.append({"step": 4, "name": "stop_qsuited", "ok": False, "detail": detail})
@@ -3070,7 +3095,7 @@ def rollback_release(
         service_stopped = True
         steps.append({"step": 4, "name": "stop_qsuited", "ok": True})
 
-        # Step 5: One-shot container atomic restore + COMPLETE required receipt contract!
+        # Step 5: One-shot container atomic restore + COMPLETE literal canonical receipt contract!
         current_step = 5
         restore_b64 = base64.b64encode(CONTAINER_RESTORE_PY.encode("utf-8")).decode("ascii")
         step5_cmd = (
@@ -3096,7 +3121,7 @@ def rollback_release(
             )
             raise RuntimeError(f"step 5 container DB restore returned invalid JSON: {exc}") from exc
 
-        # Enforce complete mandatory Step 5 receipt contract (NEVER optional!)
+        # Enforce complete mandatory Step 5 receipt contract with ZERO normpath forgiveness!
         if type(restore_doc) is not dict or restore_doc.get("ok") is not True:
             steps.append(
                 {"step": 5, "name": "container_restore_db", "ok": False, "detail": restore_doc}
@@ -3119,13 +3144,18 @@ def rollback_release(
             )
             raise RuntimeError(f"step 5 missing or non-ok quick_check: {s5_qc!r}")
 
-        expected_container_evidence = os.path.normpath(f"/data/qsuite/backups/rolled-back-{rid}")
+        db_basename = os.path.basename(db_relpath)
+        expected_container_evidence = f"/data/qsuite/backups/rolled-back-{rid}"
+        expected_canonical_evidence_path = f"{expected_canonical_evidence}/{db_basename}"
+        expected_container_evidence_path = f"{expected_container_evidence}/{db_basename}"
+        expected_container_db = f"/data/qsuite/{db_relpath}"
+        expected_container_bk = f"/data/qsuite/backups/{expected_backup_name}"
+
         s5_ev = restore_doc.get("evidence_dir")
-        if (
-            type(s5_ev) is not str
-            or not s5_ev.strip()
-            or os.path.normpath(s5_ev) not in {expected_canonical_evidence, expected_container_evidence}
-        ):
+        if not _is_strict_canonical_abs_path(s5_ev) or s5_ev not in {
+            expected_canonical_evidence,
+            expected_container_evidence,
+        }:
             steps.append(
                 {"step": 5, "name": "container_restore_db", "ok": False, "detail": restore_doc}
             )
@@ -3133,32 +3163,41 @@ def rollback_release(
                 f"step 5 missing or non-canonical evidence_dir: got {s5_ev!r}, expected {expected_canonical_evidence!r}"
             )
 
-        expected_container_db = os.path.normpath(f"/data/qsuite/{db_relpath}")
-        s5_db = restore_doc.get("db_path")
+        s5_ev_path = restore_doc.get("evidence_path")
+        expected_ev_path_for_ev = f"{s5_ev}/{db_basename}"
         if (
-            type(s5_db) is not str
-            or not s5_db.strip()
-            or os.path.normpath(s5_db) not in {expected_canonical_db_path, expected_container_db}
+            not _is_strict_canonical_abs_path(s5_ev_path)
+            or s5_ev_path not in {expected_canonical_evidence_path, expected_container_evidence_path}
+            or s5_ev_path != expected_ev_path_for_ev
         ):
             steps.append(
                 {"step": 5, "name": "container_restore_db", "ok": False, "detail": restore_doc}
             )
             raise RuntimeError(
-                f"step 5 missing or non-canonical db_path: got {s5_db!r}, expected {expected_canonical_db_path!r}"
+                f"step 5 missing, conflicting, or non-canonical evidence_path: got {s5_ev_path!r}, expected {expected_ev_path_for_ev!r}"
             )
 
-        expected_container_bk = os.path.normpath(f"/data/qsuite/backups/{expected_backup_name}")
-        s5_from = restore_doc.get("restored_from")
-        if (
-            type(s5_from) is not str
-            or not s5_from.strip()
-            or os.path.normpath(s5_from) not in {os.path.normpath(backup_real_path), expected_container_bk}
-        ):
+        # Require host vs container prefix consistency across evidence_dir, db_path, and restored_from
+        use_container_prefix = s5_ev == expected_container_evidence and expected_canonical_evidence != expected_container_evidence
+        exp_db = expected_container_db if use_container_prefix else expected_canonical_db_path
+        exp_bk = expected_container_bk if use_container_prefix else expected_canonical_bk_path
+
+        s5_db = restore_doc.get("db_path")
+        if not _is_strict_canonical_abs_path(s5_db) or s5_db != exp_db:
             steps.append(
                 {"step": 5, "name": "container_restore_db", "ok": False, "detail": restore_doc}
             )
             raise RuntimeError(
-                f"step 5 missing or non-canonical restored_from: got {s5_from!r}, expected {backup_real_path!r}"
+                f"step 5 missing or non-canonical db_path: got {s5_db!r}, expected {exp_db!r}"
+            )
+
+        s5_from = restore_doc.get("restored_from")
+        if not _is_strict_canonical_abs_path(s5_from) or s5_from != exp_bk:
+            steps.append(
+                {"step": 5, "name": "container_restore_db", "ok": False, "detail": restore_doc}
+            )
+            raise RuntimeError(
+                f"step 5 missing or non-canonical restored_from: got {s5_from!r}, expected {exp_bk!r}"
             )
         steps.append(
             {"step": 5, "name": "container_restore_db", "ok": True, "detail": restore_doc}
@@ -3221,6 +3260,7 @@ def rollback_release(
             "verified_build_id": health_doc.get("build_id"),
             "verified_sha256": verified_sha256,
             "evidence_dir": restore_doc.get("evidence_dir"),
+            "evidence_path": restore_doc.get("evidence_path"),
             "restored_from": backup_real_path,
             "steps": steps,
         }

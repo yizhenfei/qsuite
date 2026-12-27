@@ -288,12 +288,20 @@ class DeployGuardsTest(unittest.TestCase):
     def test_helper_select_rollback_and_ledger_entry(self) -> None:
         prev = "1" * 64
         curr = "2" * 64
-        no_prev = json.dumps({"target_sha": curr, "short_sha": curr[:12], "prev_sha": None, "has_migration": False, "result": "succeeded"})
+        no_prev = json.dumps({
+            "target_sha": curr,
+            "short_sha": curr[:12],
+            "build_id": f"{curr[:12]}-linux-x86_64",
+            "prev_sha": None,
+            "has_migration": False,
+            "result": "succeeded",
+        })
         self.assertNotEqual(self.run_helper("select-rollback", stdin_text=no_prev).returncode, 0)
 
         safe_entry = json.dumps({
             "target_sha": curr,
             "short_sha": curr[:12],
+            "build_id": f"{curr[:12]}-linux-x86_64",
             "prev_sha": prev,
             "has_migration": False,
             "result": "succeeded",
@@ -301,6 +309,7 @@ class DeployGuardsTest(unittest.TestCase):
         failed_later = json.dumps({
             "target_sha": "3" * 64,
             "short_sha": "3" * 12,
+            "build_id": "3" * 12 + "-linux-x86_64",
             "prev_sha": curr,
             "has_migration": True,
             "result": "failed",
@@ -315,6 +324,7 @@ class DeployGuardsTest(unittest.TestCase):
         mig_entry = json.dumps({
             "target_sha": curr,
             "short_sha": curr[:12],
+            "build_id": f"{curr[:12]}-linux-x86_64",
             "prev_sha": prev,
             "has_migration": True,
             "pre_migration_backup": "/data/qsuite/backups/pre.db",
@@ -344,6 +354,7 @@ class DeployGuardsTest(unittest.TestCase):
         newer_d = json.dumps({
             "target_sha": "4" * 64,
             "short_sha": "4" * 12,
+            "build_id": "4" * 12 + "-linux-x86_64",
             "prev_sha": curr,
             "has_migration": False,
             "result": "succeeded",

@@ -641,20 +641,112 @@ if [[ "${MODE_ROLLBACK}" -eq 1 ]]; then
     printf 'PRE_STOP_HALTED: select-rollback rejected before stopping qsuited (rc=%s)\n' "${rb_rc}" >&2
     exit "${rb_rc}"
   fi
-  read -r CURRENT_SHA PREV_SHA PREV_SHORT PREV_BUILD_ID PREV_HAS_MIG PREV_BACKUP < <(
-    python3 -c '
-import json, sys
-d = json.loads(sys.argv[1])
-print(
-    d["current_sha"] or "",
-    d["prev_sha"],
-    d["prev_short"],
-    d["prev_build_id"],
-    1 if d["has_migration"] else 0,
-    d["pre_migration_backup"] or "",
-)
-' "${rb_json}"
-  )
+  # 停服前强制严格重验 helper JSON 输出（拒绝非纯 bool、尾部错配、缺漏或与台账/锁定入参矛盾）
+  set +e
+  parsed_rb="$(python3 - "${rb_json}" "${TMP_DIR}/release-history.jsonl" \
+    "${AFTER_DB_RESTORE}" "${ROLLBACK_TARGET_SHA}" "${ROLLBACK_BUILD_ID_ARG}" "${ROLLBACK_FROM_SHA}" <<'PY'
+import json, re, sys
+from pathlib import Path
+
+FULL_RE = re.compile(r"^[0-9a-f]{40}$|^[0-9a-f]{64}$")
+PREFIX_RE = re.compile(r"^[0-9a-f]{7,64}$")
+
+raw_rb, ledger_file, after_db_str, locked_target, locked_bid, locked_from = sys.argv[1:7]
+after_db = after_db_str == "1"
+
+def reject(msg: str) -> None:
+    print(f"PRE_STOP_HALTED: helper rollback payload rejected: {msg}", file=sys.stderr)
+    sys.exit(2)
+
+try:
+    d = json.loads(raw_rb)
+except json.JSONDecodeError as exc:
+    reject(f"invalid JSON: {exc}")
+if type(d) is not dict:
+    reject("payload is not a JSON object")
+
+curr_sha = d.get("current_sha")
+prev_sha = d.get("prev_sha")
+curr_short = d.get("current_short")
+prev_short = d.get("prev_short")
+prev_bid = d.get("prev_build_id")
+curr_bid = d.get("current_build_id")
+has_mig = d.get("has_migration")
+backup = d.get("pre_migration_backup")
+
+if type(curr_sha) is not str or not FULL_RE.fullmatch(curr_sha):
+    reject(f"invalid current_sha: {curr_sha!r}")
+if type(prev_sha) is not str or not FULL_RE.fullmatch(prev_sha):
+    reject(f"invalid prev_sha: {prev_sha!r}")
+if curr_sha == prev_sha:
+    reject("current_sha equals prev_sha")
+
+if type(curr_short) is not str or not PREFIX_RE.fullmatch(curr_short) or len(curr_short) > len(curr_sha) or not curr_sha.startswith(curr_short):
+    reject(f"invalid current_short ({curr_short!r}) for current_sha ({curr_sha!r})")
+if type(prev_short) is not str or not PREFIX_RE.fullmatch(prev_short) or len(prev_short) > len(prev_sha) or not prev_sha.startswith(prev_short):
+    reject(f"invalid prev_short ({prev_short!r}) for prev_sha ({prev_sha!r})")
+
+expected_prev_bid = f"{prev_sha[:12]}-linux-x86_64"
+expected_curr_bid = f"{curr_sha[:12]}-linux-x86_64"
+if type(prev_bid) is not str or prev_bid != expected_prev_bid:
+    reject(f"prev_build_id ({prev_bid!r}) != expected ({expected_prev_bid!r})")
+if type(curr_bid) is not str or curr_bid != expected_curr_bid:
+    reject(f"current_build_id ({curr_bid!r}) missing or != expected ({expected_curr_bid!r})")
+
+if "has_migration" not in d or type(has_mig) is not bool:
+    reject(f"has_migration must be strict boolean, got {type(has_mig).__name__}: {has_mig!r}")
+if backup is not None and type(backup) is not str:
+    reject(f"pre_migration_backup must be string or null, got {type(backup).__name__}")
+backup_str = (backup or "").strip()
+if any(c in backup_str for c in ("\n", "\r", "\t", " ")):
+    reject(f"pre_migration_backup contains whitespace: {backup_str!r}")
+if not has_mig and backup_str:
+    reject(f"contradictory has_migration=false with backup={backup_str!r}")
+if has_mig and not after_db:
+    reject("has_migration=true requires --after-db-restore")
+
+if locked_target and prev_sha != locked_target:
+    reject(f"prev_sha ({prev_sha!r}) != locked --rollback-target ({locked_target!r})")
+if locked_bid and prev_bid != locked_bid:
+    reject(f"prev_build_id ({prev_bid!r}) != locked --rollback-build-id ({locked_bid!r})")
+if locked_from and curr_sha != locked_from:
+    reject(f"current_sha ({curr_sha!r}) != locked --rollback-from ({locked_from!r})")
+
+# 交叉复核台账最新成功记录与前序基线 B（防被篡改的 helper 绕过台账真源）
+entries = []
+for line in Path(ledger_file).read_text(encoding="utf-8").splitlines():
+    line = line.strip()
+    if not line:
+        continue
+    try:
+        obj = json.loads(line)
+        if type(obj) is dict:
+            entries.append(obj)
+    except json.JSONDecodeError:
+        continue
+
+latest_idx = -1
+for idx in range(len(entries) - 1, -1, -1):
+    if entries[idx].get("result") == "succeeded":
+        latest_idx = idx
+        break
+if latest_idx < 0:
+    reject("release-history.jsonl has no succeeded entry")
+latest = entries[latest_idx]
+if latest.get("target_sha") != curr_sha or latest.get("prev_sha") != prev_sha:
+    reject("helper current_sha/prev_sha disagrees with release-history.jsonl latest succeeded entry")
+if type(latest.get("has_migration")) is not bool or latest["has_migration"] is not has_mig:
+    reject("helper has_migration disagrees with release-history.jsonl latest succeeded entry")
+
+print("\t".join([curr_sha, prev_sha, prev_sha[:12], prev_bid, "1" if has_mig else "0", backup_str]))
+PY
+)"
+  parse_rb_rc=$?
+  set -e
+  if [[ "${parse_rb_rc}" -ne 0 ]]; then
+    exit 2
+  fi
+  IFS=$'\t' read -r CURRENT_SHA PREV_SHA PREV_SHORT PREV_BUILD_ID PREV_HAS_MIG PREV_BACKUP <<< "${parsed_rb}"
   CURRENT_BUILD_ID="${CURRENT_SHA:0:12}-linux-x86_64"
 
   # 停服前独立复核 1：台账及父目录必须真实可写
@@ -805,14 +897,25 @@ REMOTE_ROLLBACK
     cat "${rb_remote_err}" >&2
   fi
 
+  has_stop_sentinel=0
+  if python3 -c '
+import sys
+from pathlib import Path
+p = Path(sys.argv[1])
+raw = p.read_bytes() if p.is_file() else b""
+sys.exit(0 if any(line.rstrip(b"\r") == b"QSUITE_STOP_SERVICE_BEGIN" for line in raw.splitlines()) else 1)
+' "${rb_remote_err}"; then
+    has_stop_sentinel=1
+  fi
+
   if [[ "${rb_ssh_rc}" -eq 0 ]]; then
     if ! append_remote_ledger "rollback" "${PREV_SHA}" "${PREV_SHORT}" "${PREV_BUILD_ID}" "${CURRENT_SHA}" 0 "${PREV_HAS_MIG}" "${PREV_BACKUP}" 0 "succeeded"; then
       fail "回滚切流完成但追加 release-history.jsonl 台账失败，请立即人工核实线上状态并补录台账"
     fi
     log "回滚成功！当前运行版本: ${PREV_SHORT}"
     exit 0
-  elif [[ "${AFTER_DB_RESTORE}" -eq 0 ]] && ! grep -Fq "QSUITE_STOP_SERVICE_BEGIN" "${rb_remote_err}" 2>/dev/null; then
-    if ! grep -Fq "PRE_STOP_HALTED" "${rb_remote_err}" 2>/dev/null; then
+  elif [[ "${AFTER_DB_RESTORE}" -eq 0 && "${has_stop_sentinel}" -eq 0 ]]; then
+    if ! LC_ALL=C grep -aFq "PRE_STOP_HALTED" "${rb_remote_err}" 2>/dev/null; then
       printf 'PRE_STOP_HALTED: rollback aborted before stopping qsuited (rc=%s)\n' "${rb_ssh_rc}" >&2
     fi
     if [[ "${rb_ssh_rc}" -eq 255 ]]; then
