@@ -118,6 +118,7 @@ async fn publish(router: &Router, manager: &JobManager, states: &[&str]) -> Publ
     let set = queued["id"].as_i64().unwrap();
     let ready = wait_for_terminal(router, &format!("{sets}/{set}")).await;
     assert_eq!(ready["status"], "ready", "{ready}");
+    common::factor_set_builds::wait_for_local_worker_exit(manager).await;
     assert_eq!(ready["factor_count"], 8);
     let store = manager.factor_service();
     let slices = store.load_factor_set_slices(set).unwrap();

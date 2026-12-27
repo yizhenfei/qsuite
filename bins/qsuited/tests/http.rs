@@ -27,7 +27,7 @@ mod common;
 #[path = "../../../crates/qsuite-jobs/tests/common/mod.rs"]
 mod mining;
 
-use common::{api, fixture, get, request, worker};
+use common::{api, factor_set_builds, fixture, get, request, worker};
 
 #[tokio::test]
 async fn failed_task_detail_and_events_explain_the_failure() {
@@ -4099,6 +4099,7 @@ async fn factor_set_build_lifecycle_http() {
         StatusCode::CONFLICT,
     )
     .await;
+    factor_set_builds::wait_for_local_worker_exit(&manager).await;
 }
 
 #[tokio::test]
@@ -7344,6 +7345,7 @@ async fn factor_set_watermark_mode_and_source_filter_http_contract() {
     assert_eq!(preview["items"][0]["factor_id"], f_llm.id);
 
     // Creating a rolling factor set with watermark_mode="segment_end" and exclude_sources=["manual"] succeeds.
+    factor_set_builds::hold_for_worker(&manager);
     let roll = api(
         &r,
         Method::POST,
@@ -7368,6 +7370,7 @@ async fn factor_set_watermark_mode_and_source_filter_http_contract() {
     assert_eq!(roll["spec"]["exclude_sources"], json!(["manual"]));
     assert_eq!(roll["spec"]["max_discovery_end_date"], "2024-12-31");
     assert_eq!(roll["spec"]["rolling"]["watermark_mode"], "segment_end");
+    assert_eq!(roll["status"], "queued");
 
     // watermark_mode="ignore" is rejected with 422.
     api(
@@ -7405,6 +7408,7 @@ async fn factor_set_watermark_mode_and_source_filter_http_contract() {
         StatusCode::BAD_REQUEST,
     )
     .await;
+    factor_set_builds::cancel_and_drain(&manager, &[roll["build_task_id"].as_i64().unwrap()]).await;
 }
 
 #[tokio::test]
@@ -7555,6 +7559,7 @@ async fn factor_set_neutralize_enum_validation_and_override_semantics() {
     );
 
     // PIT create overriding neutralize is accepted asynchronously (202).
+    factor_set_builds::hold_for_worker(&manager);
     let pit_override = api(
         &r,
         Method::POST,
@@ -7568,6 +7573,7 @@ async fn factor_set_neutralize_enum_validation_and_override_semantics() {
     )
     .await;
     assert_eq!(pit_override["spec"]["neutralize"], "market");
+    assert_eq!(pit_override["status"], "queued");
     assert!(pit_override["build_task_id"].is_i64());
 
     // Crypto study must reject non-'none' neutralize on both preview and create.
@@ -7635,6 +7641,11 @@ async fn factor_set_neutralize_enum_validation_and_override_semantics() {
         &format!("/api/studies/{crypto_id}/factor-sets/preview"),
         Some(json!({"neutralize": "none"})),
         StatusCode::OK,
+    )
+    .await;
+    factor_set_builds::cancel_and_drain(
+        &manager,
+        &[pit_override["build_task_id"].as_i64().unwrap()],
     )
     .await;
 }
