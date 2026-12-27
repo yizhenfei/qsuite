@@ -905,7 +905,7 @@ fn combine_run_idempotency_respects_study_fee_bps_without_unique_collisions() {
         .record_study_combine_run_failure(run.id, "transient error", true)
         .unwrap();
     store
-        .write_tx(|tx| FactorService::prepare_combine_retry_in(tx, run.id))
+        .write_tx(|tx| FactorService::prepare_combine_retry_in(tx, run.id, None))
         .unwrap();
 
     // Test reusable_combine guards directly:
@@ -1017,7 +1017,7 @@ fn combine_run_idempotency_respects_study_fee_bps_without_unique_collisions() {
     // Retrying old failed run also gets blocked by Conflict now.
     assert!(
         store
-            .write_tx(|tx| FactorService::prepare_combine_retry_in(tx, run.id))
+            .write_tx(|tx| FactorService::prepare_combine_retry_in(tx, run.id, None))
             .is_err()
     );
 

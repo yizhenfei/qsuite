@@ -163,7 +163,8 @@ CREATE INDEX idx_factor_combine_seg_models_blob
 - `CombineConfig` 移除 `context_factor_ids`，新增 `extra_factor_ids`、`ts_zscore_factor_ids`、`monotone_by_factor`（仅 `Lgbm`，与 `lgbm.monotone_constraints` 互斥且滚动集强制用前者）。
 - `FoldModelSnapshot` 新增 `active_input_indices: Option<Vec<u16>>`，`FoldSummary` 新增 `slice_seq: Option<usize>`。
 - `ResearchFilter`（`research_filters!`）对称支持 `corr_size`、`corr_liq`、`corr_vol` 三组风格暴露过滤（`min_*` / `max_*` / `max_abs_*`），全链路覆盖 `factor list --filter`、静态/PIT `FactorSet` 以及滚动 `FactorSet` 的挑战者筛选与在位留存阶段。
-- 折查表截止日 `t_lookup(f) = valid.start`（`valid_window > 0`）或 `pred.start`（`valid_window == 0`），取满足 `effective_date <= t_lookup(f)` 的最新切片。
+- **逐折选片**。A 股截面合成按行情快照的交易日历和数据水印确定样本段。观测从评测首日向前回看 `max(decay, 1)` 个交易日，末尾两天留给成交与收益计算。`equal_rank` 和 `winsor_zscore` 按切片生效区间与观测区间的交集分折。其他方法按 `retrain_every` 排折，取截至验证起点（无验证窗时取预测起点）已生效的最新切片。首片生效前未命中切片的折跳过。
+- **活跃列下限**。Linear 和 LightGBM 初训的预检、提交和执行共用折计划。每个实际使用的切片与 `extra_factor_ids` 按输入列号合并去重后至少需要两列，未命中的切片不参与列数检查。能确定不足时，预检及提交在写入任务前返回 `400`，指出首个失败折与切片（均从 0 编号）。手动重试以原任务冻结列及配置在当前日历上重新排折，不足返回 `409`。重启恢复优先使用检查点绑定的行情快照。无法取得日历时保留执行端校验。
 - `window::Features` 逐列因果 `ts_zscore_column`：当整段每一日所有证券位模式恒同时自动折叠为单序列广播后结果逐位一致。
 
 ### 3.4 模块四：动态年化扣费指标与 `qsuite-strategy-sdk` 有符号组合调仓底座

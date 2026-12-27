@@ -1,3 +1,5 @@
+mod folds;
+pub use folds::*;
 mod sampling;
 use crate::eval::FactorEvalReport;
 use qsuite_core::TradeDate;

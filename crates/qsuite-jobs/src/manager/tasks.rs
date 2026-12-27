@@ -1891,6 +1891,7 @@ impl TaskManager {
         if op_id.trim().is_empty() {
             return Err(JobsError::Invalid("op_id required".into()));
         }
+        let combine_dates = self.combine_retry_dates(actor, id)?;
         let (record, snap) = self.db_pool().write_tx(|tx|{
             let old=current(tx,id)?;
             if !actor.can_cancel_task(old.kind, old.submitted_by.as_deref()) {
@@ -1988,7 +1989,7 @@ impl TaskManager {
                 return Err(conflict(id));
             }
             let original_combine_name = if old.kind == TaskKind::Combine {
-                FactorService::prepare_combine_retry_in(tx, id)?
+                FactorService::prepare_combine_retry_in(tx, id, combine_dates.as_deref())?
             } else {
                 None
             };

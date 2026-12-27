@@ -254,6 +254,7 @@ struct Inner {
     sync_lock: Mutex<()>,
     codex_probe_cache: Mutex<HashMap<String, (std::time::Instant, CodexLoginProbe)>>,
     market_data: DataStore,
+    combine_calendar: Arc<combine_runs::CombineCalendar>,
     pit_sector_cache:
         Mutex<std::collections::VecDeque<(String, Arc<backtests::archive::PitSectorLookup>)>>,
     calendar: Mutex<CalendarCache>,
@@ -639,6 +640,7 @@ impl JobManager {
                 seed_shutdown: watch::channel(false).0,
                 retry_signal: broadcast::channel(256).0,
                 sync_lock: Mutex::new(()),
+                combine_calendar: Arc::new(combine_runs::CombineCalendar(market_data.clone())),
                 market_data,
                 pit_sector_cache: Mutex::default(),
                 calendar: Mutex::new(CalendarCache::default()),
@@ -665,7 +667,9 @@ impl JobManager {
     }
 
     pub fn factor_service(&self) -> FactorService {
-        FactorService::from_pool(self.db_pool().clone()).with_blobs_dir(self.layout().blobs_dir())
+        FactorService::from_pool(self.db_pool().clone())
+            .with_blobs_dir(self.layout().blobs_dir())
+            .with_combine_calendar(self.inner.combine_calendar.clone())
     }
 
     /// Prevents `wake_tasks()` from spawning detached background dispatch loops.
