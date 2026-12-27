@@ -2605,3 +2605,84 @@ EOF
                 )
             # deploy-prod.sh only performed baseline read (1 SSH call), ZERO docker compose up / ledger append!
             assert len(ssh_log.read_text(encoding="utf-8").splitlines()) == 1
+
+
+def test_step1_preflight_allows_same_sha_force_redeploy_rollback(tmp_path: Path) -> None:
+    compose = tmp_path / "qsuite"
+    (compose / "backups").mkdir(parents=True)
+    bk_bc = compose / "backups" / f"pre-release-{SHA_B[:12]}-to-{SHA_C[:12]}.db"
+    bk_bc.write_bytes(b"backup")
+    # Two consecutive same-SHA deploys of C after B (from --force-redeploy) -> valid rollback to B!
+    (compose / "release-history.jsonl").write_text(
+        "\n".join(
+            [
+                json.dumps(_ledger_entry(target_sha=SHA_B, prev_sha=SHA_A, has_migration=False)),
+                json.dumps(_ledger_entry(target_sha=SHA_C, prev_sha=SHA_B, has_migration=False)),
+                json.dumps(_ledger_entry(target_sha=SHA_C, prev_sha=SHA_B, has_migration=False)),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    pre = _run_local_step1(
+        compose,
+        prev_short=SHA_B[:12],
+        prev_sha=SHA_B,
+        target_short=SHA_C[:12],
+        target_sha=SHA_C,
+    )
+    assert not pre["sha_conflict_error"]
+    assert pre["rollback_mode"] == "ledger_rollback_from_target"
+    assert pre["restore_sha"] == SHA_B
+
+    # Tampered intermediate same-SHA deploy with mismatched prev_sha MUST still fail closed!
+    (compose / "release-history.jsonl").write_text(
+        "\n".join(
+            [
+                json.dumps(_ledger_entry(target_sha=SHA_B, prev_sha=SHA_A, has_migration=False)),
+                json.dumps(_ledger_entry(target_sha=SHA_C, prev_sha=SHA_A, has_migration=False)),
+                json.dumps(_ledger_entry(target_sha=SHA_C, prev_sha=SHA_B, has_migration=False)),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    pre_bad = _run_local_step1(
+        compose,
+        prev_short=SHA_B[:12],
+        prev_sha=SHA_B,
+        target_short=SHA_C[:12],
+        target_sha=SHA_C,
+    )
+    assert pre_bad["sha_conflict_error"] is not None
+    assert "does not match C prev_sha" in pre_bad["sha_conflict_error"]
+
+    # Unrecognized action ("deploz") on succeeded intermediate entry MUST fail closed (never skipped)!
+    (compose / "release-history.jsonl").write_text(
+        "\n".join(
+            [
+                json.dumps(_ledger_entry(target_sha=SHA_B, prev_sha=SHA_A, has_migration=False)),
+                json.dumps(
+                    _ledger_entry(
+                        action="deploz",
+                        target_sha=SHA_C,
+                        prev_sha=SHA_B,
+                        has_migration=True,
+                        pre_migration_backup=str(bk_bc),
+                    )
+                ),
+                json.dumps(_ledger_entry(target_sha=SHA_C, prev_sha=SHA_B, has_migration=False)),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    pre_deploz = _run_local_step1(
+        compose,
+        prev_short=SHA_B[:12],
+        prev_sha=SHA_B,
+        target_short=SHA_C[:12],
+        target_sha=SHA_C,
+    )
+    assert pre_deploz["sha_conflict_error"]
+    assert "unrecognized action" in pre_deploz["sha_conflict_error"]

@@ -4,7 +4,11 @@
 Collects runtime telemetry over ``ssh -T -o BatchMode=yes <host>`` without
 extracting credentials from the production host. All SQLite queries run in
 strict read-only mode (percent-encoded ``mode=ro`` URI + ``PRAGMA query_only=ON``)
-with a hard ``0.65s`` per-query timeout against ``<compose_dir>/db/qsuite.db``.
+against ``<compose_dir>/db/qsuite.db`` using ``light`` probes by default
+(O(1) header/page/WAL metadata, O(log N) split rowid boundary seeks,
+O(tasks_rows) covering-index status summary, and bounded 5000-row
+``task_events`` tail scan; optional ``quick-check-once`` runs
+``PRAGMA quick_check`` on round 1 only with a dedicated timeout).
 """
 
 from __future__ import annotations
@@ -25,12 +29,33 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
-from state import MAX_LOG_BYTES, append_bounded_jsonl  # noqa: E402
+from state import (  # noqa: E402
+    MAX_LOG_BYTES,
+    append_bounded_jsonl,
+    build_current_release_payload,
+    update_remote_current_release,
+    utc_now_iso,
+    write_current_release,
+)
 
 DEFAULT_SSH_HOST = "qsuite-prod"
 DEFAULT_COMPOSE_DIR = "/data/qsuite"
 DEFAULT_DB_RELPATH = Path("db") / "qsuite.db"
 SQLITE_QUERY_TIMEOUT_SECS = 0.65
+DEFAULT_QUICK_CHECK_TIMEOUT_SECS = 15.0
+SQLITE_CHECK_MODES: tuple[str, ...] = ("light", "quick-check-once")
+DEFAULT_SQLITE_CHECK_MODE = "light"
+TASK_EVENTS_TAIL_LIMIT = 5000
+SQLITE_HEADER_MAGIC = b"SQLite format 3\x00"
+CORE_BOUNDARY_TABLES: tuple[str, ...] = (
+    "schema_migrations",
+    "studies",
+    "factors",
+    "tasks",
+    "task_events",
+    "system_alerts",
+    "worker_metrics",
+)
 DEFAULT_HARD_5XX_THRESHOLD = 5
 DISK_REVIEW_PCT = 90.0
 MEM_REVIEW_PCT = 90.0
@@ -98,6 +123,38 @@ def parse_rfc3339_ns(raw: str) -> int | None:
     )
 
 
+def next_utc_minute_prefix(deploy_ts: str) -> str:
+    """Return ``YYYY-MM-DDTHH:MM`` for the next UTC minute strictly after ``deploy_ts``.
+
+    Enables indexed range scan ``bucket_utc >= ?`` on ``idx_worker_metrics_cleanup(granularity, bucket_utc)``
+    while strictly excluding the pre-deploy bucket from the same minute as ``deploy_ts``.
+    """
+    ns = parse_rfc3339_ns(deploy_ts)
+    if ns is None:
+        return ""
+    minute_epoch_secs = ((ns // 1_000_000_000) // 60 + 1) * 60
+    dt = datetime.fromtimestamp(minute_epoch_secs, tz=timezone.utc)
+    return dt.strftime("%Y-%m-%dT%H:%M")
+
+
+def parse_expect_schema(raw_items: list[str] | None) -> dict[str, int]:
+    """Parse repeatable ``namespace=version`` expectations into a validated dict."""
+    expected: dict[str, int] = {}
+    for item in raw_items or []:
+        text = str(item).strip()
+        if not text:
+            continue
+        if "=" not in text:
+            raise ValueError(f"invalid --expect-schema {item!r}; expected namespace=version")
+        ns, ver_str = text.split("=", 1)
+        ns = ns.strip()
+        ver_str = ver_str.strip()
+        if not ns or not ver_str.isdigit() or int(ver_str) < 1:
+            raise ValueError(f"invalid --expect-schema {item!r}; expected namespace=<positive int>")
+        expected[ns] = int(ver_str)
+    return expected
+
+
 # Remote read-only probe script executed via `ssh -T -o BatchMode=yes <host> python3 - <cfg_b64>`.
 # Never reads qsuited.toml or secrets; opens SQLite strictly with percent-encoded mode=ro + PRAGMA query_only=ON.
 REMOTE_PROBE_SCRIPT = r'''
@@ -121,10 +178,24 @@ compose_dir = Path(cfg.get("compose_dir") or "/data/qsuite")
 deploy_ts = str(cfg.get("deploy_ts") or "")
 baseline_event_id = cfg.get("baseline_event_id")
 has_migration = bool(cfg.get("has_migration", False))
+sqlite_check_mode = str(cfg.get("sqlite_check_mode") or "light")
+run_quick_check = bool(cfg.get("run_quick_check", False))
 query_timeout = float(cfg.get("query_timeout_secs", 0.65))
+quick_check_timeout = float(cfg.get("quick_check_timeout_secs", 15.0))
 health_url = str(cfg.get("health_url") or "http://127.0.0.1:7878/api/health")
 container_name = str(cfg.get("container_name") or "qsuited")
 db_path = Path(cfg.get("db_path") or str(compose_dir / "db" / "qsuite.db"))
+CORE_BOUNDARY_TABLES = (
+    "schema_migrations",
+    "studies",
+    "factors",
+    "tasks",
+    "task_events",
+    "system_alerts",
+    "worker_metrics",
+)
+TASK_EVENTS_TAIL_LIMIT = 5000
+SQLITE_HEADER_MAGIC = b"SQLite format 3\x00"
 
 def parse_rfc3339_ns(raw):
     text = (raw or "").strip()
@@ -158,7 +229,10 @@ def parse_rfc3339_ns(raw):
 
 deploy_ns = parse_rfc3339_ns(deploy_ts) if deploy_ts else None
 deploy_sec_floor = deploy_ts[:19] if len(deploy_ts) >= 19 else deploy_ts
-deploy_minute_prefix = deploy_ts[:16] if len(deploy_ts) >= 16 else ""
+next_minute_prefix = ""
+if deploy_ns is not None:
+    next_min_secs = ((deploy_ns // 1_000_000_000) // 60 + 1) * 60
+    next_minute_prefix = datetime.fromtimestamp(next_min_secs, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M")
 
 result = {
     "sampled_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -305,9 +379,12 @@ try:
 except Exception as exc:
     result["logs"] = {"probe_error": True, "error": str(exc)[:300]}
 
-# 4. SQLite read-only inspection (percent-encoded mode=ro + PRAGMA query_only=ON + 0.65s timeout)
-def run_ro_query(conn, sql, params=()):
-    deadline = time.monotonic() + query_timeout
+# 4. SQLite read-only inspection (percent-encoded mode=ro + PRAGMA query_only=ON)
+def run_ro_query(conn, sql, params=(), timeout_override=None):
+    budget = query_timeout if timeout_override is None else timeout_override
+    busy_ms = max(0, int(round(budget * 1000)))
+    conn.execute(f"PRAGMA busy_timeout = {busy_ms};")
+    deadline = time.monotonic() + budget
     def _guard():
         return 1 if time.monotonic() > deadline else 0
     conn.set_progress_handler(_guard, 1000)
@@ -316,224 +393,411 @@ def run_ro_query(conn, sql, params=()):
         return cur.fetchall()
     finally:
         conn.set_progress_handler(None, 0)
+        if timeout_override is not None:
+            try:
+                conn.execute(f"PRAGMA busy_timeout = {max(0, int(round(query_timeout * 1000)))};")
+            except Exception:
+                pass
 
 def _is_sqlite_corrupt_err(exc):
     msg = str(exc).lower()
-    return any(tok in msg for tok in ("malformed", "not a database", "corrupt"))
+    return any(tok in msg for tok in ("malformed", "not a database", "corrupt", "file is encrypted", "database disk image"))
+
+def _is_sqlite_timeout_err(exc):
+    msg = str(exc).lower()
+    return any(tok in msg for tok in ("interrupted", "locked", "busy", "timeout"))
+
+wal_path = Path(f"{db_path}-wal")
+db_exists = db_path.is_file()
+db_size = db_path.stat().st_size if db_exists else 0
+wal_size = wal_path.stat().st_size if wal_path.is_file() else 0
 
 sqlite_info = {
     "db_path": str(db_path),
-    "db_exists": db_path.is_file(),
-    "db_size_bytes": db_path.stat().st_size if db_path.is_file() else 0,
-    "db_empty": db_path.is_file() and db_path.stat().st_size == 0,
+    "db_exists": db_exists,
+    "db_size_bytes": db_size,
+    "wal_size_bytes": wal_size,
+    "db_empty": db_exists and db_size == 0,
+    "check_mode": sqlite_check_mode,
+    "integrity_probe": "ok",
+    "sqlite_corrupt": False,
+    "probe_timeout": False,
     "probe_blocked": False,
     "quick_check": None,
     "quick_check_corrupt": False,
     "quick_check_probe_error": False,
+    "meta": {},
+    "core_table_probes": {},
     "schema_migrations": {},
     "worker_metrics": {},
     "tasks": {},
     "task_events": {},
     "system_alerts": {},
+    "maintenance_events": {},
     "errors": [],
 }
-if db_path.is_file() and not sqlite_info["db_empty"]:
-    conn = None
+
+def _record_sqlite_exc(label, exc):
+    if _is_sqlite_corrupt_err(exc):
+        sqlite_info["sqlite_corrupt"] = True
+        sqlite_info["integrity_probe"] = "corrupt"
+        sqlite_info["errors"].append(f"{label}: corrupt: {exc}")
+    elif _is_sqlite_timeout_err(exc):
+        sqlite_info["probe_blocked"] = True
+        sqlite_info["probe_timeout"] = True
+        if sqlite_info["integrity_probe"] == "ok":
+            sqlite_info["integrity_probe"] = "timeout"
+        sqlite_info["errors"].append(f"{label}: {exc}")
+    else:
+        if sqlite_info["integrity_probe"] == "ok":
+            sqlite_info["integrity_probe"] = "error"
+        sqlite_info["errors"].append(f"{label}: {exc}")
+
+if db_exists and not sqlite_info["db_empty"]:
+    header_ok = True
     try:
-        uri = f"file:{urllib.parse.quote(str(db_path), safe='/')}?mode=ro"
-        conn = sqlite3.connect(uri, uri=True, timeout=query_timeout)
-        conn.execute("PRAGMA query_only = ON;")
-        tables = {
-            row[0]
-            for row in run_ro_query(
-                conn, "SELECT name FROM sqlite_master WHERE type='table'"
-            )
-        }
-        if has_migration:
+        with open(db_path, "rb") as fh:
+            hdr = fh.read(16)
+        if db_size < 100 or hdr != SQLITE_HEADER_MAGIC:
+            header_ok = False
+            sqlite_info["sqlite_corrupt"] = True
+            sqlite_info["integrity_probe"] = "corrupt"
+            sqlite_info["errors"].append(f"header: invalid SQLite header (size={db_size})")
+    except Exception as exc:
+        header_ok = False
+        sqlite_info["probe_blocked"] = True
+        sqlite_info["integrity_probe"] = "error"
+        sqlite_info["errors"].append(f"header: {exc}")
+
+    conn = None
+    if header_ok:
+        try:
+            uri = f"file:{urllib.parse.quote(str(db_path), safe='/')}?mode=ro"
+            conn = sqlite3.connect(uri, uri=True, timeout=query_timeout)
+            conn.execute("PRAGMA query_only = ON;")
+
+            # O(1) page / WAL / schema metadata
             try:
-                qc_rows = run_ro_query(conn, "PRAGMA quick_check;")
-                qc_vals = [str(r[0]) for r in qc_rows]
-                if qc_vals == ["ok"]:
-                    sqlite_info["quick_check"] = "ok"
-                else:
-                    sqlite_info["quick_check"] = "; ".join(qc_vals[:5])
-                    sqlite_info["quick_check_corrupt"] = True
-            except Exception as exc:
-                if _is_sqlite_corrupt_err(exc):
-                    sqlite_info["quick_check_corrupt"] = True
-                    sqlite_info["quick_check"] = f"corrupt: {exc}"
-                else:
-                    sqlite_info["probe_blocked"] = True
-                    sqlite_info["quick_check_probe_error"] = True
-                    sqlite_info["quick_check"] = f"error: {exc}"
-                    sqlite_info["errors"].append(f"quick_check: {exc}")
-        if "schema_migrations" in tables:
-            try:
-                rows = run_ro_query(
-                    conn,
-                    "SELECT namespace, MAX(version) FROM schema_migrations GROUP BY namespace ORDER BY namespace",
-                )
-                sqlite_info["schema_migrations"] = {str(r[0]): int(r[1]) for r in rows}
-            except Exception as exc:
-                sqlite_info["errors"].append(f"schema_migrations: {exc}")
-        if "worker_metrics" in tables:
-            try:
-                if deploy_minute_prefix:
-                    # Strictly exclude the pre-deploy bucket from the same minute as deploy_ts.
-                    rows = run_ro_query(
-                        conn,
-                        "SELECT COUNT(DISTINCT worker_id), COALESCE(SUM(sample_secs), 0), MAX(bucket_utc) "
-                        "FROM worker_metrics WHERE granularity='1m' AND substr(bucket_utc, 1, 16) > ?",
-                        (deploy_minute_prefix,),
+                page_count = int(run_ro_query(conn, "PRAGMA page_count;")[0][0])
+                page_size = int(run_ro_query(conn, "PRAGMA page_size;")[0][0])
+                freelist_count = int(run_ro_query(conn, "PRAGMA freelist_count;")[0][0])
+                journal_mode = str(run_ro_query(conn, "PRAGMA journal_mode;")[0][0]).lower()
+                schema_version = int(run_ro_query(conn, "PRAGMA schema_version;")[0][0])
+                sqlite_info["meta"] = {
+                    "page_count": page_count,
+                    "page_size": page_size,
+                    "freelist_count": freelist_count,
+                    "journal_mode": journal_mode,
+                    "schema_version": schema_version,
+                }
+                if page_count <= 0 or page_size <= 0:
+                    sqlite_info["sqlite_corrupt"] = True
+                    sqlite_info["integrity_probe"] = "corrupt"
+                    sqlite_info["errors"].append(
+                        f"meta: invalid page_count={page_count} page_size={page_size}"
                     )
-                else:
-                    rows = run_ro_query(
-                        conn,
-                        "SELECT COUNT(DISTINCT worker_id), COALESCE(SUM(sample_secs), 0), MAX(bucket_utc) "
-                        "FROM worker_metrics WHERE granularity='1m' "
-                        "AND substr(bucket_utc, 1, 16) >= strftime('%Y-%m-%dT%H:%M', 'now', '-10 minutes')",
+            except Exception as exc:
+                _record_sqlite_exc("meta", exc)
+
+            tables = set()
+            try:
+                tables = {
+                    row[0]
+                    for row in run_ro_query(
+                        conn, "SELECT name FROM sqlite_master WHERE type='table'"
                     )
-                r0 = rows[0] if rows else (0, 0, None)
-                sqlite_info["worker_metrics"] = {
-                    "active_workers": int(r0[0] or 0),
-                    "sample_secs_total": int(r0[1] or 0),
-                    "latest_bucket_utc": r0[2],
                 }
             except Exception as exc:
-                sqlite_info["errors"].append(f"worker_metrics: {exc}")
-        if "tasks" in tables:
-            try:
-                status_rows = run_ro_query(
-                    conn,
-                    "SELECT status, COUNT(*) FROM tasks GROUP BY status",
-                )
-                by_status = {str(r[0]): int(r[1]) for r in status_rows}
-                failed_since = 0
-                if deploy_ts:
-                    frows = run_ro_query(
+                _record_sqlite_exc("sqlite_master", exc)
+
+            # O(log N) boundary B-tree probes on existing core tables (split MIN/MAX so SQLite uses SEARCH, never SCAN)
+            for tbl in CORE_BOUNDARY_TABLES:
+                if tbl not in tables:
+                    continue
+                try:
+                    try:
+                        brows = run_ro_query(
+                            conn,
+                            f'SELECT (SELECT MIN(rowid) FROM "{tbl}"), (SELECT MAX(rowid) FROM "{tbl}")',
+                        )
+                        min_id, max_id = brows[0] if brows else (None, None)
+                        sqlite_info["core_table_probes"][tbl] = {
+                            "ok": True,
+                            "min_rowid": min_id,
+                            "max_rowid": max_id,
+                        }
+                    except sqlite3.OperationalError as op_exc:
+                        if "no such column: rowid" in str(op_exc).lower():
+                            run_ro_query(conn, f'SELECT 1 FROM "{tbl}" LIMIT 1')
+                            sqlite_info["core_table_probes"][tbl] = {"ok": True}
+                        else:
+                            raise
+                except Exception as exc:
+                    sqlite_info["core_table_probes"][tbl] = {"ok": False, "error": str(exc)[:200]}
+                    _record_sqlite_exc(f"boundary[{tbl}]", exc)
+
+            # Optional explicit single-shot quick_check (never in default light mode)
+            if run_quick_check:
+                try:
+                    qc_rows = run_ro_query(
                         conn,
-                        "SELECT updated_at FROM tasks WHERE status='failed' AND updated_at >= ?",
-                        (deploy_sec_floor,),
+                        "PRAGMA quick_check;",
+                        timeout_override=quick_check_timeout,
                     )
-                    if deploy_ns is not None:
-                        failed_since = sum(
-                            1 for r in frows
-                            if (ts_ns := parse_rfc3339_ns(str(r[0] or ""))) is not None and ts_ns >= deploy_ns
+                    qc_vals = [str(r[0]) for r in qc_rows]
+                    if qc_vals == ["ok"]:
+                        sqlite_info["quick_check"] = "ok"
+                    else:
+                        sqlite_info["quick_check"] = "; ".join(qc_vals[:5])
+                        sqlite_info["quick_check_corrupt"] = True
+                        sqlite_info["sqlite_corrupt"] = True
+                        sqlite_info["integrity_probe"] = "corrupt"
+                except Exception as exc:
+                    if _is_sqlite_corrupt_err(exc):
+                        sqlite_info["quick_check_corrupt"] = True
+                        sqlite_info["sqlite_corrupt"] = True
+                        sqlite_info["integrity_probe"] = "corrupt"
+                        sqlite_info["quick_check"] = f"corrupt: {exc}"
+                    else:
+                        sqlite_info["probe_blocked"] = True
+                        if _is_sqlite_timeout_err(exc):
+                            sqlite_info["probe_timeout"] = True
+                            if sqlite_info["integrity_probe"] == "ok":
+                                sqlite_info["integrity_probe"] = "timeout"
+                        elif sqlite_info["integrity_probe"] == "ok":
+                            sqlite_info["integrity_probe"] = "error"
+                        sqlite_info["quick_check_probe_error"] = True
+                        sqlite_info["quick_check"] = f"error: {exc}"
+                        sqlite_info["errors"].append(f"quick_check: {exc}")
+
+            if "schema_migrations" in tables:
+                try:
+                    rows = run_ro_query(
+                        conn,
+                        "SELECT namespace, MAX(version) FROM schema_migrations GROUP BY namespace ORDER BY namespace",
+                    )
+                    sqlite_info["schema_migrations"] = {str(r[0]): int(r[1]) for r in rows}
+                except Exception as exc:
+                    _record_sqlite_exc("schema_migrations", exc)
+            if "worker_metrics" in tables:
+                try:
+                    if next_minute_prefix:
+                        # Indexed range scan on idx_worker_metrics_cleanup(granularity, bucket_utc).
+                        rows = run_ro_query(
+                            conn,
+                            "SELECT COUNT(DISTINCT worker_id), COALESCE(SUM(sample_secs), 0), MAX(bucket_utc) "
+                            "FROM worker_metrics WHERE granularity='1m' AND bucket_utc >= ?",
+                            (next_minute_prefix,),
                         )
                     else:
-                        failed_since = sum(1 for r in frows if str(r[0] or "") >= deploy_ts)
-                sqlite_info["tasks"] = {
-                    "by_status": by_status,
-                    "running": by_status.get("running", 0),
-                    "queued": by_status.get("queued", 0),
-                    "failed_since_deploy": failed_since,
-                }
-            except Exception as exc:
-                sqlite_info["errors"].append(f"tasks: {exc}")
-        if "task_events" in tables:
-            try:
-                max_ev_rows = run_ro_query(conn, "SELECT COALESCE(MAX(event_id), 0) FROM task_events")
-                max_event_id = int(max_ev_rows[0][0] or 0) if max_ev_rows else 0
-                if baseline_event_id is not None:
-                    erows = run_ro_query(
-                        conn,
-                        "SELECT event_kind, COUNT(*) FROM task_events WHERE event_id > ? GROUP BY event_kind",
-                        (int(baseline_event_id),),
-                    )
-                    fail_ev_rows = run_ro_query(
-                        conn,
-                        "SELECT COUNT(*) FROM task_events WHERE to_status='failed' AND event_id > ?",
-                        (int(baseline_event_id),),
-                    )
-                    by_kind = {str(r[0]): int(r[1]) for r in erows}
-                    failed_transitions = int(fail_ev_rows[0][0] or 0) if fail_ev_rows else 0
-                elif deploy_ts:
-                    ev_rows = run_ro_query(
-                        conn,
-                        "SELECT event_kind, to_status, created_at FROM task_events WHERE created_at >= ?",
-                        (deploy_sec_floor,),
-                    )
-                    by_kind = {}
-                    failed_transitions = 0
-                    for kind, to_status, created_at in ev_rows:
-                        if deploy_ns is not None:
-                            ts_ns = parse_rfc3339_ns(str(created_at or ""))
-                            if ts_ns is None or ts_ns < deploy_ns:
-                                continue
-                        elif str(created_at or "") < deploy_ts:
-                            continue
-                        k = str(kind)
-                        by_kind[k] = by_kind.get(k, 0) + 1
-                        if to_status == "failed":
-                            failed_transitions += 1
-                else:
-                    erows = run_ro_query(
-                        conn,
-                        "SELECT event_kind, COUNT(*) FROM task_events "
-                        "WHERE created_at >= strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-15 minutes') "
-                        "GROUP BY event_kind",
-                    )
-                    fail_ev_rows = run_ro_query(
-                        conn,
-                        "SELECT COUNT(*) FROM task_events WHERE to_status='failed' "
-                        "AND created_at >= strftime('%Y-%m-%dT%H:%M:%SZ', 'now', '-15 minutes')",
-                    )
-                    by_kind = {str(r[0]): int(r[1]) for r in erows}
-                    failed_transitions = int(fail_ev_rows[0][0] or 0) if fail_ev_rows else 0
-                sqlite_info["task_events"] = {
-                    "by_kind": by_kind,
-                    "failed_transitions": failed_transitions,
-                    "max_event_id": max_event_id,
-                }
-            except Exception as exc:
-                sqlite_info["errors"].append(f"task_events: {exc}")
-        if "system_alerts" in tables:
-            try:
-                arows = run_ro_query(
-                    conn,
-                    "SELECT severity, alert_reason, target_kind, target_id, occurrence_count, last_seen_at "
-                    "FROM system_alerts WHERE status='active' ORDER BY last_seen_at DESC LIMIT 20",
-                )
-                active_alerts = [
-                    {
-                        "severity": str(r[0]),
-                        "alert_reason": str(r[1]),
-                        "target_kind": str(r[2]),
-                        "target_id": str(r[3]),
-                        "occurrence_count": int(r[4] or 0),
-                        "last_seen_at": str(r[5] or ""),
+                        rows = run_ro_query(
+                            conn,
+                            "SELECT COUNT(DISTINCT worker_id), COALESCE(SUM(sample_secs), 0), MAX(bucket_utc) "
+                            "FROM worker_metrics WHERE granularity='1m' "
+                            "AND bucket_utc >= strftime('%Y-%m-%dT%H:%M', 'now', '-10 minutes')",
+                        )
+                    r0 = rows[0] if rows else (0, 0, None)
+                    sqlite_info["worker_metrics"] = {
+                        "active_workers": int(r0[0] or 0),
+                        "sample_secs_total": int(r0[1] or 0),
+                        "latest_bucket_utc": r0[2],
                     }
-                    for r in arows
-                ]
-                since_deploy = []
-                for a in active_alerts:
-                    if not deploy_ts:
-                        since_deploy.append(a)
-                    elif deploy_ns is not None:
-                        ts_ns = parse_rfc3339_ns(a["last_seen_at"])
-                        if ts_ns is not None and ts_ns >= deploy_ns:
+                except Exception as exc:
+                    _record_sqlite_exc("worker_metrics", exc)
+            if "tasks" in tables:
+                try:
+                    status_rows = run_ro_query(
+                        conn,
+                        "SELECT status, COUNT(*) FROM tasks GROUP BY status",
+                    )
+                    by_status = {str(r[0]): int(r[1]) for r in status_rows}
+                    failed_since = 0
+                    if deploy_ts:
+                        frows = run_ro_query(
+                            conn,
+                            "SELECT updated_at FROM tasks WHERE status='failed' AND updated_at >= ?",
+                            (deploy_sec_floor,),
+                        )
+                        if deploy_ns is not None:
+                            failed_since = sum(
+                                1 for r in frows
+                                if (ts_ns := parse_rfc3339_ns(str(r[0] or ""))) is not None and ts_ns >= deploy_ns
+                            )
+                        else:
+                            failed_since = sum(1 for r in frows if str(r[0] or "") >= deploy_ts)
+                    sqlite_info["tasks"] = {
+                        "by_status": by_status,
+                        "running": by_status.get("running", 0),
+                        "queued": by_status.get("queued", 0),
+                        "failed_since_deploy": failed_since,
+                    }
+                except Exception as exc:
+                    _record_sqlite_exc("tasks", exc)
+            if "task_events" in tables:
+                try:
+                    max_ev_rows = run_ro_query(conn, "SELECT COALESCE(MAX(event_id), 0) FROM task_events")
+                    max_event_id = int(max_ev_rows[0][0] or 0) if max_ev_rows else 0
+                    if baseline_event_id is not None:
+                        erows = run_ro_query(
+                            conn,
+                            "SELECT event_kind, COUNT(*) FROM task_events WHERE event_id > ? GROUP BY event_kind",
+                            (int(baseline_event_id),),
+                        )
+                        fail_ev_rows = run_ro_query(
+                            conn,
+                            "SELECT COUNT(*) FROM task_events WHERE to_status='failed' AND event_id > ?",
+                            (int(baseline_event_id),),
+                        )
+                        by_kind = {str(r[0]): int(r[1]) for r in erows}
+                        failed_transitions = int(fail_ev_rows[0][0] or 0) if fail_ev_rows else 0
+                    elif deploy_ts:
+                        # Bounded tail scan via PK index (never full-table scan on created_at).
+                        ev_rows = run_ro_query(
+                            conn,
+                            "SELECT event_kind, to_status, created_at FROM task_events "
+                            "ORDER BY event_id DESC LIMIT ?",
+                            (TASK_EVENTS_TAIL_LIMIT,),
+                        )
+                        by_kind = {}
+                        failed_transitions = 0
+                        for kind, to_status, created_at in ev_rows:
+                            if deploy_ns is not None:
+                                ts_ns = parse_rfc3339_ns(str(created_at or ""))
+                                if ts_ns is None or ts_ns < deploy_ns:
+                                    continue
+                            elif str(created_at or "") < deploy_ts:
+                                continue
+                            k = str(kind)
+                            by_kind[k] = by_kind.get(k, 0) + 1
+                            if to_status == "failed":
+                                failed_transitions += 1
+                    else:
+                        ev_rows = run_ro_query(
+                            conn,
+                            "SELECT event_kind, to_status, created_at FROM task_events "
+                            "ORDER BY event_id DESC LIMIT ?",
+                            (TASK_EVENTS_TAIL_LIMIT,),
+                        )
+                        cutoff_ns = (int(time.time()) - 900) * 1_000_000_000
+                        by_kind = {}
+                        failed_transitions = 0
+                        for kind, to_status, created_at in ev_rows:
+                            ts_ns = parse_rfc3339_ns(str(created_at or ""))
+                            if ts_ns is not None and ts_ns < cutoff_ns:
+                                continue
+                            k = str(kind)
+                            by_kind[k] = by_kind.get(k, 0) + 1
+                            if to_status == "failed":
+                                failed_transitions += 1
+                    sqlite_info["task_events"] = {
+                        "by_kind": by_kind,
+                        "failed_transitions": failed_transitions,
+                        "max_event_id": max_event_id,
+                    }
+                except Exception as exc:
+                    _record_sqlite_exc("task_events", exc)
+            if "system_alerts" in tables:
+                try:
+                    arows = run_ro_query(
+                        conn,
+                        "SELECT severity, alert_reason, target_kind, target_id, occurrence_count, last_seen_at "
+                        "FROM system_alerts WHERE status='active' ORDER BY last_seen_at DESC LIMIT 20",
+                    )
+                    active_alerts = [
+                        {
+                            "severity": str(r[0]),
+                            "alert_reason": str(r[1]),
+                            "target_kind": str(r[2]),
+                            "target_id": str(r[3]),
+                            "occurrence_count": int(r[4] or 0),
+                            "last_seen_at": str(r[5] or ""),
+                        }
+                        for r in arows
+                    ]
+                    since_deploy = []
+                    for a in active_alerts:
+                        if not deploy_ts:
                             since_deploy.append(a)
-                    elif a["last_seen_at"] >= deploy_ts:
-                        since_deploy.append(a)
-                sqlite_info["system_alerts"] = {
-                    "active_total": len(active_alerts),
-                    "active_since_deploy": len(since_deploy),
-                    "active": active_alerts,
-                }
-            except Exception as exc:
-                sqlite_info["errors"].append(f"system_alerts: {exc}")
-    except Exception as exc:
-        if _is_sqlite_corrupt_err(exc):
-            sqlite_info["quick_check_corrupt"] = True
-            sqlite_info["quick_check"] = f"corrupt: {exc}"
-        else:
-            sqlite_info["probe_blocked"] = True
-            if has_migration and sqlite_info["quick_check"] is None:
-                sqlite_info["quick_check_probe_error"] = True
-            sqlite_info["errors"].append(f"open: {exc}")
-    finally:
-        if conn is not None:
-            conn.close()
+                        elif deploy_ns is not None:
+                            ts_ns = parse_rfc3339_ns(a["last_seen_at"])
+                            if ts_ns is not None and ts_ns >= deploy_ns:
+                                since_deploy.append(a)
+                        elif a["last_seen_at"] >= deploy_ts:
+                            since_deploy.append(a)
+                    # Unbounded verdict query for db_integrity_error (never truncated by LIMIT 20).
+                    integ_rows = run_ro_query(
+                        conn,
+                        "SELECT last_seen_at FROM system_alerts "
+                        "WHERE status='active' AND alert_reason='db_integrity_error'",
+                    )
+                    db_integrity_since = 0
+                    for (last_seen_raw,) in integ_rows:
+                        ts_str = str(last_seen_raw or "")
+                        if not deploy_ts:
+                            db_integrity_since += 1
+                        elif deploy_ns is not None:
+                            ts_ns = parse_rfc3339_ns(ts_str)
+                            if ts_ns is not None and ts_ns >= deploy_ns:
+                                db_integrity_since += 1
+                        elif ts_str >= deploy_ts:
+                            db_integrity_since += 1
+                    sqlite_info["system_alerts"] = {
+                        "active_total": len(active_alerts),
+                        "active_since_deploy": len(since_deploy),
+                        "db_integrity_error_since_deploy": db_integrity_since,
+                        "active": active_alerts,
+                    }
+                except Exception as exc:
+                    _record_sqlite_exc("system_alerts", exc)
+            if "maintenance_events" in tables:
+                try:
+                    # StorageMaintenanceWorker writes db_integrity_error into maintenance_events
+                    # (is_storage_alert=1, status='pending', event_type='db_integrity_error').
+                    mrows = run_ro_query(
+                        conn,
+                        "SELECT created_at, updated_at, title FROM maintenance_events "
+                        "WHERE is_storage_alert = 1 AND status = 'pending' "
+                        "AND event_type = 'db_integrity_error'",
+                    )
+                    maint_integrity_since = 0
+                    for created_raw, updated_raw, _title in mrows:
+                        c_str = str(created_raw or "")
+                        u_str = str(updated_raw or "")
+                        if not deploy_ts:
+                            maint_integrity_since += 1
+                        elif deploy_ns is not None:
+                            c_ns = parse_rfc3339_ns(c_str)
+                            u_ns = parse_rfc3339_ns(u_str)
+                            eff_ns = max([v for v in (c_ns, u_ns) if v is not None], default=None)
+                            if eff_ns is not None and eff_ns >= deploy_ns:
+                                maint_integrity_since += 1
+                        elif max(c_str, u_str) >= deploy_ts:
+                            maint_integrity_since += 1
+                    sqlite_info["maintenance_events"] = {
+                        "active_db_integrity_errors": len(mrows),
+                        "db_integrity_error_since_deploy": maint_integrity_since,
+                    }
+                except Exception as exc:
+                    _record_sqlite_exc("maintenance_events", exc)
+        except Exception as exc:
+            if _is_sqlite_corrupt_err(exc):
+                sqlite_info["sqlite_corrupt"] = True
+                sqlite_info["quick_check_corrupt"] = True
+                sqlite_info["integrity_probe"] = "corrupt"
+                sqlite_info["quick_check"] = f"corrupt: {exc}"
+            else:
+                sqlite_info["probe_blocked"] = True
+                if _is_sqlite_timeout_err(exc):
+                    sqlite_info["probe_timeout"] = True
+                    sqlite_info["integrity_probe"] = "timeout"
+                else:
+                    sqlite_info["integrity_probe"] = "error"
+                if run_quick_check and sqlite_info["quick_check"] is None:
+                    sqlite_info["quick_check_probe_error"] = True
+                sqlite_info["errors"].append(f"open: {exc}")
+        finally:
+            if conn is not None:
+                conn.close()
 result["sqlite"] = sqlite_info
 
 # 5. Host memory and /data disk
@@ -582,7 +846,21 @@ print(json.dumps(result, ensure_ascii=False, separators=(",", ":")))
 
 def _is_sqlite_corrupt_error(exc: Exception) -> bool:
     msg = str(exc).lower()
-    return any(tok in msg for tok in ("malformed", "not a database", "corrupt"))
+    return any(
+        tok in msg
+        for tok in (
+            "malformed",
+            "not a database",
+            "corrupt",
+            "file is encrypted",
+            "database disk image",
+        )
+    )
+
+
+def _is_sqlite_timeout_error(exc: Exception) -> bool:
+    msg = str(exc).lower()
+    return any(tok in msg for tok in ("interrupted", "locked", "busy", "timeout"))
 
 
 def probe_sqlite_readonly(
@@ -591,40 +869,98 @@ def probe_sqlite_readonly(
     deploy_ts: str = "",
     baseline_event_id: int | None = None,
     has_migration: bool = False,
+    sqlite_check_mode: str = DEFAULT_SQLITE_CHECK_MODE,
+    run_quick_check: bool | None = None,
     query_timeout_secs: float = SQLITE_QUERY_TIMEOUT_SECS,
+    quick_check_timeout_secs: float = DEFAULT_QUICK_CHECK_TIMEOUT_SECS,
 ) -> dict[str, Any]:
     """Run local read-only SQLite probe (used directly by unit tests and offline checks)."""
+    if sqlite_check_mode not in SQLITE_CHECK_MODES:
+        raise ValueError(
+            f"invalid sqlite_check_mode {sqlite_check_mode!r}; expected one of {SQLITE_CHECK_MODES}"
+        )
+    do_quick_check = (
+        (sqlite_check_mode == "quick-check-once")
+        if run_quick_check is None
+        else bool(run_quick_check)
+    )
     deploy_ns = parse_rfc3339_ns(deploy_ts) if deploy_ts else None
     deploy_sec_floor = deploy_ts[:19] if len(deploy_ts) >= 19 else deploy_ts
-    deploy_minute_prefix = deploy_ts[:16] if len(deploy_ts) >= 16 else ""
+    next_minute_prefix = next_utc_minute_prefix(deploy_ts) if deploy_ts else ""
 
     db_exists = db_path.is_file()
     db_size = db_path.stat().st_size if db_exists else 0
+    wal_path = Path(f"{db_path}-wal")
+    wal_size = wal_path.stat().st_size if wal_path.is_file() else 0
     db_empty = db_exists and db_size == 0
 
     info: dict[str, Any] = {
         "db_path": str(db_path),
         "db_exists": db_exists,
         "db_size_bytes": db_size,
+        "wal_size_bytes": wal_size,
         "db_empty": db_empty,
+        "check_mode": sqlite_check_mode,
+        "integrity_probe": "ok",
+        "sqlite_corrupt": False,
+        "probe_timeout": False,
         "probe_blocked": False,
         "quick_check": None,
         "quick_check_corrupt": False,
         "quick_check_probe_error": False,
+        "meta": {},
+        "core_table_probes": {},
         "schema_migrations": {},
         "worker_metrics": {},
         "tasks": {},
         "task_events": {},
         "system_alerts": {},
+        "maintenance_events": {},
         "errors": [],
     }
     if not db_exists or db_empty:
         return info
 
+    def _record_exc(label: str, exc: Exception) -> None:
+        if _is_sqlite_corrupt_error(exc):
+            info["sqlite_corrupt"] = True
+            info["integrity_probe"] = "corrupt"
+            info["errors"].append(f"{label}: corrupt: {exc}")
+        elif _is_sqlite_timeout_error(exc):
+            info["probe_blocked"] = True
+            info["probe_timeout"] = True
+            if info["integrity_probe"] == "ok":
+                info["integrity_probe"] = "timeout"
+            info["errors"].append(f"{label}: {exc}")
+        else:
+            if info["integrity_probe"] == "ok":
+                info["integrity_probe"] = "error"
+            info["errors"].append(f"{label}: {exc}")
+
+    try:
+        with open(db_path, "rb") as fh:
+            hdr = fh.read(16)
+        if db_size < 100 or hdr != SQLITE_HEADER_MAGIC:
+            info["sqlite_corrupt"] = True
+            info["integrity_probe"] = "corrupt"
+            info["errors"].append(f"header: invalid SQLite header (size={db_size})")
+            return info
+    except Exception as exc:
+        info["probe_blocked"] = True
+        info["integrity_probe"] = "error"
+        info["errors"].append(f"header: {exc}")
+        return info
+
     def _run_query(
-        conn: sqlite3.Connection, sql: str, params: tuple[Any, ...] = ()
+        conn: sqlite3.Connection,
+        sql: str,
+        params: tuple[Any, ...] = (),
+        timeout_override: float | None = None,
     ) -> list[tuple[Any, ...]]:
-        deadline = time.monotonic() + query_timeout_secs
+        budget = query_timeout_secs if timeout_override is None else timeout_override
+        busy_ms = max(0, int(round(budget * 1000)))
+        conn.execute(f"PRAGMA busy_timeout = {busy_ms};")
+        deadline = time.monotonic() + budget
 
         def _guard() -> int:
             return 1 if time.monotonic() > deadline else 0
@@ -634,6 +970,12 @@ def probe_sqlite_readonly(
             return conn.execute(sql, params).fetchall()
         finally:
             conn.set_progress_handler(None, 0)
+            if timeout_override is not None:
+                try:
+                    base_ms = max(0, int(round(query_timeout_secs * 1000)))
+                    conn.execute(f"PRAGMA busy_timeout = {base_ms};")
+                except Exception:
+                    pass
 
     conn: sqlite3.Connection | None = None
     try:
@@ -641,177 +983,321 @@ def probe_sqlite_readonly(
             sqlite_ro_uri(db_path), uri=True, timeout=query_timeout_secs
         )
         conn.execute("PRAGMA query_only = ON;")
-        tables = {
-            str(r[0])
-            for r in _run_query(
-                conn, "SELECT name FROM sqlite_master WHERE type='table'"
-            )
-        }
-        if has_migration:
+
+        # O(1) page / WAL / schema metadata
+        try:
+            page_count = int(_run_query(conn, "PRAGMA page_count;")[0][0])
+            page_size = int(_run_query(conn, "PRAGMA page_size;")[0][0])
+            freelist_count = int(_run_query(conn, "PRAGMA freelist_count;")[0][0])
+            journal_mode = str(_run_query(conn, "PRAGMA journal_mode;")[0][0]).lower()
+            schema_version = int(_run_query(conn, "PRAGMA schema_version;")[0][0])
+            info["meta"] = {
+                "page_count": page_count,
+                "page_size": page_size,
+                "freelist_count": freelist_count,
+                "journal_mode": journal_mode,
+                "schema_version": schema_version,
+            }
+            if page_count <= 0 or page_size <= 0:
+                info["sqlite_corrupt"] = True
+                info["integrity_probe"] = "corrupt"
+                info["errors"].append(
+                    f"meta: invalid page_count={page_count} page_size={page_size}"
+                )
+        except Exception as exc:
+            _record_exc("meta", exc)
+
+        tables: set[str] = set()
+        try:
+            tables = {
+                str(r[0])
+                for r in _run_query(
+                    conn, "SELECT name FROM sqlite_master WHERE type='table'"
+                )
+            }
+        except Exception as exc:
+            _record_exc("sqlite_master", exc)
+
+        for tbl in CORE_BOUNDARY_TABLES:
+            if tbl not in tables:
+                continue
             try:
-                qc_rows = _run_query(conn, "PRAGMA quick_check;")
+                try:
+                    brows = _run_query(
+                        conn,
+                        f'SELECT (SELECT MIN(rowid) FROM "{tbl}"), (SELECT MAX(rowid) FROM "{tbl}")',
+                    )
+                    min_id, max_id = brows[0] if brows else (None, None)
+                    info["core_table_probes"][tbl] = {
+                        "ok": True,
+                        "min_rowid": min_id,
+                        "max_rowid": max_id,
+                    }
+                except sqlite3.OperationalError as op_exc:
+                    if "no such column: rowid" in str(op_exc).lower():
+                        _run_query(conn, f'SELECT 1 FROM "{tbl}" LIMIT 1')
+                        info["core_table_probes"][tbl] = {"ok": True}
+                    else:
+                        raise
+            except Exception as exc:
+                info["core_table_probes"][tbl] = {"ok": False, "error": str(exc)[:200]}
+                _record_exc(f"boundary[{tbl}]", exc)
+
+        if do_quick_check:
+            try:
+                qc_rows = _run_query(
+                    conn,
+                    "PRAGMA quick_check;",
+                    timeout_override=quick_check_timeout_secs,
+                )
                 qc_vals = [str(r[0]) for r in qc_rows]
                 if qc_vals == ["ok"]:
                     info["quick_check"] = "ok"
                 else:
                     info["quick_check"] = "; ".join(qc_vals[:5])
                     info["quick_check_corrupt"] = True
+                    info["sqlite_corrupt"] = True
+                    info["integrity_probe"] = "corrupt"
             except Exception as exc:
                 if _is_sqlite_corrupt_error(exc):
                     info["quick_check_corrupt"] = True
+                    info["sqlite_corrupt"] = True
+                    info["integrity_probe"] = "corrupt"
                     info["quick_check"] = f"corrupt: {exc}"
                 else:
                     info["probe_blocked"] = True
+                    if _is_sqlite_timeout_error(exc):
+                        info["probe_timeout"] = True
+                        if info["integrity_probe"] == "ok":
+                            info["integrity_probe"] = "timeout"
+                    elif info["integrity_probe"] == "ok":
+                        info["integrity_probe"] = "error"
                     info["quick_check_probe_error"] = True
                     info["quick_check"] = f"error: {exc}"
                     info["errors"].append(f"quick_check: {exc}")
+
         if "schema_migrations" in tables:
-            rows = _run_query(
-                conn,
-                "SELECT namespace, MAX(version) FROM schema_migrations GROUP BY namespace ORDER BY namespace",
-            )
-            info["schema_migrations"] = {str(r[0]): int(r[1]) for r in rows}
+            try:
+                rows = _run_query(
+                    conn,
+                    "SELECT namespace, MAX(version) FROM schema_migrations GROUP BY namespace ORDER BY namespace",
+                )
+                info["schema_migrations"] = {str(r[0]): int(r[1]) for r in rows}
+            except Exception as exc:
+                _record_exc("schema_migrations", exc)
         if "worker_metrics" in tables:
-            if deploy_minute_prefix:
-                rows = _run_query(
-                    conn,
-                    "SELECT COUNT(DISTINCT worker_id), COALESCE(SUM(sample_secs), 0), MAX(bucket_utc) "
-                    "FROM worker_metrics WHERE granularity='1m' AND substr(bucket_utc, 1, 16) > ?",
-                    (deploy_minute_prefix,),
-                )
-            else:
-                rows = _run_query(
-                    conn,
-                    "SELECT COUNT(DISTINCT worker_id), COALESCE(SUM(sample_secs), 0), MAX(bucket_utc) "
-                    "FROM worker_metrics WHERE granularity='1m'",
-                )
-            r0 = rows[0] if rows else (0, 0, None)
-            info["worker_metrics"] = {
-                "active_workers": int(r0[0] or 0),
-                "sample_secs_total": int(r0[1] or 0),
-                "latest_bucket_utc": r0[2],
-            }
-        if "tasks" in tables:
-            status_rows = _run_query(
-                conn, "SELECT status, COUNT(*) FROM tasks GROUP BY status"
-            )
-            by_status = {str(r[0]): int(r[1]) for r in status_rows}
-            failed_since = 0
-            if deploy_ts:
-                frows = _run_query(
-                    conn,
-                    "SELECT updated_at FROM tasks WHERE status='failed' AND updated_at >= ?",
-                    (deploy_sec_floor,),
-                )
-                if deploy_ns is not None:
-                    failed_since = sum(
-                        1
-                        for r in frows
-                        if (ts_ns := parse_rfc3339_ns(str(r[0] or ""))) is not None
-                        and ts_ns >= deploy_ns
+            try:
+                if next_minute_prefix:
+                    rows = _run_query(
+                        conn,
+                        "SELECT COUNT(DISTINCT worker_id), COALESCE(SUM(sample_secs), 0), MAX(bucket_utc) "
+                        "FROM worker_metrics WHERE granularity='1m' AND bucket_utc >= ?",
+                        (next_minute_prefix,),
                     )
                 else:
-                    failed_since = sum(
-                        1 for r in frows if str(r[0] or "") >= deploy_ts
+                    rows = _run_query(
+                        conn,
+                        "SELECT COUNT(DISTINCT worker_id), COALESCE(SUM(sample_secs), 0), MAX(bucket_utc) "
+                        "FROM worker_metrics WHERE granularity='1m'",
                     )
-            info["tasks"] = {
-                "by_status": by_status,
-                "running": by_status.get("running", 0),
-                "queued": by_status.get("queued", 0),
-                "failed_since_deploy": failed_since,
-            }
-        if "task_events" in tables:
-            max_ev_rows = _run_query(
-                conn, "SELECT COALESCE(MAX(event_id), 0) FROM task_events"
-            )
-            max_event_id = int(max_ev_rows[0][0] or 0) if max_ev_rows else 0
-            if baseline_event_id is not None:
-                erows = _run_query(
-                    conn,
-                    "SELECT event_kind, COUNT(*) FROM task_events WHERE event_id > ? GROUP BY event_kind",
-                    (int(baseline_event_id),),
-                )
-                fail_rows = _run_query(
-                    conn,
-                    "SELECT COUNT(*) FROM task_events WHERE to_status='failed' AND event_id > ?",
-                    (int(baseline_event_id),),
-                )
-                by_kind = {str(r[0]): int(r[1]) for r in erows}
-                failed_transitions = int(fail_rows[0][0] or 0) if fail_rows else 0
-            elif deploy_ts:
-                ev_rows = _run_query(
-                    conn,
-                    "SELECT event_kind, to_status, created_at FROM task_events WHERE created_at >= ?",
-                    (deploy_sec_floor,),
-                )
-                by_kind = {}
-                failed_transitions = 0
-                for kind, to_status, created_at in ev_rows:
-                    if deploy_ns is not None:
-                        ts_ns = parse_rfc3339_ns(str(created_at or ""))
-                        if ts_ns is None or ts_ns < deploy_ns:
-                            continue
-                    elif str(created_at or "") < deploy_ts:
-                        continue
-                    k = str(kind)
-                    by_kind[k] = by_kind.get(k, 0) + 1
-                    if to_status == "failed":
-                        failed_transitions += 1
-            else:
-                erows = _run_query(
-                    conn,
-                    "SELECT event_kind, COUNT(*) FROM task_events GROUP BY event_kind",
-                )
-                fail_rows = _run_query(
-                    conn,
-                    "SELECT COUNT(*) FROM task_events WHERE to_status='failed'",
-                )
-                by_kind = {str(r[0]): int(r[1]) for r in erows}
-                failed_transitions = int(fail_rows[0][0] or 0) if fail_rows else 0
-            info["task_events"] = {
-                "by_kind": by_kind,
-                "failed_transitions": failed_transitions,
-                "max_event_id": max_event_id,
-            }
-        if "system_alerts" in tables:
-            arows = _run_query(
-                conn,
-                "SELECT severity, alert_reason, target_kind, target_id, occurrence_count, last_seen_at "
-                "FROM system_alerts WHERE status='active' ORDER BY last_seen_at DESC LIMIT 20",
-            )
-            active = [
-                {
-                    "severity": str(r[0]),
-                    "alert_reason": str(r[1]),
-                    "target_kind": str(r[2]),
-                    "target_id": str(r[3]),
-                    "occurrence_count": int(r[4] or 0),
-                    "last_seen_at": str(r[5] or ""),
+                r0 = rows[0] if rows else (0, 0, None)
+                info["worker_metrics"] = {
+                    "active_workers": int(r0[0] or 0),
+                    "sample_secs_total": int(r0[1] or 0),
+                    "latest_bucket_utc": r0[2],
                 }
-                for r in arows
-            ]
-            since = []
-            for a in active:
-                if not deploy_ts:
-                    since.append(a)
-                elif deploy_ns is not None:
-                    ts_ns = parse_rfc3339_ns(a["last_seen_at"])
-                    if ts_ns is not None and ts_ns >= deploy_ns:
+            except Exception as exc:
+                _record_exc("worker_metrics", exc)
+        if "tasks" in tables:
+            try:
+                status_rows = _run_query(
+                    conn, "SELECT status, COUNT(*) FROM tasks GROUP BY status"
+                )
+                by_status = {str(r[0]): int(r[1]) for r in status_rows}
+                failed_since = 0
+                if deploy_ts:
+                    frows = _run_query(
+                        conn,
+                        "SELECT updated_at FROM tasks WHERE status='failed' AND updated_at >= ?",
+                        (deploy_sec_floor,),
+                    )
+                    if deploy_ns is not None:
+                        failed_since = sum(
+                            1
+                            for r in frows
+                            if (ts_ns := parse_rfc3339_ns(str(r[0] or ""))) is not None
+                            and ts_ns >= deploy_ns
+                        )
+                    else:
+                        failed_since = sum(
+                            1 for r in frows if str(r[0] or "") >= deploy_ts
+                        )
+                info["tasks"] = {
+                    "by_status": by_status,
+                    "running": by_status.get("running", 0),
+                    "queued": by_status.get("queued", 0),
+                    "failed_since_deploy": failed_since,
+                }
+            except Exception as exc:
+                _record_exc("tasks", exc)
+        if "task_events" in tables:
+            try:
+                max_ev_rows = _run_query(
+                    conn, "SELECT COALESCE(MAX(event_id), 0) FROM task_events"
+                )
+                max_event_id = int(max_ev_rows[0][0] or 0) if max_ev_rows else 0
+                if baseline_event_id is not None:
+                    erows = _run_query(
+                        conn,
+                        "SELECT event_kind, COUNT(*) FROM task_events WHERE event_id > ? GROUP BY event_kind",
+                        (int(baseline_event_id),),
+                    )
+                    fail_rows = _run_query(
+                        conn,
+                        "SELECT COUNT(*) FROM task_events WHERE to_status='failed' AND event_id > ?",
+                        (int(baseline_event_id),),
+                    )
+                    by_kind = {str(r[0]): int(r[1]) for r in erows}
+                    failed_transitions = int(fail_rows[0][0] or 0) if fail_rows else 0
+                elif deploy_ts:
+                    ev_rows = _run_query(
+                        conn,
+                        "SELECT event_kind, to_status, created_at FROM task_events "
+                        "ORDER BY event_id DESC LIMIT ?",
+                        (TASK_EVENTS_TAIL_LIMIT,),
+                    )
+                    by_kind = {}
+                    failed_transitions = 0
+                    for kind, to_status, created_at in ev_rows:
+                        if deploy_ns is not None:
+                            ts_ns = parse_rfc3339_ns(str(created_at or ""))
+                            if ts_ns is None or ts_ns < deploy_ns:
+                                continue
+                        elif str(created_at or "") < deploy_ts:
+                            continue
+                        k = str(kind)
+                        by_kind[k] = by_kind.get(k, 0) + 1
+                        if to_status == "failed":
+                            failed_transitions += 1
+                else:
+                    ev_rows = _run_query(
+                        conn,
+                        "SELECT event_kind, to_status FROM task_events ORDER BY event_id DESC LIMIT ?",
+                        (TASK_EVENTS_TAIL_LIMIT,),
+                    )
+                    by_kind = {}
+                    failed_transitions = 0
+                    for kind, to_status in ev_rows:
+                        k = str(kind)
+                        by_kind[k] = by_kind.get(k, 0) + 1
+                        if to_status == "failed":
+                            failed_transitions += 1
+                info["task_events"] = {
+                    "by_kind": by_kind,
+                    "failed_transitions": failed_transitions,
+                    "max_event_id": max_event_id,
+                }
+            except Exception as exc:
+                _record_exc("task_events", exc)
+        if "system_alerts" in tables:
+            try:
+                arows = _run_query(
+                    conn,
+                    "SELECT severity, alert_reason, target_kind, target_id, occurrence_count, last_seen_at "
+                    "FROM system_alerts WHERE status='active' ORDER BY last_seen_at DESC LIMIT 20",
+                )
+                active = [
+                    {
+                        "severity": str(r[0]),
+                        "alert_reason": str(r[1]),
+                        "target_kind": str(r[2]),
+                        "target_id": str(r[3]),
+                        "occurrence_count": int(r[4] or 0),
+                        "last_seen_at": str(r[5] or ""),
+                    }
+                    for r in arows
+                ]
+                since = []
+                for a in active:
+                    if not deploy_ts:
                         since.append(a)
-                elif a["last_seen_at"] >= deploy_ts:
-                    since.append(a)
-            info["system_alerts"] = {
-                "active_total": len(active),
-                "active_since_deploy": len(since),
-                "active": active,
-            }
+                    elif deploy_ns is not None:
+                        ts_ns = parse_rfc3339_ns(a["last_seen_at"])
+                        if ts_ns is not None and ts_ns >= deploy_ns:
+                            since.append(a)
+                    elif a["last_seen_at"] >= deploy_ts:
+                        since.append(a)
+                # Unbounded verdict query for db_integrity_error (never truncated by LIMIT 20).
+                integ_rows = _run_query(
+                    conn,
+                    "SELECT last_seen_at FROM system_alerts "
+                    "WHERE status='active' AND alert_reason='db_integrity_error'",
+                )
+                db_integrity_since = 0
+                for (last_seen_raw,) in integ_rows:
+                    ts_str = str(last_seen_raw or "")
+                    if not deploy_ts:
+                        db_integrity_since += 1
+                    elif deploy_ns is not None:
+                        ts_ns = parse_rfc3339_ns(ts_str)
+                        if ts_ns is not None and ts_ns >= deploy_ns:
+                            db_integrity_since += 1
+                    elif ts_str >= deploy_ts:
+                        db_integrity_since += 1
+                info["system_alerts"] = {
+                    "active_total": len(active),
+                    "active_since_deploy": len(since),
+                    "db_integrity_error_since_deploy": db_integrity_since,
+                    "active": active,
+                }
+            except Exception as exc:
+                _record_exc("system_alerts", exc)
+        if "maintenance_events" in tables:
+            try:
+                # StorageMaintenanceWorker writes db_integrity_error into maintenance_events
+                # (is_storage_alert=1, status='pending', event_type='db_integrity_error').
+                mrows = _run_query(
+                    conn,
+                    "SELECT created_at, updated_at, title FROM maintenance_events "
+                    "WHERE is_storage_alert = 1 AND status = 'pending' "
+                    "AND event_type = 'db_integrity_error'",
+                )
+                maint_integrity_since = 0
+                for created_raw, updated_raw, _title in mrows:
+                    c_str = str(created_raw or "")
+                    u_str = str(updated_raw or "")
+                    if not deploy_ts:
+                        maint_integrity_since += 1
+                    elif deploy_ns is not None:
+                        c_ns = parse_rfc3339_ns(c_str)
+                        u_ns = parse_rfc3339_ns(u_str)
+                        eff_ns = max(
+                            [v for v in (c_ns, u_ns) if v is not None], default=None
+                        )
+                        if eff_ns is not None and eff_ns >= deploy_ns:
+                            maint_integrity_since += 1
+                    elif max(c_str, u_str) >= deploy_ts:
+                        maint_integrity_since += 1
+                info["maintenance_events"] = {
+                    "active_db_integrity_errors": len(mrows),
+                    "db_integrity_error_since_deploy": maint_integrity_since,
+                }
+            except Exception as exc:
+                _record_exc("maintenance_events", exc)
     except Exception as exc:
         if _is_sqlite_corrupt_error(exc):
+            info["sqlite_corrupt"] = True
             info["quick_check_corrupt"] = True
+            info["integrity_probe"] = "corrupt"
             info["quick_check"] = f"corrupt: {exc}"
         else:
             info["probe_blocked"] = True
-            if has_migration and info["quick_check"] is None:
+            if _is_sqlite_timeout_error(exc):
+                info["probe_timeout"] = True
+                info["integrity_probe"] = "timeout"
+            else:
+                info["integrity_probe"] = "error"
+            if do_quick_check and info["quick_check"] is None:
                 info["quick_check_probe_error"] = True
             info["errors"].append(f"open: {exc}")
     finally:
@@ -828,10 +1314,17 @@ def collect_remote_sample(
     deploy_ts: str = "",
     baseline_event_id: int | None = None,
     has_migration: bool = False,
+    sqlite_check_mode: str = DEFAULT_SQLITE_CHECK_MODE,
+    run_quick_check: bool = False,
     query_timeout_secs: float = SQLITE_QUERY_TIMEOUT_SECS,
+    quick_check_timeout_secs: float = DEFAULT_QUICK_CHECK_TIMEOUT_SECS,
     ssh_runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
 ) -> dict[str, Any]:
     """Collect one read-only telemetry snapshot from ``host`` via SSH."""
+    if sqlite_check_mode not in SQLITE_CHECK_MODES:
+        raise ValueError(
+            f"invalid sqlite_check_mode {sqlite_check_mode!r}; expected one of {SQLITE_CHECK_MODES}"
+        )
     resolved_db = db_path or str(default_db_path(compose_dir))
     cfg = {
         "compose_dir": compose_dir,
@@ -839,19 +1332,23 @@ def collect_remote_sample(
         "deploy_ts": deploy_ts,
         "baseline_event_id": baseline_event_id,
         "has_migration": has_migration,
+        "sqlite_check_mode": sqlite_check_mode,
+        "run_quick_check": run_quick_check,
         "query_timeout_secs": query_timeout_secs,
+        "quick_check_timeout_secs": quick_check_timeout_secs,
     }
     cfg_b64 = base64.b64encode(
         json.dumps(cfg, ensure_ascii=False).encode("utf-8")
     ).decode("ascii")
     cmd = ["ssh", *SSH_BASE_OPTS, host, "python3", "-", cfg_b64]
+    ssh_timeout = max(30, int(quick_check_timeout_secs) + 20) if run_quick_check else 30
     try:
         proc = ssh_runner(
             cmd,
             input=REMOTE_PROBE_SCRIPT,
             capture_output=True,
             text=True,
-            timeout=30,
+            timeout=ssh_timeout,
             check=False,
         )
     except (subprocess.TimeoutExpired, OSError) as exc:
@@ -905,6 +1402,9 @@ def evaluate_sample(
     *,
     expected_build_id: str | None = None,
     has_migration: bool = False,
+    sqlite_check_mode: str = DEFAULT_SQLITE_CHECK_MODE,
+    expect_quick_check: bool = False,
+    expect_schema: dict[str, int] | None = None,
     hard_5xx_threshold: int = DEFAULT_HARD_5XX_THRESHOLD,
     expect_worker_reconnect: bool = False,
     disk_review_pct: float = DISK_REVIEW_PCT,
@@ -992,17 +1492,29 @@ def evaluate_sample(
         elif http_5xx > 0:
             review_reasons.append(f"http_5xx_detected (count={http_5xx})")
 
-    # SQLite evidence checks
-    db_exists = sqlite_info.get("db_exists")
+    # SQLite evidence checks (strict distinction: genuine corruption -> hard_rollback;
+    # probe timeout / busy lock / missing evidence -> needs_review)
+    sqlite_section_missing = not isinstance(sqlite_info, dict) or (
+        "db_exists" not in sqlite_info
+    )
+    db_exists = sqlite_info.get("db_exists") if isinstance(sqlite_info, dict) else None
     db_empty = bool(sqlite_info.get("db_empty")) or (
         db_exists is True and sqlite_info.get("db_size_bytes") == 0
     )
     sqlite_errors = sqlite_info.get("errors") or []
+    sqlite_probe_timeout = bool(sqlite_info.get("probe_timeout"))
     sqlite_probe_blocked = bool(sqlite_info.get("probe_blocked")) or bool(
         sqlite_info.get("quick_check_probe_error")
     )
+    sqlite_corrupt = bool(sqlite_info.get("sqlite_corrupt")) or (
+        sqlite_info.get("integrity_probe") == "corrupt"
+    )
 
-    if db_exists is False:
+    if sqlite_section_missing:
+        review_reasons.append(
+            "sqlite_probe_missing (sqlite telemetry section absent from sample)"
+        )
+    elif db_exists is False:
         review_reasons.append(
             f"sqlite_db_missing (db_path={sqlite_info.get('db_path', 'unknown')})"
         )
@@ -1011,20 +1523,55 @@ def evaluate_sample(
             f"sqlite_db_empty (0 bytes at {sqlite_info.get('db_path', 'unknown')})"
         )
     else:
+        qc = sqlite_info.get("quick_check")
         if sqlite_info.get("quick_check_corrupt"):
             hard_reasons.append(
-                f"sqlite_quick_check_failed (result={sqlite_info.get('quick_check')!r})"
+                f"sqlite_quick_check_failed (result={qc!r})"
             )
-        elif has_migration:
-            qc = sqlite_info.get("quick_check")
-            if sqlite_probe_blocked or (qc is None and sqlite_errors):
+        elif sqlite_corrupt:
+            hard_reasons.append(
+                f"sqlite_corrupt_detected (errors={'; '.join(map(str, sqlite_errors)) or 'integrity_probe=corrupt'})"
+            )
+        elif sqlite_info.get("quick_check_probe_error"):
+            review_reasons.append(
+                f"sqlite_quick_check_probe_error ({qc or '; '.join(map(str, sqlite_errors))!r})"
+            )
+        elif qc is not None and qc != "ok":
+            if sqlite_probe_blocked or sqlite_probe_timeout:
                 review_reasons.append(
-                    f"sqlite_quick_check_probe_error ({qc or '; '.join(map(str, sqlite_errors))!r})"
+                    f"sqlite_quick_check_probe_error ({qc!r})"
                 )
-            elif qc != "ok":
+            else:
                 hard_reasons.append(f"sqlite_quick_check_failed (result={qc!r})")
+        elif expect_quick_check and qc != "ok":
+            review_reasons.append(
+                f"sqlite_quick_check_probe_error ({qc or 'quick_check missing'!r})"
+            )
 
-    if sqlite_errors:
+        if sqlite_probe_timeout:
+            review_reasons.append(
+                f"sqlite_probe_timeout ({'; '.join(map(str, sqlite_errors)) or 'timeout'})"
+            )
+        elif sqlite_probe_blocked and not sqlite_info.get("quick_check_probe_error"):
+            review_reasons.append(
+                f"sqlite_probe_blocked ({'; '.join(map(str, sqlite_errors)) or 'blocked'})"
+            )
+
+        schema_versions = sqlite_info.get("schema_migrations") or {}
+        if not sqlite_probe_blocked and not sqlite_probe_timeout and not sqlite_errors:
+            if has_migration and not schema_versions:
+                hard_reasons.append(
+                    "sqlite_schema_migrations_missing (has_migration=true but schema_migrations is empty)"
+                )
+            if expect_schema:
+                for ns, exp_ver in sorted(expect_schema.items()):
+                    actual_ver = schema_versions.get(ns)
+                    if actual_ver is None or int(actual_ver) != int(exp_ver):
+                        hard_reasons.append(
+                            f"sqlite_schema_version_mismatch (namespace={ns}, expected={exp_ver}, actual={actual_ver!r})"
+                        )
+
+    if sqlite_errors and not sqlite_corrupt:
         review_reasons.append(
             f"sqlite_probe_errors: {'; '.join(map(str, sqlite_errors))}"
         )
@@ -1042,8 +1589,21 @@ def evaluate_sample(
         )
 
     alerts_info = sqlite_info.get("system_alerts") or {}
+    maint_info = sqlite_info.get("maintenance_events") or {}
+    sys_db_integrity_alerts = int(alerts_info.get("db_integrity_error_since_deploy") or 0)
+    maint_db_integrity_alerts = int(
+        maint_info.get("db_integrity_error_since_deploy") or 0
+    )
+    total_db_integrity_alerts = sys_db_integrity_alerts + maint_db_integrity_alerts
+    if total_db_integrity_alerts > 0:
+        hard_reasons.append(
+            "sqlite_db_integrity_alert_since_deploy "
+            f"(count={total_db_integrity_alerts}, "
+            f"system_alerts={sys_db_integrity_alerts}, "
+            f"maintenance_events={maint_db_integrity_alerts})"
+        )
     active_since = int(alerts_info.get("active_since_deploy") or 0)
-    if active_since > 0:
+    if active_since > sys_db_integrity_alerts:
         review_reasons.append(
             f"active_system_alerts_since_deploy (count={active_since})"
         )
@@ -1083,8 +1643,63 @@ def evaluate_sample(
     return {
         "verdict": verdict,
         "reasons": reasons,
+        "check_mode": sqlite_info.get("check_mode") or sqlite_check_mode,
         "metrics": sample,
     }
+
+
+def _emit_release_progress(
+    *,
+    stage: str,
+    host: str,
+    compose_dir: str,
+    update_remote_progress: bool,
+    progress_file: Path | None,
+    release_id: str | None,
+    target_sha: str | None,
+    expected_build_id: str | None,
+    from_sha: str | None,
+    has_migration: bool,
+    started_at: str,
+    observation: dict[str, Any] | None = None,
+    summary: str | None = None,
+    ssh_runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+) -> str | None:
+    """Non-fatal best-effort current_release.json progress update."""
+    if not update_remote_progress and progress_file is None:
+        return None
+    try:
+        payload = build_current_release_payload(
+            stage=stage,
+            action="deploy",
+            release_id=release_id,
+            target_sha=target_sha,
+            target_build_id=expected_build_id,
+            from_sha=from_sha,
+            has_migration=has_migration,
+            started_at=started_at,
+            observation=observation,
+            summary=summary,
+        )
+    except ValueError as exc:
+        return f"invalid release progress payload: {exc}"
+
+    warnings: list[str] = []
+    if progress_file is not None:
+        try:
+            write_current_release(progress_file, payload)
+        except Exception as exc:
+            warnings.append(f"local progress write failed: {exc}")
+    if update_remote_progress:
+        ok, err = update_remote_current_release(
+            host=host,
+            compose_dir=compose_dir,
+            payload=payload,
+            ssh_runner=ssh_runner,
+        )
+        if not ok and err:
+            warnings.append(err)
+    return "; ".join(warnings) if warnings else None
 
 
 def observe_release(
@@ -1096,23 +1711,46 @@ def observe_release(
     baseline_event_id: int | None = None,
     expected_build_id: str | None = None,
     has_migration: bool = False,
+    sqlite_check_mode: str = DEFAULT_SQLITE_CHECK_MODE,
+    query_timeout_secs: float = SQLITE_QUERY_TIMEOUT_SECS,
+    quick_check_timeout_secs: float = DEFAULT_QUICK_CHECK_TIMEOUT_SECS,
+    expect_schema: dict[str, int] | None = None,
     expect_worker_reconnect: bool = False,
     rounds: int = 3,
     interval_secs: float = 10.0,
     run_dir: Path | None = None,
     max_log_bytes: int = MAX_LOG_BYTES,
     hard_5xx_threshold: int = DEFAULT_HARD_5XX_THRESHOLD,
+    update_remote_progress: bool = False,
+    progress_file: Path | None = None,
+    release_id: str | None = None,
+    target_sha: str | None = None,
+    from_sha: str | None = None,
+    started_at: str | None = None,
     ssh_runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
     sleep_fn: Callable[[float], None] = time.sleep,
 ) -> dict[str, Any]:
     """Run multi-round observation with fail-fast on ``hard_rollback``."""
     if rounds < 1:
         raise ValueError(f"rounds must be >= 1, got {rounds}")
+    if sqlite_check_mode not in SQLITE_CHECK_MODES:
+        raise ValueError(
+            f"invalid sqlite_check_mode {sqlite_check_mode!r}; expected one of {SQLITE_CHECK_MODES}"
+        )
 
     round_results: list[dict[str, Any]] = []
     obs_path = (run_dir / "observations.jsonl") if run_dir is not None else None
+    progress_started_at = started_at or deploy_ts or utc_now_iso()
+    progress_warnings: list[str] = []
+    sticky_qc_review_reasons: list[str] = []
 
     for idx in range(1, rounds + 1):
+        round_check_mode = (
+            "quick-check-once"
+            if (sqlite_check_mode == "quick-check-once" and idx == 1)
+            else "light"
+        )
+        run_qc = round_check_mode == "quick-check-once"
         sample = collect_remote_sample(
             host=host,
             compose_dir=compose_dir,
@@ -1120,17 +1758,44 @@ def observe_release(
             deploy_ts=deploy_ts,
             baseline_event_id=baseline_event_id,
             has_migration=has_migration,
+            sqlite_check_mode=round_check_mode,
+            run_quick_check=run_qc,
+            query_timeout_secs=query_timeout_secs,
+            quick_check_timeout_secs=quick_check_timeout_secs,
             ssh_runner=ssh_runner,
         )
         evaluated = evaluate_sample(
             sample,
             expected_build_id=expected_build_id,
             has_migration=has_migration,
+            sqlite_check_mode=round_check_mode,
+            expect_quick_check=run_qc,
+            expect_schema=expect_schema,
             hard_5xx_threshold=hard_5xx_threshold,
             expect_worker_reconnect=expect_worker_reconnect,
         )
+        qc_val = (
+            (sample.get("sqlite") or {}).get("quick_check")
+            if isinstance(sample.get("sqlite"), dict)
+            else None
+        )
+        if run_qc and evaluated["verdict"] == "needs_review" and qc_val != "ok":
+            qc_reasons = [
+                r
+                for r in evaluated["reasons"]
+                if r.startswith(
+                    (
+                        "sqlite_quick_check",
+                        "sqlite_probe_",
+                        "sqlite_db_missing",
+                        "ssh_probe_error",
+                    )
+                )
+            ]
+            sticky_qc_review_reasons = qc_reasons or list(evaluated["reasons"])
         entry = {
             "round": idx,
+            "check_mode": round_check_mode,
             "verdict": evaluated["verdict"],
             "reasons": evaluated["reasons"],
             "metrics": evaluated["metrics"],
@@ -1138,6 +1803,34 @@ def observe_release(
         round_results.append(entry)
         if obs_path is not None:
             append_bounded_jsonl(obs_path, entry, max_bytes=max_log_bytes)
+
+        effective_round_verdict = (
+            "needs_review"
+            if (evaluated["verdict"] == "healthy" and sticky_qc_review_reasons)
+            else evaluated["verdict"]
+        )
+        warn = _emit_release_progress(
+            stage="observing",
+            host=host,
+            compose_dir=compose_dir,
+            update_remote_progress=update_remote_progress,
+            progress_file=progress_file,
+            release_id=release_id,
+            target_sha=target_sha,
+            expected_build_id=expected_build_id,
+            from_sha=from_sha,
+            has_migration=has_migration,
+            started_at=progress_started_at,
+            observation={
+                "round": idx,
+                "total_rounds": rounds,
+                "last_verdict": effective_round_verdict,
+            },
+            ssh_runner=ssh_runner,
+        )
+        if warn:
+            progress_warnings.append(warn)
+
         if evaluated["verdict"] == "hard_rollback":
             break
         if idx < rounds and interval_secs > 0:
@@ -1154,21 +1847,58 @@ def observe_release(
                 for reason in r["reasons"]
             )
         )
-    elif final_entry["verdict"] == "needs_review":
+    elif final_entry["verdict"] == "needs_review" or sticky_qc_review_reasons:
         final_verdict = "needs_review"
-        reasons = list(final_entry["reasons"])
+        reasons = list(
+            dict.fromkeys(
+                [
+                    *sticky_qc_review_reasons,
+                    *(
+                        final_entry["reasons"]
+                        if final_entry["verdict"] == "needs_review"
+                        else []
+                    ),
+                ]
+            )
+        )
+        warn = _emit_release_progress(
+            stage="halted",
+            host=host,
+            compose_dir=compose_dir,
+            update_remote_progress=update_remote_progress,
+            progress_file=progress_file,
+            release_id=release_id,
+            target_sha=target_sha,
+            expected_build_id=expected_build_id,
+            from_sha=from_sha,
+            has_migration=has_migration,
+            started_at=progress_started_at,
+            observation={
+                "round": len(round_results),
+                "total_rounds": rounds,
+                "last_verdict": "needs_review",
+            },
+            summary="; ".join(reasons[:3]) if reasons else "needs_review",
+            ssh_runner=ssh_runner,
+        )
+        if warn:
+            progress_warnings.append(warn)
     else:
         final_verdict = "healthy"
         reasons = []
 
-    return {
+    res: dict[str, Any] = {
         "verdict": final_verdict,
         "reasons": reasons,
+        "check_mode": sqlite_check_mode,
         "metrics": final_entry["metrics"],
         "rounds_completed": len(round_results),
         "rounds_requested": rounds,
         "observations_file": str(obs_path) if obs_path is not None else None,
     }
+    if progress_warnings:
+        res["progress_warnings"] = progress_warnings
+    return res
 
 
 def _add_common_args(parser: argparse.ArgumentParser) -> None:
@@ -1200,7 +1930,31 @@ def _add_common_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--has-migration",
         action="store_true",
-        help="Enable PRAGMA quick_check and strict migration verification",
+        help="Enable strict migration verification (schema_migrations & light/quick-check-once)",
+    )
+    parser.add_argument(
+        "--sqlite-check-mode",
+        default=DEFAULT_SQLITE_CHECK_MODE,
+        choices=SQLITE_CHECK_MODES,
+        help="SQLite integrity probe mode: light (default: O(1) meta, O(log N) rowid seeks, covering-index tasks summary) or quick-check-once (round 1 only)",
+    )
+    parser.add_argument(
+        "--query-timeout-secs",
+        type=float,
+        default=SQLITE_QUERY_TIMEOUT_SECS,
+        help="Per-query SQLite timeout in seconds for light probes (default: 0.65)",
+    )
+    parser.add_argument(
+        "--quick-check-timeout-secs",
+        type=float,
+        default=DEFAULT_QUICK_CHECK_TIMEOUT_SECS,
+        help="Dedicated timeout in seconds for quick-check-once PRAGMA quick_check (default: 15.0)",
+    )
+    parser.add_argument(
+        "--expect-schema",
+        action="append",
+        default=[],
+        help="Optional repeatable namespace=version assertion (e.g. factor=36)",
     )
     parser.add_argument(
         "--expect-worker-reconnect",
@@ -1219,6 +1973,21 @@ def _add_common_args(parser: argparse.ArgumentParser) -> None:
         default=None,
         help="Optional run directory to append observations.jsonl",
     )
+    parser.add_argument(
+        "--update-remote-progress",
+        action="store_true",
+        help="Atomically refresh <compose-dir>/current_release.json over SSH each round (non-fatal)",
+    )
+    parser.add_argument(
+        "--progress-file",
+        type=Path,
+        default=None,
+        help="Optional local current_release.json path to refresh each round",
+    )
+    parser.add_argument("--release-id", default=None, help="Release ID for current_release.json")
+    parser.add_argument("--target-sha", default=None, help="Target commit SHA for current_release.json")
+    parser.add_argument("--from-sha", default=None, help="Previous live commit SHA for current_release.json")
+    parser.add_argument("--started-at", default=None, help="Release start timestamp (UTC RFC3339)")
     parser.add_argument("--json", action="store_true", help="Emit compact JSON output")
 
 
@@ -1242,36 +2011,41 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     args = parser.parse_args(argv)
+    try:
+        expect_schema = parse_expect_schema(args.expect_schema)
+    except ValueError as exc:
+        parser.error(str(exc))
+
+    common_kwargs: dict[str, Any] = {
+        "host": args.host,
+        "compose_dir": args.compose_dir,
+        "db_path": args.db_path,
+        "deploy_ts": args.deploy_ts,
+        "baseline_event_id": args.baseline_event_id,
+        "expected_build_id": args.expected_build_id,
+        "has_migration": args.has_migration,
+        "sqlite_check_mode": args.sqlite_check_mode,
+        "query_timeout_secs": args.query_timeout_secs,
+        "quick_check_timeout_secs": args.quick_check_timeout_secs,
+        "expect_schema": expect_schema or None,
+        "expect_worker_reconnect": args.expect_worker_reconnect,
+        "run_dir": args.run_dir,
+        "hard_5xx_threshold": args.hard_5xx_threshold,
+        "update_remote_progress": args.update_remote_progress,
+        "progress_file": args.progress_file,
+        "release_id": args.release_id,
+        "target_sha": args.target_sha,
+        "from_sha": args.from_sha,
+        "started_at": args.started_at,
+    }
 
     if args.cmd == "sample":
-        res = observe_release(
-            host=args.host,
-            compose_dir=args.compose_dir,
-            db_path=args.db_path,
-            deploy_ts=args.deploy_ts,
-            baseline_event_id=args.baseline_event_id,
-            expected_build_id=args.expected_build_id,
-            has_migration=args.has_migration,
-            expect_worker_reconnect=args.expect_worker_reconnect,
-            rounds=1,
-            interval_secs=0.0,
-            run_dir=args.run_dir,
-            hard_5xx_threshold=args.hard_5xx_threshold,
-        )
+        res = observe_release(rounds=1, interval_secs=0.0, **common_kwargs)
     elif args.cmd == "observe":
         res = observe_release(
-            host=args.host,
-            compose_dir=args.compose_dir,
-            db_path=args.db_path,
-            deploy_ts=args.deploy_ts,
-            baseline_event_id=args.baseline_event_id,
-            expected_build_id=args.expected_build_id,
-            has_migration=args.has_migration,
-            expect_worker_reconnect=args.expect_worker_reconnect,
             rounds=args.rounds,
             interval_secs=args.interval_secs,
-            run_dir=args.run_dir,
-            hard_5xx_threshold=args.hard_5xx_threshold,
+            **common_kwargs,
         )
     else:
         return 2

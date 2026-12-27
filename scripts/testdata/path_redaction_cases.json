@@ -1,0 +1,548 @@
+[
+  {
+    "id": "posix_simple",
+    "input": "backup missing at /data/qsuite/backups/pre-release.db",
+    "expected": "backup missing at <path>",
+    "forbidden": ["/data/qsuite", "pre-release.db"]
+  },
+  {
+    "id": "posix_multiword_filename_line",
+    "input": "failed /data/qsuite/my batch FAKE.db:42",
+    "expected": "failed <path>",
+    "forbidden": ["batch", "FAKE.db", ":42"]
+  },
+  {
+    "id": "posix_multiword_filename_line_col_prose",
+    "input": "failed /data/qsuite/my batch FAKE.db:42:10 进度 2/4",
+    "expected": "failed <path> 进度 2/4",
+    "forbidden": ["batch", "FAKE.db", ":42"]
+  },
+  {
+    "id": "posix_multiword_dir_and_file_zh_semi",
+    "input": "failed reading /data/my dir/my batch FAKE.db；继续下一轮",
+    "expected": "failed reading <path>；继续下一轮",
+    "forbidden": ["my dir", "batch", "FAKE.db"]
+  },
+  {
+    "id": "posix_space_inner_paren_ext_query_line",
+    "input": "err /data/my dir (FAKE 2).db?mode=ro:42 进度 50%",
+    "expected": "err <path> 进度 50%",
+    "forbidden": ["my dir", "FAKE 2", ".db", "mode=ro", ":42"]
+  },
+  {
+    "id": "posix_outer_paren_space_inner_paren_ext_query_line",
+    "input": "(/data/my dir (FAKE 2).db?mode=ro:42) 进度 50%",
+    "expected": "(<path>) 进度 50%",
+    "forbidden": ["my dir", "FAKE 2", "mode=ro", ":42"]
+  },
+  {
+    "id": "posix_outer_bracket_inner_paren_ext",
+    "input": "[/data/qsuite/b(FAKE).db] 阶段 1/3",
+    "expected": "[<path>] 阶段 1/3",
+    "forbidden": ["/data/qsuite", "FAKE", ".db"]
+  },
+  {
+    "id": "posix_inner_bracket_and_inner_paren",
+    "input": "open /data/qsuite/dir [v2]/my (FAKE 2).db?mode=ro:42:9 正在回滚",
+    "expected": "open <path> 正在回滚",
+    "forbidden": ["v2", "FAKE 2", "mode=ro", ":42"]
+  },
+  {
+    "id": "posix_zh_dir_space_ext_line",
+    "input": "open /data/归档 FAKE.db:42 进度 3/5",
+    "expected": "open <path> 进度 3/5",
+    "forbidden": ["归档", "FAKE.db", ":42"]
+  },
+  {
+    "id": "posix_zh_nested_dir_space_ext_line",
+    "input": "open /data/备份目录/归档 FAKE.db:42；等待人工复核",
+    "expected": "open <path>；等待人工复核",
+    "forbidden": ["备份目录", "归档", "FAKE.db", ":42"]
+  },
+  {
+    "id": "posix_zh_dir_and_zh_filename_ext",
+    "input": "读取 /data/历史数据/发布备份 (第2份).sqlite3:18 失败",
+    "expected": "读取 <path> 失败",
+    "forbidden": ["历史数据", "发布备份", "第2份", ".sqlite3", ":18"]
+  },
+  {
+    "id": "posix_zh_dir_no_ext_with_progress",
+    "input": "扫描 /data/中文目录/备份子目录 正在处理 2/4",
+    "expected": "扫描 <path> 正在处理 2/4",
+    "forbidden": ["中文目录", "备份子目录"]
+  },
+  {
+    "id": "posix_ascii_leaf_attached_zh_prose",
+    "input": "/data/backup完成",
+    "expected": "<path>完成",
+    "forbidden": ["/data/backup"]
+  },
+  {
+    "id": "posix_zh_prefix_and_suffix_attached_ext",
+    "input": "检查/data/qsuite/db/qsuite.db完成，进度 6/12",
+    "expected": "检查<path>完成，进度 6/12",
+    "forbidden": ["/data/qsuite", "qsuite.db"]
+  },
+  {
+    "id": "posix_step_ratio_not_eaten_2_4",
+    "input": "/data/qsuite/db 阶段 2/4 备份完成",
+    "expected": "<path> 阶段 2/4 备份完成",
+    "forbidden": ["/data/qsuite"]
+  },
+  {
+    "id": "posix_step_ratio_not_eaten_1_3",
+    "input": "检查 /data/qsuite/store 阶段 1/3 通过",
+    "expected": "检查 <path> 阶段 1/3 通过",
+    "forbidden": ["/data/qsuite"]
+  },
+  {
+    "id": "posix_step_ratio_not_eaten_6_12_paren",
+    "input": "open /data/qsuite/db.sqlite (round 6/12)",
+    "expected": "open <path> (round 6/12)",
+    "forbidden": ["/data/qsuite", "db.sqlite"]
+  },
+  {
+    "id": "posix_compound_tar_gz",
+    "input": "extract /tmp/release build/qsuite bundle (FAKE).tar.gz:1 进度 1/2",
+    "expected": "extract <path> 进度 1/2",
+    "forbidden": ["release build", "bundle", "FAKE", ".tar.gz"]
+  },
+  {
+    "id": "posix_long_multilevel_7_dirs_with_spaces",
+    "input": "stat /a/b/c/d/e/f/g/my very long multi word dir name here/sub folder/batch FAKE.db:99 进度 9/12",
+    "expected": "stat <path> 进度 9/12",
+    "forbidden": ["very long", "multi word", "sub folder", "FAKE.db", ":99"]
+  },
+  {
+    "id": "posix_long_multilevel_no_ext",
+    "input": "ls /data/prod/2026/12/27/cluster node one/cache dir/final_leaf 阶段 4/6",
+    "expected": "ls <path> 阶段 4/6",
+    "forbidden": ["cluster node", "cache dir", "final_leaf"]
+  },
+  {
+    "id": "posix_eight_spaces_in_dir",
+    "input": "read /data/a b c d e f g h i/target FAKE.json:12 完成",
+    "expected": "read <path> 完成",
+    "forbidden": ["a b c", "target", "FAKE.json", ":12"]
+  },
+  {
+    "id": "posix_colon_prose_delim",
+    "input": "failed to open /data/market with spaces/store: No such file or directory",
+    "expected": "failed to open <path>: No such file or directory",
+    "forbidden": ["market", "with spaces", "store"]
+  },
+  {
+    "id": "posix_comma_delim",
+    "input": "backup /data/my dir/my batch FAKE.db, next step 3/4",
+    "expected": "backup <path>, next step 3/4",
+    "forbidden": ["my dir", "batch", "FAKE.db"]
+  },
+  {
+    "id": "posix_semicolon_delim",
+    "input": "backup /data/my dir/FAKE.db; retry later",
+    "expected": "backup <path>; retry later",
+    "forbidden": ["my dir", "FAKE.db"]
+  },
+  {
+    "id": "posix_outer_curly_braces",
+    "input": "{/data/my dir/FAKE (1).db} ok",
+    "expected": "{<path>} ok",
+    "forbidden": ["my dir", "FAKE"]
+  },
+  {
+    "id": "posix_outer_angle_brackets",
+    "input": "</data/my dir/FAKE.db> done",
+    "expected": "<<path>> done",
+    "forbidden": ["my dir", "FAKE.db"]
+  },
+  {
+    "id": "posix_double_quoted_spaces_parens",
+    "input": "open \"/data/my dir/batch (FAKE 2).db?mode=ro:42\" failed 1/3",
+    "expected": "open \"<path>\" failed 1/3",
+    "forbidden": ["my dir", "batch", "FAKE 2", "mode=ro"]
+  },
+  {
+    "id": "posix_single_quoted_spaces_zh",
+    "input": "open '/data/归档 目录/FAKE (2).db' 失败",
+    "expected": "open '<path>' 失败",
+    "forbidden": ["归档", "FAKE"]
+  },
+  {
+    "id": "posix_query_and_frag_and_line",
+    "input": "open /var/lib/qsuite/my db (v1).sqlite?cache=shared#s1:77 进度 80%",
+    "expected": "open <path> 进度 80%",
+    "forbidden": ["qsuite", "my db", "cache=shared", ":77"]
+  },
+  {
+    "id": "posix_nested_double_parens",
+    "input": "(/data/a (b (FAKE)).db) 结束",
+    "expected": "(<path>) 结束",
+    "forbidden": ["/data/a", "FAKE"]
+  },
+  {
+    "id": "posix_unclosed_outer_prose_paren_after_path",
+    "input": "open /data/qsuite/a.db (note: see log",
+    "expected": "open <path> (note: see log",
+    "forbidden": ["/data/qsuite", "a.db"]
+  },
+  {
+    "id": "posix_zh_fullwidth_parens",
+    "input": "错误（/data/my dir/batch FAKE.db:42）等待复核",
+    "expected": "错误（<path>）等待复核",
+    "forbidden": ["my dir", "batch", "FAKE.db", ":42"]
+  },
+  {
+    "id": "posix_zh_fullwidth_brackets",
+    "input": "路径【/data/归档 FAKE.db:42】已跳过",
+    "expected": "路径【<path>】已跳过",
+    "forbidden": ["归档", "FAKE.db", ":42"]
+  },
+  {
+    "id": "posix_zh_colon_before_path",
+    "input": "文件：/data/my dir/FAKE.db:12，状态异常",
+    "expected": "文件：<path>，状态异常",
+    "forbidden": ["my dir", "FAKE.db", ":12"]
+  },
+  {
+    "id": "posix_zh_period_after_path",
+    "input": "备份失败 /data/my dir/FAKE.db。请检查磁盘",
+    "expected": "备份失败 <path>。请检查磁盘",
+    "forbidden": ["my dir", "FAKE.db"]
+  },
+  {
+    "id": "posix_equals_prefix",
+    "input": "path=/data/my dir/batch FAKE.db:42 进度 2/4",
+    "expected": "path=<path> 进度 2/4",
+    "forbidden": ["my dir", "batch", "FAKE.db", ":42"]
+  },
+  {
+    "id": "posix_colon_prefix_no_space",
+    "input": "error:/data/my dir/FAKE.db:42 next",
+    "expected": "error:<path> next",
+    "forbidden": ["my dir", "FAKE.db", ":42"]
+  },
+  {
+    "id": "posix_at_start_of_string",
+    "input": "/data/my dir/batch FAKE.db:42 阶段 3/12",
+    "expected": "<path> 阶段 3/12",
+    "forbidden": ["my dir", "batch", "FAKE.db", ":42"]
+  },
+  {
+    "id": "posix_root_ssh_key",
+    "input": "load /root/.ssh/my prod key.pem:1 failed",
+    "expected": "load <path> failed",
+    "forbidden": [".ssh", "prod key", ".pem"]
+  },
+  {
+    "id": "posix_etc_config_toml",
+    "input": "parse /etc/qsuite/prod config (v2).toml:15:3 aborted",
+    "expected": "parse <path> aborted",
+    "forbidden": ["prod config", "v2", ".toml", ":15"]
+  },
+  {
+    "id": "posix_tmp_wal_file",
+    "input": "corrupt /tmp/run dir/qsuite copy.db-wal 进度 1/4",
+    "expected": "corrupt <path> 进度 1/4",
+    "forbidden": ["run dir", "qsuite copy", ".db-wal"]
+  },
+  {
+    "id": "posix_tmp_shm_file",
+    "input": "unlink /tmp/run dir/qsuite copy.db-shm；完成",
+    "expected": "unlink <path>；完成",
+    "forbidden": ["run dir", "qsuite copy", ".db-shm"]
+  },
+  {
+    "id": "win_backslash_program_files",
+    "input": "load C:\\Program Files\\FAKE\\db.sqlite 正在回滚",
+    "expected": "load <path> 正在回滚",
+    "forbidden": ["Program", "Files", "FAKE", "db.sqlite"]
+  },
+  {
+    "id": "win_backslash_multiword_file_line",
+    "input": "err C:\\Program Files\\My App\\my batch FAKE.db:42 进度 2/4",
+    "expected": "err <path> 进度 2/4",
+    "forbidden": ["Program", "My App", "batch", "FAKE.db", ":42"]
+  },
+  {
+    "id": "win_backslash_space_inner_paren_query",
+    "input": "open (C:\\Program Files\\App (FAKE 2).db?mode=ro:42) 进度 50%",
+    "expected": "open (<path>) 进度 50%",
+    "forbidden": ["Program", "FAKE 2", "mode=ro", ":42"]
+  },
+  {
+    "id": "win_backslash_zh_filename",
+    "input": "打开 C:\\用户数据\\归档 FAKE.db:42 失败",
+    "expected": "打开 <path> 失败",
+    "forbidden": ["用户数据", "归档", "FAKE.db", ":42"]
+  },
+  {
+    "id": "win_backslash_colon_prose",
+    "input": "C:\\Users\\market with spaces\\My Docs\\secret.toml: access denied",
+    "expected": "<path>: access denied",
+    "forbidden": ["market", "My Docs", "secret.toml"]
+  },
+  {
+    "id": "win_backslash_quoted",
+    "input": "open \"C:\\Program Files\\FAKE\\db.sqlite\" 进度 1/3",
+    "expected": "open \"<path>\" 进度 1/3",
+    "forbidden": ["Program", "FAKE", "db.sqlite"]
+  },
+  {
+    "id": "win_forward_slash_spaces_parens",
+    "input": "load D:/My Data/sub dir/batch (FAKE 1).db: access denied",
+    "expected": "load <path>: access denied",
+    "forbidden": ["My Data", "sub dir", "FAKE 1"]
+  },
+  {
+    "id": "win_forward_slash_zh_progress",
+    "input": "D:/QSuite Backups/归档 FAKE.db:12；重试中",
+    "expected": "<path>；重试中",
+    "forbidden": ["QSuite Backups", "归档", "FAKE.db"]
+  },
+  {
+    "id": "win_bracketed_backslash",
+    "input": "[E:\\data dir\\b(FAKE).db] 阶段 2/4",
+    "expected": "[<path>] 阶段 2/4",
+    "forbidden": ["data dir", "FAKE"]
+  },
+  {
+    "id": "win_long_multilevel_backslash",
+    "input": "read C:\\a\\b\\c\\d\\e\\my long dir name\\sub dir\\final FAKE.parquet:5 完成",
+    "expected": "read <path> 完成",
+    "forbidden": ["long dir", "sub dir", "FAKE.parquet"]
+  },
+  {
+    "id": "file_uri_posix_spaces",
+    "input": "open file:///data/my dir/sub folder/FAKE.db 进度 6/12",
+    "expected": "open <path> 进度 6/12",
+    "forbidden": ["my dir", "sub folder", "FAKE.db"]
+  },
+  {
+    "id": "file_uri_multiword_paren_query_line",
+    "input": "db file:///data/my dir/batch (FAKE 2).db?mode=ro:42；等待复核",
+    "expected": "db <path>；等待复核",
+    "forbidden": ["my dir", "batch", "FAKE 2", "mode=ro", ":42"]
+  },
+  {
+    "id": "file_uri_zh_filename",
+    "input": "连接 file:///data/归档 FAKE.db?mode=ro 失败",
+    "expected": "连接 <path> 失败",
+    "forbidden": ["归档", "FAKE.db", "mode=ro"]
+  },
+  {
+    "id": "file_uri_windows",
+    "input": "uri file:///C:/Program Files/FAKE/db.sqlite 阶段 1/3",
+    "expected": "uri <path> 阶段 1/3",
+    "forbidden": ["Program", "FAKE", "db.sqlite"]
+  },
+  {
+    "id": "file_uri_outer_paren",
+    "input": "(file:///data/my dir/FAKE.db?mode=ro) 进度 100%",
+    "expected": "(<path>) 进度 100%",
+    "forbidden": ["my dir", "FAKE.db", "mode=ro"]
+  },
+  {
+    "id": "file_uri_quoted",
+    "input": "read \"file:///data/my dir/FAKE.db\" ok",
+    "expected": "read \"<path>\" ok",
+    "forbidden": ["my dir", "FAKE.db"]
+  },
+  {
+    "id": "home_tilde_spaces_ext",
+    "input": "read ~/my dir/my batch FAKE.db:42 (round 2/12)",
+    "expected": "read <path> (round 2/12)",
+    "forbidden": ["my dir", "batch", "FAKE.db", ":42"]
+  },
+  {
+    "id": "home_tilde_space_paren_query",
+    "input": "open ~/market with spaces/auth (FAKE 2).json?v=1 进度 1/2",
+    "expected": "open <path> 进度 1/2",
+    "forbidden": ["market", "FAKE 2", ".json"]
+  },
+  {
+    "id": "home_tilde_zh_dir",
+    "input": "读取 ~/配置目录/归档 FAKE.toml:7 失败",
+    "expected": "读取 <path> 失败",
+    "forbidden": ["配置目录", "归档", "FAKE.toml"]
+  },
+  {
+    "id": "home_tilde_quoted",
+    "input": "load '~/my dir/auth.json' ok",
+    "expected": "load '<path>' ok",
+    "forbidden": ["my dir", "auth.json"]
+  },
+  {
+    "id": "home_tilde_colon_prose",
+    "input": "open ~/market with spaces/auth.json: permission denied",
+    "expected": "open <path>: permission denied",
+    "forbidden": ["market", "auth.json"]
+  },
+  {
+    "id": "multi_path_and_conjunction",
+    "input": "backup /data/my dir/FAKE.db and ~/other dir/FAKE2.db, next step",
+    "expected": "backup <path> and <path>, next step",
+    "forbidden": ["FAKE.db", "FAKE2.db", "my dir", "other dir"]
+  },
+  {
+    "id": "multi_path_or_conjunction",
+    "input": "check /data/a b/c.db or C:\\Program Files\\d\\e.db 进度 2/4",
+    "expected": "check <path> or <path> 进度 2/4",
+    "forbidden": ["a b", "c.db", "Program", "e.db"]
+  },
+  {
+    "id": "multi_path_space_separated",
+    "input": "copy /data/src dir/FAKE1.db /var/dst dir/FAKE2.db 完成",
+    "expected": "copy <path> <path> 完成",
+    "forbidden": ["src dir", "FAKE1.db", "dst dir", "FAKE2.db"]
+  },
+  {
+    "id": "multi_path_three_types_same_line",
+    "input": "sync /data/a b/f1.db file:///tmp/c d/f2.db C:\\App Dir\\f3.db 阶段 3/3",
+    "expected": "sync <path> <path> <path> 阶段 3/3",
+    "forbidden": ["f1.db", "f2.db", "f3.db", "App Dir"]
+  },
+  {
+    "id": "mixed_path_and_auth_bearer",
+    "input": "open /data/my dir/FAKE.db Authorization: Bearer secret_tok_1 进度 1/2",
+    "expected": "open <path> Authorization: [REDACTED] 进度 1/2",
+    "forbidden": ["my dir", "FAKE.db", "secret_tok_1"]
+  },
+  {
+    "id": "mixed_path_and_auth_basic",
+    "input": "open /data/my dir/FAKE.db authorization=Basic dXNlcjpwYXNz；中止",
+    "expected": "open <path> authorization=[REDACTED]；中止",
+    "forbidden": ["my dir", "FAKE.db", "dXNlcjpwYXNz"]
+  },
+  {
+    "id": "mixed_auth_then_path",
+    "input": "Authorization: Bearer tok_99 failed /data/归档 FAKE.db:42 进度 4/12",
+    "expected": "Authorization: [REDACTED] failed <path> 进度 4/12",
+    "forbidden": ["tok_99", "归档", "FAKE.db", ":42"]
+  },
+  {
+    "id": "mixed_kv_token_after_path",
+    "input": "err /data/my dir/FAKE.db token=abc_secret_123 进度 5/12",
+    "expected": "err <path> token=[REDACTED] 进度 5/12",
+    "forbidden": ["my dir", "FAKE.db", "abc_secret_123"]
+  },
+  {
+    "id": "mixed_db_password_and_win_path",
+    "input": "db_password=\"my secret\" C:\\Program Files\\FAKE\\db.sqlite:12 完成",
+    "expected": "db_password=[REDACTED] <path> 完成",
+    "forbidden": ["my secret", "Program", "FAKE", "db.sqlite"]
+  },
+  {
+    "id": "control_ratio_only_no_path",
+    "input": "发布后观察 进度 6/12 正常",
+    "expected": "发布后观察 进度 6/12 正常",
+    "forbidden": ["<path>"]
+  },
+  {
+    "id": "control_multiple_ratios_no_path",
+    "input": "stage 1/3 round 2/4 total 10/12 healthy",
+    "expected": "stage 1/3 round 2/4 total 10/12 healthy",
+    "forbidden": ["<path>"]
+  },
+  {
+    "id": "control_decimal_and_version_no_path",
+    "input": "version v1.2 disk 50.0% mem 73.5% ok",
+    "expected": "version v1.2 disk 50.0% mem 73.5% ok",
+    "forbidden": ["<path>"]
+  },
+  {
+    "id": "control_plain_zh_no_path",
+    "input": "迁移前热备失败，已中止切换",
+    "expected": "迁移前热备失败，已中止切换",
+    "forbidden": ["<path>"]
+  },
+  {
+    "id": "control_http_url_not_broken_posix",
+    "input": "health check http://127.0.0.1:7878 ok 2/4",
+    "expected": "health check http://127.0.0.1:7878 ok 2/4",
+    "forbidden": []
+  },
+  {
+    "id": "posix_trailing_percent_not_eaten",
+    "input": "/data/qsuite/db 进度 50.0% 完成",
+    "expected": "<path> 进度 50.0% 完成",
+    "forbidden": ["/data/qsuite"]
+  },
+  {
+    "id": "posix_trailing_version_not_eaten",
+    "input": "/data/qsuite/db version v2.4 ok",
+    "expected": "<path> version v2.4 ok",
+    "forbidden": ["/data/qsuite"]
+  },
+  {
+    "id": "posix_single_segment_root_file_ext",
+    "input": "read /swap file (1).img:10 ok",
+    "expected": "read <path> ok",
+    "forbidden": ["swap file", ".img", ":10"]
+  },
+  {
+    "id": "posix_hyphen_plus_filename_ext",
+    "input": "open /data/qsuite/pre-release+v2 (FAKE).db:88 阶段 2/3",
+    "expected": "open <path> 阶段 2/3",
+    "forbidden": ["pre-release", "FAKE", ".db", ":88"]
+  },
+  {
+    "id": "posix_uppercase_ext",
+    "input": "open /data/my dir/BACKUP FAKE.SQLITE:12 完成",
+    "expected": "open <path> 完成",
+    "forbidden": ["my dir", "BACKUP", "FAKE.SQLITE", ":12"]
+  },
+  {
+    "id": "posix_numeric_alnum_ext_sqlite3",
+    "input": "open /data/my dir/prod copy.sqlite3:42 进度 3/4",
+    "expected": "open <path> 进度 3/4",
+    "forbidden": ["my dir", "prod copy", ".sqlite3", ":42"]
+  },
+  {
+    "id": "posix_parquet_ext_spaces",
+    "input": "read /data/datasets/cn a/bar 1d (FAKE).parquet 进度 7/12",
+    "expected": "read <path> 进度 7/12",
+    "forbidden": ["datasets", "cn a", "bar 1d", "FAKE", ".parquet"]
+  },
+  {
+    "id": "posix_json_ext_spaces_parens",
+    "input": "load /data/qsuite/meta (copy 3).jsonl:100 正常",
+    "expected": "load <path> 正常",
+    "forbidden": ["meta", "copy 3", ".jsonl", ":100"]
+  },
+  {
+    "id": "posix_empty_slash_preserved",
+    "input": "status ok / 进度 1/2",
+    "expected": "status ok / 进度 1/2",
+    "forbidden": ["<path>"]
+  },
+  {
+    "id": "posix_bracket_path_with_zh_after",
+    "input": "[/data/归档 FAKE (2).db?mode=ro:42] 阶段 2/4 完成",
+    "expected": "[<path>] 阶段 2/4 完成",
+    "forbidden": ["归档", "FAKE", "mode=ro", ":42"]
+  },
+  {
+    "id": "posix_multiple_inner_parens",
+    "input": "err (/data/dir (a) (FAKE 2).db:42) 阶段 1/3",
+    "expected": "err (<path>) 阶段 1/3",
+    "forbidden": ["dir", "FAKE 2", ".db", ":42"]
+  },
+  {
+    "id": "win_unc_like_drive_root_spaced_file",
+    "input": "open C:\\backup batch FAKE.db:7；继续",
+    "expected": "open <path>；继续",
+    "forbidden": ["backup batch", "FAKE.db", ":7"]
+  },
+  {
+    "id": "posix_deep_path_over_256_chars",
+    "input": "check /data/qsuite/level01/level02/level03/level04/level05/level06/level07/level08/level09/level10/level11/level12/level13/level14/level15/level16/level17/level18/level19/level20/level21/level22/level23/level24/level25/my dir (FAKE 2)/batch FAKE.db?mode=ro:42 进度 8/12",
+    "expected": "check <path> 进度 8/12",
+    "forbidden": ["level01", "level25", "my dir", "FAKE", "mode=ro", ":42"]
+  },
+  {
+    "id": "posix_deep_path_body_over_256_chars",
+    "input": "check /data/qsuite/level01/level02/level03/level04/level05/level06/level07/level08/level09/level10/level11/level12/level13/level14/level15/level16/level17/level18/level19/level20/level21/level22/level23/level24/level25/level26/level27/level28/level29/level30/level31/level32/my dir (FAKE 2)/batch FAKE.db 阶段 9/12",
+    "expected": "check <path> 阶段 9/12",
+    "forbidden": ["level01", "level32", "my dir", "FAKE", ".db"]
+  }
+]

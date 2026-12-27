@@ -276,19 +276,38 @@ def test_probe_sqlite_readonly_timestamp_boundaries_and_hash_path(tmp_path: Path
     conn.commit()
     conn.close()
 
-    # 1. Verify same-minute worker_metrics excluded AND same-second fractional failure captured.
+    # 1. Verify default light mode with has_migration=True skips PRAGMA quick_check,
+    # excludes same-minute worker_metrics, captures same-second fractional failure, and populates meta + core probes.
     info = observer.probe_sqlite_readonly(
         db_path, deploy_ts="2026-12-26T12:00:00Z", has_migration=True
     )
     assert info["db_exists"] is True
-    assert info["quick_check"] == "ok"
+    assert info["check_mode"] == "light"
+    assert info["integrity_probe"] == "ok"
+    assert info["quick_check"] is None
+    assert info["meta"]["page_count"] > 0
+    assert info["meta"]["page_size"] > 0
+    assert info["core_table_probes"]["schema_migrations"]["ok"] is True
+    assert info["core_table_probes"]["tasks"]["max_rowid"] == 3
     assert info["schema_migrations"] == {"factor": 35, "jobs": 21}
     assert info["worker_metrics"]["active_workers"] == 0
     assert info["tasks"]["failed_since_deploy"] == 1
     assert info["task_events"]["failed_transitions"] == 1
     assert info["task_events"]["max_event_id"] == 11
     assert info["system_alerts"]["active_since_deploy"] == 0
+    assert info["system_alerts"]["db_integrity_error_since_deploy"] == 0
     assert info["errors"] == []
+
+    # Verify explicit quick-check-once runs PRAGMA quick_check with dedicated timeout.
+    info_qc = observer.probe_sqlite_readonly(
+        db_path,
+        deploy_ts="2026-12-26T12:00:00Z",
+        has_migration=True,
+        sqlite_check_mode="quick-check-once",
+    )
+    assert info_qc["check_mode"] == "quick-check-once"
+    assert info_qc["quick_check"] == "ok"
+    assert info_qc["integrity_probe"] == "ok"
 
     # 2. Verify baseline_event_id cursor filters exact post-deploy events.
     info_cursor = observer.probe_sqlite_readonly(
@@ -352,4 +371,481 @@ def test_observer_zero_byte_db_never_healthy_and_exclusive_lock_is_needs_review(
     sample_locked["sqlite"] = locked_info
     verdict_locked = observer.evaluate_sample(sample_locked, has_migration=True)
     assert verdict_locked["verdict"] == "needs_review"
-    assert any("sqlite_quick_check_probe_error" in r or "sqlite_probe_errors" in r for r in verdict_locked["reasons"])
+    assert any(
+        "sqlite_probe_timeout" in r
+        or "sqlite_quick_check_probe_error" in r
+        or "sqlite_probe_errors" in r
+        for r in verdict_locked["reasons"]
+    )
+
+
+def test_light_mode_corrupt_header_db_integrity_alert_and_expect_schema(tmp_path: Path) -> None:
+    # 1. Corrupt SQLite header (<100 bytes / bad magic) -> hard_rollback
+    bad_db = tmp_path / "corrupt.db"
+    bad_db.write_bytes(b"not a valid sqlite file" * 8)
+    bad_info = observer.probe_sqlite_readonly(bad_db, has_migration=True)
+    assert bad_info["sqlite_corrupt"] is True
+    assert bad_info["integrity_probe"] == "corrupt"
+    s_bad = _healthy_sample()
+    s_bad["sqlite"] = bad_info
+    v_bad = observer.evaluate_sample(s_bad, has_migration=True)
+    assert v_bad["verdict"] == "hard_rollback"
+    assert any("sqlite_corrupt_detected" in r for r in v_bad["reasons"])
+
+    # 2. db_integrity_error system_alert since deploy -> hard_rollback
+    s_alert = _healthy_sample()
+    s_alert["sqlite"]["system_alerts"] = {
+        "active_total": 1,
+        "active_since_deploy": 1,
+        "db_integrity_error_since_deploy": 1,
+        "active": [
+            {
+                "severity": "critical",
+                "alert_reason": "db_integrity_error",
+                "target_kind": "storage",
+                "target_id": "sqlite",
+                "occurrence_count": 1,
+                "last_seen_at": "2026-12-26T12:01:00Z",
+            }
+        ],
+    }
+    v_alert = observer.evaluate_sample(s_alert)
+    assert v_alert["verdict"] == "hard_rollback"
+    assert any("sqlite_db_integrity_alert_since_deploy" in r for r in v_alert["reasons"])
+
+    # 3. expect_schema assertion & empty schema_migrations on migration release -> hard_rollback
+    s_ok = _healthy_sample()
+    s_ok["sqlite"]["quick_check"] = None
+    assert (
+        observer.evaluate_sample(
+            s_ok,
+            has_migration=True,
+            expect_schema={"factor": 35, "jobs": 21},
+        )["verdict"]
+        == "healthy"
+    )
+    v_mismatch = observer.evaluate_sample(
+        s_ok,
+        has_migration=True,
+        expect_schema={"factor": 36},
+    )
+    assert v_mismatch["verdict"] == "hard_rollback"
+    assert any("sqlite_schema_version_mismatch" in r for r in v_mismatch["reasons"])
+
+    s_empty_mig = _healthy_sample()
+    s_empty_mig["sqlite"]["quick_check"] = None
+    s_empty_mig["sqlite"]["schema_migrations"] = {}
+    v_empty_mig = observer.evaluate_sample(s_empty_mig, has_migration=True)
+    assert v_empty_mig["verdict"] == "hard_rollback"
+    assert any("sqlite_schema_migrations_missing" in r for r in v_empty_mig["reasons"])
+
+
+def test_quick_check_once_runs_only_round_1_and_updates_progress(tmp_path: Path) -> None:
+    run_dir = tmp_path / "run-qc"
+    progress_file = tmp_path / "current_release.json"
+    captured_cfgs: list[dict[str, Any]] = []
+
+    def mock_ssh(cmd, **kwargs):
+        import base64
+
+        cfg = json.loads(base64.b64decode(cmd[-1]).decode("utf-8"))
+        captured_cfgs.append(cfg)
+        sample = _healthy_sample()
+        sample["sqlite"]["check_mode"] = cfg["sqlite_check_mode"]
+        sample["sqlite"]["quick_check"] = "ok" if cfg["run_quick_check"] else None
+        return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(sample), stderr="")
+
+    res = observer.observe_release(
+        host="qsuite-prod",
+        expected_build_id="aabbccddeeff-linux-x86_64",
+        has_migration=True,
+        sqlite_check_mode="quick-check-once",
+        quick_check_timeout_secs=25.0,
+        rounds=3,
+        interval_secs=0.0,
+        run_dir=run_dir,
+        progress_file=progress_file,
+        release_id="rel-qc-1",
+        target_sha="a" * 64,
+        from_sha="b" * 64,
+        ssh_runner=mock_ssh,
+    )
+    assert res["verdict"] == "healthy"
+    assert res["check_mode"] == "quick-check-once"
+    assert [c["run_quick_check"] for c in captured_cfgs] == [True, False, False]
+    assert [c["sqlite_check_mode"] for c in captured_cfgs] == [
+        "quick-check-once",
+        "light",
+        "light",
+    ]
+    assert captured_cfgs[0]["quick_check_timeout_secs"] == 25.0
+
+    obs_lines = [
+        json.loads(ln)
+        for ln in (run_dir / "observations.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
+    assert [ln["check_mode"] for ln in obs_lines] == ["quick-check-once", "light", "light"]
+
+    prog = json.loads(progress_file.read_text(encoding="utf-8"))
+    assert prog["stage"] == "observing"
+    assert prog["observation"] == {"round": 3, "total_rounds": 3, "last_verdict": "healthy"}
+    assert prog["target_short"] == "a" * 12
+    assert prog["from_short"] == "b" * 12
+
+
+def test_observe_release_needs_review_marks_halted_and_remote_progress_error_non_fatal(
+    tmp_path: Path,
+) -> None:
+    progress_file = tmp_path / "current_release.json"
+    calls = 0
+
+    def mock_ssh(cmd, **kwargs):
+        nonlocal calls
+        calls += 1
+        # Probe calls have 1 arg after `-`; remote progress writes have 2 args after `-`.
+        if len(cmd) >= 2 and cmd[-2] == "/data/qsuite":
+            return subprocess.CompletedProcess(cmd, 255, stdout="", stderr="ssh write transient error")
+        sample = _healthy_sample()
+        sample["sqlite"]["quick_check"] = None
+        sample["logs"]["http_5xx_count"] = 2
+        return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(sample), stderr="")
+
+    res = observer.observe_release(
+        host="qsuite-prod",
+        expected_build_id="aabbccddeeff-linux-x86_64",
+        rounds=2,
+        interval_secs=0.0,
+        update_remote_progress=True,
+        progress_file=progress_file,
+        release_id="rel-review-1",
+        target_sha="c" * 64,
+        from_sha="d" * 64,
+        ssh_runner=mock_ssh,
+    )
+    assert res["verdict"] == "needs_review"
+    assert res["progress_warnings"]
+    prog = json.loads(progress_file.read_text(encoding="utf-8"))
+    assert prog["stage"] == "halted"
+    assert prog["finished_at"] is not None
+    assert prog["observation"] == {"round": 2, "total_rounds": 2, "last_verdict": "needs_review"}
+    assert "http_5xx_detected" in (prog["summary"] or "")
+
+
+def test_next_utc_minute_prefix_and_parse_expect_schema() -> None:
+    assert observer.next_utc_minute_prefix("2026-12-26T12:00:35Z") == "2026-12-26T12:01"
+    assert observer.next_utc_minute_prefix("2026-12-26T23:59:59.999Z") == "2026-12-27T00:00"
+    assert observer.next_utc_minute_prefix("") == ""
+    assert observer.parse_expect_schema(["factor=35", "jobs=21"]) == {"factor": 35, "jobs": 21}
+
+
+def test_maintenance_events_db_integrity_error_triggers_hard_rollback(tmp_path: Path) -> None:
+    db_path = tmp_path / "qsuite.db"
+    conn = sqlite3.connect(db_path)
+    conn.executescript(
+        """
+        PRAGMA journal_mode=WAL;
+        CREATE TABLE schema_migrations (namespace TEXT, version INTEGER);
+        INSERT INTO schema_migrations VALUES ('factor', 36);
+        CREATE TABLE maintenance_events (
+            id INTEGER PRIMARY KEY,
+            event_type TEXT NOT NULL,
+            status TEXT NOT NULL,
+            title TEXT NOT NULL,
+            summary TEXT NOT NULL,
+            payload_json TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            is_storage_alert INTEGER NOT NULL DEFAULT 0
+        );
+        -- Pre-deploy pending integrity alert (should NOT trigger)
+        INSERT INTO maintenance_events VALUES (
+            1, 'db_integrity_error', 'pending', 'old', 'old', '{}',
+            '2026-12-27T00:00:00Z', '2026-12-27T00:00:00Z', 1
+        );
+        -- Post-deploy resolved integrity alert (should NOT trigger)
+        INSERT INTO maintenance_events VALUES (
+            2, 'db_integrity_error', 'resolved', 'fixed', 'fixed', '{}',
+            '2026-12-27T02:00:00Z', '2026-12-27T02:05:00Z', 1
+        );
+        -- Post-deploy pending non-integrity storage alert (should NOT trigger hard_rollback)
+        INSERT INTO maintenance_events VALUES (
+            3, 'disk_low_space', 'pending', 'disk', 'disk', '{}',
+            '2026-12-27T02:01:00Z', '2026-12-27T02:01:00Z', 1
+        );
+        """
+    )
+    conn.commit()
+
+    # Control: none of the above trigger hard_rollback.
+    info_clean = observer.probe_sqlite_readonly(
+        db_path, deploy_ts="2026-12-27T01:00:00Z", sqlite_check_mode="light"
+    )
+    assert info_clean["maintenance_events"]["db_integrity_error_since_deploy"] == 0
+    s_clean = _healthy_sample()
+    s_clean["sqlite"] = info_clean
+    assert observer.evaluate_sample(s_clean)["verdict"] == "healthy"
+
+    # Insert real StorageMaintenanceWorker db_integrity_error after deploy.
+    conn.execute(
+        """
+        INSERT INTO maintenance_events VALUES (
+            4, 'db_integrity_error', 'pending', 'SQLite integrity check failed',
+            'corrupt btree', '{}', '2026-12-27T02:10:00Z', '2026-12-27T02:10:00Z', 1
+        )
+        """
+    )
+    conn.commit()
+    conn.close()
+
+    info_bad = observer.probe_sqlite_readonly(
+        db_path, deploy_ts="2026-12-27T01:00:00Z", sqlite_check_mode="light"
+    )
+    assert info_bad["maintenance_events"]["db_integrity_error_since_deploy"] == 1
+    s_bad = _healthy_sample()
+    s_bad["sqlite"] = info_bad
+    verdict = observer.evaluate_sample(s_bad)
+    assert verdict["verdict"] == "hard_rollback"
+    assert any("sqlite_db_integrity_alert_since_deploy" in r for r in verdict["reasons"])
+
+
+def test_system_alerts_db_integrity_error_beyond_limit_20_triggers_hard_rollback(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "qsuite.db"
+    conn = sqlite3.connect(db_path)
+    conn.executescript(
+        """
+        PRAGMA journal_mode=WAL;
+        CREATE TABLE schema_migrations (namespace TEXT, version INTEGER);
+        INSERT INTO schema_migrations VALUES ('factor', 36);
+        CREATE TABLE system_alerts (
+            alert_id INTEGER PRIMARY KEY,
+            severity TEXT,
+            alert_reason TEXT,
+            target_kind TEXT,
+            target_id TEXT,
+            occurrence_count INTEGER,
+            status TEXT,
+            last_seen_at TEXT
+        );
+        """
+    )
+    # 24 newer non-integrity alerts push db_integrity_error past ORDER BY last_seen_at DESC LIMIT 20.
+    conn.execute(
+        "INSERT INTO system_alerts VALUES (1, 'critical', 'db_integrity_error', 'db', 'qsuite', 1, 'active', '2026-12-27T01:00:01Z')"
+    )
+    for idx in range(2, 26):
+        conn.execute(
+            "INSERT INTO system_alerts VALUES (?, 'warn', 'task_stalled', 'task', ?, 1, 'active', ?)",
+            (idx, f"t-{idx}", f"2026-12-27T01:00:{idx:02d}Z"),
+        )
+    conn.commit()
+    conn.close()
+
+    info = observer.probe_sqlite_readonly(
+        db_path, deploy_ts="2026-12-27T01:00:00Z", sqlite_check_mode="light"
+    )
+    assert len(info["system_alerts"]["active"]) == 20
+    assert info["system_alerts"]["db_integrity_error_since_deploy"] == 1
+    sample = _healthy_sample()
+    sample["sqlite"] = info
+    verdict = observer.evaluate_sample(sample)
+    assert verdict["verdict"] == "hard_rollback"
+    assert any("sqlite_db_integrity_alert_since_deploy" in r for r in verdict["reasons"])
+
+
+def test_split_min_max_rowid_uses_search_not_scan(tmp_path: Path) -> None:
+    db_path = tmp_path / "qsuite.db"
+    conn = sqlite3.connect(db_path)
+    conn.execute("CREATE TABLE tasks (task_id INTEGER PRIMARY KEY, status TEXT)")
+    conn.executemany(
+        "INSERT INTO tasks VALUES (?, 'completed')", [(i,) for i in range(1, 200)]
+    )
+    conn.commit()
+    plan = conn.execute(
+        'EXPLAIN QUERY PLAN SELECT (SELECT MIN(rowid) FROM "tasks"), (SELECT MAX(rowid) FROM "tasks")'
+    ).fetchall()
+    conn.close()
+    plan_text = "\n".join(str(r[-1]) for r in plan)
+    assert "SEARCH tasks" in plan_text
+    assert "SCAN tasks" not in plan_text
+    assert 'SELECT MIN(rowid), MAX(rowid) FROM' not in observer.REMOTE_PROBE_SCRIPT
+
+
+def test_quick_check_once_round1_needs_review_is_sticky(tmp_path: Path) -> None:
+    progress_file = tmp_path / "current_release.json"
+    call_idx = 0
+
+    def mock_ssh(cmd, **kwargs):
+        nonlocal call_idx
+        call_idx += 1
+        sample = _healthy_sample()
+        if call_idx == 1:
+            sample["sqlite"]["check_mode"] = "quick-check-once"
+            sample["sqlite"]["quick_check"] = "error: interrupted"
+            sample["sqlite"]["quick_check_probe_error"] = True
+            sample["sqlite"]["probe_timeout"] = True
+            sample["sqlite"]["probe_blocked"] = True
+            sample["sqlite"]["errors"] = ["quick_check: interrupted"]
+        else:
+            sample["sqlite"]["check_mode"] = "light"
+            sample["sqlite"]["quick_check"] = None
+        return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(sample), stderr="")
+
+    res = observer.observe_release(
+        host="qsuite-prod",
+        expected_build_id="aabbccddeeff-linux-x86_64",
+        sqlite_check_mode="quick-check-once",
+        rounds=3,
+        interval_secs=0.0,
+        progress_file=progress_file,
+        release_id="rel-sticky-1",
+        target_sha="a" * 64,
+        from_sha="b" * 64,
+        ssh_runner=mock_ssh,
+    )
+    assert res["verdict"] == "needs_review"
+    assert any("sqlite_quick_check_probe_error" in r for r in res["reasons"])
+    prog = json.loads(progress_file.read_text(encoding="utf-8"))
+    assert prog["stage"] == "halted"
+    assert prog["observation"]["last_verdict"] == "needs_review"
+
+    # Control: Round 1 quick_check=="ok" with transient worker_426 converges to healthy on Round 2.
+    call_idx = 0
+
+    def mock_ssh_converges(cmd, **kwargs):
+        nonlocal call_idx
+        call_idx += 1
+        sample = _healthy_sample()
+        if call_idx == 1:
+            sample["sqlite"]["check_mode"] = "quick-check-once"
+            sample["sqlite"]["quick_check"] = "ok"
+            sample["logs"]["worker_426_count"] = 2
+            sample["sqlite"]["worker_metrics"]["active_workers"] = 0
+        else:
+            sample["sqlite"]["check_mode"] = "light"
+            sample["sqlite"]["quick_check"] = None
+            sample["sqlite"]["worker_metrics"]["active_workers"] = 2
+        return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(sample), stderr="")
+
+    res_ok = observer.observe_release(
+        host="qsuite-prod",
+        expected_build_id="aabbccddeeff-linux-x86_64",
+        sqlite_check_mode="quick-check-once",
+        rounds=2,
+        interval_secs=0.0,
+        ssh_runner=mock_ssh_converges,
+    )
+    assert res_ok["verdict"] == "healthy"
+
+
+def test_quick_check_busy_timeout_matches_quick_check_budget(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import threading
+    import time
+
+    db_path = tmp_path / "lock_test.db"
+    init_conn = sqlite3.connect(db_path)
+    init_conn.execute("PRAGMA journal_mode=DELETE;")
+    init_conn.execute("CREATE TABLE schema_migrations (namespace TEXT, version INTEGER)")
+    init_conn.execute("INSERT INTO schema_migrations VALUES ('factor', 36)")
+    init_conn.commit()
+    init_conn.close()
+
+    real_connect = sqlite3.connect
+
+    def _run_with_lock(
+        *, query_timeout: float, qc_timeout: float, lock_hold_secs: float
+    ) -> dict[str, Any]:
+        observed_busy_after: list[int] = []
+
+        class _LockInjectConn(sqlite3.Connection):
+            def execute(self, sql: str, *args, **kwargs):
+                if sql.strip().upper().startswith("PRAGMA QUICK_CHECK"):
+                    locked = threading.Event()
+
+                    def _hold_exclusive() -> None:
+                        w = real_connect(db_path, isolation_level=None)
+                        try:
+                            w.execute("BEGIN EXCLUSIVE;")
+                            locked.set()
+                            time.sleep(lock_hold_secs)
+                        finally:
+                            try:
+                                w.execute("ROLLBACK;")
+                            finally:
+                                w.close()
+
+                    t = threading.Thread(target=_hold_exclusive, daemon=True)
+                    t.start()
+                    assert locked.wait(timeout=2.0)
+                    try:
+                        return super().execute(sql, *args, **kwargs)
+                    finally:
+                        t.join(timeout=2.0)
+                if sql.strip().upper().startswith("SELECT NAMESPACE, MAX(VERSION)"):
+                    observed_busy_after.append(
+                        int(super().execute("PRAGMA busy_timeout;").fetchone()[0])
+                    )
+                return super().execute(sql, *args, **kwargs)
+
+        def _connect_proxy(*args, **kwargs):
+            kwargs["factory"] = _LockInjectConn
+            return real_connect(*args, **kwargs)
+
+        monkeypatch.setattr(observer.sqlite3, "connect", _connect_proxy)
+        info = observer.probe_sqlite_readonly(
+            db_path,
+            sqlite_check_mode="quick-check-once",
+            run_quick_check=True,
+            query_timeout_secs=query_timeout,
+            quick_check_timeout_secs=qc_timeout,
+        )
+        assert observed_busy_after == [int(round(query_timeout * 1000))]
+        return info
+
+    # Case A: query_timeout=0.5s, quick_check_timeout=0.01s, lock held 0.15s -> MUST time out (needs_review).
+    info_short_qc = _run_with_lock(
+        query_timeout=0.5, qc_timeout=0.01, lock_hold_secs=0.15
+    )
+    assert info_short_qc["quick_check_probe_error"] is True
+    assert info_short_qc["probe_timeout"] is True
+    assert info_short_qc["quick_check"] != "ok"
+
+    # Case B: query_timeout=0.03s, quick_check_timeout=0.5s, lock held 0.08s -> MUST wait and pass ("ok").
+    info_long_qc = _run_with_lock(
+        query_timeout=0.03, qc_timeout=0.5, lock_hold_secs=0.08
+    )
+    assert info_long_qc["quick_check"] == "ok"
+    assert info_long_qc["quick_check_probe_error"] is False
+
+
+def test_expect_schema_enforces_exact_equality() -> None:
+    sample = _healthy_sample()
+    sample["sqlite"]["schema_migrations"] = {"factor": 36, "jobs": 21}
+
+    # Exact match -> healthy
+    ok = observer.evaluate_sample(sample, expect_schema={"factor": 36, "jobs": 21})
+    assert ok["verdict"] == "healthy"
+
+    # Actual > expected (36 != 35) -> hard_rollback (exact match, not >=)
+    higher = observer.evaluate_sample(sample, expect_schema={"factor": 35})
+    assert higher["verdict"] == "hard_rollback"
+    assert any(
+        "sqlite_schema_version_mismatch" in r and "expected=35" in r
+        for r in higher["reasons"]
+    )
+
+    # Actual < expected (36 != 37) -> hard_rollback
+    lower = observer.evaluate_sample(sample, expect_schema={"factor": 37})
+    assert lower["verdict"] == "hard_rollback"
+
+
+def test_missing_sqlite_section_always_needs_review() -> None:
+    for has_mig in (False, True):
+        sample = _healthy_sample()
+        sample["sqlite"] = {}
+        verdict = observer.evaluate_sample(sample, has_migration=has_mig)
+        assert verdict["verdict"] == "needs_review"
+        assert any("sqlite_probe_missing" in r for r in verdict["reasons"])

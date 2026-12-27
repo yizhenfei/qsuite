@@ -5,6 +5,8 @@ import os
 import sys
 from pathlib import Path
 
+import pytest
+
 AGENT_DIR = Path(__file__).resolve().parent.parent
 if str(AGENT_DIR) not in sys.path:
     sys.path.insert(0, str(AGENT_DIR))
@@ -181,3 +183,242 @@ def test_gc_rolled_back_dirs_keeps_2_newest_and_preserves_other_files(tmp_path: 
         "rolled-back-rel-2",
     }
     assert (backups / "pre-release-aaa-to-bbb.db").is_file()
+
+
+def test_current_release_payload_state_machine_atomic_write_and_sanitization(
+    tmp_path: Path,
+) -> None:
+    import pytest
+    import stat as stat_mod
+    import subprocess
+
+    target_sha = "3af67b33a489" + ("0" * 52)
+    from_sha = "a61eca55fc87" + ("1" * 52)
+    out_file = tmp_path / "current_release.json"
+
+    # Active stage observing: finished_at must be None, observation validated.
+    active = state.build_current_release_payload(
+        stage="observing",
+        action="deploy",
+        release_id="rel-80",
+        target_sha=target_sha,
+        from_sha=from_sha,
+        started_at="2026-12-27T06:30:00Z",
+        observation={"round": 6, "total_rounds": 12, "last_verdict": "healthy"},
+    )
+    written = state.write_current_release(out_file, active)
+    assert written["stage"] == "observing"
+    assert written["finished_at"] is None
+    assert written["target_short"] == "3af67b33a489"
+    assert written["from_short"] == "a61eca55fc87"
+    assert written["target_build_id"] == "3af67b33a489-linux-x86_64"
+    assert (out_file.stat().st_mode & 0o777) == 0o644
+
+    # Terminal stage halted: finished_at set and absolute paths stripped from summary.
+    halted = state.build_current_release_payload(
+        stage="halted",
+        action="rollback",
+        release_id="rel-80",
+        target_sha=from_sha,
+        from_sha=target_sha,
+        started_at="2026-12-27T06:30:00Z",
+        summary="backup missing at /data/qsuite/backups/pre-release-a-to-b.db",
+    )
+    assert halted["finished_at"] is not None
+    assert "/data/qsuite" not in (halted["summary"] or "")
+    assert "<path>" in (halted["summary"] or "")
+
+    # Invalid stage / verdict / SHA rejected.
+    with pytest.raises(ValueError):
+        state.build_current_release_payload(stage="unknown_stage")
+    with pytest.raises(ValueError):
+        state.build_current_release_payload(
+            stage="observing",
+            observation={"round": 1, "total_rounds": 3, "last_verdict": "bogus"},
+        )
+    with pytest.raises(ValueError):
+        state.build_current_release_payload(stage="preflight", target_sha="not-a-sha!")
+
+    # Refuses to overwrite symlink target.
+    real_file = tmp_path / "real.json"
+    real_file.write_text("{}", encoding="utf-8")
+    link_file = tmp_path / "link.json"
+    link_file.symlink_to(real_file)
+    with pytest.raises(ValueError, match="symlink"):
+        state.write_current_release(link_file, active)
+
+    # Remote update helper is non-fatal on SSH failure.
+    def failing_ssh(cmd, **kwargs):
+        return subprocess.CompletedProcess(cmd, 255, stdout="", stderr="connection refused")
+
+    ok, err = state.update_remote_current_release(
+        host="qsuite-prod",
+        compose_dir="/data/qsuite",
+        payload=active,
+        ssh_runner=failing_ssh,
+    )
+    assert ok is False
+    assert err is not None and "connection refused" in err
+
+    # CLI update-release --file works end to end.
+    rc = state.main(
+        [
+            "update-release",
+            "--file",
+            str(out_file),
+            "--stage",
+            "succeeded",
+            "--release-id",
+            "rel-80",
+            "--target-sha",
+            target_sha,
+            "--from-sha",
+            from_sha,
+            "--started-at",
+            "2026-12-27T06:30:00Z",
+        ]
+    )
+    assert rc == 0
+    doc = json.loads(out_file.read_text(encoding="utf-8"))
+    assert doc["stage"] == "succeeded"
+    assert doc["finished_at"] is not None
+    assert stat_mod.S_ISREG(out_file.stat().st_mode)
+
+
+def test_current_release_redacts_secrets_and_validates_identifiers() -> None:
+    payload = state.build_current_release_payload(
+        stage="halted",
+        release_id="rel-sec-1",
+        target_sha="a" * 64,
+        target_build_id="aaaaaaaaaaaa-linux-x86_64",
+        from_sha="b" * 64,
+        summary=(
+            '6/12 [/data/qsuite/b(FAKE).db] (/data/qsuite/db(1)/qsuite.db?mode=ro:42) '
+            'Authorization: Bearer auth_tok_1 authorization=Basic dXNlcjpwYXNz '
+            'db_password: "my secret!" secret_key=s_key_1 token=tok_123 '
+            'file:///data/qsuite/x.db "/root/.ssh/my dir/id_ed25519" '
+            "'/var/log/app.log' C:\\Users\\admin\\k.pem"
+        ),
+    )
+    summary = payload["summary"]
+    assert summary is not None
+    for leaked in (
+        "auth_tok_1",
+        "dXNlcjpwYXNz",
+        "my secret!",
+        "s_key_1",
+        "tok_123",
+        "/data/qsuite",
+        "FAKE",
+        "db(1)",
+        "mode=ro",
+        "/root/.ssh",
+        "/var/log",
+        "C:\\Users",
+    ):
+        assert leaked not in summary
+    assert "6/12" in summary
+    assert "[<path>]" in summary
+    assert "(<path>)" in summary
+    assert "[REDACTED]" in summary
+    assert "<path>" in summary
+
+    with pytest.raises(ValueError, match="release_id"):
+        state.build_current_release_payload(
+            stage="preflight", release_id="rel; password=abc"
+        )
+    with pytest.raises(ValueError, match="release_id"):
+        state.build_current_release_payload(
+            stage="preflight", release_id="rel-authorization-1"
+        )
+    with pytest.raises(ValueError, match="target_build_id"):
+        state.build_current_release_payload(
+            stage="preflight",
+            release_id="rel-ok",
+            target_build_id="bad/path/secret=1",
+        )
+    for bad_ts in (
+        "password=leaked",
+        "2026-12-27T06:30:00+08:60",
+        "2026-12-27T06:30:00-00:99",
+        "2026-12-27T06:30:00+24:00",
+    ):
+        with pytest.raises(ValueError, match="started_at"):
+            state.build_current_release_payload(
+                stage="preflight",
+                release_id="rel-ok",
+                started_at=bad_ts,
+            )
+    with pytest.raises(ValueError, match="updated_at"):
+        state.build_current_release_payload(
+            stage="preflight",
+            release_id="rel-ok",
+            updated_at="2026-12-27T06:30:00+08:60",
+        )
+    with pytest.raises(ValueError, match="finished_at"):
+        state.build_current_release_payload(
+            stage="halted",
+            release_id="rel-ok",
+            finished_at="2026-12-27T06:30:00-00:99",
+        )
+
+
+def test_current_release_redacts_unquoted_spaced_paths_preserving_progress_text() -> None:
+    cases = [
+        (
+            "failed reading /data/my dir/FAKE.db；继续下一轮",
+            "failed reading <path>；继续下一轮",
+            ("FAKE.db", "my dir"),
+        ),
+        (
+            "open file:///data/my dir/sub folder/FAKE.db 进度 6/12",
+            "open <path> 进度 6/12",
+            ("FAKE.db", "sub folder"),
+        ),
+        (
+            r"load C:\Program Files\FAKE\db.sqlite 正在回滚",
+            "load <path> 正在回滚",
+            ("Program", "Files", "FAKE", "db.sqlite"),
+        ),
+        (
+            "load D:/My Data/sub dir/FAKE(1).db: access denied",
+            "load <path>: access denied",
+            ("My Data", "FAKE"),
+        ),
+        (
+            "read ~/my dir/my file.db (round 2/12)",
+            "read <path> (round 2/12)",
+            ("my dir", "my file.db"),
+        ),
+        (
+            "backup /data/my dir/FAKE.db and ~/other dir/FAKE2.db, next step",
+            "backup <path> and <path>, next step",
+            ("FAKE.db", "FAKE2.db", "my dir", "other dir"),
+        ),
+    ]
+    for raw_summary, expected, forbidden in cases:
+        payload = state.build_current_release_payload(
+            stage="halted",
+            release_id="rel-sp-1",
+            summary=raw_summary,
+        )
+        assert payload["summary"] == expected
+        for tok in forbidden:
+            assert tok not in payload["summary"]
+
+
+def test_current_release_shared_path_redaction_vectors() -> None:
+    repo_root = Path(__file__).resolve().parents[3]
+    fixture_path = repo_root / "scripts" / "testdata" / "path_redaction_cases.json"
+    cases = json.loads(fixture_path.read_text(encoding="utf-8"))
+    assert len(cases) >= 80
+    for case in cases:
+        payload = state.build_current_release_payload(
+            stage="halted",
+            release_id="rel-vec-1",
+            summary=case["input"],
+        )
+        out = payload["summary"]
+        assert out == case["expected"], f"[{case['id']}] input={case['input']!r} got={out!r}"
+        for tok in case.get("forbidden", []):
+            assert tok not in out, f"[{case['id']}] leaked {tok!r} in {out!r}"
