@@ -1120,20 +1120,20 @@ impl FactorService {
             FactorSortOrder::Asc => "ASC",
             FactorSortOrder::Desc => "DESC",
         };
-        let mut conditions = String::from(
-            r"
+        let from = "
             FROM factors f
-            LEFT JOIN factor_curations c ON c.factor_id = f.id
-            LEFT JOIN mining_arena_factors rf_sel ON rf_sel.arena_id = ?7 AND rf_sel.factor_id = f.id
+            LEFT JOIN mining_arena_factors rf_sel ON rf_sel.arena_id = ?7 AND rf_sel.factor_id = f.id";
+        let eval_join = "
             LEFT JOIN factor_evals e ON e.id = COALESCE(
                 rf_sel.eval_id,
                 (SELECT v.id FROM factor_evals v
                  WHERE v.factor_id = f.id AND (?1 IS NULL OR v.universe = ?1)
                  ORDER BY v.evaluated_at DESC, v.id DESC LIMIT 1)
-            )
+            )";
+        let mut conditions = String::from(
+            r"
             WHERE (?8 IS NULL OR f.market = ?8)
               AND (?7 IS NULL OR rf_sel.factor_id IS NOT NULL)
-              AND (?1 IS NULL OR e.id IS NOT NULL)
               AND (?3 IS NULL OR f.source = ?3)
               AND (?4 IS NULL OR f.created_at >= ?4)
               AND (?5 IS NULL OR f.kind = ?5)
@@ -1146,12 +1146,12 @@ impl FactorService {
             ",
         );
         let mut values = Vec::new();
-        if let Some(verdict) = query
+        let verdict = query
             .verdict
             .as_deref()
             .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
+            .filter(|s| !s.is_empty());
+        let curation_join = if let Some(verdict) = verdict {
             match verdict {
                 "pending" => conditions.push_str(" AND c.factor_id IS NULL"),
                 "dup" => conditions.push_str(" AND c.verdict LIKE 'dup_%'"),
@@ -1163,14 +1163,19 @@ impl FactorService {
                     values.push(rusqlite::types::Value::Text(other.to_owned()));
                 }
             }
-        }
+            "LEFT JOIN factor_curations c ON c.factor_id = f.id"
+        } else {
+            ""
+        };
         push_factor_metadata_filters(
             &mut conditions,
             &mut values,
             query.max_discovery_end_date,
             &meta_filters,
         );
+        let mut has_bounds = false;
         for bound in query.research.bounds(&Default::default(), None) {
+            has_bounds = true;
             let mut field = if bound.field == "margin_bps" {
                 "e.margin_bps".to_owned()
             } else {
@@ -1228,17 +1233,65 @@ impl FactorService {
         };
         let offset = i64::try_from(query.offset).unwrap_or(i64::MAX);
         let limit = i64::try_from(query.limit.clamp(1, 200)).unwrap_or(50);
-        let mut stmt = tx.prepare(&format!(
-            "SELECT f.id AS listed_id, f.market AS listed_market, e.* {conditions}
-             ORDER BY {order}
-             LIMIT ? OFFSET ?"
-        ))?;
-        let mut rows = stmt.query(rusqlite::params_from_iter(
-            bindings().chain([&limit as &dyn rusqlite::ToSql, &offset]),
-        ))?;
+        let sources = format!("{from} {curation_join}");
+        let universe = if query.universe.is_some() {
+            "AND e.id IS NOT NULL"
+        } else {
+            ""
+        };
         let mut page = FactorPage::default();
+        // ID order can stop at the page boundary. An arena already pins a
+        // single evaluation, so neither path needs to rank the full result.
+        let rank_once = has_bounds && query.arena_id.is_none() && query.sort != FactorSortField::Id;
+        let (sql, pagination) = if rank_once {
+            // Rank narrow keys once. The aggregate drives the LEFT JOIN so even
+            // an empty or out-of-range page returns its unpaginated total.
+            let sql = format!(
+                "WITH ranked AS MATERIALIZED (
+                     SELECT f.id AS listed_id, f.market AS listed_market, e.id AS eval_id,
+                            row_number() OVER (ORDER BY {order}) AS pos
+                     {sources} {eval_join} {conditions} {universe}
+                 )
+                 SELECT totals.page_total, r.listed_id, r.listed_market, e.*
+                 FROM (SELECT count(*) AS page_total FROM ranked) totals
+                 LEFT JOIN ranked r ON r.pos > ? AND r.pos <= ?
+                 LEFT JOIN factor_evals e ON e.id = r.eval_id
+                 ORDER BY r.pos"
+            );
+            (sql, [offset, offset.saturating_add(limit)])
+        } else {
+            // Sorting alone never affects membership. A universe alone only
+            // needs existence, except when an arena overrides the latest eval.
+            let (count_join, count_universe) = match (has_bounds, &query.universe, query.arena_id) {
+                (false, None, _) => ("", ""),
+                (false, Some(_), None) => (
+                    "",
+                    "AND EXISTS (SELECT 1 FROM factor_evals v WHERE v.factor_id=f.id AND v.universe=?1)",
+                ),
+                _ => (eval_join, universe),
+            };
+            page.total = tx.query_row(
+                &format!("SELECT count(*) {sources} {count_join} {conditions} {count_universe}"),
+                rusqlite::params_from_iter(bindings()),
+                |row| row.get(0),
+            )?;
+            let sql = format!(
+                "SELECT NULL AS page_total, f.id AS listed_id, f.market AS listed_market, e.*
+                 {sources} {eval_join} {conditions} {universe} ORDER BY {order} LIMIT ? OFFSET ?"
+            );
+            (sql, [limit, offset])
+        };
+        let mut stmt = tx.prepare(&sql)?;
+        let mut rows = stmt.query(rusqlite::params_from_iter(
+            bindings().chain(pagination.iter().map(|v| v as &dyn rusqlite::ToSql)),
+        ))?;
         while let Some(row) = rows.next()? {
-            let listed_id: i64 = row.get("listed_id")?;
+            if let Some(total) = row.get("page_total")? {
+                page.total = total;
+            }
+            let Some(listed_id) = row.get::<_, Option<i64>>("listed_id")? else {
+                break;
+            };
             let listed_market: String = row.get("listed_market")?;
             let eval = row
                 .get::<_, Option<i64>>("id")?
@@ -1257,11 +1310,6 @@ impl FactorService {
                 arena_ids: arena_ids_for_factor(&tx, listed_id)?,
             });
         }
-        page.total = tx.query_row(
-            &format!("SELECT count(*) {conditions}"),
-            rusqlite::params_from_iter(bindings()),
-            |row| row.get(0),
-        )?;
         page.universes = tx
             .prepare(
                 "SELECT DISTINCT e.universe
@@ -2222,4 +2270,81 @@ JOIN study_factors sf ON sf.factor_id=f.id AND sf.study_id=?2
         });
     }
     Ok(items)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn global_count_follows_the_selected_eval_and_survives_empty_pages() {
+        let dir = std::env::temp_dir().join(format!("qsuite-global-page-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let service = FactorService::open_pool_default(dir.join("factors.db")).unwrap();
+        service.write_tx(|tx| {
+            tx.execute_batch(
+                "INSERT INTO factors(id,kind,source,expr_hash,created_at,updated_at) VALUES
+                 (1,'gru','gru','a','t','t'),(2,'gru','gru','b','t','t'),(3,'gru','gru','c','t','t');
+                 WITH scores(id,factor_id,margin) AS (VALUES (1,1,8),(2,1,0),(3,2,8))
+                 INSERT INTO factor_evals(
+                     id,factor_id,eval_config_hash,universe,margin_bps,data_latest_date,start_date,end_date,
+                     trading_days,min_list_days,neutralize,exec_price,truncation,decay,booksize,ic_horizon,
+                     param_overrides_json,ic_periods,excess_pnl,total_excess_return,ann_excess_return,
+                     ann_raw_return,max_drawdown,max_dd_days,win_days_ratio,avg_long_count,avg_pool_count,
+                     limit_up_blocked_count,limit_up_blocked_ratio,limit_down_blocked_count,suspended_blocked_count,
+                     detail_json,evaluated_at)
+                 SELECT id,factor_id,id,'all-stock',margin,'d','d','d',1,0,'none','open',0,0,1,1,
+                        '{}',1,0,0,0,0,0,0,0,0,0,0,0,0,0,'{}','t' FROM scores;
+                 INSERT INTO mining_arenas(id,name,universe,benchmark,neutralize,exec_price,start_date,end_date,created_at,updated_at)
+                 VALUES(1,'pinned','all-stock','000300.SH','none','open','d','d','t','t');
+                 INSERT INTO mining_arena_factors(arena_id,factor_id,eval_id,status,origin,added_at,updated_at)
+                 VALUES(1,1,1,'accepted','gru','t','t');",
+            )?;
+            Ok(())
+        }).unwrap();
+        let mut q = ListFactorsQuery {
+            sort: FactorSortField::Fitness,
+            ..Default::default()
+        };
+        let all = service.list_global_factors_page(&q).unwrap();
+        assert_eq!(all.total, 3);
+        assert_eq!(all.items[0].eval.as_ref().unwrap().id, 2);
+        assert!(all.items[2].eval.is_none());
+
+        q.verdict = Some("pending".into());
+        let pending = service.list_global_factors_page(&q).unwrap();
+        assert_eq!(pending.total, 3);
+        assert_eq!(pending.items.len(), pending.total);
+        q.verdict = Some("keep".into());
+        assert_eq!(service.list_global_factors_page(&q).unwrap().total, 0);
+        q.verdict = None;
+        q.universe = Some("all-stock".into());
+        let universe = service.list_global_factors_page(&q).unwrap();
+        assert_eq!(universe.total, 2);
+        assert_eq!(universe.items.len(), 2);
+        q.universe = None;
+        q.research.min_margin_bps = Some(1.0);
+        let filtered = service.list_global_factors_page(&q).unwrap();
+        assert_eq!(filtered.total, 1);
+        assert_eq!(filtered.items[0].factor.id, 2);
+        q.offset = usize::MAX;
+        let empty = service.list_global_factors_page(&q).unwrap();
+        assert!(empty.items.is_empty());
+        assert_eq!(empty.total, 1);
+        assert_eq!(empty.status_counts, all.status_counts);
+        assert_eq!(empty.universes, all.universes);
+
+        q.offset = 0;
+        q.universe = Some("other".into());
+        let missing = service.list_global_factors_page(&q).unwrap();
+        assert_eq!(missing.total, 0);
+        assert!(missing.items.is_empty());
+        q.arena_id = Some(1);
+        let pinned = service.list_global_factors_page(&q).unwrap();
+        assert_eq!(pinned.total, 1);
+        assert_eq!(pinned.items[0].eval.as_ref().unwrap().id, 1);
+        assert_eq!(pinned.status_counts.accepted, 1);
+        drop(service);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }
