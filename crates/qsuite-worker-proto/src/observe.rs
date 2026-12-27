@@ -14,13 +14,53 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+// Keep frequent stage/span events typed. The consumer serializes each event
+// once, without cloning its Value tree to build the outer JSON object.
+#[derive(Serialize)]
+#[serde(untagged)]
+enum Fields {
+    Stage {
+        scope: Scope,
+        stage: &'static str,
+    },
+    Span {
+        scope: Scope,
+        stage: &'static str,
+        start_us: u64,
+        status: &'static str,
+    },
+    Json(Value),
+}
+
+#[derive(Serialize)]
+struct Event {
+    event: &'static str,
+    at_us: u64,
+    utc_us: Option<u64>,
+    built_us: u64,
+    fields: Fields,
+}
+
+#[derive(Serialize)]
+struct Row<'a> {
+    qsuite_tail: u8,
+    process: &'a str,
+    build: &'a str,
+    eligible: u64,
+    sampled: u64,
+    emitted: u64,
+    dropped: u64,
+    rate_dropped: u64,
+    data: Event,
+}
+
 struct Sink {
     start: Instant,
     ttl: Duration,
     every: u64,
     gru: bool,
     rank: bool,
-    tx: SyncSender<Value>,
+    tx: SyncSender<Event>,
 }
 static SINK: OnceLock<Option<Sink>> = OnceLock::new();
 static DROPPED: AtomicU64 = AtomicU64::new(0);
@@ -57,12 +97,20 @@ fn sink() -> Option<&'static Sink> {
                 };
                 #[cfg(not(unix))]
                 let mut out = std::io::stderr();
+                let mut bytes = Vec::with_capacity(1024);
                 for data in rx {
-                    let row = json!({"qsuite_tail":1,"process":instance,"build":build,
-                    "eligible":ELIGIBLE.load(Relaxed),"sampled":SAMPLED.load(Relaxed),
-                    "emitted":EMITTED.load(Relaxed),"dropped":DROPPED.load(Relaxed),
-                    "rate_dropped":RATE_DROPPED.load(Relaxed),"data":data});
-                    if !write_row(&mut out, &row) {
+                    let row = Row {
+                        qsuite_tail: 1,
+                        process: &instance,
+                        build: &build,
+                        eligible: ELIGIBLE.load(Relaxed),
+                        sampled: SAMPLED.load(Relaxed),
+                        emitted: EMITTED.load(Relaxed),
+                        dropped: DROPPED.load(Relaxed),
+                        rate_dropped: RATE_DROPPED.load(Relaxed),
+                        data,
+                    };
+                    if !write_row(&mut out, &mut bytes, &row) {
                         DROPPED.fetch_add(1, Relaxed);
                         break;
                     }
@@ -83,12 +131,13 @@ fn sink() -> Option<&'static Sink> {
     .filter(|s| s.start.elapsed() < s.ttl)
 }
 
-fn write_row(out: &mut impl Write, row: &Value) -> bool {
-    let Ok(mut bytes) = serde_json::to_vec(row) else {
+fn write_row(out: &mut impl Write, bytes: &mut Vec<u8>, row: &impl Serialize) -> bool {
+    bytes.clear();
+    if serde_json::to_writer(&mut *bytes, row).is_err() {
         return false;
     };
     bytes.push(b'\n');
-    out.write_all(&bytes).is_ok()
+    out.write_all(bytes).is_ok()
 }
 
 pub fn enabled() -> bool {
@@ -106,7 +155,7 @@ pub fn now() -> Option<u64> {
 fn utc() -> Option<u64> {
     SystemTime::now().duration_since(UNIX_EPOCH).ok().map(us)
 }
-fn enqueue(tx: &SyncSender<Value>, row: Value) {
+fn enqueue<T>(tx: &SyncSender<T>, row: T) {
     if tx.try_send(row).is_err() {
         DROPPED.fetch_add(1, Relaxed);
     }
@@ -118,12 +167,23 @@ pub fn event(name: &'static str, fields: impl FnOnce() -> Value) {
 }
 
 fn emit(s: &Sink, name: &'static str, at: u64, fields: impl FnOnce() -> Value) {
-    let mut data = json!({"event":name,"at_us":at,"utc_us":utc()});
-    data["fields"] = fields();
+    let utc_us = utc();
+    send_event(s, name, at, utc_us, Fields::Json(fields()));
+}
+
+fn send_event(s: &Sink, event: &'static str, at_us: u64, utc_us: Option<u64>, fields: Fields) {
     let built = s.start.elapsed();
     if built < s.ttl {
-        data["built_us"] = us(built).into();
-        enqueue(&s.tx, data);
+        enqueue(
+            &s.tx,
+            Event {
+                event,
+                at_us,
+                utc_us,
+                built_us: us(built),
+                fields,
+            },
+        );
     }
 }
 fn tag(value: &str) -> String {
@@ -154,7 +214,15 @@ impl Scope {
         }
     }
     pub fn mark(self, stage: &'static str) {
-        event("stage", || json!({"scope":self,"stage":stage}));
+        if let Some(s) = sink() {
+            send_event(
+                s,
+                "stage",
+                us(s.start.elapsed()),
+                utc(),
+                Fields::Stage { scope: self, stage },
+            );
+        }
     }
     pub fn span(self, stage: &'static str) -> Span {
         Span {
@@ -174,10 +242,20 @@ pub struct Span {
 }
 impl Drop for Span {
     fn drop(&mut self) {
-        if let Some(start) = self.start {
-            event(
+        if let Some(start_us) = self.start
+            && let Some(s) = sink()
+        {
+            send_event(
+                s,
                 "span",
-                || json!({"scope":self.scope,"stage":self.stage,"start_us":start,"status":self.status}),
+                us(s.start.elapsed()),
+                utc(),
+                Fields::Span {
+                    scope: self.scope,
+                    stage: self.stage,
+                    start_us,
+                    status: self.status,
+                },
             );
         }
     }

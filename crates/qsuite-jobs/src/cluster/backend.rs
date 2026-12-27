@@ -412,6 +412,55 @@ type AttemptResult = (
     Instant,
     Option<Box<Trace>>,
 );
+
+// Keep the original timeout and RTT endpoint. A final receiver poll may
+// start before send() returns. Only its Ready value proves receipt.
+async fn receive_attempt(
+    a: Attempt,
+    mut rx: oneshot::Receiver<Reply>,
+    deadline: Instant,
+    mut trace: Option<Box<Trace>>,
+) -> AttemptResult {
+    let reply = if let Some(t) = trace.as_mut().filter(|t| t.sampled) {
+        let tracked = std::future::poll_fn(move |cx| {
+            let start = Instant::now();
+            let result = std::pin::Pin::new(&mut rx).poll(cx);
+            match &result {
+                std::task::Poll::Pending => t.handoff.pending = Some(Instant::now()),
+                std::task::Poll::Ready(Ok(_)) => {
+                    t.handoff.poll = Some(start);
+                    t.handoff.received = Some(Instant::now());
+                }
+                std::task::Poll::Ready(Err(_)) => {}
+            }
+            result
+        });
+        tokio::time::timeout_at(deadline.into(), tracked).await
+    } else {
+        tokio::time::timeout_at(deadline.into(), rx).await
+    };
+    let mut done = (a, reply, Instant::now(), trace);
+    // The child returns Ready on this poll. There is no yield after this point.
+    if let Some(t) = done.3.as_mut().filter(|t| t.sampled) {
+        t.handoff.ready = Some(Instant::now());
+    }
+    done
+}
+
+// Mark the actual JoinSet removal before bookkeeping or ordered-item checks.
+fn collected(
+    mut done: Result<AttemptResult, tokio::task::JoinError>,
+    branch: &'static str,
+) -> Result<AttemptResult, tokio::task::JoinError> {
+    if let Ok((_, _, _, Some(t))) = &mut done
+        && t.sampled
+    {
+        t.handoff.taken = Some(Instant::now());
+        t.handoff.branch = Some(branch);
+    }
+    done
+}
+
 impl Dispatch {
     fn scope(&self) -> observe::Scope {
         observe::Scope {
@@ -688,7 +737,20 @@ impl Dispatch {
             self.cluster.updates.send_replace(());
             return Ok(());
         }
-        if n.tx.send((a.req_id, WsMessage::Binary(frame))).is_err() {
+        let sampled = trace.as_ref().is_some_and(|t| t.sampled);
+        if let Some(t) = trace.as_deref_mut().filter(|t| t.sampled) {
+            t.handoff.submit = Some(Instant::now());
+        }
+        if n.tx
+            .send((
+                FrameTag {
+                    id: a.req_id,
+                    sampled,
+                },
+                WsMessage::Binary(frame),
+            ))
+            .is_err()
+        {
             nodes.remove(&a.worker);
             self.cluster.changed();
             return Ok(());
@@ -1229,6 +1291,7 @@ impl Dispatch {
             ResourceWaitTracker::new(cluster.clone(), state.task, format!("{:?}:0", input.kind()));
         loop {
             while let Some(done) = tasks.try_join_next() {
+                let done = collected(done, "try");
                 self.complete(
                     done.map_err(std::io::Error::other)?,
                     &input,
@@ -1349,10 +1412,7 @@ impl Dispatch {
                     let deadline = a.deadline;
                     #[cfg(test)]
                     let deadline = self.timeout.take().map_or(deadline, |d| Instant::now() + d);
-                    tasks.spawn(async move {
-                        let reply = tokio::time::timeout_at(deadline.into(), rx).await;
-                        (a, reply, Instant::now(), trace)
-                    });
+                    tasks.spawn(receive_attempt(a, rx, deadline, trace));
                     tokio::task::yield_now().await;
                     continue;
                 }
@@ -1371,7 +1431,11 @@ impl Dispatch {
                 }
             };
             tokio::select! {
-                Some(done)=tasks.join_next()=>{woke();self.complete(done.map_err(std::io::Error::other)?,&input,&mut output,&mut accounting,&mut wait_tracker)?},
+                Some(done) = tasks.join_next() => {
+                    let done = collected(done, "select");
+                    woke();
+                    self.complete(done.map_err(std::io::Error::other)?, &input, &mut output, &mut accounting, &mut wait_tracker)?;
+                },
                 _=updates.changed()=>woke(),
                 _=tokio::time::sleep(Duration::from_millis(100)),if pending=>woke(),
             }
@@ -1461,7 +1525,7 @@ impl Dispatch {
                 }
             }
             while let Some(done) = tasks.try_join_next() {
-                let done = done.map_err(std::io::Error::other)?;
+                let done = collected(done, "ordered_try").map_err(std::io::Error::other)?;
                 let idx = done.0.chunk.range.start;
                 let attempt_id = done.0.attempt_id;
                 let is_fatal_cancel = matches!(
@@ -1665,10 +1729,7 @@ impl Dispatch {
                     let deadline = a.deadline;
                     #[cfg(test)]
                     let deadline = self.timeout.take().map_or(deadline, |d| Instant::now() + d);
-                    tasks.spawn(async move {
-                        let reply = tokio::time::timeout_at(deadline.into(), rx).await;
-                        (a, reply, Instant::now(), trace)
-                    });
+                    tasks.spawn(receive_attempt(a, rx, deadline, trace));
                     tokio::task::yield_now().await;
                     continue;
                 }
@@ -1724,6 +1785,7 @@ impl Dispatch {
                     }
                 }
                 Some(done) = tasks.join_next() => {
+                    let done = collected(done, "ordered_select");
                     woke();
                     let done = done.map_err(std::io::Error::other)?;
                     let idx = done.0.chunk.range.start;
@@ -1887,7 +1949,11 @@ impl ClusterComputeBackend {
             let Some(n) = nodes
                 .get_mut(&id)
                 .filter(|n| pinned_worker.is_none() || n.usable(cluster.local_enabled()))
-                .filter(|n| n.control.send((0, WsMessage::Binary(frame))).is_ok())
+                .filter(|n| {
+                    n.control
+                        .send((FrameTag::control(0), WsMessage::Binary(frame)))
+                        .is_ok()
+                })
             else {
                 if pinned_worker.is_some() {
                     return Err(ProtoError::Storage(format!(
@@ -1899,6 +1965,7 @@ impl ClusterComputeBackend {
             n.pending.insert(
                 req_id,
                 Pending {
+                    sampled: false,
                     workload: self.dispatch.workload,
                     progress_tx: None,
                     reply,

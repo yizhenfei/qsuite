@@ -158,7 +158,7 @@ fn assert_same(chunk: &LogicalScreenChunk, expected: CurateScreenOutput) {
     assert!(chunk.matches.iter().map(bits).eq(matches.iter().map(bits)));
 }
 
-type Rx = mpsc::UnboundedReceiver<(u64, WsMessage)>;
+type Rx = mpsc::UnboundedReceiver<Outbound>;
 async fn receive(rx: &mut Rx) -> (u64, CurateScreenBatch) {
     let Some((_, WsMessage::Binary(bytes))) =
         timeout(Duration::from_secs(5), rx.recv()).await.unwrap()

@@ -80,7 +80,21 @@ pub(crate) enum WorkloadId {
     StrategyCompile(u64),
 }
 
+// Local queue metadata only. Never encoded in the WebSocket frame.
+type Outbound = (FrameTag, WsMessage);
+struct FrameTag {
+    id: u64,
+    sampled: bool,
+}
+
+impl FrameTag {
+    fn control(id: u64) -> Self {
+        Self { id, sampled: false }
+    }
+}
+
 struct Pending {
+    sampled: bool,
     load: Option<Load>,
     progress_tx: Option<mpsc::UnboundedSender<KernelProgress>>,
     workload: WorkloadId,
@@ -95,14 +109,14 @@ struct Node {
     drain_requested: bool,
     drain_flushed_at: Option<std::time::Instant>,
     drain_acknowledged: bool,
-    control: mpsc::UnboundedSender<(u64, WsMessage)>,
+    control: mpsc::UnboundedSender<Outbound>,
     hello: WorkerHello,
     peer: SocketAddr,
     connected_at: DateTime<Utc>,
     state: WorkerState,
     telemetry: WorkerTelemetry,
     pending: HashMap<u64, Pending>,
-    tx: mpsc::UnboundedSender<(u64, WsMessage)>,
+    tx: mpsc::UnboundedSender<Outbound>,
 }
 impl Node {
     fn send(&self, msg: MasterToWorker) {
@@ -110,7 +124,9 @@ impl Node {
     }
     fn send_tagged(&self, tag: u64, msg: MasterToWorker) {
         if let Ok(frame) = encode_frame(&msg, &[]) {
-            let _ = self.control.send((tag, WsMessage::Binary(frame)));
+            let _ = self
+                .control
+                .send((FrameTag::control(tag), WsMessage::Binary(frame)));
         }
     }
     fn drain(&mut self, grace_secs: u64) {

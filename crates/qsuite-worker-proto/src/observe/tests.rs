@@ -12,10 +12,15 @@ fn stalled_disconnected_and_failed_writers_drop_diagnostics() {
     drop(rx);
     enqueue(&tx, json!(3));
     assert!(DROPPED.load(Relaxed) >= before + 2);
+    let mut scratch = Vec::new();
     let mut buf = [0u8; 1];
-    assert!(!write_row(&mut buf.as_mut_slice(), &json!({"long":true})));
+    assert!(!write_row(
+        &mut buf.as_mut_slice(),
+        &mut scratch,
+        &json!({"long":true})
+    ));
     let mut bytes = Vec::new();
-    assert!(write_row(&mut bytes, &json!(1)));
+    assert!(write_row(&mut bytes, &mut scratch, &json!(1)));
     assert_eq!(bytes, b"1\n");
 }
 

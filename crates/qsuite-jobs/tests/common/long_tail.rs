@@ -2,6 +2,58 @@ use super::*;
 use qsuite_storage::tasks::TaskStatus;
 use serde_json::Value;
 
+// Receive and join are distinct handoffs. Check the real transport by key,
+// without ordering the receiver against the sender's return from send().
+fn verify_handoffs(attempt: &Value, wire: &[&Value]) {
+    let wire_for = |status: &str| {
+        let rows: Vec<_> = wire
+            .iter()
+            .filter(|row| row["key"] == attempt["key"] && row["status"] == status)
+            .collect();
+        assert_eq!(rows.len(), 1);
+        *rows[0]
+    };
+    let written = wire_for("written");
+    let delivered = wire_for("delivered");
+    let a = &attempt["handoff"];
+    let w = &written["handoff"];
+    let d = &delivered["handoff"];
+    let ordered = |values: &[&Value]| {
+        assert!(
+            values.iter().map(|v| v.as_u64().unwrap()).is_sorted(),
+            "{values:?}"
+        );
+    };
+    ordered(&[
+        &attempt["encoded_us"],
+        &a["submit_us"],
+        &w["dequeued_us"],
+        &w["locked_us"],
+        &w["checked_us"],
+        &written["start_us"],
+    ]);
+    ordered(&[&a["submit_us"], &attempt["enqueued_us"], &w["locked_us"]]);
+    ordered(&[&delivered["decoded_us"], &d["send_us"], &d["sent_us"]]);
+    ordered(&[
+        &d["send_us"],
+        &a["received_us"],
+        &attempt["resumed_us"],
+        &a["ready_us"],
+        &a["taken_us"],
+        &attempt["joined_us"],
+    ]);
+    ordered(&[&attempt["enqueued_us"], &a["poll_us"], &a["received_us"]]);
+    if !a["last_pending_us"].is_null() {
+        ordered(&[&a["last_pending_us"], &a["poll_us"]]);
+    }
+    let branch = a["branch"].as_str().unwrap();
+    if attempt["request"]["kind"] == "RankCorrelation" {
+        assert!(matches!(branch, "ordered_try" | "ordered_select"));
+    } else if attempt["request"]["kind"] == "EvalSingleFactor" {
+        assert!(matches!(branch, "try" | "select"));
+    }
+}
+
 // A fresh process gives the controller and its real child the same opt-in
 // settings without mutating environment variables in a multithreaded test.
 #[tokio::test]
@@ -131,6 +183,10 @@ async fn local_round_trip() {
         }
     }
     let attempts = records("attempt");
+    let wire = records("wire");
+    for a in attempts.iter().filter(|a| a["disposition"] == "inserted") {
+        verify_handoffs(a, &wire);
+    }
     let workers = records("worker");
     let train = workers
         .iter()

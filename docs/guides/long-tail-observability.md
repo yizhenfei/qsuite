@@ -41,7 +41,7 @@ jq -Rc 'fromjson? | select(.qsuite_tail == 1)' target/tail.stderr >target/tail.j
 
 测试 `long_tail::local_round_trip` 另起隔离进程设置开关，验证本机单评和滚动的端到端关联。单独采集时可在该测试的命令前加 `QSUITE_TEST_TAIL_CHILD=1`，将子进程 stderr 直接留给采集端。
 
-每进程有一个 256 行队列。生产者只尝试入队，独立线程写 JSON Lines。队满、写入失败、消费端已关闭均丢弃诊断。进程退出不等待排空，任务截断、进程终止与丢行可能没有结束记录。节点每分钟最多入选 60 次，普通动作至多使用前 48 个名额。汇总数字是消费时读取的进程累计快照，`eligible` 为候选请求、`sampled` 为抽中请求、`emitted` 为此前已写行数、`dropped` 包括限额及队列或写入丢弃。其中 rate_dropped 是限额丢失子集，预热也消耗普通配额。按 process 取各计数最大可见值，不跨进程相减。已解析记录数与 emitted 最大值加一核对。sampled/eligible 为请求抽样比例，rate_dropped/sampled 为节点限额损失。消费时的快照并非原子，最后一次写出后发生的丢失仍然未知。即便正常退出也不保证尾部写出。按动作核对可配对请求数和控制端已发抽中请求数，单列缺失，不拿事件行数减请求数。
+每进程有一个 256 行队列。生产者只尝试入队，stage 和 span 直接传递定长字段。独立线程复用缓冲区逐行序列化并写 JSON Lines，不等凑批。队满、写入失败、消费端已关闭均丢弃诊断。进程退出不等待排空，任务截断、进程终止与丢行可能没有结束记录。节点每分钟最多入选 60 次，普通动作至多使用前 48 个名额。汇总数字是消费时读取的进程累计快照，`eligible` 为候选请求、`sampled` 为抽中请求、`emitted` 为此前已写行数、`dropped` 包括限额及队列或写入丢弃。其中 rate_dropped 是限额丢失子集，预热也消耗普通配额。按 process 取各计数最大可见值，不跨进程相减。已解析记录数与 emitted 最大值加一核对。sampled/eligible 为请求抽样比例，rate_dropped/sampled 为节点限额损失。消费时的快照并非原子，最后一次写出后发生的丢失仍然未知。即便正常退出也不保证尾部写出。按动作核对可配对请求数和控制端已发抽中请求数，单列缺失，不拿事件行数减请求数。
 
 ## 关联与时钟
 
@@ -60,11 +60,23 @@ jq -Rc 'fromjson? | select(.qsuite_tail == 1)' target/tail.stderr >target/tail.j
 
 单评和回测创建成功时，`submit` 以 task_id 关联同进程首次认领。start_us 为提交入口，blocking_enter_us 为回测阻塞线程实际进入，tx_start_us 和 commit_us 包围创建事务。批量创建的多个任务共享同一段耗时。样本外批量评测仅记录创建事务。进程内排队以创建提交至首次认领提交为界，含认领事务，claim.start_us 标记该次认领调用，claim.commit_us 取认领事务返回点，claim.at_us 在控制信号注册并释放认领锁后采集。重启、重复认领、时间倒序或缺提交时不推算单调排队时长。
 
-嵌入 JobManager 的离线驱动可用同一进程的 `qsuite_worker_proto::observe::now()` 在提交前和终态读回后各取一次偏移。驱动提交前到 submit.start_us、finish 返回点到驱动读回属驱动边界开销。控制端任务窗从 claim.commit_us 到 finish.at_us，回测保存成功的 backtest_commit 与 finish 之间仍有任务收尾。主口径为单次请求从 attempt.grant_us 至该 attempt 事件的 data.at_us。grant_us 取调度器在授权后、登记 pending 前的时点，allocated_us 为调用方恢复。接着分别看 cleared_us、rtt_start_us、encoded_us、enqueued_us、wire 写入与读回、resumed_us、joined_us、accept_us、validated_us、settle_return_us 和 inserted_us。RTT 是其中 rtt_start_us 到 resumed_us，不作为内部缺测段的替代值。settle_return_us 包括等待调度锁和结算，inserted_us 在插入成功并放锁后，之后至 attempt 记录是进度与记账收尾。batch.scan_us 可早于本批 call_us。写线程可能先于 enqueued_us 开始，接收方也可能先于 delivered 返回恢复。重叠区间取并集，缺失或倒序的等待段不补零。迟到回包不参与成功样本。以各自单调边界求交并，微秒取整可能相差 1 微秒。独立驱动进程只能用自己的本地耗时核对，不能直接拼接各自偏移。
+嵌入 JobManager 的离线驱动可用同一进程的 `qsuite_worker_proto::observe::now()` 在提交前和终态读回后各取一次偏移。驱动提交前到 submit.start_us、finish 返回点到驱动读回属驱动边界开销。控制端任务窗从 claim.commit_us 到 finish.at_us，回测保存成功的 backtest_commit 与 finish 之间仍有任务收尾。主口径为单次请求从 attempt.grant_us 至该 attempt 事件的 data.at_us。grant_us 取调度器在授权后、登记 pending 前的时点，allocated_us 为调用方恢复。接着分别看 cleared_us、rtt_start_us、encoded_us、enqueued_us、wire 写入与读回、resumed_us、joined_us、accept_us、validated_us、settle_return_us 和 inserted_us。RTT 是其中 rtt_start_us 到 resumed_us，不作为内部缺测段的替代值。settle_return_us 包括等待调度锁和结算，inserted_us 在插入成功并放锁后，之后至 attempt 记录是进度与记账收尾。batch.scan_us 可早于本批 call_us。写方可能先于 enqueued_us 收到消息，核对 pending 需重新取得节点锁，因此实际起写晚于或等于 enqueued_us。接收方可能先于 delivered 记录恢复。重叠区间取并集，缺失或倒序的等待段不补零。迟到回包不参与成功样本。以各自单调边界求交并，微秒取整可能相差 1 微秒。独立驱动进程只能用自己的本地耗时核对，不能直接拼接各自偏移。
 
 单评和回测的 runtime 记录运行时切入 start_us、进入后 entered_us 和异步体首轮执行 at_us。affinity 从 compute_us 到亲和选择完成，回测内含 lock_us 到 locked_us 的节点锁等待。batch.ready 是首轮就绪检查及等待状态更新，locking_us 到 call_us 包含取得调度器和节点双锁。attempt.decision_us 是实际获批轮取得双锁后的时点，可能晚于首次 call_us。post_accept 是验收返回后的进度与本次记账调用。batch.collect 是非流式末轮取出连续结果及核对剩余任务的起止。
 
 请求归因可取清等待、刷账、编码、入队、写帧、解码、交付、验收、结算、插入和进度记账的实际区间。写完到收帧仅作 RPC 在途区间单列，内含链路、排队和执行，不能作为节点耗时。分别报告不含和包含在途区间的剩余时间。授权到分配返回、入队返回到写帧开始、交付返回到接收方恢复、异步任务恢复到 join 等交接差值单列，禁止用相邻时间点、RTT 或总时长补齐未解释区间。
+
+### 控制端交接
+
+抽中的请求在原有 attempt、wire 事件的 `fields.handoff` 中携带以下时间点。按同一进程、会话、请求及上述完整身份检查，要求 written 与 delivered 各一条、节点回包成功、验收和唯一插入有效。失败、取消、未采样和旧日志可能没有这些边界。缺点单列，不能计入完整链。
+
+|交接|同一请求的起止与核验|
+|---|---|
+|发送通道|attempt.submit_us（handoff 内）在发送调用前，written.dequeued_us 在 writer 取走消息时。与编码后的入队调用有重叠。written.locked_us 为取得节点锁，checked_us 为核验 pending 并放锁后。单列收件到取锁、取锁到检查结束，要求 enqueued_us ≤ locked_us ≤ checked_us ≤ 起写。|
+|回包通道|delivered.send_us、sent_us 包围 oneshot 发送。attempt.poll_us、received_us 包围实际读到回包的那次轮询。last_pending_us 为最近一次未就绪轮询结束，可为空。发送开始到读到回包是交接历时，要求 send_us ≤ received_us。轮询可先于发送开始，sent_us 可晚于 received_us。|
+|结果收取|子任务在返回结果前记 ready_us，父端成功取出后、处理其他字段前记 taken_us。branch 的 try、select 对应普通和流式的两种取出方式，ordered_try、ordered_select 对应有序流。要求 resumed_us ≤ ready_us ≤ taken_us ≤ joined_us。|
+
+按请求保留原区间结果。补充口径只将上述发送到取走、节点检查、回包发送到接收和 ready_us 到 taken_us 的独立区间与原区间取并集，裁到 grant_us 至 attempt.at_us。两种口径均单列在途。交接历时可能包含任务收尾、唤醒、协调方其他工作及背压，无法单独证明 CPU 调度等待。其他请求、批次刷账与外层任务耗时均不能抵扣本次缺口。
 
 ## 请求与提交
 

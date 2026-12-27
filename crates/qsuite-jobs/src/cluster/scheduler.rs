@@ -3039,6 +3039,7 @@ impl WorkerCluster {
         n.pending.insert(
             a.req_id,
             Pending {
+                sampled: false,
                 workload,
                 progress_tx,
                 reply,

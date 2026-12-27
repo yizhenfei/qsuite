@@ -87,7 +87,28 @@ impl Scan {
     }
 }
 
+#[derive(Default)]
+pub(super) struct Handoff {
+    pub submit: Option<Instant>,
+    pub pending: Option<Instant>,
+    pub poll: Option<Instant>,
+    pub received: Option<Instant>,
+    pub ready: Option<Instant>,
+    pub taken: Option<Instant>,
+    pub branch: Option<&'static str>,
+}
+
+impl Handoff {
+    fn fields(&self) -> serde_json::Value {
+        json!({"submit_us":self.submit.and_then(offset),
+            "last_pending_us":self.pending.and_then(offset),"poll_us":self.poll.and_then(offset),
+            "received_us":self.received.and_then(offset),"ready_us":self.ready.and_then(offset),
+            "taken_us":self.taken.and_then(offset),"branch":self.branch})
+    }
+}
+
 pub(super) struct Trace {
+    pub handoff: Handoff,
     pub scan: Arc<Scan>,
     pub key: Key,
     pub identifiable: bool,
@@ -125,6 +146,7 @@ impl Trace {
         let key = Key::new(&a.session_id, a.req_id);
         scan.attempts.fetch_add(1, Relaxed);
         Some(Box::new(Self {
+            handoff: Handoff::default(),
             scan: scan.clone(),
             key,
             identifiable: !a.session_id.is_empty()
@@ -200,7 +222,7 @@ impl Drop for Trace {
         let scope = self.scope();
         event("attempt", || {
             json!({"scope":scope,"key":self.key,"batch_id":self.scan.batch_id,
-            "worker_id":self.worker,"chunk_id":self.chunk,"attempt_id":self.attempt,"range":self.range,
+            "handoff":self.sampled.then(|| self.handoff.fields()),"worker_id":self.worker,"chunk_id":self.chunk,"attempt_id":self.attempt,"range":self.range,
             "decision_us":offset(self.decision),"post_accept":self.post_accept.map(|(a,b)| [offset(a),offset(b)]),
             "request":self.action,"identifiable":self.identifiable,"grant_us":self.granted.and_then(offset),"allocated_us":offset(self.allocated),"cleared_us":self.cleared.and_then(offset),
             "send":if self.enqueued.is_some(){"enqueued"}else{"unsent"},
