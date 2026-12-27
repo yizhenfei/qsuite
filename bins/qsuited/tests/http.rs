@@ -8636,3 +8636,276 @@ async fn factors_http_server_filters_global_study_and_adversarial() {
         .await;
     }
 }
+
+#[tokio::test]
+async fn backtest_export_returns_cn_a_stock_and_futures_realized_pnl_closing_nav() {
+    use qsuite_core::Decimal;
+
+    let (_tmp, manager, router) = fixture(None);
+    curation_market(&manager, 25);
+    let study_id = combine_study(&manager, "pnl_export_study");
+    api(
+        &router,
+        Method::POST,
+        &format!("/api/studies/{study_id}/advance"),
+        None,
+        StatusCode::OK,
+    )
+    .await;
+    let bt_store = manager.backtest_store();
+    let strat = bt_store
+        .create_strategy(&qsuite_backtest_store::CreateStrategyInput {
+            market: "cn_a".into(),
+            name: "mixed_pnl_strat".into(),
+            description: "mixed stock+futures export test".into(),
+            factor_slots: Vec::new(),
+            param_specs: Vec::new(),
+            source_code: "pub struct S;".into(),
+        })
+        .unwrap();
+    let build = bt_store
+        .record_strategy_build_success(
+            strat.strategy.id,
+            &qsuite_backtest_store::RecordBuildSuccessInput {
+                source_sha256: "a".repeat(64),
+                meta_name: "mixed_pnl_strat".into(),
+                meta_version: "1.0.0".into(),
+                meta_description: String::new(),
+                factor_slots: Vec::new(),
+                param_specs: Vec::new(),
+                compile_duration_ms: 1,
+                source_code: "pub struct S;".into(),
+                compiler_output: String::new(),
+                diagnostics: Vec::new(),
+            },
+        )
+        .unwrap();
+    let task = bt_store
+        .create_backtest_task(
+            study_id,
+            2,
+            None,
+            strat.strategy.id,
+            build.id,
+            &qsuite_backtest_store::BacktestTaskRequest::default(),
+        )
+        .unwrap();
+    // Claim synthetic task as running before completing so background dispatch cannot race under llvm-cov.
+    manager
+        .db_pool()
+        .write_tx(|tx| -> Result<(), qsuite_jobs::JobsError> {
+            tx.execute(
+                "UPDATE tasks SET status='running' WHERE task_id = ?1 AND status='queued'",
+                params![task.id],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    let d0: qsuite_core::TradeDate = "2024-03-04".parse().unwrap();
+    let d1: qsuite_core::TradeDate = "2024-03-05".parse().unwrap();
+    let dec = |s: &str| s.parse::<Decimal>().unwrap();
+    let trades = vec![
+        qsuite_backtest_types::StoredTradeInput {
+            order_id: 1,
+            trade_date: d0,
+            security_id: "600000.SH".into(),
+            side: "Buy".into(),
+            qty: dec("1000"),
+            price: dec("10.0000"),
+            amount: dec("10000.0000"),
+            commission: dec("5.0000"),
+            stamp_duty: Decimal::ZERO,
+            transfer_fee: dec("0.1000"),
+            slippage_cost: Decimal::ZERO,
+            liquidity_role: "taker".into(),
+            realized_pnl: None,
+        },
+        qsuite_backtest_types::StoredTradeInput {
+            order_id: 2,
+            trade_date: d0,
+            security_id: "IF2406.CCFX".into(),
+            side: "Sell".into(),
+            qty: dec("1"),
+            price: dec("3500.0000"),
+            amount: dec("1050000.0000"),
+            commission: dec("24.1500"),
+            stamp_duty: Decimal::ZERO,
+            transfer_fee: Decimal::ZERO,
+            slippage_cost: Decimal::ZERO,
+            liquidity_role: "taker".into(),
+            realized_pnl: None,
+        },
+        qsuite_backtest_types::StoredTradeInput {
+            order_id: 3,
+            trade_date: d1,
+            security_id: "600000.SH".into(),
+            side: "Sell".into(),
+            qty: dec("1000"),
+            price: dec("10.5000"),
+            amount: dec("10500.0000"),
+            commission: dec("5.0000"),
+            stamp_duty: dec("5.2500"),
+            transfer_fee: dec("0.1050"),
+            slippage_cost: Decimal::ZERO,
+            liquidity_role: "taker".into(),
+            realized_pnl: Some(dec("484.5450")),
+        },
+        qsuite_backtest_types::StoredTradeInput {
+            order_id: 4,
+            trade_date: d1,
+            security_id: "IF2406.CCFX".into(),
+            side: "Buy".into(),
+            qty: dec("1"),
+            price: dec("3480.0000"),
+            amount: dec("1044000.0000"),
+            commission: dec("24.0120"),
+            stamp_duty: Decimal::ZERO,
+            transfer_fee: Decimal::ZERO,
+            slippage_cost: Decimal::ZERO,
+            liquidity_role: "taker".into(),
+            realized_pnl: Some(dec("5951.8380")),
+        },
+        qsuite_backtest_types::StoredTradeInput {
+            order_id: 5,
+            trade_date: d1,
+            security_id: "510300.SH".into(),
+            side: "Sell".into(),
+            qty: dec("100"),
+            price: dec("4.0000"),
+            amount: dec("400.0000"),
+            commission: Decimal::ZERO,
+            stamp_duty: Decimal::ZERO,
+            transfer_fee: Decimal::ZERO,
+            slippage_cost: Decimal::ZERO,
+            liquidity_role: "taker".into(),
+            realized_pnl: Some(dec("0.0000")),
+        },
+        qsuite_backtest_types::StoredTradeInput {
+            order_id: 6,
+            trade_date: d1,
+            security_id: "600001.SH".into(),
+            side: "Sell".into(),
+            qty: dec("500"),
+            price: dec("9.4000"),
+            amount: dec("4700.0000"),
+            commission: dec("5.0000"),
+            stamp_duty: dec("2.3500"),
+            transfer_fee: dec("0.0470"),
+            slippage_cost: Decimal::ZERO,
+            liquidity_role: "taker".into(),
+            realized_pnl: Some(dec("-311.8473")),
+        },
+    ];
+    let initial_cash = dec("1000000.0000");
+    let final_equity = dec("1006124.5357");
+    let run = qsuite_backtest_types::BacktestRunInput {
+        market: "cn_a".into(),
+        bar_interval: "1d".into(),
+        quote_currency: "CNY".into(),
+        max_leverage: Decimal::ONE,
+        total_funding_pnl: Decimal::ZERO,
+        liquidation_count: 0,
+        strategy_name: "mixed_pnl_strat".into(),
+        strategy_version: "1.0.0".into(),
+        strategy_description: String::new(),
+        start_date: d0,
+        end_date: d1,
+        data_latest_date: d1,
+        benchmark: None,
+        initial_cash,
+        config_json: json!({}),
+        params: Default::default(),
+        metrics: qsuite_backtest_types::BacktestMetrics {
+            trading_days: 2,
+            start_date: d0,
+            end_date: d1,
+            initial_cash,
+            final_equity,
+            total_return: Some(0.0061245357),
+            cagr: None,
+            benchmark_total_return: None,
+            benchmark_annualized_return: None,
+            excess_return: None,
+            annualized_excess_return: None,
+            volatility: None,
+            sharpe: None,
+            sortino: None,
+            max_drawdown: 0.0,
+            max_drawdown_peak_date: None,
+            max_drawdown_trough_date: None,
+            max_drawdown_recovery_date: None,
+            max_drawdown_days: 0,
+            calmar: None,
+            information_ratio: None,
+            daily_win_rate: None,
+            total_fills: 6,
+            closed_trades: 4,
+            trade_win_rate: None,
+            profit_loss_ratio: None,
+            avg_daily_turnover: None,
+            turnover: None,
+            utilization: None,
+            min_utilization: None,
+            utilization_error: None,
+            capacity_wan: None,
+            cost_ratio: None,
+            trades_per_year: None,
+            total_commission: dec("63.1620"),
+            total_stamp_duty: dec("7.6000"),
+            total_dividend_tax: Decimal::ZERO,
+            total_transfer_fee: dec("0.2520"),
+            total_slippage_cost: Decimal::ZERO,
+            reject_stats: Default::default(),
+            notices: Vec::new(),
+            yearly: Vec::new(),
+        },
+        equity_curve: Vec::new(),
+        trades,
+        timing: None,
+        holdings_attribution: None,
+    };
+    let summary = bt_store
+        .save_and_complete_backtest_task(task.id, "p_mixed", run)
+        .unwrap();
+
+    // HTTP export endpoint returns null on opens, exact signed decimal strings on closes, closing Δ NAV.
+    let export = get(
+        &router,
+        &format!("/api/studies/{study_id}/backtests/{}/export", summary.id),
+    )
+    .await;
+    let exported = export["trades"].as_array().unwrap();
+    assert_eq!(exported.len(), 6);
+    assert!(exported[0]["realized_pnl"].is_null());
+    assert!(exported[1]["realized_pnl"].is_null());
+    assert_eq!(exported[2]["realized_pnl"], "484.5450");
+    assert_eq!(exported[3]["realized_pnl"], "5951.8380");
+    assert_eq!(exported[4]["realized_pnl"], "0.0000");
+    assert_eq!(exported[5]["realized_pnl"], "-311.8473");
+    let sum_realized: Decimal = exported
+        .iter()
+        .filter_map(|t| t["realized_pnl"].as_str())
+        .map(dec)
+        .sum();
+    assert_eq!(sum_realized, final_equity - initial_cash);
+
+    // BacktestStore::export_run writes matching 13-column trades.csv including negative fractional PnL.
+    let out_dir = tempfile::tempdir().unwrap();
+    let export_dir = out_dir.path().join("csv");
+    bt_store
+        .export_run(&summary.id.to_string(), &export_dir)
+        .unwrap();
+    let csv = fs::read_to_string(export_dir.join("trades.csv")).unwrap();
+    let lines: Vec<&str> = csv.lines().collect();
+    assert_eq!(
+        lines[0],
+        "order_id,trade_date,symbol,side,qty,price,amount,commission,stamp_duty,transfer_fee,slippage_cost,liquidity_role,realized_pnl"
+    );
+    assert!(lines[1].ends_with(",taker,"));
+    assert!(lines[2].ends_with(",taker,"));
+    assert!(lines[3].ends_with(",taker,484.5450"));
+    assert!(lines[4].ends_with(",taker,5951.8380"));
+    assert!(lines[5].ends_with(",taker,0.0000"));
+    assert!(lines[6].ends_with(",taker,-311.8473"));
+}

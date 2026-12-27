@@ -143,7 +143,7 @@ pub fn export_report_dir(result: &BacktestResult, dir: &Path) -> Result<(), Back
     write_csv(
         dir,
         "trades.csv",
-        "order_id,trade_date,symbol,side,qty,price,amount,commission,stamp_duty,transfer_fee,slippage_cost",
+        "order_id,trade_date,symbol,side,qty,price,amount,commission,stamp_duty,transfer_fee,slippage_cost,realized_pnl",
         result.fills.iter().map(|row| {
             [
                 row.order_id.to_string(),
@@ -157,6 +157,7 @@ pub fn export_report_dir(result: &BacktestResult, dir: &Path) -> Result<(), Back
                 fixed(row.stamp_duty),
                 fixed(row.transfer_fee),
                 fixed(row.slippage_cost),
+                row.realized_pnl.map_or_else(String::new, fixed),
             ]
         }),
     )?;
@@ -386,7 +387,7 @@ impl From<&BacktestResult> for BacktestRunInput {
                     transfer_fee: trade.transfer_fee,
                     slippage_cost: trade.slippage_cost,
                     liquidity_role: "taker".into(),
-                    realized_pnl: None,
+                    realized_pnl: trade.realized_pnl,
                 })
                 .collect(),
             timing: None,

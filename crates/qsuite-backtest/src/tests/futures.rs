@@ -2217,4 +2217,796 @@ fn future_product_overrides_custom_per_lot_and_cross_mode_by_notional() {
     // 100 * 10,000 * 0.04 = 40,000 margin; 1,000,000 * 0.00001 = 10 CNY fee.
     assert_eq!(res.equity_curve[0].margin_used, d("40000.0000"));
     assert_eq!(res.fills[0].commission, d("10.0000"));
+    assert_eq!(res.fills[0].realized_pnl, None);
+}
+
+#[test]
+fn futures_realized_pnl_closes_nav_for_long_short_scale_in_partial_close_and_reversal() {
+    use qsuite_backtest_types::BacktestRunInput;
+
+    let d0 = day("2024-03-04");
+    let d1 = day("2024-03-05");
+    let d2 = day("2024-03-06");
+    let d3 = day("2024-03-07");
+    let d4 = day("2024-03-08");
+    let dates = [d0, d1, d2, d3, d4];
+    let mut contracts = [
+        if_contract("IF2406.CCFX", "2023-10-23", "2024-06-21"), // multiplier = 300
+        if_contract("IC2406.CCFX", "2023-10-23", "2024-06-21"), // multiplier = 200
+    ];
+    contracts.sort_by_key(|c| c.contract_id);
+    let mut day_bars = vec![
+        // IC (mult=200): short 1@5200 -> add short 2@5170 -> close 1@5140 -> close 2@5110
+        fbar(
+            "IC2406.CCFX",
+            d0,
+            "5210",
+            "5200",
+            "5185",
+            "5190",
+            ("4689", "5731"),
+        ),
+        fbar(
+            "IC2406.CCFX",
+            d1,
+            "5190",
+            "5170",
+            "5160",
+            "5162",
+            ("4671", "5709"),
+        ),
+        fbar(
+            "IC2406.CCFX",
+            d2,
+            "5162",
+            "5140",
+            "5130",
+            "5135",
+            ("4646", "5678"),
+        ),
+        fbar(
+            "IC2406.CCFX",
+            d3,
+            "5135",
+            "5110",
+            "5120",
+            "5118",
+            ("4622", "5648"),
+        ),
+        fbar(
+            "IC2406.CCFX",
+            d4,
+            "5118",
+            "5110",
+            "5110",
+            "5110",
+            ("4606", "5630"),
+        ),
+        // IF (mult=300): long scale-in 1@3500 + 2@3530 -> partial close 1@3560 -> reverse (close 2@3540 + open short 1@3540) -> close short 1@3510
+        fbar(
+            "IF2406.CCFX",
+            d0,
+            "3490",
+            "3500",
+            "3520",
+            "3515",
+            ("3141", "3839"),
+        ),
+        fbar(
+            "IF2406.CCFX",
+            d1,
+            "3515",
+            "3530",
+            "3545",
+            "3542",
+            ("3164", "3866"),
+        ),
+        fbar(
+            "IF2406.CCFX",
+            d2,
+            "3542",
+            "3560",
+            "3555",
+            "3550",
+            ("3188", "3896"),
+        ),
+        fbar(
+            "IF2406.CCFX",
+            d3,
+            "3550",
+            "3540",
+            "3525",
+            "3528",
+            ("3195", "3905"),
+        ),
+        fbar(
+            "IF2406.CCFX",
+            d4,
+            "3528",
+            "3510",
+            "3505",
+            "3508",
+            ("3175", "3880"),
+        ),
+    ];
+    day_bars.sort_by_key(|b| (b.trade_date, b.contract_id));
+    let mut bars = BTreeMap::new();
+    bars.insert(2024, day_bars);
+    let (_dir, store, _) = futures_store(&dates, &contracts, &bars, &[]);
+
+    #[derive(Default)]
+    struct MultiFutStrat {
+        fill_views: Vec<(Symbol, Side, Money)>,
+    }
+    impl Strategy for MultiFutStrat {
+        type Params = qsuite_strategy_sdk::NoParams;
+        fn metadata(&self) -> StrategyMeta {
+            StrategyMeta {
+                name: "multi_fut_pnl".into(),
+                version: "1.0.0".into(),
+                description: "long+short futures realized_pnl exact NAV closure".into(),
+            }
+        }
+        fn on_before_trading(&mut self, ctx: &mut BeforeTradingContext<'_>) -> StrategyResult<()> {
+            let if_sym = Symbol::from_str("IF2406.CCFX");
+            let ic_sym = Symbol::from_str("IC2406.CCFX");
+            match ctx.trade_day_index() {
+                0 => {
+                    ctx.submit_order_in(
+                        0,
+                        &OrderRequest::future_open(
+                            if_sym,
+                            PositionSide::Long,
+                            1,
+                            OrderType::Market,
+                        ),
+                    )?;
+                    ctx.submit_order_in(
+                        0,
+                        &OrderRequest::future_open(
+                            ic_sym,
+                            PositionSide::Short,
+                            1,
+                            OrderType::Market,
+                        ),
+                    )?;
+                }
+                1 => {
+                    ctx.submit_order_in(
+                        0,
+                        &OrderRequest::future_open(
+                            if_sym,
+                            PositionSide::Long,
+                            2,
+                            OrderType::Market,
+                        ),
+                    )?;
+                    ctx.submit_order_in(
+                        0,
+                        &OrderRequest::future_open(
+                            ic_sym,
+                            PositionSide::Short,
+                            2,
+                            OrderType::Market,
+                        ),
+                    )?;
+                }
+                2 => {
+                    // Partial close 1 of 3 lots (tests fractional 1/3 pro-rata amortization).
+                    ctx.submit_order_in(
+                        0,
+                        &OrderRequest::future_close(
+                            if_sym,
+                            PositionSide::Long,
+                            1,
+                            OrderType::Market,
+                        ),
+                    )?;
+                    ctx.submit_order_in(
+                        0,
+                        &OrderRequest::future_close(
+                            ic_sym,
+                            PositionSide::Short,
+                            1,
+                            OrderType::Market,
+                        ),
+                    )?;
+                }
+                3 => {
+                    // Two-leg reversal on IF: close remaining 2 Long, open 1 Short on the same day.
+                    ctx.submit_order_in(
+                        0,
+                        &OrderRequest::future_close(
+                            if_sym,
+                            PositionSide::Long,
+                            2,
+                            OrderType::Market,
+                        ),
+                    )?;
+                    ctx.submit_order_in(
+                        0,
+                        &OrderRequest::future_open(
+                            if_sym,
+                            PositionSide::Short,
+                            1,
+                            OrderType::Market,
+                        ),
+                    )?;
+                    // Close remaining 2 Short IC.
+                    ctx.submit_order_in(
+                        0,
+                        &OrderRequest::future_close(
+                            ic_sym,
+                            PositionSide::Short,
+                            2,
+                            OrderType::Market,
+                        ),
+                    )?;
+                }
+                4 => {
+                    // Close Short IF.
+                    ctx.submit_order_in(
+                        0,
+                        &OrderRequest::future_close(
+                            if_sym,
+                            PositionSide::Short,
+                            1,
+                            OrderType::Market,
+                        ),
+                    )?;
+                }
+                _ => {}
+            }
+            Ok(())
+        }
+        fn on_bar_close(&mut self, ctx: &mut BarCloseContext<'_>) -> StrategyResult<()> {
+            for f in ctx.today_fills() {
+                self.fill_views.push((f.symbol, f.side, f.realized_pnl));
+            }
+            Ok(())
+        }
+    }
+
+    let mut cfg = BacktestConfig::new(d0, d4);
+    cfg.benchmark = None;
+    cfg.initial_cash = d("5000000");
+    cfg.future_slippage_ticks = 1;
+    cfg.subportfolios = vec![SubPortfolioConfig {
+        kind: SubPortfolioKind::IndexFutures,
+        initial_cash: d("5000000"),
+    }];
+    let mut strat = MultiFutStrat::default();
+    let res = BacktestEngine::run_with_log_writer::<_, Vec<u8>>(
+        &store,
+        cfg,
+        &mut strat,
+        &BTreeMap::new(),
+        None,
+    )
+    .unwrap();
+
+    assert_eq!(res.fills.len(), 10);
+    assert_eq!(strat.fill_views.len(), 10);
+    assert_eq!(res.equity_curve[4].margin_used, Decimal::ZERO);
+
+    // Verify open fills have None & Money::NONE, close fills have Some(...) matching FillView.
+    let mut open_count = 0usize;
+    let mut close_count = 0usize;
+    for (fill, &(_, _, view_pnl)) in res.fills.iter().zip(&strat.fill_views) {
+        let ord = res
+            .orders
+            .iter()
+            .find(|o| o.order_id == fill.order_id)
+            .unwrap();
+        if ord.position_effect == qsuite_strategy_sdk::PositionEffect::Open {
+            open_count += 1;
+            assert_eq!(fill.realized_pnl, None);
+            assert!(view_pnl.is_none());
+        } else {
+            close_count += 1;
+            let pnl = fill
+                .realized_pnl
+                .expect("future close fill must carry realized_pnl");
+            assert!(!view_pnl.is_none());
+            assert_eq!(Decimal::new(view_pnl.raw(), 4), pnl);
+        }
+    }
+    assert_eq!(open_count, 5);
+    assert_eq!(close_count, 5);
+
+    // Exact分厘 closure: Σ trade.realized_pnl == final_equity - initial_cash (zero drift).
+    let sum_realized: Decimal = res.fills.iter().filter_map(|f| f.realized_pnl).sum();
+    let nav_delta = res.metrics.final_equity - res.config.initial_cash;
+    assert_eq!(sum_realized, nav_delta);
+
+    // BacktestRunInput preserves exact Option<Decimal> values.
+    let wire = BacktestRunInput::from(&res);
+    let wire_sum: Decimal = wire.trades.iter().filter_map(|t| t.realized_pnl).sum();
+    assert_eq!(wire_sum, nav_delta);
+
+    // Breakeven futures close (zero fee, zero slippage, close == open) emits Some(0) != None.
+    let mut zero_cfg = BacktestConfig::new(d0, d1);
+    zero_cfg.benchmark = None;
+    zero_cfg.initial_cash = d("1000000");
+    zero_cfg.future_slippage_ticks = 0;
+    zero_cfg.future_open_commission_rate = Decimal::ZERO;
+    zero_cfg.future_close_yesterday_commission_rate = Decimal::ZERO;
+    zero_cfg.future_close_today_commission_rate = Decimal::ZERO;
+    zero_cfg.subportfolios = vec![SubPortfolioConfig {
+        kind: SubPortfolioKind::IndexFutures,
+        initial_cash: d("1000000"),
+    }];
+    let flat_bars = BTreeMap::from([(
+        2024,
+        vec![
+            fbar(
+                "IF2406.CCFX",
+                d0,
+                "3500",
+                "3500",
+                "3510",
+                "3520",
+                ("3150", "3850"),
+            ),
+            fbar(
+                "IF2406.CCFX",
+                d1,
+                "3520",
+                "3500",
+                "3500",
+                "3500",
+                ("3168", "3872"),
+            ),
+        ],
+    )]);
+    let (_d2, flat_store, _) = futures_store(
+        &[d0, d1],
+        &[if_contract("IF2406.CCFX", "2023-10-23", "2024-06-21")],
+        &flat_bars,
+        &[],
+    );
+    struct FlatClose;
+    impl Strategy for FlatClose {
+        type Params = qsuite_strategy_sdk::NoParams;
+        fn metadata(&self) -> StrategyMeta {
+            StrategyMeta {
+                name: "flat_fut".into(),
+                version: "1".into(),
+                description: "breakeven future close".into(),
+            }
+        }
+        fn on_before_trading(&mut self, ctx: &mut BeforeTradingContext<'_>) -> StrategyResult<()> {
+            let sym = Symbol::from_str("IF2406.CCFX");
+            if ctx.trade_day_index() == 0 {
+                ctx.submit_order_in(
+                    0,
+                    &OrderRequest::future_open(sym, PositionSide::Long, 1, OrderType::Market),
+                )?;
+            } else {
+                ctx.submit_order_in(
+                    0,
+                    &OrderRequest::future_close(sym, PositionSide::Long, 1, OrderType::Market),
+                )?;
+            }
+            Ok(())
+        }
+    }
+    let flat_res = BacktestEngine::run_with_log_writer::<_, Vec<u8>>(
+        &flat_store,
+        zero_cfg,
+        &mut FlatClose,
+        &BTreeMap::new(),
+        None,
+    )
+    .unwrap();
+    // Despite day0 settle=3520 (+6000 MTM) and day1 close=3500 (-6000 MTM), cumulative open-to-close PnL is exactly 0!
+    assert_eq!(flat_res.fills[0].realized_pnl, None);
+    assert_eq!(flat_res.fills[1].realized_pnl, Some(d("0.0000")));
+    assert_eq!(flat_res.metrics.final_equity, d("1000000.0000"));
+}
+
+#[test]
+fn mixed_stock_and_futures_hedge_realized_pnl_closes_total_nav() {
+    use qsuite_backtest_types::BacktestRunInput;
+
+    let d0 = day("2024-03-04");
+    let d1 = day("2024-03-05");
+    let d2 = day("2024-03-06");
+    let dates = [d0, d1, d2];
+    let contracts = [if_contract("IF2406.CCFX", "2023-10-23", "2024-06-21")];
+    let bars = BTreeMap::from([(
+        2024,
+        vec![
+            fbar(
+                "IF2406.CCFX",
+                d0,
+                "3500",
+                "3500",
+                "3515",
+                "3510",
+                ("3150", "3850"),
+            ),
+            fbar(
+                "IF2406.CCFX",
+                d1,
+                "3510",
+                "3520",
+                "3495",
+                "3490",
+                ("3159", "3861"),
+            ),
+            fbar(
+                "IF2406.CCFX",
+                d2,
+                "3490",
+                "3470",
+                "3480",
+                "3475",
+                ("3141", "3839"),
+            ),
+        ],
+    )]);
+    let sec = stock();
+    let mut stock_bars = vec![
+        bar(&sec, d0, "10.00", "10.20"),
+        bar(&sec, d1, "10.50", "10.40"),
+        bar(&sec, d2, "10.80", "10.90"),
+    ];
+    for b in &mut stock_bars {
+        b.volume = 100_000;
+        b.amount = b.close * Decimal::from(b.volume);
+    }
+    let (_tmp, store) = fixture(&dates, vec![sec], stock_bars, Vec::new());
+    store.publish_future_contract(&contracts).unwrap();
+    store.publish_future_daily_bar(&bars).unwrap();
+    store.publish_future_dominant(&[]).unwrap();
+
+    struct HedgeClosure;
+    impl Strategy for HedgeClosure {
+        type Params = qsuite_strategy_sdk::NoParams;
+        fn metadata(&self) -> StrategyMeta {
+            StrategyMeta {
+                name: "hedge_closure".into(),
+                version: "1".into(),
+                description: "mixed stock + futures NAV closure".into(),
+            }
+        }
+        fn on_before_trading(&mut self, ctx: &mut BeforeTradingContext<'_>) -> StrategyResult<()> {
+            let stk = Symbol::from_str(STOCK);
+            let fut = Symbol::from_str("IF2406.CCFX");
+            match ctx.trade_day_index() {
+                0 => {
+                    ctx.submit_order_in(
+                        0,
+                        &OrderRequest::new(
+                            stk,
+                            Side::Buy,
+                            qsuite_strategy_sdk::Qty::shares(5000),
+                            OrderType::Market,
+                        ),
+                    )?;
+                    ctx.submit_order_in(
+                        1,
+                        &OrderRequest::future_open(fut, PositionSide::Short, 2, OrderType::Market),
+                    )?;
+                }
+                1 => {
+                    ctx.submit_order_in(
+                        0,
+                        &OrderRequest::new(
+                            stk,
+                            Side::Sell,
+                            qsuite_strategy_sdk::Qty::shares(2000),
+                            OrderType::Market,
+                        ),
+                    )?;
+                    ctx.submit_order_in(
+                        1,
+                        &OrderRequest::future_close(fut, PositionSide::Short, 1, OrderType::Market),
+                    )?;
+                }
+                2 => {
+                    ctx.submit_order_in(
+                        0,
+                        &OrderRequest::new(
+                            stk,
+                            Side::Sell,
+                            qsuite_strategy_sdk::Qty::shares(3000),
+                            OrderType::Market,
+                        ),
+                    )?;
+                    ctx.submit_order_in(
+                        1,
+                        &OrderRequest::future_close(fut, PositionSide::Short, 1, OrderType::Market),
+                    )?;
+                }
+                _ => {}
+            }
+            Ok(())
+        }
+    }
+
+    let mut cfg = BacktestConfig::new(d0, d2);
+    cfg.benchmark = None;
+    cfg.initial_cash = d("2000000");
+    cfg.commission_rate = d("0.00025");
+    cfg.min_commission = d("5");
+    cfg.transfer_fee_rate = d("0.00001");
+    cfg.slippage_bps = d("5");
+    cfg.future_slippage_ticks = 1;
+    cfg.subportfolios = vec![
+        SubPortfolioConfig {
+            kind: SubPortfolioKind::Stock,
+            initial_cash: d("1000000"),
+        },
+        SubPortfolioConfig {
+            kind: SubPortfolioKind::IndexFutures,
+            initial_cash: d("1000000"),
+        },
+    ];
+    let res = BacktestEngine::run_with_log_writer::<_, Vec<u8>>(
+        &store,
+        cfg,
+        &mut HedgeClosure,
+        &BTreeMap::new(),
+        None,
+    )
+    .unwrap();
+    let wire = BacktestRunInput::from(&res);
+    assert_eq!(wire.trades.len(), 6);
+    assert_eq!(
+        wire.trades
+            .iter()
+            .filter(|t| t.realized_pnl.is_none())
+            .count(),
+        2
+    );
+    assert_eq!(
+        wire.trades
+            .iter()
+            .filter(|t| t.realized_pnl.is_some())
+            .count(),
+        4
+    );
+    let total_trade_pnl: Decimal = wire.trades.iter().filter_map(|t| t.realized_pnl).sum();
+    assert_eq!(
+        total_trade_pnl,
+        res.metrics.final_equity - res.config.initial_cash
+    );
+}
+
+#[test]
+fn future_position_pre_settle_semantics_pre_open_vs_after_close() {
+    let d0 = day("2024-03-04");
+    let d1 = day("2024-03-05");
+    let dates = [d0, d1];
+    let contracts = [if_contract("IF2406.CCFX", "2023-10-23", "2024-06-21")];
+    // Distinct pre_settle, open, close, and settle on every day to verify exact reference price.
+    let bars = BTreeMap::from([(
+        2024,
+        vec![
+            fbar(
+                "IF2406.CCFX",
+                d0,
+                "3500",
+                "3505",
+                "3520",
+                "3516",
+                ("3150", "3850"),
+            ),
+            fbar(
+                "IF2406.CCFX",
+                d1,
+                "3516",
+                "3518",
+                "3540",
+                "3535",
+                ("3164", "3868"),
+            ),
+        ],
+    )]);
+    let (_dir, store, _) = futures_store(&dates, &contracts, &bars, &[]);
+
+    type PhaseSnapshot = (usize, &'static str, i64, i64, i64, i64, i64, i64, i64, i64);
+
+    #[derive(Default)]
+    struct PhaseObserver {
+        // (day_idx, phase, pos.pre_settle, pos.last_price, pos.yesterday_qty, pos.today_qty, pos.unrealized_pnl, bar.pre_settle, bar.close, bar.settle)
+        records: Vec<PhaseSnapshot>,
+    }
+    impl PhaseObserver {
+        fn capture_post_close(
+            &mut self,
+            phase: &'static str,
+            day_idx: usize,
+            pos: qsuite_strategy_sdk::FuturePositionView,
+            fb: qsuite_strategy_sdk::FutureBarView,
+        ) {
+            self.records.push((
+                day_idx,
+                phase,
+                pos.pre_settle.raw(),
+                pos.last_price.raw(),
+                pos.yesterday_qty.raw(),
+                pos.today_qty.raw(),
+                pos.unrealized_pnl.raw(),
+                fb.pre_settle.raw(),
+                fb.close.raw(),
+                fb.settle.raw(),
+            ));
+        }
+    }
+    impl Strategy for PhaseObserver {
+        type Params = qsuite_strategy_sdk::NoParams;
+        fn metadata(&self) -> StrategyMeta {
+            StrategyMeta {
+                name: "pre_settle_obs".into(),
+                version: "1".into(),
+                description: "observe FuturePositionView::pre_settle across phases".into(),
+            }
+        }
+        fn on_before_trading(&mut self, ctx: &mut BeforeTradingContext<'_>) -> StrategyResult<()> {
+            if ctx.trade_day_index() == 0 {
+                ctx.submit_order_in(
+                    0,
+                    &OrderRequest::future_open(
+                        Symbol::from_str("IF2406.CCFX"),
+                        PositionSide::Long,
+                        1,
+                        OrderType::Market,
+                    ),
+                )?;
+            } else {
+                let sym = Symbol::from_str("IF2406.CCFX");
+                let pos = ctx.future_position(0, sym, PositionSide::Long).unwrap();
+                let fb = ctx.future_bar(sym).unwrap();
+                self.records.push((
+                    ctx.trade_day_index(),
+                    "before",
+                    pos.pre_settle.raw(),
+                    pos.last_price.raw(),
+                    pos.yesterday_qty.raw(),
+                    pos.today_qty.raw(),
+                    pos.unrealized_pnl.raw(),
+                    fb.pre_settle().raw(),
+                    qsuite_strategy_sdk::PRICE_NONE,
+                    qsuite_strategy_sdk::PRICE_NONE,
+                ));
+            }
+            Ok(())
+        }
+        fn on_bar_open(&mut self, ctx: &mut BarOpenContext<'_>) -> StrategyResult<()> {
+            if ctx.trade_day_index() == 1 {
+                let sym = Symbol::from_str("IF2406.CCFX");
+                let pos = ctx.future_position(0, sym, PositionSide::Long).unwrap();
+                let fb = ctx.future_bar(sym).unwrap();
+                self.records.push((
+                    ctx.trade_day_index(),
+                    "open",
+                    pos.pre_settle.raw(),
+                    pos.last_price.raw(),
+                    pos.yesterday_qty.raw(),
+                    pos.today_qty.raw(),
+                    pos.unrealized_pnl.raw(),
+                    fb.pre_settle().raw(),
+                    qsuite_strategy_sdk::PRICE_NONE,
+                    qsuite_strategy_sdk::PRICE_NONE,
+                ));
+            }
+            Ok(())
+        }
+        fn on_bar_close(&mut self, ctx: &mut BarCloseContext<'_>) -> StrategyResult<()> {
+            let sym = Symbol::from_str("IF2406.CCFX");
+            if let Some(pos) = ctx.future_position(0, sym, PositionSide::Long) {
+                let fb = ctx.future_bar(sym).ok_or("missing bar")?;
+                let y = ctx.future_bar(sym).ok_or("missing bar")?.pre_settle;
+                assert_eq!(y, fb.pre_settle);
+                self.capture_post_close("close", ctx.trade_day_index(), pos, fb);
+            }
+            Ok(())
+        }
+        fn on_after_trading(
+            &mut self,
+            ctx: &mut qsuite_strategy_sdk::AfterTradingContext<'_>,
+        ) -> StrategyResult<()> {
+            let sym = Symbol::from_str("IF2406.CCFX");
+            if let Some(pos) = ctx.future_position(0, sym, PositionSide::Long) {
+                let fb = ctx.future_bar(sym).ok_or("missing bar")?;
+                let y = ctx.future_bar(sym).ok_or("missing bar")?.pre_settle;
+                assert_eq!(y, fb.pre_settle);
+                self.capture_post_close("after", ctx.trade_day_index(), pos, fb);
+            }
+            Ok(())
+        }
+    }
+
+    let mut cfg = BacktestConfig::new(d0, d1);
+    cfg.benchmark = None;
+    cfg.initial_cash = d("1000000");
+    cfg.future_slippage_ticks = 0;
+    cfg.subportfolios = vec![SubPortfolioConfig {
+        kind: SubPortfolioKind::IndexFutures,
+        initial_cash: d("1000000"),
+    }];
+    let mut obs = PhaseObserver::default();
+    BacktestEngine::run_with_log_writer::<_, Vec<u8>>(
+        &store,
+        cfg,
+        &mut obs,
+        &BTreeMap::new(),
+        None,
+    )
+    .unwrap();
+
+    let px = |v: i64| v * 10_000;
+    let none = qsuite_strategy_sdk::PRICE_NONE;
+    assert_eq!(
+        obs.records,
+        vec![
+            // Day 0 post-EOD: pos.pre_settle == pos.last_price == today's settle (3516), while bar.pre_settle == 3500 & bar.close == 3520.
+            (
+                0,
+                "close",
+                px(3516),
+                px(3516),
+                1,
+                0,
+                0,
+                px(3500),
+                px(3520),
+                px(3516)
+            ),
+            (
+                0,
+                "after",
+                px(3516),
+                px(3516),
+                1,
+                0,
+                0,
+                px(3500),
+                px(3520),
+                px(3516)
+            ),
+            // Day 1 pre-open & open: pos.pre_settle == yesterday's settle (3516), matching bar.pre_settle (3516).
+            (
+                1,
+                "before",
+                px(3516),
+                px(3516),
+                1,
+                0,
+                0,
+                px(3516),
+                none,
+                none
+            ),
+            (1, "open", px(3516), px(3516), 1, 0, 0, px(3516), none, none),
+            // Day 1 post-EOD: pos.pre_settle rolled forward to day 1 settle (3535), while bar.pre_settle remains 3516 & bar.close == 3540.
+            (
+                1,
+                "close",
+                px(3535),
+                px(3535),
+                1,
+                0,
+                0,
+                px(3516),
+                px(3540),
+                px(3535)
+            ),
+            (
+                1,
+                "after",
+                px(3535),
+                px(3535),
+                1,
+                0,
+                0,
+                px(3516),
+                px(3540),
+                px(3535)
+            ),
+        ]
+    );
 }

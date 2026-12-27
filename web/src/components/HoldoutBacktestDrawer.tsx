@@ -482,7 +482,9 @@ function Trades({ studyId, run, isCrypto }: { studyId: number; run: number; isCr
                     <td className="numeric">{t.commission}</td>
                     <td className="numeric">{t.slippage_cost}</td>
                     <td>{liquidityRoleLabel(t.liquidity_role)}</td>
-                    <td className="numeric">{t.realized_pnl ?? '—'}</td>
+                    <td className={`numeric ${retTone('crypto', t.realized_pnl == null ? null : Number(t.realized_pnl))}`}>
+                      {t.realized_pnl ?? '—'}
+                    </td>
                   </tr>
                 ))}
               </tbody>
@@ -491,7 +493,7 @@ function Trades({ studyId, run, isCrypto }: { studyId: number; run: number; isCr
             <>
               <thead>
                 <tr>
-                  {['成交日期', '证券代码', '方向', '成交数量', '成交均价', '成交金额', '佣金', '印花税', '过户费', '滑点成本'].map((h, i) => (
+                  {['成交日期', '证券代码', '方向', '成交数量', '成交均价', '成交金额', '佣金', '印花税', '过户费', '滑点成本', '已实现盈亏'].map((h, i) => (
                     <th key={h} className={i > 2 ? 'numeric' : ''}>{h}</th>
                   ))}
                 </tr>
@@ -511,6 +513,9 @@ function Trades({ studyId, run, isCrypto }: { studyId: number; run: number; isCr
                     <td className="numeric">{t.stamp_duty}</td>
                     <td className="numeric">{t.transfer_fee}</td>
                     <td className="numeric">{t.slippage_cost}</td>
+                    <td className={`numeric ${retTone('cn_a', t.realized_pnl == null ? null : Number(t.realized_pnl))}`}>
+                      {t.realized_pnl ?? '—'}
+                    </td>
                   </tr>
                 ))}
               </tbody>

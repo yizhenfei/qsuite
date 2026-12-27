@@ -323,9 +323,11 @@ proptest! {
                         let proceeds =
                             gross - (fees.commission + fees.stamp_duty + fees.transfer_fee);
                         if account.available_cash + proceeds >= Decimal::ZERO {
-                            account
+                            let prior_realized = account.realized_pnl;
+                            let fill_realized = account
                                 .apply_sell_fill(sym, take, price, fees, from_frozen)
                                 .unwrap();
+                            prop_assert_eq!(fill_realized, account.realized_pnl - prior_realized);
                             sell_inflow += proceeds;
                             cum_comm += fees.commission;
                             cum_stamp += fees.stamp_duty;
