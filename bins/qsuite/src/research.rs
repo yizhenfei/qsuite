@@ -2141,91 +2141,244 @@ fn validate_override_weights_unique_ids(body: &Value) -> Result<()> {
 }
 
 const MAX_JSON_FILE_BYTES: u64 = 1024 * 1024;
+const MAX_JSON_DEPTH: usize = 128;
 
-struct UniqueJsonValue(Value);
+/// Strict RFC 8259 JSON parser that constructs `serde_json::Value` directly from
+/// lexical grammar tokens without routing through `deserialize_any`.
+///
+/// Why not `serde::Deserialize` via `deserialize_any`: when workspace feature
+/// unification enables `serde_json/arbitrary_precision` (e.g. via `qsuite-ingest`
+/// in release builds), `serde_json`'s `deserialize_any` emits decimal/exponent
+/// numbers through `visit_map` with synthetic key `"$serde_json::private::Number"`.
+/// Dispatching directly on RFC 8259 syntax keeps real objects (even with that
+/// literal key) as `Value::Object`, keeps numeric strings as `Value::String`,
+/// preserves exact `serde_json::Number` representation (including arbitrary
+/// precision when enabled, with zero `f64` down-conversion), and rejects
+/// duplicate object keys before insertion.
+struct StrictJsonParser<'a> {
+    src: &'a str,
+    bytes: &'a [u8],
+    pos: usize,
+    depth: usize,
+}
 
-impl<'de> serde::Deserialize<'de> for UniqueJsonValue {
-    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        struct UniqueJsonVisitor;
+impl<'a> StrictJsonParser<'a> {
+    fn new(src: &'a str) -> Self {
+        Self {
+            src,
+            bytes: src.as_bytes(),
+            pos: 0,
+            depth: 0,
+        }
+    }
 
-        impl<'de> serde::de::Visitor<'de> for UniqueJsonVisitor {
-            type Value = Value;
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
 
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("a JSON value without duplicate object keys")
-            }
+    fn skip_ws(&mut self) {
+        while matches!(self.peek(), Some(b' ' | b'\t' | b'\n' | b'\r')) {
+            self.pos += 1;
+        }
+    }
 
-            fn visit_bool<E>(self, v: bool) -> std::result::Result<Value, E> {
-                Ok(Value::Bool(v))
-            }
-
-            fn visit_i64<E>(self, v: i64) -> std::result::Result<Value, E> {
-                Ok(Value::Number(v.into()))
-            }
-
-            fn visit_u64<E>(self, v: u64) -> std::result::Result<Value, E> {
-                Ok(Value::Number(v.into()))
-            }
-
-            fn visit_f64<E>(self, v: f64) -> std::result::Result<Value, E>
-            where
-                E: serde::de::Error,
-            {
-                serde_json::Number::from_f64(v)
-                    .map(Value::Number)
-                    .ok_or_else(|| E::custom("non-finite JSON number"))
-            }
-
-            fn visit_str<E>(self, v: &str) -> std::result::Result<Value, E> {
-                Ok(Value::String(v.to_owned()))
-            }
-
-            fn visit_string<E>(self, v: String) -> std::result::Result<Value, E> {
-                Ok(Value::String(v))
-            }
-
-            fn visit_unit<E>(self) -> std::result::Result<Value, E> {
-                Ok(Value::Null)
-            }
-
-            fn visit_seq<A>(self, mut access: A) -> std::result::Result<Value, A::Error>
-            where
-                A: serde::de::SeqAccess<'de>,
-            {
-                let mut vec = Vec::new();
-                while let Some(UniqueJsonValue(elem)) = access.next_element()? {
-                    vec.push(elem);
-                }
-                Ok(Value::Array(vec))
-            }
-
-            fn visit_map<A>(self, mut access: A) -> std::result::Result<Value, A::Error>
-            where
-                A: serde::de::MapAccess<'de>,
-            {
-                let mut map = serde_json::Map::new();
-                while let Some((key, UniqueJsonValue(val))) =
-                    access.next_entry::<String, UniqueJsonValue>()?
-                {
-                    if map.insert(key.clone(), val).is_some() {
-                        return Err(serde::de::Error::custom(format!(
-                            "duplicate JSON key {key:?}"
-                        )));
-                    }
-                }
-                Ok(Value::Object(map))
+    fn err_at(&self, offset: usize, msg: impl std::fmt::Display) -> String {
+        let mut line = 1usize;
+        let mut col = 0usize;
+        for &b in &self.bytes[..offset.min(self.bytes.len())] {
+            if b == b'\n' {
+                line += 1;
+                col = 0;
+            } else {
+                col += 1;
             }
         }
+        format!("{msg} at line {line} column {col}")
+    }
 
-        deserializer.deserialize_any(UniqueJsonVisitor).map(Self)
+    fn parse_document(mut self) -> std::result::Result<Value, String> {
+        self.skip_ws();
+        let value = self.parse_value()?;
+        self.skip_ws();
+        if self.pos != self.bytes.len() {
+            return Err(self.err_at(self.pos, "trailing characters"));
+        }
+        Ok(value)
+    }
+
+    fn parse_value(&mut self) -> std::result::Result<Value, String> {
+        self.skip_ws();
+        match self.peek() {
+            Some(b'{') => self.parse_object(),
+            Some(b'[') => self.parse_array(),
+            Some(b'"') => self.parse_string().map(Value::String),
+            Some(b't') => self.expect_literal(b"true", Value::Bool(true)),
+            Some(b'f') => self.expect_literal(b"false", Value::Bool(false)),
+            Some(b'n') => self.expect_literal(b"null", Value::Null),
+            Some(b'-' | b'0'..=b'9') => self.parse_number().map(Value::Number),
+            None => Err(self.err_at(self.pos, "EOF while parsing a value")),
+            Some(_) => Err(self.err_at(self.pos, "expected value")),
+        }
+    }
+
+    fn expect_literal(&mut self, lit: &[u8], val: Value) -> std::result::Result<Value, String> {
+        if self.bytes[self.pos..].starts_with(lit) {
+            self.pos += lit.len();
+            Ok(val)
+        } else {
+            Err(self.err_at(self.pos, "expected ident"))
+        }
+    }
+
+    fn parse_object(&mut self) -> std::result::Result<Value, String> {
+        if self.depth >= MAX_JSON_DEPTH {
+            return Err(self.err_at(self.pos, "recursion limit exceeded"));
+        }
+        self.depth += 1;
+        self.pos += 1;
+        self.skip_ws();
+        let mut map = serde_json::Map::new();
+        if self.peek() == Some(b'}') {
+            self.pos += 1;
+            self.depth -= 1;
+            return Ok(Value::Object(map));
+        }
+        loop {
+            self.skip_ws();
+            if self.peek() != Some(b'"') {
+                return Err(self.err_at(self.pos, "key must be a string"));
+            }
+            let key_pos = self.pos;
+            let key = self.parse_string()?;
+            self.skip_ws();
+            if self.peek() != Some(b':') {
+                return Err(self.err_at(self.pos, "expected `:`"));
+            }
+            self.pos += 1;
+            let val = self.parse_value()?;
+            if map.insert(key.clone(), val).is_some() {
+                return Err(self.err_at(key_pos, format!("duplicate JSON key {key:?}")));
+            }
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => self.pos += 1,
+                Some(b'}') => {
+                    self.pos += 1;
+                    self.depth -= 1;
+                    return Ok(Value::Object(map));
+                }
+                None => return Err(self.err_at(self.pos, "EOF while parsing an object")),
+                Some(_) => return Err(self.err_at(self.pos, "expected `,` or `}`")),
+            }
+        }
+    }
+
+    fn parse_array(&mut self) -> std::result::Result<Value, String> {
+        if self.depth >= MAX_JSON_DEPTH {
+            return Err(self.err_at(self.pos, "recursion limit exceeded"));
+        }
+        self.depth += 1;
+        self.pos += 1;
+        self.skip_ws();
+        let mut vec = Vec::new();
+        if self.peek() == Some(b']') {
+            self.pos += 1;
+            self.depth -= 1;
+            return Ok(Value::Array(vec));
+        }
+        loop {
+            vec.push(self.parse_value()?);
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => self.pos += 1,
+                Some(b']') => {
+                    self.pos += 1;
+                    self.depth -= 1;
+                    return Ok(Value::Array(vec));
+                }
+                None => return Err(self.err_at(self.pos, "EOF while parsing a list")),
+                Some(_) => return Err(self.err_at(self.pos, "expected `,` or `]`")),
+            }
+        }
+    }
+
+    fn parse_string(&mut self) -> std::result::Result<String, String> {
+        let start = self.pos;
+        self.pos += 1;
+        while self.pos < self.bytes.len() {
+            match self.bytes[self.pos] {
+                b'"' => {
+                    self.pos += 1;
+                    let slice = &self.src[start..self.pos];
+                    return serde_json::from_str::<String>(slice)
+                        .map_err(|e| self.err_at(start, e));
+                }
+                b'\\' => {
+                    self.pos += 1;
+                    let Some(ch) = self.src[self.pos..].chars().next() else {
+                        return Err(self.err_at(self.pos, "EOF while parsing a string"));
+                    };
+                    self.pos += ch.len_utf8();
+                }
+                0x00..=0x1F => {
+                    return Err(
+                        self.err_at(self.pos, "control character found while parsing a string")
+                    );
+                }
+                _ => self.pos += 1,
+            }
+        }
+        Err(self.err_at(self.pos, "EOF while parsing a string"))
+    }
+
+    fn parse_number(&mut self) -> std::result::Result<serde_json::Number, String> {
+        let start = self.pos;
+        if self.peek() == Some(b'-') {
+            self.pos += 1;
+        }
+        match self.peek() {
+            Some(b'0') => {
+                self.pos += 1;
+                if matches!(self.peek(), Some(b'0'..=b'9')) {
+                    return Err(self.err_at(self.pos, "invalid number"));
+                }
+            }
+            Some(b'1'..=b'9') => {
+                self.pos += 1;
+                while matches!(self.peek(), Some(b'0'..=b'9')) {
+                    self.pos += 1;
+                }
+            }
+            _ => return Err(self.err_at(self.pos, "invalid number")),
+        }
+        if self.peek() == Some(b'.') {
+            self.pos += 1;
+            if !matches!(self.peek(), Some(b'0'..=b'9')) {
+                return Err(self.err_at(self.pos, "invalid number"));
+            }
+            while matches!(self.peek(), Some(b'0'..=b'9')) {
+                self.pos += 1;
+            }
+        }
+        if matches!(self.peek(), Some(b'e' | b'E')) {
+            self.pos += 1;
+            if matches!(self.peek(), Some(b'+' | b'-')) {
+                self.pos += 1;
+            }
+            if !matches!(self.peek(), Some(b'0'..=b'9')) {
+                return Err(self.err_at(self.pos, "invalid number"));
+            }
+            while matches!(self.peek(), Some(b'0'..=b'9')) {
+                self.pos += 1;
+            }
+        }
+        let slice = &self.src[start..self.pos];
+        serde_json::from_str::<serde_json::Number>(slice).map_err(|e| self.err_at(start, e))
     }
 }
 
-fn parse_json_strict(raw: &str) -> std::result::Result<Value, serde_json::Error> {
-    serde_json::from_str::<UniqueJsonValue>(raw).map(|v| v.0)
+fn parse_json_strict(raw: &str) -> std::result::Result<Value, String> {
+    StrictJsonParser::new(raw).parse_document()
 }
 
 pub(crate) fn load_json_file(path: &Path) -> Result<Value> {
