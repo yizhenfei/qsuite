@@ -319,6 +319,7 @@ pub struct AuthPrincipal {
 | `qsuite curate stats \| run [--wait] \| show <factor> \| override <factor>` | 因子精选统计、触发精选计算与查看/覆盖精选状态 |
 | `qsuite factor-set list \| show \| create \| preview` | 管理课题候选因子集 |
 | `qsuite combine run --factor-set <id> --wait [--json]` / `list` / `show` | 触发与查看 LightGBM 因子组合训练与评测 |
+| `qsuite gp start --arena <target> [--wait] [--json]` | [GP 挖掘](gp-mining.md#62-远程-qsuite-cli-规范)默认立即返回运行记录。加 `--wait` 后成功返回最终记录，均从顶层读取 `task_id` 和 `status`。完整详情用 `qsuite gp show <task_id> --arena <target>` 查询 |
 | `qsuite strategy templates` / `init <dir> --template <key>` | 列出内置策略模板，或生成声明式策略目录与本地 `Cargo.toml` |
 | `qsuite strategy push <dir_or_toml> [--compile] [--force-compile] [--wait] [--json]` | 幂等 upsert 本地 `strategy.toml` + `strategy.rs` 至 prod；源码未变且已有成功 build 时默认复用已有产物，传入 `--force-compile` 强制重编 |
 | `qsuite strategy pull <name_or_id> <dir>` | 从 prod 拉取已有策略源码与元数据到本地 Git 目录 |

@@ -580,8 +580,8 @@ pub struct EvalGpBatchOutput {
 | --- | --- | --- | --- |
 | `GET` | `/api/gp-runs` | `readonly` / `research` / `admin` | 全局分页查询 GP 挖掘任务（支持 `arena_id`、`status`、`market`、`limit`、`offset`） |
 | `GET` | `/api/mining-arenas/{target}/gp-runs` | `readonly` / `research` / `admin` | 查询指定靶场下的 GP 任务列表（`JOIN tasks` 投影状态、阶段、核秒、进度） |
-| `POST` | `/api/mining-arenas/{target}/gp-runs` | `research` / `admin` | 在靶场下提交 GP 挖掘任务（归档靶场返回 `409 Conflict`；`crypto` 靶场首期返回 `400 Bad Request`；`seed_only` 无有效种子返回 `400`） |
-| `GET` | `/api/mining-arenas/{target}/gp-runs/{run_id}` | `readonly` / `research` / `admin` | 查询任务详情、`generation_stats` 完整代次曲线与 `elites` 审计列表 |
+| `POST` | `/api/mining-arenas/{target}/gp-runs` | `research` / `admin` | 受理后返回 `202` 和运行记录，顶层 `task_id` 即 `run_id`。归档靶场返回 `409 Conflict`，`crypto` 靶场返回 `400 Bad Request`。`seed_only` 任务在执行时找不到有效种子会进入 `failed` |
+| `GET` | `/api/mining-arenas/{target}/gp-runs/{run_id}` | `readonly` / `research` / `admin` | 详情包含运行记录 `run`、代次曲线 `generations`、审计列表 `elites` 和可选的 `live_progress` |
 | `POST` | `/api/mining-arenas/{target}/gp-runs/{run_id}/pause` | `research` / `admin` | 请求在当前代次边界优雅暂停 |
 | `POST` | `/api/mining-arenas/{target}/gp-runs/{run_id}/resume` | `research` / `admin` | 从最近 `task_checkpoints` 恢复运行 |
 | `POST` | `/api/mining-arenas/{target}/gp-runs/{run_id}/cancel` | `research` / `admin` | 取消排队/运行/暂停中的任务 |
@@ -594,7 +594,9 @@ pub struct EvalGpBatchOutput {
 
 ### 6.2 远程 `qsuite` CLI 规范
 
-与现有 `qsuite gru` / `qsuite arena` / `qsuite tasks` 风格保持对称，薄客户端不引入任何计算或数据库依赖：
+`qsuite gp start` 默认提交一次后立即返回运行记录。需要等待完成时加 `--wait`，CLI 用提交返回的 `task_id` 轮询靶场内的 GP 详情，核对 `run.task_id` 并读取 `run.status`。成功时输出最终的 `run` 记录，两种模式都可直接读取顶层 `task_id` 和 `status`。用 `gp show` 查看包含代次和精英列表的完整详情。
+
+`--wait-timeout-secs` 限制等待时间。超时后任务继续执行，可用 `qsuite tasks wait <TASK_ID>` 重新等待。CLI 只重试轮询 GET。使用 `--json` 时，标准输出只有一个结果或错误对象，进度和重试提示写入标准错误。任务失败、取消、暂停或超时均退出 1，错误对象包含 `task_id` 和已知的 `task_status`。
 
 ```text
 qsuite gp start --arena <TARGET> [--config <FILE>] [--name <NAME>] [--seed-mode random|hybrid|seed_only] [--field-groups ohlcv,fundamental] [--generations <N>] [--population <N>] [--wait]
