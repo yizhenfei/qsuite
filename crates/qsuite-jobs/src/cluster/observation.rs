@@ -272,6 +272,7 @@ static RANK_FRAME_SEQ: AtomicU64 = AtomicU64::new(1);
 pub(super) enum CandidateState {
     #[default]
     EligiblePendingBudget,
+    Admitted,
     Scored,
     IneligibleDraining,
     IneligibleLocalDisabled,
@@ -291,6 +292,41 @@ pub(super) enum CandidateState {
     ExcludedSurplusConcentrated,
     ExcludedNoGap,
     ExcludedMemoryRetry,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub(super) enum GapOutcome {
+    #[default]
+    NotIdleFeasible,
+    Admitted,
+    ExcludedCurrentMemory,
+    ExcludedCurrentScratch,
+    ExcludedCurrentSlot,
+    ExcludedRejectedMemory,
+    ExcludedRejectedDisk,
+    ExcludedRejectedSlot,
+    ExcludedRejectedWorker,
+    ExcludedStarvingReserved,
+    ExcludedSurplusConcentrated,
+}
+
+impl GapOutcome {
+    fn excluded_state(self) -> Option<CandidateState> {
+        match self {
+            Self::NotIdleFeasible => None,
+            Self::Admitted => Some(CandidateState::Admitted),
+            Self::ExcludedCurrentMemory => Some(CandidateState::ExcludedCurrentMemory),
+            Self::ExcludedCurrentScratch => Some(CandidateState::ExcludedCurrentScratch),
+            Self::ExcludedCurrentSlot => Some(CandidateState::ExcludedCurrentSlot),
+            Self::ExcludedRejectedMemory => Some(CandidateState::ExcludedRejectedMemory),
+            Self::ExcludedRejectedDisk => Some(CandidateState::ExcludedRejectedDisk),
+            Self::ExcludedRejectedSlot => Some(CandidateState::ExcludedRejectedSlot),
+            Self::ExcludedRejectedWorker => Some(CandidateState::ExcludedRejectedWorker),
+            Self::ExcludedStarvingReserved => Some(CandidateState::ExcludedStarvingReserved),
+            Self::ExcludedSurplusConcentrated => Some(CandidateState::ExcludedSurplusConcentrated),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -338,15 +374,36 @@ pub(super) enum OccupancyKind {
 }
 
 #[derive(Clone, Copy, Default)]
-pub(super) struct CandidateScalar {
+pub(super) struct NodeScalar {
     pub worker_id: u64,
     pub remote: bool,
     pub effective_threads: u32,
     pub state: CandidateState,
-    pub scored: bool,
-    pub in_dispatch_pool: bool,
-    pub has_gap: bool,
+}
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct BudgetScalar {
+    pub worker_id: u64,
+    pub demand_memory_mb: u64,
+    pub current_mem_avail_mb: u64,
+    pub idle_mem_limit_mb: u64,
     pub mem_pressured: bool,
+    pub excluded_idle: Option<CandidateState>,
+}
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct GapVisitScalar {
+    pub worker_id: u64,
+    pub gap_secs: f64,
+    pub queue_secs: f64,
+    pub in_dispatch_pool: bool,
+    pub outcome: GapOutcome,
+}
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct ScoredScalar {
+    pub worker_id: u64,
+    pub effective_threads: u32,
     pub avoid: bool,
     pub gap_secs: f64,
     pub queue_secs: f64,
@@ -356,12 +413,109 @@ pub(super) struct CandidateScalar {
     pub compute_secs: f64,
     pub avoid_penalty_secs: f64,
     pub finish_secs: f64,
-    pub item_max_parallelism: u32,
-    pub scoring_parallelism: u32,
+    pub item_max_parallelism: Option<u32>,
+    pub scoring_parallelism: Option<u32>,
     pub units: u32,
+}
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct WinnerDetail {
+    pub worker_id: u64,
+    pub remote: bool,
+    pub effective_threads: u32,
+    pub mem_pressured: bool,
     pub demand_memory_mb: u64,
     pub current_mem_avail_mb: u64,
     pub idle_mem_limit_mb: u64,
+    pub scored: ScoredScalar,
+}
+
+/// Materialized outside locks by merging the bounded, sorted append-only stage arrays.
+/// Any field whose stage was not evaluated for this node remains explicitly `None`.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct CandidateView {
+    pub worker_id: u64,
+    pub remote: bool,
+    pub effective_threads: u32,
+    pub state: CandidateState,
+    pub scored: bool,
+    pub in_dispatch_pool: Option<bool>,
+    pub has_gap: Option<bool>,
+    pub mem_pressured: Option<bool>,
+    pub avoid: Option<bool>,
+    pub demand_memory_mb: Option<u64>,
+    pub current_mem_avail_mb: Option<u64>,
+    pub idle_mem_limit_mb: Option<u64>,
+    pub gap_secs: Option<f64>,
+    pub queue_secs: Option<f64>,
+    pub fetch_secs: Option<f64>,
+    pub fetch_source: Option<FetchSource>,
+    pub estimate_core_secs: Option<f64>,
+    pub compute_secs: Option<f64>,
+    pub avoid_penalty_secs: Option<f64>,
+    pub finish_secs: Option<f64>,
+    pub item_max_parallelism: Option<u32>,
+    pub scoring_parallelism: Option<u32>,
+    pub units: Option<u32>,
+}
+
+impl CandidateView {
+    fn from_node(n: NodeScalar) -> Self {
+        Self {
+            worker_id: n.worker_id,
+            remote: n.remote,
+            effective_threads: n.effective_threads,
+            state: n.state,
+            scored: false,
+            in_dispatch_pool: None,
+            has_gap: None,
+            mem_pressured: None,
+            avoid: None,
+            demand_memory_mb: None,
+            current_mem_avail_mb: None,
+            idle_mem_limit_mb: None,
+            gap_secs: None,
+            queue_secs: None,
+            fetch_secs: None,
+            fetch_source: None,
+            estimate_core_secs: None,
+            compute_secs: None,
+            avoid_penalty_secs: None,
+            finish_secs: None,
+            item_max_parallelism: None,
+            scoring_parallelism: None,
+            units: None,
+        }
+    }
+
+    fn from_winner(w: WinnerDetail) -> Self {
+        let s = w.scored;
+        Self {
+            worker_id: w.worker_id,
+            remote: w.remote,
+            effective_threads: w.effective_threads,
+            state: CandidateState::Scored,
+            scored: true,
+            in_dispatch_pool: Some(true),
+            has_gap: Some(true),
+            mem_pressured: Some(w.mem_pressured),
+            avoid: Some(s.avoid),
+            demand_memory_mb: Some(w.demand_memory_mb),
+            current_mem_avail_mb: Some(w.current_mem_avail_mb),
+            idle_mem_limit_mb: Some(w.idle_mem_limit_mb),
+            gap_secs: Some(s.gap_secs),
+            queue_secs: Some(s.queue_secs),
+            fetch_secs: Some(s.fetch_secs),
+            fetch_source: s.fetch_source,
+            estimate_core_secs: Some(s.estimate_core_secs),
+            compute_secs: Some(s.compute_secs),
+            avoid_penalty_secs: Some(s.avoid_penalty_secs),
+            finish_secs: Some(s.finish_secs),
+            item_max_parallelism: s.item_max_parallelism,
+            scoring_parallelism: s.scoring_parallelism,
+            units: Some(s.units),
+        }
+    }
 }
 
 fn finite(v: f64) -> Option<f64> {
@@ -380,7 +534,7 @@ fn tile_json(tile: Option<correlation::TileIdentity>) -> serde_json::Value {
     }
 }
 
-fn candidate_json(c: &CandidateScalar) -> serde_json::Value {
+fn candidate_json(c: &CandidateView) -> serde_json::Value {
     let mut obj = json!({
         "worker_id": c.worker_id,
         "remote": c.remote,
@@ -398,20 +552,23 @@ fn candidate_json(c: &CandidateScalar) -> serde_json::Value {
     if c.scored
         && let Some(map) = obj.as_object_mut()
     {
-        map.insert("gap_secs".into(), json!(finite(c.gap_secs)));
-        map.insert("queue_secs".into(), json!(finite(c.queue_secs)));
-        map.insert("fetch_secs".into(), json!(finite(c.fetch_secs)));
+        map.insert("gap_secs".into(), json!(c.gap_secs.and_then(finite)));
+        map.insert("queue_secs".into(), json!(c.queue_secs.and_then(finite)));
+        map.insert("fetch_secs".into(), json!(c.fetch_secs.and_then(finite)));
         map.insert("fetch_source".into(), json!(c.fetch_source));
         map.insert(
             "estimate_core_secs".into(),
-            json!(finite(c.estimate_core_secs)),
+            json!(c.estimate_core_secs.and_then(finite)),
         );
-        map.insert("compute_secs".into(), json!(finite(c.compute_secs)));
+        map.insert(
+            "compute_secs".into(),
+            json!(c.compute_secs.and_then(finite)),
+        );
         map.insert(
             "avoid_penalty_secs".into(),
-            json!(finite(c.avoid_penalty_secs)),
+            json!(c.avoid_penalty_secs.and_then(finite)),
         );
-        map.insert("finish_secs".into(), json!(finite(c.finish_secs)));
+        map.insert("finish_secs".into(), json!(c.finish_secs.and_then(finite)));
         map.insert("item_max_parallelism".into(), json!(c.item_max_parallelism));
         map.insert("scoring_parallelism".into(), json!(c.scoring_parallelism));
         map.insert("units".into(), json!(c.units));
@@ -438,23 +595,33 @@ pub(super) struct RankPlacementCapture {
     pub is_ordered: bool,
     pub batch_len: usize,
     pub local_enabled: bool,
-    pub concentrate: bool,
-    pub is_retry: bool,
-    pub memory_retry: bool,
-    pub busy_retries: u32,
+    pub concentrate: Option<bool>,
+    pub is_retry: Option<bool>,
+    pub memory_retry: Option<bool>,
+    pub busy_retries: Option<u32>,
     pub avoid_worker: Option<u64>,
-    pub chunk_id: u64,
-    pub range_start: usize,
-    pub range_end: usize,
+    pub chunk_id: Option<u64>,
+    pub range_start: Option<usize>,
+    pub range_end: Option<usize>,
     pub tile: Option<correlation::TileIdentity>,
     pub blocked_reason: Option<&'static str>,
-    pub unit_core_secs: f64,
+    pub unit_core_secs: Option<f64>,
     pub cold_fetch_secs: f64,
     pub total_nodes: u32,
     pub recorded_nodes: u16,
     pub truncated_nodes: u32,
-    pub candidates: [CandidateScalar; MAX_RANK_CANDIDATES],
-    pub winner_candidate: Option<CandidateScalar>,
+    max_recorded_id: u64,
+    nodes: [NodeScalar; MAX_RANK_CANDIDATES],
+    budgets: [BudgetScalar; MAX_RANK_CANDIDATES],
+    budget_count: u16,
+    gap_visits: [GapVisitScalar; MAX_RANK_CANDIDATES],
+    gap_visit_count: u16,
+    pub gaps_scanned: bool,
+    mem_retry_excluded: [u64; MAX_RANK_CANDIDATES],
+    mem_retry_excluded_count: u16,
+    scored: [ScoredScalar; MAX_RANK_CANDIDATES],
+    scored_count: u16,
+    pub winner_candidate: Option<WinnerDetail>,
     pub attempt_id: u64,
     pub req_id: u64,
     pub winner_worker_id: u64,
@@ -464,6 +631,8 @@ pub(super) struct RankPlacementCapture {
     pub requested_mb: u64,
     pub deadline_ms: u64,
     pub winning_other_batch_id: Option<u64>,
+    pub entered_cross_flow: bool,
+    pub payload_action: Option<&'static str>,
 }
 
 impl RankPlacementCapture {
@@ -475,22 +644,32 @@ impl RankPlacementCapture {
             is_ordered: false,
             batch_len: 0,
             local_enabled: false,
-            concentrate: false,
-            is_retry: false,
-            memory_retry: false,
-            busy_retries: 0,
+            concentrate: None,
+            is_retry: None,
+            memory_retry: None,
+            busy_retries: None,
             avoid_worker: None,
-            chunk_id: 0,
-            range_start: 0,
-            range_end: 0,
+            chunk_id: None,
+            range_start: None,
+            range_end: None,
             tile: None,
             blocked_reason: None,
-            unit_core_secs: 0.,
+            unit_core_secs: None,
             cold_fetch_secs: 0.,
             total_nodes: 0,
             recorded_nodes: 0,
             truncated_nodes: 0,
-            candidates: [CandidateScalar::default(); MAX_RANK_CANDIDATES],
+            max_recorded_id: 0,
+            nodes: [NodeScalar::default(); MAX_RANK_CANDIDATES],
+            budgets: [BudgetScalar::default(); MAX_RANK_CANDIDATES],
+            budget_count: 0,
+            gap_visits: [GapVisitScalar::default(); MAX_RANK_CANDIDATES],
+            gap_visit_count: 0,
+            gaps_scanned: false,
+            mem_retry_excluded: [0; MAX_RANK_CANDIDATES],
+            mem_retry_excluded_count: 0,
+            scored: [ScoredScalar::default(); MAX_RANK_CANDIDATES],
+            scored_count: 0,
             winner_candidate: None,
             attempt_id: 0,
             req_id: 0,
@@ -501,32 +680,190 @@ impl RankPlacementCapture {
             requested_mb: 0,
             deadline_ms: 0,
             winning_other_batch_id: None,
+            entered_cross_flow: false,
+            payload_action: None,
         }
     }
 
-    pub(super) fn push_node(&mut self, cand: CandidateScalar) {
+    pub(super) fn reset_eval_buffers(&mut self) {
+        self.blocked_reason = None;
+        self.concentrate = None;
+        self.unit_core_secs = None;
+        self.entered_cross_flow = false;
+        self.payload_action = None;
+        self.total_nodes = 0;
+        self.recorded_nodes = 0;
+        self.truncated_nodes = 0;
+        self.max_recorded_id = 0;
+        self.budget_count = 0;
+        self.gap_visit_count = 0;
+        self.gaps_scanned = false;
+        self.mem_retry_excluded_count = 0;
+        self.scored_count = 0;
+        self.winner_candidate = None;
+    }
+
+    #[inline]
+    pub(super) fn in_recorded_range(&self, worker_id: u64) -> bool {
+        self.recorded_nodes > 0 && worker_id <= self.max_recorded_id
+    }
+
+    #[inline]
+    pub(super) fn push_node(&mut self, node: NodeScalar) {
         self.total_nodes = self.total_nodes.saturating_add(1);
         let idx = usize::from(self.recorded_nodes);
         if idx < MAX_RANK_CANDIDATES {
-            self.candidates[idx] = cand;
+            self.nodes[idx] = node;
             self.recorded_nodes = self.recorded_nodes.saturating_add(1);
+            self.max_recorded_id = node.worker_id;
         } else {
             self.truncated_nodes = self.truncated_nodes.saturating_add(1);
         }
     }
 
-    pub(super) fn find_mut(&mut self, worker_id: u64) -> Option<&mut CandidateScalar> {
-        let len = usize::from(self.recorded_nodes);
-        self.candidates[..len]
-            .iter_mut()
-            .find(|c| c.worker_id == worker_id)
+    #[inline]
+    pub(super) fn push_budget(&mut self, budget: BudgetScalar) {
+        if !self.in_recorded_range(budget.worker_id) {
+            return;
+        }
+        let idx = usize::from(self.budget_count);
+        if idx < MAX_RANK_CANDIDATES {
+            self.budgets[idx] = budget;
+            self.budget_count = self.budget_count.saturating_add(1);
+        }
     }
 
-    fn failure_signature(&self) -> u64 {
+    #[inline]
+    pub(super) fn push_gap_visit(&mut self, visit: GapVisitScalar) {
+        if !self.in_recorded_range(visit.worker_id) {
+            return;
+        }
+        let idx = usize::from(self.gap_visit_count);
+        if idx < MAX_RANK_CANDIDATES {
+            self.gap_visits[idx] = visit;
+            self.gap_visit_count = self.gap_visit_count.saturating_add(1);
+        }
+    }
+
+    #[inline]
+    pub(super) fn push_memory_retry_excluded(&mut self, worker_id: u64) {
+        if !self.in_recorded_range(worker_id) {
+            return;
+        }
+        let idx = usize::from(self.mem_retry_excluded_count);
+        if idx < MAX_RANK_CANDIDATES {
+            self.mem_retry_excluded[idx] = worker_id;
+            self.mem_retry_excluded_count = self.mem_retry_excluded_count.saturating_add(1);
+        }
+    }
+
+    #[inline]
+    pub(super) fn push_scored(&mut self, scored: ScoredScalar) {
+        if !self.in_recorded_range(scored.worker_id) {
+            return;
+        }
+        let idx = usize::from(self.scored_count);
+        if idx < MAX_RANK_CANDIDATES {
+            self.scored[idx] = scored;
+            self.scored_count = self.scored_count.saturating_add(1);
+        }
+    }
+
+    /// Merges the sorted bounded stage slices outside any lock in a single linear pass.
+    pub(super) fn materialize_candidates(&self) -> Vec<CandidateView> {
+        let n_len = usize::from(self.recorded_nodes);
+        let b_len = usize::from(self.budget_count);
+        let g_len = usize::from(self.gap_visit_count);
+        let m_len = usize::from(self.mem_retry_excluded_count);
+        let s_len = usize::from(self.scored_count);
+        let mut bi = 0usize;
+        let mut gi = 0usize;
+        let mut mi = 0usize;
+        let mut si = 0usize;
+        let mut out = Vec::with_capacity(n_len);
+        for &node in &self.nodes[..n_len] {
+            let wid = node.worker_id;
+            let mut view = CandidateView::from_node(node);
+            while bi < b_len && self.budgets[bi].worker_id < wid {
+                bi += 1;
+            }
+            let mut idle_ok = false;
+            if bi < b_len && self.budgets[bi].worker_id == wid {
+                let b = self.budgets[bi];
+                bi += 1;
+                view.demand_memory_mb = Some(b.demand_memory_mb);
+                view.current_mem_avail_mb = Some(b.current_mem_avail_mb);
+                view.idle_mem_limit_mb = Some(b.idle_mem_limit_mb);
+                view.mem_pressured = Some(b.mem_pressured);
+                if let Some(ex) = b.excluded_idle {
+                    view.state = ex;
+                } else {
+                    idle_ok = true;
+                }
+            }
+            while gi < g_len && self.gap_visits[gi].worker_id < wid {
+                gi += 1;
+            }
+            let mut saw_gap = false;
+            if gi < g_len && self.gap_visits[gi].worker_id == wid {
+                let g = self.gap_visits[gi];
+                gi += 1;
+                saw_gap = true;
+                view.has_gap = Some(true);
+                view.in_dispatch_pool = Some(g.in_dispatch_pool);
+                view.gap_secs = Some(g.gap_secs);
+                view.queue_secs = Some(g.queue_secs);
+                if view.state == CandidateState::EligiblePendingBudget
+                    && let Some(next_state) = g.outcome.excluded_state()
+                {
+                    view.state = next_state;
+                }
+            }
+            if self.gaps_scanned && idle_ok && !saw_gap {
+                view.has_gap = Some(false);
+                if view.state == CandidateState::EligiblePendingBudget {
+                    view.state = CandidateState::ExcludedNoGap;
+                }
+            }
+            while mi < m_len && self.mem_retry_excluded[mi] < wid {
+                mi += 1;
+            }
+            if mi < m_len && self.mem_retry_excluded[mi] == wid {
+                mi += 1;
+                view.state = CandidateState::ExcludedMemoryRetry;
+            }
+            while si < s_len && self.scored[si].worker_id < wid {
+                si += 1;
+            }
+            if si < s_len && self.scored[si].worker_id == wid {
+                let s = self.scored[si];
+                si += 1;
+                view.effective_threads = s.effective_threads;
+                view.state = CandidateState::Scored;
+                view.scored = true;
+                view.avoid = Some(s.avoid);
+                view.gap_secs = Some(s.gap_secs);
+                view.queue_secs = Some(s.queue_secs);
+                view.fetch_secs = Some(s.fetch_secs);
+                view.fetch_source = s.fetch_source;
+                view.estimate_core_secs = Some(s.estimate_core_secs);
+                view.compute_secs = Some(s.compute_secs);
+                view.avoid_penalty_secs = Some(s.avoid_penalty_secs);
+                view.finish_secs = Some(s.finish_secs);
+                view.item_max_parallelism = s.item_max_parallelism;
+                view.scoring_parallelism = s.scoring_parallelism;
+                view.units = Some(s.units);
+            }
+            out.push(view);
+        }
+        out
+    }
+
+    fn failure_signature(&self, materialized: &[CandidateView]) -> u64 {
         let mut h = 0xcbf2_9ce4_8422_2325_u64;
         h = fnv1a_byte(h, self.outcome as u8);
-        h = fnv1a_u64(h, self.chunk_id);
-        h = fnv1a_byte(h, u8::from(self.is_retry));
+        h = fnv1a_u64(h, self.chunk_id.unwrap_or(u64::MAX));
+        h = fnv1a_byte(h, self.is_retry.map_or(2, u8::from));
         if let Some(t) = self.tile {
             h = fnv1a_u64(h, t.rows_start as u64);
             h = fnv1a_u64(h, t.rows_end as u64);
@@ -540,8 +877,7 @@ impl RankPlacementCapture {
             }
         }
         h = fnv1a_u64(h, u64::from(self.total_nodes));
-        let len = usize::from(self.recorded_nodes);
-        for c in &self.candidates[..len] {
+        for c in materialized {
             h = fnv1a_u64(h, c.worker_id);
             h = fnv1a_byte(h, c.state as u8);
             h = fnv1a_u64(h, u64::from(c.effective_threads));
@@ -554,6 +890,11 @@ impl RankPlacementCapture {
             scan.rank_truncated_frames.fetch_add(1, Relaxed);
         }
         let granted = self.outcome == RankFrameOutcome::Granted;
+        let materialized = if granted {
+            None
+        } else {
+            Some(self.materialize_candidates())
+        };
         let (key, identifiable, suppressed_before) = if granted {
             scan.rank_granted_frames.fetch_add(1, Relaxed);
             let session = winner_session.unwrap_or_default();
@@ -569,7 +910,7 @@ impl RankPlacementCapture {
             (Some(key), identifiable, 0u64)
         } else {
             scan.rank_failed_frames.fetch_add(1, Relaxed);
-            let sig = self.failure_signature();
+            let sig = self.failure_signature(materialized.as_deref().unwrap_or(&[]));
             let emitted = scan.rank_failed_emitted.load(Relaxed);
             let prev_sig = scan.rank_failed_last_sig.load(Relaxed);
             let should_emit =
@@ -594,19 +935,22 @@ impl RankPlacementCapture {
             )
         };
         let frame_id = RANK_FRAME_SEQ.fetch_add(1, Relaxed);
-        let len = usize::from(self.recorded_nodes);
         let action = if granted {
-            Some(if self.tile.is_some_and(|t| t.spill) {
-                "corr_pair_spill"
+            if let Some(t) = self.tile {
+                Some(if t.spill {
+                    "corr_pair_spill"
+                } else {
+                    "corr_matrix"
+                })
             } else {
-                "corr_matrix"
-            })
+                self.payload_action
+            }
         } else {
             None
         };
         event("rank_placement", || {
-            let candidates: Vec<serde_json::Value> =
-                self.candidates[..len].iter().map(candidate_json).collect();
+            let views = materialized.unwrap_or_else(|| self.materialize_candidates());
+            let candidates: Vec<serde_json::Value> = views.iter().map(candidate_json).collect();
             let winner = if granted {
                 let mut w = json!({
                     "worker_id": self.winner_worker_id,
@@ -616,10 +960,13 @@ impl RankPlacementCapture {
                     "occupancy": self.occupancy,
                     "requested_mb": self.requested_mb,
                     "deadline_ms": self.deadline_ms,
-                    "finish_secs": self.winner_candidate.and_then(|c| finite(c.finish_secs)),
+                    "finish_secs": self.winner_candidate.and_then(|c| finite(c.scored.finish_secs)),
                 });
                 if let (Some(wc), Some(map)) = (self.winner_candidate, w.as_object_mut()) {
-                    map.insert("details".into(), candidate_json(&wc));
+                    map.insert(
+                        "details".into(),
+                        candidate_json(&CandidateView::from_winner(wc)),
+                    );
                 }
                 w
             } else {
@@ -636,7 +983,7 @@ impl RankPlacementCapture {
                 "attempt_id": granted.then_some(self.attempt_id),
                 "winning_other_batch_id": self.winning_other_batch_id,
                 "chunk_id": self.chunk_id,
-                "range": [self.range_start, self.range_end],
+                "range": self.range_start.zip(self.range_end).map(|(s, e)| [s, e]),
                 "is_ordered": self.is_ordered,
                 "batch_len": self.batch_len,
                 "is_retry": self.is_retry,
@@ -647,7 +994,7 @@ impl RankPlacementCapture {
                 "blocked_reason": self.blocked_reason,
                 "local_enabled": self.local_enabled,
                 "concentrate": self.concentrate,
-                "unit_core_secs": finite(self.unit_core_secs),
+                "unit_core_secs": self.unit_core_secs.and_then(finite),
                 "cold_fetch_secs": finite(self.cold_fetch_secs),
                 "tie_break": "strict_lt_worker_id_asc",
                 "total_nodes": self.total_nodes,

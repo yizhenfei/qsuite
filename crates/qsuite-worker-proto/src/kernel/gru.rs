@@ -1049,12 +1049,12 @@ impl KernelSession<'_> {
                 let scratch = self.scratch.clone();
                 if let Some(rc) = rc.as_deref_mut() {
                     let same_factor = left.0 == right.0;
-                    rc.pool_threads = self.pool.num_threads();
-                    rc.effective_pool_threads = self.pool.effective_threads();
+                    rc.pool_threads = Some(self.pool.num_threads());
+                    rc.effective_pool_threads = Some(self.pool.effective_threads());
                     let fc_before = admission.map_or((0, 0), ChunkAdmission::field_cache_counts);
                     let meter_before = ComputePool::peek_batch_meter();
                     let wall_start = Instant::now();
-                    let spill_probe = Arc::new(crate::observe::RankCorrSpillProbe::default());
+                    let spill_probe = Arc::new(crate::observe::RankCorrSpillProbe::new());
                     let spill_probe_worker = Arc::clone(&spill_probe);
                     let (rows, pool_stats) = self.pool.evaluate_cancellable(
                         vec![(left, right)],
@@ -1076,34 +1076,38 @@ impl KernelSession<'_> {
                     let fc_after = admission.map_or((0, 0), ChunkAdmission::field_cache_counts);
                     let mut stats = crate::observe::RankCorrSpillStats {
                         same_factor,
-                        base_prepare_wall_us: spill_probe
-                            .base_prepare_wall_us
-                            .load(Ordering::Relaxed),
-                        left_visit_wall_us: spill_probe.left_visit_wall_us.load(Ordering::Relaxed),
-                        sync_wall_us: spill_probe.sync_wall_us.load(Ordering::Relaxed),
-                        right_visit_wall_us: spill_probe
-                            .right_visit_wall_us
-                            .load(Ordering::Relaxed),
-                        scratch_bytes_written: spill_probe
-                            .scratch_bytes_written
-                            .load(Ordering::Relaxed),
+                        base_prepare_wall_us: crate::observe::RankCorrSpillProbe::load_opt(
+                            &spill_probe.base_prepare_wall_us,
+                        ),
+                        left_visit_wall_us: crate::observe::RankCorrSpillProbe::load_opt(
+                            &spill_probe.left_visit_wall_us,
+                        ),
+                        sync_wall_us: crate::observe::RankCorrSpillProbe::load_opt(
+                            &spill_probe.sync_wall_us,
+                        ),
+                        right_visit_wall_us: crate::observe::RankCorrSpillProbe::load_opt(
+                            &spill_probe.right_visit_wall_us,
+                        ),
+                        scratch_bytes_written: crate::observe::RankCorrSpillProbe::load_opt(
+                            &spill_probe.scratch_bytes_written,
+                        ),
                         pairs_planned: 1,
                         pairs_completed: 0,
                         pool: crate::observe::RankCorrPoolPhase {
                             executed: true,
-                            wall_us,
-                            pool_wall_us: crate::observe::us(
+                            wall_us: Some(wall_us),
+                            pool_wall_us: Some(crate::observe::us(
                                 meter_after.wall.saturating_sub(meter_before.wall),
-                            ),
-                            pool_busy_us: crate::observe::us(
+                            )),
+                            pool_busy_us: Some(crate::observe::us(
                                 meter_after.busy.saturating_sub(meter_before.busy),
-                            ),
-                            pool_queue_us: crate::observe::us(
+                            )),
+                            pool_queue_us: Some(crate::observe::us(
                                 meter_after.queue.saturating_sub(meter_before.queue),
-                            ),
-                            pool_queue_max_ms: pool_stats.queue_wait_max_ms,
-                            pool_tail_idle_ms: pool_stats.tail_idle_ms,
-                            pool_active_workers_max: pool_stats.active_workers,
+                            )),
+                            pool_queue_max_ms: Some(pool_stats.queue_wait_max_ms),
+                            pool_tail_idle_ms: Some(pool_stats.tail_idle_ms),
+                            pool_active_workers_max: Some(pool_stats.active_workers),
                         },
                         field_cache_hits: fc_after.0.saturating_sub(fc_before.0),
                         field_cache_requests: fc_after.1.saturating_sub(fc_before.1),
@@ -1149,8 +1153,8 @@ impl KernelSession<'_> {
                     admission.map_or((0, 0), ChunkAdmission::field_cache_counts)
                 };
                 if let Some(rc) = rc.as_deref_mut() {
-                    rc.pool_threads = self.pool.num_threads();
-                    rc.effective_pool_threads = self.pool.effective_threads();
+                    rc.pool_threads = Some(self.pool.num_threads());
+                    rc.effective_pool_threads = Some(self.pool.effective_threads());
                 }
                 let observe_rc = rc.is_some();
                 let mut prepare_stats =
@@ -1175,7 +1179,7 @@ impl KernelSession<'_> {
                                 .map_err(ProtoError::from)
                         });
                     if let (Some(ps), Some(s)) = (prepare_stats.as_mut(), base_start) {
-                        ps.base_prepare_wall_us = crate::observe::us(s.elapsed());
+                        ps.base_prepare_wall_us = Some(crate::observe::us(s.elapsed()));
                     }
                     let base = base_res?;
                     // A matrix uses signals aligned to the base grid. Keep these
@@ -1211,7 +1215,7 @@ impl KernelSession<'_> {
                         Ok(())
                     })();
                     if let (Some(ps), Some(s)) = (prepare_stats.as_mut(), lookup_start) {
-                        ps.cache_lookup_wall_us = crate::observe::us(s.elapsed());
+                        ps.cache_lookup_wall_us = Some(crate::observe::us(s.elapsed()));
                     }
                     lookup_res?;
                     // Run GRU projections directly on the leased core and release the
@@ -1230,7 +1234,7 @@ impl KernelSession<'_> {
                     if let Some(ps) = prepare_stats.as_mut() {
                         ps.gru_miss_sources = gru_sources.len();
                         ps.pool_miss_sources = pool_sources.len();
-                        ps.skipped_projection = ps.panel_cache_misses == 0;
+                        ps.skipped_projection = Some(ps.panel_cache_misses == 0);
                     }
                     Ok((base, scope, panels, gru_sources, pool_sources))
                 })();
@@ -1270,7 +1274,7 @@ impl KernelSession<'_> {
                         let lease_start = observe_rc.then(Instant::now);
                         let lease = self.lease_external(1, stop);
                         if let (Some(gs), Some(s)) = (gru_stats.as_mut(), lease_start) {
-                            gs.lease_wait_us = crate::observe::us(s.elapsed());
+                            gs.lease_wait_us = Some(crate::observe::us(s.elapsed()));
                         }
                         let lease = lease?;
                         for (id, source, origin) in gru_sources {
@@ -1301,12 +1305,15 @@ impl KernelSession<'_> {
                         Ok(())
                     })();
                     if let (Some(mut gs), Some(ws)) = (gru_stats, gru_wall) {
-                        gs.wall_us = crate::observe::us(ws.elapsed());
+                        gs.wall_us = Some(crate::observe::us(ws.elapsed()));
                         if let Some(eb) = ext_before {
                             let ea = super::peek_external_meter();
-                            gs.ext_wall_us = crate::observe::us(ea.wall.saturating_sub(eb.wall));
-                            gs.ext_busy_us = crate::observe::us(ea.busy.saturating_sub(eb.busy));
-                            gs.ext_queue_us = crate::observe::us(ea.queue.saturating_sub(eb.queue));
+                            gs.ext_wall_us =
+                                Some(crate::observe::us(ea.wall.saturating_sub(eb.wall)));
+                            gs.ext_busy_us =
+                                Some(crate::observe::us(ea.busy.saturating_sub(eb.busy)));
+                            gs.ext_queue_us =
+                                Some(crate::observe::us(ea.queue.saturating_sub(eb.queue)));
                         }
                         let fc_after = fc_counts(admission);
                         gs.field_cache_hits = fc_after.0.saturating_sub(fc_before.0);
@@ -1384,16 +1391,24 @@ impl KernelSession<'_> {
                             },
                         );
                         if let Some(ps) = pool_stats_obs.as_mut() {
-                            ps.pool.pool_queue_max_ms =
-                                ps.pool.pool_queue_max_ms.max(batch_stats.queue_wait_max_ms);
-                            ps.pool.pool_tail_idle_ms = ps
-                                .pool
-                                .pool_tail_idle_ms
-                                .saturating_add(batch_stats.tail_idle_ms);
-                            ps.pool.pool_active_workers_max = ps
-                                .pool
-                                .pool_active_workers_max
-                                .max(batch_stats.active_workers);
+                            ps.pool.pool_queue_max_ms = Some(
+                                ps.pool
+                                    .pool_queue_max_ms
+                                    .unwrap_or(0)
+                                    .max(batch_stats.queue_wait_max_ms),
+                            );
+                            ps.pool.pool_tail_idle_ms = Some(
+                                ps.pool
+                                    .pool_tail_idle_ms
+                                    .unwrap_or(0)
+                                    .saturating_add(batch_stats.tail_idle_ms),
+                            );
+                            ps.pool.pool_active_workers_max = Some(
+                                ps.pool
+                                    .pool_active_workers_max
+                                    .unwrap_or(0)
+                                    .max(batch_stats.active_workers),
+                            );
                         }
                         check_stop(stop)?;
                         for row in panel_rows {
@@ -1410,14 +1425,16 @@ impl KernelSession<'_> {
                 })();
                 if let Some(mut ps) = pool_stats_obs {
                     if let Some(ws) = pool_wall {
-                        ps.pool.wall_us = crate::observe::us(ws.elapsed());
+                        ps.pool.wall_us = Some(crate::observe::us(ws.elapsed()));
                     }
                     if let Some(mb) = pool_meter_before {
                         let ma = ComputePool::peek_batch_meter();
-                        ps.pool.pool_wall_us = crate::observe::us(ma.wall.saturating_sub(mb.wall));
-                        ps.pool.pool_busy_us = crate::observe::us(ma.busy.saturating_sub(mb.busy));
+                        ps.pool.pool_wall_us =
+                            Some(crate::observe::us(ma.wall.saturating_sub(mb.wall)));
+                        ps.pool.pool_busy_us =
+                            Some(crate::observe::us(ma.busy.saturating_sub(mb.busy)));
                         ps.pool.pool_queue_us =
-                            crate::observe::us(ma.queue.saturating_sub(mb.queue));
+                            Some(crate::observe::us(ma.queue.saturating_sub(mb.queue)));
                     }
                     let fc_after = fc_counts(admission);
                     ps.field_cache_hits = fc_after.0.saturating_sub(pool_fc_before.0);
@@ -1488,18 +1505,20 @@ impl KernelSession<'_> {
                 );
                 if let Some(ps) = pair_stats_obs.as_mut() {
                     if let Some(ws) = pair_wall {
-                        ps.pool.wall_us = crate::observe::us(ws.elapsed());
+                        ps.pool.wall_us = Some(crate::observe::us(ws.elapsed()));
                     }
                     if let Some(mb) = pair_meter_before {
                         let ma = ComputePool::peek_batch_meter();
-                        ps.pool.pool_wall_us = crate::observe::us(ma.wall.saturating_sub(mb.wall));
-                        ps.pool.pool_busy_us = crate::observe::us(ma.busy.saturating_sub(mb.busy));
+                        ps.pool.pool_wall_us =
+                            Some(crate::observe::us(ma.wall.saturating_sub(mb.wall)));
+                        ps.pool.pool_busy_us =
+                            Some(crate::observe::us(ma.busy.saturating_sub(mb.busy)));
                         ps.pool.pool_queue_us =
-                            crate::observe::us(ma.queue.saturating_sub(mb.queue));
+                            Some(crate::observe::us(ma.queue.saturating_sub(mb.queue)));
                     }
-                    ps.pool.pool_queue_max_ms = batch_stats.queue_wait_max_ms;
-                    ps.pool.pool_tail_idle_ms = batch_stats.tail_idle_ms;
-                    ps.pool.pool_active_workers_max = batch_stats.active_workers;
+                    ps.pool.pool_queue_max_ms = Some(batch_stats.queue_wait_max_ms);
+                    ps.pool.pool_tail_idle_ms = Some(batch_stats.tail_idle_ms);
+                    ps.pool.pool_active_workers_max = Some(batch_stats.active_workers);
                 }
                 let pair_res = (|| -> Result<Vec<_>, ProtoError> {
                     check_stop(stop)?;

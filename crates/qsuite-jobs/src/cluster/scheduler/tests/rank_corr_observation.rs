@@ -119,27 +119,37 @@ fn corr_batch(task_id: u64, batch_id: u64, input: Arc<Input>) -> ComputeBatch {
 }
 
 /// Offline replay verifier matching `scheduler.rs` strict `<` over ascending `worker_id`.
+/// Excludes non-granted, truncated, incomplete, empty-scored, or missing-field frames.
 fn replay_winner(cap: &RankPlacementCapture, use_alt_par: bool) -> Option<u64> {
+    if cap.outcome != RankFrameOutcome::Granted {
+        return None;
+    }
     if cap.truncated_nodes > 0 {
         return None;
     }
-    let len = usize::from(cap.recorded_nodes);
-    let mut scored: Vec<_> = cap.candidates[..len]
+    let views = cap.materialize_candidates();
+    if views.len() as u32 != cap.total_nodes {
+        return None;
+    }
+    let mut scored: Vec<_> = views
         .iter()
         .filter(|c| c.state == CandidateState::Scored && c.scored)
         .collect();
+    if scored.is_empty() {
+        return None;
+    }
     scored.sort_by_key(|c| c.worker_id);
     let mut best: Option<(u64, f64)> = None;
     for c in scored {
         let par = if use_alt_par {
-            c.item_max_parallelism.min(c.effective_threads).max(1)
+            c.item_max_parallelism?.min(c.effective_threads).max(1)
         } else {
-            c.scoring_parallelism.max(1)
+            c.scoring_parallelism?.max(1)
         };
-        let finish = c.queue_secs
-            + c.fetch_secs
-            + c.estimate_core_secs / f64::from(par)
-            + c.avoid_penalty_secs;
+        let finish = c.queue_secs?
+            + c.fetch_secs?
+            + c.estimate_core_secs? / f64::from(par)
+            + c.avoid_penalty_secs?;
         if !finish.is_finite() {
             return None;
         }
@@ -171,12 +181,15 @@ fn ordered_rank_corr_captures_parallel_1_blindness_and_matches_off_vs_on_invaria
     s_off.cold_fetch_secs = 2.0;
     s_on.cold_fetch_secs = 2.0;
 
-    let c_off = s_off.next(&mut nodes_off, true, now).unwrap().unwrap();
+    let (c_off, cnt_off) = measure_next_calls(|| s_off.next(&mut nodes_off, true, now).unwrap());
+    let c_off = c_off.unwrap();
     let mut cap = RankPlacementCapture::for_batch(10);
-    let c_on = s_on
-        .next_observed(&mut nodes_on, true, now, Some(&mut cap))
-        .unwrap()
-        .unwrap();
+    let (c_on, cnt_on) = measure_next_calls(|| {
+        s_on.next_observed(&mut nodes_on, true, now, Some(&mut cap))
+            .unwrap()
+    });
+    let c_on = c_on.unwrap();
+    assert_eq!(cnt_off, cnt_on);
 
     // Observe OFF vs ON invariance.
     assert_eq!(c_off.worker, c_on.worker);
@@ -192,15 +205,27 @@ fn ordered_rank_corr_captures_parallel_1_blindness_and_matches_off_vs_on_invaria
     assert_eq!(cap.batch_len, 3);
     assert_eq!(cap.total_nodes, 2);
     assert_eq!(cap.truncated_nodes, 0);
-    let n1 = &cap.candidates[0];
-    let n2 = &cap.candidates[1];
+    assert_eq!(cap.concentrate, Some(false));
+    assert_eq!(cap.is_retry, Some(false));
+    let views = cap.materialize_candidates();
+    let n1 = &views[0];
+    let n2 = &views[1];
     assert_eq!(n1.fetch_source, Some(FetchSource::ColdGlobalLocalHalf));
     assert_eq!(n2.fetch_source, Some(FetchSource::ColdGlobal));
-    assert_eq!(n1.scoring_parallelism, 1);
-    assert_eq!(n2.scoring_parallelism, 1);
-    assert_eq!(n1.item_max_parallelism, units.min(u32::MAX as usize) as u32);
-    assert_eq!(n2.item_max_parallelism, units.min(u32::MAX as usize) as u32);
+    assert_eq!(n1.scoring_parallelism, Some(1));
+    assert_eq!(n2.scoring_parallelism, Some(1));
+    assert_eq!(
+        n1.item_max_parallelism,
+        Some(units.min(u32::MAX as usize) as u32)
+    );
+    assert_eq!(
+        n2.item_max_parallelism,
+        Some(units.min(u32::MAX as usize) as u32)
+    );
 
+    // Non-granted capture cannot be replayed until granted.
+    assert_eq!(replay_winner(&cap, false), None);
+    cap.outcome = RankFrameOutcome::Granted;
     // Offline replay reproduces original winner and detects flip under alternate parallelism.
     assert_eq!(replay_winner(&cap, false), Some(1));
     assert_eq!(replay_winner(&cap, true), Some(2));
@@ -238,11 +263,10 @@ fn non_ordered_single_item_uses_full_parallelism_and_strict_lt_tie_break() {
     assert_eq!(c.worker, 2);
     assert!(!cap.is_ordered);
     assert_eq!(cap.batch_len, 1);
-    assert_eq!(cap.candidates[0].scoring_parallelism, 8);
-    assert_eq!(
-        cap.candidates[0].fetch_source,
-        Some(FetchSource::DefaultCold)
-    );
+    let views = cap.materialize_candidates();
+    assert_eq!(views[0].scoring_parallelism, Some(8));
+    assert_eq!(views[0].fetch_source, Some(FetchSource::DefaultCold));
+    cap.outcome = RankFrameOutcome::Granted;
     assert_eq!(replay_winner(&cap, false), Some(2));
     assert_eq!(replay_winner(&cap, true), Some(2));
 }
@@ -301,19 +325,37 @@ fn captures_exclusion_states_screening_failures_and_truncates_over_32_nodes() {
     );
     assert!(cap.captured);
     assert_eq!(cap.outcome, RankFrameOutcome::NoCandidate);
-    let state_of = |wid: u64| {
-        cap.candidates[..usize::from(cap.recorded_nodes)]
-            .iter()
-            .find(|c| c.worker_id == wid)
-            .unwrap()
-            .state
-    };
-    assert_eq!(state_of(1), CandidateState::IneligibleDraining);
-    assert_eq!(state_of(2), CandidateState::IneligibleLocalDisabled);
-    assert_eq!(state_of(3), CandidateState::IneligibleCapability);
-    assert_eq!(state_of(4), CandidateState::ExcludedIdleMemory);
-    assert_eq!(state_of(5), CandidateState::ExcludedCurrentMemory);
-    assert_eq!(state_of(6), CandidateState::ExcludedNoGap);
+    let views = cap.materialize_candidates();
+    let view_of = |wid: u64| views.iter().find(|c| c.worker_id == wid).unwrap();
+    assert_eq!(view_of(1).state, CandidateState::IneligibleDraining);
+    assert_eq!(view_of(2).state, CandidateState::IneligibleLocalDisabled);
+    assert_eq!(view_of(3).state, CandidateState::IneligibleCapability);
+    assert_eq!(view_of(4).state, CandidateState::ExcludedIdleMemory);
+    assert_eq!(view_of(5).state, CandidateState::ExcludedCurrentMemory);
+    assert_eq!(view_of(6).state, CandidateState::ExcludedNoGap);
+    // Unevaluated fields remain explicitly None (never filled with false or 0).
+    // Note: gaps() runs for all nodes matching `local || n.remote()`, so draining (1) and
+    // incapable (3) are visited by in_dispatch_pool() during gap filtering, while local_disabled (2) is not.
+    assert!(view_of(2).in_dispatch_pool.is_none());
+    assert!(view_of(2).has_gap.is_none());
+    for wid in [1, 2, 3] {
+        let v = view_of(wid);
+        assert!(v.mem_pressured.is_none());
+        assert!(v.demand_memory_mb.is_none());
+        assert!(v.avoid.is_none());
+    }
+    assert_eq!(view_of(4).has_gap, Some(true));
+    assert!(view_of(4).avoid.is_none());
+    assert!(view_of(4).finish_secs.is_none());
+    assert_eq!(view_of(5).in_dispatch_pool, Some(true));
+    assert_eq!(view_of(5).has_gap, Some(true));
+    assert!(view_of(5).avoid.is_none());
+    assert_eq!(view_of(6).has_gap, Some(false));
+    assert!(view_of(6).in_dispatch_pool.is_none());
+    assert!(view_of(6).gap_secs.is_none());
+    assert!(view_of(6).queue_secs.is_none());
+    assert!(cap.unit_core_secs.is_none());
+    assert_eq!(replay_winner(&cap, false), None);
 
     // 2. Empty cluster -> NoEligibleNodes.
     let mut empty = BTreeMap::new();
@@ -324,6 +366,7 @@ fn captures_exclusion_states_screening_failures_and_truncates_over_32_nodes() {
             .is_none()
     );
     assert_eq!(cap_empty.outcome, RankFrameOutcome::NoEligibleNodes);
+    assert!(cap_empty.unit_core_secs.is_none());
 
     // 3. > 32 nodes truncates candidate array at 32 while preserving winner at node #35.
     let mut many = BTreeMap::new();
@@ -344,6 +387,15 @@ fn captures_exclusion_states_screening_failures_and_truncates_over_32_nodes() {
     assert_eq!(usize::from(cap_many.recorded_nodes), MAX_RANK_CANDIDATES);
     assert_eq!(cap_many.truncated_nodes, 3);
     assert_eq!(cap_many.winner_candidate.unwrap().worker_id, 35);
+    assert!(
+        cap_many
+            .winner_candidate
+            .unwrap()
+            .scored
+            .scoring_parallelism
+            .is_some()
+    );
+    cap_many.outcome = RankFrameOutcome::Granted;
     // Truncated frames must be excluded from offline replay denominator.
     assert_eq!(replay_winner(&cap_many, false), None);
 
@@ -378,6 +430,14 @@ fn captures_exclusion_states_screening_failures_and_truncates_over_32_nodes() {
             .is_none()
     );
     assert_eq!(cap_bo.outcome, RankFrameOutcome::Backoff);
+    assert_eq!(cap_bo.is_retry, Some(true));
+    assert_eq!(cap_bo.chunk_id, Some(0));
+    assert_eq!((cap_bo.range_start, cap_bo.range_end), (Some(0), Some(1)));
+    assert_eq!(cap_bo.memory_retry, Some(false));
+    assert_eq!(cap_bo.busy_retries, Some(2));
+    assert_eq!(cap_bo.avoid_worker, Some(1));
+    assert!(cap_bo.concentrate.is_none());
+    assert!(cap_bo.unit_core_secs.is_none());
 
     retry_s.batches.get_mut(&40).unwrap().retries[0].retry_at = now;
     let mut cap_retry = RankPlacementCapture::for_batch(40);
@@ -386,14 +446,17 @@ fn captures_exclusion_states_screening_failures_and_truncates_over_32_nodes() {
         .unwrap()
         .unwrap();
     assert_eq!(c_retry.worker, 2);
-    assert!(cap_retry.is_retry);
-    assert_eq!(cap_retry.busy_retries, 2);
+    assert_eq!(cap_retry.is_retry, Some(true));
+    assert_eq!(cap_retry.busy_retries, Some(2));
     assert_eq!(cap_retry.avoid_worker, Some(1));
     assert_eq!(cap_retry.tile, Some(tile_id));
+    let retry_views = cap_retry.materialize_candidates();
     assert_eq!(
-        cap_retry.candidates[0].avoid_penalty_secs.to_bits(),
+        retry_views[0].avoid_penalty_secs.unwrap().to_bits(),
         WINDOW.to_bits()
     );
+    assert_eq!(retry_views[0].avoid, Some(true));
+    assert_eq!(retry_views[1].avoid, Some(false));
 }
 
 #[test]
@@ -407,7 +470,7 @@ fn failed_frame_emission_is_bounded_and_counts_suppressed_and_truncated_frames()
         let mut cap = RankPlacementCapture::for_batch(77);
         cap.captured = true;
         cap.outcome = RankFrameOutcome::NoCandidate;
-        cap.chunk_id = i;
+        cap.chunk_id = Some(i);
         if i == 0 {
             cap.truncated_nodes = 2;
         }
@@ -454,8 +517,9 @@ fn covers_fetch_sources_surplus_concentrate_starving_and_flow_outcomes() {
     s.next_observed(&mut nodes, true, now, Some(&mut cap))
         .unwrap()
         .unwrap();
+    let views = cap.materialize_candidates();
     let fsrc = |wid: u64| {
-        cap.candidates[..usize::from(cap.recorded_nodes)]
+        views
             .iter()
             .find(|c| c.worker_id == wid)
             .unwrap()
@@ -486,13 +550,8 @@ fn covers_fetch_sources_surplus_concentrate_starving_and_flow_outcomes() {
         .unwrap();
     assert_eq!(choice.batch, 60);
     assert_eq!(choice.worker, 2);
-    let st60 = |wid: u64| {
-        cap60.candidates[..usize::from(cap60.recorded_nodes)]
-            .iter()
-            .find(|c| c.worker_id == wid)
-            .unwrap()
-            .state
-    };
+    let views60 = cap60.materialize_candidates();
+    let st60 = |wid: u64| views60.iter().find(|c| c.worker_id == wid).unwrap().state;
     assert_eq!(st60(1), CandidateState::ExcludedStarvingReserved);
 
     // SameFlow when an earlier batch of the same flow already picked a choice.
@@ -504,6 +563,7 @@ fn covers_fetch_sources_surplus_concentrate_starving_and_flow_outcomes() {
         .unwrap()
         .unwrap();
     assert_eq!(cap71.outcome, RankFrameOutcome::SameFlow);
+    assert!(cap71.concentrate.is_none());
 
     // Concentrate excludes surplus node 2 when retained node 1 can accept work.
     let mut s4 = ComputeScheduler::default();
@@ -515,11 +575,14 @@ fn covers_fetch_sources_surplus_concentrate_starving_and_flow_outcomes() {
         .unwrap()
         .unwrap();
     assert_eq!(c80.worker, 1);
-    assert!(cap80.concentrate);
+    assert_eq!(cap80.concentrate, Some(true));
+    let views80 = cap80.materialize_candidates();
     assert_eq!(
-        cap80.candidates[1].state,
+        views80[1].state,
         CandidateState::ExcludedSurplusConcentrated
     );
+    assert!(views80[1].avoid.is_none());
+    assert!(views80[1].fetch_secs.is_none());
 
     // LookaheadCap on ordered stream when cursor > delivered and active >= lookahead_cap.
     let mut s5 = ComputeScheduler::default();
@@ -535,4 +598,1099 @@ fn covers_fetch_sources_surplus_concentrate_starving_and_flow_outcomes() {
             .is_none()
     );
     assert_eq!(cap81.outcome, RankFrameOutcome::LookaheadCap);
+    let views81 = cap81.materialize_candidates();
+    assert_eq!(views81[0].state, CandidateState::Admitted);
+    assert_eq!(views81[1].state, CandidateState::Admitted);
+    assert!(views81[0].finish_secs.is_none());
+    assert!(cap81.unit_core_secs.is_none());
+    assert_eq!(replay_winner(&cap81, false), None);
+}
+
+#[test]
+fn off_vs_on_call_counts_and_short_circuits_are_identical_across_all_scenarios() {
+    let now = Instant::now();
+    let check_pair = |name: &str,
+                      mut s_off: ComputeScheduler,
+                      mut s_on: ComputeScheduler,
+                      mut nodes_off: BTreeMap<u64, Node>,
+                      mut nodes_on: BTreeMap<u64, Node>,
+                      target_batch: u64,
+                      local: bool| {
+        let (out_off, cnt_off) =
+            measure_next_calls(|| s_off.next(&mut nodes_off, local, now).unwrap());
+        let mut cap = RankPlacementCapture::for_batch(target_batch);
+        let (out_on, cnt_on) = measure_next_calls(|| {
+            s_on.next_observed(&mut nodes_on, local, now, Some(&mut cap))
+                .unwrap()
+        });
+        assert_eq!(cnt_off, cnt_on, "call-count mismatch in scenario {name}");
+        assert_eq!(
+            out_off.as_ref().map(|c| (
+                c.worker,
+                c.batch,
+                c.end,
+                c.estimate.to_bits(),
+                c.finish.to_bits()
+            )),
+            out_on.as_ref().map(|c| (
+                c.worker,
+                c.batch,
+                c.end,
+                c.estimate.to_bits(),
+                c.finish.to_bits()
+            )),
+            "choice mismatch in scenario {name}"
+        );
+        let winner_worker = out_on.as_ref().map(|c| c.worker);
+        if let (Some(c_off), Some(c_on)) = (out_off, out_on) {
+            let w_off = c_off.worker;
+            let w_on = c_on.worker;
+            let a_off = s_off.charge(c_off, &nodes_off[&w_off], 1, 100, now);
+            let a_on = s_on.charge(c_on, &nodes_on[&w_on], 1, 100, now);
+            assert_eq!(a_off.load.threads, a_on.load.threads, "{name}");
+            assert_eq!(a_off.requested_mb, a_on.requested_mb, "{name}");
+            assert_eq!(a_off.load.occupancy, a_on.load.occupancy, "{name}");
+        }
+        let delta = serde_json::json!({
+            "gap": cnt_on.gap as i64 - cnt_off.gap as i64,
+            "usable": cnt_on.usable as i64 - cnt_off.usable as i64,
+            "pinned_check": cnt_on.pinned_check as i64 - cnt_off.pinned_check as i64,
+            "capable": cnt_on.capable as i64 - cnt_off.capable as i64,
+            "idle_fits": cnt_on.idle_fits as i64 - cnt_off.idle_fits as i64,
+            "now_fits": cnt_on.now_fits as i64 - cnt_off.now_fits as i64,
+            "rejected": cnt_on.rejected as i64 - cnt_off.rejected as i64,
+            "starving_check": cnt_on.starving_check as i64 - cnt_off.starving_check as i64,
+            "can_admit": cnt_on.can_admit as i64 - cnt_off.can_admit as i64,
+            "in_dispatch_pool": cnt_on.in_dispatch_pool as i64 - cnt_off.in_dispatch_pool as i64,
+            "memory_retry_score": cnt_on.memory_retry_score as i64 - cnt_off.memory_retry_score as i64,
+            "idle_feasible_find": cnt_on.idle_feasible_find as i64 - cnt_off.idle_feasible_find as i64,
+            "any_budget_elem_cmp": cnt_on.any_budget_elem_cmp as i64 - cnt_off.any_budget_elem_cmp as i64,
+            "find_budget_elem_cmp": cnt_on.find_budget_elem_cmp as i64 - cnt_off.find_budget_elem_cmp as i64,
+            "fetch_secs": cnt_on.fetch_secs as i64 - cnt_off.fetch_secs as i64,
+            "avoid_check": cnt_on.avoid_check as i64 - cnt_off.avoid_check as i64,
+            "matrices_get": cnt_on.matrices_get as i64 - cnt_off.matrices_get as i64,
+        });
+        println!(
+            "CALL_COUNTS_SCENARIO:{}",
+            serde_json::json!({
+                "scenario": name,
+                "off": cnt_off,
+                "on": cnt_on,
+                "delta": delta,
+                "winner_worker": winner_worker,
+                "outcome": cap.outcome,
+                "recorded_nodes": cap.recorded_nodes,
+                "truncated_nodes": cap.truncated_nodes,
+                "total_nodes": cap.total_nodes,
+                "winner_detail_worker": cap.winner_candidate.map(|w| w.worker_id),
+            })
+        );
+        (cap, cnt_on)
+    };
+
+    // 1. Original 2-node idle eligible no-surplus counterexample.
+    let input = ordered_corr_input(3, 16);
+    let mut s1_off = ComputeScheduler::default();
+    let mut s1_on = ComputeScheduler::default();
+    s1_off.submit(corr_batch(1, 101, input.clone()), TaskPriority::Normal);
+    s1_on.submit(corr_batch(1, 101, input.clone()), TaskPriority::Normal);
+    let two = || {
+        BTreeMap::from([
+            (1, make_node(1, WorkerKind::Local, 4, 8192, true)),
+            (2, make_node(2, WorkerKind::Remote, 16, 8192, true)),
+        ])
+    };
+    let (cap1, cnt1) = check_pair(
+        "two_idle_no_surplus",
+        s1_off,
+        s1_on,
+        two(),
+        two(),
+        101,
+        true,
+    );
+    assert_eq!(cap1.recorded_nodes, 2);
+    assert_eq!(cap1.truncated_nodes, 0);
+    // Exact OFF/ON parity with Tinglan's reported baseline (no duplicates).
+    assert_eq!(cnt1.idle_fits, 5);
+    assert_eq!(cnt1.now_fits, 3);
+    assert_eq!(cnt1.can_admit, 2);
+    assert_eq!(cnt1.rejected, 2);
+    assert_eq!(cnt1.gap, 2);
+
+    // 2. Short-circuit paths (draining, local_disabled, !idle_fits, !now_fits, rejected, surplus concentrate).
+    let short_nodes = || {
+        let mut draining = make_node(1, WorkerKind::Remote, 8, 8192, true);
+        draining.state = WorkerState::Draining;
+        let local_off = make_node(2, WorkerKind::Local, 4, 8192, true);
+        let idle_fail = make_node(3, WorkerKind::Remote, 8, 1, true);
+        let mut now_fail = make_node(4, WorkerKind::Remote, 8, 8192, true);
+        now_fail.telemetry.memory_used_mb = 8190;
+        let rej = make_node(5, WorkerKind::Remote, 8, 8192, true);
+        let retained = make_node(6, WorkerKind::Remote, 8, 8192, true);
+        let surplus = make_node(7, WorkerKind::Remote, 16, 8192, true);
+        BTreeMap::from([
+            (1, draining),
+            (2, local_off),
+            (3, idle_fail),
+            (4, now_fail),
+            (5, rej),
+            (6, retained),
+            (7, surplus),
+        ])
+    };
+    let make_s2 = || {
+        let mut s = ComputeScheduler::default();
+        s.surplus.insert(7);
+        let mut b = corr_batch(2, 102, input.clone());
+        b.explicit_demand = Some(ResourceDemand {
+            memory_mb: 16,
+            ..Default::default()
+        });
+        b.retries.push(Chunk {
+            chunk_id: 0,
+            range: 0..1,
+            estimate: 10.,
+            retry_at: now,
+            memory_retry: false,
+            min_memory_mb: 0,
+            min_scratch_bytes: 0,
+            busy_retries: 1,
+            rejected: HashMap::from([(
+                (5, false),
+                Rejection {
+                    session: "secret-session-5".into(),
+                    available: u64::MAX,
+                    until: now + Duration::from_secs(60),
+                    reason: BlockedReason::Memory,
+                },
+            )]),
+            avoid: None,
+        });
+        s.submit(b, TaskPriority::Normal);
+        s
+    };
+    let (cap2, _) = check_pair(
+        "short_circuits_and_concentrate",
+        make_s2(),
+        make_s2(),
+        short_nodes(),
+        short_nodes(),
+        102,
+        false,
+    );
+    let v2 = cap2.materialize_candidates();
+    let v2_of = |wid: u64| v2.iter().find(|c| c.worker_id == wid).unwrap();
+    assert_eq!(v2_of(1).state, CandidateState::IneligibleDraining);
+    assert_eq!(v2_of(2).state, CandidateState::IneligibleLocalDisabled);
+    assert_eq!(v2_of(3).state, CandidateState::ExcludedIdleMemory);
+    assert_eq!(v2_of(4).state, CandidateState::ExcludedCurrentMemory);
+    assert_eq!(v2_of(5).state, CandidateState::ExcludedRejectedMemory);
+    assert_eq!(v2_of(6).state, CandidateState::Scored);
+    assert_eq!(v2_of(7).state, CandidateState::ExcludedSurplusConcentrated);
+    assert!(v2_of(7).avoid.is_none());
+    assert!(v2_of(7).fetch_secs.is_none());
+
+    // 3. Memory retry path.
+    let mem_nodes = || {
+        let mut pressured = make_node(1, WorkerKind::Remote, 8, 8192, true);
+        pressured.telemetry.memory_pressure = true;
+        let clean = make_node(2, WorkerKind::Remote, 8, 8192, true);
+        BTreeMap::from([(1, pressured), (2, clean)])
+    };
+    let make_s3 = || {
+        let mut s = ComputeScheduler::default();
+        let mut b = corr_batch(3, 103, input.clone());
+        b.retries.push(Chunk {
+            chunk_id: 0,
+            range: 0..1,
+            estimate: 10.,
+            retry_at: now,
+            memory_retry: true,
+            min_memory_mb: 0,
+            min_scratch_bytes: 0,
+            busy_retries: 1,
+            rejected: HashMap::new(),
+            avoid: None,
+        });
+        s.submit(b, TaskPriority::Normal);
+        s
+    };
+    let (cap3, _) = check_pair(
+        "memory_retry",
+        make_s3(),
+        make_s3(),
+        mem_nodes(),
+        mem_nodes(),
+        103,
+        true,
+    );
+    let v3 = cap3.materialize_candidates();
+    assert_eq!(v3[0].state, CandidateState::ExcludedMemoryRetry);
+    assert!(v3[0].finish_secs.is_none());
+    assert_eq!(v3[1].state, CandidateState::Scored);
+
+    // 4a. > 32 nodes truncated (35 all-idle scored, winner at #35 via non-ordered full parallelism).
+    let single_input = Arc::new(Input::new(corr_req(4), None).unwrap());
+    let many_scored = || {
+        let mut m = BTreeMap::new();
+        for id in 1..=35u64 {
+            let mut n = make_node(id, WorkerKind::Remote, 8, 8192, true);
+            if id == 35 {
+                n.telemetry.effective_threads = 32;
+                n.hello.compute_threads = 32;
+                n.hello.cpu_cores = 32;
+            }
+            m.insert(id, n);
+        }
+        m
+    };
+    let make_s4 = || {
+        let mut s = ComputeScheduler::default();
+        s.submit(
+            corr_batch(4, 104, single_input.clone()),
+            TaskPriority::Normal,
+        );
+        s
+    };
+    let (mut cap4, _) = check_pair(
+        "truncate_35_all_scored_winner_35",
+        make_s4(),
+        make_s4(),
+        many_scored(),
+        many_scored(),
+        104,
+        true,
+    );
+    assert_eq!(cap4.total_nodes, 35);
+    assert_eq!(usize::from(cap4.recorded_nodes), MAX_RANK_CANDIDATES);
+    assert_eq!(cap4.truncated_nodes, 3);
+    assert_eq!(cap4.winner_candidate.unwrap().worker_id, 35);
+    assert_eq!(cap4.winner_candidate.unwrap().effective_threads, 32);
+    cap4.outcome = RankFrameOutcome::Granted;
+    assert_eq!(replay_winner(&cap4, false), None);
+
+    // 5. Exact tie-break (worker_id 2 < 5).
+    let tie_nodes = || {
+        BTreeMap::from([
+            (5, make_node(5, WorkerKind::Remote, 8, 8192, true)),
+            (2, make_node(2, WorkerKind::Remote, 8, 8192, true)),
+        ])
+    };
+    let make_s5 = || {
+        let mut s = ComputeScheduler::default();
+        s.submit(corr_batch(5, 105, input.clone()), TaskPriority::Normal);
+        s
+    };
+    let (mut cap5, _) = check_pair(
+        "tie_break_strict_lt",
+        make_s5(),
+        make_s5(),
+        tie_nodes(),
+        tie_nodes(),
+        105,
+        true,
+    );
+    cap5.outcome = RankFrameOutcome::Granted;
+    assert_eq!(replay_winner(&cap5, false), Some(2));
+
+    // 6. Failed screening (all nodes excluded).
+    let fail_nodes = || {
+        let mut n1 = make_node(1, WorkerKind::Remote, 8, 8192, true);
+        n1.telemetry.memory_used_mb = 8190;
+        let n2 = make_node(2, WorkerKind::Remote, 8, 1, true);
+        BTreeMap::from([(1, n1), (2, n2)])
+    };
+    let make_s6 = || {
+        let mut s = ComputeScheduler::default();
+        let mut b = corr_batch(6, 106, input.clone());
+        b.explicit_demand = Some(ResourceDemand {
+            memory_mb: 16,
+            ..Default::default()
+        });
+        s.submit(b, TaskPriority::Normal);
+        s
+    };
+    let (cap6, _) = check_pair(
+        "failed_screening_no_candidate",
+        make_s6(),
+        make_s6(),
+        fail_nodes(),
+        fail_nodes(),
+        106,
+        true,
+    );
+    assert_eq!(cap6.outcome, RankFrameOutcome::NoCandidate);
+    assert_eq!(replay_winner(&cap6, false), None);
+}
+
+#[test]
+fn backoff_binds_unique_retry_marks_ambiguous_unknown_and_distinguishes_watermark_and_no_ready() {
+    let now = Instant::now();
+    let input = ordered_corr_input(2, 16);
+    let nodes = || BTreeMap::from([(1, make_node(1, WorkerKind::Remote, 8, 8192, true))]);
+
+    let run = |b_fn: fn(Instant, Arc<Input>) -> ComputeBatch| {
+        let mut s_off = ComputeScheduler::default();
+        let mut s_on = ComputeScheduler::default();
+        let b_off = b_fn(now, input.clone());
+        let bid = b_off.batch_id;
+        let b_on = b_fn(now, input.clone());
+        s_off.submit(b_off, TaskPriority::Normal);
+        s_on.submit(b_on, TaskPriority::Normal);
+        let (o_off, c_off) = measure_next_calls(|| s_off.next(&mut nodes(), true, now).unwrap());
+        let mut cap = RankPlacementCapture::for_batch(bid);
+        let (o_on, c_on) = measure_next_calls(|| {
+            s_on.next_observed(&mut nodes(), true, now, Some(&mut cap))
+                .unwrap()
+        });
+        assert_eq!(c_off, c_on);
+        assert_eq!(o_off.is_some(), o_on.is_some());
+        cap
+    };
+
+    // 1. Single pending retry in backoff (chunk 0, busy_retries = 2, avoid = 1).
+    let cap_single = run(|now, input| {
+        let mut b = corr_batch(1, 201, input);
+        b.cursor = 2;
+        b.retries.push(Chunk {
+            chunk_id: 0,
+            range: 0..1,
+            estimate: 10.,
+            retry_at: now + Duration::from_secs(30),
+            memory_retry: false,
+            min_memory_mb: 0,
+            min_scratch_bytes: 0,
+            busy_retries: 2,
+            rejected: HashMap::new(),
+            avoid: Some(1),
+        });
+        b
+    });
+    assert_eq!(cap_single.outcome, RankFrameOutcome::Backoff);
+    assert_eq!(cap_single.is_retry, Some(true));
+    assert_eq!(cap_single.chunk_id, Some(0));
+    assert_eq!(
+        (cap_single.range_start, cap_single.range_end),
+        (Some(0), Some(1))
+    );
+    assert_eq!(cap_single.memory_retry, Some(false));
+    assert_eq!(cap_single.busy_retries, Some(2));
+    assert_eq!(cap_single.avoid_worker, Some(1));
+
+    // 2. Two pending retries in backoff -> ambiguous, leave identity explicitly None.
+    let cap_multi = run(|now, input| {
+        let mut b = corr_batch(2, 202, input);
+        b.cursor = 2;
+        for cid in [0u64, 1u64] {
+            b.retries.push(Chunk {
+                chunk_id: cid,
+                range: cid as usize..cid as usize + 1,
+                estimate: 10.,
+                retry_at: now + Duration::from_secs(30),
+                memory_retry: false,
+                min_memory_mb: 0,
+                min_scratch_bytes: 0,
+                busy_retries: 2,
+                rejected: HashMap::new(),
+                avoid: Some(1),
+            });
+        }
+        b
+    });
+    assert_eq!(cap_multi.outcome, RankFrameOutcome::Backoff);
+    assert_eq!(cap_multi.is_retry, Some(true));
+    assert!(cap_multi.chunk_id.is_none());
+    assert!(cap_multi.range_start.is_none());
+    assert!(cap_multi.range_end.is_none());
+    assert!(cap_multi.memory_retry.is_none());
+    assert!(cap_multi.busy_retries.is_none());
+    assert!(cap_multi.avoid_worker.is_none());
+
+    // 3. NoReadyItem (cursor == enqueued, retries empty) -> identity None.
+    let cap_no_ready = run(|_now, input| {
+        let mut b = corr_batch(3, 203, input);
+        b.cursor = 2;
+        b
+    });
+    assert_eq!(cap_no_ready.outcome, RankFrameOutcome::NoReadyItem);
+    assert_eq!(cap_no_ready.is_retry, Some(false));
+    assert!(cap_no_ready.chunk_id.is_none());
+    assert!(cap_no_ready.range_start.is_none());
+    assert!(cap_no_ready.range_end.is_none());
+
+    // 4. BufferWatermark (cursor < enqueued, streaming, cursor > delivered, buffered_result_bytes >= STREAM_BUFFER_WATERMARK).
+    let cap_wm = run(|_now, input| {
+        let mut b = corr_batch(4, 204, input);
+        b.cursor = 1;
+        b.delivered = 0;
+        b.streaming = true;
+        b.buffered_result_bytes = STREAM_BUFFER_WATERMARK;
+        b
+    });
+    assert_eq!(cap_wm.outcome, RankFrameOutcome::BufferWatermark);
+    assert_eq!(cap_wm.is_retry, Some(false));
+    assert_eq!(cap_wm.busy_retries, Some(0));
+    assert_eq!(cap_wm.chunk_id, Some(1));
+    assert_eq!((cap_wm.range_start, cap_wm.range_end), (Some(1), Some(2)));
+
+    // 5. Normal ready new chunk & ready retry controls.
+    let cap_ready_new = run(|_now, input| corr_batch(5, 205, input));
+    assert_eq!(cap_ready_new.is_retry, Some(false));
+    assert_eq!(cap_ready_new.chunk_id, Some(0));
+    assert_eq!(
+        (cap_ready_new.range_start, cap_ready_new.range_end),
+        (Some(0), Some(1))
+    );
+
+    let cap_ready_retry = run(|now, input| {
+        let mut b = corr_batch(6, 206, input);
+        b.cursor = 2;
+        b.retries.push(Chunk {
+            chunk_id: 1,
+            range: 1..2,
+            estimate: 10.,
+            retry_at: now,
+            memory_retry: false,
+            min_memory_mb: 0,
+            min_scratch_bytes: 0,
+            busy_retries: 3,
+            rejected: HashMap::new(),
+            avoid: Some(2),
+        });
+        b
+    });
+    assert_eq!(cap_ready_retry.is_retry, Some(true));
+    assert_eq!(cap_ready_retry.chunk_id, Some(1));
+    assert_eq!(
+        (cap_ready_retry.range_start, cap_ready_retry.range_end),
+        (Some(1), Some(2))
+    );
+    assert_eq!(cap_ready_retry.busy_retries, Some(3));
+    assert_eq!(cap_ready_retry.avoid_worker, Some(2));
+}
+
+#[test]
+fn allocate_preserves_failure_outcomes_and_distinguishes_true_lost_cross_flow() {
+    if std::env::var_os("QSUITE_TEST_ALLOC_OBS_CHILD").is_some() {
+        let (_dir, c) = cluster();
+        let _rx = attach(&c, 2);
+        let input = ordered_corr_input(2, 16);
+
+        let submit_batch = |task_id: u64,
+                            batch_id: u64,
+                            priority: TaskPriority,
+                            customize: fn(&mut ComputeBatch)| {
+            let mut b = corr_batch(task_id, batch_id, input.clone());
+            b.task_id = WorkloadId::FactorSetBuild(task_id as i64);
+            customize(&mut b);
+            c.scheduler.lock().unwrap().submit(b, priority);
+        };
+
+        // 1. Same-flow follower blocked by earlier batch 301 -> SameFlow (NOT LostCrossFlow).
+        submit_batch(1, 301, TaskPriority::Normal, |_| {});
+        submit_batch(1, 302, TaskPriority::Normal, |_| {});
+        assert!(c.allocate(302, None).unwrap().is_none());
+
+        // 2. Pinned to missing worker 999 while batch 301 wins -> NoEligibleNodes (NOT LostCrossFlow).
+        submit_batch(2, 303, TaskPriority::Normal, |b| {
+            b.pinned_worker = Some(999)
+        });
+        assert!(c.allocate(303, None).unwrap().is_none());
+
+        // 3. True cross-flow WFQ loss: batch 304 (task 3, service = 50.0) competes and loses to batch 301 (service = 0.0).
+        submit_batch(3, 304, TaskPriority::Normal, |_| {});
+        {
+            let mut sched = c.scheduler.lock().unwrap();
+            let flow = sched
+                .flows
+                .entry(WorkloadId::FactorSetBuild(3).flow_key())
+                .or_default();
+            flow.ready = true;
+            flow.service = 50.0;
+        }
+        assert!(c.allocate(304, None).unwrap().is_none());
+
+        // 4. Normal success: batch 301 granted.
+        assert!(c.allocate(301, None).unwrap().is_some());
+
+        // Allow detached tail-log thread to flush all 4 emitted events.
+        std::thread::sleep(Duration::from_millis(200));
+        return;
+    }
+
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "cluster::scheduler::tests::observation_tests::rank_corr_observation::allocate_preserves_failure_outcomes_and_distinguishes_true_lost_cross_flow",
+            "--nocapture",
+        ])
+        .env("QSUITE_TEST_ALLOC_OBS_CHILD", "1")
+        .env("QSUITE_TAIL_SECS", "60")
+        .env("QSUITE_TAIL_EVERY", "1")
+        .env("QSUITE_TAIL_RANK", "1")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(out.status.success(), "{stderr}");
+    let rows: Vec<serde_json::Value> = stderr
+        .lines()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .filter(|v| v["qsuite_tail"] == 1 && v["data"]["event"] == "rank_placement")
+        .map(|v| v["data"]["fields"].clone())
+        .collect();
+    let by_batch = |bid: u64| {
+        rows.iter()
+            .find(|r| r["batch_id"] == bid)
+            .unwrap_or_else(|| panic!("missing batch {bid} in {rows:?}"))
+    };
+
+    let r302 = by_batch(302);
+    assert_eq!(r302["outcome"], "same_flow");
+    assert_eq!(r302["winning_other_batch_id"], 301);
+    assert!(r302["key"].is_null() && r302["winner"].is_null() && r302["identifiable"] == false);
+
+    let r303 = by_batch(303);
+    assert_eq!(r303["outcome"], "no_eligible_nodes");
+    assert_eq!(r303["winning_other_batch_id"], 301);
+    assert!(r303["key"].is_null() && r303["winner"].is_null() && r303["identifiable"] == false);
+
+    let r304 = by_batch(304);
+    assert_eq!(r304["outcome"], "lost_cross_flow");
+    assert_eq!(r304["winning_other_batch_id"], 301);
+    assert!(r304["key"].is_null() && r304["winner"].is_null() && r304["identifiable"] == false);
+
+    let r301 = by_batch(301);
+    assert_eq!(r301["outcome"], "granted");
+    assert!(r301["winning_other_batch_id"].is_null());
+    assert_eq!(r301["identifiable"], true);
+    assert!(r301["winner"]["details"].is_object());
+}
+
+#[test]
+fn covers_remaining_scheduler_and_observation_branches() {
+    assert_eq!(BlockedReason::Memory.as_str(), "memory");
+    assert_eq!(BlockedReason::TemporaryDisk.as_str(), "temporary_disk");
+    assert_eq!(BlockedReason::Slot.as_str(), "slot");
+    assert_eq!(BlockedReason::Worker.as_str(), "worker");
+
+    let now = Instant::now();
+    let input = ordered_corr_input(2, 10);
+    let mut nodes = BTreeMap::from([(1, make_node(1, WorkerKind::Remote, 8, 8192, true))]);
+
+    // Paused & HardError (pre-existing).
+    let mut s = ComputeScheduler::default();
+    let mut b_paused = corr_batch(1, 401, input.clone());
+    b_paused.backpressure_paused = true;
+    s.submit(b_paused, TaskPriority::Normal);
+    let mut cap_p = RankPlacementCapture::for_batch(401);
+    assert!(
+        s.next_observed(&mut nodes, true, now, Some(&mut cap_p))
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(cap_p.outcome, RankFrameOutcome::Paused);
+
+    let mut s2 = ComputeScheduler::default();
+    let mut b_err = corr_batch(2, 402, input.clone());
+    b_err.hard_error = Some(ProtoError::Invalid("boom"));
+    s2.submit(b_err, TaskPriority::Normal);
+    let mut cap_e = RankPlacementCapture::for_batch(402);
+    assert!(
+        s2.next_observed(&mut nodes, true, now, Some(&mut cap_e))
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(cap_e.outcome, RankFrameOutcome::HardError);
+
+    // MissingSpec on ordered batch with empty specs.
+    let empty_input = Arc::new(Input::ordered(ComputeKind::RankCorrelation, vec![], None));
+    let mut s3 = ComputeScheduler::default();
+    let mut b_ms = corr_batch(3, 403, empty_input);
+    b_ms.retries.push(Chunk {
+        chunk_id: 0,
+        range: 0..1,
+        estimate: 1.,
+        retry_at: now,
+        memory_retry: false,
+        min_memory_mb: 0,
+        min_scratch_bytes: 0,
+        busy_retries: 0,
+        rejected: HashMap::new(),
+        avoid: None,
+    });
+    s3.submit(b_ms, TaskPriority::Normal);
+    let mut cap_ms = RankPlacementCapture::for_batch(403);
+    assert!(
+        s3.next_observed(&mut nodes, true, now, Some(&mut cap_ms))
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(cap_ms.outcome, RankFrameOutcome::MissingSpec);
+
+    // IneligiblePinned, ExcludedIdleSlot/Scratch, ExcludedCurrentSlot/Scratch, ExcludedRejectedDisk/Slot/Worker.
+    let mut n_slot = make_node(2, WorkerKind::Remote, 8, 8192, true);
+    n_slot.hello.combine_slots = 1;
+    n_slot.telemetry.scratch_total_bytes = 10_000;
+    n_slot.telemetry.scratch_available_bytes = 10_000;
+    let mut n_scratch = make_node(3, WorkerKind::Remote, 8, 8192, true);
+    n_scratch.hello.combine_slots = 2;
+    n_scratch.telemetry.scratch_total_bytes = 100;
+    n_scratch.telemetry.scratch_available_bytes = 100;
+    let mut n_cur_scratch = make_node(4, WorkerKind::Remote, 8, 8192, true);
+    n_cur_scratch.hello.combine_slots = 2;
+    n_cur_scratch.telemetry.scratch_total_bytes = 10_000;
+    n_cur_scratch.telemetry.scratch_available_bytes = 10_000;
+    n_cur_scratch.telemetry.scratch_reserved_bytes = 9_500;
+    let mut n_rej_disk = make_node(5, WorkerKind::Remote, 8, 8192, true);
+    n_rej_disk.hello.combine_slots = 2;
+    n_rej_disk.telemetry.scratch_total_bytes = 10_000;
+    n_rej_disk.telemetry.scratch_available_bytes = 10_000;
+    let mut n_rej_slot = make_node(6, WorkerKind::Remote, 8, 8192, true);
+    n_rej_slot.hello.combine_slots = 2;
+    n_rej_slot.telemetry.scratch_total_bytes = 10_000;
+    n_rej_slot.telemetry.scratch_available_bytes = 10_000;
+    let mut n_rej_worker = make_node(7, WorkerKind::Remote, 8, 8192, true);
+    n_rej_worker.hello.combine_slots = 2;
+    n_rej_worker.telemetry.scratch_total_bytes = 10_000;
+    n_rej_worker.telemetry.scratch_available_bytes = 10_000;
+    let mut rich_nodes = BTreeMap::from([
+        (2, n_slot),
+        (3, n_scratch),
+        (4, n_cur_scratch),
+        (5, n_rej_disk),
+        (6, n_rej_slot),
+        (7, n_rej_worker),
+    ]);
+    let mut s4 = ComputeScheduler::default();
+    let mut b_rich = corr_batch(4, 404, input.clone());
+    b_rich.explicit_demand = Some(ResourceDemand {
+        memory_mb: 16,
+        combine_slots: 2,
+        scratch_bytes: 1000,
+        exact: false,
+    });
+    b_rich.retries.push(Chunk {
+        chunk_id: 0,
+        range: 0..1,
+        estimate: 10.,
+        retry_at: now,
+        memory_retry: false,
+        min_memory_mb: 0,
+        min_scratch_bytes: 0,
+        busy_retries: 0,
+        rejected: HashMap::from([
+            (
+                (5, false),
+                Rejection {
+                    session: "secret-session-5".into(),
+                    available: u64::MAX,
+                    until: now + Duration::from_secs(60),
+                    reason: BlockedReason::TemporaryDisk,
+                },
+            ),
+            (
+                (6, false),
+                Rejection {
+                    session: "secret-session-6".into(),
+                    available: u64::MAX,
+                    until: now + Duration::from_secs(60),
+                    reason: BlockedReason::Slot,
+                },
+            ),
+            (
+                (7, false),
+                Rejection {
+                    session: "secret-session-7".into(),
+                    available: u64::MAX,
+                    until: now + Duration::from_secs(60),
+                    reason: BlockedReason::Worker,
+                },
+            ),
+        ]),
+        avoid: None,
+    });
+    s4.submit(b_rich, TaskPriority::Normal);
+    let mut cap_r = RankPlacementCapture::for_batch(404);
+    assert!(
+        s4.next_observed(&mut rich_nodes, true, now, Some(&mut cap_r))
+            .unwrap()
+            .is_none()
+    );
+    let vr = cap_r.materialize_candidates();
+    let st = |wid: u64| vr.iter().find(|c| c.worker_id == wid).unwrap().state;
+    assert_eq!(st(2), CandidateState::ExcludedIdleSlot);
+    assert_eq!(st(3), CandidateState::ExcludedIdleScratch);
+    assert_eq!(st(4), CandidateState::ExcludedCurrentScratch);
+    assert_eq!(st(5), CandidateState::ExcludedRejectedDisk);
+    assert_eq!(st(6), CandidateState::ExcludedRejectedSlot);
+    assert_eq!(st(7), CandidateState::ExcludedRejectedWorker);
+    assert_eq!(cap_r.blocked_reason, Some("temporary_disk"));
+
+    // IneligiblePinned.
+    let mut s5 = ComputeScheduler::default();
+    let mut b_pin = corr_batch(5, 405, input.clone());
+    b_pin.pinned_worker = Some(999);
+    s5.submit(b_pin, TaskPriority::Normal);
+    let mut cap_pin = RankPlacementCapture::for_batch(405);
+    assert!(
+        s5.next_observed(&mut nodes, true, now, Some(&mut cap_pin))
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        cap_pin.materialize_candidates()[0].state,
+        CandidateState::IneligiblePinned
+    );
+    assert_eq!(cap_pin.outcome, RankFrameOutcome::NoEligibleNodes);
+
+    // Emit outside lock with tile + blocked_reason + failure signature exercising non-empty path.
+    let scan = Scan {
+        scope: observe::Scope::task(404, 1),
+        batch_id: 404,
+        ..Default::default()
+    };
+    let mut b_tile = corr_batch(6, 406, input);
+    assert!(b_tile.shrink_matrix(0, false));
+    cap_r.tile = Some(b_tile.matrices[&0].tile().identity());
+    cap_r.emit_outside_lock(&scan, None);
+    assert_eq!(scan.rank_failed_emitted.load(Ordering::Relaxed), 1);
+
+    // Verify missing-field frame is rejected from replayable denominator.
+    let mut cap_missing = RankPlacementCapture::for_batch(407);
+    cap_missing.captured = true;
+    cap_missing.outcome = RankFrameOutcome::Granted;
+    cap_missing.push_node(crate::cluster::observation::NodeScalar {
+        worker_id: 1,
+        remote: false,
+        effective_threads: 4,
+        state: CandidateState::EligiblePendingBudget,
+    });
+    assert_eq!(replay_winner(&cap_missing, false), None);
+}
+
+#[tokio::test]
+async fn three_frame_pairing_matches_direct_spill_tile_spill_matrix_and_failed_frames() {
+    use qsuite_worker_proto::{EvalGruResponse, MasterToWorker, SignedCorrPair};
+
+    if std::env::var_os("QSUITE_TEST_THREE_FRAME_CHILD").is_some() {
+        let (_dir, c) = cluster();
+        let _setup = backend(&c);
+        let mut rx = attach(&c, 1);
+        {
+            let mut nodes = c.nodes.lock().unwrap();
+            let n = nodes.get_mut(&1).unwrap();
+            n.hello
+                .capabilities
+                .compute_kinds
+                .push(ComputeKind::RankCorrelation);
+            n.hello.memory_limit_mb = 8192;
+            n.telemetry.memory_safe_limit_mb = 8192;
+            n.telemetry.report_seq = 1;
+            n.telemetry.scratch_probe_ok = true;
+            n.telemetry.scratch_total_bytes = 100_000_000;
+            n.telemetry.scratch_available_bytes = 100_000_000;
+        }
+        let mut b = ClusterComputeBackend::new(
+            c.clone(),
+            WorkloadId::FactorEval(1),
+            watch::channel(false).1,
+            Arc::default(),
+        )
+        .with_observation_claim(Some((1, 1)));
+
+        async fn serve_one(
+            c: Arc<WorkerCluster>,
+            rx: &mut mpsc::UnboundedReceiver<Outbound>,
+            fail_matrix: bool,
+        ) -> bool {
+            let (_, WsMessage::Binary(frame)) = rx.recv().await.unwrap() else {
+                panic!("expected binary frame");
+            };
+            let MasterToWorker::Request {
+                req_id, payload, ..
+            } = MasterToWorker::decode(&frame).unwrap()
+            else {
+                panic!("expected Request");
+            };
+            let ComputeRequest::EvalGru(eg) = &payload else {
+                panic!("expected EvalGru");
+            };
+            let (pending, session) = {
+                let mut nodes = c.nodes.lock().unwrap();
+                let n = nodes.get_mut(&1).unwrap();
+                (
+                    n.pending.remove(&req_id).unwrap(),
+                    n.hello.session_id.clone(),
+                )
+            };
+            c.release_lease_by_req(1, &session, req_id);
+            let reply = match &eg.task {
+                GruEvalTask::CorrPairSpill { left, right } => {
+                    let mean = if left.0 == right.0 { 1.0 } else { 0.42 };
+                    Ok(ComputeResponse::EvalGru(Box::new(
+                        EvalGruResponse::CorrPairs(vec![SignedCorrPair {
+                            left_id: left.0,
+                            right_id: right.0,
+                            mean_rank_corr: Some(mean),
+                            overlap_days: 10,
+                        }]),
+                    )))
+                }
+                GruEvalTask::CorrMatrix { queries, targets } if !fail_matrix => {
+                    let mut pairs = Vec::new();
+                    for (i, &(left_id, _)) in queries.iter().enumerate() {
+                        let row = if targets.is_empty() {
+                            &queries[i..]
+                        } else {
+                            targets.as_slice()
+                        };
+                        for &(right_id, _) in row {
+                            if !targets.is_empty() && left_id == right_id {
+                                continue;
+                            }
+                            pairs.push(SignedCorrPair {
+                                left_id,
+                                right_id,
+                                mean_rank_corr: Some(if left_id == right_id { 1.0 } else { 0.42 }),
+                                overlap_days: 10,
+                            });
+                        }
+                    }
+                    Ok(ComputeResponse::EvalGru(Box::new(
+                        EvalGruResponse::CorrPairs(pairs),
+                    )))
+                }
+                GruEvalTask::CorrMatrix { .. } => {
+                    Err(ProtoError::InsufficientMemory("tight for spill".into()).into())
+                }
+                other => panic!("unexpected task {other:?}"),
+            };
+            let units = reply.as_ref().map_or(0, |r| match r {
+                ComputeResponse::EvalGru(inner) => match inner.as_ref() {
+                    EvalGruResponse::CorrPairs(p) => p.len() as u64,
+                    _ => 0,
+                },
+                _ => 0,
+            });
+            let is_spill = matches!(&eg.task, GruEvalTask::CorrPairSpill { .. });
+            pending
+                .reply
+                .send((
+                    reply,
+                    ChunkExecStats {
+                        compute_core_secs: 0.1,
+                        completed_units: units,
+                        ..Default::default()
+                    },
+                ))
+                .unwrap();
+            c.changed();
+            is_spill
+        }
+
+        // 1. Direct CorrPairSpill request.
+        let spill_req = ComputeRequest::EvalGru(EvalGruRequest {
+            eval: EvalConfig::new("2024-01-02".parse().unwrap()),
+            fp: FingerprintConfig::default(),
+            task: GruEvalTask::CorrPairSpill {
+                left: (1, "[steps]\noutput = 'close'".into()),
+                right: (2, "[steps]\noutput = 'open'".into()),
+            },
+            blobs: Vec::new(),
+        });
+        let (direct_res, direct_is_spill) = tokio::join!(
+            b.compute(spill_req, None),
+            serve_one(c.clone(), &mut rx, false)
+        );
+        assert!(direct_is_spill);
+        let ComputeResponse::EvalGru(direct_out) = direct_res.unwrap() else {
+            panic!()
+        };
+        let EvalGruResponse::CorrPairs(direct_pairs) = *direct_out else {
+            panic!()
+        };
+        assert_eq!(direct_pairs.len(), 1);
+        assert_eq!(
+            direct_pairs[0].mean_rank_corr.unwrap().to_bits(),
+            0.42f64.to_bits()
+        );
+
+        // 2. Normal CorrMatrix request.
+        let (mat_res, mat_is_spill) = tokio::join!(
+            b.compute(corr_req(2), None),
+            serve_one(c.clone(), &mut rx, false)
+        );
+        assert!(!mat_is_spill);
+        let ComputeResponse::EvalGru(mat_out) = mat_res.unwrap() else {
+            panic!()
+        };
+        let EvalGruResponse::CorrPairs(mat_pairs) = *mat_out else {
+            panic!()
+        };
+        assert_eq!(mat_pairs.len(), 3);
+        assert_eq!(
+            mat_pairs
+                .iter()
+                .find(|p| p.left_id == 1 && p.right_id == 2)
+                .unwrap()
+                .mean_rank_corr
+                .unwrap()
+                .to_bits(),
+            0.42f64.to_bits()
+        );
+
+        // 3. Tile-derived spill (worker rejects non-spill CorrMatrix with InsufficientMemory until spill pairs finish).
+        let tile_fut = b.compute(corr_req(2), None);
+        let serve_tile = async {
+            let mut spills = 0usize;
+            while spills < 3 {
+                if serve_one(c.clone(), &mut rx, true).await {
+                    spills += 1;
+                }
+            }
+            spills
+        };
+        let (tile_res, spill_count) = tokio::join!(tile_fut, serve_tile);
+        assert_eq!(spill_count, 3);
+        let ComputeResponse::EvalGru(tile_out) = tile_res.unwrap() else {
+            panic!()
+        };
+        let EvalGruResponse::CorrPairs(tile_pairs) = *tile_out else {
+            panic!()
+        };
+        assert_eq!(tile_pairs.len(), 3);
+        assert_eq!(
+            tile_pairs
+                .iter()
+                .find(|p| p.left_id == 1 && p.right_id == 2)
+                .unwrap()
+                .mean_rank_corr
+                .unwrap()
+                .to_bits(),
+            0.42f64.to_bits()
+        );
+
+        // 4. Failed unidentifiable RankCorrelation frame (pinned to missing worker 999).
+        let mut failed_b = corr_batch(9, 909, ordered_corr_input(1, 4));
+        failed_b.pinned_worker = Some(999);
+        c.scheduler
+            .lock()
+            .unwrap()
+            .submit(failed_b, TaskPriority::Normal);
+        assert!(c.allocate(909, None).unwrap().is_none());
+
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        return;
+    }
+
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "cluster::scheduler::tests::observation_tests::rank_corr_observation::three_frame_pairing_matches_direct_spill_tile_spill_matrix_and_failed_frames",
+            "--nocapture",
+        ])
+        .env("QSUITE_TEST_THREE_FRAME_CHILD", "1")
+        .env("QSUITE_TAIL_SECS", "60")
+        .env("QSUITE_TAIL_EVERY", "1")
+        .env("QSUITE_TAIL_RANK", "1")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(out.status.success(), "{stderr}");
+
+    let events = |name: &str| -> Vec<serde_json::Value> {
+        stderr
+            .lines()
+            .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+            .filter(|v| v["qsuite_tail"] == 1 && v["data"]["event"] == name)
+            .map(|v| v["data"]["fields"].clone())
+            .collect()
+    };
+    let placements = events("rank_placement");
+    let dispatches = events("dispatch");
+    let attempts = events("attempt");
+
+    let key4 = |row: &serde_json::Value, action_field: &serde_json::Value| {
+        (
+            row["key"]["session"].as_str().unwrap().to_owned(),
+            row["key"]["req_id"].as_u64().unwrap(),
+            "RankCorrelation".to_owned(),
+            action_field.as_str().unwrap().to_owned(),
+        )
+    };
+    let mut direct_spill = (0usize, 0usize);
+    let mut normal_matrix = (0usize, 0usize);
+    let mut tile_spill = (0usize, 0usize);
+    let mut failed_unidentifiable = 0usize;
+
+    for p in &placements {
+        if p["batch_id"] == 909 {
+            failed_unidentifiable += 1;
+            assert_eq!(p["outcome"], "no_eligible_nodes");
+            assert!(p["action"].is_null());
+            assert!(p["key"].is_null());
+            assert!(p["attempt_id"].is_null());
+            assert!(p["winner"].is_null());
+            assert_eq!(p["identifiable"], false);
+            assert_eq!(
+                replay_winner(&RankPlacementCapture::for_batch(909), false),
+                None
+            );
+            continue;
+        }
+        if p["outcome"] != "granted" {
+            continue;
+        }
+        assert_eq!(p["identifiable"], true);
+        let k = key4(p, &p["action"]);
+        let d_matches: Vec<_> = dispatches
+            .iter()
+            .filter(|d| {
+                d["identifiable"] == true
+                    && d["request"]["kind"] == "RankCorrelation"
+                    && key4(d, &d["request"]["action"]) == k
+            })
+            .collect();
+        let a_matches: Vec<_> = attempts
+            .iter()
+            .filter(|a| {
+                a["identifiable"] == true
+                    && a["request"]["kind"] == "RankCorrelation"
+                    && key4(a, &a["request"]["action"]) == k
+            })
+            .collect();
+        assert_eq!(d_matches.len(), 1, "dispatch mismatch for {k:?} in {p}");
+        assert_eq!(a_matches.len(), 1, "attempt mismatch for {k:?} in {p}");
+        let has_tile_spill = p["tile"].is_object() && p["tile"]["spill"] == true;
+        if has_tile_spill {
+            assert_eq!(p["action"], "corr_pair_spill");
+            tile_spill.1 += 1;
+            tile_spill.0 += 1;
+        } else if p["action"] == "corr_pair_spill" {
+            direct_spill.1 += 1;
+            direct_spill.0 += 1;
+        } else if p["action"] == "corr_matrix" && p["tile"].is_null() {
+            normal_matrix.1 += 1;
+            normal_matrix.0 += 1;
+        }
+    }
+    assert_eq!(direct_spill, (1, 1), "direct CorrPairSpill 3-frame pairing");
+    // Step 2 (normal matrix) + Step 3's initial non-spill CorrMatrix attempt before InsufficientMemory triggers spill.
+    assert_eq!(
+        normal_matrix,
+        (2, 2),
+        "normal + pre-spill CorrMatrix 3-frame pairing"
+    );
+    assert_eq!(tile_spill, (3, 3), "tile-derived spill 3-frame pairing");
+    assert_eq!(failed_unidentifiable, 1);
+    println!(
+        "THREE_FRAME_PAIRING:{}",
+        serde_json::json!({
+            "direct_spill": {"paired": direct_spill.0, "total": direct_spill.1},
+            "normal_matrix": {"paired": normal_matrix.0, "total": normal_matrix.1},
+            "tile_spill": {"paired": tile_spill.0, "total": tile_spill.1},
+            "failed_unidentifiable": failed_unidentifiable,
+        })
+    );
 }

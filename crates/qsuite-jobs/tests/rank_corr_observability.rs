@@ -90,7 +90,7 @@ async fn run_child_scenario() -> Value {
     cfg.qworker_bin = worker::binary();
     cfg.worker.local_enabled = true;
     cfg.worker.compute_threads = Some(2);
-    cfg.worker.idle_timeout_secs = 2;
+    cfg.worker.idle_timeout_secs = 30;
 
     let manager = JobManager::new(cfg).unwrap();
     let store = manager.factor_service();
@@ -142,7 +142,8 @@ async fn run_child_scenario() -> Value {
     .await
     .unwrap();
 
-    // Evaluate f1..f4 so exact_orthogonal has evaluated candidates.
+    // Evaluate f1..f4 first so exact_orthogonal has evaluated candidates and the
+    // on-demand local qworker (2T) is already spawned and registered.
     for f in [&f1, &f2, &f3, &f4] {
         let eval = manager
             .submit_factor_eval(
@@ -158,6 +159,41 @@ async fn run_child_scenario() -> Value {
         })
         .await;
     }
+
+    // Spawn a real second remote qworker (4T) alongside the local qworker (2T).
+    let ws_addr = manager.cluster_status().worker_server_addr.unwrap();
+    let remote_root = manager.layout().home_dir.join("remote-obs-4t");
+    let remote_cfg = remote_root.with_extension("toml");
+    qsuite_storage::fs::atomic_write_str(
+        &remote_cfg,
+        &format!(
+            "[node]\nmaster='{ws_addr}'\nname='remote-obs-4t'\nauth_token='secret_token_never_log'\n[cas]\ncache_dir='{}'\n[worker]\ncompute_threads=4\nidle_timeout_secs=0\n",
+            remote_root.display()
+        ),
+    )
+    .unwrap();
+    let mut remote_child = tokio::process::Command::new(worker::binary())
+        .arg("--config")
+        .arg(&remote_cfg)
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    timeout(Duration::from_secs(15), async {
+        loop {
+            let st = manager.cluster_status();
+            let has_local = st
+                .workers
+                .iter()
+                .any(|w| w.hello.kind == qsuite_worker_proto::WorkerKind::Local);
+            let has_remote = st.workers.iter().any(|w| w.hello.name == "remote-obs-4t");
+            if has_local && has_remote {
+                break;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
 
     let started = Instant::now();
     // 1. Matrix mode: 5 factors -> 2 blocks [4,1] -> 3 tasks (diag0, diag1, cross01).
@@ -184,6 +220,7 @@ async fn run_child_scenario() -> Value {
                 "name": "secret_corr_set",
                 "spec": {
                     "include_ids": [f1.id, f2.id, f3.id, f4.id],
+                    "exact_orthogonal": true,
                     "max_abs_rank_corr": 0.99
                 }
             }))
@@ -231,6 +268,8 @@ async fn run_child_scenario() -> Value {
         .unwrap()
         .unwrap()
         .unwrap();
+    let _ = remote_child.start_kill();
+    let _ = timeout(Duration::from_secs(5), remote_child.wait()).await;
 
     // Encode exact f64 bit patterns to avoid JSON decimal formatting drift.
     let corr_bits: Vec<Vec<Option<u64>>> = result
@@ -274,14 +313,24 @@ async fn run_child_scenario() -> Value {
     reason = "offline replay mirrors the f64 finish-time formula in scheduler.rs"
 )]
 fn replay_frame_winner(frame: &Value, use_alt_par: bool) -> Option<u64> {
+    if frame["outcome"] != "granted" {
+        return None;
+    }
     if frame["truncated_nodes"].as_u64()? > 0 {
         return None;
     }
     let candidates = frame["candidates"].as_array()?;
+    let total_nodes = frame["total_nodes"].as_u64()?;
+    if candidates.len() as u64 != total_nodes {
+        return None;
+    }
     let mut scored: Vec<&Value> = candidates
         .iter()
         .filter(|c| c["state"] == "scored" && c["scored"] == true)
         .collect();
+    if scored.is_empty() {
+        return None;
+    }
     scored.sort_by_key(|c| c["worker_id"].as_u64().unwrap_or(u64::MAX));
     let mut best: Option<(u64, f64)> = None;
     for c in scored {
@@ -430,6 +479,7 @@ async fn rank_corr_observability_round_trip_bit_exact_and_paired() {
 
     let mut seen_frames = HashSet::new();
     let mut granted = 0usize;
+    let mut multi_node_frames = 0usize;
     let mut paired = 0usize;
     let mut local_denom = 0usize;
     let mut local_with_faster_remote = 0usize;
@@ -439,6 +489,16 @@ async fn rank_corr_observability_round_trip_bit_exact_and_paired() {
     let mut duplicate = 0usize;
     let mut unreconstructible = 0usize;
     let mut failed_frames = 0usize;
+    let mut missing_attempt = 0usize;
+    let mut missing_worker = 0usize;
+    let mut failed_suppressed = 0u64;
+    for b in &batches {
+        if let Some(rp) = b.get("rank_placement") {
+            failed_suppressed = failed_suppressed
+                .saturating_add(rp["failed_suppressed"].as_u64().unwrap_or(0))
+                .saturating_add(rp["failed_suppressed_pending"].as_u64().unwrap_or(0));
+        }
+    }
     let mut max_dropped_by_proc: BTreeMap<String, (u64, u64)> = BTreeMap::new();
     for row in &rows {
         let proc_id = row["process"].as_str().unwrap().to_owned();
@@ -462,10 +522,29 @@ async fn rank_corr_observability_round_trip_bit_exact_and_paired() {
             assert!(p["attempt_id"].is_null());
             assert!(p["winner"].is_null());
             assert_eq!(p["identifiable"], false);
+            assert!(replay_frame_winner(p, false).is_none());
             continue;
         }
         granted += 1;
         assert_eq!(p["identifiable"], true);
+        for c in p["candidates"].as_array().unwrap() {
+            if c["state"] != "scored" && c["state"] != "admitted" {
+                assert!(c.get("finish_secs").is_none());
+            }
+            if matches!(
+                c["state"].as_str(),
+                Some(
+                    "ineligible_draining"
+                        | "ineligible_local_disabled"
+                        | "ineligible_pinned"
+                        | "ineligible_capability"
+                )
+            ) {
+                assert!(c["in_dispatch_pool"].is_null());
+                assert!(c["has_gap"].is_null());
+                assert!(c["demand_memory_mb"].is_null());
+            }
+        }
         let key = (
             p["key"]["session"].as_str().unwrap().to_owned(),
             p["key"]["req_id"].as_u64().unwrap(),
@@ -474,6 +553,12 @@ async fn rank_corr_observability_round_trip_bit_exact_and_paired() {
         );
         let matched_w = rank_workers.get(&key).map_or(&[][..], Vec::as_slice);
         let matched_a = rank_attempts.get(&key).map_or(&[][..], Vec::as_slice);
+        if matched_a.is_empty() {
+            missing_attempt += 1;
+        }
+        if matched_w.is_empty() {
+            missing_worker += 1;
+        }
         assert_eq!(matched_a.len(), 1, "expected 1 attempt for {key:?}");
         assert_eq!(matched_w.len(), 1, "expected 1 worker for {key:?}");
         let w = matched_w[0];
@@ -484,7 +569,15 @@ async fn rank_corr_observability_round_trip_bit_exact_and_paired() {
         assert!(rc["pairwise"]["pairs_completed"].as_u64().is_some());
         paired += 1;
 
-        if p["truncated_nodes"].as_u64().unwrap_or(0) == 0 {
+        let cands = p["candidates"].as_array().unwrap();
+        let has_local = cands.iter().any(|c| c["remote"] == false);
+        let has_remote = cands.iter().any(|c| c["remote"] == true);
+        if has_local && has_remote && p["total_nodes"].as_u64().unwrap_or(0) >= 2 {
+            multi_node_frames += 1;
+        }
+        if p["truncated_nodes"].as_u64().unwrap_or(0) == 0
+            && cands.len() as u64 == p["total_nodes"].as_u64().unwrap_or(0)
+        {
             let winner_id = p["winner"]["worker_id"].as_u64().unwrap();
             let winner_eff = p["winner"]["effective_threads"].as_u64().unwrap();
             if p["winner"]["remote"] == false {
@@ -510,10 +603,16 @@ async fn rank_corr_observability_round_trip_bit_exact_and_paired() {
     }
 
     assert!(
-        granted >= 4,
-        "expected matrix + factor_set + against_set frames, got {granted}"
+        granted >= 5,
+        "expected matrix + exact_orthogonal + against_set frames, got {granted}"
+    );
+    assert!(
+        multi_node_frames >= 5,
+        "expected real multi-node (local+remote) candidate frames, got {multi_node_frames}"
     );
     assert_eq!(paired, granted);
+    assert_eq!(missing_attempt, 0);
+    assert_eq!(missing_worker, 0);
     assert_eq!(duplicate, 0);
     assert_eq!(truncated, 0);
     assert_eq!(unreconstructible, 0);
@@ -527,8 +626,12 @@ async fn rank_corr_observability_round_trip_bit_exact_and_paired() {
             "tail_lines": tail_lines,
             "tail_bytes": tail_bytes,
             "granted_frames": granted,
+            "multi_node_frames": multi_node_frames,
             "paired_frames": paired,
             "failed_frames": failed_frames,
+            "failed_suppressed": failed_suppressed,
+            "missing_attempt": missing_attempt,
+            "missing_worker": missing_worker,
             "local_denom": local_denom,
             "local_with_faster_remote": local_with_faster_remote,
             "recon_denom": recon_denom,
@@ -537,6 +640,7 @@ async fn rank_corr_observability_round_trip_bit_exact_and_paired() {
             "duplicate": duplicate,
             "unreconstructible": unreconstructible,
             "max_dropped_by_proc": max_dropped_by_proc,
+            "exit_tail_loss": "unknown",
         })
     );
 }

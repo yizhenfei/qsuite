@@ -287,8 +287,10 @@ pub(super) fn spill_observed(
         .open()
         .prepare_projection_shared(&eval.signal_data_request(0, FieldSet::new())?);
     if let (Some(p), Some(s)) = (probe, base_start) {
-        p.base_prepare_wall_us
-            .store(crate::observe::us(s.elapsed()), Ordering::Relaxed);
+        crate::observe::RankCorrSpillProbe::store_opt(
+            &p.base_prepare_wall_us,
+            crate::observe::us(s.elapsed()),
+        );
     }
     let base_view = base_res?;
     let base = CorrelationGrid::new(&base_view);
@@ -302,8 +304,10 @@ pub(super) fn spill_observed(
             Ok(())
         });
         if let (Some(p), Some(s)) = (probe, left_start) {
-            p.left_visit_wall_us
-                .store(crate::observe::us(s.elapsed()), Ordering::Relaxed);
+            crate::observe::RankCorrSpillProbe::store_opt(
+                &p.left_visit_wall_us,
+                crate::observe::us(s.elapsed()),
+            );
         }
         res?;
     } else {
@@ -335,9 +339,11 @@ pub(super) fn spill_observed(
             Ok(())
         });
         if let (Some(p), Some(s)) = (probe, left_start) {
-            p.left_visit_wall_us
-                .store(crate::observe::us(s.elapsed()), Ordering::Relaxed);
-            p.scratch_bytes_written.store(written, Ordering::Relaxed);
+            crate::observe::RankCorrSpillProbe::store_opt(
+                &p.left_visit_wall_us,
+                crate::observe::us(s.elapsed()),
+            );
+            crate::observe::RankCorrSpillProbe::store_opt(&p.scratch_bytes_written, written);
         }
         left_res?;
         // On filesystems without fallocate a delayed allocation failure
@@ -345,8 +351,10 @@ pub(super) fn spill_observed(
         let sync_start = probe.map(|_| Instant::now());
         let sync_res = file.sync_data().map_err(disk_error);
         if let (Some(p), Some(s)) = (probe, sync_start) {
-            p.sync_wall_us
-                .store(crate::observe::us(s.elapsed()), Ordering::Relaxed);
+            crate::observe::RankCorrSpillProbe::store_opt(
+                &p.sync_wall_us,
+                crate::observe::us(s.elapsed()),
+            );
         }
         sync_res?;
         let expected = digest.finalize_reset();
@@ -366,8 +374,10 @@ pub(super) fn spill_observed(
             Ok(())
         });
         if let (Some(p), Some(s)) = (probe, right_start) {
-            p.right_visit_wall_us
-                .store(crate::observe::us(s.elapsed()), Ordering::Relaxed);
+            crate::observe::RankCorrSpillProbe::store_opt(
+                &p.right_visit_wall_us,
+                crate::observe::us(s.elapsed()),
+            );
         }
         right_res?;
         if digest.finalize() != expected {

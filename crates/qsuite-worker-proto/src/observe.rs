@@ -438,25 +438,25 @@ fn quota(counter: &AtomicU64, minute: u64, max: u64) -> bool {
 #[derive(Default, Debug, Clone, Serialize)]
 pub struct RankCorrPoolPhase {
     pub executed: bool,
-    pub wall_us: u64,
-    pub pool_wall_us: u64,
-    pub pool_busy_us: u64,
-    pub pool_queue_us: u64,
-    pub pool_queue_max_ms: u64,
-    pub pool_tail_idle_ms: u64,
-    pub pool_active_workers_max: usize,
+    pub wall_us: Option<u64>,
+    pub pool_wall_us: Option<u64>,
+    pub pool_busy_us: Option<u64>,
+    pub pool_queue_us: Option<u64>,
+    pub pool_queue_max_ms: Option<u64>,
+    pub pool_tail_idle_ms: Option<u64>,
+    pub pool_active_workers_max: Option<usize>,
 }
 
 #[derive(Default, Debug, Clone, Serialize)]
 pub struct RankCorrPrepareStats {
-    pub base_prepare_wall_us: u64,
-    pub cache_lookup_wall_us: u64,
+    pub base_prepare_wall_us: Option<u64>,
+    pub cache_lookup_wall_us: Option<u64>,
     pub unique_sources: usize,
     pub panel_cache_hits: usize,
     pub panel_cache_misses: usize,
     pub gru_miss_sources: usize,
     pub pool_miss_sources: usize,
-    pub skipped_projection: bool,
+    pub skipped_projection: Option<bool>,
     pub field_cache_hits: u64,
     pub field_cache_requests: u64,
 }
@@ -465,11 +465,11 @@ pub struct RankCorrPrepareStats {
 pub struct RankCorrGruProjectStats {
     pub executed: bool,
     pub completed_sources: usize,
-    pub wall_us: u64,
-    pub lease_wait_us: u64,
-    pub ext_wall_us: u64,
-    pub ext_busy_us: u64,
-    pub ext_queue_us: u64,
+    pub wall_us: Option<u64>,
+    pub lease_wait_us: Option<u64>,
+    pub ext_wall_us: Option<u64>,
+    pub ext_busy_us: Option<u64>,
+    pub ext_queue_us: Option<u64>,
     pub field_cache_hits: u64,
     pub field_cache_requests: u64,
 }
@@ -496,11 +496,11 @@ pub struct RankCorrPairwiseStats {
 #[derive(Default, Debug, Clone, Serialize)]
 pub struct RankCorrSpillStats {
     pub same_factor: bool,
-    pub base_prepare_wall_us: u64,
-    pub left_visit_wall_us: u64,
-    pub sync_wall_us: u64,
-    pub right_visit_wall_us: u64,
-    pub scratch_bytes_written: u64,
+    pub base_prepare_wall_us: Option<u64>,
+    pub left_visit_wall_us: Option<u64>,
+    pub sync_wall_us: Option<u64>,
+    pub right_visit_wall_us: Option<u64>,
+    pub scratch_bytes_written: Option<u64>,
     pub pairs_planned: usize,
     pub pairs_completed: usize,
     #[serde(flatten)]
@@ -509,7 +509,7 @@ pub struct RankCorrSpillStats {
     pub field_cache_requests: u64,
 }
 
-#[derive(Default)]
+/// Sentinel-backed atomic slots (`u64::MAX` means not evaluated).
 pub struct RankCorrSpillProbe {
     pub base_prepare_wall_us: AtomicU64,
     pub left_visit_wall_us: AtomicU64,
@@ -518,16 +518,43 @@ pub struct RankCorrSpillProbe {
     pub scratch_bytes_written: AtomicU64,
 }
 
+impl Default for RankCorrSpillProbe {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl RankCorrSpillProbe {
+    pub fn new() -> Self {
+        Self {
+            base_prepare_wall_us: AtomicU64::new(u64::MAX),
+            left_visit_wall_us: AtomicU64::new(u64::MAX),
+            sync_wall_us: AtomicU64::new(u64::MAX),
+            right_visit_wall_us: AtomicU64::new(u64::MAX),
+            scratch_bytes_written: AtomicU64::new(u64::MAX),
+        }
+    }
+
+    pub fn store_opt(slot: &AtomicU64, value: u64) {
+        slot.store(value.min(u64::MAX - 1), Relaxed);
+    }
+
+    pub fn load_opt(slot: &AtomicU64) -> Option<u64> {
+        let v = slot.load(Relaxed);
+        (v != u64::MAX).then_some(v)
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct RankCorrObservation {
     pub mode: &'static str,
     pub manifest_wall_us: Option<u64>,
     pub entry_reserve_wall_us: Option<u64>,
     pub entry_memory_wait_us: Option<u64>,
-    pub pool_threads: usize,
-    pub effective_pool_threads: usize,
-    pub total_field_cache_hits: u64,
-    pub total_field_cache_requests: u64,
+    pub pool_threads: Option<usize>,
+    pub effective_pool_threads: Option<usize>,
+    pub total_field_cache_hits: Option<u64>,
+    pub total_field_cache_requests: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub prepare: Option<RankCorrPrepareStats>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -544,25 +571,30 @@ pub struct RankCorrObservation {
     pub error_kind: Option<crate::ErrorKind>,
 }
 
+/// Single source-of-truth action discriminator for `RankCorrelation` payloads.
+pub fn rank_corr_action(req: &ComputeRequest) -> Option<&'static str> {
+    let ComputeRequest::EvalGru(r) = req else {
+        return None;
+    };
+    match &r.task {
+        crate::GruEvalTask::CorrMatrix { .. } => Some("corr_matrix"),
+        crate::GruEvalTask::CorrPairSpill { .. } => Some("corr_pair_spill"),
+        _ => None,
+    }
+}
+
 impl RankCorrObservation {
     pub fn for_request(req: &ComputeRequest) -> Option<Self> {
-        let ComputeRequest::EvalGru(r) = req else {
-            return None;
-        };
-        let mode = match &r.task {
-            crate::GruEvalTask::CorrMatrix { .. } => "corr_matrix",
-            crate::GruEvalTask::CorrPairSpill { .. } => "corr_pair_spill",
-            _ => return None,
-        };
+        let mode = rank_corr_action(req)?;
         Some(Self {
             mode,
             manifest_wall_us: None,
             entry_reserve_wall_us: None,
             entry_memory_wait_us: None,
-            pool_threads: 0,
-            effective_pool_threads: 0,
-            total_field_cache_hits: 0,
-            total_field_cache_requests: 0,
+            pool_threads: None,
+            effective_pool_threads: None,
+            total_field_cache_hits: None,
+            total_field_cache_requests: None,
             prepare: None,
             gru_project: None,
             pool_project: None,

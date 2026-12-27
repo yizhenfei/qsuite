@@ -1034,8 +1034,8 @@ impl ComputeKernel {
                     rc.entry_memory_wait_us =
                         Some(crate::observe::us(*admission.wait.lock().unwrap()));
                     let (hits, reqs) = admission.field_cache_counts();
-                    rc.total_field_cache_hits = hits;
-                    rc.total_field_cache_requests = reqs;
+                    rc.total_field_cache_hits = Some(hits);
+                    rc.total_field_cache_requests = Some(reqs);
                     rc.failed_phase = Some("entry_reserve");
                     rc.error_kind = Some(e.error_kind());
                 }
@@ -1054,8 +1054,8 @@ impl ComputeKernel {
             Err(e) => {
                 if let Some(rc) = probe.as_deref_mut().and_then(|p| p.rank_corr.as_mut()) {
                     let (hits, reqs) = admission.field_cache_counts();
-                    rc.total_field_cache_hits = hits;
-                    rc.total_field_cache_requests = reqs;
+                    rc.total_field_cache_hits = Some(hits);
+                    rc.total_field_cache_requests = Some(reqs);
                     rc.failed_phase = Some("entry_reserve");
                     rc.error_kind = Some(e.error_kind());
                 }
@@ -1089,8 +1089,8 @@ impl ComputeKernel {
         let failure = admission.failure.lock().unwrap().take();
         if let Some(rc) = probe.and_then(|p| p.rank_corr.as_mut()) {
             let (hits, reqs) = admission.field_cache_counts();
-            rc.total_field_cache_hits = hits;
-            rc.total_field_cache_requests = reqs;
+            rc.total_field_cache_hits = Some(hits);
+            rc.total_field_cache_requests = Some(reqs);
             if let Some(err) = failure.as_ref().or(result.as_ref().err()) {
                 rc.error_kind.get_or_insert_with(|| err.error_kind());
             }

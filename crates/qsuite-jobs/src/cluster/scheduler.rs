@@ -14,6 +14,51 @@ use qsuite_storage::{
 };
 use std::{ops::Range, time::Instant};
 
+#[cfg(test)]
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub(super) struct NextCallCounts {
+    gap: u64,
+    usable: u64,
+    pinned_check: u64,
+    capable: u64,
+    idle_fits: u64,
+    now_fits: u64,
+    rejected: u64,
+    starving_check: u64,
+    can_admit: u64,
+    in_dispatch_pool: u64,
+    memory_retry_score: u64,
+    idle_feasible_find: u64,
+    any_budget_elem_cmp: u64,
+    find_budget_elem_cmp: u64,
+    fetch_secs: u64,
+    avoid_check: u64,
+    matrices_get: u64,
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static NEXT_CALL_COUNTS: std::cell::Cell<Option<NextCallCounts>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+fn count_next(update: impl FnOnce(&mut NextCallCounts)) {
+    NEXT_CALL_COUNTS.with(|cell| {
+        if let Some(mut counts) = cell.get() {
+            update(&mut counts);
+            cell.set(Some(counts));
+        }
+    });
+}
+
+#[cfg(test)]
+fn measure_next_calls<T>(f: impl FnOnce() -> T) -> (T, NextCallCounts) {
+    let prev = NEXT_CALL_COUNTS.with(|cell| cell.replace(Some(NextCallCounts::default())));
+    let out = f();
+    let measured = NEXT_CALL_COUNTS.with(|cell| cell.replace(prev)).unwrap();
+    (out, measured)
+}
+
 const VERSION: i64 = 3;
 const PER_TASK: usize = 8;
 pub(super) const MAX_EXACT_WAVES: usize = 6;
@@ -806,6 +851,11 @@ impl Default for ComputeScheduler {
     }
 }
 
+struct BudgetsWithTile {
+    budgets: Vec<(u64, NodeBudget)>,
+    tile: Option<correlation::TileIdentity>,
+}
+
 #[derive(Clone, Copy, Debug)]
 struct NodeBudget {
     demand: ResourceDemand,
@@ -822,6 +872,8 @@ struct NodeBudget {
 
 impl NodeBudget {
     fn idle_fits(self) -> bool {
+        #[cfg(test)]
+        count_next(|c| c.idle_fits += 1);
         let d = self.demand;
         d.memory_mb <= self.idle_mem_limit_mb
             && d.combine_slots <= self.idle_slots_limit
@@ -830,6 +882,8 @@ impl NodeBudget {
                 || d.scratch_bytes <= self.idle_scratch_limit)
     }
     fn now_fits(self) -> bool {
+        #[cfg(test)]
+        count_next(|c| c.now_fits += 1);
         let d = self.demand;
         self.idle_fits()
             && (d.memory_mb == 0 || d.memory_mb <= self.current_mem_avail_mb)
@@ -1781,6 +1835,7 @@ impl ComputeScheduler {
     /// Use the worker's pool size, not the number of nodes, for the peak
     /// concurrent projections. Recompute after each bisection until a node
     /// fits. A full cluster should finish its current work before spilling.
+    #[cfg(test)]
     fn budgets(
         &mut self,
         bid: u64,
@@ -1789,12 +1844,24 @@ impl ComputeScheduler {
         nodes: &BTreeMap<u64, Node>,
         now: Instant,
     ) -> Result<Vec<(u64, NodeBudget)>, ProtoError> {
+        self.budgets_with_tile(bid, retry, eligible, nodes, now)
+            .map(|res| res.budgets)
+    }
+
+    fn budgets_with_tile(
+        &mut self,
+        bid: u64,
+        retry: Option<usize>,
+        eligible: &[u64],
+        nodes: &BTreeMap<u64, Node>,
+        now: Instant,
+    ) -> Result<BudgetsWithTile, ProtoError> {
         let batch = self.batches.get_mut(&bid).unwrap();
         let idx = retry.map_or(batch.cursor, |i| batch.retries[i].range.start);
         // Reconsider this pair when capacity changes. The only available
         // disk might be full while another node can hold both panels.
         let mut reconsider = batch.spilling(idx) && !eligible.is_empty();
-        let mut ram_fallback = None;
+        let mut ram_fallback: Option<BudgetsWithTile> = None;
         let training =
             batch.input.kind() == ComputeKind::RunCombine && batch.explicit_demand.is_none();
         if reconsider {
@@ -1804,6 +1871,7 @@ impl ComputeScheduler {
             let chunk = retry.map(|i| &batch.retries[i]);
             let mut budgets = Vec::with_capacity(eligible.len());
             let mut sizes = HashMap::new();
+            let mut tile = None;
             for &id in eligible {
                 let node = &nodes[&id];
                 let threads = node.hello.compute_threads.max(1);
@@ -1824,13 +1892,14 @@ impl ComputeScheduler {
                     )?),
                 };
                 let mut budget = node_budget(id, node, nodes, &self.leases, demand);
-                if let Some(cap) = batch
-                    .matrices
-                    .get(&idx)
-                    .and_then(|p| p.tile_limit(id, &node.hello.session_id))
-                {
-                    budget.idle_mem_limit_mb = budget.idle_mem_limit_mb.min(cap);
-                    budget.current_mem_avail_mb = budget.current_mem_avail_mb.min(cap);
+                if let Some(plan) = batch.matrices.get(&idx) {
+                    if tile.is_none() {
+                        tile = Some(plan.tile().identity());
+                    }
+                    if let Some(cap) = plan.tile_limit(id, &node.hello.session_id) {
+                        budget.idle_mem_limit_mb = budget.idle_mem_limit_mb.min(cap);
+                        budget.current_mem_avail_mb = budget.current_mem_avail_mb.min(cap);
+                    }
                 }
                 budgets.push((id, budget));
             }
@@ -1839,7 +1908,7 @@ impl ComputeScheduler {
                     b.now_fits()
                         && chunk.is_none_or(|c| c.blocked(*id, &nodes[id], now, true).is_none())
                 }) {
-                    return Ok(budgets);
+                    return Ok(BudgetsWithTile { budgets, tile });
                 }
                 batch.matrices.get_mut(&idx).unwrap().set_spill(false);
                 return Ok(ram);
@@ -1855,7 +1924,7 @@ impl ComputeScheduler {
                 }
             }
             if budgets.is_empty() {
-                return Ok(budgets);
+                return Ok(BudgetsWithTile { budgets, tile });
             }
             if budgets.iter().any(|(_, b)| b.now_fits()) {
                 // Don't make every sibling pay for the same failed load.
@@ -1867,10 +1936,10 @@ impl ComputeScheduler {
                     })
                 }) && batch.shrink_matrix(idx, true)
                 {
-                    ram_fallback = Some(budgets);
+                    ram_fallback = Some(BudgetsWithTile { budgets, tile });
                     continue;
                 }
-                return Ok(budgets);
+                return Ok(BudgetsWithTile { budgets, tile });
             }
             let no_idle_fit = budgets.iter().all(|(_, b)| !b.idle_fits());
             let idle_memory_shortage = budgets.iter().any(|(id, b)| {
@@ -1880,7 +1949,7 @@ impl ComputeScheduler {
             // limit because of non-evictable allocations. Do not wait forever
             // for those bytes when a disk-backed pair would already fit.
             if !(no_idle_fit || idle_memory_shortage) || !batch.shrink_matrix(idx, true) {
-                return Ok(budgets);
+                return Ok(BudgetsWithTile { budgets, tile });
             }
         }
     }
@@ -1905,7 +1974,11 @@ impl ComputeScheduler {
         let gaps: BTreeMap<_, _> = nodes
             .iter_mut()
             .filter(|(_, n)| local || n.remote())
-            .filter_map(|(&id, n)| n.gap().map(|g| (id, g)))
+            .filter_map(|(&id, n)| {
+                #[cfg(test)]
+                count_next(|c| c.gap += 1);
+                n.gap().map(|g| (id, g))
+            })
             .collect();
         let mut choices: HashMap<FlowKey, Choice> = HashMap::new();
         // Reserve in wait order. Draining a worker can free memory or scratch,
@@ -2051,16 +2124,44 @@ impl ComputeScheduler {
                         cap.batch_len = b.input.len();
                         cap.local_enabled = local;
                         cap.cold_fetch_secs = self.cold_fetch_secs;
-                        cap.chunk_id = b.cursor as u64;
-                        cap.range_start = b.cursor;
-                        cap.range_end = b.cursor.saturating_add(usize::from(is_ordered));
-                        cap.outcome = if !b.retries.is_empty() && b.cursor >= enqueued {
-                            observation::RankFrameOutcome::Backoff
+                        if !b.retries.is_empty() && b.cursor >= enqueued {
+                            cap.outcome = observation::RankFrameOutcome::Backoff;
+                            cap.is_retry = Some(true);
+                            if b.retries.len() == 1 {
+                                let ch = &b.retries[0];
+                                cap.chunk_id = Some(ch.chunk_id);
+                                cap.range_start = Some(ch.range.start);
+                                cap.range_end = Some(ch.range.end);
+                                cap.memory_retry = Some(ch.memory_retry);
+                                cap.busy_retries = Some(ch.busy_retries);
+                                cap.avoid_worker = ch.avoid;
+                            } else {
+                                cap.chunk_id = None;
+                                cap.range_start = None;
+                                cap.range_end = None;
+                                cap.memory_retry = None;
+                                cap.busy_retries = None;
+                                cap.avoid_worker = None;
+                            }
                         } else if b.cursor >= enqueued {
-                            observation::RankFrameOutcome::NoReadyItem
+                            cap.outcome = observation::RankFrameOutcome::NoReadyItem;
+                            cap.is_retry = Some(false);
+                            cap.chunk_id = None;
+                            cap.range_start = None;
+                            cap.range_end = None;
+                            cap.memory_retry = None;
+                            cap.busy_retries = None;
+                            cap.avoid_worker = None;
                         } else {
-                            observation::RankFrameOutcome::BufferWatermark
-                        };
+                            cap.outcome = observation::RankFrameOutcome::BufferWatermark;
+                            cap.is_retry = Some(false);
+                            cap.memory_retry = Some(false);
+                            cap.busy_retries = Some(0);
+                            cap.avoid_worker = None;
+                            cap.chunk_id = Some(b.cursor as u64);
+                            cap.range_start = Some(b.cursor);
+                            cap.range_end = is_ordered.then(|| b.cursor.saturating_add(1));
+                        }
                     }
                     continue;
                 }
@@ -2089,64 +2190,69 @@ impl ComputeScheduler {
                 cap.batch_len = b.input.len();
                 cap.local_enabled = local;
                 cap.cold_fetch_secs = self.cold_fetch_secs;
-                cap.is_retry = c.is_some();
-                cap.memory_retry = c.is_some_and(|ch| ch.memory_retry);
-                cap.busy_retries = c.map_or(0, |ch| ch.busy_retries);
+                cap.is_retry = Some(c.is_some());
+                cap.memory_retry = Some(c.is_some_and(|ch| ch.memory_retry));
+                cap.busy_retries = Some(c.map_or(0, |ch| ch.busy_retries));
                 cap.avoid_worker = c.and_then(|ch| ch.avoid);
                 let idx = c.map_or(b.cursor, |ch| ch.range.start);
-                cap.chunk_id = c.map_or(b.cursor as u64, |ch| ch.chunk_id);
-                cap.range_start = idx;
-                cap.range_end = c.map_or(b.cursor.saturating_add(1), |ch| ch.range.end);
-                cap.tile = b.matrices.get(&idx).map(|p| p.tile().identity());
-                cap.blocked_reason = None;
-                cap.total_nodes = 0;
-                cap.recorded_nodes = 0;
-                cap.truncated_nodes = 0;
-                cap.winner_candidate = None;
+                cap.chunk_id = Some(c.map_or(b.cursor as u64, |ch| ch.chunk_id));
+                cap.range_start = Some(idx);
+                cap.range_end = Some(c.map_or(b.cursor.saturating_add(1), |ch| ch.range.end));
+                cap.tile = None;
+                cap.reset_eval_buffers();
             }
             let eligible_ids: Vec<_> = nodes
                 .iter()
                 .filter_map(|(&id, n)| {
+                    #[cfg(test)]
+                    count_next(|c| c.capable += 1);
                     let capable = ordered_spec.as_ref().map_or_else(
                         || n.hello.capabilities.supports(&b.input.payload),
                         |spec| n.hello.capabilities.supports_ordered_item(spec),
                     );
-                    let usable = n.usable(local);
-                    let pinned_ok = b.pinned_worker.is_none_or(|target| id == target);
-                    let eligible = usable && pinned_ok && capable;
-                    if obs_this && let Some(cap) = rank_obs.as_deref_mut() {
-                        let state = if eligible {
-                            observation::CandidateState::EligiblePendingBudget
-                        } else if !n.active() {
+                    #[cfg(test)]
+                    count_next(|c| c.usable += 1);
+                    let active = n.active();
+                    let remote = n.remote();
+                    let usable = active && (local || remote);
+                    let mut ineligible = None;
+                    let eligible = if !usable {
+                        ineligible = Some(if !active {
                             observation::CandidateState::IneligibleDraining
-                        } else if !local && !n.remote() {
-                            observation::CandidateState::IneligibleLocalDisabled
-                        } else if !pinned_ok {
-                            observation::CandidateState::IneligiblePinned
                         } else {
-                            observation::CandidateState::IneligibleCapability
-                        };
-                        let has_gap = gaps.contains_key(&id);
-                        let mem_pressured = n.telemetry.memory_pressure
-                            || n.telemetry.wait_reason.as_deref() == Some("memory");
-                        cap.push_node(observation::CandidateScalar {
+                            observation::CandidateState::IneligibleLocalDisabled
+                        });
+                        false
+                    } else {
+                        #[cfg(test)]
+                        count_next(|c| c.pinned_check += 1);
+                        if !b.pinned_worker.is_none_or(|target| id == target) {
+                            ineligible = Some(observation::CandidateState::IneligiblePinned);
+                            false
+                        } else if !capable {
+                            ineligible = Some(observation::CandidateState::IneligibleCapability);
+                            false
+                        } else {
+                            true
+                        }
+                    };
+                    if obs_this && let Some(cap) = rank_obs.as_deref_mut() {
+                        cap.push_node(observation::NodeScalar {
                             worker_id: id,
-                            remote: n.remote(),
+                            remote,
                             effective_threads: n.effective_threads().min(u32::MAX as usize) as u32,
-                            state,
-                            has_gap,
-                            gap_secs: gaps.get(&id).map_or(0., |g| g.0),
-                            queue_secs: gaps.get(&id).map_or(0., |g| g.1),
-                            mem_pressured,
-                            avoid: c.is_some_and(|ch| ch.avoid == Some(id)),
-                            ..Default::default()
+                            state: ineligible
+                                .unwrap_or(observation::CandidateState::EligiblePendingBudget),
                         });
                     }
                     eligible.then_some(id)
                 })
                 .collect();
-            let eligible_budgets = match self.budgets(bid, retry, &eligible_ids, nodes, now) {
-                Ok(budgets) => budgets,
+            let BudgetsWithTile {
+                budgets: eligible_budgets,
+                tile: budget_tile,
+            } = match self.budgets_with_tile(bid, retry, &eligible_ids, nodes, now) {
+                Ok(res) => res,
                 Err(error) => {
                     if obs_this && let Some(cap) = rank_obs.as_deref_mut() {
                         cap.outcome = observation::RankFrameOutcome::HardError;
@@ -2158,11 +2264,11 @@ impl ComputeScheduler {
             let b = &self.batches[&bid];
             let c = retry.map(|i| &b.retries[i]);
             if obs_this && let Some(cap) = rank_obs.as_deref_mut() {
-                // Budgets may have shrunk or spilled this matrix; refresh tile identity.
-                let idx = c.map_or(b.cursor, |ch| ch.range.start);
-                cap.tile = b.matrices.get(&idx).map(|p| p.tile().identity());
+                cap.tile = budget_tile;
             }
             let rejected = |id| {
+                #[cfg(test)]
+                count_next(|c| c.rejected += 1);
                 c.and_then(|chunk| {
                     chunk.blocked(id, &nodes[&id], now, b.spilling(chunk.range.start))
                 })
@@ -2170,67 +2276,70 @@ impl ComputeScheduler {
             let idle_feasible: Vec<_> = eligible_budgets
                 .iter()
                 .copied()
-                .filter(|(_, budget)| budget.idle_fits())
+                .filter(|&(id, budget)| {
+                    let fits = budget.idle_fits();
+                    if obs_this && let Some(cap) = rank_obs.as_deref_mut() {
+                        let excluded_idle = (!fits).then_some(
+                            if budget.demand.memory_mb > budget.idle_mem_limit_mb {
+                                observation::CandidateState::ExcludedIdleMemory
+                            } else if budget.demand.combine_slots > budget.idle_slots_limit {
+                                observation::CandidateState::ExcludedIdleSlot
+                            } else {
+                                observation::CandidateState::ExcludedIdleScratch
+                            },
+                        );
+                        cap.push_budget(observation::BudgetScalar {
+                            worker_id: id,
+                            demand_memory_mb: budget.demand.memory_mb,
+                            current_mem_avail_mb: budget.current_mem_avail_mb,
+                            idle_mem_limit_mb: budget.idle_mem_limit_mb,
+                            mem_pressured: budget.mem_pressured,
+                            excluded_idle,
+                        });
+                    }
+                    fits
+                })
                 .collect();
             let memory_retry = c.is_some_and(|c| c.memory_retry);
             let exact = !is_ordered && matches!(b.input.payload, ComputeRequest::ExactDedup(_));
-            let can_admit = |id: u64, budget: NodeBudget| {
-                budget.now_fits()
-                    && rejected(id).is_none()
-                    && reserved_for_starving
-                        .get(&id)
-                        .is_none_or(|&owner| owner == bid)
-            };
-            if obs_this && let Some(cap) = rank_obs.as_deref_mut() {
-                for &(id, budget) in &eligible_budgets {
-                    let Some(entry) = cap.find_mut(id) else {
-                        continue;
-                    };
-                    entry.demand_memory_mb = budget.demand.memory_mb;
-                    entry.current_mem_avail_mb = budget.current_mem_avail_mb;
-                    entry.idle_mem_limit_mb = budget.idle_mem_limit_mb;
-                    entry.mem_pressured = budget.mem_pressured;
-                    if !budget.idle_fits() {
-                        entry.state = if budget.demand.memory_mb > budget.idle_mem_limit_mb {
-                            observation::CandidateState::ExcludedIdleMemory
-                        } else if budget.demand.combine_slots > budget.idle_slots_limit {
-                            observation::CandidateState::ExcludedIdleSlot
-                        } else {
-                            observation::CandidateState::ExcludedIdleScratch
-                        };
-                    } else if !budget.now_fits() {
-                        entry.state = if budget.demand.memory_mb > 0
-                            && budget.demand.memory_mb > budget.current_mem_avail_mb
-                        {
-                            observation::CandidateState::ExcludedCurrentMemory
-                        } else if budget.demand.combine_slots > budget.slots_avail {
-                            observation::CandidateState::ExcludedCurrentSlot
-                        } else {
-                            observation::CandidateState::ExcludedCurrentScratch
-                        };
-                    } else if let Some(reason) = rejected(id) {
-                        entry.state = match reason {
-                            BlockedReason::Memory => {
-                                observation::CandidateState::ExcludedRejectedMemory
-                            }
-                            BlockedReason::TemporaryDisk => {
-                                observation::CandidateState::ExcludedRejectedDisk
-                            }
-                            BlockedReason::Slot => {
-                                observation::CandidateState::ExcludedRejectedSlot
-                            }
-                            BlockedReason::Worker => {
-                                observation::CandidateState::ExcludedRejectedWorker
-                            }
-                        };
-                    } else if reserved_for_starving
-                        .get(&id)
-                        .is_some_and(|&owner| owner != bid)
+            let check_admit = |id: u64, budget: NodeBudget| -> observation::GapOutcome {
+                #[cfg(test)]
+                count_next(|c| c.can_admit += 1);
+                if !budget.now_fits() {
+                    return if budget.demand.memory_mb > 0
+                        && budget.demand.memory_mb > budget.current_mem_avail_mb
                     {
-                        entry.state = observation::CandidateState::ExcludedStarvingReserved;
-                    }
+                        observation::GapOutcome::ExcludedCurrentMemory
+                    } else if budget.demand.combine_slots > budget.slots_avail {
+                        observation::GapOutcome::ExcludedCurrentSlot
+                    } else {
+                        observation::GapOutcome::ExcludedCurrentScratch
+                    };
                 }
-            }
+                if let Some(reason) = rejected(id) {
+                    return match reason {
+                        BlockedReason::Memory => observation::GapOutcome::ExcludedRejectedMemory,
+                        BlockedReason::TemporaryDisk => {
+                            observation::GapOutcome::ExcludedRejectedDisk
+                        }
+                        BlockedReason::Slot => observation::GapOutcome::ExcludedRejectedSlot,
+                        BlockedReason::Worker => observation::GapOutcome::ExcludedRejectedWorker,
+                    };
+                }
+                #[cfg(test)]
+                count_next(|c| c.starving_check += 1);
+                if reserved_for_starving
+                    .get(&id)
+                    .is_none_or(|&owner| owner == bid)
+                {
+                    observation::GapOutcome::Admitted
+                } else {
+                    observation::GapOutcome::ExcludedStarvingReserved
+                }
+            };
+            let can_admit = |id: u64, budget: NodeBudget| {
+                check_admit(id, budget) == observation::GapOutcome::Admitted
+            };
             // Unrelated long requests can keep a retained node's refill window
             // closed despite enough free memory. Keep bursts concentrated while
             // a retained node can take work or is already advancing this batch,
@@ -2238,10 +2347,18 @@ impl ComputeScheduler {
             // task/shard can run wider on an already-online idle surplus worker
             // (letting EFT pick).
             let item_idx = c.map_or(b.cursor, |chunk| chunk.range.start);
-            let is_combine = b
+            let (is_combine, payload_action) = b
                 .input
-                .with_request(item_idx, |req| combine_eft_parallelism(req, 1).is_some())
-                .unwrap_or(false);
+                .with_request(item_idx, |req| {
+                    (
+                        combine_eft_parallelism(req, 1).is_some(),
+                        observe::rank_corr_action(req),
+                    )
+                })
+                .unwrap_or((false, None));
+            if obs_this && let Some(cap) = rank_obs.as_deref_mut() {
+                cap.payload_action = payload_action;
+            }
             let wider_par_for = |threads: usize| -> Option<usize> {
                 if !is_ordered
                     && matches!(&b.input.payload, ComputeRequest::RunBacktest(r) if r.estimated_parallelism() > 1)
@@ -2281,32 +2398,45 @@ impl ComputeScheduler {
                         && can_admit(*id, *budget)
                         && (gaps.contains_key(id) || b.active.values().any(|a| a.worker == *id))
                 });
-            let in_dispatch_pool = |id: &u64| !concentrate || !self.surplus.contains(id);
+            let in_dispatch_pool = |id: &u64| {
+                #[cfg(test)]
+                count_next(|c| c.in_dispatch_pool += 1);
+                !concentrate || !self.surplus.contains(id)
+            };
             if obs_this && let Some(cap) = rank_obs.as_deref_mut() {
-                cap.concentrate = concentrate;
-                for &(id, budget) in &idle_feasible {
-                    if !can_admit(id, budget) {
-                        continue;
-                    }
-                    let Some(entry) = cap.find_mut(id) else {
-                        continue;
-                    };
-                    let in_pool = in_dispatch_pool(&id);
-                    entry.in_dispatch_pool = in_pool;
-                    if !in_pool {
-                        entry.state = observation::CandidateState::ExcludedSurplusConcentrated;
-                    } else if !entry.has_gap {
-                        entry.state = observation::CandidateState::ExcludedNoGap;
-                    }
-                }
+                cap.concentrate = Some(concentrate);
+                cap.gaps_scanned = true;
             }
             let mut candidates: Vec<_> = gaps
                 .iter()
-                .filter(|(id, _)| {
-                    in_dispatch_pool(id)
-                        && idle_feasible
-                            .iter()
-                            .any(|(fid, budget)| fid == *id && can_admit(*fid, *budget))
+                .filter(|&(id, &(gap, queue))| {
+                    let in_pool = in_dispatch_pool(id);
+                    let mut outcome = if in_pool {
+                        observation::GapOutcome::NotIdleFeasible
+                    } else {
+                        observation::GapOutcome::ExcludedSurplusConcentrated
+                    };
+                    let keep = in_pool
+                        && idle_feasible.iter().any(|(fid, budget)| {
+                            #[cfg(test)]
+                            count_next(|c| c.any_budget_elem_cmp += 1);
+                            if fid != id {
+                                return false;
+                            }
+                            let o = check_admit(*fid, *budget);
+                            outcome = o;
+                            o == observation::GapOutcome::Admitted
+                        });
+                    if obs_this && let Some(cap) = rank_obs.as_deref_mut() {
+                        cap.push_gap_visit(observation::GapVisitScalar {
+                            worker_id: *id,
+                            gap_secs: gap,
+                            queue_secs: queue,
+                            in_dispatch_pool: in_pool,
+                            outcome,
+                        });
+                    }
+                    keep
                 })
                 .collect();
             if candidates.is_empty() {
@@ -2472,6 +2602,8 @@ impl ComputeScheduler {
             }
             if memory_retry {
                 let score = |id: u64| {
+                    #[cfg(test)]
+                    count_next(|c| c.memory_retry_score += 1);
                     let n = &nodes[&id];
                     let t = &n.telemetry;
                     let limit = if t.memory_safe_limit_mb == 0 {
@@ -2489,16 +2621,16 @@ impl ComputeScheduler {
                     )
                 };
                 if let Some(best) = candidates.iter().map(|(id, _)| score(**id)).max() {
-                    if obs_this && let Some(cap) = rank_obs.as_deref_mut() {
-                        for &(id, _) in &candidates {
-                            if score(*id) != best
-                                && let Some(entry) = cap.find_mut(*id)
-                            {
-                                entry.state = observation::CandidateState::ExcludedMemoryRetry;
-                            }
+                    candidates.retain(|(id, _)| {
+                        let keep = score(**id) == best;
+                        if !keep
+                            && obs_this
+                            && let Some(cap) = rank_obs.as_deref_mut()
+                        {
+                            cap.push_memory_retry_excluded(**id);
                         }
-                    }
-                    candidates.retain(|(id, _)| score(**id) == best);
+                        keep
+                    });
                 }
             }
             use qsuite_factor_types::gru::{DevicePreference, GruBackendCapability};
@@ -2549,7 +2681,7 @@ impl ComputeScheduler {
                 self.unit(&b.input.payload)
             };
             if obs_this && let Some(cap) = rank_obs.as_deref_mut() {
-                cap.unit_core_secs = unit;
+                cap.unit_core_secs = Some(unit);
             }
             let combine_fallback_ref = is_combine
                 .then(|| {
@@ -2598,23 +2730,24 @@ impl ComputeScheduler {
                     let units = gru_batch_units(b).unwrap_or_else(|| b.input.units(b.cursor..end));
                     (end, units, units as f64 * unit)
                 };
-                let estimate = b
-                    .matrices
-                    .get(&c.map_or(b.cursor, |c| c.range.start))
-                    .map_or(estimate, |p| p.tile().units() as f64 * unit);
+                #[cfg(test)]
+                count_next(|c| c.matrices_get += 1);
+                let matrix_plan = b.matrices.get(&c.map_or(b.cursor, |c| c.range.start));
+                let estimate = matrix_plan.map_or(estimate, |p| p.tile().units() as f64 * unit);
                 let open_ended_gru_uses_gpu = device_pref.is_some_and(|p| {
                     matches!(p, DevicePreference::Cuda | DevicePreference::Metal)
                         || (p == DevicePreference::Auto
                             && n.hello.capabilities.gru_backend != GruBackendCapability::Cpu)
                 });
+                #[cfg(test)]
+                count_next(|c| c.fetch_secs += 1);
                 let (fetch, fetch_source) = self.fetch_secs_with_source(b, id, n, is_combine);
-                let avoid_penalty = if c.is_some_and(|c| c.avoid == Some(id)) {
-                    WINDOW
-                } else {
-                    0.
-                };
-                let mut obs_item_max_par = 0usize;
-                let mut obs_scoring_par = 1usize;
+                #[cfg(test)]
+                count_next(|c| c.avoid_check += 1);
+                let is_avoid = c.is_some_and(|c| c.avoid == Some(id));
+                let avoid_penalty = if is_avoid { WINDOW } else { 0. };
+                let mut obs_item_max_par = None;
+                let mut obs_scoring_par = None;
                 let compute_secs = if is_combine {
                     let own_par = b
                         .input
@@ -2644,61 +2777,70 @@ impl ComputeScheduler {
                     } else {
                         usize::MAX
                     });
-                    obs_item_max_par = item_max_par;
-                    obs_scoring_par = parallel.max(1);
+                    obs_item_max_par = Some(item_max_par.min(u32::MAX as usize) as u32);
+                    obs_scoring_par = Some(parallel.max(1).min(u32::MAX as usize) as u32);
                     estimate / parallel.max(1) as f64
                 };
                 let finish = queue + fetch + compute_secs + avoid_penalty;
-                let mut scored_snapshot = None;
-                if obs_this && let Some(cap) = rank_obs.as_deref_mut() {
-                    let demand_mem = idle_feasible
-                        .iter()
-                        .find(|(wid, _)| *wid == id)
-                        .map_or(0, |(_, bg)| bg.demand.memory_mb);
-                    let (cur_avail, idle_lim, mem_p) = idle_feasible
-                        .iter()
-                        .find(|(wid, _)| *wid == id)
-                        .map_or((0, 0, false), |(_, bg)| {
-                            (
-                                bg.current_mem_avail_mb,
-                                bg.idle_mem_limit_mb,
-                                bg.mem_pressured,
-                            )
-                        });
-                    let snap = observation::CandidateScalar {
-                        worker_id: id,
-                        remote: n.remote(),
-                        effective_threads: threads.min(u32::MAX as usize) as u32,
-                        state: observation::CandidateState::Scored,
-                        scored: true,
-                        in_dispatch_pool: true,
-                        has_gap: true,
-                        mem_pressured: mem_p,
-                        avoid: c.is_some_and(|ch| ch.avoid == Some(id)),
-                        gap_secs: gap,
-                        queue_secs: queue,
-                        fetch_secs: fetch,
-                        fetch_source: Some(fetch_source),
-                        estimate_core_secs: estimate,
-                        compute_secs,
-                        avoid_penalty_secs: avoid_penalty,
-                        finish_secs: finish,
-                        item_max_parallelism: obs_item_max_par.min(u32::MAX as usize) as u32,
-                        scoring_parallelism: obs_scoring_par.min(u32::MAX as usize) as u32,
-                        units: units.min(u32::MAX as usize) as u32,
-                        demand_memory_mb: demand_mem,
-                        current_mem_avail_mb: cur_avail,
-                        idle_mem_limit_mb: idle_lim,
-                    };
-                    if let Some(entry) = cap.find_mut(id) {
-                        *entry = snap;
-                    }
-                    scored_snapshot = Some(snap);
+                let is_best = best.as_ref().is_none_or(|(v, ..)| finish < v.finish);
+                let scored_snap = (obs_this
+                    && (is_best
+                        || rank_obs
+                            .as_ref()
+                            .is_some_and(|cap| cap.in_recorded_range(id))))
+                .then(|| observation::ScoredScalar {
+                    worker_id: id,
+                    effective_threads: threads.min(u32::MAX as usize) as u32,
+                    avoid: is_avoid,
+                    gap_secs: gap,
+                    queue_secs: queue,
+                    fetch_secs: fetch,
+                    fetch_source: Some(fetch_source),
+                    estimate_core_secs: estimate,
+                    compute_secs,
+                    avoid_penalty_secs: avoid_penalty,
+                    finish_secs: finish,
+                    item_max_parallelism: obs_item_max_par,
+                    scoring_parallelism: obs_scoring_par,
+                    units: units.min(u32::MAX as usize) as u32,
+                });
+                if obs_this
+                    && let Some(cap) = rank_obs.as_deref_mut()
+                    && let Some(snap) = scored_snap
+                    && cap.in_recorded_range(id)
+                {
+                    cap.push_scored(snap);
                 }
-                if best.as_ref().is_none_or(|(v, ..)| finish < v.finish) {
-                    if obs_this && let Some(cap) = rank_obs.as_deref_mut() {
-                        cap.winner_candidate = scored_snapshot;
-                        cap.range_end = end;
+                if is_best {
+                    #[cfg(test)]
+                    count_next(|c| c.idle_feasible_find += 1);
+                    let budget = idle_feasible
+                        .iter()
+                        .find(|(wid, _)| {
+                            #[cfg(test)]
+                            count_next(|c| c.find_budget_elem_cmp += 1);
+                            *wid == id
+                        })
+                        .unwrap()
+                        .1;
+                    if obs_this
+                        && let Some(cap) = rank_obs.as_deref_mut()
+                        && let Some(scored) = scored_snap
+                    {
+                        if cap.tile.is_none() {
+                            cap.tile = matrix_plan.map(|p| p.tile().identity());
+                        }
+                        cap.winner_candidate = Some(observation::WinnerDetail {
+                            worker_id: id,
+                            remote: n.remote(),
+                            effective_threads: threads.min(u32::MAX as usize) as u32,
+                            mem_pressured: budget.mem_pressured,
+                            demand_memory_mb: budget.demand.memory_mb,
+                            current_mem_avail_mb: budget.current_mem_avail_mb,
+                            idle_mem_limit_mb: budget.idle_mem_limit_mb,
+                            scored,
+                        });
+                        cap.range_end = Some(end);
                     }
                     best = Some((
                         Choice {
@@ -2708,12 +2850,7 @@ impl ComputeScheduler {
                             end,
                             estimate,
                             finish,
-                            demand: idle_feasible
-                                .iter()
-                                .find(|(wid, _)| *wid == id)
-                                .unwrap()
-                                .1
-                                .demand,
+                            demand: budget.demand,
                         },
                         queue,
                         fetch,
@@ -2757,6 +2894,9 @@ impl ComputeScheduler {
                 if let Some(s) = &b.scan {
                     traced_choice = true;
                     s.candidate.get_or_init(Instant::now);
+                }
+                if obs_this && let Some(cap) = rank_obs.as_deref_mut() {
+                    cap.entered_cross_flow = true;
                 }
                 choices.insert(flow_key, choice);
             }
@@ -3890,34 +4030,47 @@ impl WorkerCluster {
         let now = Instant::now();
         scheduler.security_count_hint = sec_hint;
         scheduler.cloud_enabled = self.cloud_enabled.load(Ordering::Acquire);
-        let capture_rank = rank_cap.is_some()
-            && scheduler.batches.get(&batch).is_some_and(|b| {
-                b.scan.is_some() && b.input.kind() == ComputeKind::RankCorrelation
-            });
-        if let Some(s) = scheduler.batches.get(&batch).and_then(|b| b.scan.as_ref()) {
-            if let Some(start) = locking {
-                let _ = s.locking.set(start);
+        let (capture_rank, rank_scan) = if let Some(b) = scheduler.batches.get(&batch) {
+            if let Some(s) = b.scan.as_ref() {
+                if let Some(start) = locking {
+                    let _ = s.locking.set(start);
+                }
+                let _ = s.call.set(now);
             }
-            let _ = s.call.set(now);
-        }
+            if rank_cap.is_some() && b.input.kind() == ComputeKind::RankCorrelation {
+                if let Some(scan) = b.scan.as_ref() {
+                    (true, Some(scan.clone()))
+                } else {
+                    (false, None)
+                }
+            } else {
+                (false, None)
+            }
+        } else {
+            (false, None)
+        };
         let finish_failed =
             |nodes: std::sync::MutexGuard<'_, BTreeMap<u64, Node>>,
              scheduler: std::sync::MutexGuard<'_, ComputeScheduler>,
-             capture_rank: bool,
              rank_cap: Option<Box<observation::RankPlacementCapture>>,
+             rank_scan: Option<Arc<observation::Scan>>,
              override_outcome: Option<(observation::RankFrameOutcome, Option<u64>)>| {
-                let rank_scan = capture_rank
-                    .then(|| scheduler.batches.get(&batch).and_then(|b| b.scan.clone()))
-                    .flatten();
                 drop(nodes);
                 drop(scheduler);
-                if capture_rank
-                    && let (Some(mut cap), Some(scan)) = (rank_cap, rank_scan)
+                if let (Some(mut cap), Some(scan)) = (rank_cap, rank_scan)
                     && cap.captured
                 {
                     if let Some((outcome, winner_batch)) = override_outcome {
-                        cap.outcome = outcome;
-                        cap.winning_other_batch_id = winner_batch;
+                        if outcome == observation::RankFrameOutcome::LostCrossFlow {
+                            if cap.entered_cross_flow {
+                                cap.outcome = outcome;
+                            }
+                        } else if cap.outcome == observation::RankFrameOutcome::None {
+                            cap.outcome = outcome;
+                        }
+                        if winner_batch.is_some() {
+                            cap.winning_other_batch_id = winner_batch;
+                        }
                     }
                     cap.emit_outside_lock(&scan, None);
                 }
@@ -3937,8 +4090,8 @@ impl WorkerCluster {
                 finish_failed(
                     nodes,
                     scheduler,
-                    capture_rank,
                     rank_cap,
+                    rank_scan,
                     Some((observation::RankFrameOutcome::HardError, None)),
                 );
                 return Err(err);
@@ -3952,29 +4105,29 @@ impl WorkerCluster {
             finish_failed(
                 nodes,
                 scheduler,
-                capture_rank,
                 rank_cap,
+                rank_scan,
                 Some((observation::RankFrameOutcome::HardError, None)),
             );
             return Err(err);
         }
         let Some(c) = next else {
-            finish_failed(nodes, scheduler, capture_rank, rank_cap, None);
+            finish_failed(nodes, scheduler, rank_cap, rank_scan, None);
             return Ok(None);
         };
         if c.batch != batch {
             finish_failed(
                 nodes,
                 scheduler,
-                capture_rank,
                 rank_cap,
+                rank_scan,
                 Some((observation::RankFrameOutcome::LostCrossFlow, Some(c.batch))),
             );
             return Ok(None);
         }
         let n = nodes.get_mut(&c.worker).unwrap();
         let mut a = scheduler.charge(c, n, self.next_id(), self.next_id(), now);
-        let rank_scan = if capture_rank
+        if capture_rank
             && let Some(cap) = rank_cap.as_deref_mut()
             && cap.captured
         {
@@ -3990,15 +4143,12 @@ impl WorkerCluster {
                 Occupancy::CpuTraining => observation::OccupancyKind::CpuTraining,
             };
             cap.requested_mb = a.requested_mb;
-            cap.chunk_id = a.chunk.chunk_id;
-            cap.range_start = a.chunk.range.start;
-            cap.range_end = a.chunk.range.end;
+            cap.chunk_id = Some(a.chunk.chunk_id);
+            cap.range_start = Some(a.chunk.range.start);
+            cap.range_end = Some(a.chunk.range.end);
             cap.tile = a.tile.as_ref().map(correlation::Tile::identity);
             cap.deadline_ms = a.deadline.saturating_duration_since(now).as_millis() as u64;
-            scheduler.batches[&batch].scan.clone()
-        } else {
-            None
-        };
+        }
         let (reply, rx) = oneshot::channel();
         let workload = scheduler.batches[&batch].task_id;
         if let Some(s) = &scheduler.batches[&batch].scan {

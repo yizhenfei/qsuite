@@ -192,21 +192,23 @@ fn corr_matrix_and_spill_observations_preserve_results_and_report_cache_and_fail
 
     let prep = cold_obs.prepare.as_ref().unwrap();
     assert_eq!(cold_obs.mode, "corr_matrix");
-    assert_eq!(cold_obs.pool_threads, 2);
+    assert_eq!(cold_obs.pool_threads, Some(2));
     assert_eq!(prep.unique_sources, 3);
     assert_eq!(prep.panel_cache_hits, 0);
     assert_eq!(prep.panel_cache_misses, 3);
     assert_eq!(prep.pool_miss_sources, 3);
     assert_eq!(prep.gru_miss_sources, 0);
-    assert!(!prep.skipped_projection);
+    assert_eq!(prep.skipped_projection, Some(false));
     assert!(cold_obs.gru_project.is_none());
     let pool_proj = cold_obs.pool_project.as_ref().unwrap();
     assert!(pool_proj.pool.executed);
+    assert!(pool_proj.pool.wall_us.is_some());
     assert_eq!(pool_proj.completed_sources, 3);
     assert!(pool_proj.waves >= 1);
-    assert!(cold_obs.total_field_cache_requests > 0);
+    assert!(cold_obs.total_field_cache_requests.unwrap() > 0);
     let pw = cold_obs.pairwise.as_ref().unwrap();
     assert!(pw.pool.executed);
+    assert!(pw.pool.wall_us.is_some());
     assert_eq!(pw.pairs_planned, 6);
     assert_eq!(pw.pairs_completed, 6);
     assert!(cold_obs.failed_phase.is_none());
@@ -226,21 +228,33 @@ fn corr_matrix_and_spill_observations_preserve_results_and_report_cache_and_fail
     assert_eq!(wprep.unique_sources, 3);
     assert_eq!(wprep.panel_cache_hits, 3);
     assert_eq!(wprep.panel_cache_misses, 0);
-    assert!(wprep.skipped_projection);
-    assert!(!warm_obs.pool_project.as_ref().unwrap().pool.executed);
-    assert_eq!(warm_obs.pool_project.as_ref().unwrap().completed_sources, 0);
+    assert_eq!(wprep.skipped_projection, Some(true));
+    let wp = warm_obs.pool_project.as_ref().unwrap();
+    assert!(!wp.pool.executed);
+    assert!(wp.pool.wall_us.is_none());
+    assert!(wp.pool.pool_wall_us.is_none());
+    assert!(wp.pool.pool_busy_us.is_none());
+    assert!(wp.pool.pool_queue_us.is_none());
+    assert!(wp.pool.pool_queue_max_ms.is_none());
+    assert!(wp.pool.pool_tail_idle_ms.is_none());
+    assert!(wp.pool.pool_active_workers_max.is_none());
+    assert_eq!(wp.completed_sources, 0);
     assert!(warm_obs.pairwise.as_ref().unwrap().pool.executed);
     assert_eq!(warm_obs.pairwise.as_ref().unwrap().pairs_completed, 6);
 
-    // Empty matrix reports honest zeros.
+    // Empty matrix reports honest zeros and explicit None for skipped phases.
     let (empty_pairs, _, empty_obs) =
         run_matrix(&k_on, &eval, vec![], vec![], Arc::default(), true);
     assert!(empty_pairs.unwrap().is_empty());
     let empty_obs = empty_obs.unwrap();
     assert_eq!(empty_obs.prepare.as_ref().unwrap().unique_sources, 0);
-    assert!(empty_obs.prepare.as_ref().unwrap().skipped_projection);
+    assert_eq!(
+        empty_obs.prepare.as_ref().unwrap().skipped_projection,
+        Some(true)
+    );
     assert_eq!(empty_obs.pairwise.as_ref().unwrap().pairs_planned, 0);
     assert!(!empty_obs.pairwise.as_ref().unwrap().pool.executed);
+    assert!(empty_obs.pairwise.as_ref().unwrap().pool.wall_us.is_none());
 
     // Distinct-factor and same-factor CorrPairSpill.
     let (spill_diff, _, spill_diff_obs) = run_spill(
@@ -254,7 +268,11 @@ fn corr_matrix_and_spill_observations_preserve_results_and_report_cache_and_fail
     assert_eq!(spill_diff.len(), 1);
     let sd = spill_diff_obs.spill.as_ref().unwrap();
     assert!(!sd.same_factor);
-    assert!(sd.scratch_bytes_written > 0);
+    assert!(sd.base_prepare_wall_us.is_some());
+    assert!(sd.left_visit_wall_us.is_some());
+    assert!(sd.sync_wall_us.is_some());
+    assert!(sd.right_visit_wall_us.is_some());
+    assert!(sd.scratch_bytes_written.unwrap() > 0);
     assert_eq!(sd.pairs_planned, 1);
     assert_eq!(sd.pairs_completed, 1);
     assert!(sd.pool.executed);
@@ -279,9 +297,11 @@ fn corr_matrix_and_spill_observations_preserve_results_and_report_cache_and_fail
     assert_eq!(spill_same.unwrap()[0].mean_rank_corr, Some(1.0));
     let ss = spill_same_obs.spill.as_ref().unwrap();
     assert!(ss.same_factor);
-    assert_eq!(ss.scratch_bytes_written, 0);
-    assert_eq!(ss.sync_wall_us, 0);
-    assert_eq!(ss.right_visit_wall_us, 0);
+    assert!(ss.base_prepare_wall_us.is_some());
+    assert!(ss.left_visit_wall_us.is_some());
+    assert!(ss.scratch_bytes_written.is_none());
+    assert!(ss.sync_wall_us.is_none());
+    assert!(ss.right_visit_wall_us.is_none());
 
     // Pre-cancelled request records structured failed_phase + error_kind without leaking formulas.
     let stop = Arc::new(AtomicBool::new(true));
@@ -297,6 +317,8 @@ fn corr_matrix_and_spill_observations_preserve_results_and_report_cache_and_fail
     let cancel_obs = cancel_obs.unwrap();
     assert_eq!(cancel_obs.failed_phase, Some("pre_kernel"));
     assert_eq!(cancel_obs.error_kind, Some(ErrorKind::Cancelled));
+    assert!(cancel_obs.pool_threads.is_none());
+    assert!(cancel_obs.total_field_cache_requests.is_none());
     let json = serde_json::to_string(&cancel_obs).unwrap();
     assert!(!json.contains("secret_expr_close"));
 
@@ -341,7 +363,174 @@ fn corr_matrix_and_spill_observations_preserve_results_and_report_cache_and_fail
     let prep_obs = prep_obs.unwrap();
     assert_eq!(prep_obs.failed_phase, Some("prepare"));
     assert!(prep_obs.error_kind.is_some());
-    assert!(prep_obs.prepare.is_some());
+    let failed_prep = prep_obs.prepare.as_ref().unwrap();
+    assert!(failed_prep.skipped_projection.is_none());
     let prep_json = serde_json::to_string(&prep_obs).unwrap();
     assert!(!prep_json.contains("bad_secret_sha"));
+}
+
+#[test]
+fn rank_corr_error_paths_cover_spill_entry_reserve_and_gru_project() {
+    let (dir, _data) = super::super::curation::seed_market();
+    let store = qsuite_store::DataStore::new(dir.path());
+    let mut eval = EvalConfig::new("2024-01-03".parse().unwrap());
+    eval.universe = UniverseSpec::AllStock;
+    eval.neutralize = Some(NeutralizeMode::None);
+    eval.min_list_days = 0;
+    let kernel = kernel_from_store(&store);
+
+    // 1. CorrPairSpill with unexpected blobs -> failed_phase = "prepare".
+    let blobs_req = ComputeRequest::EvalGru(EvalGruRequest {
+        eval: eval.clone(),
+        fp: FingerprintConfig::default(),
+        task: GruEvalTask::CorrPairSpill {
+            left: (1, "[steps]\noutput = 'close'".into()),
+            right: (1, "[steps]\noutput = 'close'".into()),
+        },
+        blobs: vec![1, 2, 3],
+    });
+    let mut probe = Probe {
+        rank_corr: crate::observe::RankCorrObservation::for_request(&blobs_req),
+        ..Default::default()
+    };
+    let mut stats = ChunkExecStats::default();
+    let res = kernel.execute_chunk_observed(
+        blobs_req,
+        ChunkContext {
+            req_id: 10,
+            stop: Arc::default(),
+            drain: Arc::default(),
+            manifest: None,
+            guard: kernel.memory_guard(&make_hello()),
+        },
+        None,
+        &mut stats,
+        Some(&mut probe),
+    );
+    assert!(res.is_err());
+    let obs = probe.rank_corr.unwrap();
+    assert_eq!(obs.failed_phase, Some("prepare"));
+    assert_eq!(obs.error_kind, Some(ErrorKind::DeterministicInput));
+
+    // 2. CorrPairSpill with invalid expr in left fails during estimate_private_bytes_for_limit -> failed_phase = "entry_reserve".
+    let (bad_spill, _, bad_spill_obs) = run_spill(
+        &kernel,
+        &eval,
+        (1, "[steps]\noutput = 'no_such_secret_op(close)'".into()),
+        (1, "[steps]\noutput = 'close'".into()),
+        Arc::default(),
+    );
+    assert!(bad_spill.is_err());
+    assert_eq!(bad_spill_obs.failed_phase, Some("entry_reserve"));
+    assert!(bad_spill_obs.spill.is_none());
+    assert!(bad_spill_obs.entry_reserve_wall_us.is_some());
+    assert!(bad_spill_obs.entry_memory_wait_us.is_some());
+    assert!(
+        !serde_json::to_string(&bad_spill_obs)
+            .unwrap()
+            .contains("no_such_secret_op")
+    );
+
+    // 3. CorrMatrix failing admission reserve_entry with tiny memory_limit_mb = 1.
+    let mut tiny_hello = make_hello();
+    tiny_hello.memory_limit_mb = 1;
+    tiny_hello.total_memory_mb = 1;
+    tiny_hello.field_cache_limit_mb = 0;
+    tiny_hello.dedup_cache_limit_mb = 0;
+    let tiny_req = ComputeRequest::EvalGru(EvalGruRequest {
+        eval: eval.clone(),
+        fp: FingerprintConfig::default(),
+        task: GruEvalTask::CorrMatrix {
+            queries: vec![(1, expr_src("close")), (2, expr_src("volume"))],
+            targets: vec![],
+        },
+        blobs: Vec::new(),
+    });
+    let mut tiny_probe = Probe {
+        rank_corr: crate::observe::RankCorrObservation::for_request(&tiny_req),
+        ..Default::default()
+    };
+    let mut tiny_stats = ChunkExecStats::default();
+    let tiny_res = kernel.execute_chunk_observed(
+        tiny_req,
+        ChunkContext {
+            req_id: 11,
+            stop: Arc::default(),
+            drain: Arc::default(),
+            manifest: None,
+            guard: kernel.memory_guard(&tiny_hello),
+        },
+        None,
+        &mut tiny_stats,
+        Some(&mut tiny_probe),
+    );
+    assert!(matches!(tiny_res, Err(ProtoError::InsufficientMemory(_))));
+    let tiny_obs = tiny_probe.rank_corr.unwrap();
+    assert_eq!(tiny_obs.failed_phase, Some("entry_reserve"));
+    assert_eq!(tiny_obs.error_kind, Some(ErrorKind::InsufficientMemory));
+    assert!(tiny_obs.entry_reserve_wall_us.is_some());
+    assert!(tiny_obs.entry_memory_wait_us.is_some());
+    assert!(tiny_obs.total_field_cache_requests.is_some());
+
+    // 4. WireFactorSource::Gru with valid-offset corrupt blob enters gru_project and records lease/ext meter.
+    let payload = b"corrupt-gru-model-bytes".to_vec();
+    let sha = {
+        use sha2::{Digest, Sha256};
+        format!("{:x}", Sha256::digest(&payload))
+    };
+    let train_benchmark = eval.resolved_benchmark();
+    let gru_req = ComputeRequest::EvalGru(EvalGruRequest {
+        eval,
+        fp: FingerprintConfig::default(),
+        task: GruEvalTask::CorrMatrix {
+            queries: vec![(
+                201,
+                WireFactorSource::Gru {
+                    spec_hash: "h-gru".into(),
+                    train_universe: UniverseSpec::AllStock,
+                    train_benchmark,
+                    train_min_list_days: 0,
+                    gru_config: Default::default(),
+                    extra_factors: vec![],
+                    model_sha256: sha,
+                    model_blob: BlobRef {
+                        offset: 0,
+                        len: payload.len() as u32,
+                    },
+                },
+            )],
+            targets: vec![],
+        },
+        blobs: payload,
+    });
+    let mut gru_probe = Probe {
+        rank_corr: crate::observe::RankCorrObservation::for_request(&gru_req),
+        ..Default::default()
+    };
+    let mut gru_stats = ChunkExecStats::default();
+    let gru_res = kernel.execute_chunk_observed(
+        gru_req,
+        ChunkContext {
+            req_id: 12,
+            stop: Arc::default(),
+            drain: Arc::default(),
+            manifest: None,
+            guard: kernel.memory_guard(&make_hello()),
+        },
+        None,
+        &mut gru_stats,
+        Some(&mut gru_probe),
+    );
+    assert!(gru_res.is_err());
+    let gru_obs = gru_probe.rank_corr.unwrap();
+    assert_eq!(gru_obs.failed_phase, Some("gru_project"));
+    assert!(gru_obs.error_kind.is_some());
+    let gs = gru_obs.gru_project.as_ref().unwrap();
+    assert!(gs.executed);
+    assert!(gs.lease_wait_us.is_some());
+    assert!(gs.wall_us.is_some());
+    assert!(gs.ext_wall_us.is_some());
+    assert!(gs.ext_busy_us.is_some());
+    assert!(gs.ext_queue_us.is_some());
+    assert_eq!(gs.completed_sources, 0);
 }
