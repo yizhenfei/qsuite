@@ -27,7 +27,7 @@ mod common;
 #[path = "../../../crates/qsuite-jobs/tests/common/mod.rs"]
 mod mining;
 
-use common::{api, fixture, get, request, worker};
+use common::{api, factor_set_builds, fixture, get, request, worker};
 
 #[tokio::test]
 async fn failed_task_detail_and_events_explain_the_failure() {
@@ -1315,18 +1315,22 @@ async fn combine_http_wait_benchmark_and_automatic_holdout_evaluation() {
     .await;
     let retried_id = retried["task_id"].as_i64().unwrap();
     assert_ne!(retried_id, se2_id);
-    timeout(Duration::from_secs(20), async {
+    let retried_task = timeout(Duration::from_secs(20), async {
         loop {
             let v = get(&router, &format!("/api/tasks/{retried_id}")).await;
-            assert_ne!(v["status"], "failed", "{v}");
-            if v["status"] == "completed" {
-                break;
+            if matches!(
+                v["status"].as_str(),
+                Some("completed" | "failed" | "cancelled")
+            ) {
+                break v;
             }
             sleep(Duration::from_millis(10)).await;
         }
     })
-    .await
-    .unwrap();
+    .await;
+    let v = factor_set_builds::finish_local_task(&manager, retried_id, retried_task).await;
+    assert_ne!(v["status"], "failed", "{v}");
+    assert_eq!(v["status"], "completed", "{v}");
     let count2: i64 = db
         .query_row(
             "SELECT count(*) FROM study_segment_evals WHERE study_id=? AND factor_id=? AND segment_seq=2",
@@ -4074,14 +4078,14 @@ async fn factor_set_build_lifecycle_http() {
         loop {
             let set = get(&router, &detail).await;
             match set["status"].as_str().unwrap() {
-                "ready" => break set,
                 "queued" | "running" => sleep(Duration::from_millis(20)).await,
-                _ => panic!("{set}"),
+                _ => break set,
             }
         }
     })
-    .await
-    .unwrap();
+    .await;
+    let ready = factor_set_builds::finish_local_task(&manager, id, ready).await;
+    assert_eq!(ready["status"], "ready", "{ready}");
     assert_eq!(ready["factor_ids"], json!([factor]));
     assert_eq!(ready["progress_done"], 1);
     assert_eq!(ready["progress_total"], 1);
@@ -6160,6 +6164,8 @@ async fn cli_ux_dry_run_backtest_groups_and_task_logs_http() {
         StatusCode::OK,
     )
     .await;
+    // Advancing cancels the log fixture's combine run if it is still active.
+    factor_set_builds::wait_for_local_worker_exit(&manager, combine_task_id).await;
     let bt_store =
         qsuite_backtest_store::BacktestStore::open_cli(manager.layout().db_path()).unwrap();
     let strat = bt_store
@@ -7344,6 +7350,7 @@ async fn factor_set_watermark_mode_and_source_filter_http_contract() {
     assert_eq!(preview["items"][0]["factor_id"], f_llm.id);
 
     // Creating a rolling factor set with watermark_mode="segment_end" and exclude_sources=["manual"] succeeds.
+    factor_set_builds::hold_for_worker(&manager);
     let roll = api(
         &r,
         Method::POST,
@@ -7368,6 +7375,7 @@ async fn factor_set_watermark_mode_and_source_filter_http_contract() {
     assert_eq!(roll["spec"]["exclude_sources"], json!(["manual"]));
     assert_eq!(roll["spec"]["max_discovery_end_date"], "2024-12-31");
     assert_eq!(roll["spec"]["rolling"]["watermark_mode"], "segment_end");
+    assert_eq!(roll["status"], "queued");
 
     // watermark_mode="ignore" is rejected with 422.
     api(
@@ -7405,6 +7413,7 @@ async fn factor_set_watermark_mode_and_source_filter_http_contract() {
         StatusCode::BAD_REQUEST,
     )
     .await;
+    factor_set_builds::cancel_and_drain(&manager, &[roll["build_task_id"].as_i64().unwrap()]).await;
 }
 
 #[tokio::test]
@@ -7555,6 +7564,7 @@ async fn factor_set_neutralize_enum_validation_and_override_semantics() {
     );
 
     // PIT create overriding neutralize is accepted asynchronously (202).
+    factor_set_builds::hold_for_worker(&manager);
     let pit_override = api(
         &r,
         Method::POST,
@@ -7568,6 +7578,7 @@ async fn factor_set_neutralize_enum_validation_and_override_semantics() {
     )
     .await;
     assert_eq!(pit_override["spec"]["neutralize"], "market");
+    assert_eq!(pit_override["status"], "queued");
     assert!(pit_override["build_task_id"].is_i64());
 
     // Crypto study must reject non-'none' neutralize on both preview and create.
@@ -7635,6 +7646,11 @@ async fn factor_set_neutralize_enum_validation_and_override_semantics() {
         &format!("/api/studies/{crypto_id}/factor-sets/preview"),
         Some(json!({"neutralize": "none"})),
         StatusCode::OK,
+    )
+    .await;
+    factor_set_builds::cancel_and_drain(
+        &manager,
+        &[pit_override["build_task_id"].as_i64().unwrap()],
     )
     .await;
 }

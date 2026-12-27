@@ -392,18 +392,22 @@ async fn submit_eval(
 
 async fn get_eval(
     State(manager): State<JobManager>,
+    Extension(principal): Extension<AuthPrincipal>,
     ApiPath((target, eval_id)): ApiPath<(String, String)>,
 ) -> Result<Json<FactorEvalJobRecord>, ApiError> {
-    blocking(move || manager.get_range_factor_eval(&target, &eval_id).map(Json)).await
+    let mut job = blocking(move || manager.get_range_factor_eval(&target, &eval_id)).await?;
+    sanitize_error_opt(&principal, &mut job.error);
+    Ok(Json(job))
 }
 
 async fn cancel_eval(
     State(manager): State<JobManager>,
+    Extension(principal): Extension<AuthPrincipal>,
     ApiPath((target, eval_id)): ApiPath<(String, String)>,
 ) -> Result<Json<FactorEvalJobRecord>, ApiError> {
-    Ok(Json(
-        manager.cancel_range_factor_eval(target, eval_id).await?,
-    ))
+    let mut job = manager.cancel_range_factor_eval(target, eval_id).await?;
+    sanitize_error_opt(&principal, &mut job.error);
+    Ok(Json(job))
 }
 
 #[derive(Deserialize, Default)]

@@ -30,7 +30,7 @@ use std::{
     time::{Duration, SystemTime},
 };
 use tokio::{
-    sync::{Notify, broadcast, watch},
+    sync::{Notify, broadcast, oneshot, watch},
     task::JoinSet,
     time::{Instant, sleep, sleep_until},
 };
@@ -678,7 +678,8 @@ impl JobManager {
         self.inner.seed_shutdown.send_replace(true);
     }
 
-    /// Returns `true` once `run_scheduler()` has acquired the scheduler lock and marked the daemon live.
+    /// True while the daemon owns dispatch, including during recovery.
+    /// Use [`Self::run_scheduler_with_ready`] to wait for startup to finish.
     pub fn is_scheduler_running(&self) -> bool {
         self.inner.daemon.load(std::sync::atomic::Ordering::Acquire)
     }
@@ -1713,6 +1714,16 @@ impl JobManager {
     }
 
     pub async fn run_scheduler(&self, shutdown: watch::Receiver<bool>) -> Result<()> {
+        self.run_scheduler_with_ready(shutdown, None).await
+    }
+
+    /// Signals readiness after recovery and worker listener setup, while holding
+    /// the dispatch lock. On startup failure the sender closes without a signal.
+    pub async fn run_scheduler_with_ready(
+        &self,
+        shutdown: watch::Receiver<bool>,
+        ready: Option<oneshot::Sender<()>>,
+    ) -> Result<()> {
         let _guard = self
             .inner
             .scheduler
@@ -1721,6 +1732,18 @@ impl JobManager {
         self.inner
             .daemon
             .store(true, std::sync::atomic::Ordering::Release);
+        let result = self.run_scheduler_locked(shutdown, ready).await;
+        self.inner
+            .daemon
+            .store(false, std::sync::atomic::Ordering::Release);
+        result
+    }
+
+    async fn run_scheduler_locked(
+        &self,
+        shutdown: watch::Receiver<bool>,
+        ready: Option<oneshot::Sender<()>>,
+    ) -> Result<()> {
         self.inner.seed_shutdown.send_replace(false);
         self.blocking(|m| m.recover_running_jobs()).await?;
         let mut listeners = self.inner.cluster.serve().await?;
@@ -1733,6 +1756,9 @@ impl JobManager {
             let stop = self.inner.seed_shutdown.subscribe();
             services.spawn(async move { manager.autoscaler_loop(stop).await });
         }
+        if let Some(ready) = ready {
+            let _ = ready.send(());
+        }
         let result = self.dispatch(shutdown, false).await;
         self.inner.seed_shutdown.send_replace(true);
         self.inner.autoscaler.interrupt();
@@ -1742,9 +1768,6 @@ impl JobManager {
         }
         self.inner.cluster.shutdown().await;
         listeners.shutdown().await;
-        self.inner
-            .daemon
-            .store(false, std::sync::atomic::Ordering::Release);
         result
     }
     async fn run_job_inner(
@@ -1830,7 +1853,7 @@ impl JobManager {
             if exit.code == 0 && !exit.interrupted {
                 let reason = exit.stop_reason.clone();
                 let reached_max_waves = self
-                    .blocking(move |manager| manager.store().complete_wave(id, reason.as_deref()))
+                    .blocking(move |manager| manager.store().complete_wave(&job, reason.as_deref()))
                     .await?;
                 if reached_max_waves {
                     return self.stop_job(id, None).await;

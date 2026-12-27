@@ -1678,24 +1678,30 @@ fn execute_rolling_factor_set(
         .rolling
         .as_ref()
         .ok_or_else(|| invalid("missing rolling spec"))?;
-    let (slices, last_hash) = build_rolling_slices_with_backend(
-        store,
-        &plan.study,
-        plan.set_id,
-        plan.segment_seq,
-        &plan.spec,
-        rolling,
-        &[],
-        Some(rolling::BuildTask {
-            id: task_id,
-            epoch: plan.run_epoch,
-            commit_seq: plan.commit_seq,
-            saved: plan.rolling_progress,
-        }),
-        backend,
-        stop,
-        progress,
-    )?;
+    // An interruption after the publication commit only needs to finish the
+    // task. Keep the normal transactional attempt/epoch fence on this path.
+    let (slices, last_hash) = if plan.rolling_published {
+        (Vec::new(), None)
+    } else {
+        build_rolling_slices_with_backend(
+            store,
+            &plan.study,
+            plan.set_id,
+            plan.segment_seq,
+            &plan.spec,
+            rolling,
+            &[],
+            Some(rolling::BuildTask {
+                id: task_id,
+                epoch: plan.run_epoch,
+                commit_seq: plan.commit_seq,
+                saved: plan.rolling_progress,
+            }),
+            backend,
+            stop,
+            progress,
+        )?
+    };
     check_stop(stop)?;
     let publication = Instant::now();
     let mut publish = qsuite_worker_proto::observe::Scope {

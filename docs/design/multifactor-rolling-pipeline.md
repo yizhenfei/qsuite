@@ -133,12 +133,13 @@ CREATE INDEX idx_factor_combine_seg_models_blob
 
 ### 3.1 模块一：课题水印开关、中性化域覆盖与滚动时间片 `FactorSet`
 - `StudyRecord` 新增 `ignore_discovery_watermark: bool`（默认 `false`）与 `holdout_policy: HoldoutCombinePolicy`（默认 `frozen_last_fold`）。进入 `holdout_audit` 或关闭后只读锁定；存在 `factor_combine_segment_models` 记录后 `holdout_policy` 不可修改。
-- `ignore_discovery_watermark == true` 时，`Study Factor Sync` 与 `Rolling FactorSet` 均跳过 `f.discovery_end_date` 过滤且 `firewall_blocked_count == 0`，但数值评测与相关性去重仍严守 `<= t_win_end(s)`。
+- `ignore_discovery_watermark == true` 时，课题同步与滚动建集跳过课题默认的发现日限制，`firewall_blocked_count == 0`。集合显式设置的水印约束仍生效，数值评测与相关性去重仍严守 `<= t_win_end(s)`。
 - `FactorSetFilterSpec` 新增 `neutralize: Option<NeutralizeMode>`、`max_discovery_end_date: Option<TradeDate>`、`sources: Vec<FactorSource>`、`exclude_sources: Vec<FactorSource>` 与 `rolling: Option<FactorSetRollingSpec>`（`step_bars`, `window_bars`, `eval_horizon`, `head_quantile`, `max_replacements`, `auto_import_global`, `watermark_mode: Option<RollingWatermarkMode>`）。
 - **水印截断模式与上限（`watermark_mode` + `max_discovery_end_date`）**：
   - `RollingWatermarkMode` 仅提供 `slice_end` 与 `segment_end` 两个枚举值，刻意不暴露 `"ignore"`，确保严格课题（`ignore_discovery_watermark = false`）无法在因子集层绕过课题级防穿越契约；
   - `watermark_mode = segment_end` 在初建段取建集段 `end_date`（开放末段取 `resolved_segment_end`），在 Holdout 续滚段（`segment_seq > build_segment_seq`）自动取 `max(build_segment.end_date, window_end)`，既解除历史切片“归零”问题又阻断后置段内未来水印泄露；
-  - `max_discovery_end_date` 与 `watermark_mode` 正交取 `min(auto_cutoff, max_discovery_end_date)`，且全路径（静态 / 预览 / PIT / 滚动）生效；严格课题下禁止 `max_discovery_end_date > current_segment.end_date`；任何启用水印截断的路径对 `discovery_end_date IS NULL` 一律 fail-closed 拦截。
+  - `max_discovery_end_date` 与 `watermark_mode` 取 `min(auto_cutoff, max_discovery_end_date)`，且全路径（静态 / 预览 / PIT / 滚动）生效。严格课题下禁止 `max_discovery_end_date > current_segment.end_date`。滚动候选扫描启用截断时排除空水印。
+  - 初建和续滚在发布写事务中重读课题和因子发现日，检查本批所有切片成员及并集重算时新增的课题关联。严格课题下，非空发现日不得晚于当前已解锁段的截止日，开放段没有固定段末限制。显式 `max_discovery_end_date` 在两种课题模式下均包含等值、排除空水印。未设置显式上限时，课题段界检查允许空水印。`eval_end` 不参与发现日比较。
 - **表达式来源过滤（`sources` / `exclude_sources`）**：仅接受 `expr` 合法来源（`manual | llm | gp`），禁止白名单与黑名单重叠、禁止黑名单清空全部来源，且 `include_ids` 不得与来源或水印截断冲突；全路径（静态 / 预览 / PIT / 滚动）生效。
 - **准入状态过滤（`accepted_only` × `auto_import_global`）**：
   - 滚动建集每片候选扫描、相邻切片预取（`prefetch`）与样本外续滚共用唯一入口 `rolling_slice_candidates`；

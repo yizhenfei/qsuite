@@ -2731,19 +2731,98 @@ impl Store {
         })
     }
 
-    pub(crate) fn set_run(&self, id: i64, run_id: i64) -> Result<()> {
-        self.pool.write_tx(move |tx| {
-            let stamp = now();
-            tx.execute(
-                "UPDATE jobs SET current_run_id = ?2 WHERE task_id = ?1",
-                params![id, run_id],
-            )?;
-            tx.execute(
-                "UPDATE tasks SET updated_at = ?2 WHERE task_id = ?1",
-                params![id, stamp],
-            )?;
-            Ok(())
-        })
+    pub(crate) fn set_run(
+        &self,
+        task: &qsuite_storage::tasks::TaskRecord,
+        job: &Job,
+        run_id: i64,
+        from_hook: bool,
+    ) -> Result<()> {
+        self.pool
+            .write_tx(|tx| Self::set_run_in(tx, task, job, run_id, from_hook))
+    }
+
+    /// Bind a newly created run and advance the existing checkpoint in the caller's
+    /// transaction. A repeated run_started for the same run only validates ownership.
+    pub(crate) fn set_run_in(
+        tx: &Transaction<'_>,
+        task: &qsuite_storage::tasks::TaskRecord,
+        job: &Job,
+        run_id: i64,
+        from_hook: bool,
+    ) -> Result<()> {
+        use qsuite_storage::tasks::TaskStore;
+        let id = job.id;
+        let conflict = || JobsError::from(StorageError::TaskConflict(id));
+        if task.task_id != id || run_id <= 0 || job.current_run_id.is_some_and(|r| r != run_id) {
+            return Err(conflict());
+        }
+        // A WaveHook can supply a run without a mining_runs row. The orchestrator
+        // always creates its own row before reporting run_started.
+        let (current, rounds) = tx
+            .query_row(
+                "SELECT j.current_run_id, j.total_rounds
+                 FROM jobs j JOIN tasks t USING(task_id)
+                 LEFT JOIN mining_runs r ON r.id=?5
+                 WHERE j.task_id=?1 AND t.kind='mining' AND t.status='running'
+                   AND t.run_epoch=?2 AND t.stop_reason IS NULL
+                   AND j.mining_arena_id=?3 AND j.waves_completed=?4
+                   AND ((?6 AND r.id IS NULL) OR (r.mining_arena_id=?3 AND
+                        (j.current_run_id=r.id OR (r.status='running' AND r.rounds_completed=0))))
+                   AND NOT EXISTS (SELECT 1 FROM jobs WHERE mining_arena_id=?3
+                                   AND current_run_id=?5 AND task_id!=?1)",
+                params![
+                    id,
+                    task.run_epoch,
+                    job.mining_arena_id,
+                    job.waves_completed,
+                    run_id,
+                    from_hook
+                ],
+                |row| Ok((row.get::<_, Option<i64>>(0)?, row.get::<_, u64>(1)?)),
+            )
+            .optional()?
+            .ok_or_else(conflict)?;
+        let checkpoint = TaskStore::get_checkpoint_in(tx, id)?;
+        let cursor = |run| {
+            serde_json::json!({
+                "run": run, "rounds": rounds, "waves": job.waves_completed
+            })
+        };
+        if let Some(cp) = &checkpoint
+            && (cp.schema_version != 1
+                || cp.commit_seq <= 0
+                || serde_json::from_str::<serde_json::Value>(&cp.cursor_json)? != cursor(current))
+        {
+            return Err(conflict());
+        }
+        // Recovery may already have settled rounds since this wave was read.
+        if current == Some(run_id) {
+            return Ok(());
+        }
+        if current.is_some() || job.current_run_id.is_some() || rounds != job.total_rounds {
+            return Err(conflict());
+        }
+        let stamp = now();
+        let changed = tx.execute(
+            "UPDATE jobs SET current_run_id = ?2 WHERE task_id = ?1",
+            params![id, run_id],
+        )?;
+        if changed != 1 {
+            return Err(conflict());
+        }
+        // First-wave snapshot binding can still create the initial checkpoint.
+        if let Some(mut cp) = checkpoint {
+            cp.commit_seq = cp.commit_seq.checked_add(1).ok_or_else(conflict)?;
+            cp.cursor_json = cursor(Some(run_id)).to_string();
+            cp.updated_at.clone_from(&stamp);
+            TaskStore::upsert_checkpoint_in(tx, task.run_epoch, &cp)?;
+        }
+        tx.execute(
+            "UPDATE tasks SET updated_at = ?2 WHERE task_id = ?1",
+            params![id, stamp],
+        )?;
+        Ok(())
     }
 
     pub(crate) fn record_round(
@@ -2753,6 +2832,9 @@ impl Store {
     ) -> Result<Option<String>> {
         self.pool.write_tx(move |tx| {
             let mut job=find_job(tx,round.job_id)?;
+            if job.current_run_id != Some(round.run_id) || job.waves_completed + 1 != round.wave_no {
+                return Err(StorageError::TaskConflict(job.id).into());
+            }
             let already_recorded: bool = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM mining_round_metrics WHERE job_id = ?1 AND run_id = ?2 AND round_no = ?3)",
                 params![round.job_id, round.run_id, round.round_no],
@@ -2806,7 +2888,7 @@ impl Store {
             let stamp = now();
             let next_rounds = job.total_rounds + 1;
             tx.execute(
-                "UPDATE jobs SET current_run_id = ?2, total_rounds = ?3,
+                "UPDATE jobs SET total_rounds = ?3,
                  total_generated = total_generated + ?4, total_accepted = total_accepted + ?5,
                  total_cost = ?6, total_output_tokens = ?7, active_ms = ?8,
                  total_fitness = total_fitness + CASE WHEN ?5 = 0 THEN 0 ELSE (
@@ -2872,18 +2954,23 @@ impl Store {
         })
     }
 
-    pub(crate) fn complete_wave(&self, id: i64, stop_reason: Option<&str>) -> Result<bool> {
+    pub(crate) fn complete_wave(&self, job: &Job, stop_reason: Option<&str>) -> Result<bool> {
+        let id = job.id;
         let stop_reason = stop_reason
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
         self.pool.write_tx(move |tx| {
             let stamp = now();
-            tx.execute(
+            let changed = tx.execute(
                 "UPDATE jobs SET waves_completed = waves_completed + 1, current_run_id = NULL,
-                 consecutive_failures = 0 WHERE task_id = ?1",
-                params![id],
+                 consecutive_failures = 0 WHERE task_id = ?1 AND current_run_id IS ?2
+                 AND waves_completed = ?3 AND total_rounds = ?4",
+                params![id, job.current_run_id, job.waves_completed, job.total_rounds],
             )?;
+            if changed != 1 {
+                return Err(StorageError::TaskConflict(id).into());
+            }
             let (waves_completed, max_waves, cursor_json): (u64, Option<u64>, String) =
                 tx.query_row(
                     "SELECT waves_completed, max_waves,
@@ -4115,6 +4202,9 @@ fn fill_gate_totals(db: &Connection, job: &mut Job) -> Result<()> {
     job.total_too_correlated = too_correlated;
     Ok(())
 }
+
+#[cfg(test)]
+mod mining_cursor_tests;
 
 #[cfg(test)]
 mod tests {

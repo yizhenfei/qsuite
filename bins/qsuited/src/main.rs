@@ -1,5 +1,7 @@
 mod auth_cli;
 mod config;
+#[cfg(test)]
+mod startup_tests;
 mod storage_cli;
 
 use chrono::{NaiveDate, Utc};
@@ -17,7 +19,7 @@ use std::{
     process::ExitCode,
     sync::{Arc, Mutex, OnceLock},
 };
-use tokio::sync::watch;
+use tokio::sync::{oneshot, watch};
 use tracing_subscriber::fmt::writer::{MakeWriterExt as _, OptionalWriter};
 
 static DAEMON_LOG: OnceLock<DaemonFileLogger> = OnceLock::new();
@@ -118,7 +120,6 @@ async fn run(args: Args) -> Result<(), Box<dyn Error>> {
         })
         .await??;
     let listener = tokio::net::TcpListener::bind(bind).await?;
-    let address = listener.local_addr()?;
     #[cfg(unix)]
     let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let signal = async {
@@ -130,19 +131,45 @@ async fn run(args: Args) -> Result<(), Box<dyn Error>> {
         #[cfg(not(unix))]
         tokio::signal::ctrl_c().await
     };
+    serve(listener, manager, maintenance, web_dir, auth, signal).await
+}
 
-    tokio::task::spawn_blocking({
-        let manager = manager.clone();
-        move || manager.recover_running_jobs()
-    })
-    .await??;
+async fn serve(
+    listener: tokio::net::TcpListener,
+    manager: JobManager,
+    maintenance: StorageMaintenanceWorker,
+    web_dir: PathBuf,
+    auth: AuthService,
+    signal: impl Future<Output = io::Result<()>>,
+) -> Result<(), Box<dyn Error>> {
+    let address = listener.local_addr()?;
     let (shutdown, receiver) = watch::channel(false);
-    let (http_shutdown, mut server_shutdown) = watch::channel(false);
+    let (ready, scheduler_ready) = oneshot::channel();
     let mut scheduler = tokio::spawn({
         let manager = manager.clone();
         let receiver = receiver.clone();
-        async move { manager.run_scheduler(receiver).await }
+        async move {
+            manager
+                .run_scheduler_with_ready(receiver, Some(ready))
+                .await
+        }
     });
+    // A request handled before the scheduler owns dispatch could start a
+    // standalone dispatcher that does not receive the daemon's shutdown signal.
+    tokio::pin!(signal);
+    tokio::select! {
+        biased;
+        result = &mut signal => {
+            shutdown.send_replace(true);
+            scheduler.await??;
+            return result.map_err(Into::into);
+        }
+        result = scheduler_ready => {
+            if result.is_err() {
+                return scheduler.await?.map_err(Into::into);
+            }
+        }
+    }
     let pricing = tokio::spawn({
         let manager = manager.clone();
         let receiver = receiver.clone();
@@ -150,6 +177,7 @@ async fn run(args: Args) -> Result<(), Box<dyn Error>> {
     });
     let mut maintenance = tokio::spawn(maintenance.run(receiver));
 
+    let (http_shutdown, mut server_shutdown) = watch::channel(false);
     tracing::info!(%address, "qsuited listening on {address}");
     let mut server = tokio::spawn({
         let manager = manager.clone();
