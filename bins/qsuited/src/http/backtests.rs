@@ -324,12 +324,19 @@ async fn cancel(
 
 async fn logs(
     State(manager): State<JobManager>,
+    Extension(principal): Extension<AuthPrincipal>,
     ApiPath((target, id)): ApiPath<(String, i64)>,
     ApiQuery(query): ApiQuery<LogQuery>,
 ) -> Result<Json<LogChunk>, ApiError> {
     Ok(Json(
         manager
-            .read_backtest_task_logs(target, id, query.offset, query.limit)
+            .read_backtest_task_logs(
+                &principal.task_actor(),
+                target,
+                id,
+                query.offset,
+                query.limit,
+            )
             .await?,
     ))
 }
