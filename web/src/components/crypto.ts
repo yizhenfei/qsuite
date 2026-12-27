@@ -1,4 +1,6 @@
-import type { FactorEvalSummary, MarketDomain, TimeSeriesEvalReport } from '../api/types';
+import type {
+  FactorEvalSummary, MarketDomain, TimeSeriesEvalMetrics, TimeSeriesEvalReport, TimeSeriesSubperiodMetric,
+} from '../api/types';
 
 export const marketLabels: Record<MarketDomain, string> = {
   cn_a: '沪深 A 股',
@@ -25,13 +27,27 @@ export function barIntervalLabel(interval?: string): string {
   return cryptoIntervalOptions.find((o) => o.value === interval)?.label ?? interval ?? '1d';
 }
 
-export function parseTsEval(summary?: FactorEvalSummary | null): TimeSeriesEvalReport | null {
+// 只在读取历史 JSON 时兼容旧版分段字段。
+type LegacySubperiod = Omit<TimeSeriesSubperiodMetric, 'index' | 'net_return'> & {
+  label: string;
+  total_net_return: number;
+};
+type StoredReport = Omit<TimeSeriesEvalReport, 'subperiods'> & {
+  subperiods: ((TimeSeriesSubperiodMetric | LegacySubperiod) & { daily_turnover?: number | null })[];
+};
+
+export function parseTsEval(summary?: FactorEvalSummary | null): StoredReport | null {
   if (!summary?.ts_metrics_json) return null;
   try {
-    return JSON.parse(summary.ts_metrics_json) as TimeSeriesEvalReport;
+    return JSON.parse(summary.ts_metrics_json) as StoredReport;
   } catch {
     return null;
   }
+}
+
+export function cryptoNetSharpe(metrics: TimeSeriesEvalMetrics | undefined, legacyIr: number | null | undefined) {
+  // 摘要 ir 会把无法计算的净夏普记为 0，报告中显式的 null 要保留。
+  return metrics?.net_sharpe === undefined ? legacyIr : metrics.net_sharpe;
 }
 
 export function formatUtcMs(ms: number | null | undefined): string {

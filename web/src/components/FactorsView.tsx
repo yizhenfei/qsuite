@@ -24,7 +24,7 @@ import FactorDrawer, {
 import { Dialog, Empty, ErrorText, Pagination, dateLabel, errorMessage, useQuery } from './ui';
 import type { Notify } from './ui';
 import { phaseSeq } from './study';
-import { marketLabels, parseTsEval } from './crypto';
+import { cryptoNetSharpe, marketLabels, parseTsEval } from './crypto';
 
 const pageSize = 50;
 const statusFilters: (FactorStatus | 'total')[] = ['total', 'accepted', 'evaluated', 'draft', 'rejected'];
@@ -432,9 +432,10 @@ export default function FactorsView({
                     <td className="mono muted nowrap">{factor.discovery_end_date || '免检'}</td>
                     {isCrypto ? (() => {
                       const ts = parseTsEval(evaluation)?.metrics;
+                      const sharpe = cryptoNetSharpe(ts, evaluation?.ir);
                       return (
                         <>
-                          <td className={`numeric mono ${irTone(ts?.net_sharpe ?? evaluation?.ir)}`}>{metric(ts?.net_sharpe ?? evaluation?.ir)}</td>
+                          <td className={`numeric mono ${irTone(sharpe)}`}>{metric(sharpe)}</td>
                           <td className={`numeric mono ${evaluation?.max_drawdown != null ? 'red' : 'muted'}`}>{percent(ts?.max_drawdown ?? evaluation?.max_drawdown)}</td>
                           <td className="numeric mono">{percent(ts?.daily_turnover ?? evaluation?.one_sided_turnover)}</td>
                         </>
@@ -464,8 +465,9 @@ export default function FactorsView({
                       ];
                     }) : isCrypto ? (() => {
                       const ts = parseTsEval(evaluation)?.metrics;
+                      const sharpe = cryptoNetSharpe(ts, evaluation?.ir);
                       return <>
-                        <td className={`numeric mono ${irTone(ts?.net_sharpe ?? evaluation?.ir)}`}>{metric(ts?.net_sharpe ?? evaluation?.ir)}</td>
+                        <td className={`numeric mono ${irTone(sharpe)}`}>{metric(sharpe)}</td>
                         <td className="numeric mono">{metric(ts?.net_sortino)}</td>
                         <td className="numeric mono">{metric(ts?.profit_factor)}</td>
                         <td className={`numeric mono ${evaluation?.max_drawdown != null ? 'red' : 'muted'}`}>{percent(ts?.max_drawdown ?? evaluation?.max_drawdown)}</td>
