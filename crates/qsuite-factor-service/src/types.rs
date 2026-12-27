@@ -438,6 +438,14 @@ macro_rules! research_filters {
                 $(stringify!($key),)+
             ];
 
+            fn bound_mut(&mut self, key: &str) -> Option<&mut Option<f64>> {
+                match key {
+                    "min_margin_bps" => Some(&mut self.min_margin_bps),
+                    $(stringify!($key) => Some(&mut self.$key),)+
+                    _ => None,
+                }
+            }
+
             pub(crate) fn bounds(&self, metrics: &ResearchMetrics, margin_bps: Option<f64>) -> impl Iterator<Item=ResearchBound> {
                 [
                     ("min_margin_bps", "margin_bps", margin_bps, self.min_margin_bps),
@@ -1813,104 +1821,152 @@ const FACTOR_SET_SPEC_OWN_FIELDS: &[&str] = &[
     "exclude_set_ids",
 ];
 
+// serde_json's arbitrary_precision represents some numbers as a private map
+// in deserialize_any. Request each field's type before any Value or flatten
+// buffering can make a user-supplied object indistinguishable from a number.
 impl<'de> Deserialize<'de> for FactorSetFilterSpec {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let mut map = serde_json::Map::deserialize(deserializer)?;
-        let mut research_map = serde_json::Map::new();
-        for &key in ResearchFilter::FIELD_NAMES {
-            if let Some(val) = map.remove(key) {
-                research_map.insert(key.to_owned(), val);
+        use serde::de::{Error as _, IgnoredAny, MapAccess, Visitor};
+
+        fn next_or_default<'de, T: Deserialize<'de> + Default, A: MapAccess<'de>>(
+            map: &mut A,
+        ) -> Result<T, A::Error> {
+            Ok(map.next_value::<Option<T>>()?.unwrap_or_default())
+        }
+
+        struct SpecVisitor;
+
+        impl<'de> Visitor<'de> for SpecVisitor {
+            type Value = FactorSetFilterSpec;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a factor set filter object")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut spec = FactorSetFilterSpec::default();
+                let mut sort_by = None;
+                let mut seen = std::collections::BTreeSet::new();
+                while let Some(key) = map.next_key::<String>()? {
+                    if seen.contains(&key) {
+                        return Err(A::Error::custom(format_args!("duplicate field `{key}`")));
+                    }
+                    match key.as_str() {
+                        "accepted_only" => spec.accepted_only = next_or_default(&mut map)?,
+                        "parent_set_id" => spec.parent_set_id = map.next_value()?,
+                        "secondary_set_id" => spec.secondary_set_id = map.next_value()?,
+                        "combine_op" => spec.combine_op = map.next_value()?,
+                        "eval_start" => spec.eval_start = map.next_value()?,
+                        "eval_end" => spec.eval_end = map.next_value()?,
+                        "neutralize" => spec.neutralize = map.next_value()?,
+                        "rolling" => spec.rolling = map.next_value()?,
+                        "max_discovery_end_date" => {
+                            spec.max_discovery_end_date = map.next_value()?
+                        }
+                        "sources" => spec.sources = next_or_default(&mut map)?,
+                        "exclude_sources" => spec.exclude_sources = next_or_default(&mut map)?,
+                        "include_field_groups" => {
+                            spec.include_field_groups = next_or_default(&mut map)?
+                        }
+                        "exclude_field_groups" => {
+                            spec.exclude_field_groups = next_or_default(&mut map)?
+                        }
+                        "field_group_quotas" => {
+                            spec.field_group_quotas = next_or_default::<GroupQuotas, _>(&mut map)?.0
+                        }
+                        "round_trip_cost_bps" => spec.round_trip_cost_bps = map.next_value()?,
+                        "min_net_top5_excess_5d" => {
+                            spec.min_net_top5_excess_5d = map.next_value()?
+                        }
+                        "min_net_top5_excess_10d" => {
+                            spec.min_net_top5_excess_10d = map.next_value()?
+                        }
+                        "min_ir" => spec.min_ir = map.next_value()?,
+                        "min_fitness" => spec.min_fitness = map.next_value()?,
+                        "min_abs_rank_ic" => spec.min_abs_rank_ic = map.next_value()?,
+                        "max_two_sided_turnover" => {
+                            spec.max_two_sided_turnover = map.next_value()?
+                        }
+                        "min_two_sided_turnover" => {
+                            spec.min_two_sided_turnover = map.next_value()?
+                        }
+                        "min_autocorr" => spec.min_autocorr = map.next_value()?,
+                        "max_autocorr" => spec.max_autocorr = map.next_value()?,
+                        "min_positive_year_ratio" => {
+                            spec.min_positive_year_ratio = map.next_value()?
+                        }
+                        "max_abs_rank_corr" => spec.max_abs_rank_corr = map.next_value()?,
+                        "max_factors" => spec.max_factors = map.next_value()?,
+                        "exact_orthogonal" => spec.exact_orthogonal = next_or_default(&mut map)?,
+                        "include_ids" => spec.include_ids = next_or_default(&mut map)?,
+                        "exclude_ids" => spec.exclude_ids = next_or_default(&mut map)?,
+                        "exclude_set_ids" => spec.exclude_set_ids = next_or_default(&mut map)?,
+                        "sort_by" | "priority" => {
+                            if let Some(value) = map.next_value::<Option<FactorSetPriority>>()?
+                                && sort_by.replace(value).is_some()
+                            {
+                                return Err(A::Error::custom(
+                                    "cannot specify both sort_by and legacy alias priority",
+                                ));
+                            }
+                        }
+                        // Legacy persisted JSON specs can still contain this retired field.
+                        "include_composites" => {
+                            map.next_value::<IgnoredAny>()?;
+                        }
+                        other => {
+                            let Some(bound) = spec.research.bound_mut(other) else {
+                                static EXPECTED: std::sync::LazyLock<Vec<&'static str>> =
+                                    std::sync::LazyLock::new(|| {
+                                        let mut fields = FACTOR_SET_SPEC_OWN_FIELDS.to_vec();
+                                        fields.extend_from_slice(ResearchFilter::FIELD_NAMES);
+                                        fields
+                                    });
+                                return Err(A::Error::unknown_field(other, &EXPECTED));
+                            };
+                            *bound = map.next_value()?;
+                        }
+                    }
+                    seen.insert(key);
+                }
+                spec.sort_by = sort_by.unwrap_or_default();
+                Ok(spec)
             }
         }
-        fn take<T: serde::de::DeserializeOwned, E: serde::de::Error>(
-            map: &mut serde_json::Map<String, serde_json::Value>,
-            key: &str,
-        ) -> Result<Option<T>, E> {
-            let Some(val) = map.remove(key) else {
-                return Ok(None);
-            };
-            if val.is_null() {
-                return Ok(None);
+
+        deserializer.deserialize_map(SpecVisitor)
+    }
+}
+
+#[derive(Default)]
+struct GroupQuotas(BTreeMap<FieldGroup, FieldGroupQuota>);
+
+impl<'de> Deserialize<'de> for GroupQuotas {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::{Error as _, MapAccess, Visitor};
+
+        struct QuotaVisitor;
+
+        impl<'de> Visitor<'de> for QuotaVisitor {
+            type Value = GroupQuotas;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("quotas by field group")
             }
-            serde_json::from_value(val).map(Some).map_err(E::custom)
-        }
-        let sort_by = match (
-            take::<FactorSetPriority, _>(&mut map, "sort_by")?,
-            take::<FactorSetPriority, _>(&mut map, "priority")?,
-        ) {
-            (Some(s), None) => s,
-            (None, Some(p)) => p,
-            (None, None) => FactorSetPriority::default(),
-            (Some(_), Some(_)) => {
-                return Err(serde::de::Error::custom(
-                    "cannot specify both sort_by and legacy alias priority",
-                ));
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<GroupQuotas, A::Error> {
+                let mut quotas = BTreeMap::new();
+                while let Some(group) = map.next_key::<FieldGroup>()? {
+                    if quotas.contains_key(&group) {
+                        return Err(A::Error::duplicate_field(group.as_str()));
+                    }
+                    quotas.insert(group, map.next_value()?);
+                }
+                Ok(GroupQuotas(quotas))
             }
-        };
-        // Legacy persisted JSON specs may still contain `include_composites`; ignore losslessly.
-        let _ = map.remove("include_composites");
-        let spec = Self {
-            research: serde_json::from_value(serde_json::Value::Object(research_map))
-                .map_err(serde::de::Error::custom)?,
-            accepted_only: take::<bool, _>(&mut map, "accepted_only")?.unwrap_or(false),
-            parent_set_id: take(&mut map, "parent_set_id")?,
-            secondary_set_id: take(&mut map, "secondary_set_id")?,
-            combine_op: take(&mut map, "combine_op")?,
-            eval_start: take::<String, _>(&mut map, "eval_start")?
-                .map(|s| s.parse().map_err(serde::de::Error::custom))
-                .transpose()?,
-            eval_end: take::<String, _>(&mut map, "eval_end")?
-                .map(|s| s.parse().map_err(serde::de::Error::custom))
-                .transpose()?,
-            neutralize: take(&mut map, "neutralize")?,
-            rolling: take(&mut map, "rolling")?,
-            max_discovery_end_date: take::<String, _>(&mut map, "max_discovery_end_date")?
-                .map(|s| s.parse().map_err(serde::de::Error::custom))
-                .transpose()?,
-            sources: take::<Vec<FactorSource>, _>(&mut map, "sources")?.unwrap_or_default(),
-            exclude_sources: take::<Vec<FactorSource>, _>(&mut map, "exclude_sources")?
-                .unwrap_or_default(),
-            include_field_groups: take::<Vec<FieldGroup>, _>(&mut map, "include_field_groups")?
-                .unwrap_or_default(),
-            exclude_field_groups: take::<Vec<FieldGroup>, _>(&mut map, "exclude_field_groups")?
-                .unwrap_or_default(),
-            field_group_quotas: take::<BTreeMap<FieldGroup, FieldGroupQuota>, _>(
-                &mut map,
-                "field_group_quotas",
-            )?
-            .unwrap_or_default(),
-            round_trip_cost_bps: take(&mut map, "round_trip_cost_bps")?,
-            min_net_top5_excess_5d: take(&mut map, "min_net_top5_excess_5d")?,
-            min_net_top5_excess_10d: take(&mut map, "min_net_top5_excess_10d")?,
-            min_ir: take(&mut map, "min_ir")?,
-            min_fitness: take(&mut map, "min_fitness")?,
-            min_abs_rank_ic: take(&mut map, "min_abs_rank_ic")?,
-            max_two_sided_turnover: take(&mut map, "max_two_sided_turnover")?,
-            min_two_sided_turnover: take(&mut map, "min_two_sided_turnover")?,
-            min_autocorr: take(&mut map, "min_autocorr")?,
-            max_autocorr: take(&mut map, "max_autocorr")?,
-            min_positive_year_ratio: take(&mut map, "min_positive_year_ratio")?,
-            max_abs_rank_corr: take(&mut map, "max_abs_rank_corr")?,
-            max_factors: take(&mut map, "max_factors")?,
-            exact_orthogonal: take::<bool, _>(&mut map, "exact_orthogonal")?.unwrap_or(false),
-            sort_by,
-            include_ids: take::<Vec<i64>, _>(&mut map, "include_ids")?.unwrap_or_default(),
-            exclude_ids: take::<Vec<i64>, _>(&mut map, "exclude_ids")?.unwrap_or_default(),
-            exclude_set_ids: take::<Vec<i64>, _>(&mut map, "exclude_set_ids")?.unwrap_or_default(),
-        };
-        if let Some(unknown) = map.keys().next() {
-            static EXPECTED: std::sync::LazyLock<Vec<&'static str>> =
-                std::sync::LazyLock::new(|| {
-                    let mut fields: Vec<&'static str> = FACTOR_SET_SPEC_OWN_FIELDS.to_vec();
-                    fields.extend_from_slice(ResearchFilter::FIELD_NAMES);
-                    fields
-                });
-            return Err(serde::de::Error::unknown_field(
-                unknown,
-                EXPECTED.as_slice(),
-            ));
         }
-        Ok(spec)
+
+        deserializer.deserialize_map(QuotaVisitor)
     }
 }
 
@@ -2001,66 +2057,106 @@ pub struct FactorSetPreview {
     pub field_group_counts: BTreeMap<FieldGroup, usize>,
     pub items: Vec<FactorSetItemSummary>,
 }
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct StudyFactorSetRecord {
-    pub status: FactorSetStatus,
-    pub build_task_id: Option<i64>,
-    pub build_stage: Option<String>,
-    pub progress_done: usize,
-    pub progress_total: Option<usize>,
-    pub error_message: Option<String>,
-    pub id: i64,
-    pub study_id: i64,
-    pub name: String,
-    pub description: Option<String>,
-    #[serde(default)]
-    pub tags: Vec<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub archived_at: Option<String>,
-    pub source_kind: FactorSetSourceKind,
-    pub source_model_id: Option<i64>,
-    pub spec: FactorSetFilterSpec,
-    pub parent_set_id: Option<i64>,
-    pub secondary_set_id: Option<i64>,
-    pub parent_set_name: Option<String>,
-    pub secondary_set_name: Option<String>,
-    pub source_model_name: Option<String>,
-    pub source_seed_run_id: Option<i64>,
-    #[serde(default)]
-    pub segment_seq: Option<i32>,
-    #[serde(default)]
-    pub folded_count: usize,
-    pub factor_count: usize,
-    #[serde(default)]
-    pub slice_count: usize,
-    pub mean_ir: Option<f64>,
-    pub mean_fitness: Option<f64>,
-    pub mean_turnover: Option<f64>,
-    pub mean_autocorr: Option<f64>,
-    pub created_at: String,
-    pub updated_at: String,
+
+// The detail flattens the record on the wire. Serde's flatten on input would
+// buffer the entire spec via deserialize_any, losing the distinction between
+// decimals and objects before FactorSetFilterSpec can read the fields.
+macro_rules! factor_set_records {
+    (
+        record { $($(#[$attr:meta])* $field:ident: $ty:ty,)+ }
+        detail { $($(#[$extra_attr:meta])* $extra:ident: $extra_ty:ty,)+ }
+    ) => {
+        #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+        pub struct StudyFactorSetRecord {
+            $($(#[$attr])* pub $field: $ty,)+
+        }
+
+        #[derive(Debug, Clone, PartialEq, Serialize)]
+        pub struct StudyFactorSetDetail {
+            #[serde(flatten)]
+            pub set: StudyFactorSetRecord,
+            $($(#[$extra_attr])* pub $extra: $extra_ty,)+
+        }
+
+        impl<'de> Deserialize<'de> for StudyFactorSetDetail {
+            fn deserialize<D: serde::Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
+                #[derive(Deserialize)]
+                struct Detail {
+                    $($(#[$attr])* $field: $ty,)+
+                    $($(#[$extra_attr])* $extra: $extra_ty,)+
+                    // Keep the object-only shape and ignore future response fields.
+                    #[serde(flatten)]
+                    _unknown: BTreeMap<String, serde::de::IgnoredAny>,
+                }
+                let detail = Detail::deserialize(de)?;
+                Ok(Self {
+                    set: StudyFactorSetRecord { $($field: detail.$field,)+ },
+                    $($extra: detail.$extra,)+
+                })
+            }
+        }
+    };
 }
+
+factor_set_records! {
+    record {
+        status: FactorSetStatus,
+        build_task_id: Option<i64>,
+        build_stage: Option<String>,
+        progress_done: usize,
+        progress_total: Option<usize>,
+        error_message: Option<String>,
+        id: i64,
+        study_id: i64,
+        name: String,
+        description: Option<String>,
+        #[serde(default)]
+        tags: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        archived_at: Option<String>,
+        source_kind: FactorSetSourceKind,
+        source_model_id: Option<i64>,
+        spec: FactorSetFilterSpec,
+        parent_set_id: Option<i64>,
+        secondary_set_id: Option<i64>,
+        parent_set_name: Option<String>,
+        secondary_set_name: Option<String>,
+        source_model_name: Option<String>,
+        source_seed_run_id: Option<i64>,
+        #[serde(default)]
+        segment_seq: Option<i32>,
+        #[serde(default)]
+        folded_count: usize,
+        factor_count: usize,
+        #[serde(default)]
+        slice_count: usize,
+        mean_ir: Option<f64>,
+        mean_fitness: Option<f64>,
+        mean_turnover: Option<f64>,
+        mean_autocorr: Option<f64>,
+        created_at: String,
+        updated_at: String,
+    }
+    detail {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        task_id: Option<i64>,
+        factor_ids: Vec<i64>,
+        #[serde(default)]
+        field_group_counts: BTreeMap<FieldGroup, usize>,
+        #[serde(default)]
+        quota_shortfalls: Vec<FieldGroupQuotaShortfall>,
+        items: Vec<FactorSetItemSummary>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        slices: Vec<FactorSetSliceRecord>,
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct StudyFactorSetPage {
     pub items: Vec<StudyFactorSetRecord>,
     pub total: usize,
     pub limit: usize,
     pub offset: usize,
-}
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct StudyFactorSetDetail {
-    #[serde(flatten)]
-    pub set: StudyFactorSetRecord,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub task_id: Option<i64>,
-    pub factor_ids: Vec<i64>,
-    #[serde(default)]
-    pub field_group_counts: BTreeMap<FieldGroup, usize>,
-    #[serde(default)]
-    pub quota_shortfalls: Vec<FieldGroupQuotaShortfall>,
-    pub items: Vec<FactorSetItemSummary>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub slices: Vec<FactorSetSliceRecord>,
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FactorSetSliceDetail {

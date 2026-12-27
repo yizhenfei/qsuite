@@ -1,4 +1,6 @@
 mod common;
+#[path = "factor_set_explicit/numeric.rs"]
+mod numeric;
 
 use common::factor_set_builds;
 use qsuite_factor_service::{
@@ -120,12 +122,16 @@ impl Fixture {
     }
 
     fn post(&self, path: &str, role: &str, body: &Value, expected: u16) -> Value {
+        self.post_raw(path, role, &body.to_string(), expected)
+    }
+
+    fn post_raw(&self, path: &str, role: &str, body: &str, expected: u16) -> Value {
         let mut response = self
             .http
             .post(format!("{}{path}", self.url))
             .header("Authorization", format!("Bearer {role}"))
             .header("Content-Type", "application/json")
-            .send(body.to_string())
+            .send(body.as_bytes())
             .unwrap();
         let result: Value =
             serde_json::from_slice(&response.body_mut().read_to_vec().unwrap()).unwrap();
@@ -151,6 +157,9 @@ impl Fixture {
             "study_factor_set_slices",
             "task_checkpoints",
             "task_events",
+            "task_stats",
+            "compute_cost_stats",
+            "worker_metrics",
             "study_factors",
             "factor_evals",
             "study_segment_evals",
