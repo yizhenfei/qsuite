@@ -636,31 +636,12 @@ impl FactorService {
     ) -> Result<FactorPage> {
         query.research.validate()?;
         let meta_filters = normalize_factor_filters(query)?;
-        if query.kind.is_some() && !query.kinds.is_empty() {
-            return Err(FactorServiceError::InvalidInput(
-                "cannot specify both kind and kinds".into(),
-            ));
-        }
+        let (effective_kinds, single_kind) = resolve_effective_kinds(query)?;
         if query.signal_role.is_some() && query.study_id.is_none() {
             return Err(FactorServiceError::InvalidInput(
                 "signal_role filter requires study_id".into(),
             ));
         }
-        let mut effective_kinds: Vec<FactorKind> = Vec::new();
-        if let Some(k) = query.kind {
-            effective_kinds.push(k);
-        } else {
-            for &k in &query.kinds {
-                if !effective_kinds.contains(&k) {
-                    effective_kinds.push(k);
-                }
-            }
-        }
-        let single_kind = if effective_kinds.len() == 1 {
-            Some(effective_kinds[0])
-        } else {
-            None
-        };
         let since = query.since.as_deref().map(normalize_since).transpose()?;
         let Some(mut conn) = self.open_ro_if_exists()? else {
             return Ok(FactorPage::default());
@@ -1103,6 +1084,7 @@ impl FactorService {
     pub fn list_global_factors_page(&self, query: &ListFactorsQuery) -> Result<FactorPage> {
         query.research.validate()?;
         let meta_filters = normalize_factor_filters(query)?;
+        let (effective_kinds, single_kind) = resolve_effective_kinds(query)?;
         if query.signal_role.is_some() {
             return Err(FactorServiceError::InvalidInput(
                 "signal_role filter requires study_id".into(),
@@ -1142,10 +1124,24 @@ impl FactorService {
                    OR coalesce(f.description, '') LIKE ?6 ESCAPE '\'
                    OR lower(coalesce(f.source_model, '')) LIKE ?6 ESCAPE '\'
                    OR f.expr_toml LIKE ?6 ESCAPE '\')
-              AND (?2 IS NULL OR rf_sel.status = ?2)
             ",
         );
+        // Align status filter with projected status:
+        // - Global registry (arena_id = None): every factor has implicit status 'draft'.
+        // - Arena scope (arena_id = Some): rf_sel.status is NOT NULL ('accepted' | 'rejected').
+        match (query.arena_id, query.status) {
+            (_, None) | (None, Some(FactorStatus::Draft)) => {}
+            (Some(_), Some(_)) => conditions.push_str(" AND rf_sel.status = ?2"),
+            (None, Some(_)) => conditions.push_str(" AND 1 = 0"),
+        }
         let mut values = Vec::new();
+        if effective_kinds.len() > 1 {
+            let placeholders = vec!["?"; effective_kinds.len()].join(",");
+            conditions.push_str(&format!(" AND f.kind IN ({placeholders})"));
+            for k in &effective_kinds {
+                values.push(rusqlite::types::Value::Text(k.to_string()));
+            }
+        }
         let verdict = query
             .verdict
             .as_deref()
@@ -1221,7 +1217,7 @@ impl FactorService {
             &query.status.map(|s| s.to_string()),
             &query.source.map(|s| s.to_string()),
             &since,
-            &query.kind.map(|k| k.to_string()),
+            &single_kind.map(|k| k.to_string()),
             &query.query.as_deref().and_then(like_pattern),
             &query.arena_id,
             &query.market,
@@ -1319,30 +1315,12 @@ impl FactorService {
             )?
             .query_map(params![query.market.as_deref()], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?;
-        let (total_all, accepted_all, rejected_all): (usize, usize, usize) = match query.arena_id {
-            Some(rid) => tx.query_row(
-                "SELECT COUNT(*), COALESCE(SUM(status='accepted'), 0), COALESCE(SUM(status='rejected'), 0)
-                 FROM mining_arena_factors WHERE arena_id=?1",
-                [rid],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )?,
-            None => (
-                tx.query_row(
-                    "SELECT COUNT(*) FROM factors WHERE (?1 IS NULL OR market=?1) AND (?2 IS NULL OR kind=?2)",
-                    params![query.market.as_deref(), query.kind.map(|k| k.to_string())],
-                    |r| r.get(0),
-                )?,
-                0,
-                0,
-            ),
-        };
-        page.status_counts = FactorStatusCounts {
-            total: total_all,
-            draft: total_all.saturating_sub(accepted_all + rejected_all),
-            evaluated: 0,
-            accepted: accepted_all,
-            rejected: rejected_all,
-        };
+        page.status_counts = global_status_counts(
+            &tx,
+            query.arena_id,
+            query.market.as_deref(),
+            &effective_kinds,
+        )?;
         Ok(page)
     }
 
@@ -1788,13 +1766,55 @@ fn signal_role_sql_clause(role: StudySignalRole) -> &'static str {
     }
 }
 
+fn resolve_effective_kinds(
+    query: &ListFactorsQuery,
+) -> Result<(Vec<FactorKind>, Option<FactorKind>)> {
+    if query.kind.is_some() && !query.kinds.is_empty() {
+        return Err(FactorServiceError::InvalidInput(
+            "cannot specify both kind and kinds".into(),
+        ));
+    }
+    let mut effective_kinds: Vec<FactorKind> = Vec::new();
+    if let Some(k) = query.kind {
+        effective_kinds.push(k);
+    } else {
+        for &k in &query.kinds {
+            if !effective_kinds.contains(&k) {
+                effective_kinds.push(k);
+            }
+        }
+    }
+    let single_kind = (effective_kinds.len() == 1).then(|| effective_kinds[0]);
+    Ok((effective_kinds, single_kind))
+}
+
+fn collect_status_counts(
+    conn: &Connection,
+    sql: &str,
+    args: Vec<rusqlite::types::Value>,
+) -> Result<FactorStatusCounts> {
+    let mut counts = FactorStatusCounts::default();
+    let mut stmt = conn.prepare(sql)?;
+    let mut rows = stmt.query(rusqlite::params_from_iter(args))?;
+    while let Some(row) = rows.next()? {
+        let count = row.get::<_, usize>(1)?;
+        match parse_stored(row.get(0)?)? {
+            FactorStatus::Draft => counts.draft = count,
+            FactorStatus::Evaluated => counts.evaluated = count,
+            FactorStatus::Accepted => counts.accepted = count,
+            FactorStatus::Rejected => counts.rejected = count,
+        }
+        counts.total += count;
+    }
+    Ok(counts)
+}
+
 fn status_counts(
     conn: &Connection,
     study_id: i64,
     kinds: &[FactorKind],
     signal_role: Option<StudySignalRole>,
 ) -> Result<FactorStatusCounts> {
-    let mut counts = FactorStatusCounts::default();
     let role_clause = signal_role.map_or("", signal_role_sql_clause);
     let (sql, args): (String, Vec<rusqlite::types::Value>) = if kinds.is_empty() {
         (
@@ -1822,19 +1842,61 @@ fn status_counts(
             args,
         )
     };
-    let mut stmt = conn.prepare(&sql)?;
-    let mut rows = stmt.query(rusqlite::params_from_iter(args))?;
-    while let Some(row) = rows.next()? {
-        let count = row.get::<_, usize>(1)?;
-        match parse_stored(row.get(0)?)? {
-            FactorStatus::Draft => counts.draft = count,
-            FactorStatus::Evaluated => counts.evaluated = count,
-            FactorStatus::Accepted => counts.accepted = count,
-            FactorStatus::Rejected => counts.rejected = count,
+    collect_status_counts(conn, &sql, args)
+}
+
+fn global_status_counts(
+    conn: &Connection,
+    arena_id: Option<i64>,
+    market: Option<&str>,
+    kinds: &[FactorKind],
+) -> Result<FactorStatusCounts> {
+    let kind_clause = if kinds.is_empty() {
+        String::new()
+    } else {
+        let placeholders = vec!["?"; kinds.len()].join(",");
+        format!(" AND f.kind IN ({placeholders})")
+    };
+    let market_val = market.map_or(rusqlite::types::Value::Null, |m| {
+        rusqlite::types::Value::Text(m.to_owned())
+    });
+    match arena_id {
+        Some(rid) => {
+            let mut args = vec![rusqlite::types::Value::Integer(rid), market_val];
+            for k in kinds {
+                args.push(rusqlite::types::Value::Text(k.to_string()));
+            }
+            let sql = format!(
+                "SELECT rf.status, COUNT(*)
+                 FROM mining_arena_factors rf
+                 JOIN factors f ON f.id = rf.factor_id
+                 WHERE rf.arena_id = ?1
+                   AND (?2 IS NULL OR f.market = ?2){kind_clause}
+                 GROUP BY rf.status"
+            );
+            collect_status_counts(conn, &sql, args)
         }
-        counts.total += count;
+        None => {
+            let mut args = vec![market_val];
+            for k in kinds {
+                args.push(rusqlite::types::Value::Text(k.to_string()));
+            }
+            let sql = format!(
+                "SELECT COUNT(*)
+                 FROM factors f
+                 WHERE (?1 IS NULL OR f.market = ?1){kind_clause}"
+            );
+            let total: usize =
+                conn.query_row(&sql, rusqlite::params_from_iter(args), |r| r.get(0))?;
+            Ok(FactorStatusCounts {
+                total,
+                draft: total,
+                evaluated: 0,
+                accepted: 0,
+                rejected: 0,
+            })
+        }
     }
-    Ok(counts)
 }
 
 fn check_mining_arena_contract(
