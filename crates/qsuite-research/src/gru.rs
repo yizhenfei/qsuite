@@ -1402,7 +1402,7 @@ impl Run<'_> {
                             self.cfg.factor_set_id,
                         ),
                     };
-                let (factor, _, member_updated) =
+                let (factor, eval_id, member_updated) =
                     FactorService::create_gru_factor_with_prepared_fp_and_horizon_check_in(
                         tx,
                         CreateGruFactorInput {
@@ -1436,7 +1436,8 @@ impl Run<'_> {
                         &[(factor.id, &fingerprint, &prepared_fp_sha)],
                     )?;
                 }
-                FactorService::record_gru_mining_attempt_in(
+                let archived_eval_id = (!member_updated).then_some(eval_id);
+                FactorService::record_gru_mining_attempt_with_archived_eval_in(
                     tx,
                     CreateGruMiningAttemptInput {
                         run_id: self.run_id,
@@ -1448,6 +1449,7 @@ impl Run<'_> {
                         diagnostic_json: &diagnostic.to_string(),
                         elapsed_ms: started.elapsed().as_millis() as u64,
                     },
+                    archived_eval_id,
                 )?;
                 check_stop(Some(self.stop))?;
                 let target = self

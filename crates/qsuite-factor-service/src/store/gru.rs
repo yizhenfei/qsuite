@@ -695,28 +695,21 @@ impl FactorService {
         tx: &Transaction<'_>,
         input: CreateGruMiningAttemptInput<'_>,
     ) -> Result<GruMiningAttemptRecord> {
+        Self::record_gru_mining_attempt_with_archived_eval_in(tx, input, None)
+    }
+
+    pub fn record_gru_mining_attempt_with_archived_eval_in(
+        tx: &Transaction<'_>,
+        input: CreateGruMiningAttemptInput<'_>,
+        archived_eval_id: Option<i64>,
+    ) -> Result<GruMiningAttemptRecord> {
         let accepted = input.outcome == GruMiningOutcome::Accepted;
         const CHECK_ACCEPTED: &str =
             "SELECT 1 FROM factors f JOIN gru_mining_runs r ON r.task_id=? WHERE f.id=? AND
              f.expr_hash=? AND f.kind='gru' AND (
                  (r.mining_arena_id IS NOT NULL AND EXISTS(
-                     SELECT 1
-                     FROM mining_arena_factors af
-                     JOIN mining_arenas ma ON ma.id = af.arena_id
-                     JOIN factor_evals e_cur ON e_cur.id = af.eval_id
-                     WHERE af.arena_id = r.mining_arena_id
-                       AND af.factor_id = f.id
-                       AND (
-                           af.status = 'accepted'
-                           OR (
-                               e_cur.ic_horizon = ma.ic_horizon
-                               AND EXISTS(
-                                   SELECT 1 FROM factor_evals e_arch
-                                   WHERE e_arch.factor_id = f.id
-                                     AND e_arch.ic_horizon != ma.ic_horizon
-                               )
-                           )
-                       )
+                     SELECT 1 FROM mining_arena_factors
+                     WHERE arena_id=r.mining_arena_id AND factor_id=f.id AND status='accepted'
                  ))
                  OR (r.study_id IS NOT NULL AND EXISTS(
                      SELECT 1 FROM study_factors
@@ -724,14 +717,76 @@ impl FactorService {
                        AND (status='accepted' OR (status='evaluated' AND f.source='combine' AND r.trials_total=1))
                  ))
              )";
-        if accepted
-            && !tx.prepare(CHECK_ACCEPTED)?.exists(params![
-                input.run_id,
-                input.factor_id,
-                input.spec_hash
-            ])?
-        {
-            return Err(InvalidInput("invalid accepted GRU trial".into()));
+        const CHECK_ACCEPTED_ARCHIVE_ONLY: &str = "SELECT 1
+             FROM factors f
+             JOIN gru_mining_runs r ON r.task_id = ?1
+             JOIN tasks t ON t.task_id = r.task_id
+             JOIN mining_arenas ma ON ma.id = r.mining_arena_id
+             JOIN mining_arena_factors af
+               ON af.arena_id = r.mining_arena_id AND af.factor_id = f.id
+             JOIN factor_evals e_cur ON e_cur.id = af.eval_id
+             JOIN factor_evals e_arch ON e_arch.id = ?4
+             WHERE f.id = ?2
+               AND f.expr_hash = ?3
+               AND f.kind = 'gru'
+               AND r.mining_arena_id IS NOT NULL
+               AND e_cur.ic_horizon = ma.ic_horizon
+               AND e_arch.factor_id = f.id
+               AND e_arch.ic_horizon = ?5
+               AND e_arch.ic_horizon != ma.ic_horizon
+               AND e_arch.market = ma.market
+               AND e_arch.bar_interval = ma.bar_interval
+               AND e_arch.universe = ma.universe
+               AND e_arch.benchmark = ma.benchmark
+               AND e_arch.min_list_days = ma.min_list_days
+               AND e_arch.neutralize = ma.neutralize
+               AND e_arch.exec_price = ma.exec_price
+               AND e_arch.start_date >= ma.start_date
+               AND e_arch.end_date >= e_arch.start_date
+               AND e_arch.end_date <= ma.end_date
+               AND ABS(e_arch.fee_bps - ma.fee_bps) < 1e-9
+               AND strftime('%s', e_arch.evaluated_at) IS NOT NULL
+               AND strftime('%s', COALESCE(t.started_at, t.created_at)) IS NOT NULL
+               AND strftime('%s', e_arch.evaluated_at)
+                   >= strftime('%s', COALESCE(t.started_at, t.created_at))";
+        if accepted {
+            let valid = if let Some(eval_id) = archived_eval_id {
+                let run_ic_horizon = tx
+                    .query_row(
+                        "SELECT config_toml FROM gru_mining_runs WHERE task_id = ?1",
+                        [input.run_id],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .optional()?
+                    .and_then(|raw| toml::from_str::<toml::Value>(&raw).ok())
+                    .map(|v| {
+                        v.get("eval")
+                            .and_then(|e| e.get("ic_horizon"))
+                            .and_then(toml::Value::as_integer)
+                            .unwrap_or(1)
+                    })
+                    .filter(|h| (1..=60).contains(h));
+                if let Some(run_horizon) = run_ic_horizon {
+                    tx.prepare(CHECK_ACCEPTED_ARCHIVE_ONLY)?.exists(params![
+                        input.run_id,
+                        input.factor_id,
+                        input.spec_hash,
+                        eval_id,
+                        run_horizon,
+                    ])?
+                } else {
+                    false
+                }
+            } else {
+                tx.prepare(CHECK_ACCEPTED)?.exists(params![
+                    input.run_id,
+                    input.factor_id,
+                    input.spec_hash
+                ])?
+            };
+            if !valid {
+                return Err(InvalidInput("invalid accepted GRU trial".into()));
+            }
         }
         const COUNT_ATTEMPT: &str =
             "UPDATE gru_mining_runs SET total_accepted=total_accepted+?1
