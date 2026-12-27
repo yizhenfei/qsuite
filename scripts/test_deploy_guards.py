@@ -1076,7 +1076,10 @@ git() {
                 f"HELPER={shlex.quote(str(HELPER))}\n"
                 f"DEPLOY_COMPOSE_DIR={shlex.quote(str(compose_dir))}\n"
                 "DEPLOY_PRE_RELEASE_BACKUP_KEEP=2\n"
+                "PREV_HEALTHY_RELIABLE=1\n"
+                "PREV_HEALTHY_REASON=ledger\n"
                 f"BACKUP_PATH={shlex.quote(protected_backup)}\n"
+                'INHERIT_BACKUP_PATH=""\n'
                 "DEPLOY_SSH_TARGET=fake-host\n"
                 "SSH_OPTS=(-o BatchMode=yes)\n"
                 'log() { printf "%s\\n" "$*"; }\n'
@@ -1112,7 +1115,10 @@ git() {
                 f"HELPER={shlex.quote(str(HELPER))}\n"
                 f"DEPLOY_COMPOSE_DIR={shlex.quote(str(compose_dir))}\n"
                 "DEPLOY_PRE_RELEASE_BACKUP_KEEP=2\n"
+                "PREV_HEALTHY_RELIABLE=1\n"
+                "PREV_HEALTHY_REASON=ledger\n"
                 'BACKUP_PATH=""\n'
+                'INHERIT_BACKUP_PATH=""\n'
                 "DEPLOY_SSH_TARGET=fake-host\n"
                 "SSH_OPTS=(-o BatchMode=yes)\n"
                 'log() { printf "%s\\n" "$*"; }\n'
@@ -1123,6 +1129,33 @@ git() {
             warn = self.run_bash(fail_harness)
             self.assertEqual(warn.returncode, 0, warn.stderr)
             self.assertIn("WARN: 自动清理旧迁移前备份失败（生产部署已成功）", warn.stdout)
+
+            # PREV_HEALTHY_RELIABLE=0 -> fail-closed skips pre-release-*.db prune completely!
+            unrel_extra = backups / "pre-release-extra-keep.db"
+            unrel_extra.write_bytes(b"keep-me")
+            unrel_harness = (
+                "set -euo pipefail\n"
+                f"HELPER={shlex.quote(str(HELPER))}\n"
+                f"DEPLOY_COMPOSE_DIR={shlex.quote(str(compose_dir))}\n"
+                "DEPLOY_PRE_RELEASE_BACKUP_KEEP=1\n"
+                "PREV_HEALTHY_RELIABLE=0\n"
+                "PREV_HEALTHY_REASON=prev_source_mismatch_last_deployed_sha\n"
+                f"BACKUP_PATH={shlex.quote(protected_backup)}\n"
+                f"INHERIT_BACKUP_PATH={shlex.quote(protected_backup)}\n"
+                "DEPLOY_SSH_TARGET=fake-host\n"
+                "SSH_OPTS=(-o BatchMode=yes)\n"
+                'log() { printf "%s\\n" "$*"; }\n'
+                'ssh() { echo "SSH_MUST_NOT_RUN"; return 1; }\n'
+                + func_source
+                + "\nprune_remote_pre_release_backups\n"
+            )
+            unrel_res = self.run_bash(unrel_harness)
+            self.assertEqual(unrel_res.returncode, 0, unrel_res.stderr)
+            self.assertIn("Fail-Closed 跳过旧 pre-release-*.db 热备清理", unrel_res.stdout)
+            self.assertNotIn("SSH_MUST_NOT_RUN", unrel_res.stdout)
+            self.assertTrue((backups / "pre-release-1-to-2.db").exists())
+            self.assertTrue((backups / "pre-release-4-to-5.db").exists())
+            self.assertTrue(unrel_extra.exists())
 
     def test_helper_resolve_prev_healthy_short_survives_force_redeploy_and_tampered_short(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -1923,6 +1956,180 @@ git() {
             )
             self.assertEqual(proc.returncode, 2)
             self.assertIn("unrecognized action", proc.stderr)
+
+    def test_deploy_prod_no_ifs_tab_shift_on_conflict_redeploy_and_empty_ledger_short_sha(self) -> None:
+        src = (SCRIPTS / "deploy-prod.sh").read_text(encoding="utf-8")
+        # Zero tab-collapsing `IFS=$'\t' read` anywhere in deploy-prod.sh!
+        self.assertNotIn("IFS=$'\\t' read", src)
+
+        block_start = '  prev_healthy_json="$(python3 "${HELPER}" resolve-prev-healthy'
+        block_end = '\n  RELEASE_STARTED_AT='
+        self.assertIn(block_start, src)
+        self.assertIn(block_end, src)
+        parse_block = src.split(block_start, 1)[1].split(block_end, 1)[0]
+        parse_block = block_start + parse_block
+
+        sha_a, sha_b, sha_c = "a" * 64, "b" * 64, "c" * 64
+        mig_bk = f"/data/qsuite/backups/pre-release-{sha_b[:12]}-to-{sha_c[:12]}.db"
+
+        def run_block(ledger_text: str, last_sha: str, health_obj: dict[str, object], live_sha: str) -> dict[str, str]:
+            with tempfile.TemporaryDirectory() as tmp:
+                tmp_dir = Path(tmp)
+                (tmp_dir / "release-history.jsonl").write_text(ledger_text, encoding="utf-8")
+                (tmp_dir / "last-deployed-sha.txt").write_text(last_sha, encoding="utf-8")
+                (tmp_dir / "health.json").write_text(json.dumps(health_obj), encoding="utf-8")
+                harness = (
+                    "set -euo pipefail\n"
+                    f"TMP_DIR={shlex.quote(str(tmp_dir))}\n"
+                    f"HELPER={shlex.quote(str(HELPER))}\n"
+                    f"BUILD_SHA={shlex.quote(sha_c[:12])}\n"
+                    f"TARGET_SHA={shlex.quote(sha_c)}\n"
+                    f"LIVE_SHA={shlex.quote(live_sha)}\n"
+                    "HAS_MIGRATION=0\n"
+                    'BACKUP_PATH=""\n'
+                    'log() { :; }\n'
+                    + parse_block
+                    + "\n"
+                    'python3 -c \'import json, os; print(json.dumps({k: os.environ[k] for k in '
+                    '("PREV_HEALTHY_RELIABLE","PREV_HEALTHY_SHORT","PREV_HEALTHY_SHA","PREV_HEALTHY_REASON","LEDGER_PREV_SHA","HAS_MIGRATION","BACKUP_PATH","INHERIT_HAS_MIGRATION","INHERIT_BACKUP_PATH")}))\'\n'
+                )
+                # Export parsed variables before python3 prints them
+                harness = harness.replace(
+                    "python3 -c 'import json, os;",
+                    "export PREV_HEALTHY_RELIABLE PREV_HEALTHY_SHORT PREV_HEALTHY_SHA PREV_HEALTHY_REASON LEDGER_PREV_SHA HAS_MIGRATION BACKUP_PATH INHERIT_HAS_MIGRATION INHERIT_BACKUP_PATH\npython3 -c 'import json, os;",
+                )
+                proc = self.run_bash(harness)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                return json.loads(proc.stdout)
+
+        def _entry(tsha: str, psha: str | None, has_mig: bool = False, bk: str | None = None) -> str:
+            return json.dumps(
+                {
+                    "deployed_at": "2026-12-27T01:00:00Z",
+                    "action": "deploy",
+                    "target_sha": tsha,
+                    "short_sha": tsha[:12],
+                    "build_id": f"{tsha[:12]}-linux-x86_64",
+                    "prev_sha": psha,
+                    "has_migration": has_mig,
+                    "pre_migration_backup": bk,
+                    "result": "succeeded",
+                }
+            )
+
+        # Case 1: B->C WITH migration, then same-SHA --force-redeploy C with 3-source conflict (.last_deployed_sha=B)!
+        out_mig_conflict = run_block(
+            "\n".join([_entry(sha_b, sha_a), _entry(sha_c, sha_b, True, mig_bk)]) + "\n",
+            sha_b[:12],
+            {"status": "ok", "build_id": f"{sha_c[:12]}-linux-x86_64"},
+            sha_c,
+        )
+        self.assertEqual(out_mig_conflict["PREV_HEALTHY_RELIABLE"], "0")
+        self.assertEqual(out_mig_conflict["PREV_HEALTHY_SHORT"], "")
+        self.assertEqual(out_mig_conflict["PREV_HEALTHY_SHA"], "")
+        self.assertEqual(out_mig_conflict["PREV_HEALTHY_REASON"], "prev_source_mismatch_last_deployed_sha")
+        self.assertEqual(out_mig_conflict["LEDGER_PREV_SHA"], sha_b)
+        self.assertEqual(out_mig_conflict["HAS_MIGRATION"], "1")
+        self.assertEqual(out_mig_conflict["BACKUP_PATH"], mig_bk)
+        self.assertEqual(out_mig_conflict["INHERIT_BACKUP_PATH"], mig_bk)
+
+        # Case 2: B->C WITHOUT migration, same-SHA --force-redeploy C with 3-source conflict!
+        out_nomig_conflict = run_block(
+            "\n".join([_entry(sha_b, sha_a), _entry(sha_c, sha_b, False, None)]) + "\n",
+            sha_b[:12],
+            {"status": "ok", "build_id": f"{sha_c[:12]}-linux-x86_64"},
+            sha_c,
+        )
+        self.assertEqual(out_nomig_conflict["PREV_HEALTHY_RELIABLE"], "0")
+        self.assertEqual(out_nomig_conflict["LEDGER_PREV_SHA"], sha_b)
+        self.assertEqual(out_nomig_conflict["HAS_MIGRATION"], "0")
+        self.assertEqual(out_nomig_conflict["BACKUP_PATH"], "")
+
+        # Case 3 (Control): Empty ledger + 12-char .last_deployed_sha & matching /api/health -> NO shift & cleanup works!
+        out_empty_ledger = run_block(
+            "",
+            sha_b[:12],
+            {"status": "ok", "build_id": f"{sha_b[:12]}-linux-x86_64"},
+            "",
+        )
+        self.assertEqual(out_empty_ledger["PREV_HEALTHY_RELIABLE"], "1")
+        self.assertEqual(out_empty_ledger["PREV_HEALTHY_SHORT"], sha_b[:12])
+        self.assertEqual(out_empty_ledger["PREV_HEALTHY_SHA"], "")
+        self.assertEqual(out_empty_ledger["PREV_HEALTHY_REASON"], "last_deployed_sha")
+        self.assertEqual(out_empty_ledger["INHERIT_HAS_MIGRATION"], "0")
+        # Feeding these exact outputs into select-host-images-to-prune cleans obsolete tags normally!
+        prune_check = self.run_helper(
+            "select-host-images-to-prune",
+            "--current-sha",
+            sha_c[:12],
+            "--current-full-sha",
+            sha_c,
+            "--prev-sha",
+            out_empty_ledger["PREV_HEALTHY_SHORT"],
+            "--prev-full-sha",
+            out_empty_ledger["PREV_HEALTHY_SHA"],
+            stdin_text="\n".join(
+                [
+                    f"127.0.0.1:5000/qsuite\t{sha_c[:12]}\tsha256:img_c",
+                    f"127.0.0.1:5000/qsuite\t{sha_b[:12]}\tsha256:img_b",
+                    "127.0.0.1:5000/qsuite\t000000000001\tsha256:img_old",
+                ]
+            ),
+        )
+        self.assertEqual(prune_check.returncode, 0, prune_check.stderr)
+        pdoc = json.loads(prune_check.stdout)
+        self.assertIsNone(pdoc["skipped_reason"])
+        self.assertEqual(pdoc["prune_refs"], ["127.0.0.1:5000/qsuite:000000000001"])
+
+    def test_helper_format_current_release_redacts_unquoted_spaced_paths_preserving_prose(self) -> None:
+        cases = [
+            (
+                "failed reading /data/my dir/FAKE.db；继续下一轮",
+                "failed reading <path>；继续下一轮",
+                ("FAKE.db", "my dir"),
+            ),
+            (
+                "open file:///data/my dir/sub folder/FAKE.db 进度 6/12",
+                "open <path> 进度 6/12",
+                ("FAKE.db", "sub folder"),
+            ),
+            (
+                r"load C:\Program Files\FAKE\db.sqlite 正在回滚",
+                "load <path> 正在回滚",
+                ("Program", "Files", "FAKE", "db.sqlite"),
+            ),
+            (
+                "load D:/My Data/sub dir/FAKE(1).db: access denied",
+                "load <path>: access denied",
+                ("My Data", "FAKE"),
+            ),
+            (
+                "read ~/my dir/my file.db (round 2/12)",
+                "read <path> (round 2/12)",
+                ("my dir", "my file.db"),
+            ),
+            (
+                "backup /data/my dir/FAKE.db and ~/other dir/FAKE2.db, next step",
+                "backup <path> and <path>, next step",
+                ("FAKE.db", "FAKE2.db", "my dir", "other dir"),
+            ),
+        ]
+        for raw_summary, expected, forbidden_tokens in cases:
+            with self.subTest(raw_summary=raw_summary):
+                res = self.run_helper(
+                    "format-current-release",
+                    "--stage",
+                    "halted",
+                    "--release-id",
+                    "rel-sp-1",
+                    "--summary",
+                    raw_summary,
+                )
+                self.assertEqual(res.returncode, 0, res.stderr)
+                out_summary = json.loads(res.stdout)["summary"]
+                self.assertEqual(out_summary, expected)
+                for tok in forbidden_tokens:
+                    self.assertNotIn(tok, out_summary)
 
 
 if __name__ == "__main__":

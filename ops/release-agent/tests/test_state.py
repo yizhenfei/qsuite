@@ -361,3 +361,47 @@ def test_current_release_redacts_secrets_and_validates_identifiers() -> None:
             release_id="rel-ok",
             finished_at="2026-12-27T06:30:00-00:99",
         )
+
+
+def test_current_release_redacts_unquoted_spaced_paths_preserving_progress_text() -> None:
+    cases = [
+        (
+            "failed reading /data/my dir/FAKE.db；继续下一轮",
+            "failed reading <path>；继续下一轮",
+            ("FAKE.db", "my dir"),
+        ),
+        (
+            "open file:///data/my dir/sub folder/FAKE.db 进度 6/12",
+            "open <path> 进度 6/12",
+            ("FAKE.db", "sub folder"),
+        ),
+        (
+            r"load C:\Program Files\FAKE\db.sqlite 正在回滚",
+            "load <path> 正在回滚",
+            ("Program", "Files", "FAKE", "db.sqlite"),
+        ),
+        (
+            "load D:/My Data/sub dir/FAKE(1).db: access denied",
+            "load <path>: access denied",
+            ("My Data", "FAKE"),
+        ),
+        (
+            "read ~/my dir/my file.db (round 2/12)",
+            "read <path> (round 2/12)",
+            ("my dir", "my file.db"),
+        ),
+        (
+            "backup /data/my dir/FAKE.db and ~/other dir/FAKE2.db, next step",
+            "backup <path> and <path>, next step",
+            ("FAKE.db", "FAKE2.db", "my dir", "other dir"),
+        ),
+    ]
+    for raw_summary, expected, forbidden in cases:
+        payload = state.build_current_release_payload(
+            stage="halted",
+            release_id="rel-sp-1",
+            summary=raw_summary,
+        )
+        assert payload["summary"] == expected
+        for tok in forbidden:
+            assert tok not in payload["summary"]

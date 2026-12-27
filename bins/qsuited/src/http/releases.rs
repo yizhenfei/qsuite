@@ -366,34 +366,246 @@ fn redact_sensitive_kv(input: &str) -> String {
 }
 
 fn is_path_body_byte(b: u8) -> bool {
-    !b.is_ascii_whitespace()
+    b < 128
+        && !b.is_ascii_whitespace()
         && !matches!(
             b,
             b'(' | b')' | b'[' | b']' | b'{' | b'}' | b'"' | b'\'' | b',' | b';' | b'<' | b'>'
         )
 }
 
-fn consume_balanced_path(bytes: &[u8], start: usize) -> usize {
-    let mut i = start;
-    let mut paren_depth: usize = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'(' => {
-                paren_depth += 1;
-                i += 1;
+fn is_colon_prose_delim(bytes: &[u8], i: usize) -> bool {
+    bytes[i] == b':'
+        && (i + 1 == bytes.len() || matches!(bytes[i + 1], b' ' | b'\t' | b'\r' | b'\n'))
+}
+
+fn is_ratio_token(tok: &str) -> bool {
+    let Some((l, r)) = tok.split_once('/') else {
+        return false;
+    };
+    !l.is_empty()
+        && !r.is_empty()
+        && l.bytes().all(|b| b.is_ascii_digit())
+        && r.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn looks_like_file_ext_token(tok: &str) -> bool {
+    let base = tok.split(['?', '#', ':']).next().unwrap_or(tok);
+    let Some((stem, ext)) = base.rsplit_once('.') else {
+        return false;
+    };
+    !stem.is_empty()
+        && (1..=8).contains(&ext.len())
+        && ext.bytes().all(|b| b.is_ascii_alphanumeric())
+        && stem.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'(' | b')' | b'+')
+        })
+}
+
+fn path_prefix_len_at(bytes: &[u8], lower_bytes: &[u8], i: usize) -> usize {
+    if lower_bytes.get(i..i + 7) == Some(b"file://") {
+        return 7;
+    }
+    if bytes.get(i) == Some(&b'~')
+        && bytes.get(i + 1) == Some(&b'/')
+        && bytes.get(i + 2).is_some_and(|&b| is_path_body_byte(b))
+    {
+        return 2;
+    }
+    if bytes.get(i).is_some_and(|b| b.is_ascii_alphabetic())
+        && bytes.get(i + 1) == Some(&b':')
+        && bytes.get(i + 2).is_some_and(|&b| b == b'\\' || b == b'/')
+        && bytes.get(i + 3).is_some_and(|&b| is_path_body_byte(b))
+    {
+        return 3;
+    }
+    if bytes.get(i) == Some(&b'/')
+        && bytes
+            .get(i + 1)
+            .is_some_and(|&b| b != b'/' && is_path_body_byte(b))
+    {
+        return 1;
+    }
+    0
+}
+
+fn is_path_start_boundary(input: &str, i: usize) -> bool {
+    let Some(prev) = input[..i].chars().next_back() else {
+        return true;
+    };
+    !prev.is_ascii()
+        || prev.is_ascii_whitespace()
+        || matches!(prev, '(' | '[' | '{' | '"' | '\'' | '=' | ':' | ',' | ';')
+}
+
+fn space_continues_bare_path(
+    input: &str,
+    bytes: &[u8],
+    lower_bytes: &[u8],
+    ws_pos: usize,
+    last_seg: &str,
+) -> bool {
+    let mut nxt = ws_pos;
+    while nxt < bytes.len() && matches!(bytes[nxt], b' ' | b'\t') {
+        nxt += 1;
+    }
+    if nxt >= bytes.len() || !is_path_body_byte(bytes[nxt]) {
+        return false;
+    }
+    if path_prefix_len_at(bytes, lower_bytes, nxt) > 0 {
+        return false;
+    }
+    for conj in [b"and".as_slice(), b"or".as_slice()] {
+        let end_c = nxt + conj.len();
+        if lower_bytes.get(nxt..end_c) == Some(conj)
+            && end_c < bytes.len()
+            && matches!(bytes[end_c], b' ' | b'\t')
+        {
+            let mut after = end_c;
+            while after < bytes.len() && matches!(bytes[after], b' ' | b'\t') {
+                after += 1;
             }
-            b')' => {
-                if paren_depth > 0 {
-                    paren_depth -= 1;
-                    i += 1;
+            if after < bytes.len() && path_prefix_len_at(bytes, lower_bytes, after) > 0 {
+                return false;
+            }
+        }
+    }
+
+    let mut pos = nxt;
+    let mut first_tok = "";
+    for tok_idx in 0..6 {
+        if pos >= bytes.len() || !is_path_body_byte(bytes[pos]) {
+            break;
+        }
+        if tok_idx > 0 && path_prefix_len_at(bytes, lower_bytes, pos) > 0 {
+            break;
+        }
+        let mut t_end = pos;
+        let mut pdepth: usize = 0;
+        while t_end < bytes.len() {
+            let b = bytes[t_end];
+            if b >= 128
+                || b.is_ascii_whitespace()
+                || matches!(
+                    b,
+                    b'[' | b']' | b'{' | b'}' | b'"' | b'\'' | b',' | b';' | b'<' | b'>'
+                )
+            {
+                break;
+            }
+            if b == b'(' {
+                pdepth += 1;
+                t_end += 1;
+            } else if b == b')' {
+                if pdepth > 0 {
+                    pdepth -= 1;
+                    t_end += 1;
                 } else {
                     break;
                 }
+            } else if is_colon_prose_delim(bytes, t_end) {
+                break;
+            } else {
+                t_end += 1;
             }
-            b if is_path_body_byte(b) => {
+        }
+        let tok = &input[pos..t_end];
+        if tok.is_empty() {
+            break;
+        }
+        if tok_idx == 0 {
+            first_tok = tok;
+            if tok.contains('=') && !tok.contains('?') {
+                return false;
+            }
+            if t_end < bytes.len()
+                && is_colon_prose_delim(bytes, t_end)
+                && !tok.contains('/')
+                && !tok.contains('\\')
+                && !looks_like_file_ext_token(tok)
+            {
+                return false;
+            }
+        }
+        if (tok.contains('/') && !is_ratio_token(tok)) || tok.contains('\\') {
+            return true;
+        }
+        if t_end >= bytes.len() || !matches!(bytes[t_end], b' ' | b'\t') {
+            break;
+        }
+        pos = t_end;
+        while pos < bytes.len() && matches!(bytes[pos], b' ' | b'\t') {
+            pos += 1;
+        }
+    }
+
+    if !first_tok.is_empty() && looks_like_file_ext_token(first_tok) {
+        let last_leaf = last_seg
+            .rsplit('/')
+            .next()
+            .unwrap_or(last_seg)
+            .rsplit('\\')
+            .next()
+            .unwrap_or(last_seg);
+        if !looks_like_file_ext_token(last_leaf) {
+            return true;
+        }
+    }
+    false
+}
+
+fn consume_balanced_path(
+    input: &str,
+    bytes: &[u8],
+    lower_bytes: &[u8],
+    seg_start: usize,
+    start: usize,
+) -> usize {
+    let mut i = start;
+    let mut paren_depth: usize = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b >= 128
+            || matches!(
+                b,
+                b'\r'
+                    | b'\n'
+                    | b'['
+                    | b']'
+                    | b'{'
+                    | b'}'
+                    | b'"'
+                    | b'\''
+                    | b','
+                    | b';'
+                    | b'<'
+                    | b'>'
+            )
+        {
+            break;
+        }
+        if b == b'(' {
+            paren_depth += 1;
+            i += 1;
+        } else if b == b')' {
+            if paren_depth > 0 {
+                paren_depth -= 1;
                 i += 1;
+            } else {
+                break;
             }
-            _ => break,
+        } else if is_colon_prose_delim(bytes, i) {
+            break;
+        } else if matches!(b, b' ' | b'\t') {
+            if paren_depth > 0
+                || space_continues_bare_path(input, bytes, lower_bytes, i, &input[seg_start..i])
+            {
+                i += 1;
+            } else {
+                break;
+            }
+        } else {
+            i += 1;
         }
     }
     i
@@ -409,12 +621,7 @@ fn redact_unix_paths(input: &str) -> String {
     while i < bytes.len() {
         if matches!(bytes[i], b'"' | b'\'') {
             let q = bytes[i];
-            let starts_abs = lower_bytes.get(i + 1..i + 8) == Some(b"file://")
-                || (bytes.get(i + 1) == Some(&b'/')
-                    && bytes.get(i + 2).is_some_and(|&b| is_path_body_byte(b)))
-                || (bytes.get(i + 1).is_some_and(|b| b.is_ascii_alphabetic())
-                    && bytes.get(i + 2..i + 4) == Some(b":\\")
-                    && bytes.get(i + 4).is_some_and(|&b| is_path_body_byte(b)));
+            let starts_abs = path_prefix_len_at(bytes, lower_bytes, i + 1) > 0;
             if starts_abs && let Some(rel_end) = bytes[i + 1..].iter().position(|&b| b == q) {
                 out.push(q as char);
                 out.push_str("<path>");
@@ -423,32 +630,14 @@ fn redact_unix_paths(input: &str) -> String {
                 continue;
             }
         }
-        let can_start_path = i == 0
-            || bytes[i - 1].is_ascii_whitespace()
-            || matches!(
-                bytes[i - 1],
-                b'(' | b'[' | b'{' | b'"' | b'\'' | b'=' | b':' | b',' | b';'
-            );
-        if can_start_path && lower_bytes.get(i..i + 7) == Some(b"file://") {
+        let prefix_len = if is_path_start_boundary(input, i) {
+            path_prefix_len_at(bytes, lower_bytes, i)
+        } else {
+            0
+        };
+        if prefix_len > 0 {
             out.push_str("<path>");
-            i = consume_balanced_path(bytes, i + 7);
-            continue;
-        }
-        if can_start_path
-            && bytes[i].is_ascii_alphabetic()
-            && bytes.get(i + 1..i + 3) == Some(b":\\")
-            && bytes.get(i + 3).is_some_and(|&b| is_path_body_byte(b))
-        {
-            out.push_str("<path>");
-            i = consume_balanced_path(bytes, i + 3);
-            continue;
-        }
-        if bytes[i] == b'/'
-            && can_start_path
-            && bytes.get(i + 1).is_some_and(|&b| is_path_body_byte(b))
-        {
-            out.push_str("<path>");
-            i = consume_balanced_path(bytes, i + 1);
+            i = consume_balanced_path(input, bytes, lower_bytes, i, i + prefix_len);
             continue;
         }
         let ch = input[i..].chars().next().expect("valid utf-8 boundary");

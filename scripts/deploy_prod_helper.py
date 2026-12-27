@@ -634,7 +634,9 @@ _SENSITIVE_KV_RE = re.compile(
 _AUTH_SCHEME_RE = re.compile(
     r"(?i)\b(Bearer|Basic)(\s+)(?:\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'|[^\s,;)\]}\"']+)"
 )
-_QUOTED_ABS_PATH_RE = re.compile(r"([\"'])(?:file://|/[A-Za-z0-9._~+@%-]|[A-Za-z]:\\)[^\"']*\1")
+_QUOTED_ABS_PATH_RE = re.compile(
+    r"([\"'])(?:file://|~/|/[A-Za-z0-9._~+@%-]|[A-Za-z]:[\\/])[^\"']*\1"
+)
 
 
 def _extract_health_build_id(raw_health: str) -> str:
@@ -709,12 +711,14 @@ def resolve_prev_healthy_version(
     def _fail(
         reason: str,
         *,
+        ledger_prev: str = "",
         inherit_mig: bool = False,
         inherit_bk: str = "",
     ) -> dict[str, Any]:
         return {
             "prev_sha": "",
             "prev_short": "",
+            "ledger_prev_sha": ledger_prev,
             "reliable": False,
             "reason": reason,
             "inherit_has_migration": inherit_mig,
@@ -775,6 +779,7 @@ def resolve_prev_healthy_version(
         ):
             return _fail(
                 "unrecognized_action_in_ledger",
+                ledger_prev=same_sha_prev_fallback,
                 inherit_mig=inherit_has_migration,
                 inherit_bk=inherit_backup_path,
             )
@@ -782,6 +787,7 @@ def resolve_prev_healthy_version(
         if type(raw_tsha) is not str or not FULL_HEX_SHA_RE.fullmatch(raw_tsha.strip()):
             return _fail(
                 "invalid_target_sha_in_ledger",
+                ledger_prev=same_sha_prev_fallback,
                 inherit_mig=inherit_has_migration,
                 inherit_bk=inherit_backup_path,
             )
@@ -801,12 +807,14 @@ def resolve_prev_healthy_version(
             if conflict:
                 return _fail(
                     conflict,
+                    ledger_prev=tsha,
                     inherit_mig=inherit_has_migration,
                     inherit_bk=inherit_backup_path,
                 )
             return {
                 "prev_sha": tsha,
                 "prev_short": cand_short,
+                "ledger_prev_sha": tsha,
                 "reliable": True,
                 "reason": "ledger",
                 "inherit_has_migration": inherit_has_migration,
@@ -833,12 +841,14 @@ def resolve_prev_healthy_version(
         if conflict:
             return _fail(
                 conflict,
+                ledger_prev=same_sha_prev_fallback,
                 inherit_mig=inherit_has_migration,
                 inherit_bk=inherit_backup_path,
             )
         return {
             "prev_sha": same_sha_prev_fallback,
             "prev_short": same_sha_prev_fallback[:12],
+            "ledger_prev_sha": same_sha_prev_fallback,
             "reliable": True,
             "reason": "ledger_prev_sha",
             "inherit_has_migration": inherit_has_migration,
@@ -851,17 +861,23 @@ def resolve_prev_healthy_version(
             if health_bid and not _health_build_id_matches_version(
                 health_bid, last_norm[:12], last_full
             ):
-                return _fail("prev_source_mismatch_live_health")
+                return _fail("prev_source_mismatch_live_health", ledger_prev=last_full)
             return {
                 "prev_sha": last_full,
                 "prev_short": last_norm[:12],
+                "ledger_prev_sha": last_full,
                 "reliable": True,
                 "reason": "last_deployed_sha",
                 "inherit_has_migration": False,
                 "inherit_backup_path": "",
             }
 
-    return _fail("no_prior_healthy_version")
+    return _fail(
+        "no_prior_healthy_version",
+        ledger_prev=same_sha_prev_fallback,
+        inherit_mig=inherit_has_migration,
+        inherit_bk=inherit_backup_path,
+    )
 
 
 def resolve_prev_healthy_short(
@@ -997,46 +1013,153 @@ def select_host_images_to_prune(
     }
 
 
+_FILE_EXT_TOKEN_RE = re.compile(r"^[A-Za-z0-9_.()+-]+\.[A-Za-z0-9]{1,8}(?:[?#:].*)?$")
+_RATIO_TOKEN_RE = re.compile(r"^\d+/\d+$")
+
+
+def _path_prefix_len_at(text: str, i: int) -> int:
+    n = len(text)
+    if i >= n:
+        return 0
+    stop_chars = " \t\r\n()[]{}'\",;<>"
+    if text[i : i + 7].lower() == "file://":
+        return 7
+    if (
+        text[i] == "~"
+        and i + 2 < n
+        and text[i + 1] == "/"
+        and text[i + 2] not in stop_chars
+        and ord(text[i + 2]) < 128
+    ):
+        return 2
+    if (
+        text[i].isascii()
+        and text[i].isalpha()
+        and i + 3 < n
+        and text[i + 1] == ":"
+        and text[i + 2] in ("\\", "/")
+        and text[i + 3] not in stop_chars
+        and ord(text[i + 3]) < 128
+    ):
+        return 3
+    if (
+        text[i] == "/"
+        and i + 1 < n
+        and text[i + 1] != "/"
+        and text[i + 1] not in stop_chars
+        and ord(text[i + 1]) < 128
+    ):
+        return 1
+    return 0
+
+
+def _is_path_start_boundary(text: str, i: int) -> bool:
+    if i == 0:
+        return True
+    prev = text[i - 1]
+    if ord(prev) >= 128:
+        return True
+    return prev in " \t\r\n([{\"'=:,;"
+
+
+def _space_continues_bare_path(text: str, ws_pos: int, last_seg: str) -> bool:
+    n = len(text)
+    nxt = ws_pos
+    while nxt < n and text[nxt] in (" ", "\t"):
+        nxt += 1
+    if nxt >= n:
+        return False
+    ch = text[nxt]
+    hard_stops = " \t\r\n()[]{}'\",;<>"
+    if ord(ch) >= 128 or ch in hard_stops:
+        return False
+    if _path_prefix_len_at(text, nxt) > 0:
+        return False
+    for conj in ("and", "or"):
+        end_c = nxt + len(conj)
+        if text[nxt:end_c].lower() == conj and end_c < n and text[end_c] in (" ", "\t"):
+            after = end_c
+            while after < n and text[after] in (" ", "\t"):
+                after += 1
+            if after < n and _path_prefix_len_at(text, after) > 0:
+                return False
+
+    pos = nxt
+    first_tok = ""
+    for tok_idx in range(6):
+        if pos >= n or ord(text[pos]) >= 128 or text[pos] in hard_stops:
+            break
+        if tok_idx > 0 and _path_prefix_len_at(text, pos) > 0:
+            break
+        t_end = pos
+        pdepth = 0
+        while t_end < n:
+            c = text[t_end]
+            if ord(c) >= 128 or c in " \t\r\n[]{}'\",;<>":
+                break
+            if c == "(":
+                pdepth += 1
+                t_end += 1
+            elif c == ")":
+                if pdepth > 0:
+                    pdepth -= 1
+                    t_end += 1
+                else:
+                    break
+            elif c == ":" and (t_end + 1 == n or text[t_end + 1] in (" ", "\t", "\r", "\n")):
+                break
+            else:
+                t_end += 1
+        tok = text[pos:t_end]
+        if not tok:
+            break
+        if tok_idx == 0:
+            first_tok = tok
+            if "=" in tok and "?" not in tok:
+                return False
+            if t_end < n and text[t_end] == ":" and (
+                t_end + 1 == n or text[t_end + 1] in (" ", "\t", "\r", "\n")
+            ):
+                if "/" not in tok and "\\" not in tok and not _FILE_EXT_TOKEN_RE.fullmatch(tok):
+                    return False
+        if ("/" in tok and not _RATIO_TOKEN_RE.fullmatch(tok)) or "\\" in tok:
+            return True
+        if t_end >= n or text[t_end] not in (" ", "\t"):
+            break
+        pos = t_end
+        while pos < n and text[pos] in (" ", "\t"):
+            pos += 1
+
+    if first_tok and _FILE_EXT_TOKEN_RE.fullmatch(first_tok):
+        last_leaf = last_seg.rsplit("/", 1)[-1].rsplit("\\", 1)[-1]
+        if not _FILE_EXT_TOKEN_RE.fullmatch(last_leaf):
+            return True
+    return False
+
+
 def _redact_paths_balanced(text: str) -> str:
-    """Redact quoted/unquoted POSIX, file://, and Windows paths including balanced inner parens."""
+    """Redact quoted/unquoted POSIX, ~/, file://, and Windows paths including
+    multi-space segments and balanced inner parens, preserving trailing prose."""
     text = _QUOTED_ABS_PATH_RE.sub(r"\1<path>\1", text)
-    stop_chars = set(" \t\r\n[]{}'\",;<>")
-    start_before = set(" \t\r\n([{\"'=:,;")
+    stop_chars = set("\r\n[]{}'\",;<>")
     out: list[str] = []
     n = len(text)
     i = 0
     while i < n:
-        ch = text[i]
-        can_start = i == 0 or text[i - 1] in start_before
-        if can_start and text[i : i + 7].lower() == "file://":
-            prefix_len = 7
-        elif (
-            can_start
-            and ch.isalpha()
-            and i + 3 < n
-            and text[i + 1 : i + 3] == ":\\"
-            and text[i + 3] not in stop_chars
-            and text[i + 3] not in "()"
-        ):
-            prefix_len = 3
-        elif (
-            can_start
-            and ch == "/"
-            and i + 1 < n
-            and text[i + 1] not in stop_chars
-            and text[i + 1] not in "()"
-        ):
-            prefix_len = 1
-        else:
-            out.append(ch)
+        prefix_len = _path_prefix_len_at(text, i) if _is_path_start_boundary(text, i) else 0
+        if prefix_len == 0:
+            out.append(text[i])
             i += 1
             continue
 
         out.append("<path>")
+        seg_start = i
         i += prefix_len
         paren_depth = 0
         while i < n:
             c = text[i]
+            if ord(c) >= 128 or c in stop_chars:
+                break
             if c == "(":
                 paren_depth += 1
                 i += 1
@@ -1046,8 +1169,13 @@ def _redact_paths_balanced(text: str) -> str:
                     i += 1
                 else:
                     break
-            elif c in stop_chars:
+            elif c == ":" and (i + 1 == n or text[i + 1] in (" ", "\t", "\r", "\n")):
                 break
+            elif c in (" ", "\t"):
+                if paren_depth > 0 or _space_continues_bare_path(text, i, text[seg_start:i]):
+                    i += 1
+                else:
+                    break
             else:
                 i += 1
     return "".join(out)

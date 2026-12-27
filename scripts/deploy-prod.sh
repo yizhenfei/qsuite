@@ -579,14 +579,19 @@ PY
 }
 
 prune_remote_pre_release_backups() {
+  if [[ "${PREV_HEALTHY_RELIABLE}" -ne 1 ]]; then
+    log "WARN: 无法可靠确认前版三源一致性（reason=${PREV_HEALTHY_REASON:-unknown}），Fail-Closed 跳过旧 pre-release-*.db 热备清理（生产部署已成功）"
+    return 0
+  fi
   local cfg_b64
-  cfg_b64="$(python3 - "${DEPLOY_COMPOSE_DIR}/backups" "${DEPLOY_PRE_RELEASE_BACKUP_KEEP}" "${BACKUP_PATH:-}" <<'PY'
+  cfg_b64="$(python3 - "${DEPLOY_COMPOSE_DIR}/backups" "${DEPLOY_PRE_RELEASE_BACKUP_KEEP}" "${BACKUP_PATH:-}" "${INHERIT_BACKUP_PATH:-}" <<'PY'
 import base64, json, sys
-backups_dir, keep_str, backup_path = sys.argv[1], sys.argv[2], sys.argv[3]
+backups_dir, keep_str, backup_path, inherit_backup = sys.argv[1:5]
+protect = list(dict.fromkeys(p for p in (backup_path, inherit_backup) if p))
 cfg = {
     "backups_dir": backups_dir,
     "keep": int(keep_str),
-    "protect": [backup_path] if backup_path else [],
+    "protect": protect,
 }
 print(base64.b64encode(json.dumps(cfg, ensure_ascii=False).encode("utf-8")).decode("ascii"))
 PY
@@ -1148,7 +1153,7 @@ if has_mig or after_db or verified_backup:
     if verified_backup and ledger_bk != verified_backup:
         reject(f"ledger pre_migration_backup ({ledger_bk!r}) != --verified-backup ({verified_backup!r})")
 
-print("\t".join([curr_sha, prev_sha, prev_sha[:12], prev_bid, "1" if has_mig else "0", backup_str]))
+print("\n".join([curr_sha, prev_sha, prev_sha[:12], prev_bid, "1" if has_mig else "0", backup_str, "__END__"]))
 PY
 )"
   parse_rb_rc=$?
@@ -1156,7 +1161,15 @@ PY
   if [[ "${parse_rb_rc}" -ne 0 ]]; then
     exit 2
   fi
-  IFS=$'\t' read -r CURRENT_SHA PREV_SHA PREV_SHORT PREV_BUILD_ID PREV_HAS_MIG PREV_BACKUP <<< "${parsed_rb}"
+  {
+    IFS= read -r CURRENT_SHA
+    IFS= read -r PREV_SHA
+    IFS= read -r PREV_SHORT
+    IFS= read -r PREV_BUILD_ID
+    IFS= read -r PREV_HAS_MIG
+    IFS= read -r PREV_BACKUP
+    IFS= read -r _rb_end || true
+  } <<< "${parsed_rb}"
   CURRENT_BUILD_ID="${CURRENT_SHA:0:12}-linux-x86_64"
 
   # 停服前独立复核 1：台账及父目录必须真实可写
@@ -1444,26 +1457,38 @@ if [[ "${BUILD_ONLY}" -ne 1 ]]; then
     --health-file "${TMP_DIR}/health.json" \
     --current-short "${BUILD_SHA}" \
     --current-sha "${TARGET_SHA}")"
-  IFS=$'\t' read -r PREV_HEALTHY_RELIABLE PREV_HEALTHY_SHORT PREV_HEALTHY_SHA PREV_HEALTHY_REASON INHERIT_HAS_MIGRATION INHERIT_BACKUP_PATH < <(
+  LEDGER_PREV_CANDIDATE=""
+  {
+    IFS= read -r PREV_HEALTHY_RELIABLE
+    IFS= read -r PREV_HEALTHY_SHORT
+    IFS= read -r PREV_HEALTHY_SHA
+    IFS= read -r PREV_HEALTHY_REASON
+    IFS= read -r LEDGER_PREV_CANDIDATE
+    IFS= read -r INHERIT_HAS_MIGRATION
+    IFS= read -r INHERIT_BACKUP_PATH
+    IFS= read -r _prev_end || true
+  } < <(
     python3 - "${prev_healthy_json}" <<'PY'
 import json, sys
 d = json.loads(sys.argv[1])
-print(
+for val in (
     "1" if d.get("reliable") else "0",
     d.get("prev_short") or "",
     d.get("prev_sha") or "",
     d.get("reason") or "",
+    d.get("ledger_prev_sha") or d.get("prev_sha") or "",
     "1" if d.get("inherit_has_migration") else "0",
     d.get("inherit_backup_path") or "",
-    sep="\t",
-)
+    "__END__",
+):
+    print(str(val).replace("\r", "").replace("\n", ""))
 PY
   )
-  # 同 SHA --force-redeploy 时，台账 prev_sha 须保持上一不同健康版本，并继承首次 B->C 的迁移链与 pre_migration_backup
+  # 同 SHA --force-redeploy 时，台账 prev_sha 须保持上一不同健康版本完整 SHA（即便三源冲突跳过清理也不得写错或丢迁移链）
   if [[ -n "${LIVE_SHA}" && "${LIVE_SHA}" != "${TARGET_SHA}" ]]; then
     LEDGER_PREV_SHA="${LIVE_SHA}"
   else
-    LEDGER_PREV_SHA="${PREV_HEALTHY_SHA}"
+    LEDGER_PREV_SHA="${LEDGER_PREV_CANDIDATE}"
     if [[ "${INHERIT_HAS_MIGRATION}" -eq 1 ]]; then
       HAS_MIGRATION=1
       BACKUP_PATH="${INHERIT_BACKUP_PATH}"
