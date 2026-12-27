@@ -14,6 +14,7 @@ struct Control {
     db: SqlitePool,
     task_id: i64,
     epoch: i64,
+    reset_parse_errors: bool,
     waits: Mutex<ModelWaits>,
     stop: Arc<AtomicBool>,
     drain: Arc<AtomicBool>,
@@ -21,11 +22,12 @@ struct Control {
     abort: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 impl Control {
-    fn new(db: SqlitePool, task_id: i64, epoch: i64) -> Self {
+    fn new(db: SqlitePool, task_id: i64, epoch: i64, reset_parse_errors: bool) -> Self {
         Self {
             db,
             task_id,
             epoch,
+            reset_parse_errors,
             waits: Mutex::default(),
             stop: Default::default(),
             drain: Default::default(),
@@ -57,6 +59,7 @@ impl JobManager {
         log: &RollingLog,
         mut shutdown: watch::Receiver<bool>,
         ctx: &TaskContext,
+        reset_parse_errors: bool,
     ) -> Result<WaveExit> {
         let start = Instant::now();
         let id = job.id;
@@ -65,6 +68,7 @@ impl JobManager {
             ctx.manager.db_pool().clone(),
             id,
             ctx.task.run_epoch,
+            reset_parse_errors,
         ));
         let _guard = CancelOnDrop(control.clone());
         let mut signal = ctx.control_signal();
@@ -130,6 +134,7 @@ impl JobManager {
         if self.reconcile_unbilled_completed_rounds(
             job,
             elapsed_active_ms(job, start, Instant::now()),
+            false,
         )? {
             control.cancel();
             return Ok(WaveExit {
@@ -234,6 +239,7 @@ impl JobManager {
                 MineOrchestrator::new(&store, config, raw, control.stop.clone(), backend)
                     .with_mining_arena_id(job.mining_arena_id)
                     .with_drain_flag(control.drain.clone())
+                    .with_reset_parse_errors(control.reset_parse_errors)
                     .with_log(&logger);
             let run_id = Cell::new(0);
             let mut started = |id| {
@@ -311,7 +317,7 @@ impl JobManager {
                 Err(err) => {
                     write(err.to_string())?;
                     let code = match err {
-                        LlmError::Config(_) | LlmError::Quota(_) => 1,
+                        LlmError::Config(_) | LlmError::Quota(_) | LlmError::Parse(_) => 1,
                         LlmError::Eval(_) | LlmError::Factor(_) => 2,
                         _ => 3,
                     };
@@ -326,7 +332,12 @@ impl JobManager {
         failure.into_inner().map_or(Ok(exit), Err)
     }
 
-    fn reconcile_unbilled_completed_rounds(&self, job: &Job, active_ms: u64) -> Result<bool> {
+    pub(super) fn reconcile_unbilled_completed_rounds(
+        &self,
+        job: &Job,
+        active_ms: u64,
+        force_finalize_run: bool,
+    ) -> Result<bool> {
         let Some(run_id) = job.current_run_id else {
             return Ok(false);
         };
@@ -352,126 +363,125 @@ impl JobManager {
                 )
                 .optional()?
                 .unwrap_or(0);
-            if rounds_completed <= 0 {
-                return Ok(false);
-            }
-            let mut stmt = conn.prepare(
-                "SELECT round_no FROM mining_round_metrics
-                 WHERE job_id = ?1 AND run_id = ?2",
-            )?;
-            let billed: HashSet<i64> = stmt
-                .query_map(params![job.id, run_id], |r| r.get(0))?
-                .collect::<rusqlite::Result<_>>()?;
             let mut items = Vec::new();
-            for round_no in 1..=rounds_completed {
-                if billed.contains(&round_no) {
-                    continue;
-                }
-                let req_row: Option<(String, String)> = conn
-                    .query_row(
-                        "SELECT response_json, updated_at FROM mining_requests
-                         WHERE task_id = ?1 AND run_id = ?2 AND round_no = ?3
-                           AND reconcile_status != 'discarded' AND response_json IS NOT NULL",
-                        params![job.id, run_id, round_no],
-                        |r| Ok((r.get(0)?, r.get(1)?)),
-                    )
-                    .optional()?;
-                let (req_usage, req_time) = match req_row {
-                    Some((raw, updated_at)) => (
-                        serde_json::from_str::<CompletionResponse>(&raw)
-                            .ok()
-                            .map(|resp| resp.usage),
-                        DateTime::parse_from_rfc3339(&updated_at)
-                            .ok()
-                            .map(|dt| dt.with_timezone(&Utc)),
-                    ),
-                    None => (None, None),
-                };
-                struct AssistantMsgRow {
-                    prompt: Option<i64>,
-                    cached: Option<i64>,
-                    completion: Option<i64>,
-                    llm_ms: Option<i64>,
-                    created_at: String,
-                }
-                let msg_row: Option<AssistantMsgRow> = conn
-                    .query_row(
-                        "SELECT prompt_tokens, cached_tokens, completion_tokens, llm_ms, created_at
-                         FROM mining_messages
-                         WHERE run_id = ?1 AND round_no = ?2 AND role = 'assistant'
-                         ORDER BY seq DESC, id DESC LIMIT 1",
+            if rounds_completed > 0 {
+                let mut stmt = conn.prepare(
+                    "SELECT round_no FROM mining_round_metrics
+                     WHERE job_id = ?1 AND run_id = ?2",
+                )?;
+                let billed: HashSet<i64> = stmt
+                    .query_map(params![job.id, run_id], |r| r.get(0))?
+                    .collect::<rusqlite::Result<_>>()?;
+                for round_no in 1..=rounds_completed {
+                    if billed.contains(&round_no) {
+                        continue;
+                    }
+                    let req_row: Option<(String, String)> = conn
+                        .query_row(
+                            "SELECT response_json, updated_at FROM mining_requests
+                             WHERE task_id = ?1 AND run_id = ?2 AND round_no = ?3
+                               AND reconcile_status != 'discarded' AND response_json IS NOT NULL",
+                            params![job.id, run_id, round_no],
+                            |r| Ok((r.get(0)?, r.get(1)?)),
+                        )
+                        .optional()?;
+                    let (req_usage, req_time) = match req_row {
+                        Some((raw, updated_at)) => (
+                            serde_json::from_str::<CompletionResponse>(&raw)
+                                .ok()
+                                .map(|resp| resp.usage),
+                            DateTime::parse_from_rfc3339(&updated_at)
+                                .ok()
+                                .map(|dt| dt.with_timezone(&Utc)),
+                        ),
+                        None => (None, None),
+                    };
+                    struct AssistantMsgRow {
+                        prompt: Option<i64>,
+                        cached: Option<i64>,
+                        completion: Option<i64>,
+                        llm_ms: Option<i64>,
+                        created_at: String,
+                    }
+                    let msg_row: Option<AssistantMsgRow> = conn
+                        .query_row(
+                            "SELECT prompt_tokens, cached_tokens, completion_tokens, llm_ms, created_at
+                             FROM mining_messages
+                             WHERE run_id = ?1 AND round_no = ?2 AND role = 'assistant'
+                             ORDER BY seq DESC, id DESC LIMIT 1",
+                            params![run_id, round_no],
+                            |r| {
+                                Ok(AssistantMsgRow {
+                                    prompt: r.get(0)?,
+                                    cached: r.get(1)?,
+                                    completion: r.get(2)?,
+                                    llm_ms: r.get(3)?,
+                                    created_at: r.get(4)?,
+                                })
+                            },
+                        )
+                        .optional()?;
+                    let (msg_usage, msg_llm_ms, msg_time) = match msg_row {
+                        Some(row) => (
+                            Some(qsuite_mining::TokenUsage {
+                                prompt_tokens: row.prompt.unwrap_or(0).max(0) as u64,
+                                cached_tokens: row.cached.unwrap_or(0).max(0) as u64,
+                                prompt_cache_miss_tokens: None,
+                                completion_tokens: row.completion.unwrap_or(0).max(0) as u64,
+                                reported_cost: None,
+                            }),
+                            row.llm_ms.unwrap_or(0).max(0) as u64,
+                            DateTime::parse_from_rfc3339(&row.created_at)
+                                .ok()
+                                .map(|dt| dt.with_timezone(&Utc)),
+                        ),
+                        None => (None, 0, None),
+                    };
+                    let (
+                        generated,
+                        accepted,
+                        quality_failed,
+                        too_correlated,
+                        hash_dup,
+                        rejected_syntax,
+                    ): (i64, i64, i64, i64, i64, i64) = conn.query_row(
+                        "SELECT
+                            COUNT(*),
+                            COALESCE(SUM(CASE WHEN outcome = 'accepted' THEN 1 ELSE 0 END), 0),
+                            COALESCE(SUM(CASE WHEN outcome = 'quality_failed' THEN 1 ELSE 0 END), 0),
+                            COALESCE(SUM(CASE WHEN outcome = 'too_correlated' THEN 1 ELSE 0 END), 0),
+                            COALESCE(SUM(CASE WHEN outcome = 'hash_dup' THEN 1 ELSE 0 END), 0),
+                            COALESCE(SUM(CASE WHEN outcome NOT IN ('accepted', 'quality_failed', 'too_correlated', 'hash_dup') THEN 1 ELSE 0 END), 0)
+                         FROM mining_attempts
+                         WHERE run_id = ?1 AND round_no = ?2",
                         params![run_id, round_no],
                         |r| {
-                            Ok(AssistantMsgRow {
-                                prompt: r.get(0)?,
-                                cached: r.get(1)?,
-                                completion: r.get(2)?,
-                                llm_ms: r.get(3)?,
-                                created_at: r.get(4)?,
-                            })
+                            Ok((
+                                r.get(0)?,
+                                r.get(1)?,
+                                r.get(2)?,
+                                r.get(3)?,
+                                r.get(4)?,
+                                r.get(5)?,
+                            ))
                         },
-                    )
-                    .optional()?;
-                let (msg_usage, msg_llm_ms, msg_time) = match msg_row {
-                    Some(row) => (
-                        Some(qsuite_mining::TokenUsage {
-                            prompt_tokens: row.prompt.unwrap_or(0).max(0) as u64,
-                            cached_tokens: row.cached.unwrap_or(0).max(0) as u64,
-                            prompt_cache_miss_tokens: None,
-                            completion_tokens: row.completion.unwrap_or(0).max(0) as u64,
-                            reported_cost: None,
-                        }),
-                        row.llm_ms.unwrap_or(0).max(0) as u64,
-                        DateTime::parse_from_rfc3339(&row.created_at)
-                            .ok()
-                            .map(|dt| dt.with_timezone(&Utc)),
-                    ),
-                    None => (None, 0, None),
-                };
-                let (
-                    generated,
-                    accepted,
-                    quality_failed,
-                    too_correlated,
-                    hash_dup,
-                    rejected_syntax,
-                ): (i64, i64, i64, i64, i64, i64) = conn.query_row(
-                    "SELECT
-                        COUNT(*),
-                        COALESCE(SUM(CASE WHEN outcome = 'accepted' THEN 1 ELSE 0 END), 0),
-                        COALESCE(SUM(CASE WHEN outcome = 'quality_failed' THEN 1 ELSE 0 END), 0),
-                        COALESCE(SUM(CASE WHEN outcome = 'too_correlated' THEN 1 ELSE 0 END), 0),
-                        COALESCE(SUM(CASE WHEN outcome = 'hash_dup' THEN 1 ELSE 0 END), 0),
-                        COALESCE(SUM(CASE WHEN outcome NOT IN ('accepted', 'quality_failed', 'too_correlated', 'hash_dup') THEN 1 ELSE 0 END), 0)
-                     FROM mining_attempts
-                     WHERE run_id = ?1 AND round_no = ?2",
-                    params![run_id, round_no],
-                    |r| {
-                        Ok((
-                            r.get(0)?,
-                            r.get(1)?,
-                            r.get(2)?,
-                            r.get(3)?,
-                            r.get(4)?,
-                            r.get(5)?,
-                        ))
-                    },
-                )?;
-                if req_usage.is_none() && msg_usage.is_none() && generated == 0 {
-                    continue;
+                    )?;
+                    if req_usage.is_none() && msg_usage.is_none() && generated == 0 {
+                        continue;
+                    }
+                    items.push(PendingRoundLedger {
+                        round_no: round_no as u64,
+                        generated: generated.max(0) as u64,
+                        accepted: accepted.max(0) as u64,
+                        quality_failed: quality_failed.max(0) as u64,
+                        too_correlated: too_correlated.max(0) as u64,
+                        hash_dup: hash_dup.max(0) as u64,
+                        rejected_syntax: rejected_syntax.max(0) as u64,
+                        usage: req_usage.or(msg_usage).unwrap_or_default(),
+                        llm_ms: msg_llm_ms,
+                        timestamp: req_time.or(msg_time).unwrap_or_else(Utc::now),
+                    });
                 }
-                items.push(PendingRoundLedger {
-                    round_no: round_no as u64,
-                    generated: generated.max(0) as u64,
-                    accepted: accepted.max(0) as u64,
-                    quality_failed: quality_failed.max(0) as u64,
-                    too_correlated: too_correlated.max(0) as u64,
-                    hash_dup: hash_dup.max(0) as u64,
-                    rejected_syntax: rejected_syntax.max(0) as u64,
-                    usage: req_usage.or(msg_usage).unwrap_or_default(),
-                    llm_ms: msg_llm_ms,
-                    timestamp: req_time.or(msg_time).unwrap_or_else(Utc::now),
-                });
             }
             items
         };
@@ -511,24 +521,37 @@ impl JobManager {
                 should_stop = true;
             }
         }
-        let stop_now = should_stop || self.store().get_job(job.id)?.stop_reason.is_some();
+        let stop_now = force_finalize_run
+            || should_stop
+            || self.store().get_job(job.id)?.stop_reason.is_some();
         if stop_now {
             let fs = self.factor_service();
             if let Ok(run) = fs.get_mining_run(run_id)
-                && run.status == qsuite_factor_service::MiningRunStatus::Running
+                && matches!(
+                    run.status,
+                    qsuite_factor_service::MiningRunStatus::Running
+                        | qsuite_factor_service::MiningRunStatus::Stopped
+                )
             {
                 let (persisted_attempts, persisted_accepted) = fs.count_mining_attempts(run_id)?;
                 let (persisted_prompt_tokens, persisted_completion_tokens) =
                     fs.sum_mining_message_tokens(run_id)?;
-                fs.update_mining_run(qsuite_factor_service::UpdateMiningRunInput {
-                    run_id,
-                    status: qsuite_factor_service::MiningRunStatus::Stopped,
-                    rounds_completed: run.rounds_completed,
-                    total_generated: persisted_attempts,
-                    total_accepted: persisted_accepted,
-                    prompt_tokens: run.prompt_tokens.max(persisted_prompt_tokens),
-                    completion_tokens: run.completion_tokens.max(persisted_completion_tokens),
-                })?;
+                if run.status == qsuite_factor_service::MiningRunStatus::Running
+                    || run.total_generated != persisted_attempts
+                    || run.total_accepted != persisted_accepted
+                    || run.prompt_tokens != persisted_prompt_tokens
+                    || run.completion_tokens != persisted_completion_tokens
+                {
+                    fs.update_mining_run(qsuite_factor_service::UpdateMiningRunInput {
+                        run_id,
+                        status: qsuite_factor_service::MiningRunStatus::Stopped,
+                        rounds_completed: run.rounds_completed,
+                        total_generated: persisted_attempts,
+                        total_accepted: persisted_accepted,
+                        prompt_tokens: persisted_prompt_tokens,
+                        completion_tokens: persisted_completion_tokens,
+                    })?;
+                }
             }
         }
         Ok(stop_now)

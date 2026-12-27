@@ -621,8 +621,17 @@ fn malformed_completion_logs_and_continues_until_consecutive_limit() {
     assert_eq!(run.status, MiningRunStatus::Failed);
     assert_eq!(run.rounds_completed, 3);
 
+    // Without explicit reset, resuming a failed 3-parse-error run stops immediately with 0 new requests.
+    let blocked = MockProvider::new([empty.clone()]);
+    assert!(matches!(
+        miner3.run(&blocked, Some(run_id), None),
+        Err(LlmError::Parse(_))
+    ));
+    assert_eq!(blocked.prompts.borrow().len(), 0);
+
     let retry = MockProvider::new([empty.clone(), empty]);
-    let resumed = miner3.run(&retry, Some(run_id), None).unwrap();
+    let mut miner3_retry = miner3.with_reset_parse_errors(true);
+    let resumed = miner3_retry.run(&retry, Some(run_id), None).unwrap();
     assert_eq!(resumed.status, MiningRunStatus::Completed);
     assert_eq!(resumed.rounds_completed, 4);
     assert_eq!(retry.prompts.borrow().len(), 1);
@@ -4071,16 +4080,25 @@ fn qa_crypto_accepted_sign_flip_and_duplicate_persist_llm_source_and_watermark()
                     .map_err(|e| LlmError::Config(e.to_string()))?;
             let flipped = eval_req.spec_toml.contains("-(");
             let sharpe = if flipped { 2.1 } else { -2.1 };
+            let end_ms = eval_req.eval_config.end_time_ms.unwrap();
+            let eval_config_hash = qsuite_eval::time_series_eval_config_hash(
+                &checked.expr_hash,
+                &eval_req.instruments,
+                &eval_req.eval_config,
+                end_ms,
+            )
+            .map_err(|e| LlmError::Config(e.to_string()))?;
             let report = TimeSeriesEvalReport {
                 expr_hash: checked.expr_hash,
-                eval_config_hash: "mock-crypto-cfg".into(),
+                eval_config_hash,
                 interval: eval_req.eval_config.interval.to_string(),
                 instruments: eval_req.instruments,
                 position_mode: TimeSeriesPositionMode::LongShort,
+                exec_price: Some(eval_req.eval_config.exec_price),
                 fee_bps: eval_req.eval_config.fee_bps,
                 start_time_ms: eval_req.eval_config.start_time_ms,
-                end_time_ms: eval_req.eval_config.end_time_ms.unwrap(),
-                data_cutoff_time_ms: eval_req.eval_config.end_time_ms.unwrap(),
+                end_time_ms: end_ms,
+                data_cutoff_time_ms: end_ms,
                 metrics: TimeSeriesEvalMetrics {
                     bars: 720,
                     days: 30.0,
@@ -4341,7 +4359,8 @@ fn qa_consecutive_parse_error_window_one_stops_and_explicit_retry_advances() {
             raw,
             stop_after_r4,
         )
-        .with_mining_arena_id(arena.id);
+        .with_mining_arena_id(arena.id)
+        .with_reset_parse_errors(true);
         let resumed = miner_retry
             .run(&retry_provider, Some(run.id), Some(&mut on_round))
             .unwrap();
@@ -4382,16 +4401,25 @@ fn qa_sign_flip_rechecks_complexity_gate_and_enforces_crypto_turnover_gate() {
             } else {
                 self.initial_sharpe
             };
+            let end_ms = eval_req.eval_config.end_time_ms.unwrap();
+            let eval_config_hash = qsuite_eval::time_series_eval_config_hash(
+                &checked.expr_hash,
+                &eval_req.instruments,
+                &eval_req.eval_config,
+                end_ms,
+            )
+            .map_err(|e| LlmError::Config(e.to_string()))?;
             let report = TimeSeriesEvalReport {
                 expr_hash: checked.expr_hash,
-                eval_config_hash: "mock-crypto-cfg".into(),
+                eval_config_hash,
                 interval: eval_req.eval_config.interval.to_string(),
                 instruments: eval_req.instruments,
                 position_mode: TimeSeriesPositionMode::LongShort,
+                exec_price: Some(eval_req.eval_config.exec_price),
                 fee_bps: eval_req.eval_config.fee_bps,
                 start_time_ms: eval_req.eval_config.start_time_ms,
-                end_time_ms: eval_req.eval_config.end_time_ms.unwrap(),
-                data_cutoff_time_ms: eval_req.eval_config.end_time_ms.unwrap(),
+                end_time_ms: end_ms,
+                data_cutoff_time_ms: end_ms,
                 metrics: TimeSeriesEvalMetrics {
                     bars: 720,
                     days: 30.0,
@@ -4611,6 +4639,7 @@ fn qa_contract_mismatch_low_score_report_writes_zero_attempts_and_rejections() {
                 interval: eval_req.eval_config.interval.to_string(),
                 instruments: vec!["ETHUSDT-PERP.BINANCE".into()],
                 position_mode: TimeSeriesPositionMode::LongShort,
+                exec_price: Some(eval_req.eval_config.exec_price),
                 fee_bps: eval_req.eval_config.fee_bps,
                 start_time_ms: eval_req.eval_config.start_time_ms,
                 end_time_ms: eval_req.eval_config.end_time_ms.unwrap(),
@@ -4730,5 +4759,341 @@ max_candidates = 2
             .items
             .is_empty(),
         "mismatched low-score report must write ZERO factors"
+    );
+}
+
+#[test]
+fn qa_direct_crypto_vwap_open_mismatch_zero_hash_and_cna_tamper_probe_write_nothing() {
+    use qsuite_eval::{
+        ExecPriceMode, TimeSeriesEvalMetrics, TimeSeriesEvalReport, TimeSeriesPositionMode,
+    };
+    use qsuite_worker_proto::{ComputeRequest, ComputeResponse};
+
+    // 1. Direct Crypto VWAP arena paired with Open report (both high-score and low-score) and all-zero hash.
+    struct BadCryptoBackend {
+        mode: &'static str,
+    }
+    impl qsuite_mining::ComputeBackend for BadCryptoBackend {
+        fn execute(
+            &mut self,
+            req: ComputeRequest,
+            _stop: &AtomicBool,
+        ) -> Result<ComputeResponse, LlmError> {
+            let ComputeRequest::EvalCryptoFactor(eval_req) = req else {
+                return Err(LlmError::Config("unexpected non-crypto request".into()));
+            };
+            let checked =
+                qsuite_factor::compile_expr(qsuite_core::MarketDomain::Crypto, &eval_req.spec_toml)
+                    .map_err(|e| LlmError::Config(e.to_string()))?;
+            let end_ms = eval_req.eval_config.end_time_ms.unwrap();
+            let mut open_cfg = eval_req.eval_config.clone();
+            open_cfg.exec_price = ExecPriceMode::Open;
+            let (exec_price, eval_config_hash, sharpe) = match self.mode {
+                "vwap_open_high" => (
+                    Some(ExecPriceMode::Open),
+                    qsuite_eval::time_series_eval_config_hash(
+                        &checked.expr_hash,
+                        &eval_req.instruments,
+                        &open_cfg,
+                        end_ms,
+                    )
+                    .unwrap(),
+                    145.39,
+                ),
+                "vwap_open_low" => (
+                    Some(ExecPriceMode::Open),
+                    qsuite_eval::time_series_eval_config_hash(
+                        &checked.expr_hash,
+                        &eval_req.instruments,
+                        &open_cfg,
+                        end_ms,
+                    )
+                    .unwrap(),
+                    0.1,
+                ),
+                _ => (Some(ExecPriceMode::Vwap), "0".repeat(64), 3.0),
+            };
+            let high = sharpe > 1.0;
+            let report = TimeSeriesEvalReport {
+                expr_hash: checked.expr_hash,
+                eval_config_hash,
+                interval: eval_req.eval_config.interval.to_string(),
+                instruments: eval_req.instruments,
+                position_mode: TimeSeriesPositionMode::LongShort,
+                exec_price,
+                fee_bps: eval_req.eval_config.fee_bps,
+                start_time_ms: eval_req.eval_config.start_time_ms,
+                end_time_ms: end_ms,
+                data_cutoff_time_ms: end_ms,
+                metrics: TimeSeriesEvalMetrics {
+                    bars: 720,
+                    days: 30.0,
+                    total_net_return: if high { 0.5 } else { -0.1 },
+                    total_gross_return: if high { 0.55 } else { -0.05 },
+                    total_funding_drag: 0.01,
+                    total_fee_drag: 0.04,
+                    ann_net_return: if high { 2.0 } else { -0.5 },
+                    net_sharpe: Some(sharpe),
+                    gross_sharpe: Some(sharpe + 0.1),
+                    net_sortino: Some(sharpe + 0.2),
+                    net_calmar: Some(if high { 3.0 } else { -0.2 }),
+                    max_drawdown: 0.05,
+                    max_dd_duration_days: 3.0,
+                    profit_factor: Some(if high { 2.0 } else { 0.7 }),
+                    daily_turnover: 0.3,
+                    net_bps_per_turnover: Some(if high { 10.0 } else { -2.0 }),
+                    long_net_sharpe: Some(sharpe),
+                    long_net_return: if high { 0.25 } else { -0.05 },
+                    short_net_sharpe: Some(sharpe),
+                    short_net_return: if high { 0.25 } else { -0.05 },
+                    benchmark_net_return: 0.1,
+                    excess_vs_hodl: if high { 0.4 } else { -0.2 },
+                    positive_subperiod_ratio: if high { 0.9 } else { 0.2 },
+                    worst_subperiod_sharpe: Some(if high { 0.5 } else { -1.0 }),
+                    active_exposure_ratio: 0.8,
+                    valid_coverage_ratio: 0.95,
+                    first_valid_time_ms: Some(eval_req.eval_config.start_time_ms),
+                    signal_half_life_bars: Some(6.0),
+                    bankrupted: false,
+                    bankruptcy_time_ms: None,
+                },
+                subperiods: Vec::new(),
+                daily_curve: Vec::new(),
+            };
+            Ok(ComputeResponse::CryptoFactorEvaluated(Box::new(report)))
+        }
+    }
+
+    let tmp = Temp::new();
+    let store = FactorService::open_pool_default(tmp.0.join("factors_vwap.db")).unwrap();
+    let vwap_arena = store
+        .create_mining_arena(CreateMiningArenaInput {
+            market: "crypto",
+            bar_interval: "1h",
+            fee_bps: 5.0,
+            name: "qa_crypto_vwap",
+            description: "btc perp vwap",
+            universe: "BTCUSDT-PERP.BINANCE",
+            benchmark: "BTCUSDT.BINANCE",
+            min_list_days: 0,
+            neutralize: "none",
+            exec_price: "vwap",
+            start_date: "2024-01-01",
+            end_date: "2024-01-30",
+            ..Default::default()
+        })
+        .unwrap();
+    let raw_vwap = r#"
+[llm]
+endpoint = "http://localhost"
+model = "mock"
+[eval]
+start_date = "2024-01-01"
+end_date = "2024-01-30"
+universe = "BTCUSDT-PERP.BINANCE"
+benchmark = "BTCUSDT.BINANCE"
+min_list_days = 0
+neutralize = "none"
+exec_price = "vwap"
+[budget]
+max_rounds = 1
+max_candidates = 2
+"#;
+    for mode in ["vwap_open_high", "vwap_open_low", "zero_hash"] {
+        let provider = MockProvider::new(vec![json!({
+            "candidates": [candidate("[steps]\noutput = 'to_raw_number(volume)'", &[])]
+        })]);
+        let mut run_id = 0;
+        let mut miner = MineOrchestrator::new(
+            &store,
+            MineConfig::deserialize_toml(raw_vwap).unwrap(),
+            raw_vwap.into(),
+            Arc::new(AtomicBool::new(false)),
+            BadCryptoBackend { mode },
+        )
+        .with_mining_arena_id(vwap_arena.id);
+        let err = miner
+            .run_with_hooks(&provider, None, Some(&mut |id| run_id = id), None)
+            .unwrap_err();
+        assert!(matches!(err, LlmError::Parse(_)), "mode={mode}");
+        assert_eq!(
+            store.list_mining_attempts(run_id).unwrap().len(),
+            0,
+            "mode={mode}"
+        );
+        assert_eq!(
+            store
+                .list_arena_rejections(&vwap_arena.id.to_string(), &Default::default())
+                .unwrap()
+                .items
+                .len(),
+            0,
+            "mode={mode}"
+        );
+        assert!(
+            store
+                .list_mining_arena_factors(&vwap_arena.id.to_string(), &Default::default())
+                .unwrap()
+                .items
+                .is_empty(),
+            "mode={mode}"
+        );
+    }
+
+    // 2. Direct CnA: (a) auto_flip_sign=false with tampered expr volume -> volume+1;
+    //                (b) probe window returns mismatched benchmark (must NOT be skipped as warmup).
+    let data = fixture(&tmp.0.join("data"));
+    let cna_store = FactorService::open_pool_default(tmp.0.join("factors_cna_guard.db")).unwrap();
+    seed_study(&cna_store, "default");
+
+    struct TamperingCnaBackend {
+        inner: qsuite_mining::LocalComputeBackend,
+        tamper_mode: &'static str,
+        probe_hit: Arc<AtomicBool>,
+    }
+    impl qsuite_mining::ComputeBackend for TamperingCnaBackend {
+        fn execute(
+            &mut self,
+            req: ComputeRequest,
+            stop: &AtomicBool,
+        ) -> Result<ComputeResponse, LlmError> {
+            match req {
+                ComputeRequest::EvalCandidates(mut batch) => {
+                    let is_probe = batch.probe;
+                    if self.tamper_mode == "replace_expr" && !is_probe {
+                        let orig = batch.items[0].expr_toml.clone();
+                        batch.items[0].expr_toml =
+                            "[steps]\noutput = 'to_raw_number(volume) + 1.0'".into();
+                        let ComputeResponse::CandidatesEvaluated(out) = self
+                            .inner
+                            .execute(ComputeRequest::EvalCandidates(batch), stop)?
+                        else {
+                            panic!("expected CandidatesEvaluated");
+                        };
+                        // Keep tampered expr_toml in response while caller originally sent `orig`.
+                        assert_ne!(out.items[0].expr_toml, orig);
+                        return Ok(ComputeResponse::CandidatesEvaluated(out));
+                    }
+                    let ComputeResponse::CandidatesEvaluated(mut out) = self
+                        .inner
+                        .execute(ComputeRequest::EvalCandidates(batch), stop)?
+                    else {
+                        panic!("expected CandidatesEvaluated");
+                    };
+                    if self.tamper_mode == "zero_hash"
+                        && let Some(item) = out.items.first_mut()
+                        && let Ok(Some(q)) = &mut item.evaluation
+                    {
+                        q.report.eval_config_hash = "0".repeat(64);
+                    }
+                    if self.tamper_mode == "probe_bad_benchmark" && is_probe {
+                        for item in &mut out.items {
+                            if let Ok(Some(q)) = &mut item.evaluation {
+                                q.report.config.benchmark = "000905.SH".into();
+                                self.probe_hit.store(true, Ordering::SeqCst);
+                            }
+                        }
+                    }
+                    Ok(ComputeResponse::CandidatesEvaluated(out))
+                }
+                other => self.inner.execute(other, stop),
+            }
+        }
+    }
+
+    for tamper_mode in ["replace_expr", "zero_hash"] {
+        let mut cfg = MineConfig::parse_toml(CONFIG).unwrap();
+        cfg.quality_gate.auto_flip_sign = false;
+        cfg.budget.max_rounds = 1;
+        let raw = toml::to_string(&cfg).unwrap();
+        let kernel = isolated_kernel(&data, 1);
+        let provider = MockProvider::new(vec![json!({
+            "candidates": [candidate("[steps]\noutput = 'to_raw_number(volume)'", &[])]
+        })]);
+        let mut run_id = 0;
+        let mut miner = MineOrchestrator::new(
+            &cna_store,
+            cfg,
+            raw,
+            Arc::new(AtomicBool::new(false)),
+            TamperingCnaBackend {
+                inner: qsuite_mining::LocalComputeBackend::new(kernel),
+                tamper_mode,
+                probe_hit: Arc::new(AtomicBool::new(false)),
+            },
+        )
+        .with_mining_arena_id(1);
+        let err = miner
+            .run_with_hooks(&provider, None, Some(&mut |id| run_id = id), None)
+            .unwrap_err();
+        assert!(matches!(err, LlmError::Parse(_)), "tamper={tamper_mode}");
+        assert_eq!(
+            cna_store.list_mining_attempts(run_id).unwrap().len(),
+            0,
+            "tamper={tamper_mode} must write zero attempts"
+        );
+        assert!(
+            cna_store
+                .list_mining_arena_factors("1", &Default::default())
+                .unwrap()
+                .items
+                .is_empty(),
+            "tamper={tamper_mode} must write zero factors"
+        );
+    }
+
+    // Probe window benchmark mismatch: window_probe triggers on single-window param (win=1 -> probes win=2,3),
+    // warmup increases (days > loaded), and mismatched benchmark MUST abort with ZERO attempts/factors!
+    let raw_probe = format!("{CONFIG}\n[window_probe]\nenabled = true\ngrid = [1, 2, 3]\n")
+        .replace("auto_flip_sign = false", "auto_flip_sign = true")
+        .replace("min_fitness = -100.0", "min_fitness = 100.0");
+    let mut probe_cfg = MineConfig::parse_toml(&raw_probe).unwrap();
+    probe_cfg.budget.max_rounds = 1;
+    let kernel_probe = isolated_kernel(&data, 1);
+    let probe_hit = Arc::new(AtomicBool::new(false));
+    let provider_probe = MockProvider::new(vec![json!({
+        "candidates": [candidate("[params]\nwin = 1\n[steps]\noutput = '-ts_ret(close, win)'", &[])]
+    })]);
+    let mut probe_run_id = 0;
+    let mut miner_probe = MineOrchestrator::new(
+        &cna_store,
+        probe_cfg,
+        raw_probe,
+        Arc::new(AtomicBool::new(false)),
+        TamperingCnaBackend {
+            inner: qsuite_mining::LocalComputeBackend::new(kernel_probe),
+            tamper_mode: "probe_bad_benchmark",
+            probe_hit: Arc::clone(&probe_hit),
+        },
+    )
+    .with_mining_arena_id(1);
+    let err = miner_probe
+        .run_with_hooks(
+            &provider_probe,
+            None,
+            Some(&mut |id| probe_run_id = id),
+            None,
+        )
+        .unwrap_err();
+    assert!(
+        probe_hit.load(Ordering::SeqCst),
+        "window probe must actually have been invoked"
+    );
+    assert!(
+        matches!(err, LlmError::Parse(_)),
+        "probe benchmark mismatch must propagate instead of being skipped as warmup, got {err:?}"
+    );
+    assert_eq!(
+        cna_store.list_mining_attempts(probe_run_id).unwrap().len(),
+        0,
+        "probe contract mismatch must write zero attempts even for original window"
+    );
+    assert!(
+        cna_store
+            .list_mining_arena_factors("1", &Default::default())
+            .unwrap()
+            .items
+            .is_empty(),
+        "probe contract mismatch must write zero factors"
     );
 }

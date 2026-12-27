@@ -797,6 +797,8 @@ pub struct TimeSeriesEvalReport {
     pub interval: String,
     pub instruments: Vec<String>,
     pub position_mode: TimeSeriesPositionMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exec_price: Option<ExecPriceMode>,
     pub fee_bps: f64,
     pub start_time_ms: i64,
     pub end_time_ms: i64,

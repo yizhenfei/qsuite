@@ -256,6 +256,7 @@ pub struct MineOrchestrator<'a> {
     raw_config_toml: String,
     stop_flag: Arc<AtomicBool>,
     drain_flag: Arc<AtomicBool>,
+    reset_parse_errors_on_resume: bool,
     log: Option<&'a dyn Fn(String)>,
     #[cfg(any(test, feature = "test-support"))]
     local_engine: RefCell<Option<DataEngine>>,
@@ -669,6 +670,7 @@ impl<'a> MineOrchestrator<'a> {
             raw_config_toml,
             stop_flag,
             drain_flag: Arc::new(AtomicBool::new(false)),
+            reset_parse_errors_on_resume: false,
             log: None,
             #[cfg(any(test, feature = "test-support"))]
             local_engine: RefCell::new(None),
@@ -695,6 +697,7 @@ impl<'a> MineOrchestrator<'a> {
             raw_config_toml,
             stop_flag: Arc::new(AtomicBool::new(false)),
             drain_flag: Arc::new(AtomicBool::new(false)),
+            reset_parse_errors_on_resume: false,
             log: None,
             #[cfg(any(test, feature = "test-support"))]
             local_engine: RefCell::new(None),
@@ -724,6 +727,7 @@ impl<'a> MineOrchestrator<'a> {
             raw_config_toml,
             stop_flag,
             drain_flag: Arc::new(AtomicBool::new(false)),
+            reset_parse_errors_on_resume: false,
             log: None,
             local_engine: RefCell::new(Some(engine.into())),
             max_eval_concurrency: default_compute_threads(),
@@ -764,6 +768,11 @@ impl<'a> MineOrchestrator<'a> {
 
     pub fn with_drain_flag(mut self, drain_flag: Arc<AtomicBool>) -> Self {
         self.drain_flag = drain_flag;
+        self
+    }
+
+    pub fn with_reset_parse_errors(mut self, reset: bool) -> Self {
+        self.reset_parse_errors_on_resume = reset;
         self
     }
 
@@ -974,8 +983,6 @@ impl<'a> MineOrchestrator<'a> {
         if let Some(callback) = on_start {
             callback(run.id);
         }
-        let resuming_after_failure =
-            resume_run_id.is_some() && run.status == MiningRunStatus::Failed;
         run.status = MiningRunStatus::Running;
         let mut usage = TokenUsage {
             prompt_tokens: run.prompt_tokens,
@@ -1229,16 +1236,20 @@ impl<'a> MineOrchestrator<'a> {
                 run.total_accepted = persisted_accepted;
                 let (persisted_prompt_tokens, persisted_completion_tokens) =
                     store.sum_mining_message_tokens(run.id)?;
-                usage.prompt_tokens = usage.prompt_tokens.max(persisted_prompt_tokens);
-                usage.completion_tokens = usage.completion_tokens.max(persisted_completion_tokens);
+                if max_persisted_seq > 0 {
+                    usage.prompt_tokens = persisted_prompt_tokens;
+                    usage.completion_tokens = persisted_completion_tokens;
+                } else {
+                    usage.prompt_tokens = usage.prompt_tokens.max(persisted_prompt_tokens);
+                    usage.completion_tokens =
+                        usage.completion_tokens.max(persisted_completion_tokens);
+                }
             }
             let mut consecutive_parse_errors = if resume_run_id.is_some() {
-                let trailing =
-                    store.count_trailing_parse_error_rounds(run.id, run.rounds_completed)?;
-                if resuming_after_failure && pending_assistant_by_round.is_empty() {
+                if self.reset_parse_errors_on_resume && pending_assistant_by_round.is_empty() {
                     0
                 } else {
-                    trailing
+                    store.count_trailing_parse_error_rounds(run.id, run.rounds_completed)?
                 }
             } else {
                 0
@@ -1547,6 +1558,11 @@ impl<'a> MineOrchestrator<'a> {
                         session.round_fields = FieldSet::new();
                         session.finalize()?;
                         return Ok("stop_requested");
+                    }
+                    if let Some(err @ LlmError::Parse(_)) = context_error {
+                        session.round_fields = FieldSet::new();
+                        let _ = session.finalize();
+                        return Err(err);
                     }
                     if context_error.is_none() {
                         let mut pending: Vec<_> = staged
@@ -2852,7 +2868,9 @@ impl MineOrchestrator<'_> {
                 .collect::<Vec<_>>();
             let meta = match session.evaluate(&mut refs, quality, warmup, true) {
                 Ok(meta) => meta,
-                Err(error) if days > loaded && !self.stop_flag.load(Ordering::Relaxed) => {
+                Err(error @ LlmError::Eval(_))
+                    if days > loaded && !self.stop_flag.load(Ordering::Relaxed) =>
+                {
                     log::warn!("Skipping probe warmup {days}: {error}");
                     jobs.retain(|(_, _, p)| p.checked.warmup_days < days);
                     continue;
@@ -3140,6 +3158,17 @@ impl MiningSession<'_> {
             let (_, p) = jobs
                 .get_mut(result.key_id)
                 .ok_or_else(|| LlmError::Parse("unknown evaluation key".into()))?;
+            let expr_matches = (result.expr_toml == p.expr_toml
+                && result.unflipped_toml == p.unflipped_toml)
+                || (quality.auto_flip_sign
+                    && result.unflipped_toml.as_deref() == Some(p.expr_toml.as_str())
+                    && qsuite_worker_proto::gate::negate_factor_toml(&p.expr_toml)
+                        .is_ok_and(|flipped| flipped == result.expr_toml));
+            if !expr_matches {
+                return Err(LlmError::Parse(
+                    "candidate evaluation response expression mismatch".into(),
+                ));
+            }
             if p.expr_toml != result.expr_toml {
                 p.expr_toml = result.expr_toml;
                 p.spec = FactorSpec::parse_toml(&p.expr_toml)?;
@@ -3163,6 +3192,7 @@ impl MiningSession<'_> {
                     qsuite_worker_proto::validate_cross_sectional_eval_report(
                         &p.checked.expr_hash,
                         expected_eval,
+                        None,
                         &q.report,
                     )
                     .map_err(|e| LlmError::Parse(e.to_string()))?;

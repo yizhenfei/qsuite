@@ -38,7 +38,7 @@ impl Fixture {
                 Ok::<_, rusqlite::Error>(id)
             })
             .unwrap();
-        let ctrl = Arc::new(Control::new(db.for_task(id, 1), id, 1));
+        let ctrl = Arc::new(Control::new(db.for_task(id, 1), id, 1, false));
         let permits = ProviderPermitPool::default();
         permits.resize("model", 2).unwrap();
         Self {

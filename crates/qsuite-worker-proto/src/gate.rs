@@ -388,6 +388,10 @@ pub fn evaluate_time_series_quality_gate(
     }
 }
 
+fn is_valid_non_zero_sha256_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|c| c.is_ascii_hexdigit()) && s.bytes().any(|c| c != b'0')
+}
+
 pub fn validate_time_series_eval_contract(
     instruments: &[String],
     eval_config: &qsuite_eval::TimeSeriesEvalConfig,
@@ -408,6 +412,13 @@ pub fn validate_time_series_eval_contract(
             "time-series eval response position_mode mismatch",
         ));
     }
+    if let Some(ep) = report.exec_price
+        && ep != eval_config.exec_price
+    {
+        return Err(ProtoError::Invalid(
+            "time-series eval response exec_price mismatch",
+        ));
+    }
     if !report.fee_bps.is_finite() || report.fee_bps.to_bits() != eval_config.fee_bps.to_bits() {
         return Err(ProtoError::Invalid(
             "time-series eval response fee_bps mismatch",
@@ -423,6 +434,23 @@ pub fn validate_time_series_eval_contract(
             "time-series eval response time window mismatch",
         ));
     }
+    if !is_valid_non_zero_sha256_hex(&report.eval_config_hash) {
+        return Err(ProtoError::Invalid(
+            "time-series eval response eval_config_hash invalid",
+        ));
+    }
+    let expected_hash = qsuite_eval::time_series_eval_config_hash(
+        &report.expr_hash,
+        instruments,
+        eval_config,
+        report.data_cutoff_time_ms,
+    )
+    .map_err(|_| ProtoError::Invalid("time-series eval request hash computation failed"))?;
+    if report.eval_config_hash != expected_hash {
+        return Err(ProtoError::Invalid(
+            "time-series eval response eval_config_hash mismatch",
+        ));
+    }
     Ok(())
 }
 
@@ -430,7 +458,6 @@ pub fn validate_crypto_eval_report(
     req: &crate::EvalCryptoFactorRequest,
     report: &qsuite_eval::TimeSeriesEvalReport,
 ) -> Result<(), ProtoError> {
-    validate_time_series_eval_contract(&req.instruments, &req.eval_config, report)?;
     let spec = FactorSpec::parse_toml(&req.spec_toml)
         .map_err(|_| ProtoError::Invalid("crypto eval request spec_toml invalid"))?;
     let overrides: Vec<(String, String)> = req
@@ -449,17 +476,26 @@ pub fn validate_crypto_eval_report(
             "crypto eval response expr_hash mismatch",
         ));
     }
+    let mut effective_cfg = req.eval_config.clone();
+    effective_cfg.param_overrides = overrides;
+    validate_time_series_eval_contract(&req.instruments, &effective_cfg, report)?;
     Ok(())
 }
 
 pub fn validate_cross_sectional_eval_report(
     expected_expr_hash: &str,
     expected: &qsuite_eval::EvalConfig,
+    manifest_id: Option<&str>,
     report: &FactorEvalReport,
 ) -> Result<(), ProtoError> {
     if report.expr_hash != expected_expr_hash {
         return Err(ProtoError::Invalid(
             "cross-sectional eval response expr_hash mismatch",
+        ));
+    }
+    if !is_valid_non_zero_sha256_hex(&report.eval_config_hash) {
+        return Err(ProtoError::Invalid(
+            "cross-sectional eval response eval_config_hash invalid",
         ));
     }
     let expected_neutralize = expected
@@ -470,6 +506,11 @@ pub fn validate_cross_sectional_eval_report(
         || report.config.min_list_days != expected.min_list_days
         || report.config.neutralize != expected_neutralize
         || report.config.exec_price != expected.exec_price
+        || report.config.truncation.to_bits() != expected.truncation.to_bits()
+        || report.config.decay != expected.decay
+        || report.config.booksize.to_bits() != expected.booksize.to_bits()
+        || report.config.ic_horizon != expected.ic_horizon
+        || report.config.quantiles != expected.quantiles
     {
         return Err(ProtoError::Invalid(
             "cross-sectional eval response contract mismatch",
@@ -483,12 +524,31 @@ pub fn validate_cross_sectional_eval_report(
             "cross-sectional eval response date window mismatch",
         ));
     }
+    if let Some(manifest_id) = manifest_id {
+        let params: std::collections::BTreeMap<String, serde_json::Value> =
+            serde_json::from_str(&report.param_overrides_json).map_err(|_| {
+                ProtoError::Invalid("cross-sectional eval response param_overrides_json invalid")
+            })?;
+        let expected_hash = qsuite_eval::cross_sectional_eval_config_hash(
+            &report.config,
+            &params,
+            manifest_id,
+            Some((expected.custom_head, expected.periods_per_year)),
+        )
+        .map_err(|_| ProtoError::Invalid("cross-sectional eval hash computation failed"))?;
+        if report.eval_config_hash != expected_hash {
+            return Err(ProtoError::Invalid(
+                "cross-sectional eval response eval_config_hash mismatch",
+            ));
+        }
+    }
     Ok(())
 }
 
 pub fn validate_candidate_eval_report(
     expr_toml: &str,
     expected: &qsuite_eval::EvalConfig,
+    manifest_id: Option<&str>,
     report: &FactorEvalReport,
 ) -> Result<(), ProtoError> {
     let spec = FactorSpec::parse_toml(expr_toml)
@@ -499,11 +559,12 @@ pub fn validate_candidate_eval_report(
     let checked =
         qsuite_factor::check_factor_for_market(&effective, qsuite_core::MarketDomain::CnA)
             .map_err(|_| ProtoError::Invalid("candidate eval factor check failed"))?;
-    validate_cross_sectional_eval_report(&checked.expr_hash, expected, report)
+    validate_cross_sectional_eval_report(&checked.expr_hash, expected, manifest_id, report)
 }
 
 pub fn validate_single_factor_eval_report(
     req: &crate::EvalSingleFactorRequest,
+    manifest_id: Option<&str>,
     report: &FactorEvalReport,
 ) -> Result<(), ProtoError> {
     let spec = FactorSpec::parse_toml(&req.spec_toml)
@@ -519,7 +580,7 @@ pub fn validate_single_factor_eval_report(
     let checked =
         qsuite_factor::check_factor_for_market(&effective, qsuite_core::MarketDomain::CnA)
             .map_err(|_| ProtoError::Invalid("single factor eval request factor check failed"))?;
-    validate_cross_sectional_eval_report(&checked.expr_hash, &req.eval_config, report)
+    validate_cross_sectional_eval_report(&checked.expr_hash, &req.eval_config, manifest_id, report)
 }
 
 pub fn should_flip_time_series_sign(
@@ -555,6 +616,7 @@ mod ts_gate_tests {
             interval: "1h".into(),
             instruments: vec!["BTCUSDT-PERP.BINANCE".into()],
             position_mode: TimeSeriesPositionMode::LongShort,
+            exec_price: Some(qsuite_eval::ExecPriceMode::Open),
             fee_bps: 5.0,
             start_time_ms: 0,
             end_time_ms: 3_600_000,
@@ -650,12 +712,35 @@ mod ts_gate_tests {
             spec_toml: expr.into(),
             params: Default::default(),
             instruments: vec!["BTCUSDT-PERP.BINANCE".into()],
-            eval_config: ts_cfg,
+            eval_config: ts_cfg.clone(),
             include_series: false,
         };
         let mut rep = sample_report(Some(1.5));
         rep.expr_hash = checked_crypto.expr_hash.clone();
+        rep.eval_config_hash = qsuite_eval::time_series_eval_config_hash(
+            &rep.expr_hash,
+            &req.instruments,
+            &ts_cfg,
+            rep.data_cutoff_time_ms,
+        )
+        .unwrap();
         validate_crypto_eval_report(&req, &rep).unwrap();
+
+        // Reject all-zero eval_config_hash.
+        let mut zero_hash = rep.clone();
+        zero_hash.eval_config_hash = "0".repeat(64);
+        assert!(validate_crypto_eval_report(&req, &zero_hash).is_err());
+
+        // Reject VWAP request matched with Open report (exec_price + eval_config_hash mismatch).
+        let mut vwap_req = req.clone();
+        vwap_req.eval_config.exec_price = qsuite_eval::ExecPriceMode::Vwap;
+        assert!(validate_crypto_eval_report(&vwap_req, &rep).is_err());
+        let mut open_no_field = rep.clone();
+        open_no_field.exec_price = None;
+        assert!(
+            validate_crypto_eval_report(&vwap_req, &open_no_field).is_err(),
+            "even when exec_price is None, eval_config_hash must reject VWAP vs Open"
+        );
 
         let mut bad_hash = rep.clone();
         bad_hash.expr_hash = "wrong".into();
@@ -691,7 +776,7 @@ mod ts_gate_tests {
         };
         let mut cs_rep: FactorEvalReport = serde_json::from_value(serde_json::json!({
             "expr_hash": checked_cs.expr_hash,
-            "eval_config_hash": "cfg",
+            "eval_config_hash": "0".repeat(64),
             "param_overrides_json": "{}",
             "config": {
                 "start_date": "2024-01-02",
@@ -734,18 +819,32 @@ mod ts_gate_tests {
             "ic_series": []
         }))
         .unwrap();
-        validate_single_factor_eval_report(&cs_req, &cs_rep).unwrap();
-        validate_candidate_eval_report(cs_expr, &cs_cfg, &cs_rep).unwrap();
+        // All-zero eval_config_hash must be rejected on both paths.
+        assert!(validate_single_factor_eval_report(&cs_req, None, &cs_rep).is_err());
+        assert!(validate_candidate_eval_report(cs_expr, &cs_cfg, None, &cs_rep).is_err());
+
+        cs_rep.eval_config_hash = qsuite_eval::cross_sectional_eval_config_hash(
+            &cs_rep.config,
+            &std::collections::BTreeMap::new(),
+            "m1",
+            None,
+        )
+        .unwrap();
+        validate_single_factor_eval_report(&cs_req, Some("m1"), &cs_rep).unwrap();
+        validate_candidate_eval_report(cs_expr, &cs_cfg, Some("m1"), &cs_rep).unwrap();
+        assert!(
+            validate_single_factor_eval_report(&cs_req, Some("wrong-manifest"), &cs_rep).is_err()
+        );
 
         cs_rep.config.universe = "000905.SH".into();
-        assert!(validate_single_factor_eval_report(&cs_req, &cs_rep).is_err());
+        assert!(validate_single_factor_eval_report(&cs_req, None, &cs_rep).is_err());
         cs_rep.config.universe = cs_cfg.universe.to_string();
 
         cs_rep.config.end_date = "2025-01-02".parse().unwrap();
-        assert!(validate_candidate_eval_report(cs_expr, &cs_cfg, &cs_rep).is_err());
+        assert!(validate_candidate_eval_report(cs_expr, &cs_cfg, None, &cs_rep).is_err());
         cs_rep.config.end_date = "2024-12-30".parse().unwrap();
 
         cs_rep.expr_hash = "wrong".into();
-        assert!(validate_candidate_eval_report(cs_expr, &cs_cfg, &cs_rep).is_err());
+        assert!(validate_candidate_eval_report(cs_expr, &cs_cfg, None, &cs_rep).is_err());
     }
 }

@@ -899,6 +899,15 @@ impl FactorService {
                 report.instruments, range.name, range.universe
             )));
         }
+        if let Some(ep) = report.exec_price {
+            let ep_str = ep.to_string();
+            if ep_str != range.exec_price {
+                return Err(FactorServiceError::InvalidInput(format!(
+                    "evaluation exec_price {:?} does not match mining arena {:?} contract {:?}",
+                    ep_str, range.name, range.exec_price
+                )));
+            }
+        }
         if report.start_time_ms > report.end_time_ms {
             return Err(FactorServiceError::InvalidInput(format!(
                 "evaluation end_time_ms {} precedes start_time_ms {}",

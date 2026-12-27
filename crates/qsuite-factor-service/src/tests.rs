@@ -5211,6 +5211,7 @@ fn v18_migration_isolates_markets_and_preserves_legacy_rows() {
         interval: "1h".into(),
         instruments: vec!["BTCUSDT-PERP.BINANCE".into()],
         position_mode: qsuite_factor_types::eval::TimeSeriesPositionMode::LongShort,
+        exec_price: Some(qsuite_factor_types::eval::ExecPriceMode::Open),
         fee_bps: 5.0,
         start_time_ms: 1_704_067_200_000, // 2024-01-01T00:00:00Z
         end_time_ms: 1_706_745_600_000,   // 2024-02-01T00:00:00Z
@@ -12943,6 +12944,7 @@ fn time_series_arena_eval_and_standalone_gru_paths() {
         interval: "1h".into(),
         instruments: vec!["BTCUSDT-PERP.BINANCE".into()],
         position_mode: qsuite_factor_types::eval::TimeSeriesPositionMode::LongShort,
+        exec_price: Some(qsuite_factor_types::eval::ExecPriceMode::Open),
         fee_bps: 5.0,
         start_time_ms: 1_704_067_200_000, // 2024-01-01T00:00:00Z
         end_time_ms: 1_706_745_600_000,   // 2024-02-01T00:00:00Z

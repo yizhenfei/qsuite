@@ -470,9 +470,15 @@ impl Input {
             let req = guard
                 .request_for(idx)
                 .ok_or(ProtoError::Invalid("missing ordered request for validate"))?;
-            return validate_pair(None, req, 0..1, out);
+            return validate_pair(None, self.manifest_id.as_deref(), req, 0..1, out);
         }
-        validate_pair(self.exact.as_ref(), &self.payload, range, out)
+        validate_pair(
+            self.exact.as_ref(),
+            self.manifest_id.as_deref(),
+            &self.payload,
+            range,
+            out,
+        )
     }
     pub fn release_ordered_item(&self, idx: usize) -> usize {
         let Some(ordered) = &self.ordered else {
@@ -485,6 +491,7 @@ impl Input {
 
 fn validate_pair(
     exact: Option<&ExactPlan>,
+    manifest_id: Option<&str>,
     payload: &ComputeRequest,
     range: Range<usize>,
     out: &ComputeResponse,
@@ -515,7 +522,11 @@ fn validate_pair(
         (ScreenTop5(b), Top5Screened(o)) => {
             // The research caller has the prepared snapshot and compiled expression
             // hashes. Check the wire contract here without compiling factors again.
-            let hash = |s: &str| s.len() == 64 && s.bytes().all(|c| c.is_ascii_hexdigit());
+            let hash = |s: &str| {
+                s.len() == 64
+                    && s.bytes().all(|c| c.is_ascii_hexdigit())
+                    && s.bytes().any(|c| c != b'0')
+            };
             o.validate_metrics()?;
             b.horizon == o.horizon
                 && hash(&o.eval_config_hash)
@@ -599,6 +610,7 @@ fn validate_pair(
                         && qsuite_worker_proto::validate_candidate_eval_report(
                             &r.expr_toml,
                             &b.eval,
+                            manifest_id,
                             &q.report,
                         )
                         .is_err()
@@ -719,7 +731,8 @@ fn validate_pair(
         | (RunCryptoBacktest(_), BacktestCompleted(_))
         | (EvalCombine(_), CombineEvaluated(_)) => true,
         (EvalSingleFactor(req), SingleFactorEvaluated(out)) => {
-            qsuite_worker_proto::validate_single_factor_eval_report(req, &out.report).is_ok()
+            qsuite_worker_proto::validate_single_factor_eval_report(req, manifest_id, &out.report)
+                .is_ok()
         }
         (EvalCryptoFactor(req), CryptoFactorEvaluated(report)) => {
             qsuite_worker_proto::validate_crypto_eval_report(req, report).is_ok()
@@ -849,11 +862,13 @@ mod tests {
     #[test]
     fn validate_chunk_rejects_crypto_and_cs_contract_mismatches() {
         use qsuite_eval::{
-            TimeSeriesEvalConfig, TimeSeriesEvalMetrics, TimeSeriesEvalReport,
+            ExecPriceMode, TimeSeriesEvalConfig, TimeSeriesEvalMetrics, TimeSeriesEvalReport,
             TimeSeriesPositionMode,
         };
 
         let expr_toml = "[steps]\noutput = 'to_raw_number(volume)'";
+        let checked =
+            qsuite_factor::compile_expr(qsuite_core::MarketDomain::Crypto, expr_toml).unwrap();
         let start_ms = 1_704_067_200_000_i64; // 2024-01-01T00:00:00Z
         let end_ms = 1_706_659_199_999_i64; // 2024-01-30T23:59:59.999Z
         let eval_cfg = TimeSeriesEvalConfig {
@@ -870,61 +885,20 @@ mod tests {
             eval_config: eval_cfg.clone(),
             include_series: false,
         };
+        let expected_hash = qsuite_eval::time_series_eval_config_hash(
+            &checked.expr_hash,
+            &req.instruments,
+            &eval_cfg,
+            end_ms,
+        )
+        .unwrap();
         let report = TimeSeriesEvalReport {
-            expr_hash: qsuite_worker_proto::validate_crypto_eval_report(
-                &req,
-                &TimeSeriesEvalReport {
-                    expr_hash: String::new(),
-                    eval_config_hash: "h".into(),
-                    interval: "1h".into(),
-                    instruments: vec!["BTCUSDT-PERP.BINANCE".into()],
-                    position_mode: TimeSeriesPositionMode::LongShort,
-                    fee_bps: 5.0,
-                    start_time_ms: start_ms,
-                    end_time_ms: end_ms,
-                    data_cutoff_time_ms: end_ms,
-                    metrics: TimeSeriesEvalMetrics {
-                        bars: 100,
-                        days: 4.0,
-                        total_net_return: 0.1,
-                        total_gross_return: 0.12,
-                        total_funding_drag: 0.01,
-                        total_fee_drag: 0.01,
-                        ann_net_return: 0.5,
-                        net_sharpe: Some(1.5),
-                        gross_sharpe: Some(1.6),
-                        net_sortino: Some(1.8),
-                        net_calmar: Some(2.0),
-                        max_drawdown: 0.05,
-                        max_dd_duration_days: 2.0,
-                        profit_factor: Some(1.5),
-                        net_bps_per_turnover: Some(4.0),
-                        daily_turnover: 0.3,
-                        long_net_sharpe: Some(1.5),
-                        long_net_return: 0.05,
-                        short_net_sharpe: Some(1.5),
-                        short_net_return: 0.05,
-                        benchmark_net_return: 0.02,
-                        excess_vs_hodl: 0.08,
-                        positive_subperiod_ratio: 0.8,
-                        worst_subperiod_sharpe: Some(0.4),
-                        active_exposure_ratio: 0.8,
-                        valid_coverage_ratio: 0.9,
-                        first_valid_time_ms: Some(start_ms),
-                        signal_half_life_bars: Some(6.0),
-                        bankrupted: false,
-                        bankruptcy_time_ms: None,
-                    },
-                    subperiods: vec![],
-                    daily_curve: vec![],
-                },
-            )
-            .unwrap_err()
-            .to_string(),
-            eval_config_hash: "h".into(),
+            expr_hash: checked.expr_hash.clone(),
+            eval_config_hash: expected_hash,
             interval: "1h".into(),
             instruments: vec!["BTCUSDT-PERP.BINANCE".into()],
             position_mode: TimeSeriesPositionMode::LongShort,
+            exec_price: Some(ExecPriceMode::Open),
             fee_bps: 5.0,
             start_time_ms: start_ms,
             end_time_ms: end_ms,
@@ -968,18 +942,59 @@ mod tests {
         assert!(
             validate_pair(
                 None,
+                None,
                 &crypto_req,
                 0..1,
                 &ComputeResponse::CryptoFactorEvaluated(Box::new(report.clone())),
             )
+            .is_ok()
+        );
+
+        let mut wrong_hash = report.clone();
+        wrong_hash.expr_hash = "wrong".into();
+        assert!(
+            validate_pair(
+                None,
+                None,
+                &crypto_req,
+                0..1,
+                &ComputeResponse::CryptoFactorEvaluated(Box::new(wrong_hash)),
+            )
             .is_err(),
             "mismatched expr_hash must be rejected"
+        );
+        let mut zero_cfg_hash = report.clone();
+        zero_cfg_hash.eval_config_hash = "0".repeat(64);
+        assert!(
+            validate_pair(
+                None,
+                None,
+                &crypto_req,
+                0..1,
+                &ComputeResponse::CryptoFactorEvaluated(Box::new(zero_cfg_hash)),
+            )
+            .is_err(),
+            "all-zero eval_config_hash must be rejected"
+        );
+        let mut vwap_req = req.clone();
+        vwap_req.eval_config.exec_price = ExecPriceMode::Vwap;
+        assert!(
+            validate_pair(
+                None,
+                None,
+                &ComputeRequest::EvalCryptoFactor(Box::new(vwap_req)),
+                0..1,
+                &ComputeResponse::CryptoFactorEvaluated(Box::new(report.clone())),
+            )
+            .is_err(),
+            "VWAP request paired with Open report must be rejected"
         );
 
         let mut wrong_sym = report.clone();
         wrong_sym.instruments = vec!["ETHUSDT-PERP.BINANCE".into()];
         assert!(
             validate_pair(
+                None,
                 None,
                 &crypto_req,
                 0..1,
@@ -992,6 +1007,7 @@ mod tests {
         assert!(
             validate_pair(
                 None,
+                None,
                 &crypto_req,
                 0..1,
                 &ComputeResponse::CryptoFactorEvaluated(Box::new(wrong_interval)),
@@ -1002,6 +1018,7 @@ mod tests {
         wrong_fee.fee_bps = 10.0;
         assert!(
             validate_pair(
+                None,
                 None,
                 &crypto_req,
                 0..1,
@@ -1014,6 +1031,7 @@ mod tests {
         assert!(
             validate_pair(
                 None,
+                None,
                 &crypto_req,
                 0..1,
                 &ComputeResponse::CryptoFactorEvaluated(Box::new(wrong_end)),
@@ -1024,6 +1042,7 @@ mod tests {
         wrong_start.start_time_ms = start_ms - 1;
         assert!(
             validate_pair(
+                None,
                 None,
                 &crypto_req,
                 0..1,
@@ -1036,32 +1055,12 @@ mod tests {
         assert!(
             validate_pair(
                 None,
+                None,
                 &crypto_req,
                 0..1,
                 &ComputeResponse::CryptoFactorEvaluated(Box::new(wrong_mode)),
             )
             .is_err()
-        );
-        let checked =
-            qsuite_factor::compile_expr(qsuite_core::MarketDomain::Crypto, expr_toml).unwrap();
-        let mut valid_report = report.clone();
-        valid_report.expr_hash = checked.expr_hash;
-        assert!(
-            validate_pair(
-                None,
-                &crypto_req,
-                0..1,
-                &ComputeResponse::CryptoFactorEvaluated(Box::new(valid_report)),
-            )
-            .is_ok()
-        );
-        assert!(
-            qsuite_worker_proto::validate_time_series_eval_contract(
-                &req.instruments,
-                &eval_cfg,
-                &report
-            )
-            .is_ok()
         );
     }
 }
